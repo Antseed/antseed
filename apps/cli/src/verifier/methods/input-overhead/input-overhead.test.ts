@@ -14,7 +14,7 @@ import { createReferenceRequestLimiter } from '../../model-reference.js'
 import type { ModelVerificationTargetResult } from '../../model-run.js'
 import type { ResponseAuthReader } from '../../response-auth-reader.js'
 import { CONFIRMATION_MIN_DELAY_SECONDS, decide, type FirstFlag } from '../../same-check.js'
-import { MODEL_TOKENIZER, PEER_ID, SERVICE, audit, referenceAsk, signedRecord, signedRequestBase64 } from '../../seller-audit.test-support.js'
+import { MODEL_TOKENIZER, PEER_ID, SERVICE, audit, referenceAsk, seller, signedRecord, signedRequestBase64 } from '../../seller-audit.test-support.js'
 import { fixedSequence, type TokenizerPrecheckV1 } from '../tokens/tokenizer-precheck.js'
 import type { SellerClock } from '../shared/seller-clock.js'
 import { totalClock } from '../shared/seller-clock.test-support.js'
@@ -1661,4 +1661,48 @@ test('input-overhead keeps decisive signed witness votes at the crowd deadline w
   valid(JSON.parse(JSON.stringify(incRecord)) as InputOverheadV1, 'a')
   const tampered = { ...JSON.parse(JSON.stringify(incRecord)) as InputOverheadV1, outcome: 'inflated' as const, reason: null }
   assert.throws(() => validateInputOverhead(tampered, { auditedPeerId: 'a', auditedService: SERVICE }), /does not follow/)
+})
+
+test('input-overhead omits upstream reference cache key maps from serialized evidence while keeping cachedInput and identical replay', async () => {
+  const customCacheKey = 'usage.tenant_alpha_acct_42.cache_read_input_tokens'
+  const extraCacheKey = 'cache_deployment_9912'
+  const text = generateInputOverheadText(fixedSequence(1))
+  const cache1: Record<string, number> = { [customCacheKey]: 1_200, [extraCacheKey]: 400 }
+  const cache2: Record<string, number> = { [customCacheKey]: 1_200 }
+  const ref = await measureInputOverheadReference({
+    text,
+    ask: async () => ({
+      upstream: null,
+      results: [
+        { inputTokens: 5_000, cachedInput: true, cache: cache1, provider: 'Provider-A', failure: null },
+        { inputTokens: 5_000, cachedInput: true, cache: cache2, provider: 'Provider-A', failure: null },
+      ],
+    }),
+  })
+  assert.equal(ref.count, 5_000)
+  assert.deepEqual(ref.asks.map((ask) => ask.cachedInput), [true, true])
+  const serializedRef = JSON.stringify(ref)
+  assert.ok(!serializedRef.includes(customCacheKey), `serialized reference must omit upstream cache key path: ${serializedRef}`)
+  assert.ok(!serializedRef.includes(extraCacheKey), `serialized reference must omit upstream cache key: ${serializedRef}`)
+  assert.ok(!serializedRef.includes('"cache"'), `serialized reference must omit cache map: ${serializedRef}`)
+
+  const sellerStub = seller({ usage: () => 5_000, peerId: 'a' })
+  const record = await runInputOverhead({
+    proxyBaseUrl: 'http://127.0.0.1:8390',
+    peerId: 'a',
+    service: SERVICE,
+    responseAuthReader: sellerStub.responseAuthReader,
+    limiter: new ConcurrencyLimiter(2),
+    fetchFn: sellerStub.fetchFn,
+    reference: async () => ref,
+  })
+  assert.equal(record.outcome, 'clean')
+  const serializedRecord = JSON.stringify(record)
+  assert.ok(!serializedRecord.includes(customCacheKey))
+  assert.ok(!serializedRecord.includes('"cache"'))
+  assert.doesNotThrow(() => valid(JSON.parse(serializedRecord) as InputOverheadV1, 'a'))
+  // Stored evidence that attempts to smuggle an upstream cache key map on a reference ask is rejected by validateInputOverhead.
+  const tampered = JSON.parse(serializedRecord) as InputOverheadV1
+  ;(tampered.reference.asks[0] as unknown as Record<string, unknown>)['cache'] = { [customCacheKey]: 1_200 }
+  assert.throws(() => valid(tampered, 'a'), /reference asks are not well formed/)
 })

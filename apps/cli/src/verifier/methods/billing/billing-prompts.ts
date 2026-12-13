@@ -748,17 +748,35 @@ export interface BillingBodyInput {
 }
 
 /**
+ * Renders every conversation turn in order: a user item for every turn (`isLast` on the final one)
+ * and a historical assistant reply only for completed non-final turns.
+ */
+function conversationTurns<T>(
+  turns: BillingPromptView['turns'],
+  renderUser: (text: string, isLast: boolean) => T,
+  renderAssistant: (text: string) => T,
+): T[] {
+  const last = turns.length - 1
+  const items: T[] = []
+  turns.forEach((turn, i) => {
+    const isLast = i === last
+    items.push(renderUser(turn.user, isLast))
+    if (!isLast) items.push(renderAssistant(turn.answer))
+  })
+  return items
+}
+
+/**
  * A native Messages body: the system prompt and the last user turn each carry an ephemeral `cache_control`
  * breakpoint, as coding agent clients send them.
  */
 export function buildMessagesBody(input: BillingBodyInput): Record<string, unknown> {
   assertBodyInput(input)
-  const last = input.view.turns.length - 1
-  const messages: Array<Record<string, unknown>> = []
-  input.view.turns.forEach((turn, i) => {
-    messages.push({ role: 'user', content: [{ type: 'text', text: turn.user, ...(i === last ? { cache_control: { ...EPHEMERAL } } : {}) }] })
-    if (i < last) messages.push({ role: 'assistant', content: [{ type: 'text', text: turn.answer }] })
-  })
+  const messages = conversationTurns<Record<string, unknown>>(
+    input.view.turns,
+    (text, isLast) => ({ role: 'user', content: [{ type: 'text', text, ...(isLast ? { cache_control: { ...EPHEMERAL } } : {}) }] }),
+    (text) => ({ role: 'assistant', content: [{ type: 'text', text }] }),
+  )
   if (input.thinking?.assistantPrefill) messages.push({ role: 'assistant', content: [{ type: 'text', text: input.thinking.assistantPrefill }] })
   return {
     ...input.thinking?.overrides,
@@ -780,12 +798,14 @@ export function buildResponsesBody(input: BillingBodyInput & { cacheKey?: string
   if (input.cacheKey !== undefined && (typeof input.cacheKey !== 'string' || !/^[A-Za-z0-9:_-]{1,64}$/.test(input.cacheKey))) {
     throw new RangeError('a prompt cache key is 1 to 64 letters, digits, colons, underscores or dashes')
   }
-  const last = input.view.turns.length - 1
-  const items: Array<Record<string, unknown>> = [{ role: 'developer', content: input.view.system }]
-  input.view.turns.forEach((turn, i) => {
-    items.push({ role: 'user', content: turn.user })
-    if (i < last) items.push({ role: 'assistant', content: turn.answer })
-  })
+  const items: Array<Record<string, unknown>> = [
+    { role: 'developer', content: input.view.system },
+    ...conversationTurns<Record<string, unknown>>(
+      input.view.turns,
+      (content) => ({ role: 'user', content }),
+      (content) => ({ role: 'assistant', content }),
+    ),
+  ]
   if (input.thinking?.assistantPrefill) items.push({ role: 'assistant', content: input.thinking.assistantPrefill })
   return {
     ...input.thinking?.overrides,
@@ -806,14 +826,14 @@ export function buildResponsesBody(input: BillingBodyInput & { cacheKey?: string
 export function buildChatBody(input: BillingBodyInput & { cacheControl: boolean }): Record<string, unknown> {
   assertBodyInput(input)
   const cc = input.cacheControl === true
-  const last = input.view.turns.length - 1
   const messages: Array<Record<string, unknown>> = [
     { role: 'system', content: cc ? [{ type: 'text', text: input.view.system, cache_control: { ...EPHEMERAL } }] : input.view.system },
+    ...conversationTurns<Record<string, unknown>>(
+      input.view.turns,
+      (text, isLast) => ({ role: 'user', content: cc && isLast ? [{ type: 'text', text, cache_control: { ...EPHEMERAL } }] : text }),
+      (content) => ({ role: 'assistant', content }),
+    ),
   ]
-  input.view.turns.forEach((turn, i) => {
-    messages.push({ role: 'user', content: cc && i === last ? [{ type: 'text', text: turn.user, cache_control: { ...EPHEMERAL } }] : turn.user })
-    if (i < last) messages.push({ role: 'assistant', content: turn.answer })
-  })
   if (input.thinking?.assistantPrefill) messages.push({ role: 'assistant', content: input.thinking.assistantPrefill })
   return {
     ...input.thinking?.overrides,

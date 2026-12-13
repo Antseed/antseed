@@ -9656,3 +9656,61 @@ test('chat cache_control: an Anthropic request to an Anthropic seller passes as 
   const raw = JSON.stringify(cachedMessagesBody(), null, 1)
   assert.equal(await bytesSentToPeer(peer, raw, '/v1/messages'), raw)
 })
+
+test('paid billing fallback through BuyerProxy reports active session tariff when discovery changes and omits rates when session pricing is unavailable', async () => {
+  // Case-twin peer where first provider ("Mock") omits the service while "mock" advertises refreshed discovery rates ($9/$30/$0.9).
+  const peer = makePeer('a', ['Mock', 'mock'])
+  peer.providerPricing = {
+    Mock: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+    mock: { defaults: { inputUsdPerMillion: 9, outputUsdPerMillion: 30 }, services: { 'claude-sonnet-5': { inputUsdPerMillion: 9, outputUsdPerMillion: 30, cachedInputUsdPerMillion: 0.9 } } },
+  }
+  peer.providerServiceApiProtocols = {
+    mock: { services: { 'claude-sonnet-5': ['anthropic-messages'] } },
+  }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  const usageBody = Buffer.from(JSON.stringify({ id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 1_000_000, output_tokens: 1_000_000 } }))
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, req: SerializedHttpRequest) => ({
+    requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: usageBody,
+  })
+  ;(proxy as any)._node.sendRequestStream = streamingSellerStub([`data: ${JSON.stringify({ type: 'message_stop' })}\n\n`])
+
+  // 1. Active session tariff available on buyerPaymentManager ($1/$2/$0.1) -> both buffered and streamed responses report session rates, not refreshed discovery ($9/$30/$0.9).
+  ;(proxy as any)._node.buyerPaymentManager = {
+    getSessionPricing: (sellerPeerId: string, service?: string) => (
+      sellerPeerId === peer.peerId && service === 'claude-sonnet-5'
+        ? { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0.1 }
+        : null
+    ),
+  }
+  const bufferedWithSession = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'x-antseed-pin-peer': peer.peerId, 'x-antseed-provider': 'mock', 'anthropic-version': '2023-06-01' },
+    body: { model: 'claude-sonnet-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(bufferedWithSession.statusCode, 200, bufferedWithSession.body)
+  assert.equal(bufferedWithSession.headers['x-antseed-input-usd-per-million'], '1')
+  assert.equal(bufferedWithSession.headers['x-antseed-output-usd-per-million'], '2')
+  assert.equal(bufferedWithSession.headers['x-antseed-cached-input-usd-per-million'], '0.1')
+
+  const streamedWithSession = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'x-antseed-pin-peer': peer.peerId, 'x-antseed-provider': 'mock', 'anthropic-version': '2023-06-01' },
+    body: { model: 'claude-sonnet-5', max_tokens: 16, stream: true, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(streamedWithSession.statusCode, 200, streamedWithSession.body)
+  assert.equal(streamedWithSession.headers['x-antseed-input-usd-per-million'], '1')
+  assert.equal(streamedWithSession.headers['x-antseed-output-usd-per-million'], '2')
+  assert.equal(streamedWithSession.headers['x-antseed-cached-input-usd-per-million'], '0.1')
+
+  // 2. No active session tariff available -> rate headers are omitted instead of reconstructing refreshed discovery prices ($9/$30/$0.9).
+  ;(proxy as any)._node.buyerPaymentManager = null
+  const bufferedUnknown = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'x-antseed-pin-peer': peer.peerId, 'x-antseed-provider': 'mock', 'anthropic-version': '2023-06-01' },
+    body: { model: 'claude-sonnet-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(bufferedUnknown.statusCode, 200, bufferedUnknown.body)
+  assert.equal(bufferedUnknown.headers['x-antseed-input-usd-per-million'], undefined)
+  assert.equal(bufferedUnknown.headers['x-antseed-output-usd-per-million'], undefined)
+  assert.equal(bufferedUnknown.headers['x-antseed-cached-input-usd-per-million'], undefined)
+})

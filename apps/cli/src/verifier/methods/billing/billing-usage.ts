@@ -121,8 +121,13 @@ const USAGE_COUNTS = [
   'prompt_tokens', 'input_tokens', 'completion_tokens', 'output_tokens',
   'cache_read_input_tokens', 'cache_creation_input_tokens', 'prompt_cache_hit_tokens',
 ] as const
-const DETAIL_OBJECTS = ['prompt_tokens_details', 'input_tokens_details'] as const
 const DETAIL_COUNTS = ['cached_tokens', 'cache_write_tokens'] as const
+
+/** Reads an already-validated whole count field without string-keyed map lookups. */
+function validatedCount(value: unknown): number | undefined {
+  const parsed = wholeCount(value)
+  return parsed === false ? undefined : parsed
+}
 
 /**
  * The usage counts of one answer body, read exactly as `extractUsage` bills them, from the top-level `usage` only.
@@ -140,41 +145,38 @@ export function readSignedUsageCounts(body: Uint8Array): SignedUsageCountsV1 | n
   if (!answer || (answer['error'] !== undefined && answer['error'] !== null)) return null
   const usage = answer['usage']
   if (!isRecord(usage)) return null
-  const details: Record<string, Record<string, unknown>> = {}
-  for (const key of DETAIL_OBJECTS) {
+  const detailObject = (key: 'prompt_tokens_details' | 'input_tokens_details'): Record<string, unknown> | null => {
     const value = usage[key]
-    if (value === undefined || value === null) { details[key] = {}; continue }
-    if (!isRecord(value)) return null
-    details[key] = value
+    if (value === undefined || value === null) return {}
+    return isRecord(value) ? value : null
   }
-  const counts = new Map<string, number | undefined>()
+  const promptDetails = detailObject('prompt_tokens_details')
+  const inputDetails = detailObject('input_tokens_details')
+  if (!promptDetails || !inputDetails) return null
   for (const key of USAGE_COUNTS) {
-    const value = wholeCount(usage[key])
-    if (value === false) return null
-    counts.set(key, value)
+    if (wholeCount(usage[key]) === false) return null
   }
-  for (const object of DETAIL_OBJECTS) {
+  for (const detail of [promptDetails, inputDetails]) {
     for (const key of DETAIL_COUNTS) {
-      const value = wholeCount(details[object]![key])
-      if (value === false) return null
-      counts.set(`${object}.${key}`, value)
+      if (wholeCount(detail[key]) === false) return null
     }
   }
-  const get = (key: string): number | undefined => counts.get(key)
-  const promptDetails = details['prompt_tokens_details']!
-  const inputDetails = details['input_tokens_details']!
+  const promptTokens = validatedCount(usage['prompt_tokens'])
+  const inputTokens = validatedCount(usage['input_tokens'])
+  const completionTokens = validatedCount(usage['completion_tokens'])
+  const outputTokens = validatedCount(usage['output_tokens'])
   // An input and an output count must be there: `extractUsage` reads a missing one as 0.
-  if ((get('prompt_tokens') ?? get('input_tokens')) === undefined) return null
-  if ((get('completion_tokens') ?? get('output_tokens')) === undefined) return null
+  if ((promptTokens ?? inputTokens) === undefined) return null
+  if ((completionTokens ?? outputTokens) === undefined) return null
   // The counts are what `extractUsage` bills of these accepted members; the verifier only decides which bytes pass.
   const extracted = extractUsage(answer)
   if (!Number.isSafeInteger(extracted.inputTokens) || extracted.inputTokens !== strictInput) return null
   // As `extractUsage`: the input field decides the shape, and a Responses `cached_tokens` that is there, whatever its
-  // value, makes `input_tokens` the whole input.
-  const subset = get('prompt_tokens') !== undefined || inputDetails['cached_tokens'] !== undefined
+  // value (including null), makes `input_tokens` the whole input.
+  const subset = promptTokens !== undefined || inputDetails['cached_tokens'] !== undefined
   const cacheWrite = subset
-    ? (get('prompt_tokens_details.cache_write_tokens') ?? get('input_tokens_details.cache_write_tokens') ?? 0)
-    : (get('cache_creation_input_tokens') ?? 0)
+    ? (validatedCount(promptDetails['cache_write_tokens']) ?? validatedCount(inputDetails['cache_write_tokens']) ?? 0)
+    : (validatedCount(usage['cache_creation_input_tokens']) ?? 0)
   const cacheFields = 'cached_tokens' in promptDetails || 'cached_tokens' in inputDetails
     || 'cache_write_tokens' in promptDetails || 'cache_write_tokens' in inputDetails
     || 'cache_read_input_tokens' in usage || 'prompt_cache_hit_tokens' in usage || 'cache_creation_input_tokens' in usage

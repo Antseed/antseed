@@ -738,28 +738,32 @@ test('validateBilling refuses a thinking setting stored on Messages or Responses
 
 // ── a reference ask without input tokens ─────────────────────────────────────────────────────────────────────────
 
-/** The plan's ask of the answer lead (`[base system, answer lead]`): the second ask of every plan. */
+/** The plan's ask of the answer lead (`[base system, answer lead]`): index 1 of the second (non-fresh) reference batch. */
 const ANSWER_BASE_ASK = 1
+const FRESH_BATCH_CALL = 1
+const REST_BATCH_CALL = 2
 
 test('a reference ask that reports 0 input tokens is asked again alone, and the reference counts once it answers', async () => {
-  const ask = mockReferenceAsk({ zero: (call, index) => call === 1 && index === ANSWER_BASE_ASK })
+  const ask = mockReferenceAsk({ zero: (call, index) => call === REST_BATCH_CALL && index === ANSWER_BASE_ASK })
   const measured = await measureBillingReference({ ask, ...NO_RETRY_WAIT })
-  const asks = billingReferencePlan(billingSkeleton(measured.seed)).asks.length
-  assert.deepEqual(ask.calls, [asks, 1])
+  const plan = billingReferencePlan(billingSkeleton(measured.seed))
+  const fresh = plan.freshPrefixKeys.size
+  assert.deepEqual(ask.calls, [fresh, plan.asks.length - fresh, 1])
   assert.equal(measured.failure, null)
   assert.ok(measured.count !== null && measured.count > 0)
   assert.ok(measured.asks.every((entry) => entry.inputTokens !== null && entry.inputTokens > 0))
   // A seller checked against it is judged, and its record follows from what it stores.
-  const { record, peerId } = await audit({ behaviour: MESSAGES }, { reference: { zero: (call, index) => call === 1 && index === ANSWER_BASE_ASK } })
+  const { record, peerId } = await audit({ behaviour: MESSAGES }, { reference: { zero: (call, index) => call === REST_BATCH_CALL && index === ANSWER_BASE_ASK } })
   assert.equal(record.outcome, 'clean', record.reason ?? '')
   validateAudited(stored(record), { auditedPeerId: peerId })
 })
 
 test('a reference ask that reports 0 input tokens on every try leaves the reference without a count', async () => {
-  const ask = mockReferenceAsk({ zero: (call, index) => (call === 1 ? index === ANSWER_BASE_ASK : index === 0) })
+  const ask = mockReferenceAsk({ zero: (call, index) => (call === REST_BATCH_CALL ? index === ANSWER_BASE_ASK : call > REST_BATCH_CALL && index === 0) })
   const measured = await measureBillingReference({ ask, ...NO_RETRY_WAIT })
-  const asks = billingReferencePlan(billingSkeleton(measured.seed)).asks.length
-  assert.deepEqual(ask.calls, [asks, 1, 1])
+  const plan = billingReferencePlan(billingSkeleton(measured.seed))
+  const fresh = plan.freshPrefixKeys.size
+  assert.deepEqual(ask.calls, [fresh, plan.asks.length - fresh, 1, 1])
   assert.equal(measured.count, null)
   assert.equal(measured.failure, 'the reference reported no input tokens on an ask')
 })
@@ -793,78 +797,94 @@ const zeroAt = (answers: ReferenceAnswers, index: number): ReferenceAnswers => a
 
 test('a reference ask retried for 0 input tokens fails closed on a retry that rejects twice, answers another number of bodies or another provider', async () => {
   const cases: ReadonlyArray<[string, (call: number, honest: ReferenceAnswers) => ReferenceAnswers | 'throw', number[], string]> = [
-    ['a retry that rejects twice', (call, honest) => (call === 1 ? zeroAt(honest, ANSWER_BASE_ASK) : 'throw'), [1, 1], 'the reference reported no input tokens on an ask'],
-    ['a retry that answers another number of bodies', (call, honest) => (call === 1
-      ? zeroAt(honest, ANSWER_BASE_ASK)
-      : { ...honest, results: [...honest.results, ...honest.results] }), [1], 'the reference reported no input tokens on an ask'],
-    ['a retry answered by another provider', (call, honest) => (call === 1
-      ? zeroAt(honest, ANSWER_BASE_ASK)
-      : answerAt(honest, 0, { provider: 'Provider-B' })), [1], 'the reference answered from more than one provider'],
+    ['a retry that rejects twice', (call, honest) => (call === FRESH_BATCH_CALL ? honest : call === REST_BATCH_CALL ? zeroAt(honest, ANSWER_BASE_ASK) : 'throw'), [1, 1], 'the reference reported no input tokens on an ask'],
+    ['a retry that answers another number of bodies', (call, honest) => (call === FRESH_BATCH_CALL
+      ? honest
+      : call === REST_BATCH_CALL
+        ? zeroAt(honest, ANSWER_BASE_ASK)
+        : { ...honest, results: [...honest.results, ...honest.results] }), [1], 'the reference reported no input tokens on an ask'],
+    ['a retry answered by another provider', (call, honest) => (call === FRESH_BATCH_CALL
+      ? honest
+      : call === REST_BATCH_CALL
+        ? zeroAt(honest, ANSWER_BASE_ASK)
+        : answerAt(honest, 0, { provider: 'Provider-B' })), [1], 'the reference answered from more than one provider'],
   ]
   for (const [name, script, retries, failure] of cases) {
     const ask = scriptedReferenceAsk(script)
     const measured = await measureBillingReference({ ask, ...NO_RETRY_WAIT })
-    const asks = billingReferencePlan(billingSkeleton(measured.seed)).asks.length
-    assert.deepEqual(ask.calls, [asks, ...retries], name)
+    const plan = billingReferencePlan(billingSkeleton(measured.seed))
+    const fresh = plan.freshPrefixKeys.size
+    assert.deepEqual(ask.calls, [fresh, plan.asks.length - fresh, ...retries], name)
     assert.equal(measured.count, null, name)
     assert.equal(measured.failure, failure, name)
   }
 })
 
 test('a reference retry that rejects once is followed by the third try, which counts', async () => {
-  const ask = scriptedReferenceAsk((call, honest) => (call === 1 ? zeroAt(honest, ANSWER_BASE_ASK) : call === 2 ? 'throw' : honest))
+  const ask = scriptedReferenceAsk((call, honest) => (call === FRESH_BATCH_CALL ? honest : call === REST_BATCH_CALL ? zeroAt(honest, ANSWER_BASE_ASK) : call === REST_BATCH_CALL + 1 ? 'throw' : honest))
   const measured = await measureBillingReference({ ask, ...NO_RETRY_WAIT })
-  const asks = billingReferencePlan(billingSkeleton(measured.seed)).asks.length
-  assert.deepEqual(ask.calls, [asks, 1, 1])
+  const plan = billingReferencePlan(billingSkeleton(measured.seed))
+  const fresh = plan.freshPrefixKeys.size
+  assert.deepEqual(ask.calls, [fresh, plan.asks.length - fresh, 1, 1])
   assert.equal(measured.failure, null)
   assert.ok(measured.count !== null && measured.count > 0)
 })
 
 test('unnamed reference answers whose retry says the route served more than one provider are ambiguous, with no count', async () => {
   const unnamed = (answers: ReferenceAnswers): ReferenceAnswers => ({ ...answers, results: answers.results.map((result) => ({ ...result, provider: null })) })
-  const ask = scriptedReferenceAsk((call, honest) => (call === 1
-    ? zeroAt(unnamed(honest), ANSWER_BASE_ASK)
-    : { ...unnamed(honest), oneProvider: false }))
+  const ask = scriptedReferenceAsk((call, honest) => (call === FRESH_BATCH_CALL
+    ? unnamed(honest)
+    : call === REST_BATCH_CALL
+      ? zeroAt(unnamed(honest), ANSWER_BASE_ASK)
+      : { ...unnamed(honest), oneProvider: false }))
   const measured = await measureBillingReference({ ask, ...NO_RETRY_WAIT })
-  const asks = billingReferencePlan(billingSkeleton(measured.seed)).asks.length
-  assert.deepEqual(ask.calls, [asks, 1])
+  const plan = billingReferencePlan(billingSkeleton(measured.seed))
+  const fresh = plan.freshPrefixKeys.size
+  assert.deepEqual(ask.calls, [fresh, plan.asks.length - fresh, 1])
   assert.equal(measured.ambiguous, true)
   assert.equal(measured.count, null)
   assert.equal(measured.failure, REFERENCE_ROUTE_AMBIGUOUS)
 })
 
 test('a reference retry that counts clears the first try\'s failure and keeps the upstream the retry names', async () => {
-  const failed = scriptedReferenceAsk((call, honest) => (call === 1
-    ? answerAt(honest, ANSWER_BASE_ASK, { inputTokens: null, failure: 'HTTP 502' })
-    : honest))
+  const failed = scriptedReferenceAsk((call, honest) => (call === FRESH_BATCH_CALL
+    ? honest
+    : call === REST_BATCH_CALL
+      ? answerAt(honest, ANSWER_BASE_ASK, { inputTokens: null, failure: 'HTTP 502' })
+      : honest))
   const recovered = await measureBillingReference({ ask: failed, ...NO_RETRY_WAIT })
-  assert.deepEqual(failed.calls.slice(1), [1])
+  assert.deepEqual(failed.calls.slice(2), [1])
   assert.equal(recovered.failure, null)
   assert.ok(recovered.count !== null && recovered.count > 0)
 
-  const unnamedUpstream = scriptedReferenceAsk((call, honest) => (call === 1 ? { ...zeroAt(honest, ANSWER_BASE_ASK), upstream: null } : honest))
+  const unnamedUpstream = scriptedReferenceAsk((call, honest) => (call === FRESH_BATCH_CALL
+    ? { ...zeroAt(honest, 0), upstream: null }
+    : honest))
   const kept = await measureBillingReference({ ask: unnamedUpstream, ...NO_RETRY_WAIT })
   assert.deepEqual(kept.upstream, { name: 'referenceEndpoint', type: 'openai', model: 'mock-model' })
   assert.ok(kept.count !== null)
 })
 
 test('a fractional or negative reference count is asked again like a 0, and counts once the retry answers', async () => {
-  const ask = scriptedReferenceAsk((call, honest) => (call === 1
-    ? answerAt(answerAt(honest, 0, { inputTokens: 1.5 }), ANSWER_BASE_ASK, { inputTokens: -3 })
-    : honest))
+  const ask = scriptedReferenceAsk((call, honest) => (call === FRESH_BATCH_CALL
+    ? honest
+    : call === REST_BATCH_CALL
+      ? answerAt(answerAt(honest, 0, { inputTokens: 1.5 }), ANSWER_BASE_ASK, { inputTokens: -3 })
+      : honest))
   const measured = await measureBillingReference({ ask, ...NO_RETRY_WAIT })
-  const asks = billingReferencePlan(billingSkeleton(measured.seed)).asks.length
-  assert.deepEqual(ask.calls, [asks, 2])
+  const plan = billingReferencePlan(billingSkeleton(measured.seed))
+  const fresh = plan.freshPrefixKeys.size
+  assert.deepEqual(ask.calls, [fresh, plan.asks.length - fresh, 2])
   assert.equal(measured.failure, null)
   assert.ok(measured.count !== null && measured.count > 0)
 })
 
 test('a reference that never answers, first or on a retry, leaves no count once its time limit is reached, promptly', async () => {
-  const silentRetry = scriptedReferenceAsk((call, honest) => (call === 1 ? zeroAt(honest, ANSWER_BASE_ASK) : 'never'))
+  const silentRetry = scriptedReferenceAsk((call, honest) => (call === FRESH_BATCH_CALL ? honest : call === REST_BATCH_CALL ? zeroAt(honest, ANSWER_BASE_ASK) : 'never'))
   let started = Date.now()
   const retried = await measureBillingReference({ ask: silentRetry, timeLimitMs: 300, ...NO_RETRY_WAIT })
   assert.ok(Date.now() - started < 5_000, `returned after ${Date.now() - started}ms`)
-  assert.deepEqual(silentRetry.calls.slice(1), [1])
+  assert.deepEqual(silentRetry.calls.slice(2), [1])
   assert.equal(retried.count, null)
   assert.equal(retried.failure, 'the reference reported no input tokens on an ask')
 
@@ -906,18 +926,20 @@ test('an audit stopped while the reference counts the output suspects\' answers 
 
 test('an output suspect\'s answer the reference counts as 0 input tokens is asked again alone, and stays uncounted, never 0, when it keeps doing so', async () => {
   const inflating: Seller = { behaviour: { ...CHAT_CLAUDE, inflateOutputTo: 30 } }
-  // The reference's first request is its plan; the second asks the suspects' answers.
-  const once = await audit(inflating, { others: [HONEST_BACKER], reference: { zero: (call, index) => call === 2 && index === 0 } })
-  const asks = billingReferencePlan(billingSkeleton(once.record.reference.seed)).asks.length
-  assert.deepEqual(once.ask.calls, [asks, once.record.answers.length, 1])
+  // The reference's first two requests are its plan (fresh-prefix batch, then rest); the third asks the suspects' answers.
+  const once = await audit(inflating, { others: [HONEST_BACKER], reference: { zero: (call, index) => call === 3 && index === 0 } })
+  const plan = billingReferencePlan(billingSkeleton(once.record.reference.seed))
+  const fresh = plan.freshPrefixKeys.size
+  const rest = plan.asks.length - fresh
+  assert.deepEqual(once.ask.calls, [fresh, rest, once.record.answers.length, 1])
   assert.ok(once.record.answers.length >= 2)
   assert.ok(once.record.answers.every((answer) => answer.inputTokens !== null && answer.inputTokens > 0))
   assert.ok(once.record.sessions.flatMap((session) => session.calls).filter((call) => call.refAnswer !== undefined).every((call) => call.refAnswer !== null))
   assert.equal(once.record.outcome, 'flag', once.record.reason ?? '')
   validateAudited(stored(once.record), { auditedPeerId: once.peerId })
 
-  const always = await audit(inflating, { others: [HONEST_BACKER], reference: { zero: (call, index) => call >= 2 && index === 0 } })
-  assert.deepEqual(always.ask.calls, [asks, always.record.answers.length, 1, 1])
+  const always = await audit(inflating, { others: [HONEST_BACKER], reference: { zero: (call, index) => call >= 3 && index === 0 } })
+  assert.deepEqual(always.ask.calls, [fresh, rest, always.record.answers.length, 1, 1])
   const first = always.record.answers[0]!
   assert.equal(first.inputTokens, null)
   const [session, call] = first.id.split('#')
@@ -960,7 +982,7 @@ test('the billing reference is asked with the bank\'s thinking fields and a repl
     const run = { epoch: '1', epochDir: '', runId: 'run-1', auditor: async () => '', ownLimiters: {}, warn: () => {} } as unknown as MethodRun
     const env = {
       model: GPT, sellers: [],
-      seller: { proxyBaseUrl: 'http://127.0.0.1:8390', responseAuthReader: mockBuyerProxy(new Map()).responseAuthReader, limiter: new ConcurrencyLimiter(1), requestTimeoutMs: 1_000 },
+      seller: { proxyBaseUrl: 'http://127.0.0.1:8390', responseAuthReader: mockBuyerProxy(new Map()).responseAuthReader, limiter: new ConcurrencyLimiter(1), requestTimeoutMs: 1_000, nativeProtocolOnly: true },
       reference, limiters: { reference: {} },
       report: { reference: () => {}, file: async () => {}, warn: () => {}, note: () => {} },
     } as unknown as MethodEnv
@@ -968,10 +990,14 @@ test('the billing reference is asked with the bank\'s thinking fields and a repl
     const measured = await own(env)!.ready(bank)
     assert.ok(measured.count !== null, `${what}: ${measured.failure}`)
     const plan = billingReferencePlan(billingSkeleton(measured.seed))
+    const expectedOrder = [
+      ...plan.asks.filter((entry) => plan.freshPrefixKeys.has(entry.key)),
+      ...plan.asks.filter((entry) => !plan.freshPrefixKeys.has(entry.key)),
+    ]
     assert.equal(sent.length, plan.asks.length, what)
     for (const [index, body] of sent.entries()) {
-      // The bank's fields first, then the ask's own: its conversation as planned, with no prefill turn after it.
-      assert.deepEqual(body, { ...fields, messages: plan.asks[index]!.messages, max_tokens: 64, stream: false }, what)
+      // The bank's fields first, then the ask's own (fresh-prefix batch first, then the rest): no prefill turn.
+      assert.deepEqual(body, { ...fields, messages: expectedOrder[index]!.messages, max_tokens: 64, stream: false }, what)
     }
   }
 })
@@ -1257,16 +1283,22 @@ test('a billing call whose signed request is not the planned probe, translated b
 test('a reference ask that read a cache an earlier try or ask warmed does not raise the reference\'s own first-call cache', async () => {
   const seed = '0123456789abcdef'
   const plan = billingReferencePlan(billingSkeleton(seed))
-  const at = (key: string): number => plan.asks.findIndex((ask) => ask.key === key)
-  const first = at(plan.first)
+  const freshAsks = plan.asks.filter((ask) => plan.freshPrefixKeys.has(ask.key))
+  const restAsks = plan.asks.filter((ask) => !plan.freshPrefixKeys.has(ask.key))
+  const firstInFresh = freshAsks.findIndex((ask) => ask.key === plan.first)
   // The system-edit call's ask keeps most of the first ask's system prompt: a prefix an earlier ask sent.
-  const systemEdit = at(plan.formulas.get('x1#5')!.plus[0]!)
-  assert.ok(first >= 0 && systemEdit > first)
+  const systemEditKey = plan.formulas.get('x1#5')!.plus[0]!
+  const systemEditInRest = restAsks.findIndex((ask) => ask.key === systemEditKey)
+  assert.ok(firstInFresh >= 0 && systemEditInRest >= 0)
   const cases: ReadonlyArray<[string, (call: number, honest: ReferenceAnswers) => ReferenceAnswers, number[]]> = [
     ['the first call\'s ask, read on its retry', (call, honest) => (call === 1
-      ? answerAt(honest, first, { inputTokens: null })
-      : answerAt(honest, 0, { cachedRead: 4_500 })), [plan.asks.length, 1]],
-    ['an ask that shares its prefix with an earlier one', (_call, honest) => answerAt(honest, systemEdit, { cachedRead: 3_800 }), [plan.asks.length]],
+      ? answerAt(honest, firstInFresh, { inputTokens: null })
+      : call === 2
+        ? answerAt(honest, 0, { cachedRead: 4_500 })
+        : honest), [freshAsks.length, 1, restAsks.length]],
+    ['an ask that shares its prefix with an earlier one', (call, honest) => (call === 2
+      ? answerAt(honest, systemEditInRest, { cachedRead: 3_800 })
+      : honest), [freshAsks.length, restAsks.length]],
   ]
   for (const [name, script, calls] of cases) {
     const ask = scriptedReferenceAsk(script)
@@ -1281,12 +1313,16 @@ test('a reference ask that read a cache an earlier try or ask warmed does not ra
 test('a fresh-prefix reference ask the reference client itself sent again is stored as retried and raises no first-call cache', async () => {
   const seed = '0123456789abcdef'
   const plan = billingReferencePlan(billingSkeleton(seed))
-  const first = plan.asks.findIndex((ask) => ask.key === plan.first)
-  assert.ok(first >= 0)
+  const freshAsks = plan.asks.filter((ask) => plan.freshPrefixKeys.has(ask.key))
+  const restAsks = plan.asks.filter((ask) => !plan.freshPrefixKeys.has(ask.key))
+  const firstInFresh = freshAsks.findIndex((ask) => ask.key === plan.first)
+  assert.ok(firstInFresh >= 0)
   // Answered on the first outer ask, but only on the client's second try: the first try may have warmed the cache.
-  const ask = scriptedReferenceAsk((_call, honest) => answerAt(honest, first, { cachedRead: 4_500, retried: true }))
+  const ask = scriptedReferenceAsk((call, honest) => (call === 1
+    ? answerAt(honest, firstInFresh, { cachedRead: 4_500, retried: true })
+    : honest))
   const measured = await measureBillingReference({ ask, seed, ...NO_RETRY_WAIT })
-  assert.deepEqual(ask.calls, [plan.asks.length])
+  assert.deepEqual(ask.calls, [freshAsks.length, restAsks.length])
   assert.equal(measured.failure, null)
   assert.ok(measured.count !== null)
   assert.equal(measured.asks.find((entry) => entry.key === plan.first)!.retried, true)
@@ -1797,10 +1833,10 @@ test('validateBilling refuses an unchanged-prefix count that does not follow fro
 })
 
 test('output suspects the reference cannot count once the prompt counts are in leave the check inconclusive, never clean', async () => {
-  // The reference counts the plan, then fails every ask of the delivered answers.
-  const { record, peerId, ask } = await audit({ behaviour: { ...CHAT_CLAUDE, inflateOutputTo: 30 } }, { reference: { failCall: (call) => call >= 2 } })
+  // The reference counts the plan (fresh-prefix batch + rest), then fails every ask of the delivered answers.
+  const { record, peerId, ask } = await audit({ behaviour: { ...CHAT_CLAUDE, inflateOutputTo: 30 } }, { reference: { failCall: (call) => call >= 3 } })
   assert.ok(record.reference.count !== null)
-  assert.ok(ask.calls.length >= 2, 'the answers were asked')
+  assert.ok(ask.calls.length >= 3, 'the answers were asked')
   assert.ok(record.answers.length >= 2)
   assert.ok(record.answers.every((answer) => answer.inputTokens === null))
   assert.equal(record.outcome, 'inconclusive', record.reason ?? '')
@@ -2124,6 +2160,7 @@ test('billing default warnings emit only allowlisted failure categories without 
       responseAuthReader: unusedResponseAuth,
       limiter: new ConcurrencyLimiter(4),
       spendReader: null,
+      nativeProtocolOnly: true,
       // Non-retryable 400 so the test does not sleep through retry backoffs while still carrying upstream error text.
       fetchFn: async () => new Response(`upstream rejected key=${customToken} at ${privateUrl}`, { status: 400 }),
     },
@@ -2233,6 +2270,7 @@ test('billing debug logs emit only structured allowlisted failure fields when AN
         responseAuthReader: unusedResponseAuth,
         limiter: new ConcurrencyLimiter(4),
         spendReader: null,
+        nativeProtocolOnly: true,
         fetchFn: async () => new Response(`upstream rejected key=${customToken} at ${privateUrl}`, { status: 400 }),
       },
       reference: {
@@ -2284,6 +2322,7 @@ test('billing debug logs emit only structured allowlisted failure fields when AN
         responseAuthReader: unusedResponseAuth,
         limiter: new ConcurrencyLimiter(4),
         spendReader: null,
+        nativeProtocolOnly: true,
         fetchFn: async () => {
           sellerStop.abort()
           return new Response(`upstream rejected key=${customToken} at ${privateUrl}`, { status: 400 })
@@ -2358,7 +2397,7 @@ test('billing stores opaque provider labels and never copies upstream provider t
       model: SERVICE,
       sellers: [{ peerId: '11'.repeat(20), service: SERVICE, protocols: MESSAGES.protocols }],
       billingSellers: [{ peerId: '11'.repeat(20), service: SERVICE, protocols: MESSAGES.protocols }],
-      seller: { proxyBaseUrl: 'http://127.0.0.1:8390', responseAuthReader: unusedResponseAuth, limiter: new ConcurrencyLimiter(4), spendReader: null },
+      seller: { proxyBaseUrl: 'http://127.0.0.1:8390', responseAuthReader: unusedResponseAuth, limiter: new ConcurrencyLimiter(4), spendReader: null, nativeProtocolOnly: true },
       reference: {
         replies: async (_bank: unknown, { bodies }: { bodies: readonly Record<string, unknown>[] }) => {
           const ok = await mockReferenceAsk()(bodies)
@@ -2582,4 +2621,90 @@ test('billing keeps decisive signed witness votes at the crowd deadline while le
   const tampered = stored(incRecord)
   tampered.outcome = 'flag'
   assert.throws(() => validateAudited(tampered, { auditedPeerId: incPeer }), /does not follow/)
+})
+
+test('fresh-prefix reference asks finish before any overlapping ask is sent, so same-batch cache warming cannot inflate firstCallCached', async () => {
+  const seed = '0123456789abcdef'
+  const skeleton = billingSkeleton(seed)
+  const plan = billingReferencePlan(skeleton)
+  const honest = mockReferenceAsk()
+  // The baseline opener's system prompt shares its nonce-led prefix with the system-edit and unchanged-prefix asks.
+  const sharedLead = skeleton.system.slice(0, 128)
+  const batches: number[][] = []
+  let cacheWarmed = false
+  const ask: BillingReferenceAsk = async (bodies, signal) => {
+    const answered = await honest(bodies, signal)
+    const keys = bodies.map((body) => {
+      const messages = body['messages'] as Array<{ role: string; content: string }>
+      return plan.asks.findIndex((entry) => JSON.stringify(entry.messages) === JSON.stringify(messages))
+    })
+    batches.push(keys)
+    // Simulate concurrent execution inside a single batch: if any overlapping non-fresh ask arrives alongside `first`,
+    // it can reach the upstream first and warm the cache on `sharedLead` before `first` is processed.
+    const hasOverlappingInBatch = bodies.some((body, idx) => {
+      const messages = body['messages'] as Array<{ role: string; content: string }>
+      const sys = messages[0]?.content ?? ''
+      const askEntry = plan.asks[keys[idx]!]
+      return sys.startsWith(sharedLead) && askEntry !== undefined && !plan.freshPrefixKeys.has(askEntry.key)
+    })
+    if (hasOverlappingInBatch) cacheWarmed = true
+    return {
+      ...answered,
+      results: answered.results.map((result, idx) => {
+        const askEntry = plan.asks[keys[idx]!]
+        const messages = bodies[idx]!['messages'] as Array<{ role: string; content: string }>
+        const sys = messages[0]?.content ?? ''
+        if (cacheWarmed && askEntry?.key === plan.first && sys.startsWith(sharedLead)) {
+          return { ...result, cachedRead: 3_800 }
+        }
+        return result
+      }),
+    }
+  }
+  const measured = await measureBillingReference({ ask, seed, ...NO_RETRY_WAIT })
+  assert.equal(measured.failure, null)
+  assert.ok(measured.count !== null && measured.count > 0)
+  assert.equal(measured.firstCallCached, 0, `same-batch cache warming must not inflate firstCallCached (batches=${JSON.stringify(batches)})`)
+  assert.ok(batches.length >= 2, `expected fresh-prefix asks to run in an earlier sequential batch, got ${JSON.stringify(batches)}`)
+  const firstBatchKeys = new Set(batches[0]!.map((idx) => plan.asks[idx]!.key))
+  assert.deepEqual([...firstBatchKeys].sort(), [...plan.freshPrefixKeys].sort())
+
+  // If Batch 1 already reports multiple providers, Batch 2 is never dispatched.
+  const multiProviderCalls: number[] = []
+  const multiProvider = await measureBillingReference({
+    seed,
+    ...NO_RETRY_WAIT,
+    ask: async (bodies, signal) => {
+      multiProviderCalls.push(bodies.length)
+      const answered = await honest(bodies, signal)
+      return {
+        ...answered,
+        results: answered.results.map((result, idx) => ({ ...result, provider: idx === 0 ? 'Provider-A' : 'Provider-B' })),
+      }
+    },
+  })
+  assert.deepEqual(multiProviderCalls, [plan.freshPrefixKeys.size])
+  assert.equal(multiProvider.count, null)
+  assert.equal(multiProvider.failure, 'the reference answered from more than one provider')
+
+  // If Batch 1 already reports an unnamed multi-provider route (`oneProvider: false`), Batch 2 is never dispatched.
+  const ambiguousCalls: number[] = []
+  const ambiguous = await measureBillingReference({
+    seed,
+    ...NO_RETRY_WAIT,
+    ask: async (bodies, signal) => {
+      ambiguousCalls.push(bodies.length)
+      const answered = await honest(bodies, signal)
+      return {
+        ...answered,
+        oneProvider: false,
+        results: answered.results.map((result) => ({ ...result, provider: null })),
+      }
+    },
+  })
+  assert.deepEqual(ambiguousCalls, [plan.freshPrefixKeys.size])
+  assert.equal(ambiguous.ambiguous, true)
+  assert.equal(ambiguous.count, null)
+  assert.deepEqual(ambiguous.asks, [])
+  assert.equal(ambiguous.failure, REFERENCE_ROUTE_AMBIGUOUS)
 })

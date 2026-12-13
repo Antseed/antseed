@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { assertBoundToSeller, carriedIntoConfirmation, decidedRecords, withoutOrphans, earliestAuditorTime, storedRequestsOf, verdictOf } from './audit-checks.js'
+import { encodeHttpResponse } from '@antseed/node'
+import { assertBoundToSeller, carriedIntoConfirmation, decidedRecords, withoutOrphans, earliestAuditorTime, storedRequestsOf, validateCheckRecordsAgainstSummary, validateStoredChecks, verdictOf } from './audit-checks.js'
+import { ConcurrencyLimiter } from './audit-concurrency.js'
+import type { ResponseAuthReader } from './response-auth-reader.js'
+import { MODEL_TOKENIZER, OTHER_TOKENIZER, PEER_ID, BACKER_ID, measuredReference, signedRecord, signedRequestBase64 } from './seller-audit.test-support.js'
 import { testBlocksSame } from './audit-test-counts.js'
 import { METHODS } from './methods/index.js'
 import { TOKENS_CHECK } from './methods/tokens/method.js'
@@ -17,7 +21,7 @@ import {
 } from './audit-checks.js'
 import { OUTPUT_CAP_RULE, outputCapCost, outputCapRequestCount, summarizeOutputCap } from './methods/output-cap/output-cap.js'
 import { OUTPUT_ECHO_RULE, outputEchoCost, outputEchoRequestCount, summarizeOutputEcho } from './methods/output-echo/output-echo.js'
-import { summarizeTokenizerPrecheck, tokenizerPrecheckCost, tokenizerPrecheckRequestCount } from './methods/tokens/tokenizer-precheck.js'
+import { TOKENIZER_PRECHECK_RULE, runTokenizerPrecheck, summarizeTokenizerPrecheck, tokenizerCrowd, tokenizerPrecheckCost, tokenizerPrecheckRequestCount } from './methods/tokens/tokenizer-precheck.js'
 
 // Pins what every reader of a check's outcome gives today, for every outcome of every check, so that moving the
 // readers onto one registry of checks changes no verdict, attribution or order.
@@ -364,4 +368,96 @@ test('a confirmation carries only records of an earlier confirmation that are fr
     ['outputEcho', 'tokenizerPrecheck'])
   // An absent pre-check is asked now, so the echo judged without it is asked again too.
   assert.deepEqual(Object.keys(withoutOrphans({ outputEcho: echo(20_000_000), outputCap: cap(20_000_000) })), ['outputCap'])
+})
+
+test('a completed tokenizer pre-check DIFF backed by a configured noncanonical alias validates in both submission and confirmer replay while input-overhead and billing witnesses stay restricted', async () => {
+  const canonical = 'claude-sonnet-5'
+  const configuredAlias = 'partner-custom-sonnet-alias-v1'
+  const reference = await measuredReference()
+  const makeSignedSeller = (peerId: string, service: string, usage: (content: string) => number) => {
+    const bodies = new Map<string, Uint8Array>()
+    const tokens = new Map<string, number>()
+    const fetchFn: typeof fetch = async (_url, init) => {
+      const headers = new Headers(init?.headers)
+      const requestId = headers.get('x-antseed-request-id')!
+      const bodyBytes = init!.body as Uint8Array
+      bodies.set(requestId, bodyBytes)
+      const parsed = JSON.parse(new TextDecoder().decode(bodyBytes)) as { messages: Array<{ content: string }> }
+      tokens.set(requestId, usage(parsed.messages[0]!.content))
+      return Response.json({ choices: [{ message: { content: 'ok' } }] }, {
+        headers: {
+          'x-antseed-request-id': requestId, 'x-antseed-input-tokens': '100', 'x-antseed-output-tokens': '10',
+          'x-antseed-total-tokens': '110', 'x-antseed-input-usd-per-million': '1', 'x-antseed-output-usd-per-million': '2',
+          'x-antseed-estimated-cost-usd': '0.00012',
+        },
+      })
+    }
+    const responseAuthReader: ResponseAuthReader = {
+      async waitForVerified(input) {
+        return {
+          requestId: input.requestId, status: 'verified',
+          responseAuth: signedRecord({ ...input, sellerPeerId: peerId, advertisedService: service }),
+          signedPreimages: {
+            encoding: 'antseed-http-codec-v1', signatureEncoding: 'antseed-response-auth-signing-v1',
+            requestBase64: signedRequestBase64(input.requestId, bodies.get(input.requestId)),
+            responseBase64: Buffer.from(encodeHttpResponse({
+              requestId: input.requestId, statusCode: 200, headers: {},
+              body: new TextEncoder().encode(JSON.stringify({ choices: [{ message: { content: 'ok' } }], usage: { prompt_tokens: tokens.get(input.requestId)!, completion_tokens: 3 } })),
+            })).toString('base64'),
+            responseAuthSigningBase64: 'AA==', requestHash: `0x${'44'.repeat(32)}`, responseHash: `0x${'55'.repeat(32)}`,
+          },
+          failureReason: null,
+        }
+      },
+      close() {},
+    }
+    return { fetchFn, responseAuthReader }
+  }
+  const auditedSeller = makeSignedSeller(PEER_ID, canonical, (content) => 40 + OTHER_TOKENIZER(content))
+  const aliasBacker = makeSignedSeller(BACKER_ID, configuredAlias, (content) => 40 + MODEL_TOKENIZER(content))
+  const backerRecord = await runTokenizerPrecheck({
+    proxyBaseUrl: 'http://127.0.0.1:8390/',
+    peerId: BACKER_ID,
+    service: configuredAlias,
+    reference,
+    responseAuthReader: aliasBacker.responseAuthReader,
+    limiter: new ConcurrencyLimiter(2),
+    fetchFn: aliasBacker.fetchFn,
+  })
+  assert.equal(backerRecord.outcome, 'match')
+  const record = await runTokenizerPrecheck({
+    proxyBaseUrl: 'http://127.0.0.1:8390/',
+    peerId: PEER_ID,
+    service: canonical,
+    reference,
+    responseAuthReader: auditedSeller.responseAuthReader,
+    limiter: new ConcurrencyLimiter(2),
+    fetchFn: auditedSeller.fetchFn,
+    crowd: async (own) => tokenizerCrowd(
+      [own.delta, backerRecord.rounds[0]!.seller[0]!.delta],
+      reference.rounds[0]!.delta!,
+      TOKENIZER_PRECHECK_RULE,
+      [],
+      [{ peerId: BACKER_ID, service: configuredAlias, ask: backerRecord.rounds[0]!.seller[0]! }],
+    ),
+  })
+  assert.equal(record.outcome, 'mismatch', record.reason ?? '')
+  const evidence = {
+    target: { peerId: PEER_ID, service: canonical },
+    reference: { referenceModel: canonical },
+    tokenizerPrecheck: JSON.parse(JSON.stringify(record)),
+  }
+  const summary = { tokenizerPrecheck: summarizeTokenizerPrecheck(record) }
+  assert.doesNotThrow(() => validateCheckRecordsAgainstSummary(evidence, summary), 'submission replay must accept configured-alias tokenizer backer')
+  assert.doesNotThrow(() => validateStoredChecks(evidence, 'confirmer'), 'confirmer replay must accept configured-alias tokenizer backer')
+  // Conversely, when `requireAuditedModel` is enabled (input-overhead and billing), the noncanonical alias is still rejected.
+  assert.throws(
+    () => assertBoundToSeller(
+      [{ signer: { peerId: BACKER_ID, service: configuredAlias }, requestIds: backerRecord.rounds[0]!.seller[0]!.base.requestIds, responseAuth: backerRecord.rounds[0]!.seller[0]!.base.responseAuth }],
+      { peerId: PEER_ID, service: canonical, serviceAliases: [canonical], model: canonical },
+      'the billing check',
+      { requireAuditedModel: true },
+    ),
+    /signed for another service/,
+  )
 })

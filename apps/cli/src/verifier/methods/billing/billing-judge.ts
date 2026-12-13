@@ -619,9 +619,9 @@ export interface FixedPrefixObservation {
  * unequal, when every first call and the full-edit call bill enough extra input over the reference's count to cover the
  * full-edit read within the prompt tolerance, the prefix is the full-edit read (`exonerated`, keeping input-overbilling
  * findings independent); insufficient extra input falls back to `min(reads, full-edit read)` for stable reads. For a
- * shared host prefix (`coveredByExtraInput === false`), first-call reads that differ across sessions use the full-edit
- * read (`unverified`) when neither the first calls nor the full-edit call bill input over the reference's count beyond
- * the prompt tolerance, while equal reads keep `min(reads, full-edit read)`. A first-call read above the full-edit read
+ * shared host prefix (`coveredByExtraInput === false`), first-call reads (whether equal or differing across sessions)
+ * use the full-edit read (`unverified`) when neither the first calls nor the full-edit call bill input over the
+ * reference's count beyond the prompt tolerance. A first-call read above the full-edit read
  * plus slack, no fresh full-edit read to bound it, an impossible full-edit read, or extra input that neither stays
  * within the reference's count nor covers the full-edit read keeps the rule above. With no read above the threshold, a
  * full-edit read billed as extra input is a prefix too, and otherwise the prefix is the largest fresh first-call or
@@ -699,7 +699,8 @@ export function evaluateFixedPrefixExoneration(
   // Seller-only preamble (equal or unequal partial opener hits): run the fresh full-edit plausibility and per-call
   // extra-input coverage check before the stable-read early return, so equal partial opener hits on a fully billed
   // seller-only preamble still get the full-edit prefix (`exonerated`, keeping INFLATED_INPUT independent). Shared
-  // host prefixes and insufficient extra input fall through to the conservative `min(reads, full-edit)` limit.
+  // host prefixes fall through to the shared-prefix partial-hit check below, and insufficient extra input falls
+  // through to the conservative `min(reads, full-edit)` limit.
   if (plausibleFullEdit !== null && coveredByExtraInput === true) {
     const calls = [...input.firstCalls, plausibleFullEdit.call]
     const billedAsExtra = calls.every((observation) => (
@@ -712,9 +713,11 @@ export function evaluateFixedPrefixExoneration(
     const status = coveredByExtraInput === true ? 'exonerated' : 'unverified'
     return { ...base, ...conditions, status, honestFixedPrefix: prefix }
   }
-  // Partial hits on a shared host prefix (`coveredByExtraInput === false`): first-call reads that differ, each within
-  // a possible fresh full-edit read, with no call billing input over the reference's count beyond tolerance (`unverified`).
-  if (plausibleFullEdit !== null && stableAcrossSessions === false && coveredByExtraInput === false) {
+  // Partial hits on a shared host prefix (`coveredByExtraInput === false`), whether opener reads are equal or differ:
+  // each opener within a plausible fresh full-edit read, with no call billing input over the reference's count beyond
+  // tolerance (`unverified`). An oversized full-edit read (`plausibleFullEdit === null`) or over-reference billing
+  // falls through to the conservative `min(reads, full-edit)` / strict rule below.
+  if (plausibleFullEdit !== null && stableAcrossSessions !== null && coveredByExtraInput === false) {
     const calls = [...input.firstCalls, plausibleFullEdit.call]
     const billedAsCounted = calls.every((observation) => observation.refPrompt !== null && !overLine(observation.total, observation.refPrompt, rule))
     if (billedAsCounted) return { ...base, ...conditions, status: 'unverified', honestFixedPrefix: plausibleFullEdit.read }
@@ -1467,10 +1470,10 @@ export function billingJudgeFingerprint(): Record<string, unknown> {
       })
       return [result.status, result.honestFixedPrefix]
     }),
-    // Partial hits on a shared host prefix, each guard on its own: first-call reads that differ within a possible fresh
-    // full-edit read are accepted; equal reads keep their own prefix; a read above the full-edit read, a full-edit read
-    // above what any first call, the full-edit call or its edited call sent, input billed over the reference's count, or
-    // a single read above the threshold is not.
+    // Partial hits on a shared host prefix, each guard on its own: equal or differing first-call reads within a
+    // plausible fresh full-edit read and within-reference billing are accepted; a read above the full-edit read, a
+    // full-edit read above what any first call, the full-edit call or its edited call sent, input billed over the
+    // reference's count, or a single read above the threshold is not.
     partialPrefix: SAMPLE_PARTIAL_PREFIXES.map(({ reads, opener, full }) => {
       const result = evaluateFixedPrefixExoneration({
         firstCalls: reads.map((read, index) => ({ id: `s${index}#1`, read, total: opener[0], refPrompt: opener[1] })),
@@ -1646,6 +1649,8 @@ const SAMPLE_PARTIAL_PREFIXES: ReadonlyArray<{
   { reads: [1_536, 3_600, 3_072], opener: [9_072, 6_000], full: { read: 3_072, total: 10_072, refPrompt: 7_000, basisSent: 10_072 } },
   { reads: [1_536, 1_536, 1_536], opener: [9_072, 6_000], full: { read: 3_072, total: 10_072, refPrompt: 7_000, basisSent: 10_072 } },
   { reads: [1_536, 1_536, 1_536], opener: [7_600, 6_000], full: { read: 3_072, total: 10_072, refPrompt: 7_000, basisSent: 10_072 } },
+  { reads: [1_536, 1_536, 1_536], opener: [6_000, 6_000], full: { read: 3_072, total: 7_000, refPrompt: 7_000, basisSent: 7_000 } },
+  { reads: [1_536, 1_536, 1_536], opener: [6_000, 6_000], full: { read: 9_000, total: 9_000, refPrompt: 9_000, basisSent: 9_000 } },
 ]
 
 function sampleUsage(totalInput: number, cachedRead: number, outputTokens: number): BillingCallUsage {

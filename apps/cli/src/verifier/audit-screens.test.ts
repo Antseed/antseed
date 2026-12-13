@@ -114,6 +114,7 @@ function envFor(model: string) {
       responseAuthReader: { waitForVerified: async () => { throw new Error('no seller is asked here') }, close() {} } as ResponseAuthReader,
       limiter: questions,
       requestTimeoutMs: 1_000,
+      nativeProtocolOnly: true,
     },
     reference,
     limiters: { reference: shared },

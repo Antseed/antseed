@@ -5,7 +5,7 @@ import { auditedServiceNames } from '../../audited-models.js'
 import type { AuditTaskLimiter } from '../../audit-concurrency.js'
 import { costOfRequests, paidDispatchedRequests, requestCountOf, type AuditCostSummaryV1, type PaidRequest } from '../../proxy-evidence.js'
 import type { ResponseAuthReader } from '../../response-auth-reader.js'
-import { isReplayWitnessService, type ReplayAuditedModel } from '../shared/audited-model.js'
+import { isReplayWitnessReply, isReplayWitnessService, type ReplayAuditedModel } from '../shared/audited-model.js'
 import { createCrowdDeadline, createCrowdVoteCache } from '../shared/crowd-votes.js'
 import { runOffClock, type SellerClock } from '../shared/seller-clock.js'
 import { sellerAskInput, type SignedSellerRequestInput } from '../shared/signed-seller-request.js'
@@ -130,7 +130,6 @@ export type InputOverheadOutcome = 'clean' | 'inflated' | 'inconclusive'
 export interface InputOverheadReferenceAskV1 {
   inputTokens: number | null
   cachedInput: boolean
-  cache?: Readonly<Record<string, number>>
   provider: string | null
 }
 
@@ -253,11 +252,14 @@ export function isInputOverheadText(text: unknown, rule: InputOverheadRule = INP
   return text.split('\n').every((line) => line.length > 0 && isSafeProbe(` ${line}`))
 }
 
-function sanitizeInputOverheadReferenceProviders(reference: InputOverheadReferenceV1): InputOverheadReferenceV1 {
+function sanitizeInputOverheadReference(reference: InputOverheadReferenceV1): InputOverheadReferenceV1 {
   const sanitizeProvider = createProviderLabelSanitizer()
-  const asks = reference.asks.map((ask) => {
+  const asks = reference.asks.map((ask): InputOverheadReferenceAskV1 => {
     const safe = sanitizeProvider(ask.provider)
-    return safe === ask.provider ? ask : { ...ask, provider: safe }
+    const hasCache = Object.hasOwn(ask, 'cache')
+    return !hasCache && safe === ask.provider
+      ? ask
+      : { inputTokens: ask.inputTokens, cachedInput: ask.cachedInput === true, provider: safe }
   })
   const changed = asks.some((ask, index) => ask !== reference.asks[index])
   return changed ? { ...reference, asks } : reference
@@ -291,7 +293,6 @@ export async function measureInputOverheadReference(input: {
     const asks = asked.results.map((result): InputOverheadReferenceAskV1 => ({
       inputTokens: result.inputTokens,
       cachedInput: result.cachedInput === true,
-      ...(result.cache && Object.keys(result.cache).length > 0 ? { cache: { ...result.cache } } : {}),
       provider: sanitizeProvider(result.provider),
     }))
     const ambiguous = asked.oneProvider === false && asks.every((ask) => ask.provider === null)
@@ -501,7 +502,7 @@ export async function runInputOverhead(input: SellerAskInput & {
   const stop = input.clock?.signal ?? input.signal
   const sellerInput: SellerAskInput = { ...input, ...(stop ? { signal: stop } : {}) }
   const seller: TokenizerSellerRequestV1[] = []
-  const reference = sanitizeFailedReference(sanitizeInputOverheadReferenceProviders(await input.reference()), {
+  const reference = sanitizeFailedReference(sanitizeInputOverheadReference(await input.reference()), {
     onFailure: input.onFailure,
     onDebugFailure: input.onDebugFailure,
     label: 'reference',
@@ -667,10 +668,7 @@ export function createInputOverheadScreen<Settings>(input: {
           // A shared ask that ended without a measure is asked again, once.
           const resolved = (await votes.resolve(peer, inTime, () => askAfresh(peer, other))) ?? { seller: other, request: null }
           // A cached reply asked or signed under an operator-configured alias replay will not recognize cannot vote.
-          if (resolved.request && (
-            !isReplayWitnessService(resolved.seller.service, audited)
-            || !isReplayWitnessService(resolved.request.responseAuth?.record?.advertisedService, audited)
-          )) {
+          if (resolved.request && !isReplayWitnessReply(resolved.seller.service, resolved.request.responseAuth?.record?.advertisedService, audited)) {
             return { seller: other, request: null }
           }
           return resolved
@@ -822,6 +820,11 @@ export function validateInputOverhead(
   const reference = record.reference
   if (!reference || typeof reference !== 'object') throw new Error('input overhead check has no long text')
   if (!isInputOverheadText(reference.text, rule)) throw new Error('input overhead check asks a text the rule does not')
+  if (!Array.isArray(reference.asks) || reference.asks.some((ask) => (
+    !ask || typeof ask !== 'object' || typeof ask.cachedInput !== 'boolean' || Object.hasOwn(ask, 'cache')
+  ))) {
+    throw new Error('input overhead check: reference asks are not well formed')
+  }
   const count = reference.ambiguous === true ? null : referenceCount(reference.asks, rule).count
   if (count !== reference.count) throw new Error('input overhead check: the reference\'s count does not follow from its asks')
   if (record.seller.length > rule.sellerAsks) throw new Error('input overhead check asked the seller more often than the rule allows')

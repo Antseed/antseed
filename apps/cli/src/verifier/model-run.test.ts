@@ -35,6 +35,7 @@ import { mockBuyerProxy, mockReferenceAsk, sellerWallet } from './methods/billin
 import { INPUT_OVERHEAD_RULE, createInputOverheadScreen, measureInputOverheadReference } from './methods/input-overhead/input-overhead.js'
 import { waitUnlessStopped } from './methods/shared/signed-seller-request.js'
 import { INPUT_OVERHEAD_CHECK, boundedProbeClock } from './methods/input-overhead/method.js'
+import { createIdleBudgetTracker } from './methods/shared/seller-clock.js'
 import type { SellerAudit } from './audit-method.js'
 import { writeJsonAtomic } from './atomic-files.js'
 import { kbfAuditBatches } from './kbf-batching.js'
@@ -1618,7 +1619,9 @@ async function auditWithBilling(t: TestContext, options: {
   resume?: ModelVerificationResumeInput
   auditId?: string
 }) {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.parse('2026-12-01T00:00:00.000Z') })
+  const baseNow = Date.parse('2026-12-01T00:00:00.000Z')
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: baseNow })
+  t.mock.method(performance, 'now', () => Date.now() - baseNow)
   const directory = await mkdtemp(join(tmpdir(), 'antseed-verifier-billing-clock-'))
   try {
     const service = 'GPT-5.6-SOL'
@@ -1887,7 +1890,9 @@ test('sellerOfferTerms and auditableSellers prefer healthy native billing protoc
 })
 
 test('a slow input overhead reference after the tokenizer pre-check\'s requests leaves a fast seller its question batches', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.parse('2026-12-01T00:00:00.000Z') })
+  const baseNow = Date.parse('2026-12-01T00:00:00.000Z')
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: baseNow })
+  t.mock.method(performance, 'now', () => Date.now() - baseNow)
   const directory = await mkdtemp(join(tmpdir(), 'antseed-verifier-overhead-clock-'))
   try {
     const auditMaxTimeoutMs = 10 * 60_000
@@ -2392,7 +2397,9 @@ test('native billing preflight holds the buyer-billed price to the cap when the 
 })
 
 test('a slow long input-overhead probe stays off the parent audit total clock so the first question batch still has its time', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.parse('2026-12-01T00:00:00.000Z') })
+  const baseNow = Date.parse('2026-12-01T00:00:00.000Z')
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: baseNow })
+  t.mock.method(performance, 'now', () => Date.now() - baseNow)
   const directory = await mkdtemp(join(tmpdir(), 'antseed-verifier-overhead-total-'))
   try {
     const auditTimeoutMs = 5 * 60_000
@@ -2680,4 +2687,101 @@ test('billing witness selection gates only on the planned native route price, ig
     auditableSellers([aboveCapChatInCapMessages, inCapChatAboveCapMessages, unpricedNativePeer], [model], policy, 'billing').map((entry) => entry.peerId),
     [aboveCapChatInCapMessages.peerId],
   )
+})
+
+test('createIdleBudgetTracker measures elapsed idle time monotonically even when the wall clock steps backward', async () => {
+  const realDateNow = Date.now
+  let wallOffsetMs = 0
+  Date.now = () => realDateNow() + wallOffsetMs
+  let expiredAt: number | null = null
+  const tracker = createIdleBudgetTracker(120, () => { expiredAt = performance.now() })
+  try {
+    tracker.start()
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    // Step the wall clock backward by 60 seconds during an unanswered try.
+    wallOffsetMs = -60_000
+    tracker.finish(false)
+    // The next try must receive only the ~60ms remaining idle budget, not 60,060ms.
+    const restartAt = performance.now()
+    tracker.start()
+    await new Promise((resolve) => setTimeout(resolve, 180))
+    assert.ok(expiredAt !== null, 'idle budget tracker must expire within the remaining monotonic budget after a backward wall-clock jump')
+    assert.ok(expiredAt - restartAt < 180, `expired too late: ${expiredAt - restartAt}ms`)
+  } finally {
+    tracker.close()
+    Date.now = realDateNow
+  }
+})
+
+test('LazyAuditDeadline measures elapsed total audit time monotonically even when the wall clock steps backward', async (t) => {
+  const baseNow = Date.parse('2026-12-01T00:00:00.000Z')
+  let wallOffsetMs = 0
+  let monotonicMs = 0
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: baseNow })
+  t.mock.method(Date, 'now', () => baseNow + monotonicMs + wallOffsetMs)
+  t.mock.method(performance, 'now', () => monotonicMs)
+  const advance = (ms: number) => {
+    monotonicMs += ms
+    t.mock.timers.tick(ms)
+  }
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-verifier-max-monotonic-'))
+  try {
+    const service = 'GPT-5.6-SOL'
+    const target = peer()
+    let calls = 0
+    // Start the total clock with a 6-minute pre-check ask (within 10-minute idle), step the wall clock backward
+    // by 30 minutes, finish the ask (resetting idle to 10 minutes), then pause off-clock for 1 minute:
+    // the total clock must subtract monotonic elapsed time (6m, leaving 6m of the 12m total budget) rather than
+    // inflating `maxLeftMs` from the backward wall-clock jump, so the 7-minute question batch aborts on max time.
+    const tokenizerPrecheck = {
+      ready: async () => null,
+      check: async (_seller: unknown, _bank: unknown, clock: SellerClock) => {
+        clock.start()
+        advance(6 * 60_000)
+        wallOffsetMs = -30 * 60_000
+        clock.finish(true)
+        await clock.offClock!(async () => {
+          advance(60_000)
+        })
+        return null
+      },
+    }
+    const fetchFn: typeof fetch = async (_url, init) => {
+      calls += 1
+      advance(7 * 60_000)
+      if (init?.signal?.aborted) throw new DOMException('aborted', 'AbortError')
+      const body = JSON.parse(new TextDecoder().decode(init!.body as Uint8Array)) as Record<string, unknown>
+      const requestId = new Headers(init?.headers).get('x-antseed-request-id')!
+      return Response.json({
+        choices: [{ message: { content: correctAnswers(body) }, finish_reason: 'stop' }],
+        usage: { completion_tokens: 20, completion_tokens_details: { reasoning_tokens: 0 } },
+      }, { headers: { 'x-antseed-request-id': requestId } })
+    }
+    const result = await verifyModelTarget({
+      context: {
+        proxy: { baseUrl: 'http://127.0.0.1:8377', statePath: join(directory, 'buyer.state.json'), pid: process.pid, peers: [target] },
+        evidenceDir: directory,
+        requestTimeoutMs: 2 * 60 * 60_000,
+        auditTimeoutMs: 10 * 60_000,
+        auditMaxTimeoutMs: 12 * 60_000,
+        responseAuthReader: verifiedReader(),
+        batchConcurrency: 1,
+        batchConcurrencyPromotionLatencyMs: 30_000,
+        batchLimiter: new ConcurrencyLimiter(1),
+        fetchFn,
+        sleepFn: async () => undefined,
+        tokenizerPrecheck: tokenizerPrecheck as never,
+      },
+      target,
+      service,
+      reference: reference(10),
+    })
+    if (result.status === 'SKIPPED') throw new Error(`unexpected skip: ${result.reason}`)
+    assert.equal(result.status, 'UNDETERMINED')
+    assert.match(result.outcomeReason?.summary ?? '', /seller audit reached its time limit of/)
+    assert.equal(calls, 1)
+  } finally {
+    t.mock.timers.reset()
+    await rm(directory, { recursive: true, force: true })
+  }
 })

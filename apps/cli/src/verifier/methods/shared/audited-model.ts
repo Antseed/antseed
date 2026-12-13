@@ -44,3 +44,15 @@ export function isReplayWitnessService(service: unknown, audited: ReplayAuditedM
     ...(audited.service !== undefined ? { service: audited.service } : {}),
   })
 }
+
+/**
+ * Whether a cached witness reply's requested service and signed advertised service both pass
+ * replay admission for `audited` (`isReplayWitnessService`).
+ */
+export function isReplayWitnessReply(
+  requestedService: unknown,
+  signedService: unknown,
+  audited: ReplayAuditedModel,
+): boolean {
+  return isReplayWitnessService(requestedService, audited) && isReplayWitnessService(signedService, audited)
+}

@@ -10,7 +10,7 @@ import { costOfRequests, paidDispatchedRequests, requestCountOf, type AuditCostS
 import type { ResponseAuthReader } from '../../response-auth-reader.js'
 import { DEFAULT_SPEND_WAIT_TIMEOUT_MS, type RequestSpendReader } from '../../spend-reader.js'
 import { isDiscoveryMember, isDiscoveryPrefill, settingLevel } from '../../audit-thinking.js'
-import { isReplayWitnessService, type ReplayAuditedModel } from '../shared/audited-model.js'
+import { isReplayWitnessReply, isReplayWitnessService, type ReplayAuditedModel } from '../shared/audited-model.js'
 import { createCrowdDeadline, createCrowdVoteCache } from '../shared/crowd-votes.js'
 import { isRecord, parseObject, type OutputRequestThinking } from '../shared/output-usage.js'
 import { runOffClock, type SellerClock } from '../shared/seller-clock.js'
@@ -556,28 +556,74 @@ export async function measureBillingReference(input: {
   const limit = AbortSignal.timeout(timeLimitMs)
   const empty = (failure: string, upstream: unknown = null): BillingReferenceV1 => ({ upstream, seed, asks: [], count: null, firstCallCached: 0, failure: failure.slice(0, 300) })
   try {
-    const asked = await askReferenceWithRetries(input.ask, plan.asks.map((ask) => referenceBody(ask.messages)), {
-      signal: limit,
-      retryDelayMs: input.retryDelayMs ?? REFERENCE_RETRY_DELAY_MS,
-    })
-    if (!asked) return empty(`the reference did not answer within ${timeLimitMs}ms`)
-    if (asked.results.length !== plan.asks.length) return empty('the reference did not answer every ask', asked.upstream)
+    // Isolate cold/fresh-prefix asks (`first`, full edit) in a first sequential batch that finishes (including retries)
+    // before dispatching any ask sharing their nonce-led system prompt (system edit, unchanged prefix), so concurrent
+    // asks in the same batch cannot warm the reference's cache and inflate `firstCallCached`.
+    const freshIndices: number[] = []
+    const restIndices: number[] = []
+    for (const [index, ask] of plan.asks.entries()) {
+      ;(plan.freshPrefixKeys.has(ask.key) ? freshIndices : restIndices).push(index)
+    }
+    const results: ReferenceAnswers['results'][number][] = new Array(plan.asks.length)
+    const retried: boolean[] = new Array(plan.asks.length).fill(false)
+    let upstream: unknown = null
+    let oneProvider: boolean | undefined
+    const retryDelayMs = input.retryDelayMs ?? REFERENCE_RETRY_DELAY_MS
+    const runBatch = async (indices: readonly number[]): Promise<BillingReferenceV1 | null> => {
+      if (indices.length === 0) return null
+      const asked = await askReferenceWithRetries(input.ask, indices.map((index) => referenceBody(plan.asks[index]!.messages)), {
+        signal: limit,
+        retryDelayMs,
+      })
+      if (!asked) return empty(`the reference did not answer within ${timeLimitMs}ms`)
+      if (asked.results.length !== indices.length) return empty('the reference did not answer every ask', asked.upstream)
+      upstream ??= asked.upstream
+      if (asked.oneProvider === false) oneProvider = false
+      else if (oneProvider === undefined && asked.oneProvider !== undefined) oneProvider = asked.oneProvider
+      for (const [position, index] of indices.entries()) {
+        results[index] = asked.results[position]!
+        retried[index] = asked.retried[position] === true
+      }
+      return null
+    }
     const sanitizeProvider = input.sanitizeProvider ?? createProviderLabelSanitizer()
-    const asks = plan.asks.map((ask, index): BillingReferenceAskV1 => {
-      const result = asked.results[index]!
+    const toStoredAsk = (index: number): BillingReferenceAskV1 => {
+      const result = results[index]!
       return {
-        key: ask.key,
+        key: plan.asks[index]!.key,
         inputTokens: isCount(result.inputTokens) ? result.inputTokens : null,
         cachedRead: isCount(result.cachedRead) ? result.cachedRead : null,
         provider: sanitizeProvider(result.provider),
-        ...(asked.retried[index] ? { retried: true as const } : {}),
+        ...(retried[index] ? { retried: true as const } : {}),
       }
-    })
-    const ambiguous = asked.oneProvider === false && asks.every((ask) => ask.provider === null)
-    const stored: BillingReferenceV1 = { upstream: asked.upstream, seed, asks, ...(ambiguous ? { ambiguous: true as const } : {}), count: null, firstCallCached: 0, failure: null }
+    }
+    const freshAbort = await runBatch(freshIndices)
+    if (freshAbort) return freshAbort
+    const freshAsksByIndex = new Map(freshIndices.map((index) => [index, toStoredAsk(index)] as const))
+    const freshAsks = freshIndices.map((index) => freshAsksByIndex.get(index)!)
+    const freshProviders = new Set(freshAsks.map((ask) => ask.provider).filter((provider): provider is string => provider !== null))
+    if (freshProviders.size > 1) {
+      return { upstream, seed, asks: freshAsks, count: null, firstCallCached: 0, failure: REFERENCE_MULTIPLE_PROVIDERS }
+    }
+    if (oneProvider === false && freshAsks.every((ask) => ask.provider === null)) {
+      return { upstream, seed, asks: [], ambiguous: true as const, count: null, firstCallCached: 0, failure: REFERENCE_ROUTE_AMBIGUOUS }
+    }
+    const freshFailed = freshIndices.some((index) => !countsInput(results[index]!))
+    if (freshFailed) {
+      const rawFreshFailure = freshIndices.map((index) => results[index]!.failure).find((failure) => failure) ?? null
+      const safeFreshFailure = rawFreshFailure !== null
+        ? sanitizeReferenceFailure(rawFreshFailure, { onFailure: input.onFailure, onDebugFailure: input.onDebugFailure, label: 'reference' })
+        : null
+      return empty(safeFreshFailure ?? 'the reference reported no input tokens on an ask', upstream)
+    }
+    const restAbort = await runBatch(restIndices)
+    if (restAbort) return restAbort
+    const asks = plan.asks.map((_ask, index) => freshAsksByIndex.get(index) ?? toStoredAsk(index))
+    const ambiguous = oneProvider === false && asks.every((ask) => ask.provider === null)
+    const stored: BillingReferenceV1 = { upstream, seed, asks, ...(ambiguous ? { ambiguous: true as const } : {}), count: null, firstCallCached: 0, failure: null }
     const counted = withReferenceCount(stored, plan)
     if (counted.count !== null || ambiguous) return counted
-    const rawAskFailure = asked.results.find((result) => result.failure)?.failure ?? null
+    const rawAskFailure = results.find((result) => result.failure)?.failure ?? null
     const safeAskFailure = rawAskFailure !== null
       ? sanitizeReferenceFailure(rawAskFailure, { onFailure: input.onFailure, onDebugFailure: input.onDebugFailure, label: 'reference' })
       : null
@@ -1101,7 +1147,7 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
 }): Promise<BillingV1> {
   const rule = input.rule ?? BILLING_RULE
   const stop = input.clock?.signal ?? input.signal
-  const now = input.now ?? Date.now
+  const now = input.now ?? (() => performance.now())
   const pause = input.pause ?? waitUnlessStopped
   const gapMs = input.gapMs ?? (() => (rule.gapRangeS[0] * 1000) + randomInt(Math.max(1, (rule.gapRangeS[1] - rule.gapRangeS[0]) * 1000 + 1)))
   const protocols = [...new Set(input.protocols ?? [])].sort()
@@ -1156,7 +1202,7 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
         // The pause is the check's own wait, so it is off the audit's total time too.
         if (lastEnded !== null) await runOffClock(input.clock, () => pause(gapMs(), stop))
         if (stop?.aborted) break
-        const gapS = lastEnded === null ? null : Math.round((now() - lastEnded) / 100) / 10
+        const gapS = lastEnded === null ? null : Math.max(0, Math.round((now() - lastEnded) / 100) / 10)
         const first = planned.id === 'g1' && plannedCall.call === 1
         if (first && input.onFirstCallStart) {
           let resolve: (first: BillingFirstCall) => void = () => {}
@@ -1479,10 +1525,7 @@ export function createBillingScreen<Settings>(input: BillingTiming & {
           // A shared vote that ended without a measure is asked again, once.
           const resolved = (await votes.resolve(peer, inTime, () => askAfresh(peer, other))) ?? unanswered
           // A cached reply asked or signed under an operator-configured alias replay will not recognize cannot vote.
-          if (resolved.request && (
-            !isReplayWitnessService(resolved.service, audited)
-            || !isReplayWitnessService(resolved.request.responseAuth?.record?.advertisedService, audited)
-          )) {
+          if (resolved.request && !isReplayWitnessReply(resolved.service, resolved.request.responseAuth?.record?.advertisedService, audited)) {
             return unanswered
           }
           return resolved
@@ -2058,6 +2101,7 @@ export function billingFingerprint(): Record<string, unknown> {
     asks: plan.asks.map((ask, index) => ({ key: ask.key, inputTokens: 100 + index * 37, cachedRead: index === 2 ? 64 : null, provider: 'Provider-A' })),
   }
   const counted = withReferenceCount(reference, plan)
+  const { prompts, keptPrompts } = referenceMapsFromPlan(counted, plan)
   // The same asks with a large read on the first call's ask, asked again, and on asks that share a prefix with an
   // earlier one: only the full-edit ask's read, asked once, is the reference's own first-call cache.
   const fullEdit = plan.formulas.get('x1#6')!.plus[0]!
@@ -2088,10 +2132,10 @@ export function billingFingerprint(): Record<string, unknown> {
     ])]),
     referencePlan: plan.asks.map((ask) => ask.key),
     formulas: [...plan.formulas].map(([id, formula]) => [id, formula.plus, formula.minus]),
-    referenceCounts: [counted.count, counted.firstCallCached, [...billingReferencePrompts(counted)]],
+    referenceCounts: [counted.count, counted.firstCallCached, [...prompts]],
     // How each partial edit's unchanged prefix is counted, and what the sample counts give for it.
     keptFormulas: [...plan.keptFormulas].map(([id, formula]) => [id, formula.plus, formula.minus]),
-    referenceKept: [...billingReferenceKept(counted)],
+    referenceKept: [...keptPrompts],
     freshPrefixKeys: [...plan.freshPrefixKeys],
     retriedReference: [retried.count, retried.firstCallCached],
     // The request ID of each try of a call (`billingProbeRequestId`), under two secrets: what says whether a signed

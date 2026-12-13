@@ -1314,10 +1314,11 @@ test('the fingerprint is JSON, deterministic, and pins what the judge decides on
   assert.deepEqual(prefixes.slice(-4, -2), [['none', 1_024], ['none', 0]])
   // Partial hits on a shared host prefix within the fresh full-edit read are allowed; an opener above it still fails.
   assert.deepEqual(prefixes.slice(-2), [['unverified', 3_072], ['failed', 0]])
-  // Each partial-hit guard on its own: accepted, equal reads on their own prefix, every guard that refuses, then seller-only preamble partial hits (including equal partial openers).
+  // Each partial-hit guard on its own: accepted (unequal and equal shared host prefix), every guard that refuses, then seller-only preamble partial hits and equal shared-prefix/oversized-full-edit controls.
   assert.deepEqual(fingerprint['partialPrefix'], [
-    ['unverified', 3_072], ['unverified', 3_072], ['failed', 0], ['failed', 0], ['failed', 0], ['failed', 0], ['failed', 0], ['failed', 0], ['failed', 0],
+    ['unverified', 3_072], ['unverified', 5_000], ['failed', 0], ['failed', 0], ['failed', 0], ['failed', 0], ['failed', 0], ['failed', 0], ['failed', 0],
     ['exonerated', 3_072], ['failed', 0], ['exonerated', 3_072], ['exonerated', 1_536],
+    ['unverified', 3_072], ['unverified', 1_536],
   ])
   // Three votes off the reference that no group of two within the line of each other outnumbers: still backed;
   // unread votes that could overturn the tally leave it unbacked, while a single unread with no dissenters stays backed.
@@ -1861,19 +1862,34 @@ test('a full-edit read bounds partial first-call hits only up to what every firs
   assert.ok(codes(judged).has('READ_PAST_EDIT'), label)
 })
 
-test('equal first-call reads keep the smaller of the reads and the full-edit read as their prefix, so a larger full-edit read is past the edit', () => {
+test('equal first-call reads accept a plausible within-reference full-edit read, while an oversized or over-reference full-edit read keeps the opener limit and flags READ_PAST_EDIT', () => {
+  // Plausible within-reference full-edit read (5,000 <= every opener prompt 6,000 and full-edit prompt 7,000): accepted as the shared host prefix.
+  const plausible = evaluateOpeners([3_072, 3_072, 3_072], { id: 'x0#6', read: 5_000, total: 7_000, refPrompt: 7_000, basisSent: 7_000 })
+  assert.deepEqual(prefixOutcome(plausible), ['unverified', 5_000], JSON.stringify(plausible))
+
+  // Oversized full-edit read (9,000 > opener prompt 6,000) and over-reference full-edit billing keep the opener prefix (3,072).
   for (const fullEdit of [
-    { id: 'x0#6', read: 5_000, total: 7_000, refPrompt: 7_000, basisSent: 7_000 },
     { id: 'x0#6', read: 9_000, total: 9_000, refPrompt: 9_000, basisSent: 9_000 },
+    { id: 'x0#6', read: 5_000, total: 7_500, refPrompt: 7_000, basisSent: 7_000 },
   ]) {
     const stable = evaluateOpeners([3_072, 3_072, 3_072], fullEdit)
     assert.deepEqual(prefixOutcome(stable), ['unverified', 3_072], JSON.stringify(stable))
   }
 
-  for (const fullRead of [5_000, null]) {
-    const { input, fullEditPrompt } = canaryWithReads((whole) => ({ 'g0#1': 3_072, 'g1#1': 3_072, 'x0#1': 3_072, 'x0#6': fullRead ?? whole }))
+  // In a full canary: plausible F = 5,000 stays unverified with no READ_PAST_EDIT and measured cache; full-prompt read (> opener prompts) keeps 3,072 and flags READ_PAST_EDIT.
+  {
+    const { input } = canaryWithReads(() => ({ 'g0#1': 3_072, 'g1#1': 3_072, 'x0#1': 3_072, 'x0#6': 5_000 }))
     const judged = judgeBillingCanary(input)
-    const label = `${fullRead ?? fullEditPrompt}: ${JSON.stringify(judged.fixedPrefix)} ${JSON.stringify(judged.findings)}`
+    const label = `5000: ${JSON.stringify(judged.fixedPrefix)} ${JSON.stringify(judged.findings)}`
+    assert.equal(judged.fixedPrefix.status, 'unverified', label)
+    assert.equal(judged.fixedPrefix.honestFixedPrefix, 5_000, label)
+    assert.deepEqual(calls(judged, 'READ_PAST_EDIT'), [], label)
+    assert.equal(judged.cache.verdict, 'measured', label)
+  }
+  {
+    const { input, fullEditPrompt } = canaryWithReads((whole) => ({ 'g0#1': 3_072, 'g1#1': 3_072, 'x0#1': 3_072, 'x0#6': whole }))
+    const judged = judgeBillingCanary(input)
+    const label = `${fullEditPrompt}: ${JSON.stringify(judged.fixedPrefix)} ${JSON.stringify(judged.findings)}`
     assert.equal(judged.fixedPrefix.honestFixedPrefix, 3_072, label)
     assert.deepEqual(calls(judged, 'READ_PAST_EDIT'), ['x0#6'], label)
     assert.equal(judged.cache.verdict, 'impossible-usage', label)
@@ -1954,4 +1970,30 @@ test('equal partial opener hits on a fully billed seller-only preamble use the f
   assert.ok(!codes(judged).has('FIRST_CALL_READ'), JSON.stringify(judged.findings))
   assert.ok(!judged.diffFindings.includes('READ_PAST_EDIT'), JSON.stringify(judged.diffFindings))
   assert.notEqual(judged.outcome, 'flag', `unbacked seller-only preamble must not trigger uncorroborated cache flag: ${judged.reason}`)
+})
+
+test('equal partial opener hits on a shared host prefix bounded by a fresh full-edit read stay unverified without impossible-usage while an oversized full-edit read still flags', () => {
+  // Equal partial opener hits (1,536 / 1,536 / 1,536) on a 3,072 shared host prefix with fresh F = 3,072 and within-reference billing.
+  const equalPartial = evaluateOpeners([1_536, 1_536, 1_536], { id: 'x0#6', read: 3_072, total: 7_000, refPrompt: 7_000, basisSent: 7_000 })
+  assert.equal(equalPartial.coveredByExtraInput, false)
+  assert.equal(equalPartial.stableAcrossSessions, true)
+  assert.equal(equalPartial.boundedByFullEdit, true)
+  assert.deepEqual(prefixOutcome(equalPartial), ['unverified', 3_072], JSON.stringify(equalPartial))
+
+  const { input } = canaryWithReads(() => ({ 'g0#1': 1_536, 'g1#1': 1_536, 'x0#1': 1_536, 'x0#6': 3_072 }))
+  const judged = judgeBillingCanary(input)
+  assert.equal(judged.fixedPrefix.status, 'unverified', JSON.stringify(judged.fixedPrefix))
+  assert.equal(judged.fixedPrefix.honestFixedPrefix, 3_072, JSON.stringify(judged.fixedPrefix))
+  assert.deepEqual(calls(judged, 'READ_PAST_EDIT'), [], JSON.stringify(judged.findings))
+  assert.notEqual(judged.cache.verdict, 'impossible-usage', JSON.stringify(judged.cache))
+  assert.equal(judged.outcome, 'clean', judged.reason ?? '')
+
+  // Control: oversized F larger than opener prompts keeps the conservative opener prefix and still marks x0#6 impossible-usage.
+  const oversized = evaluateOpeners([1_536, 1_536, 1_536], { id: 'x0#6', read: 9_000, total: 9_000, refPrompt: 9_000, basisSent: 9_000 })
+  assert.deepEqual(prefixOutcome(oversized), ['unverified', 1_536], JSON.stringify(oversized))
+  const { input: oversizedInput } = canaryWithReads((whole) => ({ 'g0#1': 1_536, 'g1#1': 1_536, 'x0#1': 1_536, 'x0#6': whole }))
+  const judgedOversized = judgeBillingCanary(oversizedInput)
+  assert.equal(judgedOversized.fixedPrefix.honestFixedPrefix, 1_536)
+  assert.deepEqual(calls(judgedOversized, 'READ_PAST_EDIT'), ['x0#6'])
+  assert.equal(judgedOversized.cache.verdict, 'impossible-usage')
 })

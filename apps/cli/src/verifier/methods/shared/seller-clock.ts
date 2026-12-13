@@ -55,7 +55,7 @@ export function createIdleBudgetTracker(idleMs: number, onExpire: () => void): I
   const arm = (): void => {
     clear()
     if (closed) return
-    runningSince = Date.now()
+    runningSince = performance.now()
     timer = setTimeout(() => {
       timer = null
       if (!closed) onExpire()
@@ -73,7 +73,7 @@ export function createIdleBudgetTracker(idleMs: number, onExpire: () => void): I
       if (inFlight === 0) return
       inFlight -= 1
       if (answered) idleLeftMs = idleMs
-      else idleLeftMs = Math.max(0, idleLeftMs - (Date.now() - runningSince))
+      else idleLeftMs = Math.max(0, idleLeftMs - Math.max(0, performance.now() - runningSince))
       if (inFlight > 0) arm()
       else clear()
     },

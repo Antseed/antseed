@@ -3,7 +3,6 @@ import { join } from 'node:path'
 import Database from 'better-sqlite3'
 import { SPEND_ATTRIBUTION_DB_FILE } from '../proxy/spend-attribution.js'
 import { waitUnlessStopped } from './methods/shared/signed-seller-request.js'
-import { sleep } from './utils.js'
 
 /** How long `waitForSpend` waits for a request's spend by default: the buyer signs it right after the answer. */
 export const DEFAULT_SPEND_WAIT_TIMEOUT_MS = 10_000
@@ -169,10 +168,10 @@ export function inferenceSpendOf(rows: Iterable<SpendRow>): bigint | null {
 export function createRequestSpendReader(
   lookup: SpendLookup,
   defaultTimeoutMs = DEFAULT_SPEND_WAIT_TIMEOUT_MS,
-  sleepFn: (delayMs: number) => Promise<void> = sleep,
+  sleepFn?: (delayMs: number) => Promise<void>,
 ): RequestSpendReader {
   // The default wait ends as soon as the caller's signal fires: a reader given up on returns at once.
-  const pause = (ms: number, signal: AbortSignal | undefined): Promise<void> => (sleepFn === sleep ? waitUnlessStopped(ms, signal) : sleepFn(ms))
+  const pause = sleepFn ? (ms: number) => sleepFn(ms) : waitUnlessStopped
   return sharedSpendReader(lookup, defaultTimeoutMs, pause)
 }
 

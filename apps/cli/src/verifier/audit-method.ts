@@ -418,14 +418,17 @@ export interface MethodEnv {
    */
   readonly sellers: ReadonlyArray<{ peerId: string; service: string; protocols?: readonly string[] }>
   /**
-   * The billing check's crowd, asked in each seller's own API: the same sellers, less those whose native offer (the one
-   * those probes pay) is invalid or above the cap. Absent where no run lists it apart; then `sellers` stands for it.
+   * The billing check's crowd, asked in each seller's own API: sellers that pass the shared eligibility checks and the
+   * native-route price gate, regardless of their Chat-route price. Absent where no run lists it apart; then `sellers`
+   * stands for it.
    */
   readonly billingSellers?: ReadonlyArray<{ peerId: string; service: string; protocols?: readonly string[] }>
   /** How a request reaches a seller with its signed bytes captured (`sendSignedRequest`); the limiter is the questions'. */
   seller: Required<Pick<SignedSellerRequestInput, 'proxyBaseUrl' | 'responseAuthReader' | 'limiter' | 'requestTimeoutMs'>> & {
     /** The buyer's spend feed, read-only, when it can be opened: what the billing check compares payments with. */
     spendReader?: RequestSpendReader | null
+    /** Whether the running buyer reports native-only routing support (`/_antseed/status`). */
+    nativeProtocolOnly?: boolean
   }
   /** The audited model itself, asked by the auditor. */
   reference: ReferenceOracle

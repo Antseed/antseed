@@ -1,4 +1,4 @@
-import { computeCostUsdc, isExposedResponseHeader, isRequestFreeByPrice, resolveAdvertisedSessionPricing, selectBillingRoute, usageForBilling, type PeerInfo, type SelectedBillingRoute, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
+import { computeCostUsdc, isExposedResponseHeader, isRequestFreeByPrice, selectBillingRoute, usageForBilling, type PeerInfo, type SelectedBillingRoute, type SerializedHttpRequest, type SerializedHttpResponse, type ServicePricing } from '@antseed/node'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { pickProviderForPeer } from './routing.js'
 import { extractRequestedService } from './request-utils.js'
@@ -105,18 +105,31 @@ function toResolvedPricing(pricing: SelectedBillingRoute['tokenPricing']): Resol
   }
 }
 
-function resolveSessionFallbackPricing(peer: PeerInfo, service: string | null): ResolvedPricing {
-  return toResolvedPricing(resolveAdvertisedSessionPricing(peer, service))
+const UNKNOWN_PRICING: ResolvedPricing = Object.freeze({
+  inputUsdPerMillion: null,
+  outputUsdPerMillion: null,
+  cachedInputUsdPerMillion: null,
+})
+
+function resolveActiveSessionFallbackPricing(activeSessionPricing?: ServicePricing | null): ResolvedPricing {
+  return activeSessionPricing ? toResolvedPricing(activeSessionPricing) : UNKNOWN_PRICING
 }
 
 /**
  * Resolves the provider, token tariff, and unit-pricing flag from the same
  * buyer-core billing route (`selectBillingRoute`) and free-by-price gate
  * (`isRequestFreeByPrice`) that meter the request, so telemetry never diverges
- * from signed spend (e.g., mixed-case provider keys, free pinned case-twin
- * providers, or session-map fallbacks).
+ * from signed spend (e.g., mixed-case provider keys or free pinned case-twin
+ * providers). On a paid billing fallback (no route-level token pricing), uses
+ * the active payment session's tariff when provided by the caller and leaves
+ * rates unknown (omitting rate headers) otherwise rather than reconstructing
+ * refreshed discovery pricing.
  */
-function resolveTelemetryBilling(peer: PeerInfo, request: SerializedHttpRequest): {
+function resolveTelemetryBilling(
+  peer: PeerInfo,
+  request: SerializedHttpRequest,
+  activeSessionPricing?: ServicePricing | null,
+): {
   provider: string
   service: string | null
   pricing: ResolvedPricing
@@ -130,13 +143,13 @@ function resolveTelemetryBilling(peer: PeerInfo, request: SerializedHttpRequest)
       service,
       pricing: billingRoute.tokenPricing
         ? toResolvedPricing(billingRoute.tokenPricing)
-        : resolveSessionFallbackPricing(peer, service),
+        : resolveActiveSessionFallbackPricing(activeSessionPricing),
       unitPriced: (billingRoute.unitModel?.components ?? []).some((component) => component.priceUsd > 0),
     }
   }
   const provider = findAdvertisedProvider(peer, pickProviderForPeer(peer, request))
   // When `selectBillingRoute` is null, mirror the buyer request handler's own free-by-price
-  // decision before falling back to the session pricing map (only negotiated for paid requests).
+  // decision before treating the request as a paid session-tariff fallback.
   if (service && isRequestFreeByPrice(peer, request)) {
     return {
       provider,
@@ -145,16 +158,10 @@ function resolveTelemetryBilling(peer: PeerInfo, request: SerializedHttpRequest)
       unitPriced: false,
     }
   }
-  const pricing = service
-    ? resolveSessionFallbackPricing(peer, service)
-    : (() => {
-        const providerDefaults = peer.providerPricing?.[provider]?.defaults
-        return providerDefaults ? toResolvedPricing(providerDefaults) : resolveSessionFallbackPricing(peer, null)
-      })()
   return {
     provider,
     service,
-    pricing,
+    pricing: resolveActiveSessionFallbackPricing(activeSessionPricing),
     unitPriced: service ? false : null,
   }
 }
@@ -167,8 +174,9 @@ export function computeResponseTelemetry(
   request: SerializedHttpRequest,
   response: Pick<SerializedHttpResponse, 'statusCode' | 'headers' | 'body'>,
   selectedPeer: PeerInfo,
+  activeSessionPricing?: ServicePricing | null,
 ): ResponseTelemetry {
-  const { provider, service, pricing, unitPriced } = resolveTelemetryBilling(selectedPeer, request)
+  const { provider, service, pricing, unitPriced } = resolveTelemetryBilling(selectedPeer, request, activeSessionPricing)
   // The seller bills the same figure from the same bytes.
   const { usage: billed, estimated } = usageForBilling(request.body, response)
   const totalTokens = billed.inputTokens + billed.outputTokens
@@ -299,12 +307,13 @@ export function attachStreamingAntseedHeaders(
   selectedPeer: PeerInfo,
   request: SerializedHttpRequest,
   firstTokenMs?: number,
+  activeSessionPricing?: ServicePricing | null,
 ): Record<string, string> {
   const headers: Record<string, string> = withoutBuyerTelemetryHeaders(upstreamHeaders)
   headers[TELEMETRY_HEADERS.requestId] = request.requestId
   if (firstTokenMs !== undefined) headers[TELEMETRY_HEADERS.firstToken] = String(Math.max(0, Math.floor(firstTokenMs)))
   setPeerIdentityHeaders(headers, selectedPeer)
-  const { service, pricing, unitPriced } = resolveTelemetryBilling(selectedPeer, request)
+  const { service, pricing, unitPriced } = resolveTelemetryBilling(selectedPeer, request, activeSessionPricing)
   if (service) headers[TELEMETRY_HEADERS.service] = service
   setPricingHeaders(headers, pricing)
   setUnitPricedHeader(headers, service, unitPriced)
