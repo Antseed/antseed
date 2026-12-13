@@ -579,8 +579,8 @@ async function excessivePriceScenario(world: World): Promise<void> {
   assert.equal((await usage.getFunction('buyerEpochUsage')(epoch, buyer.address)).points, 0n)
   assert.equal((await usage.getFunction('agentEpochUsage')(epoch, priced.agentId)).points, agentBefore)
 
-  // The faulted seller lowers its price to 1.2x the reference: above the audit's cap (1.0x), so the audit skips it,
-  // and under the excessive-price line (1.5x), so the check passes. Nothing about it may go out: a bare UNDETERMINED or
+  // The faulted seller lowers its price to 1.1x the reference: above the audit's cap (1.0x), so the audit skips it,
+  // and under the excessive-price line (1.2x), so the check passes. Nothing about it may go out: a bare UNDETERMINED or
   // CLEAN would be a way to clear its FAULT without any billing test behind it.
   const rowsBefore = (await eventsOf(world, world.addresses.billingAudits, SERVICE_BILLING_AUDITED)).filter((event) => event.args['agentId'] === priced.agentId).length
   const runId = `v2-price-lowered-${epoch}`
@@ -591,7 +591,7 @@ async function excessivePriceScenario(world: World): Promise<void> {
   carrier.billing = await signedBilling({ audit: carrier, behaviour: HONEST })
   carrier.inputOverhead = await signedInputOverhead({ audit: carrier, auditor: a1.wallet, overhead: 0 })
   await writeRun(a1, runId, epoch, [carrier], later)
-  await writeOffers(a1, runId, epoch, priced, later, 1.2)
+  await writeOffers(a1, runId, epoch, priced, later, 1.1)
   const lowered = runCli(world, a1, ['submit', '--yes', '--skip-version-check'])
   assert.equal(lowered.status, 0, lowered.output)
   assert.match(lowered.output, /Excessive-price check: 1 offer\(s\) judged, 0 flagged/)

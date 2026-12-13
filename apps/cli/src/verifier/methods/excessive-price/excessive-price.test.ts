@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { aboveCap, judgeExcessivePrice, ratioBps, signedOfferProblem, type SignedOfferV1 } from './excessive-price.js'
+import { aboveCap, DEFAULT_EXCESSIVE_PRICE_RATIO, judgeExcessivePrice, ratioBps, signedOfferProblem, type SignedOfferV1 } from './excessive-price.js'
 import { judgeCapturedOffers } from './judge-epoch.js'
 import { signedOfferFixture } from './signed-offer.test-support.js'
 
@@ -11,6 +11,13 @@ const offer = (pricing: SignedOfferV1['pricing'], receivedAt = 1, tamper?: 'offe
 )
 const cap = { model: 'example-model', reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 8 }, source: 'configured' as const }
 const usage = (topUsed: boolean) => ({ model: 'example-model', modelVolume: topUsed ? 200n : 50n, totalVolume: 1_000n, shareBps: topUsed ? 2_000n : 500n, topUsed, serviceIds: [], epoch: 4n })
+
+test('the default line is 20% above the reference', () => {
+  assert.equal(DEFAULT_EXCESSIVE_PRICE_RATIO, 1.2)
+  assert.equal(ratioBps(DEFAULT_EXCESSIVE_PRICE_RATIO), 12_000)
+  assert.equal(aboveCap(2.4, 2, 12_000), false, 'exactly 20% above is not above')
+  assert.equal(aboveCap(2.400001, 2, 12_000), true)
+})
 
 test('the cap is compared in integer micro-dollars and bps', () => {
   assert.equal(ratioBps(1.5), 15_000)

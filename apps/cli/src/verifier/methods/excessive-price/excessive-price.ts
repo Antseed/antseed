@@ -16,14 +16,14 @@ import type { ModelUsageShare } from '../../usage-share.js'
  *   from `ChannelSettled` metadata on chain (`usage-share.ts`); the model is top-used only above 10%, exactly;
  * - the reference: the model's reference price as the auditor resolved it (`resolveAuditPriceCap`), with its source.
  *
- * The seller flags when its input, output or cached-input price is above the reference times the ratio (default 1.5;
+ * The seller flags when its input, output or cached-input price is above the reference times the ratio (default 1.2, 20% above;
  * cached input is held to the input reference). Prices are compared in integer micro-dollars and the ratio in bps,
  * so two auditors with the same inputs reach the same outcome. The offer is captured before the audit's own price
  * cap (`auditPriceRejection`) skips the seller: the sellers this check is about are exactly those.
  */
 
 export const EXCESSIVE_PRICE_RULE_ID = 'excessive-price-v1' as const
-export const DEFAULT_EXCESSIVE_PRICE_RATIO = 1.5
+export const DEFAULT_EXCESSIVE_PRICE_RATIO = 1.2
 
 export type ExcessivePriceOutcome = 'flag' | 'pass' | 'inconclusive' | 'not-applicable'
 
