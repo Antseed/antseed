@@ -71,7 +71,7 @@ In the same broadcast, from `VERIFICATION_OWNER`:
 
 1. **Module slots** on the verification registry, `setModule(slot, module, guardrails)`:
 
-   | Slot | Module | enabled | canSetFault | minSellerCapBps | minBuyerCapBps | maxSellerBonusBps | maxBuyerBonusBps | canDisqualifyStanding |
+   | Slot | Module | enabled | canRevokeBonuses | minSellerCapBps | minBuyerCapBps | maxSellerBonusBps | maxBuyerBonusBps | canDisqualifyStanding |
    |---|---|---|---|---|---|---|---|---|
    | 0 | `AntseedKbfAuditsV2` | true | true | 0 | 0 | 2,000 | 2,000 | false |
    | 1 | `AntseedCaptiveBaseAudits` | true | true | 0 | 0 | 0 | 0 | false |
@@ -121,7 +121,7 @@ Optional:
 | `EPOCH_BOUNDARIES_BLOCKHASH_STORE` | none (see below) | Block hash store of the epoch boundaries; must have code when set |
 | `EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE` | `false` | `true` deploys the boundaries without a store, on Base mainnet too |
 | `<MODULE>_SLOT_ENABLED` | `true` | Slot guardrail, see the slot table |
-| `<MODULE>_SLOT_CAN_SET_FAULT` | per slot table | |
+| `<MODULE>_SLOT_CAN_REVOKE_BONUSES` | per slot table | |
 | `<MODULE>_SLOT_MIN_SELLER_CAP_BPS` | per slot table | 0 to 10,000 |
 | `<MODULE>_SLOT_MIN_BUYER_CAP_BPS` | per slot table | 0 to 10,000 |
 | `<MODULE>_SLOT_MAX_SELLER_BONUS_BPS` | per slot table | 0 to 5,000 (the registry's cap) |

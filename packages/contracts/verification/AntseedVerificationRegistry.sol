@@ -53,7 +53,7 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
     /// @param minSellerCapBps Floor on the seller cap (10,000: the module can never cut the seller).
     /// @param minBuyerCapBps Floor on the buyer cap (10,000: the module can never cut the buyer).
     /// @param maxSellerBonusBps, maxBuyerBonusBps Ceilings on each bonus (0..5,000).
-    /// @param canSetFault Whether the module's fault flag turns off bonuses.
+    /// @param canRevokeBonuses Whether the module's fault flag revokes every module's bonuses (caps still apply).
     /// @param canDisqualifyStanding Whether `isDisqualifiedAt` asks the module.
     struct ModuleGuardrails {
         bool enabled;
@@ -61,7 +61,7 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
         uint16 minBuyerCapBps;
         uint16 maxSellerBonusBps;
         uint16 maxBuyerBonusBps;
-        bool canSetFault;
+        bool canRevokeBonuses;
         bool canDisqualifyStanding;
     }
 
@@ -73,7 +73,7 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
         uint16 minBuyerCapBps;
         uint16 maxSellerBonusBps;
         uint16 maxBuyerBonusBps;
-        bool canSetFault;
+        bool canRevokeBonuses;
         bool canDisqualifyStanding;
     }
 
@@ -194,7 +194,7 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
         slot.minBuyerCapBps = guardrails.minBuyerCapBps;
         slot.maxSellerBonusBps = guardrails.maxSellerBonusBps;
         slot.maxBuyerBonusBps = guardrails.maxBuyerBonusBps;
-        slot.canSetFault = guardrails.canSetFault;
+        slot.canRevokeBonuses = guardrails.canRevokeBonuses;
         slot.canDisqualifyStanding = guardrails.canDisqualifyStanding;
         _checkpointClaimConfig(slotIdx, slot);
         emit ModuleConfigured(slotIdx, module, slot);
@@ -467,7 +467,7 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
         a.buyerCap = (a.buyerCap * _clampCap(e[1], slot.minBuyerCapBps)) / BPS;
         a.sellerBonus += _min(e[2], slot.maxSellerBonusBps);
         a.buyerBonus += _min(e[3], slot.maxBuyerBonusBps);
-        if (slot.canSetFault && e[4] & VerificationEffects.FLAG_FAULT != 0) a.fault = true;
+        if (slot.canRevokeBonuses && e[4] & VerificationEffects.FLAG_FAULT != 0) a.fault = true;
     }
 
     /// @dev `module.liveEffect(agentId)` as one staticcall with the module stipend into a fixed

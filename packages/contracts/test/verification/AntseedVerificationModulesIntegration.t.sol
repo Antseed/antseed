@@ -99,7 +99,7 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         rewards.setAudit(address(kbf), true, IAntseedVerificationRewards.AuditMode.PRO_RATA);
         AntseedVerificationRegistry.ModuleGuardrails memory b;
         b.enabled = true;
-        b.canSetFault = true;
+        b.canRevokeBonuses = true;
         _setModuleFromStart(BILLING_SLOT, address(billing), b);
         pointsPolicy.setPolicyActive(true);
 

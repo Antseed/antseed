@@ -479,7 +479,7 @@
               "internalType": "uint16"
             },
             {
-              "name": "canSetFault",
+              "name": "canRevokeBonuses",
               "type": "bool",
               "internalType": "bool"
             },
@@ -666,7 +666,7 @@
               "internalType": "uint16"
             },
             {
-              "name": "canSetFault",
+              "name": "canRevokeBonuses",
               "type": "bool",
               "internalType": "bool"
             },
@@ -985,7 +985,7 @@
               "internalType": "uint16"
             },
             {
-              "name": "canSetFault",
+              "name": "canRevokeBonuses",
               "type": "bool",
               "internalType": "bool"
             },

@@ -150,11 +150,11 @@ contract M005DeployVerificationModules is Script {
     function defaultGuardrails(uint8 slot) public pure returns (AntseedVerificationRegistry.ModuleGuardrails memory g) {
         g.enabled = true;
         if (slot == KBF_SLOT) {
-            g.canSetFault = true;
+            g.canRevokeBonuses = true;
             g.maxSellerBonusBps = 2_000;
             g.maxBuyerBonusBps = 2_000;
         } else if (slot == CAPTIVE_SLOT || slot == BILLING_SLOT) {
-            g.canSetFault = true;
+            g.canRevokeBonuses = true;
         } else if (slot == TEE_SLOT) {
             g.minSellerCapBps = 10_000;
             g.minBuyerCapBps = 10_000;
@@ -556,7 +556,7 @@ contract M005DeployVerificationModules is Script {
         AntseedVerificationRegistry.ModuleSlot memory s = registry.moduleSlot(slot);
         return s.module == module && s.enabled == g.enabled && s.minSellerCapBps == g.minSellerCapBps
             && s.minBuyerCapBps == g.minBuyerCapBps && s.maxSellerBonusBps == g.maxSellerBonusBps
-            && s.maxBuyerBonusBps == g.maxBuyerBonusBps && s.canSetFault == g.canSetFault
+            && s.maxBuyerBonusBps == g.maxBuyerBonusBps && s.canRevokeBonuses == g.canRevokeBonuses
             && s.canDisqualifyStanding == g.canDisqualifyStanding;
     }
 
@@ -640,8 +640,8 @@ contract M005DeployVerificationModules is Script {
                 action,
                 "; enabled=",
                 vm.toString(s.enabled),
-                " canSetFault=",
-                vm.toString(s.canSetFault),
+                " canRevokeBonuses=",
+                vm.toString(s.canRevokeBonuses),
                 " canDisqualifyStanding=",
                 vm.toString(s.canDisqualifyStanding)
             )
@@ -759,7 +759,7 @@ contract M005DeployVerificationModules is Script {
     {
         string memory p = string.concat(prefix, "_SLOT_");
         g.enabled = vm.envOr(string.concat(p, "ENABLED"), g.enabled);
-        g.canSetFault = vm.envOr(string.concat(p, "CAN_SET_FAULT"), g.canSetFault);
+        g.canRevokeBonuses = vm.envOr(string.concat(p, "CAN_REVOKE_BONUSES"), g.canRevokeBonuses);
         g.minSellerCapBps = _envBps(string.concat(p, "MIN_SELLER_CAP_BPS"), g.minSellerCapBps);
         g.minBuyerCapBps = _envBps(string.concat(p, "MIN_BUYER_CAP_BPS"), g.minBuyerCapBps);
         g.maxSellerBonusBps = _envBps(string.concat(p, "MAX_SELLER_BONUS_BPS"), g.maxSellerBonusBps);

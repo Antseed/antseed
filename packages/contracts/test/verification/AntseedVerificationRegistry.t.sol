@@ -380,7 +380,7 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
 
     function test_faultOnlyFromModulesAllowedToSetIt() public {
         AntseedVerificationRegistry.ModuleGuardrails memory g = _openGuardrails();
-        g.canSetFault = false;
+        g.canRevokeBonuses = false;
         verificationRegistry.setModule(1, address(moduleB), g);
         _mark(moduleA);
         _mark(moduleB);
@@ -743,7 +743,7 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
             uint256 r = uint256(keccak256(abi.encode(seed, i)));
             AntseedVerificationRegistry.ModuleGuardrails memory g;
             g.enabled = r % 5 != 0;
-            g.canSetFault = (r >> 4) & 1 != 0;
+            g.canRevokeBonuses = (r >> 4) & 1 != 0;
             g.minSellerCapBps = uint16((r >> 8) % 10_001);
             g.minBuyerCapBps = uint16((r >> 24) % 10_001);
             g.maxSellerBonusBps = uint16((r >> 40) % 5_001);
@@ -758,7 +758,7 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
             want[1] = (want[1] * _clampFuzz(e[1], g.minBuyerCapBps)) / BPS;
             want[2] += e[2] < g.maxSellerBonusBps ? e[2] : g.maxSellerBonusBps;
             want[3] += e[3] < g.maxBuyerBonusBps ? e[3] : g.maxBuyerBonusBps;
-            if (g.canSetFault && e[4] & 1 != 0) want[4] = 1;
+            if (g.canRevokeBonuses && e[4] & 1 != 0) want[4] = 1;
         }
         uint256 cap = want[4] == 1 ? 0 : maxTotal;
         uint256 sellerBps = (want[0] * (BPS + (want[2] < cap ? want[2] : cap))) / BPS;

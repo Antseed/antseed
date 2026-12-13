@@ -100,7 +100,7 @@ contract M005VerificationModulesTest is Test {
         AntseedVerificationRegistry vr,
         uint8 slot,
         address module,
-        bool canSetFault,
+        bool canRevokeBonuses,
         uint16 minSellerCap,
         uint16 minBuyerCap,
         uint16 maxSellerBonus,
@@ -110,7 +110,7 @@ contract M005VerificationModulesTest is Test {
         assertEq(s.module, module, "slot module");
         assertEq(vr.moduleSlotPlusOne(module), slot + 1, "moduleSlotPlusOne");
         assertTrue(s.enabled, "slot enabled");
-        assertEq(s.canSetFault, canSetFault, "canSetFault");
+        assertEq(s.canRevokeBonuses, canRevokeBonuses, "canRevokeBonuses");
         assertEq(s.minSellerCapBps, minSellerCap, "minSellerCapBps");
         assertEq(s.minBuyerCapBps, minBuyerCap, "minBuyerCapBps");
         assertEq(s.maxSellerBonusBps, maxSellerBonus, "maxSellerBonusBps");
@@ -283,7 +283,7 @@ contract M005VerificationModulesTest is Test {
         assertEq(d.rewards.claimDelayEpochs(), 0);
 
         vm.setEnv("KBF_SLOT_MAX_SELLER_BONUS_BPS", "1500");
-        vm.setEnv("TEE_SLOT_CAN_SET_FAULT", "true");
+        vm.setEnv("TEE_SLOT_CAN_REVOKE_BONUSES", "true");
         vm.setEnv("CAPTIVE_SLOT_ENABLED", "false");
         vm.setEnv("BILLING_SLOT_MIN_SELLER_CAP_BPS", "2500");
         vm.setEnv("KBF_V2_SHARE_BPS", "6000");
@@ -298,7 +298,7 @@ contract M005VerificationModulesTest is Test {
         M005DeployVerificationModules.Config memory c = script.withEnvOptions(config());
         assertEq(c.kbfSlot.maxSellerBonusBps, 1_500);
         assertEq(c.kbfSlot.maxBuyerBonusBps, 2_000, "unset fields keep their default");
-        assertTrue(c.teeSlot.canSetFault);
+        assertTrue(c.teeSlot.canRevokeBonuses);
         assertFalse(c.captiveSlot.enabled);
         assertEq(c.billingSlot.minSellerCapBps, 2_500);
         assertEq(c.kbfShareBps, 6_000);

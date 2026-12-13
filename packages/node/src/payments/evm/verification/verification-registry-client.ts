@@ -32,7 +32,7 @@ export const VERIFICATION_REGISTRY_ABI = [
   'function maxTotalBonusBps() view returns (uint16)',
   'function MIN_MODULE_CALL_GAS() view returns (uint32)',
   'function moduleCallGasLimit() view returns (uint32)',
-  'function moduleSlot(uint8 slotIdx) view returns ((address module, bool enabled, uint16 minSellerCapBps, uint16 minBuyerCapBps, uint16 maxSellerBonusBps, uint16 maxBuyerBonusBps, bool canSetFault, bool canDisqualifyStanding))',
+  'function moduleSlot(uint8 slotIdx) view returns ((address module, bool enabled, uint16 minSellerCapBps, uint16 minBuyerCapBps, uint16 maxSellerBonusBps, uint16 maxBuyerBonusBps, bool canRevokeBonuses, bool canDisqualifyStanding))',
   'function moduleSlotPlusOne(address module) view returns (uint8 slotPlusOne)',
   'function pruneInactive(uint8 slotIdx, uint256 agentId) returns (bool pruned)',
   'function settlementMultipliers(uint256 agentId) view returns (uint16, uint16)',
@@ -46,7 +46,7 @@ export const VERIFICATION_REGISTRY_ABI = [
   'event GraceSecondsSet(uint32 graceSeconds)',
   'event MaxTotalBonusBpsSet(uint16 maxTotalBonusBps)',
   'event ModuleCallGasLimitSet(uint32 gasLimit)',
-  'event ModuleConfigured(uint8 indexed slotIdx, address indexed module, (address module, bool enabled, uint16 minSellerCapBps, uint16 minBuyerCapBps, uint16 maxSellerBonusBps, uint16 maxBuyerBonusBps, bool canSetFault, bool canDisqualifyStanding) slot)',
+  'event ModuleConfigured(uint8 indexed slotIdx, address indexed module, (address module, bool enabled, uint16 minSellerCapBps, uint16 minBuyerCapBps, uint16 maxSellerBonusBps, uint16 maxBuyerBonusBps, bool canRevokeBonuses, bool canDisqualifyStanding) slot)',
   'event ModuleRemoved(uint8 indexed slotIdx, address indexed module)',
   'error CheckpointUnorderedInsertion()',
   'error InsufficientGas()',
@@ -75,7 +75,7 @@ export interface ModuleSlot {
   minBuyerCapBps: number;
   maxSellerBonusBps: number;
   maxBuyerBonusBps: number;
-  canSetFault: boolean;
+  canRevokeBonuses: boolean;
   canDisqualifyStanding: boolean;
 }
 
@@ -84,7 +84,7 @@ export interface AgentMultipliers {
   sellerBps: number;
   /** Buyer points multiplier on this seller's settlements, basis points. */
   buyerBps: number;
-  /** Whether a module with `canSetFault` holds a live fault on the agent. */
+  /** Whether a module with `canRevokeBonuses` holds a live fault on the agent. */
   anyFault: boolean;
 }
 
@@ -134,7 +134,7 @@ export class VerificationRegistryClient extends VerificationContractClient {
       minBuyerCapBps: Number(slot[3]),
       maxSellerBonusBps: Number(slot[4]),
       maxBuyerBonusBps: Number(slot[5]),
-      canSetFault: Boolean(slot[6]),
+      canRevokeBonuses: Boolean(slot[6]),
       canDisqualifyStanding: Boolean(slot[7]),
     };
   }

@@ -153,7 +153,7 @@ abstract contract ActivityTestBase is Test {
         g.enabled = true;
         g.maxSellerBonusBps = 5_000;
         g.maxBuyerBonusBps = 5_000;
-        g.canSetFault = true;
+        g.canRevokeBonuses = true;
         g.canDisqualifyStanding = true;
     }
 

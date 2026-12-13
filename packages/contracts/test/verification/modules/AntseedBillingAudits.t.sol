@@ -97,7 +97,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
     /// @dev Penalty-only billing slot: may cut sellers and buyers and set faults, never standing or bonuses.
     function _guardrails() private pure returns (AntseedVerificationRegistry.ModuleGuardrails memory g) {
         g.enabled = true;
-        g.canSetFault = true;
+        g.canRevokeBonuses = true;
     }
 
     function _res(uint256 agent, bytes32 service, AntseedBillingAudits.BillingVerdict verdict, uint16 flags)
