@@ -643,6 +643,29 @@ test('target eligibility matches advertised spellings of the same model like buy
   assert.equal(classifyVerificationTarget(advertising('gpt-5.6'), 'gpt-5.6-sol', targetPolicy).eligible, false)
 })
 
+test('target eligibility shows the excessive-price check every valid offer before the price cap skips its seller', () => {
+  const seen: Array<{ peerId: string; service: string; input: number; output: number }> = []
+  const policy = {
+    ...targetPolicy,
+    observeOffer: (seller: PeerInfo, service: string, offer: { inputUsdPerMillion: number; outputUsdPerMillion: number }) => {
+      seen.push({ peerId: seller.peerId, service, input: offer.inputUsdPerMillion, output: offer.outputUsdPerMillion })
+    },
+  }
+  const overpriced = classifyVerificationTarget(pricedAt(40, 300), 'gpt-5.6-sol', policy)
+  assert.equal(overpriced.eligible ? null : overpriced.code, 'price_above_reference')
+  assert.deepEqual(seen, [{ peerId: '11'.repeat(20), service: 'GPT-5.6-SOL', input: 40, output: 300 }])
+
+  seen.length = 0
+  assert.equal(classifyVerificationTarget(pricedAt(2, 3), 'gpt-5.6-sol', policy).eligible, true)
+  assert.deepEqual(seen, [{ peerId: '11'.repeat(20), service: 'GPT-5.6-SOL', input: 2, output: 3 }])
+
+  // A seller the buyer would refuse before reading any price is not an offer the run saw.
+  seen.length = 0
+  const unauthenticated = classifyVerificationTarget(peer({ capabilities: [] }), 'gpt-5.6-sol', policy)
+  assert.equal(unauthenticated.eligible ? null : unauthenticated.code, 'missing_response_auth')
+  assert.deepEqual(seen, [])
+})
+
 test('target eligibility prefers the exact advertised id over a canonical match', () => {
   const both = peer({
     providerPricing: { test: {
