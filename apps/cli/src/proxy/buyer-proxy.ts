@@ -24,6 +24,7 @@ import {
   SELLER_SELF_HEALTH_FAILING_CODE,
   isFreeTierExhaustedResponse,
   isRequestFreeByPrice,
+  extractRequestedService as extractBillingRequestedService,
   computeTrustScore,
   decodeSweepRequest,
   faultAttributionOf,
@@ -3684,7 +3685,7 @@ export class BuyerProxy {
   }
 
   private _activeSessionPricing(
-    sellerPeerId: string,
+    selectedPeer: PeerInfo,
     request: SerializedHttpRequest,
     buyerIdentity?: string,
   ): ServicePricing | null {
@@ -3693,8 +3694,8 @@ export class BuyerProxy {
     if (buyerIdentity !== undefined && buyerIdentity !== DEFAULT_BUYER_IDENTITY) return null
     const paymentManager = this._node.buyerPaymentManager
     if (!paymentManager || typeof paymentManager.getSessionPricing !== 'function') return null
-    const service = extractRequestedService(request) ?? undefined
-    return paymentManager.getSessionPricing(sellerPeerId, service) ?? null
+    const service = extractBillingRequestedService(selectedPeer, request)
+    return paymentManager.getSessionPricing(selectedPeer.peerId, service) ?? null
   }
 
   private _formatPeerSelectionDiagnostics(peers: PeerInfo[]): string {
@@ -6487,7 +6488,7 @@ export class BuyerProxy {
     }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
-    const activeSessionPricing = () => this._activeSessionPricing(selectedPeer.peerId, requestForPeer, buyerIdentity)
+    const activeSessionPricing = () => this._activeSessionPricing(selectedPeer, requestForPeer, buyerIdentity)
     try {
       if (wantsStreaming) {
         // Set once the seller starts streaming: when the first frame arrived, its body, and its tracker.

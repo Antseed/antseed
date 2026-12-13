@@ -1162,7 +1162,7 @@ export class BuyerPaymentNegotiator {
     const billingEntry = this._bpm.getRequestBilling(request.requestId);
     const pricing = billingEntry?.tokenPricing
       ?? this._bpm.getSessionPricing(peer.peerId, service)
-        ?? this._peerDefaultPricing(peer);
+        ?? advertisedPeerDefaultPricing(peer);
     if (partial.statusCode >= 400 || !pricing || billingEntry?.unitModel || billingEntry?.requestFacts?.kind === 'video') return;
     const outputTokens = Math.max(estimateTokensFromBytesSampled(partial.body), requestedMaxOutputTokens(request.body));
     const costUsdc = computeCostUsdc(estimateTokensFromBytesSampled(request.body), outputTokens, pricing);
@@ -1240,7 +1240,7 @@ export class BuyerPaymentNegotiator {
       ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
     const pricing = billingEntry?.tokenPricing
       ?? this._bpm.getSessionPricing(peer.peerId, service)
-        ?? this._peerDefaultPricing(peer);
+        ?? advertisedPeerDefaultPricing(peer);
     const tokenCostUsdc = pricing
       ? computeCostUsdc(usage.freshInputTokens, usage.outputTokens, pricing, usage.cachedInputTokens)
       : 0n;
@@ -1549,10 +1549,6 @@ export class BuyerPaymentNegotiator {
       pending.reject(buyerFault('Node stopped', 'node-stopped'));
     }
     this._pendingCloseRequests.clear();
-  }
-
-  private _peerDefaultPricing(peer: BuyerPeerView): ServicePricing | undefined {
-    return advertisedPeerDefaultPricing(peer);
   }
 
   /**

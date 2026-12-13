@@ -241,6 +241,12 @@ export interface BillingCanaryCall {
    * cache bound rests on it. Its signed usage is judged as any other call's on everything else.
    */
   retried?: boolean
+  /**
+   * The call was served under the seller's free allowance (signed `x-antseed-free-tier: covered`): the buyer owed
+   * nothing for it, so it contributes 0 to monetary billed and fair totals and never produces a monetary overbilling
+   * DIFF, while its signed usage still feeds cache checks and token-count diagnostics.
+   */
+  freeAllowance?: boolean
 }
 
 export interface BillingCanarySession {
@@ -969,7 +975,7 @@ export function judgePaidAboveUsage(input: Pick<BillingCanaryInput, 'sessions'>,
   for (const session of input.sessions) {
     for (const { call, usage } of ordered(session)) {
       const prices = pricesOf(call)
-      if (!usage || !prices || typeof call.paidMicroUsd !== 'bigint' || call.paidMicroUsd < 0n) continue
+      if (!usage || !prices || call.freeAllowance === true || typeof call.paidMicroUsd !== 'bigint' || call.paidMicroUsd < 0n) continue
       const fair = fairUsageMicroUsd(usage, prices)
       const max = maxAcceptableClaimMicroUsd(fair)
       const flagged = call.paidMicroUsd > max && call.paidMicroUsd - fair >= BigInt(rule.paidMinExcessMicroUsd)
@@ -1142,7 +1148,7 @@ function calculateOutputBill(
   for (const session of sessions) {
     for (const { call, usage } of ordered(session)) {
       const prices = pricesOf(call)
-      if (!usage || !prices) continue
+      if (!usage || !prices || call.freeAllowance === true) continue
       const { outputTokens } = usage
       output += outputTokens * prices.outputUsdPerMillion
       const judged = outputById.get(callId(session, call.call))
@@ -1179,7 +1185,7 @@ export function calculateBillingBill(
     const seen = new Map<number, { usage: BillingCallUsage; ref: number | null }>()
     for (const { call, usage } of ordered(session)) {
       const prices = pricesOf(call)
-      if (usage && prices) {
+      if (usage && prices && call.freeAllowance !== true) {
         const { totalInput: total, cachedRead: read } = usage
         const inPrice = prices.inputUsdPerMillion
         const cachedPrice = cachedPriceOf(prices)
@@ -1364,13 +1370,21 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
       + 'rounding allowance; the step can include other requests to the seller, so it is reported only')
   }
 
+  // Calls served under the seller's free allowance contribute 0 to monetary bills and never trigger monetary DIFFs or
+  // unmeasured-output inconclusives, while their signed usage still feeds cache checks and token-count diagnostics.
+  const freeAllowanceIds = new Set(answered.filter((entry) => entry.call.freeAllowance === true).map((entry) => entry.id))
+  const paidInflated = inflated.filter((entry) => entry.call.freeAllowance !== true)
+  const paidOutputFlagged = output.flagged.filter((id) => !freeAllowanceIds.has(id))
+  const paidOutputInflated = paidOutputFlagged.length >= rule.outputMinFlagCalls
+  const paidUnmeasuredOutput = output.unmeasured.filter((id) => !freeAllowanceIds.has(id))
+
   // The bill against the most an honest seller could bill for the same calls, at each call's own prices.
   const billing = calculateBillingBill(input, rule, { output, edits, fixedPrefix })
   // Output suspects the reference did not count, enough to make OUTPUT_INFLATED: the bill if every one were inflated
   // past an empty answer's allowance. When even that is overbilled, the output could not be judged.
   let outputUnresolved = false
-  if (output.unmeasured.length > 0 && output.flagged.length + output.unmeasured.length >= rule.outputMinFlagCalls) {
-    const unmeasured = new Set(output.unmeasured)
+  if (paidUnmeasuredOutput.length > 0 && paidOutputFlagged.length + paidUnmeasuredOutput.length >= rule.outputMinFlagCalls) {
+    const unmeasured = new Set(paidUnmeasuredOutput)
     const worstCalls = output.calls.map((call) => (unmeasured.has(call.id) ? { ...call, flagged: true, allowed: outputAllowance(0, rule) } : call))
     outputUnresolved = calculateOutputBill(input.sessions, worstCalls, rule).outputOverbilled
   }
@@ -1384,8 +1398,8 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
   // The outcome.
   const has = (code: BillingFindingCode) => findings.some((finding) => finding.code === code)
   const diff: BillingFindingCode[] = []
-  if (backed && inflated.length && billing.inputOverbilled) diff.push('INFLATED_INPUT')
-  if (backed && output.inflated && billing.outputOverbilled) diff.push('OUTPUT_INFLATED')
+  if (backed && paidInflated.length > 0 && billing.inputOverbilled) diff.push('INFLATED_INPUT')
+  if (backed && paidOutputInflated && billing.outputOverbilled) diff.push('OUTPUT_INFLATED')
   if (aboveInput.length) diff.push('CACHED_ABOVE_INPUT')
   if (exactImpossibleCalls.length >= rule.impossibleMinCalls || (exactImpossibleCalls.length > 0 && backed && billing.inputOverbilled)) {
     if (edits.pastEdit.length > 0) diff.push('READ_PAST_EDIT')
@@ -1409,15 +1423,15 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
     return judgement('inconclusive', 'no reference to compare with')
   }
   if (diff.length) return judgement('flag', describeDiff(diff, billing), diff)
-  if ((inflated.length && billing.inputOverbilled) || (output.inflated && billing.outputOverbilled)) {
+  if ((paidInflated.length > 0 && billing.inputOverbilled) || (paidOutputInflated && billing.outputOverbilled)) {
     if (!backed) {
       add('REFERENCE_NOT_BACKED', [], 'no other seller of the model counts like the reference, more agree on another count, or unread replies could overturn the tally')
       return judgement('inconclusive', 'the reference is not backed by the model\'s other sellers')
     }
   }
   if (outputUnresolved) {
-    const detail = `${output.unmeasured.length} output suspect${output.unmeasured.length === 1 ? '' : 's'} could not be measured by the reference`
-    add('UNMEASURED_OUTPUT', output.unmeasured, detail)
+    const detail = `${paidUnmeasuredOutput.length} output suspect${paidUnmeasuredOutput.length === 1 ? '' : 's'} could not be measured by the reference`
+    add('UNMEASURED_OUTPUT', paidUnmeasuredOutput, detail)
     return judgement('inconclusive', detail)
   }
   const growingDone = input.sessions.some((session) => session.kind === 'growing' && answered.filter((entry) => entry.session === session).length >= rule.minSessionCalls)
@@ -1516,6 +1530,48 @@ export function billingJudgeFingerprint(): Record<string, unknown> {
       const judged = judgeBillingCanary(sampleUnmeasuredOutputCanary(oneMeasured))
       return [oneMeasured, judged.outcome, judged.reason, judged.diffFindings, judged.findings.map((finding) => [finding.code, finding.calls]), judged.output.unmeasured, judged.bill]
     }),
+    // Calls served under a seller's free allowance contribute 0 to monetary bills and never trigger monetary DIFFs,
+    // while keeping token-count diagnostics and still flagging identical paid calls.
+    freeAllowance: SAMPLE_FREE_ALLOWANCE_MODES.map((mode) => {
+      const judged = judgeBillingCanary(sampleFreeAllowanceCanary(mode))
+      return [mode, judged.outcome, judged.diffFindings, judged.findings.map((finding) => [finding.code, finding.calls]), judged.bill]
+    }),
+  }
+}
+
+type SampleFreeAllowanceMode = 'paid-input' | 'free-input' | 'paid-output' | 'free-output' | 'mixed-output'
+const SAMPLE_FREE_ALLOWANCE_MODES: readonly SampleFreeAllowanceMode[] = ['paid-input', 'free-input', 'paid-output', 'free-output', 'mixed-output']
+
+function sampleFreeAllowanceCanary(mode: SampleFreeAllowanceMode): BillingCanaryInput {
+  if (mode === 'paid-input' || mode === 'free-input') {
+    const canary = sampleCanary('inflated')
+    if (mode === 'paid-input') return canary
+    return {
+      ...canary,
+      sessions: canary.sessions.map((session) => ({
+        ...session,
+        calls: session.calls.map((call) => ({ ...call, freeAllowance: true, paidMicroUsd: null })),
+      })),
+    }
+  }
+  const canary = sampleCanary('exact')
+  return {
+    ...canary,
+    sessions: canary.sessions.map((session, sessionIndex) => ({
+      ...session,
+      calls: session.calls.map((call) => {
+        if (!call.usage) return call
+        const padded = sessionIndex === 0 && (call.call === 1 || call.call === 2)
+        const usage = padded ? { ...call.usage, outputTokens: 80 } : call.usage
+        const free = mode === 'free-output' || (mode === 'mixed-output' && sessionIndex === 0 && call.call === 1)
+        return {
+          ...call,
+          usage,
+          ...(padded ? { refAnswer: 5 } : {}),
+          ...(free ? { freeAllowance: true, paidMicroUsd: null } : { paidMicroUsd: fairUsageMicroUsd(usage, SAMPLE_PRICES) }),
+        }
+      }),
+    })),
   }
 }
 

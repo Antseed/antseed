@@ -1,3 +1,4 @@
+import { canonicalJsonStringify } from '@antseed/fingerprints'
 import { auditedServiceNames } from '../../audited-models.js'
 import { matchesEnrolledService } from '../../response-auth-reader.js'
 import { sameModelService } from '../../service-discovery.js'
@@ -55,4 +56,72 @@ export function isReplayWitnessReply(
   audited: ReplayAuditedModel,
 ): boolean {
   return isReplayWitnessService(requestedService, audited) && isReplayWitnessService(signedService, audited)
+}
+
+/** Service aliases replay recognizes when asking a witness for `model` / `service`. */
+export function replayWitnessAliases(model: string | undefined, service: string): string[] {
+  return [...(model ? auditedServiceNames(model) : []), service]
+}
+
+/**
+ * Records an eligible offer under `peerKey`, preserving insertion order and deduplicating by lower-cased service name
+ * so checks can evaluate replay admission across every eligible offer of a peer before picking one.
+ */
+export function addPeerOffer<Peer extends { service: string }>(
+  peers: Map<string, Peer[]>,
+  peerKey: string,
+  offer: Peer,
+): void {
+  const existing = peers.get(peerKey)
+  if (!existing) {
+    peers.set(peerKey, [offer])
+    return
+  }
+  const normalizedService = offer.service.trim().toLowerCase()
+  if (!existing.some((entry) => entry.service.trim().toLowerCase() === normalizedService)) {
+    existing.push(offer)
+  }
+}
+
+/**
+ * Selects at most one replay-recognized witness offer per peer (excluding `auditedPeerKey`) from `peers`,
+ * picking the first offer per peer accepted by `isReplayWitnessService`.
+ */
+export function replayWitnessPeers<Peer extends { service: string }>(
+  peers: ReadonlyMap<string, readonly Peer[]>,
+  auditedPeerKey: string,
+  audited: ReplayAuditedModel,
+): Array<readonly [string, Peer]> {
+  const selected: Array<readonly [string, Peer]> = []
+  for (const [peer, offers] of peers) {
+    if (peer === auditedPeerKey) continue
+    const replayable = offers.find((offer) => isReplayWitnessService(offer.service, audited))
+    if (replayable) selected.push([peer, replayable] as const)
+  }
+  return selected
+}
+
+/**
+ * Stable scope key for a check screen's bank/settings object so per-bank reference measurements, generated probe data,
+ * provider-label sanitizers, and witness votes stay isolated when a lane handles both resumed and fresh banks.
+ */
+export function screenSettingsKey(settings: unknown): string {
+  if (settings === null || settings === undefined) return 'default'
+  if (typeof settings === 'object') {
+    const record = settings as Record<string, unknown>
+    const referenceId = typeof record['referenceId'] === 'string' && record['referenceId'].length > 0 ? record['referenceId'] : null
+    const provenance = record['provenance'] ?? null
+    const params = (record['generator'] as { params?: Record<string, unknown> } | undefined)?.params
+    const referenceRoute = params?.['referenceRoute'] ?? null
+    const providerPin = params?.['providerPin'] ?? null
+    if (referenceId !== null || provenance !== null || referenceRoute !== null || providerPin !== null) {
+      return canonicalJsonStringify({ referenceId, provenance, referenceRoute, providerPin })
+    }
+    try {
+      return canonicalJsonStringify(settings)
+    } catch {
+      return 'default'
+    }
+  }
+  return String(settings)
 }

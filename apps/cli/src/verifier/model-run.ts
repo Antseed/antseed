@@ -51,7 +51,8 @@ import { parsePersistedPeers } from '../proxy/buyer-proxy.js'
 import { detectRequestServiceApiProtocol } from '@antseed/api-adapter'
 import { findAdvertisedServiceProtocols, resolvePeerRoutePlan } from '../proxy/routing.js'
 import { BILLING_NATIVE_PROTOCOLS, billingPathOf, chooseBillingVariant } from './methods/billing/billing-prompts.js'
-import { keepsCarriedBillingRecord } from './methods/billing/method.js'
+import { keepsCarriedBillingRecord, nativeBillingWork } from './methods/billing/method.js'
+export { nativeBillingWork }
 import { createIdleBudgetTracker, type IdleBudgetTracker } from './methods/shared/seller-clock.js'
 import { auditPriceRejection, type AuditPriceCap } from './audit-price.js'
 import { kbfAuditBatches } from './kbf-batching.js'
@@ -531,6 +532,13 @@ export interface VerificationTargetPolicy {
    */
   billingEnabled?: boolean
   /**
+   * Whether the running buyer supports `x-antseed-native-protocol-only`. When explicitly provided (every `run.ts`
+   * caller passes a boolean derived from the run's once-per-run capability probe), the native billing price gate
+   * runs only when `nativeBillingWork(billingEnabled, buyerSupportsNativeOnly)` is true; when omitted in direct
+   * unit-level policy calls, `billingEnabled !== false` governs. The Chat price gate is always unconditional.
+   */
+  buyerSupportsNativeOnly?: boolean
+  /**
    * What the attempt sends; `full` when left unset. A question-only `extension` or a `no-billing` repair that already
    * retains a kept billing record sends no billing probe, so its native offer is not read either, while the offer its
    * questions are asked on is held to the cap as always.
@@ -564,7 +572,7 @@ export async function buyerSupportsNativeProtocolOnly(
 
 export async function loadBuyerProxySnapshot(
   dataDir: string,
-  options?: { fetchFn?: typeof fetch; statusTimeoutMs?: number },
+  options?: { fetchFn?: typeof fetch; statusTimeoutMs?: number; probeNativeProtocolOnly?: boolean },
 ): Promise<BuyerProxySnapshot> {
   const statePath = join(dataDir, 'buyer.state.json')
   let parsed: {
@@ -592,17 +600,19 @@ export async function loadBuyerProxySnapshot(
   const peers = parsePersistedPeers(parsed)
   if (peers.length === 0) throw new Error('buyer proxy has no live discovered peers')
   const baseUrl = `http://127.0.0.1:${String(parsed.port)}`
-  const nativeProtocolOnly = await buyerSupportsNativeProtocolOnly(baseUrl, {
-    ...(options?.fetchFn ? { fetchFn: options.fetchFn } : {}),
-    ...(options?.statusTimeoutMs !== undefined ? { timeoutMs: options.statusTimeoutMs } : {}),
-  })
+  const nativeProtocolOnly = options?.probeNativeProtocolOnly === false
+    ? undefined
+    : await buyerSupportsNativeProtocolOnly(baseUrl, {
+      ...(options?.fetchFn ? { fetchFn: options.fetchFn } : {}),
+      ...(options?.statusTimeoutMs !== undefined ? { timeoutMs: options.statusTimeoutMs } : {}),
+    })
   return {
     baseUrl,
     statePath,
     pid: Number(parsed.pid),
     peers,
     settings: parseRunningBuyerSettings(parsed.settings),
-    nativeProtocolOnly,
+    ...(nativeProtocolOnly !== undefined ? { nativeProtocolOnly } : {}),
   }
 }
 
@@ -764,11 +774,13 @@ export function classifyVerificationTarget(
   if (chatRejection) return chatRejection
 
   // The billing check probes the seller in its own API, on the offer that route is dispatched to: the audit pays that
-  // offer's price, so it is held to the same cap, and an invalid one is refused as the buyer refuses it. With the
-  // billing check off, on a question-only extension, or on a repair retaining a kept billing record, that offer is
-  // never paid, so it is not read. The offer is looked up under the service exactly as the seller lists it, as the
-  // buyer prices the route.
-  if (policy.billingEnabled !== false && policy.work !== 'extension' && policy.work !== 'no-billing') {
+  // offer's price, so it is held to the same cap, and an invalid one is refused as the buyer refuses it. When billing
+  // cannot run (toggle off or buyer without native-only routing support), on a question-only extension, or on a repair
+  // retaining a kept billing record, that offer is never paid, so it is not read.
+  const nativeBillingRuns = policy.buyerSupportsNativeOnly === undefined
+    ? policy.billingEnabled !== false
+    : nativeBillingWork(policy.billingEnabled, policy.buyerSupportsNativeOnly)
+  if (nativeBillingRuns && policy.work !== 'extension' && policy.work !== 'no-billing') {
     const nativeRejection = checkNativeBillingRoutePriceGate(peer, shared.service, shared.matchedService, policy, false)
     if (nativeRejection) return nativeRejection
   }
@@ -877,6 +889,47 @@ export function auditableSellers(
     sellers.set(key, { peerId: peer.peerId, service: eligibility.service, ...(protocols.length > 0 ? { protocols } : {}) })
   }
   return [...sellers.values()]
+}
+
+/**
+ * Every eligible offer of the model's sellers on one route before deduplicating by peer: preserves all eligible
+ * exact-named and canonical-named offers per peer so checks that enforce replay witness admission (`input-overhead`
+ * and `billing`) can choose an in-cap replay-recognized offer even when an operator-configured alias appears earlier
+ * in `services`. Deduplicated by `(peer, lowercased service)` while preserving exact-first order.
+ */
+export function auditableSellerOffers(
+  peers: readonly PeerInfo[],
+  services: readonly string[],
+  policy: VerificationTargetPolicy,
+  route: 'chat' | 'billing' = 'chat',
+): Array<TokenizerPrecheckSeller & { protocols?: string[] }> {
+  const names = services
+    .map((service) => service.trim().toLowerCase())
+    .filter((service, index, all) => service.length > 0 && all.indexOf(service) === index)
+  const offers: Array<TokenizerPrecheckSeller & { protocols?: string[] }> = []
+  const seen = new Set<string>()
+  const chatPolicy: VerificationTargetPolicy = { ...policy, billingEnabled: false }
+  const classify = (peer: PeerInfo, service: string): TargetEligibility => (
+    route === 'billing'
+      ? classifyBillingWitness(peer, service, policy)
+      : classifyVerificationTarget(peer, service, chatPolicy)
+  )
+  for (const peer of peers) {
+    const peerKey = peerComparisonKey(peer.peerId)
+    const advertised = advertisedServices(peer)
+    const exact = names.filter((name) => advertised.has(name))
+    const rest = names.filter((name) => !advertised.has(name))
+    for (const candidate of [...exact, ...rest]) {
+      const eligibility = classify(peer, candidate)
+      if (!eligibility.eligible) continue
+      const offerKey = `${peerKey}\u0000${eligibility.service.trim().toLowerCase()}`
+      if (seen.has(offerKey)) continue
+      seen.add(offerKey)
+      const protocols = preferredBillingProtocols(peer, eligibility.service)
+      offers.push({ peerId: peer.peerId, service: eligibility.service, ...(protocols.length > 0 ? { protocols } : {}) })
+    }
+  }
+  return offers
 }
 
 type ResolvedOffer =

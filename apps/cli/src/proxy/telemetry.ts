@@ -1,7 +1,6 @@
-import { computeCostUsdc, isExposedResponseHeader, isRequestFreeByPrice, selectBillingRoute, usageForBilling, type PeerInfo, type SelectedBillingRoute, type SerializedHttpRequest, type SerializedHttpResponse, type ServicePricing } from '@antseed/node'
+import { computeCostUsdc, extractRequestedService, isExposedResponseHeader, isRequestFreeByPrice, selectBillingRoute, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse, type ServicePricing } from '@antseed/node'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { pickProviderForPeer } from './routing.js'
-import { extractRequestedService } from './request-utils.js'
 import { TELEMETRY_HEADERS } from './telemetry-headers.js'
 import { FREE_TIER_SERVED_COVERED, FREE_TIER_SERVED_HEADER } from '@antseed/node/free-tier-program'
 
@@ -97,22 +96,19 @@ function findAdvertisedProvider(peer: PeerInfo, provider: string): string {
     ?? provider
 }
 
-function toResolvedPricing(pricing: SelectedBillingRoute['tokenPricing']): ResolvedPricing {
-  return {
-    inputUsdPerMillion: toFiniteNumberOrNull(pricing?.inputUsdPerMillion),
-    outputUsdPerMillion: toFiniteNumberOrNull(pricing?.outputUsdPerMillion),
-    cachedInputUsdPerMillion: toFiniteNumberOrNull(pricing?.cachedInputUsdPerMillion),
-  }
-}
-
 const UNKNOWN_PRICING: ResolvedPricing = Object.freeze({
   inputUsdPerMillion: null,
   outputUsdPerMillion: null,
   cachedInputUsdPerMillion: null,
 })
 
-function resolveActiveSessionFallbackPricing(activeSessionPricing?: ServicePricing | null): ResolvedPricing {
-  return activeSessionPricing ? toResolvedPricing(activeSessionPricing) : UNKNOWN_PRICING
+function toResolvedPricing(pricing: ServicePricing | null | undefined): ResolvedPricing {
+  if (!pricing) return UNKNOWN_PRICING
+  return {
+    inputUsdPerMillion: toFiniteNumberOrNull(pricing.inputUsdPerMillion),
+    outputUsdPerMillion: toFiniteNumberOrNull(pricing.outputUsdPerMillion),
+    cachedInputUsdPerMillion: toFiniteNumberOrNull(pricing.cachedInputUsdPerMillion),
+  }
 }
 
 /**
@@ -135,15 +131,13 @@ function resolveTelemetryBilling(
   pricing: ResolvedPricing
   unitPriced: boolean | null
 } {
-  const service = extractRequestedService(request)
+  const service = extractRequestedService(peer, request) ?? null
   const billingRoute = service ? selectBillingRoute(peer, request, service) : null
   if (billingRoute) {
     return {
       provider: billingRoute.provider,
       service,
-      pricing: billingRoute.tokenPricing
-        ? toResolvedPricing(billingRoute.tokenPricing)
-        : resolveActiveSessionFallbackPricing(activeSessionPricing),
+      pricing: toResolvedPricing(billingRoute.tokenPricing ?? activeSessionPricing),
       unitPriced: (billingRoute.unitModel?.components ?? []).some((component) => component.priceUsd > 0),
     }
   }
@@ -161,7 +155,7 @@ function resolveTelemetryBilling(
   return {
     provider,
     service,
-    pricing: resolveActiveSessionFallbackPricing(activeSessionPricing),
+    pricing: toResolvedPricing(activeSessionPricing),
     unitPriced: service ? false : null,
   }
 }

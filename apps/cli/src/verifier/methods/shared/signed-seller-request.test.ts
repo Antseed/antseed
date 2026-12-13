@@ -6,10 +6,13 @@ import {
   SIGNED_REQUEST_RETRY_WAIT,
   askSellerSigned,
   signedExchange,
+  signedRequestFailure,
   signedRetryWaitMs,
   type SignedSellerRequestInput,
   type VerifierProbePath,
 } from './signed-seller-request.js'
+import { boundedProbeClock } from '../input-overhead/method.js'
+import { totalClock } from './seller-clock.test-support.js'
 
 const PEER = 'ab'.repeat(32)
 
@@ -265,4 +268,50 @@ test('a request stopped while it waits for a slot of the limiter is not sent onc
   assert.equal(sent, 0, 'the request was counted as sent')
   assert.equal(record.statusCode, null)
   assert.equal(record.failureReason, 'the audit was stopped')
+})
+
+test('expiring boundedProbeClock on first try preserves the timeout reason while plain AbortSignal.timeout keeps the audit-stopped reason', async () => {
+  const parent = totalClock()
+  const probeClock = boundedProbeClock({ ...parent, idleMs: 35 })
+  let tries = 0
+  try {
+    const record = await askSellerSigned({
+      proxyBaseUrl: 'http://127.0.0.1:1',
+      peerId: PEER,
+      service: 'claude-sonnet-5',
+      responseAuthReader: { async waitForVerified() { throw new Error('unused') }, close() {} },
+      limiter: new ConcurrencyLimiter(2),
+      signal: probeClock.signal,
+      clock: probeClock,
+      fetchFn: async (_url, init) => {
+        tries += 1
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal!.reason), { once: true })
+        })
+      },
+    }, { messages: [] })
+    assert.equal(tries, 1)
+    assert.equal(parent.signal.aborted, false, 'parent audit clock must stay active')
+    assert.notEqual(record.failureReason, 'the audit was stopped')
+    assert.match(record.failureReason ?? '', /did not answer the long text within 35ms/)
+    assert.equal(signedRequestFailure(record), 'may-pass')
+
+    // Plain AbortSignal.timeout (used by crowd deadlines, FLIPS, and output-echo) keeps `'the audit was stopped'`.
+    const genericTimeout = await askSellerSigned({
+      proxyBaseUrl: 'http://127.0.0.1:1',
+      peerId: PEER,
+      service: 'claude-sonnet-5',
+      responseAuthReader: { async waitForVerified() { throw new Error('unused') }, close() {} },
+      limiter: new ConcurrencyLimiter(2),
+      signal: AbortSignal.timeout(25),
+      fetchFn: async (_url, init) => new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal!.reason), { once: true })
+      }),
+    }, { messages: [] })
+    assert.equal(genericTimeout.failureReason, 'the audit was stopped')
+    assert.equal(signedRequestFailure(genericTimeout), 'stopped')
+  } finally {
+    probeClock.close()
+    parent.dispose()
+  }
 })

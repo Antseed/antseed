@@ -196,21 +196,29 @@ export function logFailure(options: FailureLogOptions | undefined, summary: stri
   options.onFailure(options.label ? `${options.label}: ${summary}` : summary)
 }
 
-/** Emits only structured, validated failure fields to explicit debug callbacks (never raw upstream text). */
-function logDebugFailure(options: FailureLogOptions | undefined, detail: Omit<FailureDebugDetail, 'callId'>): void {
-  if (!options?.onDebugFailure) return
-  const callId = safeCallId(options.label)
+/** Normalizes structured failure diagnostics to allowlisted fields only (never raw upstream text). */
+function normalizeDebugFailure(detail: FailureDebugDetail): FailureDebugDetail {
+  const callId = safeCallId(detail.callId)
   const category = isAllowlistedFailureCategory(detail.category) ? detail.category : 'request failed'
   const httpStatus = validHttpStatus(detail.httpStatus)
   const errorName = safeErrorToken(detail.errorName)
   const errorCode = safeErrorToken(detail.errorCode)
-  options.onDebugFailure({
+  return {
     ...(callId !== null ? { callId } : {}),
     category,
     ...(httpStatus !== null ? { httpStatus } : {}),
     ...(errorName !== null ? { errorName } : {}),
     ...(errorCode !== null ? { errorCode } : {}),
-  })
+  }
+}
+
+/** Emits only structured, validated failure fields to explicit debug callbacks (never raw upstream text). */
+function logDebugFailure(options: FailureLogOptions | undefined, detail: Omit<FailureDebugDetail, 'callId'>): void {
+  if (!options?.onDebugFailure) return
+  options.onDebugFailure(normalizeDebugFailure({
+    ...detail,
+    ...(options.label !== undefined ? { callId: options.label } : {}),
+  }))
 }
 
 /**
@@ -219,17 +227,13 @@ function logDebugFailure(options: FailureLogOptions | undefined, detail: Omit<Fa
  * to Antseed's debug channel (`ANTSEED_DEBUG` / `DEBUG`) only. Never logs upstream bodies or exception text.
  */
 export function debugFailureDetail(checkLabel: string, detail: FailureDebugDetail): void {
-  const callId = safeCallId(detail.callId)
-  const category = isAllowlistedFailureCategory(detail.category) ? detail.category : 'request failed'
-  const httpStatus = validHttpStatus(detail.httpStatus)
-  const errorName = safeErrorToken(detail.errorName)
-  const errorCode = safeErrorToken(detail.errorCode)
+  const normalized = normalizeDebugFailure(detail)
   const parts: string[] = []
-  if (callId !== null) parts.push(`call=${callId}`)
-  parts.push(`category=${category}`)
-  if (httpStatus !== null) parts.push(`http=${httpStatus}`)
-  if (errorName !== null) parts.push(`name=${errorName}`)
-  if (errorCode !== null) parts.push(`code=${errorCode}`)
+  if (normalized.callId !== undefined) parts.push(`call=${normalized.callId}`)
+  parts.push(`category=${normalized.category}`)
+  if (normalized.httpStatus !== undefined) parts.push(`http=${normalized.httpStatus}`)
+  if (normalized.errorName !== undefined) parts.push(`name=${normalized.errorName}`)
+  if (normalized.errorCode !== undefined) parts.push(`code=${normalized.errorCode}`)
   debugWarn(`[verifier] ${checkLabel}: ${parts.join(' ')}`)
 }
 

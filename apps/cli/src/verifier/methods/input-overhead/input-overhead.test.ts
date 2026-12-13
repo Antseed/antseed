@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { readdir, readFile } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -9,6 +10,7 @@ import { VERIFIER_VERDICT } from '@antseed/node/payments'
 import { flaggingChecks, passedChecks, validateStoredChecks, type AuditCheckId } from '../../audit-checks.js'
 import { ConcurrencyLimiter, type AuditTaskLimiter } from '../../audit-concurrency.js'
 import { settleAuditVerdict } from '../../close-call.js'
+import { prepareAuditPublication } from '../../ipfs-publication.js'
 import { validateAuditMatchesSummary } from '../../model-audit.js'
 import { createReferenceRequestLimiter } from '../../model-reference.js'
 import type { ModelVerificationTargetResult } from '../../model-run.js'
@@ -42,7 +44,7 @@ import {
   type InputOverheadReferenceV1,
   type InputOverheadV1,
 } from './input-overhead.js'
-import { INPUT_OVERHEAD_CHECK } from './method.js'
+import { INPUT_OVERHEAD_CHECK, boundedProbeClock } from './method.js'
 
 /** What the reference endpoint of the test support counts: the model's tokenizer plus its own fixed wrapper of 7 tokens. */
 const referenceCount7 = (content: string): number => 7 + MODEL_TOKENIZER(content)
@@ -1705,4 +1707,265 @@ test('input-overhead omits upstream reference cache key maps from serialized evi
   const tampered = JSON.parse(serializedRecord) as InputOverheadV1
   ;(tampered.reference.asks[0] as unknown as Record<string, unknown>)['cache'] = { [customCacheKey]: 1_200 }
   assert.throws(() => valid(tampered, 'a'), /reference asks are not well formed/)
+})
+
+test('input-overhead stores only replay-required fields, omits raw reference upstream metadata from packaged evidence bytes, and validateInputOverhead rejects upstream', async () => {
+  const privateUpstream = {
+    name: 'private-io-router',
+    type: 'openai',
+    baseUrl: 'https://private-io-8822.internal/v1',
+    model: 'internal-io-model-8822',
+    protocol: 'openai-chat-completions',
+    request: { overrides: { x_internal_route: 'secret-route-55' }, omissions: ['top_p'] },
+    providerPin: ['PrivatePin-8'],
+  }
+  const text = generateInputOverheadText(fixedSequence(1))
+  const ref = await measureInputOverheadReference({
+    text,
+    ask: async () => ({
+      upstream: privateUpstream,
+      results: [
+        { inputTokens: 5_000, cachedInput: false, provider: 'Provider-A', failure: null },
+        { inputTokens: 5_000, cachedInput: false, provider: 'Provider-A', failure: null },
+      ],
+    }),
+  })
+  assert.equal('upstream' in (ref as unknown as Record<string, unknown>), false, 'stored input-overhead reference must omit raw upstream')
+  const sellerStub = seller({ usage: () => 5_000, peerId: 'a' })
+  const record = await runInputOverhead({
+    proxyBaseUrl: 'http://127.0.0.1:8390',
+    peerId: 'a',
+    service: SERVICE,
+    responseAuthReader: sellerStub.responseAuthReader,
+    limiter: new ConcurrencyLimiter(2),
+    fetchFn: sellerStub.fetchFn,
+    reference: async () => ref,
+  })
+  assert.equal(record.outcome, 'clean')
+
+  const dir = await mkdtemp(join(tmpdir(), 'io-p1-4-'))
+  try {
+    const summaryPath = join(dir, 'consensus.json')
+    const sellerPath = join(dir, 'seller-evidence.json')
+    await writeFile(summaryPath, JSON.stringify({ ok: true }))
+    await writeFile(sellerPath, JSON.stringify({ target: { peerId: 'a', service: SERVICE }, inputOverhead: record }))
+    const pub = await prepareAuditPublication({
+      evidenceDir: dir,
+      runId: 'run-io-p1-4',
+      model: SERVICE,
+      evidenceHash: `0x${'22'.repeat(32)}`,
+      evidencePath: summaryPath,
+      evidenceBytes: Buffer.from(JSON.stringify({ ok: true }), 'utf8'),
+      referencePaths: [],
+      auditEvidencePaths: [sellerPath],
+    })
+    const packagedSeller = pub.files.find((f) => f.path.endsWith('seller-evidence.json'))!
+    const packagedText = Buffer.from(packagedSeller.bytes).toString('utf8')
+    for (const marker of ['private-io-8822.internal', 'secret-route-55', 'private-io-router', 'PrivatePin-8', '"upstream"']) {
+      assert.ok(!packagedText.includes(marker), `packaged input-overhead evidence must omit ${marker}`)
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+
+  valid(JSON.parse(JSON.stringify(record)) as InputOverheadV1, 'a')
+  const withUpstream = JSON.parse(JSON.stringify(record)) as InputOverheadV1
+  ;(withUpstream.reference as unknown as Record<string, unknown>)['upstream'] = privateUpstream
+  assert.throws(() => valid(withUpstream, 'a'), /upstream/)
+})
+
+test('input-overhead preserves probe timeout reason when boundedProbeClock expires on first fetch while parent audit remains active', async () => {
+  const parent = totalClock()
+  const probeClock = boundedProbeClock({ ...parent, idleMs: 35 })
+  const text = generateInputOverheadText(fixedSequence(1))
+  let tries = 0
+  try {
+    const record = await runInputOverhead({
+      proxyBaseUrl: 'http://127.0.0.1:8390',
+      peerId: 'a',
+      service: SERVICE,
+      clock: probeClock,
+      responseAuthReader: { async waitForVerified() { throw new Error('unused') }, close() {} },
+      limiter: new ConcurrencyLimiter(2),
+      fetchFn: async (_url, init) => {
+        tries += 1
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal!.reason), { once: true })
+        })
+      },
+      reference: async () => ({
+        text,
+        asks: [{ inputTokens: 5_000, cachedInput: false, provider: 'provider-1' }, { inputTokens: 5_000, cachedInput: false, provider: 'provider-1' }],
+        count: 5_000,
+        failure: null,
+      } as InputOverheadReferenceV1),
+    })
+    assert.equal(tries, 1, 'expired bounded probe clock must not start a second try')
+    assert.equal(parent.signal.aborted, false, 'parent audit signal must remain active')
+    assert.equal(record.outcome, 'inconclusive')
+    assert.equal(record.seller[0]?.failureReason, 'the request timed out')
+    assert.match(record.reason ?? '', /the request timed out/)
+    assert.doesNotMatch(record.reason ?? '', /the audit was stopped/)
+  } finally {
+    probeClock.close()
+    parent.dispose()
+  }
+})
+
+test('input-overhead screen scopes reference measurements, generated long texts, and witness votes to each audit bank', async () => {
+  const bankOld = { referenceId: 'io-bank-old', providerPin: 'old' }
+  const bankFresh = { referenceId: 'io-bank-fresh', providerPin: 'fresh' }
+  const textOld = generateInputOverheadText(fixedSequence(2))
+  const textFresh = generateInputOverheadText(fixedSequence(3))
+  const peerA = 'aa'.repeat(20)
+  const peerB = 'bb'.repeat(20)
+  const signedById = new Map<string, { peerId: string; service: string; requestBase64: string; responseBase64: string }>()
+  const fetchFn: typeof fetch = async (_url, init) => {
+    const headers = new Headers(init?.headers)
+    const peerId = headers.get('x-antseed-pin-peer')!
+    const requestId = headers.get('x-antseed-request-id')!
+    const rawBody = new TextDecoder().decode(init!.body as Uint8Array)
+    const body = JSON.parse(rawBody) as { model: string; messages: Array<{ content: string }> }
+    const content = body.messages[0]!.content
+    const base = referenceCount7(content)
+    const tokens = peerId === peerA ? base + 6_501 : base
+    const responseBody = JSON.stringify({ object: 'chat.completion', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: tokens, completion_tokens: 1 } })
+    signedById.set(requestId, {
+      peerId,
+      service: body.model,
+      requestBase64: signedRequestBase64(requestId, init!.body as Uint8Array),
+      responseBase64: Buffer.from(encodeHttpResponse({ requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(responseBody) })).toString('base64'),
+    })
+    return new Response(responseBody, { status: 200, headers: { 'content-type': 'application/json', 'x-antseed-request-id': requestId } })
+  }
+  const responseAuthReader: ResponseAuthReader = {
+    async waitForVerified({ requestId }) {
+      const ex = signedById.get(requestId)!
+      return {
+        requestId, status: 'verified',
+        responseAuth: { version: 1 as const, requestId, sellerPeerId: ex.peerId, buyerPeerId: 'ff'.repeat(20), advertisedService: ex.service, channelId: `0x${'cc'.repeat(32)}`, provider: 'mock', statusCode: 200, requestHash: `0x${'11'.repeat(32)}`, responseHash: `0x${'22'.repeat(32)}`, responseStartedAt: 1, responseCompletedAt: 2, signature: `0x${'33'.repeat(65)}`, receivedAt: 3, verified: true, verificationError: null },
+        signedPreimages: { encoding: 'antseed-http-codec-v1', signatureEncoding: 'antseed-response-auth-signing-v1', requestBase64: ex.requestBase64, responseBase64: ex.responseBase64, responseAuthSigningBase64: 'AA==', requestHash: `0x${'44'.repeat(32)}`, responseHash: `0x${'55'.repeat(32)}` },
+        failureReason: null,
+      }
+    },
+    close() {},
+  }
+  // Unavailable old bank reaches screen first; fresh bank must still run cleanly.
+  const screen1 = createInputOverheadScreen<typeof bankOld>({
+    model: SERVICE,
+    sellers: [{ peerId: peerA, service: SERVICE }, { peerId: peerB, service: SERVICE }],
+    proxyBaseUrl: 'http://127.0.0.1:8390',
+    responseAuthReader,
+    limiter: new ConcurrencyLimiter(4),
+    fetchFn,
+    reference: async (bank) => measureInputOverheadReference({
+      text: bank.referenceId === bankOld.referenceId ? textOld : textFresh,
+      ask: async (contents) => ({
+        upstream: null,
+        results: contents.map((c) => bank.referenceId === bankOld.referenceId
+          ? { inputTokens: null, cachedInput: false, provider: null, failure: 'HTTP 503' }
+          : { inputTokens: referenceCount7(c), cachedInput: false, provider: 'Provider-Fresh', failure: null }),
+      }),
+    }),
+  })
+  const recOldFail = await screen1.check({ peerId: peerA, service: SERVICE }, bankOld)
+  assert.equal(recOldFail.reference.count, null)
+  const recFreshOk = await screen1.check({ peerId: peerA, service: SERVICE }, bankFresh)
+  assert.equal(recFreshOk.outcome, 'inflated', recFreshOk.reason ?? '')
+  assert.equal(recFreshOk.reference.text, textFresh)
+  valid(JSON.parse(JSON.stringify(recFreshOk)) as InputOverheadV1, peerA)
+
+  // Both banks healthy with distinct long texts: witness votes must stay scoped per bank.
+  const screen2 = createInputOverheadScreen<typeof bankOld>({
+    model: SERVICE,
+    sellers: [{ peerId: peerA, service: SERVICE }, { peerId: peerB, service: SERVICE }],
+    proxyBaseUrl: 'http://127.0.0.1:8390',
+    responseAuthReader,
+    limiter: new ConcurrencyLimiter(4),
+    fetchFn,
+    reference: async (bank) => measureInputOverheadReference({
+      text: bank.referenceId === bankOld.referenceId ? textOld : textFresh,
+      ask: async (contents) => ({
+        upstream: null,
+        results: contents.map((c) => ({ inputTokens: referenceCount7(c), cachedInput: false, provider: bank.providerPin, failure: null })),
+      }),
+    }),
+  })
+  const rOld = await screen2.check({ peerId: peerA, service: SERVICE }, bankOld)
+  const rFresh = await screen2.check({ peerId: peerA, service: SERVICE }, bankFresh)
+  assert.equal(rOld.reference.text, textOld)
+  assert.equal(rFresh.reference.text, textFresh)
+  assert.equal(rOld.outcome, 'inflated')
+  assert.equal(rFresh.outcome, 'inflated')
+  valid(JSON.parse(JSON.stringify(rOld)) as InputOverheadV1, peerA)
+  valid(JSON.parse(JSON.stringify(rFresh)) as InputOverheadV1, peerA)
+})
+
+test('input-overhead witness whose configured alias appears before its built-in alias is admitted via the built-in alias even after caching an own-audit reply under the configured alias', async () => {
+  const canonical = 'claude-opus-5.5'
+  const configuredAlias = 'custom-opus-alias'
+  const peerA = 'aa'.repeat(20)
+  const peerW = 'bb'.repeat(20)
+  const askedWitnessServices: string[] = []
+  const signedById = new Map<string, { peerId: string; service: string; requestBase64: string; responseBase64: string }>()
+  const fetchFn: typeof fetch = async (_url, init) => {
+    const headers = new Headers(init?.headers)
+    const peerId = headers.get('x-antseed-pin-peer')!
+    const requestId = headers.get('x-antseed-request-id')!
+    const rawBody = new TextDecoder().decode(init!.body as Uint8Array)
+    const body = JSON.parse(rawBody) as { model: string; messages: Array<{ content: string }> }
+    if (peerId === peerW) askedWitnessServices.push(body.model)
+    const base = referenceCount7(body.messages[0]!.content)
+    const tokens = peerId === peerA ? base + 6_501 : base
+    const responseBody = JSON.stringify({ object: 'chat.completion', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: tokens, completion_tokens: 1 } })
+    signedById.set(requestId, {
+      peerId,
+      service: body.model,
+      requestBase64: signedRequestBase64(requestId, init!.body as Uint8Array),
+      responseBase64: Buffer.from(encodeHttpResponse({ requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(responseBody) })).toString('base64'),
+    })
+    return new Response(responseBody, { status: 200, headers: { 'content-type': 'application/json', 'x-antseed-request-id': requestId } })
+  }
+  const responseAuthReader: ResponseAuthReader = {
+    async waitForVerified({ requestId }) {
+      const ex = signedById.get(requestId)!
+      return {
+        requestId, status: 'verified',
+        responseAuth: { version: 1 as const, requestId, sellerPeerId: ex.peerId, buyerPeerId: 'ff'.repeat(20), advertisedService: ex.service, channelId: `0x${'cc'.repeat(32)}`, provider: 'mock', statusCode: 200, requestHash: `0x${'11'.repeat(32)}`, responseHash: `0x${'22'.repeat(32)}`, responseStartedAt: 1, responseCompletedAt: 2, signature: `0x${'33'.repeat(65)}`, receivedAt: 3, verified: true, verificationError: null },
+        signedPreimages: { encoding: 'antseed-http-codec-v1', signatureEncoding: 'antseed-response-auth-signing-v1', requestBase64: ex.requestBase64, responseBase64: ex.responseBase64, responseAuthSigningBase64: 'AA==', requestHash: `0x${'44'.repeat(32)}`, responseHash: `0x${'55'.repeat(32)}` },
+        failureReason: null,
+      }
+    },
+    close() {},
+  }
+  const screen = createInputOverheadScreen<null>({
+    model: canonical,
+    sellers: [
+      { peerId: peerA, service: canonical },
+      { peerId: peerW, service: configuredAlias },
+      { peerId: peerW, service: canonical },
+    ],
+    proxyBaseUrl: 'http://127.0.0.1:8390',
+    responseAuthReader,
+    limiter: new ConcurrencyLimiter(4),
+    fetchFn,
+    reference: async () => measureInputOverheadReference({
+      text: generateInputOverheadText(fixedSequence(1)),
+      ask: async (contents) => ({
+        upstream: null,
+        results: contents.map((c) => ({ inputTokens: referenceCount7(c), cachedInput: false, provider: 'Provider-A', failure: null })),
+      }),
+    }),
+  })
+  // Witness peer W is first audited under its configured alias, caching an inadmissible reply.
+  await screen.check({ peerId: peerW, service: configuredAlias, serviceAliases: [canonical, configuredAlias] }, null)
+  // Now audit target A under canonical: witness W must be asked under canonical and corroborate the flag.
+  const record = await screen.check({ peerId: peerA, service: canonical, serviceAliases: [canonical, configuredAlias] }, null)
+  assert.ok(askedWitnessServices.includes(canonical), `expected witness to be asked under built-in alias ${canonical}, saw ${JSON.stringify(askedWitnessServices)}`)
+  assert.equal(record.outcome, 'inflated', record.reason ?? '')
+  assert.equal(record.crowd?.backers.length, 1)
+  assert.equal(record.crowd?.backers[0]?.service, canonical)
+  const evidence = { target: { peerId: peerA, service: canonical }, reference: { referenceModel: canonical }, inputOverhead: JSON.parse(JSON.stringify(record)) as InputOverheadV1 }
+  assert.doesNotThrow(() => validateStoredChecks(evidence, 'submit'))
+  assert.doesNotThrow(() => validateStoredChecks(evidence, 'confirmer'))
 })

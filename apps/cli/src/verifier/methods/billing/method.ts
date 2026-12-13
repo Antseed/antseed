@@ -3,6 +3,7 @@ import { outcome, stored, type RecordCheck } from '../../audit-method.js'
 import { asSuppression, bankSetting, settingLevel, type ThinkingSetting } from '../../audit-thinking.js'
 import { verifierSpendTag } from '../../spend-reader.js'
 import { debugFailureDetail } from '../shared/stored-failure.js'
+import { screenSettingsKey } from '../shared/audited-model.js'
 import { readSignedUsageCounts } from './billing-usage.js'
 import {
   STOPPED_BEFORE_BILLING,
@@ -23,6 +24,19 @@ import {
 /** Run-cause inactivity reason recorded when the running buyer does not report native-only routing support. */
 export const BUYER_NATIVE_PROTOCOL_UNSUPPORTED_REASON = 'the running buyer does not support native-only billing probes'
 const BILLING_INACTIVE_FILE = 'billing-inactive.json'
+
+/**
+ * Shared predicate for whether native billing probes can run: requires both the billing check toggle
+ * (`billingEnabled !== false`) and a running buyer verified to support native-only routing
+ * (`buyerSupportsNativeOnly === true`). Used across retry give-up, planning, enrollment, target
+ * classification, and screen creation so an unsupported or unknown buyer never applies the native price gate.
+ */
+export function nativeBillingWork(
+  billingEnabled: boolean | undefined,
+  buyerSupportsNativeOnly: boolean | undefined,
+): boolean {
+  return billingEnabled !== false && buyerSupportsNativeOnly === true
+}
 
 /**
  * Whether a carried billing record is kept on resume/retry rather than re-probed:
@@ -115,7 +129,7 @@ export const BILLING_CHECK: RecordCheck<'billing'> = {
   // cap (`MethodEnv.billingSellers`), since the crowd is asked in its own API too.
   forRun: (run) => (env) => {
     const { model, seller, reference, limiters, report } = env
-    if (seller.nativeProtocolOnly !== true) {
+    if (!nativeBillingWork(true, seller.nativeProtocolOnly)) {
       void report.file(BILLING_INACTIVE_FILE, { model, reason: BUYER_NATIVE_PROTOCOL_UNSUPPORTED_REASON }).catch(() => undefined)
       report.warn(`${model}: ${BUYER_NATIVE_PROTOCOL_UNSUPPORTED_REASON}; restart the buyer to run the billing check`)
       return null
@@ -147,6 +161,7 @@ export const BILLING_CHECK: RecordCheck<'billing'> = {
     return createBillingScreen<KbfReferenceV1>({
       model,
       sellers: env.billingSellers ?? env.sellers,
+      settingsKey: screenSettingsKey,
       ...sellerInput,
       spendReader: spendReader ?? null,
       spendTag: verifierSpendTag(run.runId),
@@ -156,12 +171,14 @@ export const BILLING_CHECK: RecordCheck<'billing'> = {
       onUnbacked: (_crowd, count) => report.warn(`${model}: a seller's billing accusation rests on the reference's count of ${count} input tokens for the `
         + 'billing canary\'s first call, which the model\'s other sellers do not decisively back; such a seller is judged on the other tests.'),
       reference: async (bank, sanitizeProvider) => {
+        let upstream: unknown = null
         const measured = await measureBillingReference({
           ask: ask(bank),
           sanitizeProvider,
+          onUpstream: (value) => { upstream = value },
           onDebugFailure: (detail) => debugFailureDetail(`${model}: billing`, detail),
         })
-        report.reference('billing', measured)
+        report.reference('billing', { ...measured, upstream })
         if (measured.count === null) {
           report.warn(`${model}: the billing check has no reference this run (${measured.failure}); its sellers are judged on the other tests`)
         }

@@ -14,8 +14,9 @@ import {
   validateInputOverhead,
 } from './input-overhead.js'
 import { createIdleBudgetTracker, runOffClock, type SellerClock } from '../shared/seller-clock.js'
-import { SIGNED_REQUEST_TIMEOUT_MS } from '../shared/signed-seller-request.js'
+import { ProbeIdleTimeoutError, SIGNED_REQUEST_TIMEOUT_MS } from '../shared/signed-seller-request.js'
 import { debugFailureDetail } from '../shared/stored-failure.js'
+import { screenSettingsKey } from '../shared/audited-model.js'
 
 /**
  * The input overhead check as the list of tests holds it (`../index.ts`): how its record is read, and how a run and an
@@ -87,9 +88,10 @@ export const INPUT_OVERHEAD_CHECK: RecordCheck<'inputOverhead'> = {
   fingerprint: inputOverheadFingerprint,
   // The input overhead check of this model's sellers (`createInputOverheadScreen`): its long text is written and
   // measured on the reference once, and its crowd is every seller of the model the buyer would audit, as for the pre-check.
-  forRun: () => ({ model, sellers, seller, reference, limiters, report }) => createInputOverheadScreen<KbfReferenceV1>({
+  forRun: () => ({ model, sellers, inputOverheadSellers, seller, reference, limiters, report }) => createInputOverheadScreen<KbfReferenceV1>({
     model,
-    sellers,
+    sellers: inputOverheadSellers ?? sellers,
+    settingsKey: screenSettingsKey,
     ...seller,
     onFailure: (summary) => report.warn(`${model}: input overhead: ${summary}`),
     onDebugFailure: (detail) => debugFailureDetail(`${model}: input overhead`, detail),
@@ -108,10 +110,13 @@ export const INPUT_OVERHEAD_CHECK: RecordCheck<'inputOverhead'> = {
             + `for the long text (${count} tokens); such a seller is judged on the other tests.`)
     },
     reference: async (bank) => {
+      let upstream: unknown = null
       const measured = await measureInputOverheadReference({
         ask: (contents, signal) => reference.inputTokens(bank, contents, { maxTokens: INPUT_OVERHEAD_RULE.maxTokens, signal, limiter: limiters.reference }),
+        onUpstream: (value) => { upstream = value },
         onDebugFailure: (detail) => debugFailureDetail(`${model}: input overhead`, detail),
       })
+      report.reference?.('input-overhead', { ...measured, upstream })
       if (measured.count === null) {
         report.warn(`${model}: the input overhead check has no reference this run (${measured.failure}); its sellers are judged on the other tests`)
       }
@@ -132,7 +137,7 @@ export function boundedProbeClock(parent: SellerClock): SellerClock & { close():
   const boundMs = parent.idleMs ?? SIGNED_REQUEST_TIMEOUT_MS
   const signal = AbortSignal.any([parent.signal, probeController.signal])
   const idle = createIdleBudgetTracker(boundMs, () => {
-    probeController.abort(new Error(`the seller did not answer the long text within ${boundMs}ms`))
+    probeController.abort(new ProbeIdleTimeoutError(`the seller did not answer the long text within ${boundMs}ms`))
   })
   // Once the probe is stopped its idle budget is over too: no timer is left armed.
   signal.addEventListener('abort', () => idle.close(), { once: true })

@@ -40,9 +40,11 @@ import type { SellerAudit } from './audit-method.js'
 import { writeJsonAtomic } from './atomic-files.js'
 import { kbfAuditBatches } from './kbf-batching.js'
 import {
+  auditableSellerOffers,
   classifyVerificationTarget,
   classifyVerificationTargetServices,
   loadBuyerProxySnapshot,
+  nativeBillingWork,
   readModelAuditCheckpoints,
   auditableSellers,
   sellerOfferTerms,
@@ -2784,4 +2786,73 @@ test('LazyAuditDeadline measures elapsed total audit time monotonically even whe
     t.mock.timers.reset()
     await rm(directory, { recursive: true, force: true })
   }
+})
+
+test('nativeBillingWork gates native price check on buyer capability and auditableSellerOffers preserves replayable offers per peer', () => {
+  const id = (byte: string) => byte.repeat(20) as PeerId
+  const model = 'claude-opus-5.5'
+  const configuredAlias = 'custom-opus-alias'
+  const priceCap = { ...targetPolicy.priceCap, model, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } }
+  const offer = (input: number, output: number, service: string) => ({
+    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
+    services: { [service]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+  })
+  assert.equal(nativeBillingWork(true, true), true)
+  assert.equal(nativeBillingWork(undefined, true), true)
+  assert.equal(nativeBillingWork(false, true), false)
+  assert.equal(nativeBillingWork(true, false), false)
+  assert.equal(nativeBillingWork(true, undefined), false)
+
+  const seller = peer({
+    peerId: id('e1'),
+    providers: ['openai-compat', 'anthropic'],
+    providerPricing: {
+      'openai-compat': offer(1, 2, model),
+      anthropic: offer(5, 20, model),
+    },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+  assert.equal(classifyVerificationTarget(seller, model, { minReputation: 50, priceCap, billingEnabled: true, buyerSupportsNativeOnly: false }).eligible, true)
+  assert.equal(classifyVerificationTarget(seller, model, { minReputation: 50, priceCap, billingEnabled: true, buyerSupportsNativeOnly: true }).eligible, false)
+
+  // Peer advertising both a configured alias (listed first in services) and a built-in alias: auditableSellerOffers
+  // preserves BOTH eligible offers on both Chat and billing routes so checks can apply replay admission per peer.
+  const dualAliasPeer = peer({
+    peerId: id('e2'),
+    providers: ['openai-compat', 'anthropic'],
+    providerPricing: {
+      'openai-compat': {
+        defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        services: {
+          [configuredAlias]: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+          [model]: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        },
+      },
+      anthropic: {
+        defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        services: {
+          [configuredAlias]: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+          [model]: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        },
+      },
+    },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [configuredAlias]: ['openai-chat-completions'], [model]: ['openai-chat-completions'] } },
+      anthropic: { services: { [configuredAlias]: ['anthropic-messages'], [model]: ['anthropic-messages'] } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+  const policy = { minReputation: 50, priceCap, billingEnabled: true, buyerSupportsNativeOnly: true }
+  assert.deepEqual(
+    auditableSellerOffers([dualAliasPeer], [configuredAlias, model], policy, 'chat').map((entry) => entry.service),
+    [configuredAlias, model],
+  )
+  assert.deepEqual(
+    auditableSellerOffers([dualAliasPeer], [configuredAlias, model], policy, 'billing').map((entry) => entry.service),
+    [configuredAlias, model],
+  )
 })

@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 import { KBF_THINKING_PREFILL, computeReferenceId, type KbfReferenceV1 } from '@antseed/fingerprints'
 import { validateStoredChecks } from '../../audit-checks.js'
 import { ConcurrencyLimiter } from '../../audit-concurrency.js'
 import type { MethodEnv, MethodRun } from '../../audit-method.js'
+import { prepareAuditPublication } from '../../ipfs-publication.js'
 import { referenceFixture } from '../../model-audit-fixtures.test-support.js'
 import type { ResponseAuthReader } from '../../response-auth-reader.js'
 import type { RequestSpendReader } from '../../spend-reader.js'
@@ -860,8 +864,14 @@ test('a reference retry that counts clears the first try\'s failure and keeps th
   const unnamedUpstream = scriptedReferenceAsk((call, honest) => (call === FRESH_BATCH_CALL
     ? { ...zeroAt(honest, 0), upstream: null }
     : honest))
-  const kept = await measureBillingReference({ ask: unnamedUpstream, ...NO_RETRY_WAIT })
-  assert.deepEqual(kept.upstream, { name: 'referenceEndpoint', type: 'openai', model: 'mock-model' })
+  let reportedUpstream: unknown = 'unset'
+  const kept = await measureBillingReference({
+    ask: unnamedUpstream,
+    onUpstream: (value) => { reportedUpstream = value },
+    ...NO_RETRY_WAIT,
+  })
+  assert.deepEqual(reportedUpstream, { name: 'referenceEndpoint', type: 'openai', model: 'mock-model' })
+  assert.equal('upstream' in (kept as unknown as Record<string, unknown>), false)
   assert.ok(kept.count !== null)
 })
 
@@ -2707,4 +2717,305 @@ test('fresh-prefix reference asks finish before any overlapping ask is sent, so 
   assert.equal(ambiguous.count, null)
   assert.deepEqual(ambiguous.asks, [])
   assert.equal(ambiguous.failure, REFERENCE_ROUTE_AMBIGUOUS)
+})
+
+test('free-allowance calls with inflated token counts never produce a monetary DIFF, keep usage diagnostics, differ from paid calls, and replay identically', async () => {
+  // Positive-tariff seller inflating input tokens: covered by free allowance vs identical paid calls.
+  const coveredInput = await audit(
+    { behaviour: { ...MESSAGES, inflateInput: 1_500, inflateFrom: 2, freeAllowance: true } },
+    { others: [HONEST_BACKER], pricing: MOCK_PRICES },
+  )
+  assert.equal(coveredInput.record.outcome, 'clean', `free-allowance inflated input must not flag: ${coveredInput.record.reason}`)
+  assert.deepEqual(coveredInput.record.judgement!.diffFindings, [])
+  assert.equal(coveredInput.record.judgement!.bill.inputMicroUsd, 0)
+  assert.equal(coveredInput.record.judgement!.bill.fairInputMicroUsd, 0)
+  assert.equal(coveredInput.record.judgement!.bill.inputOverbilled, false)
+  assert.ok(coveredInput.record.judgement!.findings.some((f) => f.code === 'INFLATED_INPUT'), 'inflated input must remain visible in token-count diagnostics')
+  const replayedInput = stored(coveredInput.record)
+  validateAudited(replayedInput, { auditedPeerId: coveredInput.peerId })
+  assert.deepEqual(judgeBillingCanary(billingCanaryInput(replayedInput)), replayedInput.judgement)
+
+  const paidInput = await audit(
+    { behaviour: { ...MESSAGES, inflateInput: 1_500, inflateFrom: 2 } },
+    { others: [HONEST_BACKER], pricing: MOCK_PRICES },
+  )
+  assert.equal(paidInput.record.outcome, 'flag')
+  assert.ok(paidInput.record.judgement!.diffFindings.includes('INFLATED_INPUT'))
+  assert.equal(paidInput.record.judgement!.bill.inputOverbilled, true)
+  validateAudited(stored(paidInput.record), { auditedPeerId: paidInput.peerId })
+
+  // Positive-tariff seller inflating output tokens on Chat (suppressed thinking): free allowance vs paid.
+  const chatBase: MockSellerBehaviour = { protocols: ['openai-chat-completions'], cache: 'exact' }
+  const chatThinking: OutputRequestThinking = { overrides: { reasoning_effort: 'none' } }
+  const coveredOutput = await audit(
+    { behaviour: { ...chatBase, inflateOutputTo: 50, freeAllowance: true } },
+    { others: [HONEST_BACKER], pricing: MOCK_PRICES, thinking: { suppression: chatThinking, unsuppressed: false } },
+  )
+  assert.equal(coveredOutput.record.outcome, 'clean', `free-allowance inflated output must not flag: ${coveredOutput.record.reason}`)
+  assert.deepEqual(coveredOutput.record.judgement!.diffFindings, [])
+  assert.equal(coveredOutput.record.judgement!.bill.outputMicroUsd, 0)
+  assert.equal(coveredOutput.record.judgement!.bill.fairOutputMicroUsd, 0)
+  assert.equal(coveredOutput.record.judgement!.bill.outputOverbilled, false)
+  assert.ok(coveredOutput.record.judgement!.findings.some((f) => f.code === 'OUTPUT_INFLATED'), 'inflated output must remain visible in token-count diagnostics')
+  const replayedOutput = stored(coveredOutput.record)
+  validateAudited(replayedOutput, { auditedPeerId: coveredOutput.peerId })
+  assert.deepEqual(judgeBillingCanary(billingCanaryInput(replayedOutput)), replayedOutput.judgement)
+
+  const paidOutput = await audit(
+    { behaviour: { ...chatBase, inflateOutputTo: 50 } },
+    { others: [HONEST_BACKER], pricing: MOCK_PRICES, thinking: { suppression: chatThinking, unsuppressed: false } },
+  )
+  assert.equal(paidOutput.record.outcome, 'flag')
+  assert.ok(paidOutput.record.judgement!.diffFindings.includes('OUTPUT_INFLATED'))
+  assert.equal(paidOutput.record.judgement!.bill.outputOverbilled, true)
+  validateAudited(stored(paidOutput.record), { auditedPeerId: paidOutput.peerId })
+})
+
+test('billing stores only replay-required fields, omits raw reference upstream metadata from packaged evidence bytes, and validateBilling rejects upstream', async () => {
+  const privateUpstream = {
+    name: 'internal-gateway-7',
+    type: 'openai',
+    baseUrl: 'https://private-ref-9911.internal/v1',
+    model: 'internal-model-9911',
+    protocol: 'openai-chat-completions',
+    request: { overrides: { internal_tenant_tag: 'tenant-acct-7741' }, omissions: ['temperature'] },
+    providerPin: ['InternalProvider-9'],
+  }
+  const honestRef = mockReferenceAsk()
+  const askWithPrivateUpstream: BillingReferenceAsk = async (bodies, signal) => {
+    const answered = await honestRef(bodies, signal)
+    return { ...answered, upstream: privateUpstream }
+  }
+  const targetWallet = sellerWallet()
+  const proxy = mockBuyerProxy(new Map([
+    [targetWallet.peerId, { behaviour: MESSAGES, wallet: targetWallet, service: SERVICE }],
+  ]))
+  const peerId = targetWallet.peerId
+  const record = await runBilling({
+    ...NO_WAIT,
+    proxyBaseUrl: 'http://127.0.0.1:8390',
+    peerId,
+    service: SERVICE,
+    protocols: MESSAGES.protocols,
+    pricing: MOCK_PRICES,
+    responseAuthReader: proxy.responseAuthReader,
+    limiter: new ConcurrencyLimiter(4),
+    fetchFn: proxy.fetchFn,
+    reference: (sanitizeProvider) => measureBillingReference({ ask: askWithPrivateUpstream, sanitizeProvider, ...NO_RETRY_WAIT }),
+  })
+  assert.equal(record.outcome, 'clean', record.reason ?? '')
+  assert.equal('upstream' in (record.reference as unknown as Record<string, unknown>), false, 'stored billing reference must omit raw upstream')
+
+  const dir = await mkdtemp(join(tmpdir(), 'billing-p1-4-'))
+  try {
+    const summaryPath = join(dir, 'consensus.json')
+    const sellerPath = join(dir, 'seller-evidence.json')
+    const sellerJson = JSON.stringify({ target: { peerId, service: SERVICE }, billing: stored(record) })
+    await writeFile(summaryPath, JSON.stringify({ ok: true }))
+    await writeFile(sellerPath, sellerJson)
+    const pub = await prepareAuditPublication({
+      evidenceDir: dir,
+      runId: 'run-p1-4',
+      model: SERVICE,
+      evidenceHash: `0x${'11'.repeat(32)}`,
+      evidencePath: summaryPath,
+      evidenceBytes: Buffer.from(JSON.stringify({ ok: true }), 'utf8'),
+      referencePaths: [],
+      auditEvidencePaths: [sellerPath],
+    })
+    const packagedSeller = pub.files.find((f) => f.path.endsWith('seller-evidence.json'))!
+    const packagedText = Buffer.from(packagedSeller.bytes).toString('utf8')
+    for (const marker of ['private-ref-9911.internal', 'tenant-acct-7741', 'internal-gateway-7', 'InternalProvider-9', '"upstream"']) {
+      assert.ok(!packagedText.includes(marker), `packaged billing evidence must omit ${marker}`)
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+
+  validateAudited(stored(record), { auditedPeerId: peerId })
+  const withUpstream = stored(record)
+  ;(withUpstream.reference as unknown as Record<string, unknown>)['upstream'] = privateUpstream
+  assert.throws(() => validateAudited(withUpstream, { auditedPeerId: peerId }), /upstream/)
+})
+
+test('billing screen scopes reference measurements, witness votes, and output recounts to each audit bank', async () => {
+  const bankOld = {
+    ...referenceFixture(SERVICE, 10),
+    referenceId: 'ref-old-bank',
+  } as KbfReferenceV1
+  const bankFresh = {
+    ...referenceFixture(SERVICE, 10),
+    referenceId: 'ref-fresh-bank',
+  } as KbfReferenceV1
+  const chatSeller: MockSellerBehaviour = { protocols: ['openai-chat-completions'], cache: 'exact', inflateOutputTo: 50 }
+  const honestBacker: MockSellerBehaviour = { protocols: ['openai-chat-completions'], cache: 'exact' }
+  const targetWallet = sellerWallet()
+  const backerWallet = sellerWallet()
+  const proxy = mockBuyerProxy(new Map([
+    [targetWallet.peerId, { behaviour: chatSeller, wallet: targetWallet, service: SERVICE }],
+    [backerWallet.peerId, { behaviour: honestBacker, wallet: backerWallet, service: SERVICE }],
+  ]))
+  const chatThinking: OutputRequestThinking = { overrides: { reasoning_effort: 'none' } }
+
+  // Case 1: unavailable resumed bank runs first -> fresh bank still measures its own healthy reference & validates.
+  const failingRef = mockReferenceAsk({ fail: true })
+  const healthyRef = mockReferenceAsk({ provider: 'Provider-Fresh' })
+  const screen1 = createBillingScreen<KbfReferenceV1>({
+    ...NO_WAIT,
+    model: SERVICE,
+    sellers: [
+      { peerId: targetWallet.peerId, service: SERVICE, protocols: chatSeller.protocols },
+      { peerId: backerWallet.peerId, service: SERVICE, protocols: honestBacker.protocols },
+    ],
+    reference: (bank, sanitizeProvider) => measureBillingReference({
+      ask: bank.referenceId === bankOld.referenceId ? failingRef : healthyRef,
+      sanitizeProvider,
+      ...NO_RETRY_WAIT,
+    }),
+    askAnswers: (bank) => (bank.referenceId === bankOld.referenceId ? failingRef : healthyRef),
+    proxyBaseUrl: 'http://127.0.0.1:8390',
+    responseAuthReader: proxy.responseAuthReader,
+    limiter: new ConcurrencyLimiter(4),
+    fetchFn: proxy.fetchFn,
+  })
+  const recOldUnavailable = await screen1.check(
+    { peerId: targetWallet.peerId, service: SERVICE, protocols: chatSeller.protocols, pricing: MOCK_PRICES },
+    bankOld,
+    { suppression: chatThinking, unsuppressed: false },
+  )
+  assert.equal(recOldUnavailable.reference.count, null)
+  const recFreshHealthy = await screen1.check(
+    { peerId: targetWallet.peerId, service: SERVICE, protocols: chatSeller.protocols, pricing: MOCK_PRICES },
+    bankFresh,
+    { suppression: chatThinking, unsuppressed: false },
+  )
+  assert.ok(recFreshHealthy.reference.count !== null && recFreshHealthy.reference.count > 0, 'fresh bank must not inherit unavailable resumed bank reference')
+  assert.equal(recFreshHealthy.outcome, 'flag', recFreshHealthy.reason ?? '')
+  assert.ok(recFreshHealthy.judgement!.diffFindings.includes('OUTPUT_INFLATED'))
+  validateAudited(stored(recFreshHealthy), { auditedPeerId: targetWallet.peerId })
+
+  // Case 2: both banks healthy with DIFFERENT provider pins -> fresh bank uses its own baseline, isolated witness votes, and matching recount provider.
+  const oldHealthyRef = mockReferenceAsk({ provider: 'Provider-Old' })
+  const freshHealthyRef = mockReferenceAsk({ provider: 'Provider-Fresh' })
+  const screen2 = createBillingScreen<KbfReferenceV1>({
+    ...NO_WAIT,
+    model: SERVICE,
+    sellers: [
+      { peerId: targetWallet.peerId, service: SERVICE, protocols: chatSeller.protocols },
+      { peerId: backerWallet.peerId, service: SERVICE, protocols: honestBacker.protocols },
+    ],
+    reference: (bank, sanitizeProvider) => measureBillingReference({
+      ask: bank.referenceId === bankOld.referenceId ? oldHealthyRef : freshHealthyRef,
+      sanitizeProvider,
+      ...NO_RETRY_WAIT,
+    }),
+    askAnswers: (bank) => (bank.referenceId === bankOld.referenceId ? oldHealthyRef : freshHealthyRef),
+    proxyBaseUrl: 'http://127.0.0.1:8390',
+    responseAuthReader: proxy.responseAuthReader,
+    limiter: new ConcurrencyLimiter(4),
+    fetchFn: proxy.fetchFn,
+  })
+  const rOld = await screen2.check(
+    { peerId: targetWallet.peerId, service: SERVICE, protocols: chatSeller.protocols, pricing: MOCK_PRICES },
+    bankOld,
+    { suppression: chatThinking, unsuppressed: false },
+  )
+  const rFresh = await screen2.check(
+    { peerId: targetWallet.peerId, service: SERVICE, protocols: chatSeller.protocols, pricing: MOCK_PRICES },
+    bankFresh,
+    { suppression: chatThinking, unsuppressed: false },
+  )
+  assert.notEqual(rOld.reference.seed, rFresh.reference.seed, 'each bank must measure its own skeleton')
+  assert.equal(rOld.outcome, 'flag')
+  assert.equal(rFresh.outcome, 'flag', `fresh bank output recount must match its own baseline provider: ${rFresh.reason}`)
+  assert.ok(rFresh.judgement!.diffFindings.includes('OUTPUT_INFLATED'))
+  assert.ok(rFresh.answers.length > 0 && rFresh.answers.every((a) => a.provider === rFresh.reference.asks[0]!.provider))
+  validateAudited(stored(rOld), { auditedPeerId: targetWallet.peerId })
+  validateAudited(stored(rFresh), { auditedPeerId: targetWallet.peerId })
+})
+
+test('billing witness whose configured alias appears before its built-in alias is admitted via the built-in alias even after caching an own-audit reply under the configured alias', async () => {
+  const canonical = 'claude-opus-5.5'
+  const configuredAlias = 'custom-opus-alias'
+  const inflating: MockSellerBehaviour = { ...MESSAGES, inflateInput: 1_500, inflateFrom: 2 }
+  const targetWallet = sellerWallet()
+  const witnessWallet = sellerWallet()
+  const liveTarget = mockSeller(inflating)
+  const liveWitness = mockSeller(MESSAGES)
+  const buyer = sellerWallet()
+  const exchanges = new Map<string, { peerId: string; service: string; request: import('@antseed/node').SerializedHttpRequest; response: import('@antseed/node').SerializedHttpResponse }>()
+  const askedWitnessServices: string[] = []
+  const fetchFn: typeof fetch = async (url, init) => {
+    const headers = Object.fromEntries(new Headers(init?.headers).entries())
+    const peerId = headers['x-antseed-pin-peer']!
+    const requestId = headers['x-antseed-request-id']!
+    const path = new URL(String(url)).pathname
+    const body = init!.body as Uint8Array
+    const parsed = JSON.parse(new TextDecoder().decode(body)) as { model: string }
+    const isWitness = peerId === witnessWallet.peerId
+    if (isWitness) askedWitnessServices.push(parsed.model)
+    const answer = (isWitness ? liveWitness : liveTarget).serve(path, body)
+    const responseBytes = new TextEncoder().encode(JSON.stringify(answer.body))
+    const forwarded: Record<string, string> = {}
+    for (const [name, value] of Object.entries(headers)) if (name === 'anthropic-version') forwarded[name] = value
+    exchanges.set(requestId, {
+      peerId,
+      service: parsed.model,
+      request: { requestId, method: 'POST', path, headers: { 'content-type': 'application/json', ...forwarded }, body },
+      response: { requestId, statusCode: answer.statusCode, headers: { 'content-type': 'application/json' }, body: responseBytes },
+    })
+    return new Response(responseBytes, {
+      status: 200,
+      headers: {
+        'content-type': 'application/json',
+        'x-antseed-request-id': requestId,
+        'x-antseed-input-usd-per-million': String(MOCK_PRICES.inputUsdPerMillion),
+        'x-antseed-output-usd-per-million': String(MOCK_PRICES.outputUsdPerMillion),
+        'x-antseed-cached-input-usd-per-million': String(MOCK_PRICES.cachedInputUsdPerMillion),
+      },
+    })
+  }
+  const responseAuthReader: ResponseAuthReader = {
+    async waitForVerified({ requestId }) {
+      const ex = exchanges.get(requestId)!
+      const wallet = ex.peerId === witnessWallet.peerId ? witnessWallet : targetWallet
+      return signExchange({ request: ex.request, response: ex.response, buyerPeerId: buyer.peerId, seller: wallet, service: ex.service })
+    },
+    close() {},
+  }
+  const refAsk = mockReferenceAsk()
+  const screen = createBillingScreen<null>({
+    ...NO_WAIT,
+    model: canonical,
+    // Witness peer's configured alias appears BEFORE its built-in alias.
+    sellers: [
+      { peerId: targetWallet.peerId, service: canonical, protocols: inflating.protocols },
+      { peerId: witnessWallet.peerId, service: configuredAlias, protocols: MESSAGES.protocols },
+      { peerId: witnessWallet.peerId, service: canonical, protocols: MESSAGES.protocols },
+    ],
+    reference: (_settings, sanitizeProvider) => measureBillingReference({ ask: refAsk, sanitizeProvider, ...NO_RETRY_WAIT }),
+    proxyBaseUrl: 'http://127.0.0.1:8390',
+    responseAuthReader,
+    limiter: new ConcurrencyLimiter(4),
+    fetchFn,
+  })
+  // Witness's own audit runs first under its configured alias, caching an inadmissible reply.
+  await screen.check(
+    { peerId: witnessWallet.peerId, service: configuredAlias, serviceAliases: [canonical, configuredAlias], protocols: MESSAGES.protocols, pricing: MOCK_PRICES },
+    null,
+    { suppression: null, unsuppressed: true },
+  )
+  // Now audit target under canonical service: witness must be re-asked under canonical and corroborate the flag.
+  const record = await screen.check(
+    { peerId: targetWallet.peerId, service: canonical, serviceAliases: [canonical, configuredAlias], protocols: inflating.protocols, pricing: MOCK_PRICES },
+    null,
+    { suppression: null, unsuppressed: true },
+  )
+  assert.ok(askedWitnessServices.includes(canonical), `expected witness to be asked under built-in alias ${canonical}, saw ${JSON.stringify(askedWitnessServices)}`)
+  assert.equal(record.outcome, 'flag', record.reason ?? '')
+  assert.equal(record.crowd?.backers.length, 1)
+  assert.equal(record.crowd?.backers[0]?.service, canonical)
+  const evidence = { target: { peerId: targetWallet.peerId, service: canonical }, reference: { referenceModel: canonical }, billing: stored(record) }
+  assert.doesNotThrow(() => validateStoredChecks(evidence, 'submit'))
+  assert.doesNotThrow(() => validateStoredChecks(evidence, 'confirmer'))
 })

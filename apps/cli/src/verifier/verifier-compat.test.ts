@@ -25,7 +25,7 @@ const RULES_BY_COMPAT: Readonly<Record<number, string>> = {
   3: '0x25344c731acc4781b8f3d207794922f1596a7bf842958ea91111fd575aa7a1e5',
   4: '0xc0ebca1ce20148076c6ed5db82d89e1b28c2fc87aa3fd02ba20899150e1b8a0b',
   5: '0x7d398e37a7f41c62efcd5ecb26b9269028d4ff6e4a6d87d39d4317d894a6af8e',
-  6: '0xd8018e0e797bca2e9d3ffce55b9a4bcbec576c142ca694d853dcc806c97085ca',
+  6: '0x61dca8e84bee76feae8f14596bb22ac050452b4d8d50e4f79f91de851a65a91f',
 }
 
 test('the audit rules match the hash pinned for this verifier compat', () => {
@@ -76,6 +76,20 @@ test('the fingerprint holds the billing check: its rule, the judge\'s samples, t
   assert.deepEqual(rule['promptTolerance'], { percent: 1, tokens: 160 })
   assert.deepEqual([rule['costTolerancePercent'], rule['paidMinExcessMicroUsd'], rule['paidMinFlagCalls']], [2, 2, 2])
   assert.ok(block['judge'], 'the judge\'s own samples are in the block')
+  const judgeBlock = block['judge'] as Record<string, unknown>
+  const freeAllowance = judgeBlock['freeAllowance'] as Array<[string, string, string[], Array<[string, string[]]>, { inputMicroUsd: number; outputMicroUsd: number }]>
+  assert.equal(freeAllowance.length, 5)
+  assert.deepEqual(freeAllowance.map(([mode, outcome, diff]) => [mode, outcome, diff]), [
+    ['paid-input', 'flag', ['INFLATED_INPUT', 'UNSTABLE_OVERHEAD']],
+    ['free-input', 'clean', []],
+    ['paid-output', 'flag', ['OUTPUT_INFLATED']],
+    ['free-output', 'clean', []],
+    ['mixed-output', 'clean', []],
+  ])
+  assert.equal(freeAllowance[1]![4].inputMicroUsd, 0)
+  assert.ok(freeAllowance[1]![3].some(([code]) => code === 'INFLATED_INPUT'))
+  assert.equal(freeAllowance[3]![4].outputMicroUsd, 0)
+  assert.ok(freeAllowance[3]![3].some(([code]) => code === 'OUTPUT_INFLATED'))
   assert.equal(typeof block['skeleton'], 'string')
   assert.deepEqual((block['sessions'] as unknown[][]).map((session) => [session[0], session[1], (session[2] as unknown[]).length]), [['g1', 'growing', 8], ['g2', 'growing', 8], ['x1', 'edit', 7]])
   assert.deepEqual(block['variants'], ['messages+cc', 'messages+cc', 'chat', 'responses+key', 'chat+cc', 'chat', 'chat'])

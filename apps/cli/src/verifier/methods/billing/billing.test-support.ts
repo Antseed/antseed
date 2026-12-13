@@ -60,6 +60,8 @@ export interface MockSellerBehaviour {
   hideReasoning?: boolean
   /** Counts each message's text (`tokensOf` by default). */
   tokenizer?: MockTokenizer
+  /** Seller serves responses from its free allowance (`x-antseed-free-tier: covered`). */
+  freeAllowance?: boolean
 }
 
 /** One conversation as the seller reads it from a request: its texts in order. */
@@ -324,7 +326,10 @@ export function mockBuyerProxy(sellers: ReadonlyMap<string, { behaviour: MockSel
     if (!seller) return Response.json({ error: { message: 'unknown peer' } }, { status: 502 })
     const answer = seller.mock.serve(path, body)
     const responseBytes = new TextEncoder().encode(JSON.stringify(answer.body))
-    const sellerHeaders = { 'content-type': 'application/json' }
+    const sellerHeaders: Record<string, string> = {
+      'content-type': 'application/json',
+      ...(seller.behaviour.freeAllowance ? { 'x-antseed-free-tier': 'covered' } : {}),
+    }
     const forwarded: Record<string, string> = {}
     for (const [name, value] of Object.entries(headers)) if (name === 'anthropic-version') forwarded[name] = value
     exchanges.set(requestId, {
@@ -350,6 +355,7 @@ export function mockBuyerProxy(sellers: ReadonlyMap<string, { behaviour: MockSel
         'x-antseed-token-source': 'usage',
         'x-antseed-provider': 'mock',
         'x-antseed-service': seller.service,
+        ...(seller.behaviour.freeAllowance ? { 'x-antseed-free-tier': 'covered' } : {}),
       },
     })
   }) as typeof fetch

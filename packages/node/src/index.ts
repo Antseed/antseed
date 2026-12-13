@@ -113,7 +113,7 @@ export { adaptPeerFaultErrorResponse, describeFreeTierLimit, FREE_TIER_EXHAUSTED
 export type { FreeTierLimit, FreeTierLimitStakeTier } from '@antseed/buyer-core';
 export { reconcileStoredChannels, type ChannelReconcileResult, type LivePaymentSessions } from '@antseed/buyer-core';
 // The verifier's output-token checks read a seller's signed answer exactly as the buyer bills it.
-export { advertisedPeerDefaultPricing, isRequestFreeByPrice, isRouteFreeByPrice, resolveAdvertisedSessionPricing, selectBillingRoute, usageForBilling, type SelectedBillingRoute } from '@antseed/buyer-core';
+export { advertisedPeerDefaultPricing, extractRequestedService, isRequestFreeByPrice, isRouteFreeByPrice, resolveAdvertisedSessionPricing, selectBillingRoute, usageForBilling, type SelectedBillingRoute } from '@antseed/buyer-core';
 
 // Submodule re-exports (commonly used)
 export {

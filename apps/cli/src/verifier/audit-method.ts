@@ -411,16 +411,21 @@ export interface MethodRun {
 export interface MethodEnv {
   model: string
   /**
-   * The Chat-route crowd (the tokenizer pre-check, the input overhead check and the echo check): the model's sellers
+   * The Chat-route crowd (the tokenizer pre-check and the echo check): the model's sellers
    * the buyer would audit in this run, whether or not the run audits them, each held to the cap on the offer those
    * Chat requests are asked on. One entry per peer, with the APIs it advertises for the service when it announces any.
    * Listed when a test asks for it.
    */
   readonly sellers: ReadonlyArray<{ peerId: string; service: string; protocols?: readonly string[] }>
   /**
-   * The billing check's crowd, asked in each seller's own API: sellers that pass the shared eligibility checks and the
-   * native-route price gate, regardless of their Chat-route price. Absent where no run lists it apart; then `sellers`
-   * stands for it.
+   * The input-overhead check's Chat-route witness offers before peer deduplication so replay admission can pick an
+   * in-cap replay-recognized offer for a peer whose configured alias appears first. Falls back to `sellers` when unset.
+   */
+  readonly inputOverheadSellers?: ReadonlyArray<{ peerId: string; service: string; protocols?: readonly string[] }>
+  /**
+   * The billing check's crowd, asked in each seller's own API: eligible native offers passing shared eligibility and
+   * the native-route price gate (before peer deduplication so replay admission can select a replay-recognized offer),
+   * regardless of their Chat-route price. Absent where no run lists it apart; then `sellers` stands for it.
    */
   readonly billingSellers?: ReadonlyArray<{ peerId: string; service: string; protocols?: readonly string[] }>
   /** How a request reaches a seller with its signed bytes captured (`sendSignedRequest`); the limiter is the questions'. */

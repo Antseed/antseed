@@ -9714,3 +9714,62 @@ test('paid billing fallback through BuyerProxy reports active session tariff whe
   assert.equal(bufferedUnknown.headers['x-antseed-output-usd-per-million'], undefined)
   assert.equal(bufferedUnknown.headers['x-antseed-cached-input-usd-per-million'], undefined)
 })
+
+test('BuyerProxy telemetry and active session fallback resolve model tariff on a header-pinned request with valid JSON body and non-JSON content-type', async () => {
+  // 1. Direct route pricing: provider has distinct model tariff ($7/$21) vs default ($1/$2).
+  const routePeer = makePeer('b', ['anthropic'])
+  routePeer.providerPricing = {
+    anthropic: {
+      defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+      services: { 'claude-sonnet-5': { inputUsdPerMillion: 7, outputUsdPerMillion: 21, cachedInputUsdPerMillion: 0.7 } },
+    },
+  }
+  routePeer.providerServiceApiProtocols = {
+    anthropic: { services: { 'claude-sonnet-5': ['anthropic-messages'] } },
+  }
+  const routeProxy = makeBuyerProxyWithPeers([routePeer], [routePeer], permissiveRouter())
+  const usageBody = Buffer.from(JSON.stringify({ id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 1_000_000, output_tokens: 1_000_000 } }))
+  ;(routeProxy as any)._node.sendRequest = async (_peer: PeerInfo, req: SerializedHttpRequest) => ({
+    requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: usageBody,
+  })
+  const routeRes = await invokeProxy(routeProxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'content-type': 'text/plain', 'x-antseed-pin-peer': routePeer.peerId, 'x-antseed-provider': 'anthropic', 'anthropic-version': '2023-06-01' },
+    body: { model: 'claude-sonnet-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(routeRes.statusCode, 200, routeRes.body)
+  assert.equal(routeRes.headers['x-antseed-service'], 'claude-sonnet-5')
+  assert.equal(routeRes.headers['x-antseed-input-usd-per-million'], '7')
+  assert.equal(routeRes.headers['x-antseed-output-usd-per-million'], '21')
+
+  // 2. Session-fallback path (no route token pricing on pinned provider): getSessionPricing must receive service='claude-sonnet-5' ($3/$6), not undefined (session default $1/$2).
+  const fallbackPeer = makePeer('c', ['Mock', 'mock'])
+  fallbackPeer.providerPricing = {
+    Mock: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+    mock: { defaults: { inputUsdPerMillion: 9, outputUsdPerMillion: 30 }, services: { 'claude-sonnet-5': { inputUsdPerMillion: 9, outputUsdPerMillion: 30 } } },
+  }
+  fallbackPeer.providerServiceApiProtocols = {
+    mock: { services: { 'claude-sonnet-5': ['anthropic-messages'] } },
+  }
+  const fallbackProxy = makeBuyerProxyWithPeers([fallbackPeer], [fallbackPeer], permissiveRouter())
+  ;(fallbackProxy as any)._node.sendRequest = async (_peer: PeerInfo, req: SerializedHttpRequest) => ({
+    requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: usageBody,
+  })
+  ;(fallbackProxy as any)._node.buyerPaymentManager = {
+    getSessionPricing: (sellerPeerId: string, service?: string) => {
+      if (sellerPeerId !== fallbackPeer.peerId) return null
+      if (service === 'claude-sonnet-5') return { inputUsdPerMillion: 3, outputUsdPerMillion: 6, cachedInputUsdPerMillion: 0.3 }
+      return { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
+    },
+  }
+  const fallbackRes = await invokeProxy(fallbackProxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'content-type': 'text/plain', 'x-antseed-pin-peer': fallbackPeer.peerId, 'x-antseed-provider': 'mock', 'anthropic-version': '2023-06-01' },
+    body: { model: 'claude-sonnet-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(fallbackRes.statusCode, 200, fallbackRes.body)
+  assert.equal(fallbackRes.headers['x-antseed-service'], 'claude-sonnet-5')
+  assert.equal(fallbackRes.headers['x-antseed-input-usd-per-million'], '3')
+  assert.equal(fallbackRes.headers['x-antseed-output-usd-per-million'], '6')
+  assert.equal(fallbackRes.headers['x-antseed-cached-input-usd-per-million'], '0.3')
+})
