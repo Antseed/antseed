@@ -2,6 +2,7 @@
 pragma solidity ^0.8.24;
 
 import { Script } from "forge-std/Script.sol";
+import { console2 } from "forge-std/console2.sol";
 import { IAntseedRegistry } from "../../../interfaces/IAntseedRegistry.sol";
 import { IAntseedEpochSchedule } from "../../../interfaces/IAntseedEpochSchedule.sol";
 import { IAntseedVerificationRewards } from "../../../interfaces/IAntseedVerificationRewards.sol";
@@ -35,12 +36,22 @@ interface IM005UsageAccounting {
 ///         then, in the same broadcast, the wiring the verification owner can do itself: module slots
 ///         0..3 on the verification registry, KBF and billing as `PRO_RATA` audits on the rewards
 ///         contract with their shares, the billing excessive-price check severity, and the optional
-///         timing settings, rewards start epoch and auditor roles.
-///         Re-runnable: deploys whose predicted address has code, and wiring already in place, are
-///         skipped. The emissions gate minter and the points policy registry belong to other owners
-///         and stay manual; see README.
+///         timing settings, rewards start epoch and auditor roles. Every setting is logged as set, in
+///         place or kept.
+///         Resumable with the ORIGINAL N: deploys whose predicted address has code are skipped, and a
+///         nonce just past an earlier M005 deployment is refused. The wiring only fills what is still
+///         unset (an empty slot, an unlisted audit, a zero share, billing severities never changed,
+///         timing at the contract default, an auditor with no roles), so a re-run never undoes what the
+///         owner changed after the deployment. The emissions gate minter and the points policy
+///         registry belong to other owners and stay manual; see README.
 contract M005DeployVerificationModules is Script {
     bytes32 public constant V2_MINTER_ID = keccak256("antseed.emissions.verification.v2");
+    uint256 public constant BASE_MAINNET_CHAIN_ID = 8453;
+    /// @notice How many contracts M005 deploys, from nonce N.
+    uint256 public constant CONTRACT_COUNT = 9;
+    /// @notice How many nonces before N are searched for an earlier M005 deployment: its nine creates
+    ///      and the wiring a broadcast sends after them.
+    uint256 public constant EARLIER_DEPLOYMENT_LOOKBACK = 64;
     uint256 public constant BPS = 10_000;
     /// @notice Marks an optional setting that is left as the contract has it.
     uint256 public constant UNSET = type(uint256).max;
@@ -49,6 +60,10 @@ contract M005DeployVerificationModules is Script {
     uint8 public constant CAPTIVE_SLOT = 1;
     uint8 public constant TEE_SLOT = 2;
     uint8 public constant BILLING_SLOT = 3;
+
+    /// @notice The verification registry's bonus cap (`MAX_GOOD_BONUS_BPS`) and both contracts' claim delay cap.
+    uint256 public constant MAX_BONUS_BPS = 5_000;
+    uint256 public constant MAX_CLAIM_DELAY_EPOCHS = 8;
 
     uint256 public constant DEFAULT_KBF_SHARE_BPS = 5_000;
     uint256 public constant DEFAULT_BILLING_SHARE_BPS = 5_000;
@@ -62,8 +77,10 @@ contract M005DeployVerificationModules is Script {
         address pointsPolicyRegistry;
         address owner;
         uint256 deploymentNonce;
-        /// @dev Tier-3 block hash source of the epoch boundaries; zero for none.
+        /// @dev Tier-3 block hash source of the epoch boundaries; zero for none, which Base mainnet
+        ///      refuses unless `allowNoBlockhashStore`: the boundaries contract is immutable and ownerless.
         address blockhashStore;
+        bool allowNoBlockhashStore;
         AntseedVerificationRegistry.ModuleGuardrails kbfSlot;
         AntseedVerificationRegistry.ModuleGuardrails captiveSlot;
         AntseedVerificationRegistry.ModuleGuardrails teeSlot;
@@ -111,6 +128,7 @@ contract M005DeployVerificationModules is Script {
     /// @notice `config` with every optional setting read from the environment, or its default.
     function withEnvOptions(Config memory config) public view returns (Config memory) {
         config.blockhashStore = vm.envOr("EPOCH_BOUNDARIES_BLOCKHASH_STORE", address(0));
+        config.allowNoBlockhashStore = vm.envOr("EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE", false);
         config.kbfSlot = _envGuardrails("KBF", defaultGuardrails(KBF_SLOT));
         config.captiveSlot = _envGuardrails("CAPTIVE", defaultGuardrails(CAPTIVE_SLOT));
         config.teeSlot = _envGuardrails("TEE", defaultGuardrails(TEE_SLOT));
@@ -176,6 +194,8 @@ contract M005DeployVerificationModules is Script {
             tee: AntseedTeeAttestationAudits(p[8])
         });
         address gate = IM005UsageAccounting(config.usageAccounting).emissionsGate();
+        if (p[0].code.length == 0) _rejectEarlierDeployment(config, gate);
+        _logPlan(config, p);
 
         vm.startBroadcast(config.owner);
         if (p[0].code.length == 0) {
@@ -245,9 +265,7 @@ contract M005DeployVerificationModules is Script {
 
         _wireSlots(config, d);
         _wireRewards(config, d);
-        if (d.billing.checkSeverity(BillingCodes.CHECK_EXCESSIVE_PRICE) != config.excessivePriceSeverity) {
-            d.billing.setCheckSeverity(BillingCodes.CHECK_EXCESSIVE_PRICE, config.excessivePriceSeverity);
-        }
+        _wireExcessivePrice(config, d);
         _wireTiming(config, d);
         _wireAuditors(config, d);
         vm.stopBroadcast();
@@ -259,69 +277,175 @@ contract M005DeployVerificationModules is Script {
     //                        WIRING
     // ═══════════════════════════════════════════════════════════════════
 
+    /// @dev Only an empty slot is set. A slot that holds a module was set by an earlier run or by the
+    ///      owner, and its guardrails are left as they are.
     function _wireSlots(Config memory config, Deployment memory d) private {
-        _setSlot(d.verificationRegistry, KBF_SLOT, address(d.kbf), config.kbfSlot);
-        _setSlot(d.verificationRegistry, CAPTIVE_SLOT, address(d.captive), config.captiveSlot);
-        _setSlot(d.verificationRegistry, TEE_SLOT, address(d.tee), config.teeSlot);
-        _setSlot(d.verificationRegistry, BILLING_SLOT, address(d.billing), config.billingSlot);
+        _setSlot(d.verificationRegistry, KBF_SLOT, "KBF", address(d.kbf), config.kbfSlot);
+        _setSlot(d.verificationRegistry, CAPTIVE_SLOT, "captive", address(d.captive), config.captiveSlot);
+        _setSlot(d.verificationRegistry, TEE_SLOT, "TEE", address(d.tee), config.teeSlot);
+        _setSlot(d.verificationRegistry, BILLING_SLOT, "billing", address(d.billing), config.billingSlot);
     }
 
     function _setSlot(
         AntseedVerificationRegistry registry,
         uint8 slot,
+        string memory name,
         address module,
         AntseedVerificationRegistry.ModuleGuardrails memory g
     ) private {
-        if (!_slotMatches(registry, slot, module, g)) registry.setModule(slot, module, g);
+        address current = registry.moduleSlot(slot).module;
+        string memory action;
+        if (current == address(0)) {
+            registry.setModule(slot, module, g);
+            require(_slotMatches(registry, slot, module, g), "M005: slot not set");
+            action = "set";
+        } else if (_slotMatches(registry, slot, module, g)) {
+            action = "in place";
+        } else if (current == module) {
+            action = "kept (changed after the deployment)";
+        } else {
+            action = "kept (holds another module)";
+        }
+        _logSlot(registry, slot, name, action);
     }
 
-    /// @dev Shares are lowered before they are raised, so the total never passes 100% on the way.
+    /// @dev An audit not yet listed is allowed as `PRO_RATA`; a listed one, allowed or stopped, is left
+    ///      as it is. A share is only ever raised from 0 (KBF, then billing), and only while the total
+    ///      stays within 100%; a share the owner set is never lowered or raised.
     function _wireRewards(Config memory config, Deployment memory d) private {
         AntseedVerificationRewards rewards = d.rewards;
-        address kbf = address(d.kbf);
-        address billing = address(d.billing);
-        IAntseedVerificationRewards.AuditMode proRata = IAntseedVerificationRewards.AuditMode.PRO_RATA;
-        if (!rewards.isAudit(kbf)) rewards.setAudit(kbf, true, proRata);
-        if (!rewards.isAudit(billing)) rewards.setAudit(billing, true, proRata);
-        if (config.billingShareBps < rewards.auditShareBps(billing)) {
-            rewards.setAuditShareBps(billing, uint16(config.billingShareBps));
-        }
-        if (rewards.auditShareBps(kbf) != config.kbfShareBps) {
-            rewards.setAuditShareBps(kbf, uint16(config.kbfShareBps));
-        }
-        if (rewards.auditShareBps(billing) != config.billingShareBps) {
-            rewards.setAuditShareBps(billing, uint16(config.billingShareBps));
-        }
+        _listAudit(rewards, address(d.kbf), "KBF");
+        _listAudit(rewards, address(d.billing), "billing");
+        _setShare(rewards, address(d.kbf), "KBF", config.kbfShareBps);
+        _setShare(rewards, address(d.billing), "billing", config.billingShareBps);
         if (config.rewardsStartEpoch != UNSET) {
-            uint64 start = uint64(config.rewardsStartEpoch);
-            if (rewards.auditConfig(kbf).rewardsStartEpoch != start) rewards.setRewardsStartEpoch(kbf, start);
-            if (rewards.auditConfig(billing).rewardsStartEpoch != start) rewards.setRewardsStartEpoch(billing, start);
+            _setRewardsStart(rewards, address(d.kbf), "KBF", config.rewardsStartEpoch);
+            _setRewardsStart(rewards, address(d.billing), "billing", config.rewardsStartEpoch);
+        } else {
+            console2.log("M005 rewards start epoch: not set (V2_REWARDS_START_EPOCH unset); rewards stay as they are");
         }
     }
 
+    function _listAudit(AntseedVerificationRewards rewards, address audit, string memory name) private {
+        if (!rewards.auditConfig(audit).listed) {
+            rewards.setAudit(audit, true, IAntseedVerificationRewards.AuditMode.PRO_RATA);
+            console2.log(string.concat("M005 rewards ", name, " audit: listed as PRO_RATA"));
+        } else {
+            console2.log(
+                string.concat(
+                    "M005 rewards ", name, " audit: kept (listed; allowed=", vm.toString(rewards.isAudit(audit)), ")"
+                )
+            );
+        }
+    }
+
+    function _setShare(AntseedVerificationRewards rewards, address audit, string memory name, uint256 shareBps)
+        private
+    {
+        uint256 current = rewards.auditShareBps(audit);
+        if (current == 0 && shareBps != 0 && rewards.totalShareBps() + shareBps <= BPS) {
+            rewards.setAuditShareBps(audit, uint16(shareBps));
+            require(rewards.auditShareBps(audit) == shareBps, "M005: audit share not set");
+            console2.log(string.concat("M005 rewards ", name, " share: set to ", vm.toString(shareBps), " bps"));
+        } else if (current == 0 && shareBps != 0) {
+            console2.log(
+                string.concat(
+                    "M005 rewards ",
+                    name,
+                    " share: NOT set (",
+                    vm.toString(shareBps),
+                    " bps would pass 100% beside the shares already set)"
+                )
+            );
+        } else {
+            console2.log(string.concat("M005 rewards ", name, " share: kept at ", vm.toString(current), " bps"));
+        }
+    }
+
+    /// @dev Only while the audit's rewards are off: a start epoch already set, by an earlier run or the
+    ///      owner, is kept.
+    function _setRewardsStart(AntseedVerificationRewards rewards, address audit, string memory name, uint256 epoch)
+        private
+    {
+        uint64 current = rewards.auditConfig(audit).rewardsStartEpoch;
+        if (current == rewards.REWARDS_OFF()) {
+            rewards.setRewardsStartEpoch(audit, uint64(epoch));
+            console2.log(string.concat("M005 rewards ", name, " start epoch: set to ", vm.toString(epoch)));
+        } else {
+            console2.log(string.concat("M005 rewards ", name, " start epoch: kept at ", vm.toString(uint256(current))));
+        }
+    }
+
+    /// @dev Only on a billing contract whose severities were never changed (`configRound` 0): its
+    ///      constructor sets bit 4 to `CRITICAL`, and every severity change moves `configRound`, which
+    ///      restarts open billing rounds.
+    function _wireExcessivePrice(Config memory config, Deployment memory d) private {
+        AntseedBillingAudits.Severity current = d.billing.checkSeverity(BillingCodes.CHECK_EXCESSIVE_PRICE);
+        string memory action;
+        if (d.billing.configRound() != 0) {
+            action = "kept (billing severities changed after the deployment)";
+        } else if (current != config.excessivePriceSeverity) {
+            d.billing.setCheckSeverity(BillingCodes.CHECK_EXCESSIVE_PRICE, config.excessivePriceSeverity);
+            current = config.excessivePriceSeverity;
+            action = "set";
+        } else {
+            action = "in place";
+        }
+        console2.log(
+            string.concat("M005 billing bit 4 (excessive price): ", _severityName(current), ", ", action)
+        );
+    }
+
+    /// @dev A timing value is set only while the contract still has its default (0); one the owner set
+    ///      is kept.
     function _wireTiming(Config memory config, Deployment memory d) private {
         AntseedVerificationRegistry registry = d.verificationRegistry;
         AntseedVerificationRewards rewards = d.rewards;
-        if (config.registryGraceSeconds != UNSET && registry.graceSeconds() != config.registryGraceSeconds) {
-            registry.setGraceSeconds(uint32(config.registryGraceSeconds));
+        if (config.registryGraceSeconds != UNSET) {
+            uint256 current = registry.graceSeconds();
+            if (current == 0 && config.registryGraceSeconds != 0) {
+                registry.setGraceSeconds(uint32(config.registryGraceSeconds));
+            }
+            _logTiming("registry grace seconds", current, registry.graceSeconds());
         }
-        if (config.registryClaimDelayEpochs != UNSET && registry.claimDelayEpochs() != config.registryClaimDelayEpochs)
-        {
-            registry.setClaimDelayEpochs(uint8(config.registryClaimDelayEpochs));
+        if (config.registryClaimDelayEpochs != UNSET) {
+            uint256 current = registry.claimDelayEpochs();
+            if (current == 0 && config.registryClaimDelayEpochs != 0) {
+                registry.setClaimDelayEpochs(uint8(config.registryClaimDelayEpochs));
+            }
+            _logTiming("registry claim delay epochs", current, registry.claimDelayEpochs());
         }
-        if (config.rewardsGraceSeconds != UNSET && rewards.graceSeconds() != config.rewardsGraceSeconds) {
-            rewards.setGraceSeconds(uint32(config.rewardsGraceSeconds));
+        if (config.rewardsGraceSeconds != UNSET) {
+            uint256 current = rewards.graceSeconds();
+            if (current == 0 && config.rewardsGraceSeconds != 0) rewards.setGraceSeconds(uint32(config.rewardsGraceSeconds));
+            _logTiming("rewards grace seconds", current, rewards.graceSeconds());
         }
-        if (config.rewardsClaimDelayEpochs != UNSET && rewards.claimDelayEpochs() != config.rewardsClaimDelayEpochs) {
-            rewards.setClaimDelayEpochs(uint8(config.rewardsClaimDelayEpochs));
+        if (config.rewardsClaimDelayEpochs != UNSET) {
+            uint256 current = rewards.claimDelayEpochs();
+            if (current == 0 && config.rewardsClaimDelayEpochs != 0) {
+                rewards.setClaimDelayEpochs(uint8(config.rewardsClaimDelayEpochs));
+            }
+            _logTiming("rewards claim delay epochs", current, rewards.claimDelayEpochs());
         }
     }
 
+    function _logTiming(string memory name, uint256 before, uint256 after_) private pure {
+        console2.log(
+            string.concat("M005 ", name, ": ", vm.toString(after_), before == after_ ? " (kept)" : " (set)")
+        );
+    }
+
+    /// @dev An auditor with no roles gets the mask; one that has roles keeps them.
     function _wireAuditors(Config memory config, Deployment memory d) private {
         uint32 mask = auditorRoleMask(config, d.auditorRegistry);
         for (uint256 i; i < config.auditors.length; ++i) {
-            if (d.auditorRegistry.roles(config.auditors[i]) != mask) {
+            uint32 roles = d.auditorRegistry.roles(config.auditors[i]);
+            if (roles == 0) {
                 d.auditorRegistry.setAuditorRoles(config.auditors[i], mask);
+                roles = mask;
+                console2.log("M005 auditor approved, roles:", config.auditors[i], uint256(roles));
+            } else {
+                console2.log("M005 auditor kept, roles:", config.auditors[i], uint256(roles));
             }
         }
     }
@@ -380,23 +504,8 @@ contract M005DeployVerificationModules is Script {
         _checkOwner(address(d.captive), config.owner);
         _checkOwner(address(d.tee), config.owner);
 
-        AntseedVerificationRegistry vr = d.verificationRegistry;
-        require(_slotMatches(vr, KBF_SLOT, address(d.kbf), config.kbfSlot), "M005: wrong KBF slot");
-        require(_slotMatches(vr, CAPTIVE_SLOT, address(d.captive), config.captiveSlot), "M005: wrong captive slot");
-        require(_slotMatches(vr, TEE_SLOT, address(d.tee), config.teeSlot), "M005: wrong TEE slot");
-        require(_slotMatches(vr, BILLING_SLOT, address(d.billing), config.billingSlot), "M005: wrong billing slot");
-
-        _checkAudit(d.rewards, address(d.kbf), config.kbfShareBps, config.rewardsStartEpoch);
-        _checkAudit(d.rewards, address(d.billing), config.billingShareBps, config.rewardsStartEpoch);
-        require(
-            d.billing.checkSeverity(BillingCodes.CHECK_EXCESSIVE_PRICE) == config.excessivePriceSeverity,
-            "M005: wrong excessive price severity"
-        );
-
-        uint32 mask = auditorRoleMask(config, d.auditorRegistry);
-        for (uint256 i; i < config.auditors.length; ++i) {
-            require(d.auditorRegistry.roles(config.auditors[i]) == mask, "M005: wrong auditor roles");
-        }
+        _checkAudit(d.rewards, address(d.kbf));
+        _checkAudit(d.rewards, address(d.billing));
     }
 
     function _checkModule(address module, address auditors, address registry, address gate) private view {
@@ -411,15 +520,11 @@ contract M005DeployVerificationModules is Script {
         require(AntseedVerificationRegistry(target).pendingOwner() == address(0), "M005: pending ownership transfer");
     }
 
-    function _checkAudit(AntseedVerificationRewards rewards, address audit, uint256 shareBps, uint256 start)
-        private
-        view
-    {
+    /// @dev Listed as `PRO_RATA` (a mode is fixed for life); whether it is allowed is the owner's call.
+    function _checkAudit(AntseedVerificationRewards rewards, address audit) private view {
         AntseedVerificationRewards.AuditConfig memory c = rewards.auditConfig(audit);
-        require(c.allowed, "M005: audit not allowed on rewards");
+        require(c.listed, "M005: audit not listed on rewards");
         require(c.mode == IAntseedVerificationRewards.AuditMode.PRO_RATA, "M005: audit not pro rata");
-        require(rewards.auditShareBps(audit) == shareBps, "M005: wrong audit share");
-        if (start != UNSET) require(c.rewardsStartEpoch == start, "M005: wrong rewards start epoch");
     }
 
     function _slotMatches(
@@ -433,6 +538,114 @@ contract M005DeployVerificationModules is Script {
             && s.minBuyerCapBps == g.minBuyerCapBps && s.maxSellerBonusBps == g.maxSellerBonusBps
             && s.maxBuyerBonusBps == g.maxBuyerBonusBps && s.canSetFault == g.canSetFault
             && s.canDisqualifyStanding == g.canDisqualifyStanding;
+    }
+
+    /// @dev A nonce that lands just after an earlier M005 deployment from the same owner (the operator
+    ///      re-ran with the then-current nonce instead of the original N) would deploy a second set. An
+    ///      auditor registry of this gate and owner in the `EARLIER_DEPLOYMENT_LOOKBACK` nonces before N
+    ///      marks that set.
+    function _rejectEarlierDeployment(Config memory config, address gate) private view {
+        for (uint256 back = 1; back <= EARLIER_DEPLOYMENT_LOOKBACK && back <= config.deploymentNonce; ++back) {
+            uint256 nonce = config.deploymentNonce - back;
+            address candidate = vm.computeCreateAddress(config.owner, nonce);
+            if (_isAuditorRegistry(candidate, gate, config.owner)) {
+                revert(
+                    string.concat(
+                        "M005: an M005 deployment already starts at nonce ",
+                        vm.toString(nonce),
+                        "; resume it with VERIFICATION_V2_DEPLOYMENT_NONCE=",
+                        vm.toString(nonce)
+                    )
+                );
+            }
+        }
+    }
+
+    function _isAuditorRegistry(address candidate, address gate, address owner) private view returns (bool) {
+        if (candidate.code.length == 0) return false;
+        (bool ok, bytes memory data) = candidate.staticcall(abi.encodeWithSignature("ROLE_KBF()"));
+        if (!ok || data.length != 32 || abi.decode(data, (uint256)) != 1) return false;
+        (ok, data) = candidate.staticcall(abi.encodeWithSignature("emissionsGate()"));
+        if (!ok || data.length != 32 || abi.decode(data, (address)) != gate) return false;
+        (ok, data) = candidate.staticcall(abi.encodeWithSignature("owner()"));
+        return ok && data.length == 32 && abi.decode(data, (address)) == owner;
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //                        LOGS
+    // ═══════════════════════════════════════════════════════════════════
+
+    function _logPlan(Config memory config, address[9] memory p) private view {
+        console2.log("M005 owner:", config.owner);
+        console2.log("M005 deployment nonce N:", config.deploymentNonce);
+        string[9] memory names = [
+            string("AntseedAuditorRegistry"),
+            "AntseedVerificationRegistry",
+            "AntseedVerificationRewards",
+            "AntseedEpochBoundaries",
+            "AntseedVerificationPointsPolicyV2",
+            "AntseedKbfAuditsV2",
+            "AntseedBillingAudits",
+            "AntseedCaptiveBaseAudits",
+            "AntseedTeeAttestationAudits"
+        ];
+        for (uint256 i; i < CONTRACT_COUNT; ++i) {
+            console2.log(
+                string.concat(
+                    "M005 N+",
+                    vm.toString(i),
+                    " ",
+                    names[i],
+                    " ",
+                    vm.toString(p[i]),
+                    p[i].code.length == 0 ? " (to deploy)" : " (deployed)"
+                )
+            );
+        }
+        console2.log("M005 epoch boundaries block hash store:", config.blockhashStore);
+    }
+
+    function _logSlot(AntseedVerificationRegistry registry, uint8 slot, string memory name, string memory action)
+        private
+        view
+    {
+        AntseedVerificationRegistry.ModuleSlot memory s = registry.moduleSlot(slot);
+        console2.log(
+            string.concat(
+                "M005 slot ",
+                vm.toString(uint256(slot)),
+                " ",
+                name,
+                ": ",
+                action,
+                "; enabled=",
+                vm.toString(s.enabled),
+                " canSetFault=",
+                vm.toString(s.canSetFault),
+                " canDisqualifyStanding=",
+                vm.toString(s.canDisqualifyStanding)
+            )
+        );
+        console2.log(
+            string.concat(
+                "  minSellerCapBps=",
+                vm.toString(uint256(s.minSellerCapBps)),
+                " minBuyerCapBps=",
+                vm.toString(uint256(s.minBuyerCapBps)),
+                " maxSellerBonusBps=",
+                vm.toString(uint256(s.maxSellerBonusBps)),
+                " maxBuyerBonusBps=",
+                vm.toString(uint256(s.maxBuyerBonusBps))
+            )
+        );
+    }
+
+    function _severityName(AntseedBillingAudits.Severity severity) private pure returns (string memory) {
+        if (severity == AntseedBillingAudits.Severity.DISABLED) return "DISABLED";
+        if (severity == AntseedBillingAudits.Severity.OBSERVE) return "OBSERVE";
+        if (severity == AntseedBillingAudits.Severity.MINOR) return "MINOR";
+        if (severity == AntseedBillingAudits.Severity.SEVERE) return "SEVERE";
+        return "CRITICAL";
     }
 
     function _expectNonce(Config memory config, uint256 offset) private view {
@@ -470,6 +683,11 @@ contract M005DeployVerificationModules is Script {
             config.blockhashStore == address(0) || config.blockhashStore.code.length > 0,
             "M005: missing blockhash store"
         );
+        require(
+            config.chainId != BASE_MAINNET_CHAIN_ID || config.blockhashStore != address(0)
+                || config.allowNoBlockhashStore,
+            "M005: Base mainnet needs EPOCH_BOUNDARIES_BLOCKHASH_STORE (or EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE=true)"
+        );
         require(config.kbfShareBps + config.billingShareBps <= BPS, "M005: audit shares above 100%");
         require(
             config.excessivePriceSeverity == AntseedBillingAudits.Severity.OBSERVE
@@ -480,26 +698,38 @@ contract M005DeployVerificationModules is Script {
             config.rewardsStartEpoch == UNSET || config.rewardsStartEpoch < type(uint64).max,
             "M005: rewards start epoch too large"
         );
+        uint256 epochDuration = IAntseedEpochSchedule(gate).epochDuration();
         require(
-            config.registryGraceSeconds == UNSET || config.registryGraceSeconds <= type(uint32).max,
-            "M005: registry grace too large"
+            config.registryGraceSeconds == UNSET || config.registryGraceSeconds <= epochDuration,
+            "M005: registry grace above one epoch"
         );
         require(
-            config.rewardsGraceSeconds == UNSET || config.rewardsGraceSeconds <= type(uint32).max,
-            "M005: rewards grace too large"
+            config.rewardsGraceSeconds == UNSET || config.rewardsGraceSeconds <= epochDuration,
+            "M005: rewards grace above one epoch"
         );
         require(
-            config.registryClaimDelayEpochs == UNSET || config.registryClaimDelayEpochs <= type(uint8).max,
-            "M005: registry claim delay too large"
+            config.registryClaimDelayEpochs == UNSET || config.registryClaimDelayEpochs <= MAX_CLAIM_DELAY_EPOCHS,
+            "M005: registry claim delay above 8 epochs"
         );
         require(
-            config.rewardsClaimDelayEpochs == UNSET || config.rewardsClaimDelayEpochs <= type(uint8).max,
-            "M005: rewards claim delay too large"
+            config.rewardsClaimDelayEpochs == UNSET || config.rewardsClaimDelayEpochs <= MAX_CLAIM_DELAY_EPOCHS,
+            "M005: rewards claim delay above 8 epochs"
         );
+        _validateGuardrails(config.kbfSlot);
+        _validateGuardrails(config.captiveSlot);
+        _validateGuardrails(config.teeSlot);
+        _validateGuardrails(config.billingSlot);
         require(config.auditorRoleMask <= type(uint32).max, "M005: auditor role mask too large");
         for (uint256 i; i < config.auditors.length; ++i) {
             require(config.auditors[i] != address(0), "M005: zero auditor");
         }
+    }
+
+    function _validateGuardrails(AntseedVerificationRegistry.ModuleGuardrails memory g) private pure {
+        require(g.minSellerCapBps <= BPS && g.minBuyerCapBps <= BPS, "M005: slot cap above 10000");
+        require(
+            g.maxSellerBonusBps <= MAX_BONUS_BPS && g.maxBuyerBonusBps <= MAX_BONUS_BPS, "M005: slot bonus above 5000"
+        );
     }
 
     function _envGuardrails(string memory prefix, AntseedVerificationRegistry.ModuleGuardrails memory g)

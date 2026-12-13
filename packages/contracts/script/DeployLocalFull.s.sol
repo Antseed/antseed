@@ -207,9 +207,11 @@ contract DeployLocalFull is Script {
      *            share drops to 0 (`removeMinter`, which keeps its controller so M003's earlier epochs stay
      *            claimable) and the V2 rewards contract becomes minter `VERIFICATION_V2_MINTER_ID` with that
      *            share. Both changes apply from the next epoch;
-     *         b) the points policy cutover: the V1 verification points policy is removed if registered,
-     *            PolicyV2 is registered and switched on, so the two are never registered together.
-     *         Idempotent: steps already in place are skipped.
+     *         b) the points policy cutover: every V1 verification points policy is removed (the one named, and
+     *            any other registered policy that answers `results()`, as only V1 does), PolicyV2 is
+     *            registered and switched on, so the two are never active together, even when the V1
+     *            address is not given.
+     *         Idempotent and resumable: steps already in place are skipped.
      *
      * Env: DEPLOYER_PRIVATE_KEY (optional), EMISSIONS_GATE, POINTS_POLICY_REGISTRY, VERIFICATION_REWARDS (V2),
      *      VERIFICATION_POINTS_POLICY_V2, VERIFICATION_POINTS_POLICY (V1, optional),
@@ -229,8 +231,9 @@ contract DeployLocalFull is Script {
         );
     }
 
-    /// @notice What `wireVerificationV2()` reads from the environment. `policyV1` 0: none to remove;
-    ///         `minterShare` 0: the V1 verification minter's current share.
+    /// @notice What `wireVerificationV2()` reads from the environment. `policyV1` 0: none named (registered
+    ///         V1 policies are still found and removed); `minterShare` 0: the V1 verification minter's
+    ///         current share.
     struct WireVerificationV2 {
         uint256 deployerKey;
         address gate;
@@ -267,8 +270,9 @@ contract DeployLocalFull is Script {
         // The V1 share goes first: the gate's minter shares never sum above 100%.
         if (v1Share != 0) gate.removeMinter(VERIFICATION_MINTER_ID);
         if (!v2Wired) gate.setMinter(VERIFICATION_V2_MINTER_ID, address(rewards), uint32(share), true);
-        if (policyV1 != address(0) && pointsPolicyRegistry.isPolicyRegistered(policyV1)) {
-            pointsPolicyRegistry.removePolicy(policyV1);
+        address[] memory v1Policies = _v1VerificationPolicies(pointsPolicyRegistry, policyV1, address(policyV2));
+        for (uint256 i; i < v1Policies.length; ++i) {
+            pointsPolicyRegistry.removePolicy(v1Policies[i]);
         }
         if (!pointsPolicyRegistry.isPolicyRegistered(address(policyV2))) {
             pointsPolicyRegistry.registerPolicy(address(policyV2));
@@ -284,8 +288,33 @@ contract DeployLocalFull is Script {
         require(pointsPolicyRegistry.isPolicyRegistered(address(policyV2)), "V2 points policy not registered");
         require(policyV2.policyActive(), "V2 points policy not active");
         require(
-            policyV1 == address(0) || !pointsPolicyRegistry.isPolicyRegistered(policyV1),
+            _v1VerificationPolicies(pointsPolicyRegistry, policyV1, address(policyV2)).length == 0,
             "V1 verification points policy still registered"
         );
+    }
+
+    /// @notice The registered V1 verification points policies: `named`, and any other policy but `policyV2`
+    ///         that answers `results()` (the V1 policy reads the M003 results layer; no other policy has it).
+    function _v1VerificationPolicies(AntseedPointsPolicyRegistry registry, address named, address policyV2)
+        private
+        view
+        returns (address[] memory found)
+    {
+        uint256 count = registry.policyCount();
+        found = new address[](count);
+        uint256 n;
+        for (uint256 i; i < count; ++i) {
+            address policy = registry.policyAt(i);
+            if (policy == policyV2) continue;
+            if (policy == named || _answersResults(policy)) found[n++] = policy;
+        }
+        assembly ("memory-safe") {
+            mstore(found, n)
+        }
+    }
+
+    function _answersResults(address policy) private view returns (bool) {
+        (bool ok, bytes memory data) = policy.staticcall(abi.encodeWithSignature("results()"));
+        return ok && data.length == 32;
     }
 }

@@ -53,6 +53,11 @@ import { recordErrors } from './validate-contract-deployments.mjs';
 import { assertSignerOwners, parseSignerSpecs, resolveSigners, signerEnvironment } from './deployments/runtime/signers.mjs';
 import { parseSandboxArgs } from './m001-sandbox.mjs';
 import { renderNetwork } from './generate-contract-chain-config.mjs';
+import { keccak256, toUtf8Bytes } from 'ethers';
+import {
+  activationRecords as m005ActivationRecords, DEPLOYMENTS as M005_DEPLOYMENTS, expectedConstructorArguments as m005ConstructorArguments,
+  migration as m005, parseSeverity as parseM005Severity, RELEASE as M005_RELEASE, resolveBlockhashStore, V2_MINTER_ID,
+} from './deployments/m005.mjs';
 import { activationRecords, DEPLOYMENTS, migration as m003, parseBonusBps, rejectAuditorList, RELEASE as M003_RELEASE, verificationOwner } from './deployments/m003.mjs';
 
 const ADDRESS = {
@@ -490,7 +495,7 @@ test('reports incomplete network baselines before deployment', () => {
 
 test('registers migrations explicitly', () => {
   assert.equal(getDeploymentMigration('M001').id, 'M001');
-  assert.deepEqual([...deploymentMigrations.keys()], ['M001', 'M002', 'M003', 'M004']);
+  assert.deepEqual([...deploymentMigrations.keys()], ['M001', 'M002', 'M003', 'M004', 'M005']);
   assert.equal(getDeploymentMigration('M002').id, 'M002');
 });
 
@@ -2652,3 +2657,169 @@ test('forge verification passes --etherscan-api-version only to Foundry versions
   assert.equal(forgeSupportsEtherscanApiVersion('      --etherscan-api-key <KEY>\n      --etherscan-api-version <VERSION>'), true);
   assert.equal(forgeSupportsEtherscanApiVersion('      --etherscan-api-key <KEY>\n'), false);
 });
+
+// ---------------------------------------------------------------------------
+// M005
+// ---------------------------------------------------------------------------
+
+const M005_ADDRESSES = Object.fromEntries(M005_DEPLOYMENTS.map(([, field], index) => [
+  field, `0x00000000000000000000000000000000000005${index.toString(16).padStart(2, '0')}`,
+]));
+const M005_STORE = '0x00000000000000000000000000000000000000b5';
+
+function m005Checkpoint(overrides = {}) {
+  const config = {
+    registry: ADDRESS.registry, identityRegistry: ADDRESS.channels, sellerPools: ADDRESS.sellerRewardsPool,
+    usageAccounting: ADDRESS.usageAccounting, pointsPolicyRegistry: ADDRESS.pointsPolicyRegistry, emissionsGate: M003.gate,
+    owner: ADDRESS.ants, deploymentNonce: 40, ...M005_ADDRESSES,
+    blockhashStore: M005_STORE, allowNoBlockhashStore: false, excessivePriceSeverity: 'OBSERVE', ...overrides,
+  };
+  const constructorArguments = m005ConstructorArguments(config);
+  const contracts = Object.fromEntries(M005_DEPLOYMENTS.map(([key, field], index) => [key, {
+    address: config[field], owner: key === 'epochBoundaries' ? null : config.owner, deployedInRelease: true,
+    deploymentBlock: 100 + index, runtimeCodeHash: `0x${'cd'.repeat(32)}`,
+    constructorArguments: constructorArguments[key], transactionHash: `0x${(index + 1).toString(16).repeat(64).slice(0, 64)}`,
+  }]));
+  const transactions = Object.values(contracts).map((contract, index) => ({
+    action: `deploy ${M005_DEPLOYMENTS[index][0]}`, hash: contract.transactionHash, blockNumber: contract.deploymentBlock,
+    from: config.owner, to: null,
+  }));
+  return { ...config, sourceCommit: 'b'.repeat(40), contracts, transactions };
+}
+
+test('M005 registers one deploy phase, rehearses after M001 and uses its own minter id', () => {
+  assert.equal(getDeploymentMigration('M005'), m005);
+  assert.deepEqual(m005.phases.map((phase) => phase.id), ['deploy']);
+  assert.deepEqual(m005.phases[0].signers(), ['verificationOwner']);
+  assert.equal(buildReleaseOwners().get(M005_RELEASE), m005);
+  for (const network of ['base-sepolia', 'base-mainnet']) {
+    assert.equal(parseDeployArgs(['M005', '--network', network, '--dry-run']).migration, 'M005');
+  }
+  assert.throws(() => parseDeployArgs(['M005', '--network', 'base-sepolia', '--fork-test']), /M005 supports/);
+  const rehearsal = resolveRehearsal(m005, { ...REHEARSAL_OPTIONS, migration: 'M005' }, deploymentMigrations);
+  assert.deepEqual(rehearsal.migrations.map((entry) => entry.id), ['M001', 'M005']);
+  assert.equal(V2_MINTER_ID, keccak256(toUtf8Bytes('antseed.emissions.verification.v2')));
+  assert.throws(() => m005.validateBaseline({ contracts: {} }), /M005 missing registry/);
+});
+
+test('M005 takes OBSERVE or CRITICAL for the excessive-price check, OBSERVE by default', () => {
+  assert.equal(parseM005Severity(undefined), 'OBSERVE');
+  assert.equal(parseM005Severity(''), 'OBSERVE');
+  assert.equal(parseM005Severity('CRITICAL'), 'CRITICAL');
+  assert.throws(() => parseM005Severity('SEVERE'), /OBSERVE or CRITICAL/);
+  assert.throws(() => parseM005Severity('observe'), /OBSERVE or CRITICAL/);
+});
+
+test('M005 never leaves Base mainnet without a block hash store by default', () => {
+  const context = (contracts, chainId = 8453) => ({ rpcUrl: 'http://127.0.0.1:0', canonical: { chainId, contracts } });
+  const washTrading = { washTradingRegistry: { address: ADDRESS.legacyStaking } };
+  const read = (_rpc, address, signature) => {
+    assert.equal(address, ADDRESS.legacyStaking);
+    assert.equal(signature, 'blockhashStore()(address)');
+    return M005_STORE;
+  };
+  assert.equal(resolveBlockhashStore(context({}), { EPOCH_BOUNDARIES_BLOCKHASH_STORE: M005_STORE }), M005_STORE);
+  assert.equal(resolveBlockhashStore(context(washTrading), {}, read), M005_STORE, "M001's store");
+  assert.throws(() => resolveBlockhashStore(context({}), {}), /needs EPOCH_BOUNDARIES_BLOCKHASH_STORE/);
+  assert.equal(resolveBlockhashStore(context({}), { EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE: 'true' }), '0x0000000000000000000000000000000000000000');
+  assert.equal(resolveBlockhashStore(context({}, 84532), {}), '0x0000000000000000000000000000000000000000');
+  assert.throws(() => resolveBlockhashStore(context({}), { EPOCH_BOUNDARIES_BLOCKHASH_STORE: 'nope' }), /must be an address/);
+});
+
+test('M005 activation records the nine contracts and renders them into chain config', () => {
+  const baseline = { chainId: 8453, network: 'base-mainnet', release: '004-legacy-emissions-lock', contracts: {
+    registry: { address: ADDRESS.registry }, kbfAudits: { address: M003.kbf },
+  }, verificationConfiguration: { verificationRegistry: { kbfAddress: M003.kbf } } };
+  const checkpoint = m005Checkpoint();
+  const { record, current } = m005ActivationRecords({ network: 'base-mainnet', canonical: baseline }, checkpoint);
+  assert.deepEqual(m005.recordErrors(record), []);
+  assert.deepEqual(recordErrors(record), []);
+  assert.equal(current.release, M005_RELEASE);
+  assert.equal(current.verificationConfiguration.verificationRegistry.kbfAddress, M003.kbf, 'M003 configuration kept');
+  assert.equal(current.contracts.kbfAudits.address, M003.kbf, 'M003 contracts kept');
+  const rendered = renderNetwork(current);
+  assert.equal(rendered.auditorRegistryAddress, M005_ADDRESSES.auditorRegistryAddress);
+  assert.equal(rendered.teeAttestationAuditsAddress, M005_ADDRESSES.teeAttestationAuditsAddress);
+  assert.equal(rendered.verificationV2DeployBlock, 100);
+  assert.equal(rendered.verificationContractAddress, M003.kbf);
+
+  const wrongRewards = structuredClone(record);
+  wrongRewards.contracts.verificationRewards.constructorArguments[1] = keccak256(toUtf8Bytes('antseed.emissions.verification.v1'));
+  assert.ok(m005.recordErrors(wrongRewards).includes('M005 verificationRewards constructor mismatch'));
+  const noStore = structuredClone(record);
+  noStore.verificationConfiguration.verificationV2.blockhashStore = '0x0000000000000000000000000000000000000000';
+  noStore.contracts.epochBoundaries.constructorArguments[1] = '0x0000000000000000000000000000000000000000';
+  assert.ok(m005.recordErrors(noStore).includes('M005 Base mainnet needs a block hash store'));
+  const owned = structuredClone(record);
+  owned.contracts.epochBoundaries.owner = ADDRESS.ants;
+  assert.ok(m005.recordErrors(owned).includes('M005 epochBoundaries owner mismatch'));
+  assert.ok(m005.recordErrors({ ...record, contracts: {} }).length);
+});
+
+test('M005 binds the deploy environment to the original nonce, store and severity', () => {
+  const checkpoint = m005Checkpoint({ excessivePriceSeverity: 'CRITICAL' });
+  const context = { forkTest: true, receiptDirectory: '/tmp/m005-test-receipts', canonical: { chainId: 8453 } };
+  const observation = { state: 'ready', deployment: { checkpoint } };
+  const environment = m005.environment(context, observation, { verificationOwner: checkpoint.owner }, {
+    VERIFICATION_V2_DEPLOYMENT_NONCE: '49', ANTSEED_REGISTRY: ADDRESS.ants,
+  });
+  assert.equal(environment.VERIFICATION_V2_DEPLOYMENT_NONCE, '40', 'always the first run\'s N');
+  assert.equal(environment.ANTSEED_REGISTRY, checkpoint.registry);
+  assert.equal(environment.EPOCH_BOUNDARIES_BLOCKHASH_STORE, M005_STORE);
+  assert.equal(environment.EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE, 'false');
+  assert.equal(environment.BILLING_EXCESSIVE_PRICE_SEVERITY, 'CRITICAL');
+  assert.doesNotThrow(() => m005.verifyRoles(context, observation, environment));
+  assert.throws(() => m005.verifyRoles(context, observation, { ...environment, VERIFICATION_OWNER: ADDRESS.channels }), /wrong verificationOwner/);
+  assert.equal(m005.phases[0].guard(observation), true);
+  assert.equal(m005.phases[0].guard({ state: 'active' }), false);
+  const plan = m005.phases[0].plan({ ...context, canonical: { chainId: 8453, contracts: {} } }, observation);
+  assert.deepEqual(Object.keys(plan.pointerChanges).filter((key) => key.startsWith('current.')),
+    M005_DEPLOYMENTS.map(([key]) => `current.contracts.${key}`));
+});
+
+test('M005 refuses a changed severity, store or baseline before sending transactions', async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'antseed-m005-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const canonical = { chainId: 8453, contracts: {
+    registry: { address: ADDRESS.registry }, identityRegistry: { address: ADDRESS.channels },
+    sellerPools: { address: ADDRESS.sellerRewardsPool }, usageAccounting: { address: ADDRESS.usageAccounting },
+    pointsPolicyRegistry: { address: ADDRESS.pointsPolicyRegistry }, emissionsGate: { address: M003.gate },
+  } };
+  const context = {
+    network: 'base-mainnet', rpcUrl: 'http://127.0.0.1:0', canonical, expected: m005.expectedState(canonical), outputRoot: directory,
+    checkpointFile: path.join(directory, 'checkpoint.json'), receiptDirectory: path.join(directory, 'receipts'), forkTest: true,
+  };
+  await writeJsonAtomic(context.checkpointFile, m005Checkpoint());
+  for (const name of ['BILLING_EXCESSIVE_PRICE_SEVERITY', 'EPOCH_BOUNDARIES_BLOCKHASH_STORE', 'VERIFICATION_OWNER']) {
+    const original = process.env[name];
+    delete process.env[name];
+    t.after(() => {
+      if (original === undefined) delete process.env[name];
+      else process.env[name] = original;
+    });
+  }
+  mockCast(t, (args) => {
+    if (args[0] === 'chain-id') return '8453';
+    if (args[0] === 'code') return '0x01';
+    if (args[0] === 'call') {
+      if (args[2] === 'emissions()(address)') return ADDRESS.usageAccounting;
+      if (args[2] === 'sellerPools()(address)') return ADDRESS.sellerRewardsPool;
+      if (args[2] === 'pointsPolicy()(address)') return ADDRESS.pointsPolicyRegistry;
+      if (args[2] === 'emissionsGate()(address)') return M003.gate;
+      return ADDRESS.channels;
+    }
+    assert.fail(`unexpected call ${args}`);
+  });
+  process.env.BILLING_EXCESSIVE_PRICE_SEVERITY = 'CRITICAL';
+  await assert.rejects(m005.observe(context), /severity differs from the original deployment/);
+  delete process.env.BILLING_EXCESSIVE_PRICE_SEVERITY;
+  process.env.EPOCH_BOUNDARIES_BLOCKHASH_STORE = ADDRESS.ants;
+  await assert.rejects(m005.observe(context), /block hash store differs/);
+  delete process.env.EPOCH_BOUNDARIES_BLOCKHASH_STORE;
+  process.env.VERIFICATION_OWNER = ADDRESS.channels;
+  await assert.rejects(m005.observe(context), /VERIFICATION_OWNER differs/);
+  delete process.env.VERIFICATION_OWNER;
+  context.expected.registry = ADDRESS.ants;
+  await assert.rejects(m005.observe(context), /checkpoint baseline mismatch/);
+});
+
