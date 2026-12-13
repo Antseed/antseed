@@ -75,6 +75,7 @@ export {
 } from './utils.js';
 
 export {
+  ChatChoices,
   classifyPreContentEvent,
   createPreContentFailedAbortError,
   createPreContentSseInspector,
@@ -90,9 +91,9 @@ export {
 } from './pre-content-sse.js';
 
 export {
+  errorCodeOf,
   classifyUpstreamError,
   classifyUpstreamErrorDetails,
-  isRateLimitUpstreamError,
   type UpstreamErrorCause,
   type UpstreamErrorClassification,
   type UpstreamErrorIdentity,

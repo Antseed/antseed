@@ -1,4 +1,4 @@
-import { classifyUpstreamError } from '@antseed/api-adapter';
+import { classifyUpstreamError, errorCodeOf } from '@antseed/api-adapter';
 import {
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
   type SerializedHttpResponse,
@@ -36,15 +36,6 @@ type PeerErrorDetails = {
 function firstNonEmptyString(values: unknown[]): string | null {
   const found = values.find((value): value is string => typeof value === 'string' && value.trim().length > 0);
   return found?.trim() ?? null;
-}
-
-/** The first error code: a non-empty string, or an integer (an HTTP status some upstreams use) as its decimal string. */
-function firstErrorCode(values: unknown[]): string | null {
-  for (const value of values) {
-    if (typeof value === 'string' && value.trim().length > 0) return value.trim();
-    if (typeof value === 'number' && Number.isInteger(value)) return String(value);
-  }
-  return null;
 }
 
 export interface AdaptPeerFaultErrorOptions {
@@ -209,7 +200,7 @@ function parsePeerError(response: SerializedHttpResponse): PeerErrorDetails {
     body,
     error,
     id: idCandidate,
-    code: firstErrorCode([error?.code, body?.code, body?.error]),
+    code: errorCodeOf(error?.code) ?? errorCodeOf(body?.code) ?? errorCodeOf(body?.error),
     type: firstNonEmptyString([error?.type, body?.type]),
     message: message?.slice(0, 1_000) ?? null,
   };

@@ -1,6 +1,7 @@
 import type { SerializedHttpResponse } from './types.js';
-import { classifyUpstreamErrorDetails, type UpstreamErrorCause } from './upstream-error.js';
+import { classifyUpstreamErrorDetails, errorCodeOf, type UpstreamErrorCause } from './upstream-error.js';
 import {
+  SseLineScanner,
   headerValue,
   isStreamError,
   isStreamErrorType,
@@ -281,11 +282,38 @@ function anthropicDeltaHasPreContent(delta: Json): boolean {
   return hasNonEmptyValue(delta);
 }
 
+/** The most chat choices a stream tracks; a stream with more is not judged on its choices. */
+const MAX_TRACKED_CHOICES = 64;
+/**
+ * The choices of a chat stream: it has ended when each choice in it has its finish reason (`length` included).
+ * One with more choices than it tracks is taken as ended: it is not judged on them.
+ */
+export class ChatChoices {
+  /** Whether each choice seen has finished; a later chunk never reopens a finished one. */
+  private readonly finishedByIndex = new Map<number, boolean>();
+  private overflowed = false;
+
+  /** One choice of a streamed chunk: its `index` and `finish_reason`. */
+  feed(rawIndex: unknown, finishReason: unknown): void {
+    const index = typeof rawIndex === 'number' ? rawIndex : 0;
+    if (!this.finishedByIndex.has(index) && this.finishedByIndex.size >= MAX_TRACKED_CHOICES) {
+      this.overflowed = true;
+      return;
+    }
+    if (hasNonEmptyString(finishReason)) this.finishedByIndex.set(index, true);
+    else if (!this.finishedByIndex.has(index)) this.finishedByIndex.set(index, false);
+  }
+
+  get ended(): boolean {
+    return this.finishedByIndex.size > 0 && (this.overflowed || [...this.finishedByIndex.values()].every(Boolean));
+  }
+}
+
 /**
  * Classifies one parsed SSE JSON event across OpenAI Responses, Anthropic Messages,
  * and OpenAI Chat/Completions for pre-content failover and billing agreement.
  */
-export function classifyPreContentEvent(event: Json, eventName = ''): PreContentEventKind {
+export function classifyPreContentEvent(event: Json, eventName = '', choices?: ChatChoices): PreContentEventKind {
   if (isStreamError(event) || isStreamErrorType(eventName)) return 'failed';
 
   // A `response.metadata` event is opening only as a verified envelope. Decided
@@ -297,7 +325,7 @@ export function classifyPreContentEvent(event: Json, eventName = ''): PreContent
 
   // OpenAI Chat / Legacy Completions
   if (Array.isArray(event['choices'])) {
-    let sawTerminal = false;
+    choices ??= new ChatChoices();
     let sawUnfamiliar = false;
     for (const rawChoice of event['choices']) {
       const choice = asObject(rawChoice);
@@ -327,10 +355,10 @@ export function classifyPreContentEvent(event: Json, eventName = ''): PreContent
           }
         }
       }
-      if (hasNonEmptyString(choice['finish_reason'])) sawTerminal = true;
+      choices.feed(choice['index'], choice['finish_reason']);
     }
     if (sawUnfamiliar) return 'unrecognized';
-    return sawTerminal ? 'terminal' : 'opening';
+    return choices.ended ? 'terminal' : 'opening';
   }
 
   const rawType = event['type'];
@@ -457,16 +485,6 @@ function isStreamEnvelopeType(type: string): boolean {
     || ANTHROPIC_STREAM_EVENT_TYPES.has(normalized);
 }
 
-/** An error `code`: a non-empty string, or an integer (an HTTP status some upstreams use) as its decimal string. */
-function errorCodeOf(value: unknown): string | null {
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    return trimmed.length > 0 ? trimmed : null;
-  }
-  if (typeof value === 'number' && Number.isInteger(value)) return String(value);
-  return null;
-}
-
 /**
  * Creates an incremental pre-content SSE inspector that stops processing as soon
  * as content, a closed clean terminal event, or a fail-open unrecognized frame arrives.
@@ -494,14 +512,14 @@ export function createPreContentSseInspector(
   let sawAnyBytes = false;
   let currentLine = '';
   let currentLineBytes = 0;
-  let pendingCr = false;
+  const scanner = new SseLineScanner();
+  const choices = new ChatChoices();
   let eventName = '';
   let dataLines: string[] = [];
   let completedDataBytes = 0;
   let sawAnyEvent = false;
   let sawOpening = false;
   let sawSseMeta = false;
-  let sawError = false;
   let decided: boolean | null = null;
   let finished = false;
   let finishedResult = false;
@@ -514,14 +532,21 @@ export function createPreContentSseInspector(
   };
 
   const markIrreversibleError = (): void => {
-    sawError = true;
-    if (decided === null) decided = true;
+    decided = true;
     clearPendingBuffers();
   };
 
   const failOpenOverflow = (): void => {
     clearPendingBuffers();
-    if (!sawError) decided = false;
+    decided = false;
+  };
+
+  const acceptJson = (event: Json, name: string): void => {
+    sawAnyEvent = true;
+    const kind = classifyPreContentEvent(event, name, choices);
+    if (kind === 'opening') sawOpening = true;
+    else if (kind === 'failed') markIrreversibleError();
+    else decided = false;
   };
 
   const resolveEvent = (closed: boolean): void => {
@@ -549,7 +574,7 @@ export function createPreContentSseInspector(
     if (joined === '[DONE]') {
       if (closed) {
         sawAnyEvent = true;
-        if (!sawError) decided = false;
+        decided = false;
       } else {
         sawSseMeta = true;
       }
@@ -558,98 +583,35 @@ export function createPreContentSseInspector(
 
     const parsedWhole = joined.startsWith('{') ? parseJsonObject(joined) : null;
     if (parsedWhole) {
-      sawAnyEvent = true;
-      const kind = classifyPreContentEvent(parsedWhole, name);
-      if (kind === 'content') {
-        if (!sawError) decided = false;
-        return;
-      }
-      if (kind === 'failed') {
-        markIrreversibleError();
-        return;
-      }
-      if (kind === 'terminal' || kind === 'unrecognized') {
-        if (!sawError) decided = false;
-        return;
-      }
-      sawOpening = true;
+      acceptJson(parsedWhole, name);
       return;
     }
 
-    // Multiple data: lines that did not join into one JSON object (line-delimited SSE).
-    if (lines.length > 1) {
-      for (const rawLine of lines) {
-        const trimmed = rawLine.trim();
-        if (trimmed === '') continue;
-        if (trimmed === '[DONE]') {
-          if (closed) {
-            sawAnyEvent = true;
-            if (!sawError) {
-              decided = false;
-              return;
-            }
-          } else {
-            sawSseMeta = true;
-          }
-          continue;
-        }
-        const parsedLine = trimmed.startsWith('{') ? parseJsonObject(trimmed) : null;
-        if (!parsedLine) {
-          sawAnyEvent = true;
-          // After a recognized SSE opening event, an unclosed truncated non-JSON line
-          // at EOF is a cut-off stream (early-failed), not a fail-open custom payload.
-          if (!sawError && (closed || !sawOpening)) {
-            decided = false;
-            return;
-          }
-          continue;
-        }
-        sawAnyEvent = true;
-        const kind = classifyPreContentEvent(parsedLine, name);
-        if (kind === 'content') {
-          if (!sawError) {
-            decided = false;
-            return;
-          }
-          continue;
-        }
-        if (kind === 'failed') {
-          markIrreversibleError();
-          return;
-        }
-        if (kind === 'terminal' || kind === 'unrecognized') {
-          if (!sawError) {
-            decided = false;
-            return;
-          }
-          continue;
-        }
-        sawOpening = true;
+    // When lines do not join into one object, the first decisive line wins.
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      if (trimmed === '[DONE]') {
+        if (closed) decided = false;
+        else sawSseMeta = true;
+      } else {
+        const parsed = trimmed.startsWith('{') ? parseJsonObject(trimmed) : null;
+        if (parsed) acceptJson(parsed, name);
+        // Unclosed non-JSON after an opening can be a truncated next event.
+        else if (closed || !sawOpening) decided = false;
       }
-      return;
+      if (decided !== null) return;
     }
-
-    // Single non-JSON, non-[DONE] data line (e.g. `data: partial\n\n` vs truncated
-    // JSON at EOF after a recognized opening frame vs `event: error\ndata: Upstream timed out`).
-    sawAnyEvent = true;
-    if (!sawError && (closed || !sawOpening)) decided = false;
   };
 
-  const processLine = (line: string, endsLine: boolean): void => {
-    if (decided !== null) return;
-    if (line === '') {
+  const processLine = (line: string): void => {
+    if (!line) {
       resolveEvent(true);
       return;
     }
     const colon = line.indexOf(':');
-    if (colon === -1) {
-      // Non-empty line with no colon: non-SSE text fails open, except a truncated
-      // trailing line at EOF after a recognized SSE opening event.
-      if (!sawError && !(sawOpening && !endsLine)) decided = false;
-      return;
-    }
-    const field = line.slice(0, colon);
-    let value = line.slice(colon + 1);
+    const field = colon < 0 ? line : line.slice(0, colon);
+    let value = colon < 0 ? '' : line.slice(colon + 1);
     if (value.startsWith(' ')) value = value.slice(1);
     if (field === '' || field === 'id' || field === 'retry') {
       sawSseMeta = true;
@@ -662,6 +624,7 @@ export function createPreContentSseInspector(
       return;
     }
     if (field === 'data') {
+      sawSseMeta = true;
       completedDataBytes += utf8ByteLength(value) + 1;
       if (completedDataBytes > MAX_INSPECTOR_EVENT_BYTES) {
         failOpenOverflow();
@@ -670,51 +633,26 @@ export function createPreContentSseInspector(
       dataLines.push(value);
       return;
     }
-    // Unknown field name: non-SSE body, fail open unless already errored.
-    if (!sawError) decided = false;
+    // Ignore extension fields once SSE is established. Without framing or a
+    // content type this may instead be a plain response on a stream transport.
+    if (!isSseHeader && !sawSseMeta) decided = false;
   };
 
   const feedChunkText = (chunk: string): void => {
-    let start = 0;
-    const len = chunk.length;
-    if (pendingCr && len > 0) {
-      pendingCr = false;
-      if (chunk.charCodeAt(0) === 0x0a /* \n */) start = 1;
-    }
-    for (let i = start; i < len && decided === null; i += 1) {
-      const ch = chunk.charCodeAt(i);
-      if (ch === 0x0a /* \n */ || ch === 0x0d /* \r */) {
-        const segment = chunk.slice(start, i);
-        const segBytes = utf8ByteLength(segment);
-        if (completedDataBytes + currentLineBytes + segBytes > MAX_INSPECTOR_EVENT_BYTES) {
-          failOpenOverflow();
-          return;
-        }
-        const line = currentLine.length === 0 ? segment : currentLine + segment;
-        currentLine = '';
-        currentLineBytes = 0;
-        processLine(line, true);
-        if (decided !== null) return;
-        if (ch === 0x0d) {
-          if (i + 1 < len) {
-            if (chunk.charCodeAt(i + 1) === 0x0a) i += 1;
-          } else {
-            pendingCr = true;
-          }
-        }
-        start = i + 1;
-      }
-    }
-    if (decided === null && start < len) {
-      const rem = chunk.slice(start);
-      const remBytes = utf8ByteLength(rem);
-      if (completedDataBytes + currentLineBytes + remBytes > MAX_INSPECTOR_EVENT_BYTES) {
+    scanner.push(chunk, (start, end, endsLine) => {
+      const fragment = chunk.slice(start, end);
+      currentLineBytes += utf8ByteLength(fragment);
+      if (completedDataBytes + currentLineBytes > MAX_INSPECTOR_EVENT_BYTES) {
         failOpenOverflow();
         return;
       }
-      currentLine += rem;
-      currentLineBytes += remBytes;
-    }
+      currentLine += fragment;
+      if (endsLine) {
+        processLine(currentLine);
+        currentLine = '';
+        currentLineBytes = 0;
+      }
+    }, () => decided !== null);
   };
 
   return {
@@ -742,14 +680,14 @@ export function createPreContentSseInspector(
         if (rest.length > 0) feedChunkText(rest);
       }
       if (decided === null && currentLine.length > 0) {
-        processLine(currentLine, false);
+        processLine(currentLine);
       }
       if (decided === null) {
         resolveEvent(false);
       }
       if (decided !== null) {
         finishedResult = decided;
-      } else if (sawError || sawOpening) {
+      } else if (sawOpening) {
         finishedResult = true;
       } else {
         finishedResult = (isSseTransport || sawSseMeta) && !sawAnyEvent;

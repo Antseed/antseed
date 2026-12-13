@@ -2,12 +2,13 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
-import { createServer } from 'node:http'
-import type { AddressInfo } from 'node:net'
+import { createServer, IncomingMessage, ServerResponse } from 'node:http'
+import { Socket, type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { invokeProxy, makeProxyRequest, makeProxyResponse, repeatSseFrameBeyondInspectionLimit, streamingSellerStub } from './proxy-test-support.js'
 import test, { type TestContext } from 'node:test'
+import { PRE_CONTENT_FAILED_ABORT_ERROR_NAME } from '@antseed/api-adapter'
 import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { ResourceRoutes } from './resource-routes.js'
@@ -1276,6 +1277,74 @@ test('ranked routing can fall back before a requested stream starts', async () =
   assert.equal(response.statusCode, 200)
   assert.equal(calls.requests.length, 2)
   assert.equal(calls.routing, 1)
+})
+
+test('ranked routing falls back to the next exact seller after rejecting an invalid held header', async () => {
+  const { proxy, peers, calls } = makeRankedRoutingFixture()
+  const attempts: string[] = []
+  let abortReasonName: unknown = null
+  let firstPinned: boolean | undefined
+  const recovered = 'data: {"choices":[{"delta":{"content":"recovered"},"finish_reason":"stop"}]}\n\n'
+  ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks, options: NodeRequestOptions) => {
+    if (peer.peerId === peers[1]!.peerId) return streamingSellers(attempts, () => recovered)(peer, request, callbacks)
+    attempts.push(peer.peerId)
+    firstPinned = options.pinned
+    const headers = { 'content-type': 'text/event-stream', 'x-antseed-test': 'bad\r\nvalue' }
+    const start = { requestId: request.requestId, statusCode: 200, headers, body: Buffer.alloc(0) }
+    callbacks.onResponseStart?.(start, { streaming: true })
+    abortReasonName = (options.signal?.reason as { name?: unknown } | undefined)?.name
+    options.signal?.throwIfAborted()
+    return start
+  }
+  const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [], stream: true } }))
+  assert.equal(response.statusCode, 200)
+  assert.equal(response.body, recovered)
+  assert.equal(calls.routing, 1)
+  assert.equal(firstPinned, true)
+  assert.equal(abortReasonName, PRE_CONTENT_FAILED_ABORT_ERROR_NAME)
+  assert.deepEqual(attempts, [peers[0]!.peerId, peers[1]!.peerId])
+})
+
+test('ranked exact recommendation keeps pinned post-commit failure attribution and validates headers without hold budget', async () => {
+  const { proxy, peers } = makeRankedRoutingFixture([], [{ serviceId: 'model-a', peerId: 'a'.repeat(40) }])
+  const recordedFailures: Array<{ peerId: string; serviceId: string | null; reason: string }> = []
+  const origRecord = (proxy as any)._recordSellerFailure.bind(proxy)
+  ;(proxy as any)._recordSellerFailure = (peerId: string, serviceId: string | null, reason: string, weight?: number) => {
+    recordedFailures.push({ peerId, serviceId, reason })
+    return origRecord(peerId, serviceId, reason, weight)
+  }
+  let sawPinned: boolean | undefined
+  const brokenAfterContent =
+    'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n' +
+    'data: {"error":{"code":"server_is_overloaded","message":"overloaded"}}\n\n'
+  ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks, options: NodeRequestOptions) => {
+    sawPinned = options.pinned
+    const start = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.alloc(0) }
+    callbacks.onResponseStart?.(start, { streaming: true })
+    const body = Buffer.from(brokenAfterContent)
+    callbacks.onResponseChunk?.({ requestId: request.requestId, data: body, done: false })
+    callbacks.onResponseChunk?.({ requestId: request.requestId, data: Buffer.alloc(0), done: true })
+    return { ...start, body }
+  }
+  const res1 = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [], stream: true } }))
+  assert.equal(res1.statusCode, 200)
+  assert.equal(sawPinned, true)
+  assert.equal(recordedFailures.length, 1)
+  assert.equal(recordedFailures[0]!.peerId, peers[0]!.peerId)
+
+  // Unheld path (single recommendation -> preContentHoldMs === 0): invalid peer header still
+  // rejects before writeHead and aborts with PRE_CONTENT_FAILED_ABORT_ERROR_NAME.
+  let unheldAbortReasonName: unknown = null
+  ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks, options: NodeRequestOptions) => {
+    const start = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream', 'x-antseed-test': 'bad\r\nvalue' }, body: Buffer.alloc(0) }
+    callbacks.onResponseStart?.(start, { streaming: true })
+    unheldAbortReasonName = (options.signal?.reason as { name?: unknown } | undefined)?.name
+    options.signal?.throwIfAborted()
+    return start
+  }
+  const res2 = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [], stream: true } }))
+  assert.equal(res2.statusCode, 502)
+  assert.equal(unheldAbortReasonName, PRE_CONTENT_FAILED_ABORT_ERROR_NAME)
 })
 
 test('ranked routing stops on cancellation between attempts', async () => {
@@ -10496,6 +10565,150 @@ const streamFailureFixtures = () => {
   }
   return { created, failed, delta, healthy, relayTimeout, relayDrop, setup, stallingSeller }
 }
+
+test('held streams reject invalid header names and values before committing a real HTTP response', async (t) => {
+  const { setup, healthy } = streamFailureFixtures()
+  for (const [name, value] of [['x-antseed-bad name', 'bad'], ['x-antseed-test', 'bad\r\nvalue']] as const) {
+    const { proxy, attempts, sellers } = setup(2)
+    let rejectedAtStart = false
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks, options: NodeRequestOptions) => {
+      if (peer.peerId !== sellers[0]!.peerId) return streamingSellers(attempts, () => healthy('recovered'))(peer, request, callbacks)
+      attempts.push(peer.peerId)
+      const start = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream', [name]: value }, body: Buffer.alloc(0) }
+      callbacks.onResponseStart?.(start, { streaming: true })
+      rejectedAtStart = options.signal?.aborted === true
+      options.signal?.throwIfAborted()
+      return { ...start, body: Buffer.from(healthy('invalid')) }
+    }
+    const socket = new Socket()
+    t.after(() => { socket.destroy() })
+    const response = new ServerResponse(new IncomingMessage(socket))
+    await (proxy as any)._handleRequest(exampleResponsesRequest(), response)
+    assert.equal(rejectedAtStart, true)
+    assert.equal(response.statusCode, 200)
+    assert.equal(response.writableEnded, true)
+    assert.deepEqual(attempts, sellers.map(peer => peer.peerId))
+  }
+})
+
+test('the hold timer flushes an empty response and contains a deferred write failure', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+  const { setup, healthy, stallingSeller } = streamFailureFixtures()
+  for (const throws of [false, true]) {
+    const { proxy, attempts, sellers } = setup(2)
+    const res = Object.assign(makeProxyResponse(), { flushHeaders: t.mock.fn() })
+    let aborted = false
+    let release!: () => void
+    const wait = new Promise<void>(resolve => { release = resolve })
+    if (throws) {
+      const writeHead = res.writeHead.bind(res)
+      res.writeHead = () => {
+        res.writeHead = writeHead
+        throw new Error('deferred header failure')
+      }
+    }
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks, options: NodeRequestOptions) => {
+      if (peer.peerId !== sellers[0]!.peerId) return streamingSellers(attempts, () => healthy('fallback'))(peer, request, callbacks)
+      if (throws) return stallingSeller('', () => { aborted = true })(request, callbacks, options)
+      const start = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.alloc(0) }
+      callbacks.onResponseStart?.(start, { streaming: true })
+      await wait
+      return start
+    }
+    const pending = (proxy as any)._handleRequest(exampleResponsesRequest(), res)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(res.headersSent, false)
+    t.mock.timers.tick(25_000)
+    assert.equal(res.flushHeaders.mock.callCount(), throws ? 0 : 1)
+    assert.equal(aborted, throws)
+    release()
+    await pending
+    if (throws) assert.match(res.body, /fallback/)
+  }
+})
+
+test('ranked streams share one hold budget across exact and model recommendations', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+  for (const exact of [true, false]) {
+    const { proxy, calls } = makeRankedRoutingFixture([], [
+      { serviceId: 'model-a', peerId: 'a'.repeat(40) },
+      { serviceId: 'model-b', ...(exact ? { peerId: 'b'.repeat(40) } : {}) },
+      { serviceId: 'model-b', peerId: 'c'.repeat(40) },
+    ])
+    const res = makeProxyResponse()
+    const attempts: string[] = []
+    const sent: boolean[] = []
+    ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+      const start = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.alloc(0) }
+      callbacks.onResponseStart?.(start, { streaming: true })
+      attempts.push(request.requestId)
+      sent.push(res.headersSent)
+      t.mock.timers.tick(attempts.length === 1 ? 18_000 : 12_000)
+      sent.push(res.headersSent)
+      const body = Buffer.from(attempts.length === 1 ? 'data: {"error":{"code":"server_is_overloaded"}}\n\n' : 'data: {"choices":[{"delta":{"content":"recovered"},"finish_reason":"stop"}]}\n\n')
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: body, done: false })
+      return { ...start, body }
+    }
+    await (proxy as any)._handleRequest(makeProxyRequest({ body: { model: 'antseed', stream: true, messages: [{ role: 'user', content: 'hello' }] } }), res)
+    assert.equal(calls.routing, 1)
+    assert.deepEqual(sent, [false, false, false, true], res.body)
+    assert.equal(new Set(attempts).size, 2)
+    assert.match(res.body, /recovered/)
+    assert.doesNotMatch(res.body, /overloaded/)
+  }
+})
+
+test('opening-only streams retry while held and cannot corroborate an earlier ambiguous error after commit', async () => {
+  const { setup, failed, healthy } = streamFailureFixtures()
+  for (const opening of [': keepalive\n\n', 'event: ping\ndata: {"type":"ping"}\n\n', 'data: {"type":"response.metadata"}\n\n']) {
+    for (const held of [true, false]) {
+      const { proxy, sellers, attempts, failuresOf, routerOf } = setup(2)
+      const routes: string[] = []
+      ;(proxy as any)._recordConversationRoute = (_res: unknown, _id: string, route: string) => routes.push(route)
+      ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, peer => peer.peerId === sellers[0]!.peerId
+        ? held ? opening : failed({ code: 'unrecognized' })
+        : held ? healthy('recovered') : opening)
+      const res = await invokeProxy(proxy, exampleResponsesRequest({ 'x-vpr-session-id': 'opening' }))
+      assert.equal(attempts.length, 2)
+      if (held) assert.match(res.body, /recovered/)
+      else {
+        assert.equal(failuresOf(sellers[0]!), 0)
+        assert.deepEqual(routerOf(sellers[1]!), [false])
+        assert.deepEqual(routes, [])
+      }
+    }
+  }
+})
+
+test('translated Messages stops failover at billable Chat reasoning even if the renderer drops it', async () => {
+  const { setup } = streamFailureFixtures()
+  const { proxy, sellers, attempts } = setup(2, { protocol: 'openai-chat-completions' })
+  ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, () =>
+    'data: {"choices":[{"index":0,"delta":{"reasoning_content":"hidden reasoning"}}]}\n\n'
+    + 'data: {"error":{"code":"server_is_overloaded","message":"overloaded"}}\n\n')
+  const res = await invokeProxy(proxy, messagesRequest({ model: 'example-model', stream: true, max_tokens: 100, messages: [{ role: 'user', content: 'hello' }] }))
+  assert.deepEqual(attempts, [sellers[0]!.peerId])
+  assert.doesNotMatch(res.body, /hidden reasoning/)
+  assert.match(res.body, /event: error/)
+})
+
+test('retry decisions follow billing for mixed data, extensions, partial choices and missing models', async () => {
+  const { setup, healthy, failed } = streamFailureFixtures()
+  for (const [body, expected] of [
+    ['data: {"type":"ping"}\ndata: partial\ndata: {"error":{"code":"server_is_overloaded"}}\n\n', 1],
+    ['data:\ndata:\n\nevent: error\ndata: {"error":{"code":"server_is_overloaded"}}\n\n', 3],
+    ['foo: bar\n\nevent: error\n\n', 3],
+    ['data: {"choices":[{"index":0,"finish_reason":"stop"},{"index":1}]}\n\nevent: error\n\n', 3],
+    [failed({ code: 'model_not_found', type: 'invalid_request_error' }), 3],
+  ] as const) {
+    const { sellers, proxy, attempts } = setup(3)
+    ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, peer => peer.peerId === sellers[2]!.peerId ? healthy('recovered') : body)
+    const res = await invokeProxy(proxy, exampleResponsesRequest())
+    assert.equal(attempts.length, expected, body)
+    if (expected === 1) assert.equal(res.body, body)
+    else assert.match(res.body, /recovered/)
+  }
+})
 
 test('plain-text relay error frames are broken streams: pool failover and seller attribution, held, committed and pinned', async () => {
   const { healthy, relayTimeout, relayDrop, setup } = streamFailureFixtures()

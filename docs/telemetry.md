@@ -122,8 +122,7 @@ Every event, from every product, includes this envelope:
   Reliability fields, all classified on device:
   - `failure_reason`: `none`, `out_of_credits`, `model_needs_paid` (balance
     is zero and no free seller serves the model), `seller_dropped_before_output`,
-    `seller_dropped_mid_answer`, `seller_5xx`, `request_rejected` (other 4xx,
-    or a streamed `200` that ended on an error the request caused),
+    `seller_dropped_mid_answer`, `seller_5xx`, `request_rejected` (other 4xx),
     `rate_limited`, `no_seller_available`, `no_seller_yet` (no peers were
     discovered yet), `seller_unreachable`, `timeout`, `local_error` (a buyer-side
     fault such as inactive payments) or `unknown`.
@@ -219,7 +218,9 @@ Every event, from every product, includes this envelope:
     `cancelled` is not a failure: count success rate as success ÷ (success +
     failed). A cancelled request sends no token counts, output speed or cost.
   - `failure_reason`: the same fixed taxonomy as the desktop's
-    `chat_request_finished`, classified from what the network did.
+    `chat_request_finished`, classified from what the network did. The buyer
+    also reports `request_rejected` when a streamed `200` ends on an error
+    the request caused.
   - `http_status`: the failed request's status, an integer in 100–599.
   - `attempt_count` (`1`, `2`, `3_plus`), `sellers_tried` (`0`, `1`, `2`,
     `3_plus`), `fell_back` (more than one seller was tried).
@@ -329,7 +330,8 @@ Every event, from every product, includes this envelope:
     `cancelled` (the client hung up during this attempt).
   - `failure_reason`: the request taxonomy, classified on device from this
     attempt alone, plus `empty_answer` (the seller answered with no text or
-    tool call and another seller was asked). `none` on success.
+    tool call and another seller was asked). A streamed `200` ending on an
+    error the request caused counts as `request_rejected`. `none` on success.
   - `http_status`: this attempt's status (100–599) when it failed with one.
   - `empty_answer`: the answer the client got had no text or tool call: none
     in it, no body or stream event at all, or nothing left once translated to

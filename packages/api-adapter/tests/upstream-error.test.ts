@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { classifyUpstreamError, classifyUpstreamErrorDetails, isRateLimitUpstreamError } from '../src/index.js';
+import { classifyUpstreamError, classifyUpstreamErrorDetails } from '../src/index.js';
 
 const REQUEST_IDS = [
   'invalid_request_error',
@@ -88,7 +88,12 @@ describe('classifyUpstreamError', () => {
     expect(classifyUpstreamError({ code: 'server_is_overloaded', type: 'invalid_request_error' })).toBe('unknown');
   });
 
-  it.each(['invalid_api_key', 'authentication_error', 'permission_error', 'model_not_found'])(
+  it('recognizes a missing model inside a generic invalid request wrapper', () => {
+    expect(classifyUpstreamError({ code: 'model_not_found', type: 'invalid_request_error' })).toBe('seller');
+    expect(classifyUpstreamError({ code: 'model_not_found', type: 'context_length_exceeded' })).toBe('unknown');
+  });
+
+  it.each(['invalid_api_key', 'authentication_error', 'permission_error'])(
     "the seller's own credential, account or model id %s under invalid_request_error is never request-caused",
     (code) => {
       // The seller's upstream access failed: unknown, so it is never passed on as the buyer's own mistake.
@@ -134,35 +139,33 @@ describe('classifyUpstreamError', () => {
   });
 });
 
-describe('isRateLimitUpstreamError', () => {
+describe('classifyUpstreamErrorDetails', () => {
   it('recognizes canonical rate limits as a code or a type', () => {
     for (const id of ['rate_limit_exceeded', 'rate_limit_error', 'slow_down', ' Rate_Limit_Error ']) {
-      expect(isRateLimitUpstreamError({ code: id, type: null }), id).toBe(true);
-      expect(isRateLimitUpstreamError({ code: null, type: id }), id).toBe(true);
+      expect(classifyUpstreamErrorDetails({ code: id, type: null }).rateLimited, id).toBe(true);
+      expect(classifyUpstreamErrorDetails({ code: null, type: id }).rateLimited, id).toBe(true);
     }
-    expect(isRateLimitUpstreamError({ code: 'vendor_quota_rule', type: 'rate_limit_error' })).toBe(true);
+    expect(classifyUpstreamErrorDetails({ code: 'vendor_quota_rule', type: 'rate_limit_error' }).rateLimited).toBe(true);
   });
 
   it('treats an HTTP 429 code as a rate limit, and no other status', () => {
-    expect(isRateLimitUpstreamError({ code: '429', type: null })).toBe(true);
-    expect(isRateLimitUpstreamError({ code: '429', type: 'rate_limit_error' })).toBe(true);
+    expect(classifyUpstreamErrorDetails({ code: '429', type: null }).rateLimited).toBe(true);
+    expect(classifyUpstreamErrorDetails({ code: '429', type: 'rate_limit_error' }).rateLimited).toBe(true);
     for (const status of ['503', '500', '408', '400']) {
-      expect(isRateLimitUpstreamError({ code: status, type: null }), status).toBe(false);
+      expect(classifyUpstreamErrorDetails({ code: status, type: null }).rateLimited, status).toBe(false);
     }
-    expect(isRateLimitUpstreamError({ code: '429', type: 'invalid_request_error' })).toBe(false);
+    expect(classifyUpstreamErrorDetails({ code: '429', type: 'invalid_request_error' }).rateLimited).toBe(false);
   });
 
   it('does not treat other seller errors, request errors, unknown or contradictory errors as rate limits', () => {
-    expect(isRateLimitUpstreamError({ code: 'server_is_overloaded', type: null })).toBe(false);
-    expect(isRateLimitUpstreamError({ code: 'insufficient_quota', type: null })).toBe(false);
-    expect(isRateLimitUpstreamError({ code: 'context_length_exceeded', type: null })).toBe(false);
-    expect(isRateLimitUpstreamError({ code: 'vendor_custom_rule', type: null })).toBe(false);
-    expect(isRateLimitUpstreamError({ code: 'rate_limit_exceeded', type: 'invalid_request_error' })).toBe(false);
+    expect(classifyUpstreamErrorDetails({ code: 'server_is_overloaded', type: null }).rateLimited).toBe(false);
+    expect(classifyUpstreamErrorDetails({ code: 'insufficient_quota', type: null }).rateLimited).toBe(false);
+    expect(classifyUpstreamErrorDetails({ code: 'context_length_exceeded', type: null }).rateLimited).toBe(false);
+    expect(classifyUpstreamErrorDetails({ code: 'vendor_custom_rule', type: null }).rateLimited).toBe(false);
+    expect(classifyUpstreamErrorDetails({ code: 'rate_limit_exceeded', type: 'invalid_request_error' }).rateLimited).toBe(false);
   });
-});
 
-describe('classifyUpstreamErrorDetails', () => {
-  it('returns the cause and the rate limit in one pass, agreeing with both single-answer helpers', () => {
+  it('returns the cause and the rate limit in one pass, agreeing with classifyUpstreamError', () => {
     const identities = [
       { code: 'rate_limit_exceeded', type: null },
       { code: null, type: 'rate_limit_error' },
@@ -174,10 +177,7 @@ describe('classifyUpstreamErrorDetails', () => {
       { code: null, type: null },
     ];
     for (const identity of identities) {
-      expect(classifyUpstreamErrorDetails(identity), JSON.stringify(identity)).toEqual({
-        cause: classifyUpstreamError(identity),
-        rateLimited: isRateLimitUpstreamError(identity),
-      });
+      expect(classifyUpstreamErrorDetails(identity).cause, JSON.stringify(identity)).toBe(classifyUpstreamError(identity));
     }
     expect(classifyUpstreamErrorDetails({ code: 'rate_limit_exceeded', type: null })).toEqual({ cause: 'seller', rateLimited: true });
     expect(classifyUpstreamErrorDetails({ code: '429', type: 'invalid_request_error' })).toEqual({ cause: 'unknown', rateLimited: false });

@@ -496,7 +496,7 @@ export class BuyerRequestHandler {
               const partial = { ...(streamStartResponse ?? { requestId: req.requestId, statusCode: 200, headers: {} }), body: concatChunks(streamChunks) };
               if (!isCoveredByFreeAllowance(partial)) negotiator.estimateCostFromPartialResponse(peer, req, partial, requestedService);
             } else if (preContentFailedAbort && streamStarted) {
-              const observedBody = lastStreamStartBody && lastStreamStartBody.length > 0
+              const observedBody = lastStreamStartBody
                 ? concatChunks([lastStreamStartBody, ...streamChunks])
                 : concatChunks(streamChunks);
               const observedResponse = {
@@ -856,7 +856,7 @@ export class BuyerRequestHandler {
           // for it is the next frame, travels on another mux, and is judged
           // against this. A 402 the buyer retries leaves nothing to charge.
           if (negotiator && !isFreeService && !startsPaymentNegotiation(answer)) {
-            const fullAnswerForCost = lastStreamStartBody && lastStreamStartBody.length > 0
+            const fullAnswerForCost = lastStreamStartBody
               ? { ...answer, body: concatChunks([lastStreamStartBody, answer.body]) }
               : answer;
             this._estimatePaidCost(negotiator, peer, plainReq, fullAnswerForCost, requestedService, lastResponseStreamed);

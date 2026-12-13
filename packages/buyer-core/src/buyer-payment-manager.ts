@@ -243,13 +243,16 @@ export interface BuyerRequestBillingEntry {
   estimatedCostUsdc?: bigint;
 }
 
-interface StoredBuyerRequestBillingEntry extends BuyerRequestBillingEntry {
-  requestId?: string;
+interface StoredBillingEntry extends BuyerRequestBillingEntry {
   createdAtMs: number;
   /** Video jobs only: the one-off channel that pays for the job. */
   oneOffChannelId?: string;
   /** A video retrieve the buyer did not take as the job's delivery: no NeedAuth for it waits for one. */
   notDelivered?: boolean;
+}
+
+interface StoredBuyerRequestBillingEntry extends StoredBillingEntry {
+  requestId: string;
 }
 
 function scopedRequestKey(sellerPeerId: string, requestId: string): string {
@@ -483,7 +486,7 @@ export class BuyerPaymentManager {
    * that has not been delivered yet. Its price is signed only after the buyer
    * receives the finished video.
    */
-  private readonly _videoJobs = new Map<string, StoredBuyerRequestBillingEntry>();
+  private readonly _videoJobs = new Map<string, StoredBillingEntry>();
   /** Delivered jobs whose stored copy could not be cleared yet, by job key: their one-off channel. */
   private readonly _unsavedVideoDeliveries = new Map<string, string>();
   /** One-off channels keyed by channelId. Never a seller's session channel. */
@@ -1409,7 +1412,8 @@ export class BuyerPaymentManager {
     // received and priced and has not paid for yet: its open ledger records,
     // oldest first, each counted whole at the buyer's own price, until verified
     // cost reaches the seller's target or, if higher, what is already signed.
-    // An attempt cut off is paid only through its NeedAuth. No tolerance applies
+    // An attempt cut off is paid only through its NeedAuth, except a legacy
+    // pre-content cap recovered below after ordinary deliveries. No tolerance applies
     // here, since the 402 names a total, not a response. Records not reached
     // stay owed. With nothing counted the window stays used up and nothing
     // more is signed. The records counted are returned for the caller to
@@ -1432,6 +1436,16 @@ export class BuyerPaymentManager {
       if (record.costUsdc <= 0n || !this._ledgerRecordPayable(sellerPeerId, requestId, record)) continue;
       nextVerifiedCost += record.costUsdc;
       counted.push([requestId, record]);
+    }
+    // Only after ordinary deliveries: allow an explicit 402 catch-up to recover
+    // a legacy pre-content charge whose individual NeedAuth was lost.
+    if (nextVerifiedCost < cap && !this.isWorkerSeller(sellerPeerId)) {
+      for (const [requestId, record] of this._requestLedgers.get(sellerPeerId) ?? []) {
+        if (nextVerifiedCost >= cap) break;
+        if (!record.cutOff || !record.preContent || record.costUsdc <= 0n) continue;
+        nextVerifiedCost += record.costUsdc;
+        counted.push([requestId, record]);
+      }
     }
     if (counted.length === 0) return { maxSignable, verifiedCost, counted };
     const reopened = this._maxSignableForVerified(sellerPeerId, nextVerifiedCost);
@@ -1469,7 +1483,7 @@ export class BuyerPaymentManager {
 
   private _cleanupRequestBillingCache(now = Date.now()): void {
     for (const entry of this._requestBillingEntries.values()) {
-      if (now - entry.createdAtMs > REQUEST_BILLING_TTL_MS && entry.requestId !== undefined) {
+      if (now - entry.createdAtMs > REQUEST_BILLING_TTL_MS) {
         this.clearRequestBilling(entry.requestId, entry.context.sellerPeerId);
       }
     }
@@ -1478,7 +1492,7 @@ export class BuyerPaymentManager {
   private _trimRequestBillingCache(): void {
     while (this._requestBillingEntries.size > MAX_REQUEST_BILLING_ENTRIES) {
       const oldest = this._requestBillingEntries.values().next().value;
-      if (oldest === undefined || oldest.requestId === undefined) break;
+      if (oldest === undefined) break;
       this.clearRequestBilling(oldest.requestId, oldest.context.sellerPeerId);
     }
   }
@@ -1490,7 +1504,7 @@ export class BuyerPaymentManager {
       if (job.context.sellerPeerId === sellerPeerId && !job.oneOffChannelId) this._videoJobs.delete(key);
     }
     for (const entry of this._requestBillingEntries.values()) {
-      if (entry.context.sellerPeerId === sellerPeerId && !entry.oneOffChannelId && entry.requestId !== undefined) {
+      if (entry.context.sellerPeerId === sellerPeerId && !entry.oneOffChannelId) {
         this.clearRequestBilling(entry.requestId, sellerPeerId);
       }
     }
@@ -2023,6 +2037,15 @@ export class BuyerPaymentManager {
    * is dropped when a channel starts or ends).
    */
   recordDeliveredResponse(sellerPeerId: string, requestId: string, delivered: DeliveredResponse): void {
+    this._recordRequestCost(sellerPeerId, requestId, delivered);
+  }
+
+  /** Even a zero cap identifies the seller's waiver as a channel prompt, not a delivery. */
+  recordPreContentFailure(sellerPeerId: string, requestId: string, cap: DeliveredResponse): void {
+    this._recordRequestCost(sellerPeerId, requestId, { ...cap, cutOff: true, preContent: true });
+  }
+
+  private _recordRequestCost(sellerPeerId: string, requestId: string, delivered: DeliveredResponse): void {
     let ledger = this._requestLedgers.get(sellerPeerId);
     if (!ledger) this._requestLedgers.set(sellerPeerId, ledger = new Map());
     // Bounded like request billing: forgetting a request only ever pays the seller less.
@@ -2516,24 +2539,24 @@ export class BuyerPaymentManager {
       );
       return false;
     }
-    if (record && hasPositiveCost(payload.lastRequestCost) !== record.costUsdc > 0n) {
-      if (record.cutOff && record.preContent && payload.lastRequestCost != null && !hasPositiveCost(payload.lastRequestCost)) {
-        // Explicit zero-cost delivery report from an updated seller for a pre-content
-        // compatibility cap: the seller waived the attempt, so retire the cap and
-        // clear peer-scoped billing context so a late positive claim is refused.
+    if (record?.preContent && record.cutOff) {
+      if (payload.lastRequestCost === '0') {
+        // A waiver may still ask for earlier channel spend. Never attribute that
+        // advance to this attempt, even when its compatibility cap was zero.
         ledger!.delete(payload.requestId!);
         this._retireWorkerDeliveryIfPaid(sellerPeerId, payload.requestId);
         this.clearRequestBilling(payload.requestId!, sellerPeerId);
+        payload = { ...payload, requestId: undefined, lastRequestCost: undefined, billingUsage: undefined };
         record = undefined;
-      } else {
-        // One side puts a cost on the request and the other none: the buyer cut
-        // the attempt off with nothing it can price, or the frame is for an
-        // earlier attempt (a retry keeps the request ID). Nothing counts as
-        // verified and the record stays: the frame is answered as a prompt,
-        // signed only while it fits the overdraft window.
-        payload = { ...payload, lastRequestCost: undefined, billingUsage: undefined };
-        record = undefined;
+      } else if (record.costUsdc === 0n) {
+        return false;
       }
+    }
+    if (record && hasPositiveCost(payload.lastRequestCost) !== record.costUsdc > 0n) {
+      // One side puts a cost on the request and the other none. Keep the
+      // record and answer only as a prompt inside the overdraft window.
+      payload = { ...payload, lastRequestCost: undefined, billingUsage: undefined };
+      record = undefined;
     } else if (record?.costUsdc === 0n) {
       // Both sides put no cost on it: nothing is owed for it, and a worker
       // answer priced at zero is done (it holds no worker slot).
@@ -2787,10 +2810,7 @@ export class BuyerPaymentManager {
       debugLog(`[BuyerPayment] NeedAuth: request ${payload.requestId} is covered by signed headroom (required=${requiredCumulativeAmount} <= current=${currentCumulative})`);
       return false;
     }
-    // A NeedAuth never reopens a used-up overdraft window: the seller could
-    // repeat the frame and have the buyer sign one more window each time,
-    // with no work to show for it. Only the buyer's own 402 retry reopens it
-    // (extendCurrentSpendingAuth), and only for responses the buyer received.
+    // Repeating a prompt without new ledger evidence cannot reopen the window.
     if (maxSignable <= currentCumulative && !needsTopUp) {
       await accountForResponseWithoutFullAdvance();
       debugWarn(
@@ -3512,11 +3532,7 @@ export class BuyerPaymentManager {
     const resolvedSeller = sellerPeerId ?? entry?.context.sellerPeerId;
     if (resolvedSeller !== undefined) {
       const key = scopedRequestKey(resolvedSeller, requestId);
-      const waiters = this._observedUsageWaiters.get(key);
-      if (waiters) {
-        this._observedUsageWaiters.delete(key);
-        for (const waiter of waiters) waiter(usage);
-      }
+      this._resolveObservedUsageWaiters(key, usage);
       return;
     }
     const suffix = `\0${requestId}`;
@@ -3527,13 +3543,7 @@ export class BuyerPaymentManager {
         matchedKey = key;
       }
     }
-    if (matchedKey !== null) {
-      const waiters = this._observedUsageWaiters.get(matchedKey);
-      if (waiters) {
-        this._observedUsageWaiters.delete(matchedKey);
-        for (const waiter of waiters) waiter(usage);
-      }
-    }
+    if (matchedKey !== null) this._resolveObservedUsageWaiters(matchedKey, usage);
   }
 
   /** Nothing was delivered for the request: a NeedAuth waiting for it is judged now, as after the wait. */
@@ -3541,10 +3551,14 @@ export class BuyerPaymentManager {
     const key = scopedRequestKey(sellerPeerId, requestId);
     const entry = this._requestBillingEntries.get(key);
     if (entry) entry.notDelivered = true;
+    this._resolveObservedUsageWaiters(key, undefined);
+  }
+
+  private _resolveObservedUsageWaiters(key: string, usage: UnitBillingUsage | undefined): void {
     const waiters = this._observedUsageWaiters.get(key);
     if (!waiters) return;
     this._observedUsageWaiters.delete(key);
-    for (const waiter of waiters) waiter(undefined);
+    for (const waiter of waiters) waiter(usage);
   }
 
   /** Wait for observed unit usage while the buyer's response path catches up. */

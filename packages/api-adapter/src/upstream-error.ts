@@ -135,7 +135,8 @@ export function classifyUpstreamErrorDetails(error: UpstreamErrorIdentity): Upst
   const code = normalizeId(error.code);
   const type = normalizeId(error.type);
   const byCode = causeOfId(code);
-  const byType = causeOfId(type);
+  // A missing model is a seller availability issue wrapped as a generic bad request.
+  const byType = code === 'model_not_found' && type === 'invalid_request_error' ? 'unknown' : causeOfId(type);
   const cause = byCode === 'unknown' ? byType : byType === 'unknown' || byType === byCode ? byCode : 'unknown';
   return { cause, rateLimited: cause === 'seller' && (isRateLimitId(code) || isRateLimitId(type)) };
 }
@@ -145,10 +146,12 @@ export function classifyUpstreamError(error: UpstreamErrorIdentity): UpstreamErr
   return classifyUpstreamErrorDetails(error).cause;
 }
 
-/**
- * Whether a seller-caused upstream error is a rate or request limit (capacity
- * pressure that lifts by itself, like an HTTP 429) rather than a broken seller.
- */
-export function isRateLimitUpstreamError(error: UpstreamErrorIdentity): boolean {
-  return classifyUpstreamErrorDetails(error).rateLimited;
+/** An error `code`: a non-empty string, or an integer (an HTTP status some upstreams use) as its decimal string. */
+export function errorCodeOf(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (typeof value === 'number' && Number.isInteger(value)) return String(value);
+  return null;
 }

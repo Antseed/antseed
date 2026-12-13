@@ -13,6 +13,9 @@ import { bytesToHex } from '../src/utils/hex.js';
 import { toPeerId } from '../src/types/peer.js';
 import { ANTSEED_STREAMING_RESPONSE_HEADER } from '../src/types/http.js';
 import type { NeedAuthPayload, SpendingAuthPayload } from '@antseed/protocol/messages';
+import { SellerSessionTracker } from '../src/metering/seller-session-tracker.js';
+import { ReceiptGenerator } from '../src/metering/receipt-generator.js';
+import type { MeteringStorage } from '../src/metering/storage.js';
 import { setupBuyerSellerStack } from './helpers/buyer-seller-stack.js';
 
 /** maxPerRequestUsdc: the most the buyer signs beyond cost it has verified ($0.50). */
@@ -486,7 +489,92 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
       return new BuyerPaymentNegotiator(buyerIdentity, manager, null, null, store, {}, { emit: () => true });
     }
 
-    it('0-usage early-failed 200 Responses stream (including omitted content-type) records no ledger entry, does not bump requestCount, and refuses NeedAuth overdraft', async () => {
+    function failedStream(inputTokens: number): void {
+      send('failed');
+      const body = encoder.encode(`data: {"type":"message_start","message":{"content":[],"usage":{"input_tokens":${inputTokens}}}}\n\n`);
+      makeNegotiator().estimateCostFromResponse(
+        { peerId: toPeerId(sellerPeerId) },
+        { requestId: 'failed', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body },
+        'example', 'failed', encoder.encode('{"stream":true}'), true,
+      );
+      manager.endPaidRequest(sellerPeerId, 'failed', true, true);
+    }
+
+    it.each([0, 50_000])('a waiver with %i input tokens signs earlier spend without attributing a delivery', async (tokens) => {
+      const spend = vi.fn();
+      manager.setSpendListener(spend);
+      send('earlier');
+      deliver('earlier', 10_000n);
+      failedStream(tokens);
+      await sellerSends(claim('failed', 0n, 10_000n));
+      expect(signed()).toBe(10_000n);
+      expect(store.getChannelMetadata(store.getChannel(channelId)!).cumulativeRequestCount).toBe(0n);
+      expect(spend).toHaveBeenCalledWith(expect.objectContaining({ requestId: null, amountUsdc: '10000' }));
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+      // A bare prompt never reopens the overdraft window.
+      await sellerSends(prompt(WINDOW + 50_000n));
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+      expect(signed()).toBe(WINDOW);
+      // A 402 catch-up verifies only the earlier ordinary delivery, never the waived cap.
+      await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, WINDOW + 50_000n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(10_000n);
+      expect(signed()).toBe(WINDOW + 10_000n);
+    });
+
+    it('does not sign for a pre-content cap at an unprompted close', async () => {
+      failedStream(600_000);
+      await signAtClose('failed', 600_000n);
+      expect(signed()).toBe(0n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+    });
+
+    it('counts an ordinary delivery before a legacy cap on 402 catch-up and never again at close', async () => {
+      send('ordinary');
+      deliver('ordinary', 600_000n);
+      failedStream(600_000);
+
+      // Both the ordinary NeedAuth and the failed stream's waiver were lost.
+      // A bare prompt fills only the overdraft window; the 402 catch-up reconciles
+      // the ordinary delivery first without touching the failed-stream cap.
+      await sellerSends(prompt(600_000n));
+      expect(signed()).toBe(WINDOW);
+      await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 600_000n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(600_000n);
+      expect(signed()).toBe(600_000n);
+      await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 600_000n);
+      expect(signed()).toBe(600_000n);
+      await signAtClose('ordinary', 600_000n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(600_000n);
+      expect(signed()).toBe(600_000n);
+    });
+
+    it('recovers a lost legacy claim above the window only on explicit 402 catch-up and only once', async () => {
+      failedStream(600_000);
+      await sellerSends(prompt(600_000n));
+      expect(signed()).toBe(WINDOW);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+      await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 600_000n);
+      expect(signed()).toBe(600_000n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(600_000n);
+      await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 600_000n);
+      await signAtClose('failed', 600_000n);
+      expect(signed()).toBe(600_000n);
+      await sellerSends(claim('failed', 600_000n, 1_200_000n));
+      expect(signed()).toBe(600_000n);
+    });
+
+    it('does not recover a legacy pre-content cap on 402 catch-up for a worker seller', async () => {
+      manager.markWorkerSeller(sellerPeerId);
+      failedStream(600_000);
+      await sellerSends(prompt(600_000n));
+      expect(signed()).toBe(WINDOW);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+      await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 600_000n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+      expect(signed()).toBe(WINDOW);
+    });
+
+    it('0-usage early-failed 200 Responses stream (including omitted content-type) records no payable cost, does not bump requestCount, and refuses NeedAuth overdraft', async () => {
       const negotiator = makeNegotiator();
       const spendEvents: unknown[] = [];
       manager.setSpendListener((event) => { spendEvents.push(event); });
@@ -512,7 +600,7 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
       expect(store.getChannel(channelId)?.requestCount).toBe(0);
 
       // Even if a misbehaving seller claims a positive cost for that failed request,
-      // no ledger entry exists so NeedAuth is refused outright (not signed out of the overdraft window).
+      // the zero cap means NeedAuth is refused outright (not signed out of the overdraft window).
       await sellerSends(claim('req-early-fail-zero', 50_000n, 50_000n));
       expect(signed()).toBe(0n);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
@@ -741,7 +829,7 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
       expect(spendEvents[0]).toMatchObject({ sellerPeerId, requestId: 'req-after-waive', amountUsdc: '1250' });
     });
 
-    it('empty 2xx streaming response with omitted content-type is treated as early-failed on the buyer (no ledger entry, positive NeedAuth refused)', async () => {
+    it('empty 2xx streaming response with omitted content-type is treated as early-failed on the buyer (zero cap, positive NeedAuth refused)', async () => {
       const negotiator = makeNegotiator();
       send('req-empty-stream', sellerPeerId);
       negotiator.estimateCostFromResponse(
@@ -1342,18 +1430,26 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
       const responsesFailed = 'event: response.failed\ndata: {"type":"response.failed","response":{"id":"resp_m","status":"failed","output":[],"error":{"code":"server_is_overloaded","message":"At capacity"},"usage":{"input_tokens":50000,"output_tokens":0}}}\n\n';
       const messageStart = 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_c","type":"message","role":"assistant","content":[],"usage":{"input_tokens":50000,"output_tokens":0}}}\n\n';
       const anthropicError = 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n';
-      const cases: Array<{ name: string; protocol: 'openai-responses' | 'anthropic-messages'; body: string; earlyFailed: boolean }> = [
+      const cases: Array<{ name: string; protocol: 'openai-responses' | 'anthropic-messages'; body: string } & (
+        { earlyFailed: true; expectedCap: bigint } | { earlyFailed: false }
+      )> = [
+        {
+          name: 'error without reported usage',
+          protocol: 'anthropic-messages',
+          body: anthropicError,
+          earlyFailed: true, expectedCap: 0n,
+        },
         {
           name: 'verified response.metadata envelope before response.failed',
           protocol: 'openai-responses',
           body: responsesCreated + 'event: response.metadata\ndata: {"type":"response.metadata","sequence_number":1,"metadata":{"type":"example_buffering"}}\n\n' + responsesFailed,
-          earlyFailed: true,
+          earlyFailed: true, expectedCap: 250_000n,
         },
         {
           name: 'response.metadata with a bounded scalar headers map before response.failed',
           protocol: 'openai-responses',
           body: responsesCreated + 'event: response.metadata\ndata: {"type":"response.metadata","sequence_number":1,"headers":{"x-request-id":"req_1","x-example-model":"example-model"}}\n\n' + responsesFailed,
-          earlyFailed: true,
+          earlyFailed: true, expectedCap: 250_000n,
         },
         {
           name: 'response.metadata carrying an unknown field before response.failed',
@@ -1396,7 +1492,7 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
           protocol: 'anthropic-messages',
           body: messageStart + 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"compaction","content":null}}\n\n'
             + 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","content":""}}\n\n' + anthropicError,
-          earlyFailed: true,
+          earlyFailed: true, expectedCap: 250_000n,
         },
         {
           name: 'encrypted compaction content before event: error',
@@ -1409,7 +1505,17 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
 
       for (const tc of cases) {
         it(`${tc.name}: ${tc.earlyFailed ? 'charges nothing on either side' : 'takes the ordinary delivered-response path on both sides'}`, async () => {
+          const delivered = vi.spyOn(BuyerPaymentManager.prototype, 'recordDeliveredResponse');
+          const preContent = vi.spyOn(BuyerPaymentManager.prototype, 'recordPreContentFailure');
+          const insertReceipt = vi.fn();
+          const insertEvent = vi.fn();
+          const sessionTracker = new SellerSessionTracker(
+            buyerIdentity, { insertEvent, insertReceipt, upsertSession() {} } as unknown as MeteringStorage,
+            new ReceiptGenerator({ peerId: 'seller', sign: () => 'f'.repeat(128) }), {},
+            { onSessionUpdated() {}, onSessionFinalized() {} },
+          );
           const stack = setupBuyerSellerStack({
+            sessionTracker,
             sellerPricing: { defaults: pricing },
             providerName: 'example-provider',
             announced: { providerPricing: { 'example-provider': { defaults: pricing } } },
@@ -1442,12 +1548,22 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
             expect(res.statusCode).toBe(200);
             await stack.settle();
             if (tc.earlyFailed) {
+              expect(insertEvent).toHaveBeenCalledWith(expect.objectContaining({
+                statusCode: 200, tokens: expect.objectContaining({ totalTokens: 0, inputTokens: 0, outputTokens: 0 }),
+              }));
+              expect(insertReceipt).toHaveBeenCalledWith(expect.objectContaining({ costCents: 0 }));
+              expect(delivered).not.toHaveBeenCalled();
+              expect(preContent).toHaveBeenCalledTimes(1);
+              expect(preContent).toHaveBeenCalledWith(expect.any(String), req.requestId, expect.objectContaining({ costUsdc: tc.expectedCap }));
               expect(stack.totalSigned(), `${tc.name}: an early-failed stream is charged 0n`).toBe(0n);
             } else {
+              expect(preContent).not.toHaveBeenCalled();
+              expect(delivered).toHaveBeenCalledWith(expect.any(String), req.requestId, expect.objectContaining({ costUsdc: 250_000n }));
               // Committed on both sides: the 50,000 reported input tokens are billed (50,000 * $5/M).
               expect(stack.totalSigned(), `${tc.name}: a committed stream is billed its reported usage`).toBe(250_000n);
             }
           } finally {
+            sessionTracker.clearTimers();
             stack.cleanup();
           }
         });

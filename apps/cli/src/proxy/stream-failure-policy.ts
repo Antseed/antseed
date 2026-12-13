@@ -42,23 +42,9 @@ export interface StreamFailureEvidence {
  */
 export function streamFailurePolicy(evidence: StreamFailureEvidence): StreamFailurePolicy {
   const { error, contentDelivered } = evidence
-  if (contentDelivered) {
-    // The seller accepted the request and started answering, so nothing is
-    // retried. A request-caused error after that is no one's fault; a rate
-    // limit is busy; a structured error of unknown cause counts only if a
-    // later seller serves the request, as before content. A mid-stream drop
-    // or a known seller error is the seller's.
-    if (error?.cause === 'request') return { retry: 'forward', attribution: 'neutral', rateLimited: false }
-    if (error?.cause === 'unknown') return { retry: 'forward', attribution: 'compare', rateLimited: false }
-    return { retry: 'forward', attribution: 'seller', rateLimited: error?.cause === 'seller' && error.rateLimited }
+  switch (error?.cause) {
+    case 'request': return { retry: contentDelivered ? 'forward' : 'compare', attribution: 'neutral', rateLimited: false }
+    case 'unknown': return { retry: contentDelivered ? 'forward' : 'compare', attribution: 'compare', rateLimited: false }
+    default: return { retry: contentDelivered ? 'forward' : 'pool', attribution: 'seller', rateLimited: error?.rateLimited === true }
   }
-  // No structured error: the seller broke the stream.
-  if (error === null || error.cause === 'seller') {
-    return { retry: 'pool', attribution: 'seller', rateLimited: error?.rateLimited === true }
-  }
-  // A request-caused error: one comparison seller, counted for no one.
-  if (error.cause === 'request') return { retry: 'compare', attribution: 'neutral', rateLimited: false }
-  // An error of unknown cause: one comparison seller, counted against this one
-  // only if a later seller serves the request.
-  return { retry: 'compare', attribution: 'compare', rateLimited: false }
 }

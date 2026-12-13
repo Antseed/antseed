@@ -7,6 +7,7 @@ test('a stream dispatch is judged on the seller first, then on what the client g
   assert.deepEqual(completedStreamDispatch('error', { seller: 'answered', client: 'answered' }), { done: true, outcome: 'seller-interrupted', reason: 'stream-error' })
   assert.deepEqual(completedStreamDispatch('unfinished', { seller: 'unfinished', client: 'answered' }), { done: true, outcome: 'seller-interrupted', reason: 'missing-end-signal' })
   assert.deepEqual(completedStreamDispatch('empty', { seller: 'empty', client: 'empty' }), { done: true, outcome: 'empty' })
+  assert.deepEqual(completedStreamDispatch('other', { seller: 'no_events', client: 'no_events', openingOnly: true }), { done: true, outcome: 'seller-interrupted', reason: 'missing-end-signal' })
   // Not checked further: not a completion, or not a stream that started well.
   assert.deepEqual(completedStreamDispatch('other', null), { done: true, outcome: 'completed' })
   // What the client got: nothing, or no end signal.

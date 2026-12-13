@@ -1427,7 +1427,7 @@ export class SellerRequestHandler {
             responseBody,
             providerUsage: responseUsage,
             ...(requestedModel !== 'unknown' ? { service: requestedModel } : {}),
-            ...(failureMessage ? { error: failureMessage } : {}),
+            ...(failureMessage || earlyFailedStream ? { error: failureMessage ?? 'Stream ended before content' } : {}),
           });
         }
 

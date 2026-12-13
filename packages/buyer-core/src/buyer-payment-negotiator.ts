@@ -1242,51 +1242,28 @@ export class BuyerPaymentNegotiator {
     if (unitBilling && requestId) {
       this._bpm.recordObservedUnitUsage(requestId, unitBilling.usage, peer.peerId);
     }
-    // A 2xx SSE stream that errored or hit EOF before delivering any content
-    // is not a delivered answer: never set _lastResponseCost or bump persisted
-    // token/request counts. If it reported zero billable usage, record no
-    // ledger entry so any positive NeedAuth is refused outright. If it reported
-    // input usage (e.g. Anthropic message_start -> error), record a `cutOff`
-    // cap so updated sellers billing 0 charge nothing (and catch-up/close never
-    // collects it), while older sellers still billing input tokens settle once
-    // under this attempt's own requestId instead of ghost-retiring the channel.
-    if (!unitBilling && isEarlyFailedSseResponse(response, { isStreaming })) {
-      const reportedUsage = requestBody
-        ? usageForBilling(requestBody, response).usage
-        : parseResponseUsage(response.body);
-      const pricing = billingEntry?.tokenPricing
-        ?? this._bpm.getSessionPricing(peer.peerId, service)
-        ?? this._peerDefaultPricing(peer);
-      const costUsdc = pricing
-        ? computeCostUsdc(reportedUsage.freshInputTokens, reportedUsage.outputTokens, pricing, reportedUsage.cachedInputTokens)
-        : 0n;
-      if (costUsdc > 0n && requestId && response.statusCode < 400) {
-        this._bpm.recordDeliveredResponse(peer.peerId, requestId, {
-          costUsdc,
-          service,
-          cutOff: true,
-          preContent: true,
-          usage: {
-            inputTokens: BigInt(reportedUsage.inputTokens),
-            cachedInputTokens: BigInt(reportedUsage.cachedInputTokens),
-            outputTokens: BigInt(reportedUsage.outputTokens),
-          },
-        });
-      }
-      debugLog(
-        `[BuyerNegotiator] Pre-content failed 2xx stream from ${peer.peerId.slice(0, 12)}... ` +
-        `(request=${requestId?.slice(0, 8) ?? 'none'}, cutOffCap=${costUsdc})`,
-      );
-      return;
-    }
+    const earlyFailure = !unitBilling && isEarlyFailedSseResponse(response, { isStreaming });
     const usage = unitBilling?.tokenUsage
       ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
     const pricing = billingEntry?.tokenPricing
       ?? this._bpm.getSessionPricing(peer.peerId, service)
-        ?? this._peerDefaultPricing(peer);
+      ?? this._peerDefaultPricing(peer);
     const tokenCostUsdc = pricing
       ? computeCostUsdc(usage.freshInputTokens, usage.outputTokens, pricing, usage.cachedInputTokens)
       : 0n;
+    if (earlyFailure) {
+      // Keep the legacy cap (including zero) without counting a delivery.
+      if (requestId) this._bpm.recordPreContentFailure(peer.peerId, requestId, {
+        costUsdc: tokenCostUsdc,
+        service,
+        usage: {
+          inputTokens: BigInt(usage.inputTokens),
+          cachedInputTokens: BigInt(usage.cachedInputTokens),
+          outputTokens: BigInt(usage.outputTokens),
+        },
+      });
+      return;
+    }
     const unitCostUsdc = unitBilling?.costUsdc ?? 0n;
     const costUsdc = tokenCostUsdc + unitCostUsdc;
     if (costUsdc <= 0n && !pricing && !unitBilling) return;

@@ -743,7 +743,7 @@ test('SseStreamTracker preContentState: byte-by-byte chunking, CRLF/CR/LF, multi
     ['no-colon plain line', 'plain text without colon\n'],
     ['unknown JSON protocol', 'data: {"custom_protocol":true}\n\n'],
   ] as const) {
-    const tracker = new SseStreamTracker(SSE_TYPE)
+    const tracker = new SseStreamTracker(raw.startsWith('data:') ? SSE_TYPE : undefined)
     tracker.feed(Buffer.from(raw))
     assert.equal(tracker.preContentState, 'commit', `${label} must fail open`)
   }
@@ -847,6 +847,23 @@ test('SseStreamTracker explicitError: an error event name waits for its payload;
 
 test('classifier parity: SseStreamTracker and isEarlyFailedSseResponse agree across edge-case framing fixtures', () => {
   const fixtures: Array<{ name: string; contentType: string | undefined; body: string; expectedEarlyFail: boolean }> = [
+    { name: 'ping only', contentType: SSE_TYPE, body: 'data: {"type":"ping"}\n\n', expectedEarlyFail: true },
+    {
+      name: 'two empty data fields before error', contentType: SSE_TYPE,
+      body: 'data:\ndata:\n\nevent: error\ndata: {"error":{"code":"server_is_overloaded"}}\n\n', expectedEarlyFail: true,
+    },
+    { name: 'metadata only', contentType: SSE_TYPE, body: 'data: {"type":"response.metadata"}\n\n', expectedEarlyFail: true },
+    { name: 'SSE extensions before error', contentType: SSE_TYPE, body: 'foo: bar\nunknown_long_extension: x\nignored\n\nevent: error\n\n', expectedEarlyFail: true },
+    { name: 'extension after framing', contentType: undefined, body: ': ping\nfoo: bar\n\nevent: error\n\n', expectedEarlyFail: true },
+    { name: 'unframed text', contentType: undefined, body: 'foo: bar\n\nevent: error\n\n', expectedEarlyFail: false },
+    {
+      name: 'closed mixed JSON, non-JSON and error lines commit in order', contentType: SSE_TYPE,
+      body: 'data: {"type":"ping"}\ndata: partial\ndata: {"error":{"code":"overloaded_error"}}\n\n', expectedEarlyFail: false,
+    },
+    {
+      name: 'second choice still open after first finishes', contentType: SSE_TYPE,
+      body: 'data: {"choices":[{"index":0},{"index":1}]}\n\ndata: {"choices":[{"index":0,"finish_reason":"stop"}]}\n\nevent: error\n\n', expectedEarlyFail: true,
+    },
     {
       name: 'Responses response.created -> response.failed',
       contentType: SSE_TYPE,
@@ -1091,7 +1108,7 @@ test('classifier parity: SseStreamTracker and isEarlyFailedSseResponse agree acr
 
     // Mirror BuyerProxy's exact tracker-based pre-content decision:
     const rawCt = fx.contentType
-    const tracker = new SseStreamTracker(rawCt ?? SSE_TYPE)
+    const tracker = new SseStreamTracker(rawCt)
     tracker.feed(bytes)
     const committedDuringStream = tracker.preContentState === 'commit'
     const tracked = tracker.finish()

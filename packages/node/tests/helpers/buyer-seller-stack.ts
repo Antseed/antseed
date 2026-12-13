@@ -30,6 +30,7 @@ import type { Provider } from '../../src/interfaces/seller-provider.js';
 import type { ServiceApiProtocol } from '../../src/types/service-api.js';
 import type { SerializedHttpRequest } from '../../src/types/http.js';
 import type { SpendingAuthPayload } from '../../src/types/protocol.js';
+import type { SellerSessionTracker } from '../../src/metering/seller-session-tracker.js';
 import { fakeChannelChain, type ChainChannel } from './fake-channel-chain.js';
 
 export type { ChainChannel };
@@ -43,6 +44,7 @@ function identity(): Identity {
 export interface Usage { promptTokens: number; cachedTokens: number; completionTokens: number }
 
 export interface BuyerSellerStackOptions {
+  sessionTracker?: SellerSessionTracker;
   /** What the seller bills by (its provider's pricing). */
   sellerPricing: Provider['pricing'];
   /** What the buyer's peer view announces (fields merged into the PeerInfo). */
@@ -147,7 +149,7 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
     void seller.handleCloseChannelRequest(buyerIdentity.peerId, payload, sellerPayment).then((result) => sellerPayment.sendCloseChannelResult(result));
   });
   const sellerHandler = new SellerRequestHandler({
-    identity: sellerIdentity, providers: [provider], sellerPaymentManager: seller, sessionTracker: null,
+    identity: sellerIdentity, providers: [provider], sellerPaymentManager: seller, sessionTracker: options.sessionTracker ?? null,
     channelsClient: seller.channelsClient, announcer: null, emit: () => false, resourceOwnershipStore: ownership,
   });
   const { mux: sellerProxy } = sellerHandler.handleConnection(sellerSide, buyerIdentity.peerId, sellerPayment, sellerVerification);

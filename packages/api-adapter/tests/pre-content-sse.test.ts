@@ -122,6 +122,11 @@ describe('pre-content SSE classifier (shared across proxy, buyer-core, and selle
   it('isEarlyFailedSseResponse detects early-failed / pre-content-EOF streams and never falsely flags delivered or fail-open streams', () => {
     // True cases (early failed / premature EOF / keepalive-only / mid-frame truncation)
     const earlyFailed: Array<[string, Record<string, string>, string]> = [
+      ['Two empty data fields before error', { 'content-type': 'text/event-stream' }, 'data:\ndata:\n\nevent: error\ndata: {"error":{"code":"server_is_overloaded"}}\n\n'],
+      ['Partial finish in one chunk', {}, 'data: {"choices":[{"index":0,"finish_reason":"stop"},{"index":1,"finish_reason":null}]}\n\n'],
+      ['Partial finish across chunks', {}, 'data: {"choices":[{"index":0},{"index":1}]}\n\ndata: {"choices":[{"index":1,"finish_reason":"stop"}]}\n\ndata: {"error":{"code":"overloaded_error"}}\n\n'],
+      ['Extension before first event', { 'content-type': 'text/event-stream' }, 'foo: bar\n\nevent: error\n\n'],
+      ['Extension after framing', {}, ': comment\nfoo: bar\n\nevent: error\n\n'],
       ['Responses response.failed with omitted content-type', {}, 'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\nevent: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n'],
       ['Responses bare-CR response.failed', {}, 'event: response.created\rdata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\r\revent: response.failed\rdata: {"type":"response.failed","response":{"status":"failed"}}\r\r'],
       ['Anthropic message_start -> event: error', { 'content-type': 'text/event-stream' }, 'event: message_start\ndata: {"type":"message_start","message":{"content":[],"usage":{"input_tokens":50000,"output_tokens":0}}}\n\nevent: error\ndata: {"type":"error","error":{"type":"overloaded_error"}}\n\n'],
@@ -146,6 +151,8 @@ describe('pre-content SSE classifier (shared across proxy, buyer-core, and selle
 
     // False cases (must remain payable / committed)
     const payable: Array<[string, Record<string, string>, string]> = [
+      ['All choices finished', {}, 'data: {"choices":[{"index":0},{"index":1,"finish_reason":"stop"}]}\n\ndata: {"choices":[{"index":0,"finish_reason":"stop"}]}\n\n'],
+      ['No framing or content type', {}, 'foo: bar\n\nevent: error\n\n'],
       ['Standalone closed data: [DONE]\\n\\n', { 'content-type': 'text/event-stream' }, 'data: [DONE]\n\n'],
       ['Role opening followed by closed data: [DONE]\\n\\n', { 'content-type': 'text/event-stream' }, 'data: {"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\ndata: [DONE]\n\n'],
       ['Explicit text/plain containing event: error text', { 'content-type': 'text/plain' }, 'event: error\ndata: just plain text\n\n'],
