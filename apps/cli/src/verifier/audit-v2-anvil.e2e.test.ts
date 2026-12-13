@@ -9,7 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import test, { type TestContext } from 'node:test'
 import {
-  Contract, Interface, JsonRpcProvider, Wallet, getAddress, getCreateAddress, hexlify, randomBytes,
+  Contract, Interface, JsonRpcProvider, Wallet, getAddress, getCreateAddress, keccak256, toUtf8Bytes,
   type Log, type TransactionResponse,
 } from 'ethers'
 import {
@@ -22,7 +22,10 @@ import {
 } from './model-audit-fixtures.test-support.js'
 import type { MockSellerBehaviour } from './methods/billing/billing.test-support.js'
 import { capturedOffersPath, type CapturedOffersFileV1 } from './methods/excessive-price/excessive-price.js'
+import { signedOfferFixture } from './methods/excessive-price/signed-offer.test-support.js'
 import { dutyOrder } from './publish/duty.js'
+import { loadConfig } from '../config/loader.js'
+import { loadRunConfirmations } from '../cli/commands/verifier/run.js'
 
 /**
  * The V2 verification contracts (M005) end to end on a local Anvil: the full local stack (`e2e/testbench`'s deploy,
@@ -49,7 +52,20 @@ const MODEL_SAME = 1
 const MODEL_DIFF = 2
 const HONEST: MockSellerBehaviour = { protocols: ['anthropic-messages'], cache: 'exact' }
 
-const randomWallet = (): Wallet => new Wallet(Wallet.createRandom().privateKey)
+/** How long one CLI or forge call may take before the test fails instead of hanging. */
+const CLI_TIMEOUT_MS = 300_000
+const FORGE_TIMEOUT_MS = 600_000
+
+let keySeed = 0
+/** Deterministic test keys and salts: every run makes the same actors in the same order. */
+const testWallet = (): Wallet => new Wallet(keccak256(toUtf8Bytes(`antseed-verifier-v2-e2e:key:${++keySeed}`)))
+const testSalt = (): string => keccak256(toUtf8Bytes(`antseed-verifier-v2-e2e:salt:${++keySeed}`))
+const SERVICE_BILLING_AUDITED = 'event ServiceBillingAudited(uint256 indexed agentId, bytes32 indexed serviceHash, address indexed auditor, bytes32 modelHash, uint8 verdict, uint16 faultFlags, uint256 round, uint256 reports, uint256 required)'
+const MODEL_AUDITED = 'event ModelAudited(bytes32 indexed modelHash, address indexed auditor, uint256 indexed epoch, bytes32 evidenceHash, string evidenceUri, uint256 resultCount)'
+const BILLING_MODEL_AUDITED = 'event BillingModelAudited(bytes32 indexed modelHash, address indexed auditor, uint256 indexed epoch, bytes32 evidenceHash, string evidenceUri, uint256 resultCount)'
+const CAPTIVE_FINALIZED = 'event CaptiveAuditFinalized(bytes32 indexed subId, uint256 indexed epoch, uint256 indexed agentId, (bool captiveHit, uint8 tier, bool beforeClaimable, uint16 sellerCapBps, uint16 captiveShareBps, uint32 paramsVersion, uint64 auditedEpoch, uint64 validUntilEpoch) record, uint256 agentEpochPoints, uint256 captiveEpochPoints, uint256 witnessedEpochPoints, bool recorded)'
+const BOUNDARY_RECORDED = 'event EpochStartBlockRecorded(uint256 indexed epoch, uint64 blockNumber, bytes32 blockHash, address recorder)'
+const STAGED = 'event StateAuditStaged(bytes32 indexed subId, uint256 indexed epoch, uint256 indexed agentId, address stager)'
 
 interface LocalDeployLib {
   LOCAL_DEPLOYER: string
@@ -146,8 +162,14 @@ test('V2 verification end to end: KBF V2, billing bits 0..4, grace, captive base
     await scenario('KBF V2 takes the model verdicts and billing the billing bits 0..3, from one evidence document', async () => {
       await kbfAndBillingScenario(world)
     })
+    await scenario('agents of the auditor or its payout address and disabled checks are left out, never a revert', async () => {
+      await dropsScenario(world)
+    })
     await scenario('the excessive-price bit is only observed, then two auditors make it a CRITICAL fault: no incentives', async () => {
       await excessivePriceScenario(world)
+    })
+    await scenario('a top-used model with no audited seller still reports its excessive-price flags, on evidence of its own', async () => {
+      await standaloneExcessivePriceScenario(world)
     })
     await scenario('billing about the last epoch lands during its grace window and is refused after it', async () => {
       await graceScenario(world)
@@ -155,10 +177,13 @@ test('V2 verification end to end: KBF V2, billing bits 0..4, grace, captive base
     await scenario('captive-base audits: one transaction for a few buyers, staged chunks for seventy', async () => {
       await captiveScenario(world)
     })
+    await scenario('captive-base audits under the default clocks: a claimable epoch is still audited, once, with its bad agents', async () => {
+      await captiveDefaultClocksScenario(world)
+    })
     await scenario('TEE attestations: NODE confirmed by two auditors, lost on an owner transfer, revoked by NONE', async () => {
       await teeScenario(world)
     })
-    await scenario('permissionless duties go round three auditors: the primary first, number two from its turn on', async () => {
+    await scenario('permissionless duties go round three auditors: the primary first, number two at 50%, number three at 75%', async () => {
       await dutiesScenario(world)
     })
     await scenario('rewards: credits from audits, claimed in a batch to the payout address, the remainder settled once', async () => {
@@ -188,8 +213,8 @@ async function setUpWorld(input: {
     repo: repoRoot, rpcUrl, layout: 'full', logPath: join(directory, 'forge.log'), broadcastDir: join(directory, 'broadcast'), toolHome,
   })
   const sdk = await import(pathToFileURL(join(repoRoot, 'packages', 'node', 'dist', 'index.js')).href)
-  const sellerWallets = Array.from({ length: 6 }, () => randomWallet())
-  const buyerWallet = randomWallet()
+  const sellerWallets = Array.from({ length: 6 }, () => testWallet())
+  const buyerWallet = testWallet()
   const prepared = await chainLib.prepareLocalChain({
     rpcUrl, sdk, layout: 'full', depositMicros: 5_000_000n,
     sellers: sellerWallets.map((wallet, index) => ({ id: `s${index + 1}`, identity: { wallet } })),
@@ -203,7 +228,7 @@ async function setUpWorld(input: {
   const [genesis, duration, current] = await Promise.all([gate.getFunction('genesis')(), gate.getFunction('epochDuration')(), gate.getFunction('currentEpoch')()]) as bigint[]
   await warpTo(provider, Number(genesis! + (current! + 1n) * duration!) + 3_600)
 
-  const auditorWallets = [randomWallet(), randomWallet(), randomWallet()]
+  const auditorWallets = [testWallet(), testWallet(), testWallet()]
   for (const wallet of auditorWallets) await provider.send('anvil_setBalance', [wallet.address, '0x56BC75E2D63100000'])
   const epoch = await gate.getFunction('currentEpoch')() as bigint
   const nonce = await provider.getTransactionCount(deployer.address, 'latest')
@@ -245,6 +270,8 @@ async function setUpWorld(input: {
   const ipfsLog = join(directory, 'pinata-uploads.jsonl')
   const importPath = join(directory, 'mock-ipfs.mjs')
   await writeMockPinataPreload(importPath, ipfsLog, join(directory, 'ipfs-store'))
+  // This process reads published evidence too (the confirmation targets): through the same mock, and nothing else.
+  await import(pathToFileURL(importPath).href)
   const crypto = {
     chainId: 'base-local',
     rpcUrl,
@@ -299,6 +326,16 @@ async function kbfAndBillingScenario(world: World): Promise<void> {
 
   const firstAt = await chainTime(world.provider)
   await writeRun(a1, `v2-first-${epoch}`, epoch, await plan(a1), firstAt)
+  const status = runCli(world, a1, ['v2-status'])
+  assert.equal(status.status, 0, status.output)
+  assert.match(status.output, new RegExp(`Epoch: ${epoch}; grace ${GRACE_SECONDS}s`))
+  assert.match(status.output, new RegExp(`Roles: ${AUDITOR_ROLES}`))
+  // A dry run prints what would go out and sends nothing.
+  const dry = runCli(world, a1, ['submit', '--dry-run', '--skip-version-check'])
+  assert.equal(dry.status, 0, dry.output)
+  assert.match(dry.output, /KBF V2: 6 result\(s\)/)
+  assert.match(dry.output, /billing epoch \d+: /)
+  assert.equal((await eventsOf(world, world.addresses.kbfAuditsV2, MODEL_AUDITED)).length, 0, 'a dry run sends nothing')
   const first = runCli(world, a1, ['submit', '--yes', '--skip-version-check'])
   assert.equal(first.status, 0, first.output)
   assert.match(first.output, /KBF V2: /)
@@ -317,13 +354,62 @@ async function kbfAndBillingScenario(world: World): Promise<void> {
   assert.equal(again.status, 0, again.output)
   assert.equal((await eventsOf(world, world.addresses.kbfAuditsV2, 'event ModelAudited(bytes32 indexed modelHash, address indexed auditor, uint256 indexed epoch, bytes32 evidenceHash, string evidenceUri, uint256 resultCount)')).length, 1)
 
+  // One report of two: the DIFF and the FAULTs are not recorded yet, so they move no multiplier (a SAME needs one report).
+  const svc = serviceHash(MODEL)
+  const pendingDiff = await suite.kbf.serviceStatus(sellers[5]!.agentId, svc)
+  assert.notEqual(Number(pendingDiff.verdict), MODEL_DIFF, 'one DIFF report is below the quorum')
+  assert.notEqual(Number(await suite.kbf.liveModelVerdict(sellers[5]!.agentId, svc)), MODEL_DIFF)
+  assert.notEqual(Number((await suite.billing.serviceStatus(sellers[1]!.agentId, svc)).verdict), BILLING_FAULT, 'one FAULT report is below the quorum')
+  const multipliersOf = async (agentId: bigint) => {
+    const value = await suite.registry.agentMultipliers(agentId)
+    return [Number(value.sellerBps), Number(value.buyerBps), value.anyFault]
+  }
+  assert.deepEqual(await multipliersOf(sellers[5]!.agentId), [10_000, 10_000, false], 'a pending DIFF is no penalty')
+  assert.deepEqual(await multipliersOf(sellers[1]!.agentId), [10_200, 10_200, false], 'its SAME counts, its pending FAULT not')
+
   // The second auditor confirms an hour later, from its own run.
   await warpTo(world.provider, firstAt + 3_700)
+  // `verifier run` finds both kinds of waiting report on V2: the KBF DIFF and the billing FAULTs, one confirmer each.
+  const window = {
+    epoch: epoch.toString(), source: 'onchain' as const,
+    startedAt: Number(await suite.registry.epochStartTime(epoch)), endsAt: Number(await suite.registry.epochStartTime(epoch + 1n)),
+  }
+  const lines: string[] = []
+  const log = console.log
+  const warn = console.warn
+  console.log = (...parts: unknown[]) => { lines.push(parts.map(String).join(' ').replace(/\u001b\[[0-9;]*m/g, '')) }
+  console.warn = (...parts: unknown[]) => { lines.push(`warning: ${parts.map(String).join(' ').replace(/\u001b\[[0-9;]*m/g, '')}`) }
+  try {
+    for (const auditor of auditors.slice(1)) {
+      // On the chain's clock, as `verifier run` passes it. `verifier.testModels` takes built-in models only, and the
+      // fixture model is not one: the rotation is over the built-in list, and the reports are read for the fixture model.
+      const config = await loadConfig(auditor.configPath)
+      delete config.verifier!.testModels
+      await loadRunConfirmations({ config, dataDir: auditor.dataDir, epochWindow: window, models: [MODEL], now: await chainTime(world.provider) })
+    }
+  } finally {
+    console.log = log
+    console.warn = warn
+  }
+  // Each V2 audit is its own source: the billing FAULTs wait on the billing audits, the DIFF on KBF V2.
+  const waiting = (label: string) => lines.filter((line) => line.startsWith(`${label} reports waiting for a confirmation this epoch: `))
+  assert.ok(waiting('billing').length > 0 && waiting('KBF V2').length > 0, `no waiting reports read:\n${lines.join('\n')}`)
+  // The entries under each header (a FAULT tallies as the DIFF of the confirmation planner).
+  const under = new Map<string, string[]>()
+  let source = ''
+  for (const line of lines) {
+    const header = /^(.+) reports waiting for a confirmation this epoch: /.exec(line)
+    if (header) source = header[1]!
+    else if (source && /^\s+\S+: agent \d+ /.test(line)) under.set(source, [...(under.get(source) ?? []), line])
+  }
+  for (const seller of [sellers[1]!, sellers[2]!, sellers[3]!]) {
+    assert.ok((under.get('billing') ?? []).some((line) => line.includes(`agent ${seller.agentId} DIFF 1/`)), `agent ${seller.agentId}'s FAULT waits on billing:\n${lines.join('\n')}`)
+  }
+  assert.ok((under.get('KBF V2') ?? []).some((line) => line.includes(`agent ${sellers[5]!.agentId} DIFF 1/`)), `the KBF V2 DIFF waits:\n${lines.join('\n')}`)
   await writeRun(a2, `v2-second-${epoch}`, epoch, await plan(a2), firstAt + 3_660)
   const second = runCli(world, a2, ['submit', '--yes', '--skip-version-check'])
   assert.equal(second.status, 0, second.output)
 
-  const svc = serviceHash(MODEL)
   const billing = await Promise.all(sellers.map((seller) => suite.billing.serviceStatus(seller.agentId, svc)))
   const model = await Promise.all(sellers.map((seller) => suite.kbf.liveModelVerdict(seller.agentId, svc)))
   assert.deepEqual(model.map(Number), [MODEL_SAME, MODEL_SAME, MODEL_SAME, MODEL_SAME, MODEL_SAME, MODEL_DIFF], 'billing flags never make a KBF DIFF')
@@ -342,17 +428,92 @@ async function kbfAndBillingScenario(world: World): Promise<void> {
   assert.equal(Number(await suite.registry.agentClaimBps(sellers[0]!.agentId, epoch)), 10_000)
 
   // Settlements carry the live multipliers into the points: an honest seller's, and a faulted one's below its raw points.
-  const honest = await settleUsage(world, randomWallet(), sellers[0]!.wallet, 400_000n, [MODEL])
-  const faulted = await settleUsage(world, randomWallet(), sellers[1]!.wallet, 400_000n, [MODEL])
+  const honest = await settleUsage(world, testWallet(), sellers[0]!.wallet, 400_000n, [MODEL])
+  const faulted = await settleUsage(world, testWallet(), sellers[1]!.wallet, 400_000n, [MODEL])
   const { sellerBps: honestSeller } = await suite.registry.settlementMultipliers(sellers[0]!.agentId)
   const { sellerBps: faultedSeller, buyerBps: faultedBuyer } = await suite.registry.settlementMultipliers(sellers[1]!.agentId)
   assert.ok(honest.accrued && faulted.accrued)
-  assert.ok(Number(honestSeller) >= 10_000)
+  assert.equal(Number(honestSeller), 10_200, 'a SAME from two auditors is the policy\'s 2% bonus')
   assert.equal(Number(faultedSeller), 9_000)
   assert.equal(Number(faultedBuyer), 9_000)
   assert.equal(honest.sellerPoints, honest.rawPoints * BigInt(honestSeller) / 10_000n)
   assert.equal(faulted.sellerPoints, faulted.rawPoints * 9_000n / 10_000n)
   assert.equal(faulted.buyerPoints, faulted.rawPoints * 9_000n / 10_000n)
+}
+
+/**
+ * The first seller's agent moves to the auditor and the fifth's to its payout address, and the owner disables the
+ * impossible-cache check. The auditor's submit leaves those two agents out of both audits and sends the cache finding
+ * without its disabled bit: no SelfAudit and no InvalidResults revert.
+ */
+async function dropsScenario(world: World): Promise<void> {
+  const { suite, sellers, auditors, deployer, provider } = world
+  const [a1] = auditors as [Auditor]
+  const payout = testWallet().address
+  await send(new Contract(world.addresses.auditorRegistry, ['function setAuditorPayout(address auditor, address newPayout)'], a1.wallet).getFunction('setAuditorPayout')(a1.wallet.address, payout), provider)
+  const previous = await suite.registry.currentEpoch()
+  await warpTo(provider, Number(await suite.registry.epochStartTime(previous + 1n)) + 2 * GRACE_SECONDS)
+  const epoch = previous + 1n
+  assert.equal(getAddress(await suite.auditorRegistry.payoutOfAt(a1.wallet.address, epoch)), getAddress(payout))
+  const transfer = (seller: World['sellers'][number], to: string) => send(
+    new Contract(world.chain['identityRegistryAddress']!, ['function transferAgent(uint256 agentId, address to)'], seller.wallet).getFunction('transferAgent')(seller.agentId, to), provider)
+  await transfer(sellers[0]!, a1.wallet.address)
+  await transfer(sellers[4]!, payout)
+  await send(new Contract(world.addresses.billingAudits, ['function setCheckSeverity(uint8 checkBit, uint8 severity)'], deployer).getFunction('setCheckSeverity')(BILLING_CHECK.IMPOSSIBLE_CACHE, BILLING_SEVERITY.DISABLED), provider)
+
+  await writeRun(a1, `v2-drops-${epoch}`, epoch, await billingPlan(sellers, referenceFixture(MODEL, 20), a1), await chainTime(provider))
+  const result = runCli(world, a1, ['submit', '--yes', '--skip-version-check'])
+  assert.equal(result.status, 0, result.output)
+  assert.doesNotMatch(result.output, /SelfAudit|InvalidResults/)
+  // The auditor's own agent is left out when the audits are prepared; the payout address's by both publishers.
+  assert.doesNotMatch(result.output, new RegExp(`agent ${sellers[0]!.agentId} `))
+  for (const audit of ['kbf', 'billing']) {
+    assert.match(result.output, new RegExp(`agent ${sellers[4]!.agentId} \\(${audit}\\): left out: the agent is owned by this auditor or its payout address`))
+  }
+  assert.equal((await lastEvent(world, world.addresses.kbfAuditsV2, MODEL_AUDITED)).args['resultCount'], 4n)
+  const svc = serviceHash(MODEL)
+  const reportOf = async (agentId: bigint) => suite.billing.reportOf(
+    await suite.billing.reportKey(epoch, agentId, svc, modelHashOf(MODEL), await suite.billing.reportRoundAt(epoch, agentId, svc)), a1.wallet.address)
+  assert.equal(Number((await reportOf(sellers[0]!.agentId)).verdict), 0, 'no report on the auditor\'s own agent')
+  assert.equal(Number((await reportOf(sellers[4]!.agentId)).verdict), 0, 'no report on its payout address\'s agent')
+  // The impossible cache read is still a finding of a billing test, but its bit is off: an UNDETERMINED without flags.
+  const cache = await reportOf(sellers[3]!.agentId)
+  assert.deepEqual([Number(cache.verdict), Number(cache.faultFlags)], [BILLING_UNDETERMINED, 0])
+  assert.deepEqual([Number((await reportOf(sellers[1]!.agentId)).verdict), Number((await reportOf(sellers[1]!.agentId)).faultFlags)], [BILLING_FAULT, 1 << BILLING_CHECK.INPUT_OVERBILL])
+}
+
+/**
+ * The model is most of last epoch's settled volume, and the run audited none of its sellers (each was priced above the
+ * audit's cap). The flag of the seller at ten times the reference still goes out, as a billing audit of its own whose
+ * evidence names no seller result: an observation while bit 4 is OBSERVE. KBF V2 gets nothing.
+ */
+async function standaloneExcessivePriceScenario(world: World): Promise<void> {
+  const { suite, sellers, auditors, provider } = world
+  const [a1] = auditors as [Auditor]
+  await settleUsage(world, testWallet(), sellers[0]!.wallet, 900_000n, [MODEL])
+  await settleUsage(world, testWallet(), sellers[2]!.wallet, 100_000n, [OTHER_MODEL])
+  const previous = await suite.registry.currentEpoch()
+  await warpTo(provider, Number(await suite.registry.epochStartTime(previous + 1n)) + 2 * GRACE_SECONDS)
+  const epoch = previous + 1n
+  const priced = sellers[1]!
+  const now = await chainTime(provider)
+  const runId = `v2-price-alone-${epoch}`
+  await writeRun(a1, runId, epoch, [], now, {
+    [MODEL]: [{
+      peerId: peerIdOf(priced.wallet), agentId: priced.agentId.toString(), service: MODEL, status: 'SKIPPED', code: 'price_above_reference',
+      reason: 'priced above the audit cap', source: 'runtime', evidencePath: null,
+    } as never],
+  })
+  await writeOffers(a1, runId, epoch, priced, now)
+  const result = runCli(world, a1, ['submit', '--yes', '--skip-version-check'])
+  assert.equal(result.status, 0, result.output)
+  assert.match(result.output, /no seller of the model was audited in epoch \d+; its excessive-price flags go out on their own evidence/)
+  const audits = await eventsOf(world, world.addresses.billingAudits, BILLING_MODEL_AUDITED)
+  assert.deepEqual(audits.map((event) => [event.args['auditor'], event.args['epoch'], event.args['resultCount']]), [[a1.wallet.address, epoch, 1n]])
+  assert.equal((await eventsOf(world, world.addresses.kbfAuditsV2, MODEL_AUDITED)).length, 0, 'nothing for KBF V2')
+  const rows = await eventsOf(world, world.addresses.billingAudits, SERVICE_BILLING_AUDITED)
+  assert.deepEqual(rows.map((event) => [event.args['agentId'], Number(event.args['verdict']), Number(event.args['faultFlags'])]),
+    [[priced.agentId, BILLING_UNDETERMINED, 1 << BILLING_CHECK.EXCESSIVE_PRICE]])
 }
 
 /**
@@ -364,8 +525,8 @@ async function excessivePriceScenario(world: World): Promise<void> {
   const { suite, sellers, auditors, deployer } = world
   const [a1, a2, a3] = auditors as [Auditor, Auditor, Auditor]
   // Last epoch: the model is most of the settled volume.
-  await settleUsage(world, randomWallet(), sellers[0]!.wallet, 900_000n, [MODEL])
-  await settleUsage(world, randomWallet(), sellers[2]!.wallet, 100_000n, [OTHER_MODEL])
+  await settleUsage(world, testWallet(), sellers[0]!.wallet, 900_000n, [MODEL])
+  await settleUsage(world, testWallet(), sellers[2]!.wallet, 100_000n, [OTHER_MODEL])
   const previous = await suite.registry.currentEpoch()
   await warpTo(world.provider, Number(await suite.registry.epochStartTime(previous + 1n)) + 2 * GRACE_SECONDS)
   const epoch = await suite.registry.currentEpoch()
@@ -413,12 +574,31 @@ async function excessivePriceScenario(world: World): Promise<void> {
     'function agentEpochUsage(uint256 epoch, uint256 agentId) external view returns (tuple(uint256 points, uint256 weightedPoints))',
   ], world.provider)
   const agentBefore = (await usage.getFunction('agentEpochUsage')(epoch, priced.agentId)).points as bigint
-  const buyer = randomWallet()
+  const buyer = testWallet()
   const settled = await settleUsage(world, buyer, priced.wallet, 300_000n, [MODEL])
   assert.equal(settled.settled, 300_000n)
   assert.equal(settled.accrued, false, 'zero seller and buyer points accrue nothing')
   assert.equal((await usage.getFunction('buyerEpochUsage')(epoch, buyer.address)).points, 0n)
   assert.equal((await usage.getFunction('agentEpochUsage')(epoch, priced.agentId)).points, agentBefore)
+
+  // The faulted seller lowers its price to 1.2x the reference: above the audit's cap (1.0x), so the audit skips it,
+  // and under the excessive-price line (1.5x), so the check passes. Nothing about it may go out: a bare UNDETERMINED or
+  // CLEAN would be a way to clear its FAULT without any billing test behind it.
+  const rowsBefore = (await eventsOf(world, world.addresses.billingAudits, SERVICE_BILLING_AUDITED)).filter((event) => event.args['agentId'] === priced.agentId).length
+  const runId = `v2-price-lowered-${epoch}`
+  // A later run's offer is the one judged (the latest a seller signed).
+  await warpTo(world.provider, now + 600)
+  const later = await chainTime(world.provider)
+  const carrier: FixtureAudit = { agentId: String(sellers[0]!.agentId), seller: sellers[0]!.wallet, model: MODEL, service: MODEL, verdict: 'SAME', reference }
+  carrier.billing = await signedBilling({ audit: carrier, behaviour: HONEST })
+  carrier.inputOverhead = await signedInputOverhead({ audit: carrier, auditor: a1.wallet, overhead: 0 })
+  await writeRun(a1, runId, epoch, [carrier], later)
+  await writeOffers(a1, runId, epoch, priced, later, 1.2)
+  const lowered = runCli(world, a1, ['submit', '--yes', '--skip-version-check'])
+  assert.equal(lowered.status, 0, lowered.output)
+  assert.match(lowered.output, /Excessive-price check: 1 offer\(s\) judged, 0 flagged/)
+  assert.equal((await eventsOf(world, world.addresses.billingAudits, SERVICE_BILLING_AUDITED)).filter((event) => event.args['agentId'] === priced.agentId).length, rowsBefore)
+  assert.equal(Number((await suite.billing.serviceStatus(priced.agentId, svc)).verdict), BILLING_FAULT, 'the FAULT stands')
 }
 
 /** An auditor's run of the last epoch goes to the billing audits during the grace window only, and never to KBF V2. */
@@ -461,10 +641,15 @@ async function captiveScenario(world: World): Promise<void> {
   const epoch = await suite.registry.currentEpoch()
   const few = sellers[0]!
   const many = sellers[2]!
-  for (let i = 0; i < 2; i += 1) await settleUsage(world, randomWallet(), few.wallet, 200_000n, [MODEL])
-  for (let i = 0; i < 70; i += 1) await settleUsage(world, randomWallet(), many.wallet, 20_000n, [MODEL])
+  for (let i = 0; i < 2; i += 1) await settleUsage(world, testWallet(), few.wallet, 200_000n, [MODEL])
+  for (let i = 0; i < 70; i += 1) await settleUsage(world, testWallet(), many.wallet, 20_000n, [MODEL])
   await warpTo(world.provider, Number(await suite.registry.epochStartTime(epoch + 1n)) + 60)
 
+  // A scan decides and sends nothing.
+  const scan = runCli(world, auditors[0]!, ['captive', 'scan', '--epoch', String(epoch)])
+  assert.equal(scan.status, 0, scan.output)
+  for (const agent of [few, many]) assert.match(scan.output, new RegExp(`agent ${agent.agentId}: dry run: would send`))
+  assert.equal((await eventsOf(world, world.addresses.captiveBaseAudits, CAPTIVE_FINALIZED)).length, 0)
   const result = runCli(world, auditors[0]!, ['captive', 'submit', '--epoch', String(epoch), '--force'])
   assert.equal(result.status, 0, result.output)
   const finalized = await eventsOf(world, world.addresses.captiveBaseAudits, 'event CaptiveAuditFinalized(bytes32 indexed subId, uint256 indexed epoch, uint256 indexed agentId, (bool captiveHit, uint8 tier, bool beforeClaimable, uint16 sellerCapBps, uint16 captiveShareBps, uint32 paramsVersion, uint64 auditedEpoch, uint64 validUntilEpoch) record, uint256 agentEpochPoints, uint256 captiveEpochPoints, uint256 witnessedEpochPoints, bool recorded)')
@@ -488,6 +673,55 @@ async function captiveScenario(world: World): Promise<void> {
   assert.deepEqual(chunks.filter((event) => event.args['subId'] === byAgent.get(many.agentId)!.args['subId']).map((event) => Number(event.args['buyers'])), [64, 6])
   // The penalty lands on the finished epoch's claim.
   assert.equal(Number(await suite.registry.agentClaimBps(many.agentId, epoch)), 5_000)
+}
+
+/**
+ * The registry's default clocks (no claim delay, no grace): a finished epoch is claimable the moment it ends. Its
+ * captive audits still record (the live cap and the tier ladder), as the epoch's primary sends them on its own turn.
+ * One captive buyer also spent a little at an agent that is no established seller: that agent is its bad agent, proven
+ * in the same transaction. A second run of the primary finds the hit recorded and sends nothing.
+ */
+async function captiveDefaultClocksScenario(world: World): Promise<void> {
+  const { suite, sellers, auditors, deployer, provider } = world
+  await lowerCaptiveThresholds(world)
+  await send(new Contract(world.addresses.verificationRegistry, ['function setGraceSeconds(uint32 seconds_)'], deployer).getFunction('setGraceSeconds')(0), provider)
+  assert.equal(Number(await suite.registry.graceSeconds()), 0)
+  assert.equal(Number(await suite.registry.claimDelayEpochs()), 0)
+  const epoch = await suite.registry.currentEpoch()
+  const agent = sellers[0]!
+  const elsewhere = sellers[5]!
+  const mixed = testWallet()
+  await settleUsage(world, mixed, agent.wallet, 200_000n, [MODEL])
+  await settleUsage(world, mixed, elsewhere.wallet, 1_000n, [MODEL])
+  await settleUsage(world, testWallet(), agent.wallet, 200_000n, [MODEL])
+  assert.equal(await suite.captive.isEstablishedSeller(epoch, elsewhere.agentId), false)
+  const next = Number(await suite.registry.epochStartTime(epoch + 1n))
+  await warpTo(provider, next + 60)
+  assert.equal(await suite.registry.claimableAt(epoch), true, 'claimable as soon as it ends')
+
+  const primary = auditors.find((auditor) => auditor.wallet.address === dutyOrder(epoch + 1n, auditors.map((entry) => entry.wallet.address))[0])!
+  const first = runCli(world, primary, ['captive', 'submit', '--epoch', String(epoch)])
+  assert.equal(first.status, 0, first.output)
+  assert.match(first.output, /post-claimable/)
+  // (The agent paid elsewhere may be audited too: its one buyer bought from no established seller either.)
+  const finalizedOf = async () => (await eventsOf(world, world.addresses.captiveBaseAudits, CAPTIVE_FINALIZED)).filter((event) => event.args['agentId'] === agent.agentId)
+  const [finalized] = await finalizedOf()
+  assert.ok(finalized, first.output)
+  const record = await suite.captive.recordAt(epoch, agent.agentId)
+  assert.equal(record.captiveHit, true)
+  assert.equal(record.beforeClaimable, false, 'recorded after the epoch turned claimable')
+  assert.equal(Number(await suite.registry.agentClaimBps(agent.agentId, epoch)), 10_000, 'a final epoch\'s claims never move')
+  // The witness named the agent the mixed buyer also paid.
+  const sent = await provider.getTransaction(finalized.transactionHash)
+  const decoded = new Interface(['function audit(uint256 epoch, uint256 agentId, address[] buyers, uint256[][] badAgents)']).parseTransaction({ data: sent!.data })!
+  const buyers = (decoded.args[2] as string[]).map((buyer) => getAddress(buyer))
+  const bad = decoded.args[3] as bigint[][]
+  assert.deepEqual([...bad[buyers.indexOf(mixed.address)]!], [elsewhere.agentId])
+
+  const again = runCli(world, primary, ['captive', 'submit', '--epoch', String(epoch)])
+  assert.equal(again.status, 0, again.output)
+  assert.match(again.output, new RegExp(`agent ${agent.agentId}: a captive hit for epoch ${epoch} is already recorded`))
+  assert.equal((await finalizedOf()).length, 1, 'audited once')
 }
 
 /** NODE from two auditors is confirmed; an owner transfer ends it; two NONE reports revoke another agent's. */
@@ -518,7 +752,7 @@ async function teeScenario(world: World): Promise<void> {
   assert.ok(Number(teeSeller) > 10_000, 'a live NODE attestation is a seller bonus')
 
   // The agent changes hands: the attestation was of the old owner.
-  await send(new Contract(world.chain['identityRegistryAddress']!, ['function transferAgent(uint256 agentId, address to)'], moved.wallet).getFunction('transferAgent')(moved.agentId, randomWallet().address), world.provider)
+  await send(new Contract(world.chain['identityRegistryAddress']!, ['function transferAgent(uint256 agentId, address to)'], moved.wallet).getFunction('transferAgent')(moved.agentId, testWallet().address), world.provider)
   assert.equal(await suite.tee.isTeeVerified(moved.agentId), false)
 
   attest(a1, revoked.agentId, none)
@@ -526,54 +760,97 @@ async function teeScenario(world: World): Promise<void> {
   assert.equal(await suite.tee.isTeeVerified(revoked.agentId), false)
   const revocations = await eventsOf(world, world.addresses.teeAttestationAudits, 'event TeeAttestationRevoked(uint256 indexed epoch, uint256 indexed agentId, bytes32 evidenceHash)')
   assert.deepEqual(revocations.map((event) => event.args['agentId']), [revoked.agentId])
+
+  // An agent with one report pending moves to an auditor: that auditor's report would be about its own agent, so its
+  // CLI refuses it before any transaction (no SelfAudit revert), and the pending report names the stale owner.
+  const pending = sellers[2]!
+  attest(a2, pending.agentId, node)
+  const submitted = 'event TeeAttestationSubmitted(uint256 indexed epoch, uint256 indexed agentId, address indexed auditor, address reporter, uint256 round, uint8 level, bytes32 imageDigest, bytes32 evidenceHash, uint256 reports)'
+  const before = (await eventsOf(world, world.addresses.teeAttestationAudits, submitted)).length
+  await send(new Contract(world.chain['identityRegistryAddress']!, ['function transferAgent(uint256 agentId, address to)'], pending.wallet).getFunction('transferAgent')(pending.agentId, a1.wallet.address), world.provider)
+  const own = attest(a1, pending.agentId, node)
+  assert.match(own.output, new RegExp(`agent ${pending.agentId} is owned by this auditor or its payout`))
+  assert.doesNotMatch(own.output, /SelfAudit/)
+  assert.equal((await eventsOf(world, world.addresses.teeAttestationAudits, submitted)).length, before, 'nothing sent')
+  assert.equal(await suite.tee.isTeeVerified(pending.agentId), false)
 }
 
 /**
- * The epoch boundary and the last epoch's captive audits, as `verifier duties` runs them for three auditors. Early in
- * the epoch only the primary may act; from its turn on (13 minutes for the boundary, half the captive window) number
- * two acts when the primary did not; number three waits for its own (20 minutes, 75%).
+ * The epoch boundary and the last epoch's captive audits, as `verifier duties` runs them for three auditors, in three
+ * branches from one state. The primary acts at once while numbers two and three skip. With the primary offline,
+ * number two acts from its turn (13 minutes for the boundary, half the captive window); with both offline, number three
+ * from its own (20 minutes, 75%). The boundary is never sent while the epoch's first block is the chain head.
  */
 async function dutiesScenario(world: World): Promise<void> {
-  const { suite, sellers, auditors } = world
+  const { suite, sellers, auditors, provider } = world
   await lowerCaptiveThresholds(world)
   const previous = await suite.registry.currentEpoch()
-  for (let i = 0; i < 2; i += 1) await settleUsage(world, randomWallet(), sellers[0]!.wallet, 200_000n, [MODEL])
+  for (let i = 0; i < 2; i += 1) await settleUsage(world, testWallet(), sellers[0]!.wallet, 200_000n, [MODEL])
   const epoch = previous + 1n
   const start = Number(await suite.registry.epochStartTime(epoch))
   const order = dutyOrder(epoch, auditors.map((auditor) => auditor.wallet.address))
   const byAddress = (address: string) => auditors.find((auditor) => auditor.wallet.address === getAddress(address))!
-  const [, second, third] = order.map(byAddress) as [Auditor, Auditor, Auditor]
+  const [primary, second, third] = order.map(byAddress) as [Auditor, Auditor, Auditor]
+  const recorders = async () => (await eventsOf(world, world.addresses.epochBoundaries, BOUNDARY_RECORDED)).map((event) => [event.args['epoch'], event.args['recorder']])
+  const stagers = async () => (await eventsOf(world, world.addresses.captiveBaseAudits, STAGED)).map((event) => [event.args['epoch'], event.args['agentId'], event.args['stager']])
+  const captiveHit = async () => (await suite.captive.recordAt(previous, sellers[0]!.agentId)).captiveHit
+  const duties = (auditor: Auditor) => {
+    const result = runCli(world, auditor, ['duties'])
+    assert.equal(result.status, 0, result.output)
+    return result
+  }
 
-  await warpTo(world.provider, start + 30)
-  const early = runCli(world, second, ['duties'])
-  assert.equal(early.status, 0, early.output)
-  assert.match(early.output, /epoch boundary: .*is primary/)
+  await warpTo(provider, start + 30)
+  // The epoch's first block is the chain head: blockhash() of it is zero until the next block, so nothing is sent.
+  const atHead = runCli(world, primary, ['epoch', 'record'])
+  assert.equal(atHead.status, 0, atHead.output)
+  assert.match(atHead.output, /is the chain head; it is provable once the next block is mined/)
   assert.equal(await suite.boundaries.epochStartBlock(epoch), 0n)
-  assert.equal((await suite.captive.recordAt(previous, sellers[0]!.agentId)).captiveHit, false)
+  await provider.send('evm_mine', [])
+  let branch = await snapshot(provider)
 
-  // Fifteen minutes in: number two's boundary turn (13 minutes) has opened, number three's (20 minutes) has not.
-  await warpTo(world.provider, start + 15 * 60)
-  const thirdEarly = runCli(world, third, ['duties'])
-  assert.equal(thirdEarly.status, 0, thirdEarly.output)
-  assert.equal(await suite.boundaries.epochStartBlock(epoch), 0n, 'number three waits for its own turn')
-  const boundaryTurn = runCli(world, second, ['duties'])
-  assert.equal(boundaryTurn.status, 0, boundaryTurn.output)
-  const recorded = await eventsOf(world, world.addresses.epochBoundaries, 'event EpochStartBlockRecorded(uint256 indexed epoch, uint64 blockNumber, bytes32 blockHash, address recorder)')
-  assert.deepEqual(recorded.map((event) => [event.args['epoch'], event.args['recorder']]), [[epoch, second.wallet.address]], 'number two recorded the boundary')
-  assert.equal((await suite.captive.recordAt(previous, sellers[0]!.agentId)).captiveHit, false, 'the captive turn of number two opens at half its window')
+  // 1. The primary acts at once; numbers two and three wait for their turns.
+  for (const auditor of [second, third]) assert.match(duties(auditor).output, /epoch boundary: .*is primary/)
+  assert.deepEqual(await recorders(), [])
+  assert.equal(await captiveHit(), false)
+  duties(primary)
+  assert.deepEqual(await recorders(), [[epoch, primary.wallet.address]], 'the primary recorded the boundary')
+  assert.deepEqual(await stagers(), [[previous, sellers[0]!.agentId, primary.wallet.address]], 'the primary sent the captive audit')
+  const show = runCli(world, third, ['epoch', 'show', '--epoch', String(epoch)])
+  assert.equal(show.status, 0, show.output)
+  assert.match(show.output, new RegExp(`First block: ${await suite.boundaries.epochStartBlock(epoch)} \\(0x[0-9a-f]{64}\\)`))
+  for (const auditor of [second, third]) duties(auditor)
+  assert.equal((await recorders()).length, 1, 'done once')
+  assert.equal((await stagers()).length, 1, 'audited once')
 
-  // Half the captive window (the grace hour) has passed: number two's captive turn is open, number three's (75%) not.
-  await warpTo(world.provider, start + GRACE_SECONDS / 2 + 60)
-  const thirdLater = runCli(world, third, ['duties'])
-  assert.equal(thirdLater.status, 0, thirdLater.output)
-  assert.equal((await suite.captive.recordAt(previous, sellers[0]!.agentId)).captiveHit, false, 'number three waits for 75%')
-  const captiveTurn = runCli(world, second, ['duties'])
-  assert.equal(captiveTurn.status, 0, captiveTurn.output)
-  assert.equal((await suite.captive.recordAt(previous, sellers[0]!.agentId)).captiveHit, true, 'number two sent the captive audit')
-  const after = runCli(world, third, ['duties'])
-  assert.equal(after.status, 0, after.output)
-  assert.equal((await eventsOf(world, world.addresses.epochBoundaries, 'event EpochStartBlockRecorded(uint256 indexed epoch, uint64 blockNumber, bytes32 blockHash, address recorder)')).length, 1, 'done once')
-  assert.equal((await eventsOf(world, world.addresses.captiveBaseAudits, 'event StateAuditStaged(bytes32 indexed subId, uint256 indexed epoch, uint256 indexed agentId, address stager)')).length, 1, 'audited once')
+  // 2. The primary is offline. Fifteen minutes in, number two's boundary turn (13 minutes) has opened, number three's
+  // (20 minutes) has not; half the captive window in, number two's captive turn opens, number three's (75%) not.
+  await revert(provider, branch)
+  branch = await snapshot(provider)
+  await warpTo(provider, start + 15 * 60)
+  duties(third)
+  assert.deepEqual(await recorders(), [], 'number three waits for its own turn')
+  duties(second)
+  assert.deepEqual(await recorders(), [[epoch, second.wallet.address]], 'number two recorded the boundary')
+  assert.equal(await captiveHit(), false, 'the captive turn of number two opens at half its window')
+  await warpTo(provider, start + GRACE_SECONDS / 2 + 60)
+  duties(third)
+  assert.equal(await captiveHit(), false, 'number three waits for 75%')
+  duties(second)
+  assert.deepEqual(await stagers(), [[previous, sellers[0]!.agentId, second.wallet.address]], 'number two sent the captive audit')
+
+  // 3. The primary and number two are offline: number three records the boundary at twenty minutes and audits at 75%.
+  await revert(provider, branch)
+  await warpTo(provider, start + 21 * 60)
+  const record = runCli(world, third, ['epoch', 'record'])
+  assert.equal(record.status, 0, record.output)
+  assert.deepEqual(await recorders(), [[epoch, third.wallet.address]], 'number three recorded the boundary')
+  await warpTo(provider, start + (GRACE_SECONDS * 3) / 4 - 120)
+  duties(third)
+  assert.equal(await captiveHit(), false, 'not before 75% of the captive window')
+  await warpTo(provider, start + (GRACE_SECONDS * 3) / 4 + 60)
+  duties(third)
+  assert.deepEqual(await stagers(), [[previous, sellers[0]!.agentId, third.wallet.address]], 'number three sent the captive audit')
 }
 
 /**
@@ -584,7 +861,7 @@ async function dutiesScenario(world: World): Promise<void> {
 async function rewardsScenario(world: World): Promise<void> {
   const { suite, sellers, auditors, provider } = world
   const [a1, a2] = auditors as [Auditor, Auditor]
-  const payout = randomWallet().address
+  const payout = testWallet().address
   await send(new Contract(world.addresses.auditorRegistry, ['function setAuditorPayout(address auditor, address newPayout)'], a1.wallet).getFunction('setAuditorPayout')(a1.wallet.address, payout), provider)
   const startEpoch = await suite.registry.currentEpoch()
   await warpTo(provider, Number(await suite.registry.epochStartTime(startEpoch + 1n)) + 2 * GRACE_SECONDS)
@@ -666,26 +943,32 @@ async function billingPlan(sellers: World['sellers'], reference: FixtureAudit['r
   return audits
 }
 
-async function writeRun(auditor: Auditor, runId: string, epoch: bigint, audits: FixtureAudit[], at: number): Promise<void> {
+async function writeRun(
+  auditor: Auditor, runId: string, epoch: bigint, audits: FixtureAudit[], at: number,
+  skipped?: Parameters<typeof writeSignedAuditRun>[0]['skipped'],
+): Promise<void> {
   await writeSignedAuditRun({
     evidenceDir: auditor.evidenceDir, banksDir: auditor.banksDir, runId, epoch: epoch.toString(), auditor: auditor.wallet, audits,
-    completedAt: new Date(at * 1_000).toISOString(),
+    completedAt: new Date(at * 1_000).toISOString(), ...(skipped ? { skipped } : {}),
   })
 }
 
-/** A run's captured offer of `seller` for the model at ten times its reference price, as `OfferCapture` writes it. */
-async function writeOffers(auditor: Auditor, runId: string, epoch: bigint, seller: World['sellers'][number], at: number): Promise<void> {
+/**
+ * A run's captured offer of `seller` for the model at `multiple` times its reference price, as `OfferCapture` writes it:
+ * metadata the seller's own key signed, so the excessive-price check can verify it.
+ */
+async function writeOffers(auditor: Auditor, runId: string, epoch: bigint, seller: World['sellers'][number], at: number, multiple = 10): Promise<void> {
+  const reference = { inputUsdPerMillion: 1, outputUsdPerMillion: 3 }
+  const offer = signedOfferFixture({
+    privateKeyHex: seller.wallet.privateKey,
+    service: MODEL,
+    pricing: { inputUsdPerMillion: reference.inputUsdPerMillion * multiple, outputUsdPerMillion: reference.outputUsdPerMillion * multiple },
+    receivedAt: at * 1_000,
+  })
+  assert.equal(offer.peerId, peerIdOf(seller.wallet))
   const file: CapturedOffersFileV1 = {
     version: 1, kind: 'antseed-verifier-captured-offers', runId, epoch: epoch.toString(),
-    offers: [{
-      model: MODEL,
-      agentId: seller.agentId.toString(),
-      offer: {
-        peerId: peerIdOf(seller.wallet), service: MODEL, pricing: { inputUsdPerMillion: 10, outputUsdPerMillion: 30 },
-        signedMetadata: hexlify(randomBytes(32)), metadataVersion: 1, receivedAt: at * 1_000,
-      },
-      cap: { model: MODEL, reference: { inputUsdPerMillion: 1, outputUsdPerMillion: 3 }, source: 'configured' },
-    }],
+    offers: [{ model: MODEL, agentId: seller.agentId.toString(), offer, cap: { model: MODEL, reference, source: 'configured' } }],
   }
   const path = capturedOffersPath(auditor.evidenceDir, runId)
   await mkdir(dirname(path), { recursive: true })
@@ -715,6 +998,9 @@ const CHANNELS_ABI = [
 const SETTLED_EVENT = 'event ChannelSettled(bytes32 indexed channelId, address indexed buyer, address indexed seller, uint128 cumulativeAmount, uint128 delta, uint128 totalSettled, uint256 platformFee, bytes metadata)'
 const USAGE_EVENT = 'event UsagePointsAccrued(uint256 indexed epoch, address indexed buyer, address indexed seller, uint256 agentId, uint256 rawPoints, uint256 buyerPoints, uint256 sellerPoints, uint256 poolPower, uint256 poolWeight, uint256 weightedBuyerPoints, uint256 weightedSellerPoints)'
 
+/** Buyers whose operator is set (keys are never reused across scenarios, so a revert never undoes one listed here). */
+const operatorsSet = new Set<string>()
+
 /**
  * A fresh buyer pays `seller` `amount` micro-USDC through a real channel: deposited by the deployer, reserved and settled
  * by the seller with the buyer's signatures, the services named in the SpendingAuth metadata. Returns the accrual.
@@ -724,15 +1010,19 @@ async function settleUsage(world: World, buyer: Wallet, seller: Wallet, amount: 
   const usdc = new Contract(chain['usdcContractAddress']!, ['function mint(address,uint256)', 'function approve(address,uint256) returns (bool)'], deployer)
   const deposits = new Contract(chain['depositsContractAddress']!, ['function setOperator(address,address,uint256,bytes)', 'function deposit(address,uint256)'], deployer)
   const depositAmount = amount > 1_000_000n ? amount : 1_000_000n
-  const operatorSig = await signSetOperator(buyer, makeDepositsDomain(31337, chain['depositsContractAddress']!), { operator: buyer.address, nonce: 0n })
-  await send(deposits.getFunction('setOperator')(buyer.address, buyer.address, 0n, operatorSig), provider)
+  // A buyer that pays a second seller already has its operator.
+  if (!operatorsSet.has(buyer.address)) {
+    const operatorSig = await signSetOperator(buyer, makeDepositsDomain(31337, chain['depositsContractAddress']!), { operator: buyer.address, nonce: 0n })
+    await send(deposits.getFunction('setOperator')(buyer.address, buyer.address, 0n, operatorSig), provider)
+    operatorsSet.add(buyer.address)
+  }
   await send(usdc.getFunction('mint')(deployer.address, depositAmount), provider)
   await send(usdc.getFunction('approve')(chain['depositsContractAddress']!, depositAmount), provider)
   await send(deposits.getFunction('deposit')(buyer.address, depositAmount), provider)
 
   const channels = new Contract(chain['channelsContractAddress']!, CHANNELS_ABI, seller.connect(provider))
   const domain = makeChannelsDomain(31337, chain['channelsContractAddress']!)
-  const salt = hexlify(randomBytes(32))
+  const salt = testSalt()
   const channelId = computeChannelId(buyer.address, seller.address, salt)
   const deadline = BigInt(await chainTime(provider) + 86_400)
   await send(channels.getFunction('reserve')(buyer.address, salt, amount, deadline, await signReserveAuth(buyer, domain, { channelId, maxAmount: amount, deadline })), provider)
@@ -839,8 +1129,9 @@ function runForge(args: string[], rpcUrl: string, key: string, directory: string
     encoding: 'utf8',
     env: { ...process.env, HOME: toolHome, FOUNDRY_BROADCAST: join(directory, 'broadcast'), FOUNDRY_DISABLE_NIGHTLY_WARNING: '1', ...env },
     maxBuffer: 64 * 1024 * 1024,
+    timeout: FORGE_TIMEOUT_MS,
   })
-  if (result.status !== 0) throw new Error(`forge ${args.join(' ')} failed:\n${result.stdout}\n${result.stderr}`)
+  if (result.status !== 0) throw new Error(`forge ${args.join(' ')} failed${result.error ? ` (${result.error.message})` : ''}:\n${result.stdout}\n${result.stderr}`)
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -856,7 +1147,9 @@ function runCli(world: World, auditor: Auditor, args: string[]): CommandResult {
     encoding: 'utf8',
     env: { ...process.env, HOME: world.cliHome, FORCE_COLOR: '0', NO_COLOR: '1', ...world.ipfs.env },
     maxBuffer: 64 * 1024 * 1024,
+    timeout: CLI_TIMEOUT_MS,
   })
+  if (result.error) throw new Error(`verifier ${args.join(' ')} did not finish: ${result.error.message}\n${result.stdout ?? ''}${result.stderr ?? ''}`)
   return { status: result.status ?? 1, output: `${result.stdout ?? ''}${result.stderr ?? ''}` }
 }
 
@@ -879,7 +1172,9 @@ globalThis.fetch = async (input, init) => {
     if (!path.startsWith(resolve(store) + sep) || !existsSync(path)) return new Response('not found', { status: 404 })
     return new Response(readFileSync(path), { status: 200 })
   }
-  if (url !== 'https://uploads.pinata.cloud/v3/files') return originalFetch(input, init)
+  // The local chain only: any other request is a test that reached the network.
+  if (url.startsWith('http://127.0.0.1:') || url.startsWith('http://localhost:')) return originalFetch(input, init)
+  if (url !== 'https://uploads.pinata.cloud/v3/files') throw new Error('the E2E mock refuses a network request to ' + url)
   const form = init.body
   const metadata = JSON.parse(String(form.get('keyvalues')))
   const files = form.getAll('file')
@@ -903,7 +1198,7 @@ globalThis.fetch = async (input, init) => {
 // ═══════════════════════════════════════════════════════════════════
 
 function requireCommand(command: string): void {
-  const result = spawnSync('which', [command], { encoding: 'utf8' })
+  const result = spawnSync('which', [command], { encoding: 'utf8', timeout: 10_000 })
   if (result.status !== 0) throw new Error(`required command not found: ${command}`)
 }
 
