@@ -27,7 +27,7 @@ const FAKE_EXPORTS: Readonly<Record<string, readonly string[]>> = {
   'verifier/audit-price.js': ['resolveAuditPriceCaps'],
   'verifier/ensure-auditable-reference.js': ['ensureEpochQuestionSet'],
   'verifier/model-consensus-evidence.js': ['writeModelProbeConsensusEvidence', 'writeModelAuditManifest'],
-  'verifier/model-run.js': ['classifyVerificationTargetServices', 'loadBuyerProxySnapshot', 'verifyModelTarget'],
+  'verifier/model-run.js': ['classifyScheduledTarget', 'classifyVerificationTargetServices', 'loadBuyerProxySnapshot', 'verifyModelTarget'],
   'verifier/probe-bank.js': [
     'epochSetCalibrationProblem', 'loadEpochQuestionSet', 'missingBankReferenceExchanges',
     'reserveExtensionReference', 'reserveModelAuditReference', 'voidModelAuditReference', 'isRetiredEpochQuestionSetReference',
@@ -90,10 +90,11 @@ function seller(peerId: string, models: string[], refusedModels: string[] = []):
   } as unknown as PeerInfo
 }
 
-function snapshot(peers: PeerInfo[]) {
+function snapshot(peers: PeerInfo[], nativeProtocolOnly: boolean | undefined = true) {
   return {
     baseUrl: 'http://127.0.0.1:1', statePath: 'buyer.state.json', pid: 1, peers,
     settings: { minPeerReputation: 0, maxPricing: { inputUsdPerMillion: 1_000, outputUsdPerMillion: 1_000 } },
+    ...(nativeProtocolOnly !== undefined ? { nativeProtocolOnly } : {}),
   }
 }
 
@@ -261,6 +262,24 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
       return peer.refusedModels.includes(service)
         ? { eligible: false, code: 'policy_rejected', service, reason: 'refused' }
         : { eligible: true, service }
+    },
+    classifyScheduledTarget: (
+      peer: unknown,
+      extensionService: string | null | undefined,
+      fullServices: () => readonly string[],
+      policy: Record<string, unknown>,
+      chatOnlyWork?: string,
+    ) => {
+      const classify = fakeHolder.laneFakes.classifyVerificationTargetServices as (
+        target: unknown,
+        services: readonly string[],
+        targetPolicy: Record<string, unknown>,
+      ) => { eligible: boolean; service: string | null }
+      if (extensionService) {
+        const match = classify(peer, [extensionService], { ...policy, work: chatOnlyWork ?? 'extension' })
+        if (match.eligible && match.service?.toLowerCase() === extensionService.toLowerCase()) return match
+      }
+      return classify(peer, fullServices(), { ...policy, work: 'full' })
     },
     loadBuyerProxySnapshot: async () => {
       const entry = scenario.snapshots[Math.min(snapshotReads, scenario.snapshots.length - 1)]!
@@ -1721,4 +1740,824 @@ test('a first look still to be recovered stops holding its window once a complet
   // From then on it is no longer waited for: the next close (this run's end, or the next run's start) closes the window.
   if ((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state !== 'closed') await runAt(step + 60)
   assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state, 'closed', 'never held until the end of the epoch')
+}))
+
+test('a resumed question-only close-call extension stays eligible after a native-billing-only price hike above the cap', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const realModelRun = '../../../verifier/model-run.js?real'
+  const { classifyScheduledTarget, classifyVerificationTargetServices } = await import(realModelRun) as typeof import('../../../verifier/model-run.js')
+  const { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } = await import('@antseed/node')
+  // A Claude model: with both APIs on offer, the billing check probes it natively over Messages.
+  const model = 'claude-a'
+  setAuditedModelsForTesting({ [model]: { upstreamModel: `vendor/${model}`, contrastModels: [] } })
+  scenario.questionSets.add(model)
+  const peerId = 'aa'.repeat(20)
+  const priced = (input: number, output: number) => ({
+    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
+    services: { [model]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+  })
+  // A seller of the model through a Chat provider and a native Messages provider; only the Messages price changes.
+  const offering = (messages: ReturnType<typeof priced>) => ({
+    peerId, displayName: null, lastSeen: Date.now(), models: [model], refusedModels: [],
+    providers: ['openai-compat', 'anthropic'],
+    capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
+    reputationScore: 90,
+    providerPricing: { 'openai-compat': priced(1, 2), anthropic: messages },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+  }) as unknown as PeerInfo
+  const fakes = fakeHolder.laneFakes as Record<string, unknown>
+  // The real classifier, with what it answers kept so a refusal of the seller shows in the failure.
+  const refusals: string[] = []
+  fakes.classifyVerificationTargetServices = (...args: Parameters<typeof classifyVerificationTargetServices>) => {
+    const eligibility = classifyVerificationTargetServices(...args)
+    if (!eligibility.eligible) refusals.push(`${eligibility.code}: ${eligibility.reason}`)
+    return eligibility
+  }
+  fakes.classifyScheduledTarget = (...args: Parameters<typeof classifyScheduledTarget>) => {
+    const eligibility = classifyScheduledTarget(...args)
+    if (!eligibility.eligible) refusals.push(`${eligibility.code}: ${eligibility.reason}`)
+    return eligibility
+  }
+  fakes.resolveAuditPriceCaps = (_config: unknown, models: string[]) => ({
+    caps: new Map(models.map((name) => [name, {
+      model: name, source: 'configured', ratio: 1, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 },
+    }])),
+    unpriced: new Map(),
+  })
+  try {
+    // Round 1: both offers within the cap; the first audit is a close call whose extra questions are interrupted, so
+    // the close call stays pending with its reservation.
+    scenario.snapshots = [snapshot([offering(priced(1.5, 3))])]
+    scenario.firstResult = closeCallResult
+    let audits = 0
+    scenario.audit = async () => {
+      audits += 1
+      if (audits > 1) throw new Error('the extension was interrupted')
+    }
+    await scenario.run()
+    const pending = (await loadEpochState(scenario.evidenceDir, EPOCH)).cells.get(epochCellKey(model, peerId))
+    assert.equal(pending?.action, 'extend', `${JSON.stringify(pending)}\n${scenario.log.join('\n')}`)
+
+    // Round 2: the native Messages offer rises above the cap; the Chat offer the questions are asked on does not.
+    scenario.log.length = 0
+    refusals.length = 0
+    const roundOneEvents = (await events(scenario)).length
+    scenario.audit = async () => undefined
+    scenario.snapshots = [snapshot([offering(priced(5, 20))])]
+    // What the round prints of its plan: a seller it skips is listed there with the reason.
+    const printed: string[] = []
+    const quiet = console.log
+    console.log = (...args: unknown[]) => { printed.push(args.map(String).join(' ')) }
+    let roundTwoOutcome: VerifierRoundOutcome
+    try {
+      roundTwoOutcome = await scenario.run()
+    } finally {
+      console.log = quiet
+    }
+    // eslint-disable-next-line no-control-regex
+    const plan = printed.map((line) => line.replace(/\u001b\[[0-9;]*m/g, '')).filter((line) => line.trim().length > 0)
+    const completed = (await events(scenario)).filter((event) => event.type === 'model-completed' && event.model === model)
+    const summaryPath = completed.at(-1)?.summaryPath
+    const summary = summaryPath ? JSON.parse(await readFile(summaryPath, 'utf8')) as { skipped?: Array<{ code: string; reason: string }> } : null
+    const skips = JSON.stringify(summary?.skipped?.map((skip) => [skip.code, skip.reason]) ?? null)
+    const giveUps = JSON.stringify(await readRetryGiveUps(scenario.evidenceDir, EPOCH))
+    const roundTwo = JSON.stringify((await events(scenario)).slice(roundOneEvents).map((event) => [event.type, event.model, event.reason ?? event.skippedCount ?? '']))
+    assert.ok(scenario.log.includes(`audit ${model} aa extension`), `round 2 log: [${scenario.log.join(', ')}]; skipped: ${skips}; given up: ${giveUps}; events: ${roundTwo}; outcome: ${JSON.stringify({ ...roundTwoOutcome, enrollmentFailures: [...roundTwoOutcome.enrollmentFailures ?? []] })}; refused: ${JSON.stringify([...new Set(refusals)])}; plan: ${JSON.stringify(plan)}`)
+    assert.equal(Number(completed.at(-1)?.skippedCount), 0, skips)
+  } finally {
+    setAuditedModelsForTesting({
+      'model-a': { upstreamModel: 'vendor/model-a', contrastModels: [] },
+      'model-b': { upstreamModel: 'vendor/model-b', contrastModels: [] },
+    })
+  }
+}))
+
+test('a pending close call superseded by a live report no longer keeps the window open when only the native price rises above the cap', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const realModelRun = '../../../verifier/model-run.js?real'
+  const { classifyScheduledTarget, classifyVerificationTargetServices } = await import(realModelRun) as typeof import('../../../verifier/model-run.js')
+  const { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } = await import('@antseed/node')
+  const model = 'claude-a'
+  setAuditedModelsForTesting({ [model]: { upstreamModel: `vendor/${model}`, contrastModels: [] } })
+  scenario.questionSets.add(model)
+  const peerId = 'aa'.repeat(20)
+  const priced = (input: number, output: number) => ({
+    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
+    services: { [model]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+  })
+  const offering = (messages: ReturnType<typeof priced>, lastSeen: number) => ({
+    peerId, displayName: null, lastSeen, onChainAgentId: 5, models: [model], refusedModels: [],
+    providers: ['openai-compat', 'anthropic'],
+    capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
+    reputationScore: 90,
+    providerPricing: { 'openai-compat': priced(1, 2), anthropic: messages },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+  }) as unknown as PeerInfo
+  const fakes = fakeHolder.laneFakes as Record<string, unknown>
+  fakes.classifyVerificationTargetServices = (...args: Parameters<typeof classifyVerificationTargetServices>) => (
+    classifyVerificationTargetServices(...args)
+  )
+  fakes.classifyScheduledTarget = (...args: Parameters<typeof classifyScheduledTarget>) => (
+    classifyScheduledTarget(...args)
+  )
+  fakes.resolveAuditPriceCaps = (_config: unknown, models: string[]) => ({
+    caps: new Map(models.map((name) => [name, {
+      model: name, source: 'configured', ratio: 1, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 },
+    }])),
+    unpriced: new Map(),
+  })
+  const realNow = Date.now
+  const runAt = async (offsetSeconds: number, confirm = false) => {
+    Date.now = () => realNow() + offsetSeconds * 1_000
+    try {
+      return await scenario.run(confirm ? { confirm: true } : {})
+    } finally {
+      Date.now = realNow
+    }
+  }
+  try {
+    // Round 1: first-look close call whose extra questions are interrupted -> pending_extension keeps window open.
+    scenario.snapshots = [snapshot([offering(priced(1.5, 3), Date.now())])]
+    scenario.firstResult = closeCallResult
+    let audits = 0
+    scenario.audit = async () => {
+      audits += 1
+      if (audits > 1) throw new Error('the extension was interrupted')
+    }
+    await runAt(0)
+    const pending = (await loadEpochState(scenario.evidenceDir, EPOCH)).cells.get(epochCellKey(model, peerId))
+    assert.equal(pending?.state, 'pending_extension')
+    assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, model))?.state, 'open')
+
+    // Advance past retry spacing so the retry give-up check is due.
+    const step = SELLER_RETRY_SPACING_SECONDS + 60
+    for (const manifest of await runManifests(scenario)) {
+      const path = join(scenario.evidenceDir, 'runs', `${manifest.runId}.json`)
+      const back = (time: string) => new Date(Date.parse(time) - step * 1_000).toISOString()
+      await writeFile(path, JSON.stringify({ ...manifest, startedAt: back(manifest.startedAt), completedAt: back(manifest.completedAt) }))
+    }
+
+    // Round 2: a live DIFF report arrives for this seller (superseding the first-look close call), and ONLY the native
+    // Messages offer rises above the cap while Chat stays within it. Even if enrollment runs (no question set cached),
+    // the stale extension must NOT keep enrollment or the audit window open once the retry is due.
+    scenario.log.length = 0
+    scenario.questionSets.delete(model)
+    scenario.confirmations = [{ model, agentId: '5' }]
+    scenario.confirmationsWaitOnDiff = true
+    scenario.firstReportedAt = Math.floor(Date.now() / 1_000) - 7_200
+    scenario.audit = async () => undefined
+    scenario.snapshots = [snapshot([offering(priced(5, 20), Date.now() + step * 1_000)])]
+    await runAt(step, true)
+    if ((await readAuditWindow(scenario.evidenceDir, EPOCH, model))?.state !== 'closed') await runAt(step + 60, true)
+
+    const giveUps = await readRetryGiveUps(scenario.evidenceDir, EPOCH)
+    assert.ok(giveUps.some((entry) => entry.model === model && entry.peerId === peerId), `expected stale extension to be given up: ${JSON.stringify(giveUps)}`)
+    assert.ok(!scenario.log.includes(`build ${model}`), `superseded extension must not trigger enrollment build: ${JSON.stringify(scenario.log)}`)
+    assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, model))?.state, 'closed', 'superseded extension must not keep the audit window open')
+  } finally {
+    setAuditedModelsForTesting({
+      'model-a': { upstreamModel: 'vendor/model-a', contrastModels: [] },
+      'model-b': { upstreamModel: 'vendor/model-b', contrastModels: [] },
+    })
+  }
+}))
+
+test('a repair retaining clean billing evidence survives a native-only price rise across retry give-up, planning, and enrollment, while discarded billing still enforces the native cap', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const realModelRun = '../../../verifier/model-run.js?real'
+  const { classifyScheduledTarget, classifyVerificationTargetServices } = await import(realModelRun) as typeof import('../../../verifier/model-run.js')
+  const { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } = await import('@antseed/node')
+  const model = 'claude-a'
+  setAuditedModelsForTesting({ [model]: { upstreamModel: `vendor/${model}`, contrastModels: [] } })
+  scenario.questionSets.add(model)
+  const peerId = 'aa'.repeat(20)
+  const priced = (input: number, output: number) => ({
+    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
+    services: { [model]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+  })
+  const offering = (messages: ReturnType<typeof priced>, lastSeen: number) => ({
+    peerId, displayName: null, lastSeen, onChainAgentId: 5, models: [model], refusedModels: [],
+    providers: ['openai-compat', 'anthropic'],
+    capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
+    reputationScore: 90,
+    providerPricing: { 'openai-compat': priced(1, 2), anthropic: messages },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+  }) as unknown as PeerInfo
+  const cleanBillingRecord = {
+    rule: { id: 'billing-v1' },
+    outcome: 'clean',
+    reason: null,
+    service: model,
+    protocols: ['anthropic-messages'],
+    variant: 'messages+cc',
+    pricing: null,
+    thinking: null,
+    reasoningUnsuppressed: true,
+    reference: { seed: '0123456789abcdef', asks: [], count: 6000, firstCallCached: 0, failure: null },
+    sessions: [],
+    answers: [],
+    judgement: { outcome: 'clean', diffFindings: [] },
+  }
+  const fakes = fakeHolder.laneFakes as Record<string, unknown>
+  fakes.classifyVerificationTargetServices = (...args: Parameters<typeof classifyVerificationTargetServices>) => (
+    classifyVerificationTargetServices(...args)
+  )
+  fakes.classifyScheduledTarget = (...args: Parameters<typeof classifyScheduledTarget>) => (
+    classifyScheduledTarget(...args)
+  )
+  fakes.resolveAuditPriceCaps = (_config: unknown, models: string[]) => ({
+    caps: new Map(models.map((name) => [name, {
+      model: name, source: 'configured', ratio: 1, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 },
+    }])),
+    unpriced: new Map(),
+  })
+  const storedEvidence = new Map<string, Record<string, unknown>>()
+  fakes.verifyProxyAuditEvidenceFile = (path: string) => {
+    const custom = storedEvidence.get(path)
+    if (custom) return custom
+    if (!basename(path).startsWith('first-audit-')) throw new Error(`no evidence at ${path}`)
+    return {
+      target: { peerId, service: model },
+      reference: { referenceId: `first-reference:${basename(path)}`, queryProfileHash: FIXTURE_QUERY_PROFILE_HASH, probes: [{ id: 'p1' }] },
+      exchanges: [],
+      createdAt: new Date().toISOString(),
+      tests: 'all-tests-v1',
+    }
+  }
+  scenario.reservation = () => ({
+    retired: false,
+    reference: {
+      referenceId: `first-reference:first-audit-${model}-${peerId}.json`,
+      queryProfile: FIXTURE_QUERY_PROFILE,
+      probes: [{ id: 'p1' }],
+      epoch: EPOCH,
+      serviceAliases: [],
+    },
+  })
+  const realNow = Date.now
+  const runAt = async (offsetSeconds: number, confirm = false) => {
+    Date.now = () => realNow() + offsetSeconds * 1_000
+    try {
+      return await scenario.run(confirm ? { confirm: true } : {})
+    } finally {
+      Date.now = realNow
+    }
+  }
+  const step = SELLER_RETRY_SPACING_SECONDS + 60
+  const ageManifests = async () => {
+    for (const manifest of await runManifests(scenario)) {
+      const path = join(scenario.evidenceDir, 'runs', `${manifest.runId}.json`)
+      const back = (time: string) => new Date(Date.parse(time) - step * 1_000).toISOString()
+      await writeFile(path, JSON.stringify({ ...manifest, startedAt: back(manifest.startedAt), completedAt: back(manifest.completedAt) }))
+    }
+  }
+  try {
+    // Round 1: incomplete questions (UNDETERMINED retry) with clean billing retained in verified evidence.
+    const evidencePath = join(scenario.evidenceDir, `first-audit-${model}-${peerId}.json`)
+    storedEvidence.set(evidencePath, {
+      target: { peerId, service: model },
+      reference: { referenceId: `first-reference:first-audit-${model}-${peerId}.json`, queryProfileHash: FIXTURE_QUERY_PROFILE_HASH, probes: [{ id: 'p1' }] },
+      exchanges: [],
+      createdAt: new Date().toISOString(),
+      tests: 'all-tests-v1',
+      billing: cleanBillingRecord,
+    })
+    scenario.snapshots = [snapshot([offering(priced(1.5, 3), Date.now())])]
+    scenario.firstResult = (rowModel, rowPeer) => ({
+      peerId: rowPeer, displayName: null, agentId: '5', service: rowModel, status: 'UNDETERMINED',
+      questionsStatus: 'UNDETERMINED',
+      reason: 'incomplete question batches',
+      outcomeReason: { code: 'request_timeout', summary: 'incomplete question batches', retryable: true, source: 'seller', affectedBatchCount: 1, totalBatchCount: 10, nextAction: 'retry' },
+      probeCount: 100, parsedProbeCount: 10, correctProbeCount: 10, incorrectProbeCount: 0, correctRate: 1,
+      requestCount: 1, cost: emptyAuditCostSummary(),
+      evidencePath, evidenceHash: '0x1234',
+      billing: { rule: 'billing-v1', outcome: 'clean', protocol: 'messages+cc', path: '/v1/messages', breakpointsDropped: false, diffFindings: [] },
+    })
+    await runAt(0)
+    await ageManifests()
+
+    // Round 2 (retry give-up + planning + enrollment): ONLY native Messages rises above cap ($5/$20 > $2/$4) while Chat stays within cap ($1/$2).
+    // Delete the question set so enrollment (`buildQuestionSet`) must also decide eligibility for this retained-billing repair!
+    scenario.log.length = 0
+    scenario.questionSets.delete(model)
+    scenario.build = async (builtModel) => { scenario.questionSets.add(builtModel) }
+    scenario.snapshots = [snapshot([offering(priced(5, 20), Date.now() + step * 1_000)])]
+    scenario.firstResult = (rowModel, rowPeer) => ({
+      peerId: rowPeer, displayName: null, agentId: '5', service: rowModel, status: 'SAME',
+      questionsStatus: 'SAME', reason: null, outcomeReason: null,
+      probeCount: 100, parsedProbeCount: 100, correctProbeCount: 100, incorrectProbeCount: 0, correctRate: 1,
+      requestCount: 10, cost: emptyAuditCostSummary(),
+      evidencePath, evidenceHash: '0x1234',
+      billing: { rule: 'billing-v1', outcome: 'clean', protocol: 'messages+cc', path: '/v1/messages', breakpointsDropped: false, diffFindings: [] },
+    })
+    await runAt(step)
+
+    const giveUps = await readRetryGiveUps(scenario.evidenceDir, EPOCH)
+    assert.deepEqual(giveUps, [], `repair retaining clean billing must not be given up on native-only price rise: ${JSON.stringify(giveUps)}`)
+    assert.ok(scenario.log.includes(`build ${model}`), `enrollment must still build question set for retained-billing repair: ${JSON.stringify(scenario.log)}`)
+    assert.ok(scenario.log.some((entry) => entry.startsWith(`audit ${model} aa`)), `planner must schedule retained-billing repair instead of skipping: ${JSON.stringify(scenario.log)}`)
+  } finally {
+    setAuditedModelsForTesting({
+      'model-a': { upstreamModel: 'vendor/model-a', contrastModels: [] },
+      'model-b': { upstreamModel: 'vendor/model-b', contrastModels: [] },
+    })
+  }
+}))
+
+test('a repair whose carried billing record is discarded for a live confirmation still enforces the native billing price cap across give-up, planning, and enrollment', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const realModelRun = '../../../verifier/model-run.js?real'
+  const { classifyScheduledTarget, classifyVerificationTargetServices } = await import(realModelRun) as typeof import('../../../verifier/model-run.js')
+  const { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } = await import('@antseed/node')
+  const model = 'claude-a'
+  setAuditedModelsForTesting({ [model]: { upstreamModel: `vendor/${model}`, contrastModels: [] } })
+  scenario.questionSets.add(model)
+  const peerId = 'aa'.repeat(20)
+  const priced = (input: number, output: number) => ({
+    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
+    services: { [model]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+  })
+  const offering = (messages: ReturnType<typeof priced>, lastSeen: number) => ({
+    peerId, displayName: null, lastSeen, onChainAgentId: 5, models: [model], refusedModels: [],
+    providers: ['openai-compat', 'anthropic'],
+    capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
+    reputationScore: 90,
+    providerPricing: { 'openai-compat': priced(1, 2), anthropic: messages },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+  }) as unknown as PeerInfo
+  const cleanBillingRecord = {
+    rule: { id: 'billing-v1' }, outcome: 'clean', reason: null, service: model,
+    protocols: ['anthropic-messages'], variant: 'messages+cc', pricing: null, thinking: null, reasoningUnsuppressed: true,
+    reference: { seed: '0123456789abcdef', asks: [], count: 6000, firstCallCached: 0, failure: null },
+    sessions: [], answers: [], judgement: { outcome: 'clean', diffFindings: [] },
+  }
+  const fakes = fakeHolder.laneFakes as Record<string, unknown>
+  fakes.classifyVerificationTargetServices = (...args: Parameters<typeof classifyVerificationTargetServices>) => (
+    classifyVerificationTargetServices(...args)
+  )
+  fakes.classifyScheduledTarget = (...args: Parameters<typeof classifyScheduledTarget>) => (
+    classifyScheduledTarget(...args)
+  )
+  fakes.resolveAuditPriceCaps = (_config: unknown, models: string[]) => ({
+    caps: new Map(models.map((name) => [name, {
+      model: name, source: 'configured', ratio: 1, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 },
+    }])),
+    unpriced: new Map(),
+  })
+  const evidencePath = join(scenario.evidenceDir, `first-audit-${model}-${peerId}.json`)
+  fakes.verifyProxyAuditEvidenceFile = (path: string) => ({
+    target: { peerId, service: model },
+    reference: { referenceId: `first-reference:${basename(path)}`, queryProfileHash: FIXTURE_QUERY_PROFILE_HASH, probes: [{ id: 'p1' }] },
+    exchanges: [], createdAt: new Date().toISOString(), tests: 'all-tests-v1', billing: cleanBillingRecord,
+  })
+  scenario.reservation = () => ({
+    retired: false,
+    reference: {
+      referenceId: `first-reference:first-audit-${model}-${peerId}.json`,
+      queryProfile: FIXTURE_QUERY_PROFILE, probes: [{ id: 'p1' }], epoch: EPOCH, serviceAliases: [],
+    },
+  })
+  const realNow = Date.now
+  const runAt = async (offsetSeconds: number, confirm = false) => {
+    Date.now = () => realNow() + offsetSeconds * 1_000
+    try { return await scenario.run(confirm ? { confirm: true } : {}) } finally { Date.now = realNow }
+  }
+  const step = SELLER_RETRY_SPACING_SECONDS + 60
+  try {
+    // Round 1: first-look UNDETERMINED with clean billing.
+    scenario.snapshots = [snapshot([offering(priced(1.5, 3), Date.now())])]
+    scenario.firstResult = (rowModel, rowPeer) => ({
+      peerId: rowPeer, displayName: null, agentId: '5', service: rowModel, status: 'UNDETERMINED',
+      questionsStatus: 'UNDETERMINED', reason: 'incomplete question batches',
+      outcomeReason: { code: 'request_timeout', summary: 'incomplete question batches', retryable: true, source: 'seller', affectedBatchCount: 1, totalBatchCount: 10, nextAction: 'retry' },
+      probeCount: 100, parsedProbeCount: 10, correctProbeCount: 10, incorrectProbeCount: 0, correctRate: 1,
+      requestCount: 1, cost: emptyAuditCostSummary(), evidencePath, evidenceHash: '0x1234',
+      billing: { rule: 'billing-v1', outcome: 'clean', protocol: 'messages+cc', path: '/v1/messages', breakpointsDropped: false, diffFindings: [] },
+    })
+    await runAt(0)
+    for (const manifest of await runManifests(scenario)) {
+      const path = join(scenario.evidenceDir, 'runs', `${manifest.runId}.json`)
+      const back = (time: string) => new Date(Date.parse(time) - step * 1_000).toISOString()
+      await writeFile(path, JSON.stringify({ ...manifest, startedAt: back(manifest.startedAt), completedAt: back(manifest.completedAt) }))
+    }
+    // Round 2: a live DIFF confirmation supersedes the first look (so first-look billing will be discarded) AND native Messages rises above cap.
+    scenario.log.length = 0
+    scenario.questionSets.delete(model)
+    scenario.confirmations = [{ model, agentId: '5' }]
+    scenario.confirmationsWaitOnDiff = true
+    scenario.firstReportedAt = Math.floor(Date.now() / 1_000) - 7_200
+    scenario.snapshots = [snapshot([offering(priced(5, 20), Date.now() + step * 1_000)])]
+    await runAt(step, true)
+    const giveUps = await readRetryGiveUps(scenario.evidenceDir, EPOCH)
+    assert.ok(giveUps.some((entry) => entry.model === model && entry.peerId === peerId), `first-look billing cannot exempt a live confirmation from native price cap: ${JSON.stringify(giveUps)}`)
+    assert.ok(!scenario.log.includes(`build ${model}`), `must not enroll when billing must rerun above native cap: ${JSON.stringify(scenario.log)}`)
+    assert.ok(!scenario.log.some((entry) => entry.startsWith(`audit ${model} aa`)), `must not schedule when billing must rerun above native cap: ${JSON.stringify(scenario.log)}`)
+  } finally {
+    setAuditedModelsForTesting({
+      'model-a': { upstreamModel: 'vendor/model-a', contrastModels: [] },
+      'model-b': { upstreamModel: 'vendor/model-b', contrastModels: [] },
+    })
+  }
+}))
+
+test('unsupported or unknown buyer nativeProtocolOnly skips the native billing price gate across retry give-up, planning, and enrollment while keeping the Chat price gate', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const realModelRun = '../../../verifier/model-run.js?real'
+  const { classifyScheduledTarget, classifyVerificationTargetServices } = await import(realModelRun) as typeof import('../../../verifier/model-run.js')
+  const { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } = await import('@antseed/node')
+  const model = 'claude-a'
+  setAuditedModelsForTesting({ [model]: { upstreamModel: `vendor/${model}`, contrastModels: [] } })
+  scenario.questionSets.add(model)
+  const peerId = 'aa'.repeat(20)
+  const priced = (input: number, output: number) => ({
+    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
+    services: { [model]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+  })
+  const offering = (chat: ReturnType<typeof priced>, messages: ReturnType<typeof priced>, lastSeen: number) => ({
+    peerId, displayName: null, lastSeen, onChainAgentId: 5, models: [model], refusedModels: [],
+    providers: ['openai-compat', 'anthropic'],
+    capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
+    reputationScore: 90,
+    providerPricing: { 'openai-compat': chat, anthropic: messages },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+  }) as unknown as PeerInfo
+  const fakes = fakeHolder.laneFakes as Record<string, unknown>
+  fakes.classifyVerificationTargetServices = (...args: Parameters<typeof classifyVerificationTargetServices>) => (
+    classifyVerificationTargetServices(...args)
+  )
+  fakes.classifyScheduledTarget = (...args: Parameters<typeof classifyScheduledTarget>) => (
+    classifyScheduledTarget(...args)
+  )
+  fakes.resolveAuditPriceCaps = (_config: unknown, models: string[]) => ({
+    caps: new Map(models.map((name) => [name, {
+      model: name, source: 'configured', ratio: 1, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 },
+    }])),
+    unpriced: new Map(),
+  })
+  const realNow = Date.now
+  const runAt = async (offsetSeconds: number, opts: Record<string, unknown> = {}) => {
+    Date.now = () => realNow() + offsetSeconds * 1_000
+    try { return await scenario.run(opts as never) } finally { Date.now = realNow }
+  }
+  const step = SELLER_RETRY_SPACING_SECONDS + 60
+  try {
+    // Round 1: initial UNDETERMINED retry (NO retained billing record).
+    const evidencePath = join(scenario.evidenceDir, `first-audit-${model}-${peerId}.json`)
+    scenario.snapshots = [{ ...snapshot([offering(priced(1, 2), priced(1.5, 3), Date.now())]), nativeProtocolOnly: false } as ReturnType<typeof snapshot>]
+    scenario.firstResult = (rowModel, rowPeer) => ({
+      peerId: rowPeer, displayName: null, agentId: '5', service: rowModel, status: 'UNDETERMINED',
+      questionsStatus: 'UNDETERMINED', reason: 'timeout',
+      outcomeReason: { code: 'request_timeout', summary: 'timeout', retryable: true, source: 'seller', affectedBatchCount: 1, totalBatchCount: 10, nextAction: 'retry' },
+      probeCount: 100, parsedProbeCount: 10, correctProbeCount: 10, incorrectProbeCount: 0, correctRate: 1,
+      requestCount: 1, cost: emptyAuditCostSummary(), evidencePath, evidenceHash: '0x1234',
+    })
+    await runAt(0)
+    for (const manifest of await runManifests(scenario)) {
+      const path = join(scenario.evidenceDir, 'runs', `${manifest.runId}.json`)
+      const back = (time: string) => new Date(Date.parse(time) - step * 1_000).toISOString()
+      await writeFile(path, JSON.stringify({ ...manifest, startedAt: back(manifest.startedAt), completedAt: back(manifest.completedAt) }))
+    }
+
+    // Round 2: buyer does NOT support nativeProtocolOnly (false), Chat stays in cap ($1/$2), native Messages is above cap ($5/$20).
+    // Retry must NOT be given up, enrollment must still run, and the Chat audit must still run.
+    scenario.log.length = 0
+    scenario.questionSets.delete(model)
+    scenario.build = async (builtModel) => { scenario.questionSets.add(builtModel) }
+    scenario.snapshots = [{ ...snapshot([offering(priced(1, 2), priced(5, 20), Date.now() + step * 1_000)]), nativeProtocolOnly: false } as ReturnType<typeof snapshot>]
+    scenario.firstResult = (rowModel, rowPeer) => ({
+      peerId: rowPeer, displayName: null, agentId: '5', service: rowModel, status: 'SAME',
+      questionsStatus: 'SAME', reason: null, outcomeReason: null,
+      probeCount: 100, parsedProbeCount: 100, correctProbeCount: 100, incorrectProbeCount: 0, correctRate: 1,
+      requestCount: 10, cost: emptyAuditCostSummary(), evidencePath, evidenceHash: '0x1234',
+    })
+    await runAt(step)
+
+    const giveUps = await readRetryGiveUps(scenario.evidenceDir, EPOCH)
+    assert.deepEqual(giveUps, [], `unsupported buyer must not give up retry on native-only price rise: ${JSON.stringify(giveUps)}`)
+    assert.ok(scenario.log.includes(`build ${model}`), `unsupported buyer must still enroll for in-cap Chat offer: ${JSON.stringify(scenario.log)}`)
+    assert.ok(scenario.log.some((entry) => entry.startsWith(`audit ${model} aa`)), `unsupported buyer must still run Chat audit: ${JSON.stringify(scenario.log)}`)
+
+    // Also verify unknown buyer capability (`nativeProtocolOnly: undefined`) skips the native gate while keeping the Chat price gate unconditional.
+    const modelUnknown = 'claude-b'
+    const modelChatCap = 'claude-c'
+    setAuditedModelsForTesting({
+      [modelUnknown]: { upstreamModel: `vendor/${modelUnknown}`, contrastModels: [] },
+      [modelChatCap]: { upstreamModel: `vendor/${modelChatCap}`, contrastModels: [] },
+    })
+    scenario.questionSets.add(modelUnknown)
+    scenario.questionSets.add(modelChatCap)
+    const offeringFor = (targetModel: string, chat: { input: number; output: number }, messages: { input: number; output: number }, lastSeen: number) => ({
+      peerId, displayName: null, lastSeen, onChainAgentId: 5, models: [targetModel], refusedModels: [],
+      providers: ['openai-compat', 'anthropic'],
+      capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
+      reputationScore: 90,
+      providerPricing: {
+        'openai-compat': { defaults: { inputUsdPerMillion: chat.input, outputUsdPerMillion: chat.output }, services: { [targetModel]: { inputUsdPerMillion: chat.input, outputUsdPerMillion: chat.output } } },
+        anthropic: { defaults: { inputUsdPerMillion: messages.input, outputUsdPerMillion: messages.output }, services: { [targetModel]: { inputUsdPerMillion: messages.input, outputUsdPerMillion: messages.output } } },
+      },
+      providerServiceApiProtocols: {
+        'openai-compat': { services: { [targetModel]: ['openai-chat-completions'] } },
+        anthropic: { services: { [targetModel]: ['anthropic-messages'] } },
+      },
+    }) as unknown as PeerInfo
+
+    scenario.log.length = 0
+    const unknownSnap = { ...snapshot([offeringFor(modelUnknown, { input: 1, output: 2 }, { input: 5, output: 20 }, Date.now())]) }
+    delete unknownSnap.nativeProtocolOnly
+    scenario.snapshots = [unknownSnap]
+    await runAt(0)
+    assert.ok(scenario.log.some((entry) => entry.startsWith(`audit ${modelUnknown} aa`)), `unknown buyer must still run Chat audit: ${JSON.stringify(scenario.log)}`)
+
+    scenario.log.length = 0
+    scenario.snapshots = [snapshot([offeringFor(modelChatCap, { input: 5, output: 20 }, { input: 5, output: 20 }, Date.now())], false)]
+    await runAt(0)
+    assert.ok(!scenario.log.some((entry) => entry.startsWith(`audit ${modelChatCap} aa`)), `Chat price gate must remain unconditional on unsupported buyer: ${JSON.stringify(scenario.log)}`)
+  } finally {
+    setAuditedModelsForTesting({
+      'model-a': { upstreamModel: 'vendor/model-a', contrastModels: [] },
+      'model-b': { upstreamModel: 'vendor/model-b', contrastModels: [] },
+    })
+  }
+}))
+
+test('--resume-run uses epoch-wide retry evidence for epoch-wide give-up decisions so another manifest\'s retained-billing retry is not given up', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const realModelRun = '../../../verifier/model-run.js?real'
+  const { classifyScheduledTarget, classifyVerificationTargetServices } = await import(realModelRun) as typeof import('../../../verifier/model-run.js')
+  const { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } = await import('@antseed/node')
+  const model = 'claude-a'
+  setAuditedModelsForTesting({ [model]: { upstreamModel: `vendor/${model}`, contrastModels: [] } })
+  scenario.questionSets.add(model)
+  const peerA = 'aa'.repeat(20)
+  const peerB = 'bb'.repeat(20)
+  const priced = (input: number, output: number) => ({
+    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
+    services: { [model]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+  })
+  const offering = (peerId: string, agentId: number, messages: ReturnType<typeof priced>, lastSeen: number) => ({
+    peerId, displayName: null, lastSeen, onChainAgentId: agentId, models: [model], refusedModels: [],
+    providers: ['openai-compat', 'anthropic'],
+    capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
+    reputationScore: 90,
+    providerPricing: { 'openai-compat': priced(1, 2), anthropic: messages },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+  }) as unknown as PeerInfo
+  const cleanBillingRecord = {
+    rule: { id: 'billing-v1' }, outcome: 'clean', reason: null, service: model,
+    protocols: ['anthropic-messages'], variant: 'messages+cc', pricing: null, thinking: null, reasoningUnsuppressed: true,
+    reference: { seed: '0123456789abcdef', asks: [], count: 6000, firstCallCached: 0, failure: null },
+    sessions: [], answers: [], judgement: { outcome: 'clean', diffFindings: [] },
+  }
+  const fakes = fakeHolder.laneFakes as Record<string, unknown>
+  fakes.classifyVerificationTargetServices = (...args: Parameters<typeof classifyVerificationTargetServices>) => (
+    classifyVerificationTargetServices(...args)
+  )
+  fakes.classifyScheduledTarget = (...args: Parameters<typeof classifyScheduledTarget>) => (
+    classifyScheduledTarget(...args)
+  )
+  fakes.resolveAuditPriceCaps = (_config: unknown, models: string[]) => ({
+    caps: new Map(models.map((name) => [name, {
+      model: name, source: 'configured', ratio: 1, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 },
+    }])),
+    unpriced: new Map(),
+  })
+  const evidencePathA = join(scenario.evidenceDir, `first-audit-${model}-${peerA}.json`)
+  const evidencePathB = join(scenario.evidenceDir, `first-audit-${model}-${peerB}.json`)
+  const sharedRefId = `first-reference:first-audit-${model}.json`
+  const storedEvidence = new Map<string, Record<string, unknown>>([
+    [evidencePathA, {
+      target: { peerId: peerA, service: model },
+      reference: { referenceId: sharedRefId, queryProfileHash: FIXTURE_QUERY_PROFILE_HASH, probes: [{ id: 'p1' }] },
+      exchanges: [], createdAt: new Date().toISOString(), tests: 'all-tests-v1',
+    }],
+    [evidencePathB, {
+      target: { peerId: peerB, service: model },
+      reference: { referenceId: sharedRefId, queryProfileHash: FIXTURE_QUERY_PROFILE_HASH, probes: [{ id: 'p1' }] },
+      exchanges: [], createdAt: new Date().toISOString(), tests: 'all-tests-v1',
+      billing: cleanBillingRecord,
+    }],
+  ])
+  fakes.verifyProxyAuditEvidenceFile = (path: string) => {
+    const custom = storedEvidence.get(path)
+    if (custom) return custom
+    throw new Error(`no evidence at ${path}`)
+  }
+  scenario.reservation = () => ({
+    retired: false,
+    reference: {
+      referenceId: sharedRefId,
+      queryProfile: FIXTURE_QUERY_PROFILE, probes: [{ id: 'p1' }], epoch: EPOCH, serviceAliases: [],
+    },
+  })
+  const realNow = Date.now
+  const runAt = async (offsetSeconds: number, opts: Record<string, unknown> = {}) => {
+    Date.now = () => realNow() + offsetSeconds * 1_000
+    try { return await scenario.run(opts as never) } finally { Date.now = realNow }
+  }
+  const step = SELLER_RETRY_SPACING_SECONDS + 60
+  const ageManifests = async () => {
+    for (const manifest of await runManifests(scenario)) {
+      const path = join(scenario.evidenceDir, 'runs', `${manifest.runId}.json`)
+      const back = (time: string) => new Date(Date.parse(time) - step * 1_000).toISOString()
+      await writeFile(path, JSON.stringify({ ...manifest, startedAt: back(manifest.startedAt), completedAt: back(manifest.completedAt) }))
+    }
+  }
+  try {
+    // Round 1 (Manifest 1): opens window with peerA and peerB; neither has billing yet (peerB has evidencePathB1 without billing).
+    const evidencePathB1 = join(scenario.evidenceDir, `first-audit-${model}-${peerB}-m1.json`)
+    storedEvidence.set(evidencePathB1, {
+      target: { peerId: peerB, service: model },
+      reference: { referenceId: sharedRefId, queryProfileHash: FIXTURE_QUERY_PROFILE_HASH, probes: [{ id: 'p1' }] },
+      exchanges: [], createdAt: new Date().toISOString(), tests: 'all-tests-v1',
+    })
+    scenario.snapshots = [snapshot([offering(peerA, 5, priced(1.5, 3), Date.now()), offering(peerB, 6, priced(1.5, 3), Date.now())], true)]
+    scenario.firstResult = (rowModel, rowPeer) => ({
+      peerId: rowPeer, displayName: null, agentId: rowPeer === peerA ? '5' : '6', service: rowModel, status: 'UNDETERMINED',
+      questionsStatus: 'UNDETERMINED', reason: 'timeout',
+      outcomeReason: { code: 'request_timeout', summary: 'timeout', retryable: true, source: 'seller', affectedBatchCount: 1, totalBatchCount: 10, nextAction: 'retry' },
+      probeCount: 100, parsedProbeCount: 10, correctProbeCount: 10, incorrectProbeCount: 0, correctRate: 1,
+      requestCount: 1, cost: emptyAuditCostSummary(),
+      evidencePath: rowPeer === peerA ? evidencePathA : evidencePathB1, evidenceHash: '0x1234',
+    })
+    await runAt(0)
+    const manifestsAfter1 = await runManifests(scenario)
+    assert.equal(manifestsAfter1.length, 1)
+    const manifest1 = manifestsAfter1[0]!
+
+    // Age Manifest 1 past retry spacing so Round 2 retries peerB into a separate Manifest 2 with retained valid billing evidence.
+    await ageManifests()
+    scenario.snapshots = [snapshot([offering(peerA, 5, priced(1.5, 3), Date.now() + step * 1_000), offering(peerB, 6, priced(1.5, 3), Date.now() + step * 1_000)], true)]
+    scenario.firstResult = (rowModel, rowPeer) => ({
+      peerId: rowPeer, displayName: null, agentId: '6', service: rowModel, status: 'UNDETERMINED',
+      questionsStatus: 'UNDETERMINED', reason: 'buyer proxy restarted',
+      outcomeReason: { code: 'buyer_proxy_error', summary: 'buyer proxy restarted', retryable: true, source: 'auditor', affectedBatchCount: 1, totalBatchCount: 10, nextAction: 'retry' },
+      probeCount: 100, parsedProbeCount: 10, correctProbeCount: 10, incorrectProbeCount: 0, correctRate: 1,
+      requestCount: 1, cost: emptyAuditCostSummary(),
+      evidencePath: evidencePathB, evidenceHash: '0x1234',
+      billing: { rule: 'billing-v1', outcome: 'clean', protocol: 'messages+cc', path: '/v1/messages', breakpointsDropped: false, diffFindings: [] },
+    })
+    await runAt(step, { peer: peerB })
+    const manifestsAfter2 = await runManifests(scenario)
+    assert.equal(manifestsAfter2.length, 2, 'Round 2 must record peerB retained-billing retry in a separate manifest')
+
+    // Age manifests again so peerB's retry in Manifest 2 is due.
+    await ageManifests()
+
+    // Round 3: `--resume-run manifest1.runId --peer peerA` while peerB's native Messages offer rose above cap ($5/$20) and Chat stays in cap ($1/$2).
+    // Manifest 1 does NOT have peerB's retained billing from Manifest 2, so the epoch give-up sweep MUST read epoch-wide evidence and NOT give up peerB!
+    scenario.snapshots = [snapshot([offering(peerA, 5, priced(1.5, 3), Date.now() + step * 2 * 1_000), offering(peerB, 6, priced(5, 20), Date.now() + step * 2 * 1_000)], true)]
+    scenario.firstResult = (rowModel, rowPeer) => ({
+      peerId: rowPeer, displayName: null, agentId: rowPeer === peerA ? '5' : '6', service: rowModel, status: 'SAME',
+      questionsStatus: 'SAME', reason: null, outcomeReason: null,
+      probeCount: 100, parsedProbeCount: 100, correctProbeCount: 100, incorrectProbeCount: 0, correctRate: 1,
+      requestCount: 10, cost: emptyAuditCostSummary(),
+      evidencePath: rowPeer === peerA ? evidencePathA : evidencePathB, evidenceHash: '0x1234',
+    })
+    await runAt(step * 2, { resumeRun: manifest1.runId, peer: peerA })
+
+    const giveUps = await readRetryGiveUps(scenario.evidenceDir, EPOCH)
+    assert.ok(!giveUps.some((entry) => entry.model === model && entry.peerId === peerB), `peerB's retained-billing retry in another manifest must not be given up during --resume-run: ${JSON.stringify(giveUps)}`)
+    assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, model))?.state, 'open', 'audit window must not close while peerB still has an eligible due retry')
+  } finally {
+    setAuditedModelsForTesting({
+      'model-a': { upstreamModel: 'vendor/model-a', contrastModels: [] },
+      'model-b': { upstreamModel: 'vendor/model-b', contrastModels: [] },
+    })
+  }
+}))
+
+test('post-enrollment refresh rechecks buyer nativeProtocolOnly when buyer PID or URL changes, in both directions', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const realModelRun = '../../../verifier/model-run.js?real'
+  const { classifyScheduledTarget, classifyVerificationTargetServices } = await import(realModelRun) as typeof import('../../../verifier/model-run.js')
+  const { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } = await import('@antseed/node')
+  const model = 'claude-a'
+  setAuditedModelsForTesting({ [model]: { upstreamModel: `vendor/${model}`, contrastModels: [] } })
+  const peerA = 'aa'.repeat(20)
+  const peerB = 'bb'.repeat(20)
+  const priced = (input: number, output: number) => ({
+    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
+    services: { [model]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+  })
+  const offering = (peerId: string, messages: ReturnType<typeof priced>) => ({
+    peerId, displayName: null, lastSeen: Date.now(), models: [model], refusedModels: [],
+    providers: ['openai-compat', 'anthropic'],
+    capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
+    reputationScore: 90,
+    providerPricing: { 'openai-compat': priced(1, 2), anthropic: messages },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+  }) as unknown as PeerInfo
+  const fakes = fakeHolder.laneFakes as Record<string, unknown>
+  fakes.classifyVerificationTargetServices = (...args: Parameters<typeof classifyVerificationTargetServices>) => (
+    classifyVerificationTargetServices(...args)
+  )
+  fakes.classifyScheduledTarget = (...args: Parameters<typeof classifyScheduledTarget>) => (
+    classifyScheduledTarget(...args)
+  )
+  fakes.resolveAuditPriceCaps = (_config: unknown, models: string[]) => ({
+    caps: new Map(models.map((name) => [name, {
+      model: name, source: 'configured', ratio: 1, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 },
+    }])),
+    unpriced: new Map(),
+  })
+
+  try {
+    // Direction 1: supported (true, pid 101, port 8377) -> unsupported replacement (false, pid 202, port 8378).
+    // After enrollment, peerA's native Messages price rises above cap while Chat stays in cap: replacement buyer
+    // does not support native-only billing, so lane replanning must skip the native gate AND create NO billing screen.
+    scenario.questionSets.clear()
+    scenario.build = async (builtModel) => { scenario.questionSets.add(builtModel) }
+    const initialSupported = { ...snapshot([offering(peerA, priced(1.5, 3))], true), pid: 101, baseUrl: 'http://127.0.0.1:8377' }
+    const replacementUnsupported = { ...snapshot([offering(peerA, priced(5, 20))], false), pid: 202, baseUrl: 'http://127.0.0.1:8378' }
+    let reads = 0
+    const snapshotCalls: Array<{ options?: Record<string, unknown> }> = []
+    fakes.loadBuyerProxySnapshot = async (_dataDir: string, options?: Record<string, unknown>) => {
+      snapshotCalls.push({ options })
+      reads += 1
+      return reads === 1 ? initialSupported : replacementUnsupported
+    }
+    const auditedContexts1: Array<{ peerId: string; proxy: ReturnType<typeof snapshot>; hasBilling: boolean }> = []
+    scenario.audit = async (_m, peerId, context) => {
+      const ctx = context as { proxy: ReturnType<typeof snapshot>; billing?: unknown }
+      auditedContexts1.push({ peerId, proxy: ctx.proxy, hasBilling: ctx.billing !== undefined })
+    }
+    await scenario.run({ fresh: true })
+    assert.equal(auditedContexts1.length, 1, `unsupported replacement must skip native price gate and still audit Chat: ${JSON.stringify(auditedContexts1)}`)
+    assert.equal(auditedContexts1[0]!.proxy.pid, 202)
+    assert.equal(auditedContexts1[0]!.proxy.baseUrl, 'http://127.0.0.1:8378')
+    assert.equal(auditedContexts1[0]!.proxy.nativeProtocolOnly, false)
+    assert.equal(auditedContexts1[0]!.hasBilling, false, 'unsupported replacement buyer must not receive a billing screen')
+    assert.notEqual(snapshotCalls[1]?.options?.['probeNativeProtocolOnly'], false, 'refresh must not unconditionally disable capability probing')
+
+    // Direction 2: unsupported (false, pid 303, port 8379) -> supported replacement (true, pid 404, port 8380).
+    // Uses a separate model so Direction 1's closed window does not suppress auditing.
+    // Initial snapshot has peerA (in-cap native) and peerB (above-cap native). Replacement buyer supports native-only,
+    // so lane replanning must enforce the native gate (skipping peerB) AND create the billing screen for peerA.
+    const model2 = 'claude-b'
+    setAuditedModelsForTesting({ [model2]: { upstreamModel: `vendor/${model2}`, contrastModels: [] } })
+    const priced2 = (input: number, output: number) => ({
+      defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
+      services: { [model2]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+    })
+    const offering2 = (peerId: string, messages: ReturnType<typeof priced2>) => ({
+      peerId, displayName: null, lastSeen: Date.now(), models: [model2], refusedModels: [],
+      providers: ['openai-compat', 'anthropic'],
+      capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
+      reputationScore: 90,
+      providerPricing: { 'openai-compat': priced2(1, 2), anthropic: messages },
+      providerServiceApiProtocols: {
+        'openai-compat': { services: { [model2]: ['openai-chat-completions'] } },
+        anthropic: { services: { [model2]: ['anthropic-messages'] } },
+      },
+    }) as unknown as PeerInfo
+    scenario.log.length = 0
+    scenario.questionSets.clear()
+    const initialUnsupported = {
+      ...snapshot([offering2(peerA, priced2(1.5, 3)), offering2(peerB, priced2(5, 20))], false),
+      pid: 303, baseUrl: 'http://127.0.0.1:8379',
+    }
+    const replacementSupported = {
+      ...snapshot([offering2(peerA, priced2(1.5, 3)), offering2(peerB, priced2(5, 20))], true),
+      pid: 404, baseUrl: 'http://127.0.0.1:8380',
+    }
+    reads = 0
+    const auditedContexts2: Array<{ peerId: string; proxy: ReturnType<typeof snapshot>; hasBilling: boolean }> = []
+    fakes.loadBuyerProxySnapshot = async () => {
+      reads += 1
+      return reads === 1 ? initialUnsupported : replacementSupported
+    }
+    scenario.audit = async (_m, peerId, context) => {
+      const ctx = context as { proxy: ReturnType<typeof snapshot>; billing?: unknown }
+      auditedContexts2.push({ peerId, proxy: ctx.proxy, hasBilling: ctx.billing !== undefined })
+    }
+    await scenario.run({ fresh: true })
+    assert.deepEqual(
+      auditedContexts2.map((entry) => entry.peerId),
+      [peerA],
+      `supported replacement must enforce native price gate and skip above-cap peerB: ${JSON.stringify(auditedContexts2)}`,
+    )
+    assert.equal(auditedContexts2[0]!.proxy.pid, 404)
+    assert.equal(auditedContexts2[0]!.proxy.baseUrl, 'http://127.0.0.1:8380')
+    assert.equal(auditedContexts2[0]!.proxy.nativeProtocolOnly, true)
+    assert.equal(auditedContexts2[0]!.hasBilling, true, 'supported replacement buyer must create a billing screen')
+  } finally {
+    setAuditedModelsForTesting({
+      'model-a': { upstreamModel: 'vendor/model-a', contrastModels: [] },
+      'model-b': { upstreamModel: 'vendor/model-b', contrastModels: [] },
+    })
+  }
 }))

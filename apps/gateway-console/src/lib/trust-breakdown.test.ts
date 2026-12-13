@@ -10,13 +10,13 @@ describe('trustBreakdownLabel', () => {
   it('ends with the model-check penalty', () => {
     expect(trustBreakdownLabel({ usage: 14, power: 44, identity: { score: 6, kind: 'domain' }, freeModels: null,
       verification: { multiplierBps: 9600, sameCount: 0, diffCount: 1, change: -2.6 } }))
-      .toBe('Usage 14 · Power 44 · Domain 6 · Model checks −3')
+      .toBe('Usage 14 · Power 44 · Domain 6 · Verifier checks −3')
   })
 
   it('ends with the model-check bonus', () => {
     expect(trustBreakdownLabel({ usage: 14, power: 44, identity: null, freeModels: null,
       verification: { multiplierBps: 10_200, sameCount: 9, diffCount: 2, change: 1.2 } }))
-      .toBe('Usage 14 · Power 44 · Model checks +1')
+      .toBe('Usage 14 · Power 44 · Verifier checks +1')
   })
 
   it('shows the history an older buyer daemon still scores', () => {
@@ -33,11 +33,11 @@ describe('trustBreakdownLabel', () => {
 describe('modelChecksEffect', () => {
   it('explains a penalty', () => {
     expect(modelChecksEffect({ multiplierBps: 9600, sameCount: 0, diffCount: 1, change: -2.5 }, 60))
-      .toBe('Model checks found 1 DIFF: it earns 96% of normal points, so the score moved from 62.5 to 60.')
+      .toBe('Verifier checks found 1 DIFF: it earns 96% of normal points, so the score moved from 62.5 to 60.')
   })
 
   it('explains a bonus', () => {
     expect(modelChecksEffect({ multiplierBps: 10_200, sameCount: 9, diffCount: 2, change: 1.2 }, 61.2))
-      .toBe('Model checks found 9 verified, 2 DIFF: it earns 102% of normal points, so the score moved from 60 to 61.2.')
+      .toBe('Verifier checks found 9 verified, 2 DIFF: it earns 102% of normal points, so the score moved from 60 to 61.2.')
   })
 })

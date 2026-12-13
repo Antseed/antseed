@@ -17,18 +17,23 @@
  */
 
 /** The tests of the table: every finding with a record, by the id a verdict attributes it to. */
-export type CountedTestId = 'tokens' | 'output-cap' | 'output-echo' | 'output-offset' | 'flips'
+export type CountedTestId = 'tokens' | 'output-cap' | 'output-echo' | 'output-offset' | 'flips' | 'input-overhead' | 'billing'
 
 /** One test's line of the table. */
 export interface AuditTestRule {
   counts: boolean
   blocksSame: boolean
+  /**
+   * When true, an explicit confirmation of this test's waiting flag cannot clear via the questions-only
+   * `SAME` fallback (`verdictOf` step 3): only the test's own passing repeat clears it.
+   */
+  clearsOnlyByOwnPass?: boolean
 }
 
 /**
- * Today ("if the questions pass and there is no DIFF, call it SAME"): no test blocks a SAME. The pre-check and the echo
- * check's two findings count, so their flags are DIFFs. The cap check and FLIPS do not count: FLIPS flags too many honest
- * sellers to decide a verdict yet, and the cap check is switched off.
+ * Today ("if the questions pass and there is no DIFF, call it SAME"): no test blocks a SAME. The pre-check, the echo
+ * check's two findings, the input overhead check and the billing check count, so their flags are DIFFs. The cap check
+ * and FLIPS do not count: FLIPS flags too many honest sellers to decide a verdict yet, and the cap check is switched off.
  */
 export const AUDIT_TEST_COUNTS: Readonly<Record<CountedTestId, Readonly<AuditTestRule>>> = Object.freeze({
   tokens: Object.freeze({ counts: true, blocksSame: false }),
@@ -36,6 +41,8 @@ export const AUDIT_TEST_COUNTS: Readonly<Record<CountedTestId, Readonly<AuditTes
   'output-echo': Object.freeze({ counts: true, blocksSame: false }),
   'output-offset': Object.freeze({ counts: true, blocksSame: false }),
   flips: Object.freeze({ counts: false, blocksSame: false }),
+  'input-overhead': Object.freeze({ counts: true, blocksSame: false, clearsOnlyByOwnPass: true }),
+  billing: Object.freeze({ counts: true, blocksSame: false }),
 })
 
 const ruleOf = (id: string): Readonly<AuditTestRule> | null => (id in AUDIT_TEST_COUNTS ? AUDIT_TEST_COUNTS[id as CountedTestId] : null)
@@ -54,6 +61,11 @@ export function testCounts(id: string, overrides?: Partial<Record<CountedTestId,
 /** Whether a SAME needs the test passed while it counts and is active (`AuditTestRule.blocksSame`); the questions always do. */
 export function testBlocksSame(id: string): boolean {
   return ruleOf(id)?.blocksSame ?? true
+}
+
+/** Whether an explicit confirmation of this test's flag clears only on its own passing repeat (`AuditTestRule.clearsOnlyByOwnPass`). */
+export function testClearsOnlyByOwnPass(id: string): boolean {
+  return ruleOf(id)?.clearsOnlyByOwnPass === true
 }
 
 /** Why a test the table does not count is not active, as the published `inactive` reason gives it. */

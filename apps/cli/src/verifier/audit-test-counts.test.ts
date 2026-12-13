@@ -6,7 +6,7 @@ import test from 'node:test'
 import { Wallet } from 'ethers'
 import { VERIFIER_VERDICT } from '@antseed/node/payments'
 import { AUDIT_CHECK_IDS, inactiveChecks, readingsOfEvidence, verdictOf, type ActiveTestsInput, type AuditCheckId } from './audit-checks.js'
-import { AUDIT_TEST_COUNTS, notCountedReason, testBlocksSame, testCounts } from './audit-test-counts.js'
+import { AUDIT_TEST_COUNTS, notCountedReason, testBlocksSame, testClearsOnlyByOwnPass, testCounts } from './audit-test-counts.js'
 import { OUTPUT_ECHO_RULE } from './methods/output-echo/output-echo.js'
 import { decide, type FirstFlag } from './same-check.js'
 import { METHODS } from './methods/index.js'
@@ -47,8 +47,13 @@ test('the table holds every test with a record: the cap check and FLIPS do not c
     'output-echo': { counts: true, blocksSame: false },
     'output-offset': { counts: true, blocksSame: false },
     flips: { counts: false, blocksSame: false },
+    'input-overhead': { counts: true, blocksSame: false, clearsOnlyByOwnPass: true },
+    billing: { counts: true, blocksSame: false },
   })
   for (const id of findings) assert.equal(testBlocksSame(id), false, id)
+  assert.equal(testClearsOnlyByOwnPass('input-overhead'), true)
+  for (const id of findings.filter((entry) => entry !== 'input-overhead')) assert.equal(testClearsOnlyByOwnPass(id), false, id)
+  assert.equal(testClearsOnlyByOwnPass('kbf'), false)
   assert.equal(testBlocksSame('kbf'), true, 'the questions decide a SAME themselves')
   assert.ok(AUDIT_CHECK_IDS.includes('kbf'))
   assert.equal(testCounts('kbf'), true, 'the questions are not in the table and always count')
@@ -195,7 +200,7 @@ test('the table is part of the audit rules: changing any entry changes the rules
   const pinned = verifierRulesHash()
   assert.equal(verifierRulesHash({ testCounts: AUDIT_TEST_COUNTS }), pinned)
   for (const id of Object.keys(AUDIT_TEST_COUNTS) as Array<keyof typeof AUDIT_TEST_COUNTS>) {
-    for (const key of ['counts', 'blocksSame'] as const) {
+    for (const key of ['counts', 'blocksSame', 'clearsOnlyByOwnPass'] as const) {
       const entry = AUDIT_TEST_COUNTS[id]
       assert.notEqual(verifierRulesHash({ testCounts: { ...AUDIT_TEST_COUNTS, [id]: { ...entry, [key]: !entry[key] } } }), pinned, `${id} ${key}`)
     }

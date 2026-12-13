@@ -1052,7 +1052,7 @@ export class BuyerRequestHandler {
  * The requested service: on a routing protocol whose paths name no service, the peer's single
  * service of that protocol; else `service`/`model` from a JSON or multipart body.
  */
-function extractRequestedService(peer: BuyerPeerView, request: SerializedHttpRequest): string | undefined {
+export function extractRequestedService(peer: BuyerPeerView, request: SerializedHttpRequest): string | undefined {
   const routingProtocol = routingProtocolForPath(request.path);
   if (routingProtocol && routingWireProtocol(routingProtocol).oneServicePerSeller) {
     return findRoutingService(peer.providerServiceApiProtocols, routingProtocol)?.serviceId;

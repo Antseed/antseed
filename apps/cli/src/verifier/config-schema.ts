@@ -226,6 +226,13 @@ export const VerifierConfigSchema = strictObject({
    */
   flips: z.boolean().optional(),
   /**
+   * The billing check after a seller's questions (`billing.ts`): a multi-turn agent conversation in the seller's own
+   * API, judged from its signed usage. A seller that bills it beyond what was sent and delivered, or reports cache usage
+   * no cache can produce, is DIFF; its cache recognition is report and routing evidence only.
+   * On by default. Every auditor must use the same value.
+   */
+  billing: z.boolean().optional(),
+  /**
    * Retired: a first DIFF is no longer rechecked by the same auditor but confirmed by another one.
    * Accepted and ignored so configs written for earlier releases still load.
    */

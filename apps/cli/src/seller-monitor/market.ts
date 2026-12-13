@@ -5,7 +5,7 @@ import { peerServices } from '../gateway/console-api/handlers/network-mapping.js
 import type { SellerMarket, SellerMarketOffer, SellerMarketService, SellerNetworkMeta, SellerReputation, SellerServicePricing, SellerTrust, SellerUnitPrice } from '../gateway/console-api/types.js'
 import type { PeerRow } from './network.js'
 import { unitPriceOfRow } from './unit-price.js'
-import { median } from './statistics.js'
+import { median } from '../statistics.js'
 
 const MAX_OFFERS = 25
 const MAX_NOT_OFFERED = 10

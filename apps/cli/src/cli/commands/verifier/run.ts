@@ -72,10 +72,13 @@ import { testsOfRun } from '../../../verifier/audit-screens.js'
 import { flipsMasterIn } from '../../../verifier/methods/flips/flips-run.js'
 import { bankRouteOracle } from '../../../verifier/reference-oracle.js'
 import {
+  auditableSellerOffers,
+  auditableSellers,
+  classifyScheduledTarget,
   classifyVerificationTargetServices,
   loadBuyerProxySnapshot,
   readModelAuditCheckpoints,
-  auditableSellers,
+  retainsBillingRecord,
   verifyModelTarget,
   DEFAULT_AUDIT_MAX_TIMEOUT_MS,
   type ModelVerificationFailure,
@@ -84,6 +87,7 @@ import {
   type ModelVerificationTargetResult,
   type ProxyVerificationContext,
   type VerificationTargetPolicy,
+  type VerificationTargetWork,
 } from '../../../verifier/model-run.js'
 import {
   DEFAULT_MAX_RESERVE_AMOUNT_USDC,
@@ -112,6 +116,7 @@ import {
   type ProxyAuditEvidenceV1,
 } from '../../../verifier/proxy-evidence.js'
 import { openResponseAuthReader } from '../../../verifier/response-auth-reader.js'
+import { openRequestSpendReader, type RequestSpendReader } from '../../../verifier/spend-reader.js'
 import { writeEpochOverview } from '../../../verifier/epoch-overview.js'
 import {
   CONFIRMATION_ATTEMPTS,
@@ -1025,6 +1030,8 @@ export async function runVerifierRound(
       }
       const runLock = await acquirePidFileLock(join(evidenceDir, '.run.lock'))
       let responseAuthReader: Awaited<ReturnType<typeof openResponseAuthReader>> | null = null
+      // The buyer's spend feed, read-only: the billing check compares payments with signed usage. Null without one.
+      let spendReader: RequestSpendReader | null = null
       let status: VerifierStatusV1 | null = null
       let runProgress: VerifierRunProgress | null = null
       const enrollmentFailures = new Map<string, string>()
@@ -1051,13 +1058,18 @@ export async function runVerifierRound(
         // Windows close here, after a look at the buyer's peers: a seller that stopped listing a model
         // must not hold its window, and one that came back must be seen before its window closes.
         // A buyer that can't be read decides nothing, and fails the run further down.
+        // Probed once per run before retry give-up, planning, enrollment, and billing screen creation.
         const peerList = await loadBuyerProxySnapshot(globalOptions.dataDir).catch(() => null)
-        // Close calls this epoch's earlier runs left waiting for their extra questions (read once). Those asked
-        // on a set a submit has published since are never extended (`decideRetryGiveUps`).
-        const epochPendingExtensions = options.fresh
+        // Close calls this epoch's earlier runs left waiting for their extra questions (read once across the epoch
+        // so epoch-wide retry give-up decisions always see every unpublished pending extension, even under --fresh).
+        const giveUpEpochPendingExtensions = await loadPendingExtensions(evidenceDir, epoch, models)
+        const publishedCloseCalls = await publishedCloseCallsOf(giveUpEpochPendingExtensions, { banksDir, epoch })
+        const giveUpVerifiedPendingExtensions = (config.verifier?.closeCallExtensions ?? 2) > 0
+          ? new Map([...giveUpEpochPendingExtensions].filter(([key]) => !publishedCloseCalls.has(key)))
+          : new Map<string, PendingExtension>()
+        const verifiedPendingExtensions = options.fresh
           ? new Map<string, PendingExtension>()
-          : await loadPendingExtensions(evidenceDir, epoch, models)
-        const publishedCloseCalls = await publishedCloseCallsOf(epochPendingExtensions, { banksDir, epoch })
+          : giveUpVerifiedPendingExtensions
         // Each audited model is audited only at or below its genuine price: the highest price any
         // OpenRouter provider charges for it. Sellers above it are skipped, so they never get a request,
         // and their retries are given up below rather than holding the model's window.
@@ -1070,6 +1082,139 @@ export async function runVerifierRound(
         const configBuyer = resolveEffectiveBuyerConfig({ config })
         const priceCapOf = (model: string) => priceCaps.caps.get(model)
           ?? [...priceCaps.caps].find(([name]) => normalized(name) === normalized(model))?.[1]
+        // A stored close call may continue as a question-only extension only when extensions are active, its extra
+        // questions have not been published, and it still answers the live report (if any): another report's, a first
+        // look's, or a stale close call must run a fresh full audit instead.
+        const usableExtensionFor = (
+          model: string,
+          result: ModelVerificationTargetResult | null | undefined,
+          live: ConfirmationTarget | undefined,
+          allowFresh = false,
+        ): boolean => {
+          if (!result || (!allowFresh && options.fresh) || (config.verifier?.closeCallExtensions ?? 2) <= 0) return false
+          if (publishedCloseCalls.has(pendingExtensionKey(model, result.peerId))) return false
+          const liveIdentity: ConfirmationIdentity | null = live?.firstChecks
+            ? { checks: live.firstChecks, ...(live.firstReportedAt !== undefined ? { reportedAt: live.firstReportedAt } : {}) }
+            : null
+          if (!liveIdentity) return true
+          const waitingIdentity = summaryConfirming(result) ?? null
+          return waitingIdentity !== null
+            && sameConfirmation(waitingIdentity, liveIdentity)
+            && isFreshConfirmation(earliestSetTime(result), liveIdentity.reportedAt!, testTiming)
+        }
+        // Only an explicit --resume-run limits the run to repairs.
+        const resumeSourceRunId = requestedResumeManifest?.runId ?? null
+        const resumeOnly = resumeSourceRunId !== null
+        // A seller's retry material for the report waiting for it now, or its first look's when none waits. A repair
+        // (--resume-run) reads no waiting reports: it takes the seller's attempt whatever report it was for.
+        const materialFor = <T>(
+          map: ReadonlyMap<string, T>,
+          model: string,
+          peer: PeerInfo,
+          cellReport?: string | null,
+        ): T | undefined => {
+          const base = resumeKey(model, peer.peerId)
+          if (cellReport !== undefined) {
+            return cellReport === null ? map.get(base) : map.get(`${base}\u0000${cellReport}`)
+          }
+          const live = confirmationFor(model, peer)
+          if (live?.firstChecks) return map.get(`${base}\u0000${liveReportKey(live.service, live.firstReportedAt, live.firstChecks)}`)
+          return map.get(base) ?? (resumeOnly ? [...map].find(([key]) => key.startsWith(`${base}\u0000`))?.[1] : undefined)
+        }
+        // Load epoch-wide retry material whenever give-up can run or in a normal epoch run, keeping epoch-wide give-up
+        // classification separate from a targeted `--resume-run` or `--fresh` execution plan so repairing one manifest
+        // never gives up another manifest's retained-billing retry.
+        const needEpochRetryMaterial = peerList !== null || (!options.fresh && !requestedResumeManifest)
+        const giveUpEpochState: EpochState | null = needEpochRetryMaterial
+          ? await loadEpochState(evidenceDir, epoch, testTiming)
+          : null
+        const previousStatus = needEpochRetryMaterial ? await readVerifierStatus(evidenceDir) : null
+        const interruptedRunId = previousStatus?.epoch === epoch
+          && !(giveUpEpochState?.manifests ?? []).some((manifest) => manifest.runId === previousStatus.runId)
+          && !(await readVerifierRunManifest(evidenceDir, previousStatus.runId).then(() => true, () => false))
+          ? previousStatus.runId
+          : null
+        const epochDiscoveredResumeCandidates = giveUpEpochState
+          ? new Map<string, ResumeCandidate>([
+            ...(await loadEpochRetryCandidates(giveUpEpochState, models, { includeGivenUp: true })),
+            ...(interruptedRunId
+              ? await loadCheckpointResumeCandidates(evidenceDir, interruptedRunId, epoch, models)
+              : new Map<string, ResumeCandidate>()),
+          ])
+          : new Map<string, ResumeCandidate>()
+        const keyedEpochResumeCandidates = new Map([...epochDiscoveredResumeCandidates.values()].map((candidate) => [
+          materialKey(candidate.model, candidate.peerId, candidate.service, candidate.confirming), candidate,
+        ] as const))
+        const giveUpCompatibleResumeCandidates = keyedEpochResumeCandidates.size > 0
+          ? await keepCompatibleResumeCandidates({
+            candidates: keyedEpochResumeCandidates, banksDir, config: config.verifier, epoch,
+          })
+          : new Map<string, ResumeCandidate>()
+        const giveUpCarriedTestsByKey = giveUpEpochState
+          ? await loadEpochCarriedTests(giveUpEpochState, models, { includeGivenUp: true })
+          : new Map<string, CarriedTests>()
+        // Execution-plan resume candidates and carried tests: reuse the epoch-wide maps in normal runs; scope strictly
+        // to the selected manifest under `--resume-run`, or keep empty under `--fresh`.
+        let allCompatibleResumeCandidates: Map<string, ResumeCandidate>
+        let allCarriedTestsByKey: Map<string, CarriedTests>
+        if (requestedResumeManifest) {
+          const manifestCandidates = await loadResumeCandidates(requestedResumeManifest, models)
+          const keyedManifestCandidates = new Map([...manifestCandidates.values()].map((candidate) => [
+            materialKey(candidate.model, candidate.peerId, candidate.service, candidate.confirming), candidate,
+          ] as const))
+          allCompatibleResumeCandidates = await filterCompatibleResumeCandidates({
+            candidates: selectedPeerId ? filterResumeCandidatesByPeer(keyedManifestCandidates, selectedPeerId) : keyedManifestCandidates,
+            banksDir, config: config.verifier, epoch, strict: true,
+          })
+          allCarriedTestsByKey = await loadManifestCarriedTests(requestedResumeManifest, models)
+        } else if (options.fresh) {
+          allCompatibleResumeCandidates = new Map()
+          allCarriedTestsByKey = new Map()
+        } else {
+          allCompatibleResumeCandidates = giveUpCompatibleResumeCandidates
+          allCarriedTestsByKey = giveUpCarriedTestsByKey
+        }
+        // Shared remaining-work predicate across retry give-up, planning, and enrollment:
+        // returns `{ service, work }` when NO native billing probe will be dispatched on that exact service
+        // (either a usable close-call extension or a compatible, fresh retained billing record), or null when
+        // billing probes still remain and the native billing price gate must be enforced.
+        const noBillingWorkFor = (
+          model: string,
+          peer: PeerInfo,
+          extensions: ReadonlyMap<string, PendingExtension>,
+          resumes: ReadonlyMap<string, ResumeCandidate>,
+          carried: ReadonlyMap<string, CarriedTests>,
+          scope?: { cellReport?: string | null; epochWide?: boolean },
+        ): { service: string; work: Exclude<VerificationTargetWork, 'full'> } | null => {
+          const live = confirmationFor(model, peer)
+          const waitingExtension = extensions.get(pendingExtensionKey(model, peer.peerId))
+          if (waitingExtension && usableExtensionFor(model, waitingExtension.result, live, scope?.epochWide === true)) {
+            return { service: waitingExtension.result.service, work: 'extension' }
+          }
+          const resumeCandidate = materialFor(resumes, model, peer, scope?.cellReport)
+          const carriedTests = materialFor(carried, model, peer, scope?.cellReport)
+          const source = resumeCandidate
+            ? { service: resumeCandidate.service, records: resumeCandidate.records ?? {}, confirming: resumeCandidate.confirming ?? null }
+            : carriedTests
+              ? { service: carriedTests.service, records: carriedTests.records, confirming: carriedTests.confirming }
+              : null
+          if (!source) return null
+          const confirmingChecks = live?.firstChecks && normalized(live.service) === normalized(source.service)
+            ? live.firstChecks
+            : null
+          const confirmingIdentity: ConfirmationIdentity | null = confirmingChecks
+            ? { checks: confirmingChecks, ...(live?.firstReportedAt !== undefined ? { reportedAt: live.firstReportedAt } : {}) }
+            : (resumeOnly || scope?.cellReport != null) ? source.confirming : null
+          const freshForReport = (at: number | null): boolean => (
+            confirmingIdentity?.reportedAt !== undefined && isFreshConfirmation(at, confirmingIdentity.reportedAt, testTiming)
+          )
+          const retained = resumeMaterialFor(
+            { exchanges: [], records: source.records, confirming: source.confirming },
+            confirmingIdentity,
+            freshForReport,
+          ).records
+          return retainsBillingRecord(retained) ? { service: source.service, work: 'no-billing' } : null
+        }
         if (peerList) {
           await updateRetryGiveUps({
             evidenceDir, epoch, peers: peerList.peers, publishedCloseCalls, timing: testTiming,
@@ -1085,10 +1230,23 @@ export async function runVerifierRound(
             refusal: (cell, peer, services) => {
               const priceCap = priceCapOf(cell.model)
               if (!priceCap) return null
-              const eligibility = classifyVerificationTargetServices(peer, services, {
+              const basePolicy: VerificationTargetPolicy = {
                 minReputation: peerList.settings?.minPeerReputation ?? configBuyer.minPeerReputation,
                 priceCap,
-              })
+                billingEnabled: config.verifier?.billing,
+                buyerSupportsNativeOnly: peerList.nativeProtocolOnly === true,
+              }
+              // Apply the native billing price cap only when billing probes still remain for this cell, using
+              // epoch-wide retry material independent of any targeted `--resume-run` or `--fresh` selection.
+              const noBilling = noBillingWorkFor(
+                cell.model,
+                peer,
+                cell.state === 'pending_extension' ? giveUpVerifiedPendingExtensions : new Map(),
+                giveUpCompatibleResumeCandidates,
+                giveUpCarriedTestsByKey,
+                { cellReport: cell.confirmationReport ?? null, epochWide: true },
+              )
+              const eligibility = classifyScheduledTarget(peer, noBilling?.service, () => services, basePolicy, noBilling?.work)
               return eligibility.eligible || eligibility.code === 'model_not_advertised' ? null : eligibility.reason
             },
           })
@@ -1216,59 +1374,14 @@ export async function runVerifierRound(
           if (confirmationOnly.has(model) || isDone(model, peer)) return [confirmation.service]
           return [confirmation.service, ...configured]
         }
-        // A run that stopped before writing its manifest left checkpoints; their exchanges are reused
-        // (not with --fresh, which audits every seller again).
-        const previousStatus = requestedResumeManifest || options.fresh ? null : await readVerifierStatus(evidenceDir)
-        const interruptedRunId = previousStatus?.epoch === epoch
-          && !(epochState?.manifests ?? []).some((manifest) => manifest.runId === previousStatus.runId)
-          && !(await readVerifierRunManifest(evidenceDir, previousStatus.runId).then(() => true, () => false))
-          ? previousStatus.runId
-          : null
-        const discoveredResumeCandidates = requestedResumeManifest
-          ? await loadResumeCandidates(requestedResumeManifest, models)
-          // The interrupted run is newer than every finished one: its checkpoints go last, so for the same seller and
-          // report they win over an older finished retry (a later entry replaces an earlier one, also once rekeyed).
-          : new Map<string, ResumeCandidate>([
-            ...(epochState ? await loadEpochRetryCandidates(epochState, models) : new Map<string, ResumeCandidate>()),
-            ...(interruptedRunId
-              ? await loadCheckpointResumeCandidates(evidenceDir, interruptedRunId, epoch, models)
-              : new Map<string, ResumeCandidate>()),
-          ])
-        // Every candidate under the report it was made for (a checkpoint's or a retry file's own identity).
-        const keyedResumeCandidates = new Map([...discoveredResumeCandidates.values()].map((candidate) => [
-          materialKey(candidate.model, candidate.peerId, candidate.service, candidate.confirming), candidate,
-        ] as const))
-        const selectedResumeCandidates = selectedPeerId
-          ? filterResumeCandidatesByPeer(keyedResumeCandidates, selectedPeerId)
-          : keyedResumeCandidates
-        const resumeCandidates = requestedResumeManifest
-          ? await filterCompatibleResumeCandidates({
-            candidates: selectedResumeCandidates, banksDir, config: config.verifier, epoch, strict: true,
-          })
-          : await keepCompatibleResumeCandidates({
-            candidates: selectedResumeCandidates, banksDir, config: config.verifier, epoch,
-          })
-        const resumeSourceRunId = requestedResumeManifest?.runId ?? null
-        // Settled tests of retried audits whose questions are not resumed (a close call with an extra set): a fresh
-        // audit carries them instead of asking them again.
-        const carriedTestsByKey = requestedResumeManifest
-          ? await loadManifestCarriedTests(requestedResumeManifest, models)
-          : epochState ? await loadEpochCarriedTests(epochState, models) : new Map<string, CarriedTests>()
-        // Only an explicit --resume-run limits the run to repairs.
-        const resumeOnly = resumeSourceRunId !== null
-        // A seller's retry material for the report waiting for it now, or its first look's when none waits. A repair
-        // (--resume-run) reads no waiting reports: it takes the seller's attempt whatever report it was for.
-        const materialFor = <T>(map: ReadonlyMap<string, T>, model: string, peer: PeerInfo): T | undefined => {
-          const base = resumeKey(model, peer.peerId)
-          const live = confirmationFor(model, peer)
-          if (live?.firstChecks) return map.get(`${base}\u0000${liveReportKey(live.service, live.firstReportedAt, live.firstChecks)}`)
-          return map.get(base) ?? (resumeOnly ? [...map].find(([key]) => key.startsWith(`${base}\u0000`))?.[1] : undefined)
-        }
+        // Reuse the validated resume candidates and carried tests loaded above (scoped to `--peer` when given).
+        const resumeCandidates = selectedPeerId
+          ? filterResumeCandidatesByPeer(allCompatibleResumeCandidates, selectedPeerId)
+          : allCompatibleResumeCandidates
+        const carriedTestsByKey = allCarriedTestsByKey
         // Close calls whose extra questions could not be asked in earlier runs this epoch: finished
         // here without repeating the first check. --fresh audits those sellers from the start instead.
-        const pendingExtensions = !options.fresh && (config.verifier?.closeCallExtensions ?? 2) > 0
-          ? new Map([...epochPendingExtensions].filter(([key]) => !publishedCloseCalls.has(key)))
-          : new Map<string, PendingExtension>()
+        const pendingExtensions = new Map(verifiedPendingExtensions)
         if (selectedPeerId) {
           for (const [key, entry] of pendingExtensions) {
             if (entry.result.peerId.trim().replace(/^0x/i, '').toLowerCase() !== selectedPeerId) pendingExtensions.delete(key)
@@ -1316,10 +1429,21 @@ export async function runVerifierRound(
             + ' (and cachedInputUsdPerMillion, if set, to at least the input value) and restart the buyer.',
           )
         }
-        const targetPolicyFor = (model: string): VerificationTargetPolicy => ({
-          minReputation: buyerLimits.minPeerReputation,
+        const targetPolicyFor = (model: string, snapshot: typeof proxy = proxy): VerificationTargetPolicy => ({
+          minReputation: snapshot.settings?.minPeerReputation ?? configBuyer.minPeerReputation,
           priceCap: priceCaps.caps.get(model)!,
+          billingEnabled: config.verifier?.billing,
+          buyerSupportsNativeOnly: snapshot.nativeProtocolOnly === true,
         })
+        const classifyRunTarget = (
+          model: string,
+          peer: PeerInfo,
+          fullServices: () => readonly string[],
+          snapshot: typeof proxy = proxy,
+        ) => {
+          const work = noBillingWorkFor(model, peer, pendingExtensions, resumeCandidates, carriedTestsByKey)
+          return classifyScheduledTarget(peer, work?.service, fullServices, targetPolicyFor(model, snapshot), work?.work)
+        }
         if (selectedPeerId && !resumeOnly) {
           const advertisedModels = runModels.filter((model) => {
             const eligibility = classifyVerificationTargetServices(
@@ -1345,6 +1469,7 @@ export async function runVerifierRound(
           dataDir: globalOptions.dataDir,
           timeoutMs: config.verifier?.responseAuthWaitTimeoutMs,
         })
+        spendReader = await openRequestSpendReader({ dataDir: globalOptions.dataDir })
         const startedAtMs = Date.now()
         const runId = canonicalHashBytes32({
           domain: 'antseed-verifier-epoch-run-v1',
@@ -1383,7 +1508,7 @@ export async function runVerifierRound(
         // result this epoch), and why each of the seller's other peers did not.
         const auditedConfirmations = new Set<string>()
         const confirmationSkipReasons = new Map<string, string[]>()
-        const planModel = (model: string, peers: readonly PeerInfo[]) => {
+        const planModel = (model: string, peers: readonly PeerInfo[], snapshot: typeof proxy = proxy) => {
           let doneCount = 0
           const skipped: ModelVerificationSkip[] = []
           const targets = peers.flatMap((peer) => {
@@ -1398,20 +1523,11 @@ export async function runVerifierRound(
             // of it is not refused as stale at submit.
             const waitingExtension = pendingExtensions.get(pendingExtensionKey(model, peer.peerId))
             const live = confirmationKey ? confirmationFor(model, peer) : undefined
-            // For a report waiting now, a close call's extra set is asked only for a confirmation of that same report and
-            // tests whose first check is fresh for it; another report's, a first look's or a stale one starts a new audit.
-            const liveIdentity: ConfirmationIdentity | null = live?.firstChecks
-              ? { checks: live.firstChecks, ...(live.firstReportedAt !== undefined ? { reportedAt: live.firstReportedAt } : {}) }
-              : null
-            const waitingIdentity: ConfirmationIdentity | null = waitingExtension?.result.confirming
-              ? { checks: waitingExtension.result.confirming, ...(waitingExtension.result.confirmingReportedAt !== undefined ? { reportedAt: waitingExtension.result.confirmingReportedAt } : {}) }
-              : null
             // Fresh by the earliest request of every set the evidence will hold, the first and each extra set already
             // pooled, as submit reads it; a set with no time is not fresh.
-            const pendingExtension = waitingExtension && liveIdentity && (
-              !waitingIdentity || !sameConfirmation(waitingIdentity, liveIdentity)
-              || !isFreshConfirmation(earliestSetTime(waitingExtension.result), liveIdentity.reportedAt!, testTiming)
-            ) ? undefined : waitingExtension
+            const pendingExtension = waitingExtension && usableExtensionFor(model, waitingExtension.result, live)
+              ? waitingExtension
+              : undefined
             const carriedTests = materialFor(carriedTestsByKey, model, peer)
             if (!confirmationKey && peer.onChainAgentId != null) {
               const judged = alreadyJudgedByOther(othersOpinions, peer.onChainAgentId, targetServicesFor(model, peer, resumeCandidate?.service), model)
@@ -1443,8 +1559,12 @@ export async function runVerifierRound(
               if (confirmationKey) auditedConfirmations.add(confirmationKey)
               return []
             }
-            const services = targetServicesFor(model, peer, resumeCandidate?.service)
-            const eligibility = classifyVerificationTargetServices(peer, services, targetPolicyFor(model))
+            let fullServices: string[] | undefined
+            const servicesForTarget = () => (fullServices ??= targetServicesFor(model, peer, resumeCandidate?.service))
+            // A close call's extra questions and a repair retaining a kept billing record send no billing probe, so
+            // only the Chat offer they are asked on is held to the cap; when that exact service is no longer eligible
+            // (even if another canonical alias is), the seller is planned for a full audit as any other.
+            const eligibility = classifyRunTarget(model, peer, servicesForTarget, snapshot)
             if (eligibility.eligible) {
               if (confirmationKey) auditedConfirmations.add(confirmationKey)
               const resumable = resumeCandidate
@@ -1490,7 +1610,7 @@ export async function runVerifierRound(
               })
             }
             notAudited(eligibility.code === 'model_not_advertised'
-              ? `peer ${peer.peerId.slice(0, 12)}… no longer advertises ${services.join(' or ')}`
+              ? `peer ${peer.peerId.slice(0, 12)}… no longer advertises ${servicesForTarget().join(' or ')}`
               : `peer ${peer.peerId.slice(0, 12)}… is skipped: ${eligibility.reason}`)
             return []
           })
@@ -1740,13 +1860,23 @@ export async function runVerifierRound(
             // Every seller of the model the buyer would audit, not only the ones this run audits. Listed when a test
             // asks for it, as each test listed it for itself.
             get sellers() {
-              return auditableSellers(laneProxy.peers, verifierModelServices(config.verifier, model), targetPolicyFor(model))
+              return auditableSellers(laneProxy.peers, verifierModelServices(config.verifier, model), targetPolicyFor(model, laneProxy))
+            },
+            // Input-overhead witnesses: preserve all eligible Chat offers per peer until replay admission selects one.
+            get inputOverheadSellers() {
+              return auditableSellerOffers(laneProxy.peers, verifierModelServices(config.verifier, model), targetPolicyFor(model, laneProxy), 'chat')
+            },
+            // The billing check's crowd: preserve all eligible native offers per peer until replay admission selects one.
+            get billingSellers() {
+              return auditableSellerOffers(laneProxy.peers, verifierModelServices(config.verifier, model), targetPolicyFor(model, laneProxy), 'billing')
             },
             seller: {
               proxyBaseUrl: laneProxy.baseUrl,
               responseAuthReader: responseAuthReader!,
               limiter: batchLimiter,
               requestTimeoutMs: config.verifier?.probeRequestTimeoutMs ?? 120_000,
+              spendReader,
+              nativeProtocolOnly: laneProxy.nativeProtocolOnly === true,
             },
             reference: bankRouteOracle({
               model,
@@ -2210,8 +2340,14 @@ export async function runVerifierRound(
 
         const buildQuestionSet = async (model: string): Promise<boolean> => {
           const log = (message: string) => runProgress!.above(() => console.log(chalk.dim(`[enrollment:${model}] ${message}`)))
-          const sellersToAudit = selectedPeers.filter((peer) => auditsPeer(model, peer) && !finished(model, peer)
-            && classifyVerificationTargetServices(peer, targetServicesFor(model, peer), targetPolicyFor(model)).eligible)
+          const sellersToAudit = selectedPeers.filter((peer) => {
+            if (!auditsPeer(model, peer) || finished(model, peer)) return false
+            return classifyRunTarget(
+              model,
+              peer,
+              () => targetServicesFor(model, peer, materialFor(resumeCandidates, model, peer)?.service),
+            ).eligible
+          })
           if (sellersToAudit.length === 0) {
             log('no eligible seller left to audit; no enrollment calls needed')
             return true
@@ -2257,7 +2393,7 @@ export async function runVerifierRound(
         }
         const planLane = async (model: string, before: StatusPlan, laneProxy: typeof proxy) => {
           const peers = selectedPeerId ? [selectVerifierPeer(laneProxy.peers, selectedPeerId)] : laneProxy.peers
-          const planned = await applyDiffHolds(planModel(model, peers))
+          const planned = await applyDiffHolds(planModel(model, peers, laneProxy))
           await replaceStatusPlan(before, planned)
           runProgress!.updatePlan(model, planned.targets.length + planned.skipped.length, planned.skipped.length)
           return planned
@@ -2296,8 +2432,9 @@ export async function runVerifierRound(
                 return await leaveRun(model, statusPlan, 'epoch changed')
               }
               if (!built) return await leaveRun(model, statusPlan, 'no question set')
-              // A build can take hours, and sellers come and go in the meantime.
-              const laneProxy = await loadBuyerProxySnapshot(globalOptions.dataDir)
+              // A build can take hours, and sellers or the buyer process itself can change in the meantime. Reuse
+              // the initial `nativeProtocolOnly` probe only while PID and URL still match; re-probe otherwise.
+              const laneProxy = await loadBuyerProxySnapshot(globalOptions.dataDir, { reuseCapabilityFrom: proxy })
               const planned = await planLane(model, statusPlan, laneProxy)
               statusPlan = planned
               if (!hasWorkLeft(planned)) return await leaveRun(model, statusPlan, 'nothing left')
@@ -2540,6 +2677,7 @@ export async function runVerifierRound(
       } finally {
         runProgress?.finish()
         responseAuthReader?.close()
+        spendReader?.close()
         await runLock.release()
       }
 }
@@ -2816,14 +2954,22 @@ function retryMaterialCells(state: EpochState): EpochCell[] {
     : [...state.cells.values()]
 }
 
+function isRetryMaterialCell(cell: EpochCell, includeGivenUp?: boolean): boolean {
+  return cell.action === 'retry' || (includeGivenUp === true && cell.givenUp != null && !cell.givenUp.extraQuestionsPublished)
+}
+
 /**
  * The settled tests of this epoch's retried audits whose questions are not resumed (a close call with an extra set):
  * only the tests that decided (`decidedRecords`), for a fresh audit to carry.
  */
-export async function loadEpochCarriedTests(state: EpochState, models: string[]): Promise<Map<string, CarriedTests>> {
+export async function loadEpochCarriedTests(
+  state: EpochState,
+  models: string[],
+  options: { includeGivenUp?: boolean } = {},
+): Promise<Map<string, CarriedTests>> {
   const cells = retryMaterialCells(state)
   return carriedTestsOf(cells
-    .filter((cell) => cell.action === 'retry' && cell.result)
+    .filter((cell) => isRetryMaterialCell(cell, options.includeGivenUp) && cell.result)
     .map((cell) => ({ model: cell.model, result: cell.result! })), models)
 }
 
@@ -2867,12 +3013,13 @@ async function carriedTestsOf(
 export async function loadEpochRetryCandidates(
   state: EpochState,
   models: string[],
+  options: { includeGivenUp?: boolean } = {},
 ): Promise<Map<string, ResumeCandidate>> {
   const requested = new Set(models.map((model) => model.toLowerCase()))
   const candidates = new Map<string, ResumeCandidate>()
   const cells = retryMaterialCells(state)
   for (const cell of cells) {
-    if (cell.action !== 'retry' || !cell.result || cell.result.extension) continue
+    if (!isRetryMaterialCell(cell, options.includeGivenUp) || !cell.result || cell.result.extension) continue
     const decision = auditDecision(cell.result)
     if (decision.pending || decision.audit.verdict !== 'UNDETERMINED') continue
     if (!requested.has(cell.model.toLowerCase())) continue

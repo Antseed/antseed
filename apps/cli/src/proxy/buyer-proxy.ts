@@ -52,6 +52,7 @@ import {
   type FaultAttribution,
   type BuyerSpendEvent,
   type ServiceHealth,
+  type ServicePricing,
   type ResponseAuthEvent,
   type AdaptiveRouteScore,
   type SellerSuccessSample,
@@ -128,7 +129,9 @@ import {
   findFailingServiceOffers,
   getExplicitProviderOverride,
   getExplicitPeerIdOverride,
+  isNativeProtocolOnlyHeader,
   isOfferFreeByPrice,
+  NATIVE_PROTOCOL_ONLY_HEADER,
   narrowOfferToFreeProtocols,
   parseRequiredParametersHeader,
   REQUIRED_PARAMETERS_HEADER,
@@ -139,6 +142,7 @@ import {
 } from './routing.js'
 import {
   computeResponseTelemetry,
+  resolveTelemetryService,
   type ResponseTelemetry,
   attachAntseedTelemetryHeaders,
   ROUTER_PEER_ID_HEADER,
@@ -3680,6 +3684,20 @@ export class BuyerProxy {
     return this._refreshPeersNow()
   }
 
+  private _activeSessionPricing(
+    selectedPeer: PeerInfo,
+    request: SerializedHttpRequest,
+    buyerIdentity?: string,
+  ): ServicePricing | null {
+    // Only the default buyer identity's payment manager is exposed on AntseedNode; non-default
+    // identities leave paid fallback pricing unknown rather than reconstructing discovery rates.
+    if (buyerIdentity !== undefined && buyerIdentity !== DEFAULT_BUYER_IDENTITY) return null
+    const paymentManager = this._node.buyerPaymentManager
+    if (!paymentManager || typeof paymentManager.getSessionPricing !== 'function') return null
+    const service = resolveTelemetryService(selectedPeer, request)
+    return paymentManager.getSessionPricing(selectedPeer.peerId, service) ?? null
+  }
+
   private _formatPeerSelectionDiagnostics(peers: PeerInfo[]): string {
     if (peers.length === 0) {
       return 'No peers discovered.'
@@ -3748,6 +3766,7 @@ export class BuyerProxy {
         startedAt: this._startedAtMs,
         uptimeMs: this._startedAtMs > 0 ? Date.now() - this._startedAtMs : 0,
         discovering: this._initialDiscoveryRunning(),
+        nativeProtocolOnly: true,
       }))
       return
     }
@@ -5353,6 +5372,10 @@ export class BuyerProxy {
     log(`Routing: protocol=${requestProtocol ?? 'null'} service=${requestedService ?? 'null'}`)
     const explicitProvider = getExplicitProviderOverride(serializedReq)
     const explicitPeerId = getExplicitPeerIdOverride(serializedReq, effectivePinnedPeer ?? undefined, bodyPinnedPeer)
+    // A pinned request that must reach its seller in its own API (the verifier's billing probes): never translated.
+    // Honoured only with the caller's own pin, so a client cannot make automatic routing, or a seller a routing service
+    // picked, refuse sellers that translate.
+    const nativeProtocolOnly = source === 'direct' && Boolean(explicitPeerId) && isNativeProtocolOnlyHeader(serializedReq.headers[NATIVE_PROTOCOL_ONLY_HEADER])
     log(`Routing hints: provider=${explicitProvider ?? 'auto'} pin-peer=${explicitPeerId ?? 'none'}`)
     const trace = traceFor(res)
     if (trace) {
@@ -5789,12 +5812,14 @@ export class BuyerProxy {
     }
 
     const pinnedFreeOnly = isFreeOnlyPolicy(requestPolicy)
+    // One set of options for choosing the pinned peer's route and for planning it again below, so the two never drift.
+    const pinnedRouteOptions = { serviceFilterMode: 'lenient' as const, voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters, nativeProtocolOnly }
     const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
       narrowToPinned(candidateSources),
       requestProtocol,
       requestedService,
       explicitProvider,
-      { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters },
+      pinnedRouteOptions,
     )
 
     let hasForcedRefresh = false
@@ -5890,12 +5915,9 @@ export class BuyerProxy {
     }
     const policyRouter = router as BuyerPolicyRouter | null | undefined
     const selectedPlan = routingPlans.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, {
-        serviceFilterMode: 'lenient',
-        voice: requestedVoice,
-        preferFreeRoutes: pinnedFreeOnly,
-        requiredParameters,
-      })
+      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, pinnedRouteOptions)
+    // Dispatch takes the plan the policy checks below judged, never a route chosen again from the provider list.
+    if (selectedPlan && !routingPlans.has(selectedPeer.peerId)) routingPlans.set(selectedPeer.peerId, selectedPlan)
     const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
     const missingRequired = selectedPlan
       ? findMissingRouteParameters(selectedPeer, selectedPlan, pinnedServiceId, requiredParameters)
@@ -5911,6 +5933,9 @@ export class BuyerProxy {
       }))
     }
     const pinnedRequest = pinnedServiceId ? withRoutedModel(serializedReq, pinnedServiceId) : serializedReq
+    // The request as the planned provider receives it: the policy checks judge that provider's offer, which is the one
+    // dispatched and billed, not the one the router would pick for the model by itself.
+    const pinnedPolicyRequest = selectedPlan ? withProviderHeader(pinnedRequest, selectedPlan.provider) : pinnedRequest
     // A hard pin cannot escape the gateway's policy: an excluded seller is
     // refused rather than silently swapped for another. Only the gateway
     // policy and the buyer's hard limits judge a pin, never the buyer's
@@ -5928,7 +5953,6 @@ export class BuyerProxy {
       })
       const reasons = pinnedPeerExclusionReasons(requestPolicy, facts, requestedService)
       if (freeOnly && selectedPlan) {
-        const pinnedPolicyRequest = withProviderHeader(pinnedRequest, selectedPlan.provider)
         const nativeBillingReason = this._nativeBillingExclusion(selectedPeer, pinnedPolicyRequest, selectedPlan.selection?.requiresTransform === true)
         if (nativeBillingReason) reasons.push(nativeBillingReason)
       }
@@ -5944,7 +5968,7 @@ export class BuyerProxy {
         }))
       }
     }
-    if (!peerAllowedByPolicy(policyRouter, pinnedRequest, selectedPeer)) {
+    if (!peerAllowedByPolicy(policyRouter, pinnedPolicyRequest, selectedPeer)) {
       log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy`)
       return dispatchFailure(502, { 'content-type': 'text/plain' },
         `Pinned peer ${selectedPeer.peerId.slice(0, 12)}... is outside your buyer routing policy. `
@@ -6178,8 +6202,10 @@ export class BuyerProxy {
   ): Promise<PeerDispatchResult> {
     traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now())
     const gatewayAutoRoute = gatewayRouted && !pinned
+    // Only a pinned request may ask for a native route; the header is stripped below either way.
+    const nativeProtocolOnly = pinned && isNativeProtocolOnlyHeader(serializedReq.headers[NATIVE_PROTOCOL_ONLY_HEADER])
     const selectedRoutePlan = routePlanByPeerId.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode: 'lenient' })
+      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode: 'lenient', nativeProtocolOnly })
 
     if (!selectedRoutePlan) {
       return { done: false, statusCode: 502, responseBody: Buffer.from('No compatible provider route'), responseHeaders: { 'content-type': 'text/plain' }, errorMessage: null }
@@ -6209,6 +6235,7 @@ export class BuyerProxy {
       [BUYER_IDENTITY_HEADER]: buyerIdentity,
       [MAX_VIDEO_COST_HEADER]: maxVideoCostHeader,
       [REQUIRED_PARAMETERS_HEADER]: _requiredParameters,
+      [NATIVE_PROTOCOL_ONLY_HEADER]: _nativeProtocolOnly,
       'x-vpr-session-id': _vprSession,
       // Legacy desktop builds (pre AntStation → VPR rename) still send this.
       'x-antstation-session-id': _antstationSession,
@@ -6279,6 +6306,15 @@ export class BuyerProxy {
       return bodiless || untranslatedClientEmpty ? { done: true, outcome: 'incomplete-client-answer', reason: 'empty' } : { done: true, outcome: 'completed' }
     }
 
+    if (selectedRoutePlan.selection?.requiresTransform && nativeProtocolOnly) {
+      // Defence in depth: routing plans no translated route for such a request, and none is sent.
+      // The buyer refused it, so it never counts against the seller's health.
+      return dispatchFailure(
+        502,
+        { 'content-type': 'text/plain', [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' },
+        'No provider route speaks the request\'s API natively',
+      )
+    }
     if (selectedRoutePlan.selection?.requiresTransform) {
       const transformKey = `${requestProtocol}→${selectedRoutePlan.selection.targetProtocol}`
       const strategy = PROTOCOL_TRANSFORMS[transformKey]
@@ -6452,6 +6488,7 @@ export class BuyerProxy {
     }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
+    const activeSessionPricing = () => this._activeSessionPricing(selectedPeer, requestForPeer, buyerIdentity)
     try {
       if (wantsStreaming) {
         // Set once the seller starts streaming: when the first frame arrived, its body, and its tracker.
@@ -6475,6 +6512,7 @@ export class BuyerProxy {
               selectedPeer,
               requestForPeer,
               at - startTime,
+              activeSessionPricing(),
             )
             // Ensure content-type is set for SSE — some upstream APIs (e.g. Codex)
             // omit it, which can cause the client's fetch body reader to not
@@ -6521,7 +6559,8 @@ export class BuyerProxy {
           log(`${prefix}: ${summarizeErrorResponse(responseForClient)}`)
         }
 
-        const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer)
+        const sessionPricing = activeSessionPricing()
+        const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer, sessionPricing)
         // All the seller sent: a stream's first frame comes apart from the rest.
         let wholeBody: Uint8Array | undefined
         const fullBody = (): Uint8Array => (wholeBody ??= started && started.body.length > 0
@@ -6541,7 +6580,7 @@ export class BuyerProxy {
           // A stream's first frame (Anthropic's message_start) can carry the
           // input and cache counts, so its usage is read from the whole body.
           const fullTelemetry = started && started.body.length > 0
-            ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer)
+            ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer, sessionPricing)
             : telemetry
           usageTrace.noteUsage(fullTelemetry.usage)
           usageTrace.noteAnswerDetails({
@@ -6671,7 +6710,7 @@ export class BuyerProxy {
           log(`${prefix}: ${summarizeErrorResponse(response)}`)
         }
 
-        const telemetry = computeResponseTelemetry(requestForPeer, upstreamResponse, selectedPeer)
+        const telemetry = computeResponseTelemetry(requestForPeer, upstreamResponse, selectedPeer, activeSessionPricing())
         const answerTrace = response.statusCode < 400 ? traceFor(res) : undefined
         if (answerTrace) {
           answerTrace.noteUsage(telemetry.usage)

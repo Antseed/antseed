@@ -8,11 +8,13 @@ import { keysUsage } from './key-savings.js'
 import { findLimitBreach, periodResetsAt, periodStart } from './limits.js'
 import { formatUsdc, parseUsdToUsdc, usdcToDecimalString } from './money.js'
 import { retailTokenCostUsd } from '@antseed/node/retail-prices'
-import { canonicalModelKey } from '@antseed/node'
+import { canonicalModelKey, type PeerInfo, type SerializedHttpRequest } from '@antseed/node'
+import { attachAntseedTelemetryHeaders, attachStreamingAntseedHeaders, computeResponseTelemetry } from '../proxy/telemetry.js'
 import { GatewayServer, workspaceOutOfCreditsBody, type GatewayServerOptions, type GatewayTopupOptions } from './server.js'
 import { SpendFeedPoller } from './spend-feed.js'
 import { DEFAULT_BUYER_IDENTITY } from '@antseed/node'
 import { BUYER_IDENTITY_HEADER } from '../proxy/request-utils.js'
+import { NATIVE_PROTOCOL_ONLY_HEADER } from '../proxy/routing.js'
 import { GatewayStore } from './store.js'
 import { liveBuyerIdentityAddress } from './runtime.js'
 import { Wallet, recoverAddress } from 'ethers'
@@ -393,7 +395,7 @@ test('GET /v1/key/savings compares the key\'s own requests with retail prices', 
   }
 })
 
-test('gateway never forwards the verifier\'s request-id or preimage-capture headers', async () => {
+test('gateway never forwards the verifier\'s request-id, preimage-capture or native-only headers', async () => {
   const { store, cleanup } = tempDataDir()
   const buyer = await fakeBuyer()
   const { secret } = store.createKey({ label: 'Team', buyerIdentity: DEFAULT_BUYER_IDENTITY, limits: NO_LIMITS, expiresAt: null })
@@ -402,11 +404,13 @@ test('gateway never forwards the verifier\'s request-id or preimage-capture head
     const headers = {
       'x-antseed-request-id': '6b0c5a52-5b8f-4b44-9a43-1e4f4f6f2a11',
       'x-antseed-capture-response-auth-preimages': '1',
+      [NATIVE_PROTOCOL_ONLY_HEADER]: '1',
     }
     assert.equal((await request(gateway.port, '/v1/responses', { method: 'POST', key: secret, body: '{}', headers })).status, 200)
     assert.equal(buyer.captured.length, 1)
     assert.equal(buyer.captured[0]!.headers['x-antseed-request-id'], undefined)
     assert.equal(buyer.captured[0]!.headers['x-antseed-capture-response-auth-preimages'], undefined)
+    assert.equal(buyer.captured[0]!.headers[NATIVE_PROTOCOL_ONLY_HEADER], undefined)
   } finally {
     await gateway.stop()
     await buyer.close()
@@ -2319,6 +2323,68 @@ test('a cap refusing a request and the buyer running out of credits are both tol
     await brokeGateway.stop()
     await capped.close()
     await broke.close()
+    cleanup()
+  }
+})
+
+test('gateway marks buffered and streamed free pinned case-twin responses as free without staying costPending', async () => {
+  const { store, cleanup } = tempDataDir()
+  const freeTwinPeer = {
+    peerId: 'a'.repeat(40),
+    lastSeen: 0,
+    providers: ['Mock', 'mock', 'paid-provider'],
+    providerPricing: {
+      Mock: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+      mock: { services: { 'claude-sonnet-5': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+      'paid-provider': { services: { 'claude-sonnet-5': { inputUsdPerMillion: 5, outputUsdPerMillion: 20, cachedInputUsdPerMillion: 0.5 } } },
+    },
+  } as unknown as PeerInfo
+  const bufferedBody = JSON.stringify({ id: 'ok', choices: [{ index: 0, message: { role: 'assistant', content: 'hi' } }], usage: { prompt_tokens: 100, completion_tokens: 10 } })
+  const streamedBody = `data: ${JSON.stringify({ id: 'ok', choices: [{ index: 0, delta: { content: 'hi' } }], usage: { prompt_tokens: 100, completion_tokens: 10 } })}\n\ndata: [DONE]\n\n`
+  const reqBody = JSON.stringify({ model: 'claude-sonnet-5', messages: [] })
+  let reqSeq = 0
+  const buyerServer = http.createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk: Buffer) => chunks.push(chunk))
+    req.on('end', () => {
+      const id = `free-twin-${++reqSeq}`
+      const isStream = req.headers['x-test-stream'] === '1'
+      const serialized: SerializedHttpRequest = {
+        requestId: id,
+        method: 'POST',
+        path: '/v1/chat/completions',
+        headers: { 'content-type': 'application/json', 'x-antseed-provider': 'mock' },
+        body: Buffer.concat(chunks),
+      }
+      if (isStream) {
+        const headers = attachStreamingAntseedHeaders({ 'content-type': 'text/event-stream' }, freeTwinPeer, serialized, 5)
+        res.writeHead(200, headers)
+        res.end(streamedBody)
+      } else {
+        const telemetry = computeResponseTelemetry(serialized, { statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(bufferedBody) }, freeTwinPeer)
+        const headers = attachAntseedTelemetryHeaders({ 'content-type': 'application/json' }, freeTwinPeer, telemetry, id, 10)
+        res.writeHead(200, headers)
+        res.end(bufferedBody)
+      }
+    })
+  })
+  const buyerPort = await listen(buyerServer)
+  const { key, secret } = store.createKey({ label: 'FreeTwin', buyerIdentity: DEFAULT_BUYER_IDENTITY, limits: NO_LIMITS, expiresAt: null })
+  const gateway = await startGateway(store, buyerPort)
+  try {
+    const bufferedRes = await request(gateway.port, '/v1/chat/completions', { method: 'POST', key: secret, body: reqBody })
+    const streamedRes = await request(gateway.port, '/v1/chat/completions', { method: 'POST', key: secret, body: reqBody, headers: { 'x-test-stream': '1' } })
+    assert.equal(bufferedRes.status, 200)
+    assert.equal(streamedRes.status, 200)
+    const rows = store.listRequests({ keyIds: null, keyId: key.id, limit: 10 })
+    assert.equal(rows.length, 2)
+    for (const row of rows) {
+      assert.equal(row.servedFree, true, `expected servedFree=true for ${row.tag}`)
+      assert.equal(row.costPending, false, `free pinned response must not remain costPending for ${row.tag}`)
+    }
+  } finally {
+    await gateway.stop()
+    await new Promise<void>((resolve) => buyerServer.close(() => resolve()))
     cleanup()
   }
 })
