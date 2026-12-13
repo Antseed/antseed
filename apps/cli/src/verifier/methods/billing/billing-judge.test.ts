@@ -1997,3 +1997,58 @@ test('equal partial opener hits on a shared host prefix bounded by a fresh full-
   assert.deepEqual(calls(judgedOversized, 'READ_PAST_EDIT'), ['x0#6'])
   assert.equal(judgedOversized.cache.verdict, 'impossible-usage')
 })
+
+test('positive billed input against a zero fair input bill exceeds tolerance and triggers crowd collection, while zero against zero stays clean', () => {
+  const zeroCachedPrices = { inputUsdPerMillion: 2, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 10 }
+  const makeCase = (excessFreshTokens: number, backed: boolean) => {
+    const base = runCanary(seller('C1'), { seed: 7 })
+    const refFirst = base.sessions[0]!.calls[0]!.refPrompt!
+    return {
+      ...base,
+      crowd: backed ? { reference: refFirst, counts: [refFirst] } : null,
+      sessions: base.sessions.map((session) => ({
+        ...session,
+        calls: session.calls.map((call) => {
+          if (!call.usage) return call
+          if (session.id === 'g0' && call.call === 2) {
+            const cap = inputCap(call.refPrompt!)
+            const usage = { ...call.usage, totalInput: cap + excessFreshTokens, cachedRead: cap }
+            return {
+              ...call,
+              retried: true as const,
+              usage,
+              prices: zeroCachedPrices,
+              paidMicroUsd: fairUsageMicroUsd(usage, zeroCachedPrices),
+            }
+          }
+          return { ...call, prices: zeroCachedPrices, freeAllowance: true as const, paidMicroUsd: null }
+        }),
+      })),
+    }
+  }
+
+  // Positive excess fresh input on the paid retry against $0 fair input: must trigger REFERENCE_NOT_BACKED when unbacked.
+  const unbackedOvercharge = judgeBillingCanary(makeCase(500, false))
+  assert.equal(unbackedOvercharge.bill.fairInputMicroUsd, 0)
+  assert.equal(unbackedOvercharge.bill.inputMicroUsd, 1_000)
+  assert.equal(unbackedOvercharge.bill.inputOverbilled, true)
+  assert.ok(codes(unbackedOvercharge).has('INFLATED_INPUT'))
+  assert.ok(codes(unbackedOvercharge).has('REFERENCE_NOT_BACKED'), JSON.stringify(unbackedOvercharge.findings))
+  assert.equal(unbackedOvercharge.outcome, 'inconclusive')
+
+  // Once the crowd backs the reference, the same overcharge flags INFLATED_INPUT without emitting a misleading "+0%".
+  const backedOvercharge = judgeBillingCanary(makeCase(500, true))
+  assert.equal(backedOvercharge.bill.fairInputMicroUsd, 0)
+  assert.equal(backedOvercharge.bill.inputOverbilled, true)
+  assert.equal(backedOvercharge.outcome, 'flag', backedOvercharge.reason ?? '')
+  assert.ok(backedOvercharge.diffFindings.includes('INFLATED_INPUT'))
+  assert.doesNotMatch(backedOvercharge.reason ?? '', /\+0%/)
+  assert.match(backedOvercharge.reason ?? '', /\$0\.001000 input billed against \$0 fair/)
+
+  // Control: 0 billed input against 0 fair input stays clean.
+  const zeroAgainstZero = judgeBillingCanary(makeCase(0, false))
+  assert.equal(zeroAgainstZero.bill.fairInputMicroUsd, 0)
+  assert.equal(zeroAgainstZero.bill.inputMicroUsd, 0)
+  assert.equal(zeroAgainstZero.bill.inputOverbilled, false)
+  assert.equal(zeroAgainstZero.outcome, 'clean', zeroAgainstZero.reason ?? '')
+})

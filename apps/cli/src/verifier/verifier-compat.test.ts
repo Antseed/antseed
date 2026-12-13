@@ -25,7 +25,7 @@ const RULES_BY_COMPAT: Readonly<Record<number, string>> = {
   3: '0x25344c731acc4781b8f3d207794922f1596a7bf842958ea91111fd575aa7a1e5',
   4: '0xc0ebca1ce20148076c6ed5db82d89e1b28c2fc87aa3fd02ba20899150e1b8a0b',
   5: '0x7d398e37a7f41c62efcd5ecb26b9269028d4ff6e4a6d87d39d4317d894a6af8e',
-  6: '0x61dca8e84bee76feae8f14596bb22ac050452b4d8d50e4f79f91de851a65a91f',
+  6: '0x28cd0e59d26b67f46cd8cc60c80a5876dd0f00a55a80338cb4a088ab07b826fd',
 }
 
 test('the audit rules match the hash pinned for this verifier compat', () => {
@@ -64,6 +64,10 @@ test('the fingerprint samples the input overhead check\'s retry carry and what f
   assert.deepEqual((fingerprint['inputOverhead'] as Record<string, unknown>)['judged'], [
     ['clean', 1], ['clean', 2], ['over', 2], ['over', 2], ['under', 2], ['unread', 2], ['clean', 2], ['ask-again', 1],
   ])
+  // Free-allowance-covered asks neither establish nor clear a paid finding against a reference of 5,000.
+  assert.deepEqual((fingerprint['inputOverhead'] as Record<string, unknown>)['freeAllowanceJudged'], [
+    ['free-allowance', 2], ['free-allowance', 2], ['over', 2], ['clean', 2], ['over', 2], ['under', 2],
+  ])
 })
 
 test('the fingerprint holds the billing check: its rule, the judge\'s samples, the plan and the variants', () => {
@@ -90,6 +94,11 @@ test('the fingerprint holds the billing check: its rule, the judge\'s samples, t
   assert.ok(freeAllowance[1]![3].some(([code]) => code === 'INFLATED_INPUT'))
   assert.equal(freeAllowance[3]![4].outputMicroUsd, 0)
   assert.ok(freeAllowance[3]![3].some(([code]) => code === 'OUTPUT_INFLATED'))
+  const zeroFairBill = judgeBlock['zeroFairBill'] as Array<[string, string, string[], { inputMicroUsd: number; fairInputMicroUsd: number; inputOverbilled: boolean }]>
+  assert.deepEqual(zeroFairBill.map(([mode, outcome, diff, bill]) => [mode, outcome, diff, bill.fairInputMicroUsd, bill.inputOverbilled]), [
+    ['overcharged', 'flag', ['INFLATED_INPUT', 'UNSTABLE_OVERHEAD'], 0, true],
+    ['zero-vs-zero', 'clean', [], 0, false],
+  ])
   assert.equal(typeof block['skeleton'], 'string')
   assert.deepEqual((block['sessions'] as unknown[][]).map((session) => [session[0], session[1], (session[2] as unknown[]).length]), [['g1', 'growing', 8], ['g2', 'growing', 8], ['x1', 'edit', 7]])
   assert.deepEqual(block['variants'], ['messages+cc', 'messages+cc', 'chat', 'responses+key', 'chat+cc', 'chat', 'chat'])

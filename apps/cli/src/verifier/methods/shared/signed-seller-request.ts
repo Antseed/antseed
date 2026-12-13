@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { decodeHttpRequest, decodeHttpResponse } from '@antseed/node'
+import { ANTSEED_FAULT_ATTRIBUTION_HEADER, decodeHttpRequest, decodeHttpResponse } from '@antseed/node'
 import type { AuditTaskLimiter } from '../../audit-concurrency.js'
 import { sanitizeOutcomeSummary } from '../../outcome-reason.js'
 import {
@@ -26,9 +26,9 @@ export interface SignedSellerRequestV1 {
 }
 
 /** The buyer proxy paths a verifier probe is posted to: the three inference APIs the verifier speaks natively. */
-export type VerifierProbePath = '/v1/chat/completions' | '/v1/messages' | '/v1/responses'
+export const VERIFIER_PROBE_PATHS = Object.freeze(['/v1/chat/completions', '/v1/messages', '/v1/responses'] as const)
 
-export const VERIFIER_PROBE_PATHS: readonly VerifierProbePath[] = Object.freeze(['/v1/chat/completions', '/v1/messages', '/v1/responses'] as const)
+export type VerifierProbePath = (typeof VERIFIER_PROBE_PATHS)[number]
 
 export interface SignedSellerRequestInput {
   proxyBaseUrl: string
@@ -236,6 +236,12 @@ export async function sendSignedRequest<SellerRequest extends SignedSellerReques
         break
       }
       if (response.status !== 200) {
+        // A response carrying this request's ID without buyer-fault attribution came back from the seller,
+        // so it resets the seller's silence budget even when its HTTP status triggers a retry.
+        if (response.headers.get('x-antseed-request-id') === requestId
+          && response.headers.get(ANTSEED_FAULT_ATTRIBUTION_HEADER)?.toLowerCase() !== 'buyer') {
+          answered = true
+        }
         const detail = sanitizeOutcomeSummary(text).slice(0, 160)
         record.failureReason = `the seller answered HTTP ${response.status}${detail ? `: ${detail}` : ''}`
         // Any other 4xx is the seller refusing the request; asking again gives the same answer.

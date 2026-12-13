@@ -1,5 +1,5 @@
 import type { KbfReferenceV1 } from '@antseed/fingerprints'
-import { outcome, stored, type RecordCheck } from '../../audit-method.js'
+import { outcome, stored, storedCrowdRequests, type RecordCheck } from '../../audit-method.js'
 import { asSuppression, bankSetting, settingLevel, type ThinkingSetting } from '../../audit-thinking.js'
 import { verifierSpendTag } from '../../spend-reader.js'
 import { debugFailureDetail } from '../shared/stored-failure.js'
@@ -85,7 +85,7 @@ export const BILLING_CHECK: RecordCheck<'billing'> = {
     ...billingSellerRequests(record).map((request) => stored('audited', request)),
     // Every vote that can change the tally: the backers and the sellers off the reference alike, each bound to the
     // audited model whatever service is stored beside it.
-    ...[...(record.crowd?.backers ?? []), ...(record.crowd?.others ?? [])].map((voter) => stored({ peerId: voter.peerId }, voter.request)),
+    ...storedCrowdRequests(record.crowd),
   ],
   paid: billingPaidRequests,
   describeFlag: describeBillingFlag,
@@ -99,7 +99,7 @@ export const BILLING_CHECK: RecordCheck<'billing'> = {
   phase: 'after-questions',
   thinking: {
     needs: { seller: 'own', reference: 'bank', crowd: 'bare' },
-    why: 'the multi-turn billing check sends the seller\'s own discovered suppression on its Chat calls, so output billing is judged without hidden reasoning; output that itemises no reasoning is not judged where reasoning stays on (Messages and Responses calls carry no setting; a level other than none on a model that always thinks; a setting that could not turn it off; the seller\'s own calls showing reasoning), as such reasoning cannot be told apart from padding; a reasoning count above 0 is still taken off and the rest judged, and a count of 0 is judged only while none of the seller\'s own calls shows reasoning (some hosts report 0 on a call whose reasoning they stripped); the reference counts input only',
+    why: 'the multi-turn billing check sends the seller\'s own discovered suppression on its Chat calls, so output billing is judged without hidden reasoning; output that itemises no reasoning is not judged where reasoning stays on (Messages and Responses calls carry no setting; bare Chat requests carry no suppression; a level other than none on a model that always thinks; a setting that could not turn it off; the seller\'s own calls showing reasoning), as such reasoning cannot be told apart from padding; a reasoning count above 0 is still taken off and the rest judged, and a count of 0 is judged only while none of the seller\'s own calls shows reasoning (some hosts report 0 on a call whose reasoning they stripped); the reference counts input only',
   },
   screen: (own) => ({
     // A check the audit's time limit stops is stored as stopped, never left out as one the run did not have.
@@ -189,12 +189,18 @@ export const BILLING_CHECK: RecordCheck<'billing'> = {
 }
 
 /**
- * Whether the seller's reasoning is not suppressed: no setting at all, discovery fell back (`bare-expanded`, or no
- * strategy), or the setting asks for a thinking level other than `none` (`low` or `minimal`: the model always
- * thinks). `bare` is a strategy that reached zero reasoning tokens, so it counts as suppressed.
+ * Whether the seller's reasoning is not suppressed: no setting at all, discovery sent no suppression (`bare`,
+ * `bare-expanded`, no strategy, or empty overrides without a prefill), or the setting asks for a thinking level
+ * other than `none` (`low` or `minimal`: the model always thinks). `bare` sends no suppression on the wire and
+ * can still be chosen when reasoning tokens are positive, so it counts as unsuppressed.
  */
 function reasoningUnsuppressed(setting: ThinkingSetting): boolean {
   const strategy = setting.strategy as string | null
   const level = settingLevel(setting)
-  return setting.source === 'none' || strategy === null || strategy === 'bare-expanded' || (level !== null && level !== 'none')
+  return setting.source === 'none'
+    || strategy === null
+    || strategy === 'bare'
+    || strategy === 'bare-expanded'
+    || asSuppression(setting) === null
+    || (level !== null && level !== 'none')
 }

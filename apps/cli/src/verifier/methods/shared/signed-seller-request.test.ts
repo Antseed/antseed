@@ -315,3 +315,117 @@ test('expiring boundedProbeClock on first try preserves the timeout reason while
     parent.dispose()
   }
 })
+
+test('seller-attributable 429 resets the probe idle budget for the retry while buyer-local errors do not', async () => {
+  const sleep = (ms: number, signal?: AbortSignal | null) => new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason); return }
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve() }, ms)
+    const onAbort = () => { clearTimeout(timer); reject(signal!.reason) }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+  const makeReader = (signed: Map<string, { request: Uint8Array; response: Uint8Array }>) => ({
+    async waitForVerified(input: { requestId: string; sellerPeerId: string; advertisedService: string }) {
+      const bytes = signed.get(input.requestId)!
+      return {
+        requestId: input.requestId, status: 'verified' as const, failureReason: null,
+        responseAuth: { requestId: input.requestId, sellerPeerId: input.sellerPeerId, advertisedService: input.advertisedService },
+        signedPreimages: {
+          encoding: 'antseed-http-codec-v1' as const, signatureEncoding: 'antseed-response-auth-signing-v1' as const,
+          requestBase64: Buffer.from(bytes.request).toString('base64'), responseBase64: Buffer.from(bytes.response).toString('base64'),
+          responseAuthSigningBase64: 'AA==', requestHash: `0x${'44'.repeat(32)}`, responseHash: `0x${'55'.repeat(32)}`,
+        },
+      }
+    },
+    close() {},
+  }) as unknown as SignedSellerRequestInput['responseAuthReader']
+
+  // 1. Seller returns HTTP 429 after 90ms of a 140ms idle budget; retry succeeds in 80ms (170ms total > 140ms, within fresh 140ms budget).
+  {
+    const parent = totalClock()
+    const probeClock = boundedProbeClock({ ...parent, idleMs: 140 })
+    const signed = new Map<string, { request: Uint8Array; response: Uint8Array }>()
+    let tries = 0
+    try {
+      const record = await askSellerSigned({
+        proxyBaseUrl: 'http://127.0.0.1:1',
+        peerId: PEER,
+        service: 'claude-sonnet-5',
+        responseAuthReader: makeReader(signed),
+        limiter: new ConcurrencyLimiter(2),
+        signal: probeClock.signal,
+        clock: probeClock,
+        wait: async () => {},
+        fetchFn: async (_url, init) => {
+          tries += 1
+          const requestId = new Headers(init?.headers).get('x-antseed-request-id')!
+          if (tries === 1) {
+            await sleep(90, init?.signal)
+            return new Response('rate limited', {
+              status: 429,
+              headers: { 'x-antseed-request-id': requestId, 'x-antseed-fault-attribution': 'peer' },
+            })
+          }
+          await sleep(80, init?.signal)
+          const body = JSON.stringify({ object: 'chat.completion', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] })
+          signed.set(requestId, {
+            request: encodeHttpRequest({ requestId, method: 'POST', path: '/v1/chat/completions', headers: {}, body: init!.body as Uint8Array }),
+            response: encodeHttpResponse({ requestId, statusCode: 200, headers: {}, body: new TextEncoder().encode(body) }),
+          })
+          return new Response(body, { status: 200, headers: { 'x-antseed-request-id': requestId } })
+        },
+      }, { messages: [] })
+      assert.equal(tries, 2)
+      assert.equal(record.failureReason, null, `expected retry to succeed within fresh idle window, got: ${record.failureReason}`)
+      assert.equal(signedExchange(record)?.response.statusCode, 200)
+    } finally {
+      probeClock.close()
+      parent.dispose()
+    }
+  }
+
+  // 2. Controls: local proxy 502 (no x-antseed-request-id) and buyer-fault 503 (x-antseed-fault-attribution: buyer) do NOT reset the idle clock.
+  for (const [label, firstResponse] of [
+    ['local proxy 502 without request id', () => new Response('peer unreachable', { status: 502 })],
+    ['buyer-fault 503', (requestId: string) => new Response('buyer reserve error', {
+      status: 503,
+      headers: { 'x-antseed-request-id': requestId, 'x-antseed-fault-attribution': 'buyer' },
+    })],
+  ] as const) {
+    const parent = totalClock()
+    const probeClock = boundedProbeClock({ ...parent, idleMs: 140 })
+    const signed = new Map<string, { request: Uint8Array; response: Uint8Array }>()
+    let tries = 0
+    try {
+      const record = await askSellerSigned({
+        proxyBaseUrl: 'http://127.0.0.1:1',
+        peerId: PEER,
+        service: 'claude-sonnet-5',
+        responseAuthReader: makeReader(signed),
+        limiter: new ConcurrencyLimiter(2),
+        signal: probeClock.signal,
+        clock: probeClock,
+        wait: async () => {},
+        fetchFn: async (_url, init) => {
+          tries += 1
+          const requestId = new Headers(init?.headers).get('x-antseed-request-id')!
+          if (tries === 1) {
+            await sleep(90, init?.signal)
+            return firstResponse(requestId)
+          }
+          await sleep(80, init?.signal)
+          const body = JSON.stringify({ object: 'chat.completion', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] })
+          signed.set(requestId, {
+            request: encodeHttpRequest({ requestId, method: 'POST', path: '/v1/chat/completions', headers: {}, body: init!.body as Uint8Array }),
+            response: encodeHttpResponse({ requestId, statusCode: 200, headers: {}, body: new TextEncoder().encode(body) }),
+          })
+          return new Response(body, { status: 200, headers: { 'x-antseed-request-id': requestId } })
+        },
+      }, { messages: [] })
+      assert.equal(tries, 2, label)
+      assert.match(record.failureReason ?? '', /did not answer the long text within 140ms/, `${label}: buyer-local error must not reset idle clock`)
+    } finally {
+      probeClock.close()
+      parent.dispose()
+    }
+  }
+})

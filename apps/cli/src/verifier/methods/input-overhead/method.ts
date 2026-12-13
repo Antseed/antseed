@@ -1,5 +1,5 @@
 import type { KbfReferenceV1 } from '@antseed/fingerprints'
-import { stored, type RecordCheck } from '../../audit-method.js'
+import { stored, storedCrowdRequests, type RecordCheck } from '../../audit-method.js'
 import {
   INPUT_OVERHEAD_RULE,
   createInputOverheadScreen,
@@ -56,7 +56,7 @@ export const INPUT_OVERHEAD_CHECK: RecordCheck<'inputOverhead'> = {
     ...record.seller.map((request) => stored('audited', request)),
     // Every vote that can change the tally: the backers and the sellers off the reference alike, each bound to the
     // audited model whatever service is stored beside it.
-    ...[...(record.crowd?.backers ?? []), ...(record.crowd?.others ?? [])].map((voter) => stored({ peerId: voter.peerId }, voter.request)),
+    ...storedCrowdRequests(record.crowd),
   ],
   paid: inputOverheadPaidRequests,
   describeFlag: describeInputOverhead,

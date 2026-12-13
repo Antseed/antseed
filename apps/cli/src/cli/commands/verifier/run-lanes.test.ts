@@ -2437,3 +2437,127 @@ test('--resume-run uses epoch-wide retry evidence for epoch-wide give-up decisio
     })
   }
 }))
+
+test('post-enrollment refresh rechecks buyer nativeProtocolOnly when buyer PID or URL changes, in both directions', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const realModelRun = '../../../verifier/model-run.js?real'
+  const { classifyScheduledTarget, classifyVerificationTargetServices } = await import(realModelRun) as typeof import('../../../verifier/model-run.js')
+  const { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } = await import('@antseed/node')
+  const model = 'claude-a'
+  setAuditedModelsForTesting({ [model]: { upstreamModel: `vendor/${model}`, contrastModels: [] } })
+  const peerA = 'aa'.repeat(20)
+  const peerB = 'bb'.repeat(20)
+  const priced = (input: number, output: number) => ({
+    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
+    services: { [model]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+  })
+  const offering = (peerId: string, messages: ReturnType<typeof priced>) => ({
+    peerId, displayName: null, lastSeen: Date.now(), models: [model], refusedModels: [],
+    providers: ['openai-compat', 'anthropic'],
+    capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
+    reputationScore: 90,
+    providerPricing: { 'openai-compat': priced(1, 2), anthropic: messages },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+  }) as unknown as PeerInfo
+  const fakes = fakeHolder.laneFakes as Record<string, unknown>
+  fakes.classifyVerificationTargetServices = (...args: Parameters<typeof classifyVerificationTargetServices>) => (
+    classifyVerificationTargetServices(...args)
+  )
+  fakes.classifyScheduledTarget = (...args: Parameters<typeof classifyScheduledTarget>) => (
+    classifyScheduledTarget(...args)
+  )
+  fakes.resolveAuditPriceCaps = (_config: unknown, models: string[]) => ({
+    caps: new Map(models.map((name) => [name, {
+      model: name, source: 'configured', ratio: 1, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 },
+    }])),
+    unpriced: new Map(),
+  })
+
+  try {
+    // Direction 1: supported (true, pid 101, port 8377) -> unsupported replacement (false, pid 202, port 8378).
+    // After enrollment, peerA's native Messages price rises above cap while Chat stays in cap: replacement buyer
+    // does not support native-only billing, so lane replanning must skip the native gate AND create NO billing screen.
+    scenario.questionSets.clear()
+    scenario.build = async (builtModel) => { scenario.questionSets.add(builtModel) }
+    const initialSupported = { ...snapshot([offering(peerA, priced(1.5, 3))], true), pid: 101, baseUrl: 'http://127.0.0.1:8377' }
+    const replacementUnsupported = { ...snapshot([offering(peerA, priced(5, 20))], false), pid: 202, baseUrl: 'http://127.0.0.1:8378' }
+    let reads = 0
+    const snapshotCalls: Array<{ options?: Record<string, unknown> }> = []
+    fakes.loadBuyerProxySnapshot = async (_dataDir: string, options?: Record<string, unknown>) => {
+      snapshotCalls.push({ options })
+      reads += 1
+      return reads === 1 ? initialSupported : replacementUnsupported
+    }
+    const auditedContexts1: Array<{ peerId: string; proxy: ReturnType<typeof snapshot>; hasBilling: boolean }> = []
+    scenario.audit = async (_m, peerId, context) => {
+      const ctx = context as { proxy: ReturnType<typeof snapshot>; billing?: unknown }
+      auditedContexts1.push({ peerId, proxy: ctx.proxy, hasBilling: ctx.billing !== undefined })
+    }
+    await scenario.run({ fresh: true })
+    assert.equal(auditedContexts1.length, 1, `unsupported replacement must skip native price gate and still audit Chat: ${JSON.stringify(auditedContexts1)}`)
+    assert.equal(auditedContexts1[0]!.proxy.pid, 202)
+    assert.equal(auditedContexts1[0]!.proxy.baseUrl, 'http://127.0.0.1:8378')
+    assert.equal(auditedContexts1[0]!.proxy.nativeProtocolOnly, false)
+    assert.equal(auditedContexts1[0]!.hasBilling, false, 'unsupported replacement buyer must not receive a billing screen')
+    assert.notEqual(snapshotCalls[1]?.options?.['probeNativeProtocolOnly'], false, 'refresh must not unconditionally disable capability probing')
+
+    // Direction 2: unsupported (false, pid 303, port 8379) -> supported replacement (true, pid 404, port 8380).
+    // Uses a separate model so Direction 1's closed window does not suppress auditing.
+    // Initial snapshot has peerA (in-cap native) and peerB (above-cap native). Replacement buyer supports native-only,
+    // so lane replanning must enforce the native gate (skipping peerB) AND create the billing screen for peerA.
+    const model2 = 'claude-b'
+    setAuditedModelsForTesting({ [model2]: { upstreamModel: `vendor/${model2}`, contrastModels: [] } })
+    const priced2 = (input: number, output: number) => ({
+      defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
+      services: { [model2]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+    })
+    const offering2 = (peerId: string, messages: ReturnType<typeof priced2>) => ({
+      peerId, displayName: null, lastSeen: Date.now(), models: [model2], refusedModels: [],
+      providers: ['openai-compat', 'anthropic'],
+      capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
+      reputationScore: 90,
+      providerPricing: { 'openai-compat': priced2(1, 2), anthropic: messages },
+      providerServiceApiProtocols: {
+        'openai-compat': { services: { [model2]: ['openai-chat-completions'] } },
+        anthropic: { services: { [model2]: ['anthropic-messages'] } },
+      },
+    }) as unknown as PeerInfo
+    scenario.log.length = 0
+    scenario.questionSets.clear()
+    const initialUnsupported = {
+      ...snapshot([offering2(peerA, priced2(1.5, 3)), offering2(peerB, priced2(5, 20))], false),
+      pid: 303, baseUrl: 'http://127.0.0.1:8379',
+    }
+    const replacementSupported = {
+      ...snapshot([offering2(peerA, priced2(1.5, 3)), offering2(peerB, priced2(5, 20))], true),
+      pid: 404, baseUrl: 'http://127.0.0.1:8380',
+    }
+    reads = 0
+    const auditedContexts2: Array<{ peerId: string; proxy: ReturnType<typeof snapshot>; hasBilling: boolean }> = []
+    fakes.loadBuyerProxySnapshot = async () => {
+      reads += 1
+      return reads === 1 ? initialUnsupported : replacementSupported
+    }
+    scenario.audit = async (_m, peerId, context) => {
+      const ctx = context as { proxy: ReturnType<typeof snapshot>; billing?: unknown }
+      auditedContexts2.push({ peerId, proxy: ctx.proxy, hasBilling: ctx.billing !== undefined })
+    }
+    await scenario.run({ fresh: true })
+    assert.deepEqual(
+      auditedContexts2.map((entry) => entry.peerId),
+      [peerA],
+      `supported replacement must enforce native price gate and skip above-cap peerB: ${JSON.stringify(auditedContexts2)}`,
+    )
+    assert.equal(auditedContexts2[0]!.proxy.pid, 404)
+    assert.equal(auditedContexts2[0]!.proxy.baseUrl, 'http://127.0.0.1:8380')
+    assert.equal(auditedContexts2[0]!.proxy.nativeProtocolOnly, true)
+    assert.equal(auditedContexts2[0]!.hasBilling, true, 'supported replacement buyer must create a billing screen')
+  } finally {
+    setAuditedModelsForTesting({
+      'model-a': { upstreamModel: 'vendor/model-a', contrastModels: [] },
+      'model-b': { upstreamModel: 'vendor/model-b', contrastModels: [] },
+    })
+  }
+}))

@@ -376,6 +376,17 @@ export const stored = (
   request: Pick<TokenizerSellerRequestV1, 'requestIds' | 'responseAuth'>,
 ): StoredRequest => ({ signer, requestIds: request.requestIds, responseAuth: request.responseAuth })
 
+/** Every witness request stored in a crowd (backers first, then off-reference voters), bound to each voter's peer ID. */
+export const storedCrowdRequests = (
+  crowd: {
+    readonly backers?: ReadonlyArray<{ peerId: string; request: Pick<TokenizerSellerRequestV1, 'requestIds' | 'responseAuth'> }>
+    readonly others?: ReadonlyArray<{ peerId: string; request: Pick<TokenizerSellerRequestV1, 'requestIds' | 'responseAuth'> }>
+  } | undefined,
+): StoredRequest[] => [
+  ...(crowd?.backers ?? []),
+  ...(crowd?.others ?? []),
+].map((voter) => stored({ peerId: voter.peerId }, voter.request))
+
 /** A test's own word for its outcome as a finding's: its word for a flag, its word for a pass, and no result for any other. */
 export const outcome = (value: string | undefined, flag: string, pass: string): Exclude<CheckOutcome, 'not-run'> =>
   value === flag ? 'flag' : value === pass ? 'pass' : 'inconclusive'

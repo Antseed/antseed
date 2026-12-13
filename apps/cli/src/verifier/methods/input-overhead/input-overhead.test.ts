@@ -1969,3 +1969,164 @@ test('input-overhead witness whose configured alias appears before its built-in 
   assert.doesNotThrow(() => validateStoredChecks(evidence, 'submit'))
   assert.doesNotThrow(() => validateStoredChecks(evidence, 'confirmer'))
 })
+
+test('input-overhead excludes signed free-allowance responses from paid verdicts in live judging and replay while keeping covered counts for witness comparisons', async () => {
+  const text = generateInputOverheadText(fixedSequence(1))
+  const ref = referenceCount7(text)
+  const makeRef = async (): Promise<InputOverheadReferenceV1> => measureInputOverheadReference({
+    text,
+    ask: async (contents) => ({
+      upstream: null,
+      results: contents.map((c) => ({ inputTokens: referenceCount7(c), cachedInput: false, provider: 'Provider-A', failure: null })),
+    }),
+  })
+  const makeHarness = (peers: Record<string, (call: number, content: string) => { tokens: number; freeAllowance: boolean }>) => {
+    const calls = new Map<string, number>()
+    const signedById = new Map<string, { peerId: string; service: string; requestBase64: string; responseBase64: string }>()
+    const fetchFn: typeof fetch = async (_url, init) => {
+      const headers = new Headers(init?.headers)
+      const peerId = headers.get('x-antseed-pin-peer')!
+      const requestId = headers.get('x-antseed-request-id')!
+      const body = init!.body as Uint8Array
+      const parsed = JSON.parse(new TextDecoder().decode(body)) as { model: string; messages: Array<{ content: string }> }
+      const n = (calls.get(peerId) ?? 0) + 1
+      calls.set(peerId, n)
+      const reply = peers[peerId]!(n, parsed.messages[0]!.content)
+      const responseBody = JSON.stringify({
+        object: 'chat.completion',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: reply.tokens, completion_tokens: 1 },
+      })
+      const signedHeaders: Record<string, string> = {
+        'content-type': 'application/json',
+        ...(reply.freeAllowance ? { 'x-antseed-free-tier': 'covered' } : {}),
+      }
+      signedById.set(requestId, {
+        peerId,
+        service: parsed.model,
+        requestBase64: signedRequestBase64(requestId, body),
+        responseBase64: Buffer.from(encodeHttpResponse({
+          requestId, statusCode: 200, headers: signedHeaders, body: new TextEncoder().encode(responseBody),
+        })).toString('base64'),
+      })
+      return new Response(responseBody, {
+        status: 200,
+        headers: { ...signedHeaders, 'x-antseed-request-id': requestId },
+      })
+    }
+    const responseAuthReader: ResponseAuthReader = {
+      async waitForVerified({ requestId }) {
+        const ex = signedById.get(requestId)!
+        return {
+          requestId, status: 'verified',
+          responseAuth: { version: 1 as const, requestId, sellerPeerId: ex.peerId, buyerPeerId: 'ff'.repeat(20), advertisedService: ex.service, channelId: `0x${'cc'.repeat(32)}`, provider: 'mock', statusCode: 200, requestHash: `0x${'11'.repeat(32)}`, responseHash: `0x${'22'.repeat(32)}`, responseStartedAt: 1, responseCompletedAt: 2, signature: `0x${'33'.repeat(65)}`, receivedAt: 3, verified: true, verificationError: null },
+          signedPreimages: { encoding: 'antseed-http-codec-v1', signatureEncoding: 'antseed-response-auth-signing-v1', requestBase64: ex.requestBase64, responseBase64: ex.responseBase64, responseAuthSigningBase64: 'AA==', requestHash: `0x${'44'.repeat(32)}`, responseHash: `0x${'55'.repeat(32)}` },
+          failureReason: null,
+        }
+      },
+      close() {},
+    }
+    const screen = createInputOverheadScreen<null>({
+      model: SERVICE,
+      sellers: Object.keys(peers).map((peerId) => ({ peerId, service: SERVICE })),
+      proxyBaseUrl: 'http://127.0.0.1:8390',
+      responseAuthReader,
+      limiter: new ConcurrencyLimiter(4),
+      fetchFn,
+      reference: makeRef,
+    })
+    return { screen, calls }
+  }
+
+  // (a1) Both audited probes covered by free allowance with over-line usage + corroborating witness -> inconclusive (NOT inflated / NOT clean).
+  const allCoveredOver = makeHarness({
+    a: () => ({ tokens: ref + 6_501, freeAllowance: true }),
+    b: () => ({ tokens: ref, freeAllowance: false }),
+  })
+  const overRecord = await allCoveredOver.screen.check({ peerId: 'a', service: SERVICE }, null)
+  assert.equal(overRecord.seller.length, 2)
+  assert.equal(overRecord.outcome, 'inconclusive', `all-covered over-line must be inconclusive: ${overRecord.reason}`)
+  assert.match(overRecord.reason ?? '', /free allowance/i)
+  assert.equal(overRecord.crowd, undefined, 'all-covered seller must not query crowd')
+  assert.equal(INPUT_OVERHEAD_CHECK.findings[0]!.ofRecord(overRecord), 'inconclusive')
+  valid(JSON.parse(JSON.stringify(overRecord)) as InputOverheadV1, 'a')
+  assert.throws(
+    () => validateInputOverhead({ ...JSON.parse(JSON.stringify(overRecord)) as InputOverheadV1, outcome: 'inflated', reason: null }, { auditedPeerId: 'a', auditedService: SERVICE }),
+    /does not follow/,
+  )
+  assert.throws(
+    () => validateInputOverhead({ ...JSON.parse(JSON.stringify(overRecord)) as InputOverheadV1, outcome: 'clean', reason: null }, { auditedPeerId: 'a', auditedService: SERVICE }),
+    /does not follow/,
+  )
+
+  // (a2) Both audited probes covered by free allowance with within-line usage -> inconclusive (free allowance never clears a paid finding),
+  // while seller a's covered first ask is still reused as a cached witness vote when another seller on the same screen is audited.
+  const allCoveredWithin = makeHarness({
+    a: () => ({ tokens: ref, freeAllowance: true }),
+    b: () => ({ tokens: ref + 6_501, freeAllowance: false }),
+  })
+  const withinRecord = await allCoveredWithin.screen.check({ peerId: 'a', service: SERVICE }, null)
+  assert.equal(withinRecord.seller.length, 2)
+  assert.equal(withinRecord.outcome, 'inconclusive', `all-covered within-line must not clear as clean: ${withinRecord.reason}`)
+  assert.match(withinRecord.reason ?? '', /free allowance/i)
+  valid(JSON.parse(JSON.stringify(withinRecord)) as InputOverheadV1, 'a')
+  const aCallsAfterOwnAudit = allCoveredWithin.calls.get('a')
+  const peerBFlaggedByCoveredA = await allCoveredWithin.screen.check({ peerId: 'b', service: SERVICE }, null)
+  assert.equal(peerBFlaggedByCoveredA.outcome, 'inflated', peerBFlaggedByCoveredA.reason ?? '')
+  assert.equal(peerBFlaggedByCoveredA.crowd?.backers.length, 1)
+  assert.equal(peerBFlaggedByCoveredA.crowd?.backers[0]?.peerId, 'a')
+  assert.equal(allCoveredWithin.calls.get('a'), aCallsAfterOwnAudit, 'peer a covered first ask must be reused as witness vote without re-asking')
+  valid(JSON.parse(JSON.stringify(peerBFlaggedByCoveredA)) as InputOverheadV1, 'b')
+  // Replay also rejects attaching a stored crowd to an all-covered record.
+  assert.throws(
+    () => validateInputOverhead(
+      { ...JSON.parse(JSON.stringify(overRecord)) as InputOverheadV1, crowd: JSON.parse(JSON.stringify(peerBFlaggedByCoveredA.crowd)) },
+      { auditedPeerId: 'a', auditedService: SERVICE },
+    ),
+    /stores a crowd/,
+  )
+
+  // (b1) Mixed: ask 1 covered within-line (does NOT clear) + ask 2 billable over-line + covered witness -> inflated live and on replay.
+  const coveredWithinThenBillableOver = makeHarness({
+    a: (call) => (call === 1 ? { tokens: ref, freeAllowance: true } : { tokens: ref + 6_501, freeAllowance: false }),
+    b: () => ({ tokens: ref, freeAllowance: true }),
+  })
+  const mixedFlag1 = await coveredWithinThenBillableOver.screen.check({ peerId: 'a', service: SERVICE }, null)
+  assert.equal(mixedFlag1.seller.length, 2)
+  assert.equal(mixedFlag1.outcome, 'inflated', mixedFlag1.reason ?? '')
+  assert.equal(mixedFlag1.crowd?.backers.length, 1, 'covered witness still corroborates the reference')
+  assert.match(describeInputOverhead(mixedFlag1), /on each of 1 billable ask, over the line/)
+  assert.doesNotMatch(describeInputOverhead(mixedFlag1), /\(none within the line\)/)
+  valid(JSON.parse(JSON.stringify(mixedFlag1)) as InputOverheadV1, 'a')
+
+  // (b2) Mixed: ask 1 billable over-line + ask 2 covered within-line (does NOT clear) -> inflated live and on replay.
+  const billableOverThenCoveredWithin = makeHarness({
+    a: (call) => (call === 1 ? { tokens: ref + 6_501, freeAllowance: false } : { tokens: ref, freeAllowance: true }),
+    b: () => ({ tokens: ref, freeAllowance: false }),
+  })
+  const mixedFlag2 = await billableOverThenCoveredWithin.screen.check({ peerId: 'a', service: SERVICE }, null)
+  assert.equal(mixedFlag2.seller.length, 2)
+  assert.equal(mixedFlag2.outcome, 'inflated', mixedFlag2.reason ?? '')
+  valid(JSON.parse(JSON.stringify(mixedFlag2)) as InputOverheadV1, 'a')
+
+  // (b3) Mixed: ask 1 covered over-line (does NOT trigger) + ask 2 billable within-line -> clean live and on replay.
+  const coveredOverThenBillableWithin = makeHarness({
+    a: (call) => (call === 1 ? { tokens: ref + 6_501, freeAllowance: true } : { tokens: ref, freeAllowance: false }),
+    b: () => ({ tokens: ref, freeAllowance: false }),
+  })
+  const mixedClean = await coveredOverThenBillableWithin.screen.check({ peerId: 'a', service: SERVICE }, null)
+  assert.equal(mixedClean.seller.length, 2)
+  assert.equal(mixedClean.outcome, 'clean', mixedClean.reason ?? '')
+  valid(JSON.parse(JSON.stringify(mixedClean)) as InputOverheadV1, 'a')
+
+  // (b4) Mixed: ask 1 covered over-line (does NOT trigger) + ask 2 billable under-line -> inconclusive (under, NOT inflated).
+  const coveredOverThenBillableUnder = makeHarness({
+    a: (call) => (call === 1 ? { tokens: ref + 6_501, freeAllowance: true } : { tokens: ref - 1_500, freeAllowance: false }),
+    b: () => ({ tokens: ref, freeAllowance: false }),
+  })
+  const mixedUnder = await coveredOverThenBillableUnder.screen.check({ peerId: 'a', service: SERVICE }, null)
+  assert.equal(mixedUnder.seller.length, 2)
+  assert.equal(mixedUnder.outcome, 'inconclusive', mixedUnder.reason ?? '')
+  assert.equal(mixedUnder.crowd, undefined)
+  valid(JSON.parse(JSON.stringify(mixedUnder)) as InputOverheadV1, 'a')
+})

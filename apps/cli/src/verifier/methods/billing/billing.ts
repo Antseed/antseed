@@ -1,6 +1,5 @@
 import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto'
 import { canonicalJsonStringify, thinkingLevelOf, thinkingStrategyRequest, type ThinkingDiscoveryStrategy } from '@antseed/fingerprints'
-import { decodeHttpResponse } from '@antseed/node'
 import { NATIVE_PROTOCOL_ONLY_HEADER } from '../../../proxy/routing.js'
 import { SPEND_ATTRIBUTION_HEADER } from '../../../proxy/spend-attribution.js'
 import { coveredByFreeAllowance } from '../../../proxy/telemetry.js'
@@ -12,14 +11,14 @@ import { DEFAULT_SPEND_WAIT_TIMEOUT_MS, type RequestSpendReader } from '../../sp
 import { isDiscoveryMember, isDiscoveryPrefill, settingLevel } from '../../audit-thinking.js'
 import {
   addPeerOffer,
-  isReplayWitnessReply,
   isReplayWitnessService,
   replayWitnessAliases,
   replayWitnessPeers,
   screenSettingsKey,
   type ReplayAuditedModel,
 } from '../shared/audited-model.js'
-import { createCrowdDeadline, createCrowdVoteCache } from '../shared/crowd-votes.js'
+import { createCrowdDeadline, createCrowdVoteCache, resolveReplayWitnessVote, witnessVoteKey } from '../shared/crowd-votes.js'
+import { signedFreeAllowance } from '../shared/signed-free-allowance.js'
 import { isRecord, parseObject, type OutputRequestThinking } from '../shared/output-usage.js'
 import { runOffClock, type SellerClock } from '../shared/seller-clock.js'
 import {
@@ -849,11 +848,11 @@ function billingAttemptIds(input: Omit<BillingProbeRequestIdInput, 'attempt'>): 
  * Whether a stored Chat setting leaves the seller's reasoning on. A setting that sends members is decided by them alone:
  * on when they ask for a thinking level other than `none` and no prefill; members that are no level (`enable_thinking:
  * false`, `thinking: {type: 'disabled'}`) leave it off, whatever the strategy's name says. A setting that sends no
- * members is decided by its strategy: on for `bare-expanded` (nothing suppressed thinking) or, without a prefill, a level
- * other than `none` (`low` or `minimal` on a model that always thinks). Off for overrides that are no object, a setting
- * that turns thinking off (`none`, `disable-thinking`, `enable-thinking-false`, `prefill`, `bare`) and no setting: the
- * record's own `reasoningUnsuppressed` says then. Reasoning left on and not itemised cannot be told apart from padded
- * output, so that output is not judged.
+ * members is decided by its strategy: on for `bare` or `bare-expanded` (nothing suppressed thinking) or, without a
+ * prefill, a level other than `none` (`low` or `minimal` on a model that always thinks). Off for overrides that are no
+ * object, a setting that turns thinking off (`none`, `disable-thinking`, `enable-thinking-false`, `prefill`) and no
+ * setting (`null`/`undefined`; `billingCanaryInput` and `runBilling` treat `thinking === null` as unsuppressed).
+ * Reasoning left on and not itemised cannot be told apart from padded output, so that output is not judged.
  */
 export function thinkingLeavesReasoningOn(thinking: OutputRequestThinking | null | undefined): boolean {
   if (!thinking) return false
@@ -866,7 +865,7 @@ export function thinkingLeavesReasoningOn(thinking: OutputRequestThinking | null
     return level !== null && level !== 'none'
   }
   const strategy: unknown = (thinking as { strategy?: unknown }).strategy
-  if (strategy === 'bare-expanded') return true
+  if (strategy === 'bare' || strategy === 'bare-expanded') return true
   if (thinking.assistantPrefill !== undefined) return false
   const level = thinkingLevelOf(strategy)
   return level !== null && level !== 'none'
@@ -906,8 +905,9 @@ export function billingCacheKey(nonce: string, salt: string): string {
 
 /**
  * The judge's input from a record: each call with its signed usage, counts and prices. Reasoning counts as unsuppressed
- * when the record says so or its stored setting leaves it on (`thinkingLeavesReasoningOn`), so a stored record, a
- * re-judged one and `validateBilling` all judge a setting that leaves reasoning on the same way, whatever it stores.
+ * when the record says so, when no thinking setting was sent (`record.thinking === null`), or when its stored setting
+ * leaves reasoning on (`thinkingLeavesReasoningOn`), so a stored record, a re-judged one and `validateBilling` all judge
+ * unsuppressed reasoning the same way, whatever it stores.
  */
 export function billingCanaryInput(record: Pick<BillingV1, 'sessions' | 'reference' | 'crowd' | 'reasoningUnsuppressed' | 'thinking'>): BillingCanaryInput {
   const count = record.reference.count
@@ -933,24 +933,8 @@ export function billingCanaryInput(record: Pick<BillingV1, 'sessions' | 'referen
     })),
     refFirstCallCached: record.reference.firstCallCached,
     crowd: record.crowd && count !== null ? { reference: count, counts: record.crowd.counts } : null,
-    reasoningUnsuppressed: record.reasoningUnsuppressed === true || thinkingLeavesReasoningOn(record.thinking),
+    reasoningUnsuppressed: record.reasoningUnsuppressed === true || record.thinking === null || thinkingLeavesReasoningOn(record.thinking),
     breakpointsDropped: record.sessions.some((session) => session.breakpointsDropped),
-  }
-}
-
-/**
- * Whether the seller's verified signed response preimage carries the free-allowance coverage header
- * (`x-antseed-free-tier: covered`, set by the seller before ResponseAuth signing and honoured by buyer-core
- * `isCoveredByFreeAllowance`). Derived directly from stored signed bytes so live judging and replay agree.
- */
-function signedFreeAllowance(call: Pick<SignedSellerRequestV1, 'responseAuth'>): boolean {
-  const preimages = call.responseAuth?.status === 'verified' ? call.responseAuth.signedPreimages : null
-  if (!preimages) return false
-  try {
-    const answered = decodeHttpResponse(Buffer.from(preimages.responseBase64, 'base64'))
-    return coveredByFreeAllowance(answered.headers)
-  } catch {
-    return false
   }
 }
 
@@ -1210,9 +1194,10 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
   )
   const record: BillingV1 = {
     rule, outcome: 'inconclusive', reason: null, service: input.service, protocols, variant, pricing, thinking,
-    // Calls that carry no thinking setting (Messages, Responses) leave the seller's reasoning as it is, as does a setting
-    // that leaves it on. A fallback is always from one Chat variant to the other, so the chosen variant decides it.
-    reasoningUnsuppressed: input.reasoningUnsuppressed === true || !carriesThinking(variant) || thinkingLeavesReasoningOn(thinking),
+    // Calls that carry no thinking setting (Messages, Responses, or bare Chat requests with no suppression) leave
+    // the seller's reasoning as it is, as does a setting that leaves it on. A fallback is always from one Chat
+    // variant to the other, so the chosen variant decides it.
+    reasoningUnsuppressed: input.reasoningUnsuppressed === true || !carriesThinking(variant) || thinking === null || thinkingLeavesReasoningOn(thinking),
     reference, sessions: [], answers: [], judgement: null,
   }
   if (reference.count === null) {
@@ -1504,7 +1489,6 @@ export function createBillingScreen<Settings>(input: BillingTiming & {
 }): BillingScreen<Settings> {
   const rule = input.rule ?? BILLING_RULE
   const key = (seller: Pick<BillingSeller, 'peerId'>): string => peerComparisonKey(seller.peerId)
-  const voteKey = (peer: string, service: string): string => `${peer}\u0000${service.trim().toLowerCase()}`
   type Peer = { peerId: string; service: string; serviceAliases?: readonly string[]; protocols?: readonly string[] }
   const peers = new Map<string, Peer[]>()
   for (const seller of input.sellers) addPeerOffer(peers, key(seller), seller)
@@ -1588,29 +1572,19 @@ export function createBillingScreen<Settings>(input: BillingTiming & {
         }
         const collected = await Promise.all(witnessPeers.map(async ([peer, other]): Promise<Vote> => {
           const unanswered: Vote = { peerId: other.peerId, service: other.service, nonce: '', requestIdSalt: '', thinking: null, request: null }
-          const selectedKey = voteKey(peer, other.service)
-          // Reuse an already-tracked replayable alias vote for this peer (when not yet tracked under `other.service`).
-          if (!scope.votes.get(selectedKey)) {
-            for (const candidate of peers.get(peer) ?? []) {
-              if (!isReplayWitnessService(candidate.service, audited)) continue
-              const candidateKey = voteKey(peer, candidate.service)
-              if (candidateKey === selectedKey) continue
-              const existing = scope.votes.get(candidateKey)
-              if (!existing) continue
-              const cached = await inTime(existing)
-              if (cached === null) return unanswered
-              if (measured(cached) && isReplayWitnessReply(cached.service, cached.request?.responseAuth?.record?.advertisedService, audited)) {
-                return cached
-              }
-            }
-          }
-          // A shared vote that ended without a measure is asked again, once, under the selected replayable offer.
-          const resolved = (await scope.votes.resolve(selectedKey, inTime, () => askAfresh(selectedKey, other))) ?? unanswered
-          // A cached reply asked or signed under an operator-configured alias replay will not recognize cannot vote.
-          if (resolved.request && !isReplayWitnessReply(resolved.service, resolved.request.responseAuth?.record?.advertisedService, audited)) {
-            return unanswered
-          }
-          return resolved
+          return (await resolveReplayWitnessVote({
+            cache: scope.votes,
+            peer,
+            selectedOffer: other,
+            peerOffers: peers.get(peer) ?? [],
+            audited,
+            waitForVote: inTime,
+            askAfresh,
+            isMeasured: measured,
+            hasReply: (vote) => vote.request !== null,
+            askedService: (vote) => vote.service,
+            signedService: (vote) => vote.request?.responseAuth?.record?.advertisedService,
+          })) ?? unanswered
         }))
         // Preserve audit stop separately; at the crowd's own deadline, return completed signed votes + nulls for
         // pending witnesses so `tallyCrowdVotes` decides identically live and on replay.
@@ -1641,7 +1615,7 @@ export function createBillingScreen<Settings>(input: BillingTiming & {
         ...(input.onDebugFailure ? { onDebugFailure: input.onDebugFailure } : {}),
         // This seller's first call is its vote for the others on the same bank and service, unless one is known already.
         onFirstCallStart: (pending) => {
-          scope.votes.rememberIfAbsent(voteKey(key(seller), seller.service), pending.then(
+          scope.votes.rememberIfAbsent(witnessVoteKey(key(seller), seller.service), pending.then(
             (first): Vote => ({ peerId: seller.peerId, service: seller.service, nonce: first.nonce, requestIdSalt: first.requestIdSalt, thinking: first.thinking, request: first.call }),
             (): Vote => ({ peerId: seller.peerId, service: seller.service, nonce: '', requestIdSalt: '', thinking: null, request: null }),
           ))
@@ -1770,8 +1744,8 @@ export function summarizeBilling(record: BillingV1): BillingSummary {
     diffFindings: record.outcome === 'flag' && judgement ? [...judgement.diffFindings] : [],
   }
   if (record.outcome === 'flag' && judgement) {
-    summary.inputExcessPercent = judgement.bill.inputExcessPercent
-    summary.outputExcessPercent = judgement.bill.outputExcessPercent
+    if (judgement.bill.fairInputMicroUsd > 0) summary.inputExcessPercent = judgement.bill.inputExcessPercent
+    if (judgement.bill.fairOutputMicroUsd > 0) summary.outputExcessPercent = judgement.bill.outputExcessPercent
   }
   if (judgement) {
     const cache = judgement.cache
@@ -1802,8 +1776,12 @@ export function describeBillingSummary(summary: BillingSummary): string {
   if (summary.diffFindings.length === 0) return `billing: it bills more than its signed usage supports, on ${summary.protocol}`
   const parts = summary.diffFindings.map((code) => `${DIFF_WORDS[code] ?? code} (${code})`)
   const excess: string[] = []
-  if (summary.diffFindings.includes('INFLATED_INPUT') && summary.inputExcessPercent !== undefined) excess.push(`input +${summary.inputExcessPercent}%`)
-  if (summary.diffFindings.includes('OUTPUT_INFLATED') && summary.outputExcessPercent !== undefined) excess.push(`output +${summary.outputExcessPercent}%`)
+  if (summary.diffFindings.includes('INFLATED_INPUT') && summary.inputExcessPercent !== undefined && summary.inputExcessPercent > 0) {
+    excess.push(`input +${summary.inputExcessPercent}%`)
+  }
+  if (summary.diffFindings.includes('OUTPUT_INFLATED') && summary.outputExcessPercent !== undefined && summary.outputExcessPercent > 0) {
+    excess.push(`output +${summary.outputExcessPercent}%`)
+  }
   return `billing: ${parts.join(', ')}${excess.length > 0 ? `, ${excess.join(', ')} over the honest bill` : ''} on ${summary.protocol}`
 }
 
@@ -1937,6 +1915,8 @@ export function validateBilling(
     if (record.reasoningUnsuppressed !== true) throw new Error('billing check judges reasoning as suppressed after dropping its thinking setting')
     allRequests.push(record.thinkingRefused)
     signedOnce(record.thinkingRefused, 'billing check thinking refusal')
+  } else if (record.thinking === null && record.reasoningUnsuppressed !== true) {
+    throw new Error('billing check judges reasoning as suppressed on calls that carry no thinking setting')
   }
   for (const [index, session] of record.sessions.entries()) {
     const planned = BILLING_SESSIONS[index]!
@@ -2018,7 +1998,8 @@ export function validateBilling(
     authenticatedMismatch: 'billing check stores a request ID beside a signed answer that is not the one its seller signed',
   })
   // Output suspects' answers: exactly the suspects', each the delivered answer (the screen reads no answer count).
-  const suspects = outputSuspects(billingCanaryInput(record), rule)
+  const canary = billingCanaryInput(record)
+  const suspects = outputSuspects(canary, rule)
   if (record.answers.length > 0 && (record.answers.length !== suspects.length || record.answers.some((answer, index) => answer.id !== suspects[index]))) {
     throw new Error('billing check counts answers that are not its output suspects\'')
   }
@@ -2035,7 +2016,7 @@ export function validateBilling(
     }
   }
   // The crowd, asked only when an accusation rests on the reference.
-  const withoutCrowd = judgeBillingCanary({ ...billingCanaryInput(record), crowd: null }, rule)
+  const withoutCrowd = judgeBillingCanary({ ...canary, crowd: null }, rule)
   const needsCrowd = billingNeedsCrowd(withoutCrowd)
   if (record.crowdRequests && (record.crowd || !needsCrowd)) throw new Error('billing check stores the requests of a crowd it does not leave undecided')
   if (record.crowd) {
@@ -2046,7 +2027,7 @@ export function validateBilling(
       audited, signedOnce,
     })
   }
-  const judgement = judgeBillingCanary(billingCanaryInput(record), rule)
+  const judgement = judgeBillingCanary(canary, rule)
   if (!sameJson(judgement, record.judgement)) throw new Error('billing check judgement does not follow from its calls')
   const stopped = record.outcome === 'inconclusive' && judgement.outcome !== 'flag'
     && record.reason === (record.sessions.length === 0 ? STOPPED_BEFORE_BILLING : STOPPED_DURING_BILLING)

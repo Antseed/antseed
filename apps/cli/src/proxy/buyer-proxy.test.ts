@@ -9773,3 +9773,91 @@ test('BuyerProxy telemetry and active session fallback resolve model tariff on a
   assert.equal(fallbackRes.headers['x-antseed-output-usd-per-million'], '6')
   assert.equal(fallbackRes.headers['x-antseed-cached-input-usd-per-million'], '0.3')
 })
+
+test('BuyerProxy telemetry and session fallback emit model tariff and normalized service name for space-padded model names (buffered and streamed)', async () => {
+  const usageBody = Buffer.from(JSON.stringify({ id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 1_000_000, output_tokens: 1_000_000 } }))
+  const sseChunk = Buffer.from('event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n')
+  const streamStub = async (_peer: PeerInfo, req: SerializedHttpRequest, callbacks: { onResponseStart?: (res: SerializedHttpResponse, meta: { streaming: boolean }) => void; onResponseChunk?: (chunk: { requestId: string; data: Uint8Array; done: boolean }) => void }) => {
+    const startRes: SerializedHttpResponse = { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) }
+    callbacks.onResponseStart?.(startRes, { streaming: true })
+    callbacks.onResponseChunk?.({ requestId: req.requestId, data: sseChunk, done: true })
+    return { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: sseChunk }
+  }
+
+  // 1. Direct route pricing: space-padded model name must hit the model tariff ($7/$21/$0.7), not session defaults ($1/$2).
+  const routePeer = makePeer('d', ['anthropic'])
+  routePeer.providerPricing = {
+    anthropic: {
+      defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+      services: { 'claude-sonnet-5': { inputUsdPerMillion: 7, outputUsdPerMillion: 21, cachedInputUsdPerMillion: 0.7 } },
+    },
+  }
+  routePeer.providerServiceApiProtocols = {
+    anthropic: { services: { 'claude-sonnet-5': ['anthropic-messages'] } },
+  }
+  const routeProxy = makeBuyerProxyWithPeers([routePeer], [routePeer], permissiveRouter())
+  ;(routeProxy as any)._node.sendRequest = async (_peer: PeerInfo, req: SerializedHttpRequest) => ({
+    requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: usageBody,
+  })
+  ;(routeProxy as any)._node.sendRequestStream = streamStub
+  ;(routeProxy as any)._node.buyerPaymentManager = {
+    getSessionPricing: () => ({ inputUsdPerMillion: 1, outputUsdPerMillion: 2 }),
+  }
+
+  const routeBuffered = await invokeProxy(routeProxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'x-antseed-pin-peer': routePeer.peerId, 'x-antseed-provider': 'anthropic', 'anthropic-version': '2023-06-01' },
+    body: { model: ' claude-sonnet-5 ', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(routeBuffered.statusCode, 200, routeBuffered.body)
+  assert.equal(routeBuffered.headers['x-antseed-service'], 'claude-sonnet-5')
+  assert.equal(routeBuffered.headers['x-antseed-input-usd-per-million'], '7')
+  assert.equal(routeBuffered.headers['x-antseed-output-usd-per-million'], '21')
+  assert.equal(routeBuffered.headers['x-antseed-cached-input-usd-per-million'], '0.7')
+
+  const routeStreamed = await invokeProxy(routeProxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'x-antseed-pin-peer': routePeer.peerId, 'x-antseed-provider': 'anthropic', 'anthropic-version': '2023-06-01' },
+    body: { model: ' claude-sonnet-5 ', max_tokens: 16, stream: true, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(routeStreamed.statusCode, 200, routeStreamed.body)
+  assert.equal(routeStreamed.headers['x-antseed-service'], 'claude-sonnet-5')
+  assert.equal(routeStreamed.headers['x-antseed-input-usd-per-million'], '7')
+  assert.equal(routeStreamed.headers['x-antseed-output-usd-per-million'], '21')
+  assert.equal(routeStreamed.headers['x-antseed-cached-input-usd-per-million'], '0.7')
+
+  // 2. Session-fallback path: getSessionPricing must receive normalized 'claude-sonnet-5' ($3/$6/$0.3), not ' claude-sonnet-5 ' (session default $1/$2).
+  const fallbackPeer = makePeer('e', ['Mock', 'mock'])
+  fallbackPeer.providerPricing = {
+    Mock: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+    mock: { defaults: { inputUsdPerMillion: 9, outputUsdPerMillion: 30 }, services: { 'claude-sonnet-5': { inputUsdPerMillion: 9, outputUsdPerMillion: 30 } } },
+  }
+  fallbackPeer.providerServiceApiProtocols = {
+    mock: { services: { 'claude-sonnet-5': ['anthropic-messages'] } },
+  }
+  const fallbackProxy = makeBuyerProxyWithPeers([fallbackPeer], [fallbackPeer], permissiveRouter())
+  ;(fallbackProxy as any)._node.sendRequest = async (_peer: PeerInfo, req: SerializedHttpRequest) => ({
+    requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: usageBody,
+  })
+  ;(fallbackProxy as any)._node.sendRequestStream = streamStub
+  ;(fallbackProxy as any)._node.buyerPaymentManager = {
+    getSessionPricing: (sellerPeerId: string, service?: string) => {
+      if (sellerPeerId !== fallbackPeer.peerId) return null
+      if (service === 'claude-sonnet-5') return { inputUsdPerMillion: 3, outputUsdPerMillion: 6, cachedInputUsdPerMillion: 0.3 }
+      return { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
+    },
+  }
+
+  for (const stream of [false, true]) {
+    const res = await invokeProxy(fallbackProxy, makeProxyRequest({
+      path: '/v1/messages',
+      headers: { 'x-antseed-pin-peer': fallbackPeer.peerId, 'x-antseed-provider': 'mock', 'anthropic-version': '2023-06-01' },
+      body: { model: ' claude-sonnet-5 ', max_tokens: 16, ...(stream ? { stream: true } : {}), messages: [{ role: 'user', content: 'hi' }] },
+    }))
+    assert.equal(res.statusCode, 200, `stream=${stream}: ${res.body}`)
+    assert.equal(res.headers['x-antseed-service'], 'claude-sonnet-5', `stream=${stream}`)
+    assert.equal(res.headers['x-antseed-input-usd-per-million'], '3', `stream=${stream}`)
+    assert.equal(res.headers['x-antseed-output-usd-per-million'], '6', `stream=${stream}`)
+    assert.equal(res.headers['x-antseed-cached-input-usd-per-million'], '0.3', `stream=${stream}`)
+  }
+})

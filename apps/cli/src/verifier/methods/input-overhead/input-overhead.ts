@@ -6,14 +6,14 @@ import { costOfRequests, paidDispatchedRequests, requestCountOf, type AuditCostS
 import type { ResponseAuthReader } from '../../response-auth-reader.js'
 import {
   addPeerOffer,
-  isReplayWitnessReply,
   isReplayWitnessService,
   replayWitnessAliases,
   replayWitnessPeers,
   screenSettingsKey,
   type ReplayAuditedModel,
 } from '../shared/audited-model.js'
-import { createCrowdDeadline, createCrowdVoteCache } from '../shared/crowd-votes.js'
+import { createCrowdDeadline, createCrowdVoteCache, resolveReplayWitnessVote, witnessVoteKey } from '../shared/crowd-votes.js'
+import { signedFreeAllowance } from '../shared/signed-free-allowance.js'
 import { runOffClock, type SellerClock } from '../shared/seller-clock.js'
 import { sellerAskInput, type SignedSellerRequestInput } from '../shared/signed-seller-request.js'
 import { crowdCouldBeOutvoted, overTokenLine, tallyCrowdVotes, withinTokenLine } from '../shared/token-tolerance.js'
@@ -333,9 +333,10 @@ export async function measureInputOverheadReference(input: {
 }
 
 /**
- * The audited seller's own vote in its crowd when it was over the line: of its asks over the line, the one with the
- * smallest signed count, the reading most in the seller's favour, so the order its asks came in never changes the
- * tally. Null when no ask is over the line. The run and the validator both read the vote with it.
+ * The audited seller's own vote in its crowd when it was over the line: of its billable asks over the line, the one
+ * with the smallest signed count, the reading most in the seller's favour, so the order its asks came in never changes
+ * the tally. Free-allowance-covered responses cost the buyer nothing and never establish a paid-overhead vote. Null
+ * when no billable ask is over the line. The run and the validator both read the vote with it.
  */
 export function auditedOverLineAsk(
   asks: readonly TokenizerSellerRequestV1[],
@@ -344,7 +345,7 @@ export function auditedOverLineAsk(
 ): TokenizerSellerRequestV1 | null {
   let smallest: TokenizerSellerRequestV1 | null = null
   for (const ask of asks) {
-    if (ask.signedInputTokens === null || !overLine(ask.signedInputTokens, reference, rule)) continue
+    if (ask.signedInputTokens === null || signedFreeAllowance(ask) || !overLine(ask.signedInputTokens, reference, rule)) continue
     if (smallest === null || ask.signedInputTokens < smallest.signedInputTokens!) smallest = ask
   }
   return smallest
@@ -444,37 +445,60 @@ export class InputOverheadCrowdIncomplete extends Error {
 }
 
 /**
+ * Reason recorded when every long-text ask to the audited seller was covered by its signed free allowance,
+ * leaving no billable ask to establish or clear a paid input-overhead finding.
+ */
+export const FREE_ALLOWANCE_INCONCLUSIVE_REASON =
+  'the seller\'s long-text probes were covered by its free allowance, so no paid input overhead could be judged'
+
+/**
  * What a seller's asks of the long text decide, in ask order (`judgeInputOverheadAsks`):
- * - `clean`: an ask was within the line on both sides;
- * - `over`: no ask was within the line and one was over it, so the model's other sellers decide (the crowd);
- * - `under`: every ask was under the line, which decides nothing;
+ * - `clean`: a billable ask was within the line on both sides;
+ * - `over`: no billable ask was within the line and at least one billable ask was over it, so the model's other sellers decide (the crowd);
+ * - `under`: every billable ask was under the line, which decides nothing;
+ * - `free-allowance`: every ask was covered by the seller's signed free allowance, so no paid finding can be established or cleared;
  * - `unread`: an ask's signed count could not be read, which ends the check undecided;
  * - `ask-again`: none of these yet, and the rule asks the seller again.
  */
-export type InputOverheadAskDecision = 'clean' | 'over' | 'under' | 'unread' | 'ask-again'
+export type InputOverheadAskDecision = 'clean' | 'over' | 'under' | 'free-allowance' | 'unread' | 'ask-again'
+
+/** One ask's signed input count and whether its signed response was covered by the seller's free allowance. */
+export type InputOverheadAskInput = number | null | { count: number | null; freeAllowance?: boolean }
 
 /**
  * The one rule for a seller's asks, for the run and for the validation of a stored record alike: the signed counts in
- * ask order (null: not readable) against the reference's count. `used` is how many of the asks the decision read; an
- * ask after them would be one the run never sends.
+ * ask order (null: not readable), excluding free-allowance-covered responses from establishing or clearing a paid
+ * finding, against the reference's count. `used` is how many of the asks the decision read; an ask after them would be
+ * one the run never sends.
  */
 export function judgeInputOverheadAsks(
-  counts: ReadonlyArray<number | null>,
+  asks: ReadonlyArray<InputOverheadAskInput>,
   reference: number,
   rule: InputOverheadRule = INPUT_OVERHEAD_RULE,
 ): { decision: InputOverheadAskDecision; used: number } {
   let over = false
-  const asked = Math.min(counts.length, rule.sellerAsks)
+  let billable = false
+  const asked = Math.min(asks.length, rule.sellerAsks)
   for (let index = 0; index < asked; index += 1) {
-    const count = counts[index]!
+    const entry = asks[index]!
+    const count = typeof entry === 'object' && entry !== null ? entry.count : entry
+    const freeAllowance = typeof entry === 'object' && entry !== null && entry.freeAllowance === true
     if (count === null) return { decision: 'unread', used: index + 1 }
+    // A free-allowance-covered response costs the buyer nothing, so it neither establishes nor clears a paid finding.
+    if (freeAllowance) continue
+    billable = true
     // Clean only within the line on both sides: an ask far under the model's count clears nothing.
     if (withinLine(count, reference, rule)) return { decision: 'clean', used: index + 1 }
     if (overLine(count, reference, rule)) over = true
   }
   if (asked < rule.sellerAsks) return { decision: 'ask-again', used: asked }
-  // Within the line on no ask. A seller that only signed fewer tokens than the model counts bills no input of its own.
+  if (!billable) return { decision: 'free-allowance', used: asked }
+  // Within the line on no billable ask. A seller that only signed fewer tokens than the model counts bills no input of its own.
   return { decision: over ? 'over' : 'under', used: asked }
+}
+
+function askInputsOf(asks: readonly TokenizerSellerRequestV1[]): InputOverheadAskInput[] {
+  return asks.map((asked) => ({ count: asked.signedInputTokens, freeAllowance: signedFreeAllowance(asked) }))
 }
 
 /** What a request to a seller needs. */
@@ -536,12 +560,13 @@ export async function runInputOverhead(input: SellerAskInput & {
     if (seller.length === 0) input.onFirstAsk?.(pending)
     const request = await pending
     seller.push(request)
-    judged = judgeInputOverheadAsks(seller.map((asked) => asked.signedInputTokens), count, rule)
+    judged = judgeInputOverheadAsks(askInputsOf(seller), count, rule)
   }
   if (judged.decision === 'unread') {
     const unread = seller[seller.length - 1]!
     return done('inconclusive', `the seller's signed input tokens could not be read: ${unread.failureReason ?? 'no signed usage'}`)
   }
+  if (judged.decision === 'free-allowance') return done('inconclusive', FREE_ALLOWANCE_INCONCLUSIVE_REASON)
   if (judged.decision === 'under') return done('inconclusive', 'the seller signed fewer input tokens than the model counts, outside the line')
   // Within the line with no other seller of the model to ask: clean on its own count.
   if (judged.decision === 'clean' && !(input.requireCrowdForClean && input.crowd)) return done('clean', null)
@@ -620,7 +645,6 @@ export function createInputOverheadScreen<Settings>(input: {
 }): InputOverheadScreen<Settings> {
   const rule = input.rule ?? INPUT_OVERHEAD_RULE
   const key = (seller: Pick<InputOverheadSeller, 'peerId'>): string => peerComparisonKey(seller.peerId)
-  const voteKey = (peer: string, service: string): string => `${peer}\u0000${service.trim().toLowerCase()}`
   const peers = new Map<string, InputOverheadSeller[]>()
   for (const seller of input.sellers) addPeerOffer(peers, key(seller), seller)
   type Vote = { seller: InputOverheadSeller; request: TokenizerSellerRequestV1 | null }
@@ -698,29 +722,19 @@ export function createInputOverheadScreen<Settings>(input: {
           : witnessPeers
         const collected = await Promise.all(targets.map(async ([peer, other]): Promise<Vote> => {
           if (peer === key(seller)) return { seller, request: ownRequest }
-          const selectedKey = voteKey(peer, other.service)
-          // Reuse an already-tracked replayable alias vote for this peer (when not yet tracked under `other.service`).
-          if (!scope.votes.get(selectedKey)) {
-            for (const candidate of peers.get(peer) ?? []) {
-              if (!isReplayWitnessService(candidate.service, audited)) continue
-              const candidateKey = voteKey(peer, candidate.service)
-              if (candidateKey === selectedKey) continue
-              const existing = scope.votes.get(candidateKey)
-              if (!existing) continue
-              const cached = await inTime(existing)
-              if (cached === null) return { seller: other, request: null }
-              if (measuredVote(cached) && isReplayWitnessReply(cached.seller.service, cached.request?.responseAuth?.record?.advertisedService, audited)) {
-                return cached
-              }
-            }
-          }
-          // A shared ask that ended without a measure is asked again, once, under the selected replayable offer.
-          const resolved = (await scope.votes.resolve(selectedKey, inTime, () => askAfresh(selectedKey, other))) ?? { seller: other, request: null }
-          // A cached reply asked or signed under an operator-configured alias replay will not recognize cannot vote.
-          if (resolved.request && !isReplayWitnessReply(resolved.seller.service, resolved.request.responseAuth?.record?.advertisedService, audited)) {
-            return { seller: other, request: null }
-          }
-          return resolved
+          return (await resolveReplayWitnessVote({
+            cache: scope.votes,
+            peer,
+            selectedOffer: other,
+            peerOffers: peers.get(peer) ?? [],
+            audited,
+            waitForVote: inTime,
+            askAfresh,
+            isMeasured: measuredVote,
+            hasReply: (vote) => vote.request !== null,
+            askedService: (vote) => vote.seller.service,
+            signedService: (vote) => vote.request?.responseAuth?.record?.advertisedService,
+          })) ?? { seller: other, request: null }
         }))
         // Preserve audit stop separately; at the crowd's own deadline, return completed signed votes + nulls for
         // pending witnesses so `tallyCrowdVotes` decides identically live and on replay.
@@ -750,13 +764,13 @@ export function createInputOverheadScreen<Settings>(input: {
         ...(input.onDebugFailure ? { onDebugFailure: input.onDebugFailure } : {}),
         // This seller's first long-text ask is its vote for the others on the same bank and service, unless one is known already.
         onFirstAsk: (pending) => {
-          scope.votes.rememberIfAbsent(voteKey(key(seller), seller.service), pending.then((request) => ({ seller, request }), () => ({ seller, request: null })))
+          scope.votes.rememberIfAbsent(witnessVoteKey(key(seller), seller.service), pending.then((request) => ({ seller, request }), () => ({ seller, request: null })))
         },
       })
       if (record.crowd && record.outcome === 'inconclusive' && !scope.told) {
         scope.told = true
-        // A crowd for a seller within the line on an ask left that seller out; one for a seller over the line holds it.
-        const within = record.seller.some((ask) => ask.signedInputTokens !== null && withinLine(ask.signedInputTokens, record.reference.count!, rule))
+        // A crowd for a seller within the line on a billable ask left that seller out; one for a seller over the line holds it.
+        const within = record.seller.some((ask) => ask.signedInputTokens !== null && !signedFreeAllowance(ask) && withinLine(ask.signedInputTokens, record.reference.count!, rule))
         input.onUnbacked?.(record.crowd, record.reference.count!, !within)
       }
       return record
@@ -829,10 +843,12 @@ export function describeInputOverheadSummary(summary: InputOverheadSummary): str
     : 'inflated input: it bills more input tokens than the model counts'
 }
 
-/** The seller's signed counts of a record that are over the line of the reference's count, in ask order. */
+/** The seller's billable signed counts of a record that are over the line of the reference's count, in ask order. */
 function overAsks(record: InputOverheadV1, reference: number): number[] {
   return record.seller.flatMap((request) => (
-    request.signedInputTokens !== null && overLine(request.signedInputTokens, reference, record.rule) ? [request.signedInputTokens] : []
+    request.signedInputTokens !== null && !signedFreeAllowance(request) && overLine(request.signedInputTokens, reference, record.rule)
+      ? [request.signedInputTokens]
+      : []
   ))
 }
 
@@ -840,9 +856,15 @@ function overAsks(record: InputOverheadV1, reference: number): number[] {
 export function describeInputOverhead(record: InputOverheadV1): string {
   const summary = summarizeInputOverhead(record)
   const over = record.reference.count === null ? 0 : overAsks(record, record.reference.count).length
-  const asks = over === record.seller.length
-    ? `on each of ${record.seller.length} asks`
-    : `on ${over} of ${record.seller.length} asks (none within the line)`
+  const billable = record.seller.filter((request) => !signedFreeAllowance(request)).length
+  const hasCovered = billable < record.seller.length
+  const asks = over === billable && billable > 0
+    ? hasCovered
+      ? `on each of ${billable} billable ask${billable === 1 ? '' : 's'}`
+      : `on each of ${billable} asks`
+    : hasCovered
+      ? `on ${over} of ${billable} billable ask${billable === 1 ? '' : 's'} (none billable within the line)`
+      : `on ${over} of ${billable} asks (none within the line)`
   const crowd = record.crowd ? `, while ${record.crowd.agree} of the model's other sellers counted within the line` : ''
   return `input overhead check (${record.rule.id}): ${describeInputOverheadSummary(summary)} ${asks}, `
     + `over the line of ${record.rule.percent}% plus ${record.rule.tokens} tokens${crowd}`
@@ -887,8 +909,8 @@ export function validateInputOverhead(
     if (!signedAsStored(request, usage)) throw new Error('input overhead check: the seller\'s input tokens are not the ones in its signed responses')
     if (!signedFor(request, reference.text, usage)) throw new Error('input overhead check: the seller\'s signed request is not the long text')
   }
-  // The run's own rule (`judgeInputOverheadAsks`) on the stored counts: it must have read every ask, and need no more.
-  const judged = count === null ? null : judgeInputOverheadAsks(record.seller.map((request) => request.signedInputTokens), count, rule)
+  // The run's own rule (`judgeInputOverheadAsks`) on the stored counts and signed free-allowance coverage: it must have read every ask, and need no more.
+  const judged = count === null ? null : judgeInputOverheadAsks(askInputsOf(record.seller), count, rule)
   if (judged && judged.used < record.seller.length) throw new Error('input overhead check asked the seller after the check had ended')
   if (judged?.decision === 'ask-again') throw new Error('input overhead check asked the seller fewer times than the rule asks')
   const decision = judged?.decision
@@ -1024,6 +1046,11 @@ export function inputOverheadFingerprint(): Record<string, unknown> {
       const judged = judgeInputOverheadAsks(counts, 5_000)
       return [judged.decision, judged.used]
     }),
+    // Free-allowance-covered asks neither establish nor clear a paid finding against a reference of 5,000.
+    freeAllowanceJudged: SAMPLE_FREE_ALLOWANCE_SEQUENCES.map((asks) => {
+      const judged = judgeInputOverheadAsks(asks, 5_000)
+      return [judged.decision, judged.used]
+    }),
     // The audited seller's crowd vote from its asks, in both orders, against a reference of 5,000 (`auditedOverLineAsk`).
     auditedVotes: SAMPLE_AUDITED_ASKS.map((counts) => [counts, [...counts].reverse()].map((asks) => auditedOverLineAsk(
       asks.map((signedInputTokens) => ({ signedInputTokens }) as TokenizerSellerRequestV1),
@@ -1038,6 +1065,15 @@ export function inputOverheadFingerprint(): Record<string, unknown> {
 
 const SAMPLE_ASK_SEQUENCES: ReadonlyArray<ReadonlyArray<number | null>> = [
   [5_100], [11_501, 5_000], [11_501, 3_775], [3_775, 11_501], [3_775, 3_775], [11_501, null], [4_789, 4_790], [11_501],
+]
+
+const SAMPLE_FREE_ALLOWANCE_SEQUENCES: ReadonlyArray<ReadonlyArray<InputOverheadAskInput>> = [
+  [{ count: 11_501, freeAllowance: true }, { count: 11_501, freeAllowance: true }],
+  [{ count: 5_000, freeAllowance: true }, { count: 5_000, freeAllowance: true }],
+  [{ count: 5_000, freeAllowance: true }, { count: 11_501, freeAllowance: false }],
+  [{ count: 11_501, freeAllowance: true }, { count: 5_000, freeAllowance: false }],
+  [{ count: 11_501, freeAllowance: false }, { count: 5_000, freeAllowance: true }],
+  [{ count: 11_501, freeAllowance: true }, { count: 3_775, freeAllowance: false }],
 ]
 
 const SAMPLE_AUDITED_ASKS: ReadonlyArray<readonly number[]> = [[3_750, 6_500], [6_500, 7_200]]

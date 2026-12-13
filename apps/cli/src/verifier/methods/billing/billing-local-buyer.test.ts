@@ -100,6 +100,7 @@ interface Exchange { peerId: string; path: string; headers: Record<string, strin
 async function auditThroughBuyer(audited: Seller, options: {
   others?: Seller[]
   reference?: Parameters<typeof mockReferenceAsk>[0]
+  thinking?: { suppression: { overrides?: Record<string, unknown>; assistantPrefill?: string } | null; unsuppressed: boolean }
   /** Sent through the same buyer proxy once the check has run, before its record is validated. */
   alsoSend?: (proxyBaseUrl: string, peerId: string) => Promise<void>
 } = {}) {
@@ -258,7 +259,7 @@ async function auditThroughBuyer(audited: Seller, options: {
     const record = await screen.check(
       { peerId, service: audited.service, serviceAliases: [], protocols: audited.behaviour.protocols, pricing: pricesOf(audited) },
       null,
-      { suppression: null, unsuppressed: false },
+      options.thinking ?? { suppression: null, unsuppressed: false },
     )
     const probes = exchanges.length
     await options.alsoSend?.(`http://127.0.0.1:${port}`, peerId)
@@ -348,7 +349,7 @@ test('local buyer: a Chat seller billing output above its short answers is a fla
   // Chat calls carry the seller's thinking setting, so output that itemises no reasoning is judged.
   const result = await auditThroughBuyer(
     { behaviour: { ...CHAT, inflateOutputTo: 30 }, service: GPT },
-    { others: [{ behaviour: CHAT, service: GPT }] },
+    { others: [{ behaviour: CHAT, service: GPT }], thinking: { suppression: { overrides: { reasoning_effort: 'none' } }, unsuppressed: false } },
   )
   assertTransport(result, '/v1/chat/completions')
   assert.equal(result.record.variant, 'chat')

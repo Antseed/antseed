@@ -121,6 +121,19 @@ function toResolvedPricing(pricing: ServicePricing | null | undefined): Resolved
  * rates unknown (omitting rate headers) otherwise rather than reconstructing
  * refreshed discovery pricing.
  */
+/**
+ * Normalizes the requested service name the exact same way buyer-core (`resolveRequestBilling`)
+ * does before selecting a billing route, looking up active session pricing, or emitting the
+ * `x-antseed-service` telemetry header.
+ */
+export function resolveTelemetryService(
+  peer: PeerInfo,
+  request: SerializedHttpRequest,
+): string | undefined {
+  const requested = extractRequestedService(peer, request)
+  return requested?.trim() || requested
+}
+
 function resolveTelemetryBilling(
   peer: PeerInfo,
   request: SerializedHttpRequest,
@@ -131,7 +144,7 @@ function resolveTelemetryBilling(
   pricing: ResolvedPricing
   unitPriced: boolean | null
 } {
-  const service = extractRequestedService(peer, request) ?? null
+  const service = resolveTelemetryService(peer, request) ?? null
   const billingRoute = service ? selectBillingRoute(peer, request, service) : null
   if (billingRoute) {
     return {

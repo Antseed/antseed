@@ -24,7 +24,6 @@ import {
   SELLER_SELF_HEALTH_FAILING_CODE,
   isFreeTierExhaustedResponse,
   isRequestFreeByPrice,
-  extractRequestedService as extractBillingRequestedService,
   computeTrustScore,
   decodeSweepRequest,
   faultAttributionOf,
@@ -143,6 +142,7 @@ import {
 } from './routing.js'
 import {
   computeResponseTelemetry,
+  resolveTelemetryService,
   type ResponseTelemetry,
   attachAntseedTelemetryHeaders,
   ROUTER_PEER_ID_HEADER,
@@ -3694,7 +3694,7 @@ export class BuyerProxy {
     if (buyerIdentity !== undefined && buyerIdentity !== DEFAULT_BUYER_IDENTITY) return null
     const paymentManager = this._node.buyerPaymentManager
     if (!paymentManager || typeof paymentManager.getSessionPricing !== 'function') return null
-    const service = extractBillingRequestedService(selectedPeer, request)
+    const service = resolveTelemetryService(selectedPeer, request)
     return paymentManager.getSessionPricing(selectedPeer.peerId, service) ?? null
   }
 

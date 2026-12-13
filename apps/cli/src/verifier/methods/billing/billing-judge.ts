@@ -1130,7 +1130,7 @@ export function judgeCacheRecognition(
 }
 
 function overBillTolerance(billed: number, fair: number, rule: BillingRule): boolean {
-  return fair > 0 && ((billed - fair) / fair) * 100 > rule.costTolerancePercent
+  return fair >= 0 && billed - fair > (fair * rule.costTolerancePercent) / 100
 }
 
 /**
@@ -1444,10 +1444,23 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
   return judgement('clean', null)
 }
 
+function describeExcess(kind: 'input' | 'output', billedMicroUsd: number, fairMicroUsd: number, excessPercent: number): string {
+  if (fairMicroUsd <= 0) {
+    return billedMicroUsd > 0
+      ? `$${(billedMicroUsd / 1_000_000).toFixed(6)} ${kind} billed against $0 fair`
+      : `positive ${kind} charge against $0 fair`
+  }
+  return `+${excessPercent}% ${kind}`
+}
+
 function describeDiff(diff: readonly BillingFindingCode[], bill: BillingBill): string {
   const parts: string[] = []
-  if (diff.includes('INFLATED_INPUT')) parts.push(`overbilling (INFLATED_INPUT +${bill.inputExcessPercent}% input${diff.includes('UNSTABLE_OVERHEAD') ? ', UNSTABLE_OVERHEAD' : ''})`)
-  if (diff.includes('OUTPUT_INFLATED')) parts.push(`overbilling (OUTPUT_INFLATED +${bill.outputExcessPercent}% output)`)
+  if (diff.includes('INFLATED_INPUT')) {
+    parts.push(`overbilling (INFLATED_INPUT ${describeExcess('input', bill.inputMicroUsd, bill.fairInputMicroUsd, bill.inputExcessPercent)}${diff.includes('UNSTABLE_OVERHEAD') ? ', UNSTABLE_OVERHEAD' : ''})`)
+  }
+  if (diff.includes('OUTPUT_INFLATED')) {
+    parts.push(`overbilling (OUTPUT_INFLATED ${describeExcess('output', bill.outputMicroUsd, bill.fairOutputMicroUsd, bill.outputExcessPercent)})`)
+  }
   const impossible = diff.filter((code) => IMPOSSIBLE_CACHE_CODES.has(code))
   if (impossible.length) parts.push(`impossible cache usage (${impossible.join(', ')})`)
   return parts.join('; ')
@@ -1536,6 +1549,37 @@ export function billingJudgeFingerprint(): Record<string, unknown> {
       const judged = judgeBillingCanary(sampleFreeAllowanceCanary(mode))
       return [mode, judged.outcome, judged.diffFindings, judged.findings.map((finding) => [finding.code, finding.calls]), judged.bill]
     }),
+    // Positive billed input against a $0 fair input bill (zero cached-input rate on a paid retry with excess fresh
+    // input, remaining calls free-allowance-covered) still exceeds tolerance and flags, while $0 billed vs $0 fair stays clean.
+    zeroFairBill: SAMPLE_ZERO_FAIR_MODES.map((mode) => {
+      const judged = judgeBillingCanary(sampleZeroFairCanary(mode))
+      return [mode, judged.outcome, judged.diffFindings, judged.bill]
+    }),
+  }
+}
+
+type SampleZeroFairMode = 'overcharged' | 'zero-vs-zero'
+const SAMPLE_ZERO_FAIR_MODES: readonly SampleZeroFairMode[] = ['overcharged', 'zero-vs-zero']
+
+function sampleZeroFairCanary(mode: SampleZeroFairMode): BillingCanaryInput {
+  const prices: BillingCallPrices = { inputUsdPerMillion: 3, outputUsdPerMillion: 15, cachedInputUsdPerMillion: 0 }
+  const canary = sampleCanary('exact')
+  return {
+    ...canary,
+    sessions: canary.sessions.map((session, sessionIndex) => ({
+      ...session,
+      calls: session.calls.map((call) => {
+        if (!call.usage) return call
+        const isTarget = sessionIndex === 0 && call.call === 2
+        if (!isTarget) return { ...call, prices, freeAllowance: true, paidMicroUsd: null }
+        const ref = call.refPrompt!
+        const cap = inputCap(ref, BILLING_RULE)
+        const usage = mode === 'overcharged'
+          ? { ...call.usage, totalInput: cap + 500, cachedRead: cap }
+          : { ...call.usage, totalInput: ref, cachedRead: ref }
+        return { ...call, prices, retried: true as const, usage, paidMicroUsd: fairUsageMicroUsd(usage, prices) }
+      }),
+    })),
   }
 }
 

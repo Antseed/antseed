@@ -474,3 +474,44 @@ test('telemetry resolves service and route tariff from valid JSON body even with
   assert.equal(streamed['x-antseed-output-usd-per-million'], '21')
   assert.equal(streamed['x-antseed-cached-input-usd-per-million'], '0.7')
 })
+
+test('telemetry uses the normalized trimmed service name for route tariffs and service header on space-padded model names (buffered and streamed)', () => {
+  const sessionDefault = { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0.1 }
+  const routedPeer = {
+    ...peer,
+    providers: ['anthropic'],
+    providerServiceApiProtocols: {
+      anthropic: { services: { 'claude-sonnet-5': ['anthropic-messages'] } },
+    },
+    providerPricing: {
+      anthropic: {
+        defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        services: { 'claude-sonnet-5': { inputUsdPerMillion: 7, outputUsdPerMillion: 21, cachedInputUsdPerMillion: 0.7 } },
+      },
+    },
+  } as unknown as PeerInfo
+  const paddedReq: SerializedHttpRequest = {
+    requestId: 'r-padded-service',
+    method: 'POST',
+    path: '/v1/messages',
+    headers: { 'content-type': 'application/json', 'x-antseed-provider': 'anthropic' },
+    body: Buffer.from(JSON.stringify({ model: ' claude-sonnet-5 ', messages: [] })),
+  }
+  const telemetry = computeResponseTelemetry(paddedReq, { statusCode: 200, headers: { 'content-type': 'application/json' }, body }, routedPeer, sessionDefault)
+  assert.equal(telemetry.pricing.service, 'claude-sonnet-5')
+  assert.equal(telemetry.pricing.inputUsdPerMillion, 7)
+  assert.equal(telemetry.pricing.outputUsdPerMillion, 21)
+  assert.equal(telemetry.pricing.cachedInputUsdPerMillion, 0.7)
+
+  const buffered = attachAntseedTelemetryHeaders({}, routedPeer, telemetry, 'r-padded-service', 10)
+  assert.equal(buffered['x-antseed-service'], 'claude-sonnet-5')
+  assert.equal(buffered['x-antseed-input-usd-per-million'], '7')
+  assert.equal(buffered['x-antseed-output-usd-per-million'], '21')
+  assert.equal(buffered['x-antseed-cached-input-usd-per-million'], '0.7')
+
+  const streamed = attachStreamingAntseedHeaders({}, routedPeer, paddedReq, 5, sessionDefault)
+  assert.equal(streamed['x-antseed-service'], 'claude-sonnet-5')
+  assert.equal(streamed['x-antseed-input-usd-per-million'], '7')
+  assert.equal(streamed['x-antseed-output-usd-per-million'], '21')
+  assert.equal(streamed['x-antseed-cached-input-usd-per-million'], '0.7')
+})

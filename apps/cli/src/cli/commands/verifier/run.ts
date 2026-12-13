@@ -77,7 +77,6 @@ import {
   classifyScheduledTarget,
   classifyVerificationTargetServices,
   loadBuyerProxySnapshot,
-  nativeBillingWork,
   readModelAuditCheckpoints,
   retainsBillingRecord,
   verifyModelTarget,
@@ -1083,9 +1082,6 @@ export async function runVerifierRound(
         const configBuyer = resolveEffectiveBuyerConfig({ config })
         const priceCapOf = (model: string) => priceCaps.caps.get(model)
           ?? [...priceCaps.caps].find(([name]) => normalized(name) === normalized(model))?.[1]
-        const billingEnabledFor = (buyerSupportsNativeOnly: boolean | undefined): boolean => (
-          nativeBillingWork(config.verifier?.billing, buyerSupportsNativeOnly)
-        )
         // A stored close call may continue as a question-only extension only when extensions are active, its extra
         // questions have not been published, and it still answers the live report (if any): another report's, a first
         // look's, or a stale close call must run a fresh full audit instead.
@@ -1237,7 +1233,7 @@ export async function runVerifierRound(
               const basePolicy: VerificationTargetPolicy = {
                 minReputation: peerList.settings?.minPeerReputation ?? configBuyer.minPeerReputation,
                 priceCap,
-                billingEnabled: billingEnabledFor(peerList.nativeProtocolOnly),
+                billingEnabled: config.verifier?.billing,
                 buyerSupportsNativeOnly: peerList.nativeProtocolOnly === true,
               }
               // Apply the native billing price cap only when billing probes still remain for this cell, using
@@ -1433,19 +1429,20 @@ export async function runVerifierRound(
             + ' (and cachedInputUsdPerMillion, if set, to at least the input value) and restart the buyer.',
           )
         }
-        const targetPolicyFor = (model: string): VerificationTargetPolicy => ({
-          minReputation: buyerLimits.minPeerReputation,
+        const targetPolicyFor = (model: string, snapshot: typeof proxy = proxy): VerificationTargetPolicy => ({
+          minReputation: snapshot.settings?.minPeerReputation ?? configBuyer.minPeerReputation,
           priceCap: priceCaps.caps.get(model)!,
-          billingEnabled: billingEnabledFor(proxy.nativeProtocolOnly),
-          buyerSupportsNativeOnly: proxy.nativeProtocolOnly === true,
+          billingEnabled: config.verifier?.billing,
+          buyerSupportsNativeOnly: snapshot.nativeProtocolOnly === true,
         })
         const classifyRunTarget = (
           model: string,
           peer: PeerInfo,
           fullServices: () => readonly string[],
+          snapshot: typeof proxy = proxy,
         ) => {
           const work = noBillingWorkFor(model, peer, pendingExtensions, resumeCandidates, carriedTestsByKey)
-          return classifyScheduledTarget(peer, work?.service, fullServices, targetPolicyFor(model), work?.work)
+          return classifyScheduledTarget(peer, work?.service, fullServices, targetPolicyFor(model, snapshot), work?.work)
         }
         if (selectedPeerId && !resumeOnly) {
           const advertisedModels = runModels.filter((model) => {
@@ -1511,7 +1508,7 @@ export async function runVerifierRound(
         // result this epoch), and why each of the seller's other peers did not.
         const auditedConfirmations = new Set<string>()
         const confirmationSkipReasons = new Map<string, string[]>()
-        const planModel = (model: string, peers: readonly PeerInfo[]) => {
+        const planModel = (model: string, peers: readonly PeerInfo[], snapshot: typeof proxy = proxy) => {
           let doneCount = 0
           const skipped: ModelVerificationSkip[] = []
           const targets = peers.flatMap((peer) => {
@@ -1567,7 +1564,7 @@ export async function runVerifierRound(
             // A close call's extra questions and a repair retaining a kept billing record send no billing probe, so
             // only the Chat offer they are asked on is held to the cap; when that exact service is no longer eligible
             // (even if another canonical alias is), the seller is planned for a full audit as any other.
-            const eligibility = classifyRunTarget(model, peer, servicesForTarget)
+            const eligibility = classifyRunTarget(model, peer, servicesForTarget, snapshot)
             if (eligibility.eligible) {
               if (confirmationKey) auditedConfirmations.add(confirmationKey)
               const resumable = resumeCandidate
@@ -1863,15 +1860,15 @@ export async function runVerifierRound(
             // Every seller of the model the buyer would audit, not only the ones this run audits. Listed when a test
             // asks for it, as each test listed it for itself.
             get sellers() {
-              return auditableSellers(laneProxy.peers, verifierModelServices(config.verifier, model), targetPolicyFor(model))
+              return auditableSellers(laneProxy.peers, verifierModelServices(config.verifier, model), targetPolicyFor(model, laneProxy))
             },
             // Input-overhead witnesses: preserve all eligible Chat offers per peer until replay admission selects one.
             get inputOverheadSellers() {
-              return auditableSellerOffers(laneProxy.peers, verifierModelServices(config.verifier, model), targetPolicyFor(model), 'chat')
+              return auditableSellerOffers(laneProxy.peers, verifierModelServices(config.verifier, model), targetPolicyFor(model, laneProxy), 'chat')
             },
             // The billing check's crowd: preserve all eligible native offers per peer until replay admission selects one.
             get billingSellers() {
-              return auditableSellerOffers(laneProxy.peers, verifierModelServices(config.verifier, model), targetPolicyFor(model), 'billing')
+              return auditableSellerOffers(laneProxy.peers, verifierModelServices(config.verifier, model), targetPolicyFor(model, laneProxy), 'billing')
             },
             seller: {
               proxyBaseUrl: laneProxy.baseUrl,
@@ -1879,7 +1876,7 @@ export async function runVerifierRound(
               limiter: batchLimiter,
               requestTimeoutMs: config.verifier?.probeRequestTimeoutMs ?? 120_000,
               spendReader,
-              nativeProtocolOnly: billingEnabledFor(laneProxy.nativeProtocolOnly),
+              nativeProtocolOnly: laneProxy.nativeProtocolOnly === true,
             },
             reference: bankRouteOracle({
               model,
@@ -2396,7 +2393,7 @@ export async function runVerifierRound(
         }
         const planLane = async (model: string, before: StatusPlan, laneProxy: typeof proxy) => {
           const peers = selectedPeerId ? [selectVerifierPeer(laneProxy.peers, selectedPeerId)] : laneProxy.peers
-          const planned = await applyDiffHolds(planModel(model, peers))
+          const planned = await applyDiffHolds(planModel(model, peers, laneProxy))
           await replaceStatusPlan(before, planned)
           runProgress!.updatePlan(model, planned.targets.length + planned.skipped.length, planned.skipped.length)
           return planned
@@ -2435,15 +2432,9 @@ export async function runVerifierRound(
                 return await leaveRun(model, statusPlan, 'epoch changed')
               }
               if (!built) return await leaveRun(model, statusPlan, 'no question set')
-              // A build can take hours, and sellers come and go in the meantime. Reuse the run's probed
-              // `nativeProtocolOnly` capability rather than re-probing `/_antseed/status` mid-run.
-              const refreshedProxy = await loadBuyerProxySnapshot(globalOptions.dataDir, { probeNativeProtocolOnly: false })
-              const laneProxy = refreshedProxy.nativeProtocolOnly === proxy.nativeProtocolOnly
-                ? refreshedProxy
-                : {
-                  ...refreshedProxy,
-                  ...(proxy.nativeProtocolOnly !== undefined ? { nativeProtocolOnly: proxy.nativeProtocolOnly } : {}),
-                }
+              // A build can take hours, and sellers or the buyer process itself can change in the meantime. Reuse
+              // the initial `nativeProtocolOnly` probe only while PID and URL still match; re-probe otherwise.
+              const laneProxy = await loadBuyerProxySnapshot(globalOptions.dataDir, { reuseCapabilityFrom: proxy })
               const planned = await planLane(model, statusPlan, laneProxy)
               statusPlan = planned
               if (!hasWorkLeft(planned)) return await leaveRun(model, statusPlan, 'nothing left')

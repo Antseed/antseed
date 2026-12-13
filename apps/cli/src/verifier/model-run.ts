@@ -31,9 +31,11 @@ import {
   advertisedPeerDefaultPricing,
   decodeHttpRequest,
   decodeHttpResponse,
+  isRequestFreeByPrice,
   resolveAdvertisedSessionPricing,
   trustScore,
   type PeerInfo,
+  type SerializedHttpRequest,
   type StoredResponseAuth,
   type TokenPricingUsdPerMillion,
 } from '@antseed/node'
@@ -572,7 +574,12 @@ export async function buyerSupportsNativeProtocolOnly(
 
 export async function loadBuyerProxySnapshot(
   dataDir: string,
-  options?: { fetchFn?: typeof fetch; statusTimeoutMs?: number; probeNativeProtocolOnly?: boolean },
+  options?: {
+    fetchFn?: typeof fetch
+    statusTimeoutMs?: number
+    probeNativeProtocolOnly?: boolean
+    reuseCapabilityFrom?: Pick<BuyerProxySnapshot, 'pid' | 'baseUrl' | 'nativeProtocolOnly'>
+  },
 ): Promise<BuyerProxySnapshot> {
   const statePath = join(dataDir, 'buyer.state.json')
   let parsed: {
@@ -599,17 +606,25 @@ export async function loadBuyerProxySnapshot(
   }
   const peers = parsePersistedPeers(parsed)
   if (peers.length === 0) throw new Error('buyer proxy has no live discovered peers')
+  const pid = Number(parsed.pid)
   const baseUrl = `http://127.0.0.1:${String(parsed.port)}`
+  const reused = options?.reuseCapabilityFrom
+  const canReuseCapability = reused !== undefined
+    && reused.nativeProtocolOnly !== undefined
+    && reused.pid === pid
+    && reused.baseUrl === baseUrl
   const nativeProtocolOnly = options?.probeNativeProtocolOnly === false
     ? undefined
-    : await buyerSupportsNativeProtocolOnly(baseUrl, {
-      ...(options?.fetchFn ? { fetchFn: options.fetchFn } : {}),
-      ...(options?.statusTimeoutMs !== undefined ? { timeoutMs: options.statusTimeoutMs } : {}),
-    })
+    : canReuseCapability
+      ? reused.nativeProtocolOnly
+      : await buyerSupportsNativeProtocolOnly(baseUrl, {
+        ...(options?.fetchFn ? { fetchFn: options.fetchFn } : {}),
+        ...(options?.statusTimeoutMs !== undefined ? { timeoutMs: options.statusTimeoutMs } : {}),
+      })
   return {
     baseUrl,
     statePath,
-    pid: Number(parsed.pid),
+    pid,
     peers,
     settings: parseRunningBuyerSettings(parsed.settings),
     ...(nativeProtocolOnly !== undefined ? { nativeProtocolOnly } : {}),
@@ -667,6 +682,29 @@ function checkSharedTargetEligibility(
 }
 
 /**
+ * Shared validation of a resolved advertised offer against the audit price cap: rejects missing
+ * or invalid advertised prices with `policy_rejected` and over-cap prices with `price_above_reference`.
+ */
+function rejectAdvertisedPrice(
+  offer: ResolvedOffer,
+  service: string,
+  cap: AuditPriceCap,
+): Extract<TargetEligibility, { eligible: false }> | null {
+  if (!offer || offer.kind === 'invalid') {
+    return {
+      eligible: false,
+      code: 'policy_rejected',
+      service,
+      reason: offer?.kind === 'invalid'
+        ? `the advertised price for ${service} is invalid (${offer.problem}), so the buyer refuses it · not audited`
+        : `could not read a valid advertised price for ${service}`,
+    }
+  }
+  const priceRejection = auditPriceRejection(offer.offer, cap)
+  return priceRejection ? { eligible: false, code: 'price_above_reference', service, reason: priceRejection } : null
+}
+
+/**
  * Price gate for pinned Chat requests (questions, pre-check, input-overhead, echo, FLIPS):
  * resolves the exact offer the buyer proxy dispatches via `resolvePeerRoutePlan` and holds
  * both its input and output prices to the audit cap.
@@ -677,23 +715,7 @@ function checkChatRoutePriceGate(
   matchedService: string,
   policy: VerificationTargetPolicy,
 ): Extract<TargetEligibility, { eligible: false }> | null {
-  const advertised = resolvePlannedChatOffer(peer, service, matchedService)
-  if (!advertised || advertised.kind === 'invalid') {
-    return {
-      eligible: false,
-      code: 'policy_rejected',
-      service,
-      reason: advertised?.kind === 'invalid'
-        ? `the advertised price for ${service} is invalid (${advertised.problem}), so the buyer refuses it · not audited`
-        : `could not read a valid advertised price for ${service}`,
-    }
-  }
-
-  const priceRejection = auditPriceRejection(advertised.offer, policy.priceCap)
-  if (priceRejection) {
-    return { eligible: false, code: 'price_above_reference', service, reason: priceRejection }
-  }
-  return null
+  return rejectAdvertisedPrice(resolvePlannedChatOffer(peer, service, matchedService), service, policy.priceCap)
 }
 
 /**
@@ -736,19 +758,7 @@ function checkNativeBillingRoutePriceGate(
       reason: `could not read a valid native offer price for ${service}`,
     }
   }
-  const fallback = resolveAdvertisedOffer(peer, matchedService)
-  if (!fallback || fallback.kind === 'invalid') {
-    return {
-      eligible: false,
-      code: 'policy_rejected',
-      service,
-      reason: fallback?.kind === 'invalid'
-        ? `the advertised price for ${service} is invalid (${fallback.problem}), so the buyer refuses it · not audited`
-        : `could not read a valid advertised price for ${service}`,
-    }
-  }
-  const rejection = auditPriceRejection(fallback.offer, policy.priceCap)
-  return rejection ? { eligible: false, code: 'price_above_reference', service, reason: rejection } : null
+  return rejectAdvertisedPrice(resolveAdvertisedOffer(peer, matchedService), service, policy.priceCap)
 }
 
 function classifyBillingWitness(
@@ -800,10 +810,15 @@ function classifyPeerServices(
   // order of the names: only if the peer lists none of them is a canonical spelling matched.
   const advertised = advertisedServices(peer)
   const exact = names.filter((name) => advertised.has(name))
-  const candidates = (exact.length > 0 ? exact : names).map(classify)
-  return candidates.find((candidate) => candidate.eligible)
-    ?? candidates.find((candidate) => !candidate.eligible && candidate.code !== 'model_not_advertised')
-    ?? { eligible: false, code: 'model_not_advertised', service: null, reason: 'model not advertised' }
+  let firstRejection: Extract<TargetEligibility, { eligible: false }> | null = null
+  for (const name of exact.length > 0 ? exact : names) {
+    const candidate = classify(name)
+    if (candidate.eligible) return candidate
+    if (firstRejection === null && candidate.code !== 'model_not_advertised') {
+      firstRejection = candidate
+    }
+  }
+  return firstRejection ?? { eligible: false, code: 'model_not_advertised', service: null, reason: 'model not advertised' }
 }
 
 export function classifyVerificationTargetServices(
@@ -1105,28 +1120,58 @@ function offerFromSources(
 }
 
 /**
+ * Mirrors buyer-core's free-by-price check (`isRequestFreeByPrice`) on the planned request's
+ * wire path, provider header, and routed service before falling back to session-map pricing.
+ */
+function isPlannedRequestFreeByPrice(
+  peer: PeerInfo,
+  provider: string,
+  serviceId: string,
+  path: string,
+): boolean {
+  const plannedRequest: SerializedHttpRequest = {
+    requestId: 'verifier-price-gate',
+    method: 'POST',
+    path,
+    headers: {
+      'content-type': 'application/json',
+      'x-antseed-provider': provider,
+      'x-antseed-service': serviceId,
+    },
+    body: new TextEncoder().encode(JSON.stringify({ model: serviceId })),
+  }
+  return isRequestFreeByPrice(peer, plannedRequest)
+}
+
+const FREE_OFFER: ResolvedOffer = { kind: 'valid', offer: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } }
+
+/**
  * The exact offer the buyer prices a routed request at for `(provider, serviceId)`. The route planner
  * lowercases `provider`, so it is resolved as buyer-core's `selectProviderForService` selects it: to the first name in
  * `peer.providers` that matches in any case. When that provider offers `serviceId` (in pricing, unit billing, APIs or
- * categories), the price is its exact per-service price, else its defaults, else the peer's default price (falling back
- * to the buyer's session pricing map when unset). When that provider does not offer `serviceId` (for instance, case-twin
- * providers where the first twin omits the service), buyer-core has no route price and falls back to the session pricing
- * map (`resolveSessionMapOffer`), so the same price is held to the cap. An invalid offer is refused, never replaced.
+ * categories), the price is its exact per-service price, else its defaults, else the peer's default price (checking
+ * buyer-core's free-by-price gate before falling back to the buyer's session pricing map when unset). When that
+ * provider does not offer `serviceId` (for instance, case-twin providers where the first twin omits the service),
+ * buyer-core has no route price and first checks `isRequestFreeByPrice` before falling back to the session pricing map
+ * (`resolveSessionMapOffer`), so the same price is held to the cap. An invalid offer is refused, never replaced.
  */
-function resolveProviderOffer(peer: PeerInfo, provider: string, serviceId: string): ResolvedOffer {
+function resolveProviderOffer(peer: PeerInfo, provider: string, serviceId: string, path: string): ResolvedOffer {
   const pricing = peer.providerPricing ?? {}
   const named = peer.providers.find((candidate) => candidate.toLowerCase() === provider.toLowerCase())
   if (named !== undefined) {
     if (!providerOffersExactService(peer, named, serviceId)) {
+      if (isPlannedRequestFreeByPrice(peer, provider, serviceId, path)) return FREE_OFFER
       return resolveSessionMapOffer(peer, serviceId)
     }
     const matrixEntry = ownValue(pricing, named)
     const announcement = peer.providerPricing
       ? undefined
       : (peer.metadata?.providers ?? []).find((entry) => entry.provider === named)
-    return offerFromSources(matrixEntry, announcement, serviceId)
+    const direct = offerFromSources(matrixEntry, announcement, serviceId)
       ?? buyerPeerDefaultOffer(peer)
-      ?? resolveSessionMapOffer(peer, serviceId)
+    if (direct) return direct
+    if (isPlannedRequestFreeByPrice(peer, provider, serviceId, path)) return FREE_OFFER
+    return resolveSessionMapOffer(peer, serviceId)
   }
   const matrixEntry = ownValue(pricing, provider)
     ?? Object.entries(pricing).find(([name]) => name.toLowerCase() === provider.toLowerCase())?.[1]
@@ -1149,7 +1194,13 @@ function resolveProviderOffer(peer: PeerInfo, provider: string, serviceId: strin
 function resolvePlannedChatOffer(peer: PeerInfo, service: string, matchedService: string): ResolvedOffer {
   const plan = resolvePeerRoutePlan(peer, 'openai-chat-completions', service, null, { serviceFilterMode: 'lenient' })
   if (plan) {
-    return resolveProviderOffer(peer, plan.provider, plan.serviceId ?? service)
+    const targetProtocol = plan.selection?.targetProtocol
+    const path = targetProtocol === 'anthropic-messages'
+      ? '/v1/messages'
+      : targetProtocol === 'openai-responses'
+        ? '/v1/responses'
+        : '/v1/chat/completions'
+    return resolveProviderOffer(peer, plan.provider, plan.serviceId ?? service, path)
   }
   return resolveAdvertisedOffer(peer, matchedService)
 }
@@ -1180,8 +1231,9 @@ function resolveNativeBillingOffer(
   plan: ReturnType<typeof planNativeBillingRoute>
   offer: ResolvedOffer
 } {
+  const variant = chooseBillingVariant({ protocols, model: service })
   const plan = planNativeBillingRoute(peer, service, protocols)
-  const offer = plan?.serviceId ? resolveProviderOffer(peer, plan.provider, plan.serviceId) : null
+  const offer = plan?.serviceId ? resolveProviderOffer(peer, plan.provider, plan.serviceId, billingPathOf(variant)) : null
   return { plan, offer }
 }
 

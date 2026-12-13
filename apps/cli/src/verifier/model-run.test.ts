@@ -2856,3 +2856,145 @@ test('nativeBillingWork gates native price check on buyer capability and auditab
     [configuredAlias, model],
   )
 })
+
+test('native billing price gate honors buyer-core isRequestFreeByPrice before session-map fallback for free case-variant providers while rejecting paid fallbacks', () => {
+  const id = (byte: string) => byte.repeat(20) as PeerId
+  const model = 'claude-sonnet-5'
+  const policy = {
+    minReputation: 50,
+    priceCap: { ...targetPolicy.priceCap, model, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } },
+    billingEnabled: true,
+    buyerSupportsNativeOnly: true,
+  }
+  // Free case-variant fixture matching telemetry.test.ts:
+  // - 'chat-in-cap' offers an in-cap native Chat route ($0/$0, so Chat selects it directly and passes the Chat gate)
+  // - 'Mock' has $0/$0 defaults without listing the model
+  // - 'mock' offers free native Messages ($0/$0) for the model (the native billing route)
+  // - 'paid-provider' lists the model above the cap ($5/$20) later in providerPricing
+  // buyer-core treats the pinned native 'mock' route as free via isRequestFreeByPrice (first per-service entry is $0/$0),
+  // whereas last-provider-wins session-map fallback would apply 'paid-provider' ($5/$20) and fail the native gate.
+  const freeCaseVariantPeer = peer({
+    peerId: id('c1'),
+    providers: ['chat-in-cap', 'Mock', 'mock', 'paid-provider'],
+    providerPricing: {
+      'chat-in-cap': { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { [model]: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+      Mock: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+      mock: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { [model]: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+      'paid-provider': { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 }, services: { [model]: { inputUsdPerMillion: 5, outputUsdPerMillion: 20, cachedInputUsdPerMillion: 0.5 } } },
+    },
+    providerServiceApiProtocols: {
+      'chat-in-cap': { services: { [model]: ['openai-chat-completions'] } },
+      mock: { services: { [model]: ['anthropic-messages'] } },
+      'paid-provider': { services: { [model]: ['anthropic-messages'] } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+
+  const verdict = classifyVerificationTarget(freeCaseVariantPeer, model, policy)
+  assert.deepEqual(verdict, { eligible: true, service: model }, JSON.stringify(verdict))
+  assert.deepEqual(
+    auditableSellers([freeCaseVariantPeer], [model], policy, 'billing').map((entry) => entry.peerId),
+    [freeCaseVariantPeer.peerId],
+  )
+  assert.deepEqual(sellerOfferTerms(freeCaseVariantPeer, model).pricing, { inputUsdPerMillion: 0, outputUsdPerMillion: 0 })
+
+  // Also verify with a paid in-cap Chat offer ($1/$2) when the free case-variant 'mock' entry comes first in providerPricing.
+  const freeNativePaidChatPeer = peer({
+    peerId: id('c3'),
+    providers: ['Mock', 'mock', 'chat-in-cap', 'paid-provider'],
+    providerPricing: {
+      Mock: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+      mock: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { [model]: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+      'chat-in-cap': { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { [model]: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
+      'paid-provider': { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 }, services: { [model]: { inputUsdPerMillion: 5, outputUsdPerMillion: 20, cachedInputUsdPerMillion: 0.5 } } },
+    },
+    providerServiceApiProtocols: {
+      mock: { services: { [model]: ['anthropic-messages'] } },
+      'chat-in-cap': { services: { [model]: ['openai-chat-completions'] } },
+      'paid-provider': { services: { [model]: ['anthropic-messages'] } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+  assert.deepEqual(classifyVerificationTarget(freeNativePaidChatPeer, model, policy), { eligible: true, service: model })
+  assert.deepEqual(
+    auditableSellers([freeNativePaidChatPeer], [model], policy, 'billing').map((entry) => entry.peerId),
+    [freeNativePaidChatPeer.peerId],
+  )
+
+  // Genuinely paid case-variant fallback (first per-service entry is paid and last-provider-wins session map is above cap) is still rejected.
+  const paidFallbackPeer = peer({
+    peerId: id('c2'),
+    providers: ['chat-in-cap', 'Mock', 'mock'],
+    providerPricing: {
+      'chat-in-cap': { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { [model]: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
+      Mock: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+      mock: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 }, services: { [model]: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 } } },
+    },
+    providerServiceApiProtocols: {
+      'chat-in-cap': { services: { [model]: ['openai-chat-completions'] } },
+      mock: { services: { [model]: ['anthropic-messages'] } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+  const paidVerdict = classifyVerificationTarget(paidFallbackPeer, model, policy)
+  assert.equal(paidVerdict.eligible, false)
+  assert.equal(paidVerdict.code, 'price_above_reference')
+  assert.deepEqual(auditableSellers([paidFallbackPeer], [model], policy, 'billing'), [])
+})
+
+test('loadBuyerProxySnapshot reuses nativeProtocolOnly only while PID and baseUrl match, and re-probes when either changes', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-verifier-proxy-reuse-'))
+  try {
+    await writeFile(join(directory, 'buyer.state.json'), JSON.stringify({
+      state: 'connected',
+      pid: process.pid,
+      port: 8377,
+      discoveredPeers: [peer()],
+    }))
+    let probes = 0
+    const statusFetch = (nativeProtocolOnly: boolean): typeof fetch => (async () => {
+      probes += 1
+      return new Response(JSON.stringify({ nativeProtocolOnly }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }) as typeof fetch
+
+    const initial = await loadBuyerProxySnapshot(directory, { fetchFn: statusFetch(true) })
+    assert.equal(initial.nativeProtocolOnly, true)
+    assert.equal(probes, 1)
+
+    // Same PID + same port: reuses initial capability without probing again.
+    const sameBuyer = await loadBuyerProxySnapshot(directory, {
+      fetchFn: statusFetch(false),
+      reuseCapabilityFrom: initial,
+    })
+    assert.equal(sameBuyer.nativeProtocolOnly, true)
+    assert.equal(probes, 1)
+
+    // Changed port (URL): re-probes the replacement buyer.
+    await writeFile(join(directory, 'buyer.state.json'), JSON.stringify({
+      state: 'connected',
+      pid: process.pid,
+      port: 8378,
+      discoveredPeers: [peer()],
+    }))
+    const changedUrl = await loadBuyerProxySnapshot(directory, {
+      fetchFn: statusFetch(false),
+      reuseCapabilityFrom: initial,
+    })
+    assert.equal(changedUrl.baseUrl, 'http://127.0.0.1:8378')
+    assert.equal(changedUrl.nativeProtocolOnly, false)
+    assert.equal(probes, 2)
+
+    // Changed PID with same URL: re-probes the replacement buyer.
+    const changedPid = await loadBuyerProxySnapshot(directory, {
+      fetchFn: statusFetch(true),
+      reuseCapabilityFrom: { pid: process.pid + 999, baseUrl: 'http://127.0.0.1:8378', nativeProtocolOnly: false },
+    })
+    assert.equal(changedPid.nativeProtocolOnly, true)
+    assert.equal(probes, 3)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})

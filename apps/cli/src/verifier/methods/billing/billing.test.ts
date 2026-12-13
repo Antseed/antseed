@@ -4,7 +4,8 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { KBF_THINKING_PREFILL, computeReferenceId, type KbfReferenceV1 } from '@antseed/fingerprints'
+import { KBF_THINKING_PREFILL, computeReferenceId, discoverThinkingSuppression, type KbfReferenceV1 } from '@antseed/fingerprints'
+import { resolveThinking } from '../../audit-thinking.js'
 import { validateStoredChecks } from '../../audit-checks.js'
 import { ConcurrencyLimiter } from '../../audit-concurrency.js'
 import type { MethodEnv, MethodRun } from '../../audit-method.js'
@@ -33,6 +34,7 @@ import {
   billingSkeleton,
   createBillingScreen,
   describeBillingFlag,
+  describeBillingSummary,
   isBillingRecord,
   measureBillingReference,
   runBilling,
@@ -273,7 +275,10 @@ test('a seller billing input above the prompt from call 2 on is a flag when anot
 
 test('a Chat seller billing output above its short answers is a flag once the reference counts the answers', async () => {
   // Chat calls carry the seller's thinking setting, so output that itemises no reasoning is judged there.
-  const { record, peerId, ask } = await audit({ behaviour: { ...CHAT_CLAUDE, inflateOutputTo: 30 } }, { others: [HONEST_BACKER] })
+  const { record, peerId, ask } = await audit(
+    { behaviour: { ...CHAT_CLAUDE, inflateOutputTo: 30 } },
+    { others: [HONEST_BACKER], thinking: { suppression: { overrides: { reasoning_effort: 'none' } }, unsuppressed: false } },
+  )
   assert.equal(record.variant, 'chat+cc')
   assert.equal(record.reasoningUnsuppressed, false)
   assert.equal(record.outcome, 'flag', record.reason ?? '')
@@ -382,19 +387,19 @@ test('a stored record keeps its shape, and the fingerprint is stable JSON with t
   assert.equal(keys.length, 2)
   assert.notEqual(keys[0], keys[1])
   assert.deepEqual(fingerprint['variants'], ['messages+cc', 'messages+cc', 'chat', 'responses+key', 'chat+cc', 'chat', 'chat'])
-  // Only a level other than none, or nothing suppressed (bare-expanded), leaves reasoning on.
+  // Only a level other than none, or nothing suppressed (bare / bare-expanded), leaves reasoning on.
   assert.deepEqual(fingerprint['reasoningOn'], [
     [null, false],
     ['chat-reasoning-effort-none', false], ['chat-reasoning-effort-minimal', true], ['chat-reasoning-effort-low', true],
     ['reasoning-effort-none', false], ['reasoning-effort-minimal', true], ['reasoning-effort-low', true],
-    ['disable-thinking', false], ['enable-thinking-false', false], ['prefill', false], ['bare', false], ['bare-expanded', true],
+    ['disable-thinking', false], ['enable-thinking-false', false], ['prefill', false], ['bare', true], ['bare-expanded', true],
     ['chat-reasoning-effort-low', false],
   ])
 })
 
 test('a stored setting leaves reasoning on by the members it sends, and by its strategy name only when it sends none', () => {
   const on = (thinking: unknown) => thinkingLeavesReasoningOn(thinking as OutputRequestThinking)
-  const leftOn = ['chat-reasoning-effort-low', 'chat-reasoning-effort-minimal', 'reasoning-effort-low', 'bare-expanded']
+  const leftOn = ['chat-reasoning-effort-low', 'chat-reasoning-effort-minimal', 'reasoning-effort-low', 'bare', 'bare-expanded']
   // Members that are no level decide, whatever the strategy name says.
   for (const strategy of leftOn) {
     for (const overrides of [{ enable_thinking: false }, { thinking: { type: 'disabled' } }]) {
@@ -406,7 +411,7 @@ test('a stored setting leaves reasoning on by the members it sends, and by its s
   // No members: the strategy name decides.
   const byName: Array<[string, boolean]> = [
     ...leftOn.map((strategy): [string, boolean] => [strategy, true]),
-    ['chat-reasoning-effort-none', false], ['reasoning-effort-none', false], ['disable-thinking', false], ['bare', false],
+    ['chat-reasoning-effort-none', false], ['reasoning-effort-none', false], ['disable-thinking', false],
   ]
   for (const [strategy, expected] of byName) {
     assert.equal(on({ strategy, overrides: {} }), expected, strategy)
@@ -922,6 +927,7 @@ test('an audit stopped while the reference counts the output suspects\' answers 
     ...NO_WAIT,
     proxyBaseUrl: 'http://127.0.0.1:8390', peerId: wallet.peerId, service: SERVICE, responseAuthReader: proxy.responseAuthReader,
     limiter: new ConcurrencyLimiter(1), fetchFn: proxy.fetchFn, signal: stop.signal, protocols: behaviour.protocols,
+    thinking: { overrides: { reasoning_effort: 'none' } },
     reference: async (sanitizeProvider) => measureBillingReference({ ask: mockReferenceAsk(), sanitizeProvider, ...NO_RETRY_WAIT }),
     askAnswers: answers,
   })
@@ -936,8 +942,9 @@ test('an audit stopped while the reference counts the output suspects\' answers 
 
 test('an output suspect\'s answer the reference counts as 0 input tokens is asked again alone, and stays uncounted, never 0, when it keeps doing so', async () => {
   const inflating: Seller = { behaviour: { ...CHAT_CLAUDE, inflateOutputTo: 30 } }
+  const suppressed = { suppression: { overrides: { reasoning_effort: 'none' } }, unsuppressed: false }
   // The reference's first two requests are its plan (fresh-prefix batch, then rest); the third asks the suspects' answers.
-  const once = await audit(inflating, { others: [HONEST_BACKER], reference: { zero: (call, index) => call === 3 && index === 0 } })
+  const once = await audit(inflating, { others: [HONEST_BACKER], thinking: suppressed, reference: { zero: (call, index) => call === 3 && index === 0 } })
   const plan = billingReferencePlan(billingSkeleton(once.record.reference.seed))
   const fresh = plan.freshPrefixKeys.size
   const rest = plan.asks.length - fresh
@@ -948,7 +955,7 @@ test('an output suspect\'s answer the reference counts as 0 input tokens is aske
   assert.equal(once.record.outcome, 'flag', once.record.reason ?? '')
   validateAudited(stored(once.record), { auditedPeerId: once.peerId })
 
-  const always = await audit(inflating, { others: [HONEST_BACKER], reference: { zero: (call, index) => call >= 3 && index === 0 } })
+  const always = await audit(inflating, { others: [HONEST_BACKER], thinking: suppressed, reference: { zero: (call, index) => call >= 3 && index === 0 } })
   assert.deepEqual(always.ask.calls, [fresh, rest, always.record.answers.length, 1, 1])
   const first = always.record.answers[0]!
   assert.equal(first.inputTokens, null)
@@ -1378,6 +1385,7 @@ test('waiting for the reference to count the answers or for a slow seller of the
   try {
     const { record, peerId } = await audit({ behaviour: { ...CHAT_CLAUDE, inflateOutputTo: 30 } }, {
       others: [HONEST_BACKER],
+      thinking: SUPPRESSED,
       clock: answersClock,
       answers: (ask) => (bodies, signal) => slowly(answersClock, () => ask(bodies, signal)),
     })
@@ -1844,7 +1852,10 @@ test('validateBilling refuses an unchanged-prefix count that does not follow fro
 
 test('output suspects the reference cannot count once the prompt counts are in leave the check inconclusive, never clean', async () => {
   // The reference counts the plan (fresh-prefix batch + rest), then fails every ask of the delivered answers.
-  const { record, peerId, ask } = await audit({ behaviour: { ...CHAT_CLAUDE, inflateOutputTo: 30 } }, { reference: { failCall: (call) => call >= 3 } })
+  const { record, peerId, ask } = await audit(
+    { behaviour: { ...CHAT_CLAUDE, inflateOutputTo: 30 } },
+    { thinking: SUPPRESSED, reference: { failCall: (call) => call >= 3 } },
+  )
   assert.ok(record.reference.count !== null)
   assert.ok(ask.calls.length >= 3, 'the answers were asked')
   assert.ok(record.answers.length >= 2)
@@ -2458,6 +2469,7 @@ test('billing stores opaque provider labels and never copies upstream provider t
         { behaviour: { ...CHAT_CLAUDE, inflateOutputTo: 40 } },
         {
           others: [HONEST_BACKER],
+          thinking: SUPPRESSED,
           reference: { provider: rawProvider },
           answers: () => sameRefAsk,
         },
@@ -2480,6 +2492,7 @@ test('billing stores opaque provider labels and never copies upstream provider t
       { behaviour: { ...CHAT_CLAUDE, inflateOutputTo: 40 } },
       {
         others: [HONEST_BACKER],
+        thinking: SUPPRESSED,
         reference: { provider: schemelessProvider },
         answers: () => otherProviderAsk,
       },
@@ -2512,7 +2525,7 @@ test('billing stores opaque provider labels and never copies upstream provider t
     const clonedRecord = await cloneScreen.check(
       { peerId: cloneTarget.peerId, service: SERVICE, serviceAliases: [], protocols: CHAT_CLAUDE.protocols, pricing: MOCK_PRICES },
       null,
-      { suppression: null, unsuppressed: false },
+      SUPPRESSED,
     )
     assert.equal(clonedRecord.outcome, 'flag', clonedRecord.reason ?? '')
     assert.ok(clonedRecord.judgement!.diffFindings.includes('OUTPUT_INFLATED'))
@@ -3018,4 +3031,149 @@ test('billing witness whose configured alias appears before its built-in alias i
   const evidence = { target: { peerId: targetWallet.peerId, service: canonical }, reference: { referenceModel: canonical }, billing: stored(record) }
   assert.doesNotThrow(() => validateStoredChecks(evidence, 'submit'))
   assert.doesNotThrow(() => validateStoredChecks(evidence, 'confirmer'))
+})
+
+test('Chat billing treats bare discovery with positive reasoning tokens as reasoning-unsuppressed in live judging and replay', async () => {
+  const tenAnswers = Array.from({ length: 10 }, (_, index) => `(${index + 1}) ${index + 1}`).join('\n')
+  // Every suppression strategy is refused except bare, which answers cleanly while still reporting positive reasoning tokens.
+  const discovery = await discoverThinkingSuppression({
+    model: GPT,
+    label: 'chat-bare-seller',
+    supportsPrefill: true,
+    probe: async ({ strategy }) => {
+      if (strategy !== 'bare') {
+        return {
+          ok: false,
+          status: 400,
+          failure: 'HTTP 400: unsupported reasoning override',
+        }
+      }
+      return {
+        ok: true,
+        content: tenAnswers,
+        reasoningTokens: 120,
+        truncated: false,
+      }
+    },
+  })
+  assert.equal(discovery.strategy, 'bare')
+
+  const bank = referenceFixture(GPT)
+  const resolved = resolveThinking(BILLING_CHECK.thinking, { model: GPT, bank, discovery })
+  assert.equal(resolved.seller.strategy, 'bare')
+
+  // Chat seller whose billing replies bill 38 output tokens for short answers and omit both reasoning markers and itemized counts.
+  const targetWallet = sellerWallet()
+  const backerWallet = sellerWallet()
+  const proxy = mockBuyerProxy(new Map([
+    [targetWallet.peerId, { behaviour: { protocols: ['openai-chat-completions'], cache: 'exact', inflateOutputTo: 38 }, wallet: targetWallet, service: GPT }],
+    [backerWallet.peerId, { behaviour: HONEST_BACKER.behaviour, wallet: backerWallet, service: GPT }],
+  ]))
+  const ask = mockReferenceAsk()
+  const own = createBillingScreen<KbfReferenceV1>({
+    ...NO_WAIT,
+    sellers: [targetWallet, backerWallet].map((wallet) => ({ peerId: wallet.peerId, service: GPT, protocols: ['openai-chat-completions'] })),
+    reference: async (_settings, sanitizeProvider) => measureBillingReference({ ask, sanitizeProvider, ...NO_RETRY_WAIT }),
+    askAnswers: () => ask,
+    proxyBaseUrl: 'http://127.0.0.1:8390',
+    responseAuthReader: proxy.responseAuthReader,
+    limiter: new ConcurrencyLimiter(4),
+    fetchFn: proxy.fetchFn,
+  })
+  const screen = BILLING_CHECK.screen(own)
+  const clock = totalClock()
+  try {
+    const record = await screen.check({
+      seller: { peerId: targetWallet.peerId, service: GPT, serviceAliases: [], protocols: ['openai-chat-completions'], pricing: MOCK_PRICES },
+      bank,
+      confirming: [],
+      lastAuditorAttempt: false,
+      thinking: resolved,
+      earlier: {},
+      clock,
+      spare: () => clock.signal,
+    })
+    assert.ok(record)
+    assert.equal(record.variant, 'chat')
+    assert.equal(record.thinking, null)
+    assert.equal(record.reasoningUnsuppressed, true, 'bare discovery must mark Chat billing as reasoning-unsuppressed')
+    assert.equal(record.outcome, 'clean', record.reason ?? '')
+    assert.ok(!codes(record).includes('OUTPUT_INFLATED'), JSON.stringify(record.judgement?.findings))
+    assert.deepEqual(record.judgement?.output.suspects ?? [], [])
+    const roundTripped = stored(record)
+    validateAudited(roundTripped, { auditedPeerId: targetWallet.peerId })
+    // Tampering a bare Chat record to claim reasoning was suppressed is refused on replay too.
+    assert.throws(
+      () => validateAudited({ ...stored(record), reasoningUnsuppressed: false }, { auditedPeerId: targetWallet.peerId }),
+      /judges reasoning as suppressed/,
+    )
+    const replayed = judgeBillingCanary(billingCanaryInput(roundTripped))
+    assert.equal(replayed.outcome, 'clean', replayed.reason ?? '')
+    assert.ok(!replayed.diffFindings.includes('OUTPUT_INFLATED'))
+  } finally {
+    clock.dispose()
+  }
+})
+
+test('summarizeBilling and describeBillingSummary omit the +0% clause when a flag has a $0 honest bill', () => {
+  const zeroFairRecord: BillingV1 = {
+    rule: BILLING_RULE,
+    outcome: 'flag',
+    reason: 'overbilling (INFLATED_INPUT $0.001000 input billed against $0 fair)',
+    service: GPT,
+    protocols: ['openai-chat-completions'],
+    variant: 'chat',
+    pricing: { inputUsdPerMillion: 2, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 10 },
+    thinking: null,
+    reasoningUnsuppressed: true,
+    reference: { seed: '0123456789abcdef', asks: [], count: 6_000, firstCallCached: 0, failure: null },
+    sessions: [],
+    answers: [],
+    judgement: {
+      rule: BILLING_RULE.id,
+      outcome: 'flag',
+      reason: 'overbilling (INFLATED_INPUT $0.001000 input billed against $0 fair)',
+      diffFindings: ['INFLATED_INPUT'],
+      findings: [{ code: 'INFLATED_INPUT', calls: ['g1#2'], detail: 'g1#2 billed 6,720 for 6,000' }],
+      answeredCalls: 23,
+      referenceBacked: true,
+      bill: {
+        inputMicroUsd: 1_000,
+        fairInputMicroUsd: 0,
+        outputMicroUsd: 50,
+        fairOutputMicroUsd: 50,
+        inputExcessPercent: 0,
+        outputExcessPercent: 0,
+        inputOverbilled: true,
+        outputOverbilled: false,
+      },
+      fixedPrefix: {
+        allowance: 1_024,
+        fullEditRead: null,
+        boundedByFullEdit: false,
+        stableAcrossSessions: false,
+        coveredByExtraInput: false,
+        calls: [],
+        status: 'none',
+        honestFixedPrefix: 0,
+      },
+      output: { suspects: [], unmeasured: [], flagged: [], inflated: false, calls: [] },
+      paid: { checked: 0, aboveUsage: false, flagged: [], calls: [] },
+      cache: {
+        verdict: 'measured', h: 1, hLow: 0.8, hHigh: 1, sessions: 2, warmCalls: 14, hits: 14, steadyCalls: 10, steadyMisses: 0, steadyMissP: 1,
+        resumeCalls: 0, resumeHits: 0, retained7m: null, editCalls: 3, editShare: 1, systemEditShare: 1, laterMessageEditShare: 1,
+        branchCalls: 1, branchHits: 1, discountRatio: 0, findings: [],
+      },
+    },
+  }
+  const summary = summarizeBilling(zeroFairRecord)
+  assert.equal(summary.inputExcessPercent, undefined, 'zero fair input bill must not store a misleading 0% excess')
+  assert.equal(summary.outputExcessPercent, 0)
+  const describedSummary = describeBillingSummary(summary)
+  const describedFlag = describeBillingFlag(zeroFairRecord)
+  assert.doesNotMatch(describedSummary, /\+0%/)
+  assert.doesNotMatch(describedFlag, /\+0%/)
+  assert.match(describedSummary, /input billed above the prompt \(INFLATED_INPUT\) on chat$/)
+  // Even a stored summary carrying inputExcessPercent: 0 must not emit "+0% over the honest bill".
+  assert.doesNotMatch(describeBillingSummary({ ...summary, inputExcessPercent: 0 }), /\+0%/)
 })
