@@ -37,12 +37,32 @@ export function largestSortedGroup(
   return { size, first }
 }
 
+/**
+ * Whether missing (unread, failed, or pending) crowd votes could overturn the tally under some
+ * placement: placing all `missing` votes in the largest off-reference group produces a group of
+ * size `largestGroup + missing`. Because `within` is monotone in the group's start, no other
+ * placement can create a strictly larger agreeing off-reference group.
+ */
+export function crowdCouldBeOutvoted(input: {
+  agree: number
+  largestGroup: number
+  missing: number
+  outvoteSellers: number
+}): boolean {
+  const missing = Math.max(0, input.missing)
+  if (missing === 0) return false
+  const worstGroup = input.largestGroup + missing
+  return worstGroup >= input.outvoteSellers && worstGroup > input.agree
+}
+
 /** A crowd's tally of its votes (`tallyCrowdVotes`). */
 export interface CrowdVoteTally {
   /** The measured votes in ascending order, then a null for each vote that could not be read. */
   readonly votes: Array<number | null>
   /** How many votes were read. */
   readonly measured: number
+  /** How many asked votes could not be read (`Math.max(0, total - measured)`). */
+  readonly missing: number
   /** How many of them agree with the reference. */
   readonly agree: number
   /** The largest group of the votes off the reference that agree with the group's smallest. */
@@ -53,6 +73,10 @@ export interface CrowdVoteTally {
   readonly corroborated: boolean
   /** A group of `outvoteSellers` or more off the reference outnumbers the votes that agree with it. */
   readonly outvoted: boolean
+  /** Missing votes could join an off-reference group and outvote the agreeing votes. */
+  readonly couldBeOutvoted: boolean
+  /** The reference is decisively backed: corroborated, not outvoted, and cannot be outvoted by missing votes. */
+  readonly backed: boolean
 }
 
 /**
@@ -73,13 +97,20 @@ export function tallyCrowdVotes(input: {
   const off = measured.filter((vote) => !input.agreesWithReference(vote))
   const { size: largestGroup, first: groupFirst } = largestSortedGroup(off, input.withinGroup)
   const agree = measured.length - off.length
+  const missing = Math.max(0, input.total - measured.length)
+  const corroborated = agree >= input.corroboratingSellers
+  const outvoted = largestGroup >= input.outvoteSellers && largestGroup > agree
+  const couldBeOutvoted = crowdCouldBeOutvoted({ agree, largestGroup, missing, outvoteSellers: input.outvoteSellers })
   return {
-    votes: [...measured, ...new Array<null>(input.total - measured.length).fill(null)],
+    votes: [...measured, ...new Array<null>(missing).fill(null)],
     measured: measured.length,
+    missing,
     agree,
     largestGroup,
     groupFirst,
-    corroborated: agree >= input.corroboratingSellers,
-    outvoted: largestGroup >= input.outvoteSellers && largestGroup > agree,
+    corroborated,
+    outvoted,
+    couldBeOutvoted,
+    backed: corroborated && !outvoted && !couldBeOutvoted,
   }
 }

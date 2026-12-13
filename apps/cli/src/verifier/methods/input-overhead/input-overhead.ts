@@ -8,7 +8,7 @@ import { isAuditedModelService, type AuditedModel } from '../shared/audited-mode
 import { createCrowdDeadline, createCrowdVoteCache } from '../shared/crowd-votes.js'
 import { runOffClock, type SellerClock } from '../shared/seller-clock.js'
 import { sellerAskInput, type SignedSellerRequestInput } from '../shared/signed-seller-request.js'
-import { overTokenLine, tallyCrowdVotes, withinTokenLine } from '../shared/token-tolerance.js'
+import { crowdCouldBeOutvoted, overTokenLine, tallyCrowdVotes, withinTokenLine } from '../shared/token-tolerance.js'
 import {
   REFERENCE_ROUTE_AMBIGUOUS,
   REFERENCE_TIME_LIMIT_MS,
@@ -19,7 +19,7 @@ import {
 } from '../tokens/tokenizer-precheck.js'
 import { askSignedInput, signedAsStored, signedFor, signedUsage } from '../tokens/signed-input.js'
 import { ORDINARY_DOCUMENT_SHAPES, ordinaryDocumentShape, writeOrdinaryDocument } from '../shared/ordinary-text.js'
-import { sanitizeReferenceError, sanitizeReferenceFailure, sanitizeSellerRequest, sanitizeThrownCategory } from '../shared/stored-failure.js'
+import { sanitizeFailedReference, sanitizeReferenceError, sanitizeReferenceFailure, sanitizeSellerRequest, sanitizeThrownCategory } from '../shared/stored-failure.js'
 import { peerComparisonKey, untilAbortedOr } from '../../utils.js'
 
 /**
@@ -253,7 +253,9 @@ export async function measureInputOverheadReference(input: {
   rule?: InputOverheadRule
   text?: string
   timeLimitMs?: number
-  /** Receives raw request errors for the local run log only; never stored in evidence. */
+  /** Receives safe failure categories / HTTP statuses for default warnings. */
+  onFailure?: (summary: string) => void
+  /** Receives credential-scrubbed raw request errors for debug logging only; never stored in evidence. */
   onRawFailure?: (detail: string) => void
 }): Promise<InputOverheadReferenceV1> {
   const rule = input.rule ?? INPUT_OVERHEAD_RULE
@@ -274,7 +276,9 @@ export async function measureInputOverheadReference(input: {
     const ambiguous = asked.oneProvider === false && asks.every((ask) => ask.provider === null)
     const judged = ambiguous ? { count: null, failure: REFERENCE_ROUTE_AMBIGUOUS } : referenceCount(asks, rule)
     const rawFailed = judged.count === null && !ambiguous ? asked.results.find((result) => result.failure)?.failure ?? null : null
-    const failed = rawFailed !== null ? sanitizeReferenceFailure(rawFailed, { onRawFailure: input.onRawFailure }) : null
+    const failed = rawFailed !== null
+      ? sanitizeReferenceFailure(rawFailed, { onFailure: input.onFailure, onRawFailure: input.onRawFailure, label: 'reference' })
+      : null
     return {
       upstream: asked.upstream,
       text,
@@ -289,7 +293,7 @@ export async function measureInputOverheadReference(input: {
       text,
       asks: [],
       count: null,
-      failure: sanitizeReferenceError(error, { onRawFailure: input.onRawFailure }),
+      failure: sanitizeReferenceError(error, { onFailure: input.onFailure, onRawFailure: input.onRawFailure, label: 'reference' }),
     }
   }
 }
@@ -364,7 +368,38 @@ export function inputOverheadCrowdObjection(
     return `no other seller of the model counted the long text within the line of the reference's ${reference} tokens in this run `
       + `(${crowd.measured} of ${crowd.counts.length} could be read${includesAudited ? ', this one included' : ''}), so nothing backs the reference`
   }
+  const missing = Math.max(0, crowd.counts.length - crowd.measured)
+  if (crowdCouldBeOutvoted({ agree: crowd.agree, largestGroup: crowd.largestGroup, missing, outvoteSellers: rule.outvoteSellers })) {
+    return `${missing} of ${crowd.counts.length} asked sellers could not be read and could outvote the ${crowd.agree} backing the reference`
+  }
   return crowd.agree >= rule.corroboratingSellers ? null : 'the stored crowd does not back the reference'
+}
+
+/**
+ * Whether an input-overhead record is a corroborated clean pass backed by a valid crowd.
+ * A crowdless lone-seller clean record stays valid for its own audit's outcome, but does not
+ * count as a clearing pass on confirmation. Total on damaged/malformed checkpoints.
+ */
+export function isCorroboratedInputOverheadClean(
+  record: Pick<InputOverheadV1, 'outcome' | 'crowd' | 'reference' | 'rule'>,
+): boolean {
+  if (!record || typeof record !== 'object' || record.outcome !== 'clean') return false
+  const crowd = record.crowd
+  if (!crowd || typeof crowd !== 'object' || !Array.isArray(crowd.counts)) return false
+  if (typeof crowd.measured !== 'number' || typeof crowd.agree !== 'number' || typeof crowd.largestGroup !== 'number') {
+    return false
+  }
+  const reference = record.reference
+  if (!reference || typeof reference !== 'object' || typeof reference.count !== 'number' || !Number.isFinite(reference.count)) {
+    return false
+  }
+  const rule = record.rule
+    && typeof record.rule === 'object'
+    && typeof record.rule.corroboratingSellers === 'number'
+    && typeof record.rule.outvoteSellers === 'number'
+    ? record.rule
+    : INPUT_OVERHEAD_RULE
+  return inputOverheadCrowdObjection(crowd, reference.count, rule, false) === null
 }
 
 /** The crowd's time ran out with a vote still out: nothing is decided. Carries the requests already paid. */
@@ -436,27 +471,32 @@ export async function runInputOverhead(input: SellerAskInput & {
    * others, so a crowd that needs it waits for it instead of asking the seller again.
    */
   onFirstAsk?: (pending: Promise<TokenizerSellerRequestV1>) => void
-  /** Receives raw request errors for the local run log only; never stored in evidence. */
+  /** Receives safe failure categories / HTTP statuses for default warnings. */
+  onFailure?: (summary: string) => void
+  /** Receives credential-scrubbed raw request errors for debug logging only; never stored in evidence. */
   onRawFailure?: (detail: string) => void
 }): Promise<InputOverheadV1> {
   const rule = input.rule ?? INPUT_OVERHEAD_RULE
   const stop = input.clock?.signal ?? input.signal
   const sellerInput: SellerAskInput = { ...input, ...(stop ? { signal: stop } : {}) }
   const seller: TokenizerSellerRequestV1[] = []
-  const rawReference = await input.reference()
-  const reference: InputOverheadReferenceV1 = rawReference.count === null && rawReference.failure !== null
-    ? { ...rawReference, failure: sanitizeReferenceFailure(rawReference.failure, { onRawFailure: input.onRawFailure, asks: rawReference.asks }) }
-    : rawReference
+  const reference = sanitizeFailedReference(await input.reference(), {
+    onFailure: input.onFailure,
+    onRawFailure: input.onRawFailure,
+    label: 'reference',
+  })
   const done = (outcome: InputOverheadOutcome, reason: string | null): InputOverheadV1 => ({ rule, outcome, reason, reference, seller })
   const count = reference.count
   if (count === null) return done('inconclusive', `no reference to compare with: ${reference.failure ?? 'the reference gave no count'}`)
   let judged = judgeInputOverheadAsks([], count, rule)
   while (judged.decision === 'ask-again') {
+    const askIndex = seller.length + 1
     const pending = askSignedInput(sellerInput, rule.maxTokens, reference.text).then((request) => (
       sanitizeSellerRequest(request, {
         stopped: stop?.aborted === true,
+        onFailure: input.onFailure,
         onRawFailure: input.onRawFailure,
-        label: `seller ${input.peerId}`,
+        label: `seller ${input.peerId} ask#${askIndex}`,
       })
     ))
     if (seller.length === 0) input.onFirstAsk?.(pending)
@@ -488,7 +528,7 @@ export async function runInputOverhead(input: SellerAskInput & {
     const reason = incomplete
       && /^not every other seller of the model answered within \d{1,9}ms, and the ones that did not could outvote the reference$/.test(error.message)
       ? error.message
-      : sanitizeThrownCategory(error, { stopped: stop?.aborted === true, onRawFailure: input.onRawFailure, label: 'crowd' })
+      : sanitizeThrownCategory(error, { stopped: stop?.aborted === true, onFailure: input.onFailure, onRawFailure: input.onRawFailure, label: 'crowd' })
     unfinished = { reason, requests: incomplete ? error.requests : [] }
   }
   const paid = crowd?.requests ?? unfinished?.requests ?? []
@@ -538,7 +578,9 @@ export function createInputOverheadScreen<Settings>(input: {
    * it not clean. `includesAudited`: the crowd holds the audited seller's own count (a seller over the line).
    */
   onUnbacked?: (crowd: InputOverheadCrowdV1, reference: number, includesAudited: boolean) => void
-  /** Receives raw request errors for the local run log only; never stored in evidence. */
+  /** Receives safe failure categories / HTTP statuses for default warnings. */
+  onFailure?: (summary: string) => void
+  /** Receives credential-scrubbed raw request errors for debug logging only; never stored in evidence. */
   onRawFailure?: (detail: string) => void
 }): InputOverheadScreen<Settings> {
   const rule = input.rule ?? INPUT_OVERHEAD_RULE
@@ -577,7 +619,7 @@ export function createInputOverheadScreen<Settings>(input: {
           ).then(
             (request) => ({
               seller: other,
-              request: sanitizeSellerRequest(request, { stopped: limit.aborted, onRawFailure: input.onRawFailure, label: `crowd ${other.peerId}` }),
+              request: sanitizeSellerRequest(request, { stopped: limit.aborted, onFailure: input.onFailure, onRawFailure: input.onRawFailure, label: `crowd ${other.peerId}` }),
             }),
             () => ({ seller: other, request: null }),
           )
@@ -616,6 +658,7 @@ export function createInputOverheadScreen<Settings>(input: {
         reference: () => ready(settings),
         crowd,
         requireCrowdForClean: hasOtherSellers,
+        ...(input.onFailure ? { onFailure: input.onFailure } : {}),
         ...(input.onRawFailure ? { onRawFailure: input.onRawFailure } : {}),
         // This seller's first long-text ask is its vote for the others, unless one is known already: published as it
         // leaves, so a crowd that needs it meanwhile waits for it instead of asking the seller again.
@@ -658,6 +701,8 @@ export function inputOverheadCost(record: InputOverheadV1): AuditCostSummaryV1 {
 export interface InputOverheadSummary {
   rule: string
   outcome: InputOverheadOutcome
+  /** True only when a `clean` outcome is corroborated by a valid signed crowd (required to clear a waiting flag). */
+  corroborated?: true
   /** The least input the seller signed for the long text over its asks that were over the line. Set when inflated. */
   signedTokens?: number
   /** The reference's count of it. Set when inflated. */
@@ -671,7 +716,13 @@ export function summarizeInputOverhead(record: InputOverheadV1): InputOverheadSu
   const reference = record.reference.count
   // Only the asks over the line: an ask under the model's count is no measure of what the seller adds.
   const over = reference === null ? [] : overAsks(record, reference)
-  if (record.outcome !== 'inflated' || reference === null || over.length === 0) return { rule: record.rule.id, outcome: record.outcome }
+  if (record.outcome !== 'inflated' || reference === null || over.length === 0) {
+    return {
+      rule: record.rule.id,
+      outcome: record.outcome,
+      ...(isCorroboratedInputOverheadClean(record) ? { corroborated: true as const } : {}),
+    }
+  }
   const signed = Math.min(...over)
   const excess = signed - reference
   return {
@@ -920,4 +971,7 @@ const SAMPLE_CROWDS: ReadonlyArray<Array<number | null>> = [
   [11_501, 11_501, 5_000],
   [11_501, 6_400, 6_410, 5_000],
   [11_501, 6_400, 6_410, 5_000, 4_990],
+  [11_501, 5_000, null],
+  [5_000, null],
+  [5_000, null, null],
 ]

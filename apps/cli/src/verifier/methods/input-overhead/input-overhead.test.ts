@@ -42,6 +42,7 @@ import {
   type InputOverheadReferenceV1,
   type InputOverheadV1,
 } from './input-overhead.js'
+import { INPUT_OVERHEAD_CHECK } from './method.js'
 
 /** What the reference endpoint of the test support counts: the model's tokenizer plus its own fixed wrapper of 7 tokens. */
 const referenceCount7 = (content: string): number => 7 + MODEL_TOKENIZER(content)
@@ -76,7 +77,7 @@ test('a seller that adds its own prompt of 6,501 tokens to every call passes the
 test('in an audit, an honest seller is clean on one ask of the long text backed by the other seller, and the verdict is the questions\'', async () => {
   const { result, evidence, precheckRequests, backerRequests } = await audit({ usage: referenceCount7, inputOverhead: true })
   assert.equal(result.status, 'SAME')
-  assert.deepEqual(result.inputOverhead, { rule: INPUT_OVERHEAD_RULE.id, outcome: 'clean' })
+  assert.deepEqual(result.inputOverhead, { rule: INPUT_OVERHEAD_RULE.id, outcome: 'clean', corroborated: true })
   assert.equal(evidence.inputOverhead?.seller.length, 1)
   // Two pre-check requests and one long-text ask; the model's other seller is asked the long text once, to back it.
   assert.equal(precheckRequests.length, 3)
@@ -91,7 +92,7 @@ test('a seller whose chat template adds a constant 125 tokens is clean on one as
   // A template larger than a short text's line, well within the long text's 1% plus 160 tokens.
   const { result, evidence, backerRequests } = await audit({ usage: (content) => referenceCount7(content) + 125, inputOverhead: true })
   assert.equal(result.tokenizerPrecheck?.outcome, 'match')
-  assert.deepEqual(result.inputOverhead, { rule: INPUT_OVERHEAD_RULE.id, outcome: 'clean' })
+  assert.deepEqual(result.inputOverhead, { rule: INPUT_OVERHEAD_RULE.id, outcome: 'clean', corroborated: true })
   assert.equal(evidence.inputOverhead!.seller.length, 1)
   assert.equal(evidence.inputOverhead!.seller[0]!.signedInputTokens, evidence.inputOverhead!.reference.count! + 125)
   // The model's other seller counts like the reference: it backs the clean result, and the seller's own count is left out.
@@ -357,8 +358,39 @@ test('an honest seller is clean on one ask of the long text, backed by the other
   const selfBacked = structuredClone(record)
   selfBacked.crowd!.backers = [{ peerId: 'a', service: SERVICE, request: structuredClone(record.seller[0]!) }]
   assert.throws(() => validateInputOverhead(selfBacked, { auditedPeerId: 'a', auditedService: SERVICE }), /is the audited seller/)
-  // Without the crowd, a record that says it was clean on its own is the model's only seller's: still valid.
-  valid({ ...structuredClone(record), crowd: undefined }, 'a')
+  // Without a valid signed crowd, a crowdless clean record stays valid as a lone-seller observation for its own
+  // audit, but is NOT a clearing pass (passedChecks omits input-overhead and same-check refuses to clear a waiting flag).
+  const finding = INPUT_OVERHEAD_CHECK.findings[0]!
+  const crowdless = { ...structuredClone(record), crowd: undefined }
+  valid(crowdless, 'a')
+  assert.equal(finding.ofRecord(crowdless), 'inconclusive')
+  assert.equal(finding.ofSummary(summarizeInputOverhead(crowdless)), 'inconclusive')
+  assert.deepEqual(passedChecks({ exchanges: [], inputOverhead: crowdless }, 'SAME'), [])
+  // Damaged checkpoints with malformed crowd/reference shapes stay total and never throw in ofRecord.
+  assert.equal(finding.ofRecord({ outcome: 'clean', crowd: {} as never, reference: null as never, rule: null as never } as never), 'inconclusive')
+  assert.equal(finding.ofRecord({ outcome: 'clean', crowd: { counts: [5000] } as never, reference: { count: 5000 } as never, rule: null as never } as never), 'inconclusive')
+  assert.equal(finding.ofRecord(record), 'pass')
+  assert.equal(finding.ofSummary(summarizeInputOverhead(record)), 'pass')
+  assert.deepEqual(passedChecks({ exchanges: [], inputOverhead: record }, 'SAME'), ['input-overhead'])
+  const crowdlessDecision = decide({
+    agentId: 7n,
+    serviceHash: `0x${'5'.repeat(64)}`,
+    verdict: VERIFIER_VERDICT.SAME,
+    auditedAt: REPORTED_AT + CONFIRMATION_MIN_DELAY_SECONDS,
+    flaggedBy: [],
+    passedBy: passedChecks({ exchanges: [], inputOverhead: crowdless }, 'SAME'),
+  }, [waiting])
+  assert.equal(crowdlessDecision.kind, 'exclude')
+  assert.equal(crowdlessDecision.code, 'repeated-test-open')
+  const corroboratedDecision = decide({
+    agentId: 7n,
+    serviceHash: `0x${'5'.repeat(64)}`,
+    verdict: VERIFIER_VERDICT.SAME,
+    auditedAt: REPORTED_AT + CONFIRMATION_MIN_DELAY_SECONDS,
+    flaggedBy: [],
+    passedBy: passedChecks({ exchanges: [], inputOverhead: record }, 'SAME'),
+  }, [waiting])
+  assert.equal(corroboratedDecision.kind, 'send')
   // An unbacked crowd stored with a clean outcome does not follow from it.
   const outvoted = structuredClone(record)
   outvoted.crowd = inputOverheadCrowd([], record.reference.count!)
@@ -1264,4 +1296,74 @@ test('input overhead stores failure categories and validated HTTP statuses witho
     assert.equal(signedRequestFailure(stoppedRecord.seller[0]!), 'stopped')
     valid(stoppedRecord, 'a')
   })
+})
+
+test('an early unread crowd reply that could overturn input-overhead leaves live and replay inconclusive while preserving paid requests', async () => {
+  // 3 sellers: audited seller `a` inflates, `b` backs the reference, `c` returns an early unreadable reply (null).
+  // `c` could agree with `a` (2 vs 1 -> outvoted), so neither live nor replay may decide inflated.
+  const sellers = market({
+    a: (content) => referenceCount7(content) + 6_501,
+    b: referenceCount7,
+    c: () => null,
+  })
+  const { record } = await sellers.check('a')
+  assert.equal(record.outcome, 'inconclusive', JSON.stringify(record.crowd))
+  assert.ok(record.crowd, 'crowd must be stored with the unread vote')
+  assert.equal(record.crowd.counts.length, 3)
+  assert.ok(record.crowd.counts.includes(null), JSON.stringify(record.crowd.counts))
+  assert.equal(inputOverheadPaidRequests(record).length, 4, 'paid accounting preserves seller + crowd asks')
+  valid(record, 'a')
+
+  // Replay rejects a tampered record claiming inflated with the same unread vote in the crowd.
+  const tampered = { ...structuredClone(record), outcome: 'inflated' as const, reason: null }
+  assert.throws(() => validateInputOverhead(tampered, { auditedPeerId: 'a', auditedService: SERVICE }), /does not follow from its asks \(inconclusive\)/)
+})
+
+test('input-overhead default warnings never emit raw upstream error text or custom credentials', async () => {
+  const secret = 'tok_custom_9f8e7d6c5b4a3210_SECRET_VALUE'
+  const privateUrl = 'https://private.internal.example:8443/v1/chat'
+  const warnings: string[] = []
+  const unusedResponseAuth: ResponseAuthReader = {
+    async waitForVerified({ requestId }) {
+      return { requestId, status: 'missing', responseAuth: null, signedPreimages: null, failureReason: 'ResponseAuth is not verified' }
+    },
+    close() {},
+  }
+  const forEnv = INPUT_OVERHEAD_CHECK.forRun({ runId: 'warn-test' } as never) as (env: unknown) => ReturnType<typeof createInputOverheadScreen<unknown>>
+  const makeScreen = (refFails: boolean) => forEnv({
+    model: SERVICE,
+    sellers: [{ peerId: 'a', service: SERVICE }],
+    seller: {
+      proxyBaseUrl: 'http://127.0.0.1:8390',
+      responseAuthReader: unusedResponseAuth,
+      limiter: new ConcurrencyLimiter(4),
+      fetchFn: async () => new Response(`upstream rejected key=${secret} at ${privateUrl}`, { status: 400 }),
+    },
+    reference: {
+      inputTokens: async (_bank: unknown, contents: readonly string[]) => ({
+        upstream: null,
+        results: contents.map((content) => (refFails
+          ? { inputTokens: null, provider: null, failure: `reference error 503 key=${secret} at ${privateUrl}` }
+          : { inputTokens: referenceCount7(content), provider: 'ref', failure: null })),
+      }),
+    },
+    limiters: { reference: new ConcurrencyLimiter(4) },
+    report: {
+      warn: (message: string) => warnings.push(message),
+      reference: () => {},
+    },
+  })
+
+  // Case 1: reference failure with secret token in upstream error text.
+  const refScreen = makeScreen(true)
+  await refScreen.ready(null as never)
+  // Case 2: seller failure with secret token in upstream HTTP 400 body.
+  const sellerScreen = makeScreen(false)
+  await sellerScreen.check({ peerId: 'a', service: SERVICE }, null as never)
+
+  assert.ok(warnings.length > 0, 'expected default warnings to be emitted')
+  for (const line of warnings) {
+    assert.ok(!line.includes(secret), `default warning leaked secret token: ${line}`)
+    assert.ok(!line.includes(privateUrl), `default warning leaked upstream URL: ${line}`)
+  }
 })

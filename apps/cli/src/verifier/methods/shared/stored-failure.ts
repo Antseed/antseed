@@ -1,3 +1,4 @@
+import { debugWarn } from '@antseed/node'
 import { sanitizeOutcomeSummary } from '../../outcome-reason.js'
 import { asError } from '../../utils.js'
 import { REFERENCE_ROUTE_AMBIGUOUS } from '../tokens/tokenizer-precheck.js'
@@ -5,13 +6,17 @@ import type { SignedSellerRequestV1 } from './signed-seller-request.js'
 
 /**
  * Failure categories and validated HTTP statuses stored in input-overhead and billing evidence records.
- * Raw request and transport error text is passed only to the local run log callback (`onRawFailure`).
+ * Default warnings (`onFailure`) receive only the allowlisted category or validated HTTP status plus
+ * locally generated context; raw request and transport error text goes only to explicit debug logging
+ * (`onRawFailure` / `debugFailureDetail`), never to default warnings or evidence.
  */
 
 export interface FailureLogOptions {
-  /** Receives sanitized-for-credentials raw error text for the local run log only; never stored in evidence. */
+  /** Receives only allowlisted categories / validated HTTP statuses with local context, safe for default warnings. */
+  onFailure?: (summary: string) => void
+  /** Receives credential-scrubbed raw error text for Antseed's debug channel (`ANTSEED_DEBUG` / `DEBUG`) only; never in default warnings or evidence. */
   onRawFailure?: (detail: string) => void
-  /** Context prefix for the local run log line. */
+  /** Context prefix for warning and debug log lines (check, seller label, call id). */
   label?: string
 }
 
@@ -103,12 +108,25 @@ function parseHttpStatusFromText(text: string): number | null {
   return match ? validHttpStatus(Number(match[1])) : null
 }
 
-/** Emits raw error text to the local run log callback only, with credentials scrubbed. */
+/** Emits an allowlisted failure summary to default warning callbacks only (never raw upstream text). */
+export function logFailure(options: FailureLogOptions | undefined, summary: string): void {
+  if (!options?.onFailure || !summary) return
+  options.onFailure(options.label ? `${options.label}: ${summary}` : summary)
+}
+
+/** Emits raw error text to explicit debug callbacks only, with credentials scrubbed. */
 export function logRawFailure(options: FailureLogOptions | undefined, raw: string): void {
   if (!options?.onRawFailure) return
   const cleaned = sanitizeOutcomeSummary(raw)
   if (!cleaned) return
   options.onRawFailure(options.label ? `${options.label}: ${cleaned}` : cleaned)
+}
+
+/** Emits credential-scrubbed failure detail to Antseed's debug channel (`ANTSEED_DEBUG` / `DEBUG`) only (silent by default). */
+export function debugFailureDetail(prefix: string, detail: string): void {
+  const cleaned = sanitizeOutcomeSummary(detail)
+  if (!cleaned) return
+  debugWarn(`[verifier] ${prefix}: ${cleaned}`)
 }
 
 /** Collects raw text, error names, error codes and any validated HTTP status from an error and its cause chain. */
@@ -264,6 +282,7 @@ export function sanitizeSellerRequest<Request extends SignedSellerRequestV1>(
     })
   }
   if (safe !== raw) {
+    logFailure(options, safe)
     if (!(loggedAuthRaw && raw === rawAuthFailure)) logRawFailure(options, raw)
     record.failureReason = safe
   }
@@ -312,34 +331,60 @@ export function sanitizeReferenceFailure(
   } else {
     safe = classifyFailureCategory({ text: trimmed, stopped: options?.stopped, side: 'reference' })
   }
-  if (safe !== trimmed) logRawFailure(options, value)
+  if (safe !== trimmed) {
+    logFailure(options, safe)
+    logRawFailure(options, value)
+  }
   return safe
 }
 
 /**
+ * Normalizes a failed reference record using `sanitizeReferenceFailure`: returns the original reference
+ * untouched when it already has a count or no failure string, otherwise replaces only its `failure`.
+ */
+export function sanitizeFailedReference<
+  T extends { count: number | null; failure: string | null; asks: readonly { provider: string | null }[] },
+>(
+  reference: T,
+  options?: Pick<FailureLogOptions, 'onFailure' | 'onRawFailure' | 'label'>,
+): T {
+  if (reference.count !== null || reference.failure === null) return reference
+  const failure = sanitizeReferenceFailure(reference.failure, {
+    ...options,
+    asks: reference.asks,
+  })
+  return failure === reference.failure ? reference : { ...reference, failure }
+}
+
+/**
  * Sanitizes a thrown reference-ask error into either a validated HTTP status or
- * `the reference could not be asked: <category>`, while sending the raw error text to `options.onRawFailure`.
+ * `the reference could not be asked: <category>`, while sending the category to `options.onFailure`
+ * and the raw error text only to `options.onRawFailure`.
  */
 export function sanitizeReferenceError(error: unknown, options?: SanitizeFailureOptions): string {
   const { text, names, codes, status } = inspectError(error)
   logRawFailure(options, text)
+  let safe: string
   if (/^reference endpoint returned no text content(?::|$)/i.test(text.trim())) {
-    return 'the reference returned no text content'
+    safe = 'the reference returned no text content'
+  } else {
+    const httpStatus = validHttpStatus(status) ?? parseHttpStatusFromText(text)
+    if (httpStatus !== null) {
+      safe = `the reference answered HTTP ${httpStatus}`
+    } else {
+      const category = classifyFailureCategory({ text, names, codes, status: null, stopped: options?.stopped, side: 'reference' })
+      safe = `the reference could not be asked: ${category}`
+    }
   }
-  const httpStatus = validHttpStatus(status) ?? parseHttpStatusFromText(text)
-  if (httpStatus !== null) return `the reference answered HTTP ${httpStatus}`
-  const category = classifyFailureCategory({ text, names, codes, status: null, stopped: options?.stopped, side: 'reference' })
-  return `the reference could not be asked: ${category}`
+  logFailure(options, safe)
+  return safe
 }
 
-/** Sanitizes a thrown error into an allowlisted failure category and logs the raw error locally. */
+/** Sanitizes a thrown error into an allowlisted failure category and logs safe/raw channels separately. */
 export function sanitizeThrownCategory(error: unknown, options?: SanitizeFailureOptions): string {
   const { text, names, codes, status } = inspectError(error)
   logRawFailure(options, text)
-  return classifyFailureCategory({ text, names, codes, status, stopped: options?.stopped, side: 'crowd' })
-}
-
-/** Formats raw error text for local run logging only. */
-export function rawErrorDetail(error: unknown): string {
-  return inspectError(error).text
+  const safe = classifyFailureCategory({ text, names, codes, status, stopped: options?.stopped, side: 'crowd' })
+  logFailure(options, safe)
+  return safe
 }

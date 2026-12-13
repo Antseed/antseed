@@ -73,6 +73,7 @@ import { flipsMasterIn } from '../../../verifier/methods/flips/flips-run.js'
 import { bankRouteOracle } from '../../../verifier/reference-oracle.js'
 import {
   classifyVerificationTargetServices,
+  eligibleExtension,
   loadBuyerProxySnapshot,
   readModelAuditCheckpoints,
   auditableSellers,
@@ -1097,13 +1098,8 @@ export async function runVerifierRound(
               // A close call waiting for its extra questions sends no billing probe: only the offer its own service is
               // asked on is held to the cap; any other service would be planned as a full audit.
               const extensionService = cell.state === 'pending_extension' ? (cell.pending?.service ?? cell.service) : undefined
-              const extensionMatch = extensionService
-                ? classifyVerificationTargetServices(peer, [extensionService], { ...basePolicy, work: 'extension' })
-                : null
-              const eligibility = extensionService && extensionMatch?.eligible
-                && extensionMatch.service.toLowerCase() === extensionService.toLowerCase()
-                ? extensionMatch
-                : classifyVerificationTargetServices(peer, services, { ...basePolicy, work: 'full' })
+              const eligibility = eligibleExtension(peer, extensionService, basePolicy)
+                ?? classifyVerificationTargetServices(peer, services, { ...basePolicy, work: 'full' })
               return eligibility.eligible || eligibility.code === 'model_not_advertised' ? null : eligibility.reason
             },
           })
@@ -1465,15 +1461,8 @@ export async function runVerifierRound(
             // A close call's extra questions send no billing probe, so only the offer they are asked on is held to the
             // cap; when that exact service is no longer eligible (even if another canonical alias is), the seller is
             // planned for a full audit as any other.
-            const extensionEligibility = pendingExtension
-              ? classifyVerificationTargetServices(peer, [pendingExtension.result.service], targetPolicyFor(model, 'extension'))
-              : null
-            const extensionMatches = !!pendingExtension
-              && !!extensionEligibility?.eligible
-              && extensionEligibility.service.toLowerCase() === pendingExtension.result.service.toLowerCase()
-            const eligibility = extensionMatches
-              ? extensionEligibility!
-              : classifyVerificationTargetServices(peer, services, targetPolicyFor(model, 'full'))
+            const eligibility = eligibleExtension(peer, pendingExtension?.result.service, targetPolicyFor(model, 'full'))
+              ?? classifyVerificationTargetServices(peer, services, targetPolicyFor(model, 'full'))
             if (eligibility.eligible) {
               if (confirmationKey) auditedConfirmations.add(confirmationKey)
               const resumable = resumeCandidate
@@ -2246,9 +2235,7 @@ export async function runVerifierRound(
           const log = (message: string) => runProgress!.above(() => console.log(chalk.dim(`[enrollment:${model}] ${message}`)))
           const extensionEligible = (peer: PeerInfo): boolean => {
             const extension = pendingExtensions.get(pendingExtensionKey(model, peer.peerId))
-            if (!extension) return false
-            const match = classifyVerificationTargetServices(peer, [extension.result.service], targetPolicyFor(model, 'extension'))
-            return match.eligible && match.service.toLowerCase() === extension.result.service.toLowerCase()
+            return eligibleExtension(peer, extension?.result.service, targetPolicyFor(model, 'full')) !== null
           }
           const sellersToAudit = selectedPeers.filter((peer) => auditsPeer(model, peer) && !finished(model, peer)
             && (extensionEligible(peer)

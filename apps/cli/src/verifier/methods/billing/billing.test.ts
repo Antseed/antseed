@@ -2069,3 +2069,126 @@ test('billing stores failure categories and validated HTTP statuses without raw 
     validateAudited(stored(stoppedRecord), { auditedPeerId: fixedPeerId })
   })
 })
+
+test('an early unread billing witness reply that could overturn the tally leaves live and replay inconclusive while preserving paid requests', async () => {
+  const dissenter: Seller = { behaviour: { ...CHAT_CLAUDE, inflateInput: 1_500 } }
+  const unread: Seller = { behaviour: { ...CHAT_CLAUDE, unavailable: true } }
+  const { record, peerId } = await audit(
+    { behaviour: { ...MESSAGES, inflateInput: 1_500, inflateFrom: 2 } },
+    { others: [HONEST_BACKER, dissenter, unread] },
+  )
+  assert.equal(record.outcome, 'inconclusive', JSON.stringify(record.crowd))
+  assert.ok(record.crowd, 'crowd must be stored with the unread vote')
+  assert.equal(record.crowd.counts.length, 3)
+  assert.ok(record.crowd.counts.includes(null), JSON.stringify(record.crowd.counts))
+  assert.equal(record.judgement!.referenceBacked, false)
+  // Paid accounting preserves all 23 seller calls + the crowd witnesses asked.
+  assert.ok(billingPaidRequests(record).length >= 25, `paid requests ${billingPaidRequests(record).length}`)
+  validateAudited(stored(record), { auditedPeerId: peerId })
+
+  // Replay rejects a tampered record claiming flag with that same unread witness vote.
+  const tampered = stored(record)
+  tampered.outcome = 'flag'
+  assert.throws(() => validateAudited(tampered, { auditedPeerId: peerId }), /does not follow/)
+})
+
+test('billing default warnings never emit raw upstream error text or custom credentials', async () => {
+  const secret = 'tok_custom_9f8e7d6c5b4a3210_SECRET_VALUE'
+  const privateUrl = 'https://private.internal.example:8443/v1/messages'
+  const warnings: string[] = []
+  const unusedResponseAuth: ResponseAuthReader = {
+    async waitForVerified({ requestId }) {
+      return { requestId, status: 'missing', responseAuth: null, signedPreimages: null, failureReason: 'ResponseAuth is not verified' }
+    },
+    close() {},
+  }
+  const refBank = referenceFixture(SERVICE)
+  const forEnv = BILLING_CHECK.forRun({ runId: 'warn-test' } as MethodRun) as (env: MethodEnv) => ReturnType<typeof createBillingScreen<KbfReferenceV1>>
+  const makeScreen = (refFails: boolean) => forEnv({
+    model: SERVICE,
+    sellers: [{ peerId: '11'.repeat(20), service: SERVICE, protocols: MESSAGES.protocols }],
+    billingSellers: [{ peerId: '11'.repeat(20), service: SERVICE, protocols: MESSAGES.protocols }],
+    seller: {
+      proxyBaseUrl: 'http://127.0.0.1:8390',
+      responseAuthReader: unusedResponseAuth,
+      limiter: new ConcurrencyLimiter(4),
+      spendReader: null,
+      // Non-retryable 400 so the test does not sleep through retry backoffs while still carrying upstream error text.
+      fetchFn: async () => new Response(`upstream rejected key=${secret} at ${privateUrl}`, { status: 400 }),
+    },
+    reference: {
+      replies: async (_bank: unknown, { bodies }: { bodies: readonly Record<string, unknown>[] }) => {
+        if (refFails) {
+          return {
+            upstream: null,
+            oneProvider: true,
+            results: bodies.map(() => ({
+              response: null,
+              provider: null,
+              failure: `reference error 503 key=${secret} at ${privateUrl}`,
+              tries: 1,
+            })),
+          }
+        }
+        const ok = await mockReferenceAsk()(bodies)
+        return {
+          upstream: ok.upstream,
+          oneProvider: ok.oneProvider ?? true,
+          results: ok.results.map((r) => ({
+            response: {
+              statusCode: 200,
+              body: new TextEncoder().encode(JSON.stringify({ usage: { prompt_tokens: r.inputTokens, completion_tokens: 4, prompt_tokens_details: { cached_tokens: r.cachedRead ?? 0 } } })),
+            },
+            provider: r.provider,
+            failure: r.failure,
+            tries: 1,
+          })),
+        }
+      },
+    } as never,
+    limiters: { reference: new ConcurrencyLimiter(4) } as never,
+    report: {
+      warn: (message: string) => warnings.push(message),
+      reference: () => {},
+    } as never,
+  } as never)
+
+  const refScreen = makeScreen(true)
+  await refScreen.ready(refBank)
+  const sellerScreen = makeScreen(false)
+  await sellerScreen.check(
+    { peerId: '11'.repeat(20), service: SERVICE, serviceAliases: [], protocols: MESSAGES.protocols, pricing: MOCK_PRICES },
+    refBank,
+    { suppression: null, unsuppressed: false },
+  )
+
+  assert.ok(warnings.length > 0, 'expected default warnings to be emitted')
+  for (const line of warnings) {
+    assert.ok(!line.includes(secret), `default warning leaked secret token: ${line}`)
+    assert.ok(!line.includes(privateUrl), `default warning leaked upstream URL: ${line}`)
+  }
+})
+
+test('billing retry backoff pauses the parent audit clock so a retryable 503 does not expire during backoff', async () => {
+  const clock = totalClock()
+  let firstCallAttempts = 0
+  try {
+    const { record, peerId } = await audit({ behaviour: MESSAGES }, {
+      clock,
+      fetch: (proxy) => (async (url: string | URL | Request, init?: RequestInit) => {
+        if (firstCallAttempts++ === 0) {
+          // Only 150ms left on the parent audit clock, while Retry-After asks for 1,000ms of backoff.
+          clock.leave(150)
+          return new Response('overloaded', { status: 503, headers: { 'retry-after': '1' } })
+        }
+        return proxy.fetchFn(url, init)
+      }) as typeof fetch,
+    })
+    assert.equal(firstCallAttempts, 24, 'call 1 retried once after 503 and all 23 calls finished')
+    assert.equal(clock.signal.aborted, false, 'retry backoff ran on the parent audit clock and expired it')
+    assert.equal(record.outcome, 'clean', record.reason ?? '')
+    validateAudited(stored(record), { auditedPeerId: peerId })
+  } finally {
+    clock.dispose()
+  }
+})

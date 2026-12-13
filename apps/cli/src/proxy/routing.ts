@@ -440,17 +440,22 @@ type CompatiblePlan = PeerProtocolRoutePlan & {
   selection: NonNullable<PeerProtocolRoutePlan['selection']>
 }
 
+interface AdvertisedProtocolSelectionOptions {
+  includeFailing: boolean
+  voice: unknown
+  preferFreeRoutes: boolean
+  requiredParameters: readonly string[]
+  nativeProtocolOnly?: boolean
+}
+
 function selectAdvertisedServiceByProtocol(
   peer: PeerInfo,
   candidates: string[],
   requestProtocol: ServiceApiProtocol,
   requestedService: string,
-  includeFailing: boolean,
-  voice: unknown,
-  preferFreeRoutes: boolean,
-  requiredParameters: readonly string[],
-  nativeProtocolOnly = false,
+  options: AdvertisedProtocolSelectionOptions,
 ): PeerProtocolRoutePlan | null {
+  const { includeFailing, voice, preferFreeRoutes, requiredParameters, nativeProtocolOnly = false } = options
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
     const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
@@ -577,11 +582,13 @@ export function resolvePeerRoutePlan(
         candidates,
         requestProtocol,
         requestedService,
-        includeFailing,
-        voice,
-        preferFreeRoutes,
-        requiredParameters,
-        nativeProtocolOnly,
+        {
+          includeFailing,
+          voice,
+          preferFreeRoutes,
+          requiredParameters,
+          nativeProtocolOnly,
+        },
       )
       if (exactPlan) return exactPlan
     }

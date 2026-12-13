@@ -140,3 +140,156 @@ test('only the buyer sets the pricing headers: a seller\'s copies are dropped in
   assert.deepEqual(pricing(attachAntseedTelemetryHeaders(fromSeller, peer, telemetry, 'r1', 10)), buyerRates)
   assert.deepEqual(pricing(attachStreamingAntseedHeaders(fromSeller, peer, request)), buyerRates)
 })
+
+test('mixed-case advertised provider pricing matches buyer-core billing even when the routed header is lowercased and peer defaults are zero', () => {
+  const mixedCasePeer = {
+    ...peer,
+    providers: ['Anthropic'],
+    defaultInputUsdPerMillion: 0,
+    defaultOutputUsdPerMillion: 0,
+    defaultCachedInputUsdPerMillion: 0,
+    providerPricing: {
+      Anthropic: {
+        defaults: { inputUsdPerMillion: 2, outputUsdPerMillion: 10, cachedInputUsdPerMillion: 0.2 },
+        services: { 'claude-sonnet-5': { inputUsdPerMillion: 3, outputUsdPerMillion: 15, cachedInputUsdPerMillion: 0.3 } },
+      },
+    },
+    providerServiceApiProtocols: {
+      Anthropic: { services: { 'claude-sonnet-5': ['anthropic-messages'] } },
+    },
+  } as unknown as PeerInfo
+  const routedRequest: SerializedHttpRequest = {
+    requestId: 'r-mixed',
+    method: 'POST',
+    path: '/v1/messages',
+    headers: { 'content-type': 'application/json', 'x-antseed-provider': 'anthropic' },
+    body: Buffer.from(JSON.stringify({ model: 'claude-sonnet-5', messages: [] })),
+  }
+  const telemetry = computeResponseTelemetry(routedRequest, { statusCode: 200, headers: { 'content-type': 'application/json' }, body }, mixedCasePeer)
+  assert.equal(telemetry.pricing.provider, 'Anthropic')
+  assert.equal(telemetry.pricing.inputUsdPerMillion, 3)
+  assert.equal(telemetry.pricing.outputUsdPerMillion, 15)
+  assert.equal(telemetry.pricing.cachedInputUsdPerMillion, 0.3)
+  assert.equal(telemetry.estimatedCostUsd, 18)
+
+  const buffered = attachAntseedTelemetryHeaders({}, mixedCasePeer, telemetry, 'r-mixed', 10)
+  assert.equal(buffered['x-antseed-provider'], 'Anthropic')
+  assert.equal(buffered['x-antseed-input-usd-per-million'], '3')
+  assert.equal(buffered['x-antseed-output-usd-per-million'], '15')
+  assert.equal(buffered['x-antseed-cached-input-usd-per-million'], '0.3')
+
+  const streamed = attachStreamingAntseedHeaders({}, mixedCasePeer, routedRequest)
+  assert.equal(streamed['x-antseed-input-usd-per-million'], '3')
+  assert.equal(streamed['x-antseed-output-usd-per-million'], '15')
+  assert.equal(streamed['x-antseed-cached-input-usd-per-million'], '0.3')
+})
+
+test('case-twin providers whose first match omits the service fall back to the session pricing map rather than the unmatched provider defaults', () => {
+  const twinPeer = {
+    ...peer,
+    providers: ['Mock', 'mock'],
+    providerPricing: {
+      Mock: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+      mock: { services: { 'claude-sonnet-5': { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0.1 } } },
+    },
+  } as unknown as PeerInfo
+  const twinReq: SerializedHttpRequest = {
+    requestId: 'r-twin',
+    method: 'POST',
+    path: '/v1/messages',
+    headers: { 'content-type': 'application/json', 'x-antseed-provider': 'mock' },
+    body: Buffer.from(JSON.stringify({ model: 'claude-sonnet-5', messages: [] })),
+  }
+  const telemetry = computeResponseTelemetry(twinReq, { statusCode: 200, headers: { 'content-type': 'application/json' }, body }, twinPeer)
+  assert.equal(telemetry.pricing.inputUsdPerMillion, 1)
+  assert.equal(telemetry.pricing.outputUsdPerMillion, 2)
+  assert.equal(telemetry.pricing.cachedInputUsdPerMillion, 0.1)
+  assert.equal(telemetry.estimatedCostUsd, 3)
+
+  const buffered = attachAntseedTelemetryHeaders({}, twinPeer, telemetry, 'r-twin', 10)
+  assert.equal(buffered['x-antseed-input-usd-per-million'], '1')
+  assert.equal(buffered['x-antseed-output-usd-per-million'], '2')
+  assert.equal(buffered['x-antseed-cached-input-usd-per-million'], '0.1')
+
+  const streamed = attachStreamingAntseedHeaders({}, twinPeer, twinReq)
+  assert.equal(streamed['x-antseed-input-usd-per-million'], '1')
+  assert.equal(streamed['x-antseed-output-usd-per-million'], '2')
+  assert.equal(streamed['x-antseed-cached-input-usd-per-million'], '0.1')
+})
+
+test('a billing route whose provider has no pricing entry falls back to the session pricing map for both buffered and streamed telemetry', () => {
+  const sessionFallbackPeer = {
+    ...peer,
+    providers: ['openai', 'other'],
+    providerServiceApiProtocols: {
+      openai: { services: { 'claude-sonnet-5': ['openai-chat-completions'] } },
+    },
+    providerPricing: {
+      other: { services: { 'claude-sonnet-5': { inputUsdPerMillion: 3, outputUsdPerMillion: 12 } } },
+    },
+  } as unknown as PeerInfo
+  const req: SerializedHttpRequest = {
+    requestId: 'r-session-fallback',
+    method: 'POST',
+    path: '/v1/chat/completions',
+    headers: { 'content-type': 'application/json', 'x-antseed-provider': 'openai' },
+    body: Buffer.from(JSON.stringify({ model: 'claude-sonnet-5', messages: [] })),
+  }
+  const telemetry = computeResponseTelemetry(req, { statusCode: 200, headers: { 'content-type': 'application/json' }, body }, sessionFallbackPeer)
+  assert.equal(telemetry.pricing.inputUsdPerMillion, 3)
+  assert.equal(telemetry.pricing.outputUsdPerMillion, 12)
+  assert.equal(telemetry.estimatedCostUsd, 15)
+
+  const buffered = attachAntseedTelemetryHeaders({}, sessionFallbackPeer, telemetry, 'r-session-fallback', 10)
+  assert.equal(buffered['x-antseed-input-usd-per-million'], '3')
+  assert.equal(buffered['x-antseed-output-usd-per-million'], '12')
+
+  const streamed = attachStreamingAntseedHeaders({}, sessionFallbackPeer, req)
+  assert.equal(streamed['x-antseed-input-usd-per-million'], '3')
+  assert.equal(streamed['x-antseed-output-usd-per-million'], '12')
+})
+
+test('buffered and streamed telemetry agree on x-antseed-unit-priced per route protocol when a service has a unit-priced sibling protocol', () => {
+  const dualProtocolPeer = {
+    ...peer,
+    providers: ['openai'],
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
+    providerServiceApiProtocols: {
+      openai: { services: { 'dual-model': ['openai-chat-completions', 'openai-audio-speech'] } },
+    },
+    providerServiceUnitBillingModels: {
+      openai: {
+        services: {
+          'dual-model': {
+            'openai-audio-speech': { version: 1, components: [{ unit: 'input_characters', priceUsd: 0.000015 }] },
+          },
+        },
+      },
+    },
+  } as unknown as PeerInfo
+  const chatReq: SerializedHttpRequest = {
+    requestId: 'r-dual-chat',
+    method: 'POST',
+    path: '/v1/chat/completions',
+    headers: { 'content-type': 'application/json' },
+    body: Buffer.from(JSON.stringify({ model: 'dual-model', messages: [] })),
+  }
+  const speechReq: SerializedHttpRequest = {
+    requestId: 'r-dual-speech',
+    method: 'POST',
+    path: '/v1/audio/speech',
+    headers: { 'content-type': 'application/json' },
+    body: Buffer.from(JSON.stringify({ model: 'dual-model', input: 'Hi' })),
+  }
+  const chatTelemetry = computeResponseTelemetry(chatReq, { statusCode: 200, headers: {}, body }, dualProtocolPeer)
+  const chatBuffered = attachAntseedTelemetryHeaders({}, dualProtocolPeer, chatTelemetry, 'r-dual-chat', 10)
+  const chatStreamed = attachStreamingAntseedHeaders({}, dualProtocolPeer, chatReq)
+  assert.equal(chatBuffered['x-antseed-unit-priced'], '0')
+  assert.equal(chatStreamed['x-antseed-unit-priced'], '0')
+
+  const speechTelemetry = computeResponseTelemetry(speechReq, { statusCode: 200, headers: {}, body: Buffer.from('audio') }, dualProtocolPeer)
+  const speechBuffered = attachAntseedTelemetryHeaders({}, dualProtocolPeer, speechTelemetry, 'r-dual-speech', 10)
+  const speechStreamed = attachStreamingAntseedHeaders({}, dualProtocolPeer, speechReq)
+  assert.equal(speechBuffered['x-antseed-unit-priced'], '1')
+  assert.equal(speechStreamed['x-antseed-unit-priced'], '1')
+})

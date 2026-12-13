@@ -963,8 +963,11 @@ test('the three conditions of the fixed-prefix rule, one at a time', () => {
   assert.equal(run([3_000, 3_000, 3_000], 1_500, 3_000).status, 'failed')
   // A full-edit miss proves nothing either way.
   assert.equal(run([3_000, 3_000, 3_000], 0, 3_000).status, 'exonerated')
-  // (ii) first-call reads that jump between sessions.
-  assert.equal(run([3_000, 5_200, 3_000], 6_000, 6_000).status, 'failed')
+  // (ii) first-call reads that jump between sessions: fail without a bounding fresh full-edit read;
+  // when bounded by a fresh full-edit read covered by extra input, partial hits on a seller-only preamble are exonerated.
+  assert.equal(run([3_000, 5_200, 3_000], null, 6_000).status, 'failed')
+  assert.equal(run([3_000, 5_200, 3_000], 4_500, 6_000).status, 'failed')
+  assert.equal(run([3_000, 5_200, 3_000], 6_000, 6_000).status, 'exonerated')
   // (iii) alone, with (i) and (ii) holding: reads the same in every session and within the full-edit read are the shape of
   // a prompt of the seller's host, which the reference may have read cold. Nothing is decided and the prefix is allowed,
   // backed or not; reads past the edits after it are still judged against that prefix.
@@ -982,6 +985,82 @@ test('the three conditions of the fixed-prefix rule, one at a time', () => {
   assert.equal(run([3_000, 0, 3_000], 3_000, 3_000).status, 'exonerated')
   // The reference's own first-call cache raises the allowance.
   assert.equal(evaluateFixedPrefixExoneration({ firstCalls: firstCalls([1_624, 1_624], 0), fullEdit: fullEdit(1_624, 0), refFirstCallCached: 1_624, backed: true }).status, 'none')
+})
+
+test('partial cache hits on a seller-only preamble bounded by fresh full-edit read raise no FIRST_CALL_READ while an opener above F still flags', () => {
+  const firstCalls = (reads: number[], extra: number) => reads.map((read, index) => ({ id: `g${index}#1`, read, total: 6_000 + extra, refPrompt: 6_000 }))
+  const fullEdit = (read: number, extra: number) => ({ id: 'x0#6', read, total: 7_000 + extra, refPrompt: 7_000 })
+  // 3,072-token seller-only preamble, openers 1,536 / 3,072 / 3,072, fresh full-edit F = 3,072 -> exonerated (no FIRST_CALL_READ).
+  const bounded = evaluateFixedPrefixExoneration({
+    firstCalls: firstCalls([1_536, 3_072, 3_072], 3_072),
+    fullEdit: fullEdit(3_072, 3_072),
+    refFirstCallCached: 0,
+    backed: true,
+  })
+  assert.equal(bounded.coveredByExtraInput, true)
+  assert.equal(bounded.status, 'exonerated')
+  assert.equal(bounded.honestFixedPrefix, 3_072)
+  assert.equal(bounded.boundedByFullEdit, true)
+
+  // End-to-end through judgeBillingCanary: partial hits on seller-only preamble raise SELLER_PREAMBLE and INFLATED_INPUT, never FIRST_CALL_READ.
+  const base = runCanary(seller('C1'), { seed: 7 })
+  const preamble = 3_072
+  const openers = [1_536, 3_072, 3_072]
+  const withSellerPreamble = {
+    ...base,
+    sessions: base.sessions.map((session, sIdx) => ({
+      ...session,
+      calls: session.calls.map((call) => {
+        if (!call.usage) return call
+        const addedRead = call.call === 1 ? openers[sIdx]! : preamble
+        const cachedRead = call.call === 1 ? addedRead : Math.min(call.usage.totalInput + preamble, call.usage.cachedRead + preamble)
+        return {
+          ...call,
+          usage: {
+            ...call.usage,
+            totalInput: call.usage.totalInput + preamble,
+            cachedRead,
+            freshInput: Math.max(0, call.usage.totalInput + preamble - cachedRead),
+          },
+        }
+      }),
+    })),
+  }
+  const judgedBounded = judgeBillingCanary(withSellerPreamble)
+  assert.equal(judgedBounded.fixedPrefix.status, 'exonerated')
+  assert.equal(judgedBounded.fixedPrefix.honestFixedPrefix, preamble)
+  assert.ok(!codes(judgedBounded).has('FIRST_CALL_READ'), JSON.stringify(judgedBounded.findings))
+  assert.ok(codes(judgedBounded).has('SELLER_PREAMBLE'), JSON.stringify(judgedBounded.findings))
+  assert.ok(judgedBounded.diffFindings.includes('INFLATED_INPUT'), 'input-overbilling finding stays independent')
+
+  // An opener above F (3,600 > 3,072 + slack) still fails and flags FIRST_CALL_READ.
+  const overF = evaluateFixedPrefixExoneration({
+    firstCalls: firstCalls([1_536, 3_600, 3_072], 3_072),
+    fullEdit: fullEdit(3_072, 3_072),
+    refFirstCallCached: 0,
+    backed: true,
+  })
+  assert.equal(overF.status, 'failed')
+  assert.equal(overF.boundedByFullEdit, false)
+})
+
+test('unread billing crowd replies count as missing votes that could overturn the tally', () => {
+  const inflated = runCanary(seller('S1'), { seed: 7 })
+  const ref = inflated.sessions[0]!.calls[0]!.refPrompt!
+  // 1 backer + 1 dissenter + 1 unread reply: the unread witness could agree with the dissenter (2 > 1).
+  const oneDissenterOneUnread = judgeBillingCanary({ ...inflated, crowd: { reference: ref, counts: [ref, ref + 1_500, null] } })
+  assert.equal(oneDissenterOneUnread.referenceBacked, false)
+  assert.equal(oneDissenterOneUnread.outcome, 'inconclusive')
+  assert.deepEqual(oneDissenterOneUnread.diffFindings, [])
+  // 1 backer + 2 unread replies: both unread witnesses could agree off-reference (2 > 1).
+  const twoUnread = judgeBillingCanary({ ...inflated, crowd: { reference: ref, counts: [ref, null, null] } })
+  assert.equal(twoUnread.referenceBacked, false)
+  assert.equal(twoUnread.outcome, 'inconclusive')
+  assert.deepEqual(twoUnread.diffFindings, [])
+  // 1 backer + 1 unread reply alone (0 dissenters): even off-reference, 1 < outvoteSellers (2), so still backed.
+  const oneUnreadOnly = judgeBillingCanary({ ...inflated, crowd: { reference: ref, counts: [ref, null] } })
+  assert.equal(oneUnreadOnly.referenceBacked, true)
+  assert.equal(oneUnreadOnly.outcome, 'flag')
 })
 
 // ── fake cache reads ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -1180,12 +1259,14 @@ test('cheats are caught in every audit of one epoch', () => {
 test('the judge module is pure and deterministic: only its pure static imports, no Node modules, clock or randomness', () => {
   const compiled = readFileSync(new URL('./billing-judge.js', import.meta.url), 'utf8')
   const imports = [...compiled.matchAll(/^\s*import\s[^;]*?from\s+['"]([^'"]+)['"]/gm)].map((match) => match[1])
-  assert.deepEqual(imports.sort(), ['../shared/token-tolerance.js', '@antseed/node'])
+  assert.deepEqual(imports.sort(), ['../../../statistics.js', '../shared/token-tolerance.js', '@antseed/node'])
   assert.equal([...compiled.matchAll(/^\s*import\s/gm)].length, imports.length, 'an import without a source the test can read')
   assert.doesNotMatch(compiled, /['"]node:/)
   assert.doesNotMatch(compiled, /\bimport\s*\(/)
   const tolerance = readFileSync(new URL('../shared/token-tolerance.js', import.meta.url), 'utf8')
   assert.doesNotMatch(tolerance, /^\s*import\s|\bimport\s*\(|\brequire\s*\(|\b(Date\.now|Math\.random|process\.)/m)
+  const stats = readFileSync(new URL('../../../statistics.js', import.meta.url), 'utf8')
+  assert.doesNotMatch(stats, /^\s*import\s|\bimport\s*\(|\brequire\s*\(|\b(Date\.now|Math\.random|process\.)/m)
   assert.doesNotMatch(compiled, /\brequire\s*\(/)
   assert.doesNotMatch(compiled, /\b(Date\.now|Math\.random|process\.)/)
 })
@@ -1233,12 +1314,14 @@ test('the fingerprint is JSON, deterministic, and pins what the judge decides on
   assert.deepEqual(prefixes.slice(-4, -2), [['none', 1_024], ['none', 0]])
   // Partial hits on a shared host prefix within the fresh full-edit read are allowed; an opener above it still fails.
   assert.deepEqual(prefixes.slice(-2), [['unverified', 3_072], ['failed', 0]])
-  // Each partial-hit guard on its own: accepted, equal reads on their own prefix, then every guard that refuses.
+  // Each partial-hit guard on its own: accepted, equal reads on their own prefix, every guard that refuses, then seller-only preamble partial hits.
   assert.deepEqual(fingerprint['partialPrefix'], [
     ['unverified', 3_072], ['unverified', 3_072], ['failed', 0], ['failed', 0], ['failed', 0], ['failed', 0], ['failed', 0], ['failed', 0], ['failed', 0],
+    ['exonerated', 3_072], ['failed', 0],
   ])
-  // Three votes off the reference that no group of two within the line of each other outnumbers: still backed.
-  assert.equal((fingerprint['referenceBacked'] as boolean[]).at(-1), true)
+  // Three votes off the reference that no group of two within the line of each other outnumbers: still backed;
+  // unread votes that could overturn the tally leave it unbacked, while a single unread with no dissenters stays backed.
+  assert.deepEqual((fingerprint['referenceBacked'] as boolean[]).slice(-4), [true, false, false, true])
 })
 
 // ── honest sellers the judge must not accuse ─────────────────────────────────────────────────────────────────────

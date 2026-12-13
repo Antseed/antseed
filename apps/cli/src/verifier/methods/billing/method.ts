@@ -2,6 +2,7 @@ import type { KbfReferenceV1 } from '@antseed/fingerprints'
 import { outcome, stored, type RecordCheck } from '../../audit-method.js'
 import { asSuppression, bankSetting, settingLevel, type ThinkingSetting } from '../../audit-thinking.js'
 import { verifierSpendTag } from '../../spend-reader.js'
+import { debugFailureDetail } from '../shared/stored-failure.js'
 import { readSignedUsageCounts } from './billing-usage.js'
 import {
   STOPPED_BEFORE_BILLING,
@@ -123,18 +124,18 @@ export const BILLING_CHECK: RecordCheck<'billing'> = {
       spendReader: spendReader ?? null,
       spendTag: verifierSpendTag(run.runId),
       askAnswers: ask,
-      onRawFailure: (detail) => report.warn(`${model}: billing request detail: ${detail}`),
+      onFailure: (summary) => report.warn(`${model}: billing: ${summary}`),
+      onRawFailure: (detail) => debugFailureDetail(`${model}: billing`, detail),
       onUnbacked: (_crowd, count) => report.warn(`${model}: a seller's billing accusation rests on the reference's count of ${count} input tokens for the `
-        + 'billing canary\'s first call, which no other seller of the model backs; such a seller is judged on the other tests.'),
+        + 'billing canary\'s first call, which the model\'s other sellers do not decisively back; such a seller is judged on the other tests.'),
       reference: async (bank) => {
-        let rawFailure: string | null = null
         const measured = await measureBillingReference({
           ask: ask(bank),
-          onRawFailure: (detail) => { rawFailure ??= detail },
+          onRawFailure: (detail) => debugFailureDetail(`${model}: billing`, detail),
         })
         report.reference('billing', measured)
         if (measured.count === null) {
-          report.warn(`${model}: the billing check has no reference this run (${rawFailure ?? measured.failure}); its sellers are judged on the other tests`)
+          report.warn(`${model}: the billing check has no reference this run (${measured.failure}); its sellers are judged on the other tests`)
         }
         return measured
       },

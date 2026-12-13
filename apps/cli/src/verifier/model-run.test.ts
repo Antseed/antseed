@@ -2008,9 +2008,9 @@ test('classifyVerificationTarget, auditableSellers, and sellerOfferTerms enforce
 test('the native billing offer gates a seller only when the billing check is on', () => {
   const id = (byte: string) => byte.repeat(20) as PeerId
   const model = 'claude-sonnet-5'
-  const offer = (input: number, output: number) => ({
-    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
-    services: { [model]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+  const offer = (input: number, output: number, cachedInput?: number) => ({
+    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output, ...(cachedInput !== undefined ? { cachedInputUsdPerMillion: cachedInput } : {}) },
+    services: { [model]: { inputUsdPerMillion: input, outputUsdPerMillion: output, ...(cachedInput !== undefined ? { cachedInputUsdPerMillion: cachedInput } : {}) } },
   })
   const capped = { ...targetPolicy.priceCap, model, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } }
   const twoOffers = (peerId: PeerId, messages: ReturnType<typeof offer>) => peer({
@@ -2023,11 +2023,15 @@ test('the native billing offer gates a seller only when the billing check is on'
     },
     reputationScore: 90,
   } as Partial<PeerInfo>)
-  // Both sellers' Chat offers are within the cap; one's native Messages offer is dearer, the other's is invalid.
+  // Both sellers' Chat offers ($1/$2, combined $3) win Chat dispatch and are within the cap;
+  // one's native Messages offer is dearer ($5/$20), the other's is invalid ($5/$20 with cached $10 > input $5).
   const sellers = [
     { seller: twoOffers(id('f3'), offer(5, 20)), code: 'price_above_reference' },
-    { seller: twoOffers(id('f4'), offer(-1, 2)), code: 'policy_rejected' },
+    { seller: twoOffers(id('f4'), offer(5, 20, 10)), code: 'policy_rejected' },
   ]
+  // By contrast, a negative-priced Messages offer (-$1/$2, combined $1 < $3) wins Chat dispatch via route planning,
+  // so it is refused even when billing is off.
+  assert.equal(classifyVerificationTarget(twoOffers(id('f7'), offer(-1, 2)), model, { minReputation: 50, priceCap: capped, billingEnabled: false }).eligible, false)
 
   // With the billing check off no native probe is sent, so the native offer blocks none of the other checks.
   const off = { minReputation: 50, priceCap: capped, billingEnabled: false }
@@ -2058,9 +2062,9 @@ test('the native billing offer gates a seller only when the billing check is on'
 test('a question-only extension is not held to the native billing cap, while the offer its questions are asked on still is', () => {
   const id = (byte: string) => byte.repeat(20) as PeerId
   const model = 'claude-sonnet-5'
-  const offer = (input: number, output: number) => ({
-    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
-    services: { [model]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+  const offer = (input: number, output: number, cachedInput?: number) => ({
+    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output, ...(cachedInput !== undefined ? { cachedInputUsdPerMillion: cachedInput } : {}) },
+    services: { [model]: { inputUsdPerMillion: input, outputUsdPerMillion: output, ...(cachedInput !== undefined ? { cachedInputUsdPerMillion: cachedInput } : {}) } },
   })
   const priceCap = { ...targetPolicy.priceCap, model, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } }
   const twoOffers = (peerId: PeerId, chat: ReturnType<typeof offer>, messages: ReturnType<typeof offer>) => peer({
@@ -2074,15 +2078,16 @@ test('a question-only extension is not held to the native billing cap, while the
     reputationScore: 90,
   } as Partial<PeerInfo>)
   const policy = { minReputation: 50, priceCap }
-  // Only the native Messages offer is above the cap, or invalid.
-  for (const messages of [offer(5, 20), offer(-1, 2)]) {
+  // Only the native Messages offer is above the cap ($5/$20), or invalid ($5/$20 with cached $10 > input $5);
+  // Chat ($1/$2, combined $3) wins Chat dispatch.
+  for (const messages of [offer(5, 20), offer(5, 20, 10)]) {
     const seller = twoOffers(id('f5'), offer(1, 2), messages)
     assert.deepEqual(classifyVerificationTarget(seller, model, { ...policy, work: 'extension' }), { eligible: true, service: model })
     assert.deepEqual(classifyVerificationTargetServices(seller, [model], { ...policy, work: 'extension' }), { eligible: true, service: model })
     for (const full of [{ ...policy, work: 'full' as const }, policy]) assert.equal(classifyVerificationTarget(seller, model, full).eligible, false)
   }
-  // The offer the questions are asked on above the cap: refused for an extension too.
-  const dear = twoOffers(id('f6'), offer(5, 20), offer(1, 2))
+  // The offer the questions are dispatched to ($3/$1, combined $4 < $5) exceeds the $2 input cap: refused for an extension too.
+  const dear = twoOffers(id('f6'), offer(3, 1), offer(2, 3))
   const extension = classifyVerificationTarget(dear, model, { ...policy, work: 'extension' })
   assert.equal(extension.eligible, false, JSON.stringify(extension))
   assert.equal((extension as { code?: string }).code, 'price_above_reference')
@@ -2287,11 +2292,11 @@ test('native billing preflight prices the provider the buyer dispatches to when 
     services: { [model]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
   })
   // The buyer dispatches a Messages request to the first provider whose name matches in any case: the dearer one,
-  // listed before its lowercase twin within the cap.
+  // listed before its lowercase twin within the cap. Chat ($0.5/$1) beats both on combined price so Chat stays in cap.
   const twins = peer({
     peerId: id('d3'),
     providers: ['openai-compat', 'Anthropic', 'anthropic'],
-    providerPricing: { 'openai-compat': offer(1, 2), Anthropic: offer(5, 20), anthropic: offer(1, 2) },
+    providerPricing: { 'openai-compat': offer(0.5, 1), Anthropic: offer(5, 20), anthropic: offer(1, 2) },
     providerServiceApiProtocols: {
       'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
       Anthropic: { services: { [model]: ['anthropic-messages'] } },
@@ -2305,6 +2310,10 @@ test('native billing preflight prices the provider the buyer dispatches to when 
   assert.deepEqual(auditableSellers([twins], [model], policy, 'billing'), [])
   assert.deepEqual(auditableSellers([twins], [model], policy).map((entry) => entry.peerId), [id('d3')])
   assert.deepEqual(sellerOfferTerms(twins, model).pricing, { inputUsdPerMillion: 5, outputUsdPerMillion: 20 })
+  // When Chat ties with the lowercase twin ($1/$2), route planning breaks the tie alphabetically to `anthropic`,
+  // which buyer-core prices at `Anthropic` ($5/$20, above cap), so the Chat crowd excludes it too.
+  const tiedTwins = { ...twins, providerPricing: { ...twins.providerPricing, 'openai-compat': offer(1, 2) } } as PeerInfo
+  assert.deepEqual(auditableSellers([tiedTwins], [model], policy), [])
 
   // A single provider listed in mixed case is still priced at its own offer.
   const single = peer({
@@ -2575,4 +2584,100 @@ test('tokenizer crowd keeps a peer with an in-cap Chat offer and an above-cap na
   assert.equal(record.outcome, 'mismatch', record.reason ?? '')
   assert.equal(record.crowd?.corroborated, true)
   assert.equal(record.crowd?.backers.some((entry) => entry.peerId === backer.peerId), true)
+})
+
+test('audit preflight applies the price cap to the Chat offer the proxy actually dispatches', () => {
+  const id = (byte: string) => byte.repeat(20) as PeerId
+  const model = 'claude-sonnet-5'
+  const policy = {
+    minReputation: 50,
+    priceCap: { ...targetPolicy.priceCap, model, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } },
+  }
+  // Offer 1 ($1/$4, combined $5) is within the $2/$4 cap; Offer 2 ($3/$1, combined $4) has the lower combined price
+  // so the buyer proxy dispatches Offer 2 for Chat, which exceeds the $2 input cap.
+  const cheaperCombinedOverInputCap = peer({
+    peerId: id('f1'),
+    providers: ['chat-first', 'chat-dispatched', 'messages-in-cap'],
+    providerPricing: {
+      'chat-first': { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 4 }, services: { [model]: { inputUsdPerMillion: 1, outputUsdPerMillion: 4 } } },
+      'chat-dispatched': { defaults: { inputUsdPerMillion: 3, outputUsdPerMillion: 1 }, services: { [model]: { inputUsdPerMillion: 3, outputUsdPerMillion: 1 } } },
+      'messages-in-cap': { defaults: { inputUsdPerMillion: 2, outputUsdPerMillion: 3 }, services: { [model]: { inputUsdPerMillion: 2, outputUsdPerMillion: 3 } } },
+    },
+    providerServiceApiProtocols: {
+      'chat-first': { services: { [model]: ['openai-chat-completions'] } },
+      'chat-dispatched': { services: { [model]: ['openai-chat-completions'] } },
+      'messages-in-cap': { services: { [model]: ['anthropic-messages'] } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+
+  // Rejected by full target audit (even though native Messages is in cap and the first Chat offer is in cap),
+  // rejected when billing is disabled, and excluded from the Chat crowd.
+  const verdict = classifyVerificationTarget(cheaperCombinedOverInputCap, model, policy)
+  assert.equal(verdict.eligible, false, JSON.stringify(verdict))
+  assert.equal(verdict.code, 'price_above_reference')
+  const chatOnlyVerdict = classifyVerificationTarget(cheaperCombinedOverInputCap, model, { ...policy, billingEnabled: false })
+  assert.equal(chatOnlyVerdict.eligible, false, JSON.stringify(chatOnlyVerdict))
+  assert.equal(chatOnlyVerdict.code, 'price_above_reference')
+  assert.deepEqual(auditableSellers([cheaperCombinedOverInputCap], [model], policy), [])
+})
+
+test('billing witness selection gates only on the planned native route price, ignoring an unrelated above-cap Chat offer', () => {
+  const id = (byte: string) => byte.repeat(20) as PeerId
+  const model = 'claude-sonnet-5'
+  const policy = {
+    minReputation: 50,
+    priceCap: { ...targetPolicy.priceCap, model, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } },
+  }
+  // Chat offer ($3/$1, combined $4) wins Chat dispatch and exceeds the $2 input cap;
+  // native Messages offer ($2/$3, combined $5) is within the $2/$4 cap.
+  const aboveCapChatInCapMessages = peer({
+    peerId: id('f2'),
+    providers: ['openai-compat', 'anthropic'],
+    providerPricing: {
+      'openai-compat': { defaults: { inputUsdPerMillion: 3, outputUsdPerMillion: 1 }, services: { [model]: { inputUsdPerMillion: 3, outputUsdPerMillion: 1 } } },
+      anthropic: { defaults: { inputUsdPerMillion: 2, outputUsdPerMillion: 3 }, services: { [model]: { inputUsdPerMillion: 2, outputUsdPerMillion: 3 } } },
+    },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+  // Converse: in-cap Chat + above-cap native Messages is NOT a billing witness.
+  const inCapChatAboveCapMessages = peer({
+    peerId: id('f3'),
+    providers: ['openai-compat', 'anthropic'],
+    providerPricing: {
+      'openai-compat': { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { [model]: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
+      anthropic: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 }, services: { [model]: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 } } },
+    },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+
+  // A peer announcing a native protocol whose native offer price cannot be read is excluded as a billing witness.
+  const unpricedNativePeer = peer({
+    peerId: id('f4'),
+    providers: ['anthropic'],
+    providerPricing: {},
+    providerServiceApiProtocols: {
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+    defaultInputUsdPerMillion: undefined,
+    defaultOutputUsdPerMillion: undefined,
+    reputationScore: 90,
+  } as Partial<PeerInfo>)
+
+  // Full target audit and Chat crowd reject the above-cap-Chat peer.
+  assert.equal(classifyVerificationTarget(aboveCapChatInCapMessages, model, policy).eligible, false)
+  assert.deepEqual(auditableSellers([aboveCapChatInCapMessages], [model], policy), [])
+  // Billing witness selection includes the peer whose native Messages route is in cap, and excludes the converse and unpriced native peer.
+  assert.deepEqual(
+    auditableSellers([aboveCapChatInCapMessages, inCapChatAboveCapMessages, unpricedNativePeer], [model], policy, 'billing').map((entry) => entry.peerId),
+    [aboveCapChatInCapMessages.peerId],
+  )
 })

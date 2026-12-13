@@ -25,7 +25,7 @@ const RULES_BY_COMPAT: Readonly<Record<number, string>> = {
   3: '0x25344c731acc4781b8f3d207794922f1596a7bf842958ea91111fd575aa7a1e5',
   4: '0xc0ebca1ce20148076c6ed5db82d89e1b28c2fc87aa3fd02ba20899150e1b8a0b',
   5: '0x7d398e37a7f41c62efcd5ecb26b9269028d4ff6e4a6d87d39d4317d894a6af8e',
-  6: '0x5198b4037d032433d4627030561306fa4a8092a3f5b61da1a8414b2f0e825d37',
+  6: '0xe2d098978a16f52ab86b0e5d1be78ebf30df672d9811d9b96c16bb6cabf1f894',
 }
 
 test('the audit rules match the hash pinned for this verifier compat', () => {
@@ -48,15 +48,16 @@ test('the fingerprint holds the input overhead check: its rule, its line on both
   assert.deepEqual(block['referenceCounts'], [5_000, 5_040, null, null, null, null])
   assert.deepEqual(block['crowds'], [
     [true, false, true], [false, false, false], [false, false, false], [true, true, false], [true, true, false], [true, false, true],
+    [true, false, false], [true, false, true], [true, false, false],
   ])
   assert.equal(typeof block['text'], 'string')
 })
 
 test('the fingerprint samples the input overhead check\'s retry carry and what fixed sequences of asks decide', () => {
   const fingerprint = verifierRulesFingerprint() as Record<string, unknown>
-  // A retry carries a clean or inflated record, and asks an inconclusive one again.
-  assert.deepEqual((fingerprint['carry'] as string[][]).slice(-6, -3), [
-    ['inputOverhead', 'tokenizerPrecheck'], ['inputOverhead', 'tokenizerPrecheck'], ['tokenizerPrecheck'],
+  // A retry carries a corroborated clean or inflated record, and asks a crowdless clean or inconclusive one again.
+  assert.deepEqual((fingerprint['carry'] as string[][]).slice(-7, -3), [
+    ['inputOverhead', 'tokenizerPrecheck'], ['tokenizerPrecheck'], ['inputOverhead', 'tokenizerPrecheck'], ['tokenizerPrecheck'],
   ])
   // Signed counts in ask order against a reference of 5,000: clean on the first ask within the line; the crowd decides
   // only when no ask is within and one is over; an ask under the line clears nothing; an unread count ends the check.

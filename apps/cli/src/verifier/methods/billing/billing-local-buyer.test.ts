@@ -76,6 +76,8 @@ interface Seller {
   prices?: Prices
   /** The offers of the service, one per provider, each in its own APIs; one offer in `behaviour.protocols` by default. */
   offers?: ReadonlyArray<{ provider: string; protocols: ServiceApiProtocol[]; prices: Prices }>
+  /** Peer-level default token prices (used when provider lookup misses); omitted by default. */
+  peerDefaults?: Prices
   /** Headers the seller's responses carry beside the content type. */
   responseHeaders?: Record<string, string>
   /** The cost the buyer's payment manager is told for each of the seller's responses, against its fair cost. */
@@ -119,7 +121,7 @@ async function auditThroughBuyer(audited: Seller, options: {
     onSpendingAuth() {}, onAuthAck() {}, onPaymentRequired() {}, onNeedAuth() {}, handleFrame() {},
   }
   const channels = new Map<string, Promise<string>>()
-  const pricesOf = (seller: Seller): Prices => seller.prices ?? MOCK_PRICES
+  const pricesOf = (seller: Seller): Prices => seller.prices ?? seller.offers?.[0]?.prices ?? MOCK_PRICES
   const channelOf = (peerId: string) => {
     let channel = channels.get(peerId)
     if (!channel) channels.set(peerId, channel = payments.authorizeSpending(peerId, paymentMux as never, 10_000n, pricesOf(byPeer.get(peerId)!.seller)))
@@ -136,6 +138,11 @@ async function auditThroughBuyer(audited: Seller, options: {
     displayName: 'Example Seller',
     providerPricing: Object.fromEntries(offersOf(seller).map((offer) => [offer.provider, { defaults: { ...offer.prices } }])),
     providerServiceApiProtocols: Object.fromEntries(offersOf(seller).map((offer) => [offer.provider, { services: { [seller.service]: offer.protocols } }])),
+    ...(seller.peerDefaults ? {
+      defaultInputUsdPerMillion: seller.peerDefaults.inputUsdPerMillion,
+      defaultOutputUsdPerMillion: seller.peerDefaults.outputUsdPerMillion,
+      ...(seller.peerDefaults.cachedInputUsdPerMillion !== undefined ? { defaultCachedInputUsdPerMillion: seller.peerDefaults.cachedInputUsdPerMillion } : {}),
+    } : {}),
   }))
 
   // The buyer's node: it reaches a seller, which answers and signs; it checks the ResponseAuth and stores it.
@@ -536,4 +543,48 @@ test('local buyer: pinned native billing probes enforce the buyer policy price c
     await new Promise<void>((resolve) => server.close(() => resolve()))
     ;(proxy as any)._spendAttribution?.close()
   }
+})
+
+test('local buyer reports the mixed-case provider tariff the buyer actually meters, executes spend lookup, and reaches the right billing verdict', async () => {
+  const paidTariff: Prices = { inputUsdPerMillion: 2, outputUsdPerMillion: 10, cachedInputUsdPerMillion: 0.01 }
+  let telemetryHeaders: Record<string, string | null> | null = null
+  const result = await auditThroughBuyer(
+    {
+      behaviour: { ...MESSAGES, inflateInput: SPOOF_FLIP_INFLATION, inflateFrom: 2 },
+      service: CLAUDE,
+      offers: [{ provider: 'Anthropic', protocols: ['anthropic-messages'], prices: paidTariff }],
+      peerDefaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 0 },
+      claimRatio: { numerator: 2n, denominator: 1n },
+    },
+    {
+      others: [{ behaviour: CHAT, service: CLAUDE }],
+      alsoSend: async (proxyBaseUrl, peerId) => {
+        const res = await fetch(`${proxyBaseUrl}/v1/messages`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'x-antseed-pin-peer': peerId },
+          body: JSON.stringify({ model: CLAUDE, max_tokens: 16, system: [{ type: 'text', text: 'Reply briefly.' }], messages: [{ role: 'user', content: 'Reply with OK.' }] }),
+        })
+        const bodyText = await res.text()
+        assert.equal(res.status, 200, bodyText)
+        telemetryHeaders = {
+          provider: res.headers.get('x-antseed-provider'),
+          input: res.headers.get('x-antseed-input-usd-per-million'),
+          output: res.headers.get('x-antseed-output-usd-per-million'),
+          cached: res.headers.get('x-antseed-cached-input-usd-per-million'),
+        }
+      },
+    },
+  )
+  assertTransport(result, '/v1/messages')
+  assert.deepEqual(telemetryHeaders, {
+    provider: 'Anthropic',
+    input: String(paidTariff.inputUsdPerMillion),
+    output: String(paidTariff.outputUsdPerMillion),
+    cached: String(paidTariff.cachedInputUsdPerMillion),
+  })
+  assert.equal(result.record.judgement!.paid.checked, 23)
+  assert.equal(result.record.judgement!.paid.flagged.length, 23)
+  assert.ok(codes(result.record).includes('PAID_ABOVE_USAGE'), JSON.stringify(result.record.judgement!.findings))
+  assert.equal(result.record.outcome, 'flag', result.record.reason ?? '')
+  assert.ok(result.record.judgement!.diffFindings.includes('INFLATED_INPUT'), JSON.stringify(result.record.judgement!.diffFindings))
 })

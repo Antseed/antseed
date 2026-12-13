@@ -149,7 +149,7 @@ export function openSpendLookup(path: string): SpendLookup | null {
  * tokens above zero; null when there is none. A row whose amount or counts are not whole non-negative numbers makes
  * the spend unreadable (null): it is never guessed.
  */
-export function inferenceSpendOf(rows: readonly SpendRow[]): bigint | null {
+export function inferenceSpendOf(rows: Iterable<SpendRow>): bigint | null {
   let total = 0n
   let found = false
   for (const row of rows) {
@@ -244,7 +244,7 @@ function sharedSpendReader(
       const seller = typeof row.sellerPeerId === 'string' ? row.sellerPeerId.toLowerCase() : ''
       for (const waiter of byRequestId.get(row.requestId) ?? []) {
         if (waiter.seller === seller) {
-          waiter.rows.set(row.seq, { amountUsdc: row.amountUsdc, inputTokens: row.inputTokens, outputTokens: row.outputTokens, purpose: row.purpose })
+          waiter.rows.set(row.seq, row)
         }
       }
     }
@@ -257,7 +257,7 @@ function sharedSpendReader(
   const resolveReady = (): void => {
     for (const waiter of [...waiters]) {
       if (!isReady(waiter)) continue
-      const spend = inferenceSpendOf([...waiter.rows.values()])
+      const spend = inferenceSpendOf(waiter.rows.values())
       if (spend !== null || waiter.expired) settle(waiter, spend)
     }
   }
@@ -358,7 +358,7 @@ function sharedSpendReader(
         if (timeoutMs > 0) {
           timer = setTimeout(() => {
             waiter.expired = true
-            settle(waiter, isReady(waiter) ? inferenceSpendOf([...waiter.rows.values()]) : null)
+            settle(waiter, isReady(waiter) ? inferenceSpendOf(waiter.rows.values()) : null)
           }, timeoutMs)
         }
         wake.abort()

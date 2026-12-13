@@ -14,6 +14,7 @@ import {
 } from '../shared/signed-seller-request.js'
 import { generateTokenizerProbe } from '../tokens/tokenizer-precheck.js'
 import { peerComparisonKey } from '../../utils.js'
+import { median } from '../../../statistics.js'
 
 /**
  * The echo check, rule `output-echo-v1`: does a seller bill the output tokens the model wrote?
@@ -437,12 +438,6 @@ export interface OutputEchoV1 {
   crowd: EchoCrowdV1 | null
 }
 
-const median = (values: readonly number[]): number => {
-  const sorted = [...values].sort((left, right) => left - right)
-  const middle = Math.floor(sorted.length / 2)
-  return sorted.length % 2 === 1 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2
-}
-
 /** Judges one round from its asks and the reference's counts. */
 export function judgeEchoRound(input: {
   short: readonly EchoSellerAskV1[]
@@ -532,7 +527,7 @@ export function echoCrowdObjection(
   if (backers < rule.minBackers) return `${backers} of the model's other sellers sign the reference's count, ${rule.minBackers} are needed`
   if (measured.some((vote) => Math.abs(vote - amount) <= rule.tolerance)) return 'another seller of the model signs the same amount (a shared relay, not this seller\'s doing)'
   const spread = Math.max(rule.minSpread, Math.max(...measured) - Math.min(...measured), ownSpread)
-  const center = median(measured)
+  const center = median(measured)!
   if (amount - center <= rule.spreadFactor * spread) {
     return `the amount is not more than ${rule.spreadFactor} times the other sellers' spread (${spread}) above their median (${center})`
   }
@@ -561,7 +556,7 @@ export function judgeOutputEcho(input: {
     ...(round.repeats ? [excessOf(round.repeats.short, input.reference[index]!.short.count), excessOf(round.repeats.long, input.reference[index]!.long.count)] : []),
   ]).filter((value): value is number => value !== null)
   const offset = {
-    median: excesses.length > 0 ? median(excesses) : null,
+    median: median(excesses),
     fixed: excesses.length > 0 && Math.max(...excesses) - Math.min(...excesses) <= rule.tolerance,
   }
   const notDecided = (reason: string): OutputEchoV1['growth'] => ({ outcome: 'inconclusive', reason })
