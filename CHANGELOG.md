@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Website: the March 2026 blog post on private AI infrastructure no longer calls Antseed censorship-resistant, a claim Antseed does not make.
+
 ### Fixed
 
 - Buyers (`@antseed/buyer-core` with `@antseed/protocol`, and so the CLI, desktop, gateway and browser SDK): sellers' charges now count only up to the buyer's own price for the delivered response plus per-part rounding (covering 32-bit float price announcements and replies billed without a unit model that omit token usage), instead of allowing a 40% margin. Pure price mismatches on tokens or non-video session-channel unit/hybrid billing cap verified cost, signing, and named-service attribution at the buyer's price (using the latest accepted token pricing snapshot across older peer views for request billing and 402 quote ceilings) without spending overdraft—excluding stripped excess from subsequent targets on that channel (even when pre-signed headroom initially covers a claim) and letting the buyer replace the channel using that same seller's unspent releasable reserve across retries and restarts. Invalid or overflowing token/unit claims are refused, fixed-price video verification stays exact, and deferred per-service spend stays bounded by verified cost and survives restarts. The browser SDK's `costToleranceMultiplier` still overrides the cap when configured. See [payment verification](apps/website/docs/protocol/payments.md) for the rounding rules, configuration, and recovery details.
