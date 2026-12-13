@@ -1,5 +1,6 @@
 import { Contract, type AbstractSigner } from 'ethers';
 import { BaseEvmClient } from './base-evm-client.js';
+import { queryInBlockChunks, type BlockRangeOptions } from './block-range.js';
 
 export interface UsageAccountingClientConfig {
   rpcUrl: string;
@@ -107,12 +108,13 @@ export class UsageAccountingClient extends BaseEvmClient {
   }
   /**
    * `UsagePointsAccrued` logs in `[fromBlock, toBlock]`, optionally for one epoch and seller.
-   * The caller bounds the range (the RPC's `eth_getLogs` limit applies).
+   * Scans in adaptive block chunks so range-limited RPCs narrow the window instead of failing.
    */
   async queryUsagePointsAccrued(
     fromBlock: number,
     toBlock: number,
     filter: { epoch?: number | bigint; seller?: string } = {},
+    options: BlockRangeOptions = {},
   ): Promise<UsagePointsAccruedEvent[]> {
     const contract = this.contract();
     const eventFilter = contract.filters.UsagePointsAccrued!(
@@ -120,7 +122,12 @@ export class UsageAccountingClient extends BaseEvmClient {
       null,
       filter.seller ?? null,
     );
-    const logs = await contract.queryFilter(eventFilter, fromBlock, toBlock);
+    const logs = await queryInBlockChunks(
+      fromBlock,
+      toBlock,
+      (start, end) => contract.queryFilter(eventFilter, start, end),
+      options,
+    );
     return logs.flatMap((log) => {
       if (!('args' in log) || !log.args) return [];
       const a = log.args;

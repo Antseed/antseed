@@ -30,11 +30,8 @@ export function captiveChainReader(input: {
       if (!logs) {
         logs = (async () => {
           const last = input.toBlock ?? await suite.provider.getBlockNumber()
-          const out = []
-          for (let from = input.fromBlock; from <= last; from += window) {
-            out.push(...await usage.queryUsagePointsAccrued(from, Math.min(last, from + window - 1), { epoch }))
-          }
-          return out
+          if (input.fromBlock > last) return []
+          return usage.queryUsagePointsAccrued(input.fromBlock, last, { epoch }, { chunkBlocks: window })
         })()
         read.set(epoch, logs)
         logs.catch(() => read.delete(epoch))

@@ -91,6 +91,11 @@ describe('range-limit errors', () => {
     const wrapped = Object.assign(new Error('could not coalesce error'), { error: TENDERLY_REFUSAL, info: { error: TENDERLY_REFUSAL } });
     expect(isLogRangeLimitError(wrapped)).toBe(true);
     expect(logRangeLimitHint(wrapped)).toBe(1_000);
+    const dataRefusal = Object.assign(new Error('could not coalesce error'), {
+      error: { code: -32602, message: 'invalid params', data: 'Block range too large: maximum 1000 blocks without an access key. Try [0x1, 0x3e8].' },
+    });
+    expect(isLogRangeLimitError(dataRefusal)).toBe(true);
+    expect(logRangeLimitHint(dataRefusal)).toBe(1_000);
     expect(isLogRangeLimitError({ code: -32005, message: 'limit exceeded' })).toBe(true);
     expect(isLogRangeLimitError(new Error('eth_getLogs is limited to a 10,000 range'))).toBe(true);
     expect(logRangeLimitHint(new Error('eth_getLogs is limited to a 10,000 range'))).toBe(10_000);
