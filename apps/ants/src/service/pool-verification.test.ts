@@ -3,7 +3,7 @@ import type { AntsContext } from './context.js';
 import type { PoolView } from '../api-types.js';
 import { AntscanIndexer, parseVerifications, VERIFICATIONS_TTL_MS } from './indexer.js';
 import {
-  RATES_TTL_MS, attachVerification, claimVerificationRatesRead, pointsMultiplierBps, poolVerification,
+  RATES_TTL_MS, attachVerification, claimVerificationRatesRead, loadV2Multipliers, pointsMultiplierBps, poolVerification,
   verificationPolicyAddress, verificationRates, verificationServiceUrl,
 } from './pool-verification.js';
 import { getChainConfig } from '@antseed/node';
@@ -189,6 +189,23 @@ describe('V2 verification', () => {
     expect(verification.multipliers).toEqual({ sellerBps: 4_000, buyerBps: 4_000, anyFault: true });
     expect(verification.tee).toEqual({ level: 'NODE', validUntilEpoch: 33 });
     expect(poolVerification(7, parsed, live, { ...v2, policyActive: false })!.pointsMultiplierBps).toBeNull();
+  });
+
+  it('shows no multiplier, never the M003 rates, when the V2 read fails on a V2 chain', async () => {
+    const address = `0x${'0a'.repeat(20)}`;
+    const failing = { call: async () => { throw new Error('rpc down'); } };
+    const ctx = {
+      chain: { evmChainId: 8453, verificationRegistryAddress: address, verificationPointsPolicyV2Address: address },
+      requirePools: () => ({ provider: failing }),
+    } as unknown as AntsContext;
+    const v2 = await loadV2Multipliers(ctx, [7]);
+    expect(v2).toMatchObject({ policyActive: false, unread: true });
+    const parsed = parseVerifications(raw, 'https://explorer.example');
+    // With M003 rates at hand (live), a SAME verdict would earn a bonus: on V2 it must not.
+    expect(poolVerification(7, parsed, live, v2)!.pointsMultiplierBps).toBeNull();
+    expect(poolVerification(7, parsed, live, null)!.pointsMultiplierBps).not.toBeNull();
+    // Without the V2 contracts there is nothing to read.
+    expect(await loadV2Multipliers({ chain: { evmChainId: 8453 }, requirePools: () => ({ provider: failing }) } as unknown as AntsContext, [7])).toBeNull();
   });
 
   it('shows a pool with only a non-neutral V2 multiplier, even without Antscan', () => {

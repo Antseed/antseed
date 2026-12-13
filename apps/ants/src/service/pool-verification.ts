@@ -87,6 +87,8 @@ export interface V2Multipliers {
   /** Whether the V2 points policy applies the multipliers now. */
   policyActive: boolean;
   agents: Map<number, { sellerBps: number; buyerBps: number; anyFault: boolean }>;
+  /** The on-chain read failed: no multiplier is shown, never M003's rates in its place. */
+  unread?: boolean;
 }
 
 const NEUTRAL_BPS = 10_000;
@@ -103,7 +105,8 @@ const POLICY_V2_IFACE = new Interface(VERIFICATION_POINTS_POLICY_V2_ABI);
 
 /**
  * `policyActive()` and `agentMultipliers(agentId)` for every agent, in one multicall; null when V2 is
- * not configured or the policy read fails. An agent whose read fails is left out.
+ * not configured. A failed read is `unread` (no multiplier shown): on a V2 chain M003's rates no longer
+ * describe the points, so they never stand in. An agent whose read fails is left out.
  */
 export async function loadV2Multipliers(ctx: AntsContext, agentIds: readonly number[]): Promise<V2Multipliers | null> {
   const v2 = verificationV2Addresses(ctx);
@@ -114,9 +117,10 @@ export async function loadV2Multipliers(ctx: AntsContext, agentIds: readonly num
     ...ids.map(id => ({ target: v2.registry, iface: REGISTRY_IFACE, method: 'agentMultipliers', args: [id] })),
   ];
   let results: Array<unknown[] | null>;
-  try { results = await multicallRead(ctx.requirePools().provider, requests); } catch { return null; }
+  const unread: V2Multipliers = { policyActive: false, agents: new Map(), unread: true };
+  try { results = await multicallRead(ctx.requirePools().provider, requests); } catch { return unread; }
   const active = results[0]?.[0];
-  if (typeof active !== 'boolean') return null;
+  if (typeof active !== 'boolean') return unread;
   const agents = new Map<number, { sellerBps: number; buyerBps: number; anyFault: boolean }>();
   ids.forEach((id, index) => {
     const row = results[index + 1];
