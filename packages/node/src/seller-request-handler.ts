@@ -67,7 +67,7 @@ import { isServiceHealthFailing, preferHealthyUpstream, serviceHealthOf } from '
 import { hasJsonContentType, tryParseJsonObject } from './utils/json-codec.js';
 import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUsage, UnitBillingUsageReportV1 } from './types/billing.js';
 import { captureUnitBillingContext, computeFinalUnitBilling, estimateUnitRequestCost, isFreeUnitBillingModel, type BillingRequestFacts } from './billing/unit.js';
-import { createPreContentSseInspector, isEarlyFailedSseResponse, nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestService, type NativeVideoRoute, type PreContentSseInspector } from '@antseed/api-adapter';
+import { nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestService, type NativeVideoRoute } from '@antseed/api-adapter';
 import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/resource-ownership-store.js';
 import type { ServiceApiProtocol } from './types/service-api.js';
 import type { ServiceCapabilities } from './discovery/peer-metadata.js';
@@ -1126,8 +1126,6 @@ export class SellerRequestHandler {
       let responseUsage: import('./utils/response-usage.js').ResponseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
       let billingUsageReport: UnitBillingUsageReportV1 | null = null;
       let unitCostUsdc = 0n;
-      let earlyFailedStream = false;
-      const streamPreContent: { inspector: PreContentSseInspector | null } = { inspector: null };
       // The provider returned an answer: it is told once whether the answer's end reached the buyer's connection.
       let providerAnswered = false;
       let deliveryReported = false;
@@ -1200,14 +1198,6 @@ export class SellerRequestHandler {
               statusCode = streamResponseStart.statusCode;
               streamAuthStatusCode = streamResponseStart.statusCode;
               streamAuthHeaders = { ...streamResponseStart.headers };
-              if (!isDownload && !unitBillingModel) {
-                streamPreContent.inspector = createPreContentSseInspector(
-                  streamResponseStart.statusCode,
-                  streamResponseStart.headers,
-                  { isStreaming: true },
-                );
-                if (streamResponseStart.body.length > 0) streamPreContent.inspector.feed(streamResponseStart.body);
-              }
               mux.sendProxyResponse(streamResponseStart);
             },
             onResponseChunk: (chunk) => {
@@ -1217,13 +1207,11 @@ export class SellerRequestHandler {
                 downloadHash.update(chunk.data);
                 if (!chunk.done) return mux.sendDownloadChunk(chunk);
               }
-              // Hold the done chunk — send it after usage is parsed so we can append cost trailer.
-              // Do NOT feed heldDoneChunkData to streamPreContent.inspector until it is actually forwarded.
+              // Hold the done chunk — send it after usage is parsed so we can append cost trailer
               if (chunk.done) {
                 heldDoneChunkData = chunk.data;
                 return;
               }
-              if (streamPreContent.inspector && chunk.data.length > 0) streamPreContent.inspector.feed(chunk.data);
               if (chunk.data.byteLength > 0) streamTail = [...streamTail, ...chunk.data.subarray(-2)].slice(-2);
               mux.sendProxyChunk(chunk);
               // A provider that awaits this stops reading its upstream while the buyer is behind.
@@ -1307,7 +1295,6 @@ export class SellerRequestHandler {
           } else if (heldDoneChunkData !== null) {
             // Streaming: send the held done chunk as-is (no trailer).
             // Cost data is sent via NeedAuth on the PaymentMux.
-            streamPreContent.inspector?.feed(heldDoneChunkData);
             reportDelivery(mux.sendProxyChunk({
               requestId: request.requestId,
               data: heldDoneChunkData,
@@ -1331,7 +1318,6 @@ export class SellerRequestHandler {
             // A stream cut mid-line or mid-event is closed first, so the error frame reads as an event of its own.
             const closing = streamTail[1] !== 10 ? '\n\n' : streamTail[0] !== 10 ? '\n' : '';
             const errorFrame = new TextEncoder().encode(`${closing}event: error\ndata: ${PROVIDER_FAILURE_MESSAGE}\n\n`);
-            streamPreContent.inspector?.feed(errorFrame);
             responseBody = errorFrame;
             mux.sendProxyChunk({
               requestId: request.requestId,
@@ -1381,21 +1367,7 @@ export class SellerRequestHandler {
 
         // A failed request is never charged: the buyer got an error, not an answer,
         // even when the error body carries a usage figure or a unit adapter prices it.
-        // This includes 2xx SSE streams that errored or ended before delivering any content.
-        // For streamed responses, inspect the actual start frame + outgoing chunks incrementally
-        // so a provider exception thrown *after* delivering content is not misclassified as pre-content.
-        earlyFailedStream = statusCode >= 200
-          && statusCode < 300
-          && !unitBillingModel
-          && !isDownload
-          && (streamPreContent.inspector !== null
-            ? streamPreContent.inspector.finish()
-            : isEarlyFailedSseResponse({
-              statusCode,
-              headers: responseForAuth?.headers ?? streamAuthHeaders ?? {},
-              body: responseBody,
-            }, { isStreaming: streamedResponseStarted }));
-        if (statusCode >= 400 || earlyFailedStream) {
+        if (statusCode >= 400) {
           responseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
           unitCostUsdc = 0n;
         }
@@ -1408,7 +1380,7 @@ export class SellerRequestHandler {
           streamOutcome.finish(finishedAt);
           const { firstTokenAt } = streamOutcome;
           this._deps.servicePerformance?.record(provider.name, requestedModel, {
-            ok: failureMessage === null && !streamOutcome.failed && !earlyFailedStream && !isUpstreamFailureStatus(statusCode),
+            ok: failureMessage === null && !streamOutcome.failed && !isUpstreamFailureStatus(statusCode),
             ...(firstTokenAt !== null ? { firstTokenMs: firstTokenAt - startTime, streamMs: finishedAt - firstTokenAt } : {}),
             outputTokens: responseUsage.outputTokens,
           }, finishedAt);
@@ -1427,7 +1399,7 @@ export class SellerRequestHandler {
             responseBody,
             providerUsage: responseUsage,
             ...(requestedModel !== 'unknown' ? { service: requestedModel } : {}),
-            ...(failureMessage || earlyFailedStream ? { error: failureMessage ?? 'Stream ended before content' } : {}),
+            ...(failureMessage ? { error: failureMessage } : {}),
           });
         }
 
@@ -1520,7 +1492,7 @@ export class SellerRequestHandler {
         if (isBillable) spm!.endBillableRequest(buyerPeerId);
         const reportedUsage = responseUsage.freshInputTokens + responseUsage.outputTokens;
         // A served answer with no usage figure, reported or estimated, counts as what was reserved for it.
-        usageHold.tokens = statusCode < 400 && !earlyFailedStream && reportedUsage + responseUsage.cachedInputTokens === 0 ? usageHold.estimate : reportedUsage;
+        usageHold.tokens = statusCode < 400 && reportedUsage + responseUsage.cachedInputTokens === 0 ? usageHold.estimate : reportedUsage;
       }
     };
     mux.onProxyRequest(async (request: SerializedHttpRequest) => {

@@ -152,7 +152,7 @@ export function isStreamError(event: Record<string, unknown>): boolean {
 export class SseLineScanner {
   private _pendingCr = false;
 
-  push(text: string, onFragment: (start: number, end: number, endsLine: boolean) => void, stop?: () => boolean): void {
+  push(text: string, onFragment: (start: number, end: number, endsLine: boolean) => void): void {
     if (text.length === 0) return;
     let i = 0;
     if (this._pendingCr) {
@@ -168,7 +168,7 @@ export class SseLineScanner {
       }
       const endsLine = end < text.length;
       onFragment(i, end, endsLine);
-      if (!endsLine || stop?.()) return;
+      if (!endsLine) return;
       if (text.charCodeAt(end) === 0x0d) {
         if (end + 1 === text.length) this._pendingCr = true;
         else if (text.charCodeAt(end + 1) === 0x0a) end += 1;

@@ -217,8 +217,6 @@ export interface DeliveredResponse {
   costUsdc: bigint;
   /** The attempt ended after it was sent, with no answer. */
   cutOff?: boolean;
-  /** True only for pre-content failed 2xx SSE rollout caps (distinct from caller-abort caps). */
-  preContent?: boolean;
   /** Its cost is counted already (no claim can count it again); only its usage is still to be attributed. */
   costCounted?: boolean;
   /** A received response's service and usage, attributed to it if the buyer's signing before a close pays it. */
@@ -935,7 +933,7 @@ export class BuyerPaymentManager {
     const record = this._requestLedgers.get(sellerPeerId)?.get(requestId);
     const delivery = this._workerDeliveries.get(sellerPeerId, requestId);
     // Unit-billed answers are judged by their unit usage, as any other.
-    if (!record || record.costCounted || record.usage?.unitUsage || !delivery?.usage
+    if (!record || record.cutOff || record.costCounted || record.usage?.unitUsage || !delivery?.usage
       || delivery.state !== 'verified') return;
     const usage = delivery.usage;
     const pricing = this.getRequestBilling(requestId, sellerPeerId)?.tokenPricing ?? this.getSessionPricing(sellerPeerId, record.service);
@@ -1412,8 +1410,7 @@ export class BuyerPaymentManager {
     // received and priced and has not paid for yet: its open ledger records,
     // oldest first, each counted whole at the buyer's own price, until verified
     // cost reaches the seller's target or, if higher, what is already signed.
-    // An attempt cut off is paid only through its NeedAuth, except a legacy
-    // pre-content cap recovered below after ordinary deliveries. No tolerance applies
+    // An attempt cut off is paid only through its NeedAuth. No tolerance applies
     // here, since the 402 names a total, not a response. Records not reached
     // stay owed. With nothing counted the window stays used up and nothing
     // more is signed. The records counted are returned for the caller to
@@ -1436,16 +1433,6 @@ export class BuyerPaymentManager {
       if (record.costUsdc <= 0n || !this._ledgerRecordPayable(sellerPeerId, requestId, record)) continue;
       nextVerifiedCost += record.costUsdc;
       counted.push([requestId, record]);
-    }
-    // Only after ordinary deliveries: allow an explicit 402 catch-up to recover
-    // a legacy pre-content charge whose individual NeedAuth was lost.
-    if (nextVerifiedCost < cap && !this.isWorkerSeller(sellerPeerId)) {
-      for (const [requestId, record] of this._requestLedgers.get(sellerPeerId) ?? []) {
-        if (nextVerifiedCost >= cap) break;
-        if (!record.cutOff || !record.preContent || record.costUsdc <= 0n) continue;
-        nextVerifiedCost += record.costUsdc;
-        counted.push([requestId, record]);
-      }
     }
     if (counted.length === 0) return { maxSignable, verifiedCost, counted };
     const reopened = this._maxSignableForVerified(sellerPeerId, nextVerifiedCost);
@@ -2037,15 +2024,6 @@ export class BuyerPaymentManager {
    * is dropped when a channel starts or ends).
    */
   recordDeliveredResponse(sellerPeerId: string, requestId: string, delivered: DeliveredResponse): void {
-    this._recordRequestCost(sellerPeerId, requestId, delivered);
-  }
-
-  /** Even a zero cap identifies the seller's waiver as a channel prompt, not a delivery. */
-  recordPreContentFailure(sellerPeerId: string, requestId: string, cap: DeliveredResponse): void {
-    this._recordRequestCost(sellerPeerId, requestId, { ...cap, cutOff: true, preContent: true });
-  }
-
-  private _recordRequestCost(sellerPeerId: string, requestId: string, delivered: DeliveredResponse): void {
     let ledger = this._requestLedgers.get(sellerPeerId);
     if (!ledger) this._requestLedgers.set(sellerPeerId, ledger = new Map());
     // Bounded like request billing: forgetting a request only ever pays the seller less.
@@ -2539,22 +2517,12 @@ export class BuyerPaymentManager {
       );
       return false;
     }
-    if (record?.preContent && record.cutOff) {
-      if (payload.lastRequestCost === '0') {
-        // A waiver may still ask for earlier channel spend. Never attribute that
-        // advance to this attempt, even when its compatibility cap was zero.
-        ledger!.delete(payload.requestId!);
-        this._retireWorkerDeliveryIfPaid(sellerPeerId, payload.requestId);
-        this.clearRequestBilling(payload.requestId!, sellerPeerId);
-        payload = { ...payload, requestId: undefined, lastRequestCost: undefined, billingUsage: undefined };
-        record = undefined;
-      } else if (record.costUsdc === 0n) {
-        return false;
-      }
-    }
     if (record && hasPositiveCost(payload.lastRequestCost) !== record.costUsdc > 0n) {
-      // One side puts a cost on the request and the other none. Keep the
-      // record and answer only as a prompt inside the overdraft window.
+      // One side puts a cost on the request and the other none: the buyer cut
+      // the attempt off with nothing it can price, or the frame is for an
+      // earlier attempt (a retry keeps the request ID). Nothing counts as
+      // verified and the record stays: the frame is answered as a prompt,
+      // signed only while it fits the overdraft window.
       payload = { ...payload, lastRequestCost: undefined, billingUsage: undefined };
       record = undefined;
     } else if (record?.costUsdc === 0n) {
@@ -2810,7 +2778,10 @@ export class BuyerPaymentManager {
       debugLog(`[BuyerPayment] NeedAuth: request ${payload.requestId} is covered by signed headroom (required=${requiredCumulativeAmount} <= current=${currentCumulative})`);
       return false;
     }
-    // Repeating a prompt without new ledger evidence cannot reopen the window.
+    // A NeedAuth never reopens a used-up overdraft window: the seller could
+    // repeat the frame and have the buyer sign one more window each time,
+    // with no work to show for it. Only the buyer's own 402 retry reopens it
+    // (extendCurrentSpendingAuth), and only for responses the buyer received.
     if (maxSignable <= currentCumulative && !needsTopUp) {
       await accountForResponseWithoutFullAdvance();
       debugWarn(

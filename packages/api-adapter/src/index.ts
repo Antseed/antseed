@@ -75,31 +75,6 @@ export {
 } from './utils.js';
 
 export {
-  ChatChoices,
-  classifyPreContentEvent,
-  createPreContentFailedAbortError,
-  createPreContentSseInspector,
-  extractStreamErrorDetails,
-  isEarlyFailedSseResponse,
-  isSseContentType,
-  PRE_CONTENT_FAILED_ABORT_ERROR_NAME,
-  type EarlyFailedSseOptions,
-  type PreContentEventKind,
-  type PreContentSseInspector,
-  type PreContentState,
-  type StreamErrorDetails,
-} from './pre-content-sse.js';
-
-export {
-  errorCodeOf,
-  classifyUpstreamError,
-  classifyUpstreamErrorDetails,
-  type UpstreamErrorCause,
-  type UpstreamErrorClassification,
-  type UpstreamErrorIdentity,
-} from './upstream-error.js';
-
-export {
   type SerializedHttpRequest,
   type SerializedHttpResponse,
   type SerializedHttpResponseChunk,

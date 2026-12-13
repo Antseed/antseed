@@ -41,11 +41,7 @@ import { usageForBilling } from './estimated-usage.js';
 import { computeCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
-import {
-  isEarlyFailedSseResponse,
-  nativeVideoAcceptance,
-  nativeVideoRoute,
-} from '@antseed/api-adapter';
+import { isStreamError, isStreamErrorType, nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
 import type { UnitBillingModelV1, UnitBillingUsage } from '@antseed/protocol/billing';
 import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
@@ -185,6 +181,18 @@ function sameOneOffPlan(a: OneOffChannelPlan, b: OneOffChannelPlan): boolean {
  */
 /** The session a payment call started on was retired or replaced while it awaited. */
 class SessionReplacedError extends AntseedRequestError {}
+
+/** An SSE body (or one sent with no content type) that is empty, only comments, or carries an error event. */
+function isFailedOrEmptySse(response: SerializedHttpResponse): boolean {
+  const contentType = Object.entries(response.headers).find(([name]) => name.toLowerCase() === 'content-type')?.[1];
+  if (contentType && !contentType.toLowerCase().includes('text/event-stream')) return false;
+  const lines = new TextDecoder().decode(response.body).split(/\r\n|\r|\n/).map((line) => line.trim()).filter((line) => line !== '');
+  return lines.every((line) => line.startsWith(':')) || lines.some((line) => {
+    if (line.startsWith('event:')) return isStreamErrorType(line.slice(6).trim());
+    const event = line.startsWith('data:') ? tryParseJsonObject(line.slice(5).trim()) : null;
+    return event !== null && isStreamError(event);
+  });
+}
 
 export class BuyerPaymentNegotiator {
   private readonly _bpm: BuyerPaymentManager;
@@ -365,7 +373,6 @@ export class BuyerPaymentNegotiator {
     service: string,
     route: SelectedBillingRoute | null,
     maxVideoCostUsdc?: bigint,
-    sellerPeerId?: PeerId,
   ): bigint | undefined {
     if (route) {
       const isVideo = Boolean(nativeVideoRoute(request));
@@ -408,7 +415,7 @@ export class BuyerPaymentNegotiator {
       });
       return isVideo ? estimatedCost : undefined;
     } else {
-      this._bpm.trackRequestService(request.requestId, service, sellerPeerId);
+      this._bpm.trackRequestService(request.requestId, service);
       return undefined;
     }
   }
@@ -1184,8 +1191,6 @@ export class BuyerPaymentNegotiator {
     requestId?: string,
     /** The body the request was sent with: a chat answer with no usage figure is priced by the same estimate the seller bills. */
     requestBody?: Uint8Array,
-    /** True when the response arrived over the streaming transport (aligns empty omitted-content-type streams with the proxy). */
-    isStreaming?: boolean,
   ): void {
     // Post-response cost estimation feeds the next SpendingAuth. Token pricing
     // stays on computeCostUsdc; image unit billing is an optional surcharge.
@@ -1242,31 +1247,21 @@ export class BuyerPaymentNegotiator {
     if (unitBilling && requestId) {
       this._bpm.recordObservedUnitUsage(requestId, unitBilling.usage, peer.peerId);
     }
-    const earlyFailure = !unitBilling && isEarlyFailedSseResponse(response, { isStreaming });
     const usage = unitBilling?.tokenUsage
       ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
     const pricing = billingEntry?.tokenPricing
       ?? this._bpm.getSessionPricing(peer.peerId, service)
-      ?? this._peerDefaultPricing(peer);
+        ?? this._peerDefaultPricing(peer);
     const tokenCostUsdc = pricing
       ? computeCostUsdc(usage.freshInputTokens, usage.outputTokens, pricing, usage.cachedInputTokens)
       : 0n;
-    if (earlyFailure) {
-      // Keep the legacy cap (including zero) without counting a delivery.
-      if (requestId) this._bpm.recordPreContentFailure(peer.peerId, requestId, {
-        costUsdc: tokenCostUsdc,
-        service,
-        usage: {
-          inputTokens: BigInt(usage.inputTokens),
-          cachedInputTokens: BigInt(usage.cachedInputTokens),
-          outputTokens: BigInt(usage.outputTokens),
-        },
-      });
-      return;
-    }
     const unitCostUsdc = unitBilling?.costUsdc ?? 0n;
     const costUsdc = tokenCostUsdc + unitCostUsdc;
     if (costUsdc <= 0n && !pricing && !unitBilling) return;
+    // A 2xx stream that failed, or sent nothing, with no usage delivered nothing: it is no
+    // response the seller may charge for, so a claim for it is refused, not signed in the window.
+    if (costUsdc === 0n && usage.inputTokens === 0 && usage.outputTokens === 0
+      && response.statusCode < 300 && isFailedOrEmptySse(response)) return;
 
     // What the seller may charge for this response, with its NeedAuth or
     // through the buyer's own signing before a close. An error answer is not a

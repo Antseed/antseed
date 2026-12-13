@@ -218,9 +218,7 @@ Every event, from every product, includes this envelope:
     `cancelled` is not a failure: count success rate as success ÷ (success +
     failed). A cancelled request sends no token counts, output speed or cost.
   - `failure_reason`: the same fixed taxonomy as the desktop's
-    `chat_request_finished`, classified from what the network did. The buyer
-    also reports `request_rejected` when a streamed `200` ends on an error
-    the request caused.
+    `chat_request_finished`, classified from what the network did.
   - `http_status`: the failed request's status, an integer in 100–599.
   - `attempt_count` (`1`, `2`, `3_plus`), `sellers_tried` (`0`, `1`, `2`,
     `3_plus`), `fell_back` (more than one seller was tried).
@@ -330,8 +328,7 @@ Every event, from every product, includes this envelope:
     `cancelled` (the client hung up during this attempt).
   - `failure_reason`: the request taxonomy, classified on device from this
     attempt alone, plus `empty_answer` (the seller answered with no text or
-    tool call and another seller was asked). A streamed `200` ending on an
-    error the request caused counts as `request_rejected`. `none` on success.
+    tool call and another seller was asked). `none` on success.
   - `http_status`: this attempt's status (100–599) when it failed with one.
   - `empty_answer`: the answer the client got had no text or tool call: none
     in it, no body or stream event at all, or nothing left once translated to

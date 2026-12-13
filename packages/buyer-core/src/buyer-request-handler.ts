@@ -1,9 +1,4 @@
-import {
-  nativeVideoDelivered,
-  nativeVideoRoute,
-  PRE_CONTENT_FAILED_ABORT_ERROR_NAME,
-  requestService,
-} from '@antseed/api-adapter';
+import { nativeVideoDelivered, nativeVideoRoute, requestService } from '@antseed/api-adapter';
 import {
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
   ANTSEED_STREAMING_RESPONSE_HEADER,
@@ -315,7 +310,7 @@ export class BuyerRequestHandler {
             `Cannot send paid ${requestProtocol} request for service "${requestedService}" without service unit billing metadata`,
           );
         }
-        const price = negotiator.trackRequestBillingContext(req, requestedService, billingRoute, options?.maxVideoCostUsdc, peer.peerId);
+        const price = negotiator.trackRequestBillingContext(req, requestedService, billingRoute, options?.maxVideoCostUsdc);
         if (videoRoute?.action === 'create') videoPriceUsdc = price;
       }
     } else if (requestedService && isFreeService && this._deps.freeUsageManager) {
@@ -408,15 +403,7 @@ export class BuyerRequestHandler {
     // Paid work in flight sizes the buyer's reserve top-ups (see beginPaidRequest) and flags unconfirmed opening reserves.
     const bpm = isFreeService ? undefined : this._deps.negotiator?.bpm;
 
-    // Captures any non-empty start-frame body and streaming transport flag from the latest attempt
-    // so buyer-core pricing and pre-content SSE inspection see the full stream (start + chunks).
-    let lastStreamStartBody: Uint8Array | null = null;
-    let lastResponseStreamed = false;
-    let preContentFinalized = false;
     const executeRequest = (): Promise<SerializedHttpResponse> => new Promise<SerializedHttpResponse>((resolve, reject) => {
-      lastStreamStartBody = null;
-      lastResponseStreamed = false;
-      preContentFinalized = false;
       const session = sealed;
       const rawChunks: Uint8Array[] = [];
       let rawBytes = 0;
@@ -478,40 +465,17 @@ export class BuyerRequestHandler {
         cleanupAbortListener();
         cleanupConnectionListener();
         debugWarn(`[BuyerRequest] Request ${req.requestId.slice(0, 8)} aborted by caller`);
-        try {
-          try {
-            mux.cancelProxyRequest(req.requestId);
-          } catch (cancelErr) {
-            debugWarn(`[BuyerRequest] Failed to cancel request ${req.requestId.slice(0, 8)} on abort: ${cancelErr instanceof Error ? cancelErr.message : cancelErr}`);
-          }
-          // An ordinary seller is not told, so it may finish the generation and bill it (a colony pool is told,
-          // but may have finished first): bound that by what the request allows. Only when the caller gave the
-          // request up (see RequestExecutionOptions.signal): a timeout or a closed connection is the seller's
-          // to cause, and counting it would pay a seller for answering nothing.
-          const abortReasonName = (abortSignal?.reason as { name?: unknown } | undefined)?.name;
-          const callerGaveUp = abortReasonName === 'AbortError';
-          const preContentFailedAbort = abortReasonName === PRE_CONTENT_FAILED_ABORT_ERROR_NAME;
-          if (requestSent && negotiator && !isFreeService) {
-            if (callerGaveUp) {
-              const partial = { ...(streamStartResponse ?? { requestId: req.requestId, statusCode: 200, headers: {} }), body: concatChunks(streamChunks) };
-              if (!isCoveredByFreeAllowance(partial)) negotiator.estimateCostFromPartialResponse(peer, req, partial, requestedService);
-            } else if (preContentFailedAbort && streamStarted) {
-              const observedBody = lastStreamStartBody
-                ? concatChunks([lastStreamStartBody, ...streamChunks])
-                : concatChunks(streamChunks);
-              const observedResponse = {
-                ...(streamStartResponse ?? { requestId: req.requestId, statusCode: 200, headers: {} }),
-                body: observedBody,
-              };
-              this._estimatePaidCost(negotiator, peer, plainReq, observedResponse, requestedService, true);
-              preContentFinalized = true;
-            }
-          }
-        } catch (abortErr) {
-          debugWarn(`[BuyerRequest] Failed to finalize aborted request ${req.requestId.slice(0, 8)}: ${abortErr instanceof Error ? abortErr.message : abortErr}`);
-        } finally {
-          reject(new Error(`Request ${req.requestId} aborted`));
+        mux.cancelProxyRequest(req.requestId);
+        // An ordinary seller is not told, so it may finish the generation and bill it (a colony pool is told,
+        // but may have finished first): bound that by what the request allows. Only when the caller gave the
+        // request up (see RequestExecutionOptions.signal): a timeout or a closed connection is the seller's
+        // to cause, and counting it would pay a seller for answering nothing.
+        const callerGaveUp = (abortSignal?.reason as { name?: unknown } | undefined)?.name === 'AbortError';
+        if (requestSent && callerGaveUp && negotiator && !isFreeService) {
+          const partial = { ...(streamStartResponse ?? { requestId: req.requestId, statusCode: 200, headers: {} }), body: concatChunks(streamChunks) };
+          if (!isCoveredByFreeAllowance(partial)) negotiator.estimateCostFromPartialResponse(peer, req, partial, requestedService);
         }
+        reject(new Error(`Request ${req.requestId} aborted`));
       };
 
       if (abortSignal) {
@@ -624,8 +588,6 @@ export class BuyerRequestHandler {
             streamStartedAtMs = Date.now();
             streamBufferedBytes = 0;
             streamStartResponse = stripPeerControlledResponseHeaders(stripStreamingHeader(response));
-            lastStreamStartBody = streamStartResponse.body.length > 0 ? streamStartResponse.body : null;
-            lastResponseStreamed = true;
             forwardStreamToCallbacks = response.statusCode < 400;
             streamSession = (response.headers['content-type'] ?? '').includes('text/event-stream') ? session : null;
             streamEndHold = streamSession && forwardStreamToCallbacks ? new WorkerStreamEndHold() : null;
@@ -649,8 +611,6 @@ export class BuyerRequestHandler {
             return;
           }
 
-          lastStreamStartBody = null;
-          lastResponseStreamed = false;
           let plainResponse = response;
           if (session) {
             try {
@@ -818,9 +778,9 @@ export class BuyerRequestHandler {
           debugLog(`[BuyerRequest] channel ${channelId.slice(0, 18)}... credits the most workers it can; closing it for a new one`);
           // Retiring the channel drops its requests' billing, this one's too: the retry is metered at the
           // route it was priced on, not the new session's pricing, which may hold another provider's rate.
-          const billing = bpm.getRequestBilling(plainReq.requestId, peer.peerId);
+          const billing = bpm.getRequestBilling(plainReq.requestId);
           await negotiator.requestChannelClose(peer.peerId, conn, { channelId });
-          if (billing && !bpm.getRequestBilling(plainReq.requestId, peer.peerId)) {
+          if (billing && !bpm.getRequestBilling(plainReq.requestId)) {
             const { context, requestFacts, unitModel, tokenPricing, estimatedCostUsdc } = billing;
             bpm.trackRequestBilling(plainReq.requestId, {
               context,
@@ -856,10 +816,7 @@ export class BuyerRequestHandler {
           // for it is the next frame, travels on another mux, and is judged
           // against this. A 402 the buyer retries leaves nothing to charge.
           if (negotiator && !isFreeService && !startsPaymentNegotiation(answer)) {
-            const fullAnswerForCost = lastStreamStartBody
-              ? { ...answer, body: concatChunks([lastStreamStartBody, answer.body]) }
-              : answer;
-            this._estimatePaidCost(negotiator, peer, plainReq, fullAnswerForCost, requestedService, lastResponseStreamed);
+            this._estimatePaidCost(negotiator, peer, plainReq, answer, requestedService);
           }
         } finally {
           // Only after it is priced: a NeedAuth waiting on the verification must find what is owed for it.
@@ -867,7 +824,7 @@ export class BuyerRequestHandler {
         }
         return answer;
       } finally {
-        bpm?.endPaidRequest(peer.peerId, paidRequestId, answered || preContentFinalized, attemptSent);
+        bpm?.endPaidRequest(peer.peerId, paidRequestId, answered, attemptSent);
       }
     };
     const response = await executeCountedRequest();
@@ -990,7 +947,6 @@ export class BuyerRequestHandler {
     request: SerializedHttpRequest,
     response: SerializedHttpResponse,
     service: string | undefined,
-    isStreaming?: boolean,
   ): void {
     const { requestId } = request;
     if (isCoveredByFreeAllowance(response)) {
@@ -998,11 +954,7 @@ export class BuyerRequestHandler {
       negotiator.bpm.markRequestCovered(peer.peerId, requestId);
       return;
     }
-    if (isStreaming) {
-      negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body, true);
-    } else {
-      negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body);
-    }
+    negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body);
   }
 
   private _prepareDirectFreeUsageOpen(peer: BuyerPeerView, conn: BuyerConnection, freeTierDelegations: string | null): void {

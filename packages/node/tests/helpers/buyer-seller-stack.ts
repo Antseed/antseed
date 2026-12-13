@@ -27,10 +27,8 @@ import { connectionPair, wireFrames } from './framed-connection.js';
 import type { PeerInfo } from '../../src/types/peer.js';
 import { identityFromPrivateKeyHex, type Identity } from '../../src/p2p/identity.js';
 import type { Provider } from '../../src/interfaces/seller-provider.js';
-import type { ServiceApiProtocol } from '../../src/types/service-api.js';
 import type { SerializedHttpRequest } from '../../src/types/http.js';
 import type { SpendingAuthPayload } from '../../src/types/protocol.js';
-import type { SellerSessionTracker } from '../../src/metering/seller-session-tracker.js';
 import { fakeChannelChain, type ChainChannel } from './fake-channel-chain.js';
 
 export type { ChainChannel };
@@ -44,7 +42,6 @@ function identity(): Identity {
 export interface Usage { promptTokens: number; cachedTokens: number; completionTokens: number }
 
 export interface BuyerSellerStackOptions {
-  sessionTracker?: SellerSessionTracker;
   /** What the seller bills by (its provider's pricing). */
   sellerPricing: Provider['pricing'];
   /** What the buyer's peer view announces (fields merged into the PeerInfo). */
@@ -55,12 +52,6 @@ export interface BuyerSellerStackOptions {
   maxReserveAmountUsdc: bigint;
   /** Services the seller offers besides `chat-model`. */
   extraServices?: string[];
-  /** Service API protocols advertised by the provider and peer (defaults to ['openai-chat-completions']). */
-  serviceApiProtocols?: ServiceApiProtocol[];
-  /** Optional streaming handler override for tests driving real SSE streams through SellerRequestHandler. */
-  handleRequestStream?: Provider['handleRequestStream'];
-  /** The seller's provider name, as the peer announces it (defaults to the helper's usual one). */
-  providerName?: string;
 }
 
 export interface BuyerSellerStack {
@@ -72,7 +63,6 @@ export interface BuyerSellerStack {
   reserve: ReturnType<typeof vi.fn>;
   chat(requestId: string, service?: string): SerializedHttpRequest;
   send(request: SerializedHttpRequest, options?: RequestExecutionOptions): ReturnType<BuyerRequestHandler['sendRequest']>;
-  sendStream(request: SerializedHttpRequest, options?: RequestExecutionOptions): ReturnType<BuyerRequestHandler['sendRequest']>;
   /** Lets the seller's NeedAuth prompts and the buyer's answers finish. */
   settle(): Promise<void>;
   /** Highest cumulative the buyer signed, per channel. */
@@ -85,7 +75,7 @@ export interface BuyerSellerStack {
 export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSellerStack {
   const directory = mkdtempSync(join(tmpdir(), 'antseed-buyer-seller-'));
   const service = 'chat-model';
-  const providerName = options.providerName ?? 'venice';
+  const providerName = 'venice';
   const buyerIdentity = identity();
   const sellerIdentity = identity();
   const buyerStore = new ChannelStore(join(directory, 'buyer'));
@@ -115,12 +105,11 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
   });
 
   const { usage } = options;
-  const protocols: ServiceApiProtocol[] = options.serviceApiProtocols ?? ['openai-chat-completions'];
   const provider: Provider = {
     name: providerName,
     services: [service, ...(options.extraServices ?? [])],
     pricing: options.sellerPricing,
-    serviceApiProtocols: Object.fromEntries([service, ...(options.extraServices ?? [])].map((s) => [s, protocols])),
+    serviceApiProtocols: Object.fromEntries([service, ...(options.extraServices ?? [])].map((s) => [s, ['openai-chat-completions']])),
     maxConcurrency: 8,
     getCapacity: () => ({ current: 0, max: 8 }),
     handleRequest: vi.fn(async (request: SerializedHttpRequest) => ({
@@ -138,7 +127,6 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
         },
       })),
     })),
-    ...(options.handleRequestStream ? { handleRequestStream: options.handleRequestStream } : {}),
   };
 
   const { buyerSide, sellerSide } = connectionPair();
@@ -149,7 +137,7 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
     void seller.handleCloseChannelRequest(buyerIdentity.peerId, payload, sellerPayment).then((result) => sellerPayment.sendCloseChannelResult(result));
   });
   const sellerHandler = new SellerRequestHandler({
-    identity: sellerIdentity, providers: [provider], sellerPaymentManager: seller, sessionTracker: options.sessionTracker ?? null,
+    identity: sellerIdentity, providers: [provider], sellerPaymentManager: seller, sessionTracker: null,
     channelsClient: seller.channelsClient, announcer: null, emit: () => false, resourceOwnershipStore: ownership,
   });
   const { mux: sellerProxy } = sellerHandler.handleConnection(sellerSide, buyerIdentity.peerId, sellerPayment, sellerVerification);
@@ -180,7 +168,7 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
     peerId: sellerIdentity.peerId,
     lastSeen: Date.now(),
     providers: [providerName],
-    providerServiceApiProtocols: { [providerName]: { services: { [service]: protocols } } },
+    providerServiceApiProtocols: { [providerName]: { services: { [service]: ['openai-chat-completions'] } } },
     ...options.announced,
   };
 
@@ -206,10 +194,6 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
   return {
     chain, sentAuths, reserve, chat,
     send: (request, requestOptions) => buyerHandler.sendRequest(peer, request, undefined, requestOptions),
-    sendStream: (request, requestOptions) => buyerHandler.sendRequest(peer, request, {
-      onResponseStart: () => {},
-      onResponseChunk: () => {},
-    }, requestOptions),
     settle: async () => {
       for (let round = 0; round < 4; round += 1) {
         await negotiator.drainPendingNeedAuth();
