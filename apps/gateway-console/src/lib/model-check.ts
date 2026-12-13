@@ -18,9 +18,15 @@ export function modelCheckLabel(check: ModelCheckView): string {
 }
 
 export function modelCheckTitle(check: ModelCheckView): string {
-  return check.verdict === 'diff'
-    ? `A verifier check failed for this seller here, so routing counts only ${Math.round(DIFF_ROUTING_SHARE * 100)}% of its reputation for it. ${check.auditUrl ? 'Open' : 'See'} the audit for the reason.`
-    : 'Auditors checked this seller and found it serves this model.'
+  if (check.verdict !== 'diff') return 'Auditors checked this seller and found it serves this model.'
+  const cut = `A verifier check failed for this seller here, so routing counts only ${Math.round(DIFF_ROUTING_SHARE * 100)}% of its reputation for it.`
+  // Pointed to the audit only when there is a link to it.
+  return check.auditUrl ? `${cut} Open the audit for the reason.` : cut
+}
+
+/** The trust figure's title for a model whose live DIFF cuts it, pointing to the audit only when there is a link to it. */
+export function trustCutTitle(trustScore: number, model: string, check: ModelCheckView | undefined): string {
+  return `Cut from ${Math.round(trustScore)}: a verifier check failed (DIFF) on ${model}${check?.auditUrl ? ' (open the audit for the reason)' : ''}`
 }
 
 /** The trust routing judges an offer by: the seller's score, cut to 10% by a live DIFF verdict. */

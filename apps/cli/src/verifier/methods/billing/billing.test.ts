@@ -19,6 +19,7 @@ import {
   billingCanaryInput,
   billingCost,
   billingFingerprint,
+  billingNeedsCrowd,
   billingPaidRequests,
   billingReferenceKept,
   billingReferencePlan,
@@ -42,8 +43,8 @@ import {
 import { REFERENCE_ROUTE_AMBIGUOUS } from '../tokens/tokenizer-precheck.js'
 import { BILLING_CHECK } from './method.js'
 import type { OutputRequestThinking } from '../shared/output-usage.js'
-import { SIGNED_REQUEST_TRIES, sendSignedRequest, signedExchange, waitUnlessStopped, type SignedSellerRequestV1 } from '../shared/signed-seller-request.js'
-import { MOCK_PRICES, answerBody, densityTokenizer, mockBuyerProxy, mockReferenceAsk, sellerWallet, type MockSellerBehaviour, type MockTokenizer } from './billing.test-support.js'
+import { SIGNED_REQUEST_TRIES, sendSignedRequest, signedExchange, signedRequestFailure, waitUnlessStopped, type SignedSellerRequestV1 } from '../shared/signed-seller-request.js'
+import { MOCK_PRICES, answerBody, densityTokenizer, mockBuyerProxy, mockPromptOf, mockReferenceAsk, mockSeller, sellerWallet, signExchange, type MockSellerBehaviour, type MockTokenizer } from './billing.test-support.js'
 
 const SERVICE = 'claude-sonnet-5'
 const GPT = 'gpt-5'
@@ -1800,4 +1801,271 @@ test('output suspects the reference cannot count once the prompt counts are in l
   assert.match(record.reason ?? '', /output suspects? could not be measured by the reference/)
   assert.deepEqual(record.judgement!.diffFindings, [])
   validateAudited(stored(record), { auditedPeerId: peerId })
+})
+
+/**
+ * A Messages seller on a host whose own 3,072-token prompt every request starts with, behind a buyer proxy: the first
+ * call of the n-th conversation to arrive reads `firstReads[n]` of it (a partial hit on a shared host prefix), every
+ * other call reads as the mock's exact prefix cache does. Each answer is signed with the usage it reports.
+ */
+function hostPrefixSeller(firstReads: readonly number[]) {
+  const wallet = sellerWallet()
+  const buyer = sellerWallet()
+  const host = mockSeller({ ...MESSAGES, preamble: 3_072 })
+  const conversations: string[] = []
+  const exchanges = new Map<string, ReturnType<typeof signExchange>>()
+  const fetchFn = (async (url: string | URL | Request, init?: RequestInit) => {
+    const headers = Object.fromEntries(new Headers(init?.headers).entries())
+    const requestId = headers['x-antseed-request-id']!
+    const path = new URL(String(url)).pathname
+    const body = init!.body as Uint8Array
+    const answer = host.serve(path, body)
+    const system = mockPromptOf(path, body)!.pieces[0]!.slice(0, 32)
+    const opener = !conversations.includes(system)
+    if (opener) conversations.push(system)
+    const partial = opener ? firstReads[conversations.length - 1] : undefined
+    const usage = answer.body['usage'] as Record<string, number>
+    if (partial !== undefined) {
+      const total = usage['input_tokens']! + usage['cache_creation_input_tokens']! + usage['cache_read_input_tokens']!
+      usage['cache_read_input_tokens'] = partial
+      usage['cache_creation_input_tokens'] = total - partial
+      usage['input_tokens'] = 0
+    }
+    const responseBytes = new TextEncoder().encode(JSON.stringify(answer.body))
+    exchanges.set(requestId, signExchange({
+      request: { requestId, method: 'POST', path, headers: { 'content-type': 'application/json', ...(headers['anthropic-version'] ? { 'anthropic-version': headers['anthropic-version'] } : {}) }, body },
+      response: { requestId, statusCode: answer.statusCode, headers: { 'content-type': 'application/json' }, body: responseBytes },
+      buyerPeerId: buyer.signer.address,
+      seller: wallet,
+      service: SERVICE,
+    }))
+    return new Response(responseBytes, {
+      status: answer.statusCode,
+      headers: {
+        'content-type': 'application/json',
+        'x-antseed-request-id': requestId,
+        'x-antseed-input-tokens': String(usage['input_tokens'] ?? 0),
+        'x-antseed-output-tokens': String(usage['output_tokens'] ?? 0),
+        'x-antseed-total-tokens': '0',
+        'x-antseed-input-usd-per-million': String(MOCK_PRICES.inputUsdPerMillion),
+        'x-antseed-output-usd-per-million': String(MOCK_PRICES.outputUsdPerMillion),
+        'x-antseed-cached-input-usd-per-million': String(MOCK_PRICES.cachedInputUsdPerMillion),
+        'x-antseed-estimated-cost-usd': '0.0001',
+        'x-antseed-token-source': 'usage',
+        'x-antseed-provider': 'mock',
+        'x-antseed-service': SERVICE,
+      },
+    })
+  }) as typeof fetch
+  const responseAuthReader: ResponseAuthReader = {
+    async waitForVerified({ requestId }) {
+      return exchanges.get(requestId) ?? { requestId, status: 'missing', responseAuth: null, signedPreimages: null, failureReason: 'no ResponseAuth' }
+    },
+    close() {},
+  }
+  let crowdCalls = 0
+  const run = () => runBilling({
+    ...NO_WAIT,
+    proxyBaseUrl: 'http://127.0.0.1:8390', peerId: wallet.peerId, service: SERVICE, responseAuthReader,
+    limiter: new ConcurrencyLimiter(4), fetchFn, protocols: MESSAGES.protocols,
+    // The host's prompt is counted by the reference, which never reads it from cache.
+    reference: async () => measureBillingReference({ ask: mockReferenceAsk({ preamble: 3_072, cachedRead: () => 0 }), ...NO_RETRY_WAIT }),
+    crowd: async () => {
+      crowdCalls += 1
+      throw new Error('the crowd is not asked in this test')
+    },
+  })
+  return { peerId: wallet.peerId, run, crowdCalls: () => crowdCalls }
+}
+
+test('partial hits on a shared host prefix bounded by a fresh full-edit read need no crowd, while a single opener read above the allowance still does', async () => {
+  const partial = hostPrefixSeller([1_536, 3_072, 3_072])
+  const record = await partial.run()
+  const openerReads = record.sessions.map((session) => session.calls.find((call) => call.call === 1)!.usage!.cachedRead).sort((a, b) => a - b)
+  assert.deepEqual(openerReads, [1_536, 3_072, 3_072])
+  const judgement = judgeBillingCanary({ ...billingCanaryInput(record), crowd: null })
+  const label = `${JSON.stringify(judgement.fixedPrefix)} ${JSON.stringify(judgement.findings)}`
+  assert.equal(judgement.fixedPrefix.fullEditRead, 3_072, label)
+  assert.equal(judgement.outcome, 'clean', label)
+  assert.equal(judgement.fixedPrefix.status, 'unverified', label)
+  assert.equal(judgement.fixedPrefix.boundedByFullEdit, true, label)
+  assert.equal(judgement.fixedPrefix.stableAcrossSessions, false, label)
+  assert.equal(billingNeedsCrowd(judgement), false, label)
+  // End to end: the crowd is never asked, and the record validates.
+  assert.equal(partial.crowdCalls(), 0, label)
+  assert.equal(record.outcome, 'clean', record.reason ?? '')
+  assert.equal(record.crowd, undefined)
+  validateAudited(stored(record), { auditedPeerId: partial.peerId })
+
+  // One opener alone above the allowance: whether the prefix is shared is unknown, so a backed reference decides it.
+  const single = hostPrefixSeller([0, 0, 3_072])
+  const lone = judgeBillingCanary({ ...billingCanaryInput(await single.run()), crowd: null })
+  const loneLabel = `${JSON.stringify(lone.fixedPrefix)} ${JSON.stringify(lone.findings)}`
+  assert.equal(lone.fixedPrefix.status, 'unverified', loneLabel)
+  assert.equal(lone.fixedPrefix.stableAcrossSessions, null, loneLabel)
+  assert.equal(billingNeedsCrowd(lone), true, loneLabel)
+  assert.equal(single.crowdCalls(), 1)
+
+  // The rules fingerprint pins the same: a bounded stable prefix, bounded partial hits and a stable prefix whose full
+  // edit was retried settle it; a single read, an unbounded prefix and an unbacked reference ask the crowd.
+  assert.deepEqual(billingFingerprint()['needsCrowd'], [false, false, false, true, true, true])
+})
+
+test('billing stores failure categories and validated HTTP statuses without raw error details, while keeping structured failures intact', async (t) => {
+  const assertNoRaw = (record: BillingV1, label: string): void => {
+    const json = JSON.stringify(record)
+    assert.ok(!json.includes('127.0.0.1'), `${label}: stored record must not contain 127.0.0.1`)
+    assert.ok(!json.includes('8377'), `${label}: stored record must not contain 8377`)
+    assert.ok(!json.includes('internal.auditor.local'), `${label}: stored record must not contain internal.auditor.local`)
+  }
+  const unusedResponseAuth: ResponseAuthReader = {
+    async waitForVerified({ requestId }) {
+      return { requestId, status: 'missing', responseAuth: null, signedPreimages: null, failureReason: 'ResponseAuth is not verified' }
+    },
+    close() {},
+  }
+  const fixedPeerId = '11'.repeat(20)
+  const fixedSeed = '0123456789abcdef'
+  const fixedNonces = { g1: '1111111111111111', g2: '2222222222222222', x1: '3333333333333333' } as const
+  const fixedSalts = { g1: 'aa'.repeat(16), g2: 'bb'.repeat(16), x1: 'cc'.repeat(16) } as const
+  const deterministic = {
+    nonce: (id: 'g1' | 'g2' | 'x1') => fixedNonces[id],
+    requestIdSalt: (id: 'g1' | 'g2' | 'x1') => fixedSalts[id],
+  }
+
+  await t.test('reference asks throwing connection and URL fetch errors store clean categories with zero raw details', async () => {
+    for (const [label, error] of [
+      ['ref-econnrefused', new Error('connect ECONNREFUSED 127.0.0.1:8377')],
+      ['ref-fetch-url', new Error('fetch failed: https://internal.auditor.local:8443/v1/messages')],
+    ] as const) {
+      const logged: string[] = []
+      const record = await runBilling({
+        ...NO_WAIT, ...deterministic,
+        proxyBaseUrl: 'http://127.0.0.1:8390', peerId: fixedPeerId, service: SERVICE, responseAuthReader: unusedResponseAuth,
+        limiter: new ConcurrencyLimiter(4), protocols: MESSAGES.protocols,
+        reference: () => measureBillingReference({
+          ask: async () => { throw error },
+          seed: fixedSeed,
+          ...NO_RETRY_WAIT,
+          onRawFailure: (detail) => logged.push(detail),
+        }),
+      })
+      assert.equal(record.outcome, 'inconclusive', label)
+      assertNoRaw(record, label)
+      assert.equal(record.reference.failure, 'the reference could not be asked: connection failed', label)
+      assert.equal(record.reason, 'no reference to compare with: the reference could not be asked: connection failed', label)
+      assert.ok(logged.some((line) => line.includes(error.message)), `${label}: local log receives raw detail`)
+      validateAudited(stored(record), { auditedPeerId: fixedPeerId })
+    }
+
+    // Per-ask reference HTTP error body also stores only the validated HTTP status.
+    const refHttpLogged: string[] = []
+    const refHttp = await measureBillingReference({
+      seed: fixedSeed,
+      ...NO_RETRY_WAIT,
+      ask: async (bodies) => ({
+        upstream: null,
+        results: bodies.map(() => ({
+          inputTokens: null,
+          cachedRead: null,
+          provider: null,
+          failure: 'reference endpoint 503: upstream https://internal.auditor.local:8443/v1/messages failed',
+        })),
+      }),
+      onRawFailure: (detail) => refHttpLogged.push(detail),
+    })
+    assert.equal(refHttp.failure, 'the reference answered HTTP 503')
+    assert.ok(!JSON.stringify(refHttp).includes('internal.auditor.local'))
+    assert.ok(refHttpLogged.some((line) => line.includes('internal.auditor.local')))
+  })
+
+  await t.test('seller asks failing with ECONNREFUSED store connection failed and keep signedRequestFailure may-pass', async () => {
+    const logged: string[] = []
+    const connRecord = await runBilling({
+      ...NO_WAIT, ...deterministic,
+      proxyBaseUrl: 'http://127.0.0.1:8390', peerId: fixedPeerId, service: SERVICE, responseAuthReader: unusedResponseAuth,
+      limiter: new ConcurrencyLimiter(4), protocols: MESSAGES.protocols,
+      reference: () => measureBillingReference({ ask: mockReferenceAsk(), seed: fixedSeed, ...NO_RETRY_WAIT }),
+      fetchFn: async () => { throw new Error('connect ECONNREFUSED 127.0.0.1:8377') },
+      onRawFailure: (detail) => logged.push(detail),
+    })
+    assert.equal(connRecord.outcome, 'inconclusive')
+    assert.ok(connRecord.sessions.length > 0 && connRecord.sessions[0]!.calls.length > 0)
+    const connCall = connRecord.sessions[0]!.calls[0]!
+    assertNoRaw(connRecord, 'seller-econnrefused')
+    assert.equal(connCall.failureReason, 'connection failed')
+    assert.equal(signedRequestFailure(connCall), 'may-pass')
+    assert.ok(logged.some((line) => line.includes('127.0.0.1:8377')), 'local log receives raw connection detail')
+    validateAudited(stored(connRecord), { auditedPeerId: fixedPeerId })
+  })
+
+  await t.test('seller asks returning HTTP 503 with an upstream URL body store only the validated HTTP status', async () => {
+    const logged: string[] = []
+    const http503Record = await runBilling({
+      ...NO_WAIT, ...deterministic,
+      proxyBaseUrl: 'http://127.0.0.1:8390', peerId: fixedPeerId, service: SERVICE, responseAuthReader: unusedResponseAuth,
+      limiter: new ConcurrencyLimiter(4), protocols: MESSAGES.protocols,
+      reference: () => measureBillingReference({ ask: mockReferenceAsk(), seed: fixedSeed, ...NO_RETRY_WAIT }),
+      fetchFn: async () => new Response('upstream https://internal.auditor.local:8443/v1/chat failed', {
+        status: 503, headers: { 'retry-after': '0' },
+      }),
+      onRawFailure: (detail) => logged.push(detail),
+    })
+    assert.equal(http503Record.outcome, 'inconclusive')
+    const http503Call = http503Record.sessions[0]!.calls[0]!
+    assert.equal(http503Call.statusCode, 503)
+    assertNoRaw(http503Record, 'seller-http-503')
+    assert.equal(http503Call.failureReason, 'the seller answered HTTP 503')
+    assert.equal(signedRequestFailure(http503Call), 'may-pass')
+    assert.ok(logged.some((line) => line.includes('internal.auditor.local:8443')), 'local log receives raw HTTP body')
+    validateAudited(stored(http503Record), { auditedPeerId: fixedPeerId })
+  })
+
+  await t.test('HTTP 400 breakpoints and thinking refusals preserve status 400 and fallback while stripping raw error body text', async () => {
+    const refusalAudit = await audit({ behaviour: CHAT_CLAUDE }, {
+      thinking: { suppression: { overrides: { enable_thinking: false } }, unsuppressed: false },
+      fetch: (proxy) => async (url, init) => {
+        const body = init?.body ? new TextDecoder().decode(init.body as Uint8Array) : ''
+        if (body.includes('cache_control')) {
+          return new Response('upstream https://internal.auditor.local:8443/v1/chat rejected cache_control', {
+            status: 400, headers: { 'content-type': 'text/plain' },
+          })
+        }
+        if (body.includes('enable_thinking')) {
+          return new Response('upstream https://internal.auditor.local:8443/v1/chat rejected enable_thinking', {
+            status: 400, headers: { 'content-type': 'text/plain' },
+          })
+        }
+        return proxy.fetchFn(url, init)
+      },
+    })
+    assert.equal(refusalAudit.record.outcome, 'clean', refusalAudit.record.reason ?? '')
+    assert.equal(refusalAudit.record.sessions[0]!.breakpointsDropped, true)
+    assert.equal(refusalAudit.record.sessions[0]!.refused?.statusCode, 400)
+    assert.equal(refusalAudit.record.thinkingRefused?.statusCode, 400)
+    const refusalJson = JSON.stringify(refusalAudit.record)
+    assert.ok(!refusalJson.includes('127.0.0.1'), 'breakpoints-and-thinking-refused-400: stored record must not contain 127.0.0.1')
+    assert.ok(!refusalJson.includes('internal.auditor.local'), 'breakpoints-and-thinking-refused-400: stored record must not contain internal.auditor.local')
+    assert.ok(!JSON.stringify([refusalAudit.record.sessions[0]!.refused, refusalAudit.record.thinkingRefused]).includes('8443'))
+    assert.equal(refusalAudit.record.sessions[0]!.refused?.failureReason, 'the seller answered HTTP 400')
+    assert.equal(refusalAudit.record.thinkingRefused?.failureReason, 'the seller answered HTTP 400')
+    assert.equal(signedRequestFailure(refusalAudit.record.sessions[0]!.refused!), 'refused')
+    assert.equal(signedRequestFailure(refusalAudit.record.thinkingRefused!), 'refused')
+    validateAudited(stored(refusalAudit.record), { auditedPeerId: refusalAudit.peerId })
+  })
+
+  await t.test('stopped audit preserves structured stop reasons cleanly', async () => {
+    const stopped = new AbortController()
+    stopped.abort()
+    const stoppedRecord = await runBilling({
+      ...NO_WAIT, ...deterministic,
+      proxyBaseUrl: 'http://127.0.0.1:8390', peerId: fixedPeerId, service: SERVICE, responseAuthReader: unusedResponseAuth,
+      limiter: new ConcurrencyLimiter(4), protocols: MESSAGES.protocols,
+      reference: () => measureBillingReference({ ask: mockReferenceAsk(), seed: fixedSeed, ...NO_RETRY_WAIT }),
+      signal: stopped.signal,
+    })
+    assert.equal(stoppedRecord.outcome, 'inconclusive')
+    assert.equal(stoppedRecord.reason, 'the audit was stopped before the billing check started')
+    validateAudited(stored(stoppedRecord), { auditedPeerId: fixedPeerId })
+  })
 })

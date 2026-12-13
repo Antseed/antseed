@@ -411,10 +411,17 @@ export interface MethodRun {
 export interface MethodEnv {
   model: string
   /**
-   * The crowd: the model's sellers the buyer would audit in this run, whether or not the run audits them. One entry
-   * per peer, with the APIs it advertises for the service when it announces any. Listed when a test asks for it.
+   * The Chat-route crowd (the tokenizer pre-check, the input overhead check and the echo check): the model's sellers
+   * the buyer would audit in this run, whether or not the run audits them, each held to the cap on the offer those
+   * Chat requests are asked on. One entry per peer, with the APIs it advertises for the service when it announces any.
+   * Listed when a test asks for it.
    */
   readonly sellers: ReadonlyArray<{ peerId: string; service: string; protocols?: readonly string[] }>
+  /**
+   * The billing check's crowd, asked in each seller's own API: the same sellers, less those whose native offer (the one
+   * those probes pay) is invalid or above the cap. Absent where no run lists it apart; then `sellers` stands for it.
+   */
+  readonly billingSellers?: ReadonlyArray<{ peerId: string; service: string; protocols?: readonly string[] }>
   /** How a request reaches a seller with its signed bytes captured (`sendSignedRequest`); the limiter is the questions'. */
   seller: Required<Pick<SignedSellerRequestInput, 'proxyBaseUrl' | 'responseAuthReader' | 'limiter' | 'requestTimeoutMs'>> & {
     /** The buyer's spend feed, read-only, when it can be opened: what the billing check compares payments with. */

@@ -26,7 +26,8 @@ import {
   type VerifierProbePath,
 } from '../shared/signed-seller-request.js'
 import { REFERENCE_ROUTE_AMBIGUOUS, REFERENCE_TIME_LIMIT_MS, CROWD_TIME_LIMIT_MS } from '../tokens/tokenizer-precheck.js'
-import { asError, peerComparisonKey, untilAbortedOr } from '../../utils.js'
+import { logRawFailure, rawErrorDetail, sanitizeReferenceError, sanitizeReferenceFailure, sanitizeSellerRequest } from '../shared/stored-failure.js'
+import { peerComparisonKey, untilAbortedOr } from '../../utils.js'
 import {
   BILLING_RULE,
   billingJudgeFingerprint,
@@ -44,6 +45,7 @@ import {
   type BillingRule,
   type CacheFindingCode,
   type CacheVerdict,
+  type FixedPrefixExoneration,
 } from './billing-judge.js'
 import {
   NONCE_PREFIX_MAX_CHARS,
@@ -483,24 +485,25 @@ function evaluateKeptFormulas(formulas: ReadonlyMap<string, PromptFormula>, coun
 
 /** Each partial edit's reference count of its unchanged prefix (`BillingReferencePlan.keptFormulas`); empty without counts. */
 export function billingReferenceKept(reference: BillingReferenceV1, rule: BillingRule = BILLING_RULE): Map<string, number> {
-  return billingReferenceKeptFromPlan(reference, billingReferencePlan(billingSkeleton(reference.seed, rule), rule))
-}
-
-/** Each partial edit's count of its unchanged prefix against a plan already built (`billingReferenceKept`). */
-function billingReferenceKeptFromPlan(reference: Pick<BillingReferenceV1, 'asks' | 'ambiguous'>, plan: BillingReferencePlan): Map<string, number> {
-  const { counts } = readReferenceCounts(reference, plan)
-  return counts ? evaluateKeptFormulas(plan.keptFormulas, counts) : new Map()
+  return referenceMapsFromPlan(reference, billingReferencePlan(billingSkeleton(reference.seed, rule), rule)).keptPrompts
 }
 
 /** Each planned call's reference count, by `<session>#<call>`; empty without counts. */
 export function billingReferencePrompts(reference: BillingReferenceV1, rule: BillingRule = BILLING_RULE): Map<string, number> {
-  return billingReferencePromptsFromPlan(reference, billingReferencePlan(billingSkeleton(reference.seed, rule), rule))
+  return referenceMapsFromPlan(reference, billingReferencePlan(billingSkeleton(reference.seed, rule), rule)).prompts
 }
 
-/** Each planned call's reference count against a plan already built (`billingReferencePrompts`). */
-function billingReferencePromptsFromPlan(reference: Pick<BillingReferenceV1, 'asks' | 'ambiguous'>, plan: BillingReferencePlan): Map<string, number> {
+/**
+ * Against a plan already built, from one read of the reference's counts: each planned call's count (`prompts`, above 0)
+ * and each partial edit's count of its unchanged prefix (`keptPrompts`, not below 0). Both empty without counts.
+ */
+function referenceMapsFromPlan(
+  reference: Pick<BillingReferenceV1, 'asks' | 'ambiguous'>,
+  plan: BillingReferencePlan,
+): { prompts: Map<string, number>; keptPrompts: Map<string, number> } {
   const { counts } = readReferenceCounts(reference, plan)
-  return counts ? evaluatePromptFormulas(plan.formulas, counts) : new Map()
+  if (!counts) return { prompts: new Map(), keptPrompts: new Map() }
+  return { prompts: evaluatePromptFormulas(plan.formulas, counts), keptPrompts: evaluateKeptFormulas(plan.keptFormulas, counts) }
 }
 
 /**
@@ -515,6 +518,8 @@ export async function measureBillingReference(input: {
   timeLimitMs?: number
   /** The wait before an ask that counted no input is sent again. */
   retryDelayMs?: number
+  /** Receives raw request errors for the local run log only; never stored in evidence. */
+  onRawFailure?: (detail: string) => void
 }): Promise<BillingReferenceV1> {
   const rule = input.rule ?? BILLING_RULE
   const seed = input.seed ?? billingNonce(randomUUID())
@@ -541,9 +546,13 @@ export async function measureBillingReference(input: {
     })
     const ambiguous = asked.oneProvider === false && asks.every((ask) => ask.provider === null)
     const stored: BillingReferenceV1 = { upstream: asked.upstream, seed, asks, ...(ambiguous ? { ambiguous: true as const } : {}), count: null, firstCallCached: 0, failure: null }
-    return withReferenceCount(stored, plan, asked.results.find((result) => result.failure)?.failure ?? null)
+    const counted = withReferenceCount(stored, plan, null)
+    if (counted.count !== null || ambiguous) return counted
+    const rawAskFailure = asked.results.find((result) => result.failure)?.failure ?? null
+    const safeAskFailure = rawAskFailure !== null ? sanitizeReferenceFailure(rawAskFailure, { onRawFailure: input.onRawFailure }) : null
+    return { ...counted, failure: safeAskFailure ?? counted.failure }
   } catch (error) {
-    return empty(`the reference could not be asked: ${asError(error).message}`)
+    return empty(sanitizeReferenceError(error, { onRawFailure: input.onRawFailure }))
   }
 }
 
@@ -849,11 +858,13 @@ function signedRetry(
 }
 
 /** Whether a judgement rests on a reference only the crowd can back: the check then asks the model's other sellers. */
-export function billingNeedsCrowd(judgement: BillingJudgement): boolean {
+export function billingNeedsCrowd(judgement: Pick<BillingJudgement, 'findings' | 'fixedPrefix'>): boolean {
   const prefix = judgement.fixedPrefix
-  // A prefix the same in every session and within the full-edit read stays allowed whatever the crowd says, and so
-  // does one the same in every session whose only full-edit observation a retry took away.
-  const settled = (prefix.boundedByFullEdit === true || prefix.fullEditRetried === true) && prefix.stableAcrossSessions === true
+  // A prefix within the full-edit read whose first-call reads are either stable or partial hits on a shared host
+  // prefix stays allowed whatever the crowd says, and so does a stable prefix whose only full-edit observation a
+  // retry took away.
+  const settled = (prefix.boundedByFullEdit === true && prefix.stableAcrossSessions !== null)
+    || (prefix.fullEditRetried === true && prefix.stableAcrossSessions === true)
   return judgement.findings.some((finding) => finding.code === 'REFERENCE_NOT_BACKED')
     || (prefix.status === 'unverified' && prefix.coveredByExtraInput === false && !settled)
 }
@@ -915,7 +926,7 @@ const newCall = (planned: BillingPlannedCall, variant: BillingProbeVariant, gapS
  * Never rejects.
  */
 async function sendCall(
-  input: SellerAskInput & { extraHeaders?: Readonly<Record<string, string>> },
+  input: SellerAskInput & { extraHeaders?: Readonly<Record<string, string>>; onRawFailure?: (detail: string) => void },
   record: BillingCallV1,
   request: ReturnType<typeof buildBillingRequest>,
   /** Called each time a try leaves the limiter for the seller. */
@@ -923,7 +934,7 @@ async function sendCall(
 ): Promise<BillingCallV1> {
   const body = new TextEncoder().encode(JSON.stringify(request.body))
   const extraHeaders = { ...input.extraHeaders, [NATIVE_PROTOCOL_ONLY_HEADER]: '1', ...request.headers }
-  return sendSignedRequest({ ...input, path: request.path, extraHeaders, ...(onSend ? { onSend } : {}) }, body, record, {
+  const sent = await sendSignedRequest({ ...input, path: request.path, extraHeaders, ...(onSend ? { onSend } : {}) }, body, record, {
     reset: (call) => {
       call.usage = null
       freeAllowanceCalls.delete(call)
@@ -941,6 +952,11 @@ async function sendCall(
       return call.usage === null ? 'the response the seller signed has no usage the billing check can read' : null
     },
   })
+  return sanitizeSellerRequest(sent, {
+    stopped: (input.clock?.signal ?? input.signal)?.aborted === true,
+    onRawFailure: input.onRawFailure,
+    label: `seller ${input.peerId}`,
+  })
 }
 
 /** The session (or crowd vote) a planned call is sent under: its ID, nonce and request ID secret. */
@@ -955,7 +971,7 @@ interface BillingSessionIdentity {
  * the call sends (`billingProbeRequestId`), the body written for `input.service`. Never rejects.
  */
 function sendPlannedCall(
-  input: SellerAskInput & { extraHeaders?: Readonly<Record<string, string>> },
+  input: SellerAskInput & { extraHeaders?: Readonly<Record<string, string>>; onRawFailure?: (detail: string) => void },
   session: BillingSessionIdentity,
   plannedCall: BillingPlannedCall,
   call: BillingCallV1,
@@ -1030,6 +1046,8 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
   nonce?: (session: BillingSessionId) => string
   /** Seeds the sessions' request ID secrets (`newRequestIdSalt`); random by default. */
   requestIdSalt?: (session: BillingSessionId) => string
+  /** Receives raw request errors for the local run log only; never stored in evidence. */
+  onRawFailure?: (detail: string) => void
 }): Promise<BillingV1> {
   const rule = input.rule ?? BILLING_RULE
   const stop = input.clock?.signal ?? input.signal
@@ -1041,7 +1059,10 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
   // A Chat setting: calls in another API carry none, so the record (and the crowd vote) names none.
   const thinking = carriesThinking(variant) ? (input.thinking ?? null) : null
   const pricing = input.pricing ?? null
-  const reference = await input.reference()
+  const rawReference = await input.reference()
+  const reference: BillingReferenceV1 = rawReference.count === null && rawReference.failure !== null
+    ? { ...rawReference, failure: sanitizeReferenceFailure(rawReference.failure, { onRawFailure: input.onRawFailure, asks: rawReference.asks }) }
+    : rawReference
   const record: BillingV1 = {
     rule, outcome: 'inconclusive', reason: null, service: input.service, protocols, variant, pricing, thinking,
     // Calls that carry no thinking setting (Messages, Responses) leave the seller's reasoning as it is, as does a setting
@@ -1055,8 +1076,7 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
   }
   const skeleton = billingSkeleton(reference.seed, rule)
   const plan = billingReferencePlan(skeleton, rule)
-  const prompts = billingReferencePromptsFromPlan(reference, plan)
-  const keptPrompts = billingReferenceKeptFromPlan(reference, plan)
+  const { prompts, keptPrompts } = referenceMapsFromPlan(reference, plan)
   const sellerInput: SellerAskInput & { extraHeaders?: Record<string, string> } = {
     ...input,
     ...(stop ? { signal: stop } : {}),
@@ -1146,7 +1166,9 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
   if (suspects.length > 0 && input.askAnswers && !stop?.aborted) {
     // A wait on the reference, not on the seller: off the audit's total time.
     const askAnswers = input.askAnswers
-    record.answers = await runOffClock(input.clock, () => measureAnswers(askAnswers, record, suspects, { stop, retryDelayMs: input.retryDelayMs ?? REFERENCE_RETRY_DELAY_MS }))
+    record.answers = await runOffClock(input.clock, () => measureAnswers(askAnswers, record, suspects, {
+      stop, retryDelayMs: input.retryDelayMs ?? REFERENCE_RETRY_DELAY_MS, onRawFailure: input.onRawFailure,
+    }))
     applyAnswers(record, plan)
     judgement = judgeBillingCanary(billingCanaryInput(record), rule)
   }
@@ -1157,6 +1179,9 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
       record.crowd = await runOffClock(input.clock, () => ask(reference))
       judgement = judgeBillingCanary(billingCanaryInput(record), rule)
     } catch (error) {
+      if (!(error instanceof BillingCrowdIncomplete)) {
+        logRawFailure({ onRawFailure: input.onRawFailure, label: 'crowd' }, rawErrorDetail(error))
+      }
       const requests = error instanceof BillingCrowdIncomplete ? error.requests : []
       if (requests.length > 0) record.crowdRequests = requests
     }
@@ -1223,7 +1248,7 @@ async function measureAnswers(
   ask: BillingReferenceAsk,
   record: BillingV1,
   suspects: readonly string[],
-  options: { stop: AbortSignal | undefined; retryDelayMs: number },
+  options: { stop: AbortSignal | undefined; retryDelayMs: number; onRawFailure?: (detail: string) => void },
 ): Promise<BillingAnswerAskV1[]> {
   const texts = suspects.map((id) => ({ id, text: callById(record, id)?.usage?.visibleText ?? '' }))
   const limit = AbortSignal.any([AbortSignal.timeout(REFERENCE_TIME_LIMIT_MS), ...(options.stop ? [options.stop] : [])])
@@ -1236,7 +1261,8 @@ async function measureAnswers(
       const result = asked?.results[index]
       return { id, text, inputTokens: result && countsInput(result) ? result.inputTokens : null, provider: result?.provider ?? null }
     })
-  } catch {
+  } catch (error) {
+    logRawFailure({ onRawFailure: options.onRawFailure, label: 'answer reference' }, rawErrorDetail(error))
     return texts.map(({ id, text }) => ({ id, text, inputTokens: null, provider: null }))
   }
 }
@@ -1309,6 +1335,8 @@ export function createBillingScreen<Settings>(input: BillingTiming & {
   crowdTimeLimitMs?: number
   /** Told once when an accusation stands on a reference the model's other sellers do not back. */
   onUnbacked?: (crowd: BillingCrowdV1, reference: number) => void
+  /** Receives raw request errors for the local run log only; never stored in evidence. */
+  onRawFailure?: (detail: string) => void
 }): BillingScreen<Settings> {
   const rule = input.rule ?? BILLING_RULE
   const key = (seller: Pick<BillingSeller, 'peerId'>): string => peerComparisonKey(seller.peerId)
@@ -1338,7 +1366,10 @@ export function createBillingScreen<Settings>(input: BillingTiming & {
           const nonce = billingNonce(randomUUID())
           const requestIdSalt = newRequestIdSalt()
           const planned = billingSessionCalls(skeleton, 'g1', nonce, rule)[0]!
-          const asking = sellerAskInput(input, { ...other, serviceAliases: other.serviceAliases ?? seller.serviceAliases }, { signal: limit })
+          const asking = {
+            ...sellerAskInput(input, { ...other, serviceAliases: other.serviceAliases ?? seller.serviceAliases }, { signal: limit }),
+            ...(input.onRawFailure ? { onRawFailure: input.onRawFailure } : {}),
+          }
           // Asked in its own API, so the buyer proxy sends the request as the check wrote it and translates nothing. Each
           // request counts the tries that left the limiter: one still waiting for a slot is never sent.
           const sent: Array<{ call: BillingCallV1; dispatched: number }> = []
@@ -1389,6 +1420,7 @@ export function createBillingScreen<Settings>(input: BillingTiming & {
         crowd,
         spendReader: input.spendReader ?? null,
         ...(input.spendTag ? { spendTag: input.spendTag } : {}),
+        ...(input.onRawFailure ? { onRawFailure: input.onRawFailure } : {}),
         // This seller's first call is its vote for the others, unless one is known already: published as it leaves, so
         // a crowd that needs it meanwhile waits for it instead of asking the seller again.
         onFirstCallStart: (pending) => {
@@ -1655,8 +1687,7 @@ export function validateBilling(
     if (record.judgement !== null || record.outcome !== 'inconclusive') throw new Error(`billing check outcome ${record.outcome} does not follow from a missing reference (inconclusive)`)
     return
   }
-  const prompts = billingReferencePromptsFromPlan(reference, plan)
-  const keptPrompts = billingReferenceKeptFromPlan(reference, plan)
+  const { prompts, keptPrompts } = referenceMapsFromPlan(reference, plan)
   // Sessions: a prefix of the plan, each a prefix of its calls.
   if (record.sessions.length > BILLING_SESSIONS.length) throw new Error('billing check sent more sessions than the rule has')
   const nonces = new Set<string>([reference.seed])
@@ -1898,6 +1929,29 @@ export function isBillingRecord(value: unknown): value is BillingV1 {
 
 // ── rules fingerprint ────────────────────────────────────────────────────────────────────────────────────────────
 
+/** An unverified prefix billed as no extra input, with the given conditions, for `needsCrowd`. */
+function sampleCrowdNeed(
+  conditions: Pick<FixedPrefixExoneration, 'boundedByFullEdit' | 'stableAcrossSessions' | 'fullEditRetried'>,
+  findings: BillingFindingCode[] = [],
+): Pick<BillingJudgement, 'findings' | 'fixedPrefix'> {
+  return {
+    findings: findings.map((code) => ({ code, calls: [], detail: '' })),
+    fixedPrefix: {
+      status: 'unverified', honestFixedPrefix: 3_072, allowance: 1_024, fullEditRead: conditions.boundedByFullEdit === null ? null : 3_072,
+      coveredByExtraInput: false, calls: ['g0#1', 'g1#1', 'x1#1'], ...conditions,
+    },
+  }
+}
+
+const SAMPLE_CROWD_NEEDS: ReadonlyArray<Pick<BillingJudgement, 'findings' | 'fixedPrefix'>> = [
+  sampleCrowdNeed({ boundedByFullEdit: true, stableAcrossSessions: true }),
+  sampleCrowdNeed({ boundedByFullEdit: true, stableAcrossSessions: false }),
+  sampleCrowdNeed({ boundedByFullEdit: null, stableAcrossSessions: true, fullEditRetried: true }),
+  sampleCrowdNeed({ boundedByFullEdit: true, stableAcrossSessions: null }),
+  sampleCrowdNeed({ boundedByFullEdit: null, stableAcrossSessions: true }),
+  sampleCrowdNeed({ boundedByFullEdit: true, stableAcrossSessions: true }, ['REFERENCE_NOT_BACKED']),
+]
+
 /**
  * The check's block of the rules fingerprint: its rule, the judge's own block, and what this module gives for fixed
  * inputs: the skeleton's plan (its calls, edits and reference asks for a fixed seed), the variant each set of
@@ -1924,6 +1978,9 @@ export function billingFingerprint(): Record<string, unknown> {
   return {
     rule: BILLING_RULE,
     judge: billingJudgeFingerprint(),
+    // Whether a judgement asks the crowd: a bounded stable prefix, bounded partial hits and a stable prefix whose full
+    // edit was retried do not; a single read above the allowance, an unbounded prefix and an unbacked reference do.
+    needsCrowd: SAMPLE_CROWD_NEEDS.map(billingNeedsCrowd),
     maxTokens: BILLING_MAX_TOKENS,
     referenceMaxTokens: REFERENCE_MAX_TOKENS,
     base: [BASE_SYSTEM, BASE_USER, ANSWER_LEAD],

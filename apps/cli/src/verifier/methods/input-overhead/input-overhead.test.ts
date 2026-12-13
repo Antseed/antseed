@@ -10,6 +10,7 @@ import { flaggingChecks, passedChecks, type AuditCheckId } from '../../audit-che
 import { ConcurrencyLimiter, type AuditTaskLimiter } from '../../audit-concurrency.js'
 import { settleAuditVerdict } from '../../close-call.js'
 import { validateAuditMatchesSummary } from '../../model-audit.js'
+import { createReferenceRequestLimiter } from '../../model-reference.js'
 import type { ModelVerificationTargetResult } from '../../model-run.js'
 import type { ResponseAuthReader } from '../../response-auth-reader.js'
 import { CONFIRMATION_MIN_DELAY_SECONDS, decide, type FirstFlag } from '../../same-check.js'
@@ -17,8 +18,9 @@ import { MODEL_TOKENIZER, PEER_ID, SERVICE, audit, referenceAsk, signedRecord, s
 import { fixedSequence, type TokenizerPrecheckV1 } from '../tokens/tokenizer-precheck.js'
 import type { SellerClock } from '../shared/seller-clock.js'
 import { totalClock } from '../shared/seller-clock.test-support.js'
-import { SIGNED_REQUEST_TRIES, waitUnlessStopped } from '../shared/signed-seller-request.js'
+import { SIGNED_REQUEST_TRIES, signedRequestFailure, waitUnlessStopped } from '../shared/signed-seller-request.js'
 import { ORDINARY_DOCUMENT_SHAPES, ordinaryDocumentSections } from '../shared/ordinary-text.js'
+import { sanitizeSellerRequest } from '../shared/stored-failure.js'
 import {
   INPUT_OVERHEAD_RULE,
   createInputOverheadScreen,
@@ -33,6 +35,7 @@ import {
   measureInputOverheadReference,
   overLine,
   referenceCount,
+  runInputOverhead,
   summarizeInputOverhead,
   validateInputOverhead,
   withinLine,
@@ -542,7 +545,7 @@ test('without a reference count of the long text, a seller is inconclusive and i
   })
   const { record } = await sellers.check('a')
   assert.equal(record.outcome, 'inconclusive')
-  assert.match(record.reason!, /no reference to compare with: refused/)
+  assert.match(record.reason!, /no reference to compare with: request failed/)
   assert.equal(sellers.longAsks('a'), 0)
   valid(record, 'a')
 })
@@ -942,4 +945,323 @@ test('concurrent crowds waiting on a seller\'s vote that fails share one replace
   assert.ok(replacements.length >= 2, JSON.stringify(records.map(({ record }) => record.crowd?.counts)))
   assert.equal(new Set(replacements.map((backer) => JSON.stringify(backer.request.requestIds))).size, 1, 'the waiting crowds tallied different answers of c')
   for (const { peer, record } of records) valid(record, peer)
+})
+
+test('input overhead crowd vote uses the smallest over-line ask regardless of ask order in both run and validator', async () => {
+  const shifted = (delta: number) => (content: string): number => referenceCount7(content) + delta
+  const run = async (asks: number[]) => {
+    const sellers = market({ a: longAsks(...asks.map(shifted)), b: referenceCount7, c: shifted(1_500) })
+    return (await sellers.check('a')).record
+  }
+  // An ask under the line beside one over it, in both orders.
+  const underFirst = await run([-1_250, 1_500])
+  const overFirst = await run([1_500, -1_250])
+  for (const record of [underFirst, overFirst]) {
+    assert.equal(record.outcome, 'inconclusive', record.reason ?? '')
+    assert.equal(record.crowd!.agree, 1)
+    assert.equal(record.crowd!.largestGroup, 2)
+    assert.equal(record.crowd!.outvoted, true)
+    valid(record, 'a')
+  }
+  // Each run writes its own long text, so the votes are compared as offsets from that run's reference count.
+  const offsets = (record: InputOverheadV1) => record.crowd!.counts.map((count) => (count === null ? null : count - record.reference.count!))
+  assert.deepEqual(offsets(underFirst), offsets(overFirst))
+  assert.deepEqual(offsets(underFirst), [0, 1_500, 1_500])
+  // Two different asks over the line, in both orders: the smaller one is the seller's vote.
+  const largerFirst = await run([2_500, 1_500])
+  const smallerFirst = await run([1_500, 2_500])
+  for (const record of [largerFirst, smallerFirst]) {
+    assert.equal(record.outcome, 'inconclusive', record.reason ?? '')
+    assert.equal(record.crowd!.outvoted, true)
+    valid(record, 'a')
+  }
+  assert.deepEqual(offsets(largerFirst), offsets(smallerFirst))
+  assert.deepEqual(offsets(largerFirst), [0, 1_500, 1_500])
+})
+
+test('measureInputOverheadReference cancels queued reference requests when its deadline expires so none are dispatched after capacity frees', async () => {
+  const limiter = createReferenceRequestLimiter(
+    { referenceMaxConcurrentRequests: 1, referenceMaxConcurrentRequestsPerModel: 1 } as never,
+    { newAccountMinimumRequestIntervalMs: 1 },
+  )
+  let release: () => void = () => {}
+  const blocker = new Promise<void>((resolve) => { release = resolve })
+  // Other work holds the only slot of the reference's limiter.
+  const holding = limiter.run('model', () => blocker)
+  let dispatched = 0
+  let receivedSignal: AbortSignal | undefined
+  const result = await measureInputOverheadReference({
+    timeLimitMs: 30,
+    ask: async (contents, signal) => {
+      receivedSignal = signal
+      const results = await Promise.all(contents.map(() => limiter.run('model', async () => {
+        dispatched += 1
+        return { inputTokens: 1_000, provider: 'maker', failure: null }
+      }, signal)))
+      return { upstream: { kind: 'test' }, results }
+    },
+  })
+  assert.equal(result.count, null)
+  assert.match(result.failure ?? '', /within 30ms/)
+  assert.equal(receivedSignal?.aborted, true)
+  release()
+  await holding
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(dispatched, 0, 'a queued reference request was dispatched after the deadline')
+})
+
+test('input overhead stores failure categories and validated HTTP statuses without raw error details, while keeping structured failures intact', async (t) => {
+  const assertNoRaw = (record: InputOverheadV1, label: string): void => {
+    const json = JSON.stringify(record)
+    assert.ok(!json.includes('127.0.0.1'), `${label}: stored record must not contain 127.0.0.1`)
+    assert.ok(!json.includes('8377'), `${label}: stored record must not contain 8377`)
+    assert.ok(!json.includes('internal.auditor.local'), `${label}: stored record must not contain internal.auditor.local`)
+  }
+  const unusedResponseAuth: ResponseAuthReader = {
+    async waitForVerified({ requestId }) {
+      return { requestId, status: 'missing', responseAuth: null, signedPreimages: null, failureReason: 'ResponseAuth is not verified' }
+    },
+    close() {},
+  }
+  const fixedText = generateInputOverheadText(fixedSequence(1))
+  let reqSeq = 0
+  const requestIdForAttempt = () => `sanitize-io-${++reqSeq}`
+  const healthyReference = () => measureInputOverheadReference({ ask: referenceAsk(), text: fixedText })
+
+  await t.test('reference asks throwing connection and URL fetch errors store clean categories with zero raw details', async () => {
+    for (const [label, error] of [
+      ['ref-econnrefused', new Error('connect ECONNREFUSED 127.0.0.1:8377')],
+      ['ref-fetch-url', new Error('fetch failed: https://internal.auditor.local:8443/v1/messages')],
+    ] as const) {
+      const logged: string[] = []
+      const record = await runInputOverhead({
+        proxyBaseUrl: 'http://127.0.0.1:8390', peerId: 'a', service: SERVICE, responseAuthReader: unusedResponseAuth,
+        limiter: new ConcurrencyLimiter(4), requestIdForAttempt,
+        reference: () => measureInputOverheadReference({
+          ask: async () => { throw error },
+          text: fixedText,
+          onRawFailure: (detail) => logged.push(detail),
+        }),
+      })
+      assert.equal(record.outcome, 'inconclusive', label)
+      assertNoRaw(record, label)
+      assert.equal(record.reference.failure, 'the reference could not be asked: connection failed', label)
+      assert.equal(record.reason, 'no reference to compare with: the reference could not be asked: connection failed', label)
+      assert.ok(logged.some((line) => line.includes(error.message)), `${label}: local log receives raw detail`)
+      valid(record, 'a')
+    }
+
+    // Per-ask reference HTTP error body also stores only the validated HTTP status, even when body text says timeout.
+    const refHttpLogged: string[] = []
+    const refHttp = await measureInputOverheadReference({
+      text: fixedText,
+      ask: async (contents) => ({
+        upstream: null,
+        results: contents.map(() => ({
+          inputTokens: null,
+          failure: 'reference endpoint 504: Gateway Timeout at https://internal.auditor.local:8443/v1/messages',
+        })),
+      }),
+      onRawFailure: (detail) => refHttpLogged.push(detail),
+    })
+    assert.equal(refHttp.failure, 'the reference answered HTTP 504')
+    assert.ok(!JSON.stringify(refHttp).includes('internal.auditor.local'))
+    assert.ok(refHttpLogged.some((line) => line.includes('internal.auditor.local')))
+
+    // Multi-provider structural reference failure derived from asks stays intact even with punctuation in provider names.
+    const multiProviderRecord = await runInputOverhead({
+      proxyBaseUrl: 'http://127.0.0.1:8390', peerId: 'a', service: SERVICE, responseAuthReader: unusedResponseAuth,
+      limiter: new ConcurrencyLimiter(4), requestIdForAttempt,
+      reference: () => measureInputOverheadReference({
+        text: fixedText,
+        ask: async () => ({
+          upstream: null,
+          results: [
+            { inputTokens: 5_000, provider: 'Provider (US) & Co', failure: null },
+            { inputTokens: 5_000, provider: 'Provider:EU', failure: null },
+          ],
+        }),
+      }),
+    })
+    assert.equal(multiProviderRecord.reference.failure, 'the reference answered from more than one provider (Provider (US) & Co, Provider:EU)')
+    valid(multiProviderRecord, 'a')
+  })
+
+  await t.test('seller ask failing with ECONNREFUSED stores connection failed and keeps signedRequestFailure may-pass', async () => {
+    const logged: string[] = []
+    const connRecord = await runInputOverhead({
+      proxyBaseUrl: 'http://127.0.0.1:8390', peerId: 'a', service: SERVICE, responseAuthReader: unusedResponseAuth,
+      limiter: new ConcurrencyLimiter(4), requestIdForAttempt,
+      reference: healthyReference,
+      fetchFn: async () => { throw new Error('connect ECONNREFUSED 127.0.0.1:8377') },
+      onRawFailure: (detail) => logged.push(detail),
+    })
+    assert.equal(connRecord.outcome, 'inconclusive')
+    assert.equal(connRecord.seller.length, 1)
+    assertNoRaw(connRecord, 'seller-econnrefused')
+    assert.equal(connRecord.seller[0]!.failureReason, 'connection failed')
+    assert.equal(connRecord.reason, 'the seller\'s signed input tokens could not be read: connection failed')
+    assert.equal(signedRequestFailure(connRecord.seller[0]!), 'may-pass')
+    assert.ok(logged.some((line) => line.includes('127.0.0.1:8377')), 'local log receives raw connection detail')
+    valid(connRecord, 'a')
+  })
+
+  await t.test('seller ask returning HTTP 503 with an upstream URL body stores only the validated HTTP status', async () => {
+    const logged: string[] = []
+    const http503Record = await runInputOverhead({
+      proxyBaseUrl: 'http://127.0.0.1:8390', peerId: 'a', service: SERVICE, responseAuthReader: unusedResponseAuth,
+      limiter: new ConcurrencyLimiter(4), requestIdForAttempt,
+      reference: healthyReference,
+      fetchFn: async () => new Response('upstream https://internal.auditor.local:8443/v1/chat failed', {
+        status: 503, headers: { 'retry-after': '0' },
+      }),
+      onRawFailure: (detail) => logged.push(detail),
+    })
+    assert.equal(http503Record.outcome, 'inconclusive')
+    assert.equal(http503Record.seller.length, 1)
+    assert.equal(http503Record.seller[0]!.statusCode, 503)
+    assertNoRaw(http503Record, 'seller-http-503')
+    assert.equal(http503Record.seller[0]!.failureReason, 'the seller answered HTTP 503')
+    assert.equal(http503Record.reason, 'the seller\'s signed input tokens could not be read: the seller answered HTTP 503')
+    assert.equal(signedRequestFailure(http503Record.seller[0]!), 'may-pass')
+    assert.ok(logged.some((line) => line.includes('internal.auditor.local:8443')), 'local log receives raw HTTP body')
+    valid(http503Record, 'a')
+
+    // Attempt 1 HTTP 503 followed by attempt 2 ECONNREFUSED keeps the connection-failed category with no raw details.
+    let attempt = 0
+    const mixedRecord = await runInputOverhead({
+      proxyBaseUrl: 'http://127.0.0.1:8390', peerId: 'a', service: SERVICE, responseAuthReader: unusedResponseAuth,
+      limiter: new ConcurrencyLimiter(4), requestIdForAttempt,
+      reference: healthyReference,
+      fetchFn: async () => {
+        attempt += 1
+        if (attempt === 1) {
+          return new Response('upstream https://internal.auditor.local:8443/v1/chat failed', { status: 503, headers: { 'retry-after': '0' } })
+        }
+        throw new Error('connect ECONNREFUSED 127.0.0.1:8377')
+      },
+    })
+    assertNoRaw(mixedRecord, 'seller-503-then-econnrefused')
+    assert.equal(mixedRecord.seller[0]!.failureReason, 'connection failed')
+    // Sanitization is idempotent even with a retained non-200 statusCode from an earlier try.
+    const secondPassLogs: string[] = []
+    sanitizeSellerRequest(mixedRecord.seller[0]!, { onRawFailure: (detail) => secondPassLogs.push(detail) })
+    assert.equal(mixedRecord.seller[0]!.failureReason, 'connection failed')
+    assert.deepEqual(secondPassLogs, [])
+    valid(mixedRecord, 'a')
+
+    // Timeout (including bounded probe idle timeout), unrecognized errors, and raw responseAuth failures map cleanly.
+    const timeoutRecord = await runInputOverhead({
+      proxyBaseUrl: 'http://127.0.0.1:8390', peerId: 'a', service: SERVICE, responseAuthReader: unusedResponseAuth,
+      limiter: new ConcurrencyLimiter(4), requestIdForAttempt,
+      reference: healthyReference,
+      fetchFn: async () => { throw new DOMException('The operation was aborted due to timeout at 127.0.0.1:8377', 'TimeoutError') },
+    })
+    assertNoRaw(timeoutRecord, 'seller-timeout')
+    assert.equal(timeoutRecord.seller[0]!.failureReason, 'the request timed out')
+
+    const probeTimeoutRecord = await runInputOverhead({
+      proxyBaseUrl: 'http://127.0.0.1:8390', peerId: 'a', service: SERVICE, responseAuthReader: unusedResponseAuth,
+      limiter: new ConcurrencyLimiter(4), requestIdForAttempt,
+      reference: healthyReference,
+      fetchFn: async () => { throw new Error('the seller did not answer the long text within 60000ms') },
+    })
+    assert.equal(probeTimeoutRecord.seller[0]!.failureReason, 'the request timed out')
+
+    const unknownRecord = await runInputOverhead({
+      proxyBaseUrl: 'http://127.0.0.1:8390', peerId: 'a', service: SERVICE, responseAuthReader: unusedResponseAuth,
+      limiter: new ConcurrencyLimiter(4), requestIdForAttempt,
+      reference: healthyReference,
+      fetchFn: async () => { throw new Error('unexpected internal state at 127.0.0.1:8377') },
+    })
+    assertNoRaw(unknownRecord, 'seller-unknown')
+    assert.equal(unknownRecord.seller[0]!.failureReason, 'request failed')
+
+    const rawAuthRecord = await runInputOverhead({
+      proxyBaseUrl: 'http://127.0.0.1:8390', peerId: 'a', service: SERVICE,
+      responseAuthReader: {
+        async waitForVerified(query) {
+          return {
+            requestId: query.requestId, status: 'invalid',
+            responseAuth: { ...signedRecord(query), verified: false, verificationError: 'sqlite error at 127.0.0.1:8377' },
+            signedPreimages: null, failureReason: 'verify failed at 127.0.0.1:8377',
+          }
+        },
+        close() {},
+      },
+      limiter: new ConcurrencyLimiter(4), requestIdForAttempt,
+      reference: healthyReference,
+      fetchFn: async (_url, init) => Response.json({}, { headers: { 'x-antseed-request-id': new Headers(init?.headers).get('x-antseed-request-id')! } }),
+    })
+    assertNoRaw(rawAuthRecord, 'seller-raw-response-auth')
+    assert.equal(rawAuthRecord.seller[0]!.responseAuth?.failureReason, 'ResponseAuth is not verified')
+    assert.equal(rawAuthRecord.seller[0]!.responseAuth?.record?.verificationError, 'ResponseAuth is not verified')
+    assert.equal(rawAuthRecord.seller[0]!.failureReason, 'ResponseAuth is not verified')
+    const authSecondPassLogs: string[] = []
+    sanitizeSellerRequest(rawAuthRecord.seller[0]!, { onRawFailure: (detail) => authSecondPassLogs.push(detail) })
+    assert.equal(rawAuthRecord.seller[0]!.responseAuth?.record?.verificationError, 'ResponseAuth is not verified')
+    assert.deepEqual(authSecondPassLogs, [])
+  })
+
+  await t.test('crowd throwing a raw connection error stores only the category in record.reason', async () => {
+    let refCount = 0
+    let capturedBody: Uint8Array | undefined
+    const crowdErrRecord = await runInputOverhead({
+      proxyBaseUrl: 'http://127.0.0.1:8390', peerId: 'a', service: SERVICE,
+      responseAuthReader: {
+        async waitForVerified(query) {
+          return {
+            requestId: query.requestId, status: 'verified', responseAuth: signedRecord(query), failureReason: null,
+            signedPreimages: {
+              encoding: 'antseed-http-codec-v1', signatureEncoding: 'antseed-response-auth-signing-v1',
+              requestBase64: signedRequestBase64(query.requestId, capturedBody),
+              responseBase64: Buffer.from(encodeHttpResponse({
+                requestId: query.requestId, statusCode: 200, headers: {},
+                body: new TextEncoder().encode(JSON.stringify({ usage: { prompt_tokens: refCount } })),
+              })).toString('base64'),
+              responseAuthSigningBase64: 'AA==', requestHash: `0x${'44'.repeat(32)}`, responseHash: `0x${'55'.repeat(32)}`,
+            },
+          }
+        },
+        close() {},
+      },
+      limiter: new ConcurrencyLimiter(4), requestIdForAttempt,
+      reference: async () => {
+        const ref = await healthyReference()
+        refCount = ref.count!
+        return ref
+      },
+      fetchFn: async (_url, init) => {
+        capturedBody = init!.body as Uint8Array
+        const requestId = new Headers(init?.headers).get('x-antseed-request-id')!
+        return Response.json({}, { headers: { 'x-antseed-request-id': requestId } })
+      },
+      requireCrowdForClean: true,
+      crowd: async () => { throw new Error('connect ECONNREFUSED 127.0.0.1:8377') },
+    })
+    assert.equal(crowdErrRecord.outcome, 'inconclusive')
+    assertNoRaw(crowdErrRecord, 'crowd-econnrefused')
+    assert.equal(crowdErrRecord.reason, 'connection failed')
+    valid(crowdErrRecord, 'a')
+  })
+
+  await t.test('normal structured verifier failures stay intact (no input tokens, audit stopped)', async () => {
+    const noTokensMarket = market({ a: () => null, b: referenceCount7 })
+    const noTokens = (await noTokensMarket.check('a')).record
+    assert.equal(noTokens.outcome, 'inconclusive')
+    assert.equal(noTokens.seller[0]!.failureReason, 'the response the seller signed reports no input tokens')
+    assert.equal(noTokens.reason, 'the seller\'s signed input tokens could not be read: the response the seller signed reports no input tokens')
+    valid(noTokens, 'a')
+
+    const stopped = new AbortController()
+    stopped.abort()
+    const stoppedRecord = await runInputOverhead({
+      proxyBaseUrl: 'http://127.0.0.1:8390', peerId: 'a', service: SERVICE, responseAuthReader: unusedResponseAuth,
+      limiter: new ConcurrencyLimiter(4), reference: healthyReference, signal: stopped.signal,
+    })
+    assert.equal(stoppedRecord.outcome, 'inconclusive')
+    assert.equal(stoppedRecord.seller[0]!.failureReason, 'the audit was stopped')
+    assert.equal(signedRequestFailure(stoppedRecord.seller[0]!), 'stopped')
+    valid(stoppedRecord, 'a')
+  })
 })

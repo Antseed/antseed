@@ -14,7 +14,7 @@ import type { ResponseAuthReader } from '../../response-auth-reader.js'
 import { runOffClock, type SellerClock } from '../shared/seller-clock.js'
 import { SIGNED_REQUEST_TRIES, sellerAskInput, type SignedSellerRequestInput, type SignedSellerRequestV1 } from '../shared/signed-seller-request.js'
 import { createCrowdDeadline, createCrowdVoteCache } from '../shared/crowd-votes.js'
-import { largestSortedGroup } from '../shared/token-tolerance.js'
+import { tallyCrowdVotes } from '../shared/token-tolerance.js'
 import { asError, peerComparisonKey, untilAbortedOr } from '../../utils.js'
 import { askSignedInput, signedAsStored, signedFor, signedUsage } from './signed-input.js'
 
@@ -384,15 +384,19 @@ export function tokenizerCrowd(
   requests: TokenizerCrowdV1['requests'] = [],
   backers: TokenizerBackerV1[] = [],
 ): TokenizerCrowdV1 {
-  const measured = sellerDeltas.filter((delta): delta is number => delta !== null).sort((left, right) => left - right)
-  const off = measured.filter((delta) => Math.abs(delta - reference) > rule.toleranceTokens)
-  const { size: largestGroup, first: groupDelta } = largestSortedGroup(off, (candidate, start) => candidate - start <= rule.toleranceTokens)
-  const agree = measured.length - off.length
+  const tally = tallyCrowdVotes({
+    measured: sellerDeltas.filter((delta): delta is number => delta !== null),
+    total: sellerDeltas.length,
+    agreesWithReference: (delta) => Math.abs(delta - reference) <= rule.toleranceTokens,
+    withinGroup: (candidate, start) => candidate - start <= rule.toleranceTokens,
+    corroboratingSellers: rule.corroboratingSellers,
+    outvoteSellers: rule.outvoteSellers,
+  })
   return {
-    deltas: [...measured, ...new Array<null>(sellerDeltas.length - measured.length).fill(null)],
-    measured: measured.length, agree, largestGroup, groupDelta,
-    corroborated: agree >= rule.corroboratingSellers,
-    outvoted: largestGroup >= rule.outvoteSellers && largestGroup > agree,
+    deltas: tally.votes,
+    measured: tally.measured, agree: tally.agree, largestGroup: tally.largestGroup, groupDelta: tally.groupFirst,
+    corroborated: tally.corroborated,
+    outvoted: tally.outvoted,
     requests,
     backers,
   }

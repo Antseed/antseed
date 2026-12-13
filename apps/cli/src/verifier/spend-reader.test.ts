@@ -12,7 +12,7 @@ import {
   openRequestSpendReader,
   verifierSpendTag,
   type SpendLookup,
-  type SpendRow,
+  type SpendRangeRow,
 } from './spend-reader.js'
 
 const SELLER = 'ab'.repeat(20)
@@ -83,23 +83,37 @@ test('sums every delivered-response signature of the request', async () => {
 })
 
 test('waits for spend signed after the answer, and gives up at the timeout or the stop signal', async () => {
-  const rows: SpendRow[] = []
-  const lookup: SpendLookup = { spendRows: (requestId, seller) => (requestId === 'req-1' && seller === SELLER ? rows : []) }
+  // A feed of rows numbered from 1 in the order they were written, read in ranges as the buyer's feed is.
+  const rows: SpendRangeRow[] = []
+  const lookup: SpendLookup = {
+    seqBounds: () => ({ minSeq: rows.length > 0 ? 1 : 0, maxSeq: rows.length }),
+    spendRowsInRange: (afterSeq, upToSeq, requestIds) => rows.filter((row) => row.seq > afterSeq && row.seq <= upToSeq && requestIds.includes(row.requestId)),
+  }
   let sleeps = 0
   const reader = createRequestSpendReader(lookup, 60_000, async () => {
     sleeps += 1
-    if (sleeps === 2) rows.push({ amountUsdc: '42', inputTokens: '10', outputTokens: '1', purpose: null })
+    if (sleeps === 2) rows.push({ seq: rows.length + 1, requestId: 'req-1', sellerPeerId: SELLER, amountUsdc: '42', inputTokens: '10', outputTokens: '1', purpose: null })
   })
-  assert.equal(await reader.waitForSpend({ requestId: 'req-1', sellerPeerId: SELLER }), 42n)
-  assert.equal(sleeps, 2)
-  const stop = new AbortController()
-  stop.abort()
-  assert.equal(await reader.waitForSpend({ requestId: 'req-2', sellerPeerId: SELLER, signal: stop.signal }), null)
-  const started = Date.now()
-  assert.equal(await createRequestSpendReader(lookup, 0).waitForSpend({ requestId: 'req-2', sellerPeerId: SELLER }), null)
-  assert.ok(Date.now() - started < 1_000)
-  const failing = createRequestSpendReader({ spendRows: () => { throw new Error('database is locked') } }, 0)
-  assert.equal(await failing.waitForSpend({ requestId: 'req-1', sellerPeerId: SELLER }), null, 'an unreadable feed is no spend')
+  const timedOut = createRequestSpendReader(lookup, 0)
+  const failing = createRequestSpendReader({
+    seqBounds: () => { throw new Error('database is locked') },
+    spendRowsInRange: () => [],
+  }, 0)
+  try {
+    assert.equal(await reader.waitForSpend({ requestId: 'req-1', sellerPeerId: SELLER }), 42n)
+    assert.equal(sleeps, 2)
+    const stop = new AbortController()
+    stop.abort()
+    assert.equal(await reader.waitForSpend({ requestId: 'req-2', sellerPeerId: SELLER, signal: stop.signal }), null)
+    const started = Date.now()
+    assert.equal(await timedOut.waitForSpend({ requestId: 'req-2', sellerPeerId: SELLER }), null)
+    assert.ok(Date.now() - started < 1_000)
+    assert.equal(await failing.waitForSpend({ requestId: 'req-1', sellerPeerId: SELLER }), null, 'an unreadable feed is no spend')
+  } finally {
+    reader.close()
+    timedOut.close()
+    failing.close()
+  }
 })
 
 /**
@@ -280,7 +294,6 @@ test('a wait that times out before its first full backlog scan finishes returns 
   // the older range until the 40 ms timeout expires mid-scan: the reader must return null, never a partial 100n sum.
   let firstDone = false
   const reader = createRequestSpendReader({
-    spendRows: () => [],
     seqBounds: () => ({ minSeq: 1, maxSeq: 8_000 }),
     spendRowsInRange(_afterSeq, throughSeq) {
       if (throughSeq === 8_000 && !firstDone) {

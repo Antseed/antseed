@@ -591,6 +591,8 @@ export interface FixedPrefixObservation {
   read: number
   total: number
   refPrompt: number | null
+  /** For a full-edit observation: what was sent on the earlier call it edits, the most an edit of it can read. */
+  basisSent?: number
 }
 
 /**
@@ -608,9 +610,19 @@ export interface FixedPrefixObservation {
  * conditions. A condition that cannot be evaluated (no full-edit read, or one at or under that threshold: a miss; fewer than two
  * reads; no reference) does not fail. When (iii) is the only failing condition, nothing is decided (`unverified`: the
  * prefix is allowed and no FIRST_CALL_READ is made) if (i) and (ii) both hold, or if the reference is not backed by the
- * crowd: a reference that read its own host's prompt cold says nothing about a prefix every session reads the same. With
- * no read above the threshold, a full-edit read billed as extra input is a prefix too, and otherwise the prefix is the
- * largest fresh first-call or full-edit read up to the threshold.
+ * crowd: a reference that read its own host's prompt cold says nothing about a prefix every session reads the same.
+ *
+ * Partial hits on a shared host prefix: a cache can serve a host prefix in part on one call and in full on another, so
+ * first-call reads that differ across sessions are allowed (`unverified`, the prefix being the full-edit read) when a
+ * fresh full-edit read above the threshold bounds every one of them (i), that full-edit read is possible (at most what
+ * was sent on every first call, on the full-edit call itself and on the earlier call it edits: a prefix every first call
+ * shares is no longer than any of them), and neither the first calls nor the full-edit call bill input over the
+ * reference's count beyond the prompt tolerance. A first-call read above the full-edit read plus slack, no fresh
+ * full-edit read to bound it, input billed over the reference's count, or an impossible full-edit read keeps the rule
+ * above. Reads the same in every session stay on that rule (the prefix being the smaller of them and the full-edit
+ * read), and so does a single read above the threshold, the known limit below. With no read above the threshold, a
+ * full-edit read billed as extra input is a prefix too, and otherwise the prefix is the largest fresh first-call or
+ * full-edit read up to the threshold.
  *
  * A full-edit call that was answered only on a retry is no observation (`fullEditRetried`): its read may be what its own
  * earlier try cached. Then (i) is unknown because of the retry, not because of the seller, and reads stable across
@@ -673,6 +685,21 @@ export function evaluateFixedPrefixExoneration(
   if (fails === 0) {
     const status = coveredByExtraInput === true ? 'exonerated' : 'unverified'
     return { ...base, ...conditions, status, honestFixedPrefix: prefix }
+  }
+  // Partial hits on a shared host prefix: first-call reads that differ, each within a possible fresh full-edit read,
+  // with no input billed over the reference's count. The full-edit read is the prefix, so it bounds its own edit too,
+  // and a prefix every first call shares is no longer than what any of them sent.
+  if (fullEdit !== null && usableFullEdit !== null && boundedByFullEdit === true && stableAcrossSessions === false && coveredByExtraInput === false) {
+    const fullEditSent = Math.max(fullEdit.total, fullEdit.refPrompt ?? 0)
+    const possible = fullEdit.read <= fullEditSent + slack(fullEditSent, rule.readSlack)
+      && (fullEdit.basisSent === undefined || fullEdit.read <= fullEdit.basisSent + slack(fullEdit.basisSent, rule.editSlack))
+      && input.firstCalls.every((observation) => {
+        const sent = Math.max(observation.total, observation.refPrompt ?? 0)
+        return fullEdit.read <= sent + slack(sent, rule.readSlack)
+      })
+    const billedAsCounted = [...input.firstCalls, fullEdit]
+      .every((observation) => observation.refPrompt !== null && !overLine(observation.total, observation.refPrompt, rule))
+    if (possible && billedAsCounted) return { ...base, ...conditions, status: 'unverified', honestFixedPrefix: usableFullEdit }
   }
   // Reads the same in every session and within the full-edit read are a fixed prefix whatever the reference counts:
   // with only (iii) failing, nothing is decided, backed or not. So are reads the same in every session when the only
@@ -1226,8 +1253,14 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
   // Every full edit answered was retried: no observation, for a reason that is no evidence against the seller.
   const fullEditRetried = fullEdits.length === 0 && allFullEdits.length > 0
   const fullEdit = fullEdits.length
-    ? fullEdits.map((entry): FixedPrefixObservation => ({ id: entry.id, read: entry.usage.cachedRead, total: entry.usage.totalInput, refPrompt: entry.ref }))
-      .reduce((best, entry) => (entry.read > best.read ? entry : best))
+    ? fullEdits.map((entry): FixedPrefixObservation => {
+      const basis = entry.session.calls.find((call) => call.call === entry.call.edit!.of)
+      const basisUsage = basis ? usageOf(basis) : null
+      return {
+        id: entry.id, read: entry.usage.cachedRead, total: entry.usage.totalInput, refPrompt: entry.ref,
+        ...(basis && basisUsage ? { basisSent: sentBefore(basis, basisUsage) } : {}),
+      }
+    }).reduce((best, entry) => (entry.read > best.read ? entry : best))
     : null
   const fixedPrefix = evaluateFixedPrefixExoneration({ firstCalls, fullEdit, refFirstCallCached: input.refFirstCallCached, backed, fullEditRetried }, rule)
   if (fixedPrefix.status === 'failed') add('FIRST_CALL_READ', fixedPrefix.calls, `a first call behind a fresh nonce reads more than ${fixedPrefix.allowance} tokens, and no fixed prefix of the seller's own explains it`)
@@ -1384,6 +1417,19 @@ export function billingJudgeFingerprint(): Record<string, unknown> {
       })
       return [result.status, result.honestFixedPrefix]
     }),
+    // Partial hits on a shared host prefix, each guard on its own: first-call reads that differ within a possible fresh
+    // full-edit read are accepted; equal reads keep their own prefix; a read above the full-edit read, a full-edit read
+    // above what any first call, the full-edit call or its edited call sent, input billed over the reference's count, or
+    // a single read above the threshold is not.
+    partialPrefix: SAMPLE_PARTIAL_PREFIXES.map(({ reads, opener, full }) => {
+      const result = evaluateFixedPrefixExoneration({
+        firstCalls: reads.map((read, index) => ({ id: `s${index}#1`, read, total: opener[0], refPrompt: opener[1] })),
+        fullEdit: { id: 'e#6', read: full.read, total: full.total, refPrompt: full.refPrompt, basisSent: full.basisSent },
+        refFirstCallCached: 0,
+        backed: true,
+      })
+      return [result.status, result.honestFixedPrefix]
+    }),
     judged: SAMPLE_SELLERS.map((behaviour) => {
       const judged = judgeBillingCanary(sampleCanary(behaviour))
       return [behaviour, judged.outcome, judged.diffFindings, judged.findings.map((finding) => [finding.code, finding.calls]), judged.cache.verdict,
@@ -1525,7 +1571,24 @@ const SAMPLE_OUTPUTS: ReadonlyArray<readonly [number, number | null, boolean, st
 const SAMPLE_REASONING_STATES: ReadonlyArray<readonly [boolean, boolean]> = [[false, false], [true, false], [true, true]]
 const SAMPLE_PREFIXES: ReadonlyArray<readonly [number[], number | null, number]> = [
   [[0, 0, 0], 0, 0], [[3_000, 3_000, 3_000], 3_000, 3_000], [[3_000, 3_000, 3_000], 3_000, 0], [[3_000, 0, 3_000], null, 3_000], [[5_500, 5_200, 6_100], 6_000, 0], [[2_000, 3_000], 3_000, 3_000],
-  [[0, 0, 0], 1_024, 0], [[0, 0, 0], 2_000, 0],
+  [[0, 0, 0], 1_024, 0], [[0, 0, 0], 2_000, 0], [[1_536, 3_072, 3_072], 3_072, 0], [[1_536, 3_600, 3_072], 3_072, 0],
+]
+
+/** First-call reads, the openers' billed total and reference count, and the full-edit call, for `partialPrefix`. */
+const SAMPLE_PARTIAL_PREFIXES: ReadonlyArray<{
+  reads: number[]
+  opener: readonly [number, number]
+  full: { read: number; total: number; refPrompt: number; basisSent: number }
+}> = [
+  { reads: [1_536, 3_072, 3_072], opener: [6_000, 6_000], full: { read: 3_072, total: 7_000, refPrompt: 7_000, basisSent: 7_000 } },
+  { reads: [3_072, 3_072, 3_072], opener: [6_000, 6_000], full: { read: 5_000, total: 7_000, refPrompt: 7_000, basisSent: 7_000 } },
+  { reads: [1_536, 3_600, 3_072], opener: [6_000, 6_000], full: { read: 3_072, total: 7_000, refPrompt: 7_000, basisSent: 7_000 } },
+  { reads: [1_536, 3_072, 3_072], opener: [6_000, 6_000], full: { read: 6_500, total: 9_000, refPrompt: 9_000, basisSent: 9_000 } },
+  { reads: [1_536, 3_072, 3_072], opener: [6_000, 6_000], full: { read: 5_000, total: 7_000, refPrompt: 7_000, basisSent: 4_000 } },
+  { reads: [1_536, 3_072, 3_072], opener: [6_000, 6_000], full: { read: 5_000, total: 4_000, refPrompt: 4_000, basisSent: 7_000 } },
+  { reads: [1_536, 3_072, 3_072], opener: [6_400, 6_000], full: { read: 3_072, total: 7_000, refPrompt: 7_000, basisSent: 7_000 } },
+  { reads: [1_536, 3_072, 3_072], opener: [6_000, 6_000], full: { read: 3_072, total: 7_500, refPrompt: 7_000, basisSent: 7_000 } },
+  { reads: [0, 0, 3_072], opener: [6_000, 6_000], full: { read: 3_072, total: 7_000, refPrompt: 7_000, basisSent: 7_000 } },
 ]
 
 function sampleUsage(totalInput: number, cachedRead: number, outputTokens: number): BillingCallUsage {

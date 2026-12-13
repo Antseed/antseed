@@ -679,6 +679,8 @@ async function askEcho(
   await (input.wait ?? waitUnlessStopped)(rule.askAgain.waitMs, stops.length > 0 ? AbortSignal.any(stops) : undefined)
   if (stopped()) return readAsk(first, text, mode)
   const second = await askSellerSigned(input, body, onRecord)
+  // Stopped while it waited for a request slot: the second ask never left, so the first one stands alone.
+  if (second.requestIds.length === 0) return readAsk(first, text, mode)
   // Both asks' tries are paid for and counted, so they stay with the one ask, in order; the answer is the second's.
   const request: SignedSellerRequestV1 = {
     ...second,

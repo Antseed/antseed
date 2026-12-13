@@ -1722,3 +1722,90 @@ test('a first look still to be recovered stops holding its window once a complet
   if ((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state !== 'closed') await runAt(step + 60)
   assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state, 'closed', 'never held until the end of the epoch')
 }))
+
+test('a resumed question-only close-call extension stays eligible after a native-billing-only price hike above the cap', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const realModelRun = '../../../verifier/model-run.js?real'
+  const { classifyVerificationTargetServices } = await import(realModelRun) as typeof import('../../../verifier/model-run.js')
+  const { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } = await import('@antseed/node')
+  // A Claude model: with both APIs on offer, the billing check probes it natively over Messages.
+  const model = 'claude-a'
+  setAuditedModelsForTesting({ [model]: { upstreamModel: `vendor/${model}`, contrastModels: [] } })
+  scenario.questionSets.add(model)
+  const peerId = 'aa'.repeat(20)
+  const priced = (input: number, output: number) => ({
+    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
+    services: { [model]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+  })
+  // A seller of the model through a Chat provider and a native Messages provider; only the Messages price changes.
+  const offering = (messages: ReturnType<typeof priced>) => ({
+    peerId, displayName: null, lastSeen: Date.now(), models: [model], refusedModels: [],
+    providers: ['openai-compat', 'anthropic'],
+    capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
+    reputationScore: 90,
+    providerPricing: { 'openai-compat': priced(1, 2), anthropic: messages },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+  }) as unknown as PeerInfo
+  const fakes = fakeHolder.laneFakes as Record<string, unknown>
+  // The real classifier, with what it answers kept so a refusal of the seller shows in the failure.
+  const refusals: string[] = []
+  fakes.classifyVerificationTargetServices = (...args: Parameters<typeof classifyVerificationTargetServices>) => {
+    const eligibility = classifyVerificationTargetServices(...args)
+    if (!eligibility.eligible) refusals.push(`${eligibility.code}: ${eligibility.reason}`)
+    return eligibility
+  }
+  fakes.resolveAuditPriceCaps = (_config: unknown, models: string[]) => ({
+    caps: new Map(models.map((name) => [name, {
+      model: name, source: 'configured', ratio: 1, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 },
+    }])),
+    unpriced: new Map(),
+  })
+  try {
+    // Round 1: both offers within the cap; the first audit is a close call whose extra questions are interrupted, so
+    // the close call stays pending with its reservation.
+    scenario.snapshots = [snapshot([offering(priced(1.5, 3))])]
+    scenario.firstResult = closeCallResult
+    let audits = 0
+    scenario.audit = async () => {
+      audits += 1
+      if (audits > 1) throw new Error('the extension was interrupted')
+    }
+    await scenario.run()
+    const pending = (await loadEpochState(scenario.evidenceDir, EPOCH)).cells.get(epochCellKey(model, peerId))
+    assert.equal(pending?.action, 'extend', `${JSON.stringify(pending)}\n${scenario.log.join('\n')}`)
+
+    // Round 2: the native Messages offer rises above the cap; the Chat offer the questions are asked on does not.
+    scenario.log.length = 0
+    refusals.length = 0
+    const roundOneEvents = (await events(scenario)).length
+    scenario.audit = async () => undefined
+    scenario.snapshots = [snapshot([offering(priced(5, 20))])]
+    // What the round prints of its plan: a seller it skips is listed there with the reason.
+    const printed: string[] = []
+    const quiet = console.log
+    console.log = (...args: unknown[]) => { printed.push(args.map(String).join(' ')) }
+    let roundTwoOutcome: VerifierRoundOutcome
+    try {
+      roundTwoOutcome = await scenario.run()
+    } finally {
+      console.log = quiet
+    }
+    // eslint-disable-next-line no-control-regex
+    const plan = printed.map((line) => line.replace(/\u001b\[[0-9;]*m/g, '')).filter((line) => line.trim().length > 0)
+    const completed = (await events(scenario)).filter((event) => event.type === 'model-completed' && event.model === model)
+    const summaryPath = completed.at(-1)?.summaryPath
+    const summary = summaryPath ? JSON.parse(await readFile(summaryPath, 'utf8')) as { skipped?: Array<{ code: string; reason: string }> } : null
+    const skips = JSON.stringify(summary?.skipped?.map((skip) => [skip.code, skip.reason]) ?? null)
+    const giveUps = JSON.stringify(await readRetryGiveUps(scenario.evidenceDir, EPOCH))
+    const roundTwo = JSON.stringify((await events(scenario)).slice(roundOneEvents).map((event) => [event.type, event.model, event.reason ?? event.skippedCount ?? '']))
+    assert.ok(scenario.log.includes(`audit ${model} aa extension`), `round 2 log: [${scenario.log.join(', ')}]; skipped: ${skips}; given up: ${giveUps}; events: ${roundTwo}; outcome: ${JSON.stringify({ ...roundTwoOutcome, enrollmentFailures: [...roundTwoOutcome.enrollmentFailures ?? []] })}; refused: ${JSON.stringify([...new Set(refusals)])}; plan: ${JSON.stringify(plan)}`)
+    assert.equal(Number(completed.at(-1)?.skippedCount), 0, skips)
+  } finally {
+    setAuditedModelsForTesting({
+      'model-a': { upstreamModel: 'vendor/model-a', contrastModels: [] },
+      'model-b': { upstreamModel: 'vendor/model-b', contrastModels: [] },
+    })
+  }
+}))

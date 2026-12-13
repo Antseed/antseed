@@ -84,6 +84,7 @@ import {
   type ModelVerificationTargetResult,
   type ProxyVerificationContext,
   type VerificationTargetPolicy,
+  type VerificationTargetWork,
 } from '../../../verifier/model-run.js'
 import {
   DEFAULT_MAX_RESERVE_AMOUNT_USDC,
@@ -1088,11 +1089,21 @@ export async function runVerifierRound(
             refusal: (cell, peer, services) => {
               const priceCap = priceCapOf(cell.model)
               if (!priceCap) return null
-              const eligibility = classifyVerificationTargetServices(peer, services, {
+              const basePolicy = {
                 minReputation: peerList.settings?.minPeerReputation ?? configBuyer.minPeerReputation,
                 priceCap,
                 billingEnabled: config.verifier?.billing !== false,
-              })
+              }
+              // A close call waiting for its extra questions sends no billing probe: only the offer its own service is
+              // asked on is held to the cap; any other service would be planned as a full audit.
+              const extensionService = cell.state === 'pending_extension' ? (cell.pending?.service ?? cell.service) : undefined
+              const extensionMatch = extensionService
+                ? classifyVerificationTargetServices(peer, [extensionService], { ...basePolicy, work: 'extension' })
+                : null
+              const eligibility = extensionService && extensionMatch?.eligible
+                && extensionMatch.service.toLowerCase() === extensionService.toLowerCase()
+                ? extensionMatch
+                : classifyVerificationTargetServices(peer, services, { ...basePolicy, work: 'full' })
               return eligibility.eligible || eligibility.code === 'model_not_advertised' ? null : eligibility.reason
             },
           })
@@ -1320,10 +1331,11 @@ export async function runVerifierRound(
             + ' (and cachedInputUsdPerMillion, if set, to at least the input value) and restart the buyer.',
           )
         }
-        const targetPolicyFor = (model: string): VerificationTargetPolicy => ({
+        const targetPolicyFor = (model: string, work: VerificationTargetWork = 'full'): VerificationTargetPolicy => ({
           minReputation: buyerLimits.minPeerReputation,
           priceCap: priceCaps.caps.get(model)!,
           billingEnabled: config.verifier?.billing !== false,
+          work,
         })
         if (selectedPeerId && !resumeOnly) {
           const advertisedModels = runModels.filter((model) => {
@@ -1450,7 +1462,18 @@ export async function runVerifierRound(
               return []
             }
             const services = targetServicesFor(model, peer, resumeCandidate?.service)
-            const eligibility = classifyVerificationTargetServices(peer, services, targetPolicyFor(model))
+            // A close call's extra questions send no billing probe, so only the offer they are asked on is held to the
+            // cap; when that exact service is no longer eligible (even if another canonical alias is), the seller is
+            // planned for a full audit as any other.
+            const extensionEligibility = pendingExtension
+              ? classifyVerificationTargetServices(peer, [pendingExtension.result.service], targetPolicyFor(model, 'extension'))
+              : null
+            const extensionMatches = !!pendingExtension
+              && !!extensionEligibility?.eligible
+              && extensionEligibility.service.toLowerCase() === pendingExtension.result.service.toLowerCase()
+            const eligibility = extensionMatches
+              ? extensionEligibility!
+              : classifyVerificationTargetServices(peer, services, targetPolicyFor(model, 'full'))
             if (eligibility.eligible) {
               if (confirmationKey) auditedConfirmations.add(confirmationKey)
               const resumable = resumeCandidate
@@ -1747,6 +1770,10 @@ export async function runVerifierRound(
             // asks for it, as each test listed it for itself.
             get sellers() {
               return auditableSellers(laneProxy.peers, verifierModelServices(config.verifier, model), targetPolicyFor(model))
+            },
+            // The billing check's crowd: those of them whose native offer, the one its probes pay, is within the cap too.
+            get billingSellers() {
+              return auditableSellers(laneProxy.peers, verifierModelServices(config.verifier, model), targetPolicyFor(model), 'billing')
             },
             seller: {
               proxyBaseUrl: laneProxy.baseUrl,
@@ -2217,8 +2244,15 @@ export async function runVerifierRound(
 
         const buildQuestionSet = async (model: string): Promise<boolean> => {
           const log = (message: string) => runProgress!.above(() => console.log(chalk.dim(`[enrollment:${model}] ${message}`)))
+          const extensionEligible = (peer: PeerInfo): boolean => {
+            const extension = pendingExtensions.get(pendingExtensionKey(model, peer.peerId))
+            if (!extension) return false
+            const match = classifyVerificationTargetServices(peer, [extension.result.service], targetPolicyFor(model, 'extension'))
+            return match.eligible && match.service.toLowerCase() === extension.result.service.toLowerCase()
+          }
           const sellersToAudit = selectedPeers.filter((peer) => auditsPeer(model, peer) && !finished(model, peer)
-            && classifyVerificationTargetServices(peer, targetServicesFor(model, peer), targetPolicyFor(model)).eligible)
+            && (extensionEligible(peer)
+              || classifyVerificationTargetServices(peer, targetServicesFor(model, peer), targetPolicyFor(model, 'full')).eligible))
           if (sellersToAudit.length === 0) {
             log('no eligible seller left to audit; no enrollment calls needed')
             return true

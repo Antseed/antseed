@@ -19,7 +19,7 @@ The auditor also sends [one request under a small reply limit](/docs/verify/audi
 
 After that, the auditor runs [an agent conversation](/docs/verify/audits#billing-check) of 23 short calls in the API you advertise for the model (Anthropic Messages, OpenAI Responses or Chat Completions), with cache breakpoints or a prompt cache key where that API has them. It compares the input and output you sign on every call with the model's own counts, and the cache reads you report with what a cache can hold. Report your usage as your upstream does: a prompt cache is fine and is shown in the report, and no cache at all is fine too. Billing more than was sent and delivered, or a cache read past a change in the prompt or on a first call behind a fresh prefix, can give `DIFF`. A fixed prompt of your own that your upstream caches is not a fake cache read, but billing it as input on an audited model's name still is input the buyer never sent.
 
-A service is not audited when it costs more than the model does upstream, meaning more than the most any OpenRouter provider charges for it. Such a service gets no result, so it gets no bonus either.
+A service is not audited when it costs more than the model does upstream, meaning more than the most any OpenRouter provider charges for it (the [price limit](/docs/verify/audits#price-limit)). Such a service gets no result, so it gets no bonus either. This holds for the offer the auditor sends its [native billing probes](/docs/verify/audits#billing-check) to as well: if that offer is above the limit or its pricing is invalid, the whole model audit skips you, even when your other offer for the model is within it.
 
 ## What a result does to you
 

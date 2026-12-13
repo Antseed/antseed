@@ -12,7 +12,7 @@ import {
   summarizeInputOverhead,
   validateInputOverhead,
 } from './input-overhead.js'
-import type { SellerClock } from '../shared/seller-clock.js'
+import { createIdleBudgetTracker, runOffClock, type SellerClock } from '../shared/seller-clock.js'
 import { SIGNED_REQUEST_TIMEOUT_MS } from '../shared/signed-seller-request.js'
 
 /**
@@ -27,7 +27,8 @@ import { SIGNED_REQUEST_TIMEOUT_MS } from '../shared/signed-seller-request.js'
  * auditor.
  *
  * The long text is asked before the questions on a clock of its own (`boundedProbeClock`): a seller slow on the long
- * text ends this check inconclusive, without stopping the audit, while the audit's own stop still ends it at once.
+ * text ends this check inconclusive, without stopping the audit, while the audit's own stop still ends it at once. The
+ * probe runs off the audit's total time (`runOffClock`), so a slow long text never uses up the time the questions need.
  */
 export const INPUT_OVERHEAD_CHECK: RecordCheck<'inputOverhead'> = {
   slot: 'inputOverhead',
@@ -70,14 +71,14 @@ export const INPUT_OVERHEAD_CHECK: RecordCheck<'inputOverhead'> = {
   },
   screen: (own) => ({
     ready: (audit) => own.ready(audit.bank),
-    check: async (audit) => {
+    check: (audit) => runOffClock(audit.clock, async () => {
       const probeClock = boundedProbeClock(audit.clock)
       try {
         return await own.check(audit.seller, audit.bank, probeClock)
       } finally {
         probeClock.close()
       }
-    },
+    }),
   }),
   // It counts input tokens as the pre-check does, and shares its switch.
   toggle: { key: 'tokenizerPrecheck', pinned: true },
@@ -87,6 +88,7 @@ export const INPUT_OVERHEAD_CHECK: RecordCheck<'inputOverhead'> = {
   forRun: () => ({ model, sellers, seller, reference, limiters, report }) => createInputOverheadScreen<KbfReferenceV1>({
     sellers,
     ...seller,
+    onRawFailure: (detail) => report.warn(`${model}: input overhead request detail: ${detail}`),
     onUnbacked: (crowd, count, includesAudited) => {
       // The audited seller's own count is in the crowd only when it was over the line: the others are the rest.
       const own = includesAudited ? 1 : 0
@@ -98,11 +100,13 @@ export const INPUT_OVERHEAD_CHECK: RecordCheck<'inputOverhead'> = {
           + 'Nothing backs the reference; such a seller is judged on the other tests.')
     },
     reference: async (bank) => {
+      let rawFailure: string | null = null
       const measured = await measureInputOverheadReference({
         ask: (contents, signal) => reference.inputTokens(bank, contents, { maxTokens: INPUT_OVERHEAD_RULE.maxTokens, signal, limiter: limiters.reference }),
+        onRawFailure: (detail) => { rawFailure ??= detail },
       })
       if (measured.count === null) {
-        report.warn(`${model}: the input overhead check has no reference this run (${measured.failure}); its sellers are judged on the other tests`)
+        report.warn(`${model}: the input overhead check has no reference this run (${rawFailure ?? measured.failure}); its sellers are judged on the other tests`)
       }
       return measured
     },
@@ -112,48 +116,29 @@ export const INPUT_OVERHEAD_CHECK: RecordCheck<'inputOverhead'> = {
 /**
  * The long-text probe's own clock: it stops the probe after the seller's idle limit (`parent.idleMs`, or the longest a
  * signed request may take) without an answer, as the audit's clock would, but aborts only the probe, never the audit,
- * so the questions are still asked. The audit's stop ends the probe at once. The audit's total time is not run by the
- * probe; the auditor's own waits still go to the audit's clock (`offClock`). `close` clears its timer.
+ * so the questions are still asked. The audit's stop ends the probe at once. The probe's requests never run the audit's
+ * total clock, and the check runs off it (`runOffClock`); the auditor's own waits still go to the audit's clock
+ * (`offClock`). `close` clears its timer.
  */
 export function boundedProbeClock(parent: SellerClock): SellerClock & { close(): void } {
   const probeController = new AbortController()
   const boundMs = parent.idleMs ?? SIGNED_REQUEST_TIMEOUT_MS
   const signal = AbortSignal.any([parent.signal, probeController.signal])
-  let inFlight = 0
-  let idleLeftMs = boundMs
-  let idleRunningSince = 0
-  let timer: ReturnType<typeof setTimeout> | null = null
-  const clear = (): void => {
-    if (timer) clearTimeout(timer)
-    timer = null
-  }
-  const arm = (): void => {
-    clear()
-    if (signal.aborted) return
-    idleRunningSince = Date.now()
-    timer = setTimeout(() => {
-      timer = null
-      probeController.abort(new Error(`the seller did not answer the long text within ${boundMs}ms`))
-    }, idleLeftMs)
-  }
+  const idle = createIdleBudgetTracker(boundMs, () => {
+    probeController.abort(new Error(`the seller did not answer the long text within ${boundMs}ms`))
+  })
+  // Once the probe is stopped its idle budget is over too: no timer is left armed.
+  signal.addEventListener('abort', () => idle.close(), { once: true })
   return {
     signal,
     idleMs: boundMs,
     start: () => {
       if (signal.aborted) return signal
-      inFlight += 1
-      if (inFlight === 1) arm()
+      idle.start()
       return signal
     },
-    finish: (answered) => {
-      if (inFlight === 0) return
-      inFlight -= 1
-      if (answered) idleLeftMs = boundMs
-      else idleLeftMs = Math.max(0, idleLeftMs - (Date.now() - idleRunningSince))
-      if (inFlight > 0) arm()
-      else clear()
-    },
+    finish: (answered) => idle.finish(answered),
     ...(parent.offClock ? { offClock: <T>(fn: () => Promise<T>): Promise<T> => parent.offClock!(fn) } : {}),
-    close: clear,
+    close: () => idle.close(),
   }
 }

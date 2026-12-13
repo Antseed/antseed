@@ -16,7 +16,7 @@ import { useConsole } from '../app/context'
 import { SellerListsButton } from '../components/PeerLists'
 import { samePeerId } from '../lib/peer-id'
 import { filterPeers, inputPrice, isFreePeer, outputPrice, priceRange, type PeerFilter } from '../lib/peers'
-import { diffRoutingNote, offerTrust } from '../lib/model-check'
+import { diffRoutingNote, offerTrust, trustCutTitle } from '../lib/model-check'
 import { hasReputationData } from '../lib/policy-match'
 import { modelsFromPeers, qk, usePeers } from '../lib/queries'
 import { routingPlaces, type RoutingPlace } from '../lib/selection'
@@ -46,8 +46,12 @@ function score(value: number | null): string {
  */
 function providerTrust(peer: Peer, model: string): number | null {
   if (!model) return peer.trustScore
-  const service = peer.services.find((entry) => entry.service.trim().toLowerCase() === model.trim().toLowerCase())
-  return offerTrust(peer.trustScore, service?.modelCheck)
+  return offerTrust(peer.trustScore, serviceFor(peer, model)?.modelCheck)
+}
+
+/** The provider's offer of a model, matched in any case. */
+function serviceFor(peer: Peer, model: string): Peer['services'][number] | undefined {
+  return peer.services.find((entry) => entry.service.trim().toLowerCase() === model.trim().toLowerCase())
 }
 
 function TrustCell({ peer, model }: { peer: Peer; model: string }) {
@@ -55,7 +59,7 @@ function TrustCell({ peer, model }: { peer: Peer; model: string }) {
   const cut = trust !== peer.trustScore && peer.trustScore !== null
   const diffs = peer.diffServices?.length ?? 0
   return (
-    <span className="gc-nowrap gc-trust-cell" title={cut ? `Cut from ${Math.round(peer.trustScore!)}: a verifier check failed (DIFF) on ${model} (open the audit for the reason)` : diffs > 0 ? diffRoutingNote(peer) ?? undefined : undefined}>
+    <span className="gc-nowrap gc-trust-cell" title={cut ? trustCutTitle(peer.trustScore!, model, serviceFor(peer, model)?.modelCheck) : diffs > 0 ? diffRoutingNote(peer) ?? undefined : undefined}>
       {!model && diffs > 0 && <span className="gc-attention" aria-hidden="true" />}
       {score(trust)}
     </span>

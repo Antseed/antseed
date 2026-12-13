@@ -1,3 +1,4 @@
+import { extractUsage } from '@antseed/api-adapter'
 import { decodeHttpRequest, decodeHttpResponse, usageForBilling } from '@antseed/node'
 import { promptTokensOfBody } from '@antseed/node/payments'
 import { isRecord, parseObject, readOutput } from '../shared/output-usage.js'
@@ -162,32 +163,27 @@ export function readSignedUsageCounts(body: Uint8Array): SignedUsageCountsV1 | n
   const get = (key: string): number | undefined => counts.get(key)
   const promptDetails = details['prompt_tokens_details']!
   const inputDetails = details['input_tokens_details']!
-  const hasPrompt = get('prompt_tokens') !== undefined
-  const base = get('prompt_tokens') ?? get('input_tokens')
-  if (base === undefined) return null
+  // An input and an output count must be there: `extractUsage` reads a missing one as 0.
+  if ((get('prompt_tokens') ?? get('input_tokens')) === undefined) return null
+  if ((get('completion_tokens') ?? get('output_tokens')) === undefined) return null
+  // The counts are what `extractUsage` bills of these accepted members; the verifier only decides which bytes pass.
+  const extracted = extractUsage(answer)
+  if (!Number.isSafeInteger(extracted.inputTokens) || extracted.inputTokens !== strictInput) return null
   // As `extractUsage`: the input field decides the shape, and a Responses `cached_tokens` that is there, whatever its
   // value, makes `input_tokens` the whole input.
-  const subset = hasPrompt || inputDetails['cached_tokens'] !== undefined
-  const subsetRead = get('prompt_tokens_details.cached_tokens') ?? get('input_tokens_details.cached_tokens') ?? 0
-  const separateRead = get('cache_read_input_tokens') ?? get('prompt_cache_hit_tokens') ?? 0
-  const cachedRead = Math.max(subsetRead, separateRead)
-  const creation = get('cache_creation_input_tokens') ?? 0
-  const totalInput = subset ? base : base + creation + cachedRead
-  if (!Number.isSafeInteger(totalInput) || totalInput !== strictInput) return null
+  const subset = get('prompt_tokens') !== undefined || inputDetails['cached_tokens'] !== undefined
   const cacheWrite = subset
     ? (get('prompt_tokens_details.cache_write_tokens') ?? get('input_tokens_details.cache_write_tokens') ?? 0)
-    : creation
-  const outputTokens = get('completion_tokens') ?? get('output_tokens')
-  if (outputTokens === undefined) return null
+    : (get('cache_creation_input_tokens') ?? 0)
   const cacheFields = 'cached_tokens' in promptDetails || 'cached_tokens' in inputDetails
     || 'cache_write_tokens' in promptDetails || 'cache_write_tokens' in inputDetails
     || 'cache_read_input_tokens' in usage || 'prompt_cache_hit_tokens' in usage || 'cache_creation_input_tokens' in usage
   return {
-    totalInput,
-    freshInput: Math.max(0, totalInput - cachedRead),
-    cachedRead,
+    totalInput: extracted.inputTokens,
+    freshInput: extracted.freshInputTokens,
+    cachedRead: extracted.cachedInputTokens,
     cacheWrite,
-    outputTokens,
+    outputTokens: extracted.outputTokens,
     subset,
     cacheFields,
   }
