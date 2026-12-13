@@ -1,7 +1,6 @@
+// Imports nothing at runtime but the claim ids: hosts load this module alone as `@antseed/antseed-verifier/tee-level`.
 import type { ClaimResult, VerifyResult } from './antseed-node-types.js'
-import { GPU_CAP_ID } from './caps/gpu-nvidia.js'
-import { NODE_TEE_CAP_ID, PROVIDER_TEE_CAP_ID } from './caps/tee-tdx.js'
-import { claimId } from './shared.js'
+import { GPU_CAP_ID, NODE_TEE_CAP_ID, PROVIDER_TEE_CAP_ID, claimId } from './claim-ids.js'
 
 /**
  * The attestation levels an auditor reports on chain (`AntseedTeeAttestationAudits.TeeLevel`).

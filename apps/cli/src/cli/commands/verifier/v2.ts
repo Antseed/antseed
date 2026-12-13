@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import chalk from 'chalk'
 import type { Command } from 'commander'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
@@ -11,6 +12,7 @@ import { getGlobalOptions } from '../types.js'
 import { recordEpochBoundary } from '../../../verifier/publish/boundaries.js'
 import { runCaptiveAudits } from '../../../verifier/publish/captive.js'
 import { submitTeeAttestation, type TeeLevelVerdictLike } from '../../../verifier/publish/tee.js'
+import { attestTeeFromProxy } from '../../../verifier/publish/tee-live.js'
 import { settleRewardsRemainder } from '../../../verifier/publish/rewards.js'
 import { describeSeverities } from '../../../verifier/publish/billing.js'
 import type { PublishOutcome } from '../../../verifier/publish/outcome.js'
@@ -202,18 +204,31 @@ export function registerVerifierV2Commands(verifier: Command): void {
     .command('tee')
     .description('V2: TEE attestations')
     .command('attest')
-    .description('attest an agent\'s TEE level from a verification result (the antseed-verifier\'s teeLevelFromVerify output)')
-    .requiredOption('--agent <id>', 'the agent id')
-    .requiredOption('--result <file>', 'JSON with level (0 NONE, 1 NODE, 2 FULL_STACK), imageDigest, reason and inconclusive, optionally agentId, owner and epoch; its canonical hash is the evidence hash')
+    .description('attest an agent\'s TEE level: from the running buyer\'s own check of a seller (--peer), or from a verification result file (--agent with --result)')
+    .option('--peer <peerId>', 'check this seller through the running buyer now and report what its antseed-verifier claims support; the agent is the seller\'s on-chain agent')
+    .option('--agent <id>', 'the agent id (required with --result; with --peer it must be the seller\'s agent)')
+    .option('--result <file>', 'JSON with level (0 NONE, 1 NODE, 2 FULL_STACK), imageDigest, reason and inconclusive, optionally agentId, owner and epoch; its canonical hash is the evidence hash')
     .option('--keystore <path>', 'sign with this encrypted JSON keystore')
     .option('--rpc-url <url>', 'Base JSON-RPC URL override')
-    .action(async (options: ChainOptions & { agent: string; result: string }, command: Command) => {
+    .action(async (options: ChainOptions & { agent?: string; result?: string; peer?: string }, command: Command) => {
+      if (Boolean(options.peer) === Boolean(options.result)) throw new Error('pass either --peer <peerId> or --agent <id> with --result <file>')
+      if (options.result && !options.agent) throw new Error('--result needs --agent <id>')
       const globals = getGlobalOptions(command)
       const config = await loadConfig(globals.config)
       const suite = requireSuite(config, options)
       const { wallet } = await resolveAuditorSigner({ config: config.verifier, dataDir: globals.dataDir, ...(options.keystore ? { keystoreFlag: options.keystore } : {}) })
       const [agentId] = parseAgents(options.agent) ?? []
-      const record = JSON.parse(await readFile(options.result, 'utf8')) as TeeLevelVerdictLike
+      if (options.peer) {
+        const evidenceDir = config.verifier?.evidenceDir ?? join(globals.dataDir, 'verifier', 'evidence')
+        const result = await attestTeeFromProxy({
+          suite, signer: wallet, dataDir: globals.dataDir, evidenceDir, peerId: options.peer, ...(agentId !== undefined ? { agentId } : {}),
+        })
+        if (result.recordPath) console.log(chalk.dim(`evidence: ${result.recordPath}`))
+        print(`${result.agentId !== undefined ? `agent ${result.agentId}` : options.peer} TEE`, result)
+        if (result.status === 'refused') process.exitCode = 1
+        return
+      }
+      const record = JSON.parse(await readFile(options.result!, 'utf8')) as TeeLevelVerdictLike
       if (typeof record.level !== 'number') throw new Error(`${options.result} has no numeric level`)
       const result = await submitTeeAttestation({ suite, signer: wallet, agentId: agentId!, verdict: record, evidenceHash: canonicalHashBytes32(record) })
       print(`agent ${agentId} TEE`, result)

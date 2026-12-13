@@ -62,3 +62,18 @@ describe('imageDigestBytes32', () => {
     expect(() => imageDigestBytes32('sha256:12')).toThrow(/not a sha256 image digest/)
   })
 })
+
+describe('the tee-level entry point', () => {
+  it('loads nothing at runtime but the claim ids, so a host can import it without the quote-verification stack', async () => {
+    const { readFile } = await import('node:fs/promises')
+    const runtimeImports = (source: string) => [...source.matchAll(/^import\s+(?!type\b)[^;]*?from\s+'([^']+)'/gm)].map((match) => match[1])
+    expect(runtimeImports(await readFile(new URL('./tee-level.ts', import.meta.url), 'utf8'))).toEqual(['./claim-ids.js'])
+    expect(runtimeImports(await readFile(new URL('./claim-ids.ts', import.meta.url), 'utf8'))).toEqual([])
+  })
+
+  it('reads the same claim ids the caps report', async () => {
+    const ids = await import('./claim-ids.js')
+    expect([ids.NODE_TEE_CAP_ID, ids.PROVIDER_TEE_CAP_ID, ids.GPU_CAP_ID]).toEqual([NODE_TEE_CAP_ID, PROVIDER_TEE_CAP_ID, GPU_CAP_ID])
+    expect(ids.claimId(NODE_TEE_CAP_ID)).toBe(claimId(NODE_TEE_CAP_ID))
+  })
+})

@@ -1,6 +1,7 @@
 import type { ClaimResult } from '../antseed-node-types.js'
 import type { Capability, CapabilityCollectInput, CapabilityVerifyInput, VerifyRound } from '../capability.js'
 import { claimId, computeReportData } from '../shared.js'
+import { NODE_TEE_CAP_ID, PROVIDER_TEE_CAP_ID } from '../claim-ids.js'
 import { generateTdxQuote } from '../collect/configfs.js'
 import { generateDstackAttestation } from '../collect/dstack.js'
 import { composeHashFromEventLog, parseDstackEventLog, rtmr3Events, type DstackEvent } from '../dstack-event-log.js'
@@ -41,10 +42,7 @@ export interface ReportDataBinding {
  * inference provider's TEE (http). Same verify logic; independent evidence.
  */
 
-/** The Antseed seller node's own TEE (mints its quote locally via configfs). */
-export const NODE_TEE_CAP_ID = 'seller-node-tee-genuine'
-/** The downstream inference provider's TEE (quote fetched from the provider's evidence route). */
-export const PROVIDER_TEE_CAP_ID = 'seller-provider-tee-genuine'
+export { NODE_TEE_CAP_ID, PROVIDER_TEE_CAP_ID } from '../claim-ids.js'
 /**
  * Reported with a passing seller node claim: the https origins its measured config forwards
  * prompts to, comma-separated. It describes the node claim and has no evidence of its own.

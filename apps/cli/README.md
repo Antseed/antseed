@@ -821,8 +821,11 @@ remainder on your turn; `--legacy` reads the earlier KBF audits contract). The
 turn-based duties run with `verifier duties` (and first in each `verifier watch`
 tick): `verifier epoch record|show` for the epoch boundaries, `verifier captive
 scan|submit` for captive-base audits of a finished epoch, and the reward
-remainders. `verifier tee attest --agent <id> --result <file>` publishes a TEE
-level, and `verifier v2-status` shows your roles, the epoch, its audit window and
+remainders. `verifier tee attest --peer <peerId>` has the running buyer check a
+seller's TEE now and publishes the level its claims support for the seller's
+agent (an inconclusive check publishes nothing; the record goes under
+`<evidenceDir>/tee`); `--agent <id> --result <file>` publishes one from a result
+file, and `verifier v2-status` shows your roles, the epoch, its audit window and
 the billing check severities. The excessive-price check reads the last finished
 epoch's settled volume once and caches it under `<evidenceDir>/chain-cache`;
 `verifier.predecessorLookbackBlocks` bounds how far before the epoch it looks for

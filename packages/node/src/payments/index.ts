@@ -65,6 +65,8 @@ export { responseBodyInputUsage, signedResponseInputUsage } from './evm/tokenize
 export type { SignedInputUsage } from './evm/tokenizer-signed-usage.js';
 export {
   DEFAULT_LOG_QUERY_CHUNK_BLOCKS,
+  isLogRangeLimitError,
+  logRangeLimitHint,
   queryInBlockChunks,
   resolveScanFromBlock,
 } from './evm/block-range.js';
