@@ -4,6 +4,7 @@ import {
   DEFAULT_LOG_QUERY_CHUNK_BLOCKS,
   forEachBlockChunk,
   isLogRangeLimitError,
+  isLogRateLimitError,
   logRangeLimitHint,
   queryInBlockChunks,
 } from '../src/payments/evm/block-range.js';
@@ -142,5 +143,27 @@ describe('range-limit errors', () => {
     expect(isLogRangeLimitError(new Error('ranges over 10000 blocks are not supported on freetier'))).toBe(true);
     expect(isLogRangeLimitError(new Error('missing revert data'))).toBe(false);
     expect(isLogRangeLimitError(Object.assign(new Error('rate limited'), { code: 429 }))).toBe(false);
+    const wrappedRateLimit = Object.assign(new Error('could not coalesce error'), {
+      error: { code: -32005, message: 'rate limit exceeded' },
+    });
+    expect(isLogRangeLimitError(wrappedRateLimit)).toBe(false);
+    expect(isLogRateLimitError(wrappedRateLimit)).toBe(true);
+  });
+
+  it('retries transient RPC 429 / -32005 rate limits without shrinking the block window', async () => {
+    const widths: number[] = [];
+    let fails = 2;
+    const query = async (from: number, to: number | 'latest') => {
+      const end = to === 'latest' ? from : to;
+      widths.push(end - from + 1);
+      if (fails > 0) {
+        fails -= 1;
+        throw Object.assign(new Error('HTTP error 429'), { error: { code: -32005, message: 'rate limit exceeded' } });
+      }
+      return [`${from}-${end}`];
+    };
+    const out = await queryInBlockChunks(0, 1_999, query, { chunkBlocks: 1_000, rateLimitBaseDelayMs: 0 });
+    expect(out).toEqual(['0-999', '1000-1999']);
+    expect(widths).toEqual([1_000, 1_000, 1_000, 1_000]);
   });
 });

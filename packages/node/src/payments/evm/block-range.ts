@@ -25,6 +25,8 @@ export interface BlockRangeOptions {
    * `onChunk` / concatenated in strict ascending block order.
    */
   concurrency?: number;
+  /** Initial backoff in ms when an RPC rate-limits a log query (default 500; 0 disables delay in tests). */
+  rateLimitBaseDelayMs?: number;
 }
 
 /**
@@ -46,6 +48,18 @@ export function resolveScanFromBlock(
 }
 
 /**
+ * Whether `error` is a transient RPC rate limit (HTTP 429, "rate limit exceeded",
+ * "too many requests") rather than a block-range refusal. Rate limits must back off
+ * and retry the same window instead of shrinking the window down to 1 block.
+ */
+export function isLogRateLimitError(error: unknown): boolean {
+  const { text, codes } = rpcErrorParts(error);
+  if (RANGE_LIMIT_TEXT.test(text)) return false;
+  if (RATE_LIMIT_TEXT.test(text)) return true;
+  return codes.includes(429);
+}
+
+/**
  * Whether `error` is an RPC refusing a log query as too wide: too many blocks,
  * too many results, or a response too large. Only these are retried narrower;
  * any other error ends the scan.
@@ -53,8 +67,10 @@ export function resolveScanFromBlock(
 export function isLogRangeLimitError(error: unknown): boolean {
   const { text, codes } = rpcErrorParts(error);
   if (RANGE_LIMIT_TEXT.test(text)) return true;
+  if (RATE_LIMIT_TEXT.test(text) || codes.includes(429)) return false;
   // -32602 is "invalid params" in general and -32005 "limit exceeded": a
-  // log query's params are only its range and filter, so either names the range.
+  // log query's params are only its range and filter, so either names the range
+  // when it is not a rate-limit error.
   return codes.some((code) => code === -32602 || code === -32005);
 }
 
@@ -73,6 +89,7 @@ export function logRangeLimitHint(error: unknown): number | undefined {
   return undefined;
 }
 
+const RATE_LIMIT_TEXT = /rate limit|too many requests|request limit reached|http error 429|\bstatus(?: code)?\s*429\b/i;
 const RANGE_LIMIT_TEXT = /block range|range (?:is )?too (?:large|wide|big)|max(?:imum)?[^.;]{0,40}\bblocks?\b|exceed[^.;]{0,40}\brange|too many (?:results|logs|blocks)|limited to (?:a )?[\d,]+k?(?:[- ]block)? range|\branges? over [\d,]+ blocks|query returned more than|log response size exceeded|response size (?:is )?(?:too large|exceeded)/i;
 const RANGE_HINTS: readonly RegExp[] = [
   /maximum(?: of)? ([\d,]+)()\s*blocks?/i,
@@ -127,6 +144,26 @@ function narrowerWindow(error: unknown, width: number): number | null {
  * delivering `onChunk` strictly in ascending block order. Any other error, or a
  * one-block window refused, is thrown.
  */
+const MAX_RATE_LIMIT_RETRIES = 5;
+const DEFAULT_RATE_LIMIT_BASE_DELAY_MS = 500;
+
+async function queryWithRateLimitRetry<T>(
+  query: (fromBlock: number, toBlock: number | 'latest') => Promise<readonly T[]>,
+  fromBlock: number,
+  toBlock: number | 'latest',
+  baseDelayMs: number,
+): Promise<readonly T[]> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await query(fromBlock, toBlock);
+    } catch (error) {
+      if (!isLogRateLimitError(error) || attempt >= MAX_RATE_LIMIT_RETRIES) throw error;
+      const delayMs = baseDelayMs * (2 ** attempt);
+      if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
 export async function forEachBlockChunk<T>(
   fromBlock: number,
   toBlock: number,
@@ -136,6 +173,7 @@ export async function forEachBlockChunk<T>(
 ): Promise<void> {
   const chunkBlocks = options.chunkBlocks ?? DEFAULT_LOG_QUERY_CHUNK_BLOCKS;
   const concurrency = options.concurrency ?? 1;
+  const rateLimitBaseDelayMs = options.rateLimitBaseDelayMs ?? DEFAULT_RATE_LIMIT_BASE_DELAY_MS;
   assertBlockNumber(fromBlock, 'fromBlock');
   assertBlockNumber(toBlock, 'toBlock');
   if (!Number.isSafeInteger(chunkBlocks) || chunkBlocks < 1) {
@@ -147,7 +185,7 @@ export async function forEachBlockChunk<T>(
   if (fromBlock > toBlock) {
     // A head snapshot below the floor may simply be stale; let the node decide.
     if (options.openEnded) {
-      await onChunk(await query(fromBlock, 'latest'), fromBlock, 'latest');
+      await onChunk(await queryWithRateLimitRetry(query, fromBlock, 'latest', rateLimitBaseDelayMs), fromBlock, 'latest');
     }
     return;
   }
@@ -160,7 +198,7 @@ export async function forEachBlockChunk<T>(
       const endTag: number | 'latest' = end === toBlock && options.openEnded ? 'latest' : end;
       let found: readonly T[];
       try {
-        found = await query(start, endTag);
+        found = await queryWithRateLimitRetry(query, start, endTag, rateLimitBaseDelayMs);
       } catch (error) {
         const narrower = narrowerWindow(error, end - start + 1);
         if (narrower === null) throw error;
@@ -180,7 +218,7 @@ export async function forEachBlockChunk<T>(
       wave.push({ start: cursor, end, endTag });
       cursor = end + 1;
     }
-    const settled = await Promise.allSettled(wave.map((w) => query(w.start, w.endTag)));
+    const settled = await Promise.allSettled(wave.map((w) => queryWithRateLimitRetry(query, w.start, w.endTag, rateLimitBaseDelayMs)));
     for (let i = 0; i < wave.length; i += 1) {
       const w = wave[i]!;
       const outcome = settled[i]!;

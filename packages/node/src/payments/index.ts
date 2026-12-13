@@ -67,6 +67,7 @@ export {
   DEFAULT_LOG_QUERY_CHUNK_BLOCKS,
   forEachBlockChunk,
   isLogRangeLimitError,
+  isLogRateLimitError,
   logRangeLimitHint,
   queryInBlockChunks,
   resolveScanFromBlock,
