@@ -22,6 +22,7 @@ import {
 import { decodeOneOffChannelPlan } from '@antseed/protocol/payment-codec';
 import {
   announcedPricingFor,
+  announcedUnitModelFor,
   metadataTimestampOf,
   normalizeProvider,
   type BuyerPaymentManager,
@@ -423,9 +424,12 @@ export class BuyerPaymentNegotiator {
    * so any live 402 token quote is superseded once fresh metadata arrives.
    */
   syncPeerMetadata(peer: BuyerPeerView): void {
-    const pricingMap = this._buildPricingMap(peer);
-    if (!pricingMap) return;
-    this._bpm.syncPeerMetadataPricing(peer.peerId, pricingMap, metadataTimestampOf(peer.metadata), peer.metadata);
+    this._bpm.syncPeerMetadataPricing(
+      peer.peerId,
+      () => this._buildPricingMap(peer),
+      metadataTimestampOf(peer.metadata),
+      peer.metadata,
+    );
   }
 
   /**
@@ -440,6 +444,18 @@ export class BuyerPaymentNegotiator {
     maxVideoCostUsdc?: bigint,
   ): bigint | undefined {
     if (route) {
+      const acceptedAnnounced = this._bpm.getAcceptedAnnouncedPricing?.(
+        route.sellerPeerId,
+        route.metadataTimestamp ?? null,
+      ) ?? null;
+      const effectiveUnitModel = acceptedAnnounced
+        ? announcedUnitModelFor(
+          acceptedAnnounced.unitModels,
+          route.provider,
+          route.service,
+          route.serviceApiProtocol,
+        )
+        : route.unitModel;
       const isVideo = Boolean(nativeVideoRoute(request));
       let captured;
       let estimatedCost = 0n;
@@ -452,8 +468,8 @@ export class BuyerPaymentNegotiator {
           request,
           ...(route.videoOptions ? { videoOptions: route.videoOptions } : {}),
         });
-        if (isVideo && captured.requestFacts.kind === 'video' && route.unitModel) {
-          estimatedCost = estimateUnitRequestCost(route.unitModel, captured.context, captured.requestUsage);
+        if (isVideo && captured.requestFacts.kind === 'video' && effectiveUnitModel) {
+          estimatedCost = estimateUnitRequestCost(effectiveUnitModel, captured.context, captured.requestUsage);
         }
       } catch (cause) {
         if (!isVideo) throw cause;
@@ -472,10 +488,6 @@ export class BuyerPaymentNegotiator {
         );
       }
       const liveTokenQuote = this._bpm.getLiveTokenQuote(route.sellerPeerId, route.provider, route.service) ?? undefined;
-      const acceptedAnnounced = this._bpm.getAcceptedAnnouncedPricing?.(
-        route.sellerPeerId,
-        route.metadataTimestamp ?? null,
-      ) ?? null;
       const acceptedTokenPricing = acceptedAnnounced
         ? announcedPricingFor(acceptedAnnounced.pricingMap, route.provider, route.service)
         : undefined;
@@ -484,7 +496,7 @@ export class BuyerPaymentNegotiator {
         context: captured.context,
         requestFacts: captured.requestFacts,
         ...(estimatedCost > 0n ? { estimatedCostUsdc: estimatedCost } : {}),
-        ...(route.unitModel ? { unitModel: route.unitModel } : {}),
+        ...(effectiveUnitModel ? { unitModel: effectiveUnitModel } : {}),
         ...(effectiveTokenPricing ? { tokenPricing: effectiveTokenPricing } : {}),
       });
       return isVideo ? estimatedCost : undefined;
@@ -2017,13 +2029,15 @@ export class BuyerPaymentNegotiator {
     const resolveQuotePricing = (base: ServicePricing | null): ServicePricing => {
       const input = requirements.inputUsdPerMillion ?? base?.inputUsdPerMillion ?? peer.defaultInputUsdPerMillion ?? 0;
       const output = requirements.outputUsdPerMillion ?? base?.outputUsdPerMillion ?? peer.defaultOutputUsdPerMillion ?? 0;
-      const cached = requirements.cachedInputUsdPerMillion !== undefined
-        ? requirements.cachedInputUsdPerMillion
-        : (requirements.inputUsdPerMillion !== undefined
-          ? (base?.cachedInputUsdPerMillion !== undefined
-            ? Math.min(input, base.cachedInputUsdPerMillion)
-            : undefined)
-          : (base ? base.cachedInputUsdPerMillion : peer.defaultCachedInputUsdPerMillion));
+      let cached = requirements.cachedInputUsdPerMillion;
+      if (cached === undefined) {
+        const announcedCached = base?.cachedInputUsdPerMillion;
+        if (requirements.inputUsdPerMillion !== undefined) {
+          if (announcedCached !== undefined) cached = Math.min(input, announcedCached);
+        } else {
+          cached = base ? announcedCached : peer.defaultCachedInputUsdPerMillion;
+        }
+      }
       return {
         inputUsdPerMillion: input,
         outputUsdPerMillion: output,
@@ -2469,15 +2483,20 @@ export class BuyerPaymentNegotiator {
     await this._channelStore.flush?.();
   }
 
-  /** Clear any stale `supersededCommittedFloor` on a channel row before a non-mismatch ghost retirement. */
-  private _clearChannelSupersededFloor(channelId: string): void {
-    const stored = this._channelStore?.getChannel?.(channelId);
-    if (!stored || stored.supersededCommittedFloor == null) return;
-    this._channelStore!.upsertChannel({
+  /** Clear any persisted `supersededCommittedFloor` on `stored` without flushing; returns true when written. */
+  private _clearStoredSupersededFloor(stored: StoredChannel | null | undefined): boolean {
+    if (!stored || stored.supersededCommittedFloor == null || !this._channelStore) return false;
+    this._channelStore.upsertChannel({
       ...stored,
       supersededCommittedFloor: null,
       updatedAt: Date.now(),
     });
+    return true;
+  }
+
+  /** Clear any stale `supersededCommittedFloor` on a channel row before a non-mismatch ghost retirement. */
+  private _clearChannelSupersededFloor(channelId: string): void {
+    this._clearStoredSupersededFloor(this._channelStore?.getChannel?.(channelId));
   }
 
   /** Clear a seller's superseded-channel link in memory and in the local store. */
@@ -2492,13 +2511,9 @@ export class BuyerPaymentNegotiator {
         CHANNEL_ROLE.BUYER,
         this._identity.wallet.address,
       ) ?? null;
-    if (!stored || stored.supersededCommittedFloor == null) return;
-    this._channelStore.upsertChannel({
-      ...stored,
-      supersededCommittedFloor: null,
-      updatedAt: Date.now(),
-    });
-    await this._channelStore.flush?.();
+    if (this._clearStoredSupersededFloor(stored)) {
+      await this._channelStore.flush?.();
+    }
   }
 
   /**

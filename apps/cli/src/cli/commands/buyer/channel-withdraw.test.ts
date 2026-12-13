@@ -286,3 +286,74 @@ test('buyer withdraw with no authorized wallet says how to set one and sends not
   assert.match(printed, /antseed buyer set-authorized-wallet --self/);
   assert.equal(withdraw.mock.callCount(), 0);
 });
+
+async function runCloseCli(
+  context: TestContext,
+  id: string,
+  closeResponse: Record<string, unknown>,
+): Promise<string> {
+  const dataDir = mkdtempSync(join(tmpdir(), 'antseed-channel-close-cli-'));
+  context.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const identity = await loadOrCreateIdentity(dataDir);
+  const store = openChannelStore(dataDir);
+  try {
+    store.upsertChannel(buyerChannel(id, identity.wallet.address));
+  } finally {
+    store.close();
+  }
+  const configPath = join(dataDir, 'config.json');
+  writeFileSync(configPath, JSON.stringify({ payments: { crypto: { chainId: 'base-local' } } }));
+  context.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({
+    ok: true,
+    result: closeResponse,
+  }), { status: 200, headers: { 'content-type': 'application/json' } }));
+
+  const out: string[] = [];
+  context.mock.method(console, 'log', (...args: unknown[]) => { out.push(args.join(' ')); });
+  context.mock.method(process.stderr, 'write', (chunk: string | Uint8Array) => { out.push(String(chunk)); return true; });
+  context.mock.method(process, 'exit', (code?: string | number | null) => { throw new Error(`process.exit(${code})`); });
+
+  const program = new Command()
+    .option('--data-dir <path>', '', dataDir)
+    .option('--config <path>', '', configPath);
+  registerBuyerChannelsCommand(program.command('buyer'));
+  await assert.rejects(
+    program.parseAsync(['buyer', 'channels', 'close', id], { from: 'user' }),
+    /process\.exit\(1\)/,
+  );
+  return out.join('\n');
+}
+
+test('channels close prints on-chain request-close guidance (not retry-shortly) when rejected for price_mismatch', async (context) => {
+  const id = '0x' + 'd1'.repeat(32);
+  const combined = await runCloseCli(context, id, {
+    version: 1,
+    channelId: id,
+    status: 'rejected',
+    code: 'price_mismatch',
+  });
+
+  assert.match(combined, /price_mismatch/);
+  assert.match(combined, /above the buyer's price/i);
+  assert.match(combined, new RegExp(`antseed buyer channels request-close ${id}`));
+  assert.match(combined, new RegExp(`antseed buyer channels withdraw ${id}`));
+  assert.match(combined, /15-minute/i);
+  assert.match(combined, /operator pays gas/i);
+  assert.doesNotMatch(combined, /catch-up authorization was just requested/i);
+});
+
+test('channels close keeps the ordinary pending_auth retry guidance unchanged when there is no price mismatch', async (context) => {
+  const id = '0x' + 'd2'.repeat(32);
+  const combined = await runCloseCli(context, id, {
+    version: 1,
+    channelId: id,
+    status: 'rejected',
+    code: 'pending_auth',
+    reason: 'unsigned spend outstanding (spent=150000 signed=100000)',
+    retryAfterMs: 2_000,
+    requiredCumulativeAmount: '150000',
+  });
+
+  assert.match(combined, /pending_auth/);
+  assert.match(combined, /The seller has served work you have not signed for yet\. The catch-up authorization was just requested — retry in a few seconds\./);
+});

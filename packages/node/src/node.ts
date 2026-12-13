@@ -1735,6 +1735,18 @@ export class AntseedNode extends EventEmitter {
     return negotiator.requestChannelClose(peerId, conn, closeOptions);
   }
 
+  /**
+   * Whether the active or specified channel with `sellerPeerId` has tracked or
+   * persisted stripped pure price-mismatch excess.
+   */
+  hasChannelPriceMismatchExcess(
+    sellerPeerId: string,
+    opts: { channelId?: string; buyerIdentity?: string } = {},
+  ): boolean {
+    const { paymentManager } = this._buyerAccount(opts.buyerIdentity);
+    return paymentManager?.hasPriceMismatchExcess(sellerPeerId, opts.channelId) ?? false;
+  }
+
   /** The paying identity's open connection to a seller, reconnecting when needed. */
   private async _sellerConnectionForClose(peerId: PeerId, context: BuyerIdentityContext | null): Promise<PeerConnection> {
     if (context) {

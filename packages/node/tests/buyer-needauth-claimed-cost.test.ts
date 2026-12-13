@@ -599,26 +599,26 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
 
     it('keeps the combined verified plus open-payable catch-up floor unchanged when reopening counts a subset of open ledger records', async () => {
       // Fill the 50,000 overdraft window with a record-capped claim, then record a pure price mismatch.
-      manager.trackRequestService('cq1-window', 'model-a');
-      deliver('cq1-window', 10_000n, 'model-a');
-      await sellerClaims('cq1-window', 60_002n, 60_002n);
+      manager.trackRequestService('reopen-floor-window', 'model-a');
+      deliver('reopen-floor-window', 10_000n, 'model-a');
+      await sellerClaims('reopen-floor-window', 60_002n, 60_002n);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(10_002n);
       expect(signed()).toBe(60_002n);
 
-      manager.trackRequestService('cq1-mismatch', 'model-a');
-      deliver('cq1-mismatch', 20_000n, 'model-a');
-      await sellerClaims('cq1-mismatch', 50_000n, 20_000n, undefined, 110_002n);
+      manager.trackRequestService('reopen-floor-mismatch', 'model-a');
+      deliver('reopen-floor-mismatch', 20_000n, 'model-a');
+      await sellerClaims('reopen-floor-mismatch', 50_000n, 20_000n, undefined, 110_002n);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(30_004n);
       expect(signed()).toBe(80_004n); // overdraft window still full (30,004 + 50,000)
 
       // Subcase A: two payable open records (80,000 + 40,000) + one unpayable cut-off record (50,000).
       // Reopening for target 105,000 counts only the first payable record (30,004 + 80,000 = 110,004 >= 105,000),
       // leaving the second open; combined verified + open-payable stays 150,004 and target stays 105,000.
-      manager.trackRequestService('cq1-open-1', 'model-a');
-      deliver('cq1-open-1', 80_000n, 'model-a');
-      manager.trackRequestService('cq1-open-2', 'model-b');
-      deliver('cq1-open-2', 40_000n, 'model-b');
-      manager.recordDeliveredResponse(sellerPeerId, 'cq1-cutoff', { costUsdc: 50_000n, cutOff: true });
+      manager.trackRequestService('reopen-floor-open-1', 'model-a');
+      deliver('reopen-floor-open-1', 80_000n, 'model-a');
+      manager.trackRequestService('reopen-floor-open-2', 'model-b');
+      deliver('reopen-floor-open-2', 40_000n, 'model-b');
+      manager.recordDeliveredResponse(sellerPeerId, 'reopen-floor-cutoff', { costUsdc: 50_000n, cutOff: true });
       sent.length = 0;
 
       await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 105_000n);
@@ -637,17 +637,17 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       // Subcase B: fresh channel where the verified + open-payable floor (100,004) sits strictly between
       // stripped target (120,000 - 29,998 = 90,002) and seller target (120,000), with a cut-off record ignored.
       await newManager();
-      manager.trackRequestService('cq1b-window', 'model-a');
-      deliver('cq1b-window', 10_000n, 'model-a');
-      await sellerClaims('cq1b-window', 60_002n, 60_002n);
-      manager.trackRequestService('cq1b-mismatch', 'model-a');
-      deliver('cq1b-mismatch', 20_000n, 'model-a');
-      await sellerClaims('cq1b-mismatch', 50_000n, 20_000n, undefined, 110_002n);
-      manager.trackRequestService('cq1b-open-1', 'model-a');
-      deliver('cq1b-open-1', 30_000n, 'model-a');
-      manager.trackRequestService('cq1b-open-2', 'model-b');
-      deliver('cq1b-open-2', 40_000n, 'model-b');
-      manager.recordDeliveredResponse(sellerPeerId, 'cq1b-cutoff', { costUsdc: 50_000n, cutOff: true });
+      manager.trackRequestService('reopen-floor-b-window', 'model-a');
+      deliver('reopen-floor-b-window', 10_000n, 'model-a');
+      await sellerClaims('reopen-floor-b-window', 60_002n, 60_002n);
+      manager.trackRequestService('reopen-floor-b-mismatch', 'model-a');
+      deliver('reopen-floor-b-mismatch', 20_000n, 'model-a');
+      await sellerClaims('reopen-floor-b-mismatch', 50_000n, 20_000n, undefined, 110_002n);
+      manager.trackRequestService('reopen-floor-b-open-1', 'model-a');
+      deliver('reopen-floor-b-open-1', 30_000n, 'model-a');
+      manager.trackRequestService('reopen-floor-b-open-2', 'model-b');
+      deliver('reopen-floor-b-open-2', 40_000n, 'model-b');
+      manager.recordDeliveredResponse(sellerPeerId, 'reopen-floor-b-cutoff', { costUsdc: 50_000n, cutOff: true });
       sent.length = 0;
 
       await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 120_000n);
@@ -3782,7 +3782,7 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       const sellerIdentity = identityFromPrivateKeyHex('2b'.repeat(32));
       sellerPeerId = sellerIdentity.peerId;
       store.close();
-      const subDir = mkdtempSync(join(tempDir, 'cq3-stale-floor-'));
+      const subDir = mkdtempSync(join(tempDir, 'stale-floor-ghost-'));
       store = new ChannelStore(subDir);
       manager = createManager({ maxPerRequestUsdc: WINDOW, maxReserveAmountUsdc: 1_000_000n, dataDir: subDir });
 
@@ -4832,6 +4832,999 @@ describe('BuyerPaymentManager: claimed cost against the buyer\'s own cost', () =
       expect(sent).toHaveLength(0);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
       expect(signed()).toBe(0n);
+    });
+  });
+
+  describe('price-mismatch excess accessor, advancedDuringPersist guard, and accepted-snapshot unitModels', () => {
+    it('reports hasPriceMismatchExcess in memory, on a retired persisted row, and false when no excess or stale cumulative is stored', async () => {
+      expect(manager.hasPriceMismatchExcess(sellerPeerId)).toBe(false);
+      expect(manager.hasPriceMismatchExcess(sellerPeerId, channelId)).toBe(false);
+
+      // Honest claim: still no stripped price-mismatch excess.
+      deliver('excess-honest', OWN_COST);
+      await sellerClaims('excess-honest', OWN_COST, OWN_COST);
+      expect(manager.hasPriceMismatchExcess(sellerPeerId)).toBe(false);
+
+      // Pure price-mismatch claim (150k claimed for 100k tokens): strips 49,998 and persists checkpoint.
+      deliver('excess-mismatch', OWN_COST);
+      await sellerClaims('excess-mismatch', 150_000n, OWN_COST, undefined, OWN_COST + 150_000n);
+      expect(manager.hasPriceMismatchExcess(sellerPeerId)).toBe(true);
+      expect(manager.hasPriceMismatchExcess(sellerPeerId, channelId)).toBe(true);
+      expect(manager.hasPriceMismatchExcess(sellerPeerId, '0x' + '99'.repeat(32))).toBe(false);
+
+      // Reload from disk: hydrated active channel reports true.
+      store.close();
+      store = new ChannelStore(tempDir);
+      const reloaded = createManager({ maxPerRequestUsdc: WINDOW, maxReserveAmountUsdc: RESERVE });
+      expect(reloaded.hasPriceMismatchExcess(sellerPeerId)).toBe(true);
+      expect(reloaded.hasPriceMismatchExcess(sellerPeerId, channelId)).toBe(true);
+
+      // Retiring the active channel clears in-memory state; passing channelId still reads true directly
+      // from the persisted deferredServiceAttribution row (while active-session lookup returns false).
+      reloaded.retireSession(sellerPeerId, CHANNEL_STATUS.GHOST);
+      expect(reloaded.hasPriceMismatchExcess(sellerPeerId)).toBe(false);
+      expect(reloaded.hasPriceMismatchExcess(sellerPeerId, channelId)).toBe(true);
+
+      // Stale-cumulative guard: a persisted deferredServiceAttribution whose cumulative != authMax returns false.
+      const row = store.getChannel(channelId)!;
+      const staleChannelId = '0x' + '77'.repeat(32);
+      store.upsertChannel({
+        ...row,
+        sessionId: staleChannelId,
+        authMax: (BigInt(row.authMax) + 1n).toString(),
+        updatedAt: Date.now(),
+      });
+      expect(reloaded.hasPriceMismatchExcess(sellerPeerId, staleChannelId)).toBe(false);
+    });
+
+    it('aborts superseded ghost retirement and clears supersededCommittedFloor when a parallel signature advances the channel during persist flush', async () => {
+      const sellerIdentity = identityFromPrivateKeyHex('33'.repeat(32));
+      sellerPeerId = sellerIdentity.peerId;
+      store.close();
+      const subDir = mkdtempSync(join(tempDir, 'advanced-during-persist-'));
+      store = new ChannelStore(subDir);
+      manager = createManager({ maxPerRequestUsdc: WINDOW, maxReserveAmountUsdc: RESERVE, dataDir: subDir });
+      vi.spyOn(manager, 'getBalance').mockImplementation(async () => ({ available: 10_000_000n, reserved: RESERVE }));
+      manager.setChannelDepositReader(async () => RESERVE);
+
+      const chId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, RESERVE, PRICING);
+      await manager.handleAuthAck(sellerPeerId, { channelId: chId });
+      sent.length = 0;
+
+      // Record a pure price-mismatch claim: seller claims 150k for 100k tokens -> buyer signs 100,002 and strips 49,998.
+      deliver('adv-r1', OWN_COST);
+      await sendClaimedCostNeedAuth({
+        manager,
+        sellerPeerId,
+        channelId: chId,
+        reserve: RESERVE,
+        mux,
+        requestId: 'adv-r1',
+        cost: 150_000n,
+        tokens: OWN_COST,
+        requiredCumulative: 150_000n,
+      });
+      expect(manager.getCumulativeAmount(sellerPeerId)).toBe(OWN_COST + ROUNDING);
+
+      // Wrap store so the first flush() after supersededCommittedFloor is written simulates a parallel
+      // signature advancing authMax on disk above cumulativeAfter (100,002 -> 125,000).
+      let persistFlushCount = 0;
+      let clearedFlushCount = 0;
+      const wrappedStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+        flush: vi.fn(async () => {
+          const row = store.getChannel(chId);
+          if (row?.supersededCommittedFloor != null) {
+            persistFlushCount += 1;
+            if (persistFlushCount === 1) {
+              store.upsertChannel({
+                ...row,
+                authMax: '125000',
+                updatedAt: Date.now(),
+              });
+            }
+          } else if (persistFlushCount > 0) {
+            clearedFlushCount += 1;
+          }
+        }),
+      });
+
+      const depositsClient = {
+        getBuyerBalance: vi.fn(async () => ({ available: 0n, reserved: RESERVE, lastActivityAt: 0n })),
+      };
+      const channelsClient = {
+        getSession: vi.fn(async () => ({
+          buyer: identity.wallet.address,
+          seller: sellerIdentity.wallet.address,
+          deposit: RESERVE,
+          settled: 0n,
+          metadataHash: '0x' + '00'.repeat(32),
+          deadline: BigInt(Math.floor(Date.now() / 1000) + 3600),
+          settledAt: 0n,
+          closeRequestedAt: 0n,
+          status: 1,
+        })),
+      };
+      const negotiator = new BuyerPaymentNegotiator(
+        identity, manager, depositsClient as never, channelsClient as never, wrappedStore, {}, { emit: vi.fn() },
+      );
+      const { buyerSide, sellerSide } = connectionPair();
+      const sellerPayment = new PaymentMux(sellerSide);
+      wireFrames(sellerSide, { proxy: { handleFrame: async () => {} }, payment: sellerPayment, verification: new VerificationMux(sellerSide) });
+      const buyerPayment = negotiator.getOrCreatePaymentMux(toPeerId(sellerPeerId), buyerSide);
+      wireFrames(buyerSide, { proxy: { handleFrame: async () => {} }, payment: buyerPayment, verification: new VerificationMux(buyerSide) });
+
+      const peerView: PeerInfo = {
+        peerId: toPeerId(sellerPeerId),
+        lastSeen: 1_000,
+        defaultInputUsdPerMillion: 1,
+        defaultOutputUsdPerMillion: 1,
+        providers: ['example-provider'],
+        providerPricing: {
+          'example-provider': {
+            defaults: PRICING,
+            services: { 'example-model': PRICING },
+          },
+        },
+      };
+
+      try {
+        const session = manager.getActiveSession(sellerPeerId)!;
+        const recovery = await (negotiator as unknown as {
+          _recoverExistingSession: (
+            peer: PeerInfo,
+            conn: typeof buyerSide,
+            session: typeof session,
+            minBudgetPerRequest: bigint,
+            targetCumulative: bigint,
+          ) => Promise<{ outcome: string; priceMismatch?: { releasableReserve: bigint } }>;
+        })._recoverExistingSession(peerView, buyerSide, session, 10_000n, 150_000n);
+
+        expect(recovery).toEqual({ outcome: 'recovered' });
+        expect(persistFlushCount).toBe(1);
+        expect(clearedFlushCount).toBeGreaterThanOrEqual(1);
+        const finalRow = store.getChannel(chId);
+        expect(finalRow?.status).toBe(CHANNEL_STATUS.ACTIVE);
+        expect(finalRow?.supersededCommittedFloor ?? null).toBeNull();
+        expect(finalRow?.authMax).toBe('125000');
+        const supersededMap = (negotiator as unknown as { _supersededChannels: Map<string, unknown> })._supersededChannels;
+        expect(supersededMap.has(sellerPeerId)).toBe(false);
+      } finally {
+        negotiator.cleanup();
+      }
+    });
+
+    it('caps hybrid image NeedAuth and session unit NeedAuth at the newer accepted unitModel when sending through an older higher-priced peer view', async () => {
+      const sellerIdentity = identityFromPrivateKeyHex('34'.repeat(32));
+      sellerPeerId = sellerIdentity.peerId;
+      store.close();
+      const subDir = mkdtempSync(join(tempDir, 'accepted-unit-model-lower-'));
+      store = new ChannelStore(subDir);
+      manager = createManager({ maxPerRequestUsdc: WINDOW, maxReserveAmountUsdc: RESERVE, dataDir: subDir });
+
+      const olderImageModel: UnitBillingModelV1 = {
+        version: 1,
+        components: [{ unit: 'output_images', priceUsd: 0.05 }], // 50,000 base units
+      };
+      const newerImageModel: UnitBillingModelV1 = {
+        version: 1,
+        components: [{ unit: 'output_images', priceUsd: 0.01 }], // 10,000 base units
+      };
+      const hybridPricing: ServicePricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
+      const zeroPricing: ServicePricing = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+
+      const makeImagePeer = (timestamp: number, model: UnitBillingModelV1, tokenPricing: ServicePricing): PeerInfo => ({
+        peerId: toPeerId(sellerPeerId),
+        lastSeen: timestamp,
+        providers: ['openai'],
+        defaultInputUsdPerMillion: tokenPricing.inputUsdPerMillion,
+        defaultOutputUsdPerMillion: tokenPricing.outputUsdPerMillion,
+        providerPricing: {
+          openai: {
+            defaults: tokenPricing,
+            services: {
+              'hybrid-image': hybridPricing,
+              'pure-image': zeroPricing,
+            },
+          },
+        },
+        providerServiceApiProtocols: {
+          openai: {
+            services: {
+              'hybrid-image': ['openai-images'],
+              'pure-image': ['openai-images'],
+            },
+          },
+        },
+        providerServiceUnitBillingModels: {
+          openai: {
+            services: {
+              'hybrid-image': { 'openai-images': model },
+              'pure-image': { 'openai-images': model },
+            },
+          },
+        },
+        metadata: {
+          peerId: toPeerId(sellerPeerId),
+          version: METADATA_VERSION,
+          providers: [{
+            provider: 'openai',
+            services: ['hybrid-image', 'pure-image'],
+            defaultPricing: tokenPricing,
+            servicePricing: {
+              'hybrid-image': hybridPricing,
+              'pure-image': zeroPricing,
+            },
+            serviceApiProtocols: {
+              'hybrid-image': ['openai-images'],
+              'pure-image': ['openai-images'],
+            },
+            serviceUnitBillingModels: {
+              'hybrid-image': { 'openai-images': model },
+              'pure-image': { 'openai-images': model },
+            },
+            maxConcurrency: 4,
+          }],
+          region: 'us',
+          timestamp,
+          signature: '00',
+        },
+      });
+
+      const olderView = makeImagePeer(1_000, olderImageModel, zeroPricing);
+      const newerView = makeImagePeer(2_000, newerImageModel, zeroPricing);
+
+      const sellerStore = new ChannelStore(join(subDir, 'seller'));
+      const ownership = new ResourceOwnershipStore(join(subDir, 'metering.db'));
+      const seller = new SellerPaymentManager(sellerIdentity, {
+        rpcUrl: 'http://127.0.0.1:1',
+        chainId: 31337,
+        channelsContractAddress: '0x' + 'cc'.repeat(20),
+        dataDir: join(subDir, 'seller'),
+        minBudgetPerRequest: '10000',
+        suggestedReserveAmount: '1000000',
+      }, sellerStore);
+      fakeChannelChain(seller.channelsClient, {
+        buyerAddress: identity.wallet.address,
+        sellerAddress: sellerIdentity.wallet.address,
+        firstSignCap: RESERVE,
+      });
+
+      const provider: Provider = {
+        name: 'openai',
+        services: ['hybrid-image', 'pure-image'],
+        pricing: {
+          defaults: zeroPricing,
+          services: {
+            'hybrid-image': hybridPricing,
+            'pure-image': zeroPricing,
+          },
+        },
+        serviceApiProtocols: {
+          'hybrid-image': ['openai-images'],
+          'pure-image': ['openai-images'],
+        },
+        serviceUnitBillingModels: {
+          'hybrid-image': { 'openai-images': newerImageModel },
+          'pure-image': { 'openai-images': newerImageModel },
+        },
+        maxConcurrency: 4,
+        getCapacity: () => ({ current: 0, max: 4 }),
+        handleRequest: vi.fn(async (req: SerializedHttpRequest) => {
+          const parsed = JSON.parse(new TextDecoder().decode(req.body)) as { model: string };
+          const body = parsed.model === 'hybrid-image'
+            ? { created: 1, data: [{ b64_json: 'AAAA' }], usage: { input_tokens: 5_000, output_tokens: 0, total_tokens: 5_000 } }
+            : { created: 1, data: [{ b64_json: 'AAAA' }] };
+          return {
+            requestId: req.requestId,
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: new TextEncoder().encode(JSON.stringify(body)),
+          };
+        }),
+      };
+
+      const { buyerSide, sellerSide } = connectionPair();
+      const sellerPayment = new PaymentMux(sellerSide);
+      const sellerVerification = new VerificationMux(sellerSide);
+      sellerPayment.onSpendingAuth((payload) => { void seller.handleSpendingAuth(identity.peerId, payload, sellerPayment); });
+      const sellerHandler = new SellerRequestHandler({
+        identity: sellerIdentity,
+        providers: [provider],
+        sellerPaymentManager: seller,
+        sessionTracker: null,
+        channelsClient: seller.channelsClient,
+        announcer: null,
+        emit: () => false,
+        resourceOwnershipStore: ownership,
+      });
+      const { mux: sellerProxy } = sellerHandler.handleConnection(sellerSide, identity.peerId, sellerPayment, sellerVerification);
+      wireFrames(sellerSide, { proxy: sellerProxy, payment: sellerPayment, verification: sellerVerification });
+
+      const depositsClient = {
+        getBuyerBalance: vi.fn(async () => ({ available: 5_000_000n, reserved: 0n, lastActivityAt: 0n })),
+      };
+      const negotiator = new BuyerPaymentNegotiator(
+        identity, manager, depositsClient as never, seller.channelsClient, store, {}, { emit: vi.fn() },
+      );
+      const buyerPayment = negotiator.getOrCreatePaymentMux(toPeerId(sellerPeerId), buyerSide);
+      const buyerProxy = new ProxyMux(buyerSide);
+      const buyerVerification = new VerificationMux(buyerSide);
+      wireFrames(buyerSide, { proxy: buyerProxy, payment: buyerPayment, verification: buyerVerification });
+
+      const buyerHandler = new BuyerRequestHandler({ requestTimeoutMs: 60_000 }, {
+        localPeerId: identity.peerId,
+        negotiator,
+        verificationStorage: null,
+        verificationSampler: null,
+        getConnection: async () => buyerSide,
+        getMux: () => buyerProxy,
+        getVerificationMux: () => buyerVerification,
+        registerPaymentMux: () => {},
+      });
+
+      const makeImageReq = (requestId: string, model: string): SerializedHttpRequest => ({
+        requestId,
+        method: 'POST',
+        path: '/v1/images/generations',
+        headers: { 'content-type': 'application/json', 'x-antseed-provider': 'openai' },
+        body: new TextEncoder().encode(JSON.stringify({ model, prompt: 'a cube', n: 1 })),
+      });
+      const settleAsync = async (): Promise<void> => {
+        for (let i = 0; i < 6; i += 1) {
+          await negotiator.drainPendingNeedAuth();
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      };
+
+      try {
+        // 1. Open channel with newerView ($0.01/image, timestamp 2,000).
+        const r1 = await buyerHandler.sendRequest(newerView, makeImageReq('cb1-open', 'pure-image'));
+        expect(r1.statusCode).toBe(200);
+        await settleAsync();
+        expect(manager.getVerifiedCost(sellerPeerId)).toBe(10_000n);
+        expect(manager.getCumulativeAmount(sellerPeerId)).toBe(10_000n);
+
+        // 2. Seller raises its billing to the old $0.05/image price; buyer sends hybrid image via OLDER view (timestamp 1,000, $0.05/image).
+        //    Must cap at accepted $0.01/image (+2 rounding) + 5,000 tokens (+2 rounding) = 15,004 (NOT 55,000!).
+        provider.serviceUnitBillingModels = {
+          'hybrid-image': { 'openai-images': olderImageModel },
+          'pure-image': { 'openai-images': olderImageModel },
+        };
+        const r2 = await buyerHandler.sendRequest(olderView, makeImageReq('cb1-hybrid', 'hybrid-image'));
+        expect(r2.statusCode).toBe(200);
+        await settleAsync();
+        const hybridMax = maxAcceptableClaim(5_000n, 1) + maxAcceptableClaim(10_000n, 1);
+        expect(manager.getVerifiedCost(sellerPeerId)).toBe(10_000n + hybridMax);
+        expect(manager.getCumulativeAmount(sellerPeerId)).toBe(10_000n + hybridMax);
+
+        // 3. Pure-unit session NeedAuth via the same older higher-priced view ($0.05/image):
+        //    the seller returns 402 because its metered spend exceeds the capped auth, so the buyer
+        //    replaces the channel (preserving the accepted $0.01/image model) and caps the retried pure-unit NeedAuth at pureMax.
+        const pureAfter = await buyerHandler.sendRequest(olderView, makeImageReq('cb1-pure', 'pure-image'));
+        expect(pureAfter.statusCode).toBe(200);
+        await settleAsync();
+        const pureMax = maxAcceptableClaim(10_000n, 1);
+        expect(manager.getVerifiedCost(sellerPeerId)).toBe(pureMax);
+        expect(manager.getCumulativeAmount(sellerPeerId)).toBe(pureMax);
+      } finally {
+        negotiator.cleanup();
+        sellerStore.close();
+        ownership.close();
+      }
+    }, 30_000);
+
+    it('uses the newer accepted unitModel for one-off video plan/reserve and refuses an older higher-priced seller plan', async () => {
+      const sellerIdentity = identityFromPrivateKeyHex('35'.repeat(32));
+      sellerPeerId = sellerIdentity.peerId;
+      store.close();
+      const subDir = mkdtempSync(join(tempDir, 'accepted-unit-model-video-'));
+      store = new ChannelStore(subDir);
+      manager = createManager({
+        maxPerRequestUsdc: WINDOW,
+        maxReserveAmountUsdc: RESERVE,
+        maxVideoRequestUsdc: 5_000_000n,
+        dataDir: subDir,
+      });
+
+      const olderVideoModel: UnitBillingModelV1 = {
+        version: 1,
+        components: [{ unit: 'video_generations', priceUsd: 1.0 }], // 1,000,000 base units
+      };
+      const newerVideoModel: UnitBillingModelV1 = {
+        version: 1,
+        components: [{ unit: 'video_generations', priceUsd: 0.2 }], // 200,000 base units
+      };
+      const zeroPricing: ServicePricing = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+
+      const makeVideoPeer = (timestamp: number, model: UnitBillingModelV1): PeerInfo => ({
+        peerId: toPeerId(sellerPeerId),
+        lastSeen: timestamp,
+        providers: ['venice'],
+        defaultInputUsdPerMillion: 0,
+        defaultOutputUsdPerMillion: 0,
+        providerPricing: { venice: { defaults: zeroPricing, services: { 'video-model': zeroPricing } } },
+        providerServiceApiProtocols: { venice: { services: { 'video-model': ['venice-video'] } } },
+        providerServiceUnitBillingModels: { venice: { services: { 'video-model': { 'venice-video': model } } } },
+        metadata: {
+          peerId: toPeerId(sellerPeerId),
+          version: METADATA_VERSION,
+          providers: [{
+            provider: 'venice',
+            services: ['video-model'],
+            defaultPricing: zeroPricing,
+            servicePricing: { 'video-model': zeroPricing },
+            serviceApiProtocols: { 'video-model': ['venice-video'] },
+            serviceUnitBillingModels: { 'video-model': { 'venice-video': model } },
+            maxConcurrency: 4,
+          }],
+          region: 'us',
+          timestamp,
+          signature: '00',
+        },
+      });
+
+      const olderView = makeVideoPeer(1_000, olderVideoModel);
+      const newerView = makeVideoPeer(2_000, newerVideoModel);
+
+      const sellerStore = new ChannelStore(join(subDir, 'seller'));
+      const ownership = new ResourceOwnershipStore(join(subDir, 'metering.db'));
+      const seller = new SellerPaymentManager(sellerIdentity, {
+        rpcUrl: 'http://127.0.0.1:1',
+        chainId: 31337,
+        channelsContractAddress: '0x' + 'cc'.repeat(20),
+        dataDir: join(subDir, 'seller'),
+        minBudgetPerRequest: '10000',
+        suggestedReserveAmount: '1000000',
+      }, sellerStore);
+      fakeChannelChain(seller.channelsClient, {
+        buyerAddress: identity.wallet.address,
+        sellerAddress: sellerIdentity.wallet.address,
+        firstSignCap: 5_000_000n,
+      });
+
+      const provider: Provider = {
+        name: 'venice',
+        services: ['video-model'],
+        pricing: { defaults: zeroPricing, services: { 'video-model': zeroPricing } },
+        serviceApiProtocols: { 'video-model': ['venice-video'] },
+        serviceUnitBillingModels: { 'video-model': { 'venice-video': newerVideoModel } },
+        maxConcurrency: 4,
+        getCapacity: () => ({ current: 0, max: 4 }),
+        handleRequest: vi.fn(async (req: SerializedHttpRequest) => ({
+          requestId: req.requestId,
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: new TextEncoder().encode(JSON.stringify({ queue_id: `job-${req.requestId}`, status: 'PENDING' })),
+        })),
+      };
+
+      const { buyerSide, sellerSide } = connectionPair();
+      const sellerPayment = new PaymentMux(sellerSide);
+      const sellerVerification = new VerificationMux(sellerSide);
+      sellerPayment.onSpendingAuth((payload) => { void seller.handleSpendingAuth(identity.peerId, payload, sellerPayment); });
+      const sellerHandler = new SellerRequestHandler({
+        identity: sellerIdentity,
+        providers: [provider],
+        sellerPaymentManager: seller,
+        sessionTracker: null,
+        channelsClient: seller.channelsClient,
+        announcer: null,
+        emit: () => false,
+        resourceOwnershipStore: ownership,
+      });
+      const { mux: sellerProxy } = sellerHandler.handleConnection(sellerSide, identity.peerId, sellerPayment, sellerVerification);
+      wireFrames(sellerSide, { proxy: sellerProxy, payment: sellerPayment, verification: sellerVerification });
+
+      const depositsClient = {
+        getBuyerBalance: vi.fn(async () => ({ available: 10_000_000n, reserved: 0n, lastActivityAt: 0n })),
+      };
+      const negotiator = new BuyerPaymentNegotiator(
+        identity, manager, depositsClient as never, seller.channelsClient, store, {}, { emit: vi.fn() },
+      );
+      const buyerPayment = negotiator.getOrCreatePaymentMux(toPeerId(sellerPeerId), buyerSide);
+      const buyerProxy = new ProxyMux(buyerSide);
+      const buyerVerification = new VerificationMux(buyerSide);
+      wireFrames(buyerSide, { proxy: buyerProxy, payment: buyerPayment, verification: buyerVerification });
+
+      const buyerHandler = new BuyerRequestHandler({ requestTimeoutMs: 60_000 }, {
+        localPeerId: identity.peerId,
+        negotiator,
+        verificationStorage: null,
+        verificationSampler: null,
+        getConnection: async () => buyerSide,
+        getMux: () => buyerProxy,
+        getVerificationMux: () => buyerVerification,
+        registerPaymentMux: () => {},
+      });
+
+      const makeVideoReq = (requestId: string): SerializedHttpRequest => ({
+        requestId,
+        method: 'POST',
+        path: '/api/v1/video/queue',
+        headers: { 'content-type': 'application/json', 'x-antseed-provider': 'venice' },
+        body: new TextEncoder().encode(JSON.stringify({ model: 'video-model', prompt: 'ocean wave', duration: '5s' })),
+      });
+
+      try {
+        // 1. Accept newerView ($0.20/video, timestamp 2,000) via a real one-off video open.
+        const r1 = await buyerHandler.sendRequest(newerView, makeVideoReq('cb2-v1'));
+        expect(r1.statusCode).toBe(200);
+        expect(r1.headers['x-antseed-video-price-usdc']).toBe('200000');
+
+        // 2. Sending through olderView ($1.00/video, timestamp 1,000) while seller still charges $0.20:
+        //    buyer uses accepted $0.20 price and accepts the $0.20 plan!
+        const r2 = await buyerHandler.sendRequest(olderView, makeVideoReq('cb2-v2-accepted'));
+        expect(r2.statusCode).toBe(200);
+        expect(r2.headers['x-antseed-video-price-usdc']).toBe('200000');
+
+        // 3. Seller tries to send an older higher-priced $1.00 plan while buyer holds newerView ($0.20):
+        //    buyer MUST refuse with peer-protocol-violation instead of reserving $1.00!
+        provider.serviceUnitBillingModels = { 'video-model': { 'venice-video': olderVideoModel } };
+        await expect(
+          buyerHandler.sendRequest(olderView, makeVideoReq('cb2-v3-refused')),
+        ).rejects.toMatchObject({ code: 'peer-protocol-violation' });
+        expect(manager.getOneOffChannelForRequest(sellerPeerId, 'cb2-v3-refused')).toBeNull();
+      } finally {
+        negotiator.cleanup();
+        sellerStore.close();
+        ownership.close();
+      }
+    }, 30_000);
+
+    it('accepts an honest seller at a newer higher accepted unitModel without capping or faulting with peer-protocol-violation', async () => {
+      const sellerIdentity = identityFromPrivateKeyHex('36'.repeat(32));
+      sellerPeerId = sellerIdentity.peerId;
+      store.close();
+      const subDir = mkdtempSync(join(tempDir, 'accepted-unit-model-higher-'));
+      store = new ChannelStore(subDir);
+      manager = createManager({
+        maxPerRequestUsdc: WINDOW,
+        maxReserveAmountUsdc: RESERVE,
+        maxVideoRequestUsdc: 5_000_000n,
+        dataDir: subDir,
+      });
+
+      const olderImageModel: UnitBillingModelV1 = { version: 1, components: [{ unit: 'output_images', priceUsd: 0.01 }] };
+      const newerImageModel: UnitBillingModelV1 = { version: 1, components: [{ unit: 'output_images', priceUsd: 0.05 }] };
+      const olderVideoModel: UnitBillingModelV1 = { version: 1, components: [{ unit: 'video_generations', priceUsd: 0.2 }] };
+      const newerVideoModel: UnitBillingModelV1 = { version: 1, components: [{ unit: 'video_generations', priceUsd: 1.0 }] };
+      const zeroPricing: ServicePricing = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+
+      const makePeer = (timestamp: number, imgModel: UnitBillingModelV1, vidModel: UnitBillingModelV1): PeerInfo => ({
+        peerId: toPeerId(sellerPeerId),
+        lastSeen: timestamp,
+        providers: ['media'],
+        defaultInputUsdPerMillion: 0,
+        defaultOutputUsdPerMillion: 0,
+        providerPricing: { media: { defaults: zeroPricing, services: { 'img-svc': zeroPricing, 'vid-svc': zeroPricing } } },
+        providerServiceApiProtocols: { media: { services: { 'img-svc': ['openai-images'], 'vid-svc': ['venice-video'] } } },
+        providerServiceUnitBillingModels: {
+          media: {
+            services: {
+              'img-svc': { 'openai-images': imgModel },
+              'vid-svc': { 'venice-video': vidModel },
+            },
+          },
+        },
+        metadata: {
+          peerId: toPeerId(sellerPeerId),
+          version: METADATA_VERSION,
+          providers: [{
+            provider: 'media',
+            services: ['img-svc', 'vid-svc'],
+            defaultPricing: zeroPricing,
+            servicePricing: { 'img-svc': zeroPricing, 'vid-svc': zeroPricing },
+            serviceApiProtocols: { 'img-svc': ['openai-images'], 'vid-svc': ['venice-video'] },
+            serviceUnitBillingModels: {
+              'img-svc': { 'openai-images': imgModel },
+              'vid-svc': { 'venice-video': vidModel },
+            },
+            maxConcurrency: 4,
+          }],
+          region: 'us',
+          timestamp,
+          signature: '00',
+        },
+      });
+
+      const olderView = makePeer(1_000, olderImageModel, olderVideoModel);
+      const newerView = makePeer(2_000, newerImageModel, newerVideoModel);
+
+      const sellerStore = new ChannelStore(join(subDir, 'seller'));
+      const ownership = new ResourceOwnershipStore(join(subDir, 'metering.db'));
+      const seller = new SellerPaymentManager(sellerIdentity, {
+        rpcUrl: 'http://127.0.0.1:1',
+        chainId: 31337,
+        channelsContractAddress: '0x' + 'cc'.repeat(20),
+        dataDir: join(subDir, 'seller'),
+        minBudgetPerRequest: '10000',
+        suggestedReserveAmount: '1000000',
+      }, sellerStore);
+      fakeChannelChain(seller.channelsClient, {
+        buyerAddress: identity.wallet.address,
+        sellerAddress: sellerIdentity.wallet.address,
+        firstSignCap: 5_000_000n,
+      });
+
+      const provider: Provider = {
+        name: 'media',
+        services: ['img-svc', 'vid-svc'],
+        pricing: { defaults: zeroPricing, services: { 'img-svc': zeroPricing, 'vid-svc': zeroPricing } },
+        serviceApiProtocols: { 'img-svc': ['openai-images'], 'vid-svc': ['venice-video'] },
+        serviceUnitBillingModels: {
+          'img-svc': { 'openai-images': newerImageModel },
+          'vid-svc': { 'venice-video': newerVideoModel },
+        },
+        maxConcurrency: 4,
+        getCapacity: () => ({ current: 0, max: 4 }),
+        handleRequest: vi.fn(async (req: SerializedHttpRequest) => ({
+          requestId: req.requestId,
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: new TextEncoder().encode(
+            req.path.endsWith('/video/queue')
+              ? JSON.stringify({ queue_id: `job-${req.requestId}`, status: 'PENDING' })
+              : JSON.stringify({ created: 1, data: [{ b64_json: 'AAAA' }] }),
+          ),
+        })),
+      };
+
+      const { buyerSide, sellerSide } = connectionPair();
+      const sellerPayment = new PaymentMux(sellerSide);
+      const sellerVerification = new VerificationMux(sellerSide);
+      sellerPayment.onSpendingAuth((payload) => { void seller.handleSpendingAuth(identity.peerId, payload, sellerPayment); });
+      const sellerHandler = new SellerRequestHandler({
+        identity: sellerIdentity,
+        providers: [provider],
+        sellerPaymentManager: seller,
+        sessionTracker: null,
+        channelsClient: seller.channelsClient,
+        announcer: null,
+        emit: () => false,
+        resourceOwnershipStore: ownership,
+      });
+      const { mux: sellerProxy } = sellerHandler.handleConnection(sellerSide, identity.peerId, sellerPayment, sellerVerification);
+      wireFrames(sellerSide, { proxy: sellerProxy, payment: sellerPayment, verification: sellerVerification });
+
+      const depositsClient = {
+        getBuyerBalance: vi.fn(async () => ({ available: 10_000_000n, reserved: 0n, lastActivityAt: 0n })),
+      };
+      const negotiator = new BuyerPaymentNegotiator(
+        identity, manager, depositsClient as never, seller.channelsClient, store, {}, { emit: vi.fn() },
+      );
+      const buyerPayment = negotiator.getOrCreatePaymentMux(toPeerId(sellerPeerId), buyerSide);
+      const buyerProxy = new ProxyMux(buyerSide);
+      const buyerVerification = new VerificationMux(buyerSide);
+      wireFrames(buyerSide, { proxy: buyerProxy, payment: buyerPayment, verification: buyerVerification });
+
+      const buyerHandler = new BuyerRequestHandler({ requestTimeoutMs: 60_000 }, {
+        localPeerId: identity.peerId,
+        negotiator,
+        verificationStorage: null,
+        verificationSampler: null,
+        getConnection: async () => buyerSide,
+        getMux: () => buyerProxy,
+        getVerificationMux: () => buyerVerification,
+        registerPaymentMux: () => {},
+      });
+
+      const settleAsync = async (): Promise<void> => {
+        for (let i = 0; i < 6; i += 1) {
+          await negotiator.drainPendingNeedAuth();
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      };
+
+      try {
+        // 1. Open session with newerView ($0.05/image, $1.00/video, timestamp 2,000).
+        const r1 = await buyerHandler.sendRequest(newerView, {
+          requestId: 'cb3-img-1',
+          method: 'POST',
+          path: '/v1/images/generations',
+          headers: { 'content-type': 'application/json', 'x-antseed-provider': 'media' },
+          body: new TextEncoder().encode(JSON.stringify({ model: 'img-svc', prompt: 'cube', n: 1 })),
+        });
+        expect(r1.statusCode).toBe(200);
+        await settleAsync();
+        expect(manager.getVerifiedCost(sellerPeerId)).toBe(50_000n);
+
+        // 2. Send image request through OLDER cheaper view ($0.01/image): honest $0.05 claim is accepted in full (NOT capped at $0.01!).
+        const r2 = await buyerHandler.sendRequest(olderView, {
+          requestId: 'cb3-img-2',
+          method: 'POST',
+          path: '/v1/images/generations',
+          headers: { 'content-type': 'application/json', 'x-antseed-provider': 'media' },
+          body: new TextEncoder().encode(JSON.stringify({ model: 'img-svc', prompt: 'sphere', n: 1 })),
+        });
+        expect(r2.statusCode).toBe(200);
+        await settleAsync();
+        expect(manager.getVerifiedCost(sellerPeerId)).toBe(100_000n);
+        expect(manager.getCumulativeAmount(sellerPeerId)).toBe(100_000n);
+
+        // 3. Send video create through OLDER cheaper view ($0.20/video): honest $1.00 plan is accepted (NOT faulted!).
+        const r3 = await buyerHandler.sendRequest(olderView, {
+          requestId: 'cb3-vid-1',
+          method: 'POST',
+          path: '/api/v1/video/queue',
+          headers: { 'content-type': 'application/json', 'x-antseed-provider': 'media' },
+          body: new TextEncoder().encode(JSON.stringify({ model: 'vid-svc', prompt: 'wave', duration: '5s' })),
+        });
+        expect(r3.statusCode).toBe(200);
+        expect(r3.headers['x-antseed-video-price-usdc']).toBe('1000000');
+      } finally {
+        negotiator.cleanup();
+        sellerStore.close();
+        ownership.close();
+      }
+    }, 30_000);
+
+    it('fails closed when a newer accepted snapshot lacks the unitModel for the route', async () => {
+      const sellerIdentity = identityFromPrivateKeyHex('37'.repeat(32));
+      sellerPeerId = sellerIdentity.peerId;
+      store.close();
+      const subDir = mkdtempSync(join(tempDir, 'accepted-unit-model-missing-'));
+      store = new ChannelStore(subDir);
+      manager = createManager({ maxPerRequestUsdc: WINDOW, maxReserveAmountUsdc: RESERVE, dataDir: subDir });
+      vi.spyOn(manager, 'getBalance').mockImplementation(async () => ({ available: 5_000_000n, reserved: RESERVE }));
+      manager.setChannelDepositReader(async () => RESERVE);
+
+      const paidRate: ServicePricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
+      const imageModel: UnitBillingModelV1 = { version: 1, components: [{ unit: 'output_images', priceUsd: 0.05 }] };
+      const videoModel: UnitBillingModelV1 = { version: 1, components: [{ unit: 'video_generations', priceUsd: 0.5 }] };
+
+      // Install accepted snapshot at timestamp 2,000 with paid token pricing and NO unit models.
+      const newerMetadata: PeerMetadata = {
+        peerId: toPeerId(sellerPeerId),
+        version: METADATA_VERSION,
+        providers: [{
+          provider: 'media',
+          services: ['img-svc', 'vid-svc'],
+          defaultPricing: paidRate,
+          servicePricing: { 'img-svc': paidRate, 'vid-svc': paidRate },
+          serviceApiProtocols: { 'img-svc': ['openai-images'], 'vid-svc': ['venice-video'] },
+          maxConcurrency: 4,
+        }],
+        region: 'us',
+        timestamp: 2_000,
+        signature: '00',
+      };
+      await manager.authorizeSpending(
+        sellerPeerId,
+        mux,
+        10_000n,
+        RESERVE,
+        paidRate,
+        { defaults: paidRate, services: { 'img-svc': paidRate, 'vid-svc': paidRate }, providerDefaults: { media: paidRate }, providerServices: { media: { 'img-svc': paidRate, 'vid-svc': paidRate } } },
+        newerMetadata,
+      );
+
+      const olderView: PeerInfo = {
+        peerId: toPeerId(sellerPeerId),
+        lastSeen: 1_000,
+        providers: ['media'],
+        defaultInputUsdPerMillion: 1,
+        defaultOutputUsdPerMillion: 1,
+        providerPricing: { media: { defaults: paidRate, services: { 'img-svc': paidRate, 'vid-svc': paidRate } } },
+        providerServiceApiProtocols: { media: { services: { 'img-svc': ['openai-images'], 'vid-svc': ['venice-video'] } } },
+        providerServiceUnitBillingModels: {
+          media: {
+            services: {
+              'img-svc': { 'openai-images': imageModel },
+              'vid-svc': { 'venice-video': videoModel },
+            },
+          },
+        },
+        metadata: {
+          peerId: toPeerId(sellerPeerId),
+          version: METADATA_VERSION,
+          providers: [{
+            provider: 'media',
+            services: ['img-svc', 'vid-svc'],
+            defaultPricing: paidRate,
+            servicePricing: { 'img-svc': paidRate, 'vid-svc': paidRate },
+            serviceApiProtocols: { 'img-svc': ['openai-images'], 'vid-svc': ['venice-video'] },
+            serviceUnitBillingModels: {
+              'img-svc': { 'openai-images': imageModel },
+              'vid-svc': { 'venice-video': videoModel },
+            },
+            maxConcurrency: 4,
+          }],
+          region: 'us',
+          timestamp: 1_000,
+          signature: '00',
+        },
+      };
+
+      const negotiator = new BuyerPaymentNegotiator(
+        identity, manager, null, null, store, {}, { emit: vi.fn() },
+      );
+      const { buyerSide } = connectionPair();
+      const sendProxyRequest = vi.fn((req: SerializedHttpRequest, onResponse: (res: unknown, meta: { streamingStart: boolean }) => void) => {
+        onResponse({
+          requestId: req.requestId,
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: new Uint8Array(0),
+        }, { streamingStart: false });
+      });
+      const buyerHandler = new BuyerRequestHandler({ requestTimeoutMs: 60_000 }, {
+        localPeerId: identity.peerId,
+        negotiator,
+        verificationStorage: null,
+        verificationSampler: null,
+        getConnection: async () => buyerSide,
+        getMux: () => ({ sendProxyRequest, cancelProxyRequest: vi.fn(), activeRequestCount: () => 0 } as never),
+        getVerificationMux: () => ({} as never),
+        registerPaymentMux: () => {},
+      });
+
+      try {
+        await expect(buyerHandler.sendRequest(olderView, {
+          requestId: 'cb4-vid',
+          method: 'POST',
+          path: '/api/v1/video/queue',
+          headers: { 'content-type': 'application/json', 'x-antseed-provider': 'media' },
+          body: new TextEncoder().encode(JSON.stringify({ model: 'vid-svc', prompt: 'wave', duration: '5s' })),
+        })).rejects.toThrow(/Video requests require advertised unit pricing/);
+
+        await expect(buyerHandler.sendRequest(olderView, {
+          requestId: 'cb4-img',
+          method: 'POST',
+          path: '/v1/images/generations',
+          headers: { 'content-type': 'application/json', 'x-antseed-provider': 'media' },
+          body: new TextEncoder().encode(JSON.stringify({ model: 'img-svc', prompt: 'cube', n: 1 })),
+        })).rejects.toThrow(/without service unit billing metadata/);
+
+        expect(sendProxyRequest).not.toHaveBeenCalled();
+      } finally {
+        negotiator.cleanup();
+      }
+    });
+
+    it('preserves the newer accepted unitModel across cleanupSession and channel replacement, and keeps free-by-price unit rules', async () => {
+      const sellerIdentity = identityFromPrivateKeyHex('38'.repeat(32));
+      sellerPeerId = sellerIdentity.peerId;
+      store.close();
+      const subDir = mkdtempSync(join(tempDir, 'accepted-unit-model-cleanup-'));
+      store = new ChannelStore(subDir);
+      manager = createManager({ maxPerRequestUsdc: WINDOW, maxReserveAmountUsdc: RESERVE, dataDir: subDir });
+      vi.spyOn(manager, 'getBalance').mockImplementation(async () => ({ available: 5_000_000n, reserved: RESERVE }));
+      manager.setChannelDepositReader(async () => RESERVE);
+
+      const zeroPricing: ServicePricing = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+      const oldPaidImage: UnitBillingModelV1 = { version: 1, components: [{ unit: 'output_images', priceUsd: 0.05 }] };
+      const newLowerImage: UnitBillingModelV1 = { version: 1, components: [{ unit: 'output_images', priceUsd: 0.01 }] };
+      const freeImage: UnitBillingModelV1 = { version: 1, components: [{ unit: 'output_images', priceUsd: 0 }] };
+
+      const makeImagePeer = (timestamp: number, model: UnitBillingModelV1): PeerInfo => ({
+        peerId: toPeerId(sellerPeerId),
+        lastSeen: timestamp,
+        providers: ['openai'],
+        defaultInputUsdPerMillion: 0,
+        defaultOutputUsdPerMillion: 0,
+        providerPricing: { openai: { defaults: zeroPricing, services: { 'example-image': zeroPricing } } },
+        providerServiceApiProtocols: { openai: { services: { 'example-image': ['openai-images'] } } },
+        providerServiceUnitBillingModels: { openai: { services: { 'example-image': { 'openai-images': model } } } },
+        metadata: {
+          peerId: toPeerId(sellerPeerId),
+          version: METADATA_VERSION,
+          providers: [{
+            provider: 'openai',
+            services: ['example-image'],
+            defaultPricing: zeroPricing,
+            servicePricing: { 'example-image': zeroPricing },
+            serviceApiProtocols: { 'example-image': ['openai-images'] },
+            serviceUnitBillingModels: { 'example-image': { 'openai-images': model } },
+            maxConcurrency: 4,
+          }],
+          region: 'us',
+          timestamp,
+          signature: '00',
+        },
+      });
+
+      const newerPeer = makeImagePeer(2_000, newLowerImage);
+      const olderPaidPeer = makeImagePeer(1_000, oldPaidImage);
+      const olderFreePeer = makeImagePeer(1_000, freeImage);
+      const newerFreePeer = makeImagePeer(3_000, freeImage);
+
+      const ch1 = await manager.authorizeSpending(
+        sellerPeerId,
+        mux,
+        10_000n,
+        RESERVE,
+        zeroPricing,
+        { defaults: zeroPricing, services: { 'example-image': zeroPricing }, providerDefaults: { openai: zeroPricing }, providerServices: { openai: { 'example-image': zeroPricing } }, unitBilledServices: ['example-image'] },
+        newerPeer.metadata,
+      );
+      await manager.handleAuthAck(sellerPeerId, { channelId: ch1 });
+
+      // Simulate session cleanup / retirement (channel replacement clears active session state).
+      manager.cleanupSession(sellerPeerId);
+
+      // Re-open channel using the OLDER higher-priced peer view: accepted snapshot ($0.01/image) MUST survive cleanupSession!
+      const ch2 = await manager.authorizeSpending(
+        sellerPeerId,
+        mux,
+        10_000n,
+        RESERVE,
+        zeroPricing,
+        { defaults: zeroPricing, services: { 'example-image': zeroPricing }, providerDefaults: { openai: zeroPricing }, providerServices: { openai: { 'example-image': zeroPricing } }, unitBilledServices: ['example-image'] },
+        olderPaidPeer.metadata,
+      );
+      await manager.handleAuthAck(sellerPeerId, { channelId: ch2 });
+
+      const negotiator = new BuyerPaymentNegotiator(
+        identity, manager, null, null, store, {}, { emit: vi.fn() },
+      );
+      const { buyerSide } = connectionPair();
+      const queuedResponses: Array<{
+        requestId: string;
+        statusCode: number;
+        headers: Record<string, string>;
+        body: Uint8Array;
+      }> = [];
+      const sendProxyRequest = vi.fn((req: SerializedHttpRequest, onResponse: (res: unknown, meta: { streamingStart: boolean }) => void) => {
+        const next = queuedResponses.shift() ?? {
+          requestId: req.requestId,
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: new TextEncoder().encode(JSON.stringify({ created: 1, data: [{ b64_json: 'AAAA' }] })),
+        };
+        onResponse({ ...next, requestId: req.requestId }, { streamingStart: false });
+      });
+      const buyerHandler = new BuyerRequestHandler({ requestTimeoutMs: 60_000 }, {
+        localPeerId: identity.peerId,
+        negotiator,
+        verificationStorage: null,
+        verificationSampler: null,
+        getConnection: async () => buyerSide,
+        getMux: () => ({ sendProxyRequest, cancelProxyRequest: vi.fn(), activeRequestCount: () => 0 } as never),
+        getVerificationMux: () => ({} as never),
+        registerPaymentMux: () => {},
+      });
+
+      const makeImgReq = (requestId: string): SerializedHttpRequest => ({
+        requestId,
+        method: 'POST',
+        path: '/v1/images/generations',
+        headers: { 'content-type': 'application/json', 'x-antseed-provider': 'openai' },
+        body: new TextEncoder().encode(JSON.stringify({ model: 'example-image', prompt: 'cube', n: 1 })),
+      });
+
+      try {
+        // 1. After cleanupSession + replacement, sending through olderPaidPeer ($0.05) still tracks accepted $0.01 model!
+        await buyerHandler.sendRequest(olderPaidPeer, makeImgReq('cb5-after-cleanup'));
+        const tracked = manager.getRequestBilling('cb5-after-cleanup');
+        expect(tracked?.unitModel).toEqual(newLowerImage);
+
+        // 2. Older view-free unit route stays FREE against the newer paid ($0.01) snapshot (402 refused with 409).
+        const seller402 = {
+          requestId: 'cb5-view-free',
+          statusCode: 402,
+          headers: { 'content-type': 'application/json' },
+          body: new TextEncoder().encode(JSON.stringify({ error: 'payment_required', minBudgetPerRequest: '10000' })),
+        };
+        queuedResponses.push(seller402);
+        const freeRes = await buyerHandler.sendRequest(olderFreePeer, makeImgReq('cb5-view-free'));
+        expect(freeRes.statusCode).toBe(409);
+
+        // 3. Newer accepted free unit snapshot (timestamp 3,000) makes an older paid peer view ($0.05) free (402 refused with 409).
+        negotiator.syncPeerMetadata(newerFreePeer);
+        queuedResponses.push({ ...seller402, requestId: 'cb5-newer-free' });
+        const newerFreeRes = await buyerHandler.sendRequest(olderPaidPeer, makeImgReq('cb5-newer-free'));
+        expect(newerFreeRes.statusCode).toBe(409);
+
+        // 4. Lazy syncPeerMetadataPricing skips the pricing-map builder when an incoming timestamp is stale or no session exists.
+        const staleBuilder = vi.fn(() => ({ defaults: zeroPricing, services: {} }));
+        manager.syncPeerMetadataPricing(sellerPeerId, staleBuilder, 1_000, olderPaidPeer.metadata);
+        expect(staleBuilder).not.toHaveBeenCalled();
+        const unknownPeerBuilder = vi.fn(() => ({ defaults: zeroPricing, services: {} }));
+        manager.syncPeerMetadataPricing(peerId('unknown-peer'), unknownPeerBuilder, 5_000, newerFreePeer.metadata);
+        expect(unknownPeerBuilder).not.toHaveBeenCalled();
+      } finally {
+        negotiator.cleanup();
+      }
     });
   });
 });

@@ -29,7 +29,8 @@ import { decodeWorkerTail, MAX_WORKERS_PER_CHANNEL, withWorkerAttribution } from
 import { debugLog, debugWarn } from './debug.js';
 import { peerIdToAddress, type PeerId } from '@antseed/protocol/peer-id';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
-import type { PeerMetadata } from '@antseed/protocol/peer-metadata';
+import { mergeProviderAnnouncements, type PeerMetadata } from '@antseed/protocol/peer-metadata';
+import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
 import { BuyerChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type StoredChannel } from './channel-store-types.js';
 import {
   advanceUsageMetadata,
@@ -160,12 +161,31 @@ export interface BuyerPaymentConfig {
   dataDir: string;
 }
 
+/** Per-provider -> per-service -> per-protocol accepted unit billing models from discovery metadata. */
+export type AcceptedUnitBillingModels = Record<
+  string,
+  Record<string, Partial<Record<ServiceApiProtocol, UnitBillingModelV1>>>
+>;
+
+/**
+ * Latest accepted discovery pricing snapshot for a seller (outlives session
+ * retirement so channel replacement and stale cached peer views cannot
+ * downgrade token rates or unit billing models).
+ */
+export interface AcceptedDiscoverySnapshot {
+  pricingMap: SessionPricingMap;
+  unitBilledServices: ReadonlySet<string>;
+  unitModels: AcceptedUnitBillingModels;
+  metadataTimestamp: number | null;
+}
+
 /** Why a NeedAuth for a colony-pool request must not be signed, or null when it may be judged as usual. */
 function workerDeliveryProblem(
   delivery: WorkerDelivery,
   payload: NeedAuthPayload,
   pricing: ServicePricing | null | undefined,
   unitBilled: boolean,
+  readTokens: () => ParsedNeedAuthTokensResult = () => parseValidatedNeedAuthTokens(payload),
 ): string | null {
   // Before anything is priced: a request sent free owes nothing, whatever the session's paid pricing says.
   if (delivery.free && (hasPositiveCost(payload.lastRequestCost) || payload.billingUsage != null)) {
@@ -174,7 +194,7 @@ function workerDeliveryProblem(
   if (delivery.state === 'pending') return 'the worker\'s answer was not verified in time';
   if (delivery.state === 'failed' || !delivery.usage) return 'the worker\'s answer did not verify';
   const usage = delivery.usage;
-  const parsedTokens = parseValidatedNeedAuthTokens(payload);
+  const parsedTokens = readTokens();
   if (!parsedTokens.ok) {
     return `billed ${parsedTokens.reason}`;
   }
@@ -679,12 +699,8 @@ export class BuyerPaymentManager {
 
   /** sellerPeerId -> full pricing map (defaults + per-service/provider overrides from peer metadata / 402) */
   private readonly _sessionPricing = new Map<string, SessionPricingMap>();
-  /** sellerPeerId -> latest accepted announced pricing map (outlives session retirement for replacement ordering) */
-  private readonly _announcedSessionPricing = new Map<string, SessionPricingMap>();
-  /** sellerPeerId -> metadata timestamp of the latest accepted pricing map, or null when timestamp-less */
-  private readonly _sessionPricingTimestamp = new Map<string, number | null>();
-  /** sellerPeerId -> unit-billed services from the latest accepted metadata snapshot */
-  private readonly _announcedUnitBilledServices = new Map<string, Set<string>>();
+  /** sellerPeerId -> latest accepted discovery pricing snapshot (outlives session retirement for replacement ordering) */
+  private readonly _acceptedDiscoverySnapshots = new Map<string, AcceptedDiscoverySnapshot>();
   /** sellerPeerId -> accepted downward live 402 token quote binding until discovery refreshes or session ends */
   private readonly _liveTokenQuotes = new Map<string, LiveTokenQuoteBinding>();
   /** sellerPeerId -> service names announced on a unit-billed protocol or with a unit billing model */
@@ -1385,10 +1401,10 @@ export class BuyerPaymentManager {
     this._rejectedPeers.delete(sellerPeerId);
     this._responseTokenTotals.delete(sellerPeerId);
     this._clearRequestBillingForSeller(sellerPeerId);
-    // Accepted discovery metadata (_announcedSessionPricing, _sessionPricingTimestamp,
-    // _announcedUnitBilledServices) and worker delivery state outlive the session so
-    // channel replacement cannot downgrade pricing from a retained older peer view
-    // and forgotten worker requests stay refused on the next channel too.
+    // Accepted discovery metadata (_acceptedDiscoverySnapshots) and worker
+    // delivery state outlive the session so channel replacement cannot
+    // downgrade token or unit pricing from a retained older peer view and
+    // forgotten worker requests stay refused on the next channel too.
     this._workerDeliveries.retireAnswered(sellerPeerId);
   }
 
@@ -1482,6 +1498,37 @@ export class BuyerPaymentManager {
     paymentMux.sendSpendingAuth(spendingAuth);
 
     return session.sessionId;
+  }
+
+  /**
+   * Whether `sellerPeerId`'s channel has tracked or persisted stripped pure
+   * price-mismatch excess (`_priceMismatchExcess > 0n` in memory or in the
+   * channel row's persisted `deferredServiceAttribution`).
+   */
+  hasPriceMismatchExcess(sellerPeerId: string, channelId?: string): boolean {
+    const active = this.getActiveSession(sellerPeerId);
+    const matchesActive = active != null
+      && (channelId === undefined || active.sessionId.toLowerCase() === channelId.toLowerCase());
+    if (matchesActive && (this._priceMismatchExcess.get(sellerPeerId) ?? 0n) > 0n) {
+      return true;
+    }
+    const channel = matchesActive
+      ? active
+      : (channelId !== undefined ? this._channelStore.getChannel(channelId) : null);
+    if (!channel || channel.peerId !== sellerPeerId) return false;
+    let persistedCumulative: bigint;
+    try {
+      persistedCumulative = BigInt(channel.authMax || '0');
+    } catch {
+      return false;
+    }
+    const deferred = decodeDeferredServiceAttribution(channel.deferredServiceAttribution);
+    return Boolean(
+      deferred
+      && deferred.cumulative === persistedCumulative
+      && deferred.priceMismatchExcess !== undefined
+      && deferred.priceMismatchExcess > 0n,
+    );
   }
 
   /**
@@ -2199,12 +2246,13 @@ export class BuyerPaymentManager {
     // unbound defaults merge is clamped to at most the announced defaults.
     this._liveTokenQuotes.delete(sellerPeerId);
     const incomingTimestamp = metadataTimestampOf(metadataArg);
-    const installedTimestamp = this._sessionPricingTimestamp.get(sellerPeerId) ?? null;
+    const installedSnapshot = this._acceptedDiscoverySnapshots.get(sellerPeerId);
+    const installedTimestamp = installedSnapshot?.metadataTimestamp ?? null;
     const preserveInstalledMetadata = isOlderMetadataTimestamp(incomingTimestamp, installedTimestamp);
     const effectiveTimestamp = preserveInstalledMetadata ? installedTimestamp : incomingTimestamp;
     if (pricingMap) {
       const installedAnnounced = preserveInstalledMetadata
-        ? this._announcedSessionPricing.get(sellerPeerId)
+        ? installedSnapshot?.pricingMap
         : undefined;
       const announcedMap = cloneSessionPricingMap(installedAnnounced ?? pricingMap);
       const liveQuote = pricingMap.liveQuote;
@@ -2226,8 +2274,23 @@ export class BuyerPaymentManager {
         ...announcedMap,
         defaults,
       });
-      this._announcedSessionPricing.set(sellerPeerId, cloneSessionPricingMap(announcedMap));
-      this._sessionPricingTimestamp.set(sellerPeerId, effectiveTimestamp);
+      const unitBilledServices = preserveInstalledMetadata && installedSnapshot
+        ? new Set(installedSnapshot.unitBilledServices)
+        : collectUnitBilledServices(pricingMap, metadataArg);
+      const unitModels = preserveInstalledMetadata && installedSnapshot
+        ? cloneAcceptedUnitModels(installedSnapshot.unitModels)
+        : collectAcceptedUnitModels(metadataArg);
+      this._acceptedDiscoverySnapshots.set(sellerPeerId, {
+        pricingMap: cloneSessionPricingMap(announcedMap),
+        unitBilledServices: new Set(unitBilledServices),
+        unitModels,
+        metadataTimestamp: effectiveTimestamp,
+      });
+      if (unitBilledServices.size > 0) {
+        this._sessionUnitBilledServices.set(sellerPeerId, unitBilledServices);
+      } else {
+        this._sessionUnitBilledServices.delete(sellerPeerId);
+      }
       if (validLiveQuote) {
         this._liveTokenQuotes.set(sellerPeerId, {
           ...(validLiveQuote.provider ? { provider: normalizeProvider(validLiveQuote.provider) } : {}),
@@ -2246,19 +2309,22 @@ export class BuyerPaymentManager {
         ...(existing?.providerDefaults ? { providerDefaults: cloneServicePricingRecord(existing.providerDefaults) } : {}),
         ...(existing?.providerServices ? { providerServices: cloneProviderServices(existing.providerServices) } : {}),
       });
-      this._announcedSessionPricing.delete(sellerPeerId);
-      this._sessionPricingTimestamp.delete(sellerPeerId);
-      this._announcedUnitBilledServices.delete(sellerPeerId);
-    }
-    const unitBilledServices = preserveInstalledMetadata && this._announcedSessionPricing.has(sellerPeerId)
-      ? new Set(this._announcedUnitBilledServices.get(sellerPeerId) ?? [])
-      : collectUnitBilledServices(pricingMap, metadataArg);
-    if (unitBilledServices.size > 0) {
-      this._sessionUnitBilledServices.set(sellerPeerId, unitBilledServices);
-      if (pricingMap) this._announcedUnitBilledServices.set(sellerPeerId, new Set(unitBilledServices));
+      this._acceptedDiscoverySnapshots.delete(sellerPeerId);
+      const unitBilledServices = collectUnitBilledServices(undefined, metadataArg);
+      if (unitBilledServices.size > 0) {
+        this._sessionUnitBilledServices.set(sellerPeerId, unitBilledServices);
+      } else {
+        this._sessionUnitBilledServices.delete(sellerPeerId);
+      }
     } else {
-      this._sessionUnitBilledServices.delete(sellerPeerId);
-      if (pricingMap && !preserveInstalledMetadata) this._announcedUnitBilledServices.delete(sellerPeerId);
+      const unitBilledServices = preserveInstalledMetadata && installedSnapshot
+        ? new Set(installedSnapshot.unitBilledServices)
+        : collectUnitBilledServices(undefined, metadataArg);
+      if (unitBilledServices.size > 0) {
+        this._sessionUnitBilledServices.set(sellerPeerId, unitBilledServices);
+      } else {
+        this._sessionUnitBilledServices.delete(sellerPeerId);
+      }
     }
 
     const { channelId, salt, deadline } = terms;
@@ -3194,6 +3260,7 @@ export class BuyerPaymentManager {
     record: DeliveredResponse | undefined,
     requestBilling: BuyerRequestBillingEntry | undefined,
     buyerService: string | undefined,
+    readTokens: () => ParsedNeedAuthTokensResult = () => parseValidatedNeedAuthTokens(payload),
   ): {
     claimedCost: bigint;
     verifiedCostDelta: bigint;
@@ -3201,7 +3268,7 @@ export class BuyerPaymentManager {
     tokens: NeedAuthTokenCounts;
     unitUsage?: UnitBillingUsage;
   } | null {
-    const parsedTokens = parseValidatedNeedAuthTokens(payload);
+    const parsedTokens = readTokens();
     if (!parsedTokens.ok) {
       debugWarn(`[BuyerPayment] NeedAuth rejected: ${parsedTokens.reason}`);
       return null;
@@ -3397,9 +3464,11 @@ export class BuyerPaymentManager {
       debugWarn(`[BuyerPayment] Refusing NeedAuth from colony-pool seller ${sellerPeerId.slice(0, 12)}... for request ${payload.requestId ?? '(none)'} it was never sent`);
       return false;
     }
+    let parsedNeedAuthTokens: ParsedNeedAuthTokensResult | undefined;
+    const readTokens = (): ParsedNeedAuthTokensResult => parsedNeedAuthTokens ??= parseValidatedNeedAuthTokens(payload);
     if (workerDelivery) {
       const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService, requestBilling?.context.provider);
-      const problem = workerDeliveryProblem(workerDelivery, payload, pricing, Boolean(requestBilling?.unitModel));
+      const problem = workerDeliveryProblem(workerDelivery, payload, pricing, Boolean(requestBilling?.unitModel), readTokens);
       if (problem) {
         debugWarn(`[BuyerPayment] Refusing NeedAuth from ${sellerPeerId.slice(0, 12)}... for request ${payload.requestId}: ${problem}`);
         return false;
@@ -3519,6 +3588,7 @@ export class BuyerPaymentManager {
       record,
       requestBilling,
       buyerService,
+      readTokens,
     );
     if (!claim) return false;
     const {
@@ -4056,6 +4126,20 @@ export class BuyerPaymentManager {
     }
     const existing = this.getOneOffChannelForRequest(sellerPeerId, requestId);
     if (existing) return existing;
+    const resolvedPricingMap = pricingMapFromMetadata(metadataArg);
+    if (resolvedPricingMap && metadataArg) {
+      const incomingTimestamp = metadataTimestampOf(metadataArg);
+      const installedSnapshot = this._acceptedDiscoverySnapshots.get(sellerPeerId);
+      if (!isOlderMetadataTimestamp(incomingTimestamp, installedSnapshot?.metadataTimestamp ?? null)) {
+        const unitBilledServices = collectUnitBilledServices(resolvedPricingMap, metadataArg);
+        this._acceptedDiscoverySnapshots.set(sellerPeerId, {
+          pricingMap: cloneSessionPricingMap(resolvedPricingMap),
+          unitBilledServices,
+          unitModels: collectAcceptedUnitModels(metadataArg),
+          metadataTimestamp: incomingTimestamp,
+        });
+      }
+    }
     const terms = await this._newChannelTerms(sellerPeerId, metadataArg);
     const { channelId, deadline } = terms;
     const metadata = this._sanitizeMetadata({ ...ZERO_METADATA });
@@ -4684,7 +4768,7 @@ export class BuyerPaymentManager {
   }
 
   /**
-   * Return the latest accepted announced pricing snapshot for `sellerPeerId`
+   * Return the latest accepted discovery pricing snapshot for `sellerPeerId`
    * when `incomingTimestamp` is strictly older than what is already installed
    * (same timestamp ordering as `syncPeerMetadataPricing`). Returns `null` when
    * the incoming peer view has an equal or newer timestamp or nothing is
@@ -4693,40 +4777,41 @@ export class BuyerPaymentManager {
   getAcceptedAnnouncedPricing(
     sellerPeerId: string,
     incomingTimestamp: number | null,
-  ): { pricingMap: SessionPricingMap; metadataTimestamp: number | null } | null {
-    const installedAnnounced = this._announcedSessionPricing.get(sellerPeerId);
-    const installedTimestamp = this._sessionPricingTimestamp.get(sellerPeerId) ?? null;
-    if (!installedAnnounced || !isOlderMetadataTimestamp(incomingTimestamp, installedTimestamp)) {
+  ): AcceptedDiscoverySnapshot | null {
+    const installed = this._acceptedDiscoverySnapshots.get(sellerPeerId);
+    if (!installed || !isOlderMetadataTimestamp(incomingTimestamp, installed.metadataTimestamp)) {
       return null;
     }
     return {
-      pricingMap: cloneSessionPricingMap(installedAnnounced),
-      metadataTimestamp: installedTimestamp,
+      pricingMap: cloneSessionPricingMap(installed.pricingMap),
+      unitBilledServices: new Set(installed.unitBilledServices),
+      unitModels: cloneAcceptedUnitModels(installed.unitModels),
+      metadataTimestamp: installed.metadataTimestamp,
     };
   }
 
   /**
    * Synchronize freshly discovered peer metadata pricing for a seller.
-   * Ignores stale or non-newer peer views before cloning, clears any live 402
-   * token quote superseded by fresh discovery metadata (newer
-   * `metadata.timestamp`, or changed announced pricing when timestamps are
-   * absent), and refreshes the active session's announced pricing map and
-   * unit-billed service set.
+   * Ignores stale or non-newer peer views before evaluating a lazy pricing-map
+   * builder or cloning, clears any live 402 token quote superseded by fresh
+   * discovery metadata (newer `metadata.timestamp`, or changed announced
+   * pricing/unit models when timestamps are absent), and refreshes the accepted
+   * snapshot and active session's announced pricing map and unit-billed service set.
    */
   syncPeerMetadataPricing(
     sellerPeerId: string,
-    pricingMap: SessionPricingMap | undefined,
+    pricingMapOrBuilder: SessionPricingMap | (() => SessionPricingMap | undefined) | undefined,
     metadataTimestamp: number | null,
     metadataArg?: PeerMetadata,
   ): void {
-    if (!pricingMap) return;
+    if (!pricingMapOrBuilder) return;
     const hasSessionState = this._sessionPricing.has(sellerPeerId)
       || this._liveTokenQuotes.has(sellerPeerId)
       || this.getActiveSession(sellerPeerId) != null;
-    const hasAcceptedSnapshot = this._announcedSessionPricing.has(sellerPeerId);
-    if (!hasSessionState && !hasAcceptedSnapshot) return;
+    const installedSnapshot = this._acceptedDiscoverySnapshots.get(sellerPeerId);
+    if (!hasSessionState && !installedSnapshot) return;
 
-    const installedTimestamp = this._sessionPricingTimestamp.get(sellerPeerId) ?? null;
+    const installedTimestamp = installedSnapshot?.metadataTimestamp ?? null;
     if (metadataTimestamp != null) {
       if (installedTimestamp != null && metadataTimestamp <= installedTimestamp) {
         return;
@@ -4735,17 +4820,24 @@ export class BuyerPaymentManager {
       return;
     }
 
+    const pricingMap = typeof pricingMapOrBuilder === 'function'
+      ? pricingMapOrBuilder()
+      : pricingMapOrBuilder;
+    if (!pricingMap) return;
+
     const nextUnitBilledServices = collectUnitBilledServices(pricingMap, metadataArg);
+    const nextUnitModels = collectAcceptedUnitModels(metadataArg);
     const nextMap = cloneSessionPricingMap(pricingMap);
     if (metadataTimestamp == null) {
-      const installedAnnounced = this._announcedSessionPricing.get(sellerPeerId);
+      const installedAnnounced = installedSnapshot?.pricingMap;
       const installedUnitBilled = hasSessionState
         ? this._sessionUnitBilledServices.get(sellerPeerId)
-        : this._announcedUnitBilledServices.get(sellerPeerId);
+        : installedSnapshot?.unitBilledServices;
       if (
         installedAnnounced != null
         && sameSessionPricingMap(installedAnnounced, nextMap)
         && sameStringSet(installedUnitBilled, nextUnitBilledServices)
+        && sameAcceptedUnitModels(installedSnapshot!.unitModels, nextUnitModels)
       ) {
         return;
       }
@@ -4767,13 +4859,12 @@ export class BuyerPaymentManager {
       }
     }
 
-    this._announcedSessionPricing.set(sellerPeerId, cloneSessionPricingMap(nextMap));
-    this._sessionPricingTimestamp.set(sellerPeerId, metadataTimestamp);
-    if (nextUnitBilledServices.size > 0) {
-      this._announcedUnitBilledServices.set(sellerPeerId, new Set(nextUnitBilledServices));
-    } else {
-      this._announcedUnitBilledServices.delete(sellerPeerId);
-    }
+    this._acceptedDiscoverySnapshots.set(sellerPeerId, {
+      pricingMap: cloneSessionPricingMap(nextMap),
+      unitBilledServices: new Set(nextUnitBilledServices),
+      unitModels: nextUnitModels,
+      metadataTimestamp,
+    });
     if (hasSessionState) {
       this._sessionPricing.set(sellerPeerId, nextMap);
       if (nextUnitBilledServices.size > 0) {
@@ -4987,7 +5078,7 @@ function sameSessionPricingMap(a: SessionPricingMap, b: SessionPricingMap): bool
   return true;
 }
 
-function sameStringSet(a: Set<string> | undefined, b: Set<string>): boolean {
+function sameStringSet(a: ReadonlySet<string> | undefined, b: ReadonlySet<string>): boolean {
   const aSize = a?.size ?? 0;
   if (aSize !== b.size) return false;
   if (aSize === 0) return true;
@@ -5020,4 +5111,165 @@ function collectUnitBilledServices(
     }
   }
   return services;
+}
+
+function cloneUnitBillingModel(model: UnitBillingModelV1): UnitBillingModelV1 {
+  return {
+    version: model.version,
+    components: model.components.map((component) => ({
+      unit: component.unit,
+      priceUsd: component.priceUsd,
+      ...(component.match ? { match: { ...component.match } } : {}),
+    })),
+  };
+}
+
+function cloneAcceptedUnitModels(unitModels: AcceptedUnitBillingModels): AcceptedUnitBillingModels {
+  const out: AcceptedUnitBillingModels = Object.create(null) as AcceptedUnitBillingModels;
+  for (const [provider, services] of Object.entries(unitModels)) {
+    const normalizedProvider = normalizeProvider(provider);
+    const targetServices = (out[normalizedProvider] ??=
+      Object.create(null) as Record<string, Partial<Record<ServiceApiProtocol, UnitBillingModelV1>>>);
+    for (const [service, protocols] of Object.entries(services)) {
+      const targetProtocols = (targetServices[service] ??=
+        Object.create(null) as Partial<Record<ServiceApiProtocol, UnitBillingModelV1>>);
+      for (const [protocol, model] of Object.entries(protocols)) {
+        if (model) {
+          targetProtocols[protocol as ServiceApiProtocol] = cloneUnitBillingModel(model);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function collectAcceptedUnitModels(metadata: PeerMetadata | undefined): AcceptedUnitBillingModels {
+  const out: AcceptedUnitBillingModels = Object.create(null) as AcceptedUnitBillingModels;
+  if (!metadata?.providers?.length) return out;
+  const merged = mergeProviderAnnouncements(metadata.providers).providerServiceUnitBillingModels;
+  for (const [provider, entry] of Object.entries(merged)) {
+    const normalizedProvider = normalizeProvider(provider);
+    const targetServices = (out[normalizedProvider] ??=
+      Object.create(null) as Record<string, Partial<Record<ServiceApiProtocol, UnitBillingModelV1>>>);
+    for (const [service, protocols] of Object.entries(entry.services)) {
+      const targetProtocols = (targetServices[service] ??=
+        Object.create(null) as Partial<Record<ServiceApiProtocol, UnitBillingModelV1>>);
+      for (const [protocol, model] of Object.entries(protocols)) {
+        if (model) {
+          targetProtocols[protocol as ServiceApiProtocol] = cloneUnitBillingModel(model);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function pricingMapFromMetadata(metadata: PeerMetadata | undefined): SessionPricingMap | undefined {
+  if (!metadata?.providers?.length) return undefined;
+  const merged = mergeProviderAnnouncements(metadata.providers).providerPricing;
+  const providerDefaults: Record<string, ServicePricing> = {};
+  const providerServices: Record<string, Record<string, ServicePricing>> = {};
+  const services: Record<string, ServicePricing> = {};
+  let firstDefaults: ServicePricing | undefined;
+  for (const [provider, entry] of Object.entries(merged)) {
+    const normalizedProvider = normalizeProvider(provider);
+    const defCopy: ServicePricing = {
+      inputUsdPerMillion: entry.defaults.inputUsdPerMillion,
+      outputUsdPerMillion: entry.defaults.outputUsdPerMillion,
+      ...(entry.defaults.cachedInputUsdPerMillion !== undefined
+        ? { cachedInputUsdPerMillion: entry.defaults.cachedInputUsdPerMillion }
+        : {}),
+    };
+    if (!firstDefaults) firstDefaults = defCopy;
+    providerDefaults[normalizedProvider] = defCopy;
+    if (entry.services) {
+      const scoped: Record<string, ServicePricing> = {};
+      for (const [service, sp] of Object.entries(entry.services)) {
+        const copy: ServicePricing = {
+          inputUsdPerMillion: sp.inputUsdPerMillion,
+          outputUsdPerMillion: sp.outputUsdPerMillion,
+          ...(sp.cachedInputUsdPerMillion !== undefined
+            ? { cachedInputUsdPerMillion: sp.cachedInputUsdPerMillion }
+            : {}),
+        };
+        services[service] = copy;
+        scoped[service] = copy;
+      }
+      if (Object.keys(scoped).length > 0) {
+        providerServices[normalizedProvider] = scoped;
+      }
+    }
+  }
+  const unitBilledServices = [...collectUnitBilledServices(undefined, metadata)];
+  return {
+    defaults: firstDefaults ?? { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+    services,
+    ...(Object.keys(providerDefaults).length > 0 ? { providerDefaults } : {}),
+    ...(Object.keys(providerServices).length > 0 ? { providerServices } : {}),
+    ...(unitBilledServices.length > 0 ? { unitBilledServices } : {}),
+  };
+}
+
+export function announcedUnitModelFor(
+  unitModels: AcceptedUnitBillingModels | undefined,
+  provider: string,
+  service: string,
+  protocol: ServiceApiProtocol,
+): UnitBillingModelV1 | undefined {
+  if (!unitModels) return undefined;
+  const normalizedProvider = normalizeProvider(provider);
+  if (!Object.prototype.hasOwnProperty.call(unitModels, normalizedProvider)) return undefined;
+  const providerModels = unitModels[normalizedProvider];
+  if (!providerModels || !Object.prototype.hasOwnProperty.call(providerModels, service)) return undefined;
+  const serviceModels = providerModels[service];
+  if (!serviceModels || !Object.prototype.hasOwnProperty.call(serviceModels, protocol)) return undefined;
+  return serviceModels[protocol];
+}
+
+function sameUnitBillingModel(a: UnitBillingModelV1 | undefined, b: UnitBillingModelV1 | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.version !== b.version || a.components.length !== b.components.length) return false;
+  for (let i = 0; i < a.components.length; i += 1) {
+    const ca = a.components[i]!;
+    const cb = b.components[i]!;
+    if (ca.unit !== cb.unit || !Object.is(ca.priceUsd, cb.priceUsd)) return false;
+    const ma = ca.match;
+    const mb = cb.match;
+    const aKeys = ma ? Object.keys(ma).filter((k) => ma[k as keyof typeof ma] !== undefined) : [];
+    const bKeys = mb ? Object.keys(mb).filter((k) => mb[k as keyof typeof mb] !== undefined) : [];
+    if (aKeys.length !== bKeys.length) return false;
+    for (const key of aKeys) {
+      if (!mb || ma![key as keyof typeof ma] !== mb[key as keyof typeof mb]) return false;
+    }
+  }
+  return true;
+}
+
+function sameAcceptedUnitModels(a: AcceptedUnitBillingModels, b: AcceptedUnitBillingModels): boolean {
+  const aProviders = Object.keys(a);
+  const bProviders = Object.keys(b);
+  if (aProviders.length !== bProviders.length) return false;
+  for (const provider of aProviders) {
+    if (!Object.prototype.hasOwnProperty.call(b, provider)) return false;
+    const aServices = a[provider]!;
+    const bServices = b[provider]!;
+    const aServiceKeys = Object.keys(aServices);
+    const bServiceKeys = Object.keys(bServices);
+    if (aServiceKeys.length !== bServiceKeys.length) return false;
+    for (const service of aServiceKeys) {
+      if (!Object.prototype.hasOwnProperty.call(bServices, service)) return false;
+      const aProtocols = aServices[service]!;
+      const bProtocols = bServices[service]!;
+      const aProtoKeys = Object.keys(aProtocols);
+      const bProtoKeys = Object.keys(bProtocols);
+      if (aProtoKeys.length !== bProtoKeys.length) return false;
+      for (const proto of aProtoKeys) {
+        if (!Object.prototype.hasOwnProperty.call(bProtocols, proto)) return false;
+        if (!sameUnitBillingModel(aProtocols[proto as ServiceApiProtocol], bProtocols[proto as ServiceApiProtocol])) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
 }

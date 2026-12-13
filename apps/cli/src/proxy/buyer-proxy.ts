@@ -4246,7 +4246,25 @@ export class BuyerProxy {
       try {
         const identity = await this._resolveBuyerIdentity(identityParam)
         if (identity === undefined) throw new Error('Unknown buyer identity')
-        const result = await this._node.requestChannelClose(peerId, { includeAuth, ...(channelId ? { channelId } : {}), ...(identity ? { buyerIdentity: identity } : {}) })
+        const rawResult = await this._node.requestChannelClose(peerId, { includeAuth, ...(channelId ? { channelId } : {}), ...(identity ? { buyerIdentity: identity } : {}) })
+        const priceMismatchBlocked = rawResult.status === 'rejected'
+          && rawResult.code === 'pending_auth'
+          && (this._node.hasChannelPriceMismatchExcess?.(peerId, {
+            channelId: rawResult.channelId || channelId,
+            ...(identity ? { buyerIdentity: identity } : {}),
+          }) ?? false)
+        const result = priceMismatchBlocked
+          ? (() => {
+              const { retryAfterMs: _retryAfterMs, ...rest } = rawResult
+              return {
+                ...rest,
+                code: 'price_mismatch' as const,
+                reason:
+                  `The seller charges above the buyer's price for its responses, so this channel cannot close cooperatively. `
+                  + `Close it on-chain (request-close), then withdraw after the 15-minute wait (operator pays gas).`,
+              }
+            })()
+          : rawResult
         log(
           `Cooperative close of ${result.channelId.slice(0, 18)}... with ${peerId.slice(0, 12)}...: ` +
           `${result.status}${result.code ? ` (${result.code})` : ''}`,

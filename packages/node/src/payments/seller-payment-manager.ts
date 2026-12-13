@@ -15,10 +15,12 @@ import {
   SPENDING_AUTH_TYPES,
   RESERVE_AUTH_TYPES,
   makeChannelsDomain,
+  decodeSpendingAuthMetadata,
   encodeMetadata,
   ZERO_METADATA,
   zeroMetadataForHash,
   ZERO_METADATA_HASHES,
+  type DecodedSpendingAuthMetadata,
 } from './evm/signatures.js';
 import { debugLog, debugWarn } from '../utils/debug.js';
 import { formatRpcErrorForLog } from './rpc-error-log.js';
@@ -301,6 +303,106 @@ function workerTailGrows(latest: string | undefined, next: string): boolean {
   if (!nextTail) return false;
   const before = new Map((latestTail ?? []).map((entry) => [entry.worker.toLowerCase(), entry.cumulativeAmount]));
   return nextTail.some((entry) => entry.cumulativeAmount > (before.get(entry.worker.toLowerCase()) ?? 0n));
+}
+
+/**
+ * Whether `next` is a valid same-amount SpendingAuth metadata update that
+ * advances per-service attribution relative to `latest` (for example draining
+ * deferred service spend into already-signed headroom at close) without
+ * regressing any metadata counter, existing service entry, or worker credit,
+ * and with total attributed service spend within `cumulativeAmount`.
+ */
+function serviceAttributionAdvances(
+  latest: string | undefined,
+  next: string,
+  cumulativeAmount: bigint,
+): boolean {
+  if (!latest || cumulativeAmount < 0n) return false;
+  let latestMeta: DecodedSpendingAuthMetadata;
+  let nextMeta: DecodedSpendingAuthMetadata;
+  try {
+    latestMeta = decodeSpendingAuthMetadata(latest);
+    nextMeta = decodeSpendingAuthMetadata(next);
+  } catch {
+    return false;
+  }
+
+  if (
+    nextMeta.version < latestMeta.version
+    || nextMeta.cumulativeInputTokens < latestMeta.cumulativeInputTokens
+    || nextMeta.cumulativeOutputTokens < latestMeta.cumulativeOutputTokens
+    || nextMeta.cumulativeRequestCount < latestMeta.cumulativeRequestCount
+    || nextMeta.cumulativeOutputImages < latestMeta.cumulativeOutputImages
+    || nextMeta.cumulativeVideoGenerations < latestMeta.cumulativeVideoGenerations
+    || nextMeta.cumulativeVideoSeconds < latestMeta.cumulativeVideoSeconds
+    || nextMeta.cumulativeInputCharacters < latestMeta.cumulativeInputCharacters
+  ) {
+    return false;
+  }
+
+  const nextWorkers = new Map<string, bigint>();
+  let nextWorkerSum = 0n;
+  for (const entry of nextMeta.workers ?? []) {
+    if (entry.cumulativeAmount < 0n) return false;
+    nextWorkers.set(entry.worker.toLowerCase(), entry.cumulativeAmount);
+    nextWorkerSum += entry.cumulativeAmount;
+  }
+  if (nextWorkerSum > cumulativeAmount) return false;
+  for (const entry of latestMeta.workers ?? []) {
+    const updated = nextWorkers.get(entry.worker.toLowerCase());
+    if (updated === undefined || updated < entry.cumulativeAmount) return false;
+  }
+
+  const nextServices = new Map<string, DecodedSpendingAuthMetadata['services'][number]>();
+  let totalServiceAmount = 0n;
+  for (const entry of nextMeta.services) {
+    const id = entry.serviceId.toLowerCase();
+    if (nextServices.has(id)) return false;
+    if (
+      entry.cumulativeAmount < 0n
+      || entry.cumulativeInputTokens < 0n
+      || entry.cumulativeCachedInputTokens < 0n
+      || entry.cumulativeOutputTokens < 0n
+      || entry.cumulativeRequestCount < 0n
+      || entry.cumulativeOutputImages < 0n
+      || entry.cumulativeVideoGenerations < 0n
+      || entry.cumulativeVideoSeconds < 0n
+      || entry.cumulativeInputCharacters < 0n
+    ) {
+      return false;
+    }
+    totalServiceAmount += entry.cumulativeAmount;
+    nextServices.set(id, entry);
+  }
+  if (totalServiceAmount > cumulativeAmount) return false;
+
+  const latestServices = new Map<string, DecodedSpendingAuthMetadata['services'][number]>();
+  for (const prev of latestMeta.services) {
+    const id = prev.serviceId.toLowerCase();
+    if (latestServices.has(id)) return false;
+    latestServices.set(id, prev);
+    const updated = nextServices.get(id);
+    if (!updated) return false;
+    if (
+      updated.cumulativeAmount < prev.cumulativeAmount
+      || updated.cumulativeInputTokens < prev.cumulativeInputTokens
+      || updated.cumulativeCachedInputTokens < prev.cumulativeCachedInputTokens
+      || updated.cumulativeOutputTokens < prev.cumulativeOutputTokens
+      || updated.cumulativeRequestCount < prev.cumulativeRequestCount
+      || updated.cumulativeOutputImages < prev.cumulativeOutputImages
+      || updated.cumulativeVideoGenerations < prev.cumulativeVideoGenerations
+      || updated.cumulativeVideoSeconds < prev.cumulativeVideoSeconds
+      || updated.cumulativeInputCharacters < prev.cumulativeInputCharacters
+    ) {
+      return false;
+    }
+  }
+
+  for (const [id, updated] of nextServices) {
+    const prevAmount = latestServices.get(id)?.cumulativeAmount ?? 0n;
+    if (updated.cumulativeAmount > prevAmount) return true;
+  }
+  return false;
 }
 
 export class SellerPaymentManager {
@@ -3831,19 +3933,25 @@ export class SellerPaymentManager {
 
   /**
    * Take the buyer-supplied auth as our latest when it authorizes strictly more
-   * than the latest auth in memory. Persisted, its amount with its signature and
-   * metadata, so a crash between here and close() doesn't lose the higher claim.
+   * than the latest auth in memory, or carries a valid same-amount attribution
+   * update (a growing worker tail or monotonic service-attribution advance).
+   * Persisted, its amount with its signature and metadata, so a crash between
+   * here and close() doesn't lose the newer claim or attribution.
    */
   private _adoptBuyerCloseAuth(channelId: string, buyerAuth: LatestAuth): void {
     const current = this._latestAuth.get(channelId);
-    // At the same amount it is adopted only to carry new worker attribution (a
-    // colony pool pays a tail signed at the settled amount on close): a tail
-    // crediting no worker more than the latest one is an older signature, and
-    // must not replace the newer one (or its usage).
-    const sameAmountTail = current !== undefined && current.cumulativeAmount === buyerAuth.cumulativeAmount
+    // At the same amount it is adopted only to carry newer attribution: a
+    // colony-pool worker tail that credits some worker more, or a monotonic
+    // per-service attribution advance (such as deferred service spend drained
+    // into signed headroom at close). Any older or regressing signature must
+    // not replace the newer authorization.
+    const sameAmountUpdate = current !== undefined && current.cumulativeAmount === buyerAuth.cumulativeAmount
       && current.metadataHash.toLowerCase() !== buyerAuth.metadataHash.toLowerCase()
-      && workerTailGrows(current.metadata, buyerAuth.metadata);
-    if (current && current.spendingAuthSig.length > 0 && current.cumulativeAmount >= buyerAuth.cumulativeAmount && !sameAmountTail) {
+      && (
+        workerTailGrows(current.metadata, buyerAuth.metadata)
+        || serviceAttributionAdvances(current.metadata, buyerAuth.metadata, buyerAuth.cumulativeAmount)
+      );
+    if (current && current.spendingAuthSig.length > 0 && current.cumulativeAmount >= buyerAuth.cumulativeAmount && !sameAmountUpdate) {
       return;
     }
     const problem = this._workerTailProblem(channelId, buyerAuth.cumulativeAmount, buyerAuth.metadata);

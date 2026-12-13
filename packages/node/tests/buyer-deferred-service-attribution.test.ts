@@ -1,13 +1,25 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { join } from 'node:path';
+import { AbiCoder, keccak256 } from 'ethers';
 import type { BuyerPaymentConfig } from '../src/payments/buyer-payment-manager.js';
 import { ChannelStore, CHANNEL_STATUS } from '../src/payments/channel-store.js';
-import type { SpendingAuthPayload } from '@antseed/protocol/messages';
+import { SellerPaymentManager } from '../src/payments/seller-payment-manager.js';
+import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
+import type { PaymentMux } from '../src/p2p/payment-mux.js';
+import type { CloseChannelRequestPayload, SpendingAuthPayload } from '@antseed/protocol/messages';
 import {
+  computeMetadataHash,
   decodeSpendingAuthMetadata,
+  encodeMetadata,
   getServiceMetadataId,
+  makeChannelsDomain,
   MAX_METADATA_SERVICES,
   OTHER_SERVICES_METADATA_ID,
+  signSpendingAuth,
+  type SpendingAuthMetadata,
 } from '@antseed/protocol/signatures';
+import { appendWorkerTail } from '@antseed/protocol/worker-attribution';
+import { fakeChannelChain } from './helpers/fake-channel-chain.js';
 import {
   CLAIMED_COST_PRICING as PRICING,
   createBuyerClaimedCostFixture,
@@ -862,5 +874,477 @@ describe('deferred per-service attribution after capped signing', () => {
     expect(signed()).toBe(85_000n);
     expect(fixture.store.getServiceTotals(fixture.channelId)).toEqual([]);
     expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).toBeNull();
+  });
+
+  describe('seller settlement of same-amount close attribution updates', () => {
+    const CHANNELS_CONTRACT = '0x' + 'cc'.repeat(20);
+    const CHAIN_ID = 31337;
+
+    const createSeller = (subDir: string, sellerKeyHex: string, buyerAddress: string, reserve: bigint) => {
+      const sellerIdentity = identityFromPrivateKeyHex(sellerKeyHex);
+      const sellerStore = new ChannelStore(subDir);
+      const seller = new SellerPaymentManager(sellerIdentity, {
+        rpcUrl: 'http://127.0.0.1:1',
+        chainId: CHAIN_ID,
+        channelsContractAddress: CHANNELS_CONTRACT,
+        dataDir: subDir,
+        minBudgetPerRequest: '10000',
+        suggestedReserveAmount: reserve.toString(),
+      }, sellerStore);
+      const chain = fakeChannelChain(seller.channelsClient, {
+        buyerAddress,
+        sellerAddress: sellerIdentity.wallet.address,
+        firstSignCap: reserve,
+      });
+      const sellerMux = {
+        sendAuthAck: vi.fn(),
+        sendNeedAuth: vi.fn(),
+      } as unknown as PaymentMux;
+      return { sellerIdentity, sellerStore, seller, chain, sellerMux };
+    };
+
+    const signCloseMeta = async (
+      channelId: string,
+      cumulativeAmount: bigint,
+      metadata: SpendingAuthMetadata,
+    ): Promise<CloseChannelRequestPayload> => {
+      const encoded = encodeMetadata(metadata);
+      const metadataHash = computeMetadataHash(metadata);
+      const spendingAuthSig = await signSpendingAuth(
+        fixture.identity.wallet,
+        makeChannelsDomain(CHAIN_ID, CHANNELS_CONTRACT),
+        { channelId, cumulativeAmount, metadataHash },
+      );
+      return {
+        version: 1,
+        channelId,
+        cumulativeAmount: cumulativeAmount.toString(),
+        metadataHash,
+        metadata: encoded,
+        spendingAuthSig,
+      };
+    };
+
+    it('adopts a restarted buyer same-amount close auth draining deferred service attribution and settles it on-chain', async () => {
+      const sellerReserve = 60_000n;
+      const sellerIdentity = identityFromPrivateKeyHex('31'.repeat(32));
+      fixture.sellerPeerId = sellerIdentity.peerId;
+      await fixture.newManager({ maxPerRequestUsdc: 60_000n, maxReserveAmountUsdc: sellerReserve });
+      const { sellerStore, seller, chain, sellerMux } = createSeller(
+        join(fixture.tempDir, 'seller-close-drain'),
+        '31'.repeat(32),
+        fixture.identity.wallet.address,
+        sellerReserve,
+      );
+      try {
+        // Open channel on seller using the buyer's real opening ReserveAuth.
+        const stored = fixture.store.getChannel(fixture.channelId)!;
+        const openingReserve: SpendingAuthPayload = {
+          channelId: fixture.channelId,
+          cumulativeAmount: '0',
+          metadataHash: computeMetadataHash({
+            cumulativeInputTokens: 0n,
+            cumulativeOutputTokens: 0n,
+            cumulativeRequestCount: 0n,
+            services: [],
+          }),
+          metadata: encodeMetadata({
+            cumulativeInputTokens: 0n,
+            cumulativeOutputTokens: 0n,
+            cumulativeRequestCount: 0n,
+            services: [],
+          }),
+          spendingAuthSig: stored.latestReserveAuthSig!,
+          reserveSalt: stored.reserveSalt!,
+          reserveMaxAmount: sellerReserve.toString(),
+          reserveDeadline: stored.latestReserveDeadline!,
+        };
+        await expect(seller.handleSpendingAuth(fixture.identity.peerId, openingReserve, sellerMux)).resolves.toBe('reserved');
+
+        // Buyer signs 60,000 headroom-only auth and seller accepts it (empty services).
+        await sellerPrompt(60_000n, 0n);
+        expect(signed()).toBe(60_000n);
+        const originalAuth = lastNonReserveSpendingAuth();
+        await expect(seller.handleSpendingAuth(fixture.identity.peerId, originalAuth, sellerMux)).resolves.toBe('accepted');
+        expect(decodeSpendingAuthMetadata(originalAuth.metadata).services).toEqual([]);
+
+        // Two delivered responses are counted inside headroom without advancing signed cumulative,
+        // so both defer their per-service attribution.
+        fixture.manager.trackRequestService('close-drain-r1', 'model-a');
+        deliver('close-drain-r1', 20_000n, 'model-a');
+        await fixture.sellerClaims('close-drain-r1', 20_000n, 20_000n, undefined, 20_000n);
+
+        fixture.manager.trackRequestService('close-drain-r2', 'model-b');
+        deliver('close-drain-r2', 15_000n, 'model-b');
+        await fixture.sellerClaims('close-drain-r2', 15_000n, 15_000n, undefined, 35_000n);
+
+        expect(signed()).toBe(60_000n);
+        expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).not.toBeNull();
+
+        // Restart buyer and build same-amount close authorization draining deferred entries.
+        fixture.store.close();
+        fixture.store = new ChannelStore(fixture.tempDir);
+        fixture.reserve = sellerReserve;
+        fixture.manager = fixture.createManager({ maxPerRequestUsdc: 60_000n, maxReserveAmountUsdc: sellerReserve });
+        vi.spyOn(fixture.manager, 'getBalance').mockImplementation(async () => ({ available: 1_000_000n, reserved: sellerReserve }));
+        fixture.manager.setChannelDepositReader(async () => sellerReserve);
+        await fixture.manager.reconcileReserveAmount(fixture.sellerPeerId, sellerReserve);
+
+        const closeReq = await fixture.manager.buildCloseChannelRequest(fixture.sellerPeerId);
+        expect(closeReq.cumulativeAmount).toBe('60000');
+        expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).toBeNull();
+
+        // Close through the real SellerPaymentManager and inspect the metadata submitted to channelsClient.close().
+        const closeResult = await seller.handleCloseChannelRequest(fixture.identity.peerId, closeReq, sellerMux);
+        expect(closeResult.status).toBe('closed');
+        expect(chain.close).toHaveBeenCalledTimes(1);
+        const settledMetadataHex = chain.close.mock.calls[0]![3] as string;
+        const settledServices = new Map(
+          decodeSpendingAuthMetadata(settledMetadataHex).services.map((entry) => [entry.serviceId, entry.cumulativeAmount]),
+        );
+        expect(settledServices.get(getServiceMetadataId('model-a'))).toBe(20_000n);
+        expect(settledServices.get(getServiceMetadataId('model-b'))).toBe(15_000n);
+      } finally {
+        sellerStore.close();
+      }
+    });
+
+    it('ignores same-amount close auths that regress any counter, lower or drop a service, regress worker credit, duplicate serviceId, downgrade version, only bump counters, or exceed cumulativeAmount', async () => {
+      const sellerReserve = 60_000n;
+      const workerAddr = identityFromPrivateKeyHex('44'.repeat(32)).wallet.address;
+      const zeroWorkerAddr = identityFromPrivateKeyHex('45'.repeat(32)).wallet.address;
+      const baseMeta: SpendingAuthMetadata = {
+        cumulativeInputTokens: 100n,
+        cumulativeOutputTokens: 200n,
+        cumulativeRequestCount: 3n,
+        cumulativeOutputImages: 4n,
+        cumulativeVideoGenerations: 1n,
+        cumulativeVideoSeconds: 5n,
+        cumulativeInputCharacters: 50n,
+        services: [
+          {
+            serviceId: getServiceMetadataId('model-a'),
+            cumulativeAmount: 10_000n,
+            cumulativeInputTokens: 60n,
+            cumulativeCachedInputTokens: 20n,
+            cumulativeOutputTokens: 120n,
+            cumulativeRequestCount: 2n,
+            cumulativeOutputImages: 2n,
+            cumulativeVideoGenerations: 1n,
+            cumulativeVideoSeconds: 5n,
+            cumulativeInputCharacters: 30n,
+          },
+          {
+            serviceId: getServiceMetadataId('model-b'),
+            cumulativeAmount: 5_000n,
+            cumulativeInputTokens: 40n,
+            cumulativeCachedInputTokens: 10n,
+            cumulativeOutputTokens: 80n,
+            cumulativeRequestCount: 1n,
+            cumulativeOutputImages: 2n,
+            cumulativeVideoGenerations: 0n,
+            cumulativeVideoSeconds: 0n,
+            cumulativeInputCharacters: 20n,
+          },
+        ],
+        workers: [
+          { worker: workerAddr, cumulativeAmount: 10_000n },
+          { worker: zeroWorkerAddr, cumulativeAmount: 0n },
+        ],
+      };
+
+      const cloneMeta = (): SpendingAuthMetadata => ({
+        ...baseMeta,
+        services: baseMeta.services!.map((entry) => ({ ...entry })),
+        workers: baseMeta.workers!.map((entry) => ({ ...entry })),
+      });
+
+      const coder = AbiCoder.defaultAbiCoder();
+      const SERVICE_TUPLE_V5 =
+        'tuple(bytes32 serviceId,uint256 cumulativeAmount,uint256 cumulativeInputTokens,uint256 cumulativeCachedInputTokens,uint256 cumulativeOutputTokens,uint256 cumulativeRequestCount,uint256 cumulativeOutputImages,uint256 cumulativeVideoGenerations,uint256 cumulativeVideoSeconds,uint256 cumulativeInputCharacters)[]';
+      const SERVICE_TUPLE_V4 =
+        'tuple(bytes32 serviceId,uint256 cumulativeAmount,uint256 cumulativeInputTokens,uint256 cumulativeCachedInputTokens,uint256 cumulativeOutputTokens,uint256 cumulativeRequestCount,uint256 cumulativeOutputImages,uint256 cumulativeVideoGenerations,uint256 cumulativeVideoSeconds)[]';
+
+      const signRawCloseBytes = async (
+        channelId: string,
+        cumulativeAmount: bigint,
+        encodedMetadata: string,
+      ): Promise<CloseChannelRequestPayload> => {
+        const metadataHash = keccak256(encodedMetadata);
+        const spendingAuthSig = await signSpendingAuth(
+          fixture.identity.wallet,
+          makeChannelsDomain(CHAIN_ID, CHANNELS_CONTRACT),
+          { channelId, cumulativeAmount, metadataHash },
+        );
+        return {
+          version: 1,
+          channelId,
+          cumulativeAmount: cumulativeAmount.toString(),
+          metadataHash,
+          metadata: encodedMetadata,
+          spendingAuthSig,
+        };
+      };
+
+      const invalidCases: Array<{
+        name: string;
+        baseOverride?: SpendingAuthMetadata;
+        build: (channelId: string) => Promise<CloseChannelRequestPayload>;
+      }> = [
+        ...[
+          {
+            name: 'regresses top-level inputTokens',
+            mutate: (m: SpendingAuthMetadata) => { m.cumulativeInputTokens = 99n; m.services![0]!.cumulativeAmount = 20_000n; },
+          },
+          {
+            name: 'regresses top-level outputTokens',
+            mutate: (m: SpendingAuthMetadata) => { m.cumulativeOutputTokens = 199n; m.services![0]!.cumulativeAmount = 20_000n; },
+          },
+          {
+            name: 'regresses top-level requestCount',
+            mutate: (m: SpendingAuthMetadata) => { m.cumulativeRequestCount = 2n; m.services![0]!.cumulativeAmount = 20_000n; },
+          },
+          {
+            name: 'regresses top-level outputImages',
+            mutate: (m: SpendingAuthMetadata) => { m.cumulativeOutputImages = 3n; m.services![0]!.cumulativeAmount = 20_000n; },
+          },
+          {
+            name: 'regresses top-level videoGenerations',
+            mutate: (m: SpendingAuthMetadata) => { m.cumulativeVideoGenerations = 0n; m.services![0]!.cumulativeAmount = 20_000n; },
+          },
+          {
+            name: 'regresses top-level videoSeconds',
+            mutate: (m: SpendingAuthMetadata) => { m.cumulativeVideoSeconds = 4n; m.services![0]!.cumulativeAmount = 20_000n; },
+          },
+          {
+            name: 'regresses top-level inputCharacters',
+            mutate: (m: SpendingAuthMetadata) => { m.cumulativeInputCharacters = 49n; m.services![0]!.cumulativeAmount = 20_000n; },
+          },
+          {
+            name: 'regresses per-service cachedInputTokens',
+            mutate: (m: SpendingAuthMetadata) => { m.services![0]!.cumulativeCachedInputTokens = 19n; m.services![0]!.cumulativeAmount = 20_000n; },
+          },
+          {
+            name: 'lowers an existing service amount while raising another',
+            mutate: (m: SpendingAuthMetadata) => { m.services![0]!.cumulativeAmount = 25_000n; m.services![1]!.cumulativeAmount = 4_999n; },
+          },
+          {
+            name: 'drops an existing service entry',
+            mutate: (m: SpendingAuthMetadata) => { m.services = [m.services![0]!]; m.services[0]!.cumulativeAmount = 25_000n; },
+          },
+          {
+            name: 'lowers worker credit',
+            mutate: (m: SpendingAuthMetadata) => {
+              m.workers = [{ worker: workerAddr, cumulativeAmount: 9_999n }, { worker: zeroWorkerAddr, cumulativeAmount: 0n }];
+              m.services![0]!.cumulativeAmount = 20_000n;
+            },
+          },
+          {
+            name: 'drops a 0n-credited worker (isolated from _workerTailProblem)',
+            mutate: (m: SpendingAuthMetadata) => {
+              m.workers = [{ worker: workerAddr, cumulativeAmount: 10_000n }];
+              m.services![0]!.cumulativeAmount = 20_000n;
+            },
+          },
+          {
+            name: 'only grows counters with no service cumulativeAmount rising',
+            mutate: (m: SpendingAuthMetadata) => { m.cumulativeInputTokens = 200n; m.services![0]!.cumulativeInputTokens = 160n; },
+          },
+          {
+            name: 'exceeds cumulativeAmount in service total sum',
+            mutate: (m: SpendingAuthMetadata) => { m.services![0]!.cumulativeAmount = 55_001n; },
+          },
+        ].map(({ name, mutate }) => ({
+          name,
+          build: async (chId: string) => {
+            const mutated = cloneMeta();
+            mutate(mutated);
+            return signCloseMeta(chId, sellerReserve, mutated);
+          },
+        })),
+        {
+          name: 'carries duplicate serviceId entries in raw ABI metadata',
+          build: async (chId: string) => {
+            const dup = cloneMeta();
+            const encoded = appendWorkerTail(coder.encode(
+              ['uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', SERVICE_TUPLE_V5],
+              [
+                5n,
+                dup.cumulativeInputTokens,
+                dup.cumulativeOutputTokens,
+                dup.cumulativeRequestCount,
+                dup.cumulativeOutputImages,
+                dup.cumulativeVideoGenerations,
+                dup.cumulativeVideoSeconds,
+                dup.cumulativeInputCharacters,
+                [
+                  { ...dup.services![0]!, cumulativeAmount: 15_000n },
+                  { ...dup.services![0]!, cumulativeAmount: 15_000n },
+                  dup.services![1]!,
+                ],
+              ],
+            ), dup.workers);
+            return signRawCloseBytes(chId, sellerReserve, encoded);
+          },
+        },
+        {
+          name: 'downgrades metadata version from v5 to v4 (isolated with zero inputCharacters)',
+          baseOverride: (() => {
+            const zeroChars = cloneMeta();
+            zeroChars.cumulativeInputCharacters = 0n;
+            zeroChars.services = zeroChars.services!.map((entry) => ({ ...entry, cumulativeInputCharacters: 0n }));
+            return zeroChars;
+          })(),
+          build: async (chId: string) => {
+            const v4 = cloneMeta();
+            const encoded = appendWorkerTail(coder.encode(
+              ['uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', SERVICE_TUPLE_V4],
+              [
+                4n,
+                v4.cumulativeInputTokens,
+                v4.cumulativeOutputTokens,
+                v4.cumulativeRequestCount,
+                v4.cumulativeOutputImages,
+                v4.cumulativeVideoGenerations,
+                v4.cumulativeVideoSeconds,
+                [
+                  { ...v4.services![0]!, cumulativeAmount: 20_000n },
+                  v4.services![1]!,
+                ],
+              ],
+            ), v4.workers);
+            return signRawCloseBytes(chId, sellerReserve, encoded);
+          },
+        },
+      ];
+
+      for (let idx = 0; idx < invalidCases.length; idx += 1) {
+        const testCase = invalidCases[idx]!;
+        const acceptedBase = testCase.baseOverride ?? baseMeta;
+        const baseEncoded = encodeMetadata(acceptedBase);
+        const baseHash = computeMetadataHash(acceptedBase);
+        const sellerKeyHex = (0x50 + idx).toString(16).padStart(2, '0').repeat(32);
+        const sellerIdentity = identityFromPrivateKeyHex(sellerKeyHex);
+        fixture.sellerPeerId = sellerIdentity.peerId;
+        await fixture.newManager({ maxPerRequestUsdc: sellerReserve, maxReserveAmountUsdc: sellerReserve });
+        const { sellerStore, seller, chain, sellerMux } = createSeller(
+          join(fixture.tempDir, `seller-close-invalid-${idx}`),
+          sellerKeyHex,
+          fixture.identity.wallet.address,
+          sellerReserve,
+        );
+        try {
+          const stored = fixture.store.getChannel(fixture.channelId)!;
+          await expect(seller.handleSpendingAuth(fixture.identity.peerId, {
+            channelId: fixture.channelId,
+            cumulativeAmount: '0',
+            metadataHash: computeMetadataHash({ cumulativeInputTokens: 0n, cumulativeOutputTokens: 0n, cumulativeRequestCount: 0n, services: [] }),
+            metadata: encodeMetadata({ cumulativeInputTokens: 0n, cumulativeOutputTokens: 0n, cumulativeRequestCount: 0n, services: [] }),
+            spendingAuthSig: stored.latestReserveAuthSig!,
+            reserveSalt: stored.reserveSalt!,
+            reserveMaxAmount: sellerReserve.toString(),
+            reserveDeadline: stored.latestReserveDeadline!,
+          }, sellerMux)).resolves.toBe('reserved');
+
+          seller.recordWorkerAnswer(fixture.channelId, workerAddr);
+          seller.recordWorkerAnswer(fixture.channelId, zeroWorkerAddr);
+          const baseClose = await signCloseMeta(fixture.channelId, sellerReserve, acceptedBase);
+          await expect(seller.handleSpendingAuth(fixture.identity.peerId, {
+            channelId: fixture.channelId,
+            cumulativeAmount: baseClose.cumulativeAmount!,
+            metadataHash: baseClose.metadataHash!,
+            metadata: baseClose.metadata!,
+            spendingAuthSig: baseClose.spendingAuthSig!,
+          }, sellerMux)).resolves.toBe('accepted');
+
+          const badClose = await testCase.build(fixture.channelId);
+          const closeResult = await seller.handleCloseChannelRequest(fixture.identity.peerId, badClose, sellerMux);
+          expect(closeResult.status, testCase.name).toBe('closed');
+          expect(chain.close, testCase.name).toHaveBeenCalledTimes(1);
+          const settledMetadataHex = chain.close.mock.calls[0]![3] as string;
+          expect(settledMetadataHex, testCase.name).toBe(baseEncoded);
+          expect(computeMetadataHash(decodeSpendingAuthMetadata(settledMetadataHex)), testCase.name).toBe(baseHash);
+        } finally {
+          sellerStore.close();
+        }
+      }
+    });
+
+    it('ignores an older same-amount close signature replayed after a newer service-attribution update', async () => {
+      const sellerReserve = 60_000n;
+      const sellerKeyHex = '32'.repeat(32);
+      const sellerIdentity = identityFromPrivateKeyHex(sellerKeyHex);
+      fixture.sellerPeerId = sellerIdentity.peerId;
+      await fixture.newManager({ maxPerRequestUsdc: sellerReserve, maxReserveAmountUsdc: sellerReserve });
+      const { sellerStore, seller, chain, sellerMux } = createSeller(
+        join(fixture.tempDir, 'seller-close-replay'),
+        sellerKeyHex,
+        fixture.identity.wallet.address,
+        sellerReserve,
+      );
+      try {
+        const stored = fixture.store.getChannel(fixture.channelId)!;
+        await expect(seller.handleSpendingAuth(fixture.identity.peerId, {
+          channelId: fixture.channelId,
+          cumulativeAmount: '0',
+          metadataHash: computeMetadataHash({ cumulativeInputTokens: 0n, cumulativeOutputTokens: 0n, cumulativeRequestCount: 0n, services: [] }),
+          metadata: encodeMetadata({ cumulativeInputTokens: 0n, cumulativeOutputTokens: 0n, cumulativeRequestCount: 0n, services: [] }),
+          spendingAuthSig: stored.latestReserveAuthSig!,
+          reserveSalt: stored.reserveSalt!,
+          reserveMaxAmount: sellerReserve.toString(),
+          reserveDeadline: stored.latestReserveDeadline!,
+        }, sellerMux)).resolves.toBe('reserved');
+
+        const makeServiceMeta = (modelBAmount: bigint): SpendingAuthMetadata => ({
+          cumulativeInputTokens: 30n,
+          cumulativeOutputTokens: 10n,
+          cumulativeRequestCount: 2n,
+          services: [
+            {
+              serviceId: getServiceMetadataId('model-a'),
+              cumulativeAmount: 10_000n,
+              cumulativeInputTokens: 10n,
+              cumulativeCachedInputTokens: 0n,
+              cumulativeOutputTokens: 5n,
+              cumulativeRequestCount: 1n,
+              cumulativeOutputImages: 0n,
+            },
+            {
+              serviceId: getServiceMetadataId('model-b'),
+              cumulativeAmount: modelBAmount,
+              cumulativeInputTokens: 20n,
+              cumulativeCachedInputTokens: 0n,
+              cumulativeOutputTokens: 5n,
+              cumulativeRequestCount: 1n,
+              cumulativeOutputImages: 0n,
+            },
+          ],
+        });
+
+        const olderClose = await signCloseMeta(fixture.channelId, sellerReserve, makeServiceMeta(5_000n));
+        const newerClose = await signCloseMeta(fixture.channelId, sellerReserve, makeServiceMeta(25_000n));
+
+        // Seller already accepted the newer same-amount auth (25,000 for model-b).
+        await expect(seller.handleSpendingAuth(fixture.identity.peerId, {
+          channelId: fixture.channelId,
+          cumulativeAmount: newerClose.cumulativeAmount!,
+          metadataHash: newerClose.metadataHash!,
+          metadata: newerClose.metadata!,
+          spendingAuthSig: newerClose.spendingAuthSig!,
+        }, sellerMux)).resolves.toBe('accepted');
+
+        // Replaying the older same-amount signature at close must NOT downgrade model-b back to 5,000.
+        const closeResult = await seller.handleCloseChannelRequest(fixture.identity.peerId, olderClose, sellerMux);
+        expect(closeResult.status).toBe('closed');
+        expect(chain.close).toHaveBeenCalledTimes(1);
+        const settledMetadataHex = chain.close.mock.calls[0]![3] as string;
+        const settledServices = new Map(
+          decodeSpendingAuthMetadata(settledMetadataHex).services.map((entry) => [entry.serviceId, entry.cumulativeAmount]),
+        );
+        expect(settledServices.get(getServiceMetadataId('model-b'))).toBe(25_000n);
+      } finally {
+        sellerStore.close();
+      }
+    });
   });
 });

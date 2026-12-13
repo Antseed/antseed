@@ -16,7 +16,7 @@ import type { ProxyMux } from './proxy-mux.js';
 import { PaymentMux } from './payment-mux.js';
 import { ConnectionState } from '@antseed/protocol/connection-state';
 import { extractRequestedProvider, type BuyerPaymentNegotiator, type SelectedBillingRoute } from './buyer-payment-negotiator.js';
-import { announcedPricingFor, metadataTimestampOf } from './buyer-payment-manager.js';
+import { announcedPricingFor, announcedUnitModelFor, metadataTimestampOf } from './buyer-payment-manager.js';
 import { debugLog, debugWarn } from './debug.js';
 import type { VerificationMux } from './verification-mux.js';
 import type { ResponseAuthSink } from './interfaces.js';
@@ -252,19 +252,28 @@ export class BuyerRequestHandler {
       peer.peerId,
       metadataTimestampOf(peer.metadata),
     ) ?? null;
-    const billingRoute = rawBillingRoute && acceptedAnnounced
-      ? {
-          ...rawBillingRoute,
-          tokenPricing: announcedPricingFor(
-            acceptedAnnounced.pricingMap,
-            rawBillingRoute.provider,
-            rawBillingRoute.service,
-          ),
-          ...(acceptedAnnounced.metadataTimestamp !== null
-            ? { metadataTimestamp: acceptedAnnounced.metadataTimestamp }
-            : {}),
-        }
-      : rawBillingRoute;
+    let billingRoute = rawBillingRoute;
+    if (rawBillingRoute && acceptedAnnounced) {
+      const { unitModel: _staleUnitModel, ...routeWithoutUnitModel } = rawBillingRoute;
+      const acceptedUnitModel = announcedUnitModelFor(
+        acceptedAnnounced.unitModels,
+        rawBillingRoute.provider,
+        rawBillingRoute.service,
+        rawBillingRoute.serviceApiProtocol,
+      );
+      billingRoute = {
+        ...routeWithoutUnitModel,
+        tokenPricing: announcedPricingFor(
+          acceptedAnnounced.pricingMap,
+          rawBillingRoute.provider,
+          rawBillingRoute.service,
+        ),
+        ...(acceptedUnitModel ? { unitModel: acceptedUnitModel } : {}),
+        ...(acceptedAnnounced.metadataTimestamp !== null
+          ? { metadataTimestamp: acceptedAnnounced.metadataTimestamp }
+          : {}),
+      };
+    }
     // Never downgrade a view-free route to paid: external free-only gates
     // (`isRequestFreeByPrice` / `isRouteFreeByPrice`) inspect only `peer`, so
     // keeping `rawFreeByPrice` true guarantees a free-only request never
@@ -1407,10 +1416,10 @@ function providerAdvertisesService(peer: BuyerPeerView, candidate: string, servi
 /**
  * Free/paid gate for a known `(provider, service, protocol)` tuple on `peer`,
  * matching `selectBillingRoute` + `isBillingRouteFree` on the peer view.
- * `BuyerRequestHandler.sendRequest` always preserves `true` for any view-free
- * route (and may also classify a view-paid route as free when the buyer already
- * accepted a newer free token-pricing snapshot), so a route passing this gate
- * never negotiates or pays.
+ * `BuyerRequestHandler.sendRequest` always preserves `true` for any route the
+ * peer view shows as free (and may also classify a view-paid route as free when
+ * the buyer already accepted a newer free pricing snapshot), so a route passing
+ * this gate never negotiates or pays.
  */
 export function isRouteFreeByPrice(
   peer: BuyerPeerView,
@@ -1459,9 +1468,9 @@ function resolveRequestBilling(
  * Free/paid gate for a final serialized request to `peer`, mirroring the peer-view
  * service extraction, billing-route resolution, and free predicate used in
  * `BuyerRequestHandler.sendRequest`. `sendRequest` preserves `true` for any
- * view-free route (and may also classify a view-paid route as free under a newer
- * accepted free token-pricing snapshot), so a request passing this gate never
- * negotiates or pays.
+ * route the peer view shows as free (and may also classify a view-paid route as
+ * free under a newer accepted free pricing snapshot), so a request passing this
+ * gate never negotiates or pays.
  */
 export function isRequestFreeByPrice(
   peer: BuyerPeerView,

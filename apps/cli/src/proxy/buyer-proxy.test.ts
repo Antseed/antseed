@@ -9609,3 +9609,71 @@ test('chat cache_control: an Anthropic request to an Anthropic seller passes as 
   const raw = JSON.stringify(cachedMessagesBody(), null, 1)
   assert.equal(await bytesSentToPeer(peer, raw, '/v1/messages'), raw)
 })
+
+test('POST /_antseed/channels/close maps pending_auth to price_mismatch guidance when the channel has stripped price-mismatch excess', async () => {
+  const peer = makePeer('a', ['openai'])
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  const channelId = '0x' + 'ab'.repeat(32)
+  const rawPendingAuth = {
+    version: 1 as const,
+    channelId,
+    status: 'rejected' as const,
+    code: 'pending_auth' as const,
+    reason: 'unsigned spend outstanding (spent=150000 signed=100002)',
+    retryAfterMs: 2_000,
+    requiredCumulativeAmount: '150000',
+  }
+  const excessCalls: Array<{ peerId: string; opts: unknown }> = []
+  ;(proxy as any)._node.requestChannelClose = async () => rawPendingAuth
+  ;(proxy as any)._node.hasChannelPriceMismatchExcess = (p: string, opts: unknown) => {
+    excessCalls.push({ peerId: p, opts })
+    return true
+  }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    method: 'POST',
+    path: '/_antseed/channels/close',
+    body: { peerId: peer.peerId, includeAuth: true },
+  }))
+
+  assert.equal(res.statusCode, 200, res.body)
+  assert.deepEqual(excessCalls, [{ peerId: peer.peerId, opts: { channelId } }])
+  const parsed = JSON.parse(res.body) as { ok: boolean; result: Record<string, unknown> }
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.result.status, 'rejected')
+  assert.equal(parsed.result.code, 'price_mismatch')
+  assert.equal(parsed.result.retryAfterMs, undefined)
+  assert.match(String(parsed.result.reason), /above the buyer's price/i)
+  assert.match(String(parsed.result.reason), /request-close/i)
+  assert.match(String(parsed.result.reason), /15-minute/i)
+  assert.match(String(parsed.result.reason), /operator pays gas/i)
+  assert.doesNotMatch(String(parsed.result.reason), /antseed buyer channels/)
+})
+
+test('POST /_antseed/channels/close leaves ordinary pending_auth unchanged when there is no stripped price-mismatch excess', async () => {
+  const peer = makePeer('a', ['openai'])
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  const channelId = '0x' + 'cd'.repeat(32)
+  const rawPendingAuth = {
+    version: 1 as const,
+    channelId,
+    status: 'rejected' as const,
+    code: 'pending_auth' as const,
+    reason: 'unsigned spend outstanding (spent=150000 signed=100000)',
+    retryAfterMs: 2_000,
+    requiredCumulativeAmount: '150000',
+  }
+  ;(proxy as any)._node.requestChannelClose = async () => rawPendingAuth
+  ;(proxy as any)._node.hasChannelPriceMismatchExcess = () => false
+
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    method: 'POST',
+    path: '/_antseed/channels/close',
+    body: { peerId: peer.peerId, includeAuth: true },
+  }))
+
+  assert.equal(res.statusCode, 200, res.body)
+  const parsed = JSON.parse(res.body) as { ok: boolean; result: Record<string, unknown> }
+  assert.equal(parsed.ok, true)
+  assert.deepEqual(parsed.result, rawPendingAuth)
+})
