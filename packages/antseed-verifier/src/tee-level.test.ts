@@ -22,11 +22,33 @@ describe('teeLevelFromVerify', () => {
     expect(teeLevelFromVerify({ ok: true, claims: [node(true), gpu(true)] }).level).toBe(TEE_LEVEL.NODE)
   })
 
-  it('NONE when the node claim fails, is missing, or names no image digest', () => {
-    expect(teeLevelFromVerify({ ok: false, claims: [node(false, 'TCB status not acceptable: OutOfDate'), provider(true), gpu(true)] }))
-      .toMatchObject({ level: TEE_LEVEL.NONE, imageDigest: null, reason: 'TCB status not acceptable: OutOfDate' })
-    expect(teeLevelFromVerify({ ok: false, claims: [] }).level).toBe(TEE_LEVEL.NONE)
-    expect(teeLevelFromVerify({ ok: true, claims: [node(true, 'genuine Intel TDX quote; MRTD 00…')] }).level).toBe(TEE_LEVEL.NONE)
+  it('an affirmative NONE when a judged quote fails its checks', () => {
+    for (const detail of [
+      'TCB status not acceptable: OutOfDate',
+      'quote verification failed: bad signature',
+      'genuine Intel TDX hardware, but not an approved TEE seller build: unknown image',
+      'TDX debug mode is enabled',
+    ]) {
+      expect(teeLevelFromVerify({ ok: false, claims: [node(false, detail), provider(true), gpu(true)] }))
+        .toMatchObject({ level: TEE_LEVEL.NONE, imageDigest: null, reason: detail, inconclusive: false })
+    }
+  })
+
+  it('an inconclusive NONE when the round could not judge a quote: never a revocation vote', () => {
+    for (const detail of [
+      'attestation request failed: peer unreachable',
+      'attestation service returned HTTP 502',
+      'malformed attestation response: Unexpected token',
+      'seller returned no TDX quote',
+      'TDX quote was not verified',
+      'quote verification failed: fetch failed',
+      'quote verification failed: connect ETIMEDOUT 10.0.0.1:443',
+    ]) {
+      expect(teeLevelFromVerify({ ok: false, claims: [node(false, detail)] })).toMatchObject({ level: TEE_LEVEL.NONE, inconclusive: true })
+    }
+    expect(teeLevelFromVerify({ ok: false, claims: [] })).toMatchObject({ level: TEE_LEVEL.NONE, inconclusive: true })
+    expect(teeLevelFromVerify({ ok: true, claims: [node(true, 'genuine Intel TDX quote; MRTD 00…')] }))
+      .toMatchObject({ level: TEE_LEVEL.NONE, inconclusive: true })
   })
 
   it('reads each claim by its own ok, not the overall verdict', () => {

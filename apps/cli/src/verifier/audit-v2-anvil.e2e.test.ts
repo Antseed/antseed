@@ -724,7 +724,10 @@ async function captiveDefaultClocksScenario(world: World): Promise<void> {
   assert.equal((await finalizedOf()).length, 1, 'audited once')
 }
 
-/** NODE from two auditors is confirmed; an owner transfer ends it; two NONE reports revoke another agent's. */
+/**
+ * NODE from two auditors is confirmed; an owner transfer ends it; an inconclusive check (the seller unreachable) sends
+ * nothing; two NONE reports from failed quotes revoke another agent's.
+ */
 async function teeScenario(world: World): Promise<void> {
   const { suite, sellers, auditors } = world
   const [a1, a2] = auditors as [Auditor, Auditor]
@@ -732,7 +735,9 @@ async function teeScenario(world: World): Promise<void> {
   const node = join(world.directory, 'tee-node.json')
   const none = join(world.directory, 'tee-none.json')
   await writeFile(node, JSON.stringify({ level: 1, imageDigest: digest, reason: 'node attestation verified' }))
-  await writeFile(none, JSON.stringify({ level: 0, imageDigest: null, reason: 'no attestation' }))
+  const unreachable = join(world.directory, 'tee-unreachable.json')
+  await writeFile(none, JSON.stringify({ level: 0, imageDigest: null, reason: 'TCB status not acceptable: OutOfDate', inconclusive: false }))
+  await writeFile(unreachable, JSON.stringify({ level: 0, imageDigest: null, reason: 'attestation request failed: peer unreachable', inconclusive: true }))
   const attest = (auditor: Auditor, agentId: bigint, file: string) => {
     const result = runCli(world, auditor, ['tee', 'attest', '--agent', String(agentId), '--result', file])
     assert.equal(result.status, 0, result.output)
@@ -755,6 +760,11 @@ async function teeScenario(world: World): Promise<void> {
   await send(new Contract(world.chain['identityRegistryAddress']!, ['function transferAgent(uint256 agentId, address to)'], moved.wallet).getFunction('transferAgent')(moved.agentId, testWallet().address), world.provider)
   assert.equal(await suite.tee.isTeeVerified(moved.agentId), false)
 
+  const skipped = attest(a1, revoked.agentId, unreachable)
+  assert.match(skipped.output, /the check was inconclusive, so nothing is reported/)
+  const a1Payout = await suite.auditorRegistry.payoutOfAt(a1.wallet.address, await suite.tee.currentEpoch())
+  assert.equal(await suite.tee.hasReported(revoked.agentId, true, a1Payout), false, 'no revocation vote')
+  assert.equal(await suite.tee.isTeeVerified(revoked.agentId), true)
   attest(a1, revoked.agentId, none)
   attest(a2, revoked.agentId, none)
   assert.equal(await suite.tee.isTeeVerified(revoked.agentId), false)

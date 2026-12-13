@@ -5,6 +5,7 @@ import { fetchIpfsText } from '@antseed/model-verifier'
 import type { VerificationV2Suite } from '@antseed/node/payments'
 import type { AntseedConfig } from '../../../config/types.js'
 import { readAuditWindow } from '../../../verifier/audit-window.js'
+import { readVerifierRunManifest, type VerifierRunManifestV1 } from '../../../verifier/audit-artifacts.js'
 import {
   modelAuditLedgerPath, prepareModelAudits, readModelAuditLedger, writeModelAuditEvidence, writeModelAuditLedger,
   type AuditPublicationV1, type PreparedModelAudit,
@@ -15,7 +16,7 @@ import { auditedModels, findAuditedModelKey } from '../../../verifier/audited-mo
 import { readCapturedOffers, type ExcessivePriceRecordV1 } from '../../../verifier/methods/excessive-price/excessive-price.js'
 import { judgeCapturedOffers, previousEpochVolume, usageShares, writeExcessivePriceFile } from '../../../verifier/methods/excessive-price/judge-epoch.js'
 import { prepareKbfV2, recheckKbfV2, sendKbfV2 } from '../../../verifier/publish/kbf-v2.js'
-import { attachExcessivePrice, excessivePriceOnlyAudit, prepareBilling, recheckBilling, sendBilling } from '../../../verifier/publish/billing.js'
+import { attachExcessivePrice, excessivePriceOnlyAudit, prepareBilling, recheckBilling, sendBilling, splitBillingAudit } from '../../../verifier/publish/billing.js'
 import { asServiceAudited, v2FlagChain, type DroppedRow } from '../../../verifier/publish/v2-common.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { requireCryptoConfig } from '../../payment-utils.js'
@@ -28,6 +29,10 @@ import { epochSubmissionManifest, publish, sendModelAudits, type PublicationTarg
  * when the excessive-price check judged sellers of the model: the billing audit's evidence is then that document with
  * the price records added (`attachExcessivePrice`), so the check's chain reads never hold up the KBF V2 send. Each
  * audit has its own ledger, so one never hides the other.
+ *
+ * With `runId`, only that run is submitted (`v2SubmissionSources`). With `confirm`, every transaction is prepared
+ * first and `confirm` is asked once with their number before any is sent; without it each audit is sent as soon as it
+ * is prepared.
  */
 export interface SubmitV2Input {
   config: AntseedConfig
@@ -43,6 +48,54 @@ export interface SubmitV2Input {
   testGatewayUrl?: string
   dryRun: boolean
   runId?: string
+  /** Asked once with the number of transactions before any is sent; it throws to cancel. */
+  confirm?: (count: number) => Promise<void>
+}
+
+/** One epoch's submission: its manifest and the runs it holds. */
+export interface V2SubmissionSource {
+  epoch: bigint
+  /** KBF V2 takes only the current epoch: it has no grace window. */
+  kbf: boolean
+  manifest: VerifierRunManifestV1
+  runIds: string[]
+}
+
+/**
+ * What one V2 submit sends: the current epoch's runs merged (KBF and billing), and the last epoch's while its billing
+ * grace window is open (billing only). With `runId`, that run alone, and only when it is a completed run of one of
+ * those epochs on the on-chain clock: a missing or other run is an error, and no other run is read.
+ */
+export async function v2SubmissionSources(input: {
+  evidenceDir: string
+  epoch: bigint
+  previousWindowOpen: boolean
+  testTiming: TestTimingConfig | null
+  runId?: string
+}): Promise<V2SubmissionSource[]> {
+  const { epoch } = input
+  if (input.runId) {
+    const manifest = await readVerifierRunManifest(input.evidenceDir, input.runId)
+    if (manifest.state === 'running') throw new Error(`run ${manifest.runId} has not completed yet`)
+    if (manifest.epochSource !== 'onchain') {
+      throw new Error(`run ${manifest.runId} used the ${manifest.epochSource} epoch fallback; only runs on an on-chain epoch can be submitted`)
+    }
+    const runEpoch = /^\d+$/.test(manifest.epoch) ? BigInt(manifest.epoch) : null
+    if (runEpoch === epoch) return [{ epoch, kbf: true, manifest, runIds: [manifest.runId] }]
+    if (runEpoch !== null && epoch > 0n && runEpoch === epoch - 1n && input.previousWindowOpen) {
+      return [{ epoch: runEpoch, kbf: false, manifest, runIds: [manifest.runId] }]
+    }
+    throw new Error(`run ${manifest.runId} belongs to epoch ${manifest.epoch}; the current on-chain epoch is ${epoch}`
+      + (input.previousWindowOpen ? `, and only epoch ${epoch - 1n}'s billing grace window is still open` : ''))
+  }
+  const sources: V2SubmissionSource[] = []
+  const epochs: Array<{ epoch: bigint; kbf: boolean }> = [{ epoch, kbf: true }]
+  if (epoch > 0n && input.previousWindowOpen) epochs.push({ epoch: epoch - 1n, kbf: false })
+  for (const entry of epochs) {
+    const merged = await epochSubmissionManifest(input.evidenceDir, entry.epoch, input.testTiming)
+    if (merged) sources.push({ ...entry, manifest: merged.manifest, runIds: merged.runIds })
+  }
+  return sources
 }
 
 export interface SubmitV2Result {
@@ -63,15 +116,22 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
   const fetchText = (cidPath: string) => fetchIpfsText(cidPath, input.testGatewayUrl ? { ipfsGateway: input.testGatewayUrl } : {})
 
   // The epochs to submit: this one (KBF and billing), and the last one for billing while its grace window is open.
-  const epochs: Array<{ epoch: bigint; kbf: boolean }> = [{ epoch, kbf: true }]
-  if (epoch > 0n && await suite.registry.isAuditWindowOpen(epoch - 1n)) epochs.push({ epoch: epoch - 1n, kbf: false })
+  const sources = await v2SubmissionSources({
+    evidenceDir, epoch, testTiming: input.testTiming,
+    previousWindowOpen: epoch > 0n && await suite.registry.isAuditWindowOpen(epoch - 1n),
+    ...(input.runId ? { runId: input.runId } : {}),
+  })
+
+  // With a confirmation, every send waits until all are prepared and the count is confirmed.
+  const pending: Array<{ count: number; send: () => Promise<void> }> = []
+  const dispatch = async (count: number, send: () => Promise<void>) => {
+    if (input.confirm) pending.push({ count, send })
+    else await send()
+  }
 
   // One upload per evidence document, whichever audit asks first.
   const published = new Map<string, Promise<AuditPublicationV1>>()
-  for (const { epoch: audited, kbf } of epochs) {
-    const merged = await epochSubmissionManifest(evidenceDir, audited, input.testTiming)
-    if (!merged) continue
-    const { manifest, runIds } = merged
+  for (const { epoch: audited, kbf, manifest, runIds } of sources) {
     const dropped: SubmitV2Result['dropped'] = []
     const auditedFirstBlock = audited === epoch ? firstBlock
       : Number(await suite.boundaries.firstBlockAtOrAfter(await suite.registry.epochStartTime(audited), deployBlock) ?? deployBlock)
@@ -148,10 +208,12 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
         const contract = getAddress(suite.addresses.kbfAuditsV2)
         const ledgerPath = modelAuditLedgerPath(evidenceDir, manifest.runId, chainId, contract)
         const ledger = await readModelAuditLedger(ledgerPath, { runId: manifest.runId, epoch: manifest.epoch, auditor: address, chainId, contract })
-        result.kbf = await sendModelAudits(kbfItems.map(({ audit }) => ({ audit, previous: ledger.models[audit.key] ?? null })), ledger, {
-          ...deps('KBF V2', ledgerPath, ownEvents(() => suite.kbf.queryModelAudits({ auditor: address }, firstBlock))),
-          recheckBeforeSend: (audit) => recheckKbfV2(suite, address, audit),
-          submit: (audit, evidenceUri) => sendKbfV2({ suite, signer: signer!, audit, evidenceUri }),
+        await dispatch(kbfItems.length, async () => {
+          result.kbf = await sendModelAudits(kbfItems.map(({ audit }) => ({ audit, previous: ledger.models[audit.key] ?? null })), ledger, {
+            ...deps('KBF V2', ledgerPath, ownEvents(() => suite.kbf.queryModelAudits({ auditor: address }, firstBlock))),
+            recheckBeforeSend: (audit) => recheckKbfV2(suite, address, audit),
+            submit: (audit, evidenceUri) => sendKbfV2({ suite, signer: signer!, audit, evidenceUri }),
+          })
         })
       }
     }
@@ -182,7 +244,8 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
         sameCheck: sameCheckFilter({ events: billingEvents, auditor: address, reader: billingFlags, timing: input.testTiming }),
       })
       dropped.push(...billing.dropped.map((row) => ({ ...row, audit: 'billing' as const, model: audit.model })))
-      if (billing.audit) billingItems.push({ audit: billing.audit, results: billing.results })
+      // At most one transaction's rows each: price flags on unaudited sellers can take a part past the limit.
+      if (billing.audit) billingItems.push(...splitBillingAudit(billing.audit, billing.results))
       else console.log(chalk.dim(`${audit.key}: billing: ${billing.reason}`))
     }
     // This epoch's drops, once.
@@ -197,12 +260,18 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
       const ledgerPath = modelAuditLedgerPath(evidenceDir, manifest.runId, chainId, contract)
       const ledger = await readModelAuditLedger(ledgerPath, { runId: manifest.runId, epoch: manifest.epoch, auditor: address, chainId, contract })
       const resultsOf = new Map(billingItems.map(({ audit, results }) => [audit.key, results]))
-      result.billing.push(await sendModelAudits(billingItems.map(({ audit }) => ({ audit, previous: ledger.models[audit.key] ?? null })), ledger, {
-        ...deps('billing', ledgerPath, ownEvents(() => suite.billing.queryBillingModelAudits({ auditor: address }, auditedFirstBlock))),
-        recheckBeforeSend: (audit) => recheckBilling(suite, address, audit),
-        submit: (audit, evidenceUri) => sendBilling({ suite, signer: signer!, audit, results: resultsOf.get(audit.key)!, evidenceUri }),
-      }))
+      await dispatch(billingItems.length, async () => {
+        result.billing.push(await sendModelAudits(billingItems.map(({ audit }) => ({ audit, previous: ledger.models[audit.key] ?? null })), ledger, {
+          ...deps('billing', ledgerPath, ownEvents(() => suite.billing.queryBillingModelAudits({ auditor: address }, auditedFirstBlock))),
+          recheckBeforeSend: (audit) => recheckBilling(suite, address, audit),
+          submit: (audit, evidenceUri) => sendBilling({ suite, signer: signer!, audit, results: resultsOf.get(audit.key)!, evidenceUri }),
+        }))
+      })
     }
+  }
+  if (input.confirm && pending.length > 0) {
+    await input.confirm(pending.reduce((sum, entry) => sum + entry.count, 0))
+    for (const entry of pending) await entry.send()
   }
   return result
 }

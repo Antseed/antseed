@@ -196,6 +196,7 @@ contract M005DeployVerificationModules is Script {
         address gate = IM005UsageAccounting(config.usageAccounting).emissionsGate();
         if (p[0].code.length == 0) _rejectEarlierDeployment(config, gate);
         _logPlan(config, p);
+        _checkGraceParity(config, p);
 
         vm.startBroadcast(config.owner);
         if (p[0].code.length == 0) {
@@ -396,8 +397,27 @@ contract M005DeployVerificationModules is Script {
         );
     }
 
+    /// @dev When this run sets a grace (`_wireTiming` sets one only over the default 0), the rewards
+    ///      grace it leaves must cover the registry grace: the registry takes last epoch's billing
+    ///      reports during its grace, and a report after the rewards grace closed records its verdict
+    ///      but earns no credit. A grace not set by this run is read from its contract (0 before it is
+    ///      deployed). Checked before anything is sent.
+    function _checkGraceParity(Config memory config, address[9] memory p) private view {
+        uint256 registryGrace = p[1].code.length == 0 ? 0 : AntseedVerificationRegistry(p[1]).graceSeconds();
+        uint256 rewardsGrace = p[2].code.length == 0 ? 0 : AntseedVerificationRewards(p[2]).graceSeconds();
+        bool setsRegistry =
+            config.registryGraceSeconds != UNSET && registryGrace == 0 && config.registryGraceSeconds != 0;
+        bool setsRewards = config.rewardsGraceSeconds != UNSET && rewardsGrace == 0 && config.rewardsGraceSeconds != 0;
+        if (!setsRegistry && !setsRewards) return;
+        require(
+            (setsRewards ? config.rewardsGraceSeconds : rewardsGrace)
+                >= (setsRegistry ? config.registryGraceSeconds : registryGrace),
+            "M005: rewards grace below registry grace"
+        );
+    }
+
     /// @dev A timing value is set only while the contract still has its default (0); one the owner set
-    ///      is kept.
+    ///      is kept. The two graces are checked first (`_checkGraceParity`).
     function _wireTiming(Config memory config, Deployment memory d) private {
         AntseedVerificationRegistry registry = d.verificationRegistry;
         AntseedVerificationRewards rewards = d.rewards;

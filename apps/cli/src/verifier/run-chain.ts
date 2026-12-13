@@ -1,13 +1,13 @@
 import type { AbstractProvider } from 'ethers'
 import { KBF_V2_VERDICT, type ModelAuditedEvent, type ServiceAuditedEvent, type VerificationV2Suite, type VerifierVerdict } from '@antseed/node/payments'
-import { readDutyRoster, sortRoster, DUTY_ROLE_MASK } from './publish/duty.js'
+import { readDutyRoster, readPaidRoster } from './publish/duty.js'
 import { asServiceAudited } from './publish/v2-common.js'
 
 /**
  * What `verifier run` reads from the V2 contracts (M005), when they are configured, in the shape its M003 readers take
  * (`pending-confirmations.ts`, `audit-handover.ts`, `same-check.ts`, `diff-hold.ts`):
  *
- * - the roster and rotation: `auditorRegistry.rosterAt(epoch, ROLE_KBF | ROLE_BILLING)`, sorted, as the duties
+ * - the roster and rotation: every auditor holding ROLE_KBF or ROLE_BILLING (`readPaidRoster`), sorted, as the duties
  *   (`publish/duty.ts`) read it, so the model rotation and the duty rotation agree;
  * - the approval gate: whether the auditor can still act this epoch in either role;
  * - the reports: one source per audit contract (KBF V2, billing). A billing FAULT waits for its second report as a
@@ -79,7 +79,7 @@ export function v2ReportSources(suite: VerificationV2Suite, epoch: bigint): V2Re
 
 /** The epoch's paid auditors, sorted: the model rotation's roster and the duties'. */
 export async function v2Roster(suite: VerificationV2Suite, epoch: bigint): Promise<string[]> {
-  return sortRoster(await suite.auditorRegistry.rosterAt(epoch, DUTY_ROLE_MASK))
+  return readPaidRoster(suite, epoch)
 }
 
 /** Auditors of the epoch's roster that can no longer act in it (revoked, suspended): no work is given to them. */

@@ -108,6 +108,8 @@ export class VerificationRewardsClient extends VerificationContractClient {
 
   async emissionsGate(): Promise<string> { return getAddress(await this.readOne<string>('emissionsGate')); }
   async firstEpoch(): Promise<bigint> { return this.readOne<bigint>('firstEpoch'); }
+  /** The rewards' own claim delay: it decides when an epoch's credits turn claimable, apart from the registry's. */
+  async claimDelayEpochs(): Promise<number> { return Number(await this.readOne('claimDelayEpochs')); }
   async isAudit(audit: string): Promise<boolean> { return Boolean(await this.readOne('isAudit', audit)); }
   async auditConfig(audit: string): Promise<AuditRewardsConfig> {
     const [config] = await this.read('auditConfig', audit);

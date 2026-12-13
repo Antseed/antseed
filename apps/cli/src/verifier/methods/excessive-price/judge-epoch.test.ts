@@ -11,8 +11,8 @@ import { previousEpochVolume, settledVolumeCachePath, type SettledVolumeCacheV1 
 const CHANNELS = '0x' + '0c'.repeat(20)
 const SELLER = '0x' + 'a1'.repeat(20)
 
-const settled = (amount: bigint, blockNumber: number): ChannelSettledLog => ({
-  channelId: '0x' + '01'.repeat(32), seller: SELLER, blockNumber, logIndex: 0,
+const settled = (amount: bigint, blockNumber: number, delta: bigint): ChannelSettledLog => ({
+  channelId: '0x' + '01'.repeat(32), seller: SELLER, blockNumber, logIndex: 0, delta,
   metadata: encodeMetadata({
     cumulativeInputTokens: 0n, cumulativeOutputTokens: 0n, cumulativeRequestCount: 1n,
     services: [{
@@ -33,7 +33,7 @@ test('a finished epoch\'s settled volume is read once, then served from its cach
   const scans: Array<[number, number]> = []
   const scan = async (from: number, to: number) => {
     scans.push([from, to])
-    return [settled(400n, 450), settled(1_000n, 520)].filter((entry) => entry.blockNumber >= from && entry.blockNumber <= to)
+    return [settled(400n, 450, 400n), settled(1_000n, 520, 600n)].filter((entry) => entry.blockNumber >= from && entry.blockNumber <= to)
   }
   const read = (overrides: { chainId?: bigint; channelsAddress?: string } = {}) => previousEpochVolume({
     suite, provider: {} as Provider, epoch: 6n, chainId: overrides.chainId ?? 31337n, channelsAddress: overrides.channelsAddress ?? CHANNELS,

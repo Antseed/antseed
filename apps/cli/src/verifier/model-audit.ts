@@ -236,6 +236,11 @@ export interface ModelAuditEvidenceV1 {
    */
   excessivePrice?: ExcessivePriceRecordV1[]
   /**
+   * Which of a billing audit's transactions this evidence goes with, when its rows are more than one transaction holds
+   * (`splitBillingAudit`): each chunk names its own evidence, so a sent chunk never stands for another.
+   */
+  billingChunk?: { chunk: number; chunkCount: number }
+  /**
    * A dry run's shortened waits (`verifier.testTiming`) from its run manifest, so a reader tells its timing from the
    * rules'. Absent on every run that waits as the rules say, and so on every audit recorded on Base.
    */

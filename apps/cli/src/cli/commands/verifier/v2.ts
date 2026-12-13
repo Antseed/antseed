@@ -113,9 +113,10 @@ export async function runDuties(input: {
       return [captive.duty, ...captive.agents]
     }))
   }
-  // Every claimable epoch since the rewards started whose remainder is still unsettled, oldest first.
+  // Every claimable epoch since the rewards started whose remainder is still unsettled, oldest first. The window is
+  // the rewards' own claim delay: the registry's may be shorter, and would scan only epochs not yet claimable.
   results.push(...await isolated('rewards remainders', async () => {
-    const [first, delay] = await Promise.all([suite.rewards.firstEpoch(), suite.registry.claimDelayEpochs()])
+    const [first, delay] = await Promise.all([suite.rewards.firstEpoch(), suite.rewards.claimDelayEpochs()])
     const settledNow: PublishOutcome[] = []
     for (const epoch of remainderEpochs({ current, first, delay: BigInt(delay) })) {
       if (!await suite.rewards.isClaimable(epoch) || await suite.rewards.epochRemainderSettled(epoch)) continue
@@ -203,7 +204,7 @@ export function registerVerifierV2Commands(verifier: Command): void {
     .command('attest')
     .description('attest an agent\'s TEE level from a verification result (the antseed-verifier\'s teeLevelFromVerify output)')
     .requiredOption('--agent <id>', 'the agent id')
-    .requiredOption('--result <file>', 'JSON with level (0 NONE, 1 NODE, 2 FULL_STACK), imageDigest and reason; its canonical hash is the evidence hash')
+    .requiredOption('--result <file>', 'JSON with level (0 NONE, 1 NODE, 2 FULL_STACK), imageDigest, reason and inconclusive, optionally agentId, owner and epoch; its canonical hash is the evidence hash')
     .option('--keystore <path>', 'sign with this encrypted JSON keystore')
     .option('--rpc-url <url>', 'Base JSON-RPC URL override')
     .action(async (options: ChainOptions & { agent: string; result: string }, command: Command) => {

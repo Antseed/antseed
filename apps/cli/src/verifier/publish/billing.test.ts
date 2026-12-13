@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { getAddress } from 'ethers'
-import { BILLING_SEVERITY, BILLING_VERDICT, billingFlag, BILLING_CHECK, modelHash, type VerificationV2Suite } from '@antseed/node/payments'
+import { BILLING_MAX_RESULTS, BILLING_SEVERITY, BILLING_VERDICT, billingFlag, BILLING_CHECK, modelHash, type VerificationV2Suite } from '@antseed/node/payments'
 import type { CheckReading } from '../audit-checks.js'
 import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
 import type { ExcessivePriceRecordV1 } from '../methods/excessive-price/excessive-price.js'
-import { attachExcessivePrice, excessivePriceOnlyAudit, prepareBilling } from './billing.js'
+import { attachExcessivePrice, excessivePriceOnlyAudit, prepareBilling, splitBillingAudit } from './billing.js'
 
 const SELF = getAddress('0x' + '1'.repeat(40))
 const SELLER_OWNER = getAddress('0x' + '9'.repeat(40))
@@ -90,6 +90,66 @@ test('an unaudited seller gets a row only for a counted excessive-price flag', a
   const faulted = await prepareBilling({ suite: fakeSuite({ severities: observe, live: { '7': BILLING_VERDICT.FAULT } }), self: SELF, audit: audit({ records: [record('7', 'flag')] }) })
   assert.equal(faulted.audit, null)
   assert.match(faulted.dropped[0]!.reason, /live billing FAULT/)
+})
+
+test('an OBSERVE-only price row never replaces a live CLEAN or a live FAULT', async () => {
+  const observe = [MINOR, SEVERE, SEVERE, OBSERVE, OBSERVE]
+  const noTests = [{ ...reading('billing', 'flag'), inactive: 'not on this network' } as unknown as CheckReading]
+  for (const [live, name] of [[BILLING_VERDICT.CLEAN, 'CLEAN'], [BILLING_VERDICT.FAULT, 'FAULT']] as const) {
+    const suite = fakeSuite({ severities: observe, live: { '7': live, '8': live } })
+    // Seller 7 was not audited; seller 8 was, but no billing test ran: each row would be an observation alone.
+    const prepared = await prepareBilling({
+      suite, self: SELF, audit: audit({ rows: ['8'], records: [record('7', 'flag'), record('8', 'flag')], readings: { '8': noTests } }),
+    })
+    assert.equal(prepared.audit, null, name)
+    assert.deepEqual(prepared.results, [])
+    assert.deepEqual(prepared.dropped.map((drop) => [drop.agentId, drop.reason]), [
+      [8n, `an observation alone is not sent over the seller's live billing ${name}`],
+      [7n, `an observation alone is not sent over the seller's live billing ${name}`],
+    ])
+  }
+  // A counted bit 4 (above OBSERVE) is a FAULT, not an observation: it still goes out over a live CLEAN.
+  const counted = await prepareBilling({ suite: fakeSuite({ severities: DEFAULT, live: { '7': BILLING_VERDICT.CLEAN } }), self: SELF, audit: audit({ records: [record('7', 'flag')] }) })
+  assert.deepEqual(counted.results.map((result) => result.verdict), [BILLING_VERDICT.FAULT])
+})
+
+test('billing rows are cut at the contract\'s limit after the price flags join: 256 audited + 1 flag, and 257 flags alone', async () => {
+  assert.equal(BILLING_MAX_RESULTS, 256)
+  const ids = (from: number, count: number) => Array.from({ length: count }, (_, index) => String(from + index))
+  const suite = fakeSuite({ severities: DEFAULT })
+  const checkChunks = (chunks: ReturnType<typeof splitBillingAudit>, total: number) => {
+    assert.deepEqual(chunks.map((chunk) => chunk.results.length), [256, total - 256])
+    assert.deepEqual(chunks.map((chunk) => chunk.audit.results.length), [256, total - 256])
+    // Every chunk is its own audit: key, evidence and evidence hash.
+    assert.equal(new Set(chunks.map((chunk) => chunk.audit.key)).size, 2)
+    assert.equal(new Set(chunks.map((chunk) => chunk.audit.evidencePath)).size, 2)
+    assert.equal(new Set(chunks.map((chunk) => chunk.audit.evidenceHash)).size, 2)
+    assert.deepEqual(chunks.map((chunk) => chunk.audit.evidence.billingChunk), [{ chunk: 1, chunkCount: 2 }, { chunk: 2, chunkCount: 2 }])
+    // Sorted across the chunks, each row once.
+    const all = chunks.flatMap((chunk) => chunk.results.map((result) => result.agentId))
+    assert.equal(new Set(all).size, total)
+    assert.deepEqual(all, [...all].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)))
+  }
+
+  // A full part of 256 audited sellers, and one price flag on a seller no part audited.
+  const audited = ids(1_000, 256)
+  const full = await prepareBilling({
+    suite, self: SELF,
+    audit: audit({ rows: audited, records: [record('5000', 'flag')], readings: Object.fromEntries(audited.map((id) => [id, [reading('billing', 'pass')]])) }),
+  })
+  assert.equal(full.results.length, 257)
+  checkChunks(splitBillingAudit(full.audit!, full.results), 257)
+
+  // 257 price flags with no audited seller at all.
+  const standalone = excessivePriceOnlyAudit({ evidenceDir: '/evidence', runId: 'run', epoch: '12', auditor: SELF, model: MODEL, records: ids(1, 257).map((id) => record(id, 'flag')) })!
+  const flags = await prepareBilling({ suite, self: SELF, audit: standalone })
+  assert.equal(flags.results.length, 257)
+  checkChunks(splitBillingAudit(flags.audit!, flags.results), 257)
+
+  // An audit that fits is left as it is.
+  const one = await prepareBilling({ suite, self: SELF, audit: audit({ records: [record('7', 'flag')] }) })
+  const [same] = splitBillingAudit(one.audit!, one.results)
+  assert.equal(same!.audit, one.audit)
 })
 
 test('a FAULT from the price flag alone skips the same-check; a held test FAULT still sends the price flag', async () => {

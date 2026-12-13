@@ -36,7 +36,8 @@ test('each billing finding raises its check bit', () => {
   assert.equal(raisedBillingBits({ readings: flagged, billing: { diffFindings: ['INFLATED_INPUT'], findings: [] } }), 1 << 0)
   assert.equal(raisedBillingBits({ readings: flagged, billing: { diffFindings: ['OUTPUT_INFLATED'], findings: [] } }), 1 << 1)
   assert.equal(raisedBillingBits({ readings: [reading('output-offset', 'billing', 'flag')] }), 1 << 1)
-  assert.equal(raisedBillingBits({ readings: [reading('output-cap', 'billing', 'flag')] }), 1 << 1)
+  // A reply past the requested limit is not overbilling by itself: output-cap raises no bit.
+  assert.equal(raisedBillingBits({ readings: [reading('output-cap', 'billing', 'flag')] }), 0)
   assert.equal(raisedBillingBits({ readings: flagged, billing: { diffFindings: ['READ_PAST_EDIT'], findings: [] } }), 1 << 2)
   // PAID_ABOVE_USAGE is recorded whatever the check's outcome.
   assert.equal(raisedBillingBits({ readings: [reading('billing', 'billing', 'pass')], billing: { diffFindings: [], findings: ['PAID_ABOVE_USAGE'] } }), 1 << 3)

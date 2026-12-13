@@ -56,7 +56,8 @@ import { renderNetwork } from './generate-contract-chain-config.mjs';
 import { keccak256, toUtf8Bytes } from 'ethers';
 import {
   activationRecords as m005ActivationRecords, DEPLOYMENTS as M005_DEPLOYMENTS, expectedConstructorArguments as m005ConstructorArguments,
-  migration as m005, parseSeverity as parseM005Severity, RELEASE as M005_RELEASE, resolveBlockhashStore, V2_MINTER_ID,
+  migration as m005, parseSeverity as parseM005Severity, parseShares as parseM005Shares, RELEASE as M005_RELEASE, resolveBlockhashStore,
+  V2_MINTER_ID, wired as m005Wired,
 } from './deployments/m005.mjs';
 import { activationRecords, DEPLOYMENTS, migration as m003, parseBonusBps, rejectAuditorList, RELEASE as M003_RELEASE, verificationOwner } from './deployments/m003.mjs';
 
@@ -2768,6 +2769,10 @@ test('M005 binds the deploy environment to the original nonce, store and severit
   assert.equal(environment.EPOCH_BOUNDARIES_BLOCKHASH_STORE, M005_STORE);
   assert.equal(environment.EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE, 'false');
   assert.equal(environment.BILLING_EXCESSIVE_PRICE_SEVERITY, 'CRITICAL');
+  assert.deepEqual([environment.KBF_V2_SHARE_BPS, environment.BILLING_SHARE_BPS], ['5000', '5000'], 'a checkpoint without shares has the defaults');
+  const shared = m005.environment(context, { state: 'ready', deployment: { checkpoint: { ...checkpoint, kbfShareBps: 7000, billingShareBps: 3000 } } },
+    { verificationOwner: checkpoint.owner }, { KBF_V2_SHARE_BPS: '100' });
+  assert.deepEqual([shared.KBF_V2_SHARE_BPS, shared.BILLING_SHARE_BPS], ['7000', '3000'], 'always the first run\'s shares');
   assert.doesNotThrow(() => m005.verifyRoles(context, observation, environment));
   assert.throws(() => m005.verifyRoles(context, observation, { ...environment, VERIFICATION_OWNER: ADDRESS.channels }), /wrong verificationOwner/);
   assert.equal(m005.phases[0].guard(observation), true);
@@ -2790,7 +2795,7 @@ test('M005 refuses a changed severity, store or baseline before sending transact
     checkpointFile: path.join(directory, 'checkpoint.json'), receiptDirectory: path.join(directory, 'receipts'), forkTest: true,
   };
   await writeJsonAtomic(context.checkpointFile, m005Checkpoint());
-  for (const name of ['BILLING_EXCESSIVE_PRICE_SEVERITY', 'EPOCH_BOUNDARIES_BLOCKHASH_STORE', 'VERIFICATION_OWNER']) {
+  for (const name of ['BILLING_EXCESSIVE_PRICE_SEVERITY', 'EPOCH_BOUNDARIES_BLOCKHASH_STORE', 'VERIFICATION_OWNER', 'KBF_V2_SHARE_BPS', 'BILLING_SHARE_BPS']) {
     const original = process.env[name];
     delete process.env[name];
     t.after(() => {
@@ -2819,7 +2824,43 @@ test('M005 refuses a changed severity, store or baseline before sending transact
   process.env.VERIFICATION_OWNER = ADDRESS.channels;
   await assert.rejects(m005.observe(context), /VERIFICATION_OWNER differs/);
   delete process.env.VERIFICATION_OWNER;
+  process.env.KBF_V2_SHARE_BPS = '7000';
+  process.env.BILLING_SHARE_BPS = '3000';
+  await assert.rejects(m005.observe(context), /rewards shares differ from the original deployment/);
+  delete process.env.KBF_V2_SHARE_BPS;
+  delete process.env.BILLING_SHARE_BPS;
   context.expected.registry = ADDRESS.ants;
   await assert.rejects(m005.observe(context), /checkpoint baseline mismatch/);
 });
 
+
+test('M005 takes whole-bps shares that add up to at most 100%, 5000 each by default', () => {
+  assert.deepEqual(parseM005Shares({}), { kbfShareBps: 5000, billingShareBps: 5000 });
+  assert.deepEqual(parseM005Shares({ KBF_V2_SHARE_BPS: '10000', BILLING_SHARE_BPS: '0' }), { kbfShareBps: 10000, billingShareBps: 0 });
+  assert.throws(() => parseM005Shares({ KBF_V2_SHARE_BPS: '6000' }), /add up to more than 10000/);
+  assert.throws(() => parseM005Shares({ BILLING_SHARE_BPS: '1.5' }), /whole bps/);
+  assert.throws(() => parseM005Shares({ BILLING_SHARE_BPS: '10001' }), /whole bps/);
+});
+
+test('M005 is active only once both audit shares are set: a broadcast stopped before setAuditShareBps resumes', () => {
+  const checkpoint = m005Checkpoint();
+  const state = (shares) => (_rpcUrl, address, signature, args = []) => {
+    if (signature.startsWith('moduleSlotPlusOne')) {
+      const slot = ['kbfAuditsV2Address', 'captiveBaseAuditsAddress', 'teeAttestationAuditsAddress', 'billingAuditsAddress']
+        .findIndex((field) => checkpoint[field] === args[0]);
+      return String(slot + 1);
+    }
+    if (signature.startsWith('auditConfig')) return '(true, true, 1, 100, 18446744073709551615)';
+    if (signature.startsWith('auditShareBps')) return String(args[0] === checkpoint.kbfAuditsV2Address ? shares[0] : shares[1]);
+    if (signature.startsWith('checkSeverity')) return '1';
+    if (signature.startsWith('configRound')) return '0';
+    assert.fail(`unexpected read ${address} ${signature}`);
+  };
+  assert.equal(m005Wired('http://127.0.0.1:0', checkpoint, state([5000, 5000])), true);
+  assert.equal(m005Wired('http://127.0.0.1:0', checkpoint, state([5000, 0])), false, 'stopped before the billing share');
+  assert.equal(m005Wired('http://127.0.0.1:0', checkpoint, state([0, 0])), false, 'stopped before both shares');
+  // A share the owner changed afterwards is the owner's: still active.
+  assert.equal(m005Wired('http://127.0.0.1:0', checkpoint, state([2000, 8000])), true);
+  // A share recorded as zero is never sent, so zero is in place.
+  assert.equal(m005Wired('http://127.0.0.1:0', { ...checkpoint, kbfShareBps: 10000, billingShareBps: 0 }, state([10000, 0])), true);
+});

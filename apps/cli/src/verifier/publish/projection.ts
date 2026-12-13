@@ -25,18 +25,17 @@ export function projectModel(input: Pick<ResultReadings, 'readings' | 'questions
 /** Which billing test or finding raises which check bit. */
 export const BILLING_BIT_SOURCES: Readonly<Record<BillingCheckBit, string>> = {
   [BILLING_CHECK.INPUT_OVERBILL]: 'input-overhead flag, or billing INFLATED_INPUT',
-  [BILLING_CHECK.OUTPUT_OVERBILL]: 'billing OUTPUT_INFLATED, or the echo, fixed-amount or cap check flag',
+  [BILLING_CHECK.OUTPUT_OVERBILL]: 'billing OUTPUT_INFLATED, or the echo or fixed-amount check flag',
   [BILLING_CHECK.IMPOSSIBLE_CACHE]: 'billing CACHED_ABOVE_INPUT, READ_PAST_EDIT, READ_ABOVE_PREFIX or FIRST_CALL_READ',
   [BILLING_CHECK.CLAIM_OVERCHARGE]: 'billing PAID_ABOVE_USAGE',
   [BILLING_CHECK.EXCESSIVE_PRICE]: 'excessive-price flag',
 }
 
 /**
- * The output tests behind bit 1. `output-cap` (does a seller bill beyond the reply limit it was given?) is mapped to
- * bit 1 too, and is inert today: `AUDIT_TEST_COUNTS` does not count it, so its reading is always inactive and never
- * flags. It becomes a bit 1 flag the day the table counts it, with no change here.
+ * The output tests behind bit 1. `output-cap` stays unmapped: a reply past the requested limit, billed for exactly the
+ * tokens delivered, is not overbilling.
  */
-const OUTPUT_TESTS: readonly AuditCheckId[] = ['output-echo', 'output-offset', 'output-cap']
+const OUTPUT_TESTS: readonly AuditCheckId[] = ['output-echo', 'output-offset']
 
 export interface BillingProjection {
   /** The billing audits' verdict value (`BILLING_VERDICT`), or null when nothing about the seller's billing was judged. */

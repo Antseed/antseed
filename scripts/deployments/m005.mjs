@@ -65,6 +65,33 @@ export function parseSeverity(value) {
   return value;
 }
 
+/** The script's defaults for the KBF and billing rewards shares. */
+export const DEFAULT_SHARE_BPS = 5_000;
+
+/**
+ * The KBF and billing rewards shares, fixed at the first run: `KBF_V2_SHARE_BPS` and `BILLING_SHARE_BPS`, 5000 each by
+ * default, whole bps from 0 to 10000 that add up to at most 10000.
+ */
+export function parseShares(env = process.env) {
+  const share = (name) => {
+    const value = env[name]?.trim();
+    if (value === undefined || value === '') return DEFAULT_SHARE_BPS;
+    if (!/^\d+$/.test(value) || Number(value) > 10_000) throw new Error(`${name} must be whole bps from 0 to 10000`);
+    return Number(value);
+  };
+  const shares = { kbfShareBps: share('KBF_V2_SHARE_BPS'), billingShareBps: share('BILLING_SHARE_BPS') };
+  if (shares.kbfShareBps + shares.billingShareBps > 10_000) throw new Error('KBF_V2_SHARE_BPS and BILLING_SHARE_BPS add up to more than 10000');
+  return shares;
+}
+
+/** A checkpoint's shares; one written before they were recorded has the defaults. */
+function sharesOf(checkpoint) {
+  return {
+    kbfShareBps: checkpoint.kbfShareBps ?? DEFAULT_SHARE_BPS,
+    billingShareBps: checkpoint.billingShareBps ?? DEFAULT_SHARE_BPS,
+  };
+}
+
 /**
  * The epoch boundaries' block hash store, fixed at the first run: `EPOCH_BOUNDARIES_BLOCKHASH_STORE`;
  * else the zero address when `EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE=true`; else the store M001's
@@ -216,19 +243,30 @@ async function checkDeployed(context, key, address, reads, artifacts) {
   }
 }
 
-/** Slots 0..3 hold the modules, KBF and billing are listed on the rewards, and bit 4 is as recorded or the owner's. */
-function wired(rpcUrl, checkpoint) {
+/**
+ * Slots 0..3 hold the modules, KBF and billing are listed on the rewards with their shares, and bit 4 is as recorded or
+ * the owner's. A share is in place when it is the recorded one, or any non-zero share (the script only ever sets a
+ * zero share, so a different non-zero one is the owner's); a recorded share still at zero means the broadcast stopped
+ * before `setAuditShareBps`, and the deployment is resumed rather than recorded.
+ */
+export function wired(rpcUrl, checkpoint, read = call) {
   const registry = checkpoint.verificationRegistryAddress;
   const slotsSet = SLOTS.every((key, slot) => (
-    numberValue(call(rpcUrl, registry, 'moduleSlotPlusOne(address)(uint8)', [checkpoint[`${key}Address`]])) === slot + 1
+    numberValue(read(rpcUrl, registry, 'moduleSlotPlusOne(address)(uint8)', [checkpoint[`${key}Address`]])) === slot + 1
   ));
+  const rewards = checkpoint.verificationRewardsAddress;
   const listed = ['kbfAuditsV2Address', 'billingAuditsAddress'].every((field) => (
-    /^\(true\b/.test(call(rpcUrl, checkpoint.verificationRewardsAddress, 'auditConfig(address)((bool,bool,uint8,uint32,uint64))', [checkpoint[field]]))
+    /^\(true\b/.test(read(rpcUrl, rewards, 'auditConfig(address)((bool,bool,uint8,uint32,uint64))', [checkpoint[field]]))
   ));
+  const { kbfShareBps, billingShareBps } = sharesOf(checkpoint);
+  const shared = [['kbfAuditsV2Address', kbfShareBps], ['billingAuditsAddress', billingShareBps]].every(([field, expected]) => {
+    const share = numberValue(read(rpcUrl, rewards, 'auditShareBps(address)(uint16)', [checkpoint[field]]));
+    return share === expected || share !== 0;
+  });
   const billing = checkpoint.billingAuditsAddress;
-  const severity = numberValue(call(rpcUrl, billing, 'checkSeverity(uint8)(uint8)', [String(CHECK_EXCESSIVE_PRICE)]));
-  const changedByOwner = numberValue(call(rpcUrl, billing, 'configRound()(uint64)')) !== 0;
-  return slotsSet && listed && (severity === SEVERITIES[checkpoint.excessivePriceSeverity] || changedByOwner);
+  const severity = numberValue(read(rpcUrl, billing, 'checkSeverity(uint8)(uint8)', [String(CHECK_EXCESSIVE_PRICE)]));
+  const changedByOwner = numberValue(read(rpcUrl, billing, 'configRound()(uint64)')) !== 0;
+  return slotsSet && listed && shared && (severity === SEVERITIES[checkpoint.excessivePriceSeverity] || changedByOwner);
 }
 
 async function observe(context) {
@@ -272,6 +310,7 @@ async function observe(context) {
       ...expected, owner, deploymentNonce, ...predictAddresses(rpcUrl, owner, deploymentNonce),
       blockhashStore, allowNoBlockhashStore: sameAddress(blockhashStore, ZERO),
       excessivePriceSeverity: parseSeverity(process.env.BILLING_EXCESSIVE_PRICE_SEVERITY),
+      ...parseShares(),
       sourceCommit: sourceCommit(), contracts: {}, transactions: [],
     };
   } else {
@@ -279,6 +318,13 @@ async function observe(context) {
     if (process.env.BILLING_EXCESSIVE_PRICE_SEVERITY !== undefined
       && parseSeverity(process.env.BILLING_EXCESSIVE_PRICE_SEVERITY) !== checkpoint.excessivePriceSeverity) {
       throw new Error('M005 excessive-price severity differs from the original deployment; change it on the billing contract instead');
+    }
+    if (['KBF_V2_SHARE_BPS', 'BILLING_SHARE_BPS'].some((name) => process.env[name] !== undefined)) {
+      const asked = parseShares();
+      const recorded = sharesOf(checkpoint);
+      if (asked.kbfShareBps !== recorded.kbfShareBps || asked.billingShareBps !== recorded.billingShareBps) {
+        throw new Error('M005 rewards shares differ from the original deployment; change them on the rewards contract instead');
+      }
     }
     if (process.env.EPOCH_BOUNDARIES_BLOCKHASH_STORE?.trim()
       && !sameAddress(process.env.EPOCH_BOUNDARIES_BLOCKHASH_STORE.trim(), checkpoint.blockhashStore)) {
@@ -416,6 +462,8 @@ export const migration = {
       EPOCH_BOUNDARIES_BLOCKHASH_STORE: checkpoint.blockhashStore,
       EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE: String(checkpoint.allowNoBlockhashStore === true),
       BILLING_EXCESSIVE_PRICE_SEVERITY: checkpoint.excessivePriceSeverity,
+      KBF_V2_SHARE_BPS: String(sharesOf(checkpoint).kbfShareBps),
+      BILLING_SHARE_BPS: String(sharesOf(checkpoint).billingShareBps),
       ...(context.forkTest ? { FOUNDRY_BROADCAST: path.join(context.receiptDirectory, 'broadcast') } : {}),
     };
   },

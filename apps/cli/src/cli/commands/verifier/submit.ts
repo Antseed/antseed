@@ -193,7 +193,6 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         const v2Target: PublicationTarget | null = options.publishIpfs === false
           ? null
           : v2Publication ? { kind: 'local-test', directory: v2Publication.directory } : { kind: 'pinata', jwt: jwt ?? '' }
-        if (!options.dryRun && !options.yes) await confirmSubmission(1)
         const outcome = await submitV2({
           config, suite, evidenceDir, banksDir, address: self, signer,
           ...(rpcOverride ? { rpcUrl: rpcOverride } : {}),
@@ -201,6 +200,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
           ...(v2Publication ? { testGatewayUrl: v2Publication.gatewayUrl } : {}),
           dryRun: options.dryRun === true,
           ...(options.runId ? { runId: options.runId } : {}),
+          ...(!options.dryRun && !options.yes ? { confirm: confirmSubmission } : {}),
         })
         const tallies = [outcome.kbf, ...outcome.billing].filter((tally): tally is SendLoopTally => tally !== null)
         console.log(chalk.bold('V2 audit submission summary'))

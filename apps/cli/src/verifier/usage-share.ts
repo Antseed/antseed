@@ -51,6 +51,8 @@ export interface ChannelSettledLog {
   channelId: string
   seller: string
   metadata: string
+  /** `ChannelSettled.delta`: the USDC base units this settlement moved, whatever its metadata says. */
+  delta: bigint
   blockNumber: number
   logIndex: number
 }
@@ -60,8 +62,13 @@ export interface ChannelSettledLog {
  *
  * Every settlement repeats the channel's cumulative amounts, so a settlement earns its service only
  * what grew since the channel's previous settlement. Pass logs from before `fromBlock` too (a
- * lookback): they set each channel's starting point and earn nothing. A channel whose earlier
- * settlement falls before the lookback counts in full on its first settlement in the window.
+ * lookback): they set each channel's starting point and earn nothing.
+ *
+ * The growth is reconciled with the settlement's `delta`, the amount it really moved. When the services grew by no
+ * more than `delta` (the usual case), each earns its growth. When they grew by more, the channel's starting point is
+ * unknown (its last earlier settlement falls before the lookback, so the cumulative amounts carry spend from before the
+ * window), and each service earns only what it must have earned: `delta` less the other services' growth, never less
+ * than zero. So no service is ever credited with spend from before the window.
  */
 export function serviceRevenueBySeller(
   logs: readonly ChannelSettledLog[],
@@ -83,16 +90,23 @@ export function serviceRevenueBySeller(
     const current = new Map(previous)
     const inWindow = log.blockNumber >= window.fromBlock
     const seller = getAddress(log.seller)
+    const growth = new Map<string, bigint>()
     for (const service of services) {
       const before = previous.get(service.serviceId) ?? 0n
       current.set(service.serviceId, service.cumulativeAmount > before ? service.cumulativeAmount : before)
-      const delta = service.cumulativeAmount - before
-      if (!inWindow || delta <= 0n) continue
-      let bySeller = revenue.get(seller)
-      if (!bySeller) revenue.set(seller, bySeller = new Map())
-      bySeller.set(service.serviceId, (bySeller.get(service.serviceId) ?? 0n) + delta)
+      const grew = service.cumulativeAmount - before
+      if (grew > 0n) growth.set(service.serviceId, (growth.get(service.serviceId) ?? 0n) + grew)
     }
     lastByChannel.set(channel, current)
+    if (!inWindow) continue
+    const grewInAll = [...growth.values()].reduce((sum, grew) => sum + grew, 0n)
+    for (const [serviceId, grew] of growth) {
+      const earned = grewInAll <= log.delta ? grew : log.delta - (grewInAll - grew)
+      if (earned <= 0n) continue
+      let bySeller = revenue.get(seller)
+      if (!bySeller) revenue.set(seller, bySeller = new Map())
+      bySeller.set(serviceId, (bySeller.get(serviceId) ?? 0n) + earned)
+    }
   }
   return revenue
 }
@@ -178,6 +192,7 @@ export async function scanChannelSettlements(
       channelId: String(log.args[0]),
       seller: String(log.args[2]),
       metadata: String(log.args[7]),
+      delta: BigInt(log.args[4]),
       blockNumber: log.blockNumber,
       logIndex: log.index,
     }]
@@ -187,8 +202,8 @@ export async function scanChannelSettlements(
 /**
  * Each channel's cumulative per-service amounts at its last settlement strictly before `fromBlock`, from one sweep of
  * the settlements before the window (`lookbackLogs`): the predecessor of each window channel's first settlement. A
- * channel whose last earlier settlement is older than the sweep has none, and its first settlement in the window counts
- * in full (a slight over-count for a channel idle that long, never an under-count).
+ * channel whose last earlier settlement is older than the sweep has none, and its first settlement in the window earns
+ * only what its `delta` proves (`serviceRevenueBySeller`).
  */
 export function channelPredecessors(
   lookbackLogs: readonly ChannelSettledLog[],
@@ -213,17 +228,30 @@ export function channelPredecessors(
   return out
 }
 
-/** Settled volume per metadata service id over every seller, and the total, from per-seller revenue. */
-export function settledVolume(revenue: ReadonlyMap<string, ReadonlyMap<string, bigint>>): { byService: Map<string, bigint>; total: bigint } {
+/**
+ * Everything settled in `[fromBlock, toBlock]`: the sum of the settlements' `delta`, including what no service can be
+ * credited with (metadata that does not decode, spend the metadata does not attribute).
+ */
+export function settledTotal(logs: readonly ChannelSettledLog[], window: { fromBlock: number; toBlock: number }): bigint {
+  return logs
+    .filter((log) => log.blockNumber >= window.fromBlock && log.blockNumber <= window.toBlock)
+    .reduce((sum, log) => sum + log.delta, 0n)
+}
+
+/**
+ * Settled volume per metadata service id over every seller, from per-seller revenue, and the total: `total` when given
+ * (the settled deltas, `settledTotal`), else the sum of the revenue.
+ */
+export function settledVolume(revenue: ReadonlyMap<string, ReadonlyMap<string, bigint>>, total?: bigint): { byService: Map<string, bigint>; total: bigint } {
   const byService = new Map<string, bigint>()
-  let total = 0n
+  let attributed = 0n
   for (const services of revenue.values()) {
     for (const [serviceId, amount] of services) {
       byService.set(serviceId, (byService.get(serviceId) ?? 0n) + amount)
-      total += amount
+      attributed += amount
     }
   }
-  return { byService, total }
+  return { byService, total: total ?? attributed }
 }
 
 /** The usage share of one model: its services' settled volume over the epoch's whole settled volume. */
@@ -231,7 +259,7 @@ export interface ModelUsageShare {
   model: string
   /** USDC base units settled for the model's services in the epoch. */
   modelVolume: bigint
-  /** USDC base units settled in the epoch over every service. */
+  /** USDC base units settled in the epoch: every settlement's `delta`, attributed to a service or not. */
   totalVolume: bigint
   /** Floor of the share in bps (display only; `topUsed` decides). */
   shareBps: bigint
@@ -278,7 +306,8 @@ export interface SettledVolume {
 /**
  * One finished epoch's settled volume, on chain data alone: the epoch's settlements, then one sweep of the settlements
  * in `[lookbackFromBlock, blocks.fromBlock)` for each channel's predecessor (never earlier than the channels
- * contract's deployment), then the per-service deltas. Two bounded log scans, whatever the number of channels.
+ * contract's deployment), then the per-service deltas. The total is every settlement's `delta`, so spend no service is
+ * credited with still counts against each model's share. Two bounded log scans, whatever the number of channels.
  */
 export async function readSettledVolume(input: {
   provider: Provider
@@ -295,7 +324,7 @@ export async function readSettledVolume(input: {
   const logs = await scan(blocks.fromBlock, blocks.toBlock)
   const sweepFrom = Math.max(input.channelsDeployBlock, input.lookbackFromBlock)
   const lookback = logs.length === 0 || sweepFrom >= blocks.fromBlock ? [] : await scan(sweepFrom, blocks.fromBlock - 1)
-  return settledVolume(serviceRevenueBySeller(logs, blocks, channelPredecessors(lookback, logs, blocks.fromBlock)))
+  return settledVolume(serviceRevenueBySeller(logs, blocks, channelPredecessors(lookback, logs, blocks.fromBlock)), settledTotal(logs, blocks))
 }
 
 /** Each model's usage share in one finished epoch (`readSettledVolume`). */

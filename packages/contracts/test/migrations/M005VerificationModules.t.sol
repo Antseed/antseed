@@ -392,6 +392,7 @@ contract M005VerificationModulesTest is Test {
     function test_rerunKeepsWhatTheOwnerChanged() public {
         M005DeployVerificationModules.Config memory settings = config();
         settings.registryGraceSeconds = 3_600;
+        settings.rewardsGraceSeconds = 3_600;
         settings.auditors = new address[](1);
         settings.auditors[0] = auditor;
         M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
@@ -555,6 +556,36 @@ contract M005VerificationModulesTest is Test {
         settings.registryGraceSeconds = 7 days + 1;
         vm.expectRevert("M005: registry grace above one epoch");
         script.runWith(settings);
+    }
+
+    /// @dev The registry takes last epoch's billing reports for its grace; a rewards grace shorter than
+    ///      that would let them record verdicts with no credit. Read from the contracts when unset.
+    function test_registryGraceAboveRewardsGraceReverts() public {
+        M005DeployVerificationModules.Config memory settings = config();
+        settings.registryGraceSeconds = 600;
+        settings.rewardsGraceSeconds = 0;
+        vm.expectRevert("M005: rewards grace below registry grace");
+        script.runWith(settings);
+
+        settings.rewardsGraceSeconds = script.UNSET(); // the contract's 0
+        vm.expectRevert("M005: rewards grace below registry grace");
+        script.runWith(settings);
+
+        settings.rewardsGraceSeconds = 599;
+        vm.expectRevert("M005: rewards grace below registry grace");
+        script.runWith(settings);
+
+        settings.rewardsGraceSeconds = 600;
+        M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
+        assertEq(d.verificationRegistry.graceSeconds(), 600);
+        assertEq(d.rewards.graceSeconds(), 600);
+
+        // A wider registry grace on a re-run is checked against the rewards grace on chain: but a grace
+        // already set is kept, so a re-run asking for more sends nothing and passes.
+        settings.registryGraceSeconds = 900;
+        uint64 nonce = vm.getNonce(owner);
+        script.runWith(settings);
+        assertEq(vm.getNonce(owner), nonce);
     }
 
     function test_rejectsPendingOwnershipTransfer() public {

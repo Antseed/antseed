@@ -24,6 +24,7 @@ test('a duty that throws is refused alone: the duties after it still run', async
     // The boundary duty reads the boundaries contract: missing here, so it throws.
     rewards: {
       firstEpoch: async () => 0n,
+      claimDelayEpochs: async () => 1,
       isClaimable: async (epoch: bigint) => { claimable.push(epoch); return false },
       epochRemainderSettled: async () => true,
     },
@@ -33,4 +34,24 @@ test('a duty that throws is refused alone: the duties after it still run', async
   assert.equal(results.length, 2)
   assert.ok(results.every((result) => result.status === 'refused' && result.reason.startsWith('failed:')))
   assert.deepEqual(claimable, [0n, 1n, 2n, 3n])
+})
+
+test('the remainder scan follows the rewards\' claim delay, not the registry\'s', async (t) => {
+  t.mock.method(console, 'log', () => undefined)
+  const asked: bigint[] = []
+  // Registry delay 0, rewards delay 8: epoch 100 - 9 = 91 is the newest claimable one, and it must be scanned.
+  const suite = {
+    provider: { getBlock: async () => ({ timestamp: 1_000 }) },
+    registry: { currentEpoch: async () => 100n, claimDelayEpochs: async () => 0 },
+    rewards: {
+      firstEpoch: async () => 0n,
+      claimDelayEpochs: async () => 8,
+      isClaimable: async (epoch: bigint) => { asked.push(epoch); return epoch <= 91n },
+      epochRemainderSettled: async () => true,
+    },
+  } as unknown as VerificationV2Suite
+  await runDuties({ config: {} as AntseedConfig, suite, signer: {} as never })
+  assert.equal(asked[0], 100n - 8n - REMAINDER_LOOKBACK_EPOCHS)
+  assert.ok(asked.filter((epoch) => epoch <= 91n).length >= Number(REMAINDER_LOOKBACK_EPOCHS), 'the claimable epochs are scanned')
+  assert.ok(asked.includes(91n))
 })

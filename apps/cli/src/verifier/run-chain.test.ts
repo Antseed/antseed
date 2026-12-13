@@ -25,9 +25,11 @@ function fakeSuite(input: { kbf?: ReturnType<typeof event>[]; billing?: ReturnTy
     provider: {},
     addresses: { kbfAuditsV2: '0x' + '0a'.repeat(20), billingAudits: '0x' + '0b'.repeat(20) },
     auditorRegistry: {
+      // As the contract: an auditor holding every bit of the mask. A holds KBF only, B billing only, C both.
       rosterAt: async (_epoch: bigint, mask: number) => {
-        assert.equal(mask, AUDITOR_ROLE.KBF | AUDITOR_ROLE.BILLING)
-        return [A, B, C]
+        assert.ok(mask === AUDITOR_ROLE.KBF || mask === AUDITOR_ROLE.BILLING, 'one role at a time')
+        const roles = new Map([[A, AUDITOR_ROLE.KBF], [B, AUDITOR_ROLE.BILLING], [C, AUDITOR_ROLE.KBF | AUDITOR_ROLE.BILLING]])
+        return [A, B, C].filter((auditor) => (roles.get(auditor)! & mask) === mask)
       },
       canActAt: async (auditor: string) => !(input.suspended ?? []).includes(auditor),
     },
@@ -49,7 +51,7 @@ function fakeSuite(input: { kbf?: ReturnType<typeof event>[]; billing?: ReturnTy
   return { suite, roundsAt }
 }
 
-test('the V2 roster is the registry\'s KBF and billing auditors, sorted, and a suspended one is revoked', async () => {
+test('the V2 roster joins the registry\'s KBF and billing auditors, sorted, and a suspended one is revoked', async () => {
   const { suite } = fakeSuite({ suspended: [C] })
   assert.deepEqual(await v2Roster(suite, 4n), [B, C, A])
   assert.deepEqual([...await v2RevokedAuditors(suite, 4n)], [C])

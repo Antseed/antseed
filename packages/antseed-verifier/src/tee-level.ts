@@ -15,6 +15,11 @@ import { claimId } from './shared.js'
  *   (`seller-provider-gpu-cc`) both passed.
  * - NONE (0): the node claim failed. Reported only against an agent with a live attestation, as
  *   a revocation; a seller that never claimed a TEE is not audited.
+ *
+ * A NONE is a revocation vote only when the round judged a quote: `inconclusive` marks a NONE the
+ * round could not decide (the seller unreachable, an HTTP error, a malformed answer, no quote, the
+ * quote's collateral not reachable, or a passing node claim without an image digest). Nothing is
+ * reported for an inconclusive verdict.
  */
 export const TEE_LEVEL = { NONE: 0, NODE: 1, FULL_STACK: 2 } as const
 export type TeeLevel = (typeof TEE_LEVEL)[keyof typeof TEE_LEVEL]
@@ -26,9 +31,31 @@ export interface TeeLevelVerdict {
   /** The claims the level rests on, for the audit's evidence. */
   claims: ClaimResult[]
   reason: string
+  /** The round could not judge the seller's TEE: report nothing (only ever true with level NONE). */
+  inconclusive: boolean
 }
 
 const DIGEST = /sha256:([0-9a-f]{64})/
+
+/**
+ * Node-claim details that say nothing about the seller's TEE: the round never got a quote to judge
+ * (`runVerify`'s transport failures, the cap's missing quote), or the quote could not be checked
+ * because its collateral was out of reach. A quote that was checked and failed is not here.
+ */
+const INCONCLUSIVE_DETAILS: readonly RegExp[] = [
+  /^attestation request failed:/,
+  /^attestation service returned HTTP /,
+  /^malformed attestation response:/,
+  /^invalid peerId/i,
+  /^seller returned no TDX quote$/,
+  /^TDX quote was not verified$/,
+  /^quote verification failed: .*(fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|timed? ?out|network)/i,
+]
+
+/** Whether a failed node claim's detail says the round could not judge the TEE at all. */
+export function isInconclusiveNodeDetail(detail: string | undefined): boolean {
+  return detail !== undefined && INCONCLUSIVE_DETAILS.some((pattern) => pattern.test(detail))
+}
 
 function claimOf(result: VerifyResult, capId: string): ClaimResult | undefined {
   return result.claims.find((claim) => claim.claim === claimId(capId))
@@ -44,23 +71,28 @@ export function imageDigestBytes32(digest: string): string {
 /**
  * The level one verify result supports. Each claim is read by its own `ok` (not the overall
  * verdict, whose required caps are buyer policy). A NODE or FULL_STACK level without an image
- * digest in the node claim's detail drops to NONE: the contract keys reports by digest.
+ * digest in the node claim's detail drops to an inconclusive NONE: the contract keys reports by
+ * digest. A failed node claim is an affirmative NONE only when the round judged a quote.
  */
 export function teeLevelFromVerify(result: VerifyResult): TeeLevelVerdict {
   const node = claimOf(result, NODE_TEE_CAP_ID)
-  if (!node?.ok) {
-    return { level: TEE_LEVEL.NONE, imageDigest: null, claims: node ? [node] : [], reason: node?.detail ?? 'no node TEE claim' }
+  if (!node) {
+    return { level: TEE_LEVEL.NONE, imageDigest: null, claims: [], reason: 'no node TEE claim', inconclusive: true }
+  }
+  if (!node.ok) {
+    const inconclusive = isInconclusiveNodeDetail(node.detail)
+    return { level: TEE_LEVEL.NONE, imageDigest: null, claims: [node], reason: node.detail ?? 'the node claim failed', inconclusive }
   }
   const digest = node.detail ? DIGEST.exec(node.detail) : null
   if (!digest) {
-    return { level: TEE_LEVEL.NONE, imageDigest: null, claims: [node], reason: 'the node claim names no approved image digest' }
+    return { level: TEE_LEVEL.NONE, imageDigest: null, claims: [node], reason: 'the node claim names no approved image digest', inconclusive: true }
   }
   const imageDigest = `0x${digest[1]}`
   const provider = claimOf(result, PROVIDER_TEE_CAP_ID)
   const gpu = claimOf(result, GPU_CAP_ID)
   if (provider?.ok && gpu?.ok) {
-    return { level: TEE_LEVEL.FULL_STACK, imageDigest, claims: [node, provider, gpu], reason: 'node, provider TDX and GPU confidential computing attested' }
+    return { level: TEE_LEVEL.FULL_STACK, imageDigest, claims: [node, provider, gpu], reason: 'node, provider TDX and GPU confidential computing attested', inconclusive: false }
   }
   const missing = [provider?.ok ? null : 'provider TDX', gpu?.ok ? null : 'GPU confidential computing'].filter(Boolean).join(' and ')
-  return { level: TEE_LEVEL.NODE, imageDigest, claims: [node], reason: `node attested; ${missing} not attested` }
+  return { level: TEE_LEVEL.NODE, imageDigest, claims: [node], reason: `node attested; ${missing} not attested`, inconclusive: false }
 }

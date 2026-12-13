@@ -92,6 +92,10 @@ In the same broadcast, from `VERIFICATION_OWNER`:
 4. **Timing, only when set:** `verificationRegistry.setGraceSeconds`,
    `verificationRegistry.setClaimDelayEpochs`, `rewards.setGraceSeconds`,
    `rewards.setClaimDelayEpochs`. Unset, the contracts keep their defaults (no grace, no delay).
+   When the run sets a grace, the rewards grace must be at least the registry grace (each read from
+   the contract when unset): the registry takes last epoch's billing reports for its grace, and one
+   that arrives after the rewards grace closed records its verdict but earns no credit. The script
+   stops otherwise.
 5. **Auditors, only when set:** each address in `V2_AUDITORS` gets
    `auditorRegistry.setAuditorRoles(auditor, mask)`.
 
@@ -129,7 +133,7 @@ Optional:
 | `BILLING_EXCESSIVE_PRICE_SEVERITY` | `OBSERVE` | `OBSERVE` or `CRITICAL`; anything else stops the script |
 | `VERIFICATION_REGISTRY_GRACE_SECONDS` | unset | Audit window into the next epoch, 0 to one epoch |
 | `VERIFICATION_REGISTRY_CLAIM_DELAY_EPOCHS` | unset | 0 to 8 |
-| `VERIFICATION_REWARDS_GRACE_SECONDS` | unset | Credit window into the next epoch, 0 to one epoch |
+| `VERIFICATION_REWARDS_GRACE_SECONDS` | unset | Credit window into the next epoch, 0 to one epoch, at least the registry grace |
 | `VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS` | unset | 0 to 8 |
 | `V2_AUDITORS` | none | Comma-separated auditor addresses |
 | `V2_AUDITOR_ROLE_MASK` | `ROLE_KBF \| ROLE_BILLING \| ROLE_TEE_ATTESTATION` (25) | Role mask for every address in `V2_AUDITORS` |

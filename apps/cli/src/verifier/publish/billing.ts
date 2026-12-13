@@ -1,7 +1,7 @@
 import { getAddress, type AbstractSigner } from 'ethers'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
 import {
-  AUDITOR_ROLE, BILLING_CHECK, BILLING_CHECK_BITS, BILLING_SEVERITY, BILLING_VERDICT, billingFlag, modelHash,
+  AUDITOR_ROLE, BILLING_CHECK, BILLING_CHECK_BITS, BILLING_MAX_RESULTS, BILLING_SEVERITY, BILLING_VERDICT, billingFlag, modelHash,
   type BillingServiceResult, type VerificationV2Suite,
 } from '@antseed/node/payments'
 import { KBF_VERIFY_OPTIONS, modelAuditEvidencePath, resultTimeKey, type ModelAuditEvidenceV1, type PreparedModelAudit } from '../model-audit.js'
@@ -140,8 +140,8 @@ export async function prepareBilling(input: {
   const kept: Array<{ agentId: bigint; serviceHash: string; verdict: number; flags: number; candidate: SameCheckCandidate | null; priceOnly: ReturnType<typeof projectBilling> | null }> = []
   /**
    * `observationOnly`: the row is an UNDETERMINED with nothing behind it but OBSERVE bits (no billing test ran). One
-   * report replaces a live CLEAN and two a live FAULT on chain, so such a row never goes out over a live FAULT: a seller
-   * must not be able to clear its fault by being skipped.
+   * report replaces a live CLEAN and two a live FAULT on chain, so such a row never goes out over either decisive
+   * verdict: a seller must not be able to clear its fault by being skipped, nor lose its CLEAN to an observation.
    */
   const consider = async (
     agentId: bigint, serviceHash: string, projection: ReturnType<typeof projectBilling>, candidate: SameCheckCandidate | null,
@@ -150,9 +150,11 @@ export async function prepareBilling(input: {
     const drop = (reason: string) => dropped.push({ agentId, serviceHash, reason })
     if (own.has(agentId)) return drop('the agent is owned by this auditor or its payout address')
     if (projection.verdict === null) return drop(projection.reason)
-    if (options.observationOnly && projection.verdict === BILLING_VERDICT.UNDETERMINED
-      && await suite.billing.liveBillingVerdict(agentId, serviceHash) === BILLING_VERDICT.FAULT) {
-      return drop('an observation alone is not sent over the seller\'s live billing FAULT')
+    if (options.observationOnly && projection.verdict === BILLING_VERDICT.UNDETERMINED) {
+      const live = await suite.billing.liveBillingVerdict(agentId, serviceHash)
+      if (live === BILLING_VERDICT.FAULT || live === BILLING_VERDICT.CLEAN) {
+        return drop(`an observation alone is not sent over the seller's live billing ${live === BILLING_VERDICT.FAULT ? 'FAULT' : 'CLEAN'}`)
+      }
     }
     const round = await suite.billing.reportRoundAt(epoch, agentId, serviceHash)
     const key = await suite.billing.reportKey(epoch, agentId, serviceHash, audit.modelHash, round)
@@ -186,7 +188,7 @@ export async function prepareBilling(input: {
   for (const record of unaudited) {
     const agentId = BigInt(record.agentId)
     // Nothing is sent for a seller the audit never asked, except an excessive-price flag the contract counts: a FAULT
-    // when bit 4 is above OBSERVE, else an observation (never over a live FAULT). A pass, or a disabled bit 4, sends
+    // when bit 4 is above OBSERVE, else an observation (never over a live CLEAN or FAULT). A pass, or a disabled bit 4, sends
     // nothing: an UNDETERMINED on it would replace the seller's live verdict without any billing test behind it.
     if (record.outcome !== 'flag') {
       dropped.push({ agentId, serviceHash: record.serviceHash, reason: `not audited, and its excessive-price check is ${record.outcome}: nothing is sent` })
@@ -226,6 +228,39 @@ export async function prepareBilling(input: {
     audit: { ...audit, results: results.map((result) => ({ agentId: result.agentId, serviceHash: result.serviceHash, verdict: result.verdict as never })) },
     results, reasons, dropped, reason: null,
   }
+}
+
+/**
+ * A billing audit cut to what one transaction takes: at most `BILLING_MAX_RESULTS` rows (`TooManyResults` above). A
+ * model audit part holds at most that many audited sellers, but the price flags of sellers no part audited come on
+ * top, and a price-only audit is all flags, so the final sorted rows are cut again. Each chunk is an audit of its own:
+ * its own ledger key, evidence path and evidence hash (the evidence names the chunk), so a sent chunk never stands for
+ * another. An audit that fits is returned as it is.
+ */
+export function splitBillingAudit(
+  audit: PreparedModelAudit, results: readonly BillingServiceResult[], max: number = BILLING_MAX_RESULTS,
+): Array<{ audit: PreparedModelAudit; results: BillingServiceResult[] }> {
+  if (results.length <= max) return [{ audit, results: [...results] }]
+  const sorted = sortRows([...results])
+  const chunkCount = Math.ceil(sorted.length / max)
+  return Array.from({ length: chunkCount }, (_, index) => {
+    const chunk = sorted.slice(index * max, (index + 1) * max)
+    const evidence = { ...audit.evidence, billingChunk: { chunk: index + 1, chunkCount } }
+    const suffix = `billing-${index + 1}-of-${chunkCount}`
+    return {
+      audit: {
+        ...audit,
+        key: `${audit.key} ${suffix}`,
+        evidence,
+        evidenceHash: canonicalHashBytes32(evidence),
+        evidencePath: audit.evidencePath.endsWith('.evidence.json')
+          ? `${audit.evidencePath.slice(0, -'.evidence.json'.length)}.${suffix}.evidence.json`
+          : `${audit.evidencePath}.${suffix}`,
+        results: chunk.map((result) => ({ agentId: result.agentId, serviceHash: result.serviceHash, verdict: result.verdict as never })),
+      },
+      results: chunk,
+    }
+  })
 }
 
 /** Simulates, then sends, one billing audit with the flags `prepareBilling` decided. */

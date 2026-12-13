@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { AbiCoder, getAddress } from 'ethers'
 import { encodeMetadata, getServiceMetadataId } from '@antseed/node/payments'
-import { channelPredecessors, decodeSettledServices, modelUsageShare, readSettledVolume, serviceRevenueBySeller, settledVolume, type ChannelSettledLog } from './usage-share.js'
+import { channelPredecessors, decodeSettledServices, modelUsageShare, readSettledVolume, serviceRevenueBySeller, settledTotal, settledVolume, type ChannelSettledLog } from './usage-share.js'
 
 const SELLER_A = '0x' + 'a1'.repeat(20)
 const SELLER_B = '0x' + 'b2'.repeat(20)
@@ -44,8 +44,26 @@ function v3(services: Array<[string, bigint]>): string {
   )
 }
 
-function log(channel: string, seller: string, metadata: string, blockNumber: number, logIndex = 0): ChannelSettledLog {
-  return { channelId: '0x' + channel.repeat(32), seller, metadata, blockNumber, logIndex }
+/** A settlement; its `delta` is filled in by `settle` unless given. */
+function log(channel: string, seller: string, metadata: string, blockNumber: number, logIndex = 0, delta = -1n): ChannelSettledLog {
+  return { channelId: '0x' + channel.repeat(32), seller, metadata, blockNumber, logIndex, delta }
+}
+
+/**
+ * The logs with the `delta` each moved, as the contract emits it: the growth of the channel's summed cumulative
+ * amounts since its previous settlement in `logs` (a `delta` given in `log` is kept).
+ */
+function settle(logs: ChannelSettledLog[]): ChannelSettledLog[] {
+  const last = new Map<string, bigint>()
+  const ordered = [...logs].sort((left, right) => left.blockNumber - right.blockNumber || left.logIndex - right.logIndex)
+  const deltas = new Map<ChannelSettledLog, bigint>()
+  for (const entry of ordered) {
+    const sum = (decodeSettledServices(entry.metadata) ?? []).reduce((total, service) => total + service.cumulativeAmount, 0n)
+    const before = last.get(entry.channelId) ?? 0n
+    deltas.set(entry, entry.delta >= 0n ? entry.delta : sum - before)
+    last.set(entry.channelId, sum > before ? sum : before)
+  }
+  return logs.map((entry) => ({ ...entry, delta: deltas.get(entry)! }))
 }
 
 test('decodes v3, v4 and v5 settlement metadata, and nothing else', () => {
@@ -60,7 +78,7 @@ test('decodes v3, v4 and v5 settlement metadata, and nothing else', () => {
 
 test('counts only what grew since the channel\'s previous settlement', () => {
   const window = { fromBlock: 100, toBlock: 200 }
-  const revenue = serviceRevenueBySeller([
+  const revenue = serviceRevenueBySeller(settle([
     // Before the window: sets the starting point, earns nothing.
     log('01', SELLER_A, v5([['model-a', 1_000n]]), 50),
     log('01', SELLER_A, v5([['model-a', 1_500n], ['model-b', 200n]]), 120),
@@ -70,7 +88,7 @@ test('counts only what grew since the channel\'s previous settlement', () => {
     // After the window: ignored.
     log('01', SELLER_A, v5([['model-a', 9_000n]]), 250),
     log('03', SELLER_B, v3([['model-c', 40n]]), 160),
-  ], window)
+  ]), window)
   const a = revenue.get(getAddress(SELLER_A))!
   assert.equal(a.get(getServiceMetadataId('model-a').toLowerCase()), 800n)
   assert.equal(a.get(getServiceMetadataId('model-b').toLowerCase()), 1_100n)
@@ -78,37 +96,74 @@ test('counts only what grew since the channel\'s previous settlement', () => {
 })
 
 test('orders logs by block and log index before subtracting', () => {
-  const revenue = serviceRevenueBySeller([
+  const revenue = serviceRevenueBySeller(settle([
     log('01', SELLER_A, v5([['model-a', 300n]]), 120, 2),
     log('01', SELLER_A, v5([['model-a', 100n]]), 120, 1),
-  ], { fromBlock: 100, toBlock: 200 })
+  ]), { fromBlock: 100, toBlock: 200 })
   assert.equal(revenue.get(getAddress(SELLER_A))!.get(getServiceMetadataId('model-a').toLowerCase()), 300n)
 })
 
 test('one sweep before the window sets each window channel\'s starting point', () => {
   const window = { fromBlock: 1_000_000, toBlock: 1_000_100 }
-  const inWindow = [log('01', SELLER_A, v5([['model-a', 1_500n]]), 1_000_050)]
-  const lookback = [
+  // The settlement moved 500: the channel stood at 1,000 before the window.
+  const inWindow = [log('01', SELLER_A, v5([['model-a', 1_500n]]), 1_000_050, 0, 500n)]
+  const lookback = settle([
     log('01', SELLER_A, v5([['model-a', 400n]]), 900_010),
     // A later settlement that left model-a out: its last amount still stands.
     log('01', SELLER_A, v5([['model-b', 50n]]), 900_020),
     log('01', SELLER_A, v5([['model-a', 1_000n]]), 950_000),
     // Another channel that does not settle in the window is not a predecessor of anything.
     log('02', SELLER_B, v5([['model-a', 9_000n]]), 950_001),
-  ]
+  ])
   const predecessors = channelPredecessors(lookback, inWindow, window.fromBlock)
   assert.deepEqual([...predecessors.keys()], ['0x' + '01'.repeat(32)])
   const revenue = serviceRevenueBySeller(inWindow, window, predecessors)
   assert.equal(revenue.get(getAddress(SELLER_A))!.get(getServiceMetadataId('model-a').toLowerCase()), 500n)
-  // A channel idle for longer than the sweep counts its whole cumulative amount (an over-count, never an under-count).
-  assert.equal(serviceRevenueBySeller(inWindow, window).get(getAddress(SELLER_A))!.get(getServiceMetadataId('model-a').toLowerCase()), 1_500n)
+  // A channel idle for longer than the sweep: its cumulative 1,500 carries spend from before the window, and it earns
+  // only the 500 its delta moved.
+  assert.equal(serviceRevenueBySeller(inWindow, window).get(getAddress(SELLER_A))!.get(getServiceMetadataId('model-a').toLowerCase()), 500n)
+})
+
+test('a channel whose predecessor predates the lookback never credits pre-window spend to a service', () => {
+  const window = { fromBlock: 100, toBlock: 200 }
+  const id = (name: string) => getServiceMetadataId(name).toLowerCase()
+  // Two services, no predecessor: model-a's 1,000 is all from before the window; the 300 moved is model-b's. Each is
+  // credited only what the delta proves (300 less the other's growth): model-a nothing, and model-b nothing either,
+  // since its 300 could be model-a's. The 300 still counts in the total.
+  const stale = [log('01', SELLER_A, v5([['model-a', 1_000n], ['model-b', 300n]]), 150, 0, 300n)]
+  const revenue = serviceRevenueBySeller(stale, window)
+  assert.equal(revenue.get(getAddress(SELLER_A)), undefined)
+  assert.equal(settledTotal(stale, window), 300n)
+  // With the predecessor known, the growth matches the delta and each service earns its growth.
+  const known = serviceRevenueBySeller(stale, window, new Map([['0x' + '01'.repeat(32), new Map([[id('model-a'), 1_000n]])]]))
+  assert.deepEqual([...known.get(getAddress(SELLER_A))!], [[id('model-b'), 300n]])
+  // One service with an unknown start: the whole delta is that service's, never more.
+  const single = serviceRevenueBySeller([log('02', SELLER_A, v5([['model-a', 5_000n]]), 150, 0, 700n)], window)
+  assert.equal(single.get(getAddress(SELLER_A))!.get(id('model-a')), 700n)
+})
+
+test('spend no service is credited with still counts in the total: 10 of 10 + 80 + 10 is not above 10%', async () => {
+  const window = { fromBlock: 100, toBlock: 200 }
+  const read = (modelAmount: bigint) => readSettledVolume({
+    provider: {} as never, channelsAddress: '0x' + '0c'.repeat(20), channelsDeployBlock: 0, blocks: window, lookbackFromBlock: 100,
+    scan: async () => settle([
+      log('01', SELLER_A, v5([['Model-A', modelAmount]]), 110),
+      log('02', SELLER_B, v5([['other', 80n]]), 120),
+      // Metadata no decoder reads: 10 settled, attributed to no service.
+      log('03', SELLER_B, '0x', 130, 0, 10n),
+    ]),
+  })
+  const exact = modelUsageShare(await read(10n), 'model-a', ['Model-A'])
+  assert.deepEqual([exact.modelVolume, exact.totalVolume, exact.shareBps, exact.topUsed], [10n, 100n, 1_000n, false])
+  const above = modelUsageShare(await read(11n), 'model-a', ['Model-A'])
+  assert.deepEqual([above.modelVolume, above.totalVolume, above.topUsed], [11n, 101n, true])
 })
 
 test('the settled volume is read in two bounded scans, however many channels settled', async () => {
   const window = { fromBlock: 2_000, toBlock: 2_999 }
   const channels = Array.from({ length: 300 }, (_, index) => index.toString(16).padStart(2, '0').slice(-2) + index.toString(16).padStart(4, '0'))
-  const inWindow = channels.map((channel, index) => ({ ...log('00', SELLER_A, v5([['model-a', 300n]]), 2_000 + index), channelId: `0x${channel.padEnd(64, '0')}` }))
-  const before = channels.map((channel, index) => ({ ...log('00', SELLER_A, v5([['model-a', 100n]]), 1_500 + index), channelId: `0x${channel.padEnd(64, '0')}` }))
+  const inWindow = channels.map((channel, index) => ({ ...log('00', SELLER_A, v5([['model-a', 300n]]), 2_000 + index, 0, 200n), channelId: `0x${channel.padEnd(64, '0')}` }))
+  const before = channels.map((channel, index) => ({ ...log('00', SELLER_A, v5([['model-a', 100n]]), 1_500 + index, 0, 100n), channelId: `0x${channel.padEnd(64, '0')}` }))
   const scans: Array<[number, number]> = []
   const read = (deploy: number, lookbackFrom: number, window: { fromBlock: number; toBlock: number }, settled: typeof inWindow) => readSettledVolume({
     provider: {} as never, channelsAddress: '0x' + '0c'.repeat(20), channelsDeployBlock: deploy, blocks: window, lookbackFromBlock: lookbackFrom,

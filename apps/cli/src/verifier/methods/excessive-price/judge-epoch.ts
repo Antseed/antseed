@@ -42,8 +42,9 @@ export function judgeCapturedOffers(input: {
 }
 
 /** A finished epoch's settled volume as kept on disk: a finished epoch's settlements never change. */
+/** Version 2: the total is the settled deltas and each service's volume is reconciled with them (version 1 is read again). */
 export interface SettledVolumeCacheV1 {
-  version: 1
+  version: 2
   kind: 'antseed-verifier-settled-volume'
   chainId: string
   channelsAddress: string
@@ -61,7 +62,7 @@ export function settledVolumeCachePath(cacheDir: string, chainId: bigint, channe
 
 async function readCachedVolume(path: string, key: { chainId: bigint; channelsAddress: string; epoch: bigint }): Promise<SettledVolume | null> {
   const cached = await readJsonIfExists<SettledVolumeCacheV1>(path).catch(() => null)
-  if (!cached || cached.version !== 1 || cached.kind !== 'antseed-verifier-settled-volume') return null
+  if (!cached || cached.version !== 2 || cached.kind !== 'antseed-verifier-settled-volume') return null
   if (cached.chainId !== key.chainId.toString() || cached.epoch !== key.epoch.toString()
     || cached.channelsAddress.toLowerCase() !== key.channelsAddress.toLowerCase()) return null
   return {
@@ -118,7 +119,7 @@ export async function previousEpochVolume(input: {
   })
   if (path) {
     const file: SettledVolumeCacheV1 = {
-      version: 1, kind: 'antseed-verifier-settled-volume', chainId: input.chainId.toString(),
+      version: 2, kind: 'antseed-verifier-settled-volume', chainId: input.chainId.toString(),
       channelsAddress: input.channelsAddress.toLowerCase(), epoch: previous.toString(), blocks, lookbackFromBlock,
       byService: Object.fromEntries([...volume.byService].map(([id, amount]) => [id, amount.toString()])),
       total: volume.total.toString(),
