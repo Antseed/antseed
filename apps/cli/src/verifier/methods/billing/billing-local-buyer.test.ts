@@ -241,7 +241,7 @@ async function auditThroughBuyer(audited: Seller, options: {
     const screen = createBillingScreen<null>({
       ...NO_WAIT,
       sellers: sellers.map(({ seller, wallet }) => ({ peerId: wallet.peerId, service: seller.service, protocols: seller.behaviour.protocols })),
-      reference: async () => measureBillingReference({ ask }),
+      reference: async (_settings, sanitizeProvider) => measureBillingReference({ ask, sanitizeProvider }),
       askAnswers: () => ask,
       proxyBaseUrl: `http://127.0.0.1:${port}`,
       responseAuthReader,

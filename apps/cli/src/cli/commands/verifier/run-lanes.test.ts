@@ -27,7 +27,7 @@ const FAKE_EXPORTS: Readonly<Record<string, readonly string[]>> = {
   'verifier/audit-price.js': ['resolveAuditPriceCaps'],
   'verifier/ensure-auditable-reference.js': ['ensureEpochQuestionSet'],
   'verifier/model-consensus-evidence.js': ['writeModelProbeConsensusEvidence', 'writeModelAuditManifest'],
-  'verifier/model-run.js': ['classifyVerificationTargetServices', 'loadBuyerProxySnapshot', 'verifyModelTarget'],
+  'verifier/model-run.js': ['classifyScheduledTarget', 'classifyVerificationTargetServices', 'loadBuyerProxySnapshot', 'verifyModelTarget'],
   'verifier/probe-bank.js': [
     'epochSetCalibrationProblem', 'loadEpochQuestionSet', 'missingBankReferenceExchanges',
     'reserveExtensionReference', 'reserveModelAuditReference', 'voidModelAuditReference', 'isRetiredEpochQuestionSetReference',
@@ -261,6 +261,23 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
       return peer.refusedModels.includes(service)
         ? { eligible: false, code: 'policy_rejected', service, reason: 'refused' }
         : { eligible: true, service }
+    },
+    classifyScheduledTarget: (
+      peer: unknown,
+      extensionService: string | null | undefined,
+      fullServices: () => readonly string[],
+      policy: Record<string, unknown>,
+    ) => {
+      const classify = fakeHolder.laneFakes.classifyVerificationTargetServices as (
+        target: unknown,
+        services: readonly string[],
+        targetPolicy: Record<string, unknown>,
+      ) => { eligible: boolean; service: string | null }
+      if (extensionService) {
+        const match = classify(peer, [extensionService], { ...policy, work: 'extension' })
+        if (match.eligible && match.service?.toLowerCase() === extensionService.toLowerCase()) return match
+      }
+      return classify(peer, fullServices(), { ...policy, work: 'full' })
     },
     loadBuyerProxySnapshot: async () => {
       const entry = scenario.snapshots[Math.min(snapshotReads, scenario.snapshots.length - 1)]!
@@ -1725,7 +1742,7 @@ test('a first look still to be recovered stops holding its window once a complet
 
 test('a resumed question-only close-call extension stays eligible after a native-billing-only price hike above the cap', LANE_TIMEOUT, () => withScenario(async (scenario) => {
   const realModelRun = '../../../verifier/model-run.js?real'
-  const { classifyVerificationTargetServices } = await import(realModelRun) as typeof import('../../../verifier/model-run.js')
+  const { classifyScheduledTarget, classifyVerificationTargetServices } = await import(realModelRun) as typeof import('../../../verifier/model-run.js')
   const { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } = await import('@antseed/node')
   // A Claude model: with both APIs on offer, the billing check probes it natively over Messages.
   const model = 'claude-a'
@@ -1753,6 +1770,11 @@ test('a resumed question-only close-call extension stays eligible after a native
   const refusals: string[] = []
   fakes.classifyVerificationTargetServices = (...args: Parameters<typeof classifyVerificationTargetServices>) => {
     const eligibility = classifyVerificationTargetServices(...args)
+    if (!eligibility.eligible) refusals.push(`${eligibility.code}: ${eligibility.reason}`)
+    return eligibility
+  }
+  fakes.classifyScheduledTarget = (...args: Parameters<typeof classifyScheduledTarget>) => {
+    const eligibility = classifyScheduledTarget(...args)
     if (!eligibility.eligible) refusals.push(`${eligibility.code}: ${eligibility.reason}`)
     return eligibility
   }
@@ -1802,6 +1824,98 @@ test('a resumed question-only close-call extension stays eligible after a native
     const roundTwo = JSON.stringify((await events(scenario)).slice(roundOneEvents).map((event) => [event.type, event.model, event.reason ?? event.skippedCount ?? '']))
     assert.ok(scenario.log.includes(`audit ${model} aa extension`), `round 2 log: [${scenario.log.join(', ')}]; skipped: ${skips}; given up: ${giveUps}; events: ${roundTwo}; outcome: ${JSON.stringify({ ...roundTwoOutcome, enrollmentFailures: [...roundTwoOutcome.enrollmentFailures ?? []] })}; refused: ${JSON.stringify([...new Set(refusals)])}; plan: ${JSON.stringify(plan)}`)
     assert.equal(Number(completed.at(-1)?.skippedCount), 0, skips)
+  } finally {
+    setAuditedModelsForTesting({
+      'model-a': { upstreamModel: 'vendor/model-a', contrastModels: [] },
+      'model-b': { upstreamModel: 'vendor/model-b', contrastModels: [] },
+    })
+  }
+}))
+
+test('a pending close call superseded by a live report no longer keeps the window open when only the native price rises above the cap', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const realModelRun = '../../../verifier/model-run.js?real'
+  const { classifyScheduledTarget, classifyVerificationTargetServices } = await import(realModelRun) as typeof import('../../../verifier/model-run.js')
+  const { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } = await import('@antseed/node')
+  const model = 'claude-a'
+  setAuditedModelsForTesting({ [model]: { upstreamModel: `vendor/${model}`, contrastModels: [] } })
+  scenario.questionSets.add(model)
+  const peerId = 'aa'.repeat(20)
+  const priced = (input: number, output: number) => ({
+    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
+    services: { [model]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+  })
+  const offering = (messages: ReturnType<typeof priced>, lastSeen: number) => ({
+    peerId, displayName: null, lastSeen, onChainAgentId: 5, models: [model], refusedModels: [],
+    providers: ['openai-compat', 'anthropic'],
+    capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
+    reputationScore: 90,
+    providerPricing: { 'openai-compat': priced(1, 2), anthropic: messages },
+    providerServiceApiProtocols: {
+      'openai-compat': { services: { [model]: ['openai-chat-completions'] } },
+      anthropic: { services: { [model]: ['anthropic-messages'] } },
+    },
+  }) as unknown as PeerInfo
+  const fakes = fakeHolder.laneFakes as Record<string, unknown>
+  fakes.classifyVerificationTargetServices = (...args: Parameters<typeof classifyVerificationTargetServices>) => (
+    classifyVerificationTargetServices(...args)
+  )
+  fakes.classifyScheduledTarget = (...args: Parameters<typeof classifyScheduledTarget>) => (
+    classifyScheduledTarget(...args)
+  )
+  fakes.resolveAuditPriceCaps = (_config: unknown, models: string[]) => ({
+    caps: new Map(models.map((name) => [name, {
+      model: name, source: 'configured', ratio: 1, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 },
+    }])),
+    unpriced: new Map(),
+  })
+  const realNow = Date.now
+  const runAt = async (offsetSeconds: number, confirm = false) => {
+    Date.now = () => realNow() + offsetSeconds * 1_000
+    try {
+      return await scenario.run(confirm ? { confirm: true } : {})
+    } finally {
+      Date.now = realNow
+    }
+  }
+  try {
+    // Round 1: first-look close call whose extra questions are interrupted -> pending_extension keeps window open.
+    scenario.snapshots = [snapshot([offering(priced(1.5, 3), Date.now())])]
+    scenario.firstResult = closeCallResult
+    let audits = 0
+    scenario.audit = async () => {
+      audits += 1
+      if (audits > 1) throw new Error('the extension was interrupted')
+    }
+    await runAt(0)
+    const pending = (await loadEpochState(scenario.evidenceDir, EPOCH)).cells.get(epochCellKey(model, peerId))
+    assert.equal(pending?.state, 'pending_extension')
+    assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, model))?.state, 'open')
+
+    // Advance past retry spacing so the retry give-up check is due.
+    const step = SELLER_RETRY_SPACING_SECONDS + 60
+    for (const manifest of await runManifests(scenario)) {
+      const path = join(scenario.evidenceDir, 'runs', `${manifest.runId}.json`)
+      const back = (time: string) => new Date(Date.parse(time) - step * 1_000).toISOString()
+      await writeFile(path, JSON.stringify({ ...manifest, startedAt: back(manifest.startedAt), completedAt: back(manifest.completedAt) }))
+    }
+
+    // Round 2: a live DIFF report arrives for this seller (superseding the first-look close call), and ONLY the native
+    // Messages offer rises above the cap while Chat stays within it. Even if enrollment runs (no question set cached),
+    // the stale extension must NOT keep enrollment or the audit window open once the retry is due.
+    scenario.log.length = 0
+    scenario.questionSets.delete(model)
+    scenario.confirmations = [{ model, agentId: '5' }]
+    scenario.confirmationsWaitOnDiff = true
+    scenario.firstReportedAt = Math.floor(Date.now() / 1_000) - 7_200
+    scenario.audit = async () => undefined
+    scenario.snapshots = [snapshot([offering(priced(5, 20), Date.now() + step * 1_000)])]
+    await runAt(step, true)
+    if ((await readAuditWindow(scenario.evidenceDir, EPOCH, model))?.state !== 'closed') await runAt(step + 60, true)
+
+    const giveUps = await readRetryGiveUps(scenario.evidenceDir, EPOCH)
+    assert.ok(giveUps.some((entry) => entry.model === model && entry.peerId === peerId), `expected stale extension to be given up: ${JSON.stringify(giveUps)}`)
+    assert.ok(!scenario.log.includes(`build ${model}`), `superseded extension must not trigger enrollment build: ${JSON.stringify(scenario.log)}`)
+    assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, model))?.state, 'closed', 'superseded extension must not keep the audit window open')
   } finally {
     setAuditedModelsForTesting({
       'model-a': { upstreamModel: 'vendor/model-a', contrastModels: [] },

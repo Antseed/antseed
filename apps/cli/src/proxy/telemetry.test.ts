@@ -293,3 +293,41 @@ test('buffered and streamed telemetry agree on x-antseed-unit-priced per route p
   assert.equal(speechBuffered['x-antseed-unit-priced'], '1')
   assert.equal(speechStreamed['x-antseed-unit-priced'], '1')
 })
+
+test('free pinned case-twin provider reports zero rates and unit-priced 0 even when a later provider offers the model for a price', () => {
+  const freeTwinPeer = {
+    ...peer,
+    providers: ['Mock', 'mock', 'paid-provider'],
+    providerPricing: {
+      Mock: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+      mock: { services: { 'claude-sonnet-5': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+      'paid-provider': { services: { 'claude-sonnet-5': { inputUsdPerMillion: 5, outputUsdPerMillion: 20, cachedInputUsdPerMillion: 0.5 } } },
+    },
+  } as unknown as PeerInfo
+  const req: SerializedHttpRequest = {
+    requestId: 'r-free-twin',
+    method: 'POST',
+    path: '/v1/messages',
+    headers: { 'content-type': 'application/json', 'x-antseed-provider': 'mock' },
+    body: Buffer.from(JSON.stringify({ model: 'claude-sonnet-5', messages: [] })),
+  }
+  const telemetry = computeResponseTelemetry(req, { statusCode: 200, headers: { 'content-type': 'application/json' }, body }, freeTwinPeer)
+  assert.equal(telemetry.pricing.inputUsdPerMillion, 0)
+  assert.equal(telemetry.pricing.outputUsdPerMillion, 0)
+  assert.equal(telemetry.pricing.cachedInputUsdPerMillion, null)
+  assert.equal(telemetry.unitPriced, false)
+  assert.equal(telemetry.estimatedCostUsd, 0)
+
+  const buffered = attachAntseedTelemetryHeaders({}, freeTwinPeer, telemetry, 'r-free-twin', 10)
+  assert.equal(buffered['x-antseed-input-usd-per-million'], '0')
+  assert.equal(buffered['x-antseed-output-usd-per-million'], '0')
+  assert.equal('x-antseed-cached-input-usd-per-million' in buffered, false)
+  assert.equal(buffered['x-antseed-unit-priced'], '0')
+  assert.equal(buffered['x-antseed-estimated-cost-usd'], '0.000000')
+
+  const streamed = attachStreamingAntseedHeaders({}, freeTwinPeer, req)
+  assert.equal(streamed['x-antseed-input-usd-per-million'], '0')
+  assert.equal(streamed['x-antseed-output-usd-per-million'], '0')
+  assert.equal('x-antseed-cached-input-usd-per-million' in streamed, false)
+  assert.equal(streamed['x-antseed-unit-priced'], '0')
+})

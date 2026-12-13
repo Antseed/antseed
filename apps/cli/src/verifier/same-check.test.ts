@@ -18,7 +18,7 @@ import { FIXTURE_CONFIG, peerIdOf, referenceFixture, signedBilling, signedInputO
 import { MOCK_PRICES, mockBuyerProxy, mockReferenceAsk, type MockSellerBehaviour } from './methods/billing/billing.test-support.js'
 import { judgeBillingCanary } from './methods/billing/billing-judge.js'
 import { billingCanaryInput, createBillingScreen, measureBillingReference, validateBilling, type BillingV1 } from './methods/billing/billing.js'
-import { INPUT_OVERHEAD_RULE, inputOverheadCrowd, inputOverheadCrowdObjection, validateInputOverhead, type InputOverheadBackerV1, type InputOverheadV1 } from './methods/input-overhead/input-overhead.js'
+import { INPUT_OVERHEAD_RULE, inputOverheadCrowd, inputOverheadCrowdObjection, validateInputOverhead, type InputOverheadV1 } from './methods/input-overhead/input-overhead.js'
 import {
   CONFIRMATION_MIN_DELAY_SECONDS,
   attachFirstFlags,
@@ -612,6 +612,50 @@ test('a waiting input overhead DIFF is read from the first auditor\'s signed evi
   }
 })
 
+test('explicit confirmation of an input-overhead flag does not fall back to questions-only SAME on a crowdless clean repeat', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-same-check-'))
+  try {
+    const reference = referenceFixture(MODEL, 20)
+    const signedCorroborated = (agentId: string, auditor: Wallet, overhead: number) =>
+      signedInputOverhead({ audit: fixture(agentId, 'SAME'), auditor, overhead, backer: true })
+    const signedCrowdlessClean = (agentId: string, auditor: Wallet) =>
+      signedInputOverhead({ audit: fixture(agentId, 'SAME'), auditor, overhead: 0, backer: false })
+
+    // First auditor flags agents 3 and 4 on input-overhead while their questions pass.
+    const firstRun = await prepare(directory, first, 'first', [
+      { ...fixture('3', 'DIFF'), reference, inputOverhead: await signedCorroborated('3', first, 6_501) },
+      { ...fixture('4', 'DIFF'), reference, inputOverhead: await signedCorroborated('4', first, 6_501) },
+    ])
+    const firstAudit = firstRun.prepared.audits[0]!
+    currentModelHash = firstAudit.modelHash
+    const files = await publish(firstRun.evidenceDir, firstAudit)
+    const events = [report(3n, VERIFIER_VERDICT.DIFF), report(4n, VERIFIER_VERDICT.DIFF)]
+    const filter = sameCheckFilter({ events, auditor: second.address, reader: reader(files, firstAudit.evidenceHash) })
+
+    // Explicit confirmation: agent 3 gets a corroborated clean repeat (clears); agent 4 gets a crowdless clean repeat
+    // beside SAME questions (must stay UNDETERMINED / undecided confirmation, never questions-only SAME).
+    const confirming = { checks: ['input-overhead'] as AuditCheckId[], reportedAt: REPORTED_AT }
+    const crowdlessRecord = await signedCrowdlessClean('4', second)
+    assert.equal(crowdlessRecord.outcome, 'clean')
+    assert.equal(crowdlessRecord.crowd, undefined)
+    const confirmed = await prepare(directory, second, 'second', [
+      { ...fixture('3', 'SAME'), reference, confirmsDiff: true, confirming, inputOverhead: await signedCorroborated('3', second, 0) },
+      { ...fixture('4', 'UNDETERMINED'), questionsVerdict: 'SAME', reference, confirmsDiff: true, confirming, inputOverhead: crowdlessRecord },
+    ], { sameCheck: filter })
+    const [audit] = confirmed.prepared.audits as [PreparedModelAudit]
+    const byAgent = new Map(audit.results.map((entry) => [entry.agentId, entry.verdict]))
+    const resultByAgent = new Map(audit.evidence.results.map((entry) => [entry.agentId, entry]))
+    assert.equal(byAgent.get(3n), VERIFIER_VERDICT.SAME, 'corroborated clean repeat clears the waiting input-overhead flag')
+    assert.equal(resultByAgent.get('3')?.confirmation?.passedCheck, 'input-overhead')
+    assert.equal(byAgent.get(4n), VERIFIER_VERDICT.UNDETERMINED, 'crowdless clean repeat must NOT clear input-overhead via questions-only SAME')
+    assert.equal(resultByAgent.get('4')?.confirmation?.passedCheck, undefined)
+    assert.equal(resultByAgent.get('4')?.confirmation?.sameCheck, null)
+    assert.deepEqual(confirmed.prepared.excluded, [])
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
 test('a waiting billing DIFF is read from the first auditor\'s signed evidence, and the confirmer\'s repeat confirms or clears it', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-same-check-'))
   try {
@@ -868,10 +912,10 @@ const storedEvidenceOf = (records: { inputOverhead?: InputOverheadV1; billing?: 
 })
 
 /**
- * Makes a stored input overhead vote another seller's genuine answer to the same long text, asked as `service`: its
+ * Makes a stored crowd vote another seller's genuine answer to the same probe, asked as `service`: its
  * signed request names that model, its record is signed for that service by a key of its own, and the vote names both.
  */
-function revoteInputOverhead(voter: InputOverheadBackerV1, service: string): void {
+function revoteCrowdVoter(voter: { peerId: string; service: string; request: { responseAuth?: unknown } }, service: string): void {
   const signer = randomWallet()
   const auth = voter.request.responseAuth as unknown as SignedAuth
   const request = decodeHttpRequest(Buffer.from(auth.signedPreimages!.requestBase64, 'base64'))
@@ -901,7 +945,7 @@ async function billingWithVoters(audit: FixtureAudit, behaviour: MockSellerBehav
     gapMs: () => 0,
     pause: async () => {},
     sellers: [...entries].map(([id, entry]) => ({ peerId: id, service: entry.service })),
-    reference: async () => measureBillingReference({ ask }),
+    reference: async (_settings, sanitizeProvider) => measureBillingReference({ ask, sanitizeProvider }),
     askAnswers: () => ask,
     proxyBaseUrl: 'http://127.0.0.1:8377',
     responseAuthReader: proxy.responseAuthReader,
@@ -928,8 +972,8 @@ test('an input overhead crowd vote genuinely signed for another model is refused
 
     // Both votes asked under the audited model's vendor path: the same model, so the record stands.
     const alias = structuredClone(base)
-    revoteInputOverhead(alias.crowd!.backers[0]!, MODEL_ALIAS)
-    revoteInputOverhead(alias.crowd!.others[0]!, MODEL_ALIAS)
+    revoteCrowdVoter(alias.crowd!.backers[0]!, MODEL_ALIAS)
+    revoteCrowdVoter(alias.crowd!.others[0]!, MODEL_ALIAS)
     assertSellerSignatures({ exchanges: [], inputOverhead: alias })
     validateInputOverhead(structuredClone(alias), { auditedPeerId, auditedService: MODEL })
     validateStoredChecks(storedEvidenceOf({ inputOverhead: structuredClone(alias) }, '2'), 'confirmer')
@@ -941,7 +985,7 @@ test('an input overhead crowd vote genuinely signed for another model is refused
     // no vote about the audited model, in either place a vote can change the tally.
     for (const slot of ['backers', 'others'] as const) {
       const unrelated = structuredClone(base)
-      revoteInputOverhead(unrelated.crowd![slot][0]!, UNRELATED_MODEL)
+      revoteCrowdVoter(unrelated.crowd![slot][0]!, UNRELATED_MODEL)
       assertSellerSignatures({ exchanges: [], inputOverhead: unrelated })
       assert.throws(() => validateStoredChecks(storedEvidenceOf({ inputOverhead: structuredClone(unrelated) }, '2'), 'confirmer'), /input overhead check/, slot)
       const refused = await prepare(directory, first, `unrelated-overhead-${slot}`, [{ ...audited, reference, inputOverhead: unrelated }])
@@ -972,6 +1016,7 @@ test('a billing crowd vote genuinely signed for another model is refused at subm
     const audited = (billing: BillingV1) => ({ ...fixture('2', billing.outcome === 'flag' ? 'DIFF' : 'SAME'), reference, billing })
 
     // Both voters advertise and sign the audited model under its vendor path: the same model, so the record stands.
+    const base = await run(MODEL, MODEL)
     const alias = await run(MODEL_ALIAS, MODEL_ALIAS)
     assert.deepEqual([...alias.crowd!.backers, ...alias.crowd!.others].map((voter) => voter.service), [MODEL_ALIAS, MODEL_ALIAS])
     validateBilling(structuredClone(alias), { auditedPeerId, auditedService: MODEL })
@@ -979,10 +1024,17 @@ test('a billing crowd vote genuinely signed for another model is refused at subm
     const accepted = await prepare(directory, first, 'alias-billing-votes', [audited(alias)])
     assert.deepEqual(accepted.prepared.excluded, [])
 
+    // Live collection never asks a witness advertising an unrelated model.
+    const liveFiltered = await billingWithVoters(fixture('2', 'SAME'), inflating, [{ service: UNRELATED_MODEL, behaviour: honest }, { service: MODEL, behaviour: offReference }])
+    assert.deepEqual([liveFiltered.crowd?.backers.length, liveFiltered.crowd?.others.length], [0, 1])
+
     // A seller of another model answering the same first call, signed by it for that model: genuine, but no vote
     // about the audited model, in either place a vote can change the tally.
-    for (const [slot, billing] of [['backers', await run(UNRELATED_MODEL, MODEL)], ['others', await run(MODEL, UNRELATED_MODEL)]] as const) {
+    for (const slot of ['backers', 'others'] as const) {
+      const billing = structuredClone(base)
       const voter = billing.crowd![slot][0]!
+      revoteCrowdVoter(voter, UNRELATED_MODEL)
+      assertSellerSignatures({ exchanges: [], billing })
       assert.equal(voter.service, UNRELATED_MODEL)
       assert.equal(voter.request.responseAuth?.record?.advertisedService, UNRELATED_MODEL)
       assert.throws(() => validateBilling(structuredClone(billing), { auditedPeerId, auditedService: MODEL }), /billing check/, slot)

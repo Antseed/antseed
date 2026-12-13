@@ -6,7 +6,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { encodeHttpResponse } from '@antseed/node'
 import { VERIFIER_VERDICT } from '@antseed/node/payments'
-import { flaggingChecks, passedChecks, type AuditCheckId } from '../../audit-checks.js'
+import { flaggingChecks, passedChecks, validateStoredChecks, type AuditCheckId } from '../../audit-checks.js'
 import { ConcurrencyLimiter, type AuditTaskLimiter } from '../../audit-concurrency.js'
 import { settleAuditVerdict } from '../../close-call.js'
 import { validateAuditMatchesSummary } from '../../model-audit.js'
@@ -20,7 +20,7 @@ import type { SellerClock } from '../shared/seller-clock.js'
 import { totalClock } from '../shared/seller-clock.test-support.js'
 import { SIGNED_REQUEST_TRIES, signedRequestFailure, waitUnlessStopped } from '../shared/signed-seller-request.js'
 import { ORDINARY_DOCUMENT_SHAPES, ordinaryDocumentSections } from '../shared/ordinary-text.js'
-import { sanitizeSellerRequest } from '../shared/stored-failure.js'
+import { debugFailureDetail, sanitizeSellerRequest } from '../shared/stored-failure.js'
 import {
   INPUT_OVERHEAD_RULE,
   createInputOverheadScreen,
@@ -204,13 +204,15 @@ test('a confirmation of an input overhead DIFF repeats the check: still inflated
   assert.deepEqual(answer(clean, true), ['send', 'input-overhead'])
 })
 
-test('a confirmation whose input overhead check did not decide is UNDETERMINED beside undecided questions or another flag; a first look answers nothing', async () => {
-  // As a run settles it: the check to repeat inconclusive, beside questions that did not decide, or beside a pre-check flag.
+test('a confirmation whose input overhead check did not decide is UNDETERMINED even beside SAME questions; only a corroborated clean repeat clears it; a first look answers nothing', async () => {
+  // As a run settles it: an inconclusive or crowdless clean repeat never clears an input-overhead confirmation via questions-only SAME.
   const settled = (extra: Record<string, unknown>) => settleAuditVerdict({
     status: 'SAME', questionsStatus: 'SAME', parsedProbeCount: 40, confirming: ['input-overhead'],
     inputOverhead: { rule: INPUT_OVERHEAD_RULE.id, outcome: 'inconclusive' }, ...extra,
   } as unknown as ModelVerificationTargetResult)
   for (const extra of [
+    {},
+    { inputOverhead: { rule: INPUT_OVERHEAD_RULE.id, outcome: 'clean' } },
     { status: 'UNDETERMINED', questionsStatus: 'UNDETERMINED' },
     { tokenizerPrecheck: { rule: 'tokenizer-precheck-v1', outcome: 'mismatch' } },
   ]) {
@@ -219,8 +221,8 @@ test('a confirmation whose input overhead check did not decide is UNDETERMINED b
     assert.equal(result.outcomeReason?.code, 'confirmation_undecided')
     assert.match(result.outcomeReason?.summary ?? '', /the check this confirmation must repeat \(input-overhead\) did not decide/)
   }
-  // With the questions SAME and nothing that counts flagging, the confirmation is a SAME (as for every counting test).
-  assert.equal(settled({}).status, 'SAME')
+  // Only a corroborated clean repeat clears an input-overhead confirmation to SAME.
+  assert.equal(settled({ inputOverhead: { rule: INPUT_OVERHEAD_RULE.id, outcome: 'clean', corroborated: true } }).status, 'SAME')
 
   // A first look whose input overhead check did not decide (nobody backs the reference) neither confirms nor clears.
   const firstLook = await audit({ usage: (content) => referenceCount7(content) + 6_501, inputOverhead: true, backer: false })
@@ -872,8 +874,10 @@ test('a crowd request still waiting for a slot of the limiter when the crowd\'s 
   })
   const { record } = await sellers.check('a')
   assert.equal(record.outcome, 'inconclusive')
-  assert.match(record.reason!, /not every other seller of the model answered within 100ms/)
+  assert.match(record.reason!, /no other seller of the model counted the long text/)
+  assert.deepEqual(record.crowd?.counts.filter((value) => value === null), [null])
   // Only the audited seller's own asks left the limiter: the queued crowd request is no request sent, nor one without a cost.
+  assert.deepEqual(record.crowd?.requests, [])
   assert.equal(record.crowdRequests, undefined, JSON.stringify(record.crowdRequests))
   assert.equal(inputOverheadRequestCount(record), INPUT_OVERHEAD_RULE.sellerAsks)
   assert.equal(inputOverheadCost(record).pricedExchangeCount, INPUT_OVERHEAD_RULE.sellerAsks)
@@ -1065,26 +1069,27 @@ test('input overhead stores failure categories and validated HTTP statuses witho
       ['ref-econnrefused', new Error('connect ECONNREFUSED 127.0.0.1:8377')],
       ['ref-fetch-url', new Error('fetch failed: https://internal.auditor.local:8443/v1/messages')],
     ] as const) {
-      const logged: string[] = []
+      const logged: Array<{ category: string; httpStatus?: number | null; errorCode?: string | null }> = []
       const record = await runInputOverhead({
         proxyBaseUrl: 'http://127.0.0.1:8390', peerId: 'a', service: SERVICE, responseAuthReader: unusedResponseAuth,
         limiter: new ConcurrencyLimiter(4), requestIdForAttempt,
         reference: () => measureInputOverheadReference({
           ask: async () => { throw error },
           text: fixedText,
-          onRawFailure: (detail) => logged.push(detail),
+          onDebugFailure: (detail) => logged.push(detail),
         }),
       })
       assert.equal(record.outcome, 'inconclusive', label)
       assertNoRaw(record, label)
       assert.equal(record.reference.failure, 'the reference could not be asked: connection failed', label)
       assert.equal(record.reason, 'no reference to compare with: the reference could not be asked: connection failed', label)
-      assert.ok(logged.some((line) => line.includes(error.message)), `${label}: local log receives raw detail`)
+      assert.ok(logged.some((detail) => detail.category === 'the reference could not be asked: connection failed'), `${label}: debug callback receives structured category`)
+      assert.ok(!JSON.stringify(logged).includes('127.0.0.1') && !JSON.stringify(logged).includes('internal.auditor.local'), `${label}: debug callback never leaks raw host/URL`)
       valid(record, 'a')
     }
 
     // Per-ask reference HTTP error body also stores only the validated HTTP status, even when body text says timeout.
-    const refHttpLogged: string[] = []
+    const refHttpLogged: Array<{ category: string; httpStatus?: number | null }> = []
     const refHttp = await measureInputOverheadReference({
       text: fixedText,
       ask: async (contents) => ({
@@ -1094,13 +1099,14 @@ test('input overhead stores failure categories and validated HTTP statuses witho
           failure: 'reference endpoint 504: Gateway Timeout at https://internal.auditor.local:8443/v1/messages',
         })),
       }),
-      onRawFailure: (detail) => refHttpLogged.push(detail),
+      onDebugFailure: (detail) => refHttpLogged.push(detail),
     })
     assert.equal(refHttp.failure, 'the reference answered HTTP 504')
     assert.ok(!JSON.stringify(refHttp).includes('internal.auditor.local'))
-    assert.ok(refHttpLogged.some((line) => line.includes('internal.auditor.local')))
+    assert.ok(refHttpLogged.some((detail) => detail.httpStatus === 504 && detail.category === 'the reference answered HTTP 504'))
+    assert.ok(!JSON.stringify(refHttpLogged).includes('internal.auditor.local'))
 
-    // Multi-provider structural reference failure derived from asks stays intact even with punctuation in provider names.
+    // Multi-provider reference failure uses one fixed category with zero interpolated provider labels; unsafe labels become opaque provider-N.
     const multiProviderRecord = await runInputOverhead({
       proxyBaseUrl: 'http://127.0.0.1:8390', peerId: 'a', service: SERVICE, responseAuthReader: unusedResponseAuth,
       limiter: new ConcurrencyLimiter(4), requestIdForAttempt,
@@ -1115,18 +1121,19 @@ test('input overhead stores failure categories and validated HTTP statuses witho
         }),
       }),
     })
-    assert.equal(multiProviderRecord.reference.failure, 'the reference answered from more than one provider (Provider (US) & Co, Provider:EU)')
+    assert.equal(multiProviderRecord.reference.failure, 'the reference answered from more than one provider')
+    assert.deepEqual(multiProviderRecord.reference.asks.map((ask) => ask.provider), ['provider-1', 'provider-2'])
     valid(multiProviderRecord, 'a')
   })
 
   await t.test('seller ask failing with ECONNREFUSED stores connection failed and keeps signedRequestFailure may-pass', async () => {
-    const logged: string[] = []
+    const logged: Array<{ category: string; errorCode?: string | null }> = []
     const connRecord = await runInputOverhead({
       proxyBaseUrl: 'http://127.0.0.1:8390', peerId: 'a', service: SERVICE, responseAuthReader: unusedResponseAuth,
       limiter: new ConcurrencyLimiter(4), requestIdForAttempt,
       reference: healthyReference,
       fetchFn: async () => { throw new Error('connect ECONNREFUSED 127.0.0.1:8377') },
-      onRawFailure: (detail) => logged.push(detail),
+      onDebugFailure: (detail) => logged.push(detail),
     })
     assert.equal(connRecord.outcome, 'inconclusive')
     assert.equal(connRecord.seller.length, 1)
@@ -1134,12 +1141,13 @@ test('input overhead stores failure categories and validated HTTP statuses witho
     assert.equal(connRecord.seller[0]!.failureReason, 'connection failed')
     assert.equal(connRecord.reason, 'the seller\'s signed input tokens could not be read: connection failed')
     assert.equal(signedRequestFailure(connRecord.seller[0]!), 'may-pass')
-    assert.ok(logged.some((line) => line.includes('127.0.0.1:8377')), 'local log receives raw connection detail')
+    assert.ok(logged.some((detail) => detail.category === 'connection failed'), 'debug callback receives structured category')
+    assert.ok(!JSON.stringify(logged).includes('127.0.0.1:8377'), 'debug callback never leaks raw host/port')
     valid(connRecord, 'a')
   })
 
   await t.test('seller ask returning HTTP 503 with an upstream URL body stores only the validated HTTP status', async () => {
-    const logged: string[] = []
+    const logged: Array<{ category: string; httpStatus?: number | null }> = []
     const http503Record = await runInputOverhead({
       proxyBaseUrl: 'http://127.0.0.1:8390', peerId: 'a', service: SERVICE, responseAuthReader: unusedResponseAuth,
       limiter: new ConcurrencyLimiter(4), requestIdForAttempt,
@@ -1147,7 +1155,7 @@ test('input overhead stores failure categories and validated HTTP statuses witho
       fetchFn: async () => new Response('upstream https://internal.auditor.local:8443/v1/chat failed', {
         status: 503, headers: { 'retry-after': '0' },
       }),
-      onRawFailure: (detail) => logged.push(detail),
+      onDebugFailure: (detail) => logged.push(detail),
     })
     assert.equal(http503Record.outcome, 'inconclusive')
     assert.equal(http503Record.seller.length, 1)
@@ -1156,7 +1164,8 @@ test('input overhead stores failure categories and validated HTTP statuses witho
     assert.equal(http503Record.seller[0]!.failureReason, 'the seller answered HTTP 503')
     assert.equal(http503Record.reason, 'the seller\'s signed input tokens could not be read: the seller answered HTTP 503')
     assert.equal(signedRequestFailure(http503Record.seller[0]!), 'may-pass')
-    assert.ok(logged.some((line) => line.includes('internal.auditor.local:8443')), 'local log receives raw HTTP body')
+    assert.ok(logged.some((detail) => detail.httpStatus === 503 && detail.category === 'the seller answered HTTP 503'), 'debug callback receives structured status')
+    assert.ok(!JSON.stringify(logged).includes('internal.auditor.local:8443'), 'debug callback never leaks raw HTTP body')
     valid(http503Record, 'a')
 
     // Attempt 1 HTTP 503 followed by attempt 2 ECONNREFUSED keeps the connection-failed category with no raw details.
@@ -1176,8 +1185,8 @@ test('input overhead stores failure categories and validated HTTP statuses witho
     assertNoRaw(mixedRecord, 'seller-503-then-econnrefused')
     assert.equal(mixedRecord.seller[0]!.failureReason, 'connection failed')
     // Sanitization is idempotent even with a retained non-200 statusCode from an earlier try.
-    const secondPassLogs: string[] = []
-    sanitizeSellerRequest(mixedRecord.seller[0]!, { onRawFailure: (detail) => secondPassLogs.push(detail) })
+    const secondPassLogs: unknown[] = []
+    sanitizeSellerRequest(mixedRecord.seller[0]!, { onDebugFailure: (detail) => secondPassLogs.push(detail) })
     assert.equal(mixedRecord.seller[0]!.failureReason, 'connection failed')
     assert.deepEqual(secondPassLogs, [])
     valid(mixedRecord, 'a')
@@ -1229,8 +1238,8 @@ test('input overhead stores failure categories and validated HTTP statuses witho
     assert.equal(rawAuthRecord.seller[0]!.responseAuth?.failureReason, 'ResponseAuth is not verified')
     assert.equal(rawAuthRecord.seller[0]!.responseAuth?.record?.verificationError, 'ResponseAuth is not verified')
     assert.equal(rawAuthRecord.seller[0]!.failureReason, 'ResponseAuth is not verified')
-    const authSecondPassLogs: string[] = []
-    sanitizeSellerRequest(rawAuthRecord.seller[0]!, { onRawFailure: (detail) => authSecondPassLogs.push(detail) })
+    const authSecondPassLogs: unknown[] = []
+    sanitizeSellerRequest(rawAuthRecord.seller[0]!, { onDebugFailure: (detail) => authSecondPassLogs.push(detail) })
     assert.equal(rawAuthRecord.seller[0]!.responseAuth?.record?.verificationError, 'ResponseAuth is not verified')
     assert.deepEqual(authSecondPassLogs, [])
   })
@@ -1319,8 +1328,8 @@ test('an early unread crowd reply that could overturn input-overhead leaves live
   assert.throws(() => validateInputOverhead(tampered, { auditedPeerId: 'a', auditedService: SERVICE }), /does not follow from its asks \(inconclusive\)/)
 })
 
-test('input-overhead default warnings never emit raw upstream error text or custom credentials', async () => {
-  const secret = 'tok_custom_9f8e7d6c5b4a3210_SECRET_VALUE'
+test('input-overhead default warnings emit only allowlisted failure categories without raw upstream error text', async () => {
+  const customToken = 'tok_custom_9f8e7d6c5b4a3210_VALUE'
   const privateUrl = 'https://private.internal.example:8443/v1/chat'
   const warnings: string[] = []
   const unusedResponseAuth: ResponseAuthReader = {
@@ -1337,13 +1346,13 @@ test('input-overhead default warnings never emit raw upstream error text or cust
       proxyBaseUrl: 'http://127.0.0.1:8390',
       responseAuthReader: unusedResponseAuth,
       limiter: new ConcurrencyLimiter(4),
-      fetchFn: async () => new Response(`upstream rejected key=${secret} at ${privateUrl}`, { status: 400 }),
+      fetchFn: async () => new Response(`upstream rejected key=${customToken} at ${privateUrl}`, { status: 400 }),
     },
     reference: {
       inputTokens: async (_bank: unknown, contents: readonly string[]) => ({
         upstream: null,
         results: contents.map((content) => (refFails
-          ? { inputTokens: null, provider: null, failure: `reference error 503 key=${secret} at ${privateUrl}` }
+          ? { inputTokens: null, provider: null, failure: `reference error 503 key=${customToken} at ${privateUrl}` }
           : { inputTokens: referenceCount7(content), provider: 'ref', failure: null })),
       }),
     },
@@ -1354,16 +1363,302 @@ test('input-overhead default warnings never emit raw upstream error text or cust
     },
   })
 
-  // Case 1: reference failure with secret token in upstream error text.
+  // Case 1: reference failure with raw upstream text.
   const refScreen = makeScreen(true)
   await refScreen.ready(null as never)
-  // Case 2: seller failure with secret token in upstream HTTP 400 body.
+  // Case 2: seller failure with raw upstream HTTP 400 body.
   const sellerScreen = makeScreen(false)
   await sellerScreen.check({ peerId: 'a', service: SERVICE }, null as never)
 
   assert.ok(warnings.length > 0, 'expected default warnings to be emitted')
   for (const line of warnings) {
-    assert.ok(!line.includes(secret), `default warning leaked secret token: ${line}`)
-    assert.ok(!line.includes(privateUrl), `default warning leaked upstream URL: ${line}`)
+    assert.ok(!line.includes(customToken), `default warning emitted raw upstream value: ${line}`)
+    assert.ok(!line.includes(privateUrl), `default warning emitted upstream URL: ${line}`)
   }
+})
+
+test('input-overhead debug logs emit only structured allowlisted failure fields when ANTSEED_DEBUG is enabled', async () => {
+  const customToken = 'tok_debug_9f8e7d6c5b4a3210_VALUE'
+  const privateUrl = 'https://private.internal.example:8443/v1/chat'
+  const warnings: string[] = []
+  const debugLines: string[] = []
+  const prevDebug = process.env['ANTSEED_DEBUG']
+  const prevContentFree = process.env['ANTSEED_CONTENT_FREE_LOGS']
+  const originalWarn = console.warn
+  process.env['ANTSEED_DEBUG'] = '1'
+  delete process.env['ANTSEED_CONTENT_FREE_LOGS']
+  console.warn = (...args: unknown[]) => { debugLines.push(args.map(String).join(' ')) }
+  try {
+    const unusedResponseAuth: ResponseAuthReader = {
+      async waitForVerified({ requestId }) {
+        return { requestId, status: 'missing', responseAuth: null, signedPreimages: null, failureReason: 'ResponseAuth is not verified' }
+      },
+      close() {},
+    }
+    const forEnv = INPUT_OVERHEAD_CHECK.forRun({ runId: 'debug-warn-test' } as never) as (env: unknown) => ReturnType<typeof createInputOverheadScreen<unknown>>
+    const makeScreen = (mode: 'ref-body' | 'ref-throw' | 'seller-body') => forEnv({
+      model: SERVICE,
+      sellers: [{ peerId: 'a', service: SERVICE }],
+      seller: {
+        proxyBaseUrl: 'http://127.0.0.1:8390',
+        responseAuthReader: unusedResponseAuth,
+        limiter: new ConcurrencyLimiter(4),
+        fetchFn: async () => new Response(`upstream rejected key=${customToken} at ${privateUrl}`, { status: 400 }),
+      },
+      reference: {
+        inputTokens: async (_bank: unknown, contents: readonly string[]) => {
+          if (mode === 'ref-throw') {
+            const err = Object.assign(new Error(`upstream fetch failed key=${customToken} at ${privateUrl}`), { code: 'ECONNREFUSED' })
+            throw err
+          }
+          return {
+            upstream: null,
+            results: contents.map((content) => (mode === 'ref-body'
+              ? { inputTokens: null, provider: null, failure: `reference error 503 key=${customToken} at ${privateUrl}` }
+              : { inputTokens: referenceCount7(content), provider: 'ref', failure: null })),
+          }
+        },
+      },
+      limiters: { reference: new ConcurrencyLimiter(4) },
+      report: {
+        warn: (message: string) => warnings.push(message),
+        reference: () => {},
+      },
+    })
+
+    await makeScreen('ref-body').ready(null as never)
+    await makeScreen('ref-throw').ready(null as never)
+    await makeScreen('seller-body').check({ peerId: 'a', service: SERVICE }, null as never)
+    // Unsafe callId passed directly to `debugFailureDetail` is also dropped rather than echoed.
+    debugFailureDetail(`${SERVICE}: input overhead`, {
+      callId: `bad:${privateUrl}?key=${customToken}`,
+      category: 'request failed',
+    })
+
+    assert.ok(warnings.length > 0, 'expected default warnings to be emitted')
+    assert.ok(debugLines.length > 0, 'expected debug log lines to be emitted under ANTSEED_DEBUG=1')
+    for (const line of [...warnings, ...debugLines]) {
+      assert.ok(!line.includes(customToken), `log emitted raw upstream value: ${line}`)
+      assert.ok(!line.includes(privateUrl), `log emitted upstream URL: ${line}`)
+    }
+  } finally {
+    console.warn = originalWarn
+    if (prevDebug === undefined) delete process.env['ANTSEED_DEBUG']
+    else process.env['ANTSEED_DEBUG'] = prevDebug
+    if (prevContentFree === undefined) delete process.env['ANTSEED_CONTENT_FREE_LOGS']
+    else process.env['ANTSEED_CONTENT_FREE_LOGS'] = prevContentFree
+  }
+})
+
+test('input-overhead stores opaque provider labels and never copies upstream provider text into warnings, debug logs, or evidence while preserving replay', async () => {
+  const customToken = 'tok_provider_9f8e7d6c5b4a3210_VALUE'
+  const urlProvider = `https://upstream.internal.example:8443/v1?token=${customToken}`
+  const schemelessProvider = 'internal.corp.example/v1/models'
+  const keyShapedProvider = 'sk-ant-api03-AbCdEfGh1234567890'
+  const warnings: string[] = []
+  const debugLines: string[] = []
+  const prevDebug = process.env['ANTSEED_DEBUG']
+  const prevContentFree = process.env['ANTSEED_CONTENT_FREE_LOGS']
+  const originalWarn = console.warn
+  process.env['ANTSEED_DEBUG'] = '1'
+  delete process.env['ANTSEED_CONTENT_FREE_LOGS']
+  console.warn = (...args: unknown[]) => { debugLines.push(args.map(String).join(' ')) }
+  try {
+    const unusedResponseAuth: ResponseAuthReader = {
+      async waitForVerified({ requestId }) {
+        return { requestId, status: 'missing', responseAuth: null, signedPreimages: null, failureReason: 'ResponseAuth is not verified' }
+      },
+      close() {},
+    }
+    const forEnv = INPUT_OVERHEAD_CHECK.forRun({ runId: 'provider-safety-io' } as never) as (env: unknown) => ReturnType<typeof createInputOverheadScreen<unknown>>
+    const multiScreen = forEnv({
+      model: SERVICE,
+      sellers: [{ peerId: 'a', service: SERVICE }],
+      seller: { proxyBaseUrl: 'http://127.0.0.1:8390', responseAuthReader: unusedResponseAuth, limiter: new ConcurrencyLimiter(4) },
+      reference: {
+        inputTokens: async () => ({
+          upstream: null,
+          results: [
+            { inputTokens: 5_000, provider: urlProvider, failure: null },
+            { inputTokens: 5_000, provider: schemelessProvider, failure: null },
+          ],
+        }),
+      },
+      limiters: { reference: new ConcurrencyLimiter(4) },
+      report: { warn: (message: string) => warnings.push(message), reference: () => {} },
+    })
+    const multiRef = await multiScreen.ready(null as never)
+    const multiRecord = await multiScreen.check({ peerId: 'a', service: SERVICE }, null as never)
+    assert.equal(multiRef.count, null)
+    assert.equal(multiRecord.outcome, 'inconclusive')
+    assert.equal(multiRecord.reference.failure, 'the reference answered from more than one provider')
+    assert.deepEqual(multiRecord.reference.asks.map((ask) => ask.provider), ['provider-1', 'provider-2'])
+    const serializedMulti = JSON.stringify(multiRecord)
+    for (const text of [serializedMulti, ...warnings, ...debugLines]) {
+      assert.ok(!text.includes(customToken), `emitted raw provider value: ${text}`)
+      assert.ok(!text.includes('upstream.internal.example'), `emitted raw provider URL: ${text}`)
+      assert.ok(!text.includes(schemelessProvider), `emitted schemeless provider host/path: ${text}`)
+    }
+    valid(JSON.parse(serializedMulti) as InputOverheadV1, 'a')
+
+    // Equal provider labels (URL, schemeless host/path, or key-shaped) map to identical opaque labels in live measurement AND replay.
+    for (const rawProvider of [urlProvider, schemelessProvider, keyShapedProvider]) {
+      const sameRef = await measureInputOverheadReference({
+        text: generateInputOverheadText(fixedSequence(1)),
+        ask: async () => ({
+          upstream: null,
+          results: [
+            { inputTokens: 5_000, provider: rawProvider, failure: null },
+            { inputTokens: 5_000, provider: rawProvider, failure: null },
+          ],
+        }),
+      })
+      assert.equal(sameRef.count, 5_000)
+      assert.deepEqual(sameRef.asks.map((ask) => ask.provider), ['provider-1', 'provider-1'])
+      assert.ok(!JSON.stringify(sameRef).includes(rawProvider))
+      assert.equal(referenceCount(sameRef.asks).count, 5_000)
+    }
+  } finally {
+    console.warn = originalWarn
+    if (prevDebug === undefined) delete process.env['ANTSEED_DEBUG']
+    else process.env['ANTSEED_DEBUG'] = prevDebug
+    if (prevContentFree === undefined) delete process.env['ANTSEED_CONTENT_FREE_LOGS']
+    else process.env['ANTSEED_CONTENT_FREE_LOGS'] = prevContentFree
+  }
+})
+
+test('input-overhead live witness admission matches replay: a witness offering only a configured alias is not asked live and the record replays valid in submit and confirmation', async () => {
+  const canonical = 'claude-sonnet-5'
+  const configuredAlias = 'operator-custom-alias-99'
+  const peerA = 'aa'.repeat(20)
+  const peerAlias = 'bb'.repeat(20)
+  const peerCanonical = 'cc'.repeat(20)
+  const askedPeers: string[] = []
+  const bodies = new Map<string, Uint8Array>()
+  const counts = new Map<string, number>()
+  const services = new Map<string, string>([
+    [peerA, canonical],
+    [peerAlias, configuredAlias],
+    [peerCanonical, canonical],
+  ])
+  const fetchFn: typeof fetch = async (_url, init) => {
+    const headers = new Headers(init?.headers)
+    const requestId = headers.get('x-antseed-request-id')!
+    const peer = headers.get('x-antseed-pin-peer')!
+    askedPeers.push(peer)
+    const body = init!.body as Uint8Array
+    bodies.set(requestId, body)
+    const content = (JSON.parse(new TextDecoder().decode(body)) as { messages: Array<{ content: string }> }).messages[0]!.content
+    counts.set(requestId, peer === peerA ? referenceCount7(content) + 6_501 : referenceCount7(content))
+    return Response.json({}, {
+      headers: {
+        'x-antseed-request-id': requestId,
+        'x-antseed-input-tokens': '100',
+        'x-antseed-output-tokens': '10',
+        'x-antseed-total-tokens': '110',
+        'x-antseed-input-usd-per-million': '1',
+        'x-antseed-output-usd-per-million': '2',
+        'x-antseed-estimated-cost-usd': '0.00012',
+      },
+    })
+  }
+  const responseAuthReader: ResponseAuthReader = {
+    async waitForVerified(input) {
+      const peer = input.sellerPeerId
+      const advertisedService = services.get(peer) ?? input.advertisedService
+      return {
+        requestId: input.requestId,
+        status: 'verified',
+        responseAuth: signedRecord({ ...input, advertisedService }),
+        signedPreimages: {
+          encoding: 'antseed-http-codec-v1',
+          signatureEncoding: 'antseed-response-auth-signing-v1',
+          requestBase64: signedRequestBase64(input.requestId, bodies.get(input.requestId)),
+          responseBase64: Buffer.from(encodeHttpResponse({
+            requestId: input.requestId, statusCode: 200, headers: {},
+            body: new TextEncoder().encode(JSON.stringify({ usage: { prompt_tokens: counts.get(input.requestId)! } })),
+          })).toString('base64'),
+          responseAuthSigningBase64: 'AA==',
+          requestHash: `0x${'44'.repeat(32)}`,
+          responseHash: `0x${'55'.repeat(32)}`,
+        },
+        failureReason: null,
+      }
+    },
+    close() {},
+  }
+  const forEnv = INPUT_OVERHEAD_CHECK.forRun({ runId: 'alias-replay-io' } as never) as (env: unknown) => ReturnType<typeof createInputOverheadScreen<unknown>>
+  const screen = forEnv({
+    model: canonical,
+    sellers: [
+      { peerId: peerA, service: canonical },
+      { peerId: peerAlias, service: configuredAlias },
+      { peerId: peerCanonical, service: canonical },
+    ],
+    seller: { proxyBaseUrl: 'http://127.0.0.1:8390', responseAuthReader, limiter: new ConcurrencyLimiter(4), fetchFn },
+    reference: {
+      inputTokens: async (_bank: unknown, contents: readonly string[]) => ({
+        upstream: null,
+        results: contents.map((content) => ({ inputTokens: referenceCount7(content), provider: 'Provider-A', failure: null })),
+      }),
+    },
+    limiters: { reference: new ConcurrencyLimiter(4) },
+    report: { warn: () => {}, reference: () => {} },
+  })
+  const record = await screen.check({ peerId: peerA, service: canonical, serviceAliases: [canonical, configuredAlias] }, null as never)
+  assert.ok(!askedPeers.includes(peerAlias), `witness offering only operator-configured alias must not be asked live: ${JSON.stringify(askedPeers)}`)
+  assert.ok(askedPeers.includes(peerCanonical), 'canonical witness must still be asked')
+  assert.equal(record.outcome, 'inflated', record.reason ?? '')
+  const evidence = {
+    target: { peerId: peerA, service: canonical },
+    reference: { referenceModel: canonical },
+    inputOverhead: JSON.parse(JSON.stringify(record)) as InputOverheadV1,
+  }
+  assert.doesNotThrow(() => validateStoredChecks(evidence, 'submit'))
+  assert.doesNotThrow(() => validateStoredChecks(evidence, 'confirmer'))
+})
+
+test('input-overhead keeps decisive signed witness votes at the crowd deadline while leaving inconclusive tallies inconclusive in both live and replay', async () => {
+  const wait = (ms: number, signal?: AbortSignal) => waitUnlessStopped(ms, signal)
+  // 2 backers + 1 pending at the crowd deadline: pending vote can at most tie (1 + 1 <= 2), so flag holds live and on replay.
+  const decisive = market({
+    a: (content) => referenceCount7(content) + 6_501,
+    b: referenceCount7,
+    c: referenceCount7,
+    d: referenceCount7,
+  }, {
+    crowdTimeLimitMs: 80,
+    onFetch: async (peer, _content, _call, signal) => {
+      if (peer === 'd') await wait(500, signal)
+    },
+  })
+  const { record: decisiveRecord } = await decisive.check('a')
+  assert.equal(decisiveRecord.outcome, 'inflated', `expected decisive flag at deadline: ${decisiveRecord.reason}`)
+  assert.ok(decisiveRecord.crowd, 'crowd must be stored with completed votes and null for pending witness')
+  assert.equal(decisiveRecord.crowd.counts.length, 4)
+  assert.equal(decisiveRecord.crowd.counts.filter((v) => v === null).length, 1)
+  assert.equal(decisiveRecord.crowd.backers.length, 2)
+  assert.ok(inputOverheadPaidRequests(decisiveRecord).length >= 4, 'paid accounting preserves dispatched asks')
+  valid(JSON.parse(JSON.stringify(decisiveRecord)) as InputOverheadV1, 'a')
+
+  // 1 backer + 2 pending at the crowd deadline: 2 pending could outvote 1 backer -> inconclusive in both live and replay.
+  const inconclusive = market({
+    a: (content) => referenceCount7(content) + 6_501,
+    b: referenceCount7,
+    c: referenceCount7,
+    d: referenceCount7,
+  }, {
+    crowdTimeLimitMs: 80,
+    onFetch: async (peer, _content, _call, signal) => {
+      if (peer === 'c' || peer === 'd') await wait(500, signal)
+    },
+  })
+  const { record: incRecord } = await inconclusive.check('a')
+  assert.equal(incRecord.outcome, 'inconclusive', JSON.stringify(incRecord.crowd))
+  assert.ok(incRecord.crowd, 'crowd must be stored with null entries for pending witnesses')
+  assert.equal(incRecord.crowd.counts.filter((v) => v === null).length, 2)
+  assert.equal(incRecord.crowd.backers.length, 1)
+  valid(JSON.parse(JSON.stringify(incRecord)) as InputOverheadV1, 'a')
+  const tampered = { ...JSON.parse(JSON.stringify(incRecord)) as InputOverheadV1, outcome: 'inflated' as const, reason: null }
+  assert.throws(() => validateInputOverhead(tampered, { auditedPeerId: 'a', auditedService: SERVICE }), /does not follow/)
 })

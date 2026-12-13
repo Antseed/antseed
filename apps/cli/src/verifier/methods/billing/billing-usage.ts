@@ -205,7 +205,8 @@ function wholeCount(value: unknown): number | undefined | false {
 /**
  * Whether every object member name in the JSON bytes is written without an escape and appears once in its object.
  * JSON readers disagree on a repeated member (most keep the last, some the first) and a byte reader cannot see what an
- * escaped name decodes to, so a signed body with either has no reading. Bytes that are not well-formed JSON fail too.
+ * escaped name decodes to, so a signed body with either has no reading. This checks member names, not full JSON syntax;
+ * callers must still parse the body with `parseObject`.
  */
 export function strictJsonMembers(body: Uint8Array): boolean {
   try {

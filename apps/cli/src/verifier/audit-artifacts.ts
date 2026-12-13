@@ -636,8 +636,6 @@ function renderModelReportSection(
   </section>`
 }
 
-const shareOf = (value: number | null): string => (value === null ? '—' : `${(value * 100).toFixed(1)}%`)
-
 /**
  * A seller's cache recognition as the billing check measured it (`BillingSummary.cache`), in the cells of the model
  * report's cache table: the API it was asked in, `h` with its 95% interval, the share of the unchanged prompt served
@@ -646,11 +644,11 @@ const shareOf = (value: number | null): string => (value === null ? '—' : `${(
 export function billingCacheCells(summary: BillingSummary): BillingCacheReportCells | null {
   const cache = summary.cache
   if (!cache) return null
-  const interval = cache.hLow !== null && cache.hHigh !== null ? ` [${shareOf(cache.hLow)}–${shareOf(cache.hHigh)}]` : ''
+  const interval = cache.hLow !== null && cache.hHigh !== null ? ` [${formatPercent(cache.hLow, '—')}–${formatPercent(cache.hHigh, '—')}]` : ''
   return {
     protocol: `${summary.protocol} (${summary.path})${summary.breakpointsDropped ? ', breakpoints refused' : ''}`,
-    recognition: `${shareOf(cache.h)}${interval} over ${cache.warmCalls} warm calls`,
-    editShare: shareOf(cache.editShare),
+    recognition: `${formatPercent(cache.h, '—')}${interval} over ${cache.warmCalls} warm calls`,
+    editShare: formatPercent(cache.editShare, '—'),
     branch: cache.branchCalls > 0 ? `${cache.branchHits}/${cache.branchCalls}` : '—',
     verdict: cache.verdict,
   }
@@ -815,8 +813,8 @@ function renderConsensusNoResponseSellers(
   </div>`
 }
 
-function formatPercent(value: number | null): string {
-  return value === null ? 'N/A' : `${(value * 100).toFixed(1)}%`
+function formatPercent(value: number | null, missing = 'N/A'): string {
+  return value === null ? missing : `${(value * 100).toFixed(1)}%`
 }
 
 function renderMetadata(label: string, value: string): string {

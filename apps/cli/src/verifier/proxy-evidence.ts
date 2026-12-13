@@ -330,6 +330,18 @@ export interface PaidRequest {
   attemptCosts: readonly ProxyAuditExchangeCostV1[]
 }
 
+/**
+ * Converts stored request records into paid-request accounting entries in order,
+ * omitting entries with zero dispatched request IDs (stopped before leaving the limiter).
+ */
+export function paidDispatchedRequests(
+  requests: ReadonlyArray<{ requestIds: readonly string[]; attemptCosts: readonly ProxyAuditExchangeCostV1[] }>,
+): PaidRequest[] {
+  return requests
+    .filter((request) => request.requestIds.length > 0)
+    .map((request) => ({ requestCount: request.requestIds.length, attemptCosts: request.attemptCosts }))
+}
+
 /** What these requests cost, in their order (the float sums follow it). A request with no priced try is missing its cost. */
 export function costOfRequests(requests: readonly PaidRequest[]): AuditCostSummaryV1 {
   const priced = requests.flatMap((request) => request.attemptCosts)

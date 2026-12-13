@@ -612,19 +612,20 @@ export interface FixedPrefixObservation {
  * crowd: a reference that read its own host's prompt cold says nothing about a prefix every session reads the same.
  *
  * Partial hits on a fixed prefix (shared host prefix or seller-only preamble): a cache can serve a fixed prefix in part
- * on one call and in full on another, so first-call reads that differ across sessions are allowed (the prefix being
- * the full-edit read) when a fresh full-edit read above the threshold bounds every one of them (i) and is possible (at
- * most what was sent on every first call, on the full-edit call itself and on the earlier call it edits: a prefix every
- * first call shares is no longer than any of them). For a shared host prefix (`coveredByExtraInput === false`), neither
- * the first calls nor the full-edit call may bill input over the reference's count beyond the prompt tolerance
- * (`unverified`). For a seller-only preamble (`coveredByExtraInput === true`), each first call and the full-edit call
- * must bill enough extra input over the reference's count to cover the full-edit read within the prompt tolerance
- * (`exonerated`, keeping input-overbilling findings independent). A first-call read above the full-edit read plus
- * slack, no fresh full-edit read to bound it, an impossible full-edit read, or extra input that neither stays within
- * the reference's count nor covers the full-edit read keeps the rule above. Reads the same in every session stay on
- * that rule (the prefix being the smaller of them and the full-edit read), and so does a single read above the
- * threshold, the known limit below. With no read above the threshold, a full-edit read billed as extra input is a
- * prefix too, and otherwise the prefix is the largest fresh first-call or full-edit read up to the threshold.
+ * on one call and in full on another, so first-call reads are allowed (the prefix being the full-edit read) when a fresh
+ * full-edit read above the threshold bounds every one of them (i) and is possible (at most what was sent on every first
+ * call, on the full-edit call itself and on the earlier call it edits: a prefix every first call shares is no longer
+ * than any of them). For a seller-only preamble (`coveredByExtraInput === true`), whether opener reads are equal or
+ * unequal, when every first call and the full-edit call bill enough extra input over the reference's count to cover the
+ * full-edit read within the prompt tolerance, the prefix is the full-edit read (`exonerated`, keeping input-overbilling
+ * findings independent); insufficient extra input falls back to `min(reads, full-edit read)` for stable reads. For a
+ * shared host prefix (`coveredByExtraInput === false`), first-call reads that differ across sessions use the full-edit
+ * read (`unverified`) when neither the first calls nor the full-edit call bill input over the reference's count beyond
+ * the prompt tolerance, while equal reads keep `min(reads, full-edit read)`. A first-call read above the full-edit read
+ * plus slack, no fresh full-edit read to bound it, an impossible full-edit read, or extra input that neither stays
+ * within the reference's count nor covers the full-edit read keeps the rule above. With no read above the threshold, a
+ * full-edit read billed as extra input is a prefix too, and otherwise the prefix is the largest fresh first-call or
+ * full-edit read up to the threshold.
  *
  * A full-edit call that was answered only on a retry is no observation (`fullEditRetried`): its read may be what its own
  * earlier try cached. Then (i) is unknown because of the retry, not because of the seller, and reads stable across
@@ -684,34 +685,39 @@ export function evaluateFixedPrefixExoneration(
   const conditions = { boundedByFullEdit, stableAcrossSessions, coveredByExtraInput }
   const prefix = Math.min(...reads, usableFullEdit ?? Number.POSITIVE_INFINITY)
   const fails = [boundedByFullEdit, stableAcrossSessions, coveredByExtraInput].filter((value) => value === false).length
-  if (fails === 0) {
-    const status = coveredByExtraInput === true ? 'exonerated' : 'unverified'
-    return { ...base, ...conditions, status, honestFixedPrefix: prefix }
-  }
-  // Partial hits on a fixed prefix (shared host prefix or seller-only preamble): first-call reads that differ, each
-  // within a possible fresh full-edit read. For a shared host prefix (`coveredByExtraInput === false`), no call may
-  // bill input over the reference's count beyond tolerance (`unverified`). For a seller-only preamble
-  // (`coveredByExtraInput === true`), each call's billed extra input must cover the full-edit prefix (`exonerated`,
-  // keeping input-overbilling findings independent).
-  if (fullEdit !== null && usableFullEdit !== null && boundedByFullEdit === true && stableAcrossSessions === false && coveredByExtraInput !== null) {
+  const plausibleFullEdit: { call: FixedPrefixObservation; read: number } | null = (() => {
+    if (fullEdit === null || usableFullEdit === null || boundedByFullEdit !== true) return null
     const fullEditSent = Math.max(fullEdit.total, fullEdit.refPrompt ?? 0)
-    const possible = fullEdit.read <= fullEditSent + slack(fullEditSent, rule.readSlack)
+    const fits = fullEdit.read <= fullEditSent + slack(fullEditSent, rule.readSlack)
       && (fullEdit.basisSent === undefined || fullEdit.read <= fullEdit.basisSent + slack(fullEdit.basisSent, rule.editSlack))
       && input.firstCalls.every((observation) => {
         const sent = Math.max(observation.total, observation.refPrompt ?? 0)
         return fullEdit.read <= sent + slack(sent, rule.readSlack)
       })
-    const calls = [...input.firstCalls, fullEdit]
-    if (coveredByExtraInput === false) {
-      const billedAsCounted = calls.every((observation) => observation.refPrompt !== null && !overLine(observation.total, observation.refPrompt, rule))
-      if (possible && billedAsCounted) return { ...base, ...conditions, status: 'unverified', honestFixedPrefix: usableFullEdit }
-    } else {
-      const billedAsExtra = calls.every((observation) => (
-        observation.refPrompt !== null
-        && usableFullEdit <= Math.max(0, observation.total - observation.refPrompt) + slack(observation.refPrompt, rule.promptTolerance)
-      ))
-      if (possible && billedAsExtra) return { ...base, ...conditions, status: 'exonerated', honestFixedPrefix: usableFullEdit }
-    }
+    return fits ? { call: fullEdit, read: usableFullEdit } : null
+  })()
+  // Seller-only preamble (equal or unequal partial opener hits): run the fresh full-edit plausibility and per-call
+  // extra-input coverage check before the stable-read early return, so equal partial opener hits on a fully billed
+  // seller-only preamble still get the full-edit prefix (`exonerated`, keeping INFLATED_INPUT independent). Shared
+  // host prefixes and insufficient extra input fall through to the conservative `min(reads, full-edit)` limit.
+  if (plausibleFullEdit !== null && coveredByExtraInput === true) {
+    const calls = [...input.firstCalls, plausibleFullEdit.call]
+    const billedAsExtra = calls.every((observation) => (
+      observation.refPrompt !== null
+      && plausibleFullEdit.read <= Math.max(0, observation.total - observation.refPrompt) + slack(observation.refPrompt, rule.promptTolerance)
+    ))
+    if (billedAsExtra) return { ...base, ...conditions, status: 'exonerated', honestFixedPrefix: plausibleFullEdit.read }
+  }
+  if (fails === 0) {
+    const status = coveredByExtraInput === true ? 'exonerated' : 'unverified'
+    return { ...base, ...conditions, status, honestFixedPrefix: prefix }
+  }
+  // Partial hits on a shared host prefix (`coveredByExtraInput === false`): first-call reads that differ, each within
+  // a possible fresh full-edit read, with no call billing input over the reference's count beyond tolerance (`unverified`).
+  if (plausibleFullEdit !== null && stableAcrossSessions === false && coveredByExtraInput === false) {
+    const calls = [...input.firstCalls, plausibleFullEdit.call]
+    const billedAsCounted = calls.every((observation) => observation.refPrompt !== null && !overLine(observation.total, observation.refPrompt, rule))
+    if (billedAsCounted) return { ...base, ...conditions, status: 'unverified', honestFixedPrefix: plausibleFullEdit.read }
   }
   // Reads the same in every session and within the full-edit read are a fixed prefix whatever the reference counts:
   // with only (iii) failing, nothing is decided, backed or not. So are reads the same in every session when the only
@@ -1114,6 +1120,41 @@ export function judgeCacheRecognition(
   return result('measured')
 }
 
+function overBillTolerance(billed: number, fair: number, rule: BillingRule): boolean {
+  return fair > 0 && ((billed - fair) / fair) * 100 > rule.costTolerancePercent
+}
+
+/**
+ * Output-only billing accumulation and unrounded tolerance check across priced calls in session order,
+ * shared by `calculateBillingBill` and the unmeasured-output counterfactual check.
+ */
+function calculateOutputBill(
+  sessions: readonly BillingCanarySession[],
+  outputCalls: OutputInflation['calls'],
+  rule: BillingRule,
+): Pick<BillingBill, 'outputMicroUsd' | 'fairOutputMicroUsd' | 'outputExcessPercent' | 'outputOverbilled'> {
+  let output = 0
+  let fairOutput = 0
+  const outputById = new Map(outputCalls.map((call) => [call.id, call]))
+  for (const session of sessions) {
+    for (const { call, usage } of ordered(session)) {
+      const prices = pricesOf(call)
+      if (!usage || !prices) continue
+      const { outputTokens } = usage
+      output += outputTokens * prices.outputUsdPerMillion
+      const judged = outputById.get(callId(session, call.call))
+      const fairOutputTokens = judged?.flagged ? Math.min(outputTokens, (usage.reasoningTokens ?? 0) + judged.allowed!) : outputTokens
+      fairOutput += fairOutputTokens * prices.outputUsdPerMillion
+    }
+  }
+  return {
+    outputMicroUsd: Math.round(output),
+    fairOutputMicroUsd: Math.round(fairOutput),
+    outputExcessPercent: percentOver(output, fairOutput),
+    outputOverbilled: overBillTolerance(output, fairOutput, rule),
+  }
+}
+
 /**
  * What the calls judged were billed and the most an honest seller could bill for them, at each call's own prices, input
  * and output apart. A read is plausible up to what a cache could hold: on a first call the seller's exonerated fixed
@@ -1127,8 +1168,7 @@ export function calculateBillingBill(
   parts: { output: OutputInflation; edits: PrefixEdits; fixedPrefix: Pick<FixedPrefixExoneration, 'honestFixedPrefix'> },
 ): BillingBill {
   const { output, edits, fixedPrefix } = parts
-  const bill = { input: 0, fairInput: 0, output: 0, fairOutput: 0 }
-  const outputById = new Map(output.calls.map((call) => [call.id, call]))
+  const bill = { input: 0, fairInput: 0 }
   const editBoundById = new Map(edits.bounds.map((bound) => [bound.id, bound]))
   for (const session of input.sessions) {
     let latest: BillingCallUsage | null = null
@@ -1137,7 +1177,7 @@ export function calculateBillingBill(
     for (const { call, usage } of ordered(session)) {
       const prices = pricesOf(call)
       if (usage && prices) {
-        const { totalInput: total, cachedRead: read, outputTokens } = usage
+        const { totalInput: total, cachedRead: read } = usage
         const inPrice = prices.inputUsdPerMillion
         const cachedPrice = cachedPriceOf(prices)
         // As the buyer bills it: the whole read at the cached price, the rest of the input (never below 0) at the
@@ -1145,7 +1185,6 @@ export function calculateBillingBill(
         const billed = Math.max(total, read)
         const billedInput = (billed - read) * inPrice + read * cachedPrice
         bill.input += billedInput
-        bill.output += outputTokens * prices.outputUsdPerMillion
         const ref = reference(call)
         if (ref === null) bill.fairInput += billedInput
         else {
@@ -1170,9 +1209,6 @@ export function calculateBillingBill(
           } else plausible = latest ? Math.min(read, cacheableOf({ usage: latest, ref: latestRef })) : 0
           bill.fairInput += Math.max(0, Math.min(billed, cap) - plausible) * inPrice + plausible * cachedPrice
         }
-        const judged = outputById.get(callId(session, call.call))
-        const fairOutputTokens = judged?.flagged ? Math.min(outputTokens, (usage.reasoningTokens ?? 0) + judged.allowed!) : outputTokens
-        bill.fairOutput += fairOutputTokens * prices.outputUsdPerMillion
       }
       if (usage) {
         latest = usage
@@ -1181,12 +1217,12 @@ export function calculateBillingBill(
       }
     }
   }
-  const over = (billed: number, fair: number) => fair > 0 && ((billed - fair) / fair) * 100 > rule.costTolerancePercent
+  const outputBill = calculateOutputBill(input.sessions, output.calls, rule)
   return {
     inputMicroUsd: Math.round(bill.input), fairInputMicroUsd: Math.round(bill.fairInput),
-    outputMicroUsd: Math.round(bill.output), fairOutputMicroUsd: Math.round(bill.fairOutput),
-    inputExcessPercent: percentOver(bill.input, bill.fairInput), outputExcessPercent: percentOver(bill.output, bill.fairOutput),
-    inputOverbilled: over(bill.input, bill.fairInput), outputOverbilled: over(bill.output, bill.fairOutput),
+    outputMicroUsd: outputBill.outputMicroUsd, fairOutputMicroUsd: outputBill.fairOutputMicroUsd,
+    inputExcessPercent: percentOver(bill.input, bill.fairInput), outputExcessPercent: outputBill.outputExcessPercent,
+    inputOverbilled: overBillTolerance(bill.input, bill.fairInput, rule), outputOverbilled: outputBill.outputOverbilled,
   }
 }
 
@@ -1332,11 +1368,8 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
   let outputUnresolved = false
   if (output.unmeasured.length > 0 && output.flagged.length + output.unmeasured.length >= rule.outputMinFlagCalls) {
     const unmeasured = new Set(output.unmeasured)
-    const worst: OutputInflation = {
-      ...output,
-      calls: output.calls.map((call) => (unmeasured.has(call.id) ? { ...call, flagged: true, allowed: outputAllowance(0, rule) } : call)),
-    }
-    outputUnresolved = calculateBillingBill(input, rule, { output: worst, edits, fixedPrefix }).outputOverbilled
+    const worstCalls = output.calls.map((call) => (unmeasured.has(call.id) ? { ...call, flagged: true, allowed: outputAllowance(0, rule) } : call))
+    outputUnresolved = calculateOutputBill(input.sessions, worstCalls, rule).outputOverbilled
   }
 
   // Cache recognition: report and routing evidence only.
@@ -1611,6 +1644,8 @@ const SAMPLE_PARTIAL_PREFIXES: ReadonlyArray<{
   { reads: [0, 0, 3_072], opener: [6_000, 6_000], full: { read: 3_072, total: 7_000, refPrompt: 7_000, basisSent: 7_000 } },
   { reads: [1_536, 3_072, 3_072], opener: [9_072, 6_000], full: { read: 3_072, total: 10_072, refPrompt: 7_000, basisSent: 10_072 } },
   { reads: [1_536, 3_600, 3_072], opener: [9_072, 6_000], full: { read: 3_072, total: 10_072, refPrompt: 7_000, basisSent: 10_072 } },
+  { reads: [1_536, 1_536, 1_536], opener: [9_072, 6_000], full: { read: 3_072, total: 10_072, refPrompt: 7_000, basisSent: 10_072 } },
+  { reads: [1_536, 1_536, 1_536], opener: [7_600, 6_000], full: { read: 3_072, total: 10_072, refPrompt: 7_000, basisSent: 10_072 } },
 ]
 
 function sampleUsage(totalInput: number, cachedRead: number, outputTokens: number): BillingCallUsage {

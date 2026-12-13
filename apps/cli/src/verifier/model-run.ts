@@ -28,8 +28,10 @@ import {
 } from '@antseed/fingerprints'
 import {
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
+  advertisedPeerDefaultPricing,
   decodeHttpRequest,
   decodeHttpResponse,
+  resolveAdvertisedSessionPricing,
   trustScore,
   type PeerInfo,
   type StoredResponseAuth,
@@ -661,8 +663,7 @@ function checkNativeBillingRoutePriceGate(
   witnessOnly = false,
 ): Extract<TargetEligibility, { eligible: false }> | null {
   const protocols = preferredBillingProtocols(peer, service)
-  const plan = planNativeBillingRoute(peer, service, protocols)
-  const nativeAdvertised = plan?.serviceId ? resolveProviderOffer(peer, plan.provider, plan.serviceId) : null
+  const { plan, offer: nativeAdvertised } = resolveNativeBillingOffer(peer, service, protocols)
   if (nativeAdvertised?.kind === 'invalid') {
     return {
       eligible: false,
@@ -775,6 +776,20 @@ export function eligibleExtension(
   if (!service) return null
   const match = classifyVerificationTargetServices(peer, [service], { ...policy, work: 'extension' })
   return match.eligible && match.service.toLowerCase() === service.toLowerCase() ? match : null
+}
+
+/**
+ * Classifies a scheduled target: an eligible exact-service close-call extension takes precedence
+ * over a full audit. `fullServices` is evaluated only when no eligible extension applies.
+ */
+export function classifyScheduledTarget(
+  peer: PeerInfo,
+  extensionService: string | null | undefined,
+  fullServices: () => readonly string[],
+  policy: VerificationTargetPolicy,
+): TargetEligibility {
+  return eligibleExtension(peer, extensionService, policy)
+    ?? classifyVerificationTargetServices(peer, fullServices(), { ...policy, work: 'full' })
 }
 
 /**
@@ -948,8 +963,8 @@ function providerOffersExactService(peer: PeerInfo, provider: string, serviceId:
 }
 
 /**
- * The buyer's peer-level default price, mirroring buyer-core's `peerDefaultPricing`: present when either input or
- * output default is set (the unset side defaults to 0), validated as an offer.
+ * The buyer's peer-level default price, derived via buyer-core's shared advertised-pricing helper
+ * (`advertisedPeerDefaultPricing`) and validated as an offer.
  */
 function buyerPeerDefaultOffer(
   peer: PeerInfo,
@@ -957,21 +972,15 @@ function buyerPeerDefaultOffer(
   | { kind: 'valid'; offer: TokenPricingUsdPerMillion }
   | { kind: 'invalid'; problem: string }
   | null {
-  if (peer.defaultInputUsdPerMillion == null && peer.defaultOutputUsdPerMillion == null) return null
-  const offer: TokenPricingUsdPerMillion = {
-    inputUsdPerMillion: peer.defaultInputUsdPerMillion ?? 0,
-    outputUsdPerMillion: peer.defaultOutputUsdPerMillion ?? 0,
-    ...(peer.defaultCachedInputUsdPerMillion !== undefined
-      ? { cachedInputUsdPerMillion: peer.defaultCachedInputUsdPerMillion }
-      : {}),
-  }
+  const offer = advertisedPeerDefaultPricing(peer)
+  if (!offer) return null
   return isValidOffer(offer) ? { kind: 'valid', offer } : { kind: 'invalid', problem: offerProblem(offer) }
 }
 
 /**
  * The buyer's session-map price for `serviceId` when `selectBillingRoute` has no route or leaves `tokenPricing` unset:
- * the last `providerPricing` entry listing `serviceId` by exact key (mirroring `BuyerPaymentNegotiator._buildPricingMap`),
- * else the buyer's peer-level default price.
+ * derived via buyer-core's shared `resolveAdvertisedSessionPricing` (last-provider-wins `providerPricing`, else peer
+ * defaults) and validated as an offer.
  */
 function resolveSessionMapOffer(
   peer: PeerInfo,
@@ -980,17 +989,9 @@ function resolveSessionMapOffer(
   | { kind: 'valid'; offer: TokenPricingUsdPerMillion }
   | { kind: 'invalid'; problem: string }
   | null {
-  let matched: TokenPricingUsdPerMillion | undefined
-  if (peer.providerPricing) {
-    for (const entry of Object.values(peer.providerPricing)) {
-      const servicePrice = ownValue(entry.services, serviceId)
-      if (servicePrice !== undefined) matched = servicePrice
-    }
-  }
-  if (matched !== undefined) {
-    return isValidOffer(matched) ? { kind: 'valid', offer: matched } : { kind: 'invalid', problem: offerProblem(matched) }
-  }
-  return buyerPeerDefaultOffer(peer)
+  const offer = resolveAdvertisedSessionPricing(peer, serviceId)
+  if (!offer) return null
+  return isValidOffer(offer) ? { kind: 'valid', offer } : { kind: 'invalid', problem: offerProblem(offer) }
 }
 
 /**
@@ -1088,19 +1089,22 @@ function planNativeBillingRoute(
 }
 
 /**
- * The offer the billing check's probes are dispatched to: the provider and service the buyer proxy plans for a pinned,
- * native-only request in the API the check chooses for the seller, read from the path the probes are sent on. Null
- * when no native route for an advertised service is planned. `protocols` are the APIs the seller advertises for the
- * service, when already read.
+ * The route and offer the billing check's probes are dispatched to: the provider and service the buyer proxy plans for
+ * a pinned, native-only request in the API the check chooses for the seller, read from the path the probes are sent
+ * on, together with that route's exact provider offer (null when no native route for an advertised service is planned).
+ * `protocols` are the APIs the seller advertises for the service, when already read.
  */
 function resolveNativeBillingOffer(
   peer: PeerInfo,
   service: string,
   protocols: readonly string[] = preferredBillingProtocols(peer, service),
-): ReturnType<typeof resolveProviderOffer> {
+): {
+  plan: ReturnType<typeof planNativeBillingRoute>
+  offer: ReturnType<typeof resolveProviderOffer>
+} {
   const plan = planNativeBillingRoute(peer, service, protocols)
-  if (!plan?.serviceId) return null
-  return resolveProviderOffer(peer, plan.provider, plan.serviceId)
+  const offer = plan?.serviceId ? resolveProviderOffer(peer, plan.provider, plan.serviceId) : null
+  return { plan, offer }
 }
 
 /**
@@ -1111,7 +1115,7 @@ function resolveNativeBillingOffer(
  */
 export function sellerOfferTerms(peer: PeerInfo, service: string): { protocols?: string[]; pricing?: TokenPricingUsdPerMillion } {
   const protocols = preferredBillingProtocols(peer, service)
-  const offer = resolveNativeBillingOffer(peer, service, protocols)
+  const offer = resolveNativeBillingOffer(peer, service, protocols).offer
     ?? resolvePlannedChatOffer(peer, service, service.trim().toLowerCase())
   return {
     ...(protocols.length > 0 ? { protocols } : {}),

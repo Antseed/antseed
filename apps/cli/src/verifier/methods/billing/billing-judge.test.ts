@@ -1314,10 +1314,10 @@ test('the fingerprint is JSON, deterministic, and pins what the judge decides on
   assert.deepEqual(prefixes.slice(-4, -2), [['none', 1_024], ['none', 0]])
   // Partial hits on a shared host prefix within the fresh full-edit read are allowed; an opener above it still fails.
   assert.deepEqual(prefixes.slice(-2), [['unverified', 3_072], ['failed', 0]])
-  // Each partial-hit guard on its own: accepted, equal reads on their own prefix, every guard that refuses, then seller-only preamble partial hits.
+  // Each partial-hit guard on its own: accepted, equal reads on their own prefix, every guard that refuses, then seller-only preamble partial hits (including equal partial openers).
   assert.deepEqual(fingerprint['partialPrefix'], [
     ['unverified', 3_072], ['unverified', 3_072], ['failed', 0], ['failed', 0], ['failed', 0], ['failed', 0], ['failed', 0], ['failed', 0], ['failed', 0],
-    ['exonerated', 3_072], ['failed', 0],
+    ['exonerated', 3_072], ['failed', 0], ['exonerated', 3_072], ['exonerated', 1_536],
   ])
   // Three votes off the reference that no group of two within the line of each other outnumbers: still backed;
   // unread votes that could overturn the tally leave it unbacked, while a single unread with no dissenters stays backed.
@@ -1878,4 +1878,80 @@ test('equal first-call reads keep the smaller of the reads and the full-edit rea
     assert.deepEqual(calls(judged, 'READ_PAST_EDIT'), ['x0#6'], label)
     assert.equal(judged.cache.verdict, 'impossible-usage', label)
   }
+})
+
+test('equal partial opener hits on a fully billed seller-only preamble use the fresh full-edit prefix and raise no READ_PAST_EDIT while insufficient extra input keeps the opener limit', () => {
+  const firstCalls = (reads: number[], extra: number) => reads.map((read, index) => ({ id: `g${index}#1`, read, total: 6_000 + extra, refPrompt: 6_000 }))
+  const fullEdit = (read: number, extra: number, basisExtra = extra) => ({
+    id: 'x0#6', read, total: 7_000 + extra, refPrompt: 7_000, basisSent: 7_000 + basisExtra,
+  })
+  // Equal partial opener hits (1,536 / 1,536 / 1,536) on a fully billed 3,072 seller-only preamble with fresh F = 3,072.
+  const exonerated = evaluateFixedPrefixExoneration({
+    firstCalls: firstCalls([1_536, 1_536, 1_536], 3_072),
+    fullEdit: fullEdit(3_072, 3_072),
+    refFirstCallCached: 0,
+    backed: true,
+  })
+  assert.equal(exonerated.coveredByExtraInput, true)
+  assert.equal(exonerated.status, 'exonerated')
+  assert.equal(exonerated.honestFixedPrefix, 3_072)
+
+  // Control: same equal partial opener reads (1,536 / 1,536 / 1,536) when opener extra input covers 1,536 but NOT F = 3,072 -> stays at 1,536.
+  const control = evaluateFixedPrefixExoneration({
+    firstCalls: firstCalls([1_536, 1_536, 1_536], 1_600),
+    fullEdit: fullEdit(3_072, 3_072),
+    refFirstCallCached: 0,
+    backed: true,
+  })
+  assert.equal(control.coveredByExtraInput, true)
+  assert.equal(control.status, 'exonerated')
+  assert.equal(control.honestFixedPrefix, 1_536)
+
+  // End-to-end judge regression: openers 1,536/1,536/1,536 on a 3,072 seller-only preamble, valid full edit (read 3,072)
+  // AND partial system edit (earlier prompt ref 7,000, unchanged refKept 4,000, read 7,072) -> NO READ_PAST_EDIT, NO FIRST_CALL_READ.
+  const preamble = 3_072
+  const base = runCanary(seller('C1'), { seed: 7 })
+  const withEqualPartialOpeners = {
+    ...base,
+    crowd: null,
+    sessions: base.sessions.map((session) => ({
+      ...session,
+      calls: session.calls.map((call) => {
+        if (!call.usage) return call
+        if (session.id === 'x0' && call.call === 2) {
+          const totalInput = 7_000 + preamble
+          const cachedRead = Math.min(totalInput, call.usage.cachedRead + preamble)
+          return { ...call, refPrompt: 7_000, usage: { ...call.usage, totalInput, cachedRead } }
+        }
+        if (session.id === 'x0' && call.call === 5 && call.edit) {
+          const totalInput = 7_000 + preamble
+          return {
+            ...call,
+            refPrompt: 7_000,
+            edit: { ...call.edit, of: 2, kept: 4_000 / 7_000, refKept: 4_000 },
+            usage: { ...call.usage, totalInput, cachedRead: 7_072 },
+          }
+        }
+        if (session.id === 'x0' && call.call === 6 && call.edit) {
+          const totalInput = 7_000 + preamble
+          return {
+            ...call,
+            refPrompt: 7_000,
+            edit: { ...call.edit, of: 2, kept: 0, refKept: 0 },
+            usage: { ...call.usage, totalInput, cachedRead: preamble },
+          }
+        }
+        const totalInput = call.usage.totalInput + preamble
+        const cachedRead = call.call === 1 ? 1_536 : Math.min(totalInput, call.usage.cachedRead + preamble)
+        return { ...call, usage: { ...call.usage, totalInput, cachedRead } }
+      }),
+    })),
+  }
+  const judged = judgeBillingCanary(withEqualPartialOpeners)
+  assert.equal(judged.fixedPrefix.status, 'exonerated', JSON.stringify(judged.fixedPrefix))
+  assert.equal(judged.fixedPrefix.honestFixedPrefix, preamble, JSON.stringify(judged.fixedPrefix))
+  assert.deepEqual(calls(judged, 'READ_PAST_EDIT'), [], JSON.stringify(judged.findings))
+  assert.ok(!codes(judged).has('FIRST_CALL_READ'), JSON.stringify(judged.findings))
+  assert.ok(!judged.diffFindings.includes('READ_PAST_EDIT'), JSON.stringify(judged.diffFindings))
+  assert.notEqual(judged.outcome, 'flag', `unbacked seller-only preamble must not trigger uncorroborated cache flag: ${judged.reason}`)
 })

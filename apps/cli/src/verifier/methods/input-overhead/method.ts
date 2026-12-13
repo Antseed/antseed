@@ -88,10 +88,11 @@ export const INPUT_OVERHEAD_CHECK: RecordCheck<'inputOverhead'> = {
   // The input overhead check of this model's sellers (`createInputOverheadScreen`): its long text is written and
   // measured on the reference once, and its crowd is every seller of the model the buyer would audit, as for the pre-check.
   forRun: () => ({ model, sellers, seller, reference, limiters, report }) => createInputOverheadScreen<KbfReferenceV1>({
+    model,
     sellers,
     ...seller,
     onFailure: (summary) => report.warn(`${model}: input overhead: ${summary}`),
-    onRawFailure: (detail) => debugFailureDetail(`${model}: input overhead`, detail),
+    onDebugFailure: (detail) => debugFailureDetail(`${model}: input overhead`, detail),
     onUnbacked: (crowd, count, includesAudited) => {
       // The audited seller's own count is in the crowd only when it was over the line: the others are the rest.
       const own = includesAudited ? 1 : 0
@@ -109,7 +110,7 @@ export const INPUT_OVERHEAD_CHECK: RecordCheck<'inputOverhead'> = {
     reference: async (bank) => {
       const measured = await measureInputOverheadReference({
         ask: (contents, signal) => reference.inputTokens(bank, contents, { maxTokens: INPUT_OVERHEAD_RULE.maxTokens, signal, limiter: limiters.reference }),
-        onRawFailure: (detail) => debugFailureDetail(`${model}: input overhead`, detail),
+        onDebugFailure: (detail) => debugFailureDetail(`${model}: input overhead`, detail),
       })
       if (measured.count === null) {
         report.warn(`${model}: the input overhead check has no reference this run (${measured.failure}); its sellers are judged on the other tests`)

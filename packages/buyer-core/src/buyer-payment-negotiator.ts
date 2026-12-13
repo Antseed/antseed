@@ -33,6 +33,7 @@ import {
 import { classifyOnChainChannel, type OnChainChannelState } from './channel-session-state.js';
 import { closedOnChain, reconcileStoredChannels, type ChannelReconcileResult } from './channel-reconcile.js';
 import { peerIdToAddress } from '@antseed/protocol/peer-id';
+import { advertisedPeerDefaultPricing, buildAdvertisedServicePricingMap } from './advertised-pricing.js';
 import { debugLog, debugWarn } from './debug.js';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
@@ -1551,14 +1552,7 @@ export class BuyerPaymentNegotiator {
   }
 
   private _peerDefaultPricing(peer: BuyerPeerView): ServicePricing | undefined {
-    if (peer.defaultInputUsdPerMillion == null && peer.defaultOutputUsdPerMillion == null) {
-      return undefined;
-    }
-    return {
-      inputUsdPerMillion: peer.defaultInputUsdPerMillion ?? 0,
-      outputUsdPerMillion: peer.defaultOutputUsdPerMillion ?? 0,
-      cachedInputUsdPerMillion: peer.defaultCachedInputUsdPerMillion,
-    };
+    return advertisedPeerDefaultPricing(peer);
   }
 
   /**
@@ -1567,31 +1561,16 @@ export class BuyerPaymentNegotiator {
    * not just the one that triggered the 402.
    */
   private _buildPricingMap(peer: BuyerPeerView): { defaults: ServicePricing; services: Record<string, ServicePricing> } | undefined {
-    const defaults: ServicePricing = {
-      inputUsdPerMillion: peer.defaultInputUsdPerMillion ?? 0,
-      outputUsdPerMillion: peer.defaultOutputUsdPerMillion ?? 0,
+    const defaults: ServicePricing = advertisedPeerDefaultPricing(peer) ?? {
+      inputUsdPerMillion: 0,
+      outputUsdPerMillion: 0,
       cachedInputUsdPerMillion: peer.defaultCachedInputUsdPerMillion,
     };
     if (defaults.inputUsdPerMillion === 0 && defaults.outputUsdPerMillion === 0 && !peer.providerPricing) {
       return undefined;
     }
 
-    const services: Record<string, ServicePricing> = {};
-    if (peer.providerPricing) {
-      for (const entry of Object.values(peer.providerPricing)) {
-        if (entry.services) {
-          for (const [serviceName, sp] of Object.entries(entry.services)) {
-            services[serviceName] = {
-              inputUsdPerMillion: sp.inputUsdPerMillion,
-              outputUsdPerMillion: sp.outputUsdPerMillion,
-              cachedInputUsdPerMillion: sp.cachedInputUsdPerMillion,
-            };
-          }
-        }
-      }
-    }
-
-    return { defaults, services };
+    return { defaults, services: buildAdvertisedServicePricingMap(peer.providerPricing) };
   }
 
   private async _negotiatePayment(peer: BuyerPeerView, conn: BuyerConnection): Promise<void> {

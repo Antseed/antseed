@@ -485,10 +485,11 @@ const SAMPLE_VERDICTS: ReadonlyArray<readonly [
   // The input overhead check is flag-only: its flag is a DIFF, its no result never blocks a SAME.
   [[['tokens', 'pass'], ['input-overhead', 'flag'], ['kbf', 'pass']], 'SAME', null, false, []],
   [[['tokens', 'pass'], ['input-overhead', 'inconclusive'], ['kbf', 'pass']], 'SAME', null, false, []],
-  // A confirmation of it: flagged again is a DIFF, passed a SAME, and undecided beside questions that did not decide or
-  // another test's flag is UNDETERMINED.
+  // A confirmation of it: flagged again is a DIFF, corroborated pass is a SAME, and undecided (including a crowdless
+  // clean repeat beside SAME questions) is UNDETERMINED rather than falling back to questions-only SAME.
   [[['tokens', 'pass'], ['input-overhead', 'flag'], ['kbf', 'pass']], 'SAME', ['input-overhead'], false, []],
   [[['tokens', 'pass'], ['input-overhead', 'pass'], ['kbf', 'pass']], 'SAME', ['input-overhead'], false, []],
+  [[['tokens', 'pass'], ['input-overhead', 'inconclusive'], ['kbf', 'pass']], 'SAME', ['input-overhead'], false, []],
   [[['tokens', 'pass'], ['input-overhead', 'inconclusive'], ['kbf', 'inconclusive']], 'UNDETERMINED', ['input-overhead'], false, []],
   [[['tokens', 'flag'], ['input-overhead', 'inconclusive'], ['kbf', 'pass']], 'SAME', ['input-overhead'], false, []],
   // The billing check is flag-only too: its flag is a DIFF, its no result never blocks a SAME, and a confirmation of it

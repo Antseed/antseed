@@ -119,19 +119,21 @@ export const BILLING_CHECK: RecordCheck<'billing'> = {
     }
     const { spendReader, ...sellerInput } = seller
     return createBillingScreen<KbfReferenceV1>({
+      model,
       sellers: env.billingSellers ?? env.sellers,
       ...sellerInput,
       spendReader: spendReader ?? null,
       spendTag: verifierSpendTag(run.runId),
       askAnswers: ask,
       onFailure: (summary) => report.warn(`${model}: billing: ${summary}`),
-      onRawFailure: (detail) => debugFailureDetail(`${model}: billing`, detail),
+      onDebugFailure: (detail) => debugFailureDetail(`${model}: billing`, detail),
       onUnbacked: (_crowd, count) => report.warn(`${model}: a seller's billing accusation rests on the reference's count of ${count} input tokens for the `
         + 'billing canary\'s first call, which the model\'s other sellers do not decisively back; such a seller is judged on the other tests.'),
-      reference: async (bank) => {
+      reference: async (bank, sanitizeProvider) => {
         const measured = await measureBillingReference({
           ask: ask(bank),
-          onRawFailure: (detail) => debugFailureDetail(`${model}: billing`, detail),
+          sanitizeProvider,
+          onDebugFailure: (detail) => debugFailureDetail(`${model}: billing`, detail),
         })
         report.reference('billing', measured)
         if (measured.count === null) {

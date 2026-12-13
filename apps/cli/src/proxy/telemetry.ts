@@ -1,4 +1,4 @@
-import { computeCostUsdc, isExposedResponseHeader, selectBillingRoute, usageForBilling, type PeerInfo, type SelectedBillingRoute, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
+import { computeCostUsdc, isExposedResponseHeader, isRequestFreeByPrice, resolveAdvertisedSessionPricing, selectBillingRoute, usageForBilling, type PeerInfo, type SelectedBillingRoute, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { pickProviderForPeer } from './routing.js'
 import { extractRequestedService } from './request-utils.js'
@@ -106,33 +106,15 @@ function toResolvedPricing(pricing: SelectedBillingRoute['tokenPricing']): Resol
 }
 
 function resolveSessionFallbackPricing(peer: PeerInfo, service: string | null): ResolvedPricing {
-  // Matches BuyerPaymentNegotiator._buildPricingMap + BuyerPaymentManager.getSessionPricing +
-  // _peerDefaultPricing: last providerPricing entry defining the exact service, else peer defaults.
-  if (service && peer.providerPricing) {
-    let sessionServicePricing: SelectedBillingRoute['tokenPricing']
-    for (const entry of Object.values(peer.providerPricing)) {
-      const candidate = entry.services && Object.hasOwn(entry.services, service) ? entry.services[service] : undefined
-      if (candidate) sessionServicePricing = candidate
-    }
-    if (sessionServicePricing) {
-      return toResolvedPricing(sessionServicePricing)
-    }
-  }
-  if (peer.defaultInputUsdPerMillion == null && peer.defaultOutputUsdPerMillion == null) {
-    return toResolvedPricing(undefined)
-  }
-  return toResolvedPricing({
-    inputUsdPerMillion: peer.defaultInputUsdPerMillion ?? 0,
-    outputUsdPerMillion: peer.defaultOutputUsdPerMillion ?? 0,
-    cachedInputUsdPerMillion: peer.defaultCachedInputUsdPerMillion,
-  })
+  return toResolvedPricing(resolveAdvertisedSessionPricing(peer, service))
 }
 
 /**
  * Resolves the provider, token tariff, and unit-pricing flag from the same
- * buyer-core billing route (`selectBillingRoute`) that meters the request, so
- * telemetry never diverges from signed spend (e.g., mixed-case provider keys
- * or case-twin providers falling back to buyer-core's session pricing map).
+ * buyer-core billing route (`selectBillingRoute`) and free-by-price gate
+ * (`isRequestFreeByPrice`) that meter the request, so telemetry never diverges
+ * from signed spend (e.g., mixed-case provider keys, free pinned case-twin
+ * providers, or session-map fallbacks).
  */
 function resolveTelemetryBilling(peer: PeerInfo, request: SerializedHttpRequest): {
   provider: string
@@ -153,9 +135,16 @@ function resolveTelemetryBilling(peer: PeerInfo, request: SerializedHttpRequest)
     }
   }
   const provider = findAdvertisedProvider(peer, pickProviderForPeer(peer, request))
-  // When `service` is known and `selectBillingRoute` returned null (for instance, case-twin
-  // providers where the first match omits `service`), buyer-core meters through the session
-  // pricing map then peer defaults — never the unmatched provider's defaults.
+  // When `selectBillingRoute` is null, mirror the buyer request handler's own free-by-price
+  // decision before falling back to the session pricing map (only negotiated for paid requests).
+  if (service && isRequestFreeByPrice(peer, request)) {
+    return {
+      provider,
+      service,
+      pricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: null },
+      unitPriced: false,
+    }
+  }
   const pricing = service
     ? resolveSessionFallbackPricing(peer, service)
     : (() => {

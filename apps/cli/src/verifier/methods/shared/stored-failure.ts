@@ -1,22 +1,34 @@
 import { debugWarn } from '@antseed/node'
-import { sanitizeOutcomeSummary } from '../../outcome-reason.js'
 import { asError } from '../../utils.js'
 import { REFERENCE_ROUTE_AMBIGUOUS } from '../tokens/tokenizer-precheck.js'
 import type { SignedSellerRequestV1 } from './signed-seller-request.js'
 
 /**
- * Failure categories and validated HTTP statuses stored in input-overhead and billing evidence records.
- * Default warnings (`onFailure`) receive only the allowlisted category or validated HTTP status plus
- * locally generated context; raw request and transport error text goes only to explicit debug logging
- * (`onRawFailure` / `debugFailureDetail`), never to default warnings or evidence.
+ * Failure categories, validated HTTP statuses, and opaque provider labels stored in input-overhead
+ * and billing evidence records. Default warnings (`onFailure`) and debug diagnostics
+ * (`onDebugFailure` / `debugFailureDetail`) emit only structured, allowlisted fields — never raw
+ * upstream error bodies, exception messages, or upstream provider strings.
  */
+
+export interface FailureDebugDetail {
+  /** Locally generated call/site identifier (e.g. `reference`, `seller <peer> ask#1`, `crowd <peer>`). */
+  callId?: string
+  /** Allowlisted failure category or structural verifier failure. */
+  category: string
+  /** Validated integer HTTP status in 100..599, when present. */
+  httpStatus?: number | null
+  /** Safe error name matching `/^[A-Z][A-Za-z0-9_]{0,40}$/`, when present. */
+  errorName?: string | null
+  /** Safe error code matching `/^[A-Z][A-Za-z0-9_]{0,40}$/`, when present. */
+  errorCode?: string | null
+}
 
 export interface FailureLogOptions {
   /** Receives only allowlisted categories / validated HTTP statuses with local context, safe for default warnings. */
   onFailure?: (summary: string) => void
-  /** Receives credential-scrubbed raw error text for Antseed's debug channel (`ANTSEED_DEBUG` / `DEBUG`) only; never in default warnings or evidence. */
-  onRawFailure?: (detail: string) => void
-  /** Context prefix for warning and debug log lines (check, seller label, call id). */
+  /** Receives structured failure diagnostics for Antseed's debug channel (`ANTSEED_DEBUG` / `DEBUG`) only; never raw upstream bodies or exception text. */
+  onDebugFailure?: (detail: FailureDebugDetail) => void
+  /** Context prefix / local call identifier for warning and debug log lines (check, seller label, call id). */
   label?: string
 }
 
@@ -24,6 +36,12 @@ export interface SanitizeFailureOptions extends FailureLogOptions {
   /** Whether the audit or request stop signal was already aborted. */
   stopped?: boolean
 }
+
+/** Fixed reference failure category when reference asks answered from more than one provider. */
+export const REFERENCE_MULTIPLE_PROVIDERS = 'the reference answered from more than one provider'
+
+const SAFE_ERROR_TOKEN = /^[A-Z][A-Za-z0-9_]{0,40}$/
+const SAFE_CALL_ID = /^[A-Za-z0-9][A-Za-z0-9_.# -]{0,79}$/
 
 const RESPONSE_AUTH_CODES: ReadonlySet<string> = new Set([
   'request_hash_mismatch',
@@ -70,6 +88,7 @@ const STRUCTURAL_SELLER_FAILURES: ReadonlySet<string> = new Set([
 
 const STRUCTURAL_REFERENCE_FAILURES: ReadonlySet<string> = new Set([
   REFERENCE_ROUTE_AMBIGUOUS,
+  REFERENCE_MULTIPLE_PROVIDERS,
   'the reference reported no input tokens',
   'the reference reported no input tokens on an ask',
   'the reference endpoint reported no input tokens',
@@ -102,10 +121,73 @@ export function validHttpStatus(status: unknown): number | null {
   return typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599 ? status : null
 }
 
+/** Whether a string is a safe error name/code identifier for structured debug output. */
+function safeErrorToken(value: unknown): string | null {
+  return typeof value === 'string' && SAFE_ERROR_TOKEN.test(value) ? value : null
+}
+
+/** Whether a string is a safe local call identifier for structured debug output. */
+function safeCallId(value: unknown): string | null {
+  return typeof value === 'string' && SAFE_CALL_ID.test(value) ? value : null
+}
+
+/**
+ * Per-measurement provider label sanitizer mapping every distinct non-null upstream provider string
+ * to a deterministic opaque label (`provider-1`, `provider-2`, ...) assigned by first appearance.
+ */
+export interface ProviderLabelSanitizer {
+  (provider: string | null | undefined): string | null
+  /** Whether `label` is an opaque label already emitted by this sanitizer instance. */
+  isEmitted(label: string): boolean
+}
+
+/**
+ * Creates a per-measurement provider label sanitizer: replaces every non-null upstream provider
+ * label with an opaque `provider-1`, `provider-2`, ... label assigned by first appearance, so no
+ * raw upstream provider text is stored while equal raw values always map to equal stored labels
+ * and replay equality still holds.
+ */
+export function createProviderLabelSanitizer(): ProviderLabelSanitizer {
+  const opaque = new Map<string, string>()
+  const emitted = new Set<string>()
+  let nextId = 0
+  const sanitize = ((provider: string | null | undefined): string | null => {
+    if (provider === null || provider === undefined) return null
+    const existing = opaque.get(provider)
+    if (existing !== undefined) return existing
+    nextId += 1
+    const label = `provider-${nextId}`
+    opaque.set(provider, label)
+    emitted.add(label)
+    return label
+  }) as ProviderLabelSanitizer
+  sanitize.isEmitted = (label: string): boolean => emitted.has(label)
+  return sanitize
+}
+
 /** Parses a leading validated HTTP status from a verifier or endpoint failure message. */
 function parseHttpStatusFromText(text: string): number | null {
   const match = HTTP_STATUS_PREFIX.exec(text.trim())
   return match ? validHttpStatus(Number(match[1])) : null
+}
+
+/** Whether a failure category string is one of this module's allowlisted categories or structural messages. */
+function isAllowlistedFailureCategory(value: string): boolean {
+  if (
+    FAILURE_CATEGORIES.has(value)
+    || STRUCTURAL_SELLER_FAILURES.has(value)
+    || STRUCTURAL_REFERENCE_FAILURES.has(value)
+    || RESPONSE_AUTH_CODES.has(value)
+    || STRUCTURAL_RESPONSE_AUTH_FAILURES.has(value)
+  ) {
+    return true
+  }
+  return /^(?:the (?:seller|reference) answered HTTP|HTTP) [1-5]\d{2}$/.test(value)
+    || /^the reference could not be asked: (?:connection failed|the request timed out|the request was aborted|the audit was stopped|rate limited|payment lock timeout|request failed)$/.test(value)
+    || /^ResponseAuth was not persisted within \d{1,9}ms$/.test(value)
+    || /^the reference did not answer within \d{1,9}ms$/.test(value)
+    || /^the reference was asked \d{1,4} of \d{1,4} times$/.test(value)
+    || /^the reference did not agree with itself \(\d+(?:, \d+)*\)$/.test(value)
 }
 
 /** Emits an allowlisted failure summary to default warning callbacks only (never raw upstream text). */
@@ -114,19 +196,41 @@ export function logFailure(options: FailureLogOptions | undefined, summary: stri
   options.onFailure(options.label ? `${options.label}: ${summary}` : summary)
 }
 
-/** Emits raw error text to explicit debug callbacks only, with credentials scrubbed. */
-export function logRawFailure(options: FailureLogOptions | undefined, raw: string): void {
-  if (!options?.onRawFailure) return
-  const cleaned = sanitizeOutcomeSummary(raw)
-  if (!cleaned) return
-  options.onRawFailure(options.label ? `${options.label}: ${cleaned}` : cleaned)
+/** Emits only structured, validated failure fields to explicit debug callbacks (never raw upstream text). */
+function logDebugFailure(options: FailureLogOptions | undefined, detail: Omit<FailureDebugDetail, 'callId'>): void {
+  if (!options?.onDebugFailure) return
+  const callId = safeCallId(options.label)
+  const category = isAllowlistedFailureCategory(detail.category) ? detail.category : 'request failed'
+  const httpStatus = validHttpStatus(detail.httpStatus)
+  const errorName = safeErrorToken(detail.errorName)
+  const errorCode = safeErrorToken(detail.errorCode)
+  options.onDebugFailure({
+    ...(callId !== null ? { callId } : {}),
+    category,
+    ...(httpStatus !== null ? { httpStatus } : {}),
+    ...(errorName !== null ? { errorName } : {}),
+    ...(errorCode !== null ? { errorCode } : {}),
+  })
 }
 
-/** Emits credential-scrubbed failure detail to Antseed's debug channel (`ANTSEED_DEBUG` / `DEBUG`) only (silent by default). */
-export function debugFailureDetail(prefix: string, detail: string): void {
-  const cleaned = sanitizeOutcomeSummary(detail)
-  if (!cleaned) return
-  debugWarn(`[verifier] ${prefix}: ${cleaned}`)
+/**
+ * Emits structured failure diagnostics (check label, validated local call ID, allowlisted category,
+ * validated HTTP status `100..599`, and safe error name/code matching `/^[A-Z][A-Za-z0-9_]{0,40}$/`)
+ * to Antseed's debug channel (`ANTSEED_DEBUG` / `DEBUG`) only. Never logs upstream bodies or exception text.
+ */
+export function debugFailureDetail(checkLabel: string, detail: FailureDebugDetail): void {
+  const callId = safeCallId(detail.callId)
+  const category = isAllowlistedFailureCategory(detail.category) ? detail.category : 'request failed'
+  const httpStatus = validHttpStatus(detail.httpStatus)
+  const errorName = safeErrorToken(detail.errorName)
+  const errorCode = safeErrorToken(detail.errorCode)
+  const parts: string[] = []
+  if (callId !== null) parts.push(`call=${callId}`)
+  parts.push(`category=${category}`)
+  if (httpStatus !== null) parts.push(`http=${httpStatus}`)
+  if (errorName !== null) parts.push(`name=${errorName}`)
+  if (errorCode !== null) parts.push(`code=${errorCode}`)
+  debugWarn(`[verifier] ${checkLabel}: ${parts.join(' ')}`)
 }
 
 /** Collects raw text, error names, error codes and any validated HTTP status from an error and its cause chain. */
@@ -217,7 +321,7 @@ export function sanitizeResponseAuthFailure(value: string | null): string | null
 /**
  * Sanitizes a seller request record in place for compat-6 evidence storage: validates `statusCode`,
  * replaces raw HTTP error bodies and raw transport errors with allowlisted failure categories, and
- * forwards raw failure text only to `options.onRawFailure`.
+ * emits only structured diagnostics to `options.onDebugFailure`.
  */
 export function sanitizeSellerRequest<Request extends SignedSellerRequestV1>(
   record: Request,
@@ -226,15 +330,15 @@ export function sanitizeSellerRequest<Request extends SignedSellerRequestV1>(
   const validatedStatus = validHttpStatus(record.statusCode)
   record.statusCode = validatedStatus
 
-  let loggedAuthRaw = false
+  let loggedAuthDebug = false
   const rawAuthFailure = record.responseAuth?.failureReason ?? null
   if (record.responseAuth) {
     let auth = record.responseAuth
     if (auth.failureReason !== null) {
       const safeAuth = sanitizeResponseAuthFailure(auth.failureReason)
       if (safeAuth !== auth.failureReason) {
-        logRawFailure(options, auth.failureReason)
-        loggedAuthRaw = true
+        logDebugFailure(options, { category: safeAuth ?? 'ResponseAuth is not verified', httpStatus: validatedStatus !== 200 ? validatedStatus : null })
+        loggedAuthDebug = true
         auth = { ...auth, failureReason: safeAuth }
       }
     }
@@ -245,7 +349,7 @@ export function sanitizeSellerRequest<Request extends SignedSellerRequestV1>(
       && authRecord.verificationError !== 'ResponseAuth is not verified'
       && !RESPONSE_AUTH_CODES.has(authRecord.verificationError)
     ) {
-      logRawFailure(options, authRecord.verificationError)
+      logDebugFailure(options, { category: 'ResponseAuth is not verified', httpStatus: validatedStatus !== 200 ? validatedStatus : null })
       auth = { ...auth, record: { ...authRecord, verificationError: 'ResponseAuth is not verified' } }
     }
     record.responseAuth = auth
@@ -254,6 +358,7 @@ export function sanitizeSellerRequest<Request extends SignedSellerRequestV1>(
   if (record.failureReason === null) return record
   const raw = record.failureReason
   let safe: string
+  let httpStatus: number | null = validatedStatus !== 200 ? validatedStatus : null
   if (STRUCTURAL_SELLER_FAILURES.has(raw)) {
     safe = raw
   } else if (raw.startsWith('the verifier does not probe the path')) {
@@ -262,11 +367,13 @@ export function sanitizeSellerRequest<Request extends SignedSellerRequestV1>(
     safe = raw
   } else if (raw.startsWith('the seller answered HTTP ')) {
     const status = parseHttpStatusFromText(raw) ?? (validatedStatus !== 200 ? validatedStatus : null)
+    httpStatus = status
     safe = status !== null ? `the seller answered HTTP ${status}` : 'request failed'
   } else if (rawAuthFailure !== null && raw === rawAuthFailure) {
     safe = sanitizeResponseAuthFailure(raw) ?? 'ResponseAuth is not verified'
   } else if (/^request failed:\s*/i.test(raw)) {
     const inner = raw.replace(/^request failed:\s*/i, '')
+    httpStatus = parseHttpStatusFromText(inner) ?? httpStatus
     safe = classifyFailureCategory({ text: inner, stopped: options?.stopped, side: 'seller' })
   } else if (
     RESPONSE_AUTH_CODES.has(raw)
@@ -274,6 +381,7 @@ export function sanitizeSellerRequest<Request extends SignedSellerRequestV1>(
   ) {
     safe = sanitizeResponseAuthFailure(raw) ?? 'ResponseAuth is not verified'
   } else {
+    httpStatus = parseHttpStatusFromText(raw) ?? httpStatus
     safe = classifyFailureCategory({
       text: raw,
       status: validatedStatus !== 200 ? validatedStatus : null,
@@ -283,18 +391,12 @@ export function sanitizeSellerRequest<Request extends SignedSellerRequestV1>(
   }
   if (safe !== raw) {
     logFailure(options, safe)
-    if (!(loggedAuthRaw && raw === rawAuthFailure)) logRawFailure(options, raw)
+    if (!(loggedAuthDebug && raw === rawAuthFailure)) {
+      logDebugFailure(options, { category: safe, httpStatus })
+    }
     record.failureReason = safe
   }
   return record
-}
-
-/** Structural multi-provider message derived directly from stored reference asks, or null when fewer than two providers answered. */
-function multiProviderFailure(asks: ReadonlyArray<{ provider: string | null }> | undefined): string | null {
-  if (!asks || asks.length === 0) return null
-  const providers = [...new Set(asks.map((ask) => ask.provider))]
-  if (providers.length <= 1) return null
-  return `the reference answered from more than one provider (${providers.map((provider) => provider ?? 'unnamed').join(', ')})`
 }
 
 /**
@@ -303,7 +405,7 @@ function multiProviderFailure(asks: ReadonlyArray<{ provider: string | null }> |
  */
 export function sanitizeReferenceFailure(
   value: string | null,
-  options?: SanitizeFailureOptions & { asks?: ReadonlyArray<{ provider: string | null }> },
+  options?: SanitizeFailureOptions,
 ): string | null {
   if (value === null) return null
   const trimmed = value.trim()
@@ -314,9 +416,6 @@ export function sanitizeReferenceFailure(
   const askedCount = /^the reference was asked (\d{1,4}) of (\d{1,4}) times$/.exec(trimmed)
   if (askedCount) return `the reference was asked ${Number(askedCount[1])} of ${Number(askedCount[2])} times`
   if (/^the reference did not agree with itself \(\d+(?:, \d+)*\)$/.test(trimmed)) return trimmed
-  const expectedMultiProvider = multiProviderFailure(options?.asks)
-  if (expectedMultiProvider !== null && trimmed === expectedMultiProvider) return trimmed
-  if (/^the reference answered from more than one provider \([A-Za-z0-9._\-\s,/+]+\)$/.test(trimmed)) return trimmed
   const answeredHttp = /^the reference answered HTTP ([1-5]\d{2})$/.exec(trimmed)
   if (answeredHttp) {
     const status = validHttpStatus(Number(answeredHttp[1]))
@@ -326,14 +425,18 @@ export function sanitizeReferenceFailure(
     return trimmed
   }
   let safe: string
-  if (/^reference endpoint returned no text content(?::|$)/i.test(trimmed)) {
+  let httpStatus: number | null = null
+  if (/^the reference answered from more than one provider(?:\s*\(|$)/.test(trimmed)) {
+    safe = REFERENCE_MULTIPLE_PROVIDERS
+  } else if (/^reference endpoint returned no text content(?::|$)/i.test(trimmed)) {
     safe = 'the reference returned no text content'
   } else {
+    httpStatus = parseHttpStatusFromText(trimmed)
     safe = classifyFailureCategory({ text: trimmed, stopped: options?.stopped, side: 'reference' })
   }
   if (safe !== trimmed) {
     logFailure(options, safe)
-    logRawFailure(options, value)
+    logDebugFailure(options, { category: safe, httpStatus })
   }
   return safe
 }
@@ -343,48 +446,54 @@ export function sanitizeReferenceFailure(
  * untouched when it already has a count or no failure string, otherwise replaces only its `failure`.
  */
 export function sanitizeFailedReference<
-  T extends { count: number | null; failure: string | null; asks: readonly { provider: string | null }[] },
+  T extends { count: number | null; failure: string | null },
 >(
   reference: T,
-  options?: Pick<FailureLogOptions, 'onFailure' | 'onRawFailure' | 'label'>,
+  options?: Pick<FailureLogOptions, 'onFailure' | 'onDebugFailure' | 'label'>,
 ): T {
   if (reference.count !== null || reference.failure === null) return reference
-  const failure = sanitizeReferenceFailure(reference.failure, {
-    ...options,
-    asks: reference.asks,
-  })
+  const failure = sanitizeReferenceFailure(reference.failure, options)
   return failure === reference.failure ? reference : { ...reference, failure }
 }
 
 /**
  * Sanitizes a thrown reference-ask error into either a validated HTTP status or
  * `the reference could not be asked: <category>`, while sending the category to `options.onFailure`
- * and the raw error text only to `options.onRawFailure`.
+ * and structured fields only to `options.onDebugFailure`.
  */
 export function sanitizeReferenceError(error: unknown, options?: SanitizeFailureOptions): string {
   const { text, names, codes, status } = inspectError(error)
-  logRawFailure(options, text)
+  const httpStatus = validHttpStatus(status) ?? parseHttpStatusFromText(text)
   let safe: string
   if (/^reference endpoint returned no text content(?::|$)/i.test(text.trim())) {
     safe = 'the reference returned no text content'
+  } else if (httpStatus !== null) {
+    safe = `the reference answered HTTP ${httpStatus}`
   } else {
-    const httpStatus = validHttpStatus(status) ?? parseHttpStatusFromText(text)
-    if (httpStatus !== null) {
-      safe = `the reference answered HTTP ${httpStatus}`
-    } else {
-      const category = classifyFailureCategory({ text, names, codes, status: null, stopped: options?.stopped, side: 'reference' })
-      safe = `the reference could not be asked: ${category}`
-    }
+    const category = classifyFailureCategory({ text, names, codes, status: null, stopped: options?.stopped, side: 'reference' })
+    safe = `the reference could not be asked: ${category}`
   }
   logFailure(options, safe)
+  logDebugFailure(options, {
+    category: safe,
+    httpStatus,
+    errorName: names.find((name) => SAFE_ERROR_TOKEN.test(name)) ?? null,
+    errorCode: codes.find((code) => SAFE_ERROR_TOKEN.test(code)) ?? null,
+  })
   return safe
 }
 
-/** Sanitizes a thrown error into an allowlisted failure category and logs safe/raw channels separately. */
+/** Sanitizes a thrown error into an allowlisted failure category and logs safe/debug channels separately. */
 export function sanitizeThrownCategory(error: unknown, options?: SanitizeFailureOptions): string {
   const { text, names, codes, status } = inspectError(error)
-  logRawFailure(options, text)
+  const httpStatus = validHttpStatus(status) ?? parseHttpStatusFromText(text)
   const safe = classifyFailureCategory({ text, names, codes, status, stopped: options?.stopped, side: 'crowd' })
   logFailure(options, safe)
+  logDebugFailure(options, {
+    category: safe,
+    httpStatus,
+    errorName: names.find((name) => SAFE_ERROR_TOKEN.test(name)) ?? null,
+    errorCode: codes.find((code) => SAFE_ERROR_TOKEN.test(code)) ?? null,
+  })
   return safe
 }

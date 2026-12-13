@@ -23,6 +23,11 @@ export type CountedTestId = 'tokens' | 'output-cap' | 'output-echo' | 'output-of
 export interface AuditTestRule {
   counts: boolean
   blocksSame: boolean
+  /**
+   * When true, an explicit confirmation of this test's waiting flag cannot clear via the questions-only
+   * `SAME` fallback (`verdictOf` step 3): only the test's own passing repeat clears it.
+   */
+  clearsOnlyByOwnPass?: boolean
 }
 
 /**
@@ -36,7 +41,7 @@ export const AUDIT_TEST_COUNTS: Readonly<Record<CountedTestId, Readonly<AuditTes
   'output-echo': Object.freeze({ counts: true, blocksSame: false }),
   'output-offset': Object.freeze({ counts: true, blocksSame: false }),
   flips: Object.freeze({ counts: false, blocksSame: false }),
-  'input-overhead': Object.freeze({ counts: true, blocksSame: false }),
+  'input-overhead': Object.freeze({ counts: true, blocksSame: false, clearsOnlyByOwnPass: true }),
   billing: Object.freeze({ counts: true, blocksSame: false }),
 })
 
@@ -56,6 +61,11 @@ export function testCounts(id: string, overrides?: Partial<Record<CountedTestId,
 /** Whether a SAME needs the test passed while it counts and is active (`AuditTestRule.blocksSame`); the questions always do. */
 export function testBlocksSame(id: string): boolean {
   return ruleOf(id)?.blocksSame ?? true
+}
+
+/** Whether an explicit confirmation of this test's flag clears only on its own passing repeat (`AuditTestRule.clearsOnlyByOwnPass`). */
+export function testClearsOnlyByOwnPass(id: string): boolean {
+  return ruleOf(id)?.clearsOnlyByOwnPass === true
 }
 
 /** Why a test the table does not count is not active, as the published `inactive` reason gives it. */

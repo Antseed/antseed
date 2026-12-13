@@ -4,12 +4,13 @@ import { NATIVE_PROTOCOL_ONLY_HEADER } from '../../../proxy/routing.js'
 import { SPEND_ATTRIBUTION_HEADER } from '../../../proxy/spend-attribution.js'
 import { coveredByFreeAllowance } from '../../../proxy/telemetry.js'
 import { TELEMETRY_HEADERS } from '../../../proxy/telemetry-headers.js'
+import { auditedServiceNames } from '../../audited-models.js'
 import type { AuditTaskLimiter } from '../../audit-concurrency.js'
-import { costOfRequests, requestCountOf, type AuditCostSummaryV1, type PaidRequest } from '../../proxy-evidence.js'
+import { costOfRequests, paidDispatchedRequests, requestCountOf, type AuditCostSummaryV1, type PaidRequest } from '../../proxy-evidence.js'
 import type { ResponseAuthReader } from '../../response-auth-reader.js'
 import { DEFAULT_SPEND_WAIT_TIMEOUT_MS, type RequestSpendReader } from '../../spend-reader.js'
 import { isDiscoveryMember, isDiscoveryPrefill, settingLevel } from '../../audit-thinking.js'
-import { isAuditedModelService, type AuditedModel } from '../shared/audited-model.js'
+import { isReplayWitnessService, type ReplayAuditedModel } from '../shared/audited-model.js'
 import { createCrowdDeadline, createCrowdVoteCache } from '../shared/crowd-votes.js'
 import { isRecord, parseObject, type OutputRequestThinking } from '../shared/output-usage.js'
 import { runOffClock, type SellerClock } from '../shared/seller-clock.js'
@@ -26,7 +27,17 @@ import {
   type VerifierProbePath,
 } from '../shared/signed-seller-request.js'
 import { REFERENCE_ROUTE_AMBIGUOUS, REFERENCE_TIME_LIMIT_MS, CROWD_TIME_LIMIT_MS } from '../tokens/tokenizer-precheck.js'
-import { sanitizeFailedReference, sanitizeReferenceError, sanitizeReferenceFailure, sanitizeSellerRequest, sanitizeThrownCategory } from '../shared/stored-failure.js'
+import {
+  REFERENCE_MULTIPLE_PROVIDERS,
+  createProviderLabelSanitizer,
+  sanitizeFailedReference,
+  sanitizeReferenceError,
+  sanitizeReferenceFailure,
+  sanitizeSellerRequest,
+  sanitizeThrownCategory,
+  type FailureDebugDetail,
+  type ProviderLabelSanitizer,
+} from '../shared/stored-failure.js'
 import { peerComparisonKey, untilAbortedOr } from '../../utils.js'
 import {
   BILLING_RULE,
@@ -451,7 +462,7 @@ function readReferenceCounts(reference: Pick<BillingReferenceV1, 'asks' | 'ambig
   if (reference.ambiguous === true) return { counts: null, failure: REFERENCE_ROUTE_AMBIGUOUS }
   if (reference.asks.some((ask) => !isCount(ask.inputTokens) || ask.inputTokens <= 0)) return { counts: null, failure: 'the reference reported no input tokens on an ask' }
   const providers = [...new Set(reference.asks.map((ask) => ask.provider))]
-  if (providers.length !== 1) return { counts: null, failure: `the reference answered from more than one provider (${providers.map((provider) => provider ?? 'unnamed').join(', ')})` }
+  if (providers.length !== 1) return { counts: null, failure: REFERENCE_MULTIPLE_PROVIDERS }
   return { counts: new Map(reference.asks.map((ask) => [ask.key, ask.inputTokens!])), failure: null }
 }
 
@@ -506,6 +517,19 @@ function referenceMapsFromPlan(
   return { prompts: evaluatePromptFormulas(plan.formulas, counts), keptPrompts: evaluateKeptFormulas(plan.keptFormulas, counts) }
 }
 
+function sanitizeBillingReferenceProviders(
+  reference: BillingReferenceV1,
+  sanitizeProvider: ProviderLabelSanitizer,
+): BillingReferenceV1 {
+  const asks = reference.asks.map((ask) => {
+    if (ask.provider === null || sanitizeProvider.isEmitted(ask.provider)) return ask
+    const safe = sanitizeProvider(ask.provider)
+    return safe === ask.provider ? ask : { ...ask, provider: safe }
+  })
+  const changed = asks.some((ask, index) => ask !== reference.asks[index])
+  return changed ? { ...reference, asks } : reference
+}
+
 /**
  * Writes the skeleton of one model and run and asks the reference its plan once, each ask that counts no input again
  * (`askReferenceWithRetries`). Never rejects: a reference that cannot be asked, does not answer within `timeLimitMs`,
@@ -518,10 +542,12 @@ export async function measureBillingReference(input: {
   timeLimitMs?: number
   /** The wait before an ask that counted no input is sent again. */
   retryDelayMs?: number
+  /** Shared per-measurement provider label sanitizer so `measureAnswers` preserves provider equality with this reference. */
+  sanitizeProvider?: ProviderLabelSanitizer
   /** Receives safe failure categories / HTTP statuses for default warnings. */
   onFailure?: (summary: string) => void
-  /** Receives credential-scrubbed raw request errors for debug logging only; never stored in evidence. */
-  onRawFailure?: (detail: string) => void
+  /** Receives structured failure diagnostics for debug logging only; never stored in evidence. */
+  onDebugFailure?: (detail: FailureDebugDetail) => void
 }): Promise<BillingReferenceV1> {
   const rule = input.rule ?? BILLING_RULE
   const seed = input.seed ?? billingNonce(randomUUID())
@@ -536,13 +562,14 @@ export async function measureBillingReference(input: {
     })
     if (!asked) return empty(`the reference did not answer within ${timeLimitMs}ms`)
     if (asked.results.length !== plan.asks.length) return empty('the reference did not answer every ask', asked.upstream)
+    const sanitizeProvider = input.sanitizeProvider ?? createProviderLabelSanitizer()
     const asks = plan.asks.map((ask, index): BillingReferenceAskV1 => {
       const result = asked.results[index]!
       return {
         key: ask.key,
         inputTokens: isCount(result.inputTokens) ? result.inputTokens : null,
         cachedRead: isCount(result.cachedRead) ? result.cachedRead : null,
-        provider: result.provider ?? null,
+        provider: sanitizeProvider(result.provider),
         ...(asked.retried[index] ? { retried: true as const } : {}),
       }
     })
@@ -552,11 +579,11 @@ export async function measureBillingReference(input: {
     if (counted.count !== null || ambiguous) return counted
     const rawAskFailure = asked.results.find((result) => result.failure)?.failure ?? null
     const safeAskFailure = rawAskFailure !== null
-      ? sanitizeReferenceFailure(rawAskFailure, { onFailure: input.onFailure, onRawFailure: input.onRawFailure, label: 'reference' })
+      ? sanitizeReferenceFailure(rawAskFailure, { onFailure: input.onFailure, onDebugFailure: input.onDebugFailure, label: 'reference' })
       : null
     return { ...counted, failure: safeAskFailure ?? counted.failure }
   } catch (error) {
-    return empty(sanitizeReferenceError(error, { onFailure: input.onFailure, onRawFailure: input.onRawFailure, label: 'reference' }))
+    return empty(sanitizeReferenceError(error, { onFailure: input.onFailure, onDebugFailure: input.onDebugFailure, label: 'reference' }))
   }
 }
 
@@ -933,7 +960,7 @@ async function sendCall(
   input: SellerAskInput & {
     extraHeaders?: Readonly<Record<string, string>>
     onFailure?: (summary: string) => void
-    onRawFailure?: (detail: string) => void
+    onDebugFailure?: (detail: FailureDebugDetail) => void
     label?: string
   },
   record: BillingCallV1,
@@ -967,7 +994,7 @@ async function sendCall(
   return sanitizeSellerRequest(sent, {
     stopped: (input.clock?.signal ?? input.signal)?.aborted === true,
     onFailure: input.onFailure,
-    onRawFailure: input.onRawFailure,
+    onDebugFailure: input.onDebugFailure,
     label: input.label ?? `seller ${input.peerId}`,
   })
 }
@@ -987,7 +1014,7 @@ function sendPlannedCall(
   input: SellerAskInput & {
     extraHeaders?: Readonly<Record<string, string>>
     onFailure?: (summary: string) => void
-    onRawFailure?: (detail: string) => void
+    onDebugFailure?: (detail: FailureDebugDetail) => void
     label?: string
   },
   session: BillingSessionIdentity,
@@ -1042,7 +1069,9 @@ export const STOPPED_DURING_BILLING = 'the audit was stopped while the billing c
  * the model's other sellers when an accusation rests on the reference. Never rejects.
  */
 export async function runBilling(input: SellerAskInput & BillingTiming & {
-  reference: () => Promise<BillingReferenceV1>
+  reference: (sanitizeProvider: ProviderLabelSanitizer) => Promise<BillingReferenceV1>
+  /** Shared per-measurement provider label sanitizer used for both reference and answer asks. */
+  sanitizeProvider?: ProviderLabelSanitizer
   rule?: BillingRule
   protocols?: readonly string[]
   pricing?: BillingCallPrices | null
@@ -1067,8 +1096,8 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
   requestIdSalt?: (session: BillingSessionId) => string
   /** Receives safe failure categories / HTTP statuses for default warnings. */
   onFailure?: (summary: string) => void
-  /** Receives credential-scrubbed raw request errors for debug logging only; never stored in evidence. */
-  onRawFailure?: (detail: string) => void
+  /** Receives structured failure diagnostics for debug logging only; never stored in evidence. */
+  onDebugFailure?: (detail: FailureDebugDetail) => void
 }): Promise<BillingV1> {
   const rule = input.rule ?? BILLING_RULE
   const stop = input.clock?.signal ?? input.signal
@@ -1080,11 +1109,15 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
   // A Chat setting: calls in another API carry none, so the record (and the crowd vote) names none.
   const thinking = carriesThinking(variant) ? (input.thinking ?? null) : null
   const pricing = input.pricing ?? null
-  const reference = sanitizeFailedReference(await input.reference(), {
-    onFailure: input.onFailure,
-    onRawFailure: input.onRawFailure,
-    label: 'reference',
-  })
+  const sanitizeProvider = input.sanitizeProvider ?? createProviderLabelSanitizer()
+  const reference = sanitizeFailedReference(
+    sanitizeBillingReferenceProviders(await input.reference(sanitizeProvider), sanitizeProvider),
+    {
+      onFailure: input.onFailure,
+      onDebugFailure: input.onDebugFailure,
+      label: 'reference',
+    },
+  )
   const record: BillingV1 = {
     rule, outcome: 'inconclusive', reason: null, service: input.service, protocols, variant, pricing, thinking,
     // Calls that carry no thinking setting (Messages, Responses) leave the seller's reasoning as it is, as does a setting
@@ -1189,7 +1222,11 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
     // A wait on the reference, not on the seller: off the audit's total time.
     const askAnswers = input.askAnswers
     record.answers = await runOffClock(input.clock, () => measureAnswers(askAnswers, record, suspects, {
-      stop, retryDelayMs: input.retryDelayMs ?? REFERENCE_RETRY_DELAY_MS, onFailure: input.onFailure, onRawFailure: input.onRawFailure,
+      stop,
+      retryDelayMs: input.retryDelayMs ?? REFERENCE_RETRY_DELAY_MS,
+      sanitizeProvider,
+      onFailure: input.onFailure,
+      onDebugFailure: input.onDebugFailure,
     }))
     applyAnswers(record, plan)
     judgement = judgeBillingCanary(billingCanaryInput(record), rule)
@@ -1202,7 +1239,7 @@ export async function runBilling(input: SellerAskInput & BillingTiming & {
       judgement = judgeBillingCanary(billingCanaryInput(record), rule)
     } catch (error) {
       if (!(error instanceof BillingCrowdIncomplete)) {
-        sanitizeThrownCategory(error, { stopped: stop?.aborted === true, onFailure: input.onFailure, onRawFailure: input.onRawFailure, label: 'crowd' })
+        sanitizeThrownCategory(error, { stopped: stop?.aborted === true, onFailure: input.onFailure, onDebugFailure: input.onDebugFailure, label: 'crowd' })
       }
       const requests = error instanceof BillingCrowdIncomplete ? error.requests : []
       if (requests.length > 0) record.crowdRequests = requests
@@ -1270,10 +1307,17 @@ async function measureAnswers(
   ask: BillingReferenceAsk,
   record: BillingV1,
   suspects: readonly string[],
-  options: { stop: AbortSignal | undefined; retryDelayMs: number; onFailure?: (summary: string) => void; onRawFailure?: (detail: string) => void },
+  options: {
+    stop: AbortSignal | undefined
+    retryDelayMs: number
+    sanitizeProvider: ProviderLabelSanitizer
+    onFailure?: (summary: string) => void
+    onDebugFailure?: (detail: FailureDebugDetail) => void
+  },
 ): Promise<BillingAnswerAskV1[]> {
   const texts = suspects.map((id) => ({ id, text: callById(record, id)?.usage?.visibleText ?? '' }))
   const limit = AbortSignal.any([AbortSignal.timeout(REFERENCE_TIME_LIMIT_MS), ...(options.stop ? [options.stop] : [])])
+  const { sanitizeProvider } = options
   try {
     const asked = await askReferenceWithRetries(ask, texts.map(({ text }) => referenceBody(messagesOf([BASE_SYSTEM, `${ANSWER_LEAD} ${text}`]))), {
       signal: limit,
@@ -1281,10 +1325,10 @@ async function measureAnswers(
     })
     return texts.map(({ id, text }, index) => {
       const result = asked?.results[index]
-      return { id, text, inputTokens: result && countsInput(result) ? result.inputTokens : null, provider: result?.provider ?? null }
+      return { id, text, inputTokens: result && countsInput(result) ? result.inputTokens : null, provider: sanitizeProvider(result?.provider) }
     })
   } catch (error) {
-    sanitizeReferenceError(error, { stopped: options.stop?.aborted === true, onFailure: options.onFailure, onRawFailure: options.onRawFailure, label: 'answer reference' })
+    sanitizeReferenceError(error, { stopped: options.stop?.aborted === true, onFailure: options.onFailure, onDebugFailure: options.onDebugFailure, label: 'answer reference' })
     return texts.map(({ id, text }) => ({ id, text, inputTokens: null, provider: null }))
   }
 }
@@ -1319,7 +1363,7 @@ const callById = (record: Pick<BillingV1, 'sessions'>, id: string): BillingCallV
   return record.sessions.find((entry) => entry.id === session)?.calls.find((entry) => entry.call === Number(call))
 }
 
-/** The crowd's time ran out with a vote still out: nothing is decided. Carries the requests already paid. */
+/** The audit was stopped while the crowd was asked: nothing is decided. Carries the requests already paid. */
 export class BillingCrowdIncomplete extends Error {
   constructor(message: string, readonly requests: PaidRequest[]) {
     super(message)
@@ -1341,9 +1385,13 @@ export interface BillingScreen<Settings> {
  * it (`chooseBillingVariant`, with the same fallback after a refusal with HTTP 400), and that vote is kept.
  */
 export function createBillingScreen<Settings>(input: BillingTiming & {
+  /** The audited model name for witness replay-admission matching (`isReplayWitnessService`). */
+  model?: string
   /** The crowd, each seller with the APIs it advertises for the service. */
   sellers: ReadonlyArray<{ peerId: string; service: string; protocols?: readonly string[] }>
-  reference: (settings: Settings) => Promise<BillingReferenceV1>
+  reference: (settings: Settings, sanitizeProvider: ProviderLabelSanitizer) => Promise<BillingReferenceV1>
+  /** Shared per-measurement provider label sanitizer; created once per screen by default. */
+  sanitizeProvider?: ProviderLabelSanitizer
   /** Asks the reference to count input (output suspects' answers), on the route of the settings. */
   askAnswers?: (settings: Settings) => BillingReferenceAsk
   proxyBaseUrl: string
@@ -1359,16 +1407,17 @@ export function createBillingScreen<Settings>(input: BillingTiming & {
   onUnbacked?: (crowd: BillingCrowdV1, reference: number) => void
   /** Receives safe failure categories / HTTP statuses for default warnings. */
   onFailure?: (summary: string) => void
-  /** Receives credential-scrubbed raw request errors for debug logging only; never stored in evidence. */
-  onRawFailure?: (detail: string) => void
+  /** Receives structured failure diagnostics for debug logging only; never stored in evidence. */
+  onDebugFailure?: (detail: FailureDebugDetail) => void
 }): BillingScreen<Settings> {
   const rule = input.rule ?? BILLING_RULE
   const key = (seller: Pick<BillingSeller, 'peerId'>): string => peerComparisonKey(seller.peerId)
   type Peer = { peerId: string; service: string; serviceAliases?: readonly string[]; protocols?: readonly string[] }
   const peers = new Map<string, Peer>()
   for (const seller of input.sellers) if (!peers.has(key(seller))) peers.set(key(seller), seller)
+  const sanitizeProvider = input.sanitizeProvider ?? createProviderLabelSanitizer()
   let reference: Promise<BillingReferenceV1> | null = null
-  const ready = (settings: Settings): Promise<BillingReferenceV1> => (reference ??= input.reference(settings))
+  const ready = (settings: Settings): Promise<BillingReferenceV1> => (reference ??= input.reference(settings, sanitizeProvider))
   type Vote = BillingVote
   const measured = (vote: Vote | null): boolean => vote?.request?.usage != null
   // Each peer's signed first call, measured or in flight: its own check's, or one sent for another seller's crowd.
@@ -1379,7 +1428,14 @@ export function createBillingScreen<Settings>(input: BillingTiming & {
     async check(seller, settings, thinking, clock) {
       if (!peers.has(key(seller))) peers.set(key(seller), seller)
       const own = clock ? { clock, signal: clock.signal } : {}
+      // Only ask witnesses replay recognizes (`isReplayWitnessService`), so live collection and replay agree.
+      const audited: ReplayAuditedModel = { ...(input.model !== undefined ? { model: input.model } : {}), service: seller.service }
+      const witnessAliases = [...(input.model ? auditedServiceNames(input.model) : []), seller.service]
+      const witnessPeersOf = (): Array<readonly [string, Peer]> => (
+        [...peers].filter(([peer, other]) => peer !== key(seller) && isReplayWitnessService(other.service, audited))
+      )
       const crowd = async (measuredReference: BillingReferenceV1): Promise<BillingCrowdV1> => {
+        const witnessPeers = witnessPeersOf()
         const timeLimitMs = input.crowdTimeLimitMs ?? CROWD_TIME_LIMIT_MS
         const deadline = createCrowdDeadline(timeLimitMs, clock?.signal)
         const limit = deadline.signal
@@ -1391,9 +1447,9 @@ export function createBillingScreen<Settings>(input: BillingTiming & {
           const requestIdSalt = newRequestIdSalt()
           const planned = billingSessionCalls(skeleton, 'g1', nonce, rule)[0]!
           const asking = {
-            ...sellerAskInput(input, { ...other, serviceAliases: other.serviceAliases ?? seller.serviceAliases }, { signal: limit }),
+            ...sellerAskInput(input, { ...other, serviceAliases: witnessAliases }, { signal: limit }),
             ...(input.onFailure ? { onFailure: input.onFailure } : {}),
-            ...(input.onRawFailure ? { onRawFailure: input.onRawFailure } : {}),
+            ...(input.onDebugFailure ? { onDebugFailure: input.onDebugFailure } : {}),
             label: `crowd ${other.peerId}`,
           }
           // Asked in its own API, so the buyer proxy sends the request as the check wrote it and translates nothing. Each
@@ -1418,14 +1474,23 @@ export function createBillingScreen<Settings>(input: BillingTiming & {
           for (const { call, dispatched } of sent) if (dispatched > 0) requests.push({ requestCount: dispatched, attemptCosts: [...call.attemptCosts] })
           return vote ?? { peerId: other.peerId, service: other.service, nonce, requestIdSalt, thinking: null, request: null }
         }
-        const collected = await Promise.all([...peers].filter(([peer]) => peer !== key(seller)).map(async ([peer, other]): Promise<Vote> => {
+        const collected = await Promise.all(witnessPeers.map(async ([peer, other]): Promise<Vote> => {
           const unanswered: Vote = { peerId: other.peerId, service: other.service, nonce: '', requestIdSalt: '', thinking: null, request: null }
           // A shared vote that ended without a measure is asked again, once.
-          return (await votes.resolve(peer, inTime, () => askAfresh(peer, other))) ?? unanswered
+          const resolved = (await votes.resolve(peer, inTime, () => askAfresh(peer, other))) ?? unanswered
+          // A cached reply asked or signed under an operator-configured alias replay will not recognize cannot vote.
+          if (resolved.request && (
+            !isReplayWitnessService(resolved.service, audited)
+            || !isReplayWitnessService(resolved.request.responseAuth?.record?.advertisedService, audited)
+          )) {
+            return unanswered
+          }
+          return resolved
         }))
-        if (deadline.timedOut()) {
-          throw new BillingCrowdIncomplete(`not every other seller of the model answered within ${timeLimitMs}ms, `
-            + 'and the ones that did not could outvote the reference', requests)
+        // Preserve audit stop separately; at the crowd's own deadline, return completed signed votes + nulls for
+        // pending witnesses so `tallyCrowdVotes` decides identically live and on replay.
+        if (clock?.signal.aborted) {
+          throw new BillingCrowdIncomplete('the audit was stopped', requests)
         }
         return billingCrowd(collected, measuredReference.count!, rule, requests)
       }
@@ -1442,12 +1507,13 @@ export function createBillingScreen<Settings>(input: BillingTiming & {
         thinking: thinking.suppression,
         reasoningUnsuppressed: thinking.unsuppressed,
         reference: () => ready(settings),
+        sanitizeProvider,
         ...(input.askAnswers ? { askAnswers: input.askAnswers(settings) } : {}),
         crowd,
         spendReader: input.spendReader ?? null,
         ...(input.spendTag ? { spendTag: input.spendTag } : {}),
         ...(input.onFailure ? { onFailure: input.onFailure } : {}),
-        ...(input.onRawFailure ? { onRawFailure: input.onRawFailure } : {}),
+        ...(input.onDebugFailure ? { onDebugFailure: input.onDebugFailure } : {}),
         // This seller's first call is its vote for the others, unless one is known already: published as it leaves, so
         // a crowd that needs it meanwhile waits for it instead of asking the seller again.
         onFirstCallStart: (pending) => {
@@ -1513,8 +1579,7 @@ export function billingSellerRequests(record: BillingV1): SignedSellerRequestV1[
 export function billingPaidRequests(record: BillingV1): PaidRequest[] {
   return [
     // A call stopped before it left the limiter stays in the record but cost nothing.
-    ...billingSellerRequests(record).filter((request) => request.requestIds.length > 0)
-      .map((request) => ({ requestCount: request.requestIds.length, attemptCosts: request.attemptCosts })),
+    ...paidDispatchedRequests(billingSellerRequests(record)),
     ...(record.crowd?.requests ?? record.crowdRequests ?? []),
   ]
 }
@@ -1870,7 +1935,7 @@ function validateBillingCrowd(
   salts: Set<string>,
   requestIds: Set<string>,
   auditedPeerId: string | undefined,
-  bind: { audited: AuditedModel; signedOnce: (request: SignedSellerRequestV1, where: string) => void },
+  bind: { audited: ReplayAuditedModel; signedOnce: (request: SignedSellerRequestV1, where: string) => void },
 ): void {
   const count = record.reference.count!
   if (!Array.isArray(crowd.counts) || !Array.isArray(crowd.backers) || !Array.isArray(crowd.others) || !Array.isArray(crowd.requests)) {
@@ -1905,9 +1970,9 @@ function validateBillingCrowd(
     const exchange = signedExchange(request)
     const usage = exchange ? readBillingExchange(exchange) : null
     if (!exchange || !usage || !sameJson(usage, request.usage)) throw new Error(`${where}: its usage is not the one in its signed response`)
-    // A vote about the audited model: asked as it and signed for it, or one of its names, whatever else is stored.
-    if (typeof voter.service !== 'string' || !isAuditedModelService(voter.service, bind.audited)) throw new Error(`${where} was asked for another model than the one audited`)
-    if (!isAuditedModelService(request.responseAuth?.record?.advertisedService, bind.audited)) throw new Error(`${where}: its response is signed for another model than the one audited`)
+    // A vote about the audited model: asked and signed under names replay recognizes (`isReplayWitnessService`).
+    if (typeof voter.service !== 'string' || !isReplayWitnessService(voter.service, bind.audited)) throw new Error(`${where} was asked for another model than the one audited`)
+    if (!isReplayWitnessService(request.responseAuth?.record?.advertisedService, bind.audited)) throw new Error(`${where}: its response is signed for another model than the one audited`)
     const planned = billingSessionCalls(skeleton, 'g1', voter.nonce, rule)[0]!
     const expected = billingCallRequest({ variant: request.variant, service: voter.service, view: planned.view, nonce: voter.nonce, requestIdSalt: voter.requestIdSalt, thinking: voter.thinking ?? null })
     if (!signedForCall(exchange, request.responseAuth?.record?.advertisedService, expected)) throw new Error(`${where}: its signed request is not the first call`)

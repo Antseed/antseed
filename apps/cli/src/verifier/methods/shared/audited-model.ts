@@ -10,6 +10,16 @@ export interface AuditedModel {
 }
 
 /**
+ * The audited model identity available at evidence replay (submit and confirmation): the reference's model and the
+ * audited seller's service, with built-in model aliases only — never operator-configured aliases or aliases declared
+ * by the evidence.
+ */
+export interface ReplayAuditedModel {
+  model?: string
+  service?: string
+}
+
+/**
  * Whether a service a crowd seller was asked as, or signed for, is the audited model: one of its names
  * (`matchesEnrolledService`), a built-in name of the model (`auditedServiceNames`), or any spelling of one of them by
  * the rule sellers are admitted with (`sameModelService`). A genuine answer for another model is no vote about this one,
@@ -21,4 +31,16 @@ export function isAuditedModelService(service: unknown, audited: AuditedModel): 
   const names = [audited.model, audited.service].filter((name): name is string => typeof name === 'string' && name.length > 0)
   return names.some((name) => matchesEnrolledService(name, service, aliases))
     || [...names, ...aliases].some((name) => sameModelService(service, name))
+}
+
+/**
+ * The single witness-admission predicate shared by live witness selection and evidence replay (submit and confirmation)
+ * for `input-overhead` and `billing`: admits only services matching the audited service, reference model, or built-in
+ * model aliases under the discovery comparison rule. Never includes operator-configured aliases or evidence-declared aliases.
+ */
+export function isReplayWitnessService(service: unknown, audited: ReplayAuditedModel): boolean {
+  return isAuditedModelService(service, {
+    ...(audited.model !== undefined ? { model: audited.model } : {}),
+    ...(audited.service !== undefined ? { service: audited.service } : {}),
+  })
 }

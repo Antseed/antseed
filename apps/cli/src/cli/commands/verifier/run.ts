@@ -72,8 +72,8 @@ import { testsOfRun } from '../../../verifier/audit-screens.js'
 import { flipsMasterIn } from '../../../verifier/methods/flips/flips-run.js'
 import { bankRouteOracle } from '../../../verifier/reference-oracle.js'
 import {
+  classifyScheduledTarget,
   classifyVerificationTargetServices,
-  eligibleExtension,
   loadBuyerProxySnapshot,
   readModelAuditCheckpoints,
   auditableSellers,
@@ -1063,6 +1063,11 @@ export async function runVerifierRound(
           ? new Map<string, PendingExtension>()
           : await loadPendingExtensions(evidenceDir, epoch, models)
         const publishedCloseCalls = await publishedCloseCallsOf(epochPendingExtensions, { banksDir, epoch })
+        // Verified, unpublished close calls shared across retry give-up, planning, and enrollment so a close call
+        // whose evidence failed verification is never treated as usable for give-up while rejected by planning.
+        const verifiedPendingExtensions = !options.fresh && (config.verifier?.closeCallExtensions ?? 2) > 0
+          ? new Map([...epochPendingExtensions].filter(([key]) => !publishedCloseCalls.has(key)))
+          : new Map<string, PendingExtension>()
         // Each audited model is audited only at or below its genuine price: the highest price any
         // OpenRouter provider charges for it. Sellers above it are skipped, so they never get a request,
         // and their retries are given up below rather than holding the model's window.
@@ -1075,6 +1080,27 @@ export async function runVerifierRound(
         const configBuyer = resolveEffectiveBuyerConfig({ config })
         const priceCapOf = (model: string) => priceCaps.caps.get(model)
           ?? [...priceCaps.caps].find(([name]) => normalized(name) === normalized(model))?.[1]
+        // A stored close call may continue as a question-only extension only when extensions are active, its extra
+        // questions have not been published, and it still answers the live report (if any): another report's, a first
+        // look's, or a stale close call must run a fresh full audit instead.
+        const usableExtensionFor = (
+          model: string,
+          result: ModelVerificationTargetResult | null | undefined,
+          live: ConfirmationTarget | undefined,
+        ): boolean => {
+          if (!result || options.fresh || (config.verifier?.closeCallExtensions ?? 2) <= 0) return false
+          if (publishedCloseCalls.has(pendingExtensionKey(model, result.peerId))) return false
+          const liveIdentity: ConfirmationIdentity | null = live?.firstChecks
+            ? { checks: live.firstChecks, ...(live.firstReportedAt !== undefined ? { reportedAt: live.firstReportedAt } : {}) }
+            : null
+          if (!liveIdentity) return true
+          const waitingIdentity: ConfirmationIdentity | null = result.confirming
+            ? { checks: result.confirming, ...(result.confirmingReportedAt !== undefined ? { reportedAt: result.confirmingReportedAt } : {}) }
+            : null
+          return waitingIdentity !== null
+            && sameConfirmation(waitingIdentity, liveIdentity)
+            && isFreshConfirmation(earliestSetTime(result), liveIdentity.reportedAt!, testTiming)
+        }
         if (peerList) {
           await updateRetryGiveUps({
             evidenceDir, epoch, peers: peerList.peers, publishedCloseCalls, timing: testTiming,
@@ -1095,11 +1121,15 @@ export async function runVerifierRound(
                 priceCap,
                 billingEnabled: config.verifier?.billing !== false,
               }
-              // A close call waiting for its extra questions sends no billing probe: only the offer its own service is
-              // asked on is held to the cap; any other service would be planned as a full audit.
-              const extensionService = cell.state === 'pending_extension' ? (cell.pending?.service ?? cell.service) : undefined
-              const eligibility = eligibleExtension(peer, extensionService, basePolicy)
-                ?? classifyVerificationTargetServices(peer, services, { ...basePolicy, work: 'full' })
+              // Only a verified, usable close call keeps the Chat-only price exception; a superseded, stale, or unverified one requires a full audit.
+              const verifiedExtension = cell.state === 'pending_extension'
+                ? verifiedPendingExtensions.get(pendingExtensionKey(cell.model, peer.peerId))
+                : undefined
+              const extensionService = verifiedExtension
+                && usableExtensionFor(cell.model, verifiedExtension.result, confirmationFor(cell.model, peer))
+                ? verifiedExtension.result.service
+                : undefined
+              const eligibility = classifyScheduledTarget(peer, extensionService, () => services, basePolicy)
               return eligibility.eligible || eligibility.code === 'model_not_advertised' ? null : eligibility.reason
             },
           })
@@ -1277,9 +1307,7 @@ export async function runVerifierRound(
         }
         // Close calls whose extra questions could not be asked in earlier runs this epoch: finished
         // here without repeating the first check. --fresh audits those sellers from the start instead.
-        const pendingExtensions = !options.fresh && (config.verifier?.closeCallExtensions ?? 2) > 0
-          ? new Map([...epochPendingExtensions].filter(([key]) => !publishedCloseCalls.has(key)))
-          : new Map<string, PendingExtension>()
+        const pendingExtensions = new Map(verifiedPendingExtensions)
         if (selectedPeerId) {
           for (const [key, entry] of pendingExtensions) {
             if (entry.result.peerId.trim().replace(/^0x/i, '').toLowerCase() !== selectedPeerId) pendingExtensions.delete(key)
@@ -1412,20 +1440,11 @@ export async function runVerifierRound(
             // of it is not refused as stale at submit.
             const waitingExtension = pendingExtensions.get(pendingExtensionKey(model, peer.peerId))
             const live = confirmationKey ? confirmationFor(model, peer) : undefined
-            // For a report waiting now, a close call's extra set is asked only for a confirmation of that same report and
-            // tests whose first check is fresh for it; another report's, a first look's or a stale one starts a new audit.
-            const liveIdentity: ConfirmationIdentity | null = live?.firstChecks
-              ? { checks: live.firstChecks, ...(live.firstReportedAt !== undefined ? { reportedAt: live.firstReportedAt } : {}) }
-              : null
-            const waitingIdentity: ConfirmationIdentity | null = waitingExtension?.result.confirming
-              ? { checks: waitingExtension.result.confirming, ...(waitingExtension.result.confirmingReportedAt !== undefined ? { reportedAt: waitingExtension.result.confirmingReportedAt } : {}) }
-              : null
             // Fresh by the earliest request of every set the evidence will hold, the first and each extra set already
             // pooled, as submit reads it; a set with no time is not fresh.
-            const pendingExtension = waitingExtension && liveIdentity && (
-              !waitingIdentity || !sameConfirmation(waitingIdentity, liveIdentity)
-              || !isFreshConfirmation(earliestSetTime(waitingExtension.result), liveIdentity.reportedAt!, testTiming)
-            ) ? undefined : waitingExtension
+            const pendingExtension = waitingExtension && usableExtensionFor(model, waitingExtension.result, live)
+              ? waitingExtension
+              : undefined
             const carriedTests = materialFor(carriedTestsByKey, model, peer)
             if (!confirmationKey && peer.onChainAgentId != null) {
               const judged = alreadyJudgedByOther(othersOpinions, peer.onChainAgentId, targetServicesFor(model, peer, resumeCandidate?.service), model)
@@ -1457,12 +1476,17 @@ export async function runVerifierRound(
               if (confirmationKey) auditedConfirmations.add(confirmationKey)
               return []
             }
-            const services = targetServicesFor(model, peer, resumeCandidate?.service)
+            let fullServices: string[] | undefined
+            const servicesForTarget = () => (fullServices ??= targetServicesFor(model, peer, resumeCandidate?.service))
             // A close call's extra questions send no billing probe, so only the offer they are asked on is held to the
             // cap; when that exact service is no longer eligible (even if another canonical alias is), the seller is
             // planned for a full audit as any other.
-            const eligibility = eligibleExtension(peer, pendingExtension?.result.service, targetPolicyFor(model, 'full'))
-              ?? classifyVerificationTargetServices(peer, services, targetPolicyFor(model, 'full'))
+            const eligibility = classifyScheduledTarget(
+              peer,
+              pendingExtension?.result.service,
+              servicesForTarget,
+              targetPolicyFor(model, 'full'),
+            )
             if (eligibility.eligible) {
               if (confirmationKey) auditedConfirmations.add(confirmationKey)
               const resumable = resumeCandidate
@@ -1508,7 +1532,7 @@ export async function runVerifierRound(
               })
             }
             notAudited(eligibility.code === 'model_not_advertised'
-              ? `peer ${peer.peerId.slice(0, 12)}… no longer advertises ${services.join(' or ')}`
+              ? `peer ${peer.peerId.slice(0, 12)}… no longer advertises ${servicesForTarget().join(' or ')}`
               : `peer ${peer.peerId.slice(0, 12)}… is skipped: ${eligibility.reason}`)
             return []
           })
@@ -2233,13 +2257,19 @@ export async function runVerifierRound(
 
         const buildQuestionSet = async (model: string): Promise<boolean> => {
           const log = (message: string) => runProgress!.above(() => console.log(chalk.dim(`[enrollment:${model}] ${message}`)))
-          const extensionEligible = (peer: PeerInfo): boolean => {
+          const extensionServiceFor = (peer: PeerInfo): string | undefined => {
             const extension = pendingExtensions.get(pendingExtensionKey(model, peer.peerId))
-            return eligibleExtension(peer, extension?.result.service, targetPolicyFor(model, 'full')) !== null
+            return extension && usableExtensionFor(model, extension.result, confirmationFor(model, peer))
+              ? extension.result.service
+              : undefined
           }
           const sellersToAudit = selectedPeers.filter((peer) => auditsPeer(model, peer) && !finished(model, peer)
-            && (extensionEligible(peer)
-              || classifyVerificationTargetServices(peer, targetServicesFor(model, peer), targetPolicyFor(model, 'full')).eligible))
+            && classifyScheduledTarget(
+              peer,
+              extensionServiceFor(peer),
+              () => targetServicesFor(model, peer),
+              targetPolicyFor(model, 'full'),
+            ).eligible)
           if (sellersToAudit.length === 0) {
             log('no eligible seller left to audit; no enrollment calls needed')
             return true

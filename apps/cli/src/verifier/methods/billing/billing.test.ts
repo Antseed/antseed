@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
 import test from 'node:test'
 import { KBF_THINKING_PREFILL, computeReferenceId, type KbfReferenceV1 } from '@antseed/fingerprints'
+import { validateStoredChecks } from '../../audit-checks.js'
 import { ConcurrencyLimiter } from '../../audit-concurrency.js'
 import type { MethodEnv, MethodRun } from '../../audit-method.js'
 import { referenceFixture } from '../../model-audit-fixtures.test-support.js'
@@ -74,6 +75,8 @@ async function audit(audited: Seller, options: {
   spendTag?: string
   /** How long the check waits for the spend rows in all. */
   spendTimeoutMs?: number
+  /** Crowd deadline in ms. */
+  crowdTimeLimitMs?: number
   /** Changes a request's body on its way to the seller, which signs the changed body. */
   alter?: NonNullable<Parameters<typeof mockBuyerProxy>[1]>['alter']
   /** The seller's thinking setting, as its audit found it on Chat. */
@@ -98,7 +101,7 @@ async function audit(audited: Seller, options: {
   const screen = createBillingScreen<null>({
     ...NO_WAIT,
     sellers: wallets.map(({ seller, wallet }) => ({ peerId: wallet.peerId, service: seller.service ?? SERVICE, protocols: seller.behaviour.protocols })),
-    reference: async () => measureBillingReference({ ask, ...NO_RETRY_WAIT }),
+    reference: async (_settings, sanitizeProvider) => measureBillingReference({ ask, sanitizeProvider, ...NO_RETRY_WAIT }),
     askAnswers: () => (options.answers ? options.answers(ask) : ask),
     proxyBaseUrl: 'http://127.0.0.1:8390',
     responseAuthReader: options.reader ? options.reader(proxy, wallets[0]!.wallet.peerId) : proxy.responseAuthReader,
@@ -107,6 +110,7 @@ async function audit(audited: Seller, options: {
     ...(options.spend ? { spendReader: options.spend(proxy) } : {}),
     ...(options.spendTag ? { spendTag: options.spendTag } : {}),
     ...(options.spendTimeoutMs !== undefined ? { spendTimeoutMs: options.spendTimeoutMs } : {}),
+    ...(options.crowdTimeLimitMs !== undefined ? { crowdTimeLimitMs: options.crowdTimeLimitMs } : {}),
   })
   const peerId = wallets[0]!.wallet.peerId
   const record = await screen.check(
@@ -302,7 +306,10 @@ test('without a reference the seller is not asked, the check is undecided, and i
 test('the reference asks are one plan per model and run, measured once for every seller', async () => {
   const ask = mockReferenceAsk()
   let measured = 0
-  const reference = async (): Promise<BillingReferenceV1> => { measured += 1; return measureBillingReference({ ask }) }
+  const reference = async (_settings: null, sanitizeProvider: Parameters<typeof measureBillingReference>[0]['sanitizeProvider']): Promise<BillingReferenceV1> => {
+    measured += 1
+    return measureBillingReference({ ask, sanitizeProvider })
+  }
   const a = sellerWallet()
   const b = sellerWallet()
   const proxy = mockBuyerProxy(new Map([a, b].map((wallet) => [wallet.peerId, { behaviour: MESSAGES, wallet, service: SERVICE }])))
@@ -792,7 +799,7 @@ test('a reference ask retried for 0 input tokens fails closed on a retry that re
       : { ...honest, results: [...honest.results, ...honest.results] }), [1], 'the reference reported no input tokens on an ask'],
     ['a retry answered by another provider', (call, honest) => (call === 1
       ? zeroAt(honest, ANSWER_BASE_ASK)
-      : answerAt(honest, 0, { provider: 'Provider-B' })), [1], 'the reference answered from more than one provider (Provider-A, Provider-B)'],
+      : answerAt(honest, 0, { provider: 'Provider-B' })), [1], 'the reference answered from more than one provider'],
   ]
   for (const [name, script, retries, failure] of cases) {
     const ask = scriptedReferenceAsk(script)
@@ -885,7 +892,7 @@ test('an audit stopped while the reference counts the output suspects\' answers 
     ...NO_WAIT,
     proxyBaseUrl: 'http://127.0.0.1:8390', peerId: wallet.peerId, service: SERVICE, responseAuthReader: proxy.responseAuthReader,
     limiter: new ConcurrencyLimiter(1), fetchFn: proxy.fetchFn, signal: stop.signal, protocols: behaviour.protocols,
-    reference: async () => measureBillingReference({ ask: mockReferenceAsk(), ...NO_RETRY_WAIT }),
+    reference: async (sanitizeProvider) => measureBillingReference({ ask: mockReferenceAsk(), sanitizeProvider, ...NO_RETRY_WAIT }),
     askAnswers: answers,
   })
   assert.ok(stoppedAt > 0, 'the answers were asked')
@@ -1651,7 +1658,7 @@ function crowdScreen(sellers: Seller[], wrap: (proxy: ReturnType<typeof mockBuye
   const screen = createBillingScreen<null>({
     ...NO_WAIT,
     sellers: wallets.map(({ seller, wallet }) => ({ peerId: wallet.peerId, service: seller.service ?? SERVICE, protocols: seller.behaviour.protocols })),
-    reference: async () => measureBillingReference({ ask, ...NO_RETRY_WAIT }),
+    reference: async (_settings, sanitizeProvider) => measureBillingReference({ ask, sanitizeProvider, ...NO_RETRY_WAIT }),
     proxyBaseUrl: 'http://127.0.0.1:8390', responseAuthReader: proxy.responseAuthReader, limiter: new ConcurrencyLimiter(4),
     fetchFn: wrap(proxy, peers),
   })
@@ -1938,7 +1945,7 @@ test('billing stores failure categories and validated HTTP statuses without raw 
       ['ref-econnrefused', new Error('connect ECONNREFUSED 127.0.0.1:8377')],
       ['ref-fetch-url', new Error('fetch failed: https://internal.auditor.local:8443/v1/messages')],
     ] as const) {
-      const logged: string[] = []
+      const logged: Array<{ category: string; httpStatus?: number | null }> = []
       const record = await runBilling({
         ...NO_WAIT, ...deterministic,
         proxyBaseUrl: 'http://127.0.0.1:8390', peerId: fixedPeerId, service: SERVICE, responseAuthReader: unusedResponseAuth,
@@ -1947,19 +1954,20 @@ test('billing stores failure categories and validated HTTP statuses without raw 
           ask: async () => { throw error },
           seed: fixedSeed,
           ...NO_RETRY_WAIT,
-          onRawFailure: (detail) => logged.push(detail),
+          onDebugFailure: (detail) => logged.push(detail),
         }),
       })
       assert.equal(record.outcome, 'inconclusive', label)
       assertNoRaw(record, label)
       assert.equal(record.reference.failure, 'the reference could not be asked: connection failed', label)
       assert.equal(record.reason, 'no reference to compare with: the reference could not be asked: connection failed', label)
-      assert.ok(logged.some((line) => line.includes(error.message)), `${label}: local log receives raw detail`)
+      assert.ok(logged.some((detail) => detail.category === 'the reference could not be asked: connection failed'), `${label}: debug callback receives structured category`)
+      assert.ok(!JSON.stringify(logged).includes('127.0.0.1') && !JSON.stringify(logged).includes('internal.auditor.local'), `${label}: debug callback never leaks raw host/URL`)
       validateAudited(stored(record), { auditedPeerId: fixedPeerId })
     }
 
     // Per-ask reference HTTP error body also stores only the validated HTTP status.
-    const refHttpLogged: string[] = []
+    const refHttpLogged: Array<{ category: string; httpStatus?: number | null }> = []
     const refHttp = await measureBillingReference({
       seed: fixedSeed,
       ...NO_RETRY_WAIT,
@@ -1972,22 +1980,23 @@ test('billing stores failure categories and validated HTTP statuses without raw 
           failure: 'reference endpoint 503: upstream https://internal.auditor.local:8443/v1/messages failed',
         })),
       }),
-      onRawFailure: (detail) => refHttpLogged.push(detail),
+      onDebugFailure: (detail) => refHttpLogged.push(detail),
     })
     assert.equal(refHttp.failure, 'the reference answered HTTP 503')
     assert.ok(!JSON.stringify(refHttp).includes('internal.auditor.local'))
-    assert.ok(refHttpLogged.some((line) => line.includes('internal.auditor.local')))
+    assert.ok(refHttpLogged.some((detail) => detail.httpStatus === 503 && detail.category === 'the reference answered HTTP 503'))
+    assert.ok(!JSON.stringify(refHttpLogged).includes('internal.auditor.local'))
   })
 
   await t.test('seller asks failing with ECONNREFUSED store connection failed and keep signedRequestFailure may-pass', async () => {
-    const logged: string[] = []
+    const logged: Array<{ category: string; errorCode?: string | null }> = []
     const connRecord = await runBilling({
       ...NO_WAIT, ...deterministic,
       proxyBaseUrl: 'http://127.0.0.1:8390', peerId: fixedPeerId, service: SERVICE, responseAuthReader: unusedResponseAuth,
       limiter: new ConcurrencyLimiter(4), protocols: MESSAGES.protocols,
       reference: () => measureBillingReference({ ask: mockReferenceAsk(), seed: fixedSeed, ...NO_RETRY_WAIT }),
       fetchFn: async () => { throw new Error('connect ECONNREFUSED 127.0.0.1:8377') },
-      onRawFailure: (detail) => logged.push(detail),
+      onDebugFailure: (detail) => logged.push(detail),
     })
     assert.equal(connRecord.outcome, 'inconclusive')
     assert.ok(connRecord.sessions.length > 0 && connRecord.sessions[0]!.calls.length > 0)
@@ -1995,12 +2004,13 @@ test('billing stores failure categories and validated HTTP statuses without raw 
     assertNoRaw(connRecord, 'seller-econnrefused')
     assert.equal(connCall.failureReason, 'connection failed')
     assert.equal(signedRequestFailure(connCall), 'may-pass')
-    assert.ok(logged.some((line) => line.includes('127.0.0.1:8377')), 'local log receives raw connection detail')
+    assert.ok(logged.some((detail) => detail.category === 'connection failed'), 'debug callback receives structured category')
+    assert.ok(!JSON.stringify(logged).includes('127.0.0.1:8377'), 'debug callback never leaks raw host/port')
     validateAudited(stored(connRecord), { auditedPeerId: fixedPeerId })
   })
 
   await t.test('seller asks returning HTTP 503 with an upstream URL body store only the validated HTTP status', async () => {
-    const logged: string[] = []
+    const logged: Array<{ category: string; httpStatus?: number | null }> = []
     const http503Record = await runBilling({
       ...NO_WAIT, ...deterministic,
       proxyBaseUrl: 'http://127.0.0.1:8390', peerId: fixedPeerId, service: SERVICE, responseAuthReader: unusedResponseAuth,
@@ -2009,7 +2019,7 @@ test('billing stores failure categories and validated HTTP statuses without raw 
       fetchFn: async () => new Response('upstream https://internal.auditor.local:8443/v1/chat failed', {
         status: 503, headers: { 'retry-after': '0' },
       }),
-      onRawFailure: (detail) => logged.push(detail),
+      onDebugFailure: (detail) => logged.push(detail),
     })
     assert.equal(http503Record.outcome, 'inconclusive')
     const http503Call = http503Record.sessions[0]!.calls[0]!
@@ -2017,7 +2027,8 @@ test('billing stores failure categories and validated HTTP statuses without raw 
     assertNoRaw(http503Record, 'seller-http-503')
     assert.equal(http503Call.failureReason, 'the seller answered HTTP 503')
     assert.equal(signedRequestFailure(http503Call), 'may-pass')
-    assert.ok(logged.some((line) => line.includes('internal.auditor.local:8443')), 'local log receives raw HTTP body')
+    assert.ok(logged.some((detail) => detail.httpStatus === 503 && detail.category === 'the seller answered HTTP 503'), 'debug callback receives structured status')
+    assert.ok(!JSON.stringify(logged).includes('internal.auditor.local:8443'), 'debug callback never leaks raw HTTP body')
     validateAudited(stored(http503Record), { auditedPeerId: fixedPeerId })
   })
 
@@ -2092,8 +2103,8 @@ test('an early unread billing witness reply that could overturn the tally leaves
   assert.throws(() => validateAudited(tampered, { auditedPeerId: peerId }), /does not follow/)
 })
 
-test('billing default warnings never emit raw upstream error text or custom credentials', async () => {
-  const secret = 'tok_custom_9f8e7d6c5b4a3210_SECRET_VALUE'
+test('billing default warnings emit only allowlisted failure categories without raw upstream error text', async () => {
+  const customToken = 'tok_custom_9f8e7d6c5b4a3210_VALUE'
   const privateUrl = 'https://private.internal.example:8443/v1/messages'
   const warnings: string[] = []
   const unusedResponseAuth: ResponseAuthReader = {
@@ -2114,7 +2125,7 @@ test('billing default warnings never emit raw upstream error text or custom cred
       limiter: new ConcurrencyLimiter(4),
       spendReader: null,
       // Non-retryable 400 so the test does not sleep through retry backoffs while still carrying upstream error text.
-      fetchFn: async () => new Response(`upstream rejected key=${secret} at ${privateUrl}`, { status: 400 }),
+      fetchFn: async () => new Response(`upstream rejected key=${customToken} at ${privateUrl}`, { status: 400 }),
     },
     reference: {
       replies: async (_bank: unknown, { bodies }: { bodies: readonly Record<string, unknown>[] }) => {
@@ -2125,7 +2136,7 @@ test('billing default warnings never emit raw upstream error text or custom cred
             results: bodies.map(() => ({
               response: null,
               provider: null,
-              failure: `reference error 503 key=${secret} at ${privateUrl}`,
+              failure: `reference error 503 key=${customToken} at ${privateUrl}`,
               tries: 1,
             })),
           }
@@ -2164,8 +2175,8 @@ test('billing default warnings never emit raw upstream error text or custom cred
 
   assert.ok(warnings.length > 0, 'expected default warnings to be emitted')
   for (const line of warnings) {
-    assert.ok(!line.includes(secret), `default warning leaked secret token: ${line}`)
-    assert.ok(!line.includes(privateUrl), `default warning leaked upstream URL: ${line}`)
+    assert.ok(!line.includes(customToken), `default warning emitted raw upstream value: ${line}`)
+    assert.ok(!line.includes(privateUrl), `default warning emitted upstream URL: ${line}`)
   }
 })
 
@@ -2191,4 +2202,384 @@ test('billing retry backoff pauses the parent audit clock so a retryable 503 doe
   } finally {
     clock.dispose()
   }
+})
+
+test('billing debug logs emit only structured allowlisted failure fields when ANTSEED_DEBUG is enabled', async () => {
+  const customToken = 'tok_debug_9f8e7d6c5b4a3210_VALUE'
+  const privateUrl = 'https://private.internal.example:8443/v1/messages'
+  const warnings: string[] = []
+  const debugLines: string[] = []
+  const prevDebug = process.env['ANTSEED_DEBUG']
+  const prevContentFree = process.env['ANTSEED_CONTENT_FREE_LOGS']
+  const originalWarn = console.warn
+  process.env['ANTSEED_DEBUG'] = '1'
+  delete process.env['ANTSEED_CONTENT_FREE_LOGS']
+  console.warn = (...args: unknown[]) => { debugLines.push(args.map(String).join(' ')) }
+  try {
+    const unusedResponseAuth: ResponseAuthReader = {
+      async waitForVerified({ requestId }) {
+        return { requestId, status: 'missing', responseAuth: null, signedPreimages: null, failureReason: 'ResponseAuth is not verified' }
+      },
+      close() {},
+    }
+    const refBank = referenceFixture(SERVICE)
+    const forEnv = BILLING_CHECK.forRun({ runId: 'debug-warn-billing' } as MethodRun) as (env: MethodEnv) => ReturnType<typeof createBillingScreen<KbfReferenceV1>>
+    const makeScreen = (mode: 'ref-body' | 'ref-throw' | 'seller-body') => forEnv({
+      model: SERVICE,
+      sellers: [{ peerId: '11'.repeat(20), service: SERVICE, protocols: MESSAGES.protocols }],
+      billingSellers: [{ peerId: '11'.repeat(20), service: SERVICE, protocols: MESSAGES.protocols }],
+      seller: {
+        proxyBaseUrl: 'http://127.0.0.1:8390',
+        responseAuthReader: unusedResponseAuth,
+        limiter: new ConcurrencyLimiter(4),
+        spendReader: null,
+        fetchFn: async () => new Response(`upstream rejected key=${customToken} at ${privateUrl}`, { status: 400 }),
+      },
+      reference: {
+        replies: async (_bank: unknown, { bodies }: { bodies: readonly Record<string, unknown>[] }) => {
+          if (mode === 'ref-throw') {
+            throw Object.assign(new Error(`upstream fetch failed key=${customToken} at ${privateUrl}`), { code: 'ECONNREFUSED' })
+          }
+          if (mode === 'ref-body') {
+            return {
+              upstream: null,
+              oneProvider: true,
+              results: bodies.map(() => ({
+                response: null,
+                provider: null,
+                failure: `reference error 503 key=${customToken} at ${privateUrl}`,
+                tries: 1,
+              })),
+            }
+          }
+          const ok = await mockReferenceAsk()(bodies)
+          return {
+            upstream: ok.upstream,
+            oneProvider: ok.oneProvider ?? true,
+            results: ok.results.map((r) => ({
+              response: {
+                statusCode: 200,
+                body: new TextEncoder().encode(JSON.stringify({ usage: { prompt_tokens: r.inputTokens, completion_tokens: 4, prompt_tokens_details: { cached_tokens: r.cachedRead ?? 0 } } })),
+              },
+              provider: r.provider,
+              failure: r.failure,
+              tries: 1,
+            })),
+          }
+        },
+      } as never,
+      limiters: { reference: new ConcurrencyLimiter(4) } as never,
+      report: { warn: (message: string) => warnings.push(message), reference: () => {} } as never,
+    } as never)
+
+    await makeScreen('ref-body').ready(refBank)
+    await makeScreen('ref-throw').ready(refBank)
+    const sellerStop = new AbortController()
+    const sellerScreen = forEnv({
+      model: SERVICE,
+      sellers: [{ peerId: '11'.repeat(20), service: SERVICE, protocols: MESSAGES.protocols }],
+      billingSellers: [{ peerId: '11'.repeat(20), service: SERVICE, protocols: MESSAGES.protocols }],
+      seller: {
+        proxyBaseUrl: 'http://127.0.0.1:8390',
+        responseAuthReader: unusedResponseAuth,
+        limiter: new ConcurrencyLimiter(4),
+        spendReader: null,
+        fetchFn: async () => {
+          sellerStop.abort()
+          return new Response(`upstream rejected key=${customToken} at ${privateUrl}`, { status: 400 })
+        },
+      },
+      reference: {
+        replies: async (_bank: unknown, { bodies }: { bodies: readonly Record<string, unknown>[] }) => {
+          const ok = await mockReferenceAsk()(bodies)
+          return {
+            upstream: ok.upstream,
+            oneProvider: ok.oneProvider ?? true,
+            results: ok.results.map((r) => ({
+              response: {
+                statusCode: 200,
+                body: new TextEncoder().encode(JSON.stringify({ usage: { prompt_tokens: r.inputTokens, completion_tokens: 4, prompt_tokens_details: { cached_tokens: r.cachedRead ?? 0 } } })),
+              },
+              provider: r.provider,
+              failure: r.failure,
+              tries: 1,
+            })),
+          }
+        },
+      } as never,
+      limiters: { reference: new ConcurrencyLimiter(4) } as never,
+      report: { warn: (message: string) => warnings.push(message), reference: () => {} } as never,
+    } as never)
+    await sellerScreen.check(
+      { peerId: '11'.repeat(20), service: SERVICE, serviceAliases: [], protocols: MESSAGES.protocols, pricing: MOCK_PRICES },
+      refBank,
+      { suppression: null, unsuppressed: false },
+      { signal: sellerStop.signal, start: () => sellerStop.signal, finish: () => {} },
+    )
+
+    assert.ok(warnings.length > 0, 'expected default warnings to be emitted')
+    assert.ok(debugLines.length > 0, 'expected debug log lines to be emitted under ANTSEED_DEBUG=1')
+    for (const line of [...warnings, ...debugLines]) {
+      assert.ok(!line.includes(customToken), `log emitted raw upstream value: ${line}`)
+      assert.ok(!line.includes(privateUrl), `log emitted upstream URL: ${line}`)
+    }
+  } finally {
+    console.warn = originalWarn
+    if (prevDebug === undefined) delete process.env['ANTSEED_DEBUG']
+    else process.env['ANTSEED_DEBUG'] = prevDebug
+    if (prevContentFree === undefined) delete process.env['ANTSEED_CONTENT_FREE_LOGS']
+    else process.env['ANTSEED_CONTENT_FREE_LOGS'] = prevContentFree
+  }
+})
+
+test('billing stores opaque provider labels and never copies upstream provider text into warnings, debug logs, or evidence while preserving replay', async () => {
+  const customToken = 'tok_provider_9f8e7d6c5b4a3210_VALUE'
+  const urlProvider = `https://upstream.internal.example:8443/v1?token=${customToken}`
+  const schemelessProvider = 'internal.corp.example/v1/models'
+  const keyShapedProvider = 'sk-ant-api03-AbCdEfGh1234567890'
+  const warnings: string[] = []
+  const debugLines: string[] = []
+  const prevDebug = process.env['ANTSEED_DEBUG']
+  const prevContentFree = process.env['ANTSEED_CONTENT_FREE_LOGS']
+  const originalWarn = console.warn
+  process.env['ANTSEED_DEBUG'] = '1'
+  delete process.env['ANTSEED_CONTENT_FREE_LOGS']
+  console.warn = (...args: unknown[]) => { debugLines.push(args.map(String).join(' ')) }
+  try {
+    const unusedResponseAuth: ResponseAuthReader = {
+      async waitForVerified({ requestId }) {
+        return { requestId, status: 'missing', responseAuth: null, signedPreimages: null, failureReason: 'ResponseAuth is not verified' }
+      },
+      close() {},
+    }
+    const refBank = referenceFixture(SERVICE)
+    const forEnv = BILLING_CHECK.forRun({ runId: 'provider-safety-billing' } as MethodRun) as (env: MethodEnv) => ReturnType<typeof createBillingScreen<KbfReferenceV1>>
+    const screen = forEnv({
+      model: SERVICE,
+      sellers: [{ peerId: '11'.repeat(20), service: SERVICE, protocols: MESSAGES.protocols }],
+      billingSellers: [{ peerId: '11'.repeat(20), service: SERVICE, protocols: MESSAGES.protocols }],
+      seller: { proxyBaseUrl: 'http://127.0.0.1:8390', responseAuthReader: unusedResponseAuth, limiter: new ConcurrencyLimiter(4), spendReader: null },
+      reference: {
+        replies: async (_bank: unknown, { bodies }: { bodies: readonly Record<string, unknown>[] }) => {
+          const ok = await mockReferenceAsk()(bodies)
+          return {
+            upstream: ok.upstream,
+            oneProvider: false,
+            results: ok.results.map((r, index) => ({
+              response: {
+                statusCode: 200,
+                body: new TextEncoder().encode(JSON.stringify({ usage: { prompt_tokens: r.inputTokens, completion_tokens: 4, prompt_tokens_details: { cached_tokens: r.cachedRead ?? 0 } } })),
+              },
+              provider: index === 0 ? urlProvider : schemelessProvider,
+              failure: null,
+              tries: 1,
+            })),
+          }
+        },
+      } as never,
+      limiters: { reference: new ConcurrencyLimiter(4) } as never,
+      report: { warn: (message: string) => warnings.push(message), reference: () => {} } as never,
+    } as never)
+    const multiRef = await screen.ready(refBank)
+    const multiRecord = await screen.check(
+      { peerId: '11'.repeat(20), service: SERVICE, serviceAliases: [], protocols: MESSAGES.protocols, pricing: MOCK_PRICES },
+      refBank,
+      { suppression: null, unsuppressed: false },
+    )
+    assert.equal(multiRef.count, null)
+    assert.equal(multiRecord.outcome, 'inconclusive')
+    assert.equal(multiRecord.reference.failure, 'the reference answered from more than one provider')
+    assert.equal(multiRecord.reference.asks[0]!.provider, 'provider-1')
+    assert.equal(multiRecord.reference.asks[1]!.provider, 'provider-2')
+    const serialized = JSON.stringify(multiRecord)
+    for (const text of [serialized, ...warnings, ...debugLines]) {
+      assert.ok(!text.includes(customToken), `emitted raw provider value: ${text}`)
+      assert.ok(!text.includes('upstream.internal.example'), `emitted raw provider URL: ${text}`)
+      assert.ok(!text.includes(schemelessProvider), `emitted schemeless provider host/path: ${text}`)
+    }
+    validateAudited(stored(multiRecord), { auditedPeerId: '11'.repeat(20) })
+
+    // Equal provider labels (URL, schemeless host/path, or key-shaped) across reference and answer asks match live AND on replay.
+    for (const rawProvider of [urlProvider, schemelessProvider, keyShapedProvider]) {
+      const sameRefAsk: BillingReferenceAsk = async (bodies, signal) => {
+        const ok = await mockReferenceAsk()(bodies, signal)
+        return { ...ok, results: ok.results.map((r) => ({ ...r, provider: rawProvider })) }
+      }
+      const { record: paddedRecord, peerId: paddedPeer } = await audit(
+        { behaviour: { ...CHAT_CLAUDE, inflateOutputTo: 40 } },
+        {
+          others: [HONEST_BACKER],
+          reference: { provider: rawProvider },
+          answers: () => sameRefAsk,
+        },
+      )
+      assert.equal(paddedRecord.outcome, 'flag', paddedRecord.reason ?? '')
+      assert.ok(paddedRecord.judgement!.diffFindings.includes('OUTPUT_INFLATED'))
+      assert.ok(paddedRecord.reference.asks.every((ask) => ask.provider === 'provider-1'))
+      assert.ok(paddedRecord.answers.every((answer) => answer.provider === 'provider-1'))
+      const paddedJson = JSON.stringify(paddedRecord)
+      assert.ok(!paddedJson.includes(rawProvider), 'serialized billing evidence emitted raw provider label')
+      validateAudited(stored(paddedRecord), { auditedPeerId: paddedPeer })
+    }
+
+    // Distinct answer-ask provider never collides with the reference provider's opaque label (`provider-2` !== `provider-1`).
+    const otherProviderAsk: BillingReferenceAsk = async (bodies, signal) => {
+      const ok = await mockReferenceAsk()(bodies, signal)
+      return { ...ok, results: ok.results.map((r) => ({ ...r, provider: keyShapedProvider })) }
+    }
+    const { record: mismatchRecord, peerId: mismatchPeer } = await audit(
+      { behaviour: { ...CHAT_CLAUDE, inflateOutputTo: 40 } },
+      {
+        others: [HONEST_BACKER],
+        reference: { provider: schemelessProvider },
+        answers: () => otherProviderAsk,
+      },
+    )
+    assert.ok(mismatchRecord.reference.asks.every((ask) => ask.provider === 'provider-1'))
+    assert.ok(mismatchRecord.answers.length > 0 && mismatchRecord.answers.every((answer) => answer.provider === 'provider-2'))
+    assert.ok(!mismatchRecord.judgement!.diffFindings.includes('OUTPUT_INFLATED'))
+    assert.ok(!JSON.stringify(mismatchRecord).includes(schemelessProvider))
+    assert.ok(!JSON.stringify(mismatchRecord).includes(keyShapedProvider))
+    validateAudited(stored(mismatchRecord), { auditedPeerId: mismatchPeer })
+
+    // Cloning the measured reference before `runBilling` still preserves provider equality via the screen's explicit sanitizer.
+    const cloneTarget = sellerWallet()
+    const cloneBacker = sellerWallet()
+    const cloneProxy = mockBuyerProxy(new Map([
+      [cloneTarget.peerId, { behaviour: { ...CHAT_CLAUDE, inflateOutputTo: 40 }, wallet: cloneTarget, service: SERVICE }],
+      [cloneBacker.peerId, { behaviour: CHAT_CLAUDE, wallet: cloneBacker, service: SERVICE }],
+    ]))
+    const cloneAsk = mockReferenceAsk({ provider: keyShapedProvider })
+    const cloneScreen = createBillingScreen<null>({
+      ...NO_WAIT,
+      sellers: [cloneTarget, cloneBacker].map((w) => ({ peerId: w.peerId, service: SERVICE, protocols: CHAT_CLAUDE.protocols })),
+      reference: async (_settings, sanitizeProvider) => structuredClone(await measureBillingReference({ ask: cloneAsk, sanitizeProvider, ...NO_RETRY_WAIT })),
+      askAnswers: () => cloneAsk,
+      proxyBaseUrl: 'http://127.0.0.1:8390',
+      responseAuthReader: cloneProxy.responseAuthReader,
+      limiter: new ConcurrencyLimiter(4),
+      fetchFn: cloneProxy.fetchFn,
+    })
+    const clonedRecord = await cloneScreen.check(
+      { peerId: cloneTarget.peerId, service: SERVICE, serviceAliases: [], protocols: CHAT_CLAUDE.protocols, pricing: MOCK_PRICES },
+      null,
+      { suppression: null, unsuppressed: false },
+    )
+    assert.equal(clonedRecord.outcome, 'flag', clonedRecord.reason ?? '')
+    assert.ok(clonedRecord.judgement!.diffFindings.includes('OUTPUT_INFLATED'))
+    assert.ok(clonedRecord.reference.asks.every((ask) => ask.provider === 'provider-1'))
+    assert.ok(clonedRecord.answers.every((answer) => answer.provider === 'provider-1'))
+    assert.ok(!JSON.stringify(clonedRecord).includes(keyShapedProvider))
+    validateAudited(stored(clonedRecord), { auditedPeerId: cloneTarget.peerId })
+  } finally {
+    console.warn = originalWarn
+    if (prevDebug === undefined) delete process.env['ANTSEED_DEBUG']
+    else process.env['ANTSEED_DEBUG'] = prevDebug
+    if (prevContentFree === undefined) delete process.env['ANTSEED_CONTENT_FREE_LOGS']
+    else process.env['ANTSEED_CONTENT_FREE_LOGS'] = prevContentFree
+  }
+})
+
+test('billing live witness admission matches replay: a witness offering only a configured alias is not asked live and the record replays valid in submit and confirmation', async () => {
+  const canonical = SERVICE
+  const configuredAlias = 'operator-custom-alias-99'
+  const targetWallet = sellerWallet()
+  const aliasWallet = sellerWallet()
+  const canonicalWallet = sellerWallet()
+  const inflating: MockSellerBehaviour = { ...MESSAGES, inflateInput: 1_500, inflateFrom: 2 }
+  const proxy = mockBuyerProxy(new Map([
+    [targetWallet.peerId, { behaviour: inflating, wallet: targetWallet, service: canonical }],
+    [aliasWallet.peerId, { behaviour: CHAT_CLAUDE, wallet: aliasWallet, service: configuredAlias }],
+    [canonicalWallet.peerId, { behaviour: CHAT_CLAUDE, wallet: canonicalWallet, service: canonical }],
+  ]))
+  const ask = mockReferenceAsk()
+  const screen = createBillingScreen<null>({
+    ...NO_WAIT,
+    model: canonical,
+    sellers: [
+      { peerId: targetWallet.peerId, service: canonical, protocols: inflating.protocols },
+      { peerId: aliasWallet.peerId, service: configuredAlias, protocols: CHAT_CLAUDE.protocols },
+      { peerId: canonicalWallet.peerId, service: canonical, protocols: CHAT_CLAUDE.protocols },
+    ],
+    reference: async (_settings, sanitizeProvider) => measureBillingReference({ ask, sanitizeProvider, ...NO_RETRY_WAIT }),
+    proxyBaseUrl: 'http://127.0.0.1:8390',
+    responseAuthReader: proxy.responseAuthReader,
+    limiter: new ConcurrencyLimiter(4),
+    fetchFn: proxy.fetchFn,
+  })
+  const record = await screen.check(
+    { peerId: targetWallet.peerId, service: canonical, serviceAliases: [canonical, configuredAlias], protocols: inflating.protocols, pricing: MOCK_PRICES },
+    null,
+    { suppression: null, unsuppressed: false },
+  )
+  const askedPeers = new Set(proxy.requests.map((r) => r.peerId))
+  assert.ok(!askedPeers.has(aliasWallet.peerId), 'witness offering only operator-configured alias must not be asked live')
+  assert.ok(askedPeers.has(canonicalWallet.peerId), 'canonical witness must still be asked')
+  assert.equal(record.outcome, 'flag', record.reason ?? '')
+  const evidence = {
+    target: { peerId: targetWallet.peerId, service: canonical },
+    reference: { referenceModel: canonical },
+    billing: stored(record),
+  }
+  assert.doesNotThrow(() => validateStoredChecks(evidence, 'submit'))
+  assert.doesNotThrow(() => validateStoredChecks(evidence, 'confirmer'))
+})
+
+test('billing keeps decisive signed witness votes at the crowd deadline while leaving inconclusive tallies inconclusive in both live and replay', async () => {
+  // Delay the last `slowCount` crowd witnesses (distinct peers after the audited seller) past the crowd deadline.
+  const delayLastWitnesses = (proxy: ReturnType<typeof mockBuyerProxy>, slowCount: number): typeof fetch => {
+    let auditedPeer: string | null = null
+    const witnesses: string[] = []
+    return async (url, init) => {
+      const peer = new Headers(init?.headers).get('x-antseed-pin-peer') ?? ''
+      if (auditedPeer === null) auditedPeer = peer
+      else if (peer !== auditedPeer && !witnesses.includes(peer)) witnesses.push(peer)
+      const witnessIndex = witnesses.indexOf(peer)
+      if (witnessIndex >= 3 - slowCount) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 500)
+          init?.signal?.addEventListener('abort', () => { clearTimeout(timer); resolve() }, { once: true })
+        })
+        if (init?.signal?.aborted) throw new DOMException('aborted', 'AbortError')
+      }
+      return proxy.fetchFn(url, init)
+    }
+  }
+  // 2 backers + 1 pending at the crowd deadline: 0 off-ref + 1 pending cannot outvote 2 backers -> flag holds live and on replay.
+  const { record: decisiveRecord, peerId: decisivePeer } = await audit(
+    { behaviour: { ...MESSAGES, inflateInput: 1_500, inflateFrom: 2 } },
+    {
+      others: [HONEST_BACKER, HONEST_BACKER, HONEST_BACKER],
+      crowdTimeLimitMs: 80,
+      fetch: (proxy) => delayLastWitnesses(proxy, 1),
+    },
+  )
+  assert.equal(decisiveRecord.outcome, 'flag', `expected decisive billing flag at deadline: ${decisiveRecord.reason}`)
+  assert.ok(decisiveRecord.crowd, 'crowd must be stored with completed votes and null for pending witness')
+  assert.equal(decisiveRecord.crowd.counts.length, 3)
+  assert.equal(decisiveRecord.crowd.counts.filter((v) => v === null).length, 1)
+  assert.equal(decisiveRecord.crowd.backers.length, 2)
+  assert.equal(decisiveRecord.judgement!.referenceBacked, true)
+  assert.ok(billingPaidRequests(decisiveRecord).length >= 25)
+  validateAudited(stored(decisiveRecord), { auditedPeerId: decisivePeer })
+
+  // 1 backer + 2 pending at the crowd deadline: 2 pending could outvote 1 backer -> inconclusive in both live and replay.
+  const { record: incRecord, peerId: incPeer } = await audit(
+    { behaviour: { ...MESSAGES, inflateInput: 1_500, inflateFrom: 2 } },
+    {
+      others: [HONEST_BACKER, HONEST_BACKER, HONEST_BACKER],
+      crowdTimeLimitMs: 80,
+      fetch: (proxy) => delayLastWitnesses(proxy, 2),
+    },
+  )
+  assert.equal(incRecord.outcome, 'inconclusive', JSON.stringify(incRecord.crowd))
+  assert.ok(incRecord.crowd, 'crowd must be stored with null entries for pending witnesses')
+  assert.equal(incRecord.crowd.counts.length, 3)
+  assert.equal(incRecord.crowd.counts.filter((v) => v === null).length, 2)
+  assert.equal(incRecord.crowd.backers.length, 1)
+  assert.equal(incRecord.judgement!.referenceBacked, false)
+  validateAudited(stored(incRecord), { auditedPeerId: incPeer })
+  const tampered = stored(incRecord)
+  tampered.outcome = 'flag'
+  assert.throws(() => validateAudited(tampered, { auditedPeerId: incPeer }), /does not follow/)
 })
