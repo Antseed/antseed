@@ -1369,7 +1369,7 @@ describe('BuyerPaymentManager', () => {
       mux.sentSpendingAuths.length = 0;
       manager.recordWorkerAttribution(sellerPeerId, 'req-pool', worker);
       // Priced consistently with TEST_PRICING ($3 in, $15 out per million): 1000 in + 400 out = 9000.
-      const needAuth = (claim: { inputTokens: string; outputTokens: string; lastRequestCost: string; cachedInputTokens?: string; freshInputTokens?: string; requiredCumulativeAmount?: string } = { inputTokens: '1000', outputTokens: '400', lastRequestCost: '9000' }) => manager.handleNeedAuth(sellerPeerId, {
+      const needAuth = (claim: { inputTokens: string; outputTokens: string; lastRequestCost: string; cachedInputTokens?: string; freshInputTokens?: string; requiredCumulativeAmount?: string; deposit?: string } = { inputTokens: '1000', outputTokens: '400', lastRequestCost: '9000' }) => manager.handleNeedAuth(sellerPeerId, {
         channelId, requiredCumulativeAmount: '19000', currentAcceptedCumulative: '10000', deposit: '1000000',
         requestId: 'req-pool', ...claim,
       }, mux);

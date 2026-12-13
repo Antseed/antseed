@@ -9610,7 +9610,7 @@ test('chat cache_control: an Anthropic request to an Anthropic seller passes as 
   assert.equal(await bytesSentToPeer(peer, raw, '/v1/messages'), raw)
 })
 
-test('POST /_antseed/channels/close maps pending_auth to price_mismatch guidance when the channel has stripped price-mismatch excess', async () => {
+test('POST /_antseed/channels/close maps pending_auth to price_mismatch guidance only when closeBlockedByPriceMismatch confirms stripped excess blocks the close target', async () => {
   const peer = makePeer('a', ['openai'])
   const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
   const channelId = '0x' + 'ab'.repeat(32)
@@ -9623,10 +9623,10 @@ test('POST /_antseed/channels/close maps pending_auth to price_mismatch guidance
     retryAfterMs: 2_000,
     requiredCumulativeAmount: '150000',
   }
-  const excessCalls: Array<{ peerId: string; opts: unknown }> = []
+  const calls: Array<{ peerId: string; opts: unknown }> = []
   ;(proxy as any)._node.requestChannelClose = async () => rawPendingAuth
-  ;(proxy as any)._node.hasChannelPriceMismatchExcess = (p: string, opts: unknown) => {
-    excessCalls.push({ peerId: p, opts })
+  ;(proxy as any)._node.closeBlockedByPriceMismatch = (p: string, opts: unknown) => {
+    calls.push({ peerId: p, opts })
     return true
   }
 
@@ -9637,24 +9637,75 @@ test('POST /_antseed/channels/close maps pending_auth to price_mismatch guidance
   }))
 
   assert.equal(res.statusCode, 200, res.body)
-  assert.deepEqual(excessCalls, [{ peerId: peer.peerId, opts: { channelId } }])
+  assert.deepEqual(calls, [{ peerId: peer.peerId, opts: { channelId, requiredCumulativeAmount: '150000' } }])
   const parsed = JSON.parse(res.body) as { ok: boolean; result: Record<string, unknown> }
   assert.equal(parsed.ok, true)
   assert.equal(parsed.result.status, 'rejected')
   assert.equal(parsed.result.code, 'price_mismatch')
   assert.equal(parsed.result.retryAfterMs, undefined)
   assert.match(String(parsed.result.reason), /above the buyer's price/i)
+  assert.match(String(parsed.result.reason), /authorized operator/i)
   assert.match(String(parsed.result.reason), /request-close/i)
+  assert.match(String(parsed.result.reason), /withdraw/i)
   assert.match(String(parsed.result.reason), /15-minute/i)
   assert.match(String(parsed.result.reason), /operator pays gas/i)
+  assert.match(String(parsed.result.reason), /separate operator wallet/i)
   assert.doesNotMatch(String(parsed.result.reason), /antseed buyer channels/)
 })
 
-test('POST /_antseed/channels/close leaves ordinary pending_auth unchanged when there is no stripped price-mismatch excess', async () => {
+test('POST /_antseed/channels/close keeps pending_auth and retryAfterMs when an existing buyer signature covers requiredCumulativeAmount, target is unknown, or there is no mismatch', async () => {
   const peer = makePeer('a', ['openai'])
   const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
   const channelId = '0x' + 'cd'.repeat(32)
-  const rawPendingAuth = {
+
+  // (b) Positive mismatch marker on the channel, but already-signed amount covers seller's requiredCumulativeAmount (e.g. --no-auth).
+  const coveredPendingAuth = {
+    version: 1 as const,
+    channelId,
+    status: 'rejected' as const,
+    code: 'pending_auth' as const,
+    reason: 'unsigned spend outstanding (spent=90000 signed=60000)',
+    retryAfterMs: 2_000,
+    requiredCumulativeAmount: '90000',
+  }
+  const seenCalls: Array<{ peerId: string; opts: unknown }> = []
+  ;(proxy as any)._node.hasChannelPriceMismatchExcess = () => true
+  ;(proxy as any)._node.closeBlockedByPriceMismatch = (p: string, opts: { requiredCumulativeAmount?: string }) => {
+    seenCalls.push({ peerId: p, opts })
+    // Simulate buyer with signed=120,000 > required=90,000, or unknown required target.
+    if (!opts.requiredCumulativeAmount) return false
+    return BigInt(opts.requiredCumulativeAmount) > 120_000n
+  }
+  ;(proxy as any)._node.requestChannelClose = async () => coveredPendingAuth
+
+  const coveredRes = await invokeProxy(proxy, makeProxyRequest({
+    method: 'POST',
+    path: '/_antseed/channels/close',
+    body: { peerId: peer.peerId, includeAuth: false },
+  }))
+  assert.equal(coveredRes.statusCode, 200, coveredRes.body)
+  assert.deepEqual(JSON.parse(coveredRes.body), { ok: true, result: coveredPendingAuth })
+
+  // (c) Positive mismatch marker, unknown target (requiredCumulativeAmount omitted).
+  const unknownTargetPendingAuth = {
+    version: 1 as const,
+    channelId,
+    status: 'rejected' as const,
+    code: 'pending_auth' as const,
+    reason: 'unsigned spend outstanding',
+    retryAfterMs: 2_000,
+  }
+  ;(proxy as any)._node.requestChannelClose = async () => unknownTargetPendingAuth
+  const unknownRes = await invokeProxy(proxy, makeProxyRequest({
+    method: 'POST',
+    path: '/_antseed/channels/close',
+    body: { peerId: peer.peerId, includeAuth: true },
+  }))
+  assert.equal(unknownRes.statusCode, 200, unknownRes.body)
+  assert.deepEqual(JSON.parse(unknownRes.body), { ok: true, result: unknownTargetPendingAuth })
+
+  // (d) No mismatch on channel.
+  const ordinaryPendingAuth = {
     version: 1 as const,
     channelId,
     status: 'rejected' as const,
@@ -9663,17 +9714,17 @@ test('POST /_antseed/channels/close leaves ordinary pending_auth unchanged when 
     retryAfterMs: 2_000,
     requiredCumulativeAmount: '150000',
   }
-  ;(proxy as any)._node.requestChannelClose = async () => rawPendingAuth
-  ;(proxy as any)._node.hasChannelPriceMismatchExcess = () => false
-
-  const res = await invokeProxy(proxy, makeProxyRequest({
+  ;(proxy as any)._node.requestChannelClose = async () => ordinaryPendingAuth
+  ;(proxy as any)._node.closeBlockedByPriceMismatch = () => false
+  const noMismatchRes = await invokeProxy(proxy, makeProxyRequest({
     method: 'POST',
     path: '/_antseed/channels/close',
     body: { peerId: peer.peerId, includeAuth: true },
   }))
-
-  assert.equal(res.statusCode, 200, res.body)
-  const parsed = JSON.parse(res.body) as { ok: boolean; result: Record<string, unknown> }
-  assert.equal(parsed.ok, true)
-  assert.deepEqual(parsed.result, rawPendingAuth)
+  assert.equal(noMismatchRes.statusCode, 200, noMismatchRes.body)
+  assert.deepEqual(JSON.parse(noMismatchRes.body), { ok: true, result: ordinaryPendingAuth })
+  assert.deepEqual(seenCalls, [
+    { peerId: peer.peerId, opts: { channelId, requiredCumulativeAmount: '90000' } },
+    { peerId: peer.peerId, opts: { channelId, requiredCumulativeAmount: undefined } },
+  ])
 })

@@ -335,8 +335,12 @@ test('channels close prints on-chain request-close guidance (not retry-shortly) 
 
   assert.match(combined, /price_mismatch/);
   assert.match(combined, /above the buyer's price/i);
+  assert.match(combined, /authorized operator/i);
+  assert.match(combined, /if this buyer wallet is itself authorized/i);
   assert.match(combined, new RegExp(`antseed buyer channels request-close ${id}`));
   assert.match(combined, new RegExp(`antseed buyer channels withdraw ${id}`));
+  assert.match(combined, /separate authorized operator/i);
+  assert.match(combined, /operator wallet/i);
   assert.match(combined, /15-minute/i);
   assert.match(combined, /operator pays gas/i);
   assert.doesNotMatch(combined, /catch-up authorization was just requested/i);

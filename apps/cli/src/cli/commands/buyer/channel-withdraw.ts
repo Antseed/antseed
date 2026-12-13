@@ -198,10 +198,17 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
         console.log(
           "The seller charges above the buyer's price for its responses, so this channel cannot close cooperatively.",
         );
-        console.log(chalk.cyan(`  antseed buyer channels request-close ${localChannel.sessionId}`));
         console.log(
           chalk.dim(
-            `  ...then withdraw after the 15-minute wait (operator pays gas): antseed buyer channels withdraw ${localChannel.sessionId}`,
+            'The authorized operator must submit on-chain request-close and then withdraw after the 15-minute wait (operator pays gas).',
+          ),
+        );
+        console.log(chalk.dim('If this buyer wallet is itself authorized:'));
+        console.log(chalk.cyan(`  antseed buyer channels request-close ${localChannel.sessionId}`));
+        console.log(chalk.cyan(`  antseed buyer channels withdraw ${localChannel.sessionId}`));
+        console.log(
+          chalk.dim(
+            'If a separate authorized operator manages this buyer, submit request-close and withdraw from that operator wallet instead.',
           ),
         );
       } else {

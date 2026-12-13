@@ -4249,8 +4249,9 @@ export class BuyerProxy {
         const rawResult = await this._node.requestChannelClose(peerId, { includeAuth, ...(channelId ? { channelId } : {}), ...(identity ? { buyerIdentity: identity } : {}) })
         const priceMismatchBlocked = rawResult.status === 'rejected'
           && rawResult.code === 'pending_auth'
-          && (this._node.hasChannelPriceMismatchExcess?.(peerId, {
+          && (this._node.closeBlockedByPriceMismatch?.(peerId, {
             channelId: rawResult.channelId || channelId,
+            requiredCumulativeAmount: rawResult.requiredCumulativeAmount,
             ...(identity ? { buyerIdentity: identity } : {}),
           }) ?? false)
         const result = priceMismatchBlocked
@@ -4261,7 +4262,8 @@ export class BuyerProxy {
                 code: 'price_mismatch' as const,
                 reason:
                   `The seller charges above the buyer's price for its responses, so this channel cannot close cooperatively. `
-                  + `Close it on-chain (request-close), then withdraw after the 15-minute wait (operator pays gas).`,
+                  + `The authorized operator must submit on-chain request-close, then withdraw after the 15-minute wait (operator pays gas): `
+                  + `use the buyer wallet when it is itself authorized, or submit both transactions from your separate operator wallet.`,
               }
             })()
           : rawResult

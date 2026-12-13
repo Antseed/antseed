@@ -17,6 +17,8 @@ import {
   makeChannelsDomain,
   decodeSpendingAuthMetadata,
   encodeMetadata,
+  MAX_METADATA_SERVICES,
+  OTHER_SERVICES_METADATA_ID,
   ZERO_METADATA,
   zeroMetadataForHash,
   ZERO_METADATA_HASHES,
@@ -355,34 +357,59 @@ function serviceAttributionAdvances(
 
   const nextServices = new Map<string, DecodedSpendingAuthMetadata['services'][number]>();
   let totalServiceAmount = 0n;
+  // `decodeSpendingAuthMetadata` in packages/protocol/src/signatures.ts decodes
+  // every per-service counter as uint256 and supplies 0n for the field absent in v4.
   for (const entry of nextMeta.services) {
     const id = entry.serviceId.toLowerCase();
     if (nextServices.has(id)) return false;
-    if (
-      entry.cumulativeAmount < 0n
-      || entry.cumulativeInputTokens < 0n
-      || entry.cumulativeCachedInputTokens < 0n
-      || entry.cumulativeOutputTokens < 0n
-      || entry.cumulativeRequestCount < 0n
-      || entry.cumulativeOutputImages < 0n
-      || entry.cumulativeVideoGenerations < 0n
-      || entry.cumulativeVideoSeconds < 0n
-      || entry.cumulativeInputCharacters < 0n
-    ) {
-      return false;
-    }
     totalServiceAmount += entry.cumulativeAmount;
     nextServices.set(id, entry);
   }
   if (totalServiceAmount > cumulativeAmount) return false;
 
+  const otherId = OTHER_SERVICES_METADATA_ID.toLowerCase();
   const latestServices = new Map<string, DecodedSpendingAuthMetadata['services'][number]>();
+  let latestExplicitCount = 0;
   for (const prev of latestMeta.services) {
     const id = prev.serviceId.toLowerCase();
     if (latestServices.has(id)) return false;
     latestServices.set(id, prev);
+    if (id !== otherId) latestExplicitCount += 1;
+  }
+
+  // Legacy metadata persisted before the overflow reservation existed may carry
+  // >= MAX_METADATA_SERVICES explicit entries. Consolidating excess explicit
+  // entries into OTHER_SERVICES_METADATA_ID is allowed ONLY when EVERY vanished
+  // explicit entry's 9 counters are fully and monotonically reconciled into
+  // OTHER_SERVICES_METADATA_ID (and OTHER itself never disappears).
+  const allowLegacyFold = latestExplicitCount >= MAX_METADATA_SERVICES;
+  let vanishedAmount = 0n;
+  let vanishedInputTokens = 0n;
+  let vanishedCachedInputTokens = 0n;
+  let vanishedOutputTokens = 0n;
+  let vanishedRequestCount = 0n;
+  let vanishedOutputImages = 0n;
+  let vanishedVideoGenerations = 0n;
+  let vanishedVideoSeconds = 0n;
+  let vanishedInputCharacters = 0n;
+  let hasVanished = false;
+
+  for (const [id, prev] of latestServices) {
     const updated = nextServices.get(id);
-    if (!updated) return false;
+    if (!updated) {
+      if (!allowLegacyFold || id === otherId) return false;
+      hasVanished = true;
+      vanishedAmount += prev.cumulativeAmount;
+      vanishedInputTokens += prev.cumulativeInputTokens;
+      vanishedCachedInputTokens += prev.cumulativeCachedInputTokens;
+      vanishedOutputTokens += prev.cumulativeOutputTokens;
+      vanishedRequestCount += prev.cumulativeRequestCount;
+      vanishedOutputImages += prev.cumulativeOutputImages;
+      vanishedVideoGenerations += prev.cumulativeVideoGenerations;
+      vanishedVideoSeconds += prev.cumulativeVideoSeconds;
+      vanishedInputCharacters += prev.cumulativeInputCharacters;
+      continue;
+    }
     if (
       updated.cumulativeAmount < prev.cumulativeAmount
       || updated.cumulativeInputTokens < prev.cumulativeInputTokens
@@ -398,9 +425,30 @@ function serviceAttributionAdvances(
     }
   }
 
+  const prevOther = latestServices.get(otherId);
+  const nextOther = nextServices.get(otherId);
+  if (hasVanished) {
+    if (!nextOther) return false;
+    if (
+      nextOther.cumulativeAmount < (prevOther?.cumulativeAmount ?? 0n) + vanishedAmount
+      || nextOther.cumulativeInputTokens < (prevOther?.cumulativeInputTokens ?? 0n) + vanishedInputTokens
+      || nextOther.cumulativeCachedInputTokens < (prevOther?.cumulativeCachedInputTokens ?? 0n) + vanishedCachedInputTokens
+      || nextOther.cumulativeOutputTokens < (prevOther?.cumulativeOutputTokens ?? 0n) + vanishedOutputTokens
+      || nextOther.cumulativeRequestCount < (prevOther?.cumulativeRequestCount ?? 0n) + vanishedRequestCount
+      || nextOther.cumulativeOutputImages < (prevOther?.cumulativeOutputImages ?? 0n) + vanishedOutputImages
+      || nextOther.cumulativeVideoGenerations < (prevOther?.cumulativeVideoGenerations ?? 0n) + vanishedVideoGenerations
+      || nextOther.cumulativeVideoSeconds < (prevOther?.cumulativeVideoSeconds ?? 0n) + vanishedVideoSeconds
+      || nextOther.cumulativeInputCharacters < (prevOther?.cumulativeInputCharacters ?? 0n) + vanishedInputCharacters
+    ) {
+      return false;
+    }
+  }
+
   for (const [id, updated] of nextServices) {
-    const prevAmount = latestServices.get(id)?.cumulativeAmount ?? 0n;
-    if (updated.cumulativeAmount > prevAmount) return true;
+    const baseAmount = id === otherId
+      ? (prevOther?.cumulativeAmount ?? 0n) + vanishedAmount
+      : (latestServices.get(id)?.cumulativeAmount ?? 0n);
+    if (updated.cumulativeAmount > baseAmount) return true;
   }
   return false;
 }
@@ -3844,9 +3892,17 @@ export class SellerPaymentManager {
 
     const useSignedAuth = best.sig !== '0x' && best.amount > onChainSettled;
     const finalAmount = useSignedAuth ? best.amount : onChainSettled;
-    // At the settled amount the buyer's latest auth still goes along: Channels skips its
-    // check, but a colony pool verifies it and pays the worker attribution it carries from
-    // what earlier settlements held unattributed (a tail at the reserve ceiling).
+    // Deployed contract boundary (AntseedChannels.sol:295: `if (finalAmount > channel.settled) _settleSpend(...)`):
+    // - When `finalAmount > onChainSettled` (unsettled headroom), close() runs
+    //   `_settleSpend` and records the adopted service attribution metadata hash
+    //   and `ChannelSettled` event on-chain.
+    // - When `finalAmount === onChainSettled` (e.g. an idle settle() already
+    //   settled that signed amount on-chain), AntseedChannels skips `_settleSpend`,
+    //   so on-chain service attribution stays at what was already settled while
+    //   updated service attribution remains in the buyer's local record (funds
+    //   and refund are unaffected either way). The latest auth still goes along
+    //   because a colony pool verifies it and pays any worker attribution tail
+    //   from what earlier settlements held unattributed.
     const sendAuth = best.sig !== '0x' && best.amount >= onChainSettled;
     const metadata = sendAuth ? best.metadata : '0x';
     const sig = sendAuth ? best.sig : '0x';
@@ -3937,6 +3993,12 @@ export class SellerPaymentManager {
    * update (a growing worker tail or monotonic service-attribution advance).
    * Persisted, its amount with its signature and metadata, so a crash between
    * here and close() doesn't lose the newer claim or attribution.
+   *
+   * On-chain recording boundary (`AntseedChannels.sol:295`): a same-amount close
+   * records updated service attribution on-chain ONLY when `finalAmount > channel.settled`
+   * (unsettled headroom); if that amount was already fully settled on-chain (e.g.
+   * by an idle settle), the close succeeds without error and funds are unaffected
+   * while updated service attribution remains in the buyer's local record.
    */
   private _adoptBuyerCloseAuth(channelId: string, buyerAuth: LatestAuth): void {
     const current = this._latestAuth.get(channelId);

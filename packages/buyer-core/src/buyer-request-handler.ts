@@ -16,7 +16,7 @@ import type { ProxyMux } from './proxy-mux.js';
 import { PaymentMux } from './payment-mux.js';
 import { ConnectionState } from '@antseed/protocol/connection-state';
 import { extractRequestedProvider, type BuyerPaymentNegotiator, type SelectedBillingRoute } from './buyer-payment-negotiator.js';
-import { announcedPricingFor, announcedUnitModelFor, metadataTimestampOf } from './buyer-payment-manager.js';
+import { metadataTimestampOf } from './buyer-payment-manager.js';
 import { debugLog, debugWarn } from './debug.js';
 import type { VerificationMux } from './verification-mux.js';
 import type { ResponseAuthSink } from './interfaces.js';
@@ -248,29 +248,24 @@ export class BuyerRequestHandler {
       videoRoute,
       freeByPrice: rawFreeByPrice,
     } = resolveRequestBilling(peer, req, options?.controlPlane === true);
-    const acceptedAnnounced = negotiator?.bpm?.getAcceptedAnnouncedPricing?.(
-      peer.peerId,
-      metadataTimestampOf(peer.metadata),
-    ) ?? null;
-    let billingRoute = rawBillingRoute;
-    if (rawBillingRoute && acceptedAnnounced) {
-      const { unitModel: _staleUnitModel, ...routeWithoutUnitModel } = rawBillingRoute;
-      const acceptedUnitModel = announcedUnitModelFor(
-        acceptedAnnounced.unitModels,
-        rawBillingRoute.provider,
-        rawBillingRoute.service,
-        rawBillingRoute.serviceApiProtocol,
-      );
-      billingRoute = {
-        ...routeWithoutUnitModel,
-        tokenPricing: announcedPricingFor(
-          acceptedAnnounced.pricingMap,
+    const acceptedRoutePricing = rawBillingRoute
+      ? (negotiator?.bpm?.getAcceptedAnnouncedRoutePricing?.(
+          peer.peerId,
+          metadataTimestampOf(peer.metadata),
           rawBillingRoute.provider,
           rawBillingRoute.service,
-        ),
-        ...(acceptedUnitModel ? { unitModel: acceptedUnitModel } : {}),
-        ...(acceptedAnnounced.metadataTimestamp !== null
-          ? { metadataTimestamp: acceptedAnnounced.metadataTimestamp }
+          rawBillingRoute.serviceApiProtocol,
+        ) ?? null)
+      : null;
+    let billingRoute = rawBillingRoute;
+    if (rawBillingRoute && acceptedRoutePricing) {
+      const { unitModel: _staleUnitModel, ...routeWithoutUnitModel } = rawBillingRoute;
+      billingRoute = {
+        ...routeWithoutUnitModel,
+        tokenPricing: acceptedRoutePricing.tokenPricing,
+        ...(acceptedRoutePricing.unitModel ? { unitModel: acceptedRoutePricing.unitModel } : {}),
+        ...(acceptedRoutePricing.metadataTimestamp !== null
+          ? { metadataTimestamp: acceptedRoutePricing.metadataTimestamp }
           : {}),
       };
     }
@@ -279,7 +274,7 @@ export class BuyerRequestHandler {
     // keeping `rawFreeByPrice` true guarantees a free-only request never
     // negotiates or pays when a newer paid snapshot outlives a prior session.
     const freeByPrice = rawFreeByPrice
-      || (billingRoute && acceptedAnnounced ? isBillingRouteFree(billingRoute) : false);
+      || (billingRoute && acceptedRoutePricing ? isBillingRouteFree(billingRoute) : false);
     // Set when a video create is priced; reported on its accepted response so the caller can reserve it until delivery.
     let videoPriceUsdc: bigint | undefined;
     const adaptPeerResponse = (response: SerializedHttpResponse): SerializedHttpResponse => {

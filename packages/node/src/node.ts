@@ -1736,15 +1736,19 @@ export class AntseedNode extends EventEmitter {
   }
 
   /**
-   * Whether the active or specified channel with `sellerPeerId` has tracked or
-   * persisted stripped pure price-mismatch excess.
+   * Whether a seller's cooperative-close `pending_auth` rejection is blocked
+   * specifically because the buyer refuses stripped pure price-mismatch excess.
    */
-  hasChannelPriceMismatchExcess(
+  closeBlockedByPriceMismatch(
     sellerPeerId: string,
-    opts: { channelId?: string; buyerIdentity?: string } = {},
+    opts: { channelId?: string; requiredCumulativeAmount?: string | bigint | null; buyerIdentity?: string } = {},
   ): boolean {
     const { paymentManager } = this._buyerAccount(opts.buyerIdentity);
-    return paymentManager?.hasPriceMismatchExcess(sellerPeerId, opts.channelId) ?? false;
+    return paymentManager?.closeBlockedByPriceMismatch(
+      sellerPeerId,
+      opts.channelId,
+      opts.requiredCumulativeAmount,
+    ) ?? false;
   }
 
   /** The paying identity's open connection to a seller, reconnecting when needed. */

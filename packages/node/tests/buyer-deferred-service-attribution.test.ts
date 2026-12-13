@@ -15,8 +15,11 @@ import {
   makeChannelsDomain,
   MAX_METADATA_SERVICES,
   OTHER_SERVICES_METADATA_ID,
+  OUTPUT_IMAGE_TOKEN_EQUIVALENT,
   signSpendingAuth,
+  withOtherServicesAmount,
   type SpendingAuthMetadata,
+  type SpendingAuthServiceMetadata,
 } from '@antseed/protocol/signatures';
 import { appendWorkerTail } from '@antseed/protocol/worker-attribution';
 import { fakeChannelChain } from './helpers/fake-channel-chain.js';
@@ -853,6 +856,17 @@ describe('deferred per-service attribution after capped signing', () => {
       cumulative: '60000',
       verifiedCost: '85000',
       entries: [],
+      pendingUsage: [{
+        service: null,
+        requests: '1',
+        inputTokens: '25000',
+        cachedInputTokens: '0',
+        outputTokens: '0',
+        outputImages: '0',
+        videoGenerations: '0',
+        videoSeconds: '0',
+        inputCharacters: '0',
+      }],
     });
 
     // Restart with disableMetadataV2Services: true and zero overdraft window.
@@ -873,6 +887,10 @@ describe('deferred per-service attribution after capped signing', () => {
     await sellerPrompt(85_000n, 60_000n);
     expect(signed()).toBe(85_000n);
     expect(fixture.store.getServiceTotals(fixture.channelId)).toEqual([]);
+    const postRestartMeta = decodeSpendingAuthMetadata(lastNonReserveSpendingAuth().metadata);
+    expect(postRestartMeta.cumulativeRequestCount).toBe(2n);
+    expect(postRestartMeta.cumulativeInputTokens).toBe(85_000n);
+    expect(postRestartMeta.services).toEqual([]);
     expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).toBeNull();
   });
 
@@ -1344,6 +1362,465 @@ describe('deferred per-service attribution after capped signing', () => {
         expect(settledServices.get(getServiceMetadataId('model-b'))).toBe(25_000n);
       } finally {
         sellerStore.close();
+      }
+    });
+
+    it('records new service attribution on-chain on an unsettled same-amount close, and keeps earlier on-chain attribution when already settled', async () => {
+      const sellerReserve = 100_000n;
+      const signedHeadroom = 60_000n;
+      const runScenario = async (alreadySettled: boolean, suffix: string) => {
+        const sellerIdentity = identityFromPrivateKeyHex(alreadySettled ? '3c'.repeat(32) : '3b'.repeat(32));
+        fixture.sellerPeerId = sellerIdentity.peerId;
+        await fixture.newManager({ maxPerRequestUsdc: signedHeadroom, maxReserveAmountUsdc: sellerReserve });
+        const { sellerStore, seller, chain, sellerMux } = createSeller(
+          join(fixture.tempDir, `seller-settled-boundary-${suffix}`),
+          alreadySettled ? '3c'.repeat(32) : '3b'.repeat(32),
+          fixture.identity.wallet.address,
+          sellerReserve,
+        );
+        try {
+          const stored = fixture.store.getChannel(fixture.channelId)!;
+          const emptyMeta: SpendingAuthMetadata = {
+            cumulativeInputTokens: 0n,
+            cumulativeOutputTokens: 0n,
+            cumulativeRequestCount: 0n,
+            services: [],
+          };
+          await expect(seller.handleSpendingAuth(fixture.identity.peerId, {
+            channelId: fixture.channelId,
+            cumulativeAmount: '0',
+            metadataHash: computeMetadataHash(emptyMeta),
+            metadata: encodeMetadata(emptyMeta),
+            spendingAuthSig: stored.latestReserveAuthSig!,
+            reserveSalt: stored.reserveSalt!,
+            reserveMaxAmount: sellerReserve.toString(),
+            reserveDeadline: stored.latestReserveDeadline!,
+          }, sellerMux)).resolves.toBe('reserved');
+
+          // Buyer signs 60,000 headroom-only auth (empty services) and seller accepts it.
+          await sellerPrompt(signedHeadroom, 0n);
+          const originalAuth = lastNonReserveSpendingAuth();
+          await expect(seller.handleSpendingAuth(fixture.identity.peerId, originalAuth, sellerMux)).resolves.toBe('accepted');
+
+          if (alreadySettled) {
+            // Simulate an idle on-chain settle() of the 60,000 headroom before deferred attribution is closed.
+            await seller.channelsClient.settle(
+              sellerIdentity.wallet,
+              fixture.channelId,
+              signedHeadroom,
+              originalAuth.metadata,
+              originalAuth.spendingAuthSig,
+            );
+            expect((await seller.channelsClient.getSession(fixture.channelId)).settled).toBe(signedHeadroom);
+            expect((await seller.channelsClient.getSession(fixture.channelId)).metadataHash.toLowerCase())
+              .toBe(originalAuth.metadataHash.toLowerCase());
+          }
+
+          // Defer two services inside the 60,000 headroom without advancing signed cumulative.
+          fixture.manager.trackRequestService(`sb-r1-${suffix}`, 'model-a');
+          deliver(`sb-r1-${suffix}`, 20_000n, 'model-a');
+          await fixture.sellerClaims(`sb-r1-${suffix}`, 20_000n, 20_000n, undefined, 20_000n);
+          fixture.manager.trackRequestService(`sb-r2-${suffix}`, 'model-b');
+          deliver(`sb-r2-${suffix}`, 15_000n, 'model-b');
+          await fixture.sellerClaims(`sb-r2-${suffix}`, 15_000n, 15_000n, undefined, 35_000n);
+
+          const closeReq = await fixture.manager.buildCloseChannelRequest(fixture.sellerPeerId);
+          expect(closeReq.cumulativeAmount).toBe(signedHeadroom.toString());
+          const closeResult = await seller.handleCloseChannelRequest(fixture.identity.peerId, closeReq, sellerMux);
+          expect(closeResult.status).toBe('closed');
+          expect(closeResult.finalAmount).toBe(signedHeadroom.toString());
+          expect(chain.chain.get(fixture.channelId)?.settled).toBe(signedHeadroom);
+          expect(chain.chain.get(fixture.channelId)?.status).toBe(2);
+
+          const onChainAfter = await seller.channelsClient.getSession(fixture.channelId);
+          if (alreadySettled) {
+            // AntseedChannels.sol:295 skips _settleSpend when finalAmount == channel.settled,
+            // so on-chain attribution stays at the earlier settled hash while buyer retains local attribution.
+            expect(onChainAfter.metadataHash.toLowerCase()).toBe(originalAuth.metadataHash.toLowerCase());
+          } else {
+            // Unsettled headroom (finalAmount > channel.settled) runs _settleSpend and records the new attribution on-chain.
+            expect(onChainAfter.metadataHash.toLowerCase()).toBe(closeReq.metadataHash!.toLowerCase());
+          }
+          // Buyer local store retains the updated service attribution in both cases.
+          expect(storedServiceMap(fixture.channelId).get(getServiceMetadataId('model-a'))?.amount).toBe(20_000n);
+          expect(storedServiceMap(fixture.channelId).get(getServiceMetadataId('model-b'))?.amount).toBe(15_000n);
+        } finally {
+          sellerStore.close();
+        }
+      };
+
+      await runScenario(false, 'unsettled');
+      await runScenario(true, 'settled');
+    });
+
+    it('preserves pending request, token, and unit usage counters alongside deferred spend across restart and close without double-counting', async () => {
+      const sellerReserve = 60_000n;
+      const sellerIdentity = identityFromPrivateKeyHex('3d'.repeat(32));
+      fixture.sellerPeerId = sellerIdentity.peerId;
+      await fixture.newManager({ maxPerRequestUsdc: 60_000n, maxReserveAmountUsdc: sellerReserve });
+      const { sellerStore, seller, chain, sellerMux } = createSeller(
+        join(fixture.tempDir, 'seller-usage-restart-close'),
+        '3d'.repeat(32),
+        fixture.identity.wallet.address,
+        sellerReserve,
+      );
+      try {
+        const stored = fixture.store.getChannel(fixture.channelId)!;
+        const emptyMeta: SpendingAuthMetadata = {
+          cumulativeInputTokens: 0n,
+          cumulativeOutputTokens: 0n,
+          cumulativeRequestCount: 0n,
+          services: [],
+        };
+        await expect(seller.handleSpendingAuth(fixture.identity.peerId, {
+          channelId: fixture.channelId,
+          cumulativeAmount: '0',
+          metadataHash: computeMetadataHash(emptyMeta),
+          metadata: encodeMetadata(emptyMeta),
+          spendingAuthSig: stored.latestReserveAuthSig!,
+          reserveSalt: stored.reserveSalt!,
+          reserveMaxAmount: sellerReserve.toString(),
+          reserveDeadline: stored.latestReserveDeadline!,
+        }, sellerMux)).resolves.toBe('reserved');
+
+        // Pre-sign 60,000 headroom with zero usage and empty services.
+        await sellerPrompt(60_000n, 0n);
+        const originalAuth = lastNonReserveSpendingAuth();
+        await expect(seller.handleSpendingAuth(fixture.identity.peerId, originalAuth, sellerMux)).resolves.toBe('accepted');
+
+        // Response 1 inside headroom: token response with input (15,000), cached (5,000), output (5,000) -> 20,000 cost.
+        fixture.manager.trackRequestService('usage-r1', 'model-tok');
+        fixture.manager.recordDeliveredResponse(fixture.sellerPeerId, 'usage-r1', {
+          costUsdc: 20_000n,
+          service: 'model-tok',
+          usage: { inputTokens: 15_000n, cachedInputTokens: 5_000n, outputTokens: 5_000n },
+        });
+        await fixture.manager.handleNeedAuth(fixture.sellerPeerId, {
+          channelId: fixture.channelId,
+          requestId: 'usage-r1',
+          lastRequestCost: '20000',
+          inputTokens: '15000',
+          cachedInputTokens: '5000',
+          freshInputTokens: '10000',
+          outputTokens: '5000',
+          requiredCumulativeAmount: '20000',
+          currentAcceptedCumulative: '60000',
+          deposit: sellerReserve.toString(),
+        }, fixture.mux);
+
+        // Response 2 inside headroom: unit response with output_images (2) + input_characters (40) -> 15,000 cost.
+        fixture.manager.trackRequestService('usage-r2', 'model-unit');
+        fixture.manager.recordDeliveredResponse(fixture.sellerPeerId, 'usage-r2', {
+          costUsdc: 15_000n,
+          service: 'model-unit',
+          usage: {
+            inputTokens: 100n,
+            cachedInputTokens: 0n,
+            outputTokens: 0n,
+            unitUsage: { units: { output_images: 2, input_characters: 40 } },
+          },
+        });
+        await fixture.manager.handleNeedAuth(fixture.sellerPeerId, {
+          channelId: fixture.channelId,
+          requestId: 'usage-r2',
+          lastRequestCost: '15000',
+          inputTokens: '15000',
+          freshInputTokens: '15000',
+          cachedInputTokens: '0',
+          outputTokens: '0',
+          requiredCumulativeAmount: '35000',
+          currentAcceptedCumulative: '60000',
+          deposit: sellerReserve.toString(),
+        }, fixture.mux);
+
+        expect(signed()).toBe(60_000n);
+        expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).not.toBeNull();
+
+        // Restart buyer (SQLite reload), build close auth, and close through real SellerPaymentManager.
+        fixture.store.close();
+        fixture.store = new ChannelStore(fixture.tempDir);
+        fixture.reserve = sellerReserve;
+        fixture.manager = fixture.createManager({ maxPerRequestUsdc: 60_000n, maxReserveAmountUsdc: sellerReserve });
+        vi.spyOn(fixture.manager, 'getBalance').mockImplementation(async () => ({ available: 1_000_000n, reserved: sellerReserve }));
+        fixture.manager.setChannelDepositReader(async () => sellerReserve);
+        await fixture.manager.reconcileReserveAmount(fixture.sellerPeerId, sellerReserve);
+
+        const closeReq = await fixture.manager.buildCloseChannelRequest(fixture.sellerPeerId);
+        expect(closeReq.cumulativeAmount).toBe('60000');
+        expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).toBeNull();
+
+        const closeResult = await seller.handleCloseChannelRequest(fixture.identity.peerId, closeReq, sellerMux);
+        expect(closeResult.status).toBe('closed');
+        const settledMeta = decodeSpendingAuthMetadata(chain.close.mock.calls[0]![3] as string);
+        const expectedImageTokens = 2n * OUTPUT_IMAGE_TOKEN_EQUIVALENT;
+        expect(settledMeta.cumulativeRequestCount).toBe(2n);
+        expect(settledMeta.cumulativeInputTokens).toBe(15_100n);
+        expect(settledMeta.cumulativeOutputTokens).toBe(5_000n + expectedImageTokens);
+        expect(settledMeta.cumulativeOutputImages).toBe(2n);
+        expect(settledMeta.cumulativeInputCharacters).toBe(40n);
+        const byId = new Map(settledMeta.services.map((entry) => [entry.serviceId, entry]));
+        expect(byId.get(getServiceMetadataId('model-tok'))).toMatchObject({
+          cumulativeAmount: 20_000n,
+          cumulativeRequestCount: 1n,
+          cumulativeInputTokens: 15_000n,
+          cumulativeCachedInputTokens: 5_000n,
+          cumulativeOutputTokens: 5_000n,
+        });
+        expect(byId.get(getServiceMetadataId('model-unit'))).toMatchObject({
+          cumulativeAmount: 15_000n,
+          cumulativeRequestCount: 1n,
+          cumulativeInputTokens: 100n,
+          cumulativeOutputTokens: expectedImageTokens,
+          cumulativeOutputImages: 2n,
+          cumulativeInputCharacters: 40n,
+        });
+
+        // No double-counting when signPerRequestAuth runs without restart after a headroom-deferred NeedAuth.
+        await openTightChannel({ maxPerRequestUsdc: 60_000n, maxReserveAmountUsdc: sellerReserve });
+        await sellerPrompt(60_000n, 0n);
+        fixture.manager.trackRequestService('nodup-r1', 'model-tok');
+        fixture.manager.recordDeliveredResponse(fixture.sellerPeerId, 'nodup-r1', {
+          costUsdc: 20_000n,
+          service: 'model-tok',
+          usage: { inputTokens: 15_000n, cachedInputTokens: 5_000n, outputTokens: 5_000n },
+        });
+        await fixture.manager.handleNeedAuth(fixture.sellerPeerId, {
+          channelId: fixture.channelId,
+          requestId: 'nodup-r1',
+          lastRequestCost: '20000',
+          inputTokens: '15000',
+          cachedInputTokens: '5000',
+          freshInputTokens: '10000',
+          outputTokens: '5000',
+          requiredCumulativeAmount: '20000',
+          currentAcceptedCumulative: '60000',
+          deposit: sellerReserve.toString(),
+        }, fixture.mux);
+        const { payload: perReqPayload } = await fixture.manager.signPerRequestAuth(fixture.sellerPeerId, {
+          requestId: 'nodup-r1',
+          inputBytes: new Uint8Array(),
+          outputBytes: new Uint8Array(),
+          reportedInputTokens: 15_000n,
+          reportedCachedInputTokens: 5_000n,
+          reportedOutputTokens: 5_000n,
+          sellerClaimedCost: 20_000n,
+          service: 'model-tok',
+        });
+        const noDupMeta = decodeSpendingAuthMetadata(perReqPayload.metadata);
+        expect(noDupMeta.cumulativeRequestCount).toBe(1n);
+        expect(noDupMeta.cumulativeInputTokens).toBe(15_000n);
+        expect(noDupMeta.cumulativeOutputTokens).toBe(5_000n);
+        expect(noDupMeta.services[0]).toMatchObject({
+          serviceId: getServiceMetadataId('model-tok'),
+          cumulativeAmount: 20_000n,
+          cumulativeRequestCount: 1n,
+          cumulativeInputTokens: 15_000n,
+          cumulativeCachedInputTokens: 5_000n,
+          cumulativeOutputTokens: 5_000n,
+        });
+      } finally {
+        sellerStore.close();
+      }
+    });
+
+    it('accepts legacy 32-explicit-service fold into OTHER_SERVICES_METADATA_ID at same-amount close and rejects unaccounted drops', async () => {
+      const sellerReserve = 60_000n;
+      const legacyServices: SpendingAuthServiceMetadata[] = Array.from({ length: MAX_METADATA_SERVICES }, (_, i) => ({
+        serviceId: getServiceMetadataId(`legacy-svc-${String(i).padStart(2, '0')}`),
+        // Give each service distinct positive values across all 9 counters (largest first so index 31 folds).
+        cumulativeAmount: BigInt(1_500 - i * 20),
+        cumulativeInputTokens: BigInt(100 + i),
+        cumulativeCachedInputTokens: BigInt(10 + i),
+        cumulativeOutputTokens: BigInt(50 + i),
+        cumulativeRequestCount: 1n,
+        cumulativeOutputImages: BigInt(i % 3 + 1),
+        cumulativeVideoGenerations: BigInt(i % 2),
+        cumulativeVideoSeconds: BigInt((i % 2) * 5),
+        cumulativeInputCharacters: BigInt(20 + i),
+      }));
+      const legacyMeta: SpendingAuthMetadata = {
+        cumulativeInputTokens: legacyServices.reduce((s, e) => s + e.cumulativeInputTokens, 0n),
+        cumulativeOutputTokens: legacyServices.reduce((s, e) => s + e.cumulativeOutputTokens, 0n),
+        cumulativeRequestCount: BigInt(MAX_METADATA_SERVICES),
+        cumulativeOutputImages: legacyServices.reduce((s, e) => s + (e.cumulativeOutputImages ?? 0n), 0n),
+        cumulativeVideoGenerations: legacyServices.reduce((s, e) => s + (e.cumulativeVideoGenerations ?? 0n), 0n),
+        cumulativeVideoSeconds: legacyServices.reduce((s, e) => s + (e.cumulativeVideoSeconds ?? 0n), 0n),
+        cumulativeInputCharacters: legacyServices.reduce((s, e) => s + (e.cumulativeInputCharacters ?? 0n), 0n),
+        services: legacyServices,
+      };
+      // Sanity check: 32 explicit services, no OTHER, total < 60,000.
+      expect(legacyMeta.services).toHaveLength(MAX_METADATA_SERVICES);
+      expect(legacyMeta.services!.some((e) => e.serviceId === OTHER_SERVICES_METADATA_ID)).toBe(false);
+
+      const openAndAcceptLegacy = async (suffix: string, keyByte: string) => {
+        const sellerIdentity = identityFromPrivateKeyHex(keyByte.repeat(32));
+        fixture.sellerPeerId = sellerIdentity.peerId;
+        await fixture.newManager({ maxPerRequestUsdc: sellerReserve, maxReserveAmountUsdc: sellerReserve });
+        const { sellerStore, seller, chain, sellerMux } = createSeller(
+          join(fixture.tempDir, `seller-legacy32-${suffix}`),
+          keyByte.repeat(32),
+          fixture.identity.wallet.address,
+          sellerReserve,
+        );
+        const stored = fixture.store.getChannel(fixture.channelId)!;
+        const emptyMeta: SpendingAuthMetadata = {
+          cumulativeInputTokens: 0n,
+          cumulativeOutputTokens: 0n,
+          cumulativeRequestCount: 0n,
+          services: [],
+        };
+        await expect(seller.handleSpendingAuth(fixture.identity.peerId, {
+          channelId: fixture.channelId,
+          cumulativeAmount: '0',
+          metadataHash: computeMetadataHash(emptyMeta),
+          metadata: encodeMetadata(emptyMeta),
+          spendingAuthSig: stored.latestReserveAuthSig!,
+          reserveSalt: stored.reserveSalt!,
+          reserveMaxAmount: sellerReserve.toString(),
+          reserveDeadline: stored.latestReserveDeadline!,
+        }, sellerMux)).resolves.toBe('reserved');
+
+        const legacyAuth = await signCloseMeta(fixture.channelId, sellerReserve, legacyMeta);
+        await expect(seller.handleSpendingAuth(fixture.identity.peerId, {
+          channelId: fixture.channelId,
+          cumulativeAmount: legacyAuth.cumulativeAmount!,
+          metadataHash: legacyAuth.metadataHash!,
+          metadata: legacyAuth.metadata!,
+          spendingAuthSig: legacyAuth.spendingAuthSig!,
+        }, sellerMux)).resolves.toBe('accepted');
+        return { sellerStore, seller, chain, sellerMux, legacyAuth };
+      };
+
+      // Positive case: draining +5,000 deferred overflow via withOtherServicesAmount folds the 32nd service into OTHER.
+      const foldedMeta = withOtherServicesAmount(legacyMeta, 5_000n);
+      expect(foldedMeta.services).toHaveLength(MAX_METADATA_SERVICES);
+      const foldedOther = foldedMeta.services!.find((e) => e.serviceId === OTHER_SERVICES_METADATA_ID)!;
+      expect(foldedOther).toBeDefined();
+      const pos = await openAndAcceptLegacy('accept', '3e');
+      try {
+        const closeReq = await signCloseMeta(fixture.channelId, sellerReserve, foldedMeta);
+        const closeResult = await pos.seller.handleCloseChannelRequest(fixture.identity.peerId, closeReq, pos.sellerMux);
+        expect(closeResult.status).toBe('closed');
+        const settledMeta = decodeSpendingAuthMetadata(pos.chain.close.mock.calls[0]![3] as string);
+        expect(settledMeta.services).toHaveLength(MAX_METADATA_SERVICES);
+        const settledOther = settledMeta.services.find((e) => e.serviceId === OTHER_SERVICES_METADATA_ID);
+        expect(settledOther?.cumulativeAmount).toBe(foldedOther.cumulativeAmount);
+        expect(settledOther?.cumulativeRequestCount).toBe(foldedOther.cumulativeRequestCount);
+        expect(settledOther?.cumulativeInputTokens).toBe(foldedOther.cumulativeInputTokens);
+        expect(settledOther?.cumulativeInputCharacters).toBe(foldedOther.cumulativeInputCharacters);
+      } finally {
+        pos.sellerStore.close();
+      }
+
+      // Negative control 1: dropped 32nd service's non-amount counters are NOT folded into OTHER -> rejected (keeps legacy metadata).
+      const negMissingCounters: SpendingAuthMetadata = {
+        ...foldedMeta,
+        services: foldedMeta.services!.map((entry) =>
+          entry.serviceId === OTHER_SERVICES_METADATA_ID
+            ? { ...entry, cumulativeInputTokens: entry.cumulativeInputTokens - 1n }
+            : { ...entry },
+        ),
+      };
+      const neg1 = await openAndAcceptLegacy('reject-missing-counters', '3f');
+      try {
+        const badClose = await signCloseMeta(fixture.channelId, sellerReserve, negMissingCounters);
+        const closeResult = await neg1.seller.handleCloseChannelRequest(fixture.identity.peerId, badClose, neg1.sellerMux);
+        expect(closeResult.status).toBe('closed');
+        const settledMeta = decodeSpendingAuthMetadata(neg1.chain.close.mock.calls[0]![3] as string);
+        expect(settledMeta.services.some((e) => e.serviceId === OTHER_SERVICES_METADATA_ID)).toBe(false);
+        expect(settledMeta.services).toHaveLength(MAX_METADATA_SERVICES);
+      } finally {
+        neg1.sellerStore.close();
+      }
+
+      // Negative control 2: folded into OTHER with 0n net new spend (no strict advance) -> rejected.
+      const negNoAdvance: SpendingAuthMetadata = {
+        ...foldedMeta,
+        services: foldedMeta.services!.map((entry) =>
+          entry.serviceId === OTHER_SERVICES_METADATA_ID
+            ? { ...entry, cumulativeAmount: entry.cumulativeAmount - 5_000n }
+            : { ...entry },
+        ),
+      };
+      const neg2 = await openAndAcceptLegacy('reject-no-advance', '40');
+      try {
+        const badClose = await signCloseMeta(fixture.channelId, sellerReserve, negNoAdvance);
+        const closeResult = await neg2.seller.handleCloseChannelRequest(fixture.identity.peerId, badClose, neg2.sellerMux);
+        expect(closeResult.status).toBe('closed');
+        const settledMeta = decodeSpendingAuthMetadata(neg2.chain.close.mock.calls[0]![3] as string);
+        expect(settledMeta.services.some((e) => e.serviceId === OTHER_SERVICES_METADATA_ID)).toBe(false);
+      } finally {
+        neg2.sellerStore.close();
+      }
+
+      // Negative control 3: non-legacy metadata (< 32 explicit services) must NEVER drop an explicit entry into OTHER.
+      const smallServices = legacyServices.slice(0, 2);
+      const smallMeta: SpendingAuthMetadata = {
+        cumulativeInputTokens: smallServices.reduce((s, e) => s + e.cumulativeInputTokens, 0n),
+        cumulativeOutputTokens: smallServices.reduce((s, e) => s + e.cumulativeOutputTokens, 0n),
+        cumulativeRequestCount: 2n,
+        cumulativeOutputImages: smallServices.reduce((s, e) => s + (e.cumulativeOutputImages ?? 0n), 0n),
+        cumulativeVideoGenerations: smallServices.reduce((s, e) => s + (e.cumulativeVideoGenerations ?? 0n), 0n),
+        cumulativeVideoSeconds: smallServices.reduce((s, e) => s + (e.cumulativeVideoSeconds ?? 0n), 0n),
+        cumulativeInputCharacters: smallServices.reduce((s, e) => s + (e.cumulativeInputCharacters ?? 0n), 0n),
+        services: smallServices,
+      };
+      const sellerIdentity3 = identityFromPrivateKeyHex('41'.repeat(32));
+      fixture.sellerPeerId = sellerIdentity3.peerId;
+      await fixture.newManager({ maxPerRequestUsdc: sellerReserve, maxReserveAmountUsdc: sellerReserve });
+      const neg3 = createSeller(
+        join(fixture.tempDir, 'seller-legacy32-reject-non-legacy'),
+        '41'.repeat(32),
+        fixture.identity.wallet.address,
+        sellerReserve,
+      );
+      try {
+        const stored3 = fixture.store.getChannel(fixture.channelId)!;
+        const emptyMeta3: SpendingAuthMetadata = {
+          cumulativeInputTokens: 0n,
+          cumulativeOutputTokens: 0n,
+          cumulativeRequestCount: 0n,
+          services: [],
+        };
+        await expect(neg3.seller.handleSpendingAuth(fixture.identity.peerId, {
+          channelId: fixture.channelId,
+          cumulativeAmount: '0',
+          metadataHash: computeMetadataHash(emptyMeta3),
+          metadata: encodeMetadata(emptyMeta3),
+          spendingAuthSig: stored3.latestReserveAuthSig!,
+          reserveSalt: stored3.reserveSalt!,
+          reserveMaxAmount: sellerReserve.toString(),
+          reserveDeadline: stored3.latestReserveDeadline!,
+        }, neg3.sellerMux)).resolves.toBe('reserved');
+        const acceptedSmall = await signCloseMeta(fixture.channelId, sellerReserve, smallMeta);
+        await expect(neg3.seller.handleSpendingAuth(fixture.identity.peerId, {
+          channelId: fixture.channelId,
+          cumulativeAmount: acceptedSmall.cumulativeAmount!,
+          metadataHash: acceptedSmall.metadataHash!,
+          metadata: acceptedSmall.metadata!,
+          spendingAuthSig: acceptedSmall.spendingAuthSig!,
+        }, neg3.sellerMux)).resolves.toBe('accepted');
+
+        // Attempt to fold smallServices[1] into OTHER with +5,000 extra spend.
+        const badFoldSmall: SpendingAuthMetadata = {
+          ...smallMeta,
+          services: [
+            smallServices[0]!,
+            {
+              ...smallServices[1]!,
+              serviceId: OTHER_SERVICES_METADATA_ID,
+              cumulativeAmount: smallServices[1]!.cumulativeAmount + 5_000n,
+            },
+          ],
+        };
+        const badCloseSmall = await signCloseMeta(fixture.channelId, sellerReserve, badFoldSmall);
+        const closeResult3 = await neg3.seller.handleCloseChannelRequest(fixture.identity.peerId, badCloseSmall, neg3.sellerMux);
+        expect(closeResult3.status).toBe('closed');
+        const settledMeta3 = decodeSpendingAuthMetadata(neg3.chain.close.mock.calls[0]![3] as string);
+        expect(settledMeta3.services.some((e) => e.serviceId === OTHER_SERVICES_METADATA_ID)).toBe(false);
+        expect(settledMeta3.services).toHaveLength(2);
+      } finally {
+        neg3.sellerStore.close();
       }
     });
   });

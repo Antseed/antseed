@@ -25,6 +25,8 @@ import {
   signSpendingAuth,
   signReserveAuth,
   withOtherServicesAmount,
+  withOtherServicesDelta,
+  withServiceMetadata,
   type DecodedSpendingAuthMetadata,
   type SpendingAuthMetadata,
 } from './signatures.js';
@@ -280,6 +282,79 @@ describe('withOtherServicesAmount', () => {
       cumulativeRequestCount: 1n,
     }));
     expect(updated.services!.find((entry) => entry.serviceId === getServiceMetadataId('svc-0'))).toBeUndefined();
+  });
+
+  it('accumulates all 9 counters via withOtherServicesDelta and keeps legacy 32-entry withServiceMetadata bounded', () => {
+    const zeroDelta = {
+      amount: 0n,
+      inputTokens: 0n,
+      cachedInputTokens: 0n,
+      outputTokens: 0n,
+      requests: 0n,
+      outputImages: 0n,
+      videoGenerations: 0n,
+      videoSeconds: 0n,
+      inputCharacters: 0n,
+    };
+    expect(withOtherServicesDelta(base, zeroDelta)).toBe(base);
+    const first = withOtherServicesDelta(base, {
+      amount: 100n,
+      inputTokens: 10n,
+      cachedInputTokens: 2n,
+      outputTokens: 5n,
+      requests: 1n,
+      outputImages: 1n,
+      videoGenerations: 1n,
+      videoSeconds: 4n,
+      inputCharacters: 20n,
+    });
+    const second = withOtherServicesDelta(first, {
+      amount: 50n,
+      inputTokens: 3n,
+      cachedInputTokens: 1n,
+      outputTokens: 2n,
+      requests: 1n,
+      outputImages: 0n,
+      videoGenerations: 0n,
+      videoSeconds: 0n,
+      inputCharacters: 5n,
+    });
+    expect(second.services).toEqual([{
+      serviceId: OTHER_SERVICES_METADATA_ID,
+      cumulativeAmount: 150n,
+      cumulativeInputTokens: 13n,
+      cumulativeCachedInputTokens: 3n,
+      cumulativeOutputTokens: 7n,
+      cumulativeRequestCount: 2n,
+      cumulativeOutputImages: 1n,
+      cumulativeVideoGenerations: 1n,
+      cumulativeVideoSeconds: 4n,
+      cumulativeInputCharacters: 25n,
+    }]);
+
+    // Legacy 32 explicit services + a 33rd service through withServiceMetadata stays bounded to MAX_METADATA_SERVICES.
+    const explicit = Array.from({ length: MAX_METADATA_SERVICES }, (_, i) => ({
+      serviceId: getServiceMetadataId(`legacy-${i}`),
+      cumulativeAmount: BigInt((i + 1) * 100),
+      cumulativeInputTokens: 1n,
+      cumulativeCachedInputTokens: 0n,
+      cumulativeOutputTokens: 1n,
+      cumulativeRequestCount: 1n,
+      cumulativeOutputImages: 0n,
+      cumulativeVideoGenerations: 0n,
+      cumulativeVideoSeconds: 0n,
+      cumulativeInputCharacters: 0n,
+    }));
+    const withNew = withServiceMetadata({ ...base, services: explicit }, 'brand-new-33rd', {
+      ...zeroDelta,
+      amount: 50n,
+      requests: 1n,
+    });
+    expect(withNew.services).toHaveLength(MAX_METADATA_SERVICES);
+    expect(withNew.services!.find((entry) => entry.serviceId === OTHER_SERVICES_METADATA_ID)).toMatchObject({
+      cumulativeAmount: 150n,
+      cumulativeRequestCount: 2n,
+    });
   });
 });
 

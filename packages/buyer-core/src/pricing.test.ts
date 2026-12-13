@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   announcedPrice,
   announcedServicePricing,
+  buildProviderPricingMaps,
   clampPricingToCeiling,
   computeCostUsdc,
   computeUsageCostUsdc,
@@ -287,6 +288,29 @@ describe('isPricingWithinCeiling / clampPricingToCeiling', () => {
       { inputUsdPerMillion: 2, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 1 },
       { inputUsdPerMillion: 2, outputUsdPerMillion: 2 },
     )).toBe(false);
+  });
+});
+
+describe('buildProviderPricingMaps', () => {
+  it('normalizes provider keys, copies scoped and unscoped maps, and keeps last-write unscoped order', () => {
+    const result = buildProviderPricingMaps({
+      ' OpenAI ': {
+        defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        services: { shared: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, alpha: { inputUsdPerMillion: 3, outputUsdPerMillion: 4, cachedInputUsdPerMillion: 0 } },
+      },
+      Anthropic: {
+        defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 10, cachedInputUsdPerMillion: 0.5 },
+        services: { shared: { inputUsdPerMillion: 6, outputUsdPerMillion: 12 } },
+      },
+    });
+    expect(Object.keys(result.providerDefaults)).toEqual(['openai', 'anthropic']);
+    expect(result.providerDefaults.openai).toEqual({ inputUsdPerMillion: 1, outputUsdPerMillion: 2 });
+    expect(result.providerDefaults.anthropic).toEqual({ inputUsdPerMillion: 5, outputUsdPerMillion: 10, cachedInputUsdPerMillion: 0.5 });
+    expect(result.providerServices.openai?.shared).toEqual({ inputUsdPerMillion: 1, outputUsdPerMillion: 2 });
+    expect(result.providerServices.anthropic?.shared).toEqual({ inputUsdPerMillion: 6, outputUsdPerMillion: 12 });
+    // Unscoped map preserves iteration-order last write for overlapping service names.
+    expect(result.services.shared).toEqual({ inputUsdPerMillion: 6, outputUsdPerMillion: 12 });
+    expect(result.services.alpha).toEqual({ inputUsdPerMillion: 3, outputUsdPerMillion: 4, cachedInputUsdPerMillion: 0 });
   });
 });
 

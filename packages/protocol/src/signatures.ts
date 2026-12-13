@@ -419,7 +419,56 @@ export function withServiceMetadata<T extends { services?: SpendingAuthServiceMe
     cumulativeInputCharacters: (existing.cumulativeInputCharacters ?? 0n) + (delta.inputCharacters ?? 0n),
   });
 
-  return { ...metadata, services: sortServices(byServiceId.values()) };
+  return boundServiceMetadata({ ...metadata, services: sortServices(byServiceId.values()) });
+}
+
+/**
+ * Add `delta` directly to the `OTHER_SERVICES_METADATA_ID` overflow entry in
+ * `metadata.services`, keeping entries sorted and bounded to
+ * `MAX_METADATA_SERVICES`.
+ */
+export function withOtherServicesDelta<T extends { services?: SpendingAuthServiceMetadata[] }>(
+  metadata: T,
+  delta: ServiceMetadataDelta,
+): T {
+  const hasDelta = delta.amount > 0n
+    || delta.inputTokens > 0n
+    || delta.cachedInputTokens > 0n
+    || delta.outputTokens > 0n
+    || delta.requests > 0n
+    || delta.outputImages > 0n
+    || (delta.videoGenerations ?? 0n) > 0n
+    || (delta.videoSeconds ?? 0n) > 0n
+    || (delta.inputCharacters ?? 0n) > 0n;
+  if (!hasDelta) return metadata;
+  const bounded = boundServiceMetadata(metadata);
+  const services = (bounded.services ?? []).map((entry) => ({ ...entry }));
+  const existing = services.find((entry) => entry.serviceId === OTHER_SERVICES_METADATA_ID);
+  if (existing) {
+    existing.cumulativeAmount += delta.amount;
+    existing.cumulativeInputTokens += delta.inputTokens;
+    existing.cumulativeCachedInputTokens += delta.cachedInputTokens;
+    existing.cumulativeOutputTokens += delta.outputTokens;
+    existing.cumulativeRequestCount += delta.requests;
+    existing.cumulativeOutputImages = (existing.cumulativeOutputImages ?? 0n) + delta.outputImages;
+    existing.cumulativeVideoGenerations = (existing.cumulativeVideoGenerations ?? 0n) + (delta.videoGenerations ?? 0n);
+    existing.cumulativeVideoSeconds = (existing.cumulativeVideoSeconds ?? 0n) + (delta.videoSeconds ?? 0n);
+    existing.cumulativeInputCharacters = (existing.cumulativeInputCharacters ?? 0n) + (delta.inputCharacters ?? 0n);
+  } else {
+    services.push({
+      serviceId: OTHER_SERVICES_METADATA_ID,
+      cumulativeAmount: delta.amount,
+      cumulativeInputTokens: delta.inputTokens,
+      cumulativeCachedInputTokens: delta.cachedInputTokens,
+      cumulativeOutputTokens: delta.outputTokens,
+      cumulativeRequestCount: delta.requests,
+      cumulativeOutputImages: delta.outputImages,
+      cumulativeVideoGenerations: delta.videoGenerations ?? 0n,
+      cumulativeVideoSeconds: delta.videoSeconds ?? 0n,
+      cumulativeInputCharacters: delta.inputCharacters ?? 0n,
+    });
+  }
+  return boundServiceMetadata({ ...bounded, services: sortServices(services) });
 }
 
 /**
@@ -432,18 +481,17 @@ export function withOtherServicesAmount<T extends { services?: SpendingAuthServi
   amount: bigint,
 ): T {
   if (amount <= 0n) return metadata;
-  const bounded = boundServiceMetadata(metadata);
-  const services = (bounded.services ?? []).map((entry) => ({ ...entry }));
-  const existing = services.find((entry) => entry.serviceId === OTHER_SERVICES_METADATA_ID);
-  if (existing) {
-    existing.cumulativeAmount += amount;
-  } else {
-    services.push({
-      ...emptyServiceTotals(OTHER_SERVICES_METADATA_ID),
-      cumulativeAmount: amount,
-    });
-  }
-  return boundServiceMetadata({ ...bounded, services: sortServices(services) });
+  return withOtherServicesDelta(metadata, {
+    amount,
+    inputTokens: 0n,
+    cachedInputTokens: 0n,
+    outputTokens: 0n,
+    requests: 0n,
+    outputImages: 0n,
+    videoGenerations: 0n,
+    videoSeconds: 0n,
+    inputCharacters: 0n,
+  });
 }
 
 export function computeMetadataHash(metadata: SpendingAuthMetadata): string {

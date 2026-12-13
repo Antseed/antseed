@@ -337,6 +337,65 @@ export function hasPricedTokens(
       && Number.isFinite(pricing.outputUsdPerMillion) && pricing.outputUsdPerMillion > 0);
 }
 
+/** Normalize a provider name for pricing and unit-model map lookups. */
+export function normalizeProvider(provider: string): string {
+  return provider.trim().toLowerCase();
+}
+
+/** Provider pricing entry accepted by `buildProviderPricingMaps`. */
+export interface ProviderPricingMapEntry {
+  defaults?: ServicePricing;
+  services?: Record<string, ServicePricing>;
+}
+
+/**
+ * Normalize provider keys and build unscoped `services`, `providerDefaults`,
+ * and `providerServices` maps from provider pricing announcements, preserving
+ * iteration order and last-write behavior for unscoped service names.
+ */
+export function buildProviderPricingMaps(
+  entries: Record<string, ProviderPricingMapEntry> | undefined,
+): {
+  services: Record<string, ServicePricing>;
+  providerDefaults: Record<string, ServicePricing>;
+  providerServices: Record<string, Record<string, ServicePricing>>;
+} {
+  const services: Record<string, ServicePricing> = {};
+  const providerDefaults: Record<string, ServicePricing> = {};
+  const providerServices: Record<string, Record<string, ServicePricing>> = {};
+  if (!entries) return { services, providerDefaults, providerServices };
+  for (const [providerName, entry] of Object.entries(entries)) {
+    const normalizedProvider = normalizeProvider(providerName);
+    if (entry.defaults) {
+      providerDefaults[normalizedProvider] = {
+        inputUsdPerMillion: entry.defaults.inputUsdPerMillion,
+        outputUsdPerMillion: entry.defaults.outputUsdPerMillion,
+        ...(entry.defaults.cachedInputUsdPerMillion !== undefined
+          ? { cachedInputUsdPerMillion: entry.defaults.cachedInputUsdPerMillion }
+          : {}),
+      };
+    }
+    if (entry.services) {
+      const scoped: Record<string, ServicePricing> = {};
+      for (const [serviceName, sp] of Object.entries(entry.services)) {
+        const copy: ServicePricing = {
+          inputUsdPerMillion: sp.inputUsdPerMillion,
+          outputUsdPerMillion: sp.outputUsdPerMillion,
+          ...(sp.cachedInputUsdPerMillion !== undefined
+            ? { cachedInputUsdPerMillion: sp.cachedInputUsdPerMillion }
+            : {}),
+        };
+        services[serviceName] = copy;
+        scoped[serviceName] = copy;
+      }
+      if (Object.keys(scoped).length > 0) {
+        providerServices[normalizedProvider] = scoped;
+      }
+    }
+  }
+  return { services, providerDefaults, providerServices };
+}
+
 /**
  * Estimate USDC cost from raw content bytes using tokenx token estimation.
  */
