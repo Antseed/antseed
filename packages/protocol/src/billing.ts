@@ -152,15 +152,16 @@ export interface EvaluatedUnitBilling {
   priced: boolean;
 }
 
-/**
- * Price unit usage against a model, and say whether it met a positive price.
- * Throws when the model is invalid or a used unit matches no component.
- */
-export function evaluateUnitBillingDetails(
+interface EvaluatedUnitBillingInternal extends EvaluatedUnitBilling {
+  /** True when at least one positive unit count matched an explicit component in `model.components`. */
+  matchedExplicitComponent: boolean;
+}
+
+function evaluateUnitBillingInternal(
   model: UnitBillingModelV1,
   context: UnitBillingContext,
   usage: UnitBillingUsage,
-): EvaluatedUnitBilling {
+): EvaluatedUnitBillingInternal {
   const validationErrors = validateUnitBillingModelV1(model);
   if (validationErrors.length > 0) {
     throw new Error(`Invalid unit billing model: ${validationErrors.join('; ')}`);
@@ -188,7 +189,20 @@ export function evaluateUnitBillingDetails(
     }
   }
 
-  return { costUsdc: usdToMicroUsdc(totalUsd), priced };
+  return { costUsdc: usdToMicroUsdc(totalUsd), priced, matchedExplicitComponent: matchedUnits.size > 0 };
+}
+
+/**
+ * Price unit usage against a model, and say whether it met a positive price.
+ * Throws when the model is invalid or a used unit matches no component.
+ */
+export function evaluateUnitBillingDetails(
+  model: UnitBillingModelV1,
+  context: UnitBillingContext,
+  usage: UnitBillingUsage,
+): EvaluatedUnitBilling {
+  const { costUsdc, priced } = evaluateUnitBillingInternal(model, context, usage);
+  return { costUsdc, priced };
 }
 
 export function evaluateUnitBilling(
@@ -315,7 +329,7 @@ export interface ValidatedUnitBillingUsage extends EvaluatedUnitBilling {
 export interface VerifiedUnitBillingUsage extends ValidatedUnitBillingUsage {
   /** Maximum acceptable unit cost at the buyer's model and tolerance (`maxAcceptableClaim`). */
   maxAcceptable: bigint;
-  /** True when valid, positively priced usage claimed more than `maxAcceptable`. */
+  /** True when valid observed usage (including an explicitly zero-priced component) claimed more than `maxAcceptable`. */
   priceExceeded: boolean;
 }
 
@@ -324,10 +338,11 @@ export interface VerifiedUnitBillingUsage extends ValidatedUnitBillingUsage {
  * delivery, and the buyer's own price for that usage, separating invalid usage
  * evidence from a price mismatch on valid usage. Throws when `sellerCost` is
  * negative, the report or model is invalid, usage exceeds request limits or
- * observed delivery, positive cost recomputes to zero on unpriced/zero units,
- * or the tolerance fails closed (`maxAcceptable <= 0n` on a positive claim).
- * Returns `priceExceeded: true` with `maxAcceptable` when the usage evidence is
- * valid but `sellerCost > maxAcceptable`.
+ * observed delivery, positive cost claims zero reported units or an empty
+ * model, or the tolerance is invalid or overflows (`maxAcceptable <= 0n` on a
+ * positively-priced claim). Returns `priceExceeded: true` with `maxAcceptable`
+ * (including `0n` for valid observed units matching an explicit zero rate) when
+ * the usage evidence is valid but `sellerCost > maxAcceptable`.
  */
 export function verifyUnitBillingUsage(
   model: UnitBillingModelV1,
@@ -352,18 +367,25 @@ export function verifyUnitBillingUsage(
   } else if (sellerCost > 0n) {
     throw new Error('Positive unit billing cost claimed before the buyer observed the delivered response');
   }
-  const evaluated = evaluateUnitBillingDetails(model, context, usage);
-  const { costUsdc: buyerEstimate, priced: unitPriced } = evaluated;
-  if (sellerCost > 0n && buyerEstimate <= 0n && !unitPriced) {
+  const { costUsdc: buyerEstimate, priced: unitPriced, matchedExplicitComponent } = evaluateUnitBillingInternal(
+    model,
+    context,
+    usage,
+  );
+  if (sellerCost > 0n && (!Number.isFinite(costToleranceMultiplier) || costToleranceMultiplier <= 0)) {
+    throw new Error(`Seller unit billing cost ${sellerCost} exceeds buyer estimate ${buyerEstimate}`);
+  }
+  if (sellerCost > 0n && buyerEstimate <= 0n && !unitPriced && !matchedExplicitComponent) {
     throw new Error('Positive unit billing cost recomputed to zero');
   }
 
   const maxAcceptable = maxAcceptableClaim(buyerEstimate, costToleranceMultiplier, { pricedBeforeRounding: unitPriced });
-  if (sellerCost > 0n && maxAcceptable <= 0n) {
+  if (sellerCost > 0n && (buyerEstimate > 0n || unitPriced) && maxAcceptable <= 0n) {
     throw new Error(`Seller unit billing cost ${sellerCost} exceeds buyer estimate ${buyerEstimate}`);
   }
   return {
-    ...evaluated,
+    costUsdc: buyerEstimate,
+    priced: unitPriced,
     usage,
     maxAcceptable,
     priceExceeded: sellerCost > maxAcceptable,
@@ -393,6 +415,9 @@ export function validateUnitBillingUsageDetails(
     observedUsage,
   );
   if (verified.priceExceeded) {
+    if (verified.costUsdc <= 0n && !verified.priced) {
+      throw new Error('Positive unit billing cost recomputed to zero');
+    }
     throw new Error(`Seller unit billing cost ${sellerCost} exceeds buyer estimate ${verified.costUsdc}`);
   }
   return { costUsdc: verified.costUsdc, priced: verified.priced, usage: verified.usage };

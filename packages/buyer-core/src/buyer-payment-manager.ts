@@ -16,6 +16,7 @@ import {
   makeChannelsDomain,
   RESERVE_AUTH_TYPES,
   computeMetadataHash,
+  decodeSpendingAuthMetadata,
   encodeMetadata,
   OUTPUT_IMAGE_TOKEN_EQUIVALENT,
   ZERO_METADATA,
@@ -166,6 +167,26 @@ function readDeferredCheckpoint(
 ): DecodedDeferredServiceAttribution | null {
   const state = decodeDeferredServiceAttribution(channel.deferredServiceAttribution);
   return state?.cumulative === persistedCumulative ? state : null;
+}
+
+function decodePersistedSignedMetadata(encoded: string | null | undefined): SpendingAuthMetadata | null {
+  if (!encoded) return null;
+  try {
+    const decoded = decodeSpendingAuthMetadata(encoded);
+    return {
+      cumulativeInputTokens: decoded.cumulativeInputTokens,
+      cumulativeOutputTokens: decoded.cumulativeOutputTokens,
+      cumulativeRequestCount: decoded.cumulativeRequestCount,
+      cumulativeOutputImages: decoded.cumulativeOutputImages,
+      cumulativeVideoGenerations: decoded.cumulativeVideoGenerations,
+      cumulativeVideoSeconds: decoded.cumulativeVideoSeconds,
+      cumulativeInputCharacters: decoded.cumulativeInputCharacters,
+      services: decoded.services,
+      ...(decoded.workers && decoded.workers.length > 0 ? { workers: decoded.workers } : {}),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export interface BuyerPaymentConfig {
@@ -938,9 +959,27 @@ export class BuyerPaymentManager {
     this._initialReserveAmount.delete(peerId);
     this._reserveSalt.delete(peerId);
     const stored = this._channelStore.getChannelMetadata(channel);
-    // Worker attribution lives only in the signed metadata bytes, not in store columns.
-    const workers = channel.latestMetadata ? decodeWorkerTail(channel.latestMetadata) : null;
-    const metadata = this._sanitizeMetadata(workers ? { ...stored, workers } : stored);
+    const decodedSignedMetadata = decodePersistedSignedMetadata(channel.latestMetadata);
+    // Prefer decoded latestMetadata for the signed baseline so non-signing raw
+    // counter updates (recordAndPersistTokens) never inflate signed counters
+    // before deferred usage drains. Fall back to store columns for legacy rows
+    // lacking decodable metadata or carrying persisted service totals not yet
+    // reflected in latestMetadata.
+    const useDecodedSignedMetadata = decodedSignedMetadata !== null
+      && (
+        this._disableMetadataV2Services
+        || (stored.services?.length ?? 0) === 0
+        || (decodedSignedMetadata.services?.length ?? 0) > 0
+      );
+    let rawMetadata: SpendingAuthMetadata;
+    if (useDecodedSignedMetadata) {
+      rawMetadata = decodedSignedMetadata;
+    } else {
+      // Worker attribution lives only in the signed metadata bytes, not in store columns.
+      const workers = channel.latestMetadata ? decodeWorkerTail(channel.latestMetadata) : null;
+      rawMetadata = workers ? { ...stored, workers } : stored;
+    }
+    const metadata = this._sanitizeMetadata(rawMetadata);
     this._metadata.set(peerId, metadata);
     if (persistServiceMetadata && !this._disableMetadataV2Services) {
       this._persistServiceMetadata(channel.sessionId, metadata);
@@ -1219,7 +1258,6 @@ export class BuyerPaymentManager {
   ): {
     metadata: SpendingAuthMetadata;
     queue: DeferredServiceAttributionQueue;
-    pendingUsage: DeferredPendingUsageQueue;
     drained: bigint;
     drainedUsage: boolean;
   } {
@@ -1248,11 +1286,11 @@ export class BuyerPaymentManager {
       }
     }
     if (this._disableMetadataV2Services || queue.length === 0) {
-      return { metadata: nextMeta, queue: [], pendingUsage: [], drained: 0n, drainedUsage };
+      return { metadata: nextMeta, queue: [], drained: 0n, drainedUsage };
     }
     let room = this._unattributedSigned(nextMeta, signedCumulative);
     if (room <= 0n) {
-      return { metadata: nextMeta, queue: queue.map((entry) => ({ ...entry })), pendingUsage: [], drained: 0n, drainedUsage };
+      return { metadata: nextMeta, queue: queue.map((entry) => ({ ...entry })), drained: 0n, drainedUsage };
     }
     const remaining: DeferredServiceAttributionQueue = [];
     let drained = 0n;
@@ -1272,7 +1310,7 @@ export class BuyerPaymentManager {
         remaining.push({ service: entry.service, amount: entry.amount - applied });
       }
     }
-    return { metadata: nextMeta, queue: remaining, pendingUsage: [], drained, drainedUsage };
+    return { metadata: nextMeta, queue: remaining, drained, drainedUsage };
   }
 
   /** Commit a seller's updated deferred service attribution and pending usage queues after persistence succeeds. */
@@ -2011,7 +2049,7 @@ export class BuyerPaymentManager {
     // same cumulative amount from signed headroom when not capped.
     const baseMeta = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
     const drained = capped
-      ? { metadata: baseMeta, queue: [] as DeferredServiceAttributionQueue, pendingUsage: [] as DeferredPendingUsageQueue, drained: 0n, drainedUsage: false }
+      ? { metadata: baseMeta, queue: [] as DeferredServiceAttributionQueue, drained: 0n, drainedUsage: false }
       : this._drainDeferredServiceAttribution(
         baseMeta,
         this._deferredServiceAttribution.get(sellerPeerId) ?? [],
@@ -3548,7 +3586,11 @@ export class BuyerPaymentManager {
       if (verifiedUnits.priceExceeded) {
         // Video claims keep strict refusal at their exact advertised price.
         if (requestBilling.requestFacts?.kind === 'video') {
-          throw new Error(`Seller unit billing cost ${claimedUnitCost} exceeds buyer estimate ${verifiedUnits.costUsdc}`);
+          throw new Error(
+            verifiedUnits.costUsdc <= 0n && !verifiedUnits.priced
+              ? 'Positive unit billing cost recomputed to zero'
+              : `Seller unit billing cost ${claimedUnitCost} exceeds buyer estimate ${verifiedUnits.costUsdc}`,
+          );
         }
         priceCappedCost = maxTokenAcceptable + verifiedUnits.maxAcceptable;
         buyerPricedCost = tokenEstimate + verifiedUnits.costUsdc;
@@ -4015,16 +4057,18 @@ export class BuyerPaymentManager {
     // Counted, attributed and credited as soon as an authorization is committed, before it is
     // sent: a send that fails leaves nothing to count again when the seller asks once more.
     const recordCommittedNeedAuth = (
-      credit: { metadata: SpendingAuthMetadata; due: WorkerCreditDue },
+      due: WorkerCreditDue,
       countedCosts: Iterable<readonly [string, bigint]>,
       deferredQueue: DeferredServiceAttributionQueue,
+      pendingUsage: DeferredPendingUsageQueue = [],
+      signedMetadata?: SpendingAuthMetadata,
     ): void => {
-      this._metadata.set(sellerPeerId, credit.metadata);
+      if (signedMetadata !== undefined) this._metadata.set(sellerPeerId, signedMetadata);
       this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
       if (nextPriceMismatchExcess > 0n) this._priceMismatchExcess.set(sellerPeerId, nextPriceMismatchExcess);
       if (record) ledger!.delete(payload.requestId!);
-      this._commitWorkerCredit(sellerPeerId, credit.due, countedCosts);
-      this._commitDeferredServiceAttribution(sellerPeerId, deferredQueue, []);
+      this._commitWorkerCredit(sellerPeerId, due, countedCosts);
+      this._commitDeferredServiceAttribution(sellerPeerId, deferredQueue, pendingUsage);
     };
     const accountForResponseWithoutFullAdvance = async (): Promise<void> => {
       if (!record) return;
@@ -4074,11 +4118,7 @@ export class BuyerPaymentManager {
           );
           if (!this._isLive(session!)) return;
         }
-        ledger!.delete(payload.requestId!);
-        this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
-        if (nextPriceMismatchExcess > 0n) this._priceMismatchExcess.set(sellerPeerId, nextPriceMismatchExcess);
-        this._commitWorkerCredit(sellerPeerId, workerCheck.due, counted);
-        this._commitDeferredServiceAttribution(sellerPeerId, deferredQueue, pendingUsage);
+        recordCommittedNeedAuth(workerCheck.due, counted, deferredQueue, pendingUsage);
         return;
       }
       const signedAmount = this._amountWithWorkerCredit(sellerPeerId, currentCumulative, currentCumulative, true);
@@ -4117,7 +4157,7 @@ export class BuyerPaymentManager {
           usage,
           paymentMux,
           onCommitted: () => {
-            recordCommittedNeedAuth({ metadata: creditMeta, due: workerCheck.due }, counted, deferredQueue);
+            recordCommittedNeedAuth(workerCheck.due, counted, deferredQueue, [], creditMeta);
           },
         },
       );
@@ -4247,7 +4287,7 @@ export class BuyerPaymentManager {
       },
     );
     if (typeof spendingAuth === 'string') return false;
-    recordCommittedNeedAuth(credit, countedCosts, deferredQueue);
+    recordCommittedNeedAuth(credit.due, countedCosts, deferredQueue, [], credit.metadata);
     this._reportSpend({
       sellerPeerId,
       requestId: payload.requestId ?? null,

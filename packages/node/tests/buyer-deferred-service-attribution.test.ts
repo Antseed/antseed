@@ -894,6 +894,66 @@ describe('deferred per-service attribution after capped signing', () => {
     expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).toBeNull();
   });
 
+  it('hydrates signed metadata counters from latestMetadata across restart after non-signing recordAndPersistTokens without double-counting deferred usage', async () => {
+    await openTightChannel({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 100_000n });
+    // Pre-sign 50,000 headroom with 0 requests and 0 tokens in signed metadata.
+    await sellerPrompt(50_000n, 0n);
+    expect(signed()).toBe(50_000n);
+
+    // Response 1 is covered by signed headroom: estimateCostFromResponse updates raw counters via
+    // recordAndPersistTokens, and NeedAuth saves Response 1 into pendingUsage without signing.
+    fixture.manager.trackRequestService('headroom-1', 'model-a');
+    fixture.manager.recordDeliveredResponse(fixture.sellerPeerId, 'headroom-1', {
+      costUsdc: 10_000n,
+      service: 'model-a',
+      usage: { inputTokens: 10_000n, cachedInputTokens: 0n, outputTokens: 200n },
+    });
+    fixture.manager.recordAndPersistTokens(fixture.sellerPeerId, 10_000, 200);
+    await fixture.manager.handleNeedAuth(fixture.sellerPeerId, {
+      channelId: fixture.channelId,
+      requestId: 'headroom-1',
+      requiredCumulativeAmount: '10000',
+      currentAcceptedCumulative: '50000',
+      deposit: fixture.reserve.toString(),
+      lastRequestCost: '10000',
+      inputTokens: '10000',
+      outputTokens: '200',
+    }, fixture.mux);
+    expect(signed()).toBe(50_000n);
+    expect(fixture.store.getChannel(fixture.channelId)?.deferredServiceAttribution ?? null).not.toBeNull();
+
+    // Intervening non-signing raw counter update (e.g. non-payment error response) overwrites the
+    // channel row's display columns without advancing latestMetadata.
+    fixture.manager.recordAndPersistTokens(fixture.sellerPeerId, 5_000, 100);
+    expect(fixture.store.getChannel(fixture.channelId)?.requestCount).toBe(2);
+    expect(fixture.store.getChannel(fixture.channelId)?.tokensDelivered).toBe('15000');
+    expect(fixture.store.getChannel(fixture.channelId)?.previousConsumption).toBe('300');
+
+    // Restart buyer and close: pendingUsage must drain onto the signed baseline (0/0/0), not the
+    // overwritten raw display columns (15000/300/2).
+    fixture.store.close();
+    fixture.store = new ChannelStore(fixture.tempDir);
+    fixture.manager = fixture.createManager({ maxPerRequestUsdc: 50_000n, maxReserveAmountUsdc: 100_000n });
+    vi.spyOn(fixture.manager, 'getBalance').mockImplementation(async () => ({ available: 1_000_000n, reserved: fixture.reserve }));
+    fixture.manager.setChannelDepositReader(async () => fixture.reserve);
+
+    const closeReq = await fixture.manager.buildCloseChannelRequest(fixture.sellerPeerId);
+    expect(closeReq.cumulativeAmount).toBe('50000');
+    const decoded = decodeSpendingAuthMetadata(closeReq.metadata!);
+    expect(decoded.cumulativeRequestCount).toBe(1n);
+    expect(decoded.cumulativeInputTokens).toBe(10_000n);
+    expect(decoded.cumulativeOutputTokens).toBe(200n);
+    expect(decoded.services).toEqual([
+      expect.objectContaining({
+        serviceId: getServiceMetadataId('model-a'),
+        cumulativeAmount: 10_000n,
+        cumulativeRequestCount: 1n,
+        cumulativeInputTokens: 10_000n,
+        cumulativeOutputTokens: 200n,
+      }),
+    ]);
+  });
+
   describe('seller settlement of same-amount close attribution updates', () => {
     const CHANNELS_CONTRACT = '0x' + 'cc'.repeat(20);
     const CHAIN_ID = 31337;
@@ -1990,6 +2050,20 @@ describe('deferred per-service attribution after capped signing', () => {
         expect(after.settled).toBe(0n);
         expect(after.metadataHash).toBe(beforeHash);
         expect(after.deposit).toBe(sellerReserve);
+
+        // An advancing settlement with empty metadata (`0x`) records keccak256('0x'), matching AntseedChannels.sol,
+        // while an unsettled channel retains the zero hash.
+        await seller.channelsClient.settle(
+          sellerIdentity.wallet,
+          chId!,
+          10_000n,
+          '0x',
+          '0x00',
+        );
+        const afterEmptySettle = await seller.channelsClient.getSession(chId!);
+        expect(afterEmptySettle.settled).toBe(10_000n);
+        expect(afterEmptySettle.metadataHash).toBe(keccak256('0x'));
+        expect(afterEmptySettle.metadataHash).not.toBe(beforeHash);
       } finally {
         sellerStore.close();
       }

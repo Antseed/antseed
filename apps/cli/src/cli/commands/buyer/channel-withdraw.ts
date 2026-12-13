@@ -94,6 +94,7 @@ type CloseChannelDaemonResult = Omit<CloseChannelResultPayload, 'code'> & {
 async function daemonRequestClose(
   port: number,
   peerId: string,
+  channelId: string,
   includeAuth: boolean,
 ): Promise<CloseChannelDaemonResult> {
   let res: Response;
@@ -101,7 +102,7 @@ async function daemonRequestClose(
     res = await fetch(`http://127.0.0.1:${port}/_antseed/channels/close`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ peerId, includeAuth }),
+      body: JSON.stringify({ peerId, channelId, includeAuth }),
       signal: AbortSignal.timeout(90_000),
     });
   } catch {
@@ -166,7 +167,7 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
       const spinner = ora(`Asking seller ${shortId(localChannel.peerId, 12)} to close ${shortId(localChannel.sessionId, 18)}...`).start();
       let result: CloseChannelDaemonResult;
       try {
-        result = await daemonRequestClose(config.buyer.proxyPort, localChannel.peerId, options.auth);
+        result = await daemonRequestClose(config.buyer.proxyPort, localChannel.peerId, localChannel.sessionId, options.auth);
       } catch (err) {
         // An unreachable seller lands here, and that is the likeliest reason to
         // be running this command at all — so give the same actionable fallback

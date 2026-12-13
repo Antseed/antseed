@@ -363,3 +363,49 @@ test('channels close keeps the ordinary pending_auth retry guidance unchanged wh
   assert.match(combined, /pending_auth/);
   assert.match(combined, /The seller has served work you have not signed for yet\. The catch-up authorization was just requested — retry in a few seconds\./);
 });
+
+test('channels close sends the full resolved channelId in the daemon POST body even when invoked with a prefix', async (context) => {
+  const fullId = '0xabcd1234' + 'ef'.repeat(28);
+  const prefix = '0xabcd1234';
+  const dataDir = mkdtempSync(join(tmpdir(), 'antseed-channel-close-id-'));
+  context.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const identity = await loadOrCreateIdentity(dataDir);
+  const seeded = buyerChannel(fullId, identity.wallet.address);
+  const store = openChannelStore(dataDir);
+  try {
+    store.upsertChannel(seeded);
+  } finally {
+    store.close();
+  }
+  const configPath = join(dataDir, 'config.json');
+  writeFileSync(configPath, JSON.stringify({ payments: { crypto: { chainId: 'base-local' } } }));
+
+  let postedBody: Record<string, unknown> | null = null;
+  context.mock.method(globalThis, 'fetch', async (_url: unknown, init?: RequestInit) => {
+    postedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    return new Response(JSON.stringify({
+      ok: true,
+      result: {
+        version: 1,
+        channelId: fullId,
+        status: 'closed',
+        txHash: '0xclosedtx',
+        finalAmount: '100000',
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+  });
+  context.mock.method(console, 'log', () => {});
+  context.mock.method(process.stderr, 'write', () => true);
+
+  const program = new Command()
+    .option('--data-dir <path>', '', dataDir)
+    .option('--config <path>', '', configPath);
+  registerBuyerChannelsCommand(program.command('buyer'));
+  await program.parseAsync(['buyer', 'channels', 'close', prefix], { from: 'user' });
+
+  assert.deepEqual(postedBody, {
+    peerId: seeded.peerId,
+    channelId: fullId,
+    includeAuth: true,
+  });
+});

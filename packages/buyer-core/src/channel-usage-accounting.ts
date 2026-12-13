@@ -1,9 +1,12 @@
 import {
+  amountOnlyUsageDelta,
   withServiceMetadata,
   ZERO_METADATA,
   type ServiceMetadataDelta,
   type SpendingAuthMetadata,
 } from '@antseed/protocol/signatures';
+
+export { amountOnlyUsageDelta } from '@antseed/protocol/signatures';
 
 const DEFAULT_REQUEST_TRACKER_LIMIT = 512;
 
@@ -81,20 +84,6 @@ export class CountedRequestTracker {
     if (remaining == null) return;
     this._unpaid.set(requestId, remaining > amount ? remaining - amount : 0n);
   }
-}
-
-export function amountOnlyUsageDelta(amount = 0n): ServiceMetadataDelta {
-  return {
-    amount,
-    inputTokens: 0n,
-    cachedInputTokens: 0n,
-    outputTokens: 0n,
-    requests: 0n,
-    outputImages: 0n,
-    videoGenerations: 0n,
-    videoSeconds: 0n,
-    inputCharacters: 0n,
-  };
 }
 
 export function normalizeRequestUsageDelta(

@@ -25,9 +25,9 @@ export interface FakeChannelChain {
 const ZERO_BYTES32 = '0x' + '00'.repeat(32);
 
 function hashMetadataHex(metadata: unknown): string {
-  return typeof metadata === 'string' && metadata.startsWith('0x') && metadata.length > 2
-    ? keccak256(metadata)
-    : ZERO_BYTES32;
+  if (typeof metadata === 'string') return keccak256(metadata);
+  if (metadata instanceof Uint8Array) return keccak256(metadata);
+  throw new Error('execution reverted: InvalidMetadata');
 }
 
 export function fakeChannelChain(client: ChannelsClient, options: {
@@ -45,8 +45,9 @@ export function fakeChannelChain(client: ChannelsClient, options: {
     return channel;
   };
   const settleSpend = (channelId: string, channel: ChainChannel, amount: bigint, metadata: unknown): void => {
+    const metadataHash = hashMetadataHex(metadata);
     channel.settled = amount;
-    settledMetadataHash.set(channelId, hashMetadataHex(metadata));
+    settledMetadataHash.set(channelId, metadataHash);
   };
   vi.spyOn(client, 'getFirstSignCap').mockResolvedValue(options.firstSignCap);
   vi.spyOn(client, 'getTopUpSettledThresholdBps').mockResolvedValue(8_500n);

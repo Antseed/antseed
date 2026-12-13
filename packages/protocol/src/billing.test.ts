@@ -378,7 +378,24 @@ describe('verifyUnitBillingUsage', () => {
     });
   });
 
-  it('still throws on invalid usage evidence, negative cost, free units, or invalid tolerance', () => {
+  it('flags a positive surcharge on valid observed units matching an explicit zero buyer rate with maxAcceptable 0n', () => {
+    expect(verifyUnitBillingUsage(modelAt(0), context, oneImage, 50_000n, 1, observedOne)).toEqual({
+      costUsdc: 0n,
+      priced: false,
+      usage: { units: { output_images: 1 } },
+      maxAcceptable: 0n,
+      priceExceeded: true,
+    });
+    expect(verifyUnitBillingUsage(modelAt(0), context, oneImage, 0n, 1, observedOne)).toEqual({
+      costUsdc: 0n,
+      priced: false,
+      usage: { units: { output_images: 1 } },
+      maxAcceptable: 0n,
+      priceExceeded: false,
+    });
+  });
+
+  it('still throws on invalid usage evidence, negative cost, zero reported units, empty model, or invalid tolerance', () => {
     expect(() => verifyUnitBillingUsage(modelAt(0.10), context, oneImage, -1n, 1, observedOne))
       .toThrow('must not be negative');
     expect(() => verifyUnitBillingUsage(
@@ -405,11 +422,29 @@ describe('verifyUnitBillingUsage', () => {
       1,
       observedOne,
     )).toThrow('response delivered 1');
-    expect(() => verifyUnitBillingUsage(modelAt(0), context, oneImage, 1n, 1, observedOne))
-      .toThrow('Positive unit billing cost recomputed to zero');
+    expect(() => verifyUnitBillingUsage(
+      modelAt(0.10),
+      context,
+      { version: 1, units: { output_images: '0' } },
+      1n,
+      1,
+      { units: { output_images: 0 } },
+    )).toThrow('Positive unit billing cost recomputed to zero');
+    expect(() => verifyUnitBillingUsage(
+      { version: 1, components: [] },
+      context,
+      oneImage,
+      1n,
+      1,
+      observedOne,
+    )).toThrow('Positive unit billing cost recomputed to zero');
     for (const multiplier of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_VALUE]) {
       expect(() => verifyUnitBillingUsage(modelAt(0.10), context, oneImage, 100_000n, multiplier, observedOne))
         .toThrow('Seller unit billing cost 100000 exceeds buyer estimate 100000');
+    }
+    for (const multiplier of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => verifyUnitBillingUsage(modelAt(0), context, oneImage, 1n, multiplier, observedOne))
+        .toThrow('Seller unit billing cost 1 exceeds buyer estimate 0');
     }
   });
 });

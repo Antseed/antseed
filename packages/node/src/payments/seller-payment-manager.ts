@@ -459,6 +459,19 @@ function serviceAttributionAdvances(
   return false;
 }
 
+/**
+ * Whether `next` advances attribution relative to `latest` at the same signed
+ * cumulative amount, either by growing a colony-pool worker tail or by
+ * monotonically advancing per-service spend or usage attribution.
+ */
+function attributionAdvances(
+  latest: string | undefined,
+  next: string,
+  amount: bigint,
+): boolean {
+  return workerTailGrows(latest, next) || serviceAttributionAdvances(latest, next, amount);
+}
+
 export class SellerPaymentManager {
   private readonly _signer: AbstractSigner;
   private readonly _channelsClient: ChannelsClient;
@@ -1367,8 +1380,7 @@ export class SellerPaymentManager {
               return 'rejected';
             }
             const advances = retained.spendingAuthSig.length === 0
-              || workerTailGrows(retained.metadata, payload.metadata)
-              || serviceAttributionAdvances(retained.metadata, payload.metadata, cumulativeAmount);
+              || attributionAdvances(retained.metadata, payload.metadata, cumulativeAmount);
             if (advances) {
               this._retainAuth(channelId, cumulativeAmount, payload);
               debugLog(`[SellerPayment] SpendingAuth re-signed at cumulative=${cumulativeAmount} with new metadata — retained`);
@@ -4022,10 +4034,7 @@ export class SellerPaymentManager {
     // not replace the newer authorization.
     const sameAmountUpdate = current !== undefined && current.cumulativeAmount === buyerAuth.cumulativeAmount
       && current.metadataHash.toLowerCase() !== buyerAuth.metadataHash.toLowerCase()
-      && (
-        workerTailGrows(current.metadata, buyerAuth.metadata)
-        || serviceAttributionAdvances(current.metadata, buyerAuth.metadata, buyerAuth.cumulativeAmount)
-      );
+      && attributionAdvances(current.metadata, buyerAuth.metadata, buyerAuth.cumulativeAmount);
     if (current && current.spendingAuthSig.length > 0 && current.cumulativeAmount >= buyerAuth.cumulativeAmount && !sameAmountUpdate) {
       return;
     }

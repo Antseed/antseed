@@ -180,6 +180,15 @@ function parseNonNegativeBigIntString(value: unknown): bigint | null {
   }
 }
 
+function decodeService(value: unknown): string | null | undefined {
+  if (value === null) return null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.length > 0) return trimmed;
+  }
+  return undefined;
+}
+
 /**
  * StoredChannel.deferredServiceAttribution for `state`, stored alongside the
  * authorization signing `cumulative`, its `verifiedCost` checkpoint, any
@@ -256,18 +265,12 @@ export function decodeDeferredServiceAttribution(
     const entries: DeferredServiceAttributionQueue = [];
     for (const item of parsed.entries) {
       if (!Array.isArray(item) || item.length !== 2) continue;
-      const [service, rawAmount] = item;
-      let normalizedService: string | null;
-      if (service === null) {
-        normalizedService = null;
-      } else if (typeof service === 'string' && service.trim().length > 0) {
-        normalizedService = service.trim();
-      } else {
-        continue;
-      }
+      const [rawService, rawAmount] = item;
+      const service = decodeService(rawService);
+      if (service === undefined) continue;
       if (typeof rawAmount !== 'string') continue;
       const amount = BigInt(rawAmount);
-      if (amount > 0n) entries.push({ service: normalizedService, amount });
+      if (amount > 0n) entries.push({ service, amount });
     }
     const pendingUsage: DeferredPendingUsageQueue = [];
     if (parsed.pendingUsage !== undefined) {
@@ -275,14 +278,8 @@ export function decodeDeferredServiceAttribution(
       for (const raw of parsed.pendingUsage) {
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
         const item = raw as Record<string, unknown>;
-        let normalizedService: string | null;
-        if (item.service === null) {
-          normalizedService = null;
-        } else if (typeof item.service === 'string' && item.service.trim().length > 0) {
-          normalizedService = item.service.trim();
-        } else {
-          continue;
-        }
+        const service = decodeService(item.service);
+        if (service === undefined) continue;
         const parsedDelta = zeroUsageDelta();
         let valid = true;
         for (const key of USAGE_KEYS) {
@@ -295,8 +292,8 @@ export function decodeDeferredServiceAttribution(
         }
         if (!valid) continue;
         const entry: DeferredServiceUsageEntry = {
-          service: normalizedService,
-          ...(normalizedService === null && item.overflow === true ? { overflow: true } : {}),
+          service,
+          ...(service === null && item.overflow === true ? { overflow: true } : {}),
           ...parsedDelta,
         };
         if (hasPositiveUsage(entry)) pendingUsage.push(entry);

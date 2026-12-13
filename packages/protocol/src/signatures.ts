@@ -304,6 +304,20 @@ export interface ServiceMetadataDelta {
   inputCharacters?: bigint;
 }
 
+export function amountOnlyUsageDelta(amount = 0n): ServiceMetadataDelta {
+  return {
+    amount,
+    inputTokens: 0n,
+    cachedInputTokens: 0n,
+    outputTokens: 0n,
+    requests: 0n,
+    outputImages: 0n,
+    videoGenerations: 0n,
+    videoSeconds: 0n,
+    inputCharacters: 0n,
+  };
+}
+
 /**
  * Most service entries one metadata blob carries. Every SpendingAuth repeats the
  * full metadata (twice when it carries a reserve batch), so an unbounded list
@@ -474,17 +488,7 @@ export function withOtherServicesAmount<T extends { services?: SpendingAuthServi
   amount: bigint,
 ): T {
   if (amount <= 0n) return metadata;
-  return withOtherServicesDelta(metadata, {
-    amount,
-    inputTokens: 0n,
-    cachedInputTokens: 0n,
-    outputTokens: 0n,
-    requests: 0n,
-    outputImages: 0n,
-    videoGenerations: 0n,
-    videoSeconds: 0n,
-    inputCharacters: 0n,
-  });
+  return withOtherServicesDelta(metadata, amountOnlyUsageDelta(amount));
 }
 
 export function computeMetadataHash(metadata: SpendingAuthMetadata): string {
