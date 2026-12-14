@@ -1,0 +1,395 @@
+import { describe, expect, it } from 'vitest';
+import { transformRequest } from '../src/request-transform.js';
+import type { SerializedHttpRequest, ServiceApiProtocol } from '../src/types.js';
+
+const CHAT = 'openai-chat-completions';
+const RESPONSES = 'openai-responses';
+const MESSAGES = 'anthropic-messages';
+
+function request(from: ServiceApiProtocol, body: unknown): SerializedHttpRequest {
+  return {
+    requestId: 'req-content', method: 'POST', headers: { 'content-type': 'application/json' },
+    path: from === RESPONSES ? '/v1/responses' : from === CHAT ? '/v1/chat/completions' : '/v1/messages',
+    body: new TextEncoder().encode(JSON.stringify(body)),
+  };
+}
+
+function translatedBody(from: ServiceApiProtocol, to: ServiceApiProtocol, body: unknown, chatCacheControl = false) {
+  const result = transformRequest(request(from, body), { from, to, chatCacheControl });
+  if (!result) throw new Error(`no translation from ${from} to ${to}`);
+  return result.request.body;
+}
+
+function translate(from: ServiceApiProtocol, to: ServiceApiProtocol, body: unknown, chatCacheControl = false): unknown[] {
+  const translated = JSON.parse(new TextDecoder().decode(translatedBody(from, to, body, chatCacheControl)));
+  return to === RESPONSES ? translated.input : translated.messages;
+}
+
+const user = (content: unknown) => ({ role: 'user', content });
+const text = (text: string) => ({ type: 'text', text });
+const inputText = (text: string) => ({ type: 'input_text', text });
+const call = (call_id: string) => ({ type: 'function_call', call_id, name: 'read', arguments: '{}' });
+const output = (call_id: string, output: unknown) => ({ type: 'function_call_output', call_id, output });
+const use = (id: string) => ({ type: 'tool_use', id, name: 'read', input: {} });
+const result = (tool_use_id: string, content: unknown) => ({ type: 'tool_result', tool_use_id, content });
+const url = 'https://example.com/a.png';
+const png = 'data:image/png;base64,aW1hZ2U=';
+const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } };
+const inputImage = { type: 'input_image', image_url: url, detail: 'high' };
+const chatImage = { type: 'image_url', image_url: { url, detail: 'high' } };
+const marker = { type: 'ephemeral', ttl: '1h' };
+
+describe('image inputs', () => {
+  it('keeps an image-only shorthand Responses turn and skips empty shorthand and non-message items', () => {
+    const body = { input: [
+      user([]), user(''), user('  '), user([{ type: 'input_image', image_url: '' }]), { role: 'user' },
+      { type: 'web_search_call' }, { type: 'reasoning', summary: [] }, user([inputImage]),
+    ] };
+    expect(translate(RESPONSES, CHAT, body)).toEqual([user([chatImage])]);
+    expect(translate(RESPONSES, MESSAGES, body)).toEqual([user([{ type: 'image', source: { type: 'url', url } }])]);
+  });
+
+  it('skips shorthand with no image payload, including between calls and results', () => {
+    const empty = user([{ type: 'input_image' }, { type: 'input_image', image_url: 'data:image/png;base64,' }]);
+    const body = { input: [call('c1'), empty, output('c1', [inputText('ok')]), empty] };
+    expect(translate(RESPONSES, CHAT, body).slice(1)).toEqual([{ role: 'tool', tool_call_id: 'c1', content: 'ok' }]);
+  });
+
+  it.each(['low', 'high', 'auto', 'original', 'unknown', undefined])('translates image detail %s in both directions', (detail) => {
+    const valid = detail && detail !== 'unknown';
+    const chat = { type: 'image_url', image_url: { url: png, detail } };
+    const input = { type: 'input_image', image_url: png, detail };
+    expect(translate(CHAT, RESPONSES, { messages: [user([chat])] })).toEqual([
+      { type: 'message', ...user([{ ...input, detail: valid ? detail : 'auto' }]) },
+    ]);
+    expect(translate(RESPONSES, CHAT, { input: [{ type: 'message', ...user([input]) }] })).toEqual([
+      user([valid ? chat : { type: 'image_url', image_url: { url: png } }]),
+    ]);
+  });
+});
+
+describe('tool result arrays', () => {
+  it.each([
+    { value: [inputText('one'), inputText('two')], expected: 'one\ntwo' },
+    { value: [], expected: '' },
+    { value: 'unchanged', expected: 'unchanged' },
+  ])('keeps text results as strings: $expected', ({ value, expected }) => {
+    const body = { input: [call('c1'), output('c1', value)] };
+    expect(translate(RESPONSES, MESSAGES, body).slice(1)).toEqual([user([result('c1', expected)])]);
+    expect(translate(RESPONSES, CHAT, body).slice(1)).toEqual([{ role: 'tool', tool_call_id: 'c1', content: expected }]);
+  });
+
+  const parallel = { input: [
+    call('c1'), call('c2'), user([]), output('c1', [inputText('first'), inputImage]),
+    user(''), output('c2', [{ ...inputImage, image_url: png }, inputText('second')]), user('Compare.'),
+  ] };
+
+  it('preserves part order and call IDs inside parallel Messages tool results', () => {
+    expect(translate(RESPONSES, MESSAGES, parallel)).toEqual([
+      { role: 'assistant', content: [use('c1'), use('c2')] },
+      user([
+        result('c1', [text('first'), { type: 'image', source: { type: 'url', url } }]),
+        result('c2', [image, text('second')]), text('Compare.'),
+      ]),
+    ]);
+  });
+
+  it('groups parallel Chat results before one user turn with images labelled by call', () => {
+    const messages = translate(RESPONSES, CHAT, parallel);
+    expect(messages[0]).toMatchObject({ role: 'assistant', tool_calls: [{ id: 'c1' }, { id: 'c2' }] });
+    expect(messages.slice(1)).toEqual([
+      { role: 'tool', tool_call_id: 'c1', content: 'first' },
+      { role: 'tool', tool_call_id: 'c2', content: 'second' },
+      user([
+        text('The result of tool call c1:'), chatImage,
+        text('The result of tool call c2:'), { type: 'image_url', image_url: { url: png, detail: 'high' } },
+      ]),
+      user('Compare.'),
+    ]);
+  });
+
+  it('counts text in mixed results toward the Messages cache threshold', () => {
+    const content = [inputText('x'.repeat(6000)), inputImage];
+    expect(translate(RESPONSES, MESSAGES, { input: [call('c1'), output('c1', content)] }).at(-1))
+      .toMatchObject({ content: [{ type: 'tool_result', cache_control: { type: 'ephemeral' } }] });
+  });
+
+  it('passes native result arrays through byte for byte', () => {
+    const native = request(RESPONSES, parallel);
+    expect(transformRequest(native, { from: RESPONSES, to: RESPONSES })?.request.body).toEqual(native.body);
+  });
+});
+
+const pdf = 'JVBERi0xLjQK';
+const pdfUrl = `data:application/pdf;base64,${pdf}`;
+const document = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: pdf } };
+const file = { filename: 'report.pdf', file_data: pdfUrl };
+const chatFile = { type: 'file', file };
+const inputFile = { type: 'input_file', ...file };
+
+describe('inline documents', () => {
+  it('reads a single Messages document block and its string content', () => {
+    const block = { type: 'document', source: { type: 'content', content: 'Just text.' } };
+    expect(translate(MESSAGES, CHAT, { messages: [user(block)] })).toEqual([user('Just text.')]);
+    expect(translate(MESSAGES, CHAT, { messages: [user(document)] })).toEqual([
+      user([{ type: 'file', file: { ...file, filename: 'document.pdf' } }]),
+    ]);
+  });
+
+  it('omits empty inline data without losing neighbouring text', () => {
+    const empty = { ...inputFile, file_data: 'data:application/pdf;base64,' };
+    expect(translate(RESPONSES, CHAT, { input: [user([empty]), user([empty, inputText('Read.')])] })).toEqual([user('Read.')]);
+  });
+
+  it('keeps PDF data and filenames across all three protocols', () => {
+    const messages = { messages: [user([{ ...document, title: file.filename }])] };
+    const chat = { messages: [user([chatFile])] };
+    const responses = { input: [user([inputFile])] };
+    for (const [from, body] of [[MESSAGES, messages], [CHAT, chat], [RESPONSES, responses]] as const) {
+      if (from !== MESSAGES) expect(translate(from, MESSAGES, body)).toEqual(messages.messages);
+      if (from !== CHAT) expect(translate(from, CHAT, body)).toEqual(chat.messages);
+      if (from !== RESPONSES) expect(translate(from, RESPONSES, body)).toEqual([{ type: 'message', ...user([inputFile]) }]);
+    }
+  });
+
+  it('accepts raw PDF base64 and omits an overlong Messages title', () => {
+    const data = { filename: 'a'.repeat(501), file_data: pdf };
+    expect(translate(RESPONSES, MESSAGES, { input: [user([{ type: 'input_file', ...data }])] })).toEqual([user([document])]);
+    expect(translate(CHAT, MESSAGES, { messages: [user([{ type: 'file', file: data }])] })).toEqual([user([document])]);
+  });
+
+  it('flattens text and content documents in place, leaving the marker on its text', () => {
+    const body = { messages: [user([
+      { type: 'document', source: { type: 'text', media_type: 'text/plain', data: 'Title' } },
+      { type: 'document', source: { type: 'content', content: [image, text('Page')] }, cache_control: marker },
+      text('Read it.'),
+    ])] };
+    expect(translate(MESSAGES, CHAT, body, true)).toEqual([user([
+      text('Title'), { type: 'image_url', image_url: { url: png } }, { ...text('Page'), cache_control: marker }, text('Read it.'),
+    ])]);
+  });
+
+  const tools = { messages: [
+    { role: 'assistant', content: [use('c1'), use('c2')] },
+    user([
+      { ...result('c1', [text('Found.'), document]), cache_control: marker },
+      { ...result('c2', [image]), cache_control: marker },
+    ]),
+  ] };
+
+  it('renders a file and an image inside the corresponding Responses outputs', () => {
+    expect(translate(MESSAGES, RESPONSES, tools).slice(2)).toEqual([
+      output('fc_c1', [inputText('Found.'), { ...inputFile, filename: 'document.pdf' }]),
+      output('fc_c2', [{ type: 'input_image', image_url: png, detail: 'auto' }]),
+    ]);
+  });
+
+  it('keeps inline PDFs inside Responses results sent to Messages', () => {
+    expect(translate(RESPONSES, MESSAGES, { input: [call('c1'), output('c1', [inputFile])] }).at(-1))
+      .toEqual(user([result('c1', [{ ...document, title: file.filename }])]));
+  });
+
+  it('flushes Chat media at the end without moving cache markers to images or labels', () => {
+    expect(translate(MESSAGES, CHAT, tools, true).slice(1)).toEqual([
+      { role: 'tool', tool_call_id: 'c1', content: [{ ...text('Found.'), cache_control: marker }] },
+      { role: 'tool', tool_call_id: 'c2', content: '' },
+      user([
+        text('The result of tool call c1:'), { type: 'file', file: { ...file, filename: 'document.pdf' } },
+        text('The result of tool call c2:'), { type: 'image_url', image_url: { url: png } },
+      ]),
+    ]);
+  });
+});
+
+const urlImage = { type: 'image', source: { type: 'url', url } };
+const chatPng = { type: 'image_url', image_url: { url: png } };
+
+describe('inline data normalization', () => {
+  it.each([
+    ['an upper-case media type', 'data:IMAGE/PNG;base64,aW1hZ2U='],
+    ['media type parameters', 'data:image/png;charset=utf-8;base64,aW1hZ2U='],
+    ['leading and trailing whitespace', '  data:image/png;base64,aW1hZ2U=\n'],
+    ['a line-wrapped payload', 'data:image/png;base64,aW1h\r\nZ2U =\n'],
+    ['an upper-case scheme and spaced media type', 'DATA: image/png ;base64,aW1hZ2U='],
+  ])('sends a data URL with %s to Messages as clean base64', (_label, dataUrl) => {
+    const chat = { messages: [user([{ type: 'image_url', image_url: { url: dataUrl } }])] };
+    const responses = { input: [user([{ type: 'input_image', image_url: dataUrl }])] };
+    expect(translate(CHAT, MESSAGES, chat)).toEqual([user([image])]);
+    expect(translate(RESPONSES, MESSAGES, responses)).toEqual([user([image])]);
+    expect(translate(CHAT, RESPONSES, chat)).toEqual([
+      { type: 'message', ...user([{ type: 'input_image', image_url: png, detail: 'auto' }]) },
+    ]);
+  });
+
+  it.each([
+    'data:image/png,raw',
+    'data:;base64,AAAA',
+    'data:image/png;base64,   ',
+    'data:image/png;base64',
+    '  data:text/plain,hello',
+  ])('drops the malformed data URL %j instead of sending it as a link', (dataUrl) => {
+    const chat = { messages: [user([{ type: 'image_url', image_url: { url: dataUrl } }, text('Describe.')])] };
+    const responses = { input: [user([{ type: 'input_image', image_url: dataUrl }, inputText('Describe.')])] };
+    expect(translate(CHAT, MESSAGES, chat)).toEqual([user([text('Describe.')])]);
+    expect(translate(RESPONSES, MESSAGES, responses)).toEqual([user([text('Describe.')])]);
+    expect(translate(RESPONSES, CHAT, responses)).toEqual([user('Describe.')]);
+  });
+
+  it('trims an http image URL and keeps it a link', () => {
+    const chat = { messages: [user([{ type: 'image_url', image_url: { url: `  ${url}\n` } }])] };
+    expect(translate(CHAT, MESSAGES, chat)).toEqual([user([urlImage])]);
+  });
+
+  it('drops a Messages image with a blank media type or payload', () => {
+    const blank = (media_type: string, data: string) => ({ type: 'image', source: { type: 'base64', media_type, data } });
+    const body = { messages: [user([blank('   ', 'aW1hZ2U='), blank('image/png', ' \n '), text('Describe.')])] };
+    expect(translate(MESSAGES, CHAT, body)).toEqual([user('Describe.')]);
+    expect(translate(MESSAGES, RESPONSES, body)).toEqual([{ type: 'message', ...user([inputText('Describe.')]) }]);
+  });
+
+  it('lower-cases a Messages media type and strips line breaks from its payload toward OpenAI', () => {
+    const wrapped = { type: 'image', source: { type: 'base64', media_type: ' Image/PNG ', data: 'aW1h\nZ2U=\n' } };
+    expect(translate(MESSAGES, CHAT, { messages: [user([wrapped])] })).toEqual([user([chatPng])]);
+    expect(translate(MESSAGES, RESPONSES, { messages: [user([wrapped])] })).toEqual([
+      { type: 'message', ...user([{ type: 'input_image', image_url: png, detail: 'auto' }]) },
+    ]);
+  });
+});
+
+describe('PDF filenames and payloads', () => {
+  const titled = (title: unknown) => ({ messages: [user([{ ...document, title }])] });
+  const chatPdf = (filename: string) => user([{ type: 'file', file: { filename, file_data: pdfUrl } }]);
+  const responsesPdf = (filename: string) => ({ type: 'message', ...user([{ type: 'input_file', filename, file_data: pdfUrl }]) });
+
+  it.each([
+    ['Q3 Financial Report', 'Q3 Financial Report.pdf'],
+    ['  Q3 Financial Report  ', 'Q3 Financial Report.pdf'],
+    ['report.pdf', 'report.pdf'],
+    ['REPORT.PDF', 'REPORT.PDF'],
+    ['   ', 'document.pdf'],
+    ['', 'document.pdf'],
+  ])('sends the Messages title %j to OpenAI as %j', (title, filename) => {
+    expect(translate(MESSAGES, CHAT, titled(title))).toEqual([chatPdf(filename)]);
+    expect(translate(MESSAGES, RESPONSES, titled(title))).toEqual([responsesPdf(filename)]);
+  });
+
+  it('keeps a free-text title unchanged on the way back to Messages and omits a blank one', () => {
+    const responses = (filename: string) => ({ input: [user([{ type: 'input_file', filename, file_data: pdfUrl }])] });
+    expect(translate(RESPONSES, MESSAGES, responses('  Q3 Financial Report '))).toEqual([
+      user([{ ...document, title: 'Q3 Financial Report' }]),
+    ]);
+    expect(translate(RESPONSES, MESSAGES, responses('   '))).toEqual([user([document])]);
+  });
+
+  it.each([
+    ['a padded data URL', `  ${pdfUrl}\n`],
+    ['a line-wrapped data URL', 'data:Application/PDF;base64,JVBE\r\nRi0x LjQK\n'],
+    ['padded raw base64', '\n JVBERi0xLjQK  '],
+    ['line-wrapped raw base64', 'JVBERi0x\nLjQK\n'],
+  ])('sends %s from OpenAI to Messages as clean base64', (_label, file_data) => {
+    const chat = { messages: [user([{ type: 'file', file: { file_data } }])] };
+    const responses = { input: [user([{ type: 'input_file', file_data }])] };
+    expect(translate(CHAT, MESSAGES, chat)).toEqual([user([document])]);
+    expect(translate(RESPONSES, MESSAGES, responses)).toEqual([user([document])]);
+  });
+
+  it('strips line breaks from a Messages document payload toward OpenAI and drops a blank one', () => {
+    const wrapped = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: ' JVBERi0x\nLjQK ' } };
+    const blank = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: ' \n ' } };
+    expect(translate(MESSAGES, CHAT, { messages: [user([wrapped, blank])] })).toEqual([chatPdf('document.pdf')]);
+    expect(translate(MESSAGES, RESPONSES, { messages: [user([blank, text('Read.')])] })).toEqual([
+      { type: 'message', ...user([inputText('Read.')]) },
+    ]);
+  });
+
+  it('drops non-PDF and malformed files', () => {
+    const files = [
+      { filename: 'notes.txt', file_data: 'data:text/plain;base64,aGk=' },
+      { filename: 'a.pdf', file_data: 'data:application/pdf,raw' },
+      { filename: 'a.pdf', file_data: 'aGVsbG8=' },
+      { file_id: 'file-123' },
+    ];
+    const chat = { messages: [user([...files.map((file) => ({ type: 'file', file })), text('Read.')])] };
+    expect(translate(CHAT, MESSAGES, chat)).toEqual([user([text('Read.')])]);
+    expect(translate(CHAT, RESPONSES, chat)).toEqual([{ type: 'message', ...user([inputText('Read.')]) }]);
+  });
+});
+
+describe('Messages media placement', () => {
+  it('drops images and documents from assistant turns but keeps their text', () => {
+    const body = { messages: [
+      user('Hi.'),
+      { role: 'assistant', content: [text('Here.'), image, document] },
+      user('Thanks.'),
+    ] };
+    expect(translate(MESSAGES, CHAT, body)).toEqual([user('Hi.'), { role: 'assistant', content: 'Here.' }, user('Thanks.')]);
+    expect(translate(MESSAGES, RESPONSES, body)[1]).toMatchObject({
+      role: 'assistant', content: [{ type: 'output_text', text: 'Here.' }],
+    });
+  });
+
+  it('reads no PDF from a document nested inside a content document', () => {
+    const nested = { type: 'document', source: { type: 'content', content: [document, text('Page')] } };
+    expect(translate(MESSAGES, CHAT, { messages: [user([nested])] })).toEqual([user('Page')]);
+  });
+
+  it('keeps the marker of a content document ending in an image off the image', () => {
+    const body = { messages: [user([
+      { type: 'document', source: { type: 'content', content: [text('Caption'), image] }, cache_control: marker },
+      text('Read it.'),
+    ])] };
+    expect(translate(MESSAGES, CHAT, body, true)).toEqual([user([text('Caption'), chatPng, text('Read it.')])]);
+  });
+
+  it('reads a single block object as tool_result content', () => {
+    const body = { messages: [
+      { role: 'assistant', content: [use('c1'), use('c2')] },
+      user([result('c1', image), result('c2', text('Done.'))]),
+    ] };
+    expect(translate(MESSAGES, RESPONSES, body).slice(2)).toEqual([
+      output('fc_c1', [{ type: 'input_image', image_url: png, detail: 'auto' }]),
+      output('fc_c2', 'Done.'),
+    ]);
+  });
+});
+
+describe('Chat user media', () => {
+  it('keeps image-only and PDF-only user turns', () => {
+    const body = { messages: [user([chatImage]), { role: 'assistant', content: 'Seen.' }, user([chatFile])] };
+    expect(translate(CHAT, MESSAGES, body)).toEqual([
+      user([urlImage]), { role: 'assistant', content: [text('Seen.')] }, user([{ ...document, title: 'report.pdf' }]),
+    ]);
+    expect(translate(CHAT, RESPONSES, body)).toEqual([
+      { type: 'message', ...user([inputImage]) },
+      expect.objectContaining({ role: 'assistant' }),
+      { type: 'message', ...user([inputFile]) },
+    ]);
+  });
+
+  it('flushes tool result media before the next assistant turn', () => {
+    const body = { messages: [
+      { role: 'assistant', content: [use('c1')] },
+      user([result('c1', [text('Shot.'), image])]),
+      { role: 'assistant', content: [text('Seen.')] },
+      user('Next.'),
+    ] };
+    expect(translate(MESSAGES, CHAT, body).slice(1)).toEqual([
+      { role: 'tool', tool_call_id: 'c1', content: 'Shot.' },
+      user([text('The result of tool call c1:'), chatPng]),
+      { role: 'assistant', content: 'Seen.' },
+      user('Next.'),
+    ]);
+  });
+
+  it('labels only the parallel results that carry media', () => {
+    const body = { messages: [
+      { role: 'assistant', content: [use('c1'), use('c2')] },
+      user([result('c1', 'Text only.'), result('c2', [image, text('Pictured.')])]),
+    ] };
+    expect(translate(MESSAGES, CHAT, body).slice(1)).toEqual([
+      { role: 'tool', tool_call_id: 'c1', content: 'Text only.' },
+      { role: 'tool', tool_call_id: 'c2', content: 'Pictured.' },
+      user([text('The result of tool call c2:'), chatPng]),
+    ]);
+  });
+});

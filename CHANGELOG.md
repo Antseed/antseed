@@ -10,6 +10,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Website: the March 2026 blog post on private AI infrastructure no longer calls Antseed censorship-resistant, a claim Antseed does not make.
 
+### Fixed
+
+- API adapter (`@antseed/api-adapter`): translated requests now keep image-only turns, image detail, inline documents and tool results containing text, images or PDFs. Chat Completions receives each result's media labelled by call after all parallel tools have replied.
+
 ## 2026-12-12 — CLI 0.1.280, Node 0.2.205, Desktop 0.2.112
 
 ### Packages
