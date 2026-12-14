@@ -23,11 +23,15 @@ import {
   toStringContent,
   type ReportedUsage,
 } from './utils.js';
+import { isOpenAIStrictSchema, isSchemaObject } from './openai-json-schema.js';
 
 export interface CanonicalFunctionTool {
   name: string;
   description?: string;
   parameters: Record<string, unknown>;
+  strict?: boolean;
+  /** Original position for field errors when unsupported tools were skipped. */
+  sourceIndex?: number;
 }
 
 export type CanonicalToolChoice =
@@ -155,7 +159,12 @@ export interface CanonicalCacheBreakpoints {
   inputPartTtls?: Record<number, Record<number, CanonicalCacheControlTtl>>;
 }
 
+type CanonicalResponseFormat =
+  | { type: 'json_object' }
+  | { type: 'json_schema'; schema: Record<string, unknown>; name?: string; description?: string; strict?: boolean };
+
 export interface CanonicalLlmRequest {
+  responseFormat?: CanonicalResponseFormat;
   model: string | null;
   stream: boolean;
   instructions?: string;
@@ -207,6 +216,56 @@ function responseFunctionCallId(id: string): string {
 
 function chatFunctionCallId(id: string): string {
   return id.startsWith('fc_') ? id.slice(3) : id;
+}
+
+function canonicalResponseFormat(format: unknown, nested = false): CanonicalResponseFormat | undefined {
+  if (!isSchemaObject(format)) return undefined;
+  if (format.type === 'json_object') return { type: 'json_object' };
+  const fields = nested ? format.json_schema : format;
+  if (format.type !== 'json_schema' || !isSchemaObject(fields) || !isSchemaObject(fields.schema)) return undefined;
+  return {
+    type: 'json_schema', schema: fields.schema,
+    ...(typeof fields.name === 'string' && fields.name ? { name: fields.name } : {}),
+    ...(typeof fields.description === 'string' ? { description: fields.description } : {}),
+    ...(typeof fields.strict === 'boolean' ? { strict: fields.strict } : {}),
+  };
+}
+
+function openAIJsonSchema(format: Extract<CanonicalResponseFormat, { type: 'json_schema' }>) {
+  const { name = 'response', description, schema, strict } = format;
+  return { name, schema, ...(description !== undefined ? { description } : {}), ...(strict !== undefined ? { strict } : {}) };
+}
+
+/** Messages requires a tool input type. Only a schema that describes no other shape defaults to
+ * an object; anything else stays as written so routing refuses it instead of rewriting it. */
+export function messagesToolSchema(parameters: Record<string, unknown>): Record<string, unknown> {
+  const shaped = ['type', 'anyOf', 'oneOf', 'allOf', 'not', '$ref', 'enum', 'const', 'items']
+    .some(key => parameters[key] !== undefined);
+  return shaped ? parameters : { type: 'object', ...parameters };
+}
+
+/** The Messages output format fields a request sets: `output_config.format`, or the legacy beta
+ * `output_format` that `anthropic-beta` enabled. Only one well-formed field gives a schema. */
+export function messagesOutputFormats(body: Record<string, unknown>): Array<{ param: string; format: unknown }> {
+  const found: Array<{ param: string; format: unknown }> = [];
+  const config = body.output_config;
+  if (isSchemaObject(config) && config.format !== undefined && config.format !== null) {
+    found.push({ param: 'output_config.format', format: config.format });
+  }
+  if (body.output_format !== undefined && body.output_format !== null) {
+    found.push({ param: 'output_format', format: body.output_format });
+  }
+  return found;
+}
+
+function messagesResponseFormat(body: Record<string, unknown>): CanonicalResponseFormat | undefined {
+  const [field, ...others] = messagesOutputFormats(body);
+  const format = field?.format;
+  if (others.length || !isSchemaObject(format) || format.type !== 'json_schema' || !isSchemaObject(format.schema)) {
+    return undefined;
+  }
+  // Messages constrains decoding even though its format has no explicit strict flag.
+  return { type: 'json_schema', schema: format.schema, strict: true };
 }
 
 function toolParameters(parameters: unknown): Record<string, unknown> {
@@ -332,6 +391,8 @@ export function renderCanonicalRequestToOpenAIChatBody(
   if (typeof request.temperature === 'number') body.temperature = request.temperature;
   if (typeof request.topP === 'number') body.top_p = request.topP;
   if (request.stop !== undefined) body.stop = request.stop;
+  const format = request.responseFormat;
+  if (format) body.response_format = format.type === 'json_object' ? format : { type: 'json_schema', json_schema: openAIJsonSchema(format) };
   const tools = renderCanonicalToolsToOpenAIChat(request.tools);
   if (breakpoints?.tools) {
     markToolsCacheControl(tools, breakpoints.toolIndices, breakpoints.toolTtls);
@@ -405,6 +466,8 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
   if (typeof request.temperature === 'number') body.temperature = request.temperature;
   if (typeof request.topP === 'number') body.top_p = request.topP;
   if (request.stop !== undefined) body.stop = request.stop;
+  const format = request.responseFormat;
+  if (format) body.text = { format: format.type === 'json_object' ? format : { type: 'json_schema', ...openAIJsonSchema(format) } };
   const tools = renderCanonicalToolsToOpenAIResponses(request.tools);
   const toolChoice = renderCanonicalToolChoiceToOpenAIResponses(request.toolChoice);
   assignToolsAndToolChoice(body, tools, toolChoice);
@@ -693,6 +756,12 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
   if (typeof request.temperature === 'number') body.temperature = request.temperature;
   if (typeof request.topP === 'number') body.top_p = request.topP;
   if (request.stop !== undefined) body.stop_sequences = Array.isArray(request.stop) ? request.stop : [request.stop];
+  if (request.responseFormat?.type === 'json_schema') {
+    body.output_config = {
+      ...(isSchemaObject(body.output_config) ? body.output_config : {}),
+      format: { type: 'json_schema', schema: request.responseFormat.schema },
+    };
+  }
   const tools = renderCanonicalToolsToAnthropic(request.tools);
   if (breakpoints.tools) {
     markLastToolCacheControl(tools, lastMarkerTtl(breakpoints.toolIndices, breakpoints.toolTtls));
@@ -760,6 +829,8 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
     request.cacheBreakpoints = breakpoints;
   }
   if (typeof body.max_tokens === 'number') request.maxOutputTokens = body.max_tokens;
+  const responseFormat = messagesResponseFormat(body);
+  if (responseFormat) request.responseFormat = responseFormat;
   const reasoningEffort = reasoningEffortFromAnthropic(body);
   if (reasoningEffort !== undefined) request.reasoningEffort = reasoningEffort;
   if (typeof body.temperature === 'number') request.temperature = body.temperature;
@@ -840,6 +911,8 @@ export function normalizeOpenAIChatRequestBody(body: Record<string, unknown>): C
   if (typeof body.temperature === 'number') request.temperature = body.temperature;
   if (typeof body.top_p === 'number') request.topP = body.top_p;
   if (typeof body.stop === 'string' || Array.isArray(body.stop)) request.stop = body.stop as string | string[];
+  const responseFormat = canonicalResponseFormat(body.response_format, true);
+  if (responseFormat) request.responseFormat = responseFormat;
   if (Array.isArray(body.tools)) request.tools = normalizeChatTools(body.tools);
   const toolChoice = normalizeChatToolChoice(body.tool_choice);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
@@ -935,6 +1008,8 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
   if (typeof body.temperature === 'number') request.temperature = body.temperature;
   if (typeof body.top_p === 'number') request.topP = body.top_p;
   if (typeof body.stop === 'string' || Array.isArray(body.stop)) request.stop = body.stop as string | string[];
+  const responseFormat = isSchemaObject(body.text) ? canonicalResponseFormat(body.text.format) : undefined;
+  if (responseFormat) request.responseFormat = responseFormat;
   if (Array.isArray(body.tools)) request.tools = normalizeResponsesTools(body.tools);
   const toolChoice = normalizeResponsesToolChoice(body.tool_choice);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
@@ -1368,6 +1443,15 @@ function renderCanonicalContentToOpenAIResponses(content: CanonicalContentPart[]
   return rendered;
 }
 
+/** A prefill is the last turn that actually produces a Messages block. */
+export function endsWithMessagesAssistant(input: CanonicalInputItem[]): boolean {
+  for (const item of input.slice().reverse()) {
+    if (item.type !== 'message') return item.type === 'function_call';
+    if (renderCanonicalContentToAnthropic(item.content).length) return item.role === 'assistant';
+  }
+  return false;
+}
+
 function renderCanonicalContentToAnthropic(content: CanonicalContentPart[]): Array<Record<string, unknown>> {
   const rendered: Array<Record<string, unknown>> = [];
   for (const part of content) {
@@ -1653,7 +1737,7 @@ function normalizeAnthropicTools(
   const out: CanonicalFunctionTool[] = [];
   const markedToolIndices: number[] = [];
   const toolTtls: Record<number, CanonicalCacheControlTtl> = {};
-  for (const toolRaw of toolsRaw) {
+  for (const [sourceIndex, toolRaw] of toolsRaw.entries()) {
     if (!toolRaw || typeof toolRaw !== 'object' || Array.isArray(toolRaw)) continue;
     const tool = toolRaw as Record<string, unknown>;
     if (typeof tool.name !== 'string' || tool.name.length === 0) continue;
@@ -1662,6 +1746,8 @@ function normalizeAnthropicTools(
       parameters: toolParameters(tool.input_schema),
     };
     if (typeof tool.description === 'string' && tool.description.length > 0) entry.description = tool.description;
+    if (typeof tool.strict === 'boolean') entry.strict = tool.strict;
+    if (sourceIndex !== out.length) entry.sourceIndex = sourceIndex;
     out.push(entry);
     const marker = anthropicCacheControlOf(tool);
     if (!marker) continue;
@@ -1678,7 +1764,7 @@ function normalizeAnthropicTools(
 
 function normalizeChatTools(tools: unknown[]): CanonicalFunctionTool[] | undefined {
   const out: CanonicalFunctionTool[] = [];
-  for (const raw of tools) {
+  for (const [sourceIndex, raw] of tools.entries()) {
     if (!raw || typeof raw !== 'object') continue;
     const tool = raw as Record<string, unknown>;
     if (tool.type !== 'function' || !tool.function || typeof tool.function !== 'object') continue;
@@ -1686,6 +1772,8 @@ function normalizeChatTools(tools: unknown[]): CanonicalFunctionTool[] | undefin
     if (typeof fn.name !== 'string' || fn.name.length === 0) continue;
     const entry: CanonicalFunctionTool = { name: fn.name, parameters: toolParameters(fn.parameters) };
     if (typeof fn.description === 'string' && fn.description.length > 0) entry.description = fn.description;
+    if (typeof fn.strict === 'boolean') entry.strict = fn.strict;
+    if (sourceIndex !== out.length) entry.sourceIndex = sourceIndex;
     out.push(entry);
   }
   return out.length > 0 ? out : undefined;
@@ -1693,12 +1781,15 @@ function normalizeChatTools(tools: unknown[]): CanonicalFunctionTool[] | undefin
 
 function normalizeResponsesTools(tools: unknown[]): CanonicalFunctionTool[] | undefined {
   const out: CanonicalFunctionTool[] = [];
-  for (const raw of tools) {
+  for (const [sourceIndex, raw] of tools.entries()) {
     if (!raw || typeof raw !== 'object') continue;
     const tool = raw as Record<string, unknown>;
     if (tool.type !== 'function' || typeof tool.name !== 'string' || tool.name.length === 0) continue;
     const entry: CanonicalFunctionTool = { name: tool.name, parameters: toolParameters(tool.parameters) };
     if (typeof tool.description === 'string' && tool.description.length > 0) entry.description = tool.description;
+    if (typeof tool.strict === 'boolean') entry.strict = tool.strict;
+    else if (isOpenAIStrictSchema(entry.parameters)) entry.strict = true;
+    if (sourceIndex !== out.length) entry.sourceIndex = sourceIndex;
     out.push(entry);
   }
   return out.length > 0 ? out : undefined;
@@ -1711,7 +1802,8 @@ function renderCanonicalToolsToAnthropic(
   return tools.map((tool) => ({
     name: tool.name,
     ...(tool.description ? { description: tool.description } : {}),
-    input_schema: tool.parameters,
+    input_schema: messagesToolSchema(tool.parameters),
+    ...(tool.strict !== undefined ? { strict: tool.strict } : {}),
   }));
 }
 
@@ -1723,6 +1815,7 @@ function renderCanonicalToolsToOpenAIChat(tools: CanonicalFunctionTool[] | undef
       name: tool.name,
       ...(tool.description ? { description: tool.description } : {}),
       parameters: tool.parameters,
+      ...(tool.strict !== undefined ? { strict: tool.strict } : {}),
     },
   }));
 }
@@ -1734,6 +1827,8 @@ function renderCanonicalToolsToOpenAIResponses(tools: CanonicalFunctionTool[] | 
     name: tool.name,
     ...(tool.description ? { description: tool.description } : {}),
     parameters: tool.parameters,
+    // Chat and Messages default to non-strict; Responses would infer strictness.
+    strict: tool.strict ?? false,
   }));
 }
 

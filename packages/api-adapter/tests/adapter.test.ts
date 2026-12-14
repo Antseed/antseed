@@ -1468,6 +1468,7 @@ describe('transformRequest anthropic to responses', () => {
     expect(body.tools).toEqual([{
       type: 'function',
       name: 'write',
+      strict: false,
       description: 'Write a file',
       parameters: {
         type: 'object',

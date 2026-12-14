@@ -8,6 +8,7 @@ import {
   renderCanonicalRequestToOpenAIResponsesBody,
   type CanonicalLlmRequest,
 } from './canonical.js';
+import { assessCanonicalSchemas } from './schema-compatibility.js';
 import {
   encodeJson,
   isAdapterReasoningItem,
@@ -119,7 +120,7 @@ export function transformRequest(
   }
 
   const render = REQUEST_RENDERERS[options.to];
-  if (!render) return null;
+  if (!render || assessCanonicalSchemas(body, normalized, options.from, options.to)) return null;
   const requestForRender = streamRequested === normalized.stream
     ? normalized
     : { ...normalized, stream: streamRequested };
