@@ -196,6 +196,21 @@ describe('LocalRouter', () => {
     expect(router.allowsPeerForPolicy(makeRequest('flights'), peer)).toBe(false);
   });
 
+  it("routes a data service named after an object's own property through the provider announcing it", () => {
+    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 1_000, outputUsdPerMillion: 1_000 } } });
+    const announced: PeerInfo = JSON.parse(JSON.stringify(makePeer({
+      providers: ['other', 'api402'],
+      providerPricing: { other: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } }, api402: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+      providerServiceApiProtocols: { other: { services: { hotels: ['http-402'] } }, api402: { services: { constructor: ['http-402'] } } },
+      providerServiceUnitBillingModels: { api402: { services: { constructor: { 'http-402': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.005 }] } } } } },
+    })));
+    const dataRequest: SerializedHttpRequest = { ...makeRequest('constructor'), path: '/v1/data/constructor/search' };
+    expect(router.selectPeer(dataRequest, [announced])?.peerId).toBe(announced.peerId);
+    // A seller whose only provider does not announce it has no route for it.
+    const unannounced: PeerInfo = JSON.parse(JSON.stringify({ ...announced, providers: ['other'] }));
+    expect(router.selectPeer(dataRequest, [unannounced])).toBeNull();
+  });
+
   it('never sends a data request to a seller that offers its name only as a model', () => {
     const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 1_000, outputUsdPerMillion: 1_000 } } });
     const chatOnly = makePeer({

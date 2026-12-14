@@ -57,6 +57,19 @@ function routeProtocolOf(req: SerializedHttpRequest): ServiceApiProtocol | undef
   return requestProtocol && (isNativeVideoProtocol(requestProtocol) || isDataServiceProtocol(requestProtocol)) ? requestProtocol : undefined;
 }
 
+/**
+ * The protocols `provider` announces for `service`: only an entry the peer's metadata holds itself,
+ * never one an object inherits (a service named `constructor`), and only a list.
+ */
+function announcedProtocols(peer: PeerInfo, provider: string, service: string): readonly string[] | undefined {
+  const byProvider = peer.providerServiceApiProtocols;
+  if (!byProvider || !Object.hasOwn(byProvider, provider)) return undefined;
+  const services = byProvider[provider]?.services;
+  if (!services || !Object.hasOwn(services, service)) return undefined;
+  const protocols: unknown = services[service];
+  return Array.isArray(protocols) ? protocols : undefined;
+}
+
 export class LocalRouter implements Router {
   private readonly _minReputation: number;
   private readonly _maxPricing: BuyerMaxPricingConfig;
@@ -253,7 +266,7 @@ export class LocalRouter implements Router {
   ): string | null {
     if (requestedService === null) return null;
     const serves = (provider: string): boolean =>
-      Boolean(peer.providerServiceApiProtocols?.[provider]?.services?.[requestedService]?.includes(protocol));
+      announcedProtocols(peer, provider, requestedService)?.includes(protocol) === true;
     const failing = (provider: string): boolean =>
       isServiceHealthFailing(providerServiceHealthFor(peer.providerServiceHealth, provider, requestedService));
     if (this._requestedProviderName(req) !== null) {
@@ -271,7 +284,7 @@ export class LocalRouter implements Router {
    * all data protocols. A provider announcing none for it is not.
    */
   private _servesOnlyData(peer: PeerInfo, provider: string, service: string | null): boolean {
-    const protocols = service === null ? undefined : peer.providerServiceApiProtocols?.[provider]?.services?.[service];
+    const protocols = service === null ? undefined : announcedProtocols(peer, provider, service);
     return nodeDataServices.isDataOnlyService?.(protocols) ?? false;
   }
 
