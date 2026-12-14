@@ -62,8 +62,10 @@ The seller never rewrites an answer's body: a `usage` or `cost` field in it is t
 so it is not replaced with the seller's price as an inference answer's is. Its headers pass the
 filter every answer passes (`content-type`, `content-disposition`, `content-language`,
 `cache-control` and `retry-after`) plus `content-encoding`, `content-range` and `location` (below),
-and the buyer passes the same ones on. An `x-antseed-*` header the API sent is dropped: those are the network's
-own.
+and the buyer passes the same ones on, but for `cache-control`: the proxy answers every data call,
+a refusal too, with `Cache-Control: no-store`, since each call is paid for and answered by the
+seller routing chose, and the API's `Vary` does not cross the network. An `x-antseed-*` header the
+API sent is dropped, by Antseed's HTTP relay and again by the seller: those are the network's own.
 
 A provider hands its answer over as its `Content-Encoding` says it is: a provider whose HTTP client
 decoded the body drops the header. Antseed's HTTP relay calls a data API with a client that decodes
@@ -72,8 +74,10 @@ sent it, with its `Content-Encoding`; that client also sends the buyer's body wi
 `GET`'s too, and never follows a redirect. A body labelled gzip, deflate or
 br is decoded and goes on without the header; one that does not decode, or decodes from only part
 of its bytes, is corrupt, and answered with `502 data_response_undecodable`. A body in an encoding
-the seller cannot undo (`zstd`, for example), and a range of an encoded body (`206` with
-`Content-Range`), which does not decode alone, are passed on as sent with their headers. An answer
+the seller cannot undo (`zstd`, for example), a range of an encoded body (`206` with
+`Content-Range`), which does not decode alone, an answer the API marked `Cache-Control:
+no-transform`, and an answer with no body (a `HEAD`'s describes the `GET`'s) are passed on as sent
+with their headers. An answer
 whose body and kept headers are larger than one answer carries (16 MiB less 64 KiB, as sent or
 decoded; on a WebRTC data channel, whose messages are smaller, the channel's largest message less
 64 KiB) is answered with `502 data_response_too_large`. Both refusals cost nothing, carry no
@@ -112,9 +116,24 @@ serviceUnitBillingModels: {
 
 - A call that returns a 2xx status with a body is one completed request. That includes an
   empty result set such as `{"rows":[]}`.
-- A refusal, an error (the API's own `402` among them) and a 2xx with no body are free. A seller
-  that wants an empty result to be free answers it with `204` or with no body.
-- An answer the seller could not send, because the buyer's connection closed first, is free.
+- A refusal, an error (the API's own `402` among them) and a 2xx with no body are free, and so are
+  a `HEAD`'s answer, a `204` and a `205`, whatever bytes the seller sent with them, since HTTP
+  delivers none. A seller that wants an empty result to be free answers it with `204` or with no
+  body.
+- An answer is charged only once the seller's connection has sent it on. One it could not send,
+  because the buyer's connection closed or never drained, is free, and its provider is told it was
+  not delivered.
+- The seller charges the price its metadata carries, as buyers read it. Metadata writes a price
+  as a 32-bit float, so a price with more digits than that holds is charged as rounded there.
+- A data call is admitted only when its exact price fits the channel's locked reserve, less what
+  the data calls still running on that channel hold, with no overdraft. One the reserve could
+  cover once a running call ends is answered `503 seller_busy`, to retry; one it cannot cover is
+  refused as for any call whose channel is spent.
+- A free data call (a free service, or a call from a free allowance) is signed as one request and
+  no tokens: the buyer refuses to sign a free-usage claim of any token for it. The buyer prices a
+  data call only by its per-call price, never by tokens: one whose price it no longer holds is not
+  priced, so no charge for it is signed. A data call still waiting for its answer keeps its price
+  however many other calls pass it.
 - Buyer and seller run the same function on the same request and response bytes
   (`@antseed/buyer-core/unit-billing`), so they always agree on the charge.
 - A billing model with no components is a free service.
@@ -154,7 +173,10 @@ backed by one API, it:
   event stream, returns a redirect as the answer instead of following it, sends every data call to
   the first upstream that serves it and never to a fallback upstream (another account, without the
   records earlier calls made), and sends a call other than a `GET`, `HEAD` or `OPTIONS` once, with
-  no retry, since it may already have run;
+  no retry, since it may already have run. It refuses a data call with `CONNECT`, `TRACE` or
+  `TRACK` with `405` before any credential is added, as `fetch` does: a `TRACE` answer echoes the
+  request, its credentials included. An answer that switches protocols (`101`), or a connection
+  that closes before any answer, ends the call as an upstream error;
 - may refuse a request it would not serve with `Provider.checkRequest`. A refused request opens no
   channel and costs nothing.
 
@@ -173,8 +195,10 @@ Data services are listed with type `data` (`GET /v1/models?type=data`), priced p
 only there: the untyped `GET /v1/models` and `GET /v1/models/<name>` leave them out, since a client
 that knows only models would take one for a model.
 
-A service that announces `http-402` announces nothing else, and lists one per-request price. A
-seller node refuses to start a provider whose data service breaks this, with an error naming the
+A service that announces `http-402` announces nothing else, and lists one per-request price; an
+`http-402` price listed for a service that does not announce `http-402`, and either one in a
+document older than v21, are refused too. A seller node refuses to start a provider whose data
+service breaks this, with an error naming the
 service and the protocols it announced; a buyer refuses the same metadata from a peer.
 
 Health probes are off for data services: a call costs the seller money.
@@ -186,7 +210,12 @@ Health probes are off for data services: a call costs the seller money.
   shown before the call. `router-local` sends a data call only to a provider serving the service
   on `http-402` (in automatic routing, not to one whose health check reports it failing, named or
   not), ranks data sellers by their price per call, and never prices another call at a provider
-  that offers its name only as a data service.
+  that offers its name only as a data service. It reads a provider's protocols for a service only
+  from an entry the seller's metadata holds itself, so a service named like an object's own
+  property (`constructor`) routes like any other.
+- The proxy never checks a data call's body against a service's announced `supportedParameters`,
+  and never logs its keys; a required parameter (`x-antseed-required-parameters`) is checked
+  against the capabilities of the service by its exact name, letter case included.
 - Streaming answers are not supported: every data call is buffered.
 
 ## Not covered yet
