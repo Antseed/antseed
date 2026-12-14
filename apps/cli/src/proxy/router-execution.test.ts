@@ -347,3 +347,31 @@ test('one seller advertising a model under several names is sent to the router o
     assert.deepEqual(routes, [{ serviceId: 'glm-5-3', peerId: aliased.peerId, provider: 'openai' }])
   }
 })
+
+test('a native-only request is refused only for a translated destination the buyer would otherwise rank', () => {
+  const nativeOnly: SerializedHttpRequest = {
+    requestId: 'native-only', method: 'POST', path: '/v1/responses', headers: { 'content-type': 'application/json' },
+    body: Buffer.from(JSON.stringify({ model: 'antseed', input: 'continue', previous_response_id: 'resp_a' })),
+  }
+  const refusalFor = (
+    requiredParameters: string[],
+    preferences: Parameters<typeof eligibleRouterCandidates>[3],
+    allowsPeer: Parameters<typeof eligibleRouterCandidates>[4],
+  ) => {
+    const refusals: string[] = []
+    const found = eligibleRouterCandidates(nativeOnly, [peer], requiredParameters, preferences, allowsPeer, {
+      onTranslationRefusal: reason => { refusals.push(reason.param) },
+    })
+    assert.equal(found.length, 0)
+    return refusals
+  }
+  const targets: Array<string | null> = []
+  assert.deepEqual(refusalFor([], null, (_request, _peer, target) => { targets.push(target); return true }), ['previous_response_id'])
+  // Policy was judged on the API the request would have been translated to.
+  assert.deepEqual(targets, ['openai-chat-completions'])
+  // A seller the buyer excludes anyway (policy, block list, trust, required parameters) explains nothing.
+  assert.deepEqual(refusalFor([], null, () => false), [])
+  assert.deepEqual(refusalFor([], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, blockedPeerIds: [peer.peerId] }, () => true), [])
+  assert.deepEqual(refusalFor([], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, minTrustScore: 95 }, () => true), [])
+  assert.deepEqual(refusalFor(['tools'], null, () => true), [])
+})

@@ -1,0 +1,178 @@
+import type { SerializedHttpRequest, ServiceApiProtocol } from './types.js';
+import { isNonEmptyString, parseJsonObject } from './utils.js';
+
+export interface UntranslatableRequest {
+  code: 'native_protocol_required';
+  param: string;
+  message: string;
+}
+
+export const GENERATION_PATHS: Partial<Record<ServiceApiProtocol, string>> = {
+  'anthropic-messages': '/v1/messages',
+  'openai-chat-completions': '/v1/chat/completions',
+  'openai-responses': '/v1/responses',
+};
+
+type Fields = Record<string, unknown>;
+function record(value: unknown): value is Fields {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+function records(value: unknown): Fields[] {
+  return Array.isArray(value) ? value.filter(record) : [];
+}
+/** Anthropic content may also be one block object instead of an array. */
+function blocks(value: unknown): Fields[] {
+  return record(value) ? [value] : records(value);
+}
+
+/*
+ * Every rule below mirrors what `canonical.ts` cannot carry yet. A refusal is lifted only in the
+ * change that teaches the hub to translate the feature, together with a "preserves" test:
+ * - files, PDFs and documents: the file-input translation plan;
+ * - non-text tool results (images, files, arrays of parts): the multimodal tool-result plan;
+ * - custom (freeform) and namespace tools, and a custom tool choice: the custom-tool plan.
+ */
+
+/** Anthropic: a tool result keeps only its text blocks (`toStringContent`). */
+function anthropicContentDropped(content: Fields[]): boolean {
+  for (const block of content) {
+    if (block.type === 'container_upload' || block.type === 'document') return true;
+    if (block.type === 'image' && record(block.source) && block.source.type === 'file') return true;
+    if (block.type === 'tool_result' && block.content != null && typeof block.content !== 'string'
+      && (Array.isArray(block.content) ? block.content : [block.content]).some(part => !record(part) || part.type !== 'text')) return true;
+  }
+  return false;
+}
+
+/** Chat: content keeps text and images; a tool message keeps only its text (`textFromContent`). */
+function chatMessageDropped(message: Fields): boolean {
+  if (message.role === 'assistant' && record(message.audio) && isNonEmptyString(message.audio.id)) return true;
+  const parts = records(message.content);
+  if (parts.some(part => part.type === 'file' || part.type === 'input_audio')) return true;
+  return message.role === 'tool' && Array.isArray(message.content)
+    && message.content.some(part => !record(part) || typeof part.text !== 'string');
+}
+
+/** Responses: a tool output survives only as a string; custom tool items are not carried at all. */
+function responsesItemDropped(item: Fields): boolean {
+  // The shorthand reference (an id and nothing else) exists only as a top-level input item.
+  if (item.type === 'item_reference' || (item.type == null && item.role == null && isNonEmptyString(item.id))) return true;
+  if (item.type === 'custom_tool_call' || item.type === 'custom_tool_call_output') return true;
+  if (item.type === 'function_call_output') return item.output != null && typeof item.output !== 'string';
+  return records(item.content).some(part => part.type === 'input_file'
+    || (part.type === 'input_image' && isNonEmptyString(part.file_id)));
+}
+
+/** Only content slots are inspected. Tool arguments, schemas, annotations and citations are client data. */
+function hasNativeOnlyContent(from: ServiceApiProtocol, conversation: unknown): boolean {
+  const items = records(conversation);
+  if (from === 'openai-responses') return items.some(responsesItemDropped);
+  if (from === 'openai-chat-completions') return items.some(chatMessageDropped);
+  return items.some(message => anthropicContentDropped(blocks(message.content)));
+}
+
+function toolRestriction(from: ServiceApiProtocol, body: Fields): string | null {
+  const tools = records(body.tools);
+  const choice = body.tool_choice;
+  const messages = from === 'anthropic-messages';
+  // The OpenAI normalizers keep only `function` tools: a custom or namespace tool would vanish.
+  if (!messages && tools.some(tool => tool.type === 'custom' || tool.type === 'namespace')) return 'tools';
+  const hosted = (tool: Fields) => messages ? tool.type != null && tool.type !== 'custom' : tool.type !== 'function';
+  if ((choice === 'required' || (record(choice) && choice.type === 'any')) && tools.length && tools.every(hosted)) return 'tool_choice';
+  if (record(choice)) {
+    if (messages) {
+      if (choice.type === 'tool' && tools.some(tool => tool.name === choice.name && hosted(tool))) return 'tool_choice';
+    } else if (choice.type !== 'function') {
+      // Only a function choice survives. Dropping allowed_tools would also expose every other tool.
+      return 'tool_choice';
+    }
+  }
+  for (const tool of tools) {
+    if (tool.defer_loading === true || (Array.isArray(tool.allowed_callers) && !tool.allowed_callers.includes('direct'))) return 'tools';
+  }
+  return null;
+}
+
+/**
+ * Structured-output integration point: once the renderers carry output formats, call their pure
+ * compatibility predicate here. Return the source field for an unsupported contract, null for a
+ * representable one. Until then no translation preserves an explicit schema.
+ */
+function outputRestriction(from: ServiceApiProtocol, body: Fields): string | null {
+  if (body.grammar != null) return 'grammar';
+  if (from === 'anthropic-messages') {
+    if (record(body.output_config) && record(body.output_config.format) && body.output_config.format.schema != null) return 'output_config.format';
+    return body.output_format != null ? 'output_format' : null;
+  }
+  const chat = from === 'openai-chat-completions';
+  const format = chat ? body.response_format : record(body.text) ? body.text.format : null;
+  if (record(format) && format.type !== 'text') return chat ? 'response_format' : 'text.format';
+  // No renderer carries moderation, toward Chat or Messages.
+  if (body.moderation != null) return 'moderation';
+  return null;
+}
+
+/** Every rule applies to every cross-protocol target: no translation on this branch carries any of them. */
+function unsupportedParameter(from: ServiceApiProtocol, body: Fields): string | null {
+  const messages = from === 'anthropic-messages';
+  const responses = from === 'openai-responses';
+  if (responses) {
+    if (isNonEmptyString(body.previous_response_id)) return 'previous_response_id';
+    if (body.conversation != null) return 'conversation';
+    if (body.prompt != null) return 'prompt';
+    if (body.background === true) return 'background';
+    if (body.generate === false) return 'generate';
+    if (record(body.prompt_cache_options)) {
+      if (body.prompt_cache_options.prewarm === true) return 'prompt_cache_options.prewarm';
+      if (isNonEmptyString(body.prompt_cache_options.comparison_response_id)) return 'prompt_cache_options.comparison_response_id';
+    }
+    // Translated answers always report empty logprobs (response and stream transforms).
+    if (Array.isArray(body.include) && body.include.includes('message.output_text.logprobs')) return 'include';
+  } else if (messages) {
+    if (record(body.thread) && (body.thread.type === 'continue' || body.thread.previous_message_id != null)) return 'thread';
+    for (const field of ['container', 'inference_geo', 'compaction', 'top_k']) {
+      if (body[field] != null) return field;
+    }
+  } else {
+    if (typeof body.n === 'number' && body.n > 1) return 'n';
+    if (body.web_search_options != null) return 'web_search_options';
+    if (Array.isArray(body.modalities) && body.modalities.includes('audio')) return 'modalities';
+    if (body.audio != null) return 'audio';
+    if (body.logprobs === true) return 'logprobs';
+    if (record(body.logit_bias) && Object.keys(body.logit_bias).length) return 'logit_bias';
+    for (const field of ['presence_penalty', 'frequency_penalty']) {
+      if (typeof body[field] === 'number' && body[field] !== 0) return field;
+    }
+  }
+  if (!messages && body.store === true) return 'store';
+  if (!messages && typeof body.top_logprobs === 'number' && body.top_logprobs > 0) return 'top_logprobs';
+  // The limit the source normalizer reads. A zero limit has no valid equivalent on any target.
+  const limit = responses ? 'max_output_tokens'
+    : !messages && typeof body.max_completion_tokens === 'number' ? 'max_completion_tokens' : 'max_tokens';
+  if (body[limit] === 0) return limit;
+  const conversation = responses ? 'input' : 'messages';
+  if (hasNativeOnlyContent(from, body[conversation])) return conversation;
+  return toolRestriction(from, body) ?? outputRestriction(from, body);
+}
+
+/** A native request is never judged. Pass the original parsed body when planning multiple routes. */
+export function untranslatableRequest(
+  from: ServiceApiProtocol,
+  to: ServiceApiProtocol,
+  request: Pick<SerializedHttpRequest, 'path' | 'method' | 'body'>,
+  body?: Fields | null,
+): UntranslatableRequest | null {
+  const path = GENERATION_PATHS[from];
+  if (from === to || !path || !GENERATION_PATHS[to]) return null;
+  const refuse = (param: string): UntranslatableRequest => ({
+    code: 'native_protocol_required', param,
+    message: `The ${to} API cannot preserve this request’s ${param}. Choose a seller that supports ${from}.`,
+  });
+  // Only the generation endpoint itself translates; a subresource (`/compact`, `/count_tokens`, an id) never does.
+  if (request.path.split('?')[0]?.replace(/\/+$/, '').toLowerCase() !== path) return refuse('path');
+  if (request.method.toUpperCase() !== 'POST') return refuse('method');
+  const fields = body === undefined ? parseJsonObject(request.body) : body;
+  if (!fields) return null;
+  const param = unsupportedParameter(from, fields);
+  return param ? refuse(param) : null;
+}

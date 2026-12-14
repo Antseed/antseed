@@ -10,6 +10,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Website: the March 2026 blog post on private AI infrastructure no longer calls Antseed censorship-resistant, a claim Antseed does not make.
 
+### Fixed
+
+- Buyer proxy (`@antseed/api-adapter`, `@antseed/cli`): the buyer now checks whether translation can preserve stored conversation references, files and documents, non-text tool results, audio input, custom and namespace tools, logprobs, background execution, multiple choices and tool constraints. If translation would drop a requirement and no compatible route exists, the buyer returns a request error before sending the prompt. While the first discovery still runs, it asks the client to retry instead.
+
 ## 2026-12-12 — CLI 0.1.280, Node 0.2.205, Desktop 0.2.112
 
 ### Packages

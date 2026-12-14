@@ -414,7 +414,8 @@ describe('a Responses request asks for reasoning state', () => {
 
   it('when its include lists reasoning.encrypted_content', () => {
     expect(asks({ include: ['reasoning.encrypted_content'] })).toBe(true);
-    expect(asks({ include: ['message.output_text.logprobs'] })).toBe(false);
+    // Any other include value asks for no reasoning. (Logprobs are refused before translation.)
+    expect(asks({ include: ['web_search_call.action.sources'] })).toBe(false);
     expect(asks({})).toBe(false);
     expect(asks({ include: ['reasoning.encrypted_content'] }, 'openai-responses')).toBe(true);
   });

@@ -1,3 +1,4 @@
+import { GENERATION_PATHS, untranslatableRequest } from './untranslatable.js';
 import type { SerializedHttpRequest, ServiceApiProtocol } from './types.js';
 import {
   normalizeAnthropicMessagesRequestBody,
@@ -87,22 +88,16 @@ const REQUEST_RENDERERS: Partial<Record<ServiceApiProtocol, RequestRenderer>> = 
   ),
 };
 
-const TARGET_PATHS: Partial<Record<ServiceApiProtocol, string>> = {
-  'anthropic-messages': '/v1/messages',
-  'openai-chat-completions': '/v1/chat/completions',
-  'openai-responses': '/v1/responses',
-};
-
 export function transformRequest(
   request: SerializedHttpRequest,
   options: ServiceApiRequestTransformOptions,
 ): ServiceApiRequestTransformResult | null {
   const normalize = REQUEST_NORMALIZERS[options.from];
-  const path = TARGET_PATHS[options.to];
+  const path = GENERATION_PATHS[options.to];
   if (!normalize || !path) return null;
 
   const body = parseJsonObject(request.body);
-  if (!body) return null;
+  if (!body || untranslatableRequest(options.from, options.to, request, body)) return null;
 
   const normalized = normalize(body);
   const streamRequested = options.streamRequested ?? normalized.stream;

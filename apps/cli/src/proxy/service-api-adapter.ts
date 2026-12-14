@@ -4,10 +4,12 @@ export {
   extractRequestBodyFields,
   inferProviderDefaultServiceApiProtocols,
   isNativeVideoProtocol,
+  parseJsonObject,
   selectTargetProtocolForRequest,
   transformRequest,
   transformResponse,
   transformResponseWithOutcome,
+  untranslatableRequest,
   withoutAdapterReasoningItems,
   withoutAdapterThinkingBlocks,
 } from '@antseed/api-adapter'
@@ -24,4 +26,5 @@ export type {
   StreamingResponseAdapter,
   StreamingResponseOutcome,
   TargetProtocolSelection,
+  UntranslatableRequest,
 } from '@antseed/api-adapter'

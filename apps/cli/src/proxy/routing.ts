@@ -17,7 +17,10 @@ import {
   extractRequestBodyFields,
   inferProviderDefaultServiceApiProtocols,
   isNativeVideoProtocol,
+  parseJsonObject,
   selectTargetProtocolForRequest,
+  untranslatableRequest,
+  type UntranslatableRequest,
   type ServiceApiProtocol,
   type TargetProtocolSelection,
 } from './service-api-adapter.js'
@@ -88,7 +91,24 @@ export function findMissingRequiredParameters(
 // and surfaces the seller's real upstream error.
 export type ServiceFilterMode = 'strict' | 'lenient'
 
+/** One lazy check per request. Reuse its verdict for every offer of the same target API. */
+export function requestTranslationCheck(request: SerializedHttpRequest, from: ServiceApiProtocol | null) {
+  let body: Record<string, unknown> | null | undefined
+  const verdicts = new Map<ServiceApiProtocol, UntranslatableRequest | null>()
+  return (target: ServiceApiProtocol): UntranslatableRequest | null => {
+    if (!from || target === from) return null
+    const cached = verdicts.get(target)
+    if (cached !== undefined) return cached
+    if (body === undefined) body = parseJsonObject(request.body)
+    const refusal = untranslatableRequest(from, target, request, body)
+    verdicts.set(target, refusal)
+    return refusal
+  }
+}
+
 export interface RoutePlanOptions {
+  /** Omitted for model listings, which have no client prompt. */
+  translationCheck?: ReturnType<typeof requestTranslationCheck>
   serviceFilterMode?: ServiceFilterMode
   /** A speech request's `voice`: providers that list it are preferred. */
   voice?: unknown
@@ -282,6 +302,7 @@ export function findFailingServiceRoutes(
   requestedService: string,
   explicitProvider: string | null,
   requiredParameters: readonly string[],
+  translationCheck?: RoutePlanOptions['translationCheck'],
 ): Array<{ peerId: string; serviceId: string; health: ServiceHealth }> {
   const routes: Array<{ peerId: string; serviceId: string; health: ServiceHealth }> = []
   for (const peer of peers) {
@@ -289,7 +310,7 @@ export function findFailingServiceRoutes(
     // parameters must not hide a capable one that is failing.
     const providers = explicitProvider ? [explicitProvider] : [...new Set(peer.providers.map((provider) => provider.trim().toLowerCase()))]
     for (const provider of providers) {
-      const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, provider, { serviceFilterMode: 'lenient' })
+      const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, provider, { serviceFilterMode: 'lenient', translationCheck, requiredParameters })
       if (!plan?.serviceId) continue
       const health = providerServiceHealthFor(peer.providerServiceHealth, plan.provider, plan.serviceId)
       if (!isServiceHealthFailing(health)) continue
@@ -322,11 +343,12 @@ function selectProviderByProtocol(
   candidates: string[],
   requestProtocol: ServiceApiProtocol,
   getSupportedProtocols: (provider: string) => ServiceApiProtocol[],
+  canTranslateTo: (target: ServiceApiProtocol) => boolean,
 ): PeerProtocolRoutePlan | null {
   let transformedFallback: PeerProtocolRoutePlan | null = null
   for (const provider of candidates) {
     const supportedProtocols = getSupportedProtocols(provider)
-    const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols)
+    const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols, canTranslateTo)
     if (!selection) {
       continue
     }
@@ -435,6 +457,7 @@ function selectAdvertisedServiceByProtocol(
   voice: unknown,
   preferFreeRoutes: boolean,
   requiredParameters: readonly string[],
+  canTranslateTo: (target: ServiceApiProtocol) => boolean,
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
@@ -454,7 +477,7 @@ function selectAdvertisedServiceByProtocol(
       } else if (offer.protocol) {
         supportedProtocols = [offer.protocol]
       }
-      const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols)
+      const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols, canTranslateTo)
       if (!selection) continue
       compatible.push({
         offer,
@@ -554,6 +577,7 @@ export function resolvePeerRoutePlan(
     return provider ? { provider, selection: null, serviceId: null } : null
   }
 
+  const canTranslateTo = (target: ServiceApiProtocol) => !options.translationCheck?.(target)
   if (requestedService?.trim()) {
     for (const includeFailing of healthPasses) {
       const exactPlan = selectAdvertisedServiceByProtocol(
@@ -565,6 +589,7 @@ export function resolvePeerRoutePlan(
         voice,
         preferFreeRoutes,
         requiredParameters,
+        canTranslateTo,
       )
       if (exactPlan) return exactPlan
     }
@@ -581,7 +606,32 @@ export function resolvePeerRoutePlan(
     candidates,
     requestProtocol,
     (provider) => getPeerProviderProtocols(peer, provider, requestedService, serviceFilterMode),
+    canTranslateTo,
   )
+}
+
+/**
+ * Diagnose an empty selection only. A compatible offer excluded by policy, health or required
+ * parameters must keep that error. Only an otherwise routable translation explains a refusal.
+ */
+export function nativeOnlyRouteRefusal(
+  peers: PeerInfo[],
+  protocol: ServiceApiProtocol | null,
+  service: string | null,
+  provider: string | null,
+  check: ReturnType<typeof requestTranslationCheck>,
+  mode: ServiceFilterMode = 'strict',
+): UntranslatableRequest | null {
+  if (!protocol) return null
+  let refusal: UntranslatableRequest | null = null
+  for (const peer of peers) {
+    const route = resolvePeerRoutePlan(peer, protocol, service, provider, { serviceFilterMode: mode })
+    if (!route?.selection || (mode === 'strict' && service && !route.serviceId)) continue
+    const reason = check(route.selection.targetProtocol)
+    if (!reason) return null
+    refusal ??= reason
+  }
+  return refusal
 }
 
 export function selectCandidatePeersForRouting(

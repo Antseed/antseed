@@ -1,7 +1,7 @@
 import { QueryClient } from '@tanstack/query-core'
 import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest } from '@antseed/node'
-import { detectRequestServiceApiProtocol } from './service-api-adapter.js'
-import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan } from './routing.js'
+import { detectRequestServiceApiProtocol, type ServiceApiProtocol, type UntranslatableRequest } from './service-api-adapter.js'
+import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, requestTranslationCheck, resolvePeerRoutePlan, type PeerProtocolRoutePlan } from './routing.js'
 import { overrideRoutedModelInBody, withProviderHeader } from './request-utils.js'
 import type { RoutingSelection, RoutingServiceTarget } from '@antseed/node'
 import { candidatePricing, InvalidRouterOptionsError, RouterCannotRankError, routerModelResolver, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
@@ -64,10 +64,14 @@ export function eligibleRouterCandidates(
   peers: PeerInfo[],
   requiredParameters: readonly string[],
   preferences: ModelRoutingPreferences | null,
-  allowsPeer: (request: SerializedHttpRequest, peer: PeerInfo) => boolean,
-  options: { preferFreeRoutes?: boolean } = {},
+  allowsPeer: (request: SerializedHttpRequest, peer: PeerInfo, target: ServiceApiProtocol | null) => boolean,
+  options: {
+    preferFreeRoutes?: boolean
+    onTranslationRefusal?: (reason: UntranslatableRequest) => void
+  } = {},
 ): ExecutionCandidate[] {
   const protocol = detectRequestServiceApiProtocol(request)
+  const translationCheck = requestTranslationCheck(request, protocol)
   const explicitProvider = getExplicitProviderOverride(request)
   const preferFreeRoutes = options.preferFreeRoutes === true
   // A seller may advertise one model under several names (`glm-5.3`, `glm-5-3`, `z-ai-glm-5-3`)
@@ -86,26 +90,22 @@ export function eligibleRouterCandidates(
   // As in automatic routing, a missing cached-input price lowers a seller's effective reputation
   // only when some seller of the same request does advertise one.
   const preferCachedPricing = offers.some(offer => offer.type === 'text' && offer.cachedInputUsdPerMillion !== undefined)
-  for (const offer of offers) {
-    // Keep only available, priced text services compatible with the request and required parameters.
-    const peer = peerById.get(offer.peerId)
-    if (!peer || offer.type !== 'text' || (explicitProvider && offer.provider !== explicitProvider)) continue
-    if (offer.inputUsdPerMillion === undefined || offer.outputUsdPerMillion === undefined) continue
-    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes, requiredParameters })
-    if (!plan?.serviceId || findMissingRouteParameters(peer, plan, plan.serviceId, requiredParameters).length) continue
-    const selectedRaw = plan.serviceId === offer.serviceId
+  /** The destination a plan yields, or null when parameters, price, policy or preferences exclude it. */
+  const candidateFor = (peer: PeerInfo, offer: (typeof offers)[number], plan: PeerProtocolRoutePlan, serviceId: string): ExecutionCandidate | null => {
+    if (findMissingRouteParameters(peer, plan, serviceId, requiredParameters).length) return null
+    const selectedRaw = serviceId === offer.serviceId
       ? offer
-      : findExactAdvertisedServiceOffer(peer, offer.provider, plan.serviceId)
-    const selectedOffer = selectedRaw && preferFreeRoutes && plan.serviceId !== offer.serviceId
+      : findExactAdvertisedServiceOffer(peer, offer.provider, serviceId)
+    const selectedOffer = selectedRaw && preferFreeRoutes && serviceId !== offer.serviceId
       ? narrowOfferToFreeProtocols(peer, selectedRaw)
       : selectedRaw
-    if (!selectedOffer || selectedOffer.inputUsdPerMillion === undefined || selectedOffer.outputUsdPerMillion === undefined) continue
-    const rewritten = overrideRoutedModelInBody(request.body, request.headers, plan.serviceId)
+    if (!selectedOffer || selectedOffer.inputUsdPerMillion === undefined || selectedOffer.outputUsdPerMillion === undefined) return null
+    const rewritten = overrideRoutedModelInBody(request.body, request.headers, serviceId)
     // Check peer policy against the model/provider we would actually send, not the automatic alias.
     const policyRequest = withProviderHeader({ ...request, body: rewritten.body, headers: rewritten.headers }, offer.provider)
-    if (!allowsPeer(policyRequest, peer)) continue
+    if (!allowsPeer(policyRequest, peer, plan.selection?.targetProtocol ?? protocol)) return null
     const candidate = {
-      peer, peerId: peer.peerId, provider: offer.provider, serviceId: plan.serviceId,
+      peer, peerId: peer.peerId, provider: offer.provider, serviceId,
       inputUsdPerMillion: selectedOffer.inputUsdPerMillion, outputUsdPerMillion: selectedOffer.outputUsdPerMillion,
       ...(selectedOffer.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: selectedOffer.cachedInputUsdPerMillion } : {}),
     }
@@ -115,13 +115,38 @@ export function eligibleRouterCandidates(
       preferCachedPricing,
       selectedOffer.inputUsdPerMillion === 0 && selectedOffer.outputUsdPerMillion === 0,
       // The verdict of the service the request is sent to, not of the alias that resolved to it.
-      hasLiveDiffVerdict(peer, plan.serviceId),
+      hasLiveDiffVerdict(peer, serviceId),
     )
-    if (preferences && !isModelRouteEligible({ ...candidate, effectiveReputationScore }, preferences)) continue
+    if (preferences && !isModelRouteEligible({ ...candidate, effectiveReputationScore }, preferences)) return null
+    return candidate
+  }
+  let refused: UntranslatableRequest | null = null
+  let compatible = false
+  for (const offer of offers) {
+    // Keep only available, priced text services compatible with the request and required parameters.
+    const peer = peerById.get(offer.peerId)
+    if (!peer || offer.type !== 'text' || (explicitProvider && offer.provider !== explicitProvider)) continue
+    if (offer.inputUsdPerMillion === undefined || offer.outputUsdPerMillion === undefined) continue
+    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes, requiredParameters, translationCheck })
+    if (!plan?.serviceId) {
+      // Diagnose only real, priced destinations the buyer's policies and preferences would rank.
+      // A provider's inferred default, or a seller excluded anyway, says nothing about translation.
+      if (options.onTranslationRefusal && !compatible && !refused) {
+        const original = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes, requiredParameters })
+        if (original?.serviceId && original.selection && candidateFor(peer, offer, original, original.serviceId)) {
+          refused = translationCheck(original.selection.targetProtocol)
+        }
+      }
+      continue
+    }
+    compatible = true
+    const candidate = candidateFor(peer, offer, plan, plan.serviceId)
+    if (!candidate) continue
     const key = JSON.stringify([candidate.peerId, candidate.provider, candidate.serviceId])
     const existing = candidatesByKey.get(key)
     if (!existing || routeCandidatePrice(candidate) < routeCandidatePrice(existing)) candidatesByKey.set(key, candidate)
   }
+  if (!compatible && refused) options.onTranslationRefusal?.(refused)
   return [...candidatesByKey.values()]
 }
 
