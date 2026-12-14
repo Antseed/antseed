@@ -6,6 +6,114 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Website: the March 2026 blog post on private AI infrastructure no longer calls Antseed censorship-resistant, a claim Antseed does not make.
+
+## 2026-12-12 — CLI 0.1.280, Node 0.2.205, Desktop 0.2.112
+
+### Packages
+
+- `@antseed/api-adapter@0.1.76`
+- `@antseed/buyer-core@0.1.66`
+- `@antseed/node@0.2.205`
+- `@antseed/provider-core@0.2.76`
+- `@antseed/web-sdk@0.1.60`
+- `@antseed/provider-alibaba-video@0.1.25`
+- `@antseed/provider-anthropic@0.1.70`
+- `@antseed/provider-claude-code@0.1.70`
+- `@antseed/provider-claude-oauth@0.1.76`
+- `@antseed/provider-colony-pool@0.1.3`
+- `@antseed/provider-fal-image@0.1.21`
+- `@antseed/provider-fal-video@0.1.37`
+- `@antseed/provider-free-model-router@0.1.1`
+- `@antseed/provider-irp-router@0.1.1`
+- `@antseed/provider-local-llm@0.1.70`
+- `@antseed/provider-openai@0.2.69`
+- `@antseed/provider-openai-responses@0.1.65`
+- `@antseed/provider-runware-image@0.1.7`
+- `@antseed/provider-runware-video@0.1.6`
+- `@antseed/provider-typesafe@0.1.22`
+- `@antseed/provider-venice-video@0.1.38`
+- `@antseed/cli@0.1.280`
+- `@antseed/payments@0.1.132`
+- `@antseed/ants@0.1.91`
+
+### Desktop
+
+- `@antseed/desktop@0.2.112`
+
+### Changed
+
+- Website: llms.txt now links the five Local AI docs pages (overview, Earn with your Mac, other machines, run a colony pool, privacy) and states Colony's phase 1 status from the 12 Dec post: a testing round, with the earning colony on a private test chain. Before, agents reading llms.txt found no Local AI page and only a waitlist line, which left room to answer that Macs already earn on the public network.
+- Website: the /providers page description (the line Google and AI answers show) now opens with "Sell AI inference on Antseed", the words people use for this job. The rest of the sentence is unchanged.
+- Website: the /apps page description now says what the page is for search engines and AI answers: "Antseed Gateway is an OpenAI-compatible API gateway", with fallback across providers and one console for keys and budgets. It previously opened on lower cost and never used the phrase people search for.
+
+### Fixed
+
+- Antseed Colony: a request to the Mac's local endpoint that is refused because no model is loaded yet no longer counts as the owner using the model. Before, it withdrew the Mac from the pool for the 60-second idle delay, so a model that finished loading meanwhile was not offered to the pool until the delay ran out.
+- Antseed Colony: switching to another model no longer announces the new model while the previous one is still loaded. A reconnect in between offered the new service with the old checkpoint's attestation, which the pool refused, so the Mac kept rejoining without serving; it now offers nothing until the new model loads.
+- Website: the home FAQ answer to "Isn't this just like P2P file sharing?" no longer says the network has "no markup", which contradicted the 4% protocol fee shown on the same page. It now says buyers pay the provider's own price and the protocol fee today is 4%, taken out of the provider's payout.
+- Desktop Studio: the project chat shows the agent at work on the ant above the message box, instead of a second, small walking ant under the messages. The ant keeps its thinking face until the request ends, shows the request's current step beside it, and looks happy only when a reply has finished. The main chat keeps its walking ant.
+- Buyer proxy (`@antseed/api-adapter`, `@antseed/cli`): an Anthropic Messages request translated for an OpenAI Chat Completions seller keeps the prompt cache breakpoints its client declared — including request-level automatic caching (`cache_control`) and validated `ttl` (`'5m'` or `'1h'`) — as `cache_control: { type: 'ephemeral' }` on the exact system blocks, message parts, tool results and tool definitions the client marked, instead of dropping them. Multi-block system prompts and messages stay split around each breakpoint so unmarked suffixes remain unmarked; a marked tool call closes the prefix on the last non-blank text of its assistant message when there is any (and is omitted when no text precedes it), while images and empty or whitespace-only text are never marked and a marker on an image, blank text, or a discarded block or tool is omitted rather than moved onto unmarked content. Nothing is marked that the client did not mark. The adapter keeps them only when asked (`chatCacheControl`), which the buyer proxy does for this translation.
+- OpenAI-compatible provider: Venice's FLUX 3.1 image models (`flux-3-1-image`, `flux-3-1-image-fast`) are recognised as image models, so sellers can list them as image services (with an edit model) instead of failing to load the provider.
+
+## 2026-12-12 — provider-colony-pool 0.1.2
+
+### Packages
+
+- `@antseed/provider-colony-pool@0.1.2`
+
+### Fixed
+
+- Colony pools (`@antseed/provider-colony-pool`): the reference worker (`antseed-pool-worker`) passes the pool's join check with thinking models such as Qwen3.5 behind Ollama or mlx_lm.server. It now asks its local server for the check with thinking off (`reasoning_effort: "none"` and `chat_template_kwargs.enable_thinking: false`); before, the model spent the check's 16 tokens reasoning, answered nothing, and the pool never routed to it.
+
+## 2026-12-12 — provider-colony-pool 0.1.1
+
+### Packages
+
+- `@antseed/provider-colony-pool@0.1.1`
+
+### Fixed
+
+- Colony pools (`@antseed/provider-colony-pool`): the earnings estimate workers see now takes the live protocol fee. With `COLONY_POOL_RPC_URL`, the pool reads `PLATFORM_FEE_BPS` from the Channels contract its pool contract's registry names, alongside the operator fee, and refreshes both every 10 minutes; `COLONY_POOL_PROTOCOL_FEE_BPS` is then refused. Without it, `COLONY_POOL_PROTOCOL_FEE_BPS` defaults to 400 (Base mainnet's 4%) instead of 200. Docs: the Local AI guides no longer state a 2% protocol fee (it is currently 4% on Base mainnet, set in the Channels contract), list `COLONY_POOL_PROTOCOL_FEE_BPS`, and correct other facts against the code and the live contracts.
+- Antseed Colony opens its window by itself when it has no model to run yet (also when started with a pool address) and when you open the app again, so the model picker is never hidden behind the menu bar, and shows download progress while a model downloads.
+
+## 2026-12-11 — CLI 0.1.279, Node 0.2.204, Desktop 0.2.111
+
+### Packages
+
+- `@antseed/cli@0.1.279`
+- `@antseed/node@0.2.204`
+- `@antseed/ants@0.1.90`
+- `@antseed/antseed-verifier@0.1.14`
+- `@antseed/api-adapter@0.1.75`
+- `@antseed/buyer-core@0.1.65`
+- `@antseed/connected-apps@0.1.18`
+- `@antseed/gateway-console@0.1.42`
+- `@antseed/payments@0.1.131`
+- `@antseed/protocol@0.1.24`
+- `@antseed/provider-alibaba-video@0.1.24`
+- `@antseed/provider-anthropic@0.1.69`
+- `@antseed/provider-claude-code@0.1.69`
+- `@antseed/provider-claude-oauth@0.1.75`
+- `@antseed/provider-colony-pool@0.1.0`
+- `@antseed/provider-core@0.2.75`
+- `@antseed/provider-fal-image@0.1.20`
+- `@antseed/provider-fal-video@0.1.36`
+- `@antseed/provider-local-llm@0.1.69`
+- `@antseed/provider-openai@0.2.68`
+- `@antseed/provider-openai-responses@0.1.64`
+- `@antseed/provider-runware-image@0.1.6`
+- `@antseed/provider-runware-video@0.1.5`
+- `@antseed/provider-typesafe@0.1.21`
+- `@antseed/provider-venice-video@0.1.37`
+- `@antseed/web-sdk@0.1.59`
+
+### Desktop
+
+- `@antseed/desktop@0.2.111`
+
 ### Added
 
 - Website: a **Local AI** docs section at `/docs/local-ai`: overview (your own seller or a colony pool), **Earn with your Mac** (download, join, link a wallet, claim), **Other machines** (`antseed-pool-worker`), **Run a pool** (contract, settings, model pins, ranking, Apple-verified Macs) and **Privacy and verification**.
@@ -69,6 +177,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- Website: the `/vs/openrouter/` page says Antseed is funded by card or USDC, in its description, first screen and payments row, and no longer lists a credit-card account as a reason to pick OpenRouter.
 - Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): a streamed answer that is translated for the client, or adapted by the AI VPN's system proxy, is read with an optional space after each SSE field's colon (`data:{...}` and `data: {...}` are the same line), CRLF or LF line endings (including CRLF split across chunks), and colonless fields as empty values. The system proxy also keeps a character whose bytes arrive in two network chunks, which it used to garble.
 - Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): instructions sent as messages stay instructions when a request is translated for a seller that speaks another protocol. A Chat Completions `developer` message was dropped, and a Responses input item with role `developer` or `system` became a user turn. Both now join the seller's system prompt, after `instructions` and in the order sent, wherever they sit among the turns. Instructions that end a request after an assistant turn, or make up all of it, stay at the end as a user turn, since they are what the model answers.
 - Verifier (`@antseed/antseed-verifier`): raise the minimum `@phala/dcap-qvl` version to `0.5.4` to fix [GHSA-hm75-537v-xx2c](https://github.com/Phala-Network/dcap-qvl/security/advisories/GHSA-hm75-537v-xx2c) in TDX quote verification.

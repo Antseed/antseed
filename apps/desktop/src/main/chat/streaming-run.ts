@@ -7,7 +7,7 @@
  * "Add funds" notice in the renderer). The context object below is the
  * complete set of engine state this run touches.
  */
-import { isReplyCutOff, REPLY_CUT_OFF_MESSAGE } from './stream-stop.js';
+import { classifyReplyEndCandidate, REPLY_CUT_OFF_MESSAGE } from './stream-stop.js';
 import { trackChatRun } from './served-peer.js';
 import { lastServingSeller } from './auto-seller.js';
 import { PendingRuns, registerActiveRun } from './pending-runs.js';
@@ -116,7 +116,7 @@ import type { AiChatMessage, AiMessageMeta } from './conversation-types.js';
 import type { ActiveRun, ChatStreamErrorPayload } from './engine-types.js';
 import type { GatewayEndpoint } from '../gateway/service.js';
 import { passPrivacyGate, requiresPrivate, type PrivacyGate } from './privacy-gate.js';
-import type { OutgoingPrivacy } from '../../shared/chat-gateway-types.js';
+import type { ChatAiStreamDonePayload, OutgoingPrivacy, UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
 import { runEventEmitter, sendTagOf } from './send-options.js';
 
 /** What the engine knows about a gateway model, for one send. */
@@ -455,7 +455,9 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     );
 
     let finalAssistantCreatedAt: number | undefined;
-    let replyCutOff = false;
+    // Why the last reply, which is kept, may not have finished (see `classifyReplyEndCandidate`). Set
+    // when it ends; a cut-off is only a candidate until the stream is checked after the run.
+    const replyEnd: { candidate?: UnfinishedReplyReason } = {};
     let servedPeer: { peerId: string; peerName?: string; servedModel?: string } | null = null;
     const sentUnder = protect ? 'private' : modeAtSend;
     const routeMeta = (): AiMessageMeta => ({ ...(servedPeer ?? {}), ...(sentUnder ? { privacy: sentUnder } : {}) });
@@ -749,7 +751,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
 
           const assistantMessage = message as AssistantMessage & { meta?: AiMessageMeta };
           finalAssistantCreatedAt = assistantMessage.timestamp;
-          replyCutOff = isReplyCutOff(assistantMessage);
+          replyEnd.candidate = classifyReplyEndCandidate(assistantMessage);
           assistantMessage.meta = { ...parseAssistantMetaFromSessionEvent(message, undefined), ...routeMeta() };
           pendingAssistantMessage = mergeAssistantMessagesForUi(
             pendingAssistantMessage,
@@ -851,7 +853,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       }, () => session.prompt(promptText || ' ', { images: effectiveAttachmentImages.length > 0 ? effectiveAttachmentImages : undefined }));
       await chatRun.result;
       // No tokens counted is the sign, but some sellers never report them, so the stream decides.
-      if (replyCutOff) replyCutOff = !(await chatRun.lastStreamEnded());
+      const candidate = replyEnd.candidate;
+      const unfinished = candidate === 'cut_off' && await chatRun.lastStreamEnded() ? undefined : candidate;
 
       if (terminalStreamFailure !== null) {
         // Mutated inside the subscribe callback, which TypeScript can't see —
@@ -879,10 +882,14 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       }
       if (!streamDone) {
         streamDone = true;
-        emitRunEvent('chat:ai-stream-done', { conversationId });
+        // A cut-off reply, or one that reached the output limit, is kept but did not finish.
+        emitRunEvent('chat:ai-stream-done', {
+          conversationId,
+          ...(unfinished ? { unfinished } : {}),
+        } satisfies ChatAiStreamDonePayload);
       }
       // After done, which clears notes.
-      if (replyCutOff) {
+      if (unfinished === 'cut_off') {
         emitChatStreamError({
           conversationId,
           error: REPLY_CUT_OFF_MESSAGE,

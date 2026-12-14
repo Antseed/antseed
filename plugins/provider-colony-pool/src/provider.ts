@@ -23,6 +23,7 @@ import { tryParseJsonObject } from '@antseed/protocol/json-codec';
 import type { WorkerLedger } from './ledger.js';
 import { NoWorkerAvailableError, RequestTooLargeError, WorkerBusyError, WorkerReassignError, WorkerUnavailableError, type AssignPolicy, type ColonyPool, type DeliveryDecision } from './pool.js';
 import { MAX_BUFFERED_RESPONSE_BYTES } from './protocol.js';
+import { DEFAULT_PROTOCOL_FEE_BPS } from './share.js';
 
 export { MAX_BUFFERED_RESPONSE_BYTES };
 
@@ -120,6 +121,11 @@ export function workerEarningUsdc(grossUsdc: bigint, protocolFeeBps: bigint, wor
   return net - (net * (10_000n - workerShareBps)) / 10_000n;
 }
 
+function protocolFeeBpsOf(bps: number): bigint {
+  if (!Number.isInteger(bps) || bps < 0 || bps > 10_000) throw new Error('protocolFeeBps must be a whole number from 0 to 10000');
+  return BigInt(bps);
+}
+
 /** The worker and dispatch that served a request, and what is known so far of its charge and delivery. */
 interface ServedRequest {
   worker: string;
@@ -146,7 +152,7 @@ export class ColonyPoolProvider implements Provider {
   private readonly pool: ColonyPool;
   private readonly ledger: WorkerLedger;
   private workerShareBps: bigint;
-  private readonly protocolFeeBps: bigint;
+  private protocolFeeBps: bigint;
   /**
    * The worker and dispatch that served each request, until it is both charged
    * and known delivered: earnings are recorded only for an answer whose end
@@ -163,17 +169,18 @@ export class ColonyPoolProvider implements Provider {
     this.workerShareBps = BigInt(bps);
   }
 
+  /** The protocol fee AntseedChannels now takes, when it changes on-chain (see share.ts). */
+  setProtocolFeeBps(bps: number): void {
+    this.protocolFeeBps = protocolFeeBpsOf(bps);
+  }
+
   constructor(opts: ColonyPoolProviderOptions) {
     this.pool = opts.pool;
     this.ledger = opts.ledger;
     this.pricing = opts.pricing;
     this.maxConcurrency = opts.maxConcurrency;
     this.workerShareBps = BigInt(opts.workerShareBps);
-    const protocolFeeBps = opts.protocolFeeBps ?? 200;
-    if (!Number.isInteger(protocolFeeBps) || protocolFeeBps < 0 || protocolFeeBps > 10_000) {
-      throw new Error('protocolFeeBps must be a whole number from 0 to 10000');
-    }
-    this.protocolFeeBps = BigInt(protocolFeeBps);
+    this.protocolFeeBps = protocolFeeBpsOf(opts.protocolFeeBps ?? DEFAULT_PROTOCOL_FEE_BPS);
     if (opts.serviceApiProtocols) this.serviceApiProtocols = opts.serviceApiProtocols;
     if (opts.serviceCapabilities) this.serviceCapabilities = opts.serviceCapabilities;
     this.syncServices();

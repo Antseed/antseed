@@ -407,9 +407,9 @@ seal under its response key.
   that lacks a valid buyer binding to a nonzero channel (or to the zero
   channel, for a model the pool prices at zero: see [Free pools](#free-pools)),
   so buyer traffic never reaches the check path or spends its allowance.
-- Workers connect to the pool over `wss://`; the reference worker and the Mac
-  app accept `ws://` only to a pool on their own machine (`localhost`,
-  `127.0.0.0/8`, `[::1]`). Sealing protects prompts and answers, not the
+- Workers connect to the pool over `wss://`; they accept `ws://` only to a
+  pool on their own machine (the reference worker: `localhost`,
+  `127.0.0.0/8`, `[::1]`; the Mac app: `localhost`, `127.0.0.1`, `::1`). Sealing protects prompts and answers, not the
   control frames (`delivered`, `cancel`, prices, earnings) a worker records
   what it is owed by.
 - A worker serves each signed buyer request once: it remembers the binding
@@ -551,8 +551,8 @@ seal under its response key.
   signature-only mode: a worker without a channel verifier or an RPC refuses
   buyer requests and runs only the pool's checks. `antseed-pool-worker`
   reads the `--chain-id` chain's public RPC unless `--rpc-url` names another;
-  the Mac app uses Base mainnet's public RPC (generated from chain-config)
-  unless `--rpc` names another.
+  the Mac app uses Base mainnet's RPCs from chain-config (a default and its
+  fallbacks) unless `--rpc` names another.
 
 ## Routing and failover
 
@@ -1178,9 +1178,10 @@ entry    = address worker (20 bytes) ‖ uint128 cumulativeAmount (16 bytes, big
 WORKER_TAIL_MAGIC = keccak256("antseed:worker-attribution:v1")
 ```
 
-- At most 8 entries (`MAX_WORKERS_PER_CHANNEL`). A buyer keeps using the
-  workers it was assigned until a certificate or attestation nears expiry
-  or a request fails over, which also helps prompt caching. It encrypts a
+- At most 8 entries (`MAX_WORKERS_PER_CHANNEL`). A buyer asks the pool
+  for a new assignment every 2 minutes (sooner once a certificate or
+  attestation stops being usable, or after a hand-back), and rotates its new
+  requests across the workers it holds. It encrypts a
   request only for workers the channel can credit: ones it already credits or
   that its outstanding requests may credit, and new ones only while slots are
   left. When the pool assigned none of those, it clears the assignment and
@@ -1367,8 +1368,9 @@ the chain and that the connected wallet is `payout`, submits `setPayout`, and
 from then on shows the pool's USDC and ANTS owed to that wallet with a claim
 button (linked pools are saved in `<data dir>/ants-activity/<chain>-colony-pools.json`). The Mac app keeps the signed link until the contract records it or
 its deadline passes, so its code can be copied again after a restart, and
-shows "Pays to" only for the wallet `payoutOf` returns; **Change wallet**
-signs a new link. The seller dashboard shows the pool operator each worker's
+shows a wallet under **Payout wallet** only once `payoutOf` returns it;
+**Change** (or **Link wallet**, before any link) signs a new link on the
+payments page, which shows that wallet as "Pays to". The seller dashboard shows the pool operator each worker's
 status, speed, requests and earnings from the pool's ledger
 (`<data dir>/colony-pool.db`, or the file `COLONY_POOL_LEDGER_PATH` names,
 which the pool records in `<data dir>/colony-pool.ledger-path` for the

@@ -636,7 +636,8 @@ export function isDeliveredImageOutput(value: unknown): boolean {
   return isNonEmptyString(item.b64_json) || isNonEmptyString(item.url);
 }
 
-function isNonEmptyString(value: unknown): boolean {
+/** Whether a value is a string that holds more than whitespace. */
+export function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 

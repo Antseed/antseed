@@ -45,7 +45,7 @@ final class WorkerStatusTests: XCTestCase {
         XCTAssertEqual(WorkerStatus.welcomed(choice: nil, loaded: false, loadError: nil, sharing: true, rejected: [], current: .connecting), .choosingModel)
         XCTAssertEqual(WorkerStatus.welcomed(choice: choice, loaded: true, loadError: nil, sharing: true, rejected: [], current: .connecting), .serving)
         // Still downloading: its progress stays.
-        XCTAssertEqual(WorkerStatus.welcomed(choice: choice, loaded: false, loadError: nil, sharing: true, rejected: [], current: .loadingModel(0.4)), .loadingModel(0.4))
+        XCTAssertEqual(WorkerStatus.welcomed(choice: choice, loaded: false, loadError: nil, sharing: true, rejected: [], current: .loadingModel(DownloadProgress(done: 4, total: 10))), .loadingModel(DownloadProgress(done: 4, total: 10)))
     }
 
     /// Picking a model leaves the pool while it loads: a load that fails must join again, or the
@@ -56,6 +56,25 @@ final class WorkerStatusTests: XCTestCase {
         XCTAssertFalse(ModelLoad.superseded.rejoins)
     }
 
+    /// The app has no Dock icon: launched with a pool but no model (the join scripts), the window must
+    /// open by itself or the model picker stays hidden behind the menu bar. A host launched with its model doesn't.
+    func testTheWindowOpensAtLaunchUntilThereIsAModelToRun() {
+        let pool = URL(string: "wss://pool.example/pool")!
+        let choice = ModelChoice(service: "qwen", model: "mlx-community/Qwen@" + String(repeating: "a", count: 40))
+        XCTAssertTrue(WorkerStatus.opensWindowAtLaunch(poolURL: nil, choice: nil))
+        XCTAssertTrue(WorkerStatus.opensWindowAtLaunch(poolURL: nil, choice: choice))
+        XCTAssertTrue(WorkerStatus.opensWindowAtLaunch(poolURL: pool, choice: nil))
+        XCTAssertFalse(WorkerStatus.opensWindowAtLaunch(poolURL: pool, choice: choice))
+    }
+
+    func testTheWindowOpensWhenTheOwnerHasAModelToPickExceptOnAHost() {
+        XCTAssertTrue(WorkerStatus.choosingModel.asksOwner(after: .connecting, modelFromCommandLine: false))
+        XCTAssertFalse(WorkerStatus.choosingModel.asksOwner(after: .choosingModel, modelFromCommandLine: false))
+        XCTAssertFalse(WorkerStatus.choosingModel.asksOwner(after: .connecting, modelFromCommandLine: true))
+        XCTAssertFalse(WorkerStatus.serving.asksOwner(after: .connecting, modelFromCommandLine: false))
+        XCTAssertFalse(WorkerStatus.loadingModel(nil).asksOwner(after: .choosingModel, modelFromCommandLine: false))
+    }
+
     func testPanelShowsCentsOnceThereAreSomeAndFourDecimalsBelow() {
         XCTAssertEqual(usdShort(0), "$0.00")
         XCTAssertEqual(usdShort(9_527), "$0.0095")
@@ -64,7 +83,8 @@ final class WorkerStatusTests: XCTestCase {
 
     func testTheAntsMoodFollowsTheStatus() {
         XCTAssertEqual(Mascot.mood(.serving), "happy")
-        XCTAssertEqual(Mascot.mood(.loadingModel(0.5)), "think")
+        XCTAssertEqual(Mascot.mood(.loadingModel(nil)), "think")
+        XCTAssertEqual(Mascot.mood(.loadingModel(DownloadProgress(done: 1, total: 2))), "think")
         XCTAssertEqual(Mascot.mood(.choosingModel), "idle")
         XCTAssertEqual(Mascot.mood(.failed("x")), "oops")
     }

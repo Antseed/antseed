@@ -10,6 +10,8 @@ struct WorkerConfig {
     /// The service this Mac sells and the checkpoint behind it: `--service`/`--model`, else the owner's
     /// choice from the pool's pins (saved in the data directory); nil until there is one.
     var choice: ModelChoice?
+    /// The model came from `--service`/`--model` (a host Mac run headless), not from the owner's pick.
+    var modelFromCommandLine = false
     /// The TensorFold engine; `scripts/build-app.sh` bundles it.
     var engineURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/tensorfold/bin/tensorfold-native")
     /// RPCs that request channels (and the payout wallet) are read on, in the
@@ -94,6 +96,7 @@ struct WorkerConfig {
         if config.poolURL == nil { config.poolURL = PoolAddress.saved(in: config.dataDirectory) }
         if service != nil || model != nil {
             config.choice = ModelChoice(service: service ?? ModelChoice.fallback.service, model: model ?? ModelChoice.fallback.model)
+            config.modelFromCommandLine = true
         } else {
             config.choice = ModelChoice.saved(in: config.dataDirectory)
         }

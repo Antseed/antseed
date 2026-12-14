@@ -18,8 +18,8 @@ Antseed Colony is a menu bar app that joins a [colony pool](/docs/local-ai) and 
 
 ## Install
 
-1. [Download Antseed Colony](https://github.com/Antseed/antseed/releases/download/colony-latest/Antseed-Colony.dmg) (`Antseed-Colony.dmg`, always the latest version). It is signed with Antseed's Developer ID and notarized by Apple.
-2. Open the DMG and drag **Antseed Colony** to **Applications**.
+1. Get Antseed Colony. It is in its first test phase: join the [waitlist](/colony/join) or the [Colony group on Telegram](https://t.me/localai_colony) for the test build. The signed release, notarized by Apple and updating itself, comes next.
+2. Unzip it and drag **Antseed Colony** to **Applications**. The test build is not notarized yet: the first time, right-click it and choose **Open**.
 3. Open **Antseed Colony**. It lives in the menu bar (the ant icon). Its window opens on the first launch; later, click the ant and choose **Open Antseed Colony** (or **Quit Antseed Colony**). Closing the window keeps it running and earning.
 
 On first launch the app creates its keys. Models run on the bundled [TensorFold](https://github.com/ashhart/TensorFold) engine.
