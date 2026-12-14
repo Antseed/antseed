@@ -76,6 +76,7 @@ describe('BuyerRequestHandler payment mux wiring', () => {
       undefined,
       'req-payment-mux',
       request.body,
+      false,
     );
     expect(
       getOrCreatePaymentMux.mock.invocationCallOrder[0],
@@ -201,7 +202,7 @@ describe('BuyerRequestHandler payment mux wiring', () => {
 
     await handler.sendRequest(peer, request);
 
-    expect(trackFreeUsageRequestService).toHaveBeenCalledWith('req-free-usage', 'gpt-free');
+    expect(trackFreeUsageRequestService).toHaveBeenCalledWith('req-free-usage', 'gpt-free', false);
     expect(prepareFreeUsageOpen).toHaveBeenCalledWith(peer, conn, null);
     expect(trackRequestService).not.toHaveBeenCalled();
     expect(estimateCostFromResponse).not.toHaveBeenCalled();
@@ -336,7 +337,7 @@ describe('BuyerRequestHandler payment mux wiring', () => {
     const response = await handler.sendRequest(peer, request);
 
     expect(response.statusCode).toBe(200);
-    expect(freeUsageManager.trackRequestService).toHaveBeenCalledWith('req-free-only', 'gpt-free');
+    expect(freeUsageManager.trackRequestService).toHaveBeenCalledWith('req-free-only', 'gpt-free', false);
     expect(freeUsageManager.prepareOpen).toHaveBeenCalledWith(peer, expect.any(PaymentMux), null);
     expect(sendProxyRequest).toHaveBeenCalledOnce();
   });
@@ -417,6 +418,7 @@ describe('BuyerRequestHandler payment mux wiring', () => {
       undefined,
       'req-relock',
       request.body,
+      false,
     );
   });
 });

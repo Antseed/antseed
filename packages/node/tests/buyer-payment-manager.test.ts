@@ -2646,6 +2646,29 @@ describe('BuyerPaymentManager', () => {
     }
   });
 
+  it('never evicts a data call still waiting for its answer, however many answered ones pass it', () => {
+    const sellerPeerId = fakePeerId('seller-data-cap');
+    const unitModel = { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd: 0.05 }] };
+    const track = (requestId: string) => {
+      const captured = captureUnitBillingContext({
+        sellerPeerId, provider: 'api402', service: 'flights', serviceApiProtocol: 'http-402',
+        request: { requestId, method: 'GET', path: '/v1/data/flights/search', headers: {}, body: new Uint8Array() },
+      });
+      manager.trackRequestBilling(requestId, { context: captured.context, requestFacts: captured.requestFacts, estimatedCostUsdc: 50_000n, tokenPricing: TEST_PRICING, unitModel });
+    };
+    track('req-slow-data');
+    track('req-answered-first');
+    manager.recordObservedUnitUsage('req-answered-first', { units: { completed_requests: 1 } });
+    for (let i = 0; i < 4_200; i += 1) {
+      track(`req-data-${i}`);
+      manager.recordObservedUnitUsage(`req-data-${i}`, { units: { completed_requests: 1 } });
+    }
+    expect(manager.getRequestBilling('req-slow-data')?.requestFacts?.kind).toBe('data');
+    // The answered calls are evicted oldest first, down to the cap.
+    expect(manager.getRequestBilling('req-answered-first')).toBeUndefined();
+    expect(manager.getRequestBilling('req-data-4199')).toBeDefined();
+  });
+
   it('handleNeedAuth rejects image billingUsage claiming more images than the buyer observed', async () => {
     const sellerPeerId = fakePeerId('seller-image-observed');
     const channelId = await manager.authorizeSpending(

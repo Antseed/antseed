@@ -1474,15 +1474,26 @@ export class BuyerPaymentManager {
     }
   }
 
-  /** Evicts the oldest entries past each kind's cap: data calls and the rest never evict each other. */
+  /**
+   * Evicts the oldest entries past each kind's cap: data calls and the rest never evict each other.
+   * A data call still waiting for its answer is never evicted, so its price is there when the
+   * answer comes: only its TTL ends it.
+   */
   private _trimRequestBillingCache(): void {
     // Under both caps nothing is over either: skip the scan this runs on every request.
     if (this._requestBillingEntries.size <= Math.min(MAX_REQUEST_BILLING_ENTRIES, MAX_DATA_BILLING_ENTRIES)) return;
-    for (const data of [false, true]) {
-      const cap = data ? MAX_DATA_BILLING_ENTRIES : MAX_REQUEST_BILLING_ENTRIES;
-      const ids = [...this._requestBillingEntries].filter(([, entry]) => isDataBilling(entry) === data).map(([requestId]) => requestId);
-      for (const requestId of ids.slice(0, Math.max(0, ids.length - cap))) this.clearRequestBilling(requestId);
+    const data: string[] = [];
+    const other: string[] = [];
+    let dataCount = 0;
+    for (const [requestId, entry] of this._requestBillingEntries) {
+      if (!isDataBilling(entry)) other.push(requestId);
+      else {
+        dataCount++;
+        if (entry.observedUnitUsage !== undefined || entry.notDelivered) data.push(requestId);
+      }
     }
+    for (const requestId of other.slice(0, Math.max(0, other.length - MAX_REQUEST_BILLING_ENTRIES))) this.clearRequestBilling(requestId);
+    for (const requestId of data.slice(0, Math.max(0, dataCount - MAX_DATA_BILLING_ENTRIES))) this.clearRequestBilling(requestId);
   }
 
   private _clearRequestBillingForSeller(sellerPeerId: string): void {

@@ -965,7 +965,7 @@ export class BuyerRequestHandler {
       negotiator.bpm.markRequestCovered(peer.peerId, requestId);
       return;
     }
-    negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body);
+    negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body, dataServiceRoute(request) !== null);
   }
 
   private _prepareDirectFreeUsageOpen(peer: BuyerPeerView, conn: BuyerConnection, freeTierDelegations: string | null): void {

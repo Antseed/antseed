@@ -518,6 +518,14 @@ describe('BuyerRequestHandler free allowance on a priced service', () => {
     const { handler, negotiator } = makeHandler([response(200, { ok: true })]);
     await handler.sendRequest(chatPeer(), chatRequest());
     expect(negotiator.estimateCostFromResponse).toHaveBeenCalledOnce();
+    expect(negotiator.estimateCostFromResponse.mock.calls[0]![5]).toBe(false);
+  });
+
+  it('prices a data answer as a data call, never by tokens', async () => {
+    const { handler, negotiator } = makeHandler([ACCEPTED]);
+    await handler.sendRequest(makeDataPeer(), makeDataRequest());
+    expect(negotiator.estimateCostFromResponse).toHaveBeenCalledOnce();
+    expect(negotiator.estimateCostFromResponse.mock.calls[0]![5]).toBe(true);
   });
 });
 
