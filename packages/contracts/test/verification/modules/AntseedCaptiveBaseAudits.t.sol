@@ -799,7 +799,7 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
 
     function test_constructorRejectsGateMismatch() public {
         MockVerificationEmissionsGate otherGate = new MockVerificationEmissionsGate();
-        AntseedAuditorRegistry otherRegistry = new AntseedAuditorRegistry(address(otherGate), address(this));
+        AntseedAuditorRegistry otherRegistry = _newAuditorRegistry(address(otherGate));
         MockActivityAccounting otherAccounting = new MockActivityAccounting();
         otherAccounting.setEmissionsGate(address(otherGate));
 

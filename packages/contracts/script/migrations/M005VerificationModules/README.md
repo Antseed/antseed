@@ -5,18 +5,26 @@ the emissions gate, the points policy registry, the M003 contracts, staking or t
 
 | Nonce | Contract | Constructor |
 |---|---|---|
-| N | `AntseedAuditorRegistry` | `(emissionsGate, owner)` |
-| N+1 | `AntseedVerificationRegistry` | `(emissionsGate, owner)` |
-| N+2 | `AntseedVerificationRewards` | `(emissionsGate, V2_MINTER_ID, owner)` |
-| N+3 | `AntseedEpochBoundaries` | `(emissionsGate, blockhashStore)` |
-| N+4 | `AntseedVerificationPointsPolicyV2` | `(verificationRegistry, sellerPools, owner)` |
-| N+5 | `AntseedKbfAuditsV2` | `(auditorRegistry, verificationRegistry, rewards, sellerPools, identityRegistry, owner)` |
-| N+6 | `AntseedBillingAudits` | `(auditorRegistry, verificationRegistry, rewards, sellerPools, identityRegistry, owner)` |
-| N+7 | `AntseedCaptiveBaseAudits` | `(auditorRegistry, verificationRegistry, usageAccounting, sellerPools, owner)` |
-| N+8 | `AntseedTeeAttestationAudits` | `(auditorRegistry, verificationRegistry, identityRegistry, owner)` |
+| N | `AntseedAuditorRoster` | `(emissionsGate, owner)` |
+| N+1 | `AntseedAuditorRegistry` | `(emissionsGate, auditorRoster, owner)` |
+| N+2 | `AntseedVerificationRegistry` | `(emissionsGate, owner)` |
+| N+3 | `AntseedVerificationRewards` | `(emissionsGate, V2_MINTER_ID, owner)` |
+| N+4 | `AntseedEpochBoundaries` | `(emissionsGate, blockhashStore)` |
+| N+5 | `AntseedVerificationPointsPolicyV2` | `(verificationRegistry, sellerPools, owner)` |
+| N+6 | `AntseedKbfAuditsV2` | `(auditorRegistry, verificationRegistry, rewards, sellerPools, identityRegistry, owner)` |
+| N+7 | `AntseedBillingAudits` | `(auditorRegistry, verificationRegistry, rewards, sellerPools, identityRegistry, owner)` |
+| N+8 | `AntseedCaptiveBaseAudits` | `(auditorRegistry, verificationRegistry, usageAccounting, sellerPools, owner)` |
+| N+9 | `AntseedTeeAttestationAudits` | `(auditorRegistry, verificationRegistry, identityRegistry, owner)` |
+
+The modules ask `AntseedAuditorRegistry`, a facade that holds no auditors: it forwards every read to
+the roster in charge of the epoch asked about. `AntseedAuditorRoster` is that roster for every epoch
+until the owner hands later epochs to another one with `auditorRegistry.setBackend` (for example a
+roster of enclave-attested auditors) or back. Auditor roles, payouts and profiles are written on the
+roster; the node and the CLI find it with `auditorRegistry.backendAt(epoch)`, so it is not one of the
+nine addresses they are configured with.
 
 N is `VERIFICATION_V2_DEPLOYMENT_NONCE`: the deployer's next nonce when M005 first runs, and the
-same N on every later run, never the nonce the deployer has by then. All nine are deployed from
+same N on every later run, never the nonce the deployer has by then. All ten are deployed from
 `VERIFICATION_OWNER`, which owns every one that has an owner (`AntseedEpochBoundaries` has none).
 The emissions gate is read from usage accounting's `emissionsGate()`. `V2_MINTER_ID` is
 `keccak256("antseed.emissions.verification.v2")`, a new gate minter id: M003's results layer keeps
@@ -37,14 +45,14 @@ confirmation. At its first run it pins N (the owner's pending nonce), the owner,
 addresses, the block hash store and the rewards shares in a checkpoint, and every later
 run passes that N to the script. It compares each deployed contract's code with the local build,
 checks its constructor wiring and owner, and after the broadcast writes the history record
-`005-verification-modules`, adds the nine contracts to `current.json` and regenerates the node's
-contract addresses (`verificationV2DeployBlock` is the auditor registry's block).
+`005-verification-modules`, adds the ten contracts to `current.json` and regenerates the node's
+contract addresses (`verificationV2DeployBlock` is the auditor roster's block, the first of the ten).
 
 ## Re-runs
 
 A re-run resumes: a contract whose predicted address already has code is not deployed again. Re-run
 with the original N. A nonce that lands just after an earlier M005 deployment from the same owner
-(an auditor registry of the same gate and owner within the 64 nonces before it) is refused, so a
+(an auditor roster of the same gate and owner within the 64 nonces before it) is refused, so a
 re-run with the then-current nonce never deploys a second set; if a contract is missing but its nonce
 has been used, the script stops instead of deploying at another address.
 
@@ -74,7 +82,7 @@ In the same broadcast, from `VERIFICATION_OWNER`:
    |---|---|---|---|---|---|---|---|
    | 0 | `AntseedKbfAuditsV2` | true | true | 0 | 0 | 2,000 | 2,000 |
    | 1 | `AntseedCaptiveBaseAudits` | true | true | 0 | 0 | 0 | 0 |
-   | 2 | `AntseedTeeAttestationAudits` | true | false | 10,000 | 10,000 | 1,000 | 0 |
+   | 2 | `AntseedTeeAttestationAudits` | true | false | 10,000 | 10,000 | 5,000 | 5,000 |
    | 3 | `AntseedBillingAudits` | true | true | 0 | 0 | 0 | 0 |
 
 2. **Rewards:** `rewards.setAudit(kbf, true, PRO_RATA)` and `rewards.setAudit(billing, true,
@@ -90,7 +98,7 @@ In the same broadcast, from `VERIFICATION_OWNER`:
    that arrives after the rewards grace closed records its verdict but earns no credit. The script
    stops otherwise.
 4. **Auditors, only when set:** each address in `V2_AUDITORS` gets
-   `auditorRegistry.setAuditorRoles(auditor, mask)`.
+   `auditorRoster.setAuditorRoles(auditor, mask)`.
 
 The billing checks keep the contract's defaults: input overbilling cuts 10%, output overbilling and an
 impossible cache read 50% each, a claim above usage is observed only, and an excessive price cuts 50%.
@@ -113,7 +121,7 @@ Required:
 | `SELLER_POOLS` | Seller pools; usage accounting must point at it |
 | `USAGE_ACCOUNTING` | Usage accounting; its `emissionsGate()` is the gate every contract is built on |
 | `POINTS_POLICY_REGISTRY` | Must be usage accounting's `pointsPolicy()`; only checked, never changed |
-| `VERIFICATION_OWNER` | Deployer and owner of the nine contracts |
+| `VERIFICATION_OWNER` | Deployer and owner of the ten contracts (the epoch boundaries have no owner) |
 | `VERIFICATION_V2_DEPLOYMENT_NONCE` | The deployer's nonce for the first contract (N) |
 
 Optional:
@@ -126,8 +134,8 @@ Optional:
 | `<MODULE>_SLOT_CAN_REVOKE_BONUSES` | per slot table | |
 | `<MODULE>_SLOT_MIN_SELLER_CAP_BPS` | per slot table | 0 to 10,000 |
 | `<MODULE>_SLOT_MIN_BUYER_CAP_BPS` | per slot table | 0 to 10,000 |
-| `<MODULE>_SLOT_MAX_SELLER_BONUS_BPS` | per slot table | 0 to 5,000 (the registry's cap) |
-| `<MODULE>_SLOT_MAX_BUYER_BONUS_BPS` | per slot table | 0 to 5,000 |
+| `<MODULE>_SLOT_MAX_SELLER_BONUS_BPS` | per slot table | 0 to 10,000 (the registry's cap) |
+| `<MODULE>_SLOT_MAX_BUYER_BONUS_BPS` | per slot table | 0 to 10,000 |
 | `KBF_V2_SHARE_BPS` | 5,000 | KBF's share of the V2 rewards budget |
 | `BILLING_SHARE_BPS` | 5,000 | Billing's share; the two together at most 10,000 |
 | `V2_REWARDS_START_EPOCH` | unset (rewards off) | First epoch KBF and billing credits count |
@@ -160,7 +168,7 @@ The script does none of these. Until they are done the V2 rewards contract canno
 points policy changes no points. Do them in this order:
 
 1. **Verification owner, first (when not done by the script):** approve auditors
-   (`auditorRegistry.setAuditorRoles`) and turn rewards on (`rewards.setRewardsStartEpoch(kbf,
+   (`auditorRoster.setAuditorRoles`) and turn rewards on (`rewards.setRewardsStartEpoch(kbf,
    epoch)` and `(billing, epoch)`, with `epoch` at least `rewards.firstEpoch()` and no later than the
    epoch the gate switch below takes effect). Both must be in place before, or in the same epoch as,
    the gate switch: once the V2 minter has a share, any epoch whose V2 budget has no auditors and no

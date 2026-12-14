@@ -1,6 +1,6 @@
 export { VerificationContractClient, revertErrorName, compareHex } from './contract-client.js';
 export type { VerificationContractClientConfig, VerificationWriteResult } from './contract-client.js';
-export { AuditorRegistryClient, AUDITOR_REGISTRY_ABI, AUDITOR_ROLE } from './auditor-registry-client.js';
+export { AuditorRegistryClient, AuditorRosterClient, AUDITOR_REGISTRY_ABI, AUDITOR_ROSTER_ABI, AUDITOR_ROLE } from './auditor-registry-client.js';
 export type { V2AuditorProfile } from './auditor-registry-client.js';
 export {
   VerificationRegistryClient,

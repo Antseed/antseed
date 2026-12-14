@@ -33,7 +33,7 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
     uint256 public constant BPS = 10_000;
     uint8 public constant MAX_MODULES = 16;
     uint8 public constant MAX_VALIDITY_EPOCHS = 52;
-    uint16 public constant MAX_GOOD_BONUS_BPS = 5_000;
+    uint16 public constant MAX_GOOD_BONUS_BPS = 10_000;
     uint32 public constant MIN_MODULE_CALL_GAS = 25_000;
     uint32 public constant MAX_MODULE_CALL_GAS = 1_000_000;
     /// @dev Bytes of an ABI-encoded `Effect`: five words.
@@ -42,7 +42,7 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
     /// @notice The guardrails a slot's effects are clamped to.
     /// @param minSellerCapBps Floor on the seller cap (10,000: the module can never cut the seller).
     /// @param minBuyerCapBps Floor on the buyer cap (10,000: the module can never cut the buyer).
-    /// @param maxSellerBonusBps, maxBuyerBonusBps Ceilings on each bonus (0..5,000).
+    /// @param maxSellerBonusBps, maxBuyerBonusBps Ceilings on each bonus (0..10,000).
     /// @param canRevokeBonuses Whether the module's fault flag revokes every module's bonuses (caps still apply).
     struct ModuleGuardrails {
         bool enabled;
@@ -77,7 +77,7 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
     uint256 public immutable genesis;
     uint256 public immutable epochDuration;
 
-    uint16 public maxTotalBonusBps = 5_000;
+    uint16 public maxTotalBonusBps = 10_000;
     uint32 public moduleCallGasLimit = 100_000;
     /// @notice How long into epoch `e + 1` audits of `e` may still land (0 to `epochDuration`).
     uint32 public override graceSeconds;

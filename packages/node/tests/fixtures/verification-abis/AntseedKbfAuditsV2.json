@@ -508,6 +508,19 @@
     },
     {
       "type": "function",
+      "name": "penaltyBpsPerUndeterminedSq",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint16",
+          "internalType": "uint16"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
       "name": "pendingOwner",
       "inputs": [],
       "outputs": [
@@ -898,6 +911,19 @@
     },
     {
       "type": "function",
+      "name": "setUndeterminedPenalty",
+      "inputs": [
+        {
+          "name": "penaltyBpsPerUndeterminedSq_",
+          "type": "uint16",
+          "internalType": "uint16"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
       "name": "setValidityEpochs",
       "inputs": [
         {
@@ -989,6 +1015,25 @@
       ],
       "outputs": [],
       "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "undeterminedCount",
+      "inputs": [
+        {
+          "name": "agentId",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint32",
+          "internalType": "uint32"
+        }
+      ],
+      "stateMutability": "view"
     },
     {
       "type": "function",
@@ -1435,6 +1480,19 @@
           "type": "uint256",
           "indexed": false,
           "internalType": "uint256"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "event",
+      "name": "UndeterminedPenaltySet",
+      "inputs": [
+        {
+          "name": "penaltyBpsPerUndeterminedSq",
+          "type": "uint16",
+          "indexed": false,
+          "internalType": "uint16"
         }
       ],
       "anonymous": false

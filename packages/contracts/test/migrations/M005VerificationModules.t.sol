@@ -9,6 +9,7 @@ import { AntseedPointsPolicyRegistry } from "../../policies/AntseedPointsPolicyR
 import { AntseedVerificationRegistry } from "../../verification/AntseedVerificationRegistry.sol";
 import { AntseedVerificationRewards } from "../../verification/AntseedVerificationRewards.sol";
 import { AntseedAuditorRegistry } from "../../verification/AntseedAuditorRegistry.sol";
+import { AntseedAuditorRoster } from "../../verification/AntseedAuditorRoster.sol";
 import { AntseedBillingAudits, BillingCodes } from "../../verification/modules/AntseedBillingAudits.sol";
 import { MockERC8004Registry } from "../mocks/MockERC8004Registry.sol";
 import { MockVerificationEmissionsGate } from "../mocks/MockVerificationEmissionsGate.sol";
@@ -119,19 +120,22 @@ contract M005VerificationModulesTest is Test {
         M005DeployVerificationModules.Config memory settings = config();
         M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
         uint256 n = settings.deploymentNonce;
-        assertEq(address(d.auditorRegistry), vm.computeCreateAddress(owner, n));
-        assertEq(address(d.verificationRegistry), vm.computeCreateAddress(owner, n + 1));
-        assertEq(address(d.rewards), vm.computeCreateAddress(owner, n + 2));
-        assertEq(address(d.boundaries), vm.computeCreateAddress(owner, n + 3));
-        assertEq(address(d.policy), vm.computeCreateAddress(owner, n + 4));
-        assertEq(address(d.kbf), vm.computeCreateAddress(owner, n + 5));
-        assertEq(address(d.billing), vm.computeCreateAddress(owner, n + 6));
-        assertEq(address(d.captive), vm.computeCreateAddress(owner, n + 7));
-        assertEq(address(d.tee), vm.computeCreateAddress(owner, n + 8));
-        assertEq(vm.getNonce(owner), n + 9 + 4 + 2 + 2, "9 deploys, 4 slots, 2 audits, 2 shares");
+        assertEq(address(d.auditorRoster), vm.computeCreateAddress(owner, n));
+        assertEq(address(d.auditorRegistry), vm.computeCreateAddress(owner, n + 1));
+        assertEq(address(d.verificationRegistry), vm.computeCreateAddress(owner, n + 2));
+        assertEq(address(d.rewards), vm.computeCreateAddress(owner, n + 3));
+        assertEq(address(d.boundaries), vm.computeCreateAddress(owner, n + 4));
+        assertEq(address(d.policy), vm.computeCreateAddress(owner, n + 5));
+        assertEq(address(d.kbf), vm.computeCreateAddress(owner, n + 6));
+        assertEq(address(d.billing), vm.computeCreateAddress(owner, n + 7));
+        assertEq(address(d.captive), vm.computeCreateAddress(owner, n + 8));
+        assertEq(address(d.tee), vm.computeCreateAddress(owner, n + 9));
+        assertEq(vm.getNonce(owner), n + 10 + 4 + 2 + 2, "10 deploys, 4 slots, 2 audits, 2 shares");
 
         // Clock and wiring.
+        assertEq(address(d.auditorRoster.emissionsGate()), address(gate));
         assertEq(address(d.auditorRegistry.emissionsGate()), address(gate));
+        assertEq(d.auditorRegistry.backendAt(0), address(d.auditorRoster), "the roster serves every epoch");
         assertEq(d.verificationRegistry.emissionsGate(), address(gate));
         assertEq(address(d.rewards.emissionsGate()), address(gate));
         assertEq(d.rewards.minterId(), keccak256("antseed.emissions.verification.v2"));
@@ -161,6 +165,7 @@ contract M005VerificationModulesTest is Test {
         assertEq(address(d.tee.verificationRegistry()), address(d.verificationRegistry));
         assertEq(address(d.tee.identityRegistry()), address(identity));
 
+        assertEq(d.auditorRoster.owner(), owner);
         assertEq(d.auditorRegistry.owner(), owner);
         assertEq(d.verificationRegistry.owner(), owner);
         assertEq(d.rewards.owner(), owner);
@@ -174,7 +179,7 @@ contract M005VerificationModulesTest is Test {
         AntseedVerificationRegistry vr = d.verificationRegistry;
         _assertSlot(vr, 0, address(d.kbf), true, 0, 0, 2_000, 2_000);
         _assertSlot(vr, 1, address(d.captive), true, 0, 0, 0, 0);
-        _assertSlot(vr, 2, address(d.tee), false, 10_000, 10_000, 1_000, 0);
+        _assertSlot(vr, 2, address(d.tee), false, 10_000, 10_000, 5_000, 5_000);
         _assertSlot(vr, 3, address(d.billing), true, 0, 0, 0, 0);
 
         // Rewards: KBF and billing are pro-rata audits at 50% each, rewards off.
@@ -198,7 +203,7 @@ contract M005VerificationModulesTest is Test {
         assertEq(d.billing.configRound(), 0, "no check change, no new billing round");
         assertEq(d.kbf.enabledChecks(), 7, "the questions, the tokenizer and randomness, from the constructor");
         assertEq(d.kbf.configRound(), 0, "no check change, no new KBF round");
-        assertEq(d.auditorRegistry.auditorCount(), 0, "no auditors by default");
+        assertEq(d.auditorRoster.auditorCount(), 0, "no auditors by default");
         assertEq(vr.graceSeconds(), 0);
         assertEq(d.rewards.claimDelayEpochs(), 0);
         assertEq(pointsPolicyRegistry.policyCount(), 0, "M005 never touches the points policy registry");
@@ -230,14 +235,14 @@ contract M005VerificationModulesTest is Test {
         AntseedVerificationRegistry vr = d.verificationRegistry;
         _assertSlot(vr, 0, address(d.kbf), true, 0, 0, 2_000, 2_000);
         _assertSlot(vr, 1, address(d.captive), true, 0, 0, 0, 0);
-        _assertSlot(vr, 2, address(d.tee), false, 10_000, 10_000, 1_000, 0);
+        _assertSlot(vr, 2, address(d.tee), false, 10_000, 10_000, 5_000, 5_000);
         _assertSlot(vr, 3, address(d.billing), true, 0, 0, 0, 0);
         assertEq(d.rewards.auditShareBps(address(d.kbf)), 5_000);
         assertEq(d.rewards.auditShareBps(address(d.billing)), 5_000);
         assertEq(d.rewards.auditConfig(address(d.kbf)).rewardsStartEpoch, d.rewards.REWARDS_OFF(), "rewards off");
         assertEq(d.rewards.auditConfig(address(d.billing)).rewardsStartEpoch, d.rewards.REWARDS_OFF());
         assertEq(d.boundaries.blockhashStore(), address(0));
-        assertEq(d.auditorRegistry.auditorCount(), 0);
+        assertEq(d.auditorRoster.auditorCount(), 0);
         assertEq(vr.graceSeconds(), 0);
         assertEq(d.rewards.graceSeconds(), 0);
         assertEq(d.rewards.claimDelayEpochs(), 0);
@@ -285,7 +290,7 @@ contract M005VerificationModulesTest is Test {
         settings.auditors[0] = auditor;
         settings.auditors[1] = otherAuditor;
         M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
-        AntseedAuditorRegistry roster = d.auditorRegistry;
+        AntseedAuditorRoster roster = d.auditorRoster;
         uint32 mask = roster.ROLE_KBF() | roster.ROLE_BILLING() | roster.ROLE_TEE_ATTESTATION();
         assertEq(roster.roles(auditor), mask);
         assertEq(roster.roles(otherAuditor), mask);
@@ -325,11 +330,13 @@ contract M005VerificationModulesTest is Test {
     function test_resumesAfterAPartialDeployment() public {
         M005DeployVerificationModules.Config memory settings = config();
         vm.startPrank(owner);
-        AntseedAuditorRegistry roster = new AntseedAuditorRegistry(address(gate), owner);
+        AntseedAuditorRoster roster = new AntseedAuditorRoster(address(gate), owner);
+        AntseedAuditorRegistry auditors = new AntseedAuditorRegistry(address(gate), address(roster), owner);
         AntseedVerificationRegistry vr = new AntseedVerificationRegistry(address(gate), owner);
         vm.stopPrank();
         M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
-        assertEq(address(d.auditorRegistry), address(roster));
+        assertEq(address(d.auditorRoster), address(roster));
+        assertEq(address(d.auditorRegistry), address(auditors));
         assertEq(address(d.verificationRegistry), address(vr));
         assertEq(address(d.kbf.verificationRegistry()), address(vr));
         assertEq(vr.moduleSlotPlusOne(address(d.billing)), 4);
@@ -346,7 +353,8 @@ contract M005VerificationModulesTest is Test {
         settings.auditors[0] = auditor;
         M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
         AntseedVerificationRegistry.ModuleGuardrails memory g = script.defaultGuardrails(2); // a copy, not an alias
-        g.maxSellerBonusBps = 5_000;
+        g.maxSellerBonusBps = 4_000;
+        g.maxBuyerBonusBps = 4_000;
         vm.startPrank(owner);
         d.verificationRegistry.setModule(2, address(d.tee), g);
         d.verificationRegistry.setModuleEnabled(3, false);
@@ -355,7 +363,7 @@ contract M005VerificationModulesTest is Test {
         d.rewards.setAuditShareBps(address(d.billing), 8_000);
         d.rewards.setAudit(address(d.kbf), false, IAntseedVerificationRewards.AuditMode.PRO_RATA);
         d.verificationRegistry.setGraceSeconds(7_200);
-        d.auditorRegistry.setAuditorRoles(auditor, d.auditorRegistry.ROLE_TEE_ATTESTATION());
+        d.auditorRoster.setAuditorRoles(auditor, d.auditorRoster.ROLE_TEE_ATTESTATION());
         vm.stopPrank();
         uint64 round = d.billing.configRound();
         uint64 nonce = vm.getNonce(owner);
@@ -364,17 +372,15 @@ contract M005VerificationModulesTest is Test {
         script.runWith(settings);
         assertEq(vm.getRecordedLogs().length, 0, "nothing is sent");
         assertEq(vm.getNonce(owner), nonce);
-        _assertSlot(d.verificationRegistry, 2, address(d.tee), false, 10_000, 10_000, 5_000, 0);
+        _assertSlot(d.verificationRegistry, 2, address(d.tee), false, 10_000, 10_000, 4_000, 4_000);
         assertFalse(d.verificationRegistry.moduleSlot(3).enabled, "the disabled slot stays disabled");
-        assertEq(
-            d.billing.checkConfig(BillingCodes.CHECK_EXCESSIVE_PRICE).penaltyBps, 10_000, "the owner's 100% stays"
-        );
+        assertEq(d.billing.checkConfig(BillingCodes.CHECK_EXCESSIVE_PRICE).penaltyBps, 10_000, "the owner's 100% stays");
         assertEq(d.billing.configRound(), round, "no new billing round");
         assertEq(d.rewards.auditShareBps(address(d.kbf)), 2_000);
         assertEq(d.rewards.auditShareBps(address(d.billing)), 8_000);
         assertFalse(d.rewards.isAudit(address(d.kbf)), "a stopped audit stays stopped");
         assertEq(d.verificationRegistry.graceSeconds(), 7_200);
-        assertEq(d.auditorRegistry.roles(auditor), d.auditorRegistry.ROLE_TEE_ATTESTATION());
+        assertEq(d.auditorRoster.roles(auditor), d.auditorRoster.ROLE_TEE_ATTESTATION());
     }
 
     /// @dev A broadcast that stopped after some creates, and one that finished: re-run with the nonce the
@@ -383,7 +389,8 @@ contract M005VerificationModulesTest is Test {
         M005DeployVerificationModules.Config memory settings = config();
         uint256 n = settings.deploymentNonce;
         vm.startPrank(owner);
-        new AntseedAuditorRegistry(address(gate), owner);
+        AntseedAuditorRoster roster = new AntseedAuditorRoster(address(gate), owner);
+        new AntseedAuditorRegistry(address(gate), address(roster), owner);
         new AntseedVerificationRegistry(address(gate), owner);
         vm.stopPrank();
         settings.deploymentNonce = vm.getNonce(owner);
@@ -490,8 +497,8 @@ contract M005VerificationModulesTest is Test {
 
         // The ranges the contracts accept, checked before anything is sent.
         settings = config();
-        settings.kbfSlot.maxSellerBonusBps = 5_001;
-        vm.expectRevert("M005: slot bonus above 5000");
+        settings.kbfSlot.maxSellerBonusBps = 10_001;
+        vm.expectRevert("M005: slot bonus above 10000");
         script.runWith(settings);
 
         settings = config();

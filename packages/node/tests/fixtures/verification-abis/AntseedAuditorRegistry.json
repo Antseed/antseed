@@ -10,51 +10,17 @@
           "internalType": "address"
         },
         {
+          "name": "initialBackend",
+          "type": "address",
+          "internalType": "address"
+        },
+        {
           "name": "initialOwner",
           "type": "address",
           "internalType": "address"
         }
       ],
       "stateMutability": "nonpayable"
-    },
-    {
-      "type": "function",
-      "name": "MAX_AUDITORS",
-      "inputs": [],
-      "outputs": [
-        {
-          "name": "",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
-      "name": "MAX_PROFILE_NAME_BYTES",
-      "inputs": [],
-      "outputs": [
-        {
-          "name": "",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
-      "name": "MAX_PROFILE_URI_BYTES",
-      "inputs": [],
-      "outputs": [
-        {
-          "name": "",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "stateMutability": "view"
     },
     {
       "type": "function",
@@ -154,38 +120,6 @@
     },
     {
       "type": "function",
-      "name": "auditorAt",
-      "inputs": [
-        {
-          "name": "index",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "",
-          "type": "address",
-          "internalType": "address"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
-      "name": "auditorCount",
-      "inputs": [],
-      "outputs": [
-        {
-          "name": "",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
       "name": "auditorProfile",
       "inputs": [
         {
@@ -270,19 +204,6 @@
     },
     {
       "type": "function",
-      "name": "clearAuditorProfile",
-      "inputs": [
-        {
-          "name": "auditor",
-          "type": "address",
-          "internalType": "address"
-        }
-      ],
-      "outputs": [],
-      "stateMutability": "nonpayable"
-    },
-    {
-      "type": "function",
       "name": "currentEpoch",
       "inputs": [],
       "outputs": [
@@ -325,25 +246,6 @@
           "name": "roleMask",
           "type": "uint32",
           "internalType": "uint32"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "",
-          "type": "bool",
-          "internalType": "bool"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
-      "name": "isListed",
-      "inputs": [
-        {
-          "name": "auditor",
-          "type": "address",
-          "internalType": "address"
         }
       ],
       "outputs": [
@@ -465,25 +367,6 @@
     },
     {
       "type": "function",
-      "name": "roles",
-      "inputs": [
-        {
-          "name": "auditor",
-          "type": "address",
-          "internalType": "address"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "roleMask",
-          "type": "uint32",
-          "internalType": "uint32"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
       "name": "rolesAt",
       "inputs": [
         {
@@ -532,65 +415,6 @@
     },
     {
       "type": "function",
-      "name": "setAuditorPayout",
-      "inputs": [
-        {
-          "name": "auditor",
-          "type": "address",
-          "internalType": "address"
-        },
-        {
-          "name": "newPayout",
-          "type": "address",
-          "internalType": "address"
-        }
-      ],
-      "outputs": [],
-      "stateMutability": "nonpayable"
-    },
-    {
-      "type": "function",
-      "name": "setAuditorProfile",
-      "inputs": [
-        {
-          "name": "name",
-          "type": "string",
-          "internalType": "string"
-        },
-        {
-          "name": "iconUri",
-          "type": "string",
-          "internalType": "string"
-        },
-        {
-          "name": "url",
-          "type": "string",
-          "internalType": "string"
-        }
-      ],
-      "outputs": [],
-      "stateMutability": "nonpayable"
-    },
-    {
-      "type": "function",
-      "name": "setAuditorRoles",
-      "inputs": [
-        {
-          "name": "auditor",
-          "type": "address",
-          "internalType": "address"
-        },
-        {
-          "name": "roleMask",
-          "type": "uint32",
-          "internalType": "uint32"
-        }
-      ],
-      "outputs": [],
-      "stateMutability": "nonpayable"
-    },
-    {
-      "type": "function",
       "name": "setBackend",
       "inputs": [
         {
@@ -614,31 +438,6 @@
       ],
       "outputs": [],
       "stateMutability": "nonpayable"
-    },
-    {
-      "type": "event",
-      "name": "AuditorPayoutSet",
-      "inputs": [
-        {
-          "name": "auditor",
-          "type": "address",
-          "indexed": true,
-          "internalType": "address"
-        },
-        {
-          "name": "payout",
-          "type": "address",
-          "indexed": true,
-          "internalType": "address"
-        },
-        {
-          "name": "fromEpoch",
-          "type": "uint256",
-          "indexed": false,
-          "internalType": "uint256"
-        }
-      ],
-      "anonymous": false
     },
     {
       "type": "event",
@@ -770,22 +569,7 @@
     },
     {
       "type": "error",
-      "name": "InvalidProfile",
-      "inputs": []
-    },
-    {
-      "type": "error",
-      "name": "InvalidUri",
-      "inputs": []
-    },
-    {
-      "type": "error",
       "name": "InvalidValue",
-      "inputs": []
-    },
-    {
-      "type": "error",
-      "name": "NotAuthorized",
       "inputs": []
     },
     {
@@ -809,11 +593,6 @@
           "internalType": "address"
         }
       ]
-    },
-    {
-      "type": "error",
-      "name": "TooManyAuditors",
-      "inputs": []
     }
   ]
 }

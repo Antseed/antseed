@@ -35,6 +35,7 @@ export const KBF_AUDITS_V2_ABI = [
   'function modelCreditsPerAudit(bytes32 modelHash) view returns (uint32 credits)',
   'function modelStatus(uint256 agentId) view returns (uint32 sameCount, uint32 diffCount)',
   'function penaltyBpsPerDiffSq() view returns (uint16)',
+  'function penaltyBpsPerUndeterminedSq() view returns (uint16)',
   'function reportChecksOf(bytes32 key, address auditor) view returns (uint16)',
   'function reportCount(bytes32 key, uint8 verdict) view returns (uint256)',
   'function reportKey(uint256 epoch, uint256 agentId, bytes32 serviceHash, bytes32 modelHash, uint256 round) pure returns (bytes32)',
@@ -46,6 +47,7 @@ export const KBF_AUDITS_V2_ABI = [
   'function sellerPools() view returns (address)',
   'function serviceStatus(uint256 agentId, bytes32 serviceHash) view returns ((bytes32 modelHash, uint8 verdict, uint64 epoch, uint64 validUntilEpoch, uint64 updatedAt, uint16 diffChecks))',
   'function submitModelAudit(uint256 expectedEpoch, bytes32 modelHash, bytes32 evidenceHash, string evidenceUri, (uint256 agentId, bytes32 serviceHash, uint8 verdict, uint16 checks)[] serviceResults)',
+  'function undeterminedCount(uint256 agentId) view returns (uint32)',
   'function validityEpochs() view returns (uint8)',
   'function verificationRegistry() view returns (address)',
   'event AuditCredited(uint256 indexed epoch, address indexed recipient, bytes32 indexed modelHash, uint256 requested, uint256 credited)',
@@ -61,6 +63,7 @@ export const KBF_AUDITS_V2_ABI = [
   'event ModelStatusChanged(uint256 indexed agentId, uint32 sameCount, uint32 diffCount)',
   'event RequiredReportsSet(uint8 indexed verdict, uint8 reports)',
   'event ServiceAudited(uint256 indexed agentId, bytes32 indexed serviceHash, address indexed auditor, bytes32 modelHash, uint8 verdict, uint16 checks, uint256 round, uint256 reports, uint256 required)',
+  'event UndeterminedPenaltySet(uint16 penaltyBpsPerUndeterminedSq)',
   'event UnknownAgentSkipped(uint256 indexed agentId, bytes32 indexed modelHash)',
   'event ValidityEpochsSet(uint8 validityEpochs)',
   'event VerificationRegistrySet(address indexed verificationRegistry)',
@@ -213,6 +216,12 @@ export class KbfAuditsV2Client extends VerificationContractClient {
   async modelStatus(agentId: number | bigint): Promise<{ sameCount: number; diffCount: number }> {
     const [same, diff] = await this.read('modelStatus', big(agentId));
     return { sameCount: Number(same), diffCount: Number(diff) };
+  }
+  async undeterminedCount(agentId: number | bigint): Promise<number> {
+    return Number(await this.readOne('undeterminedCount', big(agentId)));
+  }
+  async penaltyBpsPerUndeterminedSq(): Promise<number> {
+    return Number(await this.readOne('penaltyBpsPerUndeterminedSq'));
   }
   async isModelVerified(agentId: number | bigint): Promise<boolean> { return Boolean(await this.readOne('isModelVerified', big(agentId))); }
   async creditsFor(modelHash: string): Promise<bigint> { return this.readOne<bigint>('creditsFor', modelHash); }

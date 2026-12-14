@@ -39,7 +39,7 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
 
     function test_defaults() public {
         AntseedVerificationRegistry fresh = new AntseedVerificationRegistry(address(gate), address(this));
-        assertEq(fresh.maxTotalBonusBps(), 5_000);
+        assertEq(fresh.maxTotalBonusBps(), 10_000);
         assertEq(fresh.moduleCallGasLimit(), 100_000);
         assertEq(fresh.graceSeconds(), 0);
         assertEq(fresh.emissionsGate(), address(gate));
@@ -55,7 +55,7 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
 
     function test_adminValidation() public {
         vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
-        verificationRegistry.setMaxTotalBonusBps(5_001);
+        verificationRegistry.setMaxTotalBonusBps(10_001);
         vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
         verificationRegistry.setModuleCallGasLimit(24_999);
         vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
@@ -167,11 +167,11 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
         verificationRegistry.setModule(2, fresh, g);
         g = _openGuardrails();
-        g.maxSellerBonusBps = 5_001;
+        g.maxSellerBonusBps = 10_001;
         vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
         verificationRegistry.setModule(2, fresh, g);
         g = _openGuardrails();
-        g.maxBuyerBonusBps = 5_001;
+        g.maxBuyerBonusBps = 10_001;
         vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
         verificationRegistry.setModule(2, fresh, g);
         vm.expectRevert(AntseedVerificationRegistry.InvalidSlot.selector);
@@ -281,10 +281,10 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
     function test_totalBonusCapped() public {
         _mark(moduleA);
         _mark(moduleB);
-        moduleA.setLive(10_000, 10_000, 4_000, 0);
-        moduleB.setLive(10_000, 10_000, 4_000, 0);
+        moduleA.setLive(10_000, 10_000, 7_000, 0);
+        moduleB.setLive(10_000, 10_000, 7_000, 0);
         (uint256 s,) = _points();
-        assertEq(s, (RAW * 15_000) / BPS);
+        assertEq(s, (RAW * 20_000) / BPS);
         verificationRegistry.setMaxTotalBonusBps(1_500);
         (s,) = _points();
         assertEq(s, (RAW * 11_500) / BPS);
@@ -571,7 +571,7 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
     ///      stays zero, and a fault from a slot allowed to set one removes every bonus.
     function testFuzz_t1_registryPointsInvariants(uint256 seed, uint256 raw) public {
         raw = bound(raw, 0, 1e30);
-        uint16 maxTotal = uint16(uint256(keccak256(abi.encode(seed, "total"))) % 5_001);
+        uint16 maxTotal = uint16(uint256(keccak256(abi.encode(seed, "total"))) % 10_001);
         verificationRegistry.setMaxTotalBonusBps(maxTotal);
         MockVerificationModule moduleC = new MockVerificationModule();
         MockVerificationModule[3] memory modules = [moduleA, moduleB, moduleC];
@@ -584,8 +584,8 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
             g.canRevokeBonuses = (r >> 4) & 1 != 0;
             g.minSellerCapBps = uint16((r >> 8) % 10_001);
             g.minBuyerCapBps = uint16((r >> 24) % 10_001);
-            g.maxSellerBonusBps = uint16((r >> 40) % 5_001);
-            g.maxBuyerBonusBps = uint16((r >> 56) % 5_001);
+            g.maxSellerBonusBps = uint16((r >> 40) % 10_001);
+            g.maxBuyerBonusBps = uint16((r >> 56) % 10_001);
             verificationRegistry.setModule(uint8(i), address(modules[i]), g);
             uint256[5] memory e =
                 [_fuzzCap(r >> 80), _fuzzCap(r >> 120), (r >> 160) % 20_000, (r >> 200) % 20_000, (r >> 72) % 8];

@@ -6,6 +6,7 @@ import { Test } from "forge-std/Test.sol";
 import { AntseedVerificationPointsPolicyV2 } from "../../../policies/AntseedVerificationPointsPolicyV2.sol";
 import { AntseedVerificationRegistry } from "../../../verification/AntseedVerificationRegistry.sol";
 import { AntseedAuditorRegistry } from "../../../verification/AntseedAuditorRegistry.sol";
+import { AntseedAuditorRoster } from "../../../verification/AntseedAuditorRoster.sol";
 import { AntseedEpochBoundaries } from "../../../verification/AntseedEpochBoundaries.sol";
 import { AntseedVerificationRewards } from "../../../verification/AntseedVerificationRewards.sol";
 import {
@@ -95,7 +96,9 @@ abstract contract ActivityTestBase is Test {
     MockActivityBlockhashStore internal blockhashStore;
     AntseedVerificationRegistry internal verificationRegistry;
     AntseedVerificationPointsPolicyV2 internal pointsPolicy;
+    /// @dev The facade every module asks, and the roster behind it that takes role and payout writes.
     AntseedAuditorRegistry internal registry;
+    AntseedAuditorRoster internal roster;
     AntseedVerificationRewards internal rewards;
     AntseedEpochBoundaries internal boundaries;
 
@@ -112,7 +115,8 @@ abstract contract ActivityTestBase is Test {
         verificationRegistry = new AntseedVerificationRegistry(address(gate), address(this));
         pointsPolicy =
             new AntseedVerificationPointsPolicyV2(address(verificationRegistry), address(pools), address(this));
-        registry = new AntseedAuditorRegistry(address(gate), address(this));
+        registry = _newAuditorRegistry(address(gate));
+        roster = AntseedAuditorRoster(registry.backendAt(0));
         rewards = new AntseedVerificationRewards(address(gate), MINTER_ID, address(this));
         boundaries = new AntseedEpochBoundaries(address(gate), address(blockhashStore));
         _enableGraceEpoch();
@@ -136,9 +140,15 @@ abstract contract ActivityTestBase is Test {
         vm.mockCall(address(registry), abi.encodeCall(registry.payoutOf, (auditor)), abi.encode(recipient));
     }
 
-    /// @notice Gives `auditor` `roleMask`, at once.
+    /// @notice Gives `auditor` `roleMask` on the roster, at once.
     function _addAuditor(address auditor, uint32 roleMask) internal {
-        registry.setAuditorRoles(auditor, roleMask);
+        roster.setAuditorRoles(auditor, roleMask);
+    }
+
+    /// @notice An auditor registry on `gate_` in front of a fresh roster, both owned by this test.
+    function _newAuditorRegistry(address gate_) internal returns (AntseedAuditorRegistry) {
+        AntseedAuditorRoster first = new AntseedAuditorRoster(gate_, address(this));
+        return new AntseedAuditorRegistry(gate_, address(first), address(this));
     }
 
     /// @notice Moves to `epoch`, `elapsedBps` of the way through it.
@@ -147,12 +157,12 @@ abstract contract ActivityTestBase is Test {
         vm.warp(GENESIS + epoch * EPOCH_DURATION + (EPOCH_DURATION * elapsedBps) / BPS);
     }
 
-    /// @notice Open guardrails: the module may cut to zero, give up to 5,000 bps on each side and set
+    /// @notice Open guardrails: the module may cut to zero, give up to 10,000 bps on each side and set
     ///         faults.
     function _openGuardrails() internal pure returns (AntseedVerificationRegistry.ModuleGuardrails memory g) {
         g.enabled = true;
-        g.maxSellerBonusBps = 5_000;
-        g.maxBuyerBonusBps = 5_000;
+        g.maxSellerBonusBps = 10_000;
+        g.maxBuyerBonusBps = 10_000;
         g.canRevokeBonuses = true;
     }
 

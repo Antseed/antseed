@@ -153,7 +153,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
 
     function test_constructorChecksAndDefaults() public {
         MockVerificationEmissionsGate otherGate = new MockVerificationEmissionsGate();
-        AntseedAuditorRegistry otherRegistry = new AntseedAuditorRegistry(address(otherGate), address(this));
+        AntseedAuditorRegistry otherRegistry = _newAuditorRegistry(address(otherGate));
         vm.expectRevert(AntseedVerificationModuleBase.GateMismatch.selector);
         new AntseedBillingAudits(
             address(otherRegistry),
@@ -301,7 +301,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         vm.expectRevert(AntseedBillingAudits.NotAuditor.selector);
         billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, 0)));
 
-        registry.setAuditorRoles(auditorA, 0);
+        roster.setAuditorRoles(auditorA, 0);
         vm.prank(auditorA);
         vm.expectRevert(AntseedBillingAudits.NotAuditor.selector);
         billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, 0)));
@@ -701,7 +701,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
     function test_suspensionStartsANewRound() public {
         _fault(auditorA, SERVICE_A, INPUT);
         uint256 round = billing.reportRound(agentId, SERVICE_A);
-        registry.setAuditorRoles(auditorD, 0);
+        roster.setAuditorRoles(auditorD, 0);
         assertEq(billing.reportRound(agentId, SERVICE_A), round + 1);
         _fault(auditorB, SERVICE_A, INPUT);
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(NONE));

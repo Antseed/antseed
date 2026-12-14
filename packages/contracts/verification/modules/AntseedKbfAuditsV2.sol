@@ -58,9 +58,13 @@ library ModelCheckCodes {
 ///         credited audits per auditor, model and epoch (default 1). A rewards contract that refuses
 ///         never blocks a verdict.
 ///
-///         Effects: live DIFFs cut the seller by `min(10,000, diff^2 * penaltyBpsPerDiffSq)` and
-///         buyers by `buyerPenaltyShareBps` of that (all of it by default), and flag a fault;
-///         otherwise live SAMEs give the seller and buyers `min(same * bonusBpsPerSame, maxBonusBps)`.
+///         Effects: live DIFFs cut the seller by `diff^2 * penaltyBpsPerDiffSq` and live
+///         UNDETERMINEDs cut the seller by `undetermined^2 * penaltyBpsPerUndeterminedSq` (0 by
+///         default, leaving UNDETERMINED neutral). When any DIFF is live or the UNDETERMINED
+///         penalty is non-zero, the combined cut is clamped at 10,000 bps, buyers take
+///         `buyerPenaltyShareBps` of it (all of it by default), and a fault is flagged (wiping
+///         bonuses). Otherwise live SAMEs give the seller and buyers
+///         `min(same * bonusBpsPerSame, maxBonusBps)`.
 contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     uint256 public constant MAX_RESULTS_PER_AUDIT = 256;
     uint256 public constant MAX_EVIDENCE_URI_BYTES = 256;
@@ -100,6 +104,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     struct ExpiryCounts {
         uint32 same;
         uint32 diff;
+        uint32 undetermined;
     }
 
     IAntseedVerificationRewards public immutable rewards;
@@ -130,6 +135,8 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     uint16 public maxBonusBps = 5_000;
     uint16 public penaltyBpsPerDiffSq = 400;
     uint16 public buyerPenaltyShareBps = 10_000;
+    /// @notice Quadratic penalty per live UNDETERMINED service; 0 (default) leaves UNDETERMINED neutral.
+    uint16 public penaltyBpsPerUndeterminedSq;
 
     // Per report key (epoch, agent, service, model, round): reports per verdict and each auditor's report.
     mapping(bytes32 reportKey => mapping(ModelVerdict verdict => uint256 reports)) private _reportCounts;
@@ -159,6 +166,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     event EffectParamsSet(
         uint16 bonusBpsPerSame, uint16 maxBonusBps, uint16 penaltyBpsPerDiffSq, uint16 buyerPenaltyShareBps
     );
+    event UndeterminedPenaltySet(uint16 penaltyBpsPerUndeterminedSq);
     event ModelAudited(
         bytes32 indexed modelHash,
         address indexed auditor,
@@ -298,6 +306,16 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         emit EffectParamsSet(bonusBpsPerSame_, maxBonusBps_, penaltyBpsPerDiffSq_, buyerPenaltyShareBps_);
     }
 
+    /// @notice Sets the quadratic penalty on live UNDETERMINED services (same curve, buyer share and
+    ///         fault flag as DIFF). 0 (default) leaves UNDETERMINED neutral. Applies to live effects at
+    ///         once; if raised from 0 while agents already hold live UNDETERMINED verdicts without an
+    ///         active registry bit, call `verificationRegistry.syncActive(slot, agentId)`.
+    function setUndeterminedPenalty(uint16 penaltyBpsPerUndeterminedSq_) external onlyOwner {
+        if (penaltyBpsPerUndeterminedSq_ > BPS) revert InvalidValue();
+        penaltyBpsPerUndeterminedSq = penaltyBpsPerUndeterminedSq_;
+        emit UndeterminedPenaltySet(penaltyBpsPerUndeterminedSq_);
+    }
+
     /// @notice Remediation for wrong model verdicts: resets each listed service of `agentId` and moves
     ///         its `reportRound`, so reports made before the clear stop counting.
     function clearModelServiceStatuses(uint256 agentId, bytes32[] calldata serviceHashes) external onlyOwner {
@@ -373,8 +391,10 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         if (last == 0) return VerificationEffects.neutral();
         uint256 epoch = currentEpoch();
         if (last <= epoch) return VerificationEffects.neutral();
-        (uint32 same, uint32 diff) = _modelStatusAt(agentId, epoch);
-        if (diff != 0) return _diffEffect(diff);
+        (uint32 same, uint32 diff, uint32 undetermined) = _modelCountsAt(agentId, epoch);
+        uint256 diffPenalty = uint256(diff) * diff * penaltyBpsPerDiffSq;
+        uint256 undetPenalty = uint256(undetermined) * undetermined * penaltyBpsPerUndeterminedSq;
+        if (diff != 0 || undetPenalty != 0) return _penaltyEffect(diffPenalty + undetPenalty);
         uint256 bonus = uint256(same) * bonusBpsPerSame;
         uint256 maxBonus = maxBonusBps;
         return VerificationEffects.symmetricBonus(uint16(bonus > maxBonus ? maxBonus : bonus));
@@ -438,12 +458,20 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
 
     function modelStatus(uint256 agentId) public view returns (uint32 sameCount, uint32 diffCount) {
         if (_lastModelExpiry[agentId] == 0) return (0, 0);
-        return _modelStatusAt(agentId, currentEpoch());
+        (sameCount, diffCount,) = _modelCountsAt(agentId, currentEpoch());
+    }
+
+    /// @notice Live UNDETERMINED services of `agentId` in the current epoch.
+    function undeterminedCount(uint256 agentId) public view returns (uint32) {
+        if (_lastModelExpiry[agentId] == 0) return 0;
+        (,, uint32 undetermined) = _modelCountsAt(agentId, currentEpoch());
+        return undetermined;
     }
 
     function isModelVerified(uint256 agentId) external view returns (bool) {
-        (uint32 same, uint32 diff) = modelStatus(agentId);
-        return same > 0 && diff == 0;
+        if (_lastModelExpiry[agentId] == 0) return false;
+        (uint32 same, uint32 diff, uint32 undetermined) = _modelCountsAt(agentId, currentEpoch());
+        return same > 0 && diff == 0 && (penaltyBpsPerUndeterminedSq == 0 || undetermined == 0);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -545,17 +573,20 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         }
     }
 
-    /// @dev Auditors `verdict` needs; replacing a live DIFF takes at least `diffReplacementReports`.
+    /// @dev Auditors `verdict` needs; replacing a live DIFF (or a live penalized UNDETERMINED)
+    ///      takes at least `diffReplacementReports`.
     function _requiredFor(ModelVerdict verdict, uint256 agentId, bytes32 serviceHash, uint256 epoch)
         private
         view
         returns (uint256 required)
     {
         required = requiredReports[verdict];
-        if (
-            verdict != ModelVerdict.DIFF && diffReplacementReports > required
-                && _liveModel(_services[agentId][serviceHash], epoch) == ModelVerdict.DIFF
-        ) required = diffReplacementReports;
+        ModelVerdict live = _liveModel(_services[agentId][serviceHash], epoch);
+        bool replacingPenalty = (verdict != ModelVerdict.DIFF && live == ModelVerdict.DIFF)
+            || (penaltyBpsPerUndeterminedSq != 0
+                && verdict != ModelVerdict.UNDETERMINED
+                && live == ModelVerdict.UNDETERMINED);
+        if (replacingPenalty && diffReplacementReports > required) required = diffReplacementReports;
     }
 
     /// @dev `creditsFor(modelHash)` credits per audit, for at most `maxCreditsPerModelPerEpoch`
@@ -613,23 +644,23 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         _emitModelChange(agentId, serviceHash, service, previous, epoch);
     }
 
-    /// @dev Moves the service's count to its new verdict and expiry. Only SAME and DIFF are counted,
-    ///      so only they extend the status sum and mark the agent active in the verification registry.
+    /// @dev Moves the service's count to its new verdict and expiry, and marks the agent active in the
+    ///      verification registry whenever the new verdict can affect settlement multipliers.
     function _recount(uint256 agentId, ModelServiceStatus storage service, ModelVerdict verdict, uint64 validUntilEpoch)
         private
     {
         _uncount(agentId, service);
-        if (verdict == ModelVerdict.UNDETERMINED) return;
         if (validUntilEpoch > _lastModelExpiry[agentId]) _lastModelExpiry[agentId] = validUntilEpoch;
         ExpiryCounts storage counts = _expiryCounts[agentId][validUntilEpoch];
         if (verdict == ModelVerdict.SAME) counts.same += 1;
-        else counts.diff += 1;
-        verificationRegistry.markActive(agentId);
+        else if (verdict == ModelVerdict.DIFF) counts.diff += 1;
+        else counts.undetermined += 1;
+        if (verdict != ModelVerdict.UNDETERMINED || penaltyBpsPerUndeterminedSq != 0) {
+            verificationRegistry.markActive(agentId);
+        }
     }
 
-    function _diffEffect(uint32 diffs) private view returns (Effect memory) {
-        if (diffs == 0) return VerificationEffects.neutral();
-        uint256 penalty = uint256(diffs) * diffs * penaltyBpsPerDiffSq;
+    function _penaltyEffect(uint256 penalty) private view returns (Effect memory) {
         if (penalty > BPS) penalty = BPS;
         uint16 cap = uint16(BPS - penalty);
         uint16 buyerCap = uint16(BPS - (penalty * buyerPenaltyShareBps) / BPS);
@@ -652,10 +683,11 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     /// @dev Removes the service's stored verdict from the counter of the epoch it stops counting in.
     function _uncount(uint256 agentId, ModelServiceStatus storage service) private {
         ModelVerdict stored = service.verdict;
-        if (stored != ModelVerdict.SAME && stored != ModelVerdict.DIFF) return;
+        if (stored == ModelVerdict.NONE) return;
         ExpiryCounts storage counts = _expiryCounts[agentId][service.validUntilEpoch];
         if (stored == ModelVerdict.SAME) counts.same -= 1;
-        else counts.diff -= 1;
+        else if (stored == ModelVerdict.DIFF) counts.diff -= 1;
+        else counts.undetermined -= 1;
     }
 
     function _liveModel(ModelServiceStatus storage service, uint256 epoch) private view returns (ModelVerdict) {
@@ -666,18 +698,21 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
 
     /// @dev Sums the counters of the verdicts still live in `epoch`, up to the agent's latest expiry
     ///      (never more than `MAX_VALIDITY_EPOCHS` ahead), saturating at uint32.
-    function _modelStatusAt(uint256 agentId, uint256 epoch) private view returns (uint32, uint32) {
+    function _modelCountsAt(uint256 agentId, uint256 epoch) private view returns (uint32, uint32, uint32) {
         uint256 same;
         uint256 diff;
+        uint256 undetermined;
         uint256 last = _lastModelExpiry[agentId];
         for (uint256 until = epoch + 1; until <= last; ++until) {
             ExpiryCounts storage counts = _expiryCounts[agentId][until];
             same += counts.same;
             diff += counts.diff;
+            undetermined += counts.undetermined;
         }
         return (
             uint32(same > type(uint32).max ? type(uint32).max : same),
-            uint32(diff > type(uint32).max ? type(uint32).max : diff)
+            uint32(diff > type(uint32).max ? type(uint32).max : diff),
+            uint32(undetermined > type(uint32).max ? type(uint32).max : undetermined)
         );
     }
 
@@ -689,9 +724,14 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         uint256 epoch
     ) private {
         // Counted for audit writes and owner clears alike, so report rounds start over whenever the
-        // service's DIFF state moves, whoever moved it.
+        // service's DIFF (or penalized UNDETERMINED) state moves, whoever moved it.
         ModelVerdict current = service.verdict;
-        if (previous != current && (previous == ModelVerdict.DIFF || current == ModelVerdict.DIFF)) {
+        bool penaltyMoved = previous != current
+            && (previous == ModelVerdict.DIFF
+                || current == ModelVerdict.DIFF
+                || (penaltyBpsPerUndeterminedSq != 0
+                    && (previous == ModelVerdict.UNDETERMINED || current == ModelVerdict.UNDETERMINED)));
+        if (penaltyMoved) {
             _diffChanges[agentId][serviceHash] += 1;
         }
         emit ModelServiceStatusChanged(
@@ -704,7 +744,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
             epoch,
             service.validUntilEpoch
         );
-        (uint32 same, uint32 diff) = _modelStatusAt(agentId, epoch);
+        (uint32 same, uint32 diff,) = _modelCountsAt(agentId, epoch);
         emit ModelStatusChanged(agentId, same, diff);
     }
 }

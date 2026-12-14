@@ -8,6 +8,7 @@ import { IAntseedEpochSchedule } from "../../../interfaces/IAntseedEpochSchedule
 import { IAntseedVerificationRewards } from "../../../interfaces/IAntseedVerificationRewards.sol";
 import { AntseedVerificationPointsPolicyV2 } from "../../../policies/AntseedVerificationPointsPolicyV2.sol";
 import { AntseedAuditorRegistry } from "../../../verification/AntseedAuditorRegistry.sol";
+import { AntseedAuditorRoster } from "../../../verification/AntseedAuditorRoster.sol";
 import { AntseedEpochBoundaries } from "../../../verification/AntseedEpochBoundaries.sol";
 import { AntseedVerificationRegistry } from "../../../verification/AntseedVerificationRegistry.sol";
 import { AntseedVerificationRewards } from "../../../verification/AntseedVerificationRewards.sol";
@@ -24,15 +25,16 @@ interface IM005UsageAccounting {
 
 /// @notice M005: deploys the V2 verification contracts. From `VERIFICATION_OWNER` at
 ///         `VERIFICATION_V2_DEPLOYMENT_NONCE`, in order:
-///         N   `AntseedAuditorRegistry(emissionsGate, owner)`
-///         N+1 `AntseedVerificationRegistry(emissionsGate, owner)`
-///         N+2 `AntseedVerificationRewards(emissionsGate, V2_MINTER_ID, owner)`
-///         N+3 `AntseedEpochBoundaries(emissionsGate, blockhashStore)`
-///         N+4 `AntseedVerificationPointsPolicyV2(verificationRegistry, sellerPools, owner)`
-///         N+5 `AntseedKbfAuditsV2(auditorRegistry, verificationRegistry, rewards, sellerPools, identityRegistry, owner)`
-///         N+6 `AntseedBillingAudits(auditorRegistry, verificationRegistry, rewards, sellerPools, identityRegistry, owner)`
-///         N+7 `AntseedCaptiveBaseAudits(auditorRegistry, verificationRegistry, usageAccounting, sellerPools, owner)`
-///         N+8 `AntseedTeeAttestationAudits(auditorRegistry, verificationRegistry, identityRegistry, owner)`
+///         N   `AntseedAuditorRoster(emissionsGate, owner)`
+///         N+1 `AntseedAuditorRegistry(emissionsGate, auditorRoster, owner)`
+///         N+2 `AntseedVerificationRegistry(emissionsGate, owner)`
+///         N+3 `AntseedVerificationRewards(emissionsGate, V2_MINTER_ID, owner)`
+///         N+4 `AntseedEpochBoundaries(emissionsGate, blockhashStore)`
+///         N+5 `AntseedVerificationPointsPolicyV2(verificationRegistry, sellerPools, owner)`
+///         N+6 `AntseedKbfAuditsV2(auditorRegistry, verificationRegistry, rewards, sellerPools, identityRegistry, owner)`
+///         N+7 `AntseedBillingAudits(auditorRegistry, verificationRegistry, rewards, sellerPools, identityRegistry, owner)`
+///         N+8 `AntseedCaptiveBaseAudits(auditorRegistry, verificationRegistry, usageAccounting, sellerPools, owner)`
+///         N+9 `AntseedTeeAttestationAudits(auditorRegistry, verificationRegistry, identityRegistry, owner)`
 ///         then, in the same broadcast, the wiring the verification owner can do itself: module slots
 ///         0..3 on the verification registry, KBF and billing as `PRO_RATA` audits on the rewards
 ///         contract with their shares, and the optional timing settings, rewards start epoch and auditor roles. Every setting is logged as set, in
@@ -46,8 +48,8 @@ contract M005DeployVerificationModules is Script {
     bytes32 public constant V2_MINTER_ID = keccak256("antseed.emissions.verification.v2");
     uint256 public constant BASE_MAINNET_CHAIN_ID = 8453;
     /// @notice How many contracts M005 deploys, from nonce N.
-    uint256 public constant CONTRACT_COUNT = 9;
-    /// @notice How many nonces before N are searched for an earlier M005 deployment: its nine creates
+    uint256 public constant CONTRACT_COUNT = 10;
+    /// @notice How many nonces before N are searched for an earlier M005 deployment: its ten creates
     ///      and the wiring a broadcast sends after them.
     uint256 public constant EARLIER_DEPLOYMENT_LOOKBACK = 64;
     uint256 public constant BPS = 10_000;
@@ -60,7 +62,7 @@ contract M005DeployVerificationModules is Script {
     uint8 public constant BILLING_SLOT = 3;
 
     /// @notice The verification registry's bonus cap (`MAX_GOOD_BONUS_BPS`) and both contracts' claim delay cap.
-    uint256 public constant MAX_BONUS_BPS = 5_000;
+    uint256 public constant MAX_BONUS_BPS = 10_000;
     uint256 public constant MAX_CLAIM_DELAY_EPOCHS = 8;
 
     uint256 public constant DEFAULT_KBF_SHARE_BPS = 5_000;
@@ -96,6 +98,7 @@ contract M005DeployVerificationModules is Script {
     }
 
     struct Deployment {
+        AntseedAuditorRoster auditorRoster;
         AntseedAuditorRegistry auditorRegistry;
         AntseedVerificationRegistry verificationRegistry;
         AntseedVerificationRewards rewards;
@@ -151,32 +154,34 @@ contract M005DeployVerificationModules is Script {
         } else if (slot == TEE_SLOT) {
             g.minSellerCapBps = 10_000;
             g.minBuyerCapBps = 10_000;
-            g.maxSellerBonusBps = 1_000;
+            g.maxSellerBonusBps = 5_000;
+            g.maxBuyerBonusBps = 5_000;
         } else {
             revert("M005: unknown slot");
         }
     }
 
-    /// @notice The nine CREATE addresses M005 deploys to, in deployment order.
-    function predict(Config memory config) public pure returns (address[9] memory addresses) {
-        for (uint256 i; i < 9; ++i) {
+    /// @notice The ten CREATE addresses M005 deploys to, in deployment order.
+    function predict(Config memory config) public pure returns (address[10] memory addresses) {
+        for (uint256 i; i < CONTRACT_COUNT; ++i) {
             addresses[i] = vm.computeCreateAddress(config.owner, config.deploymentNonce + i);
         }
     }
 
     function runWith(Config memory config) public returns (Deployment memory d) {
         _validate(config);
-        address[9] memory p = predict(config);
+        address[10] memory p = predict(config);
         d = Deployment({
-            auditorRegistry: AntseedAuditorRegistry(p[0]),
-            verificationRegistry: AntseedVerificationRegistry(p[1]),
-            rewards: AntseedVerificationRewards(p[2]),
-            boundaries: AntseedEpochBoundaries(p[3]),
-            policy: AntseedVerificationPointsPolicyV2(p[4]),
-            kbf: AntseedKbfAuditsV2(p[5]),
-            billing: AntseedBillingAudits(p[6]),
-            captive: AntseedCaptiveBaseAudits(p[7]),
-            tee: AntseedTeeAttestationAudits(p[8])
+            auditorRoster: AntseedAuditorRoster(p[0]),
+            auditorRegistry: AntseedAuditorRegistry(p[1]),
+            verificationRegistry: AntseedVerificationRegistry(p[2]),
+            rewards: AntseedVerificationRewards(p[3]),
+            boundaries: AntseedEpochBoundaries(p[4]),
+            policy: AntseedVerificationPointsPolicyV2(p[5]),
+            kbf: AntseedKbfAuditsV2(p[6]),
+            billing: AntseedBillingAudits(p[7]),
+            captive: AntseedCaptiveBaseAudits(p[8]),
+            tee: AntseedTeeAttestationAudits(p[9])
         });
         address gate = IM005UsageAccounting(config.usageAccounting).emissionsGate();
         if (p[0].code.length == 0) _rejectEarlierDeployment(config, gate);
@@ -186,38 +191,35 @@ contract M005DeployVerificationModules is Script {
         vm.startBroadcast(config.owner);
         if (p[0].code.length == 0) {
             _expectNonce(config, 0);
-            require(address(new AntseedAuditorRegistry(gate, config.owner)) == p[0], "M005: unexpected address");
+            require(address(new AntseedAuditorRoster(gate, config.owner)) == p[0], "M005: unexpected address");
         }
         if (p[1].code.length == 0) {
             _expectNonce(config, 1);
-            require(address(new AntseedVerificationRegistry(gate, config.owner)) == p[1], "M005: unexpected address");
+            require(
+                address(new AntseedAuditorRegistry(gate, p[0], config.owner)) == p[1], "M005: unexpected address"
+            );
         }
         if (p[2].code.length == 0) {
             _expectNonce(config, 2);
-            require(
-                address(new AntseedVerificationRewards(gate, V2_MINTER_ID, config.owner)) == p[2],
-                "M005: unexpected address"
-            );
+            require(address(new AntseedVerificationRegistry(gate, config.owner)) == p[2], "M005: unexpected address");
         }
         if (p[3].code.length == 0) {
             _expectNonce(config, 3);
             require(
-                address(new AntseedEpochBoundaries(gate, config.blockhashStore)) == p[3], "M005: unexpected address"
+                address(new AntseedVerificationRewards(gate, V2_MINTER_ID, config.owner)) == p[3],
+                "M005: unexpected address"
             );
         }
         if (p[4].code.length == 0) {
             _expectNonce(config, 4);
             require(
-                address(new AntseedVerificationPointsPolicyV2(p[1], config.sellerPools, config.owner)) == p[4],
-                "M005: unexpected address"
+                address(new AntseedEpochBoundaries(gate, config.blockhashStore)) == p[4], "M005: unexpected address"
             );
         }
         if (p[5].code.length == 0) {
             _expectNonce(config, 5);
             require(
-                address(
-                    new AntseedKbfAuditsV2(p[0], p[1], p[2], config.sellerPools, config.identityRegistry, config.owner)
-                ) == p[5],
+                address(new AntseedVerificationPointsPolicyV2(p[2], config.sellerPools, config.owner)) == p[5],
                 "M005: unexpected address"
             );
         }
@@ -225,9 +227,7 @@ contract M005DeployVerificationModules is Script {
             _expectNonce(config, 6);
             require(
                 address(
-                    new AntseedBillingAudits(
-                        p[0], p[1], p[2], config.sellerPools, config.identityRegistry, config.owner
-                    )
+                    new AntseedKbfAuditsV2(p[1], p[2], p[3], config.sellerPools, config.identityRegistry, config.owner)
                 ) == p[6],
                 "M005: unexpected address"
             );
@@ -236,7 +236,9 @@ contract M005DeployVerificationModules is Script {
             _expectNonce(config, 7);
             require(
                 address(
-                    new AntseedCaptiveBaseAudits(p[0], p[1], config.usageAccounting, config.sellerPools, config.owner)
+                    new AntseedBillingAudits(
+                        p[1], p[2], p[3], config.sellerPools, config.identityRegistry, config.owner
+                    )
                 ) == p[7],
                 "M005: unexpected address"
             );
@@ -244,7 +246,16 @@ contract M005DeployVerificationModules is Script {
         if (p[8].code.length == 0) {
             _expectNonce(config, 8);
             require(
-                address(new AntseedTeeAttestationAudits(p[0], p[1], config.identityRegistry, config.owner)) == p[8],
+                address(
+                    new AntseedCaptiveBaseAudits(p[1], p[2], config.usageAccounting, config.sellerPools, config.owner)
+                ) == p[8],
+                "M005: unexpected address"
+            );
+        }
+        if (p[9].code.length == 0) {
+            _expectNonce(config, 9);
+            require(
+                address(new AntseedTeeAttestationAudits(p[1], p[2], config.identityRegistry, config.owner)) == p[9],
                 "M005: unexpected address"
             );
         }
@@ -366,9 +377,9 @@ contract M005DeployVerificationModules is Script {
     ///      reports during its grace, and a report after the rewards grace closed records its verdict
     ///      but earns no credit. A grace not set by this run is read from its contract (0 before it is
     ///      deployed). Checked before anything is sent.
-    function _checkGraceParity(Config memory config, address[9] memory p) private view {
-        uint256 registryGrace = p[1].code.length == 0 ? 0 : AntseedVerificationRegistry(p[1]).graceSeconds();
-        uint256 rewardsGrace = p[2].code.length == 0 ? 0 : AntseedVerificationRewards(p[2]).graceSeconds();
+    function _checkGraceParity(Config memory config, address[10] memory p) private view {
+        uint256 registryGrace = p[2].code.length == 0 ? 0 : AntseedVerificationRegistry(p[2]).graceSeconds();
+        uint256 rewardsGrace = p[3].code.length == 0 ? 0 : AntseedVerificationRewards(p[3]).graceSeconds();
         bool setsRegistry =
             config.registryGraceSeconds != UNSET && registryGrace == 0 && config.registryGraceSeconds != 0;
         bool setsRewards = config.rewardsGraceSeconds != UNSET && rewardsGrace == 0 && config.rewardsGraceSeconds != 0;
@@ -394,7 +405,9 @@ contract M005DeployVerificationModules is Script {
         }
         if (config.rewardsGraceSeconds != UNSET) {
             uint256 current = rewards.graceSeconds();
-            if (current == 0 && config.rewardsGraceSeconds != 0) rewards.setGraceSeconds(uint32(config.rewardsGraceSeconds));
+            if (current == 0 && config.rewardsGraceSeconds != 0) {
+                rewards.setGraceSeconds(uint32(config.rewardsGraceSeconds));
+            }
             _logTiming("rewards grace seconds", current, rewards.graceSeconds());
         }
         if (config.rewardsClaimDelayEpochs != UNSET) {
@@ -407,18 +420,16 @@ contract M005DeployVerificationModules is Script {
     }
 
     function _logTiming(string memory name, uint256 before, uint256 after_) private pure {
-        console2.log(
-            string.concat("M005 ", name, ": ", vm.toString(after_), before == after_ ? " (kept)" : " (set)")
-        );
+        console2.log(string.concat("M005 ", name, ": ", vm.toString(after_), before == after_ ? " (kept)" : " (set)"));
     }
 
-    /// @dev An auditor with no roles gets the mask; one that has roles keeps them.
+    /// @dev An auditor with no roles on the roster gets the mask; one that has roles keeps them.
     function _wireAuditors(Config memory config, Deployment memory d) private {
         uint32 mask = auditorRoleMask(config, d.auditorRegistry);
         for (uint256 i; i < config.auditors.length; ++i) {
-            uint32 roles = d.auditorRegistry.roles(config.auditors[i]);
+            uint32 roles = d.auditorRoster.roles(config.auditors[i]);
             if (roles == 0) {
-                d.auditorRegistry.setAuditorRoles(config.auditors[i], mask);
+                d.auditorRoster.setAuditorRoles(config.auditors[i], mask);
                 roles = mask;
                 console2.log("M005 auditor approved, roles:", config.auditors[i], uint256(roles));
             } else {
@@ -447,7 +458,9 @@ contract M005DeployVerificationModules is Script {
         address registry = address(d.verificationRegistry);
         address rewards = address(d.rewards);
 
+        require(address(d.auditorRoster.emissionsGate()) == gate, "M005: wrong auditor roster gate");
         require(address(d.auditorRegistry.emissionsGate()) == gate, "M005: wrong auditor registry gate");
+        require(d.auditorRegistry.backendAt(0) == address(d.auditorRoster), "M005: wrong first auditor roster");
         require(d.verificationRegistry.emissionsGate() == gate, "M005: wrong verification registry gate");
         require(address(d.rewards.emissionsGate()) == gate, "M005: wrong rewards gate");
         require(d.rewards.minterId() == V2_MINTER_ID, "M005: wrong rewards minter id");
@@ -472,6 +485,7 @@ contract M005DeployVerificationModules is Script {
         _checkModule(address(d.tee), auditors, registry, gate);
         require(address(d.tee.identityRegistry()) == config.identityRegistry, "M005: wrong TEE identity registry");
 
+        _checkOwner(address(d.auditorRoster), config.owner);
         _checkOwner(auditors, config.owner);
         _checkOwner(registry, config.owner);
         _checkOwner(rewards, config.owner);
@@ -518,13 +532,13 @@ contract M005DeployVerificationModules is Script {
 
     /// @dev A nonce that lands just after an earlier M005 deployment from the same owner (the operator
     ///      re-ran with the then-current nonce instead of the original N) would deploy a second set. An
-    ///      auditor registry of this gate and owner in the `EARLIER_DEPLOYMENT_LOOKBACK` nonces before N
-    ///      marks that set.
+    ///      auditor roster of this gate and owner in the `EARLIER_DEPLOYMENT_LOOKBACK` nonces before N
+    ///      marks that set; it is the first contract of a set, so its nonce is where the set starts.
     function _rejectEarlierDeployment(Config memory config, address gate) private view {
         for (uint256 back = 1; back <= EARLIER_DEPLOYMENT_LOOKBACK && back <= config.deploymentNonce; ++back) {
             uint256 nonce = config.deploymentNonce - back;
             address candidate = vm.computeCreateAddress(config.owner, nonce);
-            if (_isAuditorRegistry(candidate, gate, config.owner)) {
+            if (_isAuditorRoster(candidate, gate, config.owner)) {
                 revert(
                     string.concat(
                         "M005: an M005 deployment already starts at nonce ",
@@ -537,10 +551,14 @@ contract M005DeployVerificationModules is Script {
         }
     }
 
-    function _isAuditorRegistry(address candidate, address gate, address owner) private view returns (bool) {
+    /// @dev The roster answers `MAX_AUDITORS()`; the registry in front of it, which also answers
+    ///      `ROLE_KBF()`, does not.
+    function _isAuditorRoster(address candidate, address gate, address owner) private view returns (bool) {
         if (candidate.code.length == 0) return false;
         (bool ok, bytes memory data) = candidate.staticcall(abi.encodeWithSignature("ROLE_KBF()"));
         if (!ok || data.length != 32 || abi.decode(data, (uint256)) != 1) return false;
+        (ok, data) = candidate.staticcall(abi.encodeWithSignature("MAX_AUDITORS()"));
+        if (!ok || data.length != 32) return false;
         (ok, data) = candidate.staticcall(abi.encodeWithSignature("emissionsGate()"));
         if (!ok || data.length != 32 || abi.decode(data, (address)) != gate) return false;
         (ok, data) = candidate.staticcall(abi.encodeWithSignature("owner()"));
@@ -551,11 +569,12 @@ contract M005DeployVerificationModules is Script {
     //                        LOGS
     // ═══════════════════════════════════════════════════════════════════
 
-    function _logPlan(Config memory config, address[9] memory p) private view {
+    function _logPlan(Config memory config, address[10] memory p) private view {
         console2.log("M005 owner:", config.owner);
         console2.log("M005 deployment nonce N:", config.deploymentNonce);
-        string[9] memory names = [
-            string("AntseedAuditorRegistry"),
+        string[10] memory names = [
+            string("AntseedAuditorRoster"),
+            "AntseedAuditorRegistry",
             "AntseedVerificationRegistry",
             "AntseedVerificationRewards",
             "AntseedEpochBoundaries",
@@ -685,7 +704,7 @@ contract M005DeployVerificationModules is Script {
     function _validateGuardrails(AntseedVerificationRegistry.ModuleGuardrails memory g) private pure {
         require(g.minSellerCapBps <= BPS && g.minBuyerCapBps <= BPS, "M005: slot cap above 10000");
         require(
-            g.maxSellerBonusBps <= MAX_BONUS_BPS && g.maxBuyerBonusBps <= MAX_BONUS_BPS, "M005: slot bonus above 5000"
+            g.maxSellerBonusBps <= MAX_BONUS_BPS && g.maxBuyerBonusBps <= MAX_BONUS_BPS, "M005: slot bonus above 10000"
         );
     }
 

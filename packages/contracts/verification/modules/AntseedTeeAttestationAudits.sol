@@ -10,8 +10,9 @@ import { VerificationLib } from "../lib/VerificationLib.sol";
 /// @notice TEE attestation audits, a bonus-only verification module: auditors check a seller's
 ///         attestation off chain and confirm the level it proves in the current epoch.
 ///
-///         NODE: the seller node runs in a TEE on a measured image and signs as the seller.
-///         FULL_STACK: the upstream provider's GPUs are attested as well. NONE revokes: the seller
+///         NODE (Partial TEE): the seller node runs in a TEE on a measured image and signs as the
+///         seller (0 bonus by default — badge only). FULL_STACK (Full TEE): the upstream provider's
+///         GPUs are attested as well (+50% symmetric bonus by default). NONE revokes: the seller
 ///         turned its TEE off.
 ///
 ///         Any auditor that `auditorRegistry.canActAt(currentEpoch, ROLE_TEE_ATTESTATION)` may report,
@@ -36,25 +37,28 @@ import { VerificationLib } from "../lib/VerificationLib.sol";
 ///         skip the module until anyone (e.g. `A`) calls `verificationRegistry.syncActive(slot, agentId)`
 ///         to restore the bit.
 ///
-///         A confirmed level gives the seller `nodeSellerBonusBps` or `fullStackSellerBonusBps` for
-///         `validityEpochs` from the audited epoch, and buyers nothing. It never cuts points.
-///         Verifying an attestation costs no inference, so it earns no
-///         auditor credits.
+///         A confirmed level gives the seller and buyers a symmetric bonus of `nodeSellerBonusBps`
+///         (0 by default — Partial TEE is a badge only) or `fullStackSellerBonusBps` (5,000 bps /
+///         +50% by default for Full TEE) for `validityEpochs` from the audited epoch. Applying the
+///         bonus symmetrically preserves 1:1 buyer-to-seller points parity so captive-base audits
+///         still catch 100% captive Full-TEE sellers. It never cuts points. Verifying an
+///         attestation costs no inference, so it earns no auditor credits.
 ///
 ///         Parameter lifetimes: bonuses apply at once to every live attestation; `validityEpochs`
 ///         applies to confirmations from then on; a quorum change starts a new round (pending reports
-///         are dropped, live attestations stay). To pause TEE bonuses, disable the slot with
-///         `verificationRegistry.setModuleEnabled(slot, false)`: both bonuses stay positive, so live
-///         attestations keep their active bit and come back at once when the slot is re-enabled.
+///         are dropped, live attestations stay). If `nodeSellerBonusBps` is raised from 0 while
+///         agents already hold live NODE attestations without an active bit, call
+///         `verificationRegistry.syncActive(slot, agentId)`. To pause TEE bonuses, disable the slot
+///         with `verificationRegistry.setModuleEnabled(slot, false)`: live Full-TEE attestations keep
+///         their active bit and come back at once when the slot is re-enabled.
 ///
 ///         Auditor registry requirements: `payoutOfAt` is stable within an epoch, and
 ///         `revocationNonce()` never decreases.
 contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
     uint8 public constant MAX_VALIDITY_EPOCHS = 52;
     uint8 public constant MAX_QUORUM = 5;
-    /// @notice Bonuses are seller-only, so a seller earns up to `1 + bonus` points per point a buyer
-    ///         earns. Where captive-base audits flag a 90% captive share, keep the slot's seller
-    ///         guardrail at or below 1,000 bps (`1 / 1.10 = 90.90%`).
+    /// @notice Maximum TEE bonus in bps (50%). Applied symmetrically to seller and buyer points so
+    ///         captive-base audits retain 1:1 buyer-to-seller point parity at any bonus level.
     uint16 public constant MAX_BONUS_BPS = 5_000;
 
     enum TeeLevel {
@@ -75,8 +79,8 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
     uint32 private immutable _roleTee;
 
     // Packed with `verificationRegistry` into one slot.
-    uint16 public nodeSellerBonusBps = 500;
-    uint16 public fullStackSellerBonusBps = 1_000;
+    uint16 public nodeSellerBonusBps = 0;
+    uint16 public fullStackSellerBonusBps = 5_000;
     uint8 public validityEpochs = 2;
     uint8 public quorum = 2;
     /// @notice Bumped by every quorum change; part of `currentRound`.
@@ -140,9 +144,10 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
     //                        ADMIN
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @notice Both bonuses are positive, NODE gives at most what FULL_STACK gives, and FULL_STACK at
-    ///         most `MAX_BONUS_BPS`. Bonuses apply at once to live attestations, `validityEpochs_` to
-    ///         later confirmations, and a new `quorum_` starts a new round.
+    /// @notice NODE (Partial TEE) bonus may be 0 (badge only) and at most FULL_STACK; FULL_STACK
+    ///         (Full TEE) is positive and at most `MAX_BONUS_BPS`. Bonuses apply symmetrically and
+    ///         at once to live attestations, `validityEpochs_` to later confirmations, and a new
+    ///         `quorum_` starts a new round.
     function setParams(
         uint16 nodeSellerBonusBps_,
         uint16 fullStackSellerBonusBps_,
@@ -150,7 +155,7 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
         uint8 quorum_
     ) external onlyOwner {
         if (
-            nodeSellerBonusBps_ == 0 || nodeSellerBonusBps_ > fullStackSellerBonusBps_
+            fullStackSellerBonusBps_ == 0 || nodeSellerBonusBps_ > fullStackSellerBonusBps_
                 || fullStackSellerBonusBps_ > MAX_BONUS_BPS || validityEpochs_ == 0
                 || validityEpochs_ > MAX_VALIDITY_EPOCHS || quorum_ == 0 || quorum_ > MAX_QUORUM
         ) revert InvalidValue();
@@ -230,7 +235,9 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
         uint256 validUntil = epoch + validityEpochs;
         if (validUntil > type(uint40).max) revert InvalidValue();
         _latest[agentId] = TeeAttestation(owner, level, uint40(epoch), uint40(validUntil));
-        verificationRegistry.markActive(agentId);
+        if (level == TeeLevel.FULL_STACK || nodeSellerBonusBps != 0) {
+            verificationRegistry.markActive(agentId);
+        }
         emit TeeAttestationConfirmed(epoch, agentId, owner, level, imageDigest, uint40(validUntil), evidenceHash);
     }
 
@@ -242,9 +249,9 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
     function liveEffect(uint256 agentId) external view override returns (Effect memory) {
         TeeAttestation memory latest = _latest[agentId];
         if (!_isLive(agentId, latest)) return VerificationEffects.neutral();
-        return VerificationEffects.bonus(
-            latest.level == TeeLevel.FULL_STACK ? fullStackSellerBonusBps : nodeSellerBonusBps, 0
-        );
+        uint16 bonusBps = latest.level == TeeLevel.FULL_STACK ? fullStackSellerBonusBps : nodeSellerBonusBps;
+        if (bonusBps == 0) return VerificationEffects.neutral();
+        return VerificationEffects.symmetricBonus(bonusBps);
     }
 
     // ═══════════════════════════════════════════════════════════════════

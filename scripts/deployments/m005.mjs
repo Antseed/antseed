@@ -15,9 +15,9 @@ import { CONTRACTS_ROOT } from './runtime/paths.mjs';
 import { verificationOwner } from './m003.mjs';
 
 /**
- * M005: the V2 verification contracts (auditor registry, verification registry, V2 rewards, epoch
- * boundaries, PolicyV2 and the KBF, billing, captive-base and TEE modules), deployed from
- * `VERIFICATION_OWNER` at nonces N..N+8 and wired by their owner in the same broadcast.
+ * M005: the V2 verification contracts (auditor roster, auditor registry, verification registry, V2
+ * rewards, epoch boundaries, PolicyV2 and the KBF, billing, captive-base and TEE modules), deployed
+ * from `VERIFICATION_OWNER` at nonces N..N+9 and wired by their owner in the same broadcast.
  *
  * The checkpoint pins N, the owner, the baseline, the block hash store and the rewards shares at
  * the first run, so a resumed run always passes the ORIGINAL N to the script.
@@ -35,6 +35,7 @@ const TARGET = 'script/migrations/M005VerificationModules/Deploy.s.sol:M005Deplo
 
 /** Solidity contract name → ledger key, in deployment (nonce) order. */
 const CONTRACT_NAMES = {
+  AntseedAuditorRoster: 'auditorRoster',
   AntseedAuditorRegistry: 'auditorRegistry',
   AntseedVerificationRegistry: 'verificationRegistry',
   AntseedVerificationRewards: 'verificationRewards',
@@ -116,7 +117,8 @@ export function validateBaseline(canonical) {
 export function expectedConstructorArguments(config) {
   const modules = [config.auditorRegistryAddress, config.verificationRegistryAddress];
   return {
-    auditorRegistry: [config.emissionsGate, config.owner],
+    auditorRoster: [config.emissionsGate, config.owner],
+    auditorRegistry: [config.emissionsGate, config.auditorRosterAddress, config.owner],
     verificationRegistry: [config.emissionsGate, config.owner],
     verificationRewards: [config.emissionsGate, V2_MINTER_ID, config.owner],
     epochBoundaries: [config.emissionsGate, config.blockhashStore],
@@ -180,7 +182,7 @@ async function collectReceipts(context, checkpoint) {
   return combined;
 }
 
-/** The nine CREATE addresses from `owner` at nonces N..N+8. */
+/** The ten CREATE addresses from `owner` at nonces N..N+9. */
 function predictAddresses(rpcUrl, owner, deploymentNonce) {
   return Object.fromEntries(DEPLOYMENTS.map(([, field], offset) => {
     const address = cast(rpcUrl, ['compute-address', owner, '--nonce', String(deploymentNonce + offset)]).match(/0x[0-9a-fA-F]{40}/)?.[0];
@@ -197,6 +199,7 @@ export function wiringReads(checkpoint) {
   };
   const owned = { 'owner()(address)': checkpoint.owner, 'pendingOwner()(address)': ZERO };
   return {
+    auditorRoster: { 'emissionsGate()(address)': checkpoint.emissionsGate, ...owned },
     auditorRegistry: { 'emissionsGate()(address)': checkpoint.emissionsGate, ...owned },
     verificationRegistry: { 'emissionsGate()(address)': checkpoint.emissionsGate, ...owned },
     verificationRewards: { 'emissionsGate()(address)': checkpoint.emissionsGate, 'minterId()(bytes32)': V2_MINTER_ID, ...owned },

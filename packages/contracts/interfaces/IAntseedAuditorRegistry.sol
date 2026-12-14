@@ -2,8 +2,11 @@
 pragma solidity ^0.8.24;
 
 /// @notice One roster for every verification method. An auditor is an address with a role mask (any
-///         of the 32 bits) and an optional public profile. The reads take an epoch so a later
-///         registry can checkpoint roles and route payouts per epoch without any module changing.
+///         of the 32 bits) and an optional public profile. `AntseedAuditorRegistry`, the address every
+///         module asks, implements it by forwarding to the roster in charge of an epoch, and every roster
+///         behind it (`AntseedAuditorRoster`, a later enclave roster) implements it too. The reads take an
+///         epoch so a later roster can checkpoint roles and route payouts per epoch without any module
+///         changing.
 interface IAntseedAuditorRegistry {
     struct AuditorProfile {
         string name;

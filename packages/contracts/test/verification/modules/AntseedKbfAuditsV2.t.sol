@@ -145,7 +145,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         vm.expectRevert(AntseedKbfAuditsV2.NotAuditor.selector);
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
 
-        registry.setAuditorRoles(auditorA, 0);
+        roster.setAuditorRoles(auditorA, 0);
         vm.prank(auditorA);
         vm.expectRevert(AntseedKbfAuditsV2.NotAuditor.selector);
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
@@ -311,7 +311,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
     function test_round_suspensionDropsWaitingReports() public {
         _report(auditorA, DIFF);
         uint256 round = kbf.reportRound(agentId, SERVICE_A);
-        registry.setAuditorRoles(auditorD, 0);
+        roster.setAuditorRoles(auditorD, 0);
         assertEq(kbf.reportRound(agentId, SERVICE_A), round + 1);
         _report(auditorB, DIFF);
         assertEq(uint8(_verdict()), 0, "the report made before the suspension no longer counts");
@@ -482,7 +482,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
 
     function test_constructorRejectsGateMismatch() public {
         MockVerificationEmissionsGate otherGate = new MockVerificationEmissionsGate();
-        AntseedAuditorRegistry otherRegistry = new AntseedAuditorRegistry(address(otherGate), address(this));
+        AntseedAuditorRegistry otherRegistry = _newAuditorRegistry(address(otherGate));
         vm.expectRevert(AntseedVerificationModuleBase.GateMismatch.selector);
         new AntseedKbfAuditsV2(
             address(otherRegistry),
@@ -708,5 +708,115 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
             agentId, SERVICE_A, MODEL_A, NONE, DIFF, TOKENIZER, EPOCH, uint64(EPOCH + 2)
         );
         _reportChecks(auditorB, TOKENIZER);
+    }
+
+    // ── undetermined penalty ─────────────────────────────────────────
+
+    function test_undeterminedPenalty_defaultZeroIsNeutralAndTracksCount() public {
+        assertEq(kbf.penaltyBpsPerUndeterminedSq(), 0);
+        _report(auditorA, SAME);
+        _submit(auditorA, MODEL_A, _one(agentId, SERVICE_B, UNDETERMINED));
+        assertEq(kbf.undeterminedCount(agentId), 1);
+        assertTrue(kbf.isModelVerified(agentId), "neutral UNDETERMINED does not break SAME verification");
+        IVerificationModule.Effect memory e = _effect();
+        assertEq(e.sellerCapBps, BPS);
+        assertEq(e.sellerBonusBps, 200);
+        assertEq(e.flags, 0);
+
+        // Expires with validityEpochs just like SAME and DIFF.
+        _enterEpoch(EPOCH + 2, 0);
+        assertEq(kbf.undeterminedCount(agentId), 0);
+    }
+
+    function test_undeterminedPenalty_ownerOnlyAndValidated() public {
+        vm.prank(auditorA);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, auditorA));
+        kbf.setUndeterminedPenalty(400);
+
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        kbf.setUndeterminedPenalty(10_001);
+        assertEq(kbf.penaltyBpsPerUndeterminedSq(), 0);
+
+        vm.expectEmit(false, false, false, true, address(kbf));
+        emit AntseedKbfAuditsV2.UndeterminedPenaltySet(400);
+        kbf.setUndeterminedPenalty(400);
+        assertEq(kbf.penaltyBpsPerUndeterminedSq(), 400);
+    }
+
+    function test_undeterminedPenalty_quadraticFaultLikeDiffAndStacksWithDiff() public {
+        kbf.setUndeterminedPenalty(400);
+        _submit(auditorA, MODEL_A, _one(agentId, SERVICE_A, UNDETERMINED));
+        assertEq(kbf.undeterminedCount(agentId), 1);
+        assertFalse(kbf.isModelVerified(agentId));
+        IVerificationModule.Effect memory e = _effect();
+        assertEq(e.sellerCapBps, BPS - 400);
+        assertEq(e.buyerCapBps, BPS - 400);
+        assertEq(e.sellerBonusBps, 0);
+        assertEq(e.flags & 1, 1, "fault flag wipes bonuses");
+
+        // Second UNDETERMINED scales quadratically (2^2 * 400 = 1,600 bps).
+        _submit(auditorA, MODEL_A, _one(agentId, SERVICE_B, UNDETERMINED));
+        assertEq(kbf.undeterminedCount(agentId), 2);
+        assertEq(_effect().sellerCapBps, BPS - 1_600);
+
+        // Replacing SERVICE_B with DIFF stacks both quadratic penalties (1^2 * 400 + 1^2 * 400 = 800 bps).
+        _submit(auditorA, MODEL_A, _one(agentId, SERVICE_B, DIFF));
+        _submit(auditorB, MODEL_A, _one(agentId, SERVICE_B, DIFF));
+        assertEq(kbf.undeterminedCount(agentId), 1);
+        assertEq(_effect().sellerCapBps, BPS - 800);
+
+        // Buyer penalty share and saturation match DIFF.
+        kbf.setEffectParams(200, 5_000, 5_000, 5_000);
+        kbf.setUndeterminedPenalty(6_000);
+        e = _effect();
+        assertEq(e.sellerCapBps, 0, "saturates at zero");
+        assertEq(e.buyerCapBps, BPS / 2, "buyers take half the penalty");
+
+        // Setting penalty back to 0 restores neutrality on UNDETERMINED immediately.
+        bytes32[] memory toClear = new bytes32[](1);
+        toClear[0] = SERVICE_B;
+        kbf.clearModelServiceStatuses(agentId, toClear);
+        kbf.setUndeterminedPenalty(0);
+        assertEq(_effect().sellerCapBps, BPS);
+        assertEq(_effect().flags, 0);
+    }
+
+    function test_undeterminedPenalty_quorumReplacementAndRoundReset() public {
+        kbf.setRequiredReports(UNDETERMINED, 2);
+        kbf.setDiffReplacementReports(2);
+        kbf.setUndeterminedPenalty(400);
+
+        uint256 roundBefore = kbf.reportRound(agentId, SERVICE_A);
+        _report(auditorA, UNDETERMINED);
+        assertEq(uint8(_verdict()), uint8(NONE), "needs 2 reports");
+        _report(auditorB, UNDETERMINED);
+        assertEq(uint8(_verdict()), uint8(UNDETERMINED));
+        assertEq(kbf.reportRound(agentId, SERVICE_A), roundBefore + 1, "entering penalized UNDETERMINED moves round");
+        assertEq(_effect().sellerCapBps, BPS - 400);
+
+        // Replacing penalized UNDETERMINED with SAME requires diffReplacementReports (2).
+        _report(auditorA, SAME);
+        assertEq(uint8(_verdict()), uint8(UNDETERMINED), "one SAME cannot clear penalized UNDETERMINED");
+        _report(auditorB, SAME);
+        assertEq(uint8(_verdict()), uint8(SAME));
+        assertEq(kbf.undeterminedCount(agentId), 0);
+        assertEq(kbf.reportRound(agentId, SERVICE_A), roundBefore + 2, "leaving penalized UNDETERMINED moves round");
+        assertEq(_effect().sellerCapBps, BPS);
+        assertEq(_effect().sellerBonusBps, 200);
+        assertTrue(kbf.isModelVerified(agentId));
+    }
+
+    function test_undeterminedPenalty_ownerClearResetsCountAndPenalty() public {
+        kbf.setUndeterminedPenalty(400);
+        _report(auditorA, UNDETERMINED);
+        assertEq(kbf.undeterminedCount(agentId), 1);
+        assertEq(_effect().sellerCapBps, BPS - 400);
+
+        bytes32[] memory services = new bytes32[](1);
+        services[0] = SERVICE_A;
+        kbf.clearModelServiceStatuses(agentId, services);
+        assertEq(kbf.undeterminedCount(agentId), 0);
+        assertEq(_effect().sellerCapBps, BPS);
+        assertEq(_effect().flags, 0);
     }
 }

@@ -180,7 +180,7 @@ test('V2 verification end to end: KBF V2, billing bits 0..4, grace, captive base
     await scenario('captive-base audits under the default clocks: a claimable epoch is still audited, once, with its bad agents', async () => {
       await captiveDefaultClocksScenario(world)
     })
-    await scenario('TEE attestations: NODE confirmed by two auditors, lost on an owner transfer, revoked by NONE', async () => {
+    await scenario('TEE attestations: Full TEE (+50% symmetric) lost on owner transfer, Partial TEE (badge-only) revoked by NONE', async () => {
       await teeScenario(world)
     })
     await scenario('permissionless duties go round three auditors: the primary first, number two at 50%, number three at 75%', async () => {
@@ -251,8 +251,9 @@ async function setUpWorld(input: {
   })
   const at = (offset: number) => getCreateAddress({ from: deployer.address, nonce: nonce + offset })
   const addresses: VerificationV2Addresses = {
-    auditorRegistry: at(0), verificationRegistry: at(1), verificationRewards: at(2), epochBoundaries: at(3),
-    verificationPointsPolicyV2: at(4), kbfAuditsV2: at(5), billingAudits: at(6), captiveBaseAudits: at(7), teeAttestationAudits: at(8),
+    // N is the auditor roster, which the suite finds through the registry (`backendAt`).
+    auditorRegistry: at(1), verificationRegistry: at(2), verificationRewards: at(3), epochBoundaries: at(4),
+    verificationPointsPolicyV2: at(5), kbfAuditsV2: at(6), billingAudits: at(7), captiveBaseAudits: at(8), teeAttestationAudits: at(9),
   }
   runForge(['script', 'script/DeployLocalFull.s.sol', '--sig', 'wireVerificationV2()'], rpcUrl, local.LOCAL_DEPLOYER_KEY, directory, toolHome, {
     EMISSIONS_GATE: chain['emissionsGateAddress']!,
@@ -451,7 +452,7 @@ async function dropsScenario(world: World): Promise<void> {
   const { suite, sellers, auditors, provider } = world
   const [a1] = auditors as [Auditor]
   const payout = testWallet().address
-  await send(new Contract(world.addresses.auditorRegistry, ['function setAuditorPayout(address auditor, address newPayout)'], a1.wallet).getFunction('setAuditorPayout')(a1.wallet.address, payout), provider)
+  await send(new Contract(await suite.auditorRegistry.backendAt(0), ['function setAuditorPayout(address auditor, address newPayout)'], a1.wallet).getFunction('setAuditorPayout')(a1.wallet.address, payout), provider)
   const previous = await suite.registry.currentEpoch()
   await warpTo(provider, Number(await suite.registry.epochStartTime(previous + 1n)) + 2 * GRACE_SECONDS)
   const epoch = previous + 1n
@@ -495,7 +496,8 @@ async function standaloneExcessivePriceScenario(world: World): Promise<void> {
   const priced = sellers[1]!
   // `priced` gets 100% of its own settled volume from MODEL, while another seller dominates network volume on OTHER_MODEL.
   await settleUsage(world, testWallet(), priced.wallet, 100_000n, [MODEL])
-  await settleUsage(world, testWallet(), sellers[2]!.wallet, 2_000_000n, [OTHER_MODEL])
+  // 2 USDC in two channels: a first reserve is capped at 1 USDC (`FIRST_SIGN_CAP` in AntseedChannels).
+  for (let i = 0; i < 2; i += 1) await settleUsage(world, testWallet(), sellers[2]!.wallet, 1_000_000n, [OTHER_MODEL])
   const previous = await suite.registry.currentEpoch()
   await warpTo(provider, Number(await suite.registry.epochStartTime(previous + 1n)) + 2 * GRACE_SECONDS)
   const epoch = previous + 1n
@@ -531,7 +533,8 @@ async function excessivePriceScenario(world: World): Promise<void> {
   const priced = sellers[1]!
   // Last epoch: `priced` had >20% of its own settled volume on MODEL (100% here), while network volume is mostly OTHER_MODEL.
   await settleUsage(world, testWallet(), priced.wallet, 100_000n, [MODEL])
-  await settleUsage(world, testWallet(), sellers[2]!.wallet, 2_000_000n, [OTHER_MODEL])
+  // 2 USDC in two channels: a first reserve is capped at 1 USDC (`FIRST_SIGN_CAP` in AntseedChannels).
+  for (let i = 0; i < 2; i += 1) await settleUsage(world, testWallet(), sellers[2]!.wallet, 1_000_000n, [OTHER_MODEL])
   const previous = await suite.registry.currentEpoch()
   await warpTo(world.provider, Number(await suite.registry.epochStartTime(previous + 1n)) + 2 * GRACE_SECONDS)
   const epoch = await suite.registry.currentEpoch()
@@ -724,16 +727,19 @@ async function captiveDefaultClocksScenario(world: World): Promise<void> {
 }
 
 /**
- * NODE from two auditors is confirmed; an owner transfer ends it; an inconclusive check (the seller unreachable) sends
- * nothing; two NONE reports from failed quotes revoke another agent's.
+ * FULL_STACK from two auditors gives a +50% symmetric bonus and an owner transfer ends it; NODE is confirmed as a
+ * badge-only attestation (0% bonus); an inconclusive check (the seller unreachable) sends nothing; two NONE reports
+ * from failed quotes revoke it.
  */
 async function teeScenario(world: World): Promise<void> {
   const { suite, sellers, auditors } = world
   const [a1, a2] = auditors as [Auditor, Auditor]
   const digest = `0x${'ab'.repeat(32)}`
   const node = join(world.directory, 'tee-node.json')
+  const fullStack = join(world.directory, 'tee-full-stack.json')
   const none = join(world.directory, 'tee-none.json')
-  await writeFile(node, JSON.stringify({ level: 1, imageDigest: digest, reason: 'node attestation verified' }))
+  await writeFile(node, JSON.stringify({ level: 1, imageDigest: digest, reason: 'partial TEE (node) attestation verified' }))
+  await writeFile(fullStack, JSON.stringify({ level: 2, imageDigest: digest, reason: 'full TEE attestation verified' }))
   const unreachable = join(world.directory, 'tee-unreachable.json')
   await writeFile(none, JSON.stringify({ level: 0, imageDigest: null, reason: 'TCB status not acceptable: OutOfDate', inconclusive: false }))
   await writeFile(unreachable, JSON.stringify({ level: 0, imageDigest: null, reason: 'attestation request failed: peer unreachable', inconclusive: true }))
@@ -743,21 +749,36 @@ async function teeScenario(world: World): Promise<void> {
     return result
   }
   const [moved, revoked] = [sellers[3]!, sellers[4]!]
-  for (const agent of [moved, revoked]) {
-    attest(a1, agent.agentId, node)
-    assert.equal(await suite.tee.isTeeVerified(agent.agentId), false, 'one report is below the quorum of two')
-    attest(a2, agent.agentId, node)
-    assert.equal(await suite.tee.isTeeVerified(agent.agentId), true)
-    const latest = await suite.tee.latestAttestation(agent.agentId)
-    assert.equal(Number(latest.level), 1)
-    assert.equal(latest.owner, agent.wallet.address)
-  }
-  const { sellerBps: teeSeller } = await suite.registry.settlementMultipliers(moved.agentId)
-  assert.ok(Number(teeSeller) > 10_000, 'a live NODE attestation is a seller bonus')
+  // Full TEE: +50% symmetric bonus for seller and buyers.
+  attest(a1, moved.agentId, fullStack)
+  assert.equal(await suite.tee.isTeeVerified(moved.agentId), false, 'one report is below the quorum of two')
+  attest(a2, moved.agentId, fullStack)
+  assert.equal(await suite.tee.isTeeVerified(moved.agentId), true)
+  const fullLatest = await suite.tee.latestAttestation(moved.agentId)
+  assert.equal(Number(fullLatest.level), 2)
+  assert.equal(fullLatest.owner, moved.wallet.address)
+  const { sellerBps: fullSeller, buyerBps: fullBuyer } = await suite.registry.settlementMultipliers(moved.agentId)
+  assert.equal(Number(fullSeller), 15_000, 'Full TEE gives a +50% seller bonus')
+  assert.equal(Number(fullBuyer), 15_000, 'Full TEE gives a +50% buyer bonus symmetrically')
+
+  // Partial TEE (NODE): verified badge only, no points bonus.
+  attest(a1, revoked.agentId, node)
+  assert.equal(await suite.tee.isTeeVerified(revoked.agentId), false, 'one report is below the quorum of two')
+  attest(a2, revoked.agentId, node)
+  assert.equal(await suite.tee.isTeeVerified(revoked.agentId), true)
+  const nodeLatest = await suite.tee.latestAttestation(revoked.agentId)
+  assert.equal(Number(nodeLatest.level), 1)
+  assert.equal(nodeLatest.owner, revoked.wallet.address)
+  const { sellerBps: nodeSeller, buyerBps: nodeBuyer } = await suite.registry.settlementMultipliers(revoked.agentId)
+  assert.equal(Number(nodeSeller), 10_000, 'Partial TEE (NODE) is badge-only with 0% seller bonus')
+  assert.equal(Number(nodeBuyer), 10_000, 'Partial TEE (NODE) is badge-only with 0% buyer bonus')
 
   // The agent changes hands: the attestation was of the old owner.
   await send(new Contract(world.chain['identityRegistryAddress']!, ['function transferAgent(uint256 agentId, address to)'], moved.wallet).getFunction('transferAgent')(moved.agentId, testWallet().address), world.provider)
   assert.equal(await suite.tee.isTeeVerified(moved.agentId), false)
+  const { sellerBps: afterTransferSeller, buyerBps: afterTransferBuyer } = await suite.registry.settlementMultipliers(moved.agentId)
+  assert.equal(Number(afterTransferSeller), 10_000)
+  assert.equal(Number(afterTransferBuyer), 10_000)
 
   const skipped = attest(a1, revoked.agentId, unreachable)
   assert.match(skipped.output, /the check was inconclusive, so nothing is reported/)
@@ -871,7 +892,7 @@ async function rewardsScenario(world: World): Promise<void> {
   const { suite, sellers, auditors, provider } = world
   const [a1, a2] = auditors as [Auditor, Auditor]
   const payout = testWallet().address
-  await send(new Contract(world.addresses.auditorRegistry, ['function setAuditorPayout(address auditor, address newPayout)'], a1.wallet).getFunction('setAuditorPayout')(a1.wallet.address, payout), provider)
+  await send(new Contract(await suite.auditorRegistry.backendAt(0), ['function setAuditorPayout(address auditor, address newPayout)'], a1.wallet).getFunction('setAuditorPayout')(a1.wallet.address, payout), provider)
   const startEpoch = await suite.registry.currentEpoch()
   await warpTo(provider, Number(await suite.registry.epochStartTime(startEpoch + 1n)) + 2 * GRACE_SECONDS)
   const epoch = startEpoch + 1n

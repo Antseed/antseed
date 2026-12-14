@@ -5,6 +5,7 @@ import { ErrorFragment, EventFragment, FunctionFragment, Interface, type Fragmen
 import { describe, expect, it } from 'vitest';
 import {
   AUDITOR_REGISTRY_ABI,
+  AUDITOR_ROSTER_ABI,
   AUDITOR_ROLE,
   BILLING_AUDITS_ABI,
   BILLING_CHECK,
@@ -30,6 +31,7 @@ const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'veri
 
 const CLIENTS: Array<[string, readonly string[], string]> = [
   ['AntseedAuditorRegistry', AUDITOR_REGISTRY_ABI, 'auditor-registry-client.ts'],
+  ['AntseedAuditorRoster', AUDITOR_ROSTER_ABI, 'auditor-registry-client.ts'],
   ['AntseedVerificationRegistry', VERIFICATION_REGISTRY_ABI, 'verification-registry-client.ts'],
   ['AntseedVerificationPointsPolicyV2', VERIFICATION_POINTS_POLICY_V2_ABI, 'verification-registry-client.ts'],
   ['AntseedVerificationRewards', VERIFICATION_REWARDS_ABI, 'verification-rewards-client.ts'],
@@ -110,11 +112,13 @@ describe('V2 verification client ABIs match the contracts', () => {
   it('role and check-bit constants are the contract values', () => {
     // Both are compile-time constants (BillingCodes is internal), so they are read from the source.
     const contracts = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'contracts');
-    const registry = readFileSync(join(contracts, 'verification', 'AntseedAuditorRegistry.sol'), 'utf8');
-    for (const [name, value] of Object.entries(AUDITOR_ROLE)) {
-      const match = new RegExp(`ROLE_${name} = 1 << (\\d+);`).exec(registry);
-      expect(match, `ROLE_${name}`).not.toBeNull();
-      expect(1 << Number(match![1])).toBe(value);
+    for (const file of ['AntseedAuditorRegistry.sol', 'AntseedAuditorRoster.sol']) {
+      const source = readFileSync(join(contracts, 'verification', file), 'utf8');
+      for (const [name, value] of Object.entries(AUDITOR_ROLE)) {
+        const match = new RegExp(`ROLE_${name} = 1 << (\\d+);`).exec(source);
+        expect(match, `${file} ROLE_${name}`).not.toBeNull();
+        expect(1 << Number(match![1])).toBe(value);
+      }
     }
     const billing = readFileSync(join(contracts, 'verification', 'modules', 'AntseedBillingAudits.sol'), 'utf8');
     for (const [name, value] of Object.entries(BILLING_CHECK)) {

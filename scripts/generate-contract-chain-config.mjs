@@ -242,8 +242,10 @@ export function renderNetwork(record, recognizedUsageDeployment = null) {
   if (record.contracts.kbfAudits?.deploymentBlock != null) {
     values.verificationDeployBlock = record.contracts.kbfAudits.deploymentBlock;
   }
-  if (record.contracts.auditorRegistry?.deploymentBlock != null) {
-    values.verificationV2DeployBlock = record.contracts.auditorRegistry.deploymentBlock;
+  // The roster deploys first (nonce N), so its block is the floor of every V2 event.
+  const verificationV2First = record.contracts.auditorRoster ?? record.contracts.auditorRegistry;
+  if (verificationV2First?.deploymentBlock != null) {
+    values.verificationV2DeployBlock = verificationV2First.deploymentBlock;
   }
   if (recognizedUsageDeployment) {
     const contracts = Object.fromEntries(Object.entries(recognizedUsageDeployment.contracts)

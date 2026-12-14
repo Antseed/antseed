@@ -2719,7 +2719,7 @@ test('M005 never leaves Base mainnet without a block hash store by default', () 
   assert.throws(() => resolveBlockhashStore(context({}), { EPOCH_BOUNDARIES_BLOCKHASH_STORE: 'nope' }), /must be an address/);
 });
 
-test('M005 activation records the nine contracts and renders them into chain config', () => {
+test('M005 activation records the ten contracts and renders them into chain config', () => {
   const baseline = { chainId: 8453, network: 'base-mainnet', release: '004-legacy-emissions-lock', contracts: {
     registry: { address: ADDRESS.registry }, kbfAudits: { address: M003.kbf },
   }, verificationConfiguration: { verificationRegistry: { kbfAddress: M003.kbf } } };
