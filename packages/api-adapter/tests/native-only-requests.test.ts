@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { detectRequestServiceApiProtocol, selectTargetProtocolForRequest, transformRequest, untranslatableRequest } from '../src/index.js';
+import { detectRequestServiceApiProtocol, selectTargetProtocolForRequest, transformRequest, transformRequestWithOutcome, untranslatableRequest } from '../src/index.js';
 
 const paths = {
   'openai-responses': '/v1/responses',
@@ -23,6 +23,7 @@ function bodyOf(result: ReturnType<typeof transformRequest>): Record<string, unk
   expect(result).not.toBeNull();
   return JSON.parse(new TextDecoder().decode(result?.request.body)) as Record<string, unknown>;
 }
+const translate = (from: Protocol, fields: Record<string, unknown>, to: Protocol) => bodyOf(transformRequest(request(from, fields), { from, to }));
 
 const grammar = { type: 'grammar', syntax: 'lark', definition: 'start: "ok"' };
 const file = { type: 'input_file', file_id: 'file_a' };
@@ -37,6 +38,13 @@ const image = { type: 'image', source: { type: 'url', url: 'https://example.com/
 const fn = { type: 'function', name: 'read', parameters: { type: 'object' } };
 const chatFn = { type: 'function', function: { name: 'read', parameters: { type: 'object' } } };
 const schema = { type: 'json_schema', json_schema: { name: 'answer', schema: { type: 'object' } } };
+const messagesFn = { name: 'read', input_schema: { type: 'object' } };
+const hostedSearch = { type: 'web_search_20250305', name: 'web_search' };
+/** A finished tool turn in Chat history: the assistant's call and its result. */
+const chatToolTurn = (call: Record<string, unknown>) => [
+  ...user('write it'), { role: 'assistant', content: null, tool_calls: [call] }, { role: 'tool', tool_call_id: 'call_a', content: 'ok' },
+];
+const customCallHistory = chatToolTurn({ id: 'call_a', type: 'custom', custom: { name: 'write', input: 'freeform text' } });
 const cases: [Protocol, string, Record<string, unknown>][] = [
   // Stored state the target cannot see.
   [responses, 'previous_response_id', { previous_response_id: 'resp_a' }],
@@ -89,6 +97,10 @@ const cases: [Protocol, string, Record<string, unknown>][] = [
   [chat, 'messages', { messages: [{ role: 'tool', tool_call_id: 'a', content: [{ type: 'image_url', image_url: { url: 'https://example.com/a.png' } }] }] }],
   [chat, 'messages', { messages: user([{ type: 'input_audio', input_audio: { data: 'UklGRg==', format: 'wav' } }]) }],
   [chat, 'messages', { messages: [...user('hi'), { role: 'assistant', audio: { id: 'audio_a' } }] }],
+  // A historical custom tool call loses its name and freeform input, declared tool or not.
+  [chat, 'messages', { messages: customCallHistory }],
+  [chat, 'messages', { messages: customCallHistory, tools: [chatFn] }],
+  [chat, 'messages', { messages: chatToolTurn({ id: 'call_a', custom: { name: 'write', input: 'freeform text' } }) }],
   [chat, 'n', { n: 2 }],
   [chat, 'tools', { tools: [{ type: 'custom', custom: { name: 'write', format: grammar } }] }],
   [chat, 'tools', { tools: [{ type: 'custom', custom: { name: 'write' } }] }],
@@ -168,6 +180,113 @@ describe('native-only requests', () => {
       if (to !== messages) expect(untranslatableRequest(messages, to, request(messages, { messages: messagesTool }))).toBeNull();
       if (to !== responses) expect(untranslatableRequest(responses, to, request(responses, { tools: [fn], tool_choice: { type: 'function', name: 'read' } }))).toBeNull();
     }
+  });
+
+  it('translates historical function tool calls, declared or not', () => {
+    const history = chatToolTurn({ id: 'call_a', type: 'function', function: { name: 'read', arguments: '{}' } });
+    for (const fields of [{ messages: history }, { messages: history, tools: [chatFn] }]) {
+      for (const to of [responses, messages]) {
+        expect(untranslatableRequest(chat, to, request(chat, fields))).toBeNull();
+        expect(transformRequest(request(chat, fields), { from: chat, to })).not.toBeNull();
+      }
+    }
+  });
+
+  // The same tool choice in each API: Chat, Responses, Messages.
+  it.each([
+    [undefined, undefined, undefined],
+    ['auto', 'auto', { type: 'auto' }],
+    ['required', 'required', { type: 'any' }],
+    [{ type: 'function', function: { name: 'read' } }, { type: 'function', name: 'read' }, { type: 'tool', name: 'read' }],
+  ] as const)('preserves a one-call limit between every pair of APIs (%#)', (chatChoice, responsesChoice, messagesChoice) => {
+    const limitedMessagesChoice = { ...(messagesChoice ?? { type: 'auto' }), disable_parallel_tool_use: true };
+    const fromChat = { tools: [chatFn], tool_choice: chatChoice, parallel_tool_calls: false };
+    const fromResponses = { tools: [fn], tool_choice: responsesChoice, parallel_tool_calls: false };
+    const expectLimited = (body: Record<string, unknown>, choice: unknown) => {
+      expect(body.tool_choice).toEqual(choice);
+      expect(body.parallel_tool_calls).toBe(false);
+    };
+    expectLimited(translate(chat, fromChat, responses), responsesChoice);
+    expectLimited(translate(responses, fromResponses, chat), chatChoice);
+    for (const [from, fields] of [[chat, fromChat], [responses, fromResponses]] as const) {
+      const body = translate(from, fields, messages);
+      expect(body.tool_choice).toEqual(limitedMessagesChoice);
+      expect(body).not.toHaveProperty('parallel_tool_calls');
+    }
+    // An omitted Messages choice cannot carry the limit, so the source says `auto`.
+    const fromMessages = { tools: [messagesFn], tool_choice: limitedMessagesChoice };
+    expectLimited(translate(messages, fromMessages, chat), chatChoice ?? 'auto');
+    expectLimited(translate(messages, fromMessages, responses), responsesChoice ?? 'auto');
+  });
+
+  it('preserves a Messages one-call limit over the server tools the hub keeps', () => {
+    for (const fields of [
+      { tools: [hostedSearch], tool_choice: { type: 'auto', disable_parallel_tool_use: true } },
+      { tools: [messagesFn, hostedSearch], tool_choice: { type: 'tool', name: 'read', disable_parallel_tool_use: true } },
+    ]) {
+      for (const to of [chat, responses]) expect(translate(messages, fields, to)).toMatchObject({ parallel_tool_calls: false });
+    }
+  });
+
+  it.each([
+    [chat, {}], [chat, { tools: [] }],
+    [responses, {}], [responses, { tools: [] }], [responses, { tools: [{ type: 'web_search' }] }],
+    [messages, {}], [messages, { tools: [] }],
+  ] as const)('sends no tools, choice or limit when %s has no callable tool (%#)', (from, fields) => {
+    const limit = from === messages ? { tool_choice: { type: 'auto', disable_parallel_tool_use: true } } : { parallel_tool_calls: false };
+    for (const to of protocols) {
+      if (to === from) continue;
+      const body = translate(from, { ...fields, ...limit }, to);
+      for (const field of ['tools', 'tool_choice', 'parallel_tool_calls']) expect(body).not.toHaveProperty(field);
+    }
+  });
+
+  it('keeps `none` without a limit, and adds none for a limit the client did not set', () => {
+    for (const [from, fields] of [
+      [chat, { tools: [chatFn], tool_choice: 'none', parallel_tool_calls: false }],
+      [responses, { tools: [fn], tool_choice: 'none', parallel_tool_calls: false }],
+      [messages, { tools: [messagesFn], tool_choice: { type: 'none', disable_parallel_tool_use: true } }],
+    ] as const) {
+      for (const to of protocols) {
+        if (to === from) continue;
+        const body = translate(from, fields, to);
+        expect(body.tool_choice).toEqual(to === messages ? { type: 'none' } : 'none');
+        expect(body).not.toHaveProperty('parallel_tool_calls');
+      }
+    }
+    for (const [from, fields] of [
+      [chat, { tools: [chatFn], parallel_tool_calls: true }],
+      [responses, { tools: [fn], parallel_tool_calls: true }],
+      [messages, { tools: [messagesFn], tool_choice: { type: 'auto', disable_parallel_tool_use: false } }],
+    ] as const) {
+      for (const to of protocols) {
+        if (to === from) continue;
+        const body = translate(from, fields, to);
+        expect(body).not.toHaveProperty('parallel_tool_calls');
+        expect(body.tool_choice).toEqual(from === messages ? 'auto' : undefined);
+      }
+    }
+  });
+
+  it('says whether a request is refused, transformed or cannot be transformed', () => {
+    const pair = { from: responses, to: chat } as const;
+    const empty = new Uint8Array();
+    const invalid = new TextEncoder().encode('{not json');
+    const req = request(responses, {});
+    // Path and method refusals hold whatever the body is.
+    expect(transformRequestWithOutcome({ ...req, path: '/v1/responses/compact', body: empty }, pair))
+      .toMatchObject({ kind: 'native-only', refusal: { code: 'native_protocol_required', param: 'path' } });
+    expect(transformRequestWithOutcome({ ...req, method: 'GET', body: invalid }, pair))
+      .toMatchObject({ kind: 'native-only', refusal: { param: 'method' } });
+    expect(transformRequestWithOutcome(request(responses, { previous_response_id: 'resp_a' }), pair))
+      .toMatchObject({ kind: 'native-only', refusal: { param: 'previous_response_id' } });
+    // A generation POST whose body is no JSON object is not refused: it just cannot be transformed.
+    expect(transformRequestWithOutcome({ ...req, body: invalid }, pair)).toEqual({ kind: 'unavailable' });
+    expect(transformRequestWithOutcome({ ...req, body: empty }, pair)).toEqual({ kind: 'unavailable' });
+    const transformed = transformRequestWithOutcome(req, pair);
+    expect(transformed.kind === 'transformed' && transformed.result.request.path).toBe(paths[chat]);
+    const native = transformRequestWithOutcome(req, { from: responses, to: responses });
+    expect(native.kind === 'transformed' && native.result.request).toBe(req);
   });
 
   it('reads the shorthand item reference only among top-level input items', () => {

@@ -641,6 +641,11 @@ export function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+/** OpenAI replaced Chat's `max_tokens` with `max_completion_tokens`; when a client sends both, the newer field wins. */
+export function chatOutputTokenField(body: Record<string, unknown>): 'max_completion_tokens' | 'max_tokens' {
+  return typeof body.max_completion_tokens === 'number' ? 'max_completion_tokens' : 'max_tokens';
+}
+
 function toStringContentBlock(block: Record<string, unknown>): string {
   if ((block.type === 'text' || block.type === 'input_text') && typeof block.text === 'string') {
     return block.text;

@@ -1,5 +1,5 @@
 import type { SerializedHttpRequest, ServiceApiProtocol } from './types.js';
-import { isNonEmptyString, parseJsonObject } from './utils.js';
+import { chatOutputTokenField, isNonEmptyString, parseJsonObject } from './utils.js';
 
 export interface UntranslatableRequest {
   code: 'native_protocol_required';
@@ -47,6 +47,8 @@ function anthropicContentDropped(content: Fields[]): boolean {
 /** Chat: content keeps text and images; a tool message keeps only its text (`textFromContent`). */
 function chatMessageDropped(message: Fields): boolean {
   if (message.role === 'assistant' && record(message.audio) && isNonEmptyString(message.audio.id)) return true;
+  // The hub reads only `function` from a call: a custom call's freeform input is lost, declared tool or not.
+  if (message.role === 'assistant' && records(message.tool_calls).some(call => call.type === 'custom' || !record(call.function))) return true;
   const parts = records(message.content);
   if (parts.some(part => part.type === 'file' || part.type === 'input_audio')) return true;
   return message.role === 'tool' && Array.isArray(message.content)
@@ -147,8 +149,7 @@ function unsupportedParameter(from: ServiceApiProtocol, body: Fields): string | 
   if (!messages && body.store === true) return 'store';
   if (!messages && typeof body.top_logprobs === 'number' && body.top_logprobs > 0) return 'top_logprobs';
   // The limit the source normalizer reads. A zero limit has no valid equivalent on any target.
-  const limit = responses ? 'max_output_tokens'
-    : !messages && typeof body.max_completion_tokens === 'number' ? 'max_completion_tokens' : 'max_tokens';
+  const limit = responses ? 'max_output_tokens' : messages ? 'max_tokens' : chatOutputTokenField(body);
   if (body[limit] === 0) return limit;
   const conversation = responses ? 'input' : 'messages';
   if (hasNativeOnlyContent(from, body[conversation])) return conversation;

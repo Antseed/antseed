@@ -1,4 +1,4 @@
-import { GENERATION_PATHS, untranslatableRequest } from './untranslatable.js';
+import { GENERATION_PATHS, untranslatableRequest, type UntranslatableRequest } from './untranslatable.js';
 import type { SerializedHttpRequest, ServiceApiProtocol } from './types.js';
 import {
   normalizeAnthropicMessagesRequestBody,
@@ -88,16 +88,33 @@ const REQUEST_RENDERERS: Partial<Record<ServiceApiProtocol, RequestRenderer>> = 
   ),
 };
 
+export type ServiceApiRequestTransformOutcome =
+  | { kind: 'transformed'; result: ServiceApiRequestTransformResult }
+  | { kind: 'native-only'; refusal: UntranslatableRequest }
+  | { kind: 'unavailable' };
+
 export function transformRequest(
   request: SerializedHttpRequest,
   options: ServiceApiRequestTransformOptions,
 ): ServiceApiRequestTransformResult | null {
+  const outcome = transformRequestWithOutcome(request, options);
+  return outcome.kind === 'transformed' ? outcome.result : null;
+}
+
+/** Like `transformRequest`, but says whether a request is refused (native-only) or merely cannot be transformed. */
+export function transformRequestWithOutcome(
+  request: SerializedHttpRequest,
+  options: ServiceApiRequestTransformOptions,
+): ServiceApiRequestTransformOutcome {
   const normalize = REQUEST_NORMALIZERS[options.from];
   const path = GENERATION_PATHS[options.to];
-  if (!normalize || !path) return null;
+  if (!normalize || !path) return { kind: 'unavailable' };
 
   const body = parseJsonObject(request.body);
-  if (!body || untranslatableRequest(options.from, options.to, request, body)) return null;
+  // Path and method refusals hold even for an empty or malformed body.
+  const refusal = untranslatableRequest(options.from, options.to, request, body);
+  if (refusal) return { kind: 'native-only', refusal };
+  if (!body) return { kind: 'unavailable' };
 
   const normalized = normalize(body);
   const streamRequested = options.streamRequested ?? normalized.stream;
@@ -106,15 +123,18 @@ export function transformRequest(
       ? repairLegacyResponsesItemIds(body)
       : null;
     return {
-      request: repairedBody ? { ...request, body: encodeJson(repairedBody) } : request,
-      streamRequested,
-      requestedModel: normalized.model,
-      includeReasoning: requestsReasoningState(options.from, body),
+      kind: 'transformed',
+      result: {
+        request: repairedBody ? { ...request, body: encodeJson(repairedBody) } : request,
+        streamRequested,
+        requestedModel: normalized.model,
+        includeReasoning: requestsReasoningState(options.from, body),
+      },
     };
   }
 
   const render = REQUEST_RENDERERS[options.to];
-  if (!render) return null;
+  if (!render) return { kind: 'unavailable' };
   const requestForRender = streamRequested === normalized.stream
     ? normalized
     : { ...normalized, stream: streamRequested };
@@ -126,15 +146,18 @@ export function transformRequest(
   }
 
   return {
-    request: {
-      ...request,
-      path,
-      headers: transformedHeaders,
-      body: encodeJson(transformedBody),
+    kind: 'transformed',
+    result: {
+      request: {
+        ...request,
+        path,
+        headers: transformedHeaders,
+        body: encodeJson(transformedBody),
+      },
+      streamRequested,
+      requestedModel: normalized.model,
+      includeReasoning: requestsReasoningState(options.from, body),
     },
-    streamRequested,
-    requestedModel: normalized.model,
-    includeReasoning: requestsReasoningState(options.from, body),
   };
 }
 

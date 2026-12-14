@@ -52,6 +52,12 @@ function modelsKey(target: RoutingServiceTarget): readonly [string, string, stri
 }
 
 type ExecutionCandidate = RouteCandidate & { peer: PeerInfo }
+type AllowedRouterModels = Extract<RoutingSelection, { kind: 'router' }>['allowedModels']
+
+/** Whether a router selection's model allow list (none means all) admits this destination. */
+function isAllowedRouterModel(allowedModels: AllowedRouterModels, provider: string, serviceId: string): boolean {
+  return allowedModels === undefined || allowedModels.some(model => model.provider === provider && model.serviceId === serviceId)
+}
 
 /**
  * Build the text-model destinations this buyer's policies allow. The router chooses among them.
@@ -67,9 +73,11 @@ export function eligibleRouterCandidates(
   allowsPeer: (request: SerializedHttpRequest, peer: PeerInfo, target: ServiceApiProtocol | null) => boolean,
   options: {
     preferFreeRoutes?: boolean
-    onTranslationRefusal?: (reason: UntranslatableRequest) => void
+    allowedModels?: AllowedRouterModels
+    /** Also say why no destination is left when only translations the request cannot survive were. */
+    diagnoseTranslationRefusal?: boolean
   } = {},
-): ExecutionCandidate[] {
+): { candidates: ExecutionCandidate[]; translationRefusal: UntranslatableRequest | null } {
   const protocol = detectRequestServiceApiProtocol(request)
   const translationCheck = requestTranslationCheck(request, protocol)
   const explicitProvider = getExplicitProviderOverride(request)
@@ -90,8 +98,9 @@ export function eligibleRouterCandidates(
   // As in automatic routing, a missing cached-input price lowers a seller's effective reputation
   // only when some seller of the same request does advertise one.
   const preferCachedPricing = offers.some(offer => offer.type === 'text' && offer.cachedInputUsdPerMillion !== undefined)
-  /** The destination a plan yields, or null when parameters, price, policy or preferences exclude it. */
+  /** The destination a plan yields, or null when the allow list, parameters, price, policy or preferences exclude it. */
   const candidateFor = (peer: PeerInfo, offer: (typeof offers)[number], plan: PeerProtocolRoutePlan, serviceId: string): ExecutionCandidate | null => {
+    if (!isAllowedRouterModel(options.allowedModels, offer.provider, serviceId)) return null
     if (findMissingRouteParameters(peer, plan, serviceId, requiredParameters).length) return null
     const selectedRaw = serviceId === offer.serviceId
       ? offer
@@ -121,7 +130,6 @@ export function eligibleRouterCandidates(
     return candidate
   }
   let refused: UntranslatableRequest | null = null
-  let compatible = false
   for (const offer of offers) {
     // Keep only available, priced text services compatible with the request and required parameters.
     const peer = peerById.get(offer.peerId)
@@ -131,7 +139,7 @@ export function eligibleRouterCandidates(
     if (!plan?.serviceId) {
       // Diagnose only real, priced destinations the buyer's policies and preferences would rank.
       // A provider's inferred default, or a seller excluded anyway, says nothing about translation.
-      if (options.onTranslationRefusal && !compatible && !refused) {
+      if (options.diagnoseTranslationRefusal && candidatesByKey.size === 0 && !refused) {
         const original = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes, requiredParameters })
         if (original?.serviceId && original.selection && candidateFor(peer, offer, original, original.serviceId)) {
           refused = translationCheck(original.selection.targetProtocol)
@@ -139,15 +147,15 @@ export function eligibleRouterCandidates(
       }
       continue
     }
-    compatible = true
     const candidate = candidateFor(peer, offer, plan, plan.serviceId)
     if (!candidate) continue
     const key = JSON.stringify([candidate.peerId, candidate.provider, candidate.serviceId])
     const existing = candidatesByKey.get(key)
     if (!existing || routeCandidatePrice(candidate) < routeCandidatePrice(existing)) candidatesByKey.set(key, candidate)
   }
-  if (!compatible && refused) options.onTranslationRefusal?.(refused)
-  return [...candidatesByKey.values()]
+  // Only a destination the buyer would rank, native or translatable, makes the refusal moot.
+  const candidates = [...candidatesByKey.values()]
+  return { candidates, translationRefusal: candidates.length > 0 ? null : refused }
 }
 
 function routeCandidatePrice(candidate: Pick<RouteCandidate, 'inputUsdPerMillion' | 'outputUsdPerMillion'>): number {
@@ -230,9 +238,7 @@ export async function executeRouterSelection(args: {
   const options = protocol ? validateRouterOptions(routingClientAdapter(protocol).options, args.selection.options) : args.selection.options
   const attempt = async (): Promise<RouteRecommendation[]> => {
     const routerModel = routerModelResolver(await untilAborted(signal, modelsCache.get(client, routingService, peers, node)))
-    const allowed = args.candidates
-      .filter(candidate => allowedModels === undefined || allowedModels.some(model =>
-        model.provider === candidate.provider && model.serviceId === candidate.serviceId))
+    const allowed = args.candidates.filter(candidate => isAllowedRouterModel(allowedModels, candidate.provider, candidate.serviceId))
     if (!allowed.length && allowedModels !== undefined) throw new NoEligibleCandidatesError('None of the allowed models is in this router’s model allow list.')
     // Send only models the router lists, within its price limits, named the way the router names them.
     const candidates: RouteCandidate[] = allowed.flatMap(({ peer: _peer, ...candidate }) => {

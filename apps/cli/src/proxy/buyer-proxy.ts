@@ -85,8 +85,7 @@ import {
   type StreamingResponseAdapter,
   type StreamingResponseOutcome,
   type UntranslatableRequest,
-  untranslatableRequest,
-  transformRequest,
+  transformRequestWithOutcome,
   transformResponseWithOutcome,
   withoutAdapterReasoningItems,
   withoutAdapterThinkingBlocks,
@@ -5043,17 +5042,34 @@ export class BuyerProxy {
       const service = selection.service
       if (!service) throw new Error('Select an exact routing-service target')
       // The router may only recommend destinations the buyer's own policies allow.
-      let refusal: UntranslatableRequest | null = null
-      const candidates = withServiceCatalogMemo(() => eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
+      const selectCandidates = (candidatePeers: PeerInfo[], diagnose: boolean) => withServiceCatalogMemo(() => eligibleRouterCandidates(
+        request, candidatePeers, requiredParameters, this._routingPreferences,
         (policyRequest, peer, target) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer, target)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
-        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), onTranslationRefusal: reason => { refusal = reason } }))
+        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), allowedModels: selection.allowedModels, diagnoseTranslationRefusal: diagnose }))
+      let selected = selectCandidates(peers, true)
+      // A seller that speaks the request's own API may still be found while initial discovery runs.
+      if (selected.translationRefusal && this._initialDiscoveryRunning()) {
+        peers = await this._waitForInitialDiscovery((found) => selectCandidates(found, false).candidates.length > 0, signal)
+        if (signal.aborted) return
+        // The router itself may have joined during the wait, so its own policy check runs again.
+        const routerRefusal = this._routerRefusal(selection, requestPolicy, peers)
+        if (routerRefusal) {
+          log(`Routing service refused after discovery wait: ${routerRefusal.error.message}`)
+          sendJson(res, 403, routerRefusal)
+          return
+        }
+        selected = selectCandidates(peers, true)
+      }
       // A request no allowed destination can take natively is refused before the router is checked or paid.
-      if (refusal) {
-        writeDispatchFailure(res, nativeOnlyFailure(detectRequestServiceApiProtocol(request), refusal))
+      if (selected.translationRefusal) {
+        writeDispatchFailure(res, this._initialDiscoveryRunning()
+          ? this._discoveryInProgressFailure(null)
+          : nativeOnlyFailure(detectRequestServiceApiProtocol(request), selected.translationRefusal))
         return
       }
+      const { candidates } = selected
       // The router reads the whole conversation, so "TEE sellers only" holds it to a passing TEE check too.
       let routerBinding: string | undefined
       if (this._effectivePolicy(requestPolicy)?.requireTee === true) {
@@ -5563,8 +5579,19 @@ export class BuyerProxy {
           }))
         }
         // A policy or capability exclusion of a usable route keeps its original diagnosis.
+        let unguardedExcludedByPolicy = false
         if (!healthyRouteExists && !capabilityRequired) {
-          const refusal = nativeOnlyRouteRefusal(discoveredPeers, requestProtocol, requestedService, explicitProvider, translationCheck)
+          // Only sellers the policy would take, were the request translatable, can explain a refusal.
+          const unguarded = selectCandidatePeersForRouting(discoveredPeers, requestProtocol, requestedService, explicitProvider, {
+            voice: requestedVoice,
+            preferFreeRoutes: freeOnly,
+            requiredParameters: routeRequiredParameters,
+          })
+          const unguardedPlan = planRoutes(unguarded, true)
+          const allowedPeers = unguardedPlan.candidates.map((candidate) => candidate.peer)
+          // Only sellers judged on a matching offer count; a peer without one adds no verdict.
+          unguardedExcludedByPolicy = unguardedPlan.verdicts.length > 0 && allowedPeers.length === 0
+          const refusal = nativeOnlyRouteRefusal(allowedPeers, requestProtocol, requestedService, explicitProvider, translationCheck)
           // A seller that speaks the request's own API may still be found: neither refuse the
           // request nor call its model unsupported while initial discovery runs.
           if (refusal && this._initialDiscoveryRunning()) {
@@ -5576,7 +5603,7 @@ export class BuyerProxy {
         // The model exists on the network but only behind an API this
         // request does not speak (e.g. a decision model asked via chat).
         // Say so instead of claiming nobody serves it.
-        const advertisedProtocols = capabilityRequired ? [] : findAdvertisedServiceProtocols(discoveredPeers, requestedService)
+        const advertisedProtocols = capabilityRequired || unguardedExcludedByPolicy ? [] : findAdvertisedServiceProtocols(discoveredPeers, requestedService)
         if (advertisedProtocols.length > 0 && (!requestProtocol || !advertisedProtocols.includes(requestProtocol))) {
           const hint = advertisedProtocols.includes('typesafe-systemone')
             ? ` "${requestedService}" is a decision model; call POST /v1/systemone.`
@@ -6330,23 +6357,23 @@ export class BuyerProxy {
       }
 
       log(`Applying protocol adapter ${transformKey} via provider "${selectedRoutePlan.provider}"`)
-      const transformed = transformRequest(requestForPeer, {
+      const outcome = transformRequestWithOutcome(requestForPeer, {
         from: strategy.from,
         to: strategy.to,
         streamRequested: clientWantsStreaming,
         chatCacheControl: strategy.chatCacheControl,
       })
-      if (!transformed) {
-        // A stale plan must not turn a local refusal into a seller failure or a retry.
-        const refusal = untranslatableRequest(strategy.from, strategy.to, requestForPeer)
-        if (refusal) {
-          writeDispatchFailure(res, nativeOnlyFailure(strategy.from, refusal))
-          return { done: true, outcome: 'completed' }
-        }
+      // A stale plan must not turn a local refusal into a seller failure or a retry.
+      if (outcome.kind === 'native-only') {
+        writeDispatchFailure(res, nativeOnlyFailure(strategy.from, outcome.refusal))
+        return { done: true, outcome: 'completed' }
+      }
+      if (outcome.kind === 'unavailable') {
         res.writeHead(502, { 'content-type': 'text/plain' })
         res.end(`Failed to transform request for ${transformKey}`)
         return { done: true, outcome: 'completed' }
       }
+      const transformed = outcome.result
       requestForPeer = {
         ...transformed.request,
         headers: {

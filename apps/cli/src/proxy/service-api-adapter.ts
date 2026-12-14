@@ -7,6 +7,7 @@ export {
   parseJsonObject,
   selectTargetProtocolForRequest,
   transformRequest,
+  transformRequestWithOutcome,
   transformResponse,
   transformResponseWithOutcome,
   untranslatableRequest,

@@ -14,7 +14,7 @@ const request: SerializedHttpRequest = {
   requestId: 'original', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' },
   body: Buffer.from(JSON.stringify({ model: 'antseed', messages: [{ role: 'user', content: 'Hello' }], stream: true })),
 }
-const candidates = () => eligibleRouterCandidates(request, [peer], [], null, () => true)
+const candidates = () => eligibleRouterCandidates(request, [peer], [], null, () => true).candidates
 
 const listAll = async () => [{ id: 'model-a' }, { id: 'model-b' }]
 const routingService = { peerId: peer.peerId, provider: 'routing-vendor', serviceId: 'route' }
@@ -232,20 +232,20 @@ test('routing purchases cannot substitute a different routing-service peer', asy
 })
 
 test('candidate construction enforces buyer restrictions and required parameters', () => {
-  assert.equal(eligibleRouterCandidates(request, [peer], [], null, () => false).length, 0)
-  assert.equal(eligibleRouterCandidates(request, [peer], ['tools'], null, () => true).length, 0)
+  assert.equal(eligibleRouterCandidates(request, [peer], [], null, () => false).candidates.length, 0)
+  assert.equal(eligibleRouterCandidates(request, [peer], ['tools'], null, () => true).candidates.length, 0)
 })
 
 test('candidate construction applies buyer routing preferences like automatic routing', () => {
   // The default preferences (min trust 60) keep a reputable seller: its reputation is read from the peer.
-  assert.equal(eligibleRouterCandidates(request, [peer], [], DEFAULT_MODEL_ROUTING_PREFERENCES, () => true).length, 1)
+  assert.equal(eligibleRouterCandidates(request, [peer], [], DEFAULT_MODEL_ROUTING_PREFERENCES, () => true).candidates.length, 1)
   // Trust below the minimum, a block list and an allow list exclude.
-  assert.equal(eligibleRouterCandidates(request, [peer], [], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, minTrustScore: 95 }, () => true).length, 0)
-  assert.equal(eligibleRouterCandidates(request, [{ ...peer, reputationScore: undefined } as PeerInfo], [], DEFAULT_MODEL_ROUTING_PREFERENCES, () => true).length, 0)
-  assert.equal(eligibleRouterCandidates(request, [peer], [], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, blockedPeerIds: [peer.peerId] }, () => true).length, 0)
-  assert.equal(eligibleRouterCandidates(request, [peer], [], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, allowedPeerIds: ['b'.repeat(40)] }, () => true).length, 0)
+  assert.equal(eligibleRouterCandidates(request, [peer], [], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, minTrustScore: 95 }, () => true).candidates.length, 0)
+  assert.equal(eligibleRouterCandidates(request, [{ ...peer, reputationScore: undefined } as PeerInfo], [], DEFAULT_MODEL_ROUTING_PREFERENCES, () => true).candidates.length, 0)
+  assert.equal(eligibleRouterCandidates(request, [peer], [], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, blockedPeerIds: [peer.peerId] }, () => true).candidates.length, 0)
+  assert.equal(eligibleRouterCandidates(request, [peer], [], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, allowedPeerIds: ['b'.repeat(40)] }, () => true).candidates.length, 0)
   // The soft input-price limit only ranks automatic routing; it never excludes a router candidate.
-  assert.equal(eligibleRouterCandidates(request, [peer], [], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, maxInputUsdPerMillion: 0.5 }, () => true).length, 1)
+  assert.equal(eligibleRouterCandidates(request, [peer], [], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, maxInputUsdPerMillion: 0.5 }, () => true).candidates.length, 1)
 })
 
 test('a live DIFF verdict drops a router candidate below the trust minimum, per service', () => {
@@ -259,10 +259,10 @@ test('a live DIFF verdict drops a router candidate below the trust minimum, per 
     } } },
     providerServiceApiProtocols: { openai: { services: { 'model-a': ['openai-chat-completions'], 'model-b': ['openai-chat-completions'] } } },
   } as PeerInfo
-  const kept = eligibleRouterCandidates(request, [diffPeer], [], DEFAULT_MODEL_ROUTING_PREFERENCES, () => true)
+  const { candidates: kept } = eligibleRouterCandidates(request, [diffPeer], [], DEFAULT_MODEL_ROUTING_PREFERENCES, () => true)
   assert.deepEqual(kept.map(candidate => candidate.serviceId), ['model-b'])
   // Without preferences there is no trust minimum, so the DIFF service stays listed.
-  assert.equal(eligibleRouterCandidates(request, [diffPeer], [], null, () => true).length, 2)
+  assert.equal(eligibleRouterCandidates(request, [diffPeer], [], null, () => true).candidates.length, 2)
 })
 
 test('a router candidate is judged by the DIFF verdict of the service it resolves to, not its alias', () => {
@@ -275,7 +275,7 @@ test('a router candidate is judged by the DIFF verdict of the service it resolve
     providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: Object.fromEntries(services.map(id => [id, { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }])) } },
     providerServiceApiProtocols: { openai: { services: Object.fromEntries(services.map(id => [id, ['openai-chat-completions']])) } },
   } as PeerInfo
-  assert.deepEqual(eligibleRouterCandidates(request, [aliased], [], DEFAULT_MODEL_ROUTING_PREFERENCES, () => true), [])
+  assert.deepEqual(eligibleRouterCandidates(request, [aliased], [], DEFAULT_MODEL_ROUTING_PREFERENCES, () => true).candidates, [])
 })
 
 test('routing purchases are registered before dispatch with their own request ID', async () => {
@@ -322,7 +322,7 @@ test('one seller advertising a model under several names is sent to the router o
     providerServiceApiProtocols: { openai: { services: Object.fromEntries(['glm-5.3', 'glm-5-3', 'z-ai-glm-5-3'].map(id => [id, ['openai-chat-completions']])) } },
   } as PeerInfo
   const other = { ...aliased, peerId: 'b'.repeat(40) as PeerInfo['peerId'] } as PeerInfo
-  const found = eligibleRouterCandidates(request, [aliased, other], [], null, () => true)
+  const { candidates: found } = eligibleRouterCandidates(request, [aliased, other], [], null, () => true)
   assert.deepEqual(found.map(candidate => [candidate.peerId, candidate.provider, candidate.serviceId, candidate.inputUsdPerMillion]), [
     [aliased.peerId, 'openai', 'glm-5-3', 1],
     [other.peerId, 'openai', 'glm-5-3', 1],
@@ -348,30 +348,67 @@ test('one seller advertising a model under several names is sent to the router o
   }
 })
 
+const nativeOnly: SerializedHttpRequest = {
+  requestId: 'native-only', method: 'POST', path: '/v1/responses', headers: { 'content-type': 'application/json' },
+  body: Buffer.from(JSON.stringify({ model: 'antseed', input: 'continue', previous_response_id: 'resp_a' })),
+}
+const nativePeer = {
+  ...peer, peerId: 'b'.repeat(40) as PeerInfo['peerId'],
+  providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'model-n': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } },
+  providerServiceApiProtocols: { openai: { services: { 'model-n': ['openai-responses'] } } },
+} as PeerInfo
+type CandidateArgs = Parameters<typeof eligibleRouterCandidates>
+const diagnose = (
+  peers: PeerInfo[],
+  options: { requiredParameters?: string[]; preferences?: CandidateArgs[3]; allowsPeer?: CandidateArgs[4]; allowedModels?: NonNullable<CandidateArgs[5]>['allowedModels'] } = {},
+) => eligibleRouterCandidates(nativeOnly, peers, options.requiredParameters ?? [], options.preferences ?? null, options.allowsPeer ?? (() => true), {
+  allowedModels: options.allowedModels, diagnoseTranslationRefusal: true,
+})
+
 test('a native-only request is refused only for a translated destination the buyer would otherwise rank', () => {
-  const nativeOnly: SerializedHttpRequest = {
-    requestId: 'native-only', method: 'POST', path: '/v1/responses', headers: { 'content-type': 'application/json' },
-    body: Buffer.from(JSON.stringify({ model: 'antseed', input: 'continue', previous_response_id: 'resp_a' })),
-  }
-  const refusalFor = (
-    requiredParameters: string[],
-    preferences: Parameters<typeof eligibleRouterCandidates>[3],
-    allowsPeer: Parameters<typeof eligibleRouterCandidates>[4],
-  ) => {
-    const refusals: string[] = []
-    const found = eligibleRouterCandidates(nativeOnly, [peer], requiredParameters, preferences, allowsPeer, {
-      onTranslationRefusal: reason => { refusals.push(reason.param) },
-    })
-    assert.equal(found.length, 0)
-    return refusals
-  }
   const targets: Array<string | null> = []
-  assert.deepEqual(refusalFor([], null, (_request, _peer, target) => { targets.push(target); return true }), ['previous_response_id'])
+  const refused = diagnose([peer], { allowsPeer: (_request, _peer, target) => { targets.push(target); return true } })
+  assert.deepEqual(refused.candidates, [])
+  assert.equal(refused.translationRefusal?.param, 'previous_response_id')
   // Policy was judged on the API the request would have been translated to.
   assert.deepEqual(targets, ['openai-chat-completions'])
   // A seller the buyer excludes anyway (policy, block list, trust, required parameters) explains nothing.
-  assert.deepEqual(refusalFor([], null, () => false), [])
-  assert.deepEqual(refusalFor([], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, blockedPeerIds: [peer.peerId] }, () => true), [])
-  assert.deepEqual(refusalFor([], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, minTrustScore: 95 }, () => true), [])
-  assert.deepEqual(refusalFor(['tools'], null, () => true), [])
+  for (const options of [
+    { allowsPeer: () => false },
+    { preferences: { ...DEFAULT_MODEL_ROUTING_PREFERENCES, blockedPeerIds: [peer.peerId] } },
+    { preferences: { ...DEFAULT_MODEL_ROUTING_PREFERENCES, minTrustScore: 95 } },
+    { requiredParameters: ['tools'] },
+  ]) assert.deepEqual(diagnose([peer], options), { candidates: [], translationRefusal: null })
+  // Only asked for: a plain candidate listing reports no refusal.
+  assert.deepEqual(eligibleRouterCandidates(nativeOnly, [peer], [], null, () => true), { candidates: [], translationRefusal: null })
+})
+
+test('a native seller the buyer excludes does not hide the refusal of an allowed translated seller', () => {
+  for (const peers of [[nativePeer, peer], [peer, nativePeer]]) {
+    for (const options of [
+      { allowsPeer: (_request: SerializedHttpRequest, candidate: PeerInfo) => candidate.peerId !== nativePeer.peerId },
+      { preferences: { ...DEFAULT_MODEL_ROUTING_PREFERENCES, blockedPeerIds: [nativePeer.peerId] } },
+      { allowedModels: [{ provider: 'openai', serviceId: 'model-a' }] },
+    ]) {
+      const found = diagnose(peers, options)
+      assert.deepEqual(found.candidates, [])
+      assert.equal(found.translationRefusal?.param, 'previous_response_id')
+    }
+    // So does a native seller below the buyer's minimum trust, which the translated seller meets.
+    const untrusted = peers.map(candidate => candidate === nativePeer ? { ...nativePeer, reputationScore: 50 } : candidate)
+    const trusted = diagnose(untrusted, { preferences: { ...DEFAULT_MODEL_ROUTING_PREFERENCES, minTrustScore: 80 } })
+    assert.deepEqual(trusted.candidates, [])
+    assert.equal(trusted.translationRefusal?.param, 'previous_response_id')
+    // An allowed native seller is ranked, in either order, and nothing is refused.
+    const found = diagnose(peers)
+    assert.deepEqual(found.candidates.map(candidate => candidate.peerId), [nativePeer.peerId])
+    assert.equal(found.translationRefusal, null)
+  }
+})
+
+test('only a translated seller inside the model allow list explains a refusal', () => {
+  assert.deepEqual(diagnose([peer], { allowedModels: [{ provider: 'openai', serviceId: 'model-b' }] }), { candidates: [], translationRefusal: null })
+  assert.equal(diagnose([peer], { allowedModels: [{ provider: 'openai', serviceId: 'model-a' }] }).translationRefusal?.param, 'previous_response_id')
+  // The allow list also restricts the candidates themselves.
+  assert.deepEqual(eligibleRouterCandidates(request, [peer], [], null, () => true, { allowedModels: [{ provider: 'openai', serviceId: 'model-b' }] }).candidates, [])
 })
