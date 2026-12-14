@@ -947,56 +947,51 @@ describe('provider-openai-responses plugin', () => {
     { event: 'error', format: 'spaced', space: ' ' },
     { event: 'error', format: 'compact', space: '' },
   ])('collapses $format $event SSE into a JSON error for non-stream callers', async ({ event, space }) => {
-    const authFile = writeAuthFile({
-      tokens: {
-        access_token: makeJwt({}),
-        account_id: 'acct-file',
-      },
-    });
     const error = { type: 'server_error', message: 'backend failed' };
     const payload = event === 'response.failed'
       ? { type: event, response: { id: 'resp_1', status: 'failed', error } }
       : { type: event, error };
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(
-        `event:${space}${event}\ndata:${space}${JSON.stringify(payload)}\n\ndata:${space}[DONE]\n\n`,
-        {
-          status: 200,
-          headers: { 'content-type': 'text/event-stream' },
-        },
-      ),
+
+    const result = await collapseForNonStreamCaller(
+      `event:${space}${event}\ndata:${space}${JSON.stringify(payload)}\n\ndata:${space}[DONE]\n\n`,
     );
-    globalThis.fetch = fetchMock as unknown as typeof fetch;
 
-    const provider = plugin.createProvider({
-      OPENAI_RESPONSES_AUTH_FILE: authFile,
-      ANTSEED_ALLOWED_SERVICES: 'gpt-5.5',
-    });
-
-    const response = await provider.handleRequest({
-      requestId: 'req-failed-stream',
-      method: 'POST',
-      path: '/v1/responses',
-      headers: {
-        'content-type': 'application/json',
-      },
-      body: new TextEncoder().encode(JSON.stringify({
-        model: 'gpt-5.5',
-        input: 'hello',
-        stream: false,
-      })),
-    });
-
-    expect(response.statusCode).toBe(502);
-    expect(response.headers['content-type']).toBe('application/json');
-    const body = JSON.parse(new TextDecoder().decode(response.body)) as Record<string, unknown>;
-    expect(body).toEqual({
+    expect(result.statusCode).toBe(502);
+    expect(result.contentType).toBe('application/json');
+    expect(JSON.parse(result.text)).toEqual({
       error: {
         type: 'server_error',
         message: 'backend failed',
       },
     });
-    rmSync(dirname(authFile), { recursive: true, force: true });
+  });
+
+  it.each([
+    { kind: 'null', param: null },
+    { kind: 'string', param: 'input' },
+  ])('keeps the code and a $kind param of a data-only standard error event', async ({ param }) => {
+    const error = { type: 'error', code: 'server_error', message: 'upstream failed', param, sequence_number: 9 };
+
+    const result = await collapseForNonStreamCaller(`data: ${JSON.stringify(error)}\n\ndata: [DONE]\n\n`);
+
+    expect(result.statusCode).toBe(502);
+    expect(result.contentType).toBe('application/json');
+    expect(JSON.parse(result.text)).toEqual({
+      error: { type: 'error', message: 'upstream failed', code: 'server_error', param },
+    });
+  });
+
+  it('collapses a terminal event name with trailing whitespace into JSON', async () => {
+    const completed = {
+      type: 'response.completed',
+      response: { id: 'resp_w', object: 'response', status: 'completed', output: [] },
+    };
+
+    const result = await collapseForNonStreamCaller(`event: response.completed \ndata: ${JSON.stringify(completed)}\n\n`);
+
+    expect(result.statusCode).toBe(200);
+    expect(result.contentType).toBe('application/json');
+    expect(JSON.parse(result.text)).toEqual(completed.response);
   });
 
   it.each([

@@ -11,6 +11,7 @@ import type {
   TokenProvider,
   TokenProviderState,
 } from '@antseed/node';
+import { parseJsonObject, parseSseBlock } from '@antseed/api-adapter';
 import {
   BaseProvider,
   DEFAULT_HTTP_TIMEOUT_MS,
@@ -525,28 +526,16 @@ function parseResponsesSse(text: string): { body: Record<string, unknown>; statu
 
   // SSE lines end in LF, CRLF or a lone CR, and a blank line ends an event.
   for (const block of text.replace(/\r\n?/g, '\n').split('\n\n')) {
-    let event = '';
-    const dataLines: string[] = [];
-    for (const line of block.split('\n')) {
-      // SSE allows one optional space after the first colon. The last event field wins.
-      const colon = line.indexOf(':');
-      const field = colon === -1 ? line : line.slice(0, colon);
-      const value = colon === -1 ? '' : line.slice(colon + 1).replace(/^ /, '');
-      if (field === 'event') event = value;
-      if (field === 'data') dataLines.push(value);
-    }
+    const frame = parseSseBlock(block);
+    if (!frame) continue;
+    let event = frame.event?.trim() ?? '';
     if (event !== '' && !COLLAPSED_SSE_EVENTS.has(event)) continue;
 
-    const data = dataLines.join('\n').trim();
+    const data = frame.data.trim();
     if (!data || data === '[DONE]') continue;
 
-    let value: unknown;
-    try {
-      value = JSON.parse(data);
-    } catch {
-      value = undefined;
-    }
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    const parsed = parseJsonObject(data);
+    if (!parsed) {
       // The relay reports a stream cut mid-body (a timeout, a reset) as an
       // `error` event whose data is plain text.
       if (event === 'error') {
@@ -554,7 +543,6 @@ function parseResponsesSse(text: string): { body: Record<string, unknown>; statu
       }
       continue;
     }
-    const parsed = value as Record<string, unknown>;
     // An event without an `event:` line is named by its payload's `type`.
     if (event === '') {
       event = typeof parsed.type === 'string' ? parsed.type : '';
@@ -576,22 +564,21 @@ function parseResponsesSse(text: string): { body: Record<string, unknown>; statu
     }
 
     const nested = parsed.response;
-    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
-      const body = nested as Record<string, unknown>;
-      if (event === 'response.failed') {
-        return { body: normalizeUpstreamStreamError(body), statusCode: 502 };
-      }
-      const completedOutput = [...outputItems.entries()]
-        .sort(([a], [b]) => a - b)
-        .map(([, item]) => item);
-      if (completedOutput.length > 0 && (!Array.isArray(body.output) || body.output.length === 0)) {
-        return { body: { ...body, output: completedOutput } };
-      }
-      return { body };
+    const body = nested && typeof nested === 'object' && !Array.isArray(nested)
+      ? nested as Record<string, unknown>
+      : undefined;
+    if (event === 'response.failed') {
+      return { body: normalizeUpstreamStreamError(body ?? parsed), statusCode: 502 };
     }
 
-    if (event === 'response.failed') {
-      return { body: normalizeUpstreamStreamError(parsed), statusCode: 502 };
+    if (body) {
+      if (outputItems.size > 0 && (!Array.isArray(body.output) || body.output.length === 0)) {
+        const output = [...outputItems.entries()]
+          .sort(([a], [b]) => a - b)
+          .map(([, item]) => item);
+        return { body: { ...body, output } };
+      }
+      return { body };
     }
 
     if (Array.isArray(parsed.output) || typeof parsed.output_text === 'string') {
@@ -612,11 +599,16 @@ function normalizeUpstreamStreamError(payload: Record<string, unknown>): Record<
   const type = typeof error.type === 'string'
     ? error.type
     : (typeof payload.type === 'string' ? payload.type : 'api_error');
+  // A standard Responses `error` event puts `code` and `param` at the top level.
+  const code = 'code' in error ? error.code : payload.code;
+  const param = 'param' in error ? error.param : payload.param;
   return {
     error: {
       ...error,
       type,
       message,
+      ...(code !== undefined && { code }),
+      ...(param !== undefined && { param }),
     },
   };
 }
