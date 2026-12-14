@@ -1197,10 +1197,10 @@ export class SellerRequestHandler {
       // The provider returned an answer: it is told once whether the answer's end reached the buyer's connection.
       let providerAnswered = false;
       let deliveryReported = false;
-      const reportDelivery = (endSent: boolean): void => {
+      const reportDelivery = (endSent: boolean, flushed?: boolean): void => {
         if (!providerAnswered || deliveryReported) return;
         deliveryReported = true;
-        this._reportDelivery(provider, request, mux, endSent);
+        this._reportDelivery(provider, request, mux, endSent, flushed);
       };
       // Hold the channel open for the whole billable span — provider call,
       // spend recording, and NeedAuth — so a buyer-requested close can't land
@@ -1387,9 +1387,17 @@ export class SellerRequestHandler {
           debugLog(`[SellerHandler] Raw provider usage: in=${responseUsage.inputTokens} fresh=${responseUsage.freshInputTokens} cached=${responseUsage.cachedInputTokens} out=${responseUsage.outputTokens}`);
           if (!streamedResponseStarted) {
             const endSent = mux.sendProxyResponse(response);
-            dataAnswerUnsent = dataRoute !== null && !endSent;
-            // The node's own refusal of a data answer went out instead of it: none of the provider's answer reached the buyer.
-            reportDelivery(endSent && !dataRefusal);
+            if (dataRoute !== null && !dataRefusal) {
+              // A data call is paid for the answer the buyer got, so it is charged only once the
+              // connection has sent the answer on, not just queued it: the result its provider is told too.
+              const flushed = endSent && await mux.whenFlushed().catch(() => false);
+              dataAnswerUnsent = !flushed;
+              reportDelivery(endSent, flushed);
+            } else {
+              dataAnswerUnsent = dataRoute !== null && !endSent;
+              // The node's own refusal of a data answer went out instead of it: none of the provider's answer reached the buyer.
+              reportDelivery(endSent && !dataRefusal);
+            }
           } else if (heldDoneChunkData !== null) {
             // Streaming: send the held done chunk as-is (no trailer).
             // Cost data is sent via NeedAuth on the PaymentMux.
@@ -2357,7 +2365,7 @@ export class SellerRequestHandler {
    * connection (Provider.onResponseDelivered): only an end the connection took,
    * and then sent on with everything before it, did.
    */
-  private _reportDelivery(provider: Provider, request: SerializedHttpRequest, mux: ProxyMux, endSent: boolean): void {
+  private _reportDelivery(provider: Provider, request: SerializedHttpRequest, mux: ProxyMux, endSent: boolean, flushed?: boolean): void {
     if (!provider.onResponseDelivered) return;
     const report = (delivered: boolean): void => {
       try {
@@ -2368,6 +2376,11 @@ export class SellerRequestHandler {
     };
     if (!endSent) {
       report(false);
+      return;
+    }
+    // A caller that already waited for the flush passes its result, so both read one outcome.
+    if (flushed !== undefined) {
+      report(flushed);
       return;
     }
     void mux.whenFlushed().then(report, () => report(false));

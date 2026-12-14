@@ -3359,6 +3359,25 @@ describe('data service seller payments', () => {
     expect(harness.paymentMux.sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ lastRequestCost: String(buyerPrice) }));
   });
 
+  it('does not charge a data answer the connection queued but never sent on, and tells its provider the same', async () => {
+    for (const flushed of [false, true]) {
+      const harness = setup({}, {}, { whenFlushed: async () => flushed });
+      const delivered = vi.fn();
+      harness.provider.onResponseDelivered = delivered;
+      await harness.send(`flushed ${flushed}`);
+      expect(delivered.mock.calls.map(([, ok]) => ok)).toEqual([flushed]);
+      expect(harness.spm.recordSpend).toHaveBeenLastCalledWith('session-1', flushed ? 5000n : 0n);
+      expect(harness.paymentMux.sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ lastRequestCost: flushed ? '5000' : '0' }));
+    }
+    // One flush outcome decides both: a later read (the connection gone after the answer left) changes neither.
+    const harness = setup({}, {}, { whenFlushed: vi.fn().mockResolvedValueOnce(true).mockResolvedValue(false) });
+    const delivered = vi.fn();
+    harness.provider.onResponseDelivered = delivered;
+    await harness.send('flushed once');
+    expect(delivered.mock.calls.map(([, ok]) => ok)).toEqual([true]);
+    expect(harness.spm.recordSpend).toHaveBeenLastCalledWith('session-1', 5000n);
+  });
+
   it('never runs a call named to one provider on another', async () => {
     const harness = setup();
     const named = (provider: string) => harness.send(provider, {
