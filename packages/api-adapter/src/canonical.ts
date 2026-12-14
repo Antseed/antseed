@@ -5,6 +5,7 @@ import {
   chatReasoningText,
   extractReportedUsage,
   hasReasoningText,
+  isNonEmptyString,
   isNonEmptyString as isMarkableText,
   mapFinishReasonToAnthropicStopReason,
   openAIChatFinishReason,
@@ -333,14 +334,11 @@ export function renderCanonicalRequestToOpenAIChatBody(
     const toolMessage = { role: 'tool', tool_call_id: item.callId, content: toolOutputText(item.output) };
     messages.push(toolMessage);
     markIfBreakpoint(toolMessage, index);
-    if (typeof item.output !== 'string') {
-      const start = resultMedia.length;
-      for (const part of item.output) {
-        if (part.type === 'text' || !carriesContent(part)) continue;
-        if (resultMedia.length === start) resultMedia.push({ type: 'text', text: `The result of tool call ${item.callId}:` });
-        resultMedia.push(part);
-      }
-    }
+    if (typeof item.output === 'string') continue;
+    const media = item.output.filter((part) => part.type !== 'text' && carriesContent(part));
+    if (media.length === 0) continue;
+    resultMedia.push({ type: 'text', text: `The result of tool call ${item.callId}:` });
+    for (const part of media) resultMedia.push(part);
   }
   flushResultMedia();
 
@@ -1310,8 +1308,9 @@ function isEmptyMessage(item: CanonicalInputItem | undefined): boolean {
 
 /** Blank text and an image without a source carry nothing. */
 function carriesContent(part: CanonicalContentPart): boolean {
-  if (part.type === 'pdf') return part.data.trim().length > 0;
-  return part.type === 'text' ? part.text.trim().length > 0 : imageUrlFromCanonicalPart(part) !== undefined;
+  if (part.type === 'pdf') return isNonEmptyString(part.data);
+  if (part.type === 'text') return isNonEmptyString(part.text);
+  return isNonEmptyString(part.url) || hasInlineImageSource(part);
 }
 
 function appendInstructions(request: CanonicalLlmRequest, text: string): void {
@@ -1389,7 +1388,8 @@ function renderCanonicalContentToOpenAIChat(
       continue;
     }
     const url = imageUrlFromCanonicalPart(part);
-    if (url) rendered.push({ type: 'image_url', image_url: { url, ...(part.detail ? { detail: part.detail } : {}) } });
+    const detail = part.detail && CHAT_IMAGE_DETAILS.has(part.detail) ? { detail: part.detail } : {};
+    if (url) rendered.push({ type: 'image_url', image_url: { url, ...detail } });
   }
   return rendered;
 }
@@ -1429,18 +1429,24 @@ function renderCanonicalContentToAnthropic(content: CanonicalContentPart[]): Arr
       });
       continue;
     }
-    if (part.data && part.mediaType) {
+    if (hasInlineImageSource(part)) {
       rendered.push({ type: 'image', source: { type: 'base64', media_type: part.mediaType, data: part.data } });
       continue;
     }
-    if (part.url) rendered.push({ type: 'image', source: { type: 'url', url: part.url } });
+    if (isNonEmptyString(part.url)) rendered.push({ type: 'image', source: { type: 'url', url: part.url } });
   }
   return rendered;
 }
 
-function imageUrlFromCanonicalPart(part: Extract<CanonicalContentPart, { type: 'image' }>): string | undefined {
-  if (part.url?.trim()) return part.url;
-  if (part.data?.trim() && part.mediaType?.trim()) return `data:${part.mediaType};base64,${part.data}`;
+type CanonicalImagePart = Extract<CanonicalContentPart, { type: 'image' }>;
+
+function hasInlineImageSource(part: CanonicalImagePart): part is CanonicalImagePart & { data: string; mediaType: string } {
+  return isNonEmptyString(part.data) && isNonEmptyString(part.mediaType);
+}
+
+function imageUrlFromCanonicalPart(part: CanonicalImagePart): string | undefined {
+  if (isNonEmptyString(part.url)) return part.url;
+  if (hasInlineImageSource(part)) return `data:${part.mediaType};base64,${part.data}`;
   return undefined;
 }
 
@@ -1476,7 +1482,9 @@ function canonicalContentFromOpenAIResponses(value: unknown): CanonicalContentPa
   });
 }
 
-const IMAGE_DETAILS = new Set(['auto', 'low', 'high', 'original']);
+/** `original` is Responses-only; Chat Completions accepts these. */
+const CHAT_IMAGE_DETAILS = new Set(['auto', 'low', 'high']);
+const IMAGE_DETAILS = new Set([...CHAT_IMAGE_DETAILS, 'original']);
 
 /** Only the header is matched, so a multi-megabyte payload never runs through a regex. */
 const DATA_URL_HEADER_CHARS = 256;
@@ -1516,11 +1524,11 @@ function openAIPdf(part: Extract<CanonicalContentPart, { type: 'pdf' }>): { file
   return { filename, file_data: `data:application/pdf;base64,${part.data}` };
 }
 
+/** `data` is base64 already stripped of whitespace. */
 function canonicalPdf(data: string, filename: unknown): CanonicalContentPart[] {
-  const payload = stripWhitespace(data);
-  if (payload.length === 0) return [];
+  if (data.length === 0) return [];
   const name = typeof filename === 'string' ? filename.trim() : '';
-  return [{ type: 'pdf', data: payload, ...(name.length > 0 ? { filename: name } : {}) }];
+  return [{ type: 'pdf', data, ...(name.length > 0 ? { filename: name } : {}) }];
 }
 
 /** The encoded `%PDF-` header. */
@@ -1534,7 +1542,8 @@ function inlinePdfFromOpenAI(file: Record<string, unknown>): CanonicalContentPar
     return inline?.mediaType === 'application/pdf' ? canonicalPdf(inline.data, file.filename) : [];
   }
   // Plain base64 has no media type. Check the encoded PDF header before treating it as a PDF.
-  return data.startsWith(RAW_PDF_BASE64_PREFIX) ? canonicalPdf(data, file.filename) : [];
+  const raw = stripWhitespace(data);
+  return raw.startsWith(RAW_PDF_BASE64_PREFIX) ? canonicalPdf(raw, file.filename) : [];
 }
 
 function canonicalImageFromAnthropicSource(source: unknown): CanonicalContentPart | undefined {
@@ -1560,7 +1569,7 @@ function anthropicContentParts(raw: unknown, allowDocument = true): CanonicalCon
   if (allowDocument && block.type === 'document' && block.source && typeof block.source === 'object') {
     const source = block.source as Record<string, unknown>;
     if (source.type === 'base64' && source.media_type === 'application/pdf' && typeof source.data === 'string') {
-      return canonicalPdf(source.data, block.title);
+      return canonicalPdf(stripWhitespace(source.data), block.title);
     }
     if (source.type === 'content' && Array.isArray(source.content)) {
       return source.content.flatMap((part) => anthropicContentParts(part, false));

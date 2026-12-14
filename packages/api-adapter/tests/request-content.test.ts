@@ -56,14 +56,15 @@ describe('image inputs', () => {
   });
 
   it.each(['low', 'high', 'auto', 'original', 'unknown', undefined])('translates image detail %s in both directions', (detail) => {
-    const valid = detail && detail !== 'unknown';
+    const responsesDetail = detail === 'unknown' || detail === undefined ? 'auto' : detail;
+    const chatDetail = detail === 'low' || detail === 'high' || detail === 'auto' ? { detail } : {};
     const chat = { type: 'image_url', image_url: { url: png, detail } };
     const input = { type: 'input_image', image_url: png, detail };
     expect(translate(CHAT, RESPONSES, { messages: [user([chat])] })).toEqual([
-      { type: 'message', ...user([{ ...input, detail: valid ? detail : 'auto' }]) },
+      { type: 'message', ...user([{ ...input, detail: responsesDetail }]) },
     ]);
     expect(translate(RESPONSES, CHAT, { input: [{ type: 'message', ...user([input]) }] })).toEqual([
-      user([valid ? chat : { type: 'image_url', image_url: { url: png } }]),
+      user([{ type: 'image_url', image_url: { url: png, ...chatDetail } }]),
     ]);
   });
 });
@@ -286,6 +287,7 @@ describe('PDF filenames and payloads', () => {
     ['a line-wrapped data URL', 'data:Application/PDF;base64,JVBE\r\nRi0x LjQK\n'],
     ['padded raw base64', '\n JVBERi0xLjQK  '],
     ['line-wrapped raw base64', 'JVBERi0x\nLjQK\n'],
+    ['raw base64 with a line break inside the PDF signature', 'JVBE\r\nRi0xLjQK\n'],
   ])('sends %s from OpenAI to Messages as clean base64', (_label, file_data) => {
     const chat = { messages: [user([{ type: 'file', file: { file_data } }])] };
     const responses = { input: [user([{ type: 'input_file', file_data }])] };
