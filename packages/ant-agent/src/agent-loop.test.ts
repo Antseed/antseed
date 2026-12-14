@@ -545,3 +545,262 @@ describe('runAgentLoopStream — a round mixing internal and buyer tool calls', 
     expect(parseSSEResponse(encoder.encode(text), 'openai')).toEqual(bufferedEquivalent(badArgs, 'openai'));
   });
 });
+
+// ─── Where the filter and the loop could disagree ────────────────
+
+/** The JSON payload of one SSE event, whether or not `data:` has a space after it. */
+function eventData(event: string): Record<string, unknown> {
+  const line = event.split('\n').find(l => l.startsWith('data:'))!;
+  return JSON.parse(line.slice(5)) as Record<string, unknown>;
+}
+
+/** The JSON payloads of a forwarded stream, without `[DONE]`. */
+function streamData(text: string): Record<string, unknown>[] {
+  return text.split('\n\n')
+    .filter(e => e.split('\n').some(l => l.startsWith('data:') && l.slice(5).trim() !== '[DONE]'))
+    .map(eventData);
+}
+
+type ChatChoiceDelta = {
+  index: number;
+  delta: { content?: string; tool_calls?: Record<string, unknown>[] };
+  finish_reason: string | null;
+};
+
+function chatChunk(choice: number, delta: ChatChoiceDelta['delta'], finish: string | null = null): Record<string, unknown> {
+  return { id: 'chatcmpl-n', model: 'gpt', choices: [{ index: choice, delta, finish_reason: finish }] };
+}
+
+/** Every Chat Completions choice delta the buyer received for one choice. */
+function choiceDeltas(text: string, choice: number): ChatChoiceDelta[] {
+  return streamData(text)
+    .flatMap(data => (data.choices as ChatChoiceDelta[] | undefined) ?? [])
+    .filter(c => c.index === choice);
+}
+
+describe('runAgentLoopStream — Chat Completions with several choices', () => {
+  // n: 2. Choice 0 calls the buyer's tool and choice 1 the agent's, both at
+  // tool index 0, with the buyer's call opening first.
+  const TWO_CHOICES_SSE = [
+    dataLine(chatChunk(0, { content: 'Fetching. ' })),
+    dataLine(chatChunk(1, { content: 'Checking. ' })),
+    dataLine(chatChunk(0, { tool_calls: [{ index: 0, id: 'call_buyer', type: 'function', function: { name: 'web_fetch', arguments: '' } }] })),
+    dataLine(chatChunk(1, { tool_calls: [{ index: 0, id: 'call_agent', type: 'function', function: { name: 'antseed_get_tx', arguments: '' } }] })),
+    dataLine(chatChunk(0, { tool_calls: [{ index: 0, function: { arguments: '{"url":"https://example.com"}' } }] })),
+    dataLine(chatChunk(1, { tool_calls: [{ index: 0, function: { arguments: '{"hash":"0xabc"}' } }] })),
+    dataLine(chatChunk(0, {}, 'tool_calls')),
+    dataLine(chatChunk(1, {}, 'tool_calls')),
+    dataLine('[DONE]'),
+  ].join('');
+
+  it("keeps one choice's tool call when another choice hides the same tool index", async () => {
+    const { text, doneCount, upstreamCalls, toolRuns } = await runMixed('openai', [TWO_CHOICES_SSE]);
+
+    expect(upstreamCalls).toBe(1);
+    expect(toolRuns).toBe(0);
+    expect(doneCount).toBe(1);
+    expect(text).not.toContain('antseed');
+    expect(text.endsWith('data: [DONE]\n\n')).toBe(true);
+
+    const buyerCall = choiceDeltas(text, 0).flatMap(c => c.delta.tool_calls ?? []);
+    expect(buyerCall).toEqual([
+      { index: 0, id: 'call_buyer', type: 'function', function: { name: 'web_fetch', arguments: '' } },
+      { index: 0, function: { arguments: '{"url":"https://example.com"}' } },
+    ]);
+    // Choice 0 still asks for its tool; choice 1 has none left, so it stops.
+    expect(choiceDeltas(text, 0).map(c => c.finish_reason).filter(Boolean)).toEqual(['tool_calls']);
+    expect(choiceDeltas(text, 1).map(c => c.finish_reason).filter(Boolean)).toEqual(['stop']);
+    expect(choiceDeltas(text, 1).flatMap(c => c.delta.tool_calls ?? [])).toEqual([]);
+  });
+
+  it.each([1, 7, 64])('keeps both choices the same when cut every %i bytes', async (step) => {
+    const whole = await runMixed('openai', [TWO_CHOICES_SSE]);
+    const { text, doneCount, toolRuns } = await runMixed('openai', [TWO_CHOICES_SSE], [everyOffset(TWO_CHOICES_SSE, step)]);
+
+    expect(toolRuns).toBe(0);
+    expect(doneCount).toBe(1);
+    expect(text).toBe(whole.text);
+  });
+
+  it('assembles each choice separately', () => {
+    const parsed = parseSSEResponse(encoder.encode(TWO_CHOICES_SSE), 'openai');
+    const choices = parsed.choices as { index: number; message: { content: string; tool_calls: { id: string }[] } }[];
+
+    expect(choices.map(c => c.index)).toEqual([0, 1]);
+    expect(choices.map(c => c.message.content)).toEqual(['Fetching. ', 'Checking. ']);
+    expect(choices.map(c => c.message.tool_calls.map(tc => tc.id))).toEqual([['call_buyer'], ['call_agent']]);
+  });
+});
+
+describe('runAgentLoopStream — a buyer call the filter saw ends the loop', () => {
+  it('reads `data:` without a space the way the filter does', async () => {
+    // The agent's call uses `data: `, the buyer's the equally valid `data:`.
+    const noSpace = (data: Record<string, unknown>): string => `data:${JSON.stringify(data)}\n\n`;
+    const upstream = [
+      dataLine({ id: 'chatcmpl-s', model: 'gpt', choices: [{ index: 0, delta: { role: 'assistant', content: 'Let me check. ' }, finish_reason: null }] }),
+      dataLine(openAIToolDelta(0, { id: 'call_agent', type: 'function', function: { name: 'antseed_get_tx', arguments: '{"hash":"0xabc"}' } })),
+      noSpace(openAIToolDelta(1, { id: 'call_buyer', type: 'function', function: { name: 'web_fetch', arguments: '' } })),
+      noSpace(openAIToolDelta(1, { function: { arguments: '{"url":"https://example.com"}' } })),
+      noSpace({ id: 'chatcmpl-s', model: 'gpt', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }),
+      'data:[DONE]\n\n',
+    ].join('');
+    const { text, doneCount, upstreamCalls, toolRuns } = await runMixed('openai', [upstream]);
+
+    expect(upstreamCalls).toBe(1);
+    expect(toolRuns).toBe(0);
+    expect(doneCount).toBe(1);
+    expect(text).not.toContain('antseed');
+    expect(choiceDeltas(text, 0).flatMap(c => c.delta.tool_calls ?? [])).toEqual([
+      { index: 0, id: 'call_buyer', type: 'function', function: { name: 'web_fetch', arguments: '' } },
+      { index: 0, function: { arguments: '{"url":"https://example.com"}' } },
+    ]);
+    expect(text).toContain('"finish_reason":"tool_calls"');
+    expect(text.endsWith('data:[DONE]\n\n')).toBe(true);
+  });
+
+  it("keeps a buyer call whose arguments the length limit cut off", async () => {
+    const upstream = [
+      dataLine(openAIToolDelta(0, { id: 'call_agent', type: 'function', function: { name: 'antseed_get_tx', arguments: '{"hash":"0xabc"}' } })),
+      dataLine(openAIToolDelta(1, { id: 'call_buyer', type: 'function', function: { name: 'web_fetch', arguments: '{"url":"https://exa' } })),
+      dataLine({ id: 'chatcmpl-m', model: 'gpt', choices: [{ index: 0, delta: {}, finish_reason: 'length' }] }),
+      dataLine('[DONE]'),
+    ].join('');
+    const { text, doneCount, upstreamCalls, toolRuns } = await runMixed('openai', [upstream]);
+
+    expect(upstreamCalls).toBe(1);
+    expect(toolRuns).toBe(0);
+    expect(doneCount).toBe(1);
+    expect(text).not.toContain('antseed');
+    expect(choiceDeltas(text, 0).flatMap(c => c.delta.tool_calls ?? [])).toEqual([
+      { index: 0, id: 'call_buyer', type: 'function', function: { name: 'web_fetch', arguments: '{"url":"https://exa' } },
+    ]);
+    expect(choiceDeltas(text, 0).map(c => c.finish_reason).filter(Boolean)).toEqual(['length']);
+    expect(text.endsWith('data: [DONE]\n\n')).toBe(true);
+  });
+});
+
+describe('runAgentLoopStream — Responses terminal output', () => {
+  it('keeps a buyer call that only the terminal output lists', async () => {
+    // The agent's call streams item by item; the buyer's appears only in
+    // response.completed, which the buyer adapter accepts.
+    const upstream = [
+      sse('response.created', { type: 'response.created', response: { id: 'resp_t', model: 'gpt', output: [] } }),
+      sse('response.output_item.added', { type: 'response.output_item.added', output_index: 0, item: { ...MESSAGE_ITEM, content: [] } }),
+      sse('response.content_part.added', { type: 'response.content_part.added', output_index: 0, content_index: 0, part: { type: 'output_text', text: '' } }),
+      sse('response.output_text.delta', { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'Let me check. ' }),
+      sse('response.output_item.done', { type: 'response.output_item.done', output_index: 0, item: MESSAGE_ITEM }),
+      sse('response.output_item.added', { type: 'response.output_item.added', output_index: 1, item: { ...AGENT_CALL_ITEM, arguments: '' } }),
+      sse('response.output_item.done', { type: 'response.output_item.done', output_index: 1, item: AGENT_CALL_ITEM }),
+      sse('response.completed', { type: 'response.completed', response: { id: 'resp_t', model: 'gpt', status: 'completed', output: [MESSAGE_ITEM, AGENT_CALL_ITEM, BUYER_CALL_ITEM] } }),
+    ].join('');
+    const { text, doneCount, upstreamCalls, toolRuns } = await runMixed('openai-responses', [upstream]);
+
+    expect(upstreamCalls).toBe(1);
+    expect(toolRuns).toBe(0);
+    expect(doneCount).toBe(1);
+    expect(text).not.toContain('antseed');
+    const completed = streamData(text).find(d => d.type === 'response.completed')!;
+    expect((completed.response as { output: { id: string }[] }).output.map(item => item.id)).toEqual(['msg_r', 'fc_buyer']);
+  });
+
+  it('reads the output nested in response.completed', () => {
+    const upstream = sse('response.completed', { type: 'response.completed', response: { id: 'resp_n', model: 'gpt', status: 'completed', output: [MESSAGE_ITEM, BUYER_CALL_ITEM] } });
+    const parsed = parseSSEResponse(encoder.encode(upstream), 'openai-responses');
+
+    expect(parsed.id).toBe('resp_n');
+    expect((parsed.output as { id: string }[]).map(item => item.id)).toEqual(['msg_r', 'fc_buyer']);
+  });
+});
+
+describe('runAgentLoopStream — Anthropic block indexes across rounds', () => {
+  // Round 1 sends text at index 0, then calls the agent's tool. Round 2 calls
+  // the agent's tool at 0 and the buyer's at 1, so the loop ends there.
+  const ROUND_ONE = [
+    sse('message_start', { type: 'message_start', message: { id: 'msg_1', model: 'claude' } }),
+    sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+    sse('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Let me check. ' } }),
+    sse('content_block_stop', { type: 'content_block_stop', index: 0 }),
+    sse('content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'toolu_agent_1', name: 'antseed_get_tx', input: {} } }),
+    sse('content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"hash":"0xabc"}' } }),
+    sse('content_block_stop', { type: 'content_block_stop', index: 1 }),
+    sse('message_delta', { type: 'message_delta', delta: { stop_reason: 'tool_use' } }),
+    sse('message_stop', { type: 'message_stop' }),
+  ].join('');
+  const ROUND_TWO = [
+    sse('message_start', { type: 'message_start', message: { id: 'msg_2', model: 'claude' } }),
+    sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_agent_2', name: 'antseed_get_tx', input: {} } }),
+    sse('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"hash":"0xdef"}' } }),
+    sse('content_block_stop', { type: 'content_block_stop', index: 0 }),
+    sse('content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'toolu_buyer', name: 'web_fetch', input: {} } }),
+    sse('content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"url":"https://example.com"}' } }),
+    sse('content_block_stop', { type: 'content_block_stop', index: 1 }),
+    sse('message_delta', { type: 'message_delta', delta: { stop_reason: 'tool_use' } }),
+    sse('message_stop', { type: 'message_stop' }),
+  ].join('');
+
+  it("keeps the first round's text when a later round releases a buyer call", async () => {
+    const { text, doneCount, upstreamCalls, toolRuns } = await runMixed('anthropic', [ROUND_ONE, ROUND_TWO]);
+
+    expect(upstreamCalls).toBe(2);
+    expect(toolRuns).toBe(1);
+    expect(doneCount).toBe(1);
+    expectWellFormedSse(text);
+    expect(text).not.toContain('antseed');
+    const starts = streamData(text).filter(d => d.type === 'content_block_start');
+    expect(starts.map(d => [d.index, (d.content_block as { type: string }).type])).toEqual([[0, 'text'], [1, 'tool_use']]);
+    const assembled = parseSSEResponse(encoder.encode(text), 'anthropic');
+    expect(assembled.content).toEqual([
+      { type: 'text', text: 'Let me check. ' },
+      { type: 'tool_use', id: 'toolu_buyer', name: 'web_fetch', input: { url: 'https://example.com' } },
+    ]);
+  });
+
+  it.each([1, 7, 64])('numbers the blocks the same when cut every %i bytes', async (step) => {
+    const { text, doneCount } = await runMixed('anthropic', [ROUND_ONE, ROUND_TWO],
+      [everyOffset(ROUND_ONE, step), everyOffset(ROUND_TWO, step)]);
+
+    expect(doneCount).toBe(1);
+    expectWellFormedSse(text);
+    expect(text).not.toContain('antseed');
+    expect(parseSSEResponse(encoder.encode(text), 'anthropic').content).toEqual([
+      { type: 'text', text: 'Let me check. ' },
+      { type: 'tool_use', id: 'toolu_buyer', name: 'web_fetch', input: { url: 'https://example.com' } },
+    ]);
+  });
+
+  it('numbers a later text-only round after the blocks already sent', async () => {
+    const { text, toolRuns } = await runMixed('anthropic', [ROUND_ONE, ITER2_SSE]);
+
+    expect(toolRuns).toBe(1);
+    const assembled = parseSSEResponse(encoder.encode(text), 'anthropic');
+    expect(assembled.content).toEqual([
+      { type: 'text', text: 'Let me check. ' },
+      { type: 'text', text: 'Final answer' },
+    ]);
+  });
+
+  it('numbers the final call after max iterations after the blocks already sent', async () => {
+    let toolRuns = 0;
+    const getTx: AntAgentTool = {
+      name: 'get_tx',
+      description: 'Look up a transaction.',
+      parameters: { type: 'object', properties: { hash: { type: 'string' } } },
+      execute: () => { toolRuns++; return 'tx details'; },
+    };
+    const buyer = collectBuyerStream();
+    await runAgentLoopStream(
+      streamFake([ROUND_ONE, ITER2_SSE], []),
+      makeReq(),
+      () => ({ definition: AGENT, tools: [getTx] }),
+      buyer.callbacks,
+      { maxIterations: 1 },
+    );
+
+    expect(toolRuns).toBe(1);
+    const assembled = parseSSEResponse(encoder.encode(buyer.text()), 'anthropic');
+    expect(assembled.content).toEqual([
+      { type: 'text', text: 'Let me check. ' },
+      { type: 'text', text: 'Final answer' },
+    ]);
+  });
+});

@@ -8,6 +8,23 @@ import type { RequestFormat } from './tools.js';
 const decoder = new TextDecoder();
 
 /**
+ * The value of an SSE `field:` line, or undefined if the line is another field.
+ * The SSE spec makes the one space after the colon optional, so `data: {...}`
+ * and `data:{...}` carry the same value.
+ */
+export function sseFieldValue(line: string, field: string): string | undefined {
+  if (!line.startsWith(field)) return undefined;
+  const rest = line.slice(field.length);
+  if (rest === '') return '';
+  if (rest[0] !== ':') return undefined;
+  return rest[1] === ' ' ? rest.slice(2) : rest.slice(1);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
  * Parse OpenAI SSE format into a non-streaming response object.
  *
  * OpenAI SSE lines look like:
@@ -17,19 +34,26 @@ const decoder = new TextDecoder();
 function parseOpenAISSE(sseText: string): Record<string, unknown> {
   let id = '';
   let model = '';
-  let content = '';
-  let finishReason = '';
-  const toolCalls: {
-    id: string;
-    type: string;
-    function: { name: string; arguments: string };
-  }[] = [];
+  // Each choice streams its own content and tool calls, keyed by its stable
+  // `index`: a chunk's choices array holds only the choices it updates.
+  interface ChoiceState {
+    content: string;
+    finishReason: string;
+    toolCalls: { id: string; type: string; function: { name: string; arguments: string } }[];
+  }
+  const choiceStates = new Map<number, ChoiceState>([[0, { content: '', finishReason: '', toolCalls: [] }]]);
+  const stateFor = (index: number): ChoiceState => {
+    let state = choiceStates.get(index);
+    if (!state) choiceStates.set(index, state = { content: '', finishReason: '', toolCalls: [] });
+    return state;
+  };
 
   for (const line of sseText.split('\n')) {
-    if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
+    const payload = sseFieldValue(line, 'data')?.trimEnd();
+    if (payload === undefined || payload === '[DONE]') continue;
     let chunk: Record<string, unknown>;
     try {
-      chunk = JSON.parse(line.slice(6).trimEnd()) as Record<string, unknown>;
+      chunk = JSON.parse(payload) as Record<string, unknown>;
     } catch {
       continue;
     }
@@ -37,53 +61,58 @@ function parseOpenAISSE(sseText: string): Record<string, unknown> {
     if (chunk.id) id = chunk.id as string;
     if (chunk.model) model = chunk.model as string;
 
-    const choices = chunk.choices as { delta?: Record<string, unknown>; finish_reason?: string }[] | undefined;
-    const choice = choices?.[0];
-    if (!choice) continue;
+    const choices = Array.isArray(chunk.choices) ? chunk.choices : [];
+    choices.forEach((choice: unknown, position: number) => {
+      if (!isRecord(choice)) return;
+      const state = stateFor(typeof choice.index === 'number' ? choice.index : position);
 
-    if (choice.finish_reason) finishReason = choice.finish_reason;
-    const delta = choice.delta;
-    if (!delta) continue;
+      if (typeof choice.finish_reason === 'string' && choice.finish_reason) state.finishReason = choice.finish_reason;
+      const delta = isRecord(choice.delta) ? choice.delta : undefined;
+      if (!delta) return;
 
-    if (typeof delta.content === 'string') content += delta.content;
+      if (typeof delta.content === 'string') state.content += delta.content;
 
-    const deltaCalls = delta.tool_calls as {
-      index: number;
-      id?: string;
-      type?: string;
-      function?: { name?: string; arguments?: string };
-    }[] | undefined;
+      const deltaCalls = delta.tool_calls as {
+        index: number;
+        id?: string;
+        type?: string;
+        function?: { name?: string; arguments?: string };
+      }[] | undefined;
 
-    if (deltaCalls) {
-      for (const tc of deltaCalls) {
-        if (tc.id) {
-          toolCalls[tc.index] = {
-            id: tc.id,
-            type: tc.type ?? 'function',
-            function: {
-              name: tc.function?.name ?? '',
-              arguments: tc.function?.arguments ?? '',
-            },
-          };
-        } else if (tc.function?.arguments && toolCalls[tc.index] != null) {
-          toolCalls[tc.index]!.function.arguments += tc.function.arguments;
+      if (deltaCalls) {
+        for (const tc of deltaCalls) {
+          if (tc.id) {
+            state.toolCalls[tc.index] = {
+              id: tc.id,
+              type: tc.type ?? 'function',
+              function: {
+                name: tc.function?.name ?? '',
+                arguments: tc.function?.arguments ?? '',
+              },
+            };
+          } else if (tc.function?.arguments && state.toolCalls[tc.index] != null) {
+            state.toolCalls[tc.index]!.function.arguments += tc.function.arguments;
+          }
         }
       }
-    }
-  }
-
-  const message: Record<string, unknown> = { role: 'assistant' };
-  if (toolCalls.length > 0) {
-    message.content = content || null;
-    message.tool_calls = toolCalls;
-  } else {
-    message.content = content;
+    });
   }
 
   return {
     id,
     model,
-    choices: [{ index: 0, message, finish_reason: finishReason }],
+    choices: [...choiceStates.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([index, state]) => {
+        const message: Record<string, unknown> = { role: 'assistant' };
+        if (state.toolCalls.length > 0) {
+          message.content = state.content || null;
+          message.tool_calls = state.toolCalls;
+        } else {
+          message.content = state.content;
+        }
+        return { index, message, finish_reason: state.finishReason };
+      }),
   };
 }
 
@@ -107,17 +136,19 @@ function parseAnthropicSSE(sseText: string): Record<string, unknown> {
   let currentEvent = '';
 
   for (const line of lines) {
-    if (line.startsWith('event: ')) {
-      currentEvent = line.slice(7).trim();
+    const eventName = sseFieldValue(line, 'event');
+    if (eventName !== undefined) {
+      currentEvent = eventName.trim();
       continue;
     }
-    if (!line.startsWith('data: ')) continue;
+    const payload = sseFieldValue(line, 'data');
+    if (payload === undefined) continue;
 
     let data: Record<string, unknown>;
     const event = currentEvent;
     currentEvent = '';
     try {
-      data = JSON.parse(line.slice(6).trimEnd()) as Record<string, unknown>;
+      data = JSON.parse(payload.trimEnd()) as Record<string, unknown>;
     } catch {
       continue;
     }
@@ -198,28 +229,36 @@ function parseOpenAIResponsesSSE(sseText: string): Record<string, unknown> {
   let currentEvent = '';
 
   for (const line of lines) {
-    if (line.startsWith('event: ')) {
-      currentEvent = line.slice(7).trim();
+    const eventName = sseFieldValue(line, 'event');
+    if (eventName !== undefined) {
+      currentEvent = eventName.trim();
       continue;
     }
-    if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
+    const payload = sseFieldValue(line, 'data')?.trimEnd();
+    if (payload === undefined || payload === '[DONE]') continue;
 
     let data: Record<string, unknown>;
     const event = currentEvent;
     currentEvent = '';
     try {
-      data = JSON.parse(line.slice(6).trimEnd()) as Record<string, unknown>;
+      data = JSON.parse(payload) as Record<string, unknown>;
     } catch {
       continue;
     }
 
     if (event === 'response.created' || event === 'response.completed') {
-      if (data.id) id = data.id as string;
-      if (data.model) model = data.model as string;
-      if (data.status) status = data.status as string;
-      // If response.completed has output, use it directly
-      if (event === 'response.completed' && Array.isArray(data.output)) {
-        return data;
+      // The response object is nested under `response`; older shapes put its
+      // fields at the top level.
+      const response = isRecord(data.response) ? data.response : data;
+      if (response.id) id = response.id as string;
+      if (response.model) model = response.model as string;
+      if (response.status) status = response.status as string;
+      // response.completed repeats the whole output, including items that were
+      // never streamed one by one: use it directly. An empty nested output
+      // leaves the streamed items in charge.
+      if (event === 'response.completed' && Array.isArray(response.output)
+        && (response === data || response.output.length > 0)) {
+        return response;
       }
     } else if (event === 'response.output_item.added') {
       const idx = data.output_index as number;
@@ -289,7 +328,7 @@ export function parseSSEResponse(
   // If the body looks like plain JSON (no SSE markers), parse it directly.
   // This handles cases where the provider returns a non-streaming response
   // from a streaming endpoint (e.g. error responses, or testing mocks).
-  if (!text.split('\n').some(l => l.startsWith('data: ') || l.startsWith('event: '))) {
+  if (!text.split('\n').some(l => sseFieldValue(l, 'data') !== undefined || sseFieldValue(l, 'event') !== undefined)) {
     try {
       return JSON.parse(text) as Record<string, unknown>;
     } catch {

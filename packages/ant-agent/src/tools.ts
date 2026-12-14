@@ -124,13 +124,36 @@ export function inspectResponse(
   responseBody: Record<string, unknown>,
   format: RequestFormat,
 ): LoopAction {
-  const allCalls = extractToolCalls(responseBody, format);
-  const internalCalls = allCalls.filter(c => c.name.startsWith(TOOL_PREFIX));
-  const hasBuyerCalls = allCalls.length > internalCalls.length;
+  const internalCalls = extractToolCalls(responseBody, format)
+    .filter(c => c.name.startsWith(TOOL_PREFIX));
 
   if (internalCalls.length === 0) return { type: 'done' };
-  if (hasBuyerCalls) return { type: 'done' };
+  if (hasBuyerToolCall(responseBody, format)) return { type: 'done' };
   return { type: 'continue', internalCalls };
+}
+
+/**
+ * Whether the response names a buyer (non-antseed_*) tool call anywhere: in any
+ * Chat Completions choice, and even if its arguments are cut off or not JSON.
+ * The buyer has to see that call, so the loop must not continue past it.
+ */
+function hasBuyerToolCall(body: Record<string, unknown>, format: RequestFormat): boolean {
+  const isBuyerName = (name: unknown): boolean =>
+    typeof name === 'string' && name !== '' && !name.startsWith(TOOL_PREFIX);
+  const list = (value: unknown): Record<string, unknown>[] =>
+    Array.isArray(value) ? value.filter((v): v is Record<string, unknown> => typeof v === 'object' && v !== null) : [];
+
+  if (format === 'openai') {
+    return list(body.choices).some(choice => {
+      const message = choice.message as Record<string, unknown> | undefined;
+      return list(message?.tool_calls).some(tc =>
+        isBuyerName((tc.function as Record<string, unknown> | undefined)?.name));
+    });
+  }
+  if (format === 'openai-responses') {
+    return list(body.output).some(item => item.type === 'function_call' && isBuyerName(item.name));
+  }
+  return list(body.content).some(block => block.type === 'tool_use' && isBuyerName(block.name));
 }
 
 function extractToolCalls(
