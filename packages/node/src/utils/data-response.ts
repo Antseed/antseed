@@ -2,7 +2,7 @@ import type { DataRelayRefusalCode } from '@antseed/api-adapter';
 import { promisify } from 'node:util';
 import { brotliDecompress, gunzip, inflate, type ZlibOptions } from 'node:zlib';
 import { debugWarn } from './debug.js';
-import { httpResponseLayout } from '@antseed/protocol/request-codec';
+import { MAX_HTTP_HEADER_FIELD, httpResponseLayout, inspectHttpResponseHeaders } from '@antseed/protocol/request-codec';
 import { MAX_FRAME_PLAINTEXT_BYTES } from '../p2p/secure-channel.js';
 import { isExposedDataResponseHeader, isRelayedDataLocation } from './response-headers.js';
 
@@ -120,9 +120,6 @@ export async function exposedDataResponse<T extends DataAnswer>(
   return fitted(response, { ...response, headers, body }, limit);
 }
 
-/** The largest length the response codec writes in a header name's or value's two-byte length field. */
-const MAX_CODEC_FIELD_BYTES = 0xffff;
-
 /**
  * The answer, or the node's refusal when the codec cannot carry it in one frame: its size as the
  * response codec lays it out (`httpResponseLayout`), and each header name and value, and their
@@ -130,9 +127,10 @@ const MAX_CODEC_FIELD_BYTES = 0xffff;
  */
 function fitted<T extends DataAnswer>(original: T, answer: T, limit: number): DataRelayResult<T> {
   const layout = httpResponseLayout(answer);
-  if (layout.headers.length > MAX_CODEC_FIELD_BYTES) return tooLarge(original, limit);
-  if (layout.headers.some(({ key, val }) => key.length > MAX_CODEC_FIELD_BYTES || val.length > MAX_CODEC_FIELD_BYTES)) {
-    return refusal(original, 'data_response_too_large', `A header of the data API's answer is longer than ${MAX_CODEC_FIELD_BYTES} bytes, the most one header carries.`);
+  const unfit = inspectHttpResponseHeaders(layout);
+  if (unfit === 'too-many-headers') return tooLarge(original, limit);
+  if (unfit === 'header-too-long') {
+    return refusal(original, 'data_response_too_large', `A header of the data API's answer is longer than ${MAX_HTTP_HEADER_FIELD} bytes, the most one header carries.`);
   }
   return layout.size > limit ? tooLarge(original, limit) : { kind: 'provider', response: answer };
 }

@@ -182,6 +182,20 @@ export function httpResponseLayout(resp: Pick<SerializedHttpResponse, 'requestId
   return { requestId, headers, size };
 }
 
+/** The most a two-byte length field of the codec holds: a header count, or a header name's or value's length. */
+export const MAX_HTTP_HEADER_FIELD = 0xffff;
+
+/**
+ * What in a layout the codec's two-byte fields cannot carry: more headers than the count field
+ * holds, or a header name or value longer than its length field; null when every field fits.
+ * `encodeHttpResponse` does not check these itself.
+ */
+export function inspectHttpResponseHeaders(layout: Pick<HttpResponseLayout, 'headers'>): 'too-many-headers' | 'header-too-long' | null {
+  if (layout.headers.length > MAX_HTTP_HEADER_FIELD) return 'too-many-headers';
+  if (layout.headers.some(({ key, val }) => key.length > MAX_HTTP_HEADER_FIELD || val.length > MAX_HTTP_HEADER_FIELD)) return 'header-too-long';
+  return null;
+}
+
 export function encodeHttpResponse(resp: SerializedHttpResponse): Uint8Array {
   if (!resp.body) {
     resp = { ...resp, body: new Uint8Array(0) };
