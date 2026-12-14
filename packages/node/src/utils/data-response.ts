@@ -69,8 +69,9 @@ function tooLarge<T extends DataAnswer>(response: T, limit: number): DataRelayRe
  * A provider hands over its body as its Content-Encoding says it is: a provider whose HTTP client
  * decoded the body drops that header, as `HttpRelay` does. A gzip, deflate or br body is decoded
  * here, and goes on without the header. One that does not decode, or decodes from only part of
- * its bytes, is corrupt. Any other encoding, and a range of an encoded body, which does not decode
- * alone, goes on as sent with its Content-Encoding. A corrupt body, and one that with the API's
+ * its bytes, is corrupt. Any other encoding, a range of an encoded body, which does not decode
+ * alone, an answer marked `Cache-Control: no-transform` and one with no body go on as sent, with
+ * their Content-Encoding. A corrupt body, and one that with the API's
  * headers kept here is larger than `limit`, as sent or decoded, is answered with a 502 the node
  * writes itself (a `refusal`), which is never billed. The limit is `MAX_DATA_RESPONSE_BYTES`, or
  * less on a connection whose messages are smaller (`dataResponseLimit`).
@@ -87,12 +88,19 @@ export async function exposedDataResponse<T extends DataAnswer>(
   const encodingHeader = Object.keys(headers).find((name) => name.toLowerCase() === 'content-encoding');
   const encodings = (encodingHeader ? headers[encodingHeader]! : '').split(',').map((value) => value.trim().toLowerCase())
     .filter((value) => value.length > 0 && value !== 'identity');
-  if (encodingHeader) delete headers[encodingHeader];
-  if (encodings.length === 0 || response.body.length === 0) return fitted(response, { ...response, headers }, limit);
-  const range = Object.keys(headers).some((name) => name.toLowerCase() === 'content-range');
-  if (range || encodings.some((encoding) => !CONTENT_DECODERS.has(encoding))) {
-    return fitted(response, { ...response, headers: { ...headers, [encodingHeader!]: response.headers[encodingHeader!]! } }, limit);
+  if (encodings.length === 0) {
+    if (encodingHeader) delete headers[encodingHeader];
+    return fitted(response, { ...response, headers }, limit);
   }
+  const range = Object.keys(headers).some((name) => name.toLowerCase() === 'content-range');
+  const noTransform = Object.entries(headers).some(([name, value]) => name.toLowerCase() === 'cache-control'
+    && value.split(',').some((directive) => directive.trim().toLowerCase() === 'no-transform'));
+  // Sent as it came, encoding and all: a bodyless answer (a HEAD's describes the GET's body), a
+  // range, an answer the API marked `no-transform`, and a coding this node does not decode.
+  if (response.body.length === 0 || range || noTransform || encodings.some((encoding) => !CONTENT_DECODERS.has(encoding))) {
+    return fitted(response, { ...response, headers }, limit);
+  }
+  delete headers[encodingHeader!];
   let body: Uint8Array = response.body;
   // Encodings are listed in the order they were applied: undo them last first.
   for (const encoding of [...encodings].reverse()) {

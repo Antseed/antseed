@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { gzipSync } from 'node:zlib';
 import { exposedDataResponse } from '../src/utils/data-response.js';
 
 const created = (location: string) => ({
@@ -34,5 +35,36 @@ describe("a data answer's Location", () => {
     expect(kind).toBe('provider');
     expect(Object.keys(response.headers).map((name) => name.toLowerCase())).not.toContain('location');
     expect(response.headers['content-type']).toBe('application/json');
+  });
+});
+
+describe("a data answer's content coding", () => {
+  const json = new TextEncoder().encode(JSON.stringify({ flights: [1, 2, 3] }));
+  const gzipped = new Uint8Array(gzipSync(json));
+
+  it("decodes a gzip answer and drops its Content-Encoding", async () => {
+    const { kind, response } = await exposedDataResponse({ requestId: 'r1', statusCode: 200, headers: { 'content-type': 'application/json', 'Content-Encoding': 'gzip' }, body: gzipped });
+    expect(kind).toBe('provider');
+    expect(response.headers['Content-Encoding']).toBeUndefined();
+    expect(Buffer.from(response.body)).toEqual(Buffer.from(json));
+  });
+
+  it('relays a gzip answer the API marked no-transform as it was sent', async () => {
+    const headers = { 'content-type': 'application/json', 'Content-Encoding': 'gzip', 'Cache-Control': 'private, No-Transform' };
+    const { kind, response } = await exposedDataResponse({ requestId: 'r1', statusCode: 200, headers, body: gzipped });
+    expect(kind).toBe('provider');
+    expect(response.headers['Content-Encoding']).toBe('gzip');
+    expect(Buffer.from(response.body)).toEqual(Buffer.from(gzipped));
+  });
+
+  it("keeps a bodyless answer's Content-Encoding: a HEAD's describes the GET's body", async () => {
+    const { kind, response } = await exposedDataResponse({ requestId: 'r1', statusCode: 200, headers: { 'content-type': 'application/json', 'Content-Encoding': 'gzip' }, body: new Uint8Array() });
+    expect(kind).toBe('provider');
+    expect(response.headers['Content-Encoding']).toBe('gzip');
+  });
+
+  it('drops an identity Content-Encoding', async () => {
+    const { response } = await exposedDataResponse({ requestId: 'r1', statusCode: 200, headers: { 'Content-Encoding': 'identity' }, body: json });
+    expect(response.headers['Content-Encoding']).toBeUndefined();
   });
 });
