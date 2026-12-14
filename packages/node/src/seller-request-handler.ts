@@ -288,6 +288,8 @@ interface BuyerUsageHold {
   reservation: BuyerUsageReservation | null;
   estimate: number;
   tokens: number;
+  /** Gives back the channel reserve a running data call holds (`_dataReserveHolds`). */
+  releaseReserve?: () => void;
 }
 
 /** Output reserved against buyer limits for a running request that sets no output maximum. */
@@ -329,6 +331,8 @@ export class SellerRequestHandler {
   private _metadataRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   /** Request bodies in memory on every connection: uploads still arriving and requests being served. */
   private readonly _inFlightRequestBytes: ByteBudget;
+  /** A channel's reserve held by its running data calls, each at its exact price, keyed by channel id. */
+  private readonly _dataReserveHolds = new Map<string, bigint>();
 
   constructor(deps: SellerRequestHandlerDeps) {
     this._deps = deps;
@@ -959,11 +963,15 @@ export class SellerRequestHandler {
           }
           // A stored ceiling can lag the chain (a top-up that confirmed while
           // the seller was down): check it before treating the channel as full.
-          const reserveEstimateOverdraft = this._deps.reserveEstimateOverdraftUsdc;
+          // A data call's price is exact, so no overdraft covers it, whatever estimates are allowed: it
+          // must fit what the locked reserve has left, less what data calls admitted on the channel and
+          // still running will spend (held until they end), or two could spend the same headroom.
+          const reserveEstimateOverdraft = dataRoute ? 0n : this._deps.reserveEstimateOverdraftUsdc;
+          const heldForData = (): bigint => (dataRoute ? this._dataReserveHolds.get(session.sessionId) ?? 0n : 0n);
           const estimateExceedsReserve = (): boolean => reserveEstimateOverdraft != null
             && reserveMax > 0n
             && estimatedRequestCost > 0n
-            && estimatedRequestCost > (reserveMax > spent ? reserveMax - spent : 0n) + reserveEstimateOverdraft;
+            && estimatedRequestCost + heldForData() > (reserveMax > spent ? reserveMax - spent : 0n) + reserveEstimateOverdraft;
           const atCeiling = (): boolean => reserveMax > 0n && (accepted >= reserveMax || spent > reserveMax || estimateExceedsReserve());
           if (atCeiling()) {
             // A top-up mining in the background may lift the ceiling: wait for
@@ -1024,6 +1032,15 @@ export class SellerRequestHandler {
             ? remainingLockedReserve + reserveEstimateOverdraft
             : null;
           const estimatedCostExceedsLockedReserve = estimateExceedsReserve();
+          // A data call that would fit but for what running data calls hold waits for them: the channel
+          // is busy, not exhausted, since a held call may yet cost nothing. Retryable; the channel stays open.
+          if (dataRoute && estimatedCostExceedsLockedReserve && !isBlocked && estimatedRequestCost <= remainingLockedReserve) {
+            this._sendJsonError(
+              mux, request.requestId, 503, 'seller_busy',
+              'The payment channel\'s reserve is held by data calls still running; retry shortly', { 'retry-after': '1' },
+            );
+            return;
+          }
 
           if (isBlocked || (spent > 0n && (spent > accepted || isAtExactSpendLimit)) || estimatedCostExceedsLockedReserve) {
             const baseRequirements = spm.getPaymentRequirements(
@@ -1113,6 +1130,17 @@ export class SellerRequestHandler {
           if (spmAuthorized && (connectionEnded || !spm.hasSession(buyerPeerId))) {
             sendSessionExpired('the admission checks');
             return;
+          }
+          // Admitted: hold the data call's price against the channel until the call ends. Nothing
+          // awaited since the reserve check above, so no other call was admitted in between.
+          if (dataRoute && estimatedRequestCost > 0n && reserveMax > 0n) {
+            const sessionId = session.sessionId;
+            this._dataReserveHolds.set(sessionId, (this._dataReserveHolds.get(sessionId) ?? 0n) + estimatedRequestCost);
+            usageHold.releaseReserve = () => {
+              const left = (this._dataReserveHolds.get(sessionId) ?? 0n) - estimatedRequestCost;
+              if (left > 0n) this._dataReserveHolds.set(sessionId, left);
+              else this._dataReserveHolds.delete(sessionId);
+            };
           }
         }
       }
@@ -1592,6 +1620,7 @@ export class SellerRequestHandler {
         await handleProxyRequest(request, usageHold);
       } finally {
         usageHold.reservation?.finish(usageHold.tokens);
+        usageHold.releaseReserve?.();
         this._inFlightRequestBytes.release(bodyBytes);
       }
     });

@@ -3338,7 +3338,7 @@ describe('data service seller payments', () => {
 
   it("charges a data call at the price its metadata carries, the one buyers pay, at a float32 rounding boundary", async () => {
     // $20.000012 is 20,000,012 base units as configured, and 20,000,011 as buyers read it from the metadata's float32.
-    const harness = setup();
+    const harness = setup({ getReserveMax: () => 100_000_000n });
     const model = { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd: 20.000012 }] };
     harness.provider.serviceUnitBillingModels = { flights: { 'http-402': model } };
     const announced = decodeMetadata(encodeMetadata({
@@ -3691,6 +3691,38 @@ describe('data service seller payments', () => {
     const response = await harness.send('big', { body });
     expect(response.statusCode).toBe(200);
     expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 5000n);
+  });
+
+  it("refuses a data call its channel's locked reserve cannot cover, with no overdraft configured, before paying the API", async () => {
+    // 8,000 locked, 5,000 spent and signed: a 5,000 call would take the spend to 10,000.
+    const harness = setup({ getReserveMax: () => 8_000n, getCumulativeSpend: () => 5_000n, getAcceptedCumulative: () => 5_000n });
+    const refused = await harness.send('over-reserve');
+    expect(refused.statusCode).toBe(402);
+    expect(JSON.parse(new TextDecoder().decode(refused.body))).toMatchObject({ code: PAYMENT_CODE_CHANNEL_EXHAUSTED, estimatedRequestCost: '5000', remainingLockedReserve: '3000' });
+    expect(harness.provider.handleRequest).not.toHaveBeenCalled();
+  });
+
+  it("holds a running data call's price against the reserve, so a second call cannot spend the same headroom, and gives it back when the call ends", async () => {
+    const harness = setup({ getReserveMax: () => 8_000n });
+    let finish!: () => void;
+    vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => {
+      await new Promise<void>(resolve => { finish = resolve; });
+      return { requestId: request.requestId, statusCode: 503, headers: {}, body: new TextEncoder().encode('{}') };
+    });
+    const first = harness.send('first');
+    await vi.waitFor(() => expect(harness.provider.handleRequest).toHaveBeenCalledOnce());
+    // 8,000 locked and nothing spent yet, but 5,000 is held by the first call: the second does not fit
+    // now, and is told to retry, while the channel stays open (the first call may cost nothing).
+    const second = await harness.send('second');
+    expect([second.statusCode, second.headers['retry-after']]).toEqual([503, '1']);
+    expect(JSON.parse(new TextDecoder().decode(second.body)).error.code).toBe('seller_busy');
+    expect(harness.provider.handleRequest).toHaveBeenCalledOnce();
+    expect(harness.spm.settleSession).not.toHaveBeenCalled();
+    finish();
+    expect((await first).statusCode).toBe(503);
+    // The first call cost nothing and its hold is gone: the next call fits again.
+    expect((await harness.send('third')).statusCode).toBe(200);
+    expect(harness.spm.recordSpend).toHaveBeenLastCalledWith('session-1', 5000n);
   });
 
   it('decodes a compressed data answer, since the encoding header is not forwarded', async () => {
