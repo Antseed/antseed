@@ -17,6 +17,10 @@ import { ANTSEED_ATTEST_PATH, type Prover, type SellerRequest } from '../src/int
 import { ResourceOwnershipStore } from '../src/resources/resource-ownership-store.js';
 import { captureUnitBillingContext, estimateUnitRequestCost } from '../src/billing/unit.js';
 import { mkdtempSync } from 'node:fs';
+import { SellerSessionTracker } from '../src/metering/seller-session-tracker.js';
+import { ReceiptGenerator } from '../src/metering/receipt-generator.js';
+import type { MeteringStorage } from '../src/metering/storage.js';
+import type { Identity } from '../src/p2p/identity.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -3287,6 +3291,24 @@ describe('data service seller payments', () => {
     expect(harness.paymentMux.sendPaymentRequired).not.toHaveBeenCalled();
     expect((await named('api402')).statusCode).toBe(200);
     expect(harness.provider.handleRequest).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a data API's error text and its failures' messages out of the seller's request log, and passes the error on unchanged", async () => {
+    const events: Array<{ statusCode: number; error?: string }> = [];
+    const metering = { insertEvent(event: { statusCode: number; error?: string }) { events.push(event); }, insertReceipt() {}, upsertSession() {} } as unknown as MeteringStorage;
+    const tracker = new SellerSessionTracker({ peerId: 'seller' } as Identity, metering, new ReceiptGenerator({ peerId: 'seller', sign: () => 'f'.repeat(128) }), {}, { onSessionUpdated() {}, onSessionFinalized() {} });
+    const harness = setup({}, { sessionTracker: tracker });
+    const echoed = '{"error":{"message":"unknown airport SENTINEL_INPUT"}}';
+    vi.mocked(harness.provider.handleRequest)
+      .mockImplementationOnce(async request => ({ requestId: request.requestId, statusCode: 422, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(echoed) }))
+      .mockImplementationOnce(async () => { throw new Error('GET /v2/search?passport=SENTINEL_QUERY failed'); });
+    const answer = await harness.send('echo');
+    expect(answer.statusCode).toBe(422);
+    expect(new TextDecoder().decode(answer.body)).toBe(echoed);
+    expect((await harness.send('thrown')).statusCode).toBeGreaterThanOrEqual(500);
+    expect(events.map(event => event.statusCode)).toEqual([422, 500]);
+    expect(events.filter(event => event.error?.includes('SENTINEL'))).toEqual([]);
+    expect(events[1]!.error).toBe('provider call failed');
   });
 
   it("meters a data call at its price per call, and keeps the API's 4xx and the node's refusals out of its performance", async () => {

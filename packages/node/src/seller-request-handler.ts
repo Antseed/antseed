@@ -1372,9 +1372,11 @@ export class SellerRequestHandler {
         } catch (err) {
           const message = err instanceof Error ? err.message : "Internal error";
           // An exception can quote the upstream's answer; content-free mode keeps only that it failed.
-          failureMessage = isContentFreeLogging() ? 'provider call failed' : message;
+          // A data API's failure can quote its caller's inputs (an echoed query, the URL): kept out of logs too.
+          const quotable = isContentFreeLogging() || dataRoute !== null;
+          failureMessage = quotable ? 'provider call failed' : message;
           this._deps.emit('provider:failure', { provider, service: requestedModel, billable: videoRoute?.action !== 'retrieve' });
-          debugWarn(`[SellerHandler] Provider exception: provider="${provider.name}" model="${requestedModel}" buyer=${buyerPeerId.slice(0, 12)}... (${Date.now() - startTime}ms) ${message}`);
+          debugWarn(`[SellerHandler] Provider exception: provider="${provider.name}" model="${requestedModel}" buyer=${buyerPeerId.slice(0, 12)}... (${Date.now() - startTime}ms) ${quotable ? failureMessage : message}`);
           if (videoRoute?.action === 'create') this._closeOneOffBestEffort(oneOffChannelId, 'video create failed');
           // The exception can quote the upstream (its account, its answer): the buyer only learns the request failed.
           responseBody = new TextEncoder().encode(PROVIDER_FAILURE_MESSAGE);
@@ -1470,7 +1472,9 @@ export class SellerRequestHandler {
             latencyMs,
             inputBytes: request.body.length,
             outputBytes: responseForAuth?.streamedBody?.byteLength ?? responseBody.length,
-            responseBody,
+            // A data API's answer is its caller's business: its error text never reaches the request log.
+            // The node's own refusal of it is the node's, and says why.
+            responseBody: dataRoute !== null && !dataRefusal ? new Uint8Array(0) : responseBody,
             providerUsage: responseUsage,
             ...(requestedModel !== 'unknown' ? { service: requestedModel } : {}),
             ...(failureMessage ? { error: failureMessage } : {}),
