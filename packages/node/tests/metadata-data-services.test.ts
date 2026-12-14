@@ -139,6 +139,21 @@ describe('data services in peer metadata', () => {
     });
   });
 
+  it('refuses a data price announced without its data protocol, and in a document older than v21', () => {
+    const billingOnly = dataMetadata();
+    delete billingOnly.providers[0]!.serviceApiProtocols!['flights'];
+    expect(validateMetadata(billingOnly)).toContainEqual({
+      field: 'providers[0].serviceApiProtocols.flights',
+      message: 'Service "flights" lists a http-402 price but does not announce http-402: announce http-402 as its only service API protocol',
+    });
+    // The same with no protocol map at all, in an older document: the price's protocol is too new for it.
+    const older = { ...dataMetadata(), version: 20 };
+    delete older.providers[0]!.serviceApiProtocols;
+    const messages = validateMetadata(older).map((error) => `${error.field}: ${error.message}`);
+    expect(messages).toContain('providers[0].serviceUnitBillingModels.flights.http-402: Service API protocol "http-402" requires metadata version 21');
+    expect(messages).toContain('providers[0].serviceApiProtocols.flights: Service "flights" lists a http-402 price but does not announce http-402: announce http-402 as its only service API protocol');
+  });
+
   it('refuses a data service with no price, more than one price, a price for some calls only, or a name no path can carry', () => {
     const errorsFor = (edit: (provider: PeerMetadata['providers'][number]) => void): string[] => {
       const metadata = dataMetadata();
@@ -225,6 +240,14 @@ describe('a seller registering data services', () => {
     const node = new AntseedNode({ role: 'seller', dataDir });
     expect(() => node.registerProvider(provider({ flights: ['openai-chat-completions', 'http-402'] })))
       .toThrow('Provider "api402" cannot serve its data services: Service "flights" announces http-402 with openai-chat-completions');
+  });
+
+  it('refuses a data price whose service does not announce the data protocol', () => {
+    const node = new AntseedNode({ role: 'seller', dataDir });
+    expect(() => node.registerProvider(provider({ chat: ['openai-chat-completions'] })))
+      .toThrow('Provider "api402" cannot serve its data services: Service "flights" lists a http-402 price but does not announce http-402');
+    expect(() => node.registerProvider(provider(undefined)))
+      .toThrow('Service "flights" lists a http-402 price but does not announce http-402');
   });
 
   it('serves a chat service and a data service side by side under two names', () => {

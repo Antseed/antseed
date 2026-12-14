@@ -44,7 +44,8 @@ export function isPinShapedDataServiceName(service: string): boolean {
 /**
  * The rules a service on a data protocol (`http-402`) breaks, empty when it follows them all:
  *
- * - it announces that protocol and no other, since it has one price per service;
+ * - it announces that protocol and no other, since it has one price per service, and a price
+ *   listed for that protocol is announced with it;
  * - it lists that price as a unit billing model for the protocol (no components: free);
  * - its name can be written in a `/v1/data/<service>/` path, is printable ASCII, and does not
  *   read as a seller pin (`<peerId>@<service>`).
@@ -54,7 +55,22 @@ export function isPinShapedDataServiceName(service: string): boolean {
  */
 export function dataServiceConfigErrors(announcement: DataServiceAnnouncement): DataServiceConfigError[] {
   const errors: DataServiceConfigError[] = [];
-  for (const [service, protocols] of Object.entries(announcement.serviceApiProtocols ?? {})) {
+  // A data price with no data protocol announced for it: the service would be listed and served as
+  // something else, at a price nothing bills.
+  const declared = announcement.serviceApiProtocols ?? {};
+  for (const [service, models] of Object.entries(announcement.serviceUnitBillingModels ?? {})) {
+    if (!models || typeof models !== 'object') continue;
+    const protocols = Object.hasOwn(declared, service) ? declared[service] : undefined;
+    for (const protocol of Object.keys(models).filter(isDataServiceProtocol)) {
+      if (!Array.isArray(protocols) || !protocols.includes(protocol)) {
+        errors.push({
+          service,
+          message: `Service "${service}" lists a ${protocol} price but does not announce ${protocol}: announce ${protocol} as its only service API protocol`,
+        });
+      }
+    }
+  }
+  for (const [service, protocols] of Object.entries(declared)) {
     if (!Array.isArray(protocols)) continue;
     const dataProtocol = protocols.find(isDataServiceProtocol);
     if (!dataProtocol) continue;

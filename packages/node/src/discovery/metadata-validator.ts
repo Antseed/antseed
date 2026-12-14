@@ -621,6 +621,13 @@ export function validateMetadata(metadata: PeerMetadata): ValidationError[] {
               message: "Billing model protocol must be announced for the service",
             });
           }
+          const billingProtocolTooNew = beyondVocabulary(vocabulary, "protocols", protocol);
+          if (billingProtocolTooNew) {
+            errors.push({
+              field: `providers[${i}].serviceUnitBillingModels.${serviceName}.${protocol}`,
+              message: `Service API protocol "${protocol}" requires metadata version ${billingProtocolTooNew}`,
+            });
+          }
           const modelErrors = isUnitBilledProtocol(protocol)
             ? validateUnitBillingModelForProtocolV1(protocol, model)
             : validateUnitBillingModelV1(model);
