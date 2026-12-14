@@ -56,7 +56,7 @@ describe('data billing', () => {
     for (const [method, path] of [['POST', '/v1/data/flights/search'], ['GET', '/v1/data/flights'], ['GET', '/v1/data/flights/openapi.json']] as const) {
       const call = capture(method, path);
       expect(call.requestUsage).toEqual({ units: { completed_requests: 1 } });
-      expect(call.requestFacts).toEqual({ kind: 'data' });
+      expect(call.requestFacts).toEqual({ kind: 'data', method });
       expect(estimateUnitRequestCost(perCall, call.context, call.requestUsage)).toBe(5_000n);
     }
   });
@@ -68,6 +68,15 @@ describe('data billing', () => {
     expect(computeFinalUnitBilling(perCall, call.context, answer(502), call.requestFacts).costUsdc).toBe(0n);
     expect(computeFinalUnitBilling(perCall, call.context, answer(402, json({ x402Version: 2, accepts: [] })), call.requestFacts).costUsdc).toBe(0n);
     expect(computeFinalUnitBilling(perCall, call.context, answer(200, new Uint8Array()), call.requestFacts).costUsdc).toBe(0n);
+  });
+
+  it("charges nothing for bytes HTTP does not deliver: a HEAD's answer, a 204 or a 205", () => {
+    const head = capture('HEAD', '/v1/data/flights/search');
+    expect(computeFinalUnitBilling(perCall, head.context, answer(200), head.requestFacts).costUsdc).toBe(0n);
+    const post = capture('POST', '/v1/data/flights/orders');
+    expect(computeFinalUnitBilling(perCall, post.context, answer(204), post.requestFacts).costUsdc).toBe(0n);
+    expect(computeFinalUnitBilling(perCall, post.context, answer(205), post.requestFacts).costUsdc).toBe(0n);
+    expect(computeFinalUnitBilling(perCall, post.context, answer(201), post.requestFacts).costUsdc).toBe(5_000n);
   });
 });
 

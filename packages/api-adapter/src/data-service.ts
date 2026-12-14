@@ -118,8 +118,12 @@ export function withDataService<T extends Pick<SerializedHttpRequest, 'path'>>(r
 
 /**
  * Whether an operation's response delivered an answer, so its price may be charged: a 2xx
- * status with a body. A refusal, an error (the API's own 402 among them) or an empty answer is free.
+ * status with a body. A refusal, an error (the API's own 402 among them) or an empty answer is free,
+ * and so are a `HEAD`'s answer and a `204` or `205`, which carry no body over HTTP whatever bytes
+ * a provider handed over.
  */
-export function dataServiceDelivered(response: Pick<SerializedHttpResponse, 'statusCode' | 'body'>): boolean {
-  return response.statusCode >= 200 && response.statusCode < 300 && response.body.length > 0;
+export function dataServiceDelivered(response: Pick<SerializedHttpResponse, 'statusCode' | 'body'>, method: string): boolean {
+  const { statusCode } = response;
+  return statusCode >= 200 && statusCode < 300 && statusCode !== 204 && statusCode !== 205
+    && method.toUpperCase() !== 'HEAD' && response.body.length > 0;
 }

@@ -148,7 +148,7 @@ export function computeResponseTelemetry(
     // A data call costs its price per call when the API delivered an answer, rounded to USDC base
     // units as it is billed.
     const price = dataPricePerCall(selectedPeer, provider, service)
-    if (price !== null) estimatedCostUsd = dataServiceDelivered(response) ? Number(usdToMicroUsdc(price)) / 1_000_000 : 0
+    if (price !== null) estimatedCostUsd = dataServiceDelivered(response, request.method) ? Number(usdToMicroUsdc(price)) / 1_000_000 : 0
   } else if (
     pricing.inputUsdPerMillion !== null &&
     pricing.outputUsdPerMillion !== null &&

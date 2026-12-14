@@ -65,12 +65,20 @@ describe('data service requests', () => {
   });
 
   it('counts a 2xx answer with a body as delivered and nothing else', () => {
-    expect(dataServiceDelivered({ statusCode: 200, body: body({ rows: [] }) })).toBe(true);
-    expect(dataServiceDelivered({ statusCode: 204, body: new Uint8Array() })).toBe(false);
-    expect(dataServiceDelivered({ statusCode: 400, body: body({ error: 'bad input' }) })).toBe(false);
+    expect(dataServiceDelivered({ statusCode: 200, body: body({ rows: [] }) }, 'GET')).toBe(true);
+    expect(dataServiceDelivered({ statusCode: 201, body: body({ id: 7 }) }, 'post')).toBe(true);
+    expect(dataServiceDelivered({ statusCode: 204, body: new Uint8Array() }, 'DELETE')).toBe(false);
+    expect(dataServiceDelivered({ statusCode: 400, body: body({ error: 'bad input' }) }, 'POST')).toBe(false);
     // The API's own 402 (the seller did not pay it) is an error like any other: free.
-    expect(dataServiceDelivered({ statusCode: 402, body: body({ x402Version: 2, accepts: [] }) })).toBe(false);
-    expect(dataServiceDelivered({ statusCode: 502, body: body({ error: 'upstream' }) })).toBe(false);
+    expect(dataServiceDelivered({ statusCode: 402, body: body({ x402Version: 2, accepts: [] }) }, 'GET')).toBe(false);
+    expect(dataServiceDelivered({ statusCode: 502, body: body({ error: 'upstream' }) }, 'GET')).toBe(false);
+  });
+
+  it('counts no answer HTTP delivers without a body as delivered, whatever bytes a provider handed over', () => {
+    expect(dataServiceDelivered({ statusCode: 200, body: body({ rows: [] }) }, 'HEAD')).toBe(false);
+    expect(dataServiceDelivered({ statusCode: 200, body: body({ rows: [] }) }, 'head')).toBe(false);
+    expect(dataServiceDelivered({ statusCode: 204, body: body({ rows: [] }) }, 'DELETE')).toBe(false);
+    expect(dataServiceDelivered({ statusCode: 205, body: body({ rows: [] }) }, 'POST')).toBe(false);
   });
 });
 

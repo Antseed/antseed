@@ -61,7 +61,7 @@ export type BillingRequestFacts =
   /** `candidateIds`: the ids the rank request sent; a ranking is billable only when it names one. */
   | { kind: 'routing'; protocol: RoutingProtocol; candidateIds: string[] }
   /** One call to a data service's API. */
-  | { kind: 'data' };
+  | { kind: 'data'; method: string };
 
 export interface CapturedUnitBillingContext {
   context: UnitBillingContext;
@@ -200,12 +200,12 @@ const dataBillingAdapter: UnitBillingAdapter = {
         unitLimits: units,
       },
       requestUsage: { units },
-      requestFacts: { kind: 'data' },
+      requestFacts: { kind: 'data', method: args.request.method },
     };
   },
   measure: (response, requestFacts) => {
     if (requestFacts.kind !== 'data') return wrongFacts('data billing', requestFacts);
-    return { usage: { units: { completed_requests: dataServiceDelivered(response) ? 1 : 0 } }, tokenUsage: ZERO_TOKEN_USAGE };
+    return { usage: { units: { completed_requests: dataServiceDelivered(response, requestFacts.method) ? 1 : 0 } }, tokenUsage: ZERO_TOKEN_USAGE };
   },
 };
 

@@ -3378,6 +3378,17 @@ describe('data service seller payments', () => {
     expect(harness.spm.recordSpend).toHaveBeenLastCalledWith('session-1', 5000n);
   });
 
+  it("charges nothing for a HEAD's answer or a 204, which carry no body over HTTP, whatever bytes the provider handed over", async () => {
+    const harness = setup();
+    expect((await harness.send('head', { method: 'HEAD', body: new Uint8Array() })).statusCode).toBe(200);
+    expect(harness.spm.recordSpend).toHaveBeenLastCalledWith('session-1', 0n);
+    vi.mocked(harness.provider.handleRequest).mockImplementationOnce(async request => ({
+      requestId: request.requestId, statusCode: 204, headers: {}, body: new TextEncoder().encode('{"ok":true}'),
+    }));
+    expect((await harness.send('no-content')).statusCode).toBe(204);
+    expect(harness.spm.recordSpend).toHaveBeenLastCalledWith('session-1', 0n);
+  });
+
   it('never runs a call named to one provider on another', async () => {
     const harness = setup();
     const named = (provider: string) => harness.send(provider, {
