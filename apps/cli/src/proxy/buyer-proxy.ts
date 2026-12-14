@@ -1,4 +1,4 @@
-import { DATA_SERVICE_PATH_PREFIX, dataServiceRoute, isDataProviderResponse, isDataRelayRefusal, loggableRequestTarget, nativeVideoRoute, withDataService, type NativeVideoProtocol } from '@antseed/api-adapter'
+import { DATA_SERVICE_PATH_PREFIX, dataServiceRoute, isDataProviderResponse, isReplayableDataMethod, isDataRelayRefusal, loggableRequestTarget, nativeVideoRoute, withDataService, type NativeVideoProtocol } from '@antseed/api-adapter'
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
@@ -1001,9 +1001,6 @@ function classifyAdaptedStream(outcome: StreamingResponseOutcome, clientAborted:
   if (outcome === 'no_answer') return 'empty'
   return 'other'
 }
-
-/** Data operations that change nothing, so another seller may repeat them without a write running twice. */
-const SAFE_DATA_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 
 function isBuyerFault(result: DispatchFailure): boolean {
   return result.responseHeaders[ANTSEED_FAULT_ATTRIBUTION_HEADER]?.toLowerCase() === 'buyer'
@@ -5438,7 +5435,7 @@ export class BuyerProxy {
     // fails to arrive, and another seller cannot tell. It moves to another seller only
     // after a refusal that comes before the operation runs.
     const dataCall = dataServiceRoute(request)
-    const dataCallUnsafeToRetry = dataCall !== null && !SAFE_DATA_METHODS.has(request.method.toUpperCase())
+    const dataCallUnsafeToRetry = dataCall !== null && !isReplayableDataMethod(request.method)
     let serializedReq = request
     const { requiredParameters, requestPolicy, signal, effectivePinnedPeer,
       preferredConversationPeerId, routingConversationKey } = context

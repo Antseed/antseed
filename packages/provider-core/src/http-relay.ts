@@ -1,6 +1,8 @@
 import type { TokenProvider } from '@antseed/node';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/node';
 import { ANTSEED_STREAMING_RESPONSE_HEADER } from '@antseed/node';
+// From api-adapter itself, not through @antseed/node, so the relay loads with a node that predates data services.
+import { isReplayableDataMethod, splitDataServicePath } from '@antseed/api-adapter';
 import { swapAuthHeader, validateAllowedService, validateRequestService } from './auth-swap.js';
 import Bottleneck from 'bottleneck';
 import { baseRelativeLocation, stripRelayRequestHeaders, stripRelayResponseHeaders } from './http-headers.js';
@@ -390,7 +392,7 @@ export class HttpRelay {
       // retried. Every data call goes to one upstream, the first that serves it in configured order,
       // and never fails over, whatever is cooling down: another upstream is another account, without
       // the records the calls before made (docs/protocol/data-services.md). A read may be retried there.
-      const sendOnce = dataCall !== null && !REPLAYABLE_DATA_METHODS.has(request.method.toUpperCase());
+      const sendOnce = dataCall !== null && !isReplayableDataMethod(request.method);
       const candidates = dataCall ? this._servingUpstreams(service).slice(0, 1) : this._candidateUpstreams(service);
       for (const [position, { upstream, index }] of candidates.entries()) {
         const isLast = position === candidates.length - 1;
@@ -867,15 +869,6 @@ export class HttpRelay {
   }
 }
 
-/**
- * The path prefix a seller hands a data call to its provider under (`DATA_SERVICE_PATH_PREFIX` in
- * `@antseed/api-adapter`), written out so this package still works with a node that predates data services.
- */
-const DATA_SERVICE_PATH_PREFIX = '/v1/data/';
-
-/** Methods a data call may be sent again with: they do not change what the API holds. */
-const REPLAYABLE_DATA_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS']);
-
 interface DataCallTarget {
   /** The service, decoded from the path. */
   service: string;
@@ -888,19 +881,10 @@ interface DataCallTarget {
  * data path whose service does not read (the node refuses one before a provider sees it).
  */
 function dataCallTarget(path: string): DataCallTarget | null | undefined {
-  if (!path.toLowerCase().startsWith(DATA_SERVICE_PATH_PREFIX)) return null;
-  const rest = path.slice(DATA_SERVICE_PATH_PREFIX.length);
-  const end = rest.search(/[/?]/);
-  const encodedService = end === -1 ? rest : rest.slice(0, end);
-  const after = end === -1 ? '' : rest.slice(end);
-  let service: string;
-  try {
-    service = decodeURIComponent(encodedService);
-  } catch {
-    return undefined;
-  }
-  if (service.length === 0) return undefined;
-  return { service, apiPath: after.startsWith('/') ? after : `/${after}` };
+  // Untrimmed: the service is looked up in the allowed list as the path spells it.
+  const split = splitDataServicePath(path);
+  if (!split) return split;
+  return { service: split.service, apiPath: split.remainder.startsWith('/') ? split.remainder : `/${split.remainder}` };
 }
 
 /**

@@ -28,7 +28,7 @@ The seller's path from a plugin to its upstream: `HttpRelay`, `BaseProvider` aro
 
 ## Connections
 
-- Peer-depends on `@antseed/node`. Build tier 1. Every `plugins/provider-*` except the two routers pins it exactly, so a fix ships only when the plugins that need it are bumped and republished.
+- Peer-depends on `@antseed/node`, and depends on `@antseed/api-adapter` for the data path and its replay rule (not through node, so a node that predates data services still loads it). Build tier 1. Every `plugins/provider-*` except the two routers pins it exactly, so a fix ships only when the plugins that need it are bumped and republished.
 - `apps/cli/src/cli/commands/seller/start.ts` writes `ANTSEED_FALLBACK_UPSTREAMS_JSON`; `parseFallbackUpstreamsJson` reads it. Change both sides together.
 - `deploy/tee-seller/check-lock.mjs` greps the installed `dist/http-relay.js` for the literal `this._config.redirect ?? 'error'` and for no `debugChunks`. Rewording that line fails the TEE image build.
 

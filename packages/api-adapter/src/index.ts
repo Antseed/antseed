@@ -107,6 +107,8 @@ export {
   dataServiceDelivered,
   withDataService,
   dataServicePath,
+  splitDataServicePath,
+  isReplayableDataMethod,
   loggableRequestTarget,
   type DataServiceRoute,
 } from './data-service.js';

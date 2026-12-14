@@ -66,23 +66,40 @@ export interface DataServiceRoute {
 }
 
 /**
- * A data path's decoded service and everything after it as sent (path and query), or null when it
- * is not a data path. The raw remainder keeps a bare service, a trailing slash and a query right
- * after the service apart.
+ * A data path split into its service, decoded but not trimmed, and everything after it as sent
+ * (path and query): null when the path is not a data path, and undefined when it is one whose
+ * service segment is empty or does not decode. The raw remainder keeps a bare service, a trailing
+ * slash and a query right after the service apart.
  */
-function parseDataServicePath(path: string): { service: string; remainder: string } | null {
+export function splitDataServicePath(path: string): { service: string; remainder: string } | null | undefined {
   if (!path.toLowerCase().startsWith(DATA_SERVICE_PATH_PREFIX)) return null;
   const rest = path.slice(DATA_SERVICE_PATH_PREFIX.length);
   const end = rest.search(/[/?]/);
   const segment = end === -1 ? rest : rest.slice(0, end);
   let service: string;
   try {
-    service = decodeURIComponent(segment).trim();
+    service = decodeURIComponent(segment);
   } catch {
-    return null;
+    return undefined;
   }
-  if (service.length === 0) return null;
+  if (service.length === 0) return undefined;
   return { service, remainder: end === -1 ? '' : rest.slice(end) };
+}
+
+/** A data path's service, trimmed, and everything after it as sent, or null when it names none. */
+function parseDataServicePath(path: string): { service: string; remainder: string } | null {
+  const split = splitDataServicePath(path);
+  if (!split) return null;
+  const service = split.service.trim();
+  return service.length === 0 ? null : { service, remainder: split.remainder };
+}
+
+/** Methods a data call may be sent again with, to another seller or the same API: they change nothing the API holds. */
+const REPLAYABLE_DATA_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+/** Whether a data call with `method` may be sent again without a write running twice. */
+export function isReplayableDataMethod(method: string): boolean {
+  return REPLAYABLE_DATA_METHODS.has(method.toUpperCase());
 }
 
 /** The data service a request addresses, or null when it is not a data request. */

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { detectRequestServiceApiProtocol, selectTargetProtocolForRequest } from '../src/detect.js';
-import { dataServiceDelivered, dataServicePath, dataServiceRoute, isDataRelayRefusal, withDataService } from '../src/data-service.js';
+import { dataServiceDelivered, dataServicePath, dataServiceRoute, isDataRelayRefusal, isReplayableDataMethod, splitDataServicePath, withDataService } from '../src/data-service.js';
 import { requestService } from '../src/native-video.js';
 
 const body = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
@@ -93,5 +93,23 @@ describe('isDataRelayRefusal', () => {
     expect(isDataRelayRefusal({ statusCode: 500, headers: {}, body: refusal('data_response_too_large') })).toBe(false);
     expect(isDataRelayRefusal({ statusCode: 502, headers: {}, body: refusal('bad_gateway') })).toBe(false);
     expect(isDataRelayRefusal({ statusCode: 502, headers: {}, body: new TextEncoder().encode('<html>') })).toBe(false);
+  });
+});
+
+describe('the data path split and replay rule shared with the relay', () => {
+  it('splits a data path untrimmed, and tells a malformed one from a non-data path', () => {
+    expect(splitDataServicePath('/v1/data/%20flights%20/search?q=1')).toEqual({ service: ' flights ', remainder: '/search?q=1' });
+    expect(splitDataServicePath('/V1/DATA/flights')).toEqual({ service: 'flights', remainder: '' });
+    expect(splitDataServicePath('/v1/chat/completions')).toBeNull();
+    expect(splitDataServicePath('/v1/data//search')).toBeUndefined();
+    expect(splitDataServicePath('/v1/data/%E0%A4%A/search')).toBeUndefined();
+    // The route trims, and names no service for a blank one.
+    expect(dataServiceRoute({ path: '/v1/data/%20flights%20/search' })?.service).toBe('flights');
+    expect(dataServiceRoute({ path: '/v1/data/%20/search' })).toBeNull();
+  });
+
+  it('replays only methods that change nothing, whatever their case', () => {
+    for (const method of ['GET', 'head', 'Options']) expect(isReplayableDataMethod(method)).toBe(true);
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE', 'TRACE']) expect(isReplayableDataMethod(method)).toBe(false);
   });
 });
