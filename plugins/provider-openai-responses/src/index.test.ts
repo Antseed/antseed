@@ -32,6 +32,47 @@ function readAuthFile(path: string): Record<string, unknown> {
   return JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
 }
 
+// Serves `sse` as the upstream's stream to a non-stream request, which the
+// plugin forces to stream upstream and collapses back into one answer.
+async function collapseForNonStreamCaller(sse: string): Promise<{
+  statusCode: number;
+  contentType: string | undefined;
+  text: string;
+}> {
+  const authFile = writeAuthFile({
+    tokens: {
+      access_token: makeJwt({}),
+      account_id: 'acct-file',
+    },
+  });
+  try {
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      new Response(sse, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      }),
+    ) as unknown as typeof fetch;
+    const provider = plugin.createProvider({
+      OPENAI_RESPONSES_AUTH_FILE: authFile,
+      ANTSEED_ALLOWED_SERVICES: 'gpt-5.5',
+    });
+    const response = await provider.handleRequest({
+      requestId: 'req-collapse',
+      method: 'POST',
+      path: '/v1/responses',
+      headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', input: 'hello', stream: false })),
+    });
+    return {
+      statusCode: response.statusCode,
+      contentType: response.headers['content-type'],
+      text: new TextDecoder().decode(response.body),
+    };
+  } finally {
+    rmSync(dirname(authFile), { recursive: true, force: true });
+  }
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
   globalThis.fetch = originalFetch;
@@ -652,7 +693,14 @@ describe('provider-openai-responses plugin', () => {
     });
   });
 
-  it('forces upstream streaming and collapses SSE for non-stream callers', async () => {
+  it.each([
+    { format: 'spaced LF', space: ' ', eol: '\n' },
+    { format: 'compact LF', space: '', eol: '\n' },
+    { format: 'spaced CRLF', space: ' ', eol: '\r\n' },
+    { format: 'compact CRLF', space: '', eol: '\r\n' },
+    { format: 'spaced CR', space: ' ', eol: '\r' },
+    { format: 'compact CR', space: '', eol: '\r' },
+  ])('forces upstream streaming and collapses $format SSE for non-stream callers', async ({ space, eol }) => {
     const authFile = writeAuthFile({
       tokens: {
         access_token: makeJwt({}),
@@ -661,7 +709,7 @@ describe('provider-openai-responses plugin', () => {
     });
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(
-        'event: response.created\n'
+        ('event: response.created\n'
           + 'data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_1","model":"gpt-5.5","status":"in_progress","output":[]}}\n\n'
           + 'event: response.output_item.added\n'
           + 'data: {"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","status":"in_progress","content":[]}}\n\n'
@@ -679,7 +727,9 @@ describe('provider-openai-responses plugin', () => {
           + 'data: {"type":"response.output_item.done","sequence_number":7,"output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hi","annotations":[]}]}}\n\n'
           + 'event: response.completed\n'
           + 'data: {"type":"response.completed","sequence_number":8,"response":{"id":"resp_1","object":"response","model":"gpt-5.5","status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}}\n\n'
-          + 'data: [DONE]\n\n',
+          + 'data: [DONE]\n\n')
+          .replace(/^(event|data): /gm, `$1:${space}`)
+          .replaceAll('\n', eol),
         {
           status: 200,
           headers: { 'content-type': 'text/event-stream' },
@@ -710,9 +760,11 @@ describe('provider-openai-responses plugin', () => {
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     const upstreamBody = JSON.parse(new TextDecoder().decode((init.body as Uint8Array) ?? new Uint8Array(0))) as Record<string, unknown>;
     expect(upstreamBody.stream).toBe(true);
+    expect(response.statusCode).toBe(200);
     expect(response.headers['content-type']).toBe('application/json');
     const body = JSON.parse(new TextDecoder().decode(response.body)) as Record<string, unknown>;
     expect(body.id).toBe('resp_1');
+    expect(body.usage).toEqual({ input_tokens: 3, output_tokens: 1, total_tokens: 4 });
     expect(body.output).toEqual([{
       type: 'message',
       id: 'msg_1',
@@ -775,7 +827,10 @@ describe('provider-openai-responses plugin', () => {
     rmSync(dirname(authFile), { recursive: true, force: true });
   });
 
-  it('collapses SSE for transformed non-stream callers when stream is already true', async () => {
+  it.each([
+    { format: 'spaced', fields: 'event: response.completed\ndata: ' },
+    { format: 'mixed', fields: 'event: response.created\n: keep-alive\nevent:response.completed\ndata: ' },
+  ])('collapses $format SSE for transformed non-stream callers when stream is already true', async ({ fields }) => {
     const authFile = writeAuthFile({
       tokens: {
         access_token: makeJwt({}),
@@ -784,8 +839,7 @@ describe('provider-openai-responses plugin', () => {
     });
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(
-        'event: response.completed\n'
-          + 'data: {"type":"response.completed","response":{"id":"resp_2","object":"response","model":"gpt-5.5","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello","annotations":[]}]}],"output_text":"hello","usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}}\n\n',
+        fields + '{"type":"response.completed","response":{"id":"resp_2","object":"response","model":"gpt-5.5","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello","annotations":[]}]}],"output_text":"hello","usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}}\n\n',
         {
           status: 200,
           headers: { 'content-type': 'text/event-stream' },
@@ -826,7 +880,7 @@ describe('provider-openai-responses plugin', () => {
     rmSync(dirname(authFile), { recursive: true, force: true });
   });
 
-  it('collapses a Responses SSE that hit max_output_tokens into JSON for non-stream callers', async () => {
+  it.each([' ', ''])('collapses incomplete SSE with separator %j into JSON for non-stream callers', async (space) => {
     const authFile = writeAuthFile({
       tokens: {
         access_token: makeJwt({}),
@@ -835,10 +889,11 @@ describe('provider-openai-responses plugin', () => {
     });
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(
-        'event: response.output_item.done\n'
-          + 'data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","status":"incomplete","content":[{"type":"output_text","text":"1\\n2\\n3","annotations":[]}]}}\n\n'
-          + 'event: response.incomplete\n'
-          + 'data: {"type":"response.incomplete","response":{"id":"resp_3","object":"response","model":"gpt-5.5","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[],"usage":{"input_tokens":3,"output_tokens":16,"total_tokens":19}}}\n\n',
+        `event:${space}response.output_item.done\n`
+          + `data:${space}{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","status":"incomplete","content":[{"type":"output_text","text":"1\\n2\\n3","annotations":[]}]}}\n\n`
+          + `event:${space}response.incomplete\n`
+          + `data:${space}{"type":"response.incomplete",\n`
+          + `data:${space}"response":{"id":"resp_3","object":"response","model":"gpt-5.5","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[],"usage":{"input_tokens":3,"output_tokens":16,"total_tokens":19}}}\n\n`,
         {
           status: 200,
           headers: { 'content-type': 'text/event-stream' },
@@ -886,18 +941,25 @@ describe('provider-openai-responses plugin', () => {
     rmSync(dirname(authFile), { recursive: true, force: true });
   });
 
-  it('collapses failed Responses SSE into a JSON error for non-stream callers', async () => {
+  it.each([
+    { event: 'response.failed', format: 'spaced', space: ' ' },
+    { event: 'response.failed', format: 'compact', space: '' },
+    { event: 'error', format: 'spaced', space: ' ' },
+    { event: 'error', format: 'compact', space: '' },
+  ])('collapses $format $event SSE into a JSON error for non-stream callers', async ({ event, space }) => {
     const authFile = writeAuthFile({
       tokens: {
         access_token: makeJwt({}),
         account_id: 'acct-file',
       },
     });
+    const error = { type: 'server_error', message: 'backend failed' };
+    const payload = event === 'response.failed'
+      ? { type: event, response: { id: 'resp_1', status: 'failed', error } }
+      : { type: event, error };
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(
-        'event: response.failed\n'
-          + 'data: {"type":"response.failed","response":{"id":"resp_1","status":"failed","error":{"type":"server_error","message":"backend failed"}}}\n\n'
-          + 'data: [DONE]\n\n',
+        `event:${space}${event}\ndata:${space}${JSON.stringify(payload)}\n\ndata:${space}[DONE]\n\n`,
         {
           status: 200,
           headers: { 'content-type': 'text/event-stream' },
@@ -935,6 +997,102 @@ describe('provider-openai-responses plugin', () => {
       },
     });
     rmSync(dirname(authFile), { recursive: true, force: true });
+  });
+
+  it.each([
+    { format: 'spaced', space: ' ' },
+    { format: 'compact', space: '' },
+  ])('collapses a $format data-only completed SSE, named by each payload type, into JSON', async ({ space }) => {
+    const message = {
+      type: 'message',
+      id: 'msg_1',
+      role: 'assistant',
+      status: 'completed',
+      content: [{ type: 'output_text', text: 'hi', annotations: [] }],
+    };
+    const events = [
+      { type: 'response.created', response: { id: 'resp_d', status: 'in_progress', output: [] } },
+      { type: 'response.output_item.done', output_index: 0, item: message },
+      {
+        type: 'response.completed',
+        response: {
+          id: 'resp_d',
+          object: 'response',
+          status: 'completed',
+          output: [],
+          usage: { input_tokens: 3, output_tokens: 1, total_tokens: 4 },
+        },
+      },
+    ];
+    const sse = events.map((event) => `data:${space}${JSON.stringify(event)}\n\n`).join('') + `data:${space}[DONE]\n\n`;
+
+    const result = await collapseForNonStreamCaller(sse);
+
+    expect(result.statusCode).toBe(200);
+    expect(result.contentType).toBe('application/json');
+    const body = JSON.parse(result.text) as Record<string, unknown>;
+    expect(body.id).toBe('resp_d');
+    expect(body.status).toBe('completed');
+    expect(body.usage).toEqual({ input_tokens: 3, output_tokens: 1, total_tokens: 4 });
+    expect(body.output).toEqual([message]);
+  });
+
+  it.each([
+    { format: 'spaced', space: ' ' },
+    { format: 'compact', space: '' },
+  ])('collapses a $format data-only failed SSE into a JSON error', async ({ space }) => {
+    const failed = {
+      type: 'response.failed',
+      response: { id: 'resp_f', status: 'failed', error: { type: 'server_error', message: 'backend failed' } },
+    };
+
+    const result = await collapseForNonStreamCaller(`data:${space}${JSON.stringify(failed)}\n\ndata:${space}[DONE]\n\n`);
+
+    expect(result.statusCode).toBe(502);
+    expect(result.contentType).toBe('application/json');
+    expect(JSON.parse(result.text)).toEqual({ error: { type: 'server_error', message: 'backend failed' } });
+  });
+
+  it.each([
+    { format: 'spaced', frame: 'event: error\ndata: Upstream disconnected\n\n' },
+    { format: 'compact', frame: 'event:error\ndata:Upstream disconnected\n\n' },
+  ])('collapses a stream cut by a $format plain-text error event into a 502 JSON error', async ({ frame }) => {
+    // What the relay appends when the upstream stops mid-body.
+    const partial = 'event: response.created\n'
+      + 'data: {"type":"response.created","response":{"id":"resp_c","status":"in_progress","output":[]}}\n\n'
+      + 'event: response.output_text.delta\n'
+      + 'data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"par"}\n\n';
+
+    const result = await collapseForNonStreamCaller(partial + frame);
+
+    expect(result.statusCode).toBe(502);
+    expect(result.contentType).toBe('application/json');
+    const body = JSON.parse(result.text) as Record<string, unknown>;
+    expect(body).toEqual({ error: { type: 'api_error', message: 'Upstream disconnected' } });
+    expect(body.usage).toBeUndefined();
+  });
+
+  it('orders output items by a sparse, large output_index', async () => {
+    const item = (id: string): Record<string, unknown> => ({
+      type: 'message',
+      id,
+      role: 'assistant',
+      status: 'completed',
+      content: [{ type: 'output_text', text: id, annotations: [] }],
+    });
+    const done = (outputIndex: number, id: string): string =>
+      `event: response.output_item.done\ndata: ${JSON.stringify({ type: 'response.output_item.done', output_index: outputIndex, item: item(id) })}\n\n`;
+    const sse = done(4_000_000_000, 'msg_last')
+      + done(7, 'msg_middle')
+      + done(0, 'msg_first')
+      + 'event: response.completed\n'
+      + 'data: {"type":"response.completed","response":{"id":"resp_s","object":"response","status":"completed","output":[]}}\n\n';
+
+    const result = await collapseForNonStreamCaller(sse);
+
+    expect(result.statusCode).toBe(200);
+    const body = JSON.parse(result.text) as Record<string, unknown>;
+    expect(body.output).toEqual([item('msg_first'), item('msg_middle'), item('msg_last')]);
   });
 
   it('does not add create-only fields to Responses subresources', async () => {

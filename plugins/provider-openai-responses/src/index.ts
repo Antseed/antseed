@@ -509,74 +509,93 @@ function collapseResponsesSseResponse(
   };
 }
 
-function parseResponsesSse(text: string): { body: Record<string, unknown>; statusCode?: number } | null {
-  const outputItems: Array<Record<string, unknown> | undefined> = [];
+const COLLAPSED_SSE_EVENTS = new Set([
+  'response.completed',
+  // `response.incomplete` ends a stream that hit `max_output_tokens`; it carries
+  // the partial answer like `response.completed`.
+  'response.incomplete',
+  'response.failed',
+  'error',
+  'response.output_item.done',
+]);
 
-  for (const block of text.replace(/\r\n/g, '\n').split('\n\n')) {
-    const lines = block.split('\n');
-    const event = lines
-      .find((line) => line.startsWith('event: '))
-      ?.slice('event: '.length)
-      .trim();
-    // `response.incomplete` ends a stream that hit `max_output_tokens`; it carries
-    // the partial answer like `response.completed`.
-    if (
-      event !== 'response.completed'
-      && event !== 'response.incomplete'
-      && event !== 'response.failed'
-      && event !== 'error'
-      && event !== 'response.output_item.done'
-    ) {
+function parseResponsesSse(text: string): { body: Record<string, unknown>; statusCode?: number } | null {
+  // Keyed by the upstream's `output_index`, so a large or sparse index allocates nothing.
+  const outputItems = new Map<number, Record<string, unknown>>();
+
+  // SSE lines end in LF, CRLF or a lone CR, and a blank line ends an event.
+  for (const block of text.replace(/\r\n?/g, '\n').split('\n\n')) {
+    let event = '';
+    const dataLines: string[] = [];
+    for (const line of block.split('\n')) {
+      // SSE allows one optional space after the first colon. The last event field wins.
+      const colon = line.indexOf(':');
+      const field = colon === -1 ? line : line.slice(0, colon);
+      const value = colon === -1 ? '' : line.slice(colon + 1).replace(/^ /, '');
+      if (field === 'event') event = value;
+      if (field === 'data') dataLines.push(value);
+    }
+    if (event !== '' && !COLLAPSED_SSE_EVENTS.has(event)) continue;
+
+    const data = dataLines.join('\n').trim();
+    if (!data || data === '[DONE]') continue;
+
+    let value: unknown;
+    try {
+      value = JSON.parse(data);
+    } catch {
+      value = undefined;
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      // The relay reports a stream cut mid-body (a timeout, a reset) as an
+      // `error` event whose data is plain text.
+      if (event === 'error') {
+        return { body: normalizeUpstreamStreamError({ message: data }), statusCode: 502 };
+      }
+      continue;
+    }
+    const parsed = value as Record<string, unknown>;
+    // An event without an `event:` line is named by its payload's `type`.
+    if (event === '') {
+      event = typeof parsed.type === 'string' ? parsed.type : '';
+      if (!COLLAPSED_SSE_EVENTS.has(event)) continue;
+    }
+
+    if (event === 'response.output_item.done') {
+      const item = parsed.item;
+      const outputIndex = parsed.output_index;
+      if (typeof outputIndex === 'number' && Number.isInteger(outputIndex) && outputIndex >= 0
+        && item && typeof item === 'object' && !Array.isArray(item)) {
+        outputItems.set(outputIndex, item as Record<string, unknown>);
+      }
       continue;
     }
 
-    const data = lines
-      .filter((line) => line.startsWith('data: '))
-      .map((line) => line.slice('data: '.length))
-      .join('\n')
-      .trim();
-    if (!data || data === '[DONE]') continue;
+    if (event === 'error') {
+      return { body: normalizeUpstreamStreamError(parsed), statusCode: 502 };
+    }
 
-    try {
-      const parsed = JSON.parse(data) as Record<string, unknown>;
-      if (event === 'response.output_item.done') {
-        const item = parsed.item;
-        const outputIndex = parsed.output_index;
-        if (typeof outputIndex === 'number' && Number.isInteger(outputIndex) && outputIndex >= 0
-          && item && typeof item === 'object' && !Array.isArray(item)) {
-          outputItems[outputIndex] = item as Record<string, unknown>;
-        }
-        continue;
-      }
-
-      if (event === 'error') {
-        return { body: normalizeUpstreamStreamError(parsed), statusCode: 502 };
-      }
-
-      const nested = parsed.response;
-      if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
-        const body = nested as Record<string, unknown>;
-        if (event === 'response.failed') {
-          return { body: normalizeUpstreamStreamError(body), statusCode: 502 };
-        }
-        const completedOutput = outputItems.filter(
-          (item): item is Record<string, unknown> => item !== undefined,
-        );
-        if (completedOutput.length > 0 && (!Array.isArray(body.output) || body.output.length === 0)) {
-          return { body: { ...body, output: completedOutput } };
-        }
-        return { body };
-      }
-
+    const nested = parsed.response;
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      const body = nested as Record<string, unknown>;
       if (event === 'response.failed') {
-        return { body: normalizeUpstreamStreamError(parsed), statusCode: 502 };
+        return { body: normalizeUpstreamStreamError(body), statusCode: 502 };
       }
+      const completedOutput = [...outputItems.entries()]
+        .sort(([a], [b]) => a - b)
+        .map(([, item]) => item);
+      if (completedOutput.length > 0 && (!Array.isArray(body.output) || body.output.length === 0)) {
+        return { body: { ...body, output: completedOutput } };
+      }
+      return { body };
+    }
 
-      if (Array.isArray(parsed.output) || typeof parsed.output_text === 'string') {
-        return { body: parsed };
-      }
-    } catch {
-      continue;
+    if (event === 'response.failed') {
+      return { body: normalizeUpstreamStreamError(parsed), statusCode: 502 };
+    }
+
+    if (Array.isArray(parsed.output) || typeof parsed.output_text === 'string') {
+      return { body: parsed };
     }
   }
 

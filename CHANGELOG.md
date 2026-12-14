@@ -10,6 +10,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Website: the March 2026 blog post on private AI infrastructure no longer calls Antseed censorship-resistant, a claim Antseed does not make.
 
+### Fixed
+
+- `@antseed/provider-openai-responses` (the Codex test plugin, testing only): a client that asks for a non-streaming answer now gets JSON instead of the raw SSE stream when the upstream omits the space after `event:` or `data:`, ends lines with a lone CR, or sends events without an `event:` line. A stream cut off mid-answer (a timeout or a dropped connection) now returns a 502 JSON error instead of the partial stream.
+
 ## 2026-12-12 — CLI 0.1.280, Node 0.2.205, Desktop 0.2.112
 
 ### Packages
