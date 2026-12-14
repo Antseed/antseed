@@ -61,6 +61,8 @@ export class BuyerFreeUsageManager {
   private readonly _sellerLocks = new Map<string, Promise<void>>();
   private readonly _openAckWaiters = new Map<string, Set<OpenAckWaiter>>();
   private readonly _requestService = new RequestServiceTracker();
+  /** Free data calls awaiting their auth (by request id): a data call bills no tokens. */
+  private readonly _dataRequests = new RequestServiceTracker();
 
   constructor(
     identity: BuyerIdentity,
@@ -130,8 +132,10 @@ export class BuyerFreeUsageManager {
     }
   }
 
-  trackRequestService(requestId: string, service: string): void {
+  /** `dataCall`: the request is a data call, whose auth may count the request but never tokens. */
+  trackRequestService(requestId: string, service: string, dataCall = false): void {
     this._requestService.track(requestId, service);
+    if (dataCall) this._dataRequests.track(requestId, service);
   }
 
   /**
@@ -265,6 +269,12 @@ export class BuyerFreeUsageManager {
 
     const inputTokens = BigInt(payload.inputTokens ?? '0');
     const outputTokens = BigInt(payload.outputTokens ?? '0');
+    // A data call bills no tokens, free or paid: a claim of any for one is not signed.
+    if (this._dataRequests.get(payload.requestId) !== undefined && (inputTokens > 0n || outputTokens > 0n)) {
+      this._dataRequests.take(payload.requestId);
+      debugWarn(`[BuyerFreeUsage] Refusing free usage auth for data request ${payload.requestId}: it claims tokens`);
+      return;
+    }
     const attributedService = this._requestService.get(payload.requestId) ?? payload.service;
 
     const metadata = this._advanceUsageMetadata(session.latestMetadata, attributedService, {
@@ -302,6 +312,7 @@ export class BuyerFreeUsageManager {
     session.services = metadata.services;
     session.latestMetadata = metadata;
     this._requestService.take(payload.requestId);
+    this._dataRequests.take(payload.requestId);
     this._persistSession(sellerPeerId, session, null, usageSig, encodedMetadata);
     debugLog(
       `[BuyerFreeUsage] UsageAuth sent to ${sellerPeerId.slice(0, 12)}... ` +

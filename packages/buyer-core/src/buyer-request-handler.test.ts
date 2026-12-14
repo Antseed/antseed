@@ -300,9 +300,38 @@ describe('BuyerRequestHandler free data operation', () => {
     };
 
     expect((await handler.sendRequest(peer, makeDataRequest())).statusCode).toBe(200);
+    // Tracked as a data call, so its free usage auth never signs tokens.
     expect(trackFree).toHaveBeenCalledOnce();
+    expect(trackFree.mock.calls[0]![2]).toBe(true);
     expect(handle402).not.toHaveBeenCalled();
     expect(sendProxyRequest).toHaveBeenCalledOnce();
+  });
+});
+
+describe('BuyerRequestHandler free data operation without a negotiator', () => {
+  it('tracks a free data operation as a data call on the direct free usage path', async () => {
+    const trackRequestService = vi.fn();
+    const sendProxyRequest = vi.fn((_request: SerializedHttpRequest, onResponse: ProxyAnswer) => onResponse(ACCEPTED, { streamingStart: false }));
+    const connection = { state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn(), channelBinding: null };
+    const handler = new BuyerRequestHandler({}, {
+      localPeerId: toPeerId('4'.repeat(40)),
+      freeUsageManager: { trackRequestService } as never,
+      verificationStorage: null,
+      verificationSampler: null,
+      getConnection: async () => connection as never,
+      getMux: () => ({ sendProxyRequest, cancelProxyRequest: vi.fn(), activeRequestCount: () => 1 } as never),
+      getVerificationMux: () => ({ waitForResponseAuth: vi.fn(() => new Promise(() => {})) } as never),
+      registerPaymentMux: vi.fn(),
+    } as never);
+    const peer: BuyerPeerView = {
+      peerId: toPeerId('6'.repeat(40)),
+      providers: ['api402'],
+      providerServiceApiProtocols: { api402: { services: { flights: ['http-402'] } } },
+      providerServiceUnitBillingModels: { api402: { services: { flights: { 'http-402': { version: 1 as const, components: [] } } } } },
+    };
+    expect((await handler.sendRequest(peer, makeDataRequest())).statusCode).toBe(200);
+    expect(trackRequestService).toHaveBeenCalledOnce();
+    expect(trackRequestService.mock.calls[0]![2]).toBe(true);
   });
 });
 

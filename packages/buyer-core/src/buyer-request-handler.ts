@@ -297,7 +297,7 @@ export class BuyerRequestHandler {
     if (videoRoute?.action === 'create' && isFreeService) videoPriceUsdc = 0n;
     if (negotiator && requestedService) {
       if (isFreeService) {
-        negotiator.trackFreeUsageRequestService(req.requestId, requestedService);
+        negotiator.trackFreeUsageRequestService(req.requestId, requestedService, dataRoute !== null);
         try {
           await negotiator.prepareFreeUsageOpen(peer, conn, delegationsHeader);
         } catch (err) {
@@ -320,7 +320,7 @@ export class BuyerRequestHandler {
         if (videoRoute?.action === 'create') videoPriceUsdc = price;
       }
     } else if (requestedService && isFreeService && this._deps.freeUsageManager) {
-      this._deps.freeUsageManager.trackRequestService(req.requestId, requestedService);
+      this._deps.freeUsageManager.trackRequestService(req.requestId, requestedService, dataRoute !== null);
       try {
         this._prepareDirectFreeUsageOpen(peer, conn, delegationsHeader);
       } catch (err) {

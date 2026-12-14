@@ -408,8 +408,8 @@ export class BuyerPaymentNegotiator {
     }
   }
 
-  trackFreeUsageRequestService(requestId: string, service: string): void {
-    this._freeUsageManager?.trackRequestService(requestId, service);
+  trackFreeUsageRequestService(requestId: string, service: string, dataCall = false): void {
+    this._freeUsageManager?.trackRequestService(requestId, service, dataCall);
   }
 
   async prepareFreeUsageOpen(peer: BuyerPeerView, conn: BuyerConnection, freeTierDelegations?: string | null): Promise<void> {
