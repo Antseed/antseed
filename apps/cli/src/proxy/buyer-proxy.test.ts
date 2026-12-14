@@ -9936,6 +9936,11 @@ test('a buyer payment negotiation failure counts like a busy answer, flat or ada
     // Peer health records it as busy, so a burst never cools the seller down.
     assert.equal(healthStatusFor({ statusCode: 503, body: responseBody }), 429)
   }
+  // A data API's own 503 with the same code, marked by its seller, is that API's failure, not a catch-up.
+  const marked = { 'x-antseed-data-response': 'provider' }
+  const apiAttempt = classifyFailedAttempt({ done: false, statusCode: 503, responseBody: bodies[0]!, responseHeaders: marked, errorMessage: null }, true)
+  assert.deepEqual({ sellerOnly: apiAttempt.sellerOnly, weight: apiAttempt.weight }, { sellerOnly: true, weight: 1 })
+  assert.equal(healthStatusFor({ statusCode: 503, headers: marked, body: bodies[0]! }, true), 503)
   // Any other 503 is still the seller's.
   assert.equal(classifyFailedAttempt({ done: false, statusCode: 503, responseBody: Buffer.from('{"error":"overloaded"}'), responseHeaders: {}, errorMessage: null }).sellerOnly, true)
   assert.equal(healthStatusFor({ statusCode: 503, body: Buffer.from('{"error":"overloaded"}') }), 503)

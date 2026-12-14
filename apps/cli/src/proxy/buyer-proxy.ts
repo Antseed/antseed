@@ -526,7 +526,9 @@ export function healthStatusFor(response: { statusCode: number; headers?: Record
     // So is the API's own client error (busy aside): it may be about the call, not the seller.
     if (isDataApiClientError(response.statusCode, headers) && response.statusCode !== 429) return 200
   }
-  if (response.statusCode >= 500 && isBuyerPaymentNegotiationError(Buffer.from(response.body.buffer, response.body.byteOffset, response.body.byteLength))) return 429
+  // A data API's own 5xx (marked by its seller) is that API's, whatever its body's error code says.
+  if (response.statusCode >= 500 && !isDataProviderResponse({ headers: response.headers ?? {} })
+    && isBuyerPaymentNegotiationError(Buffer.from(response.body.buffer, response.body.byteOffset, response.body.byteLength))) return 429
   return response.statusCode
 }
 
@@ -556,7 +558,8 @@ export function classifyFailedAttempt(result: DispatchFailure, dataCall = false)
   // The buyer's own payment state with the seller (a catch-up still short, a
   // channel being recovered) is transient and partly the buyer's: count it
   // like busy, not as a broken seller.
-  if (isBuyerPaymentNegotiationError(result.responseBody)) return { description: `HTTP ${result.statusCode} (payment catch-up pending)`, sellerOnly: false, weight: 0.5 }
+  // Only a seller writes that error: a data API's own answer with the same code is that API's.
+  if (!isDataProviderResponse({ headers: result.responseHeaders }) && isBuyerPaymentNegotiationError(result.responseBody)) return { description: `HTTP ${result.statusCode} (payment catch-up pending)`, sellerOnly: false, weight: 0.5 }
   const sellerOnly = result.statusCode >= 500 || result.statusCode === 401 || result.statusCode === 403 || result.statusCode === 408
   return { description: `HTTP ${result.statusCode}`, sellerOnly, weight: 1 }
 }
