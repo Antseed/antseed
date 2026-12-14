@@ -11,7 +11,7 @@ import {
 } from './canonical.js';
 import { bufferedSseAnswer } from './buffered-sse.js';
 import {
-  anthropicUsage,
+  anthropicMessageDeltaUsage,
   encodeJson,
   encodeText,
   endedWithoutAnswer,
@@ -21,8 +21,6 @@ import {
   openAIChatFinishReason,
   openAIChatUsage,
   parseJsonObject,
-  reasoningUsageFields,
-  reportsInput,
   type ReportedUsage,
 } from './utils.js';
 
@@ -109,7 +107,7 @@ export function transformResponseWithOutcome(
       // A cut answer may stop mid-object in any call still being written (parallel calls can
       // interleave); every renderer then marks that call incomplete or drops it. A whole JSON
       // value that is no object, other text, or a call the upstream marked completed is broken.
-      if (!cut || item.completed || !endsMidObject(item.arguments)) {
+      if (!cut || item.status === 'completed' || !isTruncatedJsonObjectPrefix(item.arguments)) {
         return failedAnswer(response, options, 'The upstream returned invalid tool arguments');
       }
     }
@@ -163,15 +161,94 @@ const MESSAGES_ERROR_STATUS = new Map([
   ['timeout_error', 504], ['overloaded_error', 503],
 ]);
 
-/** Arguments cut mid-object: an object that was opened and never closed. */
-function endsMidObject(args: Record<string, unknown> | string): boolean {
-  if (typeof args !== 'string' || !args.trimStart().startsWith('{')) return false;
-  try {
-    JSON.parse(args);
-    return false;
-  } catch {
-    return true;
+/**
+ * Arguments cut mid-object: a strict prefix of an RFC 8259 JSON object whose root `{` never closed.
+ * `toolArgumentsObject` already accepted every complete object, so this sees only rejected
+ * arguments and checks them in one pass, without parsing them again.
+ */
+function isTruncatedJsonObjectPrefix(args: unknown): boolean {
+  if (typeof args !== 'string') return false;
+  const digit = (at: number): boolean => {
+    const code = args.charCodeAt(at);
+    return code >= 48 && code <= 57;
+  };
+  const stack: string[] = [];
+  let state: 'value' | 'key' | 'colon' | 'after' = 'value';
+  let opened = false;
+  // Every return inside a token at the end of input is a prefix: the root object is still open there.
+  for (let i = 0; i < args.length; i++) {
+    const c = args[i];
+    if (c === ' ' || c === '\t' || c === '\n' || c === '\r') continue;
+    if (!stack.length && (state !== 'value' || c !== '{')) return false;
+    if (c === '}' || c === ']') {
+      if ((state !== 'after' && !opened) || stack.pop() !== (c === '}' ? '{' : '[')) return false;
+      state = 'after';
+      opened = false;
+      continue;
+    }
+    opened = false;
+    if (state === 'after' || state === 'colon') {
+      if (c !== (state === 'after' ? ',' : ':')) return false;
+      state = state === 'colon' || stack.at(-1) === '[' ? 'value' : 'key';
+      continue;
+    }
+    if (state === 'key' && c !== '"') return false;
+    if (c === '{' || c === '[') {
+      stack.push(c);
+      state = c === '{' ? 'key' : 'value';
+      opened = true;
+      continue;
+    }
+    if (c === '"') {
+      for (i++; args[i] !== '"'; i++) {
+        if (i >= args.length) return true;
+        if (args.charCodeAt(i) < 0x20) return false;
+        if (args[i] !== '\\') continue;
+        i++;
+        if (i >= args.length) return true;
+        if (args[i] !== 'u') {
+          if (!'"\\/bfnrt'.includes(args.charAt(i))) return false;
+          continue;
+        }
+        for (let k = 0; k < 4; k++) {
+          i++;
+          if (i >= args.length) return true;
+          if (!/[0-9a-fA-F]/.test(args.charAt(i))) return false;
+        }
+      }
+      state = state === 'key' ? 'colon' : 'after';
+      continue;
+    }
+    if (c === '-' || digit(i)) {
+      if (c === '-' && ++i >= args.length) return true;
+      if (args[i] === '0') i++;
+      else if (digit(i)) while (digit(i)) i++;
+      else return false;
+      if (args[i] === '.') {
+        if (++i >= args.length) return true;
+        if (!digit(i)) return false;
+        while (digit(i)) i++;
+      }
+      if (args[i] === 'e' || args[i] === 'E') {
+        if (args[i + 1] === '+' || args[i + 1] === '-') i++;
+        if (++i >= args.length) return true;
+        if (!digit(i)) return false;
+        while (digit(i)) i++;
+      }
+      i--;
+      state = 'after';
+      continue;
+    }
+    const word = c === 't' ? 'true' : c === 'f' ? 'false' : c === 'n' ? 'null' : '';
+    if (!word) return false;
+    for (let k = 1; k < word.length; k++) {
+      if (i + k >= args.length) return true;
+      if (args[i + k] !== word[k]) return false;
+    }
+    i += word.length - 1;
+    state = 'after';
   }
+  return stack.length > 0;
 }
 
 /** Validate the source envelope before normalization defaults missing lists to empty answers. */
@@ -354,11 +431,8 @@ function buildAnthropicMessagesStream(
   pushEvent('message_delta', {
     type: 'message_delta',
     delta: { stop_reason: body.stop_reason ?? null, stop_sequence: null },
-    // Cumulative, as a translated live stream ends: the reasoning breakdown comes with the final
-    // message_delta, and a reported input split repeats its cache reads even at 0.
-    usage: reportsInput(usage)
-      ? { ...anthropicUsage(usage), cache_read_input_tokens: usage.cachedInputTokens }
-      : { output_tokens: usage.outputTokens, ...reasoningUsageFields(usage, 'anthropic-messages') },
+    // Cumulative, as a translated live stream ends.
+    usage: anthropicMessageDeltaUsage(usage),
   });
   pushEvent('message_stop', { type: 'message_stop' });
   return encodeText(chunks.join(''));
@@ -392,6 +466,7 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
       if (item.text.length > 0) pushChunk({ content: item.text });
       continue;
     }
+    if (item.status === 'incomplete') continue;
     pushChunk({
       tool_calls: [{
         index: toolCallIndex++,
@@ -407,7 +482,7 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
 
   pushChunk(
     {},
-    openAIChatFinishReason(response.stopReason, response.incomplete === true, response.output.some((item) => item.type === 'function_call')),
+    openAIChatFinishReason(response.stopReason, response.incomplete === true, toolCallIndex > 0),
     openAIChatUsage(response.usage),
   );
   chunks.push('data: [DONE]\n\n');

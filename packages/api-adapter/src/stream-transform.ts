@@ -1,6 +1,7 @@
 import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js';
 import {
   adapterThinkingSignature,
+  anthropicMessageDeltaUsage,
   anthropicStopReasonToCanonical,
   anthropicUsage,
   createChatStreamParser,
@@ -28,7 +29,6 @@ import {
   type StreamingResponseOutcome,
   endedWithoutAnswer,
   NO_ANSWER_ERROR,
-  reasoningUsageFields,
   reportsInput,
   responsesEndTurn,
   textFromResponsesContent,
@@ -877,9 +877,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
               // client keeps the message_start value instead of a made-up zero.
               // When they are reported, cache reads are written even at 0, so
               // a cache count message_start showed can't outlive the final split.
-              usage: reportsInput(event.usage)
-                ? { ...anthropicUsage(event.usage), cache_read_input_tokens: event.usage.cachedInputTokens }
-                : { output_tokens: event.usage.outputTokens, ...reasoningUsageFields(event.usage, 'anthropic-messages') },
+              usage: anthropicMessageDeltaUsage(event.usage),
             },
           });
           emitted.push({ event: 'message_stop', data: { type: 'message_stop' } });

@@ -1,5 +1,5 @@
 import type { ServiceApiProtocol } from './types.js';
-import { isRecord, isSseFailure, objectValue, parseJsonObject, parseSseBuffer } from './utils.js';
+import { createChatToolSlotTracker, isRecord, isSseFailure, objectValue, parseJsonObject, parseSseBuffer } from './utils.js';
 
 type Body = Record<string, unknown>;
 type Reader = (type: string | null, frame: Body) => Body | null;
@@ -85,9 +85,7 @@ function chatReader(): Reader {
   const head: Body = {};
   const message: Body = {};
   const calls = new Map<number, { id?: string; type: string; function: { name: string; arguments: string } }>();
-  const slots = new Map<number, number>();
-  const ids = new Map<string, number>();
-  let lastSlot: number | undefined;
+  const slots = createChatToolSlotTracker();
   let sawChoice = false;
   return (type, frame) => {
     for (const key of ['id', 'model']) if (frame[key] != null) head[key] = frame[key];
@@ -102,14 +100,8 @@ function chatReader(): Reader {
     if (delta.reasoning_encrypted === true) message.reasoning_encrypted = true;
     for (const raw of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {
       const part = objectValue(raw);
-      // Compatible servers can reuse one index for parallel calls; their IDs still identify them.
       const id = typeof part.id === 'string' ? part.id : '';
-      let slot = ids.get(id) ?? (typeof part.index === 'number' ? slots.get(part.index) : lastSlot);
-      const previousId = slot === undefined ? undefined : calls.get(slot)?.id;
-      if (slot === undefined || (id && previousId && id !== previousId)) slot = calls.size;
-      lastSlot = slot;
-      if (typeof part.index === 'number') slots.set(part.index, slot);
-      if (id) ids.set(id, slot);
+      const slot = slots.resolve(id, typeof part.index === 'number' ? part.index : null, calls);
       const call = calls.get(slot) ?? { type: 'function', function: { name: '', arguments: '' } };
       const fn = objectValue(part.function);
       if (id) call.id = id;
@@ -230,17 +222,19 @@ function responsesReader(): Reader {
   }
   /** The terminal item a streamed one already holds: by ID, then by position, then the first of its kind. */
   function streamedIndex(item: Body, position: number, taken: Set<number>): number {
-    const free = [...items].filter(([index]) => !taken.has(index));
-    const byId = free.find(([, streamed]) => ['id', 'call_id'].some((key) => {
-      const id = nonEmptyString(item[key]);
-      return id !== undefined && streamed[key] === id;
-    }));
-    if (byId) return byId[0];
+    const id = nonEmptyString(item.id);
+    const callId = nonEmptyString(item.call_id);
+    let maxIndex = -1;
+    let sameKind: number | undefined;
+    for (const [index, streamed] of items) {
+      maxIndex = Math.max(maxIndex, index);
+      if (taken.has(index)) continue;
+      if ((id !== undefined && streamed.id === id) || (callId !== undefined && streamed.call_id === callId)) return index;
+      if (sameKind === undefined && sameItem(streamed, item)) sameKind = index;
+    }
     const atPosition = items.get(position);
     if (!taken.has(position) && (!atPosition || sameItem(atPosition, item))) return position;
-    const sameKind = free.find(([, streamed]) => sameItem(streamed, item));
-    if (sameKind) return sameKind[0];
-    return Math.max(-1, ...items.keys()) + 1;
+    return sameKind ?? maxIndex + 1;
   }
   /** A terminal output can repeat only some items, or empty shells of them: it adds to what streamed. */
   function reconcile(output: unknown[]): void {

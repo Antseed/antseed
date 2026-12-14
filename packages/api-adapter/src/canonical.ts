@@ -186,7 +186,7 @@ function assignToolsAndToolChoice(
 
 export type CanonicalOutputItem =
   | { type: 'text'; text: string; phase?: CanonicalResponseMessagePhase }
-  | { type: 'function_call'; id: string; name: string; arguments: Record<string, unknown> | string; completed?: boolean };
+  | { type: 'function_call'; id: string; name: string; arguments: Record<string, unknown> | string; status?: 'completed' | 'incomplete' };
 
 export interface CanonicalLlmResponse {
   id: string;
@@ -1027,14 +1027,14 @@ export function normalizeOpenAIResponsesResponseBody(
         id: chatFunctionCallId(idValue),
         name: typeof item.name === 'string' ? item.name : '',
         arguments: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? null),
-        ...(item.status === 'completed' ? { completed: true } : {}),
+        ...(item.status === 'completed' || item.status === 'incomplete' ? { status: item.status } : {}),
       });
     }
   }
 
   const usage = extractReportedUsage(body, 'openai-responses');
   const stopReason = cutCall && body.status !== 'incomplete' ? 'length'
-    : openAIResponsesStopReason(body, output.some((item) => item.type === 'function_call'));
+    : openAIResponsesStopReason(body, output.some((item) => item.type === 'function_call' && item.status !== 'incomplete'));
   return { id, model, output, stopReason, ...(cutCall || body.status === 'incomplete' ? { incomplete: true } : {}), usage };
 }
 
@@ -1098,7 +1098,8 @@ export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmRe
     .map((item) => item.text)
     .join('');
   const toolCalls = response.output
-    .filter((item): item is Extract<CanonicalOutputItem, { type: 'function_call' }> => item.type === 'function_call')
+    // A call the upstream marked incomplete is no call to execute: Chat has no per-call status.
+    .filter((item): item is Extract<CanonicalOutputItem, { type: 'function_call' }> => item.type === 'function_call' && item.status !== 'incomplete')
     .map((item) => ({
       id: chatFunctionCallId(item.id),
       type: 'function',
@@ -1185,7 +1186,8 @@ export function renderCanonicalResponseToAnthropicMessagesBody(response: Canonic
       content.push({ type: 'text', text: item.text });
       continue;
     }
-    // Only a cut answer can reach here with partial JSON. Messages has no partial input object.
+    // Only a cut answer can reach here with partial JSON or an incomplete call. Messages has no partial input object.
+    if (item.status === 'incomplete') continue;
     const input = toolArgumentsObject(item.arguments);
     if (input) content.push({ type: 'tool_use', id: item.id, name: item.name || 'tool', input });
   }

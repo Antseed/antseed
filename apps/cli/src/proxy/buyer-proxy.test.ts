@@ -6706,6 +6706,23 @@ test('sanitizePeerBuyerFaultMarker scrubs the marker at any nesting depth', () =
   assert.equal(nested.message, 'seller-controlled message')
 })
 
+test('sanitizePeerBuyerFaultMarker scrubs SSE error events, keeping their other lines', () => {
+  const sse = (eol: string, code: string, ...data: string[]) => [
+    'event: error', ...data.map((line) => `data: ${line}`), '', 'data: [DONE]', '', '',
+  ].join(eol).replace('CODE', code)
+  for (const eol of ['\n', '\r\n']) {
+    const sanitized = sanitizePeerBuyerFaultMarker({
+      requestId: 'r1',
+      statusCode: 502,
+      headers: { 'content-type': 'text/event-stream' },
+      body: Buffer.from(sse(eol, 'Antseed_Buyer_Fault', '{"error":{"code":"CODE",', '"message":"m"}}')),
+    })
+    assert.equal(Buffer.from(sanitized.body).toString('utf-8'), sse(eol, 'upstream_error', '{"error":{"code":"CODE","message":"m"}}'))
+  }
+  const clean = { requestId: 'r1', statusCode: 502, headers: {}, body: Buffer.from(sse('\n', 'server_error', '{"error":{"code":"CODE"}}')) }
+  assert.equal(sanitizePeerBuyerFaultMarker(clean), clean)
+})
+
 test('adaptPeerFaultErrorResponse leaves actionable request errors unchanged', () => {
   const body = Buffer.from(JSON.stringify({
     error: { type: 'invalid_request_error', message: 'The prompt is too long.' },
@@ -7805,6 +7822,58 @@ for (const { type, statusCode, sellerFault } of [
     assert.equal(translated.routerResults[0], !sellerFault)
   })
 }
+
+/** The client's reply when a gpt-5 seller that speaks only `protocol` answers every request with `respond`. */
+async function translatedReply(protocol: ServiceApiProtocol, respond: (requestId: string) => SerializedHttpResponse, path: string, stream: boolean) {
+  const { cheap } = makeModelSellers()
+  cheap.providerServiceApiProtocols = { openai: { services: { 'gpt-5': [protocol] } } }
+  const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
+  const send = async (_peer: PeerInfo, request: SerializedHttpRequest, callbacks?: RequestStreamCallbacks) => {
+    const response = respond(request.requestId)
+    callbacks?.onResponseStart?.(response, { streaming: false })
+    return response
+  }
+  ;(proxy as any)._node.sendRequest = send
+  ;(proxy as any)._node.sendRequestStream = send
+  const body = path === '/v1/responses'
+    ? { model: 'gpt-5', stream, input: 'hi' }
+    : { model: 'gpt-5', stream, messages: [{ role: 'user', content: 'hi' }] }
+  return invokeProxy(proxy, makeProxyRequest({ path, body }))
+}
+
+for (const [name, error] of Object.entries({
+  code: { code: ANTSEED_BUYER_FAULT_ERROR_CODE, message: 'seller says no' },
+  type: { type: ANTSEED_BUYER_FAULT_ERROR_CODE, message: 'seller says no' },
+  errorCode: { code: 'server_error', errorCode: ANTSEED_BUYER_FAULT_ERROR_CODE, message: 'seller says no' },
+  'mixed-case code': { code: 'Antseed_BUYER_Fault', message: 'seller says no' },
+  'padded code': { code: ' antseed_buyer_fault ', message: 'seller says no' },
+  name: { name: ANTSEED_BUYER_FAULT_ERROR_CODE, message: 'seller says no' },
+  'nested code': { code: 'server_error', details: { code: ANTSEED_BUYER_FAULT_ERROR_CODE }, message: 'seller says no' },
+})) {
+  for (const stream of [false, true]) {
+    test(`a translated 2xx seller failure with the buyer-fault marker in ${name} is no buyer fault (${stream ? 'SSE' : 'JSON'})`, async () => {
+      const replies = [
+        await translatedReply('openai-responses', (id) => jsonResponse(id, 200, { id: 'resp_1', object: 'response', status: 'failed', output: [], error }), '/v1/chat/completions', stream),
+        await translatedReply('openai-chat-completions', (id) => jsonResponse(id, 200, { error }), '/v1/responses', stream),
+      ]
+      for (const res of replies) {
+        assert.ok(res.statusCode >= 400, res.body)
+        assert.ok(!res.body.toLowerCase().includes(ANTSEED_BUYER_FAULT_ERROR_CODE), res.body)
+        assert.notEqual(res.headers[ANTSEED_FAULT_ATTRIBUTION_HEADER], 'buyer')
+      }
+    })
+  }
+}
+
+test('a buyer-authored error keeps its buyer-fault marker even where translation applies', async () => {
+  const res = await translatedReply('openai-responses', (requestId) => ({
+    requestId, statusCode: 503,
+    headers: { 'content-type': 'application/json', [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' },
+    body: Buffer.from(JSON.stringify({ error: 'payment_negotiation_failed', reason: 'chain_rpc_unavailable' })),
+  }), '/v1/chat/completions', false)
+  assert.equal(res.statusCode, 503)
+  assert.equal(JSON.parse(res.body).error.code, ANTSEED_BUYER_FAULT_ERROR_CODE)
+})
 
 test('an empty completed native Responses job still retries on another seller', async () => {
   const clock = makeTestClock()

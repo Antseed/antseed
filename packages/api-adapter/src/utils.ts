@@ -818,6 +818,16 @@ export function anthropicUsage(usage: ReportedUsage): Record<string, unknown> {
   };
 }
 
+/**
+ * The final Messages `message_delta` usage, cumulative: the reasoning breakdown comes with it, and
+ * a reported input split repeats its cache reads even at 0.
+ */
+export function anthropicMessageDeltaUsage(usage: ReportedUsage): Record<string, unknown> {
+  return reportsInput(usage)
+    ? { ...anthropicUsage(usage), cache_read_input_tokens: usage.cachedInputTokens }
+    : { output_tokens: usage.outputTokens, ...reasoningUsageFields(usage, 'anthropic-messages') };
+}
+
 /** Whether a usage reported any input, fresh or cached (a cache hit can come with a zero prompt count). */
 export function reportsInput(usage: ReportedUsage): boolean {
   return usage.inputTokens > 0 || usage.cachedInputTokens > 0;
@@ -1054,6 +1064,30 @@ export interface ChatStreamParser {
   feed(data: Uint8Array, done: boolean): void;
 }
 
+/**
+ * Chat tool-call slots. Some OpenAI-compatible upstreams send parallel calls under one index (or
+ * none) and tell them apart only by `id`: an id seen before resumes its call, and a new id on an
+ * occupied slot starts a new call instead of appending to it.
+ */
+export function createChatToolSlotTracker(): {
+  resolve(id: string, index: number | null, calls: ReadonlyMap<number, { id?: string }>): number;
+} {
+  const slotByIndex = new Map<number, number>();
+  const slotById = new Map<string, number>();
+  let lastSlot: number | undefined;
+  return {
+    resolve(id, index, calls) {
+      let slot = (id ? slotById.get(id) : undefined) ?? (index !== null ? slotByIndex.get(index) : lastSlot);
+      const previousId = slot === undefined ? undefined : calls.get(slot)?.id;
+      if (slot === undefined || (id && previousId && id !== previousId)) slot = calls.size;
+      if (id) slotById.set(id, slot);
+      if (index !== null) slotByIndex.set(index, slot);
+      lastSlot = slot;
+      return slot;
+    },
+  };
+}
+
 export function createChatStreamParser(
   callbacks: ChatStreamCallbacks,
   fallbacks?: { id?: string; model?: string },
@@ -1066,13 +1100,7 @@ export function createChatStreamParser(
   let finishReason: string | null = null;
   let sawDoneMarker = false;
   const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
-  // Upstream `index` -> our tool call slot. Some OpenAI-compatible upstreams
-  // send parallel calls under one index (or none) and tell them apart only by
-  // `id`: an id seen before resumes its call, a new one starts a new call
-  // instead of appending to the last.
-  const slotByIndex = new Map<number, number>();
-  const slotById = new Map<string, number>();
-  let lastSlot: number | null = null;
+  const toolSlots = createChatToolSlotTracker();
   // Once any reasoning is encrypted, the rest of this answer's reasoning is dropped: an encrypted
   // item continues in later deltas without its marker. Text that may be the start of the marker
   // (`__ENCRYPTED_` with `REASONING__…` in the next delta) is held back until the next delta decides.
@@ -1166,17 +1194,7 @@ export function createChatStreamParser(
           const incomingId = typeof tc.id === 'string' && tc.id.length > 0 ? tc.id : '';
           const hasIndex = typeof tc.index === 'number' && Number.isFinite(tc.index);
           const rawIdx = hasIndex ? Math.max(0, Math.floor(tc.index as number)) : null;
-          let idx = incomingId ? slotById.get(incomingId) : undefined;
-          if (idx === undefined) {
-            idx = rawIdx !== null ? slotByIndex.get(rawIdx) : (lastSlot ?? undefined);
-            const current = idx !== undefined ? toolCalls.get(idx) : undefined;
-            if (idx === undefined || (incomingId && current?.id && incomingId !== current.id)) {
-              idx = toolCalls.size;
-            }
-          }
-          if (incomingId) slotById.set(incomingId, idx);
-          if (rawIdx !== null) slotByIndex.set(rawIdx, idx);
-          lastSlot = idx;
+          const idx = toolSlots.resolve(incomingId, rawIdx, toolCalls);
           const existing = toolCalls.get(idx);
           const tcId = incomingId || (existing?.id ?? '');
           const tcName = typeof fn.name === 'string' && fn.name.length > 0

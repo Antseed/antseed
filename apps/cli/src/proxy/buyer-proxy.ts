@@ -430,7 +430,9 @@ function isLoopbackAddress(address: string | undefined): boolean {
 // "overloaded", relayed as is by a seller of Messages: that seller's upstream is busy, as a 503.
 const RETRYABLE_STATUS_CODES = new Set([401, 403, 408, 429, 500, 502, 503, 504, 529])
 // Moving to another recommendation is a new purchase, so skip timeouts (408/504), where the seller may already have done the work.
-const RECOMMENDATION_FALLBACK_STATUS_CODES = new Set([401, 403, 429, 500, 502, 503, 529])
+const RECOMMENDATION_FALLBACK_STATUS_CODES = new Set(
+  [...RETRYABLE_STATUS_CODES].filter((status) => status !== 408 && status !== 504),
+)
 /**
  * Gateway-policy requests on automatic routing also move on after a 402: the
  * buyer could not fund that seller (no deposits for its reserve), but a free
@@ -1073,19 +1075,42 @@ function adaptBuyerFaultErrorResponse(
 export function sanitizePeerBuyerFaultMarker(response: SerializedHttpResponse): SerializedHttpResponse {
   if (response.statusCode < 400) return response
 
-  let parsed: Record<string, unknown>
+  const text = Buffer.from(response.body).toString('utf-8')
   try {
-    parsed = JSON.parse(Buffer.from(response.body).toString('utf-8')) as Record<string, unknown>
+    const parsed: unknown = JSON.parse(text)
+    return scrubBuyerFaultMarker(parsed) ? { ...response, body: Buffer.from(JSON.stringify(parsed)) } : response
   } catch {
-    return response
+    // Not one JSON body: an SSE error stream carries its JSON in each event's data lines.
   }
-
-  // Scrub the whole tree, not just the top level: a seller nesting the marker
-  // deeper (e.g. error.details.code) must not be able to have its failure
-  // classified as buyer-fault downstream. Iterate to avoid recursion limits
-  // without leaving deeply nested markers trusted by downstream clients.
   let changed = false
-  const pending: unknown[] = [parsed]
+  const body = text.split(/(\r?\n\r?\n)/).map((block) => {
+    const lines = block.split(/\r?\n/)
+    const data = lines.filter((line) => line.startsWith('data:'))
+    let payload: unknown
+    try {
+      payload = JSON.parse(data.map((line) => line.slice(line.startsWith('data: ') ? 6 : 5)).join('\n'))
+    } catch {
+      return block
+    }
+    if (!scrubBuyerFaultMarker(payload)) return block
+    changed = true
+    // The scrubbed payload takes the first data line; event, id and comment lines stay as sent.
+    const first = lines.findIndex((line) => line.startsWith('data:'))
+    return lines
+      .flatMap((line, index) => index === first ? [`data: ${JSON.stringify(payload)}`] : line.startsWith('data:') ? [] : [line])
+      .join(block.includes('\r\n') ? '\r\n' : '\n')
+  }).join('')
+  return changed ? { ...response, body: Buffer.from(body) } : response
+}
+
+/**
+ * Replace the buyer-fault marker anywhere in a parsed JSON tree, not just the top level: a seller
+ * nesting it deeper (e.g. error.details.code) must not be able to have its failure classified as
+ * buyer-fault downstream. Iterates to avoid recursion limits. True when a marker was replaced.
+ */
+function scrubBuyerFaultMarker(root: unknown): boolean {
+  let changed = false
+  const pending: unknown[] = [root]
   while (pending.length > 0) {
     const value = pending.pop()
     if (value === null || typeof value !== 'object') continue
@@ -1094,18 +1119,16 @@ export function sanitizePeerBuyerFaultMarker(response: SerializedHttpResponse): 
       continue
     }
     const record = value as Record<string, unknown>
-    for (const key of ['code', 'type', 'errorCode']) {
-      if (record[key] === ANTSEED_BUYER_FAULT_ERROR_CODE) {
+    for (const [key, field] of Object.entries(record)) {
+      if (typeof field === 'string' && field.trim().toLowerCase() === ANTSEED_BUYER_FAULT_ERROR_CODE) {
         record[key] = 'upstream_error'
         changed = true
+      } else {
+        pending.push(field)
       }
     }
-    pending.push(...Object.values(record))
   }
-
   return changed
-    ? { ...response, body: Buffer.from(JSON.stringify(parsed)) }
-    : response
 }
 
 /** A non-negative integer amount of USDC base units, or null when absent or malformed. */
@@ -6229,16 +6252,13 @@ export class BuyerProxy {
       requestForPeer = withRoutedModel(requestForPeer, selectedRoutePlan.serviceId)
     }
     const clientWantsStreaming = requestWantsStreaming(serializedReq.headers, serializedReq.body)
-    // An accepted Responses job cannot be rendered for a synchronous client. Even a 502
-    // from the adapter must not cause another seller to start the same work.
-    let acceptedJob = false
     let adaptResponse: ((response: SerializedHttpResponse) => ServiceApiResponseTransformResult) | null = null
     let streamResponseAdapter: StreamingResponseAdapter | null = null
     // The end of a reply that was not streamed, on either path: whether to ask
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
       response: SerializedHttpResponse,
-      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, adaptedNoAnswer, untranslatedClientEmpty }: {
+      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob }: {
         telemetry: ResponseTelemetry
         latencyMs: number
         /** latencyMs from the answered attempt's send (payment negotiation left out); null when not timed. */
@@ -6248,6 +6268,11 @@ export class BuyerProxy {
         isVideo: boolean
         adaptedNoAnswer?: boolean
         untranslatedClientEmpty?: boolean
+        /**
+         * An accepted Responses job cannot be rendered for a synchronous client. Even a 502
+         * from the adapter must not cause another seller to start the same work.
+         */
+        acceptedJob: boolean
       },
     ): PeerDispatchResult => {
       const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs)
@@ -6404,12 +6429,19 @@ export class BuyerProxy {
     const prepareClientResponse = (
       upstream: SerializedHttpResponse,
       allowTranslation: boolean,
-    ): { response: SerializedHttpResponse; freeTierRefusal: SerializedHttpResponse | null; adaptedNoAnswer: boolean | undefined; untranslatedClientEmpty: boolean } => {
+    ): {
+      response: SerializedHttpResponse
+      freeTierRefusal: SerializedHttpResponse | null
+      adaptedNoAnswer: boolean | undefined
+      untranslatedClientEmpty: boolean
+      acceptedJob: boolean
+    } => {
       let prepared = adaptBuyerFaultErrorResponse(upstream, requestProtocol)
       const freeTierRefusal = adaptFreeTierRefusal(prepared)
       prepared = freeTierRefusal ?? adaptPeerResponse(prepared)
       let adaptedNoAnswer: boolean | undefined
       let untranslatedClientEmpty = false
+      let acceptedJob = false
       if (
         allowTranslation
         && !freeTierRefusal
@@ -6418,7 +6450,8 @@ export class BuyerProxy {
       ) {
         const adapted = adaptResponse(prepared)
         acceptedJob = adapted.acceptedJob === true
-        prepared = adapted.response
+        // A translation can turn a 2xx failure into an error carrying the seller's own fields.
+        prepared = sanitizePeerBuyerFaultMarker(adapted.response)
         // Do not blame the seller when the raw reply carried valid output the adapter cannot translate,
         // while keeping incomplete-client attribution for the empty reply the client received.
         if (adapted.noAnswer === true && readAnswerBody(upstream.headers['content-type'], upstream.body).hasAnswer) {
@@ -6433,7 +6466,7 @@ export class BuyerProxy {
       if (prepared.statusCode === 402) {
         prepared = inject402PeerId(prepared, selectedPeer.peerId)
       }
-      return { response: prepared, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty }
+      return { response: prepared, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob }
     }
     const startTime = Date.now()
     const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs)
@@ -6510,7 +6543,7 @@ export class BuyerProxy {
 
         recordRouterUsage(this._modelRoutingClient, routingConversationKey, requestForPeer, response, selectedPeer, requestSignal)
 
-        const { response: responseForClient, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty } = prepareClientResponse(response, !streamed)
+        const { response: responseForClient, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob } = prepareClientResponse(response, !streamed)
 
         const finishedAt = Date.now()
         if (!streamed) {
@@ -6634,7 +6667,7 @@ export class BuyerProxy {
 
         // Non-streamed response — check if retryable
         return finishBufferedResponse(responseForClient, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, adaptedNoAnswer, untranslatedClientEmpty,
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob,
         })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
@@ -6661,7 +6694,7 @@ export class BuyerProxy {
         )) {
           await this._persistResourceRoutes().catch(error => console.error('[proxy] Accepted video route was not persisted:', error))
         }
-        const { response, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty } = prepareClientResponse(upstreamResponse, true)
+        const { response, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob } = prepareClientResponse(upstreamResponse, true)
         const answeredAt = Date.now()
         const latencyMs = answeredAt - startTime
         this._markModelActivity()
@@ -6709,7 +6742,7 @@ export class BuyerProxy {
         }
 
         return finishBufferedResponse(response, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), adaptedNoAnswer, untranslatedClientEmpty,
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), adaptedNoAnswer, untranslatedClientEmpty, acceptedJob,
         })
       }
     } catch (err) {

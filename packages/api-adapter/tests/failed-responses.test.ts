@@ -351,6 +351,42 @@ describe('translated buffered replies', () => {
     expect(translate(responses, chat, completedCall).status).toBe(502);
   });
 
+  it('under a cut, accepts only a prefix of an object whose root never closed', () => {
+    const cutChat = (args: string) => ({ choices: [{ finish_reason: 'length', message: { tool_calls: [{
+      id: 'call_1', type: 'function', function: { name: 'lookup', arguments: args },
+    }] } }] });
+    const broken = ['{"a":1} trailing', '{"a":1}}', '{"a":1,}', '{a:1}', '{"a":[1,]}', '{"a":01}', '{"a":"\\q"}', '{"a":undefined}', '{"a":1.}',
+      '{a:1', '{"a":01', '{"a":1,,', '{"a":"\\q', '{"a":"\n'];
+    for (const args of broken) expect(translate(chat, responses, cutChat(args)).status, args).toBe(502);
+    const prefixes = ['{', '{"a":', '{"a":"hel', '{"a":"hel\\', '{"a":"hel\\u12', '{"a":1e-', '{"a":tru', '{"a":[1,', '{"a":1'];
+    for (const args of prefixes) expect(translate(chat, responses, cutChat(args)).status, args).toBe(200);
+  });
+
+  it('never renders a call the upstream marked incomplete as an executable Messages or Chat call', () => {
+    for (const args of ['', '{"x":1}']) {
+      const body = { status: 'completed', output: [
+        { ...call('{"a":1}'), status: 'completed' },
+        { type: 'function_call', name: 'cut', call_id: 'call_2', arguments: args, status: 'incomplete' },
+      ] };
+      for (const stream of [false, true]) {
+        const toMessages = translate(responses, messages, body, stream);
+        const blocks = stream
+          ? streamed(toMessages.text).filter((data) => data.type === 'content_block_start').map((data) => data.content_block)
+          : toMessages.json().content;
+        expect(blocks.map((block: { name: string }) => block.name)).toEqual(['lookup']);
+        const toChat = translate(responses, chat, body, stream);
+        const calls = stream
+          ? streamed(toChat.text).flatMap((data) => data.choices[0].delta.tool_calls ?? [])
+          : toChat.json().choices[0].message.tool_calls;
+        expect(calls.map((item: { function: { name: string } }) => item.function.name)).toEqual(['lookup']);
+        for (const result of [toMessages, toChat]) {
+          expect(result.status).toBe(200);
+          expect(result.text).not.toContain('"cut"');
+        }
+      }
+    }
+  });
+
   it('streams a translated JSON answer with the same cached usage as the JSON answer', () => {
     const chatBody = {
       choices: [{ message: { content: 'hi' }, finish_reason: 'stop' }],
