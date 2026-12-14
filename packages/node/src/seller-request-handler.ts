@@ -81,6 +81,7 @@ import {
 import { parseResponseUsage, type ResponseUsage } from './utils/response-usage.js';
 import { exposedResponseHeaders } from './utils/response-headers.js';
 import { dataResponseLimit, exposedDataResponse, type DataRelayResult } from './utils/data-response.js';
+import { announcedPrice } from '@antseed/buyer-core/pricing';
 import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/response-body.js';
 import { usageForBilling } from '@antseed/buyer-core';
 import { isCanonicalRequestPath, isUnambiguousDataRequestPath } from './proxy/request-path.js';
@@ -1997,11 +1998,21 @@ export class SellerRequestHandler {
     return provider.pricing.defaults;
   }
 
+  /**
+   * A unit-billed request's model at the prices buyers read from this seller's metadata, which
+   * carries each price as a float32 read back as `announcedPrice`. Buyers price from that value and
+   * pay an exact-price call (a video, a data call) no more than it comes to, so a price billed from
+   * the configured value could round to a base unit more than buyers accept.
+   */
   resolveProviderUnitBillingModel(
     provider: Provider,
     context: UnitBillingContext,
   ): UnitBillingModelV1 | undefined {
-    return provider.serviceUnitBillingModels?.[context.service]?.[context.serviceApiProtocol];
+    const model = provider.serviceUnitBillingModels?.[context.service]?.[context.serviceApiProtocol];
+    return model && {
+      ...model,
+      components: model.components.map((component) => ({ ...component, priceUsd: announcedPrice(component.priceUsd) })),
+    };
   }
 
   /** The name buyers see for a provider: its ID with `announceProviderIds`, else the provider's own name. */

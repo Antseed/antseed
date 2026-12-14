@@ -8,6 +8,9 @@ import type { SerializedHttpRequest } from '../src/types/http.js';
 import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
 import { decodeHttpResponse, encodeHttpRequest, encodeHttpResponse } from '../src/proxy/request-codec.js';
 import { dataResponseLimit, MAX_DATA_RESPONSE_BYTES } from '../src/utils/data-response.js';
+import { decodeMetadata, encodeMetadata } from '../src/discovery/metadata-codec.js';
+import { METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metadata.js';
+import { evaluateUnitBilling } from '@antseed/protocol/billing';
 import { MAX_FRAME_PLAINTEXT_BYTES } from '../src/p2p/secure-channel.js';
 import { FRAME_HEADER_SIZE } from '@antseed/protocol/messages';
 import { isDataRelayRefusal } from '@antseed/api-adapter';
@@ -3331,6 +3334,29 @@ describe('data service seller payments', () => {
     vi.mocked(webrtc.provider.handleRequest).mockImplementationOnce(answerOf(150 * 1024));
     expect((await webrtc.send('webrtc-fits')).statusCode).toBe(200);
     expect(webrtc.spm.recordSpend).toHaveBeenLastCalledWith('session-1', 5000n);
+  });
+
+  it("charges a data call at the price its metadata carries, the one buyers pay, at a float32 rounding boundary", async () => {
+    // $20.000012 is 20,000,012 base units as configured, and 20,000,011 as buyers read it from the metadata's float32.
+    const harness = setup();
+    const model = { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd: 20.000012 }] };
+    harness.provider.serviceUnitBillingModels = { flights: { 'http-402': model } };
+    const announced = decodeMetadata(encodeMetadata({
+      peerId: 'a'.repeat(40) as PeerMetadata['peerId'], version: METADATA_VERSION, region: 'us-east-1', timestamp: 1_700_000_000_000, signature: 'b'.repeat(130),
+      providers: [{
+        provider: 'api402', services: ['flights'], defaultPricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+        serviceApiProtocols: { flights: ['http-402'] }, serviceUnitBillingModels: { flights: { 'http-402': model } }, maxConcurrency: 1, currentLoad: 0,
+      }],
+    }));
+    const buyerPrice = evaluateUnitBilling(
+      announced.providers[0]!.serviceUnitBillingModels!['flights']!['http-402']!,
+      { service: 'flights', serviceApiProtocol: 'http-402' } as never,
+      { units: { completed_requests: 1 } },
+    );
+    expect(buyerPrice).toBe(20_000_011n);
+    expect((await harness.send()).statusCode).toBe(200);
+    expect(harness.spm.recordSpend).toHaveBeenLastCalledWith('session-1', buyerPrice);
+    expect(harness.paymentMux.sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ lastRequestCost: String(buyerPrice) }));
   });
 
   it('never runs a call named to one provider on another', async () => {
