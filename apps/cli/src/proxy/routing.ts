@@ -267,18 +267,6 @@ function findDataServiceOffers(
   })
 }
 
-/**
- * How many of a peer's providers announce `service`, by its exact name, as a data service. Failing
- * ones count: the seller may still serve the call through any of them.
- */
-export function dataServiceProviderCount(peer: PeerInfo, service: string): number {
-  const offers = buildNetworkServiceOffers([peer], {
-    includeFailing: true,
-    modelKey: canonicalModelKey(service),
-    only: (_provider, advertisedService) => advertisedService === service,
-  })
-  return new Set(offers.filter((offer) => offer.type === 'data').map((offer) => offer.provider.toLowerCase())).size
-}
 
 /**
  * Every protocol any peer advertises the requested model under, regardless of

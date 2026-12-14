@@ -277,6 +277,22 @@ export function serviceOfferType(
   return 'text';
 }
 
+/**
+ * How many of a peer's providers announce `service`, by its exact name, as a data service: the
+ * providers `buildNetworkServiceOffers` would list a data offer of it for, counted without building
+ * one. Failing providers count: the seller may still serve the call through any of them.
+ */
+export function dataServiceProviderCount(peer: NetworkServiceCatalogPeer, service: string): number {
+  const providers = new Set<string>();
+  for (const [provider, serviceId] of announcedServicePairs(peer, canonicalModelKey(service))) {
+    if (serviceId !== service) continue;
+    const protocols = peer.providerServiceApiProtocols?.[provider]?.services?.[serviceId] ?? [];
+    if (protocols.some(isRoutingProtocol)) continue;
+    if (serviceOfferType(resolveServiceProtocol(protocols, provider), undefined) === 'data') providers.add(provider.toLowerCase());
+  }
+  return providers.size;
+}
+
 export function buildNetworkServiceOffers(
   peers: NetworkServiceCatalogPeer[],
   options: BuildNetworkServiceOffersOptions = {},

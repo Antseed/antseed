@@ -246,6 +246,7 @@ export {
 } from './health/self-health-error.js';
 export {
   buildNetworkServiceOffers,
+  dataServiceProviderCount,
   withServiceCatalogMemo,
   inferServiceProtocol,
   resolveServiceProtocol,

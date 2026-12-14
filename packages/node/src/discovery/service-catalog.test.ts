@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildNetworkServiceOffers, dataServiceUsdPerRequest, listedUsdPrice } from './service-catalog.js';
+import { buildNetworkServiceOffers, dataServiceProviderCount, dataServiceUsdPerRequest, listedUsdPrice } from './service-catalog.js';
 
 describe('buildNetworkServiceOffers', () => {
   it('leaves out services the seller announces as failing unless asked, and attaches health', () => {
@@ -138,5 +138,43 @@ describe('data service price per call', () => {
     expect(dataServiceUsdPerRequest(perCall(-0.005))).toBeNull();
     expect(dataServiceUsdPerRequest({ components: [] })).toBe(0);
     expect(dataServiceUsdPerRequest(undefined)).toBeNull();
+  });
+});
+
+describe('dataServiceProviderCount', () => {
+  it('counts the providers listing a data offer of the exact service, failing ones too, as the catalog does', () => {
+    const perCall = { 'http-402': { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd: 0.01 }] } };
+    const peer = {
+      peerId: 'seller',
+      // `A402` is `a402` under another case: one provider to a buyer, which matches provider names in any case.
+      providers: ['a402', 'A402', 'B402', 'chat', 'cased'],
+      providerPricing: {
+        a402: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { flights: {} } },
+        A402: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { flights: {} } },
+        B402: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { flights: {} } },
+        chat: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { flights: {} } },
+        cased: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { Flights: {} } },
+      },
+      providerServiceApiProtocols: {
+        a402: { services: { flights: ['http-402'] } },
+        A402: { services: { flights: ['http-402'] } },
+        B402: { services: { flights: ['http-402'] } },
+        chat: { services: { flights: ['openai-chat-completions'] } },
+        cased: { services: { Flights: ['http-402'] } },
+      },
+      providerServiceUnitBillingModels: {
+        a402: { services: { flights: perCall } },
+        A402: { services: { flights: perCall } },
+        B402: { services: { flights: perCall } },
+        cased: { services: { Flights: perCall } },
+      },
+      providerServiceHealth: { B402: { services: { flights: { status: 'failing' as const, reason: 'timeout' as const } } } },
+    };
+    const offered = new Set(buildNetworkServiceOffers([peer], { includeFailing: true })
+      .filter((offer) => offer.type === 'data' && offer.serviceId === 'flights').map((offer) => offer.provider.toLowerCase()));
+    expect(offered).toEqual(new Set(['a402', 'b402']));
+    expect(dataServiceProviderCount(peer, 'flights')).toBe(2);
+    expect(dataServiceProviderCount(peer, 'Flights')).toBe(1);
+    expect(dataServiceProviderCount(peer, 'hotels')).toBe(0);
   });
 });
