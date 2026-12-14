@@ -113,12 +113,18 @@ export interface ReceiptDayTotals {
 
 /**
  * A receipt's unrounded value in cents (`r` is `usage_receipts`, `e` its `metering_events`
- * row): its tokens at its unit price, and nothing for a request that failed (status >= 400),
- * which no buyer pays for. `cost_cents` floors every receipt at one cent, so summing it
- * counts requests, not revenue.
+ * row): the exact charge of a call billed per request (`charge_usdc`, USDC base units, 10,000
+ * to the cent), else its tokens at its unit price, and nothing for a request that failed
+ * (status >= 400), which no buyer pays for. `cost_cents` floors every receipt at one cent, so
+ * summing it counts requests, not revenue. A database from before migration 011 has no
+ * `charge_usdc` (a reader opened read-only runs no migration, and its seller may not have started
+ * since an upgrade), so the charge is read only where the column exists.
  */
-const RECEIPT_REVENUE_CENTS =
-  'CASE WHEN COALESCE(e.status_code, 0) >= 400 THEN 0 ELSE r.total_tokens * r.unit_price_cents_per_thousand_tokens / 1000.0 END';
+function receiptRevenueSql(hasChargeColumn: boolean): string {
+  return 'CASE WHEN COALESCE(e.status_code, 0) >= 400 THEN 0 '
+    + (hasChargeColumn ? 'WHEN r.charge_usdc IS NOT NULL THEN r.charge_usdc / 10000.0 ' : '')
+    + 'ELSE r.total_tokens * r.unit_price_cents_per_thousand_tokens / 1000.0 END';
+}
 
 export interface RowidChunkSummary<T> {
   /** Highest rowid read; the cursor for the next call. */
@@ -134,6 +140,8 @@ const DEFAULT_EVENT_SCAN_LIMIT = 5_000;
 export class MeteringStorage {
   private readonly db: Database.Database;
   private lastFreeTierPruneAt: number | null = null;
+  /** Whether `usage_receipts` has `charge_usdc`: once it has, it always will. */
+  private hasReceiptCharge = false;
 
   /**
    * Open or create the SQLite database at the given path.
@@ -151,6 +159,19 @@ export class MeteringStorage {
     this.db = new Database(dbPath);
     this.db.pragma('journal_mode = WAL');
     runMigrations(this.db, meteringMigrations);
+  }
+
+  /**
+   * The receipt revenue expression this database can run. A read-only reader may open a database
+   * from before migration 011 and see the seller migrate it later, so the column is looked for
+   * until it is there.
+   */
+  private receiptRevenueCents(): string {
+    if (!this.hasReceiptCharge) {
+      const columns = this.db.pragma('table_info(usage_receipts)') as Array<{ name: string }>;
+      this.hasReceiptCharge = columns.some((column) => column.name === 'charge_usdc');
+    }
+    return receiptRevenueSql(this.hasReceiptCharge);
   }
 
   // --- Metering Events ---
@@ -215,21 +236,24 @@ export class MeteringStorage {
 
   // --- Usage Receipts ---
 
-  /** Insert a usage receipt. */
-  insertReceipt(receipt: UsageReceipt): void {
+  /**
+   * Insert a usage receipt. `chargeUsdc` is the exact charge, in USDC base units, of a call billed
+   * per request; it is stored beside the signed receipt, which carries only rounded cents.
+   */
+  insertReceipt(receipt: UsageReceipt, options: { chargeUsdc?: bigint } = {}): void {
     const stmt = this.db.prepare(`
       INSERT INTO usage_receipts (
         receipt_id, session_id, event_id, timestamp, provider,
         seller_peer_id, buyer_peer_id,
         input_tokens, output_tokens, total_tokens,
         token_method, token_confidence,
-        unit_price_cents_per_thousand_tokens, cost_cents, signature
+        unit_price_cents_per_thousand_tokens, cost_cents, signature, charge_usdc
       ) VALUES (
         @receiptId, @sessionId, @eventId, @timestamp, @provider,
         @sellerPeerId, @buyerPeerId,
         @inputTokens, @outputTokens, @totalTokens,
         @tokenMethod, @tokenConfidence,
-        @unitPriceCentsPerThousandTokens, @costCents, @signature
+        @unitPriceCentsPerThousandTokens, @costCents, @signature, @chargeUsdc
       )
     `);
 
@@ -249,6 +273,7 @@ export class MeteringStorage {
       unitPriceCentsPerThousandTokens: receipt.unitPriceCentsPerThousandTokens,
       costCents: receipt.costCents,
       signature: receipt.signature,
+      chargeUsdc: options.chargeUsdc ?? null,
     });
   }
 
@@ -289,7 +314,7 @@ export class MeteringStorage {
    */
   getRevenueCents(startMs: number, endMs: number): number {
     const row = this.db.prepare(`
-      SELECT COALESCE(SUM(${RECEIPT_REVENUE_CENTS}), 0) AS total
+      SELECT COALESCE(SUM(${this.receiptRevenueCents()}), 0) AS total
       FROM usage_receipts r LEFT JOIN metering_events e ON e.event_id = r.event_id
       WHERE r.timestamp >= ? AND r.timestamp < ?
     `).get(startMs, endMs) as { total: number };
@@ -459,7 +484,7 @@ export class MeteringStorage {
       SELECT e.rowid AS rowid, e.event_id, e.session_id, e.timestamp, e.provider, e.service, e.buyer_peer_id,
         e.input_tokens, e.output_tokens, e.total_tokens, e.token_method, e.latency_ms, e.status_code, e.was_streaming,
         e.error, e.cached_input_tokens, r.cost_cents AS cost_cents,
-        CASE WHEN r.receipt_id IS NULL THEN NULL ELSE ${RECEIPT_REVENUE_CENTS} END AS revenue_cents
+        CASE WHEN r.receipt_id IS NULL THEN NULL ELSE ${this.receiptRevenueCents()} END AS revenue_cents
       FROM ${window} e ${filters.length === 0 ? 'INDEXED BY idx_events_timestamp' : 'ON e.rowid = w.rid'}
       LEFT JOIN usage_receipts r ON r.session_id = e.session_id AND r.event_id = e.event_id
       WHERE ${filters.length === 0 ? bounds.replace(/(^|\(| AND )(timestamp|rowid)/g, '$1e.$2') : filters.join(' AND ')}
@@ -490,7 +515,7 @@ export class MeteringStorage {
         e.input_tokens, e.output_tokens, e.total_tokens, e.token_method, e.latency_ms, e.status_code, e.was_streaming,
         e.error, e.cached_input_tokens, e.token_confidence, e.request_id,
         r.cost_cents AS cost_cents, r.receipt_id, r.unit_price_cents_per_thousand_tokens AS unit_price_cents_per_thousand,
-        CASE WHEN r.receipt_id IS NULL THEN NULL ELSE ${RECEIPT_REVENUE_CENTS} END AS revenue_cents
+        CASE WHEN r.receipt_id IS NULL THEN NULL ELSE ${this.receiptRevenueCents()} END AS revenue_cents
       FROM metering_events e
       LEFT JOIN usage_receipts r ON r.session_id = e.session_id AND r.event_id = e.event_id
       WHERE e.event_id >= @id AND e.event_id < @end
@@ -506,7 +531,7 @@ export class MeteringStorage {
       : undefined;
     const session = this.db.prepare(`
       SELECT started_at, ended_at, total_requests, total_tokens, total_cost_cents, avg_latency_ms,
-        (SELECT COALESCE(SUM(${RECEIPT_REVENUE_CENTS}), 0)
+        (SELECT COALESCE(SUM(${this.receiptRevenueCents()}), 0)
           FROM usage_receipts r LEFT JOIN metering_events e ON e.event_id = r.event_id
           WHERE r.session_id = s.session_id) AS revenue_cents
       FROM sessions s WHERE s.session_id = ?
@@ -593,7 +618,7 @@ export class MeteringStorage {
         COALESCE(SUM(cost_cents), 0) AS cost_cents,
         COALESCE(SUM(revenue_cents), 0) AS revenue_cents
       FROM (
-        SELECT r.rowid AS rid, r.timestamp AS timestamp, r.cost_cents AS cost_cents, ${RECEIPT_REVENUE_CENTS} AS revenue_cents
+        SELECT r.rowid AS rid, r.timestamp AS timestamp, r.cost_cents AS cost_cents, ${this.receiptRevenueCents()} AS revenue_cents
         FROM usage_receipts r LEFT JOIN metering_events e ON e.event_id = r.event_id
         WHERE r.rowid > ? ORDER BY r.rowid LIMIT ?
       )

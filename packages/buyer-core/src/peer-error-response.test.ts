@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { adaptPeerFaultErrorResponse, describeFreeTierLimit, readFreeTierLimit } from './peer-error-response.js';
+import { adaptPeerFaultErrorResponse, describeFreeTierLimit, isFreeTierExhaustedResponse, readFreeTierLimit } from './peer-error-response.js';
 
 describe('free-tier limits', () => {
   it('reads a stakers-only refusal and says how much stake unlocks the model', () => {
@@ -111,5 +111,38 @@ describe('video job holds', () => {
   it('wraps the same code on another status as a seller failure', () => {
     const adapted = adaptPeerFaultErrorResponse(answer(500, 'video_jobs_uncollected'), 'openai-chat-completions');
     expect(JSON.parse(new TextDecoder().decode(adapted.body)).error.antseed_fault).toBe('peer');
+  });
+});
+
+describe('a data API error', () => {
+  it('is passed on as sent without being read, whatever its shape', () => {
+    const depth = 10_000;
+    // An API's own error, nested deeper than a recursive reader goes.
+    const body = new TextEncoder().encode('{"error":{"message":"bad","details":' + '{"a":'.repeat(depth) + '{}' + '}'.repeat(depth) + '}}');
+    const response = { requestId: 'r', statusCode: 400, headers: { 'content-type': 'application/json', 'x-antseed-data-response': 'provider' }, body };
+    const adapted = adaptPeerFaultErrorResponse(response, 'http-402');
+    expect(adapted.statusCode).toBe(400);
+    expect(adapted.body).toBe(body);
+    expect(adapted.headers['x-antseed-fault-attribution']).toBe('peer');
+  });
+});
+
+describe('isFreeTierExhaustedResponse', () => {
+  const refusal = (headers: Record<string, string>, body: unknown) => ({
+    requestId: 'r', statusCode: 429, headers: { 'content-type': 'application/json', ...headers },
+    body: new TextEncoder().encode(typeof body === 'string' ? body : JSON.stringify(body)),
+  });
+  const freeTier = { error: { type: 'rate_limit_error', code: 'free_tier_exhausted', message: 'x' }, limitedBy: 'address', limit: 1, windowMs: 1, retryAfterSeconds: 1 };
+
+  it("reads a seller's own free-tier refusal", () => {
+    expect(isFreeTierExhaustedResponse(refusal({}, freeTier))).toBe(true);
+  });
+
+  it("never reads a data API's own 429 as one, whatever its body", () => {
+    const marked = { 'x-antseed-data-response': 'provider' };
+    expect(isFreeTierExhaustedResponse(refusal(marked, freeTier))).toBe(false);
+    // A body nested deeper than any parser recurses is not read either.
+    const deep = '{"error":'.repeat(20_000) + '1' + '}'.repeat(20_000);
+    expect(isFreeTierExhaustedResponse(refusal(marked, deep))).toBe(false);
   });
 });

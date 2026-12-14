@@ -296,6 +296,14 @@ export class PeerConnection extends EventEmitter {
     return this._crypto ? this._crypto.channelBinding.toString("hex") : null;
   }
 
+  /**
+   * The largest message the transport sends whole, which caps a frame: a WebRTC data channel's
+   * own limit (about 256 KiB), or null on TCP, whose frames are limited only by the frame codec.
+   */
+  get maxMessageBytes(): number | null {
+    return this._dataChannel !== null ? this._dataChannel.maxMessageSize() : null;
+  }
+
   get transportDescription(): "webrtc" | "tcp-encrypted" | "tcp-plaintext" {
     if (this._dataChannel !== null) return "webrtc";
     if (this._crypto !== null) return "tcp-encrypted";

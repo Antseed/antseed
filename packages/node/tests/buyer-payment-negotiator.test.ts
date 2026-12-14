@@ -1224,6 +1224,22 @@ describe('BuyerPaymentNegotiator', () => {
       );
     });
 
+    it('prices nothing for a data call whose per-call price is gone, whatever usage its answer shows', () => {
+      (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
+      const response: SerializedHttpResponse = {
+        requestId: 'req-data-lost',
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 100_000, completion_tokens: 50_000 } })),
+      };
+      negotiator.estimateCostFromResponse(peer, response, 'flights', 'req-data-lost', new Uint8Array(), true);
+      expect(bpm.recordDeliveredResponse).not.toHaveBeenCalled();
+      expect(bpm.recordAndPersistTokens).not.toHaveBeenCalled();
+      // The same answer to a model call is priced by its tokens.
+      negotiator.estimateCostFromResponse(peer, response, 'flights', 'req-data-lost', new Uint8Array());
+      expect(bpm.recordAndPersistTokens).toHaveBeenCalledWith(peer.peerId, 100_000, 50_000);
+    });
+
     it('prices a chat answer with no usage figure by the estimate the seller bills, from the same bytes', () => {
       (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
       const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Tell me about seeds.' }], stream: true }));

@@ -202,6 +202,42 @@ describe('FreeUsage P2P lifecycle', () => {
     ).toLowerCase()).toBe(buyer.wallet.address.toLowerCase());
   });
 
+  it('signs a free data call as one request with no tokens, and refuses one that claims tokens', async () => {
+    const buyerManager = new BuyerFreeUsageManager(buyer, freeUsageConfig());
+    const buyerConn = makeConn();
+    const buyerMux = new PaymentMux(buyerConn.conn as any);
+    await buyerManager.prepareOpen(sellerPeer(), buyerMux);
+    const { channelId } = decodeFreeUsageOpen(decodeSentFrame(buyerConn.frames[0]!).payload);
+    buyerManager.handleAck(seller.peerId, { channelId, acceptedSequence: '0' });
+
+    buyerManager.trackRequestService('req-data-tokens', 'open-data', true);
+    await buyerManager.handleNeedAuth(seller.peerId, {
+      channelId, requiredSequence: '1', currentAcceptedSequence: '0', requestId: 'req-data-tokens', inputTokens: '12', outputTokens: '0',
+    }, buyerMux);
+    expect(buyerConn.frames).toHaveLength(1);
+
+    buyerManager.trackRequestService('req-data', 'open-data', true);
+    await buyerManager.handleNeedAuth(seller.peerId, {
+      channelId, requiredSequence: '1', currentAcceptedSequence: '0', requestId: 'req-data', inputTokens: '0', outputTokens: '0',
+    }, buyerMux);
+    const auth = decodeFreeUsageAuth(decodeSentFrame(buyerConn.frames[1]!).payload);
+    expect([auth.cumulativeInputTokens, auth.cumulativeOutputTokens]).toEqual(['0', '0']);
+    expect(auth.metadata).toBe(encodeFreeUsageMetadata({
+      cumulativeInputTokens: 0n, cumulativeOutputTokens: 0n, cumulativeRequestCount: 1n,
+      services: [{
+        serviceId: getServiceMetadataId('open-data'), cumulativeAmount: 0n, cumulativeInputTokens: 0n,
+        cumulativeCachedInputTokens: 0n, cumulativeOutputTokens: 0n, cumulativeRequestCount: 1n,
+      }],
+    }));
+
+    // Any other free call's tokens are signed as claimed.
+    buyerManager.trackRequestService('req-chat', 'gpt-free');
+    await buyerManager.handleNeedAuth(seller.peerId, {
+      channelId, requiredSequence: '2', currentAcceptedSequence: '1', requestId: 'req-chat', inputTokens: '0', outputTokens: '5',
+    }, buyerMux);
+    expect(decodeFreeUsageAuth(decodeSentFrame(buyerConn.frames[2]!).payload).cumulativeOutputTokens).toBe('5');
+  });
+
   it('buyer can suppress per-service free usage metadata', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'free-usage-no-service-meta-'));
     const store = new ChannelStore(dir);

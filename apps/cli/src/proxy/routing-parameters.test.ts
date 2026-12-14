@@ -3,8 +3,10 @@ import test from 'node:test'
 import type { PeerInfo } from '@antseed/node'
 import {
   findMissingRequiredParameters,
+  findMissingRouteParameters,
   findUnannouncedRequestParameters,
   parseRequiredParametersHeader,
+  type PeerProtocolRoutePlan,
 } from './routing.js'
 
 const encode = (value: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(value))
@@ -173,3 +175,32 @@ test('skips unparseable bodies and requests without a resolved service or protoc
   assert.deepEqual(findUnannouncedRequestParameters(imagePeer, 'openai', 'gpt-image-1', null, request), [])
 })
 
+
+test('never inspects a data call payload against announced parameters', () => {
+  const dataPeer = makePeer({
+    providers: ['api402'],
+    providerServiceCapabilities: {
+      api402: { services: { flights: { supportedParameters: ['origin'] } } },
+    },
+  })
+  const request = { ...makeRequest({ origin: 'LIS', 'customer-secret-key-sentinel': 1 }), path: '/v1/data/flights/search' }
+  assert.deepEqual(findUnannouncedRequestParameters(dataPeer, 'api402', 'flights', 'http-402', request), [])
+})
+
+test('looks up a data service plan\'s required parameters by its exact name, case included', () => {
+  const dataPeer = makePeer({
+    providers: ['api402'],
+    providerServiceCapabilities: {
+      api402: { services: { Flights: { supportedParameters: ['origin'] }, flights: { supportedParameters: [] } } },
+    },
+  })
+  const plan = {
+    provider: 'api402',
+    selection: { targetProtocol: 'http-402', requiresTransform: false },
+    serviceId: 'flights',
+  } as unknown as PeerProtocolRoutePlan
+  assert.deepEqual(findMissingRouteParameters(dataPeer, plan, 'flights', ['origin']), ['origin'])
+  assert.deepEqual(findMissingRouteParameters(dataPeer, { ...plan, serviceId: 'Flights' }, 'Flights', ['origin']), [])
+  const constructorPlan = { ...plan, serviceId: 'constructor' }
+  assert.deepEqual(findMissingRouteParameters(dataPeer, constructorPlan, 'constructor', ['origin']), ['origin'])
+})

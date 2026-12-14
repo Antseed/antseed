@@ -1,5 +1,5 @@
 import { isRouterOptions, shouldEmitDebugLine, type PeerInfo, type RouterOptions, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
-import { extractRequestBodyFields, forEachMultipartPart, headerValue, isMultipartFormData, nativeVideoRoute, parseJsonObject, requestService } from '@antseed/api-adapter'
+import { dataServicePath, dataServiceRoute, extractRequestBodyFields, forEachMultipartPart, headerValue, isMultipartFormData, loggableRequestTarget, nativeVideoRoute, parseJsonObject, requestService, type DataServiceRoute } from '@antseed/api-adapter'
 
 function isTruthyDebugValue(value: string | undefined): boolean {
   return ['1', 'true', 'yes', 'on'].includes((value ?? '').trim().toLowerCase())
@@ -42,6 +42,9 @@ export function parsePeerPinnedService(value: string): { peerId: string; service
 }
 
 export function extractRequestedService(request: SerializedHttpRequest): string | null {
+  // A data request names its service in the path; its body is the operation's own.
+  const dataRoute = dataServiceRoute(request)
+  if (dataRoute) return dataRoute.service
   if (nativeVideoRoute(request)) return requestService(request) ?? null
   const contentType = getHeader(request.headers, 'content-type').toLowerCase()
   if (!contentType.includes('application/json') && !contentType.startsWith('multipart/form-data')) {
@@ -136,6 +139,7 @@ function summarizeMessageShape(messagesRaw: unknown): string {
   ].join(' ')
 }
 
+/** A request's shape for the debug log; a data call's body is its API's own, so only its size shows. */
 export function summarizeRequestShape(request: SerializedHttpRequest): string {
   const contentType = getHeader(request.headers, 'content-type').toLowerCase()
   const accept = getHeader(request.headers, 'accept').toLowerCase()
@@ -146,7 +150,7 @@ export function summarizeRequestShape(request: SerializedHttpRequest): string {
 
   const baseParts = [
     `method=${request.method}`,
-    `path=${request.path}`,
+    `path=${loggableRequestTarget(request.path)}`,
     `provider=${providerHeader}`,
     `preferPeer=${preferPeerHeader}`,
     `contentType=${contentType || 'none'}`,
@@ -156,7 +160,7 @@ export function summarizeRequestShape(request: SerializedHttpRequest): string {
     `bodyBytes=${String(request.body.length)}`,
   ]
 
-  const jsonBody = parseJsonObject(request.body)
+  const jsonBody = dataServiceRoute(request) ? null : parseJsonObject(request.body)
   if (!jsonBody) {
     return baseParts.join(' ')
   }
@@ -179,6 +183,11 @@ export function summarizeRequestShape(request: SerializedHttpRequest): string {
   baseParts.push(summarizeMessageShape(messagesRaw))
 
   return baseParts.join(' ')
+}
+
+/** An error answer for the debug log: a data API's own text can repeat its caller's inputs, so a data call shows only its size. */
+export function summarizeErrorForLog(response: SerializedHttpResponse, dataCall: boolean): string {
+  return dataCall ? `${response.body.length} bytes, not logged for a data call` : summarizeErrorResponse(response)
 }
 
 export function summarizeErrorResponse(response: SerializedHttpResponse): string {
@@ -490,6 +499,19 @@ function rewritePeerPinnedMultipartModel(
     index = next + 2
   }
   return unchanged
+}
+
+/**
+ * A data request that names `<peerId>@<service>` in its path: the same request
+ * with the bare service, and the seller it pins. The body is never touched.
+ */
+export function rewritePeerPinnedDataService(
+  request: SerializedHttpRequest,
+  route: DataServiceRoute | null = dataServiceRoute(request),
+): { request: SerializedHttpRequest; pinnedPeerId: string | null } {
+  const pin = route ? parsePeerPinnedService(route.service) : null
+  if (!route || !pin) return { request, pinnedPeerId: null }
+  return { request: { ...request, path: dataServicePath(route, pin.service) }, pinnedPeerId: pin.peerId }
 }
 
 export function rewritePeerPinnedServiceInBody(

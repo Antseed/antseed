@@ -146,6 +146,27 @@ export function sellerHealthKey(peerId: string, serviceId: string | null | undef
   return `${peerId.trim().toLowerCase().replace(/^0x/, '')}|${(serviceId ?? '').trim().toLowerCase()}`
 }
 
+/**
+ * How a buyer names a data service (`http-402`) in its health book: this prefix, then the service's
+ * name. A data API's record is its own: a model never borrows it, nor it a model's.
+ */
+export const DATA_SERVICE_HEALTH_PREFIX = 'http-402:'
+
+/**
+ * A data service's health key: the protocol, then its exact name with every character but a lowercase
+ * letter, digit or `-._~` percent-encoded. The book lowercases its keys and splits them at `|`, so
+ * `Flights` (`%46lights`) and `flights` stay apart, as do a `|` in a name and a model called `flights`.
+ */
+export function dataServiceHealthKey(service: string): string {
+  const encoded = service.replace(/[^a-z0-9._~-]/gu, (char) =>
+    [...new TextEncoder().encode(char)].map((byte) => `%${byte.toString(16).padStart(2, '0')}`).join(''))
+  return `${DATA_SERVICE_HEALTH_PREFIX}${encoded}`
+}
+
+function isDataServiceHealthKey(key: string): boolean {
+  return key.slice(key.indexOf('|') + 1).startsWith(DATA_SERVICE_HEALTH_PREFIX)
+}
+
 /** What one buyer has observed of every seller and model it used. */
 export class SellerHealthBook {
   private readonly _entries = new Map<string, SellerHealthStats>()
@@ -236,12 +257,14 @@ export class SellerHealthBook {
    * on the next. Speed is per model and is not carried over.
    */
   stats(peerId: string, serviceId: string | null, now: number): SellerHealthStats | null {
-    const exact = this._entries.get(sellerHealthKey(peerId, serviceId))
+    const wanted = sellerHealthKey(peerId, serviceId)
+    const exact = this._entries.get(wanted)
     if (exact) return this._decayed(exact, now)
     const prefix = sellerHealthKey(peerId, null)
+    const dataService = isDataServiceHealthKey(wanted)
     let sellerWide: SellerHealthStats | null = null
     for (const [key, entry] of this._entries) {
-      if (!key.startsWith(prefix)) continue
+      if (!key.startsWith(prefix) || isDataServiceHealthKey(key) !== dataService) continue
       const decayed = this._decayed(entry, now)
       sellerWide ??= { ...emptyStats(now) }
       sellerWide.successes += decayed.successes * SELLER_WIDE_WEIGHT

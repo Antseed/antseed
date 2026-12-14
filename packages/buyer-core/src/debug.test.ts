@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { isContentFreeLogging, isDebugEnabled, upstreamErrorCode } from './debug.js';
+import { getDebugFilters, isContentFreeLogging, isDebugEnabled, upstreamErrorCode } from './debug.js';
 
 describe('content-free mode', () => {
   afterEach(() => { vi.unstubAllEnvs(); });
@@ -17,5 +17,16 @@ describe('content-free mode', () => {
     expect(upstreamErrorCode('{"error":{"message":"bad","type":"invalid_request_error"}}')).toBe('invalid_request_error');
     expect(upstreamErrorCode('{"code":"tell me a secret"}')).toBeNull();
     expect(upstreamErrorCode('not json')).toBeNull();
+  });
+});
+
+describe('debug filters', () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it('reads the filter setting again once it changes', () => {
+    vi.stubEnv('ANTSEED_LOG_FILTER', 'node, Proxy');
+    expect(getDebugFilters()).toEqual(['node', 'proxy']);
+    vi.stubEnv('ANTSEED_LOG_FILTER', '');
+    expect(getDebugFilters()).toEqual([]);
   });
 });

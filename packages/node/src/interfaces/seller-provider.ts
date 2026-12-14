@@ -74,6 +74,11 @@ export interface Provider {
 
   /**
    * Handle an incoming inference request and return the response.
+   *
+   * A data call (`/v1/data/<service>/...`) comes here whatever the provider can stream, and the
+   * node takes its answer only once it is whole, so the provider bounds its own read: past
+   * `MAX_DATA_RESPONSE_BYTES` the node refuses the answer as too large, and the provider need not
+   * read more than one byte beyond it. `HttpRelay` stops there and cancels the rest.
    */
   handleRequest(req: SerializedHttpRequest): Promise<SerializedHttpResponse>;
 

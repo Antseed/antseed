@@ -1,4 +1,5 @@
 import type { SerializedHttpRequest } from '@antseed/node';
+import { serviceAliasKey } from './service-alias.js';
 
 /** Set of all known auth header names (lowercase). */
 export const KNOWN_AUTH_HEADERS: Set<string> = new Set([
@@ -95,10 +96,11 @@ export function validateRequestService(
     return null;
   }
 
-  const normalized = service.trim().toLowerCase();
-  if (!allowedServices.has(normalized)) {
-    return `Service "${service}" is not in the allowed list`;
-  }
+  return validateAllowedService(service, allowedServices);
+}
 
-  return null;
+/** Whether `service` is in the allow-list (an empty one allows everything). Returns null if ok, error string if rejected. */
+export function validateAllowedService(service: string, allowedServices: ReadonlySet<string>): string | null {
+  if (allowedServices.size === 0 || allowedServices.has(serviceAliasKey(service))) return null;
+  return `Service "${service}" is not in the allowed list`;
 }

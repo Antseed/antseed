@@ -15,6 +15,7 @@ function fakeChannel(buffered: () => number) {
     isOpen: () => true,
     sendMessageBinary: (data: Uint8Array) => { sent.push(data); return false; },
     bufferedAmount: buffered,
+    maxMessageSize: () => 262_144,
     close: () => {},
   };
   return { channel, sent, deliver: (msg: string | Buffer) => deliver(msg) };
@@ -28,6 +29,11 @@ function openConnection(channel: unknown): PeerConnection {
 }
 
 describe('data channel send', () => {
+  it("reports the channel's largest message, and none for a connection without a channel", () => {
+    expect(openConnection(fakeChannel(() => 0).channel).maxMessageBytes).toBe(262_144);
+    expect(new PeerConnection({ remotePeerId: 'aa'.repeat(20) as never, isInitiator: true }).maxMessageBytes).toBeNull();
+  });
+
   it('keeps the connection open when a send is queued behind earlier data', () => {
     const { channel, sent } = fakeChannel(() => 3 * 1024 * 1024);
     const conn = openConnection(channel);

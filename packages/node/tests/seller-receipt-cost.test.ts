@@ -6,9 +6,9 @@ import type { Identity } from '../src/p2p/identity.js';
 import type { ProviderTokenPricingUsdPerMillion } from '../src/interfaces/seller-provider.js';
 import type { UsageReceipt } from '../src/types/metering.js';
 
-function track(receipts: UsageReceipt[]): SellerSessionTracker {
+function track(receipts: UsageReceipt[], events: Array<{ wasStreaming: boolean }> = []): SellerSessionTracker {
   const metering = {
-    insertEvent() {},
+    insertEvent(event: { wasStreaming: boolean }) { events.push(event); },
     insertReceipt(receipt: UsageReceipt) { receipts.push(receipt); },
     upsertSession() {},
   } as unknown as MeteringStorage;
@@ -111,5 +111,48 @@ describe('seller receipt for a request without a usage report', () => {
     // Ten 1 MB images by bytes would be about 2.5M tokens.
     expect(receipt.tokens.inputTokens).toBeGreaterThan(10 * 1_000);
     expect(receipt.tokens.inputTokens).toBeLessThan(20_000);
+  });
+});
+
+describe('seller receipt for a data call', () => {
+  async function record(perRequestCostUsdc: bigint, events: Array<{ wasStreaming: boolean }> = []) {
+    const receipts: UsageReceipt[] = [];
+    const tracker = track(receipts, events);
+    const responseBody = new TextEncoder().encode(JSON.stringify({ flights: Array.from({ length: 500 }, (_, id) => ({ id })) }));
+    await tracker.recordMetering({
+      buyerPeerId: 'buyer',
+      providerName: 'api402',
+      // Token prices the call never pays.
+      pricing: { inputUsdPerMillion: 100, outputUsdPerMillion: 100 },
+      // The API's own Accept header: the answer still reaches the buyer whole.
+      request: { requestId: 'r1', method: 'POST', path: '/v1/data/flights/search', headers: { accept: 'text/event-stream' }, body: new TextEncoder().encode('{"from":"TLV"}') },
+      statusCode: 200,
+      latencyMs: 10,
+      inputBytes: 14,
+      outputBytes: responseBody.length,
+      responseBody,
+      perRequestCostUsdc,
+      streamed: false,
+    });
+    tracker.clearTimers();
+    expect(receipts).toHaveLength(1);
+    return receipts[0]!;
+  }
+
+  it('counts no tokens and costs the call its charge', async () => {
+    // $0.05 a call.
+    const paid = await record(50_000n);
+    expect(paid.tokens.totalTokens).toBe(0);
+    expect(paid.costCents).toBe(5);
+    // A call served free costs nothing, however large its answer.
+    const free = await record(0n);
+    expect(free.tokens.totalTokens).toBe(0);
+    expect(free.costCents).toBe(0);
+  });
+
+  it('records the call as buffered, whatever its Accept header asks of the API', async () => {
+    const events: Array<{ wasStreaming: boolean }> = [];
+    await record(50_000n, events);
+    expect(events).toEqual([expect.objectContaining({ wasStreaming: false })]);
   });
 });

@@ -1,3 +1,5 @@
+import { DATA_SERVICE_PROTOCOLS } from '@antseed/protocol/service-api';
+
 export interface SerializedHttpRequest {
   requestId: string;
   method: string;
@@ -41,6 +43,13 @@ export const ROUTING_PROTOCOLS = ['irp-suggest'] as const;
  */
 export const AUDIO_SPEECH_PROTOCOLS = ['openai-audio-speech'] as const;
 
+/** Data APIs, defined once in the protocol package's registry (`@antseed/protocol/service-api`). */
+export {
+  DATA_SERVICE_PROTOCOLS,
+  isDataServiceProtocol,
+  type DataServiceProtocol,
+} from '@antseed/protocol/service-api';
+
 export const WELL_KNOWN_SERVICE_API_PROTOCOLS = [
   'anthropic-messages',
   'openai-chat-completions',
@@ -51,6 +60,7 @@ export const WELL_KNOWN_SERVICE_API_PROTOCOLS = [
   ...NATIVE_VIDEO_PROTOCOLS,
   ...ROUTING_PROTOCOLS,
   ...AUDIO_SPEECH_PROTOCOLS,
+  ...DATA_SERVICE_PROTOCOLS,
 ] as const;
 
 export type ServiceApiProtocol = (typeof WELL_KNOWN_SERVICE_API_PROTOCOLS)[number];

@@ -162,14 +162,29 @@ export class SellerSessionTracker {
     service?: string;
     /** Why the request failed, when the status code does not carry it (the provider call threw). */
     error?: string;
+    /**
+     * What a request billed per call, never by tokens (a data call): it is metered with no tokens,
+     * and its receipt costs this charge.
+     */
+    perRequestCostUsdc?: bigint;
+    /**
+     * Whether the answer went to the buyer as a stream, when the handler knows it. Without it, a
+     * request that accepts an event stream is taken as streamed. A data call is one buffered answer,
+     * whatever its own `Accept` header asks of the API.
+     */
+    streamed?: boolean;
   }): Promise<void> {
     const { buyerPeerId, providerName, pricing: providerPricingUsdPerMillion, request, statusCode, latencyMs, inputBytes, outputBytes, responseBody } = input;
     const sellerPeerId = this._identity.peerId;
-    const isSSE = request.headers['accept']?.includes('text/event-stream') ?? false;
+    const isSSE = input.streamed ?? request.headers['accept']?.includes('text/event-stream') ?? false;
 
     const providerUsage = input.providerUsage ?? parseResponseUsage(responseBody);
     let tokens: TokenCount;
-    if (providerUsage.inputTokens > 0 || providerUsage.outputTokens > 0) {
+    const perRequestCostUsdc = input.perRequestCostUsdc;
+    if (perRequestCostUsdc !== undefined) {
+      tokens = { inputTokens: 0, outputTokens: 0, totalTokens: 0, method: 'provider-usage', confidence: 'high' };
+      debugLog(`[SessionTracker] Metering: billed per call, cost=${perRequestCostUsdc}, no tokens counted`);
+    } else if (providerUsage.inputTokens > 0 || providerUsage.outputTokens > 0) {
       const totalTokens = providerUsage.inputTokens + providerUsage.outputTokens;
       tokens = {
         inputTokens: providerUsage.inputTokens,
@@ -247,9 +262,11 @@ export class SellerSessionTracker {
         buyerPeerId,
         event.tokens,
         unitPriceCentsPerThousandTokens,
+        // USDC has 6 decimals: a cent is 10,000 base units.
+        perRequestCostUsdc !== undefined ? Number(perRequestCostUsdc) / 10_000 : undefined,
       );
       try {
-        metering.insertReceipt(receipt);
+        metering.insertReceipt(receipt, { chargeUsdc: perRequestCostUsdc });
         session.totalCostCents += receipt.costCents;
       } catch (err) {
         debugWarn(`[SessionTracker] Failed to record usage receipt: ${err instanceof Error ? err.message : err}`);

@@ -66,7 +66,8 @@ Do not publish port 8377 itself, for example with a router port forward, `socat`
 | `POST /v1/systemone` | Typed questions to decision models; see the [decisions skill](https://github.com/Antseed/antseed/tree/main/skills/antseed-decisions) |
 | `POST /api/v1/video/queue`, `POST /api/v1/video/retrieve` | Venice-format video jobs |
 | `POST /fal/v1/video/queue`, `POST /fal/v1/video/retrieve` | fal-format video jobs, with the fal endpoint id as `model` |
-| `GET /v1/models`, `GET /v1/models/<id>` | Network-wide model catalog, answered locally and free. Filter with `?type=text`, `images`, `videos`, `speech` or `decisions`. Routing services are listed only under `?type=router` |
+| `<METHOD> /v1/data/<service>/<path>` | A paid HTTP API's own path, query and body, passed through unchanged; see [Paid HTTP APIs](#paid-http-apis) |
+| `GET /v1/models`, `GET /v1/models/<id>` | Network-wide model catalog, answered locally and free. Filter with `?type=text`, `images`, `videos`, `speech`, `decisions` or `data`. Routing services are listed only under `?type=router`, and data services only under `?type=data`. `GET /v1/models/<id>` finds a model by its id or an alias; a data service, by its exact name, only under `?type=data` |
 
 Your tool's format does not need to match the seller's. The proxy translates between Anthropic Messages, OpenAI Chat Completions and OpenAI Responses when needed. Image and speech endpoints are never translated: the seller must serve `openai-images` or `openai-audio-speech`.
 
@@ -156,6 +157,21 @@ curl http://localhost:8377/v1/audio/speech \
 With `"stream_format": "sse"`, the audio comes back as OpenAI's stream of events instead: base64 `speech.audio.delta` chunks, then `speech.audio.done`. Send `Accept: text/event-stream` too to get the events as they arrive; without it they come all at once at the end. Not every model streams events: an upstream that ignores the field answers with the audio file.
 
 You pay per character of `input`, only when audio comes back, as a file or as a stream of events that ends with `speech.audio.done`. A voice the seller does not offer is refused with `400 unsupported_voice` and the list of its voices; you never get a different voice than the one you asked for. Without `voice`, the seller's upstream picks its default voice; some upstreams (OpenAI) require one, so send a voice the seller lists.
+
+### Paid HTTP APIs
+
+A data service is an HTTP API that already charges per request over HTTP 402 (x402 or MPP), sold by a seller on the `http-402` protocol. Use `http://localhost:8377/v1/data/<service>` as the API's base URL: everything after it is the API's own path, query and body, passed on as sent, and nothing under it is reserved. Encoded characters (`/airports/New%20York`) and a trailing slash go on as they are. A path that an upstream could read as a different operation is refused with `400 invalid_request_path`, and costs nothing: a `..` or `.` segment, an empty segment (`//`) anywhere but a trailing slash, a `;`, an encoded slash, backslash, dot segment or semicolon (also encoded twice), a control character, or a malformed `%` escape. A `Location` is returned only when it leads back to the same seller and provider; otherwise it is omitted. When returned, it is a path under the API's base URL, given back as `/v1/data/<peerId>@<service><path>`, pinned to the seller that answered; it is omitted when your call named a provider, when that seller has more than one provider for the service, and when the API's target is not under its base URL. Following it is a new call, billed on its own. Find data services with `GET /v1/models?type=data`: each seller under `peers[]` lists its price per call as `dataUsdPerRequest`.
+
+```bash
+curl -s 'http://localhost:8377/v1/models?type=data' | jq '.data[] | {id, prices: [.peers[] | {peerId, dataUsdPerRequest}]}'
+
+# Set PEER_ID, SERVICE and BODY to a seller, its service and the API's own body; the path is the API's own.
+curl "http://localhost:8377/v1/data/${PEER_ID}@${SERVICE}/search?limit=5" \
+  -H 'content-type: application/json' \
+  -d "$BODY"
+```
+
+You pay the listed price once per call that comes back as a 2xx with a body; an error, the API's own `402` among them, is free. The seller pays the API. A call other than a `GET`, `HEAD` or `OPTIONS` is never sent again to another seller once it may have run. The full rules are in [Data services](https://github.com/Antseed/antseed/blob/main/docs/protocol/data-services.md).
 
 ## Choose the model and seller
 

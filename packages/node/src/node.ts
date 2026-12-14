@@ -128,6 +128,7 @@ import { IdentityClient } from "./payments/evm/identity-client.js";
 import { SellerRequestHandler, assertSameNameUpstreamsAgree, assertSingleRoutingService } from "./seller-request-handler.js";
 import { ServicePerformanceTracker } from "./health/service-performance.js";
 import { announcedProviderName, withDefaultServiceApiProtocols } from "./discovery/provider-id.js";
+import { dataServiceConfigErrors } from "./discovery/data-service-config.js";
 import {
   BuyerRequestHandler,
   type RequestStreamCallbacks,
@@ -604,6 +605,8 @@ export interface ResponseAuthEvent {
   sellerPeerId: string;
   /** The service the request was routed to. */
   advertisedService: string;
+  /** The request was a data call, so `advertisedService` is a data service's exact name and not a model. */
+  dataCall: boolean;
   verified: boolean;
   verificationError: string | null;
 }
@@ -771,6 +774,11 @@ export class AntseedNode extends EventEmitter {
   }
 
   registerProvider(provider: Provider): void {
+    // A data service it could not bill or reach is refused here, by name, not dropped later.
+    const dataErrors = dataServiceConfigErrors(provider);
+    if (dataErrors.length > 0) {
+      throw new Error(`Provider "${provider.name}" cannot serve its data services: ${dataErrors.map((error) => error.message).join('; ')}`);
+    }
     this._providers.push(provider);
   }
 
@@ -3086,6 +3094,7 @@ export class AntseedNode extends EventEmitter {
           requestId: record.requestId,
           sellerPeerId: context.sellerPeerId,
           advertisedService: context.requestedService,
+          dataCall: context.dataCall === true,
           verified: record.verified,
           verificationError: record.verificationError,
         };

@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
+  httpResponseLayout,
+  inspectHttpResponseHeaders,
   encodeHttpRequest,
   encodeHttpRequestPrefix,
   decodeHttpRequest,
@@ -65,5 +67,21 @@ describe('http payload codec', () => {
     expect(decodeHttpResponseChunk(encodeHttpResponseChunk(chunk))).toEqual(chunk);
     const done = { requestId: 'req-3', done: true, data: new Uint8Array(0) };
     expect(decodeHttpRequestChunk(encodeHttpRequestChunk(done))).toEqual(done);
+  });
+});
+
+describe('inspectHttpResponseHeaders', () => {
+  const layout = (headers: Record<string, string>) => httpResponseLayout({ requestId: 'r', headers });
+  it('passes every header field the codec\'s two-byte lengths carry, up to the last byte', () => {
+    expect(inspectHttpResponseHeaders(layout({ a: 'x'.repeat(0xffff), ['k'.repeat(0xffff)]: 'v' }))).toBeNull();
+  });
+  it('reports a header name or value one byte too long, measured in UTF-8', () => {
+    expect(inspectHttpResponseHeaders(layout({ a: 'x'.repeat(0x10000) }))).toBe('header-too-long');
+    expect(inspectHttpResponseHeaders(layout({ ['k'.repeat(0x10000)]: 'v' }))).toBe('header-too-long');
+    expect(inspectHttpResponseHeaders(layout({ a: '\u00e9'.repeat(0x8000) }))).toBe('header-too-long');
+  });
+  it('reports more headers than the count field holds', () => {
+    expect(inspectHttpResponseHeaders({ headers: Array.from({ length: 0x10000 }, () => ({ key: new Uint8Array(1), val: new Uint8Array(1) })) })).toBe('too-many-headers');
+    expect(inspectHttpResponseHeaders({ headers: Array.from({ length: 0xffff }, () => ({ key: new Uint8Array(1), val: new Uint8Array(1) })) })).toBeNull();
   });
 });

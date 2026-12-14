@@ -408,8 +408,8 @@ export class BuyerPaymentNegotiator {
     }
   }
 
-  trackFreeUsageRequestService(requestId: string, service: string): void {
-    this._freeUsageManager?.trackRequestService(requestId, service);
+  trackFreeUsageRequestService(requestId: string, service: string, dataCall = false): void {
+    this._freeUsageManager?.trackRequestService(requestId, service, dataCall);
   }
 
   async prepareFreeUsageOpen(peer: BuyerPeerView, conn: BuyerConnection, freeTierDelegations?: string | null): Promise<void> {
@@ -1179,11 +1179,18 @@ export class BuyerPaymentNegotiator {
     requestId?: string,
     /** The body the request was sent with: a chat answer with no usage figure is priced by the same estimate the seller bills. */
     requestBody?: Uint8Array,
+    /** A data call: priced only by its own per-call price, never by tokens. */
+    dataCall = false,
   ): void {
     // Post-response cost estimation feeds the next SpendingAuth. Token pricing
     // stays on computeCostUsdc; image unit billing is an optional surcharge.
     const billingEntry = requestId ? this._bpm.getRequestBilling(requestId) : undefined;
     const requestFacts = billingEntry?.requestFacts;
+    if (dataCall && requestFacts?.kind !== 'data') {
+      // Its price is gone (its billing expired): nothing is recorded, so no charge for it is signed.
+      debugWarn(`[BuyerNegotiator] No per-call price left for data call ${requestId?.slice(0, 8) ?? '?'} from ${peer.peerId.slice(0, 12)}...: not priced`);
+      return;
+    }
     // Prefer session pricing (from PaymentRequired negotiation, includes service-specific rates)
     // over peer-level defaults which may be different from the actual service pricing.
     const unitModel = billingEntry?.unitModel;

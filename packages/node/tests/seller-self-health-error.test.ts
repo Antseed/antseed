@@ -290,6 +290,17 @@ describe('upstreams sharing a provider name', () => {
     expect(() => assertSameNameUpstreamsAgree([video(), video()])).toThrow(/video service "test-model"/);
     expect(() => assertSameNameUpstreamsAgree([video(), { ...video(), name: 'fal' }])).not.toThrow();
   });
+
+  it('refuses two same-name upstreams for one data service, even on the same terms', () => {
+    // Equal terms do not mean shared state: a record made through one upstream must be there for the next call.
+    const data = () => ({
+      ...makeProvider('api402', 200),
+      serviceApiProtocols: { 'test-model': ['http-402' as const] },
+      serviceUnitBillingModels: { 'test-model': { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd: 0.01 }] } },
+    });
+    expect(() => assertSameNameUpstreamsAgree([data(), data()])).toThrow(/data service "test-model"/);
+    expect(() => assertSameNameUpstreamsAgree([data(), { ...data(), name: 'other' }])).not.toThrow();
+  });
 });
 
 describe('what a seller tells buyers about its upstream', () => {

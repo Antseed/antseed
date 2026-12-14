@@ -123,3 +123,37 @@ test('the cost header is rounded to base units as the buyer signs', () => {
   const telemetry = computeResponseTelemetry(request, { statusCode: 200, headers: { 'content-type': 'application/json' }, body: oneToken }, cheap)
   assert.equal(attachAntseedTelemetryHeaders({}, cheap, telemetry, 'r1', 10)['x-antseed-estimated-cost-usd'], '0.000001')
 })
+
+test('a data call\'s cost is its price per call rounded to base units, as the buyer signs it', () => {
+  // 0.0117185 USD is 11,718.5 base units, which the charge rounds up; `toFixed(6)` alone rounds the float down.
+  const dataPeer = {
+    ...peer,
+    providers: ['api402'],
+    providerServiceApiProtocols: { api402: { services: { flights: ['http-402'] } } },
+    providerServiceUnitBillingModels: { api402: { services: { flights: { 'http-402': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.0117185 }] } } } } },
+  } as unknown as PeerInfo
+  const dataRequest = { requestId: 'd1', method: 'GET', path: '/v1/data/flights/orders', headers: {}, body: new Uint8Array() } as SerializedHttpRequest
+  const telemetry = computeResponseTelemetry(dataRequest, { statusCode: 200, headers: { 'content-type': 'application/json', 'x-antseed-data-response': 'provider' }, body: Buffer.from('{"ok":true}') }, dataPeer)
+  assert.equal(telemetry.estimatedCostUsd, 0.011719)
+  assert.equal(attachAntseedTelemetryHeaders({}, dataPeer, telemetry, 'r1', 10, { service: 'flights', peerId: null })['x-antseed-estimated-cost-usd'], '0.011719')
+})
+
+test('a data answer is never stored by a cache, whatever freshness the API gave it', () => {
+  const dataPeer = {
+    ...peer,
+    providers: ['api402'],
+    providerServiceApiProtocols: { api402: { services: { flights: ['http-402'] } } },
+    providerServiceUnitBillingModels: { api402: { services: { flights: { 'http-402': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.01 }] } } } } },
+  } as unknown as PeerInfo
+  const dataRequest = { requestId: 'd1', method: 'GET', path: '/v1/data/flights/orders', headers: {}, body: new Uint8Array() } as SerializedHttpRequest
+  const upstream = { 'content-type': 'application/json', 'Cache-Control': 'public, max-age=3600', vary: 'Authorization', 'x-antseed-data-response': 'provider' }
+  const telemetry = computeResponseTelemetry(dataRequest, { statusCode: 200, headers: upstream, body: Buffer.from('{}') }, dataPeer)
+  const headers = attachAntseedTelemetryHeaders(upstream, dataPeer, telemetry, 'r1', 10, { service: 'flights', peerId: null })
+  const cacheControl = Object.entries(headers).filter(([name]) => name.toLowerCase() === 'cache-control')
+  assert.deepEqual(cacheControl, [['cache-control', 'no-store']])
+  // A data refusal written straight from the seller's headers is not stored either.
+  assert.deepEqual(withoutRouterHeaders({ 'Cache-Control': 'max-age=60', 'content-type': 'text/plain' }, true), { 'content-type': 'text/plain', 'cache-control': 'no-store' })
+  // A model answer keeps the seller's cache-control, as before.
+  const modelHeaders = attachAntseedTelemetryHeaders({ 'cache-control': 'max-age=60' }, peer, computeResponseTelemetry(request, { statusCode: 200, headers: {}, body }, peer), 'r1', 10)
+  assert.equal(modelHeaders['cache-control'], 'max-age=60')
+})
