@@ -5,7 +5,7 @@ import { swapAuthHeader, validateAllowedService, validateRequestService } from '
 import Bottleneck from 'bottleneck';
 import { baseRelativeLocation, stripRelayRequestHeaders, stripRelayResponseHeaders } from './http-headers.js';
 import { pinnedUpstreamModel } from './pinned-upstream-model.js';
-import { rawHttpFetch } from './raw-http-fetch.js';
+import { isForbiddenHttpMethod, rawHttpFetch } from './raw-http-fetch.js';
 import { serviceAliasKey } from './service-alias.js';
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 5 * 60_000;
@@ -355,6 +355,12 @@ export class HttpRelay {
     const dataCall = dataCallTarget(request.path);
     if (dataCall === undefined) {
       this._sendError(request.requestId, 400, 'A data call names its service in the path: /v1/data/<service>/<path>');
+      return;
+    }
+    // Refused before any credential is resolved: a TRACE or TRACK answer echoes the request back,
+    // and CONNECT asks for a tunnel. `rawHttpFetch` refuses them too.
+    if (dataCall && isForbiddenHttpMethod(request.method)) {
+      this._sendError(request.requestId, 405, `A data call cannot use the ${request.method.toUpperCase()} method`);
       return;
     }
     // Validate service against pre-computed set (normalized at construction time).

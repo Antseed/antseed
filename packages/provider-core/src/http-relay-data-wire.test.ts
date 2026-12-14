@@ -4,6 +4,7 @@ import type { AddressInfo } from 'node:net';
 import { gzipSync } from 'node:zlib';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '@antseed/node';
 import { HttpRelay, type RelayConfig } from './http-relay.js';
+import { rawHttpFetch } from './raw-http-fetch.js';
 
 /** What the API received for one call. */
 interface Received { method: string; url: string; headers: IncomingHttpHeaders; body: Buffer }
@@ -105,6 +106,40 @@ describe('HttpRelay data calls on the wire', () => {
     expect([head.statusCode, head.body.byteLength]).toEqual([200, 0]);
     const deleted = await send({ method: 'DELETE', path: '/v1/data/flights/orders/7' });
     expect([deleted.statusCode, deleted.body.byteLength]).toEqual([204, 0]);
+  });
+
+  it('refuses CONNECT, TRACE and TRACK before the API hears of the call or its credentials', async () => {
+    routes.set('/v2/search', (res) => res.writeHead(200, { 'content-type': 'text/plain' }).end('echo'));
+    const send = relayFor();
+    for (const method of ['TRACE', 'track', 'CONNECT']) {
+      const answer = await send({ method });
+      expect(answer.statusCode).toBe(405);
+      expect(received).toEqual([]);
+    }
+    const signal = new AbortController().signal;
+    for (const method of ['TRACE', 'TRACK', 'connect']) {
+      await expect(rawHttpFetch(`${baseUrl}search`, { method, headers: { 'x-api-key': 'sk-test' }, signal })).rejects.toThrow(TypeError);
+    }
+    expect(received).toEqual([]);
+  });
+
+  it('settles a call the API answers by switching protocols, or by closing before any answer, and frees its slot', async () => {
+    routes.set('/v2/switch', (res) => {
+      const socket = res.socket!;
+      res.detachSocket(socket);
+      socket.end('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n');
+    });
+    routes.set('/v2/hangup', (res) => res.socket!.destroy());
+    const signal = new AbortController().signal;
+    await expect(rawHttpFetch(`${baseUrl}switch`, { method: 'GET', headers: { connection: 'upgrade', upgrade: 'echo' }, signal })).rejects.toThrow(/switched protocols before answering/);
+    await expect(rawHttpFetch(`${baseUrl}hangup`, { method: 'GET', headers: {}, signal })).rejects.toThrow();
+    const send = relayFor({ maxConcurrency: 1 });
+    const switched = await send({ path: '/v1/data/flights/switch', headers: { connection: 'upgrade', upgrade: 'echo' } });
+    expect(switched.statusCode).toBe(502);
+    const hungUp = await send({ path: '/v1/data/flights/hangup' });
+    expect(hungUp.statusCode).toBe(502);
+    routes.set('/v2/search', (res) => res.writeHead(200, { 'content-type': 'application/json' }).end('{}'));
+    expect((await send({})).statusCode).toBe(200);
   });
 
   it('gives up on a data API that does not answer in time', async () => {

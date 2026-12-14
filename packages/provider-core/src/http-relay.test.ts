@@ -6,7 +6,8 @@ import { ANTSEED_STREAMING_RESPONSE_HEADER } from '@antseed/node';
 
 // Data calls go out over `rawHttpFetch`; here they reach the stubbed `fetch` as every other call
 // does. `http-relay-data-wire.test.ts` drives the real client against a local server.
-vi.mock('./raw-http-fetch.js', () => ({
+vi.mock('./raw-http-fetch.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('./raw-http-fetch.js')>(),
   rawHttpFetch: (url: string, init: RequestInit) => globalThis.fetch(url, init),
 }));
 
