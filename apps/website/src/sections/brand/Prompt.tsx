@@ -1,7 +1,7 @@
 import {useState, type JSX} from 'react';
 import clsx from 'clsx';
 import {Button, Section} from '../../components';
-import {Files, Head, kit} from './Kit';
+import {CaptionText, Files, Head, kit} from './Kit';
 import {STYLE_REFERENCE} from './assets';
 import {PROMPT_PARTS, WATERCOLOUR_PROMPT} from './watercolourPrompt';
 import styles from './Prompt.module.css';
@@ -23,14 +23,14 @@ export default function Prompt(): JSX.Element {
           <img src={STYLE_REFERENCE} width={1376} height={768} loading="lazy" decoding="async" alt="A watercolour meadow, painted by the prompt below." />
         </div>
         <div className={clsx(kit.cap, styles.cap)}>
-          <div><p className={kit.capTitle}>Style reference</p><p className={kit.meta}>Painted by the prompt below</p></div>
+          <CaptionText title="Style reference" meta="Painted by the prompt below" />
           <Files items={[{label: 'Download', href: STYLE_REFERENCE}]} />
         </div>
       </div>
       <div className={clsx(kit.cell, kit.lineTop, styles.last)}>
         <pre className={styles.text}>{PROMPT_PARTS.before}<mark>{PROMPT_PARTS.subject}</mark>{PROMPT_PARTS.after}</pre>
         <div className={clsx(kit.cap, styles.cap)}>
-          <div><p className={kit.capTitle}>Example prompt</p><p className={kit.meta}>Replace the green part with your subject</p></div>
+          <CaptionText title="Example prompt" meta="Replace the green part with your subject" />
           <Button type="button" variant="ghost" size="page" className={styles.copy} onClick={copy}>{copied ? 'Copied' : 'Copy prompt'}</Button>
         </div>
       </div>
