@@ -41,6 +41,15 @@ export function parseJsonObject(body: Uint8Array | string): Record<string, unkno
   }
 }
 
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** The value as a JSON object, or an empty object when it is not one. */
+export function objectValue(value: unknown): Record<string, unknown> {
+  return isRecord(value) ? value : {};
+}
+
 export function encodeJson(value: unknown): Uint8Array {
   return encoder.encode(JSON.stringify(value));
 }
@@ -785,6 +794,33 @@ export function openAIResponsesUsage(usage: ReportedUsage): Record<string, unkno
       : {}),
     ...reasoningUsageFields(usage, 'openai-responses'),
   };
+}
+
+export function openAIChatUsage(usage: ReportedUsage): Record<string, unknown> {
+  return {
+    prompt_tokens: usage.inputTokens,
+    completion_tokens: usage.outputTokens,
+    total_tokens: usage.inputTokens + usage.outputTokens,
+    ...(usage.cachedInputTokens > 0
+      ? { prompt_tokens_details: { cached_tokens: usage.cachedInputTokens } }
+      : {}),
+    ...reasoningUsageFields(usage, 'openai-chat-completions'),
+  };
+}
+
+/** Messages usage: `input_tokens` is the fresh input, cache reads are their own count. */
+export function anthropicUsage(usage: ReportedUsage): Record<string, unknown> {
+  return {
+    input_tokens: usage.freshInputTokens,
+    output_tokens: usage.outputTokens,
+    ...(usage.cachedInputTokens > 0 ? { cache_read_input_tokens: usage.cachedInputTokens } : {}),
+    ...reasoningUsageFields(usage, 'anthropic-messages'),
+  };
+}
+
+/** Whether a usage reported any input, fresh or cached (a cache hit can come with a zero prompt count). */
+export function reportsInput(usage: ReportedUsage): boolean {
+  return usage.inputTokens > 0 || usage.cachedInputTokens > 0;
 }
 
 /** Extracts visible text and refusal text from a Responses message `content` array or string. */

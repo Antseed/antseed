@@ -426,10 +426,11 @@ function isLoopbackAddress(address: string | undefined): boolean {
 // account, so another peer serving the same model can usually complete the
 // request. 402 stays terminal (buyer payment flow), and 404 stays terminal
 // because model_not_found already has dedicated unadvertise handling while a
-// generic 404 would repeat identically on every peer.
-const RETRYABLE_STATUS_CODES = new Set([401, 403, 408, 429, 500, 502, 503, 504])
+// generic 404 would repeat identically on every peer. 529 is the Anthropic API's
+// "overloaded", relayed as is by a seller of Messages: that seller's upstream is busy, as a 503.
+const RETRYABLE_STATUS_CODES = new Set([401, 403, 408, 429, 500, 502, 503, 504, 529])
 // Moving to another recommendation is a new purchase, so skip timeouts (408/504), where the seller may already have done the work.
-const RECOMMENDATION_FALLBACK_STATUS_CODES = new Set([401, 403, 429, 500, 502, 503])
+const RECOMMENDATION_FALLBACK_STATUS_CODES = new Set([401, 403, 429, 500, 502, 503, 529])
 /**
  * Gateway-policy requests on automatic routing also move on after a 402: the
  * buyer could not fund that seller (no deposits for its reserve), but a free
@@ -6228,6 +6229,9 @@ export class BuyerProxy {
       requestForPeer = withRoutedModel(requestForPeer, selectedRoutePlan.serviceId)
     }
     const clientWantsStreaming = requestWantsStreaming(serializedReq.headers, serializedReq.body)
+    // An accepted Responses job cannot be rendered for a synchronous client. Even a 502
+    // from the adapter must not cause another seller to start the same work.
+    let acceptedJob = false
     let adaptResponse: ((response: SerializedHttpResponse) => ServiceApiResponseTransformResult) | null = null
     let streamResponseAdapter: StreamingResponseAdapter | null = null
     // The end of a reply that was not streamed, on either path: whether to ask
@@ -6258,13 +6262,13 @@ export class BuyerProxy {
       // Only an automatically chosen seller's empty answer is retried or counted against it.
       const emptyAutoRoutedAnswer = recognizedEmptyAnswer && !pinned
       const retryEmptyAnswer = extraAttempt && emptyAutoRoutedAnswer
-      if (retryEmptyAnswer || shouldTryNextPeer(response.statusCode, {
+      if (!acceptedJob && (retryEmptyAnswer || shouldTryNextPeer(response.statusCode, {
         modelNotFound,
         pinned,
         gatewayAutoRoute,
         extraAttempt: extraAttempt && responseFault !== 'buyer',
         buyerFault: responseFault === 'buyer',
-      })) {
+      }))) {
         return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer }
       }
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
@@ -6413,6 +6417,7 @@ export class BuyerProxy {
         && prepared.headers[ANTSEED_FAULT_ATTRIBUTION_HEADER]?.toLowerCase() !== 'buyer'
       ) {
         const adapted = adaptResponse(prepared)
+        acceptedJob = adapted.acceptedJob === true
         prepared = adapted.response
         // Do not blame the seller when the raw reply carried valid output the adapter cannot translate,
         // while keeping incomplete-client attribution for the empty reply the client received.

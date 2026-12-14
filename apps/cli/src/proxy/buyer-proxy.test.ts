@@ -31,6 +31,7 @@ import {
   type SellerSuccessSample,
 } from '@antseed/node'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
+import type { ServiceApiProtocol } from '@antseed/api-adapter'
 
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import { TeeVerification } from './tee-verification.js'
@@ -7696,6 +7697,131 @@ test('a stream the adapter ends as failed counts as empty, even when the seller\
   assert.equal(sellerHealthOf(proxy, cheap, clock.now()).successes, 0)
   assert.equal(sellerHealthOf(proxy, cheap, clock.now()).lastFailureReason, 'streamed an answer with no text or tool call')
   assert.deepEqual(attempts, [cheap.peerId])
+})
+
+for (const status of ['queued', 'in_progress']) {
+  for (const mode of ['native', 'translated', 'stream fallback']) {
+    test(`${status} Responses job is dispatched once (${mode})`, async () => {
+      const clock = makeTestClock()
+      const { cheap, extra } = makeModelSellers()
+      const peers = [cheap, extra]
+      for (const peer of peers) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
+      const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
+      const attempts: string[] = []
+      const job = { id: 'resp_job', object: 'response', status, output: [] }
+      const accept = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks?: RequestStreamCallbacks) => {
+        attempts.push(peer.peerId)
+        const response = jsonResponse(request.requestId, 200, job)
+        callbacks?.onResponseStart?.(response, { streaming: false })
+        return response
+      }
+      ;(proxy as any)._node.sendRequest = accept
+      ;(proxy as any)._node.sendRequestStream = accept
+      const res = await invokeProxy(proxy, makeProxyRequest(mode === 'native'
+        ? { path: '/v1/responses', body: { model: 'gpt-5', background: true, input: 'hi' } }
+        : { path: '/v1/chat/completions', body: { model: 'gpt-5', stream: mode === 'stream fallback', messages: [{ role: 'user', content: 'hi' }] } }))
+      assert.deepEqual(attempts, [cheap.peerId])
+      if (mode === 'native') {
+        assert.equal(res.statusCode, 200)
+        assert.deepEqual(JSON.parse(res.body), job)
+        assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 0)
+      } else {
+        assert.equal(res.statusCode, 502)
+        assert.ok(res.body.includes(status))
+      }
+    })
+  }
+}
+
+/**
+ * Two sellers of gpt-5 that speak only `protocol`, for a buffered Chat client: the first answers
+ * `failure`, the second a real answer. Returns who was asked, what the router heard and the reply.
+ */
+async function translatedFailover(protocol: ServiceApiProtocol, failure: { statusCode?: number; body: unknown }, answerBody: unknown) {
+  const clock = makeTestClock()
+  const { cheap, extra } = makeModelSellers()
+  const peers = [cheap, extra]
+  for (const peer of peers) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': [protocol] } } }
+  const routerResults: boolean[] = []
+  const router = { allowsPeerForPolicy: () => true, onResult: (_peer: PeerInfo, result: { success: boolean }) => { routerResults.push(result.success) } }
+  const proxy = makeBuyerProxyWithPeers(peers, peers, router, clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  const send = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks?: RequestStreamCallbacks) => {
+    attempts.push(peer.peerId)
+    const response = attempts.length === 1
+      ? jsonResponse(request.requestId, failure.statusCode ?? 200, failure.body)
+      : jsonResponse(request.requestId, 200, answerBody)
+    callbacks?.onResponseStart?.(response, { streaming: false })
+    return response
+  }
+  ;(proxy as any)._node.sendRequest = send
+  ;(proxy as any)._node.sendRequestStream = send
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/chat/completions', body: { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }] } }))
+  return { res, attempts, routerResults, peers: { cheap, extra } }
+}
+
+const messagesAnswer = { id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'answer' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }
+const messagesFailure = (type: string) => ({ type: 'error', error: { type, message: 'upstream said no' } })
+
+for (const { name, protocol, failure, answerBody } of <Array<{ name: string; protocol: ServiceApiProtocol; failure: { statusCode?: number; body: unknown }; answerBody: unknown }>>[
+  { name: 'a translated Messages overloaded_error', protocol: 'anthropic-messages', failure: { body: messagesFailure('overloaded_error') }, answerBody: messagesAnswer },
+  { name: 'a translated Messages billing_error', protocol: 'anthropic-messages', failure: { body: messagesFailure('billing_error') }, answerBody: messagesAnswer },
+  { name: 'a relayed Messages HTTP 529', protocol: 'anthropic-messages', failure: { statusCode: 529, body: messagesFailure('overloaded_error') }, answerBody: messagesAnswer },
+  {
+    name: 'a translated failed Responses answer',
+    protocol: 'openai-responses',
+    failure: { body: { id: 'resp_1', object: 'response', status: 'failed', output: [], error: { code: 'server_error', message: 'upstream said no' } } },
+    answerBody: { id: 'resp_2', object: 'response', status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'answer' }] }] },
+  },
+  { name: 'a native Chat HTTP 529', protocol: 'openai-chat-completions', failure: { statusCode: 529, body: { error: { type: 'overloaded_error', message: 'busy' } } }, answerBody: answer('answer') },
+]) {
+  test(`${name} moves on to the next seller and is scored as a failure`, async () => {
+    const { res, attempts, routerResults, peers } = await translatedFailover(protocol, failure, answerBody)
+    assert.deepEqual(attempts, [peers.cheap.peerId, peers.extra.peerId])
+    assert.equal(res.statusCode, 200)
+    assert.equal(JSON.parse(res.body).choices[0].message.content, 'answer')
+    assert.deepEqual(routerResults, [false, true])
+  })
+}
+
+test('a translated Messages billing_error that no other seller can replace never reaches the client as a 402', async () => {
+  const { res, attempts, routerResults, peers } = await translatedFailover('anthropic-messages', { body: messagesFailure('billing_error') }, messagesFailure('billing_error'))
+  assert.deepEqual(attempts, [peers.cheap.peerId, peers.extra.peerId])
+  assert.notEqual(res.statusCode, 402)
+  assert.deepEqual(routerResults, [false, false])
+})
+
+for (const { type, statusCode, sellerFault } of [
+  { type: 'invalid_request_error', statusCode: 400, sellerFault: false },
+  { type: 'rate_limit_error', statusCode: 429, sellerFault: true },
+]) {
+  test(`a translated Messages ${type} is routed and scored like a native ${statusCode}`, async () => {
+    const translated = await translatedFailover('anthropic-messages', { body: messagesFailure(type) }, messagesAnswer)
+    const native = await translatedFailover('openai-chat-completions', { statusCode, body: { error: { type, message: 'upstream said no' } } }, answer('answer'))
+    const sellers = (run: typeof native) => run.attempts.map((peerId) => peerId === run.peers.cheap.peerId ? 'cheap' : 'extra')
+    assert.deepEqual(sellers(translated), sellers(native))
+    assert.equal(translated.res.statusCode, native.res.statusCode)
+    assert.deepEqual(translated.routerResults, native.routerResults)
+    assert.equal(translated.routerResults[0], !sellerFault)
+  })
+}
+
+test('an empty completed native Responses job still retries on another seller', async () => {
+  const clock = makeTestClock()
+  const { cheap, extra } = makeModelSellers()
+  const peers = [cheap, extra]
+  for (const peer of peers) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
+  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    attempts.push(peer.peerId)
+    const output = attempts.length === 1 ? [] : [{ type: 'message', content: [{ type: 'output_text', text: 'answer' }] }]
+    return jsonResponse(request.requestId, 200, { id: 'resp_done', object: 'response', status: 'completed', output })
+  }
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', body: { model: 'gpt-5', input: 'hi' } }))
+  assert.deepEqual(attempts, [cheap.peerId, extra.peerId])
+  assert.equal(JSON.parse(res.body).output[0].content[0].text, 'answer')
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 1)
 })
 
 test('a buffered Chat reply with empty choices to a streaming Responses client is retried on the next seller', async () => {

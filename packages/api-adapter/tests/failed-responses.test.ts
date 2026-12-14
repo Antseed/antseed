@@ -1,0 +1,403 @@
+import { describe, expect, it } from 'vitest';
+import { transformRequest } from '../src/request-transform.js';
+import { transformResponseWithOutcome } from '../src/response-transform.js';
+import type { ServiceApiProtocol } from '../src/types.js';
+import { parseSseBuffer } from '../src/utils.js';
+
+const responses = 'openai-responses';
+const chat = 'openai-chat-completions';
+const messages = 'anthropic-messages';
+function translate(from: ServiceApiProtocol, to: ServiceApiProtocol, body: unknown, streamRequested = false, statusCode = 200) {
+  const raw = typeof body === 'string' ? body : JSON.stringify(body);
+  const result = transformResponseWithOutcome({
+    requestId: 'r', statusCode, headers: {}, body: new TextEncoder().encode(raw),
+  }, { from, to, streamRequested });
+  if (!result) throw new Error(`no translation from ${from} to ${to}`);
+  const text = new TextDecoder().decode(result.response.body);
+  return { ...result, status: result.response.statusCode, text, json: () => JSON.parse(text) };
+}
+/** The JSON data of each event of a translated stream, in order. */
+const streamed = (text: string) => parseSseBuffer(text).events
+  .filter(({ data }) => data !== '[DONE]')
+  .map(({ data }) => JSON.parse(data));
+const event = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+const call = (args: unknown) => ({ type: 'function_call', name: 'lookup', call_id: 'call_1', arguments: args });
+
+describe('translated buffered replies', () => {
+  it.each([chat, messages] as const)('reports failed and cancelled Responses to %s before rendering any output', (to) => {
+    for (const stream of [false, true]) {
+      const result = translate(responses, to, {
+        status: 'failed', output: [call('{}')], error: { message: 'backend failed', code: 'server_error' },
+      }, stream);
+      expect(result.status).toBe(502);
+      expect(result.noAnswer).toBeUndefined();
+      expect(result.text).not.toContain('lookup');
+      const error = stream ? streamed(result.text)[0].error : result.json().error;
+      expect(error.message).toBe('backend failed');
+      if (to === chat) expect(error.code).toBe('server_error');
+      else expect(error.type).toBe('api_error');
+    }
+    const cancelled = translate(responses, to, { status: 'cancelled', error: null, output: [] });
+    expect(cancelled.status).toBe(502);
+    expect(cancelled.json().error.message).toMatch(/cancelled/);
+  });
+
+  it('maps explicit 2xx errors, preserving the reason and client error details', () => {
+    for (const [code, status] of [['rate_limit_exceeded', 429], ['context_length_exceeded', 400]] as const) {
+      expect(translate(responses, chat, { status: 'failed', error: { code, message: 'failed' } }).status).toBe(status);
+    }
+    const error = { type: 'invalid_request_error', message: 'invalid value', param: 'temperature', code: 'bad_value' };
+    const result = translate(chat, responses, { error });
+    expect(result.status).toBe(400);
+    expect(result.json().error).toMatchObject(error);
+    expect(translate(messages, chat, { type: 'error', error: { type: 'overloaded_error', message: 'busy' } }).status).toBe(503);
+    expect(translate(chat, messages, { choices: [{ message: { content: 'partial' }, finish_reason: 'error' }] }).status).toBe(502);
+  });
+
+  it('rejects malformed bodies and unfinished jobs without reclassifying normal empty or incomplete replies', () => {
+    for (const body of ['<html>', '{"output":', '[]', {}, { output: true }, ...['queued', 'in_progress'].map(status => ({ status, output: [] }))]) {
+      const result = translate(responses, chat, body);
+      expect(result.status).toBe(502);
+      expect(result.noAnswer).toBeUndefined();
+    }
+    expect(translate(chat, messages, { choices: [{}] }).status).toBe(502);
+    expect(translate(messages, responses, {}).status).toBe(502);
+    expect(translate(responses, chat, { status: 'completed', output: [] }).noAnswer).toBe(true);
+    expect(translate(responses, chat, { status: 'incomplete', output: [] }).noAnswer).toBe(false);
+    expect(translate(chat, messages, { choices: [] }).noAnswer).toBe(true);
+  });
+
+  it('rejects invalid completed calls instead of inventing input, even beside a valid call', () => {
+    for (const args of ['{"x":', '[]', 'null', 'true', '123', '"text"', null]) {
+      expect(translate(responses, messages, { output: [call('{}'), call(args)] }).status).toBe(502);
+      const message = { tool_calls: [{ type: 'function', function: { name: 'lookup', arguments: args } }] };
+      expect(translate(chat, responses, { choices: [{ message, finish_reason: 'tool_calls' }] }).status).toBe(502);
+    }
+    expect(translate(messages, chat, { content: [{ type: 'tool_use', name: 'lookup', input: [] }] }).status).toBe(502);
+    expect(translate(responses, messages, { output: [call('{}')] }).json().content[0].input).toEqual({});
+  });
+
+  it('treats an explicitly incomplete tool as cut even under a completed response', () => {
+    const result = translate(responses, messages, { status: 'completed', output: [{ ...call('{'), status: 'incomplete' }] });
+    expect(result.status).toBe(200);
+    expect(result.noAnswer).toBe(false);
+    expect(result.json().stop_reason).toBe('max_tokens');
+    expect(result.text).not.toContain('"raw"');
+  });
+
+  it('reads a whole Responses SSE body, keeping delta-only partial output and the first terminal outcome', () => {
+    const partial = event('response.output_text.delta', { delta: 'half' });
+    const ended = event('response.incomplete', { response: { incomplete_details: { reason: 'max_output_tokens' }, output: [] } });
+    const failed = event('response.failed', { response: { error: { message: 'failure' } } });
+    const result = translate(responses, chat, partial + ended + failed);
+    expect(result.json().choices[0]).toMatchObject({ message: { content: 'half' }, finish_reason: 'length' });
+    expect(translate(responses, chat, failed + ended).json().error.message).toBe('failure');
+    for (const cut of [': ping\n\n', partial, partial + ended.trimEnd(), 'data: broken\n\n' + ended]) {
+      expect(translate(responses, chat, cut).status).toBe(502);
+    }
+  });
+
+  it.each([
+    ['response.output_text.done', { text: 'Final answer' }],
+    ['response.content_part.done', { part: { type: 'output_text', text: 'Final answer' } }],
+    ['response.refusal.done', { refusal: 'Final answer' }],
+    ['response.content_part.done', { part: { type: 'refusal', refusal: 'Final answer' } }],
+  ] as const)('recovers %s with no deltas or only a prefix, exactly once', (type, data) => {
+    const done = event(type, data);
+    const delta = type === 'response.refusal.done' || ('part' in data && data.part.type === 'refusal')
+      ? 'response.refusal.delta' : 'response.output_text.delta';
+    for (const prefix of ['', event(delta, { delta: 'Final' })]) {
+      const result = translate(responses, chat, prefix + done + done + event('response.completed', { response: { output: [] } }));
+      expect(result.json().choices[0].message.content).toBe('Final answer');
+      expect(result.noAnswer).toBe(false);
+    }
+  });
+
+  it('merges item snapshots in output and content order without losing deltas or duplicating a suffix', () => {
+    const stream = event('response.output_text.delta', { output_index: 2, delta: 'last' })
+      + event('response.output_text.done', { output_index: 2, text: ' word' })
+      + event('response.output_item.done', { output_index: 1, item: call('{}') })
+      + event('response.refusal.delta', { output_index: 0, content_index: 1, delta: 'second' })
+      + event('response.output_text.delta', { output_index: 0, content_index: 0, delta: 'first' })
+      + event('response.output_item.done', { output_index: 0, item: { type: 'message', content: [
+        { type: 'output_text', text: 'first line' }, { type: 'refusal', refusal: '' },
+      ] } })
+      + event('response.output_item.done', { output_index: 2, item: { type: 'message', content: [{ type: 'output_text', text: 'last' }] } })
+      + event('response.completed', { response: { output: [] } });
+    expect(translate(responses, messages, stream).json().content).toEqual([
+      { type: 'text', text: 'first line\nsecond' },
+      { type: 'tool_use', id: 'call_1', name: 'lookup', input: {} },
+      { type: 'text', text: 'last word' },
+    ]);
+  });
+
+  it('reassembles buffered Chat calls and Messages text only when the stream finished', () => {
+    const chunk = (args: string, finish_reason: string | null) => `data: ${JSON.stringify({ choices: [{
+      delta: { tool_calls: [{ index: 0, id: 'call_1', function: { name: 'lookup', arguments: args } }] }, finish_reason,
+    }] })}\n\n`;
+    const start = chunk('{"x":', null);
+    expect(translate(chat, messages, start + chunk('1}', 'tool_calls')).json().content[0].input).toEqual({ x: 1 });
+    expect(translate(chat, messages, start + chunk('', 'tool_calls')).status).toBe(502);
+    const text = event('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'Hi' } });
+    expect(translate(messages, chat, text).status).toBe(502);
+    expect(translate(messages, chat, text + event('message_stop', {})).json().choices[0].message.content).toBe('Hi');
+  });
+
+  it('collects non-null Messages usage until message_stop, preserving the first stop reason', () => {
+    const start = event('message_start', { message: { id: 'msg_1', usage: { input_tokens: 7, output_tokens: 1 } } })
+      + event('content_block_delta', { delta: { type: 'text_delta', text: 'answer' } })
+      + event('message_delta', { delta: { stop_reason: 'max_tokens' }, usage: { input_tokens: null, output_tokens: 3 } });
+    const tail = event('message_delta', { delta: { stop_reason: 'end_turn' }, usage: { input_tokens: null, output_tokens: 6 } })
+      + event('message_delta', { usage: { output_tokens: null } });
+    for (const end of ['', event('message_stop', {}) + event('message_delta', { usage: { output_tokens: 99 } })]) {
+      const body = translate(messages, chat, start + tail + end).json();
+      expect(body.usage).toMatchObject({ prompt_tokens: 7, completion_tokens: 6, total_tokens: 13 });
+      expect(body.choices[0].finish_reason).toBe('length');
+    }
+  });
+
+  it('reads a nested rate limit from a buffered response.failed even with a top-level error', () => {
+    const error = { code: 'rate_limit_exceeded', message: 'slow down' };
+    for (const extra of [{}, { error: { message: 'failed' } }]) {
+      const body = event('response.failed', { response: { status: 'failed', error }, ...extra });
+      const result = translate(responses, chat, body);
+      expect(result.status).toBe(429);
+      expect(result.json().error).toMatchObject(error);
+    }
+  });
+
+  it('rejects a malformed terminal response instead of synthesizing an empty completion', () => {
+    expect(translate(responses, chat, event('response.completed', {})).status).toBe(502);
+    expect(translate(responses, chat, event('response.completed', { response: { output: 'oops' } })).status).toBe(502);
+  });
+
+  it('accepts Chat text ended by [DONE] alone, but rejects the same stream cut short', () => {
+    const text = 'data: {"choices":[{"delta":{"content":"answer"}}]}\n\n';
+    expect(translate(chat, messages, text).status).toBe(502);
+    const result = translate(chat, messages, text + 'data: [DONE]\n\n');
+    expect(result.json().content).toEqual([{ type: 'text', text: 'answer' }]);
+    expect(result.json().stop_reason).toBeNull();
+  });
+
+  it('keeps completed parallel Chat calls distinct when the index is reused', () => {
+    const tool_calls = ['a', 'b'].map(id => ({ id, index: 0, function: { name: 'lookup', arguments: JSON.stringify({ id }) } }));
+    const stream = `data: ${JSON.stringify({ choices: [{ delta: { tool_calls }, finish_reason: 'tool_calls' }] })}\n\n`;
+    const result = translate(chat, messages, stream).json();
+    expect(result.content.map((block: { input: unknown }) => block.input)).toEqual([{ id: 'a' }, { id: 'b' }]);
+  });
+
+  it('preserves a cut Messages tool input as partial JSON, never an invented executable object', () => {
+    const stream = event('content_block_start', { content_block: { type: 'tool_use', id: 'tool_1', name: 'lookup', input: {} } })
+      + event('content_block_delta', { delta: { type: 'input_json_delta', partial_json: '{"x":' } });
+    const end = (stop_reason: string) => event('message_delta', { delta: { stop_reason } });
+    expect(translate(messages, responses, stream + end('tool_use')).status).toBe(502);
+    const cut = translate(messages, responses, stream + end('max_tokens')).json();
+    expect(cut.output[0]).toMatchObject({ status: 'incomplete', arguments: '{"x":' });
+  });
+
+  it('keeps the tool name when a Chat continuation chunk repeats name ""', () => {
+    const chunk = (body: object) => `data: ${JSON.stringify(body)}\n\n`;
+    const stream = chunk({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_1', function: { name: 'lookup', arguments: '' } }] } }] })
+      + chunk({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { name: '', arguments: '{"x":1}' } }] } }] })
+      + chunk({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] });
+    expect(translate(chat, messages, stream).json().content).toEqual([
+      { type: 'tool_use', id: 'call_1', name: 'lookup', input: { x: 1 } },
+    ]);
+  });
+
+  it('accepts a Chat closing chunk that carries only its finish reason', () => {
+    const closing = 'data: {"choices":[{"index":0,"finish_reason":"stop"}]}\n\n';
+    const empty = translate(chat, messages, closing);
+    expect(empty.status).toBe(200);
+    expect(empty.noAnswer).toBe(true);
+    const answered = translate(chat, messages, 'data: {"choices":[{"delta":{"content":"answer"}}]}\n\n' + closing);
+    expect(answered.json()).toMatchObject({ content: [{ type: 'text', text: 'answer' }], stop_reason: 'end_turn' });
+  });
+
+  it('reads CRLF line endings and multi-line data fields', () => {
+    const crlf = 'data: {"choices":[{"delta":{"content":"an"}}]}\r\n\r\n'
+      + 'data: {"choices":[{"delta":{"content":"swer"},"finish_reason":"stop"}]}\r\n\r\ndata: [DONE]\r\n\r\n';
+    expect(translate(chat, messages, crlf).json().content).toEqual([{ type: 'text', text: 'answer' }]);
+    const multiline = 'event: response.completed\ndata: {"type":"response.completed",\n'
+      + 'data: "response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"joined"}]}]}}\n\n';
+    expect(translate(responses, chat, multiline).json().choices[0].message.content).toBe('joined');
+    expect(translate(responses, chat, multiline.replaceAll('\n', '\r\n')).json().choices[0].message.content).toBe('joined');
+  });
+
+  it('keeps streamed items a partial terminal output leaves out or repeats as empty shells', () => {
+    const fc = { ...call('{"x":1}'), id: 'fc_1' };
+    const streamedItems = event('response.output_text.delta', { output_index: 0, delta: 'Looking it up' })
+      + event('response.output_item.done', { output_index: 1, item: fc });
+    const expected = [
+      { type: 'text', text: 'Looking it up' },
+      { type: 'tool_use', id: 'call_1', name: 'lookup', input: { x: 1 } },
+    ];
+    for (const output of [[fc], [{ type: 'message', content: [] }, fc], [{ type: 'message', content: [] }]]) {
+      const ended = event('response.completed', { response: { status: 'completed', output } });
+      expect(translate(responses, messages, streamedItems + ended).json().content).toEqual(expected);
+    }
+    // A terminal snapshot may finish streamed arguments.
+    const partial = event('response.output_item.added', { output_index: 0, item: call('') })
+      + event('response.function_call_arguments.delta', { output_index: 0, delta: '{"x":' });
+    const finished = event('response.completed', { response: { status: 'completed', output: [call('{"x":1}')] } });
+    expect(translate(responses, messages, partial + finished).json().content[0].input).toEqual({ x: 1 });
+  });
+
+  it('rejects done or terminal tool arguments that contradict the streamed ones', () => {
+    const added = event('response.output_item.added', { output_index: 0, item: call('') });
+    const delta = (text: string) => event('response.function_call_arguments.delta', { output_index: 0, delta: text });
+    const completed = (output: unknown[]) => event('response.completed', { response: { status: 'completed', output } });
+    for (const ending of [
+      event('response.function_call_arguments.done', { output_index: 0, arguments: '{"b":2}' }) + completed([]),
+      event('response.output_item.done', { output_index: 0, item: call('{"b":2}') }) + completed([]),
+      completed([call('{"b":2}')]),
+    ]) {
+      const result = translate(responses, messages, added + delta('{"a":') + ending);
+      expect(result.status).toBe(502);
+      expect(result.json().error.message).toMatch(/contradict/);
+    }
+    // The same arguments, only spaced differently, are no contradiction.
+    const same = added + delta('{"a": 1}') + event('response.function_call_arguments.done', { output_index: 0, arguments: '{"a":1}' });
+    expect(translate(responses, messages, same + completed([])).json().content[0].input).toEqual({ a: 1 });
+  });
+
+  it('rejects a terminal event without a response object even after deltas', () => {
+    const partial = event('response.output_text.delta', { delta: 'half' });
+    for (const ended of [event('response.completed', {}), event('response.completed', { response: 'bad' }), event('response.incomplete', { response: null })]) {
+      const result = translate(responses, chat, partial + ended);
+      expect(result.status).toBe(502);
+      expect(result.noAnswer).toBeUndefined();
+    }
+  });
+
+  it('keeps the created usage, id and model when the terminal response omits or nulls them', () => {
+    const created = event('response.created', { response: {
+      id: 'resp_1', model: 'gpt-x', usage: { input_tokens: 9, output_tokens: 0, input_tokens_details: { cached_tokens: 4 } },
+    } });
+    const text = event('response.output_text.delta', { delta: 'hi' });
+    const nulled = translate(responses, chat, created + text + event('response.completed', { response: {
+      id: null, model: '', usage: null, output: [],
+    } })).json();
+    expect(nulled).toMatchObject({ id: 'resp_1', model: 'gpt-x', usage: { prompt_tokens: 9, prompt_tokens_details: { cached_tokens: 4 } } });
+    const partial = translate(responses, chat, created + text + event('response.completed', { response: {
+      usage: { output_tokens: 5, input_tokens: null }, output: [],
+    } })).json();
+    expect(partial.usage).toMatchObject({ prompt_tokens: 9, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 4 } });
+  });
+
+  it('reports a plain-text response.failed or response.cancelled with its text', () => {
+    for (const [type, text] of [['response.failed', 'upstream exploded'], ['response.cancelled', 'upstream stopped']]) {
+      const result = translate(responses, chat, `event: ${type}\ndata: ${text}\n\n`);
+      expect(result.status).toBe(502);
+      expect(result.json().error.message).toBe(text);
+    }
+  });
+
+  it('drops an earlier Messages output breakdown when a newer total comes with a null one', () => {
+    const body = event('message_start', { message: { id: 'msg_1', usage: { input_tokens: 5, output_tokens: 1 } } })
+      + event('content_block_delta', { delta: { type: 'text_delta', text: 'answer' } })
+      + event('message_delta', { delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 3, output_tokens_details: { thinking_tokens: 2 } } })
+      + event('message_delta', { usage: { output_tokens: 6, output_tokens_details: null } })
+      + event('message_stop', {});
+    const usage = translate(messages, chat, body).json().usage;
+    expect(usage).toMatchObject({ prompt_tokens: 5, completion_tokens: 6 });
+    expect(usage.completion_tokens_details).toBeUndefined();
+  });
+
+  it('reads Messages tool input that arrives without its content_block_start as a tool call', () => {
+    const input = (partial_json: string) => event('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json } });
+    const body = input('{"x":') + input('1}') + event('message_delta', { delta: { stop_reason: 'tool_use' } }) + event('message_stop', {});
+    const result = translate(messages, chat, body);
+    expect(result.noAnswer).toBe(false);
+    expect(result.json().choices[0].message.tool_calls).toEqual([
+      { id: 'call_1', type: 'function', function: { name: 'tool', arguments: '{"x":1}' } },
+    ]);
+  });
+
+  it('falls back to the error type when error.code is empty', () => {
+    expect(translate(responses, chat, { status: 'failed', error: { code: '', type: 'rate_limit_exceeded', message: 'slow' } }).status).toBe(429);
+    expect(translate(responses, chat, { status: 'failed', error: { code: ' ', type: 'context_length_exceeded', message: 'long' } }).status).toBe(400);
+  });
+
+  it('never maps an upstream billing_error to 402, and maps overloaded to the retryable 503', () => {
+    const failure = (type: string) => ({ type: 'error', error: { type, message: 'upstream' } });
+    for (const to of [chat, responses] as const) {
+      for (const stream of [false, true]) {
+        expect(translate(messages, to, failure('billing_error'), stream).status).toBe(502);
+        expect(translate(messages, to, failure('overloaded_error'), stream).status).toBe(503);
+      }
+      // An Anthropic 529 relayed as the HTTP status is no status an OpenAI client knows.
+      expect(translate(messages, to, failure('overloaded_error'), false, 529).status).toBe(503);
+    }
+  });
+
+  it('under a cut, accepts only arguments that stop mid-object, never another JSON value or text', () => {
+    const chatCalls = (...args: unknown[]) => ({ choices: [{ finish_reason: 'length', message: { tool_calls: args.map((value, index) => ({
+      id: `call_${index + 1}`, type: 'function', function: { name: 'lookup', arguments: value },
+    })) } }] });
+    for (const args of ['[]', 'null', 'true', '123', '"text"', 'oops', null]) {
+      expect(translate(chat, responses, chatCalls(args)).status).toBe(502);
+      expect(translate(chat, responses, chatCalls(args, '{"x":')).status).toBe(502);
+    }
+    const cut = translate(chat, responses, chatCalls('{"a":1}', '{"x":'));
+    expect(cut.status).toBe(200);
+    expect(cut.json().output.map((item: { status: string }) => item.status)).toEqual(['completed', 'incomplete']);
+    for (const input of [[], null, 'text', '[1]']) {
+      const body = { stop_reason: 'max_tokens', content: [{ type: 'tool_use', id: 'tool_1', name: 'lookup', input }] };
+      expect(translate(messages, responses, body).status).toBe(502);
+    }
+    // An item the upstream itself marked completed was not cut.
+    const completedCall = { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [{ ...call('{"x":'), status: 'completed' }] };
+    expect(translate(responses, chat, completedCall).status).toBe(502);
+  });
+
+  it('streams a translated JSON answer with the same cached usage as the JSON answer', () => {
+    const chatBody = {
+      choices: [{ message: { content: 'hi' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 100, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 40 } },
+    };
+    const messagesEvents = streamed(translate(chat, messages, chatBody, true).text);
+    expect(messagesEvents[0].message.usage).toEqual({ input_tokens: 60, output_tokens: 0, cache_read_input_tokens: 40 });
+    const messagesUsage = translate(chat, messages, chatBody).json().usage;
+    expect(messagesUsage).toEqual({ input_tokens: 60, output_tokens: 5, cache_read_input_tokens: 40 });
+    expect(messagesEvents.find((data) => data.type === 'message_delta').usage).toEqual(messagesUsage);
+
+    const messagesBody = {
+      content: [{ type: 'text', text: 'hi' }], stop_reason: 'end_turn',
+      usage: { input_tokens: 10, cache_read_input_tokens: 30, cache_creation_input_tokens: 5, output_tokens: 2 },
+    };
+    const chatEvents = streamed(translate(messages, chat, messagesBody, true).text);
+    const chatUsage = translate(messages, chat, messagesBody).json().usage;
+    expect(chatUsage).toMatchObject({ prompt_tokens: 45, prompt_tokens_details: { cached_tokens: 30 } });
+    expect(chatEvents.at(-1).usage).toEqual(chatUsage);
+    const responsesEvents = streamed(translate(messages, responses, messagesBody, true).text);
+    const responsesUsage = translate(messages, responses, messagesBody).json().usage;
+    expect(responsesUsage).toMatchObject({ input_tokens: 45, input_tokens_details: { cached_tokens: 30 } });
+    expect(responsesEvents.at(-1).response.usage).toEqual(responsesUsage);
+  });
+
+  it('reads empty tool arguments as a call with no arguments, in history and in answers', () => {
+    const history = (args: string) => {
+      const body = { model: 'm', messages: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'lookup', arguments: args } }] },
+        { role: 'tool', tool_call_id: 'call_1', content: 'ok' },
+      ] };
+      const result = transformRequest({
+        requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers: {}, body: new TextEncoder().encode(JSON.stringify(body)),
+      }, { from: chat, to: messages });
+      if (!result) throw new Error('no request translation');
+      const translated = JSON.parse(new TextDecoder().decode(result.request.body));
+      const blocks = translated.messages.flatMap((message: { content: unknown }) => Array.isArray(message.content) ? message.content : []);
+      return blocks.find((block: { type: string }) => block.type === 'tool_use').input;
+    };
+    expect(history('')).toEqual({});
+    expect(history('  ')).toEqual({});
+    expect(history('oops')).toEqual({ raw: 'oops' });
+    for (const args of ['', ' ']) {
+      const answer = { choices: [{ message: { tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'lookup', arguments: args } }] }, finish_reason: 'tool_calls' }] };
+      expect(translate(chat, messages, answer).json().content).toEqual([{ type: 'tool_use', id: 'call_1', name: 'lookup', input: {} }]);
+      expect(translate(chat, responses, answer).status).toBe(200);
+    }
+  });
+});

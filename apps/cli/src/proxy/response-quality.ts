@@ -788,6 +788,10 @@ type AnswerReading = Pick<SseStreamSummary, 'isEmpty' | 'hasAnswer' | 'finishRea
 function readJsonBody(body: Uint8Array): AnswerReading {
   const parsed = body.length > MAX_INSPECTED_ANSWER_BYTES ? null : parseJsonObject(body)
   if (!parsed) return { isEmpty: false, hasAnswer: false, finishReason: 'unknown' }
+  // A native background job has been accepted. Its empty output is not an empty completion.
+  if (parsed.object === 'response' && (parsed.status === 'queued' || parsed.status === 'in_progress')) {
+    return { isEmpty: false, hasAnswer: false, finishReason: 'unknown' }
+  }
   const content = new AnswerContent()
   content.feed(parsed)
   return { isEmpty: content.empty, hasAnswer: content.answered, finishReason: finishReasonOfEvent(parsed) ?? 'unknown' }

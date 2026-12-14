@@ -2,6 +2,7 @@ import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js
 import {
   adapterThinkingSignature,
   anthropicStopReasonToCanonical,
+  anthropicUsage,
   createChatStreamParser,
   encodeSseEvents,
   extractErrorMessage,
@@ -11,7 +12,9 @@ import {
   openAIResponsesReasoningItem,
   makeStreamingStartResponse,
   mapFinishReasonToAnthropicStopReason,
+  objectValue,
   openAIChatFinishReason,
+  openAIChatUsage,
   openAIResponsesEnding,
   openAIResponsesItemStatus,
   openAIResponsesFunctionCallId,
@@ -26,6 +29,7 @@ import {
   endedWithoutAnswer,
   NO_ANSWER_ERROR,
   reasoningUsageFields,
+  reportsInput,
   responsesEndTurn,
   textFromResponsesContent,
   type ReportedUsage,
@@ -1302,17 +1306,6 @@ function responseToolCallId(value: unknown, index: number): string {
   return id.startsWith('fc_') ? id.slice(3) : id;
 }
 
-function objectValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
-/** Whether a usage reported any input, fresh or cached (a cache hit can come with a zero prompt count). */
-function reportsInput(usage: ReportedUsage): boolean {
-  return usage.inputTokens > 0 || usage.cachedInputTokens > 0;
-}
-
 /** The usage fields an event actually reported; absent or null fields are left out so they don't overwrite earlier ones. */
 function usageFields(value: unknown): Record<string, unknown> {
   return Object.fromEntries(Object.entries(objectValue(value)).filter(([, field]) => field !== undefined && field !== null));
@@ -1332,27 +1325,6 @@ function mergeUsage(previous: ReportedUsage, next: ReportedUsage): ReportedUsage
     freshInputTokens: input.freshInputTokens,
     cachedInputTokens: input.cachedInputTokens,
     ...(output.reasoningTokens !== undefined ? { reasoningTokens: output.reasoningTokens } : {}),
-  };
-}
-
-function openAIChatUsage(usage: ReportedUsage): Record<string, unknown> {
-  return {
-    prompt_tokens: usage.inputTokens,
-    completion_tokens: usage.outputTokens,
-    total_tokens: usage.inputTokens + usage.outputTokens,
-    ...(usage.cachedInputTokens > 0
-      ? { prompt_tokens_details: { cached_tokens: usage.cachedInputTokens } }
-      : {}),
-    ...reasoningUsageFields(usage, 'openai-chat-completions'),
-  };
-}
-
-function anthropicUsage(usage: ReportedUsage): Record<string, unknown> {
-  return {
-    input_tokens: usage.freshInputTokens,
-    output_tokens: usage.outputTokens,
-    ...(usage.cachedInputTokens > 0 ? { cache_read_input_tokens: usage.cachedInputTokens } : {}),
-    ...reasoningUsageFields(usage, 'anthropic-messages'),
   };
 }
 
