@@ -1476,6 +1476,8 @@ export class BuyerPaymentManager {
 
   /** Evicts the oldest entries past each kind's cap: data calls and the rest never evict each other. */
   private _trimRequestBillingCache(): void {
+    // Under both caps nothing is over either: skip the scan this runs on every request.
+    if (this._requestBillingEntries.size <= Math.min(MAX_REQUEST_BILLING_ENTRIES, MAX_DATA_BILLING_ENTRIES)) return;
     for (const data of [false, true]) {
       const cap = data ? MAX_DATA_BILLING_ENTRIES : MAX_REQUEST_BILLING_ENTRIES;
       const ids = [...this._requestBillingEntries].filter(([, entry]) => isDataBilling(entry) === data).map(([requestId]) => requestId);

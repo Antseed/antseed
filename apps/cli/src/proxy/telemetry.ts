@@ -1,5 +1,5 @@
 import { computeCostUsdc, usdToMicroUsdc, isExposedDataResponseHeader, listedUsdPrice, isExposedResponseHeader, isRelayedDataLocation, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
-import { DATA_SERVICE_PATH_PREFIX, dataServiceDelivered, dataServiceRoute } from '@antseed/api-adapter'
+import { DATA_SERVICE_PATH_PREFIX, dataServiceDelivered, dataServiceRoute, headerValue } from '@antseed/api-adapter'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { pickProviderForPeer } from './routing.js'
 import { extractRequestedService } from './request-utils.js'
@@ -236,8 +236,8 @@ function withDataLocation(
   route: DataLocationRoute,
 ): Record<string, string> {
   const out = Object.fromEntries(Object.entries(headers).filter(([name]) => name.toLowerCase() !== 'location'))
-  const location = Object.entries(upstreamHeaders).find(([name]) => name.toLowerCase() === 'location')?.[1]
-  if (route.peerId !== null && location !== undefined && isRelayedDataLocation(location)) {
+  const location = headerValue(upstreamHeaders, 'location')
+  if (route.peerId !== null && isRelayedDataLocation(location)) {
     out['location'] = dataServiceLocation(route.service, location, route.peerId)
   }
   return out
