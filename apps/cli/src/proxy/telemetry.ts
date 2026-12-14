@@ -204,10 +204,15 @@ export function withoutRouterHeaders(headers: Record<string, string>, dataCall =
   // A data answer also keeps its encoding and range: the API's own representation (`isExposedDataResponseHeader`),
   // and a Location once it is a path through this proxy (`withDataLocation`).
   const exposed = dataCall ? isExposedDataResponseHeader : isExposedResponseHeader
-  return Object.fromEntries(Object.entries(headers).filter(([name, value]) =>
+  const kept = Object.fromEntries(Object.entries(headers).filter(([name, value]) =>
     dataCall && name.toLowerCase() === 'location'
       ? value.startsWith(DATA_SERVICE_PATH_PREFIX)
-      : exposed(name) && !BUYER_ROUTING_HEADERS.has(name.toLowerCase())))
+      : exposed(name) && !BUYER_ROUTING_HEADERS.has(name.toLowerCase())
+        && !(dataCall && name.toLowerCase() === 'cache-control')))
+  // Each data call is paid for and answered by the seller routing chose, and the API's `Vary` does
+  // not cross the relay: no cache may replay a data answer, or a refusal, for another call.
+  if (dataCall) kept['cache-control'] = 'no-store'
+  return kept
 }
 
 /**
