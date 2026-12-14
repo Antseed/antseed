@@ -322,21 +322,56 @@ function dataLine(data: Record<string, unknown> | string): string {
   return `data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`;
 }
 
-// Anthropic: text, the agent's internal call, then the buyer's own tool call.
-const MIXED_ANTHROPIC_SSE = [
+/** The JSON payload of one SSE event, whether or not `data:` has a space after it. */
+function eventData(event: string): Record<string, unknown> {
+  const line = event.split('\n').find(l => l.startsWith('data:'))!;
+  return JSON.parse(line.slice(5)) as Record<string, unknown>;
+}
+
+/** The JSON payloads of a forwarded stream, without `[DONE]`. */
+function streamData(text: string): Record<string, unknown>[] {
+  return text.split('\n\n')
+    .filter(e => e.split('\n').some(l => l.startsWith('data:') && l.slice(5).trim() !== '[DONE]'))
+    .map(eventData);
+}
+
+type ChatChoiceDelta = {
+  index: number;
+  delta: { content?: string; tool_calls?: Record<string, unknown>[] };
+  finish_reason: string | null;
+};
+
+/** Every Chat Completions choice delta the buyer received for one choice. */
+function choiceDeltas(text: string, choice: number): ChatChoiceDelta[] {
+  return streamData(text)
+    .flatMap(data => (data.choices as ChatChoiceDelta[] | undefined) ?? [])
+    .filter(c => c.index === choice);
+}
+
+// Anthropic, in named pieces: text, the agent's internal call at index 1, the
+// buyer's own tool call at index 2, and the end of the message.
+const ANTHROPIC_OPENING = [
   sse('message_start', { type: 'message_start', message: { id: 'msg_m', model: 'claude' } }),
   sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
   sse('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Let me check. ' } }),
   sse('content_block_stop', { type: 'content_block_stop', index: 0 }),
+];
+const ANTHROPIC_AGENT_CALL = [
   sse('content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'toolu_agent', name: 'antseed_get_tx', input: {} } }),
   sse('content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"hash":"0xabc"}' } }),
   sse('content_block_stop', { type: 'content_block_stop', index: 1 }),
+];
+const ANTHROPIC_BUYER_CALL = [
   sse('content_block_start', { type: 'content_block_start', index: 2, content_block: { type: 'tool_use', id: 'toolu_buyer', name: 'web_fetch', input: {} } }),
   sse('content_block_delta', { type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: '{"url":"https://example.com"}' } }),
   sse('content_block_stop', { type: 'content_block_stop', index: 2 }),
+];
+const ANTHROPIC_CLOSING = [
   sse('message_delta', { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 42 } }),
   sse('message_stop', { type: 'message_stop' }),
-].join('');
+];
+const MIXED_ANTHROPIC_SSE = [...ANTHROPIC_OPENING, ...ANTHROPIC_AGENT_CALL, ...ANTHROPIC_BUYER_CALL, ...ANTHROPIC_CLOSING].join('');
+const AGENT_ONLY_ANTHROPIC_SSE = [...ANTHROPIC_OPENING, ...ANTHROPIC_AGENT_CALL, ...ANTHROPIC_CLOSING].join('');
 
 // Anthropic: the buyer's call comes before the internal one.
 const MIXED_ANTHROPIC_BUYER_FIRST_SSE = [
@@ -355,16 +390,30 @@ function openAIToolDelta(index: number, extra: Record<string, unknown>): Record<
   return { id: 'chatcmpl-m', model: 'gpt', choices: [{ index: 0, delta: { tool_calls: [{ index, ...extra }] }, finish_reason: null }] };
 }
 
-// OpenAI Chat Completions: the internal call at tool index 0, the buyer's at 1.
-const MIXED_OPENAI_SSE = [
-  dataLine({ id: 'chatcmpl-m', model: 'gpt', choices: [{ index: 0, delta: { role: 'assistant', content: 'Let me check. ' }, finish_reason: null }] }),
-  dataLine(openAIToolDelta(0, { id: 'call_agent', type: 'function', function: { name: 'antseed_get_tx', arguments: '' } })),
-  dataLine(openAIToolDelta(0, { function: { arguments: '{"hash":"0xabc"}' } })),
-  dataLine(openAIToolDelta(1, { id: 'call_buyer', type: 'function', function: { name: 'web_fetch', arguments: '' } })),
-  dataLine(openAIToolDelta(1, { function: { arguments: '{"url":"https://example.com"}' } })),
-  dataLine({ id: 'chatcmpl-m', model: 'gpt', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }),
-  dataLine('[DONE]'),
-].join('');
+/**
+ * OpenAI Chat Completions: text, the internal call at tool index 0 with
+ * `agentArguments`, then (unless left out) the buyer's call at 1.
+ */
+function openAIRound({ agentArguments = '{"hash":"0xabc"}', includeBuyer = true } = {}): string {
+  return [
+    dataLine({ id: 'chatcmpl-m', model: 'gpt', choices: [{ index: 0, delta: { role: 'assistant', content: 'Let me check. ' }, finish_reason: null }] }),
+    dataLine(openAIToolDelta(0, { id: 'call_agent', type: 'function', function: { name: 'antseed_get_tx', arguments: '' } })),
+    dataLine(openAIToolDelta(0, { function: { arguments: agentArguments } })),
+    ...(includeBuyer ? [
+      dataLine(openAIToolDelta(1, { id: 'call_buyer', type: 'function', function: { name: 'web_fetch', arguments: '' } })),
+      dataLine(openAIToolDelta(1, { function: { arguments: '{"url":"https://example.com"}' } })),
+    ] : []),
+    dataLine({ id: 'chatcmpl-m', model: 'gpt', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }),
+    dataLine('[DONE]'),
+  ].join('');
+}
+const MIXED_OPENAI_SSE = openAIRound();
+
+/** The buyer's Chat Completions call as it arrives once the internal one is hidden. */
+const BUYER_CALL_DELTAS = [
+  { index: 0, id: 'call_buyer', type: 'function', function: { name: 'web_fetch', arguments: '' } },
+  { index: 0, function: { arguments: '{"url":"https://example.com"}' } },
+];
 
 // OpenAI Responses: a message at output 0, the internal call at 1, the buyer's at 2.
 const AGENT_CALL_ITEM = { type: 'function_call', id: 'fc_agent', call_id: 'call_agent', name: 'antseed_get_tx', arguments: '{"hash":"0xabc"}' };
@@ -453,10 +502,18 @@ describe('runAgentLoopStream — a round mixing internal and buyer tool calls', 
     expect(text).not.toContain('antseed');
     expect(text).not.toContain('toolu_agent');
     // The buyer's block moves from index 2 to 1: no gap where the internal block was.
-    expect(events[4]).toContain('"index":1,"content_block":{"type":"tool_use","id":"toolu_buyer"');
-    for (const event of events.slice(4, 7)) expect(event).toContain('"index":1');
-    expect(text).not.toContain('"index":2');
-    expect(text).toContain('"usage":{"output_tokens":42}');
+    expect(eventData(events[4]!)).toMatchObject({ index: 1, content_block: { type: 'tool_use', id: 'toolu_buyer' } });
+    expect(events.map(eventData).map(d => d.index)).toEqual([undefined, 0, 0, 0, 1, 1, 1, undefined, undefined]);
+    expect(eventData(events[7]!)).toMatchObject({ usage: { output_tokens: 42 } });
+  });
+
+  it('forwards an event it does not change byte for byte', async () => {
+    // Spaced JSON: a payload the filter leaves alone is not serialized again.
+    const spaced = 'event: content_block_delta\ndata: {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Let me check. "}}\n\n';
+    const upstream = [ANTHROPIC_OPENING[0], ANTHROPIC_OPENING[1], spaced, ANTHROPIC_OPENING[3], ...ANTHROPIC_AGENT_CALL, ...ANTHROPIC_BUYER_CALL, ...ANTHROPIC_CLOSING].join('');
+    const { text } = await runMixed('anthropic', [upstream]);
+
+    expect(text).toContain(spaced);
   });
 
   it.each([
@@ -480,22 +537,24 @@ describe('runAgentLoopStream — a round mixing internal and buyer tool calls', 
   it('keeps the Chat Completions finish chunk and [DONE]', async () => {
     const { text } = await runMixed('openai', [MIXED_OPENAI_SSE]);
 
-    const events = expectWellFormedSse(text.replace('data: [DONE]\n\n', ''));
+    expectWellFormedSse(text.replace('data: [DONE]\n\n', ''));
     expect(text.endsWith('data: [DONE]\n\n')).toBe(true);
-    expect(events.some(e => e.includes('"finish_reason":"tool_calls"'))).toBe(true);
+    expect(choiceDeltas(text, 0).map(c => c.finish_reason).filter(Boolean)).toEqual(['tool_calls']);
     // Only the buyer's call is left, at tool index 0.
-    expect(text).toContain('"tool_calls":[{"index":0,"id":"call_buyer"');
-    expect(text).not.toContain('"index":1,"id"');
+    expect(choiceDeltas(text, 0).flatMap(c => c.delta.tool_calls ?? [])).toEqual(BUYER_CALL_DELTAS);
   });
 
   it('lists no internal call in the Responses output', async () => {
     const { text } = await runMixed('openai-responses', [MIXED_RESPONSES_SSE]);
 
-    const completed = expectWellFormedSse(text).find(e => e.startsWith('event: response.completed'))!;
-    const response = (JSON.parse(completed.split('\n')[1]!.slice(6)) as { response: { output: { id: string }[] } }).response;
-    expect(response.output.map(item => item.id)).toEqual(['msg_r', 'fc_buyer']);
-    expect(text).toContain('"output_index":1,"item":{"type":"function_call","id":"fc_buyer"');
-    expect(text).not.toContain('"output_index":2');
+    expectWellFormedSse(text);
+    const payloads = streamData(text);
+    const completed = payloads.find(d => d.type === 'response.completed')!;
+    expect((completed.response as { output: { id: string }[] }).output.map(item => item.id)).toEqual(['msg_r', 'fc_buyer']);
+    // The buyer's item moves from output 2 to 1.
+    const buyerEvents = payloads.filter(d => (d.item as { id?: string } | undefined)?.id === 'fc_buyer' || d.item_id === 'fc_buyer');
+    expect(buyerEvents.map(d => d.output_index)).toEqual([1, 1, 1]);
+    expect(payloads.map(d => d.output_index).filter(i => i !== undefined)).toEqual([0, 0, 0, 0, 1, 1, 1]);
   });
 
   it.each([1, 7, 64])('streams the same answer when cut every %i bytes', async (step) => {
@@ -509,19 +568,15 @@ describe('runAgentLoopStream — a round mixing internal and buyer tool calls', 
 
   it('keeps hiding the rest of a round whose internal call the loop runs', async () => {
     // Only an internal call: the loop runs it and the next round answers.
-    const agentOnly = MIXED_ANTHROPIC_SSE
-      .split('\n\n')
-      .filter(e => !e.includes('toolu_buyer') && !e.includes('example.com') && !e.includes('"index":2'))
-      .join('\n\n');
-    const { text, doneCount, upstreamCalls, toolRuns } = await runMixed('anthropic', [agentOnly, ITER2_SSE]);
+    const { text, doneCount, upstreamCalls, toolRuns } = await runMixed('anthropic', [AGENT_ONLY_ANTHROPIC_SSE, ITER2_SSE]);
 
     expect(upstreamCalls).toBe(2);
     expect(toolRuns).toBe(1);
     expect(doneCount).toBe(1);
-    const events = expectWellFormedSse(text);
-    expect(events.filter(e => e.includes('event: message_delta'))).toHaveLength(1);
-    expect(events.filter(e => e.includes('event: message_stop'))).toHaveLength(1);
-    expect(text).not.toContain('"stop_reason":"tool_use"');
+    expectWellFormedSse(text);
+    const payloads = streamData(text);
+    expect(payloads.filter(d => d.type === 'message_delta').map(d => (d.delta as { stop_reason: string }).stop_reason)).toEqual(['end_turn']);
+    expect(payloads.filter(d => d.type === 'message_stop')).toHaveLength(1);
     expect(text).not.toContain('antseed');
     expect(text).toContain('Final answer');
   });
@@ -529,18 +584,14 @@ describe('runAgentLoopStream — a round mixing internal and buyer tool calls', 
   it('ends the turn when a hidden internal call leaves no tool call to run', async () => {
     // An internal call whose arguments are not JSON is not run, so the round is
     // final with no tool call left, as the buffered loop's finish_reason says.
-    const badArgs = MIXED_OPENAI_SSE
-      .replace('{\\"hash\\":\\"0xabc\\"}', '{not json')
-      .split('\n\n')
-      .filter(e => !e.includes('"index":1'))
-      .join('\n\n');
+    const badArgs = openAIRound({ agentArguments: '{not json', includeBuyer: false });
     const { text, doneCount, upstreamCalls, toolRuns } = await runMixed('openai', [badArgs]);
 
     expect(upstreamCalls).toBe(1);
     expect(toolRuns).toBe(0);
     expect(doneCount).toBe(1);
     expect(text).not.toContain('antseed');
-    expect(text).toContain('"finish_reason":"stop"');
+    expect(choiceDeltas(text, 0).map(c => c.finish_reason).filter(Boolean)).toEqual(['stop']);
     expect(text.endsWith('data: [DONE]\n\n')).toBe(true);
     expect(parseSSEResponse(encoder.encode(text), 'openai')).toEqual(bufferedEquivalent(badArgs, 'openai'));
   });
@@ -548,34 +599,8 @@ describe('runAgentLoopStream — a round mixing internal and buyer tool calls', 
 
 // ─── Where the filter and the loop could disagree ────────────────
 
-/** The JSON payload of one SSE event, whether or not `data:` has a space after it. */
-function eventData(event: string): Record<string, unknown> {
-  const line = event.split('\n').find(l => l.startsWith('data:'))!;
-  return JSON.parse(line.slice(5)) as Record<string, unknown>;
-}
-
-/** The JSON payloads of a forwarded stream, without `[DONE]`. */
-function streamData(text: string): Record<string, unknown>[] {
-  return text.split('\n\n')
-    .filter(e => e.split('\n').some(l => l.startsWith('data:') && l.slice(5).trim() !== '[DONE]'))
-    .map(eventData);
-}
-
-type ChatChoiceDelta = {
-  index: number;
-  delta: { content?: string; tool_calls?: Record<string, unknown>[] };
-  finish_reason: string | null;
-};
-
 function chatChunk(choice: number, delta: ChatChoiceDelta['delta'], finish: string | null = null): Record<string, unknown> {
   return { id: 'chatcmpl-n', model: 'gpt', choices: [{ index: choice, delta, finish_reason: finish }] };
-}
-
-/** Every Chat Completions choice delta the buyer received for one choice. */
-function choiceDeltas(text: string, choice: number): ChatChoiceDelta[] {
-  return streamData(text)
-    .flatMap(data => (data.choices as ChatChoiceDelta[] | undefined) ?? [])
-    .filter(c => c.index === choice);
 }
 
 describe('runAgentLoopStream — Chat Completions with several choices', () => {
@@ -650,11 +675,8 @@ describe('runAgentLoopStream — a buyer call the filter saw ends the loop', () 
     expect(toolRuns).toBe(0);
     expect(doneCount).toBe(1);
     expect(text).not.toContain('antseed');
-    expect(choiceDeltas(text, 0).flatMap(c => c.delta.tool_calls ?? [])).toEqual([
-      { index: 0, id: 'call_buyer', type: 'function', function: { name: 'web_fetch', arguments: '' } },
-      { index: 0, function: { arguments: '{"url":"https://example.com"}' } },
-    ]);
-    expect(text).toContain('"finish_reason":"tool_calls"');
+    expect(choiceDeltas(text, 0).flatMap(c => c.delta.tool_calls ?? [])).toEqual(BUYER_CALL_DELTAS);
+    expect(choiceDeltas(text, 0).map(c => c.finish_reason).filter(Boolean)).toEqual(['tool_calls']);
     expect(text.endsWith('data:[DONE]\n\n')).toBe(true);
   });
 
