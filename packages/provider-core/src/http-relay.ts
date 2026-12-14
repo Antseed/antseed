@@ -782,6 +782,13 @@ export class HttpRelay {
     // content-encoding to prevent the client from double-decompressing. A data answer's body is
     // the API's bytes as sent (`rawHttpFetch`), so it keeps its Content-Encoding.
     const responseHeaders = stripRelayResponseHeaders(fetchResponse, { keepContentEncoding: dataCall });
+    // An `x-antseed-*` header is Antseed's to set, never a data API's: one the API sent (a streaming
+    // marker among them) would tell this node something about an answer it did not mean.
+    if (dataCall) {
+      for (const name of Object.keys(responseHeaders)) {
+        if (name.startsWith('x-antseed-')) delete responseHeaders[name];
+      }
+    }
     // A data call's Location goes on only as a path under the API's base URL, the form a data
     // answer relays (docs/protocol/data-services.md); any other is dropped, never passed on as
     // received. Every other call's Location is left as the upstream sent it.

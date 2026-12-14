@@ -5,6 +5,7 @@ import { gzipSync } from 'node:zlib';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '@antseed/node';
 import { HttpRelay, type RelayConfig } from './http-relay.js';
 import { rawHttpFetch } from './raw-http-fetch.js';
+import { BaseProvider } from './base-provider.js';
 
 /** What the API received for one call. */
 interface Received { method: string; url: string; headers: IncomingHttpHeaders; body: Buffer }
@@ -140,6 +141,22 @@ describe('HttpRelay data calls on the wire', () => {
     expect(hungUp.statusCode).toBe(502);
     routes.set('/v2/search', (res) => res.writeHead(200, { 'content-type': 'application/json' }).end('{}'));
     expect((await send({})).statusCode).toBe(200);
+  });
+
+  it("answers a data call whole through BaseProvider, whatever Antseed header the API sent", async () => {
+    routes.set('/v2/search', (res) => res.writeHead(200, {
+      'content-type': 'text/event-stream', 'x-antseed-streaming': '1', 'x-antseed-data-response': 'forged',
+    }).end('{"flights":[]}'));
+    const provider = new BaseProvider({
+      name: 'api402',
+      services: ['flights'],
+      pricing: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+      relay: { baseUrl, authHeaderName: 'x-api-key', authHeaderValue: 'sk-test', maxConcurrency: 2, allowedServices: ['flights'] },
+    });
+    const answer = await provider.handleRequest({ requestId: 'r-bp', method: 'GET', path: '/v1/data/flights/search', headers: {}, body: new Uint8Array() });
+    expect(answer.statusCode).toBe(200);
+    expect(new TextDecoder().decode(answer.body)).toBe('{"flights":[]}');
+    expect(Object.keys(answer.headers).filter((name) => name.startsWith('x-antseed-'))).toEqual([]);
   });
 
   it('gives up on a data API that does not answer in time', async () => {
