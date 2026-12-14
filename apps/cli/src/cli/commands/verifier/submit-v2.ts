@@ -16,7 +16,7 @@ import { createPublishedFlagReader, sameCheckFilter } from '../../../verifier/sa
 import type { TestTimingConfig } from '../../../verifier/test-timing.js'
 import { auditedModels, findAuditedModelKey } from '../../../verifier/audited-models.js'
 import { readCapturedOffers, type ExcessivePriceRecordV1 } from '../../../verifier/methods/excessive-price/excessive-price.js'
-import { judgeCapturedOffers, previousEpochVolume, usageShares, writeExcessivePriceFile } from '../../../verifier/methods/excessive-price/judge-epoch.js'
+import { judgeCapturedOffers, previousEpochVolume, sellerUsageShare, writeExcessivePriceFile } from '../../../verifier/methods/excessive-price/judge-epoch.js'
 import { prepareKbfV2, recheckKbfV2, sendKbfV2 } from '../../../verifier/publish/kbf-v2.js'
 import { attachExcessivePrice, excessivePriceOnlyAudit, prepareBilling, recheckBilling, sendBilling, splitBillingAudit } from '../../../verifier/publish/billing.js'
 import { asServiceAudited, v2FlagChain, type DroppedRow } from '../../../verifier/publish/v2-common.js'
@@ -218,27 +218,28 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
         reportRound: (agentId, service) => suite.kbf.reportRound(agentId, service),
       }), fetchText)
       const kbfEvents = (await suite.kbf.queryServiceAudits({}, firstBlock)).map(asServiceAudited)
-      const kbfItems: Array<{ audit: PreparedModelAudit }> = []
+      const kbfItems: Array<{ audit: PreparedModelAudit; results: Awaited<ReturnType<typeof prepareKbfV2>>['results'] }> = []
       for (const audit of prepared) {
         const kbfPrepared = await prepareKbfV2({
           suite, self: address, audit,
           sameCheck: sameCheckFilter({ events: kbfEvents, auditor: address, reader: kbfFlags, timing: input.testTiming }),
         })
         dropped.push(...kbfPrepared.dropped.map((row) => ({ ...row, audit: 'kbf' as const, model: audit.model })))
-        if (kbfPrepared.audit) kbfItems.push({ audit: kbfPrepared.audit })
+        if (kbfPrepared.audit) kbfItems.push({ audit: kbfPrepared.audit, results: kbfPrepared.results })
         else console.log(chalk.dim(`${audit.key}: KBF V2: ${kbfPrepared.reason}`))
       }
       if (input.dryRun) {
-        for (const { audit } of kbfItems) console.log(`${audit.key}: KBF V2: ${audit.results.length} result(s)`)
+        for (const { audit, results } of kbfItems) console.log(`${audit.key}: KBF V2: ${results.length} result(s): ${results.map((r) => `${r.agentId}=${r.verdict}/${r.checks}`).join(' ')}`)
       } else if (kbfItems.length > 0) {
         const contract = getAddress(suite.addresses.kbfAuditsV2)
         const ledgerPath = modelAuditLedgerPath(evidenceDir, manifest.runId, chainId, contract)
         const ledger = await readModelAuditLedger(ledgerPath, { runId: manifest.runId, epoch: manifest.epoch, auditor: address, chainId, contract })
+        const kbfResultsOf = new Map(kbfItems.map(({ audit, results }) => [audit.key, results]))
         await dispatch(kbfItems.length, async () => {
           result.kbf = await sendModelAudits(kbfItems.map(({ audit }) => ({ audit, previous: ledger.models[audit.key] ?? null })), ledger, {
             ...deps('KBF V2', ledgerPath, ownEvents(() => suite.kbf.queryModelAudits({ auditor: address }, firstBlock))),
             recheckBeforeSend: (audit) => recheckKbfV2(suite, address, audit),
-            submit: (audit, evidenceUri) => sendKbfV2({ suite, signer: signer!, audit, evidenceUri }),
+            submit: (audit, evidenceUri) => sendKbfV2({ suite, signer: signer!, audit, results: kbfResultsOf.get(audit.key)!, evidenceUri }),
           })
         })
       }
@@ -334,7 +335,15 @@ async function excessivePriceRecords(input: SubmitV2Input & { audited: bigint; r
     const models = new Map<string, string[]>()
     for (const model of new Set(offers.map((offer) => offer.model))) {
       const names = new Set(builtInModelNames(model))
-      for (const offer of offers) if (normalized(offer.model) === normalized(model)) names.add(offer.offer.service)
+      for (const offer of offers) {
+        if (normalized(offer.model) !== normalized(model)) continue
+        names.add(offer.offer.service)
+        if (offer.cap.upstreamModel) {
+          names.add(offer.cap.upstreamModel)
+          const slash = offer.cap.upstreamModel.indexOf('/')
+          if (slash >= 0) names.add(offer.cap.upstreamModel.slice(slash + 1))
+        }
+      }
       models.set(model, [...names])
     }
     const verifier = input.config.verifier
@@ -346,7 +355,19 @@ async function excessivePriceRecords(input: SubmitV2Input & { audited: bigint; r
       ...(verifier?.logQueryChunkBlocks ? { chunkBlocks: verifier.logQueryChunkBlocks } : {}),
     })
     if (!read) return []
-    const records = judgeCapturedOffers({ epoch: input.audited, offers, usage: usageShares(read, models), ...(verifier?.excessivePriceRatio ? { ratio: verifier.excessivePriceRatio } : {}) })
+    const agentIds = [...new Set(offers.map((offer) => offer.agentId).filter((id): id is string => Boolean(id)))]
+    const owners = await input.suite.agentOwners(agentIds.map((id) => BigInt(id)))
+    const sellerByAgent = new Map<string, string>()
+    agentIds.forEach((id, index) => {
+      const owner = owners[index]
+      if (typeof owner === 'string') sellerByAgent.set(id, owner)
+    })
+    const records = judgeCapturedOffers({
+      epoch: input.audited,
+      offers,
+      usage: sellerUsageShare(read, models, sellerByAgent),
+      ...(verifier?.excessivePriceRatio ? { ratio: verifier.excessivePriceRatio } : {}),
+    })
     const path = await writeExcessivePriceFile(input.evidenceDir, input.audited.toString(), records)
     console.log(chalk.dim(`Excessive-price check: ${records.length} offer(s) judged, ${records.filter((r) => r.outcome === 'flag').length} flagged, epoch ${read.epoch}'s volume ${read.cached ? 'from the cache' : 'read from the chain'} (${path})`))
     return records

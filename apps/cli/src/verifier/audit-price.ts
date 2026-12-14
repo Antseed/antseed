@@ -4,29 +4,31 @@ import { findVerifierModel, withAntseedUpstreamRoute } from './model-config.js'
 import type { VerifierModelCatalog } from './openrouter-catalog.js'
 import { normalized } from './utils.js'
 
-export const DEFAULT_AUDIT_PRICE_RATIO = 1
+export const DEFAULT_AUDIT_PRICE_RATIO: number | null = null
 
 /**
- * The most a seller may charge for an audited model and still be audited: the genuine model's
- * reference price times `verifier.auditPriceRatio`. A seller priced above it is skipped
- * (`price_above_reference`) before any request is sent.
+ * The reference price of a model and its optional audit price cap (`verifier.auditPriceRatio`).
+ * By default (`ratio === null`), there is no audit price cap: every seller with a valid advertised
+ * price is audited regardless of how high its price is, while `reference` still feeds the
+ * excessive-price check (`CHECK_EXCESSIVE_PRICE`, billing check bit 4).
  */
 export interface AuditPriceCap {
-  /** Built-in audited model key, e.g. `claude-fable-5.2`. */
+  /** Canonical model key, e.g. `claude-fable-5.2` or catalog bare slug `gpt-5.4-pro`. */
   model: string
   /** The genuine model's price, USD per 1M tokens. */
   reference: VerifierModelPricingConfig
   /** Where `reference` came from. */
   source: 'reference-route' | 'configured' | 'catalog' | 'highest-provider'
-  /** `verifier.auditPriceRatio` (1 = the reference price itself). */
-  ratio: number
+  /** Optional `verifier.auditPriceRatio` cap; `null` (default) means no audit price cap. */
+  ratio: number | null
+  /** OpenRouter upstream model id (e.g. `openai/gpt-5.4-pro`), when known. */
+  upstreamModel?: string
 }
 
 /**
  * The reference price of an audited model, in the same order reference builds price it: the
  * reference route's or upstream's pricing (what that source charges), then `verifier.models.<model>.pricing`,
- * then the reference endpoint's catalog (OpenRouter). Throws when none is available, since the
- * model can't be audited without one.
+ * then the reference endpoint's catalog (OpenRouter). Throws when none is available.
  */
 export function resolveAuditPriceCap(
   config: VerifierCLIConfig | undefined,
@@ -38,18 +40,19 @@ export function resolveAuditPriceCap(
   const [service, settings] = entry
   const ratio = config.auditPriceRatio ?? DEFAULT_AUDIT_PRICE_RATIO
   const routed = withAntseedUpstreamRoute(config, settings).referenceRoute?.pricing ?? settings.upstream?.pricing
-  if (routed) return { model: service, reference: routed, source: 'reference-route', ratio }
-  if (settings.pricing) return { model: service, reference: settings.pricing, source: 'configured', ratio }
+  if (routed) return { model: service, reference: routed, source: 'reference-route', ratio, upstreamModel: settings.upstreamModel }
+  if (settings.pricing) return { model: service, reference: settings.pricing, source: 'configured', ratio, upstreamModel: settings.upstreamModel }
   const listed = catalog?.get(normalized(settings.upstreamModel))?.pricing
-  if (listed) return { model: service, reference: listed, source: 'catalog', ratio }
+  if (listed) return { model: service, reference: listed, source: 'catalog', ratio, upstreamModel: settings.upstreamModel }
   throw new Error(
     `no reference price for ${service}: ${settings.upstreamModel} is not priced in the reference endpoint's catalog`
-    + ' and verifier.models has no pricing for it, so its sellers cannot be audited',
+    + ' and verifier.models has no pricing for it',
   )
 }
 
 /** Why a seller's advertised price is above the audit cap, or null when it may be audited. */
-export function auditPriceRejection(offer: TokenPricingUsdPerMillion, cap: AuditPriceCap): string | null {
+export function auditPriceRejection(offer: TokenPricingUsdPerMillion, cap: AuditPriceCap | null | undefined): string | null {
+  if (!cap || cap.ratio === null) return null
   const maxInput = cap.reference.inputUsdPerMillion * cap.ratio
   const maxOutput = cap.reference.outputUsdPerMillion * cap.ratio
   const reference = `the ${cap.model} reference ${formatUsd(cap.reference.inputUsdPerMillion)}/${formatUsd(cap.reference.outputUsdPerMillion)}`
@@ -65,12 +68,11 @@ export function auditPriceRejection(offer: TokenPricingUsdPerMillion, cap: Audit
 
 /**
  * Why the running buyer's price cap would refuse sellers the audit allows, or null when it doesn't.
- * Audit requests go through the local buyer, which refuses any seller above its `buyer.maxPricing`.
- * The buyer's caps only need to be at or above the model's audit cap; they don't have to match.
- * Cached input is audited up to the input cap, and the buyer caps it at its cached-input cap
- * (its input cap when none is set).
+ * When no audit price cap is set (`cap.ratio === null`), returns null so runs are not blocked by a
+ * cap check; when an explicit `auditPriceRatio` is set, the buyer's cap must cover `reference × ratio`.
  */
-export function buyerCapShortfall(buyerMax: TokenPricingUsdPerMillion, cap: AuditPriceCap): string | null {
+export function buyerCapShortfall(buyerMax: TokenPricingUsdPerMillion, cap: AuditPriceCap | null | undefined): string | null {
+  if (!cap || cap.ratio === null) return null
   const maxInput = cap.reference.inputUsdPerMillion * cap.ratio
   const maxOutput = cap.reference.outputUsdPerMillion * cap.ratio
   const buyerCached = buyerMax.cachedInputUsdPerMillion ?? buyerMax.inputUsdPerMillion
@@ -84,16 +86,19 @@ export function buyerCapShortfall(buyerMax: TokenPricingUsdPerMillion, cap: Audi
 
 /** The lowest buyer cap that covers every given audit cap, formatted for the run error. */
 export function requiredBuyerCap(caps: readonly AuditPriceCap[]): { input: string; output: string } {
-  const input = Math.max(0, ...caps.map((cap) => cap.reference.inputUsdPerMillion * cap.ratio))
-  const output = Math.max(0, ...caps.map((cap) => cap.reference.outputUsdPerMillion * cap.ratio))
+  const input = Math.max(0, ...caps.map((cap) => cap.reference.inputUsdPerMillion * (cap.ratio ?? 1)))
+  const output = Math.max(0, ...caps.map((cap) => cap.reference.outputUsdPerMillion * (cap.ratio ?? 1)))
   return { input: formatUsd(input), output: formatUsd(output) }
 }
 
-/** `claude-fable-5.2 ≤ $10/$50 (OpenRouter)` for the run log. */
+/** `claude-fable-5.2 reference $10/$50 per 1M (reference catalog; no audit cap)` for the run log. */
 export function describeAuditPriceCap(cap: AuditPriceCap): string {
   const source = cap.source === 'catalog' ? 'reference catalog'
     : cap.source === 'configured' ? 'verifier.models pricing'
       : cap.source === 'highest-provider' ? 'highest OpenRouter provider' : 'reference route'
+  if (cap.ratio === null) {
+    return `${cap.model} reference ${formatUsd(cap.reference.inputUsdPerMillion)}/${formatUsd(cap.reference.outputUsdPerMillion)} per 1M (${source}; no audit cap)`
+  }
   return `${cap.model} ≤ ${formatUsd(cap.reference.inputUsdPerMillion * cap.ratio)}/${formatUsd(cap.reference.outputUsdPerMillion * cap.ratio)} per 1M (${source})`
 }
 
@@ -171,11 +176,137 @@ function withHighestPrice(
 ): AuditPriceCap {
   if (!highest) return base!
   if (!base) {
-    const [service] = findVerifierModel(config, model)!
-    return { model: service, reference: highest, source: 'highest-provider', ratio: config?.auditPriceRatio ?? DEFAULT_AUDIT_PRICE_RATIO }
+    const [service, settings] = findVerifierModel(config, model)!
+    return {
+      model: service,
+      reference: highest,
+      source: 'highest-provider',
+      ratio: config?.auditPriceRatio ?? DEFAULT_AUDIT_PRICE_RATIO,
+      upstreamModel: settings.upstreamModel,
+    }
   }
   const input = Math.max(base.reference.inputUsdPerMillion, highest.inputUsdPerMillion)
   const output = Math.max(base.reference.outputUsdPerMillion, highest.outputUsdPerMillion)
   if (input === base.reference.inputUsdPerMillion && output === base.reference.outputUsdPerMillion) return base
   return { ...base, reference: { inputUsdPerMillion: input, outputUsdPerMillion: output }, source: 'highest-provider' }
+}
+
+/** Reference pricing resolved for any advertised service (audited or catalog-only), for `CHECK_EXCESSIVE_PRICE`. */
+export type CatalogReferencePrice = Pick<AuditPriceCap, 'model' | 'reference' | 'source' | 'upstreamModel'>
+
+function bareCatalogSlug(upstreamModel: string): string {
+  const trimmed = normalized(upstreamModel)
+  const slash = trimmed.indexOf('/')
+  return slash >= 0 ? trimmed.slice(slash + 1) : trimmed
+}
+
+/** Normalizes digit-hyphen-digit version spellings (`gpt-5-4-pro` -> `gpt-5.4-pro`, `claude-opus-5-5` -> `claude-opus-5.5`). */
+function dotNormalizeVersion(value: string): string {
+  return value.replace(/(?<=\d)-(?=\d)/g, '.')
+}
+
+/**
+ * Deterministic lookup from ANY advertised service name to its OpenRouter reference price, covering both
+ * `AUDITED_MODELS` (via `knownCaps` / config) and every non-free standard model in the OpenRouter catalog
+ * (e.g. `gpt-5.4-pro`, `gpt-5.5-pro`, `gpt-6.2-astra`, `gpt-6-astra`) at $0 probe cost.
+ *
+ * Variant tags (`:batch`, `:free`, `:extended`, ...) and meta-aliases (`~vendor/...-latest`) are skipped from
+ * slug matching, and ambiguous bare slugs (multiple vendors sharing the same bare name) return null so two
+ * auditors never guess differently.
+ */
+export function createCatalogReferenceIndex(input: {
+  config?: VerifierCLIConfig
+  catalog?: VerifierModelCatalog | null
+  knownCaps?: ReadonlyMap<string, AuditPriceCap>
+}): (service: string) => CatalogReferencePrice | null {
+  const { config, catalog, knownCaps } = input
+  const knownByLower = new Map<string, AuditPriceCap>()
+  for (const [key, cap] of knownCaps ?? []) {
+    knownByLower.set(normalized(key), cap)
+    knownByLower.set(normalized(cap.model), cap)
+  }
+
+  const byFullId = new Map<string, { slug: string; upstreamModel: string; pricing: VerifierModelPricingConfig }>()
+  const byDotFullId = new Map<string, Array<{ slug: string; upstreamModel: string; pricing: VerifierModelPricingConfig }>>()
+  const bySlug = new Map<string, Array<{ slug: string; upstreamModel: string; pricing: VerifierModelPricingConfig }>>()
+  const byDotSlug = new Map<string, Array<{ slug: string; upstreamModel: string; pricing: VerifierModelPricingConfig }>>()
+
+  const push = <K>(map: Map<K, Array<{ slug: string; upstreamModel: string; pricing: VerifierModelPricingConfig }>>, key: K, item: { slug: string; upstreamModel: string; pricing: VerifierModelPricingConfig }) => {
+    const list = map.get(key)
+    if (list) list.push(item)
+    else map.set(key, [item])
+  }
+
+  for (const entry of catalog?.values() ?? []) {
+    const id = entry.upstreamModel.trim()
+    if (!id || id.startsWith('~') || id.includes(':')) continue
+    if (entry.pricing.inputUsdPerMillion <= 0 && entry.pricing.outputUsdPerMillion <= 0) continue
+    const full = normalized(id)
+    const slug = bareCatalogSlug(id)
+    const record = { slug, upstreamModel: id, pricing: entry.pricing }
+    byFullId.set(full, record)
+    push(byDotFullId, dotNormalizeVersion(full), record)
+    push(bySlug, slug, record)
+    push(byDotSlug, dotNormalizeVersion(slug), record)
+  }
+
+  const single = <K>(map: Map<K, Array<{ slug: string; upstreamModel: string; pricing: VerifierModelPricingConfig }>>, key: K) => {
+    const list = map.get(key)
+    return list && list.length === 1 ? list[0]! : null
+  }
+
+  return (rawService: string): CatalogReferencePrice | null => {
+    const service = rawService.trim()
+    if (!service) return null
+    const audited = findVerifierModel(config, service)
+    if (audited) {
+      const [canonical, settings] = audited
+      const known = knownByLower.get(normalized(canonical))
+      if (known) {
+        return {
+          model: known.model,
+          reference: known.reference,
+          source: known.source,
+          upstreamModel: known.upstreamModel ?? settings.upstreamModel,
+        }
+      }
+      if (config) {
+        try {
+          const resolved = resolveAuditPriceCap(config, canonical, catalog ?? null)
+          return {
+            model: resolved.model,
+            reference: resolved.reference,
+            source: resolved.source,
+            upstreamModel: resolved.upstreamModel ?? settings.upstreamModel,
+          }
+        } catch {
+          // Fall through to raw catalog match below if the built-in upstream is unpriced.
+        }
+      } else {
+        const listed = catalog?.get(normalized(settings.upstreamModel))
+        if (listed && (listed.pricing.inputUsdPerMillion > 0 || listed.pricing.outputUsdPerMillion > 0)) {
+          return {
+            model: canonical,
+            reference: listed.pricing,
+            source: 'catalog',
+            upstreamModel: listed.upstreamModel,
+          }
+        }
+      }
+    }
+
+    const norm = normalized(service)
+    if (norm.startsWith('~') || norm.includes(':')) return null
+    const matched = byFullId.get(norm)
+      ?? (!norm.includes('/') ? single(bySlug, norm) : null)
+      ?? (norm.includes('/') ? single(byDotFullId, dotNormalizeVersion(norm)) : null)
+      ?? (!norm.includes('/') ? single(byDotSlug, dotNormalizeVersion(norm)) : null)
+    if (!matched) return null
+    return {
+      model: matched.slug,
+      reference: matched.pricing,
+      source: 'catalog',
+      upstreamModel: matched.upstreamModel,
+    }
+  }
 }

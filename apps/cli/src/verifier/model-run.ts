@@ -523,10 +523,12 @@ export type VerificationTargetWork = 'full' | 'extension' | 'no-billing'
 export interface VerificationTargetPolicy {
   minReputation: number
   /**
-   * The audited model's reference price cap. A seller priced above it is skipped
-   * (`price_above_reference`) before any request is sent.
+   * The audited model's reference price and optional audit price cap. By default (`ratio === null`
+   * or omitted), there is no audit price cap and every seller with a valid advertised price is
+   * audited; when an explicit `ratio` is set, sellers above `reference × ratio` are skipped
+   * (`price_above_reference`).
    */
-  priceCap: AuditPriceCap
+  priceCap?: AuditPriceCap | null
   /**
    * Whether the run's billing check is on (`verifier.billing`); on when left unset. The billing check pays the
    * seller's native offer, so only then is that offer held to the cap and refused when invalid. When it is off no
@@ -687,13 +689,14 @@ function checkSharedTargetEligibility(
 }
 
 /**
- * Shared validation of a resolved advertised offer against the audit price cap: rejects missing
- * or invalid advertised prices with `policy_rejected` and over-cap prices with `price_above_reference`.
+ * Shared validation of a resolved advertised offer against the optional audit price cap: rejects
+ * missing or invalid advertised prices with `policy_rejected`, and over-cap prices with
+ * `price_above_reference` only when an explicit audit cap ratio is configured.
  */
 function rejectAdvertisedPrice(
   offer: ResolvedOffer,
   service: string,
-  cap: AuditPriceCap,
+  cap: AuditPriceCap | null | undefined,
 ): Extract<TargetEligibility, { eligible: false }> | null {
   if (!offer || offer.kind === 'invalid') {
     return {

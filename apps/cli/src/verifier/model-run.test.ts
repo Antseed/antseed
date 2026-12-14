@@ -746,6 +746,20 @@ test('auditPriceRatio allows sellers up to that multiple of the reference price'
   })
 })
 
+test('by default (ratio: null or no priceCap) every seller with a valid advertised price is audited regardless of price', () => {
+  const uncapped = { ...targetPolicy, priceCap: { ...targetPolicy.priceCap, ratio: null } }
+  assert.deepEqual(classifyVerificationTarget(pricedAt(50, 300), 'gpt-5.6-sol', uncapped), {
+    eligible: true,
+    service: 'GPT-5.6-SOL',
+  })
+  assert.deepEqual(classifyVerificationTarget(pricedAt(50, 300), 'gpt-5.6-sol', { minReputation: targetPolicy.minReputation, priceCap: null }), {
+    eligible: true,
+    service: 'GPT-5.6-SOL',
+  })
+  // Invalid advertised pricing (cached input above input) is still refused.
+  assert.equal(classifyVerificationTarget(pricedAt(50, 300, 60), 'gpt-5.6-sol', uncapped).eligible, false)
+})
+
 test('target eligibility uses buyer trust signals instead of seller-reported reputation', () => {
   assert.deepEqual(classifyVerificationTarget(peer({
     reputationScore: 0,

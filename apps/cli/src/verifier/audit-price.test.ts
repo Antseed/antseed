@@ -4,6 +4,7 @@ import type { VerifierCLIConfig } from '../config/types.js'
 import {
   auditPriceRejection,
   buyerCapShortfall,
+  createCatalogReferenceIndex,
   describeAuditPriceCap,
   resolveAuditPriceCap,
   resolveAuditPriceCaps,
@@ -30,15 +31,19 @@ const catalog: VerifierModelCatalog = new Map([
   }],
 ])
 
-test('the audit price cap is the OpenRouter catalog price by default', () => {
+test('the reference price comes from OpenRouter by default, with no audit price cap', () => {
   const cap = resolveAuditPriceCap({ referenceEndpoint: endpoint }, 'claude-fable-5.2', catalog)
   assert.deepEqual(cap, {
     model: 'claude-fable-5.2',
     reference: { inputUsdPerMillion: 10, outputUsdPerMillion: 50 },
     source: 'catalog',
-    ratio: 1,
+    ratio: null,
+    upstreamModel: 'anthropic/claude-fable-5.2',
   })
-  assert.equal(describeAuditPriceCap(cap), 'claude-fable-5.2 ≤ $10/$50 per 1M (reference catalog)')
+  assert.equal(describeAuditPriceCap(cap), 'claude-fable-5.2 reference $10/$50 per 1M (reference catalog; no audit cap)')
+  // Without an explicit auditPriceRatio, no valid price is ever rejected and buyerCapShortfall is null.
+  assert.equal(auditPriceRejection({ inputUsdPerMillion: 100, outputUsdPerMillion: 500 }, cap), null)
+  assert.equal(buyerCapShortfall({ inputUsdPerMillion: 5, outputUsdPerMillion: 30 }, cap), null)
   // Aliases resolve to the built-in model.
   assert.equal(resolveAuditPriceCap({ referenceEndpoint: endpoint }, 'grok-4-7', catalog).model, 'grok-4.7')
 })
@@ -84,9 +89,9 @@ test('GPT-6.2 Sol, GPT-6.3 Astra and Gemini 4 Neon are priced from the catalog; 
   const { caps, unpriced } = await resolveAuditPriceCaps({ referenceEndpoint: endpoint }, ['gpt-6.2-sol', 'openai/gpt-6.3-astra', 'gemini-4-neon'], async () => newModels)
   assert.deepEqual([...unpriced.keys()], [])
   assert.deepEqual([...caps.values()].map(describeAuditPriceCap), [
-    'gpt-6.2-sol ≤ $2/$10 per 1M (reference catalog)',
-    'gpt-6.3-astra ≤ $8/$40 per 1M (reference catalog)',
-    'gemini-4-neon ≤ $3/$15 per 1M (reference catalog)',
+    'gpt-6.2-sol reference $2/$10 per 1M (reference catalog; no audit cap)',
+    'gpt-6.3-astra reference $8/$40 per 1M (reference catalog; no audit cap)',
+    'gemini-4-neon reference $3/$15 per 1M (reference catalog; no audit cap)',
   ])
   for (const retired of ['minimax-m3', 'gemini-3.1-pro-preview', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6.2-astra']) {
     assert.throws(() => resolveAuditPriceCap({ referenceEndpoint: endpoint }, retired, newModels), /is not an audited model/, retired)
@@ -111,9 +116,9 @@ test('the run resolves every model, loads the catalog at most once, and reports 
   assert.match(failed.unpriced.get('grok-4.7') ?? '', /loading the reference catalog failed: OpenRouter model catalog 503/)
 })
 
-test('the buyer cap must be at or above the reference price, input, output and cached input', () => {
-  const fable = resolveAuditPriceCap({ referenceEndpoint: endpoint }, 'claude-fable-5.2', catalog)
-  const grok = resolveAuditPriceCap({ referenceEndpoint: endpoint }, 'grok-4.7', catalog)
+test('the buyer cap must be at or above the audit cap when auditPriceRatio is explicitly set', () => {
+  const fable = resolveAuditPriceCap({ referenceEndpoint: endpoint, auditPriceRatio: 1 }, 'claude-fable-5.2', catalog)
+  const grok = resolveAuditPriceCap({ referenceEndpoint: endpoint, auditPriceRatio: 1 }, 'grok-4.7', catalog)
   const buyer = { inputUsdPerMillion: 5, outputUsdPerMillion: 30 }
   assert.equal(buyerCapShortfall(buyer, grok), null)
   assert.equal(
@@ -156,7 +161,7 @@ test('the cap is the highest provider price, unless the reference route or confi
   // Input and output each take the highest price.
   assert.deepEqual(caps.get('claude-fable-5.2')?.reference, { inputUsdPerMillion: 12, outputUsdPerMillion: 48 })
   assert.equal(caps.get('claude-fable-5.2')?.source, 'highest-provider')
-  assert.equal(describeAuditPriceCap(caps.get('claude-fable-5.2')!), 'claude-fable-5.2 ≤ $12/$48 per 1M (highest OpenRouter provider)')
+  assert.equal(describeAuditPriceCap(caps.get('claude-fable-5.2')!), 'claude-fable-5.2 reference $12/$48 per 1M (highest OpenRouter provider; no audit cap)')
   // No provider list: the configured price is kept.
   assert.equal(caps.get('grok-4.7')?.source, 'configured')
 
@@ -173,4 +178,53 @@ test('the cap is the highest provider price, unless the reference route or confi
     throw new Error('down')
   })
   assert.equal(fallback.caps.get('claude-fable-5.2')?.source, 'catalog')
+})
+
+test('createCatalogReferenceIndex resolves non-audited OpenRouter models and rejects variants, free models, and ambiguous slugs', () => {
+  const richCatalog: VerifierModelCatalog = new Map([
+    ['openai/gpt-5.4-pro', { upstreamModel: 'openai/gpt-5.4-pro', pricing: { inputUsdPerMillion: 30, outputUsdPerMillion: 180 }, capabilityRank: 90 }],
+    ['openai/gpt-5.4-pro:batch', { upstreamModel: 'openai/gpt-5.4-pro:batch', pricing: { inputUsdPerMillion: 15, outputUsdPerMillion: 90 }, capabilityRank: 90 }],
+    ['openai/gpt-6.2-astra', { upstreamModel: 'openai/gpt-6.2-astra', pricing: { inputUsdPerMillion: 8, outputUsdPerMillion: 40 }, capabilityRank: 95 }],
+    ['~openai/gpt-astra-latest', { upstreamModel: '~openai/gpt-astra-latest', pricing: { inputUsdPerMillion: 8, outputUsdPerMillion: 40 }, capabilityRank: 95 }],
+    ['anthropic/claude-opus-5.5', { upstreamModel: 'anthropic/claude-opus-5.5', pricing: { inputUsdPerMillion: 4, outputUsdPerMillion: 20 }, capabilityRank: 95 }],
+    ['vendor-a/shared-slug', { upstreamModel: 'vendor-a/shared-slug', pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, capabilityRank: null }],
+    ['vendor-b/shared-slug', { upstreamModel: 'vendor-b/shared-slug', pricing: { inputUsdPerMillion: 5, outputUsdPerMillion: 10 }, capabilityRank: null }],
+    ['vendor-a/free-only', { upstreamModel: 'vendor-a/free-only', pricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, capabilityRank: null }],
+  ])
+  const knownCaps = new Map([
+    ['claude-opus-5.5', {
+      model: 'claude-opus-5.5',
+      reference: { inputUsdPerMillion: 4.5, outputUsdPerMillion: 22 },
+      source: 'highest-provider' as const,
+      ratio: null,
+      upstreamModel: 'anthropic/claude-opus-5.5',
+    }],
+  ])
+  const resolve = createCatalogReferenceIndex({ config: { referenceEndpoint: endpoint }, catalog: richCatalog, knownCaps })
+
+  // Non-audited models resolve by bare slug, full vendor id, or digit-hyphen spelling.
+  assert.deepEqual(resolve('gpt-5.4-pro'), {
+    model: 'gpt-5.4-pro', reference: { inputUsdPerMillion: 30, outputUsdPerMillion: 180 }, source: 'catalog', upstreamModel: 'openai/gpt-5.4-pro',
+  })
+  assert.deepEqual(resolve('openai/gpt-5.4-pro'), {
+    model: 'gpt-5.4-pro', reference: { inputUsdPerMillion: 30, outputUsdPerMillion: 180 }, source: 'catalog', upstreamModel: 'openai/gpt-5.4-pro',
+  })
+  assert.deepEqual(resolve('gpt-5-4-pro'), {
+    model: 'gpt-5.4-pro', reference: { inputUsdPerMillion: 30, outputUsdPerMillion: 180 }, source: 'catalog', upstreamModel: 'openai/gpt-5.4-pro',
+  })
+  assert.deepEqual(resolve('gpt-6.2-astra'), {
+    model: 'gpt-6.2-astra', reference: { inputUsdPerMillion: 8, outputUsdPerMillion: 40 }, source: 'catalog', upstreamModel: 'openai/gpt-6.2-astra',
+  })
+  // Known AUDITED_MODELS caps (including highest-provider) take precedence over bare catalog lookup.
+  assert.deepEqual(resolve('claude-opus-5-5'), {
+    model: 'claude-opus-5.5', reference: { inputUsdPerMillion: 4.5, outputUsdPerMillion: 22 }, source: 'highest-provider', upstreamModel: 'anthropic/claude-opus-5.5',
+  })
+  // Variant tags, meta-aliases, free models, unknown services, and ambiguous bare slugs return null.
+  assert.equal(resolve('openai/gpt-5.4-pro:batch'), null)
+  assert.equal(resolve('~openai/gpt-astra-latest'), null)
+  assert.equal(resolve('free-only'), null)
+  assert.equal(resolve('shared-slug'), null)
+  // Full vendor id resolves even when the bare slug is ambiguous across vendors.
+  assert.equal(resolve('vendor-b/shared-slug')?.reference.inputUsdPerMillion, 5)
+  assert.equal(resolve('bytedance/seedance-2.5/text-to-video'), null)
 })

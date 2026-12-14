@@ -697,15 +697,16 @@ of `verifier.keystore`, then the data-dir identity. `verifier submit` and
 the data-dir identity, and refuse a signer whose address differs from
 `verifier.auditor`. `verifier run <model>` and `--all` ignore the assignment.
 
-An audit never pays a seller more than the model costs upstream. At the start of
-a run each model's price is resolved (its `upstream.pricing` or
-`referenceRoute.pricing`, then `verifier.models.<model>.pricing`, then the
-OpenRouter catalog). A seller whose input or output price is above that price
-times `verifier.auditPriceRatio` (default 1.0) is skipped with
-`price_above_reference` and listed in the published evidence. The verifier does
-not use `buyer.maxPricing` to choose sellers, but audit requests still pass the
-buyer proxy's caps, so set `buyer.maxPricing.defaults` at least as high as the
-most expensive reference price.
+By default, there is no audit price cap: every seller with a valid advertised
+price is audited regardless of price, while each model's reference price (its
+`upstream.pricing` or `referenceRoute.pricing`, then `verifier.models.<model>.pricing`,
+then the OpenRouter catalog) feeds the V2 excessive-price check
+(`CHECK_EXCESSIVE_PRICE`, which checks any OpenRouter-priced model accounting for
+more than 20% of a seller's settled volume). Set `verifier.auditPriceRatio` only
+if you explicitly want to skip sellers above that multiple of the reference price
+(`price_above_reference`). Audit requests still pass the local buyer proxy's
+`buyer.maxPricing` limits, so configure `buyer.maxPricing.defaults` high enough
+to reach the sellers you want your buyer to audit.
 
 Every `verifier run` labels its evidence with the current on-chain epoch from the
 emissions gate, the epoch `AntseedKbfAudits` checks on submit. When no chain
@@ -825,8 +826,9 @@ remainders. `verifier tee attest --peer <peerId>` has the running buyer check a
 seller's TEE now and publishes the level its claims support for the seller's
 agent (an inconclusive check publishes nothing; the record goes under
 `<evidenceDir>/tee`); `--agent <id> --result <file>` publishes one from a result
-file, and `verifier v2-status` shows your roles, the epoch, its audit window and
-each billing check: disabled, observe-only or its penalty. The excessive-price check reads the last finished
+file, and `verifier v2-status` shows your roles, the epoch, its audit window,
+each model check (the questions, the token-count pre-check, the randomness check)
+on or off, and each billing check: disabled, observe-only or its penalty. The excessive-price check reads the last finished
 epoch's settled volume once and caches it under `<evidenceDir>/chain-cache`;
 `verifier.predecessorLookbackBlocks` bounds how far before the epoch it looks for
 each channel's previous settlement (14 days by default).

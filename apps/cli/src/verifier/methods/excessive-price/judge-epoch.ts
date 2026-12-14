@@ -1,11 +1,11 @@
 import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import type { Provider } from 'ethers'
+import { getAddress, type Provider } from 'ethers'
 import type { VerificationV2Suite } from '@antseed/node/payments'
 import { readJsonIfExists, writeJsonAtomic } from '../../atomic-files.js'
 import {
-  PREDECESSOR_LOOKBACK_SECONDS, blockAtOrAfter, epochBlocks, modelUsageShare, readSettledVolume,
-  type ModelUsageShare, type SettledVolume,
+  PREDECESSOR_LOOKBACK_SECONDS, blockAtOrAfter, epochBlocks, modelUsageShare, readSettledVolume, sellerModelUsageShare,
+  type ModelUsageShare, type SellerSettledVolume, type SettledVolume,
 } from '../../usage-share.js'
 import {
   DEFAULT_EXCESSIVE_PRICE_RATIO, EXCESSIVE_PRICE_FILE, judgeExcessivePrice,
@@ -19,7 +19,9 @@ import {
 export function judgeCapturedOffers(input: {
   epoch: bigint
   offers: readonly CapturedOfferV1[]
-  usage: ReadonlyMap<string, ModelUsageShare & { epoch: bigint }>
+  usage:
+    | ReadonlyMap<string, ModelUsageShare & { epoch: bigint }>
+    | ((offer: CapturedOfferV1) => (ModelUsageShare & { epoch: bigint }) | null)
   ratio?: number
 }): ExcessivePriceRecordV1[] {
   const latest = new Map<string, CapturedOfferV1>()
@@ -31,7 +33,7 @@ export function judgeCapturedOffers(input: {
   }
   const records: ExcessivePriceRecordV1[] = []
   for (const offer of latest.values()) {
-    const usage = input.usage.get(offer.model)
+    const usage = typeof input.usage === 'function' ? input.usage(offer) : input.usage.get(offer.model)
     if (!usage) continue
     records.push(judgeExcessivePrice({
       epoch: input.epoch, model: offer.model, agentId: BigInt(offer.agentId!), offer: offer.offer, cap: offer.cap,
@@ -42,9 +44,9 @@ export function judgeCapturedOffers(input: {
 }
 
 /** A finished epoch's settled volume as kept on disk: a finished epoch's settlements never change. */
-/** Version 2: the total is the settled deltas and each service's volume is reconciled with them (version 1 is read again). */
+/** Version 3: stores per-seller per-service revenue and totals (`bySeller`) alongside the network totals. */
 export interface SettledVolumeCacheV1 {
-  version: 2
+  version: 3
   kind: 'antseed-verifier-settled-volume'
   chainId: string
   channelsAddress: string
@@ -53,6 +55,7 @@ export interface SettledVolumeCacheV1 {
   lookbackFromBlock: number
   byService: Record<string, string>
   total: string
+  bySeller: Record<string, { byService: Record<string, string>; total: string }>
 }
 
 /** Where `epoch`'s settled volume on one channels contract is kept. */
@@ -62,12 +65,20 @@ export function settledVolumeCachePath(cacheDir: string, chainId: bigint, channe
 
 async function readCachedVolume(path: string, key: { chainId: bigint; channelsAddress: string; epoch: bigint }): Promise<SettledVolume | null> {
   const cached = await readJsonIfExists<SettledVolumeCacheV1>(path).catch(() => null)
-  if (!cached || cached.version !== 2 || cached.kind !== 'antseed-verifier-settled-volume') return null
+  if (!cached || cached.version !== 3 || cached.kind !== 'antseed-verifier-settled-volume' || !cached.bySeller) return null
   if (cached.chainId !== key.chainId.toString() || cached.epoch !== key.epoch.toString()
     || cached.channelsAddress.toLowerCase() !== key.channelsAddress.toLowerCase()) return null
+  const bySeller = new Map<string, SellerSettledVolume>()
+  for (const [seller, entry] of Object.entries(cached.bySeller)) {
+    bySeller.set(getAddress(seller), {
+      byService: new Map(Object.entries(entry.byService).map(([id, amount]) => [id, BigInt(amount)])),
+      total: BigInt(entry.total),
+    })
+  }
   return {
     byService: new Map(Object.entries(cached.byService).map(([id, amount]) => [id, BigInt(amount)])),
     total: BigInt(cached.total),
+    bySeller,
   }
 }
 
@@ -119,10 +130,17 @@ export async function previousEpochVolume(input: {
   })
   if (path) {
     const file: SettledVolumeCacheV1 = {
-      version: 2, kind: 'antseed-verifier-settled-volume', chainId: input.chainId.toString(),
+      version: 3, kind: 'antseed-verifier-settled-volume', chainId: input.chainId.toString(),
       channelsAddress: input.channelsAddress.toLowerCase(), epoch: previous.toString(), blocks, lookbackFromBlock,
       byService: Object.fromEntries([...volume.byService].map(([id, amount]) => [id, amount.toString()])),
       total: volume.total.toString(),
+      bySeller: Object.fromEntries([...volume.bySeller].map(([seller, entry]) => [
+        seller,
+        {
+          byService: Object.fromEntries([...entry.byService].map(([id, amount]) => [id, amount.toString()])),
+          total: entry.total.toString(),
+        },
+      ])),
     }
     await mkdir(dirname(path), { recursive: true })
     await writeJsonAtomic(path, file)
@@ -130,12 +148,38 @@ export async function previousEpochVolume(input: {
   return { epoch: previous, volume, cached: false }
 }
 
-/** Each model's share of a finished epoch's settled volume, under its service names. */
+/** Each model's network-wide share of a finished epoch's settled volume, under its service names. */
 export function usageShares(
   read: { epoch: bigint; volume: SettledVolume },
   models: ReadonlyMap<string, readonly string[]>,
 ): Map<string, ModelUsageShare & { epoch: bigint }> {
   return new Map([...models].map(([model, names]) => [model, { ...modelUsageShare(read.volume, model, names), epoch: read.epoch }]))
+}
+
+function peerAddressOf(peerId: string): string | null {
+  const bare = peerId.trim().replace(/^0x/i, '')
+  if (!/^[0-9a-fA-F]{40}$/.test(bare)) return null
+  return getAddress(`0x${bare}`)
+}
+
+/**
+ * Per-seller usage-share resolver for `judgeCapturedOffers`: measures each offer's model against THAT seller's own
+ * settled volume in the last finished epoch (`> 20%`). When `sellerByAgent` is passed (from `ownerOf(agentId)` on
+ * chain), it maps each `agentId` to its authoritative on-chain seller address (covering both EOA and proxy-contract
+ * sellers); an unknown agent returns null and is skipped.
+ */
+export function sellerUsageShare(
+  read: { epoch: bigint; volume: SettledVolume },
+  models: ReadonlyMap<string, readonly string[]>,
+  sellerByAgent?: ReadonlyMap<string, string>,
+): (offer: CapturedOfferV1) => (ModelUsageShare & { epoch: bigint }) | null {
+  return (offer) => {
+    if (!offer.agentId) return null
+    const seller = sellerByAgent ? sellerByAgent.get(offer.agentId) ?? null : peerAddressOf(offer.offer.peerId)
+    if (!seller) return null
+    const names = models.get(offer.model) ?? [offer.offer.service]
+    return { ...sellerModelUsageShare(read.volume, seller, offer.model, names), epoch: read.epoch }
+  }
 }
 
 /** Where an epoch's excessive-price records are kept: in its evidence directory, beside its runs. */

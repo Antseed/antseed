@@ -1,16 +1,27 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { aboveCap, DEFAULT_EXCESSIVE_PRICE_RATIO, judgeExcessivePrice, ratioBps, signedOfferProblem, type SignedOfferV1 } from './excessive-price.js'
-import { judgeCapturedOffers } from './judge-epoch.js'
+import { Wallet, getAddress } from 'ethers'
+import { bytesToHex, identityFromPrivateKeyHex, signData, type PeerInfo } from '@antseed/node'
+import { encodeMetadataForSigning, METADATA_VERSION, type PeerMetadata } from '@antseed/node/discovery'
+import { getServiceMetadataId } from '@antseed/node/payments'
+import { createCatalogReferenceIndex } from '../../audit-price.js'
+import type { VerifierModelCatalog } from '../../openrouter-catalog.js'
+import { settledVolume } from '../../usage-share.js'
+import {
+  aboveCap, captureCatalogOffers, DEFAULT_EXCESSIVE_PRICE_RATIO, judgeExcessivePrice, OfferCapture,
+  ratioBps, signedOfferProblem, type SignedOfferV1,
+} from './excessive-price.js'
+import { judgeCapturedOffers, sellerUsageShare } from './judge-epoch.js'
 import { signedOfferFixture } from './signed-offer.test-support.js'
 
 /** A test key, not a real seller's. */
 const SELLER_KEY = '11'.repeat(32)
-const offer = (pricing: SignedOfferV1['pricing'], receivedAt = 1, tamper?: 'offer-price' | 'signature'): SignedOfferV1 => (
-  signedOfferFixture({ privateKeyHex: SELLER_KEY, service: 'Example-Model', pricing, receivedAt, ...(tamper ? { tamper } : {}) })
+const SELLER_B_KEY = '22'.repeat(32)
+const offer = (pricing: SignedOfferV1['pricing'], receivedAt = 1, tamper?: 'offer-price' | 'signature', key = SELLER_KEY): SignedOfferV1 => (
+  signedOfferFixture({ privateKeyHex: key, service: 'Example-Model', pricing, receivedAt, ...(tamper ? { tamper } : {}) })
 )
 const cap = { model: 'example-model', reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 8 }, source: 'configured' as const }
-const usage = (topUsed: boolean) => ({ model: 'example-model', modelVolume: topUsed ? 200n : 50n, totalVolume: 1_000n, shareBps: topUsed ? 2_000n : 500n, topUsed, serviceIds: [], epoch: 4n })
+const usage = (topUsed: boolean) => ({ model: 'example-model', seller: new Wallet(`0x${SELLER_KEY}`).address, modelVolume: topUsed ? 250n : 200n, totalVolume: 1_000n, shareBps: topUsed ? 2_500n : 2_000n, topUsed, serviceIds: [], epoch: 4n })
 
 test('the default line is 20% above the reference', () => {
   assert.equal(DEFAULT_EXCESSIVE_PRICE_RATIO, 1.2)
@@ -61,9 +72,10 @@ test('cached input is held to the input reference', () => {
   assert.equal(record.outcome, 'flag')
 })
 
-test('a model at or below 10% of the volume is not judged', () => {
+test('a model at or below 20% of the seller\'s volume is not judged', () => {
   const record = judgeExcessivePrice({ epoch: 5n, model: 'example-model', agentId: 7n, offer: offer({ inputUsdPerMillion: 99, outputUsdPerMillion: 99 }), cap, ratio: 1.5, usage: usage(false) })
   assert.equal(record.outcome, 'not-applicable')
+  assert.match(record.reason, /not more than 20%/)
 })
 
 test("each agent's latest offer counts once; sellers without an agent are left out", () => {
@@ -79,4 +91,109 @@ test("each agent's latest offer counts once; sellers without an agent are left o
   })
   assert.equal(records.length, 1)
   assert.equal(records[0]!.outcome, 'pass')
+})
+
+test('per-seller judging flags only sellers whose own volume on the model exceeds 20% (including proxy seller contracts)', () => {
+  const sellerA = new Wallet(`0x${SELLER_KEY}`).address
+  const sellerB = new Wallet(`0x${SELLER_B_KEY}`).address
+  const proxyContract = getAddress('0x' + 'cc'.repeat(20))
+  const modelId = getServiceMetadataId('Example-Model').toLowerCase()
+  const otherId = getServiceMetadataId('other-model').toLowerCase()
+  const volume = settledVolume(new Map([
+    // Seller A: 300 / 1,000 = 30% (> 20%) -> flag.
+    [sellerA, new Map([[modelId, 300n], [otherId, 700n]])],
+    // Seller B: 200 / 1,000 = 20% (<= 20%) -> not-applicable even though overpriced.
+    [sellerB, new Map([[modelId, 200n], [otherId, 800n]])],
+    // Proxy seller contract: 500 / 500 = 100% (> 20%) -> flag via sellerByAgent mapping.
+    [proxyContract, new Map([[modelId, 500n]])],
+  ]))
+  const models = new Map([['example-model', ['example-model', 'Example-Model']]])
+  const sellerByAgent = new Map([['7', sellerA], ['8', sellerB], ['9', proxyContract]])
+  const records = judgeCapturedOffers({
+    epoch: 5n,
+    ratio: 1.2,
+    usage: sellerUsageShare({ epoch: 4n, volume }, models, sellerByAgent),
+    offers: [
+      { model: 'example-model', agentId: '7', offer: offer({ inputUsdPerMillion: 5, outputUsdPerMillion: 20 }, 1, undefined, SELLER_KEY), cap },
+      { model: 'example-model', agentId: '8', offer: offer({ inputUsdPerMillion: 5, outputUsdPerMillion: 20 }, 1, undefined, SELLER_B_KEY), cap },
+      { model: 'example-model', agentId: '9', offer: offer({ inputUsdPerMillion: 5, outputUsdPerMillion: 20 }, 1, undefined, SELLER_KEY), cap },
+      // Unknown agent (not in sellerByAgent) is skipped.
+      { model: 'example-model', agentId: '999', offer: offer({ inputUsdPerMillion: 5, outputUsdPerMillion: 20 }, 1, undefined, SELLER_KEY), cap },
+    ],
+  })
+  assert.deepEqual(
+    records.map((r) => [r.agentId, r.outcome, r.usage.seller]),
+    [
+      ['7', 'flag', sellerA],
+      ['8', 'not-applicable', sellerB],
+      ['9', 'flag', proxyContract],
+    ],
+  )
+})
+
+test('captureCatalogOffers captures non-audited OpenRouter models from signed peer metadata and flags >20% overpriced sellers', () => {
+  const identity = identityFromPrivateKeyHex(SELLER_KEY)
+  const unsignedMetadata: PeerMetadata = {
+    peerId: identity.peerId,
+    version: METADATA_VERSION,
+    providers: [{
+      provider: 'openai',
+      services: ['gpt-5.4-pro', 'unknown-video-model'],
+      defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+      servicePricing: {
+        'gpt-5.4-pro': { inputUsdPerMillion: 45, outputUsdPerMillion: 250 },
+        'unknown-video-model': { inputUsdPerMillion: 99, outputUsdPerMillion: 99 },
+      },
+      maxConcurrency: 4,
+      currentLoad: 0,
+    }],
+    region: 'us-east',
+    timestamp: 1_700_000_000_000,
+    signature: '',
+  }
+  const signedMetadata: PeerMetadata = {
+    ...unsignedMetadata,
+    signature: bytesToHex(signData(identity.wallet, encodeMetadataForSigning(unsignedMetadata))),
+  }
+  const peer: PeerInfo = {
+    peerId: identity.peerId,
+    onChainAgentId: 42,
+    providers: ['openai'],
+    metadata: signedMetadata,
+    reputationScore: 100,
+    lastSeen: 1_700_000_000_000,
+  } as PeerInfo
+
+  const catalog: VerifierModelCatalog = new Map([
+    ['openai/gpt-5.4-pro', { upstreamModel: 'openai/gpt-5.4-pro', pricing: { inputUsdPerMillion: 30, outputUsdPerMillion: 180 }, capabilityRank: 90 }],
+  ])
+  const resolve = createCatalogReferenceIndex({ catalog })
+  const capture = new OfferCapture()
+  const capturedCount = captureCatalogOffers(capture, [peer], resolve, 1_700_000_000_000)
+  assert.equal(capturedCount, 1, 'only OpenRouter-catalog models are captured; unknown media models are ignored')
+
+  // Round-trip through OfferCapture internals via judging against per-seller settled volume >20%.
+  const proId = getServiceMetadataId('gpt-5.4-pro').toLowerCase()
+  const otherId = getServiceMetadataId('other-service').toLowerCase()
+  const volume = settledVolume(new Map([
+    [identity.wallet.address, new Map([[proId, 400n], [otherId, 600n]])],
+  ]))
+  const capturedOffers = [...(capture as unknown as { offers: Map<string, Parameters<typeof judgeCapturedOffers>[0]['offers'][number]> }).offers.values()]
+  assert.equal(capturedOffers.length, 1)
+  assert.equal(capturedOffers[0]!.model, 'gpt-5.4-pro')
+  assert.equal(capturedOffers[0]!.cap.upstreamModel, 'openai/gpt-5.4-pro')
+  assert.equal(signedOfferProblem(capturedOffers[0]!.offer), null)
+
+  const models = new Map([['gpt-5.4-pro', ['gpt-5.4-pro', 'openai/gpt-5.4-pro']]])
+  const sellerByAgent = new Map([['42', identity.wallet.address]])
+  const records = judgeCapturedOffers({
+    epoch: 5n,
+    ratio: DEFAULT_EXCESSIVE_PRICE_RATIO,
+    usage: sellerUsageShare({ epoch: 4n, volume }, models, sellerByAgent),
+    offers: capturedOffers,
+  })
+  assert.equal(records.length, 1)
+  assert.equal(records[0]!.outcome, 'flag')
+  assert.equal(records[0]!.model, 'gpt-5.4-pro')
+  assert.match(records[0]!.reason, /input \$45 > \$30 × 1.2/)
 })

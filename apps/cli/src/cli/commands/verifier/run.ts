@@ -71,7 +71,7 @@ import { fetchIpfsText } from '@antseed/model-verifier'
 import { DIFF_HOLD_EPOCHS, diffHolds, type DiffHolds } from '../../../verifier/diff-hold.js'
 import { auditorRemovedMessage, createAuditorApprovalGate } from '../../../verifier/auditor-approval.js'
 import { asError, normalized } from '../../../verifier/utils.js'
-import { OfferCapture } from '../../../verifier/methods/excessive-price/excessive-price.js'
+import { OfferCapture, captureCatalogOffers } from '../../../verifier/methods/excessive-price/excessive-price.js'
 import { AuditNotStarted } from '../../../verifier/audit-method.js'
 import { testsOfRun } from '../../../verifier/audit-screens.js'
 import { flipsMasterIn } from '../../../verifier/methods/flips/flips-run.js'
@@ -99,7 +99,7 @@ import {
   depositShortfall,
   preRunError,
 } from '../../../verifier/pre-run-checks.js'
-import { buyerCapShortfall, describeAuditPriceCap, requiredBuyerCap, resolveAuditPriceCaps } from '../../../verifier/audit-price.js'
+import { buyerCapShortfall, createCatalogReferenceIndex, describeAuditPriceCap, requiredBuyerCap, resolveAuditPriceCaps } from '../../../verifier/audit-price.js'
 import { loadConfiguredVerifierModelCatalog, loadHighestEndpointPrice, loadVerifierModelCatalog } from '../../../verifier/openrouter-catalog.js'
 import {
   epochQuestionSetPath,
@@ -1153,9 +1153,12 @@ export async function runVerifierRound(
         const verifiedPendingExtensions = options.fresh
           ? new Map<string, PendingExtension>()
           : giveUpVerifiedPendingExtensions
-        // Each audited model is audited only at or below its genuine price: the highest price any
-        // OpenRouter provider charges for it. Sellers above it are skipped, so they never get a request,
-        // and their retries are given up below rather than holding the model's window.
+        // Resolve reference prices for the run's models (highest OpenRouter provider, reference route,
+        // configured pricing, or OpenRouter catalog). By default there is no audit price cap: all sellers
+        // with valid advertised prices are audited regardless of price, while these references feed the
+        // excessive-price check (`CHECK_EXCESSIVE_PRICE`). An explicit `verifier.auditPriceRatio` re-enables
+        // skipping sellers above `reference × ratio`.
+        const hasAuditPriceCap = config.verifier?.auditPriceRatio !== undefined
         const priceCaps = await resolveAuditPriceCaps(
           config.verifier, models, () => loadVerifierModelCatalog(config.verifier),
           (upstreamModel) => loadHighestEndpointPrice(config.verifier, upstreamModel),
@@ -1313,8 +1316,8 @@ export async function runVerifierRound(
             },
             // The planner below skips such a seller, so nothing would ever audit it again.
             refusal: (cell, peer, services) => {
-              const priceCap = priceCapOf(cell.model)
-              if (!priceCap) return null
+              const priceCap = priceCapOf(cell.model) ?? null
+              if (hasAuditPriceCap && !priceCap) return null
               const basePolicy: VerificationTargetPolicy = {
                 minReputation: peerList.settings?.minPeerReputation ?? configBuyer.minPeerReputation,
                 priceCap,
@@ -1489,39 +1492,66 @@ export async function runVerifierRound(
         const selectedPeers = selectedPeerId
           ? [selectVerifierPeer(proxy.peers, selectedPeerId)]
           : proxy.peers
-        // The price caps resolved above, for this run's models.
+        // The reference prices resolved above, for this run's models.
         const unpriced = [...priceCaps.unpriced].filter(([model]) => runModels.includes(model))
         for (const [model, reason] of unpriced) {
-          console.warn(chalk.yellow(`SKIPPED ${model}: ${reason}`))
+          console.warn(chalk.yellow(hasAuditPriceCap
+            ? `SKIPPED ${model}: ${reason}`
+            : `${model}: ${reason} (auditing without a reference price; excessive-price check unavailable)`))
         }
-        // A model skipped for want of a price fails the round, and so the command if it is still skipped in the last.
-        const skippedUnpriced = unpriced.length > 0
-        runModels = runModels.filter((model) => priceCaps.caps.has(model))
-        if (runModels.length === 0) throw new Error('no audited model has a reference price; see the warnings above')
-        // Audit requests go through the running buyer, which refuses sellers above its own cap.
-        // Its caps must be at or above every audited model's reference price, or sellers the audit
-        // allows would be refused and end UNDETERMINED on our side: stop before any request.
-        const buyerCapShortfalls = runModels.flatMap((model) => {
-          const shortfall = buyerCapShortfall(buyerLimits.maxPricing, priceCaps.caps.get(model)!)
+        // Only an explicit audit price cap skips unpriced models (it cannot enforce a cap without a reference).
+        const skippedUnpriced = hasAuditPriceCap && unpriced.length > 0
+        if (hasAuditPriceCap) {
+          runModels = runModels.filter((model) => priceCaps.caps.has(model))
+          if (runModels.length === 0) throw new Error('no audited model has a reference price; see the warnings above')
+        }
+        // When an explicit audit price cap is configured, ensure the running buyer allows up to that cap.
+        const cappedModels = runModels.flatMap((model) => {
+          const cap = priceCaps.caps.get(model)
+          return cap ? [cap] : []
+        })
+        const buyerCapShortfalls = cappedModels.flatMap((cap) => {
+          const shortfall = buyerCapShortfall(buyerLimits.maxPricing, cap)
           return shortfall ? [shortfall] : []
         })
         if (buyerCapShortfalls.length > 0) {
-          const needed = requiredBuyerCap(runModels.map((model) => priceCaps.caps.get(model)!))
+          const needed = requiredBuyerCap(cappedModels)
           throw new Error(
-            `the ${buyerLimits.reported ? 'running' : 'configured'} buyer would refuse sellers priced at or below the reference:\n`
+            `the ${buyerLimits.reported ? 'running' : 'configured'} buyer would refuse sellers priced at or below the audit cap:\n`
             + buyerCapShortfalls.map((line) => `  - ${line}`).join('\n')
             + `\nSet buyer.maxPricing.defaults to at least input ${needed.input}, output ${needed.output}`
             + ' (and cachedInputUsdPerMillion, if set, to at least the input value) and restart the buyer.',
           )
         }
-        const targetPolicyFor = (model: string, snapshot: typeof proxy = proxy): VerificationTargetPolicy => ({
-          minReputation: snapshot.settings?.minPeerReputation ?? configBuyer.minPeerReputation,
-          priceCap: priceCaps.caps.get(model)!,
-          billingEnabled: config.verifier?.billing,
-          buyerSupportsNativeOnly: snapshot.nativeProtocolOnly === true,
-          // Every valid offer, before the cap can skip its seller: the excessive-price check judges them at submit.
-          observeOffer: (peer, service, offer) => offerCapture.observe(model, peer, service, offer, priceCaps.caps.get(model)!),
-        })
+        // On V2, capture every peer's signed offers for ALL OpenRouter-priced services (not only AUDITED_MODELS)
+        // at $0 probe cost so CHECK_EXCESSIVE_PRICE covers any model >20% of a seller's settled volume.
+        if (runV2Suite(config)) {
+          let catalog = null
+          if (config.verifier?.referenceEndpoint) {
+            try {
+              catalog = await loadVerifierModelCatalog(config.verifier)
+            } catch (error) {
+              console.warn(chalk.yellow(`Could not load OpenRouter catalog for catalog-wide excessive-price capture: ${asError(error).message}`))
+            }
+          }
+          const catalogIndex = createCatalogReferenceIndex({
+            config: config.verifier,
+            catalog,
+            knownCaps: priceCaps.caps,
+          })
+          captureCatalogOffers(offerCapture, selectedPeers, catalogIndex)
+        }
+        const targetPolicyFor = (model: string, snapshot: typeof proxy = proxy): VerificationTargetPolicy => {
+          const cap = priceCaps.caps.get(model) ?? null
+          return {
+            minReputation: snapshot.settings?.minPeerReputation ?? configBuyer.minPeerReputation,
+            priceCap: cap,
+            billingEnabled: config.verifier?.billing,
+            buyerSupportsNativeOnly: snapshot.nativeProtocolOnly === true,
+            // Every valid offer is captured for the excessive-price check at submit.
+            ...(cap ? { observeOffer: (peer, service, offer) => offerCapture.observe(model, peer, service, offer, cap) } : {}),
+          }
+        }
         const classifyRunTarget = (
           model: string,
           peer: PeerInfo,
@@ -1852,8 +1882,13 @@ export async function runVerifierRound(
         console.log(chalk.dim(`Buyer proxy: ${proxy.baseUrl} (pid ${proxy.pid})`))
         if (selectedPeerId) console.log(chalk.dim(`Peer selector: ${selectedPeerId}`))
         console.log(chalk.dim('Evidence: verified ResponseAuth required for every successful batch'))
-        console.log(chalk.dim(`Eligibility: reputation >= ${buyerLimits.minPeerReputation}; price at or below the reference:`))
-        for (const model of runModels) console.log(chalk.dim(`  ${describeAuditPriceCap(priceCaps.caps.get(model)!)}`))
+        console.log(chalk.dim(hasAuditPriceCap
+          ? `Eligibility: reputation >= ${buyerLimits.minPeerReputation}; price at or below the audit cap:`
+          : `Eligibility: reputation >= ${buyerLimits.minPeerReputation}; no audit price cap (all valid offers audited)`))
+        for (const model of runModels) {
+          const cap = priceCaps.caps.get(model)
+          if (cap) console.log(chalk.dim(`  ${describeAuditPriceCap(cap)}`))
+        }
         if (resumeSourceRunId) {
           console.log(chalk.dim(`Resume source: ${resumeSourceRunId} (${resumeCandidates.size} unresolved audit(s))`))
         }

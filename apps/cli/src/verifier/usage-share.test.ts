@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { AbiCoder, Interface, getAddress } from 'ethers'
 import { encodeMetadata, getServiceMetadataId } from '@antseed/node/payments'
-import { CHANNEL_SETTLED_ABI, channelPredecessors, decodeSettledServices, modelUsageShare, readSettledVolume, serviceRevenueBySeller, settledTotal, settledVolume, type ChannelSettledLog } from './usage-share.js'
+import { CHANNEL_SETTLED_ABI, channelPredecessors, decodeSettledServices, modelUsageShare, readSettledVolume, sellerModelUsageShare, serviceRevenueBySeller, settledTotal, settledTotalBySeller, settledVolume, type ChannelSettledLog } from './usage-share.js'
 
 const SELLER_A = '0x' + 'a1'.repeat(20)
 const SELLER_B = '0x' + 'b2'.repeat(20)
@@ -239,10 +239,47 @@ test('streaming readSettledVolume over provider.getLogs matches serviceRevenueBy
       channelPredecessors(allEntries.filter((e) => e.blockNumber < window.fromBlock), allEntries.filter((e) => e.blockNumber >= window.fromBlock), window.fromBlock),
     ),
     settledTotal(allEntries.filter((e) => e.blockNumber >= window.fromBlock), window),
+    settledTotalBySeller(allEntries.filter((e) => e.blockNumber >= window.fromBlock), window),
   )
   assert.equal(streamed.total, reference.total)
   assert.deepEqual([...streamed.byService], [...reference.byService])
   assert.equal(streamed.byService.get(getServiceMetadataId('Model-A').toLowerCase()), 250n)
   assert.equal(streamed.total, 300n)
+  assert.equal(streamed.bySeller.get(getAddress(SELLER_A))?.total, 250n)
+  assert.equal(streamed.bySeller.get(getAddress(SELLER_A))?.byService.get(getServiceMetadataId('Model-A').toLowerCase()), 250n)
+  assert.equal(streamed.bySeller.get(getAddress(SELLER_B))?.total, 50n)
+  assert.equal(streamed.bySeller.get(getAddress(SELLER_B))?.byService.size, 0)
   assert.ok(queried.length >= 4)
+})
+
+test('per-seller share flags strictly above 20% of that seller\'s own volume, independent of network share', async () => {
+  const window = { fromBlock: 100, toBlock: 200 }
+  // Seller A has 100% of its volume on Model-A (even though Model-A is <1% of the whole network).
+  // Seller B has huge volume on other (99,000), 200 on Model-A and 800 unattributed (so 200 / 100,000 = 0.2%).
+  const volume = await readSettledVolume({
+    provider: {} as never, channelsAddress: '0x' + '0c'.repeat(20), channelsDeployBlock: 0, blocks: window, lookbackFromBlock: 100,
+    scan: async () => settle([
+      log('01', SELLER_A, v5([['Model-A', 201n], ['other', 799n]]), 110),
+      log('02', SELLER_B, v5([['Model-A', 200n], ['other', 99_000n]]), 120),
+      log('03', SELLER_B, '0x', 130, 0, 800n),
+    ]),
+  })
+  // Network-wide Model-A is only 401 / 101,000 (~0.4%), not > 10%.
+  assert.equal(modelUsageShare(volume, 'model-a', ['Model-A']).topUsed, false)
+  // Seller A: 201 / 1,000 = 20.1% > 20% -> topUsed true.
+  const shareA = sellerModelUsageShare(volume, SELLER_A, 'model-a', ['Model-A'])
+  assert.deepEqual([shareA.seller, shareA.modelVolume, shareA.totalVolume, shareA.shareBps, shareA.topUsed], [getAddress(SELLER_A), 201n, 1_000n, 2_010n, true])
+  // Seller B: 200 / 100,000 = 0.2% <= 20% -> topUsed false (including Seller B's 800 unattributed delta).
+  const shareB = sellerModelUsageShare(volume, SELLER_B, 'model-a', ['Model-A'])
+  assert.deepEqual([shareB.seller, shareB.modelVolume, shareB.totalVolume, shareB.shareBps, shareB.topUsed], [getAddress(SELLER_B), 200n, 100_000n, 20n, false])
+  // Exact 20% boundary on a single seller is false; 20% + 1 unit is true; zero-volume seller is false.
+  const boundary = (modelAmt: bigint, otherAmt: bigint, unattributed = 0n) => settledVolume(
+    new Map([[getAddress(SELLER_A), new Map([[getServiceMetadataId('Model-A').toLowerCase(), modelAmt], [getServiceMetadataId('other').toLowerCase(), otherAmt]])]]),
+    modelAmt + otherAmt + unattributed,
+    new Map([[getAddress(SELLER_A), modelAmt + otherAmt + unattributed]]),
+  )
+  assert.equal(sellerModelUsageShare(boundary(200n, 800n), SELLER_A, 'model-a', ['Model-A']).topUsed, false)
+  assert.equal(sellerModelUsageShare(boundary(201n, 800n), SELLER_A, 'model-a', ['Model-A']).topUsed, true)
+  assert.equal(sellerModelUsageShare(boundary(200n, 700n, 100n), SELLER_A, 'model-a', ['Model-A']).topUsed, false)
+  assert.equal(sellerModelUsageShare(boundary(200n, 800n), SELLER_B, 'model-a', ['Model-A']).topUsed, false)
 })

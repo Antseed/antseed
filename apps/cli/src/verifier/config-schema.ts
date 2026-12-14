@@ -238,14 +238,15 @@ export const VerifierConfigSchema = strictObject({
    */
   diffConfirmationRuns: z.unknown().optional(),
   /**
-   * Sellers are audited only when their price for a model is at most its reference price
-   * (OpenRouter by default) times this ratio: 1 (default) is the reference price, 1.1 allows 10% more.
+   * Optional audit price cap: by default (unset), there is no audit price cap and every seller with a valid
+   * advertised price is audited regardless of price. When explicitly set, sellers priced above the model's
+   * reference price times this ratio are skipped (`price_above_reference`).
    */
   auditPriceRatio: z.number().finite().positive('must be a finite number > 0').optional(),
   /**
-   * The excessive-price check (billing check bit 4): a seller of a model with more than 10% of the last finished
-   * epoch's settled volume is flagged when it advertises above the model's reference price times this ratio.
-   * Default 1.5; at least 1.
+   * The excessive-price check (billing check bit 4): a seller is flagged when a model making up more than 20% of
+   * that seller's own settled volume in the last finished epoch is advertised above the model's reference price
+   * times this ratio. Default 1.2 (20% above reference); at least 1.
    */
   excessivePriceRatio: z.number().finite().min(1, 'must be at least 1').optional(),
   /**

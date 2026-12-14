@@ -13,7 +13,7 @@ import {
   type Log, type TransactionResponse,
 } from 'ethers'
 import {
-  AUDITOR_ROLE, BILLING_CHECK, VerificationV2Suite, computeChannelId, computeMetadataHash, encodeMetadata,
+  AUDITOR_ROLE, BILLING_CHECK, KBF_V2_CHECK, VerificationV2Suite, computeChannelId, computeMetadataHash, encodeMetadata,
   getServiceMetadataId, makeChannelsDomain, makeDepositsDomain, serviceHash, signReserveAuth, signSetOperator, signSpendingAuth,
   type SpendingAuthMetadata, type VerificationV2Addresses,
 } from '@antseed/node/payments'
@@ -329,6 +329,9 @@ async function kbfAndBillingScenario(world: World): Promise<void> {
   assert.equal(status.status, 0, status.output)
   assert.match(status.output, new RegExp(`Epoch: ${epoch}; grace ${GRACE_SECONDS}s`))
   assert.match(status.output, new RegExp(`Roles: ${AUDITOR_ROLES}`))
+  assert.match(status.output, /Model bit 0 the questions \(kbf\): on/)
+  assert.match(status.output, /Model bit 1 the token-count pre-check \(tokens\): on/)
+  assert.match(status.output, /Model bit 2 the randomness check \(flips\): on/)
   // A dry run prints what would go out and sends nothing.
   const dry = runCli(world, a1, ['submit', '--dry-run', '--skip-version-check'])
   assert.equal(dry.status, 0, dry.output)
@@ -412,6 +415,8 @@ async function kbfAndBillingScenario(world: World): Promise<void> {
   const billing = await Promise.all(sellers.map((seller) => suite.billing.serviceStatus(seller.agentId, svc)))
   const model = await Promise.all(sellers.map((seller) => suite.kbf.liveModelVerdict(seller.agentId, svc)))
   assert.deepEqual(model.map(Number), [MODEL_SAME, MODEL_SAME, MODEL_SAME, MODEL_SAME, MODEL_SAME, MODEL_DIFF], 'billing flags never make a KBF DIFF')
+  // Both auditors flagged the same check (the fixture's DIFF comes from the questions), so the DIFF names it.
+  assert.equal(Number((await suite.kbf.serviceStatus(sellers[5]!.agentId, svc)).diffChecks), 1 << KBF_V2_CHECK.QUESTIONS)
   assert.deepEqual(billing.map((status) => [Number(status.verdict), Number(status.faultFlags)]), [
     [BILLING_CLEAN, 0],
     [BILLING_FAULT, 1 << BILLING_CHECK.INPUT_OVERBILL],
@@ -479,19 +484,21 @@ async function dropsScenario(world: World): Promise<void> {
 }
 
 /**
- * The model is most of last epoch's settled volume, and the run audited none of its sellers (each was priced above the
- * audit's cap). The flag of the seller at ten times the reference still goes out, as a billing audit of its own whose
- * evidence names no seller result: a FAULT under bit 4's default 50% penalty. KBF V2 gets nothing.
+ * The overpriced seller had more than 20% of its own settled volume last epoch on `MODEL` (even though `MODEL` is under
+ * 10% of the whole network), and the run audited none of its sellers (each was priced above the audit's cap). Its flag
+ * at ten times the reference still goes out, as a billing audit of its own whose evidence names no seller result: a
+ * FAULT under bit 4's default 50% penalty. KBF V2 gets nothing.
  */
 async function standaloneExcessivePriceScenario(world: World): Promise<void> {
   const { suite, sellers, auditors, provider } = world
   const [a1] = auditors as [Auditor]
-  await settleUsage(world, testWallet(), sellers[0]!.wallet, 900_000n, [MODEL])
-  await settleUsage(world, testWallet(), sellers[2]!.wallet, 100_000n, [OTHER_MODEL])
+  const priced = sellers[1]!
+  // `priced` gets 100% of its own settled volume from MODEL, while another seller dominates network volume on OTHER_MODEL.
+  await settleUsage(world, testWallet(), priced.wallet, 100_000n, [MODEL])
+  await settleUsage(world, testWallet(), sellers[2]!.wallet, 2_000_000n, [OTHER_MODEL])
   const previous = await suite.registry.currentEpoch()
   await warpTo(provider, Number(await suite.registry.epochStartTime(previous + 1n)) + 2 * GRACE_SECONDS)
   const epoch = previous + 1n
-  const priced = sellers[1]!
   const now = await chainTime(provider)
   const runId = `v2-price-alone-${epoch}`
   await writeRun(a1, runId, epoch, [], now, {
@@ -513,17 +520,18 @@ async function standaloneExcessivePriceScenario(world: World): Promise<void> {
 }
 
 /**
- * The model was more than 10% of last epoch's settled volume. A seller that the audit skipped for its price, at ten
- * times the reference, is a price-only billing row: observed while the owner keeps bit 4 observe-only (its default is a
- * 50% penalty), then a FAULT from two auditors once the owner sets a 100% penalty, which takes every incentive and sets
- * the fault flag.
+ * `MODEL` made up more than 20% of the overpriced seller's own settled volume last epoch (even though it is under 10%
+ * network-wide). That seller — skipped by the audit for its price, at ten times the reference — is a price-only billing
+ * row: observed while the owner keeps bit 4 observe-only (its default is a 50% penalty), then a FAULT from two auditors
+ * once the owner sets a 100% penalty, which takes every incentive and sets the fault flag.
  */
 async function excessivePriceScenario(world: World): Promise<void> {
   const { suite, sellers, auditors } = world
   const [a1, a2, a3] = auditors as [Auditor, Auditor, Auditor]
-  // Last epoch: the model is most of the settled volume.
-  await settleUsage(world, testWallet(), sellers[0]!.wallet, 900_000n, [MODEL])
-  await settleUsage(world, testWallet(), sellers[2]!.wallet, 100_000n, [OTHER_MODEL])
+  const priced = sellers[1]!
+  // Last epoch: `priced` had >20% of its own settled volume on MODEL (100% here), while network volume is mostly OTHER_MODEL.
+  await settleUsage(world, testWallet(), priced.wallet, 100_000n, [MODEL])
+  await settleUsage(world, testWallet(), sellers[2]!.wallet, 2_000_000n, [OTHER_MODEL])
   const previous = await suite.registry.currentEpoch()
   await warpTo(world.provider, Number(await suite.registry.epochStartTime(previous + 1n)) + 2 * GRACE_SECONDS)
   const epoch = await suite.registry.currentEpoch()
@@ -532,7 +540,6 @@ async function excessivePriceScenario(world: World): Promise<void> {
   await setBillingCheck(world, BILLING_CHECK.EXCESSIVE_PRICE, true, 0)
 
   const reference = referenceFixture(MODEL, 20)
-  const priced = sellers[1]!
   const run = async (auditor: Auditor, runId: string, at: number) => {
     const carrier: FixtureAudit = { agentId: String(sellers[0]!.agentId), seller: sellers[0]!.wallet, model: MODEL, service: MODEL, verdict: 'SAME', reference }
     carrier.billing = await signedBilling({ audit: carrier, behaviour: HONEST })
@@ -923,10 +930,12 @@ async function rewardsScenario(world: World): Promise<void> {
  * fresh for each auditor; a clean seller's input overhead check passes too.
  */
 async function billingPlan(sellers: World['sellers'], reference: FixtureAudit['reference'], auditor: Auditor): Promise<FixtureAudit[]> {
-  const shapes: Array<{ verdict: FixtureAudit['verdict']; behaviour: MockSellerBehaviour; paidPercent?: bigint; clean: boolean }> = [
+  // The output-inflating Chat seller has a thinking setting: Chat output is judged only on calls that carry one.
+  const suppressed = { suppression: { overrides: { reasoning_effort: 'none' } }, unsuppressed: false }
+  const shapes: Array<{ verdict: FixtureAudit['verdict']; behaviour: MockSellerBehaviour; paidPercent?: bigint; thinking?: typeof suppressed; clean: boolean }> = [
     { verdict: 'SAME', behaviour: HONEST, clean: true },
     { verdict: 'DIFF', behaviour: { ...HONEST, inflateInput: 1_500, inflateFrom: 2 }, clean: false },
-    { verdict: 'DIFF', behaviour: { protocols: ['openai-chat-completions'], cache: 'exact', inflateOutputTo: 30 }, clean: false },
+    { verdict: 'DIFF', behaviour: { protocols: ['openai-chat-completions'], cache: 'exact', inflateOutputTo: 30 }, thinking: suppressed, clean: false },
     { verdict: 'DIFF', behaviour: { ...HONEST, cache: 'blind' }, clean: false },
     { verdict: 'SAME', behaviour: HONEST, paidPercent: 139n, clean: true },
     { verdict: 'DIFF', behaviour: HONEST, clean: true },
@@ -938,7 +947,9 @@ async function billingPlan(sellers: World['sellers'], reference: FixtureAudit['r
       agentId: String(seller.agentId), seller: seller.wallet, model: MODEL, service: MODEL, verdict: shape.verdict, reference,
       ...(index === 5 ? { questionsVerdict: 'DIFF' as const } : index > 0 && index < 4 ? { questionsVerdict: 'SAME' as const } : {}),
     }
-    audit.billing = await signedBilling({ audit, behaviour: shape.behaviour, ...(shape.paidPercent ? { paidPercent: shape.paidPercent } : {}) })
+    audit.billing = await signedBilling({
+      audit, behaviour: shape.behaviour, ...(shape.paidPercent ? { paidPercent: shape.paidPercent } : {}), ...(shape.thinking ? { thinking: shape.thinking } : {}),
+    })
     if (shape.clean) audit.inputOverhead = await signedInputOverhead({ audit, auditor: auditor.wallet, overhead: 0 })
     audits.push(audit)
   }

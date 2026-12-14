@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { encodeMetadata, getServiceMetadataId, type VerificationV2Suite } from '@antseed/node/payments'
-import type { Provider } from 'ethers'
+import { getAddress, type Provider } from 'ethers'
 import type { ChannelSettledLog } from '../../usage-share.js'
 import { previousEpochVolume, settledVolumeCachePath, type SettledVolumeCacheV1 } from './judge-epoch.js'
 
@@ -46,14 +46,18 @@ test('a finished epoch\'s settled volume is read once, then served from its cach
   assert.deepEqual(scans, [[500, 599], [300, 499]])
   assert.equal(first!.volume.total, 600n)
   const file = JSON.parse(await readFile(settledVolumeCachePath(cacheDir, 31337n, CHANNELS, 5n), 'utf8')) as SettledVolumeCacheV1
+  assert.equal(file.version, 3)
   assert.equal(file.kind, 'antseed-verifier-settled-volume')
   assert.equal(file.total, '600')
+  assert.equal(file.bySeller[getAddress(SELLER)]?.total, '600')
 
   scans.length = 0
   const again = await read()
   assert.equal(again!.cached, true)
   assert.equal(again!.volume.total, 600n)
   assert.deepEqual([...again!.volume.byService], [...first!.volume.byService])
+  assert.equal(again!.volume.bySeller.get(getAddress(SELLER))?.total, 600n)
+  assert.equal(again!.volume.bySeller.get(getAddress(SELLER))?.byService.get(getServiceMetadataId('example-model').toLowerCase()), 600n)
   assert.deepEqual(scans, [], 'the cached epoch is not scanned again')
 
   // Another chain or channels contract is another key.

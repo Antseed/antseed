@@ -233,6 +233,20 @@ export function channelPredecessors(
 }
 
 /**
+ * Everything settled in `[fromBlock, toBlock]` per seller: the sum of each seller's settlements'
+ * `delta`, including spend no service can be credited with.
+ */
+export function settledTotalBySeller(logs: readonly ChannelSettledLog[], window: { fromBlock: number; toBlock: number }): Map<string, bigint> {
+  const totals = new Map<string, bigint>()
+  for (const log of logs) {
+    if (log.blockNumber < window.fromBlock || log.blockNumber > window.toBlock) continue
+    const seller = getAddress(log.seller)
+    totals.set(seller, (totals.get(seller) ?? 0n) + log.delta)
+  }
+  return totals
+}
+
+/**
  * Everything settled in `[fromBlock, toBlock]`: the sum of the settlements' `delta`, including what no service can be
  * credited with (metadata that does not decode, spend the metadata does not attribute).
  */
@@ -242,69 +256,126 @@ export function settledTotal(logs: readonly ChannelSettledLog[], window: { fromB
     .reduce((sum, log) => sum + log.delta, 0n)
 }
 
-/**
- * Settled volume per metadata service id over every seller, from per-seller revenue, and the total: `total` when given
- * (the settled deltas, `settledTotal`), else the sum of the revenue.
- */
-export function settledVolume(revenue: ReadonlyMap<string, ReadonlyMap<string, bigint>>, total?: bigint): { byService: Map<string, bigint>; total: bigint } {
-  const byService = new Map<string, bigint>()
-  let attributed = 0n
-  for (const services of revenue.values()) {
-    for (const [serviceId, amount] of services) {
-      byService.set(serviceId, (byService.get(serviceId) ?? 0n) + amount)
-      attributed += amount
-    }
-  }
-  return { byService, total: total ?? attributed }
+/** One seller's settled volume in an epoch: per metadata service id, and across all of that seller's settlements. */
+export interface SellerSettledVolume {
+  byService: Map<string, bigint>
+  /** Every settlement `delta` for this seller in the epoch, attributed to a service or not. */
+  total: bigint
 }
 
-/** The usage share of one model: its services' settled volume over the epoch's whole settled volume. */
+/**
+ * Settled volume per metadata service id (network-wide and per seller), from per-seller revenue and totals.
+ * `total` (the settled deltas, `settledTotal`) and `sellerTotals` (`settledTotalBySeller`) preserve spend that
+ * no service could be credited with; when omitted, totals default to the sum of attributed revenue.
+ */
+export function settledVolume(
+  revenue: ReadonlyMap<string, ReadonlyMap<string, bigint>>,
+  total?: bigint,
+  sellerTotals?: ReadonlyMap<string, bigint>,
+): SettledVolume {
+  const byService = new Map<string, bigint>()
+  const bySeller = new Map<string, SellerSettledVolume>()
+  let attributed = 0n
+  const sellers = new Set<string>([...revenue.keys(), ...(sellerTotals?.keys() ?? [])])
+  for (const rawSeller of sellers) {
+    const seller = getAddress(rawSeller)
+    const services = revenue.get(rawSeller) ?? revenue.get(seller)
+    const sellerByService = new Map<string, bigint>()
+    let sellerAttributed = 0n
+    if (services) {
+      for (const [serviceId, amount] of services) {
+        sellerByService.set(serviceId, (sellerByService.get(serviceId) ?? 0n) + amount)
+        byService.set(serviceId, (byService.get(serviceId) ?? 0n) + amount)
+        sellerAttributed += amount
+        attributed += amount
+      }
+    }
+    const sellerTotal = sellerTotals?.get(rawSeller) ?? sellerTotals?.get(seller) ?? sellerAttributed
+    bySeller.set(seller, { byService: sellerByService, total: sellerTotal })
+  }
+  return { byService, total: total ?? attributed, bySeller }
+}
+
+/** The usage share of one model: its services' settled volume over the measured settled volume. */
 export interface ModelUsageShare {
   model: string
+  /** Checksummed seller address when measured against one seller's settled volume. */
+  seller?: string
   /** USDC base units settled for the model's services in the epoch. */
   modelVolume: bigint
   /** USDC base units settled in the epoch: every settlement's `delta`, attributed to a service or not. */
   totalVolume: bigint
   /** Floor of the share in bps (display only; `topUsed` decides). */
   shareBps: bigint
-  /** Strictly more than 10% of the epoch's settled volume: `10 * modelVolume > totalVolume`, exact. */
+  /** Strictly above the threshold (`> 20%` per seller for `sellerModelUsageShare`, `> 10%` network-wide for `modelUsageShare`). */
   topUsed: boolean
   /** The metadata service ids counted for the model. */
   serviceIds: string[]
 }
 
-/** The share above which a model is top-used: strictly more than 1/TOP_USED_DENOMINATOR of the volume. */
+/** The network-wide share above which a model is top-used: strictly more than 1/TOP_USED_DENOMINATOR (10%). */
 export const TOP_USED_DENOMINATOR = 10n
 
-/**
- * `model`'s share of the volume. A service counts for the model under each of its advertised names: metadata ids are
- * case-sensitive (`keccak256(serviceId.trim())`), so every spelling a seller advertises is listed.
- */
-export function modelUsageShare(
+/** The per-seller share above which a seller's model is heavily used: strictly more than 1/SELLER_TOP_USED_DENOMINATOR (20%). */
+export const SELLER_TOP_USED_DENOMINATOR = 5n
+
+function usageShareOf(
   volume: { byService: ReadonlyMap<string, bigint>; total: bigint },
   model: string,
   serviceNames: readonly string[],
+  denominator: bigint,
+  seller?: string,
 ): ModelUsageShare {
   const serviceIds = [...new Set(serviceNames.map((name) => name.trim()).filter(Boolean).map((name) => getServiceMetadataId(name).toLowerCase()))].sort()
   const modelVolume = serviceIds.reduce((sum, id) => sum + (volume.byService.get(id) ?? 0n), 0n)
   const totalVolume = volume.total
   return {
     model,
+    ...(seller ? { seller } : {}),
     modelVolume,
     totalVolume,
     shareBps: totalVolume === 0n ? 0n : (modelVolume * 10_000n) / totalVolume,
-    topUsed: totalVolume > 0n && TOP_USED_DENOMINATOR * modelVolume > totalVolume,
+    topUsed: totalVolume > 0n && denominator * modelVolume > totalVolume,
     serviceIds,
   }
+}
+
+/**
+ * `model`'s share of the network-wide volume. A service counts for the model under each of its advertised names:
+ * metadata ids are case-sensitive (`keccak256(serviceId.trim())`), so every spelling a seller advertises is listed.
+ */
+export function modelUsageShare(
+  volume: { byService: ReadonlyMap<string, bigint>; total: bigint },
+  model: string,
+  serviceNames: readonly string[],
+): ModelUsageShare {
+  return usageShareOf(volume, model, serviceNames, TOP_USED_DENOMINATOR)
+}
+
+/**
+ * `model`'s share of one seller's own settled volume in the epoch: strictly more than 20%
+ * (`SELLER_TOP_USED_DENOMINATOR * modelVolume > sellerTotalVolume`, exact). A seller with no settled volume
+ * in the epoch has `topUsed: false`.
+ */
+export function sellerModelUsageShare(
+  volume: Pick<SettledVolume, 'bySeller'>,
+  seller: string,
+  model: string,
+  serviceNames: readonly string[],
+): ModelUsageShare {
+  const checksummed = getAddress(seller)
+  const sellerVol = volume.bySeller.get(checksummed) ?? { byService: new Map<string, bigint>(), total: 0n }
+  return usageShareOf(sellerVol, model, serviceNames, SELLER_TOP_USED_DENOMINATOR, checksummed)
 }
 
 /** How far before an epoch the predecessor sweep reads by default: two weeks of blocks. */
 export const PREDECESSOR_LOOKBACK_SECONDS = 14 * 24 * 60 * 60
 
-/** An epoch's settled volume per metadata service id, and in all. */
+/** An epoch's settled volume per metadata service id (network-wide and per seller), and in all. */
 export interface SettledVolume {
   byService: Map<string, bigint>
   total: bigint
+  bySeller: Map<string, SellerSettledVolume>
 }
 
 /**
@@ -328,7 +399,11 @@ export async function readSettledVolume(input: {
     const logs = await input.scan(blocks.fromBlock, blocks.toBlock)
     const sweepFrom = Math.max(input.channelsDeployBlock, input.lookbackFromBlock)
     const lookback = logs.length === 0 || sweepFrom >= blocks.fromBlock ? [] : await input.scan(sweepFrom, blocks.fromBlock - 1)
-    return settledVolume(serviceRevenueBySeller(logs, blocks, channelPredecessors(lookback, logs, blocks.fromBlock)), settledTotal(logs, blocks))
+    return settledVolume(
+      serviceRevenueBySeller(logs, blocks, channelPredecessors(lookback, logs, blocks.fromBlock)),
+      settledTotal(logs, blocks),
+      settledTotalBySeller(logs, blocks),
+    )
   }
 
   // Stream `ChannelSettled` chunks instead of holding tens of thousands of raw ethers EventLog objects in RAM.
@@ -342,6 +417,7 @@ export async function readSettledVolume(input: {
   }
   const windowEvents: DecodedWindowSettlement[] = []
   const windowChannels = new Set<string>()
+  const sellerTotals = new Map<string, bigint>()
   let total = 0n
   const chunkOpts = {
     ...(input.chunkBlocks !== undefined ? { chunkBlocks: input.chunkBlocks } : {}),
@@ -357,15 +433,17 @@ export async function readSettledVolume(input: {
         if (log.blockNumber < blocks.fromBlock || log.blockNumber > blocks.toBlock) continue
         const parsed = CHANNEL_SETTLED_INTERFACE.parseLog({ topics: [...log.topics], data: log.data })
         if (!parsed) continue
+        const seller = getAddress(String(parsed.args[2]))
         const delta = BigInt(parsed.args[4])
         total += delta
+        sellerTotals.set(seller, (sellerTotals.get(seller) ?? 0n) + delta)
         const services = decodeSettledServices(String(parsed.args[7]))
         if (!services || services.length === 0) continue
         const channel = String(parsed.args[0]).toLowerCase()
         windowChannels.add(channel)
         windowEvents.push({
           channel,
-          seller: getAddress(String(parsed.args[2])),
+          seller,
           services,
           delta,
           blockNumber: log.blockNumber,
@@ -429,7 +507,7 @@ export async function readSettledVolume(input: {
       bySeller.set(serviceId, (bySeller.get(serviceId) ?? 0n) + earned)
     }
   }
-  return settledVolume(revenue, total)
+  return settledVolume(revenue, total, sellerTotals)
 }
 
 /** Each model's usage share in one finished epoch (`readSettledVolume`). */
