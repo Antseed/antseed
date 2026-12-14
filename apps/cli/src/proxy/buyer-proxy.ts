@@ -5837,29 +5837,32 @@ export class BuyerProxy {
           // another: only a seller that does not serve it, or a payment the buyer could
           // not make (both before the operation runs), lets another seller take it. A 429
           // may come from the seller's API after a partial run, so it is returned too.
-          if (dataCallUnsafeToRetry && !result.modelNotFound && !isBuyerFault(result)) {
-            // It still counts against the seller like any failed attempt, and a long
-            // retry-after still sends later calls to other sellers first.
-            if (result.statusCode === 429) {
+          const buyerFault = isBuyerFault(result)
+          const stopAfterAttempt = dataCallUnsafeToRetry && !result.modelNotFound && !buyerFault
+          // A failed attempt counts against its seller, unless the buyer, a payment or a stale
+          // catalog entry failed it. A 429 the call stops on is not recorded as a failure, but its
+          // long retry-after still sends later calls to other sellers first.
+          let failure: FailedAttempt | null = null
+          if (!buyerFault && !result.modelNotFound && result.statusCode !== 402) {
+            if (stopAfterAttempt && result.statusCode === 429) {
               const askedMs = retryAfterMs(result.responseHeaders, this._now())
               if (askedMs !== null && askedMs > MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS) this._rememberRateLimited(rateLimitKey, askedMs)
-            } else if (result.statusCode !== 402) {
-              failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure: classifyFailedAttempt(result, dataCall !== null) })
+            } else {
+              failure = classifyFailedAttempt(result, dataCall !== null)
+              failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure })
             }
+          }
+          if (stopAfterAttempt) {
             countFailures(null)
             return result
           }
           lastRetry = result
-          if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402) {
-            const failure = classifyFailedAttempt(result, dataCall !== null)
-            failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure })
-            if (!failure.sellerOnly && result.statusCode !== 429) {
-              comparisonUsed = true
-              log(`Peer ${selected.peer.peerId.slice(0, 12)}... ${failure.description}; asking one more seller.`)
-              break
-            }
+          if (failure && !failure.sellerOnly && result.statusCode !== 429) {
+            comparisonUsed = true
+            log(`Peer ${selected.peer.peerId.slice(0, 12)}... ${failure.description}; asking one more seller.`)
+            break
           }
-          if (isBuyerFault(result)) {
+          if (buyerFault) {
             const freeLeft = candidates.slice(index + 1).some(servesUnfunded)
             if (result.statusCode === 402 && freeLeft) {
               unfunded = true
