@@ -7,11 +7,14 @@ import {
 } from '../src/canonical.js';
 import {
   assessSchemaCompatibility,
+  createStreamingAdapter,
   renderRequestBodyAsOpenAIChat,
   transformRequest,
+  transformResponseWithOutcome,
   type SchemaProblem,
 } from '../src/index.js';
 import { isOpenAIStrictSchema } from '../src/openai-json-schema.js';
+import { parseSseBuffer } from '../src/utils.js';
 
 const CHAT = 'openai-chat-completions';
 const RESPONSES = 'openai-responses';
@@ -115,12 +118,10 @@ describe('function strictness', () => {
     expect(translate(MESSAGES, CHAT, { tools: [{ ...plain, strict: true }] }).tools).toEqual([chatTool(schema, true)]);
   });
 
-  it('uses the source tool index and distinguishes implicit strictness from optional parameters', () => {
+  it('uses the source tool index for field errors', () => {
     const parameters = { ...schema, $defs: { name: { type: 'string', pattern: '^A' } } };
     const implicit = { type: 'function', name: 'lookup', parameters };
     refused(RESPONSES, MESSAGES, { tools: [{ type: 'web_search' }, implicit] }, 'tools[1].parameters');
-    const optional = { ...implicit, parameters: { ...parameters, required: [] } };
-    expect(translate(RESPONSES, MESSAGES, { tools: [optional] }).tools[0]).not.toHaveProperty('strict');
     const nonObject = { type: 'array', items: { type: 'string' } };
     refused(CHAT, MESSAGES, { tools: [chatTool(nonObject, true)] }, 'tools[0].function.parameters');
     const composed = { ...schema, $defs: { name: { allOf: [{ type: 'string' }] } } };
@@ -233,13 +234,12 @@ describe('object roots and untyped nodes', () => {
       refused(CHAT, MESSAGES, chatFormat(rejected), 'response_format');
       refused(MESSAGES, CHAT, messagesFormat(rejected), 'output_config.format');
       refused(MESSAGES, RESPONSES, messagesFormat(rejected), 'output_config.format');
-      expect(anthropicStrictSchemaCost(rejected as Record<string, unknown>) === null || rejected.type !== 'object').toBe(true);
       expect(isOpenAIStrictSchema(rejected as Record<string, unknown>)).toBe(false);
     }
     expect(anthropicStrictSchemaCost(untyped)).toBeNull();
-    // Responses infers no strictness for a function it cannot enforce.
+    // Responses would enforce a function without `strict`, which strict mode cannot do here.
     const body = { tools: [{ type: 'function', name: 'lookup', parameters: untyped }] };
-    expect(translate(RESPONSES, CHAT, body).tools[0].function).not.toHaveProperty('strict');
+    refused(RESPONSES, CHAT, body, 'tools[0].parameters');
   });
 
   it('refuses non-object tool schemas for Messages instead of injecting an object type', () => {
@@ -332,6 +332,225 @@ describe('OpenAI strict schemas', () => {
     for (const [key, value] of Object.entries(keywords)) {
       expect(isOpenAIStrictSchema(object({ a: { type: 'string', [key]: value } }))).toBe(false);
       refused(MESSAGES, CHAT, messagesFormat(object({ a: { type: 'string', [key]: value } })), 'output_config.format');
+    }
+  });
+});
+
+describe('Responses default strictness', () => {
+  const loose = {
+    type: 'object', required: ['city'],
+    properties: { city: { type: 'string' }, note: { type: 'object', properties: { text: { type: 'string' } } } },
+  };
+  const strictLoose = {
+    ...loose, additionalProperties: false, required: ['city', 'note'],
+    properties: { ...loose.properties, note: { ...loose.properties.note, additionalProperties: false, required: ['text'] } },
+  };
+  const fn = (parameters: object, strict?: boolean) => ({ type: 'function', name: 'lookup', parameters, ...(strict === undefined ? {} : { strict }) });
+
+  it('sends a tool without strict as strict to Chat and Messages, as Responses would enforce it', () => {
+    expect(translate(RESPONSES, CHAT, { tools: [fn(loose)] }).tools).toEqual([chatTool(strictLoose, true)]);
+    expect(translate(RESPONSES, MESSAGES, { tools: [fn(loose)] }).tools).toEqual([{ name: 'lookup', input_schema: strictLoose, strict: true }]);
+  });
+
+  it('checks the strict schema against Messages limits', () => {
+    const constrained = { ...loose, properties: { ...loose.properties, city: { type: 'string', pattern: '^A' } } };
+    expect(translate(RESPONSES, CHAT, { tools: [fn(constrained)] }).tools[0].function)
+      .toMatchObject({ strict: true, parameters: { additionalProperties: false, required: ['city', 'note'] } });
+    refused(RESPONSES, MESSAGES, { tools: [fn(constrained)] }, 'tools[0].parameters');
+  });
+
+  it('refuses a tool without strict that strict mode cannot enforce instead of sending it best effort', () => {
+    for (const parameters of [object({ x: {} }), { ...loose, additionalProperties: true },
+      object({ x: { type: 'string', default: 'x' } }), { ...loose, required: ['ghost'] }]) {
+      for (const to of [CHAT, MESSAGES] as const) refused(RESPONSES, to, { tools: [{ type: 'web_search' }, fn(parameters)] }, 'tools[1].parameters');
+      expect(translate(RESPONSES, RESPONSES, { tools: [fn(parameters)] })).toEqual({ tools: [fn(parameters)] });
+      expect(translate(RESPONSES, CHAT, { tools: [fn(parameters, false)] }).tools).toEqual([chatTool(parameters, false)]);
+      expect(translate(RESPONSES, MESSAGES, { tools: [fn(parameters, false)] }).tools[0]).toMatchObject({ input_schema: parameters, strict: false });
+    }
+  });
+});
+
+describe('parallel tool calls', () => {
+  const strictFunction = { type: 'function', ...tool, strict: true };
+  const strictChatTool = chatTool(schema, true);
+
+  it('keeps the setting between Chat and Responses, and only beside tools', () => {
+    for (const parallel of [false, true]) {
+      expect(translate(RESPONSES, CHAT, { tools: [strictFunction], parallel_tool_calls: parallel }).parallel_tool_calls).toBe(parallel);
+      expect(translate(CHAT, RESPONSES, { tools: [strictChatTool], parallel_tool_calls: parallel }).parallel_tool_calls).toBe(parallel);
+    }
+    expect(translate(RESPONSES, CHAT, { tools: [], parallel_tool_calls: false })).not.toHaveProperty('parallel_tool_calls');
+    expect(translate(CHAT, RESPONSES, { messages: [], parallel_tool_calls: false })).not.toHaveProperty('parallel_tool_calls');
+  });
+
+  it('turns the opt-out into disable_parallel_tool_use on every Messages tool choice but none', () => {
+    const cases: Array<[unknown, unknown]> = [
+      [undefined, { type: 'auto', disable_parallel_tool_use: true }],
+      ['auto', { type: 'auto', disable_parallel_tool_use: true }],
+      ['required', { type: 'any', disable_parallel_tool_use: true }],
+      [{ type: 'function', function: { name: 'lookup' } }, { type: 'tool', name: 'lookup', disable_parallel_tool_use: true }],
+      ['none', { type: 'none' }],
+    ];
+    for (const [choice, expected] of cases) {
+      expect(translate(CHAT, MESSAGES, { tools: [strictChatTool], tool_choice: choice, parallel_tool_calls: false }).tool_choice).toEqual(expected);
+    }
+    expect(translate(RESPONSES, MESSAGES, { tools: [strictFunction], tool_choice: { type: 'function', name: 'lookup' }, parallel_tool_calls: false }).tool_choice)
+      .toEqual({ type: 'tool', name: 'lookup', disable_parallel_tool_use: true });
+    expect(translate(RESPONSES, MESSAGES, { tools: [strictFunction], parallel_tool_calls: true })).not.toHaveProperty('tool_choice');
+  });
+
+  it('carries disable_parallel_tool_use from Messages to both OpenAI APIs', () => {
+    const body = { tools: [{ name: 'lookup', input_schema: schema, strict: true }], tool_choice: { type: 'any', disable_parallel_tool_use: true } };
+    for (const to of [CHAT, RESPONSES] as const) {
+      expect(translate(MESSAGES, to, body)).toMatchObject({ tool_choice: 'required', parallel_tool_calls: false });
+    }
+  });
+});
+
+describe('refusals', () => {
+  const REFUSAL = 'I cannot help with that.';
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  type Json = Record<string, any>;
+  const events = (sse: string): Json[] => parseSseBuffer(sse).events.filter((e) => e.data !== '[DONE]').map((e) => JSON.parse(e.data));
+
+  /** A whole answer translated to another API, as JSON or, asked for as a stream, as its events. */
+  function answer(from: LlmProtocol, to: LlmProtocol, body: Json, streamRequested = false) {
+    const result = transformResponseWithOutcome(
+      { requestId: 'r', statusCode: 200, headers: {}, body: encoder.encode(JSON.stringify(body)) },
+      { from, to, streamRequested },
+    );
+    const text = decoder.decode(result?.response.body);
+    return { noAnswer: result?.noAnswer, json: streamRequested ? {} : JSON.parse(text) as Json, events: streamRequested ? events(text) : [] };
+  }
+
+  /** A stream translated to another API: its events and how it ended. */
+  function stream(from: LlmProtocol, to: LlmProtocol, sse: string) {
+    const adapter = createStreamingAdapter({ from, to });
+    const out = adapter?.adaptChunk({ requestId: 'r', data: encoder.encode(sse), done: true }) ?? [];
+    return { outcome: adapter?.outcome?.(), events: events(out.map((chunk) => decoder.decode(chunk.data)).join('')) };
+  }
+
+  const responsesBody = {
+    id: 'resp_1', object: 'response', model: 'example-model', status: 'completed', output_text: '',
+    output: [{ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'refusal', refusal: REFUSAL }] }],
+  };
+  const chatBody = {
+    id: 'chatcmpl-1', object: 'chat.completion', model: 'example-model',
+    choices: [{ index: 0, message: { role: 'assistant', content: null, refusal: REFUSAL }, finish_reason: 'stop' }],
+  };
+  const messagesBody = {
+    id: 'msg_1', type: 'message', role: 'assistant', model: 'example-model',
+    content: [{ type: 'text', text: REFUSAL }], stop_reason: 'refusal', usage: { input_tokens: 1, output_tokens: 1 },
+  };
+  const chatChunk = (delta: Json, finishReason: string | null = null) =>
+    `data: ${JSON.stringify({ id: 'chatcmpl-1', model: 'example-model', choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`;
+  const chatStream = chatChunk({ role: 'assistant' }) + chatChunk({ refusal: 'I cannot ' }) + chatChunk({ refusal: 'help with that.' })
+    + chatChunk({}, 'stop') + 'data: [DONE]\n\n';
+  const responsesEvent = (data: Json) => `event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`;
+  /** `true` streams the refusal as a delta; a string streams that delta and ends with that prefix on the refusal. */
+  const responsesStream = (deltas: boolean | string) => {
+    const prefix = typeof deltas === 'string' ? deltas : '';
+    const message = { ...responsesBody.output[0], content: [{ type: 'refusal', refusal: prefix + REFUSAL }] };
+    return [
+      responsesEvent({ type: 'response.created', response: { id: 'resp_1', model: 'example-model', status: 'in_progress', output: [] } }),
+      ...(deltas ? [
+        responsesEvent({ type: 'response.output_item.added', output_index: 0, item: { type: 'message', id: 'msg_1', role: 'assistant', content: [] } }),
+        responsesEvent({ type: 'response.refusal.delta', output_index: 0, item_id: 'msg_1', content_index: 0, delta: deltas === true ? REFUSAL : deltas }),
+      ] : []),
+      responsesEvent({ type: 'response.completed', response: { ...responsesBody, output: [message] } }),
+    ].join('');
+  };
+  const chatContent = (chunks: Json[]) => chunks.map((chunk) => chunk.choices?.[0]?.delta?.content ?? '').join('');
+  const chatRefusal = (chunks: Json[]) => chunks.map((chunk) => chunk.choices?.[0]?.delta?.refusal ?? '').join('');
+  const stopReason = (messagesEvents: Json[]) => messagesEvents.find((event) => event.type === 'message_delta')?.delta.stop_reason;
+  const refusalMessage = { type: 'message', role: 'assistant', content: [{ type: 'refusal', refusal: REFUSAL }] };
+
+  it('keeps a refusal out of Chat content, buffered and streamed', () => {
+    for (const [from, body, finishReason] of [[RESPONSES, responsesBody, 'stop'], [MESSAGES, messagesBody, 'content_filter']] as const) {
+      const buffered = answer(from, CHAT, body);
+      expect(buffered.json.choices[0]).toMatchObject({ message: { content: null, refusal: REFUSAL }, finish_reason: finishReason });
+      expect(buffered.noAnswer).toBe(false);
+      const chunks = answer(from, CHAT, body, true).events;
+      expect(chunks[0].choices[0].delta).toEqual({ role: 'assistant', content: '' });
+      expect([chatContent(chunks), chatRefusal(chunks)]).toEqual(['', REFUSAL]);
+    }
+    // Deltas, the terminal response alone, and a whitespace delta the terminal refusal repeats.
+    for (const deltas of [true, false, ' ']) {
+      const streamed = stream(RESPONSES, CHAT, responsesStream(deltas));
+      expect([chatContent(streamed.events), chatRefusal(streamed.events), streamed.outcome])
+        .toEqual(['', deltas === ' ' ? ` ${REFUSAL}` : REFUSAL, 'completed']);
+    }
+  });
+
+  it('ends a streamed Messages refusal with content_filter', () => {
+    const messagesStream = [
+      { type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'example-model', content: [], usage: { input_tokens: 1, output_tokens: 0 } } },
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: REFUSAL } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'refusal', stop_sequence: null }, usage: { output_tokens: 1 } },
+      { type: 'message_stop' },
+    ].map(responsesEvent).join('');
+    const chat = stream(MESSAGES, CHAT, messagesStream).events;
+    expect(chat.map((chunk) => chunk.choices?.[0]?.finish_reason).filter(Boolean)).toEqual(['content_filter']);
+    expect(stream(MESSAGES, RESPONSES, messagesStream).events.at(-1)).toMatchObject({
+      type: 'response.incomplete',
+      response: { status: 'incomplete', incomplete_details: { reason: 'content_filter' } },
+    });
+  });
+
+  it('keeps text and refusal as separate Responses parts in their order, buffered and streamed', () => {
+    const content = [{ type: 'output_text', text: 'Partly.', annotations: [] }, { type: 'refusal', refusal: REFUSAL }];
+    const body = { ...chatBody, choices: [{ index: 0, message: { role: 'assistant', content: 'Partly.', refusal: REFUSAL }, finish_reason: 'stop' }] };
+    const done = { output: [{ type: 'message', content }], output_text: 'Partly.' };
+    expect(answer(CHAT, RESPONSES, body).json).toMatchObject(done);
+    const sse = chatChunk({ role: 'assistant' }) + chatChunk({ content: 'Partly.' }) + chatChunk({ refusal: REFUSAL }) + chatChunk({}, 'stop') + 'data: [DONE]\n\n';
+    for (const replayed of [answer(CHAT, RESPONSES, body, true).events, stream(CHAT, RESPONSES, sse).events]) {
+      expect(replayed.filter((event) => event.type === 'response.content_part.added').map((event) => [event.content_index, event.part.type]))
+        .toEqual([[0, 'output_text'], [1, 'refusal']]);
+      expect(replayed.at(-1)).toMatchObject({ type: 'response.completed', response: done });
+    }
+  });
+
+  it('keeps a refusal out of Responses output_text, buffered and streamed', () => {
+    for (const [from, body, status] of [[CHAT, chatBody, 'completed'], [MESSAGES, messagesBody, 'incomplete']] as const) {
+      const buffered = answer(from, RESPONSES, body);
+      expect(buffered.json).toMatchObject({ status, output: [refusalMessage], output_text: '' });
+      expect(buffered.noAnswer).toBe(false);
+      const replayed = answer(from, RESPONSES, body, true).events;
+      expect(replayed.find((event) => event.type === 'response.refusal.done')).toMatchObject({ refusal: REFUSAL });
+      expect(replayed.at(-1)).toMatchObject({ type: `response.${status}`, response: { output: [refusalMessage], output_text: '' } });
+    }
+    const streamed = stream(CHAT, RESPONSES, chatStream);
+    expect(streamed.outcome).toBe('completed');
+    expect(streamed.events.some((event) => event.type === 'response.output_text.delta')).toBe(false);
+    expect(streamed.events.filter((event) => event.type === 'response.refusal.delta').map((event) => event.delta).join('')).toBe(REFUSAL);
+    expect(streamed.events.find((event) => event.type === 'response.content_part.added')?.part).toEqual({ type: 'refusal', refusal: '' });
+    expect(streamed.events.at(-1)).toMatchObject({ type: 'response.completed', response: { output: [refusalMessage], output_text: '' } });
+  });
+
+  it('ends a refusal translated to Messages with the refusal stop reason', () => {
+    for (const [from, body] of [[CHAT, chatBody], [RESPONSES, responsesBody]] as const) {
+      expect(answer(from, MESSAGES, body).json).toMatchObject({ content: [{ type: 'text', text: REFUSAL }], stop_reason: 'refusal' });
+      expect(stopReason(answer(from, MESSAGES, body, true).events)).toBe('refusal');
+    }
+    expect(stopReason(stream(CHAT, MESSAGES, chatStream).events)).toBe('refusal');
+    expect(stopReason(stream(RESPONSES, MESSAGES, responsesStream(true)).events)).toBe('refusal');
+  });
+
+  it('lets the output limit and tool calls outrank a refusal when ending a Messages answer', () => {
+    const call = { id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{}' } };
+    for (const [finishReason, toolCalls, expected] of [['length', [], 'max_tokens'], ['tool_calls', [call], 'tool_use']] as const) {
+      const message = { role: 'assistant', content: null, refusal: REFUSAL, ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}) };
+      const body = { ...chatBody, choices: [{ index: 0, message, finish_reason: finishReason }] };
+      expect(answer(CHAT, MESSAGES, body).json.stop_reason).toBe(expected);
+      expect(stopReason(answer(CHAT, MESSAGES, body, true).events)).toBe(expected);
+      const sse = chatChunk({ role: 'assistant' }) + chatChunk({ refusal: REFUSAL })
+        + toolCalls.map((toolCall, index) => chatChunk({ tool_calls: [{ index, ...toolCall }] })).join('')
+        + chatChunk({}, finishReason) + 'data: [DONE]\n\n';
+      expect(stopReason(stream(CHAT, MESSAGES, sse).events)).toBe(expected);
     }
   });
 });

@@ -3,12 +3,11 @@ import {
   endsWithMessagesAssistant,
   messagesOutputFormats,
   messagesToolSchema,
-  normalizeAnthropicMessagesRequestBody,
-  normalizeOpenAIChatRequestBody,
-  normalizeOpenAIResponsesRequestBody,
+  openAIResponseFormat,
+  REQUEST_NORMALIZERS,
   type CanonicalLlmRequest,
 } from './canonical.js';
-import { isOpenAIStrictSchema, isSchemaObject } from './openai-json-schema.js';
+import { isOpenAIStrictSchema } from './openai-json-schema.js';
 import type { ServiceApiProtocol } from './types.js';
 
 export type SchemaProblem = { param: string; message: string };
@@ -26,9 +25,7 @@ export function assessSchemaCompatibility(
 ): SchemaProblem | null {
   if (from === to || (to !== CHAT && to !== RESPONSES && to !== MESSAGES)) return null;
   if (!body.tools && !body.response_format && !body.text && !body.output_config && !body.output_format) return null;
-  const normalize = from === CHAT ? normalizeOpenAIChatRequestBody
-    : from === RESPONSES ? normalizeOpenAIResponsesRequestBody
-    : from === MESSAGES ? normalizeAnthropicMessagesRequestBody : null;
+  const normalize = REQUEST_NORMALIZERS[from];
   return normalize ? assessCanonicalSchemas(body, normalize(body), from, to) : null;
 }
 
@@ -51,12 +48,15 @@ export function assessCanonicalSchemas(
     return { param: messagesFormat.param, message: 'A Messages output format requires a json_schema type and a schema object.' };
   }
   if (!request.responseFormat && from !== MESSAGES) {
-    const format = from === CHAT ? body.response_format : isSchemaObject(body.text) ? body.text.format : undefined;
-    if (isSchemaObject(format) && format.type === 'json_schema') {
-      const fields = from === CHAT ? format.json_schema : format;
-      if (isSchemaObject(fields) && fields.strict === true) {
-        return { param: from === CHAT ? 'response_format' : 'text.format', message: 'Strict JSON output requires a schema object.' };
-      }
+    const format = openAIResponseFormat(body, from);
+    if (format?.type === 'json_schema' && format.fields?.strict === true) {
+      return { param: from === CHAT ? 'response_format' : 'text.format', message: 'Strict JSON output requires a schema object.' };
+    }
+  }
+  // Responses enforces an omitted `strict` and never falls back to best effort.
+  for (const tool of request.tools ?? []) {
+    if (tool.strictIncompatible) {
+      return { param: `tools[${tool.sourceIndex}].parameters`, message: 'Responses makes this tool strict by default, and strict mode cannot enforce its schema.' };
     }
   }
   // Both OpenAI endpoints use the same schema dialect. Keep even unfamiliar keywords intact.
@@ -89,10 +89,10 @@ export function assessCanonicalSchemas(
     const problem = check(format.schema, param);
     if (problem) return problem;
   }
-  for (const [index, tool] of (request.tools ?? []).entries()) {
+  for (const tool of request.tools ?? []) {
     const field = from === CHAT ? 'function.parameters' : from === RESPONSES ? 'parameters' : 'input_schema';
     const schema = to === MESSAGES ? messagesToolSchema(tool.parameters) : tool.parameters;
-    const param = `tools[${tool.sourceIndex ?? index}].${field}`;
+    const param = `tools[${tool.sourceIndex}].${field}`;
     if (to === MESSAGES && schema.type !== 'object') {
       return { param, message: 'Anthropic Messages requires an object schema for tool inputs.' };
     }

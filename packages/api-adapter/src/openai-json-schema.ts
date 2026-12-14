@@ -1,41 +1,12 @@
-type Schema = Record<string, unknown>;
+import {
+  declaresShape,
+  isSchemaObject,
+  MAX_SCHEMA_TRAVERSAL_DEPTH,
+  schemaDefinitions,
+  schemaTypeNames,
+  type Schema,
+} from './json-schema.js';
 
-export function isSchemaObject(value: unknown): value is Schema {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-export const SCHEMA_TYPES = new Set(['object', 'array', 'string', 'number', 'integer', 'boolean', 'null']);
-
-/** A node without any of these accepts every value, which no strict mode can enforce. */
-export function declaresShape(node: Schema): boolean {
-  return ['type', '$ref', 'anyOf', 'oneOf', 'allOf', 'enum', 'const'].some(key => node[key] !== undefined);
-}
-
-/** Declared type names, or null when `type` is malformed. An absent type gives no names. */
-export function schemaTypeNames(node: Schema): string[] | null {
-  if (node.type === undefined) return [];
-  const names: unknown[] = Array.isArray(node.type) ? node.type : [node.type];
-  if (!names.length || !names.every(name => typeof name === 'string' && SCHEMA_TYPES.has(name))) return null;
-  return names as string[];
-}
-
-/** Root definitions keyed by the local reference that points at them, or null when malformed. */
-export function schemaDefinitions(root: Schema): Map<string, Schema> | null {
-  const definitions = new Map<string, Schema>();
-  for (const key of ['$defs', 'definitions']) {
-    const entries = root[key];
-    if (entries === undefined) continue;
-    if (!isSchemaObject(entries)) return null;
-    for (const [name, entry] of Object.entries(entries)) {
-      if (!isSchemaObject(entry)) return null;
-      definitions.set(`#/${key}/${name.replace(/~/g, '~0').replace(/\//g, '~1')}`, entry);
-    }
-  }
-  return definitions;
-}
-
-/** Bounds recursion through deeply nested request bodies and chains of references. */
-export const MAX_SCHEMA_TRAVERSAL_DEPTH = 128;
 const MAX_OBJECT_DEPTH = 10;
 // JSON Schema keywords OpenAI strict mode rejects. Unfamiliar extension keywords stay allowed.
 const unsupported = new Set([
@@ -47,8 +18,8 @@ const unsupported = new Set([
   '$dynamicRef', '$dynamicAnchor',
 ]);
 
-/** Responses tries strict validation by default for compatible function definitions. The
- * same constraints apply when carrying a Messages guarantee to either OpenAI endpoint. */
+/** What OpenAI strict mode can enforce. Responses makes a function strict unless it sets `strict: false`
+ * and never falls back to best effort; carrying a Messages guarantee to either OpenAI endpoint needs the same. */
 export function isOpenAIStrictSchema(root: Schema): boolean {
   if (root.type !== 'object' || root.anyOf !== undefined) return false;
   const definitions = schemaDefinitions(root);
@@ -117,4 +88,32 @@ export function isOpenAIStrictSchema(root: Schema): boolean {
     if (unused === null || unused > MAX_OBJECT_DEPTH) return false;
   }
   return true;
+}
+
+/** Responses defaults an omitted function `strict` to true and fills in what strict mode needs:
+ * `additionalProperties: false` and every property required. Anything else stays as written, so a
+ * schema strict mode still cannot enforce gives null. The input is never mutated. */
+export function normalizeResponsesStrictSchema(root: Schema): Schema | null {
+  function normalize(node: unknown, depth: number): unknown {
+    if (!isSchemaObject(node) || depth > MAX_SCHEMA_TRAVERSAL_DEPTH) return node;
+    const out: Schema = { ...node };
+    for (const key of ['$defs', 'definitions', 'properties']) {
+      const entries = node[key];
+      if (!isSchemaObject(entries)) continue;
+      out[key] = Object.fromEntries(Object.entries(entries).map(([name, entry]) => [name, normalize(entry, depth + 1)]));
+    }
+    if (node.items !== undefined) out.items = normalize(node.items, depth + 1);
+    if (Array.isArray(node.anyOf)) out.anyOf = node.anyOf.map(part => normalize(part, depth + 1));
+    const names = schemaTypeNames(node) ?? [];
+    if (!names.includes('object') && node.properties === undefined && node.required === undefined) return out;
+    if (node.additionalProperties === undefined) out.additionalProperties = false;
+    const { properties, required } = node;
+    if (isSchemaObject(properties) && (required === undefined || (Array.isArray(required)
+      && required.every(name => typeof name === 'string' && Object.hasOwn(properties, name))))) {
+      out.required = Object.keys(properties);
+    }
+    return out;
+  }
+  const normalized = normalize(root, 0);
+  return isSchemaObject(normalized) && isOpenAIStrictSchema(normalized) ? normalized : null;
 }

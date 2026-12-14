@@ -138,8 +138,8 @@ describe('Responses request sent to a chat model', () => {
     const body = toChat({ input: [user('Hi.')], tools: [EXEC_TOOL, finalAnswer] });
 
     expect(body.tools).toEqual([
-      { type: 'function', function: { name: 'run', description: 'Run a command', parameters: { type: 'object' } } },
-      { type: 'function', function: { name: 'final_answer', description: 'Report the result', parameters: { type: 'object' } } },
+      { type: 'function', function: { name: 'run', description: 'Run a command', parameters: { type: 'object', additionalProperties: false }, strict: true } },
+      { type: 'function', function: { name: 'final_answer', description: 'Report the result', parameters: { type: 'object', additionalProperties: false }, strict: true } },
     ]);
   });
 });

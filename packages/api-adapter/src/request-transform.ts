@@ -1,8 +1,6 @@
 import type { SerializedHttpRequest, ServiceApiProtocol } from './types.js';
 import {
-  normalizeAnthropicMessagesRequestBody,
-  normalizeOpenAIChatRequestBody,
-  normalizeOpenAIResponsesRequestBody,
+  REQUEST_NORMALIZERS,
   renderCanonicalRequestToAnthropicMessagesBody,
   renderCanonicalRequestToOpenAIChatBody,
   renderCanonicalRequestToOpenAIResponsesBody,
@@ -54,17 +52,10 @@ export interface ServiceApiRequestTransformOptions {
 const CLIENT_STREAM_REQUESTED_HEADER = 'x-antseed-client-stream-requested';
 const LEGACY_RESPONSES_MESSAGE_ID_SUFFIX = '_msg_1';
 
-type RequestNormalizer = (body: Record<string, unknown>) => CanonicalLlmRequest;
 type RequestRenderer = (
   request: CanonicalLlmRequest,
   options: ServiceApiRequestTransformOptions,
 ) => Record<string, unknown>;
-
-const REQUEST_NORMALIZERS: Partial<Record<ServiceApiProtocol, RequestNormalizer>> = {
-  'anthropic-messages': normalizeAnthropicMessagesRequestBody,
-  'openai-chat-completions': normalizeOpenAIChatRequestBody,
-  'openai-responses': normalizeOpenAIResponsesRequestBody,
-};
 
 const REQUEST_RENDERERS: Partial<Record<ServiceApiProtocol, RequestRenderer>> = {
   'anthropic-messages': (request) => renderCanonicalRequestToAnthropicMessagesBody(request),

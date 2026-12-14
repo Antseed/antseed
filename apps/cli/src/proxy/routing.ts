@@ -14,10 +14,12 @@ import {
 } from '@antseed/node'
 import { canonicalModelKey } from '@antseed/node/model-identity'
 import {
+  assessSchemaCompatibility,
   extractRequestBodyFields,
   inferProviderDefaultServiceApiProtocols,
   isNativeVideoProtocol,
   selectTargetProtocolForRequest,
+  type SchemaProblem,
   type ServiceApiProtocol,
   type TargetProtocolSelection,
 } from './service-api-adapter.js'
@@ -96,6 +98,8 @@ export interface RoutePlanOptions {
   preferFreeRoutes?: boolean
   /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
   requiredParameters?: readonly string[]
+  /** The parsed request body: routes whose translation cannot carry its JSON output schema or strict tools are skipped. */
+  requestBody?: Record<string, unknown> | null
 }
 
 export function getExplicitProviderOverride(request: SerializedHttpRequest): string | null {
@@ -282,6 +286,7 @@ export function findFailingServiceRoutes(
   requestedService: string,
   explicitProvider: string | null,
   requiredParameters: readonly string[],
+  requestBody: Record<string, unknown> | null = null,
 ): Array<{ peerId: string; serviceId: string; health: ServiceHealth }> {
   const routes: Array<{ peerId: string; serviceId: string; health: ServiceHealth }> = []
   for (const peer of peers) {
@@ -289,7 +294,7 @@ export function findFailingServiceRoutes(
     // parameters must not hide a capable one that is failing.
     const providers = explicitProvider ? [explicitProvider] : [...new Set(peer.providers.map((provider) => provider.trim().toLowerCase()))]
     for (const provider of providers) {
-      const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, provider, { serviceFilterMode: 'lenient' })
+      const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, provider, { serviceFilterMode: 'lenient', requestBody })
       if (!plan?.serviceId) continue
       const health = providerServiceHealthFor(peer.providerServiceHealth, plan.provider, plan.serviceId)
       if (!isServiceHealthFailing(health)) continue
@@ -299,6 +304,24 @@ export function findFailingServiceRoutes(
     }
   }
   return routes
+}
+
+/**
+ * Why `peer` has no route for this request only because of its schemas: without
+ * them it would be routed, but the translation it needs would refuse them.
+ */
+export function findSchemaCompatibilityProblem(
+  peer: PeerInfo,
+  requestProtocol: ServiceApiProtocol | null,
+  requestedService: string | null,
+  explicitProvider: string | null,
+  options: RoutePlanOptions,
+): SchemaProblem | null {
+  const { requestBody, requiredParameters = [] } = options
+  if (!requestProtocol || !requestBody) return null
+  const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { ...options, requestBody: null })
+  if (!plan?.selection || findMissingRouteParameters(peer, plan, plan.serviceId ?? requestedService, requiredParameters).length > 0) return null
+  return assessSchemaCompatibility(requestBody, requestProtocol, plan.selection.targetProtocol)
 }
 
 /**
@@ -318,14 +341,26 @@ export function findFailingServiceOffers(
   ))
 }
 
+/** Drops the targets a translation would refuse for this request's schemas, so the next route is tried instead. */
+function filterSchemaCompatibleProtocols(
+  requestProtocol: ServiceApiProtocol,
+  supportedProtocols: ServiceApiProtocol[],
+  requestBody: Record<string, unknown> | null | undefined,
+): ServiceApiProtocol[] {
+  // A seller that speaks the request's protocol takes it natively, untranslated.
+  if (!requestBody || supportedProtocols.includes(requestProtocol)) return supportedProtocols
+  return supportedProtocols.filter((target) => assessSchemaCompatibility(requestBody, requestProtocol, target) === null)
+}
+
 function selectProviderByProtocol(
   candidates: string[],
   requestProtocol: ServiceApiProtocol,
   getSupportedProtocols: (provider: string) => ServiceApiProtocol[],
+  requestBody: Record<string, unknown> | null | undefined,
 ): PeerProtocolRoutePlan | null {
   let transformedFallback: PeerProtocolRoutePlan | null = null
   for (const provider of candidates) {
-    const supportedProtocols = getSupportedProtocols(provider)
+    const supportedProtocols = filterSchemaCompatibleProtocols(requestProtocol, getSupportedProtocols(provider), requestBody)
     const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols)
     if (!selection) {
       continue
@@ -435,6 +470,7 @@ function selectAdvertisedServiceByProtocol(
   voice: unknown,
   preferFreeRoutes: boolean,
   requiredParameters: readonly string[],
+  requestBody: Record<string, unknown> | null | undefined,
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
@@ -454,6 +490,7 @@ function selectAdvertisedServiceByProtocol(
       } else if (offer.protocol) {
         supportedProtocols = [offer.protocol]
       }
+      supportedProtocols = filterSchemaCompatibleProtocols(requestProtocol, supportedProtocols, requestBody)
       const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols)
       if (!selection) continue
       compatible.push({
@@ -499,7 +536,7 @@ export function resolvePeerRoutePlan(
   explicitProvider: string | null,
   options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
-  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [] } = options
+  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [], requestBody } = options
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
     .filter((provider) => provider.length > 0)
@@ -565,6 +602,7 @@ export function resolvePeerRoutePlan(
         voice,
         preferFreeRoutes,
         requiredParameters,
+        requestBody,
       )
       if (exactPlan) return exactPlan
     }
@@ -581,6 +619,7 @@ export function resolvePeerRoutePlan(
     candidates,
     requestProtocol,
     (provider) => getPeerProviderProtocols(peer, provider, requestedService, serviceFilterMode),
+    requestBody,
   )
 }
 

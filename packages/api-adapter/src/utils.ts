@@ -772,6 +772,7 @@ export function anthropicStopReasonToCanonical(stopReason: unknown): string | nu
   if (stopReason === 'end_turn') return 'stop';
   if (stopReason === 'max_tokens' || stopReason === 'model_context_window_exceeded') return 'length';
   if (stopReason === 'tool_use') return 'tool_calls';
+  if (stopReason === 'refusal') return 'content_filter';
   return stopReason;
 }
 
@@ -787,21 +788,19 @@ export function openAIResponsesUsage(usage: ReportedUsage): Record<string, unkno
   };
 }
 
-/** Extracts visible text and refusal text from a Responses message `content` array or string. */
-export function textFromResponsesContent(value: unknown): string {
-  if (typeof value === 'string') return value;
-  if (!Array.isArray(value)) return '';
-  return value
-    .filter((part): part is Record<string, unknown> => Boolean(part) && typeof part === 'object')
-    .map((part) => (
-      typeof part.text === 'string'
-        ? part.text
-        : typeof part.refusal === 'string'
-          ? part.refusal
-          : ''
-    ))
-    .filter((text) => text.length > 0)
-    .join('\n');
+/** The visible text and the refusal of a Responses message `content` array or string, kept apart. */
+export function responsesContentParts(value: unknown): { text: string; refusal: string } {
+  if (typeof value === 'string') return { text: value, refusal: '' };
+  const text: string[] = [];
+  const refusal: string[] = [];
+  for (const part of Array.isArray(value) ? value : []) {
+    if (!part || typeof part !== 'object') continue;
+    const fields = part as Record<string, unknown>;
+    if (typeof fields.text === 'string') text.push(fields.text);
+    else if (typeof fields.refusal === 'string') refusal.push(fields.refusal);
+  }
+  const join = (parts: string[]) => parts.filter((part) => part.length > 0).join('\n');
+  return { text: join(text), refusal: join(refusal) };
 }
 
 export function openAIChatFinishReason(
@@ -813,13 +812,19 @@ export function openAIChatFinishReason(
   return finishReason ?? (hasToolCalls ? 'tool_calls' : 'stop');
 }
 
-export function mapFinishReasonToAnthropicStopReason(value: unknown): string | null {
-  if (typeof value !== 'string' || value.length === 0) return null;
+function mapFinishReasonToAnthropicStopReason(value: string | null): string | null {
+  if (!value) return null;
   if (value === 'stop') return 'end_turn';
   if (value === 'length') return 'max_tokens';
   if (value === 'tool_calls' || value === 'function_call') return 'tool_use';
   if (value === 'content_filter') return 'refusal';
   return value;
+}
+
+/** Messages ends a refused answer with its own stop reason, which a refusal from another standard keeps. */
+export function anthropicStopReason(finishReason: string | null, refused: boolean): string | null {
+  const stopReason = mapFinishReasonToAnthropicStopReason(finishReason);
+  return refused && (stopReason === 'end_turn' || stopReason === null) ? 'refusal' : stopReason;
 }
 
 /**
@@ -1003,6 +1008,8 @@ export interface ChatStreamFinishInfo {
 
 export interface ChatStreamCallbacks {
   onText(delta: string): void;
+  /** The model's refusal, apart from its text. */
+  onRefusal(delta: string): void;
   onReasoning?(delta: string): void;
   onToolCallStart(index: number, id: string, name: string): void;
   onToolCallDelta(index: number, id: string, argumentsDelta: string): void;
@@ -1113,13 +1120,15 @@ export function createChatStreamParser(
           if (reasoningDelta.length > 0 || delta.reasoning_encrypted === true) onReasoningDelta(delta, reasoningDelta);
         }
 
-        // A refusal is the model's answer: it is carried as text, as a refusal in a whole response is.
-        const textDelta = (typeof delta?.content === 'string' ? delta.content : '')
-          + (typeof delta?.refusal === 'string' ? delta.refusal : '');
+        const textDelta = typeof delta?.content === 'string' ? delta.content : '';
+        const refusalDelta = typeof delta?.refusal === 'string' ? delta.refusal : '';
         const deltaToolCalls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : [];
-        if (textDelta.length > 0 || deltaToolCalls.length > 0) flushHeldReasoning();
+        if (textDelta.length > 0 || refusalDelta.length > 0 || deltaToolCalls.length > 0) flushHeldReasoning();
         if (textDelta.length > 0) {
           callbacks.onText(textDelta);
+        }
+        if (refusalDelta.length > 0) {
+          callbacks.onRefusal(refusalDelta);
         }
 
         for (const tcRaw of deltaToolCalls) {

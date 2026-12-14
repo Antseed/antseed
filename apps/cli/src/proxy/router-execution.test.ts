@@ -236,6 +236,15 @@ test('candidate construction enforces buyer restrictions and required parameters
   assert.equal(eligibleRouterCandidates(request, [peer], ['tools'], null, () => true).length, 0)
 })
 
+test('candidate construction drops a seller whose translation would refuse the request schema', () => {
+  const messagesPeer = { ...peer, providerServiceApiProtocols: { openai: { services: { 'model-a': ['anthropic-messages'] } } } } as PeerInfo
+  const requestBody = { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }], response_format: { type: 'json_object' } }
+  assert.equal(eligibleRouterCandidates(request, [messagesPeer], [], null, () => true).length, 1)
+  assert.equal(eligibleRouterCandidates(request, [messagesPeer], [], null, () => true, { requestBody }).length, 0)
+  // A seller that speaks the request's own protocol takes it natively.
+  assert.equal(eligibleRouterCandidates(request, [peer], [], null, () => true, { requestBody }).length, 1)
+})
+
 test('candidate construction applies buyer routing preferences like automatic routing', () => {
   // The default preferences (min trust 60) keep a reputable seller: its reputation is read from the peer.
   assert.equal(eligibleRouterCandidates(request, [peer], [], DEFAULT_MODEL_ROUTING_PREFERENCES, () => true).length, 1)

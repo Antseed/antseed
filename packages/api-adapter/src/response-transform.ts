@@ -1,5 +1,6 @@
 import type { SerializedHttpResponse, ServiceApiProtocol } from './types.js';
 import {
+  canonicalAnswerText,
   normalizeAnthropicMessagesResponseBody,
   normalizeOpenAIChatResponseBody,
   normalizeOpenAIResponsesResponseBody,
@@ -110,7 +111,9 @@ export function transformResponseWithOutcome(
 
 function canonicalEndedWithoutAnswer(canonical: CanonicalLlmResponse): boolean {
   if (canonical.incomplete) return false;
-  const hasText = canonical.output.some((item) => item.type === 'text' && item.text.trim().length > 0);
+  // A refusal is the model's answer, as text is.
+  const { text, refusal } = canonicalAnswerText(canonical);
+  const hasText = text.trim().length > 0 || refusal.trim().length > 0;
   const hasToolCalls = canonical.output.some((item) => item.type === 'function_call');
   return endedWithoutAnswer(hasText, hasToolCalls, canonical.stopReason);
 }
@@ -274,6 +277,10 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
       if (item.text.length > 0) pushChunk({ content: item.text });
       continue;
     }
+    if (item.type === 'refusal') {
+      if (item.refusal.length > 0) pushChunk({ refusal: item.refusal });
+      continue;
+    }
     pushChunk({
       tool_calls: [{
         index: toolCallIndex++,
@@ -323,6 +330,15 @@ function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
         item: { ...outputItem, status: 'in_progress', content: [] },
       });
       for (const [contentIndex, part] of content.entries()) {
+        const location = { output_index: outputIndex, item_id: outputItem.id, content_index: contentIndex };
+        if (part.type === 'refusal') {
+          const refusal = typeof part.refusal === 'string' ? part.refusal : '';
+          pushEvent('response.content_part.added', { ...location, part: { ...part, refusal: '' } });
+          pushEvent('response.refusal.delta', { ...location, delta: refusal });
+          pushEvent('response.refusal.done', { ...location, refusal });
+          pushEvent('response.content_part.done', { ...location, part });
+          continue;
+        }
         pushEvent('response.content_part.added', {
           output_index: outputIndex,
           item_id: outputItem.id,

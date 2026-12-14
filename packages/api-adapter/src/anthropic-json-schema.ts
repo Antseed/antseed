@@ -4,9 +4,9 @@ import {
   MAX_SCHEMA_TRAVERSAL_DEPTH,
   schemaDefinitions,
   schemaTypeNames,
-} from './openai-json-schema.js';
+  type Schema,
+} from './json-schema.js';
 
-type Schema = Record<string, unknown>;
 type SchemaCost = { optionalParameters: number; unionParameters: number };
 
 export const ANTHROPIC_STRICT_LIMITS = { strictTools: 20, optionalParameters: 24, unionParameters: 16 } as const;
