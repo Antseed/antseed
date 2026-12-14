@@ -3262,6 +3262,19 @@ describe('data service seller payments', () => {
     }
   });
 
+  it('does not charge a data answer the buyer\'s connection could not take', async () => {
+    let open = true;
+    const harness = setup({}, {}, { send(_frame: Uint8Array) { if (!open) throw new Error('Cannot send in state closed'); } });
+    vi.mocked(harness.provider.handleRequest).mockImplementation(async request => {
+      open = false; // the buyer drops while the API works
+      return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify(answer)) };
+    });
+    await harness.send('dropped').catch(() => undefined);
+    expect(harness.provider.handleRequest).toHaveBeenCalledOnce();
+    expect(harness.spm.recordSpend).not.toHaveBeenCalledWith('session-1', 5000n);
+    expect(harness.paymentMux.sendNeedAuth).not.toHaveBeenCalledWith(expect.objectContaining({ lastRequestCost: '5000' }));
+  });
+
   it('never runs a call named to one provider on another', async () => {
     const harness = setup();
     const named = (provider: string) => harness.send(provider, {

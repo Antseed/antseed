@@ -1163,6 +1163,8 @@ export class SellerRequestHandler {
       let unitCostUsdc = 0n;
       /** The node's own refusal of a data answer it could not relay (a `refusal` from `exposedDataResponse`). */
       let dataRefusal = false;
+      /** A data answer the buyer's connection could not take: it never left the seller. */
+      let dataAnswerUnsent = false;
       // The provider returned an answer: it is told once whether the answer's end reached the buyer's connection.
       let providerAnswered = false;
       let deliveryReported = false;
@@ -1355,6 +1357,7 @@ export class SellerRequestHandler {
           debugLog(`[SellerHandler] Raw provider usage: in=${responseUsage.inputTokens} fresh=${responseUsage.freshInputTokens} cached=${responseUsage.cachedInputTokens} out=${responseUsage.outputTokens}`);
           if (!streamedResponseStarted) {
             const endSent = mux.sendProxyResponse(response);
+            dataAnswerUnsent = dataRoute !== null && !endSent;
             // The node's own refusal of a data answer went out instead of it: none of the provider's answer reached the buyer.
             reportDelivery(endSent && !dataRefusal);
           } else if (heldDoneChunkData !== null) {
@@ -1434,6 +1437,11 @@ export class SellerRequestHandler {
         // even when the error body carries a usage figure or a unit adapter prices it.
         if (statusCode >= 400) {
           responseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
+          unitCostUsdc = 0n;
+        }
+        // Nor is a data answer that never left the seller: a data call is paid for the answer the buyer got.
+        if (dataAnswerUnsent) {
+          billingUsageReport = null;
           unitCostUsdc = 0n;
         }
 
