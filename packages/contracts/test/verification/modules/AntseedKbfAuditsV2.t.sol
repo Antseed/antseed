@@ -4,7 +4,8 @@ pragma solidity ^0.8.24;
 import { IAntseedVerificationRewards } from "../../../interfaces/IAntseedVerificationRewards.sol";
 import { IVerificationModule } from "../../../interfaces/IVerificationModule.sol";
 import { AntseedAuditorRegistry } from "../../../verification/AntseedAuditorRegistry.sol";
-import { AntseedKbfAuditsV2 } from "../../../verification/modules/AntseedKbfAuditsV2.sol";
+import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
+import { AntseedKbfAuditsV2, ModelCheckCodes } from "../../../verification/modules/AntseedKbfAuditsV2.sol";
 import { AntseedVerificationModuleBase } from "../../../verification/base/AntseedVerificationModuleBase.sol";
 import { VerificationLib } from "../../../verification/lib/VerificationLib.sol";
 import { MockERC8004Registry } from "../../mocks/MockERC8004Registry.sol";
@@ -83,7 +84,30 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         returns (AntseedKbfAuditsV2.ServiceResult[] memory list)
     {
         list = new AntseedKbfAuditsV2.ServiceResult[](1);
-        list[0] = AntseedKbfAuditsV2.ServiceResult(agent, service, verdict);
+        list[0] = _row(agent, service, verdict);
+    }
+
+    /// @dev A row as the verifier sends it: a DIFF names the questions, any other verdict no check.
+    function _row(uint256 agent, bytes32 service, AntseedKbfAuditsV2.ModelVerdict verdict)
+        private
+        pure
+        returns (AntseedKbfAuditsV2.ServiceResult memory)
+    {
+        return _rowChecks(agent, service, verdict, verdict == DIFF ? ModelCheckCodes.DIFF_QUESTIONS : 0);
+    }
+
+    function _rowChecks(uint256 agent, bytes32 service, AntseedKbfAuditsV2.ModelVerdict verdict, uint16 checks)
+        private
+        pure
+        returns (AntseedKbfAuditsV2.ServiceResult memory)
+    {
+        return AntseedKbfAuditsV2.ServiceResult(agent, service, verdict, checks);
+    }
+
+    function _reportChecks(address auditor, uint16 checks) private {
+        AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](1);
+        list[0] = _rowChecks(agentId, SERVICE_A, DIFF, checks);
+        _submit(auditor, MODEL_A, list);
     }
 
     function _submit(address auditor, bytes32 model, AntseedKbfAuditsV2.ServiceResult[] memory list) private {
@@ -173,15 +197,15 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(0, SERVICE_A, SAME));
 
         AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](2);
-        list[0] = AntseedKbfAuditsV2.ServiceResult(agentId, SERVICE_B, SAME);
-        list[1] = AntseedKbfAuditsV2.ServiceResult(agentId, SERVICE_A, SAME);
+        list[0] = _row(agentId, SERVICE_B, SAME);
+        list[1] = _row(agentId, SERVICE_A, SAME);
         vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
-        list[1] = AntseedKbfAuditsV2.ServiceResult(agentId, SERVICE_B, SAME);
+        list[1] = _row(agentId, SERVICE_B, SAME);
         vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
-        list[0] = AntseedKbfAuditsV2.ServiceResult(agentId2, SERVICE_A, SAME);
-        list[1] = AntseedKbfAuditsV2.ServiceResult(agentId, SERVICE_A, SAME);
+        list[0] = _row(agentId2, SERVICE_A, SAME);
+        list[1] = _row(agentId, SERVICE_A, SAME);
         vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
         vm.stopPrank();
@@ -212,8 +236,8 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
 
     function test_unknownAgentSkipped() public {
         AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](2);
-        list[0] = AntseedKbfAuditsV2.ServiceResult(agentId, SERVICE_A, SAME);
-        list[1] = AntseedKbfAuditsV2.ServiceResult(999, SERVICE_A, DIFF);
+        list[0] = _row(agentId, SERVICE_A, SAME);
+        list[1] = _row(999, SERVICE_A, DIFF);
         vm.expectEmit(true, true, false, false, address(kbf));
         emit AntseedKbfAuditsV2.UnknownAgentSkipped(999, MODEL_A);
         _submit(auditorA, MODEL_A, list);
@@ -546,5 +570,143 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(kbf.maxBonusBps(), 5_000);
         assertEq(kbf.penaltyBpsPerDiffSq(), 400);
         assertEq(kbf.buyerPenaltyShareBps(), 10_000);
+    }
+
+    // ── checks ───────────────────────────────────────────────────────
+
+    uint16 private constant QUESTIONS = ModelCheckCodes.DIFF_QUESTIONS;
+    uint16 private constant TOKENIZER = ModelCheckCodes.DIFF_TOKENIZER;
+    uint16 private constant RANDOMNESS = ModelCheckCodes.DIFF_RANDOMNESS;
+
+    function test_checks_questionsTokenizerAndRandomnessOnFromDeployment() public view {
+        assertEq(kbf.enabledChecks(), QUESTIONS | TOKENIZER | RANDOMNESS);
+        assertTrue(kbf.checkEnabled(ModelCheckCodes.CHECK_QUESTIONS));
+        assertTrue(kbf.checkEnabled(ModelCheckCodes.CHECK_TOKENIZER));
+        assertTrue(kbf.checkEnabled(ModelCheckCodes.CHECK_RANDOMNESS));
+        assertFalse(kbf.checkEnabled(3));
+        assertEq(kbf.configRound(), 0);
+    }
+
+    function test_setCheck_ownerOnlyBumpsConfigRoundOnAChangeOnly() public {
+        vm.prank(auditorA);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, auditorA));
+        kbf.setCheck(3, true);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        kbf.setCheck(16, true);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        kbf.checkEnabled(16);
+
+        kbf.setCheck(ModelCheckCodes.CHECK_QUESTIONS, true);
+        assertEq(kbf.configRound(), 0, "no change, no new round");
+
+        vm.expectEmit(true, false, false, true, address(kbf));
+        emit AntseedKbfAuditsV2.CheckSet(3, true, 1);
+        kbf.setCheck(3, true);
+        assertEq(kbf.enabledChecks(), QUESTIONS | TOKENIZER | RANDOMNESS | uint16(1 << 3));
+        kbf.setCheck(ModelCheckCodes.CHECK_TOKENIZER, false);
+        assertEq(kbf.enabledChecks(), QUESTIONS | RANDOMNESS | uint16(1 << 3));
+        assertEq(kbf.configRound(), 2);
+    }
+
+    function test_checks_aDiffNamesAtLeastOneEnabledCheckAndOtherVerdictsNone() public {
+        vm.startPrank(auditorA);
+        AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](1);
+        list[0] = _rowChecks(agentId, SERVICE_A, DIFF, 0);
+        vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
+        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        list[0] = _rowChecks(agentId, SERVICE_A, DIFF, QUESTIONS | uint16(1 << 3));
+        vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
+        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        list[0] = _rowChecks(agentId, SERVICE_A, SAME, QUESTIONS);
+        vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
+        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        list[0] = _rowChecks(agentId, SERVICE_A, UNDETERMINED, TOKENIZER);
+        vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
+        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        vm.stopPrank();
+
+        // A check the owner turned off is refused.
+        kbf.setCheck(ModelCheckCodes.CHECK_TOKENIZER, false);
+        list[0] = _rowChecks(agentId, SERVICE_A, DIFF, TOKENIZER);
+        vm.prank(auditorA);
+        vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
+        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        list[0] = _rowChecks(agentId, SERVICE_A, DIFF, QUESTIONS | RANDOMNESS);
+        vm.prank(auditorA);
+        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        assertEq(kbf.reportChecksOf(_key(), auditorA), QUESTIONS | RANDOMNESS);
+    }
+
+    function test_perCheck_twoAuditorsOnDifferentChecksRecordNoDiff() public {
+        _reportChecks(auditorA, QUESTIONS);
+        _reportChecks(auditorB, TOKENIZER);
+        assertEq(kbf.reportCount(_key(), DIFF), 2, "two DIFF reports");
+        assertEq(kbf.checkReports(_key(), ModelCheckCodes.CHECK_QUESTIONS), 1);
+        assertEq(kbf.checkReports(_key(), ModelCheckCodes.CHECK_TOKENIZER), 1);
+        assertTrue(_verdict() != DIFF, "no check has two auditors");
+        (, uint32 diffs) = kbf.modelStatus(agentId);
+        assertEq(diffs, 0);
+
+        // A third auditor on the tokenizer confirms that check alone.
+        _reportChecks(auditorC, TOKENIZER);
+        assertEq(uint8(_verdict()), uint8(DIFF));
+        assertEq(kbf.serviceStatus(agentId, SERVICE_A).diffChecks, TOKENIZER);
+        assertEq(_effect().flags & 1, 1, "the fault flag is set");
+        assertEq(_effect().sellerCapBps, BPS - 400, "one DIFF, as before");
+    }
+
+    function test_perCheck_aCheckConfirmedLaterIsAddedToTheLiveDiff() public {
+        _reportChecks(auditorA, QUESTIONS);
+        _reportChecks(auditorB, QUESTIONS | RANDOMNESS);
+        assertEq(kbf.serviceStatus(agentId, SERVICE_A).diffChecks, QUESTIONS);
+        // The recorded DIFF started a new round: randomness needs two fresh auditors there.
+        _reportChecks(auditorC, RANDOMNESS);
+        assertEq(kbf.serviceStatus(agentId, SERVICE_A).diffChecks, QUESTIONS);
+        _reportChecks(auditorD, RANDOMNESS);
+        AntseedKbfAuditsV2.ModelServiceStatus memory status = kbf.serviceStatus(agentId, SERVICE_A);
+        assertEq(status.diffChecks, QUESTIONS | RANDOMNESS);
+        (, uint32 diffs) = kbf.modelStatus(agentId);
+        assertEq(diffs, 1, "still one faulted service");
+
+        // A SAME that replaces the DIFF clears its checks.
+        _report(auditorA, SAME);
+        assertEq(uint8(_verdict()), uint8(SAME));
+        assertEq(kbf.serviceStatus(agentId, SERVICE_A).diffChecks, 0);
+    }
+
+    function test_perCheck_anAuditorChangingItsChecksMovesItsSupport() public {
+        _reportChecks(auditorA, QUESTIONS | TOKENIZER);
+        _reportChecks(auditorA, TOKENIZER);
+        assertEq(kbf.checkReports(_key(), ModelCheckCodes.CHECK_QUESTIONS), 0);
+        assertEq(kbf.checkReports(_key(), ModelCheckCodes.CHECK_TOKENIZER), 1);
+        _report(auditorA, SAME);
+        assertEq(kbf.checkReports(_key(), ModelCheckCodes.CHECK_TOKENIZER), 0, "a SAME withdraws the DIFF's checks");
+        assertEq(kbf.reportChecksOf(_key(), auditorA), 0);
+        _reportChecks(auditorB, QUESTIONS);
+        assertTrue(_verdict() != DIFF);
+    }
+
+    function test_checkChange_restartsTheVotes() public {
+        _reportChecks(auditorA, QUESTIONS);
+        uint256 before = kbf.reportRound(agentId, SERVICE_A);
+        kbf.setCheck(3, true);
+        assertEq(kbf.reportRound(agentId, SERVICE_A), before + 1);
+        _reportChecks(auditorB, QUESTIONS);
+        assertTrue(_verdict() != DIFF, "the earlier report no longer counts");
+        _reportChecks(auditorA, QUESTIONS);
+        assertEq(uint8(_verdict()), uint8(DIFF));
+        assertEq(kbf.serviceStatus(agentId, SERVICE_A).diffChecks, QUESTIONS);
+    }
+
+    function test_diffEvents_carryTheChecks() public {
+        _reportChecks(auditorA, TOKENIZER);
+        uint256 round = kbf.reportRound(agentId, SERVICE_A);
+        vm.expectEmit(true, true, true, true, address(kbf));
+        emit AntseedKbfAuditsV2.ServiceAudited(agentId, SERVICE_A, auditorB, MODEL_A, DIFF, TOKENIZER, round, 2, 2);
+        vm.expectEmit(true, true, false, false, address(kbf));
+        emit AntseedKbfAuditsV2.ModelServiceStatusChanged(
+            agentId, SERVICE_A, MODEL_A, NONE, DIFF, TOKENIZER, EPOCH, uint64(EPOCH + 2)
+        );
+        _reportChecks(auditorB, TOKENIZER);
     }
 }

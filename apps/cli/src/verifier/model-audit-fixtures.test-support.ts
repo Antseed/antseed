@@ -783,6 +783,11 @@ export async function signedBilling(input: {
    * above 100 on every call is a PAID_ABOVE_USAGE finding, reported only.
    */
   paidPercent?: bigint
+  /**
+   * The seller's thinking setting, as discovery found it (default: none found). A Chat seller's billed output is judged
+   * only on calls that carry one, so an output-inflating fixture passes `{ reasoning_effort: 'none' }`.
+   */
+  thinking?: Parameters<ReturnType<typeof createBillingScreen<null>>['check']>[2]
 }): Promise<BillingV1> {
   const { audit } = input
   const service = audit.routedService ?? audit.service
@@ -810,7 +815,7 @@ export async function signedBilling(input: {
   return screen.check(
     { peerId, service, serviceAliases: [], protocols: input.behaviour.protocols, pricing: MOCK_PRICES },
     null,
-    { suppression: null, unsuppressed: false },
+    input.thinking ?? { suppression: null, unsuppressed: false },
   )
 }
 

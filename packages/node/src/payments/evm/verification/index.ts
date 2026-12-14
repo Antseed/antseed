@@ -13,8 +13,8 @@ export { VerificationRewardsClient, VERIFICATION_REWARDS_ABI, REWARDS_AUDIT_MODE
 export type { AuditRewardsConfig, PendingAuditorReward } from './verification-rewards-client.js';
 export { EpochBoundariesClient, EPOCH_BOUNDARIES_ABI, encodeBlockHeader, fetchBlockHeader, sendRawRpc } from './epoch-boundaries-client.js';
 export type { RpcBlockHeader, EpochBoundaryProof } from './epoch-boundaries-client.js';
-export { KbfAuditsV2Client, KBF_AUDITS_V2_ABI, KBF_V2_VERDICT, KBF_V2_MAX_RESULTS, sortByAgentAndService, modelAuditedOf } from './kbf-audits-v2-client.js';
-export type { KbfV2Verdict, KbfV2ServiceResult, KbfV2SubmitInput, KbfV2ServiceStatus, KbfV2ServiceAuditedEvent, V2ModelAuditedEvent } from './kbf-audits-v2-client.js';
+export { KbfAuditsV2Client, KBF_AUDITS_V2_ABI, KBF_V2_VERDICT, KBF_V2_MAX_RESULTS, KBF_V2_CHECK, KBF_V2_CHECK_BITS, kbfV2CheckFlag, sortByAgentAndService, modelAuditedOf } from './kbf-audits-v2-client.js';
+export type { KbfV2Verdict, KbfV2CheckBit, KbfV2ServiceResult, KbfV2SubmitInput, KbfV2ServiceStatus, KbfV2ServiceAuditedEvent, V2ModelAuditedEvent } from './kbf-audits-v2-client.js';
 export {
   BillingAuditsClient,
   BILLING_AUDITS_ABI,

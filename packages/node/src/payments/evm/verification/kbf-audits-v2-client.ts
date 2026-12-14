@@ -4,20 +4,25 @@ import { VerificationContractClient, big, compareHex, type VerificationContractC
 /**
  * `AntseedKbfAuditsV2`: model audits (is the seller serving the model it names). An auditor with the
  * KBF role submits one model's results for the CURRENT epoch only (`EpochChanged` otherwise, no grace).
- * A DIFF is confirmed by `requiredReports(DIFF)` distinct auditors in the same report round; the round
- * moves with any role removal (`revocationNonce`). Credits go to the auditor's payout for the epoch.
+ * A DIFF names the model tests that flagged it (`checks`, bits of `KBF_V2_CHECK`, only enabled ones) and
+ * is confirmed once `requiredReports(DIFF)` distinct auditors flag the same check in the same report round;
+ * the round moves with any role removal (`revocationNonce`) and any check change (`configRound`). Credits go to the auditor's payout for the epoch.
  * A result for an agent owned by the auditor or by its payout reverts the whole call (`SelfAudit`).
  */
 export const KBF_AUDITS_V2_ABI = [
   'function auditorRegistry() view returns (address)',
   'function bonusBpsPerSame() view returns (uint16)',
   'function buyerPenaltyShareBps() view returns (uint16)',
+  'function checkEnabled(uint8 checkBit) view returns (bool)',
+  'function checkReports(bytes32 key, uint8 checkBit) view returns (uint256)',
+  'function configRound() view returns (uint64)',
   'function creditedAudits(uint256 epoch, address auditor, bytes32 modelHash) view returns (uint256 audits)',
   'function creditsFor(bytes32 modelHash) view returns (uint256)',
   'function creditsPerAudit() view returns (uint32)',
   'function currentEpoch() view returns (uint256)',
   'function diffReplacementReports() view returns (uint8)',
   'function emissionsGate() view returns (address)',
+  'function enabledChecks() view returns (uint16)',
   'function identityRegistry() view returns (address)',
   'function isModelVerified(uint256 agentId) view returns (bool)',
   'function liveEffect(uint256 agentId) view returns ((uint16 sellerCapBps, uint16 buyerCapBps, uint16 sellerBonusBps, uint16 buyerBonusBps, uint8 flags))',
@@ -30,6 +35,7 @@ export const KBF_AUDITS_V2_ABI = [
   'function modelCreditsPerAudit(bytes32 modelHash) view returns (uint32 credits)',
   'function modelStatus(uint256 agentId) view returns (uint32 sameCount, uint32 diffCount)',
   'function penaltyBpsPerDiffSq() view returns (uint16)',
+  'function reportChecksOf(bytes32 key, address auditor) view returns (uint16)',
   'function reportCount(bytes32 key, uint8 verdict) view returns (uint256)',
   'function reportKey(uint256 epoch, uint256 agentId, bytes32 serviceHash, bytes32 modelHash, uint256 round) pure returns (bytes32)',
   'function reportOf(bytes32 key, address auditor) view returns (uint8)',
@@ -38,11 +44,12 @@ export const KBF_AUDITS_V2_ABI = [
   'function requiredRole() view returns (uint32)',
   'function rewards() view returns (address)',
   'function sellerPools() view returns (address)',
-  'function serviceStatus(uint256 agentId, bytes32 serviceHash) view returns ((bytes32 modelHash, uint8 verdict, uint64 epoch, uint64 validUntilEpoch, uint64 updatedAt))',
-  'function submitModelAudit(uint256 expectedEpoch, bytes32 modelHash, bytes32 evidenceHash, string evidenceUri, (uint256 agentId, bytes32 serviceHash, uint8 verdict)[] serviceResults)',
+  'function serviceStatus(uint256 agentId, bytes32 serviceHash) view returns ((bytes32 modelHash, uint8 verdict, uint64 epoch, uint64 validUntilEpoch, uint64 updatedAt, uint16 diffChecks))',
+  'function submitModelAudit(uint256 expectedEpoch, bytes32 modelHash, bytes32 evidenceHash, string evidenceUri, (uint256 agentId, bytes32 serviceHash, uint8 verdict, uint16 checks)[] serviceResults)',
   'function validityEpochs() view returns (uint8)',
   'function verificationRegistry() view returns (address)',
   'event AuditCredited(uint256 indexed epoch, address indexed recipient, bytes32 indexed modelHash, uint256 requested, uint256 credited)',
+  'event CheckSet(uint8 indexed checkBit, bool enabled, uint64 configRound)',
   'event CreditsPerAuditSet(uint32 credits)',
   'event DiffReplacementReportsSet(uint8 reports)',
   'event EffectParamsSet(uint16 bonusBpsPerSame, uint16 maxBonusBps, uint16 penaltyBpsPerDiffSq, uint16 buyerPenaltyShareBps)',
@@ -50,10 +57,10 @@ export const KBF_AUDITS_V2_ABI = [
   'event ModelAudited(bytes32 indexed modelHash, address indexed auditor, uint256 indexed epoch, bytes32 evidenceHash, string evidenceUri, uint256 resultCount)',
   'event ModelCreditsPerAuditSet(bytes32 indexed modelHash, uint32 credits)',
   'event ModelServiceCleared(uint256 indexed agentId, bytes32 indexed serviceHash, uint256 epoch, uint256 clears)',
-  'event ModelServiceStatusChanged(uint256 indexed agentId, bytes32 indexed serviceHash, bytes32 modelHash, uint8 previous, uint8 current, uint256 epoch, uint64 validUntilEpoch)',
+  'event ModelServiceStatusChanged(uint256 indexed agentId, bytes32 indexed serviceHash, bytes32 modelHash, uint8 previous, uint8 current, uint16 diffChecks, uint256 epoch, uint64 validUntilEpoch)',
   'event ModelStatusChanged(uint256 indexed agentId, uint32 sameCount, uint32 diffCount)',
   'event RequiredReportsSet(uint8 indexed verdict, uint8 reports)',
-  'event ServiceAudited(uint256 indexed agentId, bytes32 indexed serviceHash, address indexed auditor, bytes32 modelHash, uint8 verdict, uint256 round, uint256 reports, uint256 required)',
+  'event ServiceAudited(uint256 indexed agentId, bytes32 indexed serviceHash, address indexed auditor, bytes32 modelHash, uint8 verdict, uint16 checks, uint256 round, uint256 reports, uint256 required)',
   'event UnknownAgentSkipped(uint256 indexed agentId, bytes32 indexed modelHash)',
   'event ValidityEpochsSet(uint8 validityEpochs)',
   'event VerificationRegistrySet(address indexed verificationRegistry)',
@@ -73,11 +80,19 @@ export const KBF_V2_VERDICT = { NONE: 0, SAME: 1, DIFF: 2, UNDETERMINED: 3 } as 
 export type KbfV2Verdict = (typeof KBF_V2_VERDICT)[keyof typeof KBF_V2_VERDICT];
 /** `AntseedKbfAuditsV2.MAX_RESULTS_PER_AUDIT`. */
 export const KBF_V2_MAX_RESULTS = 256;
+/** `ModelCheckCodes`: the model tests a DIFF names, by check bit. Bits 3..15 are free for later tests. */
+export const KBF_V2_CHECK = { QUESTIONS: 0, TOKENIZER: 1, RANDOMNESS: 2 } as const;
+export type KbfV2CheckBit = (typeof KBF_V2_CHECK)[keyof typeof KBF_V2_CHECK];
+/** The check bits in use, in bit order. */
+export const KBF_V2_CHECK_BITS: readonly KbfV2CheckBit[] = [KBF_V2_CHECK.QUESTIONS, KBF_V2_CHECK.TOKENIZER, KBF_V2_CHECK.RANDOMNESS];
+export function kbfV2CheckFlag(bit: KbfV2CheckBit): number { return 1 << bit; }
 
+/** `checks`: for a DIFF, the enabled check bits that flagged it (at least one); 0 for any other verdict. */
 export interface KbfV2ServiceResult {
   agentId: bigint;
   serviceHash: string;
   verdict: KbfV2Verdict;
+  checks: number;
 }
 
 export interface KbfV2SubmitInput {
@@ -95,6 +110,8 @@ export interface KbfV2ServiceStatus {
   epoch: bigint;
   validUntilEpoch: bigint;
   updatedAt: bigint;
+  /** The checks that confirmed a DIFF; 0 for any other verdict. */
+  diffChecks: number;
 }
 
 export interface KbfV2ServiceAuditedEvent {
@@ -103,6 +120,8 @@ export interface KbfV2ServiceAuditedEvent {
   auditor: string;
   modelHash: string;
   verdict: KbfV2Verdict;
+  /** The check bits a DIFF names; 0 otherwise. */
+  checks: number;
   round: bigint;
   reports: number;
   required: number;
@@ -160,6 +179,14 @@ export class KbfAuditsV2Client extends VerificationContractClient {
   async requiredReports(verdict: KbfV2Verdict): Promise<number> { return Number(await this.readOne('requiredReports', verdict)); }
   async diffReplacementReports(): Promise<number> { return Number(await this.readOne('diffReplacementReports')); }
   async validityEpochs(): Promise<number> { return Number(await this.readOne('validityEpochs')); }
+  /** The check bits a DIFF may name. */
+  async enabledChecks(): Promise<number> { return Number(await this.readOne('enabledChecks')); }
+  async checkEnabled(bit: number): Promise<boolean> { return Boolean(await this.readOne('checkEnabled', bit)); }
+  async configRound(): Promise<bigint> { return this.readOne<bigint>('configRound'); }
+  /** The checks the DIFF of `auditor` under `key` names (0 for any other report). */
+  async reportChecksOf(key: string, auditor: string): Promise<number> { return Number(await this.readOne('reportChecksOf', key, auditor)); }
+  /** Distinct auditors flagging check `bit` under `key`. */
+  async checkReports(key: string, bit: number): Promise<number> { return Number(await this.readOne('checkReports', key, bit)); }
   /** The service's current report round (reads `revocationNonce` live). */
   async reportRound(agentId: number | bigint, serviceHash: string): Promise<bigint> {
     return this.readOne<bigint>('reportRound', big(agentId), serviceHash);
@@ -177,6 +204,7 @@ export class KbfAuditsV2Client extends VerificationContractClient {
       epoch: BigInt(status[2]),
       validUntilEpoch: BigInt(status[3]),
       updatedAt: BigInt(status[4]),
+      diffChecks: Number(status[5]),
     };
   }
   async liveModelVerdict(agentId: number | bigint, serviceHash: string): Promise<KbfV2Verdict> {
@@ -196,7 +224,7 @@ export class KbfAuditsV2Client extends VerificationContractClient {
   submitArgs(input: KbfV2SubmitInput): unknown[] {
     return [
       input.expectedEpoch, input.modelHash, input.evidenceHash, input.evidenceUri,
-      sortByAgentAndService(input.results).map((result) => [result.agentId, result.serviceHash, result.verdict]),
+      sortByAgentAndService(input.results).map((result) => [result.agentId, result.serviceHash, result.verdict, result.checks]),
     ];
   }
   /** `eth_call` of the submission as `from`: throws the revert a send would hit. */
@@ -215,9 +243,10 @@ export class KbfAuditsV2Client extends VerificationContractClient {
       auditor: getAddress(String(log.args[2])),
       modelHash: String(log.args[3]),
       verdict: Number(log.args[4]) as KbfV2Verdict,
-      round: BigInt(log.args[5]),
-      reports: Number(log.args[6]),
-      required: Number(log.args[7]),
+      checks: Number(log.args[5]),
+      round: BigInt(log.args[6]),
+      reports: Number(log.args[7]),
+      required: Number(log.args[8]),
       blockNumber: log.blockNumber,
       logIndex: log.index,
       transactionHash: log.transactionHash,

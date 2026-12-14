@@ -125,7 +125,7 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
     /// @dev Both KBF auditors report `verdict` for one of AGENT's services.
     function _kbfAudit(AntseedKbfAuditsV2.ModelVerdict verdict) private {
         AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](1);
-        list[0] = AntseedKbfAuditsV2.ServiceResult(AGENT, bytes32(uint256(1)), verdict);
+        list[0] = AntseedKbfAuditsV2.ServiceResult(AGENT, bytes32(uint256(1)), verdict, _kbfChecks(verdict));
         for (uint256 i; i < kbfAuditors.length; ++i) {
             vm.prank(kbfAuditors[i]);
             kbf.submitModelAudit(NOW_EPOCH, KBF_MODEL, keccak256("evidence"), "ipfs://example", list);
@@ -334,16 +334,23 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         billing.submitBillingAudit(epoch, BILLED_MODEL, keccak256("evidence"), "", _billingFaultList(service));
     }
 
+    /// @dev A KBF row's checks as the verifier sends them: a DIFF names the questions (bit 0).
+    function _kbfChecks(AntseedKbfAuditsV2.ModelVerdict verdict) private pure returns (uint16) {
+        return verdict == AntseedKbfAuditsV2.ModelVerdict.DIFF ? uint16(1) : 0;
+    }
+
     function _kbfList(bytes32 service) private pure returns (AntseedKbfAuditsV2.ServiceResult[] memory list) {
         list = new AntseedKbfAuditsV2.ServiceResult[](1);
-        list[0] = AntseedKbfAuditsV2.ServiceResult(AGENT, service, AntseedKbfAuditsV2.ModelVerdict.DIFF);
+        list[0] = AntseedKbfAuditsV2.ServiceResult(
+            AGENT, service, AntseedKbfAuditsV2.ModelVerdict.DIFF, _kbfChecks(AntseedKbfAuditsV2.ModelVerdict.DIFF)
+        );
     }
 
     function _kbfReport(address auditor, uint256 epoch, bytes32 service, AntseedKbfAuditsV2.ModelVerdict verdict)
         private
     {
         AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](1);
-        list[0] = AntseedKbfAuditsV2.ServiceResult(AGENT, service, verdict);
+        list[0] = AntseedKbfAuditsV2.ServiceResult(AGENT, service, verdict, _kbfChecks(verdict));
         vm.prank(auditor);
         kbf.submitModelAudit(epoch, KBF_MODEL, keccak256("evidence"), "ipfs://example", list);
     }
@@ -458,7 +465,12 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
 
         kbf.setEffectParams(500, 5_000, 5_000, 0);
         AntseedKbfAuditsV2.ServiceResult[] memory kbfList = new AntseedKbfAuditsV2.ServiceResult[](1);
-        kbfList[0] = AntseedKbfAuditsV2.ServiceResult(agent2, bytes32(uint256(1)), AntseedKbfAuditsV2.ModelVerdict.DIFF);
+        kbfList[0] = AntseedKbfAuditsV2.ServiceResult(
+            agent2,
+            bytes32(uint256(1)),
+            AntseedKbfAuditsV2.ModelVerdict.DIFF,
+            _kbfChecks(AntseedKbfAuditsV2.ModelVerdict.DIFF)
+        );
         for (uint256 i; i < kbfAuditors.length; ++i) {
             vm.prank(kbfAuditors[i]);
             kbf.submitModelAudit(NOW_EPOCH, KBF_MODEL, keccak256("evidence-2"), "ipfs://example", kbfList);

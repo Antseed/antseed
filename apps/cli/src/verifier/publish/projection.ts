@@ -1,4 +1,4 @@
-import { BILLING_CHECK, BILLING_VERDICT, KBF_V2_VERDICT, billingCheckMode, billingFlag, type BillingCheckBit, type BillingCheckConfig } from '@antseed/node/payments'
+import { BILLING_CHECK, BILLING_VERDICT, KBF_V2_CHECK, KBF_V2_VERDICT, billingCheckMode, billingFlag, kbfV2CheckFlag, type BillingCheckBit, type BillingCheckConfig, type KbfV2CheckBit } from '@antseed/node/payments'
 import { verdictOf, type AuditCheckId, type AuditVerdict, type CheckReading } from '../audit-checks.js'
 import type { ResultReadings } from '../model-audit.js'
 import { IMPOSSIBLE_CACHE_CODES } from '../methods/billing/billing-judge.js'
@@ -11,15 +11,45 @@ import type { ExcessivePriceRecordV1 } from '../methods/excessive-price/excessiv
  * flag never makes a model DIFF, and a model finding never reaches the billing audits.
  */
 
-export type ModelProjection = Pick<AuditVerdict, 'verdict' | 'flaggedBy' | 'passedBy'> & { value: number }
+export type ModelProjection = Pick<AuditVerdict, 'verdict' | 'flaggedBy' | 'passedBy'> & {
+  value: number
+  /** For a DIFF, the check bits of the model tests that flagged it (`KBF_V2_CHECK`); 0 for any other verdict. */
+  checks: number
+}
 
-/** The model's verdict, from the model tests' readings alone. A confirmation keeps only the model tests it repeats. */
-export function projectModel(input: Pick<ResultReadings, 'readings' | 'questions' | 'confirming'>): ModelProjection {
-  const readings = input.readings.filter((reading) => reading.subject === 'model')
+/** Which model test is which KBF V2 check bit. A model test without a bit never reaches the contract. */
+export const MODEL_CHECK_BITS: Readonly<Partial<Record<AuditCheckId, KbfV2CheckBit>>> = {
+  kbf: KBF_V2_CHECK.QUESTIONS,
+  tokens: KBF_V2_CHECK.TOKENIZER,
+  flips: KBF_V2_CHECK.RANDOMNESS,
+}
+
+/** Every check bit in use, as KBF V2 enables them from deployment. */
+export const ALL_MODEL_CHECKS: number = Object.values(MODEL_CHECK_BITS).reduce<number>((mask, bit) => mask | kbfV2CheckFlag(bit!), 0)
+
+function modelCheckFlag(check: AuditCheckId): number {
+  const bit = MODEL_CHECK_BITS[check]
+  return bit === undefined ? 0 : kbfV2CheckFlag(bit)
+}
+
+/**
+ * The model's verdict, from the model tests' readings alone. A confirmation keeps only the model tests it repeats. A test
+ * whose check is disabled on chain (`enabledChecks`, `AntseedKbfAuditsV2.enabledChecks`) does not count, as if it had not
+ * run; a DIFF names the check of every test that flagged it. A DIFF no check names (the questions' DIFF without a reading
+ * of theirs) is sent as UNDETERMINED: the contract refuses a DIFF with no check, and would revert the whole submission.
+ */
+export function projectModel(input: Pick<ResultReadings, 'readings' | 'questions' | 'confirming'>, enabledChecks: number = ALL_MODEL_CHECKS): ModelProjection {
+  const model = input.readings.filter((reading) => reading.subject === 'model')
+  const counts = (check: AuditCheckId) => (modelCheckFlag(check) & enabledChecks) !== 0
+  const readings = model.filter((reading) => counts(reading.check))
+  // With the questions disabled, their verdict does not count either: no test of theirs decides SAME or DIFF.
+  const questions = counts('kbf') ? input.questions : 'UNDETERMINED'
   const ids = new Set(readings.map((reading) => reading.check))
   const confirming = input.confirming?.filter((check) => ids.has(check)) ?? null
-  const audit = verdictOf(readings, input.questions, confirming && confirming.length > 0 ? confirming : null)
-  return { verdict: audit.verdict, flaggedBy: audit.flaggedBy, passedBy: audit.passedBy, value: KBF_V2_VERDICT[audit.verdict] }
+  const audit = verdictOf(readings, questions, confirming && confirming.length > 0 ? confirming : null)
+  const checks = audit.verdict === 'DIFF' ? audit.flaggedBy.reduce((mask, check) => mask | modelCheckFlag(check), 0) : 0
+  const verdict = audit.verdict === 'DIFF' && checks === 0 ? 'UNDETERMINED' : audit.verdict
+  return { verdict, flaggedBy: audit.flaggedBy, passedBy: audit.passedBy, value: KBF_V2_VERDICT[verdict], checks }
 }
 
 /** Which billing test or finding raises which check bit. */

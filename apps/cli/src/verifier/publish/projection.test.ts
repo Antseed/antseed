@@ -33,6 +33,34 @@ test('a confirmation keeps only the model tests it repeats', () => {
   assert.equal(projectModel({ readings, questions: 'SAME', confirming: ['billing'] }).verdict, 'SAME')
 })
 
+test('a model DIFF names its tests\' check bits: questions 0, tokenizer 1, randomness 2', () => {
+  const readings = [reading('kbf', 'model', 'pass'), reading('tokens', 'model', 'flag'), reading('flips', 'model', 'flag')]
+  const model = projectModel({ readings, questions: 'SAME', confirming: null })
+  assert.equal(model.verdict, 'DIFF')
+  assert.equal(model.checks, (1 << 1) | (1 << 2))
+  assert.equal(projectModel({ readings: [reading('kbf', 'model', 'flag')], questions: 'DIFF', confirming: null }).checks, 1 << 0)
+  assert.equal(projectModel({ readings: [reading('kbf', 'model', 'pass')], questions: 'SAME', confirming: null }).checks, 0)
+})
+
+test('a DIFF no check flagged is sent as UNDETERMINED, so it never reverts the batch', () => {
+  // The questions say DIFF but left no reading of their own: no check names the DIFF, and the contract refuses a DIFF
+  // with no check (InvalidResults), which would revert every seller of the model's submission.
+  const model = projectModel({ readings: [reading('tokens', 'model', 'pass')], questions: 'DIFF', confirming: null })
+  assert.equal(model.verdict, 'UNDETERMINED')
+  assert.equal(model.value, KBF_V2_VERDICT.UNDETERMINED)
+  assert.equal(model.checks, 0)
+})
+
+test('a model test whose check is disabled does not count', () => {
+  const readings = [reading('kbf', 'model', 'pass'), reading('tokens', 'model', 'flag')]
+  const model = projectModel({ readings, questions: 'SAME', confirming: null }, (1 << 0) | (1 << 2))
+  assert.equal(model.verdict, 'SAME')
+  assert.equal(model.checks, 0)
+  // With the questions off, their verdict decides nothing: a flag of theirs makes no DIFF and a pass no SAME.
+  assert.equal(projectModel({ readings: [reading('kbf', 'model', 'flag')], questions: 'DIFF', confirming: null }, 1 << 1).verdict, 'UNDETERMINED')
+  assert.equal(projectModel({ readings: [reading('kbf', 'model', 'pass')], questions: 'SAME', confirming: null }, 1 << 1).verdict, 'UNDETERMINED')
+})
+
 test('each billing finding raises its check bit', () => {
   const flagged = [reading('billing', 'billing', 'flag')]
   assert.equal(raisedBillingBits({ readings: [reading('input-overhead', 'billing', 'flag')] }), 1 << 0)

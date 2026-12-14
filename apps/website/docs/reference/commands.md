@@ -390,7 +390,7 @@ Run KBF audits of sellers' model claims (one of the first of many [verification 
 | `antseed verifier captive submit` | V2: witness and finalize the captive-base audits of a finished epoch, when it is your turn | `--epoch <n>`, `--agents <ids>`, `--force`, `--keystore <path>`, `--rpc-url` |
 | `antseed verifier tee attest` | V2: attest an agent's TEE level from the running buyer's check of a seller (`--peer`) or from a verification result file (`--agent` with `--result`); an inconclusive check reports nothing, and it is refused when you own the agent or its payout | `--peer <peerId>`, `--agent <id>`, `--result <file>`, `--keystore <path>`, `--rpc-url` |
 | `antseed verifier duties` | V2: the turn-based duties (epoch boundary, captive audits, reward remainders); `verifier watch` runs them first each tick | `--force`, `--keystore <path>`, `--rpc-url`, `--yes`, `--skip-version-check` |
-| `antseed verifier v2-status` | V2: your roles, the epoch, its audit window and each billing check: disabled, observe-only or its penalty | `--auditor <address>`, `--rpc-url` |
+| `antseed verifier v2-status` | V2: your roles, the epoch, its audit window, each model check on or off, and each billing check: disabled, observe-only or its penalty | `--auditor <address>`, `--rpc-url` |
 | `antseed verifier check <model>` | Re-run the latest published audit against any endpoint. Exit code 0 `SAME`, 2 `DIFF`, 3 `UNDETERMINED` | `--base-url <url>`, `--target-model <id>`, `--protocol openai\|anthropic`, `--api-key-env` (`VERIFY_API_KEY`), `--audit <ipfs://cid>`, `--ipfs-gateway`, `--out <file>`, `--json` |
 
 </CommandTable>

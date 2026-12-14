@@ -196,6 +196,8 @@ contract M005VerificationModulesTest is Test {
         assertTrue(excessive.enabled);
         assertEq(excessive.penaltyBps, 5_000, "the constructor's 50%: M005 sends no check transaction");
         assertEq(d.billing.configRound(), 0, "no check change, no new billing round");
+        assertEq(d.kbf.enabledChecks(), 7, "the questions, the tokenizer and randomness, from the constructor");
+        assertEq(d.kbf.configRound(), 0, "no check change, no new KBF round");
         assertEq(d.auditorRegistry.auditorCount(), 0, "no auditors by default");
         assertEq(vr.graceSeconds(), 0);
         assertEq(d.rewards.claimDelayEpochs(), 0);

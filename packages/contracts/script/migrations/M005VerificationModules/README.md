@@ -49,7 +49,7 @@ re-run with the then-current nonce never deploys a second set; if a contract is 
 has been used, the script stops instead of deploying at another address.
 
 The wiring only fills what is still unset, so a re-run never undoes what the owner changed after the
-deployment. It never touches the billing checks, so billing's `configRound` stays 0:
+deployment. It never touches the billing or KBF checks, so both `configRound`s stay 0:
 
 | Setting | Set only while |
 |---|---|
@@ -95,6 +95,11 @@ In the same broadcast, from `VERIFICATION_OWNER`:
 The billing checks keep the contract's defaults: input overbilling cuts 10%, output overbilling and an
 impossible cache read 50% each, a claim above usage is observed only, and an excessive price cuts 50%.
 The owner changes a check later with `billing.setCheck(bit, (enabled, penaltyBps))`.
+
+KBF V2's model checks are all on from its constructor: the questions (bit 0), the token-count
+pre-check (bit 1) and the randomness check (bit 2). A `DIFF` names the checks that flagged it, and
+is recorded only when two auditors flag the same check. The owner turns one off or on later with
+`kbf.setCheck(bit, enabled)`; bits 3 to 15 are free for later tests.
 
 ## Environment
 

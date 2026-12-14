@@ -11,6 +11,8 @@ import {
   CAPTIVE_BASE_AUDITS_ABI,
   EPOCH_BOUNDARIES_ABI,
   KBF_AUDITS_V2_ABI,
+  KBF_V2_CHECK,
+  KBF_V2_CHECK_BITS,
   TEE_ATTESTATION_AUDITS_ABI,
   VERIFICATION_POINTS_POLICY_V2_ABI,
   VERIFICATION_REGISTRY_ABI,
@@ -90,7 +92,7 @@ describe('V2 verification client ABIs match the contracts', () => {
 
   it('the paid modules submit with the exact write signatures', () => {
     expect(new Interface(KBF_AUDITS_V2_ABI as unknown as string[]).getFunction('submitModelAudit')!.format('sighash'))
-      .toBe('submitModelAudit(uint256,bytes32,bytes32,string,(uint256,bytes32,uint8)[])');
+      .toBe('submitModelAudit(uint256,bytes32,bytes32,string,(uint256,bytes32,uint8,uint16)[])');
     expect(new Interface(BILLING_AUDITS_ABI as unknown as string[]).getFunction('submitBillingAudit')!.format('sighash'))
       .toBe('submitBillingAudit(uint256,bytes32,bytes32,string,(uint256,bytes32,uint8,uint16)[])');
     expect(new Interface(TEE_ATTESTATION_AUDITS_ABI as unknown as string[]).getFunction('submitTeeAttestation')!.format('sighash'))
@@ -102,7 +104,7 @@ describe('V2 verification client ABIs match the contracts', () => {
     const event = billing.getEvent('BillingServiceStatusChanged')!;
     expect(event.inputs.map((input) => input.name)).toEqual(['agentId', 'serviceHash', 'modelHash', 'verdict', 'previous', 'penaltyBps', 'faultFlags', 'validUntilEpoch']);
     const kbf = contractInterface('AntseedKbfAuditsV2').getEvent('ModelServiceStatusChanged')!;
-    expect(kbf.inputs.map((input) => input.name)).toEqual(['agentId', 'serviceHash', 'modelHash', 'previous', 'current', 'epoch', 'validUntilEpoch']);
+    expect(kbf.inputs.map((input) => input.name)).toEqual(['agentId', 'serviceHash', 'modelHash', 'previous', 'current', 'diffChecks', 'epoch', 'validUntilEpoch']);
   });
 
   it('role and check-bit constants are the contract values', () => {
@@ -120,5 +122,11 @@ describe('V2 verification client ABIs match the contracts', () => {
       expect(match, `CHECK_${name}`).not.toBeNull();
       expect(Number(match![1])).toBe(value);
     }
+    const kbf = readFileSync(join(contracts, 'verification', 'modules', 'AntseedKbfAuditsV2.sol'), 'utf8');
+    const kbfBits = [...kbf.matchAll(/uint8 internal constant CHECK_([A-Z_]+) = (\d+);/g)].map((m) => [m[1], Number(m[2])]);
+    expect(Object.fromEntries(kbfBits)).toEqual(KBF_V2_CHECK);
+    expect(KBF_V2_CHECK_BITS).toEqual(Object.values(KBF_V2_CHECK));
+    const defaults = /enabledChecks =\s*([^;]+);/.exec(kbf);
+    expect(defaults?.[1].replace(/\s+/g, ' ')).toBe('ModelCheckCodes.DIFF_QUESTIONS | ModelCheckCodes.DIFF_TOKENIZER | ModelCheckCodes.DIFF_RANDOMNESS');
   });
 });

@@ -15,6 +15,7 @@ import { submitTeeAttestation, type TeeLevelVerdictLike } from '../../../verifie
 import { attestTeeFromProxy } from '../../../verifier/publish/tee-live.js'
 import { settleRewardsRemainder } from '../../../verifier/publish/rewards.js'
 import { describeChecks } from '../../../verifier/publish/billing.js'
+import { describeModelChecks } from '../../../verifier/publish/kbf-v2.js'
 import type { PublishOutcome } from '../../../verifier/publish/outcome.js'
 
 /**
@@ -254,7 +255,7 @@ export function registerVerifierV2Commands(verifier: Command): void {
 
   verifier
     .command('v2-status')
-    .description('V2: this auditor\'s roles, the epoch, its audit window and the billing check penalties')
+    .description('V2: this auditor\'s roles, the epoch, its audit window, the model checks on or off and the billing check penalties')
     .option('--auditor <address>', 'the auditor address (default: verifier.auditor or the data-dir identity)')
     .option('--rpc-url <url>', 'Base JSON-RPC URL override')
     .action(async (options: ChainOptions & { auditor?: string }, command: Command) => {
@@ -271,6 +272,7 @@ export function registerVerifierV2Commands(verifier: Command): void {
       console.log(`Auditor: ${address} (payout ${payout})`)
       console.log(`Epoch: ${current}; grace ${grace}s; epoch ${current - 1n} billing window ${previousOpen ? 'open' : 'closed'}`)
       console.log(`Roles: ${roles}`)
+      for (const line of await describeModelChecks(suite)) console.log(`Model ${line}`)
       for (const line of await describeChecks(suite)) console.log(`Billing ${line}`)
     })
 }
