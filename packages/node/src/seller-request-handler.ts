@@ -1902,7 +1902,10 @@ export class SellerRequestHandler {
   }
 
   private _handleModelsRequest(request: SerializedHttpRequest): SerializedHttpResponse {
-    const allServices = this._deps.providers.flatMap((p) => p.services);
+    // The model list: a service a provider serves on data alone is no model (it is listed only
+    // under `GET /v1/models?type=data` on the buyer's proxy), unless another provider serves the name as one.
+    const allServices = this._deps.providers.flatMap((p) =>
+      p.services.filter((service) => matchesServiceRouteProtocol(p.serviceApiProtocols?.[service], undefined)));
     const now = Math.floor(Date.now() / 1000);
 
     // GET /v1/models/:id — single model lookup

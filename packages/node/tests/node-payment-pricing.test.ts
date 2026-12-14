@@ -1310,6 +1310,34 @@ describe('SellerRequestHandler payment pricing selection', () => {
     expect(body.data.map((m: { id: string }) => m.id).sort()).toEqual(['gpt-5.4', 'gpt-5.5']);
   });
 
+  it('lists no service a provider serves on data alone as a model, unless another provider serves the name as one', async () => {
+    const lookup = async (providers: ReturnType<typeof makeProvider>[], path: string) => {
+      const handler = makeSellerRequestHandler({
+        providers, sellerPaymentManager: null, sessionTracker: null, channelsClient: null, announcer: null, emit: () => false,
+      });
+      const sentFrames: Uint8Array[] = [];
+      const { mux } = handler.handleConnection(makeConn(sentFrames), 'b'.repeat(40), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any);
+      await mux.handleFrame({
+        type: MessageType.HttpRequest, messageId: 1,
+        payload: encodeHttpRequest({ requestId: 'req-models', method: 'GET', path, headers: {}, body: new Uint8Array(0) }),
+      });
+      const response = decodeHttpResponse(decodeFrame(sentFrames[0]!)!.message.payload);
+      return { statusCode: response.statusCode, body: JSON.parse(new TextDecoder().decode(response.body)) };
+    };
+    const data = makeProvider(1, 1, {
+      name: 'api402', services: ['gpt-5.5', 'flights'], serviceApiProtocols: { flights: ['http-402'], 'gpt-5.5': ['openai-chat-completions'] },
+    });
+    const list = await lookup([data], '/v1/models');
+    expect(list.body.data.map((m: { id: string }) => m.id)).toEqual(['gpt-5.5']);
+    expect((await lookup([data], '/v1/models/flights')).statusCode).toBe(404);
+    expect((await lookup([data], '/v1/models/gpt-5.5')).statusCode).toBe(200);
+
+    const chat = makeProvider(1, 1, { name: 'openai', services: ['flights'], serviceApiProtocols: { flights: ['openai-chat-completions'] } });
+    const both = await lookup([data, chat], '/v1/models');
+    expect(both.body.data.map((m: { id: string }) => m.id)).toEqual(['gpt-5.5', 'flights']);
+    expect((await lookup([data, chat], '/v1/models/flights')).statusCode).toBe(200);
+  });
+
   it('routes GET /v1/models/:id to the local handler even when a query string is appended', async () => {
     const provider = makeProvider(1, 1, {
       name: 'openai',
