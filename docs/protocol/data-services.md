@@ -66,13 +66,17 @@ and the buyer passes the same ones on. An `x-antseed-*` header the API sent is d
 own.
 
 A provider hands its answer over as its `Content-Encoding` says it is: a provider whose HTTP client
-decoded the body drops the header, as Antseed's HTTP relay does. A body labelled gzip, deflate or
+decoded the body drops the header. Antseed's HTTP relay calls a data API with a client that decodes
+nothing and asks for no content coding, so the body, a range included, reaches the seller as the API
+sent it, with its `Content-Encoding`; that client also sends the buyer's body with any method, a
+`GET`'s too, and never follows a redirect. A body labelled gzip, deflate or
 br is decoded and goes on without the header; one that does not decode, or decodes from only part
 of its bytes, is corrupt, and answered with `502 data_response_undecodable`. A body in an encoding
 the seller cannot undo (`zstd`, for example), and a range of an encoded body (`206` with
 `Content-Range`), which does not decode alone, are passed on as sent with their headers. An answer
 whose body and kept headers are larger than one answer carries (16 MiB less 64 KiB, as sent or
-decoded) is answered with `502 data_response_too_large`. Both refusals cost nothing, carry no
+decoded; on a WebRTC data channel, whose messages are smaller, the channel's largest message less
+64 KiB) is answered with `502 data_response_too_large`. Both refusals cost nothing, carry no
 `x-antseed-data-response` mark, and do not count against the seller's health, on either side.
 
 A provider hands over a `Location` as a path relative to the API's base URL, starting with `/`:
@@ -110,6 +114,7 @@ serviceUnitBillingModels: {
   empty result set such as `{"rows":[]}`.
 - A refusal, an error (the API's own `402` among them) and a 2xx with no body are free. A seller
   that wants an empty result to be free answers it with `204` or with no body.
+- An answer the seller could not send, because the buyer's connection closed first, is free.
 - Buyer and seller run the same function on the same request and response bytes
   (`@antseed/buyer-core/unit-billing`), so they always agree on the charge.
 - A billing model with no components is a free service.
