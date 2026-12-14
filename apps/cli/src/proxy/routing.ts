@@ -64,6 +64,8 @@ export function findMissingRequiredParameters(
   requestedService: string | null,
   requiredParameters: readonly string[],
   exactService = false,
+  /** A data service is matched by its exact name, case included: another API's capabilities never stand in for it. */
+  caseSensitiveService = false,
 ): string[] {
   if (requiredParameters.length === 0) return []
   const service = requestedService?.trim()
@@ -73,10 +75,12 @@ export function findMissingRequiredParameters(
     .find((key) => key.toLowerCase() === provider.toLowerCase())
   const services = providerKey ? peer.providerServiceCapabilities?.[providerKey]?.services : undefined
   const lowered = service.toLowerCase()
-  const serviceKey = services
-    ? Object.keys(services).find((key) => key.trim().toLowerCase() === lowered)
-      ?? (exactService ? undefined : Object.keys(services).find((key) => isRequestedServiceMatch(key, service)))
-    : undefined
+  const serviceKey = !services
+    ? undefined
+    : caseSensitiveService
+      ? (requestedService && Object.prototype.hasOwnProperty.call(services, requestedService) ? requestedService : undefined)
+      : Object.keys(services).find((key) => key.trim().toLowerCase() === lowered)
+        ?? (exactService ? undefined : Object.keys(services).find((key) => isRequestedServiceMatch(key, service)))
   const announced = serviceKey ? services?.[serviceKey]?.supportedParameters : undefined
   if (!announced) return [...requiredParameters]
 
@@ -303,7 +307,8 @@ export function findMissingRouteParameters(
   if (requiredParameters.length === 0) return []
   if (plan.selection?.requiresTransform) return [...requiredParameters]
   if (plan.serviceId) {
-    return findMissingRequiredParameters(peer, plan.provider, plan.serviceId, requiredParameters, true)
+    const dataService = isDataServiceProtocol(plan.selection?.targetProtocol ?? null)
+    return findMissingRequiredParameters(peer, plan.provider, plan.serviceId, requiredParameters, true, dataService)
   }
   return findMissingRequiredParameters(peer, plan.provider, requestedService, requiredParameters, false)
 }
@@ -687,6 +692,9 @@ export function findUnannouncedRequestParameters(
 ): string[] {
   const normalizedService = requestedService?.trim().toLowerCase()
   if (!requestProtocol || !normalizedService) return []
+  // A data call's payload is the caller's, for an API with its own schema:
+  // its keys are not checked against a model's parameters, nor logged.
+  if (isDataServiceProtocol(requestProtocol)) return []
 
   const providerKey = Object.keys(peer.providerServiceCapabilities ?? {})
     .find((key) => key.toLowerCase() === provider.toLowerCase())
