@@ -80,7 +80,7 @@ import {
 } from '@antseed/api-adapter';
 import { parseResponseUsage, type ResponseUsage } from './utils/response-usage.js';
 import { exposedResponseHeaders } from './utils/response-headers.js';
-import { exposedDataResponse, type DataRelayResult } from './utils/data-response.js';
+import { dataResponseLimit, exposedDataResponse, type DataRelayResult } from './utils/data-response.js';
 import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/response-body.js';
 import { usageForBilling } from '@antseed/buyer-core';
 import { isCanonicalRequestPath, isUnambiguousDataRequestPath } from './proxy/request-path.js';
@@ -1230,9 +1230,10 @@ export class SellerRequestHandler {
           // seller marks and checks the whole answer before the buyer sees any of it. Its headers go
           // through the filter for data answers, and its body is the provider's own API answer, sent
           // as is (only decoded): like a video download, it skips the cost rewrite, since a data
-          // API's `usage` or `cost` field is its own data, not the seller's upstream cost.
+          // API's `usage` or `cost` field is its own data, not the seller's upstream cost. The answer
+          // leaves in one frame, so it must fit this connection's largest message.
           const dataResult: DataRelayResult<SerializedHttpResponse> | null = dataRoute
-            ? await exposedDataResponse(await provider.handleRequest(request))
+            ? await exposedDataResponse(await provider.handleRequest(request), dataResponseLimit(conn.maxMessageBytes))
             : null;
           let response = dataResult ? dataResult.response : await this._executeRequest(provider, request, sellerCost, {
             // A worker's slot is held only while its buyer can still take the answer.

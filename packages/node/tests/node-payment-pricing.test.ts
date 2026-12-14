@@ -7,7 +7,7 @@ import { SellerRequestHandler, assertSingleRoutingService } from '../src/seller-
 import type { SerializedHttpRequest } from '../src/types/http.js';
 import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
 import { decodeHttpResponse, encodeHttpRequest, encodeHttpResponse } from '../src/proxy/request-codec.js';
-import { MAX_DATA_RESPONSE_BYTES } from '../src/utils/data-response.js';
+import { dataResponseLimit, MAX_DATA_RESPONSE_BYTES } from '../src/utils/data-response.js';
 import { MAX_FRAME_PLAINTEXT_BYTES } from '../src/p2p/secure-channel.js';
 import { FRAME_HEADER_SIZE } from '@antseed/protocol/messages';
 import { isDataRelayRefusal } from '@antseed/api-adapter';
@@ -3277,6 +3277,32 @@ describe('data service seller payments', () => {
     expect(harness.provider.handleRequest).toHaveBeenCalledOnce();
     expect(harness.spm.recordSpend).not.toHaveBeenCalledWith('session-1', 5000n);
     expect(harness.paymentMux.sendNeedAuth).not.toHaveBeenCalledWith(expect.objectContaining({ lastRequestCost: '5000' }));
+  });
+
+  it("refuses, unbilled, a data answer larger than the connection's largest message, as on a WebRTC data channel", async () => {
+    expect(dataResponseLimit(null)).toBe(MAX_DATA_RESPONSE_BYTES);
+    expect(dataResponseLimit(256 * 1024)).toBe(192 * 1024);
+    expect(dataResponseLimit(64 * 1024 * 1024)).toBe(MAX_DATA_RESPONSE_BYTES);
+    const answerOf = (bytes: number) => async (request: { requestId: string }) => ({
+      requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/octet-stream' }, body: new Uint8Array(bytes),
+    });
+    // Over TCP, a 300 KiB answer goes through.
+    const tcp = setup();
+    vi.mocked(tcp.provider.handleRequest).mockImplementationOnce(answerOf(300 * 1024));
+    expect((await tcp.send('tcp')).statusCode).toBe(200);
+
+    // A data channel takes 256 KiB a message: the same answer would never leave, so it is refused and free.
+    const webrtc = setup({}, {}, { maxMessageBytes: 256 * 1024 });
+    vi.mocked(webrtc.provider.handleRequest).mockImplementationOnce(answerOf(300 * 1024));
+    const refused = await webrtc.send('webrtc-too-large');
+    expect(refused.statusCode).toBe(502);
+    expect(JSON.parse(new TextDecoder().decode(refused.body))).toMatchObject({ error: { code: 'data_response_too_large' } });
+    expect(isDataRelayRefusal(refused)).toBe(true);
+    expect(webrtc.spm.recordSpend).toHaveBeenLastCalledWith('session-1', 0n);
+    // One that fits the channel is answered and paid for.
+    vi.mocked(webrtc.provider.handleRequest).mockImplementationOnce(answerOf(150 * 1024));
+    expect((await webrtc.send('webrtc-fits')).statusCode).toBe(200);
+    expect(webrtc.spm.recordSpend).toHaveBeenLastCalledWith('session-1', 5000n);
   });
 
   it('never runs a call named to one provider on another', async () => {
