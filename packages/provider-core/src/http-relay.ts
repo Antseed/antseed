@@ -5,6 +5,7 @@ import { swapAuthHeader, validateAllowedService, validateRequestService } from '
 import Bottleneck from 'bottleneck';
 import { baseRelativeLocation, stripRelayRequestHeaders, stripRelayResponseHeaders } from './http-headers.js';
 import { pinnedUpstreamModel } from './pinned-upstream-model.js';
+import { rawHttpFetch } from './raw-http-fetch.js';
 import { serviceAliasKey } from './service-alias.js';
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 5 * 60_000;
@@ -648,18 +649,23 @@ export class HttpRelay {
         if (!controller.signal.aborted) timeout.refresh();
       };
       try {
-        const response = await fetch(url, {
-          // A data API's redirect is its answer: its Location goes back to the buyer as a path
-          // (see `_deliver`), and following it would send the call, a write too, somewhere else.
-          redirect: dataCall ? 'manual' : this._config.redirect ?? 'error',
-          method: swappedRequest.method,
-          headers,
-          // A view, not a copy: fetch takes its own copy of the bytes.
-          body: swappedRequest.method !== 'GET' && swappedRequest.method !== 'HEAD'
-            ? Buffer.from(swappedRequest.body.buffer, swappedRequest.body.byteOffset, swappedRequest.body.byteLength)
-            : undefined,
-          signal: controller.signal,
-        });
+        // A data call goes out over `rawHttpFetch`: its answer comes back as the API sent it (a
+        // content coding or a range is left as is, for the seller to handle), its body is sent
+        // whatever the method, a GET's too, and its redirect is its answer, never followed: its
+        // Location goes back to the buyer as a path (see `_deliver`), and following it would send
+        // the call, a write too, somewhere else.
+        const response = dataCall
+          ? await rawHttpFetch(url, { method: swappedRequest.method, headers, body: swappedRequest.body, signal: controller.signal })
+          : await fetch(url, {
+            redirect: this._config.redirect ?? 'error',
+            method: swappedRequest.method,
+            headers,
+            // A view, not a copy: fetch takes its own copy of the bytes.
+            body: swappedRequest.method !== 'GET' && swappedRequest.method !== 'HEAD'
+              ? Buffer.from(swappedRequest.body.buffer, swappedRequest.body.byteOffset, swappedRequest.body.byteLength)
+              : undefined,
+            signal: controller.signal,
+          });
         refreshTimeout();
         return {
           response, headers, url, baseUrl: upstream.baseUrl, signal: controller.signal, refreshTimeout,
@@ -767,8 +773,9 @@ export class HttpRelay {
 
     // Build response headers, stripping hop-by-hop and encoding headers.
     // Node.js fetch auto-decompresses gzip/br responses, so we must strip
-    // content-encoding to prevent the client from double-decompressing.
-    const responseHeaders = stripRelayResponseHeaders(fetchResponse);
+    // content-encoding to prevent the client from double-decompressing. A data answer's body is
+    // the API's bytes as sent (`rawHttpFetch`), so it keeps its Content-Encoding.
+    const responseHeaders = stripRelayResponseHeaders(fetchResponse, { keepContentEncoding: dataCall });
     // A data call's Location goes on only as a path under the API's base URL, the form a data
     // answer relays (docs/protocol/data-services.md); any other is dropped, never passed on as
     // received. Every other call's Location is left as the upstream sent it.

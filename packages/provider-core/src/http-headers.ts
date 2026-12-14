@@ -39,11 +39,23 @@ export function stripRelayRequestHeaders(
   return out;
 }
 
-export function stripRelayResponseHeaders(response: Response): Record<string, string> {
+export interface StripRelayResponseHeadersOptions {
+  /** Keep `Content-Encoding`, for a body read as the upstream sent it, not decoded by `fetch`. */
+  keepContentEncoding?: boolean;
+}
+
+export function stripRelayResponseHeaders(
+  response: Response,
+  options: StripRelayResponseHeadersOptions = {},
+): Record<string, string> {
   const headers: Record<string, string> = {};
   response.headers.forEach((value, key) => {
     const lower = key.toLowerCase();
-    if (!HOP_BY_HOP_HEADERS.has(lower) && lower !== 'content-encoding' && lower !== 'content-length') {
+    if (
+      !HOP_BY_HOP_HEADERS.has(lower)
+      && (lower !== 'content-encoding' || options.keepContentEncoding === true)
+      && lower !== 'content-length'
+    ) {
       headers[lower] = value;
     }
   });

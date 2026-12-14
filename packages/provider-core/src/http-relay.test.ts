@@ -4,6 +4,12 @@ import { baseRelativeLocation } from './http-headers.js';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/node';
 import { ANTSEED_STREAMING_RESPONSE_HEADER } from '@antseed/node';
 
+// Data calls go out over `rawHttpFetch`; here they reach the stubbed `fetch` as every other call
+// does. `http-relay-data-wire.test.ts` drives the real client against a local server.
+vi.mock('./raw-http-fetch.js', () => ({
+  rawHttpFetch: (url: string, init: RequestInit) => globalThis.fetch(url, init),
+}));
+
 function makeRequest(overrides?: Partial<SerializedHttpRequest>): SerializedHttpRequest {
   return {
     requestId: 'req-1',
@@ -1684,7 +1690,7 @@ describe('HttpRelay data calls', () => {
   const dataConfig = (overrides?: Partial<RelayConfig>) =>
     makeConfig({ baseUrl: 'https://api.example.com/v2/', allowedServices: ['flights'], ...overrides });
 
-  it('calls the API at its own path and query under the base URL, with no body for a GET', async () => {
+  it('calls the API at its own path and query under the base URL', async () => {
     const fetchMock = vi.fn().mockResolvedValue(json(200, { flights: [] }));
     globalThis.fetch = fetchMock as unknown as typeof fetch;
     const responses: SerializedHttpResponse[] = [];
@@ -1697,7 +1703,8 @@ describe('HttpRelay data calls', () => {
       'https://api.example.com/v2/',
       'https://api.example.com/v2/?page=2',
     ]);
-    expect(fetchMock.mock.calls[0]![1].body).toBeUndefined();
+    // An empty GET body is the buyer's, and goes out as nothing (`http-relay-data-wire.test.ts`).
+    expect(fetchMock.mock.calls[0]![1].body).toHaveLength(0);
     expect(responses.map((res) => res.statusCode)).toEqual([200, 200, 200]);
   });
 
@@ -1779,7 +1786,6 @@ describe('HttpRelay data calls', () => {
     const responses: SerializedHttpResponse[] = [];
     const relay = new HttpRelay(dataConfig({ redirect: 'follow' }), { onResponse: (res) => responses.push(res) });
     await relay.handleRequest(makeRequest({ method: 'POST', path: '/v1/data/flights/orders', body: new TextEncoder().encode('{}') }));
-    expect(fetchMock.mock.calls[0]![1]).toMatchObject({ redirect: 'manual' });
     expect(responses.map((res) => [res.statusCode, res.headers['location']])).toEqual([[303, '/orders/7']]);
   });
 
