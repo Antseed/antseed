@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import type { PeerInfo } from '@antseed/node'
+import type { PeerInfo, ServiceCapabilityModality } from '@antseed/node'
 import {
   findMissingRequiredParameters,
-  findRouteInputModalities,
   findUnannouncedRequestParameters,
   parseRequiredParametersHeader,
+  resolvePeerRoutePlan,
 } from './routing.js'
 
 const encode = (value: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(value))
@@ -125,22 +125,63 @@ test('matches provider and service names case-insensitively', () => {
   assert.deepEqual(unannounced, ['seed'])
 })
 
-test('prefers the exact provider and service over names that differ only in case', () => {
-  const peer = makePeer({
+type ServiceInputs = ServiceCapabilityModality[] | 'none'
+
+/** Two offers whose provider and service names differ only in case, with their own prices and inputs. */
+function caseCollidingPeer(imageUsd: number, textUsd: number, imageInputs: ServiceInputs = ['text', 'image'], textInputs: ServiceInputs = ['text']): PeerInfo {
+  const price = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd })
+  const capabilities = (inputs: ServiceInputs) => (inputs === 'none' ? {} : { inputs })
+  return makePeer({
+    providers: ['OpenAI', 'openai'],
+    providerPricing: {
+      OpenAI: { defaults: price(imageUsd), services: { 'example-model': price(imageUsd) } },
+      openai: { defaults: price(textUsd), services: { 'Example-Model': price(textUsd) } },
+    },
+    providerServiceApiProtocols: {
+      OpenAI: { services: { 'example-model': ['openai-chat-completions'] } },
+      openai: { services: { 'Example-Model': ['openai-chat-completions'] } },
+    },
     providerServiceCapabilities: {
-      OpenAI: { services: { 'example-model': { inputs: ['text', 'pdf'] } } },
-      openai: {
-        services: {
-          'Example-Model': { inputs: ['text'] },
-          'example-model': { inputs: ['text', 'image'] },
-        },
-      },
+      OpenAI: { services: { 'example-model': capabilities(imageInputs) } },
+      openai: { services: { 'Example-Model': capabilities(textInputs) } },
     },
   })
-  const inputsOf = (provider: string, serviceId: string) => findRouteInputModalities(peer, { provider, selection: null, serviceId })
-  assert.deepEqual(inputsOf('openai', 'example-model'), ['text', 'image'])
-  assert.deepEqual(inputsOf('openai', 'Example-Model'), ['text'])
-  assert.deepEqual(inputsOf('OpenAI', 'example-model'), ['text', 'pdf'])
+}
+
+test('a route plan carries the input modalities of the exact offer it selected', () => {
+  const imagePlan = resolvePeerRoutePlan(caseCollidingPeer(1, 2), 'anthropic-messages', 'example-model', null)
+  assert.equal(imagePlan?.serviceId, 'example-model')
+  assert.equal(imagePlan?.selection?.targetProtocol, 'openai-chat-completions')
+  assert.deepEqual(imagePlan?.inputModalities, ['text', 'image'])
+
+  const textPlan = resolvePeerRoutePlan(caseCollidingPeer(2, 1), 'anthropic-messages', 'example-model', null)
+  assert.equal(textPlan?.serviceId, 'Example-Model')
+  assert.equal(textPlan?.selection?.targetProtocol, 'openai-chat-completions')
+  assert.deepEqual(textPlan?.inputModalities, ['text'])
+})
+
+test('a route plan keeps unknown inputs unknown and announced empty inputs empty', () => {
+  const missing = resolvePeerRoutePlan(caseCollidingPeer(1, 2, 'none'), 'anthropic-messages', 'example-model', null)
+  assert.equal(missing?.serviceId, 'example-model')
+  assert.equal(missing?.inputModalities, undefined)
+
+  const empty = resolvePeerRoutePlan(caseCollidingPeer(1, 2, []), 'anthropic-messages', 'example-model', null)
+  assert.deepEqual(empty?.inputModalities, [])
+})
+
+test('a provider-only fallback plan has no input modalities', () => {
+  const plan = resolvePeerRoutePlan(caseCollidingPeer(1, 2), 'openai-chat-completions', 'other-model', null, { serviceFilterMode: 'lenient' })
+  assert.equal(plan?.serviceId, null)
+  assert.equal(plan?.inputModalities, undefined)
+})
+
+test('a route plan without a request protocol carries the chosen offer inputs', () => {
+  const imagePlan = resolvePeerRoutePlan(caseCollidingPeer(1, 2), null, 'example-model', null)
+  assert.equal(imagePlan?.serviceId, 'example-model')
+  assert.deepEqual(imagePlan?.inputModalities, ['text', 'image'])
+  const textPlan = resolvePeerRoutePlan(caseCollidingPeer(2, 1), null, 'example-model', null)
+  assert.equal(textPlan?.serviceId, 'Example-Model')
+  assert.deepEqual(textPlan?.inputModalities, ['text'])
 })
 
 test('checks multipart text fields and ignores file parts', () => {

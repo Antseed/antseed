@@ -4932,7 +4932,7 @@ test('a Messages tool result image reaches a Chat seller only when its service t
 
   assert.deepEqual(await sentTo(['text']), [toolReply])
   assert.deepEqual(await sentTo(['text', 'image']), [toolReply, { role: 'user', content: [
-    { type: 'text', text: 'The result of tool call call_1:' },
+    { type: 'text', text: 'Media from tool result 1:' },
     { type: 'image_url', image_url: { url: 'data:image/png;base64,aW1hZ2U=' } },
   ] }])
 })
@@ -7881,6 +7881,43 @@ test('a buffered Chat reply with empty choices translated to Messages fails over
   assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
   assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 1)
   assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.successes ?? 0, 0)
+})
+
+test('a tool result image dropped for a text-only Chat seller reaches the image-capable seller the request fails over to', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  cheap.providerServiceCapabilities = { openai: { services: { 'gpt-5': { inputs: ['text'] } } } }
+  pricier.providerServiceCapabilities = { openai: { services: { 'gpt-5': { inputs: ['text', 'image'] } } } }
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const sent = new Map<string, Array<{ role: string }>>()
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    sent.set(peer.peerId, (JSON.parse(new TextDecoder().decode(request.body)) as { messages: Array<{ role: string }> }).messages)
+    if (peer.peerId === cheap.peerId) {
+      return jsonResponse(request.requestId, 200, { id: 'chatcmpl-empty', object: 'chat.completion', model: 'gpt-5', choices: [] })
+    }
+    return jsonResponse(request.requestId, 200, answer('from pricier'))
+  }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'anthropic-version': '2023-06-01' },
+    body: { model: 'gpt-5', max_tokens: 100, messages: [
+      { role: 'user', content: 'Show me the screenshot.' },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'call_1', name: 'screenshot', input: {} }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_1', content: [
+        { type: 'text', text: 'Captured.' },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } },
+      ] }] },
+    ] },
+  }))
+  assert.equal(res.statusCode, 200)
+  assert.equal(JSON.parse(res.body).content?.[0]?.text, 'from pricier')
+  const toolReply = { role: 'tool', tool_call_id: 'call_1', content: 'Captured.' }
+  assert.deepEqual(sent.get(cheap.peerId)?.slice(2), [toolReply])
+  assert.deepEqual(sent.get(pricier.peerId)?.slice(2), [toolReply, { role: 'user', content: [
+    { type: 'text', text: 'Media from tool result 1:' },
+    { type: 'image_url', image_url: { url: 'data:image/png;base64,aW1hZ2U=' } },
+  ] }])
 })
 
 test('a keepalive-only Chat stream translated to Messages is scored as an unfinished seller failure, not a success', async () => {

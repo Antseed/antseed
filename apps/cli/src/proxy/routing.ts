@@ -27,6 +27,8 @@ export type PeerProtocolRoutePlan = {
   provider: string
   selection: TargetProtocolSelection | null
   serviceId: string | null
+  /** Input modalities the selected offer announces; absent when unknown. */
+  inputModalities?: readonly string[]
 }
 
 export type CandidatePeerRouteSelection = {
@@ -56,28 +58,6 @@ export function parseRequiredParametersHeader(value: string | undefined): string
   return parameters
 }
 
-function findServiceCapabilities(peer: PeerInfo, provider: string, requestedService: string | null, exactService: boolean) {
-  const service = requestedService?.trim()
-  if (!service) return undefined
-  const capabilities = peer.providerServiceCapabilities ?? {}
-  // Names that differ only in case can be distinct entries, so an exact match wins.
-  const providerKey = Object.hasOwn(capabilities, provider)
-    ? provider
-    : Object.keys(capabilities).find((key) => key.toLowerCase() === provider.toLowerCase())
-  const services = providerKey ? capabilities[providerKey]?.services : undefined
-  if (!services) return undefined
-  if (Object.hasOwn(services, service)) return services[service]
-  const lowered = service.toLowerCase()
-  const serviceKey = Object.keys(services).find((key) => key.trim().toLowerCase() === lowered)
-    ?? (exactService ? undefined : Object.keys(services).find((key) => isRequestedServiceMatch(key, service)))
-  return serviceKey ? services[serviceKey] : undefined
-}
-
-/** Input modalities the route's service announces; undefined when it announces none. */
-export function findRouteInputModalities(peer: PeerInfo, plan: PeerProtocolRoutePlan): string[] | undefined {
-  return findServiceCapabilities(peer, plan.provider, plan.serviceId, true)?.inputs
-}
-
 /** Required parameters are strict: missing capability metadata is unsupported. */
 export function findMissingRequiredParameters(
   peer: PeerInfo,
@@ -87,7 +67,18 @@ export function findMissingRequiredParameters(
   exactService = false,
 ): string[] {
   if (requiredParameters.length === 0) return []
-  const announced = findServiceCapabilities(peer, provider, requestedService, exactService)?.supportedParameters
+  const service = requestedService?.trim()
+  if (!service) return [...requiredParameters]
+
+  const providerKey = Object.keys(peer.providerServiceCapabilities ?? {})
+    .find((key) => key.toLowerCase() === provider.toLowerCase())
+  const services = providerKey ? peer.providerServiceCapabilities?.[providerKey]?.services : undefined
+  const lowered = service.toLowerCase()
+  const serviceKey = services
+    ? Object.keys(services).find((key) => key.trim().toLowerCase() === lowered)
+      ?? (exactService ? undefined : Object.keys(services).find((key) => isRequestedServiceMatch(key, service)))
+    : undefined
+  const announced = serviceKey ? services?.[serviceKey]?.supportedParameters : undefined
   if (!announced) return [...requiredParameters]
 
   const supported = new Set(announced.map((parameter) => parameter.trim().toLowerCase()))
@@ -469,7 +460,7 @@ function selectAdvertisedServiceByProtocol(
       if (!selection) continue
       compatible.push({
         offer,
-        plan: { provider, selection, serviceId: offer.serviceId },
+        plan: { provider, selection, serviceId: offer.serviceId, inputModalities: offer.capabilities?.inputs },
       })
     }
   }
@@ -550,7 +541,12 @@ export function resolvePeerRoutePlan(
           const freeOffers = preferFreeRoutes ? activePool.filter((offer) => isOfferFreeByPrice(peer, offer)) : []
           const chosen = pickAdvertisedServiceOffer(requestedService, freeOffers.length > 0 ? freeOffers : activePool)
           if (!chosen) continue
-          const plan: PeerProtocolRoutePlan = { provider, selection: null, serviceId: chosen.serviceId }
+          const plan: PeerProtocolRoutePlan = {
+            provider,
+            selection: null,
+            serviceId: chosen.serviceId,
+            inputModalities: chosen.capabilities?.inputs,
+          }
           if (isCapable && (!preferFreeRoutes || freeOffers.length > 0)) return plan
           if (isCapable && !capableFallback) capableFallback = plan
           if (!fallback) fallback = plan
@@ -651,8 +647,15 @@ export function findUnannouncedRequestParameters(
   requestProtocol: ServiceApiProtocol | null,
   request: SerializedHttpRequest,
 ): string[] {
-  if (!requestProtocol) return []
-  const announced = findServiceCapabilities(peer, provider, requestedService, true)?.supportedParameters
+  const normalizedService = requestedService?.trim().toLowerCase()
+  if (!requestProtocol || !normalizedService) return []
+
+  const providerKey = Object.keys(peer.providerServiceCapabilities ?? {})
+    .find((key) => key.toLowerCase() === provider.toLowerCase())
+  const services = providerKey ? peer.providerServiceCapabilities?.[providerKey]?.services : undefined
+  if (!services) return []
+  const serviceKey = Object.keys(services).find((key) => key.toLowerCase() === normalizedService)
+  const announced = serviceKey ? services[serviceKey]?.supportedParameters : undefined
   if (!announced || announced.length === 0) return []
 
   const fields = extractRequestBodyFields(request.headers, request.body)

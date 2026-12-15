@@ -126,7 +126,6 @@ import {
   findExactAdvertisedServiceOffer,
   findAdvertisedServiceProtocols,
   findFailingServiceOffers,
-  findRouteInputModalities,
   getExplicitProviderOverride,
   getExplicitPeerIdOverride,
   isOfferFreeByPrice,
@@ -6295,7 +6294,7 @@ export class BuyerProxy {
         to: strategy.to,
         streamRequested: clientWantsStreaming,
         chatCacheControl: strategy.chatCacheControl,
-        targetInputModalities: findRouteInputModalities(selectedPeer, selectedRoutePlan),
+        targetInputModalities: selectedRoutePlan.inputModalities,
       })
       if (!transformed) {
         res.writeHead(502, { 'content-type': 'text/plain' })
