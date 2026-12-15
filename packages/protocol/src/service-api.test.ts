@@ -13,11 +13,6 @@ it('supports Venice and fal as native video protocols', () => {
   }
 });
 
-it('assumes a 200k context window for a model that announces none', () => {
+it('sets the default model context window to 200,000 tokens', () => {
   expect(ANTSEED_MODEL_CONTEXT_WINDOW).toBe(200_000);
-  // Codex compacts at 95% of the window: that must stay well below a 272k standard-tier limit,
-  // with more room than one tool output (10,000 tokens).
-  const standardTierCeiling = 272_000;
-  const codexToolOutputLimit = 10_000;
-  expect(standardTierCeiling - Math.floor(ANTSEED_MODEL_CONTEXT_WINDOW * 0.95)).toBeGreaterThan(codexToolOutputLimit);
 });

@@ -1,8 +1,4 @@
-/**
- * The context window clients assume for a model whose sellers announce none. It is a conservative
- * fallback at the common 200k standard-tier limit, so a client that compacts at a share of it does
- * so before a 200k or 272k model limit, with room left for tool output.
- */
+/** Context window for generated tool configs and wrappers, and the desktop chat fallback when no window is known. */
 export const ANTSEED_MODEL_CONTEXT_WINDOW = 200_000;
 export const ANTSEED_MODEL_MAX_OUTPUT_TOKENS = 8_192;
 
