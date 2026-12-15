@@ -11,7 +11,7 @@ import type {
   TokenProvider,
   TokenProviderState,
 } from '@antseed/node';
-import { parseJsonObject, parseSseBlock } from '@antseed/api-adapter';
+import { isStreamErrorType, parseJsonObject, parseSseBlock } from '@antseed/api-adapter';
 import {
   BaseProvider,
   DEFAULT_HTTP_TIMEOUT_MS,
@@ -496,15 +496,17 @@ function collapseResponsesSseResponse(
   let result = parseResponsesSse(text);
   if (!result) {
     // The request asks for `text/event-stream`, so the relay and the seller
-    // treat a 2xx answer without a content type as a stream too.
+    // treat a 2xx answer without a content type as a stream too. A 204 or 205
+    // carries no body.
     const contentType = getHeader(response.headers, 'content-type').trim().toLowerCase();
     const isSseSuccess = response.statusCode >= 200 && response.statusCode < 300
+      && response.statusCode !== 204 && response.statusCode !== 205
       && (contentType ? contentType.includes('text/event-stream') : !parseJsonObject(text));
     if (!isSseSuccess) {
       return response;
     }
     // A 2xx stream that closed without a terminal event is a truncated answer.
-    result = { body: normalizeUpstreamStreamError({ message: 'Responses stream ended before completion' }), statusCode: 502 };
+    result = streamFailure({ message: 'Responses stream ended before completion' });
   }
   const body = movedInstructions !== undefined && result.statusCode === undefined
     ? withInstructions(result.body, movedInstructions)
@@ -526,21 +528,28 @@ const COLLAPSED_SSE_EVENTS = new Set([
   // `response.incomplete` ends a stream that hit `max_output_tokens`; it carries
   // the partial answer like `response.completed`.
   'response.incomplete',
-  'response.failed',
-  'error',
   'response.output_item.done',
 ]);
+
+function isCollapsibleEvent(event: string): boolean {
+  return COLLAPSED_SSE_EVENTS.has(event) || isStreamErrorType(event);
+}
+
+function streamFailure(payload: Record<string, unknown>): { body: Record<string, unknown>; statusCode: number } {
+  return { body: normalizeUpstreamStreamError(payload), statusCode: 502 };
+}
 
 function parseResponsesSse(text: string): { body: Record<string, unknown>; statusCode?: number } | null {
   // Keyed by the upstream's `output_index`, so a large or sparse index allocates nothing.
   const outputItems = new Map<number, Record<string, unknown>>();
 
   // SSE lines end in LF, CRLF or a lone CR, and a blank line ends an event.
-  for (const block of text.replace(/\r\n?/g, '\n').split('\n\n')) {
+  // What follows the last blank line is an unfinished event, so it is dropped.
+  for (const block of text.replace(/\r\n?/g, '\n').split('\n\n').slice(0, -1)) {
     const frame = parseSseBlock(block);
     if (!frame) continue;
     let event = frame.event?.trim() ?? '';
-    if (event !== '' && !COLLAPSED_SSE_EVENTS.has(event)) continue;
+    if (event !== '' && !isCollapsibleEvent(event)) continue;
 
     const data = frame.data.trim();
     if (!data || data === '[DONE]') continue;
@@ -550,14 +559,14 @@ function parseResponsesSse(text: string): { body: Record<string, unknown>; statu
       // The relay reports a stream cut mid-body (a timeout, a reset) as an
       // `error` event whose data is plain text.
       if (event === 'error') {
-        return { body: normalizeUpstreamStreamError({ message: data }), statusCode: 502 };
+        return streamFailure({ message: data });
       }
       continue;
     }
     // An event without an `event:` line is named by its payload's `type`.
     if (event === '') {
       event = typeof parsed.type === 'string' ? parsed.type : '';
-      if (!COLLAPSED_SSE_EVENTS.has(event)) continue;
+      if (!isCollapsibleEvent(event)) continue;
     }
 
     if (event === 'response.output_item.done') {
@@ -569,15 +578,14 @@ function parseResponsesSse(text: string): { body: Record<string, unknown>; statu
       continue;
     }
 
-    if (event === 'error') {
-      return { body: normalizeUpstreamStreamError(parsed), statusCode: 502 };
+    if (isStreamErrorType(event)) {
+      const payload = event === 'response.failed'
+        ? asJsonObject(parsed.response) ?? parsed
+        : parsed;
+      return streamFailure(payload);
     }
 
     const body = asJsonObject(parsed.response);
-    if (event === 'response.failed') {
-      return { body: normalizeUpstreamStreamError(body ?? parsed), statusCode: 502 };
-    }
-
     if (body) {
       if (outputItems.size > 0 && (!Array.isArray(body.output) || body.output.length === 0)) {
         const output = [...outputItems.entries()]

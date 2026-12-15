@@ -1023,17 +1023,17 @@ describe('provider-openai-responses plugin', () => {
     expect(JSON.parse(result.text)).toEqual({ error: { type: 'server_error', message: 'backend failed' } });
   });
 
+  const PARTIAL_RESPONSES_SSE = 'event: response.created\n'
+    + 'data: {"type":"response.created","response":{"id":"resp_c","status":"in_progress","output":[]}}\n\n'
+    + 'event: response.output_text.delta\n'
+    + 'data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"par"}\n\n';
+
   it.each([
     { format: 'spaced', frame: 'event: error\ndata: Upstream disconnected\n\n' },
     { format: 'compact', frame: 'event:error\ndata:Upstream disconnected\n\n' },
   ])('collapses a stream cut by a $format plain-text error event into a 502 JSON error', async ({ frame }) => {
     // What the relay appends when the upstream stops mid-body.
-    const partial = 'event: response.created\n'
-      + 'data: {"type":"response.created","response":{"id":"resp_c","status":"in_progress","output":[]}}\n\n'
-      + 'event: response.output_text.delta\n'
-      + 'data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"par"}\n\n';
-
-    const result = await collapseForNonStreamCaller(partial + frame);
+    const result = await collapseForNonStreamCaller(PARTIAL_RESPONSES_SSE + frame);
 
     expect(result.statusCode).toBe(502);
     expect(result.contentType).toBe('application/json');
@@ -1043,18 +1043,57 @@ describe('provider-openai-responses plugin', () => {
   });
 
   it('collapses a 2xx stream that ends without a terminal event into a 502 JSON error', async () => {
-    const sse = 'event: response.created\n'
-      + 'data: {"type":"response.created","response":{"id":"resp_e","status":"in_progress","output":[]}}\n\n'
-      + 'event: response.output_text.delta\n'
-      + 'data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"par"}\n\n';
-
-    const result = await collapseForNonStreamCaller(sse);
+    const result = await collapseForNonStreamCaller(PARTIAL_RESPONSES_SSE);
 
     expect(result.statusCode).toBe(502);
     expect(result.contentType).toBe('application/json');
     const body = JSON.parse(result.text) as Record<string, unknown>;
     expect(body).toEqual({ error: { type: 'api_error', message: 'Responses stream ended before completion' } });
     expect(body.usage).toBeUndefined();
+  });
+
+  const COMPLETED_RESPONSE = { id: 'resp_t', object: 'response', status: 'completed', output: [] };
+  const COMPLETED_DATA = `data: ${JSON.stringify({ type: 'response.completed', response: COMPLETED_RESPONSE })}`;
+
+  it.each([
+    { name: 'a data-only event without a line ending', sse: COMPLETED_DATA },
+    { name: 'a data-only event after one LF', sse: `${COMPLETED_DATA}\n` },
+    { name: 'a data-only event after one CRLF', sse: `${COMPLETED_DATA}\r\n` },
+    { name: 'a data-only event after one CR', sse: `${COMPLETED_DATA}\r` },
+    { name: 'a named event without a line ending', sse: `event: response.completed\n${COMPLETED_DATA}` },
+    { name: 'a named event after one LF', sse: `event: response.completed\n${COMPLETED_DATA}\n` },
+  ])('collapses a 2xx stream cut before the blank line that ends its terminal event into a 502: $name', async ({ sse }) => {
+    const result = await collapseForNonStreamCaller(sse);
+
+    expect(result.statusCode).toBe(502);
+    expect(result.contentType).toBe('application/json');
+    expect(JSON.parse(result.text)).toEqual({
+      error: { type: 'api_error', message: 'Responses stream ended before completion' },
+    });
+  });
+
+  it('collapses an empty 200 SSE answer into a 502 JSON error', async () => {
+    const result = await collapseForNonStreamCaller('');
+
+    expect(result.statusCode).toBe(502);
+    expect(result.contentType).toBe('application/json');
+    expect(JSON.parse(result.text)).toEqual({
+      error: { type: 'api_error', message: 'Responses stream ended before completion' },
+    });
+  });
+
+  it('collapses a terminal event ended by a blank line without a [DONE] marker', async () => {
+    const result = await collapseForNonStreamCaller(`${COMPLETED_DATA}\n\n`);
+
+    expect(result.statusCode).toBe(200);
+    expect(result.contentType).toBe('application/json');
+    expect(JSON.parse(result.text)).toEqual(COMPLETED_RESPONSE);
+  });
+
+  it.each([204, 205])('passes a bodyless %i without a content type through unchanged', async (status) => {
+    const result = await collapseForNonStreamCaller(new Response(null, { status }));
+
+    expect(result).toEqual({ statusCode: status, contentType: undefined, text: '' });
   });
 
   // A byte body leaves `content-type` unset; a string body would set `text/plain`.
