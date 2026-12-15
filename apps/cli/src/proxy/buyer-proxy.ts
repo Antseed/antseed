@@ -2159,7 +2159,7 @@ export class BuyerProxy {
       }
       return cached
     }
-    // One check per request: it parses the body lazily and caches a verdict per target API.
+    // One check per request: it parses the body lazily and caches one source parameter across all targets.
     const translationCheck = requestTranslationCheck(request, requestProtocol)
     for (const peer of modelPeers) {
       const plan = modelPlans.get(peer.peerId)
@@ -5851,12 +5851,14 @@ export class BuyerProxy {
     }
 
     const pinnedFreeOnly = isFreeOnlyPolicy(requestPolicy)
+    const pinnedRouteOptions = { serviceFilterMode: 'lenient' as const, voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters }
+    const guardedPinnedRouteOptions = { ...pinnedRouteOptions, translationCheck }
     const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
       narrowToPinned(candidateSources),
       requestProtocol,
       requestedService,
       explicitProvider,
-      { serviceFilterMode: 'lenient', translationCheck, voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters },
+      guardedPinnedRouteOptions,
     )
 
     let hasForcedRefresh = false
@@ -5923,32 +5925,81 @@ export class BuyerProxy {
       )
     }
 
-    const requiredCapabilityFailure = (serviceId: string | null, missing: readonly string[]): DispatchFailure =>
-      dispatchFailure(422, { 'content-type': 'application/json' }, JSON.stringify({
-        error: {
-          type: 'required_capability_unavailable',
-          code: 'required_capability_unavailable',
-          message: `Pinned seller does not advertise required parameter(s) for model "${serviceId ?? 'unknown'}": ${missing.join(', ')}.`,
-          param: REQUIRED_PARAMETERS_HEADER,
-        },
-      }))
+    const router = this._node.router
+    /** What a plan means for the pinned seller: the service, the request sent for it and the advertised offer. */
+    const pinnedRouteFor = (peer: PeerInfo, plan: PeerProtocolRoutePlan | null) => {
+      const serviceId = plan?.serviceId ?? requestedService
+      return {
+        peer, plan, serviceId,
+        request: serviceId ? withRoutedModel(serializedReq, serviceId) : serializedReq,
+        offer: (requestPolicy || trace) && plan && serviceId
+          ? findExactAdvertisedServiceOffer(peer, plan.provider, serviceId, true)
+          : null,
+      }
+    }
+    /** Why the pinned seller may not take the request on this route: a missing required capability, then policy. */
+    const pinnedRouteFailure = ({ peer, plan, serviceId, request, offer }: ReturnType<typeof pinnedRouteFor>): DispatchFailure | null => {
+      const missing = plan ? findMissingRouteParameters(peer, plan, serviceId, requiredParameters) : requiredParameters
+      if (missing.length > 0) {
+        return dispatchFailure(422, { 'content-type': 'application/json' }, JSON.stringify({
+          error: {
+            type: 'required_capability_unavailable',
+            code: 'required_capability_unavailable',
+            message: `Pinned seller does not advertise required parameter(s) for model "${serviceId ?? 'unknown'}": ${missing.join(', ')}.`,
+            param: REQUIRED_PARAMETERS_HEADER,
+          },
+        }))
+      }
+      // A hard pin cannot escape the gateway's policy: an excluded seller is
+      // refused rather than silently swapped for another. Only the gateway
+      // policy and the buyer's hard limits judge a pin, never the buyer's
+      // routing preferences (they are automatic-routing defaults, as without
+      // a gateway).
+      if (requestPolicy) {
+        const facts = this._policyFacts(peer, offer, {
+          includeFreeOnlyPricing: pinnedFreeOnly,
+          targetProtocol: plan?.selection?.targetProtocol ?? requestProtocol,
+        })
+        const reasons = pinnedPeerExclusionReasons(requestPolicy, facts, requestedService)
+        if (pinnedFreeOnly && plan) {
+          const nativeBillingReason = this._nativeBillingExclusion(peer, withProviderHeader(request, plan.provider), plan.selection?.requiresTransform === true)
+          if (nativeBillingReason) reasons.push(nativeBillingReason)
+        }
+        addBuyerConfigReasons(reasons, policyExclusionReasons(this._buyerHardPolicy(), facts))
+        if (reasons.length > 0) {
+          log(`Pinned peer ${peer.peerId.slice(0, 12)}... refused by routing policy: ${reasons.join('; ')}`)
+          return dispatchFailure(403, { 'content-type': 'application/json' }, JSON.stringify({
+            error: {
+              type: 'permission_error',
+              code: 'peer_not_allowed',
+              message: `Seller ${peer.peerId.slice(0, 12)}... is not allowed by the routing policy (${reasons.join('; ')}).`,
+            },
+          }))
+        }
+      }
+      if (!peerAllowedByPolicy(router as BuyerPolicyRouter | null | undefined, request, peer)) {
+        log(`Pinned peer ${peer.peerId.slice(0, 12)}... filtered out by buyer routing policy`)
+        return dispatchFailure(502, { 'content-type': 'text/plain' },
+          `Pinned peer ${peer.peerId.slice(0, 12)}... is outside your buyer routing policy. `
+          + 'Pick a different service in Discover or adjust your buyer pricing/reputation limits.',
+        )
+      }
+      return null
+    }
 
     if (routingPeers.length === 0) {
       // The pinned peer was discovered above, so this is just that peer.
-      const pinnedPeers = narrowToPinned(discoveredPeers)
-      const [pinnedPeer] = pinnedPeers
-      // As in automatic routing, a missing required capability outranks a translation refusal.
-      if (requiredParameters.length > 0 && pinnedPeer) {
-        const unguardedPlan = resolvePeerRoutePlan(pinnedPeer, requestProtocol, requestedService, explicitProvider, {
-          serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters,
-        })
-        if (unguardedPlan) {
-          const serviceId = unguardedPlan.serviceId ?? requestedService
-          const missing = findMissingRouteParameters(pinnedPeer, unguardedPlan, serviceId, requiredParameters)
-          if (missing.length > 0) return requiredCapabilityFailure(serviceId, missing)
-        }
-      }
-      const refusal = nativeOnlyRouteRefusal(pinnedPeers, requestProtocol, requestedService, explicitProvider, translationCheck, 'lenient')
+      const [pinnedPeer] = narrowToPinned(discoveredPeers)
+      // As in automatic routing, a missing capability or a policy outranks a translation refusal. The
+      // plan that ignores translation only explains the failure; it is never dispatched. A seller of
+      // another API has no such plan: it is judged on what it advertises for the model on any API.
+      const unguardedPlan = pinnedPeer
+        ? resolvePeerRoutePlan(pinnedPeer, requestProtocol, requestedService, explicitProvider, pinnedRouteOptions)
+          ?? resolvePeerRoutePlan(pinnedPeer, null, requestedService, explicitProvider, pinnedRouteOptions)
+        : null
+      const failure = pinnedPeer ? pinnedRouteFailure(pinnedRouteFor(pinnedPeer, unguardedPlan)) : null
+      if (failure) return failure
+      const refusal = unguardedPlan?.selection ? translationCheck(unguardedPlan.selection.targetProtocol) : null
       if (refusal) return nativeOnlyFailure(requestProtocol, refusal)
       const protocolLabel = requestProtocol ? `protocol=${requestProtocol}` : 'protocol=unknown'
       const providerLabel = explicitProvider ? `provider=${explicitProvider}` : 'provider=auto'
@@ -5965,8 +6016,6 @@ export class BuyerProxy {
 
     log(`Routing candidates: ${routingPeers.length} peer(s)`)
 
-    const router = this._node.router
-
     const selectedPeer = routingPeers.find((p) => p.peerId.toLowerCase() === pinnedPeerId) ?? null
 
     // Defence in depth: the discovered+narrowed checks above should make this
@@ -5976,61 +6025,13 @@ export class BuyerProxy {
       log(`Invariant: pinned peer ${pinnedPeerId.slice(0, 12)}... present in DHT but missing from narrowed candidate list`)
       return dispatchFailure(502, { 'content-type': 'text/plain' }, `Pinned peer ${pinnedPeerId.slice(0, 12)}... is currently unreachable. Try again in a moment.`)
     }
-    const policyRouter = router as BuyerPolicyRouter | null | undefined
     const selectedPlan = routingPlans.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, {
-        serviceFilterMode: 'lenient',
-        translationCheck,
-        voice: requestedVoice,
-        preferFreeRoutes: pinnedFreeOnly,
-        requiredParameters,
-      })
-    const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
-    const missingRequired = selectedPlan
-      ? findMissingRouteParameters(selectedPeer, selectedPlan, pinnedServiceId, requiredParameters)
-      : requiredParameters
-    if (missingRequired.length > 0) return requiredCapabilityFailure(pinnedServiceId, missingRequired)
-    const pinnedRequest = pinnedServiceId ? withRoutedModel(serializedReq, pinnedServiceId) : serializedReq
-    // A hard pin cannot escape the gateway's policy: an excluded seller is
-    // refused rather than silently swapped for another. Only the gateway
-    // policy and the buyer's hard limits judge a pin, never the buyer's
-    // routing preferences (they are automatic-routing defaults, as without
-    // a gateway).
+      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, guardedPinnedRouteOptions)
+    const pinnedRoute = pinnedRouteFor(selectedPeer, selectedPlan)
+    const { serviceId: pinnedServiceId, request: pinnedRequest, offer: pinnedOffer } = pinnedRoute
+    const pinnedFailure = pinnedRouteFailure(pinnedRoute)
+    if (pinnedFailure) return pinnedFailure
     const pinnedPolicy = this._effectivePolicy(requestPolicy)
-    const pinnedOffer = (requestPolicy || trace) && selectedPlan && pinnedServiceId
-      ? findExactAdvertisedServiceOffer(selectedPeer, selectedPlan.provider, pinnedServiceId, true)
-      : null
-    if (requestPolicy) {
-      const freeOnly = isFreeOnlyPolicy(requestPolicy)
-      const facts = this._policyFacts(selectedPeer, pinnedOffer, {
-        includeFreeOnlyPricing: freeOnly,
-        targetProtocol: selectedPlan?.selection?.targetProtocol ?? requestProtocol,
-      })
-      const reasons = pinnedPeerExclusionReasons(requestPolicy, facts, requestedService)
-      if (freeOnly && selectedPlan) {
-        const pinnedPolicyRequest = withProviderHeader(pinnedRequest, selectedPlan.provider)
-        const nativeBillingReason = this._nativeBillingExclusion(selectedPeer, pinnedPolicyRequest, selectedPlan.selection?.requiresTransform === true)
-        if (nativeBillingReason) reasons.push(nativeBillingReason)
-      }
-      addBuyerConfigReasons(reasons, policyExclusionReasons(this._buyerHardPolicy(), facts))
-      if (reasons.length > 0) {
-        log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... refused by routing policy: ${reasons.join('; ')}`)
-        return dispatchFailure(403, { 'content-type': 'application/json' }, JSON.stringify({
-          error: {
-            type: 'permission_error',
-            code: 'peer_not_allowed',
-            message: `Seller ${selectedPeer.peerId.slice(0, 12)}... is not allowed by the routing policy (${reasons.join('; ')}).`,
-          },
-        }))
-      }
-    }
-    if (!peerAllowedByPolicy(policyRouter, pinnedRequest, selectedPeer)) {
-      log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy`)
-      return dispatchFailure(502, { 'content-type': 'text/plain' },
-        `Pinned peer ${selectedPeer.peerId.slice(0, 12)}... is outside your buyer routing policy. `
-        + 'Pick a different service in Discover or adjust your buyer pricing/reputation limits.',
-      )
-    }
 
     let teeBinding: string | null = null
     if (this._verifier || pinnedPolicy?.requireTee === true) {

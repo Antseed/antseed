@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { normalizeOpenAIResponsesRequestBody } from '../src/canonical.js';
 import { renderRequestBodyAsOpenAIChat, transformRequest, withoutAdapterReasoningItems } from '../src/request-transform.js';
 import { transformResponse } from '../src/response-transform.js';
 import { createStreamingAdapter } from '../src/stream-transform.js';
@@ -313,11 +314,16 @@ describe('Responses reasoning sent back to a chat model', () => {
     expect(reasoningContents(plain)).toEqual([]);
   });
 
-  it('drops reasoning that a built-in tool call separates from the next assistant message', () => {
+  it('drops reasoning that a tool output or a built-in tool call separates from the next assistant message', () => {
     const webSearch = { type: 'web_search_call', id: 'ws_1', status: 'completed' };
-    const messages = toChatMessages([user, REASONING_ITEM, webSearch, answer]).messages as Array<Record<string, unknown>>;
 
-    expect(messages.some((m) => 'reasoning_content' in m)).toBe(false);
+    expect(reasoningContents(toChatMessages([user, REASONING_ITEM, fnOutput, answer]))).toEqual([]);
+    // A request with a built-in call is never translated, so the hub is read directly.
+    for (const separator of [fnOutput, webSearch]) {
+      const { input } = normalizeOpenAIResponsesRequestBody(responsesBody([user, REASONING_ITEM, separator, answer]));
+      expect(input.at(-1)).toMatchObject({ type: 'message', role: 'assistant' });
+      expect(input.some((item) => 'reasoning' in item)).toBe(false);
+    }
   });
 
   it('ignores reasoning it cannot read, and reasoning no assistant output follows', () => {

@@ -1,6 +1,6 @@
 import { GENERATION_PATHS } from './detect.js';
 import type { SerializedHttpRequest, ServiceApiProtocol } from './types.js';
-import { chatOutputTokenField, isNonEmptyString, parseJsonObject } from './utils.js';
+import { chatOutputTokenField, isAnthropicClientToolType, isNonEmptyString, parseJsonObject } from './utils.js';
 
 export interface UntranslatableRequest {
   code: 'native_protocol_required';
@@ -26,13 +26,19 @@ function blocks(value: unknown): Fields[] {
  * - files, PDFs and documents: the file-input translation plan;
  * - non-text tool results (images, files, arrays of parts): the multimodal tool-result plan;
  * - custom (freeform) and namespace tools, and a custom tool choice: the custom-tool plan;
- * - hosted (server) tools and strict function schemas, while the model may call them.
+ * - hosted (server) tools and strict function schemas, while the model may call them;
+ * - finished hosted-tool calls and results, and namespaced function calls, in the history, whatever
+ *   the model may call now;
+ * - assistant refusals in the history, and Anthropic search results.
  */
 
-/** Anthropic: a tool result keeps only its text blocks (`toStringContent`). */
+/** Anthropic: a tool result keeps only its text blocks (`toStringContent`); server and MCP tool blocks are not carried. */
 function anthropicContentDropped(content: Fields[]): boolean {
   for (const block of content) {
-    if (block.type === 'container_upload' || block.type === 'document' || block.type === 'compaction') return true;
+    if (block.type === 'container_upload' || block.type === 'document' || block.type === 'compaction'
+      || block.type === 'search_result') return true;
+    // The client's own `tool_use` and `tool_result` have no prefix.
+    if (typeof block.type === 'string' && /_tool_(use|result)$/.test(block.type)) return true;
     if (block.type === 'image' && record(block.source) && block.source.type === 'file') return true;
     if (block.type === 'tool_result' && block.content != null && typeof block.content !== 'string'
       && (Array.isArray(block.content) ? block.content : [block.content]).some(part => !record(part) || part.type !== 'text')) return true;
@@ -43,24 +49,32 @@ function anthropicContentDropped(content: Fields[]): boolean {
 /** Chat: content keeps text and images; a tool message keeps only its text (`textFromContent`). */
 function chatMessageDropped(message: Fields): boolean {
   if (message.role === 'assistant' && record(message.audio) && isNonEmptyString(message.audio.id)) return true;
+  if (message.role === 'assistant' && isNonEmptyString(message.refusal)) return true;
   // Legacy function calling: the hub reads neither a `function` message nor an assistant `function_call`.
   if (message.role === 'function' || (message.role === 'assistant' && record(message.function_call))) return true;
   // The hub reads only `function` from a call: a custom call's freeform input is lost, declared tool or not.
   if (message.role === 'assistant' && records(message.tool_calls).some(call => call.type === 'custom' || !record(call.function))) return true;
   const parts = records(message.content);
-  if (parts.some(part => part.type === 'file' || part.type === 'input_audio')) return true;
+  if (parts.some(part => part.type === 'file' || part.type === 'input_audio'
+    || (message.role === 'assistant' && part.type === 'refusal'))) return true;
   return message.role === 'tool' && Array.isArray(message.content)
     && message.content.some(part => !record(part) || typeof part.text !== 'string');
 }
 
-/** Responses: a function output survives only as a string; compaction, custom calls and other tools' outputs are not carried. */
+/** Responses items, beside other tools' `*_call` and `*_call_output`, that the hub skips. */
+const DROPPED_RESPONSES_ITEMS = new Set<unknown>([
+  'item_reference', 'compaction', 'tool_search_output', 'mcp_list_tools', 'mcp_approval_request', 'mcp_approval_response',
+]);
+
+/** Responses: a function output survives only as a string; compaction and other tools' calls and outputs are not carried. */
 function responsesItemDropped(item: Fields): boolean {
   // The shorthand reference (an id and nothing else) exists only as a top-level input item.
-  if (item.type === 'item_reference' || (item.type == null && item.role == null && isNonEmptyString(item.id))) return true;
-  if (item.type === 'compaction' || item.type === 'custom_tool_call') return true;
-  if (typeof item.type === 'string' && item.type !== 'function_call_output' && item.type.endsWith('_call_output')) return true;
+  if (item.type == null && item.role == null && isNonEmptyString(item.id)) return true;
   if (item.type === 'function_call_output') return item.output != null && typeof item.output !== 'string';
-  return records(item.content).some(part => part.type === 'input_file'
+  if (item.type === 'function_call' && isNonEmptyString(item.namespace)) return true;
+  if (DROPPED_RESPONSES_ITEMS.has(item.type)) return true;
+  if (typeof item.type === 'string' && item.type !== 'function_call' && /_call(_output)?$/.test(item.type)) return true;
+  return records(item.content).some(part => part.type === 'input_file' || part.type === 'refusal'
     || (part.type === 'input_image' && isNonEmptyString(part.file_id)));
 }
 
@@ -91,7 +105,7 @@ function toolRestriction(from: ServiceApiProtocol, body: Fields): string | null 
   const tools = records(body.tools);
   const nameOf = (tool: Fields) => chat && record(tool.function) ? tool.function.name : tool.name;
   // The normalizers keep only function tools: a hosted, custom or namespace tool would vanish.
-  const hosted = (tool: Fields) => messages ? tool.type != null && tool.type !== 'custom' : tool.type !== 'function';
+  const hosted = (tool: Fields) => messages ? !isAnthropicClientToolType(tool.type) : tool.type !== 'function';
   const any = choice === 'required' || (messages && record(choice) && choice.type === 'any');
   let active = tools;
   if (record(choice) && !any && !(messages && choice.type === 'auto')) {
@@ -175,24 +189,50 @@ function unsupportedParameter(from: ServiceApiProtocol, body: Fields): string | 
   return toolRestriction(from, body) ?? outputRestriction(from, body);
 }
 
-/** A native request is never judged. Pass the original parsed body when planning multiple routes. */
+type SourceRequest = Pick<SerializedHttpRequest, 'path' | 'method' | 'body'>;
+
+/** A native request is never judged, nor one whose APIs the hub does not translate. */
+function isTranslatedPair(from: ServiceApiProtocol, to: ServiceApiProtocol): boolean {
+  return from !== to && !!GENERATION_PATHS[from] && !!GENERATION_PATHS[to];
+}
+
+/** What no target can preserve of the request: its path, then its method, then a body field. */
+function inspectUntranslatableSource(from: ServiceApiProtocol, request: SourceRequest, body?: Fields | null): string | null {
+  // Only the generation endpoint itself translates; a subresource (`/compact`, `/count_tokens`, an id) never does.
+  if (request.path.split('?')[0]?.replace(/\/+$/, '').toLowerCase() !== GENERATION_PATHS[from]) return 'path';
+  if (request.method.toUpperCase() !== 'POST') return 'method';
+  const fields = body === undefined ? parseJsonObject(request.body) : body;
+  return fields && unsupportedParameter(from, fields);
+}
+
+function formatRefusal(from: ServiceApiProtocol, to: ServiceApiProtocol, param: string): UntranslatableRequest {
+  return {
+    code: 'native_protocol_required', param,
+    message: `The ${to} API cannot preserve this request’s ${param}. Choose a seller that supports ${from}.`,
+  };
+}
+
+/** Judges one request for one target. Pass the parsed body when the caller already has it. */
 export function untranslatableRequest(
   from: ServiceApiProtocol,
   to: ServiceApiProtocol,
-  request: Pick<SerializedHttpRequest, 'path' | 'method' | 'body'>,
+  request: SourceRequest,
   body?: Fields | null,
 ): UntranslatableRequest | null {
-  const path = GENERATION_PATHS[from];
-  if (from === to || !path || !GENERATION_PATHS[to]) return null;
-  const refuse = (param: string): UntranslatableRequest => ({
-    code: 'native_protocol_required', param,
-    message: `The ${to} API cannot preserve this request’s ${param}. Choose a seller that supports ${from}.`,
-  });
-  // Only the generation endpoint itself translates; a subresource (`/compact`, `/count_tokens`, an id) never does.
-  if (request.path.split('?')[0]?.replace(/\/+$/, '').toLowerCase() !== path) return refuse('path');
-  if (request.method.toUpperCase() !== 'POST') return refuse('method');
-  const fields = body === undefined ? parseJsonObject(request.body) : body;
-  if (!fields) return null;
-  const param = unsupportedParameter(from, fields);
-  return param ? refuse(param) : null;
+  if (!isTranslatedPair(from, to)) return null;
+  const param = inspectUntranslatableSource(from, request, body);
+  return param ? formatRefusal(from, to, param) : null;
+}
+
+/** `untranslatableRequest` for planning several routes: the request is read once, at the first translated target. */
+export function createRequestTranslationChecker(
+  from: ServiceApiProtocol | null,
+  request: SourceRequest,
+): (target: ServiceApiProtocol) => UntranslatableRequest | null {
+  let param: string | null | undefined;
+  return (target) => {
+    if (!from || !isTranslatedPair(from, target)) return null;
+    if (param === undefined) param = inspectUntranslatableSource(from, request);
+    return param ? formatRefusal(from, target, param) : null;
+  };
 }

@@ -14,12 +14,11 @@ import {
 } from '@antseed/node'
 import { canonicalModelKey } from '@antseed/node/model-identity'
 import {
+  createRequestTranslationChecker,
   extractRequestBodyFields,
   inferProviderDefaultServiceApiProtocols,
   isNativeVideoProtocol,
-  parseJsonObject,
   selectTargetProtocolForRequest,
-  untranslatableRequest,
   type UntranslatableRequest,
   type ServiceApiProtocol,
   type TargetProtocolSelection,
@@ -91,19 +90,9 @@ export function findMissingRequiredParameters(
 // and surfaces the seller's real upstream error.
 export type ServiceFilterMode = 'strict' | 'lenient'
 
-/** One lazy check per request. Reuse its verdict for every offer of the same target API. */
+/** One lazy check per request. Reuse it for every offer: the request is read at most once. */
 export function requestTranslationCheck(request: SerializedHttpRequest, from: ServiceApiProtocol | null) {
-  let body: Record<string, unknown> | null | undefined
-  const verdicts = new Map<ServiceApiProtocol, UntranslatableRequest | null>()
-  return (target: ServiceApiProtocol): UntranslatableRequest | null => {
-    if (!from || target === from) return null
-    const cached = verdicts.get(target)
-    if (cached !== undefined) return cached
-    if (body === undefined) body = parseJsonObject(request.body)
-    const refusal = untranslatableRequest(from, target, request, body)
-    verdicts.set(target, refusal)
-    return refusal
-  }
+  return createRequestTranslationChecker(from, request)
 }
 
 export interface RoutePlanOptions {
@@ -620,13 +609,12 @@ export function nativeOnlyRouteRefusal(
   service: string | null,
   provider: string | null,
   check: ReturnType<typeof requestTranslationCheck>,
-  mode: ServiceFilterMode = 'strict',
 ): UntranslatableRequest | null {
   if (!protocol) return null
   let refusal: UntranslatableRequest | null = null
   for (const peer of peers) {
-    const route = resolvePeerRoutePlan(peer, protocol, service, provider, { serviceFilterMode: mode })
-    if (!route?.selection || (mode === 'strict' && service && !route.serviceId)) continue
+    const route = resolvePeerRoutePlan(peer, protocol, service, provider)
+    if (!route?.selection || (service && !route.serviceId)) continue
     const reason = check(route.selection.targetProtocol)
     if (!reason) return null
     refusal ??= reason

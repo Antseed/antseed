@@ -33,6 +33,7 @@ import {
 import { parseRetailPrices } from '@antseed/node/retail-prices'
 
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
+import { GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, encodePolicyHeader, type RoutingPolicy } from '../routing-policy/policy.js'
 import { TeeVerification } from './tee-verification.js'
 import { ConversationStore, conversationId } from './conversation-store.js'
 import { isCoolingDown } from './peer-health.js'
@@ -462,6 +463,71 @@ test('a pinned native-only request keeps the required capability error of a sell
   assert.equal(res.statusCode, 422, res.body)
   assert.equal(JSON.parse(res.body).error.code, 'required_capability_unavailable')
   assert.equal(calls.requests.length, 0)
+})
+
+test('a pinned native-only request keeps the policy refusal of a seller that cannot take it', async () => {
+  // The pinned seller speaks only Chat Completions, which cannot continue a stored response.
+  const send = async (policy: RoutingPolicy, headers: Record<string, string> = {}, allowed = true) => {
+    const { proxy, peers, calls } = makeRankedRoutingFixture([200])
+    const pinned = defined(peers[0])
+    proxy['_controlSecret'] = 'secret'
+    ;(proxy as any)._node.router = { allowsPeerForPolicy: () => allowed, onResult: () => {} }
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/responses', body: { model: 'model-a', input: 'continue', previous_response_id: 'resp_a' },
+      headers: { 'x-antseed-pin-peer': pinned.peerId, [GATEWAY_CONTROL_HEADER]: 'secret', [ROUTING_POLICY_HEADER]: encodePolicyHeader(policy), ...headers },
+    }))
+    assert.equal(calls.requests.length, 0)
+    return res
+  }
+  const blocked = { blockedPeerIds: ['a'.repeat(40)] }
+
+  const denied = await send(blocked)
+  assert.equal(denied.statusCode, 403, denied.body)
+  assert.equal(JSON.parse(denied.body).error.code, 'peer_not_allowed')
+
+  // A missing required capability still comes first, as for a request the seller could take.
+  const incapable = await send(blocked, { 'x-antseed-required-parameters': 'seed' })
+  assert.equal(incapable.statusCode, 422, incapable.body)
+
+  const outsideLimits = await send({}, {}, false)
+  assert.equal(outsideLimits.statusCode, 502, outsideLimits.body)
+  assert.match(outsideLimits.body, /outside your buyer routing policy/)
+
+  const allowed = await send({})
+  assert.equal(allowed.statusCode, 400, allowed.body)
+  assert.equal(JSON.parse(allowed.body).error.code, 'native_protocol_required')
+})
+
+test('a pinned seller of another API keeps the policy and capability refusals, and is unsupported otherwise', async () => {
+  const send = async (policy: RoutingPolicy, headers: Record<string, string> = {}) => {
+    const { proxy, peers, calls } = makeRankedRoutingFixture([200])
+    const pinned = defined(peers[0])
+    // Legacy Completions neither serves nor translates a Responses request.
+    defined(pinned.providerServiceApiProtocols?.openai).services['model-a'] = ['openai-completions']
+    pinned.providerServiceCapabilities = { openai: { services: { 'model-a': { supportedParameters: ['seed'] } } } }
+    proxy['_controlSecret'] = 'secret'
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/responses', body: { model: 'model-a', input: 'hello' },
+      headers: { 'x-antseed-pin-peer': pinned.peerId, [GATEWAY_CONTROL_HEADER]: 'secret', [ROUTING_POLICY_HEADER]: encodePolicyHeader(policy), ...headers },
+    }))
+    assert.equal(calls.requests.length, 0)
+    return res
+  }
+
+  const denied = await send({ blockedPeerIds: ['a'.repeat(40)] })
+  assert.equal(denied.statusCode, 403, denied.body)
+  assert.equal(JSON.parse(denied.body).error.code, 'peer_not_allowed')
+
+  const incapable = await send({}, { 'x-antseed-required-parameters': 'top_k' })
+  assert.equal(incapable.statusCode, 422, incapable.body)
+  assert.equal(JSON.parse(incapable.body).error.code, 'required_capability_unavailable')
+
+  // A price cap the seller meets and a parameter it advertises are no reason to refuse it.
+  for (const [policy, headers] of [[{}, {}], [{ maxInputUsdPerMillion: 5 }, {}], [{}, { 'x-antseed-required-parameters': 'seed' }]] as const) {
+    const unsupported = await send(policy, headers)
+    assert.equal(unsupported.statusCode, 502, unsupported.body)
+    assert.match(unsupported.body, /does not support this request/)
+  }
 })
 
 test('native-only Messages refusal uses the client error shape and never dispatches a stored document', async () => {

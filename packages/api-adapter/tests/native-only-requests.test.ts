@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { detectRequestServiceApiProtocol, selectTargetProtocolForRequest, transformRequest, transformRequestWithOutcome, untranslatableRequest } from '../src/index.js';
+import { createRequestTranslationChecker, detectRequestServiceApiProtocol, selectTargetProtocolForRequest, transformRequest, transformRequestWithOutcome, untranslatableRequest } from '../src/index.js';
 
 const paths = {
   'openai-responses': '/v1/responses',
@@ -35,6 +35,8 @@ const pdfDataUrl = 'data:application/pdf;base64,JVBERi0=';
 const storedDocument = { type: 'document', source: { type: 'file', file_id: 'file_a' } };
 const inlinePdfDocument = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: pdf } };
 const image = { type: 'image', source: { type: 'url', url: 'https://example.com/picture.png' } };
+const searchResult = { type: 'search_result', source: 'https://example.com', title: 'Example', content: [{ type: 'text', text: 'fact' }] };
+const refusal = { type: 'refusal', refusal: 'cannot comply' };
 const fn = { type: 'function', name: 'read', parameters: { type: 'object' } };
 const chatFn = { type: 'function', function: { name: 'read', parameters: { type: 'object' } } };
 const schema = { type: 'json_schema', json_schema: { name: 'answer', schema: { type: 'object' } } };
@@ -48,6 +50,21 @@ const chatToolTurn = (call: Record<string, unknown>) => [
   ...user('write it'), { role: 'assistant', content: null, tool_calls: [call] }, { role: 'tool', tool_call_id: 'call_a', content: 'ok' },
 ];
 const customCallHistory = chatToolTurn({ id: 'call_a', type: 'custom', custom: { name: 'write', input: 'freeform text' } });
+/** Finished hosted-tool calls and their results, replayed with new calls disabled and no hosted tool declared. */
+const hostedResponsesHistory = [
+  ...['web_search_call', 'file_search_call', 'code_interpreter_call', 'computer_call', 'local_shell_call', 'shell_call', 'apply_patch_call',
+    'image_generation_call', 'tool_search_call', 'tool_search_output'].map(type => ({ type, id: 'item_a', status: 'completed' })),
+  { type: 'mcp_call', id: 'mc_1', server_label: 's', name: 'n', arguments: '{}', output: 'ok' },
+  { type: 'mcp_list_tools', id: 'ml_1', server_label: 's', tools: [] },
+  { type: 'mcp_approval_request', id: 'ma_1', server_label: 's', name: 'n', arguments: '{}' },
+  { type: 'mcp_approval_response', approval_request_id: 'ma_1', approve: true },
+];
+const hostedMessagesHistory = [
+  { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: { query: 'news' } },
+  { type: 'mcp_tool_use', id: 'mcptoolu_1', server_name: 's', name: 'n', input: {} },
+  ...['web_search_tool_result', 'web_fetch_tool_result', 'code_execution_tool_result', 'bash_code_execution_tool_result',
+    'text_editor_code_execution_tool_result', 'tool_search_tool_result', 'mcp_tool_result'].map(type => ({ type, tool_use_id: 'srvtoolu_1', content: [] })),
+];
 const cases: [Protocol, string, Record<string, unknown>][] = [
   // Stored state the target cannot see.
   [responses, 'previous_response_id', { previous_response_id: 'resp_a' }],
@@ -72,6 +89,9 @@ const cases: [Protocol, string, Record<string, unknown>][] = [
   [responses, 'input', { input: [{ type: 'custom_tool_call', call_id: 'a', name: 'write', input: 'text' }] }],
   [responses, 'input', { input: [{ type: 'local_shell_call_output', call_id: 'a', output: 'ok' }] }],
   [responses, 'input', { input: [{ type: 'compaction', encrypted_content: 'opaque' }] }],
+  // The hub reads no `namespace` from a call and no refusal from the history.
+  [responses, 'input', { input: [...user('read it'), { type: 'function_call', call_id: 'a', namespace: 'files', name: 'read', arguments: '{}' }, { type: 'function_call_output', call_id: 'a', output: 'ok' }], tool_choice: 'none' }],
+  [responses, 'input', { input: [...user('hi'), { type: 'message', role: 'assistant', content: [refusal] }, ...user('continue')] }],
   [responses, 'background', { background: true }],
   [responses, 'store', { store: true }],
   [responses, 'generate', { generate: false }],
@@ -130,6 +150,8 @@ const cases: [Protocol, string, Record<string, unknown>][] = [
   [chat, 'messages', { messages: [{ role: 'tool', tool_call_id: 'a', content: [{ type: 'image_url', image_url: { url: 'https://example.com/a.png' } }] }] }],
   [chat, 'messages', { messages: user([{ type: 'input_audio', input_audio: { data: 'UklGRg==', format: 'wav' } }]) }],
   [chat, 'messages', { messages: [...user('hi'), { role: 'assistant', audio: { id: 'audio_a' } }] }],
+  [chat, 'messages', { messages: [...user('hi'), { role: 'assistant', content: null, refusal: 'cannot comply' }, ...user('continue')] }],
+  [chat, 'messages', { messages: [...user('hi'), { role: 'assistant', content: [refusal] }, ...user('continue')] }],
   // A historical custom tool call loses its name and freeform input, declared tool or not.
   [chat, 'messages', { messages: customCallHistory }],
   [chat, 'messages', { messages: customCallHistory, tools: [chatFn] }],
@@ -167,6 +189,7 @@ const cases: [Protocol, string, Record<string, unknown>][] = [
   [messages, 'messages', { messages: user([{ type: 'tool_result', tool_use_id: 'a', content: [storedDocument] }]) }],
   [messages, 'messages', { messages: user([{ type: 'tool_result', tool_use_id: 'a', content: [{ type: 'text', text: 'see' }, image] }]) }],
   [messages, 'messages', { messages: user([{ type: 'tool_result', tool_use_id: 'a', content: image }]) }],
+  [messages, 'messages', { messages: user([searchResult, { type: 'text', text: 'What does it say?' }]) }],
   [messages, 'messages', { messages: user([{ type: 'container_upload', file_id: 'file_a' }]) }],
   [messages, 'messages', { messages: [{ role: 'assistant', content: [{ type: 'compaction', content: 'summary' }] }] }],
   [messages, 'mcp_servers', { mcp_servers: [{ type: 'url', url: 'https://example.com/mcp', name: 'example' }] }],
@@ -180,6 +203,10 @@ const cases: [Protocol, string, Record<string, unknown>][] = [
   [messages, 'output_config.format', { output_config: { format: { type: 'json_schema', schema: { type: 'object' } } } }],
   [messages, 'output_format', { output_format: { type: 'json_schema', schema: { type: 'object' } } }],
   [messages, 'max_tokens', { max_tokens: 0 }],
+  ...hostedResponsesHistory.map((item): [Protocol, string, Record<string, unknown>] =>
+    [responses, 'input', { input: [...user('look it up'), item, ...user('continue')], tool_choice: 'none' }]),
+  ...hostedMessagesHistory.map((block): [Protocol, string, Record<string, unknown>] =>
+    [messages, 'messages', { messages: [...user('look it up'), { role: 'assistant', content: [block, { type: 'text', text: 'found' }] }, ...user('continue')], tool_choice: { type: 'none' } }]),
 ];
 
 describe('native-only requests', () => {
@@ -200,7 +227,10 @@ describe('native-only requests', () => {
       { type: 'function_call_output', call_id: 'a', output: 'ok' },
       ...user([{ type: 'input_image', image_url: 'https://example.com/picture.png' }]),
     ] });
-    expect(transformRequest(req, { from: responses, to: chat })).not.toBeNull();
+    // The image turn omits `type: 'message'` and has no text, and still reaches both targets.
+    expect(bodyOf(transformRequest(req, { from: responses, to: chat })).messages)
+      .toContainEqual({ role: 'user', content: [{ type: 'image_url', image_url: { url: image.source.url } }] });
+    expect(JSON.stringify(bodyOf(transformRequest(req, { from: responses, to: messages })).messages)).toContain(JSON.stringify(image));
     expect(transformRequest(request(chat, { n: 1, logit_bias: {}, logprobs: false, top_logprobs: 0, presence_penalty: 0 }), { from: chat, to: messages })).not.toBeNull();
     expect(transformRequest(request(chat, { functions: [], function_call: 'none' }), { from: chat, to: messages })).not.toBeNull();
     expect(transformRequest(request(messages, { mcp_servers: [] }), { from: messages, to: chat })).not.toBeNull();
@@ -224,6 +254,33 @@ describe('native-only requests', () => {
     }
   });
 
+  it('translates a message whose content is one block object like the same block in an array', () => {
+    const toolUse = { type: 'tool_use', id: 'call_a', name: 'read', input: {} };
+    const toolResult = { type: 'tool_result', tool_use_id: 'call_a', content: 'failed', is_error: true };
+    const turns = (wrap: (block: unknown) => unknown) => ({ messages: [
+      ...user(wrap(image)), { role: 'assistant', content: wrap(toolUse) }, ...user(wrap(toolResult)), ...user(wrap({ type: 'text', text: 'continue' })),
+    ] });
+    for (const to of [chat, responses] as const) {
+      expect(translate(messages, turns(block => block), to)).toEqual(translate(messages, turns(block => [block]), to));
+    }
+    expect(translate(messages, turns(block => block), chat).messages).toMatchObject([
+      { role: 'user', content: [{ type: 'image_url', image_url: { url: image.source.url } }] },
+      { role: 'assistant', tool_calls: [{ id: 'call_a', function: { name: 'read' } }] },
+      { role: 'tool', tool_call_id: 'call_a', content: 'failed' },
+      { role: 'user', content: 'continue' },
+    ]);
+  });
+
+  it('translates an assistant message that carries no refusal', () => {
+    for (const empty of [null, '']) {
+      const history = [...user('hi'), { role: 'assistant', content: 'hello', refusal: empty }, ...user('continue')];
+      for (const to of [responses, messages] as const) {
+        expect(untranslatableRequest(chat, to, request(chat, { messages: history }))).toBeNull();
+        expect(JSON.stringify(translate(chat, { messages: history }, to))).toContain('hello');
+      }
+    }
+  });
+
   it('translates historical function tool calls, declared or not', () => {
     const history = chatToolTurn({ id: 'call_a', type: 'function', function: { name: 'read', arguments: '{}' } });
     for (const fields of [{ messages: history }, { messages: history, tools: [chatFn] }]) {
@@ -231,6 +288,16 @@ describe('native-only requests', () => {
         expect(untranslatableRequest(chat, to, request(chat, fields))).toBeNull();
         expect(transformRequest(request(chat, fields), { from: chat, to })).not.toBeNull();
       }
+    }
+  });
+
+  it('translates finished function calls and their results with new calls disabled', () => {
+    const input = [...user('read it'), { type: 'function_call', call_id: 'call_a', name: 'read', arguments: '{}' }, { type: 'function_call_output', call_id: 'call_a', output: 'ok' }];
+    const turns = [...user('read it'), { role: 'assistant', content: [{ type: 'tool_use', id: 'call_a', name: 'read', input: {} }] }, ...user([{ type: 'tool_result', tool_use_id: 'call_a', content: 'ok' }])];
+    for (const [from, fields] of [
+      [responses, { input, tool_choice: 'none' }], [messages, { messages: turns, tool_choice: { type: 'none' } }],
+    ] as const) {
+      expect(translate(from, fields, chat).messages).toMatchObject([{ role: 'user' }, { role: 'assistant', tool_calls: [{ function: { name: 'read' } }] }, { role: 'tool', content: 'ok' }]);
     }
   });
 
@@ -360,6 +427,29 @@ describe('native-only requests', () => {
     expect(transformed.kind === 'transformed' && transformed.result.request.path).toBe(paths[chat]);
     const native = transformRequestWithOutcome(req, { from: responses, to: responses });
     expect(native.kind === 'transformed' && native.result.request).toBe(req);
+  });
+
+  it('judges a request once for every target API, path before method before body', () => {
+    const stored = request(responses, { previous_response_id: 'resp_a' });
+    for (const [req, param] of [
+      [{ ...stored, path: '/v1/responses/compact', method: 'GET' }, 'path'], [{ ...stored, method: 'GET' }, 'method'], [stored, 'previous_response_id'],
+    ] as const) {
+      let reads = 0;
+      const check = createRequestTranslationChecker(responses, { path: req.path, method: req.method, get body() { reads++; return req.body; } });
+      expect(check(responses)).toBeNull();
+      expect(reads).toBe(0);
+      for (const to of [chat, messages, chat] as const) {
+        expect(check(to)).toEqual(untranslatableRequest(responses, to, req));
+        expect(check(to)).toMatchObject({ code: 'native_protocol_required', param, message: expect.stringContaining(`The ${to} API`) });
+      }
+      expect(reads).toBe(param === 'previous_response_id' ? 1 : 0);
+    }
+    let reads = 0;
+    const plain = request(responses, {});
+    const check = createRequestTranslationChecker(responses, { path: plain.path, method: plain.method, get body() { reads++; return plain.body; } });
+    expect([check(chat), check(messages), check('openai-images')]).toEqual([null, null, null]);
+    expect(reads).toBe(1);
+    expect(createRequestTranslationChecker(null, stored)(chat)).toBeNull();
   });
 
   it('reads the shorthand item reference only among top-level input items', () => {

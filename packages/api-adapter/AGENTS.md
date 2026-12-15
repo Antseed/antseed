@@ -28,7 +28,7 @@ Published to npm. It also reads the facts billing needs from standard API bodies
 
 ## Traps
 
-- Anthropic `content` can be a string, an array or one block object. Only the array path keeps images, tool calls and cache markers.
+- Anthropic `content` can be a string, an array or one block object. Only the array path keeps images, tool calls and cache markers, so a message's lone block is wrapped in an array.
 - An Anthropic seller caches nothing without `cache_control` markers; the renderer adds a standard set when a translated request has none. `metadata.user_id` stands in for `prompt_cache_key` toward OpenAI targets.
 - A request translated to `openai-responses` always streams. The client's choice travels in `x-antseed-client-stream-requested`, a string copied in `plugins/provider-openai-responses/src/index.ts`.
 - Anthropic's streaming `message_start` nests input and cache counts under `message.usage`. Missing that unwrap once metered every cached stream at the tail count.

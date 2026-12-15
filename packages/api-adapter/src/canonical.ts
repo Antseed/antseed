@@ -6,6 +6,7 @@ import {
   chatReasoningText,
   extractReportedUsage,
   hasReasoningText,
+  isAnthropicClientToolType,
   isNonEmptyString as isMarkableText,
   mapFinishReasonToAnthropicStopReason,
   openAIChatFinishReason,
@@ -180,13 +181,13 @@ function assignToolsAndToolChoice(
   body: Record<string, unknown>,
   tools: unknown[] | undefined,
   toolChoice: unknown,
-  /** The OpenAI one-call limit; the caller passes it only when calls are allowed at all. */
-  parallelToolCalls?: false,
+  /** For an OpenAI body: carries the one-call limit, which `none` makes moot. Anthropic puts it on the choice. */
+  openAIToolOptions?: Pick<CanonicalLlmRequest, 'toolChoice' | 'parallelToolCalls'>,
 ): void {
   if (!tools || tools.length === 0) return;
   body.tools = tools;
   if (toolChoice !== undefined) body.tool_choice = toolChoice;
-  if (parallelToolCalls === false) body.parallel_tool_calls = false;
+  if (openAIToolOptions?.parallelToolCalls === false && openAIToolOptions.toolChoice !== 'none') body.parallel_tool_calls = false;
 }
 
 export type CanonicalOutputItem =
@@ -343,7 +344,7 @@ export function renderCanonicalRequestToOpenAIChatBody(
     markToolsCacheControl(tools, breakpoints.toolIndices, breakpoints.toolTtls);
   }
   const toolChoice = renderCanonicalToolChoiceToOpenAIChat(request.toolChoice);
-  assignToolsAndToolChoice(body, tools, toolChoice, request.toolChoice !== 'none' && request.parallelToolCalls === false ? false : undefined);
+  assignToolsAndToolChoice(body, tools, toolChoice, request);
   if (request.metadata) body.metadata = request.metadata;
   if (request.user) body.user = request.user;
   // Routes the request to the cache that holds this conversation's prefix.
@@ -413,7 +414,7 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
   if (request.stop !== undefined) body.stop = request.stop;
   const tools = renderCanonicalToolsToOpenAIResponses(request.tools);
   const toolChoice = renderCanonicalToolChoiceToOpenAIResponses(request.toolChoice);
-  assignToolsAndToolChoice(body, tools, toolChoice, request.toolChoice !== 'none' && request.parallelToolCalls === false ? false : undefined);
+  assignToolsAndToolChoice(body, tools, toolChoice, request);
   if (options.includeMetadata !== false && request.metadata) body.metadata = request.metadata;
   if (options.includeUser !== false && request.user) body.user = request.user;
   if (request.promptCacheKey) body.prompt_cache_key = request.promptCacheKey;
@@ -730,8 +731,10 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
     const message = rawMessage as Record<string, unknown>;
     const role = message.role === 'assistant' ? 'assistant' : 'user';
 
-    if (Array.isArray(message.content)) {
-      appendAnthropicContentBlocks(request.input, role, message.content, request.model, inputBreakpoints);
+    // One block object means the same as an array holding it.
+    if (message.content !== null && typeof message.content === 'object') {
+      const blocks = Array.isArray(message.content) ? message.content : [message.content];
+      appendAnthropicContentBlocks(request.input, role, blocks, request.model, inputBreakpoints);
       continue;
     }
 
@@ -925,9 +928,9 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
 
       const role = msg.role === 'assistant' ? 'assistant' : 'user';
       const content = canonicalContentFromOpenAIResponses(msg.content);
-      // Non-message items (reasoning, web_search_call, ...) carry no renderable
-      // text — dropping them avoids injecting empty user messages mid-history.
-      if (type !== 'message' && textFromCanonicalContent(content).length === 0) continue;
+      // Non-message items (reasoning, web_search_call, ...) carry nothing to
+      // render — dropping them avoids injecting empty user messages mid-history.
+      if (type !== 'message' && !content.some(carriesContent)) continue;
       const phase = role === 'assistant' ? normalizeResponseMessagePhase(msg.phase) : undefined;
       const turnReasoning = reasoning.take();
       request.input.push({ type: 'message', role, content, ...(phase ? { phase } : {}), ...(role === 'assistant' ? turnReasoning : {}) });
@@ -1668,7 +1671,7 @@ function normalizeAnthropicTools(
     if (!toolRaw || typeof toolRaw !== 'object' || Array.isArray(toolRaw)) continue;
     const tool = toolRaw as Record<string, unknown>;
     // A server tool runs at Anthropic; as a client function it would ask the client to run it.
-    if (tool.type != null && tool.type !== 'custom') continue;
+    if (!isAnthropicClientToolType(tool.type)) continue;
     if (typeof tool.name !== 'string' || tool.name.length === 0) continue;
     const entry: CanonicalFunctionTool = {
       name: tool.name,
