@@ -12,7 +12,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Buyer proxy (`@antseed/api-adapter`, `@antseed/cli`): the buyer now checks whether translation can preserve stored conversation references, files and documents, non-text tool results, audio input, custom and namespace tools, logprobs, background execution, multiple choices, tool constraints and structured output formats. If translation would drop a requirement and no compatible route exists, the buyer returns a request error before sending the prompt. While the first discovery still runs, it asks the client to retry instead. A limit of one tool call per turn (`parallel_tool_calls: false`, or `disable_parallel_tool_use` in Messages) now survives translation between the three APIs.
+- Buyer proxy (`@antseed/api-adapter`, `@antseed/cli`): the buyer now checks whether translation can preserve stored conversation references, files and documents, non-text tool results, audio input, hosted, custom, namespace and strict tools the model may call, logprobs, background execution, multiple choices, tool constraints and structured output formats. If translation would drop a requirement and no compatible route exists, the buyer returns a request error before sending the prompt. While the first discovery still runs, it asks the client to retry instead. A limit of one tool call per turn (`parallel_tool_calls: false`, or `disable_parallel_tool_use` in Messages) now survives translation between the three APIs.
 
 ## 2026-12-12 — CLI 0.1.280, Node 0.2.205, Desktop 0.2.112
 

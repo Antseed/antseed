@@ -1,4 +1,5 @@
-import { GENERATION_PATHS, untranslatableRequest, type UntranslatableRequest } from './untranslatable.js';
+import { GENERATION_PATHS } from './detect.js';
+import { untranslatableRequest, type UntranslatableRequest } from './untranslatable.js';
 import type { SerializedHttpRequest, ServiceApiProtocol } from './types.js';
 import {
   normalizeAnthropicMessagesRequestBody,
@@ -118,19 +119,15 @@ export function transformRequestWithOutcome(
 
   const normalized = normalize(body);
   const streamRequested = options.streamRequested ?? normalized.stream;
+  const success = (output: SerializedHttpRequest): ServiceApiRequestTransformOutcome => ({
+    kind: 'transformed',
+    result: { request: output, streamRequested, requestedModel: normalized.model, includeReasoning: requestsReasoningState(options.from, body) },
+  });
   if (options.from === options.to) {
     const repairedBody = options.from === 'openai-responses'
       ? repairLegacyResponsesItemIds(body)
       : null;
-    return {
-      kind: 'transformed',
-      result: {
-        request: repairedBody ? { ...request, body: encodeJson(repairedBody) } : request,
-        streamRequested,
-        requestedModel: normalized.model,
-        includeReasoning: requestsReasoningState(options.from, body),
-      },
-    };
+    return success(repairedBody ? { ...request, body: encodeJson(repairedBody) } : request);
   }
 
   const render = REQUEST_RENDERERS[options.to];
@@ -145,20 +142,7 @@ export function transformRequestWithOutcome(
     transformedHeaders[CLIENT_STREAM_REQUESTED_HEADER] = streamRequested ? 'true' : 'false';
   }
 
-  return {
-    kind: 'transformed',
-    result: {
-      request: {
-        ...request,
-        path,
-        headers: transformedHeaders,
-        body: encodeJson(transformedBody),
-      },
-      streamRequested,
-      requestedModel: normalized.model,
-      includeReasoning: requestsReasoningState(options.from, body),
-    },
-  };
+  return success({ ...request, path, headers: transformedHeaders, body: encodeJson(transformedBody) });
 }
 
 function requestsReasoningState(from: ServiceApiProtocol, body: Record<string, unknown>): boolean {

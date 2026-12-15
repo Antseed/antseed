@@ -535,12 +535,14 @@ describe('transformRequest responses to chat', () => {
     expect(body.tool_choice).toBe('auto');
   });
 
+  // An active built-in tool keeps the request native; `none` leaves it nothing to lose.
   it('omits tools when only built-in Responses tools are provided', () => {
     const request = makeResponsesRequest({
       body: new TextEncoder().encode(JSON.stringify({
         model: 'gpt-4.1',
         input: 'test',
         tools: [{ type: 'web_search' }],
+        tool_choice: 'none',
       })),
     });
     const result = transformRequest(request, { from: 'openai-responses', to: 'openai-chat-completions' });

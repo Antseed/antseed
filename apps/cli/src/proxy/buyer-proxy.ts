@@ -5041,13 +5041,16 @@ export class BuyerProxy {
       const client = this._modelRoutingClient
       const service = selection.service
       if (!service) throw new Error('Select an exact routing-service target')
+      const requestProtocol = detectRequestServiceApiProtocol(request)
+      // One check for every discovery poll: the request does not change while it waits.
+      const translationCheck = requestTranslationCheck(request, requestProtocol)
       // The router may only recommend destinations the buyer's own policies allow.
       const selectCandidates = (candidatePeers: PeerInfo[], diagnose: boolean) => withServiceCatalogMemo(() => eligibleRouterCandidates(
         request, candidatePeers, requiredParameters, this._routingPreferences,
         (policyRequest, peer, target) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer, target)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
-        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), allowedModels: selection.allowedModels, diagnoseTranslationRefusal: diagnose }))
+        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), allowedModels: selection.allowedModels, diagnoseTranslationRefusal: diagnose, translationCheck }))
       let selected = selectCandidates(peers, true)
       // A seller that speaks the request's own API may still be found while initial discovery runs.
       if (selected.translationRefusal && this._initialDiscoveryRunning()) {
@@ -5066,7 +5069,7 @@ export class BuyerProxy {
       if (selected.translationRefusal) {
         writeDispatchFailure(res, this._initialDiscoveryRunning()
           ? this._discoveryInProgressFailure(null)
-          : nativeOnlyFailure(detectRequestServiceApiProtocol(request), selected.translationRefusal))
+          : nativeOnlyFailure(requestProtocol, selected.translationRefusal))
         return
       }
       const { candidates } = selected
@@ -5477,9 +5480,9 @@ export class BuyerProxy {
         }
       }
       const freeOnly = isFreeOnlyPolicy(requestPolicy)
-      const selectModelPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection =>
+      const selectModelPeers = (candidateSources: PeerInfo[], checkTranslation = true): CandidatePeerRouteSelection =>
         selectCandidatePeersForRouting(candidateSources, requestProtocol, requestedService, explicitProvider, {
-          translationCheck,
+          translationCheck: checkTranslation ? translationCheck : undefined,
           voice: requestedVoice,
           preferFreeRoutes: freeOnly,
           requiredParameters: routeRequiredParameters,
@@ -5582,11 +5585,7 @@ export class BuyerProxy {
         let unguardedExcludedByPolicy = false
         if (!healthyRouteExists && !capabilityRequired) {
           // Only sellers the policy would take, were the request translatable, can explain a refusal.
-          const unguarded = selectCandidatePeersForRouting(discoveredPeers, requestProtocol, requestedService, explicitProvider, {
-            voice: requestedVoice,
-            preferFreeRoutes: freeOnly,
-            requiredParameters: routeRequiredParameters,
-          })
+          const unguarded = selectModelPeers(discoveredPeers, false)
           const unguardedPlan = planRoutes(unguarded, true)
           const allowedPeers = unguardedPlan.candidates.map((candidate) => candidate.peer)
           // Only sellers judged on a matching offer count; a peer without one adds no verdict.
@@ -5924,8 +5923,32 @@ export class BuyerProxy {
       )
     }
 
+    const requiredCapabilityFailure = (serviceId: string | null, missing: readonly string[]): DispatchFailure =>
+      dispatchFailure(422, { 'content-type': 'application/json' }, JSON.stringify({
+        error: {
+          type: 'required_capability_unavailable',
+          code: 'required_capability_unavailable',
+          message: `Pinned seller does not advertise required parameter(s) for model "${serviceId ?? 'unknown'}": ${missing.join(', ')}.`,
+          param: REQUIRED_PARAMETERS_HEADER,
+        },
+      }))
+
     if (routingPeers.length === 0) {
-      const refusal = nativeOnlyRouteRefusal(narrowToPinned(discoveredPeers), requestProtocol, requestedService, explicitProvider, translationCheck, 'lenient')
+      // The pinned peer was discovered above, so this is just that peer.
+      const pinnedPeers = narrowToPinned(discoveredPeers)
+      const [pinnedPeer] = pinnedPeers
+      // As in automatic routing, a missing required capability outranks a translation refusal.
+      if (requiredParameters.length > 0 && pinnedPeer) {
+        const unguardedPlan = resolvePeerRoutePlan(pinnedPeer, requestProtocol, requestedService, explicitProvider, {
+          serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters,
+        })
+        if (unguardedPlan) {
+          const serviceId = unguardedPlan.serviceId ?? requestedService
+          const missing = findMissingRouteParameters(pinnedPeer, unguardedPlan, serviceId, requiredParameters)
+          if (missing.length > 0) return requiredCapabilityFailure(serviceId, missing)
+        }
+      }
+      const refusal = nativeOnlyRouteRefusal(pinnedPeers, requestProtocol, requestedService, explicitProvider, translationCheck, 'lenient')
       if (refusal) return nativeOnlyFailure(requestProtocol, refusal)
       const protocolLabel = requestProtocol ? `protocol=${requestProtocol}` : 'protocol=unknown'
       const providerLabel = explicitProvider ? `provider=${explicitProvider}` : 'provider=auto'
@@ -5966,16 +5989,7 @@ export class BuyerProxy {
     const missingRequired = selectedPlan
       ? findMissingRouteParameters(selectedPeer, selectedPlan, pinnedServiceId, requiredParameters)
       : requiredParameters
-    if (missingRequired.length > 0) {
-      return dispatchFailure(422, { 'content-type': 'application/json' }, JSON.stringify({
-        error: {
-          type: 'required_capability_unavailable',
-          code: 'required_capability_unavailable',
-          message: `Pinned seller does not advertise required parameter(s) for model "${pinnedServiceId ?? requestedService ?? 'unknown'}": ${missingRequired.join(', ')}.`,
-          param: REQUIRED_PARAMETERS_HEADER,
-        },
-      }))
-    }
+    if (missingRequired.length > 0) return requiredCapabilityFailure(pinnedServiceId, missingRequired)
     const pinnedRequest = pinnedServiceId ? withRoutedModel(serializedReq, pinnedServiceId) : serializedReq
     // A hard pin cannot escape the gateway's policy: an excluded seller is
     // refused rather than silently swapped for another. Only the gateway

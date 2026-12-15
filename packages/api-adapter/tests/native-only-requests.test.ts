@@ -40,6 +40,9 @@ const chatFn = { type: 'function', function: { name: 'read', parameters: { type:
 const schema = { type: 'json_schema', json_schema: { name: 'answer', schema: { type: 'object' } } };
 const messagesFn = { name: 'read', input_schema: { type: 'object' } };
 const hostedSearch = { type: 'web_search_20250305', name: 'web_search' };
+const strictChatFn = { type: 'function', function: { name: 'write', parameters: { type: 'object' }, strict: true } };
+const strictFn = { ...fn, name: 'write', strict: true };
+const strictMessagesFn = { ...messagesFn, name: 'write', strict: true };
 /** A finished tool turn in Chat history: the assistant's call and its result. */
 const chatToolTurn = (call: Record<string, unknown>) => [
   ...user('write it'), { role: 'assistant', content: null, tool_calls: [call] }, { role: 'tool', tool_call_id: 'call_a', content: 'ok' },
@@ -67,6 +70,8 @@ const cases: [Protocol, string, Record<string, unknown>][] = [
   [responses, 'input', { input: [{ type: 'custom_tool_call_output', call_id: 'a', output: [{ type: 'input_file', file_data: 'YWJj' }] }] }],
   [responses, 'input', { input: [{ type: 'custom_tool_call_output', call_id: 'a', output: 'ok' }] }],
   [responses, 'input', { input: [{ type: 'custom_tool_call', call_id: 'a', name: 'write', input: 'text' }] }],
+  [responses, 'input', { input: [{ type: 'local_shell_call_output', call_id: 'a', output: 'ok' }] }],
+  [responses, 'input', { input: [{ type: 'compaction', encrypted_content: 'opaque' }] }],
   [responses, 'background', { background: true }],
   [responses, 'store', { store: true }],
   [responses, 'generate', { generate: false }],
@@ -89,6 +94,34 @@ const cases: [Protocol, string, Record<string, unknown>][] = [
   [responses, 'tool_choice', { tool_choice: { type: 'web_search' } }],
   [responses, 'tool_choice', { tool_choice: { type: 'allowed_tools', mode: 'required', tools: [{ type: 'web_search' }] } }],
   [responses, 'tool_choice', { tools: [{ type: 'web_search' }], tool_choice: 'required' }],
+  // An OpenAI `none` object is no `none` to the normalizers: they would drop it and allow calls.
+  [chat, 'tool_choice', { tools: [strictChatFn], tool_choice: { type: 'none' } }],
+  [responses, 'tool_choice', { tools: [fn], tool_choice: { type: 'none' } }],
+  [responses, 'tool_choice', { tools: [{ type: 'web_search' }], tool_choice: { type: 'none' } }],
+  // A choice that names no declared function, or is spelled for another API.
+  [responses, 'tool_choice', { tools: [{ type: 'namespace', name: 'files', tools: [fn] }], tool_choice: { type: 'function', name: 'read' } }],
+  [chat, 'tool_choice', { tools: [{ type: 'custom', custom: { name: 'write' } }], tool_choice: { type: 'function', function: { name: 'write' } } }],
+  [chat, 'tool_choice', { tools: [chatFn], tool_choice: { type: 'function', name: 'read' } }],
+  [responses, 'tool_choice', { tools: [fn], tool_choice: { type: 'function', function: { name: 'read' } } }],
+  [messages, 'tool_choice', { tools: [messagesFn], tool_choice: { type: 'tool' } }],
+  [chat, 'tool_choice', { tools: [chatFn], tool_choice: 'any' }],
+  // A hosted tool the model may call: the hub would drop it, or ask the client to run it.
+  [responses, 'tools', { tools: [{ type: 'web_search' }] }],
+  [responses, 'tools', { tools: [{ type: 'web_search' }], tool_choice: 'auto' }],
+  [responses, 'tools', { tools: [{ type: 'web_search' }, fn], tool_choice: 'auto' }],
+  [responses, 'tool_choice', { tools: [{ type: 'web_search' }, fn], tool_choice: 'required' }],
+  [messages, 'tools', { tools: [hostedSearch] }],
+  [messages, 'tools', { tools: [hostedSearch], tool_choice: { type: 'auto' } }],
+  [messages, 'tools', { tools: [hostedSearch, messagesFn], tool_choice: { type: 'auto' } }],
+  [messages, 'tool_choice', { tools: [hostedSearch, messagesFn], tool_choice: { type: 'any' } }],
+  [messages, 'tool_choice', { tools: [hostedSearch, messagesFn], tool_choice: { type: 'tool', name: 'web_search' } }],
+  // A strict schema the model may use: no renderer carries `strict`.
+  [chat, 'tools', { tools: [strictChatFn] }],
+  [chat, 'tools', { tools: [strictChatFn], tool_choice: 'auto' }],
+  [chat, 'tools', { tools: [strictChatFn], tool_choice: 'required' }],
+  [chat, 'tools', { tools: [strictChatFn, chatFn], tool_choice: { type: 'function', function: { name: 'write' } } }],
+  [responses, 'tools', { tools: [strictFn] }],
+  [messages, 'tools', { tools: [strictMessagesFn] }],
   [chat, 'messages', { messages: user([{ type: 'file', file: { file_id: 'file_a' } }]) }],
   [chat, 'messages', { messages: user([{ type: 'file', file: { filename: 'claimed.pdf', file_data: 'YWJj' } }]) }],
   [chat, 'messages', { messages: user([{ type: 'file', file: { file_data: pdf } }]) }],
@@ -101,6 +134,11 @@ const cases: [Protocol, string, Record<string, unknown>][] = [
   [chat, 'messages', { messages: customCallHistory }],
   [chat, 'messages', { messages: customCallHistory, tools: [chatFn] }],
   [chat, 'messages', { messages: chatToolTurn({ id: 'call_a', custom: { name: 'write', input: 'freeform text' } }) }],
+  // Legacy function calling, in the request or in history.
+  [chat, 'functions', { functions: [chatFn.function] }],
+  [chat, 'function_call', { function_call: 'auto' }],
+  [chat, 'messages', { messages: [...user('read it'), { role: 'assistant', content: null, function_call: { name: 'read', arguments: '{}' } }] }],
+  [chat, 'messages', { messages: [...user('read it'), { role: 'function', name: 'read', content: 'ok' }] }],
   [chat, 'n', { n: 2 }],
   [chat, 'tools', { tools: [{ type: 'custom', custom: { name: 'write', format: grammar } }] }],
   [chat, 'tools', { tools: [{ type: 'custom', custom: { name: 'write' } }] }],
@@ -130,6 +168,8 @@ const cases: [Protocol, string, Record<string, unknown>][] = [
   [messages, 'messages', { messages: user([{ type: 'tool_result', tool_use_id: 'a', content: [{ type: 'text', text: 'see' }, image] }]) }],
   [messages, 'messages', { messages: user([{ type: 'tool_result', tool_use_id: 'a', content: image }]) }],
   [messages, 'messages', { messages: user([{ type: 'container_upload', file_id: 'file_a' }]) }],
+  [messages, 'messages', { messages: [{ role: 'assistant', content: [{ type: 'compaction', content: 'summary' }] }] }],
+  [messages, 'mcp_servers', { mcp_servers: [{ type: 'url', url: 'https://example.com/mcp', name: 'example' }] }],
   [messages, 'thread', { thread: { type: 'continue', previous_message_id: 'msg_a' } }],
   [messages, 'tools', { tools: [{ name: 'write', allowed_callers: ['code_execution'] }] }],
   [messages, 'tools', { tools: [{ name: 'write', input_schema: { type: 'object' }, defer_loading: true }] }],
@@ -162,6 +202,8 @@ describe('native-only requests', () => {
     ] });
     expect(transformRequest(req, { from: responses, to: chat })).not.toBeNull();
     expect(transformRequest(request(chat, { n: 1, logit_bias: {}, logprobs: false, top_logprobs: 0, presence_penalty: 0 }), { from: chat, to: messages })).not.toBeNull();
+    expect(transformRequest(request(chat, { functions: [], function_call: 'none' }), { from: chat, to: messages })).not.toBeNull();
+    expect(transformRequest(request(messages, { mcp_servers: [] }), { from: messages, to: chat })).not.toBeNull();
     const tool = { type: 'tool_use', id: 'a', name: 'read', input: { content: [storedDocument, remoteDocument] } };
     const tools = [{ name: 'read', input_schema: { type: 'object', examples: [remoteDocument] } }];
     const history = [{ role: 'assistant', content: [tool] }];
@@ -219,18 +261,49 @@ describe('native-only requests', () => {
     expectLimited(translate(messages, fromMessages, responses), responsesChoice ?? 'auto');
   });
 
-  it('preserves a Messages one-call limit over the server tools the hub keeps', () => {
-    for (const fields of [
-      { tools: [hostedSearch], tool_choice: { type: 'auto', disable_parallel_tool_use: true } },
-      { tools: [messagesFn, hostedSearch], tool_choice: { type: 'tool', name: 'read', disable_parallel_tool_use: true } },
-    ]) {
-      for (const to of [chat, responses]) expect(translate(messages, fields, to)).toMatchObject({ parallel_tool_calls: false });
+  it('sends only the chosen function, with its one-call limit, when hosted tools sit beside it', () => {
+    const fromMessages = { tools: [hostedSearch, messagesFn], tool_choice: { type: 'tool', name: 'read', disable_parallel_tool_use: true } };
+    const fromResponses = { tools: [{ type: 'web_search' }, fn], tool_choice: { type: 'function', name: 'read' } };
+    expect(translate(messages, fromMessages, chat)).toMatchObject({ tools: [{ type: 'function', function: { name: 'read' } }], parallel_tool_calls: false });
+    expect(translate(messages, fromMessages, responses)).toMatchObject({ tools: [{ type: 'function', name: 'read' }], parallel_tool_calls: false });
+    expect(translate(responses, fromResponses, chat).tools).toMatchObject([{ type: 'function', function: { name: 'read' } }]);
+    expect(translate(responses, fromResponses, messages).tools).toMatchObject([{ name: 'read' }]);
+  });
+
+  it('translates hosted tools under `none`, and sends none of them', () => {
+    for (const [from, fields] of [
+      [responses, { tools: [{ type: 'web_search' }], tool_choice: 'none' }],
+      [messages, { tools: [hostedSearch], tool_choice: { type: 'none' } }],
+    ] as const) {
+      for (const to of protocols) {
+        if (to !== from) expect(translate(from, fields, to).tools).toBeUndefined();
+      }
+    }
+  });
+
+  it('translates `strict: false`, and strict tools the model may not call', () => {
+    for (const [from, fields] of [
+      [chat, { tools: [{ ...chatFn, function: { ...chatFn.function, strict: false } }] }],
+      [responses, { tools: [{ ...fn, strict: false }] }],
+      [messages, { tools: [{ ...messagesFn, strict: false }] }],
+      [chat, { tools: [strictChatFn, chatFn], tool_choice: 'none' }],
+      [chat, { tools: [strictChatFn, chatFn], tool_choice: { type: 'function', function: { name: 'read' } } }],
+      [responses, { tools: [strictFn, fn], tool_choice: 'none' }],
+      [responses, { tools: [strictFn, fn], tool_choice: { type: 'function', name: 'read' } }],
+      [messages, { tools: [strictMessagesFn, messagesFn], tool_choice: { type: 'none' } }],
+      [messages, { tools: [strictMessagesFn, messagesFn], tool_choice: { type: 'tool', name: 'read' } }],
+    ] as const) {
+      for (const to of protocols) {
+        if (to === from) continue;
+        expect(untranslatableRequest(from, to, request(from, fields)), `${JSON.stringify(fields)} toward ${to}`).toBeNull();
+        expect(transformRequest(request(from, fields), { from, to })).not.toBeNull();
+      }
     }
   });
 
   it.each([
     [chat, {}], [chat, { tools: [] }],
-    [responses, {}], [responses, { tools: [] }], [responses, { tools: [{ type: 'web_search' }] }],
+    [responses, {}], [responses, { tools: [] }], [responses, { tools: [{ type: 'web_search' }], tool_choice: 'none' }],
     [messages, {}], [messages, { tools: [] }],
   ] as const)('sends no tools, choice or limit when %s has no callable tool (%#)', (from, fields) => {
     const limit = from === messages ? { tool_choice: { type: 'auto', disable_parallel_tool_use: true } } : { parallel_tool_calls: false };

@@ -76,10 +76,12 @@ export function eligibleRouterCandidates(
     allowedModels?: AllowedRouterModels
     /** Also say why no destination is left when only translations the request cannot survive were. */
     diagnoseTranslationRefusal?: boolean
+    /** The request's own check, reused across discovery polls. */
+    translationCheck?: ReturnType<typeof requestTranslationCheck>
   } = {},
 ): { candidates: ExecutionCandidate[]; translationRefusal: UntranslatableRequest | null } {
   const protocol = detectRequestServiceApiProtocol(request)
-  const translationCheck = requestTranslationCheck(request, protocol)
+  const translationCheck = options.translationCheck ?? requestTranslationCheck(request, protocol)
   const explicitProvider = getExplicitProviderOverride(request)
   const preferFreeRoutes = options.preferFreeRoutes === true
   // A seller may advertise one model under several names (`glm-5.3`, `glm-5-3`, `z-ai-glm-5-3`)
@@ -99,7 +101,9 @@ export function eligibleRouterCandidates(
   // only when some seller of the same request does advertise one.
   const preferCachedPricing = offers.some(offer => offer.type === 'text' && offer.cachedInputUsdPerMillion !== undefined)
   /** The destination a plan yields, or null when the allow list, parameters, price, policy or preferences exclude it. */
-  const candidateFor = (peer: PeerInfo, offer: (typeof offers)[number], plan: PeerProtocolRoutePlan, serviceId: string): ExecutionCandidate | null => {
+  const candidateFor = (peer: PeerInfo, offer: (typeof offers)[number], plan: PeerProtocolRoutePlan): ExecutionCandidate | null => {
+    const { serviceId } = plan
+    if (!serviceId) return null
     if (!isAllowedRouterModel(options.allowedModels, offer.provider, serviceId)) return null
     if (findMissingRouteParameters(peer, plan, serviceId, requiredParameters).length) return null
     const selectedRaw = serviceId === offer.serviceId
@@ -141,13 +145,13 @@ export function eligibleRouterCandidates(
       // A provider's inferred default, or a seller excluded anyway, says nothing about translation.
       if (options.diagnoseTranslationRefusal && candidatesByKey.size === 0 && !refused) {
         const original = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes, requiredParameters })
-        if (original?.serviceId && original.selection && candidateFor(peer, offer, original, original.serviceId)) {
+        if (original?.selection && candidateFor(peer, offer, original)) {
           refused = translationCheck(original.selection.targetProtocol)
         }
       }
       continue
     }
-    const candidate = candidateFor(peer, offer, plan, plan.serviceId)
+    const candidate = candidateFor(peer, offer, plan)
     if (!candidate) continue
     const key = JSON.stringify([candidate.peerId, candidate.provider, candidate.serviceId])
     const existing = candidatesByKey.get(key)

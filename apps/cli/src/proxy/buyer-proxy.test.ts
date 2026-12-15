@@ -373,6 +373,15 @@ function defined<T>(value: T | null | undefined): T {
   return value
 }
 
+/** A seller that joins during discovery and speaks the Responses API natively. */
+function makeNativeResponsesPeer(): PeerInfo {
+  const native = makePeer('d', ['openai'])
+  native.reputationScore = 90
+  native.providerPricing = { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } }
+  native.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-responses'] } } }
+  return native
+}
+
 test('native-only continuations reach neither ranking nor inference when every offer needs translation', async () => {
   for (const route of ['automatic', 'pinned', 'router']) {
     const { proxy, peers, calls, client } = makeRankedRoutingFixture([200])
@@ -443,6 +452,18 @@ test('native-only routing preserves health, policy and required capability error
   }
 })
 
+test('a pinned native-only request keeps the required capability error of a seller that lacks it', async () => {
+  const { proxy, peers, calls } = makeRankedRoutingFixture([200])
+  // The pinned seller speaks only Chat Completions, which can neither run `background` nor offers `seed`.
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses', body: { model: 'model-a', background: true, input: 'hello' },
+    headers: { 'x-antseed-pin-peer': defined(peers[0]).peerId, 'x-antseed-required-parameters': 'seed' },
+  }))
+  assert.equal(res.statusCode, 422, res.body)
+  assert.equal(JSON.parse(res.body).error.code, 'required_capability_unavailable')
+  assert.equal(calls.requests.length, 0)
+})
+
 test('native-only Messages refusal uses the client error shape and never dispatches a stored document', async () => {
   const { proxy, calls } = makeRankedRoutingFixture([200])
   const document = { type: 'document', source: { type: 'file', file_id: 'file_a' } }
@@ -506,10 +527,7 @@ test('while initial discovery runs, a routed native-only request waits for a nat
   assert.deepEqual([listings, calls.routing, calls.requests.length], [0, 0, 0])
 
   // A native Responses seller joins while the request waits: it is ranked alone and serves the request.
-  const native = makePeer('d', ['openai'])
-  native.reputationScore = 90
-  native.providerPricing = { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } }
-  native.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-responses'] } } }
+  const native = makeNativeResponsesPeer()
   proxy['_initialDiscoveryWaitMs'] = 5_000
   const joined = setTimeout(() => peers.push(native), 50)
   const served = await send()
@@ -558,10 +576,7 @@ test('a routing service the policy forbids is refused when it joins during the d
   const routingPeer = makePeer('e', ['alpha'])
   routingPeer.reputationScore = 10
   routingPeer.onChainReputationScore = 10
-  const native = makePeer('d', ['openai'])
-  native.reputationScore = 90
-  native.providerPricing = { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } }
-  native.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-responses'] } } }
+  const native = makeNativeResponsesPeer()
   const joined = setTimeout(() => peers.push(routingPeer, native), 50)
   const res = await invokeProxy(proxy, makeProxyRequest({
     path: '/v1/responses', body: { model: 'antseed', input: 'continue', previous_response_id: 'resp_a' },

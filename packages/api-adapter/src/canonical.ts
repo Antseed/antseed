@@ -180,15 +180,13 @@ function assignToolsAndToolChoice(
   body: Record<string, unknown>,
   tools: unknown[] | undefined,
   toolChoice: unknown,
+  /** The OpenAI one-call limit; the caller passes it only when calls are allowed at all. */
+  parallelToolCalls?: false,
 ): void {
   if (!tools || tools.length === 0) return;
   body.tools = tools;
   if (toolChoice !== undefined) body.tool_choice = toolChoice;
-}
-
-/** The OpenAI flag, set only when a callable tool remains and calls are allowed at all. */
-function assignOpenAIParallelToolCalls(body: Record<string, unknown>, request: CanonicalLlmRequest): void {
-  if (body.tools && request.toolChoice !== 'none' && request.parallelToolCalls === false) body.parallel_tool_calls = false;
+  if (parallelToolCalls === false) body.parallel_tool_calls = false;
 }
 
 export type CanonicalOutputItem =
@@ -345,8 +343,7 @@ export function renderCanonicalRequestToOpenAIChatBody(
     markToolsCacheControl(tools, breakpoints.toolIndices, breakpoints.toolTtls);
   }
   const toolChoice = renderCanonicalToolChoiceToOpenAIChat(request.toolChoice);
-  assignToolsAndToolChoice(body, tools, toolChoice);
-  assignOpenAIParallelToolCalls(body, request);
+  assignToolsAndToolChoice(body, tools, toolChoice, request.toolChoice !== 'none' && request.parallelToolCalls === false ? false : undefined);
   if (request.metadata) body.metadata = request.metadata;
   if (request.user) body.user = request.user;
   // Routes the request to the cache that holds this conversation's prefix.
@@ -416,8 +413,7 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
   if (request.stop !== undefined) body.stop = request.stop;
   const tools = renderCanonicalToolsToOpenAIResponses(request.tools);
   const toolChoice = renderCanonicalToolChoiceToOpenAIResponses(request.toolChoice);
-  assignToolsAndToolChoice(body, tools, toolChoice);
-  assignOpenAIParallelToolCalls(body, request);
+  assignToolsAndToolChoice(body, tools, toolChoice, request.toolChoice !== 'none' && request.parallelToolCalls === false ? false : undefined);
   if (options.includeMetadata !== false && request.metadata) body.metadata = request.metadata;
   if (options.includeUser !== false && request.user) body.user = request.user;
   if (request.promptCacheKey) body.prompt_cache_key = request.promptCacheKey;
@@ -1671,6 +1667,8 @@ function normalizeAnthropicTools(
   for (const toolRaw of toolsRaw) {
     if (!toolRaw || typeof toolRaw !== 'object' || Array.isArray(toolRaw)) continue;
     const tool = toolRaw as Record<string, unknown>;
+    // A server tool runs at Anthropic; as a client function it would ask the client to run it.
+    if (tool.type != null && tool.type !== 'custom') continue;
     if (typeof tool.name !== 'string' || tool.name.length === 0) continue;
     const entry: CanonicalFunctionTool = {
       name: tool.name,

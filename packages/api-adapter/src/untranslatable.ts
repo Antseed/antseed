@@ -1,3 +1,4 @@
+import { GENERATION_PATHS } from './detect.js';
 import type { SerializedHttpRequest, ServiceApiProtocol } from './types.js';
 import { chatOutputTokenField, isNonEmptyString, parseJsonObject } from './utils.js';
 
@@ -6,12 +7,6 @@ export interface UntranslatableRequest {
   param: string;
   message: string;
 }
-
-export const GENERATION_PATHS: Partial<Record<ServiceApiProtocol, string>> = {
-  'anthropic-messages': '/v1/messages',
-  'openai-chat-completions': '/v1/chat/completions',
-  'openai-responses': '/v1/responses',
-};
 
 type Fields = Record<string, unknown>;
 function record(value: unknown): value is Fields {
@@ -30,13 +25,14 @@ function blocks(value: unknown): Fields[] {
  * change that teaches the hub to translate the feature, together with a "preserves" test:
  * - files, PDFs and documents: the file-input translation plan;
  * - non-text tool results (images, files, arrays of parts): the multimodal tool-result plan;
- * - custom (freeform) and namespace tools, and a custom tool choice: the custom-tool plan.
+ * - custom (freeform) and namespace tools, and a custom tool choice: the custom-tool plan;
+ * - hosted (server) tools and strict function schemas, while the model may call them.
  */
 
 /** Anthropic: a tool result keeps only its text blocks (`toStringContent`). */
 function anthropicContentDropped(content: Fields[]): boolean {
   for (const block of content) {
-    if (block.type === 'container_upload' || block.type === 'document') return true;
+    if (block.type === 'container_upload' || block.type === 'document' || block.type === 'compaction') return true;
     if (block.type === 'image' && record(block.source) && block.source.type === 'file') return true;
     if (block.type === 'tool_result' && block.content != null && typeof block.content !== 'string'
       && (Array.isArray(block.content) ? block.content : [block.content]).some(part => !record(part) || part.type !== 'text')) return true;
@@ -47,6 +43,8 @@ function anthropicContentDropped(content: Fields[]): boolean {
 /** Chat: content keeps text and images; a tool message keeps only its text (`textFromContent`). */
 function chatMessageDropped(message: Fields): boolean {
   if (message.role === 'assistant' && record(message.audio) && isNonEmptyString(message.audio.id)) return true;
+  // Legacy function calling: the hub reads neither a `function` message nor an assistant `function_call`.
+  if (message.role === 'function' || (message.role === 'assistant' && record(message.function_call))) return true;
   // The hub reads only `function` from a call: a custom call's freeform input is lost, declared tool or not.
   if (message.role === 'assistant' && records(message.tool_calls).some(call => call.type === 'custom' || !record(call.function))) return true;
   const parts = records(message.content);
@@ -55,11 +53,12 @@ function chatMessageDropped(message: Fields): boolean {
     && message.content.some(part => !record(part) || typeof part.text !== 'string');
 }
 
-/** Responses: a tool output survives only as a string; custom tool items are not carried at all. */
+/** Responses: a function output survives only as a string; compaction, custom calls and other tools' outputs are not carried. */
 function responsesItemDropped(item: Fields): boolean {
   // The shorthand reference (an id and nothing else) exists only as a top-level input item.
   if (item.type === 'item_reference' || (item.type == null && item.role == null && isNonEmptyString(item.id))) return true;
-  if (item.type === 'custom_tool_call' || item.type === 'custom_tool_call_output') return true;
+  if (item.type === 'compaction' || item.type === 'custom_tool_call') return true;
+  if (typeof item.type === 'string' && item.type !== 'function_call_output' && item.type.endsWith('_call_output')) return true;
   if (item.type === 'function_call_output') return item.output != null && typeof item.output !== 'string';
   return records(item.content).some(part => part.type === 'input_file'
     || (part.type === 'input_image' && isNonEmptyString(part.file_id)));
@@ -73,24 +72,40 @@ function hasNativeOnlyContent(from: ServiceApiProtocol, conversation: unknown): 
   return items.some(message => anthropicContentDropped(blocks(message.content)));
 }
 
+/**
+ * No renderer carries `strict`, so a translated seller could break the schema. Only an explicit
+ * `strict: true` is refused: an omitted `strict` (Responses' default) stays translatable here.
+ */
+function isStrictTool(from: ServiceApiProtocol, tool: Fields): boolean {
+  return from === 'openai-chat-completions' ? record(tool.function) && tool.function.strict === true : tool.strict === true;
+}
+
+/** Only tools the model may call are judged. */
 function toolRestriction(from: ServiceApiProtocol, body: Fields): string | null {
-  const tools = records(body.tools);
   const choice = body.tool_choice;
   const messages = from === 'anthropic-messages';
-  // The OpenAI normalizers keep only `function` tools: a custom or namespace tool would vanish.
-  if (!messages && tools.some(tool => tool.type === 'custom' || tool.type === 'namespace')) return 'tools';
+  const chat = from === 'openai-chat-completions';
+  // Only Messages spells `none` as an object; the OpenAI normalizers would drop it and allow calls.
+  if (choice === 'none' || (messages && record(choice) && choice.type === 'none')) return null;
+  if (typeof choice === 'string' && choice !== 'auto' && choice !== 'required') return 'tool_choice';
+  const tools = records(body.tools);
+  const nameOf = (tool: Fields) => chat && record(tool.function) ? tool.function.name : tool.name;
+  // The normalizers keep only function tools: a hosted, custom or namespace tool would vanish.
   const hosted = (tool: Fields) => messages ? tool.type != null && tool.type !== 'custom' : tool.type !== 'function';
-  if ((choice === 'required' || (record(choice) && choice.type === 'any')) && tools.length && tools.every(hosted)) return 'tool_choice';
-  if (record(choice)) {
-    if (messages) {
-      if (choice.type === 'tool' && tools.some(tool => tool.name === choice.name && hosted(tool))) return 'tool_choice';
-    } else if (choice.type !== 'function') {
-      // Only a function choice survives. Dropping allowed_tools would also expose every other tool.
-      return 'tool_choice';
-    }
+  const any = choice === 'required' || (messages && record(choice) && choice.type === 'any');
+  let active = tools;
+  if (record(choice) && !any && !(messages && choice.type === 'auto')) {
+    // Only a declared function chosen by name survives. Dropping allowed_tools would expose every other tool.
+    const chosen = messages ? choice.type === 'tool' && choice.name
+      : choice.type === 'function' && (chat ? record(choice.function) && choice.function.name : choice.name);
+    active = tools.filter(tool => isNonEmptyString(chosen) && nameOf(tool) === chosen);
+    if (!active.length || active.some(hosted)) return 'tool_choice';
   }
-  for (const tool of tools) {
-    if (tool.defer_loading === true || (Array.isArray(tool.allowed_callers) && !tool.allowed_callers.includes('direct'))) return 'tools';
+  if (!messages && active.some(tool => tool.type === 'custom' || tool.type === 'namespace')) return 'tools';
+  if (active.some(hosted)) return any ? 'tool_choice' : 'tools';
+  for (const tool of active) {
+    if (isStrictTool(from, tool) || tool.defer_loading === true
+      || (Array.isArray(tool.allowed_callers) && !tool.allowed_callers.includes('direct'))) return 'tools';
   }
   return null;
 }
@@ -135,8 +150,12 @@ function unsupportedParameter(from: ServiceApiProtocol, body: Fields): string | 
     for (const field of ['container', 'inference_geo', 'compaction', 'top_k']) {
       if (body[field] != null) return field;
     }
+    if (Array.isArray(body.mcp_servers) && body.mcp_servers.length > 0) return 'mcp_servers';
   } else {
     if (typeof body.n === 'number' && body.n > 1) return 'n';
+    // Legacy function calling: the hub reads only `tools` and `tool_choice`.
+    if (Array.isArray(body.functions) && body.functions.length > 0) return 'functions';
+    if (body.function_call != null && body.function_call !== 'none') return 'function_call';
     if (body.web_search_options != null) return 'web_search_options';
     if (Array.isArray(body.modalities) && body.modalities.includes('audio')) return 'modalities';
     if (body.audio != null) return 'audio';
