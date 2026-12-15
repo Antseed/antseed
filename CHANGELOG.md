@@ -9,6 +9,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Added
 
 - Website: the brand kit now includes the green-on-black ANTS token icon.
+- Desktop: new "Deposit with GoodDollar" option under More options in the Add Credits chooser. It opens GoodDollar's hosted AI-credits page in the browser with the buyer address and an EIP-712 `SetOperator` signature (authorizing GoodDollar's operator wallet at the buyer's current on-chain nonce), so their side can submit `setOperator()` and run the $G deposit without the buyer paying gas. URL and operator are overridable via `payments.gooddollar.{url,operator}` in the desktop config.
 
 ### Changed
 
