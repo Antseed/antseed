@@ -31,11 +31,8 @@ export interface ParsedSseEvent {
 
 export function parseJsonObject(body: Uint8Array | string): Record<string, unknown> | null {
   try {
-    const parsed = JSON.parse(typeof body === 'string' ? body : decoder.decode(body)) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return null;
-    }
-    return parsed as Record<string, unknown>;
+    const parsed: unknown = JSON.parse(typeof body === 'string' ? body : decoder.decode(body));
+    return isRecord(parsed) ? parsed : null;
   } catch {
     return null;
   }
@@ -775,6 +772,15 @@ export function openAIResponsesEnding(finishReason: string | null): {
 export function isPendingResponsesJob(type: unknown, response: Record<string, unknown>): boolean {
   return type === 'response.queued' || response.status === 'queued'
     || (response.background === true && response.status === 'in_progress');
+}
+
+/**
+ * Whether a Responses JSON body is a background job the upstream accepted and the client can still
+ * collect: it has an ID, and is queued or in progress without saying it runs in the foreground.
+ */
+export function isPendingResponsesBody(body: Record<string, unknown>): boolean {
+  return isNonEmptyString(body.id)
+    && (body.status === 'queued' || (body.status === 'in_progress' && body.background !== false));
 }
 
 /** Whether a Responses output item's status says the upstream never finished it. */

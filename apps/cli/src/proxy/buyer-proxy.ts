@@ -923,6 +923,8 @@ interface PreparedClientResponse {
    * must not start the same work. A translated client gets a 502, a native one the pending job.
    */
   acceptedJob: boolean
+  /** What a native Responses 2xx reply amounted to, read once to find an accepted job. */
+  nativeAnswer?: ReturnType<typeof readAnswerBody>
 }
 
 function dispatchFailure(statusCode: number, responseHeaders: Record<string, string>, body: string | Uint8Array): DispatchFailure {
@@ -6280,7 +6282,7 @@ export class BuyerProxy {
     // The end of a reply that was not streamed, on either path: whether to ask
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
-      { response, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob }: PreparedClientResponse,
+      { response, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob, nativeAnswer }: PreparedClientResponse,
       { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo }: {
         telemetry: ResponseTelemetry
         latencyMs: number
@@ -6292,13 +6294,13 @@ export class BuyerProxy {
       },
     ): PeerDispatchResult => {
       const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs)
-      // Translated 2xx JSON replies follow the adapter's canonical no-answer verdict
-      // (`endedWithoutAnswer`), matching streamed translations; native and non-JSON replies
-      // keep the raw emptiness check.
+      // Translated 2xx replies, buffered JSON or buffered SSE, follow the adapter's canonical
+      // no-answer verdict (`endedWithoutAnswer`), matching streamed translations; native and
+      // untranslated replies keep the raw emptiness check.
       const recognizedEmptyAnswer = response.statusCode < 300 && !isVideo && (
         adaptedNoAnswer !== undefined
           ? adaptedNoAnswer
-          : isEmptyAnswer(response.headers['content-type'], response.body)
+          : nativeAnswer?.isEmpty ?? isEmptyAnswer(response.headers['content-type'], response.body)
       )
       // Only an automatically chosen seller's empty answer is retried or counted against it.
       const emptyAutoRoutedAnswer = recognizedEmptyAnswer && !pinned
@@ -6316,14 +6318,19 @@ export class BuyerProxy {
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !acceptedJob && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
         this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
       }
-      res.writeHead(response.statusCode, responseHeaders)
-      res.end(Buffer.from(response.body))
-      if (acceptedJob) return { done: true, outcome: 'accepted-job' }
       // A reply with no body is no answer for the client either; it is
       // neither retried nor counted against the seller, as before.
       const bodiless = !isVideo && isBodilessCompletion(response.statusCode, response.body, requestForPeer.path)
-      if (recognizedEmptyAnswer) return { done: true, outcome: 'empty' }
-      return bodiless || untranslatedClientEmpty ? { done: true, outcome: 'incomplete-client-answer', reason: 'empty' } : { done: true, outcome: 'completed' }
+      const result: CompletedPeerDispatch = acceptedJob ? { done: true, outcome: 'accepted-job' }
+        : recognizedEmptyAnswer ? { done: true, outcome: 'empty' }
+          : bodiless || untranslatedClientEmpty ? { done: true, outcome: 'incomplete-client-answer', reason: 'empty' }
+            : { done: true, outcome: 'completed' }
+      res.writeHead(response.statusCode, responseHeaders)
+      // An accepted job is noted before the reply ends, since the client's close can finish the trace
+      // first. Any other reply is noted by the caller, so one the client never got counts as cancelled.
+      if (acceptedJob) traceFor(res)?.noteAttemptResult(result, response.statusCode, Date.now())
+      res.end(Buffer.from(response.body))
+      return result
     }
 
     if (selectedRoutePlan.selection?.requiresTransform) {
@@ -6454,6 +6461,7 @@ export class BuyerProxy {
       let adaptedNoAnswer: boolean | undefined
       let untranslatedClientEmpty = false
       let acceptedJob = false
+      let nativeAnswer: ReturnType<typeof readAnswerBody> | undefined
       if (
         allowTranslation
         && !freeTierRefusal
@@ -6474,14 +6482,18 @@ export class BuyerProxy {
         }
       } else if (allowTranslation && !adaptResponse && requestProtocol === 'openai-responses' && prepared.statusCode < 300) {
         // A native client gets the pending job itself, which is still no answer.
-        acceptedJob = readAnswerBody(prepared.headers['content-type'], prepared.body).acceptedJob === true
+        nativeAnswer = readAnswerBody(prepared.headers['content-type'], prepared.body)
+        acceptedJob = nativeAnswer.acceptedJob === true
       }
       prepared = adaptOpenAICompatibleErrorResponse(prepared, requestProtocol)
       prepared = this._withFriendlyUploadLimitError(prepared, requestForPeer.body.length, requestedService)
       if (prepared.statusCode === 402) {
         prepared = inject402PeerId(prepared, selectedPeer.peerId)
       }
-      return { response: prepared, wasFreeTierRefusal: freeTierRefusal !== null, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob }
+      return {
+        response: prepared, wasFreeTierRefusal: freeTierRefusal !== null, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob,
+        ...(nativeAnswer ? { nativeAnswer } : {}),
+      }
     }
     // What one attempt teaches the router and the seller's health, on either path.
     const recordAttemptOutcome = (response: SerializedHttpResponse, outcome: {
@@ -6630,7 +6642,8 @@ export class BuyerProxy {
             : telemetry
           usageTrace.noteUsage(fullTelemetry.usage)
           usageTrace.noteAnswerDetails({
-            finishReason: sellerSummary?.finishReason ?? finishReasonFromBody(response.headers['content-type'], response.body),
+            finishReason: sellerSummary?.finishReason ?? prepared.nativeAnswer?.finishReason
+              ?? finishReasonFromBody(response.headers['content-type'], response.body),
             estimatedCostUsd: fullTelemetry.estimatedCostUsd,
           })
         }
@@ -6690,6 +6703,14 @@ export class BuyerProxy {
               outputTokens: telemetry.usage.outputTokens,
               streamed: true,
             })
+          }
+          // An accepted job or a broken stream is noted before the reply ends, since the client's close can
+          // finish the trace first. A whole stream is noted by the caller, so one the client never got counts as cancelled.
+          const interruption = dispatchInterruption(streamResult)
+          if (acceptedJob || interruption) {
+            const trace = traceFor(res)
+            if (trace && interruption) trace.interrupted = interruption
+            trace?.noteAttemptResult(streamResult, res.statusCode, Date.now())
           }
           // Headers already sent to client, can't retry
           if (!res.writableEnded) {
@@ -6752,7 +6773,7 @@ export class BuyerProxy {
         if (answerTrace) {
           answerTrace.noteUsage(telemetry.usage)
           answerTrace.noteAnswerDetails({
-            finishReason: finishReasonFromBody(response.headers['content-type'], response.body),
+            finishReason: prepared.nativeAnswer?.finishReason ?? finishReasonFromBody(response.headers['content-type'], response.body),
             estimatedCostUsd: telemetry.estimatedCostUsd,
           })
         }

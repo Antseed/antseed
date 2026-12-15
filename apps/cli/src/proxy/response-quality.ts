@@ -9,7 +9,7 @@
  * A stream is read once, as it arrives, by `SseStreamTracker`, in memory that
  * does not grow with the stream: every check of a stream reads its summary.
  */
-import { isPendingResponsesJob, isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter'
+import { isPendingResponsesBody, isPendingResponsesJob, isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter'
 import type { FinishReason } from '../telemetry/buyer.js'
 
 type Json = Record<string, unknown>
@@ -615,13 +615,15 @@ export class SseStreamTracker {
   private consumePendingEvent(name: string, closed: boolean): void {
     const pending = this.readPendingData()
     // A terminal event with no readable data still ends any job an earlier event accepted.
-    if (pending === null && RESPONSES_TERMINAL_EVENTS.has(typeFromEventName(name) ?? '')) this.acceptedJob = false
+    if (pending?.kind !== 'json' && RESPONSES_TERMINAL_EVENTS.has(typeFromEventName(name) ?? '')) this.acceptedJob = false
     if (pending?.kind === 'json') {
       if (isStreamError(pending.event)) this.hasError = true
+      const event = typedEvent(pending.event, name)
+      // A whole event cut off before its blank line still accepts or ends a job, but never ends the stream.
+      this.trackJob(event)
       if (closed) {
-        this.feedEvent(pending.event, name)
+        this.feedEvent(event)
       } else {
-        const event = typedEvent(pending.event, name)
         this.loose.feed(event)
         this.finishReason = finishReasonOfEvent(event) ?? this.finishReason
       }
@@ -715,13 +717,8 @@ export class SseStreamTracker {
     return true
   }
 
-  /** One parsed event of the stream. */
-  private feedEvent(data: Json, eventName: string): void {
-    const event = typedEvent(data, eventName)
-    this.sawEvent = true
-    if (typeof event['type'] === 'string' && ANTHROPIC_STREAM_EVENTS.has(event['type'])) this.anthropicStream = true
-    this.content.feed(event)
-    if (endsStream(event)) this.end()
+  /** The Responses job one parsed event accepts or ends. */
+  private trackJob(event: Json): void {
     const type = event['type']
     if (type === 'response.created' || type === 'response.queued' || type === 'response.in_progress') {
       const response = asObject(event['response']) ?? {}
@@ -737,9 +734,17 @@ export class SseStreamTracker {
         this.content.recognised = true
       }
     }
-    // An error the event carries, even as plain text, fails the stream and so ends any job it accepted.
-    if (Boolean(event['error'])) this.hasError = true
-    if (type === 'response.cancelled') this.acceptedJob = false
+    if (typeof type === 'string' && RESPONSES_TERMINAL_EVENTS.has(type)) this.acceptedJob = false
+    // An error the event or its response carries, even as plain text, fails the stream and so ends any job it accepted.
+    if (Boolean(event['error']) || Boolean(asObject(event['response'])?.['error'])) this.hasError = true
+  }
+
+  /** One complete parsed event of the stream, typed (`typedEvent`). */
+  private feedEvent(event: Json): void {
+    this.sawEvent = true
+    if (typeof event['type'] === 'string' && ANTHROPIC_STREAM_EVENTS.has(event['type'])) this.anthropicStream = true
+    this.content.feed(event)
+    if (endsStream(event)) this.end()
     const reason = finishReasonOfEvent(event)
     if (reason) this.finishReason = reason
     if (event['type'] === 'response.output_item.added' || event['type'] === 'response.output_item.done') {
@@ -831,9 +836,7 @@ function readJsonBody(body: Uint8Array): AnswerReading {
   const parsed = body.length > MAX_INSPECTED_ANSWER_BYTES ? null : parseJsonObject(body)
   if (!parsed) return { isEmpty: false, hasAnswer: false, finishReason: 'unknown' }
   // A native background job with an ID has been accepted. Its empty output is not an empty completion.
-  // A response in progress that says it runs in the foreground is no job.
-  if (!parsed.error && parsed.object === 'response' && hasText(parsed.id)
-    && (parsed.status === 'queued' || (parsed.status === 'in_progress' && parsed.background !== false))) {
+  if (!parsed.error && parsed.object === 'response' && isPendingResponsesBody(parsed)) {
     return { isEmpty: false, hasAnswer: false, finishReason: 'unknown', acceptedJob: true }
   }
   const content = new AnswerContent()

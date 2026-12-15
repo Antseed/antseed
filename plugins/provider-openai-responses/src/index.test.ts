@@ -1063,6 +1063,106 @@ describe('provider-openai-responses plugin', () => {
       expect(JSON.parse(text)).toEqual({ error: { type: 'api_error', code: 'context_length_exceeded', message: 'too long' } });
       expect(transformResponse(response, { from: 'openai-responses', to: 'openai-chat-completions' })?.statusCode).toBe(400);
     });
+
+    const message = (text: string) => ({ type: 'message', content: [{ type: 'output_text', text }] });
+    const terminal = (type: string, output: unknown[]) => event(type, {
+      response: type === 'response.incomplete'
+        ? { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output }
+        : { status: 'completed', output },
+    });
+    const outputOf = (text: string) => (JSON.parse(text) as { output: unknown }).output;
+
+    it('taking corrected text from the terminal output or an item snapshot over the streamed text', async () => {
+      const delta = event('response.output_text.delta', { output_index: 0, delta: 'Meet on Monday' });
+      for (const type of ['response.completed', 'response.incomplete']) {
+        for (const text of ['Meet on Tuesday', 'Meet']) {
+          const { response, text: body } = await collapse(created + delta + terminal(type, [message(text)]));
+          expect(response.statusCode).toBe(200);
+          expect(outputOf(body)).toEqual([message(text)]);
+        }
+        const item = event('response.output_item.done', { output_index: 0, item: message('Meet on Tuesday') });
+        expect(outputOf((await collapse(created + delta + item + terminal(type, []))).text)).toEqual([message('Meet on Tuesday')]);
+      }
+    });
+
+    it('leaving out a streamed call a non-empty completed output omits unless the stream closed it whole', async () => {
+      const call = { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup' };
+      const added = (item: object) => event('response.output_item.added', { output_index: 0, item: { ...call, arguments: '', ...item } });
+      const args = (delta: string) => event('response.function_call_arguments.delta', { output_index: 0, delta });
+      const argsDone = event('response.function_call_arguments.done', { output_index: 0, arguments: '{"x":1}' });
+      const closed = (item: object) => event('response.output_item.done', { output_index: 0, item: { ...call, ...item } });
+      for (const stream of [
+        added({ status: 'in_progress' }) + args('{"x":1}'),
+        added({}) + args('{"x":1}'),
+        added({ status: 'in_progress' }) + args('{"x":1}') + argsDone,
+        added({}) + args('{"x":') + closed({}),
+        added({}) + args('{"x":') + closed({ arguments: '' }),
+      ]) {
+        const { response, text } = await collapse(created + stream + terminal('response.completed', [message('done')]));
+        expect(response.statusCode).toBe(200);
+        expect(outputOf(text)).toEqual([message('done')]);
+        const chat = transformResponseWithOutcome(response, { from: 'openai-responses', to: 'openai-chat-completions' });
+        expect(chat?.response.statusCode).toBe(200);
+        expect(JSON.parse(new TextDecoder().decode(chat?.response.body)).choices[0]).toMatchObject({ message: { content: 'done' }, finish_reason: 'stop' });
+      }
+      // Arguments pieced together from the stream that make no whole object are no answer, for a native client too,
+      // whether the terminal output is empty or repeats an empty shell of the call.
+      for (const output of [[], [{ ...call, arguments: '' }]]) {
+        const { response, text } = await collapse(created + added({}) + args('{"x":') + closed({ arguments: '' }) + terminal('response.completed', output));
+        expect(response.statusCode).toBe(502);
+        expect(JSON.parse(text)).toEqual({ error: { type: 'api_error', message: 'The upstream returned invalid tool arguments' } });
+      }
+      // Arguments the terminal output states are the upstream's own: a native client gets them as sent, a translated one a 502.
+      const stated = { ...call, arguments: '{"x":' };
+      const { response, text } = await collapse(created + added({}) + args('{"x":') + terminal('response.completed', [stated]));
+      expect(response.statusCode).toBe(200);
+      expect(outputOf(text)).toEqual([stated]);
+      expect(transformResponseWithOutcome(response, { from: 'openai-responses', to: 'openai-chat-completions' })?.response.statusCode).toBe(502);
+    });
+
+    it('leaving out an item other than a message or call that a completed stream never closed', async () => {
+      const custom = event('response.output_item.added', {
+        output_index: 0, item: { type: 'custom_tool_call', id: 'ctc_1', call_id: 'call_1', name: 'apply_patch', input: '', status: 'in_progress' },
+      });
+      expect(outputOf((await collapse(created + custom + ended)).text)).toEqual([]);
+      const done = event('response.output_item.done', { output_index: 1, item: message('done') });
+      expect(outputOf((await collapse(created + custom + done + ended)).text)).toEqual([message('done')]);
+    });
+
+    it('taking a renamed terminal message at the same position as the streamed one, without repeating it', async () => {
+      const delta = event('response.output_text.delta', { output_index: 0, item_id: 'msg_a', delta: 'Meet on Monday' });
+      const { text } = await collapse(created + delta + terminal('response.completed', [{ id: 'msg_b', ...message('Meet on Tuesday') }]));
+      expect(outputOf(text)).toEqual([{ id: 'msg_b', ...message('Meet on Tuesday') }]);
+    });
+
+    it('matching streamed text without an item_id to the terminal message that repeats it', async () => {
+      const { text } = await collapse(created + event('response.output_text.delta', { output_index: 1, delta: 'ok' })
+        + terminal('response.completed', [message('ok')]));
+      expect(outputOf(text)).toEqual([message('ok')]);
+    });
+
+    it('ignoring a leading colonless id or unknown field, with LF and CRLF', async () => {
+      for (const field of ['id\n', 'vendor-extension: ignored\n']) {
+        for (const crlf of [false, true]) {
+          const sse = field + created + terminal('response.completed', [message('done')]);
+          const { response, text } = await collapse(crlf ? sse.replaceAll('\n', '\r\n') : sse);
+          expect(response.headers['content-type']).toBe('application/json');
+          expect(JSON.parse(text)).toMatchObject({ id: 'resp_1', status: 'completed', output: [message('done')] });
+        }
+      }
+    });
+
+    it('skipping a keepalive named as no Responses event, but never broken data of a Responses event', async () => {
+      const ping = 'event: ping\ndata: keepalive\n\n';
+      const delta = (text: string) => event('response.output_text.delta', { output_index: 0, delta: text });
+      for (const sse of [created + ping + delta('do') + delta('ne') + ended, created + delta('do') + ping + delta('ne') + ping + ended]) {
+        const { response, text } = await collapse(sse);
+        expect(response.headers['content-type']).toBe('application/json');
+        expect(outputOf(text)).toEqual([message('done')]);
+      }
+      const broken = created + delta('do') + 'event: response.output_text.delta\ndata: broken\n\n' + delta('ne') + ended;
+      expect((await collapse(broken)).text).toBe(broken);
+    });
   });
 
   it('does not add create-only fields to Responses subresources', async () => {

@@ -51,6 +51,7 @@ export {
   isStreamError,
   isStreamErrorType,
   isPendingResponsesJob,
+  isPendingResponsesBody,
   SseLineScanner,
   parseMultipartFormFields,
   parseSseBlock,

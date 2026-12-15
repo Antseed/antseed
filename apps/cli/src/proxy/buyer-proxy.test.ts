@@ -7864,6 +7864,22 @@ test('a buffered Responses stream that ends with a queued job is dispatched once
   assert.ok(res.body.includes('queued'), res.body)
 })
 
+for (const stream of [false, true]) {
+  test(`a buffered Responses stream whose last event, a queued job, has no blank line is dispatched once (stream: ${stream})`, async () => {
+    const queued = sseEvent('response.queued', { response: { id: 'resp_job', status: 'queued' } })
+    for (const cut of [-2, -1]) {
+      const { res, attempts, peers } = await translatedFailover('openai-responses', { body: queued.slice(0, cut) }, responsesAnswer, stream)
+      assert.deepEqual(attempts, [peers.cheap.peerId])
+      assert.equal(res.statusCode, 502)
+      // A job the last event ended is no job to wait for: the next seller answers.
+      const completed = sseEvent('response.completed', { response: { id: 'resp_job', status: 'completed', output: [] } })
+      const ended = await translatedFailover('openai-responses', { body: queued + completed.slice(0, cut) }, responsesAnswer, stream)
+      assert.deepEqual(ended.attempts, [ended.peers.cheap.peerId, ended.peers.extra.peerId])
+      assert.equal(ended.res.statusCode, 200)
+    }
+  })
+}
+
 /** Two Responses sellers of gpt-5 for a native Responses client: the first answers `sse` as a buffered stream, the second a real answer. */
 async function nativeResponsesStream(sse: string, stream: boolean) {
   const { cheap, extra } = makeModelSellers()
@@ -7902,6 +7918,19 @@ for (const stream of [false, true]) {
     for (const sse of [queuedThenEmpty, queuedThenError, queuedWithoutOutputThenError, foregroundCut]) {
       const { attempts, peers } = await nativeResponsesStream(sse, stream)
       assert.deepEqual(attempts, [peers.cheap.peerId, peers.extra.peerId])
+    }
+  })
+
+  test(`a native buffered Responses stream whose last event has no blank line still accepts or ends a job (stream: ${stream})`, async () => {
+    const queued = sseEvent('response.queued', { response: { ...job, status: 'queued' } })
+    const completed = sseEvent('response.completed', { response: { ...job, status: 'completed' } })
+    for (const cut of [-2, -1]) {
+      const accepted = await nativeResponsesStream(queued.slice(0, cut), stream)
+      assert.deepEqual(accepted.attempts, [accepted.peers.cheap.peerId])
+      assert.equal(accepted.health?.failures ?? 0, 0)
+      // A job the last event ended is no job to wait for, and its empty answer is asked again.
+      const ended = await nativeResponsesStream(queued + completed.slice(0, cut), stream)
+      assert.deepEqual(ended.attempts, [ended.peers.cheap.peerId, ended.peers.extra.peerId])
     }
   })
 }

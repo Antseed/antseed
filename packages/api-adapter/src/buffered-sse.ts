@@ -1,3 +1,4 @@
+import { toolArgumentsObject } from './canonical.js';
 import type { ServiceApiProtocol } from './types.js';
 import {
   ANTHROPIC_HOSTED_TOOL_BLOCKS,
@@ -12,7 +13,9 @@ import {
   mergeReportedUsageFields,
   objectValue,
   parseJsonObject,
+  parseSseBlock,
   parseSseBuffer,
+  stringifyToolArguments,
 } from './utils.js';
 
 type Body = Record<string, unknown>;
@@ -46,9 +49,10 @@ export function bufferedSseAnswer(from: ServiceApiProtocol, text: string): Body 
   const chat = from === 'openai-chat-completions';
   const responses = from === 'openai-responses';
   const read = READERS[from]?.();
-  if (!read || !/^(?:data:|event:|id:|retry:|:)/.test(text.trimStart())) return null;
+  if (!read) return null;
   let answer: Body | null = null;
-  for (const event of parseSseBuffer(text).events) {
+  const parsed = parseSseBuffer(text);
+  for (const event of parsed.events) {
     const data = event.data.trim();
     if (data === '[DONE]') {
       if (chat && !answer) answer = read('[DONE]', {});
@@ -82,15 +86,33 @@ export function bufferedSseAnswer(from: ServiceApiProtocol, text: string): Body 
       return null;
     }
     if (!frame) {
-      // An empty event is a heartbeat; any other text is a broken stream.
-      if (!data) continue;
+      // A heartbeat is empty, or named as no event of these protocols; any other text is a broken stream.
+      if (!data || (event.event && !/^(?:response\.|message|content_block|chat\.)/.test(event.event))) continue;
       break;
     }
     answer = read(type, frame);
     if (answer && (responses || type === 'message_stop')) break;
   }
-  // A Responses stream that ends unfinished may still have accepted a background job.
-  if (responses && !answer) answer = read('[EOF]', {});
+  if (responses && !answer) {
+    // A last event without its blank line finishes no answer, but it can still start or end a job.
+    const trailing = parsed.remainder ? parseSseBlock(parsed.remainder) : null;
+    if (trailing) {
+      const data = trailing.data.trim();
+      const frame = parseJsonObject(data);
+      const type = typeof frame?.type === 'string' ? frame.type : trailing.event;
+      if (
+        type === 'response.completed' || type === 'response.incomplete'
+        || type === 'response.failed' || type === 'response.cancelled'
+        || isSseFailure(trailing, frame)
+      ) {
+        read('[END_PENDING]', {});
+      } else if (frame && (type === 'response.created' || type === 'response.queued' || type === 'response.in_progress')) {
+        read(type, frame);
+      }
+    }
+    // A Responses stream that ends unfinished may still have accepted a background job.
+    answer = read('[EOF]', {});
+  }
   return answer;
 }
 
@@ -175,22 +197,34 @@ function messagesReader(): Reader {
       // A tool block a cut answer never closed is no finished call, whatever its input. Cut before
       // any input, it got no arguments, not the `{}` its start held.
       const open = cut && block.type === 'tool_use' && !closed.has(slot);
-      if (args || open) block.input = parseJsonObject(args ?? '') ?? args ?? '';
+      const input = args ? parseJsonObject(args) : null;
+      if (args || open) block.input = input ?? args ?? '';
       // Read by the Messages normalizer. A cut call may close with partial input: only a whole object completes it.
       if (open) block.status = 'incomplete';
-      else if (cut && block.type === 'tool_use' && (!args || parseJsonObject(args) !== null)) block.status = 'completed';
+      else if (cut && block.type === 'tool_use' && (!args || input !== null)) block.status = 'completed';
     }
     return { ...message, content: ordered(blocks) };
   };
 }
 
-/** A done event normally repeats the whole part. Some sellers send just the remaining
- * suffix, or repeat a shorter snapshot at the item boundary. Deltas always append. */
+/** How a part's text joins the text it already holds. */
+type MergeText = (previous: string, next: string) => string;
+
+/** A delta continues the part. */
+const appendText: MergeText = (previous, next) => previous + next;
+
+/** A text done event normally repeats the whole part, but some sellers send just the remaining suffix. */
 function mergeDoneText(previous: string, next: string): string {
   if (next.startsWith(previous)) return next;
   if (previous.startsWith(next) || previous.endsWith(next)) return previous;
   return previous + next;
 }
+
+/** A part or item snapshot is the whole part: it corrects the text, unless it repeats only its start. */
+const snapshotText: MergeText = (previous, next) => (previous.startsWith(next) ? previous : next);
+
+/** The terminal output is the finished answer: its text stands. */
+const terminalText: MergeText = (_previous, next) => next;
 
 /** Whether two parsed JSON values are equal, whatever the order of their object keys. */
 function jsonEqual(a: unknown, b: unknown): boolean {
@@ -234,18 +268,19 @@ function responsesReader(): Reader {
   type Part = { type: 'refusal' | 'output_text'; value: string; fields?: Body };
   const parts = new Map<number, Map<number, Part>>();
   let conflict = false;
-  function addText(index: number, slot: number, type: Part['type'], value: unknown, delta = false, fields?: Body): void {
+  function addText(index: number, slot: number, type: Part['type'], value: unknown, merge: MergeText, fields?: Body): void {
     if (typeof value !== 'string' || !value) return;
     const content = parts.get(index) ?? new Map<number, Part>();
-    const part = content.get(slot);
-    const previous = part?.value ?? '';
-    content.set(slot, { type, value: delta ? previous + value : mergeDoneText(previous, value), fields: { ...part?.fields, ...fields } });
+    // A part of another type replaces the held one, with the fields that described it.
+    const held = content.get(slot);
+    const part = held?.type === type ? held : undefined;
+    content.set(slot, { type, value: merge(part?.value ?? '', value), fields: { ...part?.fields, ...fields } });
     parts.set(index, content);
     if (!items.has(index)) items.set(index, { type: 'message' });
   }
-  function addPart(index: number, slot: number, part: Body): void {
-    if (part.type === 'output_text') addText(index, slot, part.type, part.text, false, part);
-    if (part.type === 'refusal') addText(index, slot, part.type, part.refusal, false, part);
+  function addPart(index: number, slot: number, part: Body, merge: MergeText): void {
+    if (part.type === 'output_text') addText(index, slot, part.type, part.text, merge, part);
+    if (part.type === 'refusal') addText(index, slot, part.type, part.refusal, merge, part);
   }
   /** A snapshot may complete streamed arguments, never change them: a change is a broken answer. */
   function addArguments(item: Body, next: unknown): void {
@@ -262,13 +297,13 @@ function responsesReader(): Reader {
       conflict = true;
     }
   }
-  function addItem(index: number, raw: Body): void {
+  function addItem(index: number, raw: Body, merge: MergeText): void {
     const { arguments: args, ...fields } = raw;
     const item = { ...items.get(index), ...fields };
     if (item.type === 'message') {
       if (Array.isArray(raw.content)) {
-        raw.content.forEach((part, position) => addPart(index, position, objectValue(part)));
-      } else addText(index, 0, 'output_text', raw.content);
+        raw.content.forEach((part, position) => addPart(index, position, objectValue(part), merge));
+      } else addText(index, 0, 'output_text', raw.content, merge);
     } else if (item.type === 'function_call') addArguments(item, args);
     else if (args !== undefined) item.arguments = args;
     items.set(index, item);
@@ -278,37 +313,88 @@ function responsesReader(): Reader {
     const item = items.get(index);
     if (raw.status === undefined && item?.status === 'in_progress') delete item.status;
   }
-  /** The terminal item a streamed one already holds: by ID, then by position, then the first of its kind. */
-  function streamedIndex(item: Body, position: number, taken: Set<number>): number {
-    const id = nonEmptyString(item.id);
-    const callId = nonEmptyString(item.call_id);
-    let maxIndex = -1;
-    let sameKind: number | undefined;
-    for (const [index, streamed] of items) {
-      maxIndex = Math.max(maxIndex, index);
-      if (taken.has(index)) continue;
-      if ((id !== undefined && streamed.id === id) || (callId !== undefined && streamed.call_id === callId)) return index;
-      if (sameKind === undefined && sameItem(streamed, item)) sameKind = index;
-    }
-    const atPosition = items.get(position);
-    if (!taken.has(position) && (!atPosition || sameItem(atPosition, item))) return position;
-    return sameKind ?? maxIndex + 1;
+  /** A snapshot that finishes the item closes it. */
+  function closeItem(index: number, raw: Body): void {
+    open.delete(index);
+    clearStaleProgress(index, raw);
   }
-  /** A terminal output can repeat only some items, or empty shells of them: it adds to what streamed. */
-  function reconcile(output: unknown[], completed: boolean): void {
+  /** The text a message holds: assembled from the stream, or as a terminal item gives it. */
+  function streamedText(index: number): string {
+    return ordered(parts.get(index) ?? new Map<number, Part>()).map((part) => part.value).join('');
+  }
+  function itemText(item: Body): string {
+    const content = Array.isArray(item.content) ? item.content.map(objectValue) : [{ type: 'output_text', text: item.content }];
+    return content.map((part) => (part.type === 'refusal' ? part.refusal : part.text))
+      .filter((value): value is string => typeof value === 'string').join('');
+  }
+  /** The streamed item each terminal one repeats. Exact matches come first, by ID and then by position, so a
+   * looser match never takes the item another terminal item names; a looser one must be unambiguous. */
+  function matchStreamed(terminal: Body[]): Array<[index: number, item: Body]> {
     const taken = new Set<number>();
-    output.forEach((raw, position) => {
-      const item = objectValue(raw);
-      const index = streamedIndex(item, position, taken);
+    const matched = new Map<number, number>();
+    const assign = (position: number, index: number): void => {
+      matched.set(position, index);
       taken.add(index);
-      addItem(index, item);
-      // A status the terminal snapshot states stands, even `in_progress`; only a completed answer ends an earlier one.
-      // A cut answer's snapshot does not close an item the stream left open.
-      if (completed) {
-        open.delete(index);
-        clearStaleProgress(index, item);
+    };
+    terminal.forEach((item, position) => {
+      const id = nonEmptyString(item.id);
+      const callId = nonEmptyString(item.call_id);
+      for (const [index, streamed] of items) {
+        if (taken.has(index)) continue;
+        if ((id !== undefined && streamed.id === id) || (callId !== undefined && streamed.call_id === callId)) {
+          assign(position, index);
+          return;
+        }
       }
     });
+    terminal.forEach((item, position) => {
+      const atPosition = items.get(position);
+      if (!matched.has(position) && atPosition && !taken.has(position) && sameItem(atPosition, item)) assign(position, position);
+    });
+    const unmatchedOfType = new Map<unknown, number>();
+    terminal.forEach((item, position) => {
+      if (!matched.has(position)) unmatchedOfType.set(item.type, (unmatchedOfType.get(item.type) ?? 0) + 1);
+    });
+    let maxIndex = items.size ? Math.max(...items.keys()) : -1;
+    return terminal.map((item, position) => {
+      const exact = matched.get(position);
+      if (exact !== undefined) return [exact, item];
+      const atPosition = items.get(position);
+      let index: number | undefined;
+      // An upstream may rename a message in its terminal output. Calls with other IDs stay apart: a
+      // partial terminal output may carry a second call, which must not contradict the first.
+      if (item.type === 'message' && atPosition?.type === 'message' && !taken.has(position)) index = position;
+      else {
+        const candidates = [...items.entries()]
+          .filter(([streamedIndex, streamed]) => !taken.has(streamedIndex) && sameItem(streamed, item))
+          .map(([streamedIndex]) => streamedIndex);
+        if (candidates.length === 1 && unmatchedOfType.get(item.type) === 1) index = candidates[0];
+        else if (item.type === 'message' && candidates.length > 1) {
+          const text = itemText(item);
+          const sameText = candidates.filter((candidate) => streamedText(candidate) === text);
+          if (sameText.length === 1) index = sameText[0];
+        }
+      }
+      if (index === undefined) index = !atPosition && !taken.has(position) ? position : ++maxIndex;
+      taken.add(index);
+      return [index, item];
+    });
+  }
+  /** A terminal output can repeat only some items, or empty shells of them: it adds to what streamed, and the text
+   * it gives stands. Returns the streamed items it repeats, the calls it gave arguments, and whether it gave text. */
+  function reconcile(output: unknown[], completed: boolean): { taken: Set<number>; args: Set<number>; text: boolean } {
+    const matched = matchStreamed(output.map(objectValue));
+    const args = new Set<number>();
+    let text = false;
+    for (const [index, item] of matched) {
+      addItem(index, item, terminalText);
+      if (item.type === 'function_call' && typeof item.arguments === 'string' && item.arguments !== '') args.add(index);
+      if (item.type === 'message' && itemText(item)) text = true;
+      // A status the terminal snapshot states stands, even `in_progress`; only a completed answer, or a
+      // completed item, ends an earlier one. A cut answer's snapshot does not close an item the stream left open.
+      if (completed || item.status === 'completed') closeItem(index, item);
+    }
+    return { taken: new Set(matched.map(([index]) => index)), args, text };
   }
   const failed = (message: string): Body => ({ status: 'failed', error: { message } });
   let head: Body = {};
@@ -335,18 +421,38 @@ function responsesReader(): Reader {
       ...(usage ? { usage } : {}),
     };
   }
-  /** Whether a message item already holds text from the stream or the terminal output. */
-  function hasAssembledMessageText(): boolean {
-    return [...parts.keys()].some((index) => items.get(index)?.type === 'message');
-  }
   /** The whole response, once its terminal event says how it ended. */
   function finishResponse(type: string, response: Body): Body {
     const status = terminalStatus(type, response);
-    if (Array.isArray(response.output)) reconcile(response.output, status === 'completed');
-    // A terminal event may carry its text only as `output_text`: it fills the message nothing else gave text.
-    if (typeof response.output_text === 'string' && response.output_text && !hasAssembledMessageText()) {
+    const terminal = Array.isArray(response.output)
+      ? reconcile(response.output, status === 'completed')
+      : { taken: new Set<number>(), args: new Set<number>(), text: false };
+    const flatText = typeof response.output_text === 'string' ? response.output_text : '';
+    // A terminal event may carry its text only as `output_text`: unless a terminal message gave text, it stands
+    // over the plain text the stream assembled, but never over several parts or a refusal.
+    if (flatText && !terminal.text) {
       const message = [...items].find(([, item]) => item.type === 'message')?.[0];
-      addText(message ?? (items.size ? Math.max(...items.keys()) + 1 : 0), 0, 'output_text', response.output_text);
+      const held = message === undefined ? undefined : parts.get(message);
+      const plain = !held || (held.size === 1 && held.get(0)?.type === 'output_text');
+      if (message === undefined) addText(items.size ? Math.max(...items.keys()) + 1 : 0, 0, 'output_text', flatText, terminalText);
+      else if (plain) addText(message, 0, 'output_text', flatText, terminalText);
+    }
+    // A terminal answer, as output or as text, is the answer: a streamed call it leaves out joins it only when whole.
+    if ((Array.isArray(response.output) && response.output.length > 0) || flatText) {
+      for (const [index, item] of items) {
+        if (
+          item.type === 'function_call'
+          && !terminal.taken.has(index)
+          && (
+            open.has(index)
+            || isUnfinishedResponsesItemStatus(item.status)
+            || !nonEmptyString(item.name)
+            || !toolArgumentsObject(stringifyToolArguments(item.arguments ?? null))
+          )
+        ) {
+          items.delete(index);
+        }
+      }
     }
     for (const [outputIndex, content] of parts) {
       const item = items.get(outputIndex);
@@ -357,16 +463,26 @@ function responsesReader(): Reader {
       }
     }
     for (const [outputIndex, item] of items) {
+      // Only messages and function calls are assembled from deltas: any other item left open never arrived.
+      if (status === 'completed' && open.has(outputIndex) && item.type !== 'message' && item.type !== 'function_call') {
+        items.delete(outputIndex);
+        continue;
+      }
       // A completed answer finished the items it never closed; a terminal `in_progress` still stands.
       if (status === 'completed' && open.has(outputIndex) && item.status === 'in_progress') delete item.status;
       if (item.type !== 'function_call') continue;
-      // A cut answer leaves unfinished every call it was still writing: one in progress, or one it never closed.
-      if (status === 'incomplete' && item.status !== 'completed' && (item.status === 'in_progress' || open.has(outputIndex))) {
+      // A cut answer leaves unfinished every call it was still writing: one in progress, or one it never closed,
+      // whatever status it was added with.
+      if (status === 'incomplete' && (item.status === 'in_progress' || open.has(outputIndex))) {
         item.status = 'incomplete';
       }
       // An unfinished call is left out of the answer, so only a finished one needs its name.
-      if (!isUnfinishedResponsesItemStatus(item.status) && !nonEmptyString(item.name)) {
-        return failed('The upstream sent tool arguments without declaring a tool call');
+      if (isUnfinishedResponsesItemStatus(item.status)) continue;
+      if (!nonEmptyString(item.name)) return failed('The upstream sent tool arguments without declaring a tool call');
+      // Arguments a completed answer's stream pieced together, which no terminal item restated, must make a whole object.
+      if (status === 'completed' && !terminal.args.has(outputIndex)
+        && !toolArgumentsObject(stringifyToolArguments(item.arguments ?? null))) {
+        return failed('The upstream returned invalid tool arguments');
       }
     }
     // An output of another type stays as sent, so the envelope check rejects it.
@@ -384,27 +500,32 @@ function responsesReader(): Reader {
         }
         : null;
     }
+    // A terminal event or error that arrived without its blank line ends the job, though it gives no answer.
+    if (type === '[END_PENDING]') {
+      pending = false;
+      return null;
+    }
     const index = typeof frame.output_index === 'number' ? frame.output_index : 0;
     const slot = typeof frame.content_index === 'number' ? frame.content_index : 0;
     if (type === 'response.created' || type === 'response.queued' || type === 'response.in_progress') {
       const response = objectValue(frame.response);
       startResponse(response);
       head = { ...head, ...withHead(response) };
-      pending ||= nonEmptyString(head.id) !== undefined && isPendingResponsesJob(type, head);
+      // A snapshot that reports an error is no job a client could collect.
+      if (frame.error || response.error) pending = false;
+      else pending ||= nonEmptyString(head.id) !== undefined && isPendingResponsesJob(type, head);
     }
     if (type === 'response.output_item.added' || type === 'response.output_item.done') {
       const raw = objectValue(frame.item);
-      addItem(index, raw);
-      if (type === 'response.output_item.done') {
-        open.delete(index);
-        clearStaleProgress(index, raw);
-      } else open.add(index);
+      addItem(index, raw, snapshotText);
+      if (type === 'response.output_item.done') closeItem(index, raw);
+      else open.add(index);
     }
-    if (type === 'response.output_text.delta') addText(index, slot, 'output_text', frame.delta, true);
-    if (type === 'response.refusal.delta') addText(index, slot, 'refusal', frame.delta, true);
-    if (type === 'response.output_text.done') addText(index, slot, 'output_text', frame.text);
-    if (type === 'response.refusal.done') addText(index, slot, 'refusal', frame.refusal);
-    if (type === 'response.content_part.done') addPart(index, slot, objectValue(frame.part));
+    if (type === 'response.output_text.delta') addText(index, slot, 'output_text', frame.delta, appendText);
+    if (type === 'response.refusal.delta') addText(index, slot, 'refusal', frame.delta, appendText);
+    if (type === 'response.output_text.done') addText(index, slot, 'output_text', frame.text, mergeDoneText);
+    if (type === 'response.refusal.done') addText(index, slot, 'refusal', frame.refusal, mergeDoneText);
+    if (type === 'response.content_part.done') addPart(index, slot, objectValue(frame.part), snapshotText);
     if (type === 'response.function_call_arguments.delta' || type === 'response.function_call_arguments.done') {
       // Arguments for an item no event introduced open it.
       if (!items.has(index)) open.add(index);

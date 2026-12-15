@@ -21,6 +21,7 @@ import {
   extractErrorMessage,
   isCutStopReason,
   isNonEmptyString,
+  isPendingResponsesBody,
   isRecord,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
@@ -113,16 +114,18 @@ export function transformResponseWithOutcome(
     for (const item of normalized.output) {
       if (item.type !== 'function_call') continue;
       if (toolArgumentsObject(item.arguments)) {
-        // Every renderer leaves out an unfinished call, so only a call to execute needs its name.
+        // Chat and Messages leave out an unfinished call and Responses marks it incomplete, so only
+        // a call to execute needs its name.
         if (isUnfinishedCall(normalized, item) || isNonEmptyString(item.name)) continue;
         return failedAnswer(response, options, { message: 'The upstream sent a tool call without a name' });
       }
       // A cut answer may stop mid-object in any call still being written (parallel calls can
-      // interleave); every renderer then marks that call incomplete or drops it. A whole JSON
-      // value that is no object, other text, or a call the upstream marked completed is broken.
+      // interleave): that call is unfinished. A whole JSON value that is no object, other text,
+      // or a call the upstream marked completed is broken.
       if (!cut || item.status === 'completed' || !isTruncatedJsonObjectPrefix(item.arguments)) {
         return failedAnswer(response, options, { message: 'The upstream returned invalid tool arguments' });
       }
+      item.status = 'incomplete';
     }
   }
   const { reasoning: _reasoning, reasoningModel: _reasoningModel, ...withoutReasoning } = normalized;
@@ -212,8 +215,7 @@ function bufferedFailure(body: Record<string, unknown>, from: ServiceApiProtocol
       // Only a job with an ID is one the client can still collect; without one it is a broken answer.
       // A response in progress that says it runs in the foreground is no job to collect.
       const message = `The upstream response is still ${body.status}`;
-      const accepted = isNonEmptyString(body.id) && (body.status === 'queued' || body.background !== false);
-      return accepted ? { message, acceptedJob: true } : { message };
+      return isPendingResponsesBody(body) ? { message, acceptedJob: true } : { message };
     }
     return Array.isArray(body.output) ? null : invalid;
   }
