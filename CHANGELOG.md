@@ -12,7 +12,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- API adapter (`@antseed/api-adapter`): translated requests now keep image-only turns, image detail, inline documents and tool results containing text, images or PDFs. Chat Completions receives each result's media labelled by call after all parallel tools have replied.
+- API adapter (`@antseed/api-adapter`): translated requests now keep image-only turns, image detail, inline documents and tool results containing text, images or PDFs. Chat Completions receives each result's images and PDFs labelled by call after all parallel tools have replied. The buyer proxy (`@antseed/cli`) passes the seller's announced input modalities, so a translated request to any protocol keeps only the tool-result attachments the service accepts, and a service without PDF input gets a user turn's other content without its PDF.
 
 ## 2026-12-12 — CLI 0.1.280, Node 0.2.205, Desktop 0.2.112
 

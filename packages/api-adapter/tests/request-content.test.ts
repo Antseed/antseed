@@ -14,14 +14,18 @@ function request(from: ServiceApiProtocol, body: unknown): SerializedHttpRequest
   };
 }
 
-function translatedBody(from: ServiceApiProtocol, to: ServiceApiProtocol, body: unknown, chatCacheControl = false) {
-  const result = transformRequest(request(from, body), { from, to, chatCacheControl });
+function translatedBody(
+  from: ServiceApiProtocol, to: ServiceApiProtocol, body: unknown, chatCacheControl = false, targetInputModalities?: readonly string[],
+) {
+  const result = transformRequest(request(from, body), { from, to, chatCacheControl, targetInputModalities });
   if (!result) throw new Error(`no translation from ${from} to ${to}`);
   return result.request.body;
 }
 
-function translate(from: ServiceApiProtocol, to: ServiceApiProtocol, body: unknown, chatCacheControl = false): unknown[] {
-  const translated = JSON.parse(new TextDecoder().decode(translatedBody(from, to, body, chatCacheControl)));
+function translate(
+  from: ServiceApiProtocol, to: ServiceApiProtocol, body: unknown, chatCacheControl = false, targetInputModalities?: readonly string[],
+): unknown[] {
+  const translated = JSON.parse(new TextDecoder().decode(translatedBody(from, to, body, chatCacheControl, targetInputModalities)));
   return to === RESPONSES ? translated.input : translated.messages;
 }
 
@@ -170,13 +174,11 @@ describe('inline documents', () => {
     ])]);
   });
 
-  const tools = { messages: [
-    { role: 'assistant', content: [use('c1'), use('c2')] },
-    user([
-      { ...result('c1', [text('Found.'), document]), cache_control: marker },
-      { ...result('c2', [image]), cache_control: marker },
-    ]),
-  ] };
+  const markedResults = [
+    { ...result('c1', [text('Found.'), document]), cache_control: marker },
+    { ...result('c2', [image]), cache_control: marker },
+  ];
+  const tools = { messages: [{ role: 'assistant', content: [use('c1'), use('c2')] }, user(markedResults)] };
 
   it('renders a file and an image inside the corresponding Responses outputs', () => {
     expect(translate(MESSAGES, RESPONSES, tools).slice(2)).toEqual([
@@ -190,14 +192,26 @@ describe('inline documents', () => {
       .toEqual(user([result('c1', [{ ...document, title: file.filename }])]));
   });
 
-  it('flushes Chat media at the end without moving cache markers to images or labels', () => {
-    expect(translate(MESSAGES, CHAT, tools, true).slice(1)).toEqual([
-      { role: 'tool', tool_call_id: 'c1', content: [{ ...text('Found.'), cache_control: marker }] },
+  it('flushes Chat media at the end, marking only results not split across messages', () => {
+    const body = { messages: [
+      { role: 'assistant', content: [use('c1'), use('c2'), use('c3')] },
+      user([...markedResults, { ...result('c3', [text('Done.')]), cache_control: marker }]),
+    ] };
+    const done = { role: 'tool', tool_call_id: 'c3', content: [{ ...text('Done.'), cache_control: marker }] };
+    expect(translate(MESSAGES, CHAT, body, true).slice(1)).toEqual([
+      { role: 'tool', tool_call_id: 'c1', content: 'Found.' },
       { role: 'tool', tool_call_id: 'c2', content: '' },
+      done,
       user([
         text('The result of tool call c1:'), { type: 'file', file: { ...file, filename: 'document.pdf' } },
         text('The result of tool call c2:'), { type: 'image_url', image_url: { url: png } },
       ]),
+    ]);
+    // A text-only target sends no follow-up, so the marked text reply is complete and keeps its marker.
+    expect(translate(MESSAGES, CHAT, body, true, ['text']).slice(1)).toEqual([
+      { role: 'tool', tool_call_id: 'c1', content: [{ ...text('Found.'), cache_control: marker }] },
+      { role: 'tool', tool_call_id: 'c2', content: '' },
+      done,
     ]);
   });
 });
@@ -393,5 +407,101 @@ describe('Chat user media', () => {
       { role: 'tool', tool_call_id: 'c2', content: 'Pictured.' },
       user([text('The result of tool call c2:'), chatPng]),
     ]);
+  });
+});
+
+describe('media by target input modalities', () => {
+  const messages = { messages: [
+    { role: 'assistant', content: [use('c1')] },
+    user([result('c1', [text('Found.'), image, { ...document, title: file.filename }])]),
+  ] };
+  const responses = { input: [call('c1'), output('c1', [inputText('Found.'), { type: 'input_image', image_url: png }, inputFile])] };
+
+  it.each([
+    { inputs: [], media: [] },
+    { inputs: ['text'], media: [] },
+    { inputs: ['text', 'image'], media: ['image'] },
+    { inputs: [' Text ', 'IMAGE'], media: ['image'] },
+    { inputs: ['text', 'image', 'pdf'], media: ['image', 'pdf'] },
+    { inputs: undefined, media: ['image', 'pdf'] },
+  ])('keeps only the tool result attachments a $inputs target accepts', ({ inputs, media }) => {
+    const has = (modality: string) => media.includes(modality);
+    const chat = [
+      { role: 'tool', tool_call_id: 'c1', content: 'Found.' },
+      ...(media.length > 0
+        ? [user([text('The result of tool call c1:'), ...(has('image') ? [chatPng] : []), ...(has('pdf') ? [chatFile] : [])])]
+        : []),
+    ];
+    expect(translate(MESSAGES, CHAT, messages, false, inputs).slice(1)).toEqual(chat);
+    expect(translate(RESPONSES, CHAT, responses, false, inputs).slice(1)).toEqual(chat);
+
+    const responsesParts = [
+      inputText('Found.'),
+      ...(has('image') ? [{ type: 'input_image', image_url: png, detail: 'auto' }] : []),
+      ...(has('pdf') ? [inputFile] : []),
+    ];
+    expect(translate(MESSAGES, RESPONSES, messages, false, inputs).slice(1))
+      .toEqual([output('fc_c1', media.length > 0 ? responsesParts : 'Found.')]);
+
+    const messagesParts = [text('Found.'), ...(has('image') ? [image] : []), ...(has('pdf') ? [{ ...document, title: file.filename }] : [])];
+    expect(translate(RESPONSES, MESSAGES, responses, false, inputs).slice(1))
+      .toEqual([user([result('c1', media.length > 0 ? messagesParts : 'Found.')])]);
+  });
+
+  const chatDocument = { type: 'file', file: { ...file, filename: 'document.pdf' } };
+  const marked = <T extends object>(block: T) => ({ ...block, cache_control: marker });
+
+  it.each([
+    { inputs: [], keepsPdf: false },
+    { inputs: ['text'], keepsPdf: false },
+    { inputs: ['text', 'image'], keepsPdf: false },
+    { inputs: ['text', 'image', 'pdf'], keepsPdf: true },
+    { inputs: undefined, keepsPdf: true },
+  ])('drops the PDF of a mixed user turn for a $inputs target, keeping a PDF-only turn', ({ inputs, keepsPdf }) => {
+    const send = (content: unknown[]) => translate(MESSAGES, CHAT, { messages: [user(content)] }, true, inputs);
+    expect(send([text('Read.'), document])).toEqual([user(keepsPdf ? [text('Read.'), chatDocument] : 'Read.')]);
+    expect(send([marked(text('Read.')), document]))
+      .toEqual([user(keepsPdf ? [marked(text('Read.')), chatDocument] : [marked(text('Read.'))])]);
+    // A marker on the dropped PDF does not move onto the unmarked text.
+    expect(send([text('Read.'), marked(document)])).toEqual([user(keepsPdf ? [text('Read.'), chatDocument] : 'Read.')]);
+    // A PDF-only turn goes through, so the upstream answers with its own error.
+    expect(send([document])).toEqual([user([chatDocument])]);
+  });
+
+  describe('a PDF-only user turn beside a tool result', () => {
+    const later = [{ role: 'assistant', content: [text('Ok.')] }, user([marked(text('Next.'))])];
+    const body = (content: unknown[]) => ({ messages: [{ role: 'assistant', content: [use('c1')] }, user(content), ...later] });
+    const tool = { role: 'tool', tool_call_id: 'c1', content: 'Found.' };
+    const chatLater = [{ role: 'assistant', content: 'Ok.' }, user([marked(text('Next.'))])];
+    const responsesDocument = { type: 'message', ...user([{ type: 'input_file', ...file, filename: 'document.pdf' }]) };
+    const responsesLater = [
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Ok.' }] },
+      { type: 'message', ...user([inputText('Next.')]) },
+    ];
+
+    it.each([
+      { order: 'after', content: [result('c1', 'Found.'), document] },
+      { order: 'before', content: [document, result('c1', 'Found.')] },
+    ])('is omitted for a text-only target when it comes $order the result, keeping later markers aligned', ({ order, content }) => {
+      expect(translate(MESSAGES, CHAT, body(content), true, ['text']).slice(1)).toEqual([tool, ...chatLater]);
+      expect(translate(MESSAGES, RESPONSES, body(content), false, ['text']).slice(1))
+        .toEqual([output('fc_c1', 'Found.'), ...responsesLater]);
+
+      for (const inputs of [['text', 'pdf'], undefined]) {
+        const chat = translate(MESSAGES, CHAT, body(content), true, inputs).slice(1);
+        const responses = translate(MESSAGES, RESPONSES, body(content), false, inputs).slice(1);
+        expect(chat).toEqual(order === 'after'
+          ? [tool, user([chatDocument]), ...chatLater]
+          : [user([chatDocument]), tool, ...chatLater]);
+        expect(responses).toEqual(order === 'after'
+          ? [output('fc_c1', 'Found.'), responsesDocument, ...responsesLater]
+          : [responsesDocument, output('fc_c1', 'Found.'), ...responsesLater]);
+      }
+    });
+  });
+
+  it('reads a Messages PDF whose media type has odd case and padding', () => {
+    const padded = { type: 'document', source: { type: 'base64', media_type: ' Application/PDF ', data: pdf } };
+    expect(translate(MESSAGES, CHAT, { messages: [user([padded])] })).toEqual([user([chatDocument])]);
   });
 });

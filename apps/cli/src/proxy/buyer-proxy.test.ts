@@ -4909,6 +4909,34 @@ test('a Messages request to a Messages seller loses only the thinking blocks the
   assert.equal(await bytesSentToPeer(peer, rawWithTag, '/v1/messages'), rawWithTag)
 })
 
+test('a Messages tool result image reaches a Chat seller only when its service takes image input', async () => {
+  const chatPeer = (inputs: Array<'text' | 'image'>) => {
+    const peer = makePeer('a', ['openai'])
+    peer.providerServiceApiProtocols = { openai: { services: { 'example-model': ['openai-chat-completions'] } } }
+    peer.providerServiceCapabilities = { openai: { services: { 'example-model': { inputs } } } }
+    return peer
+  }
+  const raw = JSON.stringify({
+    model: 'example-model', max_tokens: 1024, messages: [
+      { role: 'user', content: 'Show me the screenshot.' },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'call_1', name: 'screenshot', input: {} }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_1', content: [
+        { type: 'text', text: 'Captured.' },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } },
+      ] }] },
+    ],
+  })
+  const sentTo = async (inputs: Array<'text' | 'image'>) =>
+    (JSON.parse(await bytesSentToPeer(chatPeer(inputs), raw, '/v1/messages')) as { messages: unknown[] }).messages.slice(2)
+  const toolReply = { role: 'tool', tool_call_id: 'call_1', content: 'Captured.' }
+
+  assert.deepEqual(await sentTo(['text']), [toolReply])
+  assert.deepEqual(await sentTo(['text', 'image']), [toolReply, { role: 'user', content: [
+    { type: 'text', text: 'The result of tool call call_1:' },
+    { type: 'image_url', image_url: { url: 'data:image/png;base64,aW1hZ2U=' } },
+  ] }])
+})
+
 test('non-stream transformed responses requests force upstream stream without streaming to client', async () => {
   const peer = makePeer('a', ['openai-responses'])
   peer.providerServiceApiProtocols = {

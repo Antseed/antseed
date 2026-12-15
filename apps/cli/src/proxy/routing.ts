@@ -56,6 +56,24 @@ export function parseRequiredParametersHeader(value: string | undefined): string
   return parameters
 }
 
+function findServiceCapabilities(peer: PeerInfo, provider: string, requestedService: string | null, exactService: boolean) {
+  const service = requestedService?.trim()
+  if (!service) return undefined
+  const providerKey = Object.keys(peer.providerServiceCapabilities ?? {})
+    .find((key) => key.toLowerCase() === provider.toLowerCase())
+  const services = providerKey ? peer.providerServiceCapabilities?.[providerKey]?.services : undefined
+  if (!services) return undefined
+  const lowered = service.toLowerCase()
+  const serviceKey = Object.keys(services).find((key) => key.trim().toLowerCase() === lowered)
+    ?? (exactService ? undefined : Object.keys(services).find((key) => isRequestedServiceMatch(key, service)))
+  return serviceKey ? services[serviceKey] : undefined
+}
+
+/** Input modalities the route's service announces; undefined when it announces none. */
+export function findRouteInputModalities(peer: PeerInfo, plan: PeerProtocolRoutePlan): string[] | undefined {
+  return findServiceCapabilities(peer, plan.provider, plan.serviceId, true)?.inputs
+}
+
 /** Required parameters are strict: missing capability metadata is unsupported. */
 export function findMissingRequiredParameters(
   peer: PeerInfo,
@@ -65,18 +83,7 @@ export function findMissingRequiredParameters(
   exactService = false,
 ): string[] {
   if (requiredParameters.length === 0) return []
-  const service = requestedService?.trim()
-  if (!service) return [...requiredParameters]
-
-  const providerKey = Object.keys(peer.providerServiceCapabilities ?? {})
-    .find((key) => key.toLowerCase() === provider.toLowerCase())
-  const services = providerKey ? peer.providerServiceCapabilities?.[providerKey]?.services : undefined
-  const lowered = service.toLowerCase()
-  const serviceKey = services
-    ? Object.keys(services).find((key) => key.trim().toLowerCase() === lowered)
-      ?? (exactService ? undefined : Object.keys(services).find((key) => isRequestedServiceMatch(key, service)))
-    : undefined
-  const announced = serviceKey ? services?.[serviceKey]?.supportedParameters : undefined
+  const announced = findServiceCapabilities(peer, provider, requestedService, exactService)?.supportedParameters
   if (!announced) return [...requiredParameters]
 
   const supported = new Set(announced.map((parameter) => parameter.trim().toLowerCase()))
@@ -640,15 +647,8 @@ export function findUnannouncedRequestParameters(
   requestProtocol: ServiceApiProtocol | null,
   request: SerializedHttpRequest,
 ): string[] {
-  const normalizedService = requestedService?.trim().toLowerCase()
-  if (!requestProtocol || !normalizedService) return []
-
-  const providerKey = Object.keys(peer.providerServiceCapabilities ?? {})
-    .find((key) => key.toLowerCase() === provider.toLowerCase())
-  const services = providerKey ? peer.providerServiceCapabilities?.[providerKey]?.services : undefined
-  if (!services) return []
-  const serviceKey = Object.keys(services).find((key) => key.toLowerCase() === normalizedService)
-  const announced = serviceKey ? services[serviceKey]?.supportedParameters : undefined
+  if (!requestProtocol) return []
+  const announced = findServiceCapabilities(peer, provider, requestedService, true)?.supportedParameters
   if (!announced || announced.length === 0) return []
 
   const fields = extractRequestBodyFields(request.headers, request.body)

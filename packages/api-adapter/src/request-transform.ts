@@ -1,5 +1,6 @@
 import type { SerializedHttpRequest, ServiceApiProtocol } from './types.js';
 import {
+  keepAcceptedTargetMedia,
   normalizeAnthropicMessagesRequestBody,
   normalizeOpenAIChatRequestBody,
   normalizeOpenAIResponsesRequestBody,
@@ -43,11 +44,21 @@ export interface ServiceApiRequestTransformOptions {
    * stays on the exact system block, tool definition, tool result, or content part the client marked
    * (splitting multi-block text around breakpoints); a marked tool call closes the prefix on preceding
    * assistant text when present and is omitted when no text precedes it, while images, blank text, and
-   * discarded blocks or tools are never marked. Strict upstreams may reject `cache_control` or
+   * discarded blocks or tools are never marked. A marker on a tool result whose media is deferred to a
+   * follow-up user message is omitted. Strict upstreams may reject `cache_control` or
    * content-part arrays on text-only `system`, `assistant`, or `tool` messages; the adapter does not
    * retry without them.
    */
   chatCacheControl?: boolean;
+  /**
+   * Advertised input modalities of the selected target service, e.g. `['text']`, `['text', 'image']` or
+   * `['text', 'image', 'pdf']`. Absent means unknown and forwards all media. When provided, a translated
+   * request keeps a tool-result image or PDF only if its modality is listed (a result left with text alone
+   * becomes a plain string), and drops a PDF from a user turn that holds other content when `'pdf'` is not
+   * listed. A PDF-only user turn beside a tool result is omitted with the result's other unaccepted media;
+   * any other PDF-only turn is kept, so the upstream answers with its own error.
+   */
+  targetInputModalities?: readonly string[];
 }
 
 const CLIENT_STREAM_REQUESTED_HEADER = 'x-antseed-client-stream-requested';
@@ -120,9 +131,10 @@ export function transformRequest(
 
   const render = REQUEST_RENDERERS[options.to];
   if (!render) return null;
-  const requestForRender = streamRequested === normalized.stream
-    ? normalized
-    : { ...normalized, stream: streamRequested };
+  const accepted = keepAcceptedTargetMedia(normalized, options.targetInputModalities);
+  const requestForRender = streamRequested === accepted.stream
+    ? accepted
+    : { ...accepted, stream: streamRequested };
   const transformedBody = render(requestForRender, options);
   const transformedHeaders = headersForTargetProtocol(request.headers, options.to);
   if (options.to === 'openai-responses') {

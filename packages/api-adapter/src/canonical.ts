@@ -6,7 +6,6 @@ import {
   extractReportedUsage,
   hasReasoningText,
   isNonEmptyString,
-  isNonEmptyString as isMarkableText,
   mapFinishReasonToAnthropicStopReason,
   openAIChatFinishReason,
   openAIResponsesEnding,
@@ -220,6 +219,77 @@ function toolParameters(parameters: unknown): Record<string, unknown> {
     : { type: 'object', properties: {} };
 }
 
+/**
+ * The request with only the media the target service announces it accepts (`'text'`, `'image'`, `'pdf'`);
+ * undefined means unknown and keeps everything. A tool result keeps its text and accepted attachments, so
+ * one left with text alone becomes a plain string. A target without `'pdf'` gets each PDF of a user turn
+ * that holds other content as empty text, which keeps marked part indices aligned and leaves a marker on the
+ * PDF on blank text, which is never marked. A PDF-only user turn beside a tool result is the tool result's
+ * split-off attachment, so it is omitted with it and cache breakpoints shift to the kept items; a standalone
+ * PDF-only turn stays for the upstream to answer with its own error. User images pass as before.
+ */
+export function keepAcceptedTargetMedia(
+  request: CanonicalLlmRequest,
+  targetInputModalities?: readonly string[],
+): CanonicalLlmRequest {
+  if (targetInputModalities === undefined) return request;
+  const allowed = new Set(targetInputModalities.map((modality) => modality.trim().toLowerCase()));
+  const acceptsPdf = allowed.has('pdf');
+  const input: CanonicalInputItem[] = [];
+  const indexMap = new Map<number, number>();
+  request.input.forEach((item, index) => {
+    const keep = (kept: CanonicalInputItem) => {
+      indexMap.set(index, input.length);
+      input.push(kept);
+    };
+    if (item.type === 'function_call_output') {
+      if (typeof item.output === 'string') return keep(item);
+      return keep({ ...item, output: toolOutputFromParts(item.output.filter((part) => part.type === 'text' || allowed.has(part.type))) });
+    }
+    if (item.type !== 'message' || acceptsPdf || !item.content.some((part) => part.type === 'pdf')) return keep(item);
+    if (item.content.some((part) => part.type !== 'pdf' && carriesContent(part))) {
+      return keep({ ...item, content: item.content.map((part) => (part.type === 'pdf' ? { type: 'text', text: '' } : part)) });
+    }
+    const besideToolResult = input.at(-1)?.type === 'function_call_output'
+      || request.input[index + 1]?.type === 'function_call_output';
+    if (item.role === 'user' && besideToolResult) return;
+    keep(item);
+  });
+  if (input.length === request.input.length || request.cacheBreakpoints === undefined) return { ...request, input };
+  return { ...request, input, cacheBreakpoints: remapInputBreakpoints(request.cacheBreakpoints, indexMap) };
+}
+
+/** Input breakpoints moved to the new indices of kept items; those of omitted items are dropped. */
+function remapInputBreakpoints(
+  breakpoints: CanonicalCacheBreakpoints,
+  indexMap: ReadonlyMap<number, number>,
+): CanonicalCacheBreakpoints {
+  const remapRecord = <T>(record: Record<number, T> | undefined): Record<number, T> | undefined => {
+    if (record === undefined) return undefined;
+    const remapped: Record<number, T> = {};
+    for (const [key, value] of Object.entries(record)) {
+      const next = indexMap.get(Number(key));
+      if (next !== undefined) remapped[next] = value;
+    }
+    return Object.keys(remapped).length > 0 ? remapped : undefined;
+  };
+  const { inputTtls, inputPartIndices, inputPartTtls, ...rest } = breakpoints;
+  const remapped: CanonicalCacheBreakpoints = {
+    ...rest,
+    inputIndices: breakpoints.inputIndices.flatMap((index) => {
+      const next = indexMap.get(index);
+      return next === undefined ? [] : [next];
+    }),
+  };
+  const ttls = remapRecord(inputTtls);
+  if (ttls !== undefined) remapped.inputTtls = ttls;
+  const partIndices = remapRecord(inputPartIndices);
+  if (partIndices !== undefined) remapped.inputPartIndices = partIndices;
+  const partTtls = remapRecord(inputPartTtls);
+  if (partTtls !== undefined) remapped.inputPartTtls = partTtls;
+  return remapped;
+}
+
 export function renderCanonicalRequestToOpenAIChatBody(
   request: CanonicalLlmRequest,
   options: {
@@ -240,9 +310,10 @@ export function renderCanonicalRequestToOpenAIChatBody(
      * text parts are invalid. Images and empty or whitespace-only text are never marked, and a marker on an
      * image, blank text, or a discarded block or tool is omitted rather than moved onto unmarked content. A
      * text-only system, assistant or tool message that gets one is sent as content parts instead of a string.
-     * Off by default for standalone callers: a strict OpenAI upstream may reject the unknown field or that
-     * shape, and nothing here sends the request again without them. Breakpoints are only kept, never
-     * synthesized.
+     * A marker on a tool result whose media is deferred to a follow-up user message is omitted, so the partial
+     * text reply is not marked before its attachment. Off by default for standalone callers: a strict OpenAI
+     * upstream may reject the unknown field or that shape, and nothing here sends the request again without
+     * them. Breakpoints are only kept, never synthesized.
      */
     cacheControl?: boolean;
   } = {},
@@ -290,7 +361,7 @@ export function renderCanonicalRequestToOpenAIChatBody(
         if (isAssistantMessageWithToolCalls(previous)) {
           appendAssistantMessageParts(previous, item.content, markedPartIndices, markedPartTtls);
           addReasoningContent(previous, reasoningOf(item));
-          if (markedPartIndices === undefined && item.content.some((part) => part.type === 'text' && isMarkableText(part.text))) {
+          if (markedPartIndices === undefined && item.content.some((part) => part.type === 'text' && isNonEmptyString(part.text))) {
             markIfBreakpoint(previous, index);
           }
           continue;
@@ -333,10 +404,13 @@ export function renderCanonicalRequestToOpenAIChatBody(
     }
     const toolMessage = { role: 'tool', tool_call_id: item.callId, content: toolOutputText(item.output) };
     messages.push(toolMessage);
-    markIfBreakpoint(toolMessage, index);
-    if (typeof item.output === 'string') continue;
-    const media = item.output.filter((part) => part.type !== 'text' && carriesContent(part));
-    if (media.length === 0) continue;
+    const media = typeof item.output === 'string'
+      ? []
+      : item.output.filter((part) => part.type !== 'text' && carriesContent(part));
+    if (media.length === 0) {
+      markIfBreakpoint(toolMessage, index);
+      continue;
+    }
     resultMedia.push({ type: 'text', text: `The result of tool call ${item.callId}:` });
     for (const part of media) resultMedia.push(part);
   }
@@ -522,18 +596,18 @@ function renderSystemContentToOpenAIChat(
   if (!breakpoints?.instructions) return instructions;
   if (breakpoints.instructionBlocks !== undefined && breakpoints.instructionBlocks.join('\n') === instructions) {
     const marked = new Set(breakpoints.instructionBlockIndices ?? []);
-    const hasMarkable = breakpoints.instructionBlocks.some((text, index) => marked.has(index) && isMarkableText(text));
+    const hasMarkable = breakpoints.instructionBlocks.some((text, index) => marked.has(index) && isNonEmptyString(text));
     if (!hasMarkable) return instructions;
     const parts: Array<Record<string, unknown>> = [];
     for (const [index, text] of breakpoints.instructionBlocks.entries()) {
       if (text.length > 0) {
-        const isMarked = marked.has(index) && isMarkableText(text);
+        const isMarked = marked.has(index) && isNonEmptyString(text);
         parts.push(chatTextPart(text, isMarked, isMarked ? markerTtlAt(breakpoints.instructionBlockTtls, index) : undefined));
       }
     }
     return parts;
   }
-  return isMarkableText(instructions)
+  return isNonEmptyString(instructions)
     ? [chatTextPart(instructions, true, lastMarkerTtl(breakpoints.instructionBlockIndices, breakpoints.instructionBlockTtls))]
     : instructions;
 }
@@ -579,7 +653,7 @@ function markChatMessageCacheControl(
   ttl?: CanonicalCacheControlTtl,
 ): void {
   if (typeof message.content === 'string') {
-    if (isMarkableText(message.content)) {
+    if (isNonEmptyString(message.content)) {
       message.content = [chatTextPart(message.content, true, ttl)];
     }
     return;
@@ -589,7 +663,7 @@ function markChatMessageCacheControl(
     const part: unknown = message.content[index];
     if (!part || typeof part !== 'object' || Array.isArray(part)) continue;
     const record = part as Record<string, unknown>;
-    if (record.type === 'text' && isMarkableText(record.text)) {
+    if (record.type === 'text' && isNonEmptyString(record.text)) {
       if (!Object.hasOwn(record, 'cache_control')) record.cache_control = ephemeralCacheControl(ttl);
       return;
     }
@@ -624,8 +698,10 @@ function resolveCacheBreakpoints(request: CanonicalLlmRequest): CanonicalCacheBr
 
   const instructionsLength = request.instructions?.length ?? 0;
   const inputLength = request.input.reduce((total, item) => {
-    if (item.type === 'message') return total + textFromCanonicalContent(item.content).length;
-    if (item.type === 'function_call_output') return total + toolOutputText(item.output).length;
+    if (item.type === 'message') return total + canonicalTextLength(item.content);
+    if (item.type === 'function_call_output') {
+      return total + (typeof item.output === 'string' ? item.output.length : canonicalTextLength(item.output));
+    }
     return total;
   }, 0);
   if (instructionsLength + inputLength < MIN_SYNTHESIZED_CACHE_CHARS) {
@@ -1346,6 +1422,16 @@ function textFromCanonicalContent(content: CanonicalContentPart[]): string {
     .join('\n');
 }
 
+/** The length `textFromCanonicalContent` would return, without building the string. */
+function canonicalTextLength(parts: CanonicalContentPart[]): number {
+  let length = 0;
+  for (const part of parts) {
+    if (part.type !== 'text' || part.text.length === 0) continue;
+    length += part.text.length + (length > 0 ? 1 : 0);
+  }
+  return length;
+}
+
 function toolOutputText(output: CanonicalToolOutput): string {
   return typeof output === 'string' ? output : textFromCanonicalContent(output);
 }
@@ -1368,7 +1454,7 @@ function renderCanonicalContentToOpenAIChat(
   const textOnly = options.textOnly === true;
   const marked = markedPartIndices !== undefined ? new Set(markedPartIndices) : undefined;
   const hasMarkableText = marked !== undefined && content.some((part, index) => (
-    part.type === 'text' && marked.has(index) && isMarkableText(part.text)
+    part.type === 'text' && marked.has(index) && isNonEmptyString(part.text)
   ));
   if (!hasMarkableText && (textOnly || content.every((part) => part.type === 'text'))) {
     return textFromCanonicalContent(content);
@@ -1377,7 +1463,7 @@ function renderCanonicalContentToOpenAIChat(
   for (const [index, part] of content.entries()) {
     if (part.type === 'text') {
       if (part.text.length > 0) {
-        const isMarked = hasMarkableText && marked!.has(index) && isMarkableText(part.text);
+        const isMarked = marked?.has(index) === true && isNonEmptyString(part.text);
         rendered.push(chatTextPart(part.text, isMarked, isMarked ? markerTtlAt(markedPartTtls, index) : undefined));
       }
       continue;
@@ -1456,12 +1542,12 @@ function canonicalContentFromOpenAIChat(value: unknown): CanonicalContentPart[] 
   return value.flatMap((part): CanonicalContentPart[] => {
     if (!part || typeof part !== 'object') return [];
     const block = part as Record<string, unknown>;
-    if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
+    const common = commonOpenAIContentPart(block);
+    if (common !== undefined) return common;
     if (block.type === 'image_url' && block.image_url && typeof block.image_url === 'object') {
       const { url, detail } = block.image_url as Record<string, unknown>;
       return canonicalImageFromUrl(url, detail);
     }
-    if (block.type === 'input_image') return canonicalImageFromUrl(block.image_url, block.detail);
     if (block.type === 'file' && block.file && typeof block.file === 'object') {
       return inlinePdfFromOpenAI(block.file as Record<string, unknown>);
     }
@@ -1475,11 +1561,18 @@ function canonicalContentFromOpenAIResponses(value: unknown): CanonicalContentPa
   return value.flatMap((part): CanonicalContentPart[] => {
     if (!part || typeof part !== 'object') return [];
     const block = part as Record<string, unknown>;
-    if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
-    if (block.type === 'input_image') return canonicalImageFromUrl(block.image_url, block.detail);
+    const common = commonOpenAIContentPart(block);
+    if (common !== undefined) return common;
     if (block.type === 'input_file') return inlinePdfFromOpenAI(block);
     return [];
   });
+}
+
+/** Text and `input_image` parts read the same in Chat Completions and Responses. */
+function commonOpenAIContentPart(block: Record<string, unknown>): CanonicalContentPart[] | undefined {
+  if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
+  if (block.type === 'input_image') return canonicalImageFromUrl(block.image_url, block.detail);
+  return undefined;
 }
 
 /** `original` is Responses-only; Chat Completions accepts these. */
@@ -1497,9 +1590,13 @@ const BASE64_DATA_URL_HEADER = /^data:([^;,]+)(?:;[^;,]*)*;base64,/i;
 function inlineBase64FromDataUrl(url: string): { mediaType: string; data: string } | undefined {
   const header = BASE64_DATA_URL_HEADER.exec(url.slice(0, DATA_URL_HEADER_CHARS));
   if (!header) return undefined;
-  const mediaType = (header[1] ?? '').trim().toLowerCase();
-  const data = stripWhitespace(url.slice(header[0].length));
-  return mediaType.length > 0 && data.length > 0 ? { mediaType, data } : undefined;
+  return normalizeInlineBase64(header[1] ?? '', url.slice(header[0].length));
+}
+
+function normalizeInlineBase64(mediaType: string, data: string): { mediaType: string; data: string } | undefined {
+  const type = mediaType.trim().toLowerCase();
+  const payload = stripWhitespace(data);
+  return type.length > 0 && payload.length > 0 ? { mediaType: type, data: payload } : undefined;
 }
 
 function stripWhitespace(value: string): string {
@@ -1550,32 +1647,39 @@ function canonicalImageFromAnthropicSource(source: unknown): CanonicalContentPar
   if (!source || typeof source !== 'object' || Array.isArray(source)) return undefined;
   const src = source as Record<string, unknown>;
   if (src.type === 'base64' && typeof src.media_type === 'string' && typeof src.data === 'string') {
-    const mediaType = src.media_type.trim().toLowerCase();
-    const data = stripWhitespace(src.data);
-    return mediaType.length > 0 && data.length > 0 ? { type: 'image', mediaType, data } : undefined;
+    const inline = normalizeInlineBase64(src.media_type, src.data);
+    return inline ? { type: 'image', ...inline } : undefined;
   }
   if (src.type === 'url' && typeof src.url === 'string' && src.url.trim()) return { type: 'image', url: src.url.trim() };
   return undefined;
 }
 
 /** Messages uses the same text and media blocks in user turns and tool results. */
-function anthropicContentParts(raw: unknown, allowDocument = true): CanonicalContentPart[] {
+function anthropicContentParts(raw: unknown): CanonicalContentPart[] {
+  if (!raw || typeof raw !== 'object') return [];
+  const block = raw as Record<string, unknown>;
+  if (block.type === 'document' && block.source && typeof block.source === 'object') {
+    const source = block.source as Record<string, unknown>;
+    if (source.type === 'base64' && typeof source.media_type === 'string' && typeof source.data === 'string') {
+      const inline = normalizeInlineBase64(source.media_type, source.data);
+      return inline?.mediaType === 'application/pdf' ? canonicalPdf(inline.data, block.title) : [];
+    }
+    if (source.type === 'content' && Array.isArray(source.content)) {
+      return source.content.flatMap(anthropicLeafParts);
+    }
+    const text = source.type === 'text' ? source.data : source.type === 'content' ? source.content : undefined;
+    return typeof text === 'string' && text.length > 0 ? [{ type: 'text', text }] : [];
+  }
+  return anthropicLeafParts(raw);
+}
+
+/** A text or image block: what a document's `content` source may hold. */
+function anthropicLeafParts(raw: unknown): CanonicalContentPart[] {
   if (!raw || typeof raw !== 'object') return [];
   const block = raw as Record<string, unknown>;
   if (block.type === 'image') {
     const image = canonicalImageFromAnthropicSource(block.source);
     return image ? [image] : [];
-  }
-  if (allowDocument && block.type === 'document' && block.source && typeof block.source === 'object') {
-    const source = block.source as Record<string, unknown>;
-    if (source.type === 'base64' && source.media_type === 'application/pdf' && typeof source.data === 'string') {
-      return canonicalPdf(stripWhitespace(source.data), block.title);
-    }
-    if (source.type === 'content' && Array.isArray(source.content)) {
-      return source.content.flatMap((part) => anthropicContentParts(part, false));
-    }
-    const text = source.type === 'text' ? source.data : source.type === 'content' ? source.content : undefined;
-    return typeof text === 'string' && text.length > 0 ? [{ type: 'text', text }] : [];
   }
   const text = toStringContent(block);
   return text.length > 0 ? [{ type: 'text', text }] : [];
@@ -1655,7 +1759,7 @@ function normalizeAnthropicSystemBlocks(
     const text = toStringContent(entry);
     if (text.length === 0) continue;
     blocks.push(text);
-    if (!isMarkableText(text)) continue;
+    if (!isNonEmptyString(text)) continue;
     const marker = anthropicCacheControlOf(entry);
     if (!marker) continue;
     const blockIndex = blocks.length - 1;
