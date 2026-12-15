@@ -492,15 +492,23 @@ function collapseResponsesSseResponse(
   response: SerializedHttpResponse,
   movedInstructions?: string,
 ): SerializedHttpResponse {
-  // An upstream failure keeps its own status and body, and a 204 or 205 carries no body.
   const { statusCode } = response;
-  if (statusCode < 200 || statusCode >= 300 || statusCode === 204 || statusCode === 205) {
+  // A 204 or 205 carries no body.
+  if (statusCode === 204 || statusCode === 205) {
+    return response;
+  }
+  const isSuccess = statusCode >= 200 && statusCode < 300;
+  const contentType = getHeader(response.headers, 'content-type').trim().toLowerCase();
+  if (!isSuccess && contentType && !contentType.includes('text/event-stream')) {
     return response;
   }
   const text = new TextDecoder().decode(response.body);
-  let result = parseResponsesSse(text);
+  // A failed request's SSE error counts even without a closing blank line.
+  let result = parseResponsesSse(isSuccess ? text : `${text}\n\n`);
+  if (!isSuccess && result?.statusCode === undefined) {
+    return response;
+  }
   if (!result) {
-    const contentType = getHeader(response.headers, 'content-type').trim().toLowerCase();
     // The request asks for `text/event-stream`, so the relay and the seller
     // treat a 2xx answer without a content type as a stream too.
     const isSse = contentType ? contentType.includes('text/event-stream') : !parseJsonObject(text);
@@ -516,7 +524,7 @@ function collapseResponsesSseResponse(
 
   return {
     ...response,
-    statusCode: result.statusCode ?? response.statusCode,
+    statusCode: isSuccess ? (result.statusCode ?? statusCode) : statusCode,
     headers: {
       ...response.headers,
       'content-type': 'application/json',
@@ -567,24 +575,23 @@ function parseResponsesSse(text: string): { body: Record<string, unknown>; statu
   for (const block of scanner.push(text.replace(/\r\n?/g, '\n'))) {
     const frame = parseSseBlock(block);
     if (!frame) continue;
-    let event = frame.event?.trim() ?? '';
-    if (event !== '' && !isCollapsibleEvent(event)) continue;
+    const wireEvent = frame.event?.trim() ?? '';
+    if (wireEvent && !isCollapsibleEvent(wireEvent)) continue;
 
     const data = frame.data.trim();
     const parsed = parseJsonObject(data);
     if (!parsed) {
       // The relay reports a stream cut mid-body (a timeout, a reset) as an
       // `error` event whose data is plain text, and an empty failure still fails.
-      if (isStreamErrorType(event)) {
+      if (isStreamErrorType(wireEvent)) {
         return streamFailure(data ? { message: data } : {});
       }
       continue;
     }
+
     // An event without an `event:` line is named by its payload's `type`.
-    if (event === '') {
-      event = typeof parsed.type === 'string' ? parsed.type : '';
-      if (!isCollapsibleEvent(event)) continue;
-    }
+    const event = wireEvent || (typeof parsed.type === 'string' ? parsed.type : '');
+    if (!isCollapsibleEvent(event)) continue;
 
     if (event === 'response.output_item.done') {
       const item = asJsonObject(parsed.item);

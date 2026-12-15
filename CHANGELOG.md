@@ -12,7 +12,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- `@antseed/provider-openai-responses` (the Codex test plugin, testing only): a client that asks for a non-streaming answer now gets JSON instead of the raw SSE stream when the upstream omits the space after `event:` or `data:`, ends lines with a lone CR, or sends events without an `event:` line. A stream cut off mid-answer (a timeout or a dropped connection) now returns a 502 JSON error instead of the partial stream.
+- `@antseed/provider-openai-responses` (the Codex test plugin, testing only): a client that asks for a non-streaming answer now gets JSON instead of the raw SSE stream when the upstream omits the space after `event:` or `data:`, ends lines with a lone CR, or sends events without an `event:` line. A 2xx stream that ends without a recognized terminal event now returns a 502 JSON error instead of the partial stream, and a non-2xx SSE error now becomes JSON while keeping its HTTP status.
 
 ## 2026-12-12 — CLI 0.1.280, Node 0.2.205, Desktop 0.2.112
 
