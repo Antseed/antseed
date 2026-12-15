@@ -1,4 +1,4 @@
-import { nativeVideoDelivered, nativeVideoRoute, requestService } from '@antseed/api-adapter';
+import { errorEventStreamAsJson, nativeVideoDelivered, nativeVideoRoute, requestService } from '@antseed/api-adapter';
 import {
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
   ANTSEED_STREAMING_RESPONSE_HEADER,
@@ -240,8 +240,17 @@ export class BuyerRequestHandler {
     const { requestedService, routedService, billingRoute, videoRoute, freeByPrice } = resolveRequestBilling(peer, req, options?.controlPlane === true);
     // Set when a video create is priced; reported on its accepted response so the caller can reserve it until delivery.
     let videoPriceUsdc: bigint | undefined;
+    // The first frame's body of an error the seller streamed: the response keeps only the chunks after
+    // it (those are what receipts and metering read), so the client's copy adds it back, once.
+    const streamedErrorStartBodies = new WeakMap<SerializedHttpResponse, Uint8Array>();
     const adaptPeerResponse = (response: SerializedHttpResponse): SerializedHttpResponse => {
-      const adapted = adaptPeerFaultErrorResponse(response, requestProtocol, { pinned: options?.pinned, peerId: peer.peerId });
+      const startBody = streamedErrorStartBodies.get(response);
+      const clientCopy = startBody ? { ...response, body: concatChunks([startBody, response.body]) } : response;
+      // An error sent as an event stream is read as the JSON error it stands for before the peer-fault
+      // check reads it: its code (a context_length_exceeded, a model_not_found) then survives, and the
+      // client gets JSON, as from the standard API.
+      const peerError = requestProtocol ? errorEventStreamAsJson(clientCopy, requestProtocol) : clientCopy;
+      const adapted = adaptPeerFaultErrorResponse(peerError, requestProtocol, { pinned: options?.pinned, peerId: peer.peerId });
       if (videoPriceUsdc === undefined || adapted.statusCode < 200 || adapted.statusCode >= 300) return adapted;
       const headers = Object.fromEntries(Object.entries(adapted.headers).filter(([name]) => name.toLowerCase() !== VIDEO_PRICE_HEADER));
       return { ...adapted, headers: { ...headers, [VIDEO_PRICE_HEADER]: videoPriceUsdc.toString() } };
@@ -510,13 +519,14 @@ export class BuyerRequestHandler {
 
       resetTimeout(streamInitialResponseTimeoutMs);
 
-      const finish = (response: SerializedHttpResponse, raw: SerializedHttpResponse = response): void => {
+      const finish = (response: SerializedHttpResponse, raw: SerializedHttpResponse = response, errorStartBody?: Uint8Array): void => {
         if (settled) return;
         settled = true;
         if (activeTimeout) clearTimeout(activeTimeout);
         cleanupAbortListener();
         cleanupConnectionListener();
         const cleaned = stripPeerControlledResponseHeaders(stripStreamingHeader(response));
+        if (errorStartBody && errorStartBody.length > 0) streamedErrorStartBodies.set(cleaned, errorStartBody);
         // The wire bytes differ only for a sealed worker answer; receipts otherwise use the cleaned response.
         wireResponse = raw === response ? null : stripPeerControlledResponseHeaders(stripStreamingHeader(raw));
         debugLog(`[BuyerRequest] Response for ${req.requestId.slice(0, 8)}: status=${cleaned.statusCode} (${Date.now() - startTime}ms, ${cleaned.body.length}b)`);
@@ -715,10 +725,16 @@ export class BuyerRequestHandler {
             return;
           }
 
-          finish({
-            ...streamStartResponse,
-            body: concatChunks(streamChunks),
-          }, streamSession ? { ...streamStartResponse, body: concatChunks(rawChunks) } : undefined);
+          finish(
+            {
+              ...streamStartResponse,
+              body: concatChunks(streamChunks),
+            },
+            streamSession ? { ...streamStartResponse, body: concatChunks(rawChunks) } : undefined,
+            // An error stream never reached the client, its first frame included. Not a worker's: a sealed
+            // stream's start-frame body is not authenticated.
+            !forwardStreamToCallbacks && !streamSession && streamStartResponse.statusCode >= 400 ? streamStartResponse.body : undefined,
+          );
         },
         // A colony pool is told when its request is cancelled, so its worker stops and frees the slot.
         session ? { cancelRemotely: true } : undefined,

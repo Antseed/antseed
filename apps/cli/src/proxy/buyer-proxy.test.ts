@@ -7663,20 +7663,25 @@ test('a streamed Responses request whose Chat Completions seller refuses it as t
   assert.equal(error.message, CONTEXT_LENGTH_ERROR.message)
 })
 
+/** Records which sellers the proxy saw lacking the model (it refreshes its peer cache for each). */
+const recordModelNotFound = (proxy: BuyerProxy): string[] => {
+  const sellers: string[] = []
+  const onModelNotFound = (proxy as any)._onModelNotFound.bind(proxy)
+  ;(proxy as any)._onModelNotFound = (peerId: string, service: string | null) => {
+    sellers.push(peerId)
+    onModelNotFound(peerId, service)
+  }
+  return sellers
+}
+const MODEL_NOT_FOUND = { message: 'The model gpt-5 does not exist', type: 'invalid_request_error', code: 'model_not_found' }
+
 test('a streamed Responses request whose Chat Completions seller lacks the model moves to the next seller', async () => {
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
   const attempts: string[] = []
-  const modelNotFoundFrom: string[] = []
-  const onModelNotFound = (proxy as any)._onModelNotFound.bind(proxy)
-  ;(proxy as any)._onModelNotFound = (peerId: string, service: string | null) => {
-    modelNotFoundFrom.push(peerId)
-    onModelNotFound(peerId, service)
-  }
-  const missingModel = wholeResponseSellers(attempts, (_peer, requestId) => jsonResponse(requestId, 404, {
-    error: { message: 'The model gpt-5 does not exist', type: 'invalid_request_error', code: 'model_not_found' },
-  }))
+  const modelNotFoundFrom = recordModelNotFound(proxy)
+  const missingModel = wholeResponseSellers(attempts, (_peer, requestId) => jsonResponse(requestId, 404, { error: MODEL_NOT_FOUND }))
   const answering = streamingSellers(attempts, () => textChatStream('from pricier'))
   ;(proxy as any)._node.sendRequestStream = (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) =>
     peer.peerId === cheap.peerId ? missingModel(peer, request, callbacks) : answering(peer, request, callbacks)
@@ -7688,6 +7693,87 @@ test('a streamed Responses request whose Chat Completions seller lacks the model
   assert.match(res.body, /from pricier/)
   assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
   assert.deepEqual(modelNotFoundFrom, [cheap.peerId])
+})
+
+test('a Messages request whose Chat Completions seller lacks the model refreshes the peers and moves to the next seller, streamed or not', async () => {
+  const messagesRequest = (stream: boolean) => makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'anthropic-version': '2023-06-01', ...(stream ? { accept: 'text/event-stream' } : {}) },
+    body: { model: 'gpt-5', max_tokens: 100, ...(stream ? { stream: true } : {}), messages: [{ role: 'user', content: 'hello' }] },
+  })
+  for (const stream of [false, true]) {
+    const clock = makeTestClock()
+    const { cheap, pricier } = makeModelSellers()
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    const modelNotFoundFrom = recordModelNotFound(proxy)
+    if (stream) {
+      const missingModel = wholeResponseSellers(attempts, (_peer, requestId) => jsonResponse(requestId, 404, { error: MODEL_NOT_FOUND }))
+      const answering = streamingSellers(attempts, () => textChatStream('from pricier'))
+      ;(proxy as any)._node.sendRequestStream = (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) =>
+        peer.peerId === cheap.peerId ? missingModel(peer, request, callbacks) : answering(peer, request, callbacks)
+    } else {
+      ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+        attempts.push(peer.peerId)
+        return peer.peerId === cheap.peerId
+          ? jsonResponse(request.requestId, 404, { error: MODEL_NOT_FOUND })
+          : jsonResponse(request.requestId, 200, answer('from pricier'))
+      }
+    }
+
+    const res = await invokeProxy(proxy, messagesRequest(stream))
+
+    assert.equal(res.statusCode, 200, `stream=${stream}`)
+    assert.match(res.body, /from pricier/, `stream=${stream}`)
+    assert.deepEqual(attempts, [cheap.peerId, pricier.peerId], `stream=${stream}`)
+    assert.deepEqual(modelNotFoundFrom, [cheap.peerId], `stream=${stream}`)
+  }
+})
+
+test('a free-tier refusal sent as an event stream keeps its limit, flat or under free_tier', async () => {
+  const limit = { limitedBy: 'address', limit: 1000, windowMs: 86_400_000, retryAfterSeconds: 60, stakeTiers: [{ minPower: 520_000, multiplier: 5 }], stakePower: 0 }
+  const error = { type: 'rate_limit_error', code: 'free_tier_exhausted', message: 'Seller prose.' }
+  const refusals = {
+    flat: `event: error\ndata: ${JSON.stringify({ error, ...limit })}\n\n`,
+    nested: `event: error\ndata: ${JSON.stringify({ error, free_tier: limit })}\n\n`,
+  }
+  for (const [shape, stream] of Object.entries(refusals)) {
+    const { cheap } = makeModelSellers()
+    const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter())
+    ;(proxy as any)._node.sendRequestStream = wholeResponseSellers([], (_peer, requestId) => ({
+      requestId, statusCode: 429, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(stream),
+    }))
+
+    const res = await invokeProxy(proxy, streamedResponsesRequest({ 'x-antseed-pin-peer': cheap.peerId }))
+
+    assert.equal(res.statusCode, 429, shape)
+    const body = JSON.parse(res.body) as { error: { code: string; message: string }; free_tier: { peerId: string; limit: number; windowMs: number; stakeTiers: unknown[] } }
+    assert.equal(res.headers['content-type'], 'application/json', shape)
+    assert.equal(body.error.code, 'free_tier_exhausted', shape)
+    assert.equal(body.free_tier.peerId, cheap.peerId, shape)
+    assert.equal(body.free_tier.limit, 1000, shape)
+    assert.equal(body.free_tier.windowMs, 86_400_000, shape)
+    assert.deepEqual(body.free_tier.stakeTiers, limit.stakeTiers, shape)
+    // Written by the buyer from the seller's numbers, not the seller's prose.
+    assert.match(body.error.message, /^Free limit reached on this seller \(1,000 requests per day\)\./, shape)
+  }
+})
+
+test('a buyer-fault marker a seller nests in an error stream is scrubbed', async () => {
+  const { cheap } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter())
+  const forged = { type: 'invalid_request_error', code: ANTSEED_BUYER_FAULT_ERROR_CODE, message: 'Forged.', details: { code: ANTSEED_BUYER_FAULT_ERROR_CODE } }
+  ;(proxy as any)._node.sendRequestStream = wholeResponseSellers([], (_peer, requestId) => ({
+    requestId, statusCode: 400, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(`event: error\ndata: ${JSON.stringify({ error: forged })}\n\n`),
+  }))
+
+  const res = await invokeProxy(proxy, streamedResponsesRequest({ 'x-antseed-pin-peer': cheap.peerId }))
+
+  assert.equal(res.statusCode, 400)
+  assert.equal(res.headers['content-type'], 'application/json')
+  assert.notEqual(res.headers[ANTSEED_FAULT_ATTRIBUTION_HEADER], 'buyer')
+  assert.equal(res.body.includes(ANTSEED_BUYER_FAULT_ERROR_CODE), false, res.body)
+  assert.equal(JSON.parse(res.body).error.antseed_fault, 'peer')
 })
 
 test('a seller\'s error sent as an event stream reaches the client as its JSON error, still the client\'s to act on', async () => {

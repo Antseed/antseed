@@ -800,3 +800,95 @@ describe('BuyerRequestHandler seller timing', () => {
     expect(connection.off).toHaveBeenCalledWith('stateChange', expect.any(Function));
   });
 });
+
+describe('BuyerRequestHandler HTTP errors sent as an event stream', () => {
+  const encode = (text: string) => new TextEncoder().encode(text);
+  const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
+  const errors = {
+    context_length_exceeded: { status: 400, error: { message: 'This model\'s maximum context length is 128000 tokens.', type: 'invalid_request_error', param: 'messages', code: 'context_length_exceeded' } },
+    model_not_found: { status: 404, error: { message: 'The model k3 does not exist.', type: 'invalid_request_error', code: 'model_not_found' } },
+  };
+  type Delivery = { name: string; whole: boolean; start: string; chunks: string[] };
+  const deliveries = (stream: string): Delivery[] => {
+    const middle = Math.floor(stream.length / 2);
+    return [
+      { name: 'whole', whole: true, start: stream, chunks: [] },
+      { name: 'chunked', whole: false, start: '', chunks: [stream.slice(0, middle), stream.slice(middle)] },
+      { name: 'begun in the start frame', whole: false, start: stream.slice(0, middle), chunks: [stream.slice(middle)] },
+    ];
+  };
+
+  function sellerAnswering(statusCode: number, delivery: Delivery) {
+    const sendProxyRequest = vi.fn((
+      request: SerializedHttpRequest,
+      onResponse: ProxyAnswer,
+      onChunk: Parameters<ProxyMux['sendProxyRequest']>[2],
+    ) => {
+      onResponse({
+        requestId: request.requestId,
+        statusCode,
+        headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' },
+        body: encode(delivery.start),
+      }, { streamingStart: !delivery.whole });
+      if (delivery.whole) return;
+      for (const chunk of delivery.chunks) void onChunk({ requestId: request.requestId, data: encode(chunk), done: false });
+      void onChunk({ requestId: request.requestId, data: new Uint8Array(), done: true });
+    });
+    const handler = new BuyerRequestHandler({}, {
+      localPeerId: toPeerId('4'.repeat(40)),
+      negotiator: null,
+      verificationStorage: null,
+      verificationSampler: null,
+      getConnection: async () => ({ state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn(), channelBinding: null }) as never,
+      getMux: () => ({ sendProxyRequest, cancelProxyRequest: vi.fn(), activeRequestCount: () => 1 } as never),
+      getVerificationMux: () => ({ waitForResponseAuth: vi.fn(() => new Promise(() => {})) } as never),
+      registerPaymentMux: vi.fn(),
+    });
+    // What a receipt is checked against: the seller's own bytes.
+    const receipts: SerializedHttpResponse[] = [];
+    const recordResponseAuth = (handler as unknown as { _recordResponseAuth: (...args: unknown[]) => void })._recordResponseAuth.bind(handler);
+    (handler as unknown as { _recordResponseAuth: (...args: unknown[]) => void })._recordResponseAuth = (...args: unknown[]) => {
+      receipts.push(args[2] as SerializedHttpResponse);
+      recordResponseAuth(...args);
+    };
+    return { handler, receipts };
+  }
+
+  for (const [code, { status, error }] of Object.entries(errors)) {
+    const stream = `event: error\ndata: ${JSON.stringify({ error })}\n\n`;
+    for (const delivery of deliveries(stream)) {
+      it(`returns a ${status} ${code} stream ${delivery.name} as the seller's JSON error`, async () => {
+        const { handler, receipts } = sellerAnswering(status, delivery);
+        const onResponseStart = vi.fn();
+        const onResponseChunk = vi.fn();
+
+        const response = await handler.sendRequest(chatPeer(), chatRequest(), { onResponseStart, onResponseChunk });
+
+        expect(response.statusCode).toBe(status);
+        expect(response.headers['content-type']).toBe('application/json');
+        expect(response.headers['cache-control']).toBeUndefined();
+        expect(response.headers['x-antseed-fault-attribution']).toBe('peer');
+        const body = JSON.parse(decode(response.body)) as { error: Record<string, unknown> };
+        expect(body.error.code).toBe(code);
+        if (code === 'context_length_exceeded') {
+          // The client's to fix: passed on as the seller sent it.
+          expect(body.error).toEqual(error);
+        } else {
+          // The seller's fault, with its own words kept, not "No additional details".
+          expect(body.error.peer_message).toBe(error.message);
+          expect(body.error.antseed_fault).toBe('peer');
+        }
+        expect(onResponseChunk).not.toHaveBeenCalled();
+        if (delivery.whole) {
+          expect(JSON.parse(decode((onResponseStart.mock.calls[0]![0] as SerializedHttpResponse).body))).toEqual(body);
+        } else {
+          expect(onResponseStart).not.toHaveBeenCalled();
+        }
+        // The receipt reads the bytes as they arrived, untouched: a stream's chunks, without its start frame.
+        expect(receipts).toHaveLength(1);
+        expect(decode(receipts[0]!.body)).toBe(delivery.whole ? stream : delivery.chunks.join(''));
+        expect(receipts[0]!.headers['content-type']).toBe('text/event-stream');
+      });
+    }
+  }
+});

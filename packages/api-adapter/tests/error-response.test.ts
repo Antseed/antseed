@@ -66,6 +66,63 @@ describe('transformResponse with an HTTP error and a streamed request', () => {
   }
 });
 
+describe('transformResponse with an HTTP error sent as an event stream', () => {
+  const PROMPT_TOO_LONG = 'prompt is too long: 210000 tokens > 200000 maximum';
+  const streams: Record<'openai-chat-completions' | 'openai-responses' | 'anthropic-messages', string> = {
+    'openai-chat-completions': `data: ${JSON.stringify({ error: CONTEXT_ERROR })}\n\ndata: [DONE]\n\n`,
+    'openai-responses': `event: error\ndata: ${JSON.stringify({ type: 'error', code: 'context_length_exceeded', message: CONTEXT_ERROR.message, param: 'input', sequence_number: 0 })}\n\n`,
+    'anthropic-messages': `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: PROMPT_TOO_LONG } })}\n\n`,
+  };
+  const protocols = Object.keys(streams) as Array<keyof typeof streams>;
+
+  for (const from of protocols) {
+    for (const to of protocols.filter((protocol) => protocol !== from)) {
+      it(`reads a ${from} error stream as ${to} JSON`, () => {
+        const result = transformResponse(
+          response(400, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' }, streams[from]),
+          { from, to, streamRequested: true },
+        )!;
+        expect(result.statusCode).toBe(400);
+        expect(result.headers).toEqual({ 'content-type': 'application/json' });
+        const message = from === 'anthropic-messages' ? PROMPT_TOO_LONG : CONTEXT_ERROR.message;
+        const body = jsonOf(result);
+        if (to === 'anthropic-messages') {
+          expect(body).toEqual({ type: 'error', error: { type: 'api_error', message } });
+        } else {
+          const error = body.error as Record<string, unknown>;
+          expect(error.message).toBe(message);
+          expect(error.code).toBe(from === 'anthropic-messages' ? undefined : 'context_length_exceeded');
+          expect(error.type).toBe(from === 'openai-responses' ? 'api_error' : 'invalid_request_error');
+        }
+      });
+    }
+
+    it(`passes a ${from} error stream to a ${from} client untouched`, () => {
+      const native = response(400, { 'content-type': 'text/event-stream' }, streams[from]);
+      expect(transformResponse(native, { from, to: from, streamRequested: true })).toBe(native);
+    });
+  }
+});
+
+describe('transformResponse with a translated success', () => {
+  it('keeps the seller\'s caching policy and drops only a stale type and length', () => {
+    const chat = {
+      id: 'chatcmpl-1',
+      object: 'chat.completion',
+      model: 'gpt-4.1',
+      choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'Hello' } }],
+      usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 },
+    };
+    const result = transformResponse(
+      response(200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': '9999', 'Cache-Control': 'private, no-store', 'x-request-id': 'upstream-1' }, JSON.stringify(chat)),
+      { from: 'openai-chat-completions', to: 'anthropic-messages' },
+    )!;
+    expect(result.statusCode).toBe(200);
+    expect(result.headers).toEqual({ 'Cache-Control': 'private, no-store', 'x-request-id': 'upstream-1', 'content-type': 'application/json' });
+    expect(jsonOf(result).type).toBe('message');
+  });
+});
+
 describe('errorEventStreamAsJson', () => {
   const sse = { 'Content-Type': 'text/event-stream; charset=utf-8', 'Content-Length': '42', 'Cache-Control': 'no-cache', 'x-request-id': 'upstream-1' };
   const jsonHeaders = { 'x-request-id': 'upstream-1', 'content-type': 'application/json' };
@@ -143,6 +200,35 @@ describe('errorEventStreamAsJson', () => {
       'openai-chat-completions',
     );
     expect(jsonOf(result)).toEqual({ error: { message: 'Free limit reached.', code: 'free_tier_exhausted', type: 'api_error' } });
+  });
+
+  it('keeps a free-tier refusal\'s limit beside its error, flat or under free_tier', () => {
+    const limit = { limitedBy: 'address', limit: 1000, windowMs: 86_400_000, retryAfterSeconds: 60, baseLimit: 1000, stakeTiers: [{ minPower: 520_000, multiplier: 5 }], stakePower: 0 };
+    const error = { type: 'rate_limit_error', code: 'free_tier_exhausted', message: 'Free limit reached.' };
+    const flat = errorEventStreamAsJson(
+      response(429, sse, `event: error\ndata: ${JSON.stringify({ error, ...limit, id: 'chunk-1' })}\n\n`),
+      'openai-chat-completions',
+    );
+    expect(jsonOf(flat)).toEqual({ error, ...limit });
+    const nested = errorEventStreamAsJson(
+      response(429, sse, `event: error\ndata: ${JSON.stringify({ type: 'error', error, free_tier: { ...limit, peerId: '<peerId>' } })}\n\n`),
+      'anthropic-messages',
+    );
+    expect(jsonOf(nested)).toEqual({ type: 'error', error, free_tier: { ...limit, peerId: '<peerId>' } });
+  });
+
+  it('stops at the first structured error, and keeps no more fallback text than a message holds', () => {
+    const first = { code: 'context_length_exceeded', message: 'First.' };
+    const result = errorEventStreamAsJson(
+      response(400, sse, `data: not json\n\ndata: ${JSON.stringify({ error: first })}\n\ndata: ${JSON.stringify({ error: { code: 'other', message: 'Second.' } })}\n\n`),
+      'openai-responses',
+    );
+    expect(jsonOf(result)).toEqual({ error: { ...first, type: 'api_error' } });
+
+    const frames = Array.from({ length: 50 }, (_, index) => `data: ${String(index).padStart(3, '0')}${'x'.repeat(97)}\n\n`).join('');
+    const message = (jsonOf(errorEventStreamAsJson(response(502, sse, frames), 'openai-responses')).error as Record<string, unknown>).message as string;
+    expect(message.length).toBe(1_000);
+    expect(message.startsWith('000')).toBe(true);
   });
 
   it('reads CRLF and lone-CR lines, data with no space and data split over lines', () => {

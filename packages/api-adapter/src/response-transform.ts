@@ -17,9 +17,8 @@ import {
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
   parseJsonObject,
-  parseSseBuffer,
+  parseSseBlock,
   reasoningUsageFields,
-  type ParsedSseEvent,
   type ReportedUsage,
 } from './utils.js';
 
@@ -78,11 +77,13 @@ export function transformResponseWithOutcome(
   const render = RESPONSE_RENDERERS[options.to];
   if (!normalize || !render) return null;
 
-  const parsed = parseJsonObject(response.body);
+  // An error sent as an event stream is read as the JSON error it stands for, in the seller's protocol.
+  const source = errorEventStreamAsJson(response, options.from);
+  const parsed = parseJsonObject(source.body);
   if (!parsed) return { response };
 
-  if (response.statusCode >= 400) {
-    return { response: transformErrorResponse(response, parsed, options) };
+  if (source.statusCode >= 400) {
+    return { response: transformErrorResponse(source, parsed, options) };
   }
 
   const normalized = normalize(parsed, {
@@ -135,18 +136,32 @@ function transformErrorResponse(
     : { error: normalizeOpenAIError(parsed) };
   return {
     ...response,
-    headers: jsonHeaders(response.headers),
+    headers: errorJsonHeaders(response.headers),
     body: encodeJson(body),
   };
 }
 
+/** Error text with no structured error is cut to this many characters. */
 const MAX_ERROR_TEXT_CHARS = 1_000;
+
+/**
+ * Fields a seller's free-tier refusal carries beside its error, flat (as the seller writes them) or
+ * under `free_tier` (as the buyer rewrites them). The buyer reads them from the outer body to tell
+ * the client its limit, so an error read out of an event stream keeps them beside the error.
+ */
+const FREE_TIER_REFUSAL_FIELDS = [
+  'free_tier', 'peerId', 'limitedBy', 'limit', 'windowMs', 'retryAfterSeconds', 'baseLimit', 'stakersOnly', 'stakeTiers', 'stakePower',
+] as const;
 
 /**
  * An HTTP error (status 400 or above) sent as `text/event-stream`, as the JSON error body of
  * `protocol`, the form every standard answers an error in. Any other response is returned as it is.
  * A JSON body under the stream label keeps its bytes; an SSE body gives its first error frame, or
  * its text when it has none.
+ *
+ * Size: a structured error is kept whole, as the JSON error body it stands for would have been; its
+ * size is bounded by what the caller buffered of the response. Only text with no structured error
+ * is cut, to `MAX_ERROR_TEXT_CHARS`.
  */
 export function errorEventStreamAsJson(
   response: SerializedHttpResponse,
@@ -155,13 +170,18 @@ export function errorEventStreamAsJson(
   if (response.statusCode < 400) return response;
   if (!headerValue(response.headers, 'content-type').toLowerCase().includes('text/event-stream')) return response;
 
-  const headers = jsonHeaders(response.headers);
+  const headers = errorJsonHeaders(response.headers);
   const text = decoder.decode(response.body).trim();
   if (parseJsonObject(text)) return { ...response, headers };
 
-  const error = firstSseError(text) ?? { message: errorTextOf(text) };
+  const { error, envelope } = readSseError(text);
+  const refusal: Record<string, unknown> = {};
+  for (const field of FREE_TIER_REFUSAL_FIELDS) {
+    if (envelope?.[field] !== undefined) refusal[field] = envelope[field];
+  }
   const body = protocol === 'anthropic-messages'
     ? {
+        ...refusal,
         type: 'error',
         error: {
           ...error,
@@ -169,19 +189,37 @@ export function errorEventStreamAsJson(
           message: extractErrorMessage({ error }),
         },
       }
-    : { error: normalizeOpenAIError({ error }) };
+    : { ...refusal, error: normalizeOpenAIError({ error }) };
   return { ...response, headers, body: encodeJson(body) };
 }
 
-/** The error object of the first SSE frame that carries one, in any of the standards' shapes. */
-function firstSseError(text: string): Record<string, unknown> | null {
-  for (const event of sseEventsOf(text)) {
-    const parsed = parseJsonObject(event.data);
-    if (!parsed) continue;
-    const error = errorObjectOf(parsed);
-    if (error) return error;
+/**
+ * The error of an SSE body, read in one pass over its events (LF, CRLF or lone-CR lines): the
+ * first frame with a structured error, with the frame it came in; else the events' data as text
+ * (never `[DONE]`), or the body itself when it has no events.
+ */
+function readSseError(text: string): { error: Record<string, unknown>; envelope: Record<string, unknown> | null } {
+  const lines = text.replace(/\r\n?/g, '\n');
+  let fallback = '';
+  let sawEvent = false;
+  for (let start = 0; start < lines.length;) {
+    const end = lines.indexOf('\n\n', start);
+    const block = lines.slice(start, end === -1 ? lines.length : end);
+    start = end === -1 ? lines.length : end + 2;
+    const event = parseSseBlock(block);
+    if (!event) continue;
+    sawEvent = true;
+    const data = event.data.trim();
+    if (data.length === 0 || data === '[DONE]') continue;
+    const parsed = parseJsonObject(data);
+    const error = parsed ? errorObjectOf(parsed) : null;
+    if (error) return { error, envelope: parsed };
+    // Only as much text as the message can hold is kept.
+    const room = MAX_ERROR_TEXT_CHARS - fallback.length;
+    if (room > 0) fallback += `${fallback ? '\n' : ''}${data.slice(0, room)}`.slice(0, room);
   }
-  return null;
+  const message = (sawEvent ? fallback : text).slice(0, MAX_ERROR_TEXT_CHARS).trim();
+  return { error: { message: message || 'Upstream error' }, envelope: null };
 }
 
 function errorObjectOf(parsed: Record<string, unknown>): Record<string, unknown> | null {
@@ -200,21 +238,6 @@ function errorObjectOf(parsed: Record<string, unknown>): Record<string, unknown>
     return fields;
   }
   return null;
-}
-
-/** The SSE events of a body, read from LF, CRLF or lone-CR lines. */
-function sseEventsOf(text: string): ParsedSseEvent[] {
-  // Two line breaks end the last block too.
-  return parseSseBuffer(`${text.replace(/\r\n?/g, '\n')}\n\n`).events;
-}
-
-/** The text of an error body with no structured error: its events' data (never `[DONE]`), or the body when it has no events. */
-function errorTextOf(text: string): string {
-  const events = sseEventsOf(text);
-  const message = events.length > 0
-    ? events.map((event) => event.data.trim()).filter((data) => data.length > 0 && data !== '[DONE]').join('\n')
-    : text;
-  return message.slice(0, MAX_ERROR_TEXT_CHARS).trim() || 'Upstream error';
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -464,14 +487,21 @@ function normalizeOpenAIError(parsed: Record<string, unknown>): Record<string, u
   };
 }
 
-const REWRITTEN_BODY_HEADERS = new Set(['content-type', 'content-length', 'cache-control']);
+const BODY_HEADERS = ['content-type', 'content-length'];
+const ERROR_BODY_HEADERS = [...BODY_HEADERS, 'cache-control'];
 
-/** The headers of a body rewritten as JSON: no other casing of its type, and no stale length or stream caching. */
+function withoutHeaders(headers: Record<string, string>, names: readonly string[]): Record<string, string> {
+  return Object.fromEntries(Object.entries(headers).filter(([name]) => !names.includes(name.toLowerCase())));
+}
+
+/** The headers of an answer rewritten as JSON: no other casing of its type and no stale length. Its caching policy stays. */
 function jsonHeaders(headers: Record<string, string>): Record<string, string> {
-  const kept = Object.fromEntries(
-    Object.entries(headers).filter(([name]) => !REWRITTEN_BODY_HEADERS.has(name.toLowerCase())),
-  );
-  return { ...kept, 'content-type': 'application/json' };
+  return { ...withoutHeaders(headers, BODY_HEADERS), 'content-type': 'application/json' };
+}
+
+/** The headers of an error rewritten as JSON: as `jsonHeaders`, and no caching left from a stream (`no-cache`). */
+function errorJsonHeaders(headers: Record<string, string>): Record<string, string> {
+  return { ...withoutHeaders(headers, ERROR_BODY_HEADERS), 'content-type': 'application/json' };
 }
 
 function streamHeaders(headers: Record<string, string>): Record<string, string> {
