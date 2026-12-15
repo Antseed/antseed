@@ -96,7 +96,7 @@ type ProviderTokenPricing = import('./interfaces/seller-provider.js').ProviderTo
 /** A seller's services of one routing protocol. */
 function routingServices(providers: readonly Provider[], protocol: RoutingProtocol): Array<{ provider: Provider; service: string }> {
   return providers.flatMap(provider => provider.services
-    .filter(service => routingProtocolOf(provider.serviceApiProtocols?.[service]) === protocol)
+    .filter(service => routingProtocolOf(ownServiceEntry(provider.serviceApiProtocols, service)) === protocol)
     .map(service => ({ provider, service })));
 }
 
@@ -572,7 +572,7 @@ export class SellerRequestHandler {
       const speechFacts = requestBilling?.requestFacts.kind === 'speech' ? requestBilling.requestFacts.speech : null;
       if (requestBilling && speechFacts) {
         // A buyer that asked for a voice gets that voice or an error, never another voice.
-        const refused = speechVoiceProblem(provider.serviceCapabilities?.[requestBilling.context.service]?.speech, speechFacts.voice);
+        const refused = speechVoiceProblem(ownServiceEntry(provider.serviceCapabilities, requestBilling.context.service)?.speech, speechFacts.voice);
         if (refused) {
           this._sendJsonError(mux, request.requestId, 400, 'unsupported_voice', refused);
           return;
@@ -1882,7 +1882,7 @@ export class SellerRequestHandler {
     const videoRoute = nativeVideoRoute(request);
     const providers = this._deps.providers;
     const matchesService = (provider: Provider): boolean =>
-      provider.services.includes(requestedService) && (!videoRoute || Boolean(provider.serviceApiProtocols?.[requestedService]?.includes(videoRoute.protocol)));
+      provider.services.includes(requestedService) && (!videoRoute || Boolean(ownServiceEntry(provider.serviceApiProtocols, requestedService)?.includes(videoRoute.protocol)));
 
     // Several upstreams can share a provider name (with the same terms, see
     // assertSameNameUpstreamsAgree); buyers merge their announcements with the
@@ -2007,13 +2007,14 @@ export class SellerRequestHandler {
   private _captureSellerBillingContext(provider: Provider, request: SerializedHttpRequest): SellerBillingContext | null {
     const service = this._extractRequestedService(request);
     if (!service) return null;
+    const videoOptions = ownServiceEntry(provider.serviceCapabilities, service)?.video;
     return captureUnitBillingContext({
       sellerPeerId: this._deps.identity.peerId,
       provider: provider.name,
       service,
       serviceApiProtocol: this._selectSellerProtocolForService(provider, service, request),
       request,
-      ...(provider.serviceCapabilities?.[service]?.video ? { videoOptions: provider.serviceCapabilities[service]!.video } : {}),
+      ...(videoOptions ? { videoOptions } : {}),
     });
   }
 
@@ -2022,8 +2023,8 @@ export class SellerRequestHandler {
     service: string,
     request: SerializedHttpRequest,
   ): ServiceApiProtocol {
-    const protocols = provider.serviceApiProtocols?.[service];
-    const billingProtocols = Object.keys(provider.serviceUnitBillingModels?.[service] ?? {}) as ServiceApiProtocol[];
+    const protocols = ownServiceEntry(provider.serviceApiProtocols, service);
+    const billingProtocols = Object.keys(ownServiceEntry(provider.serviceUnitBillingModels, service) ?? {}) as ServiceApiProtocol[];
     const candidates = protocols ?? billingProtocols;
     const requestProtocol = detectRequestServiceApiProtocol(request);
     const selected = selectTargetProtocolForRequest(requestProtocol, candidates);
