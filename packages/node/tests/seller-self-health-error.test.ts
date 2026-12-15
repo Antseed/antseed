@@ -269,6 +269,19 @@ describe('upstreams sharing a provider name', () => {
     }
   });
 
+  it('reads only a service\'s own capabilities and protocols, so __proto__ and constructor left without one agree', () => {
+    for (const service of ['__proto__', 'constructor']) {
+      // Rolled back to an empty map, beside a provider with no capabilities map at all.
+      const rolledBack = { ...makeProvider('openai', 200), services: [service], serviceCapabilities: {}, serviceApiProtocols: {} };
+      const bare = { ...makeProvider('openai', 200), services: [service] };
+      expect(() => assertSameNameUpstreamsAgree([rolledBack, bare]), service).not.toThrow();
+      expect(() => assertSameNameUpstreamsAgree([bare, rolledBack]), service).not.toThrow();
+      // An own entry still counts.
+      const own = { ...rolledBack, serviceCapabilities: JSON.parse(`{"${service}":{"contextWindow":8192}}`) };
+      expect(() => assertSameNameUpstreamsAgree([own, bare]), service).toThrow(`offer "${service}" with different`);
+    }
+  });
+
   it('may share a name when they offer a service on the same terms', () => {
     expect(() => assertSameNameUpstreamsAgree([makeProvider('openai', 200), makeProvider('OpenAI', 200)])).not.toThrow();
   });

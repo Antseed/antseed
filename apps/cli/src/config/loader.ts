@@ -248,7 +248,8 @@ function normalizeAgentDir(
     // Per-service map: { "service-id": "./path", ... }
     const map: Record<string, string> = {};
     for (const [key, val] of Object.entries(value)) {
-      if (typeof val === 'string') map[key] = val;
+      // An own entry, so a directory for a service named `__proto__` is kept, not turned into the map's prototype.
+      if (typeof val === 'string') Object.defineProperty(map, key, { value: val, enumerable: true, writable: true, configurable: true });
     }
     if (Object.keys(map).length > 0) return { agentDir: map };
   }

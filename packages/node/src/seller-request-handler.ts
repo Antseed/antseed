@@ -119,10 +119,9 @@ export function sameNameServiceKey(providerName: string, service: string): strin
   return `${providerName.toLowerCase()}\u0000${service}`;
 }
 
-/** A service's own unit billing models, never a property every object inherits (a service named `constructor`). */
-function ownServiceUnitBilling(provider: Provider, service: string): NonNullable<Provider['serviceUnitBillingModels']>[string] | undefined {
-  const models = provider.serviceUnitBillingModels;
-  return models && Object.hasOwn(models, service) ? models[service] : undefined;
+/** A service's own entry in a per-service map, never a property every object inherits (`constructor`, `__proto__`). */
+function ownServiceEntry<T>(map: Record<string, T> | undefined, service: string): T | undefined {
+  return map && Object.hasOwn(map, service) ? map[service] : undefined;
 }
 
 /**
@@ -137,12 +136,15 @@ export function assertSameNameUpstreamsAgree(providers: readonly Provider[]): vo
   const terms = new Map<string, { provider: Provider; terms: string }>();
   for (const provider of providers) {
     for (const service of provider.services) {
-      const video = provider.serviceApiProtocols?.[service]?.some(isNativeVideoProtocol) ?? false;
+      // Own entries only, as in the CLI's same-name reconciliation: a service named `__proto__` or `constructor`
+      // left without an entry reads as nothing, never as a property every object inherits.
+      const protocols = ownServiceEntry(provider.serviceApiProtocols, service);
+      const video = protocols?.some(isNativeVideoProtocol) ?? false;
       const announced = canonicalJson({
         pricing: servicePricingOf(provider.pricing, service),
-        protocols: [...(provider.serviceApiProtocols?.[service] ?? [])].sort(),
-        unitBilling: ownServiceUnitBilling(provider, service) ?? null,
-        capabilities: comparableCapabilities(provider.serviceCapabilities?.[service]),
+        protocols: [...(protocols ?? [])].sort(),
+        unitBilling: ownServiceEntry(provider.serviceUnitBillingModels, service) ?? null,
+        capabilities: comparableCapabilities(ownServiceEntry(provider.serviceCapabilities, service)),
       });
       const key = sameNameServiceKey(provider.name, service);
       const first = terms.get(key);
@@ -1913,7 +1915,7 @@ export class SellerRequestHandler {
     provider: Provider,
     context: UnitBillingContext,
   ): UnitBillingModelV1 | undefined {
-    return ownServiceUnitBilling(provider, context.service)?.[context.serviceApiProtocol];
+    return ownServiceEntry(provider.serviceUnitBillingModels, context.service)?.[context.serviceApiProtocol];
   }
 
   /** The name buyers see for a provider: its ID with `announceProviderIds`, else the provider's own name. */

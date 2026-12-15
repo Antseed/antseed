@@ -1411,6 +1411,16 @@ test('loadConfig preserves seller agentDir setting', async () => {
   );
 });
 
+test('a per-service agentDir keeps a directory for a service named __proto__, alone or beside the default', () => {
+  for (const agentDir of ['{"__proto__":"./agents/proto"}', '{"__proto__":"./agents/proto","*":"./agents/default"}']) {
+    const config = configFromObject(JSON.parse(`{"seller":{"agentDir":${agentDir}}}`));
+    const map = config.seller.agentDir;
+    assert.ok(map && typeof map === 'object', agentDir);
+    assert.ok(Object.hasOwn(map, '__proto__'), agentDir);
+    assert.deepEqual(Object.entries(map), Object.entries(JSON.parse(agentDir) as Record<string, string>), agentDir);
+  }
+});
+
 test('buyer.verifier is read and validated like the rest of the config', () => {
   assert.deepEqual(configFromObject({ buyer: { verifier: { require: true, prefer: ['antseed-verifier'] } } }).buyer.verifier, { require: true, prefer: ['antseed-verifier'] });
   assert.equal(configFromObject({}).buyer.verifier, undefined);
