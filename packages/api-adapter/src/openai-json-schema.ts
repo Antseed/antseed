@@ -8,6 +8,8 @@ import {
 } from './json-schema.js';
 
 const MAX_OBJECT_DEPTH = 10;
+// OpenAI strict mode's size limits, counted across the schema and its definitions.
+const LIMITS = { enumValues: 1_000, properties: 5_000, characters: 120_000, largeEnumValues: 250, largeEnumCharacters: 15_000 };
 // The string formats OpenAI strict mode supports. Messages also takes `uri`, which is not one of them.
 const formats = new Set(['date-time', 'time', 'date', 'duration', 'email', 'hostname', 'ipv4', 'ipv6', 'uuid']);
 // JSON Schema keywords OpenAI strict mode rejects. Unfamiliar extension keywords stay allowed.
@@ -34,6 +36,12 @@ export function isOpenAIStrictSchema(root: Schema): boolean {
   // Object nesting below each definition, so shared definitions are walked once.
   const heights = new Map<string, number>();
   const active = new Set<string>();
+  // Each definition is visited once, so a shared definition counts once however often it is referenced.
+  const used = { enumValues: 0, properties: 0, characters: 0 };
+  for (const key of ['$defs', 'definitions']) {
+    const entries = root[key];
+    if (isSchemaObject(entries)) for (const name of Object.keys(entries)) used.characters += name.length;
+  }
 
   function definition(ref: unknown, frames: number): number | null {
     // Strict mode accepts recursion. A recursive step adds no static nesting.
@@ -60,7 +68,14 @@ export function isOpenAIStrictSchema(root: Schema): boolean {
     const names = schemaTypeNames(node);
     if (!names) return null;
     if (node.additionalProperties !== undefined && node.additionalProperties !== false) return null;
-    if (node.enum !== undefined && (!Array.isArray(node.enum) || !node.enum.length)) return null;
+    if (node.enum !== undefined) {
+      if (!Array.isArray(node.enum) || !node.enum.length) return null;
+      const characters = node.enum.reduce((sum: number, value) => sum + (typeof value === 'string' ? value.length : 0), 0);
+      if (node.enum.length > LIMITS.largeEnumValues && characters > LIMITS.largeEnumCharacters) return null;
+      used.enumValues += node.enum.length;
+      used.characters += characters;
+    }
+    if (typeof node.const === 'string') used.characters += node.const.length;
     if (node.format !== undefined && (typeof node.format !== 'string' || !formats.has(node.format))) return null;
     let below = 0;
     const include = (height: number | null) => {
@@ -76,8 +91,11 @@ export function isOpenAIStrictSchema(root: Schema): boolean {
       if (!isSchemaObject(properties) || !Array.isArray(required)) return null;
       if (!required.every(name => typeof name === 'string' && Object.hasOwn(properties, name))) return null;
       const requiredNames = new Set(required);
+      if (requiredNames.size !== required.length) return null;
       for (const [name, property] of Object.entries(properties)) {
         if (!requiredNames.has(name) || !include(visit(property, frames + 1))) return null;
+        used.properties++;
+        used.characters += name.length;
       }
     }
     if (names.includes('array') && node.items === undefined) return null;
@@ -95,7 +113,8 @@ export function isOpenAIStrictSchema(root: Schema): boolean {
     const unused = definition(ref, 0);
     if (unused === null || unused > MAX_OBJECT_DEPTH) return false;
   }
-  return true;
+  return used.enumValues <= LIMITS.enumValues && used.properties <= LIMITS.properties
+    && used.characters <= LIMITS.characters;
 }
 
 /** Responses defaults an omitted function `strict` to true and fills in what strict mode needs:
@@ -115,7 +134,9 @@ export function normalizeResponsesStrictSchema(root: Schema): Schema | null {
     if (!isOpenAIObjectNode(node, schemaTypeNames(node) ?? [])) return out;
     if (node.additionalProperties === undefined) out.additionalProperties = false;
     const { properties, required } = node;
+    // A malformed list (an unknown or repeated name) stays as written, for the check below to refuse.
     if (isSchemaObject(properties) && (required === undefined || (Array.isArray(required)
+      && new Set(required).size === required.length
       && required.every(name => typeof name === 'string' && Object.hasOwn(properties, name))))) {
       out.required = Object.keys(properties);
     }

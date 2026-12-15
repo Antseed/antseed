@@ -792,8 +792,9 @@ export function openAIResponsesUsage(usage: ReportedUsage): Record<string, unkno
 
 export type ResponsesContentPart = { type: 'text'; text: string } | { type: 'refusal'; refusal: string };
 
-/** The visible text and refusals of a Responses message `content` array or string, in order. Neighbors of one kind are joined with `separator`. */
-export function responsesContentParts(value: unknown, separator = '\n'): ResponsesContentPart[] {
+/** The visible text and refusals of a Responses message `content` array or string, in order. Neighbors of
+ * one kind are joined as they are, as their deltas are, so JSON split across parts stays intact. */
+export function responsesContentParts(value: unknown): ResponsesContentPart[] {
   if (typeof value === 'string') return value.length > 0 ? [{ type: 'text', text: value }] : [];
   const parts: ResponsesContentPart[] = [];
   for (const part of Array.isArray(value) ? value : []) {
@@ -802,14 +803,21 @@ export function responsesContentParts(value: unknown, separator = '\n'): Respons
     const last = parts.at(-1);
     if (typeof text === 'string') {
       if (text.length === 0) continue;
-      if (last?.type === 'text') last.text += separator + text;
+      if (last?.type === 'text') last.text += text;
       else parts.push({ type: 'text', text });
     } else if (typeof refusal === 'string' && refusal.length > 0) {
-      if (last?.type === 'refusal') last.refusal += separator + refusal;
+      if (last?.type === 'refusal') last.refusal += refusal;
       else parts.push({ type: 'refusal', refusal });
     }
   }
   return parts;
+}
+
+export type ResponsesMessagePart = { type: 'output_text'; text: string; annotations: unknown[] } | { type: 'refusal'; refusal: string };
+
+/** A Responses message content part as it goes on the wire. */
+export function responsesMessagePart(kind: ResponsesMessagePart['type'], value: string): ResponsesMessagePart {
+  return kind === 'refusal' ? { type: 'refusal', refusal: value } : { type: 'output_text', text: value, annotations: [] };
 }
 
 /** Streams a piece of a Responses message content part. */

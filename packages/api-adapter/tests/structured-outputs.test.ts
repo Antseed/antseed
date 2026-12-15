@@ -315,6 +315,7 @@ describe('OpenAI strict schemas', () => {
       { ...valid, required: 'a' },
       { ...valid, required: ['a', 'list', 1] },
       { ...valid, required: ['a'] },
+      { ...valid, required: ['a', 'list', 'a'] },
       object({ a: { $ref: '#/$defs/nope' } }),
       object({ a: { $ref: 'https://example.com/schema.json' } }),
       object({ a: { $ref: '#/properties/b' }, b: { type: 'string' } }),
@@ -330,6 +331,47 @@ describe('OpenAI strict schemas', () => {
     ]) {
       expect(isOpenAIStrictSchema(rejected as Record<string, unknown>)).toBe(false);
     }
+  });
+
+  it('enforces the total enum value limit, counting a shared definition once and an unreferenced one too', () => {
+    const integers = (count: number) => ({ type: 'integer', enum: Array.from({ length: count }, (_, i) => i) });
+    expect(isOpenAIStrictSchema(object({ a: integers(1_000) }))).toBe(true);
+    expect(isOpenAIStrictSchema(object({ a: integers(1_001) }))).toBe(false);
+    refused(MESSAGES, CHAT, messagesFormat(object({ a: integers(1_001) })), 'output_config.format');
+    const shared = (inline: number, $defs: Record<string, unknown> = {}) => ({
+      ...object({ a: { $ref: '#/$defs/e' }, b: { $ref: '#/$defs/e' }, c: integers(inline) }), $defs: { e: integers(500), ...$defs },
+    });
+    expect(isOpenAIStrictSchema(shared(500))).toBe(true);
+    expect(isOpenAIStrictSchema(shared(501))).toBe(false);
+    expect(isOpenAIStrictSchema(shared(499, { unused: integers(1) }))).toBe(true);
+    expect(isOpenAIStrictSchema(shared(500, { unused: integers(1) }))).toBe(false);
+  });
+
+  it('enforces the total property limit', () => {
+    const properties = (count: number) => Object.fromEntries(Array.from({ length: count }, (_, i) => [`p${i}`, { type: 'string' }]));
+    expect(isOpenAIStrictSchema(object(properties(5_000)))).toBe(true);
+    expect(isOpenAIStrictSchema(object(properties(5_001)))).toBe(false);
+  });
+
+  it('enforces the total character limit across property names, definition names, enum and const values', () => {
+    // One character for the property name `a`.
+    const withConst = (length: number) => object({ a: { type: 'string', const: 'x'.repeat(length) } });
+    expect(isOpenAIStrictSchema(withConst(119_999))).toBe(true);
+    expect(isOpenAIStrictSchema(withConst(120_000))).toBe(false);
+    const name = 'd/~'.repeat(100);
+    const withDefinition = (length: number) => ({
+      ...object({ a: { $ref: `#/$defs/${name.replace(/~/g, '~0').replace(/\//g, '~1')}` } }),
+      $defs: { [name]: { type: 'string', enum: ['x'.repeat(length)] } },
+    });
+    expect(isOpenAIStrictSchema(withDefinition(119_699))).toBe(true);
+    expect(isOpenAIStrictSchema(withDefinition(119_700))).toBe(false);
+  });
+
+  it('limits the characters of one string enum only above 250 values', () => {
+    const values = (count: number, last: number) => [...Array.from({ length: count - 1 }, (_, i) => `${i}`.padStart(59, 'x')), 'y'.repeat(last)];
+    expect(isOpenAIStrictSchema(object({ a: { type: 'string', enum: values(251, 250) } }))).toBe(true);
+    expect(isOpenAIStrictSchema(object({ a: { type: 'string', enum: values(251, 251) } }))).toBe(false);
+    expect(isOpenAIStrictSchema(object({ a: { type: 'string', enum: values(250, 1_000) } }))).toBe(true);
   });
 
   it('rejects keywords OpenAI strict mode does not support', () => {
@@ -391,7 +433,7 @@ describe('Responses default strictness', () => {
 
   it('refuses a tool without strict that strict mode cannot enforce instead of sending it best effort', () => {
     for (const parameters of [object({ x: {} }), { ...loose, additionalProperties: true },
-      object({ x: { type: 'string', default: 'x' } }), { ...loose, required: ['ghost'] }]) {
+      object({ x: { type: 'string', default: 'x' } }), { ...loose, required: ['ghost'] }, { ...object({ a: { type: 'string' } }), required: ['a', 'a'] }]) {
       for (const to of [CHAT, MESSAGES] as const) refused(RESPONSES, to, { tools: [{ type: 'web_search' }, fn(parameters)] }, 'tools[1].parameters');
       expect(translate(RESPONSES, RESPONSES, { tools: [fn(parameters)] })).toEqual({ tools: [fn(parameters)] });
       expect(translate(RESPONSES, CHAT, { tools: [fn(parameters, false)] }).tools).toEqual([chatTool(parameters, false)]);
@@ -406,6 +448,24 @@ describe('malformed Responses tool parameters', () => {
   it('refuses parameters that are no schema object when strict is omitted, instead of sending an empty strict tool', () => {
     for (const parameters of [[], 'invalid']) {
       for (const to of [CHAT, MESSAGES] as const) refused(RESPONSES, to, { tools: [fn(parameters)] }, 'tools[0].parameters');
+    }
+  });
+
+  it('refuses explicitly strict parameters that are no schema object, keeping native requests and empty tools', () => {
+    const responsesTool = (parameters: unknown) => ({ ...fn(parameters), strict: true });
+    const strictChatTool = (parameters: unknown) => ({ type: 'function', function: { name: 'lookup', parameters, strict: true } });
+    for (const parameters of [[], 'invalid']) {
+      refused(RESPONSES, CHAT, { tools: [responsesTool(parameters)] }, 'tools[0].parameters');
+      refused(CHAT, RESPONSES, { tools: [strictChatTool(parameters)] }, 'tools[0].function.parameters');
+      refused(MESSAGES, CHAT, { tools: [{ name: 'lookup', input_schema: parameters, strict: true }] }, 'tools[0].input_schema');
+      expect(assessSchemaCompatibility({ tools: [responsesTool(parameters)] }, RESPONSES, CHAT)?.message).toBe('A strict tool requires a schema object.');
+      expect(translate(CHAT, CHAT, { tools: [strictChatTool(parameters)] })).toEqual({ tools: [strictChatTool(parameters)] });
+    }
+    // A strict tool without parameters takes no arguments: a closed empty schema every strict target accepts.
+    const empty = { type: 'object', properties: {}, additionalProperties: false, required: [] };
+    for (const parameters of [undefined, null]) {
+      expect(translate(CHAT, RESPONSES, { tools: [strictChatTool(parameters)] }).tools).toEqual([{ type: 'function', name: 'lookup', parameters: empty, strict: true }]);
+      expect(translate(CHAT, MESSAGES, { tools: [strictChatTool(parameters)] }).tools).toEqual([{ name: 'lookup', input_schema: empty, strict: true }]);
     }
   });
 
@@ -634,8 +694,8 @@ describe('refusals', () => {
   });
 
   const delta = (type: 'output_text' | 'refusal', value: string) => responsesEvent({ type: `response.${type}.delta`, output_index: 0, delta: value });
-  const replay = (content: Json[], deltas: string[]) => {
-    const completed = responsesEvent({ type: 'response.completed', response: { ...responsesBody, output: [{ ...responsesBody.output[0], content }] } });
+  const replay = (content: Json[], deltas: string[], terminal = 'response.completed') => {
+    const completed = responsesEvent({ type: terminal, response: { ...responsesBody, output: [{ ...responsesBody.output[0], content }] } });
     return stream(RESPONSES, CHAT, deltas.join('') + completed).events.flatMap((chunk) => {
       const { content: text, refusal } = chunk.choices[0].delta;
       return text ? [['text', text]] : refusal ? [['refusal', refusal]] : [];
@@ -661,6 +721,78 @@ describe('refusals', () => {
     expect(replay([...texts('A'), no, ...texts('B', 'C', 'D')], streamed)).toEqual([...sent, ['text', 'D']]);
     // Nothing was left out: nothing is sent again.
     expect(replay([...texts('A'), no, ...texts('B', 'C')], streamed)).toEqual(sent);
+  });
+
+  it('replays terminal Responses parts in order against what streamed, never repeating or reordering it', () => {
+    const at = (type: 'output_text' | 'refusal', value: string, contentIndex: number) =>
+      responsesEvent({ type: `response.${type}.delta`, output_index: 0, content_index: contentIndex, delta: value });
+    const [a, b] = [delta('output_text', 'A'), delta('output_text', 'B')];
+    // Both text parts streamed, the refusal only in the terminal answer: Chat gets `AB` and the refusal, never `ABB`.
+    const both = [['text', 'A'], ['text', 'B'], ['refusal', 'No']];
+    expect(replay(mixedContent, [at('output_text', 'A', 0), at('output_text', 'B', 2)])).toEqual(both);
+    expect(replay(mixedContent, [a, b])).toEqual(both);
+    for (const terminal of ['response.completed', 'response.incomplete']) {
+      expect(replay(mixedContent, [at('output_text', 'A', 0), at('output_text', 'B', 2)], terminal)).toEqual(both);
+    }
+    // Only the later text streamed: the earlier text cannot go out ahead of it, and is not appended after it.
+    expect(replay(mixedContent, [at('output_text', 'B', 2)])).toEqual([['text', 'B'], ['refusal', 'No']]);
+    // Streamed text that differs from the finished text stays as it went out; nothing after it is guessed at.
+    const texts = [{ type: 'output_text', text: 'A' }, { type: 'output_text', text: 'C' }];
+    expect(replay(texts, [at('output_text', 'A ', 0)])).toEqual([['text', 'A ']]);
+    // A part's missing tail goes out when nothing later has streamed.
+    expect(replay(mixedContent, [at('output_text', 'A', 0), at('refusal', 'N', 1)])).toEqual([['text', 'A'], ['refusal', 'N'], ['refusal', 'o'], ['text', 'B']]);
+  });
+
+  describe('terminal Responses replay whatever the output and content indices', () => {
+    const at = (type: 'output_text' | 'refusal', value: string, outputIndex: number, contentIndex: number) =>
+      responsesEvent({ type: `response.${type}.delta`, output_index: outputIndex, content_index: contentIndex, delta: value });
+    const message = (...content: Json[]) => ({ ...responsesBody.output[0], content });
+    const text = (value: string) => ({ type: 'output_text', text: value });
+    const refusal = (value: string) => ({ type: 'refusal', refusal: value });
+    const reasoning = { type: 'reasoning', id: 'rs_1', summary: [] };
+    const replayOutput = (output: Json[], deltas: string[], to: LlmProtocol = CHAT) =>
+      stream(RESPONSES, to, deltas.join('') + responsesEvent({ type: 'response.completed', response: { ...responsesBody, output } })).events;
+    const sent = (chunks: Json[]) => [chatContent(chunks), chatRefusal(chunks)];
+
+    it('sends a part streamed before the terminal output shifted it once', () => {
+      expect(sent(replayOutput([reasoning, message(text('Hello'))], [at('output_text', 'Hello', 0, 0)]))).toEqual(['Hello', '']);
+      expect(sent(replayOutput([reasoning, message(refusal('No'))], [at('refusal', 'No', 0, 0)]))).toEqual(['', 'No']);
+    });
+
+    it('completes a part the terminal output moved to an earlier index', () => {
+      expect(sent(replayOutput([message(text('AB'))], [at('output_text', 'A', 1, 0)]))).toEqual(['AB', '']);
+    });
+
+    it('sends parts streamed at one content index once', () => {
+      expect(sent(replayOutput([message(text('A'), text('B'))], [at('output_text', 'A', 0, 0), at('output_text', 'B', 0, 0)]))).toEqual(['AB', '']);
+    });
+
+    it('ignores empty deltas, losing no text and inventing no refusal', () => {
+      expect(sent(replayOutput([message(text('AA2'), text('B'))], [at('output_text', 'A', 0, 0), at('output_text', '', 0, 1)]))).toEqual(['AA2B', '']);
+      expect(sent(replayOutput([message(text('A')), message(text('B'))], [at('output_text', '', 1, 0)]))).toEqual(['AB', '']);
+      const deltas = [at('refusal', '', 0, 0), at('output_text', 'Hi', 0, 1)];
+      expect(sent(replayOutput([message(text('Hi'))], deltas))).toEqual(['Hi', '']);
+      const messages = replayOutput([message(text('Hi'))], deltas, MESSAGES);
+      expect(messages.map((event) => event.delta?.text ?? '').join('')).toBe('Hi');
+      expect(stopReason(messages)).toBe('end_turn');
+    });
+
+    it('keeps whitespace parts of JSON split across parts', () => {
+      const split = message(text('{"city":"New'), text(' '), text('York"}'));
+      expect(sent(replayOutput([split], []))).toEqual(['{"city":"New York"}', '']);
+      expect(sent(replayOutput([split], [at('output_text', '{"city":"New', 0, 0)]))).toEqual(['{"city":"New York"}', '']);
+    });
+  });
+
+  it('joins adjacent buffered Responses parts as they are, and falls back to output_text only without message content', () => {
+    const split = [{ type: 'output_text', text: '{"a":"x' }, { type: 'output_text', text: 'y"}' }];
+    const body = (output: Json[], outputText = '') => ({ ...responsesBody, output, output_text: outputText });
+    const message = (content: Json[]) => ({ ...responsesBody.output[0], content });
+    expect(answer(RESPONSES, CHAT, body([message(split)])).json.choices[0].message.content).toBe('{"a":"xy"}');
+    expect(answer(RESPONSES, MESSAGES, body([message(split)])).json.content).toEqual([{ type: 'text', text: '{"a":"xy"}' }]);
+    expect(answer(RESPONSES, CHAT, body([], '{"a":1}')).json.choices[0].message.content).toBe('{"a":1}');
+    expect(answer(RESPONSES, CHAT, body([message([{ type: 'output_text', text: 'Hi' }])], 'Hi')).json.choices[0].message.content).toBe('Hi');
+    expect(answer(RESPONSES, CHAT, body(responsesBody.output, 'Other')).json.choices[0].message).toMatchObject({ content: null, refusal: REFUSAL });
   });
 
   it('keeps a refusal out of Responses output_text, buffered and streamed', () => {

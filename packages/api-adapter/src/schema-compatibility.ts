@@ -23,10 +23,23 @@ export function assessSchemaCompatibility(
   from: ServiceApiProtocol,
   to: ServiceApiProtocol,
 ): SchemaProblem | null {
-  if (from === to || (to !== CHAT && to !== RESPONSES && to !== MESSAGES)) return null;
-  if (!body.tools && !body.response_format && !body.text && !body.output_config && !body.output_format) return null;
+  return createSchemaCompatibilityChecker(body, from)(to);
+}
+
+/** `assessSchemaCompatibility` for one request against several targets, normalizing it at most once. */
+export function createSchemaCompatibilityChecker(
+  body: Record<string, unknown>,
+  from: ServiceApiProtocol,
+): (to: ServiceApiProtocol) => SchemaProblem | null {
   const normalize = REQUEST_NORMALIZERS[from];
-  return normalize ? assessCanonicalSchemas(body, normalize(body), from, to) : null;
+  let normalized: CanonicalLlmRequest | undefined;
+  return (to) => {
+    if (from === to || (to !== CHAT && to !== RESPONSES && to !== MESSAGES)) return null;
+    if (!body.tools && !body.response_format && !body.text && !body.output_config && !body.output_format) return null;
+    if (!normalize) return null;
+    normalized ??= normalize(body);
+    return assessCanonicalSchemas(body, normalized, from, to);
+  };
 }
 
 /** Shared by routing and transformRequest, which has already normalized the request. */
@@ -53,10 +66,16 @@ export function assessCanonicalSchemas(
       return { param: from === CHAT ? 'response_format' : 'text.format', message: 'Strict JSON output requires a schema object.' };
     }
   }
-  // Responses enforces an omitted `strict` and never falls back to best effort.
+  const toolField = from === CHAT ? 'function.parameters' : from === RESPONSES ? 'parameters' : 'input_schema';
+  // A strict tool is never sent with an empty schema in place of one strict mode cannot read or enforce.
   for (const tool of request.tools ?? []) {
     if (tool.strictIncompatible) {
-      return { param: `tools[${tool.sourceIndex}].parameters`, message: 'Responses makes this tool strict by default, and strict mode cannot enforce its schema.' };
+      return {
+        param: `tools[${tool.sourceIndex}].${toolField}`,
+        message: tool.strictIncompatible === 'default'
+          ? 'Responses makes this tool strict by default, and strict mode cannot enforce its schema.'
+          : 'A strict tool requires a schema object.',
+      };
     }
   }
   // Both OpenAI endpoints use the same schema dialect. Keep even unfamiliar keywords intact.
@@ -90,9 +109,8 @@ export function assessCanonicalSchemas(
     if (problem) return problem;
   }
   for (const tool of request.tools ?? []) {
-    const field = from === CHAT ? 'function.parameters' : from === RESPONSES ? 'parameters' : 'input_schema';
     const schema = to === MESSAGES ? messagesToolSchema(tool.parameters) : tool.parameters;
-    const param = `tools[${tool.sourceIndex}].${field}`;
+    const param = `tools[${tool.sourceIndex}].${toolField}`;
     if (to === MESSAGES && schema.type !== 'object') {
       return { param, message: 'Anthropic Messages requires an object schema for tool inputs.' };
     }

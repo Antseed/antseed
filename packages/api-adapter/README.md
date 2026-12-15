@@ -179,7 +179,7 @@ transformRequest(request, { from, to, streamRequested, chatCacheControl }): Serv
 assessSchemaCompatibility(body, from, to): { param, message } | null
 ```
 
-Tells the two apart, and lets a router skip such a target before it translates: it names the request field the target cannot enforce and why, or returns `null` when the schemas carry over. A same-protocol request is never checked.
+Tells the two apart, and lets a router skip such a target before it translates: it names the request field the target cannot enforce and why, or returns `null` when the schemas carry over. A same-protocol request is never checked. `createSchemaCompatibilityChecker(body, from)` returns the same check as a function of `to`, for a router that tries several targets: it reads the request at most once.
 
 `chatCacheControl` is off by default. When set to `true` for an `openai-chat-completions` target, it keeps the Anthropic-style `cache_control: { type: 'ephemeral' }` breakpoints the client declared (including request-level `cache_control` and validated `ttl` of `'5m'` or `'1h'`; any other `ttl` value is omitted) on the exact system blocks, message content parts, tool results, and tool definitions without synthesizing new ones. A marked tool call with no text beside it is not carried (Chat Completions has no place for it). Strict OpenAI-compatible upstreams may reject `cache_control` or content-part arrays on text-only `system`, `assistant`, or `tool` messages, and the adapter does not retry without them.
 

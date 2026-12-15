@@ -11,6 +11,7 @@ import {
 import {
   emitResponsesContentDelta,
   emitResponsesContentDone,
+  responsesMessagePart,
   encodeJson,
   encodeText,
   endedWithoutAnswer,
@@ -338,7 +339,7 @@ function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
         const location = { output_index: outputIndex, item_id: outputItem.id, content_index: contentIndex };
         const [kind, field] = part.type === 'refusal' ? ['refusal', 'refusal'] as const : ['output_text', 'text'] as const;
         const value = part[field];
-        pushEvent('response.content_part.added', { ...location, part: { ...part, [field]: '' } });
+        pushEvent('response.content_part.added', { ...location, part: responsesMessagePart(kind, '') });
         emitResponsesContentDelta(pushEvent, location, kind, typeof value === 'string' ? value : '');
         emitResponsesContentDone(pushEvent, location, part);
       }

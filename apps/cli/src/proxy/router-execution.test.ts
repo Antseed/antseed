@@ -3,7 +3,7 @@ import test from 'node:test'
 import { DEFAULT_MODEL_ROUTING_PREFERENCES, type PeerInfo, type SerializedHttpRequest } from '@antseed/node'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { RouterCannotRankError } from '@antseed/router-core'
-import { eligibleRouterCandidates, executeRouterSelection, requestForRecommendation, resolveRouterRecommendations, RoutingModelsCache } from './router-execution.js'
+import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, resolveRouterRecommendations, RoutingModelsCache } from './router-execution.js'
 import { createSchemaProblemLookup } from './routing.js'
 
 const peer = {
@@ -15,7 +15,7 @@ const request: SerializedHttpRequest = {
   requestId: 'original', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' },
   body: Buffer.from(JSON.stringify({ model: 'antseed', messages: [{ role: 'user', content: 'Hello' }], stream: true })),
 }
-const candidates = () => eligibleRouterCandidates(request, [peer], [], null, () => true)
+const candidates = () => eligibleRouterCandidates(request, [peer], [], null, () => true).candidates
 
 const listAll = async () => [{ id: 'model-a' }, { id: 'model-b' }]
 const routingService = { peerId: peer.peerId, provider: 'routing-vendor', serviceId: 'route' }
@@ -84,6 +84,21 @@ test('router model lists restrict candidates, are cached, and refresh once after
   const callsBefore = listCalls
   await assert.rejects(executeRouterSelection({ ...args, modelsCache: fresh }), /can be ranked by this router/)
   assert.equal(listCalls, callsBefore)
+})
+
+test('a model list refreshed after a 422 stays cached when it leaves nothing to rank', async () => {
+  let listCalls = 0
+  const client: ModelRoutingClientApi = {
+    async listModels() { listCalls++; return [{ id: listCalls === 1 ? 'model-a' : 'model-z' }] },
+    async selectRoute() { throw new RouterCannotRankError('cannot rank') },
+  }
+  const args = { node: unusedNode, client, request, modelsCache: new RoutingModelsCache(), peers: [peer], candidates: candidates(),
+    conversationKey: null, signal: new AbortController().signal, selection: routerSelection }
+  await assert.rejects(executeRouterSelection(args), NoEligibleCandidatesError)
+  assert.equal(listCalls, 2)
+  // The refreshed list is not at fault: it is reused, not fetched again.
+  await assert.rejects(executeRouterSelection(args), /can be ranked by this router/)
+  assert.equal(listCalls, 2)
 })
 
 test('a * entry with maxPricing sends only candidates within the limit', async () => {
@@ -233,38 +248,105 @@ test('routing purchases cannot substitute a different routing-service peer', asy
 })
 
 test('candidate construction enforces buyer restrictions and required parameters', () => {
-  assert.equal(eligibleRouterCandidates(request, [peer], [], null, () => false).length, 0)
-  assert.equal(eligibleRouterCandidates(request, [peer], ['tools'], null, () => true).length, 0)
+  assert.equal(eligibleRouterCandidates(request, [peer], [], null, () => false).candidates.length, 0)
+  assert.equal(eligibleRouterCandidates(request, [peer], ['tools'], null, () => true).candidates.length, 0)
 })
 
-test('candidate construction drops a seller whose translation would refuse the request schema', () => {
-  const messagesPeer = { ...peer, providerServiceApiProtocols: { openai: { services: { 'model-a': ['anthropic-messages'] } } } } as PeerInfo
-  const requestBody = { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }], response_format: { type: 'json_object' } }
-  const schemaProblemFor = createSchemaProblemLookup('openai-chat-completions', requestBody)
-  const problems: string[] = []
-  const onSchemaProblem = (problem: { param: string }) => { problems.push(problem.param) }
-  assert.equal(eligibleRouterCandidates(request, [messagesPeer], [], null, () => true).length, 1)
-  assert.equal(eligibleRouterCandidates(request, [messagesPeer], [], null, () => true, { schemaProblemFor, onSchemaProblem }).length, 0)
-  assert.deepEqual(problems, ['response_format'])
-  // An offer the buyer's policy or the model allow list rules out reports nothing.
-  eligibleRouterCandidates(request, [messagesPeer], [], null, () => false, { schemaProblemFor, onSchemaProblem })
-  eligibleRouterCandidates(request, [messagesPeer], [], null, () => true, { schemaProblemFor, onSchemaProblem, allowedModels: [{ provider: 'openai', serviceId: 'model-z' }] })
-  assert.deepEqual(problems, ['response_format'])
-  // A seller that speaks the request's own protocol takes it natively.
-  assert.equal(eligibleRouterCandidates(request, [peer], [], null, () => true, { schemaProblemFor, onSchemaProblem }).length, 1)
-  assert.deepEqual(problems, ['response_format'])
+const messagesPeer = { ...peer, peerId: 'b'.repeat(40) as PeerInfo['peerId'], providerServiceApiProtocols: { openai: { services: { 'model-a': ['anthropic-messages'] } } } } as PeerInfo
+const jsonModeLookup = () => createSchemaProblemLookup('openai-chat-completions',
+  { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }], response_format: { type: 'json_object' } })
+
+test('candidate construction sets aside a seller whose translation would refuse the request schema', () => {
+  const schemaProblemFor = jsonModeLookup()
+  assert.equal(eligibleRouterCandidates(request, [messagesPeer], [], null, () => true).candidates.length, 1)
+  const { candidates: kept, schemaRejected } = eligibleRouterCandidates(request, [messagesPeer], [], null, () => true, { schemaProblemFor })
+  assert.equal(kept.length, 0)
+  assert.deepEqual(schemaRejected.map(({ candidate, problem }) => [candidate.serviceId, problem.param]), [['model-a', 'response_format']])
+  // The policy check judges the protocol the route sends on, and an offer it rules out is not set aside either.
+  const targets: unknown[] = []
+  assert.deepEqual(eligibleRouterCandidates(request, [messagesPeer], [], null, (_request, _peer, target) => { targets.push(target); return false }, { schemaProblemFor }),
+    { candidates: [], schemaRejected: [] })
+  assert.deepEqual(targets, ['anthropic-messages'])
+  // A seller that speaks the request's own protocol takes it natively, and is never also set aside.
+  const both = eligibleRouterCandidates(request, [peer, messagesPeer], [], null, () => true, { schemaProblemFor })
+  assert.deepEqual([both.candidates.map(candidate => candidate.peerId), both.schemaRejected.length], [[peer.peerId], 1])
+  assert.equal(eligibleRouterCandidates(request, [peer], [], null, () => true, { schemaProblemFor }).schemaRejected.length, 0)
+})
+
+test('a seller the schemas rule out never lowers the trust of one that takes them', () => {
+  // B advertises a cached-input price, which A lacks; only A can keep the request's schemas.
+  const cachedB = {
+    ...messagesPeer,
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0.5 } } } },
+  } as PeerInfo
+  const found = eligibleRouterCandidates(request, [peer, cachedB], [], DEFAULT_MODEL_ROUTING_PREFERENCES, () => true, { schemaProblemFor: jsonModeLookup() })
+  assert.deepEqual(found.candidates.map(candidate => candidate.peerId), [peer.peerId])
+  assert.deepEqual(found.schemaRejected.map(({ candidate }) => candidate.peerId), [cachedB.peerId])
+  // Without the schemas both compete, and A's missing cached price counts against it as in automatic routing.
+  assert.deepEqual(eligibleRouterCandidates(request, [peer, cachedB], [], DEFAULT_MODEL_ROUTING_PREFERENCES, () => true).candidates.map(candidate => candidate.peerId), [cachedB.peerId])
+})
+
+test('an alias the schemas move to another offer of the seller keeps its trust, and its cheaper alias is still blamed', async () => {
+  // One seller: a cheaper Messages name with a cached-input price, and a dearer Chat name without one.
+  const aliasPeer = {
+    ...peer,
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: {
+      'glm-5-3': { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0.5 },
+      'glm-5.3': { inputUsdPerMillion: 3, outputUsdPerMillion: 4 },
+    } } },
+    providerServiceApiProtocols: { openai: { services: { 'glm-5-3': ['anthropic-messages'], 'glm-5.3': ['openai-chat-completions'] } } },
+  } as PeerInfo
+  const found = eligibleRouterCandidates(request, [aliasPeer], [], DEFAULT_MODEL_ROUTING_PREFERENCES, () => true, { schemaProblemFor: jsonModeLookup() })
+  // The Messages name's cached price does not push the Chat name below the trust minimum.
+  assert.deepEqual(found.candidates.map(candidate => candidate.serviceId), ['glm-5.3'])
+  assert.deepEqual(found.schemaRejected.map(({ candidate, problem }) => [candidate.serviceId, problem.param]), [['glm-5-3', 'response_format']])
+  // A router price limit only the cheaper name meets: the schemas are to blame, before any paid ranking.
+  let ranked = 0
+  const client: ModelRoutingClientApi = {
+    listModels: async () => [{ id: '*', maxPricing: { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 1, outputUsdPerMillion: 2 } }],
+    async selectRoute() { ranked++; return [] },
+  }
+  const error = await executeRouterSelection({
+    node: unusedNode, client, request, peers: [aliasPeer], candidates: found.candidates, schemaRejected: found.schemaRejected,
+    conversationKey: null, signal: new AbortController().signal, selection: routerSelection,
+  }).then(() => null, (reason: unknown) => reason)
+  assert.ok(error instanceof NoEligibleCandidatesError)
+  assert.equal(error.schemaProblem?.param, 'response_format')
+  assert.equal(ranked, 0)
+})
+
+test('the schemas are blamed only for a destination the router could otherwise rank, before any paid ranking', async () => {
+  let ranked = 0
+  const rejected = { candidate: { ...candidates()[0]!, peer: messagesPeer, peerId: messagesPeer.peerId }, problem: { param: 'response_format', message: 'No.' } }
+  const run = async (catalog: Array<{ id: string; maxPricing?: { inputUsdPerMillion: number; outputUsdPerMillion: number } }>, allowedModels?: Array<{ provider: string; serviceId: string }>) => {
+    const client: ModelRoutingClientApi = { listModels: async () => catalog, async selectRoute() { ranked++; return [] } }
+    const error = await executeRouterSelection({
+      node: unusedNode, client, request, peers: [peer], candidates: [], schemaRejected: [rejected], conversationKey: null,
+      signal: new AbortController().signal, selection: { ...routerSelection, ...(allowedModels ? { allowedModels } : {}) },
+    }).then(() => null, (reason: unknown) => reason)
+    assert.ok(error instanceof NoEligibleCandidatesError)
+    return error.schemaProblem?.param ?? error.message
+  }
+  assert.equal(await run([{ id: 'model-a' }]), 'response_format')
+  assert.equal(await run([{ id: '*' }]), 'response_format')
+  // Absent from the catalog, above its price limit or outside the model allow list: the schemas are not at fault.
+  assert.match(await run([{ id: 'model-z' }]), /can be ranked by this router/)
+  assert.match(await run([{ id: 'model-a', maxPricing: { inputUsdPerMillion: 0.5, outputUsdPerMillion: 0.5 } }]), /can be ranked by this router/)
+  assert.match(await run([{ id: '*', maxPricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } }]), /can be ranked by this router/)
+  assert.match(await run([{ id: 'model-a' }], [{ provider: 'openai', serviceId: 'model-z' }]), /model allow list/)
+  assert.equal(ranked, 0)
 })
 
 test('candidate construction applies buyer routing preferences like automatic routing', () => {
   // The default preferences (min trust 60) keep a reputable seller: its reputation is read from the peer.
-  assert.equal(eligibleRouterCandidates(request, [peer], [], DEFAULT_MODEL_ROUTING_PREFERENCES, () => true).length, 1)
+  assert.equal(eligibleRouterCandidates(request, [peer], [], DEFAULT_MODEL_ROUTING_PREFERENCES, () => true).candidates.length, 1)
   // Trust below the minimum, a block list and an allow list exclude.
-  assert.equal(eligibleRouterCandidates(request, [peer], [], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, minTrustScore: 95 }, () => true).length, 0)
-  assert.equal(eligibleRouterCandidates(request, [{ ...peer, reputationScore: undefined } as PeerInfo], [], DEFAULT_MODEL_ROUTING_PREFERENCES, () => true).length, 0)
-  assert.equal(eligibleRouterCandidates(request, [peer], [], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, blockedPeerIds: [peer.peerId] }, () => true).length, 0)
-  assert.equal(eligibleRouterCandidates(request, [peer], [], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, allowedPeerIds: ['b'.repeat(40)] }, () => true).length, 0)
+  assert.equal(eligibleRouterCandidates(request, [peer], [], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, minTrustScore: 95 }, () => true).candidates.length, 0)
+  assert.equal(eligibleRouterCandidates(request, [{ ...peer, reputationScore: undefined } as PeerInfo], [], DEFAULT_MODEL_ROUTING_PREFERENCES, () => true).candidates.length, 0)
+  assert.equal(eligibleRouterCandidates(request, [peer], [], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, blockedPeerIds: [peer.peerId] }, () => true).candidates.length, 0)
+  assert.equal(eligibleRouterCandidates(request, [peer], [], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, allowedPeerIds: ['b'.repeat(40)] }, () => true).candidates.length, 0)
   // The soft input-price limit only ranks automatic routing; it never excludes a router candidate.
-  assert.equal(eligibleRouterCandidates(request, [peer], [], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, maxInputUsdPerMillion: 0.5 }, () => true).length, 1)
+  assert.equal(eligibleRouterCandidates(request, [peer], [], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, maxInputUsdPerMillion: 0.5 }, () => true).candidates.length, 1)
 })
 
 test('a live DIFF verdict drops a router candidate below the trust minimum, per service', () => {
@@ -278,10 +360,10 @@ test('a live DIFF verdict drops a router candidate below the trust minimum, per 
     } } },
     providerServiceApiProtocols: { openai: { services: { 'model-a': ['openai-chat-completions'], 'model-b': ['openai-chat-completions'] } } },
   } as PeerInfo
-  const kept = eligibleRouterCandidates(request, [diffPeer], [], DEFAULT_MODEL_ROUTING_PREFERENCES, () => true)
+  const kept = eligibleRouterCandidates(request, [diffPeer], [], DEFAULT_MODEL_ROUTING_PREFERENCES, () => true).candidates
   assert.deepEqual(kept.map(candidate => candidate.serviceId), ['model-b'])
   // Without preferences there is no trust minimum, so the DIFF service stays listed.
-  assert.equal(eligibleRouterCandidates(request, [diffPeer], [], null, () => true).length, 2)
+  assert.equal(eligibleRouterCandidates(request, [diffPeer], [], null, () => true).candidates.length, 2)
 })
 
 test('a router candidate is judged by the DIFF verdict of the service it resolves to, not its alias', () => {
@@ -294,7 +376,7 @@ test('a router candidate is judged by the DIFF verdict of the service it resolve
     providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: Object.fromEntries(services.map(id => [id, { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }])) } },
     providerServiceApiProtocols: { openai: { services: Object.fromEntries(services.map(id => [id, ['openai-chat-completions']])) } },
   } as PeerInfo
-  assert.deepEqual(eligibleRouterCandidates(request, [aliased], [], DEFAULT_MODEL_ROUTING_PREFERENCES, () => true), [])
+  assert.deepEqual(eligibleRouterCandidates(request, [aliased], [], DEFAULT_MODEL_ROUTING_PREFERENCES, () => true).candidates, [])
 })
 
 test('routing purchases are registered before dispatch with their own request ID', async () => {
@@ -341,7 +423,7 @@ test('one seller advertising a model under several names is sent to the router o
     providerServiceApiProtocols: { openai: { services: Object.fromEntries(['glm-5.3', 'glm-5-3', 'z-ai-glm-5-3'].map(id => [id, ['openai-chat-completions']])) } },
   } as PeerInfo
   const other = { ...aliased, peerId: 'b'.repeat(40) as PeerInfo['peerId'] } as PeerInfo
-  const found = eligibleRouterCandidates(request, [aliased, other], [], null, () => true)
+  const found = eligibleRouterCandidates(request, [aliased, other], [], null, () => true).candidates
   assert.deepEqual(found.map(candidate => [candidate.peerId, candidate.provider, candidate.serviceId, candidate.inputUsdPerMillion]), [
     [aliased.peerId, 'openai', 'glm-5-3', 1],
     [other.peerId, 'openai', 'glm-5-3', 1],

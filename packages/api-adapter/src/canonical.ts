@@ -19,6 +19,7 @@ import {
   parseJsonSafe,
   reasoningUsageFields,
   responsesContentParts,
+  responsesMessagePart,
   responsesEndTurn,
   responsesReasoningTextFor,
   toStringContent,
@@ -32,8 +33,8 @@ export interface CanonicalFunctionTool {
   description?: string;
   parameters: Record<string, unknown>;
   strict?: boolean;
-  /** A Responses tool left `strict` to its default (on), but strict mode cannot enforce its schema. */
-  strictIncompatible?: boolean;
+  /** Why a strict tool's parameters cannot be enforced: Responses made it strict by default, or its explicitly strict parameters are no schema object. */
+  strictIncompatible?: 'default' | 'unreadable';
   /** Position in the request's own tools, for field errors after unsupported tools were skipped. */
   sourceIndex: number;
 }
@@ -1144,6 +1145,11 @@ export function normalizeOpenAIResponsesResponseBody(
     }
   }
 
+  // `output_text` stands in only for a response that lists no message text or refusal, as in a stream.
+  if (!output.some((item) => item.type === 'text' || item.type === 'refusal') && typeof body.output_text === 'string' && body.output_text.length > 0) {
+    output.push({ type: 'text', text: body.output_text });
+  }
+
   const usage = extractReportedUsage(body, 'openai-responses');
   const stopReason = openAIResponsesStopReason(body, output.some((item) => item.type === 'function_call'));
   return { id, model, output, stopReason, ...(body.status === 'incomplete' ? { incomplete: true } : {}), usage };
@@ -1237,8 +1243,8 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
   const output: unknown[] = [];
   const phase = response.output
     .find((item): item is Extract<CanonicalOutputItem, { type: 'text' }> => item.type === 'text' && item.phase !== undefined)?.phase;
-  // Neighbors of one kind are joined as they are, as Chat joins them, so text that resumes after a refusal keeps its place.
-  const parts = responsesContentParts(response.output, '');
+  // Neighbors of one kind are joined, as Chat joins them, so text that resumes after a refusal keeps its place.
+  const parts = responsesContentParts(response.output);
   const ending = openAIResponsesEnding(response.stopReason, parts.some((part) => part.type === 'refusal'));
   // The item the answer was writing when it ended.
   const last = response.output.at(-1);
@@ -1253,7 +1259,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
       id: openAIResponsesMessageId(response.id),
       role: 'assistant',
       status: openAIResponsesItemStatus(ending, last?.type === 'text' || last?.type === 'refusal'),
-      content: parts.map((part) => (part.type === 'text' ? { type: 'output_text', text: part.text, annotations: [] } : part)),
+      content: parts.map((part) => (part.type === 'text' ? responsesMessagePart('output_text', part.text) : responsesMessagePart('refusal', part.refusal))),
       ...(phase ? { phase } : {}),
     });
   }
@@ -1816,10 +1822,25 @@ function normalizeFunctionToolFields(
   raw: Record<string, unknown>,
   parameters: unknown,
   sourceIndex: number,
+  strictByDefault = false,
 ): CanonicalFunctionTool {
   const entry: CanonicalFunctionTool = { name, parameters: toolParameters(parameters), sourceIndex };
   if (typeof raw.description === 'string' && raw.description.length > 0) entry.description = raw.description;
   if (typeof raw.strict === 'boolean') entry.strict = raw.strict;
+  const absent = parameters === undefined || parameters === null;
+  // Parameters that are no schema object are refused for a strict tool, not replaced by the empty schema of a tool without any.
+  const readable = absent || isSchemaObject(parameters);
+  if (entry.strict === undefined && strictByDefault) {
+    // Responses defaults `strict` to on and makes the schema strict itself; it never falls back to best effort.
+    const strictSchema = readable ? normalizeResponsesStrictSchema(entry.parameters) : null;
+    entry.strict = true;
+    if (strictSchema) entry.parameters = strictSchema;
+    else entry.strictIncompatible = 'default';
+  } else if (entry.strict === true) {
+    if (!readable) entry.strictIncompatible = 'unreadable';
+    // A strict tool without parameters takes no arguments, in the closed schema strict mode requires.
+    else if (absent) entry.parameters = { type: 'object', properties: {}, additionalProperties: false, required: [] };
+  }
   return entry;
 }
 
@@ -1871,17 +1892,7 @@ function normalizeResponsesTools(tools: unknown[]): CanonicalFunctionTool[] | un
     if (!raw || typeof raw !== 'object') continue;
     const tool = raw as Record<string, unknown>;
     if (tool.type !== 'function' || typeof tool.name !== 'string' || tool.name.length === 0) continue;
-    const entry = normalizeFunctionToolFields(tool.name, tool, tool.parameters, sourceIndex);
-    // Responses defaults `strict` to on and makes the schema strict itself; it never falls back to best effort.
-    if (entry.strict === undefined) {
-      // Parameters that are no schema object are refused, not replaced by the empty schema of a tool without any.
-      const readable = tool.parameters === undefined || tool.parameters === null || isSchemaObject(tool.parameters);
-      const strictSchema = readable ? normalizeResponsesStrictSchema(entry.parameters) : null;
-      entry.strict = true;
-      if (strictSchema) entry.parameters = strictSchema;
-      else entry.strictIncompatible = true;
-    }
-    out.push(entry);
+    out.push(normalizeFunctionToolFields(tool.name, tool, tool.parameters, sourceIndex, true));
   }
   return out.length > 0 ? out : undefined;
 }

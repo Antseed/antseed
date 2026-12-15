@@ -14,7 +14,7 @@ import {
 } from '@antseed/node'
 import { canonicalModelKey } from '@antseed/node/model-identity'
 import {
-  assessSchemaCompatibility,
+  createSchemaCompatibilityChecker,
   extractRequestBodyFields,
   inferProviderDefaultServiceApiProtocols,
   isNativeVideoProtocol,
@@ -111,10 +111,10 @@ export function createSchemaProblemLookup(
   requestBody: Record<string, unknown> | null | undefined,
 ): SchemaProblemLookup | undefined {
   if (!requestProtocol || !requestBody) return undefined
+  const check = createSchemaCompatibilityChecker(requestBody, requestProtocol)
   const problems = new Map<ServiceApiProtocol, SchemaProblem | null>()
   return (target) => {
-    if (target === requestProtocol) return null
-    if (!problems.has(target)) problems.set(target, assessSchemaCompatibility(requestBody, requestProtocol, target))
+    if (!problems.has(target)) problems.set(target, check(target))
     return problems.get(target) ?? null
   }
 }
@@ -321,26 +321,6 @@ export function findFailingServiceRoutes(
     }
   }
   return routes
-}
-
-/**
- * Why `peer` has no route for this request only because of its schemas: without
- * them it would be routed, but the translation it needs would refuse them.
- */
-export function findSchemaCompatibilityProblem(
-  peer: PeerInfo,
-  requestProtocol: ServiceApiProtocol | null,
-  requestedService: string,
-  explicitProvider: string | null,
-  options: RoutePlanOptions,
-): SchemaProblem | null {
-  const { schemaProblemFor, requiredParameters = [] } = options
-  if (!schemaProblemFor) return null
-  const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { ...options, schemaProblemFor: undefined })
-  // Automatic routing counts only an offer of the requested model, never a protocol-only legacy plan.
-  if (!plan?.selection || !plan.serviceId) return null
-  if (findMissingRouteParameters(peer, plan, plan.serviceId, requiredParameters).length > 0) return null
-  return schemaProblemFor(plan.selection.targetProtocol)
 }
 
 /**

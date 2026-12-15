@@ -1,5 +1,5 @@
 export {
-  assessSchemaCompatibility,
+  createSchemaCompatibilityChecker,
   createStreamingAdapter,
   detectRequestServiceApiProtocol,
   extractRequestBodyFields,

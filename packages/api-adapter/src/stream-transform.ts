@@ -30,8 +30,9 @@ import {
   reasoningUsageFields,
   responsesContentParts,
   responsesEndTurn,
+  responsesMessagePart,
   type ReportedUsage,
-  type ResponsesContentPart,
+  type ResponsesMessagePart,
 } from './utils.js';
 
 export interface ServiceApiStreamTransformOptions {
@@ -268,22 +269,20 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
   let newThinkingBlock = false;
   // Messages names a refusal only by its stop reason, after the refused text. For a JSON client the
   // text waits for it, so refusal prose never reaches the answer the client parses.
-  let holdText = options.structuredOutput;
-  let heldTextStarted = false;
-  const heldText: string[] = [];
-  let hasHeldText = false;
+  let held: { started: boolean; deltas: string[]; hasText: boolean } | null = options.structuredOutput
+    ? { started: false, deltas: [], hasText: false }
+    : null;
 
   const releaseText = (emitted: CanonicalStreamEvent[], refused: boolean): void => {
-    if (!holdText) return;
-    holdText = false;
+    const pending = held;
+    held = null;
+    if (!pending) return;
     if (refused) {
-      for (const delta of heldText) if (delta.length > 0) emitted.push({ type: 'refusal_delta', delta });
+      for (const delta of pending.deltas) if (delta.length > 0) emitted.push({ type: 'refusal_delta', delta });
     } else {
-      if (heldTextStarted) emitted.push({ type: 'text_start' });
-      for (const delta of heldText) emitted.push({ type: 'text_delta', delta });
+      if (pending.started) emitted.push({ type: 'text_start' });
+      for (const delta of pending.deltas) emitted.push({ type: 'text_delta', delta });
     }
-    heldText.length = 0;
-    hasHeldText = false;
   };
 
   const toolIndexForBlock = (blockIndex: number): number => {
@@ -352,7 +351,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
             : {};
           if (block.type === 'text') {
             emitStart(emitted);
-            if (holdText) heldTextStarted = true;
+            if (held) held.started = true;
             else emitted.push({ type: 'text_start' });
           }
           if (block.type === 'thinking') newThinkingBlock = thoughtsSent;
@@ -378,7 +377,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
             emitStart(emitted);
             // Thinking after held text would jump ahead of it: dropped, as it is once text is out.
-            if (delta.thinking.length > 0 && !hasHeldText) {
+            if (delta.thinking.length > 0 && !held?.hasText) {
               emitted.push({ type: 'reasoning_delta', delta: newThinkingBlock ? `\n${delta.thinking}` : delta.thinking });
               thoughtsSent = true;
               newThinkingBlock = false;
@@ -387,9 +386,9 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           }
           if (delta.type === 'text_delta' && typeof delta.text === 'string') {
             emitStart(emitted);
-            if (holdText) {
-              heldText.push(delta.text);
-              hasHeldText ||= delta.text.length > 0;
+            if (held) {
+              held.deltas.push(delta.text);
+              held.hasText ||= delta.text.length > 0;
             } else emitted.push({ type: 'text_delta', delta: delta.text });
             continue;
           }
@@ -457,8 +456,8 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
   let responseModel = options.fallbackModel ?? 'unknown';
   let usage: ReportedUsage = ZERO_USAGE;
   let responseStarted = false;
-  // The text and refusals streamed so far, in order, with neighbors of one kind joined.
-  const streamed: AnswerDelta[] = [];
+  // The text and refusals streamed so far, per kind.
+  const sent: Record<AnswerDelta['type'], string> = { text_delta: '', refusal_delta: '' };
   const doneItems = new Map<number, Record<string, unknown>>();
   const toolOutputIndexes = new Map<number, number>();
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
@@ -514,11 +513,10 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
 
         if (type === 'response.output_text.delta' || type === 'response.refusal.delta') {
           emitStart(emitted);
-          if (typeof data.delta === 'string') {
+          // An empty delta carries nothing: it neither counts as streamed nor marks a refusal.
+          if (typeof data.delta === 'string' && data.delta.length > 0) {
             const answer: AnswerDelta = { type: type === 'response.refusal.delta' ? 'refusal_delta' : 'text_delta', delta: data.delta };
-            const last = streamed.at(-1);
-            if (last?.type === answer.type) last.delta += answer.delta;
-            else streamed.push({ ...answer });
+            sent[answer.type] += answer.delta;
             emitted.push(answer);
           }
           continue;
@@ -572,12 +570,13 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           if (typeof response.id === 'string') responseId = response.id;
           if (typeof response.model === 'string') responseModel = response.model;
           usage = mergeUsage(usage, extractReportedUsage({ usage: response.usage }, 'openai-responses'));
-          const terminalOutput = Array.isArray(response.output) && response.output.length > 0
-            ? response.output
-            : [...doneItems.entries()].sort((a, b) => a[0] - b[0]).map(([, item]) => item);
+          // Each item with its output index.
+          const terminalOutput: Array<[number, unknown]> = Array.isArray(response.output) && response.output.length > 0
+            ? [...response.output.entries()]
+            : [...doneItems.entries()].sort((a, b) => a[0] - b[0]);
           emitStart(emitted);
           // Text and refusals the stream left out come from the terminal response, in its order.
-          emitted.push(...unstreamedParts(extractCompletedResponseParts({ ...response, output: terminalOutput }), streamed));
+          emitted.push(...unstreamedInOrder(completedAnswerParts(terminalOutput, response.output_text), sent));
           emitCompletedResponseOutput(terminalOutput, toolCalls, toolOutputIndexes, emitted);
           const terminalResponse = type === 'response.incomplete'
             ? { ...response, status: 'incomplete' }
@@ -1018,12 +1017,8 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   };
   // The finished message and tool calls, in output_index order, each with its status for how the answer ended.
   type ItemStatus = 'completed' | 'incomplete';
-  type MessagePart = { type: 'output_text'; text: string; annotations: unknown[] } | { type: 'refusal'; refusal: string };
-  const messagePart = ({ kind, text }: ContentPart): MessagePart => (kind === 'refusal'
-    ? { type: 'refusal', refusal: text }
-    : { type: 'output_text', text, annotations: [] });
   type AnswerItem =
-    | { type: 'message'; id: string; role: 'assistant'; status: ItemStatus; content: MessagePart[]; phase?: 'commentary' }
+    | { type: 'message'; id: string; role: 'assistant'; status: ItemStatus; content: ResponsesMessagePart[]; phase?: 'commentary' }
     | { type: 'function_call'; id: string; call_id: string; name: string; arguments: string; status: ItemStatus };
   const answerItems = (ending: ReturnType<typeof openAIResponsesEnding>): Array<{ index: number; item: AnswerItem }> => {
     const phase = toolCalls.size > 0 ? { phase: 'commentary' as const } : {};
@@ -1031,7 +1026,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
     if (contentParts.length > 0) {
       items.push({
         index: getMessageOutputIndex(),
-        item: { type: 'message', id: getMessageId(), role: 'assistant', status: openAIResponsesItemStatus(ending, lastWritten === 'message'), content: contentParts.map(messagePart), ...phase },
+        item: { type: 'message', id: getMessageId(), role: 'assistant', status: openAIResponsesItemStatus(ending, lastWritten === 'message'), content: contentParts.map(({ kind, text }) => responsesMessagePart(kind, text)), ...phase },
       });
     }
     for (const toolCall of sortedToolCalls(toolCalls)) {
@@ -1119,7 +1114,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
       output_index: getMessageOutputIndex(),
       item_id: msgId,
       content_index: contentParts.length - 1,
-      part: messagePart(part),
+      part: responsesMessagePart(kind, ''),
     });
     return part;
   };
@@ -1308,48 +1303,50 @@ function responseError(failure: unknown): CanonicalStreamEvent {
   return { type: 'response_error', message: extractErrorMessage(body), code: typeof code === 'string' ? code : null };
 }
 
-/** The text and refusals of every message in a finished response, in order. Neighbors of one kind are
- * joined as they are, as their deltas are, so the result can be compared with what was streamed. */
-function extractCompletedResponseParts(response: Record<string, unknown>): ResponsesContentPart[] {
-  const items = Array.isArray(response.output) ? response.output : [];
-  const parts = responsesContentParts(items.flatMap((rawItem): unknown => {
+type AnswerPart = { type: AnswerDelta['type']; value: string };
+
+/** The visible text and refusals of a finished response's messages, in order. Neighbors of one kind are
+ * joined as they are, as their deltas are, so JSON split across parts stays intact. */
+function completedAnswerParts(output: Array<[number, unknown]>, outputText: unknown): AnswerPart[] {
+  const parts = responsesContentParts(output.flatMap(([, rawItem]): unknown => {
     const item = objectValue(rawItem);
     if (item.type !== 'message') return [];
     return typeof item.content === 'string' ? { text: item.content } : item.content;
-  }), '');
+  }));
   // `output_text` stands in only for a response that lists no message content at all.
-  return parts.length > 0 ? parts : responsesContentParts(response.output_text);
+  return (parts.length > 0 ? parts : responsesContentParts(outputText)).map((part) => (part.type === 'refusal'
+    ? { type: 'refusal_delta', value: part.refusal }
+    : { type: 'text_delta', value: part.text }));
 }
 
-/** What a finished answer holds beyond what was streamed. Both are in order, so each part is matched to
- * a streamed run after the one matched before it, and only what follows that run's text is missing. */
-function unstreamedParts(parts: ResponsesContentPart[], streamed: AnswerDelta[]): AnswerDelta[] {
-  let next = 0;
-  return parts.flatMap((part): AnswerDelta[] => {
-    const [type, value] = part.type === 'refusal' ? ['refusal_delta', part.refusal] as const : ['text_delta', part.text] as const;
-    let match = streamed.findIndex((run, index) => index >= next && run.type === type && value.startsWith(run.delta));
-    let delta = value;
-    if (match >= 0) {
-      delta = value.slice(streamed[match]?.delta.length);
-    } else {
-      // A finished part can differ from its deltas, in whitespace for one: the next visible run of this kind is still this part.
-      match = streamed.findIndex((run, index) => index >= next && run.delta.trim().length > 0);
-      if (streamed[match]?.type === type) delta = '';
-      else match = -1;
+/** What a finished answer holds beyond what was streamed. Parts are matched in order against everything
+ * streamed of their kind, consuming it as they go, so text on the wire is neither reordered nor repeated. */
+function unstreamedInOrder(parts: AnswerPart[], sent: Record<AnswerDelta['type'], string>): AnswerDelta[] {
+  // A finished answer of only whitespace adds nothing to say.
+  if (!parts.some(({ value }) => value.trim().length > 0)) return [];
+  const left = { ...sent };
+  return parts.flatMap(({ type, value }): AnswerDelta[] => {
+    const rest = left[type];
+    if (rest.startsWith(value)) {
+      left[type] = rest.slice(value.length);
+      return [];
     }
-    if (match >= 0) next = match + 1;
-    return delta.trim().length > 0 ? [{ type, delta }] : [];
+    const continues = value.startsWith(rest);
+    // Streamed text that differs from the finished part, in more than whitespace, stays as it went out.
+    if (!continues && rest.trim().length > 0) return [];
+    left[type] = '';
+    const delta = continues ? value.slice(rest.length) : value;
+    return delta.length > 0 ? [{ type, delta }] : [];
   });
 }
 
 function emitCompletedResponseOutput(
-  output: unknown,
+  output: Array<[number, unknown]>,
   toolCalls: Map<number, CanonicalStreamToolCall>,
   toolOutputIndexes: Map<number, number>,
   emitted: CanonicalStreamEvent[],
 ): void {
-  const items = Array.isArray(output) ? output : [];
-  for (const [outputIndex, rawItem] of items.entries()) {
+  for (const [outputIndex, rawItem] of output) {
     if (!rawItem || typeof rawItem !== 'object') continue;
     const item = rawItem as Record<string, unknown>;
     if (item.type !== 'function_call') continue;
