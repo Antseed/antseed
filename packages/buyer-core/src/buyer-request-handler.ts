@@ -430,6 +430,10 @@ export class BuyerRequestHandler {
       let streamBufferedBytes = 0;
       let streamStartResponse: SerializedHttpResponse | null = null;
       let forwardStreamToCallbacks = false;
+      // An error stream's start-frame body, kept for the client's copy only (see adaptPeerResponse). It
+      // counts toward the buffer limit with the chunks, but is not one of them: receipts and metering
+      // read the chunks alone.
+      let errorStartBody: Uint8Array | undefined;
       const streamChunks: Uint8Array[] = [];
       const isDownload = videoRoute?.action === 'retrieve' && req.headers[VIDEO_DOWNLOAD_STREAM_HEADER] === VIDEO_DOWNLOAD_STREAM_VERSION;
       let requestSent = false;
@@ -613,6 +617,14 @@ export class BuyerRequestHandler {
               fail(peerFault(`Worker stream for ${req.requestId} started with an unsealed body`, 'peer-protocol-violation'));
               return;
             }
+            // An error stream never reaches the client, its first frame included. Not a worker's: a sealed
+            // stream's start-frame body is not authenticated.
+            errorStartBody = !forwardStreamToCallbacks && !streamSession && response.body.length > 0 ? response.body : undefined;
+            if ((errorStartBody?.length ?? 0) > maxStreamBufferBytes) {
+              mux.cancelProxyRequest(req.requestId);
+              fail(buyerFault(`Stream ${req.requestId} exceeded max buffered size (${maxStreamBufferBytes} bytes)`, 'buyer-stream-limit'));
+              return;
+            }
             debugLog(`[BuyerRequest] Stream started for ${req.requestId.slice(0, 8)}; idle-timeout=${streamIdleTimeoutMs}ms`);
             resetTimeout(streamIdleTimeoutMs);
             if (forwardStreamToCallbacks) {
@@ -703,7 +715,7 @@ export class BuyerRequestHandler {
           if (chunk.data.length > 0) {
             const nextBufferedBytes = streamBufferedBytes + chunk.data.length;
             const enforceBufferLimit = !forwardStreamToCallbacks || !callbacks?.onResponseChunk;
-            if (enforceBufferLimit && nextBufferedBytes > maxStreamBufferBytes) {
+            if (enforceBufferLimit && (errorStartBody?.length ?? 0) + nextBufferedBytes > maxStreamBufferBytes) {
               mux.cancelProxyRequest(req.requestId);
               fail(buyerFault(
                 `Stream ${req.requestId} exceeded max buffered size (${maxStreamBufferBytes} bytes)`,
@@ -731,9 +743,7 @@ export class BuyerRequestHandler {
               body: concatChunks(streamChunks),
             },
             streamSession ? { ...streamStartResponse, body: concatChunks(rawChunks) } : undefined,
-            // An error stream never reached the client, its first frame included. Not a worker's: a sealed
-            // stream's start-frame body is not authenticated.
-            !forwardStreamToCallbacks && !streamSession && streamStartResponse.statusCode >= 400 ? streamStartResponse.body : undefined,
+            errorStartBody,
           );
         },
         // A colony pool is told when its request is cancelled, so its worker stops and frees the slot.

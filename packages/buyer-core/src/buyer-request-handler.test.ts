@@ -818,7 +818,7 @@ describe('BuyerRequestHandler HTTP errors sent as an event stream', () => {
     ];
   };
 
-  function sellerAnswering(statusCode: number, delivery: Delivery) {
+  function sellerAnswering(statusCode: number, delivery: Delivery, config: { maxStreamBufferBytes?: number } = {}) {
     const sendProxyRequest = vi.fn((
       request: SerializedHttpRequest,
       onResponse: ProxyAnswer,
@@ -834,12 +834,12 @@ describe('BuyerRequestHandler HTTP errors sent as an event stream', () => {
       for (const chunk of delivery.chunks) void onChunk({ requestId: request.requestId, data: encode(chunk), done: false });
       void onChunk({ requestId: request.requestId, data: new Uint8Array(), done: true });
     });
-    const handler = new BuyerRequestHandler({}, {
+    const handler = new BuyerRequestHandler(config, {
       localPeerId: toPeerId('4'.repeat(40)),
       negotiator: null,
       verificationStorage: null,
       verificationSampler: null,
-      getConnection: async () => ({ state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn(), channelBinding: null }) as never,
+      getConnection: async () => ({ state: ConnectionState.Open, send: vi.fn(), on: vi.fn(), off: vi.fn(), channelBinding: null }) as never,
       getMux: () => ({ sendProxyRequest, cancelProxyRequest: vi.fn(), activeRequestCount: () => 1 } as never),
       getVerificationMux: () => ({ waitForResponseAuth: vi.fn(() => new Promise(() => {})) } as never),
       registerPaymentMux: vi.fn(),
@@ -891,4 +891,21 @@ describe('BuyerRequestHandler HTTP errors sent as an event stream', () => {
       });
     }
   }
+
+  it('counts a split error\'s start frame toward the buffer limit, up to the limit exactly', async () => {
+    const { error } = errors.context_length_exceeded;
+    const stream = `event: error\ndata: ${JSON.stringify({ error })}\n\n`;
+    const split = deliveries(stream).find((delivery) => delivery.name === 'begun in the start frame')!;
+    const whole = new TextEncoder().encode(stream).length;
+
+    const atLimit = await sellerAnswering(400, split, { maxStreamBufferBytes: whole }).handler.sendRequest(chatPeer(), chatRequest(), {});
+    expect((JSON.parse(decode(atLimit.body)) as { error: unknown }).error).toEqual(error);
+
+    for (const maxStreamBufferBytes of [whole - 1, new TextEncoder().encode(split.start).length - 1]) {
+      const { handler, receipts } = sellerAnswering(400, split, { maxStreamBufferBytes });
+      const failure = await handler.sendRequest(chatPeer(), chatRequest(), {}).catch((caught: unknown) => caught);
+      expect(faultCodeOf(failure), `limit ${maxStreamBufferBytes}`).toBe('buyer-stream-limit');
+      expect(receipts).toHaveLength(0);
+    }
+  });
 });
