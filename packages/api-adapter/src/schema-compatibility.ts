@@ -101,5 +101,9 @@ export function assessCanonicalSchemas(
     const problem = check(schema, param);
     if (problem) return problem;
   }
+  // OpenAI turns strict mode off for some models' tool calls while parallel calls are enabled.
+  if (used.strictTools > 0 && from === MESSAGES && to !== MESSAGES && request.parallelToolCalls !== false && request.toolChoice !== 'none') {
+    return { param: 'tool_choice', message: 'Strict Anthropic Messages tools require parallel tool calls to be disabled when translated to OpenAI.' };
+  }
   return null;
 }

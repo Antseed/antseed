@@ -9,6 +9,7 @@ import {
   type CanonicalLlmResponse,
 } from './canonical.js';
 import {
+  emitResponsesContentDelta,
   emitResponsesContentDone,
   encodeJson,
   encodeText,
@@ -273,13 +274,16 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
 
   if (response.reasoning) pushChunk({ reasoning_content: response.reasoning });
   let toolCallIndex = 0;
+  let hasRefusal = false;
   for (const item of response.output) {
     if (item.type === 'text') {
       if (item.text.length > 0) pushChunk({ content: item.text });
       continue;
     }
     if (item.type === 'refusal') {
-      if (item.refusal.length > 0) pushChunk({ refusal: item.refusal });
+      if (item.refusal.length === 0) continue;
+      hasRefusal = true;
+      pushChunk({ refusal: item.refusal });
       continue;
     }
     pushChunk({
@@ -295,7 +299,7 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
     });
   }
 
-  pushChunk({}, openAIChatFinishReason(response.stopReason, response.incomplete === true, response.output.some((item) => item.type === 'function_call')), {
+  pushChunk({}, openAIChatFinishReason(response.stopReason, response.incomplete === true, toolCallIndex > 0, hasRefusal), {
     prompt_tokens: response.usage.inputTokens,
     completion_tokens: response.usage.outputTokens,
     total_tokens: response.usage.inputTokens + response.usage.outputTokens,
@@ -332,13 +336,10 @@ function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
       });
       for (const [contentIndex, part] of content.entries()) {
         const location = { output_index: outputIndex, item_id: outputItem.id, content_index: contentIndex };
-        if (part.type === 'refusal') {
-          pushEvent('response.content_part.added', { ...location, part: { ...part, refusal: '' } });
-          pushEvent('response.refusal.delta', { ...location, delta: typeof part.refusal === 'string' ? part.refusal : '' });
-        } else {
-          pushEvent('response.content_part.added', { ...location, part: { ...part, text: '' } });
-          pushEvent('response.output_text.delta', { ...location, delta: typeof part.text === 'string' ? part.text : '', logprobs: [] });
-        }
+        const [kind, field] = part.type === 'refusal' ? ['refusal', 'refusal'] as const : ['output_text', 'text'] as const;
+        const value = part[field];
+        pushEvent('response.content_part.added', { ...location, part: { ...part, [field]: '' } });
+        emitResponsesContentDelta(pushEvent, location, kind, typeof value === 'string' ? value : '');
         emitResponsesContentDone(pushEvent, location, part);
       }
       pushEvent('response.output_item.done', { output_index: outputIndex, item: outputItem });

@@ -909,29 +909,24 @@ export function normalizeOpenAIChatRequestBody(body: Record<string, unknown>): C
       continue;
     }
 
-    if (role === 'assistant' && Array.isArray(msg.tool_calls)) {
-      const content = [...canonicalContentFromOpenAIChat(msg.content, true), ...canonicalRefusal(msg.refusal)];
-      if (content.length > 0) request.input.push({ type: 'message', role: 'assistant', content });
-      for (const [index, rawToolCall] of (msg.tool_calls as unknown[]).entries()) {
-        if (!rawToolCall || typeof rawToolCall !== 'object') continue;
-        const toolCall = rawToolCall as Record<string, unknown>;
-        const fn = toolCall.function && typeof toolCall.function === 'object'
-          ? toolCall.function as Record<string, unknown>
-          : {};
-        request.input.push({
-          type: 'function_call',
-          id: typeof toolCall.id === 'string' && toolCall.id.length > 0 ? toolCall.id : `call_${index + 1}`,
-          name: typeof fn.name === 'string' ? fn.name : '',
-          arguments: typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments ?? {}),
-        });
-      }
-      continue;
-    }
-
-    if (role === 'user' || role === 'assistant') {
-      const assistant = role === 'assistant';
-      const refusal = assistant ? canonicalRefusal(msg.refusal) : [];
-      request.input.push({ type: 'message', role, content: [...canonicalContentFromOpenAIChat(msg.content, assistant), ...refusal] });
+    if (role !== 'user' && role !== 'assistant') continue;
+    const assistant = role === 'assistant';
+    const toolCalls: unknown[] | null = assistant && Array.isArray(msg.tool_calls) ? msg.tool_calls : null;
+    const content = canonicalContentFromOpenAIChat(msg.content, assistant);
+    if (assistant) content.push(...canonicalRefusal(msg.refusal));
+    if (!toolCalls || content.length > 0) request.input.push({ type: 'message', role, content });
+    for (const [index, rawToolCall] of (toolCalls ?? []).entries()) {
+      if (!rawToolCall || typeof rawToolCall !== 'object') continue;
+      const toolCall = rawToolCall as Record<string, unknown>;
+      const fn = toolCall.function && typeof toolCall.function === 'object'
+        ? toolCall.function as Record<string, unknown>
+        : {};
+      request.input.push({
+        type: 'function_call',
+        id: typeof toolCall.id === 'string' && toolCall.id.length > 0 ? toolCall.id : `call_${index + 1}`,
+        name: typeof fn.name === 'string' ? fn.name : '',
+        arguments: typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments ?? {}),
+      });
     }
   }
   placeInstructionMessages(request, instructionMessages);
@@ -1130,10 +1125,10 @@ export function normalizeOpenAIResponsesResponseBody(
     if (!itemRaw || typeof itemRaw !== 'object') continue;
     const item = itemRaw as Record<string, unknown>;
     if (item.type === 'message') {
-      const { text, refusal } = responsesContentParts(item.content);
       const phase = normalizeResponseMessagePhase(item.phase);
-      if (text.length > 0) output.push({ type: 'text', text, ...(phase ? { phase } : {}) });
-      if (refusal.length > 0) output.push({ type: 'refusal', refusal });
+      for (const part of responsesContentParts(item.content)) {
+        output.push(part.type === 'text' && phase ? { ...part, phase } : part);
+      }
       continue;
     }
     if (item.type === 'function_call') {
@@ -1232,7 +1227,7 @@ export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmRe
         ...(response.reasoning ? { reasoning_content: response.reasoning } : {}),
         ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
       },
-      finish_reason: openAIChatFinishReason(response.stopReason, response.incomplete === true, toolCalls.length > 0),
+      finish_reason: openAIChatFinishReason(response.stopReason, response.incomplete === true, toolCalls.length > 0, refusal.length > 0),
     }],
     usage: openAIChatUsage(response.usage),
   };
@@ -1242,8 +1237,9 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
   const output: unknown[] = [];
   const phase = response.output
     .find((item): item is Extract<CanonicalOutputItem, { type: 'text' }> => item.type === 'text' && item.phase !== undefined)?.phase;
-  const { text, refusal } = canonicalAnswerText(response);
-  const ending = openAIResponsesEnding(response.stopReason);
+  // Neighbors of one kind are joined as they are, as Chat joins them, so text that resumes after a refusal keeps its place.
+  const parts = responsesContentParts(response.output, '');
+  const ending = openAIResponsesEnding(response.stopReason, parts.some((part) => part.type === 'refusal'));
   // The item the answer was writing when it ended.
   const last = response.output.at(-1);
 
@@ -1251,16 +1247,13 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
     output.push(openAIResponsesReasoningItem(response.id, response.reasoning, response.reasoningModel ?? response.model));
   }
 
-  if (text.length > 0 || refusal.length > 0) {
+  if (parts.length > 0) {
     output.push({
       type: 'message',
       id: openAIResponsesMessageId(response.id),
       role: 'assistant',
       status: openAIResponsesItemStatus(ending, last?.type === 'text' || last?.type === 'refusal'),
-      content: [
-        ...(text.length > 0 ? [{ type: 'output_text', text, annotations: [] }] : []),
-        ...(refusal.length > 0 ? [{ type: 'refusal', refusal }] : []),
-      ],
+      content: parts.map((part) => (part.type === 'text' ? { type: 'output_text', text: part.text, annotations: [] } : part)),
       ...(phase ? { phase } : {}),
     });
   }
@@ -1284,7 +1277,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
     ...ending,
     created_at: Math.floor(Date.now() / 1000),
     output,
-    output_text: text,
+    output_text: parts.map((part) => (part.type === 'text' ? part.text : '')).join(''),
     ...(response.endTurn !== undefined ? { end_turn: response.endTurn } : {}),
     usage: openAIResponsesUsage(response.usage),
   };
@@ -1881,7 +1874,9 @@ function normalizeResponsesTools(tools: unknown[]): CanonicalFunctionTool[] | un
     const entry = normalizeFunctionToolFields(tool.name, tool, tool.parameters, sourceIndex);
     // Responses defaults `strict` to on and makes the schema strict itself; it never falls back to best effort.
     if (entry.strict === undefined) {
-      const strictSchema = normalizeResponsesStrictSchema(entry.parameters);
+      // Parameters that are no schema object are refused, not replaced by the empty schema of a tool without any.
+      const readable = tool.parameters === undefined || tool.parameters === null || isSchemaObject(tool.parameters);
+      const strictSchema = readable ? normalizeResponsesStrictSchema(entry.parameters) : null;
       entry.strict = true;
       if (strictSchema) entry.parameters = strictSchema;
       else entry.strictIncompatible = true;

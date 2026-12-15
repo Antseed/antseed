@@ -35,6 +35,7 @@ import {
 import { parseRetailPrices } from '@antseed/node/retail-prices'
 
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
+import { encodePolicyHeader, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, type RoutingPolicy } from '../routing-policy/policy.js'
 import { TeeVerification } from './tee-verification.js'
 import { ConversationStore, conversationId } from './conversation-store.js'
 import { isCoolingDown } from './peer-health.js'
@@ -8161,6 +8162,63 @@ test('a pinned seller missing a required parameter answers 422 before the schema
   const res = await invokeProxy(proxy, jsonModeRequest('gpt-5', { 'x-antseed-pin-peer': cheap.peerId, 'x-antseed-required-parameters': 'tools' }))
   assert.equal(res.statusCode, 422, res.body)
   assert.equal(JSON.parse(res.body).error.code, 'required_capability_unavailable')
+})
+
+test('a pinned seller the policy excludes keeps the policy answer, not the schema its route cannot keep', async () => {
+  const { cheap } = makeModelSellers()
+  cheap.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['anthropic-messages'] } } }
+  const send = async (policy: RoutingPolicy, router: unknown = permissiveRouter()) => {
+    const proxy = makeBuyerProxyWithPeers([cheap], [cheap], router, undefined, priceAndTrustPreferences)
+    ;(proxy as any)._isGatewayAuthenticated = () => true
+    ;(proxy as any)._node.sendRequest = async () => { throw new Error('must not reach a peer') }
+    return invokeProxy(proxy, jsonModeRequest('gpt-5', {
+      'x-antseed-pin-peer': cheap.peerId, [GATEWAY_CONTROL_HEADER]: 'secret', [ROUTING_POLICY_HEADER]: encodePolicyHeader(policy),
+    }))
+  }
+  const blocked = await send({ allowedModels: ['gpt-5'], blockedPeerIds: [cheap.peerId] })
+  assert.equal(blocked.statusCode, 403, blocked.body)
+  assert.equal(JSON.parse(blocked.body).error.code, 'peer_not_allowed')
+
+  const outsideBuyerPolicy = await send({ allowedModels: ['gpt-5'] }, { ...permissiveRouter(), allowsPeerForPolicy: () => false })
+  assert.equal(outsideBuyerPolicy.statusCode, 502, outsideBuyerPolicy.body)
+  assert.match(outsideBuyerPolicy.body, /outside your buyer routing policy/)
+
+  const allowed = await send({ allowedModels: ['gpt-5'] })
+  assert.equal(allowed.statusCode, 400, allowed.body)
+  assert.deepEqual(JSON.parse(allowed.body).error, { type: 'invalid_request_error', param: 'response_format', message: 'Anthropic Messages requires a schema for JSON output.' })
+})
+
+test('a pinned seller is priced through the provider that can keep the schema, not its cheaper incompatible one', async () => {
+  const seller = makePeer('a', ['cheap', 'pricey'])
+  seller.reputationScore = 80
+  const pricing = (usd: number) => ({
+    defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd },
+    services: { 'gpt-5': { inputUsdPerMillion: usd, outputUsdPerMillion: usd } },
+  })
+  seller.providerPricing = { cheap: pricing(1), pricey: pricing(5) }
+  for (const protocol of ['openai-chat-completions', 'openai-responses'] as const) {
+    seller.providerServiceApiProtocols = {
+      cheap: { services: { 'gpt-5': ['anthropic-messages'] } },
+      pricey: { services: { 'gpt-5': [protocol] } },
+    }
+    const send = async (cap: number) => {
+      const router = await localPlugin.createRouter({ ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: { inputUsdPerMillion: cap, outputUsdPerMillion: cap } }) })
+      const proxy = makeBuyerProxyWithPeers([seller], [seller], router, undefined, priceAndTrustPreferences)
+      const providers: Array<string | undefined> = []
+      ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+        providers.push(request.headers['x-antseed-provider'])
+        return jsonResponse(request.requestId, 200, answer('{"ok":true}'))
+      }
+      const res = await invokeProxy(proxy, jsonModeRequest('gpt-5', { 'x-antseed-pin-peer': seller.peerId }))
+      return { res, providers }
+    }
+    const capped = await send(3)
+    assert.deepEqual(capped.providers, [])
+    assert.equal(capped.res.statusCode, 502, capped.res.body)
+    assert.match(capped.res.body, /outside your buyer routing policy/)
+    // With room for its price, that provider is the one the request goes to.
+    assert.deepEqual((await send(10)).providers, ['pricey'])
+  }
 })
 
 test('a routing-service request every allowed seller would refuse for its schema answers 400 before the router is asked', async () => {

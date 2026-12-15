@@ -41,13 +41,14 @@ export function parsePeerPinnedService(value: string): { peerId: string; service
   return { peerId, service }
 }
 
-export function extractRequestedService(request: SerializedHttpRequest): string | null {
+/** `parsedFields`: the request's `extractRequestBodyFields`, when the caller already has them. */
+export function extractRequestedService(request: SerializedHttpRequest, parsedFields?: Record<string, unknown> | null): string | null {
   if (nativeVideoRoute(request)) return requestService(request) ?? null
   const contentType = getHeader(request.headers, 'content-type').toLowerCase()
   if (!contentType.includes('application/json') && !contentType.startsWith('multipart/form-data')) {
     return null
   }
-  const parsed = extractRequestBodyFields(request.headers, request.body)
+  const parsed = parsedFields === undefined ? extractRequestBodyFields(request.headers, request.body) : parsedFields
   if (!parsed) return null
 
   const service = parsed.service ?? parsed.model

@@ -4,6 +4,7 @@ import {
   normalizeAnthropicMessagesRequestBody,
   normalizeOpenAIChatRequestBody,
   normalizeOpenAIResponsesRequestBody,
+  renderCanonicalResponseToOpenAIResponsesBody,
 } from '../src/canonical.js';
 import {
   assessSchemaCompatibility,
@@ -115,7 +116,8 @@ describe('function strictness', () => {
     expect(translate(RESPONSES, MESSAGES, { tools: functions }).tools).toEqual([true, false].map(strict => ({ name: 'lookup', input_schema: schema, strict })));
     const plain = { name: 'lookup', input_schema: schema };
     expect(translate(MESSAGES, RESPONSES, { tools: [plain] }).tools[0].strict).toBe(false);
-    expect(translate(MESSAGES, CHAT, { tools: [{ ...plain, strict: true }] }).tools).toEqual([chatTool(schema, true)]);
+    const single = { tool_choice: { type: 'auto', disable_parallel_tool_use: true } };
+    expect(translate(MESSAGES, CHAT, { tools: [{ ...plain, strict: true }], ...single }).tools).toEqual([chatTool(schema, true)]);
   });
 
   it('uses the source tool index for field errors', () => {
@@ -274,15 +276,23 @@ describe('Messages limits through shared definitions', () => {
     refused(CHAT, MESSAGES, chatFormat(invalid), 'response_format');
   });
 
-  it('stays fast and refuses when chained shared definitions multiply', () => {
-    const $defs: Record<string, object> = { d0: { type: ['string', 'null'] } };
-    for (let i = 1; i <= 40; i++) $defs[`d${i}`] = object({ a: { $ref: `#/$defs/d${i - 1}` }, b: { $ref: `#/$defs/d${i - 1}` } });
+  it('visits chained shared definitions a bounded number of times and refuses when they multiply', () => {
+    // 40 doublings: a walk of every reference would read the definitions 2^40 times, so it stops at the limit.
+    let reads = 0;
+    const counted = (definition: object) => new Proxy(definition, {
+      get(target, key, receiver) {
+        if (++reads > 10_000) throw new Error('Shared definitions were walked once per reference.');
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const $defs: Record<string, object> = { d0: counted({ type: ['string', 'null'] }) };
+    for (let i = 1; i <= 40; i++) $defs[`d${i}`] = counted(object({ a: { $ref: `#/$defs/d${i - 1}` }, b: { $ref: `#/$defs/d${i - 1}` } }));
     const chained = { ...object({ root: { $ref: '#/$defs/d40' } }), $defs };
-    const started = Date.now();
     expect(anthropicStrictSchemaCost(chained)?.unionParameters).toBeGreaterThan(16);
     expect(isOpenAIStrictSchema(chained)).toBe(false);
     refused(CHAT, MESSAGES, chatFormat(chained), 'response_format');
-    expect(Date.now() - started).toBeLessThan(1000);
+    expect(reads).toBeGreaterThan(0);
+    expect(reads).toBeLessThan(10_000);
   });
 });
 
@@ -334,6 +344,26 @@ describe('OpenAI strict schemas', () => {
       refused(MESSAGES, CHAT, messagesFormat(object({ a: { type: 'string', [key]: value } })), 'output_config.format');
     }
   });
+
+  it('refuses the string formats OpenAI strict mode does not support, as output and as tool schemas', () => {
+    const withFormat = (format: unknown) => object({ a: { type: 'string', format } });
+    const strictTool = (format: unknown) => ({
+      tools: [{ name: 'lookup', input_schema: withFormat(format), strict: true }],
+      tool_choice: { type: 'auto', disable_parallel_tool_use: true },
+    });
+    for (const to of [CHAT, RESPONSES] as const) {
+      for (const format of ['uri', 'made-up', 1]) {
+        refused(MESSAGES, to, messagesFormat(withFormat(format)), 'output_config.format');
+        refused(MESSAGES, to, strictTool(format), 'tools[0].input_schema');
+      }
+      for (const format of ['date-time', 'time', 'date', 'duration', 'email', 'hostname', 'ipv4', 'ipv6', 'uuid']) {
+        expect(translate(MESSAGES, to, messagesFormat(withFormat(format)))).not.toBeNull();
+        expect(translate(MESSAGES, to, strictTool(format)).tools).toHaveLength(1);
+      }
+    }
+    // Messages itself takes `uri`.
+    expect(translate(CHAT, MESSAGES, chatFormat(withFormat('uri')))).toMatchObject(messagesFormat(withFormat('uri')));
+  });
 });
 
 describe('Responses default strictness', () => {
@@ -366,6 +396,24 @@ describe('Responses default strictness', () => {
       expect(translate(RESPONSES, RESPONSES, { tools: [fn(parameters)] })).toEqual({ tools: [fn(parameters)] });
       expect(translate(RESPONSES, CHAT, { tools: [fn(parameters, false)] }).tools).toEqual([chatTool(parameters, false)]);
       expect(translate(RESPONSES, MESSAGES, { tools: [fn(parameters, false)] }).tools[0]).toMatchObject({ input_schema: parameters, strict: false });
+    }
+  });
+});
+
+describe('malformed Responses tool parameters', () => {
+  const fn = (parameters?: unknown) => ({ type: 'function', name: 'lookup', ...(parameters === undefined ? {} : { parameters }) });
+
+  it('refuses parameters that are no schema object when strict is omitted, instead of sending an empty strict tool', () => {
+    for (const parameters of [[], 'invalid']) {
+      for (const to of [CHAT, MESSAGES] as const) refused(RESPONSES, to, { tools: [fn(parameters)] }, 'tools[0].parameters');
+    }
+  });
+
+  it('keeps a tool with no parameters as an empty strict tool', () => {
+    const empty = { type: 'object', properties: {}, additionalProperties: false, required: [] };
+    for (const parameters of [undefined, null]) {
+      expect(translate(RESPONSES, CHAT, { tools: [fn(parameters)] }).tools).toEqual([chatTool(empty, true)]);
+      expect(translate(RESPONSES, MESSAGES, { tools: [fn(parameters)] }).tools).toEqual([{ name: 'lookup', input_schema: empty, strict: true }]);
     }
   });
 });
@@ -403,6 +451,23 @@ describe('parallel tool calls', () => {
     const body = { tools: [{ name: 'lookup', input_schema: schema, strict: true }], tool_choice: { type: 'any', disable_parallel_tool_use: true } };
     for (const to of [CHAT, RESPONSES] as const) {
       expect(translate(MESSAGES, to, body)).toMatchObject({ tool_choice: 'required', parallel_tool_calls: false });
+    }
+  });
+
+  it('refuses strict Messages tools on both OpenAI APIs while parallel calls are possible', () => {
+    const strict = { name: 'lookup', input_schema: schema, strict: true };
+    for (const to of [CHAT, RESPONSES] as const) {
+      for (const choice of [undefined, { type: 'auto' }, { type: 'any' }, { type: 'tool', name: 'lookup' }, { type: 'auto', disable_parallel_tool_use: false }]) {
+        const body = { tools: [strict], tool_choice: choice };
+        refused(MESSAGES, to, body, 'tool_choice');
+        expect(assessSchemaCompatibility(body, MESSAGES, MESSAGES)).toBeNull();
+        expect(translate(MESSAGES, to, { ...body, tools: [{ ...strict, strict: false }] }).tools).toHaveLength(1);
+      }
+      for (const choice of [{ type: 'none' }, { type: 'auto', disable_parallel_tool_use: true }, { type: 'tool', name: 'lookup', disable_parallel_tool_use: true }]) {
+        expect(translate(MESSAGES, to, { tools: [strict], tool_choice: choice }).tools).toHaveLength(1);
+      }
+      // A schema no setting can carry is named ahead of the parallel calls the client could turn off.
+      refused(MESSAGES, to, { tools: [strict, { ...strict, input_schema: { ...schema, required: [] } }] }, 'tools[1].input_schema');
     }
   });
 });
@@ -465,16 +530,17 @@ describe('refusals', () => {
   const chatContent = (chunks: Json[]) => chunks.map((chunk) => chunk.choices?.[0]?.delta?.content ?? '').join('');
   const chatRefusal = (chunks: Json[]) => chunks.map((chunk) => chunk.choices?.[0]?.delta?.refusal ?? '').join('');
   const stopReason = (messagesEvents: Json[]) => messagesEvents.find((event) => event.type === 'message_delta')?.delta.stop_reason;
+  const filtered = { status: 'incomplete', incomplete_details: { reason: 'content_filter' } };
   const refusalMessage = { type: 'message', role: 'assistant', content: [{ type: 'refusal', refusal: REFUSAL }] };
 
   it('keeps a refusal out of Chat content, buffered and streamed', () => {
-    for (const [from, body, finishReason] of [[RESPONSES, responsesBody, 'stop'], [MESSAGES, messagesBody, 'content_filter']] as const) {
+    for (const [from, body] of [[RESPONSES, responsesBody], [MESSAGES, messagesBody]] as const) {
       const buffered = answer(from, CHAT, body);
-      expect(buffered.json.choices[0]).toMatchObject({ message: { content: null, refusal: REFUSAL }, finish_reason: finishReason });
+      expect(buffered.json.choices[0]).toMatchObject({ message: { content: null, refusal: REFUSAL }, finish_reason: 'stop' });
       expect(buffered.noAnswer).toBe(false);
       const chunks = answer(from, CHAT, body, true).events;
       expect(chunks[0].choices[0].delta).toEqual({ role: 'assistant', content: '' });
-      expect([chatContent(chunks), chatRefusal(chunks)]).toEqual(['', REFUSAL]);
+      expect([chatContent(chunks), chatRefusal(chunks), finishReasons(chunks)]).toEqual(['', REFUSAL, ['stop']]);
     }
     // Deltas, the terminal response alone, and a whitespace delta the terminal refusal repeats.
     for (const deltas of [true, false, ' ']) {
@@ -484,21 +550,47 @@ describe('refusals', () => {
     }
   });
 
-  it('ends a streamed Messages refusal with content_filter', () => {
-    const messagesStream = [
-      { type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'example-model', content: [], usage: { input_tokens: 1, output_tokens: 0 } } },
-      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
-      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: REFUSAL } },
-      { type: 'content_block_stop', index: 0 },
-      { type: 'message_delta', delta: { stop_reason: 'refusal', stop_sequence: null }, usage: { output_tokens: 1 } },
-      { type: 'message_stop' },
-    ].map(responsesEvent).join('');
-    const chat = stream(MESSAGES, CHAT, messagesStream).events;
-    expect(chat.map((chunk) => chunk.choices?.[0]?.finish_reason).filter(Boolean)).toEqual(['content_filter']);
-    expect(stream(MESSAGES, RESPONSES, messagesStream).events.at(-1)).toMatchObject({
-      type: 'response.incomplete',
-      response: { status: 'incomplete', incomplete_details: { reason: 'content_filter' } },
-    });
+  it('ends a Messages refusal sent as plain text, or with none, with content_filter on Chat and Responses', () => {
+    for (const texts of [[REFUSAL], []]) {
+      const messagesStream = messagesFrames(texts, 'refusal').join('');
+      const chat = stream(MESSAGES, CHAT, messagesStream).events;
+      expect([chatContent(chat), chatRefusal(chat), finishReasons(chat)]).toEqual([texts.join(''), '', ['content_filter']]);
+      const responses = stream(MESSAGES, RESPONSES, messagesStream);
+      expect(responses.events.at(-1)).toMatchObject({ type: 'response.incomplete', response: { ...filtered, output_text: texts.join('') } });
+      expect(responses.outcome).toBe('incomplete');
+    }
+    const empty = { ...messagesBody, content: [] };
+    expect(answer(MESSAGES, RESPONSES, empty).json).toMatchObject({ ...filtered, output: [], output_text: '' });
+    expect(answer(MESSAGES, RESPONSES, empty, true).events.at(-1)).toMatchObject({ type: 'response.incomplete', response: filtered });
+    expect(answer(MESSAGES, CHAT, empty).json.choices[0].finish_reason).toBe('content_filter');
+    expect(finishReasons(answer(MESSAGES, CHAT, empty, true).events)).toEqual(['content_filter']);
+  });
+
+  it('keeps a content filter stop apart from a refusal', () => {
+    const chatFiltered = { ...chatBody, choices: [{ index: 0, message: { role: 'assistant', content: 'Partly.' }, finish_reason: 'content_filter' }] };
+    expect(answer(CHAT, RESPONSES, chatFiltered).json).toMatchObject(filtered);
+    expect(stream(CHAT, RESPONSES, chatChunk({ content: 'Partly.' }) + chatChunk({}, 'content_filter')).events.at(-1))
+      .toMatchObject({ type: 'response.incomplete', response: filtered });
+    const responsesFiltered = { ...responsesBody, ...filtered };
+    expect(answer(RESPONSES, CHAT, responsesFiltered).json.choices[0].finish_reason).toBe('content_filter');
+    expect(finishReasons(stream(RESPONSES, CHAT, responsesEvent({ type: 'response.incomplete', response: responsesFiltered })).events)).toEqual(['content_filter']);
+  });
+
+  it('keeps the order of a Responses answer that refuses before its text, buffered and streamed', () => {
+    const content = [{ type: 'refusal', refusal: 'No.' }, { type: 'output_text', text: 'Try instead.' }];
+    const body = { ...responsesBody, output: [{ ...responsesBody.output[0], content }] };
+    const messagesText = (chunks: Json[]) => chunks.map((event) => event.delta?.text ?? '').join('');
+    expect(answer(RESPONSES, MESSAGES, body).json)
+      .toMatchObject({ content: [{ type: 'text', text: 'No.' }, { type: 'text', text: 'Try instead.' }], stop_reason: 'refusal' });
+    expect(messagesText(answer(RESPONSES, MESSAGES, body, true).events)).toBe('No.Try instead.');
+    // Only the terminal response carries the content.
+    const streamed = stream(RESPONSES, MESSAGES, responsesEvent({ type: 'response.completed', response: body })).events;
+    expect([messagesText(streamed), stopReason(streamed)]).toEqual(['No.Try instead.', 'refusal']);
+
+    const usage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
+    expect(renderCanonicalResponseToOpenAIResponsesBody({
+      id: 'r', model: 'example-model', stopReason: 'stop', usage, output: [{ type: 'refusal', refusal: 'No.' }, { type: 'text', text: 'Try instead.' }],
+    })).toMatchObject({ output: [{ content }], output_text: 'Try instead.' });
   });
 
   it('keeps text and refusal as separate Responses parts in their order, buffered and streamed', () => {
@@ -514,14 +606,71 @@ describe('refusals', () => {
     }
   });
 
+  it('joins the text blocks of a buffered Messages answer without adding a newline, as Chat does', () => {
+    const body = { ...messagesBody, stop_reason: 'end_turn', content: [{ type: 'text', text: 'Hello, ' }, { type: 'text', text: 'world.' }] };
+    expect(answer(MESSAGES, CHAT, body).json.choices[0].message.content).toBe('Hello, world.');
+    expect(answer(MESSAGES, RESPONSES, body).json)
+      .toMatchObject({ output: [{ content: [{ type: 'output_text', text: 'Hello, world.' }] }], output_text: 'Hello, world.' });
+  });
+
+  const mixedContent = [{ type: 'output_text', text: 'A' }, { type: 'refusal', refusal: 'No' }, { type: 'output_text', text: 'B' }];
+
+  it('keeps text that resumes after a refusal as a third Responses part, buffered and streamed', () => {
+    const sse = chatChunk({ content: 'A' }) + chatChunk({ refusal: 'No' }) + chatChunk({ content: 'B' }) + chatChunk({}, 'stop') + 'data: [DONE]\n\n';
+    const { events: out } = stream(CHAT, RESPONSES, sse);
+    for (const type of ['response.content_part.added', 'response.content_part.done']) {
+      expect(out.filter((event) => event.type === type).map((event) => [event.content_index, event.part.type]))
+        .toEqual([[0, 'output_text'], [1, 'refusal'], [2, 'output_text']]);
+    }
+    expect(out.filter((event) => /^response\.(output_text|refusal)\.delta$/.test(event.type)).map((event) => [event.content_index, event.delta]))
+      .toEqual([[0, 'A'], [1, 'No'], [2, 'B']]);
+    expect(out.at(-1)).toMatchObject({ type: 'response.completed', response: { output: [{ content: mixedContent }], output_text: 'AB' } });
+
+    const usage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
+    expect(renderCanonicalResponseToOpenAIResponsesBody({
+      id: 'r', model: 'example-model', stopReason: 'stop', usage,
+      output: [{ type: 'text', text: 'A' }, { type: 'refusal', refusal: 'No' }, { type: 'text', text: 'B' }],
+    })).toMatchObject({ output: [{ content: mixedContent }], output_text: 'AB' });
+  });
+
+  const delta = (type: 'output_text' | 'refusal', value: string) => responsesEvent({ type: `response.${type}.delta`, output_index: 0, delta: value });
+  const replay = (content: Json[], deltas: string[]) => {
+    const completed = responsesEvent({ type: 'response.completed', response: { ...responsesBody, output: [{ ...responsesBody.output[0], content }] } });
+    return stream(RESPONSES, CHAT, deltas.join('') + completed).events.flatMap((chunk) => {
+      const { content: text, refusal } = chunk.choices[0].delta;
+      return text ? [['text', text]] : refusal ? [['refusal', refusal]] : [];
+    });
+  };
+
+  it('sends what a Responses stream left out of its deltas, in order and only once', () => {
+    const all = [['text', 'A'], ['refusal', 'No'], ['text', 'B']];
+    const [a, no, b] = [delta('output_text', 'A'), delta('refusal', 'No'), delta('output_text', 'B')];
+    for (const streamed of [[], [a], [a, no], [a, no, b]]) expect(replay(mixedContent, streamed)).toEqual(all);
+    // A streamed whitespace prefix is not repeated, nor does it hide the refusal before its text.
+    expect(replay([{ type: 'output_text', text: '\nA' }, ...mixedContent.slice(1)], [delta('output_text', '\n')])).toEqual([['text', '\n'], ...all]);
+    expect(replay(mixedContent.slice(1), [delta('output_text', '\n'), no])).toEqual([['text', '\n'], ['refusal', 'No'], ['text', 'B']]);
+    // Two streamed parts of one kind are one run: the finished answer does not send them again.
+    expect(replay([{ type: 'output_text', text: 'A' }, { type: 'output_text', text: 'B' }], [a, b])).toEqual([['text', 'A'], ['text', 'B']]);
+  });
+
+  it('keeps a trailing text part that only the finished Responses answer holds, after adjacent streamed parts', () => {
+    const texts = (...values: string[]) => values.map((text) => ({ type: 'output_text', text }));
+    const no = { type: 'refusal', refusal: 'No' };
+    const streamed = [delta('output_text', 'A'), delta('refusal', 'No'), delta('output_text', 'B'), delta('output_text', 'C')];
+    const sent = [['text', 'A'], ['refusal', 'No'], ['text', 'B'], ['text', 'C']];
+    expect(replay([...texts('A'), no, ...texts('B', 'C', 'D')], streamed)).toEqual([...sent, ['text', 'D']]);
+    // Nothing was left out: nothing is sent again.
+    expect(replay([...texts('A'), no, ...texts('B', 'C')], streamed)).toEqual(sent);
+  });
+
   it('keeps a refusal out of Responses output_text, buffered and streamed', () => {
-    for (const [from, body, status] of [[CHAT, chatBody, 'completed'], [MESSAGES, messagesBody, 'incomplete']] as const) {
+    for (const [from, body] of [[CHAT, chatBody], [MESSAGES, messagesBody]] as const) {
       const buffered = answer(from, RESPONSES, body);
-      expect(buffered.json).toMatchObject({ status, output: [refusalMessage], output_text: '' });
+      expect(buffered.json).toMatchObject({ status: 'completed', output: [refusalMessage], output_text: '' });
       expect(buffered.noAnswer).toBe(false);
       const replayed = answer(from, RESPONSES, body, true).events;
       expect(replayed.find((event) => event.type === 'response.refusal.done')).toMatchObject({ refusal: REFUSAL });
-      expect(replayed.at(-1)).toMatchObject({ type: `response.${status}`, response: { output: [refusalMessage], output_text: '' } });
+      expect(replayed.at(-1)).toMatchObject({ type: 'response.completed', response: { output: [refusalMessage], output_text: '' } });
     }
     const streamed = stream(CHAT, RESPONSES, chatStream);
     expect(streamed.outcome).toBe('completed');
@@ -564,7 +713,7 @@ describe('refusals', () => {
   ].map(responsesEvent);
 
   /** A Messages stream fed one frame per chunk: what each frame produced, everything, and how it ended. */
-  function streamFrames(to: LlmProtocol, frames: string[], structuredOutput: boolean, includeReasoning = false) {
+  function streamFrames(to: LlmProtocol, frames: string[], structuredOutput: boolean | undefined, includeReasoning = false) {
     const adapter = createStreamingAdapter({ from: MESSAGES, to, structuredOutput, includeReasoning });
     const perFrame = frames.map((frame, index) => events((adapter?.adaptChunk({
       requestId: 'r', data: encoder.encode(frame), done: index === frames.length - 1,
@@ -577,11 +726,39 @@ describe('refusals', () => {
     const frames = messagesFrames(['I cannot ', 'help with that.'], 'refusal');
     const chat = streamFrames(CHAT, frames, true).all;
     expect([chatContent(chat), chatRefusal(chat)]).toEqual(['', REFUSAL]);
-    expect(finishReasons(chat)).toEqual(['content_filter']);
+    expect(finishReasons(chat)).toEqual(['stop']);
     const responses = streamFrames(RESPONSES, frames, true).all;
     expect(responses.some((event) => event.type === 'response.output_text.delta')).toBe(false);
     expect(responses.filter((event) => event.type === 'response.refusal.delta').map((event) => event.delta).join('')).toBe(REFUSAL);
-    expect(responses.at(-1)).toMatchObject({ type: 'response.incomplete', response: { output: [refusalMessage], output_text: '' } });
+    expect(responses.at(-1)).toMatchObject({ type: 'response.completed', response: { output: [refusalMessage], output_text: '' } });
+  });
+
+  it('classifies a streamed Messages refusal by the request it answers', () => {
+    const messages = [{ role: 'user', content: 'Where?' }];
+    for (const [to, plain, structured] of [
+      [CHAT, { messages }, { messages, ...chat }], [RESPONSES, { input: messages }, { input: messages, ...responses }],
+    ] as const) {
+      const structuredOutput = (body: Json) => transformRequest({
+        requestId: 'r', method: 'POST', path: paths[to], headers: {}, body: encoder.encode(JSON.stringify(body)),
+      }, { from: to, to: MESSAGES })?.structuredOutput;
+      const textOf = (chunks: Json[]) => chatContent(chunks)
+        + chunks.map((event) => (event.type === 'response.output_text.delta' ? event.delta : '')).join('');
+      const refusalOf = (chunks: Json[]) => chatRefusal(chunks)
+        + chunks.map((event) => (event.type === 'response.refusal.delta' ? event.delta : '')).join('');
+
+      const held = structuredOutput(structured);
+      expect(held).toBe(true);
+      const { all } = streamFrames(to, messagesFrames(['I cannot ', 'help with that.'], 'refusal'), held);
+      expect([textOf(all), refusalOf(all)]).toEqual(['', REFUSAL]);
+      if (to === CHAT) expect(finishReasons(all)).toEqual(['stop']);
+      else expect(all.at(-1)).toMatchObject({ type: 'response.completed', response: { output: [refusalMessage], output_text: '' } });
+
+      const live = structuredOutput(plain);
+      expect(live).toBe(false);
+      // Frames 2 and 3 are the text deltas, before message_delta.
+      const { perFrame } = streamFrames(to, messagesFrames(['Par', 'is.'], 'end_turn'), live);
+      expect([textOf(perFrame[2] ?? []), textOf(perFrame[3] ?? [])]).toEqual(['Par', 'is.']);
+    }
   });
 
   it('sends a JSON client\'s streamed Messages answer once the stop reason arrives, and streams others as they come', () => {
@@ -632,7 +809,7 @@ describe('refusals', () => {
       const chat = streamFrames(CHAT, frames, true).all;
       expect([chatContent(chat), chatRefusal(chat)]).toEqual(['', REFUSAL]);
       expect(streamFrames(RESPONSES, frames, true).all.at(-1))
-        .toMatchObject({ type: 'response.incomplete', response: { output: [refusalMessage], output_text: '' } });
+        .toMatchObject({ type: 'response.completed', response: { output: [refusalMessage], output_text: '' } });
     }
   });
 

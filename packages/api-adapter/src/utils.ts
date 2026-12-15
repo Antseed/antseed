@@ -729,13 +729,16 @@ export function openAIResponsesStopReason(
   return hasToolCalls ? 'tool_calls' : 'stop';
 }
 
-/** How a Responses answer reports a canonical finish reason: one cut at a limit is `incomplete`, with the reason. */
-export function openAIResponsesEnding(finishReason: string | null): {
+/** How a Responses answer reports a canonical finish reason: one cut at a limit is `incomplete`, with the reason.
+ * A refusal it carries as a refusal part completes; one whose text went out as output text, or with none, is a content filter stop. */
+export function openAIResponsesEnding(finishReason: string | null, hasRefusal = false): {
   status: 'completed' | 'incomplete';
   incomplete_details?: { reason: string };
 } {
   if (finishReason === 'length') return { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } };
-  if (finishReason === 'content_filter') return { status: 'incomplete', incomplete_details: { reason: 'content_filter' } };
+  if (finishReason === 'content_filter' || (finishReason === 'refusal' && !hasRefusal)) {
+    return { status: 'incomplete', incomplete_details: { reason: 'content_filter' } };
+  }
   return { status: 'completed' };
 }
 
@@ -772,7 +775,6 @@ export function anthropicStopReasonToCanonical(stopReason: unknown): string | nu
   if (stopReason === 'end_turn') return 'stop';
   if (stopReason === 'max_tokens' || stopReason === 'model_context_window_exceeded') return 'length';
   if (stopReason === 'tool_use') return 'tool_calls';
-  if (stopReason === 'refusal') return 'content_filter';
   return stopReason;
 }
 
@@ -788,19 +790,37 @@ export function openAIResponsesUsage(usage: ReportedUsage): Record<string, unkno
   };
 }
 
-/** The visible text and the refusal of a Responses message `content` array or string, kept apart. */
-export function responsesContentParts(value: unknown): { text: string; refusal: string } {
-  if (typeof value === 'string') return { text: value, refusal: '' };
-  const text: string[] = [];
-  const refusal: string[] = [];
+export type ResponsesContentPart = { type: 'text'; text: string } | { type: 'refusal'; refusal: string };
+
+/** The visible text and refusals of a Responses message `content` array or string, in order. Neighbors of one kind are joined with `separator`. */
+export function responsesContentParts(value: unknown, separator = '\n'): ResponsesContentPart[] {
+  if (typeof value === 'string') return value.length > 0 ? [{ type: 'text', text: value }] : [];
+  const parts: ResponsesContentPart[] = [];
   for (const part of Array.isArray(value) ? value : []) {
     if (!part || typeof part !== 'object') continue;
-    const fields = part as Record<string, unknown>;
-    if (typeof fields.text === 'string') text.push(fields.text);
-    else if (typeof fields.refusal === 'string') refusal.push(fields.refusal);
+    const { text, refusal } = part as Record<string, unknown>;
+    const last = parts.at(-1);
+    if (typeof text === 'string') {
+      if (text.length === 0) continue;
+      if (last?.type === 'text') last.text += separator + text;
+      else parts.push({ type: 'text', text });
+    } else if (typeof refusal === 'string' && refusal.length > 0) {
+      if (last?.type === 'refusal') last.refusal += separator + refusal;
+      else parts.push({ type: 'refusal', refusal });
+    }
   }
-  const join = (parts: string[]) => parts.filter((part) => part.length > 0).join('\n');
-  return { text: join(text), refusal: join(refusal) };
+  return parts;
+}
+
+/** Streams a piece of a Responses message content part. */
+export function emitResponsesContentDelta(
+  emit: (event: string, data: Record<string, unknown>) => void,
+  location: Record<string, unknown>,
+  kind: 'output_text' | 'refusal',
+  delta: string,
+): void {
+  if (kind === 'refusal') emit('response.refusal.delta', { ...location, delta });
+  else emit('response.output_text.delta', { ...location, delta, logprobs: [] });
 }
 
 /** Closes a Responses message content part: its `.done` event with the whole value, then `content_part.done`. */
@@ -817,12 +837,15 @@ export function emitResponsesContentDone(
   emit('response.content_part.done', { ...location, part });
 }
 
+/** Chat ends a refusal it carries in `refusal` with `stop`; one whose text went out as content ends with `content_filter`. */
 export function openAIChatFinishReason(
   finishReason: string | null,
   incomplete: boolean,
   hasToolCalls = false,
+  hasRefusal = false,
 ): string | null {
   if (incomplete) return finishReason === 'length' || finishReason === 'content_filter' ? finishReason : null;
+  if (finishReason === 'refusal') return hasRefusal ? 'stop' : 'content_filter';
   return finishReason ?? (hasToolCalls ? 'tool_calls' : 'stop');
 }
 

@@ -4,6 +4,7 @@ import {
   anthropicStopReason,
   anthropicStopReasonToCanonical,
   createChatStreamParser,
+  emitResponsesContentDelta,
   emitResponsesContentDone,
   encodeSseEvents,
   extractErrorMessage,
@@ -30,6 +31,7 @@ import {
   responsesContentParts,
   responsesEndTurn,
   type ReportedUsage,
+  type ResponsesContentPart,
 } from './utils.js';
 
 export interface ServiceApiStreamTransformOptions {
@@ -73,6 +75,8 @@ type CanonicalStreamEvent =
   }
   // The stream failed before the answer finished. `code` is the upstream's error code or type, if it names one.
   | { type: 'response_error'; message: string; code: string | null };
+
+type AnswerDelta = Extract<CanonicalStreamEvent, { type: 'text_delta' | 'refusal_delta' }>;
 
 type CanonicalStreamNormalizer = (options: StreamTransformInternals) => ProtocolStreamNormalizer;
 type CanonicalStreamRenderer = (options: StreamTransformInternals) => ProtocolStreamRenderer;
@@ -135,6 +139,7 @@ export function createStreamingAdapter(
   // stands, nothing after it reaches the client, and a source that stopped without one was cut off.
   let ending: StreamingResponseOutcome | null = null;
   let sawText = false;
+  let sawRefusal = false;
   let sawToolCall = false;
   const adaptChunk = (chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[] => {
     // Once ended, the source is no longer read; the renderer still gets the final chunk.
@@ -144,12 +149,13 @@ export function createStreamingAdapter(
       if (ending !== null) break;
       events.push(event);
       // A refusal is the model's answer, as text is.
-      if ((event.type === 'text_delta' || event.type === 'refusal_delta') && event.delta.trim().length > 0) {
-        sawText = true;
+      if (event.type === 'text_delta' || event.type === 'refusal_delta') {
+        if (event.delta.trim().length > 0) sawText = true;
+        if (event.type === 'refusal_delta' && event.delta.length > 0) sawRefusal = true;
       } else if (event.type === 'tool_call_start' || event.type === 'tool_call_delta') {
         sawToolCall = true;
       } else if (event.type === 'response_done') {
-        if (event.incomplete || openAIResponsesEnding(event.finishReason).status === 'incomplete') {
+        if (event.incomplete || openAIResponsesEnding(event.finishReason, sawRefusal).status === 'incomplete') {
           ending = 'incomplete';
         } else if (endedWithoutAnswer(sawText, sawToolCall, event.finishReason)) {
           ending = 'no_answer';
@@ -265,6 +271,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
   let holdText = options.structuredOutput;
   let heldTextStarted = false;
   const heldText: string[] = [];
+  let hasHeldText = false;
 
   const releaseText = (emitted: CanonicalStreamEvent[], refused: boolean): void => {
     if (!holdText) return;
@@ -276,6 +283,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
       for (const delta of heldText) emitted.push({ type: 'text_delta', delta });
     }
     heldText.length = 0;
+    hasHeldText = false;
   };
 
   const toolIndexForBlock = (blockIndex: number): number => {
@@ -370,7 +378,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
             emitStart(emitted);
             // Thinking after held text would jump ahead of it: dropped, as it is once text is out.
-            if (delta.thinking.length > 0 && !heldText.some((text) => text.length > 0)) {
+            if (delta.thinking.length > 0 && !hasHeldText) {
               emitted.push({ type: 'reasoning_delta', delta: newThinkingBlock ? `\n${delta.thinking}` : delta.thinking });
               thoughtsSent = true;
               newThinkingBlock = false;
@@ -379,8 +387,10 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           }
           if (delta.type === 'text_delta' && typeof delta.text === 'string') {
             emitStart(emitted);
-            if (holdText) heldText.push(delta.text);
-            else emitted.push({ type: 'text_delta', delta: delta.text });
+            if (holdText) {
+              heldText.push(delta.text);
+              hasHeldText ||= delta.text.length > 0;
+            } else emitted.push({ type: 'text_delta', delta: delta.text });
             continue;
           }
           if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
@@ -447,8 +457,8 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
   let responseModel = options.fallbackModel ?? 'unknown';
   let usage: ReportedUsage = ZERO_USAGE;
   let responseStarted = false;
-  // Per kind: whether visible content streamed, and the whitespace that streamed before it.
-  const streamed = { text: { sent: false, whitespace: '' }, refusal: { sent: false, whitespace: '' } };
+  // The text and refusals streamed so far, in order, with neighbors of one kind joined.
+  const streamed: AnswerDelta[] = [];
   const doneItems = new Map<number, Record<string, unknown>>();
   const toolOutputIndexes = new Map<number, number>();
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
@@ -505,11 +515,11 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
         if (type === 'response.output_text.delta' || type === 'response.refusal.delta') {
           emitStart(emitted);
           if (typeof data.delta === 'string') {
-            const refusal = type === 'response.refusal.delta';
-            const seen = refusal ? streamed.refusal : streamed.text;
-            if (data.delta.trim().length > 0) seen.sent = true;
-            else if (!seen.sent) seen.whitespace += data.delta;
-            emitted.push({ type: refusal ? 'refusal_delta' : 'text_delta', delta: data.delta });
+            const answer: AnswerDelta = { type: type === 'response.refusal.delta' ? 'refusal_delta' : 'text_delta', delta: data.delta };
+            const last = streamed.at(-1);
+            if (last?.type === answer.type) last.delta += answer.delta;
+            else streamed.push({ ...answer });
+            emitted.push(answer);
           }
           continue;
         }
@@ -566,18 +576,8 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
             ? response.output
             : [...doneItems.entries()].sort((a, b) => a[0] - b[0]).map(([, item]) => item);
           emitStart(emitted);
-          // Text and refusal the stream left out come from the terminal response, each as its own kind.
-          const terminal = extractCompletedResponseContent({ ...response, output: terminalOutput });
-          for (const kind of ['text', 'refusal'] as const) {
-            const seen = streamed[kind];
-            const value = terminal[kind];
-            if (seen.sent || value.trim().length === 0) continue;
-            seen.sent = true;
-            const delta = seen.whitespace.length > 0 && value.startsWith(seen.whitespace)
-              ? value.slice(seen.whitespace.length)
-              : value;
-            emitted.push({ type: kind === 'refusal' ? 'refusal_delta' : 'text_delta', delta });
-          }
+          // Text and refusals the stream left out come from the terminal response, in its order.
+          emitted.push(...unstreamedParts(extractCompletedResponseParts({ ...response, output: terminalOutput }), streamed));
           emitCompletedResponseOutput(terminalOutput, toolCalls, toolOutputIndexes, emitted);
           const terminalResponse = type === 'response.incomplete'
             ? { ...response, status: 'incomplete' }
@@ -605,6 +605,7 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
   const fallbackId = `chatcmpl-${createdTimestamp}`;
   let responseId = '';
   let responseModel = options.fallbackModel ?? 'unknown';
+  let sawRefusal = false;
 
   const renderChunk = (
     delta: Record<string, unknown>,
@@ -645,6 +646,7 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
         }
 
         if (event.type === 'refusal_delta') {
+          sawRefusal = true;
           chunks.push(renderChunk({ refusal: event.delta }));
           continue;
         }
@@ -669,7 +671,7 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
         }
 
         if (event.type === 'response_done') {
-          chunks.push(renderChunk({}, openAIChatFinishReason(event.finishReason, event.incomplete === true), openAIChatUsage(event.usage)));
+          chunks.push(renderChunk({}, openAIChatFinishReason(event.finishReason, event.incomplete === true, event.toolCalls.length > 0, sawRefusal), openAIChatUsage(event.usage)));
           chunks.push('data: [DONE]\n\n');
           continue;
         }
@@ -963,10 +965,9 @@ const RESPONSES_ERROR_CODES = new Map([
 function createResponsesStreamRenderer(options: StreamTransformInternals): ProtocolStreamRenderer {
   let sequenceNumber = 0;
   let responseCreated = false;
-  let textBuffer = '';
-  let refusalBuffer = '';
   // The message's content parts, in content_index order: the message is open once it has one.
-  const contentKinds: Array<'output_text' | 'refusal'> = [];
+  type ContentPart = { kind: 'output_text' | 'refusal'; text: string };
+  const contentParts: ContentPart[] = [];
   // Reasoning the model writes before its answer: the first output item, streamed as it comes
   // (a long think would otherwise leave the client's stream silent) and closed when the answer starts.
   let reasoning: 'none' | 'open' | 'closed' = 'none';
@@ -1018,19 +1019,19 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   // The finished message and tool calls, in output_index order, each with its status for how the answer ended.
   type ItemStatus = 'completed' | 'incomplete';
   type MessagePart = { type: 'output_text'; text: string; annotations: unknown[] } | { type: 'refusal'; refusal: string };
-  const contentPart = (kind: 'output_text' | 'refusal'): MessagePart => (kind === 'refusal'
-    ? { type: 'refusal', refusal: refusalBuffer }
-    : { type: 'output_text', text: textBuffer, annotations: [] });
+  const messagePart = ({ kind, text }: ContentPart): MessagePart => (kind === 'refusal'
+    ? { type: 'refusal', refusal: text }
+    : { type: 'output_text', text, annotations: [] });
   type AnswerItem =
     | { type: 'message'; id: string; role: 'assistant'; status: ItemStatus; content: MessagePart[]; phase?: 'commentary' }
     | { type: 'function_call'; id: string; call_id: string; name: string; arguments: string; status: ItemStatus };
   const answerItems = (ending: ReturnType<typeof openAIResponsesEnding>): Array<{ index: number; item: AnswerItem }> => {
     const phase = toolCalls.size > 0 ? { phase: 'commentary' as const } : {};
     const items: Array<{ index: number; item: AnswerItem }> = [];
-    if (contentKinds.length > 0) {
+    if (contentParts.length > 0) {
       items.push({
         index: getMessageOutputIndex(),
-        item: { type: 'message', id: getMessageId(), role: 'assistant', status: openAIResponsesItemStatus(ending, lastWritten === 'message'), content: contentKinds.map(contentPart), ...phase },
+        item: { type: 'message', id: getMessageId(), role: 'assistant', status: openAIResponsesItemStatus(ending, lastWritten === 'message'), content: contentParts.map(messagePart), ...phase },
       });
     }
     for (const toolCall of sortedToolCalls(toolCalls)) {
@@ -1094,13 +1095,13 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
     });
   };
 
-  /** Opens the message and its part of this kind, if not yet open, and returns the part's content_index. */
-  const ensureContentPart = (emitted: Array<{ event?: string; data: unknown | string }>, kind: 'output_text' | 'refusal'): number => {
+  /** The last content part, when it is of this kind; otherwise opens a new one, and the message with the first. */
+  const ensureContentPart = (emitted: Array<{ event?: string; data: unknown | string }>, kind: ContentPart['kind']): ContentPart => {
     ensureResponseCreated(emitted, null);
     const msgId = getMessageId();
-    const existing = contentKinds.indexOf(kind);
-    if (existing >= 0) return existing;
-    if (contentKinds.length === 0) {
+    const last = contentParts.at(-1);
+    if (last?.kind === kind) return last;
+    if (contentParts.length === 0) {
       pushEvent(emitted, 'response.output_item.added', {
         output_index: getMessageOutputIndex(),
         item: {
@@ -1112,14 +1113,15 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
         },
       });
     }
-    contentKinds.push(kind);
+    const part: ContentPart = { kind, text: '' };
+    contentParts.push(part);
     pushEvent(emitted, 'response.content_part.added', {
       output_index: getMessageOutputIndex(),
       item_id: msgId,
-      content_index: contentKinds.length - 1,
-      part: contentPart(kind),
+      content_index: contentParts.length - 1,
+      part: messagePart(part),
     });
-    return contentKinds.length - 1;
+    return part;
   };
 
   return {
@@ -1141,20 +1143,15 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           // An empty delta opens nothing: an empty text block is no answer.
           if (event.delta.length === 0) continue;
           closeReasoning(emitted);
-          const refusal = event.type === 'refusal_delta';
+          const kind = event.type === 'refusal_delta' ? 'refusal' : 'output_text';
+          ensureContentPart(emitted, kind).text += event.delta;
           const location = {
             output_index: getMessageOutputIndex(),
             item_id: getMessageId(),
-            content_index: ensureContentPart(emitted, refusal ? 'refusal' : 'output_text'),
+            content_index: contentParts.length - 1,
           };
           lastWritten = 'message';
-          if (refusal) {
-            refusalBuffer += event.delta;
-            pushEvent(emitted, 'response.refusal.delta', { ...location, delta: event.delta });
-          } else {
-            textBuffer += event.delta;
-            pushEvent(emitted, 'response.output_text.delta', { ...location, delta: event.delta, logprobs: [] });
-          }
+          emitResponsesContentDelta((name, data) => pushEvent(emitted, name, data), location, kind, event.delta);
           continue;
         }
 
@@ -1163,7 +1160,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           ensureResponseCreated(emitted, null);
           // Only reasoning before the answer has a place before it in the client's history: once text or
           // a tool call has started, more reasoning is dropped.
-          if (reasoning === 'closed' || contentKinds.length > 0 || toolCalls.size > 0) continue;
+          if (reasoning === 'closed' || contentParts.length > 0 || toolCalls.size > 0) continue;
           if (reasoning === 'none') {
             if (!hasReasoningText(event.delta)) continue;
             reasoning = 'open';
@@ -1239,7 +1236,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
             pushFailed(emitted, NO_ANSWER_ERROR, openAIResponsesUsage(event.usage));
             continue;
           }
-          const ending = openAIResponsesEnding(event.finishReason);
+          const ending = openAIResponsesEnding(event.finishReason, contentParts.some((part) => part.kind === 'refusal'));
           const items = answerItems(ending);
           const msgId = getMessageId();
           closeReasoning(emitted);
@@ -1273,7 +1270,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
                 ...(reasoning === 'none' ? [] : [getReasoningItem()]),
                 ...items.map(({ item }) => item),
               ],
-              output_text: textBuffer,
+              output_text: contentParts.map((part) => (part.kind === 'output_text' ? part.text : '')).join(''),
               ...(event.endTurn !== undefined ? { end_turn: event.endTurn } : {}),
               usage: openAIResponsesUsage(event.usage),
             },
@@ -1311,21 +1308,38 @@ function responseError(failure: unknown): CanonicalStreamEvent {
   return { type: 'response_error', message: extractErrorMessage(body), code: typeof code === 'string' ? code : null };
 }
 
-function extractCompletedResponseContent(response: Record<string, unknown>): { text: string; refusal: string } {
+/** The text and refusals of every message in a finished response, in order. Neighbors of one kind are
+ * joined as they are, as their deltas are, so the result can be compared with what was streamed. */
+function extractCompletedResponseParts(response: Record<string, unknown>): ResponsesContentPart[] {
   const items = Array.isArray(response.output) ? response.output : [];
-  const texts: string[] = [];
-  const refusals: string[] = [];
-  for (const rawItem of items) {
-    if (!rawItem || typeof rawItem !== 'object') continue;
-    const item = rawItem as Record<string, unknown>;
-    if (item.type !== 'message') continue;
-    const { text, refusal } = responsesContentParts(item.content);
-    if (text.length > 0) texts.push(text);
-    if (refusal.length > 0) refusals.push(refusal);
-  }
+  const parts = responsesContentParts(items.flatMap((rawItem): unknown => {
+    const item = objectValue(rawItem);
+    if (item.type !== 'message') return [];
+    return typeof item.content === 'string' ? { text: item.content } : item.content;
+  }), '');
   // `output_text` stands in only for a response that lists no message content at all.
-  const outputText = texts.length === 0 && refusals.length === 0 && typeof response.output_text === 'string' ? response.output_text : '';
-  return { text: texts.length > 0 ? texts.join('\n') : outputText, refusal: refusals.join('\n') };
+  return parts.length > 0 ? parts : responsesContentParts(response.output_text);
+}
+
+/** What a finished answer holds beyond what was streamed. Both are in order, so each part is matched to
+ * a streamed run after the one matched before it, and only what follows that run's text is missing. */
+function unstreamedParts(parts: ResponsesContentPart[], streamed: AnswerDelta[]): AnswerDelta[] {
+  let next = 0;
+  return parts.flatMap((part): AnswerDelta[] => {
+    const [type, value] = part.type === 'refusal' ? ['refusal_delta', part.refusal] as const : ['text_delta', part.text] as const;
+    let match = streamed.findIndex((run, index) => index >= next && run.type === type && value.startsWith(run.delta));
+    let delta = value;
+    if (match >= 0) {
+      delta = value.slice(streamed[match]?.delta.length);
+    } else {
+      // A finished part can differ from its deltas, in whitespace for one: the next visible run of this kind is still this part.
+      match = streamed.findIndex((run, index) => index >= next && run.delta.trim().length > 0);
+      if (streamed[match]?.type === type) delta = '';
+      else match = -1;
+    }
+    if (match >= 0) next = match + 1;
+    return delta.trim().length > 0 ? [{ type, delta }] : [];
+  });
 }
 
 function emitCompletedResponseOutput(

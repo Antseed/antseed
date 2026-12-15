@@ -8,6 +8,8 @@ import {
 } from './json-schema.js';
 
 const MAX_OBJECT_DEPTH = 10;
+// The string formats OpenAI strict mode supports. Messages also takes `uri`, which is not one of them.
+const formats = new Set(['date-time', 'time', 'date', 'duration', 'email', 'hostname', 'ipv4', 'ipv6', 'uuid']);
 // JSON Schema keywords OpenAI strict mode rejects. Unfamiliar extension keywords stay allowed.
 const unsupported = new Set([
   'allOf', 'oneOf', 'not', 'if', 'then', 'else', 'default',
@@ -17,6 +19,11 @@ const unsupported = new Set([
   'minLength', 'maxLength', 'contentEncoding', 'contentMediaType', 'contentSchema',
   '$dynamicRef', '$dynamicAnchor',
 ]);
+
+/** Whether strict mode treats the node as an object, which must then be closed. */
+function isOpenAIObjectNode(node: Schema, names: readonly string[]): boolean {
+  return names.includes('object') || node.properties !== undefined || node.required !== undefined;
+}
 
 /** What OpenAI strict mode can enforce. Responses makes a function strict unless it sets `strict: false`
  * and never falls back to best effort; carrying a Messages guarantee to either OpenAI endpoint needs the same. */
@@ -54,13 +61,14 @@ export function isOpenAIStrictSchema(root: Schema): boolean {
     if (!names) return null;
     if (node.additionalProperties !== undefined && node.additionalProperties !== false) return null;
     if (node.enum !== undefined && (!Array.isArray(node.enum) || !node.enum.length)) return null;
+    if (node.format !== undefined && (typeof node.format !== 'string' || !formats.has(node.format))) return null;
     let below = 0;
     const include = (height: number | null) => {
       if (height !== null) below = Math.max(below, height);
       return height !== null;
     };
     if (node.$ref !== undefined && !include(definition(node.$ref, frames))) return null;
-    const object = names.includes('object') || node.properties !== undefined || node.required !== undefined;
+    const object = isOpenAIObjectNode(node, names);
     if (object) {
       if (node.additionalProperties !== false) return null;
       const properties = node.properties === undefined ? {} : node.properties;
@@ -104,8 +112,7 @@ export function normalizeResponsesStrictSchema(root: Schema): Schema | null {
     }
     if (node.items !== undefined) out.items = normalize(node.items, depth + 1);
     if (Array.isArray(node.anyOf)) out.anyOf = node.anyOf.map(part => normalize(part, depth + 1));
-    const names = schemaTypeNames(node) ?? [];
-    if (!names.includes('object') && node.properties === undefined && node.required === undefined) return out;
+    if (!isOpenAIObjectNode(node, schemaTypeNames(node) ?? [])) return out;
     if (node.additionalProperties === undefined) out.additionalProperties = false;
     const { properties, required } = node;
     if (isSchemaObject(properties) && (required === undefined || (Array.isArray(required)

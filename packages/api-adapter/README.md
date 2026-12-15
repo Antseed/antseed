@@ -146,7 +146,9 @@ silently. This holds for a stream and for a whole answer rendered as one
 (`transformResponse` with `streamRequested`). A stop at the output or context
 limit (`length` / `max_tokens` / `model_context_window_exceeded`) or by a
 content filter stays `incomplete`, an explicit `stop_sequence` or `pause_turn`
-retains its own outcome, and a refusal stays an answer. The streaming adapter's
+retains its own outcome, and a refusal stays an answer. A Messages refusal that
+reaches the client with no refusal part (streamed as ordinary text, or empty)
+ends as a content filter stop. The streaming adapter's
 `outcome()` reports the canonical terminal verdict
 (`'completed'`, `'incomplete'`, `'no_answer'`, `'error'`, `'cut_off'`, or
 `null` until the stream ends — for a Responses client `'no_answer'` ends the
@@ -171,7 +173,13 @@ selectTargetProtocolForRequest(requestProtocol, supportedProtocols): TargetProto
 transformRequest(request, { from, to, streamRequested, chatCacheControl }): ServiceApiRequestTransformResult | null
 ```
 
-`from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`.
+`from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`, and so does a request whose schema constraints (a JSON output format or strict tools) the target protocol cannot enforce.
+
+```ts
+assessSchemaCompatibility(body, from, to): { param, message } | null
+```
+
+Tells the two apart, and lets a router skip such a target before it translates: it names the request field the target cannot enforce and why, or returns `null` when the schemas carry over. A same-protocol request is never checked.
 
 `chatCacheControl` is off by default. When set to `true` for an `openai-chat-completions` target, it keeps the Anthropic-style `cache_control: { type: 'ephemeral' }` breakpoints the client declared (including request-level `cache_control` and validated `ttl` of `'5m'` or `'1h'`; any other `ttl` value is omitted) on the exact system blocks, message content parts, tool results, and tool definitions without synthesizing new ones. A marked tool call with no text beside it is not carried (Chat Completions has no place for it). Strict OpenAI-compatible upstreams may reject `cache_control` or content-part arrays on text-only `system`, `assistant`, or `tool` messages, and the adapter does not retry without them.
 
@@ -197,7 +205,7 @@ transformResponseWithOutcome(response, { from, to, streamRequested, fallbackMode
 ### Streaming
 
 ```ts
-createStreamingAdapter({ from, to, fallbackModel }): StreamingResponseAdapter | null
+createStreamingAdapter({ from, to, fallbackModel, structuredOutput }): StreamingResponseAdapter | null
 ```
 
 Returns a per-request adapter for streaming response chunks, or `null` for unsupported or same-protocol paths.
