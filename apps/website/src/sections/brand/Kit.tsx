@@ -4,6 +4,15 @@ import styles from './Kit.module.css';
 
 export type FileLink = {label: string; href: string; name?: string};
 
+export function CaptionText({title, meta}: {title: string; meta: string}): JSX.Element {
+  return (
+    <div>
+      <p className={styles.capTitle}>{title}</p>
+      <p className={styles.meta}>{meta}</p>
+    </div>
+  );
+}
+
 /** Download links; `name` sets the saved file's name when the file is served under another. */
 export function Files({items, label}: {items: readonly FileLink[]; label?: string}): JSX.Element {
   return (
