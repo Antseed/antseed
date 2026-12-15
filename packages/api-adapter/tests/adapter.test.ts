@@ -1427,7 +1427,6 @@ describe('transformRequest anthropic to responses', () => {
         max_tokens: 256,
         stream: true,
         system: 'be helpful',
-        stop_sequences: ['END'],
         metadata: { trace: 'abc' },
         user: 'user-123',
         messages: [
@@ -1460,7 +1459,7 @@ describe('transformRequest anthropic to responses', () => {
     expect(body.instructions).toBeUndefined();
     expect(body.stream).toBe(true);
     expect(body.max_output_tokens).toBe(256);
-    expect(body.stop).toEqual(['END']);
+    expect(body).not.toHaveProperty('stop');
     expect(body.metadata).toBeUndefined();
     expect(body.user).toBeUndefined();
     expect(body.prompt_cache_key).toBe('user-123');
@@ -3079,7 +3078,6 @@ describe('transformRequest chat to responses', () => {
         model: 'gpt-4.1',
         messages: [{ role: 'user', content: 'hello' }],
         max_tokens: 64,
-        stop: ['END'],
         metadata: { trace: 'abc' },
         user: 'user-123',
       })),
@@ -3092,7 +3090,7 @@ describe('transformRequest chat to responses', () => {
     expect(result!.request.headers['x-antseed-client-stream-requested']).toBe('false');
     expect(body.stream).toBe(true);
     expect(body.max_output_tokens).toBe(64);
-    expect(body.stop).toEqual(['END']);
+    expect(body).not.toHaveProperty('stop');
     expect(body.metadata).toEqual({ trace: 'abc' });
     expect(body.user).toBe('user-123');
     // Without a system prompt the input opens with the conversation itself.

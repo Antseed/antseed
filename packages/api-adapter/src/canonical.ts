@@ -10,6 +10,9 @@ import {
   isAnthropicClientToolType,
   isNonEmptyString as isMarkableText,
   mapFinishReasonToAnthropicStopReason,
+  normalizeAnthropicToolChoice,
+  normalizeChatToolChoice,
+  normalizeResponsesToolChoice,
   openAIChatFinishReason,
   openAIResponsesEnding,
   openAIResponsesItemStatus,
@@ -24,6 +27,7 @@ import {
   responsesReasoningTextFor,
   textFromResponsesContent,
   toStringContent,
+  type CanonicalToolChoice,
   type ReportedUsage,
 } from './utils.js';
 
@@ -33,11 +37,7 @@ export interface CanonicalFunctionTool {
   parameters: Record<string, unknown>;
 }
 
-export type CanonicalToolChoice =
-  | 'auto'
-  | 'none'
-  | 'required'
-  | { type: 'function'; name: string };
+export type { CanonicalToolChoice } from './utils.js';
 
 // Anthropic requires max_tokens; the OpenAI protocols treat it as optional.
 export const DEFAULT_ANTHROPIC_MAX_TOKENS = 16_384;
@@ -415,7 +415,6 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
   if (request.reasoningEffort !== undefined) body.reasoning = { effort: request.reasoningEffort };
   if (typeof request.temperature === 'number') body.temperature = request.temperature;
   if (typeof request.topP === 'number') body.top_p = request.topP;
-  if (request.stop !== undefined) body.stop = request.stop;
   const tools = renderCanonicalToolsToOpenAIResponses(request.tools);
   const toolChoice = renderCanonicalToolChoiceToOpenAIResponses(request.toolChoice);
   assignToolsAndToolChoice(body, tools, toolChoice, request);
@@ -1758,49 +1757,6 @@ function renderCanonicalToolsToOpenAIResponses(tools: CanonicalFunctionTool[] | 
     // Responses strict-normalizes a tool that omits `strict`; a translated tool is never strict (see isStrictTool).
     strict: false,
   }));
-}
-
-function normalizeAnthropicToolChoice(toolChoice: unknown): CanonicalToolChoice | undefined {
-  if (typeof toolChoice === 'string') {
-    if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
-    return undefined;
-  }
-  if (!toolChoice || typeof toolChoice !== 'object' || Array.isArray(toolChoice)) return undefined;
-  const choice = toolChoice as Record<string, unknown>;
-  if (choice.type === 'auto') return 'auto';
-  if (choice.type === 'none') return 'none';
-  if (choice.type === 'any') return 'required';
-  if (choice.type === 'tool' && typeof choice.name === 'string' && choice.name.length > 0) {
-    return { type: 'function', name: choice.name };
-  }
-  return undefined;
-}
-
-function normalizeChatToolChoice(toolChoice: unknown): CanonicalToolChoice | undefined {
-  if (typeof toolChoice === 'string') {
-    if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
-    return undefined;
-  }
-  if (!toolChoice || typeof toolChoice !== 'object' || Array.isArray(toolChoice)) return undefined;
-  const choice = toolChoice as Record<string, unknown>;
-  if (choice.type === 'function' && choice.function && typeof choice.function === 'object') {
-    const fn = choice.function as Record<string, unknown>;
-    if (typeof fn.name === 'string') return { type: 'function', name: fn.name };
-  }
-  return undefined;
-}
-
-function normalizeResponsesToolChoice(toolChoice: unknown): CanonicalToolChoice | undefined {
-  if (typeof toolChoice === 'string') {
-    if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
-    return undefined;
-  }
-  if (!toolChoice || typeof toolChoice !== 'object' || Array.isArray(toolChoice)) return undefined;
-  const choice = toolChoice as Record<string, unknown>;
-  if (choice.type === 'function' && typeof choice.name === 'string') {
-    return { type: 'function', name: choice.name };
-  }
-  return undefined;
 }
 
 function renderCanonicalToolChoiceToAnthropic(

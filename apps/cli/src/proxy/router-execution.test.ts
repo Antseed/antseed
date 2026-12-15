@@ -141,6 +141,30 @@ test('concurrent model lists share one request and refresh after invalidation or
   assert.equal(calls, 4)
 })
 
+test('peek reads only a fresh cached model list, as a copy, and never fetches one', async () => {
+  let calls = 0
+  let models: RouterModelEntry[] = [{ id: 'model-a' }]
+  const client: Pick<ModelRoutingClientApi, 'listModels'> = { async listModels() { calls++; return models } }
+  const modelsCache = new RoutingModelsCache()
+  assert.equal(modelsCache.peek(routingService), null)
+  assert.equal(calls, 0)
+  await modelsCache.get(client, routingService, [peer], unusedNode)
+  const peeked = modelsCache.peek(routingService)
+  assert.deepEqual(peeked, [{ id: 'model-a' }])
+  peeked?.push({ id: 'mutated' })
+  assert.deepEqual(modelsCache.peek(routingService), [{ id: 'model-a' }])
+  assert.equal(modelsCache.peek({ ...routingService, serviceId: 'other-route' }), null)
+  modelsCache.invalidate(routingService)
+  assert.equal(modelsCache.peek(routingService), null)
+  const expired = new RoutingModelsCache(0)
+  await expired.get(client, routingService, [peer], unusedNode)
+  assert.equal(expired.peek(routingService), null)
+  models = []
+  await modelsCache.get(client, routingService, [peer], unusedNode)
+  assert.deepEqual(modelsCache.peek(routingService), [])
+  assert.equal(calls, 3)
+})
+
 test('model-list requests are free control-plane calls to the selected routing peer', async () => {
   const sent: Array<{ peerId: string; options: unknown }> = []
   const client: ModelRoutingClientApi = {

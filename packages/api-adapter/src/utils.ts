@@ -1,6 +1,6 @@
 import { estimateTokenCount } from 'tokenx';
 import { sameCanonicalModel } from '@antseed/protocol';
-import type { SerializedHttpResponse, SerializedHttpResponseChunk } from './types.js';
+import type { SerializedHttpResponse, SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js';
 import { isSpeechAudio } from './speech-audio.js';
 
 const encoder = new TextEncoder();
@@ -1203,4 +1203,60 @@ export const NO_ANSWER_ERROR = { code: 'server_error', message: 'The upstream se
 export function endedWithoutAnswer(hasText: boolean, hasToolCalls: boolean, finishReason: string | null): boolean {
   return !hasText && !hasToolCalls
     && (finishReason === null || finishReason === 'stop' || finishReason === 'tool_calls');
+}
+
+export type CanonicalToolChoice =
+  | 'auto'
+  | 'none'
+  | 'required'
+  | { type: 'function'; name: string };
+
+export function normalizeAnthropicToolChoice(toolChoice: unknown): CanonicalToolChoice | undefined {
+  if (typeof toolChoice === 'string') {
+    if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
+    return undefined;
+  }
+  if (!toolChoice || typeof toolChoice !== 'object' || Array.isArray(toolChoice)) return undefined;
+  const choice = toolChoice as Record<string, unknown>;
+  if (choice.type === 'auto') return 'auto';
+  if (choice.type === 'none') return 'none';
+  if (choice.type === 'any') return 'required';
+  if (choice.type === 'tool' && typeof choice.name === 'string' && choice.name.length > 0) {
+    return { type: 'function', name: choice.name };
+  }
+  return undefined;
+}
+
+export function normalizeChatToolChoice(toolChoice: unknown): CanonicalToolChoice | undefined {
+  if (typeof toolChoice === 'string') {
+    if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
+    return undefined;
+  }
+  if (!toolChoice || typeof toolChoice !== 'object' || Array.isArray(toolChoice)) return undefined;
+  const choice = toolChoice as Record<string, unknown>;
+  if (choice.type === 'function' && choice.function && typeof choice.function === 'object') {
+    const fn = choice.function as Record<string, unknown>;
+    if (typeof fn.name === 'string') return { type: 'function', name: fn.name };
+  }
+  return undefined;
+}
+
+export function normalizeResponsesToolChoice(toolChoice: unknown): CanonicalToolChoice | undefined {
+  if (typeof toolChoice === 'string') {
+    if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
+    return undefined;
+  }
+  if (!toolChoice || typeof toolChoice !== 'object' || Array.isArray(toolChoice)) return undefined;
+  const choice = toolChoice as Record<string, unknown>;
+  if (choice.type === 'function' && typeof choice.name === 'string') {
+    return { type: 'function', name: choice.name };
+  }
+  return undefined;
+}
+
+/** The tool choice the hub reads from a request of the given API. */
+export function normalizeToolChoice(from: ServiceApiProtocol, value: unknown): CanonicalToolChoice | undefined {
+  if (from === 'anthropic-messages') return normalizeAnthropicToolChoice(value);
+  if (from === 'openai-chat-completions') return normalizeChatToolChoice(value);
+  return normalizeResponsesToolChoice(value);
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createRequestTranslationChecker, detectRequestServiceApiProtocol, selectTargetProtocolForRequest, transformRequest, transformRequestWithOutcome, untranslatableRequest } from '../src/index.js';
+import { renderCanonicalRequestToOpenAIResponsesBody } from '../src/canonical.js';
 
 const paths = {
   'openai-responses': '/v1/responses',
@@ -127,6 +128,13 @@ const cases: [Protocol, string, Record<string, unknown>][] = [
   [chat, 'tool_choice', { tools: [chatFn], tool_choice: { type: 'function', name: 'read' } }],
   [responses, 'tool_choice', { tools: [fn], tool_choice: { type: 'function', function: { name: 'read' } } }],
   [messages, 'tool_choice', { tools: [messagesFn], tool_choice: { type: 'tool' } }],
+  // A blank or malformed name selects no declared function.
+  [messages, 'tool_choice', { tools: [messagesFn], tool_choice: { type: 'tool', name: '  ' } }],
+  [chat, 'tool_choice', { tools: [chatFn], tool_choice: { type: 'function', function: [] } }],
+  [chat, 'tool_choice', { tools: [chatFn], tool_choice: { type: 'function', function: { name: '' } } }],
+  [chat, 'tool_choice', { tools: [chatFn], tool_choice: { type: 'function', function: { name: '  ' } } }],
+  [responses, 'tool_choice', { tools: [fn], tool_choice: { type: 'function', name: '' } }],
+  [responses, 'tool_choice', { tools: [fn], tool_choice: { type: 'function', name: '  ' } }],
   [chat, 'tool_choice', { tools: [chatFn], tool_choice: 'any' }],
   // A hosted tool the model may call: the hub would drop it, or ask the client to run it.
   [responses, 'tools', { tools: [{ type: 'web_search' }] }],
@@ -532,6 +540,88 @@ describe('native-only requests', () => {
           expect(check(to)).toEqual(to === messages ? expect.objectContaining({ code: 'native_protocol_required', param: 'input' }) : null);
         }
         expect(reads).toBe(1);
+      }
+    });
+  });
+
+  describe('stop sequences', () => {
+    it('keeps a Chat `stop` off Responses, which has no stop sequences', () => {
+      for (const stop of ['END', ['END', 'DONE'], '\n', ['', 'END']]) {
+        const req = request(chat, { stop });
+        expect(untranslatableRequest(chat, responses, req), JSON.stringify(stop)).toMatchObject({ code: 'native_protocol_required', param: 'stop' });
+        expect(transformRequest(req, { from: chat, to: responses })).toBeNull();
+        expect(transformRequest(req, { from: chat, to: chat })?.request).toBe(req);
+        expect(untranslatableRequest(chat, messages, req)).toBeNull();
+        expect(translate(chat, { stop }, messages).stop_sequences).toEqual(Array.isArray(stop) ? stop : [stop]);
+      }
+    });
+
+    it('keeps Messages `stop_sequences` off Responses', () => {
+      const req = request(messages, { stop_sequences: ['END'] });
+      expect(untranslatableRequest(messages, responses, req)).toMatchObject({ code: 'native_protocol_required', param: 'stop_sequences' });
+      expect(transformRequest(req, { from: messages, to: responses })).toBeNull();
+      expect(transformRequest(req, { from: messages, to: messages })?.request).toBe(req);
+      expect(untranslatableRequest(messages, chat, req)).toBeNull();
+      expect(translate(messages, { stop_sequences: ['END'] }, chat).stop).toEqual(['END']);
+    });
+
+    it('moves a Chat request with `stop` past a Responses fallback to Messages', () => {
+      const req = request(chat, { stop: ['END'] });
+      const check = createRequestTranslationChecker(chat, req);
+      const selected = selectTargetProtocolForRequest(chat, [responses, messages], to => check(to) === null);
+      expect(selected).toEqual({ targetProtocol: messages, requiresTransform: true });
+      expect(translate(chat, { stop: ['END'] }, messages).stop_sequences).toEqual(['END']);
+    });
+
+    it('translates an empty stop to Responses without a `stop`', () => {
+      for (const [from, fields] of [
+        [chat, { stop: null }], [chat, { stop: '' }], [chat, { stop: [] }], [chat, { stop: [''] }],
+        [messages, { stop_sequences: [] }], [messages, {}],
+      ] as const) {
+        expect(untranslatableRequest(from, responses, request(from, fields)), JSON.stringify(fields)).toBeNull();
+        expect(translate(from, fields, responses)).not.toHaveProperty('stop');
+      }
+    });
+
+    it('holds the Responses and the Messages verdicts from one read', () => {
+      const req = request(chat, { stop: ['END'], messages: user([{ type: 'image_url', image_url: { url: 'https://example.com/picture.png', detail: 'high' } }]) });
+      for (const order of [[responses, messages, responses], [messages, responses, messages]] as const) {
+        let reads = 0;
+        const check = createRequestTranslationChecker(chat, { path: req.path, method: req.method, get body() { reads++; return req.body; } });
+        for (const to of order) {
+          expect(check(to)).toMatchObject({ code: 'native_protocol_required', param: to === responses ? 'stop' : 'messages' });
+        }
+        expect(reads).toBe(1);
+      }
+    });
+
+    it('never renders `stop` into a Responses body', () => {
+      expect(renderCanonicalRequestToOpenAIResponsesBody({ model: 'model-a', stream: false, input: [], stop: ['END'] })).not.toHaveProperty('stop');
+    });
+  });
+
+  describe('reasoning summaries', () => {
+    it.each([
+      ['reasoning.summary', { reasoning: { summary: 'auto' } }],
+      ['reasoning.summary', { reasoning: { summary: 'concise' } }],
+      ['reasoning.summary', { reasoning: { effort: 'high', summary: 'detailed' } }],
+      ['reasoning.summary', { reasoning: { summary: 'auto' }, include: ['reasoning.encrypted_content'] }],
+      ['reasoning.generate_summary', { reasoning: { generate_summary: 'concise' } }],
+    ])('keeps an explicit %s on Responses (%#)', (param, fields) => {
+      const req = request(responses, fields);
+      expect(transformRequest(req, { from: responses, to: responses })?.request).toBe(req);
+      for (const to of [chat, messages] as const) {
+        expect(untranslatableRequest(responses, to, req)).toMatchObject({ code: 'native_protocol_required', param });
+        expect(transformRequest(req, { from: responses, to })).toBeNull();
+      }
+    });
+
+    it('translates reasoning that asks for no summary and keeps its effort', () => {
+      for (const reasoning of [{ effort: 'high' }, { effort: 'high', summary: null }, { effort: 'high', summary: '' }]) {
+        expect(untranslatableRequest(responses, chat, request(responses, { reasoning }))).toBeNull();
+        expect(translate(responses, { reasoning }, chat).reasoning_effort).toBe('high');
+        expect(untranslatableRequest(responses, messages, request(responses, { reasoning }))).toBeNull();
+        expect(transformRequest(request(responses, { reasoning }), { from: responses, to: messages })).not.toBeNull();
       }
     });
   });

@@ -42,6 +42,7 @@ import { ConversationStore, conversationId } from './conversation-store.js'
 import { isCoolingDown } from './peer-health.js'
 import { SseStreamTracker, type SseStreamSummary } from './response-quality.js'
 import { findFailingServiceOffers, resolvePeerRoutePlan, type PeerProtocolRoutePlan } from './routing.js'
+import { RoutingModelsCache } from './router-execution.js'
 import {
   BuyerProxy,
   classifyFailedAttempt,
@@ -927,6 +928,162 @@ test('a translatable routed request the router cannot rank fails at once while d
   assert.deepEqual([listed.listings, calls.routing, calls.requests.length], [1, 0, 0])
 })
 
+test('a routed native-only request with no refused offer waits for a native seller the router lists', async () => {
+  // Only a native seller of unlisted model-a is known; no offer is refused. A native seller of listed model-z joins while the router lists.
+  const arriving = makeProtocolSeller('e', 'model-z', 'openai-responses')
+  const fixture = makeDiscoveringRouterFixture([{ id: 'model-z' }], () => { fixture.peers.push(arriving) })
+  const { peers, calls, listed, send } = fixture
+  peers.splice(0, peers.length, makeNativeResponsesPeer())
+  const res = await send()
+  assert.equal(res.statusCode, 200, res.body)
+  assert.deepEqual([listed.listings, calls.routing], [1, 1])
+  assert.deepEqual(listed.ranked, [`${arriving.peerId}@model-z`])
+  assert.deepEqual(calls.requests.map(({ peer, request }) => [peer.peerId, request.path]), [[arriving.peerId, '/v1/responses']])
+})
+
+test('a routed native-only request with no refused offer asks to retry while discovery runs, then has nothing to rank', async () => {
+  const { proxy, peers, calls, listed, send } = makeDiscoveringRouterFixture([{ id: 'model-z' }])
+  peers.splice(0, peers.length, makeNativeResponsesPeer())
+  proxy['_initialDiscoveryWaitMs'] = 30
+  const waiting = await send()
+  assert.equal(waiting.statusCode, 503, waiting.body)
+  assert.equal(JSON.parse(waiting.body).error.code, 'discovery_in_progress')
+  assert.ok(waiting.headers['retry-after'])
+  proxy['_initialDiscoveryPending'] = false
+  const ended = await send()
+  assert.equal(ended.statusCode, 422, ended.body)
+  assert.equal(JSON.parse(ended.body).error.code, 'no_eligible_candidates')
+  assert.deepEqual([listed.listings, calls.routing, calls.requests.length], [1, 0, 0])
+})
+
+test('a routed Responses image with high detail waits for a Chat seller the router lists', async () => {
+  const chatAnswer = JSON.stringify({ id: 'chatcmpl-a', object: 'chat.completion', model: 'model-z',
+    choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } })
+  // Only Messages cannot carry the detail. The native seller's model-a is unlisted; a Chat seller of listed model-z joins while the router lists.
+  const arriving = makeProtocolSeller('e', 'model-z', 'openai-chat-completions')
+  const fixture = makeDiscoveringRouterFixture([{ id: 'model-z' }], () => { fixture.peers.push(arriving) })
+  const { proxy, peers, calls, listed } = fixture
+  peers.splice(0, peers.length, makeNativeResponsesPeer())
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    calls.requests.push({ peer, request })
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(chatAnswer) }
+  }
+  const image = { type: 'input_image', image_url: 'https://example.com/picture.png', detail: 'high' }
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses', body: { model: 'antseed', input: [{ role: 'user', content: [{ type: 'input_text', text: 'Describe this image.' }, image] }] },
+  }))
+  assert.equal(res.statusCode, 200, res.body)
+  assert.deepEqual([listed.listings, calls.routing], [1, 1])
+  assert.deepEqual(listed.ranked, [`${arriving.peerId}@model-z`])
+  assert.deepEqual(calls.requests.map(({ peer, request }) => [peer.peerId, request.path]), [[arriving.peerId, '/v1/chat/completions']])
+})
+
+test('a listed translated seller that leaves while the router lists no longer explains a refusal', async () => {
+  for (const ending of ['ended', 'running']) {
+    // The native seller's model-a is unlisted; the Chat seller of listed model-z leaves while the router lists.
+    const translated = makeProtocolSeller('e', 'model-z', 'openai-chat-completions')
+    const fixture = makeDiscoveringRouterFixture([{ id: 'model-z' }], () => {
+      fixture.peers.splice(fixture.peers.indexOf(translated), 1)
+      if (ending === 'ended') fixture.proxy['_initialDiscoveryPending'] = false
+    })
+    const { proxy, peers, calls, listed, send } = fixture
+    peers.splice(0, peers.length, makeNativeResponsesPeer(), translated)
+    proxy['_initialDiscoveryWaitMs'] = 30
+    const res = await send()
+    assert.equal(res.statusCode, ending === 'ended' ? 422 : 503, `${ending}: ${res.body}`)
+    assert.equal(JSON.parse(res.body).error.code, ending === 'ended' ? 'no_eligible_candidates' : 'discovery_in_progress', ending)
+    assert.deepEqual([listed.listings, calls.routing, calls.requests.length], [1, 0, 0], ending)
+  }
+})
+
+/** Caches `models` as the fixture router's list without a listing the fixture counts. */
+async function cacheRouterModels(proxy: BuyerProxy, models: RouterModelEntry[]): Promise<void> {
+  const cache: RoutingModelsCache = proxy['_routingModels']
+  await cache.get({ listModels: async () => models }, chatRouterSelection('a', 5).service, [], proxy['_node'])
+}
+
+test('a fresh cached router model list decides which refused seller explains a routed request, with no listing', async () => {
+  const send = async (models: RouterModelEntry[] | null, options: { native?: boolean; discovering?: boolean; expired?: boolean } = {}) => {
+    const { proxy, peers, calls, listed, send } = makeDiscoveringRouterFixture([{ id: 'model-a' }])
+    proxy['_initialDiscoveryPending'] = options.discovering === true
+    proxy['_initialDiscoveryWaitMs'] = 30
+    // The known sellers sell model-a and model-b over Chat Completions only; the native seller sells unlisted model-a.
+    if (options.native) peers.push(makeNativeResponsesPeer())
+    let verifications = 0
+    proxy['_effectivePolicy'] = () => ({ requireTee: true })
+    proxy['_verifyPeer'] = async () => { verifications++; return { ok: false, verified: false, reason: 'unexpected check' } }
+    if (options.expired) (proxy as any)._routingModels = new RoutingModelsCache(0)
+    if (models) await cacheRouterModels(proxy, models)
+    const res = await send()
+    assert.deepEqual([listed.listings, calls.routing, calls.requests.length, verifications], [0, 0, 0, 0], JSON.stringify({ models, options }))
+    return { status: res.statusCode, code: JSON.parse(res.body).error.code }
+  }
+  const unlisted = [{ id: 'model-z' }]
+  const free = [{ id: '*', maxPricing: { inputUsdPerMillion: 0, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 0 } }]
+  const noEligible = { status: 422, code: 'no_eligible_candidates' }
+  const refused = { status: 400, code: 'native_protocol_required' }
+  const waiting = { status: 503, code: 'discovery_in_progress' }
+  assert.deepEqual(await send(unlisted), noEligible)
+  assert.deepEqual(await send(unlisted, { native: true }), noEligible)
+  assert.deepEqual(await send(unlisted, { discovering: true }), waiting)
+  assert.deepEqual(await send(free), noEligible)
+  assert.deepEqual(await send([]), noEligible)
+  // The router lists model-b, offered after model-a: its refusal explains the request.
+  assert.deepEqual(await send([{ id: 'model-b' }]), refused)
+  // Without a fresh list, the first refused seller explains it, and nothing is listed to find out.
+  for (const expired of [false, true]) {
+    const models = expired ? unlisted : null
+    assert.deepEqual(await send(models, { expired }), refused, `expired: ${expired}`)
+    assert.deepEqual(await send(models, { expired, discovering: true }), waiting, `expired: ${expired}`)
+  }
+})
+
+test('with a fresh cached router model list, a routed request passes over an unlisted native seller for one the router lists', async () => {
+  const { proxy, peers, calls, listed, send } = makeDiscoveringRouterFixture([{ id: 'model-z' }])
+  await cacheRouterModels(proxy, [{ id: 'model-z' }])
+  const arriving = makeProtocolSeller('e', 'model-z', 'openai-responses')
+  const unlistedJoins = setTimeout(() => peers.push(makeNativeResponsesPeer()), 20)
+  const listedJoins = setTimeout(() => peers.push(arriving), 80)
+  const res = await send()
+  clearTimeout(unlistedJoins)
+  clearTimeout(listedJoins)
+  assert.equal(res.statusCode, 200, res.body)
+  assert.deepEqual([listed.listings, calls.routing], [0, 1])
+  assert.deepEqual(listed.ranked, [`${arriving.peerId}@model-z`])
+  assert.deepEqual(calls.requests.map(({ peer, request }) => [peer.peerId, request.path]), [[arriving.peerId, '/v1/responses']])
+})
+
+test('a routed native-only request with a model allow list waits while discovery runs for an allowed seller', async () => {
+  const send = async (options: { joins?: boolean; ended?: boolean; chat?: boolean } = {}) => {
+    // The router lists and the buyer allows only model-z; no known seller sells it, natively or not.
+    const arriving = makeProtocolSeller('e', 'model-z', 'openai-responses')
+    const fixture = makeDiscoveringRouterFixture([{ id: 'model-z' }], () => {
+      if (options.joins) fixture.peers.push(arriving)
+      if (options.ended) fixture.proxy['_initialDiscoveryPending'] = false
+    })
+    const { proxy, peers, calls, listed } = fixture
+    setRouter(proxy, { kind: 'router', service: chatRouterSelection('a', 5).service, allowedModels: [{ provider: 'openai', serviceId: 'model-z' }] })
+    peers.push(makeNativeResponsesPeer())
+    proxy['_initialDiscoveryWaitMs'] = 30
+    const started = Date.now()
+    const res = options.chat
+      ? await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] } }))
+      : await fixture.send()
+    const routed = calls.requests.map(({ peer, request }) => [peer.peerId, request.path])
+    return { status: res.statusCode, code: res.statusCode === 200 ? null : JSON.parse(res.body).error.code, listings: listed.listings, routed, ms: Date.now() - started, arriving }
+  }
+  const waiting = await send()
+  assert.deepEqual([waiting.status, waiting.code, waiting.listings, waiting.routed], [503, 'discovery_in_progress', 1, []])
+  const joined = await send({ joins: true })
+  assert.deepEqual([joined.status, joined.listings, joined.routed], [200, 1, [[joined.arriving.peerId, '/v1/responses']]])
+  const ended = await send({ ended: true })
+  assert.deepEqual([ended.status, ended.code, ended.listings, ended.routed], [422, 'no_eligible_candidates', 1, []])
+  // A request every chat API can carry has nothing to wait for.
+  const chat = await send({ chat: true })
+  assert.deepEqual([chat.status, chat.code, chat.listings, chat.routed], [422, 'no_eligible_candidates', 1, []])
+  assert.ok(chat.ms < 1_000, 'no discovery wait')
+})
+
 /** One seller of model-a: provider `alpha` over Chat Completions at $3/$1, provider `beta` over Messages at $1/$5. */
 function makeTwoApiSeller(betaFirst: boolean): PeerInfo {
   const seller = makePeer('a', betaFirst ? ['beta', 'alpha'] : ['alpha', 'beta'])
@@ -1036,6 +1193,32 @@ test('a Responses image with high detail goes to a Chat seller with its detail, 
     assert.deepEqual(sent.map(({ peer, request }) => [peer.peerId, request.path]), [[chatSeller.peerId, '/v1/chat/completions']])
     const body = JSON.parse(Buffer.from(defined(sent[0]).request.body).toString())
     assert.deepEqual(body.messages[0].content, [{ type: 'image_url', image_url: { url: image.image_url, detail: 'high' } }])
+  }
+})
+
+test('a Chat request with stop sequences goes to a Messages seller with them, never to a cheaper Responses seller', async () => {
+  const messagesAnswer = JSON.stringify({ id: 'msg_a', type: 'message', role: 'assistant', model: 'model-a',
+    content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } })
+  const responsesSeller = makeProtocolSeller('f', 'model-a', 'openai-responses', 0.5)
+  const messagesSeller = makeProtocolSeller('m', 'model-a', 'anthropic-messages', 1)
+  for (const order of [[responsesSeller, messagesSeller], [messagesSeller, responsesSeller]]) {
+    const { proxy, peers } = makeRankedRoutingFixture([200])
+    peers.splice(0, peers.length, ...order)
+    const sent: Array<{ peer: PeerInfo; request: SerializedHttpRequest }> = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      sent.push({ peer, request })
+      return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(messagesAnswer) }
+    }
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      sent.push({ peer, request })
+      throw new Error('unexpected stream')
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/chat/completions', body: { model: 'model-a', messages: [{ role: 'user', content: 'Hello' }], stop: ['END'] },
+    }))
+    assert.equal(res.statusCode, 200, res.body)
+    assert.deepEqual(sent.map(({ peer, request }) => [peer.peerId, request.path]), [[messagesSeller.peerId, '/v1/messages']])
+    assert.deepEqual(JSON.parse(Buffer.from(defined(sent[0]).request.body).toString()).stop_sequences, ['END'])
   }
 })
 

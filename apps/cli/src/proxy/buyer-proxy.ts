@@ -67,6 +67,7 @@ import {
   type Router,
   type RoutingSelection,
   type RoutingServiceTarget,
+  type RouteCandidate,
   type RouteRecommendation,
   type SerializedHttpRequest,
   type SerializedHttpResponse,
@@ -164,7 +165,7 @@ import {
   type ConversationIdentity,
 } from './conversation-identity.js'
 import { ConversationStore, conversationId, removeLegacyConversationFiles, type ConversationRouterSelection, type StoredConversation } from './conversation-store.js'
-import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
+import { catalogRanker, eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
 import { recordRouterUsage } from './routing-usage.js'
 import { ATTRIBUTED_SPEND_PATH, CAPABILITIES_ONLY_PARAM, SPEND_ATTRIBUTION_DB_FILE, SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed, parseSpendAttributionTag, type SpendPurpose } from './spend-attribution.js'
 import { DEPOSIT_WATCH_ACTIVE_TTL_MS, supersedesSweepReceipt, type AttributedSweepReceipt, type DepositWatcher } from './deposit-watcher.js'
@@ -5072,8 +5073,8 @@ export class BuyerProxy {
     const discoveryDeadline = Date.now() + this._initialDiscoveryWaitMs
     const discovering = this._initialDiscoveryRunning()
     let recommendations: RouteRecommendation[]
-    // Whether a destination was first refused for translation: a seller that speaks the request's API may still join.
-    let hasRefusedOffers = false
+    // Whether some chat API cannot carry this request, so a seller that speaks its own API may still be worth waiting for.
+    const isRestricted = () => CHAT_REQUEST_PROTOCOLS.some((target) => translationCheck(target) !== null)
     try {
       const client = this._modelRoutingClient
       const service = selection.service
@@ -5085,44 +5086,69 @@ export class BuyerProxy {
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer, target)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
         { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), allowedModels: selection.allowedModels, translationCheck }))
-      let selected = selectCandidates(peers)
-      hasRefusedOffers = selected.refused.length > 0
-      // Reads the peers discovery found (at once if it has ended), then selects again. False when the request is over.
-      const waitAndReselect = async (accepts: (found: PeerInfo[]) => boolean): Promise<boolean> => {
-        peers = await this._waitForInitialDiscovery(accepts, signal, discoveryDeadline)
-        if (signal.aborted) return false
+      // What the router's still-fresh catalog can rank, read without fetching it; null when no fresh catalog is cached.
+      const cachedCanRank = (): ((candidate: RouteCandidate) => boolean) | null => {
+        const models = this._routingModels.peek(service)
+        return models ? catalogRanker(models) : null
+      }
+      let active = { peers, selected: selectCandidates(peers) }
+      // Reads the peers discovery found (at once if it has ended), then selects again. Null when the request is over.
+      const waitAndReselect = async (accepts: (found: PeerInfo[]) => boolean): Promise<typeof active | null> => {
+        const found = await this._waitForInitialDiscovery(accepts, signal, discoveryDeadline)
+        if (signal.aborted) return null
         // The router itself may have joined during the wait, so its own policy check runs again.
-        const routerRefusal = this._routerRefusal(selection, requestPolicy, peers)
+        const routerRefusal = this._routerRefusal(selection, requestPolicy, found)
         if (routerRefusal) {
           log(`Routing service refused after discovery wait: ${routerRefusal.error.message}`)
           sendJson(res, 403, routerRefusal)
-          return false
+          return null
         }
-        selected = selectCandidates(peers)
-        return true
+        return { peers: found, selected: selectCandidates(found) }
       }
-      // A seller that speaks the request's own API may still be found while initial discovery runs.
-      if (!selected.candidates.length && hasRefusedOffers && discovering) {
-        if (!await waitAndReselect((found) => selectCandidates(found).candidates.length > 0)) return
+      // A seller that speaks a compatible API may still be found while initial discovery runs.
+      if (discovering && isRestricted()) {
+        const initialRanker = cachedCanRank()
+        const hasInitial = initialRanker
+          ? active.selected.candidates.some(initialRanker)
+          : active.selected.candidates.length > 0
+        if (!hasInitial) {
+          const refreshed = await waitAndReselect((found) => {
+            const { candidates } = selectCandidates(found)
+            return initialRanker ? candidates.some(initialRanker) : candidates.length > 0
+          })
+          if (!refreshed) return
+          active = refreshed
+        }
       }
-      // A request no allowed destination can take natively is refused before the router is checked or paid.
-      const upfrontRefusal = selected.candidates.length ? null : selected.refused[0]?.refusal
-      if (upfrontRefusal) {
-        writeDispatchFailure(res, this._routerTranslationFailure(requestProtocol, upfrontRefusal))
-        return
+      // A request no allowed destination can take natively, or that a fresh cached catalog shows the router cannot rank,
+      // is refused before the router is checked or paid. That catalog also says which refusal the router could have ranked.
+      const cachedRanker = cachedCanRank()
+      const hasCandidate = cachedRanker
+        ? active.selected.candidates.some(cachedRanker)
+        : active.selected.candidates.length > 0
+      if (!hasCandidate && active.selected.refused.length) {
+        const canRank = cachedRanker ?? (() => true)
+        // An empty allow list admits no seller, so there is nothing to wait for.
+        const retryable = !selection.allowedModels || selection.allowedModels.length > 0
+        throw new NoEligibleCandidatesError(
+          'None of the allowed models can be ranked by this router.',
+          active.selected.refused.find(canRank)?.refusal ?? null,
+          retryable ? canRank : undefined,
+        )
       }
       // The router reads the whole conversation, so "TEE sellers only" holds it to a passing TEE check too.
       let routerBinding: string | undefined
       if (this._effectivePolicy(requestPolicy)?.requireTee === true) {
-        const routerPeer = peers.find((peer) => peer.peerId.toLowerCase() === service.peerId.toLowerCase())
+        const routerPeer = active.peers.find((peer) => peer.peerId.toLowerCase() === service.peerId.toLowerCase())
         if (!routerPeer) throw new Error('Selected routing service is not on the network')
         const buyerIdentity = request.headers[BUYER_IDENTITY_HEADER]
         const outcome = await this._verifyPeer(routerPeer, signal, { requireTee: true, buyerIdentity })
         if (!outcome.ok) throw new Error(`Routing service failed its TEE check (${outcome.reason ?? 'failed'})`)
         routerBinding = outcome.boundTo
       }
-      const rank = (rankPeers: PeerInfo[], ranked: typeof selected) => executeRouterSelection({
-        node: this._node, client, request, peers: rankPeers, candidates: ranked.candidates, refused: ranked.refused,
+      const rank = (snapshot: typeof active) => executeRouterSelection({
+        node: this._node, client, request, peers: snapshot.peers,
+        candidates: snapshot.selected.candidates, refused: snapshot.selected.refused,
         conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
         freeOnly: isFreeOnlyPolicy(requestPolicy),
         ...(request.headers[BUYER_IDENTITY_HEADER] ? { buyerIdentity: request.headers[BUYER_IDENTITY_HEADER] } : {}),
@@ -5134,19 +5160,21 @@ export class BuyerProxy {
         },
       })
       try {
-        recommendations = await rank(peers, selected)
+        recommendations = await rank(active)
       } catch (error) {
-        // The router lists no destination it can take natively: if a destination was refused and discovery ran,
-        // wait once, within the same budget, for a native seller it can rank (one that joined meanwhile counts),
+        // The router lists no destination found so far: if some API cannot carry the request and discovery ran,
+        // wait once, within the same budget, for a seller it can rank (one that joined meanwhile counts),
         // then rank again (its model list is cached).
-        if (!(error instanceof NoEligibleCandidatesError) || !error.canRank || !hasRefusedOffers || !discovering) throw error
+        if (!(error instanceof NoEligibleCandidatesError) || !error.canRank || !discovering || !isRestricted()) throw error
         const canRank = error.canRank
-        if (!await waitAndReselect((found) => selectCandidates(found).candidates.some(canRank))) return
-        if (!selected.candidates.some(canRank)) {
-          // A listed translated seller that joined during the wait explains the miss too.
-          throw new NoEligibleCandidatesError(error.message, selected.refused.find(canRank)?.refusal ?? error.refusal, canRank)
+        const refreshed = await waitAndReselect((found) => selectCandidates(found).candidates.some(canRank))
+        if (!refreshed) return
+        active = refreshed
+        if (!active.selected.candidates.some(canRank)) {
+          // Only a listed translated seller still present explains the miss; one that left no longer does.
+          throw new NoEligibleCandidatesError(error.message, active.selected.refused.find(canRank)?.refusal ?? null, canRank)
         }
-        recommendations = await rank(peers, selected)
+        recommendations = await rank(active)
       }
     } catch (error) {
       // Report routing failures rather than silently choosing a model for the user.
@@ -5161,7 +5189,7 @@ export class BuyerProxy {
         return
       }
       // The router lists none of the destinations found so far, and a native seller it lists may still be discovered.
-      if (error instanceof NoEligibleCandidatesError && error.canRank && hasRefusedOffers && this._initialDiscoveryRunning()) {
+      if (error instanceof NoEligibleCandidatesError && error.canRank && isRestricted() && this._initialDiscoveryRunning()) {
         writeDispatchFailure(res, this._discoveryInProgressFailure(null))
         return
       }
@@ -5543,9 +5571,9 @@ export class BuyerProxy {
         }
       }
       const freeOnly = isFreeOnlyPolicy(requestPolicy)
-      const selectModelPeers = (candidateSources: PeerInfo[], checkTranslation = true): CandidatePeerRouteSelection =>
+      const selectModelPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection =>
         selectCandidatePeersForRouting(candidateSources, requestProtocol, requestedService, explicitProvider, {
-          translationCheck: checkTranslation ? translationCheck : undefined,
+          translationCheck,
           voice: requestedVoice,
           preferFreeRoutes: freeOnly,
           requiredParameters: routeRequiredParameters,
@@ -5654,12 +5682,20 @@ export class BuyerProxy {
           // matching offer is judged, so a peer's cheapest offer cannot stand in for one the policy would take.
           const unguardedPlan = requestProtocol
             ? planRoutes({ diagnosticRoutes: findMatchingServiceRoutePlans(discoveredPeers, requestProtocol, requestedService, explicitProvider) }, true)
-            : planRoutes(selectModelPeers(discoveredPeers, false), true)
+            // Without a detected API no translation is judged, so the ordinary selection is unguarded already.
+            : planRoutes(selectModelPeers(discoveredPeers), true)
           // A matching offer, allowed or not, proves the model is served over a compatible API.
           hasCompatibleOffer = unguardedPlan.verdicts.length > 0
           // Refused only when translation rules out every such route.
-          const refusals = unguardedPlan.candidates.map((candidate) => candidate.targetProtocol ? translationCheck(candidate.targetProtocol) : null)
-          const refusal = refusals.every(Boolean) ? refusals[0] ?? null : null
+          let refusal: UntranslatableRequest | null = null
+          for (const { targetProtocol } of unguardedPlan.candidates) {
+            const blocked = targetProtocol ? translationCheck(targetProtocol) : null
+            if (!blocked) {
+              refusal = null
+              break
+            }
+            refusal ??= blocked
+          }
           // A seller that speaks the request's own API may still be found: neither refuse the
           // request nor call its model unsupported while initial discovery runs.
           if (refusal && this._initialDiscoveryRunning()) {

@@ -38,6 +38,13 @@ export class RoutingModelsCache {
     return structuredClone(models)
   }
 
+  /** The catalog still fresh in the cache, without fetching; null when absent, expired or removed. */
+  peek(target: RoutingServiceTarget): RouterModelEntry[] | null {
+    const state = this.queries.getQueryState<RouterModelEntry[]>(modelsKey(target))
+    if (!state?.data || state.isInvalidated || state.dataUpdatedAt + this.ttlMs <= Date.now()) return null
+    return structuredClone(state.data)
+  }
+
   invalidate(target: RoutingServiceTarget): void {
     this.queries.removeQueries({ queryKey: modelsKey(target), exact: true })
   }
@@ -49,6 +56,18 @@ export class RoutingModelsCache {
 
 function modelsKey(target: RoutingServiceTarget): readonly [string, string, string] {
   return [target.peerId, target.provider, target.serviceId]
+}
+
+/** The router's name for a destination its catalog lists within its price limits; undefined otherwise. */
+function catalogModelFor(models: readonly RouterModelEntry[]): (candidate: RouteCandidate) => string | undefined {
+  const routerModel = routerModelResolver(models)
+  return candidate => routerModel(candidate.serviceId, candidatePricing(candidate))
+}
+
+/** Whether a router with this catalog can rank a destination. */
+export function catalogRanker(models: readonly RouterModelEntry[]): (candidate: RouteCandidate) => boolean {
+  const modelFor = catalogModelFor(models)
+  return candidate => Boolean(modelFor(candidate))
 }
 
 type ExecutionCandidate = RouteCandidate & { peer: PeerInfo }
@@ -251,10 +270,18 @@ export async function executeRouterSelection(args: {
   const protocol = routingProtocolOfTarget(peers, routingService)
   const options = protocol ? validateRouterOptions(routingClientAdapter(protocol).options, args.selection.options) : args.selection.options
   const attempt = async (): Promise<RouteRecommendation[]> => {
-    const routerModel = routerModelResolver(await untilAborted(signal, modelsCache.get(client, routingService, peers, node)))
-    const listedModelFor = (candidate: RouteCandidate) => routerModel(candidate.serviceId, candidatePricing(candidate))
+    const models = await untilAborted(signal, modelsCache.get(client, routingService, peers, node))
+    const listedModelFor = catalogModelFor(models)
+    const canRank = (candidate: RouteCandidate) => Boolean(listedModelFor(candidate))
     const allowed = args.candidates.filter(candidate => isAllowedRouterModel(allowedModels, candidate.provider, candidate.serviceId))
-    if (!allowed.length && allowedModels !== undefined) throw new NoEligibleCandidatesError('None of the allowed models is in this router’s model allow list.')
+    if (!allowed.length && allowedModels !== undefined) {
+      // An allowed seller may still be discovered, unless the allow list is empty.
+      throw new NoEligibleCandidatesError(
+        'None of the allowed models is in this router’s model allow list.',
+        null,
+        allowedModels.length > 0 ? canRank : undefined,
+      )
+    }
     // Send only models the router lists, within its price limits, named the way the router names them.
     const candidates: RouteCandidate[] = allowed.flatMap(({ peer: _peer, ...candidate }) => {
       const model = listedModelFor(candidate)
@@ -262,11 +289,9 @@ export async function executeRouterSelection(args: {
     })
     if (!candidates.length) {
       const refusal = args.refused?.find(candidate =>
-        isAllowedRouterModel(allowedModels, candidate.provider, candidate.serviceId)
-        && listedModelFor(candidate),
+        isAllowedRouterModel(allowedModels, candidate.provider, candidate.serviceId) && canRank(candidate),
       )?.refusal ?? null
-      throw new NoEligibleCandidatesError('None of the allowed models can be ranked by this router.', refusal,
-        candidate => Boolean(listedModelFor(candidate)))
+      throw new NoEligibleCandidatesError('None of the allowed models can be ranked by this router.', refusal, canRank)
     }
     const routes = await untilAborted(signal, client.selectRoute(request, peers, {
       signal, conversationKey, candidates, routingService,
