@@ -8,6 +8,7 @@ import {
 } from '../src/canonical.js';
 import {
   assessSchemaCompatibility,
+  createSchemaCompatibilityChecker,
   createStreamingAdapter,
   renderRequestBodyAsOpenAIChat,
   transformRequest,
@@ -204,6 +205,19 @@ describe('Messages output formats', () => {
       refused(MESSAGES, to, { output_format: { type: 'json_schema', schema: { ...schema, required: [] } } }, 'output_format');
       refused(MESSAGES, to, { ...legacy, ...messages }, 'output_format');
     }
+  });
+
+  it('checks a falsy malformed output format for routing as translation does', () => {
+    for (const to of [CHAT, RESPONSES] as const) {
+      for (const format of [false, 0, '']) refused(MESSAGES, to, { output_format: format }, 'output_format');
+      refused(MESSAGES, to, { output_config: { format: false } }, 'output_config.format');
+    }
+    // Absent fields and an empty tool list leave nothing to check; native requests are the upstream's.
+    for (const body of [{ output_format: null }, { output_format: undefined }, { tools: [] }, { output_config: { format: null } }]) {
+      expect(createSchemaCompatibilityChecker(body, MESSAGES)).toBeNull();
+    }
+    for (const body of [{ tools: [] }, { response_format: null }]) expect(createSchemaCompatibilityChecker(body, CHAT)).toBeNull();
+    expect(createSchemaCompatibilityChecker({ output_format: false }, MESSAGES)?.(MESSAGES)).toBeNull();
   });
 
   it('passes Messages and Responses formats through natively without checking them', () => {
@@ -747,6 +761,62 @@ describe('refusals', () => {
     expect(replay(mixedContent, [at('output_text', 'A', 0), at('refusal', 'N', 1)])).toEqual([['text', 'A'], ['refusal', 'N'], ['refusal', 'o'], ['text', 'B']]);
   });
 
+  it('never sends a terminal-only part into Messages text after a later part already went out', () => {
+    const at = (type: 'output_text' | 'refusal', value: string, contentIndex: number) =>
+      responsesEvent({ type: `response.${type}.delta`, output_index: 0, content_index: contentIndex, delta: value });
+    const [a, no, n, b] = [at('output_text', 'A', 0), at('refusal', 'No', 1), at('refusal', 'N', 1), at('output_text', 'B', 2)];
+    const messagesText = (events: Json[]) => events.map((event) => event.delta?.text ?? '').join('');
+    /** What a Messages client gets, and whether the stream ended with an error instead of a stop. */
+    const messages = (content: Json[], deltas: string[]) => {
+      const { events: out, outcome } = replayed(content, deltas, 'response.completed', MESSAGES);
+      const failed = outcome === 'error' && out.some((event) => event.type === 'error') && !out.some((event) => event.type === 'message_stop');
+      return [messagesText(out), failed ? 'error' : stopReason(out)];
+    };
+    // Both text parts streamed, the refusal between them only in the terminal answer: Messages shows text and
+    // refusals in one block, so `No` cannot follow `B`; Chat keeps them in separate fields and completes.
+    for (const streamed of [[a, b], [delta('output_text', 'A'), delta('output_text', 'B')]]) {
+      expect(messages(mixedContent, streamed)).toEqual(['AB', 'error']);
+      const chat = replayed(mixedContent, streamed);
+      expect([chatContent(chat.events), chatRefusal(chat.events), chat.outcome]).toEqual(['AB', 'No', 'completed']);
+    }
+    expect(messages(mixedContent, [no])).toEqual(['NoB', 'error']);
+    expect(messages(mixedContent, [b])).toEqual(['B', 'error']);
+    expect(messages(mixedContent, [a, n, b])).toEqual(['ANB', 'error']);
+    // Whatever is missing comes after everything that streamed: it goes out in order and the answer completes.
+    for (const streamed of [[], [a], [a, no], [a, n], [a, no, b]]) expect(messages(mixedContent, streamed)).toEqual(['ANoB', 'refusal']);
+    // Text and a refusal with the same value are never mistaken for each other.
+    const same = [{ type: 'output_text', text: 'A' }, { type: 'refusal', refusal: 'B' }, { type: 'output_text', text: 'B' }];
+    for (const streamed of [[a, b], [delta('output_text', 'A'), delta('output_text', 'B')]]) expect(messages(same, streamed)).toEqual(['AB', 'error']);
+    // The tail of an earlier part cannot follow a later part either.
+    expect(messages([{ type: 'output_text', text: 'AX' }, { type: 'refusal', refusal: 'No' }], [a, no])).toEqual(['ANo', 'error']);
+    // Plain text the stream left out after a streamed refusal keeps its parts on separate lines.
+    const refusalFirst = [{ type: 'refusal', refusal: 'No' }, { type: 'output_text', text: 'A' }, { type: 'output_text', text: 'B' }];
+    expect(messages(refusalFirst, [at('refusal', 'No', 0)])).toEqual(['NoA\nB', 'refusal']);
+    // Plain text whitespace that never streamed before a later part loses nothing a reader sees.
+    const textThenRefusal = (value: string) => [{ type: 'output_text', text: value }, { type: 'refusal', refusal: 'No' }];
+    expect(messages(textThenRefusal('A\n'), [a, no])).toEqual(['ANo', 'refusal']);
+    expect(messages(textThenRefusal('\n'), [no])).toEqual(['No', 'refusal']);
+    expect(messages([{ type: 'output_text', text: 'A' }, { type: 'refusal', refusal: 'No ' }, { type: 'output_text', text: 'B' }], [a, no, b]))
+      .toEqual(['ANoB', 'refusal']);
+    // Streamed text whose whitespace differs from the finished parts still places them, so `No` cannot follow `B`.
+    const unindexed = (value: string) => delta('output_text', value);
+    const divergent: Array<[string[], string]> = [
+      [[a, at('output_text', ' ', 2), b], 'A B'],
+      [[unindexed('A'), unindexed(' '), unindexed('B')], 'A B'],
+      [[a, at('output_text', '\nB', 2)], 'A\nB'],
+      [[unindexed('A'), unindexed('\nB')], 'A\nB'],
+      [[unindexed('\nA'), unindexed('B')], '\nAB'],
+    ];
+    for (const [streamed, text] of divergent) {
+      expect(messages(mixedContent, streamed)).toEqual([text, 'error']);
+      const chat = replayed(mixedContent, streamed);
+      expect([chatContent(chat.events), chatRefusal(chat.events), chat.outcome]).toEqual([text, 'No', 'completed']);
+    }
+    // Only whitespace streamed of the later text: everything missing still follows in order.
+    expect(messages(mixedContent, [a, at('output_text', ' ', 2)])).toEqual(['A NoB', 'refusal']);
+    expect(messages(mixedContent, [at('output_text', '\n', 0), no])).toEqual(['\nNoB', 'error']);
+  });
+
   it('finishes a partly streamed later part, and ends with an error when earlier text never streamed', () => {
     const at = (value: string, contentIndex: number) =>
       responsesEvent({ type: 'response.output_text.delta', item_id: 'msg_1', output_index: 0, content_index: contentIndex, delta: value });
@@ -834,6 +904,13 @@ describe('refusals', () => {
       // Whitespace around plain text that the stream left out changes nothing a reader sees.
       const plain = replayStream([message(text('Hello'), text(' world'))], [at('output_text', '\n\nHello world', 0, 0)]);
       expect([chatContent(plain.events), plain.outcome]).toEqual(['\n\nHello world', 'completed']);
+      // In Messages a whitespace part left before a streamed refusal is lost: an error for JSON, nothing for plain text.
+      const beforeRefusal = message(text('A'), text(' '), refusal('No'));
+      const beforeRefusalDeltas = [at('output_text', 'A', 0, 0), at('refusal', 'No', 0, 2)];
+      const json = replayStream([beforeRefusal], beforeRefusalDeltas, MESSAGES, true);
+      expect([messagesText(json.events), json.outcome]).toEqual(['ANo', 'error']);
+      const plainRefusal = replayStream([beforeRefusal], beforeRefusalDeltas, MESSAGES);
+      expect([messagesText(plainRefusal.events), plainRefusal.outcome]).toEqual(['ANo', 'completed']);
     });
 
     it('puts plain-text parts sent only by the finished answer on separate lines, and joins JSON as it is', () => {

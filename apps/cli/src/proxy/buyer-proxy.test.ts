@@ -3671,6 +3671,35 @@ test('a capable failing provider gets the self health error next to an incapable
   assert.deepEqual(await send(true), [503, 'seller_self_health_failing'])
 })
 
+test('the self health error reports the failing route the policy allows, not another provider of the same seller', async () => {
+  const peer = makePeer('b', ['paid', 'free'])
+  const price = (usd: number) => ({ defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd }, services: { 'gpt-6-sol': { inputUsdPerMillion: usd, outputUsdPerMillion: usd } } })
+  const chat = { services: { 'gpt-6-sol': ['openai-chat-completions' as const] } }
+  peer.providerPricing = { paid: price(10), free: price(0) }
+  peer.providerServiceApiProtocols = { paid: chat, free: chat }
+  peer.providerServiceHealth = {
+    paid: { services: { 'gpt-6-sol': { status: 'failing', reason: 'timeout', checkedAt: 2 } } },
+    free: { services: { 'gpt-6-sol': { status: 'failing', reason: 'rate_limited', checkedAt: 1 } } },
+  }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  ;(proxy as any)._isGatewayAuthenticated = () => true
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('must not reach a peer') }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/chat/completions',
+    headers: {
+      [GATEWAY_CONTROL_HEADER]: 'secret',
+      [ROUTING_POLICY_HEADER]: encodePolicyHeader({ maxInputUsdPerMillion: 0, maxOutputUsdPerMillion: 0, maxImageUsdPerImage: 0 }),
+    },
+    body: { model: 'gpt-6-sol', messages: [{ role: 'user', content: 'hi' }] },
+  }))
+
+  assert.equal(res.statusCode, SELF_HEALTH_ERROR_STATUS, res.body)
+  const { error } = JSON.parse(res.body)
+  assert.equal(error.code, SELLER_SELF_HEALTH_FAILING_CODE)
+  assert.equal(error.service_health.reason, 'rate_limited')
+})
+
 test('price policy checks the provider the route sends through, not the first healthy one', async () => {
   const peer = makePeer('b', ['a', 'b', 'c'])
   const price = (usd: number) => ({ defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd }, services: { 'gpt-6-sol': { inputUsdPerMillion: usd, outputUsdPerMillion: usd } } })
@@ -8389,6 +8418,44 @@ test('a native seller ruled out by policy leaves the schema error of the allowed
   const res = await invokeProxy(proxy, jsonModeRequest('gpt-5'))
   assert.equal(res.statusCode, 400, res.body)
   assert.deepEqual(JSON.parse(res.body).error, { type: 'invalid_request_error', param: 'response_format', message: 'Anthropic Messages requires a schema for JSON output.' })
+})
+
+test('a failing native seller the policy blocks is no health error: the allowed Messages-only seller\'s schema error answers', async () => {
+  const { cheap, pricier } = makeSellersWithMessagesOnlyCheapRoute()
+  pricier.providerServiceHealth = { openai: { services: { 'gpt-5': { status: 'failing', reason: 'timeout' } } } }
+  const send = async (router: unknown, headers: Record<string, string> = {}) => {
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], router, undefined, priceAndTrustPreferences)
+    ;(proxy as any)._isGatewayAuthenticated = () => true
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo) => { attempts.push(peer.peerId); throw new Error('must not reach a peer') }
+    const res = await invokeProxy(proxy, jsonModeRequest('gpt-5', headers))
+    return { res, attempts }
+  }
+  const blockedByBuyer = { ...permissiveRouter(), allowsPeerForPolicy: (_request: unknown, peer: PeerInfo) => peer.peerId !== pricier.peerId }
+  const blockedByGateway = {
+    [GATEWAY_CONTROL_HEADER]: 'secret', [ROUTING_POLICY_HEADER]: encodePolicyHeader({ allowedModels: ['gpt-5'], blockedPeerIds: [pricier.peerId] }),
+  }
+  for (const { res, attempts } of [await send(blockedByBuyer), await send(permissiveRouter(), blockedByGateway)]) {
+    assert.equal(res.statusCode, 400, res.body)
+    assert.deepEqual(JSON.parse(res.body).error, { type: 'invalid_request_error', param: 'response_format', message: 'Anthropic Messages requires a schema for JSON output.' })
+    assert.deepEqual(attempts, [])
+  }
+})
+
+test('a malformed falsy Messages output format answers 400 naming the field before a translated route is chosen', async () => {
+  const { pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([pricier], [pricier], permissiveRouter(), undefined, priceAndTrustPreferences)
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo) => { attempts.push(peer.peerId); throw new Error('must not reach a peer') }
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'anthropic-version': '2023-06-01' },
+    body: { model: 'gpt-5', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }], output_format: false },
+  }))
+  assert.equal(res.statusCode, 400, res.body)
+  const { error } = JSON.parse(res.body)
+  assert.deepEqual([error.type, error.param], ['invalid_request_error', 'output_format'])
+  assert.deepEqual(attempts, [])
 })
 
 test('a Messages-only seller ruled out by policy is no schema error and no unsupported protocol, only not found', async () => {

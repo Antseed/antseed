@@ -1,7 +1,7 @@
 import { QueryClient } from '@tanstack/query-core'
 import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type NetworkServiceOffer, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest } from '@antseed/node'
 import { detectRequestServiceApiProtocol, selectTargetProtocolForRequest, type SchemaProblem, type ServiceApiProtocol } from './service-api-adapter.js'
-import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan, type PeerProtocolRoutePlan, type SchemaProblemLookup } from './routing.js'
+import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan, selectSchemaCompatibleTarget, type PeerProtocolRoutePlan, type SchemaProblemLookup } from './routing.js'
 import { overrideRoutedModelInBody, withProviderHeader } from './request-utils.js'
 import type { RoutingSelection, RoutingServiceTarget } from '@antseed/node'
 import { candidatePricing, InvalidRouterOptionsError, RouterCannotRankError, routerModelResolver, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
@@ -54,11 +54,26 @@ function modelsKey(target: RoutingServiceTarget): readonly [string, string, stri
 type ExecutionCandidate = RouteCandidate & { peer: PeerInfo }
 /** A destination that passes every check but the request's schemas, which its route cannot keep. */
 type SchemaRejectedCandidate = { candidate: ExecutionCandidate; problem: SchemaProblem }
+/** The destinations a router may rank, and those left out only for the request's schemas. */
+export type CandidatePool = { candidates: ExecutionCandidate[]; schemaRejected: readonly SchemaRejectedCandidate[] }
 type AllowedModels = readonly { provider: string; serviceId: string }[]
 
 /** Whether a routing selection's model allow list, when it has one, admits this destination. */
 function routerAllowsModel(allowedModels: AllowedModels | undefined, destination: { provider: string; serviceId: string }): boolean {
   return allowedModels === undefined || allowedModels.some((model) => model.provider === destination.provider && model.serviceId === destination.serviceId)
+}
+
+/** Whether only the request's schemas keep this offer's own protocols from taking it. */
+function schemasRuleOut(
+  offer: NetworkServiceOffer,
+  protocol: ServiceApiProtocol | null,
+  schemaProblemFor: SchemaProblemLookup | undefined,
+): boolean {
+  if (!schemaProblemFor || !protocol) return false
+  const own = (offer.protocols.length > 0 ? offer.protocols : offer.protocol ? [offer.protocol] : []) as ServiceApiProtocol[]
+  return own.length > 0
+    && selectTargetProtocolForRequest(protocol, own) !== null
+    && selectSchemaCompatibleTarget(protocol, own, schemaProblemFor) === null
 }
 
 /**
@@ -67,14 +82,6 @@ function routerAllowsModel(allowedModels: AllowedModels | undefined, destination
  * exclude, judged on the same effective reputation (`effectiveModelReputationScore`, including the
  * live-DIFF verification penalty) automatic routing uses; `maxInputUsdPerMillion` is a soft ranking limit there and never excludes here.
  */
-/** Whether one of the protocols this offer itself advertises takes the request's schemas; true when nothing says otherwise. */
-function offerCanKeepSchemas(offer: NetworkServiceOffer, protocol: ServiceApiProtocol | null, schemaProblemFor?: SchemaProblemLookup): boolean {
-  if (!schemaProblemFor || !protocol) return true
-  const own = (offer.protocols.length > 0 ? offer.protocols : offer.protocol ? [offer.protocol] : []) as ServiceApiProtocol[]
-  if (own.length === 0) return true
-  return selectTargetProtocolForRequest(protocol, own.filter((target) => !schemaProblemFor(target))) !== null
-}
-
 export function eligibleRouterCandidates(
   request: SerializedHttpRequest,
   peers: PeerInfo[],
@@ -82,7 +89,7 @@ export function eligibleRouterCandidates(
   preferences: ModelRoutingPreferences | null,
   allowsPeer: (request: SerializedHttpRequest, peer: PeerInfo, targetProtocol?: ServiceApiProtocol | null) => boolean,
   options: { preferFreeRoutes?: boolean; schemaProblemFor?: SchemaProblemLookup } = {},
-): { candidates: ExecutionCandidate[]; schemaRejected: SchemaRejectedCandidate[] } {
+): CandidatePool {
   const protocol = detectRequestServiceApiProtocol(request)
   const explicitProvider = getExplicitProviderOverride(request)
   const preferFreeRoutes = options.preferFreeRoutes === true
@@ -119,12 +126,10 @@ export function eligibleRouterCandidates(
   }
   // As in automatic routing, a missing cached-input price lowers a seller's effective reputation only when some
   // text offer for the same request advertises one, whatever the buyer's policies say of that offer. An offer
-  // whose own protocols cannot take the request's schemas never counts against one that can.
+  // ruled out only by the request's schemas never counts against one that can keep them.
   const advertisesCachedPrice = (offer: NetworkServiceOffer) => offer.type === 'text' && offer.cachedInputUsdPerMillion !== undefined
   const preferCachedPricingWithoutSchemas = offers.some(advertisesCachedPrice)
-  const preferCachedPricing = !schemaProblemFor
-    ? preferCachedPricingWithoutSchemas
-    : offers.some((offer) => advertisesCachedPrice(offer) && offerCanKeepSchemas(offer, protocol, schemaProblemFor))
+  const preferCachedPricing = offers.some((offer) => advertisesCachedPrice(offer) && !schemasRuleOut(offer, protocol, schemaProblemFor))
   // Each available, priced text offer's destination. Where the request's schemas change it, the destination
   // the offer would have without them is kept too, with the reason, to tell why it is missing.
   const compatible: ExecutionCandidate[] = []
@@ -233,11 +238,9 @@ export async function executeRouterSelection(args: {
   client: ModelRoutingClientApi;
   request: SerializedHttpRequest;
   peers: PeerInfo[];
-  candidates?: ExecutionCandidate[];
-  /** Destinations left out only for the request's schemas: named in the error when nothing else can be ranked. */
-  schemaRejected?: readonly SchemaRejectedCandidate[];
-  /** In place of `candidates` and `schemaRejected`: builds them once the router's model list is in, from peers found meanwhile. */
-  getCandidates?: () => { candidates: ExecutionCandidate[]; schemaRejected?: readonly SchemaRejectedCandidate[] };
+  /** Builds the destinations to rank once the router's model list is in, from peers found meanwhile. Those left out
+   * only for the request's schemas are named in the error when nothing else can be ranked. */
+  getCandidates: () => CandidatePool;
   conversationKey: string | null;
   selection: Extract<RoutingSelection, { kind: 'router' }>;
   signal: AbortSignal;
@@ -261,7 +264,7 @@ export async function executeRouterSelection(args: {
   const attempt = async (): Promise<RouteRecommendation[]> => {
     const routerModel = routerModelResolver(await untilAborted(signal, modelsCache.get(client, routingService, peers, node)))
     // Built after the wait, with nothing awaited before a no-candidate error, so it judges the peers known now.
-    const pool = args.getCandidates?.() ?? { candidates: args.candidates ?? [], schemaRejected: args.schemaRejected }
+    const pool = args.getCandidates()
     // Send only allowed models the router lists, within its price limits, named the way the router names them.
     const rankable = ({ peer: _peer, ...candidate }: ExecutionCandidate): RouteCandidate[] => {
       const model = routerAllowsModel(allowedModels, candidate) ? routerModel(candidate.serviceId, candidatePricing(candidate)) : null
@@ -270,7 +273,7 @@ export async function executeRouterSelection(args: {
     const candidates = pool.candidates.flatMap(rankable)
     if (!candidates.length) {
       // The schemas are to blame only for a destination the router could otherwise have ranked.
-      const rejected = pool.schemaRejected?.find(({ candidate }) => rankable(candidate).length > 0)
+      const rejected = pool.schemaRejected.find(({ candidate }) => rankable(candidate).length > 0)
       if (rejected) throw new NoEligibleCandidatesError('None of the allowed models can enforce the request schema.', rejected.problem)
       if (allowedModels !== undefined && !pool.candidates.some(candidate => routerAllowsModel(allowedModels, candidate))) {
         throw new NoEligibleCandidatesError('None of the allowed models is in this router’s model allow list.')

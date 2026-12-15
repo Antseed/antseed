@@ -48,6 +48,8 @@ import {
   sanitizePeerDisplayName,
   speechOfferUsdPerCharacter,
   speechVoiceProblem,
+  isServiceHealthFailing,
+  providerServiceHealthFor,
   type AntseedNode,
   type FaultAttribution,
   type BuyerSpendEvent,
@@ -5552,9 +5554,22 @@ export class BuyerProxy {
           return plan?.serviceId != null
             && findMissingRouteParameters(peer, plan, requestedService, routeRequiredParameters).length === 0
         })
-        const failingRoutes = healthyRouteExists
+        const reportedFailing = healthyRouteExists
           ? []
           : findFailingServiceRoutes(discoveredPeers, requestProtocol, requestedService, explicitProvider, routeRequiredParameters, schemaProblemFor)
+        // Only a route the buyer's and gateway's policies would take once healthy makes it worth trying again,
+        // and the health reported is that route's own: its provider and service.
+        const failingIds = new Set(reportedFailing.map(({ peerId }) => peerId))
+        let failingRoutes: Array<{ peerId: string; serviceId: string; health: ServiceHealth }> = []
+        if (failingIds.size > 0) {
+          const recovered = discoveredPeers.map((peer) => (failingIds.has(peer.peerId) ? { ...peer, providerServiceHealth: undefined } : peer))
+          const peerById = new Map(discoveredPeers.map((peer) => [peer.peerId, peer]))
+          failingRoutes = planRoutes(selectModelPeers(recovered), true).candidates.flatMap(({ peerId, offer, serviceId }) => {
+            if (!failingIds.has(peerId)) return []
+            const health = providerServiceHealthFor(peerById.get(peerId)?.providerServiceHealth, offer.provider, serviceId)
+            return isServiceHealthFailing(health) ? [{ peerId, serviceId, health }] : []
+          })
+        }
         if (failingRoutes.length > 0) {
           const latest = failingRoutes.reduce((a, b) => ((b.health.checkedAt ?? 0) > (a.health.checkedAt ?? 0) ? b : a))
           const sellers = new Set(failingRoutes.map((route) => route.peerId)).size
@@ -6397,23 +6412,18 @@ export class BuyerProxy {
           'x-antseed-provider': selectedRoutePlan.provider,
         },
       }
+      // The seller's reply goes back the way the request came, buffered or live.
+      const responseOptions = {
+        from: strategy.to,
+        to: strategy.from,
+        fallbackModel: transformed.requestedModel,
+        includeReasoning: transformed.includeReasoning,
+        structuredOutput: transformed.structuredOutput,
+      }
       adaptResponse = (response: SerializedHttpResponse) =>
-        transformResponseWithOutcome(response, {
-          from: strategy.to,
-          to: strategy.from,
-          streamRequested: transformed.streamRequested,
-          fallbackModel: transformed.requestedModel,
-          includeReasoning: transformed.includeReasoning,
-          structuredOutput: transformed.structuredOutput,
-        }) ?? { response }
+        transformResponseWithOutcome(response, { ...responseOptions, streamRequested: transformed.streamRequested }) ?? { response }
       if (transformed.streamRequested) {
-        streamResponseAdapter = createStreamingAdapter({
-          from: strategy.to,
-          to: strategy.from,
-          fallbackModel: transformed.requestedModel,
-          includeReasoning: transformed.includeReasoning,
-          structuredOutput: transformed.structuredOutput,
-        })
+        streamResponseAdapter = createStreamingAdapter(responseOptions)
         if (!streamResponseAdapter) {
           res.writeHead(502, { 'content-type': 'text/plain' })
           res.end(`Failed to create stream adapter for ${transformKey}`)

@@ -342,15 +342,20 @@ export function findFailingServiceOffers(
   ))
 }
 
-/** Drops the targets a translation would refuse for this request's schemas, so the next route is tried instead. */
-function filterSchemaCompatibleProtocols(
+/**
+ * The target a request goes to among `supportedProtocols`, skipping targets a translation would refuse for the
+ * request's schemas, so the next route is tried instead. A seller that speaks the request's protocol takes it
+ * natively, untranslated.
+ */
+export function selectSchemaCompatibleTarget(
   requestProtocol: ServiceApiProtocol,
   supportedProtocols: ServiceApiProtocol[],
   schemaProblemFor: SchemaProblemLookup | undefined,
-): ServiceApiProtocol[] {
-  // A seller that speaks the request's protocol takes it natively, untranslated.
-  if (!schemaProblemFor || supportedProtocols.includes(requestProtocol)) return supportedProtocols
-  return supportedProtocols.filter((target) => schemaProblemFor(target) === null)
+): ReturnType<typeof selectTargetProtocolForRequest> {
+  const compatible = !schemaProblemFor || supportedProtocols.includes(requestProtocol)
+    ? supportedProtocols
+    : supportedProtocols.filter((target) => schemaProblemFor(target) === null)
+  return selectTargetProtocolForRequest(requestProtocol, compatible)
 }
 
 function selectProviderByProtocol(
@@ -361,8 +366,7 @@ function selectProviderByProtocol(
 ): PeerProtocolRoutePlan | null {
   let transformedFallback: PeerProtocolRoutePlan | null = null
   for (const provider of candidates) {
-    const supportedProtocols = filterSchemaCompatibleProtocols(requestProtocol, getSupportedProtocols(provider), schemaProblemFor)
-    const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols)
+    const selection = selectSchemaCompatibleTarget(requestProtocol, getSupportedProtocols(provider), schemaProblemFor)
     if (!selection) {
       continue
     }
@@ -491,8 +495,7 @@ function selectAdvertisedServiceByProtocol(
       } else if (offer.protocol) {
         supportedProtocols = [offer.protocol]
       }
-      supportedProtocols = filterSchemaCompatibleProtocols(requestProtocol, supportedProtocols, schemaProblemFor)
-      const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols)
+      const selection = selectSchemaCompatibleTarget(requestProtocol, supportedProtocols, schemaProblemFor)
       if (!selection) continue
       compatible.push({
         offer,

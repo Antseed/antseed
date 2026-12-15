@@ -3,7 +3,7 @@ import test from 'node:test'
 import { DEFAULT_MODEL_ROUTING_PREFERENCES, type PeerInfo, type SerializedHttpRequest } from '@antseed/node'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { RouterCannotRankError } from '@antseed/router-core'
-import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, resolveRouterRecommendations, RoutingModelsCache } from './router-execution.js'
+import { eligibleRouterCandidates, executeRouterSelection, type CandidatePool, NoEligibleCandidatesError, requestForRecommendation, resolveRouterRecommendations, RoutingModelsCache } from './router-execution.js'
 import { createSchemaProblemLookup } from './routing.js'
 
 const peer = {
@@ -16,6 +16,8 @@ const request: SerializedHttpRequest = {
   body: Buffer.from(JSON.stringify({ model: 'antseed', messages: [{ role: 'user', content: 'Hello' }], stream: true })),
 }
 const candidates = () => eligibleRouterCandidates(request, [peer], [], null, () => true).candidates
+/** A fixed candidate pool for `executeRouterSelection`. */
+const pool = (list = candidates(), schemaRejected: CandidatePool['schemaRejected'] = []) => () => ({ candidates: list, schemaRejected })
 
 const listAll = async () => [{ id: 'model-a' }, { id: 'model-b' }]
 const routingService = { peerId: peer.peerId, provider: 'routing-vendor', serviceId: 'route' }
@@ -68,7 +70,7 @@ test('router model lists restrict candidates, are cached, and refresh once after
   }
   const modelsCache = new RoutingModelsCache()
   const args = { node: unusedNode, client, request, modelsCache, peers: [peer],
-    candidates: [candidates()[0]!, { ...candidates()[0]!, serviceId: 'model-b' }], conversationKey: null,
+    getCandidates: pool([candidates()[0]!, { ...candidates()[0]!, serviceId: 'model-b' }]), conversationKey: null,
     signal: new AbortController().signal, selection: routerSelection }
   assert.deepEqual(await executeRouterSelection(args), [{ serviceId: 'model-a', provider: 'openai' }])
   await executeRouterSelection(args)
@@ -92,7 +94,7 @@ test('a model list refreshed after a 422 stays cached when it leaves nothing to 
     async listModels() { listCalls++; return [{ id: listCalls === 1 ? 'model-a' : 'model-z' }] },
     async selectRoute() { throw new RouterCannotRankError('cannot rank') },
   }
-  const args = { node: unusedNode, client, request, modelsCache: new RoutingModelsCache(), peers: [peer], candidates: candidates(),
+  const args = { node: unusedNode, client, request, modelsCache: new RoutingModelsCache(), peers: [peer], getCandidates: pool(),
     conversationKey: null, signal: new AbortController().signal, selection: routerSelection }
   await assert.rejects(executeRouterSelection(args), NoEligibleCandidatesError)
   assert.equal(listCalls, 2)
@@ -114,9 +116,9 @@ test('a * entry with maxPricing sends only candidates within the limit', async (
   const free = { ...base, serviceId: 'free-model', inputUsdPerMillion: 0, outputUsdPerMillion: 0 }
   const paidCache = { ...free, serviceId: 'paid-cache', cachedInputUsdPerMillion: 0.1 }
   const args = { node: unusedNode, client, request, peers: [peer], conversationKey: null, signal: new AbortController().signal, selection: routerSelection }
-  await executeRouterSelection({ ...args, candidates: [base, free, paidCache] })
+  await executeRouterSelection({ ...args, getCandidates: pool([base, free, paidCache]) })
   assert.deepEqual(sent, ['free-model'])
-  await assert.rejects(executeRouterSelection({ ...args, candidates: [base] }), /can be ranked by this router/)
+  await assert.rejects(executeRouterSelection({ ...args, getCandidates: pool([base]) }), /can be ranked by this router/)
 })
 
 test('seller model names are sent under the router\'s own name for that model', async () => {
@@ -130,7 +132,7 @@ test('seller model names are sent under the router\'s own name for that model', 
   }
   const base = candidates()[0]!
   const available = [{ ...base, serviceId: 'claude-opus-5' }, { ...base, serviceId: 'openai/gpt-5' }, { ...base, serviceId: 'mistral-large' }]
-  assert.deepEqual(await executeRouterSelection({ node: unusedNode, client, request, peers: [peer], candidates: available,
+  assert.deepEqual(await executeRouterSelection({ node: unusedNode, client, request, peers: [peer], getCandidates: pool(available),
     conversationKey: null, signal: new AbortController().signal, selection: routerSelection }), [{ serviceId: 'claude-opus-5', provider: 'openai' }])
   assert.deepEqual(sent, [['claude-opus-5', 'anthropic/claude-opus-5'], ['openai/gpt-5', 'openai/gpt-5']])
 })
@@ -170,7 +172,7 @@ test('model-list requests are free control-plane calls to the selected routing p
     sent.push({ peerId: target.peerId, options })
     return { requestId: serviceRequest.requestId, statusCode: 200, headers: {}, body: new Uint8Array() }
   } }
-  await executeRouterSelection({ node, client, request, peers: [peer], candidates: candidates(), conversationKey: null,
+  await executeRouterSelection({ node, client, request, peers: [peer], getCandidates: pool(), conversationKey: null,
     signal: new AbortController().signal, selection: routerSelection })
   assert.equal(sent.length, 1)
   assert.equal(sent[0]!.peerId, peer.peerId)
@@ -192,7 +194,7 @@ test('model allowlists restrict routing candidates and returned recommendations'
       return forbiddenOnly ? [{ serviceId: 'model-b' }] : [{ serviceId: 'model-b' }, { serviceId: 'model-a' }]
     },
   }
-  const args = { node: unusedNode, client, request, peers: [peer], candidates: available, conversationKey: null, signal: new AbortController().signal }
+  const args = { node: unusedNode, client, request, peers: [peer], getCandidates: pool(available), conversationKey: null, signal: new AbortController().signal }
   assert.deepEqual(await executeRouterSelection({ ...args, selection: { ...routerSelection, allowedModels } }), [{ serviceId: 'model-a', provider: 'openai' }])
   forbiddenOnly = true
   await assert.rejects(executeRouterSelection({ ...args, selection: { ...routerSelection, allowedModels } }), /no eligible recommendation/)
@@ -213,7 +215,7 @@ test('the selection router options are passed to the routing client, and omitted
       return [{ serviceId: 'model-a' }]
     },
   }
-  const args = { node: unusedNode, client, request, peers: [peer], candidates: candidates(), conversationKey: null, signal: new AbortController().signal }
+  const args = { node: unusedNode, client, request, peers: [peer], getCandidates: pool(), conversationKey: null, signal: new AbortController().signal }
   await executeRouterSelection({ ...args, selection: { ...routerSelection, options: { cost_quality_tradeoff: 0 } } })
   await executeRouterSelection({ ...args, selection: routerSelection })
   assert.deepEqual(seen, [0, undefined])
@@ -221,7 +223,7 @@ test('the selection router options are passed to the routing client, and omitted
 
 test('a declined recommendation fails closed and cancellation applies even if the client ignores it', async () => {
   const client: ModelRoutingClientApi = { listModels: listAll, selectRoute: async () => null }
-  const args = { node: unusedNode, client, request, peers: [peer], candidates: candidates(), conversationKey: null, signal: new AbortController().signal, selection: routerSelection }
+  const args = { node: unusedNode, client, request, peers: [peer], getCandidates: pool(), conversationKey: null, signal: new AbortController().signal, selection: routerSelection }
   await assert.rejects(executeRouterSelection(args), /no eligible/)
   const abort = new AbortController()
   client.selectRoute = () => new Promise(() => {})
@@ -241,7 +243,7 @@ test('routing purchases cannot substitute a different routing-service peer', asy
   }
   await assert.rejects(executeRouterSelection({
     node: { sendRequest: async () => { sent = true; throw new Error('must not send') } }, client, request,
-    peers: [peer], candidates: candidates(), conversationKey: null, signal: new AbortController().signal,
+    peers: [peer], getCandidates: pool(), conversationKey: null, signal: new AbortController().signal,
     selection: { kind: 'router', service: { ...routingService, peerId: 'b'.repeat(40) } },
   }), /selected routing-service peer/)
   assert.equal(sent, false)
@@ -299,6 +301,25 @@ test('a cached-input price the buyer policy rules out still counts against a sel
   }
 })
 
+test('a cached price on an offer that could never take the request counts the same with or without schemas', () => {
+  // L serves the model only over legacy Completions, which a Chat request never goes to, with a cached-input price.
+  const legacyL = {
+    ...peer, peerId: 'd'.repeat(40) as PeerInfo['peerId'],
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0.5 } } } },
+    providerServiceApiProtocols: { openai: { services: { 'model-a': ['openai-completions'] } } },
+  } as PeerInfo
+  const body = { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] }
+  const poolFor = (extra: Record<string, unknown> | null) => {
+    const schemaProblemFor = extra ? createSchemaProblemLookup('openai-chat-completions', { ...body, ...extra }) : undefined
+    const found = eligibleRouterCandidates(request, [peer, legacyL], [], DEFAULT_MODEL_ROUTING_PREFERENCES, () => true, { schemaProblemFor })
+    return [found.candidates.map(candidate => candidate.peerId), found.schemaRejected.length]
+  }
+  // A's reputation of 90 halves to 45 without a cached price, below the default minimum of 60, however the request is shaped.
+  const plain = poolFor(null)
+  assert.deepEqual(plain, [[], 0])
+  for (const extra of [{ tools: [] }, { response_format: { type: 'json_object' } }]) assert.deepEqual(poolFor(extra), plain, JSON.stringify(extra))
+})
+
 test('an alias the schemas move to another offer of the seller keeps its trust, and its cheaper alias is still blamed', async () => {
   // One seller: a cheaper Messages name with a cached-input price, and a dearer Chat name without one.
   const aliasPeer = {
@@ -320,7 +341,7 @@ test('an alias the schemas move to another offer of the seller keeps its trust, 
     async selectRoute() { ranked++; return [] },
   }
   const error = await executeRouterSelection({
-    node: unusedNode, client, request, peers: [aliasPeer], candidates: found.candidates, schemaRejected: found.schemaRejected,
+    node: unusedNode, client, request, peers: [aliasPeer], getCandidates: () => found,
     conversationKey: null, signal: new AbortController().signal, selection: routerSelection,
   }).then(() => null, (reason: unknown) => reason)
   assert.ok(error instanceof NoEligibleCandidatesError)
@@ -358,7 +379,7 @@ test('the schemas are blamed only for a destination the router could otherwise r
   const run = async (catalog: Array<{ id: string; maxPricing?: { inputUsdPerMillion: number; outputUsdPerMillion: number } }>, allowedModels?: Array<{ provider: string; serviceId: string }>) => {
     const client: ModelRoutingClientApi = { listModels: async () => catalog, async selectRoute() { ranked++; return [] } }
     const error = await executeRouterSelection({
-      node: unusedNode, client, request, peers: [peer], candidates: [], schemaRejected: [rejected], conversationKey: null,
+      node: unusedNode, client, request, peers: [peer], getCandidates: pool([], [rejected]), conversationKey: null,
       signal: new AbortController().signal, selection: { ...routerSelection, ...(allowedModels ? { allowedModels } : {}) },
     }).then(() => null, (reason: unknown) => reason)
     assert.ok(error instanceof NoEligibleCandidatesError)
@@ -430,7 +451,7 @@ test('routing purchases are registered before dispatch with their own request ID
       assert.deepEqual(tracked, ['routing-purchase'])
       assert.equal(serviceRequest.requestId, 'routing-purchase')
       return { requestId: serviceRequest.requestId, statusCode: 200, headers: {}, body: new Uint8Array() }
-    } }, client, request, peers: [peer], candidates: candidates(), conversationKey: 'chat',
+    } }, client, request, peers: [peer], getCandidates: pool(), conversationKey: 'chat',
     signal: new AbortController().signal, onRoutingRequest: requestId => tracked.push(requestId), selection: routerSelection,
   })
 })
@@ -445,7 +466,7 @@ test('routing purchases cannot reuse the parent inference request ID', async () 
   }
   await assert.rejects(executeRouterSelection({
     node: { sendRequest: async () => { throw new Error('must not dispatch') } }, client, request,
-    peers: [peer], candidates: candidates(), conversationKey: null, signal: new AbortController().signal, selection: routerSelection,
+    peers: [peer], getCandidates: pool(), conversationKey: null, signal: new AbortController().signal, selection: routerSelection,
   }), /distinct request ID/)
 })
 
@@ -477,7 +498,7 @@ test('one seller advertising a model under several names is sent to the router o
       },
     }
     const routes = await executeRouterSelection({
-      node: unusedNode, client, request, peers: [aliased, other], candidates: found, conversationKey: null,
+      node: unusedNode, client, request, peers: [aliased, other], getCandidates: pool(found), conversationKey: null,
       selection: { ...routerSelection, options: { cost_quality_tradeoff: tradeoff } }, signal: new AbortController().signal,
       modelsCache: { get: async () => [{ id: '*' }], invalidate: () => {} } as unknown as RoutingModelsCache,
     })

@@ -792,24 +792,28 @@ export function openAIResponsesUsage(usage: ReportedUsage): Record<string, unkno
 
 export type ResponsesContentPart = { type: 'text'; text: string } | { type: 'refusal'; refusal: string };
 
+/** The visible text or refusal of one Responses message content part, if it has any. Text wins over a refusal
+ * on the same part, and an empty value is nothing. */
+export function readResponsesContentPart(entry: unknown): ResponsesContentPart | null {
+  if (!entry || typeof entry !== 'object') return null;
+  const { text, refusal } = entry as Record<string, unknown>;
+  if (typeof text === 'string') return text.length > 0 ? { type: 'text', text } : null;
+  return typeof refusal === 'string' && refusal.length > 0 ? { type: 'refusal', refusal } : null;
+}
+
 /** The visible text and refusals of a Responses message `content` array or string, in order. Neighbors of
  * one kind are joined as they are, as their deltas are, so JSON split across parts stays intact; a plain-text
  * answer can pass a `textSeparator` to keep its text blocks apart. */
 export function responsesContentParts(value: unknown, textSeparator = ''): ResponsesContentPart[] {
   if (typeof value === 'string') return value.length > 0 ? [{ type: 'text', text: value }] : [];
   const parts: ResponsesContentPart[] = [];
-  for (const part of Array.isArray(value) ? value : []) {
-    if (!part || typeof part !== 'object') continue;
-    const { text, refusal } = part as Record<string, unknown>;
+  for (const entry of Array.isArray(value) ? value : []) {
+    const part = readResponsesContentPart(entry);
+    if (!part) continue;
     const last = parts.at(-1);
-    if (typeof text === 'string') {
-      if (text.length === 0) continue;
-      if (last?.type === 'text') last.text += textSeparator + text;
-      else parts.push({ type: 'text', text });
-    } else if (typeof refusal === 'string' && refusal.length > 0) {
-      if (last?.type === 'refusal') last.refusal += refusal;
-      else parts.push({ type: 'refusal', refusal });
-    }
+    if (part.type === 'text' && last?.type === 'text') last.text += textSeparator + part.text;
+    else if (part.type === 'refusal' && last?.type === 'refusal') last.refusal += part.refusal;
+    else parts.push(part);
   }
   return parts;
 }

@@ -34,7 +34,10 @@ export function createSchemaCompatibilityChecker(
 ): ((to: ServiceApiProtocol) => SchemaProblem | null) | null {
   const normalize = REQUEST_NORMALIZERS[from];
   if (!normalize) return null;
-  if (!body.tools && !body.response_format && !body.text && !body.output_config && !body.output_format) return null;
+  // The same presence rules the full check applies, so no field it would reject is skipped here.
+  const hasTools = Array.isArray(body.tools) && body.tools.length > 0;
+  const hasFormat = from === MESSAGES ? messagesOutputFormats(body).length > 0 : openAIResponseFormat(body, from) !== undefined;
+  if (!hasTools && !hasFormat) return null;
   let normalized: CanonicalLlmRequest | undefined;
   return (to) => {
     if (from === to || (to !== CHAT && to !== RESPONSES && to !== MESSAGES)) return null;
