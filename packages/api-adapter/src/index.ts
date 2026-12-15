@@ -15,6 +15,7 @@ export {
 export {
   transformResponse,
   transformResponseWithOutcome,
+  openAIErrorStatus,
   type ServiceApiResponseTransformOptions,
   type ServiceApiResponseTransformResult,
 } from './response-transform.js';
@@ -49,6 +50,7 @@ export {
   parseJsonObject,
   isStreamError,
   isStreamErrorType,
+  isPendingResponsesJob,
   SseLineScanner,
   parseMultipartFormFields,
   parseSseBlock,

@@ -2,7 +2,7 @@ import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 
-import { bufferedSseAnswer, parseJsonObject, parseSseBlock, SseBlockScanner } from '@antseed/api-adapter';
+import { bufferedSseAnswer, openAIErrorStatus } from '@antseed/api-adapter';
 import type {
   AntseedProviderPlugin,
   Provider,
@@ -491,25 +491,17 @@ function collapseResponsesSseResponse(
   response: SerializedHttpResponse,
   movedInstructions?: string,
 ): SerializedHttpResponse {
-  const sent = new TextDecoder().decode(response.body);
   // The blank line ends a last event the upstream left open.
-  const closed = `${sent}\n\n`;
-  const result = parseResponsesSse(closed);
-  if (!result) {
-    return response;
-  }
-  if (result.body.status === 'queued') {
-    // A stream that ends with its job still queued goes to the buyer as sent, with the job's ID.
-    // One read only with its last event closed goes closed, so the buyer reads it too.
-    return bufferedSseAnswer('openai-responses', sent) ? response : { ...response, body: new TextEncoder().encode(closed) };
-  }
-  const body = movedInstructions !== undefined && result.statusCode === undefined
-    ? withInstructions(result.body, movedInstructions)
-    : result.body;
-
+  const answer = bufferedSseAnswer('openai-responses', `${new TextDecoder().decode(response.body)}\n\n`);
+  if (!answer) return response;
+  // A job still queued or in progress is a Response too: the client reads its ID from the JSON.
+  const failed = answer.type === 'error' || answer.status === 'failed' || answer.status === 'cancelled';
+  const error = failed ? normalizeUpstreamStreamError(answer) : null;
+  const body = error ?? (movedInstructions === undefined ? answer : withInstructions(answer, movedInstructions));
   return {
     ...response,
-    statusCode: result.statusCode ?? response.statusCode,
+    // A request error or rate limit keeps the status a JSON reply would have had.
+    statusCode: error ? openAIErrorStatus(error.error) : response.statusCode,
     headers: {
       ...response.headers,
       'content-type': 'application/json',
@@ -518,35 +510,13 @@ function collapseResponsesSseResponse(
   };
 }
 
-function parseResponsesSse(text: string): { body: Record<string, unknown>; statusCode?: number } | null {
-  const buffered = bufferedSseAnswer('openai-responses', text);
-  const answer = !buffered || buffered.status === 'queued' ? flatTerminalAnswer(text) ?? buffered : buffered;
-  if (!answer) return null;
-  if (answer.type === 'error' || answer.status === 'failed' || answer.status === 'cancelled') {
-    return { body: normalizeUpstreamStreamError(answer), statusCode: 502 };
-  }
-  return { body: answer };
-}
-
-/** A terminal event that carries the answer's output itself, not under `response`. */
-function flatTerminalAnswer(text: string): Record<string, unknown> | null {
-  for (const block of new SseBlockScanner().push(text)) {
-    const event = parseSseBlock(block);
-    const frame = event && parseJsonObject(event.data);
-    if (!frame) continue;
-    const type = frame.type ?? event.event;
-    if ((type === 'response.completed' || type === 'response.incomplete')
-      && (Array.isArray(frame.output) || typeof frame.output_text === 'string')) return frame;
-  }
-  return null;
-}
-
-function normalizeUpstreamStreamError(payload: Record<string, unknown>): Record<string, unknown> {
+function normalizeUpstreamStreamError(payload: Record<string, unknown>): { error: Record<string, unknown> } {
   const error = payload.error && typeof payload.error === 'object' && !Array.isArray(payload.error)
     ? payload.error as Record<string, unknown>
     : {};
   const fallback = payload.status === 'cancelled' ? 'The response was cancelled' : 'Responses stream failed';
-  const message = [error.message, payload.message, payload.error].find((value) => typeof value === 'string') ?? fallback;
+  const message = [error.message, payload.message, payload.error]
+    .find((value): value is string => typeof value === 'string' && value.trim().length > 0) ?? fallback;
   const type = typeof error.type === 'string'
     ? error.type
     : (typeof payload.type === 'string' ? payload.type : 'api_error');

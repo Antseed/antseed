@@ -7761,7 +7761,8 @@ for (const status of ['queued', 'in_progress']) {
       })
       // An earlier failure, unrelated to this job: accepting the job neither adds to it nor clears it.
       const earlier = { failureStreak: 1, lastFailureAt: clock.now() - 60_000, lastReason: 'seller-5xx', cooldownUntil: 0, lastSuccessAt: 0 }
-      if (mode !== 'native') (proxy as any)._peerHealth.set(cheap.peerId, earlier)
+      ;(proxy as any)._peerHealth.set(cheap.peerId, earlier)
+      const trace = captureTrace(proxy)
       const res = await invokeProxy(proxy, makeProxyRequest(mode === 'native'
         ? { path: '/v1/responses', body: { model: 'gpt-5', background: true, input: 'hi' } }
         : { path: '/v1/chat/completions', body: { model: 'gpt-5', stream: mode === 'stream fallback', messages: [{ role: 'user', content: 'hi' }] } }))
@@ -7769,14 +7770,16 @@ for (const status of ['queued', 'in_progress']) {
       if (mode === 'native') {
         assert.equal(res.statusCode, 200)
         assert.deepEqual(JSON.parse(res.body), job)
-        assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 0)
       } else {
         assert.equal(res.statusCode, 502)
         assert.ok(res.body.includes(status))
-        assert.deepEqual(routerResults, [])
-        assert.deepEqual(healthOf(proxy, cheap), { ...earlier, lastSuccessAt: clock.now() })
-        assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 0)
       }
+      // A job is neither a failure nor a finished answer, whoever reads it.
+      assert.deepEqual(routerResults, [])
+      assert.deepEqual(healthOf(proxy, cheap), { ...earlier, lastSuccessAt: clock.now() })
+      assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 0)
+      assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.successes ?? 0, 0)
+      assert.equal(trace()?.answeringSeller('success'), null)
     })
   }
 }
@@ -7864,20 +7867,28 @@ test('a buffered Responses stream that ends with a queued job is dispatched once
 /** Two Responses sellers of gpt-5 for a native Responses client: the first answers `sse` as a buffered stream, the second a real answer. */
 async function nativeResponsesStream(sse: string, stream: boolean) {
   const { cheap, extra } = makeModelSellers()
-  const { proxy, attempts } = makeBufferedReplyFixture({
-    protocol: 'openai-responses', peers: [cheap, extra],
+  const { router, routerResults } = recordingRouter()
+  const { proxy, attempts, clock } = makeBufferedReplyFixture({
+    protocol: 'openai-responses', peers: [cheap, extra], router,
     reply: (requestId, attempt) => attempt > 1 ? jsonResponse(requestId, 200, responsesAnswer) : sseResponse(requestId, 200, sse),
   })
   await invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', body: { model: 'gpt-5', stream, input: 'hi' } }))
-  return { attempts, peers: { cheap, extra } }
+  return { attempts, peers: { cheap, extra }, routerResults, health: sellerHealthOf(proxy, cheap, clock.now()) }
 }
 
 for (const stream of [false, true]) {
   const job = { id: 'resp_job', object: 'response', output: [] }
-  test(`a native buffered Responses stream that ends with a queued job is dispatched once (stream: ${stream})`, async () => {
-    for (const response of [{ ...job, status: 'queued' }, { id: job.id, status: 'queued' }]) {
-      const { attempts, peers } = await nativeResponsesStream(sseEvent('response.queued', { response }), stream)
+  test(`a native buffered Responses stream that ends with an accepted job is dispatched once, and scored as neither (stream: ${stream})`, async () => {
+    for (const sse of [
+      sseEvent('response.queued', { response: { ...job, status: 'queued' } }),
+      sseEvent('response.queued', { response: { id: job.id, status: 'queued' } }),
+      sseEvent('response.created', { response: { ...job, status: 'in_progress', background: true } }),
+    ]) {
+      const { attempts, peers, routerResults, health } = await nativeResponsesStream(sse, stream)
       assert.deepEqual(attempts, [peers.cheap.peerId])
+      assert.deepEqual(routerResults, [])
+      assert.equal(health?.failures ?? 0, 0)
+      assert.equal(health?.successes ?? 0, 0)
     }
   })
 
@@ -7892,6 +7903,67 @@ for (const stream of [false, true]) {
       const { attempts, peers } = await nativeResponsesStream(sse, stream)
       assert.deepEqual(attempts, [peers.cheap.peerId, peers.extra.peerId])
     }
+  })
+}
+
+/** A live stream from the first of two Responses sellers, for a streaming client of `path`; the second answers in full. */
+async function liveResponsesStream(t: TestContext, sse: string, path = '/v1/responses') {
+  const { cheap, extra } = makeModelSellers()
+  const { router, routerResults } = recordingRouter()
+  const { proxy, attempts, clock } = makeBufferedReplyFixture({
+    protocol: 'openai-responses', peers: [cheap, extra], router, reply: (requestId) => jsonResponse(requestId, 200, responsesAnswer),
+  })
+  ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, () => sse)
+  const earlier = { failureStreak: 1, lastFailureAt: clock.now() - 60_000, lastReason: 'seller-5xx', cooldownUntil: 0, lastSuccessAt: 0 }
+  ;(proxy as any)._peerHealth.set(cheap.peerId, earlier)
+  const dispatches = spyOnDispatch(t, proxy)
+  const trace = captureTrace(proxy)
+  const prompt = path === '/v1/responses' ? { input: 'hi' } : { messages: [{ role: 'user', content: 'hi' }] }
+  const res = await invokeProxy(proxy, makeProxyRequest({ path, headers: { accept: 'text/event-stream' }, body: { model: 'gpt-5', stream: true, ...prompt } }))
+  return {
+    res, attempts, routerResults, dispatches, earlier, peers: { cheap, extra },
+    health: healthOf(proxy, cheap), seller: sellerHealthOf(proxy, cheap, clock.now()), now: clock.now(), trace: trace(),
+  }
+}
+
+const liveJob = { id: 'resp_job', object: 'response', output: [] }
+for (const [name, sse, path] of [
+  ['a queued job', sseEvent('response.queued', { response: { ...liveJob, status: 'queued' } }), '/v1/responses'],
+  ['a queued job ended by [DONE]', `${sseEvent('response.queued', { response: { ...liveJob, status: 'queued' } })}data: [DONE]\n\n`, '/v1/responses'],
+  ['a background job in progress', sseEvent('response.created', { response: { ...liveJob, status: 'in_progress', background: true } }), '/v1/responses'],
+  ['a queued job for a translated Chat client', sseEvent('response.queued', { response: { ...liveJob, status: 'queued' } }), '/v1/chat/completions'],
+] as const) {
+  test(`a live Responses stream that delivers ${name} is neither a failure nor an answer`, async (t) => {
+    const { res, attempts, routerResults, dispatches, earlier, peers, health, seller, now, trace } = await liveResponsesStream(t, sse, path)
+    assert.equal(res.statusCode, 200)
+    if (path === '/v1/responses') assert.ok(res.body.includes('resp_job'), res.body)
+    assert.deepEqual(attempts, [peers.cheap.peerId])
+    assert.deepEqual(dispatches, [{ done: true, outcome: 'accepted-job' }])
+    assert.deepEqual(routerResults, [])
+    assert.deepEqual(health, { ...earlier, lastSuccessAt: now })
+    assert.equal(seller?.failures ?? 0, 0)
+    assert.equal(seller?.successes ?? 0, 0)
+    assert.equal(trace?.answeringSeller('success'), null)
+  })
+}
+
+for (const [name, sse, outcome, success] of [
+  ['an error event after a queued job', sseEvent('response.queued', { response: { ...liveJob, status: 'queued' } })
+    + 'event: error\ndata: {"error":{"message":"boom"}}\n\n', 'seller-interrupted', false],
+  ['a string error after a queued job', sseEvent('response.queued', { response: { ...liveJob, status: 'queued' } })
+    + 'data: {"error":"boom"}\n\n', 'seller-interrupted', false],
+  ['a foreground answer cut short', sseEvent('response.created', { response: { ...liveJob, status: 'in_progress' } })
+    + sseEvent('response.output_text.delta', { output_index: 0, delta: 'par' }), 'seller-interrupted', false],
+  ['a queued job that completed', sseEvent('response.queued', { response: { ...liveJob, status: 'queued' } })
+    + sseEvent('response.output_text.delta', { output_index: 0, delta: 'answer' })
+    + sseEvent('response.completed', { response: { ...liveJob, status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'answer' }] }] } }), 'completed', true],
+] as const) {
+  test(`a live Responses stream with ${name} is scored by how it ended`, async (t) => {
+    const { attempts, routerResults, dispatches, peers, seller } = await liveResponsesStream(t, sse)
+    assert.deepEqual(attempts, [peers.cheap.peerId])
+    assert.equal((dispatches[0] as { outcome: string }).outcome, outcome)
+    assert.deepEqual(routerResults, [success])
+    assert.equal(seller?.successes ?? 0, success ? 1 : 0)
   })
 }
 

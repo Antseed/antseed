@@ -20,6 +20,7 @@ import {
   endedWithoutAnswer,
   extractErrorMessage,
   isCutStopReason,
+  isNonEmptyString,
   isRecord,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
@@ -43,8 +44,8 @@ export interface ServiceApiResponseTransformOptions {
 export interface ServiceApiResponseTransformResult {
   response: SerializedHttpResponse;
   /**
-   * Present for any translated 2xx JSON answer: true when the model stopped with no text
-   * and no tool call under a normal finish reason (`endedWithoutAnswer`).
+   * Present for any translated 2xx answer, JSON or a buffered SSE stream: true when the model stopped
+   * with no text and no tool call under a normal finish reason (`endedWithoutAnswer`).
    */
   noAnswer?: boolean;
   /** A synchronous translation cannot deliver a pending Responses job. Retrying would start another job. */
@@ -91,27 +92,14 @@ export function transformResponseWithOutcome(
   const parsed = parseJsonObject(text) ?? (success ? bufferedSseAnswer(options.from, text) : null);
   if (!parsed) {
     return success
-      ? failedAnswer(response, options, 'The upstream returned an unreadable or unfinished answer')
+      ? failedAnswer(response, options, { message: 'The upstream returned an unreadable or unfinished answer' })
       : { response };
   }
   if (success) {
     const failure = bufferedFailure(parsed, options.from);
     if (failure) return failedAnswer(response, options, failure);
   } else if (response.statusCode >= 400) {
-    let statusCode = response.statusCode;
-    // Anthropic's 529 (overloaded) is no HTTP status an OpenAI client knows; 503 is the standard one.
-    if (statusCode === 529 && options.to !== 'anthropic-messages') statusCode = 503;
-    // A relayed `billing_error` is the seller's upstream account out of credit, as on a 2xx (see MESSAGES_ERROR_STATUS).
-    if (
-      statusCode === 402
-      && options.from === 'anthropic-messages'
-      && isRecord(parsed.error)
-      && parsed.error.type === 'billing_error'
-    ) statusCode = 502;
-    // A seller that collapses a failed Responses stream into JSON sends every failure as a 502, a bad request included.
-    if (statusCode === 502 && options.from === 'openai-responses' && isRecord(parsed.error)) {
-      statusCode = openAIErrorStatus(parsed.error);
-    }
+    const statusCode = mapRelayedErrorStatus(response.statusCode, parsed.error, options);
     return { response: transformErrorResponse({ ...response, statusCode }, parsed, options) };
   }
 
@@ -123,12 +111,17 @@ export function transformResponseWithOutcome(
   if (success) {
     const cut = normalized.incomplete || isCutStopReason(normalized.stopReason);
     for (const item of normalized.output) {
-      if (item.type !== 'function_call' || toolArgumentsObject(item.arguments)) continue;
+      if (item.type !== 'function_call') continue;
+      if (toolArgumentsObject(item.arguments)) {
+        // Every renderer leaves out an unfinished call, so only a call to execute needs its name.
+        if (isUnfinishedCall(normalized, item) || isNonEmptyString(item.name)) continue;
+        return failedAnswer(response, options, { message: 'The upstream sent a tool call without a name' });
+      }
       // A cut answer may stop mid-object in any call still being written (parallel calls can
       // interleave); every renderer then marks that call incomplete or drops it. A whole JSON
       // value that is no object, other text, or a call the upstream marked completed is broken.
       if (!cut || item.status === 'completed' || !isTruncatedJsonObjectPrefix(item.arguments)) {
-        return failedAnswer(response, options, 'The upstream returned invalid tool arguments');
+        return failedAnswer(response, options, { message: 'The upstream returned invalid tool arguments' });
       }
     }
   }
@@ -181,12 +174,25 @@ const MESSAGES_ERROR_STATUS = new Map<unknown, number>([
   ['timeout_error', 504], ['overloaded_error', 503],
 ]);
 
-function openAIErrorStatus(error: Record<string, unknown>): number {
+/** The HTTP status of an OpenAI error object: a request error is the buyer's 400, a rate limit 429, any other 502. */
+export function openAIErrorStatus(error: Record<string, unknown>): number {
   const type = typeof error.type === 'string' ? error.type : '';
   const code = typeof error.code === 'string' && error.code.trim() ? error.code : type;
   if (code === 'rate_limit_exceeded') return 429;
   if (REQUEST_ERRORS.has(code) || type === 'invalid_request_error') return 400;
   return 502;
+}
+
+/** The status a relayed HTTP error keeps once translated. */
+function mapRelayedErrorStatus(statusCode: number, error: unknown, options: ServiceApiResponseTransformOptions): number {
+  // Anthropic's 529 (overloaded) is no HTTP status an OpenAI client knows; 503 is the standard one.
+  if (statusCode === 529 && options.to !== 'anthropic-messages') return 503;
+  if (!isRecord(error)) return statusCode;
+  // A relayed `billing_error` is the seller's upstream account out of credit, as on a 2xx (see MESSAGES_ERROR_STATUS).
+  if (statusCode === 402 && options.from === 'anthropic-messages' && error.type === 'billing_error') return 502;
+  // A seller that collapses a failed Responses stream into JSON sends every failure as a 502, a bad request included.
+  if (statusCode === 502 && options.from === 'openai-responses') return openAIErrorStatus(error);
+  return statusCode;
 }
 
 /** Validate the source envelope before normalization defaults missing lists to empty answers. */
@@ -203,7 +209,11 @@ function bufferedFailure(body: Record<string, unknown>, from: ServiceApiProtocol
   const invalid = { message: 'The upstream returned a body that does not contain an answer' };
   if (responses) {
     if (body.status === 'queued' || body.status === 'in_progress') {
-      return { message: `The upstream response is still ${body.status}`, acceptedJob: true };
+      // Only a job with an ID is one the client can still collect; without one it is a broken answer.
+      // A response in progress that says it runs in the foreground is no job to collect.
+      const message = `The upstream response is still ${body.status}`;
+      const accepted = isNonEmptyString(body.id) && (body.status === 'queued' || body.background !== false);
+      return accepted ? { message, acceptedJob: true } : { message };
     }
     return Array.isArray(body.output) ? null : invalid;
   }
@@ -220,9 +230,8 @@ function bufferedFailure(body: Record<string, unknown>, from: ServiceApiProtocol
 function failedAnswer(
   response: SerializedHttpResponse,
   options: ServiceApiResponseTransformOptions,
-  failure: BufferedFailure | string,
+  { status = 502, message, error, acceptedJob }: BufferedFailure,
 ): ServiceApiResponseTransformResult {
-  const { status = 502, message, error, acceptedJob } = typeof failure === 'string' ? { message: failure } : failure;
   return {
     response: transformErrorResponse({ ...response, statusCode: status }, { error: { ...error, message } }, options),
     ...(acceptedJob ? { acceptedJob } : {}),

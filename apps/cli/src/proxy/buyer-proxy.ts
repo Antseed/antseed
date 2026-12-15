@@ -919,8 +919,8 @@ interface PreparedClientResponse {
   adaptedNoAnswer: boolean | undefined
   untranslatedClientEmpty: boolean
   /**
-   * An accepted Responses job cannot be rendered for a synchronous client. Even a 502
-   * from the adapter must not cause another seller to start the same work.
+   * A Responses job the seller accepted and has not ended: no answer yet, and another seller
+   * must not start the same work. A translated client gets a 502, a native one the pending job.
    */
   acceptedJob: boolean
 }
@@ -6312,11 +6312,13 @@ export class BuyerProxy {
       }))) {
         return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer }
       }
-      if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
+      // An accepted job has no answer yet, so it gives no speed sample either.
+      if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !acceptedJob && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
         this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
       }
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
+      if (acceptedJob) return { done: true, outcome: 'accepted-job' }
       // A reply with no body is no answer for the client either; it is
       // neither retried nor counted against the seller, as before.
       const bodiless = !isVideo && isBodilessCompletion(response.statusCode, response.body, requestForPeer.path)
@@ -6470,6 +6472,9 @@ export class BuyerProxy {
         } else {
           adaptedNoAnswer = adapted.noAnswer
         }
+      } else if (allowTranslation && !adaptResponse && requestProtocol === 'openai-responses' && prepared.statusCode < 300) {
+        // A native client gets the pending job itself, which is still no answer.
+        acceptedJob = readAnswerBody(prepared.headers['content-type'], prepared.body).acceptedJob === true
       }
       prepared = adaptOpenAICompatibleErrorResponse(prepared, requestProtocol)
       prepared = this._withFriendlyUploadLimitError(prepared, requestForPeer.body.length, requestedService)
@@ -6477,6 +6482,36 @@ export class BuyerProxy {
         prepared = inject402PeerId(prepared, selectedPeer.peerId)
       }
       return { response: prepared, wasFreeTierRefusal: freeTierRefusal !== null, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob }
+    }
+    // What one attempt teaches the router and the seller's health, on either path.
+    const recordAttemptOutcome = (response: SerializedHttpResponse, outcome: {
+      responseFault: ReturnType<typeof responseFaultAttribution>
+      modelNotFound: boolean
+      noAnswerFailure: boolean
+      /** Why the seller's stream broke off; null for an answer that did not. */
+      interruptionReason: string | null
+      latencyMs: number
+      tokens: number
+      acceptedJob: boolean
+    }): void => {
+      if (outcome.responseFault === 'buyer') {
+        this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
+        return
+      }
+      // An accepted job is neither a failure nor a finished answer: it only shows the seller was reached.
+      if (outcome.acceptedJob) {
+        this._recordPeerReachableWithoutRecovery(selectedPeer.peerId)
+        return
+      }
+      router?.onResult(selectedPeer, {
+        success: !outcome.modelNotFound && outcome.interruptionReason === null && !outcome.noAnswerFailure
+          && isRouterSuccess(response.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),
+        latencyMs: outcome.latencyMs,
+        tokens: outcome.tokens,
+      })
+      this._recordPeerResponseHealth(
+        selectedPeer.peerId, healthStatusFor(response), requestForPeer.path, { streamFailed: outcome.interruptionReason !== null },
+      )
     }
     const startTime = Date.now()
     const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs)
@@ -6554,7 +6589,7 @@ export class BuyerProxy {
         recordRouterUsage(this._modelRoutingClient, routingConversationKey, requestForPeer, response, selectedPeer, requestSignal)
 
         const prepared = prepareClientResponse(response, !streamed)
-        const { response: responseForClient, wasFreeTierRefusal, adaptedNoAnswer, acceptedJob } = prepared
+        const { response: responseForClient, wasFreeTierRefusal, adaptedNoAnswer } = prepared
 
         const finishedAt = Date.now()
         if (!streamed) {
@@ -6623,32 +6658,19 @@ export class BuyerProxy {
         const sellerState = adapterOutcome === 'completed' || adapterOutcome === 'incomplete'
           ? 'answered'
           : sellerSummary?.streamState
-        const streamResult = completedStreamDispatch(
-          sellerStream,
-          checked && sellerState ? { seller: sellerState, client: clientSummary.streamState } : null,
-        )
+        // A live stream that accepted a background job: a translated client's stream ends cut off,
+        // since its protocol has no pending job, but the seller did what was asked.
+        const acceptedJob = prepared.acceptedJob
+          || (streamedOk && sellerSummary?.acceptedJob === true && (adapterOutcome === null || adapterOutcome === 'cut_off'))
+        const streamResult: CompletedPeerDispatch = acceptedJob
+          ? { done: true, outcome: 'accepted-job' }
+          : completedStreamDispatch(sellerStream, checked && sellerState ? { seller: sellerState, client: clientSummary.streamState } : null)
         // An error event or a cut-off answer: the seller was reached, but did not answer.
         const interruptionReason = streamResult.outcome === 'seller-interrupted' ? streamResult.reason : null
         const noAnswerFailure = !pinned && (adaptedNoAnswer === true || (adapterOutcome !== null && sellerStream === 'empty'))
-        // An accepted job is neither a failure nor a finished answer: it only shows the seller was reached.
-        if (router && responseFault !== 'buyer' && !acceptedJob) {
-          router.onResult(selectedPeer, {
-            success: !modelNotFound && interruptionReason === null && !noAnswerFailure
-              && isRouterSuccess(responseForClient.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),
-            latencyMs,
-            tokens: telemetry.usage.totalTokens,
-          })
-        }
-
-        if (responseFault === 'buyer') {
-          this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
-        } else if (acceptedJob) {
-          this._recordPeerReachableWithoutRecovery(selectedPeer.peerId)
-        } else {
-          this._recordPeerResponseHealth(
-            selectedPeer.peerId, healthStatusFor(responseForClient), requestForPeer.path, { streamFailed: interruptionReason !== null },
-          )
-        }
+        recordAttemptOutcome(responseForClient, {
+          responseFault, modelNotFound, noAnswerFailure, interruptionReason, latencyMs, tokens: telemetry.usage.totalTokens, acceptedJob,
+        })
 
         if (started) {
           // Already sent, so there is nothing to compare against: an empty
@@ -6660,7 +6682,7 @@ export class BuyerProxy {
             if (pinned && this._attribution.isBuyerHealthy(this._now())) {
               this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(interruptionReason))
             }
-          } else if (streamedOk && !requestSignal.aborted) {
+          } else if (streamedOk && !requestSignal.aborted && !acceptedJob) {
             // An answer that could not be timed still gives its speed, from the first frame to the end.
             this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, {
               firstTokenMs: sellerClock.elapsedAt(started.at),
@@ -6740,25 +6762,15 @@ export class BuyerProxy {
         if (modelNotFound) {
           this._onModelNotFound(selectedPeer.peerId, requestedService)
         }
-        const noAnswerFailure = !pinned && adaptedNoAnswer === true
-        // Report result to router for learning. An accepted job is neither a failure nor a
-        // finished answer: it only shows the seller was reached.
-        if (router && responseFault !== 'buyer' && !acceptedJob) {
-          router.onResult(selectedPeer, {
-            success: !modelNotFound && !noAnswerFailure
-              && isRouterSuccess(response.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),
-            latencyMs,
-            tokens: telemetry.usage.totalTokens,
-          })
-        }
-
-        if (responseFault === 'buyer') {
-          this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
-        } else if (acceptedJob) {
-          this._recordPeerReachableWithoutRecovery(selectedPeer.peerId)
-        } else {
-          this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path)
-        }
+        recordAttemptOutcome(response, {
+          responseFault,
+          modelNotFound,
+          noAnswerFailure: !pinned && adaptedNoAnswer === true,
+          interruptionReason: null,
+          latencyMs,
+          tokens: telemetry.usage.totalTokens,
+          acceptedJob,
+        })
 
         return finishBufferedResponse(prepared, {
           telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute),

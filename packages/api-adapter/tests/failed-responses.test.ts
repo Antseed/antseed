@@ -61,6 +61,12 @@ describe('translated buffered replies', () => {
       const result = translate(responses, chat, body);
       expect(result.status).toBe(502);
       expect(result.noAnswer).toBeUndefined();
+      // A pending status without an ID is no job a client could collect, so it stays retryable.
+      expect(result.acceptedJob).toBeUndefined();
+    }
+    for (const status of ['queued', 'in_progress']) {
+      expect(translate(responses, chat, { id: 'resp_1', status, output: [] }).acceptedJob).toBe(true);
+      expect(translate(responses, chat, { id: ' ', status, output: [] }).acceptedJob).toBeUndefined();
     }
     expect(translate(chat, messages, { choices: [{}] }).status).toBe(502);
     expect(translate(messages, responses, {}).status).toBe(502);
@@ -549,8 +555,8 @@ describe('translated buffered replies', () => {
       for (const stream of [false, true]) {
         const toChat = translate(messages, chat, body, stream);
         expect(toChat.status).toBe(200);
-        // A call with no arguments is left out; partial ones stay, as under a length cut, never as finished calls.
-        expect(toChat.text).not.toContain(args ? '"finish_reason":"tool_calls"' : 'tool_calls');
+        // A block the refusal left open is no finished call, with or without arguments.
+        expect(toChat.text).not.toContain('tool_calls');
         expect(translate(messages, responses, body, stream).status).toBe(200);
       }
       expect(translate(messages, responses, body).json().output[0]).toMatchObject({ status: 'incomplete', arguments: args });
@@ -728,5 +734,218 @@ describe('translated buffered replies', () => {
       expect(translate(chat, messages, answer).json().content).toEqual([{ type: 'tool_use', id: 'call_1', name: 'lookup', input: {} }]);
       expect(translate(chat, responses, answer).status).toBe(200);
     }
+  });
+
+  it('accepts a background job a stream left in progress, never a foreground one or one a later event replaced', () => {
+    const background = (type: string) => event(type, { response: { id: 'resp_1', status: 'in_progress', background: true } });
+    const queued = event('response.queued', { response: { id: 'resp_1', status: 'queued' } });
+    const sparse = event('response.in_progress', { response: { status: 'in_progress', usage: null } });
+    for (const body of [background('response.created'), background('response.in_progress'), queued + sparse]) {
+      for (const stream of [false, true]) {
+        const result = translate(responses, chat, body, stream);
+        expect(result.status).toBe(502);
+        expect(result.acceptedJob).toBe(true);
+      }
+    }
+    for (const body of [
+      event('response.in_progress', { response: { id: 'resp_1', status: 'in_progress' } }),
+      event('response.created', { response: { status: 'in_progress', background: true } }),
+      // Another response's events end the job an earlier one accepted.
+      queued + event('response.created', { response: { id: 'resp_2', status: 'in_progress' } }),
+      // A malformed terminal event decides nothing, not even that the queued job stands.
+      queued + event('response.completed', {}),
+      `${queued}event: response.completed\ndata:\n\n`,
+    ]) {
+      const result = translate(responses, chat, body);
+      expect(result.status).toBe(502);
+      expect(result.acceptedJob).toBeUndefined();
+    }
+  });
+
+  it('drops what an earlier response streamed once events for another response arrive', () => {
+    const queued = event('response.queued', { response: { id: 'resp_a', status: 'queued', background: true, model: 'm-a' } });
+    for (const next of [
+      event('response.in_progress', { response: { id: 'resp_b', status: 'in_progress' } }),
+      event('response.created', { response: { id: 'resp_b' } }),
+    ]) {
+      for (const stream of [false, true]) {
+        const result = translate(responses, chat, queued + next, stream);
+        expect(result.status).toBe(502);
+        expect(result.acceptedJob).toBeUndefined();
+      }
+    }
+    const body = event('response.created', { response: { id: 'resp_a' } })
+      + event('response.output_text.delta', { output_index: 0, content_index: 0, delta: 'from a' })
+      + event('response.completed', { response: { id: 'resp_b', status: 'completed', output: [
+        { type: 'message', content: [{ type: 'output_text', text: 'from b' }] },
+      ] } });
+    const result = translate(responses, chat, body);
+    expect(result.status).toBe(200);
+    expect(result.json().id).toBe('resp_b');
+    expect(result.json().choices[0].message.content).toBe('from b');
+  });
+
+  it('accepts no job from a JSON Response in progress that says it runs in the foreground', () => {
+    const result = translate(responses, chat, { id: 'resp_1', status: 'in_progress', background: false, output: [] });
+    expect(result.status).toBe(502);
+    expect(result.acceptedJob).toBeUndefined();
+    expect(translate(responses, chat, { id: 'resp_1', status: 'queued', background: false, output: [] }).acceptedJob).toBe(true);
+  });
+
+  it('keeps the whole pending Response a sparse later event leaves out', () => {
+    const created = event('response.created', { response: {
+      id: 'resp_1', object: 'response', model: 'gpt-x', background: true, status: 'queued', usage: { input_tokens: 3 }, metadata: { k: 'v' },
+    } });
+    expect(bufferedSseAnswer(responses, created + event('response.in_progress', { response: { status: 'in_progress', usage: null } }))).toEqual({
+      id: 'resp_1', object: 'response', model: 'gpt-x', background: true, status: 'in_progress', usage: { input_tokens: 3 }, metadata: { k: 'v' }, output: [],
+    });
+    expect(bufferedSseAnswer(responses, event('response.queued', { response: { id: 'resp_1' } }))).toEqual({
+      object: 'response', output: [], id: 'resp_1', status: 'queued',
+    });
+    expect(bufferedSseAnswer(responses, event('response.queued', { response: { id: 'resp_1', output: null } }))).toEqual({
+      object: 'response', output: [], id: 'resp_1', status: 'queued',
+    });
+  });
+
+  it('ends a job at its completed event even when that response still says it is in progress', () => {
+    const message = { type: 'message', content: [{ type: 'output_text', text: 'done' }] };
+    const queued = event('response.queued', { response: { id: 'resp_1', status: 'queued' } });
+    for (const status of ['queued', 'in_progress']) {
+      const result = translate(responses, chat, queued + event('response.completed', { response: { id: 'resp_1', status, output: [message] } }));
+      expect(result.status).toBe(200);
+      expect(result.acceptedJob).toBeUndefined();
+      expect(result.json().choices[0].message.content).toBe('done');
+    }
+  });
+
+  it('reads a flat terminal event that carries its output, or only its text, beside its type', () => {
+    for (const type of ['response.completed', 'response.incomplete']) {
+      const flat = translate(responses, chat, event(type, { output_text: 'flat text' }));
+      expect(flat.status).toBe(200);
+      expect(flat.json().choices[0].message.content).toBe('flat text');
+      const output = [{ type: 'message', content: [{ type: 'output_text', text: 'from output' }] }];
+      expect(translate(responses, chat, event(type, { output, output_text: 'from output' })).json().choices[0].message.content).toBe('from output');
+    }
+    // An empty output, or one with only reasoning, still leaves the text to `output_text`.
+    for (const output of [[], [{ type: 'reasoning', summary: [] }]]) {
+      const result = translate(responses, chat, event('response.completed', { response: { status: 'completed', output, output_text: 'hi' } }));
+      expect(result.status).toBe(200);
+      expect(result.noAnswer).toBe(false);
+      expect(result.json().choices[0].message.content).toBe('hi');
+    }
+    // Text the deltas already streamed is never repeated.
+    const streamedText = event('response.output_text.delta', { output_index: 0, content_index: 0, delta: 'hi' })
+      + event('response.completed', { response: { status: 'completed', output: [], output_text: 'hi' } });
+    expect(translate(responses, chat, streamedText).json().choices[0].message.content).toBe('hi');
+  });
+
+  it('never offers a Messages tool block a cut answer left open as a finished call, keeping the closed ones', () => {
+    const start = (index: number, id: string, name: string) => event('content_block_start', { index, content_block: { type: 'tool_use', id, name, input: {} } });
+    const input = (index: number, partial_json: string) => event('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json } });
+    const stop = (index: number) => event('content_block_stop', { index });
+    const text = event('content_block_delta', { index: 2, delta: { type: 'text_delta', text: 'after' } });
+    for (const stop_reason of ['max_tokens', 'model_context_window_exceeded', 'refusal']) {
+      const ended = event('message_delta', { delta: { stop_reason } });
+      const body = start(0, 'tool_1', 'lookup') + input(0, '{"a":1}') + stop(0) + start(1, 'tool_2', 'write') + input(1, '{"x":1}') + text + ended;
+      for (const stream of [false, true]) {
+        const toChat = translate(messages, chat, body, stream);
+        expect(toChat.status).toBe(200);
+        const calls = stream
+          ? streamed(toChat.text).flatMap((data) => data.choices[0].delta.tool_calls ?? [])
+          : toChat.json().choices[0].message.tool_calls;
+        expect(calls.map((item: { function: { name: string } }) => item.function.name)).toEqual(['lookup']);
+        const toResponses = translate(messages, responses, body, stream);
+        expect(toResponses.status).toBe(200);
+        const output = stream ? streamed(toResponses.text).at(-1).response.output : toResponses.json().output;
+        expect(output.filter((item: { type: string }) => item.type === 'function_call')
+          .map((item: { name: string; status: string }) => [item.name, item.status])).toEqual([['lookup', 'completed'], ['write', 'incomplete']]);
+      }
+    }
+    // A cut call may close its block with partial input: still a cut answer, never a broken one.
+    const closedPartial = start(0, 'tool_1', 'lookup') + input(0, '{"a":') + stop(0) + event('message_delta', { delta: { stop_reason: 'max_tokens' } });
+    expect(translate(messages, chat, closedPartial).status).toBe(200);
+    expect(translate(messages, responses, closedPartial).json().output[0]).toMatchObject({ status: 'incomplete', arguments: '{"a":' });
+    // A call closed whole stays finished even when it is the last block of a cut answer.
+    for (const stop_reason of ['max_tokens', 'model_context_window_exceeded', 'refusal']) {
+      const body = start(0, 'tool_1', 'lookup') + input(0, '{"a":1}') + start(1, 'tool_2', 'write') + input(1, '{}') + stop(1)
+        + event('message_delta', { delta: { stop_reason } });
+      const toChat = translate(messages, chat, body);
+      expect(toChat.status).toBe(200);
+      expect(toChat.json().choices[0].message.tool_calls.map((item: { function: { name: string } }) => item.function.name)).toEqual(['write']);
+      const toResponses = translate(messages, responses, body);
+      expect(toResponses.status).toBe(200);
+      expect(toResponses.json().output.map((item: { name: string; status: string }) => [item.name, item.status]))
+        .toEqual([['lookup', 'incomplete'], ['write', 'completed']]);
+    }
+  });
+
+  it('keeps the text beside an unfinished Responses call that omits its arguments', () => {
+    const body = { status: 'completed', output: [
+      { type: 'message', content: [{ type: 'output_text', text: 'kept' }] },
+      { type: 'function_call', name: 'lookup', call_id: 'call_2', status: 'in_progress' },
+    ] };
+    const toChat = translate(responses, chat, body);
+    expect(toChat.status).toBe(200);
+    expect(toChat.json().choices[0].message).toMatchObject({ content: 'kept' });
+    expect(toChat.text).not.toContain('tool_calls');
+    expect(translate(responses, messages, body).json().content).toEqual([{ type: 'text', text: 'kept' }]);
+  });
+
+  it('rejects a finished tool call without a name from every source, but not arguments sent before the name', () => {
+    for (const name of [undefined, '', '  ']) {
+      const named = name === undefined ? {} : { name };
+      const fn = { ...named, arguments: '{"x":1}' };
+      const sources: Array<[ServiceApiProtocol, unknown]> = [
+        [chat, { choices: [{ message: { tool_calls: [{ id: 'call_1', type: 'function', function: fn }] }, finish_reason: 'tool_calls' }] }],
+        [chat, `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', function: fn }] }, finish_reason: 'tool_calls' }] })}\n\n`],
+        [responses, { status: 'completed', output: [{ type: 'function_call', call_id: 'call_1', arguments: '{"x":1}', ...named }] }],
+        [messages, { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'tool_1', input: { x: 1 }, ...named }] }],
+      ];
+      for (const [from, body] of sources) {
+        for (const to of [chat, responses, messages].filter((protocol) => protocol !== from)) {
+          expect(translate(from, to, body).status, `${from} to ${to}, name ${JSON.stringify(name)}`).toBe(502);
+        }
+      }
+    }
+    const chunk = (fn: object, finish_reason: string | null = null) => `data: ${JSON.stringify({ choices: [{
+      delta: { tool_calls: [{ index: 0, id: 'call_1', function: fn }] }, finish_reason,
+    }] })}\n\n`;
+    const late = chunk({ arguments: '{"x":' }) + chunk({ name: 'lookup', arguments: '1}' }, 'tool_calls');
+    expect(translate(chat, messages, late).json().content).toEqual([{ type: 'tool_use', id: 'call_1', name: 'lookup', input: { x: 1 } }]);
+  });
+
+  it('skips empty heartbeat data, but never an empty error or terminal event', () => {
+    const completed = event('response.completed', { response: { status: 'completed', output: [
+      { type: 'message', content: [{ type: 'output_text', text: 'done' }] },
+    ] } });
+    const chatText = 'data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}\n\n';
+    for (const heartbeat of ['data:\n\n', 'data:   \n\n']) {
+      expect(translate(responses, chat, heartbeat + completed).json().choices[0].message.content).toBe('done');
+      expect(translate(chat, messages, heartbeat + chatText).json().content).toEqual([{ type: 'text', text: 'done' }]);
+    }
+    expect(translate(responses, chat, `event: error\ndata:\n\n${completed}`).status).toBe(502);
+    expect(translate(responses, chat, 'event: response.completed\ndata:\n\n').status).toBe(502);
+    const unended = 'data: {"choices":[{"delta":{"content":"done"}}]}\n\n';
+    expect(translate(chat, messages, `${unended}data: [DONE] \n\n`).json().content).toEqual([{ type: 'text', text: 'done' }]);
+  });
+
+  it('keeps Chat usage that a buffered stream sends after its finish reason', () => {
+    const chunk = (body: object) => `data: ${JSON.stringify(body)}\n\n`;
+    const body = chunk({ choices: [{ delta: { content: 'hi' } }] })
+      + chunk({ choices: [{ delta: {}, finish_reason: 'stop' }] })
+      + chunk({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 40 } } })
+      + 'data: [DONE]\n\n';
+    expect(translate(chat, messages, body).json()).toMatchObject({
+      content: [{ type: 'text', text: 'hi' }],
+      stop_reason: 'end_turn',
+      usage: { input_tokens: 60, cache_read_input_tokens: 40, output_tokens: 5 },
+    });
+    expect(translate(chat, responses, body).json().usage).toMatchObject({
+      input_tokens: 100, input_tokens_details: { cached_tokens: 40 }, output_tokens: 5,
+    });
+  });
+
+  it('reads buffered SSE only for the protocols it knows', () => {
+    expect(bufferedSseAnswer('openai-images', 'data: {"type":"response.completed","output":[]}\n\n')).toBeNull();
   });
 });

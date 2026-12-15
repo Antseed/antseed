@@ -89,7 +89,7 @@ type AttemptRecord = {
   endedAtMs: number | null
   firstByteAtMs: number | null
   streamed: boolean
-  /** `unfinished`: a streamed answer that ended without its protocol's end signal (not sent; it only keeps the seller from counting as the one that answered). */
+  /** `unfinished`: a streamed answer that ended without its protocol's end signal, or a background job the seller accepted and has not ended (not sent; it only keeps the seller from counting as the one that answered). */
   result: { outcome: RequestOutcome; failureReason: AttemptFailureReason; httpStatus?: number; emptyAnswer: boolean; unfinished?: boolean } | null
 }
 
@@ -238,7 +238,8 @@ export class RequestTrace {
       : result.emptyAnswer === true
     const unfinished = result.done
       && ((result.outcome === 'incomplete-client-answer' && result.reason === 'unfinished')
-        || (result.outcome === 'seller-interrupted' && result.reason === 'missing-end-signal'))
+        || (result.outcome === 'seller-interrupted' && result.reason === 'missing-end-signal')
+        || result.outcome === 'accepted-job')
     if (result.done) {
       // A video download marks the trace itself instead of returning this.
       const interrupted = dispatchInterruption(result) ?? this.interrupted

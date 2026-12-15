@@ -9,6 +9,7 @@ import {
   isCutStopReason,
   isNonEmptyString as isMarkableText,
   isRecord,
+  isUnfinishedResponsesItemStatus,
   mapFinishReasonToAnthropicStopReason,
   openAIChatFinishReason,
   openAIChatUsage,
@@ -1022,11 +1023,9 @@ export function normalizeOpenAIResponsesResponseBody(
     }
     if (item.type === 'function_call') {
       // A call still in progress is unfinished, like an incomplete one: never one to execute.
-      const incomplete = item.status === 'incomplete' || item.status === 'in_progress';
+      const incomplete = isUnfinishedResponsesItemStatus(item.status);
       if (incomplete) cutCall = true;
-      let status: 'completed' | 'incomplete' | undefined;
-      if (incomplete) status = 'incomplete';
-      else if (item.status === 'completed') status = 'completed';
+      const status = incomplete ? 'incomplete' : item.status === 'completed' ? 'completed' : undefined;
       const idValue = typeof item.call_id === 'string' && item.call_id.length > 0
         ? item.call_id
         : (typeof item.id === 'string' ? item.id : '');
@@ -1034,7 +1033,8 @@ export function normalizeOpenAIResponsesResponseBody(
         type: 'function_call',
         id: chatFunctionCallId(idValue),
         name: typeof item.name === 'string' ? item.name : '',
-        arguments: stringifyToolArguments(item.arguments ?? null),
+        // A sparse unfinished item may omit its arguments: it has none yet, not the JSON value null.
+        arguments: incomplete && item.arguments === undefined ? '' : stringifyToolArguments(item.arguments ?? null),
         ...(status ? { status } : {}),
       });
     }
@@ -1081,6 +1081,8 @@ export function normalizeAnthropicMessagesResponseBody(
         id: typeof block.id === 'string' ? block.id : '',
         name: typeof block.name === 'string' ? block.name : '',
         arguments: messagesToolArguments(block.input, stopReason),
+        // Set by the buffered stream reader on a cut answer's blocks: one it never closed, or one closed whole.
+        ...(block.status === 'completed' || block.status === 'incomplete' ? { status: block.status } : {}),
       });
     }
   }
@@ -1184,7 +1186,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
       call_id: item.id,
       name: item.name,
       arguments: stringifyToolArguments(item.arguments),
-      status: openAIResponsesItemStatus(itemEnding, item === last, item.arguments),
+      status: item.status ?? openAIResponsesItemStatus(itemEnding, item === last, item.arguments),
     });
   }
 
@@ -1215,7 +1217,7 @@ export function renderCanonicalResponseToAnthropicMessagesBody(response: Canonic
     // Only a cut answer can reach here with partial JSON or an unfinished call. Messages has no partial input object.
     if (isUnfinishedCall(response, item)) continue;
     const input = toolArgumentsObject(item.arguments);
-    if (input) content.push({ type: 'tool_use', id: item.id, name: item.name || 'tool', input });
+    if (input) content.push({ type: 'tool_use', id: item.id, name: item.name, input });
   }
 
   return {

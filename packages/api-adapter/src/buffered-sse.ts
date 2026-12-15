@@ -4,8 +4,11 @@ import {
   anthropicStopReasonToCanonical,
   createChatToolSlotTracker,
   isCutStopReason,
+  isNonEmptyString,
+  isPendingResponsesJob,
   isRecord,
   isSseFailure,
+  isUnfinishedResponsesItemStatus,
   mergeReportedUsageFields,
   objectValue,
   parseJsonObject,
@@ -20,7 +23,7 @@ function ordered<T>(items: Map<number, T>): T[] {
 }
 
 function nonEmptyString(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined;
+  return isNonEmptyString(value) ? value : undefined;
 }
 
 /** A usage total and its breakdown are one report: a newer total without a breakdown ends the older one. */
@@ -40,17 +43,18 @@ function mergeUsage(previous: unknown, value: unknown): Body | undefined {
  * events count: a pending block at EOF cannot finish an answer. Return the source protocol's
  * envelope so error handling, tool validation and rendering are identical to a JSON reply. */
 export function bufferedSseAnswer(from: ServiceApiProtocol, text: string): Body | null {
-  if (!/^(?:data:|event:|id:|retry:|:)/.test(text.trimStart())) return null;
   const chat = from === 'openai-chat-completions';
   const responses = from === 'openai-responses';
-  const read = chat ? chatReader() : from === 'anthropic-messages' ? messagesReader() : responsesReader();
+  const read = READERS[from]?.();
+  if (!read || !/^(?:data:|event:|id:|retry:|:)/.test(text.trimStart())) return null;
   let answer: Body | null = null;
   for (const event of parseSseBuffer(text).events) {
-    if (event.data === '[DONE]') {
+    const data = event.data.trim();
+    if (data === '[DONE]') {
       if (chat && !answer) answer = read('[DONE]', {});
       break;
     }
-    const frame = parseJsonObject(event.data);
+    const frame = parseJsonObject(data);
     const type = typeof frame?.type === 'string' ? frame.type : event.event;
     if (answer) {
       // Once the first stop reason stands, only trailing usage counts.
@@ -61,7 +65,7 @@ export function bufferedSseAnswer(from: ServiceApiProtocol, text: string): Body 
     if (responses && (type === 'response.failed' || type === 'response.cancelled')) {
       const nested = objectValue(frame?.response);
       // A relay may write the failure as plain text, or its details beside the event's type.
-      const { code, message, param }: Body = frame ?? { message: event.data.trim() };
+      const { code, message, param }: Body = frame ?? { message: data };
       return {
         ...nested,
         status: type === 'response.failed' ? 'failed' : 'cancelled',
@@ -69,20 +73,32 @@ export function bufferedSseAnswer(from: ServiceApiProtocol, text: string): Body 
       };
     }
     if (isSseFailure(event, frame)) {
-      return { type: 'error', error: frame?.error ?? frame ?? { message: event.data || 'Upstream error' } };
+      return { type: 'error', error: frame?.error ?? frame ?? { message: data || 'Upstream error' } };
     }
-    if (!frame) break;
-    // A terminal event without its response cannot tell how the answer ended, whatever came before it.
-    if (responses && (type === 'response.completed' || type === 'response.incomplete') && !isRecord(frame.response)) {
+    // A terminal event that carries neither its response nor its output cannot tell how the answer
+    // ended, whatever came before it: not even a job queued earlier stands.
+    if (responses && (type === 'response.completed' || type === 'response.incomplete')
+      && !(isRecord(frame?.response) || Array.isArray(frame?.output) || typeof frame?.output_text === 'string')) {
+      return null;
+    }
+    if (!frame) {
+      // An empty event is a heartbeat; any other text is a broken stream.
+      if (!data) continue;
       break;
     }
     answer = read(type, frame);
     if (answer && (responses || type === 'message_stop')) break;
   }
-  // A Responses stream that ends unfinished may still have accepted a queued job.
+  // A Responses stream that ends unfinished may still have accepted a background job.
   if (responses && !answer) answer = read('[EOF]', {});
   return answer;
 }
+
+const READERS: Partial<Record<ServiceApiProtocol, () => Reader>> = {
+  'openai-chat-completions': chatReader,
+  'anthropic-messages': messagesReader,
+  'openai-responses': responsesReader,
+};
 
 function chatReader(): Reader {
   const head: Body = {};
@@ -110,7 +126,7 @@ function chatReader(): Reader {
       const fn = objectValue(part.function);
       if (id) call.id = id;
       // Compatible servers repeat `name: ""` on argument chunks; it does not rename the call.
-      if (typeof fn.name === 'string' && fn.name.length > 0) call.function.name = fn.name;
+      if (isNonEmptyString(fn.name)) call.function.name = fn.name;
       if (typeof fn.arguments === 'string') call.function.arguments += fn.arguments;
       else if (fn.arguments !== undefined) invalidArguments = true;
       calls.set(slot, call);
@@ -156,9 +172,13 @@ function messagesReader(): Reader {
     const cut = isCutStopReason(anthropicStopReasonToCanonical(message.stop_reason));
     for (const [slot, block] of blocks) {
       const args = inputs.get(slot);
-      if (args) block.input = parseJsonObject(args) ?? args;
-      // A call cut before any input or its block stop got no arguments, not the `{}` its start held.
-      else if (cut && block.type === 'tool_use' && !closed.has(slot)) block.input = '';
+      // A tool block a cut answer never closed is no finished call, whatever its input. Cut before
+      // any input, it got no arguments, not the `{}` its start held.
+      const open = cut && block.type === 'tool_use' && !closed.has(slot);
+      if (args || open) block.input = parseJsonObject(args ?? '') ?? args ?? '';
+      // Read by the Messages normalizer. A cut call may close with partial input: only a whole object completes it.
+      if (open) block.status = 'incomplete';
+      else if (cut && block.type === 'tool_use' && (!args || parseJsonObject(args) !== null)) block.status = 'completed';
     }
     return { ...message, content: ordered(blocks) };
   };
@@ -199,11 +219,11 @@ function sameItem(a: Body, b: Body): boolean {
   return ['id', 'call_id'].every((key) => !nonEmptyString(a[key]) || !nonEmptyString(b[key]) || a[key] === b[key]);
 }
 
-/** How a terminal event ended the response: a failure it states, then the event's own ending. */
+/** How a terminal event ended the response: a failure it states, then the event's own ending. A completed
+ * event ends a job an earlier snapshot left queued or in progress, unless its response says it was cut. */
 function terminalStatus(type: string, response: Body): unknown {
   if (response.status === 'failed' || response.status === 'cancelled') return response.status;
-  if (type === 'response.incomplete') return 'incomplete';
-  return response.status ?? 'completed';
+  return type === 'response.incomplete' || response.status === 'incomplete' ? 'incomplete' : 'completed';
 }
 
 function responsesReader(): Reader {
@@ -291,15 +311,43 @@ function responsesReader(): Reader {
     });
   }
   const failed = (message: string): Body => ({ status: 'failed', error: { message } });
-  const conflicting = (): Body => failed('The upstream sent tool arguments that contradict the ones it streamed');
   let head: Body = {};
   // A background job the upstream accepted: unless a terminal event follows, retrying would start another.
-  let queued = false;
+  let pending = false;
+  /** Another response's events end the job and the answer an earlier one streamed. An ID that arrives late is the same job. */
+  function startResponse(response: Body): void {
+    const id = nonEmptyString(response.id);
+    if (id === undefined || head.id === undefined || id === head.id) return;
+    pending = false;
+    head = {};
+    items.clear();
+    parts.clear();
+    open.clear();
+    conflict = false;
+  }
+  /** A snapshot of the response, with the ID, model and usage an earlier one gave. */
+  function withHead(response: Body): Body {
+    const usage = mergeUsage(head.usage, response.usage);
+    return {
+      ...response,
+      id: nonEmptyString(response.id) ?? head.id,
+      model: nonEmptyString(response.model) ?? head.model,
+      ...(usage ? { usage } : {}),
+    };
+  }
+  /** Whether a message item already holds text from the stream or the terminal output. */
+  function hasAssembledMessageText(): boolean {
+    return [...parts.keys()].some((index) => items.get(index)?.type === 'message');
+  }
   /** The whole response, once its terminal event says how it ended. */
   function finishResponse(type: string, response: Body): Body {
     const status = terminalStatus(type, response);
     if (Array.isArray(response.output)) reconcile(response.output, status === 'completed');
-    if (conflict) return conflicting();
+    // A terminal event may carry its text only as `output_text`: it fills the message nothing else gave text.
+    if (typeof response.output_text === 'string' && response.output_text && !hasAssembledMessageText()) {
+      const message = [...items].find(([, item]) => item.type === 'message')?.[0];
+      addText(message ?? (items.size ? Math.max(...items.keys()) + 1 : 0), 0, 'output_text', response.output_text);
+    }
     for (const [outputIndex, content] of parts) {
       const item = items.get(outputIndex);
       if (item?.type === 'message') {
@@ -308,49 +356,41 @@ function responsesReader(): Reader {
         ));
       }
     }
-    if (status === 'incomplete') {
-      // A cut answer leaves unfinished every call it was still writing: one in progress, or one it never closed.
-      for (const [outputIndex, item] of items) {
-        if (item.type !== 'function_call' || item.status === 'completed') continue;
-        if (item.status === 'in_progress' || open.has(outputIndex)) item.status = 'incomplete';
-      }
-    }
-    if (status === 'completed') {
+    for (const [outputIndex, item] of items) {
       // A completed answer finished the items it never closed; a terminal `in_progress` still stands.
-      for (const outputIndex of open) {
-        const item = items.get(outputIndex);
-        if (item?.status === 'in_progress') delete item.status;
+      if (status === 'completed' && open.has(outputIndex) && item.status === 'in_progress') delete item.status;
+      if (item.type !== 'function_call') continue;
+      // A cut answer leaves unfinished every call it was still writing: one in progress, or one it never closed.
+      if (status === 'incomplete' && item.status !== 'completed' && (item.status === 'in_progress' || open.has(outputIndex))) {
+        item.status = 'incomplete';
       }
-    }
-    // An unfinished call is left out of the answer, so only a finished one needs its name.
-    for (const item of items.values()) {
-      const unfinished = item.status === 'incomplete' || item.status === 'in_progress';
-      if (item.type === 'function_call' && !unfinished && !nonEmptyString(item.name)) {
+      // An unfinished call is left out of the answer, so only a finished one needs its name.
+      if (!isUnfinishedResponsesItemStatus(item.status) && !nonEmptyString(item.name)) {
         return failed('The upstream sent tool arguments without declaring a tool call');
       }
     }
     // An output of another type stays as sent, so the envelope check rejects it.
     const output = response.output == null || Array.isArray(response.output) ? ordered(items) : response.output;
-    const usage = mergeUsage(head.usage, response.usage);
-    return {
-      ...response,
-      id: nonEmptyString(response.id) ?? head.id,
-      model: nonEmptyString(response.model) ?? head.model,
-      ...(usage ? { usage } : {}),
-      status,
-      output,
-    };
+    return { ...withHead(response), status, output };
   }
   return (type, frame) => {
-    if (type === '[EOF]') return queued ? { status: 'queued' } : null;
+    if (type === '[EOF]') {
+      return pending
+        ? {
+          object: 'response',
+          ...head,
+          output: Array.isArray(head.output) ? head.output : [],
+          status: head.status === 'in_progress' ? 'in_progress' : 'queued',
+        }
+        : null;
+    }
     const index = typeof frame.output_index === 'number' ? frame.output_index : 0;
     const slot = typeof frame.content_index === 'number' ? frame.content_index : 0;
-    if (type === 'response.created') {
-      head = objectValue(frame.response);
-      if (head.status === 'queued' && nonEmptyString(head.id)) queued = true;
-    }
-    if (type === 'response.queued' && (nonEmptyString(objectValue(frame.response).id) || nonEmptyString(head.id))) {
-      queued = true;
+    if (type === 'response.created' || type === 'response.queued' || type === 'response.in_progress') {
+      const response = objectValue(frame.response);
+      startResponse(response);
+      head = { ...head, ...withHead(response) };
+      pending ||= nonEmptyString(head.id) !== undefined && isPendingResponsesJob(type, head);
     }
     if (type === 'response.output_item.added' || type === 'response.output_item.done') {
       const raw = objectValue(frame.item);
@@ -381,8 +421,14 @@ function responsesReader(): Reader {
     const item = items.get(index);
     const itemId = nonEmptyString(frame.item_id);
     if (item && itemId && !nonEmptyString(item.id)) item.id = itemId;
-    if (conflict) return conflicting();
-    if (type !== 'response.completed' && type !== 'response.incomplete') return null;
-    return finishResponse(type, objectValue(frame.response));
+    let answer: Body | null = null;
+    if (type === 'response.completed' || type === 'response.incomplete') {
+      // A flat terminal event is the response itself, beside the event's own fields.
+      const { type: _type, sequence_number: _sequence, response, ...flat } = frame;
+      const terminal = isRecord(response) ? response : flat;
+      startResponse(terminal);
+      answer = finishResponse(type, terminal);
+    }
+    return conflict ? failed('The upstream sent tool arguments that contradict the ones it streamed') : answer;
   };
 }

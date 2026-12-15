@@ -7,6 +7,8 @@ import type { SellerStreamVerdict, StreamAnswerState } from './response-quality.
  * - `completed`: a reply was sent (an answer, or an error status the reply
  *   carries itself).
  * - `empty`: the answer had no text and no tool call.
+ * - `accepted-job`: the seller accepted a Responses background job that has
+ *   not ended. No answer yet, and no failure: retrying would start another job.
  * - `incomplete-client-answer`: the answer the client got was incomplete, but
  *   dispatch did not classify it as a seller interruption. Used for answer
  *   attribution: `empty` (no body, no events, or emptied by the protocol
@@ -22,6 +24,7 @@ import type { SellerStreamVerdict, StreamAnswerState } from './response-quality.
 export type CompletedPeerDispatch =
   | { done: true; outcome: 'completed' }
   | { done: true; outcome: 'empty' }
+  | { done: true; outcome: 'accepted-job' }
   | { done: true; outcome: 'incomplete-client-answer'; reason: 'empty' | 'unfinished' }
   | { done: true; outcome: 'seller-interrupted'; reason: 'stream-error' | 'missing-end-signal' }
   | { done: true; outcome: 'buyer-interrupted' | 'cancelled' }
@@ -34,6 +37,7 @@ export function dispatchInterruption(result: CompletedPeerDispatch): 'seller' | 
     case 'cancelled': return 'cancelled'
     case 'completed':
     case 'empty':
+    case 'accepted-job':
     case 'incomplete-client-answer':
       return null
   }

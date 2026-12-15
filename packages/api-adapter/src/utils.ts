@@ -61,11 +61,11 @@ export function mergeReportedUsageFields(
 ): Record<string, unknown> {
   // Built from entries, so a `__proto__` key in the JSON stays a plain field.
   const reported = Object.fromEntries(Object.entries(objectValue(next)).filter(([, field]) => field != null));
-  const ended = breakdownPairs.flatMap(([total, details]) => (
-    Object.hasOwn(reported, total) && !Object.hasOwn(reported, details) ? [details] : []
-  ));
-  const kept = Object.entries(objectValue(previous)).filter(([key]) => !ended.includes(key));
-  return { ...Object.fromEntries(kept), ...reported };
+  const merged = { ...objectValue(previous), ...reported };
+  for (const [total, details] of breakdownPairs) {
+    if (Object.hasOwn(reported, total) && !Object.hasOwn(reported, details)) delete merged[details];
+  }
+  return merged;
 }
 
 /** Tool arguments as the JSON text a Chat or Responses function call carries. */
@@ -769,6 +769,17 @@ export function openAIResponsesEnding(finishReason: string | null): {
   if (finishReason === 'length') return { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } };
   if (finishReason === 'content_filter') return { status: 'incomplete', incomplete_details: { reason: 'content_filter' } };
   return { status: 'completed' };
+}
+
+/** Whether a Responses event says the upstream accepted a background job that has not ended. */
+export function isPendingResponsesJob(type: unknown, response: Record<string, unknown>): boolean {
+  return type === 'response.queued' || response.status === 'queued'
+    || (response.background === true && response.status === 'in_progress');
+}
+
+/** Whether a Responses output item's status says the upstream never finished it. */
+export function isUnfinishedResponsesItemStatus(status: unknown): boolean {
+  return status === 'incomplete' || status === 'in_progress';
 }
 
 /** Whether a canonical finish reason cut the answer short: at the output limit, by a content filter, or by a refusal. */

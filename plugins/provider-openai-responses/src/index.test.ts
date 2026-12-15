@@ -988,35 +988,43 @@ describe('provider-openai-responses plugin', () => {
       expect((JSON.parse(text) as { output: unknown }).output).toEqual([{ ...item, arguments: '{"x":1}' }]);
     });
 
-    it('reporting an error event or a cancelled response as a 502 with its details', async () => {
+    it('reporting an error event or a cancelled response with its details and the status a JSON reply would have', async () => {
       const error = { type: 'invalid_request_error', code: 'context_length_exceeded', param: 'input', message: 'too long' };
-      for (const [frames, expected] of [
-        [event('error', { error }), error],
-        ['event: error\ndata: upstream read failed\n\n', { type: 'error', message: 'upstream read failed' }],
-        [event('response.failed', { message: 'backend failed' }), { type: 'api_error', message: 'backend failed' }],
-        [event('response.cancelled', { response: { status: 'cancelled', error: null } }), { type: 'api_error', message: 'The response was cancelled' }],
+      const rateLimit = { type: 'requests', code: 'rate_limit_exceeded', message: 'slow down' };
+      const serverError = { type: 'server_error', message: 'backend failed' };
+      for (const [frames, expected, status] of [
+        [event('error', { error }), error, 400],
+        [event('error', { error: rateLimit }), rateLimit, 429],
+        [event('response.failed', { response: { status: 'failed', error: serverError } }), serverError, 502],
+        ['event: error\ndata: upstream read failed\n\n', { type: 'error', message: 'upstream read failed' }, 502],
+        [event('response.failed', { message: 'backend failed' }), { type: 'api_error', message: 'backend failed' }, 502],
+        [event('response.cancelled', { response: { status: 'cancelled', error: null } }), { type: 'api_error', message: 'The response was cancelled' }, 502],
+        [event('response.cancelled', { response: { status: 'cancelled', error: { message: ' ' } } }), { type: 'api_error', message: 'The response was cancelled' }, 502],
       ] as const) {
         const { response, text } = await collapse(created + frames);
-        expect(response.statusCode).toBe(502);
+        expect(response.statusCode).toBe(status);
+        expect(response.headers['content-type']).toBe('application/json');
         expect(JSON.parse(text)).toEqual({ error: expected });
       }
     });
 
-    it('but leaves a stream that ends with its job queued as sent', async () => {
-      const queued = event('response.queued', { response: { id: 'resp_1', object: 'response', status: 'queued' } });
-      const { response, text } = await collapse(queued);
-      expect(response.statusCode).toBe(200);
-      expect(text).toBe(queued);
-    });
-
-    it('and closes a queued event cut before its blank line, so the buyer still sees the accepted job', async () => {
-      const queued = event('response.queued', { response: { id: 'resp_1', object: 'response', status: 'queued' } });
-      for (const cut of [queued.trimEnd(), queued.slice(0, -1)]) {
-        const { response, text } = await collapse(cut);
-        expect(text).toBe(`${cut}\n\n`);
-        const translated = transformResponseWithOutcome(response, { from: 'openai-responses', to: 'openai-chat-completions' });
-        expect(translated?.response.statusCode).toBe(502);
-        expect(translated?.acceptedJob).toBe(true);
+    it('returning a job the stream left queued or in progress as its JSON Response, with its ID', async () => {
+      const queued = event('response.queued', { response: { id: 'resp_1', object: 'response', status: 'queued', background: true } });
+      const inProgress = event('response.created', { response: { id: 'resp_1', object: 'response', status: 'in_progress', background: true } });
+      for (const [sse, status] of [[queued, 'queued'], [inProgress, 'in_progress']] as const) {
+        // A last event cut before its blank line counts too.
+        for (const cut of [sse, sse.trimEnd(), sse.slice(0, -1)]) {
+          const { response, text } = await collapse(cut);
+          expect(response.statusCode).toBe(200);
+          expect(response.headers['content-type']).toBe('application/json');
+          expect(JSON.parse(text)).toEqual({
+            id: 'resp_1', object: 'response', status, background: true, output: [], instructions: 'Be brief.',
+          });
+          // A translated client still gets no second dispatch: the buyer reads the accepted job.
+          const translated = transformResponseWithOutcome(response, { from: 'openai-responses', to: 'openai-chat-completions' });
+          expect(translated?.response.statusCode).toBe(502);
+          expect(translated?.acceptedJob).toBe(true);
+        }
       }
       // A foreground answer cut short, or an event with broken JSON, stays as sent and retryable.
       for (const cut of [created.trimEnd(), queued.slice(0, -6)]) {
@@ -1027,19 +1035,31 @@ describe('provider-openai-responses plugin', () => {
       }
     });
 
-    it('reading a terminal event that carries the output itself, without a response object', async () => {
+    it('reading a terminal event that carries the output, or only its text, without a response object', async () => {
       const output = [{ type: 'message', content: [{ type: 'output_text', text: 'hi' }] }];
       for (const type of ['response.completed', 'response.incomplete']) {
         const { response, text } = await collapse(created + event(type, { output }));
         expect(response.statusCode).toBe(200);
         expect(response.headers['content-type']).toBe('application/json');
         expect(JSON.parse(text)).toMatchObject({ output });
+        const flat = await collapse(created + event(type, { output_text: 'only text' }));
+        expect(JSON.parse(flat.text)).toMatchObject({ id: 'resp_1', output_text: 'only text', output: [{ type: 'message', content: [{ type: 'output_text', text: 'only text' }] }] });
+        const chat = transformResponse(flat.response, { from: 'openai-responses', to: 'openai-chat-completions' });
+        expect(JSON.parse(new TextDecoder().decode(chat?.body)).choices[0].message.content).toBe('only text');
       }
     });
 
-    it('keeping the code of a flat response.failed, which the buyer maps to a request error', async () => {
+    it('skipping empty heartbeat data before the terminal event', async () => {
+      for (const heartbeat of ['data:\n\n', 'data:   \n\n']) {
+        const { response, text } = await collapse(created + heartbeat + event('response.output_text.delta', { delta: 'hi' }) + ended);
+        expect(response.statusCode).toBe(200);
+        expect(JSON.parse(text)).toMatchObject({ status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'hi' }] }] });
+      }
+    });
+
+    it('keeping the code of a flat response.failed, mapped to a request error for native and translated clients', async () => {
       const { response, text } = await collapse(event('response.failed', { code: 'context_length_exceeded', message: 'too long' }));
-      expect(response.statusCode).toBe(502);
+      expect(response.statusCode).toBe(400);
       expect(JSON.parse(text)).toEqual({ error: { type: 'api_error', code: 'context_length_exceeded', message: 'too long' } });
       expect(transformResponse(response, { from: 'openai-responses', to: 'openai-chat-completions' })?.statusCode).toBe(400);
     });
