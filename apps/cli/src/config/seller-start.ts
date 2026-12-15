@@ -58,7 +58,9 @@ export function unpricedServices(providers: Record<string, SellerProviderConfig>
     const pricing = startingUnitPricing(enabled, envPricing);
     if (!pricing) continue;
     for (const service of Object.keys(enabled)) {
-      if (!pricing[service]?.[protocol]) unpriced.push({ provider, service, protocol });
+      // The service's own entry only, so `constructor` is never priced by a property every object inherits.
+      const own = Object.hasOwn(pricing, service) ? pricing[service] : undefined;
+      if (!own?.[protocol]) unpriced.push({ provider, service, protocol });
     }
   }
   return unpriced;
@@ -68,7 +70,8 @@ export function unpricedServices(providers: Record<string, SellerProviderConfig>
 export function inlineUnitPricing(services: Record<string, SellerServiceConfig> | undefined): Record<string, NonNullable<SellerServiceConfig['unitBillingModels']>> {
   const pricing: Record<string, NonNullable<SellerServiceConfig['unitBillingModels']>> = {};
   for (const [serviceId, service] of Object.entries(services ?? {})) {
-    if (service.unitBillingModels) pricing[serviceId] = service.unitBillingModels;
+    // An own entry, so a service named `__proto__` keeps its unit price instead of becoming the map's prototype.
+    if (service.unitBillingModels) setOwnEntry(pricing, serviceId, service.unitBillingModels);
   }
   return pricing;
 }

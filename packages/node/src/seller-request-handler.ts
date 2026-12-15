@@ -67,6 +67,7 @@ import { isServiceHealthFailing, preferHealthyUpstream, serviceHealthOf } from '
 import { hasJsonContentType, tryParseJsonObject } from './utils/json-codec.js';
 import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUsage, UnitBillingUsageReportV1 } from './types/billing.js';
 import { captureUnitBillingContext, computeFinalUnitBilling, estimateUnitRequestCost, isFreeUnitBillingModel, type BillingRequestFacts } from './billing/unit.js';
+import { servicePricingOf } from './billing/priced-service.js';
 import { nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestService, type NativeVideoRoute } from '@antseed/api-adapter';
 import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/resource-ownership-store.js';
 import type { ServiceApiProtocol } from './types/service-api.js';
@@ -118,6 +119,12 @@ export function sameNameServiceKey(providerName: string, service: string): strin
   return `${providerName.toLowerCase()}\u0000${service}`;
 }
 
+/** A service's own unit billing models, never a property every object inherits (a service named `constructor`). */
+function ownServiceUnitBilling(provider: Provider, service: string): NonNullable<Provider['serviceUnitBillingModels']>[string] | undefined {
+  const models = provider.serviceUnitBillingModels;
+  return models && Object.hasOwn(models, service) ? models[service] : undefined;
+}
+
 /**
  * Upstreams sharing a provider name must announce a service they both list
  * with the same terms: price, API protocols, unit billing models and
@@ -132,9 +139,9 @@ export function assertSameNameUpstreamsAgree(providers: readonly Provider[]): vo
     for (const service of provider.services) {
       const video = provider.serviceApiProtocols?.[service]?.some(isNativeVideoProtocol) ?? false;
       const announced = canonicalJson({
-        pricing: provider.pricing.services?.[service] ?? provider.pricing.defaults,
+        pricing: servicePricingOf(provider.pricing, service),
         protocols: [...(provider.serviceApiProtocols?.[service] ?? [])].sort(),
-        unitBilling: provider.serviceUnitBillingModels?.[service] ?? null,
+        unitBilling: ownServiceUnitBilling(provider, service) ?? null,
         capabilities: comparableCapabilities(provider.serviceCapabilities?.[service]),
       });
       const key = sameNameServiceKey(provider.name, service);
@@ -1899,23 +1906,14 @@ export class SellerRequestHandler {
     request: SerializedHttpRequest,
   ): ProviderTokenPricing {
     const requestedService = this._extractRequestedService(request);
-    const services = provider.pricing.services;
-    // The map's own entry only: a service named `constructor` without a price of its own gets the defaults,
-    // not the map's inherited `Object` function.
-    if (requestedService && services && Object.hasOwn(services, requestedService)) {
-      const servicePricing = services[requestedService];
-      if (servicePricing) {
-        return servicePricing;
-      }
-    }
-    return provider.pricing.defaults;
+    return requestedService ? servicePricingOf(provider.pricing, requestedService) : provider.pricing.defaults;
   }
 
   resolveProviderUnitBillingModel(
     provider: Provider,
     context: UnitBillingContext,
   ): UnitBillingModelV1 | undefined {
-    return provider.serviceUnitBillingModels?.[context.service]?.[context.serviceApiProtocol];
+    return ownServiceUnitBilling(provider, context.service)?.[context.serviceApiProtocol];
   }
 
   /** The name buyers see for a provider: its ID with `announceProviderIds`, else the provider's own name. */

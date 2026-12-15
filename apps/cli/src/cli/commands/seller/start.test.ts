@@ -120,6 +120,21 @@ test('seller runtime keeps a fallback service named __proto__, alone or beside a
     "fallbackUpstreams":[{"baseUrl":"https://backup.example","services":{"constructor":{}}}]}}}}`)), /services\.constructor is not a service of this provider/);
 });
 
+test('seller runtime keeps the image unit price of a service named __proto__, alone or beside another', () => {
+  const image = '{"openai-images":{"version":1,"components":[{"unit":"output_images","priceUsd":0.04}]}}';
+  for (const services of [
+    `{"__proto__":{"upstreamModel":"gpt-image-1","unitBillingModels":${image}}}`,
+    `{"__proto__":{"upstreamModel":"gpt-image-1","unitBillingModels":${image}},"cover-art":{"upstreamModel":"gpt-image-1","unitBillingModels":${image}}}`,
+  ]) {
+    const config = configFromObject(JSON.parse(`{"seller":{"providers":{"inference":{"plugin":"openai","services":${services}}}}}`));
+    const env = buildSellerPluginRuntimeEnv(config.seller, 'inference');
+    const unitBilling = JSON.parse(env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'] ?? '{}') as Record<string, unknown>;
+    assert.ok(Object.hasOwn(unitBilling, '__proto__'), services);
+    assert.deepEqual(unitBilling['__proto__'], JSON.parse(image), services);
+    assert.deepEqual(Object.keys(unitBilling), Object.keys(JSON.parse(services)), services);
+  }
+});
+
 test('seller start runtime overrides are runtime-only and win over env/config', () => {
   const config = createDefaultConfig();
   config.seller.reserveFloor = 11;

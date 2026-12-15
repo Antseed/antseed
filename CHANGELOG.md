@@ -18,7 +18,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Sellers: a service named like a built-in object property (`__proto__`, `constructor`) keeps its configured price, capabilities, alias and fallback entry from config to plugin, and a `constructor` service without a price of its own is billed at the provider's default price.
+- Sellers: a service named like a built-in object property (`__proto__`, `constructor`) keeps its configured token and unit price, capabilities, alias, categories and fallback entry from config to plugin, and a `constructor` service without a price of its own is billed, checked against same-name upstreams and counted as paid or free by the provider's default price.
 
 ## 2026-12-12 — CLI 0.1.280, Node 0.2.205, Desktop 0.2.112
 

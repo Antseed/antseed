@@ -254,6 +254,21 @@ describe('upstreams sharing a provider name', () => {
     expect(handler.matchProvider(retrieve)).toBe(first);
   });
 
+  it('compares the price of an unpriced constructor or __proto__ service by the defaults it is billed at', () => {
+    // Parsed, as a plugin's pricing JSON is, so a `__proto__` key would be the map's own entry.
+    const sameOverride = () => JSON.parse('{"other":{"inputUsdPerMillion":1,"outputUsdPerMillion":2}}');
+    const upstream = (service: string, input: number) => ({
+      ...makeProvider('openai', 200),
+      services: ['other', service],
+      pricing: { defaults: { inputUsdPerMillion: input, outputUsdPerMillion: 10 }, services: sameOverride() },
+    });
+    for (const service of ['constructor', '__proto__']) {
+      expect(() => assertSameNameUpstreamsAgree([upstream(service, 3), upstream(service, 5)]), service)
+        .toThrow(`offer "${service}" with different pricing`);
+      expect(() => assertSameNameUpstreamsAgree([upstream(service, 3), upstream(service, 3)]), service).not.toThrow();
+    }
+  });
+
   it('may share a name when they offer a service on the same terms', () => {
     expect(() => assertSameNameUpstreamsAgree([makeProvider('openai', 200), makeProvider('OpenAI', 200)])).not.toThrow();
   });

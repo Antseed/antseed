@@ -12,7 +12,7 @@ import { loadOrCreateIdentity } from "./p2p/identity.js";
 import type { PeerId } from "./types/peer.js";
 import type { PeerInfo, PeerVerificationResults } from "./types/peer.js";
 import { peerIdToAddress } from "./types/peer.js";
-import { isPricedProviderService } from "./billing/priced-service.js";
+import { isPricedProviderService, servicePricingOf } from "./billing/priced-service.js";
 import type {
   SerializedHttpRequest,
   SerializedHttpResponse,
@@ -3479,8 +3479,7 @@ export class AntseedNode extends EventEmitter {
     for (const provider of this._providers) {
       if (provider.services.length === 0 && this._isZeroPricing(provider.pricing.defaults)) return true;
       for (const service of provider.services) {
-        const servicePricing = provider.pricing.services?.[service] ?? provider.pricing.defaults;
-        if (this._isZeroPricing(servicePricing)) return true;
+        if (this._isZeroPricing(servicePricingOf(provider.pricing, service))) return true;
       }
     }
     return false;

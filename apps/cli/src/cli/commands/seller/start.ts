@@ -875,7 +875,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           const categoriesByService: Record<string, string[]> = {}
           for (const [serviceId, svc] of Object.entries(configProviderCfg.services)) {
             if (svc.categories && svc.categories.length > 0) {
-              categoriesByService[serviceId] = [...svc.categories]
+              setOwnEntry(categoriesByService, serviceId, [...svc.categories])
             }
           }
           if (Object.keys(categoriesByService).length > 0) {
@@ -1142,7 +1142,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
             const agentMap: Record<string, AntAgentDefinition> = {}
             for (const [service, dir] of Object.entries(effectiveSellerConfig.agentDir)) {
               const agentDef = await loadAntAgent(resolvePath(dir))
-              agentMap[service] = agentDef
+              setOwnEntry(agentMap, service, agentDef)
               const k = agentDef.knowledge.length
               const label = service === '*' ? '(default)' : service
               console.log(chalk.dim(`  ant agent: "${agentDef.name}" → ${label} (${k} knowledge module${k !== 1 ? 's' : ''})`))
