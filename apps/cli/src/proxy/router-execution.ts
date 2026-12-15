@@ -252,20 +252,21 @@ export async function executeRouterSelection(args: {
   const options = protocol ? validateRouterOptions(routingClientAdapter(protocol).options, args.selection.options) : args.selection.options
   const attempt = async (): Promise<RouteRecommendation[]> => {
     const routerModel = routerModelResolver(await untilAborted(signal, modelsCache.get(client, routingService, peers, node)))
+    const listedModelFor = (candidate: RouteCandidate) => routerModel(candidate.serviceId, candidatePricing(candidate))
     const allowed = args.candidates.filter(candidate => isAllowedRouterModel(allowedModels, candidate.provider, candidate.serviceId))
     if (!allowed.length && allowedModels !== undefined) throw new NoEligibleCandidatesError('None of the allowed models is in this router’s model allow list.')
     // Send only models the router lists, within its price limits, named the way the router names them.
     const candidates: RouteCandidate[] = allowed.flatMap(({ peer: _peer, ...candidate }) => {
-      const model = routerModel(candidate.serviceId, candidatePricing(candidate))
+      const model = listedModelFor(candidate)
       return model ? [{ ...candidate, routerModel: model }] : []
     })
     if (!candidates.length) {
       const refusal = args.refused?.find(candidate =>
         isAllowedRouterModel(allowedModels, candidate.provider, candidate.serviceId)
-        && routerModel(candidate.serviceId, candidatePricing(candidate)),
+        && listedModelFor(candidate),
       )?.refusal ?? null
       throw new NoEligibleCandidatesError('None of the allowed models can be ranked by this router.', refusal,
-        refusal ? candidate => Boolean(routerModel(candidate.serviceId, candidatePricing(candidate))) : undefined)
+        candidate => Boolean(listedModelFor(candidate)))
     }
     const routes = await untilAborted(signal, client.selectRoute(request, peers, {
       signal, conversationKey, candidates, routingService,
@@ -314,8 +315,8 @@ export async function executeRouterSelection(args: {
 
 /**
  * No candidate is left to rank once the buyer's, the key's and the router's model limits apply; nothing was paid.
- * `refusal` says why when a destination the router could rank was refused for translation, and `canRank`
- * then says whether the router lists a destination (a seller found later) within its price limits.
+ * `refusal` says why when a destination the router could rank was refused for translation. `canRank`, set when
+ * the router's catalog left nothing to rank, says whether it lists a destination (a seller found later) within its price limits.
  */
 export class NoEligibleCandidatesError extends Error {
   constructor(

@@ -846,6 +846,87 @@ test('a routed native-only request ranks a native seller that joined while the r
   }
 })
 
+test('while discovery runs, a router that lists no seller found yet waits for a native seller it can rank', async () => {
+  for (const unlistedNative of ['known', 'arriving']) {
+    // The router lists only model-z. The Chat Completions sellers of model-a and model-b are refused; the native
+    // seller of model-a is unlisted. A native seller of model-z joins once the router is asked.
+    const arriving = makeProtocolSeller('e', 'model-z', 'openai-responses')
+    let added = false
+    const fixture = makeDiscoveringRouterFixture([{ id: 'model-z' }], () => {
+      if (!added) setTimeout(() => fixture.peers.push(arriving), 50)
+      added = true
+    })
+    const { peers, calls, listed, send } = fixture
+    if (unlistedNative === 'known') peers.push(makeNativeResponsesPeer())
+    const joined = unlistedNative === 'arriving' ? setTimeout(() => peers.push(makeNativeResponsesPeer()), 50) : undefined
+    const res = await send()
+    clearTimeout(joined)
+    assert.equal(res.statusCode, 200, `${unlistedNative}: ${res.body}`)
+    assert.deepEqual([listed.listings, calls.routing], [1, 1], unlistedNative)
+    assert.deepEqual(listed.ranked, [`${arriving.peerId}@model-z`], unlistedNative)
+    assert.deepEqual(calls.requests.map(({ peer, request }) => [peer.peerId, request.path]), [[arriving.peerId, '/v1/responses']], unlistedNative)
+  }
+})
+
+test('a router that lists no seller found yet asks the client to retry while discovery runs, then has nothing to rank', async () => {
+  const { proxy, peers, calls, listed, send } = makeDiscoveringRouterFixture([{ id: 'model-z' }])
+  peers.push(makeNativeResponsesPeer())
+  proxy['_initialDiscoveryWaitMs'] = 30
+  const waiting = await send()
+  assert.equal(waiting.statusCode, 503, waiting.body)
+  assert.equal(JSON.parse(waiting.body).error.code, 'discovery_in_progress')
+  assert.ok(waiting.headers['retry-after'])
+  proxy['_initialDiscoveryPending'] = false
+  const ended = await send()
+  assert.equal(ended.statusCode, 422, ended.body)
+  assert.equal(JSON.parse(ended.body).error.code, 'no_eligible_candidates')
+  assert.deepEqual([listed.listings, calls.routing, calls.requests.length], [1, 0, 0])
+})
+
+test('a listed translated seller that joins while a routed request waits explains its refusal', async () => {
+  const fixture = makeDiscoveringRouterFixture([{ id: 'model-z' }], () => {
+    setTimeout(() => {
+      fixture.peers.push(makeProtocolSeller('e', 'model-z', 'openai-chat-completions'))
+      fixture.proxy['_initialDiscoveryPending'] = false
+    }, 50)
+  })
+  const { peers, calls, listed, send } = fixture
+  peers.push(makeNativeResponsesPeer())
+  const res = await send()
+  assert.equal(res.statusCode, 400, res.body)
+  assert.equal(JSON.parse(res.body).error.code, 'native_protocol_required')
+  assert.deepEqual([listed.listings, calls.routing, calls.requests.length], [1, 0, 0])
+})
+
+test('a routed native-only request keeps waiting when the refused sellers it first found are gone', async () => {
+  // Only refused Chat Completions sellers are known. During the first wait they leave and an unlisted native seller
+  // joins; a listed native seller joins once the router is asked.
+  const arriving = makeProtocolSeller('e', 'model-z', 'openai-responses')
+  let added = false
+  const fixture = makeDiscoveringRouterFixture([{ id: 'model-z' }], () => {
+    if (!added) setTimeout(() => fixture.peers.push(arriving), 50)
+    added = true
+  })
+  const { peers, calls, listed, send } = fixture
+  const replaced = setTimeout(() => peers.splice(0, peers.length, makeNativeResponsesPeer()), 50)
+  const res = await send()
+  clearTimeout(replaced)
+  assert.equal(res.statusCode, 200, res.body)
+  assert.deepEqual([listed.listings, calls.routing], [1, 1])
+  assert.deepEqual(listed.ranked, [`${arriving.peerId}@model-z`])
+  assert.deepEqual(calls.requests.map(({ peer, request }) => [peer.peerId, request.path]), [[arriving.peerId, '/v1/responses']])
+})
+
+test('a translatable routed request the router cannot rank fails at once while discovery runs', async () => {
+  const { proxy, calls, listed } = makeDiscoveringRouterFixture([{ id: 'model-z' }])
+  const started = Date.now()
+  const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] } }))
+  assert.equal(res.statusCode, 422, res.body)
+  assert.equal(JSON.parse(res.body).error.code, 'no_eligible_candidates')
+  assert.ok(Date.now() - started < 1_000, 'no discovery wait')
+  assert.deepEqual([listed.listings, calls.routing, calls.requests.length], [1, 0, 0])
+})
+
 /** One seller of model-a: provider `alpha` over Chat Completions at $3/$1, provider `beta` over Messages at $1/$5. */
 function makeTwoApiSeller(betaFirst: boolean): PeerInfo {
   const seller = makePeer('a', betaFirst ? ['beta', 'alpha'] : ['alpha', 'beta'])
@@ -7925,6 +8006,50 @@ function planGpt5Routes(proxy: BuyerProxy, modelPeers: PeerInfo[], stream: boole
     deterministic: true,
   })
 }
+
+test('refusal diagnosis keeps only the latest model rewrite, while ordinary planning reuses each one', () => {
+  const aliases = ['glm-5-3', 'z-ai-glm-5-3']
+  const sellers = ['a', 'b', 'c', 'd'].map((seed) => {
+    const seller = makePeer(seed, ['openai'])
+    seller.reputationScore = 90
+    const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
+    seller.providerPricing = { openai: { defaults: pricing, services: Object.fromEntries(aliases.map((alias) => [alias, pricing])) } }
+    seller.providerServiceApiProtocols = { openai: { services: Object.fromEntries(aliases.map((alias) => [alias, ['openai-chat-completions' as ServiceApiProtocol]])) } }
+    return seller
+  })
+  const bodies: Uint8Array[] = []
+  const router = { allowsPeerForPolicy: (request: SerializedHttpRequest) => { bodies.push(request.body); return true }, onResult: () => {} }
+  const proxy = makeBuyerProxyWithPeers(sellers, sellers, router)
+  const request: SerializedHttpRequest = {
+    requestId: 'aliases', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' },
+    body: new TextEncoder().encode(JSON.stringify({ model: 'glm-5.3', messages: [{ role: 'user', content: 'hi' }] })),
+  }
+  const planFor = (serviceId: string): PeerProtocolRoutePlan => ({ provider: 'openai', serviceId, selection: { targetProtocol: 'openai-chat-completions', requiresTransform: false } })
+  const routes = (order: string[]) => order.map((serviceId, index) => ({ peer: defined(sellers[index]), plan: planFor(serviceId) }))
+  const common = {
+    request, shape: { inputTokens: 10, outputTokens: 10, streamed: false }, requestProtocol: 'openai-chat-completions' as const,
+    requestedService: 'glm-5.3', explicitProvider: null, requiredParameters: [], requestPolicy: null, preferredPeerId: null, deterministic: true,
+  }
+  const [glm, zai] = aliases as [string, string]
+  proxy['_planModelRoutes']({ ...common, diagnosticRoutes: routes([glm, glm, zai, glm]) })
+  const [first, repeated, other, returned] = bodies
+  assert.equal(bodies.length, 4)
+  assert.equal(repeated, first, 'the same alias in a row reuses its rewrite')
+  assert.notEqual(other, first)
+  assert.notEqual(returned, first, 'a rewrite is not kept once another alias is judged')
+  assert.deepEqual(returned, first)
+
+  bodies.length = 0
+  const ordinary = routes([glm, zai, glm])
+  proxy['_planModelRoutes']({
+    ...common,
+    modelPeers: ordinary.map(({ peer }) => peer),
+    modelPlans: new Map(ordinary.map(({ peer, plan }) => [peer.peerId, plan])),
+  })
+  assert.equal(bodies.length, 3)
+  assert.notEqual(bodies[1], bodies[0])
+  assert.equal(bodies[2], bodies[0], 'ordinary planning reuses every alias rewrite')
+})
 
 test('latency policy sorting and route explanations use measured streaming start time for streaming requests', async () => {
   const clock = makeTestClock()

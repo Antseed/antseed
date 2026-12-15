@@ -95,6 +95,7 @@ const cases: [Protocol, string, Record<string, unknown>][] = [
   [responses, 'input', { input: [...user('read it'), { type: 'function_call', call_id: 'a', namespace: 'files', name: 'read', arguments: '{}' }, { type: 'function_call_output', call_id: 'a', output: 'ok' }], tool_choice: 'none' }],
   [responses, 'input', { input: [...user('hi'), { type: 'message', role: 'assistant', content: [refusal] }, ...user('continue')] }],
   [responses, 'background', { background: true }],
+  [responses, 'truncation', { truncation: 'auto' }],
   [responses, 'store', { store: true }],
   [responses, 'generate', { generate: false }],
   [responses, 'prompt_cache_options.prewarm', { prompt_cache_options: { prewarm: true } }],
@@ -245,6 +246,15 @@ describe('native-only requests', () => {
     const tools = [{ name: 'read', input_schema: { type: 'object', examples: [remoteDocument] } }];
     const history = [{ role: 'assistant', content: [tool] }];
     expect(transformRequest(request(messages, { tools, messages: history }), { from: messages, to: chat })).not.toBeNull();
+  });
+
+  it('translates a Responses request that leaves truncation off', () => {
+    for (const fields of [{}, { truncation: 'disabled' }, { truncation: null }]) {
+      for (const to of [chat, messages] as const) {
+        expect(untranslatableRequest(responses, to, request(responses, fields))).toBeNull();
+        expect(transformRequest(request(responses, fields), { from: responses, to })).not.toBeNull();
+      }
+    }
   });
 
   it('translates text tool results and function tools, which the hub carries', () => {

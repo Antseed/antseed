@@ -447,6 +447,24 @@ test('a router that lists only a refused destination reports the refusal, not an
   }
 })
 
+test('a catalog miss exposes rankability even when no refused destination is listed', async () => {
+  const { candidates, refused } = diagnose([nativePeer, peer])
+  let ranked = 0
+  const client: ModelRoutingClientApi = { listModels: async () => [{ id: 'model-z' }], selectRoute: async () => { ranked += 1; return [] } }
+  const error = await executeRouterSelection({
+    node: unusedNode, client, request: nativeOnly, peers: [nativePeer, peer], candidates, refused, conversationKey: null,
+    selection: routerSelection, signal: new AbortController().signal,
+  }).then(() => null, (failure: unknown) => failure)
+  assert.ok(error instanceof NoEligibleCandidatesError)
+  assert.equal(error.refusal, null)
+  assert.equal(typeof error.canRank, 'function')
+  const [unlisted] = candidates
+  assert.ok(unlisted)
+  assert.equal(error.canRank?.(unlisted), false)
+  assert.equal(error.canRank?.({ ...unlisted, serviceId: 'model-z' }), true)
+  assert.equal(ranked, 0)
+})
+
 /** One seller selling one model under two names: `glm-5.3` over Chat Completions, `glm-5-3` over Responses. */
 const mixedAliases = (chatPrice: number, responsesPrice: number, chatProtocols = ['openai-chat-completions']) => ({
   ...peer,

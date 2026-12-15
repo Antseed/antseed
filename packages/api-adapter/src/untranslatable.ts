@@ -157,6 +157,7 @@ function unsupportedParameter(from: ServiceApiProtocol, body: Fields): string | 
     if (body.conversation != null) return 'conversation';
     if (body.prompt != null) return 'prompt';
     if (body.background === true) return 'background';
+    if (body.truncation === 'auto') return 'truncation';
     if (body.generate === false) return 'generate';
     if (record(body.prompt_cache_options)) {
       if (body.prompt_cache_options.prewarm === true) return 'prompt_cache_options.prewarm';
