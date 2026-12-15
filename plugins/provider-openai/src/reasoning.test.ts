@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Provider } from '@antseed/node';
 import plugin from './index.js';
-import { modelEntryReasoning, modelsListingPath, modelsListingUrl, veniceModelTokenLimits } from './reasoning.js';
+import { injectsOutputCap, modelEntryReasoning, modelsListingPath, modelsListingUrl, veniceModelTokenLimits } from './reasoning.js';
 import { VeniceImageEditProvider } from './venice-image-edit.js';
 
 // The node's own start check, which refuses same-name providers that disagree on a shared service.
@@ -554,6 +554,57 @@ describe('token limits from the upstream model listing', () => {
       expect(provider.serviceCapabilities).toBeUndefined();
     }
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('fills only the window of a service whose format gets an injected output cap', async () => {
+    mockFetch(() => json(limitsListing));
+    const start = (inject: Record<string, unknown>) => startedProvider({
+      ...generic,
+      ANTSEED_ALLOWED_SERVICES: 'chat,mixed,own',
+      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"chat":"reasoner-c","mixed":"reasoner-c","own":"reasoner-c"}',
+      ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON: '{"mixed":["openai-responses"],"own":["openai-responses"]}',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"chat":{"reasoning":false},"mixed":{"reasoning":false},"own":{"reasoning":false,"maxOutputTokens":512}}',
+      OPENAI_BODY_INJECT_JSON: JSON.stringify(inject),
+    });
+    const both = { reasoning: false, contextWindow: 200000, maxOutputTokens: 64000 };
+    const windowOnly = { reasoning: false, contextWindow: 200000 };
+    const own = { reasoning: false, maxOutputTokens: 512, contextWindow: 200000 };
+    // Responses' cap: only the service that also offers Responses loses the model's own output cap.
+    expect((await start({ max_output_tokens: 512 })).serviceCapabilities).toEqual({ chat: both, mixed: windowOnly, own });
+    // Chat Completions' caps reach both services, since both offer Chat Completions.
+    for (const inject of [{ max_completion_tokens: 512 }, { max_tokens: 512 }]) {
+      expect((await start(inject)).serviceCapabilities, JSON.stringify(inject)).toEqual({ chat: windowOnly, mixed: windowOnly, own });
+    }
+    expect(injectsOutputCap(['anthropic-messages'], { max_tokens: 1 })).toBe(true);
+    expect(injectsOutputCap(['anthropic-messages'], { max_completion_tokens: 1 })).toBe(false);
+    expect(injectsOutputCap(['openai-chat-completions'], { max_output_tokens: 1 })).toBe(false);
+    expect(injectsOutputCap(undefined, { max_tokens: 1 })).toBe(false);
+  });
+
+  it('reads no catalogue on an OpenRouter base URL, whatever the flavor', async () => {
+    const fetchMock = mockFetch(() => json(limitsListing));
+    for (const flavor of ['venice', 'generic']) {
+      const provider = await startedProvider({ OPENAI_BASE_URL: 'https://openrouter.ai/api', OPENAI_PROVIDER_FLAVOR: flavor, ANTSEED_ALLOWED_SERVICES: 'groq-style' });
+      expect(provider.fillCapabilities, flavor).toBeUndefined();
+      expect(provider.serviceCapabilities, flavor).toBeUndefined();
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('classifies and fills services named __proto__ and constructor by their own entries', async () => {
+    mockFetch(() => json({ data: [{ id: 'model-p', context_length: 8192 }, { id: 'constructor', context_length: 4096 }] }));
+    const provider = await startedProvider({
+      ...generic,
+      ANTSEED_ALLOWED_SERVICES: '__proto__,constructor,other',
+      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"__proto__":"model-p","other":"model-o"}',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"__proto__":{"maxOutputTokens":1024}}',
+    });
+    expect(Object.hasOwn(provider.serviceApiProtocols ?? {}, '__proto__')).toBe(true);
+    expect(provider.serviceApiProtocols?.constructor).toEqual(['openai-chat-completions']);
+    const caps = provider.serviceCapabilities!;
+    expect(Object.getPrototypeOf(caps)).toBe(Object.prototype);
+    expect(Object.hasOwn(caps, '__proto__') && caps['__proto__']).toEqual({ maxOutputTokens: 1024, contextWindow: 8192 });
+    expect(caps.constructor).toEqual({ contextWindow: 4096 });
   });
 
   it('fills no limit for image or speech services', async () => {

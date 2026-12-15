@@ -1,5 +1,6 @@
 import type { ConfigField, Provider, ServiceApiProtocol, ServiceCapabilities, ServiceUnitBillingModelsV1, UnitBillingComponentV1, UnitBillingModelV1 } from '@antseed/node';
 import { MAX_SERVICES_PER_PROVIDER, MAX_SERVICE_NAME_LENGTH, isKnownServiceApiProtocol, validateServiceCapabilityFields, validateUnitBillingModelForProtocolV1 } from '@antseed/node';
+import { setOwnEntry } from './service-alias.js';
 
 export function parseNonNegativeNumber(raw: string | undefined, key: string, fallback: number): number {
   const parsed = raw === undefined ? fallback : Number.parseFloat(raw);
@@ -222,7 +223,7 @@ export function parseServiceCapabilitiesJson(raw: string | undefined, key = 'ANT
       throw new Error(`${key}.${service}: ${fieldErrors.join('; ')}`);
     }
     if (Object.keys(normalized).length > 0) {
-      out[service] = normalized;
+      setOwnEntry(out, service, normalized);
     }
   }
 

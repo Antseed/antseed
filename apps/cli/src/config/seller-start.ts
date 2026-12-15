@@ -4,7 +4,7 @@
  * (`validation.ts`) answers only whether the config itself is valid.
  */
 import { MAX_SERVICE_NAME_LENGTH, type ServiceUnitBillingModelsV1 } from '@antseed/node';
-import { isSecureVideoBaseUrl, normalizeServiceModelMap, parseServiceAliasMap, parseServiceUnitBillingModelsJson, serviceAliasGroups, serviceAliasKey, UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core';
+import { isSecureVideoBaseUrl, normalizeServiceModelMap, parseServiceAliasMap, parseServiceUnitBillingModelsJson, serviceAliasGroups, serviceAliasKey, setOwnEntry, UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core';
 import { knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl, upstreamModelFormat, videoProviderName } from '../plugins/registry.js';
 import type { SellerProviderConfig, SellerServiceConfig } from './types.js';
 
@@ -94,7 +94,7 @@ export function inlineServiceAliases(services: Record<string, SellerServiceConfi
   const aliases: Record<string, string> = {};
   for (const [serviceId, service] of Object.entries(services ?? {})) {
     const model = service.upstreamModel?.trim();
-    if (model && model !== serviceId) aliases[serviceId] = model;
+    if (model && model !== serviceId) setOwnEntry(aliases, serviceId, model);
   }
   return aliases;
 }

@@ -56,7 +56,7 @@ import { dropDisabledServices, pricedSellerServices, resolveEffectiveSellerConfi
 import { ensureDerivedIdentityDisplayName } from '../../../config/identity-display-name.js'
 import { sellerCachedPriceProblems } from '../../../config/validation.js'
 import { ALIAS_MAP_KEY, inlineServiceAliases, inlineUnitPricing } from '../../../config/seller-start.js'
-import { UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core'
+import { setOwnEntry, UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core'
 import { AntAgentProvider, loadAntAgent, type AntAgentDefinition } from '@antseed/ant-agent'
 import { WORKER_E2E_CAPABILITY } from '@antseed/node/worker-e2e'
 import { resolvePluginPackage } from '../../../plugins/registry.js'
@@ -460,18 +460,19 @@ export function buildSellerPluginRuntimeEnv(
   const serviceCapabilities: Record<string, unknown> = {}
   const serviceUnitBillingModels = inlineUnitPricing(providerCfg.services)
   const serviceExtraProtocols: Record<string, unknown> = {}
+  // Own entries, so a service named `__proto__` reaches the plugin instead of becoming a map's prototype.
   for (const [serviceId, serviceCfg] of Object.entries(providerCfg.services)) {
     if (serviceCfg.pricing) {
-      servicePricing[serviceId] = serviceCfg.pricing
+      setOwnEntry(servicePricing, serviceId, serviceCfg.pricing)
     }
     if (serviceCfg.imageEditModel) {
-      serviceImageEditModelMap[serviceId] = serviceCfg.imageEditModel
+      setOwnEntry(serviceImageEditModelMap, serviceId, serviceCfg.imageEditModel)
     }
     if (serviceCfg.capabilities) {
-      serviceCapabilities[serviceId] = serviceCfg.capabilities
+      setOwnEntry(serviceCapabilities, serviceId, serviceCfg.capabilities)
     }
     if (serviceCfg.extraProtocols !== undefined) {
-      serviceExtraProtocols[serviceId] = serviceCfg.extraProtocols
+      setOwnEntry(serviceExtraProtocols, serviceId, serviceCfg.extraProtocols)
     }
   }
   if (Object.keys(servicePricing).length > 0) {

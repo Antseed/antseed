@@ -53,10 +53,13 @@ function tokenCount(value: unknown): number | undefined {
  * Fill one service's token limits from its upstream, in place. What the seller
  * configured wins, field by field: `contextWindow` is filled only when the seller
  * set none, and `maxOutputTokens` likewise. A value that is not a positive integer
- * within the announce path's cap fills nothing. An output cap larger than the window
- * the service announces (configured or filled) is dropped, not clamped, since the
- * upstream's numbers then contradict each other or the seller's. Returns whether
- * anything was filled.
+ * within the announce path's cap fills nothing. The two limits must fit each other,
+ * so nothing that contradicts them is announced (an output cap equal to the window
+ * fits):
+ * - a window smaller than the output cap the seller configured is not filled;
+ * - an output cap larger than the upstream's own window, or than the window the
+ *   service announces (configured or filled), is not filled. It is dropped, never clamped.
+ * Returns whether anything was filled.
  */
 export function fillTokenLimitCapabilities(
   serviceCapabilities: Record<string, ServiceCapabilities>,
@@ -65,10 +68,18 @@ export function fillTokenLimitCapabilities(
 ): boolean {
   if (!upstream) return false;
   const configured = ownCapabilities(serviceCapabilities, service) ?? {};
-  const contextWindow = configured.contextWindow === undefined ? tokenCount(upstream.contextWindow) : undefined;
+  const upstreamWindow = tokenCount(upstream.contextWindow);
+  const upstreamOutput = tokenCount(upstream.maxOutputTokens);
+  const contextWindow = configured.contextWindow === undefined && upstreamWindow !== undefined
+    && (configured.maxOutputTokens === undefined || upstreamWindow >= configured.maxOutputTokens)
+    ? upstreamWindow
+    : undefined;
   const window = configured.contextWindow ?? contextWindow;
-  const output = configured.maxOutputTokens === undefined ? tokenCount(upstream.maxOutputTokens) : undefined;
-  const maxOutputTokens = output !== undefined && (window === undefined || output <= window) ? output : undefined;
+  const maxOutputTokens = configured.maxOutputTokens === undefined && upstreamOutput !== undefined
+    && (upstreamWindow === undefined || upstreamOutput <= upstreamWindow)
+    && (window === undefined || upstreamOutput <= window)
+    ? upstreamOutput
+    : undefined;
   if (contextWindow === undefined && maxOutputTokens === undefined) return false;
   const next: ServiceCapabilities = {
     ...configured,
@@ -80,6 +91,21 @@ export function fillTokenLimitCapabilities(
   // Defined, not assigned, so a service named `__proto__` is an entry and not the map's prototype.
   Object.defineProperty(serviceCapabilities, service, { value: next, writable: true, enumerable: true, configurable: true });
   return true;
+}
+
+/**
+ * Whether a base URL is on OpenRouter. Its catalogue gives each model's largest
+ * window across the hosts it routes to, and the host that serves a request can
+ * enforce a smaller one, so no plugin reads token limits from it, whatever flavor
+ * the seller configured. False for a URL that does not parse.
+ */
+export function isOpenRouterUrl(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase().replace(/\.$/, '');
+    return host === 'openrouter.ai' || host.endsWith('.openrouter.ai');
+  } catch {
+    return false;
+  }
 }
 
 /** The value of the first key the object sets (not undefined or null), so a later key never overrides an earlier one. */

@@ -4,6 +4,7 @@ import {
   fetchUpstreamJson,
   fillReasoningCapabilities,
   fillTokenLimitCapabilities,
+  isOpenRouterUrl,
   namesReasoningLevel,
   OPENAI_LISTING_PROTOCOLS,
   openAiModelEntryTokenLimits,
@@ -53,11 +54,11 @@ export function llamaCppTokenLimits(props: unknown): UpstreamTokenLimits | null 
 const NUM_CTX_LINE = /^\s*(?:parameter\s+)?num_ctx\s+(\d+)\s*$/i;
 
 /**
- * Token limits of an Ollama `/api/show` answer: the window only, and only when the
- * model's parameters set `num_ctx` (the last such line, as Ollama applies it). Without
- * one, Ollama runs the model with its own default context, far below the length the
- * model was trained for, so `model_info`'s `<arch>.context_length` alone is never
- * announced. It does lower a `num_ctx` above it, as Ollama does when it loads the model.
+ * Token limits of an Ollama `/api/show` answer: the window only, and only the
+ * `num_ctx` the model's parameters set (the last such line, as Ollama applies it),
+ * as written; the shared validator refuses one out of range. Without one, Ollama runs
+ * the model with its own default context, far below the length the model was trained
+ * for, so `model_info` (`<arch>.context_length`) is never read.
  */
 export function ollamaTokenLimits(show: unknown): UpstreamTokenLimits | null {
   const answer = asJsonObject(show);
@@ -67,11 +68,7 @@ export function ollamaTokenLimits(show: unknown): UpstreamTokenLimits | null {
     const match = NUM_CTX_LINE.exec(line);
     if (match) numCtx = Number(match[1]);
   }
-  if (numCtx === undefined) return null;
-  const info = asJsonObject(answer.model_info);
-  const architecture = info?.['general.architecture'];
-  const trained = typeof architecture === 'string' ? info?.[`${architecture}.context_length`] : undefined;
-  return { contextWindow: typeof trained === 'number' && Number.isSafeInteger(trained) && trained > 0 && trained < numCtx ? trained : numCtx };
+  return numCtx === undefined ? null : { contextWindow: numCtx };
 }
 
 /** Statuses that say a server has no such endpoint, rather than that it failed. */
@@ -189,15 +186,17 @@ export async function announceLocalReasoning(
   };
   await Promise.all(Array.from({ length: Math.min(PROBE_CONCURRENCY, models.length) }, probe));
   let listed: Map<string, UpstreamTokenLimits | null> | undefined;
-  if (awaitingLimits.some((service) => unlisted.has(upstreamModelOf(service))) && !signal.aborted) {
+  // OpenRouter's catalogue gives each model's largest window across its hosts, so it is never read.
+  if (awaitingLimits.some((service) => unlisted.has(upstreamModelOf(service))) && !isOpenRouterUrl(base) && !signal.aborted) {
     const answer = await listedTokenLimits(base, headers, fetchImpl, signal).catch(() => 'unread' as const);
-    if (answer === 'unread') unread.add('/v1/models');
+    if (answer === 'unread') unread.add('/v1/models (read for token limits, as the server has neither /props nor /api/show)');
     else if (answer !== 'missing') listed = answer;
   }
   for (const service of awaitingReasoning) fillReasoningCapabilities(serviceCapabilities, service, found.get(upstreamModelOf(service))?.reasoning);
   for (const service of awaitingLimits) {
     const model = upstreamModelOf(service);
-    fillTokenLimitCapabilities(serviceCapabilities, service, found.has(model) ? found.get(model)?.tokenLimits : listed?.get(model));
+    // The listing speaks only for a model whose server has neither endpoint, never for one whose probe failed.
+    fillTokenLimitCapabilities(serviceCapabilities, service, found.has(model) ? found.get(model)?.tokenLimits : unlisted.has(model) ? listed?.get(model) : undefined);
   }
   // One line for the server, however many models it could not answer for.
   if (unread.size > 0) warnUnreadListing(base, [...unread].join(' and '));

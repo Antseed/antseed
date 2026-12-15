@@ -1,5 +1,6 @@
 import type { ServiceApiProtocol, ServiceCapabilities, SpeechOptions } from '@antseed/node';
 import { validateServiceCapabilityFields } from '@antseed/node';
+import { setOwnEntry } from '@antseed/provider-core';
 
 const MAX_MODELS_BYTES = 4 * 1024 * 1024;
 const MODELS_TIMEOUT_MS = 10_000;
@@ -15,7 +16,7 @@ export function withSpeechServiceCapabilityDefaults(
   if (speechServices.length === 0) return serviceCapabilities;
   const merged: Record<string, ServiceCapabilities> = { ...serviceCapabilities };
   for (const service of speechServices) {
-    merged[service] = { inputs: ['text'], outputs: ['audio'], ...merged[service] };
+    setOwnEntry(merged, service, { inputs: ['text'], outputs: ['audio'], ...(Object.hasOwn(merged, service) ? merged[service] : {}) });
   }
   return merged;
 }

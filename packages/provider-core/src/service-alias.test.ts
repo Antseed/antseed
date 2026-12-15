@@ -20,3 +20,14 @@ describe('upstreamModelOf', () => {
     expect(upstreamModelOf(undefined)('demo')).toBe('demo');
   });
 });
+
+describe('parseServiceAliasMap own entries', () => {
+  it('keeps an alias for a service named __proto__, and resolves constructor only from its own entry', () => {
+    const map = parseServiceAliasMap('{"__proto__":"model-p","other":"model-o"}');
+    expect(map && Object.hasOwn(map, '__proto__')).toBe(true);
+    expect(map && Object.getPrototypeOf(map)).toBe(Object.prototype);
+    const modelOf = upstreamModelOf(map);
+    expect(modelOf('__proto__')).toBe('model-p');
+    expect(modelOf('constructor')).toBe('constructor');
+  });
+});

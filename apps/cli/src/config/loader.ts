@@ -199,7 +199,8 @@ function normalizeSellerProvider(value: unknown): SellerProviderConfig | null {
     for (const [serviceId, rawService] of Object.entries(rawServices)) {
       const parsed = normalizeSellerService(rawService);
       if (parsed) {
-        out.services[serviceId] = parsed;
+        // Defined, not assigned, so a service named `__proto__` stays a service instead of becoming the map's prototype.
+        Object.defineProperty(out.services, serviceId, { value: parsed, writable: true, enumerable: true, configurable: true });
       }
     }
   }

@@ -31,6 +31,7 @@ test('media runtime configuration maps each seller endpoint to its credentials a
 import { DEFAULT_MIN_SETTLE_DELTA_STR } from '@antseed/node/payments';
 import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from '@antseed/node/worker-e2e';
 import { createDefaultConfig } from '../../../config/defaults.js';
+import { configFromObject } from '../../../config/loader.js';
 import { resolveEffectiveSellerConfig } from '../../../config/effective.js';
 import { requireCryptoConfig, resolveBaseFallbackRpcUrls, resolveBaseRpcUrlOverride } from '../../payment-utils.js';
 import { createServer, type Server } from 'node:http';
@@ -80,6 +81,27 @@ test('seller runtime passes extraProtocols per service without changing the defa
   });
   delete config.seller.providers.inference?.services.model?.extraProtocols;
   assert.equal(buildSellerPluginRuntimeEnv(config.seller, 'inference')['ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON'], undefined);
+});
+
+test('seller runtime keeps services named __proto__ and constructor as entries, from config load to the plugin env', () => {
+  // Parsed, as the config file is: a `__proto__` key is then the object's own entry.
+  const config = configFromObject(JSON.parse(`{"seller":{"providers":{"inference":{"plugin":"openai","services":{
+    "__proto__":{"upstreamModel":"model-p","capabilities":{"contextWindow":4096},"pricing":{"inputUsdPerMillion":1,"outputUsdPerMillion":2}},
+    "constructor":{"upstreamModel":"model-c","capabilities":{"maxOutputTokens":512}}
+  }}}}}`));
+  const services = config.seller.providers['inference']!.services;
+  assert.ok(Object.hasOwn(services, '__proto__'));
+  assert.equal(Object.getPrototypeOf(services), Object.prototype);
+  const env = buildSellerPluginRuntimeEnv(config.seller, 'inference');
+  assert.equal(env['ANTSEED_ALLOWED_SERVICES'], '__proto__,constructor');
+  const json = (key: string) => {
+    const value = JSON.parse(env[key] ?? '{}') as Record<string, unknown>;
+    assert.ok(Object.hasOwn(value, '__proto__'), key);
+    return value;
+  };
+  assert.deepEqual(Object.entries(json('ANTSEED_SERVICE_ALIAS_MAP_JSON')), [['__proto__', 'model-p'], ['constructor', 'model-c']]);
+  assert.deepEqual(Object.entries(json('ANTSEED_SERVICE_CAPABILITIES_JSON')), [['__proto__', { contextWindow: 4096 }], ['constructor', { maxOutputTokens: 512 }]]);
+  assert.deepEqual(Object.keys(json('ANTSEED_SERVICE_PRICING_JSON')), ['__proto__']);
 });
 
 test('seller start runtime overrides are runtime-only and win over env/config', () => {

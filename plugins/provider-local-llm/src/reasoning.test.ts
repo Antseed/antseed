@@ -319,15 +319,60 @@ describe('token limits from a local server', () => {
     expect(provider.serviceCapabilities?.default).toBeUndefined();
   });
 
-  it('lowers an Ollama num_ctx above the trained length, as Ollama does', () => {
-    expect(ollamaTokenLimits(ollamaShowWith('num_ctx 262144', 131072))).toEqual({ contextWindow: 131072 });
-    expect(ollamaTokenLimits(ollamaShowWith('num_ctx 8192', 131072))).toEqual({ contextWindow: 8192 });
-    expect(ollamaTokenLimits({ parameters: 'num_ctx 8192' })).toEqual({ contextWindow: 8192 });
-    expect(ollamaTokenLimits({ parameters: 'num_ctx 8192', model_info: { 'general.architecture': 'x', 'x.context_length': 'big' } })).toEqual({ contextWindow: 8192 });
+  it('passes an Ollama num_ctx as written, never reading model_info, and the shared rule refuses one out of range', async () => {
+    const show = (parameters: string) => {
+      const answer: Record<string, unknown> = { parameters, capabilities: ['completion'] };
+      Object.defineProperty(answer, 'model_info', { enumerable: true, get() { throw new Error('model_info must not be read'); } });
+      return answer;
+    };
+    expect(ollamaTokenLimits(show('num_ctx 262144'))).toEqual({ contextWindow: 262144 });
+    const huge = '9'.repeat(400); // Number() gives Infinity
+    mockServer({
+      show: (model) => {
+        // `json()` would read the getter, so the answer is serialized without model_info.
+        const parameters = model === 'max' ? 'num_ctx 1000000000' : model === 'over' ? 'num_ctx 1000000001' : `num_ctx ${huge}`;
+        return json({ parameters, model_info: { 'general.architecture': 'example', 'example.context_length': 131072 } });
+      },
+    });
+    const provider = await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'max,over,overflow' });
+    expect(provider.serviceCapabilities?.max).toEqual({ contextWindow: 1_000_000_000 });
+    expect(provider.serviceCapabilities?.over).toBeUndefined();
+    expect(provider.serviceCapabilities?.overflow).toBeUndefined();
+    expect(ollamaTokenLimits(show(`num_ctx ${huge}`))).toEqual({ contextWindow: Number.POSITIVE_INFINITY });
     expect(ollamaTokenLimits({ parameters: 42 })).toBeNull();
     expect(ollamaTokenLimits(null)).toBeNull();
     expect(llamaCppTokenLimits({ default_generation_settings: { n_ctx: 4096 } })).toEqual({ contextWindow: 4096 });
     expect(llamaCppTokenLimits({ chat_template_caps: {} })).toBeNull();
+  });
+
+  it('fills from the listing only a model whose endpoints are both missing, never one whose probe failed', async () => {
+    const fetchMock = vi.fn().mockImplementation(async (input: string, init?: RequestInit) => {
+      const url = new URL(input);
+      if (url.pathname === '/v1/models') return json({ data: [{ id: 'missing', max_model_len: 32768 }, { id: 'failed', max_model_len: 65536 }] });
+      if (url.pathname === '/api/show' && (JSON.parse(String(init?.body)) as { model: string }).model === 'failed') return json({ error: 'boom' }, 500);
+      return notFound();
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const provider = await startedProvider({
+        ANTSEED_ALLOWED_SERVICES: 'missing,failed',
+        ANTSEED_SERVICE_CAPABILITIES_JSON: '{"failed":{"toolUse":true}}',
+      });
+      expect(provider.serviceCapabilities).toEqual({ missing: { contextWindow: 32768 }, failed: { toolUse: true } });
+      expect(warn.mock.calls.map((call) => String(call[0])))
+        .toEqual(['model capabilities: could not read /props or /api/show on localhost:11434; announcing no reasoning efforts or token limits for the services it would have filled']);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('never reads a catalogue on an OpenRouter base URL', async () => {
+    const fetchMock = mockServer({ models: () => json({ data: [{ id: 'example', context_length: 1_000_000 }] }) });
+    const provider = await startedProvider({ LOCAL_LLM_BASE_URL: 'https://openrouter.ai/api', ANTSEED_ALLOWED_SERVICES: 'example' });
+    expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).not.toContain('/api/v1/models');
+    expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).not.toContain('/v1/models');
+    expect(provider.serviceCapabilities?.example).toBeUndefined();
   });
 
   it('reads vLLM\'s or SGLang\'s /v1/models once, when the server has neither endpoint', async () => {
@@ -387,7 +432,7 @@ describe('token limits from a local server', () => {
       mockServer({ models: () => json({ error: 'boom' }, 500) });
       await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'example' });
       expect(warn.mock.calls.map((call) => String(call[0])))
-        .toEqual(['model capabilities: could not read /v1/models on localhost:11434; announcing no reasoning efforts or token limits for the services it would have filled']);
+        .toEqual(['model capabilities: could not read /v1/models (read for token limits, as the server has neither /props nor /api/show) on localhost:11434; announcing no reasoning efforts or token limits for the services it would have filled']);
       warn.mockClear();
       mockServer({});
       await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'example' });

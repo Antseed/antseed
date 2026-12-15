@@ -129,6 +129,22 @@ export function describedProtocols(pathRewrite: Record<string, string> | undefin
     : !Object.hasOwn(bodyInject, 'reasoning_effort') && !disablesVeniceThinking));
 }
 
+/** The request fields each format caps its answer with, which the relay's body injection would overwrite. */
+const OUTPUT_CAP_FIELDS: Partial<Record<ServiceApiProtocol, readonly string[]>> = {
+  'openai-chat-completions': ['max_completion_tokens', 'max_tokens'],
+  'openai-responses': ['max_output_tokens'],
+  'anthropic-messages': ['max_tokens'],
+};
+
+/**
+ * Whether the body injection sets the output cap of any format the service offers.
+ * The relay then overwrites the buyer's cap with the seller's, so the model's own
+ * output cap is not what the service's requests get, and is not announced.
+ */
+export function injectsOutputCap(protocols: readonly ServiceApiProtocol[] | undefined, bodyInject: Record<string, unknown>): boolean {
+  return (protocols ?? []).some((protocol) => (OUTPUT_CAP_FIELDS[protocol] ?? []).some((field) => Object.hasOwn(bodyInject, field)));
+}
+
 /** The fixed label the log names for the listing, whatever path it was read from. */
 const LISTING_LABEL = 'the model listing';
 
@@ -144,6 +160,8 @@ export interface UpstreamListingFill {
   tokenLimitServices: string[];
   /** How this upstream's listing states a model's token limits. */
   tokenLimitsOf: (entry: unknown) => UpstreamTokenLimits | null;
+  /** Whether the service's requests get an output cap the seller injects, so only its window is filled. */
+  injectsOutputCap: (service: string) => boolean;
   serviceApiProtocols: Record<string, ServiceApiProtocol[]> | undefined;
   serviceCapabilities: Record<string, ServiceCapabilities>;
   upstreamModelOf: (service: string) => string;
@@ -186,6 +204,7 @@ export async function announceUpstreamCapabilities(fill: UpstreamListingFill, fe
     fillReasoningCapabilities(serviceCapabilities, service, modelEntryReasoning(byId.get(upstreamModelOf(service))));
   }
   for (const service of awaitingLimits) {
-    fillTokenLimitCapabilities(serviceCapabilities, service, fill.tokenLimitsOf(byId.get(upstreamModelOf(service))));
+    const limits = fill.tokenLimitsOf(byId.get(upstreamModelOf(service)));
+    fillTokenLimitCapabilities(serviceCapabilities, service, limits && fill.injectsOutputCap(service) ? { contextWindow: limits.contextWindow } : limits);
   }
 }

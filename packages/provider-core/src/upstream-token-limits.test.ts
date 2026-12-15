@@ -3,6 +3,7 @@ import { MAX_CAPABILITY_TOKEN_COUNT, type ServiceCapabilities } from '@antseed/n
 import {
   TOKEN_LIMIT_PROTOCOLS,
   fillTokenLimitCapabilities,
+  isOpenRouterUrl,
   openAiModelEntryTokenLimits,
   servicesAwaitingTokenLimits,
 } from './upstream-token-limits.js';
@@ -95,6 +96,33 @@ describe('fillTokenLimitCapabilities', () => {
     expect(caps.equal).toEqual({ contextWindow: 8192, maxOutputTokens: 8192 });
   });
 
+  it('skips a window smaller than the output cap the seller configured, and fills one equal to it', () => {
+    const caps: Record<string, ServiceCapabilities> = { smaller: { maxOutputTokens: 16384 }, equal: { maxOutputTokens: 16384 }, larger: { maxOutputTokens: 16384 } };
+    expect(fillTokenLimitCapabilities(caps, 'smaller', { contextWindow: 8192, maxOutputTokens: 4096 })).toBe(false);
+    expect(fillTokenLimitCapabilities(caps, 'equal', { contextWindow: 16384 })).toBe(true);
+    expect(fillTokenLimitCapabilities(caps, 'larger', { contextWindow: 32768 })).toBe(true);
+    expect(caps).toEqual({
+      smaller: { maxOutputTokens: 16384 },
+      equal: { maxOutputTokens: 16384, contextWindow: 16384 },
+      larger: { maxOutputTokens: 16384, contextWindow: 32768 },
+    });
+  });
+
+  it('drops an output cap larger than the upstream\'s own window, even under a larger configured window', () => {
+    const caps: Record<string, ServiceCapabilities> = { above: { contextWindow: 200000 }, equal: { contextWindow: 200000 }, below: { contextWindow: 200000 } };
+    expect(fillTokenLimitCapabilities(caps, 'above', { contextWindow: 32000, maxOutputTokens: 64000 })).toBe(false);
+    expect(fillTokenLimitCapabilities(caps, 'equal', { contextWindow: 32000, maxOutputTokens: 32000 })).toBe(true);
+    expect(fillTokenLimitCapabilities(caps, 'below', { contextWindow: 32000, maxOutputTokens: 8000 })).toBe(true);
+    expect(caps).toEqual({
+      above: { contextWindow: 200000 },
+      equal: { contextWindow: 200000, maxOutputTokens: 32000 },
+      below: { contextWindow: 200000, maxOutputTokens: 8000 },
+    });
+    // An invalid upstream window does not bound the output cap; the announced window still does.
+    expect(fillTokenLimitCapabilities(caps, 'unknown', { contextWindow: 0, maxOutputTokens: 64000 })).toBe(true);
+    expect(caps.unknown).toEqual({ maxOutputTokens: 64000 });
+  });
+
   it('fills nothing from a missing answer', () => {
     const caps: Record<string, ServiceCapabilities> = { m: { contextWindow: 1000 } };
     expect(fillTokenLimitCapabilities(caps, 'm', null)).toBe(false);
@@ -130,5 +158,12 @@ describe('openAiModelEntryTokenLimits', () => {
     expect(openAiModelEntryTokenLimits(null)).toBeNull();
     expect(openAiModelEntryTokenLimits('m')).toBeNull();
     expect(openAiModelEntryTokenLimits([{ context_length: 1 }])).toBeNull();
+  });
+});
+
+describe('isOpenRouterUrl', () => {
+  it('matches OpenRouter hosts only, whatever the path or case', () => {
+    for (const url of ['https://openrouter.ai/api', 'https://OpenRouter.AI/api/v1', 'https://eu.openrouter.ai', 'https://openrouter.ai./api']) expect(isOpenRouterUrl(url), url).toBe(true);
+    for (const url of ['https://notopenrouter.ai', 'https://openrouter.ai.example.com', 'https://upstream.example/openrouter.ai', 'not a url']) expect(isOpenRouterUrl(url), url).toBe(false);
   });
 });

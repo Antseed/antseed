@@ -275,3 +275,13 @@ describe('parseRequiredUnitPricing', () => {
     expect(() => parseRequiredUnitPricing({ ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: undefined }, ['a'], 'fal-video')).toThrow('Missing fal-video unit pricing for a');
   });
 });
+
+describe('parseServiceCapabilitiesJson own entries', () => {
+  it('keeps a service named __proto__ as an entry, never as the prototype', () => {
+    const parsed = parseServiceCapabilitiesJson('{"__proto__":{"contextWindow":4096},"constructor":{"maxOutputTokens":512}}');
+    expect(parsed && Object.hasOwn(parsed, '__proto__')).toBe(true);
+    expect(parsed && Object.getPrototypeOf(parsed)).toBe(Object.prototype);
+    expect(parsed?.['__proto__']).toEqual({ contextWindow: 4096 });
+    expect(parsed?.constructor).toEqual({ maxOutputTokens: 512 });
+  });
+});
