@@ -59,15 +59,13 @@ export function mergeReportedUsageFields(
   next: unknown,
   breakdownPairs: ReadonlyArray<readonly [string, string]>,
 ): Record<string, unknown> {
-  const usage = { ...objectValue(previous) };
-  const reported = objectValue(next);
-  for (const [total, details] of breakdownPairs) {
-    if (reported[total] != null && reported[details] == null) delete usage[details];
-  }
-  for (const [key, field] of Object.entries(reported)) {
-    if (field != null) usage[key] = field;
-  }
-  return usage;
+  // Built from entries, so a `__proto__` key in the JSON stays a plain field.
+  const reported = Object.fromEntries(Object.entries(objectValue(next)).filter(([, field]) => field != null));
+  const ended = breakdownPairs.flatMap(([total, details]) => (
+    Object.hasOwn(reported, total) && !Object.hasOwn(reported, details) ? [details] : []
+  ));
+  const kept = Object.entries(objectValue(previous)).filter(([key]) => !ended.includes(key));
+  return { ...Object.fromEntries(kept), ...reported };
 }
 
 /** Tool arguments as the JSON text a Chat or Responses function call carries. */
@@ -806,6 +804,9 @@ function toolArgumentsWhole(args: unknown, allowEmpty = false): boolean {
   }
 }
 
+/** Messages blocks of tools the provider runs itself: they stream their input like `tool_use`, but are no call to execute. */
+export const ANTHROPIC_HOSTED_TOOL_BLOCKS: ReadonlySet<unknown> = new Set(['server_tool_use', 'mcp_tool_use']);
+
 export function anthropicStopReasonToCanonical(stopReason: unknown): string | null {
   if (typeof stopReason !== 'string' || stopReason.length === 0) return null;
   if (stopReason === 'end_turn') return 'stop';
@@ -885,6 +886,8 @@ export function openAIChatFinishReason(
   incomplete: boolean,
   hasToolCalls = false,
 ): string | null {
+  // Chat has no `refusal` finish reason; `content_filter` is its standard one for a withheld answer.
+  if (finishReason === 'refusal') return 'content_filter';
   if (incomplete) return finishReason === 'length' || finishReason === 'content_filter' ? finishReason : null;
   return finishReason ?? (hasToolCalls ? 'tool_calls' : 'stop');
 }

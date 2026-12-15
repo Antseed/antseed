@@ -1,4 +1,4 @@
-import { nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter'
+import { nativeVideoRoute, parseSseBlock, type NativeVideoProtocol } from '@antseed/api-adapter'
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
@@ -914,7 +914,7 @@ export type DispatchFailure = Extract<PeerDispatchResult, { done: false }>
 /** A seller's response prepared for the client, and what preparing it found out. */
 interface PreparedClientResponse {
   response: SerializedHttpResponse
-  freeTierRefusal: SerializedHttpResponse | null
+  wasFreeTierRefusal: boolean
   /** The adapter's no-answer verdict on a translated 2xx reply; undefined when nothing was translated. */
   adaptedNoAnswer: boolean | undefined
   untranslatedClientEmpty: boolean
@@ -1098,17 +1098,18 @@ export function sanitizePeerBuyerFaultMarker(response: SerializedHttpResponse): 
   }
   let changed = false
   const body = text.split(/(\r?\n\r?\n)/).map((block) => {
-    const lines = block.split(/\r?\n/)
-    const data = lines.filter((line) => line.startsWith('data:'))
+    const event = parseSseBlock(block)
+    if (!event) return block
     let payload: unknown
     try {
-      payload = JSON.parse(data.map((line) => line.slice(line.startsWith('data: ') ? 6 : 5)).join('\n'))
+      payload = JSON.parse(event.data)
     } catch {
       return block
     }
     if (!scrubBuyerFaultMarker(payload)) return block
     changed = true
     // The scrubbed payload takes the first data line; event, id and comment lines stay as sent.
+    const lines = block.split(/\r?\n/)
     const first = lines.findIndex((line) => line.startsWith('data:'))
     const rewritten = lines.flatMap((line, index) => {
       if (!line.startsWith('data:')) return [line]
@@ -3430,8 +3431,7 @@ export class BuyerProxy {
       // A stream that carried an error or was cut off reached the peer, but
       // shows no recovery: its streak and cooldown stay as they are.
       if (options?.streamFailed) {
-        this._rememberPeerAnswerWithoutRecovery(peerId)
-        this._schedulePeerStatePersist()
+        this._recordPeerReachableWithoutRecovery(peerId)
         return
       }
       // A 402, a 400, even a 429 — the peer answered, so it is alive and any
@@ -3461,6 +3461,12 @@ export class BuyerProxy {
     const now = this._now()
     this._rememberReachedPeer(peerId, now)
     this._peerHealth.set(peerId, markPeerAnswered(this._peerHealth.get(peerId), now))
+  }
+
+  /** The same for an answer that is no failure either: nothing else will save it. */
+  private _recordPeerReachableWithoutRecovery(peerId: string): void {
+    this._rememberPeerAnswerWithoutRecovery(peerId)
+    this._schedulePeerStatePersist()
   }
 
   /**
@@ -6470,7 +6476,7 @@ export class BuyerProxy {
       if (prepared.statusCode === 402) {
         prepared = inject402PeerId(prepared, selectedPeer.peerId)
       }
-      return { response: prepared, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob }
+      return { response: prepared, wasFreeTierRefusal: freeTierRefusal !== null, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob }
     }
     const startTime = Date.now()
     const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs)
@@ -6548,12 +6554,12 @@ export class BuyerProxy {
         recordRouterUsage(this._modelRoutingClient, routingConversationKey, requestForPeer, response, selectedPeer, requestSignal)
 
         const prepared = prepareClientResponse(response, !streamed)
-        const { response: responseForClient, freeTierRefusal, adaptedNoAnswer } = prepared
+        const { response: responseForClient, wasFreeTierRefusal, adaptedNoAnswer, acceptedJob } = prepared
 
         const finishedAt = Date.now()
         if (!streamed) {
           // The status the client gets: a translated 2xx failure is no answer, and a 429 is a rate limit.
-          traceFor(res)?.noteAnswered(finishedAt, responseForClient.statusCode, freeTierRefusal !== null, {
+          traceFor(res)?.noteAnswered(finishedAt, responseForClient.statusCode, wasFreeTierRefusal, {
             body: responseForClient.body,
             buyerFault: responseFaultAttribution(responseForClient) === 'buyer',
           })
@@ -6624,7 +6630,8 @@ export class BuyerProxy {
         // An error event or a cut-off answer: the seller was reached, but did not answer.
         const interruptionReason = streamResult.outcome === 'seller-interrupted' ? streamResult.reason : null
         const noAnswerFailure = !pinned && (adaptedNoAnswer === true || (adapterOutcome !== null && sellerStream === 'empty'))
-        if (router && responseFault !== 'buyer') {
+        // An accepted job is neither a failure nor a finished answer: it only shows the seller was reached.
+        if (router && responseFault !== 'buyer' && !acceptedJob) {
           router.onResult(selectedPeer, {
             success: !modelNotFound && interruptionReason === null && !noAnswerFailure
               && isRouterSuccess(responseForClient.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),
@@ -6635,6 +6642,8 @@ export class BuyerProxy {
 
         if (responseFault === 'buyer') {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
+        } else if (acceptedJob) {
+          this._recordPeerReachableWithoutRecovery(selectedPeer.peerId)
         } else {
           this._recordPeerResponseHealth(
             selectedPeer.peerId, healthStatusFor(responseForClient), requestForPeer.path, { streamFailed: interruptionReason !== null },
@@ -6701,11 +6710,11 @@ export class BuyerProxy {
           await this._persistResourceRoutes().catch(error => console.error('[proxy] Accepted video route was not persisted:', error))
         }
         const prepared = prepareClientResponse(upstreamResponse, true)
-        const { response, freeTierRefusal, adaptedNoAnswer } = prepared
+        const { response, wasFreeTierRefusal, adaptedNoAnswer, acceptedJob } = prepared
         const answeredAt = Date.now()
         const latencyMs = answeredAt - startTime
         this._markModelActivity()
-        traceFor(res)?.noteAnswered(Date.now(), response.statusCode, freeTierRefusal !== null, {
+        traceFor(res)?.noteAnswered(Date.now(), response.statusCode, wasFreeTierRefusal, {
           body: response.body,
           buyerFault: responseFaultAttribution(response) === 'buyer',
         })
@@ -6732,8 +6741,9 @@ export class BuyerProxy {
           this._onModelNotFound(selectedPeer.peerId, requestedService)
         }
         const noAnswerFailure = !pinned && adaptedNoAnswer === true
-        // Report result to router for learning
-        if (router && responseFault !== 'buyer') {
+        // Report result to router for learning. An accepted job is neither a failure nor a
+        // finished answer: it only shows the seller was reached.
+        if (router && responseFault !== 'buyer' && !acceptedJob) {
           router.onResult(selectedPeer, {
             success: !modelNotFound && !noAnswerFailure
               && isRouterSuccess(response.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),
@@ -6744,6 +6754,8 @@ export class BuyerProxy {
 
         if (responseFault === 'buyer') {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
+        } else if (acceptedJob) {
+          this._recordPeerReachableWithoutRecovery(selectedPeer.peerId)
         } else {
           this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path)
         }

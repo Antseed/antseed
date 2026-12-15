@@ -31,7 +31,7 @@ import {
   type SellerSuccessSample,
 } from '@antseed/node'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
-import type { ServiceApiProtocol } from '@antseed/api-adapter'
+import { bufferedSseAnswer, type ServiceApiProtocol } from '@antseed/api-adapter'
 
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import { BuyerTelemetry, type RequestTrace } from '../telemetry/buyer.js'
@@ -7717,24 +7717,51 @@ test('a stream the adapter ends as failed counts as empty, even when the seller\
   assert.deepEqual(attempts, [cheap.peerId])
 })
 
+/** A proxy over gpt-5 sellers that speak only `protocol`. `reply` gives each attempt, counted from 1, its whole answer: none is streamed. */
+function makeBufferedReplyFixture({ protocol, peers, router = permissiveRouter(), reply }: {
+  protocol: ServiceApiProtocol
+  peers: PeerInfo[]
+  router?: unknown
+  reply: (requestId: string, attempt: number) => SerializedHttpResponse
+}) {
+  for (const peer of peers) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': [protocol] } } }
+  const clock = makeTestClock()
+  const proxy = makeBuyerProxyWithPeers(peers, peers, router, clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  const send = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks?: RequestStreamCallbacks) => {
+    attempts.push(peer.peerId)
+    const response = reply(request.requestId, attempts.length)
+    callbacks?.onResponseStart?.(response, { streaming: false })
+    return response
+  }
+  ;(proxy as any)._node.sendRequest = send
+  ;(proxy as any)._node.sendRequestStream = send
+  return { proxy, attempts, clock }
+}
+
+/** A router that permits every peer and records whether each result it heard was a success. */
+function recordingRouter() {
+  const routerResults: boolean[] = []
+  const onResult = (_peer: PeerInfo, result: { success: boolean }) => { routerResults.push(result.success) }
+  return { router: { allowsPeerForPolicy: () => true, onResult }, routerResults }
+}
+
+const sseResponse = (requestId: string, statusCode: number, body: string): SerializedHttpResponse => (
+  { requestId, statusCode, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(body) }
+)
+
 for (const status of ['queued', 'in_progress']) {
   for (const mode of ['native', 'translated', 'stream fallback']) {
     test(`${status} Responses job is dispatched once (${mode})`, async () => {
-      const clock = makeTestClock()
       const { cheap, extra } = makeModelSellers()
-      const peers = [cheap, extra]
-      for (const peer of peers) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
-      const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
-      const attempts: string[] = []
+      const { router, routerResults } = recordingRouter()
       const job = { id: 'resp_job', object: 'response', status, output: [] }
-      const accept = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks?: RequestStreamCallbacks) => {
-        attempts.push(peer.peerId)
-        const response = jsonResponse(request.requestId, 200, job)
-        callbacks?.onResponseStart?.(response, { streaming: false })
-        return response
-      }
-      ;(proxy as any)._node.sendRequest = accept
-      ;(proxy as any)._node.sendRequestStream = accept
+      const { proxy, attempts, clock } = makeBufferedReplyFixture({
+        protocol: 'openai-responses', peers: [cheap, extra], router, reply: (requestId) => jsonResponse(requestId, 200, job),
+      })
+      // An earlier failure, unrelated to this job: accepting the job neither adds to it nor clears it.
+      const earlier = { failureStreak: 1, lastFailureAt: clock.now() - 60_000, lastReason: 'seller-5xx', cooldownUntil: 0, lastSuccessAt: 0 }
+      if (mode !== 'native') (proxy as any)._peerHealth.set(cheap.peerId, earlier)
       const res = await invokeProxy(proxy, makeProxyRequest(mode === 'native'
         ? { path: '/v1/responses', body: { model: 'gpt-5', background: true, input: 'hi' } }
         : { path: '/v1/chat/completions', body: { model: 'gpt-5', stream: mode === 'stream fallback', messages: [{ role: 'user', content: 'hi' }] } }))
@@ -7746,6 +7773,9 @@ for (const status of ['queued', 'in_progress']) {
       } else {
         assert.equal(res.statusCode, 502)
         assert.ok(res.body.includes(status))
+        assert.deepEqual(routerResults, [])
+        assert.deepEqual(healthOf(proxy, cheap), { ...earlier, lastSuccessAt: clock.now() })
+        assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 0)
       }
     })
   }
@@ -7767,28 +7797,17 @@ function captureTrace(proxy: BuyerProxy): () => RequestTrace | null {
  * Returns who was asked, what the router heard, the request's trace and the reply.
  */
 async function translatedFailover(protocol: ServiceApiProtocol, failure: { statusCode?: number; body: unknown }, answerBody: unknown, stream = false) {
-  const clock = makeTestClock()
   const { cheap, extra } = makeModelSellers()
-  const peers = [cheap, extra]
-  for (const peer of peers) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': [protocol] } } }
-  const routerResults: boolean[] = []
-  const router = { allowsPeerForPolicy: () => true, onResult: (_peer: PeerInfo, result: { success: boolean }) => { routerResults.push(result.success) } }
-  const proxy = makeBuyerProxyWithPeers(peers, peers, router, clock.now, priceAndTrustPreferences)
+  const { router, routerResults } = recordingRouter()
+  const { proxy, attempts } = makeBufferedReplyFixture({
+    protocol, peers: [cheap, extra], router,
+    reply: (requestId, attempt) => {
+      if (attempt > 1) return jsonResponse(requestId, 200, answerBody)
+      const { statusCode = 200, body } = failure
+      return typeof body === 'string' ? sseResponse(requestId, statusCode, body) : jsonResponse(requestId, statusCode, body)
+    },
+  })
   const trace = captureTrace(proxy)
-  const attempts: string[] = []
-  const send = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks?: RequestStreamCallbacks) => {
-    attempts.push(peer.peerId)
-    const statusCode = failure.statusCode ?? 200
-    const response = attempts.length > 1
-      ? jsonResponse(request.requestId, 200, answerBody)
-      : typeof failure.body === 'string'
-        ? { requestId: request.requestId, statusCode, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(failure.body) }
-        : jsonResponse(request.requestId, statusCode, failure.body)
-    callbacks?.onResponseStart?.(response, { streaming: false })
-    return response
-  }
-  ;(proxy as any)._node.sendRequest = send
-  ;(proxy as any)._node.sendRequestStream = send
   const body = { model: 'gpt-5', ...(stream ? { stream } : {}), messages: [{ role: 'user', content: 'hi' }] }
   const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/chat/completions', body }))
   return { res, attempts, routerResults, peers: { cheap, extra }, trace: trace() }
@@ -7844,22 +7863,11 @@ test('a buffered Responses stream that ends with a queued job is dispatched once
 
 /** Two Responses sellers of gpt-5 for a native Responses client: the first answers `sse` as a buffered stream, the second a real answer. */
 async function nativeResponsesStream(sse: string, stream: boolean) {
-  const clock = makeTestClock()
   const { cheap, extra } = makeModelSellers()
-  const peers = [cheap, extra]
-  for (const peer of peers) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
-  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
-  const attempts: string[] = []
-  const send = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks?: RequestStreamCallbacks) => {
-    attempts.push(peer.peerId)
-    const response = attempts.length > 1
-      ? jsonResponse(request.requestId, 200, responsesAnswer)
-      : { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(sse) }
-    callbacks?.onResponseStart?.(response, { streaming: false })
-    return response
-  }
-  ;(proxy as any)._node.sendRequest = send
-  ;(proxy as any)._node.sendRequestStream = send
+  const { proxy, attempts } = makeBufferedReplyFixture({
+    protocol: 'openai-responses', peers: [cheap, extra],
+    reply: (requestId, attempt) => attempt > 1 ? jsonResponse(requestId, 200, responsesAnswer) : sseResponse(requestId, 200, sse),
+  })
   await invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', body: { model: 'gpt-5', stream, input: 'hi' } }))
   return { attempts, peers: { cheap, extra } }
 }
@@ -7867,18 +7875,42 @@ async function nativeResponsesStream(sse: string, stream: boolean) {
 for (const stream of [false, true]) {
   const job = { id: 'resp_job', object: 'response', output: [] }
   test(`a native buffered Responses stream that ends with a queued job is dispatched once (stream: ${stream})`, async () => {
-    const { attempts, peers } = await nativeResponsesStream(sseEvent('response.queued', { response: { ...job, status: 'queued' } }), stream)
-    assert.deepEqual(attempts, [peers.cheap.peerId])
+    for (const response of [{ ...job, status: 'queued' }, { id: job.id, status: 'queued' }]) {
+      const { attempts, peers } = await nativeResponsesStream(sseEvent('response.queued', { response }), stream)
+      assert.deepEqual(attempts, [peers.cheap.peerId])
+    }
   })
 
   test(`a native buffered Responses stream with no answer is asked again, even after a queued job (stream: ${stream})`, async () => {
     const queuedThenEmpty = sseEvent('response.queued', { response: { ...job, status: 'queued' } })
       + sseEvent('response.completed', { response: { ...job, status: 'completed' } })
+    const plainError = 'event: error\ndata: upstream read failed\n\n'
+    const queuedThenError = sseEvent('response.queued', { response: { id: job.id, status: 'queued', output: [] } }) + plainError
+    const queuedWithoutOutputThenError = sseEvent('response.queued', { response: { id: job.id, status: 'queued' } }) + plainError
     const foregroundCut = sseEvent('response.created', { response: { ...job, status: 'in_progress' } })
-    for (const sse of [queuedThenEmpty, foregroundCut]) {
+    for (const sse of [queuedThenEmpty, queuedThenError, queuedWithoutOutputThenError, foregroundCut]) {
       const { attempts, peers } = await nativeResponsesStream(sse, stream)
       assert.deepEqual(attempts, [peers.cheap.peerId, peers.extra.peerId])
     }
+  })
+}
+
+for (const path of ['/v1/chat/completions', '/v1/responses']) {
+  test(`text only an earlier event of a collapsed Responses stream carried is answered by the first seller (${path})`, async () => {
+    // What the openai-responses provider sends a client that does not stream.
+    const collapsed = bufferedSseAnswer('openai-responses', sseEvent('response.output_text.done', { output_index: 0, text: 'recovered' })
+      + sseEvent('response.completed', { response: { id: 'resp_1', object: 'response', status: 'completed', output: [] } }))
+    const { cheap, extra } = makeModelSellers()
+    const { router, routerResults } = recordingRouter()
+    const { proxy, attempts } = makeBufferedReplyFixture({
+      protocol: 'openai-responses', peers: [cheap, extra], router, reply: (requestId) => jsonResponse(requestId, 200, collapsed),
+    })
+    const prompt = path === '/v1/responses' ? { input: 'hi' } : { messages: [{ role: 'user', content: 'hi' }] }
+    const res = await invokeProxy(proxy, makeProxyRequest({ path, body: { model: 'gpt-5', ...prompt } }))
+    assert.deepEqual(attempts, [cheap.peerId])
+    assert.equal(res.statusCode, 200)
+    assert.ok(res.body.includes('recovered'), res.body)
+    assert.deepEqual(routerResults, [true])
   })
 }
 
@@ -7929,16 +7961,7 @@ for (const { type, statusCode, sellerFault } of [
 
 /** The client's reply when a gpt-5 seller that speaks only `protocol` answers every request with `respond`. */
 async function translatedReply(protocol: ServiceApiProtocol, respond: (requestId: string) => SerializedHttpResponse, path: string, stream: boolean) {
-  const { cheap } = makeModelSellers()
-  cheap.providerServiceApiProtocols = { openai: { services: { 'gpt-5': [protocol] } } }
-  const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
-  const send = async (_peer: PeerInfo, request: SerializedHttpRequest, callbacks?: RequestStreamCallbacks) => {
-    const response = respond(request.requestId)
-    callbacks?.onResponseStart?.(response, { streaming: false })
-    return response
-  }
-  ;(proxy as any)._node.sendRequest = send
-  ;(proxy as any)._node.sendRequestStream = send
+  const { proxy } = makeBufferedReplyFixture({ protocol, peers: [makeModelSellers().cheap], reply: respond })
   const body = path === '/v1/responses'
     ? { model: 'gpt-5', stream, input: 'hi' }
     : { model: 'gpt-5', stream, messages: [{ role: 'user', content: 'hi' }] }
@@ -7980,17 +8003,11 @@ test('a buyer-authored error keeps its buyer-fault marker even where translation
 })
 
 test('an empty completed native Responses job still retries on another seller', async () => {
-  const clock = makeTestClock()
   const { cheap, extra } = makeModelSellers()
-  const peers = [cheap, extra]
-  for (const peer of peers) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
-  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
-  const attempts: string[] = []
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-    attempts.push(peer.peerId)
-    const output = attempts.length === 1 ? [] : [{ type: 'message', content: [{ type: 'output_text', text: 'answer' }] }]
-    return jsonResponse(request.requestId, 200, { id: 'resp_done', object: 'response', status: 'completed', output })
-  }
+  const { proxy, attempts, clock } = makeBufferedReplyFixture({
+    protocol: 'openai-responses', peers: [cheap, extra],
+    reply: (requestId, attempt) => jsonResponse(requestId, 200, attempt > 1 ? responsesAnswer : { ...responsesAnswer, output: [] }),
+  })
   const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', body: { model: 'gpt-5', input: 'hi' } }))
   assert.deepEqual(attempts, [cheap.peerId, extra.peerId])
   assert.equal(JSON.parse(res.body).output[0].content[0].text, 'answer')

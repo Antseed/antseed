@@ -14,6 +14,7 @@ import { bufferedSseAnswer } from './buffered-sse.js';
 import { isTruncatedJsonObjectPrefix } from './json-object-prefix.js';
 import {
   anthropicMessageDeltaUsage,
+  anthropicUsage,
   encodeJson,
   encodeText,
   endedWithoutAnswer,
@@ -86,28 +87,32 @@ export function transformResponseWithOutcome(
   if (!normalize || !render) return null;
 
   const text = decoder.decode(response.body);
-  let parsed = parseJsonObject(text);
   const success = response.statusCode >= 200 && response.statusCode < 300;
+  const parsed = parseJsonObject(text) ?? (success ? bufferedSseAnswer(options.from, text) : null);
+  if (!parsed) {
+    return success
+      ? failedAnswer(response, options, 'The upstream returned an unreadable or unfinished answer')
+      : { response };
+  }
   if (success) {
-    parsed ??= bufferedSseAnswer(options.from, text);
-    if (!parsed) return failedAnswer(response, options, 'The upstream returned an unreadable or unfinished answer');
     const failure = bufferedFailure(parsed, options.from);
     if (failure) return failedAnswer(response, options, failure);
-  } else {
-    if (!parsed) return { response };
-    if (response.statusCode >= 400) {
-      let statusCode = response.statusCode;
-      // Anthropic's 529 (overloaded) is no HTTP status an OpenAI client knows; 503 is the standard one.
-      if (statusCode === 529 && options.to !== 'anthropic-messages') statusCode = 503;
-      // A relayed `billing_error` is the seller's upstream account out of credit, as on a 2xx (see MESSAGES_ERROR_STATUS).
-      if (
-        statusCode === 402
-        && options.from === 'anthropic-messages'
-        && isRecord(parsed.error)
-        && parsed.error.type === 'billing_error'
-      ) statusCode = 502;
-      return { response: transformErrorResponse({ ...response, statusCode }, parsed, options) };
+  } else if (response.statusCode >= 400) {
+    let statusCode = response.statusCode;
+    // Anthropic's 529 (overloaded) is no HTTP status an OpenAI client knows; 503 is the standard one.
+    if (statusCode === 529 && options.to !== 'anthropic-messages') statusCode = 503;
+    // A relayed `billing_error` is the seller's upstream account out of credit, as on a 2xx (see MESSAGES_ERROR_STATUS).
+    if (
+      statusCode === 402
+      && options.from === 'anthropic-messages'
+      && isRecord(parsed.error)
+      && parsed.error.type === 'billing_error'
+    ) statusCode = 502;
+    // A seller that collapses a failed Responses stream into JSON sends every failure as a 502, a bad request included.
+    if (statusCode === 502 && options.from === 'openai-responses' && isRecord(parsed.error)) {
+      statusCode = openAIErrorStatus(parsed.error);
     }
+    return { response: transformErrorResponse({ ...response, statusCode }, parsed, options) };
   }
 
   const normalized = normalize(parsed, {
@@ -170,13 +175,15 @@ const REQUEST_ERRORS = new Set([
  * 402 is the buyer's own payment flow, which neither moves on to another seller nor counts against
  * this one. An overloaded upstream is the standard 503, never Anthropic's own 529.
  */
-const MESSAGES_ERROR_STATUS = new Map([
+const MESSAGES_ERROR_STATUS = new Map<unknown, number>([
   ['invalid_request_error', 400], ['authentication_error', 401], ['billing_error', 502], ['permission_error', 403],
   ['not_found_error', 404], ['request_too_large', 413], ['rate_limit_error', 429], ['api_error', 500],
   ['timeout_error', 504], ['overloaded_error', 503],
 ]);
 
-function openAIErrorStatus(type: string, code: string): number {
+function openAIErrorStatus(error: Record<string, unknown>): number {
+  const type = typeof error.type === 'string' ? error.type : '';
+  const code = typeof error.code === 'string' && error.code.trim() ? error.code : type;
   if (code === 'rate_limit_exceeded') return 429;
   if (REQUEST_ERRORS.has(code) || type === 'invalid_request_error') return 400;
   return 502;
@@ -188,9 +195,7 @@ function bufferedFailure(body: Record<string, unknown>, from: ServiceApiProtocol
   const cancelled = responses && body.status === 'cancelled';
   if (body.error || body.type === 'error' || cancelled || (responses && body.status === 'failed')) {
     const error = isRecord(body.error) ? body.error : {};
-    const type = typeof error.type === 'string' ? error.type : '';
-    const code = typeof error.code === 'string' && error.code.trim() ? error.code : type;
-    const status = from === 'anthropic-messages' ? MESSAGES_ERROR_STATUS.get(type) : openAIErrorStatus(type, code);
+    const status = from === 'anthropic-messages' ? MESSAGES_ERROR_STATUS.get(error.type) : openAIErrorStatus(error);
     const message = cancelled && !error.message && !body.message && typeof body.error !== 'string'
       ? 'The response was cancelled' : extractErrorMessage(body);
     return { message, status, error };
@@ -330,12 +335,7 @@ function buildAnthropicMessagesStream(
       ...body,
       content: [],
       stop_reason: null,
-      // `input_tokens` is the fresh input: Messages counts cache reads apart.
-      usage: {
-        input_tokens: usage.freshInputTokens,
-        output_tokens: 0,
-        ...(usage.cachedInputTokens > 0 ? { cache_read_input_tokens: usage.cachedInputTokens } : {}),
-      },
+      usage: anthropicUsage({ ...usage, outputTokens: 0, reasoningTokens: undefined }),
     },
   });
 

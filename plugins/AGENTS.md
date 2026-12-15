@@ -44,7 +44,7 @@ Every plugin is a published npm package (`@antseed/<dir>`), Node only, ES module
 
 ## Connections
 
-- Build tier 2 (`pnpm run build:tier2`), after node, provider-core and router-core. The media plugins also use `@antseed/api-adapter`; the two IRP plugins import only `@antseed/node`.
+- Build tier 2 (`pnpm run build:tier2`), after node, provider-core and router-core. The media plugins and `provider-openai-responses` also use `@antseed/api-adapter`; the two IRP plugins import only `@antseed/node`.
 - Sellers never run this folder: `apps/cli/src/plugins/loader.ts` imports from `~/.antseed/plugins`, installed from npm, so a fix reaches sellers only after a publish. `apps/cli/src/plugins/drift.ts` refreshes plugins whose pinned core no longer matches the CLI's.
 - `seller/start.ts` turns `seller.providers.<name>` into `ANTSEED_*` and `<PREFIX>_*` keys; `buildPluginConfig` (`loader.ts`) passes env keys only if `configSchema` lists them.
 - TEE sellers may run only the plugins in `packages/antseed-verifier/src/tee-provider-plugins.json`; `deploy/tee-seller/update-lock.mjs` pins their versions. The desktop installs `router-local` by default (`ensureDefaultPlugin` in `apps/desktop/src/main/main.ts`).

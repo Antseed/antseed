@@ -1,6 +1,7 @@
 import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js';
 import {
   adapterThinkingSignature,
+  ANTHROPIC_HOSTED_TOOL_BLOCKS,
   anthropicMessageDeltaUsage,
   anthropicStopReasonToCanonical,
   anthropicUsage,
@@ -249,6 +250,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
   let finishReason: string | null = null;
   let responseStarted = false;
   const toolBlockIndexes = new Map<number, number>();
+  const hostedToolBlocks = new Set<number>();
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
   // Thoughts of a later thinking block start on a new line, as a buffered answer joins them.
   let thoughtsSent = false;
@@ -318,6 +320,8 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           const block = data.content_block && typeof data.content_block === 'object'
             ? data.content_block as Record<string, unknown>
             : {};
+          const blockIndex = typeof data.index === 'number' ? data.index : 0;
+          if (ANTHROPIC_HOSTED_TOOL_BLOCKS.has(block.type)) hostedToolBlocks.add(blockIndex);
           if (block.type === 'text') {
             emitStart(emitted);
             emitted.push({ type: 'text_start' });
@@ -325,7 +329,6 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           if (block.type === 'thinking') newThinkingBlock = thoughtsSent;
           if (block.type === 'tool_use') {
             emitStart(emitted);
-            const blockIndex = typeof data.index === 'number' ? data.index : 0;
             const index = toolIndexForBlock(blockIndex);
             const id = typeof block.id === 'string' ? block.id : `call_${index + 1}`;
             const name = typeof block.name === 'string' ? block.name : 'tool';
@@ -355,12 +358,15 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
             continue;
           }
           if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
-            emitStart(emitted);
             const blockIndex = typeof data.index === 'number' ? data.index : 0;
-            const index = toolIndexForBlock(blockIndex);
-            const existing = toolCalls.get(index) ?? { index, id: `call_${index + 1}`, name: 'tool', arguments: '' };
-            toolCalls.set(index, { ...existing, arguments: existing.arguments + delta.partial_json });
-            emitted.push({ type: 'tool_call_delta', index, argumentsDelta: delta.partial_json });
+            const index = toolBlockIndexes.get(blockIndex);
+            const call = index === undefined ? undefined : toolCalls.get(index);
+            if (call) {
+              call.arguments += delta.partial_json;
+              emitted.push({ type: 'tool_call_delta', index: call.index, argumentsDelta: delta.partial_json });
+            } else if (!hostedToolBlocks.has(blockIndex)) {
+              emitted.push(responseError({ message: 'The upstream sent tool input without declaring a tool call' }));
+            }
           }
           continue;
         }

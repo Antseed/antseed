@@ -19,6 +19,8 @@ export {
   type ServiceApiResponseTransformResult,
 } from './response-transform.js';
 
+export { bufferedSseAnswer } from './buffered-sse.js';
+
 export {
   createStreamingAdapter,
   type ServiceApiStreamTransformOptions,

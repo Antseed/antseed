@@ -1,5 +1,6 @@
 import type { ServiceApiProtocol } from './types.js';
 import {
+  ANTHROPIC_HOSTED_TOOL_BLOCKS,
   anthropicStopReasonToCanonical,
   createChatToolSlotTracker,
   isCutStopReason,
@@ -59,12 +60,12 @@ export function bufferedSseAnswer(from: ServiceApiProtocol, text: string): Body 
     }
     if (responses && (type === 'response.failed' || type === 'response.cancelled')) {
       const nested = objectValue(frame?.response);
-      // A relay may write the failure as plain text.
-      const plain = frame ? '' : event.data.trim();
+      // A relay may write the failure as plain text, or its details beside the event's type.
+      const { code, message, param }: Body = frame ?? { message: event.data.trim() };
       return {
         ...nested,
         status: type === 'response.failed' ? 'failed' : 'cancelled',
-        error: nested.error ?? frame?.error ?? (plain ? { message: plain } : undefined),
+        error: nested.error ?? frame?.error ?? { code, message, param },
       };
     }
     if (isSseFailure(event, frame)) {
@@ -89,6 +90,7 @@ function chatReader(): Reader {
   const calls = new Map<number, { id?: string; type: string; function: { name: string; arguments: string } }>();
   const slots = createChatToolSlotTracker();
   let sawChoice = false;
+  let invalidArguments = false;
   return (type, frame) => {
     for (const key of ['id', 'model']) if (frame[key] != null) head[key] = frame[key];
     if (frame.usage) head.usage = mergeUsage(head.usage, frame.usage);
@@ -110,9 +112,10 @@ function chatReader(): Reader {
       // Compatible servers repeat `name: ""` on argument chunks; it does not rename the call.
       if (typeof fn.name === 'string' && fn.name.length > 0) call.function.name = fn.name;
       if (typeof fn.arguments === 'string') call.function.arguments += fn.arguments;
+      else if (fn.arguments !== undefined) invalidArguments = true;
       calls.set(slot, call);
     }
-    if (!sawChoice || (!choice.finish_reason && type !== '[DONE]')) return null;
+    if (invalidArguments || !sawChoice || (!choice.finish_reason && type !== '[DONE]')) return null;
     if (calls.size) message.tool_calls = ordered(calls);
     return { ...head, choices: [{ message, finish_reason: choice.finish_reason }] };
   };
@@ -123,6 +126,7 @@ function messagesReader(): Reader {
   const inputs = new Map<number, string>();
   const closed = new Set<number>();
   let message: Body = {};
+  let undeclaredInput = false;
   return (type, frame) => {
     const index = typeof frame.index === 'number' ? frame.index : 0;
     const delta = objectValue(frame.delta);
@@ -138,11 +142,8 @@ function messagesReader(): Reader {
         block.type = 'thinking';
         block.thinking = (block.thinking ?? '') + delta.thinking;
       } else if (typeof delta.partial_json === 'string') {
-        // As a live translation does, tool input without its block start is a tool call of its own.
-        if (block.type === undefined) {
-          const tools = [...blocks.values()].filter((other) => other.type === 'tool_use').length;
-          Object.assign(block, { type: 'tool_use', id: `call_${tools + 1}`, name: 'tool', input: {} });
-        }
+        // Input no tool block declared names no tool to call.
+        if (block.type !== 'tool_use' && !ANTHROPIC_HOSTED_TOOL_BLOCKS.has(block.type)) undeclaredInput = true;
         inputs.set(index, (inputs.get(index) ?? '') + delta.partial_json);
       }
       blocks.set(index, block);
@@ -151,7 +152,7 @@ function messagesReader(): Reader {
       message.usage = mergeUsage(message.usage, frame.usage);
       message.stop_reason = delta.stop_reason;
     }
-    if (type !== 'message_stop' && !message.stop_reason) return null;
+    if (undeclaredInput || (type !== 'message_stop' && !message.stop_reason)) return null;
     const cut = isCutStopReason(anthropicStopReasonToCanonical(message.stop_reason));
     for (const [slot, block] of blocks) {
       const args = inputs.get(slot);
@@ -171,9 +172,22 @@ function mergeDoneText(previous: string, next: string): string {
   return previous + next;
 }
 
+/** Whether two parsed JSON values are equal, whatever the order of their object keys. */
+function jsonEqual(a: unknown, b: unknown): boolean {
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, index) => jsonEqual(item, b[index]));
+  }
+  if (isRecord(a) && isRecord(b)) {
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length
+      && keys.every((key) => Object.hasOwn(b, key) && jsonEqual(a[key], b[key]));
+  }
+  return a === b;
+}
+
 function sameJson(a: string, b: string): boolean {
   try {
-    return JSON.stringify(JSON.parse(a)) === JSON.stringify(JSON.parse(b));
+    return jsonEqual(JSON.parse(a), JSON.parse(b));
   } catch {
     return false;
   }
@@ -196,20 +210,22 @@ function responsesReader(): Reader {
   const items = new Map<number, Body>();
   // Items the stream introduced but never closed.
   const open = new Set<number>();
-  type Part = { type: 'refusal' | 'output_text'; value: string };
+  /** `fields`: what a snapshot of the part says beside its text, such as its annotations. */
+  type Part = { type: 'refusal' | 'output_text'; value: string; fields?: Body };
   const parts = new Map<number, Map<number, Part>>();
   let conflict = false;
-  function addText(index: number, slot: number, type: Part['type'], value: unknown, delta = false): void {
+  function addText(index: number, slot: number, type: Part['type'], value: unknown, delta = false, fields?: Body): void {
     if (typeof value !== 'string' || !value) return;
     const content = parts.get(index) ?? new Map<number, Part>();
-    const previous = content.get(slot)?.value ?? '';
-    content.set(slot, { type, value: delta ? previous + value : mergeDoneText(previous, value) });
+    const part = content.get(slot);
+    const previous = part?.value ?? '';
+    content.set(slot, { type, value: delta ? previous + value : mergeDoneText(previous, value), fields: { ...part?.fields, ...fields } });
     parts.set(index, content);
     if (!items.has(index)) items.set(index, { type: 'message' });
   }
   function addPart(index: number, slot: number, part: Body): void {
-    if (part.type === 'output_text') addText(index, slot, part.type, part.text);
-    if (part.type === 'refusal') addText(index, slot, part.type, part.refusal);
+    if (part.type === 'output_text') addText(index, slot, part.type, part.text, false, part);
+    if (part.type === 'refusal') addText(index, slot, part.type, part.refusal, false, part);
   }
   /** A snapshot may complete streamed arguments, never change them: a change is a broken answer. */
   function addArguments(item: Body, next: unknown): void {
@@ -234,6 +250,7 @@ function responsesReader(): Reader {
         raw.content.forEach((part, position) => addPart(index, position, objectValue(part)));
       } else addText(index, 0, 'output_text', raw.content);
     } else if (item.type === 'function_call') addArguments(item, args);
+    else if (args !== undefined) item.arguments = args;
     items.set(index, item);
   }
   /** A later snapshot without a status ends the `in_progress` an earlier event gave the item. */
@@ -273,13 +290,57 @@ function responsesReader(): Reader {
       }
     });
   }
-  const conflicting = (): Body => ({
-    status: 'failed',
-    error: { message: 'The upstream sent tool arguments that contradict the ones it streamed' },
-  });
+  const failed = (message: string): Body => ({ status: 'failed', error: { message } });
+  const conflicting = (): Body => failed('The upstream sent tool arguments that contradict the ones it streamed');
   let head: Body = {};
   // A background job the upstream accepted: unless a terminal event follows, retrying would start another.
   let queued = false;
+  /** The whole response, once its terminal event says how it ended. */
+  function finishResponse(type: string, response: Body): Body {
+    const status = terminalStatus(type, response);
+    if (Array.isArray(response.output)) reconcile(response.output, status === 'completed');
+    if (conflict) return conflicting();
+    for (const [outputIndex, content] of parts) {
+      const item = items.get(outputIndex);
+      if (item?.type === 'message') {
+        item.content = ordered(content).map(({ type, value, fields }) => (
+          { ...fields, type, [type === 'refusal' ? 'refusal' : 'text']: value }
+        ));
+      }
+    }
+    if (status === 'incomplete') {
+      // A cut answer leaves unfinished every call it was still writing: one in progress, or one it never closed.
+      for (const [outputIndex, item] of items) {
+        if (item.type !== 'function_call' || item.status === 'completed') continue;
+        if (item.status === 'in_progress' || open.has(outputIndex)) item.status = 'incomplete';
+      }
+    }
+    if (status === 'completed') {
+      // A completed answer finished the items it never closed; a terminal `in_progress` still stands.
+      for (const outputIndex of open) {
+        const item = items.get(outputIndex);
+        if (item?.status === 'in_progress') delete item.status;
+      }
+    }
+    // An unfinished call is left out of the answer, so only a finished one needs its name.
+    for (const item of items.values()) {
+      const unfinished = item.status === 'incomplete' || item.status === 'in_progress';
+      if (item.type === 'function_call' && !unfinished && !nonEmptyString(item.name)) {
+        return failed('The upstream sent tool arguments without declaring a tool call');
+      }
+    }
+    // An output of another type stays as sent, so the envelope check rejects it.
+    const output = response.output == null || Array.isArray(response.output) ? ordered(items) : response.output;
+    const usage = mergeUsage(head.usage, response.usage);
+    return {
+      ...response,
+      id: nonEmptyString(response.id) ?? head.id,
+      model: nonEmptyString(response.model) ?? head.model,
+      ...(usage ? { usage } : {}),
+      status,
+      output,
+    };
+  }
   return (type, frame) => {
     if (type === '[EOF]') return queued ? { status: 'queued' } : null;
     const index = typeof frame.output_index === 'number' ? frame.output_index : 0;
@@ -316,42 +377,12 @@ function responsesReader(): Reader {
       if (typeof frame.call_id === 'string') item.call_id = frame.call_id;
       items.set(index, item);
     }
+    // An item only its deltas introduced takes their ID, so a terminal snapshot finds it wherever it stands.
+    const item = items.get(index);
+    const itemId = nonEmptyString(frame.item_id);
+    if (item && itemId && !nonEmptyString(item.id)) item.id = itemId;
     if (conflict) return conflicting();
     if (type !== 'response.completed' && type !== 'response.incomplete') return null;
-    const response = objectValue(frame.response);
-    const status = terminalStatus(type, response);
-    if (Array.isArray(response.output)) reconcile(response.output, status === 'completed');
-    if (conflict) return conflicting();
-    for (const [outputIndex, content] of parts) {
-      const item = items.get(outputIndex);
-      if (item?.type === 'message') {
-        item.content = ordered(content).map(({ type, value }) => type === 'refusal' ? { type, refusal: value } : { type, text: value });
-      }
-    }
-    if (status === 'incomplete') {
-      // A cut answer leaves unfinished every call it was still writing: one in progress, or one it never closed.
-      for (const [outputIndex, item] of items) {
-        if (item.type !== 'function_call' || item.status === 'completed') continue;
-        if (item.status === 'in_progress' || open.has(outputIndex)) item.status = 'incomplete';
-      }
-    }
-    if (status === 'completed') {
-      // A completed answer finished the items it never closed; a terminal `in_progress` still stands.
-      for (const outputIndex of open) {
-        const item = items.get(outputIndex);
-        if (item?.status === 'in_progress') delete item.status;
-      }
-    }
-    // An output that is no list stays as sent, so the envelope check rejects it.
-    const output = response.output === undefined || Array.isArray(response.output) ? ordered(items) : response.output;
-    const usage = mergeUsage(head.usage, response.usage);
-    return {
-      ...response,
-      id: nonEmptyString(response.id) ?? head.id,
-      model: nonEmptyString(response.model) ?? head.model,
-      ...(usage ? { usage } : {}),
-      status,
-      output,
-    };
+    return finishResponse(type, objectValue(frame.response));
   };
 }

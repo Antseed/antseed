@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import { bufferedSseAnswer } from '../src/buffered-sse.js';
 import { transformRequest } from '../src/request-transform.js';
 import { transformResponseWithOutcome } from '../src/response-transform.js';
+import { createStreamingAdapter } from '../src/stream-transform.js';
 import type { ServiceApiProtocol } from '../src/types.js';
 import { parseSseBuffer } from '../src/utils.js';
 
@@ -256,9 +258,14 @@ describe('translated buffered replies', () => {
       expect(result.status).toBe(502);
       expect(result.json().error.message).toMatch(/contradict/);
     }
-    // The same arguments, only spaced differently, are no contradiction.
-    const same = added + delta('{"a": 1}') + event('response.function_call_arguments.done', { output_index: 0, arguments: '{"a":1}' });
-    expect(translate(responses, messages, same + completed([])).json().content[0].input).toEqual({ a: 1 });
+    // The same arguments, only spaced or ordered differently, are no contradiction; another array order is.
+    const snapshot = (streamedArgs: string, doneArgs: string) => translate(responses, messages,
+      added + delta(streamedArgs) + event('response.function_call_arguments.done', { output_index: 0, arguments: doneArgs }) + completed([]));
+    expect(snapshot('{"a": 1}', '{"a":1}').json().content[0].input).toEqual({ a: 1 });
+    expect(snapshot('{"a":1,"b":{"c":2,"d":3}}', '{"b":{"d":3,"c":2},"a":1}').json().content[0].input).toEqual({ a: 1, b: { c: 2, d: 3 } });
+    for (const [streamedArgs, doneArgs] of [['{"a":[1,2]}', '{"a":[2,1]}'], ['{"a":1,"b":2}', '{"b":2,"a":2}'], ['{"a":1}', '{"b":1}']] as const) {
+      expect(snapshot(streamedArgs, doneArgs).status).toBe(502);
+    }
   });
 
   it('rejects a terminal event without a response object even after deltas', () => {
@@ -304,14 +311,76 @@ describe('translated buffered replies', () => {
     expect(usage.completion_tokens_details).toBeUndefined();
   });
 
-  it('reads Messages tool input that arrives without its content_block_start as a tool call', () => {
+  it('rejects Messages tool input whose content_block_start never declared a tool', () => {
+    const start = (content_block: object) => event('content_block_start', { index: 0, content_block });
     const input = (partial_json: string) => event('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json } });
     const body = input('{"x":') + input('1}') + event('message_delta', { delta: { stop_reason: 'tool_use' } }) + event('message_stop', {});
-    const result = translate(messages, chat, body);
-    expect(result.noAnswer).toBe(false);
-    expect(result.json().choices[0].message.tool_calls).toEqual([
-      { id: 'call_1', type: 'function', function: { name: 'tool', arguments: '{"x":1}' } },
+    for (const undeclared of [body, start({ type: 'text', text: '' }) + body]) {
+      const result = translate(messages, chat, undeclared);
+      expect(result.status).toBe(502);
+      expect(result.text).not.toContain('tool_calls');
+    }
+    const declared = translate(messages, chat, start({ type: 'tool_use', id: 'tool_9', name: 'lookup', input: {} }) + body);
+    expect(declared.status).toBe(200);
+    expect(declared.json().choices[0].message.tool_calls).toEqual([
+      { id: 'tool_9', type: 'function', function: { name: 'lookup', arguments: '{"x":1}' } },
     ]);
+  });
+
+  it('keeps an answer beside a hosted tool call that streamed its own input', () => {
+    const body = event('content_block_start', { index: 0, content_block: { type: 'server_tool_use', id: 'srv_1', name: 'web_search', input: {} } })
+      + event('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: '{"query":"x"}' } })
+      + event('content_block_delta', { index: 1, delta: { type: 'text_delta', text: 'answer' } })
+      + event('message_delta', { delta: { stop_reason: 'end_turn' } }) + event('message_stop', {});
+    expect(translate(messages, chat, body).json().choices[0].message.content).toBe('answer');
+  });
+
+  it('never reads usage counts from a __proto__ field of a usage report', () => {
+    const usage: unknown = JSON.parse('{"__proto__":{"input_tokens":999},"output_tokens":5}');
+    const body = event('content_block_delta', { delta: { type: 'text_delta', text: 'answer' } })
+      + event('message_delta', { delta: { stop_reason: 'end_turn' }, usage }) + event('message_stop', {});
+    expect(translate(messages, chat, body).json().usage).toMatchObject({ prompt_tokens: 0, completion_tokens: 5 });
+  });
+
+  it('keeps what a Responses part says beside its text, and the arguments of calls that are no function call', () => {
+    const annotations = [{ type: 'url_citation', url: 'https://example.com' }];
+    const mcpCall = { type: 'mcp_call', id: 'mcp_1', name: 'search', arguments: '{"q":1}', output: 'found' };
+    const body = event('response.output_item.done', { output_index: 0, item: mcpCall })
+      + event('response.output_text.delta', { output_index: 1, delta: 'ans' })
+      + event('response.content_part.done', { output_index: 1, part: { type: 'output_text', text: 'answer', annotations } })
+      + event('response.completed', { response: { status: 'completed', output: null } });
+    expect(bufferedSseAnswer(responses, body)?.output).toEqual([
+      mcpCall,
+      { type: 'message', content: [{ type: 'output_text', text: 'answer', annotations }] },
+    ]);
+  });
+
+  it('maps request errors a seller collapsed into a Responses HTTP 502, and leaves other 502s alone', () => {
+    for (const [code, status] of [['context_length_exceeded', 400], ['rate_limit_exceeded', 429], ['server_error', 502]] as const) {
+      for (const error of [{ type: code, message: 'failed' }, { type: 'api_error', code, message: 'failed' }]) {
+        for (const to of [chat, messages] as const) {
+          expect(translate(responses, to, { error }, false, 502).status).toBe(status);
+        }
+      }
+    }
+    expect(translate(responses, chat, { error: 'context_length_exceeded' }, false, 502).status).toBe(502);
+    // Only a 502 hides the real status, and only from a Responses seller.
+    expect(translate(responses, chat, { error: { code: 'context_length_exceeded' } }, false, 503).status).toBe(503);
+    expect(translate(chat, responses, { error: { code: 'context_length_exceeded' } }, false, 502).status).toBe(502);
+  });
+
+  it('ends a Messages refusal as a Chat content_filter, keeping its text, in JSON and SSE', () => {
+    const json = { content: [{ type: 'text', text: 'I cannot help.' }], stop_reason: 'refusal' };
+    const sse = event('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'I cannot help.' } })
+      + event('message_delta', { delta: { stop_reason: 'refusal' } }) + event('message_stop', {});
+    for (const body of [json, sse]) {
+      expect(translate(messages, chat, body).json().choices[0]).toMatchObject({
+        message: { content: 'I cannot help.' }, finish_reason: 'content_filter',
+      });
+      const chunks = streamed(translate(messages, chat, body, true).text);
+      expect(chunks.map((chunk) => chunk.choices[0].delta.content ?? '').join('')).toBe('I cannot help.');
+      expect(chunks.at(-1).choices[0].finish_reason).toBe('content_filter');
+    }
   });
 
   it('falls back to the error type when error.code is empty', () => {
@@ -519,6 +588,96 @@ describe('translated buffered replies', () => {
       expect(answered.acceptedJob).toBeUndefined();
       expect(answered.text).toContain('done');
     }
+  });
+
+  it('matches a streamed item to its terminal snapshot by item_id when the output is sparse', () => {
+    const completed = (item: object) => event('response.completed', { response: { status: 'completed', output: [item] } });
+    const text = event('response.output_text.delta', { output_index: 1, item_id: 'msg_1', delta: 'ok' })
+      + completed({ type: 'message', id: 'msg_1', content: [{ type: 'output_text', text: 'ok' }] });
+    expect(translate(responses, chat, text).json().choices[0].message.content).toBe('ok');
+    const args = event('response.function_call_arguments.delta', { output_index: 1, item_id: 'fc_1', delta: '{"a":1}' })
+      + completed({ ...call('{"a":1}'), id: 'fc_1' });
+    expect(translate(responses, messages, args).json().content).toEqual([
+      { type: 'tool_use', id: 'call_1', name: 'lookup', input: { a: 1 } },
+    ]);
+  });
+
+  it('rejects streamed Chat arguments that are no string, and keeps empty or absent ones', () => {
+    const chunk = (fn: object, finish_reason: string | null = null) => `data: ${JSON.stringify({ choices: [{
+      delta: { tool_calls: [{ index: 0, id: 'call_1', function: fn }] }, finish_reason,
+    }] })}\n\n`;
+    for (const args of [null, [], 123, true, {}]) {
+      expect(translate(chat, messages, chunk({ name: 'lookup', arguments: args }, 'tool_calls')).status).toBe(502);
+      expect(translate(chat, messages, chunk({ name: 'lookup', arguments: '{}' }) + chunk({ arguments: args }, 'tool_calls')).status).toBe(502);
+    }
+    for (const fn of [{ name: 'lookup', arguments: '' }, { name: 'lookup' }]) {
+      const result = translate(chat, messages, chunk(fn) + chunk({}, 'tool_calls'));
+      expect(result.json().content).toEqual([{ type: 'tool_use', id: 'call_1', name: 'lookup', input: {} }]);
+    }
+  });
+
+  it('rejects Responses arguments no event ever declared a function for', () => {
+    const done = event('response.function_call_arguments.done', { output_index: 0, arguments: '{}' });
+    const completed = event('response.completed', { response: { status: 'completed', output: [] } });
+    for (const to of [chat, messages] as const) {
+      const result = translate(responses, to, done + completed);
+      expect(result.status).toBe(502);
+      expect(result.json().error.message).toMatch(/without declaring a tool call/);
+    }
+    const declared = event('response.output_item.done', { output_index: 0, item: call('{}') });
+    expect(executableCalls(done + declared + completed)).toEqual(Array(4).fill(['lookup']));
+  });
+
+  it('keeps the text beside an unnamed call a completed buffered stream still reports in progress, as in JSON', () => {
+    const unnamed = { type: 'function_call', call_id: 'call_2', arguments: '', status: 'in_progress' };
+    const response = { status: 'completed', output: [
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'kept' }] }, unnamed,
+    ] };
+    for (const body of [response, event('response.completed', { response })]) {
+      const toChat = translate(responses, chat, body);
+      expect(toChat.status).toBe(200);
+      expect(toChat.json().choices[0].message.content).toBe('kept');
+      expect(toChat.text).not.toContain('tool_calls');
+      const toMessages = translate(responses, messages, body);
+      expect(toMessages.status).toBe(200);
+      expect(toMessages.json().content).toEqual([{ type: 'text', text: 'kept' }]);
+    }
+    // An earlier `in_progress` a completed answer ended excuses no missing name.
+    const stale = event('response.output_item.added', { output_index: 0, item: unnamed })
+      + event('response.completed', { response: { status: 'completed', output: [] } });
+    expect(translate(responses, chat, stale).status).toBe(502);
+  });
+
+  it('keeps the code and message a flat response.failed carries beside its type', () => {
+    const failed = event('response.failed', { code: 'context_length_exceeded', message: 'too long', param: 'input' });
+    const result = translate(responses, chat, failed);
+    expect(result.status).toBe(400);
+    expect(result.json().error).toEqual({ type: 'api_error', code: 'context_length_exceeded', message: 'too long', param: 'input' });
+  });
+
+  it('never streams the input of a hosted Messages tool, or of no declared tool, as a Chat tool call', () => {
+    const live = (body: string) => {
+      const adapter = createStreamingAdapter({ from: messages, to: chat });
+      if (!adapter) throw new Error('no stream translation');
+      const chunks = adapter.adaptChunk({ requestId: 'r', data: new TextEncoder().encode(body), done: true });
+      return { text: chunks.map(({ data }) => new TextDecoder().decode(data)).join(''), outcome: adapter.outcome?.() };
+    };
+    const input = event('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: '{"query":"x"}' } });
+    const rest = event('content_block_stop', { index: 0 })
+      + event('content_block_start', { index: 1, content_block: { type: 'text', text: '' } })
+      + event('content_block_delta', { index: 1, delta: { type: 'text_delta', text: 'answer' } })
+      + event('message_delta', { delta: { stop_reason: 'end_turn' } }) + event('message_stop', {});
+    for (const type of ['server_tool_use', 'mcp_tool_use']) {
+      const start = event('content_block_start', { index: 0, content_block: { type, id: 'srv_1', name: 'web_search', input: {} } });
+      const { text, outcome } = live(start + input + rest);
+      expect(text).not.toContain('tool_calls');
+      expect(streamed(text).map((data) => data.choices[0].delta.content ?? '').join('')).toBe('answer');
+      expect(streamed(text).at(-1).choices[0].finish_reason).toBe('stop');
+      expect(outcome).toBe('completed');
+    }
+    const undeclared = live(input + rest);
+    expect(undeclared.text).not.toContain('tool_calls');
+    expect(undeclared.outcome).toBe('error');
   });
 
   it('streams a translated JSON answer with the same cached usage as the JSON answer', () => {

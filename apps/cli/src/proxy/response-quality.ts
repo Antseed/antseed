@@ -477,7 +477,7 @@ export class SseStreamTracker {
     return (this.summary = {
       hasError: this.hasError,
       streamState: this.streamState(),
-      isEmpty: !this.queuedJob && all.empty,
+      isEmpty: (!this.queuedJob || this.hasError) && all.empty,
       hasAnswer: all.answered,
       finishReason: this.finishReason ?? 'unknown',
     })
@@ -721,6 +721,8 @@ export class SseStreamTracker {
       if (response?.['status'] === 'queued' && this.hasResponseId) this.queuedJob = true
     }
     if (event['type'] === 'response.queued' && (hasId || this.hasResponseId)) this.queuedJob = true
+    // A queued response may leave out its output: without an answer, it is still a Responses stream.
+    if (this.queuedJob) this.content.recognised = true
     // An explicit stream error ends any job it accepted, as a buffered answer's does.
     if (ends || event['type'] === 'response.cancelled' || isStreamError(event)) this.queuedJob = false
     const reason = finishReasonOfEvent(event)

@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
+import { transformResponse, transformResponseWithOutcome } from '@antseed/api-adapter';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import plugin, {
@@ -935,6 +936,113 @@ describe('provider-openai-responses plugin', () => {
       },
     });
     rmSync(dirname(authFile), { recursive: true, force: true });
+  });
+
+  describe('collapses a stream whose terminal event leaves out the output', () => {
+    const event = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+    const created = event('response.created', { response: { id: 'resp_1', object: 'response', model: 'gpt-5.5', usage: { input_tokens: 3, output_tokens: 0 } } });
+    const ended = event('response.completed', { response: { object: 'response', status: 'completed', output: [], usage: { output_tokens: 2 } } });
+
+    const collapse = async (sse: string) => {
+      const authFile = writeAuthFile({ tokens: { access_token: makeJwt({}), account_id: 'acct-file' } });
+      globalThis.fetch = vi.fn().mockResolvedValue(new Response(sse, {
+        status: 200, headers: { 'content-type': 'text/event-stream' },
+      })) as unknown as typeof fetch;
+      const provider = plugin.createProvider({ OPENAI_RESPONSES_AUTH_FILE: authFile, ANTSEED_ALLOWED_SERVICES: 'gpt-5.5' });
+      const response = await provider.handleRequest({
+        requestId: 'req-collapse',
+        method: 'POST',
+        path: '/v1/responses',
+        headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', instructions: 'Be brief.', input: 'hi', prompt_cache_key: 'conv-1', stream: false })),
+      });
+      rmSync(dirname(authFile), { recursive: true, force: true });
+      return { response, text: new TextDecoder().decode(response.body) };
+    };
+
+    it.each([
+      ['output_text.done', event('response.output_text.done', { text: 'hi' }), { type: 'output_text', text: 'hi' }],
+      ['output_text.delta', event('response.output_text.delta', { delta: 'h' }) + event('response.output_text.delta', { delta: 'i' }), { type: 'output_text', text: 'hi' }],
+      ['refusal.done', event('response.refusal.done', { refusal: 'No.' }), { type: 'refusal', refusal: 'No.' }],
+      ['content_part.done', event('response.content_part.done', { part: { type: 'output_text', text: 'hi', annotations: [] } }), { type: 'output_text', text: 'hi', annotations: [] }],
+    ])('keeping text from %s', async (_name, frames, part) => {
+      const { response, text } = await collapse(created + frames + ended);
+      expect(response.statusCode).toBe(200);
+      expect(JSON.parse(text)).toEqual({
+        id: 'resp_1', object: 'response', model: 'gpt-5.5', status: 'completed', instructions: 'Be brief.',
+        output: [{ type: 'message', content: [part] }],
+        usage: { input_tokens: 3, output_tokens: 2 },
+      });
+      // The buyer's translation finds the same text.
+      const chat = transformResponse(response, { from: 'openai-responses', to: 'openai-chat-completions' });
+      const { choices } = JSON.parse(new TextDecoder().decode(chat?.body)) as { choices: Array<{ message: { content: string } }> };
+      expect(choices[0]?.message.content).toBe(part.text ?? part.refusal);
+    });
+
+    it('keeping a call whose arguments only their own events carried', async () => {
+      const item = { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup' };
+      const { text } = await collapse(created
+        + event('response.output_item.added', { output_index: 0, item: { ...item, arguments: '' } })
+        + event('response.function_call_arguments.delta', { output_index: 0, delta: '{"x":' })
+        + event('response.function_call_arguments.done', { output_index: 0, arguments: '{"x":1}' }) + ended);
+      expect((JSON.parse(text) as { output: unknown }).output).toEqual([{ ...item, arguments: '{"x":1}' }]);
+    });
+
+    it('reporting an error event or a cancelled response as a 502 with its details', async () => {
+      const error = { type: 'invalid_request_error', code: 'context_length_exceeded', param: 'input', message: 'too long' };
+      for (const [frames, expected] of [
+        [event('error', { error }), error],
+        ['event: error\ndata: upstream read failed\n\n', { type: 'error', message: 'upstream read failed' }],
+        [event('response.failed', { message: 'backend failed' }), { type: 'api_error', message: 'backend failed' }],
+        [event('response.cancelled', { response: { status: 'cancelled', error: null } }), { type: 'api_error', message: 'The response was cancelled' }],
+      ] as const) {
+        const { response, text } = await collapse(created + frames);
+        expect(response.statusCode).toBe(502);
+        expect(JSON.parse(text)).toEqual({ error: expected });
+      }
+    });
+
+    it('but leaves a stream that ends with its job queued as sent', async () => {
+      const queued = event('response.queued', { response: { id: 'resp_1', object: 'response', status: 'queued' } });
+      const { response, text } = await collapse(queued);
+      expect(response.statusCode).toBe(200);
+      expect(text).toBe(queued);
+    });
+
+    it('and closes a queued event cut before its blank line, so the buyer still sees the accepted job', async () => {
+      const queued = event('response.queued', { response: { id: 'resp_1', object: 'response', status: 'queued' } });
+      for (const cut of [queued.trimEnd(), queued.slice(0, -1)]) {
+        const { response, text } = await collapse(cut);
+        expect(text).toBe(`${cut}\n\n`);
+        const translated = transformResponseWithOutcome(response, { from: 'openai-responses', to: 'openai-chat-completions' });
+        expect(translated?.response.statusCode).toBe(502);
+        expect(translated?.acceptedJob).toBe(true);
+      }
+      // A foreground answer cut short, or an event with broken JSON, stays as sent and retryable.
+      for (const cut of [created.trimEnd(), queued.slice(0, -6)]) {
+        const { response, text } = await collapse(cut);
+        expect(text).toBe(cut);
+        const translated = transformResponseWithOutcome(response, { from: 'openai-responses', to: 'openai-chat-completions' });
+        expect(translated?.acceptedJob).toBeUndefined();
+      }
+    });
+
+    it('reading a terminal event that carries the output itself, without a response object', async () => {
+      const output = [{ type: 'message', content: [{ type: 'output_text', text: 'hi' }] }];
+      for (const type of ['response.completed', 'response.incomplete']) {
+        const { response, text } = await collapse(created + event(type, { output }));
+        expect(response.statusCode).toBe(200);
+        expect(response.headers['content-type']).toBe('application/json');
+        expect(JSON.parse(text)).toMatchObject({ output });
+      }
+    });
+
+    it('keeping the code of a flat response.failed, which the buyer maps to a request error', async () => {
+      const { response, text } = await collapse(event('response.failed', { code: 'context_length_exceeded', message: 'too long' }));
+      expect(response.statusCode).toBe(502);
+      expect(JSON.parse(text)).toEqual({ error: { type: 'api_error', code: 'context_length_exceeded', message: 'too long' } });
+      expect(transformResponse(response, { from: 'openai-responses', to: 'openai-chat-completions' })?.statusCode).toBe(400);
+    });
   });
 
   it('does not add create-only fields to Responses subresources', async () => {
