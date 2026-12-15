@@ -92,12 +92,19 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         view
         returns (uint256, uint256)
     {
+        if (!_config.enabled) return (sellerPoints, buyerPoints);
         (uint256 limit, uint256 used) = usageLimit(seller);
         uint256 room = Math.saturatingSub(limit, used);
         // Both sides shrink by the same ratio, sized on the larger side.
         uint256 basis = sellerPoints > buyerPoints ? sellerPoints : buyerPoints;
-        if (basis <= room) return (sellerPoints, buyerPoints);
-        return (Math.mulDiv(sellerPoints, room, basis), Math.mulDiv(buyerPoints, room, basis));
+        if (basis > room) {
+            sellerPoints = Math.mulDiv(sellerPoints, room, basis);
+            buyerPoints = Math.mulDiv(buyerPoints, room, basis);
+        }
+        // The limit is measured on booked seller points, so a settlement that books none would
+        // never use up room: it earns no buyer points either.
+        if (sellerPoints == 0) buyerPoints = 0;
+        return (sellerPoints, buyerPoints);
     }
 
     /// @notice A seller pool's points limit for the current epoch and the points it has booked.

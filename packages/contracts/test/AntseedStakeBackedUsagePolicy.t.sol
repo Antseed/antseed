@@ -152,6 +152,30 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         assertEq(b, 0);
     }
 
+    function test_noBuyerPointsWithoutSellerPoints() public {
+        _enable();
+        // An earlier modifier that zeroed only the seller side must not let buyers earn
+        // without using up the pool's room.
+        (uint256 s, uint256 b) = _points(0, 100 * USD);
+        assertEq(s, 0);
+        assertEq(b, 0);
+    }
+
+    function test_noBuyerPointsWhenTheSellerSideRoundsToZero() public {
+        _enable();
+        accounting.setUsage(EPOCH, AGENT, 20_000 * USD - 50);
+        // Room of 50: (1, 100) would clip to (0, 50) and book nothing.
+        (uint256 s, uint256 b) = _points(1, 100);
+        assertEq(s, 0);
+        assertEq(b, 0);
+    }
+
+    function test_disabledPassesThroughUnequalSides() public view {
+        (uint256 s, uint256 b) = _points(0, 100 * USD);
+        assertEq(s, 0);
+        assertEq(b, 100 * USD);
+    }
+
     function test_usesTheFirstRewardedEpochBeforeItStarts() public {
         accounting.setFirstRewardedEpoch(EPOCH + 1);
         policy = new AntseedStakeBackedUsagePolicy(address(accounting), owner);
@@ -276,6 +300,7 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         assertLe(b, buyerPoints);
         assertLe(s, room);
         assertLe(b, room);
+        if (s == 0) assertEq(b, 0);
     }
 
     function testFuzz_limitIsLinearInStakeBelowTheCeiling(uint256 stake) public {
