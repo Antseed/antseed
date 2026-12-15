@@ -105,13 +105,15 @@ export interface RoutePlanOptions {
 /** Why translating this request to `target` cannot keep its schemas, or null when it can. */
 export type SchemaProblemLookup = (target: ServiceApiProtocol) => SchemaProblem | null
 
-/** Made once per request: each target protocol is assessed once, however many routes are planned. */
+/** Made once per request: each target protocol is assessed once, however many routes are planned.
+ * Undefined for a request with no schema fields, so it is planned as any other request. */
 export function createSchemaProblemLookup(
   requestProtocol: ServiceApiProtocol | null,
   requestBody: Record<string, unknown> | null | undefined,
 ): SchemaProblemLookup | undefined {
   if (!requestProtocol || !requestBody) return undefined
   const check = createSchemaCompatibilityChecker(requestBody, requestProtocol)
+  if (!check) return undefined
   const problems = new Map<ServiceApiProtocol, SchemaProblem | null>()
   return (target) => {
     if (!problems.has(target)) problems.set(target, check(target))

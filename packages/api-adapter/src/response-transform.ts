@@ -31,6 +31,8 @@ export interface ServiceApiResponseTransformOptions {
   fallbackModel?: string | null;
   /** The client takes the model's reasoning (see `includeReasoning` on transformRequest). */
   includeReasoning?: boolean;
+  /** The client asked for JSON output (see `structuredOutput` on transformRequest). */
+  structuredOutput?: boolean;
 }
 
 export interface ServiceApiResponseTransformResult {
@@ -44,7 +46,7 @@ export interface ServiceApiResponseTransformResult {
 
 type ResponseNormalizer = (
   body: Record<string, unknown>,
-  fallbacks: { id: string; model: string; requestedModel?: string | null },
+  fallbacks: { id: string; model: string; requestedModel?: string | null; structuredOutput?: boolean },
 ) => CanonicalLlmResponse;
 type ResponseRenderer = (response: CanonicalLlmResponse) => Record<string, unknown>;
 
@@ -88,6 +90,7 @@ export function transformResponseWithOutcome(
     id: fallbackResponseId(response.requestId, options.to),
     model: options.fallbackModel ?? 'unknown',
     requestedModel: options.fallbackModel ?? null,
+    structuredOutput: options.structuredOutput === true,
   });
   const { reasoning: _reasoning, reasoningModel: _reasoningModel, ...withoutReasoning } = normalized;
   const canonical: CanonicalLlmResponse = options.includeReasoning === true ? normalized : withoutReasoning;

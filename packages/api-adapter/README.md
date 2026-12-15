@@ -179,7 +179,7 @@ transformRequest(request, { from, to, streamRequested, chatCacheControl }): Serv
 assessSchemaCompatibility(body, from, to): { param, message } | null
 ```
 
-Tells the two apart, and lets a router skip such a target before it translates: it names the request field the target cannot enforce and why, or returns `null` when the schemas carry over. A same-protocol request is never checked. `createSchemaCompatibilityChecker(body, from)` returns the same check as a function of `to`, for a router that tries several targets: it reads the request at most once.
+Tells the two apart, and lets a router skip such a target before it translates: it names the request field the target cannot enforce and why, or returns `null` when it reports no schema problem. `null` is also the answer for a same-protocol request, which is never checked, and for a protocol pair the adapter cannot translate, so choose a supported pair first. `createSchemaCompatibilityChecker(body, from)` returns the same check as a function of `to`, for a router that tries several targets: it reads the request at most once, and returns `null` itself when the request has no schema fields to check.
 
 `chatCacheControl` is off by default. When set to `true` for an `openai-chat-completions` target, it keeps the Anthropic-style `cache_control: { type: 'ephemeral' }` breakpoints the client declared (including request-level `cache_control` and validated `ttl` of `'5m'` or `'1h'`; any other `ttl` value is omitted) on the exact system blocks, message content parts, tool results, and tool definitions without synthesizing new ones. A marked tool call with no text beside it is not carried (Chat Completions has no place for it). Strict OpenAI-compatible upstreams may reject `cache_control` or content-part arrays on text-only `system`, `assistant`, or `tool` messages, and the adapter does not retry without them.
 
@@ -191,13 +191,13 @@ Tells the two apart, and lets a router skip such a target before it translates: 
 
 When the client sends the item or the `thinking` block back in a request for that same model, ignoring case and a provider prefix, its text goes to the model as `reasoning_content`; for any other model it is dropped. `withoutAdapterReasoningItems(request)` removes these items from a Responses request bound for a Responses seller, and `withoutAdapterThinkingBlocks(request)` removes these `thinking` blocks from a Messages request bound for a Messages seller. Neither changes anything else.
 
-It also carries `structuredOutput`: the client asked for JSON output. Pass it to `createStreamingAdapter`. Messages marks a refusal only by its stop reason, after the refused text, so when a Messages stream goes to an OpenAI client with `structuredOutput` set, the adapter holds the text until the stop reason arrives, or until a tool call or `message_stop` ends the hold. The client then receives the text at once, as its answer or as a refusal, rather than piece by piece; refusal prose never reaches the JSON it parses.
+It also carries `structuredOutput`: the client asked for JSON output. Pass it to `transformResponse` (or `transformResponseWithOutcome`) and to `createStreamingAdapter`. A buffered Responses answer split across text parts is then joined as it is, so JSON stays intact; without it, plain-text parts are joined on separate lines. Messages marks a refusal only by its stop reason, after the refused text, so when a Messages stream goes to an OpenAI client with `structuredOutput` set, the adapter holds the text until the stop reason arrives, or until a tool call or `message_stop` ends the hold. The client then receives the text at once, as its answer or as a refusal, rather than piece by piece; refusal prose never reaches the JSON it parses.
 
 ### Responses
 
 ```ts
-transformResponse(response, { from, to, streamRequested, fallbackModel }): SerializedHttpResponse | null
-transformResponseWithOutcome(response, { from, to, streamRequested, fallbackModel }): ServiceApiResponseTransformResult | null
+transformResponse(response, { from, to, streamRequested, fallbackModel, includeReasoning, structuredOutput }): SerializedHttpResponse | null
+transformResponseWithOutcome(response, { from, to, streamRequested, fallbackModel, includeReasoning, structuredOutput }): ServiceApiResponseTransformResult | null
 ```
 
 `from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`. When `streamRequested` is true, a successful non-stream provider response is rendered as target-protocol SSE. `transformResponseWithOutcome` returns `{ response, noAnswer? }`, where `noAnswer` reports the adapter's canonical no-answer verdict for any translated 2xx JSON answer.

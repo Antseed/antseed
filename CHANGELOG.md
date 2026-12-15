@@ -12,7 +12,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- API adapter (`@antseed/api-adapter`) and buyer proxy: translations between Chat Completions, Responses and Messages keep JSON output schemas, strict tools, the parallel tool call setting and refusals, and are declined when the target cannot enforce the schemas. For a JSON output request, a streamed Messages refusal no longer arrives as answer text. The buyer proxy skips sellers that cannot keep a request's schemas, answers 400 naming the field when only the schemas keep every allowed seller out (a retryable 503 while the first discovery still runs), and checks a pinned seller's price limits against the provider it will use.
+- API adapter (`@antseed/api-adapter`) and buyer proxy: translations between Chat Completions, Responses and Messages keep JSON output schemas, strict tools, the parallel tool call setting and refusals, and are declined when the target cannot enforce the schemas. For a JSON output request, a streamed Messages refusal no longer arrives as answer text. The buyer proxy skips sellers that cannot keep a request's schemas, answers 400 naming the field when only the schemas keep every allowed seller out, and checks a pinned seller's price limits against the provider it will use. While the first discovery still runs, automatic routing and router ranking answer a retryable 503 instead, as a compatible seller may yet be found; a pinned seller already discovered that cannot keep the schemas answers the 400 at once. A Responses stream that left out text before a part it already sent now ends with an error rather than as complete.
 
 ## 2026-12-12 — CLI 0.1.280, Node 0.2.205, Desktop 0.2.112
 

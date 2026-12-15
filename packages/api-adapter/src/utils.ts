@@ -793,8 +793,9 @@ export function openAIResponsesUsage(usage: ReportedUsage): Record<string, unkno
 export type ResponsesContentPart = { type: 'text'; text: string } | { type: 'refusal'; refusal: string };
 
 /** The visible text and refusals of a Responses message `content` array or string, in order. Neighbors of
- * one kind are joined as they are, as their deltas are, so JSON split across parts stays intact. */
-export function responsesContentParts(value: unknown): ResponsesContentPart[] {
+ * one kind are joined as they are, as their deltas are, so JSON split across parts stays intact; a plain-text
+ * answer can pass a `textSeparator` to keep its text blocks apart. */
+export function responsesContentParts(value: unknown, textSeparator = ''): ResponsesContentPart[] {
   if (typeof value === 'string') return value.length > 0 ? [{ type: 'text', text: value }] : [];
   const parts: ResponsesContentPart[] = [];
   for (const part of Array.isArray(value) ? value : []) {
@@ -803,7 +804,7 @@ export function responsesContentParts(value: unknown): ResponsesContentPart[] {
     const last = parts.at(-1);
     if (typeof text === 'string') {
       if (text.length === 0) continue;
-      if (last?.type === 'text') last.text += text;
+      if (last?.type === 'text') last.text += textSeparator + text;
       else parts.push({ type: 'text', text });
     } else if (typeof refusal === 'string' && refusal.length > 0) {
       if (last?.type === 'refusal') last.refusal += refusal;

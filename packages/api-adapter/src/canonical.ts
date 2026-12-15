@@ -292,12 +292,6 @@ function messagesResponseFormat(body: Record<string, unknown>): CanonicalRespons
   return { type: 'json_schema', schema: format.schema, strict: true };
 }
 
-function toolParameters(parameters: unknown): Record<string, unknown> {
-  return parameters && typeof parameters === 'object' && !Array.isArray(parameters)
-    ? parameters as Record<string, unknown>
-    : { type: 'object', properties: {} };
-}
-
 export function renderCanonicalRequestToOpenAIChatBody(
   request: CanonicalLlmRequest,
   options: {
@@ -1115,7 +1109,8 @@ export function normalizeOpenAIChatResponseBody(
 
 export function normalizeOpenAIResponsesResponseBody(
   body: Record<string, unknown>,
-  fallbacks: { id: string; model: string },
+  // A plain-text answer keeps its text blocks on separate lines; JSON split across parts is joined as it is.
+  fallbacks: { id: string; model: string; structuredOutput?: boolean },
 ): CanonicalLlmResponse {
   const id = typeof body.id === 'string' && body.id.length > 0 ? body.id : fallbacks.id;
   const model = typeof body.model === 'string' && body.model.length > 0 ? body.model : fallbacks.model;
@@ -1127,7 +1122,7 @@ export function normalizeOpenAIResponsesResponseBody(
     const item = itemRaw as Record<string, unknown>;
     if (item.type === 'message') {
       const phase = normalizeResponseMessagePhase(item.phase);
-      for (const part of responsesContentParts(item.content)) {
+      for (const part of responsesContentParts(item.content, fallbacks.structuredOutput ? '' : '\n')) {
         output.push(part.type === 'text' && phase ? { ...part, phase } : part);
       }
       continue;
@@ -1824,12 +1819,13 @@ function normalizeFunctionToolFields(
   sourceIndex: number,
   strictByDefault = false,
 ): CanonicalFunctionTool {
-  const entry: CanonicalFunctionTool = { name, parameters: toolParameters(parameters), sourceIndex };
+  const schema = isSchemaObject(parameters) ? parameters : null;
+  const entry: CanonicalFunctionTool = { name, parameters: schema ?? { type: 'object', properties: {} }, sourceIndex };
   if (typeof raw.description === 'string' && raw.description.length > 0) entry.description = raw.description;
   if (typeof raw.strict === 'boolean') entry.strict = raw.strict;
   const absent = parameters === undefined || parameters === null;
   // Parameters that are no schema object are refused for a strict tool, not replaced by the empty schema of a tool without any.
-  const readable = absent || isSchemaObject(parameters);
+  const readable = absent || schema !== null;
   if (entry.strict === undefined && strictByDefault) {
     // Responses defaults `strict` to on and makes the schema strict itself; it never falls back to best effort.
     const strictSchema = readable ? normalizeResponsesStrictSchema(entry.parameters) : null;

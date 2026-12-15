@@ -29,7 +29,11 @@ export interface ServiceApiRequestTransformResult {
    * seller wrote on its own for a client that did not ask.
    */
   includeReasoning: boolean;
-  /** The request asks for JSON output. Pass it to `createStreamingAdapter`, which then keeps a streamed Messages refusal out of the answer text. */
+  /**
+   * The request asks for JSON output. Pass it to `transformResponse` (or `transformResponseWithOutcome`), which then
+   * joins split Responses text as it is rather than on separate lines, and to `createStreamingAdapter`, which then
+   * keeps a streamed Messages refusal out of the answer text.
+   */
   structuredOutput: boolean;
 }
 

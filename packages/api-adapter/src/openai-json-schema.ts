@@ -87,11 +87,8 @@ export function isOpenAIStrictSchema(root: Schema): boolean {
     if (object) {
       if (node.additionalProperties !== false) return null;
       const properties = node.properties === undefined ? {} : node.properties;
-      const required = node.required === undefined ? [] : node.required;
-      if (!isSchemaObject(properties) || !Array.isArray(required)) return null;
-      if (!required.every(name => typeof name === 'string' && Object.hasOwn(properties, name))) return null;
-      const requiredNames = new Set(required);
-      if (requiredNames.size !== required.length) return null;
+      const requiredNames = isSchemaObject(properties) ? requiredPropertyNames(node.required, properties) : null;
+      if (!isSchemaObject(properties) || requiredNames === null) return null;
       for (const [name, property] of Object.entries(properties)) {
         if (!requiredNames.has(name) || !include(visit(property, frames + 1))) return null;
         used.properties++;
@@ -117,6 +114,15 @@ export function isOpenAIStrictSchema(root: Schema): boolean {
     && used.characters <= LIMITS.characters;
 }
 
+/** The names a `required` list gives, or null for one that is not a list of distinct names of `properties`.
+ * Only an absent list counts as empty. */
+function requiredPropertyNames(required: unknown, properties: Record<string, unknown>): Set<string> | null {
+  const list = required === undefined ? [] : required;
+  if (!Array.isArray(list) || !list.every((name): name is string => typeof name === 'string' && Object.hasOwn(properties, name))) return null;
+  const names = new Set(list);
+  return names.size === list.length ? names : null;
+}
+
 /** Responses defaults an omitted function `strict` to true and fills in what strict mode needs:
  * `additionalProperties: false` and every property required. Anything else stays as written, so a
  * schema strict mode still cannot enforce gives null. The input is never mutated. */
@@ -135,11 +141,7 @@ export function normalizeResponsesStrictSchema(root: Schema): Schema | null {
     if (node.additionalProperties === undefined) out.additionalProperties = false;
     const { properties, required } = node;
     // A malformed list (an unknown or repeated name) stays as written, for the check below to refuse.
-    if (isSchemaObject(properties) && (required === undefined || (Array.isArray(required)
-      && new Set(required).size === required.length
-      && required.every(name => typeof name === 'string' && Object.hasOwn(properties, name))))) {
-      out.required = Object.keys(properties);
-    }
+    if (isSchemaObject(properties) && requiredPropertyNames(required, properties) !== null) out.required = Object.keys(properties);
     return out;
   }
   const normalized = normalize(root, 0);

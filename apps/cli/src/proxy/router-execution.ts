@@ -1,6 +1,6 @@
 import { QueryClient } from '@tanstack/query-core'
 import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type NetworkServiceOffer, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest } from '@antseed/node'
-import { detectRequestServiceApiProtocol, type SchemaProblem, type ServiceApiProtocol } from './service-api-adapter.js'
+import { detectRequestServiceApiProtocol, selectTargetProtocolForRequest, type SchemaProblem, type ServiceApiProtocol } from './service-api-adapter.js'
 import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan, type PeerProtocolRoutePlan, type SchemaProblemLookup } from './routing.js'
 import { overrideRoutedModelInBody, withProviderHeader } from './request-utils.js'
 import type { RoutingSelection, RoutingServiceTarget } from '@antseed/node'
@@ -67,6 +67,14 @@ function routerAllowsModel(allowedModels: AllowedModels | undefined, destination
  * exclude, judged on the same effective reputation (`effectiveModelReputationScore`, including the
  * live-DIFF verification penalty) automatic routing uses; `maxInputUsdPerMillion` is a soft ranking limit there and never excludes here.
  */
+/** Whether one of the protocols this offer itself advertises takes the request's schemas; true when nothing says otherwise. */
+function offerCanKeepSchemas(offer: NetworkServiceOffer, protocol: ServiceApiProtocol | null, schemaProblemFor?: SchemaProblemLookup): boolean {
+  if (!schemaProblemFor || !protocol) return true
+  const own = (offer.protocols.length > 0 ? offer.protocols : offer.protocol ? [offer.protocol] : []) as ServiceApiProtocol[]
+  if (own.length === 0) return true
+  return selectTargetProtocolForRequest(protocol, own.filter((target) => !schemaProblemFor(target))) !== null
+}
+
 export function eligibleRouterCandidates(
   request: SerializedHttpRequest,
   peers: PeerInfo[],
@@ -109,6 +117,14 @@ export function eligibleRouterCandidates(
       ...(selectedOffer.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: selectedOffer.cachedInputUsdPerMillion } : {}),
     }
   }
+  // As in automatic routing, a missing cached-input price lowers a seller's effective reputation only when some
+  // text offer for the same request advertises one, whatever the buyer's policies say of that offer. An offer
+  // whose own protocols cannot take the request's schemas never counts against one that can.
+  const advertisesCachedPrice = (offer: NetworkServiceOffer) => offer.type === 'text' && offer.cachedInputUsdPerMillion !== undefined
+  const preferCachedPricingWithoutSchemas = offers.some(advertisesCachedPrice)
+  const preferCachedPricing = !schemaProblemFor
+    ? preferCachedPricingWithoutSchemas
+    : offers.some((offer) => advertisesCachedPrice(offer) && offerCanKeepSchemas(offer, protocol, schemaProblemFor))
   // Each available, priced text offer's destination. Where the request's schemas change it, the destination
   // the offer would have without them is kept too, with the reason, to tell why it is missing.
   const compatible: ExecutionCandidate[] = []
@@ -117,26 +133,20 @@ export function eligibleRouterCandidates(
     const peer = peerById.get(offer.peerId)
     if (!peer || offer.type !== 'text' || (explicitProvider && offer.provider !== explicitProvider)) continue
     if (offer.inputUsdPerMillion === undefined || offer.outputUsdPerMillion === undefined) continue
-    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes, requiredParameters, schemaProblemFor })
+    const schemaFree = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes, requiredParameters })
+    const problem = schemaProblemFor && schemaFree?.serviceId && schemaFree.selection ? schemaProblemFor(schemaFree.selection.targetProtocol) : null
+    // An alias may resolve to another of the seller's offers once the schemas apply.
+    const plan = problem ? resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes, requiredParameters, schemaProblemFor }) : schemaFree
     const candidate = plan ? resolveOffer(offer, peer, plan) : null
     if (candidate) compatible.push(candidate)
-    if (!schemaProblemFor) continue
-    // An alias may resolve to another of the seller's offers once the schemas apply.
-    const schemaFree = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes, requiredParameters })
-    const problem = schemaFree?.serviceId && schemaFree.selection ? schemaProblemFor(schemaFree.selection.targetProtocol) : null
     const unschemed = schemaFree && problem ? resolveOffer(offer, peer, schemaFree) : null
     if (unschemed && problem) rejected.push({ candidate: unschemed, problem })
   }
-  // As in automatic routing, a missing cached-input price lowers a seller's effective reputation only when
-  // some destination of the same request does advertise one. A destination the schemas rule out never counts against one that takes them.
-  const advertisesCachedPrice = (candidate: ExecutionCandidate) => candidate.cachedInputUsdPerMillion !== undefined
-  const preferCachedPricing = compatible.some(advertisesCachedPrice)
-  const preferCachedPricingWithoutSchemas = preferCachedPricing || rejected.some(({ candidate }) => advertisesCachedPrice(candidate))
   const trusted = (candidate: ExecutionCandidate, preferCached: boolean): boolean => {
     if (!preferences) return true
     const effectiveReputationScore = effectiveModelReputationScore(
       normalizedModelReputationScore(candidate.peer),
-      advertisesCachedPrice(candidate),
+      candidate.cachedInputUsdPerMillion !== undefined,
       preferCached,
       candidate.inputUsdPerMillion === 0 && candidate.outputUsdPerMillion === 0,
       // The verdict of the service the request is sent to, not of the alias that resolved to it.
@@ -148,18 +158,18 @@ export function eligibleRouterCandidates(
   // that all resolve to the same service. Keep one destination per seller, provider and service:
   // routing protocols require unique candidate IDs. The cheapest advertised offer wins.
   const keyOf = (candidate: ExecutionCandidate) => JSON.stringify([candidate.peerId, candidate.provider, candidate.serviceId])
-  const candidatesByKey = new Map<string, ExecutionCandidate>()
-  for (const candidate of compatible) {
-    if (!trusted(candidate, preferCachedPricing)) continue
-    const existing = candidatesByKey.get(keyOf(candidate))
-    if (!existing || routeCandidatePrice(candidate) < routeCandidatePrice(existing)) candidatesByKey.set(keyOf(candidate), candidate)
+  const cheapestByDestination = <T>(entries: readonly T[], candidateOf: (entry: T) => ExecutionCandidate, preferCached: boolean): Map<string, T> => {
+    const byKey = new Map<string, T>()
+    for (const entry of entries) {
+      const candidate = candidateOf(entry)
+      if (!trusted(candidate, preferCached)) continue
+      const existing = byKey.get(keyOf(candidate))
+      if (existing === undefined || routeCandidatePrice(candidate) < routeCandidatePrice(candidateOf(existing))) byKey.set(keyOf(candidate), entry)
+    }
+    return byKey
   }
-  const rejectedByKey = new Map<string, SchemaRejectedCandidate>()
-  for (const entry of rejected) {
-    if (!trusted(entry.candidate, preferCachedPricingWithoutSchemas)) continue
-    const existing = rejectedByKey.get(keyOf(entry.candidate))
-    if (!existing || routeCandidatePrice(entry.candidate) < routeCandidatePrice(existing.candidate)) rejectedByKey.set(keyOf(entry.candidate), entry)
-  }
+  const candidatesByKey = cheapestByDestination(compatible, (candidate) => candidate, preferCachedPricing)
+  const rejectedByKey = cheapestByDestination(rejected, (entry) => entry.candidate, preferCachedPricingWithoutSchemas)
   return {
     candidates: [...candidatesByKey.values()],
     schemaRejected: [...rejectedByKey].flatMap(([key, entry]) => (candidatesByKey.has(key) ? [] : [entry])),
@@ -223,9 +233,11 @@ export async function executeRouterSelection(args: {
   client: ModelRoutingClientApi;
   request: SerializedHttpRequest;
   peers: PeerInfo[];
-  candidates: ExecutionCandidate[];
+  candidates?: ExecutionCandidate[];
   /** Destinations left out only for the request's schemas: named in the error when nothing else can be ranked. */
   schemaRejected?: readonly SchemaRejectedCandidate[];
+  /** In place of `candidates` and `schemaRejected`: builds them once the router's model list is in, from peers found meanwhile. */
+  getCandidates?: () => { candidates: ExecutionCandidate[]; schemaRejected?: readonly SchemaRejectedCandidate[] };
   conversationKey: string | null;
   selection: Extract<RoutingSelection, { kind: 'router' }>;
   signal: AbortSignal;
@@ -248,17 +260,19 @@ export async function executeRouterSelection(args: {
   const options = protocol ? validateRouterOptions(routingClientAdapter(protocol).options, args.selection.options) : args.selection.options
   const attempt = async (): Promise<RouteRecommendation[]> => {
     const routerModel = routerModelResolver(await untilAborted(signal, modelsCache.get(client, routingService, peers, node)))
+    // Built after the wait, with nothing awaited before a no-candidate error, so it judges the peers known now.
+    const pool = args.getCandidates?.() ?? { candidates: args.candidates ?? [], schemaRejected: args.schemaRejected }
     // Send only allowed models the router lists, within its price limits, named the way the router names them.
     const rankable = ({ peer: _peer, ...candidate }: ExecutionCandidate): RouteCandidate[] => {
       const model = routerAllowsModel(allowedModels, candidate) ? routerModel(candidate.serviceId, candidatePricing(candidate)) : null
       return model ? [{ ...candidate, routerModel: model }] : []
     }
-    const candidates = args.candidates.flatMap(rankable)
+    const candidates = pool.candidates.flatMap(rankable)
     if (!candidates.length) {
       // The schemas are to blame only for a destination the router could otherwise have ranked.
-      const rejected = args.schemaRejected?.find(({ candidate }) => rankable(candidate).length > 0)
+      const rejected = pool.schemaRejected?.find(({ candidate }) => rankable(candidate).length > 0)
       if (rejected) throw new NoEligibleCandidatesError('None of the allowed models can enforce the request schema.', rejected.problem)
-      if (allowedModels !== undefined && !args.candidates.some(candidate => routerAllowsModel(allowedModels, candidate))) {
+      if (allowedModels !== undefined && !pool.candidates.some(candidate => routerAllowsModel(allowedModels, candidate))) {
         throw new NoEligibleCandidatesError('None of the allowed models is in this router’s model allow list.')
       }
       throw new NoEligibleCandidatesError('None of the allowed models can be ranked by this router.')

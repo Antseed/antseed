@@ -286,6 +286,19 @@ test('a seller the schemas rule out never lowers the trust of one that takes the
   assert.deepEqual(eligibleRouterCandidates(request, [peer, cachedB], [], DEFAULT_MODEL_ROUTING_PREFERENCES, () => true).candidates.map(candidate => candidate.peerId), [cachedB.peerId])
 })
 
+test('a cached-input price the buyer policy rules out still counts against a seller without one, as in automatic routing', () => {
+  // C speaks the request's protocol and advertises a cached-input price, but the buyer's policy excludes it.
+  const cachedC = {
+    ...peer, peerId: 'c'.repeat(40) as PeerInfo['peerId'],
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0.5 } } } },
+  } as PeerInfo
+  const allowsOnlyA = (_request: SerializedHttpRequest, candidate: PeerInfo) => candidate.peerId === peer.peerId
+  // A's reputation of 90 halves to 45 without a cached price, below the default minimum of 60, with or without schemas.
+  for (const options of [{}, { schemaProblemFor: jsonModeLookup() }]) {
+    assert.deepEqual(eligibleRouterCandidates(request, [peer, cachedC], [], DEFAULT_MODEL_ROUTING_PREFERENCES, allowsOnlyA, options).candidates, [])
+  }
+})
+
 test('an alias the schemas move to another offer of the seller keeps its trust, and its cheaper alias is still blamed', async () => {
   // One seller: a cheaper Messages name with a cached-input price, and a dearer Chat name without one.
   const aliasPeer = {
@@ -313,6 +326,30 @@ test('an alias the schemas move to another offer of the seller keeps its trust, 
   assert.ok(error instanceof NoEligibleCandidatesError)
   assert.equal(error.schemaProblem?.param, 'response_format')
   assert.equal(ranked, 0)
+})
+
+test('a cached price only on a Messages alias lowers no trust, even when that alias is the dearer one', () => {
+  // The Messages name is dearer and has a cached-input price; the cheaper Chat name of the same model has none.
+  const aliasPeer = {
+    ...peer,
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: {
+      'glm-5-3': { inputUsdPerMillion: 3, outputUsdPerMillion: 4, cachedInputUsdPerMillion: 1 },
+      'glm-5.3': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+    } } },
+    providerServiceApiProtocols: { openai: { services: { 'glm-5-3': ['anthropic-messages'], 'glm-5.3': ['openai-chat-completions'] } } },
+  } as PeerInfo
+  // Another seller of reputation 90 with a Chat offer and no cached-input price.
+  const other = { ...peer, peerId: 'c'.repeat(40) as PeerInfo['peerId'] } as PeerInfo
+  const found = eligibleRouterCandidates(request, [aliasPeer, other], [], DEFAULT_MODEL_ROUTING_PREFERENCES, () => true, { schemaProblemFor: jsonModeLookup() })
+  assert.deepEqual(found.candidates.map(candidate => [candidate.peerId, candidate.serviceId]), [[aliasPeer.peerId, 'glm-5.3'], [other.peerId, 'model-a']])
+  // One cached offer that also speaks Chat takes the schemas, so a seller without a cached price drops below the minimum.
+  const bothProtocols = {
+    ...peer, peerId: 'd'.repeat(40) as PeerInfo['peerId'],
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0.5 } } } },
+    providerServiceApiProtocols: { openai: { services: { 'model-a': ['anthropic-messages', 'openai-chat-completions'] } } },
+  } as PeerInfo
+  assert.deepEqual(eligibleRouterCandidates(request, [other, bothProtocols], [], DEFAULT_MODEL_ROUTING_PREFERENCES, () => true, { schemaProblemFor: jsonModeLookup() })
+    .candidates.map(candidate => candidate.peerId), [bothProtocols.peerId])
 })
 
 test('the schemas are blamed only for a destination the router could otherwise rank, before any paid ranking', async () => {

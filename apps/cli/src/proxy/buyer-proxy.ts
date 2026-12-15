@@ -5023,6 +5023,8 @@ export class BuyerProxy {
     selection: RouterSelection,
     peers: PeerInfo[],
   ): Promise<void> {
+    // Read before anything is awaited, so a discovery that finishes meanwhile is seen as one.
+    const initialCachedPeers = this._cachedPeers
     const { request, requiredParameters, requestPolicy, signal, routingConversationKey, spendAttributionTag } = context
     const conversationId = this._trackRouterConversation(context)
     if (conversationId && selection.service) this._conversations.setLastRouter(conversationId, `${selection.service.peerId}@${selection.service.serviceId}`)
@@ -5048,13 +5050,17 @@ export class BuyerProxy {
       // The router may only recommend destinations the buyer's own policies allow.
       const requestProtocol = detectRequestServiceApiProtocol(request)
       const schemaProblemFor = createSchemaProblemLookup(requestProtocol, requestProtocol ? extractRequestBodyFields(request.headers, request.body) : null)
-      const { candidates, schemaRejected } = withServiceCatalogMemo(() => eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
-        (policyRequest, peer, targetProtocol) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
-          && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer, targetProtocol ?? requestProtocol)
-          && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
-        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), schemaProblemFor }))
+      // Sellers discovery adds while the router's TEE check runs or its model list loads are candidates too.
+      const getCandidates = () => {
+        const currentPeers = this._cachedPeers !== initialCachedPeers ? this._cachedPeers : peers
+        return withServiceCatalogMemo(() => eligibleRouterCandidates(request, currentPeers, requiredParameters, this._routingPreferences,
+          (policyRequest, peer, targetProtocol) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
+            && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer, targetProtocol ?? requestProtocol)
+            && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
+          { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), schemaProblemFor }))
+      }
       recommendations = await executeRouterSelection({
-        node: this._node, client, request, peers, candidates, schemaRejected,
+        node: this._node, client, request, peers, getCandidates,
         conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
         freeOnly: isFreeOnlyPolicy(requestPolicy),
         ...(request.headers[BUYER_IDENTITY_HEADER] ? { buyerIdentity: request.headers[BUYER_IDENTITY_HEADER] } : {}),
@@ -6398,6 +6404,7 @@ export class BuyerProxy {
           streamRequested: transformed.streamRequested,
           fallbackModel: transformed.requestedModel,
           includeReasoning: transformed.includeReasoning,
+          structuredOutput: transformed.structuredOutput,
         }) ?? { response }
       if (transformed.streamRequested) {
         streamResponseAdapter = createStreamingAdapter({

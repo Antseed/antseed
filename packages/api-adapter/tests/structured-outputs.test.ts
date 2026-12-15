@@ -541,20 +541,20 @@ describe('refusals', () => {
   const events = (sse: string): Json[] => parseSseBuffer(sse).events.filter((e) => e.data !== '[DONE]').map((e) => JSON.parse(e.data));
 
   /** A whole answer translated to another API, as JSON or, asked for as a stream, as its events. */
-  function answer(from: LlmProtocol, to: LlmProtocol, body: Json, streamRequested = false) {
+  function answer(from: LlmProtocol, to: LlmProtocol, body: Json, streamRequested = false, structuredOutput?: boolean) {
     const result = transformResponseWithOutcome(
       { requestId: 'r', statusCode: 200, headers: {}, body: encoder.encode(JSON.stringify(body)) },
-      { from, to, streamRequested },
+      { from, to, streamRequested, structuredOutput },
     );
     const text = decoder.decode(result?.response.body);
     return { noAnswer: result?.noAnswer, json: streamRequested ? {} : JSON.parse(text) as Json, events: streamRequested ? events(text) : [] };
   }
 
   /** A stream translated to another API: its events and how it ended. */
-  function stream(from: LlmProtocol, to: LlmProtocol, sse: string) {
-    const adapter = createStreamingAdapter({ from, to });
-    const out = adapter?.adaptChunk({ requestId: 'r', data: encoder.encode(sse), done: true }) ?? [];
-    return { outcome: adapter?.outcome?.(), events: events(out.map((chunk) => decoder.decode(chunk.data)).join('')) };
+  function stream(from: LlmProtocol, to: LlmProtocol, sse: string, structuredOutput?: boolean) {
+    const adapter = createStreamingAdapter({ from, to, structuredOutput });
+    const out = (adapter?.adaptChunk({ requestId: 'r', data: encoder.encode(sse), done: true }) ?? []).map((chunk) => decoder.decode(chunk.data)).join('');
+    return { outcome: adapter?.outcome?.(), events: events(out), done: out.includes('data: [DONE]') };
   }
 
   const responsesBody = {
@@ -694,13 +694,14 @@ describe('refusals', () => {
   });
 
   const delta = (type: 'output_text' | 'refusal', value: string) => responsesEvent({ type: `response.${type}.delta`, output_index: 0, delta: value });
-  const replay = (content: Json[], deltas: string[], terminal = 'response.completed') => {
-    const completed = responsesEvent({ type: terminal, response: { ...responsesBody, output: [{ ...responsesBody.output[0], content }] } });
-    return stream(RESPONSES, CHAT, deltas.join('') + completed).events.flatMap((chunk) => {
-      const { content: text, refusal } = chunk.choices[0].delta;
+  /** A Responses stream of these deltas, ending with a message of this content, translated to Chat or Messages. */
+  const replayed = (content: Json[], deltas: string[], terminal = 'response.completed', to: LlmProtocol = CHAT) =>
+    stream(RESPONSES, to, deltas.join('') + responsesEvent({ type: terminal, response: { ...responsesBody, output: [{ ...responsesBody.output[0], content }] } }));
+  const replay = (content: Json[], deltas: string[], terminal = 'response.completed') =>
+    replayed(content, deltas, terminal).events.flatMap((chunk) => {
+      const { content: text, refusal } = chunk.choices?.[0]?.delta ?? {};
       return text ? [['text', text]] : refusal ? [['refusal', refusal]] : [];
     });
-  };
 
   it('sends what a Responses stream left out of its deltas, in order and only once', () => {
     const all = [['text', 'A'], ['refusal', 'No'], ['text', 'B']];
@@ -734,13 +735,44 @@ describe('refusals', () => {
     for (const terminal of ['response.completed', 'response.incomplete']) {
       expect(replay(mixedContent, [at('output_text', 'A', 0), at('output_text', 'B', 2)], terminal)).toEqual(both);
     }
-    // Only the later text streamed: the earlier text cannot go out ahead of it, and is not appended after it.
+    // Only the later text streamed: the earlier text cannot go out ahead of it, and is not appended after it,
+    // so the answer ends with an error rather than as complete.
     expect(replay(mixedContent, [at('output_text', 'B', 2)])).toEqual([['text', 'B'], ['refusal', 'No']]);
-    // Streamed text that differs from the finished text stays as it went out; nothing after it is guessed at.
+    expect(replayed(mixedContent, [at('output_text', 'B', 2)]).outcome).toBe('error');
+    // Streamed text that differs from the finished text only in whitespace still lets the next part follow.
     const texts = [{ type: 'output_text', text: 'A' }, { type: 'output_text', text: 'C' }];
-    expect(replay(texts, [at('output_text', 'A ', 0)])).toEqual([['text', 'A ']]);
+    expect(replay(texts, [at('output_text', 'A ', 0)])).toEqual([['text', 'A '], ['text', 'C']]);
+    expect(replayed(texts, [at('output_text', 'A ', 0)]).outcome).toBe('completed');
     // A part's missing tail goes out when nothing later has streamed.
     expect(replay(mixedContent, [at('output_text', 'A', 0), at('refusal', 'N', 1)])).toEqual([['text', 'A'], ['refusal', 'N'], ['refusal', 'o'], ['text', 'B']]);
+  });
+
+  it('finishes a partly streamed later part, and ends with an error when earlier text never streamed', () => {
+    const at = (value: string, contentIndex: number) =>
+      responsesEvent({ type: 'response.output_text.delta', item_id: 'msg_1', output_index: 0, content_index: contentIndex, delta: value });
+    const texts = (...values: string[]) => values.map((text) => ({ type: 'output_text', text }));
+    const messagesText = (chunks: Json[]) => chunks.map((event) => event.delta?.text ?? '').join('');
+    const cases = [
+      // [finished parts, streamed deltas, what the client gets, whether earlier text is missing]
+      [texts('A', 'BC'), [at('B', 1)], 'BC', true],
+      [texts('A', 'AB'), [at('A', 1)], 'AB', true],
+      [texts('AX', 'BC'), [at('A', 0), at('B', 1)], 'ABC', true],
+      [texts('A', 'BC'), [at('A', 0), at('B', 1)], 'ABC', false],
+    ] as const;
+    for (const [content, deltas, text, missing] of cases) {
+      const chat = replayed([...content], [...deltas]);
+      expect(chatContent(chat.events)).toBe(text);
+      expect(chat.outcome).toBe(missing ? 'error' : 'completed');
+      expect(chat.events.some((chunk) => chunk.error !== undefined)).toBe(missing);
+      expect(finishReasons(chat.events)).toEqual(missing ? [] : ['stop']);
+      expect(chat.done).toBe(!missing);
+      const messages = replayed([...content], [...deltas], 'response.completed', MESSAGES);
+      expect(messagesText(messages.events)).toBe(text);
+      expect(messages.outcome).toBe(missing ? 'error' : 'completed');
+      expect(messages.events.some((event) => event.type === 'error')).toBe(missing);
+      expect([stopReason(messages.events), messages.events.some((event) => event.type === 'message_stop')])
+        .toEqual(missing ? [undefined, false] : ['end_turn', true]);
+    }
   });
 
   describe('terminal Responses replay whatever the output and content indices', () => {
@@ -750,8 +782,16 @@ describe('refusals', () => {
     const text = (value: string) => ({ type: 'output_text', text: value });
     const refusal = (value: string) => ({ type: 'refusal', refusal: value });
     const reasoning = { type: 'reasoning', id: 'rs_1', summary: [] };
-    const replayOutput = (output: Json[], deltas: string[], to: LlmProtocol = CHAT) =>
-      stream(RESPONSES, to, deltas.join('') + responsesEvent({ type: 'response.completed', response: { ...responsesBody, output } })).events;
+    const replayStream = (output: Json[], deltas: string[], to: LlmProtocol = CHAT, structuredOutput?: boolean) =>
+      stream(RESPONSES, to, deltas.join('') + responsesEvent({ type: 'response.completed', response: { ...responsesBody, output } }), structuredOutput);
+    const replayOutput = (output: Json[], deltas: string[], to: LlmProtocol = CHAT, structuredOutput?: boolean) =>
+      replayStream(output, deltas, to, structuredOutput).events;
+    const messagesText = (events: Json[]) => events.map((event) => event.delta?.text ?? '').join('');
+    /** A text delta at this position, with this item id or none. */
+    const atItem = (value: string, itemId: string | undefined, outputIndex: number, contentIndex: number) => responsesEvent({
+      type: 'response.output_text.delta', output_index: outputIndex, content_index: contentIndex, delta: value, ...(itemId ? { item_id: itemId } : {}),
+    });
+    const withId = (id: string | undefined, ...content: Json[]) => ({ ...message(...content), id });
     const sent = (chunks: Json[]) => [chatContent(chunks), chatRefusal(chunks)];
 
     it('sends a part streamed before the terminal output shifted it once', () => {
@@ -769,7 +809,8 @@ describe('refusals', () => {
 
     it('ignores empty deltas, losing no text and inventing no refusal', () => {
       expect(sent(replayOutput([message(text('AA2'), text('B'))], [at('output_text', 'A', 0, 0), at('output_text', '', 0, 1)]))).toEqual(['AA2B', '']);
-      expect(sent(replayOutput([message(text('A')), message(text('B'))], [at('output_text', '', 1, 0)]))).toEqual(['AB', '']);
+      // No text streamed, so the finished plain-text parts go out on separate lines.
+      expect(sent(replayOutput([message(text('A')), message(text('B'))], [at('output_text', '', 1, 0)]))).toEqual(['A\nB', '']);
       const deltas = [at('refusal', '', 0, 0), at('output_text', 'Hi', 0, 1)];
       expect(sent(replayOutput([message(text('Hi'))], deltas))).toEqual(['Hi', '']);
       const messages = replayOutput([message(text('Hi'))], deltas, MESSAGES);
@@ -779,17 +820,72 @@ describe('refusals', () => {
 
     it('keeps whitespace parts of JSON split across parts', () => {
       const split = message(text('{"city":"New'), text(' '), text('York"}'));
-      expect(sent(replayOutput([split], []))).toEqual(['{"city":"New York"}', '']);
-      expect(sent(replayOutput([split], [at('output_text', '{"city":"New', 0, 0)]))).toEqual(['{"city":"New York"}', '']);
+      expect(sent(replayOutput([split], [], CHAT, true))).toEqual(['{"city":"New York"}', '']);
+      expect(sent(replayOutput([split], [at('output_text', '{"city":"New', 0, 0)], CHAT, true))).toEqual(['{"city":"New York"}', '']);
+    });
+
+    it('ends JSON with an error when the stream skipped a whitespace part before a part it sent', () => {
+      const split = message(text('{"city":"New'), text(' '), text('York"}'));
+      const deltas = [at('output_text', '{"city":"New', 0, 0), at('output_text', 'York', 0, 2)];
+      const chat = replayStream([split], deltas, CHAT, true);
+      expect([chatContent(chat.events), chat.outcome]).toEqual(['{"city":"NewYork"}', 'error']);
+      const messages = replayStream([split], deltas, MESSAGES, true);
+      expect([messagesText(messages.events), messages.outcome]).toEqual(['{"city":"NewYork"}', 'error']);
+      // Whitespace around plain text that the stream left out changes nothing a reader sees.
+      const plain = replayStream([message(text('Hello'), text(' world'))], [at('output_text', '\n\nHello world', 0, 0)]);
+      expect([chatContent(plain.events), plain.outcome]).toEqual(['\n\nHello world', 'completed']);
+    });
+
+    it('puts plain-text parts sent only by the finished answer on separate lines, and joins JSON as it is', () => {
+      const plain = [message(text('# Summary'), text('- Item'))];
+      expect(sent(replayOutput(plain, []))).toEqual(['# Summary\n- Item', '']);
+      expect(messagesText(replayOutput(plain, [], MESSAGES))).toBe('# Summary\n- Item');
+      expect(sent(replayOutput(plain, [], CHAT, true))).toEqual(['# Summary- Item', '']);
+      expect(sent(replayOutput([message(text('{"a":"x'), text('y"}'))], [], CHAT, true))).toEqual(['{"a":"xy"}', '']);
+      // Once text has streamed the parts join as they are, and no newline crosses a refusal.
+      expect(sent(replayOutput(plain, [at('output_text', '# Summary', 0, 0)]))).toEqual(['# Summary- Item', '']);
+      expect(sent(replayOutput([message(text('A'), refusal('No'), text('B'))], []))).toEqual(['AB', 'No']);
+    });
+
+    it('keeps one run at one position however the item id changes between its deltas', () => {
+      // A different id on every delta: the run is still one, and the finished text is sent once.
+      const changing = [atItem('**', 'a', 0, 0), atItem('Done', 'b', 0, 0), atItem('**', 'c', 0, 0)];
+      for (const id of [undefined, 'c']) {
+        const chat = replayStream([withId(id, text('**Done**'))], changing);
+        expect([chatContent(chat.events), chat.outcome]).toEqual(['**Done**', 'completed']);
+      }
+      // An id that disappears or appears partway still names the run's item.
+      for (const ids of [['msg_1', undefined], [undefined, 'msg_1']]) {
+        const deltas = ids.map((id) => atItem('A', id, 0, 0));
+        const chat = replayStream([withId('msg_1', text('AA'), text('B'))], deltas);
+        expect([chatContent(chat.events), chat.outcome]).toEqual(['AAB', 'completed']);
+      }
+    });
+
+    it('places a run by its item id before its output index', () => {
+      // The finished answer moved the streamed item to index 1 and put an item without an id at index 0.
+      const output = [withId(undefined, text('A')), { ...withId('msg_2', text('AB')) }];
+      const chat = replayStream(output, [atItem('A', 'msg_2', 0, 0)]);
+      expect([chatContent(chat.events), chat.outcome]).toEqual(['AB', 'error']);
     });
   });
 
-  it('joins adjacent buffered Responses parts as they are, and falls back to output_text only without message content', () => {
-    const split = [{ type: 'output_text', text: '{"a":"x' }, { type: 'output_text', text: 'y"}' }];
+  it('joins buffered Responses parts as they are for JSON, on separate lines for plain text, and falls back to output_text only without message content', () => {
     const body = (output: Json[], outputText = '') => ({ ...responsesBody, output, output_text: outputText });
     const message = (content: Json[]) => ({ ...responsesBody.output[0], content });
-    expect(answer(RESPONSES, CHAT, body([message(split)])).json.choices[0].message.content).toBe('{"a":"xy"}');
-    expect(answer(RESPONSES, MESSAGES, body([message(split)])).json.content).toEqual([{ type: 'text', text: '{"a":"xy"}' }]);
+    const parts = (...values: string[]) => body([message(values.map((text) => ({ type: 'output_text', text })))]);
+    const messagesText = (chunks: Json[]) => chunks.map((event) => event.delta?.text ?? '').join('');
+    const cases = [
+      [parts('# Summary', '- Item'), undefined, '# Summary\n- Item'],
+      [parts('{"a":"x', 'y"}'), true, '{"a":"xy"}'],
+      [parts('{"city":"New', ' ', 'York"}'), true, '{"city":"New York"}'],
+    ] as const;
+    for (const [split, structuredOutput, text] of cases) {
+      expect(answer(RESPONSES, CHAT, split, false, structuredOutput).json.choices[0].message.content).toBe(text);
+      expect(answer(RESPONSES, MESSAGES, split, false, structuredOutput).json.content).toEqual([{ type: 'text', text }]);
+      expect(chatContent(answer(RESPONSES, CHAT, split, true, structuredOutput).events)).toBe(text);
+      expect(messagesText(answer(RESPONSES, MESSAGES, split, true, structuredOutput).events)).toBe(text);
+    }
     expect(answer(RESPONSES, CHAT, body([], '{"a":1}')).json.choices[0].message.content).toBe('{"a":1}');
     expect(answer(RESPONSES, CHAT, body([message([{ type: 'output_text', text: 'Hi' }])], 'Hi')).json.choices[0].message.content).toBe('Hi');
     expect(answer(RESPONSES, CHAT, body(responsesBody.output, 'Other')).json.choices[0].message).toMatchObject({ content: null, refusal: REFUSAL });

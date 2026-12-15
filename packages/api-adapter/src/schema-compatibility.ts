@@ -16,27 +16,28 @@ const CHAT = 'openai-chat-completions';
 const RESPONSES = 'openai-responses';
 const MESSAGES = 'anthropic-messages';
 
-/** A null result means this protocol pair can carry the request's schema guarantees.
- * Native requests are the upstream's to validate. Other routing decisions belong to the caller. */
+/** A null result means no schema problem was reported. That includes native requests, which are the upstream's to
+ * validate, and protocol pairs the adapter cannot translate: choose a supported pair first. */
 export function assessSchemaCompatibility(
   body: Record<string, unknown>,
   from: ServiceApiProtocol,
   to: ServiceApiProtocol,
 ): SchemaProblem | null {
-  return createSchemaCompatibilityChecker(body, from)(to);
+  return createSchemaCompatibilityChecker(body, from)?.(to) ?? null;
 }
 
-/** `assessSchemaCompatibility` for one request against several targets, normalizing it at most once. */
+/** `assessSchemaCompatibility` for one request against several targets, normalizing it at most once.
+ * Null when the request has no schema fields to check, so no target can report a problem. */
 export function createSchemaCompatibilityChecker(
   body: Record<string, unknown>,
   from: ServiceApiProtocol,
-): (to: ServiceApiProtocol) => SchemaProblem | null {
+): ((to: ServiceApiProtocol) => SchemaProblem | null) | null {
   const normalize = REQUEST_NORMALIZERS[from];
+  if (!normalize) return null;
+  if (!body.tools && !body.response_format && !body.text && !body.output_config && !body.output_format) return null;
   let normalized: CanonicalLlmRequest | undefined;
   return (to) => {
     if (from === to || (to !== CHAT && to !== RESPONSES && to !== MESSAGES)) return null;
-    if (!body.tools && !body.response_format && !body.text && !body.output_config && !body.output_format) return null;
-    if (!normalize) return null;
     normalized ??= normalize(body);
     return assessCanonicalSchemas(body, normalized, from, to);
   };
