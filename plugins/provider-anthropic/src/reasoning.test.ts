@@ -157,7 +157,7 @@ describe('reasoning efforts from the Models API', () => {
       expect(provider.serviceCapabilities?.['model-a']?.reasoningEfforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
       expect(provider.serviceCapabilities?.unknown).toBeUndefined();
       expect(warn.mock.calls.map((call) => String(call[0])))
-        .toEqual(['reasoning efforts: could not read /v1/models/{model_id} for 1 model on api.anthropic.com; announcing no list for the services it would have filled']);
+        .toEqual(['model capabilities: could not read /v1/models/{model_id} for 1 model on api.anthropic.com; announcing no reasoning efforts or token limits for the services it would have filled']);
 
       warn.mockClear();
       const fetchMock = mockFetch(() => json({ type: 'error', error: { type: 'api_error' } }, 500));
@@ -186,8 +186,8 @@ describe('reasoning efforts from the Models API', () => {
           ANTSEED_SERVICE_CAPABILITIES_JSON: '{"model-a":{"contextWindow":200000}}',
         });
         expect(provider.serviceCapabilities?.['model-a']).toEqual({ contextWindow: 200000 });
-        const lines = warn.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith('reasoning efforts:'));
-        expect(lines).toEqual(['reasoning efforts: could not read /v1/models on api.anthropic.com; announcing no list for the services it would have filled']);
+        const lines = warn.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith('model capabilities:'));
+        expect(lines).toEqual(['model capabilities: could not read /v1/models on api.anthropic.com; announcing no reasoning efforts or token limits for the services it would have filled']);
         expect(lines[0]).not.toContain('sk-ant-test');
       }
     } finally {
@@ -204,7 +204,7 @@ describe('reasoning efforts from the Models API', () => {
       const provider = await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'model-a,model-b' });
       expect(provider.serviceCapabilities?.['model-a']?.reasoningEfforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
       expect(provider.serviceCapabilities?.['model-b']).toBeUndefined();
-      expect(warn.mock.calls.map((call) => String(call[0]))).toEqual(['reasoning efforts: could not read /v1/models on api.anthropic.com; announcing no list for the services it would have filled']);
+      expect(warn.mock.calls.map((call) => String(call[0]))).toEqual(['model capabilities: could not read /v1/models on api.anthropic.com; announcing no reasoning efforts or token limits for the services it would have filled']);
     } finally {
       warn.mockRestore();
     }
@@ -239,13 +239,77 @@ describe('reasoning efforts from the Models API', () => {
     expect(provider.serviceCapabilities?.['model-a']?.reasoningEfforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
   });
 
-  it('makes no call when every list is configured', async () => {
+  it('makes no call when every list and token limit is configured', async () => {
     const fetchMock = mockFetch(() => json(listing([])));
+    const configured = { reasoningEfforts: ['high'], contextWindow: 200000, maxOutputTokens: 64000 };
     const provider = await startedProvider({
       ANTSEED_ALLOWED_SERVICES: 'model-a',
-      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"model-a":{"reasoningEfforts":["high"]}}',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: JSON.stringify({ 'model-a': configured }),
     });
-    expect(provider.serviceCapabilities?.['model-a']).toEqual({ reasoningEfforts: ['high'] });
+    expect(provider.serviceCapabilities?.['model-a']).toEqual(configured);
     expect(fetchMock).not.toHaveBeenCalled();
+    expect(provider.fillCapabilities).toBeUndefined();
+  });
+});
+
+describe('token limits from the Models API', () => {
+  /** A Models API entry with its documented token limits. */
+  const limited = (id: string, maxInput: unknown, maxTokens: unknown) => ({ ...model(id, allLevels), max_input_tokens: maxInput, max_tokens: maxTokens });
+
+  it('fills the window from max_input_tokens and the output cap from max_tokens, in the same read', async () => {
+    const fetchMock = mockFetch(() => json(listing([limited('model-a', 1_000_000, 128000)])));
+    const provider = await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'alias-a', ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"alias-a":"model-a"}' });
+    expect(provider.serviceCapabilities?.['alias-a']).toEqual({
+      reasoning: true,
+      reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+      contextWindow: 1_000_000,
+      maxOutputTokens: 128000,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads token limits for a service with reasoning false or a configured list', async () => {
+    const fetchMock = mockFetch(() => json(listing([limited('model-a', 200000, 64000)])));
+    const provider = await startedProvider({
+      ANTSEED_ALLOWED_SERVICES: 'off,own',
+      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"off":"model-a","own":"model-a"}',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: JSON.stringify({ off: { reasoning: false }, own: { reasoningEfforts: ['high'] } }),
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(provider.serviceCapabilities?.off).toEqual({ reasoning: false, contextWindow: 200000, maxOutputTokens: 64000 });
+    expect(provider.serviceCapabilities?.own).toEqual({ reasoningEfforts: ['high'], contextWindow: 200000, maxOutputTokens: 64000 });
+  });
+
+  it('keeps the limits the seller configured, and drops an output cap that does not fit its window', async () => {
+    mockFetch(() => json(listing([limited('model-a', 1_000_000, 128000)])));
+    const provider = await startedProvider({
+      ANTSEED_ALLOWED_SERVICES: 'tier,small,capped',
+      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"tier":"model-a","small":"model-a","capped":"model-a"}',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: JSON.stringify({
+        tier: { contextWindow: 272000, reasoningEfforts: ['high'] },
+        small: { contextWindow: 64000, reasoningEfforts: ['high'] },
+        capped: { maxOutputTokens: 8000, reasoningEfforts: ['high'] },
+      }),
+    });
+    expect(provider.serviceCapabilities?.tier).toEqual({ contextWindow: 272000, reasoningEfforts: ['high'], maxOutputTokens: 128000 });
+    expect(provider.serviceCapabilities?.small).toEqual({ contextWindow: 64000, reasoningEfforts: ['high'] });
+    expect(provider.serviceCapabilities?.capped).toEqual({ maxOutputTokens: 8000, reasoningEfforts: ['high'], contextWindow: 1_000_000 });
+  });
+
+  it('fills no limit the API leaves null or gives in another shape', async () => {
+    mockFetch(() => json(listing([limited('nulls', null, null), limited('strings', '200000', '64000'), limited('zero', 0, 1.5)])));
+    const provider = await startedProvider({
+      ANTSEED_ALLOWED_SERVICES: 'nulls,strings,zero',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: JSON.stringify(Object.fromEntries(['nulls', 'strings', 'zero'].map((s) => [s, { reasoning: false }]))),
+    });
+    for (const service of ['nulls', 'strings', 'zero']) expect(provider.serviceCapabilities?.[service], service).toEqual({ reasoning: false });
+  });
+
+  it('reads the limits of a looked-up alias', async () => {
+    mockFetch((url) => (url.pathname === '/v1/models'
+      ? json(listing([]))
+      : json(limited('model-a-20260101', 200000, 32000))));
+    const provider = await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'model-a', ANTSEED_SERVICE_CAPABILITIES_JSON: '{"model-a":{"reasoning":false}}' });
+    expect(provider.serviceCapabilities?.['model-a']).toEqual({ reasoning: false, contextWindow: 200000, maxOutputTokens: 32000 });
   });
 });

@@ -3,10 +3,13 @@ import {
   asJsonObject,
   fetchUpstreamJson,
   fillReasoningCapabilities,
+  fillTokenLimitCapabilities,
   namesReasoningLevel,
   OPENAI_LISTING_PROTOCOLS,
   servicesAwaitingReasoning,
+  servicesAwaitingTokenLimits,
   type UpstreamReasoning,
+  type UpstreamTokenLimits,
   warnUnreadListing,
 } from '@antseed/provider-core';
 
@@ -33,6 +36,24 @@ export function modelEntryReasoning(entry: unknown): UpstreamReasoning | null {
     return { efforts: spec.reasoningEffortOptions, reasons: spec.supportsReasoning === true };
   }
   return null;
+}
+
+/**
+ * Token limits of one entry of Venice's `/models` listing: the window from
+ * `model_spec.availableContextTokens`, else the top-level `context_length` that
+ * mirrors it, and the output cap from `model_spec.maxCompletionTokens` (the upper
+ * bound Venice documents for `max_completion_tokens`). Null for an entry that is
+ * not an object.
+ */
+export function veniceModelTokenLimits(entry: unknown): UpstreamTokenLimits | null {
+  const model = asJsonObject(entry);
+  if (!model) return null;
+  const spec = asJsonObject(model.model_spec);
+  const available = spec?.availableContextTokens;
+  return {
+    contextWindow: available !== undefined && available !== null ? available : model.context_length,
+    maxOutputTokens: spec?.maxCompletionTokens,
+  };
 }
 
 /**
@@ -111,26 +132,36 @@ export function describedProtocols(pathRewrite: Record<string, string> | undefin
 /** The fixed label the log names for the listing, whatever path it was read from. */
 const LISTING_LABEL = 'the model listing';
 
+/** What one start-time read of the upstream's model listing fills. */
+export interface UpstreamListingFill {
+  baseUrl: string;
+  pathRewrite: Record<string, string> | undefined;
+  /** The headers a chat request carries, filtered as the relay filters them. */
+  headers: Record<string, string>;
+  /** Services whose effort list the listing may fill. */
+  reasoningServices: string[];
+  /** Services whose token limits the listing may fill. */
+  tokenLimitServices: string[];
+  /** How this upstream's listing states a model's token limits. */
+  tokenLimitsOf: (entry: unknown) => UpstreamTokenLimits | null;
+  serviceApiProtocols: Record<string, ServiceApiProtocol[]> | undefined;
+  serviceCapabilities: Record<string, ServiceCapabilities>;
+  upstreamModelOf: (service: string) => string;
+}
+
 /**
- * Announce the reasoning efforts of chat services that the seller did not list
- * itself, from the upstream's own model listing, read once at start with the
- * relay's base URL, key and extra headers. Leaves capabilities unchanged when
- * the listing can't be read (and logs one line) or names no reasoning levels,
+ * Announce the reasoning efforts and token limits of chat services that the
+ * seller did not set itself, from the upstream's own model listing, read once at
+ * start with the relay's base URL, key and extra headers. Leaves capabilities
+ * unchanged when the listing can't be read (and logs one line) or names nothing,
  * and makes no request when the listing's path would leave the base URL's origin.
  */
-export async function announceUpstreamReasoning(
-  baseUrl: string,
-  pathRewrite: Record<string, string> | undefined,
-  headers: Record<string, string>,
-  services: string[],
-  serviceApiProtocols: Record<string, ServiceApiProtocol[]> | undefined,
-  serviceCapabilities: Record<string, ServiceCapabilities>,
-  upstreamModelOf: (service: string) => string,
-  fetchImpl: typeof fetch = fetch,
-): Promise<void> {
-  const pending = servicesAwaitingReasoning(services, serviceApiProtocols, serviceCapabilities, OPENAI_LISTING_PROTOCOLS);
-  if (pending.length === 0) return;
-  // Without a listing `describedProtocols` describes nothing, so the plugin sets no fill.
+export async function announceUpstreamCapabilities(fill: UpstreamListingFill, fetchImpl: typeof fetch = fetch): Promise<void> {
+  const { baseUrl, pathRewrite, serviceApiProtocols, serviceCapabilities, upstreamModelOf } = fill;
+  const awaitingReasoning = servicesAwaitingReasoning(fill.reasoningServices, serviceApiProtocols, serviceCapabilities, OPENAI_LISTING_PROTOCOLS);
+  const awaitingLimits = servicesAwaitingTokenLimits(fill.tokenLimitServices, serviceApiProtocols, serviceCapabilities);
+  if (awaitingReasoning.length === 0 && awaitingLimits.length === 0) return;
+  // Without a listing the plugin offers no service to fill, so it sets no fill.
   const path = modelsListingPath(pathRewrite);
   if (path === null) return;
   const url = modelsListingUrl(baseUrl, path);
@@ -138,7 +169,7 @@ export async function announceUpstreamReasoning(
     warnUnreadListing(baseUrl, `${LISTING_LABEL} (its path rewrite is not a path on the base URL)`);
     return;
   }
-  const listing = await fetchUpstreamJson(url, { headers }, fetchImpl);
+  const listing = await fetchUpstreamJson(url, { headers: fill.headers }, fetchImpl);
   if (listing === undefined) {
     warnUnreadListing(baseUrl, LISTING_LABEL);
     return;
@@ -151,7 +182,10 @@ export async function announceUpstreamReasoning(
     const id = asJsonObject(entry)?.id;
     if (typeof id === 'string' && !byId.has(id)) byId.set(id, entry);
   }
-  for (const service of pending) {
+  for (const service of awaitingReasoning) {
     fillReasoningCapabilities(serviceCapabilities, service, modelEntryReasoning(byId.get(upstreamModelOf(service))));
+  }
+  for (const service of awaitingLimits) {
+    fillTokenLimitCapabilities(serviceCapabilities, service, fill.tokenLimitsOf(byId.get(upstreamModelOf(service))));
   }
 }

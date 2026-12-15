@@ -49,6 +49,10 @@ When `antseed seller start` starts the provider, it reads Anthropic's Models API
 
 `reasoning: true` is set when `capabilities.thinking.supported` is true. Nothing is filled for a service with `reasoning: false`. If the listing or a lookup can't be read within 10 seconds, answers with an error or is larger than 4 MiB, the services without an answer keep their configured capabilities, the provider logs one line naming the host and endpoint, and the seller starts normally. Pages read before a failed page still fill their services, and nothing is looked up after a failed listing. The whole read ends after 30 seconds.
 
+### Token limits
+
+The same read fills each service's `capabilities.contextWindow` from its model entry's `max_input_tokens` and `capabilities.maxOutputTokens` from `max_tokens`, also for a service with `reasoning: false` or a configured list. A limit the service config sets is kept, so a configured `contextWindow` can cap a model below its full window. Only positive whole numbers up to 1,000,000,000 are announced, and an output cap larger than the service's window (configured or read) is left out.
+
 ## How It Works
 
 Uses `BaseProvider` and `StaticTokenProvider` from `@antseed/provider-core` to relay requests to `https://api.anthropic.com` with `x-api-key` authentication.

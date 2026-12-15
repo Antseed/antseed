@@ -3,10 +3,14 @@ import {
   asJsonObject,
   fetchUpstreamJson,
   fillReasoningCapabilities,
+  fillTokenLimitCapabilities,
   namesReasoningLevel,
   OPENAI_LISTING_PROTOCOLS,
+  openAiModelEntryTokenLimits,
   servicesAwaitingReasoning,
+  servicesAwaitingTokenLimits,
   type UpstreamReasoning,
+  type UpstreamTokenLimits,
   warnUnreadListing,
 } from '@antseed/provider-core';
 
@@ -36,21 +40,61 @@ export function llamaCppReasoning(props: unknown): UpstreamReasoning | null {
   return { efforts: levels, reasons: namesReasoningLevel(levels) };
 }
 
+/**
+ * Token limits of a llama.cpp server `/props` answer: the context of the slot a
+ * request runs in (`default_generation_settings.n_ctx`), which the server enforces.
+ */
+export function llamaCppTokenLimits(props: unknown): UpstreamTokenLimits | null {
+  const settings = asJsonObject(asJsonObject(props)?.default_generation_settings);
+  return settings ? { contextWindow: settings.n_ctx } : null;
+}
+
+/** A `num_ctx` line of Ollama's `parameters` text (`num_ctx   8192`), or of a Modelfile (`PARAMETER num_ctx 8192`). */
+const NUM_CTX_LINE = /^\s*(?:parameter\s+)?num_ctx\s+(\d+)\s*$/i;
+
+/**
+ * Token limits of an Ollama `/api/show` answer: the window only, and only when the
+ * model's parameters set `num_ctx` (the last such line, as Ollama applies it). Without
+ * one, Ollama runs the model with its own default context, far below the length the
+ * model was trained for, so `model_info`'s `<arch>.context_length` alone is never
+ * announced. It does lower a `num_ctx` above it, as Ollama does when it loads the model.
+ */
+export function ollamaTokenLimits(show: unknown): UpstreamTokenLimits | null {
+  const answer = asJsonObject(show);
+  if (!answer || typeof answer.parameters !== 'string') return null;
+  let numCtx: number | undefined;
+  for (const line of answer.parameters.split(/\r?\n/)) {
+    const match = NUM_CTX_LINE.exec(line);
+    if (match) numCtx = Number(match[1]);
+  }
+  if (numCtx === undefined) return null;
+  const info = asJsonObject(answer.model_info);
+  const architecture = info?.['general.architecture'];
+  const trained = typeof architecture === 'string' ? info?.[`${architecture}.context_length`] : undefined;
+  return { contextWindow: typeof trained === 'number' && Number.isSafeInteger(trained) && trained > 0 && trained < numCtx ? trained : numCtx };
+}
+
 /** Statuses that say a server has no such endpoint, rather than that it failed. */
 const MISSING_ENDPOINT_STATUSES = new Set([404, 405]);
 
+/** What a server says about one model. */
+interface LocalModelInfo {
+  reasoning: UpstreamReasoning | null;
+  tokenLimits: UpstreamTokenLimits | null;
+}
+
 /**
- * The server's reasoning levels for one model; null when both endpoints are missing
- * (a 404 or 405, as on vLLM or SGLang, which publish no levels); `unread` when
- * neither endpoint answered otherwise.
+ * The server's reasoning levels and token limits for one model; `missing` when both
+ * endpoints are missing (a 404 or 405, as on vLLM or SGLang, which publish no levels);
+ * `unread` when neither endpoint answered otherwise.
  */
-async function upstreamReasoning(
+async function upstreamModelInfo(
   base: string,
   model: string,
   headers: Record<string, string>,
   fetchImpl: typeof fetch,
   signal: AbortSignal,
-): Promise<UpstreamReasoning | null | 'unread'> {
+): Promise<LocalModelInfo | 'missing' | 'unread'> {
   let missing = 0;
   const noteMissing: typeof fetch = async (input, init) => {
     const response = await fetchImpl(input, init);
@@ -63,14 +107,45 @@ async function upstreamReasoning(
     { headers, signal },
     noteMissing,
   );
-  if (asJsonObject(asJsonObject(props)?.chat_template_caps)) return llamaCppReasoning(props);
+  const llamaCpp = asJsonObject(props);
+  if (asJsonObject(llamaCpp?.chat_template_caps) || asJsonObject(llamaCpp?.default_generation_settings)) {
+    return { reasoning: llamaCppReasoning(props), tokenLimits: llamaCppTokenLimits(props) };
+  }
   const show = await fetchUpstreamJson(
     `${base}/api/show`,
     { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ model }), signal },
     noteMissing,
   );
-  if (props === undefined && show === undefined) return missing === 2 ? null : 'unread';
-  return ollamaReasoning(show);
+  if (props === undefined && show === undefined) return missing === 2 ? 'missing' : 'unread';
+  return { reasoning: ollamaReasoning(show), tokenLimits: ollamaTokenLimits(show) };
+}
+
+/**
+ * Token limits of the models a server without `/props` or `/api/show` lists at
+ * `/v1/models` (`max_model_len` on vLLM and SGLang), by model id; `missing` when
+ * that endpoint is missing too, `unread` when it failed.
+ */
+async function listedTokenLimits(
+  base: string,
+  headers: Record<string, string>,
+  fetchImpl: typeof fetch,
+  signal: AbortSignal,
+): Promise<Map<string, UpstreamTokenLimits | null> | 'missing' | 'unread'> {
+  let missing = false;
+  const listing = await fetchUpstreamJson(`${base}/v1/models`, { headers, signal }, async (input, init) => {
+    const response = await fetchImpl(input, init);
+    missing = MISSING_ENDPOINT_STATUSES.has(response.status);
+    return response;
+  });
+  if (listing === undefined) return missing ? 'missing' : 'unread';
+  const byId = new Map<string, UpstreamTokenLimits | null>();
+  const entries = asJsonObject(listing)?.data;
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    const id = asJsonObject(entry)?.id;
+    // The first entry of an id wins, as a search of the list would find it.
+    if (typeof id === 'string' && !byId.has(id)) byId.set(id, openAiModelEntryTokenLimits(entry));
+  }
+  return byId;
 }
 
 /** Models asked about at once. */
@@ -79,10 +154,11 @@ const PROBE_CONCURRENCY = 4;
 export const LOCAL_PROBE_DEADLINE_MS = 30_000;
 
 /**
- * Announce the reasoning efforts of services the seller did not list itself, from the local server's own model metadata, read
- * at start with the relay's base URL and key, a few models at a time. The server is recognised by the
- * shape of its answer. The whole read ends after `deadlineMs`. A model without an answer leaves its services
- * unchanged, and one line is logged when the server could not be read.
+ * Announce the reasoning efforts and token limits of services the seller did not set itself, from the local
+ * server's own model metadata, read at start with the relay's base URL and key, a few models at a time. The
+ * server is recognised by the shape of its answer. A server with neither endpoint (vLLM, SGLang) is asked once
+ * for its `/v1/models` listing, for token limits only. The whole read ends after `deadlineMs`. A model without
+ * an answer leaves its services unchanged, and one line is logged when the server could not be read.
  */
 export async function announceLocalReasoning(
   baseUrl: string,
@@ -94,22 +170,35 @@ export async function announceLocalReasoning(
   fetchImpl: typeof fetch = fetch,
   deadlineMs = LOCAL_PROBE_DEADLINE_MS,
 ): Promise<void> {
-  const pending = servicesAwaitingReasoning(services, serviceApiProtocols, serviceCapabilities, OPENAI_LISTING_PROTOCOLS);
-  if (pending.length === 0) return;
+  const awaitingReasoning = servicesAwaitingReasoning(services, serviceApiProtocols, serviceCapabilities, OPENAI_LISTING_PROTOCOLS);
+  const awaitingLimits = servicesAwaitingTokenLimits(services, serviceApiProtocols, serviceCapabilities);
+  if (awaitingReasoning.length === 0 && awaitingLimits.length === 0) return;
   const base = baseUrl.replace(/\/+$/, '');
   const signal = AbortSignal.timeout(deadlineMs);
-  const models = [...new Set(pending.map(upstreamModelOf))];
-  const found = new Map<string, UpstreamReasoning | null>();
-  let unread = false;
+  const models = [...new Set([...awaitingReasoning, ...awaitingLimits].map(upstreamModelOf))];
+  const found = new Map<string, LocalModelInfo>();
+  const unlisted = new Set<string>(); // models of a server with neither endpoint
+  const unread = new Set<string>(); // fixed labels of the endpoints that failed
   const probe = async () => {
     for (let model = models.shift(); model !== undefined; model = models.shift()) {
-      const reasoning = signal.aborted ? 'unread' : await upstreamReasoning(base, model, headers, fetchImpl, signal).catch(() => 'unread' as const);
-      if (reasoning === 'unread') unread = true;
-      else found.set(model, reasoning);
+      const info = signal.aborted ? 'unread' : await upstreamModelInfo(base, model, headers, fetchImpl, signal).catch(() => 'unread' as const);
+      if (info === 'unread') unread.add('/props or /api/show');
+      else if (info === 'missing') unlisted.add(model);
+      else found.set(model, info);
     }
   };
   await Promise.all(Array.from({ length: Math.min(PROBE_CONCURRENCY, models.length) }, probe));
-  for (const service of pending) fillReasoningCapabilities(serviceCapabilities, service, found.get(upstreamModelOf(service)));
+  let listed: Map<string, UpstreamTokenLimits | null> | undefined;
+  if (awaitingLimits.some((service) => unlisted.has(upstreamModelOf(service))) && !signal.aborted) {
+    const answer = await listedTokenLimits(base, headers, fetchImpl, signal).catch(() => 'unread' as const);
+    if (answer === 'unread') unread.add('/v1/models');
+    else if (answer !== 'missing') listed = answer;
+  }
+  for (const service of awaitingReasoning) fillReasoningCapabilities(serviceCapabilities, service, found.get(upstreamModelOf(service))?.reasoning);
+  for (const service of awaitingLimits) {
+    const model = upstreamModelOf(service);
+    fillTokenLimitCapabilities(serviceCapabilities, service, found.has(model) ? found.get(model)?.tokenLimits : listed?.get(model));
+  }
   // One line for the server, however many models it could not answer for.
-  if (unread) warnUnreadListing(base, '/props or /api/show');
+  if (unread.size > 0) warnUnreadListing(base, [...unread].join(' and '));
 }

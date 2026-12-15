@@ -146,4 +146,36 @@ describe('same-name providers whose upstreams fill capabilities differently', ()
     assert.deepEqual(plain.serviceCapabilities, configured)
     assert.throws(() => assertSameNameUpstreamsAgree([frozen, plain]), /sharing the name "openai" offer "m"/)
   })
+
+  it('reconciles token limits filled differently, keeping limits that agree and the configured caps', async () => {
+    // A seller's tier cap on `m`; `other` is left for the upstreams to fill.
+    const configured = { m: { contextWindow: 272000 } }
+    // Both upstreams report the same output cap for `m`; for `other` one reports a 1M window, the other a 128k one.
+    const a = makeProvider('openai', structuredClone(configured), (caps) => {
+      caps.m = { ...caps.m, maxOutputTokens: 128000 }
+      caps.other = { contextWindow: 1_000_000, maxOutputTokens: 128000 }
+    })
+    const b = makeProvider('openai', structuredClone(configured), (caps) => {
+      caps.m = { ...caps.m, maxOutputTokens: 128000 }
+      caps.other = { contextWindow: 128000, maxOutputTokens: 128000 }
+    })
+    const { warnings } = await startProviders([a, b])
+    assert.equal(warnings.length, 1)
+    assert.match(warnings[0]!, /^Providers named "openai" read different capabilities from their upstreams for other;/)
+    for (const provider of [a, b]) {
+      assert.deepEqual(provider.serviceCapabilities, { m: { contextWindow: 272000, maxOutputTokens: 128000 } })
+    }
+    assert.doesNotThrow(() => assertSameNameUpstreamsAgree([a, b]))
+  })
+
+  it('puts back a configured window when only one upstream fills the output cap', async () => {
+    const configured = { m: { contextWindow: 64000 } }
+    const a = makeProvider('local-llm', structuredClone(configured), (caps) => { caps.m = { ...caps.m, maxOutputTokens: 8000 } })
+    const b = makeProvider('local-llm', structuredClone(configured), () => {})
+    const { warnings } = await startProviders([a, b])
+    assert.equal(warnings.length, 1)
+    assert.deepEqual(a.serviceCapabilities, configured)
+    assert.deepEqual(b.serviceCapabilities, configured)
+    assert.doesNotThrow(() => assertSameNameUpstreamsAgree([a, b]))
+  })
 })

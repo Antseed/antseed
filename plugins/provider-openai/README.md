@@ -109,6 +109,16 @@ When `antseed seller start` starts the provider, it reads the upstream's model l
 
 `reasoning: true` is set when the listed levels include one other than `none` (on Venice, when the entry's `supportsReasoning` is true). Nothing is filled for a service with `reasoning: false`, and a list with any label that breaks the label rule fills nothing. A filled list is exactly what the upstream publishes, so it may lack `none`. If the list can't be read within 10 seconds, answers with an error or is larger than 4 MiB, the capabilities stay as configured, the provider logs one line naming the host, and the seller starts normally. OpenRouter's catalogue is not read: it lists levels per model (`reasoning.supported_efforts`) but not per host, and the host that serves a request may accept others. The list describes the main upstream's model only, so nothing is filled for a service a fallback upstream may serve, or for any service when `OPENAI_BODY_INJECT_JSON` sets `model`. Nor is a service that offers a format whose effort field the injection sets (`reasoning_effort` on Chat Completions, `reasoning.effort` on Responses), Chat Completions when the injection turns Venice's thinking off (`venice_parameters.disable_thinking: true`), or Responses on a path other than the one next to the listing (`/v3/models` with `/v3/responses`).
 
+### Token limits
+
+The same read fills each text service's `capabilities.contextWindow` and `capabilities.maxOutputTokens`, unless the service config sets them. The window and output cap belong to the model, so they are filled whatever the service's formats (including `anthropic-messages`), its `reasoning` setting or what the body injection sets for reasoning or thinking. Only fields that name a limit without doubt are read:
+
+- **generic:** the window from `context_length`, else `context_window`, else `max_model_len` (vLLM, SGLang); the output cap from `max_completion_tokens`, else `max_output_tokens`. A bare `max_tokens` is never read, since some servers use it for the whole window.
+- **Venice:** the window from `model_spec.availableContextTokens`, else `context_length`; the output cap from `model_spec.maxCompletionTokens`.
+- **OpenRouter:** nothing. Its catalogue gives each model's largest window across its hosts, and the host that serves a request can enforce a smaller one.
+
+Nothing is filled for a service a fallback upstream may serve (it may have a smaller window), when `OPENAI_BODY_INJECT_JSON` sets `model`, or when there is no listing to read. Only positive whole numbers up to 1,000,000,000 are announced, and an output cap larger than the service's window (configured or read) is left out, so a configured `contextWindow` can cap a model below its full window.
+
 ## How It Works
 
 Uses `BaseProvider` and `StaticTokenProvider` from `@antseed/provider-core` to relay requests to OpenAI-compatible APIs with `Authorization: Bearer` authentication. Venice image edits use a provider-local native endpoint adapter while preserving the same Antseed request, routing, metering, and payment flow.

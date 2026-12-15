@@ -15,14 +15,16 @@ import {
   parseServiceAliasMap,
   parseServicePricingJson,
   OPENAI_LISTING_PROTOCOLS,
+  openAiModelEntryTokenLimits,
   servicesAwaitingReasoning,
+  servicesAwaitingTokenLimits,
   stripRelayRequestHeaders,
   upstreamModelOf,
 } from '@antseed/provider-core';
 import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
 import { VeniceImageEditProvider } from './venice-image-edit.js';
 import { announceVeniceSpeechVoices, withSpeechServiceCapabilityDefaults } from './speech.js';
-import { announceUpstreamReasoning, describedProtocols } from './reasoning.js';
+import { announceUpstreamCapabilities, describedProtocols, modelsListingPath, veniceModelTokenLimits } from './reasoning.js';
 
 const SPECIAL_OPENAI_COMPAT_PROVIDERS = ['openrouter', 'venice'] as const;
 type OpenAiCompatFlavor = 'generic' | (typeof SPECIAL_OPENAI_COMPAT_PROVIDERS)[number];
@@ -318,22 +320,37 @@ const plugin: AntseedProviderPlugin = {
     // so its catalogue is not read.
     const fillsReasoning = (flavor === 'generic' || flavor === 'venice')
       && servicesAwaitingReasoning(reasoningServices, serviceApiProtocols, configuredCapabilities, OPENAI_LISTING_PROTOCOLS).length > 0;
+    // A model's window and output cap hold whatever the format, effort or thinking switch, so token limits are read
+    // for every text service unless there is no listing, the injection replaces the model, or a fallback upstream
+    // (which may have a smaller window) may serve the service. OpenRouter's catalogue gives each model's largest
+    // window across its hosts, and the host a request is routed to can enforce a smaller one, so it is not read.
+    const tokenLimitsOf = flavor === 'venice' ? veniceModelTokenLimits : flavor === 'generic' ? openAiModelEntryTokenLimits : undefined;
+    const tokenLimitServices = tokenLimitsOf && modelsListingPath(pathRewrite) !== null && !Object.hasOwn(bodyInject, 'model')
+      ? servicesAwaitingTokenLimits(
+          allowedServices.filter((service) => !fallbackUpstreams?.some((fallback) => fallbackServesService(fallback, service))),
+          serviceApiProtocols,
+          configuredCapabilities,
+        )
+      : [];
+    const fills = fillsReasoning || tokenLimitServices.length > 0;
     // Filled in place by `fillCapabilities`, so the provider holds the object even when the seller configured none.
-    const serviceCapabilities = configuredCapabilities ?? (fillsReasoning ? {} : undefined);
+    const serviceCapabilities = configuredCapabilities ?? (fills ? {} : undefined);
 
     const modelOf = upstreamModelOf(serviceRewriteMap);
-    // Upstreams that list each model's reasoning levels (by response shape) fill the lists the seller left unset.
-    const fillReasoning = fillsReasoning && serviceCapabilities
-      ? () => announceUpstreamReasoning(
+    // Upstreams that list each model's reasoning levels or token limits (by response shape) fill what the seller left unset.
+    const fillFromListing = fills && serviceCapabilities
+      ? () => announceUpstreamCapabilities({
           baseUrl,
           pathRewrite,
           // The headers a chat request carries, in the relay's order (extra headers after the key), filtered as the relay filters them.
-          stripRelayRequestHeaders({ authorization: `Bearer ${apiKey}`, ...extraHeaders }, { stripHeaderPrefixes: effectiveStripHeaderPrefixes }),
-          reasoningServices,
+          headers: stripRelayRequestHeaders({ authorization: `Bearer ${apiKey}`, ...extraHeaders }, { stripHeaderPrefixes: effectiveStripHeaderPrefixes }),
+          reasoningServices: fillsReasoning ? reasoningServices : [],
+          tokenLimitServices,
+          tokenLimitsOf: tokenLimitsOf ?? (() => null),
           serviceApiProtocols,
           serviceCapabilities,
-          modelOf,
-        )
+          upstreamModelOf: modelOf,
+        })
       : undefined;
 
     const baseProvider = new BaseProvider({
@@ -344,7 +361,7 @@ const plugin: AntseedProviderPlugin = {
       ...(serviceUnitBillingModels ? { serviceUnitBillingModels } : {}),
       ...(serviceCapabilities ? { serviceCapabilities } : {}),
       // The host calls it after `init()`, when it can reconcile same-name providers (`Provider.fillCapabilities`).
-      fillCapabilities: fillReasoning,
+      fillCapabilities: fillFromListing,
       relay: {
         baseUrl,
         authHeaderName: 'authorization',

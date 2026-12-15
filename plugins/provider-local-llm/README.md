@@ -48,6 +48,16 @@ When `antseed seller start` starts the provider, it asks the local server which 
 
 `reasoning: true` is set when the server says the model reasons. Nothing is filled for a service with `reasoning: false`, and a list with any label that breaks the label rule fills nothing. A filled list is exactly what the server publishes, so it may lack `none`. It asks about four models at a time, each call waits at most 10 seconds, and the whole read ends after 30 seconds, so a server that does not answer holds the start for at most 30 seconds. If the server answers with an error or more than 4 MiB, or not at all, the services without an answer keep their configured capabilities, the provider logs one line naming the host, and the seller starts normally. A server that has neither endpoint (it answers both with 404 or 405, as vLLM and SGLang do) publishes no levels: nothing is filled and nothing is logged.
 
+### Token limits
+
+The same answers fill each service's `capabilities.contextWindow`, unless the service config sets one, also for a service with `reasoning: false`:
+
+- **llama.cpp server:** `default_generation_settings.n_ctx` from `/props`, the context of the slot a request runs in.
+- **Ollama:** only a `num_ctx` the model's parameters set (`PARAMETER num_ctx` in its Modelfile; the last one wins), lowered to the model's trained length when it is larger, as Ollama does. Without one, Ollama runs the model with its own default context, so nothing is filled: the trained length in `model_info` is not what a request gets.
+- **vLLM, SGLang** (a server that answers both endpoints above with 404 or 405): `GET /v1/models`, read once, within the same 30 seconds. Each model's `context_length`, `context_window` or `max_model_len` fills the window, and `max_completion_tokens` or `max_output_tokens` the output cap. A missing listing is not logged; a failed one is.
+
+Only positive whole numbers up to 1,000,000,000 are announced, and an output cap larger than the service's window is left out. Set `contextWindow` yourself when the server runs with a context it does not publish.
+
 ## How It Works
 
 Relays requests to a local LLM server. Pricing defaults to 0 (free) since you're running your own hardware. The CLI sets the plugin's concurrency from `seller.maxConcurrentBuyers`, which defaults to 50, so lower it with `antseed seller settings set --max-buyers 1` (or another number your hardware can handle) to avoid overloading local inference. The plugin's own default of 1 applies only when you load it outside the CLI.

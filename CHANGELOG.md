@@ -9,6 +9,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Added
 
 - Website: the brand kit now includes the green-on-black ANTS token icon.
+- Sellers: the `openai`, `anthropic` and `local-llm` plugins announce each text service's `contextWindow` and `maxOutputTokens` from the model metadata they already read at start (Anthropic's `max_input_tokens` and `max_tokens`; `context_length`, `context_window`, `max_model_len`, `max_completion_tokens` or `max_output_tokens` on OpenAI-compatible listings; Venice's `availableContextTokens` and `maxCompletionTokens`; llama.cpp's slot `n_ctx`; an explicit Ollama `num_ctx`; vLLM's and SGLang's `max_model_len`), unless the seller configured them. OpenRouter, services a fallback upstream may serve and output caps larger than the window are left out. The start-up log line for an upstream it could not read now begins `model capabilities:`.
 
 ### Changed
 
