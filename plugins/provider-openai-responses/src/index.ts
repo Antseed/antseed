@@ -11,7 +11,7 @@ import type {
   TokenProvider,
   TokenProviderState,
 } from '@antseed/node';
-import { isStreamErrorType, parseJsonObject, parseSseBlock } from '@antseed/api-adapter';
+import { SseBlockScanner, isStreamErrorType, parseJsonObject, parseSseBlock } from '@antseed/api-adapter';
 import {
   BaseProvider,
   DEFAULT_HTTP_TIMEOUT_MS,
@@ -492,17 +492,19 @@ function collapseResponsesSseResponse(
   response: SerializedHttpResponse,
   movedInstructions?: string,
 ): SerializedHttpResponse {
+  // An upstream failure keeps its own status and body, and a 204 or 205 carries no body.
+  const { statusCode } = response;
+  if (statusCode < 200 || statusCode >= 300 || statusCode === 204 || statusCode === 205) {
+    return response;
+  }
   const text = new TextDecoder().decode(response.body);
   let result = parseResponsesSse(text);
   if (!result) {
-    // The request asks for `text/event-stream`, so the relay and the seller
-    // treat a 2xx answer without a content type as a stream too. A 204 or 205
-    // carries no body.
     const contentType = getHeader(response.headers, 'content-type').trim().toLowerCase();
-    const isSseSuccess = response.statusCode >= 200 && response.statusCode < 300
-      && response.statusCode !== 204 && response.statusCode !== 205
-      && (contentType ? contentType.includes('text/event-stream') : !parseJsonObject(text));
-    if (!isSseSuccess) {
+    // The request asks for `text/event-stream`, so the relay and the seller
+    // treat a 2xx answer without a content type as a stream too.
+    const isSse = contentType ? contentType.includes('text/event-stream') : !parseJsonObject(text);
+    if (!isSse) {
       return response;
     }
     // A 2xx stream that closed without a terminal event is a truncated answer.
@@ -523,20 +525,36 @@ function collapseResponsesSseResponse(
   };
 }
 
-const COLLAPSED_SSE_EVENTS = new Set([
-  'response.completed',
+function isCollapsibleEvent(event: string): boolean {
   // `response.incomplete` ends a stream that hit `max_output_tokens`; it carries
   // the partial answer like `response.completed`.
-  'response.incomplete',
-  'response.output_item.done',
-]);
-
-function isCollapsibleEvent(event: string): boolean {
-  return COLLAPSED_SSE_EVENTS.has(event) || isStreamErrorType(event);
+  return event === 'response.completed'
+    || event === 'response.incomplete'
+    || event === 'response.output_item.done'
+    || isStreamErrorType(event);
 }
 
 function streamFailure(payload: Record<string, unknown>): { body: Record<string, unknown>; statusCode: number } {
-  return { body: normalizeUpstreamStreamError(payload), statusCode: 502 };
+  const error = asJsonObject(payload.error) ?? {};
+  const message = typeof error.message === 'string'
+    ? error.message
+    : (typeof payload.message === 'string' ? payload.message : 'Responses stream failed');
+  const type = typeof error.type === 'string'
+    ? error.type
+    : (typeof payload.type === 'string' ? payload.type : 'api_error');
+  // A standard Responses `error` event puts `code` and `param` at the top level.
+  return {
+    body: {
+      error: {
+        ...(payload.code !== undefined && { code: payload.code }),
+        ...(payload.param !== undefined && { param: payload.param }),
+        ...error,
+        type,
+        message,
+      },
+    },
+    statusCode: 502,
+  };
 }
 
 function parseResponsesSse(text: string): { body: Record<string, unknown>; statusCode?: number } | null {
@@ -544,22 +562,21 @@ function parseResponsesSse(text: string): { body: Record<string, unknown>; statu
   const outputItems = new Map<number, Record<string, unknown>>();
 
   // SSE lines end in LF, CRLF or a lone CR, and a blank line ends an event.
-  // What follows the last blank line is an unfinished event, so it is dropped.
-  for (const block of text.replace(/\r\n?/g, '\n').split('\n\n').slice(0, -1)) {
+  const scanner = new SseBlockScanner();
+  // Don't flush: an event without its terminating blank line is incomplete.
+  for (const block of scanner.push(text.replace(/\r\n?/g, '\n'))) {
     const frame = parseSseBlock(block);
     if (!frame) continue;
     let event = frame.event?.trim() ?? '';
     if (event !== '' && !isCollapsibleEvent(event)) continue;
 
     const data = frame.data.trim();
-    if (!data || data === '[DONE]') continue;
-
     const parsed = parseJsonObject(data);
     if (!parsed) {
       // The relay reports a stream cut mid-body (a timeout, a reset) as an
-      // `error` event whose data is plain text.
-      if (event === 'error') {
-        return streamFailure({ message: data });
+      // `error` event whose data is plain text, and an empty failure still fails.
+      if (isStreamErrorType(event)) {
+        return streamFailure(data ? { message: data } : {});
       }
       continue;
     }
@@ -588,7 +605,7 @@ function parseResponsesSse(text: string): { body: Record<string, unknown>; statu
     const body = asJsonObject(parsed.response);
     if (body) {
       if (outputItems.size > 0 && (!Array.isArray(body.output) || body.output.length === 0)) {
-        const output = [...outputItems.entries()]
+        const output = [...outputItems]
           .sort(([a], [b]) => a - b)
           .map(([, item]) => item);
         return { body: { ...body, output } };
@@ -602,28 +619,6 @@ function parseResponsesSse(text: string): { body: Record<string, unknown>; statu
   }
 
   return null;
-}
-
-function normalizeUpstreamStreamError(payload: Record<string, unknown>): Record<string, unknown> {
-  const error = asJsonObject(payload.error) ?? {};
-  const message = typeof error.message === 'string'
-    ? error.message
-    : (typeof payload.message === 'string' ? payload.message : 'Responses stream failed');
-  const type = typeof error.type === 'string'
-    ? error.type
-    : (typeof payload.type === 'string' ? payload.type : 'api_error');
-  // A standard Responses `error` event puts `code` and `param` at the top level.
-  const code = 'code' in error ? error.code : payload.code;
-  const param = 'param' in error ? error.param : payload.param;
-  return {
-    error: {
-      ...error,
-      type,
-      message,
-      ...(code !== undefined && { code }),
-      ...(param !== undefined && { param }),
-    },
-  };
 }
 
 function toRelayPath(path: string): string | null {
