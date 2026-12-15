@@ -15,6 +15,7 @@ import { parseJsonObject, parseSseBlock } from '@antseed/api-adapter';
 import {
   BaseProvider,
   DEFAULT_HTTP_TIMEOUT_MS,
+  asJsonObject,
   buildServiceApiProtocols,
   getHeader,
   parseCsv,
@@ -491,9 +492,19 @@ function collapseResponsesSseResponse(
   response: SerializedHttpResponse,
   movedInstructions?: string,
 ): SerializedHttpResponse {
-  const result = parseResponsesSse(new TextDecoder().decode(response.body));
+  const text = new TextDecoder().decode(response.body);
+  let result = parseResponsesSse(text);
   if (!result) {
-    return response;
+    // The request asks for `text/event-stream`, so the relay and the seller
+    // treat a 2xx answer without a content type as a stream too.
+    const contentType = getHeader(response.headers, 'content-type').trim().toLowerCase();
+    const isSseSuccess = response.statusCode >= 200 && response.statusCode < 300
+      && (contentType ? contentType.includes('text/event-stream') : !parseJsonObject(text));
+    if (!isSseSuccess) {
+      return response;
+    }
+    // A 2xx stream that closed without a terminal event is a truncated answer.
+    result = { body: normalizeUpstreamStreamError({ message: 'Responses stream ended before completion' }), statusCode: 502 };
   }
   const body = movedInstructions !== undefined && result.statusCode === undefined
     ? withInstructions(result.body, movedInstructions)
@@ -550,11 +561,10 @@ function parseResponsesSse(text: string): { body: Record<string, unknown>; statu
     }
 
     if (event === 'response.output_item.done') {
-      const item = parsed.item;
+      const item = asJsonObject(parsed.item);
       const outputIndex = parsed.output_index;
-      if (typeof outputIndex === 'number' && Number.isInteger(outputIndex) && outputIndex >= 0
-        && item && typeof item === 'object' && !Array.isArray(item)) {
-        outputItems.set(outputIndex, item as Record<string, unknown>);
+      if (typeof outputIndex === 'number' && Number.isInteger(outputIndex) && outputIndex >= 0 && item) {
+        outputItems.set(outputIndex, item);
       }
       continue;
     }
@@ -563,10 +573,7 @@ function parseResponsesSse(text: string): { body: Record<string, unknown>; statu
       return { body: normalizeUpstreamStreamError(parsed), statusCode: 502 };
     }
 
-    const nested = parsed.response;
-    const body = nested && typeof nested === 'object' && !Array.isArray(nested)
-      ? nested as Record<string, unknown>
-      : undefined;
+    const body = asJsonObject(parsed.response);
     if (event === 'response.failed') {
       return { body: normalizeUpstreamStreamError(body ?? parsed), statusCode: 502 };
     }
@@ -590,9 +597,7 @@ function parseResponsesSse(text: string): { body: Record<string, unknown>; statu
 }
 
 function normalizeUpstreamStreamError(payload: Record<string, unknown>): Record<string, unknown> {
-  const error = payload.error && typeof payload.error === 'object' && !Array.isArray(payload.error)
-    ? payload.error as Record<string, unknown>
-    : {};
+  const error = asJsonObject(payload.error) ?? {};
   const message = typeof error.message === 'string'
     ? error.message
     : (typeof payload.message === 'string' ? payload.message : 'Responses stream failed');
