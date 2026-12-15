@@ -2,7 +2,7 @@ import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 
-import { bufferedSseAnswer, openAIErrorStatus } from '@antseed/api-adapter';
+import { bufferedSseAnswer, openAIErrorStatus, replaceSseDataLines } from '@antseed/api-adapter';
 import type {
   AntseedProviderPlugin,
   Provider,
@@ -400,24 +400,16 @@ function withInstructions(body: Record<string, unknown>, instructions: string): 
 function restoreInstructionsInSseEvent(block: string, instructions: string): string {
   const eol = /\r\n|\r|\n/.exec(block)?.[0] ?? '\n';
   const lines = block.split(/\r\n|\r|\n/);
-  const dataIndexes = lines.flatMap((line, index) => (line.startsWith('data:') ? [index] : []));
-  if (dataIndexes.length === 0) return block;
-  const data = dataIndexes.map((index) => lines[index]!.slice('data:'.length).replace(/^ /, '')).join('\n');
+  const dataLines = lines.filter((line) => line.startsWith('data:'));
+  if (dataLines.length === 0) return block;
+  const data = dataLines.map((line) => line.slice('data:'.length).replace(/^ /, '')).join('\n');
   try {
     const parsed = JSON.parse(data) as Record<string, unknown>;
     const nested = parsed.response;
     if (!nested || typeof nested !== 'object' || Array.isArray(nested)) return block;
     const restored = withInstructions(nested as Record<string, unknown>, instructions);
     if (restored === nested) return block;
-    // The rewritten JSON goes on the first data line; the event's other fields keep their place.
-    const dataLines = new Set(dataIndexes);
-    const first = dataIndexes[0]!;
-    return lines
-      .flatMap((line, index) => {
-        if (index === first) return [`data: ${JSON.stringify({ ...parsed, response: restored })}`];
-        return dataLines.has(index) ? [] : [line];
-      })
-      .join(eol);
+    return replaceSseDataLines(lines, JSON.stringify({ ...parsed, response: restored })).join(eol);
   } catch {
     return block;
   }
@@ -491,8 +483,9 @@ function collapseResponsesSseResponse(
   response: SerializedHttpResponse,
   movedInstructions?: string,
 ): SerializedHttpResponse {
-  // The blank line ends a last event the upstream left open.
-  const answer = bufferedSseAnswer('openai-responses', `${new TextDecoder().decode(response.body)}\n\n`);
+  const text = new TextDecoder().decode(response.body);
+  // The blank line ends a last event the upstream left open; one cut mid-data is ignored instead.
+  const answer = bufferedSseAnswer('openai-responses', `${text}\n\n`) ?? bufferedSseAnswer('openai-responses', text);
   if (!answer) return response;
   // A job still queued or in progress is a Response too: the client reads its ID from the JSON.
   const failed = answer.type === 'error' || answer.status === 'failed' || answer.status === 'cancelled';
@@ -500,8 +493,10 @@ function collapseResponsesSseResponse(
   const body = error ?? (movedInstructions === undefined ? answer : withInstructions(answer, movedInstructions));
   return {
     ...response,
-    // A request error or rate limit keeps the status a JSON reply would have had.
-    statusCode: error ? openAIErrorStatus(error.error) : response.statusCode,
+    // A failure inside a 2xx stream gets the status a JSON reply would have had; an explicit HTTP error keeps its own.
+    statusCode: error && response.statusCode >= 200 && response.statusCode < 300
+      ? openAIErrorStatus(error.error)
+      : response.statusCode,
     headers: {
       ...response.headers,
       'content-type': 'application/json',

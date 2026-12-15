@@ -9,7 +9,16 @@
  * A stream is read once, as it arrives, by `SseStreamTracker`, in memory that
  * does not grow with the stream: every check of a stream reads its summary.
  */
-import { isPendingResponsesBody, isPendingResponsesJob, isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter'
+import {
+  isPendingResponsesBody,
+  isPendingResponsesJob,
+  isResponsesJobSnapshotEvent,
+  isResponsesTerminalEvent,
+  isStreamError,
+  isStreamErrorType,
+  parseJsonObject,
+  SseLineScanner,
+} from '@antseed/api-adapter'
 import type { FinishReason } from '../telemetry/buyer.js'
 
 type Json = Record<string, unknown>
@@ -219,7 +228,6 @@ class ChatChoices {
 
 /** Event types of an Anthropic message stream: one of them makes the stream recognised, even with no content block in it. */
 const ANTHROPIC_STREAM_EVENTS = new Set(['message_start', 'message_delta', 'message_stop', 'content_block_start', 'content_block_delta', 'content_block_stop'])
-const RESPONSES_TERMINAL_EVENTS = new Set(['response.completed', 'response.incomplete', 'response.failed', 'response.cancelled'])
 
 /**
  * The type an event has from its `event:` line, when its data leaves its own
@@ -615,7 +623,10 @@ export class SseStreamTracker {
   private consumePendingEvent(name: string, closed: boolean): void {
     const pending = this.readPendingData()
     // A terminal event with no readable data still ends any job an earlier event accepted.
-    if (pending?.kind !== 'json' && RESPONSES_TERMINAL_EVENTS.has(typeFromEventName(name) ?? '')) this.acceptedJob = false
+    if (pending?.kind !== 'json' && isResponsesTerminalEvent(typeFromEventName(name))) this.acceptedJob = false
+    // Broken data of a whole Responses event leaves nothing after it readable in order, not even a job queued before it.
+    if (closed && pending === null && this.data.text.trim() !== '' && !this.lines?.parsedAny
+      && (name === '' || name === 'message' || name.startsWith('response.'))) this.acceptedJob = false
     if (pending?.kind === 'json') {
       if (isStreamError(pending.event)) this.hasError = true
       const event = typedEvent(pending.event, name)
@@ -720,7 +731,7 @@ export class SseStreamTracker {
   /** The Responses job one parsed event accepts or ends. */
   private trackJob(event: Json): void {
     const type = event['type']
-    if (type === 'response.created' || type === 'response.queued' || type === 'response.in_progress') {
+    if (isResponsesJobSnapshotEvent(type)) {
       const response = asObject(event['response']) ?? {}
       const id = response['id']
       // Another response's events end the job an earlier one accepted.
@@ -734,7 +745,7 @@ export class SseStreamTracker {
         this.content.recognised = true
       }
     }
-    if (typeof type === 'string' && RESPONSES_TERMINAL_EVENTS.has(type)) this.acceptedJob = false
+    if (isResponsesTerminalEvent(type)) this.acceptedJob = false
     // An error the event or its response carries, even as plain text, fails the stream and so ends any job it accepted.
     if (Boolean(event['error']) || Boolean(asObject(event['response'])?.['error'])) this.hasError = true
   }

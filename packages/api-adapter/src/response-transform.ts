@@ -91,6 +91,12 @@ export function transformResponseWithOutcome(
   const text = decoder.decode(response.body);
   const success = response.statusCode >= 200 && response.statusCode < 300;
   const parsed = parseJsonObject(text) ?? (success ? bufferedSseAnswer(options.from, text) : null);
+  if (response.statusCode >= 400) {
+    // The status rule for an overloaded upstream needs no body; the others read its error.
+    const statusCode = mapRelayedErrorStatus(response.statusCode, parsed?.error, options);
+    const mapped = statusCode === response.statusCode ? response : { ...response, statusCode };
+    return { response: parsed ? transformErrorResponse(mapped, parsed, options) : mapped };
+  }
   if (!parsed) {
     return success
       ? failedAnswer(response, options, { message: 'The upstream returned an unreadable or unfinished answer' })
@@ -99,9 +105,6 @@ export function transformResponseWithOutcome(
   if (success) {
     const failure = bufferedFailure(parsed, options.from);
     if (failure) return failedAnswer(response, options, failure);
-  } else if (response.statusCode >= 400) {
-    const statusCode = mapRelayedErrorStatus(response.statusCode, parsed.error, options);
-    return { response: transformErrorResponse({ ...response, statusCode }, parsed, options) };
   }
 
   const normalized = normalize(parsed, {
@@ -109,25 +112,8 @@ export function transformResponseWithOutcome(
     model: options.fallbackModel ?? 'unknown',
     requestedModel: options.fallbackModel ?? null,
   });
-  if (success) {
-    const cut = normalized.incomplete || isCutStopReason(normalized.stopReason);
-    for (const item of normalized.output) {
-      if (item.type !== 'function_call') continue;
-      if (toolArgumentsObject(item.arguments)) {
-        // Chat and Messages leave out an unfinished call and Responses marks it incomplete, so only
-        // a call to execute needs its name.
-        if (isUnfinishedCall(normalized, item) || isNonEmptyString(item.name)) continue;
-        return failedAnswer(response, options, { message: 'The upstream sent a tool call without a name' });
-      }
-      // A cut answer may stop mid-object in any call still being written (parallel calls can
-      // interleave): that call is unfinished. A whole JSON value that is no object, other text,
-      // or a call the upstream marked completed is broken.
-      if (!cut || item.status === 'completed' || !isTruncatedJsonObjectPrefix(item.arguments)) {
-        return failedAnswer(response, options, { message: 'The upstream returned invalid tool arguments' });
-      }
-      item.status = 'incomplete';
-    }
-  }
+  const toolFailure = success ? validateBufferedToolCalls(normalized) : null;
+  if (toolFailure) return failedAnswer(response, options, toolFailure);
   const { reasoning: _reasoning, reasoningModel: _reasoningModel, ...withoutReasoning } = normalized;
   const canonical: CanonicalLlmResponse = options.includeReasoning === true ? normalized : withoutReasoning;
   const body = render(canonical);
@@ -196,6 +182,31 @@ function mapRelayedErrorStatus(statusCode: number, error: unknown, options: Serv
   // A seller that collapses a failed Responses stream into JSON sends every failure as a 502, a bad request included.
   if (statusCode === 502 && options.from === 'openai-responses') return openAIErrorStatus(error);
   return statusCode;
+}
+
+/**
+ * The first broken tool call of a 2xx answer, or null. A call a cut answer was still writing, its
+ * arguments a valid prefix of an object, is marked incomplete instead.
+ */
+function validateBufferedToolCalls(response: CanonicalLlmResponse): BufferedFailure | null {
+  const cut = response.incomplete || isCutStopReason(response.stopReason);
+  for (const item of response.output) {
+    if (item.type !== 'function_call') continue;
+    if (toolArgumentsObject(item.arguments)) {
+      // Chat and Messages leave out an unfinished call and Responses marks it incomplete, so only
+      // a call to execute needs its name.
+      if (isUnfinishedCall(response, item) || isNonEmptyString(item.name)) continue;
+      return { message: 'The upstream sent a tool call without a name' };
+    }
+    // A cut answer may stop mid-object in any call still being written (parallel calls can
+    // interleave): that call is unfinished. A whole JSON value that is no object, other text,
+    // or a call the upstream marked completed is broken.
+    if (!cut || item.status === 'completed' || !isTruncatedJsonObjectPrefix(item.arguments)) {
+      return { message: 'The upstream returned invalid tool arguments' };
+    }
+    item.status = 'incomplete';
+  }
+  return null;
 }
 
 /** Validate the source envelope before normalization defaults missing lists to empty answers. */

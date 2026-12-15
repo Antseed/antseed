@@ -701,7 +701,8 @@ export function chatReasoningText(message: Record<string, unknown>): string {
   return isEncryptedReasoning(message, field) ? '' : field;
 }
 
-function chatReasoningField(message: Record<string, unknown>): string {
+/** The reasoning field a Chat message or delta uses: `reasoning_content` when it holds text, else `reasoning`. */
+export function chatReasoningField(message: Record<string, unknown>): string {
   if (typeof message.reasoning_content === 'string' && message.reasoning_content.length > 0) return message.reasoning_content;
   return typeof message.reasoning === 'string' ? message.reasoning : '';
 }
@@ -766,6 +767,17 @@ export function openAIResponsesEnding(finishReason: string | null): {
   if (finishReason === 'length') return { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } };
   if (finishReason === 'content_filter') return { status: 'incomplete', incomplete_details: { reason: 'content_filter' } };
   return { status: 'completed' };
+}
+
+/** Whether a Responses event is a snapshot of a response that has not ended, which can start or update a job. */
+export function isResponsesJobSnapshotEvent(type: unknown): boolean {
+  return type === 'response.created' || type === 'response.queued' || type === 'response.in_progress';
+}
+
+/** Whether a Responses event ends the response, and with it any job it started. */
+export function isResponsesTerminalEvent(type: unknown): boolean {
+  return type === 'response.completed' || type === 'response.incomplete'
+    || type === 'response.failed' || type === 'response.cancelled';
 }
 
 /** Whether a Responses event says the upstream accepted a background job that has not ended. */
@@ -984,6 +996,18 @@ export function parseSseBlock(block: string): ParsedSseEvent | null {
     }
   }
   return dataLines.length > 0 ? { event, data: dataLines.join('\n') } : null;
+}
+
+/**
+ * One SSE event's lines with its data rewritten: the payload takes the first `data:` line, later
+ * `data:` lines go, and every other line (event, id, comments) keeps its place.
+ */
+export function replaceSseDataLines(lines: readonly string[], serializedPayload: string): string[] {
+  const first = lines.findIndex((line) => line.startsWith('data:'));
+  return lines.flatMap((line, index) => {
+    if (index === first) return [`data: ${serializedPayload}`];
+    return line.startsWith('data:') ? [] : [line];
+  });
 }
 
 /** Parses a complete SSE buffer into its events; `remainder` is any unfinished trailing block (LF-joined, not resumable across chunk boundaries). */

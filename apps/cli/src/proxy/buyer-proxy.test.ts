@@ -7797,23 +7797,31 @@ function captureTrace(proxy: BuyerProxy): () => RequestTrace | null {
 /**
  * Two sellers of gpt-5 that speak only `protocol`, for a Chat client (buffered unless `stream`): the
  * first answers `failure` (a string body is a buffered SSE stream), the second a real answer.
- * Returns who was asked, what the router heard, the request's trace and the reply.
+ * Returns who was asked, what the router heard, the request's trace, the reply and the proxy.
  */
-async function translatedFailover(protocol: ServiceApiProtocol, failure: { statusCode?: number; body: unknown }, answerBody: unknown, stream = false) {
+async function translatedFailover(
+  protocol: ServiceApiProtocol,
+  failure: { statusCode?: number; body: unknown; headers?: Record<string, string> },
+  answerBody: unknown,
+  stream = false,
+  beforeRequest?: (proxy: BuyerProxy, now: number) => void,
+) {
   const { cheap, extra } = makeModelSellers()
   const { router, routerResults } = recordingRouter()
-  const { proxy, attempts } = makeBufferedReplyFixture({
+  const { proxy, attempts, clock } = makeBufferedReplyFixture({
     protocol, peers: [cheap, extra], router,
     reply: (requestId, attempt) => {
       if (attempt > 1) return jsonResponse(requestId, 200, answerBody)
-      const { statusCode = 200, body } = failure
-      return typeof body === 'string' ? sseResponse(requestId, statusCode, body) : jsonResponse(requestId, statusCode, body)
+      const { statusCode = 200, body, headers = {} } = failure
+      const response = typeof body === 'string' ? sseResponse(requestId, statusCode, body) : jsonResponse(requestId, statusCode, body)
+      return { ...response, headers: { ...response.headers, ...headers } }
     },
   })
+  beforeRequest?.(proxy, clock.now())
   const trace = captureTrace(proxy)
   const body = { model: 'gpt-5', ...(stream ? { stream } : {}), messages: [{ role: 'user', content: 'hi' }] }
   const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/chat/completions', body }))
-  return { res, attempts, routerResults, peers: { cheap, extra }, trace: trace() }
+  return { res, attempts, routerResults, peers: { cheap, extra }, trace: trace(), proxy, clock }
 }
 
 const messagesAnswer = { id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'answer' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }
@@ -7822,22 +7830,8 @@ const responsesAnswer = { id: 'resp_2', object: 'response', status: 'completed',
 const sseEvent = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
 
 for (const { name, protocol, failure, answerBody } of <Array<{ name: string; protocol: ServiceApiProtocol; failure: { statusCode?: number; body: unknown }; answerBody: unknown }>>[
-  { name: 'a translated Messages overloaded_error', protocol: 'anthropic-messages', failure: { body: messagesFailure('overloaded_error') }, answerBody: messagesAnswer },
-  { name: 'a translated Messages billing_error', protocol: 'anthropic-messages', failure: { body: messagesFailure('billing_error') }, answerBody: messagesAnswer },
   { name: 'a relayed Messages HTTP 529', protocol: 'anthropic-messages', failure: { statusCode: 529, body: messagesFailure('overloaded_error') }, answerBody: messagesAnswer },
   { name: 'a relayed Messages HTTP 402 billing_error', protocol: 'anthropic-messages', failure: { statusCode: 402, body: messagesFailure('billing_error') }, answerBody: messagesAnswer },
-  {
-    name: 'a translated failed Responses answer',
-    protocol: 'openai-responses',
-    failure: { body: { id: 'resp_1', object: 'response', status: 'failed', output: [], error: { code: 'server_error', message: 'upstream said no' } } },
-    answerBody: responsesAnswer,
-  },
-  {
-    name: 'a buffered Responses stream cut before its answer',
-    protocol: 'openai-responses',
-    failure: { body: sseEvent('response.created', { response: { id: 'resp_1', status: 'in_progress' } }) + sseEvent('response.output_text.delta', { output_index: 0, delta: 'par' }) },
-    answerBody: responsesAnswer,
-  },
   { name: 'a native Chat HTTP 529', protocol: 'openai-chat-completions', failure: { statusCode: 529, body: { error: { type: 'overloaded_error', message: 'busy' } } }, answerBody: answer('answer') },
 ]) {
   test(`${name} moves on to the next seller and is scored as a failure`, async () => {
@@ -7849,12 +7843,114 @@ for (const { name, protocol, failure, answerBody } of <Array<{ name: string; pro
   })
 }
 
-test('a translated Messages billing_error that no other seller can replace never reaches the client as a 402', async () => {
-  const { res, attempts, routerResults, peers } = await translatedFailover('anthropic-messages', { body: messagesFailure('billing_error') }, messagesFailure('billing_error'))
+// The seller bills a reply under 400, so one the buyer translates into an error may already be paid for.
+for (const { name, protocol, failure, statusCode } of <Array<{ name: string; protocol: ServiceApiProtocol; failure: { body: unknown }; statusCode: number }>>[
+  { name: 'a translated Messages overloaded_error', protocol: 'anthropic-messages', failure: { body: messagesFailure('overloaded_error') }, statusCode: 503 },
+  { name: 'a translated Messages billing_error', protocol: 'anthropic-messages', failure: { body: messagesFailure('billing_error') }, statusCode: 502 },
+  {
+    name: 'a translated failed Responses answer',
+    protocol: 'openai-responses',
+    failure: { body: { id: 'resp_1', object: 'response', status: 'failed', output: [], error: { code: 'server_error', message: 'upstream said no' } } },
+    statusCode: 502,
+  },
+  {
+    name: 'a buffered Responses stream cut before its answer',
+    protocol: 'openai-responses',
+    failure: { body: sseEvent('response.created', { response: { id: 'resp_1', status: 'in_progress' } }) + sseEvent('response.output_text.delta', { output_index: 0, delta: 'par' }) },
+    statusCode: 502,
+  },
+]) {
+  test(`${name} in a seller's HTTP 200 is sent to no other seller and is scored as a failure`, async () => {
+    const { res, attempts, routerResults, peers } = await translatedFailover(protocol, failure, protocol === 'anthropic-messages' ? messagesAnswer : responsesAnswer)
+    assert.deepEqual(attempts, [peers.cheap.peerId])
+    assert.equal(res.statusCode, statusCode)
+    assert.deepEqual(routerResults, [false])
+  })
+}
+
+test('a relayed Messages billing_error that no other seller can replace never reaches the client as a 402', async () => {
+  const { res, attempts, routerResults, peers } = await translatedFailover('anthropic-messages', { statusCode: 402, body: messagesFailure('billing_error') }, messagesFailure('billing_error'))
   assert.deepEqual(attempts, [peers.cheap.peerId, peers.extra.peerId])
   assert.notEqual(res.statusCode, 402)
   assert.deepEqual(routerResults, [false, false])
 })
+
+for (const stream of [false, true]) {
+  for (const [code, statusCode] of [['rate_limit_exceeded', 429], ['server_error', 502]] as const) {
+    test(`a paid HTTP 200 failed Responses answer mapped to ${statusCode} is bought once, from one seller (stream: ${stream})`, async () => {
+      const failed = {
+        id: 'resp_1', object: 'response', status: 'failed', output: [],
+        usage: { input_tokens: 1000, output_tokens: 100 }, error: { code, message: 'upstream said no' },
+      }
+      // Another seller answered lately, so the buyer's own side is known to work.
+      const { res, attempts, routerResults, peers, proxy, clock } = await translatedFailover('openai-responses', { body: failed }, responsesAnswer, stream,
+        (proxy, now) => { (proxy as any)._attribution.recordSuccess(makePeer('z', ['openai']).peerId, now) })
+      assert.deepEqual(attempts, [peers.cheap.peerId])
+      assert.equal(res.statusCode, statusCode)
+      // The usage the seller may bill for travels with the error.
+      assert.equal(res.headers['x-antseed-input-tokens'], '1000')
+      assert.equal(res.headers['x-antseed-output-tokens'], '100')
+      assert.ok(Number(res.headers['x-antseed-estimated-cost-usd']) > 0, String(res.headers['x-antseed-estimated-cost-usd']))
+      assert.deepEqual(routerResults, [false])
+      // A busy seller is not a broken one; a failed answer counts against the seller that gave it.
+      assert.equal(sellerHealthOf(proxy, peers.cheap, clock.now())?.failures ?? 0, statusCode === 502 ? 1 : 0)
+    })
+  }
+}
+
+for (const [code, statusCode] of [['rate_limit_exceeded', 429], ['server_error', 502]] as const) {
+  test(`ranked routing sends a seller's HTTP 200 failure translated to ${statusCode} to no other recommendation`, async () => {
+    const { proxy, peers: [first], calls } = makeRankedRoutingFixture([200, 200])
+    assert.ok(first)
+    first.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-responses'], 'model-b': ['openai-chat-completions'] } } }
+    const send = (proxy as any)._node.sendRequest
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      if (calls.requests.length > 0) return send(peer, request)
+      calls.requests.push({ peer, request })
+      return jsonResponse(request.requestId, 200, {
+        id: 'resp_1', object: 'response', status: 'failed', output: [], usage: { input_tokens: 1000, output_tokens: 100 }, error: { code, message: 'no' },
+      })
+    }
+    const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] } }))
+    assert.equal(response.statusCode, statusCode, response.body)
+    assert.equal(calls.routing, 1)
+    assert.deepEqual(calls.requests.map(entry => entry.peer.peerId), [first.peerId])
+  })
+}
+
+test('a seller\'s HTTP 200 failure translated to 429 with a long Retry-After is sent again to no seller, and puts it last for later requests', async () => {
+  const failed = { id: 'resp_1', object: 'response', status: 'failed', output: [], error: { code: 'rate_limit_exceeded', message: 'slow down' } }
+  const { res, attempts, peers, proxy } = await translatedFailover('openai-responses', { body: failed, headers: { 'retry-after': '30' } }, responsesAnswer)
+  assert.equal(res.statusCode, 429)
+  assert.deepEqual(attempts, [peers.cheap.peerId])
+  // The cheaper seller, which price alone puts first, goes after the other one now.
+  const next = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/chat/completions', body: { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }] } }))
+  assert.equal(next.statusCode, 200, next.body)
+  assert.deepEqual(attempts, [peers.cheap.peerId, peers.extra.peerId])
+})
+
+test('a genuine HTTP 429 asks the same seller again after its Retry-After, even when translated', async () => {
+  const rateLimited = { error: { code: 'rate_limit_exceeded', message: 'slow down' }, usage: { input_tokens: 1000, output_tokens: 100 } }
+  const { res, attempts, routerResults, peers } = await translatedFailover('openai-responses', { statusCode: 429, body: rateLimited, headers: { 'retry-after': '0' } }, responsesAnswer)
+  assert.deepEqual(attempts, [peers.cheap.peerId, peers.cheap.peerId])
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(routerResults, [false, true])
+})
+
+for (const stream of [false, true]) {
+  test(`broken data after a queued job ends no accepted job: the failure is scored, never sent again (stream: ${stream})`, async () => {
+    const queued = sseEvent('response.queued', { response: { id: 'resp_job', status: 'queued' } })
+    const broken = 'event: response.output_text.delta\ndata: broken\n\n'
+    const failed = sseEvent('response.failed', { response: { id: 'resp_job', status: 'failed', error: { message: 'failed' } } })
+    for (const body of [queued + broken + failed, queued + broken]) {
+      const { res, attempts, routerResults, peers } = await translatedFailover('openai-responses', { body }, responsesAnswer, stream)
+      assert.deepEqual(attempts, [peers.cheap.peerId])
+      assert.equal(res.statusCode, 502)
+      // An accepted job is scored as neither; this one counts as the failure it is.
+      assert.deepEqual(routerResults, [false])
+    }
+  })
+}
 
 test('a buffered Responses stream that ends with a queued job is dispatched once', async () => {
   const queued = sseEvent('response.queued', { response: { id: 'resp_job', status: 'queued' } })
@@ -7871,11 +7967,12 @@ for (const stream of [false, true]) {
       const { res, attempts, peers } = await translatedFailover('openai-responses', { body: queued.slice(0, cut) }, responsesAnswer, stream)
       assert.deepEqual(attempts, [peers.cheap.peerId])
       assert.equal(res.statusCode, 502)
-      // A job the last event ended is no job to wait for: the next seller answers.
+      // A job the last event ended is no job to wait for: its unfinished HTTP 200 is a failure, and may be billed.
       const completed = sseEvent('response.completed', { response: { id: 'resp_job', status: 'completed', output: [] } })
       const ended = await translatedFailover('openai-responses', { body: queued + completed.slice(0, cut) }, responsesAnswer, stream)
-      assert.deepEqual(ended.attempts, [ended.peers.cheap.peerId, ended.peers.extra.peerId])
-      assert.equal(ended.res.statusCode, 200)
+      assert.deepEqual(ended.attempts, [ended.peers.cheap.peerId])
+      assert.equal(ended.res.statusCode, 502)
+      assert.deepEqual(ended.routerResults, [false])
     }
   })
 }
@@ -8037,25 +8134,25 @@ test('a buyer-authored funding 402 stays a 402 with its buyer-fault marker where
 
 test('a streaming client\'s buffered 2xx rate limit is traced as a rate-limited attempt with no first byte', async () => {
   const rateLimited = { id: 'resp_1', object: 'response', status: 'failed', output: [], error: { code: 'rate_limit_exceeded', message: 'slow down' } }
-  const { res, attempts, trace } = await translatedFailover('openai-responses', { body: rateLimited }, responsesAnswer, true)
-  assert.equal(attempts.length, 2)
-  assert.equal(res.statusCode, 200)
+  const { res, attempts, trace, peers } = await translatedFailover('openai-responses', { body: rateLimited }, responsesAnswer, true)
+  // An HTTP 200 the seller may bill is never sent again, not even to the same seller.
+  assert.deepEqual(attempts, [peers.cheap.peerId])
+  assert.equal(res.statusCode, 429)
   assert.equal(trace?.rateLimited, true)
-  // The failed attempt answered nothing; only the fallback's answer is a first byte.
-  assert.deepEqual(trace?.attemptRecords().map((attempt) => attempt.firstByteAtMs !== null), [false, true])
+  // The failed attempt answered nothing.
+  assert.deepEqual(trace?.attemptRecords().map((attempt) => attempt.firstByteAtMs !== null), [false])
 })
 
 for (const { type, statusCode, sellerFault } of [
   { type: 'invalid_request_error', statusCode: 400, sellerFault: false },
   { type: 'rate_limit_error', statusCode: 429, sellerFault: true },
 ]) {
-  test(`a translated Messages ${type} is routed and scored like a native ${statusCode}`, async () => {
+  test(`a translated Messages ${type} gets the status and score of a native ${statusCode}, and is never sent again`, async () => {
     const translated = await translatedFailover('anthropic-messages', { body: messagesFailure(type) }, messagesAnswer)
     const native = await translatedFailover('openai-chat-completions', { statusCode, body: { error: { type, message: 'upstream said no' } } }, answer('answer'))
-    const sellers = (run: typeof native) => run.attempts.map((peerId) => peerId === run.peers.cheap.peerId ? 'cheap' : 'extra')
-    assert.deepEqual(sellers(translated), sellers(native))
-    assert.equal(translated.res.statusCode, native.res.statusCode)
-    assert.deepEqual(translated.routerResults, native.routerResults)
+    assert.deepEqual(translated.attempts, [translated.peers.cheap.peerId])
+    assert.equal(translated.res.statusCode, statusCode)
+    assert.deepEqual(translated.routerResults, [native.routerResults[0]])
     assert.equal(translated.routerResults[0], !sellerFault)
   })
 }

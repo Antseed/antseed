@@ -943,10 +943,11 @@ describe('provider-openai-responses plugin', () => {
     const created = event('response.created', { response: { id: 'resp_1', object: 'response', model: 'gpt-5.5', usage: { input_tokens: 3, output_tokens: 0 } } });
     const ended = event('response.completed', { response: { object: 'response', status: 'completed', output: [], usage: { output_tokens: 2 } } });
 
-    const collapse = async (sse: string) => {
+    const collapse = async (sse: string, { status = 200, headers = {} }: { status?: number; headers?: Record<string, string> } = {}) => {
       const authFile = writeAuthFile({ tokens: { access_token: makeJwt({}), account_id: 'acct-file' } });
-      globalThis.fetch = vi.fn().mockResolvedValue(new Response(sse, {
-        status: 200, headers: { 'content-type': 'text/event-stream' },
+      // A fresh Response for each fetch, since the relay retries a 429 or 5xx.
+      globalThis.fetch = vi.fn().mockImplementation(async () => new Response(sse, {
+        status, headers: { 'content-type': 'text/event-stream', ...headers },
       })) as unknown as typeof fetch;
       const provider = plugin.createProvider({ OPENAI_RESPONSES_AUTH_FILE: authFile, ANTSEED_ALLOWED_SERVICES: 'gpt-5.5' });
       const response = await provider.handleRequest({
@@ -988,6 +989,24 @@ describe('provider-openai-responses plugin', () => {
       expect((JSON.parse(text) as { output: unknown }).output).toEqual([{ ...item, arguments: '{"x":1}' }]);
     });
 
+    it('rejecting a call the stream left open without any arguments, but keeping a closed one or explicit {}', async () => {
+      const item = { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup' };
+      const added = (args: object) => event('response.output_item.added', { output_index: 0, item: { ...item, status: 'in_progress', ...args } });
+      for (const opened of [added({ arguments: '' }), added({}), added({ arguments: ' ' })]) {
+        const { response, text } = await collapse(created + opened + ended);
+        expect(response.statusCode).toBe(502);
+        expect(JSON.parse(text)).toEqual({ error: { type: 'api_error', message: 'The upstream ended a tool call without finishing its arguments' } });
+      }
+      for (const finished of [
+        added({ arguments: '' }) + event('response.output_item.done', { output_index: 0, item: { ...item, arguments: '', status: 'completed' } }),
+        added({ arguments: '' }) + event('response.function_call_arguments.delta', { output_index: 0, delta: '{}' }),
+      ]) {
+        const { response, text } = await collapse(created + finished + ended);
+        expect(response.statusCode).toBe(200);
+        expect(JSON.parse(text)).toMatchObject({ output: [{ ...item }] });
+      }
+    });
+
     it('reporting an error event or a cancelled response with its details and the status a JSON reply would have', async () => {
       const error = { type: 'invalid_request_error', code: 'context_length_exceeded', param: 'input', message: 'too long' };
       const rateLimit = { type: 'requests', code: 'rate_limit_exceeded', message: 'slow down' };
@@ -1026,7 +1045,10 @@ describe('provider-openai-responses plugin', () => {
           expect(translated?.acceptedJob).toBe(true);
         }
       }
-      // A foreground answer cut short, or an event with broken JSON, stays as sent and retryable.
+      // A later event cut mid-JSON at EOF leaves the queued job standing.
+      const cutLater = await collapse(`${queued}event: response.in_progress\ndata: {"type":`);
+      expect(JSON.parse(cutLater.text)).toMatchObject({ id: 'resp_1', status: 'queued' });
+      // A foreground answer cut short, or an event with broken JSON, stays as sent, with no accepted job.
       for (const cut of [created.trimEnd(), queued.slice(0, -6)]) {
         const { response, text } = await collapse(cut);
         expect(text).toBe(cut);
@@ -1162,6 +1184,71 @@ describe('provider-openai-responses plugin', () => {
       }
       const broken = created + delta('do') + 'event: response.output_text.delta\ndata: broken\n\n' + delta('ne') + ended;
       expect((await collapse(broken)).text).toBe(broken);
+    });
+
+    it('keeping an explicit upstream error status, and its Retry-After, over what its stream error says', async () => {
+      vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: TimerHandler) => {
+        if (typeof fn === 'function') fn();
+        return 0 as unknown as ReturnType<typeof setTimeout>;
+      }) as typeof setTimeout);
+      const plain = await collapse('event: error\ndata: slow down\n\n', { status: 429, headers: { 'retry-after': '7' } });
+      expect(plain.response.statusCode).toBe(429);
+      expect(plain.response.headers['retry-after']).toBe('7');
+      expect(plain.response.headers['content-type']).toBe('application/json');
+      expect(JSON.parse(plain.text)).toMatchObject({ error: { message: 'slow down' } });
+      for (const [status, error] of [
+        [503, { code: 'rate_limit_exceeded', message: 'busy' }],
+        [429, { code: 'context_length_exceeded', message: 'too long' }],
+        [400, { type: 'server_error', message: 'bad' }],
+      ] as const) {
+        const { response, text } = await collapse(event('error', { error }), { status });
+        expect(response.statusCode).toBe(status);
+        expect(JSON.parse(text)).toMatchObject({ error });
+      }
+      // A Response that is no error keeps its status too, and gets its instructions back.
+      const answer = await collapse(created + ended, { status: 503 });
+      expect(answer.response.statusCode).toBe(503);
+      expect(JSON.parse(answer.text)).toMatchObject({ id: 'resp_1', status: 'completed', instructions: 'Be brief.' });
+    });
+
+    it('keeping the outer message of a stream error whose nested error has none', async () => {
+      const nested = { code: 'context_length_exceeded' };
+      for (const frames of [
+        event('error', { message: 'Input is too long', error: nested }),
+        event('response.failed', { message: 'Input is too long', error: nested }),
+        event('response.failed', { message: 'Input is too long', response: { error: nested } }),
+        event('response.failed', { message: 'Input is too long', response: { error: { ...nested, message: ' ' } } }),
+      ]) {
+        const { response, text } = await collapse(created + frames);
+        expect(response.statusCode).toBe(400);
+        expect(JSON.parse(text).error).toMatchObject({ code: 'context_length_exceeded', message: 'Input is too long' });
+      }
+      const own = await collapse(created + event('response.failed', { message: 'outer', response: { error: { ...nested, message: 'inner' } } }));
+      expect(JSON.parse(own.text).error.message).toBe('inner');
+    });
+
+    it('keeping the outer message of a stream error whose error is a blank string, but never replacing a written one', async () => {
+      for (const type of ['error', 'response.failed', 'response.cancelled']) {
+        for (const error of ['', ' ']) {
+          const { text } = await collapse(created + event(type, { message: 'Input is too long', error }));
+          expect(JSON.parse(text).error.message).toBe('Input is too long');
+        }
+      }
+      const own = await collapse(created + event('error', { message: 'outer', error: 'inner' }));
+      expect(JSON.parse(own.text).error.message).toBe('inner');
+    });
+
+    it('passing on as sent a stream whose broken data follows a queued job, never the stale job', async () => {
+      const queued = event('response.queued', { response: { id: 'resp_1', object: 'response', status: 'queued', background: true } });
+      const broken = 'event: response.output_text.delta\ndata: broken\n\n';
+      const failed = event('response.failed', { response: { id: 'resp_1', status: 'failed', error: { message: 'failed' } } });
+      for (const sse of [queued + broken + failed, queued + broken]) {
+        const { response, text } = await collapse(sse);
+        expect(text).toBe(sse);
+        const translated = transformResponseWithOutcome(response, { from: 'openai-responses', to: 'openai-chat-completions' });
+        expect(translated?.response.statusCode).toBe(502);
+        expect(translated?.acceptedJob).toBeUndefined();
+      }
     });
   });
 

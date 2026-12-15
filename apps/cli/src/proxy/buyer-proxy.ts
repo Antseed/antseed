@@ -1,4 +1,4 @@
-import { nativeVideoRoute, parseSseBlock, type NativeVideoProtocol } from '@antseed/api-adapter'
+import { nativeVideoRoute, parseSseBlock, replaceSseDataLines, type NativeVideoProtocol } from '@antseed/api-adapter'
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
@@ -907,6 +907,8 @@ type PeerDispatchResult =
     emptyAnswer?: boolean
     /** Given up on after the per-attempt timeout: slow, not necessarily broken. */
     timedOut?: boolean
+    /** False for a seller reply under 400 translated into an error: the seller may have billed it, so it is never sent again. */
+    allowReplay?: boolean
   }
 
 export type DispatchFailure = Extract<PeerDispatchResult, { done: false }>
@@ -925,6 +927,11 @@ interface PreparedClientResponse {
   acceptedJob: boolean
   /** What a native Responses 2xx reply amounted to, read once to find an accepted job. */
   nativeAnswer?: ReturnType<typeof readAnswerBody>
+  /**
+   * Whether another attempt may follow this reply. The seller bills a reply under 400 (an error of 400
+   * or more never), so one the buyer turned into an error may already be paid for.
+   */
+  allowReplay: boolean
 }
 
 function dispatchFailure(statusCode: number, responseHeaders: Record<string, string>, body: string | Uint8Array): DispatchFailure {
@@ -1111,14 +1118,7 @@ export function sanitizePeerBuyerFaultMarker(response: SerializedHttpResponse): 
     if (!scrubBuyerFaultMarker(payload)) return block
     changed = true
     // The scrubbed payload takes the first data line; event, id and comment lines stay as sent.
-    const lines = block.split(/\r?\n/)
-    const first = lines.findIndex((line) => line.startsWith('data:'))
-    const rewritten = lines.flatMap((line, index) => {
-      if (!line.startsWith('data:')) return [line]
-      if (index !== first) return []
-      return [`data: ${JSON.stringify(payload)}`]
-    })
-    return rewritten.join(block.includes('\r\n') ? '\r\n' : '\n')
+    return replaceSseDataLines(block.split(/\r?\n/), JSON.stringify(payload)).join(block.includes('\r\n') ? '\r\n' : '\n')
   }).join('')
   return changed ? { ...response, body: Buffer.from(body) } : response
 }
@@ -5131,8 +5131,12 @@ export class BuyerProxy {
       if (result.done) return
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
-      // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
-      if (result.errorMessage !== null || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
+      // transport failure or timeout (the seller may have done paid work), a reply the seller may
+      // have billed, or a buyer-side fault.
+      if (
+        result.allowReplay === false || result.errorMessage !== null || isBuyerFault(result)
+        || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)
+      ) break
       log(`Recommendation ${recommendation.peerId ? `${recommendation.peerId.slice(0, 12)}...@` : ''}${recommendation.serviceId} failed (${result.statusCode}); trying the next recommendation.`)
     }
     if (signal.aborted) return
@@ -5773,7 +5777,7 @@ export class BuyerProxy {
           if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402) {
             const failure = classifyFailedAttempt(result)
             failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure })
-            if (!failure.sellerOnly && result.statusCode !== 429) {
+            if (result.allowReplay !== false && !failure.sellerOnly && result.statusCode !== 429) {
               comparisonUsed = true
               log(`Peer ${selected.peer.peerId.slice(0, 12)}... ${failure.description}; asking one more seller.`)
               break
@@ -5793,10 +5797,16 @@ export class BuyerProxy {
           // A seller that asks for longer than the buyer waits goes last for
           // later requests until then. One that asks for more than 10 seconds
           // is not asked again for this request.
+          const askedMs = result.statusCode === 429 ? retryAfterMs(result.responseHeaders, this._now()) : null
+          const longWait = askedMs !== null && askedMs > MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS
+          if (longWait) this._rememberRateLimited(rateLimitKey, askedMs)
+          if (result.allowReplay === false) {
+            // A seller reply under 400 translated into an error may already have been billed: never send it again.
+            countFailures(null)
+            return result
+          }
           if (result.statusCode !== 429) break
-          const askedMs = retryAfterMs(result.responseHeaders, this._now())
-          if (askedMs !== null && askedMs > MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS) {
-            this._rememberRateLimited(rateLimitKey, askedMs)
+          if (longWait) {
             const tooLong = askedMs > MODEL_RATE_LIMIT_SAME_SELLER_MAX_RETRY_AFTER_MS
             log(
               `Peer ${selected.peer.peerId.slice(0, 12)}... asked to retry in ${Math.ceil(askedMs / 1000)}s; `
@@ -6282,7 +6292,7 @@ export class BuyerProxy {
     // The end of a reply that was not streamed, on either path: whether to ask
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
-      { response, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob, nativeAnswer }: PreparedClientResponse,
+      { response, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob, nativeAnswer, allowReplay }: PreparedClientResponse,
       { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo }: {
         telemetry: ResponseTelemetry
         latencyMs: number
@@ -6312,7 +6322,10 @@ export class BuyerProxy {
         extraAttempt: extraAttempt && responseFault !== 'buyer',
         buyerFault: responseFault === 'buyer',
       }))) {
-        return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer }
+        return {
+          ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer,
+          ...(allowReplay ? {} : { allowReplay: false }),
+        }
       }
       // An accepted job has no answer yet, so it gives no speed sample either.
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !acceptedJob && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
@@ -6493,6 +6506,7 @@ export class BuyerProxy {
       return {
         response: prepared, wasFreeTierRefusal: freeTierRefusal !== null, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob,
         ...(nativeAnswer ? { nativeAnswer } : {}),
+        allowReplay: upstream.statusCode >= 400 || prepared.statusCode < 400,
       }
     }
     // What one attempt teaches the router and the seller's health, on either path.
@@ -6500,8 +6514,8 @@ export class BuyerProxy {
       responseFault: ReturnType<typeof responseFaultAttribution>
       modelNotFound: boolean
       noAnswerFailure: boolean
-      /** Why the seller's stream broke off; null for an answer that did not. */
-      interruptionReason: string | null
+      /** The seller's stream broke off or ended without its end signal. */
+      streamFailed: boolean
       latencyMs: number
       tokens: number
       acceptedJob: boolean
@@ -6516,13 +6530,13 @@ export class BuyerProxy {
         return
       }
       router?.onResult(selectedPeer, {
-        success: !outcome.modelNotFound && outcome.interruptionReason === null && !outcome.noAnswerFailure
+        success: !outcome.modelNotFound && !outcome.streamFailed && !outcome.noAnswerFailure
           && isRouterSuccess(response.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),
         latencyMs: outcome.latencyMs,
         tokens: outcome.tokens,
       })
       this._recordPeerResponseHealth(
-        selectedPeer.peerId, healthStatusFor(response), requestForPeer.path, { streamFailed: outcome.interruptionReason !== null },
+        selectedPeer.peerId, healthStatusFor(response), requestForPeer.path, { streamFailed: outcome.streamFailed },
       )
     }
     const startTime = Date.now()
@@ -6682,7 +6696,8 @@ export class BuyerProxy {
         const interruptionReason = streamResult.outcome === 'seller-interrupted' ? streamResult.reason : null
         const noAnswerFailure = !pinned && (adaptedNoAnswer === true || (adapterOutcome !== null && sellerStream === 'empty'))
         recordAttemptOutcome(responseForClient, {
-          responseFault, modelNotFound, noAnswerFailure, interruptionReason, latencyMs, tokens: telemetry.usage.totalTokens, acceptedJob,
+          responseFault, modelNotFound, noAnswerFailure, streamFailed: interruptionReason !== null, latencyMs,
+          tokens: telemetry.usage.totalTokens, acceptedJob,
         })
 
         if (started) {
@@ -6787,7 +6802,7 @@ export class BuyerProxy {
           responseFault,
           modelNotFound,
           noAnswerFailure: !pinned && adaptedNoAnswer === true,
-          interruptionReason: null,
+          streamFailed: false,
           latencyMs,
           tokens: telemetry.usage.totalTokens,
           acceptedJob,

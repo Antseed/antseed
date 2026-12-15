@@ -728,6 +728,16 @@ test('a Responses snapshot that reports an error in its response ends the job an
   assert.equal(summarize(queued + job('response.in_progress', { status: 'in_progress', error: null })).acceptedJob, true)
 })
 
+test('broken data of a whole Responses event ends the job an earlier event accepted, but a keepalive or a cut event does not', () => {
+  const queued = namedFrame({ type: 'response.queued', response: { id: 'resp_job', object: 'response', status: 'queued', output: [] } })
+  for (const broken of ['event: response.output_text.delta\ndata: broken\n\n', 'data: broken\n\n', 'event: message\ndata: broken\n\n']) {
+    assert.equal(summarize(queued + broken).acceptedJob, undefined, broken)
+  }
+  for (const tail of ['event: ping\ndata: keepalive\n\n', 'data:\n\n', 'event: response.in_progress\ndata: {"type":']) {
+    assert.equal(summarize(queued + tail).acceptedJob, true, tail)
+  }
+})
+
 test('a whole JSON body of a pending Response is an accepted job only with an ID', () => {
   const reply = (body: object) => summarizeStreamedReply('application/json', summarize('', undefined, 'application/json'), {
     byteLength: JSON.stringify(body).length, read: () => Buffer.from(JSON.stringify(body)),

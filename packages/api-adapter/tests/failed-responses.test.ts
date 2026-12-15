@@ -61,7 +61,7 @@ describe('translated buffered replies', () => {
       const result = translate(responses, chat, body);
       expect(result.status).toBe(502);
       expect(result.noAnswer).toBeUndefined();
-      // A pending status without an ID is no job a client could collect, so it stays retryable.
+      // A pending status without an ID is no job a client could collect, so it is no accepted job.
       expect(result.acceptedJob).toBeUndefined();
     }
     for (const status of ['queued', 'in_progress']) {
@@ -394,7 +394,7 @@ describe('translated buffered replies', () => {
     expect(translate(responses, chat, { status: 'failed', error: { code: ' ', type: 'context_length_exceeded', message: 'long' } }).status).toBe(400);
   });
 
-  it('never maps an upstream billing_error to 402, and maps overloaded to the retryable 503', () => {
+  it('never maps an upstream billing_error to 402, and maps overloaded to the standard 503', () => {
     const failure = (type: string) => ({ type: 'error', error: { type, message: 'upstream' } });
     for (const to of [chat, responses] as const) {
       for (const stream of [false, true]) {
@@ -499,6 +499,21 @@ describe('translated buffered replies', () => {
     expect(translate(responses, chat, body).json().choices[0].finish_reason).toBe('tool_calls');
   });
 
+  it('rejects a call a completed stream left open without any arguments, but keeps a closed one or explicit {}', () => {
+    const completed = event('response.completed', { response: { status: 'completed', output: [] } });
+    const added = (item: object) => event('response.output_item.added', { output_index: 0, item: { ...call(''), status: 'in_progress', ...item } });
+    for (const opened of [added({}), added({ arguments: undefined }), added({ arguments: ' ' })]) {
+      expect(translate(responses, chat, opened + completed).status, opened).toBe(502);
+      expect(translate(responses, messages, opened + completed).status, opened).toBe(502);
+    }
+    for (const finished of [
+      added({}) + event('response.output_item.done', { output_index: 0, item: { ...call(''), status: 'completed' } }),
+      added({}) + event('response.function_call_arguments.delta', { output_index: 0, delta: '{}' }),
+    ]) {
+      expect(translate(responses, chat, finished + completed).status, finished).toBe(200);
+    }
+  });
+
   it('leaves out of a cut answer a streamed call it never closed, whatever status it was added with', () => {
     const done = event('response.output_item.done', { output_index: 0, item: { ...call('{"a":1}'), status: 'completed' } });
     const cut = { type: 'function_call', name: 'cut', call_id: 'call_2', arguments: '' };
@@ -563,7 +578,7 @@ describe('translated buffered replies', () => {
     }
   });
 
-  it('reports a buffered stream that ends with a queued job as an accepted job, and a cut answer as retryable', () => {
+  it('reports a buffered stream that ends with a queued job as an accepted job, and a cut answer as a failure', () => {
     const created = (status: string, id?: string) => event('response.created', { response: { id, status } });
     const queued = (id?: string) => event('response.queued', { response: { id, status: 'queued' } });
     const completed = event('response.completed', {
@@ -1195,5 +1210,122 @@ describe('translated buffered replies', () => {
   it('never skips broken data of a custom-named Chat event as a keepalive', () => {
     const chatText = 'data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}\n\n';
     expect(translate(chat, messages, 'event: chat.completion.chunk\ndata: broken\n\n' + chatText).status).toBe(502);
+  });
+
+  it('never offers a Messages tool block a normal stop left open with only its {} placeholder as a call', () => {
+    const start = (index: number, id: string, input: object = {}) => event('content_block_start', {
+      index, content_block: { type: 'tool_use', id, name: 'lookup', input },
+    });
+    const input = (index: number, partial_json: string) => event('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json } });
+    const stop = (index: number) => event('content_block_stop', { index });
+    const endings = [
+      ...['tool_use', 'end_turn'].map((stop_reason) => event('message_delta', { delta: { stop_reason } }) + event('message_stop', {})),
+      event('message_stop', {}),
+    ];
+    for (const ending of endings) {
+      for (const body of [
+        start(0, 'tool_open') + ending,
+        start(0, 'tool_open') + input(0, '') + ending,
+        start(0, 'tool_done') + input(0, '{"a":1}') + stop(0) + start(1, 'tool_open') + ending,
+      ]) {
+        for (const to of [chat, responses] as const) {
+          for (const stream of [false, true]) {
+            const result = translate(messages, to, body, stream);
+            expect(result.status, body).toBe(502);
+            expect(result.text).not.toContain('tool_open');
+          }
+        }
+      }
+      // A closed call without arguments, an explicit `{}`, and input the block started with are whole calls.
+      for (const body of [
+        start(0, 'tool_1') + stop(0) + ending,
+        start(0, 'tool_1') + input(0, '{}') + ending,
+        start(0, 'tool_1', { a: 1 }) + ending,
+      ]) {
+        const result = translate(messages, chat, body);
+        expect(result.status, body).toBe(200);
+        expect(result.json().choices[0].message.tool_calls.map((item: { id: string }) => item.id)).toEqual(['tool_1']);
+      }
+    }
+  });
+
+  it('reads each buffered Chat reasoning delta from the field it uses, in order', () => {
+    const chunk = (delta: object, finish_reason: string | null = null) => `data: ${JSON.stringify({ choices: [{ delta, finish_reason }] })}\n\n`;
+    const end = `${chunk({ content: 'answer' }, 'stop')}data: [DONE]\n\n`;
+    const thinking = (body: string): string => {
+      const result = transformResponseWithOutcome({
+        requestId: 'r', statusCode: 200, headers: {}, body: new TextEncoder().encode(body + end),
+      }, { from: chat, to: messages, includeReasoning: true });
+      if (!result) throw new Error('no translation');
+      const content: Array<{ type: string; thinking?: string }> = JSON.parse(new TextDecoder().decode(result.response.body)).content;
+      return content.filter((block) => block.type === 'thinking').map((block) => block.thinking).join('');
+    };
+    expect(thinking(chunk({ reasoning: 'A' }) + chunk({ reasoning_content: 'B' }))).toBe('AB');
+    expect(thinking(chunk({ reasoning_content: 'A' }) + chunk({ reasoning: 'B' }))).toBe('AB');
+    // A chunk with both fields carries the same text twice.
+    expect(thinking(chunk({ reasoning_content: 'A', reasoning: 'A' }) + chunk({ reasoning: 'B' }))).toBe('AB');
+    expect(thinking(chunk({ reasoning_content: '', reasoning: 'A' }) + chunk({ reasoning_content: 'B' }))).toBe('AB');
+    // An encryption marker split across the two fields still hides the encrypted reasoning.
+    expect(thinking(chunk({ reasoning: '__ENCRYPTED_' }) + chunk({ reasoning_content: 'REASONING__abc' }))).toBe('');
+  });
+
+  it('maps an Anthropic HTTP 529 without a JSON body to 503 for an OpenAI client, keeping its bytes', () => {
+    for (const body of ['overloaded', '']) {
+      for (const stream of [false, true]) {
+        for (const to of [chat, responses] as const) {
+          const result = translate(messages, to, body, stream, 529);
+          expect(result.status).toBe(503);
+          expect(result.text).toBe(body);
+        }
+        expect(translate(messages, messages, body, stream, 529).status).toBe(529);
+        for (const status of [500, 402]) {
+          const result = translate(messages, chat, body, stream, status);
+          expect(result.status).toBe(status);
+          expect(result.text).toBe(body);
+        }
+      }
+    }
+  });
+
+  it('keeps the outer message of an SSE failure whose nested error has none', () => {
+    const nested = { code: 'context_length_exceeded' };
+    for (const body of [
+      event('error', { message: 'Input is too long', error: nested }),
+      event('response.failed', { message: 'Input is too long', error: nested }),
+      event('response.failed', { message: 'Input is too long', response: { error: nested } }),
+      event('response.failed', { response: { message: 'Input is too long', error: nested } }),
+      event('response.failed', { message: 'Input is too long', response: { error: { ...nested, message: ' ' } } }),
+    ]) {
+      const result = translate(responses, chat, body);
+      expect(result.status, body).toBe(400);
+      expect(result.json().error).toMatchObject({ code: 'context_length_exceeded', message: 'Input is too long' });
+    }
+    const own = translate(responses, chat, event('response.failed', { message: 'outer', response: { error: { ...nested, message: 'inner' } } }));
+    expect(own.json().error.message).toBe('inner');
+  });
+
+  it('keeps the outer message of an SSE failure whose error is a blank string, but never replaces a written one', () => {
+    for (const type of ['error', 'response.failed', 'response.cancelled']) {
+      for (const error of ['', ' ']) {
+        const body = event(type, { message: 'Input is too long', error });
+        expect(translate(responses, chat, body).json().error.message, body).toBe('Input is too long');
+      }
+    }
+    const own = translate(responses, chat, event('error', { message: 'outer', error: 'inner' }));
+    expect(own.json().error.message).toBe('inner');
+  });
+
+  it('accepts no job once broken data stops the buffered stream, whatever follows it', () => {
+    const queued = event('response.queued', { response: { id: 'resp_1', status: 'queued' } });
+    const broken = 'event: response.output_text.delta\ndata: broken\n\n';
+    const failed = event('response.failed', { response: { id: 'resp_1', error: { message: 'failed' } } });
+    for (const body of [queued + broken + failed, queued + broken]) {
+      expect(bufferedSseAnswer(responses, body)).toBeNull();
+      for (const stream of [false, true]) {
+        const result = translate(responses, chat, body, stream);
+        expect(result.status).toBe(502);
+        expect(result.acceptedJob).toBeUndefined();
+      }
+    }
   });
 });

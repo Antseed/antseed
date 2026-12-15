@@ -3,11 +3,14 @@ import type { ServiceApiProtocol } from './types.js';
 import {
   ANTHROPIC_HOSTED_TOOL_BLOCKS,
   anthropicStopReasonToCanonical,
+  chatReasoningField,
   createChatToolSlotTracker,
   isCutStopReason,
   isNonEmptyString,
   isPendingResponsesJob,
   isRecord,
+  isResponsesJobSnapshotEvent,
+  isResponsesTerminalEvent,
   isSseFailure,
   isUnfinishedResponsesItemStatus,
   mergeReportedUsageFields,
@@ -42,6 +45,14 @@ function mergeUsage(previous: unknown, value: unknown): Body | undefined {
   return mergeReportedUsageFields(previous, value, USAGE_BREAKDOWNS);
 }
 
+/** An error object, given the first usable message from around it when its own is missing or blank. */
+function withOuterMessage(error: unknown, ...outer: unknown[]): unknown {
+  if (typeof error === 'string') return error.trim() ? error : (outer.find(isNonEmptyString) ?? error);
+  if (!isRecord(error) || isNonEmptyString(error.message)) return error;
+  const message = outer.find(isNonEmptyString);
+  return message === undefined ? error : { ...error, message };
+}
+
 /** A seller can stream even when the client requested one JSON answer. Only fully dispatched
  * events count: a pending block at EOF cannot finish an answer. Return the source protocol's
  * envelope so error handling, tool validation and rendering are identical to a JSON reply. */
@@ -73,11 +84,11 @@ export function bufferedSseAnswer(from: ServiceApiProtocol, text: string): Body 
       return {
         ...nested,
         status: type === 'response.failed' ? 'failed' : 'cancelled',
-        error: nested.error ?? frame?.error ?? { code, message, param },
+        error: withOuterMessage(nested.error ?? frame?.error, nested.message, message) ?? { code, message, param },
       };
     }
     if (isSseFailure(event, frame)) {
-      return { type: 'error', error: frame?.error ?? frame ?? { message: data || 'Upstream error' } };
+      return { type: 'error', error: withOuterMessage(frame?.error, frame?.message) ?? frame ?? { message: data || 'Upstream error' } };
     }
     // A terminal event that carries neither its response nor its output cannot tell how the answer
     // ended, whatever came before it: not even a job queued earlier stands.
@@ -88,7 +99,8 @@ export function bufferedSseAnswer(from: ServiceApiProtocol, text: string): Body 
     if (!frame) {
       // A heartbeat is empty, or named as no event of these protocols; any other text is a broken stream.
       if (!data || (event.event && !/^(?:response\.|message|content_block|chat\.)/.test(event.event))) continue;
-      break;
+      // Nothing after it can be read in order, not even a job queued before it.
+      return null;
     }
     answer = read(type, frame);
     if (answer && (responses || type === 'message_stop')) break;
@@ -100,13 +112,9 @@ export function bufferedSseAnswer(from: ServiceApiProtocol, text: string): Body 
       const data = trailing.data.trim();
       const frame = parseJsonObject(data);
       const type = typeof frame?.type === 'string' ? frame.type : trailing.event;
-      if (
-        type === 'response.completed' || type === 'response.incomplete'
-        || type === 'response.failed' || type === 'response.cancelled'
-        || isSseFailure(trailing, frame)
-      ) {
+      if (isResponsesTerminalEvent(type) || isSseFailure(trailing, frame)) {
         read('[END_PENDING]', {});
-      } else if (frame && (type === 'response.created' || type === 'response.queued' || type === 'response.in_progress')) {
+      } else if (frame && isResponsesJobSnapshotEvent(type)) {
         read(type, frame);
       }
     }
@@ -136,9 +144,12 @@ function chatReader(): Reader {
     const delta = objectValue(choice.delta);
     // The closing chunk may carry only its finish reason.
     if (choice.delta != null || choice.finish_reason != null) sawChoice = true;
-    for (const key of ['content', 'refusal', 'reasoning_content', 'reasoning']) {
+    for (const key of ['content', 'refusal']) {
       if (typeof delta[key] === 'string') message[key] = (message[key] ?? '') + delta[key];
     }
+    // A server may switch reasoning fields between chunks, so each delta's text joins one field.
+    const reasoning = chatReasoningField(delta);
+    if (reasoning) message.reasoning_content = (message.reasoning_content ?? '') + reasoning;
     if (delta.reasoning_encrypted === true) message.reasoning_encrypted = true;
     for (const raw of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {
       const part = objectValue(raw);
@@ -194,9 +205,13 @@ function messagesReader(): Reader {
     const cut = isCutStopReason(anthropicStopReasonToCanonical(message.stop_reason));
     for (const [slot, block] of blocks) {
       const args = inputs.get(slot);
+      const unclosed = block.type === 'tool_use' && !closed.has(slot);
+      // The `{}` a block starts with is a placeholder: unclosed and without input, the call never arrived.
+      const placeholder = !block.input || (isRecord(block.input) && Object.keys(block.input).length === 0);
+      if (unclosed && !cut && !args && placeholder) return null;
       // A tool block a cut answer never closed is no finished call, whatever its input. Cut before
       // any input, it got no arguments, not the `{}` its start held.
-      const open = cut && block.type === 'tool_use' && !closed.has(slot);
+      const open = cut && unclosed;
       const input = args ? parseJsonObject(args) : null;
       if (args || open) block.input = input ?? args ?? '';
       // Read by the Messages normalizer. A cut call may close with partial input: only a whole object completes it.
@@ -274,7 +289,11 @@ function responsesReader(): Reader {
     // A part of another type replaces the held one, with the fields that described it.
     const held = content.get(slot);
     const part = held?.type === type ? held : undefined;
-    content.set(slot, { type, value: merge(part?.value ?? '', value), fields: { ...part?.fields, ...fields } });
+    content.set(slot, {
+      type,
+      value: merge(part?.value ?? '', value),
+      fields: fields === undefined ? part?.fields : { ...part?.fields, ...fields },
+    });
     parts.set(index, content);
     if (!items.has(index)) items.set(index, { type: 'message' });
   }
@@ -468,6 +487,11 @@ function responsesReader(): Reader {
         items.delete(outputIndex);
         continue;
       }
+      // An open call with no arguments at all never arrived: do not promote its empty start placeholder.
+      if (status === 'completed' && open.has(outputIndex) && item.type === 'function_call'
+        && (typeof item.arguments !== 'string' || item.arguments.trim() === '')) {
+        return failed('The upstream ended a tool call without finishing its arguments');
+      }
       // A completed answer finished the items it never closed; a terminal `in_progress` still stands.
       if (status === 'completed' && open.has(outputIndex) && item.status === 'in_progress') delete item.status;
       if (item.type !== 'function_call') continue;
@@ -507,7 +531,7 @@ function responsesReader(): Reader {
     }
     const index = typeof frame.output_index === 'number' ? frame.output_index : 0;
     const slot = typeof frame.content_index === 'number' ? frame.content_index : 0;
-    if (type === 'response.created' || type === 'response.queued' || type === 'response.in_progress') {
+    if (isResponsesJobSnapshotEvent(type)) {
       const response = objectValue(frame.response);
       startResponse(response);
       head = { ...head, ...withHead(response) };
