@@ -154,8 +154,8 @@ contract M005DeployVerificationModules is Script {
         } else if (slot == TEE_SLOT) {
             g.minSellerCapBps = 10_000;
             g.minBuyerCapBps = 10_000;
-            g.maxSellerBonusBps = 5_000;
-            g.maxBuyerBonusBps = 5_000;
+            g.maxSellerBonusBps = 2_500;
+            g.maxBuyerBonusBps = 2_500;
         } else {
             revert("M005: unknown slot");
         }

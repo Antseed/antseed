@@ -179,7 +179,7 @@ contract M005VerificationModulesTest is Test {
         AntseedVerificationRegistry vr = d.verificationRegistry;
         _assertSlot(vr, 0, address(d.kbf), true, 0, 0, 2_000, 2_000);
         _assertSlot(vr, 1, address(d.captive), true, 0, 0, 0, 0);
-        _assertSlot(vr, 2, address(d.tee), false, 10_000, 10_000, 5_000, 5_000);
+        _assertSlot(vr, 2, address(d.tee), false, 10_000, 10_000, 2_500, 2_500);
         _assertSlot(vr, 3, address(d.billing), true, 0, 0, 0, 0);
 
         // Rewards: KBF and billing are pro-rata audits at 50% each, rewards off.
@@ -235,7 +235,7 @@ contract M005VerificationModulesTest is Test {
         AntseedVerificationRegistry vr = d.verificationRegistry;
         _assertSlot(vr, 0, address(d.kbf), true, 0, 0, 2_000, 2_000);
         _assertSlot(vr, 1, address(d.captive), true, 0, 0, 0, 0);
-        _assertSlot(vr, 2, address(d.tee), false, 10_000, 10_000, 5_000, 5_000);
+        _assertSlot(vr, 2, address(d.tee), false, 10_000, 10_000, 2_500, 2_500);
         _assertSlot(vr, 3, address(d.billing), true, 0, 0, 0, 0);
         assertEq(d.rewards.auditShareBps(address(d.kbf)), 5_000);
         assertEq(d.rewards.auditShareBps(address(d.billing)), 5_000);

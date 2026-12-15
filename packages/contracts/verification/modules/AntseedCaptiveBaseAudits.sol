@@ -31,7 +31,7 @@ import { AntseedStateAuditBase } from "../base/AntseedStateAuditBase.sol";
 ///         Audits are accepted for finished epochs within the last `windowEpochs` epochs. Each
 ///         confirmed hit is scored by how many hits the agent has in the rolling `windowEpochs`
 ///         window (this epoch included), across three owner-tunable tiers:
-///         `tier1Hits` -> `tier1CapBps` (`validityEpochs`, 1 subsequent live epoch at default 2),
+///         `tier1Hits` -> `tier1CapBps` (`validityEpochs`, 7 subsequent live epochs at default 8),
 ///         `tier2Hits` -> `tier2CapBps` (`validityEpochs`), and `tier3Hits` -> `tier3CapBps`
 ///         (`severeValidityEpochs`, 50 subsequent live epochs at default 51). By default: 1 of 4 ->
 ///         50% cap, 2 of 4 -> 25% cap, and 3 of 4 -> 0% cap. If `tier1Hits > 1`, hits below
@@ -110,7 +110,7 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
         _setParams(
             CaptiveParams({
                 windowEpochs: 4,
-                validityEpochs: 2,
+                validityEpochs: 8,
                 severeValidityEpochs: 51,
                 tier1Hits: 1,
                 tier2Hits: 2,

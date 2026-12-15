@@ -180,7 +180,7 @@ test('V2 verification end to end: KBF V2, billing bits 0..4, grace, captive base
     await scenario('captive-base audits under the default clocks: a claimable epoch is still audited, once, with its bad agents', async () => {
       await captiveDefaultClocksScenario(world)
     })
-    await scenario('TEE attestations: Full TEE (+50% symmetric) lost on owner transfer, Partial TEE (badge-only) revoked by NONE', async () => {
+    await scenario('TEE attestations: Full TEE (+25% symmetric) lost on owner transfer, Partial TEE (badge-only) revoked by NONE', async () => {
       await teeScenario(world)
     })
     await scenario('permissionless duties go round three auditors: the primary first, number two at 50%, number three at 75%', async () => {
@@ -727,7 +727,7 @@ async function captiveDefaultClocksScenario(world: World): Promise<void> {
 }
 
 /**
- * FULL_STACK from two auditors gives a +50% symmetric bonus and an owner transfer ends it; NODE is confirmed as a
+ * FULL_STACK from two auditors gives a +25% symmetric bonus and an owner transfer ends it; NODE is confirmed as a
  * badge-only attestation (0% bonus); an inconclusive check (the seller unreachable) sends nothing; two NONE reports
  * from failed quotes revoke it.
  */
@@ -749,7 +749,7 @@ async function teeScenario(world: World): Promise<void> {
     return result
   }
   const [moved, revoked] = [sellers[3]!, sellers[4]!]
-  // Full TEE: +50% symmetric bonus for seller and buyers.
+  // Full TEE: +25% symmetric bonus for seller and buyers.
   attest(a1, moved.agentId, fullStack)
   assert.equal(await suite.tee.isTeeVerified(moved.agentId), false, 'one report is below the quorum of two')
   attest(a2, moved.agentId, fullStack)
@@ -758,8 +758,8 @@ async function teeScenario(world: World): Promise<void> {
   assert.equal(Number(fullLatest.level), 2)
   assert.equal(fullLatest.owner, moved.wallet.address)
   const { sellerBps: fullSeller, buyerBps: fullBuyer } = await suite.registry.settlementMultipliers(moved.agentId)
-  assert.equal(Number(fullSeller), 15_000, 'Full TEE gives a +50% seller bonus')
-  assert.equal(Number(fullBuyer), 15_000, 'Full TEE gives a +50% buyer bonus symmetrically')
+  assert.equal(Number(fullSeller), 12_500, 'Full TEE gives a +25% seller bonus')
+  assert.equal(Number(fullBuyer), 12_500, 'Full TEE gives a +25% buyer bonus symmetrically')
 
   // Partial TEE (NODE): verified badge only, no points bonus.
   attest(a1, revoked.agentId, node)

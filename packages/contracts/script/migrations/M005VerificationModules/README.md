@@ -82,7 +82,7 @@ In the same broadcast, from `VERIFICATION_OWNER`:
    |---|---|---|---|---|---|---|---|
    | 0 | `AntseedKbfAuditsV2` | true | true | 0 | 0 | 2,000 | 2,000 |
    | 1 | `AntseedCaptiveBaseAudits` | true | true | 0 | 0 | 0 | 0 |
-   | 2 | `AntseedTeeAttestationAudits` | true | false | 10,000 | 10,000 | 5,000 | 5,000 |
+   | 2 | `AntseedTeeAttestationAudits` | true | false | 10,000 | 10,000 | 2,500 | 2,500 |
    | 3 | `AntseedBillingAudits` | true | true | 0 | 0 | 0 | 0 |
 
 2. **Rewards:** `rewards.setAudit(kbf, true, PRO_RATA)` and `rewards.setAudit(billing, true,

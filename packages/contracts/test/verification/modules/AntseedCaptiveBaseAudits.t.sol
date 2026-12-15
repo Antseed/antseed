@@ -34,7 +34,7 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
     function _defaultParams() private pure returns (AntseedCaptiveBaseAudits.CaptiveParams memory) {
         return AntseedCaptiveBaseAudits.CaptiveParams({
             windowEpochs: 4,
-            validityEpochs: 2,
+            validityEpochs: 8,
             severeValidityEpochs: 51,
             tier1Hits: 1,
             tier2Hits: 2,
@@ -86,7 +86,7 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
             uint128 maxNonCaptive
         ) = audits.params();
         assertEq(windowEpochs, 4);
-        assertEq(validity, 2);
+        assertEq(validity, 8);
         assertEq(severeValidity, 51);
         assertEq(tier1Hits, 1);
         assertEq(tier2Hits, 2);
@@ -108,27 +108,30 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         assertEq(record.tier, 1);
         assertEq(record.sellerCapBps, 5_000);
         assertEq(record.captiveShareBps, BPS);
-        assertEq(record.validUntilEpoch, AUDITED + 2);
+        assertEq(record.validUntilEpoch, AUDITED + 8, "tier 1 lasts validityEpochs (8)");
         IVerificationModule.Effect memory e = _effect();
         assertEq(e.sellerCapBps, 5_000);
         assertEq(e.buyerCapBps, 5_000, "buyers always share the seller's cap");
         assertEq(e.flags, VerificationEffects.FLAG_FAULT, "fault");
         assertEq(verificationRegistry.agentActiveMask(AGENT), uint16(1) << SLOT);
 
-        _enterEpoch(NOW_EPOCH + 1, 0);
-        assertEq(_effect().sellerCapBps, BPS, "tier 1 expires after validityEpochs");
+        _enterEpoch(AUDITED + 7, 0);
+        assertEq(_effect().sellerCapBps, 5_000, "still capped 7 epochs after AUDITED");
+
+        _enterEpoch(AUDITED + 8, 0);
+        assertEq(_effect().sellerCapBps, BPS, "tier 1 expires at auditedEpoch + validityEpochs");
     }
 
     function test_twoAndThreeHitsEscalateToTier2And51EpochTier3() public {
         AntseedCaptiveBaseAudits.CaptiveRecord memory first = _confirmHit(AUDITED - 3);
         assertEq(first.tier, 1);
         assertEq(first.sellerCapBps, 5_000);
-        assertEq(first.validUntilEpoch, AUDITED - 1);
+        assertEq(first.validUntilEpoch, AUDITED + 5);
 
         AntseedCaptiveBaseAudits.CaptiveRecord memory second = _confirmHit(AUDITED - 2);
         assertEq(second.tier, 2);
         assertEq(second.sellerCapBps, 2_500);
-        assertEq(second.validUntilEpoch, AUDITED);
+        assertEq(second.validUntilEpoch, AUDITED + 6);
 
         AntseedCaptiveBaseAudits.CaptiveRecord memory third = _confirmHit(AUDITED);
         assertEq(third.tier, 3);
@@ -166,6 +169,17 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         // Exact boundary: currentEpoch() - epoch == windowEpochs (20 - 16 == 4) is accepted.
         AntseedCaptiveBaseAudits.CaptiveRecord memory r = _confirmHit(NOW_EPOCH - 4);
         assertEq(r.tier, 1);
+    }
+
+    /// @dev Default validityEpochs (8) outlasts the 4-epoch audit window, so even the latest
+    ///      accepted audit of a hit applies its penalty and not only a ladder strike.
+    function test_latestAcceptedAuditStillPenalizes() public {
+        AntseedCaptiveBaseAudits.CaptiveRecord memory r = _confirmHit(NOW_EPOCH - 4);
+        assertEq(r.tier, 1);
+        assertEq(r.validUntilEpoch, NOW_EPOCH + 4);
+        assertEq(_effect().sellerCapBps, 5_000);
+        assertEq(_effect().buyerCapBps, 5_000);
+        assertEq(verificationRegistry.agentActiveMask(AGENT), uint16(1) << SLOT);
     }
 
     // ── flipped badAgents zero-trust proof ───────────────────────────
@@ -493,6 +507,11 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
     }
 
     function test_expiredPenaltyOfAFinalEpochMarksNothing() public {
+        // With the default validity (8) no accepted audit can be expired; use the minimum, 2.
+        AntseedCaptiveBaseAudits.CaptiveParams memory p = _defaultParams();
+        p.validityEpochs = 2;
+        audits.setParams(p);
+
         _confirmHit(AUDITED - 2);
         AntseedCaptiveBaseAudits.CaptiveRecord memory record = _confirmHit(AUDITED - 1);
         assertTrue(verificationRegistry.claimableAt(AUDITED - 1));
@@ -525,7 +544,8 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         bytes32 stagedBeforeClear = _stageAndWitness(audits, anyone, AUDITED, AGENT, _one(buyer), _noOthers(1), 1);
 
         audits.clearRecord(AUDITED, AGENT);
-        assertEq(_effect().sellerCapBps, BPS);
+        assertEq(_effect().sellerCapBps, 5_000, "the earlier tier-1 hit is still live");
+        assertEq(audits.latestPenalty(AGENT).auditedEpoch, AUDITED - 1);
         assertFalse(audits.recordAt(AUDITED, AGENT).captiveHit);
         assertEq(audits.clearedVersion(AUDITED, AGENT), audits.paramsVersion());
 
@@ -554,7 +574,8 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         audits.clearRecord(AUDITED, agentFinal);
         assertFalse(audits.recordAt(AUDITED, agentFinal).captiveHit);
         assertEq(audits.clearedVersion(AUDITED, agentFinal), audits.paramsVersion());
-        assertEq(audits.latestPenalty(agentFinal).tier, 0);
+        assertEq(audits.latestPenalty(agentFinal).tier, 1, "the earlier tier-1 hit is restored");
+        assertEq(audits.latestPenalty(agentFinal).auditedEpoch, AUDITED - 1);
         assertEq(audits.hitsInWindow(AUDITED, agentFinal, 4), 1);
 
         vm.prank(anyone);
@@ -581,8 +602,15 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         assertEq(_effect().sellerCapBps, 0);
         assertEq(_effect().buyerCapBps, 0);
 
-        // Clearing the earlier ban as well returns liveEffect to neutral.
+        // Clearing the earlier ban as well restores the strongest hit still live: tier 2 of AUDITED - 1.
         audits.clearRecord(AUDITED, AGENT);
+        assertEq(audits.latestPenalty(AGENT).tier, 2);
+        assertEq(audits.latestPenalty(AGENT).auditedEpoch, AUDITED - 1);
+        assertEq(_effect().sellerCapBps, 2_500);
+
+        // Clearing the remaining hits returns liveEffect to neutral.
+        audits.clearRecord(AUDITED - 1, AGENT);
+        audits.clearRecord(AUDITED - 2, AGENT);
         assertEq(audits.latestPenalty(AGENT).tier, 0);
         assertEq(_effect().sellerCapBps, BPS);
     }

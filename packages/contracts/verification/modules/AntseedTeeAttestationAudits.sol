@@ -12,7 +12,7 @@ import { VerificationLib } from "../lib/VerificationLib.sol";
 ///
 ///         NODE (Partial TEE): the seller node runs in a TEE on a measured image and signs as the
 ///         seller (0 bonus by default — badge only). FULL_STACK (Full TEE): the upstream provider's
-///         GPUs are attested as well (+50% symmetric bonus by default). NONE revokes: the seller
+///         GPUs are attested as well (+25% symmetric bonus by default). NONE revokes: the seller
 ///         turned its TEE off.
 ///
 ///         Any auditor that `auditorRegistry.canActAt(currentEpoch, ROLE_TEE_ATTESTATION)` may report,
@@ -38,8 +38,8 @@ import { VerificationLib } from "../lib/VerificationLib.sol";
 ///         to restore the bit.
 ///
 ///         A confirmed level gives the seller and buyers a symmetric bonus of `nodeSellerBonusBps`
-///         (0 by default — Partial TEE is a badge only) or `fullStackSellerBonusBps` (5,000 bps /
-///         +50% by default for Full TEE) for `validityEpochs` from the audited epoch. Applying the
+///         (0 by default — Partial TEE is a badge only) or `fullStackSellerBonusBps` (2,500 bps /
+///         +25% by default for Full TEE) for `validityEpochs` from the audited epoch. Applying the
 ///         bonus symmetrically preserves 1:1 buyer-to-seller points parity so captive-base audits
 ///         still catch 100% captive Full-TEE sellers. It never cuts points. Verifying an
 ///         attestation costs no inference, so it earns no auditor credits.
@@ -80,7 +80,7 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
 
     // Packed with `verificationRegistry` into one slot.
     uint16 public nodeSellerBonusBps = 0;
-    uint16 public fullStackSellerBonusBps = 5_000;
+    uint16 public fullStackSellerBonusBps = 2_500;
     uint8 public validityEpochs = 2;
     uint8 public quorum = 2;
     /// @notice Bumped by every quorum change; part of `currentRound`.

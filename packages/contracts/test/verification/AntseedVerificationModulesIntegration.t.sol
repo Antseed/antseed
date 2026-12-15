@@ -20,7 +20,7 @@ import { StateAuditTestBase } from "./modules/StateAuditTestBase.sol";
 ///         the way usage accounting reads them. Slot 7 holds a mock module for failure modes. Every
 ///         penalty slot has open buyer floors (`minBuyerCapBps` 0), so a penalty cuts every buyer as
 ///         much as the seller, and every buyer of an honest seller gets the buyer bonuses (including
-///         Full TEE's symmetric +50% bonus; Partial TEE gives 0%).
+///         Full TEE's symmetric +25% bonus; Partial TEE gives 0%).
 contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
     uint8 private constant KBF_SLOT = 0;
     uint8 private constant CAPTIVE_SLOT = 1;
@@ -191,12 +191,12 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         (s,) = _settle(otherBuyer);
         assertEq(s, (RAW * 11_200) / BPS, "capped by maxTotalBonusBps");
 
-        // Default +50% Full TEE stacks with model +5% under the 2x (10,000 bps bonus) registry ceiling.
-        tee.setParams(0, 5_000, 2, 2);
+        // Default +25% Full TEE stacks with model +5% under the 2x (10,000 bps bonus) registry ceiling.
+        tee.setParams(0, 2_500, 2, 2);
         verificationRegistry.setMaxTotalBonusBps(10_000);
         (s, b) = _settle(otherBuyer);
-        assertEq(s, (RAW * 15_500) / BPS, "Full TEE +50% + model +5% under 2x registry cap");
-        assertEq(b, (RAW * 15_500) / BPS, "buyers share Full TEE +50% + model +5% symmetrically");
+        assertEq(s, (RAW * 13_000) / BPS, "Full TEE +25% + model +5% under 2x registry cap");
+        assertEq(b, (RAW * 13_000) / BPS, "buyers share Full TEE +25% + model +5% symmetrically");
     }
 
     function test_diffFaultWipesTeeBonus() public {
@@ -213,7 +213,7 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         kbf.setUndeterminedPenalty(400);
         _kbfReport(kbfAuditors[0], NOW_EPOCH, bytes32(uint256(1)), AntseedKbfAuditsV2.ModelVerdict.UNDETERMINED);
         (uint256 s, uint256 b) = _settle(otherBuyer);
-        assertEq(s, (RAW * 15_000) / BPS, "one report is below quorum: Full TEE +50% bonus still holds");
+        assertEq(s, (RAW * 12_500) / BPS, "one report is below quorum: Full TEE +25% bonus still holds");
 
         _kbfReport(kbfAuditors[1], NOW_EPOCH, bytes32(uint256(1)), AntseedKbfAuditsV2.ModelVerdict.UNDETERMINED);
         (s, b) = _settle(otherBuyer);
@@ -376,8 +376,8 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         mockModule.mark(verificationRegistry, AGENT);
         mockModule.setMode(MockVerificationModule.Mode.BURN_GAS);
         (uint256 s, uint256 b) = _settle(otherBuyer);
-        assertEq(s, (RAW * 15_000) / BPS);
-        assertEq(b, (RAW * 15_000) / BPS);
+        assertEq(s, (RAW * 12_500) / BPS);
+        assertEq(b, (RAW * 12_500) / BPS);
     }
 
     /// @dev Billing slot: a confirmed billing fault wipes every bonus (model, TEE) and cuts the
@@ -388,8 +388,8 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         _kbfAudit(AntseedKbfAuditsV2.ModelVerdict.SAME);
         address buyerA = _nextBuyer();
         (uint256 s, uint256 b) = _settle(buyerA);
-        assertEq(s, (RAW * 15_500) / BPS, "model +5% + Full TEE +50%");
-        assertEq(b, (RAW * 15_500) / BPS, "model +5% + Full TEE +50%");
+        assertEq(s, (RAW * 13_000) / BPS, "model +5% + Full TEE +25%");
+        assertEq(b, (RAW * 13_000) / BPS, "model +5% + Full TEE +25%");
 
         _billingFault();
         (s, b) = _settle(buyerA);
@@ -411,8 +411,8 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
             bytes32(uint256(1)), AntseedBillingAudits.BillingVerdict.CLEAN, BillingCodes.FAULT_CLAIM_OVERCHARGE
         );
         (uint256 s, uint256 b) = _settle(buyerA);
-        assertEq(s, (RAW * 15_000) / BPS, "observe-only keeps Full TEE +50%");
-        assertEq(b, (RAW * 15_000) / BPS, "observe-only keeps Full TEE +50% for buyers");
+        assertEq(s, (RAW * 12_500) / BPS, "observe-only keeps Full TEE +25%");
+        assertEq(b, (RAW * 12_500) / BPS, "observe-only keeps Full TEE +25% for buyers");
 
         // Input overbill (10%): wipes the TEE bonus and cuts seller and buyer by 10%.
         _billingAudit(bytes32(uint256(1)), AntseedBillingAudits.BillingVerdict.FAULT, BillingCodes.FAULT_INPUT_OVERBILL);
@@ -438,7 +438,7 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
     }
 
     /// @dev End-to-end against real `AntseedUsageAccounting`:
-    ///      1. A $20,000 100%-captive full-stack TEE seller (+50% symmetric seller & buyer bonus) is
+    ///      1. A $20,000 100%-captive full-stack TEE seller (+25% symmetric seller & buyer bonus) is
     ///         still caught (1:1 points parity keeps captiveShareBps == 100%).
     ///      2. Even when KBF sets `buyerPenaltyShareBps == 0` (50% seller cap, 100% module buyer cap),
     ///         `AntseedVerificationRegistry` clamps `buyerBps <= sellerBps`, so omitting an honest
@@ -452,17 +452,17 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         );
         verificationRegistry.setModule(CAPTIVE_SLOT, address(realCaptive), _openGuardrails());
 
-        // 1. Full TEE seller (+50% symmetric seller & buyer bonus) in AUDITED with $20k single captive buyer.
+        // 1. Full TEE seller (+25% symmetric seller & buyer bonus) in AUDITED with $20k single captive buyer.
         _enterEpoch(AUDITED, 1_000);
         pools.setFlatStake(AGENT, 25_000e18);
         _attestFullStack();
         address bTee = _nextBuyer();
         realAccounting.accruePoints(bytes32(uint256(1)), bTee, seller, 20_000e6);
-        assertEq(realAccounting.agentEpochUsage(AUDITED, AGENT).points, 30_000e6, "seller got +50% Full TEE bonus");
+        assertEq(realAccounting.agentEpochUsage(AUDITED, AGENT).points, 25_000e6, "seller got +25% Full TEE bonus");
         assertEq(
             realAccounting.buyerAgentEpochUsage(AUDITED, bTee, AGENT).points,
-            30_000e6,
-            "buyer got +50% Full TEE bonus symmetrically (preserves captive-base parity)"
+            25_000e6,
+            "buyer got +25% Full TEE bonus symmetrically (preserves captive-base parity)"
         );
 
         _enterEpoch(NOW_EPOCH, 1_000);
@@ -471,7 +471,7 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
             realCaptive.audit(AUDITED, AGENT, _one(bTee), _noOthers(1));
         assertTrue(recorded);
         assertEq(teeHit.tier, 1);
-        assertEq(teeHit.captiveShareBps, 10_000, "30k / 30k = 100% passes the 90% floor even at +50% Full TEE bonus");
+        assertEq(teeHit.captiveShareBps, 10_000, "25k / 25k = 100% passes the 90% floor even at +25% Full TEE bonus");
         assertEq(teeHit.sellerCapBps, 5_000);
 
         // 2. Asymmetric KBF penalty (50% seller cap, 0% buyerPenaltyShareBps) on a second seller:
