@@ -27,6 +27,7 @@ import {
   type RequestStreamCallbacks,
 } from "./buyer-request-handler.js";
 import { debugWarn } from "./utils/debug.js";
+import { NodeWorkerE2EClient, type NodeWorkerE2EClientOptions } from './colony-pool/client.js';
 
 /** The identity loaded from the node's own data dir. */
 export const DEFAULT_BUYER_IDENTITY = "default";
@@ -69,6 +70,8 @@ export interface BuyerIdentityContextOptions {
   };
   maxUploadBodyBytes?: number;
   requireSecureTransport?: boolean;
+  /** The node's colony pool trust policy, applied to this identity's requests too. */
+  workerPolicy?: NodeWorkerE2EClientOptions;
   /** Free-tier delegations header for this identity's requests, or null. */
   freeTierDelegationsHeader?: () => string | null;
   shared: BuyerIdentitySharedServices;
@@ -158,6 +161,7 @@ export class BuyerIdentityContext {
       getVerificationMux: (peerId, conn) => this._getOrCreateVerificationMux(peerId, conn as PeerConnection),
       registerPaymentMux: (peerId, mux) => this._paymentMuxes.set(peerId, mux),
       ...(_options.freeTierDelegationsHeader ? { freeTierDelegationsHeader: _options.freeTierDelegationsHeader } : {}),
+      workerE2E: new NodeWorkerE2EClient(this.identity.wallet, _options.workerPolicy ?? {}),
     });
   }
 
@@ -270,7 +274,7 @@ export class BuyerIdentityContext {
       for (const frame of frames) {
         if (frame.type === MessageType.Ping) {
           if (isOpen()) {
-            conn.send(encodeFrame({ type: MessageType.Pong, messageId: frame.messageId, payload: buildPongPayload(frame.payload) }));
+            conn.trySend(encodeFrame({ type: MessageType.Pong, messageId: frame.messageId, payload: buildPongPayload(frame.payload) }));
           }
         } else if (frame.type === MessageType.Pong) {
           this._keepalives.get(peerId)?.handlePong(frame.payload);
@@ -306,8 +310,9 @@ export class BuyerIdentityContext {
 
     const keepalive = new KeepaliveManager({
       sendPing: (payload: Uint8Array) => {
-        if (isOpen()) conn.send(encodeFrame({ type: MessageType.Ping, messageId: 0, payload }));
+        if (isOpen()) conn.trySend(encodeFrame({ type: MessageType.Ping, messageId: 0, payload }));
       },
+      receivedBytes: () => conn.receivedBytes,
       onDead: () => {
         if (!isOpen()) return;
         debugWarn(`[Node:${this.name}] Keepalive timeout for ${peerId.slice(0, 12)}...`);

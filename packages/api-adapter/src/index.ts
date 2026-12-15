@@ -1,17 +1,22 @@
 export { createMp4Inspector, type Mp4Facts } from './mp4.js';
 export { isSpeechAudio, inlineAudioSeconds } from './speech-audio.js';
-export { detectNativeVideoProtocol, nativeVideoRoute, nativeVideoAcceptance, nativeVideoDelivered, nativeVideoFacts, videoSourceLengthProblem, audioSourceLengthProblem, VIDEO_MIN_DURATION_RATIO, sendsReferenceVideo, referenceVideoPriceProblem, nativeVideoAttributes, REFERENCE_VIDEO_FIELDS, VIDEO_CREATE_FIELDS, VIDEO_SOURCE_FIELDS, type NativeVideoPricedOptions, requestService, type NativeVideoRoute, type NativeVideoFacts } from './native-video.js';
+export { base64Bytes } from './data-url.js';
+export { detectNativeVideoProtocol, nativeVideoRoute, nativeVideoAcceptance, nativeVideoDelivered, nativeVideoFacts, videoSourceLengthProblem, audioSourceLengthProblem, falVideoAudio, videoDurationSeconds, VIDEO_MIN_DURATION_RATIO, sendsReferenceVideo, referenceVideoPriceProblem, referenceVideoAttributesPriceProblem, nativeVideoAttributes, REFERENCE_VIDEO_FIELDS, VIDEO_CREATE_FIELDS, VIDEO_SOURCE_FIELDS, type NativeVideoPricedOptions, requestService, retrieveService, type NativeVideoRoute, type NativeVideoFacts } from './native-video.js';
 
 export {
   renderRequestBodyAsOpenAIChat,
   transformRequest,
+  withoutAdapterReasoningItems,
+  withoutAdapterThinkingBlocks,
   type ServiceApiRequestTransformOptions,
   type ServiceApiRequestTransformResult,
 } from './request-transform.js';
 
 export {
   transformResponse,
+  transformResponseWithOutcome,
   type ServiceApiResponseTransformOptions,
+  type ServiceApiResponseTransformResult,
 } from './response-transform.js';
 
 export {
@@ -21,6 +26,7 @@ export {
 
 export {
   DEFAULT_ANTHROPIC_MAX_TOKENS,
+  anthropicReasoningEffortFields,
 } from './canonical.js';
 
 export {
@@ -39,7 +45,21 @@ export {
   type TokenUsage,
   extractRequestBodyFields,
   parseJsonObject,
+  isStreamError,
+  isStreamErrorType,
+  SseLineScanner,
   parseMultipartFormFields,
+  parseSseBlock,
+  SseBlockScanner,
+  type ParsedSseEvent,
+  isDeliveredImageOutput,
+  isImageEditPath,
+  isMultipartFormData,
+  parseMultipartForm,
+  parseFormDataDisposition,
+  forEachMultipartPart,
+  type MultipartPart,
+  IMAGE_EDIT_FILE_FIELDS,
   headerValue,
   IMAGE_PRICE_ATTRIBUTES,
   IMAGE_REQUEST_FIELDS,
@@ -49,7 +69,9 @@ export {
   speechAudioDelivered,
   type SpeechRequestFacts,
   toNonNegativeInt,
+  isEncryptedReasoning,
   type StreamingResponseAdapter,
+  type StreamingResponseOutcome,
 } from './utils.js';
 
 export {

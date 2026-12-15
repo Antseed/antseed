@@ -6,7 +6,7 @@ import {
   supportsHealthProbe,
   type ModelHealthEvent,
 } from '../src/health/model-health-checker.js';
-import type { Provider, ServiceHealthStatus, UpstreamAccountStatus } from '../src/interfaces/seller-provider.js';
+import { PROVIDER_BUSY_HEADER, type Provider, type ServiceHealthStatus, type UpstreamAccountStatus } from '../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '../src/types/http.js';
 
 type ProbeHandler = (req: SerializedHttpRequest) => Promise<SerializedHttpResponse>;
@@ -236,6 +236,25 @@ describe('ModelHealthChecker', () => {
     expect(provider.serviceHealth?.['model-a']).toBeUndefined();
   });
 
+  it('does not count a probe the provider was too busy to run, whatever its status', async () => {
+    const provider = makeProvider({
+      onRequest: async (req) => ({ ...jsonResponse(req.requestId, 503, { error: { message: 'Every worker for model-a is busy' } }), headers: { 'content-type': 'application/json', [PROVIDER_BUSY_HEADER]: '1' } }),
+    });
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 2 });
+
+    for (let i = 0; i < 4; i += 1) {
+      await checker.runSweep();
+    }
+    expect(failingServices(provider)).toEqual([]);
+    expect(checker.getSnapshot().find((entry) => entry.service === 'model-a')?.consecutiveFailures).toBe(0);
+    // The same 503 without the marker is a failure.
+    const broken = makeProvider({ onRequest: async (req) => jsonResponse(req.requestId, 503) });
+    const brokenChecker = new ModelHealthChecker({ targets: [{ provider: broken }], failureThreshold: 2 });
+    await brokenChecker.runSweep();
+    await brokenChecker.runSweep();
+    expect(failingServices(broken)).toEqual(['model-a', 'model-b']);
+  });
+
   it('marks a service failing after three 429 responses and recovers after a 200', async () => {
     const provider = makeProvider({
       onRequest: statusSequence({
@@ -366,6 +385,18 @@ describe('ModelHealthChecker', () => {
     await checker.runSweep();
     expect(failingServices(advertised)).toEqual(['model-a']);
     expect(probeProvider.serviceHealth).toBeUndefined();
+  });
+
+  it('probes through the provider\'s own health-probe hook when it has one, never its buyer request path', async () => {
+    const provider = makeProvider({
+      services: ['model-a', 'model-b'],
+      onRequest: async () => { throw new Error('the buyer request path must not be probed'); },
+      handleHealthProbe: statusSequence({ 'model-a': [500], 'model-b': [200] }),
+    });
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1 });
+
+    await checker.runSweep();
+    expect(failingServices(provider)).toEqual(['model-a']);
   });
 
   it('picks the probe shape from the service API protocol', async () => {
@@ -905,6 +936,26 @@ describe('ModelHealthChecker live failures on unprobed services', () => {
     await checker.runSweep();
     expect(statusOf(provider, 'video-a')).toBe('failing');
     expect(checkUpstreamAccount).toHaveBeenCalledTimes(2);
+  });
+
+  it('leaves a 401 or 403 on a buyer request to the account check when the provider has one', async () => {
+    const checkUpstreamAccount = vi.fn(async (): Promise<UpstreamAccountStatus> => ({ status: 'available', balanceUsd: 20 }));
+    const provider = makeProvider({ services: ['video-a'], serviceApiProtocols: { 'video-a': ['venice-video'] }, checkUpstreamAccount });
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1 });
+    checker.reportUpstreamResponse(provider, 403, '{"error":{"code":"fal_request_rejected","message":"Forbidden"}}', true, 'video-a');
+    checker.reportUpstreamResponse(provider, 401, '', true, 'video-a');
+    expect(provider.serviceHealth).toBeUndefined();
+    // An out-of-credit 403 is still the account's failure.
+    checker.reportUpstreamResponse(provider, 403, '{"error":"Insufficient credits"}', true, 'video-a');
+    expect(statusOf(provider, 'video-a')).toBe('failing');
+  });
+
+  it('counts a 403 on a buyer request when nothing else checks the key', () => {
+    const { provider } = imageProvider();
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1 });
+    fail(checker, provider, 1, 403);
+    expect(statusOf(provider, 'image-a')).toBe('failing');
+    expect(checker.getSnapshot()[0]?.reason).toBe('auth');
   });
 
   it('keeps live failures after a failed account check is followed by a passing one', async () => {

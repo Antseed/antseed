@@ -13,9 +13,11 @@ import { analyzePayments, analyzeRecordedCosts, bootstrapCounts, BUYER_PATTERNS,
 
 const { keccak256, toUtf8Bytes, Wallet } = createRequire(import.meta.url)('ethers');
 
-/** Parses an OpenAI SSE stream into its text and the final usage chunk. */
+/** Parses an OpenAI SSE stream into its text, its tool calls' arguments, its finish reason and the final usage chunk. */
 export function parseSse(text) {
   let content = '';
+  let toolArguments = '';
+  let finishReason = null;
   let usage = null;
   let done = false;
   for (const line of text.split('\n')) {
@@ -23,10 +25,14 @@ export function parseSse(text) {
     const data = line.slice(6).trim();
     if (data === '[DONE]') { done = true; continue; }
     const chunk = JSON.parse(data);
-    for (const choice of chunk.choices ?? []) content += choice.delta?.content ?? '';
+    for (const choice of chunk.choices ?? []) {
+      content += choice.delta?.content ?? '';
+      for (const call of choice.delta?.tool_calls ?? []) toolArguments += call.function?.arguments ?? '';
+      if (choice.finish_reason) finishReason = choice.finish_reason;
+    }
     if (chunk.usage) usage = chunk.usage;
   }
-  return { content, usage, done };
+  return { content, toolArguments, finishReason, usage, done };
 }
 
 function percentile(values, p) {
@@ -292,7 +298,20 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
     stopSeller: async (id) => { await event('seller-stop', { id }); return control.stopSeller(id); },
     /** SIGKILL, no graceful shutdown: the seller leaves its channels open, unsettled. stopSeller is the graceful stop. */
     crashSeller: async (id) => { await event('seller-crash', { id }); return control.crashSeller(id); },
-    startSeller: async (id) => { await event('seller-start', { id }); return control.startSeller(id); },
+    /**
+     * Starts a stopped seller and, unless `refreshBuyer: false`, makes the buyer rediscover it. Without the refresh the
+     * buyer keeps the announcement it had (its price, for one) until its own periodic refresh, as a real buyer does.
+     */
+    startSeller: async (id, { refreshBuyer = true } = {}) => {
+      await event('seller-start', { id, ...(refreshBuyer ? {} : { refreshBuyer }) });
+      return control.startSeller(id, refreshBuyer ? {} : { refreshBuyer });
+    },
+    /**
+     * New prices for a stopped seller, from its next start: `{ provider, defaults?, services?: { [serviceId]: pricing } }`,
+     * each replacing the provider's default pricing or that service's own. Its mock's delivery ledger prices later
+     * responses the same way. `mockCostPerChat` still reads the topology's price.
+     */
+    setSellerPricing: async (id, change) => { await event('seller-pricing', { id, ...change }); return control.setSellerPricing(id, change); },
     /** Stops the buyer node and proxy, like a user quitting: sellers see the disconnect and settle on their own. */
     stopBuyer: async () => { await event('buyer-stop'); return control.stopBuyer(); },
     /** Restarts the buyer node and proxy on the same proxy URL and rediscovers online sellers. */

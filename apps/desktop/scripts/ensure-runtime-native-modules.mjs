@@ -5,6 +5,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { rebuildNativeModule } from '../../../packages/node/scripts/rebuild-native-module.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -77,65 +78,6 @@ function loadModule(check) {
   }
 }
 
-function resolveNpmCli() {
-  const envNpmExecPath = process.env.npm_execpath;
-  if (envNpmExecPath && existsSync(envNpmExecPath)) {
-    return envNpmExecPath;
-  }
-
-  try {
-    const resolved = execFileSync(
-      process.execPath,
-      ['-p', "require.resolve('npm/bin/npm-cli.js')"],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
-    ).trim();
-    if (resolved.length > 0 && existsSync(resolved)) {
-      return resolved;
-    }
-  } catch {
-    // fall through
-  }
-
-  try {
-    const prefix = execFileSync(
-      'npm',
-      ['config', 'get', 'prefix'],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
-    ).trim();
-    const prefixCandidates = process.platform === 'win32'
-      ? [
-          path.resolve(prefix, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-          path.resolve(prefix, '..', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-        ]
-      : [path.resolve(prefix, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')];
-    for (const candidate of prefixCandidates) {
-      if (existsSync(candidate)) {
-        return candidate;
-      }
-    }
-  } catch {
-    // fall through
-  }
-
-  const commonCandidates = process.platform === 'win32'
-    ? [
-        path.resolve(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-        path.resolve(path.dirname(process.execPath), '..', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-      ]
-    : [
-        '/usr/local/lib/node_modules/npm/bin/npm-cli.js',
-        '/opt/homebrew/lib/node_modules/npm/bin/npm-cli.js',
-        path.resolve(path.dirname(process.execPath), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-      ];
-  for (const candidate of commonCandidates) {
-    if (existsSync(candidate)) {
-      return candidate;
-    }
-  }
-
-  return '';
-}
-
 function rebuildModule(check) {
   // Try prebuild-install first — downloads a prebuilt binary matching the
   // current runtime. Both better-sqlite3 and keytar publish prebuilds via
@@ -165,24 +107,7 @@ function rebuildModule(check) {
     }
   }
 
-  const npmCli = resolveNpmCli();
-  if (!existsSync(npmCli)) {
-    throw new Error(`Unable to locate npm-cli.js for runtime ${process.execPath}`);
-  }
-
-  execFileSync(
-    process.execPath,
-    [npmCli, 'rebuild', check.moduleName, '--build-from-source'],
-    {
-      cwd: check.packageDir,
-      stdio: 'inherit',
-      env: {
-        ...process.env,
-        npm_config_arch: process.arch,
-        npm_config_build_from_source: 'true',
-      },
-    },
-  );
+  rebuildNativeModule(check.packageDir, check.moduleName);
 }
 
 const marker = readMarker();

@@ -227,7 +227,7 @@ export function registerBuyerSweepCommand(buyerCmd: Command): void {
           process.exit(1)
         }
 
-        let amount = options.amount ? parseUsdcToBaseUnits(options.amount) : usdcBalance
+        let amount = options.amount !== undefined ? parseUsdcToBaseUnits(options.amount) : usdcBalance
         if (amount === 0n) {
           console.error(chalk.red('Error: No USDC to sweep.'))
           process.exit(1)
@@ -242,7 +242,7 @@ export function registerBuyerSweepCommand(buyerCmd: Command): void {
         }
         if (amount - fee > headroom) {
           const maxSweep = headroom + fee
-          if (options.amount) {
+          if (options.amount !== undefined) {
             console.error(chalk.red(`Error: Net amount exceeds your credit-limit headroom (${formatUsdc(headroom)} USDC).`))
             console.error(chalk.dim(`Maximum sweep right now: ${formatUsdc(maxSweep)} USDC (limit ${formatUsdc(creditLimit)} USDC, deposited ${formatUsdc(depositsBalance)} USDC).`))
             process.exit(1)

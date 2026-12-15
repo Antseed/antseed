@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import Fastify, { type FastifyInstance } from 'fastify';
 import fastifyCors from '@fastify/cors';
@@ -9,11 +9,13 @@ import fastifyStatic from '@fastify/static';
 import type { AbstractSigner } from 'ethers';
 import { loadOrCreateIdentity, resolveChainConfig } from '@antseed/node';
 import { AntsContext, type AntsChainConfig } from './service/context.js';
-import { JobRunner } from './jobs.js';
+import { JobRunner, describeError } from './jobs.js';
+import type { JobView } from './api-types.js';
 import { assertSelectedWallet, registerRoutes } from './routes.js';
 import { BrowserSigning } from './browser-signer.js';
 import { getAddress, ZeroAddress, id as eventId } from 'ethers';
 import { ViewCache } from './view-cache.js';
+import { privateJsonFile, updatePrivateJson } from './private-state.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -57,6 +59,25 @@ export interface AntsServer {
   pauseWrites(): void;
   listen(): Promise<string>;
   close(): Promise<void>;
+}
+
+/** An EVM address as the dashboard's state files hold it. */
+const ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
+
+/** The linked colony pools a saved file lists (lowercase), leaving out anything malformed. */
+function savedColonyPools(saved: unknown): string[] {
+  if (!Array.isArray(saved)) return [];
+  return [...new Set(saved.filter((address): address is string => typeof address === 'string' && ADDRESS_PATTERN.test(address)).map((address) => address.toLowerCase()))];
+}
+
+/** The linked Macs per pool a saved file lists (lowercase), leaving out anything malformed. */
+function savedColonyPoolWorkers(saved: unknown): Record<string, string[]> {
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return {};
+  const workers: Record<string, string[]> = {};
+  for (const [pool, linked] of Object.entries(saved as Record<string, unknown>)) {
+    if (ADDRESS_PATTERN.test(pool)) workers[pool.toLowerCase()] = savedColonyPools(linked);
+  }
+  return workers;
 }
 
 async function readCryptoOverrides(configPath: string): Promise<Record<string, unknown>> {
@@ -143,40 +164,97 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
   }
   const statePrefix = options.stateKey ? `${chain.evmChainId}-${options.stateKey.replace(/[^A-Za-z0-9_-]/g, '_')}` : `${chain.evmChainId}`;
 
+  // Colony pools linked through this dashboard (Rewards → Link a Mac), so a restart still shows them.
+  const colonyPoolsPath = path.join(dataDir, 'ants-activity', `${statePrefix}-colony-pools.json`);
+  const configuredPools = new Set((context.chain.colonyPoolAddresses ?? []).map((address) => address.toLowerCase()));
+  try {
+    const linked = savedColonyPools(JSON.parse(await readFile(colonyPoolsPath, 'utf8')));
+    if (linked.length > 0) context.chain.colonyPoolAddresses = [...(context.chain.colonyPoolAddresses ?? []), ...linked];
+  } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Could not read the linked colony pools. Preserve the file and resolve the error before continuing.', { cause: error }); }
+  // Each link or forget changes what is on disk (one at a time per file), never writes this session's whole list:
+  // another session of the same member and workspace shares the file, and its links must survive this one's saves.
+  context.saveColonyPool = async (change) => {
+    await updatePrivateJson(colonyPoolsPath, (saved) => {
+      const pools = savedColonyPools(saved);
+      if ('remove' in change) return pools.filter((pool) => pool !== change.remove);
+      return configuredPools.has(change.add) || pools.includes(change.add) ? pools : [...pools, change.add];
+    });
+  };
+  // The Macs linked here, per pool: their ANTS from before the link stay theirs, claimed to this wallet with claimAntsFor.
+  const colonyWorkersPath = path.join(dataDir, 'ants-activity', `${statePrefix}-colony-pool-workers.json`);
+  try {
+    const saved = savedColonyPoolWorkers(JSON.parse(await readFile(colonyWorkersPath, 'utf8')));
+    for (const [pool, workers] of Object.entries(saved)) for (const worker of workers) await context.rememberColonyPoolWorker(pool, worker);
+  } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Could not read the linked Macs. Preserve the file and resolve the error before continuing.', { cause: error }); }
+  // Like the pools: add this Mac to what is on disk.
+  context.saveColonyPoolWorker = async (pool, worker) => {
+    await updatePrivateJson(colonyWorkersPath, (saved) => {
+      const workers = savedColonyPoolWorkers(saved);
+      const linked = workers[pool] ?? [];
+      if (!linked.includes(worker)) workers[pool] = [...linked, worker];
+      return workers;
+    });
+  };
+
   const views = new ViewCache();
   const historyPath = path.join(dataDir, 'ants-activity', `${statePrefix}-positions.json`);
   try {
     const saved = JSON.parse(await readFile(historyPath, 'utf8')) as Array<[number, string]>;
-    for (const [positionId, owner] of saved) if (Number.isSafeInteger(positionId) && positionId > 0 && /^0x[0-9a-fA-F]{40}$/.test(owner)) context.localPositionIds.set(positionId, owner);
+    for (const [positionId, owner] of saved) if (Number.isSafeInteger(positionId) && positionId > 0 && ADDRESS_PATTERN.test(owner)) context.localPositionIds.set(positionId, owner);
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Could not read local position history. Preserve the file and resolve the error before continuing.', { cause: error }); }
-  const rememberTransaction = async (hash: string) => {
-    const receipt = await context.provider().getTransactionReceipt(hash);
-    if (!receipt || receipt.status !== 1) return;
-    const wallet = receipt.from.toLowerCase();
-    const previous = context.positionReadBarriers.get(wallet);
-    context.positionReadBarriers.set(wallet, { block: Math.max(previous?.block ?? 0, receipt.blockNumber), at: Math.max(previous?.at ?? 0, Math.floor(Date.now() / 1000)) });
-    const ids = receipt.logs.filter(log => log.address.toLowerCase() === chain.sellerPoolsAddress?.toLowerCase() && log.topics.length === 4 && log.topics[0] === eventId('Transfer(address,address,uint256)')).map(log => Number(BigInt(log.topics[3]!)));
-    if (!ids.length) return;
-    const positions = await context.requirePools().positionsBatch([...new Set(ids)]);
-    for (const position of positions) if (position.owner.toLowerCase() === context.address.toLowerCase()) context.localPositionIds.set(position.id, position.owner);
-    await mkdir(path.dirname(historyPath), { recursive: true, mode: 0o700 });
-    const temporary = `${historyPath}.${randomBytes(8).toString('hex')}.tmp`;
-    await writeFile(temporary, JSON.stringify([...context.localPositionIds]), { mode: 0o600 });
-    await rename(temporary, historyPath);
+  const writeHistory = privateJsonFile<Array<[number, string]>>(historyPath);
+  const saveHistory = () => writeHistory([...context.localPositionIds]);
+  /**
+   * Remember positions `hash` created for `owner` (the wallet that started the action, which may since have switched).
+   * Best-effort bookkeeping: an RPC hiccup or a full disk is logged and never fails the step that confirmed.
+   */
+  const rememberTransaction = async (hash: string, owner: string = context.address) => {
+    try {
+      const receipt = await context.provider().getTransactionReceipt(hash);
+      if (!receipt || receipt.status !== 1) return;
+      const wallet = receipt.from.toLowerCase();
+      const previous = context.positionReadBarriers.get(wallet);
+      context.positionReadBarriers.set(wallet, { block: Math.max(previous?.block ?? 0, receipt.blockNumber), at: Math.max(previous?.at ?? 0, Math.floor(Date.now() / 1000)) });
+      const ids = receipt.logs.filter(log => log.address.toLowerCase() === chain.sellerPoolsAddress?.toLowerCase() && log.topics.length === 4 && log.topics[0] === eventId('Transfer(address,address,uint256)')).map(log => Number(BigInt(log.topics[3]!)));
+      if (!ids.length) return;
+      const positions = await context.requirePools().positionsBatch([...new Set(ids)]);
+      for (const position of positions) if (position.owner.toLowerCase() === owner.toLowerCase()) context.localPositionIds.set(position.id, position.owner);
+      await saveHistory();
+    } catch (error) {
+      console.warn(`[ants] could not record transaction ${hash}: ${describeError(error)}`);
+    }
   };
   // Browser sessions have no wallet at startup; one journal per chain, with jobs tagged by owner.
   const journalPath = path.join(dataDir, 'ants-activity', browserSigning ? `${statePrefix}-browser.json` : `${statePrefix}-${context.address.toLowerCase()}.json`);
+  // A host refresh failure must not turn a successful transaction into a failed job.
+  const notifyHost = () => { try { options.onActionFinished?.(); } catch { /* The host can refresh on focus. */ } };
   const jobs = new JobRunner({
     onFinish: () => {
       views.invalidate();
-      // A host refresh failure must not turn a successful transaction into a failed job.
-      try { options.onActionFinished?.(); } catch { /* The host can refresh on focus. */ }
+      notifyHost();
     },
     ...(!readOnly || browserSigning ? { journalPath } : {}),
   });
   // A hosted session (no web bundle) does not tell browsers where the host keeps its files.
   registerRoutes(app, { ctx: context, jobs, views, readOnly, dataDir: options.serveWeb === false ? null : dataDir, selectedAddress, originBuyer, browserSigning, onAuthorize: options.onAuthorize, rememberTransaction });
   if (browserSigning) {
+    /**
+     * A transaction the wallet sent after its request was cancelled, bookkept like an ordinary confirmed
+     * step: position history and the read barrier first, then the Activity step, then fresh views.
+     */
+    const recordLateConfirmation = async (job: JobView, hash: string) => {
+      context.invalidate();
+      await rememberTransaction(hash, job.owner);
+      jobs.recordLate(job.id, 'Sent by your wallet after you cancelled', hash);
+      context.invalidate();
+      views.invalidate();
+      notifyHost();
+    };
+    /** The running job the pending wallet request belongs to; the notice and a late confirmation use the same one. */
+    const walletJob = () => {
+      const transaction = browserSigning.request;
+      return transaction ? jobs.runningFor(selectedAddress ?? transaction.from) : undefined;
+    };
     app.post<{ Body: { address?: string; chainId?: number; refresh?: boolean; disconnect?: boolean } }>('/api/wallet', async (request, reply) => {
       const body = request.body ?? {};
       try {
@@ -184,7 +262,8 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
         if (next === ZeroAddress) throw new Error('Connect a non-zero wallet address.');
         if (next && body.chainId !== chain.evmChainId) throw new Error('Switch your wallet to the dashboard network.');
         const current = await context.signer?.getAddress() ?? null;
-        if (next && selectedAddress && !jobs.busy) await assertSelectedWallet(context, selectedAddress, next, 'connection');
+        // Check the wallet before a switch may drop an unopened request, so an unrelated wallet cannot cancel it.
+        if (next && selectedAddress && (!jobs.busy || browserSigning.switchable)) await assertSelectedWallet(context, selectedAddress, next, 'connection');
         // A tab without a wallet (still reconnecting, or a second tab opened from VPR) must not
         // downgrade the connected session; only an explicit disconnect clears the signer.
         if (next === current || (next === null && !body.disconnect)) {
@@ -194,7 +273,10 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
           return { ok: true, data: { changed: false } };
         }
         // Check before cancelling: a refused switch must not poison the running job's signer.
-        if (jobs.busy && !(next === null && body.disconnect)) return reply.code(409).send({ ok: false, error: 'Waiting for the previous wallet action to finish. Submitted transactions are still tracked.' });
+        // A switch drops an unopened approval (the job fails). An open wallet prompt keeps the session
+        // until it is approved, rejected or cancelled; a submitted transaction until it confirms.
+        // Rechecked after the wallet check above, which may have waited on the chain.
+        if (jobs.busy && !(next === null && body.disconnect) && !browserSigning.switchable) return reply.code(409).send({ ok: false, error: 'A wallet request is still open. Approve or reject it in your wallet, or cancel it from its notification.' });
         browserSigning.cancel();
         context.address = selectedAddress ?? next ?? context.address;
         if (!selectedAddress) context.buyerAddress = await buyerAccountFor(next);
@@ -214,9 +296,17 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
       try { browserSigning.begin(request.body.id); return { ok: true, data: {} }; }
       catch (error) { return reply.code(409).send({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
+    app.post<{ Body: { id: string } }>('/api/wallet/cancel', async (request, reply) => {
+      try {
+        const job = walletJob();
+        browserSigning.abandon(request.body?.id, job && (tx => { void recordLateConfirmation(job, tx.hash); }));
+        return { ok: true, data: {} };
+      }
+      catch (error) { return reply.code(409).send({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
+    });
     app.get('/api/wallet/request', async () => {
       const transaction = browserSigning.request;
-      const job = transaction ? jobs.list(selectedAddress ?? transaction.from).find(job => job.status === 'running') : undefined;
+      const job = walletJob();
       return { ok: true, data: transaction ? { ...transaction, ...(job ? { jobId: job.id } : {}) } : null };
     });
     app.post<{ Body: { id: string; hash?: string; error?: string } }>('/api/wallet/result', async (request, reply) => {

@@ -7,6 +7,30 @@ import { createPrng, derive } from './prng.mjs';
 const FIXTURE_PNG = join(dirname(fileURLToPath(import.meta.url)), '..', 'fixtures', 'pixel.png');
 export const MOCK_USAGE = { prompt_tokens: 10, completion_tokens: 8, total_tokens: 18 };
 export const NO_USAGE_MARKER = '[no-usage]';
+/**
+ * `[parallel-tools]` in a streamed prompt that offers tools: the user turn is answered with two parallel tool calls
+ * that share `index: 0` and differ only by `id`, as some OpenAI-compatible upstreams stream them. The turn after the
+ * tool results gets the usual text reply.
+ */
+export const PARALLEL_TOOLS_MARKER = '[parallel-tools]';
+/**
+ * `[shell-write]` in a streamed prompt that offers `bash`: the user turn is answered with one file-changing shell
+ * call (`touch testbench-shell-write.txt`), which a desktop chat in Ask first stops to approve. The turn after the
+ * tool result gets the usual text reply.
+ */
+export const SHELL_WRITE_MARKER = '[shell-write]';
+/**
+ * `[long-write:N]` in the last user message of a streamed prompt that offers `write`: the turn is answered with one
+ * `write` call to `testbench-long-write-N.txt` whose content is N output tokens (4 characters each), like an agent
+ * writing a big file. As an upstream does, the call
+ * stops at the request's `max_tokens` (or `max_completion_tokens`): a cut call ends with `finish_reason: "length"`,
+ * its arguments unfinished, and reports `max_tokens` output tokens. The turn after the tool result gets the usual
+ * text reply. N is at most `MAX_LONG_WRITE_TOKENS`; a larger N is not a marker.
+ */
+export const LONG_WRITE_MARKER = /\[long-write:(\d+)\]/;
+export const MAX_LONG_WRITE_TOKENS = 200_000;
+/** The file a `[long-write:N]` answer writes. */
+export const longWriteFile = (tokens) => `testbench-long-write-${tokens}.txt`;
 const FIXED_IMAGE_INPUT_TOKENS = 10;
 const WORDS = 'the quick brown fox jumps over lazy dogs while seven agents argue about payment channels'.split(' ');
 const TAG = /\[req:([a-z0-9-]+)\]/i;
@@ -24,6 +48,12 @@ function makeText(tokens) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** The output limit a Chat Completions request asks for, or null when it sets none. */
+function requestedMaxTokens(body) {
+  const value = body.max_tokens ?? body.max_completion_tokens;
+  return Number.isInteger(value) && value > 0 ? value : null;
+}
 
 /**
  * Micro-USDC for `usage` at a model's price: USD per million tokens is micro-USDC per token, rounded once
@@ -48,8 +78,11 @@ export function usageCost(price = {}, { prompt = 0, completion = 0, images = 0 }
  *
  * `random` only seeds the mock: each request draws from its own stream keyed by tag and attempt, so what a request
  * gets does not depend on the order concurrent requests arrive in. The ledger records the drawn `latencyMs`.
+ *
+ * `reasoningEfforts` (`{ model: ['low', ...] }`) lists those models' reasoning levels in `/v1/models` the way xAI
+ * does (`capabilities.reasoning_effort`); every other model is listed without levels.
  */
-export async function startMock({ models, label = 'mock', latencyMs = 0, usage = 'fixed', latencyRangeMs = [50, 3000], outTokens = [100, 4000], fault500Rate = 0, disconnectRate = 0, pricing = {}, random = Math.random }) {
+export async function startMock({ models, label = 'mock', latencyMs = 0, usage = 'fixed', latencyRangeMs = [50, 3000], outTokens = [100, 4000], fault500Rate = 0, disconnectRate = 0, pricing = {}, reasoningEfforts = {}, random = Math.random }) {
   const png = await readFile(FIXTURE_PNG);
   const state = { latencyMs, faults: { fault500Rate, disconnectRate }, requests: [], deliveries: new Map(), active: 0, maxActive: 0 };
   const known = new Set(models);
@@ -66,7 +99,7 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
     return entry;
   };
 
-  async function chat(request, response, body, gone) {
+  async function chat(request, response, body, gone, requestRecord) {
     const content = JSON.stringify(body.messages ?? '');
     const tagged = content.match(TAG);
     const tag = tagged ? tagged[1] : `untagged-${state.requests.length}`;
@@ -83,12 +116,75 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
     const text = load ? makeText(completion) : `Hello from ${label} (${body.model}).`;
     const id = `chatcmpl-${tag}`;
     const created = Math.floor(Date.now() / 1000);
+    // One Chat Completions stream chunk, for every streamed answer below.
+    const chunk = (choices, usageChunk = null) => `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model: body.model, choices, usage: usageChunk })}\n\n`;
+    // Ends every streamed answer below: its finish frame, usage only when the request asks for it (as the OpenAI spec
+    // says), and the end marker.
+    const finishStream = (finishReason, usage = usageBody) => {
+      response.write(chunk([{ index: 0, delta: {}, finish_reason: finishReason }]));
+      if (reportsUsage && body.stream_options?.include_usage === true) response.write(chunk([], usage));
+      response.end('data: [DONE]\n\n');
+      entry.status = 'ok';
+    };
+    // Opens every streamed answer below once `waitMs` has passed, with its tool calls counted in the ledger: false
+    // when the client left meanwhile.
+    const startStream = async (waitMs, toolCalls = 0) => {
+      await sleep(waitMs);
+      if (gone()) { entry.status = 'client-gone'; return false; }
+      entry.started = true;
+      if (toolCalls > 0) entry.toolCalls = toolCalls;
+      response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+      return true;
+    };
 
     if (tagged && draw() < state.faults.fault500Rate) {
       await sleep(totalMs / 3);
       entry.status = '500';
       response.writeHead(500, { 'content-type': 'application/json' });
       response.end(JSON.stringify({ error: { message: 'mock upstream internal error', type: 'server_error' } }));
+      return;
+    }
+    const toolNames = (Array.isArray(body.tools) ? body.tools : []).map((tool) => tool?.function?.name).filter((name) => typeof name === 'string');
+    if (stream && content.includes(PARALLEL_TOOLS_MARKER) && toolNames.length > 0 && body.messages?.at(-1)?.role === 'user') {
+      // A read-only tool when one is offered, so a desktop chat runs both calls without an approval prompt.
+      const name = toolNames.includes('read') ? 'read' : toolNames[0];
+      if (!await startStream(totalMs, 2)) return;
+      const call = (callId, path) => ({ index: 0, id: callId, type: 'function', function: { name, arguments: JSON.stringify({ path }) } });
+      response.write(chunk([{ index: 0, delta: { role: 'assistant', content: null, tool_calls: [call(`call_${tag}_a`, 'testbench-missing-a.txt')] }, finish_reason: null }]));
+      response.write(chunk([{ index: 0, delta: { tool_calls: [call(`call_${tag}_b`, 'testbench-missing-b.txt')] }, finish_reason: null }]));
+      finishStream('tool_calls');
+      return;
+    }
+    if (stream && content.includes(SHELL_WRITE_MARKER) && toolNames.includes('bash') && body.messages?.at(-1)?.role === 'user') {
+      if (!await startStream(totalMs, 1)) return;
+      const call = { index: 0, id: `call_${tag}_shell`, type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: 'touch testbench-shell-write.txt' }) } };
+      response.write(chunk([{ index: 0, delta: { role: 'assistant', content: null, tool_calls: [call] }, finish_reason: null }]));
+      finishStream('tool_calls');
+      return;
+    }
+    const lastMessage = body.messages?.at(-1);
+    const longWrite = lastMessage?.role === 'user' ? JSON.stringify(lastMessage.content ?? '').match(LONG_WRITE_MARKER) : null;
+    const wanted = longWrite ? Number(longWrite[1]) : 0;
+    if (stream && longWrite && wanted <= MAX_LONG_WRITE_TOKENS && toolNames.includes('write')) {
+      const maxTokens = requestRecord.maxTokens ?? null;
+      const cut = maxTokens !== null && maxTokens < wanted;
+      const outTokens = cut ? maxTokens : wanted;
+      // A cut call sends only its first outTokens × 4 characters, so only that much content is made.
+      const args = JSON.stringify({ path: longWriteFile(wanted), content: makeText(outTokens) });
+      const sent = cut ? args.slice(0, outTokens * 4) : args;
+      const finishReason = cut ? 'length' : 'tool_calls';
+      Object.assign(entry, { completion: outTokens, cost: String(usageCost(pricing[body.model], { prompt, completion: outTokens })), toolCalls: 1 });
+      // On the request, not only the ledger: the next turn resends the conversation, so it carries the same tag.
+      requestRecord.longWrite = { tokens: wanted, maxTokens, finishReason, outTokens };
+      if (!await startStream(totalMs)) return;
+      const callId = `call_${tag}_write`;
+      response.write(chunk([{ index: 0, delta: { role: 'assistant', content: null, tool_calls: [{ index: 0, id: callId, type: 'function', function: { name: 'write', arguments: '' } }] }, finish_reason: null }]));
+      const step = 4096;
+      for (let offset = 0; offset < sent.length; offset += step) {
+        if (gone()) { entry.status = 'client-gone'; return; }
+        response.write(chunk([{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: sent.slice(offset, offset + step) } }] }, finish_reason: null }]));
+      }
+      finishStream(finishReason, { prompt_tokens: prompt, completion_tokens: outTokens, total_tokens: prompt + outTokens });
       return;
     }
     const disconnect = tagged && draw() < state.faults.disconnectRate;
@@ -104,11 +200,7 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
     }
     // Streaming: under load the first byte comes after ~20% of the latency and the rest in chunks over the
     // remaining time; fixed usage waits the whole latency, then sends one chunk.
-    await sleep(load ? totalMs * 0.2 : totalMs);
-    if (gone()) { entry.status = 'client-gone'; return; }
-    entry.started = true;
-    response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
-    const chunk = (choices, usageChunk = null) => `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model: body.model, choices, usage: usageChunk })}\n\n`;
+    if (!await startStream(load ? totalMs * 0.2 : totalMs)) return;
     const pieces = load ? Math.max(2, Math.min(40, Math.ceil(text.length / 400))) : 1;
     const step = Math.ceil(text.length / pieces);
     const cutAt = disconnect ? Math.max(1, betweenInt(draw, [1, Math.max(1, pieces - 1)])) : -1;
@@ -120,11 +212,24 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
       if (load) await sleep((totalMs * 0.8) / pieces);
     }
     if (gone()) { entry.status = 'client-gone'; return; }
-    response.write(chunk([{ index: 0, delta: {}, finish_reason: 'stop' }]));
-    // As the OpenAI spec says: a stream carries usage only when the request asks for it.
-    if (reportsUsage && body.stream_options?.include_usage === true) response.write(chunk([], usageBody));
-    response.end('data: [DONE]\n\n');
-    entry.status = 'ok';
+    finishStream('stop');
+  }
+
+  // Speech as OpenAI answers `/v1/audio/speech`: MP3 audio (silent 417-byte MPEG-1 layer III frames, 128 kbps,
+  // 44.1 kHz), or with `stream_format: "sse"` the same bytes in base64 `speech.audio.delta` events, cut mid-frame,
+  // then `speech.audio.done` with the usage (the `CreateSpeechResponseStreamEvent` schema of OpenAI's API reference).
+  function speech(response, body) {
+    const audio = Buffer.alloc(417 * 8);
+    for (let frame = 0; frame < 8; frame += 1) audio.set([0xff, 0xfb, 0x90, 0x00], frame * 417);
+    if (body.stream_format !== 'sse') {
+      response.writeHead(200, { 'content-type': 'audio/mpeg' });
+      return response.end(audio);
+    }
+    const event = (type, data) => `data: ${JSON.stringify({ type, ...data })}\n\n`;
+    response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' });
+    for (let offset = 0; offset < audio.length; offset += 1000) response.write(event('speech.audio.delta', { audio: audio.subarray(offset, offset + 1000).toString('base64') }));
+    const inputTokens = Math.max(1, Math.ceil(String(body.input ?? '').length / 4));
+    response.end(event('speech.audio.done', { usage: { input_tokens: inputTokens, output_tokens: 100, total_tokens: inputTokens + 100 } }));
   }
 
   async function image(response, body) {
@@ -136,7 +241,23 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
     const inputTokens = load ? Math.max(1, Math.ceil(prompt.length / 4)) : FIXED_IMAGE_INPUT_TOKENS;
     const latency = load ? between(requestRandom(tag), latencyRangeMs) : 0;
     if (load) await sleep(latency);
-    const entry = record(tag, { status: 'ok', started: true, image: true, n, model: body.model, prompt: inputTokens, latencyMs: latency, cost: String(usageCost(pricing[body.model], { prompt: inputTokens, images: n })) });
+    const stream = body.stream === true;
+    const entry = record(tag, { status: 'ok', started: true, image: true, stream, n, model: body.model, prompt: inputTokens, latencyMs: latency, cost: String(usageCost(pricing[body.model], { prompt: inputTokens, images: n })) });
+    if (stream) {
+      // OpenAI's stream for its GPT image models (`stream: true`, API reference and SDK event types):
+      // `partial_images` (0-3) partial events, then one completed event with the final image and the usage.
+      const created_at = Math.floor(Date.now() / 1000);
+      const image = { b64_json: png.toString('base64'), background: body.background ?? 'auto', created_at, output_format: body.output_format ?? 'png', quality: body.quality ?? 'auto', size: body.size ?? 'auto' };
+      const event = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+      const partials = Math.max(0, Math.min(3, Number(body.partial_images ?? 0)));
+      response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' });
+      for (let index = 0; index < n; index += 1) {
+        for (let partial = 0; partial < partials; partial += 1) response.write(event('image_generation.partial_image', { ...image, partial_image_index: partial }));
+        response.write(event('image_generation.completed', { ...image, usage: { input_tokens: inputTokens, output_tokens: 0, total_tokens: inputTokens, input_tokens_details: { text_tokens: inputTokens, image_tokens: 0 } } }));
+      }
+      response.end();
+      return entry;
+    }
     response.writeHead(200, { 'content-type': 'application/json' });
     response.end(JSON.stringify({
       created: Math.floor(Date.now() / 1000),
@@ -161,20 +282,28 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
       const text = Buffer.concat(chunks).toString('utf8');
       const body = text ? JSON.parse(text) : {};
       const path = (request.url ?? '/').split('?')[0];
-      state.requests.push({ method: request.method, path, model: body.model ?? null, stream: Boolean(body.stream), includeUsage: body.stream_options?.include_usage ?? null, at: Date.now() });
+      const last = Array.isArray(body.messages) ? body.messages.at(-1) : null;
+      const requestRecord = {
+        method: request.method, path, model: body.model ?? null, stream: Boolean(body.stream), includeUsage: body.stream_options?.include_usage ?? null, maxTokens: requestedMaxTokens(body), reasoningEffort: body.reasoning_effort ?? null, at: Date.now(),
+        // What a client's tool reported back (the start of the last tool message), e.g. how much a write wrote.
+        ...(last?.role === 'tool' ? { toolResult: (typeof last.content === 'string' ? last.content : JSON.stringify(last.content)).slice(0, 200) } : {}),
+      };
+      state.requests.push(requestRecord);
       if (request.method === 'GET' && path === '/v1/models') {
         if (state.latencyMs > 0) await sleep(state.latencyMs);
-        return json(200, { object: 'list', data: models.map((id) => ({ id, object: 'model', owned_by: 'antseed-testbench' })) });
+        const entry = (id) => ({ id, object: 'model', owned_by: 'antseed-testbench', ...(Object.hasOwn(reasoningEfforts, id) ? { capabilities: { reasoning_effort: [...reasoningEfforts[id]] } } : {}) });
+        return json(200, { object: 'list', data: models.map(entry) });
       }
       if (request.method !== 'POST') return json(404, { error: { message: `No mock route for ${request.method} ${path}`, type: 'invalid_request_error' } });
       if (body.model !== undefined && !known.has(body.model)) {
         return json(404, { error: { message: `The model ${body.model} does not exist`, type: 'invalid_request_error', code: 'model_not_found' } });
       }
-      if (path === '/v1/chat/completions') return await chat(request, response, body, () => gone);
+      if (path === '/v1/chat/completions') return await chat(request, response, body, () => gone, requestRecord);
       if (path === '/v1/images/generations') {
         if (usage !== 'load' && state.latencyMs > 0) await sleep(state.latencyMs);
         return await image(response, body);
       }
+      if (path === '/v1/audio/speech') return speech(response, body);
       return json(404, { error: { message: `No mock route for ${path}`, type: 'invalid_request_error' } });
     } catch (error) {
       if (!response.headersSent) json(500, { error: { message: error.message, type: 'server_error' } });
@@ -192,6 +321,8 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
     port: server.address().port,
     state,
     setLatency(ms) { state.latencyMs = ms; },
+    /** Prices the ledger's later responses at `next` (per model, as `pricing`), after the seller's price changed. */
+    setPricing(next) { pricing = next; },
     /** Changes the fault rates for requests that arrive from now on. */
     setFaults({ fault500Rate: nextFault500 = state.faults.fault500Rate, disconnectRate: nextDisconnect = state.faults.disconnectRate } = {}) {
       state.faults = { fault500Rate: nextFault500, disconnectRate: nextDisconnect };

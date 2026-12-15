@@ -1,5 +1,6 @@
 import { formatEther, formatUnits } from 'ethers';
 import { debugLog, debugWarn } from '../utils/debug.js';
+import { formatRpcErrorForLog } from '../payments/rpc-error-log.js';
 
 /** Refuel once the wallet holds less than this (10× the default pause minimum). */
 export const DEFAULT_REFUEL_TRIGGER_WEI = 500_000_000_000_000n;
@@ -225,7 +226,8 @@ export class GasAutoRefueler {
         this._history = this._history.filter((entry) => entry !== dropped);
         await this._persist();
       }
-      const error = err instanceof Error ? err.message : String(err);
+      // Stored in the snapshot (daemon state, `seller status`), logged and sent to alerts: no RPC URL, which can hold a key.
+      const error = formatRpcErrorForLog(err);
       this._failures += 1;
       const backoff = Math.min(REFUEL_MAX_BACKOFF_MS, REFUEL_FAILURE_BACKOFF_MS * 2 ** (this._failures - 1));
       this._nextAttemptAt = this._now() + backoff;

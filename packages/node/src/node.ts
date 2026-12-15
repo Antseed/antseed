@@ -31,7 +31,7 @@ import {
   SUBNET_COUNT,
   type DHTNodeConfig,
 } from "./discovery/dht-node.js";
-import { toBootstrapConfig, OFFICIAL_BOOTSTRAP_NODES, mergeBootstrapNodes } from "./discovery/bootstrap.js";
+import { toBootstrapConfig, OFFICIAL_BOOTSTRAP_NODES, PUBLIC_FALLBACK_BOOTSTRAP_NODES, mergeBootstrapNodes } from "./discovery/bootstrap.js";
 import {
   ConnectionManager,
   PeerConnection,
@@ -46,6 +46,7 @@ import type { PeerVerifications, ServiceHealth } from "./discovery/peer-metadata
 import { mergeProviderAnnouncements, serviceHealthOf } from "./discovery/peer-metadata.js";
 import { verifyPeerMetadataDomains } from "./discovery/domain-verification.js";
 import { verifyPeerMetadataGithub } from "./discovery/github-verification.js";
+import { normalizePeerId } from "./discovery/verification-utils.js";
 import {
   PeerLookup,
   DEFAULT_LOOKUP_CONFIG,
@@ -70,10 +71,11 @@ import {
 } from "./types/protocol.js";
 import { VerificationStorage } from "./verification/storage.js";
 import { VerificationSampler } from "./verification/samples.js";
+import { VerificationRetention } from "./verification/retention.js";
 import type { ResponseAuthSink } from "@antseed/buyer-core";
 import { FrameDecoder, encodeFrame } from "./p2p/message-protocol.js";
 import { KeepaliveManager, buildPongPayload } from "./p2p/keepalive.js";
-import { DEFAULT_INBOUND_IDLE_TIMEOUT_MS, InboundIdleTracker } from "./p2p/inbound-idle-tracker.js";
+import { DEFAULT_INBOUND_IDLE_TIMEOUT_MS, FREE_SESSION_IDLE_TIMEOUT_MS, InboundIdleTracker } from "./p2p/inbound-idle-tracker.js";
 import { MessageType } from "./types/protocol.js";
 import type {
   Provider,
@@ -105,6 +107,11 @@ import {
   type StoredChannel,
 } from "./payments/index.js";
 import { debugLog, debugWarn } from "./utils/debug.js";
+import { NodeWorkerE2EClient, type NodeWorkerE2EClientOptions } from "./colony-pool/client.js";
+import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from "./colony-pool/worker-crypto.js";
+import { ColonyPoolClient } from "./payments/evm/colony-pool-client.js";
+import { endedColonyPool, settleEndedChannelHeld } from "./colony-pool/held-release.js";
+import { formatRpcErrorForLog } from "./payments/rpc-error-log.js";
 import { parsePublicAddress } from "./discovery/public-address.js";
 import { MAX_PEER_CAPABILITIES } from "./discovery/metadata-validator.js";
 import { sanitizePeerDisplayName } from "./discovery/display-name.js";
@@ -116,7 +123,7 @@ import { SellerPoolsClient } from "./payments/evm/seller-pools-client.js";
 import { FreeTierStakeResolver } from "./payments/free-tier-stake-resolver.js";
 import { encodeFreeTierDelegationsHeader, type FreeTierDelegation } from "./payments/free-tier-delegation.js";
 import { Contract as EthersContract, type AbstractProvider } from "ethers";
-import { SellerPaymentManager, type SellerPaymentConfig } from "./payments/seller-payment-manager.js";
+import { SellerPaymentManager, type EndedChannelAuth, type SellerPaymentConfig } from "./payments/seller-payment-manager.js";
 import { IdentityClient } from "./payments/evm/identity-client.js";
 import { SellerRequestHandler, assertSameNameUpstreamsAgree, assertSingleRoutingService } from "./seller-request-handler.js";
 import { ServicePerformanceTracker } from "./health/service-performance.js";
@@ -297,6 +304,8 @@ export interface NodePaymentsConfig {
   defaultAuthDurationSecs?: number;
   /** Minimum USDC per request (base units) for seller. Default: "10000" ($0.01). */
   minBudgetPerRequest?: string;
+  /** First reserve the seller suggests to a new buyer (base units). Default: "1000000" ($1.00). */
+  suggestedReserveAmount?: string;
   /** Minimum unsettled delta (base units) required before idle settle submits a tx. Default: "2000" (~$0.002). */
   minSettleDelta?: string;
   /** Serve channels whose buyer already requested close on-chain, risking uncollectible work. Default: false. */
@@ -313,6 +322,8 @@ export interface NodePaymentsConfig {
   disableMetadataV2Services?: boolean;
   /** Deployed AntseedDepositRelay contract address (gasless deposit sweeps). */
   depositRelayAddress?: string;
+  /** Chainlink ETH/USD aggregator the sweep relayer prices gas with (chain-config `ethUsdPriceFeedAddress`). */
+  ethUsdPriceFeedAddress?: string;
 }
 
 export interface NodeRelayerConfig {
@@ -334,6 +345,18 @@ export interface NodeVerificationConfig {
   maxSampleBytes?: number;
   /** Optional directory for verification samples. Default: <dataDir>/verification_samples. */
   samplesDir?: string;
+  /**
+   * ResponseAuth records in verification.db older than this are deleted, in
+   * the background shortly after start and then hourly. 0 keeps every record.
+   * Default: 24 hours.
+   */
+  responseAuthRetentionMs?: number;
+  /** Evidence samples older than this are deleted. 0 keeps samples of any age. Default: 7 days. */
+  sampleRetentionMs?: number;
+  /** Above this many bytes of samples in total, the oldest are deleted. 0 = no limit. Default: 1 GiB. */
+  maxTotalSampleBytes?: number;
+  /** Above this many samples, the oldest are deleted. 0 = no limit. Default: 10,000. */
+  maxSampleCount?: number;
 }
 
 export interface NodeConfig {
@@ -353,6 +376,8 @@ export interface NodeConfig {
   maxInboundConnections?: number;
   /** Seller only: inbound sockets from one IP at once (raise it behind a TLS gateway or forwarder). Default 64. */
   maxInboundConnectionsPerIp?: number;
+  /** Seller only: `GET /metadata` requests answered per IP per minute (raise it behind a TLS gateway or forwarder; 0 = no limit). Default 60. */
+  metadataRequestsPerIpPerMinute?: number;
   /**
    * Seller only: announce each provider by an ID (see announcedProviderId)
    * instead of its plugin name, so buyers do not learn the plugin. Off by
@@ -362,8 +387,9 @@ export interface NodeConfig {
   announceProviderIds?: boolean;
   /**
    * Seller only: close a buyer's connection after this long with no traffic,
-   * unless the buyer has a paid channel or a free usage session open. 0 keeps
-   * idle connections. Default 30 minutes.
+   * unless the buyer has a paid channel open. A buyer with only a free usage
+   * session open is kept for 2 hours when that is longer. 0 keeps idle
+   * connections. Default 30 minutes.
    */
   inboundIdleTimeoutMs?: number;
   dataDir?: string;           // Default: ~/.antseed
@@ -381,8 +407,59 @@ export interface NodeConfig {
   maxStreamBufferBytes?: number;
   /** Maximum upload body size (bytes) a seller will accept per request. Default: 64 MiB. */
   maxUploadBodyBytes?: number;
+  /**
+   * Seller only: buyer peer IDs (40 hex chars, with or without 0x) whose requests are refused with
+   * 403 `buyer_blocked`. Change it at runtime with `setBlockedBuyers`.
+   */
+  blockedBuyers?: string[];
+  /**
+   * Most request body bytes a seller holds at once across all buyers, uploads still
+   * arriving included; past it a request gets a retryable 503. Never below
+   * `maxUploadBodyBytes`. Default: 256 MiB.
+   */
+  maxInFlightRequestBytes?: number;
   /** Maximum wall time allowed for a streaming response. Default: 30 minutes. */
   maxStreamDurationMs?: number;
+  /**
+   * Only send colony pools requests for workers whose operator-bound Mac Apple
+   * attests, from the pool operator's MDM (docs/protocol/colony-pool.md). Apple
+   * attests the Mac the operator bound to the worker, not that the worker's
+   * keys, or its decryption of requests, are on it.
+   * A worker's own hardening report is self-signed, so it is shown but never
+   * enforced.
+   */
+  requireAppleVerifiedBoundMacs?: boolean;
+  /**
+   * How many of a colony pool's top-ranked workers each request is encrypted
+   * for (1 to 3, default 1). With 1, each request is readable by a single
+   * worker and is never sent to another: the buyer holds up to 3 assigned
+   * workers and rotates between them (with `colonyPoolReassign`, a request
+   * whose worker is busy while another is free is handed back unsent and
+   * encrypted for the next). With 2 or 3, the pool can fail over
+   * between them without a round trip, and a request none of them could take
+   * is encrypted again for new workers once: any of them could read it.
+   */
+  colonyPoolRecipients?: number;
+  /**
+   * With one recipient, let a colony pool hand a request back unsent when its
+   * worker is busy and another is free, and encrypt it for that one (default
+   * off: only the pool's word says no worker read it, so the request waits for
+   * its own worker).
+   */
+  colonyPoolReassign?: boolean;
+  /**
+   * Only encrypt colony pool requests to these worker addresses. The pool
+   * operator chooses the workers and may run some itself; unset, any worker
+   * certified for the seller is used.
+   */
+  colonyPoolAllowedWorkers?: string[];
+  /**
+   * Only encrypt colony pool requests to workers whose own attestation names
+   * one of these Apple Developer team IDs. The team ID is self-reported, not
+   * proof of who signed the worker's build: a modified worker can report any
+   * team. Use `colonyPoolAllowedWorkers` to restrict who reads a request.
+   */
+  colonyPoolAllowedTeamIds?: string[];
   /** Allow private/loopback IPs in DHT lookups. Default: false. Set true for local testing. */
   allowPrivateIPs?: boolean;
   /** Use only the provided bootstrapNodes and skip the official public DHT nodes. Default: false.
@@ -496,6 +573,10 @@ const EXTERNAL_VERIFICATION_RESULT_TTL_MS = IDENTITY_HISTORY_TTL_MS;
  *  so a peer that hasn't answered in 3s isn't going to win the deposit —
  *  move on. */
 const DEFAULT_SWEEP_OFFER_TIMEOUT_MS = 3_000;
+/** How long after a relayer's 'submitted' the round waits for it to report it could not send the
+ *  sweep before counting the sweep as taken. A send the node refuses fails within a second or
+ *  two; a healthy relayer usually reports 'confirmed' in that time anyway. */
+const SWEEP_SUBMIT_FAILURE_GRACE_MS = 5_000;
 /** How long a relayer that accepted a sweep and then failed to submit it is offered none. */
 const FAILED_SWEEP_RELAYER_COOLDOWN_MS = 15 * 60_000;
 /** How long after accepting a sweep a relayer's failure report still counts against it. */
@@ -510,6 +591,11 @@ const BUYER_CHANNEL_RECONCILE_INTERVAL_MS = 5 * 60_000;
  * after it is kept in the channel store and resubmitted on the next start.
  */
 const SELLER_STOP_TOP_UP_WAIT_MS = 5_000;
+/**
+ * How long a stop waits for channel-ended calls still running. One that
+ * outlasts it keeps its stored notice and is made again on the next start.
+ */
+const SELLER_STOP_CHANNEL_ENDED_WAIT_MS = 5_000;
 
 /** Verdict on one seller-signed response receipt, emitted as `response-auth`. */
 export interface ResponseAuthEvent {
@@ -522,12 +608,37 @@ export interface ResponseAuthEvent {
   verificationError: string | null;
 }
 
+/** `capabilities` without repeats and without any already in `present`, in first-seen order. */
+function uniqueCapabilities(capabilities: readonly string[], present: readonly string[] = []): string[] {
+  const seen = new Set(present);
+  const result: string[] = [];
+  for (const capability of capabilities) {
+    if (seen.has(capability)) continue;
+    seen.add(capability);
+    result.push(capability);
+  }
+  return result;
+}
+
+/**
+ * A provider's peer capabilities, with its colony-pool capability naming it
+ * as buyers see it (its ID under announceProviderIds), so buyers that resolve
+ * a pool's service to that ID still encrypt to its workers.
+ */
+export function providerPeerCapabilities(provider: Provider, announcedName: string): string[] {
+  const own = workerE2EProviderCapability(provider.name);
+  return (provider.peerCapabilities ?? []).map((capability) =>
+    capability === own ? workerE2EProviderCapability(announcedName) : capability);
+}
+
 export class AntseedNode extends EventEmitter {
   private _config: NodeConfig;
   private _identity: Identity | null = null;
   private _dht: DHTNode | null = null;
   private _connectionManager: ConnectionManager | null = null;
   private _providers: Provider[] = [];
+  /** stop() stopped the registered providers: what their init() opened is released, and only their host can init them again. */
+  private _providersStopped = false;
   private _provers: Prover[] = [];
   private _router: Router | null = null;
   private _started = false;
@@ -544,6 +655,7 @@ export class AntseedNode extends EventEmitter {
   private _nat: NatTraversal | null = null;
   private _metering: MeteringStorage | null = null;
   private _resourceOwnership: ResourceOwnershipStore | null = null;
+  private _blockedBuyers = new Set<string>();
   /** How each service served buyers lately, announced in the seller's metadata. */
   private readonly _servicePerformance = new ServicePerformanceTracker();
   private _receiptGenerator: ReceiptGenerator | null = null;
@@ -587,12 +699,17 @@ export class AntseedNode extends EventEmitter {
   private _buyerHandler: BuyerRequestHandler | null = null;
   /** Seller-side payment manager (initialized when seller has payment config). */
   private _sellerPaymentManager: SellerPaymentManager | null = null;
+  /** This seller's colony pool contract, once a channel of it ended without the pool's close. */
+  /** Per pool contract: an ended channel's hold is in the pool it was reserved for. */
+  private readonly _colonyPoolClients = new Map<string, ColonyPoolClient>();
   /** Shared channel store for payment persistence. */
   private _channelStore: ChannelStore | null = null;
   /** Buyer-side response authentication storage. */
   private _verificationStorage: VerificationStorage | null = null;
   /** Buyer-side plaintext evidence sampler for verified response auths. */
   private _verificationSampler: VerificationSampler | null = null;
+  /** Background pruning that keeps verification.db and the evidence samples bounded. */
+  private _verificationRetention: VerificationRetention | null = null;
   /** Periodic timeout checker interval. */
   private _timeoutCheckerInterval: ReturnType<typeof setInterval> | null = null;
   private _buyerReconcileTimer: ReturnType<typeof setInterval> | null = null;
@@ -634,6 +751,15 @@ export class AntseedNode extends EventEmitter {
   constructor(config: NodeConfig) {
     super();
     this._config = config;
+    this.setBlockedBuyers(config.blockedBuyers ?? []);
+  }
+
+  /**
+   * Replace the buyer peer IDs this seller refuses. Requests from them get 403 `buyer_blocked` (the free
+   * `/v1/models` listing stays open) and emit `request:blocked`. Takes effect on the next request.
+   */
+  setBlockedBuyers(peerIds: string[]): void {
+    this._blockedBuyers = new Set(peerIds.map(normalizePeerId).filter(Boolean));
   }
 
   get peerId(): string | null {
@@ -795,6 +921,10 @@ export class AntseedNode extends EventEmitter {
     if (this._started) {
       throw new Error("Node already started");
     }
+    // A provider stopped by an earlier stop() (also a failed start's) would serve from what it closed.
+    if (this._providersStopped) {
+      throw new Error("This node stopped its providers; start a new node with freshly initialized providers");
+    }
     this._stopping = false;
 
     const dataDir = this._config.dataDir ?? join(homedir(), ".antseed");
@@ -820,7 +950,8 @@ export class AntseedNode extends EventEmitter {
       }
     } catch (error) {
       // A start that fails partway (say the DHT after the payment store and
-      // RPC monitor) releases what it opened, so a retry starts clean.
+      // RPC monitor) releases what it opened, so a retry starts clean. That
+      // stops its providers too: a seller retries with a new node and providers.
       this._started = true;
       await this.stop().catch((err: unknown) => {
         debugWarn(`[Node] Cleanup after a failed start failed: ${err instanceof Error ? err.message : err}`);
@@ -924,7 +1055,15 @@ export class AntseedNode extends EventEmitter {
     // it a moment to land now that no new work can arrive.
     if (this._sellerPaymentManager) {
       await this._sellerPaymentManager.waitForRunningTopUps(SELLER_STOP_TOP_UP_WAIT_MS);
+      // A channel-ended call still running would write to the channel store closed below.
+      await this._sellerPaymentManager.stopChannelEndedCalls(SELLER_STOP_CHANNEL_ENDED_WAIT_MS);
     }
+
+    // Providers last among the seller's parts: no request can reach them now.
+    if (this._providers.some((provider) => provider.stop)) this._providersStopped = true;
+    await Promise.all(this._providers.map((provider) => provider.stop?.().catch((err: unknown) => {
+      debugWarn(`[Node] Failed to stop provider "${provider.name}": ${err instanceof Error ? err.message : err}`);
+    })));
 
     // Stop DHT
     if (this._dht) {
@@ -959,6 +1098,11 @@ export class AntseedNode extends EventEmitter {
       this._resourceOwnership = null;
     }
 
+    // A prune pass in progress is aborted and awaited before its store closes.
+    if (this._verificationRetention) {
+      await this._verificationRetention.stop();
+      this._verificationRetention = null;
+    }
     if (this._verificationStorage) {
       try {
         this._verificationStorage.close();
@@ -1699,8 +1843,7 @@ export class AntseedNode extends EventEmitter {
   getActiveBuyerChannels(buyerIdentity?: string): BuyerChannelSummary[] {
     const { address: buyerAddress, paymentManager } = this._buyerAccount(buyerIdentity);
     if (!buyerAddress || !this._channelStore) return [];
-    return this._channelStore.getBuyerPaymentChannels(buyerAddress)
-      .filter((channel) => channel.status === CHANNEL_STATUS.ACTIVE)
+    return this._channelStore.getBuyerPaymentChannelsByStatus(buyerAddress, CHANNEL_STATUS.ACTIVE)
       .map((channel) => this._buyerChannelSummary(channel, paymentManager));
   }
 
@@ -1899,6 +2042,67 @@ export class AntseedNode extends EventEmitter {
   }
 
   /**
+   * A colony pool contract holds what a channel settled without a worker
+   * attribution; its operators can pay buyer-signed tails from it until a
+   * release gives the rest to the remainder recipient, which anyone may send
+   * once a claim window after the channel ended has passed. Here, for each channel this
+   * seller stopped tracking, the buyer's latest auth (the one this seller's
+   * worker admission accepted) pays its worker tail from that hold, sent from
+   * this node's operator key, if the settlement did not, and the rest is released once the window passed,
+   * under the Channels contract the channel was on: the pool keeps holdings
+   * per Channels contract, and the registry may point at another by now.
+   * Returns when to look again while the window is open. A failure rejects,
+   * so the payment manager keeps the channel's notice and calls this again; a
+   * release already made reads as nothing held. The hold is read in `pool`,
+   * the one the channel ended with (_endedColonyPool, stored with its
+   * notice): a node restarted with another seller contract, or with no colony
+   * pool at all, still settles the old one's.
+   */
+  private async _releaseColonyPoolHeld(channelId: string, channelsAddress: string, latestAuth: EndedChannelAuth | null, pool: string | null): Promise<number | void> {
+    if (!pool) return;
+    const payments = this._config.payments;
+    // Tried again later, not dropped: the pool still holds what the channel settled.
+    if (!payments?.rpcUrl || !this._identity) throw new Error(`No chain access to settle what colony pool ${pool} holds`);
+    let client = this._colonyPoolClients.get(pool.toLowerCase());
+    if (!client) {
+      client = new ColonyPoolClient({
+        rpcUrl: payments.rpcUrl,
+        ...(payments.fallbackRpcUrls ? { fallbackRpcUrls: payments.fallbackRpcUrls } : {}),
+        contractAddress: pool,
+        ...(payments.chainId ? { evmChainId: payments.chainId } : {}),
+      });
+      this._colonyPoolClients.set(pool.toLowerCase(), client);
+    }
+    const callAgainAt = await settleEndedChannelHeld(client, this._identity.wallet, channelsAddress, channelId, latestAuth, (line) => debugLog(`[Node] ${line}`));
+    return callAgainAt ?? undefined;
+  }
+
+  /** The colony pool holding what `channel` settled, as it ends (endedColonyPool); null for none. */
+  private _endedColonyPool(channel: StoredChannel): string | null {
+    if (!this._identity) return null;
+    return endedColonyPool(
+      channel.sellerEvmAddr,
+      {
+        servesColony: this._providers.some((provider) => provider.peerCapabilities?.includes(WORKER_E2E_CAPABILITY)),
+        channelWorkers: this._channelStore?.getChannelWorkers(channel.sessionId).length ?? 0,
+      },
+      this._config.sellerContract?.sellerContract,
+      this._identity.wallet.address,
+    );
+  }
+
+  /** Colony pool trust policy, the same for every buyer identity. */
+  private _workerPolicy(): NodeWorkerE2EClientOptions {
+    return {
+      requireAppleVerifiedBoundMacs: this._config.requireAppleVerifiedBoundMacs === true,
+      ...(this._config.colonyPoolRecipients !== undefined ? { recipients: this._config.colonyPoolRecipients } : {}),
+      ...(this._config.colonyPoolReassign === true ? { reassign: true } : {}),
+      ...(this._config.colonyPoolAllowedWorkers ? { allowedWorkers: this._config.colonyPoolAllowedWorkers } : {}),
+      ...(this._config.colonyPoolAllowedTeamIds ? { allowedTeamIds: this._config.colonyPoolAllowedTeamIds } : {}),
+    };
+  }
+
+  /**
    * Let this buyer node also pay as another wallet. The identity reuses the
    * node's discovery, routing and chain clients; sellers see it as its own
    * buyer with its own connections, channels and deposits. Select it per
@@ -1940,6 +2144,7 @@ export class AntseedNode extends EventEmitter {
       },
       maxUploadBodyBytes: this._config.maxUploadBodyBytes,
       requireSecureTransport: this._config.requireSecureTransport,
+      workerPolicy: this._workerPolicy(),
       freeTierDelegationsHeader: () => this._freeTierDelegationsHeader(identity.wallet.address),
       shared: {
         channelStore: this._channelStore,
@@ -2005,6 +2210,11 @@ export class AntseedNode extends EventEmitter {
       operationTimeoutMs: this._config.dhtOperationTimeoutMs ?? DEFAULT_DHT_CONFIG.operationTimeoutMs,
       allowPrivateIPs: this._config.allowPrivateIPs,
       ...(this._config.bindHost ? { bindHost: this._config.bindHost } : {}),
+      // An isolated network (noOfficialBootstrap) uses only its own bootstrap list.
+      ...(this._config.noOfficialBootstrap ? {} : {
+        knownNodesFile: join(this._config.dataDir ?? join(homedir(), ".antseed"), "dht-nodes.json"),
+        fallbackBootstrapNodes: toBootstrapConfig(PUBLIC_FALLBACK_BOOTSTRAP_NODES),
+      }),
     };
   }
 
@@ -2028,7 +2238,8 @@ export class AntseedNode extends EventEmitter {
         // Keepalive: respond to Ping, dispatch Pong to manager
         if (frame.type === MessageType.Ping) {
           if (conn.state === ConnectionState.Open || conn.state === ConnectionState.Authenticated) {
-            conn.send(encodeFrame({
+            // A socket can stop being writable before the state changes; a throw here would escape its data listener.
+            conn.trySend(encodeFrame({
               type: MessageType.Pong,
               messageId: frame.messageId,
               payload: buildPongPayload(frame.payload),
@@ -2117,13 +2328,14 @@ export class AntseedNode extends EventEmitter {
       const keepalive = new KeepaliveManager({
         sendPing: (payload: Uint8Array) => {
           if (conn.state === ConnectionState.Open || conn.state === ConnectionState.Authenticated) {
-            conn.send(encodeFrame({
+            conn.trySend(encodeFrame({
               type: MessageType.Ping,
               messageId: 0,
               payload,
             }));
           }
         },
+        receivedBytes: () => conn.receivedBytes,
         onDead: () => {
           if (conn.state !== ConnectionState.Open && conn.state !== ConnectionState.Authenticated) return;
           debugWarn(`[Node] Keepalive timeout for ${peerId.slice(0, 12)}...`);
@@ -2133,6 +2345,16 @@ export class AntseedNode extends EventEmitter {
       this._keepalives.get(peerId)?.stop();
       this._keepalives.set(peerId, keepalive);
       keepalive.start();
+    }
+  }
+
+  private _settleIdleSession(spm: SellerPaymentManager, info: { buyerPeerId: string; reason: string }): void {
+    if (info.reason === "idle-settle") {
+      debugLog(`[Node] Idle settle for buyer ${info.buyerPeerId.slice(0, 12)}... — settling channel (keeping open)`);
+      void spm.settleSession(info.buyerPeerId, { settleOnly: true });
+    } else if (info.reason === "idle-timeout") {
+      debugLog(`[Node] Idle timeout for buyer ${info.buyerPeerId.slice(0, 12)}... — closing channel`);
+      void spm.settleSession(info.buyerPeerId, { cleanupOnFailure: true, onlyIfIdle: true });
     }
   }
 
@@ -2189,15 +2411,7 @@ export class AntseedNode extends EventEmitter {
     // Wire idle session events to on-chain settlement
     if (this._sellerPaymentManager) {
       const spm = this._sellerPaymentManager;
-      this._settleOnIdle = (info: { buyerPeerId: string; reason: string }) => {
-        if (info.reason === "idle-settle") {
-          debugLog(`[Node] Idle settle for buyer ${info.buyerPeerId.slice(0, 12)}... — settling channel (keeping open)`);
-          void spm.settleSession(info.buyerPeerId, { settleOnly: true });
-        } else if (info.reason === "idle-timeout") {
-          debugLog(`[Node] Idle timeout for buyer ${info.buyerPeerId.slice(0, 12)}... — closing channel`);
-          void spm.settleSession(info.buyerPeerId, { cleanupOnFailure: true });
-        }
-      };
+      this._settleOnIdle = (info: { buyerPeerId: string; reason: string }) => this._settleIdleSession(spm, info);
       this.on("session:finalized", this._settleOnIdle);
     }
 
@@ -2211,17 +2425,20 @@ export class AntseedNode extends EventEmitter {
       ...(this._config.acceptInboundAddress ? { acceptInboundAddress: this._config.acceptInboundAddress } : {}),
       ...(this._config.maxInboundConnections !== undefined ? { maxInboundConnections: this._config.maxInboundConnections } : {}),
       ...(this._config.maxInboundConnectionsPerIp !== undefined ? { maxInboundConnectionsPerIp: this._config.maxInboundConnectionsPerIp } : {}),
+      ...(this._config.metadataRequestsPerIpPerMinute !== undefined ? { metadataRequestsPerIpPerMinute: this._config.metadataRequestsPerIpPerMinute } : {}),
     });
     const inboundIdleTimeoutMs = this._config.inboundIdleTimeoutMs ?? DEFAULT_INBOUND_IDLE_TIMEOUT_MS;
     if (inboundIdleTimeoutMs > 0) {
       this._inboundIdle = new InboundIdleTracker({
         idleTimeoutMs: inboundIdleTimeoutMs,
-        holdsSession: (buyerPeerId) => Boolean(this._channelStore?.getActiveChannelByPeer(buyerPeerId, CHANNEL_ROLE.SELLER))
-          || (this._sellerFreeUsageManager?.hasSession(buyerPeerId) ?? false),
+        sessionHoldMs: (buyerPeerId) => {
+          if (this._channelStore?.getActiveChannelByPeer(buyerPeerId, CHANNEL_ROLE.SELLER)) return Infinity;
+          return this._sellerFreeUsageManager?.hasSession(buyerPeerId) ? FREE_SESSION_IDLE_TIMEOUT_MS : 0;
+        },
       });
       this._inboundIdleSweep = setInterval(() => {
         const closed = this._inboundIdle?.sweep() ?? [];
-        if (closed.length > 0) debugLog(`[Node] Closed ${closed.length} idle buyer connection(s) with no channel open`);
+        if (closed.length > 0) debugLog(`[Node] Closed ${closed.length} idle buyer connection(s) with no paid channel open`);
       }, Math.min(60_000, inboundIdleTimeoutMs));
       this._inboundIdleSweep.unref?.();
     }
@@ -2258,12 +2475,18 @@ export class AntseedNode extends EventEmitter {
 
     // Set up announcer for providers
     if (this._providers.length > 0) {
-      const baseCapabilities = [
+      // One set: providers (two colony pools, say) can contribute the same
+      // capability, and metadata with a duplicate fails validation.
+      const builtin = builtinPeerCapabilities(this._depositRelayer !== null);
+      const announcedName = (providerName: string): string =>
+        announcedProviderName(identity.privateKey, providerName, this._config.announceProviderIds === true);
+      const baseCapabilities = uniqueCapabilities([
         ...(this._connectionManager.supportsWebRtc ? [CONNECTION_CAPABILITY_WEBRTC_V1] : []),
         ...(this._config.capabilities ?? []),
-      ];
-      const usedCapabilities = builtinPeerCapabilities(this._depositRelayer !== null).length + baseCapabilities.length;
-      const extraCapabilities = [...baseCapabilities, ...this._freeTierCapabilities(usedCapabilities)];
+        ...this._providers.flatMap((provider) => providerPeerCapabilities(provider, announcedName(provider.name))),
+      ], builtin);
+      const usedCapabilities = builtin.length + baseCapabilities.length;
+      const extraCapabilities = uniqueCapabilities([...baseCapabilities, ...this._freeTierCapabilities(usedCapabilities)], builtin);
       const announcerConfig: AnnouncerConfig = {
         identity,
         dht: this._dht,
@@ -2272,8 +2495,9 @@ export class AntseedNode extends EventEmitter {
           const serviceApiProtocols = this._config.announceProviderIds
             ? withDefaultServiceApiProtocols(p.name, p.services, p.serviceApiProtocols)
             : p.serviceApiProtocols;
+          const isColonyPool = p.peerCapabilities?.includes(WORKER_E2E_CAPABILITY) === true;
           return {
-          provider: announcedProviderName(identity.privateKey, p.name, this._config.announceProviderIds === true),
+          provider: announcedName(p.name),
           services: p.services,
           ...(p.serviceCategories ? { serviceCategories: { ...p.serviceCategories } } : {}),
           ...(serviceApiProtocols ? { serviceApiProtocols: { ...serviceApiProtocols } } : {}),
@@ -2283,12 +2507,13 @@ export class AntseedNode extends EventEmitter {
           serviceHealth: () => announcedServiceHealth(p),
           servicePerformance: () => this._servicePerformance.snapshot(p.name, p.services),
           maxConcurrency: p.maxConcurrency,
-          isAvailable: () => this._advertisingPausedReason === null,
+          // A colony pool offers only the services its connected workers serve: with none it
+          // leaves the snapshot, since its configured protocols alone would still read as offers.
+          isAvailable: () => this._advertisingPausedReason === null && !(isColonyPool && p.services.length === 0),
           pricing: {
-            defaults: {
-              inputUsdPerMillion: p.pricing.defaults.inputUsdPerMillion,
-              outputUsdPerMillion: p.pricing.defaults.outputUsdPerMillion,
-            },
+            // Announce every default price, the cached-input one included: a default the seller bills by but does not
+            // announce is a cost buyers cannot see. A cached-input price of 0 is signed as free from metadata v20 on.
+            defaults: { ...p.pricing.defaults },
             ...(p.pricing.services ? { services: { ...p.pricing.services } } : {}),
           },
           };
@@ -2300,12 +2525,9 @@ export class AntseedNode extends EventEmitter {
         region: "unknown",
         pricing: new Map(
           this._providers.map((p) => [
-            announcedProviderName(identity.privateKey, p.name, this._config.announceProviderIds === true),
+            announcedName(p.name),
             {
-              defaults: {
-                inputUsdPerMillion: p.pricing.defaults.inputUsdPerMillion,
-                outputUsdPerMillion: p.pricing.defaults.outputUsdPerMillion,
-              },
+              defaults: { ...p.pricing.defaults },
               ...(p.pricing.services ? { services: { ...p.pricing.services } } : {}),
             },
           ]),
@@ -2321,6 +2543,11 @@ export class AntseedNode extends EventEmitter {
       };
       this._announcer = new PeerAnnouncer(announcerConfig);
       this._announcer.startPeriodicAnnounce();
+      for (const provider of this._providers) {
+        provider.setServicesChangedListener?.(() => {
+          void this.refreshSellerMetadata().catch((err) => debugWarn(`[Node] Metadata refresh after ${provider.name} services changed failed: ${err instanceof Error ? err.message : err}`));
+        });
+      }
 
       // Serve metadata on the signaling port (HTTP requests are auto-detected)
       this._connectionManager!.setMetadataProvider(
@@ -2354,7 +2581,9 @@ export class AntseedNode extends EventEmitter {
       announcer: this._announcer,
       ...(this._config.announceProviderIds ? { announceProviderIds: true } : {}),
       maxUploadBodyBytes: this._config.maxUploadBodyBytes,
+      maxInFlightRequestBytes: this._config.maxInFlightRequestBytes,
       resourceOwnershipStore: this._resourceOwnership,
+      isBuyerBlocked: (buyerPeerId) => this._blockedBuyers.has(normalizePeerId(buyerPeerId)),
       servicePerformance: this._servicePerformance,
       ...(this._config.payments?.reserveEstimateOverdraftUsdc != null
         ? { reserveEstimateOverdraftUsdc: BigInt(this._config.payments.reserveEstimateOverdraftUsdc) }
@@ -2467,6 +2696,7 @@ export class AntseedNode extends EventEmitter {
         getVerificationMux: (peerId, conn) => this._getOrCreateVerificationMux(peerId, conn as PeerConnection),
         registerPaymentMux: (peerId, pmux) => this._paymentMuxes.set(peerId, pmux),
         freeTierDelegationsHeader: () => this._freeTierDelegationsHeader(identity.wallet.address),
+        workerE2E: new NodeWorkerE2EClient(identity.wallet, this._workerPolicy()),
       },
     );
 
@@ -2531,14 +2761,13 @@ export class AntseedNode extends EventEmitter {
             }
           })
           .catch((err) => {
-            const message = err instanceof Error ? err.message : String(err);
-            debugWarn(`[Node] CloseChannelRequest handler error for ${buyerPeerId.slice(0, 12)}...: ${message}`);
+            debugWarn(`[Node] CloseChannelRequest handler error for ${buyerPeerId.slice(0, 12)}...: ${formatRpcErrorForLog(err)}`);
             paymentMux.sendCloseChannelResult({
               version: 1,
               channelId: payload.channelId,
               status: 'rejected',
               code: 'close_failed',
-              reason: message,
+              reason: 'could not process channel close request',
             });
           });
       });
@@ -2754,6 +2983,7 @@ export class AntseedNode extends EventEmitter {
     // Initialize SellerPaymentManager for seller role
     if (this._config.role === 'seller' && this._identity && this._channelStore &&
         payments.rpcUrl && payments.channelsAddress) {
+      const depositsClient = this._depositsClient;
       const sellerConfig: SellerPaymentConfig = {
         rpcUrl: payments.rpcUrl,
         ...(fallbackRpcUrls ? { fallbackRpcUrls } : {}),
@@ -2761,9 +2991,16 @@ export class AntseedNode extends EventEmitter {
         chainId: payments.chainId ?? 8453,
         dataDir: paymentsDir,
         ...(payments.minBudgetPerRequest ? { minBudgetPerRequest: payments.minBudgetPerRequest } : {}),
+        ...(payments.suggestedReserveAmount ? { suggestedReserveAmount: payments.suggestedReserveAmount } : {}),
         ...(payments.minSettleDelta ? { minSettleDelta: payments.minSettleDelta } : {}),
         ...(payments.serveWhileClosePending !== undefined
           ? { serveWhileClosePending: payments.serveWhileClosePending }
+          : {}),
+        onChannelEnded: (channelId, channelsAddress, latestAuth, pool) => this._releaseColonyPoolHeld(channelId, channelsAddress, latestAuth, pool),
+        endedChannelPool: (channel) => this._endedColonyPool(channel),
+        onReserveFailed: (failure) => this.emit('payment:reserve-failed', failure),
+        ...(depositsClient
+          ? { readBuyerAvailableDeposit: async (buyerEvmAddr: string) => (await depositsClient.getBuyerBalance(buyerEvmAddr)).available }
           : {}),
       };
       this._sellerPaymentManager = new SellerPaymentManager(
@@ -2790,6 +3027,8 @@ export class AntseedNode extends EventEmitter {
           ...(relayerConfig?.maxPerPeerPerMinute !== undefined
             ? { maxPerPeerPerMinute: relayerConfig.maxPerPeerPerMinute }
             : {}),
+          ...(payments.ethUsdPriceFeedAddress ? { ethUsdPriceFeedAddress: payments.ethUsdPriceFeedAddress } : {}),
+          onFailure: (failure) => this.emit('sweep:relay-failed', failure),
         });
         debugLog(`[Node] DepositRelayer initialized (relay=${payments.depositRelayAddress.slice(0, 10)}...)`);
       }
@@ -2865,8 +3104,17 @@ export class AntseedNode extends EventEmitter {
         {
           sampleRate: this._config.verification?.sampleRate,
           maxSampleBytes: this._config.verification?.maxSampleBytes,
+          sampleRetentionMs: this._config.verification?.sampleRetentionMs,
+          maxTotalSampleBytes: this._config.verification?.maxTotalSampleBytes,
+          maxSampleCount: this._config.verification?.maxSampleCount,
         },
       );
+      this._verificationRetention = new VerificationRetention({
+        storage: this._verificationStorage,
+        sampler: this._verificationSampler,
+        responseAuthRetentionMs: this._config.verification?.responseAuthRetentionMs,
+      });
+      this._verificationRetention.start();
       debugLog("[Node] Verification storage initialized");
     } catch (err) {
       debugWarn(`[Node] Verification storage unavailable: ${err instanceof Error ? err.message : err}`);
@@ -2930,14 +3178,15 @@ export class AntseedNode extends EventEmitter {
    * the losers burn gas on reverted transactions; offering sequentially gives
    * each relayer an uncontested window. Candidates are shuffled so no single
    * relayer always gets first refusal. A relayer that reports 'rejected' (or
-   * stays silent past `perPeerTimeoutMs`) forfeits its turn; 'submitted' or
-   * 'confirmed' ends the round. A relayer that accepted a sweep and then
-   * reported its submission failed is offered sweeps last for a while. Progress still arrives as 'sweep:receipt'
+   * stays silent past `perPeerTimeoutMs`) forfeits its turn; 'confirmed', or
+   * 'submitted' not followed by 'rejected' within `submitFailureGraceMs`, ends
+   * the round. A relayer that accepted a sweep and then reported its submission
+   * failed loses its turn and is offered sweeps last for a while. Progress still arrives as 'sweep:receipt'
    * events, and the wire protocol is unchanged — relayers need no upgrade.
    */
   async dispatchSweepRequest(
     payload: SweepRequestPayload,
-    opts?: { perPeerTimeoutMs?: number },
+    opts?: { perPeerTimeoutMs?: number; submitFailureGraceMs?: number },
   ): Promise<{ offered: number; accepted: boolean }> {
     if (!this._connectionManager) {
       throw new Error('Node not started');
@@ -2964,9 +3213,10 @@ export class AntseedNode extends EventEmitter {
     // A relayer whose last accepted sweep failed is asked only when no other relayer takes it.
     candidates.push(...skipped);
 
+    const submitFailureGraceMs = opts?.submitFailureGraceMs ?? SWEEP_SUBMIT_FAILURE_GRACE_MS;
     const wantNonce = payload.nonce.toLowerCase();
     // Watch the whole sweep before offering it: a relayer's 'submitted' and 'rejected' can arrive together.
-    const stopWatching = this._watchSweepOutcomes(wantNonce);
+    const outcomes = this._watchSweepOutcomes(wantNonce);
     let offered = 0;
     for (const { peerId, conn } of candidates) {
       // Stop offering when the authorization is too close to expiry for a
@@ -2981,25 +3231,35 @@ export class AntseedNode extends EventEmitter {
       }
       offered++;
       const receipt = await this._waitForSweepReceipt(peerId, wantNonce, perPeerTimeoutMs);
-      if (receipt && (receipt.status === 'submitted' || receipt.status === 'confirmed')) {
-        return { offered, accepted: true };
+      if (receipt?.status === 'confirmed') return { offered, accepted: true };
+      if (receipt?.status === 'submitted') {
+        // A relayer says 'submitted' before it sends the sweep, so one that then cannot send it
+        // (a wallet without the ETH for gas, an RPC refusing the tx) reports 'rejected' moments
+        // later. Give the sweep to the next relayer then, instead of leaving it to the buyer's
+        // next retry while every round stops at the same kind of relayer.
+        const failed = outcomes.failed(peerId)
+          || (await this._waitForSweepReceipt(peerId, wantNonce, submitFailureGraceMs))?.status === 'rejected';
+        if (!failed) return { offered, accepted: true };
       }
       // 'rejected' or silence — pass the opportunity to the next relayer.
     }
-    stopWatching();
+    outcomes.stop();
     return { offered, accepted: false };
   }
 
   /**
    * Until stopped or SWEEP_OUTCOME_WATCH_MS pass, remember any relayer that accepts `authNonce`
    * ('submitted') and then reports it could not submit it, so later sweeps go to it last.
+   * `failed(peerId)` says whether that relayer has done so for this sweep.
    */
-  private _watchSweepOutcomes(authNonce: string): () => void {
+  private _watchSweepOutcomes(authNonce: string): { stop: () => void; failed: (peerId: string) => boolean } {
     const accepted = new Set<string>();
+    const failed = new Set<string>();
     const listener = (event: { peerId: string; payload: SweepReceiptPayload }): void => {
       if (event.payload.authNonce.toLowerCase() !== authNonce) return;
       if (event.payload.status === 'submitted') accepted.add(event.peerId);
       else if (event.payload.status === 'rejected' && accepted.has(event.peerId)) {
+        failed.add(event.peerId);
         this._failedSweepRelayers.set(event.peerId as PeerId, Date.now() + FAILED_SWEEP_RELAYER_COOLDOWN_MS);
       }
     };
@@ -3010,7 +3270,7 @@ export class AntseedNode extends EventEmitter {
       this.off('sweep:receipt', listener);
     };
     this.on('sweep:receipt', listener);
-    return cleanup;
+    return { stop: cleanup, failed: (peerId) => failed.has(peerId) };
   }
 
   /** Resolve with the first 'sweep:receipt' from `peerId` for `authNonce`

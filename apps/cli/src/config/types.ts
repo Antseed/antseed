@@ -1,6 +1,7 @@
 import type {
   FreeTierDelegation,
   SellerBuyerLimitsConfig,
+  SellerFreeTierProgramConfig,
   ServiceApiProtocol,
   ServiceCapabilities,
   UnitBillingModelV1,
@@ -85,8 +86,9 @@ export interface SellerProviderConfig {
    * Name of the environment variable holding this provider's API key.
    * Allows multiple providers on the same peer to use different credentials.
    * Example: `"ZAI_API_KEY"` reads `process.env.ZAI_API_KEY` and injects it
-   * as `OPENAI_API_KEY` into the plugin config. When omitted, the plugin's
-   * default env var (`OPENAI_API_KEY`) is used.
+   * as the plugin's API key setting (`OPENAI_API_KEY`, or the plugin's own
+   * prefix such as `ANTHROPIC_API_KEY`). When omitted, the plugin's default
+   * env var is used.
    */
   apiKeyEnv?: string;
   /**
@@ -230,8 +232,12 @@ export interface SellerAlertsCLIConfig {
   minSeverity?: 'info' | 'warning' | 'critical';
 }
 
-/** One free-tier program: base limits and the staked tiers above them. */
-export interface SellerFreeTierCLIConfig {
+/**
+ * One free-tier program: base limits, the staked tiers above them, and the
+ * free-request screening settings shared with the node's program.
+ */
+export interface SellerFreeTierCLIConfig
+  extends Pick<SellerFreeTierProgramConfig, 'newBuyerMaxInputTokens' | 'newBuyerRequests' | 'movedConversations'> {
   /** Maximum zero-priced requests accepted from one buyer address per window. */
   maxRequestsPerAddress?: number;
   /** Maximum zero-priced requests accepted from one remote IP per window (IPv6 grouped by /64). */
@@ -288,6 +294,10 @@ export interface SellerCLIConfig {
   verifications?: VerificationConfig;
   /** Maximum upload body size (bytes) accepted from buyers per request. Default: 64 MiB. */
   maxUploadBodyBytes?: number;
+  /** Most request body bytes held at once across all buyers; past it a request gets a retryable 503. Default: 256 MiB. */
+  maxInFlightRequestBytes?: number;
+  /** Buyer peer IDs (40 hex characters, with or without 0x) this seller refuses with 403 `buyer_blocked`. */
+  blockedBuyers?: string[];
   /** Buyer connections held open at once; past it new buyers are refused. Metadata requests never count. Default: 2048. */
   maxInboundConnections?: number;
   /**
@@ -296,12 +306,17 @@ export interface SellerCLIConfig {
    */
   maxInboundConnectionsPerIp?: number;
   /**
+   * Metadata (discovery) requests answered per IP per minute. Raise it, or set 0 for no limit, when
+   * every buyer reaches this seller through one address. Default: 60.
+   */
+  metadataRequestsPerIpPerMinute?: number;
+  /**
    * Announce each provider by an ID instead of its plugin name, so buyers don't see which
    * plugin (and upstream) serves a model. Default: false while older buyers, which refuse a
    * pinned request naming a provider the peer doesn't announce, are still in use.
    */
   announceProviderIds?: boolean;
-  /** Close a buyer's connection after this long with no traffic and no channel open on it; 0 keeps idle connections. Default: 30 minutes. */
+  /** Close a buyer's connection after this long with no traffic and no paid channel open on it; 0 keeps idle connections. Default: 30 minutes. */
   inboundIdleTimeoutMs?: number;
   /**
    * Verifier SDK ids this seller advertises and runs provers for (first is the
@@ -372,6 +387,12 @@ export interface BuyerCLIConfig {
   requestTimeoutMs: number;
   /** Maximum total duration in ms for a streaming response. Default: 30 minutes. */
   maxStreamDurationMs: number;
+  /**
+   * Finished videos streamed to clients at once, across every client of this
+   * buyer (all of a gateway's keys). A retrieve past it gets 429
+   * `video_download_busy` with Retry-After. Default: 6.
+   */
+  maxVideoDownloads?: number;
   /** Disable per-service attribution in buyer-signed metadata v2. */
   disableMetadataV2Services: boolean;
   /**
@@ -414,6 +435,12 @@ export interface PaymentsCLIConfig {
   preferredMethod: 'crypto';
   /** Minimum USDC per request in base units (seller). Default: "10000" ($0.01). */
   minBudgetPerRequest?: string;
+  /**
+   * First reserve the seller suggests to a buyer with no channel, in base
+   * units. Default: "1000000" ($1.00), the contract's default first-sign cap. A seller
+   * of small per-request services may suggest less.
+   */
+  suggestedReserveAmount?: string;
   /**
    * Minimum unsettled delta (base units) required before the seller's idle
    * settle loop submits a tx. Skips dust settles whose gas cost exceeds the
