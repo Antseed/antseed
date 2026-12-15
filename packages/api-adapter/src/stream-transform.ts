@@ -13,6 +13,7 @@ import {
   openAIResponsesReasoningItem,
   makeStreamingStartResponse,
   mapFinishReasonToAnthropicStopReason,
+  mergeReportedUsageFields,
   objectValue,
   openAIChatFinishReason,
   openAIChatUsage,
@@ -306,7 +307,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
             : {};
           if (typeof message.id === 'string') responseId = message.id;
           if (typeof message.model === 'string') responseModel = message.model;
-          rawUsage = usageFields(message.usage);
+          rawUsage = mergeReportedUsageFields(undefined, message.usage, []);
           usage = extractReportedUsage({ usage: rawUsage }, 'anthropic-messages');
           emitStart(emitted);
           continue;
@@ -381,10 +382,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
             finishReason = anthropicStopReasonToCanonical(delta.stop_reason);
           }
           // Some Anthropic-compatible upstreams report input and cache reads only here, not in message_start.
-          const reported = usageFields(data.usage);
-          rawUsage = { ...rawUsage, ...reported };
-          // The reasoning breakdown belongs to the report that gives the output total: one from an earlier report does not outlive a newer total.
-          if ('output_tokens' in reported && !('output_tokens_details' in reported)) delete rawUsage.output_tokens_details;
+          rawUsage = mergeReportedUsageFields(rawUsage, data.usage, [['output_tokens', 'output_tokens_details']]);
           usage = extractReportedUsage({ usage: rawUsage }, 'anthropic-messages');
           continue;
         }
@@ -1302,11 +1300,6 @@ function emitCompletedResponseOutput(
 function responseToolCallId(value: unknown, index: number): string {
   const id = typeof value === 'string' && value.length > 0 ? value : `call_${index + 1}`;
   return id.startsWith('fc_') ? id.slice(3) : id;
-}
-
-/** The usage fields an event actually reported; absent or null fields are left out so they don't overwrite earlier ones. */
-function usageFields(value: unknown): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(objectValue(value)).filter(([, field]) => field !== undefined && field !== null));
 }
 
 function mergeUsage(previous: ReportedUsage, next: ReportedUsage): ReportedUsage {

@@ -1,5 +1,6 @@
 import type { SerializedHttpResponse, ServiceApiProtocol } from './types.js';
 import {
+  isUnfinishedCall,
   normalizeAnthropicMessagesResponseBody,
   normalizeOpenAIChatResponseBody,
   normalizeOpenAIResponsesResponseBody,
@@ -10,19 +11,24 @@ import {
   type CanonicalLlmResponse,
 } from './canonical.js';
 import { bufferedSseAnswer } from './buffered-sse.js';
+import { isTruncatedJsonObjectPrefix } from './json-object-prefix.js';
 import {
   anthropicMessageDeltaUsage,
   encodeJson,
   encodeText,
   endedWithoutAnswer,
   extractErrorMessage,
+  isCutStopReason,
   isRecord,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
   openAIChatUsage,
   parseJsonObject,
+  stringifyToolArguments,
   type ReportedUsage,
 } from './utils.js';
+
+const decoder = new TextDecoder();
 
 export interface ServiceApiResponseTransformOptions {
   from: ServiceApiProtocol;
@@ -79,18 +85,27 @@ export function transformResponseWithOutcome(
   const render = RESPONSE_RENDERERS[options.to];
   if (!normalize || !render) return null;
 
-  let parsed = parseJsonObject(response.body);
+  const text = decoder.decode(response.body);
+  let parsed = parseJsonObject(text);
   const success = response.statusCode >= 200 && response.statusCode < 300;
   if (success) {
-    parsed ??= bufferedSseAnswer(options.from, response.body);
+    parsed ??= bufferedSseAnswer(options.from, text);
     if (!parsed) return failedAnswer(response, options, 'The upstream returned an unreadable or unfinished answer');
     const failure = bufferedFailure(parsed, options.from);
     if (failure) return failedAnswer(response, options, failure);
   } else {
     if (!parsed) return { response };
     if (response.statusCode >= 400) {
+      let statusCode = response.statusCode;
       // Anthropic's 529 (overloaded) is no HTTP status an OpenAI client knows; 503 is the standard one.
-      const statusCode = response.statusCode === 529 && options.to !== 'anthropic-messages' ? 503 : response.statusCode;
+      if (statusCode === 529 && options.to !== 'anthropic-messages') statusCode = 503;
+      // A relayed `billing_error` is the seller's upstream account out of credit, as on a 2xx (see MESSAGES_ERROR_STATUS).
+      if (
+        statusCode === 402
+        && options.from === 'anthropic-messages'
+        && isRecord(parsed.error)
+        && parsed.error.type === 'billing_error'
+      ) statusCode = 502;
       return { response: transformErrorResponse({ ...response, statusCode }, parsed, options) };
     }
   }
@@ -101,7 +116,7 @@ export function transformResponseWithOutcome(
     requestedModel: options.fallbackModel ?? null,
   });
   if (success) {
-    const cut = normalized.incomplete || normalized.stopReason === 'length' || normalized.stopReason === 'content_filter';
+    const cut = normalized.incomplete || isCutStopReason(normalized.stopReason);
     for (const item of normalized.output) {
       if (item.type !== 'function_call' || toolArgumentsObject(item.arguments)) continue;
       // A cut answer may stop mid-object in any call still being written (parallel calls can
@@ -161,94 +176,10 @@ const MESSAGES_ERROR_STATUS = new Map([
   ['timeout_error', 504], ['overloaded_error', 503],
 ]);
 
-/**
- * Arguments cut mid-object: a strict prefix of an RFC 8259 JSON object whose root `{` never closed.
- * `toolArgumentsObject` already accepted every complete object, so this sees only rejected
- * arguments and checks them in one pass, without parsing them again.
- */
-function isTruncatedJsonObjectPrefix(args: unknown): boolean {
-  if (typeof args !== 'string') return false;
-  const digit = (at: number): boolean => {
-    const code = args.charCodeAt(at);
-    return code >= 48 && code <= 57;
-  };
-  const stack: string[] = [];
-  let state: 'value' | 'key' | 'colon' | 'after' = 'value';
-  let opened = false;
-  // Every return inside a token at the end of input is a prefix: the root object is still open there.
-  for (let i = 0; i < args.length; i++) {
-    const c = args[i];
-    if (c === ' ' || c === '\t' || c === '\n' || c === '\r') continue;
-    if (!stack.length && (state !== 'value' || c !== '{')) return false;
-    if (c === '}' || c === ']') {
-      if ((state !== 'after' && !opened) || stack.pop() !== (c === '}' ? '{' : '[')) return false;
-      state = 'after';
-      opened = false;
-      continue;
-    }
-    opened = false;
-    if (state === 'after' || state === 'colon') {
-      if (c !== (state === 'after' ? ',' : ':')) return false;
-      state = state === 'colon' || stack.at(-1) === '[' ? 'value' : 'key';
-      continue;
-    }
-    if (state === 'key' && c !== '"') return false;
-    if (c === '{' || c === '[') {
-      stack.push(c);
-      state = c === '{' ? 'key' : 'value';
-      opened = true;
-      continue;
-    }
-    if (c === '"') {
-      for (i++; args[i] !== '"'; i++) {
-        if (i >= args.length) return true;
-        if (args.charCodeAt(i) < 0x20) return false;
-        if (args[i] !== '\\') continue;
-        i++;
-        if (i >= args.length) return true;
-        if (args[i] !== 'u') {
-          if (!'"\\/bfnrt'.includes(args.charAt(i))) return false;
-          continue;
-        }
-        for (let k = 0; k < 4; k++) {
-          i++;
-          if (i >= args.length) return true;
-          if (!/[0-9a-fA-F]/.test(args.charAt(i))) return false;
-        }
-      }
-      state = state === 'key' ? 'colon' : 'after';
-      continue;
-    }
-    if (c === '-' || digit(i)) {
-      if (c === '-' && ++i >= args.length) return true;
-      if (args[i] === '0') i++;
-      else if (digit(i)) while (digit(i)) i++;
-      else return false;
-      if (args[i] === '.') {
-        if (++i >= args.length) return true;
-        if (!digit(i)) return false;
-        while (digit(i)) i++;
-      }
-      if (args[i] === 'e' || args[i] === 'E') {
-        if (args[i + 1] === '+' || args[i + 1] === '-') i++;
-        if (++i >= args.length) return true;
-        if (!digit(i)) return false;
-        while (digit(i)) i++;
-      }
-      i--;
-      state = 'after';
-      continue;
-    }
-    const word = c === 't' ? 'true' : c === 'f' ? 'false' : c === 'n' ? 'null' : '';
-    if (!word) return false;
-    for (let k = 1; k < word.length; k++) {
-      if (i + k >= args.length) return true;
-      if (args[i + k] !== word[k]) return false;
-    }
-    i += word.length - 1;
-    state = 'after';
-  }
-  return stack.length > 0;
+function openAIErrorStatus(type: string, code: string): number {
+  if (code === 'rate_limit_exceeded') return 429;
+  if (REQUEST_ERRORS.has(code) || type === 'invalid_request_error') return 400;
+  return 502;
 }
 
 /** Validate the source envelope before normalization defaults missing lists to empty answers. */
@@ -259,9 +190,7 @@ function bufferedFailure(body: Record<string, unknown>, from: ServiceApiProtocol
     const error = isRecord(body.error) ? body.error : {};
     const type = typeof error.type === 'string' ? error.type : '';
     const code = typeof error.code === 'string' && error.code.trim() ? error.code : type;
-    const status = from === 'anthropic-messages' ? MESSAGES_ERROR_STATUS.get(type)
-      : code === 'rate_limit_exceeded' ? 429
-      : REQUEST_ERRORS.has(code) || type === 'invalid_request_error' ? 400 : 502;
+    const status = from === 'anthropic-messages' ? MESSAGES_ERROR_STATUS.get(type) : openAIErrorStatus(type, code);
     const message = cancelled && !error.message && !body.message && typeof body.error !== 'string'
       ? 'The response was cancelled' : extractErrorMessage(body);
     return { message, status, error };
@@ -466,7 +395,7 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
       if (item.text.length > 0) pushChunk({ content: item.text });
       continue;
     }
-    if (item.status === 'incomplete') continue;
+    if (isUnfinishedCall(response, item)) continue;
     pushChunk({
       tool_calls: [{
         index: toolCallIndex++,
@@ -474,7 +403,7 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
         type: 'function',
         function: {
           name: item.name,
-          arguments: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments),
+          arguments: stringifyToolArguments(item.arguments),
         },
       }],
     });

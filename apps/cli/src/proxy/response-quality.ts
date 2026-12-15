@@ -429,6 +429,9 @@ export class SseStreamTracker {
   private hasError = false
   private finishReason: FinishReason | null = null
   private sawResponsesToolCall = false
+  /** A Responses job with an id that the upstream queued and no terminal event followed: an accepted job, not an empty answer. */
+  private queuedJob = false
+  private hasResponseId = false
   private lineState: 'start' | 'event' | 'data' | 'ignore' = 'start'
   private fieldName = ''
   private expectOptionalSpace = false
@@ -474,7 +477,7 @@ export class SseStreamTracker {
     return (this.summary = {
       hasError: this.hasError,
       streamState: this.streamState(),
-      isEmpty: all.empty,
+      isEmpty: !this.queuedJob && all.empty,
       hasAnswer: all.answered,
       finishReason: this.finishReason ?? 'unknown',
     })
@@ -708,7 +711,18 @@ export class SseStreamTracker {
     this.sawEvent = true
     if (typeof event['type'] === 'string' && ANTHROPIC_STREAM_EVENTS.has(event['type'])) this.anthropicStream = true
     this.content.feed(event)
-    if (endsStream(event)) this.ended = true
+    const ends = endsStream(event)
+    if (ends) this.ended = true
+    const response = asObject(event['response'])
+    const id = response?.['id']
+    const hasId = typeof id === 'string' && id.length > 0
+    if (event['type'] === 'response.created') {
+      if (hasId) this.hasResponseId = true
+      if (response?.['status'] === 'queued' && this.hasResponseId) this.queuedJob = true
+    }
+    if (event['type'] === 'response.queued' && (hasId || this.hasResponseId)) this.queuedJob = true
+    // An explicit stream error ends any job it accepted, as a buffered answer's does.
+    if (ends || event['type'] === 'response.cancelled' || isStreamError(event)) this.queuedJob = false
     const reason = finishReasonOfEvent(event)
     if (reason) this.finishReason = reason
     if (event['type'] === 'response.output_item.added' || event['type'] === 'response.output_item.done') {
@@ -726,6 +740,7 @@ export class SseStreamTracker {
   private dispatchOverflow(eventName: string): void {
     if (isStreamErrorType(eventName)) {
       this.hasError = true
+      this.queuedJob = false
       this.sawEvent = true
       if (eventName === 'response.failed') {
         this.content.recognised = true

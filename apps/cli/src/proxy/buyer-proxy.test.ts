@@ -34,6 +34,7 @@ import { parseRetailPrices } from '@antseed/node/retail-prices'
 import type { ServiceApiProtocol } from '@antseed/api-adapter'
 
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
+import { BuyerTelemetry, type RequestTrace } from '../telemetry/buyer.js'
 import { TeeVerification } from './tee-verification.js'
 import { ConversationStore, conversationId } from './conversation-store.js'
 import { isCoolingDown } from './peer-health.js'
@@ -7750,11 +7751,22 @@ for (const status of ['queued', 'in_progress']) {
   }
 }
 
+/** The trace of the request the proxy handles next, as its telemetry records it. */
+function captureTrace(proxy: BuyerProxy): () => RequestTrace | null {
+  const telemetry = new BuyerTelemetry({ configPath: null, getDistinctId: () => null, env: {}, forceEnabled: true, sender: async () => {} })
+  const begin = telemetry.beginRequest.bind(telemetry)
+  let trace: RequestTrace | null = null
+  telemetry.beginRequest = (res, peersKnown) => (trace = begin(res, peersKnown))
+  ;(proxy as any)._telemetry = telemetry
+  return () => trace
+}
+
 /**
- * Two sellers of gpt-5 that speak only `protocol`, for a buffered Chat client: the first answers
- * `failure`, the second a real answer. Returns who was asked, what the router heard and the reply.
+ * Two sellers of gpt-5 that speak only `protocol`, for a Chat client (buffered unless `stream`): the
+ * first answers `failure` (a string body is a buffered SSE stream), the second a real answer.
+ * Returns who was asked, what the router heard, the request's trace and the reply.
  */
-async function translatedFailover(protocol: ServiceApiProtocol, failure: { statusCode?: number; body: unknown }, answerBody: unknown) {
+async function translatedFailover(protocol: ServiceApiProtocol, failure: { statusCode?: number; body: unknown }, answerBody: unknown, stream = false) {
   const clock = makeTestClock()
   const { cheap, extra } = makeModelSellers()
   const peers = [cheap, extra]
@@ -7762,33 +7774,47 @@ async function translatedFailover(protocol: ServiceApiProtocol, failure: { statu
   const routerResults: boolean[] = []
   const router = { allowsPeerForPolicy: () => true, onResult: (_peer: PeerInfo, result: { success: boolean }) => { routerResults.push(result.success) } }
   const proxy = makeBuyerProxyWithPeers(peers, peers, router, clock.now, priceAndTrustPreferences)
+  const trace = captureTrace(proxy)
   const attempts: string[] = []
   const send = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks?: RequestStreamCallbacks) => {
     attempts.push(peer.peerId)
-    const response = attempts.length === 1
-      ? jsonResponse(request.requestId, failure.statusCode ?? 200, failure.body)
-      : jsonResponse(request.requestId, 200, answerBody)
+    const statusCode = failure.statusCode ?? 200
+    const response = attempts.length > 1
+      ? jsonResponse(request.requestId, 200, answerBody)
+      : typeof failure.body === 'string'
+        ? { requestId: request.requestId, statusCode, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(failure.body) }
+        : jsonResponse(request.requestId, statusCode, failure.body)
     callbacks?.onResponseStart?.(response, { streaming: false })
     return response
   }
   ;(proxy as any)._node.sendRequest = send
   ;(proxy as any)._node.sendRequestStream = send
-  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/chat/completions', body: { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }] } }))
-  return { res, attempts, routerResults, peers: { cheap, extra } }
+  const body = { model: 'gpt-5', ...(stream ? { stream } : {}), messages: [{ role: 'user', content: 'hi' }] }
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/chat/completions', body }))
+  return { res, attempts, routerResults, peers: { cheap, extra }, trace: trace() }
 }
 
 const messagesAnswer = { id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'answer' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }
 const messagesFailure = (type: string) => ({ type: 'error', error: { type, message: 'upstream said no' } })
+const responsesAnswer = { id: 'resp_2', object: 'response', status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'answer' }] }] }
+const sseEvent = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
 
 for (const { name, protocol, failure, answerBody } of <Array<{ name: string; protocol: ServiceApiProtocol; failure: { statusCode?: number; body: unknown }; answerBody: unknown }>>[
   { name: 'a translated Messages overloaded_error', protocol: 'anthropic-messages', failure: { body: messagesFailure('overloaded_error') }, answerBody: messagesAnswer },
   { name: 'a translated Messages billing_error', protocol: 'anthropic-messages', failure: { body: messagesFailure('billing_error') }, answerBody: messagesAnswer },
   { name: 'a relayed Messages HTTP 529', protocol: 'anthropic-messages', failure: { statusCode: 529, body: messagesFailure('overloaded_error') }, answerBody: messagesAnswer },
+  { name: 'a relayed Messages HTTP 402 billing_error', protocol: 'anthropic-messages', failure: { statusCode: 402, body: messagesFailure('billing_error') }, answerBody: messagesAnswer },
   {
     name: 'a translated failed Responses answer',
     protocol: 'openai-responses',
     failure: { body: { id: 'resp_1', object: 'response', status: 'failed', output: [], error: { code: 'server_error', message: 'upstream said no' } } },
-    answerBody: { id: 'resp_2', object: 'response', status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'answer' }] }] },
+    answerBody: responsesAnswer,
+  },
+  {
+    name: 'a buffered Responses stream cut before its answer',
+    protocol: 'openai-responses',
+    failure: { body: sseEvent('response.created', { response: { id: 'resp_1', status: 'in_progress' } }) + sseEvent('response.output_text.delta', { output_index: 0, delta: 'par' }) },
+    answerBody: responsesAnswer,
   },
   { name: 'a native Chat HTTP 529', protocol: 'openai-chat-completions', failure: { statusCode: 529, body: { error: { type: 'overloaded_error', message: 'busy' } } }, answerBody: answer('answer') },
 ]) {
@@ -7806,6 +7832,84 @@ test('a translated Messages billing_error that no other seller can replace never
   assert.deepEqual(attempts, [peers.cheap.peerId, peers.extra.peerId])
   assert.notEqual(res.statusCode, 402)
   assert.deepEqual(routerResults, [false, false])
+})
+
+test('a buffered Responses stream that ends with a queued job is dispatched once', async () => {
+  const queued = sseEvent('response.queued', { response: { id: 'resp_job', status: 'queued' } })
+  const { res, attempts, peers } = await translatedFailover('openai-responses', { body: queued }, responsesAnswer)
+  assert.deepEqual(attempts, [peers.cheap.peerId])
+  assert.equal(res.statusCode, 502)
+  assert.ok(res.body.includes('queued'), res.body)
+})
+
+/** Two Responses sellers of gpt-5 for a native Responses client: the first answers `sse` as a buffered stream, the second a real answer. */
+async function nativeResponsesStream(sse: string, stream: boolean) {
+  const clock = makeTestClock()
+  const { cheap, extra } = makeModelSellers()
+  const peers = [cheap, extra]
+  for (const peer of peers) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
+  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  const send = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks?: RequestStreamCallbacks) => {
+    attempts.push(peer.peerId)
+    const response = attempts.length > 1
+      ? jsonResponse(request.requestId, 200, responsesAnswer)
+      : { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(sse) }
+    callbacks?.onResponseStart?.(response, { streaming: false })
+    return response
+  }
+  ;(proxy as any)._node.sendRequest = send
+  ;(proxy as any)._node.sendRequestStream = send
+  await invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', body: { model: 'gpt-5', stream, input: 'hi' } }))
+  return { attempts, peers: { cheap, extra } }
+}
+
+for (const stream of [false, true]) {
+  const job = { id: 'resp_job', object: 'response', output: [] }
+  test(`a native buffered Responses stream that ends with a queued job is dispatched once (stream: ${stream})`, async () => {
+    const { attempts, peers } = await nativeResponsesStream(sseEvent('response.queued', { response: { ...job, status: 'queued' } }), stream)
+    assert.deepEqual(attempts, [peers.cheap.peerId])
+  })
+
+  test(`a native buffered Responses stream with no answer is asked again, even after a queued job (stream: ${stream})`, async () => {
+    const queuedThenEmpty = sseEvent('response.queued', { response: { ...job, status: 'queued' } })
+      + sseEvent('response.completed', { response: { ...job, status: 'completed' } })
+    const foregroundCut = sseEvent('response.created', { response: { ...job, status: 'in_progress' } })
+    for (const sse of [queuedThenEmpty, foregroundCut]) {
+      const { attempts, peers } = await nativeResponsesStream(sse, stream)
+      assert.deepEqual(attempts, [peers.cheap.peerId, peers.extra.peerId])
+    }
+  })
+}
+
+test('a seller\'s Antseed payment 402 stays a 402 and is asked of no other seller', async () => {
+  const { res, attempts, peers } = await translatedFailover('anthropic-messages', { statusCode: 402, body: { error: 'payment_required', message: 'pay' } }, messagesAnswer)
+  assert.deepEqual(attempts, [peers.cheap.peerId])
+  assert.equal(res.statusCode, 402)
+  assert.equal(JSON.parse(res.body).error.type, 'payment_required')
+})
+
+test('a buyer-authored funding 402 stays a 402 with its buyer-fault marker where translation applies', async () => {
+  const funding = { error: 'payment_required', code: 'insufficient_deposits', message: 'Top up your deposits' }
+  const res = await translatedReply('anthropic-messages', (requestId) => ({
+    requestId, statusCode: 402,
+    headers: { 'content-type': 'application/json', [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' },
+    body: Buffer.from(JSON.stringify(funding)),
+  }), '/v1/chat/completions', false)
+  assert.equal(res.statusCode, 402)
+  assert.deepEqual(JSON.parse(res.body).error, {
+    type: 'api_error', code: ANTSEED_BUYER_FAULT_ERROR_CODE, message: funding.message, param: funding.code,
+  })
+})
+
+test('a streaming client\'s buffered 2xx rate limit is traced as a rate-limited attempt with no first byte', async () => {
+  const rateLimited = { id: 'resp_1', object: 'response', status: 'failed', output: [], error: { code: 'rate_limit_exceeded', message: 'slow down' } }
+  const { res, attempts, trace } = await translatedFailover('openai-responses', { body: rateLimited }, responsesAnswer, true)
+  assert.equal(attempts.length, 2)
+  assert.equal(res.statusCode, 200)
+  assert.equal(trace?.rateLimited, true)
+  // The failed attempt answered nothing; only the fallback's answer is a first byte.
+  assert.deepEqual(trace?.attemptRecords().map((attempt) => attempt.firstByteAtMs !== null), [false, true])
 })
 
 for (const { type, statusCode, sellerFault } of [

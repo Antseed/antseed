@@ -50,6 +50,31 @@ export function objectValue(value: unknown): Record<string, unknown> {
   return isRecord(value) ? value : {};
 }
 
+/**
+ * Usage reports are cumulative, not increments: null or absent fields don't replace earlier counts.
+ * A total and its breakdown are one report, so a newer total without a breakdown ends the older one.
+ */
+export function mergeReportedUsageFields(
+  previous: unknown,
+  next: unknown,
+  breakdownPairs: ReadonlyArray<readonly [string, string]>,
+): Record<string, unknown> {
+  const usage = { ...objectValue(previous) };
+  const reported = objectValue(next);
+  for (const [total, details] of breakdownPairs) {
+    if (reported[total] != null && reported[details] == null) delete usage[details];
+  }
+  for (const [key, field] of Object.entries(reported)) {
+    if (field != null) usage[key] = field;
+  }
+  return usage;
+}
+
+/** Tool arguments as the JSON text a Chat or Responses function call carries. */
+export function stringifyToolArguments(args: unknown): string {
+  return typeof args === 'string' ? args : JSON.stringify(args);
+}
+
 export function encodeJson(value: unknown): Uint8Array {
   return encoder.encode(JSON.stringify(value));
 }
@@ -746,6 +771,11 @@ export function openAIResponsesEnding(finishReason: string | null): {
   if (finishReason === 'length') return { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } };
   if (finishReason === 'content_filter') return { status: 'incomplete', incomplete_details: { reason: 'content_filter' } };
   return { status: 'completed' };
+}
+
+/** Whether a canonical finish reason cut the answer short: at the output limit, by a content filter, or by a refusal. */
+export function isCutStopReason(stopReason: string | null): boolean {
+  return stopReason === 'length' || stopReason === 'content_filter' || stopReason === 'refusal';
 }
 
 /**

@@ -1,5 +1,15 @@
 import type { ServiceApiProtocol } from './types.js';
-import { createChatToolSlotTracker, isRecord, isSseFailure, objectValue, parseJsonObject, parseSseBuffer } from './utils.js';
+import {
+  anthropicStopReasonToCanonical,
+  createChatToolSlotTracker,
+  isCutStopReason,
+  isRecord,
+  isSseFailure,
+  mergeReportedUsageFields,
+  objectValue,
+  parseJsonObject,
+  parseSseBuffer,
+} from './utils.js';
 
 type Body = Record<string, unknown>;
 type Reader = (type: string | null, frame: Body) => Body | null;
@@ -20,25 +30,15 @@ const USAGE_BREAKDOWNS = [
   ['prompt_tokens', 'prompt_tokens_details'],
 ] as const;
 
-/** Usage frames are cumulative, not increments. Null fields don't replace earlier counts. */
 function mergeUsage(previous: unknown, value: unknown): Body | undefined {
   if (!isRecord(previous) && !isRecord(value)) return undefined;
-  const usage = { ...objectValue(previous) };
-  const next = objectValue(value);
-  for (const [total, details] of USAGE_BREAKDOWNS) {
-    if (next[total] != null && next[details] == null) delete usage[details];
-  }
-  for (const [key, field] of Object.entries(next)) {
-    if (field != null) usage[key] = field;
-  }
-  return usage;
+  return mergeReportedUsageFields(previous, value, USAGE_BREAKDOWNS);
 }
 
 /** A seller can stream even when the client requested one JSON answer. Only fully dispatched
  * events count: a pending block at EOF cannot finish an answer. Return the source protocol's
  * envelope so error handling, tool validation and rendering are identical to a JSON reply. */
-export function bufferedSseAnswer(from: ServiceApiProtocol, body: Uint8Array): Body | null {
-  const text = new TextDecoder().decode(body);
+export function bufferedSseAnswer(from: ServiceApiProtocol, text: string): Body | null {
   if (!/^(?:data:|event:|id:|retry:|:)/.test(text.trimStart())) return null;
   const chat = from === 'openai-chat-completions';
   const responses = from === 'openai-responses';
@@ -70,14 +70,16 @@ export function bufferedSseAnswer(from: ServiceApiProtocol, body: Uint8Array): B
     if (isSseFailure(event, frame)) {
       return { type: 'error', error: frame?.error ?? frame ?? { message: event.data || 'Upstream error' } };
     }
-    if (!frame) return null;
+    if (!frame) break;
     // A terminal event without its response cannot tell how the answer ended, whatever came before it.
     if (responses && (type === 'response.completed' || type === 'response.incomplete') && !isRecord(frame.response)) {
-      return null;
+      break;
     }
     answer = read(type, frame);
     if (answer && (responses || type === 'message_stop')) break;
   }
+  // A Responses stream that ends unfinished may still have accepted a queued job.
+  if (responses && !answer) answer = read('[EOF]', {});
   return answer;
 }
 
@@ -119,12 +121,14 @@ function chatReader(): Reader {
 function messagesReader(): Reader {
   const blocks = new Map<number, Body>();
   const inputs = new Map<number, string>();
+  const closed = new Set<number>();
   let message: Body = {};
   return (type, frame) => {
     const index = typeof frame.index === 'number' ? frame.index : 0;
     const delta = objectValue(frame.delta);
     if (type === 'message_start') message = objectValue(frame.message);
     if (type === 'content_block_start') blocks.set(index, objectValue(frame.content_block));
+    if (type === 'content_block_stop') closed.add(index);
     if (type === 'content_block_delta') {
       const block = blocks.get(index) ?? {};
       if (typeof delta.text === 'string') {
@@ -148,9 +152,12 @@ function messagesReader(): Reader {
       message.stop_reason = delta.stop_reason;
     }
     if (type !== 'message_stop' && !message.stop_reason) return null;
+    const cut = isCutStopReason(anthropicStopReasonToCanonical(message.stop_reason));
     for (const [slot, block] of blocks) {
       const args = inputs.get(slot);
       if (args) block.input = parseJsonObject(args) ?? args;
+      // A call cut before any input or its block stop got no arguments, not the `{}` its start held.
+      else if (cut && block.type === 'tool_use' && !closed.has(slot)) block.input = '';
     }
     return { ...message, content: ordered(blocks) };
   };
@@ -178,8 +185,17 @@ function sameItem(a: Body, b: Body): boolean {
   return ['id', 'call_id'].every((key) => !nonEmptyString(a[key]) || !nonEmptyString(b[key]) || a[key] === b[key]);
 }
 
+/** How a terminal event ended the response: a failure it states, then the event's own ending. */
+function terminalStatus(type: string, response: Body): unknown {
+  if (response.status === 'failed' || response.status === 'cancelled') return response.status;
+  if (type === 'response.incomplete') return 'incomplete';
+  return response.status ?? 'completed';
+}
+
 function responsesReader(): Reader {
   const items = new Map<number, Body>();
+  // Items the stream introduced but never closed.
+  const open = new Set<number>();
   type Part = { type: 'refusal' | 'output_text'; value: string };
   const parts = new Map<number, Map<number, Part>>();
   let conflict = false;
@@ -220,6 +236,11 @@ function responsesReader(): Reader {
     } else if (item.type === 'function_call') addArguments(item, args);
     items.set(index, item);
   }
+  /** A later snapshot without a status ends the `in_progress` an earlier event gave the item. */
+  function clearStaleProgress(index: number, raw: Body): void {
+    const item = items.get(index);
+    if (raw.status === undefined && item?.status === 'in_progress') delete item.status;
+  }
   /** The terminal item a streamed one already holds: by ID, then by position, then the first of its kind. */
   function streamedIndex(item: Body, position: number, taken: Set<number>): number {
     const id = nonEmptyString(item.id);
@@ -237,13 +258,19 @@ function responsesReader(): Reader {
     return sameKind ?? maxIndex + 1;
   }
   /** A terminal output can repeat only some items, or empty shells of them: it adds to what streamed. */
-  function reconcile(output: unknown[]): void {
+  function reconcile(output: unknown[], completed: boolean): void {
     const taken = new Set<number>();
     output.forEach((raw, position) => {
       const item = objectValue(raw);
       const index = streamedIndex(item, position, taken);
       taken.add(index);
       addItem(index, item);
+      // A status the terminal snapshot states stands, even `in_progress`; only a completed answer ends an earlier one.
+      // A cut answer's snapshot does not close an item the stream left open.
+      if (completed) {
+        open.delete(index);
+        clearStaleProgress(index, item);
+      }
     });
   }
   const conflicting = (): Body => ({
@@ -251,12 +278,26 @@ function responsesReader(): Reader {
     error: { message: 'The upstream sent tool arguments that contradict the ones it streamed' },
   });
   let head: Body = {};
+  // A background job the upstream accepted: unless a terminal event follows, retrying would start another.
+  let queued = false;
   return (type, frame) => {
+    if (type === '[EOF]') return queued ? { status: 'queued' } : null;
     const index = typeof frame.output_index === 'number' ? frame.output_index : 0;
     const slot = typeof frame.content_index === 'number' ? frame.content_index : 0;
-    if (type === 'response.created') head = objectValue(frame.response);
+    if (type === 'response.created') {
+      head = objectValue(frame.response);
+      if (head.status === 'queued' && nonEmptyString(head.id)) queued = true;
+    }
+    if (type === 'response.queued' && (nonEmptyString(objectValue(frame.response).id) || nonEmptyString(head.id))) {
+      queued = true;
+    }
     if (type === 'response.output_item.added' || type === 'response.output_item.done') {
-      addItem(index, objectValue(frame.item));
+      const raw = objectValue(frame.item);
+      addItem(index, raw);
+      if (type === 'response.output_item.done') {
+        open.delete(index);
+        clearStaleProgress(index, raw);
+      } else open.add(index);
     }
     if (type === 'response.output_text.delta') addText(index, slot, 'output_text', frame.delta, true);
     if (type === 'response.refusal.delta') addText(index, slot, 'refusal', frame.delta, true);
@@ -264,6 +305,8 @@ function responsesReader(): Reader {
     if (type === 'response.refusal.done') addText(index, slot, 'refusal', frame.refusal);
     if (type === 'response.content_part.done') addPart(index, slot, objectValue(frame.part));
     if (type === 'response.function_call_arguments.delta' || type === 'response.function_call_arguments.done') {
+      // Arguments for an item no event introduced open it.
+      if (!items.has(index)) open.add(index);
       const item = items.get(index) ?? { type: 'function_call' };
       if (typeof frame.delta === 'string') {
         item.arguments = (typeof item.arguments === 'string' ? item.arguments : '') + frame.delta;
@@ -276,7 +319,8 @@ function responsesReader(): Reader {
     if (conflict) return conflicting();
     if (type !== 'response.completed' && type !== 'response.incomplete') return null;
     const response = objectValue(frame.response);
-    if (Array.isArray(response.output)) reconcile(response.output);
+    const status = terminalStatus(type, response);
+    if (Array.isArray(response.output)) reconcile(response.output, status === 'completed');
     if (conflict) return conflicting();
     for (const [outputIndex, content] of parts) {
       const item = items.get(outputIndex);
@@ -284,8 +328,20 @@ function responsesReader(): Reader {
         item.content = ordered(content).map(({ type, value }) => type === 'refusal' ? { type, refusal: value } : { type, text: value });
       }
     }
-    const status = response.status === 'failed' || response.status === 'cancelled' ? response.status
-      : type === 'response.incomplete' ? 'incomplete' : response.status ?? 'completed';
+    if (status === 'incomplete') {
+      // A cut answer leaves unfinished every call it was still writing: one in progress, or one it never closed.
+      for (const [outputIndex, item] of items) {
+        if (item.type !== 'function_call' || item.status === 'completed') continue;
+        if (item.status === 'in_progress' || open.has(outputIndex)) item.status = 'incomplete';
+      }
+    }
+    if (status === 'completed') {
+      // A completed answer finished the items it never closed; a terminal `in_progress` still stands.
+      for (const outputIndex of open) {
+        const item = items.get(outputIndex);
+        if (item?.status === 'in_progress') delete item.status;
+      }
+    }
     // An output that is no list stays as sent, so the envelope check rejects it.
     const output = response.output === undefined || Array.isArray(response.output) ? ordered(items) : response.output;
     const usage = mergeUsage(head.usage, response.usage);

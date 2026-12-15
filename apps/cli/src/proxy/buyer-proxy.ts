@@ -911,6 +911,20 @@ type PeerDispatchResult =
 
 export type DispatchFailure = Extract<PeerDispatchResult, { done: false }>
 
+/** A seller's response prepared for the client, and what preparing it found out. */
+interface PreparedClientResponse {
+  response: SerializedHttpResponse
+  freeTierRefusal: SerializedHttpResponse | null
+  /** The adapter's no-answer verdict on a translated 2xx reply; undefined when nothing was translated. */
+  adaptedNoAnswer: boolean | undefined
+  untranslatedClientEmpty: boolean
+  /**
+   * An accepted Responses job cannot be rendered for a synchronous client. Even a 502
+   * from the adapter must not cause another seller to start the same work.
+   */
+  acceptedJob: boolean
+}
+
 function dispatchFailure(statusCode: number, responseHeaders: Record<string, string>, body: string | Uint8Array): DispatchFailure {
   return { done: false, statusCode, responseHeaders, responseBody: typeof body === 'string' ? Buffer.from(body) : Buffer.from(body), errorMessage: null }
 }
@@ -1096,9 +1110,12 @@ export function sanitizePeerBuyerFaultMarker(response: SerializedHttpResponse): 
     changed = true
     // The scrubbed payload takes the first data line; event, id and comment lines stay as sent.
     const first = lines.findIndex((line) => line.startsWith('data:'))
-    return lines
-      .flatMap((line, index) => index === first ? [`data: ${JSON.stringify(payload)}`] : line.startsWith('data:') ? [] : [line])
-      .join(block.includes('\r\n') ? '\r\n' : '\n')
+    const rewritten = lines.flatMap((line, index) => {
+      if (!line.startsWith('data:')) return [line]
+      if (index !== first) return []
+      return [`data: ${JSON.stringify(payload)}`]
+    })
+    return rewritten.join(block.includes('\r\n') ? '\r\n' : '\n')
   }).join('')
   return changed ? { ...response, body: Buffer.from(body) } : response
 }
@@ -6257,8 +6274,8 @@ export class BuyerProxy {
     // The end of a reply that was not streamed, on either path: whether to ask
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
-      response: SerializedHttpResponse,
-      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob }: {
+      { response, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob }: PreparedClientResponse,
+      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo }: {
         telemetry: ResponseTelemetry
         latencyMs: number
         /** latencyMs from the answered attempt's send (payment negotiation left out); null when not timed. */
@@ -6266,13 +6283,6 @@ export class BuyerProxy {
         modelNotFound: boolean
         responseFault: ReturnType<typeof responseFaultAttribution>
         isVideo: boolean
-        adaptedNoAnswer?: boolean
-        untranslatedClientEmpty?: boolean
-        /**
-         * An accepted Responses job cannot be rendered for a synchronous client. Even a 502
-         * from the adapter must not cause another seller to start the same work.
-         */
-        acceptedJob: boolean
       },
     ): PeerDispatchResult => {
       const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs)
@@ -6429,13 +6439,7 @@ export class BuyerProxy {
     const prepareClientResponse = (
       upstream: SerializedHttpResponse,
       allowTranslation: boolean,
-    ): {
-      response: SerializedHttpResponse
-      freeTierRefusal: SerializedHttpResponse | null
-      adaptedNoAnswer: boolean | undefined
-      untranslatedClientEmpty: boolean
-      acceptedJob: boolean
-    } => {
+    ): PreparedClientResponse => {
       let prepared = adaptBuyerFaultErrorResponse(upstream, requestProtocol)
       const freeTierRefusal = adaptFreeTierRefusal(prepared)
       prepared = freeTierRefusal ?? adaptPeerResponse(prepared)
@@ -6543,11 +6547,13 @@ export class BuyerProxy {
 
         recordRouterUsage(this._modelRoutingClient, routingConversationKey, requestForPeer, response, selectedPeer, requestSignal)
 
-        const { response: responseForClient, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob } = prepareClientResponse(response, !streamed)
+        const prepared = prepareClientResponse(response, !streamed)
+        const { response: responseForClient, freeTierRefusal, adaptedNoAnswer } = prepared
 
         const finishedAt = Date.now()
         if (!streamed) {
-          traceFor(res)?.noteAnswered(finishedAt, response.statusCode, freeTierRefusal !== null, {
+          // The status the client gets: a translated 2xx failure is no answer, and a 429 is a rate limit.
+          traceFor(res)?.noteAnswered(finishedAt, responseForClient.statusCode, freeTierRefusal !== null, {
             body: responseForClient.body,
             buyerFault: responseFaultAttribution(responseForClient) === 'buyer',
           })
@@ -6666,8 +6672,8 @@ export class BuyerProxy {
         }
 
         // Non-streamed response — check if retryable
-        return finishBufferedResponse(responseForClient, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob,
+        return finishBufferedResponse(prepared, {
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false,
         })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
@@ -6694,7 +6700,8 @@ export class BuyerProxy {
         )) {
           await this._persistResourceRoutes().catch(error => console.error('[proxy] Accepted video route was not persisted:', error))
         }
-        const { response, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty, acceptedJob } = prepareClientResponse(upstreamResponse, true)
+        const prepared = prepareClientResponse(upstreamResponse, true)
+        const { response, freeTierRefusal, adaptedNoAnswer } = prepared
         const answeredAt = Date.now()
         const latencyMs = answeredAt - startTime
         this._markModelActivity()
@@ -6741,8 +6748,8 @@ export class BuyerProxy {
           this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path)
         }
 
-        return finishBufferedResponse(response, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), adaptedNoAnswer, untranslatedClientEmpty, acceptedJob,
+        return finishBufferedResponse(prepared, {
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute),
         })
       }
     } catch (err) {

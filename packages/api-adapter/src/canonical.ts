@@ -6,7 +6,9 @@ import {
   chatReasoningText,
   extractReportedUsage,
   hasReasoningText,
+  isCutStopReason,
   isNonEmptyString as isMarkableText,
+  isRecord,
   mapFinishReasonToAnthropicStopReason,
   openAIChatFinishReason,
   openAIChatUsage,
@@ -20,6 +22,7 @@ import {
   parseJsonObject,
   responsesEndTurn,
   responsesReasoningTextFor,
+  stringifyToolArguments,
   textFromResponsesContent,
   toStringContent,
   type ReportedUsage,
@@ -981,7 +984,7 @@ export function normalizeOpenAIChatResponseBody(
       type: 'function_call',
       id: typeof toolCall.id === 'string' && toolCall.id.length > 0 ? toolCall.id : `call_${index + 1}`,
       name: typeof fn.name === 'string' ? fn.name : '',
-      arguments: typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments ?? null),
+      arguments: stringifyToolArguments(fn.arguments ?? null),
     });
   }
 
@@ -1018,7 +1021,12 @@ export function normalizeOpenAIResponsesResponseBody(
       continue;
     }
     if (item.type === 'function_call') {
-      if (item.status === 'incomplete') cutCall = true;
+      // A call still in progress is unfinished, like an incomplete one: never one to execute.
+      const incomplete = item.status === 'incomplete' || item.status === 'in_progress';
+      if (incomplete) cutCall = true;
+      let status: 'completed' | 'incomplete' | undefined;
+      if (incomplete) status = 'incomplete';
+      else if (item.status === 'completed') status = 'completed';
       const idValue = typeof item.call_id === 'string' && item.call_id.length > 0
         ? item.call_id
         : (typeof item.id === 'string' ? item.id : '');
@@ -1026,8 +1034,8 @@ export function normalizeOpenAIResponsesResponseBody(
         type: 'function_call',
         id: chatFunctionCallId(idValue),
         name: typeof item.name === 'string' ? item.name : '',
-        arguments: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? null),
-        ...(item.status === 'completed' || item.status === 'incomplete' ? { status: item.status } : {}),
+        arguments: stringifyToolArguments(item.arguments ?? null),
+        ...(status ? { status } : {}),
       });
     }
   }
@@ -1072,10 +1080,7 @@ export function normalizeAnthropicMessagesResponseBody(
         type: 'function_call',
         id: typeof block.id === 'string' ? block.id : '',
         name: typeof block.name === 'string' ? block.name : '',
-        arguments: block.input && typeof block.input === 'object' && !Array.isArray(block.input)
-          ? block.input as Record<string, unknown>
-          : typeof block.input === 'string' && (stopReason === 'length' || stopReason === 'content_filter')
-            ? block.input : JSON.stringify(block.input ?? null),
+        arguments: messagesToolArguments(block.input, stopReason),
       });
     }
   }
@@ -1092,14 +1097,33 @@ export function normalizeAnthropicMessagesResponseBody(
   };
 }
 
+/** Only a cut answer streams input as a string: what it held when cut. Any other string is a JSON value. */
+function messagesToolArguments(input: unknown, stopReason: string | null): Record<string, unknown> | string {
+  if (isRecord(input)) return input;
+  if (typeof input === 'string' && isCutStopReason(stopReason)) return input;
+  return JSON.stringify(input ?? null);
+}
+
+/**
+ * A call that is no call to execute, left out where there is no per-call status (Messages, Chat):
+ * one the upstream marked incomplete, or one a cut answer ended before it had any arguments.
+ */
+export function isUnfinishedCall(
+  response: CanonicalLlmResponse,
+  item: Extract<CanonicalOutputItem, { type: 'function_call' }>,
+): boolean {
+  if (item.status === 'incomplete') return true;
+  const cut = response.incomplete === true || isCutStopReason(response.stopReason);
+  return cut && item.status !== 'completed' && typeof item.arguments === 'string' && item.arguments.trim() === '';
+}
+
 export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmResponse): Record<string, unknown> {
   const text = response.output
     .filter((item): item is { type: 'text'; text: string } => item.type === 'text')
     .map((item) => item.text)
     .join('');
   const toolCalls = response.output
-    // A call the upstream marked incomplete is no call to execute: Chat has no per-call status.
-    .filter((item): item is Extract<CanonicalOutputItem, { type: 'function_call' }> => item.type === 'function_call' && item.status !== 'incomplete')
+    .filter((item): item is Extract<CanonicalOutputItem, { type: 'function_call' }> => item.type === 'function_call' && !isUnfinishedCall(response, item))
     .map((item) => ({
       id: chatFunctionCallId(item.id),
       type: 'function',
@@ -1150,6 +1174,8 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
     });
   }
 
+  // A refusal completes the answer, yet still cuts the call it was writing.
+  const itemEnding = isCutStopReason(response.stopReason) ? { status: 'incomplete' as const } : ending;
   for (const item of response.output) {
     if (item.type !== 'function_call') continue;
     output.push({
@@ -1158,7 +1184,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
       call_id: item.id,
       name: item.name,
       arguments: stringifyToolArguments(item.arguments),
-      status: openAIResponsesItemStatus(ending, item === last, item.arguments),
+      status: openAIResponsesItemStatus(itemEnding, item === last, item.arguments),
     });
   }
 
@@ -1186,8 +1212,8 @@ export function renderCanonicalResponseToAnthropicMessagesBody(response: Canonic
       content.push({ type: 'text', text: item.text });
       continue;
     }
-    // Only a cut answer can reach here with partial JSON or an incomplete call. Messages has no partial input object.
-    if (item.status === 'incomplete') continue;
+    // Only a cut answer can reach here with partial JSON or an unfinished call. Messages has no partial input object.
+    if (isUnfinishedCall(response, item)) continue;
     const input = toolArgumentsObject(item.arguments);
     if (input) content.push({ type: 'tool_use', id: item.id, name: item.name || 'tool', input });
   }
@@ -1202,10 +1228,6 @@ export function renderCanonicalResponseToAnthropicMessagesBody(response: Canonic
     stop_sequence: null,
     usage: anthropicUsage(response.usage),
   };
-}
-
-function stringifyToolArguments(args: Record<string, unknown> | string): string {
-  return typeof args === 'string' ? args : JSON.stringify(args);
 }
 
 /**

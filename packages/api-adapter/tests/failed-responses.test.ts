@@ -328,6 +328,11 @@ describe('translated buffered replies', () => {
       }
       // An Anthropic 529 relayed as the HTTP status is no status an OpenAI client knows.
       expect(translate(messages, to, failure('overloaded_error'), false, 529).status).toBe(503);
+      for (const stream of [false, true]) {
+        // A relayed HTTP 402 is the seller's upstream out of credit too; Antseed's own payment 402 stays.
+        expect(translate(messages, to, failure('billing_error'), stream, 402).status).toBe(502);
+        expect(translate(messages, to, { error: 'payment_required', message: 'pay' }, stream, 402).status).toBe(402);
+      }
     }
   });
 
@@ -362,28 +367,157 @@ describe('translated buffered replies', () => {
     for (const args of prefixes) expect(translate(chat, responses, cutChat(args)).status, args).toBe(200);
   });
 
-  it('never renders a call the upstream marked incomplete as an executable Messages or Chat call', () => {
-    for (const args of ['', '{"x":1}']) {
-      const body = { status: 'completed', output: [
-        { ...call('{"a":1}'), status: 'completed' },
-        { type: 'function_call', name: 'cut', call_id: 'call_2', arguments: args, status: 'incomplete' },
-      ] };
-      for (const stream of [false, true]) {
-        const toMessages = translate(responses, messages, body, stream);
-        const blocks = stream
-          ? streamed(toMessages.text).filter((data) => data.type === 'content_block_start').map((data) => data.content_block)
-          : toMessages.json().content;
-        expect(blocks.map((block: { name: string }) => block.name)).toEqual(['lookup']);
-        const toChat = translate(responses, chat, body, stream);
-        const calls = stream
-          ? streamed(toChat.text).flatMap((data) => data.choices[0].delta.tool_calls ?? [])
-          : toChat.json().choices[0].message.tool_calls;
-        expect(calls.map((item: { function: { name: string } }) => item.function.name)).toEqual(['lookup']);
-        for (const result of [toMessages, toChat]) {
-          expect(result.status).toBe(200);
-          expect(result.text).not.toContain('"cut"');
-        }
+  /** The names of the calls a Responses reply translated to Messages and Chat, JSON and SSE, offers to execute. */
+  function executableCalls(body: unknown): string[][] {
+    return [false, true].flatMap((stream) => {
+      const toMessages = translate(responses, messages, body, stream);
+      const blocks = stream
+        ? streamed(toMessages.text).filter((data) => data.type === 'content_block_start').map((data) => data.content_block)
+        : toMessages.json().content;
+      const toChat = translate(responses, chat, body, stream);
+      const calls = stream
+        ? streamed(toChat.text).flatMap((data) => data.choices[0].delta.tool_calls ?? [])
+        : toChat.json().choices[0].message.tool_calls ?? [];
+      for (const result of [toMessages, toChat]) {
+        expect(result.status).toBe(200);
+        expect(result.text).not.toContain('"cut"');
       }
+      return [
+        blocks.filter((block: { type: string }) => block.type === 'tool_use').map((block: { name: string }) => block.name),
+        calls.map((item: { function: { name: string } }) => item.function.name),
+      ];
+    });
+  }
+
+  it('never renders a call the upstream marked incomplete or in progress as an executable Messages or Chat call', () => {
+    for (const status of ['incomplete', 'in_progress']) {
+      for (const args of ['', '{"x":1}']) {
+        const body = { status: 'completed', output: [
+          { ...call('{"a":1}'), status: 'completed' },
+          { type: 'function_call', name: 'cut', call_id: 'call_2', arguments: args, status },
+        ] };
+        expect(executableCalls(body)).toEqual(Array(4).fill(['lookup']));
+      }
+    }
+  });
+
+  it('leaves a streamed call out of a cut answer when only output_item.added announced it', () => {
+    const body = [
+      event('response.created', { response: { id: 'resp_1', status: 'in_progress' } }),
+      event('response.output_item.done', { output_index: 0, item: { ...call('{"a":1}'), status: 'completed' } }),
+      event('response.output_item.added', {
+        output_index: 1, item: { type: 'function_call', name: 'cut', call_id: 'call_2', arguments: '', status: 'in_progress' },
+      }),
+      event('response.function_call_arguments.delta', { output_index: 1, delta: '{"x":1}' }),
+      event('response.incomplete', { response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [] } }),
+    ].join('');
+    expect(executableCalls(body)).toEqual(Array(4).fill(['lookup']));
+  });
+
+  it('keeps a call a completed stream announced but never closed with output_item.done', () => {
+    const body = [
+      event('response.output_item.added', { output_index: 0, item: { ...call(''), status: 'in_progress' } }),
+      event('response.function_call_arguments.delta', { output_index: 0, delta: '{"x":1}' }),
+      event('response.completed', { response: { status: 'completed', output: [] } }),
+    ].join('');
+    expect(executableCalls(body)).toEqual(Array(4).fill(['lookup']));
+    expect(translate(responses, chat, body).json().choices[0].finish_reason).toBe('tool_calls');
+  });
+
+  it('leaves out of a cut answer a streamed call it never closed, whatever status it was added with', () => {
+    const done = event('response.output_item.done', { output_index: 0, item: { ...call('{"a":1}'), status: 'completed' } });
+    const cut = { type: 'function_call', name: 'cut', call_id: 'call_2', arguments: '' };
+    const added = (item: object) => event('response.output_item.added', { output_index: 1, item: { ...cut, ...item } });
+    const args = event('response.function_call_arguments.delta', { output_index: 1, delta: '{"x":1}' });
+    const ended = (type: string, output: unknown[]) => event(type, {
+      response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output },
+    });
+    const incomplete = ended('response.incomplete', []);
+    for (const body of [
+      done + added({}) + args + incomplete,
+      done + added({ status: null }) + args + incomplete,
+      done + added({}) + incomplete,
+      done + args + incomplete,
+      // A terminal item without a status ends no `in_progress` when the response itself is incomplete.
+      done + added({ status: 'in_progress' }) + args + ended('response.completed', [{ ...cut, arguments: '{"x":1}' }]),
+      // A cut answer's terminal item without a definite status does not close a call the stream left open.
+      done + added({}) + args + ended('response.incomplete', [{ ...cut, arguments: '{"x":1}' }]),
+      done + added({ status: 'in_progress' }) + args + ended('response.incomplete', [{ ...cut, arguments: '{"x":1}', status: null }]),
+    ]) {
+      expect(executableCalls(body)).toEqual(Array(4).fill(['lookup']));
+    }
+  });
+
+  it('leaves out a call a cut answer ended before any arguments, which Responses marks incomplete', () => {
+    const chatCut = { choices: [{ finish_reason: 'length', message: { tool_calls: [{
+      id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '' },
+    }] } }] };
+    const start = event('content_block_start', { index: 0, content_block: { type: 'tool_use', id: 'tool_1', name: 'lookup', input: {} } });
+    const maxTokens = event('message_delta', { delta: { stop_reason: 'max_tokens' } });
+    for (const stream of [false, true]) {
+      const toMessages = translate(chat, messages, chatCut, stream);
+      expect(toMessages.status).toBe(200);
+      expect(toMessages.text).not.toContain('tool_use');
+      const toChat = translate(messages, chat, start + maxTokens, stream);
+      expect(toChat.status).toBe(200);
+      expect(toChat.text).not.toContain('tool_calls');
+    }
+    expect(translate(chat, responses, chatCut).json().output[0]).toMatchObject({ status: 'incomplete', arguments: '' });
+    expect(translate(messages, responses, start + maxTokens).json().output[0]).toMatchObject({ status: 'incomplete', arguments: '' });
+    // A block the upstream closed before the cut is a whole call with no arguments.
+    const closed = start + event('content_block_stop', { index: 0 }) + maxTokens;
+    expect(translate(messages, chat, closed).json().choices[0].message.tool_calls).toMatchObject([
+      { type: 'function', function: { name: 'lookup', arguments: '{}' } },
+    ]);
+    expect(translate(messages, responses, closed).json().output[0]).toMatchObject({ name: 'lookup', arguments: '{}' });
+  });
+
+  it('treats a Messages refusal as a cut for the call it was still writing', () => {
+    const start = event('content_block_start', { index: 0, content_block: { type: 'tool_use', id: 'tool_1', name: 'lookup', input: {} } });
+    const partial = event('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: '{"x":' } });
+    const refusal = event('message_delta', { delta: { stop_reason: 'refusal' } });
+    for (const [body, args] of [[start + refusal, ''], [start + partial + refusal, '{"x":']]) {
+      for (const stream of [false, true]) {
+        const toChat = translate(messages, chat, body, stream);
+        expect(toChat.status).toBe(200);
+        // A call with no arguments is left out; partial ones stay, as under a length cut, never as finished calls.
+        expect(toChat.text).not.toContain(args ? '"finish_reason":"tool_calls"' : 'tool_calls');
+        expect(translate(messages, responses, body, stream).status).toBe(200);
+      }
+      expect(translate(messages, responses, body).json().output[0]).toMatchObject({ status: 'incomplete', arguments: args });
+    }
+  });
+
+  it('reports a buffered stream that ends with a queued job as an accepted job, and a cut answer as retryable', () => {
+    const created = (status: string, id?: string) => event('response.created', { response: { id, status } });
+    const queued = (id?: string) => event('response.queued', { response: { id, status: 'queued' } });
+    const completed = event('response.completed', {
+      response: { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'done' }] }] },
+    });
+    const inProgress = event('response.in_progress', { response: { id: 'resp_1', status: 'in_progress' } });
+    for (const stream of [false, true]) {
+      for (const body of [
+        queued('resp_1'),
+        created('queued', 'resp_1'),
+        created('queued', 'resp_1') + queued(),
+        `${queued('resp_1')}data: [DONE]\n\n`,
+        queued('resp_1') + inProgress,
+      ]) {
+        const result = translate(responses, chat, body, stream);
+        expect(result.status).toBe(502);
+        expect(result.acceptedJob).toBe(true);
+      }
+      const foreground = created('in_progress', 'resp_1') + event('response.output_text.delta', { output_index: 0, delta: 'par' });
+      for (const body of [queued(), created('queued'), foreground]) {
+        const result = translate(responses, chat, body, stream);
+        expect(result.status).toBe(502);
+        expect(result.acceptedJob).toBeUndefined();
+      }
+      // A terminal event after the job was queued still decides the outcome.
+      const answered = translate(responses, chat, queued('resp_1') + completed, stream);
+      expect(answered.status).toBe(200);
+      expect(answered.acceptedJob).toBeUndefined();
+      expect(answered.text).toContain('done');
     }
   });
 
