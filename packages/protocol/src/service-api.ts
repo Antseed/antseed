@@ -1,4 +1,9 @@
-export const ANTSEED_MODEL_CONTEXT_WINDOW = 280_000;
+/**
+ * The context window clients assume for a model whose sellers announce none. It is a conservative
+ * fallback at the common 200k standard-tier limit, so a client that compacts at a share of it does
+ * so before a 200k or 272k model limit, with room left for tool output.
+ */
+export const ANTSEED_MODEL_CONTEXT_WINDOW = 200_000;
 export const ANTSEED_MODEL_MAX_OUTPUT_TOKENS = 8_192;
 
 /** Appended only: billing metadata encodes protocols by list position. */
