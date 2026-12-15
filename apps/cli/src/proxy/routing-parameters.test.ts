@@ -3,6 +3,7 @@ import test from 'node:test'
 import type { PeerInfo } from '@antseed/node'
 import {
   findMissingRequiredParameters,
+  findRouteInputModalities,
   findUnannouncedRequestParameters,
   parseRequiredParametersHeader,
 } from './routing.js'
@@ -122,6 +123,24 @@ test('matches provider and service names case-insensitively', () => {
     makeRequest({ model: 'gpt-image-1', prompt: 'an ant', seed: 42 }),
   )
   assert.deepEqual(unannounced, ['seed'])
+})
+
+test('prefers the exact provider and service over names that differ only in case', () => {
+  const peer = makePeer({
+    providerServiceCapabilities: {
+      OpenAI: { services: { 'example-model': { inputs: ['text', 'pdf'] } } },
+      openai: {
+        services: {
+          'Example-Model': { inputs: ['text'] },
+          'example-model': { inputs: ['text', 'image'] },
+        },
+      },
+    },
+  })
+  const inputsOf = (provider: string, serviceId: string) => findRouteInputModalities(peer, { provider, selection: null, serviceId })
+  assert.deepEqual(inputsOf('openai', 'example-model'), ['text', 'image'])
+  assert.deepEqual(inputsOf('openai', 'Example-Model'), ['text'])
+  assert.deepEqual(inputsOf('OpenAI', 'example-model'), ['text', 'pdf'])
 })
 
 test('checks multipart text fields and ignores file parts', () => {

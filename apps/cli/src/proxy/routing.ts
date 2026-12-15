@@ -59,10 +59,14 @@ export function parseRequiredParametersHeader(value: string | undefined): string
 function findServiceCapabilities(peer: PeerInfo, provider: string, requestedService: string | null, exactService: boolean) {
   const service = requestedService?.trim()
   if (!service) return undefined
-  const providerKey = Object.keys(peer.providerServiceCapabilities ?? {})
-    .find((key) => key.toLowerCase() === provider.toLowerCase())
-  const services = providerKey ? peer.providerServiceCapabilities?.[providerKey]?.services : undefined
+  const capabilities = peer.providerServiceCapabilities ?? {}
+  // Names that differ only in case can be distinct entries, so an exact match wins.
+  const providerKey = Object.hasOwn(capabilities, provider)
+    ? provider
+    : Object.keys(capabilities).find((key) => key.toLowerCase() === provider.toLowerCase())
+  const services = providerKey ? capabilities[providerKey]?.services : undefined
   if (!services) return undefined
+  if (Object.hasOwn(services, service)) return services[service]
   const lowered = service.toLowerCase()
   const serviceKey = Object.keys(services).find((key) => key.trim().toLowerCase() === lowered)
     ?? (exactService ? undefined : Object.keys(services).find((key) => isRequestedServiceMatch(key, service)))

@@ -105,6 +105,8 @@ export type CanonicalInputItem =
     phase?: CanonicalResponseMessagePhase;
     /** The model's reasoning for this assistant turn, as a chat model returned it. */
     reasoning?: string;
+    /** Split out of a Messages user turn that also held a tool result. */
+    sameMessageAsToolResult?: boolean;
   }
   | { type: 'function_call'; id: string; name: string; arguments: Record<string, unknown> | string; reasoning?: string }
   | { type: 'function_call_output'; callId: string; output: CanonicalToolOutput };
@@ -224,9 +226,9 @@ function toolParameters(parameters: unknown): Record<string, unknown> {
  * undefined means unknown and keeps everything. A tool result keeps its text and accepted attachments, so
  * one left with text alone becomes a plain string. A target without `'pdf'` gets each PDF of a user turn
  * that holds other content as empty text, which keeps marked part indices aligned and leaves a marker on the
- * PDF on blank text, which is never marked. A PDF-only user turn beside a tool result is the tool result's
- * split-off attachment, so it is omitted with it and cache breakpoints shift to the kept items; a standalone
- * PDF-only turn stays for the upstream to answer with its own error. User images pass as before.
+ * PDF on blank text, which is never marked. A PDF-only item split out of the same Messages user turn as a tool
+ * result is omitted, and cache breakpoints shift to the kept items; a PDF-only user turn of its own, even right
+ * after a tool result, stays for the upstream to answer with its own error. User images pass as before.
  */
 export function keepAcceptedTargetMedia(
   request: CanonicalLlmRequest,
@@ -236,10 +238,12 @@ export function keepAcceptedTargetMedia(
   const allowed = new Set(targetInputModalities.map((modality) => modality.trim().toLowerCase()));
   const acceptsPdf = allowed.has('pdf');
   const input: CanonicalInputItem[] = [];
-  const indexMap = new Map<number, number>();
+  const breakpoints = request.cacheBreakpoints;
+  const hasInputBreakpoints = (breakpoints?.inputIndices.length ?? 0) > 0;
+  const indexMap = hasInputBreakpoints ? new Map<number, number>() : undefined;
   request.input.forEach((item, index) => {
     const keep = (kept: CanonicalInputItem) => {
-      indexMap.set(index, input.length);
+      indexMap?.set(index, input.length);
       input.push(kept);
     };
     if (item.type === 'function_call_output') {
@@ -250,13 +254,11 @@ export function keepAcceptedTargetMedia(
     if (item.content.some((part) => part.type !== 'pdf' && carriesContent(part))) {
       return keep({ ...item, content: item.content.map((part) => (part.type === 'pdf' ? { type: 'text', text: '' } : part)) });
     }
-    const besideToolResult = input.at(-1)?.type === 'function_call_output'
-      || request.input[index + 1]?.type === 'function_call_output';
-    if (item.role === 'user' && besideToolResult) return;
+    if (item.role === 'user' && item.sameMessageAsToolResult) return;
     keep(item);
   });
-  if (input.length === request.input.length || request.cacheBreakpoints === undefined) return { ...request, input };
-  return { ...request, input, cacheBreakpoints: remapInputBreakpoints(request.cacheBreakpoints, indexMap) };
+  if (input.length === request.input.length || !breakpoints || !indexMap) return { ...request, input };
+  return { ...request, input, cacheBreakpoints: remapInputBreakpoints(breakpoints, indexMap) };
 }
 
 /** Input breakpoints moved to the new indices of kept items; those of omitted items are dropped. */
@@ -290,6 +292,25 @@ function remapInputBreakpoints(
   return remapped;
 }
 
+/** Maps each `function_call` input index to the index of its next matching `function_call_output`. */
+function toolCallReplyIndices(input: readonly CanonicalInputItem[]): Map<number, number> {
+  const replyByCall = new Map<number, number>();
+  const nextOutputById = new Map<string, number>();
+  for (let i = input.length - 1; i >= 0; i -= 1) {
+    const item = input[i];
+    if (item?.type === 'function_call_output') {
+      nextOutputById.set(item.callId, i);
+    } else if (item?.type === 'function_call') {
+      const outputIndex = nextOutputById.get(item.id);
+      if (outputIndex !== undefined) {
+        replyByCall.set(i, outputIndex);
+        nextOutputById.delete(item.id);
+      }
+    }
+  }
+  return replyByCall;
+}
+
 export function renderCanonicalRequestToOpenAIChatBody(
   request: CanonicalLlmRequest,
   options: {
@@ -311,9 +332,10 @@ export function renderCanonicalRequestToOpenAIChatBody(
      * image, blank text, or a discarded block or tool is omitted rather than moved onto unmarked content. A
      * text-only system, assistant or tool message that gets one is sent as content parts instead of a string.
      * A marker on a tool result whose media is deferred to a follow-up user message is omitted, so the partial
-     * text reply is not marked before its attachment. Off by default for standalone callers: a strict OpenAI
-     * upstream may reject the unknown field or that shape, and nothing here sends the request again without
-     * them. Breakpoints are only kept, never synthesized.
+     * text reply is not marked before its attachment, and so is one on a message moved after the tool
+     * replies it came before. Off by default for standalone callers: a strict OpenAI upstream may reject the
+     * unknown field or that shape, and nothing here sends the request again without them. Breakpoints are only
+     * kept, never synthesized.
      */
     cacheControl?: boolean;
   } = {},
@@ -339,15 +361,20 @@ export function renderCanonicalRequestToOpenAIChatBody(
 
   // Chat tool messages take text only. Keep the entire run of results adjacent to the
   // assistant's calls, then send their media together, labelled by the originating call.
+  // Any other message sent before the last of those results waits until after them too.
   let resultMedia: CanonicalContentPart[] = [];
-  const flushResultMedia = (): void => {
-    if (resultMedia.length === 0) return;
-    messages.push({ role: 'user', content: renderCanonicalContentToOpenAIChat(resultMedia) });
+  let deferredMessages: Array<Record<string, unknown>> = [];
+  const replyByCall = toolCallReplyIndices(request.input);
+  let deferUntil = -1;
+  const endToolReplies = (): void => {
+    if (resultMedia.length > 0) messages.push({ role: 'user', content: renderCanonicalContentToOpenAIChat(resultMedia) });
+    for (const message of deferredMessages) messages.push(message);
     resultMedia = [];
+    deferredMessages = [];
+    deferUntil = -1;
   };
 
   for (const [index, item] of request.input.entries()) {
-    if (item.type !== 'function_call_output') flushResultMedia();
     if (item.type === 'message') {
       const isBreakpoint = breakpointInputIndices?.has(index) ?? false;
       const markedPartIndices = isBreakpoint && breakpoints?.inputPartIndices && Object.hasOwn(breakpoints.inputPartIndices, index)
@@ -367,6 +394,15 @@ export function renderCanonicalRequestToOpenAIChatBody(
           continue;
         }
       }
+      if (index < deferUntil) {
+        deferredMessages.push({
+          role: item.role,
+          content: renderCanonicalContentToOpenAIChat(item.content),
+          ...(item.role === 'assistant' && reasoningOf(item) ? { reasoning_content: item.reasoning } : {}),
+        });
+        continue;
+      }
+      endToolReplies();
       const message: Record<string, unknown> = {
         role: item.role,
         content: renderCanonicalContentToOpenAIChat(item.content, markedPartIndices, markedPartTtls),
@@ -377,6 +413,7 @@ export function renderCanonicalRequestToOpenAIChatBody(
       continue;
     }
     if (item.type === 'function_call') {
+      const replyIndex = replyByCall.get(index);
       const toolCall = {
         id: item.id,
         type: 'function',
@@ -389,10 +426,13 @@ export function renderCanonicalRequestToOpenAIChatBody(
         && (options.groupAssistantToolCallsWithPreviousMessage || Array.isArray(previous.tool_calls))) {
         const toolCalls = Array.isArray(previous.tool_calls) ? previous.tool_calls : [];
         previous.tool_calls = [...toolCalls, toolCall];
+        if (replyIndex !== undefined && replyIndex > deferUntil) deferUntil = replyIndex;
         addReasoningContent(previous, reasoningOf(item));
         markIfBreakpoint(previous, index);
         continue;
       }
+      endToolReplies();
+      if (replyIndex !== undefined) deferUntil = replyIndex;
       messages.push({
         role: 'assistant',
         content: options.toolCallContent !== undefined ? options.toolCallContent : '',
@@ -414,7 +454,7 @@ export function renderCanonicalRequestToOpenAIChatBody(
     resultMedia.push({ type: 'text', text: `The result of tool call ${item.callId}:` });
     for (const part of media) resultMedia.push(part);
   }
-  flushResultMedia();
+  endToolReplies();
 
   const body: Record<string, unknown> = {
     ...(request.model ? { model: request.model } : {}),
@@ -738,10 +778,35 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
     }
   };
 
+  // Messages needs every tool result at the start of the user turn after its call, so other
+  // content sent before the last of those results waits until after them. Assistant text sent
+  // before the first result stays in the call's own turn.
+  const replyByCall = toolCallReplyIndices(request.input);
+  let deferUntil = -1;
+  let deferredBlocks: Array<{ role: 'user' | 'assistant'; blocks: Array<Record<string, unknown>> }> = [];
+  const flushDeferredBlocks = (): void => {
+    for (const entry of deferredBlocks) {
+      for (const block of entry.blocks) appendBlock(entry.role, block);
+    }
+    deferredBlocks = [];
+    deferUntil = -1;
+  };
+
   for (const [index, item] of request.input.entries()) {
     if (item.type === 'message') {
+      const joinsAssistantTurn = item.role === 'assistant' && messages.at(-1)?.role === 'assistant';
+      if (!joinsAssistantTurn) {
+        if (index < deferUntil) {
+          deferredBlocks.push({ role: item.role, blocks: renderCanonicalContentToAnthropic(item.content) });
+          continue;
+        }
+        flushDeferredBlocks();
+      }
       for (const part of renderCanonicalContentToAnthropic(item.content)) appendBlock(item.role, part);
     } else if (item.type === 'function_call') {
+      if (messages.at(-1)?.role !== 'assistant') flushDeferredBlocks();
+      const replyIndex = replyByCall.get(index);
+      if (replyIndex !== undefined && replyIndex > deferUntil) deferUntil = replyIndex;
       appendBlock('assistant', {
         type: 'tool_use',
         id: item.id,
@@ -768,6 +833,7 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
       markLastBlock(ttl);
     }
   }
+  flushDeferredBlocks();
 
   const body: Record<string, unknown> = {
     ...(request.model ? { model: request.model } : {}),
@@ -1018,7 +1084,7 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
       // EasyInputMessage can omit type. Keep media-only turns, but never insert an
       // empty shorthand item between a function call and its result.
       if (type === '' && !content.some(carriesContent)) continue;
-      if (type !== '' && type !== 'message' && textFromCanonicalContent(content).length === 0) continue;
+      if (type !== '' && type !== 'message' && !content.some((part) => part.type === 'text' && part.text.length > 0)) continue;
       const phase = role === 'assistant' ? normalizeResponseMessagePhase(msg.phase) : undefined;
       const turnReasoning = reasoning.take();
       request.input.push({ type: 'message', role, content, ...(phase ? { phase } : {}), ...(role === 'assistant' ? turnReasoning : {}) });
@@ -1539,11 +1605,7 @@ function imageUrlFromCanonicalPart(part: CanonicalImagePart): string | undefined
 function canonicalContentFromOpenAIChat(value: unknown): CanonicalContentPart[] {
   if (typeof value === 'string') return value.length > 0 ? [{ type: 'text', text: value }] : [];
   if (!Array.isArray(value)) return textFromContent(value).length > 0 ? [{ type: 'text', text: textFromContent(value) }] : [];
-  return value.flatMap((part): CanonicalContentPart[] => {
-    if (!part || typeof part !== 'object') return [];
-    const block = part as Record<string, unknown>;
-    const common = commonOpenAIContentPart(block);
-    if (common !== undefined) return common;
+  return decodeOpenAIContentParts(value, (block) => {
     if (block.type === 'image_url' && block.image_url && typeof block.image_url === 'object') {
       const { url, detail } = block.image_url as Record<string, unknown>;
       return canonicalImageFromUrl(url, detail);
@@ -1558,13 +1620,17 @@ function canonicalContentFromOpenAIChat(value: unknown): CanonicalContentPart[] 
 function canonicalContentFromOpenAIResponses(value: unknown): CanonicalContentPart[] {
   if (typeof value === 'string') return value.length > 0 ? [{ type: 'text', text: value }] : [];
   if (!Array.isArray(value)) return [];
-  return value.flatMap((part): CanonicalContentPart[] => {
+  return decodeOpenAIContentParts(value, (block) => (block.type === 'input_file' ? inlinePdfFromOpenAI(block) : []));
+}
+
+function decodeOpenAIContentParts(
+  parts: unknown[],
+  decodeSpecific: (block: Record<string, unknown>) => CanonicalContentPart[],
+): CanonicalContentPart[] {
+  return parts.flatMap((part) => {
     if (!part || typeof part !== 'object') return [];
     const block = part as Record<string, unknown>;
-    const common = commonOpenAIContentPart(block);
-    if (common !== undefined) return common;
-    if (block.type === 'input_file') return inlinePdfFromOpenAI(block);
-    return [];
+    return commonOpenAIContentPart(block) ?? decodeSpecific(block);
   });
 }
 
@@ -1584,16 +1650,18 @@ const DATA_URL_HEADER_CHARS = 256;
 const BASE64_DATA_URL_HEADER = /^data:([^;,]+)(?:;[^;,]*)*;base64,/i;
 
 /**
- * Splits a base64 `data:` URL into a lower-case media type and its payload without whitespace, the
- * form Messages requires for `source.media_type` and `source.data`. A non-base64 or empty one is undefined.
+ * Splits the header off a base64 `data:` URL and returns its media type in lower case and its payload
+ * without whitespace, as Messages expects them. Undefined when the header is not base64 or either part is
+ * empty. The payload's base64 alphabet and padding are not checked.
  */
 function inlineBase64FromDataUrl(url: string): { mediaType: string; data: string } | undefined {
   const header = BASE64_DATA_URL_HEADER.exec(url.slice(0, DATA_URL_HEADER_CHARS));
   if (!header) return undefined;
-  return normalizeInlineBase64(header[1] ?? '', url.slice(header[0].length));
+  return normalizeInlineBase64(header[1], url.slice(header[0].length));
 }
 
-function normalizeInlineBase64(mediaType: string, data: string): { mediaType: string; data: string } | undefined {
+function normalizeInlineBase64(mediaType: unknown, data: unknown): { mediaType: string; data: string } | undefined {
+  if (typeof mediaType !== 'string' || typeof data !== 'string') return undefined;
   const type = mediaType.trim().toLowerCase();
   const payload = stripWhitespace(data);
   return type.length > 0 && payload.length > 0 ? { mediaType: type, data: payload } : undefined;
@@ -1646,7 +1714,7 @@ function inlinePdfFromOpenAI(file: Record<string, unknown>): CanonicalContentPar
 function canonicalImageFromAnthropicSource(source: unknown): CanonicalContentPart | undefined {
   if (!source || typeof source !== 'object' || Array.isArray(source)) return undefined;
   const src = source as Record<string, unknown>;
-  if (src.type === 'base64' && typeof src.media_type === 'string' && typeof src.data === 'string') {
+  if (src.type === 'base64') {
     const inline = normalizeInlineBase64(src.media_type, src.data);
     return inline ? { type: 'image', ...inline } : undefined;
   }
@@ -1660,7 +1728,7 @@ function anthropicContentParts(raw: unknown): CanonicalContentPart[] {
   const block = raw as Record<string, unknown>;
   if (block.type === 'document' && block.source && typeof block.source === 'object') {
     const source = block.source as Record<string, unknown>;
-    if (source.type === 'base64' && typeof source.media_type === 'string' && typeof source.data === 'string') {
+    if (source.type === 'base64') {
       const inline = normalizeInlineBase64(source.media_type, source.data);
       return inline?.mediaType === 'application/pdf' ? canonicalPdf(inline.data, block.title) : [];
     }
@@ -1785,6 +1853,12 @@ interface InputBreakpointCollector {
   partTtls: Record<number, Record<number, CanonicalCacheControlTtl>>;
 }
 
+/** The call a Messages `tool_result` block answers; empty for any other block or a missing id. */
+function anthropicToolResultId(raw: unknown): string {
+  const block = raw as Record<string, unknown> | null | undefined;
+  return block?.type === 'tool_result' && typeof block.tool_use_id === 'string' ? block.tool_use_id : '';
+}
+
 /**
  * Appends a message's blocks as canonical items, recording in `inputBreakpoints` the index of each item that
  * holds a surviving block the client marked with `cache_control`, the exact marked part indices of each marked
@@ -1799,6 +1873,7 @@ function appendAnthropicContentBlocks(
   model: string | null,
   inputBreakpoints: InputBreakpointCollector,
 ): void {
+  const hasToolResult = role === 'user' && blocks.some((raw) => anthropicToolResultId(raw).length > 0);
   let contentParts: CanonicalContentPart[] = [];
   let pendingPartIndices: number[] = [];
   let pendingPartTtls: Record<number, CanonicalCacheControlTtl> = {};
@@ -1836,7 +1911,7 @@ function appendAnthropicContentBlocks(
       return;
     }
     appendItem(
-      { type: 'message', role, content: contentParts, ...reasoning.take() },
+      { type: 'message', role, content: contentParts, ...reasoning.take(), ...(hasToolResult ? { sameMessageAsToolResult: true } : {}) },
       undefined,
       pendingPartIndices,
       pendingPartTtls,
@@ -1871,7 +1946,7 @@ function appendAnthropicContentBlocks(
 
     if (role === 'user' && block.type === 'tool_result') {
       flushMessage();
-      const callId = typeof block.tool_use_id === 'string' ? block.tool_use_id : '';
+      const callId = anthropicToolResultId(block);
       if (callId.length > 0) {
         appendItem(
           { type: 'function_call_output', callId, output: anthropicToolOutput(block.content) },

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { transformRequest } from '../src/request-transform.js';
+import { transformRequest, type ServiceApiRequestTransformOptions } from '../src/request-transform.js';
 import type { SerializedHttpRequest, ServiceApiProtocol } from '../src/types.js';
 
 const CHAT = 'openai-chat-completions';
@@ -14,18 +14,15 @@ function request(from: ServiceApiProtocol, body: unknown): SerializedHttpRequest
   };
 }
 
-function translatedBody(
-  from: ServiceApiProtocol, to: ServiceApiProtocol, body: unknown, chatCacheControl = false, targetInputModalities?: readonly string[],
-) {
-  const result = transformRequest(request(from, body), { from, to, chatCacheControl, targetInputModalities });
-  if (!result) throw new Error(`no translation from ${from} to ${to}`);
-  return result.request.body;
-}
-
 function translate(
-  from: ServiceApiProtocol, to: ServiceApiProtocol, body: unknown, chatCacheControl = false, targetInputModalities?: readonly string[],
+  from: ServiceApiProtocol,
+  to: ServiceApiProtocol,
+  body: unknown,
+  options: Pick<ServiceApiRequestTransformOptions, 'chatCacheControl' | 'targetInputModalities'> = {},
 ): unknown[] {
-  const translated = JSON.parse(new TextDecoder().decode(translatedBody(from, to, body, chatCacheControl, targetInputModalities)));
+  const result = transformRequest(request(from, body), { from, to, ...options });
+  if (!result) throw new Error(`no translation from ${from} to ${to}`);
+  const translated = JSON.parse(new TextDecoder().decode(result.request.body));
   return to === RESPONSES ? translated.input : translated.messages;
 }
 
@@ -113,6 +110,61 @@ describe('tool result arrays', () => {
     ]);
   });
 
+  it('puts Messages tool results before an image or PDF sent between a call and its result', () => {
+    const between = { input: [call('c1'), call('c2'), output('c1', 'One.'), user([inputImage]), output('c2', 'Two.')] };
+    expect(translate(RESPONSES, MESSAGES, between).slice(1)).toEqual([
+      user([result('c1', 'One.'), result('c2', 'Two.'), urlImage]),
+    ]);
+    expect(translate(RESPONSES, MESSAGES, { input: [call('c1'), user([inputFile]), output('c1', 'ok')] }).slice(1)).toEqual([
+      user([result('c1', 'ok'), { ...document, title: file.filename }]),
+    ]);
+  });
+
+  it('keeps a call made after a user image in the same assistant turn as the open call', () => {
+    const body = { input: [call('c1'), user([inputImage]), call('c2'), output('c1', 'One.'), output('c2', 'Two.')] };
+    const chat = translate(RESPONSES, CHAT, body);
+    expect(chat[0]).toMatchObject({ role: 'assistant', tool_calls: [{ id: 'c1' }, { id: 'c2' }] });
+    expect(chat.slice(1)).toEqual([
+      { role: 'tool', tool_call_id: 'c1', content: 'One.' },
+      { role: 'tool', tool_call_id: 'c2', content: 'Two.' },
+      user([chatImage]),
+    ]);
+    expect(translate(RESPONSES, MESSAGES, body)).toEqual([
+      { role: 'assistant', content: [use('c1'), use('c2')] },
+      user([result('c1', 'One.'), result('c2', 'Two.'), urlImage]),
+    ]);
+  });
+
+  it('keeps assistant text sent after a user image in the same turn as the open call', () => {
+    const holdOn = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Hold on.' }] };
+    const body = { input: [call('c1'), user([inputImage]), holdOn, output('c1', 'One.')] };
+    const chat = translate(RESPONSES, CHAT, body);
+    expect(chat[0]).toMatchObject({ role: 'assistant', content: 'Hold on.', tool_calls: [{ id: 'c1' }] });
+    expect(chat.slice(1)).toEqual([{ role: 'tool', tool_call_id: 'c1', content: 'One.' }, user([chatImage])]);
+    expect(translate(RESPONSES, MESSAGES, body)).toEqual([
+      { role: 'assistant', content: [use('c1'), text('Hold on.')] },
+      user([result('c1', 'One.'), urlImage]),
+    ]);
+  });
+
+  it('keeps parallel results together when an image and assistant text come between them', () => {
+    const note = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Note.' }] };
+    const body = { input: [call('c1'), call('c2'), output('c1', 'One.'), user([inputImage]), note, output('c2', 'Two.')] };
+    const chat = translate(RESPONSES, CHAT, body);
+    expect(chat[0]).toMatchObject({ role: 'assistant', tool_calls: [{ id: 'c1' }, { id: 'c2' }] });
+    expect(chat.slice(1)).toEqual([
+      { role: 'tool', tool_call_id: 'c1', content: 'One.' },
+      { role: 'tool', tool_call_id: 'c2', content: 'Two.' },
+      user([chatImage]),
+      { role: 'assistant', content: 'Note.' },
+    ]);
+    expect(translate(RESPONSES, MESSAGES, body)).toEqual([
+      { role: 'assistant', content: [use('c1'), use('c2')] },
+      user([result('c1', 'One.'), result('c2', 'Two.'), urlImage]),
+      { role: 'assistant', content: [text('Note.')] },
+    ]);
+  });
+
   it('counts text in mixed results toward the Messages cache threshold', () => {
     const content = [inputText('x'.repeat(6000)), inputImage];
     expect(translate(RESPONSES, MESSAGES, { input: [call('c1'), output('c1', content)] }).at(-1))
@@ -169,7 +221,7 @@ describe('inline documents', () => {
       { type: 'document', source: { type: 'content', content: [image, text('Page')] }, cache_control: marker },
       text('Read it.'),
     ])] };
-    expect(translate(MESSAGES, CHAT, body, true)).toEqual([user([
+    expect(translate(MESSAGES, CHAT, body, { chatCacheControl: true })).toEqual([user([
       text('Title'), { type: 'image_url', image_url: { url: png } }, { ...text('Page'), cache_control: marker }, text('Read it.'),
     ])]);
   });
@@ -198,7 +250,7 @@ describe('inline documents', () => {
       user([...markedResults, { ...result('c3', [text('Done.')]), cache_control: marker }]),
     ] };
     const done = { role: 'tool', tool_call_id: 'c3', content: [{ ...text('Done.'), cache_control: marker }] };
-    expect(translate(MESSAGES, CHAT, body, true).slice(1)).toEqual([
+    expect(translate(MESSAGES, CHAT, body, { chatCacheControl: true }).slice(1)).toEqual([
       { role: 'tool', tool_call_id: 'c1', content: 'Found.' },
       { role: 'tool', tool_call_id: 'c2', content: '' },
       done,
@@ -208,7 +260,7 @@ describe('inline documents', () => {
       ]),
     ]);
     // A text-only target sends no follow-up, so the marked text reply is complete and keeps its marker.
-    expect(translate(MESSAGES, CHAT, body, true, ['text']).slice(1)).toEqual([
+    expect(translate(MESSAGES, CHAT, body, { chatCacheControl: true, targetInputModalities: ['text'] }).slice(1)).toEqual([
       { role: 'tool', tool_call_id: 'c1', content: [{ ...text('Found.'), cache_control: marker }] },
       { role: 'tool', tool_call_id: 'c2', content: '' },
       done,
@@ -354,7 +406,7 @@ describe('Messages media placement', () => {
       { type: 'document', source: { type: 'content', content: [text('Caption'), image] }, cache_control: marker },
       text('Read it.'),
     ])] };
-    expect(translate(MESSAGES, CHAT, body, true)).toEqual([user([text('Caption'), chatPng, text('Read it.')])]);
+    expect(translate(MESSAGES, CHAT, body, { chatCacheControl: true })).toEqual([user([text('Caption'), chatPng, text('Read it.')])]);
   });
 
   it('reads a single block object as tool_result content', () => {
@@ -397,6 +449,32 @@ describe('Chat user media', () => {
     ]);
   });
 
+  it.each([
+    { label: 'text', content: 'One.', media: [] },
+    { label: 'an image', content: [text('One.'), image], media: [user([text('The result of tool call c1:'), chatPng])] },
+  ])('keeps parallel tool replies together when a PDF sits between them and the first holds $label', ({ content, media }) => {
+    const body = { messages: [
+      { role: 'assistant', content: [use('c1'), use('c2')] },
+      user([
+        result('c1', content),
+        { ...document, title: file.filename },
+        { ...text('Read it.'), cache_control: marker },
+        result('c2', 'Two.'),
+        { ...text('Compare.'), cache_control: marker },
+      ]),
+    ] };
+    const messages = translate(MESSAGES, CHAT, body, { chatCacheControl: true });
+    expect(messages[0]).toMatchObject({ role: 'assistant', tool_calls: [{ id: 'c1' }, { id: 'c2' }] });
+    expect(messages.slice(1)).toEqual([
+      { role: 'tool', tool_call_id: 'c1', content: 'One.' },
+      { role: 'tool', tool_call_id: 'c2', content: 'Two.' },
+      ...media,
+      // A marker on a turn moved past a tool reply is omitted; one that stays in place is kept.
+      user([chatFile, text('Read it.')]),
+      user([{ ...text('Compare.'), cache_control: marker }]),
+    ]);
+  });
+
   it('labels only the parallel results that carry media', () => {
     const body = { messages: [
       { role: 'assistant', content: [use('c1'), use('c2')] },
@@ -432,19 +510,19 @@ describe('media by target input modalities', () => {
         ? [user([text('The result of tool call c1:'), ...(has('image') ? [chatPng] : []), ...(has('pdf') ? [chatFile] : [])])]
         : []),
     ];
-    expect(translate(MESSAGES, CHAT, messages, false, inputs).slice(1)).toEqual(chat);
-    expect(translate(RESPONSES, CHAT, responses, false, inputs).slice(1)).toEqual(chat);
+    expect(translate(MESSAGES, CHAT, messages, { targetInputModalities: inputs }).slice(1)).toEqual(chat);
+    expect(translate(RESPONSES, CHAT, responses, { targetInputModalities: inputs }).slice(1)).toEqual(chat);
 
     const responsesParts = [
       inputText('Found.'),
       ...(has('image') ? [{ type: 'input_image', image_url: png, detail: 'auto' }] : []),
       ...(has('pdf') ? [inputFile] : []),
     ];
-    expect(translate(MESSAGES, RESPONSES, messages, false, inputs).slice(1))
+    expect(translate(MESSAGES, RESPONSES, messages, { targetInputModalities: inputs }).slice(1))
       .toEqual([output('fc_c1', media.length > 0 ? responsesParts : 'Found.')]);
 
     const messagesParts = [text('Found.'), ...(has('image') ? [image] : []), ...(has('pdf') ? [{ ...document, title: file.filename }] : [])];
-    expect(translate(RESPONSES, MESSAGES, responses, false, inputs).slice(1))
+    expect(translate(RESPONSES, MESSAGES, responses, { targetInputModalities: inputs }).slice(1))
       .toEqual([user([result('c1', media.length > 0 ? messagesParts : 'Found.')])]);
   });
 
@@ -458,7 +536,7 @@ describe('media by target input modalities', () => {
     { inputs: ['text', 'image', 'pdf'], keepsPdf: true },
     { inputs: undefined, keepsPdf: true },
   ])('drops the PDF of a mixed user turn for a $inputs target, keeping a PDF-only turn', ({ inputs, keepsPdf }) => {
-    const send = (content: unknown[]) => translate(MESSAGES, CHAT, { messages: [user(content)] }, true, inputs);
+    const send = (content: unknown[]) => translate(MESSAGES, CHAT, { messages: [user(content)] }, { chatCacheControl: true, targetInputModalities: inputs });
     expect(send([text('Read.'), document])).toEqual([user(keepsPdf ? [text('Read.'), chatDocument] : 'Read.')]);
     expect(send([marked(text('Read.')), document]))
       .toEqual([user(keepsPdf ? [marked(text('Read.')), chatDocument] : [marked(text('Read.'))])]);
@@ -468,7 +546,7 @@ describe('media by target input modalities', () => {
     expect(send([document])).toEqual([user([chatDocument])]);
   });
 
-  describe('a PDF-only user turn beside a tool result', () => {
+  describe('a PDF in the same Messages turn as a tool result', () => {
     const later = [{ role: 'assistant', content: [text('Ok.')] }, user([marked(text('Next.'))])];
     const body = (content: unknown[]) => ({ messages: [{ role: 'assistant', content: [use('c1')] }, user(content), ...later] });
     const tool = { role: 'tool', tool_call_id: 'c1', content: 'Found.' };
@@ -483,20 +561,53 @@ describe('media by target input modalities', () => {
       { order: 'after', content: [result('c1', 'Found.'), document] },
       { order: 'before', content: [document, result('c1', 'Found.')] },
     ])('is omitted for a text-only target when it comes $order the result, keeping later markers aligned', ({ order, content }) => {
-      expect(translate(MESSAGES, CHAT, body(content), true, ['text']).slice(1)).toEqual([tool, ...chatLater]);
-      expect(translate(MESSAGES, RESPONSES, body(content), false, ['text']).slice(1))
+      expect(translate(MESSAGES, CHAT, body(content), { chatCacheControl: true, targetInputModalities: ['text'] }).slice(1)).toEqual([tool, ...chatLater]);
+      expect(translate(MESSAGES, RESPONSES, body(content), { targetInputModalities: ['text'] }).slice(1))
         .toEqual([output('fc_c1', 'Found.'), ...responsesLater]);
 
       for (const inputs of [['text', 'pdf'], undefined]) {
-        const chat = translate(MESSAGES, CHAT, body(content), true, inputs).slice(1);
-        const responses = translate(MESSAGES, RESPONSES, body(content), false, inputs).slice(1);
-        expect(chat).toEqual(order === 'after'
-          ? [tool, user([chatDocument]), ...chatLater]
-          : [user([chatDocument]), tool, ...chatLater]);
+        const chat = translate(MESSAGES, CHAT, body(content), { chatCacheControl: true, targetInputModalities: inputs }).slice(1);
+        const responses = translate(MESSAGES, RESPONSES, body(content), { targetInputModalities: inputs }).slice(1);
+        // Chat needs the tool reply right after its call, so the document always follows it.
+        expect(chat).toEqual([tool, user([chatDocument]), ...chatLater]);
         expect(responses).toEqual(order === 'after'
           ? [output('fc_c1', 'Found.'), responsesDocument, ...responsesLater]
           : [responsesDocument, output('fc_c1', 'Found.'), ...responsesLater]);
       }
+    });
+  });
+
+  describe('a separate PDF-only user turn right after a tool result', () => {
+    const textOnly = { targetInputModalities: ['text'] };
+    const titledDocument = { ...document, title: file.filename };
+
+    it('is kept from Chat', () => {
+      const toolCall = { id: 'c1', type: 'function', function: { name: 'read', arguments: '{}' } };
+      const body = { messages: [
+        { role: 'assistant', content: null, tool_calls: [toolCall] },
+        { role: 'tool', tool_call_id: 'c1', content: 'ok' },
+        user([chatFile]),
+      ] };
+      expect(translate(CHAT, MESSAGES, body, textOnly).slice(1)).toEqual([user([result('c1', 'ok'), titledDocument])]);
+      expect(translate(CHAT, RESPONSES, body, textOnly).slice(1))
+        .toEqual([output('fc_c1', 'ok'), { type: 'message', ...user([inputFile]) }]);
+    });
+
+    it('is kept from Responses', () => {
+      const body = { input: [call('c1'), output('c1', 'ok'), user([inputFile])] };
+      expect(translate(RESPONSES, MESSAGES, body, textOnly).slice(1)).toEqual([user([result('c1', 'ok'), titledDocument])]);
+      expect(translate(RESPONSES, CHAT, body, textOnly).slice(1))
+        .toEqual([{ role: 'tool', tool_call_id: 'c1', content: 'ok' }, user([chatFile])]);
+    });
+
+    it('is kept from Messages', () => {
+      const body = { messages: [
+        { role: 'assistant', content: [use('c1')] }, user([result('c1', 'ok')]), user([titledDocument]),
+      ] };
+      expect(translate(MESSAGES, CHAT, body, textOnly).slice(1))
+        .toEqual([{ role: 'tool', tool_call_id: 'c1', content: 'ok' }, user([chatFile])]);
+      expect(translate(MESSAGES, RESPONSES, body, textOnly).slice(1))
+        .toEqual([output('fc_c1', 'ok'), { type: 'message', ...user([inputFile]) }]);
     });
   });
 

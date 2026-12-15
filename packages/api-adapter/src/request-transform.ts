@@ -45,9 +45,9 @@ export interface ServiceApiRequestTransformOptions {
    * (splitting multi-block text around breakpoints); a marked tool call closes the prefix on preceding
    * assistant text when present and is omitted when no text precedes it, while images, blank text, and
    * discarded blocks or tools are never marked. A marker on a tool result whose media is deferred to a
-   * follow-up user message is omitted. Strict upstreams may reject `cache_control` or
-   * content-part arrays on text-only `system`, `assistant`, or `tool` messages; the adapter does not
-   * retry without them.
+   * follow-up user message is omitted, and so is one on a message moved after the tool replies it came
+   * before. Strict upstreams may reject `cache_control` or content-part arrays on text-only `system`,
+   * `assistant`, or `tool` messages; the adapter does not retry without them.
    */
   chatCacheControl?: boolean;
   /**
@@ -55,8 +55,9 @@ export interface ServiceApiRequestTransformOptions {
    * `['text', 'image', 'pdf']`. Absent means unknown and forwards all media. When provided, a translated
    * request keeps a tool-result image or PDF only if its modality is listed (a result left with text alone
    * becomes a plain string), and drops a PDF from a user turn that holds other content when `'pdf'` is not
-   * listed. A PDF-only user turn beside a tool result is omitted with the result's other unaccepted media;
-   * any other PDF-only turn is kept, so the upstream answers with its own error.
+   * listed. A PDF that is the only other content of a Messages user turn with a tool result is omitted too;
+   * a PDF-only user turn of its own, even right after a tool result, is kept, so the upstream answers with
+   * its own error.
    */
   targetInputModalities?: readonly string[];
 }
