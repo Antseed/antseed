@@ -13,12 +13,17 @@ import {
   encodeText,
   endedWithoutAnswer,
   extractErrorMessage,
+  headerValue,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
   parseJsonObject,
+  parseSseBuffer,
   reasoningUsageFields,
+  type ParsedSseEvent,
   type ReportedUsage,
 } from './utils.js';
+
+const decoder = new TextDecoder();
 
 export interface ServiceApiResponseTransformOptions {
   from: ServiceApiProtocol;
@@ -115,32 +120,19 @@ function canonicalEndedWithoutAnswer(canonical: CanonicalLlmResponse): boolean {
   return endedWithoutAnswer(hasText, hasToolCalls, canonical.stopReason);
 }
 
+/**
+ * A seller's error before any answer, in the client's protocol. Always JSON, even for a streamed
+ * request: OpenAI and Anthropic answer every HTTP error as `application/json`, and their clients
+ * parse it as such (an SSE error body reaches the user as raw frames, unclassified).
+ */
 function transformErrorResponse(
   response: SerializedHttpResponse,
   parsed: Record<string, unknown>,
   options: ServiceApiResponseTransformOptions,
 ): SerializedHttpResponse {
-  if (options.to === 'anthropic-messages') {
-    return transformAnthropicErrorResponse(response, parsed, options.streamRequested === true);
-  }
-
-  return transformOpenAICompatibleErrorResponse(response, parsed, options);
-}
-
-function transformAnthropicErrorResponse(
-  response: SerializedHttpResponse,
-  parsed: Record<string, unknown>,
-  streamRequested: boolean,
-): SerializedHttpResponse {
-  const body = { type: 'error', error: { type: 'api_error', message: extractErrorMessage(parsed) } };
-  if (streamRequested) {
-    return {
-      ...response,
-      headers: streamHeaders(response.headers),
-      body: encodeText(`event: error\ndata: ${JSON.stringify(body)}\n\n`),
-    };
-  }
-
+  const body = options.to === 'anthropic-messages'
+    ? { type: 'error', error: { type: 'api_error', message: extractErrorMessage(parsed) } }
+    : { error: normalizeOpenAIError(parsed) };
   return {
     ...response,
     headers: jsonHeaders(response.headers),
@@ -148,35 +140,85 @@ function transformAnthropicErrorResponse(
   };
 }
 
-function transformOpenAICompatibleErrorResponse(
-  response: SerializedHttpResponse,
-  parsed: Record<string, unknown>,
-  options: ServiceApiResponseTransformOptions,
-): SerializedHttpResponse {
-  const body = { error: normalizeOpenAIError(parsed) };
-  if (options.streamRequested) {
-    return {
-      ...response,
-      headers: streamHeaders(response.headers),
-      body: encodeText(formatOpenAICompatibleErrorStream(options.to, body)),
-    };
-  }
+const MAX_ERROR_TEXT_CHARS = 1_000;
 
-  return {
-    ...response,
-    headers: jsonHeaders(response.headers),
-    body: encodeJson(body),
-  };
+/**
+ * An HTTP error (status 400 or above) sent as `text/event-stream`, as the JSON error body of
+ * `protocol`, the form every standard answers an error in. Any other response is returned as it is.
+ * A JSON body under the stream label keeps its bytes; an SSE body gives its first error frame, or
+ * its text when it has none.
+ */
+export function errorEventStreamAsJson(
+  response: SerializedHttpResponse,
+  protocol: ServiceApiProtocol,
+): SerializedHttpResponse {
+  if (response.statusCode < 400) return response;
+  if (!headerValue(response.headers, 'content-type').toLowerCase().includes('text/event-stream')) return response;
+
+  const headers = jsonHeaders(response.headers);
+  const text = decoder.decode(response.body).trim();
+  if (parseJsonObject(text)) return { ...response, headers };
+
+  const error = firstSseError(text) ?? { message: errorTextOf(text) };
+  const body = protocol === 'anthropic-messages'
+    ? {
+        type: 'error',
+        error: {
+          ...error,
+          type: typeof error.type === 'string' && error.type.length > 0 ? error.type : 'api_error',
+          message: extractErrorMessage({ error }),
+        },
+      }
+    : { error: normalizeOpenAIError({ error }) };
+  return { ...response, headers, body: encodeJson(body) };
 }
 
-function formatOpenAICompatibleErrorStream(
-  targetProtocol: ServiceApiProtocol,
-  body: Record<string, unknown>,
-): string {
-  if (targetProtocol === 'openai-chat-completions') {
-    return `data: ${JSON.stringify(body)}\n\ndata: [DONE]\n\n`;
+/** The error object of the first SSE frame that carries one, in any of the standards' shapes. */
+function firstSseError(text: string): Record<string, unknown> | null {
+  for (const event of sseEventsOf(text)) {
+    const parsed = parseJsonObject(event.data);
+    if (!parsed) continue;
+    const error = errorObjectOf(parsed);
+    if (error) return error;
   }
-  return `event: error\ndata: ${JSON.stringify(body)}\n\n`;
+  return null;
+}
+
+function errorObjectOf(parsed: Record<string, unknown>): Record<string, unknown> | null {
+  // Chat `{"error":{...}}`, Responses `event: error` and Anthropic `{"type":"error","error":{...}}`.
+  if (isRecord(parsed.error)) return parsed.error;
+  // A flat error: `{"error":"<code>","message":"..."}`.
+  if (typeof parsed.error === 'string' && typeof parsed.message === 'string') {
+    return { message: parsed.message, code: parsed.error };
+  }
+  // Responses `response.failed`.
+  if (isRecord(parsed.response) && isRecord(parsed.response.error)) return parsed.response.error;
+  // Responses' top-level error event `{"type":"error","code":...,"message":...}`: its `type` names
+  // the event, not the error.
+  if (parsed.type === 'error' && typeof parsed.message === 'string') {
+    const { type: _event, sequence_number: _sequence, ...fields } = parsed;
+    return fields;
+  }
+  return null;
+}
+
+/** The SSE events of a body, read from LF, CRLF or lone-CR lines. */
+function sseEventsOf(text: string): ParsedSseEvent[] {
+  // Two line breaks end the last block too.
+  return parseSseBuffer(`${text.replace(/\r\n?/g, '\n')}\n\n`).events;
+}
+
+/** The text of an error body with no structured error: its events' data (never `[DONE]`), or the body when it has no events. */
+function errorTextOf(text: string): string {
+  const events = sseEventsOf(text);
+  const message = events.length > 0
+    ? events.map((event) => event.data.trim()).filter((data) => data.length > 0 && data !== '[DONE]').join('\n')
+    : text;
+  return message.slice(0, MAX_ERROR_TEXT_CHARS).trim() || 'Upstream error';
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
 function renderCanonicalResponseStream(
@@ -422,8 +464,14 @@ function normalizeOpenAIError(parsed: Record<string, unknown>): Record<string, u
   };
 }
 
+const REWRITTEN_BODY_HEADERS = new Set(['content-type', 'content-length', 'cache-control']);
+
+/** The headers of a body rewritten as JSON: no other casing of its type, and no stale length or stream caching. */
 function jsonHeaders(headers: Record<string, string>): Record<string, string> {
-  return { ...headers, 'content-type': 'application/json' };
+  const kept = Object.fromEntries(
+    Object.entries(headers).filter(([name]) => !REWRITTEN_BODY_HEADERS.has(name.toLowerCase())),
+  );
+  return { ...kept, 'content-type': 'application/json' };
 }
 
 function streamHeaders(headers: Record<string, string>): Record<string, string> {

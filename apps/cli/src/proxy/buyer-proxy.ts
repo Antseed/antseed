@@ -79,6 +79,7 @@ import { canonicalModelKey } from '@antseed/node/model-identity'
 import {
   createStreamingAdapter,
   detectRequestServiceApiProtocol,
+  errorEventStreamAsJson,
   extractRequestBodyFields,
   type ServiceApiProtocol,
   type ServiceApiResponseTransformResult,
@@ -6401,7 +6402,12 @@ export class BuyerProxy {
       upstream: SerializedHttpResponse,
       allowTranslation: boolean,
     ): { response: SerializedHttpResponse; freeTierRefusal: SerializedHttpResponse | null; adaptedNoAnswer: boolean | undefined; untranslatedClientEmpty: boolean } => {
-      let prepared = adaptBuyerFaultErrorResponse(upstream, requestProtocol)
+      // An error the seller sent as an event stream is read as the JSON error it stands for, in the
+      // seller's protocol, before anything else reads it: the peer-fault check then sees its code
+      // (a context_length_exceeded stays the client's to act on), and the client gets JSON, as from
+      // the standard API, even for a streamed request.
+      const upstreamJson = peerResponseProtocol ? errorEventStreamAsJson(upstream, peerResponseProtocol) : upstream
+      let prepared = adaptBuyerFaultErrorResponse(upstreamJson, requestProtocol)
       const freeTierRefusal = adaptFreeTierRefusal(prepared)
       prepared = freeTierRefusal ?? adaptPeerResponse(prepared)
       let adaptedNoAnswer: boolean | undefined
