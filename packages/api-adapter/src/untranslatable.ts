@@ -1,6 +1,6 @@
-import { GENERATION_PATHS } from './detect.js';
+import { GENERATION_PATHS, isTranslatedProtocol, type TranslatedProtocol } from './detect.js';
 import type { SerializedHttpRequest, ServiceApiProtocol } from './types.js';
-import { chatOutputTokenField, isAnthropicClientToolType, isNonEmptyString, parseJsonObject } from './utils.js';
+import { asAnthropicContentBlocks, chatOutputTokenField, isAnthropicClientToolType, isNonEmptyString, parseJsonObject } from './utils.js';
 
 export interface UntranslatableRequest {
   code: 'native_protocol_required';
@@ -15,26 +15,19 @@ function record(value: unknown): value is Fields {
 function records(value: unknown): Fields[] {
   return Array.isArray(value) ? value.filter(record) : [];
 }
-/** Anthropic content may also be one block object instead of an array. */
-function blocks(value: unknown): Fields[] {
-  return record(value) ? [value] : records(value);
-}
 
 /*
- * Every rule below mirrors what `canonical.ts` cannot carry yet. A refusal is lifted only in the
- * change that teaches the hub to translate the feature, together with a "preserves" test:
- * - files, PDFs and documents: the file-input translation plan;
- * - non-text tool results (images, files, arrays of parts): the multimodal tool-result plan;
- * - custom (freeform) and namespace tools, and a custom tool choice: the custom-tool plan;
- * - hosted (server) tools and strict function schemas, while the model may call them;
- * - finished hosted-tool calls and results, and namespaced function calls, in the history, whatever
- *   the model may call now;
- * - assistant refusals in the history, and Anthropic search results.
+ * Every rule below mirrors what `canonical.ts` cannot carry yet. A rule goes only in the change that
+ * teaches the hub to translate the feature, together with a "preserves" test.
  */
 
-/** Anthropic: a tool result keeps only its text blocks (`toStringContent`); server and MCP tool blocks are not carried. */
+/**
+ * Anthropic: a tool result keeps only its text blocks (`toStringContent`) and loses `is_error`; server
+ * and MCP tool blocks are not carried.
+ */
 function anthropicContentDropped(content: Fields[]): boolean {
   for (const block of content) {
+    if (block.type === 'tool_result' && block.is_error === true) return true;
     if (block.type === 'container_upload' || block.type === 'document' || block.type === 'compaction'
       || block.type === 'search_result') return true;
     // The client's own `tool_use` and `tool_result` have no prefix.
@@ -83,15 +76,29 @@ function hasNativeOnlyContent(from: ServiceApiProtocol, conversation: unknown): 
   const items = records(conversation);
   if (from === 'openai-responses') return items.some(responsesItemDropped);
   if (from === 'openai-chat-completions') return items.some(chatMessageDropped);
-  return items.some(message => anthropicContentDropped(blocks(message.content)));
+  return items.some(message => anthropicContentDropped((asAnthropicContentBlocks(message.content) ?? []).filter(record)));
 }
 
 /**
- * No renderer carries `strict`, so a translated seller could break the schema. Only an explicit
- * `strict: true` is refused: an omitted `strict` (Responses' default) stays translatable here.
+ * No renderer carries `strict: true`, so a translated seller could break the schema. An omitted `strict`
+ * promises nothing to keep: OpenAI documents it on Responses as best effort (strict mode when the schema
+ * allows it, otherwise non-strict function calling). Toward Responses every tool is sent `strict: false`.
  */
 function isStrictTool(from: ServiceApiProtocol, tool: Fields): boolean {
   return from === 'openai-chat-completions' ? record(tool.function) && tool.function.strict === true : tool.strict === true;
+}
+
+/** The function a named tool choice selects, in the source API's spelling; null for any other choice. */
+function selectedFunctionName(from: ServiceApiProtocol, choice: Fields): string | null {
+  let name: unknown = null;
+  if (from === 'anthropic-messages') {
+    if (choice.type === 'tool') name = choice.name;
+  } else if (from === 'openai-chat-completions') {
+    if (choice.type === 'function' && record(choice.function)) name = choice.function.name;
+  } else if (choice.type === 'function') {
+    name = choice.name;
+  }
+  return isNonEmptyString(name) ? name : null;
 }
 
 /** Only tools the model may call are judged. */
@@ -110,9 +117,9 @@ function toolRestriction(from: ServiceApiProtocol, body: Fields): string | null 
   let active = tools;
   if (record(choice) && !any && !(messages && choice.type === 'auto')) {
     // Only a declared function chosen by name survives. Dropping allowed_tools would expose every other tool.
-    const chosen = messages ? choice.type === 'tool' && choice.name
-      : choice.type === 'function' && (chat ? record(choice.function) && choice.function.name : choice.name);
-    active = tools.filter(tool => isNonEmptyString(chosen) && nameOf(tool) === chosen);
+    const chosen = selectedFunctionName(from, choice);
+    if (chosen === null) return 'tool_choice';
+    active = tools.filter(tool => nameOf(tool) === chosen);
     if (!active.length || active.some(hosted)) return 'tool_choice';
   }
   if (!messages && active.some(tool => tool.type === 'custom' || tool.type === 'namespace')) return 'tools';
@@ -124,11 +131,7 @@ function toolRestriction(from: ServiceApiProtocol, body: Fields): string | null 
   return null;
 }
 
-/**
- * Structured-output integration point: once the renderers carry output formats, call their pure
- * compatibility predicate here. Return the source field for an unsupported contract, null for a
- * representable one. Until then no translation preserves an explicit schema.
- */
+/** No renderer carries an output format yet, so no translation preserves an explicit schema. */
 function outputRestriction(from: ServiceApiProtocol, body: Fields): string | null {
   if (body.grammar != null) return 'grammar';
   if (from === 'anthropic-messages') {
@@ -191,25 +194,13 @@ function unsupportedParameter(from: ServiceApiProtocol, body: Fields): string | 
 
 type SourceRequest = Pick<SerializedHttpRequest, 'path' | 'method' | 'body'>;
 
-/** A native request is never judged, nor one whose APIs the hub does not translate. */
-function isTranslatedPair(from: ServiceApiProtocol, to: ServiceApiProtocol): boolean {
-  return from !== to && !!GENERATION_PATHS[from] && !!GENERATION_PATHS[to];
-}
-
 /** What no target can preserve of the request: its path, then its method, then a body field. */
-function inspectUntranslatableSource(from: ServiceApiProtocol, request: SourceRequest, body?: Fields | null): string | null {
+function inspectUntranslatableSource(from: TranslatedProtocol, request: SourceRequest, body?: Fields | null): string | null {
   // Only the generation endpoint itself translates; a subresource (`/compact`, `/count_tokens`, an id) never does.
   if (request.path.split('?')[0]?.replace(/\/+$/, '').toLowerCase() !== GENERATION_PATHS[from]) return 'path';
   if (request.method.toUpperCase() !== 'POST') return 'method';
   const fields = body === undefined ? parseJsonObject(request.body) : body;
   return fields && unsupportedParameter(from, fields);
-}
-
-function formatRefusal(from: ServiceApiProtocol, to: ServiceApiProtocol, param: string): UntranslatableRequest {
-  return {
-    code: 'native_protocol_required', param,
-    message: `The ${to} API cannot preserve this request’s ${param}. Choose a seller that supports ${from}.`,
-  };
 }
 
 /** Judges one request for one target. Pass the parsed body when the caller already has it. */
@@ -219,20 +210,25 @@ export function untranslatableRequest(
   request: SourceRequest,
   body?: Fields | null,
 ): UntranslatableRequest | null {
-  if (!isTranslatedPair(from, to)) return null;
-  const param = inspectUntranslatableSource(from, request, body);
-  return param ? formatRefusal(from, to, param) : null;
+  return createRequestTranslationChecker(from, request, body)(to);
 }
 
-/** `untranslatableRequest` for planning several routes: the request is read once, at the first translated target. */
+/**
+ * `untranslatableRequest` for planning several routes: the request is read once, at the first translated
+ * target. A native request is never judged, nor one whose APIs the hub does not translate.
+ */
 export function createRequestTranslationChecker(
   from: ServiceApiProtocol | null,
   request: SourceRequest,
+  body?: Fields | null,
 ): (target: ServiceApiProtocol) => UntranslatableRequest | null {
   let param: string | null | undefined;
   return (target) => {
-    if (!from || !isTranslatedPair(from, target)) return null;
-    if (param === undefined) param = inspectUntranslatableSource(from, request);
-    return param ? formatRefusal(from, target, param) : null;
+    if (!from || from === target || !isTranslatedProtocol(from) || !isTranslatedProtocol(target)) return null;
+    if (param === undefined) param = inspectUntranslatableSource(from, request, body);
+    return param ? {
+      code: 'native_protocol_required', param,
+      message: `The ${target} API cannot preserve this request’s ${param}. Choose a seller that supports ${from}.`,
+    } : null;
   };
 }

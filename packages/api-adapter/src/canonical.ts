@@ -2,6 +2,7 @@ import {
   adapterThinkingSignature,
   adapterThinkingTextFor,
   anthropicStopReasonToCanonical,
+  asAnthropicContentBlocks,
   chatOutputTokenField,
   chatReasoningText,
   extractReportedUsage,
@@ -353,6 +354,7 @@ export function renderCanonicalRequestToOpenAIChatBody(
   if (request.promptCacheKey) body.prompt_cache_key = request.promptCacheKey;
   const rootMarker = parseAnthropicCacheControl(breakpoints?.root);
   if (rootMarker) body.cache_control = rootMarker;
+  // No `store` here, unlike Responses: some Chat-compatible hosts reject the field.
   return body;
 }
 
@@ -406,6 +408,8 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
     ...(request.model ? { model: request.model } : {}),
     input,
     stream: request.stream,
+    // Responses stores by default; a request asking for `store: true` is refused before translation.
+    store: false,
   };
   if (typeof request.maxOutputTokens === 'number') body.max_output_tokens = request.maxOutputTokens;
   if (request.reasoningEffort !== undefined) body.reasoning = { effort: request.reasoningEffort };
@@ -731,9 +735,8 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
     const message = rawMessage as Record<string, unknown>;
     const role = message.role === 'assistant' ? 'assistant' : 'user';
 
-    // One block object means the same as an array holding it.
-    if (message.content !== null && typeof message.content === 'object') {
-      const blocks = Array.isArray(message.content) ? message.content : [message.content];
+    const blocks = asAnthropicContentBlocks(message.content);
+    if (blocks) {
       appendAnthropicContentBlocks(request.input, role, blocks, request.model, inputBreakpoints);
       continue;
     }
@@ -1750,6 +1753,8 @@ function renderCanonicalToolsToOpenAIResponses(tools: CanonicalFunctionTool[] | 
     name: tool.name,
     ...(tool.description ? { description: tool.description } : {}),
     parameters: tool.parameters,
+    // Responses strict-normalizes a tool that omits `strict`; a translated tool is never strict (see isStrictTool).
+    strict: false,
   }));
 }
 

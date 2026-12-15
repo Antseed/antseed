@@ -189,6 +189,11 @@ const cases: [Protocol, string, Record<string, unknown>][] = [
   [messages, 'messages', { messages: user([{ type: 'tool_result', tool_use_id: 'a', content: [storedDocument] }]) }],
   [messages, 'messages', { messages: user([{ type: 'tool_result', tool_use_id: 'a', content: [{ type: 'text', text: 'see' }, image] }]) }],
   [messages, 'messages', { messages: user([{ type: 'tool_result', tool_use_id: 'a', content: image }]) }],
+  // A tool failure: no translation carries `is_error`, whatever the result holds.
+  ...[{ content: 'failed' }, { content: '' }, { content: [] }, {}].map((content): [Protocol, string, Record<string, unknown>] =>
+    [messages, 'messages', { messages: user([{ type: 'tool_result', tool_use_id: 'a', is_error: true, ...content }]) }]),
+  [messages, 'messages', { messages: user({ type: 'tool_result', tool_use_id: 'a', is_error: true }) }],
+  [messages, 'messages', { messages: user({ type: 'tool_result', tool_use_id: 'a', content: 'failed', is_error: true }) }],
   [messages, 'messages', { messages: user([searchResult, { type: 'text', text: 'What does it say?' }]) }],
   [messages, 'messages', { messages: user([{ type: 'container_upload', file_id: 'file_a' }]) }],
   [messages, 'messages', { messages: [{ role: 'assistant', content: [{ type: 'compaction', content: 'summary' }] }] }],
@@ -245,6 +250,7 @@ describe('native-only requests', () => {
     const messagesTool = user([
       { type: 'tool_result', tool_use_id: 'a', content: [{ type: 'text', text: 'ok' }] },
       { type: 'tool_result', tool_use_id: 'b', content: 'ok' },
+      { type: 'tool_result', tool_use_id: 'c', content: 'ok', is_error: false },
       image,
     ]);
     for (const to of protocols) {
@@ -256,7 +262,7 @@ describe('native-only requests', () => {
 
   it('translates a message whose content is one block object like the same block in an array', () => {
     const toolUse = { type: 'tool_use', id: 'call_a', name: 'read', input: {} };
-    const toolResult = { type: 'tool_result', tool_use_id: 'call_a', content: 'failed', is_error: true };
+    const toolResult = { type: 'tool_result', tool_use_id: 'call_a', content: 'done', is_error: false };
     const turns = (wrap: (block: unknown) => unknown) => ({ messages: [
       ...user(wrap(image)), { role: 'assistant', content: wrap(toolUse) }, ...user(wrap(toolResult)), ...user(wrap({ type: 'text', text: 'continue' })),
     ] });
@@ -266,7 +272,7 @@ describe('native-only requests', () => {
     expect(translate(messages, turns(block => block), chat).messages).toMatchObject([
       { role: 'user', content: [{ type: 'image_url', image_url: { url: image.source.url } }] },
       { role: 'assistant', tool_calls: [{ id: 'call_a', function: { name: 'read' } }] },
-      { role: 'tool', tool_call_id: 'call_a', content: 'failed' },
+      { role: 'tool', tool_call_id: 'call_a', content: 'done' },
       { role: 'user', content: 'continue' },
     ]);
   });
@@ -365,6 +371,31 @@ describe('native-only requests', () => {
         expect(untranslatableRequest(from, to, request(from, fields)), `${JSON.stringify(fields)} toward ${to}`).toBeNull();
         expect(transformRequest(request(from, fields), { from, to })).not.toBeNull();
       }
+    }
+  });
+
+  it('sends translated tools to Responses as `strict: false`, with optional properties unchanged', () => {
+    const parameters = { type: 'object', properties: { path: { type: 'string' }, limit: { type: 'integer' } }, required: ['path'] };
+    for (const strict of [{}, { strict: false }]) {
+      for (const [from, tool] of [
+        [chat, { type: 'function', function: { name: 'read', parameters, ...strict } }],
+        [messages, { name: 'read', input_schema: parameters, ...strict }],
+      ] as const) {
+        expect(translate(from, { tools: [tool] }, responses).tools).toEqual([{ type: 'function', name: 'read', parameters, strict: false }]);
+      }
+      // Omitted `strict` on Responses is best effort, so Chat and Messages may take the tool.
+      for (const to of [chat, messages] as const) {
+        expect(JSON.stringify(translate(responses, { tools: [{ ...fn, parameters, ...strict }] }, to).tools)).toContain(JSON.stringify(parameters));
+      }
+    }
+  });
+
+  it('opts a request translated to Responses out of storage, and sends Chat no `store`', () => {
+    for (const [from, fields] of [[chat, { store: false }], [chat, {}], [messages, {}]] as const) {
+      expect(translate(from, fields, responses).store).toBe(false);
+    }
+    for (const to of [chat, messages] as const) {
+      expect(translate(responses, { store: false }, to)).not.toHaveProperty('store');
     }
   });
 

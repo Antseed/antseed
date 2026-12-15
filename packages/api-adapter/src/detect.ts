@@ -11,13 +11,18 @@ const STANDARD_ADAPTER_FALLBACKS: Partial<Record<ServiceApiProtocol, ServiceApiP
   'openai-responses': ['openai-chat-completions', 'anthropic-messages'],
 };
 
-type TranslatedProtocol = 'anthropic-messages' | 'openai-chat-completions' | 'openai-responses';
 /** The generation endpoint of each API the hub translates; no other API has one. */
-export const GENERATION_PATHS: Record<TranslatedProtocol, string> & Partial<Record<ServiceApiProtocol, string>> = {
+export const GENERATION_PATHS = {
   'anthropic-messages': '/v1/messages',
   'openai-chat-completions': '/v1/chat/completions',
   'openai-responses': '/v1/responses',
-};
+} as const satisfies Partial<Record<ServiceApiProtocol, string>>;
+
+export type TranslatedProtocol = keyof typeof GENERATION_PATHS;
+
+export function isTranslatedProtocol(protocol: ServiceApiProtocol): protocol is TranslatedProtocol {
+  return Object.hasOwn(GENERATION_PATHS, protocol);
+}
 
 export interface TargetProtocolSelection {
   targetProtocol: ServiceApiProtocol;

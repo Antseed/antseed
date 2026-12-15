@@ -665,6 +665,81 @@ test('a native-only request whose only sellers the policy blocks gets model_not_
   assert.equal(calls.requests.length, 0)
 })
 
+test('a native seller the policy blocks does not hide the refusal of an allowed translated seller', async () => {
+  const send = async (blocksTranslated: boolean, discovering = false) => {
+    const { proxy, peers, calls } = makeRankedRoutingFixture([200])
+    const native = makeNativeResponsesPeer()
+    peers.push(native)
+    ;(proxy as any)._node.router = { allowsPeerForPolicy: (_request: SerializedHttpRequest, peer: PeerInfo) => !blocksTranslated && peer.peerId !== native.peerId, onResult: () => {} }
+    if (discovering) {
+      proxy['_cachedPeers'] = peers
+      proxy['_startedAtMs'] = Date.now()
+      proxy['_initialDiscoveryPending'] = true
+      proxy['_initialDiscoveryWaitMs'] = 20
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/responses', body: { model: 'model-a', input: 'continue', previous_response_id: 'resp_a' },
+    }))
+    assert.equal(calls.requests.length, 0)
+    return { status: res.statusCode, code: JSON.parse(res.body).error.code }
+  }
+  assert.deepEqual(await send(false), { status: 400, code: 'native_protocol_required' })
+  assert.deepEqual(await send(false, true), { status: 503, code: 'discovery_in_progress' })
+  assert.deepEqual(await send(true), { status: 502, code: 'model_not_found' })
+})
+
+test('a native model the router cannot rank does not hide the refusal of a translated model it can', async () => {
+  for (const discovering of [false, true]) {
+    const { proxy, peers, calls, client } = makeRankedRoutingFixture([200])
+    // The native seller offers model-a, which the router does not list; model-b is listed but sold only over Chat Completions.
+    peers.push(makeNativeResponsesPeer())
+    client.listModels = async () => [{ id: 'model-b' }]
+    if (discovering) {
+      proxy['_cachedPeers'] = peers
+      proxy['_startedAtMs'] = Date.now()
+      proxy['_initialDiscoveryPending'] = true
+      proxy['_initialDiscoveryWaitMs'] = 20
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/responses', body: { model: 'antseed', input: 'continue', previous_response_id: 'resp_a' },
+    }))
+    assert.deepEqual([calls.routing, calls.requests.length], [0, 0])
+    assert.equal(res.statusCode, discovering ? 503 : 400, res.body)
+    assert.equal(JSON.parse(res.body).error.code, discovering ? 'discovery_in_progress' : 'native_protocol_required')
+  }
+})
+
+test('a translated alias within the router\'s price cap is refused even when its seller\'s native alias is over it', async () => {
+  for (const discovering of [false, true]) {
+    const { proxy, peers, calls, client } = makeRankedRoutingFixture([200])
+    // One seller sells the model as `glm-5.3` over Chat Completions at $1/$1 and as `glm-5-3` natively at $4/$4.
+    peers.splice(1)
+    const seller = defined(peers[0])
+    seller.providerPricing = { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: {
+      'glm-5.3': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },
+      'glm-5-3': { inputUsdPerMillion: 4, outputUsdPerMillion: 4 },
+    } } }
+    seller.providerServiceApiProtocols = { openai: { services: { 'glm-5.3': ['openai-chat-completions'], 'glm-5-3': ['openai-responses'] } } }
+    let listings = 0
+    client.listModels = async () => {
+      listings++
+      return [{ id: '*', maxPricing: { inputUsdPerMillion: 2, cachedInputUsdPerMillion: 2, outputUsdPerMillion: 2 } }]
+    }
+    if (discovering) {
+      proxy['_cachedPeers'] = peers
+      proxy['_startedAtMs'] = Date.now()
+      proxy['_initialDiscoveryPending'] = true
+      proxy['_initialDiscoveryWaitMs'] = 20
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/responses', body: { model: 'antseed', input: 'continue', previous_response_id: 'resp_a' },
+    }))
+    assert.deepEqual([listings, calls.routing, calls.requests.length], [1, 0, 0])
+    assert.equal(res.statusCode, discovering ? 503 : 400, res.body)
+    assert.equal(JSON.parse(res.body).error.code, discovering ? 'discovery_in_progress' : 'native_protocol_required')
+  }
+})
+
 test('a stale translated plan answers the local refusal instead of a seller failure', async () => {
   const { proxy, peers, calls } = makeRankedRoutingFixture([200])
   const peer = defined(peers[0])

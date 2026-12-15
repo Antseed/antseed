@@ -646,6 +646,12 @@ export function isAnthropicClientToolType(type: unknown): boolean {
   return type == null || type === 'custom';
 }
 
+/** Anthropic `content` as blocks: an array as is, one block object as an array holding it; null for a string or nothing. */
+export function asAnthropicContentBlocks(value: unknown): unknown[] | null {
+  if (Array.isArray(value)) return value;
+  return value !== null && typeof value === 'object' ? [value] : null;
+}
+
 /** OpenAI replaced Chat's `max_tokens` with `max_completion_tokens`; when a client sends both, the newer field wins. */
 export function chatOutputTokenField(body: Record<string, unknown>): 'max_completion_tokens' | 'max_tokens' {
   return typeof body.max_completion_tokens === 'number' ? 'max_completion_tokens' : 'max_tokens';

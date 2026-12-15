@@ -19,7 +19,6 @@ import {
   inferProviderDefaultServiceApiProtocols,
   isNativeVideoProtocol,
   selectTargetProtocolForRequest,
-  type UntranslatableRequest,
   type ServiceApiProtocol,
   type TargetProtocolSelection,
 } from './service-api-adapter.js'
@@ -90,14 +89,9 @@ export function findMissingRequiredParameters(
 // and surfaces the seller's real upstream error.
 export type ServiceFilterMode = 'strict' | 'lenient'
 
-/** One lazy check per request. Reuse it for every offer: the request is read at most once. */
-export function requestTranslationCheck(request: SerializedHttpRequest, from: ServiceApiProtocol | null) {
-  return createRequestTranslationChecker(from, request)
-}
-
 export interface RoutePlanOptions {
-  /** Omitted for model listings, which have no client prompt. */
-  translationCheck?: ReturnType<typeof requestTranslationCheck>
+  /** One lazy check per request, reused for every offer. Omitted for model listings, which have no client prompt. */
+  translationCheck?: ReturnType<typeof createRequestTranslationChecker>
   serviceFilterMode?: ServiceFilterMode
   /** A speech request's `voice`: providers that list it are preferred. */
   voice?: unknown
@@ -437,6 +431,29 @@ type CompatiblePlan = PeerProtocolRoutePlan & {
   selection: NonNullable<PeerProtocolRoutePlan['selection']>
 }
 
+/** The API one offer would receive a request of `requestProtocol` in, or null when it serves none. */
+export function selectOfferProtocol(
+  requestProtocol: ServiceApiProtocol,
+  offer: Pick<NetworkServiceOffer, 'protocol' | 'protocols'>,
+  canTranslateTo?: (target: ServiceApiProtocol) => boolean,
+): TargetProtocolSelection | null {
+  let supportedProtocols: ServiceApiProtocol[] = []
+  if (offer.protocols.length > 0) {
+    supportedProtocols = offer.protocols.filter((protocol): protocol is ServiceApiProtocol => (
+      protocol === 'anthropic-messages'
+      || protocol === 'openai-chat-completions'
+      || protocol === 'openai-responses'
+      || protocol === 'openai-images'
+      || protocol === 'openai-audio-speech'
+      || protocol === 'typesafe-systemone'
+      || isNativeVideoProtocol(protocol)
+    ))
+  } else if (offer.protocol) {
+    supportedProtocols = [offer.protocol]
+  }
+  return selectTargetProtocolForRequest(requestProtocol, supportedProtocols, canTranslateTo)
+}
+
 function selectAdvertisedServiceByProtocol(
   peer: PeerInfo,
   candidates: string[],
@@ -452,21 +469,7 @@ function selectAdvertisedServiceByProtocol(
   for (const provider of candidates) {
     const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
     for (const offer of offers) {
-      let supportedProtocols: ServiceApiProtocol[] = []
-      if (offer.protocols.length > 0) {
-        supportedProtocols = offer.protocols.filter((protocol): protocol is ServiceApiProtocol => (
-          protocol === 'anthropic-messages'
-          || protocol === 'openai-chat-completions'
-          || protocol === 'openai-responses'
-          || protocol === 'openai-images'
-          || protocol === 'openai-audio-speech'
-          || protocol === 'typesafe-systemone'
-          || isNativeVideoProtocol(protocol)
-        ))
-      } else if (offer.protocol) {
-        supportedProtocols = [offer.protocol]
-      }
-      const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols, canTranslateTo)
+      const selection = selectOfferProtocol(requestProtocol, offer, canTranslateTo)
       if (!selection) continue
       compatible.push({
         offer,
@@ -597,29 +600,6 @@ export function resolvePeerRoutePlan(
     (provider) => getPeerProviderProtocols(peer, provider, requestedService, serviceFilterMode),
     canTranslateTo,
   )
-}
-
-/**
- * Diagnose an empty selection only. A compatible offer excluded by policy, health or required
- * parameters must keep that error. Only an otherwise routable translation explains a refusal.
- */
-export function nativeOnlyRouteRefusal(
-  peers: PeerInfo[],
-  protocol: ServiceApiProtocol | null,
-  service: string | null,
-  provider: string | null,
-  check: ReturnType<typeof requestTranslationCheck>,
-): UntranslatableRequest | null {
-  if (!protocol) return null
-  let refusal: UntranslatableRequest | null = null
-  for (const peer of peers) {
-    const route = resolvePeerRoutePlan(peer, protocol, service, provider)
-    if (!route?.selection || (service && !route.serviceId)) continue
-    const reason = check(route.selection.targetProtocol)
-    if (!reason) return null
-    refusal ??= reason
-  }
-  return refusal
 }
 
 export function selectCandidatePeersForRouting(

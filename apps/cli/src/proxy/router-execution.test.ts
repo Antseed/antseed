@@ -3,7 +3,7 @@ import test from 'node:test'
 import { DEFAULT_MODEL_ROUTING_PREFERENCES, type PeerInfo, type SerializedHttpRequest } from '@antseed/node'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { RouterCannotRankError } from '@antseed/router-core'
-import { eligibleRouterCandidates, executeRouterSelection, requestForRecommendation, resolveRouterRecommendations, RoutingModelsCache } from './router-execution.js'
+import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, resolveRouterRecommendations, RoutingModelsCache } from './router-execution.js'
 
 const peer = {
   peerId: 'a'.repeat(40) as PeerInfo['peerId'], providers: ['openai'], lastSeen: Date.now(), reputationScore: 90,
@@ -362,14 +362,16 @@ const diagnose = (
   peers: PeerInfo[],
   options: { requiredParameters?: string[]; preferences?: CandidateArgs[3]; allowsPeer?: CandidateArgs[4]; allowedModels?: NonNullable<CandidateArgs[5]>['allowedModels'] } = {},
 ) => eligibleRouterCandidates(nativeOnly, peers, options.requiredParameters ?? [], options.preferences ?? null, options.allowsPeer ?? (() => true), {
-  allowedModels: options.allowedModels, diagnoseTranslationRefusal: true,
+  allowedModels: options.allowedModels,
 })
+const refusedParams = (found: ReturnType<typeof diagnose>) => found.refused.map(candidate => [candidate.peerId, candidate.serviceId, candidate.refusal.param])
+const nothing = { candidates: [], refused: [] }
 
 test('a native-only request is refused only for a translated destination the buyer would otherwise rank', () => {
   const targets: Array<string | null> = []
   const refused = diagnose([peer], { allowsPeer: (_request, _peer, target) => { targets.push(target); return true } })
   assert.deepEqual(refused.candidates, [])
-  assert.equal(refused.translationRefusal?.param, 'previous_response_id')
+  assert.deepEqual(refusedParams(refused), [[peer.peerId, 'model-a', 'previous_response_id']])
   // Policy was judged on the API the request would have been translated to.
   assert.deepEqual(targets, ['openai-chat-completions'])
   // A seller the buyer excludes anyway (policy, block list, trust, required parameters) explains nothing.
@@ -378,9 +380,7 @@ test('a native-only request is refused only for a translated destination the buy
     { preferences: { ...DEFAULT_MODEL_ROUTING_PREFERENCES, blockedPeerIds: [peer.peerId] } },
     { preferences: { ...DEFAULT_MODEL_ROUTING_PREFERENCES, minTrustScore: 95 } },
     { requiredParameters: ['tools'] },
-  ]) assert.deepEqual(diagnose([peer], options), { candidates: [], translationRefusal: null })
-  // Only asked for: a plain candidate listing reports no refusal.
-  assert.deepEqual(eligibleRouterCandidates(nativeOnly, [peer], [], null, () => true), { candidates: [], translationRefusal: null })
+  ]) assert.deepEqual(diagnose([peer], options), nothing)
 })
 
 test('a native seller the buyer excludes does not hide the refusal of an allowed translated seller', () => {
@@ -392,23 +392,88 @@ test('a native seller the buyer excludes does not hide the refusal of an allowed
     ]) {
       const found = diagnose(peers, options)
       assert.deepEqual(found.candidates, [])
-      assert.equal(found.translationRefusal?.param, 'previous_response_id')
+      assert.deepEqual(refusedParams(found), [[peer.peerId, 'model-a', 'previous_response_id']])
     }
     // So does a native seller below the buyer's minimum trust, which the translated seller meets.
     const untrusted = peers.map(candidate => candidate === nativePeer ? { ...nativePeer, reputationScore: 50 } : candidate)
     const trusted = diagnose(untrusted, { preferences: { ...DEFAULT_MODEL_ROUTING_PREFERENCES, minTrustScore: 80 } })
     assert.deepEqual(trusted.candidates, [])
-    assert.equal(trusted.translationRefusal?.param, 'previous_response_id')
-    // An allowed native seller is ranked, in either order, and nothing is refused.
+    assert.deepEqual(refusedParams(trusted), [[peer.peerId, 'model-a', 'previous_response_id']])
+    // An allowed native seller is ranked, in either order; the refused one stays for the router's catalog to judge.
     const found = diagnose(peers)
     assert.deepEqual(found.candidates.map(candidate => candidate.peerId), [nativePeer.peerId])
-    assert.equal(found.translationRefusal, null)
+    assert.deepEqual(refusedParams(found), [[peer.peerId, 'model-a', 'previous_response_id']])
   }
 })
 
 test('only a translated seller inside the model allow list explains a refusal', () => {
-  assert.deepEqual(diagnose([peer], { allowedModels: [{ provider: 'openai', serviceId: 'model-b' }] }), { candidates: [], translationRefusal: null })
-  assert.equal(diagnose([peer], { allowedModels: [{ provider: 'openai', serviceId: 'model-a' }] }).translationRefusal?.param, 'previous_response_id')
+  assert.deepEqual(diagnose([peer], { allowedModels: [{ provider: 'openai', serviceId: 'model-b' }] }), nothing)
+  assert.deepEqual(refusedParams(diagnose([peer], { allowedModels: [{ provider: 'openai', serviceId: 'model-a' }] })), [[peer.peerId, 'model-a', 'previous_response_id']])
   // The allow list also restricts the candidates themselves.
   assert.deepEqual(eligibleRouterCandidates(request, [peer], [], null, () => true, { allowedModels: [{ provider: 'openai', serviceId: 'model-b' }] }).candidates, [])
+})
+
+/** The refusal `executeRouterSelection` reports, given the router's catalog; it never buys a ranking. */
+async function catalogRefusal(peers: PeerInfo[], models: Array<Record<string, unknown>>) {
+  const { candidates, refused } = diagnose(peers)
+  let ranked = 0
+  const client: ModelRoutingClientApi = { listModels: async () => models as never, selectRoute: async () => { ranked += 1; return [] } }
+  const error = await executeRouterSelection({
+    node: unusedNode, client, request: nativeOnly, peers, candidates, refused, conversationKey: null,
+    selection: routerSelection, signal: new AbortController().signal,
+    modelsCache: { get: async () => models, invalidate: () => {} } as unknown as RoutingModelsCache,
+  }).then(() => null, (failure: unknown) => failure)
+  assert.ok(error instanceof NoEligibleCandidatesError)
+  assert.equal(ranked, 0)
+  return error.refusal?.param ?? null
+}
+
+test('a router that lists only a refused destination reports the refusal, not an empty candidate set', async () => {
+  const otherTranslated = {
+    ...peer, peerId: 'c'.repeat(40) as PeerInfo['peerId'],
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'model-b': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } },
+    providerServiceApiProtocols: { openai: { services: { 'model-b': ['openai-chat-completions'] } } },
+  } as PeerInfo
+  for (const peers of [[nativePeer, peer], [peer, nativePeer]]) {
+    // The native model is unlisted; the translated one is listed.
+    assert.equal(await catalogRefusal(peers, [{ id: 'model-a' }]), 'previous_response_id')
+    // Neither is listed, or the listed one is over the router's price limit.
+    assert.equal(await catalogRefusal(peers, [{ id: 'model-z' }]), null)
+    assert.equal(await catalogRefusal(peers, [{ id: 'model-a', maxPricing: { inputUsdPerMillion: 0, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 0 } }]), null)
+  }
+  for (const peers of [[peer, otherTranslated], [otherTranslated, peer]]) {
+    // Every refused destination is judged, not only the first.
+    assert.equal(await catalogRefusal(peers, [{ id: 'model-b' }]), 'previous_response_id')
+    assert.equal(await catalogRefusal(peers, [{ id: 'model-z' }]), null)
+  }
+})
+
+/** One seller selling one model under two names: `glm-5.3` over Chat Completions, `glm-5-3` over Responses. */
+const mixedAliases = (chatPrice: number, responsesPrice: number, chatProtocols = ['openai-chat-completions']) => ({
+  ...peer,
+  providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: {
+    'glm-5.3': { inputUsdPerMillion: chatPrice, outputUsdPerMillion: chatPrice },
+    'glm-5-3': { inputUsdPerMillion: responsesPrice, outputUsdPerMillion: responsesPrice },
+  } } },
+  providerServiceApiProtocols: { openai: { services: { 'glm-5.3': chatProtocols, 'glm-5-3': ['openai-responses'] } } },
+}) as PeerInfo
+const serviceIds = (found: ReturnType<typeof diagnose>) => [found.candidates.map(candidate => candidate.serviceId), refusedParams(found)]
+
+test('a translated alias is refused even when the same seller\'s native alias is ranked', async () => {
+  const seller = mixedAliases(1, 4)
+  assert.deepEqual(serviceIds(diagnose([seller])), [['glm-5-3'], [[seller.peerId, 'glm-5.3', 'previous_response_id']]])
+  // Over the router's price cap, only the cheaper translated alias is left: the refusal explains it, and nothing is ranked.
+  const cap = { inputUsdPerMillion: 2, cachedInputUsdPerMillion: 2, outputUsdPerMillion: 2 }
+  assert.equal(await catalogRefusal([seller], [{ id: '*', maxPricing: cap }]), 'previous_response_id')
+  // An alias that also speaks Responses is native, so it is not refused.
+  const native = mixedAliases(1, 4, ['openai-chat-completions', 'openai-responses'])
+  assert.deepEqual(serviceIds(diagnose([native])), [['glm-5.3'], []])
+})
+
+test('a cheaper native alias the buyer excludes does not hide its seller\'s translated alias', () => {
+  const seller = mixedAliases(2, 1)
+  for (const options of [
+    { allowedModels: [{ provider: 'openai', serviceId: 'glm-5.3' }] },
+    { allowsPeer: (_request: SerializedHttpRequest, _peer: PeerInfo, target: string | null) => target !== 'openai-responses' },
+  ]) assert.deepEqual(serviceIds(diagnose([seller], options)), [[], [[seller.peerId, 'glm-5.3', 'previous_response_id']]])
 })
