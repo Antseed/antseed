@@ -4,8 +4,10 @@ import type { PeerInfo, ServiceCapabilityModality } from '@antseed/node'
 import {
   findMissingRequiredParameters,
   findUnannouncedRequestParameters,
+  lostAttachmentCount,
   parseRequiredParametersHeader,
   resolvePeerRoutePlan,
+  type RoutePlanOptions,
 } from './routing.js'
 
 const encode = (value: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(value))
@@ -182,6 +184,39 @@ test('a route plan without a request protocol carries the chosen offer inputs', 
   const textPlan = resolvePeerRoutePlan(caseCollidingPeer(2, 1), null, 'example-model', null)
   assert.equal(textPlan?.serviceId, 'Example-Model')
   assert.deepEqual(textPlan?.inputModalities, ['text'])
+})
+
+test('a request with attachments prefers the offer that takes them over a cheaper one, after free routes', () => {
+  const withImages = { attachmentModalities: ['image'] }
+  assert.equal(resolvePeerRoutePlan(caseCollidingPeer(2, 1), 'anthropic-messages', 'example-model', null)?.serviceId, 'Example-Model')
+  assert.equal(resolvePeerRoutePlan(caseCollidingPeer(2, 1), 'anthropic-messages', 'example-model', null, withImages)?.serviceId, 'example-model')
+  // A free route still wins under preferFreeRoutes, even if it drops the attachments.
+  const price = (usd: number) => ({ defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd }, services: { 'example-model': { inputUsdPerMillion: usd, outputUsdPerMillion: usd } } })
+  const chat = { services: { 'example-model': ['openai-chat-completions' as const] } }
+  const twoProviders = makePeer({
+    providers: ['vision', 'openai'],
+    providerPricing: { vision: price(2), openai: price(0) },
+    providerServiceApiProtocols: { vision: chat, openai: chat },
+    providerServiceCapabilities: {
+      vision: { services: { 'example-model': { inputs: ['text', 'image'] } } },
+      openai: { services: { 'example-model': { inputs: ['text'] } } },
+    },
+  })
+  const planFor = (options: RoutePlanOptions) => resolvePeerRoutePlan(twoProviders, 'anthropic-messages', 'example-model', null, options)?.provider
+  assert.equal(planFor(withImages), 'vision')
+  assert.equal(planFor({ ...withImages, preferFreeRoutes: true }), 'openai')
+})
+
+test('lostAttachmentCount counts only what a translated route with known inputs drops', () => {
+  const translated = resolvePeerRoutePlan(caseCollidingPeer(1, 2), 'anthropic-messages', 'example-model', null)
+  assert.ok(translated?.selection?.requiresTransform)
+  const withInputs = (inputModalities: string[] | undefined) => ({ ...translated, inputModalities })
+  assert.equal(lostAttachmentCount({ ...translated, selection: { ...translated.selection, requiresTransform: false } }, ['image', 'pdf']), 0)
+  assert.equal(lostAttachmentCount(withInputs(undefined), ['image', 'pdf']), 0)
+  assert.equal(lostAttachmentCount(withInputs([]), ['image', 'pdf']), 2)
+  assert.equal(lostAttachmentCount(withInputs([' Text ', 'IMAGE']), ['image', 'pdf']), 1)
+  assert.equal(lostAttachmentCount(withInputs(['text']), ['image', 'pdf']), 2)
+  assert.equal(lostAttachmentCount(withInputs(['text'])), 0)
 })
 
 test('checks multipart text fields and ignores file parts', () => {

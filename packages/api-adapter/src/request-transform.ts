@@ -1,5 +1,6 @@
 import type { SerializedHttpRequest, ServiceApiProtocol } from './types.js';
 import {
+  canonicalAttachmentModalities,
   keepAcceptedTargetMedia,
   normalizeAnthropicMessagesRequestBody,
   normalizeOpenAIChatRequestBody,
@@ -168,7 +169,9 @@ function requestsThinking(body: Record<string, unknown>): boolean {
 /**
  * Render a Chat Completions, Anthropic Messages or Responses request body as a plain
  * OpenAI Chat Completions body, using the same normalizers and message grouping as
- * `transformRequest`. Returns null for unsupported protocols.
+ * `transformRequest`. A Messages or Responses body leaves out tool-result attachments and
+ * inline PDFs; ordinary user images stay, and a Chat Completions body is copied as it is.
+ * Returns null for unsupported protocols.
  */
 export function renderRequestBodyAsOpenAIChat(
   from: ServiceApiProtocol,
@@ -177,9 +180,24 @@ export function renderRequestBodyAsOpenAIChat(
   if (from === 'openai-chat-completions') return structuredClone(body);
   const normalize = REQUEST_NORMALIZERS[from];
   if (!normalize) return null;
-  return renderCanonicalRequestToOpenAIChatBody(normalize(body), {
+  const plain = keepAcceptedTargetMedia(normalize(body), ['text']);
+  // Plain rendering (used by IRP ranking) omits standalone PDFs too, matching pre-PDF ranking payloads.
+  const input = plain.input.filter((item) => item.type !== 'message' || !item.content.some((part) => part.type === 'pdf'));
+  return renderCanonicalRequestToOpenAIChatBody({ ...plain, input }, {
     groupAssistantToolCallsWithPreviousMessage: groupsAssistantToolCalls(from),
   });
+}
+
+/**
+ * The attachment modalities (`'image'`, `'pdf'`) a translated request loses toward a service that does not
+ * announce them: tool-result images and PDFs, and the PDF of a user turn that holds other content.
+ */
+export function requestAttachmentModalities(
+  from: ServiceApiProtocol,
+  body: Record<string, unknown>,
+): readonly ('image' | 'pdf')[] {
+  const normalize = REQUEST_NORMALIZERS[from];
+  return normalize ? canonicalAttachmentModalities(normalize(body)) : [];
 }
 
 /**

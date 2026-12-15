@@ -19,6 +19,7 @@ import {
   adaptPeerFaultErrorResponse,
   buyerFault,
   computeTrustScore,
+  freeTierServiceScope,
   requestBodyService,
   type ModelRoutingPreferences,
   type RouteSelectionContext,
@@ -38,6 +39,8 @@ import { ConversationStore, conversationId } from './conversation-store.js'
 import { isCoolingDown } from './peer-health.js'
 import { SseStreamTracker, type SseStreamSummary } from './response-quality.js'
 import { findFailingServiceOffers, resolvePeerRoutePlan } from './routing.js'
+import { decodeServedSelection, ROUTE_SELECTION_HEADER } from './route-selection.js'
+import type { RoutingPolicy } from '../routing-policy/policy.js'
 import {
   BuyerProxy,
   classifyFailedAttempt,
@@ -4909,6 +4912,30 @@ test('a Messages request to a Messages seller loses only the thinking blocks the
   assert.equal(await bytesSentToPeer(peer, rawWithTag, '/v1/messages'), rawWithTag)
 })
 
+/** A Messages request whose tool result holds text, a screenshot and `extra` blocks. */
+function screenshotToolResultBody(model: string, maxTokens = 100, extra: unknown[] = []): Record<string, unknown> {
+  return { model, max_tokens: maxTokens, messages: [
+    { role: 'user', content: 'Show me the screenshot.' },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'call_1', name: 'screenshot', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_1', content: [
+      { type: 'text', text: 'Captured.' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } },
+      ...extra,
+    ] }] },
+  ] }
+}
+
+/** The Chat messages a seller gets after the tool call of `screenshotToolResultBody`, with or without the screenshot. */
+function screenshotChatTail(withImage: boolean): unknown[] {
+  const toolReply = { role: 'tool', tool_call_id: 'call_1', content: 'Captured.' }
+  return withImage
+    ? [toolReply, { role: 'user', content: [
+      { type: 'text', text: 'Media from tool result 1:' },
+      { type: 'image_url', image_url: { url: 'data:image/png;base64,aW1hZ2U=' } },
+    ] }]
+    : [toolReply]
+}
+
 test('a Messages tool result image reaches a Chat seller only when its service takes image input', async () => {
   const chatPeer = (inputs: Array<'text' | 'image'>) => {
     const peer = makePeer('a', ['openai'])
@@ -4916,25 +4943,12 @@ test('a Messages tool result image reaches a Chat seller only when its service t
     peer.providerServiceCapabilities = { openai: { services: { 'example-model': { inputs } } } }
     return peer
   }
-  const raw = JSON.stringify({
-    model: 'example-model', max_tokens: 1024, messages: [
-      { role: 'user', content: 'Show me the screenshot.' },
-      { role: 'assistant', content: [{ type: 'tool_use', id: 'call_1', name: 'screenshot', input: {} }] },
-      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_1', content: [
-        { type: 'text', text: 'Captured.' },
-        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } },
-      ] }] },
-    ],
-  })
+  const raw = JSON.stringify(screenshotToolResultBody('example-model', 1024))
   const sentTo = async (inputs: Array<'text' | 'image'>) =>
     (JSON.parse(await bytesSentToPeer(chatPeer(inputs), raw, '/v1/messages')) as { messages: unknown[] }).messages.slice(2)
-  const toolReply = { role: 'tool', tool_call_id: 'call_1', content: 'Captured.' }
 
-  assert.deepEqual(await sentTo(['text']), [toolReply])
-  assert.deepEqual(await sentTo(['text', 'image']), [toolReply, { role: 'user', content: [
-    { type: 'text', text: 'Media from tool result 1:' },
-    { type: 'image_url', image_url: { url: 'data:image/png;base64,aW1hZ2U=' } },
-  ] }])
+  assert.deepEqual(await sentTo(['text']), screenshotChatTail(false))
+  assert.deepEqual(await sentTo(['text', 'image']), screenshotChatTail(true))
 })
 
 test('non-stream transformed responses requests force upstream stream without streaming to client', async () => {
@@ -7883,41 +7897,317 @@ test('a buffered Chat reply with empty choices translated to Messages fails over
   assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.successes ?? 0, 0)
 })
 
-test('a tool result image dropped for a text-only Chat seller reaches the image-capable seller the request fails over to', async () => {
-  const clock = makeTestClock()
+/** `cheap` and `pricier` from `makeModelSellers`, announcing text-only and text-and-image input. */
+function makeScreenshotSellers(): { cheap: PeerInfo; pricier: PeerInfo } {
   const { cheap, pricier } = makeModelSellers()
   cheap.providerServiceCapabilities = { openai: { services: { 'gpt-5': { inputs: ['text'] } } } }
   pricier.providerServiceCapabilities = { openai: { services: { 'gpt-5': { inputs: ['text', 'image'] } } } }
-  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  const sent = new Map<string, Array<{ role: string }>>()
+  return { cheap, pricier }
+}
+
+/**
+ * Sends `body` (by default `screenshotToolResultBody('gpt-5')`) through `proxy` and returns the answer and,
+ * in the order the sellers were tried, the Chat messages each got after the tool call. Each seller answers
+ * `respond(peer, request)`.
+ */
+async function sendScreenshot(
+  proxy: BuyerProxy,
+  headers: Record<string, string> = {},
+  respond: (peer: PeerInfo, request: SerializedHttpRequest) => unknown = (peer, request) => (
+    jsonResponse(request.requestId, 200, answer(`from ${peer.peerId}`))
+  ),
+  body: Record<string, unknown> = screenshotToolResultBody('gpt-5'),
+): Promise<{ statusCode: number; text: unknown; sent: Array<[string, unknown[]]> }> {
+  const sent: Array<[string, unknown[]]> = []
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-    sent.set(peer.peerId, (JSON.parse(new TextDecoder().decode(request.body)) as { messages: Array<{ role: string }> }).messages)
-    if (peer.peerId === cheap.peerId) {
-      return jsonResponse(request.requestId, 200, { id: 'chatcmpl-empty', object: 'chat.completion', model: 'gpt-5', choices: [] })
-    }
-    return jsonResponse(request.requestId, 200, answer('from pricier'))
+    sent.push([peer.peerId, (JSON.parse(new TextDecoder().decode(request.body)) as { messages: unknown[] }).messages.slice(2)])
+    return respond(peer, request)
+  }
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'anthropic-version': '2023-06-01', ...headers },
+    body,
+  }))
+  return { statusCode: res.statusCode, text: JSON.parse(res.body).content?.[0]?.text, sent }
+}
+
+/** A seller `seed` of `gpt-5` with one Chat provider per entry of `offers`: its price and announced inputs. */
+function multiOfferSeller(seed: string, offers: Record<string, { usd: number; inputs: Array<'text' | 'image' | 'pdf'> }>): PeerInfo {
+  const seller = makePeer(seed, Object.keys(offers))
+  seller.reputationScore = 80
+  const entries = Object.entries(offers)
+  seller.providerPricing = Object.fromEntries(entries.map(([provider, { usd }]) => [provider, {
+    defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd },
+    services: { 'gpt-5': { inputUsdPerMillion: usd, outputUsdPerMillion: usd } },
+  }]))
+  seller.providerServiceApiProtocols = Object.fromEntries(entries.map(([provider]) => [provider, { services: { 'gpt-5': ['openai-chat-completions'] } }]))
+  seller.providerServiceCapabilities = Object.fromEntries(entries.map(([provider, { inputs }]) => [provider, { services: { 'gpt-5': { inputs } } }]))
+  return seller
+}
+
+/** A buyer limit that rules out every route through `providers`. */
+const ruleOutProviders = (...providers: string[]) => ({
+  allowsPeerForPolicy: (request: SerializedHttpRequest) => !providers.includes(request.headers['x-antseed-provider'] ?? ''),
+  onResult: () => {},
+})
+
+
+test('automatic routing sends a tool result image to a pricier seller that takes images before a cheaper text-only one', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeScreenshotSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+
+  // The cheap seller would answer too, without the screenshot.
+  const result = await sendScreenshot(proxy)
+  assert.equal(result.statusCode, 200)
+  assert.equal(result.text, `from ${pricier.peerId}`)
+  assert.deepEqual(result.sent, [[pricier.peerId, screenshotChatTail(true)]])
+
+  // Conversation affinity does not move the text-only seller ahead of it.
+  const preferring = await sendScreenshot(proxy, { 'x-antseed-prefer-peer': cheap.peerId })
+  assert.deepEqual(preferring.sent, [[pricier.peerId, screenshotChatTail(true)]])
+})
+
+test('a pinned text-only seller still gets a tool result image request, without the image', async () => {
+  const { cheap, pricier } = makeScreenshotSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), undefined, priceAndTrustPreferences)
+  const result = await sendScreenshot(proxy, { 'x-antseed-pin-peer': cheap.peerId })
+  assert.equal(result.statusCode, 200)
+  assert.deepEqual(result.sent, [[cheap.peerId, screenshotChatTail(false)]])
+})
+
+test('a tool result image request falls back to a text-only seller when no seller that takes images is allowed', async () => {
+  const { cheap, pricier } = makeScreenshotSellers()
+  const onlyCheap = { allowsPeerForPolicy: (_request: unknown, peer: PeerInfo) => peer.peerId === cheap.peerId, onResult: () => {} }
+  for (const proxy of [
+    makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), undefined, priceAndTrustPreferences),
+    makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], onlyCheap, undefined, priceAndTrustPreferences),
+  ]) {
+    const result = await sendScreenshot(proxy)
+    assert.equal(result.statusCode, 200)
+    assert.deepEqual(result.sent, [[cheap.peerId, screenshotChatTail(false)]])
   }
 
+  // One seller whose image offer a buyer limit rules out, while its cheaper text-only offer is allowed.
+  const seller = makePeer('d', ['vision', 'openai'])
+  seller.reputationScore = 80
+  const price = (usd: number) => ({ defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd }, services: { 'gpt-5': { inputUsdPerMillion: usd, outputUsdPerMillion: usd } } })
+  seller.providerPricing = { vision: price(20), openai: price(1) }
+  seller.providerServiceApiProtocols = {
+    vision: { services: { 'gpt-5': ['openai-chat-completions'] } },
+    openai: { services: { 'gpt-5': ['openai-chat-completions'] } },
+  }
+  seller.providerServiceCapabilities = {
+    vision: { services: { 'gpt-5': { inputs: ['text', 'image'] } } },
+    openai: { services: { 'gpt-5': { inputs: ['text'] } } },
+  }
+  const priceCap = { allowsPeerForPolicy: (request: SerializedHttpRequest) => request.headers['x-antseed-provider'] !== 'vision', onResult: () => {} }
+  const capped = await sendScreenshot(makeBuyerProxyWithPeers([seller], [seller], priceCap, undefined, priceAndTrustPreferences))
+  assert.equal(capped.statusCode, 200)
+  assert.deepEqual(capped.sent, [[seller.peerId, screenshotChatTail(false)]])
+})
+
+test('a tool result image request fails over from a seller that takes images to a text-only one, which gets the text alone', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeScreenshotSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const result = await sendScreenshot(proxy, {}, (peer, request) => jsonResponse(request.requestId, 200, peer.peerId === pricier.peerId
+    ? { id: 'chatcmpl-empty', object: 'chat.completion', model: 'gpt-5', choices: [] }
+    : answer('from cheap')))
+  assert.equal(result.statusCode, 200)
+  assert.equal(result.text, 'from cheap')
+  assert.deepEqual(result.sent, [[pricier.peerId, screenshotChatTail(true)], [cheap.peerId, screenshotChatTail(false)]])
+})
+
+test('a seller that takes images goes after a ready text-only one while it cools down or asked to retry later', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeScreenshotSellers()
+  const cooling = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  ;(cooling as any)._peerHealth.set(pricier.peerId, {
+    failureStreak: 3, windowStartedAt: clock.now(), episodeStartedAt: clock.now(), cooldownUntil: clock.now() + 60_000,
+    lastFailureAt: clock.now(), lastSuccessAt: 0, lastReason: 'seller-5xx',
+  })
+  assert.deepEqual((await sendScreenshot(cooling)).sent, [[cheap.peerId, screenshotChatTail(false)]])
+
+  const limited = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const first = await sendScreenshot(limited, {}, (peer, request) => (peer.peerId === pricier.peerId
+    ? tooManyRequests(request.requestId, '900')
+    : jsonResponse(request.requestId, 200, answer(`from ${peer.peerId}`))))
+  assert.deepEqual(first.sent.map(([peerId]) => peerId), [pricier.peerId, cheap.peerId])
+  clock.advance(60_000)
+  assert.deepEqual((await sendScreenshot(limited)).sent, [[cheap.peerId, screenshotChatTail(false)]])
+})
+
+test('an explicit per-model route keeps its order over the seller that takes the request attachments', () => {
+  const { cheap, pricier } = makeScreenshotSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), undefined, priceAndTrustPreferences)
+  const body = new TextEncoder().encode(JSON.stringify(screenshotToolResultBody('gpt-5')))
+  const order = (requestPolicy: RoutingPolicy | null) => proxy['_planModelRoutes']({
+    modelPeers: [cheap, pricier],
+    modelPlans: new Map(),
+    request: { requestId: 'req-screenshot', method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' }, body },
+    shape: { inputTokens: Math.round(body.length / 4), outputTokens: 400, streamed: false },
+    requestProtocol: 'anthropic-messages',
+    requestedService: 'gpt-5',
+    explicitProvider: null,
+    requiredParameters: [],
+    attachmentModalities: ['image'],
+    requestPolicy,
+    preferredPeerId: null,
+    deterministic: true,
+  }).candidates.map((candidate) => candidate.peerId)
+  assert.deepEqual(order(null), [pricier.peerId, cheap.peerId])
+  assert.deepEqual(order({ modelRoutes: { 'gpt-5': { peerIds: [cheap.peerId, pricier.peerId] } } }), [cheap.peerId, pricier.peerId])
+})
+
+test('a seller whose offer that keeps the attachments is ruled out serves them on its best allowed offer, and stays a fallback', async () => {
+  // One seller: image and PDF over the buyer's limit, image alone within it, text alone cheapest.
+  const seller = multiOfferSeller('d', {
+    full: { usd: 50, inputs: ['text', 'image', 'pdf'] },
+    vision: { usd: 5, inputs: ['text', 'image'] },
+    openai: { usd: 1, inputs: ['text'] },
+  })
+  const withPdf = screenshotToolResultBody('gpt-5', 100, [
+    { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'JVBERi0=' } },
+  ])
+  const providers: string[] = []
+  const capped = await sendScreenshot(makeBuyerProxyWithPeers([seller], [seller], ruleOutProviders('full'), undefined, priceAndTrustPreferences),
+    {}, (peer, request) => {
+      providers.push(request.headers['x-antseed-provider'] ?? '')
+      return jsonResponse(request.requestId, 200, answer(`from ${peer.peerId}`))
+    }, withPdf)
+  assert.equal(capped.statusCode, 200)
+  assert.deepEqual(providers, ['vision'])
+
+  // Its image offer ruled out, it still serves on its text one when another text-only seller fails.
+  const { cheap } = makeScreenshotSellers()
+  const imageOnly = multiOfferSeller('d', { vision: { usd: 20, inputs: ['text', 'image'] }, openai: { usd: 1, inputs: ['text'] } })
+  const proxy = makeBuyerProxyWithPeers([cheap, imageOnly], [cheap, imageOnly], ruleOutProviders('vision'), undefined, priceAndTrustPreferences)
+  let attempts = 0
+  const result = await sendScreenshot(proxy, {}, (peer, request) => jsonResponse(request.requestId, 200, (attempts += 1) === 1
+    ? { id: 'chatcmpl-empty', object: 'chat.completion', model: 'gpt-5', choices: [] }
+    : answer(`from ${peer.peerId}`)))
+  assert.equal(result.statusCode, 200)
+  assert.deepEqual(result.sent.map(([peerId]) => peerId).sort(), [cheap.peerId, imageOnly.peerId].sort())
+})
+
+test('a buyer without deposits refused on a seller\'s paid offer that takes the attachments gets its free text offer', async () => {
+  const seller = multiOfferSeller('d', { vision: { usd: 5, inputs: ['text', 'image'] }, openai: { usd: 0, inputs: ['text'] } })
+  const proxy = makeBuyerProxyWithPeers([seller], [seller], permissiveRouter(), undefined, priceAndTrustPreferences)
+  const providers: string[] = []
+  const result = await sendScreenshot(proxy, {}, (peer, request) => {
+    const provider = request.headers['x-antseed-provider'] ?? ''
+    providers.push(provider)
+    return provider === 'vision'
+      ? {
+          requestId: request.requestId, statusCode: 402,
+          headers: { 'content-type': 'application/json', [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' },
+          body: Buffer.from('{"error":"payment_required","code":"insufficient_deposits"}'),
+        }
+      : jsonResponse(request.requestId, 200, answer(`from ${peer.peerId}`))
+  })
+  assert.equal(result.statusCode, 200)
+  assert.equal(result.text, `from ${seller.peerId}`)
+  assert.deepEqual(providers, ['vision', 'openai'])
+  assert.deepEqual(result.sent, [[seller.peerId, screenshotChatTail(true)], [seller.peerId, screenshotChatTail(false)]])
+})
+
+test('a router\'s pick that takes the request attachments keeps its pricier name of the model on dispatch', async () => {
+  // One seller naming one model twice: a cheap text-only name and a pricier one that takes images.
+  const seller = makePeer('a', ['openai'])
+  seller.reputationScore = 90
+  const price = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd })
+  seller.providerPricing = { openai: { defaults: price(1), services: { 'glm-5-3': price(1), 'glm-5.3': price(3) } } }
+  seller.providerServiceApiProtocols = { openai: { services: { 'glm-5-3': ['openai-chat-completions'], 'glm-5.3': ['openai-chat-completions'] } } }
+  seller.providerServiceCapabilities = { openai: { services: { 'glm-5-3': { inputs: ['text'] }, 'glm-5.3': { inputs: ['text', 'image'] } } } }
+  const ranked: string[] = []
+  const client: ModelRoutingClientApi = {
+    listModels: async () => [{ id: '*' }],
+    async selectRoute(_request, _peers, context) {
+      const routes = context.candidates.map(({ serviceId, peerId }) => ({ serviceId, peerId }))
+      ranked.push(...routes.map(({ serviceId }) => serviceId))
+      assert.equal(context.acceptRecommendations(routes), true)
+      return routes
+    },
+  }
+  const proxy = makeBuyerProxyWithPeers([seller], [seller], permissiveRouter(), undefined, undefined, client)
+  setRouter(proxy, chatRouterSelection('a', 5))
+  const result = await sendScreenshot(proxy, {}, undefined, screenshotToolResultBody('antseed'))
+  assert.equal(result.statusCode, 200)
+  assert.deepEqual(ranked, ['glm-5.3'])
+  assert.deepEqual(result.sent, [[seller.peerId, screenshotChatTail(true)]])
+})
+
+test('a router\'s pick of a seller\'s cheap text-only name, its image name over a limit, is sent under that name', async () => {
+  // One seller naming one model twice: a cheap text-only name and a pricier one that takes images.
+  const seller = makePeer('a', ['openai'])
+  seller.reputationScore = 90
+  const price = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd })
+  seller.providerPricing = { openai: { defaults: price(1), services: { 'glm-5-3': price(1), 'glm-5.3': price(3) } } }
+  seller.providerServiceApiProtocols = { openai: { services: { 'glm-5-3': ['openai-chat-completions'], 'glm-5.3': ['openai-chat-completions'] } } }
+  seller.providerServiceCapabilities = { openai: { services: { 'glm-5-3': { inputs: ['text'] }, 'glm-5.3': { inputs: ['text', 'image'] } } } }
+  const sentModel = (request: SerializedHttpRequest): string => (JSON.parse(new TextDecoder().decode(request.body)) as { model: string }).model
+  // The router's own price limit, or a buyer limit on the image name.
+  const routerCap = { inputUsdPerMillion: 2, cachedInputUsdPerMillion: 2, outputUsdPerMillion: 2 }
+  const buyerCap = {
+    allowsPeerForPolicy: (request: SerializedHttpRequest) => sentModel(request) !== 'glm-5.3',
+    onResult: () => {},
+  }
+  for (const [maxPricing, router] of [[routerCap, permissiveRouter()], [undefined, buyerCap]] as const) {
+    const ranked: string[] = []
+    const client: ModelRoutingClientApi = {
+      listModels: async () => [{ id: '*', ...(maxPricing ? { maxPricing } : {}) }],
+      async selectRoute(_request, _peers, context) {
+        const routes = context.candidates.map(({ serviceId, peerId }) => ({ serviceId, peerId }))
+        ranked.push(...routes.map(({ serviceId }) => serviceId))
+        assert.equal(context.acceptRecommendations(routes), true)
+        return routes
+      },
+    }
+    const proxy = makeBuyerProxyWithPeers([seller], [seller], router, undefined, undefined, client)
+    setRouter(proxy, chatRouterSelection('a', 5))
+    const models: string[] = []
+    const result = await sendScreenshot(proxy, {}, (peer, request) => {
+      models.push(sentModel(request))
+      return jsonResponse(request.requestId, 200, answer(`from ${peer.peerId}`))
+    }, screenshotToolResultBody('antseed'))
+    assert.equal(result.statusCode, 200)
+    assert.deepEqual(ranked, ['glm-5-3'])
+    assert.deepEqual(models, ['glm-5-3'])
+    assert.deepEqual(result.sent, [[seller.peerId, screenshotChatTail(false)]])
+  }
+})
+
+test('a buyer without deposits refused on a paid offer whose free allowance is used up gets the seller\'s free text offer', async () => {
+  const seller = multiOfferSeller('d', { vision: { usd: 5, inputs: ['text', 'image'] }, openai: { usd: 0, inputs: ['text'] } })
+  // The paid model's own free allowance, which the seller answers 402 to once it is used up.
+  const scope = freeTierServiceScope('gpt-5')
+  seller.capabilities = [`free-tier.v1.${scope}.base.a1000.w86400000`]
+  const proxy = makeBuyerProxyWithPeers([seller], [seller], permissiveRouter(), undefined, priceAndTrustPreferences)
+  const providers: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    const provider = request.headers['x-antseed-provider'] ?? ''
+    providers.push(provider)
+    return provider === 'vision'
+      ? {
+          requestId: request.requestId, statusCode: 402,
+          headers: { 'content-type': 'application/json', [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' },
+          body: Buffer.from('{"error":"payment_required","code":"insufficient_deposits"}'),
+        }
+      : jsonResponse(request.requestId, 200, answer(`from ${peer.peerId}`))
+  }
   const res = await invokeProxy(proxy, makeProxyRequest({
     path: '/v1/messages',
     headers: { 'anthropic-version': '2023-06-01' },
-    body: { model: 'gpt-5', max_tokens: 100, messages: [
-      { role: 'user', content: 'Show me the screenshot.' },
-      { role: 'assistant', content: [{ type: 'tool_use', id: 'call_1', name: 'screenshot', input: {} }] },
-      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_1', content: [
-        { type: 'text', text: 'Captured.' },
-        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } },
-      ] }] },
-    ] },
+    body: screenshotToolResultBody('gpt-5'),
   }))
   assert.equal(res.statusCode, 200)
-  assert.equal(JSON.parse(res.body).content?.[0]?.text, 'from pricier')
-  const toolReply = { role: 'tool', tool_call_id: 'call_1', content: 'Captured.' }
-  assert.deepEqual(sent.get(cheap.peerId)?.slice(2), [toolReply])
-  assert.deepEqual(sent.get(pricier.peerId)?.slice(2), [toolReply, { role: 'user', content: [
-    { type: 'text', text: 'Media from tool result 1:' },
-    { type: 'image_url', image_url: { url: 'data:image/png;base64,aW1hZ2U=' } },
-  ] }])
+  assert.equal(JSON.parse(res.body).content?.[0]?.text, `from ${seller.peerId}`)
+  assert.deepEqual(providers, ['vision', 'openai'])
+  // The route selection the gateway logs is the free offer's, not the refused paid one's.
+  const served = decodeServedSelection(res.headers[ROUTE_SELECTION_HEADER])
+  assert.equal(served?.channel, 'free')
+  assert.equal(served?.expectedPriceUsd, 0)
 })
 
 test('a keepalive-only Chat stream translated to Messages is scored as an unfinished seller failure, not a success', async () => {

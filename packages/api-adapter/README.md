@@ -187,6 +187,15 @@ Chat Completions tool messages take text only, so a tool result's images and PDF
 
 When the client sends the item or the `thinking` block back in a request for that same model, ignoring case and a provider prefix, its text goes to the model as `reasoning_content`; for any other model it is dropped. `withoutAdapterReasoningItems(request)` removes these items from a Responses request bound for a Responses seller, and `withoutAdapterThinkingBlocks(request)` removes these `thinking` blocks from a Messages request bound for a Messages seller. Neither changes anything else.
 
+```ts
+requestAttachmentModalities(from, body): readonly ('image' | 'pdf')[]
+renderRequestBodyAsOpenAIChat(from, body): Record<string, unknown> | null
+```
+
+`requestAttachmentModalities` lists the attachments a translated request would lose toward a service that does not announce them: tool-result images and PDFs, and the PDF of a user turn that holds other content. The buyer proxy's automatic routing prefers eligible routes that keep them.
+
+`renderRequestBodyAsOpenAIChat` renders a request as a plain Chat Completions body (IRP ranking sends it). It leaves out tool-result attachments and inline PDFs, keeps ordinary user images, and copies a Chat Completions body as it is.
+
 ### Responses
 
 ```ts

@@ -347,3 +347,74 @@ test('one seller advertising a model under several names is sent to the router o
     assert.deepEqual(routes, [{ serviceId: 'glm-5-3', peerId: aliased.peerId, provider: 'openai' }])
   }
 })
+
+test('paid routing ranks only the candidates that keep the request attachments, unless the limits rule them out', async () => {
+  const screenshot: SerializedHttpRequest = {
+    ...request, path: '/v1/messages', headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
+    body: Buffer.from(JSON.stringify({ model: 'antseed', max_tokens: 100, messages: [
+      { role: 'user', content: 'Show me the screenshot.' },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'c1', name: 'screenshot', input: {} }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: [
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } },
+      ] }] },
+    ] })),
+  }
+  const seller = (id: string, serviceId: string, usd: number, inputs: Array<'text' | 'image'>) => ({
+    ...peer, peerId: id.repeat(40) as PeerInfo['peerId'],
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd }, services: { [serviceId]: { inputUsdPerMillion: usd, outputUsdPerMillion: usd } } } },
+    providerServiceApiProtocols: { openai: { services: { [serviceId]: ['openai-chat-completions'] } } },
+    providerServiceCapabilities: { openai: { services: { [serviceId]: { inputs } } } },
+  }) as PeerInfo
+  const imageSeller = seller('b', 'model-vision', 5, ['text', 'image'])
+  const textSeller = seller('c', 'model-a', 1, ['text'])
+  const peers = [imageSeller, textSeller]
+  const found = eligibleRouterCandidates(screenshot, peers, [], null, () => true, { attachmentModalities: ['image'] })
+  assert.deepEqual(found.map(candidate => [candidate.serviceId, candidate.lostAttachments]), [['model-vision', 0], ['model-a', 1]])
+
+  let sent: readonly object[] = []
+  let maxPricing: { inputUsdPerMillion: number; cachedInputUsdPerMillion: number; outputUsdPerMillion: number } | undefined
+  const client: ModelRoutingClientApi = {
+    listModels: async () => [{ id: '*', ...(maxPricing ? { maxPricing } : {}) }],
+    async selectRoute(_request, _peers, context) {
+      sent = context.candidates
+      return context.candidates.map(({ serviceId }) => ({ serviceId }))
+    },
+  }
+  const args = { node: unusedNode, client, request: screenshot, peers, candidates: found, conversationKey: null,
+    signal: new AbortController().signal, selection: routerSelection }
+  assert.deepEqual(await executeRouterSelection(args), [{ serviceId: 'model-vision', provider: 'openai' }])
+  assert.deepEqual(sent.map(candidate => Object.keys(candidate).filter(key => key === 'peer' || key === 'lostAttachments')), [[]])
+
+  // Left out by the allow list or the router's price limit, the preserving seller yields to the text-only one.
+  const allowedModels = [{ provider: 'openai', serviceId: 'model-a' }]
+  assert.deepEqual(await executeRouterSelection({ ...args, selection: { ...routerSelection, allowedModels } }), [{ serviceId: 'model-a', provider: 'openai' }])
+  maxPricing = { inputUsdPerMillion: 2, cachedInputUsdPerMillion: 2, outputUsdPerMillion: 2 }
+  assert.deepEqual(await executeRouterSelection({ ...args, modelsCache: new RoutingModelsCache(0) }), [{ serviceId: 'model-a', provider: 'openai' }])
+
+  // One seller and provider naming one model twice: a cheap text-only name and a pricier one that takes images.
+  const aliased = {
+    ...peer,
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: {
+      'glm-5-3': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },
+      'glm-5.3': { inputUsdPerMillion: 3, outputUsdPerMillion: 3 },
+    } } },
+    providerServiceApiProtocols: { openai: { services: { 'glm-5-3': ['openai-chat-completions'], 'glm-5.3': ['openai-chat-completions'] } } },
+    providerServiceCapabilities: { openai: { services: { 'glm-5-3': { inputs: ['text'] }, 'glm-5.3': { inputs: ['text', 'image'] } } } },
+  } as PeerInfo
+  // Both names stay candidates at their own price, so a limit that rules out the image name leaves the text one.
+  const aliases = eligibleRouterCandidates(screenshot, [aliased], [], null, () => true, { attachmentModalities: ['image'] })
+  assert.deepEqual(aliases.map(candidate => [candidate.serviceId, candidate.inputUsdPerMillion, candidate.lostAttachments]).sort(),
+    [['glm-5-3', 1, 1], ['glm-5.3', 3, 0]])
+  const aliasArgs = { ...args, peers: [aliased], candidates: aliases, modelsCache: new RoutingModelsCache(0) }
+  assert.deepEqual(await executeRouterSelection(aliasArgs), [{ serviceId: 'glm-5-3', provider: 'openai' }])
+  maxPricing = undefined
+  assert.deepEqual(await executeRouterSelection({ ...aliasArgs, modelsCache: new RoutingModelsCache(0) }),
+    [{ serviceId: 'glm-5.3', provider: 'openai' }])
+
+  // A buyer limit on the image name keeps the text one, at its own price.
+  const sentModel = (candidateRequest: SerializedHttpRequest) => (JSON.parse(Buffer.from(candidateRequest.body).toString('utf8')) as { model: string }).model
+  const capped = eligibleRouterCandidates(screenshot, [aliased], [], null, (policyRequest) => sentModel(policyRequest) !== 'glm-5.3', { attachmentModalities: ['image'] })
+  assert.deepEqual(capped.map(candidate => [candidate.serviceId, candidate.inputUsdPerMillion, candidate.lostAttachments]), [['glm-5-3', 1, 1]])
+  assert.deepEqual(await executeRouterSelection({ ...aliasArgs, candidates: capped, modelsCache: new RoutingModelsCache(0) }),
+    [{ serviceId: 'glm-5-3', provider: 'openai' }])
+})

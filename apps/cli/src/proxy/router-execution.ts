@@ -1,7 +1,7 @@
 import { QueryClient } from '@tanstack/query-core'
 import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest } from '@antseed/node'
 import { detectRequestServiceApiProtocol } from './service-api-adapter.js'
-import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan } from './routing.js'
+import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, lostAttachmentCount, narrowOfferToFreeProtocols, resolvePeerRoutePlan } from './routing.js'
 import { overrideRoutedModelInBody, withProviderHeader } from './request-utils.js'
 import type { RoutingSelection, RoutingServiceTarget } from '@antseed/node'
 import { candidatePricing, InvalidRouterOptionsError, RouterCannotRankError, routerModelResolver, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
@@ -51,13 +51,16 @@ function modelsKey(target: RoutingServiceTarget): readonly [string, string, stri
   return [target.peerId, target.provider, target.serviceId]
 }
 
-type ExecutionCandidate = RouteCandidate & { peer: PeerInfo }
+/** `lostAttachments`: how many of the request's attachment modalities this route drops (`lostAttachmentCount`). */
+type ExecutionCandidate = RouteCandidate & { peer: PeerInfo; lostAttachments: number }
 
 /**
  * Build the text-model destinations this buyer's policies allow. The router chooses among them.
  * `preferences` apply as for automatic routing: the peer allow and block lists and `minTrustScore`
  * exclude, judged on the same effective reputation (`effectiveModelReputationScore`, including the
  * live-DIFF verification penalty) automatic routing uses; `maxInputUsdPerMillion` is a soft ranking limit there and never excludes here.
+ * `attachmentModalities` (`requestAttachmentModalities`) keeps each of a seller's names for one model a candidate
+ * of its own, and counts what each route would drop; it never excludes here.
  */
 export function eligibleRouterCandidates(
   request: SerializedHttpRequest,
@@ -65,7 +68,7 @@ export function eligibleRouterCandidates(
   requiredParameters: readonly string[],
   preferences: ModelRoutingPreferences | null,
   allowsPeer: (request: SerializedHttpRequest, peer: PeerInfo) => boolean,
-  options: { preferFreeRoutes?: boolean } = {},
+  options: { preferFreeRoutes?: boolean; attachmentModalities?: readonly string[] } = {},
 ): ExecutionCandidate[] {
   const protocol = detectRequestServiceApiProtocol(request)
   const explicitProvider = getExplicitProviderOverride(request)
@@ -91,7 +94,11 @@ export function eligibleRouterCandidates(
     const peer = peerById.get(offer.peerId)
     if (!peer || offer.type !== 'text' || (explicitProvider && offer.provider !== explicitProvider)) continue
     if (offer.inputUsdPerMillion === undefined || offer.outputUsdPerMillion === undefined) continue
-    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes, requiredParameters })
+    // With attachments, every name a seller gives the model stays a candidate at its own price,
+    // so a limit that rules out the name keeping them still leaves the others to rank.
+    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, {
+      preferFreeRoutes, requiredParameters, exactService: (options.attachmentModalities?.length ?? 0) > 0,
+    })
     if (!plan?.serviceId || findMissingRouteParameters(peer, plan, plan.serviceId, requiredParameters).length) continue
     const selectedRaw = plan.serviceId === offer.serviceId
       ? offer
@@ -106,6 +113,7 @@ export function eligibleRouterCandidates(
     if (!allowsPeer(policyRequest, peer)) continue
     const candidate = {
       peer, peerId: peer.peerId, provider: offer.provider, serviceId: plan.serviceId,
+      lostAttachments: lostAttachmentCount(plan, options.attachmentModalities),
       inputUsdPerMillion: selectedOffer.inputUsdPerMillion, outputUsdPerMillion: selectedOffer.outputUsdPerMillion,
       ...(selectedOffer.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: selectedOffer.cachedInputUsdPerMillion } : {}),
     }
@@ -210,11 +218,16 @@ export async function executeRouterSelection(args: {
         model.provider === candidate.provider && model.serviceId === candidate.serviceId))
     if (!allowed.length && allowedModels !== undefined) throw new NoEligibleCandidatesError('None of the allowed models is in this router’s model allow list.')
     // Send only models the router lists, within its price limits, named the way the router names them.
-    const candidates: RouteCandidate[] = allowed.flatMap(({ peer: _peer, ...candidate }) => {
+    const listed = allowed.flatMap((candidate) => {
       const model = routerModel(candidate.serviceId, candidatePricing(candidate))
       return model ? [{ ...candidate, routerModel: model }] : []
     })
-    if (!candidates.length) throw new NoEligibleCandidatesError('None of the allowed models can be ranked by this router.')
+    if (!listed.length) throw new NoEligibleCandidatesError('None of the allowed models can be ranked by this router.')
+    // Of those, rank only the routes that keep the most of the request's attachments.
+    const fewestLost = Math.min(...listed.map((candidate) => candidate.lostAttachments))
+    const candidates: RouteCandidate[] = listed
+      .filter((candidate) => candidate.lostAttachments === fewestLost)
+      .map(({ peer: _peer, lostAttachments: _lostAttachments, ...candidate }) => candidate)
     const routes = await untilAborted(signal, client.selectRoute(request, peers, {
       signal, conversationKey, candidates, routingService,
       ...(options !== undefined ? { options } : {}),

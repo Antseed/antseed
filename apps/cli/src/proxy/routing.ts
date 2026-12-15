@@ -98,6 +98,28 @@ export interface RoutePlanOptions {
   preferFreeRoutes?: boolean
   /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
   requiredParameters?: readonly string[]
+  /** Attachment modalities a translated request would lose (`requestAttachmentModalities`): offers that keep the most are preferred before price. */
+  attachmentModalities?: readonly string[]
+  /** Offers left out of the choice, keyed `routeOfferKey(plan)`: ones a policy already ruled out. */
+  excludeOffers?: ReadonlySet<string>
+  /** Plan only the exact advertised service named, never another of the seller's names for the model (a route already ranked). */
+  exactService?: boolean
+}
+
+/** The key of a planned route's offer in `RoutePlanOptions.excludeOffers`. */
+export function routeOfferKey(plan: Pick<PeerProtocolRoutePlan, 'provider' | 'serviceId'>): string {
+  return `${plan.provider}\0${plan.serviceId ?? ''}`
+}
+
+/** How many of `attachments` this route would drop; native routes and unknown inputs drop none. */
+export function lostAttachmentCount(
+  plan: PeerProtocolRoutePlan,
+  attachments: readonly string[] = [],
+): number {
+  const inputs = plan.selection?.requiresTransform ? plan.inputModalities : undefined
+  if (inputs === undefined || attachments.length === 0) return 0
+  const supported = new Set(inputs.map((modality) => modality.trim().toLowerCase()))
+  return attachments.filter((modality) => !supported.has(modality)).length
 }
 
 export function getExplicitProviderOverride(request: SerializedHttpRequest): string | null {
@@ -437,11 +459,21 @@ function selectAdvertisedServiceByProtocol(
   voice: unknown,
   preferFreeRoutes: boolean,
   requiredParameters: readonly string[],
+  attachmentModalities: readonly string[],
+  excludeOffers: ReadonlySet<string> | undefined,
+  exactService: boolean,
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
-    const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
+    let offers: NetworkServiceOffer[]
+    if (exactService) {
+      const exact = findExactAdvertisedServiceOffer(peer, provider, requestedService, includeFailing)
+      offers = exact ? [exact] : []
+    } else {
+      offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
+    }
     for (const offer of offers) {
+      if (excludeOffers?.has(routeOfferKey({ provider, serviceId: offer.serviceId }))) continue
       let supportedProtocols: ServiceApiProtocol[] = []
       if (offer.protocols.length > 0) {
         supportedProtocols = offer.protocols.filter((protocol): protocol is ServiceApiProtocol => (
@@ -490,6 +522,10 @@ function selectAdvertisedServiceByProtocol(
     ))
     if (free.length > 0) pool = free
   }
+  if (attachmentModalities.length > 0 && pool.length > 1) {
+    const fewest = Math.min(...pool.map(({ plan }) => lostAttachmentCount(plan, attachmentModalities)))
+    pool = pool.filter(({ plan }) => lostAttachmentCount(plan, attachmentModalities) === fewest)
+  }
   const selectedOffer = selectLowestPricedNetworkServiceOffer(pool.map((candidate) => candidate.offer))
   return pool.find((candidate) => candidate.offer === selectedOffer)?.plan ?? null
 }
@@ -501,7 +537,15 @@ export function resolvePeerRoutePlan(
   explicitProvider: string | null,
   options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
-  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [] } = options
+  const {
+    serviceFilterMode = 'strict',
+    voice,
+    preferFreeRoutes = false,
+    requiredParameters = [],
+    attachmentModalities = [],
+    excludeOffers,
+    exactService = false,
+  } = options
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
     .filter((provider) => provider.length > 0)
@@ -572,6 +616,9 @@ export function resolvePeerRoutePlan(
         voice,
         preferFreeRoutes,
         requiredParameters,
+        attachmentModalities,
+        excludeOffers,
+        exactService,
       )
       if (exactPlan) return exactPlan
     }

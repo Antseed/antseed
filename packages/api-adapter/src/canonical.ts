@@ -258,11 +258,31 @@ function filterTargetMediaItem(item: CanonicalInputItem, allowed: ReadonlySet<st
     if (typeof item.output === 'string') return item;
     return { ...item, output: toolOutputFromParts(item.output.filter((part) => part.type === 'text' || allowed.has(part.type))) };
   }
-  if (item.type !== 'message' || allowed.has('pdf') || !item.content.some((part) => part.type === 'pdf')) return item;
+  if (item.type !== 'message' || allowed.has('pdf') || !hasDroppablePdf(item)) return item;
   if (item.content.some((part) => part.type !== 'pdf' && carriesContent(part))) {
     return { ...item, content: item.content.map((part) => (part.type === 'pdf' ? { type: 'text', text: '' } : part)) };
   }
-  return item.role === 'user' && item.sameMessageAsToolResult ? undefined : item;
+  return undefined;
+}
+
+/** A message whose PDF a target without `'pdf'` loses: one beside other content, or a tool result's turn fragment. */
+function hasDroppablePdf(item: Extract<CanonicalInputItem, { type: 'message' }>): boolean {
+  if (!item.content.some((part) => part.type === 'pdf')) return false;
+  if (item.content.some((part) => part.type !== 'pdf' && carriesContent(part))) return true;
+  return item.role === 'user' && item.sameMessageAsToolResult === true;
+}
+
+/** Attachment modalities (`'image'`, `'pdf'`) that `keepAcceptedTargetMedia` would drop if the target omits them. */
+export function canonicalAttachmentModalities(request: CanonicalLlmRequest): ('image' | 'pdf')[] {
+  const found = new Set<'image' | 'pdf'>();
+  for (const item of request.input) {
+    if (item.type === 'function_call_output' && typeof item.output !== 'string') {
+      for (const part of item.output) if (part.type !== 'text') found.add(part.type);
+    } else if (item.type === 'message' && hasDroppablePdf(item)) {
+      found.add('pdf');
+    }
+  }
+  return [...found];
 }
 
 /** Input breakpoints moved to the new indices of kept items; those of omitted items are dropped. */
@@ -313,6 +333,26 @@ function toolCallReplyIndices(input: readonly CanonicalInputItem[]): Map<number,
     }
   }
   return replyByCall;
+}
+
+/** The tool results still owed to the calls added since the last reset: input before the last of them is pending. */
+function trackToolReplies(input: readonly CanonicalInputItem[]): {
+  addCall(index: number): void;
+  isPendingAt(index: number): boolean;
+  reset(): void;
+} {
+  const replyByCall = toolCallReplyIndices(input);
+  let pendingUntil = -1;
+  return {
+    addCall(index) {
+      const replyIndex = replyByCall.get(index);
+      if (replyIndex !== undefined && replyIndex > pendingUntil) pendingUntil = replyIndex;
+    },
+    isPendingAt: (index) => index < pendingUntil,
+    reset() {
+      pendingUntil = -1;
+    },
+  };
 }
 
 export function renderCanonicalRequestToOpenAIChatBody(
@@ -367,15 +407,14 @@ export function renderCanonicalRequestToOpenAIChatBody(
   // before the last of those results waits until after them too.
   const resultMedia: CanonicalContentPart[] = [];
   const deferredMessages: Array<Record<string, unknown>> = [];
-  const replyByCall = toolCallReplyIndices(request.input);
-  let deferUntil = -1;
+  const toolReplies = trackToolReplies(request.input);
   let toolResultNumber = 0;
   const endToolReplies = (): void => {
     if (resultMedia.length > 0) messages.push({ role: 'user', content: renderCanonicalContentToOpenAIChat(resultMedia) });
     for (const message of deferredMessages) messages.push(message);
     resultMedia.length = 0;
     deferredMessages.length = 0;
-    deferUntil = -1;
+    toolReplies.reset();
     toolResultNumber = 0;
   };
 
@@ -400,7 +439,7 @@ export function renderCanonicalRequestToOpenAIChatBody(
         }
       }
       // A deferred message is moved after tool replies, so it keeps no cache marker.
-      const deferred = index < deferUntil;
+      const deferred = toolReplies.isPendingAt(index);
       if (!deferred) endToolReplies();
       const message: Record<string, unknown> = {
         role: item.role,
@@ -421,7 +460,6 @@ export function renderCanonicalRequestToOpenAIChatBody(
       continue;
     }
     if (item.type === 'function_call') {
-      const replyIndex = replyByCall.get(index);
       const toolCall = {
         id: item.id,
         type: 'function',
@@ -434,13 +472,13 @@ export function renderCanonicalRequestToOpenAIChatBody(
         && (options.groupAssistantToolCallsWithPreviousMessage || Array.isArray(previous.tool_calls))) {
         const toolCalls = Array.isArray(previous.tool_calls) ? previous.tool_calls : [];
         previous.tool_calls = [...toolCalls, toolCall];
-        if (replyIndex !== undefined && replyIndex > deferUntil) deferUntil = replyIndex;
+        toolReplies.addCall(index);
         addReasoningContent(previous, reasoningOf(item));
         markIfBreakpoint(previous, index);
         continue;
       }
       endToolReplies();
-      if (replyIndex !== undefined) deferUntil = replyIndex;
+      toolReplies.addCall(index);
       messages.push({
         role: 'assistant',
         content: options.toolCallContent !== undefined ? options.toolCallContent : '',
@@ -790,15 +828,14 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
   // Messages needs every tool result at the start of the user turn after its call, so other
   // content sent before the last of those results waits until after them. Assistant text sent
   // before the first result stays in the call's own turn.
-  const replyByCall = toolCallReplyIndices(request.input);
-  let deferUntil = -1;
+  const toolReplies = trackToolReplies(request.input);
   const deferredBlocks: Array<{ role: 'user' | 'assistant'; blocks: Array<Record<string, unknown>> }> = [];
   const flushDeferredBlocks = (): void => {
     for (const entry of deferredBlocks) {
       for (const block of entry.blocks) appendBlock(entry.role, block);
     }
     deferredBlocks.length = 0;
-    deferUntil = -1;
+    toolReplies.reset();
   };
   // A synthesized end-of-request marker goes on the last block sent, after any deferred content.
   const synthesized = breakpoints !== request.cacheBreakpoints;
@@ -807,7 +844,7 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
     if (item.type === 'message') {
       const joinsAssistantTurn = item.role === 'assistant' && messages.at(-1)?.role === 'assistant';
       if (!joinsAssistantTurn) {
-        if (index < deferUntil) {
+        if (toolReplies.isPendingAt(index)) {
           deferredBlocks.push({ role: item.role, blocks: renderCanonicalContentToAnthropic(item.content) });
           continue;
         }
@@ -816,8 +853,7 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
       for (const part of renderCanonicalContentToAnthropic(item.content)) appendBlock(item.role, part);
     } else if (item.type === 'function_call') {
       if (messages.at(-1)?.role !== 'assistant') flushDeferredBlocks();
-      const replyIndex = replyByCall.get(index);
-      if (replyIndex !== undefined && replyIndex > deferUntil) deferUntil = replyIndex;
+      toolReplies.addCall(index);
       appendBlock('assistant', {
         type: 'tool_use',
         id: item.id,
@@ -1093,13 +1129,7 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
 
       const role = msg.role === 'assistant' ? 'assistant' : 'user';
       const content = canonicalContentFromOpenAIResponses(msg.content);
-      // EasyInputMessage can omit type. Keep media-only user turns, but never insert an
-      // empty shorthand item between a function call and its result. Assistant turns
-      // render text only, so a media-only one would become an empty message.
-      if (type === '' && !(role === 'assistant'
-        ? content.some((part) => part.type === 'text' && isNonEmptyString(part.text))
-        : content.some(carriesContent))) continue;
-      if (type !== '' && type !== 'message' && !content.some((part) => part.type === 'text' && part.text.length > 0)) continue;
+      if (!shouldKeepResponsesMessage(type, role, content)) continue;
       const phase = role === 'assistant' ? normalizeResponseMessagePhase(msg.phase) : undefined;
       const turnReasoning = reasoning.take();
       request.input.push({ type: 'message', role, content, ...(phase ? { phase } : {}), ...(role === 'assistant' ? turnReasoning : {}) });
@@ -1463,6 +1493,19 @@ function isEmptyMessage(item: CanonicalInputItem | undefined): boolean {
   return item?.type === 'message' && !item.content.some(carriesContent);
 }
 
+/**
+ * Whether a Responses input item becomes a message. A typed `message` always does, and another typed item
+ * needs text. EasyInputMessage can omit type: a shorthand item with nothing in it would sit between a function
+ * call and its result, so a user turn needs content (media-only is fine) and an assistant turn, which renders
+ * text only, needs non-blank text.
+ */
+function shouldKeepResponsesMessage(type: string, role: 'user' | 'assistant', content: CanonicalContentPart[]): boolean {
+  if (type === 'message') return true;
+  if (type !== '') return content.some((part) => part.type === 'text' && part.text.length > 0);
+  if (role === 'assistant') return content.some((part) => part.type === 'text' && isNonEmptyString(part.text));
+  return content.some(carriesContent);
+}
+
 /** Blank text and an image without a source carry nothing. */
 function carriesContent(part: CanonicalContentPart): boolean {
   if (part.type === 'pdf') return isNonEmptyString(part.data);
@@ -1707,11 +1750,14 @@ function openAIPdf(part: Extract<CanonicalContentPart, { type: 'pdf' }>): { file
   return { filename, file_data: `data:application/pdf;base64,${part.data}` };
 }
 
-/** `data` is base64 already stripped of whitespace. */
-function canonicalPdf(data: string, filename: unknown): CanonicalContentPart | undefined {
-  if (data.length === 0) return undefined;
+/** `data` is non-empty base64 already stripped of whitespace. */
+function canonicalPdf(data: string, filename: unknown): CanonicalContentPart {
   const name = typeof filename === 'string' ? filename.trim() : '';
   return { type: 'pdf', data, ...(name.length > 0 ? { filename: name } : {}) };
+}
+
+function canonicalInlinePdf(inline: ReturnType<typeof normalizeInlineBase64>, filename: unknown): CanonicalContentPart | undefined {
+  return inline?.mediaType === 'application/pdf' ? canonicalPdf(inline.data, filename) : undefined;
 }
 
 /** The encoded `%PDF-` header. */
@@ -1720,10 +1766,7 @@ const RAW_PDF_BASE64_PREFIX = 'JVBERi0';
 function inlinePdfFromOpenAI(file: Record<string, unknown>): CanonicalContentPart | undefined {
   if (typeof file.file_data !== 'string') return undefined;
   const data = file.file_data.trim();
-  if (/^data:/i.test(data)) {
-    const inline = inlineBase64FromDataUrl(data);
-    return inline?.mediaType === 'application/pdf' ? canonicalPdf(inline.data, file.filename) : undefined;
-  }
+  if (/^data:/i.test(data)) return canonicalInlinePdf(inlineBase64FromDataUrl(data), file.filename);
   // Plain base64 has no media type. Check the encoded PDF header before treating it as a PDF.
   const raw = stripWhitespace(data);
   return raw.startsWith(RAW_PDF_BASE64_PREFIX) ? canonicalPdf(raw, file.filename) : undefined;
@@ -1747,8 +1790,7 @@ function anthropicContentParts(raw: unknown): CanonicalContentPart[] {
   if (block.type === 'document' && block.source && typeof block.source === 'object') {
     const source = block.source as Record<string, unknown>;
     if (source.type === 'base64') {
-      const inline = normalizeInlineBase64(source.media_type, source.data);
-      const pdf = inline?.mediaType === 'application/pdf' ? canonicalPdf(inline.data, block.title) : undefined;
+      const pdf = canonicalInlinePdf(normalizeInlineBase64(source.media_type, source.data), block.title);
       return pdf ? [pdf] : [];
     }
     if (source.type === 'content' && Array.isArray(source.content)) {

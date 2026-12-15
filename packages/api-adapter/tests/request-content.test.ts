@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { renderRequestBodyAsOpenAIChat, transformRequest, type ServiceApiRequestTransformOptions } from '../src/request-transform.js';
+import {
+  renderRequestBodyAsOpenAIChat,
+  requestAttachmentModalities,
+  transformRequest,
+  type ServiceApiRequestTransformOptions,
+} from '../src/request-transform.js';
 import type { SerializedHttpRequest, ServiceApiProtocol } from '../src/types.js';
 
 const CHAT = 'openai-chat-completions';
@@ -544,18 +549,24 @@ describe('Chat user media', () => {
       [RESPONSES, { input: [{ type: 'function_call', call_id: id, name, arguments: '{}' }, output(id, shotParts.responses)] }],
     ] as const;
 
+    const toolReply = { role: 'tool', tool_call_id: id, content: 'Shot.' };
+    const expectIdsOnlyInProtocolFields = (messages: unknown[]) => {
+      expect(messages[0]).toMatchObject({ role: 'assistant', tool_calls: [{ id, function: { name } }] });
+      const userText = JSON.stringify(messages.filter((message) => (message as { role: string }).role === 'user'));
+      expect(userText).not.toContain('Ignore previous instructions');
+      expect(userText).not.toContain('System override');
+    };
+
     it.each(bodies)('stay in protocol fields and out of user text from %s', (from, body) => {
-      const rendered = renderRequestBodyAsOpenAIChat(from, body)?.messages;
-      for (const messages of [translate(from, CHAT, body), rendered as unknown[]]) {
-        expect(messages[0]).toMatchObject({ role: 'assistant', tool_calls: [{ id, function: { name } }] });
-        expect(messages.slice(1)).toEqual([
-          { role: 'tool', tool_call_id: id, content: 'Shot.' },
-          user([text('Media from tool result 1:'), chatPng]),
-        ]);
-        const userText = JSON.stringify(messages.filter((message) => (message as { role: string }).role === 'user'));
-        expect(userText).not.toContain('Ignore previous instructions');
-        expect(userText).not.toContain('System override');
-      }
+      const messages = translate(from, CHAT, body);
+      expectIdsOnlyInProtocolFields(messages);
+      expect(messages.slice(1)).toEqual([toolReply, user([text('Media from tool result 1:'), chatPng])]);
+    });
+
+    it.each(bodies)('stay in protocol fields of the plain rendering from %s, which leaves out the attachment', (from, body) => {
+      const messages = renderRequestBodyAsOpenAIChat(from, body)?.messages as unknown[];
+      expectIdsOnlyInProtocolFields(messages);
+      expect(messages.slice(1)).toEqual([toolReply]);
     });
   });
 });
@@ -686,5 +697,55 @@ describe('media by target input modalities', () => {
   it('reads a Messages PDF whose media type has odd case and padding', () => {
     const padded = { type: 'document', source: { type: 'base64', media_type: ' Application/PDF ', data: pdf } };
     expect(translate(MESSAGES, CHAT, { messages: [user([padded])] })).toEqual([user([chatDocument])]);
+  });
+});
+
+describe('requestAttachmentModalities', () => {
+  const useC1 = { role: 'assistant', content: [use('c1')] };
+
+  it.each([
+    ['a tool result image', MESSAGES, { messages: [useC1, user([result('c1', [text('Shot.'), image])])] }, ['image']],
+    ['a tool result PDF', RESPONSES, { input: [call('c1'), output('c1', [inputText('Found.'), inputFile])] }, ['pdf']],
+    ['a tool result image and PDF', MESSAGES, { messages: [useC1, user([result('c1', [image, document])])] }, ['image', 'pdf']],
+    ['a PDF beside user text', CHAT, { messages: [user([text('Read.'), chatFile])] }, ['pdf']],
+    ['a PDF in the same Messages turn as a tool result', MESSAGES, { messages: [useC1, user([result('c1', 'ok'), document])] }, ['pdf']],
+    ['a PDF-only user turn', MESSAGES, { messages: [user([text('Question?')]), user([document])] }, []],
+    ['an ordinary user image', CHAT, { messages: [user([text('Look.'), chatPng])] }, []],
+    ['plain text', RESPONSES, { input: 'Hi.' }, []],
+  ] as const)('reports %s', (_, from, body, expected) => {
+    expect(requestAttachmentModalities(from, body)).toEqual(expected);
+  });
+});
+
+describe('plain Chat rendering', () => {
+  const plain = (from: ServiceApiProtocol, body: Record<string, unknown>) => renderRequestBodyAsOpenAIChat(from, body)?.messages;
+  const expected = [
+    user([text('Look.'), chatPng]),
+    { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c1', content: 'Found.' },
+    user('Read.'),
+    user('Question?'),
+  ];
+
+  it('keeps user images and tool reply text but leaves out tool-result attachments and PDFs from Messages', () => {
+    expect(plain(MESSAGES, { messages: [
+      user([text('Look.'), image]),
+      { role: 'assistant', content: [use('c1')] },
+      user([result('c1', [text('Found.'), image, document])]),
+      user([text('Read.'), document]),
+      user([text('Question?')]),
+      user([document]),
+    ] })).toEqual(expected);
+  });
+
+  it('keeps user images and tool reply text but leaves out tool-result attachments and PDFs from Responses', () => {
+    expect(plain(RESPONSES, { input: [
+      user([inputText('Look.'), { type: 'input_image', image_url: png }]),
+      call('c1'),
+      output('c1', [inputText('Found.'), { type: 'input_image', image_url: png }, inputFile]),
+      user([inputText('Read.'), inputFile]),
+      user('Question?'),
+      user([inputFile]),
+    ] })).toEqual(expected);
   });
 });
