@@ -98,6 +98,21 @@ describe('provider-openai plugin', () => {
     expect(provider.maxConcurrency).toBe(5);
   });
 
+  it('keeps the configured price of a service named __proto__, apart from the defaults', async () => {
+    const provider = await plugin.createProvider({
+      OPENAI_API_KEY: 'sk-test-key',
+      ANTSEED_ALLOWED_SERVICES: '__proto__,constructor',
+      ANTSEED_INPUT_USD_PER_MILLION: '3',
+      ANTSEED_OUTPUT_USD_PER_MILLION: '15',
+      ANTSEED_SERVICE_PRICING_JSON: '{"__proto__":{"inputUsdPerMillion":0.5,"outputUsdPerMillion":0.7}}',
+    });
+    const services = provider.pricing.services ?? {};
+    expect(Object.hasOwn(services, '__proto__')).toBe(true);
+    expect(services['__proto__']).toEqual({ inputUsdPerMillion: 0.5, outputUsdPerMillion: 0.7 });
+    expect(Object.hasOwn(services, 'constructor')).toBe(false);
+    expect(provider.pricing.defaults).toEqual({ inputUsdPerMillion: 3, outputUsdPerMillion: 15 });
+  });
+
   it('advertises and rewrites aliased image services correctly', async () => {
     const originalFetch = globalThis.fetch;
     const fetchMock = vi.fn().mockResolvedValue(

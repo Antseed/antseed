@@ -1899,8 +1899,11 @@ export class SellerRequestHandler {
     request: SerializedHttpRequest,
   ): ProviderTokenPricing {
     const requestedService = this._extractRequestedService(request);
-    if (requestedService) {
-      const servicePricing = provider.pricing.services?.[requestedService];
+    const services = provider.pricing.services;
+    // The map's own entry only: a service named `constructor` without a price of its own gets the defaults,
+    // not the map's inherited `Object` function.
+    if (requestedService && services && Object.hasOwn(services, requestedService)) {
+      const servicePricing = services[requestedService];
       if (servicePricing) {
         return servicePricing;
       }

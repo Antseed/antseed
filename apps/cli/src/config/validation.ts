@@ -191,7 +191,8 @@ function validateFallbackUpstreams(
       errors.push(`${fallbackPath}.services must list at least one service when provided`);
     }
     for (const [serviceId, serviceCfg] of Object.entries(fallback.services)) {
-      if (!(serviceId in providerCfg.services)) {
+      // Own entries only, so `constructor` is not a service unless the provider configures one.
+      if (!Object.hasOwn(providerCfg.services, serviceId)) {
         errors.push(`${fallbackPath}.services.${serviceId} is not a service of this provider`);
       }
       if (serviceCfg.upstreamModel !== undefined && serviceCfg.upstreamModel.length === 0) {

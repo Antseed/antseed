@@ -340,6 +340,10 @@ const plugin: AntseedProviderPlugin = {
           serviceApiProtocols,
           configuredCapabilities,
         )
+        // A service whose window is configured awaits only its output cap, which an injected cap leaves unfilled:
+        // nothing to read for it.
+        .filter((service) => !(injectsOutputCap(protocolsOf(service), bodyInject)
+          && configuredCapabilities && Object.hasOwn(configuredCapabilities, service) && configuredCapabilities[service]?.contextWindow !== undefined))
       : [];
     const fills = fillsReasoning || tokenLimitServices.length > 0;
     // Filled in place by `fillCapabilities`, so the provider holds the object even when the seller configured none.
@@ -390,7 +394,8 @@ const plugin: AntseedProviderPlugin = {
     });
     if (flavor !== 'venice') return baseProvider;
     // Venice lists each speech model's voices; announce them unless the seller listed its own.
-    const announceSpeechVoices = serviceCapabilities
+    // Nothing is read from an OpenRouter base URL, whatever flavor the seller set.
+    const announceSpeechVoices = serviceCapabilities && !onOpenRouter
       ? () => announceVeniceSpeechVoices(
           baseUrl,
           allowedServices,

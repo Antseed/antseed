@@ -169,7 +169,9 @@ export async function announceLocalReasoning(
 ): Promise<void> {
   const awaitingReasoning = servicesAwaitingReasoning(services, serviceApiProtocols, serviceCapabilities, OPENAI_LISTING_PROTOCOLS);
   const awaitingLimits = servicesAwaitingTokenLimits(services, serviceApiProtocols, serviceCapabilities);
-  if (awaitingReasoning.length === 0 && awaitingLimits.length === 0) return;
+  // OpenRouter publishes no levels a request can rely on, and its catalogue gives each model's largest window
+  // across its hosts: nothing it answers is read, so nothing is asked.
+  if ((awaitingReasoning.length === 0 && awaitingLimits.length === 0) || isOpenRouterUrl(baseUrl)) return;
   const base = baseUrl.replace(/\/+$/, '');
   const signal = AbortSignal.timeout(deadlineMs);
   const models = [...new Set([...awaitingReasoning, ...awaitingLimits].map(upstreamModelOf))];
@@ -186,8 +188,7 @@ export async function announceLocalReasoning(
   };
   await Promise.all(Array.from({ length: Math.min(PROBE_CONCURRENCY, models.length) }, probe));
   let listed: Map<string, UpstreamTokenLimits | null> | undefined;
-  // OpenRouter's catalogue gives each model's largest window across its hosts, so it is never read.
-  if (awaitingLimits.some((service) => unlisted.has(upstreamModelOf(service))) && !isOpenRouterUrl(base) && !signal.aborted) {
+  if (awaitingLimits.some((service) => unlisted.has(upstreamModelOf(service))) && !signal.aborted) {
     const answer = await listedTokenLimits(base, headers, fetchImpl, signal).catch(() => 'unread' as const);
     if (answer === 'unread') unread.add('/v1/models (read for token limits, as the server has neither /props nor /api/show)');
     else if (answer !== 'missing') listed = answer;

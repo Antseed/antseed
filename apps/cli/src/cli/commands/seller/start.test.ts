@@ -104,6 +104,22 @@ test('seller runtime keeps services named __proto__ and constructor as entries, 
   assert.deepEqual(Object.keys(json('ANTSEED_SERVICE_PRICING_JSON')), ['__proto__']);
 });
 
+test('seller runtime keeps a fallback service named __proto__, alone or beside another', () => {
+  for (const fallbackServices of ['{"__proto__":{}}', '{"__proto__":{"upstreamModel":"backup-p"},"other":{}}']) {
+    const config = configFromObject(JSON.parse(`{"seller":{"providers":{"inference":{"plugin":"openai","services":{"__proto__":{},"other":{},"primary":{}},
+      "fallbackUpstreams":[{"baseUrl":"https://backup.example","services":${fallbackServices}}]}}}}`));
+    const fallback = config.seller.providers['inference']!.fallbackUpstreams![0]!;
+    assert.ok(Object.hasOwn(fallback.services ?? {}, '__proto__'), fallbackServices);
+    const env = buildSellerPluginRuntimeEnv(config.seller, 'inference');
+    const [written] = JSON.parse(env['ANTSEED_FALLBACK_UPSTREAMS_JSON'] ?? '[]') as Array<{ services?: string[]; serviceAliasMap?: Record<string, string> }>;
+    assert.deepEqual(written?.services, Object.keys(JSON.parse(fallbackServices)), fallbackServices);
+    if (written?.serviceAliasMap) assert.deepEqual(Object.entries(written.serviceAliasMap), [['__proto__', 'backup-p']]);
+  }
+  // A fallback service the provider does not configure is refused, even one named like an inherited property.
+  assert.throws(() => configFromObject(JSON.parse(`{"seller":{"providers":{"inference":{"plugin":"openai","services":{"other":{}},
+    "fallbackUpstreams":[{"baseUrl":"https://backup.example","services":{"constructor":{}}}]}}}}`)), /services\.constructor is not a service of this provider/);
+});
+
 test('seller start runtime overrides are runtime-only and win over env/config', () => {
   const config = createDefaultConfig();
   config.seller.reserveFloor = 11;

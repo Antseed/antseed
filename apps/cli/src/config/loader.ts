@@ -164,7 +164,13 @@ function normalizeFallbackUpstreams(value: unknown): SellerFallbackUpstreamConfi
         const upstreamModel = isRecord(rawService) && typeof rawService['upstreamModel'] === 'string'
           ? rawService['upstreamModel'].trim()
           : undefined;
-        fallback.services[serviceId] = upstreamModel !== undefined ? { upstreamModel } : {};
+        // Defined, not assigned, so a service named `__proto__` stays a service instead of becoming the map's prototype.
+        Object.defineProperty(fallback.services, serviceId, {
+          value: upstreamModel !== undefined ? { upstreamModel } : {},
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
       }
     }
     return fallback;

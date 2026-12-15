@@ -1446,6 +1446,30 @@ describe('SellerRequestHandler payment pricing selection', () => {
     expect(pricing).toEqual({ inputUsdPerMillion: 0.05, outputUsdPerMillion: 0.1 });
   });
 
+  it('prices a service by its own entry: an unpriced constructor gets the defaults, a priced __proto__ its own price', () => {
+    // Parsed, as a plugin's pricing JSON is, so `__proto__` is the map's own entry.
+    const servicePricing = JSON.parse('{"__proto__":{"inputUsdPerMillion":0.5,"outputUsdPerMillion":0.7},"priced":{"inputUsdPerMillion":1,"outputUsdPerMillion":2}}');
+    const provider = makeProvider(3, 15, { name: 'openai', services: ['constructor', '__proto__', 'priced'], servicePricing });
+    const handler = makeSellerRequestHandler({
+      providers: [provider],
+      sellerPaymentManager: null,
+      sessionTracker: null,
+      channelsClient: null,
+      announcer: null,
+      emit: () => false,
+    });
+    const priceOf = (model: string) => handler.resolveProviderPricing(provider, {
+      requestId: `req-${model}`,
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({ model })),
+    });
+    expect(priceOf('constructor')).toEqual({ inputUsdPerMillion: 3, outputUsdPerMillion: 15 });
+    expect(priceOf('__proto__')).toEqual({ inputUsdPerMillion: 0.5, outputUsdPerMillion: 0.7 });
+    expect(priceOf('priced')).toEqual({ inputUsdPerMillion: 1, outputUsdPerMillion: 2 });
+  });
+
   it.each(['venice-video'] as const)('never replaces an explicitly selected %s provider that lost its service', (protocol) => {
     const recorded = makeProvider(0, 0, { name: 'recorded', services: ['other'] });
     const replacement = makeProvider(0, 0, { name: 'replacement', services: ['video-model'], serviceApiProtocols: { 'video-model': [protocol] } });

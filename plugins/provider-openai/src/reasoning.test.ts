@@ -581,6 +581,48 @@ describe('token limits from the upstream model listing', () => {
     expect(injectsOutputCap(undefined, { max_tokens: 1 })).toBe(false);
   });
 
+  it('reads nothing for a service whose only missing limit is an output cap the injection sets', async () => {
+    const fetchMock = mockFetch(() => json(limitsListing));
+    const provider = await startedProvider({
+      ...generic,
+      ANTSEED_ALLOWED_SERVICES: 'reasoner-c',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"reasoner-c":{"contextWindow":100000,"reasoning":false}}',
+      OPENAI_BODY_INJECT_JSON: '{"max_tokens":512}',
+    });
+    expect(provider.fillCapabilities).toBeUndefined();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(provider.serviceCapabilities?.['reasoner-c']).toEqual({ contextWindow: 100000, reasoning: false });
+  });
+
+  it('fills no limit for a fallback service named __proto__, alone or beside another', async () => {
+    mockFetch(() => json({ data: [{ id: '__proto__', context_length: 8192 }, { id: 'other', context_length: 8192 }, { id: 'primary', context_length: 8192 }] }));
+    for (const services of [['__proto__'], ['__proto__', 'other']]) {
+      const provider = await startedProvider({
+        ...generic,
+        ANTSEED_ALLOWED_SERVICES: '__proto__,other,primary',
+        ANTSEED_FALLBACK_UPSTREAMS_JSON: JSON.stringify([{ baseUrl: 'https://backup.example', services }]),
+      });
+      const caps = provider.serviceCapabilities ?? {};
+      expect(Object.hasOwn(caps, '__proto__'), services.join()).toBe(false);
+      expect(caps.primary, services.join()).toEqual({ contextWindow: 8192 });
+      expect(Object.hasOwn(caps, 'other'), services.join()).toBe(services.length === 1);
+    }
+  });
+
+  it('reads nothing at all on an OpenRouter base URL with Venice flavor, for text and speech services', async () => {
+    const fetchMock = mockFetch(() => json(limitsListing));
+    const provider = await plugin.createProvider({
+      OPENAI_API_KEY: 'sk-test-key',
+      OPENAI_BASE_URL: 'https://openrouter.ai/api',
+      OPENAI_PROVIDER_FLAVOR: 'venice',
+      ANTSEED_ALLOWED_SERVICES: 'groq-style,tts-1',
+    });
+    expect(provider.serviceApiProtocols?.['tts-1']).toEqual(['openai-audio-speech']);
+    await provider.init?.();
+    await provider.fillCapabilities?.();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('reads no catalogue on an OpenRouter base URL, whatever the flavor', async () => {
     const fetchMock = mockFetch(() => json(limitsListing));
     for (const flavor of ['venice', 'generic']) {

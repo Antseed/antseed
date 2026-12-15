@@ -367,12 +367,14 @@ describe('token limits from a local server', () => {
     }
   });
 
-  it('never reads a catalogue on an OpenRouter base URL', async () => {
-    const fetchMock = mockServer({ models: () => json({ data: [{ id: 'example', context_length: 1_000_000 }] }) });
+  it('reads nothing at all on an OpenRouter base URL', async () => {
+    const fetchMock = mockServer({ props: () => json(llamaProps), show: () => json(ollamaShow), models: () => json({ data: [{ id: 'example', context_length: 1_000_000 }] }) });
     const provider = await startedProvider({ LOCAL_LLM_BASE_URL: 'https://openrouter.ai/api', ANTSEED_ALLOWED_SERVICES: 'example' });
-    expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).not.toContain('/api/v1/models');
-    expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).not.toContain('/v1/models');
-    expect(provider.serviceCapabilities?.example).toBeUndefined();
+    expect(provider.fillCapabilities).toBeUndefined();
+    expect(provider.serviceCapabilities).toBeUndefined();
+    // Called directly too, the read asks nothing.
+    await announceLocalReasoning('https://openrouter.ai/api', {}, ['example'], { example: ['openai-chat-completions'] }, {}, (s) => s, fetchMock as unknown as typeof fetch);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('reads vLLM\'s or SGLang\'s /v1/models once, when the server has neither endpoint', async () => {

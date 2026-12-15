@@ -41,11 +41,12 @@ export function parseServicePricingJson(raw: string | undefined): Provider['pric
     if (cached != null && (typeof cached !== 'number' || !Number.isFinite(cached) || cached < 0)) {
       throw new Error(`Service pricing for "${service}" cachedInputUsdPerMillion must be a non-negative number`);
     }
-    out[service] = {
+    // An own entry, so a service named `__proto__` keeps its price instead of becoming the map's prototype.
+    setOwnEntry(out, service, {
       inputUsdPerMillion: input,
       outputUsdPerMillion: output,
       ...(typeof cached === 'number' ? { cachedInputUsdPerMillion: cached } : {}),
-    };
+    });
   }
 
   return Object.keys(out).length > 0 ? out : undefined;
@@ -82,10 +83,10 @@ export function parseServiceUnitBillingModelsJson(raw: string | undefined, key =
       if (errors.length > 0) {
         throw new Error(`${key}.${service}.${protocol}: ${errors.join('; ')}`);
       }
-      out[service] = {
-        ...(out[service] ?? {}),
+      setOwnEntry(out, service, {
+        ...(Object.hasOwn(out, service) ? out[service] : {}),
         [protocol]: normalized,
-      } as ServiceUnitBillingModelsV1[string];
+      } as ServiceUnitBillingModelsV1[string]);
     }
   }
 
