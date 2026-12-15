@@ -30,6 +30,7 @@ import {
   faultCodeOf,
   isModelRouteCoolingDown,
   isModelRouteEligible,
+  isModelRoutePeerAllowed,
   modelRouteReputationScore,
   modelRouteTotalPrice,
   normalizedModelReputationScore,
@@ -128,6 +129,7 @@ import {
   findExactAdvertisedServiceOffer,
   findAdvertisedServiceProtocols,
   findFailingServiceOffers,
+  findMatchingServiceRoutePlans,
   getExplicitProviderOverride,
   getExplicitPeerIdOverride,
   isOfferFreeByPrice,
@@ -2133,6 +2135,8 @@ export class BuyerProxy {
     affinityKey?: string | null
     /** The buyer's open-channel sellers, when the caller plans many models and read them once. */
     openChannels?: () => Set<string> | null
+    /** Judge these routes, several per peer, instead of one planned route per model peer (refusal diagnosis). */
+    diagnosticRoutes?: ReadonlyArray<{ peer: PeerInfo; plan: PeerProtocolRoutePlan }>
   }) {
     const { modelPeers, modelPlans, request, shape, requestProtocol, requestedService, explicitProvider, requiredParameters } = input
     const policyRouter = this._node.router as BuyerPolicyRouter | null | undefined
@@ -2158,12 +2162,15 @@ export class BuyerProxy {
       }
       return cached
     }
-    for (const peer of modelPeers) {
+    const routes = input.diagnosticRoutes ?? modelPeers.map((peer) => ({
+      peer,
       // Selection fills `modelPlans` whenever the request's API is known; this fallback runs only for an unknown API or a direct caller passing an empty map.
-      const plan = modelPlans.get(peer.peerId)
+      plan: modelPlans.get(peer.peerId)
         ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, {
           voice, preferFreeRoutes: freeOnlyPlan, requiredParameters,
-        })
+        }),
+    }))
+    for (const { peer, plan } of routes) {
       if (!plan?.serviceId) continue
       const offer = findExactAdvertisedServiceOffer(peer, plan.provider, plan.serviceId)
       if (!offer) continue
@@ -2210,8 +2217,25 @@ export class BuyerProxy {
       })
     }
     const now = this._now()
-    const preferCachedPricing = routeCandidates.some((candidate) => candidate.hasCachedInputPricing)
-    const ranked = routeCandidates.map((candidate) => {
+    const routingPreferences = this._routingPreferences
+    // A peer's other offers are judged here too, so one the gateway's policy or the buyer's peer lists rule out
+    // must not set the cached-price preference that lowers the effective trust of an offer they allow.
+    const comparable = input.diagnosticRoutes
+      ? routeCandidates.filter((candidate) => {
+        const reasons: string[] = []
+        if (requestPolicy && effectivePolicy) {
+          const includeFreeOnlyPricing = isFreeOnlyPolicy(requestPolicy)
+          reasons.push(...policyExclusionReasons(requestPolicy, this._policyFacts(candidate.peer, candidate.offer, { includeFreeOnlyPricing, targetProtocol: candidate.targetProtocol })))
+          if (includeFreeOnlyPricing && candidate.nativeBillingReason) reasons.push(candidate.nativeBillingReason)
+        }
+        if (routingPreferences && !isModelRoutePeerAllowed(candidate.peerId, routingPreferences)) reasons.push(buyerConfigReason('outside buyer peer lists'))
+        if (reasons.length === 0) return true
+        verdicts.get(candidate.peerId)?.reasons.push(...reasons)
+        return false
+      })
+      : routeCandidates
+    const preferCachedPricing = comparable.some((candidate) => candidate.hasCachedInputPricing)
+    const ranked = comparable.map((candidate) => {
       const health = this._peerHealth.get(candidate.peer.peerId)
       const isFree = modelRouteTotalPrice(candidate) === 0
       return {
@@ -2229,7 +2253,6 @@ export class BuyerProxy {
       }
     })
     let candidates: typeof ranked
-    const routingPreferences = this._routingPreferences
     const advanceRotation = input.deterministic !== true
     if (requestPolicy && effectivePolicy) {
       // Exclusions from the merged chain, reported per level: the gateway's
@@ -3651,6 +3674,11 @@ export class BuyerProxy {
     return this._cachedPeers
   }
 
+  /** A routed request no destination can take natively: 503 while initial discovery may still find one, else the refusal. */
+  private _routerTranslationFailure(protocol: ServiceApiProtocol | null, refusal: UntranslatableRequest): DispatchFailure {
+    return this._initialDiscoveryRunning() ? this._discoveryInProgressFailure(null) : nativeOnlyFailure(protocol, refusal)
+  }
+
   private _discoveryInProgressFailure(requestedService: string | null): DispatchFailure {
     const seconds = Math.max(1, Math.round((Date.now() - this._startedAtMs) / 1000))
     const what = requestedService ? `no usable seller of "${requestedService}" found yet` : 'no sellers found yet'
@@ -5035,6 +5063,10 @@ export class BuyerProxy {
       res.setHeader(ROUTER_SERVICE_HEADER, selection.service.serviceId)
     }
     const requestProtocol = detectRequestServiceApiProtocol(request)
+    const translationCheck = createRequestTranslationChecker(requestProtocol, request)
+    // Every discovery wait of this request shares one budget.
+    const discoveryDeadline = Date.now() + this._initialDiscoveryWaitMs
+    const discovering = this._initialDiscoveryRunning()
     let recommendations: RouteRecommendation[]
     try {
       const client = this._modelRoutingClient
@@ -5046,28 +5078,30 @@ export class BuyerProxy {
         (policyRequest, peer, target) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer, target)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
-        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), allowedModels: selection.allowedModels }))
+        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), allowedModels: selection.allowedModels, translationCheck }))
       let selected = selectCandidates(peers)
-      // A seller that speaks the request's own API may still be found while initial discovery runs.
-      if (!selected.candidates.length && selected.refused.length && this._initialDiscoveryRunning()) {
-        peers = await this._waitForInitialDiscovery((found) => selectCandidates(found).candidates.length > 0, signal)
-        if (signal.aborted) return
+      // Reads the peers discovery found (at once if it has ended), then selects again. False when the request is over.
+      const waitAndReselect = async (accepts: (found: PeerInfo[]) => boolean): Promise<boolean> => {
+        peers = await this._waitForInitialDiscovery(accepts, signal, discoveryDeadline)
+        if (signal.aborted) return false
         // The router itself may have joined during the wait, so its own policy check runs again.
         const routerRefusal = this._routerRefusal(selection, requestPolicy, peers)
         if (routerRefusal) {
           log(`Routing service refused after discovery wait: ${routerRefusal.error.message}`)
           sendJson(res, 403, routerRefusal)
-          return
+          return false
         }
         selected = selectCandidates(peers)
+        return true
       }
-      const { candidates, refused } = selected
+      // A seller that speaks the request's own API may still be found while initial discovery runs.
+      if (!selected.candidates.length && selected.refused.length && discovering) {
+        if (!await waitAndReselect((found) => selectCandidates(found).candidates.length > 0)) return
+      }
       // A request no allowed destination can take natively is refused before the router is checked or paid.
-      const upfrontRefusal = candidates.length ? null : refused[0]?.refusal
+      const upfrontRefusal = selected.candidates.length ? null : selected.refused[0]?.refusal
       if (upfrontRefusal) {
-        writeDispatchFailure(res, this._initialDiscoveryRunning()
-          ? this._discoveryInProgressFailure(null)
-          : nativeOnlyFailure(requestProtocol, upfrontRefusal))
+        writeDispatchFailure(res, this._routerTranslationFailure(requestProtocol, upfrontRefusal))
         return
       }
       // The router reads the whole conversation, so "TEE sellers only" holds it to a passing TEE check too.
@@ -5080,8 +5114,8 @@ export class BuyerProxy {
         if (!outcome.ok) throw new Error(`Routing service failed its TEE check (${outcome.reason ?? 'failed'})`)
         routerBinding = outcome.boundTo
       }
-      recommendations = await executeRouterSelection({
-        node: this._node, client, request, peers, candidates, refused,
+      const rank = (rankPeers: PeerInfo[], ranked: typeof selected) => executeRouterSelection({
+        node: this._node, client, request, peers: rankPeers, candidates: ranked.candidates, refused: ranked.refused,
         conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
         freeOnly: isFreeOnlyPolicy(requestPolicy),
         ...(request.headers[BUYER_IDENTITY_HEADER] ? { buyerIdentity: request.headers[BUYER_IDENTITY_HEADER] } : {}),
@@ -5092,6 +5126,20 @@ export class BuyerProxy {
           if (conversationId) this._trackRequestConversation(requestId, conversationId, context.trackedRequestIds, { purpose: 'routing' })
         },
       })
+      try {
+        recommendations = await rank(peers, selected)
+      } catch (error) {
+        // The router lists only refused destinations: if discovery ran, wait once, within the same budget, for
+        // a native seller it can rank (one that joined meanwhile counts), then rank again (its model list is cached).
+        if (!(error instanceof NoEligibleCandidatesError) || !error.refusal || !error.canRank || !discovering) throw error
+        const canRank = error.canRank
+        if (!await waitAndReselect((found) => selectCandidates(found).candidates.some(canRank))) return
+        if (!selected.candidates.some(canRank)) {
+          writeDispatchFailure(res, this._routerTranslationFailure(requestProtocol, error.refusal))
+          return
+        }
+        recommendations = await rank(peers, selected)
+      }
     } catch (error) {
       // Report routing failures rather than silently choosing a model for the user.
       const message = error instanceof Error ? error.message : String(error)
@@ -5101,9 +5149,7 @@ export class BuyerProxy {
       }
       // The router could rank only destinations the request cannot be translated for.
       if (error instanceof NoEligibleCandidatesError && error.refusal) {
-        writeDispatchFailure(res, this._initialDiscoveryRunning()
-          ? this._discoveryInProgressFailure(null)
-          : nativeOnlyFailure(requestProtocol, error.refusal))
+        writeDispatchFailure(res, this._routerTranslationFailure(requestProtocol, error.refusal))
         return
       }
       writeDispatchFailure(res, error instanceof NoEligibleCandidatesError
@@ -5503,7 +5549,11 @@ export class BuyerProxy {
       // stay on one seller so its prompt cache keeps paying off.
       const affinityKey = routingConversationKey ?? promptCacheKey(serializedReq)
       const shape = requestShape(serializedReq)
-      const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false) => this._planModelRoutes({
+      const planRoutes = (
+        selection: CandidatePeerRouteSelection,
+        deterministic = false,
+        diagnosticRoutes?: ReadonlyArray<{ peer: PeerInfo; plan: PeerProtocolRoutePlan }>,
+      ) => this._planModelRoutes({
         modelPeers: selection.candidatePeers,
         modelPlans: selection.routePlanByPeerId,
         request: serializedReq,
@@ -5516,6 +5566,7 @@ export class BuyerProxy {
         preferredPeerId: preferredConversationPeerId,
         affinityKey,
         ...(deterministic ? { deterministic } : {}),
+        ...(diagnosticRoutes ? { diagnosticRoutes } : {}),
       })
       let plan = planRoutes(selection)
       if (plan.candidates.length === 0 && this._initialDiscoveryRunning()) {
@@ -5585,12 +5636,16 @@ export class BuyerProxy {
           }))
         }
         // A policy or capability exclusion of a usable route keeps its original diagnosis.
-        let unguardedExcludedByPolicy = false
+        let hasCompatibleOffer = false
         if (!capabilityRequired) {
-          // Only routes the policy would take, were the request translatable, can explain a refusal.
-          const unguardedPlan = planRoutes(selectModelPeers(discoveredPeers, false), true)
-          // Only sellers judged on a matching offer count; a peer without one adds no verdict.
-          unguardedExcludedByPolicy = unguardedPlan.verdicts.length > 0 && unguardedPlan.candidates.length === 0
+          // Only routes the policy would take, were the request translatable, can explain a refusal. Each
+          // matching offer is judged, so a peer's cheapest offer cannot stand in for one the policy would take.
+          const unguardedPlan = requestProtocol
+            ? planRoutes({ candidatePeers: [], routePlanByPeerId: new Map() }, true,
+              findMatchingServiceRoutePlans(discoveredPeers, requestProtocol, requestedService, explicitProvider))
+            : planRoutes(selectModelPeers(discoveredPeers, false), true)
+          // A matching offer, allowed or not, proves the model is served over a compatible API.
+          hasCompatibleOffer = unguardedPlan.verdicts.length > 0
           // Refused only when translation rules out every such route.
           const refusals = unguardedPlan.candidates.map((candidate) => candidate.targetProtocol ? translationCheck(candidate.targetProtocol) : null)
           const refusal = refusals.every(Boolean) ? refusals[0] ?? null : null
@@ -5605,7 +5660,7 @@ export class BuyerProxy {
         // The model exists on the network but only behind an API this
         // request does not speak (e.g. a decision model asked via chat).
         // Say so instead of claiming nobody serves it.
-        const advertisedProtocols = capabilityRequired || unguardedExcludedByPolicy ? [] : findAdvertisedServiceProtocols(discoveredPeers, requestedService)
+        const advertisedProtocols = capabilityRequired || hasCompatibleOffer ? [] : findAdvertisedServiceProtocols(discoveredPeers, requestedService)
         if (advertisedProtocols.length > 0 && (!requestProtocol || !advertisedProtocols.includes(requestProtocol))) {
           const hint = advertisedProtocols.includes('typesafe-systemone')
             ? ` "${requestedService}" is a decision model; call POST /v1/systemone.`

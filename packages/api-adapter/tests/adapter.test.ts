@@ -398,7 +398,7 @@ describe('prompt cache breakpoints', () => {
   it('marks the tools when an anthropic seller gets no system prompt', () => {
     const transformed = transformRequest(responsesRequest({
       model: 'gpt-5',
-      tools: [{ type: 'function', name: 'write', description: long, parameters: { type: 'object' } }],
+      tools: [{ type: 'function', name: 'write', description: long, parameters: { type: 'object' }, strict: false }],
       input: [{ role: 'user', content: [{ type: 'input_text', text: long }] }],
     }), { from: 'openai-responses', to: 'anthropic-messages' });
 
@@ -2421,7 +2421,7 @@ describe('transformRequest responses to chat', () => {
           },
           { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Continue.' }] },
         ],
-        tools: [{ type: 'function', name: 'exec_command', parameters: { type: 'object' } }],
+        tools: [{ type: 'function', name: 'exec_command', parameters: { type: 'object' }, strict: false }],
       })),
     });
 
@@ -2434,7 +2434,7 @@ describe('transformRequest responses to chat', () => {
   });
 
   it('converts Responses API flat tools to Chat Completions nested format', () => {
-    const responsesTools = [{ type: 'function', name: 'search', description: 'Search the web', parameters: { type: 'object' } }];
+    const responsesTools = [{ type: 'function', name: 'search', description: 'Search the web', parameters: { type: 'object' }, strict: false }];
     const request = makeResponsesRequest({
       body: new TextEncoder().encode(JSON.stringify({
         model: 'gpt-4.1',
@@ -2492,7 +2492,7 @@ describe('transformRequest responses to chat', () => {
       body: new TextEncoder().encode(JSON.stringify({
         model: 'gpt-4.1',
         input: 'test',
-        tools: [{ type: 'function', name: 'search', parameters: { type: 'object' } }],
+        tools: [{ type: 'function', name: 'search', parameters: { type: 'object' }, strict: false }],
         tool_choice: { type: 'function', name: 'search' },
       })),
     });
@@ -2680,7 +2680,7 @@ describe('transformRequest responses to anthropic', () => {
         stop: ['END'],
         metadata: { trace: 'abc' },
         user: 'user-123',
-        tools: [{ type: 'function', name: 'search', parameters: { type: 'object' } }],
+        tools: [{ type: 'function', name: 'search', parameters: { type: 'object' }, strict: false }],
         tool_choice: { type: 'function', name: 'search' },
       })),
     }), { from: 'openai-responses', to: 'anthropic-messages' });

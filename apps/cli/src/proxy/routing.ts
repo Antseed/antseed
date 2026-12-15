@@ -454,6 +454,44 @@ export function selectOfferProtocol(
   return selectTargetProtocolForRequest(requestProtocol, supportedProtocols, canTranslateTo)
 }
 
+/** Every offer of the requested model these providers of one peer have, each with the API it would receive. */
+function compatibleServiceOffers(
+  peer: PeerInfo,
+  providers: readonly string[],
+  requestProtocol: ServiceApiProtocol,
+  requestedService: string,
+  includeFailing: boolean,
+  canTranslateTo?: (target: ServiceApiProtocol) => boolean,
+): Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> {
+  const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
+  for (const provider of providers) {
+    for (const offer of findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)) {
+      const selection = selectOfferProtocol(requestProtocol, offer, canTranslateTo)
+      if (selection) compatible.push({ offer, plan: { provider, selection, serviceId: offer.serviceId } })
+    }
+  }
+  return compatible
+}
+
+/**
+ * Every healthy offer of the requested model, one route each, translatable or not: unlike route
+ * planning, which keeps one offer per peer, this lets each offer explain why automatic routing refused it.
+ */
+export function findMatchingServiceRoutePlans(
+  peers: PeerInfo[],
+  requestProtocol: ServiceApiProtocol,
+  requestedService: string,
+  explicitProvider: string | null,
+): Array<{ peer: PeerInfo; plan: PeerProtocolRoutePlan }> {
+  if (!requestedService.trim()) return []
+  return peers.flatMap((peer) => {
+    const providers = [...new Set(peer.providers.map((provider) => provider.trim().toLowerCase()).filter((provider) => provider.length > 0))]
+    if (explicitProvider && !providers.includes(explicitProvider)) return []
+    return compatibleServiceOffers(peer, explicitProvider ? [explicitProvider] : providers, requestProtocol, requestedService, false)
+      .map(({ plan }) => ({ peer, plan }))
+  })
+}
+
 function selectAdvertisedServiceByProtocol(
   peer: PeerInfo,
   candidates: string[],
@@ -465,18 +503,7 @@ function selectAdvertisedServiceByProtocol(
   requiredParameters: readonly string[],
   canTranslateTo: (target: ServiceApiProtocol) => boolean,
 ): PeerProtocolRoutePlan | null {
-  const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
-  for (const provider of candidates) {
-    const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
-    for (const offer of offers) {
-      const selection = selectOfferProtocol(requestProtocol, offer, canTranslateTo)
-      if (!selection) continue
-      compatible.push({
-        offer,
-        plan: { provider, selection, serviceId: offer.serviceId },
-      })
-    }
-  }
+  const compatible = compatibleServiceOffers(peer, candidates, requestProtocol, requestedService, includeFailing, canTranslateTo)
   // A speech request goes to the cheapest provider that offers its voice. When
   // none does, the cheapest provider is still planned, so routing can tell the
   // caller which voices are on offer instead of claiming the model is missing.

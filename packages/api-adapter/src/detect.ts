@@ -5,7 +5,7 @@ const ANTHROPIC_PROVIDER_NAMES = new Set(['anthropic', 'claude-code', 'claude-oa
 const OPENAI_CHAT_PROVIDER_NAMES = new Set(['openai', 'local-llm']);
 const OPENAI_RESPONSES_PROVIDER_NAMES = new Set(['openai-responses']);
 const TYPESAFE_PROVIDER_NAMES = new Set(['typesafe']);
-const STANDARD_ADAPTER_FALLBACKS: Partial<Record<ServiceApiProtocol, ServiceApiProtocol[]>> = {
+const STANDARD_ADAPTER_FALLBACKS: Record<TranslatedProtocol, readonly TranslatedProtocol[]> = {
   'anthropic-messages': ['openai-chat-completions', 'openai-responses'],
   'openai-chat-completions': ['openai-responses', 'anthropic-messages'],
   'openai-responses': ['openai-chat-completions', 'anthropic-messages'],
@@ -97,8 +97,8 @@ export function selectTargetProtocolForRequest(
     return { targetProtocol: requestProtocol, requiresTransform: false };
   }
 
-  const fallbackProtocols = STANDARD_ADAPTER_FALLBACKS[requestProtocol] ?? [];
-  for (const targetProtocol of fallbackProtocols) {
+  if (!isTranslatedProtocol(requestProtocol)) return null;
+  for (const targetProtocol of STANDARD_ADAPTER_FALLBACKS[requestProtocol]) {
     if (supportedProtocols.includes(targetProtocol) && (!canTranslateTo || canTranslateTo(targetProtocol))) {
       return { targetProtocol, requiresTransform: true };
     }

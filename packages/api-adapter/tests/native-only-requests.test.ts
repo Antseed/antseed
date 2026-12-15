@@ -37,7 +37,9 @@ const inlinePdfDocument = { type: 'document', source: { type: 'base64', media_ty
 const image = { type: 'image', source: { type: 'url', url: 'https://example.com/picture.png' } };
 const searchResult = { type: 'search_result', source: 'https://example.com', title: 'Example', content: [{ type: 'text', text: 'fact' }] };
 const refusal = { type: 'refusal', refusal: 'cannot comply' };
-const fn = { type: 'function', name: 'read', parameters: { type: 'object' } };
+/** Responses defaults `strict` to true, so a tool meant to translate says `strict: false`. */
+const fn = { type: 'function', name: 'read', parameters: { type: 'object' }, strict: false };
+const defaultStrictFn = { type: 'function', name: 'read', parameters: { type: 'object' } };
 const chatFn = { type: 'function', function: { name: 'read', parameters: { type: 'object' } } };
 const schema = { type: 'json_schema', json_schema: { name: 'answer', schema: { type: 'object' } } };
 const messagesFn = { name: 'read', input_schema: { type: 'object' } };
@@ -374,20 +376,154 @@ describe('native-only requests', () => {
     }
   });
 
-  it('sends translated tools to Responses as `strict: false`, with optional properties unchanged', () => {
+  it('sends Chat and Messages tools to Responses as `strict: false`, with optional properties unchanged', () => {
     const parameters = { type: 'object', properties: { path: { type: 'string' }, limit: { type: 'integer' } }, required: ['path'] };
     for (const strict of [{}, { strict: false }]) {
       for (const [from, tool] of [
         [chat, { type: 'function', function: { name: 'read', parameters, ...strict } }],
         [messages, { name: 'read', input_schema: parameters, ...strict }],
       ] as const) {
+        expect(untranslatableRequest(from, responses, request(from, { tools: [tool] }))).toBeNull();
         expect(translate(from, { tools: [tool] }, responses).tools).toEqual([{ type: 'function', name: 'read', parameters, strict: false }]);
       }
-      // Omitted `strict` on Responses is best effort, so Chat and Messages may take the tool.
+    }
+  });
+
+  it('translates a Responses tool to Chat and Messages only when it says `strict: false`', () => {
+    const parameters = { type: 'object', properties: { path: { type: 'string' }, limit: { type: 'integer' } }, required: ['path'] };
+    for (const to of [chat, messages] as const) {
+      expect(JSON.stringify(translate(responses, { tools: [{ ...fn, parameters }] }, to).tools)).toContain(JSON.stringify(parameters));
+      expect(untranslatableRequest(responses, to, request(responses, { tools: [{ ...defaultStrictFn, parameters }] }))).toMatchObject({ param: 'tools' });
+    }
+  });
+
+  it('keeps a Responses tool with no `strict: false` on Responses, since Responses makes it strict', () => {
+    const closed = {
+      type: 'object', properties: { mode: { type: 'string', enum: ['read', 'write'] } }, required: ['mode'], additionalProperties: false,
+    };
+    const open = { type: 'object', properties: { path: { type: 'string' }, limit: { type: 'integer' } }, required: ['path'] };
+    for (const fields of [
+      { tools: [{ ...defaultStrictFn, parameters: closed }], tool_choice: { type: 'function', name: 'read' }, parallel_tool_calls: false },
+      { tools: [{ ...defaultStrictFn, parameters: open }] },
+      { tools: [{ type: 'function', name: 'read' }] },
+      { tools: [{ ...defaultStrictFn, strict: null }] },
+    ]) {
+      const req = request(responses, fields);
+      expect(untranslatableRequest(responses, responses, req)).toBeNull();
+      expect(transformRequest(req, { from: responses, to: responses })?.request).toBe(req);
       for (const to of [chat, messages] as const) {
-        expect(JSON.stringify(translate(responses, { tools: [{ ...fn, parameters, ...strict }] }, to).tools)).toContain(JSON.stringify(parameters));
+        expect(untranslatableRequest(responses, to, req), `${JSON.stringify(fields)} toward ${to}`).toMatchObject({ code: 'native_protocol_required', param: 'tools' });
+        expect(transformRequest(req, { from: responses, to })).toBeNull();
       }
     }
+  });
+
+  it('translates a default-strict Responses tool the model may not call', () => {
+    const write = { ...defaultStrictFn, name: 'write' };
+    for (const fields of [
+      { tools: [defaultStrictFn], tool_choice: 'none' },
+      { tools: [write, fn], tool_choice: { type: 'function', name: 'read' } },
+    ]) {
+      for (const to of [chat, messages] as const) {
+        expect(untranslatableRequest(responses, to, request(responses, fields)), `${JSON.stringify(fields)} toward ${to}`).toBeNull();
+        expect(transformRequest(request(responses, fields), { from: responses, to })).not.toBeNull();
+      }
+    }
+  });
+
+  describe('image detail', () => {
+    const url = 'https://example.com/picture.png';
+    const dataUrl = 'data:image/png;base64,iVBORw0KGgo=';
+    const responsesImage = (image: string, detail?: string) => ({ type: 'input_image', image_url: image, ...(detail === undefined ? {} : { detail }) });
+    const chatImage = (image: string, detail?: string) => ({ type: 'image_url', image_url: { url: image, ...(detail === undefined ? {} : { detail }) } });
+    const chatInputImage = (image: string, detail?: string) => ({ ...responsesImage(image, detail) });
+    const responsesTurns = (part: Record<string, unknown>) => [
+      [{ type: 'message', role: 'user', content: [part] }],
+      user([part]),
+    ];
+
+    it('keeps an explicit detail between Chat and Responses', () => {
+      for (const detail of ['high', 'low', 'auto']) {
+        for (const image of [url, dataUrl]) {
+          for (const input of responsesTurns(responsesImage(image, detail))) {
+            expect(untranslatableRequest(responses, chat, request(responses, { input }))).toBeNull();
+            expect(translate(responses, { input }, chat).messages).toEqual([{ role: 'user', content: [chatImage(image, detail)] }]);
+          }
+          for (const part of [chatImage(image, detail), chatInputImage(image, detail)]) {
+            const fields = { messages: user([part]) };
+            expect(untranslatableRequest(chat, responses, request(chat, fields))).toBeNull();
+            expect(translate(chat, fields, responses).input).toEqual([{ type: 'message', role: 'user', content: [responsesImage(image, detail)] }]);
+          }
+        }
+      }
+    });
+
+    it('keeps a `low` or `high` detail off Anthropic Messages, which has no detail', () => {
+      for (const detail of ['high', 'low']) {
+        for (const input of responsesTurns(responsesImage(url, detail))) {
+          expect(untranslatableRequest(responses, messages, request(responses, { input }))).toMatchObject({ code: 'native_protocol_required', param: 'input' });
+          expect(transformRequest(request(responses, { input }), { from: responses, to: messages })).toBeNull();
+        }
+        for (const part of [chatImage(url, detail), chatInputImage(url, detail)]) {
+          const fields = { messages: user([part]) };
+          expect(untranslatableRequest(chat, messages, request(chat, fields))).toMatchObject({ code: 'native_protocol_required', param: 'messages' });
+          expect(transformRequest(request(chat, fields), { from: chat, to: messages })).toBeNull();
+        }
+      }
+    });
+
+    it('sends an `auto` or omitted detail to Anthropic Messages', () => {
+      for (const detail of ['auto', undefined, '']) {
+        for (const input of responsesTurns(responsesImage(url, detail))) {
+          expect(untranslatableRequest(responses, messages, request(responses, { input }))).toBeNull();
+          expect(JSON.stringify(translate(responses, { input }, messages).messages)).toContain(JSON.stringify(image));
+        }
+        expect(untranslatableRequest(chat, messages, request(chat, { messages: user([chatImage(url, detail)]) }))).toBeNull();
+      }
+      expect(untranslatableRequest(chat, messages, request(chat, { messages: user([{ type: 'image_url', image_url: { url, detail: null } }]) }))).toBeNull();
+    });
+
+    it('keeps a detail no other API knows on its original API', () => {
+      for (const detail of ['original', 'ultra']) {
+        for (const input of responsesTurns(responsesImage(url, detail))) {
+          const req = request(responses, { input });
+          expect(transformRequest(req, { from: responses, to: responses })?.request).toBe(req);
+          for (const to of [chat, messages] as const) {
+            expect(untranslatableRequest(responses, to, req), `${detail} toward ${to}`).toMatchObject({ code: 'native_protocol_required', param: 'input' });
+            expect(transformRequest(req, { from: responses, to })).toBeNull();
+          }
+        }
+        for (const to of [responses, messages] as const) {
+          expect(untranslatableRequest(chat, to, request(chat, { messages: user([chatImage(url, detail)]) }))).toMatchObject({ param: 'messages' });
+        }
+      }
+    });
+
+    it('finds the strictest detail in a later image', () => {
+      const input = (first: string, second: string) => user([responsesImage(url, first), { type: 'input_text', text: 'compare' }, responsesImage(dataUrl, second)]);
+      expect(untranslatableRequest(responses, messages, request(responses, { input: input('auto', 'high') }))).toMatchObject({ param: 'input' });
+      expect(untranslatableRequest(responses, chat, request(responses, { input: input('auto', 'high') }))).toBeNull();
+      for (const first of ['auto', 'high']) {
+        for (const to of [chat, messages] as const) {
+          expect(untranslatableRequest(responses, to, request(responses, { input: input(first, 'original') })), `${first} then original toward ${to}`)
+            .toMatchObject({ param: 'input' });
+        }
+      }
+      const later = [...user([chatImage(url, 'high')]), { role: 'assistant', content: 'ok' }, ...user([chatImage(url, 'original')])];
+      expect(untranslatableRequest(chat, responses, request(chat, { messages: later }))).toMatchObject({ param: 'messages' });
+    });
+
+    it('reads the request once and gives each target its own verdict', () => {
+      const req = request(responses, { input: user([responsesImage(url, 'high')]) });
+      for (const order of [[chat, messages, chat], [messages, chat, messages]] as const) {
+        let reads = 0;
+        const check = createRequestTranslationChecker(responses, { path: req.path, method: req.method, get body() { reads++; return req.body; } });
+        for (const to of order) {
+          expect(check(to)).toEqual(to === messages ? expect.objectContaining({ code: 'native_protocol_required', param: 'input' }) : null);
+        }
+        expect(reads).toBe(1);
+      }
+    });
   });
 
   it('opts a request translated to Responses out of storage, and sends Chat no `store`', () => {

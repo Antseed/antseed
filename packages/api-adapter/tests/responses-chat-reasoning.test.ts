@@ -206,7 +206,7 @@ describe('chat reasoning in a translated buffered Responses answer', () => {
 });
 
 const responsesBody = (input: unknown[], extra: Record<string, unknown> = {}): Record<string, unknown> =>
-  ({ model: 'example-model', input, tools: [{ type: 'function', name: 'run', parameters: { type: 'object' } }], ...extra });
+  ({ model: 'example-model', input, tools: [{ type: 'function', name: 'run', parameters: { type: 'object' }, strict: false }], ...extra });
 
 const responsesRequest = (body: Record<string, unknown>) => ({
   requestId: 'r',

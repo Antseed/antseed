@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { DEFAULT_MODEL_ROUTING_PREFERENCES, type PeerInfo, type SerializedHttpRequest } from '@antseed/node'
+import { DEFAULT_MODEL_ROUTING_PREFERENCES, type PeerInfo, type RouterModelEntry, type SerializedHttpRequest } from '@antseed/node'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { RouterCannotRankError } from '@antseed/router-core'
 import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, resolveRouterRecommendations, RoutingModelsCache } from './router-execution.js'
@@ -414,14 +414,13 @@ test('only a translated seller inside the model allow list explains a refusal', 
 })
 
 /** The refusal `executeRouterSelection` reports, given the router's catalog; it never buys a ranking. */
-async function catalogRefusal(peers: PeerInfo[], models: Array<Record<string, unknown>>) {
+async function catalogRefusal(peers: PeerInfo[], models: RouterModelEntry[]) {
   const { candidates, refused } = diagnose(peers)
   let ranked = 0
-  const client: ModelRoutingClientApi = { listModels: async () => models as never, selectRoute: async () => { ranked += 1; return [] } }
+  const client: ModelRoutingClientApi = { listModels: async () => models, selectRoute: async () => { ranked += 1; return [] } }
   const error = await executeRouterSelection({
     node: unusedNode, client, request: nativeOnly, peers, candidates, refused, conversationKey: null,
     selection: routerSelection, signal: new AbortController().signal,
-    modelsCache: { get: async () => models, invalidate: () => {} } as unknown as RoutingModelsCache,
   }).then(() => null, (failure: unknown) => failure)
   assert.ok(error instanceof NoEligibleCandidatesError)
   assert.equal(ranked, 0)
@@ -476,4 +475,49 @@ test('a cheaper native alias the buyer excludes does not hide its seller\'s tran
     { allowedModels: [{ provider: 'openai', serviceId: 'glm-5.3' }] },
     { allowsPeer: (_request: SerializedHttpRequest, _peer: PeerInfo, target: string | null) => target !== 'openai-responses' },
   ]) assert.deepEqual(serviceIds(diagnose([seller], options)), [[], [[seller.peerId, 'glm-5.3', 'previous_response_id']]])
+})
+
+/** A seller of one model over one API, advertising a cached-input price when `cached` is set. */
+const sellerOf = (id: string, serviceId: string, protocol: string, cached?: number) => ({
+  ...peer, peerId: id.repeat(40) as PeerInfo['peerId'],
+  providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: {
+    [serviceId]: { inputUsdPerMillion: 1, outputUsdPerMillion: 2, ...(cached === undefined ? {} : { cachedInputUsdPerMillion: cached }) },
+  } } },
+  providerServiceApiProtocols: { openai: { services: { [serviceId]: [protocol] } } },
+}) as PeerInfo
+const trusted = { preferences: DEFAULT_MODEL_ROUTING_PREFERENCES }
+
+test('a cached price only a refused seller advertises does not lower a native seller\'s trust', () => {
+  const cachedChat = sellerOf('c', 'model-c', 'openai-chat-completions', 0.1)
+  for (const peers of [[nativePeer, cachedChat], [cachedChat, nativePeer]]) {
+    const found = diagnose(peers, trusted)
+    assert.deepEqual(found.candidates.map(candidate => candidate.peerId), [nativePeer.peerId])
+    assert.deepEqual(refusedParams(found), [[cachedChat.peerId, 'model-c', 'previous_response_id']])
+  }
+})
+
+test('a cached price of a seller the buyer excludes does not lower a native seller\'s trust', () => {
+  const cachedNative = sellerOf('c', 'model-c', 'openai-responses', 0.1)
+  for (const peers of [[nativePeer, cachedNative], [cachedNative, nativePeer]]) {
+    for (const options of [
+      { allowsPeer: (_request: SerializedHttpRequest, candidate: PeerInfo) => candidate.peerId !== cachedNative.peerId },
+      { preferences: { ...DEFAULT_MODEL_ROUTING_PREFERENCES, blockedPeerIds: [cachedNative.peerId] } },
+      { preferences: { ...DEFAULT_MODEL_ROUTING_PREFERENCES, allowedPeerIds: [nativePeer.peerId] } },
+      { allowedModels: [{ provider: 'openai', serviceId: 'model-n' }] },
+    ]) {
+      const found = diagnose(peers, { ...trusted, ...options })
+      assert.deepEqual(found.candidates.map(candidate => candidate.peerId), [nativePeer.peerId])
+    }
+    // A native seller the buyer would rank still lowers an uncached paid seller below the minimum.
+    assert.deepEqual(diagnose(peers, trusted).candidates.map(candidate => candidate.peerId), [cachedNative.peerId])
+  }
+})
+
+test('a refused seller without a cached price explains nothing when another refused seller has one', () => {
+  const cachedChat = sellerOf('c', 'model-c', 'openai-chat-completions', 0.1)
+  for (const peers of [[peer, cachedChat], [cachedChat, peer]]) {
+    const found = diagnose(peers, trusted)
+    assert.deepEqual(found.candidates, [])
+    assert.deepEqual(refusedParams(found), [[cachedChat.peerId, 'model-c', 'previous_response_id']])
+  }
 })

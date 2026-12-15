@@ -80,12 +80,14 @@ function hasNativeOnlyContent(from: ServiceApiProtocol, conversation: unknown): 
 }
 
 /**
- * No renderer carries `strict: true`, so a translated seller could break the schema. An omitted `strict`
- * promises nothing to keep: OpenAI documents it on Responses as best effort (strict mode when the schema
- * allows it, otherwise non-strict function calling). Toward Responses every tool is sent `strict: false`.
+ * No renderer carries `strict: true`, so a translated seller could break the schema. Responses defaults
+ * `strict` to true and tries strict mode unless the tool says `strict: false`, so an omitted or null
+ * `strict` counts as strict there. Chat and Messages default to non-strict. Toward Responses every tool
+ * is sent `strict: false`.
  */
 function isStrictTool(from: ServiceApiProtocol, tool: Fields): boolean {
-  return from === 'openai-chat-completions' ? record(tool.function) && tool.function.strict === true : tool.strict === true;
+  if (from === 'openai-chat-completions') return record(tool.function) && tool.function.strict === true;
+  return from === 'openai-responses' ? tool.strict !== false : tool.strict === true;
 }
 
 /** The function a named tool choice selects, in the source API's spelling; null for any other choice. */
@@ -146,7 +148,7 @@ function outputRestriction(from: ServiceApiProtocol, body: Fields): string | nul
   return null;
 }
 
-/** Every rule applies to every cross-protocol target: no translation on this branch carries any of them. */
+/** Every rule here applies to every cross-protocol target; only an image's `detail` depends on the target. */
 function unsupportedParameter(from: ServiceApiProtocol, body: Fields): string | null {
   const messages = from === 'anthropic-messages';
   const responses = from === 'openai-responses';
@@ -192,15 +194,44 @@ function unsupportedParameter(from: ServiceApiProtocol, body: Fields): string | 
   return toolRestriction(from, body) ?? outputRestriction(from, body);
 }
 
+/**
+ * The strongest explicit image `detail` in an OpenAI conversation: `auto` translates everywhere, `low` and
+ * `high` only between the OpenAI APIs (Messages has no detail), and any other value nowhere.
+ */
+function imageDetailScope(from: ServiceApiProtocol, conversation: unknown): 'all' | 'messages' | null {
+  if (from === 'anthropic-messages') return null;
+  let scope: 'messages' | null = null;
+  for (const item of records(conversation)) {
+    for (const part of records(item.content)) {
+      const detail = part.type === 'input_image' ? part.detail
+        : from === 'openai-chat-completions' && part.type === 'image_url' && record(part.image_url) ? part.image_url.detail : null;
+      if (typeof detail !== 'string' || detail === '' || detail === 'auto') continue;
+      if (detail !== 'low' && detail !== 'high') return 'all';
+      scope = 'messages';
+    }
+  }
+  return scope;
+}
+
 type SourceRequest = Pick<SerializedHttpRequest, 'path' | 'method' | 'body'>;
 
-/** What no target can preserve of the request: its path, then its method, then a body field. */
-function inspectUntranslatableSource(from: TranslatedProtocol, request: SourceRequest, body?: Fields | null): string | null {
+/** What no target can preserve (`param`), and what only Anthropic Messages cannot (`messagesParam`). */
+interface SourceVerdict {
+  param: string | null;
+  messagesParam: string | null;
+}
+
+/** Judges the request's path, then its method, then its body fields. */
+function inspectUntranslatableSource(from: TranslatedProtocol, request: SourceRequest, body?: Fields | null): SourceVerdict {
   // Only the generation endpoint itself translates; a subresource (`/compact`, `/count_tokens`, an id) never does.
-  if (request.path.split('?')[0]?.replace(/\/+$/, '').toLowerCase() !== GENERATION_PATHS[from]) return 'path';
-  if (request.method.toUpperCase() !== 'POST') return 'method';
+  if (request.path.split('?')[0]?.replace(/\/+$/, '').toLowerCase() !== GENERATION_PATHS[from]) return { param: 'path', messagesParam: null };
+  if (request.method.toUpperCase() !== 'POST') return { param: 'method', messagesParam: null };
   const fields = body === undefined ? parseJsonObject(request.body) : body;
-  return fields && unsupportedParameter(from, fields);
+  const param = fields && unsupportedParameter(from, fields);
+  if (!fields || param) return { param, messagesParam: null };
+  const conversation = from === 'openai-responses' ? 'input' : 'messages';
+  const detail = imageDetailScope(from, fields[conversation]);
+  return { param: detail === 'all' ? conversation : null, messagesParam: detail === 'messages' ? conversation : null };
 }
 
 /** Judges one request for one target. Pass the parsed body when the caller already has it. */
@@ -222,10 +253,11 @@ export function createRequestTranslationChecker(
   request: SourceRequest,
   body?: Fields | null,
 ): (target: ServiceApiProtocol) => UntranslatableRequest | null {
-  let param: string | null | undefined;
+  let verdict: SourceVerdict | undefined;
   return (target) => {
     if (!from || from === target || !isTranslatedProtocol(from) || !isTranslatedProtocol(target)) return null;
-    if (param === undefined) param = inspectUntranslatableSource(from, request, body);
+    verdict ??= inspectUntranslatableSource(from, request, body);
+    const param = verdict.param ?? (target === 'anthropic-messages' ? verdict.messagesParam : null);
     return param ? {
       code: 'native_protocol_required', param,
       message: `The ${target} API cannot preserve this request’s ${param}. Choose a seller that supports ${from}.`,

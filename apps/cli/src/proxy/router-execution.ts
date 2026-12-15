@@ -1,7 +1,7 @@
 import { QueryClient } from '@tanstack/query-core'
-import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest } from '@antseed/node'
+import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isModelRoutePeerAllowed, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest } from '@antseed/node'
 import { createRequestTranslationChecker, detectRequestServiceApiProtocol, type ServiceApiProtocol, type UntranslatableRequest } from './service-api-adapter.js'
-import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan, selectOfferProtocol, type PeerProtocolRoutePlan } from './routing.js'
+import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan, selectOfferProtocol, type PeerProtocolRoutePlan, type RoutePlanOptions } from './routing.js'
 import { overrideRoutedModelInBody, withProviderHeader } from './request-utils.js'
 import type { RoutingSelection, RoutingServiceTarget } from '@antseed/node'
 import { candidatePricing, InvalidRouterOptionsError, RouterCannotRankError, routerModelResolver, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
@@ -73,10 +73,14 @@ export function eligibleRouterCandidates(
   requiredParameters: readonly string[],
   preferences: ModelRoutingPreferences | null,
   allowsPeer: (request: SerializedHttpRequest, peer: PeerInfo, target: ServiceApiProtocol | null) => boolean,
-  options: { preferFreeRoutes?: boolean; allowedModels?: AllowedRouterModels } = {},
+  options: {
+    preferFreeRoutes?: boolean; allowedModels?: AllowedRouterModels
+    /** The request's translation checker, when the caller already made one. */
+    translationCheck?: RoutePlanOptions['translationCheck']
+  } = {},
 ): { candidates: ExecutionCandidate[]; refused: RefusedRouterCandidate[] } {
   const protocol = detectRequestServiceApiProtocol(request)
-  const translationCheck = createRequestTranslationChecker(protocol, request)
+  const translationCheck = options.translationCheck ?? createRequestTranslationChecker(protocol, request)
   const explicitProvider = getExplicitProviderOverride(request)
   const preferFreeRoutes = options.preferFreeRoutes === true
   // A seller may advertise one model under several names (`glm-5.3`, `glm-5-3`, `z-ai-glm-5-3`)
@@ -98,10 +102,9 @@ export function eligibleRouterCandidates(
       return narrowed ? [narrowed] : []
     })
     : rawOffers
-  // As in automatic routing, a missing cached-input price lowers a seller's effective reputation
-  // only when some seller of the same request does advertise one.
-  const preferCachedPricing = offers.some(offer => offer.type === 'text' && offer.cachedInputUsdPerMillion !== undefined)
-  /** The destination a plan yields, or null when the allow list, parameters, price, policy or preferences exclude it. */
+  // The body rewritten for the last service: an offer is planned twice, and a seller's aliases come together.
+  let lastRewrite: { serviceId: string; result: ReturnType<typeof overrideRoutedModelInBody> } | null = null
+  /** The destination a plan yields, or null when the allow list, parameters, price, policy or peer lists exclude it. Trust is judged later. */
   const candidateFor = (peer: PeerInfo, offer: (typeof offers)[number], plan: PeerProtocolRoutePlan): ExecutionCandidate | null => {
     const { serviceId } = plan
     if (!serviceId) return null
@@ -114,25 +117,17 @@ export function eligibleRouterCandidates(
       ? narrowOfferToFreeProtocols(peer, selectedRaw)
       : selectedRaw
     if (!selectedOffer || selectedOffer.inputUsdPerMillion === undefined || selectedOffer.outputUsdPerMillion === undefined) return null
-    const rewritten = overrideRoutedModelInBody(request.body, request.headers, serviceId)
+    if (lastRewrite?.serviceId !== serviceId) lastRewrite = { serviceId, result: overrideRoutedModelInBody(request.body, request.headers, serviceId) }
+    const rewritten = lastRewrite.result
     // Check peer policy against the model/provider we would actually send, not the automatic alias.
     const policyRequest = withProviderHeader({ ...request, body: rewritten.body, headers: rewritten.headers }, offer.provider)
     if (!allowsPeer(policyRequest, peer, plan.selection?.targetProtocol ?? protocol)) return null
-    const candidate = {
+    if (preferences && !isModelRoutePeerAllowed(peer.peerId, preferences)) return null
+    return {
       peer, peerId: peer.peerId, provider: offer.provider, serviceId,
       inputUsdPerMillion: selectedOffer.inputUsdPerMillion, outputUsdPerMillion: selectedOffer.outputUsdPerMillion,
       ...(selectedOffer.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: selectedOffer.cachedInputUsdPerMillion } : {}),
     }
-    const effectiveReputationScore = effectiveModelReputationScore(
-      normalizedModelReputationScore(peer),
-      selectedOffer.cachedInputUsdPerMillion !== undefined,
-      preferCachedPricing,
-      selectedOffer.inputUsdPerMillion === 0 && selectedOffer.outputUsdPerMillion === 0,
-      // The verdict of the service the request is sent to, not of the alias that resolved to it.
-      hasLiveDiffVerdict(peer, serviceId),
-    )
-    if (preferences && !isModelRouteEligible({ ...candidate, effectiveReputationScore }, preferences)) return null
-    return candidate
   }
   for (const offer of offers) {
     // Keep only available, priced text services compatible with the request and required parameters.
@@ -150,7 +145,29 @@ export function eligibleRouterCandidates(
     const blocked = candidateFor(peer, offer, { provider: offer.provider, selection, serviceId: offer.serviceId })
     if (blocked) keep(refusedByKey, { ...blocked, refusal })
   }
-  return { candidates: [...candidatesByKey.values()], refused: [...refusedByKey.values()] }
+  const candidates = [...candidatesByKey.values()]
+  const refused = [...refusedByKey.values()]
+  // As in automatic routing, a missing cached-input price lowers a seller's effective reputation only when
+  // a destination of the same request does advertise one: one that can serve it, or for a refusal, could.
+  const hasCachedPrice = (candidate: ExecutionCandidate) => candidate.cachedInputUsdPerMillion !== undefined
+  const preferCachedPricing = candidates.some(hasCachedPrice)
+  const preferCachedIfTranslatable = preferCachedPricing || refused.some(hasCachedPrice)
+  const passesTrust = (candidate: ExecutionCandidate, preferCached: boolean): boolean => {
+    if (!preferences) return true
+    const effectiveReputationScore = effectiveModelReputationScore(
+      normalizedModelReputationScore(candidate.peer),
+      hasCachedPrice(candidate),
+      preferCached,
+      candidate.inputUsdPerMillion === 0 && candidate.outputUsdPerMillion === 0,
+      // The verdict of the service the request is sent to, not of the alias that resolved to it.
+      hasLiveDiffVerdict(candidate.peer, candidate.serviceId),
+    )
+    return isModelRouteEligible({ ...candidate, effectiveReputationScore }, preferences)
+  }
+  return {
+    candidates: candidates.filter(candidate => passesTrust(candidate, preferCachedPricing)),
+    refused: refused.filter(candidate => passesTrust(candidate, preferCachedIfTranslatable)),
+  }
 }
 
 function routeCandidatePrice(candidate: Pick<RouteCandidate, 'inputUsdPerMillion' | 'outputUsdPerMillion'>): number {
@@ -247,7 +264,8 @@ export async function executeRouterSelection(args: {
         isAllowedRouterModel(allowedModels, candidate.provider, candidate.serviceId)
         && routerModel(candidate.serviceId, candidatePricing(candidate)),
       )?.refusal ?? null
-      throw new NoEligibleCandidatesError('None of the allowed models can be ranked by this router.', refusal)
+      throw new NoEligibleCandidatesError('None of the allowed models can be ranked by this router.', refusal,
+        refusal ? candidate => Boolean(routerModel(candidate.serviceId, candidatePricing(candidate))) : undefined)
     }
     const routes = await untilAborted(signal, client.selectRoute(request, peers, {
       signal, conversationKey, candidates, routingService,
@@ -296,10 +314,15 @@ export async function executeRouterSelection(args: {
 
 /**
  * No candidate is left to rank once the buyer's, the key's and the router's model limits apply; nothing was paid.
- * `refusal` says why when a destination the router could rank was refused for translation.
+ * `refusal` says why when a destination the router could rank was refused for translation, and `canRank`
+ * then says whether the router lists a destination (a seller found later) within its price limits.
  */
 export class NoEligibleCandidatesError extends Error {
-  constructor(message: string, readonly refusal: UntranslatableRequest | null = null) {
+  constructor(
+    message: string,
+    readonly refusal: UntranslatableRequest | null = null,
+    readonly canRank?: (candidate: RouteCandidate) => boolean,
+  ) {
     super(message)
   }
 }
