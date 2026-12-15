@@ -4,6 +4,7 @@ import { DEFAULT_MODEL_ROUTING_PREFERENCES, type PeerInfo, type SerializedHttpRe
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { RouterCannotRankError } from '@antseed/router-core'
 import { eligibleRouterCandidates, executeRouterSelection, requestForRecommendation, resolveRouterRecommendations, RoutingModelsCache } from './router-execution.js'
+import { createSchemaProblemLookup } from './routing.js'
 
 const peer = {
   peerId: 'a'.repeat(40) as PeerInfo['peerId'], providers: ['openai'], lastSeen: Date.now(), reputationScore: 90,
@@ -239,10 +240,19 @@ test('candidate construction enforces buyer restrictions and required parameters
 test('candidate construction drops a seller whose translation would refuse the request schema', () => {
   const messagesPeer = { ...peer, providerServiceApiProtocols: { openai: { services: { 'model-a': ['anthropic-messages'] } } } } as PeerInfo
   const requestBody = { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }], response_format: { type: 'json_object' } }
+  const schemaProblemFor = createSchemaProblemLookup('openai-chat-completions', requestBody)
+  const problems: string[] = []
+  const onSchemaProblem = (problem: { param: string }) => { problems.push(problem.param) }
   assert.equal(eligibleRouterCandidates(request, [messagesPeer], [], null, () => true).length, 1)
-  assert.equal(eligibleRouterCandidates(request, [messagesPeer], [], null, () => true, { requestBody }).length, 0)
+  assert.equal(eligibleRouterCandidates(request, [messagesPeer], [], null, () => true, { schemaProblemFor, onSchemaProblem }).length, 0)
+  assert.deepEqual(problems, ['response_format'])
+  // An offer the buyer's policy or the model allow list rules out reports nothing.
+  eligibleRouterCandidates(request, [messagesPeer], [], null, () => false, { schemaProblemFor, onSchemaProblem })
+  eligibleRouterCandidates(request, [messagesPeer], [], null, () => true, { schemaProblemFor, onSchemaProblem, allowedModels: [{ provider: 'openai', serviceId: 'model-z' }] })
+  assert.deepEqual(problems, ['response_format'])
   // A seller that speaks the request's own protocol takes it natively.
-  assert.equal(eligibleRouterCandidates(request, [peer], [], null, () => true, { requestBody }).length, 1)
+  assert.equal(eligibleRouterCandidates(request, [peer], [], null, () => true, { schemaProblemFor, onSchemaProblem }).length, 1)
+  assert.deepEqual(problems, ['response_format'])
 })
 
 test('candidate construction applies buyer routing preferences like automatic routing', () => {

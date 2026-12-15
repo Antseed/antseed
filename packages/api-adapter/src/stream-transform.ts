@@ -4,6 +4,7 @@ import {
   anthropicStopReason,
   anthropicStopReasonToCanonical,
   createChatStreamParser,
+  emitResponsesContentDone,
   encodeSseEvents,
   extractErrorMessage,
   extractReportedUsage,
@@ -37,6 +38,8 @@ export interface ServiceApiStreamTransformOptions {
   fallbackModel?: string | null;
   /** The client takes the model's reasoning (see `includeReasoning` on transformRequest). */
   includeReasoning?: boolean;
+  /** The client asked for JSON output (see `structuredOutput` on transformRequest). */
+  structuredOutput?: boolean;
 }
 
 interface CanonicalStreamToolCall {
@@ -77,6 +80,7 @@ type CanonicalStreamRenderer = (options: StreamTransformInternals) => ProtocolSt
 interface StreamTransformInternals {
   fallbackModel: string | null;
   includeReasoning: boolean;
+  structuredOutput: boolean;
 }
 
 interface ProtocolStreamNormalizer {
@@ -123,6 +127,7 @@ export function createStreamingAdapter(
   const internals = {
     fallbackModel: options.fallbackModel ?? null,
     includeReasoning: options.includeReasoning === true,
+    structuredOutput: options.structuredOutput === true,
   };
   const normalizer = createNormalizer(internals);
   const renderer = createRenderer(internals);
@@ -255,6 +260,23 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
   // Thoughts of a later thinking block start on a new line, as a buffered answer joins them.
   let thoughtsSent = false;
   let newThinkingBlock = false;
+  // Messages names a refusal only by its stop reason, after the refused text. For a JSON client the
+  // text waits for it, so refusal prose never reaches the answer the client parses.
+  let holdText = options.structuredOutput;
+  let heldTextStarted = false;
+  const heldText: string[] = [];
+
+  const releaseText = (emitted: CanonicalStreamEvent[], refused: boolean): void => {
+    if (!holdText) return;
+    holdText = false;
+    if (refused) {
+      for (const delta of heldText) if (delta.length > 0) emitted.push({ type: 'refusal_delta', delta });
+    } else {
+      if (heldTextStarted) emitted.push({ type: 'text_start' });
+      for (const delta of heldText) emitted.push({ type: 'text_delta', delta });
+    }
+    heldText.length = 0;
+  };
 
   const toolIndexForBlock = (blockIndex: number): number => {
     const existing = toolBlockIndexes.get(blockIndex);
@@ -322,11 +344,14 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
             : {};
           if (block.type === 'text') {
             emitStart(emitted);
-            emitted.push({ type: 'text_start' });
+            if (holdText) heldTextStarted = true;
+            else emitted.push({ type: 'text_start' });
           }
           if (block.type === 'thinking') newThinkingBlock = thoughtsSent;
           if (block.type === 'tool_use') {
             emitStart(emitted);
+            // Text with tool calls is never a refusal.
+            releaseText(emitted, false);
             const blockIndex = typeof data.index === 'number' ? data.index : 0;
             const index = toolIndexForBlock(blockIndex);
             const id = typeof block.id === 'string' ? block.id : `call_${index + 1}`;
@@ -344,7 +369,8 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
             : {};
           if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
             emitStart(emitted);
-            if (delta.thinking.length > 0) {
+            // Thinking after held text would jump ahead of it: dropped, as it is once text is out.
+            if (delta.thinking.length > 0 && !heldText.some((text) => text.length > 0)) {
               emitted.push({ type: 'reasoning_delta', delta: newThinkingBlock ? `\n${delta.thinking}` : delta.thinking });
               thoughtsSent = true;
               newThinkingBlock = false;
@@ -353,11 +379,13 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           }
           if (delta.type === 'text_delta' && typeof delta.text === 'string') {
             emitStart(emitted);
-            emitted.push({ type: 'text_delta', delta: delta.text });
+            if (holdText) heldText.push(delta.text);
+            else emitted.push({ type: 'text_delta', delta: delta.text });
             continue;
           }
           if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
             emitStart(emitted);
+            releaseText(emitted, false);
             const blockIndex = typeof data.index === 'number' ? data.index : 0;
             const index = toolIndexForBlock(blockIndex);
             const existing = toolCalls.get(index) ?? { index, id: `call_${index + 1}`, name: 'tool', arguments: '' };
@@ -382,6 +410,8 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           // A stream may send more than one message_delta. The first stop reason stands; later ones only update usage.
           if (finishReason === null) {
             finishReason = anthropicStopReasonToCanonical(delta.stop_reason);
+            // A usage-only message_delta names no stop reason: held text waits for one.
+            if (finishReason !== null) releaseText(emitted, delta.stop_reason === 'refusal');
           }
           // Some Anthropic-compatible upstreams report input and cache reads only here, not in message_start.
           const reported = usageFields(data.usage);
@@ -394,6 +424,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
 
         if (type === 'message_stop') {
           emitStart(emitted);
+          releaseText(emitted, false);
           emitted.push(responseDone());
         }
       }
@@ -932,10 +963,9 @@ const RESPONSES_ERROR_CODES = new Map([
 function createResponsesStreamRenderer(options: StreamTransformInternals): ProtocolStreamRenderer {
   let sequenceNumber = 0;
   let responseCreated = false;
-  let outputStarted = false;
   let textBuffer = '';
   let refusalBuffer = '';
-  // The message's content parts, in content_index order.
+  // The message's content parts, in content_index order: the message is open once it has one.
   const contentKinds: Array<'output_text' | 'refusal'> = [];
   // Reasoning the model writes before its answer: the first output item, streamed as it comes
   // (a long think would otherwise leave the client's stream silent) and closed when the answer starts.
@@ -948,8 +978,8 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   const createdAt = Math.floor(Date.now() / 1000);
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
   const closedToolCalls = new Set<number>();
-  // The item the answer opened or wrote to last, its text or a tool call's index: where a cut at a limit fell.
-  let lastWritten: 'text' | number | null = null;
+  // The item the answer opened or wrote to last, its message or a tool call's index: where a cut at a limit fell.
+  let lastWritten: 'message' | number | null = null;
   // Each output item takes the next output_index when it first appears, whatever the order: reasoning,
   // the message and each tool call. A tool call can start before the text.
   let nextOutputIndex = 0;
@@ -997,10 +1027,10 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   const answerItems = (ending: ReturnType<typeof openAIResponsesEnding>): Array<{ index: number; item: AnswerItem }> => {
     const phase = toolCalls.size > 0 ? { phase: 'commentary' as const } : {};
     const items: Array<{ index: number; item: AnswerItem }> = [];
-    if (outputStarted) {
+    if (contentKinds.length > 0) {
       items.push({
         index: getMessageOutputIndex(),
-        item: { type: 'message', id: getMessageId(), role: 'assistant', status: openAIResponsesItemStatus(ending, lastWritten === 'text'), content: contentKinds.map(contentPart), ...phase },
+        item: { type: 'message', id: getMessageId(), role: 'assistant', status: openAIResponsesItemStatus(ending, lastWritten === 'message'), content: contentKinds.map(contentPart), ...phase },
       });
     }
     for (const toolCall of sortedToolCalls(toolCalls)) {
@@ -1068,8 +1098,9 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   const ensureContentPart = (emitted: Array<{ event?: string; data: unknown | string }>, kind: 'output_text' | 'refusal'): number => {
     ensureResponseCreated(emitted, null);
     const msgId = getMessageId();
-    if (!outputStarted) {
-      outputStarted = true;
+    const existing = contentKinds.indexOf(kind);
+    if (existing >= 0) return existing;
+    if (contentKinds.length === 0) {
       pushEvent(emitted, 'response.output_item.added', {
         output_index: getMessageOutputIndex(),
         item: {
@@ -1081,8 +1112,6 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
         },
       });
     }
-    const existing = contentKinds.indexOf(kind);
-    if (existing >= 0) return existing;
     contentKinds.push(kind);
     pushEvent(emitted, 'response.content_part.added', {
       output_index: getMessageOutputIndex(),
@@ -1104,7 +1133,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
         }
 
         if (event.type === 'text_start') {
-          lastWritten = 'text';
+          lastWritten = 'message';
           continue;
         }
 
@@ -1118,7 +1147,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
             item_id: getMessageId(),
             content_index: ensureContentPart(emitted, refusal ? 'refusal' : 'output_text'),
           };
-          lastWritten = 'text';
+          lastWritten = 'message';
           if (refusal) {
             refusalBuffer += event.delta;
             pushEvent(emitted, 'response.refusal.delta', { ...location, delta: event.delta });
@@ -1134,7 +1163,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           ensureResponseCreated(emitted, null);
           // Only reasoning before the answer has a place before it in the client's history: once text or
           // a tool call has started, more reasoning is dropped.
-          if (reasoning === 'closed' || outputStarted || toolCalls.size > 0) continue;
+          if (reasoning === 'closed' || contentKinds.length > 0 || toolCalls.size > 0) continue;
           if (reasoning === 'none') {
             if (!hasReasoningText(event.delta)) continue;
             reasoning = 'open';
@@ -1218,10 +1247,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           for (const { index: outputIndex, item } of items) {
             if (item.type === 'message') {
               for (const [contentIndex, part] of item.content.entries()) {
-                const location = { output_index: outputIndex, item_id: msgId, content_index: contentIndex };
-                if (part.type === 'refusal') pushEvent(emitted, 'response.refusal.done', { ...location, refusal: part.refusal });
-                else pushEvent(emitted, 'response.output_text.done', { ...location, text: part.text, logprobs: [] });
-                pushEvent(emitted, 'response.content_part.done', { ...location, part });
+                emitResponsesContentDone((name, data) => pushEvent(emitted, name, data), { output_index: outputIndex, item_id: msgId, content_index: contentIndex }, part);
               }
               pushEvent(emitted, 'response.output_item.done', { output_index: outputIndex, item });
               continue;

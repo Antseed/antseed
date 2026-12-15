@@ -29,6 +29,8 @@ export interface ServiceApiRequestTransformResult {
    * seller wrote on its own for a client that did not ask.
    */
   includeReasoning: boolean;
+  /** The request asks for JSON output. Pass it to `createStreamingAdapter`, which then keeps a streamed Messages refusal out of the answer text. */
+  structuredOutput: boolean;
 }
 
 export interface ServiceApiRequestTransformOptions {
@@ -107,6 +109,7 @@ export function transformRequest(
       streamRequested,
       requestedModel: normalized.model,
       includeReasoning: requestsReasoningState(options.from, body),
+      structuredOutput: normalized.responseFormat !== undefined,
     };
   }
 
@@ -132,6 +135,7 @@ export function transformRequest(
     streamRequested,
     requestedModel: normalized.model,
     includeReasoning: requestsReasoningState(options.from, body),
+    structuredOutput: normalized.responseFormat !== undefined,
   };
 }
 

@@ -803,6 +803,20 @@ export function responsesContentParts(value: unknown): { text: string; refusal: 
   return { text: join(text), refusal: join(refusal) };
 }
 
+/** Closes a Responses message content part: its `.done` event with the whole value, then `content_part.done`. */
+export function emitResponsesContentDone(
+  emit: (event: string, data: Record<string, unknown>) => void,
+  location: Record<string, unknown>,
+  part: Record<string, unknown>,
+): void {
+  if (part.type === 'refusal') {
+    emit('response.refusal.done', { ...location, refusal: typeof part.refusal === 'string' ? part.refusal : '' });
+  } else {
+    emit('response.output_text.done', { ...location, text: typeof part.text === 'string' ? part.text : '', logprobs: [] });
+  }
+  emit('response.content_part.done', { ...location, part });
+}
+
 export function openAIChatFinishReason(
   finishReason: string | null,
   incomplete: boolean,

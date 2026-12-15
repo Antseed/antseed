@@ -553,4 +553,144 @@ describe('refusals', () => {
       expect(stopReason(stream(CHAT, MESSAGES, sse).events)).toBe(expected);
     }
   });
+
+  const messagesFrames = (texts: string[], stop: string) => [
+    { type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'example-model', content: [], usage: { input_tokens: 1, output_tokens: 0 } } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    ...texts.map((text) => ({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } })),
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: stop, stop_sequence: null }, usage: { output_tokens: 1 } },
+    { type: 'message_stop' },
+  ].map(responsesEvent);
+
+  /** A Messages stream fed one frame per chunk: what each frame produced, everything, and how it ended. */
+  function streamFrames(to: LlmProtocol, frames: string[], structuredOutput: boolean, includeReasoning = false) {
+    const adapter = createStreamingAdapter({ from: MESSAGES, to, structuredOutput, includeReasoning });
+    const perFrame = frames.map((frame, index) => events((adapter?.adaptChunk({
+      requestId: 'r', data: encoder.encode(frame), done: index === frames.length - 1,
+    }) ?? []).map((chunk) => decoder.decode(chunk.data)).join('')));
+    return { perFrame, all: perFrame.flat(), outcome: adapter?.outcome?.() };
+  }
+  const finishReasons = (chunks: Json[]) => chunks.map((chunk) => chunk.choices?.[0]?.finish_reason).filter(Boolean);
+
+  it('keeps streamed Messages refusal text out of a JSON client\'s answer', () => {
+    const frames = messagesFrames(['I cannot ', 'help with that.'], 'refusal');
+    const chat = streamFrames(CHAT, frames, true).all;
+    expect([chatContent(chat), chatRefusal(chat)]).toEqual(['', REFUSAL]);
+    expect(finishReasons(chat)).toEqual(['content_filter']);
+    const responses = streamFrames(RESPONSES, frames, true).all;
+    expect(responses.some((event) => event.type === 'response.output_text.delta')).toBe(false);
+    expect(responses.filter((event) => event.type === 'response.refusal.delta').map((event) => event.delta).join('')).toBe(REFUSAL);
+    expect(responses.at(-1)).toMatchObject({ type: 'response.incomplete', response: { output: [refusalMessage], output_text: '' } });
+  });
+
+  it('sends a JSON client\'s streamed Messages answer once the stop reason arrives, and streams others as they come', () => {
+    const json = ['{"city":', '"Paris"}'];
+    const frames = messagesFrames(json, 'end_turn');
+    const held = streamFrames(CHAT, frames, true);
+    // Frames 0-4 run from message_start to content_block_stop, before the stop reason.
+    expect(chatContent(held.perFrame.slice(0, 5).flat())).toBe('');
+    expect([chatContent(held.all), chatRefusal(held.all), finishReasons(held.all)]).toEqual([json.join(''), '', ['stop']]);
+    expect(streamFrames(RESPONSES, frames, true).all.at(-1)).toMatchObject({ type: 'response.completed', response: { output_text: json.join('') } });
+    const live = streamFrames(CHAT, frames, false).perFrame;
+    expect([chatContent(live[2] ?? []), chatContent(live[3] ?? [])]).toEqual(json);
+  });
+
+  it('keeps a refusal a client replays from a Responses answer translated to Chat', () => {
+    const replayed = answer(RESPONSES, CHAT, responsesBody).json.choices[0].message;
+    expect(replayed).toEqual({ role: 'assistant', content: null, refusal: REFUSAL });
+    const turns = [{ role: 'user', content: 'Where?' }, replayed];
+    const next = { messages: [...turns, { role: 'user', content: 'Try again.' }] };
+    expect(translate(CHAT, RESPONSES, next).input[1]).toEqual(refusalMessage);
+    expect(translate(CHAT, MESSAGES, next).messages[1]).toEqual({ role: 'assistant', content: [{ type: 'text', text: REFUSAL }] });
+    // As the last turn it is a Messages prefill, which a structured output cannot follow.
+    refused(CHAT, MESSAGES, { ...chat, messages: turns }, 'response_format');
+  });
+
+  it('keeps a refusal a client replays from a Chat answer translated to Responses', () => {
+    const replayed = answer(CHAT, RESPONSES, chatBody).json.output[0];
+    expect(replayed).toMatchObject(refusalMessage);
+    const next = { input: [{ role: 'user', content: 'Where?' }, replayed, { role: 'user', content: 'Try again.' }] };
+    expect(translate(RESPONSES, CHAT, next).messages[1]).toEqual({ role: 'assistant', content: null, refusal: REFUSAL });
+    expect(translate(RESPONSES, MESSAGES, next).messages[1]).toEqual({ role: 'assistant', content: [{ type: 'text', text: REFUSAL }] });
+  });
+
+  // Messages stream frames: index 0 is the first block.
+  const start = messagesFrames([], 'end_turn')[0] ?? '';
+  const block = (index: number, type: 'text' | 'thinking') =>
+    responsesEvent({ type: 'content_block_start', index, content_block: type === 'text' ? { type, text: '' } : { type, thinking: '' } });
+  const text = (index: number, value: string) => responsesEvent({ type: 'content_block_delta', index, delta: { type: 'text_delta', text: value } });
+  const thinking = (index: number, value: string) => responsesEvent({ type: 'content_block_delta', index, delta: { type: 'thinking_delta', thinking: value } });
+  const blockStop = (index: number) => responsesEvent({ type: 'content_block_stop', index });
+  const messageDelta = (delta: Json) => responsesEvent({ type: 'message_delta', delta, usage: { output_tokens: 1 } });
+  const messageStop = responsesEvent({ type: 'message_stop' });
+  const refusalBlock = [block(0, 'text'), text(0, 'I cannot '), text(0, 'help with that.'), blockStop(0)];
+
+  it('holds a JSON client\'s streamed Messages text through a usage-only message_delta', () => {
+    for (const usageOnly of [{ stop_reason: null }, {}]) {
+      const frames = [start, ...refusalBlock, messageDelta(usageOnly), messageDelta({ stop_reason: 'refusal' }), messageStop];
+      const chat = streamFrames(CHAT, frames, true).all;
+      expect([chatContent(chat), chatRefusal(chat)]).toEqual(['', REFUSAL]);
+      expect(streamFrames(RESPONSES, frames, true).all.at(-1))
+        .toMatchObject({ type: 'response.incomplete', response: { output: [refusalMessage], output_text: '' } });
+    }
+  });
+
+  it('drops thinking that follows a JSON client\'s held text instead of moving it ahead of the message', () => {
+    const json = '{"city":"Paris"}';
+    const frames = [start, block(0, 'text'), text(0, json), blockStop(0), block(1, 'thinking'), thinking(1, 'Late.'), blockStop(1),
+      messageDelta({ stop_reason: 'end_turn' }), messageStop];
+    const responses = streamFrames(RESPONSES, frames, true, true).all;
+    expect(responses.some((event) => String(event.type).startsWith('response.reasoning'))).toBe(false);
+    expect(responses.at(-1)).toMatchObject({ type: 'response.completed', response: { output: [{ type: 'message' }], output_text: json } });
+    expect(responses.at(-1)?.response.output).toHaveLength(1);
+  });
+
+  it('keeps thinking ahead of a JSON client\'s held refusal', () => {
+    const frames = [start, block(0, 'thinking'), thinking(0, 'Considering.'), blockStop(0),
+      ...[block(1, 'text'), text(1, REFUSAL), blockStop(1)], messageDelta({ stop_reason: 'refusal' }), messageStop];
+    const chat = streamFrames(CHAT, frames, true, true).all;
+    expect([chatContent(chat), chatRefusal(chat)]).toEqual(['', REFUSAL]);
+    expect(chat.map((chunk) => chunk.choices?.[0]?.delta?.reasoning_content ?? '').join('')).toBe('Considering.');
+    const done = streamFrames(RESPONSES, frames, true, true).all.at(-1);
+    expect(done?.response.output.map((item: Json) => item.type)).toEqual(['reasoning', 'message']);
+    expect(done).toMatchObject({ response: { output: [{}, refusalMessage], output_text: '' } });
+  });
+
+  it('releases a JSON client\'s held text as its answer when a tool call follows', () => {
+    const frames = [start, block(0, 'text'), text(0, 'Checking.'), blockStop(0),
+      responsesEvent({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'toolu_1', name: 'lookup', input: {} } }),
+      responsesEvent({ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{}' } }),
+      blockStop(1), messageDelta({ stop_reason: 'tool_use' }), messageStop];
+    const held = streamFrames(CHAT, frames, true);
+    // The tool call's start (frame 4) releases the text, before any stop reason.
+    expect(chatContent(held.perFrame[4] ?? [])).toBe('Checking.');
+    expect([chatContent(held.all), chatRefusal(held.all), finishReasons(held.all)]).toEqual(['Checking.', '', ['tool_calls']]);
+  });
+
+  it('never sends a JSON client\'s held text as an answer when the stream fails or is cut before its stop reason', () => {
+    const failure = 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n';
+    for (const frames of [[start, ...refusalBlock, failure], [start, ...refusalBlock]]) {
+      for (const to of [CHAT, RESPONSES] as const) {
+        const { all, outcome } = streamFrames(to, frames, true);
+        expect(chatContent(all)).toBe('');
+        expect(all.some((event) => event.type === 'response.output_text.delta' || event.type === 'response.refusal.delta')).toBe(false);
+        expect(outcome).not.toBe('completed');
+      }
+    }
+  });
+
+  it('keeps a Chat refusal part beside tool calls and text through Responses and back', () => {
+    const call = { id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{}' } };
+    const roundTrip = (message: Json) => {
+      const input = translate(CHAT, RESPONSES, { messages: [{ role: 'user', content: 'Where?' }, message, { role: 'user', content: 'Try again.' }] }).input;
+      return { input, messages: translate(RESPONSES, CHAT, { input }).messages };
+    };
+    const withTools = roundTrip({ role: 'assistant', content: [{ type: 'refusal', refusal: REFUSAL }], tool_calls: [call] });
+    expect(withTools.input[1]).toEqual(refusalMessage);
+    expect(withTools.messages[1]).toMatchObject({ role: 'assistant', content: null, refusal: REFUSAL, tool_calls: [{ function: { name: 'lookup' } }] });
+    const mixed = roundTrip({ role: 'assistant', content: [{ type: 'text', text: 'Partly.' }, { type: 'refusal', refusal: REFUSAL }] });
+    expect(mixed.input[1]).toEqual({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Partly.' }, { type: 'refusal', refusal: REFUSAL }] });
+    expect(mixed.messages[1]).toEqual({ role: 'assistant', content: 'Partly.', refusal: REFUSAL });
+  });
 });

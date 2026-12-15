@@ -97,7 +97,9 @@ export function anthropicReasoningEffortFields(effort: string): Record<string, u
 
 export type CanonicalContentPart =
   | { type: 'text'; text: string }
-  | { type: 'image'; url?: string; mediaType?: string; data?: string };
+  | { type: 'image'; url?: string; mediaType?: string; data?: string }
+  // An earlier assistant refusal a client sends back.
+  | { type: 'refusal'; refusal: string };
 
 export type CanonicalResponseMessagePhase = 'commentary' | 'final_answer';
 
@@ -350,10 +352,14 @@ export function renderCanonicalRequestToOpenAIChatBody(
       const markedPartTtls = isBreakpoint && breakpoints?.inputPartTtls && Object.hasOwn(breakpoints.inputPartTtls, index)
         ? breakpoints.inputPartTtls[index]
         : undefined;
+      // Chat Completions carries an assistant's refusal in its own field, apart from its content.
+      const refusal = item.role === 'assistant' ? refusalFromCanonicalContent(item.content) : '';
+      const content = refusal ? item.content.filter((part) => part.type !== 'refusal') : item.content;
       if (options.groupAssistantToolCallsWithPreviousMessage && item.role === 'assistant') {
         const previous = messages[messages.length - 1];
         if (isAssistantMessageWithToolCalls(previous)) {
-          appendAssistantMessageParts(previous, item.content, markedPartIndices, markedPartTtls);
+          appendAssistantMessageParts(previous, content, markedPartIndices, markedPartTtls);
+          if (refusal) previous.refusal = typeof previous.refusal === 'string' ? `${previous.refusal}\n${refusal}` : refusal;
           addReasoningContent(previous, reasoningOf(item));
           if (markedPartIndices === undefined && item.content.some((part) => part.type === 'text' && isMarkableText(part.text))) {
             markIfBreakpoint(previous, index);
@@ -363,7 +369,8 @@ export function renderCanonicalRequestToOpenAIChatBody(
       }
       const message: Record<string, unknown> = {
         role: item.role,
-        content: renderCanonicalContentToOpenAIChat(item.content, markedPartIndices, markedPartTtls),
+        content: refusal && !content.some(carriesContent) ? null : renderCanonicalContentToOpenAIChat(content, markedPartIndices, markedPartTtls),
+        ...(refusal ? { refusal } : {}),
         ...(item.role === 'assistant' && reasoningOf(item) ? { reasoning_content: item.reasoning } : {}),
       };
       messages.push(message);
@@ -903,8 +910,8 @@ export function normalizeOpenAIChatRequestBody(body: Record<string, unknown>): C
     }
 
     if (role === 'assistant' && Array.isArray(msg.tool_calls)) {
-      const text = textFromContent(msg.content);
-      if (text.length > 0) request.input.push({ type: 'message', role: 'assistant', content: [{ type: 'text', text }] });
+      const content = [...canonicalContentFromOpenAIChat(msg.content, true), ...canonicalRefusal(msg.refusal)];
+      if (content.length > 0) request.input.push({ type: 'message', role: 'assistant', content });
       for (const [index, rawToolCall] of (msg.tool_calls as unknown[]).entries()) {
         if (!rawToolCall || typeof rawToolCall !== 'object') continue;
         const toolCall = rawToolCall as Record<string, unknown>;
@@ -922,7 +929,9 @@ export function normalizeOpenAIChatRequestBody(body: Record<string, unknown>): C
     }
 
     if (role === 'user' || role === 'assistant') {
-      request.input.push({ type: 'message', role, content: canonicalContentFromOpenAIChat(msg.content) });
+      const assistant = role === 'assistant';
+      const refusal = assistant ? canonicalRefusal(msg.refusal) : [];
+      request.input.push({ type: 'message', role, content: [...canonicalContentFromOpenAIChat(msg.content, assistant), ...refusal] });
     }
   }
   placeInstructionMessages(request, instructionMessages);
@@ -1013,9 +1022,9 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
       }
 
       const role = msg.role === 'assistant' ? 'assistant' : 'user';
-      const content = canonicalContentFromOpenAIResponses(msg.content);
+      const content = canonicalContentFromOpenAIResponses(msg.content, role === 'assistant');
       // Non-message items (reasoning, web_search_call, ...) carry no renderable
-      // text — dropping them avoids injecting empty user messages mid-history.
+      // text or refusal — dropping them avoids injecting empty user messages mid-history.
       if (type !== 'message' && textFromCanonicalContent(content).length === 0) continue;
       const phase = role === 'assistant' ? normalizeResponseMessagePhase(msg.phase) : undefined;
       const turnReasoning = reasoning.take();
@@ -1314,7 +1323,7 @@ export function renderCanonicalResponseToAnthropicMessagesBody(response: Canonic
 }
 
 /** The answer's text and its refusal, each joined on its own. */
-export function canonicalAnswerText(response: CanonicalLlmResponse): { text: string; refusal: string } {
+function canonicalAnswerText(response: CanonicalLlmResponse): { text: string; refusal: string } {
   let text = '';
   let refusal = '';
   for (const item of response.output) {
@@ -1406,9 +1415,10 @@ function isEmptyMessage(item: CanonicalInputItem | undefined): boolean {
   return item?.type === 'message' && !item.content.some(carriesContent);
 }
 
-/** Blank text and an image without a source carry nothing. */
+/** Blank text or refusal and an image without a source carry nothing. */
 function carriesContent(part: CanonicalContentPart): boolean {
-  return part.type === 'text' ? part.text.trim().length > 0 : imageUrlFromCanonicalPart(part) !== undefined;
+  if (part.type === 'image') return imageUrlFromCanonicalPart(part) !== undefined;
+  return (part.type === 'text' ? part.text : part.refusal).trim().length > 0;
 }
 
 function appendInstructions(request: CanonicalLlmRequest, text: string): void {
@@ -1436,12 +1446,23 @@ function isAssistantMessageWithToolCalls(value: unknown): value is Record<string
   return isAssistantMessage(value) && Array.isArray(value.tool_calls);
 }
 
+/** The text of the parts, with a refusal read as text. */
 function textFromCanonicalContent(content: CanonicalContentPart[]): string {
   return content
-    .filter((part): part is Extract<CanonicalContentPart, { type: 'text' }> => part.type === 'text')
-    .map((part) => part.text)
+    .map((part) => (part.type === 'text' ? part.text : part.type === 'refusal' ? part.refusal : ''))
     .filter((text) => text.length > 0)
     .join('\n');
+}
+
+function refusalFromCanonicalContent(content: CanonicalContentPart[]): string {
+  return content
+    .map((part) => (part.type === 'refusal' ? part.refusal : ''))
+    .filter((refusal) => refusal.length > 0)
+    .join('\n');
+}
+
+function canonicalRefusal(value: unknown): CanonicalContentPart[] {
+  return typeof value === 'string' && value.length > 0 ? [{ type: 'refusal', refusal: value }] : [];
 }
 
 /**
@@ -1472,7 +1493,8 @@ function renderCanonicalContentToOpenAIChat(
       }
       continue;
     }
-    if (textOnly) continue;
+    // A refusal never gets here: the caller moves it to the message's own field.
+    if (part.type === 'refusal' || textOnly) continue;
     const url = imageUrlFromCanonicalPart(part);
     if (url) rendered.push({ type: 'image_url', image_url: { url } });
   }
@@ -1487,6 +1509,11 @@ function renderCanonicalContentToOpenAIResponses(content: CanonicalContentPart[]
       if (part.text.length > 0) rendered.push({ type: textType, text: part.text });
       continue;
     }
+    if (part.type === 'refusal') {
+      // Only an assistant turn carries a refusal.
+      if (part.refusal.length > 0) rendered.push({ type: 'refusal', refusal: part.refusal });
+      continue;
+    }
     const url = imageUrlFromCanonicalPart(part);
     if (url) rendered.push({ type: 'input_image', image_url: url });
   }
@@ -1495,7 +1522,8 @@ function renderCanonicalContentToOpenAIResponses(content: CanonicalContentPart[]
 
 /** Whether a part renders as a Messages content block. */
 function isRenderableMessagesPart(part: CanonicalContentPart): boolean {
-  return part.type === 'text' ? part.text.length > 0 : Boolean((part.data && part.mediaType) || part.url);
+  if (part.type === 'image') return Boolean((part.data && part.mediaType) || part.url);
+  return (part.type === 'text' ? part.text : part.refusal).length > 0;
 }
 
 /** A prefill is the last turn that actually produces a Messages block. */
@@ -1513,8 +1541,9 @@ function renderCanonicalContentToAnthropic(content: CanonicalContentPart[]): Arr
   const rendered: Array<Record<string, unknown>> = [];
   for (const part of content) {
     if (!isRenderableMessagesPart(part)) continue;
-    if (part.type === 'text') {
-      rendered.push({ type: 'text', text: part.text });
+    // Messages has no refusal block: a refusal is the assistant's text.
+    if (part.type === 'text' || part.type === 'refusal') {
+      rendered.push({ type: 'text', text: part.type === 'text' ? part.text : part.refusal });
       continue;
     }
     rendered.push({
@@ -1533,13 +1562,15 @@ function imageUrlFromCanonicalPart(part: Extract<CanonicalContentPart, { type: '
   return undefined;
 }
 
-function canonicalContentFromOpenAIChat(value: unknown): CanonicalContentPart[] {
+/** Content parts of a Chat message; a refusal part is read only on an assistant turn. */
+function canonicalContentFromOpenAIChat(value: unknown, allowRefusal = false): CanonicalContentPart[] {
   if (typeof value === 'string') return value.length > 0 ? [{ type: 'text', text: value }] : [];
   if (!Array.isArray(value)) return textFromContent(value).length > 0 ? [{ type: 'text', text: textFromContent(value) }] : [];
   return value.flatMap((part): CanonicalContentPart[] => {
     if (!part || typeof part !== 'object') return [];
     const block = part as Record<string, unknown>;
     if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
+    if (block.type === 'refusal') return allowRefusal ? canonicalRefusal(block.refusal) : [];
     if (block.type === 'image_url' && block.image_url && typeof block.image_url === 'object') {
       const url = (block.image_url as Record<string, unknown>).url;
       return typeof url === 'string' ? [canonicalImageFromUrl(url)] : [];
@@ -1549,13 +1580,15 @@ function canonicalContentFromOpenAIChat(value: unknown): CanonicalContentPart[] 
   });
 }
 
-function canonicalContentFromOpenAIResponses(value: unknown): CanonicalContentPart[] {
+/** Content parts of a Responses message; a refusal part is read only on an assistant turn. */
+function canonicalContentFromOpenAIResponses(value: unknown, allowRefusal = false): CanonicalContentPart[] {
   if (typeof value === 'string') return value.length > 0 ? [{ type: 'text', text: value }] : [];
   if (!Array.isArray(value)) return [];
   return value.flatMap((part): CanonicalContentPart[] => {
     if (!part || typeof part !== 'object') return [];
     const block = part as Record<string, unknown>;
     if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
+    if (block.type === 'refusal') return allowRefusal ? canonicalRefusal(block.refusal) : [];
     if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url)];
     return [];
   });

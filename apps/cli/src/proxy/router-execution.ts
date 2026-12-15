@@ -1,7 +1,7 @@
 import { QueryClient } from '@tanstack/query-core'
 import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest } from '@antseed/node'
-import { detectRequestServiceApiProtocol } from './service-api-adapter.js'
-import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan } from './routing.js'
+import { detectRequestServiceApiProtocol, type SchemaProblem } from './service-api-adapter.js'
+import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan, type SchemaProblemLookup } from './routing.js'
 import { overrideRoutedModelInBody, withProviderHeader } from './request-utils.js'
 import type { RoutingSelection, RoutingServiceTarget } from '@antseed/node'
 import { candidatePricing, InvalidRouterOptionsError, RouterCannotRankError, routerModelResolver, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
@@ -52,6 +52,12 @@ function modelsKey(target: RoutingServiceTarget): readonly [string, string, stri
 }
 
 type ExecutionCandidate = RouteCandidate & { peer: PeerInfo }
+type AllowedModels = readonly { provider: string; serviceId: string }[]
+
+/** Whether a routing selection's model allow list, when it has one, admits this destination. */
+export function routerAllowsModel(allowedModels: AllowedModels | undefined, destination: { provider: string; serviceId: string }): boolean {
+  return allowedModels === undefined || allowedModels.some((model) => model.provider === destination.provider && model.serviceId === destination.serviceId)
+}
 
 /**
  * Build the text-model destinations this buyer's policies allow. The router chooses among them.
@@ -65,11 +71,19 @@ export function eligibleRouterCandidates(
   requiredParameters: readonly string[],
   preferences: ModelRoutingPreferences | null,
   allowsPeer: (request: SerializedHttpRequest, peer: PeerInfo) => boolean,
-  options: { preferFreeRoutes?: boolean; requestBody?: Record<string, unknown> | null } = {},
+  options: {
+    preferFreeRoutes?: boolean
+    schemaProblemFor?: SchemaProblemLookup
+    /** The routing selection's model allow list: only an offer it admits reports a schema problem. */
+    allowedModels?: AllowedModels
+    /** Told when an offer that passes every other check is left out only because its route cannot keep the request's schemas. */
+    onSchemaProblem?: (problem: SchemaProblem) => void
+  } = {},
 ): ExecutionCandidate[] {
   const protocol = detectRequestServiceApiProtocol(request)
   const explicitProvider = getExplicitProviderOverride(request)
   const preferFreeRoutes = options.preferFreeRoutes === true
+  const { schemaProblemFor, onSchemaProblem } = options
   // A seller may advertise one model under several names (`glm-5.3`, `glm-5-3`, `z-ai-glm-5-3`)
   // that all resolve to the same service. Keep one destination per seller, provider and service:
   // routing protocols require unique candidate IDs. The cheapest advertised offer wins.
@@ -91,7 +105,14 @@ export function eligibleRouterCandidates(
     const peer = peerById.get(offer.peerId)
     if (!peer || offer.type !== 'text' || (explicitProvider && offer.provider !== explicitProvider)) continue
     if (offer.inputUsdPerMillion === undefined || offer.outputUsdPerMillion === undefined) continue
-    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes, requiredParameters, requestBody: options.requestBody })
+    let plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes, requiredParameters, schemaProblemFor })
+    // An offer only the request's schemas rule out still goes through every other check, to tell why it is missing.
+    let schemaProblem: SchemaProblem | null = null
+    if (!plan && schemaProblemFor && onSchemaProblem) {
+      plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes, requiredParameters })
+      schemaProblem = plan?.selection ? schemaProblemFor(plan.selection.targetProtocol) : null
+      if (!schemaProblem) continue
+    }
     if (!plan?.serviceId || findMissingRouteParameters(peer, plan, plan.serviceId, requiredParameters).length) continue
     const selectedRaw = plan.serviceId === offer.serviceId
       ? offer
@@ -118,6 +139,10 @@ export function eligibleRouterCandidates(
       hasLiveDiffVerdict(peer, plan.serviceId),
     )
     if (preferences && !isModelRouteEligible({ ...candidate, effectiveReputationScore }, preferences)) continue
+    if (schemaProblem) {
+      if (routerAllowsModel(options.allowedModels, candidate)) onSchemaProblem?.(schemaProblem)
+      continue
+    }
     const key = JSON.stringify([candidate.peerId, candidate.provider, candidate.serviceId])
     const existing = candidatesByKey.get(key)
     if (!existing || routeCandidatePrice(candidate) < routeCandidatePrice(existing)) candidatesByKey.set(key, candidate)
@@ -205,9 +230,7 @@ export async function executeRouterSelection(args: {
   const options = protocol ? validateRouterOptions(routingClientAdapter(protocol).options, args.selection.options) : args.selection.options
   const attempt = async (): Promise<RouteRecommendation[]> => {
     const routerModel = routerModelResolver(await untilAborted(signal, modelsCache.get(client, routingService, peers, node)))
-    const allowed = args.candidates
-      .filter(candidate => allowedModels === undefined || allowedModels.some(model =>
-        model.provider === candidate.provider && model.serviceId === candidate.serviceId))
+    const allowed = args.candidates.filter(candidate => routerAllowsModel(allowedModels, candidate))
     if (!allowed.length && allowedModels !== undefined) throw new NoEligibleCandidatesError('None of the allowed models is in this router’s model allow list.')
     // Send only models the router lists, within its price limits, named the way the router names them.
     const candidates: RouteCandidate[] = allowed.flatMap(({ peer: _peer, ...candidate }) => {

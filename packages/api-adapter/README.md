@@ -183,6 +183,8 @@ transformRequest(request, { from, to, streamRequested, chatCacheControl }): Serv
 
 When the client sends the item or the `thinking` block back in a request for that same model, ignoring case and a provider prefix, its text goes to the model as `reasoning_content`; for any other model it is dropped. `withoutAdapterReasoningItems(request)` removes these items from a Responses request bound for a Responses seller, and `withoutAdapterThinkingBlocks(request)` removes these `thinking` blocks from a Messages request bound for a Messages seller. Neither changes anything else.
 
+It also carries `structuredOutput`: the client asked for JSON output. Pass it to `createStreamingAdapter`. Messages marks a refusal only by its stop reason, after the refused text, so when a Messages stream goes to an OpenAI client with `structuredOutput` set, the adapter holds the text until the stop reason arrives, or until a tool call or `message_stop` ends the hold. The client then receives the text at once, as its answer or as a refusal, rather than piece by piece; refusal prose never reaches the JSON it parses.
+
 ### Responses
 
 ```ts

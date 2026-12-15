@@ -1,6 +1,5 @@
 import type { SerializedHttpResponse, ServiceApiProtocol } from './types.js';
 import {
-  canonicalAnswerText,
   normalizeAnthropicMessagesResponseBody,
   normalizeOpenAIChatResponseBody,
   normalizeOpenAIResponsesResponseBody,
@@ -10,10 +9,12 @@ import {
   type CanonicalLlmResponse,
 } from './canonical.js';
 import {
+  emitResponsesContentDone,
   encodeJson,
   encodeText,
   endedWithoutAnswer,
   extractErrorMessage,
+  isNonEmptyString,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
   parseJsonObject,
@@ -112,8 +113,8 @@ export function transformResponseWithOutcome(
 function canonicalEndedWithoutAnswer(canonical: CanonicalLlmResponse): boolean {
   if (canonical.incomplete) return false;
   // A refusal is the model's answer, as text is.
-  const { text, refusal } = canonicalAnswerText(canonical);
-  const hasText = text.trim().length > 0 || refusal.trim().length > 0;
+  const hasText = canonical.output.some((item) => (item.type === 'text' && isNonEmptyString(item.text))
+    || (item.type === 'refusal' && isNonEmptyString(item.refusal)));
   const hasToolCalls = canonical.output.some((item) => item.type === 'function_call');
   return endedWithoutAnswer(hasText, hasToolCalls, canonical.stopReason);
 }
@@ -332,39 +333,13 @@ function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
       for (const [contentIndex, part] of content.entries()) {
         const location = { output_index: outputIndex, item_id: outputItem.id, content_index: contentIndex };
         if (part.type === 'refusal') {
-          const refusal = typeof part.refusal === 'string' ? part.refusal : '';
           pushEvent('response.content_part.added', { ...location, part: { ...part, refusal: '' } });
-          pushEvent('response.refusal.delta', { ...location, delta: refusal });
-          pushEvent('response.refusal.done', { ...location, refusal });
-          pushEvent('response.content_part.done', { ...location, part });
-          continue;
+          pushEvent('response.refusal.delta', { ...location, delta: typeof part.refusal === 'string' ? part.refusal : '' });
+        } else {
+          pushEvent('response.content_part.added', { ...location, part: { ...part, text: '' } });
+          pushEvent('response.output_text.delta', { ...location, delta: typeof part.text === 'string' ? part.text : '', logprobs: [] });
         }
-        pushEvent('response.content_part.added', {
-          output_index: outputIndex,
-          item_id: outputItem.id,
-          content_index: contentIndex,
-          part: { ...part, text: '' },
-        });
-        pushEvent('response.output_text.delta', {
-          output_index: outputIndex,
-          item_id: outputItem.id,
-          content_index: contentIndex,
-          delta: typeof part.text === 'string' ? part.text : '',
-          logprobs: [],
-        });
-        pushEvent('response.output_text.done', {
-          output_index: outputIndex,
-          item_id: outputItem.id,
-          content_index: contentIndex,
-          text: typeof part.text === 'string' ? part.text : '',
-          logprobs: [],
-        });
-        pushEvent('response.content_part.done', {
-          output_index: outputIndex,
-          item_id: outputItem.id,
-          content_index: contentIndex,
-          part,
-        });
+        emitResponsesContentDone(pushEvent, location, part);
       }
       pushEvent('response.output_item.done', { output_index: outputIndex, item: outputItem });
       continue;
