@@ -5,11 +5,12 @@ import { bytesToHex, identityFromPrivateKeyHex, signData, type PeerInfo } from '
 import { encodeMetadataForSigning, METADATA_VERSION, type PeerMetadata } from '@antseed/node/discovery'
 import { getServiceMetadataId } from '@antseed/node/payments'
 import { createCatalogReferenceIndex } from '../../audit-price.js'
+import { VerifierConfigSchema } from '../../config-schema.js'
 import type { VerifierModelCatalog } from '../../openrouter-catalog.js'
 import { settledVolume } from '../../usage-share.js'
 import {
-  aboveCap, captureCatalogOffers, DEFAULT_EXCESSIVE_PRICE_RATIO, judgeExcessivePrice, OfferCapture,
-  ratioBps, signedOfferProblem, type SignedOfferV1,
+  aboveCap, captureCatalogOffers, DEFAULT_EXCESSIVE_PRICE_MIN_MODEL_VOLUME_USDC, DEFAULT_EXCESSIVE_PRICE_RATIO,
+  judgeExcessivePrice, OfferCapture, ratioBps, signedOfferProblem, type SignedOfferV1,
 } from './excessive-price.js'
 import { judgeCapturedOffers, sellerUsageShare } from './judge-epoch.js'
 import { signedOfferFixture } from './signed-offer.test-support.js'
@@ -20,8 +21,18 @@ const SELLER_B_KEY = '22'.repeat(32)
 const offer = (pricing: SignedOfferV1['pricing'], receivedAt = 1, tamper?: 'offer-price' | 'signature', key = SELLER_KEY): SignedOfferV1 => (
   signedOfferFixture({ privateKeyHex: key, service: 'Example-Model', pricing, receivedAt, ...(tamper ? { tamper } : {}) })
 )
+const USDC = 1_000_000n
 const cap = { model: 'example-model', reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 8 }, source: 'configured' as const }
-const usage = (topUsed: boolean) => ({ model: 'example-model', seller: new Wallet(`0x${SELLER_KEY}`).address, modelVolume: topUsed ? 250n : 200n, totalVolume: 1_000n, shareBps: topUsed ? 2_500n : 2_000n, topUsed, serviceIds: [], epoch: 4n })
+const usage = (topUsed: boolean, modelVolume = topUsed ? 600n * USDC : 200n * USDC, totalVolume = 2_000n * USDC) => ({
+  model: 'example-model',
+  seller: new Wallet(`0x${SELLER_KEY}`).address,
+  modelVolume,
+  totalVolume,
+  shareBps: totalVolume === 0n ? 0n : (modelVolume * 10_000n) / totalVolume,
+  topUsed,
+  serviceIds: [],
+  epoch: 4n,
+})
 
 test('the default line is 20% above the reference', () => {
   assert.equal(DEFAULT_EXCESSIVE_PRICE_RATIO, 1.2)
@@ -73,9 +84,51 @@ test('cached input is held to the input reference', () => {
 })
 
 test('a model at or below 20% of the seller\'s volume is not judged', () => {
-  const record = judgeExcessivePrice({ epoch: 5n, model: 'example-model', agentId: 7n, offer: offer({ inputUsdPerMillion: 99, outputUsdPerMillion: 99 }), cap, ratio: 1.5, usage: usage(false) })
+  const record = judgeExcessivePrice({ epoch: 5n, model: 'example-model', agentId: 7n, offer: offer({ inputUsdPerMillion: 99, outputUsdPerMillion: 99 }), cap, ratio: 1.5, usage: usage(false, 500n * USDC, 2_500n * USDC) })
   assert.equal(record.outcome, 'not-applicable')
   assert.match(record.reason, /not more than 20%/)
+})
+
+test('a model below the $500 USDC minimum settled volume is not flagged even at 100% of the seller\'s volume', () => {
+  assert.equal(DEFAULT_EXCESSIVE_PRICE_MIN_MODEL_VOLUME_USDC, 500_000_000n)
+  const overpriced = offer({ inputUsdPerMillion: 99, outputUsdPerMillion: 99 })
+
+  const below = judgeExcessivePrice({
+    epoch: 5n, model: 'example-model', agentId: 7n, offer: overpriced, cap, ratio: 1.2,
+    usage: usage(true, 499_999_999n, 499_999_999n),
+  })
+  assert.equal(below.outcome, 'not-applicable')
+  assert.equal(below.minModelVolume, '500000000')
+  assert.match(below.reason, /settled \$499\.999999 .* below the \$500 minimum/)
+
+  const tiny = judgeExcessivePrice({
+    epoch: 5n, model: 'example-model', agentId: 7n, offer: overpriced, cap, ratio: 1.2,
+    usage: usage(true, 1_500_000n, 3_000_000n),
+  })
+  assert.equal(tiny.outcome, 'not-applicable')
+  assert.match(tiny.reason, /settled \$1\.50 .* below the \$500 minimum/)
+
+  const exact = judgeExcessivePrice({
+    epoch: 5n, model: 'example-model', agentId: 7n, offer: overpriced, cap, ratio: 1.2,
+    usage: usage(true, 500n * USDC, 2_000n * USDC),
+  })
+  assert.equal(exact.outcome, 'flag')
+  assert.equal(exact.minModelVolume, '500000000')
+  assert.match(exact.reason, /\$500 settled/)
+
+  const disabledFloor = judgeExcessivePrice({
+    epoch: 5n, model: 'example-model', agentId: 7n, offer: overpriced, cap, ratio: 1.2,
+    minModelVolumeUsdc: 0n,
+    usage: usage(true, 100_000n, 100_000n),
+  })
+  assert.equal(disabledFloor.outcome, 'flag')
+  assert.equal(disabledFloor.minModelVolume, '0')
+
+  assert.throws(() => judgeExcessivePrice({
+    epoch: 5n, model: 'example-model', agentId: 7n, offer: overpriced, cap, ratio: 1.2,
+    minModelVolumeUsdc: -1n,
+    usage: usage(true),
+  }))
 })
 
 test("each agent's latest offer counts once; sellers without an agent are left out", () => {
@@ -93,22 +146,25 @@ test("each agent's latest offer counts once; sellers without an agent are left o
   assert.equal(records[0]!.outcome, 'pass')
 })
 
-test('per-seller judging flags only sellers whose own volume on the model exceeds 20% (including proxy seller contracts)', () => {
+test('per-seller judging flags only sellers whose own volume on the model exceeds 20% and meets the $500 minimum (including proxy seller contracts)', () => {
   const sellerA = new Wallet(`0x${SELLER_KEY}`).address
   const sellerB = new Wallet(`0x${SELLER_B_KEY}`).address
+  const smallSeller = getAddress('0x' + 'bb'.repeat(20))
   const proxyContract = getAddress('0x' + 'cc'.repeat(20))
   const modelId = getServiceMetadataId('Example-Model').toLowerCase()
   const otherId = getServiceMetadataId('other-model').toLowerCase()
   const volume = settledVolume(new Map([
-    // Seller A: 300 / 1,000 = 30% (> 20%) -> flag.
-    [sellerA, new Map([[modelId, 300n], [otherId, 700n]])],
-    // Seller B: 200 / 1,000 = 20% (<= 20%) -> not-applicable even though overpriced.
-    [sellerB, new Map([[modelId, 200n], [otherId, 800n]])],
-    // Proxy seller contract: 500 / 500 = 100% (> 20%) -> flag via sellerByAgent mapping.
-    [proxyContract, new Map([[modelId, 500n]])],
+    // Seller A: $600 / $2,000 = 30% (> 20%, >= $500) -> flag.
+    [sellerA, new Map([[modelId, 600n * USDC], [otherId, 1_400n * USDC]])],
+    // Seller B: $500 / $2,500 = 20% (<= 20%, >= $500) -> not-applicable even though overpriced.
+    [sellerB, new Map([[modelId, 500n * USDC], [otherId, 2_000n * USDC]])],
+    // Proxy seller contract: $500 / $500 = 100% (> 20%, >= $500) -> flag via sellerByAgent mapping.
+    [proxyContract, new Map([[modelId, 500n * USDC]])],
+    // Small seller: $100 / $100 = 100% (> 20%, < $500) -> not-applicable due to minimum floor.
+    [smallSeller, new Map([[modelId, 100n * USDC]])],
   ]))
   const models = new Map([['example-model', ['example-model', 'Example-Model']]])
-  const sellerByAgent = new Map([['7', sellerA], ['8', sellerB], ['9', proxyContract]])
+  const sellerByAgent = new Map([['7', sellerA], ['8', sellerB], ['9', proxyContract], ['10', smallSeller]])
   const records = judgeCapturedOffers({
     epoch: 5n,
     ratio: 1.2,
@@ -117,6 +173,7 @@ test('per-seller judging flags only sellers whose own volume on the model exceed
       { model: 'example-model', agentId: '7', offer: offer({ inputUsdPerMillion: 5, outputUsdPerMillion: 20 }, 1, undefined, SELLER_KEY), cap },
       { model: 'example-model', agentId: '8', offer: offer({ inputUsdPerMillion: 5, outputUsdPerMillion: 20 }, 1, undefined, SELLER_B_KEY), cap },
       { model: 'example-model', agentId: '9', offer: offer({ inputUsdPerMillion: 5, outputUsdPerMillion: 20 }, 1, undefined, SELLER_KEY), cap },
+      { model: 'example-model', agentId: '10', offer: offer({ inputUsdPerMillion: 5, outputUsdPerMillion: 20 }, 1, undefined, SELLER_KEY), cap },
       // Unknown agent (not in sellerByAgent) is skipped.
       { model: 'example-model', agentId: '999', offer: offer({ inputUsdPerMillion: 5, outputUsdPerMillion: 20 }, 1, undefined, SELLER_KEY), cap },
     ],
@@ -127,6 +184,7 @@ test('per-seller judging flags only sellers whose own volume on the model exceed
       ['7', 'flag', sellerA],
       ['8', 'not-applicable', sellerB],
       ['9', 'flag', proxyContract],
+      ['10', 'not-applicable', smallSeller],
     ],
   )
 })
@@ -172,11 +230,11 @@ test('captureCatalogOffers captures non-audited OpenRouter models from signed pe
   const capturedCount = captureCatalogOffers(capture, [peer], resolve, 1_700_000_000_000)
   assert.equal(capturedCount, 1, 'only OpenRouter-catalog models are captured; unknown media models are ignored')
 
-  // Round-trip through OfferCapture internals via judging against per-seller settled volume >20%.
+  // Round-trip through OfferCapture internals via judging against per-seller settled volume >20% and >= $500.
   const proId = getServiceMetadataId('gpt-5.4-pro').toLowerCase()
   const otherId = getServiceMetadataId('other-service').toLowerCase()
   const volume = settledVolume(new Map([
-    [identity.wallet.address, new Map([[proId, 400n], [otherId, 600n]])],
+    [identity.wallet.address, new Map([[proId, 600n * USDC], [otherId, 900n * USDC]])],
   ]))
   const capturedOffers = [...(capture as unknown as { offers: Map<string, Parameters<typeof judgeCapturedOffers>[0]['offers'][number]> }).offers.values()]
   assert.equal(capturedOffers.length, 1)
@@ -196,4 +254,12 @@ test('captureCatalogOffers captures non-audited OpenRouter models from signed pe
   assert.equal(records[0]!.outcome, 'flag')
   assert.equal(records[0]!.model, 'gpt-5.4-pro')
   assert.match(records[0]!.reason, /input \$45 > \$30 × 1.2/)
+})
+
+test('VerifierConfigSchema validates excessivePriceMinVolumeUsd', () => {
+  assert.equal(VerifierConfigSchema.parse({}).excessivePriceMinVolumeUsd, undefined)
+  assert.equal(VerifierConfigSchema.parse({ excessivePriceMinVolumeUsd: 0 }).excessivePriceMinVolumeUsd, 0)
+  assert.equal(VerifierConfigSchema.parse({ excessivePriceMinVolumeUsd: 500 }).excessivePriceMinVolumeUsd, 500)
+  assert.throws(() => VerifierConfigSchema.parse({ excessivePriceMinVolumeUsd: -1 }))
+  assert.throws(() => VerifierConfigSchema.parse({ excessivePriceMinVolumeUsd: Number.POSITIVE_INFINITY }))
 })

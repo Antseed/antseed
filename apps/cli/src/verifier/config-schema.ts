@@ -245,10 +245,16 @@ export const VerifierConfigSchema = strictObject({
   auditPriceRatio: z.number().finite().positive('must be a finite number > 0').optional(),
   /**
    * The excessive-price check (billing check bit 4): a seller is flagged when a model making up more than 20% of
-   * that seller's own settled volume in the last finished epoch is advertised above the model's reference price
-   * times this ratio. Default 1.2 (20% above reference); at least 1.
+   * that seller's own settled volume in the last finished epoch (and at least `excessivePriceMinVolumeUsd`, default
+   * $500 USDC) is advertised above the model's reference price times this ratio. Default 1.2 (20% above reference);
+   * at least 1.
    */
   excessivePriceRatio: z.number().finite().min(1, 'must be at least 1').optional(),
+  /**
+   * Minimum prior-epoch settled volume on the model (in USD) before the excessive-price check flags a seller.
+   * Default 500 ($500 USDC); 0 disables the floor (testing only). Every auditor must use the same value.
+   */
+  excessivePriceMinVolumeUsd: z.number().finite().min(0, 'must be at least 0').max(1_000_000_000, 'must be at most 1,000,000,000').optional(),
   /**
    * How many blocks before an epoch the excessive-price check reads settlements, for each channel's last settlement
    * before the epoch (default: two weeks of blocks). A channel idle for longer counts its first settlement in the

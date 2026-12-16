@@ -7,14 +7,16 @@ import type { AuditPriceCap } from '../../audit-price.js'
 import type { ModelUsageShare } from '../../usage-share.js'
 
 /**
- * The excessive-price check (billing bit 4, `CHECK_EXCESSIVE_PRICE`): a seller that advertises an audited model far
- * above the model's reference price when that model makes up more than 20% of that seller's own settled volume in the
- * last finished epoch. It sends the seller nothing ($0 probe cost); its whole evidence is public:
+ * The excessive-price check (billing bit 4, `CHECK_EXCESSIVE_PRICE`): a seller that advertises an audited or catalog
+ * model far above the model's reference price when that model made up more than 20% of that seller's own settled
+ * volume in the last finished epoch AND settled at least $500 USDC on that model (`DEFAULT_EXCESSIVE_PRICE_MIN_MODEL_VOLUME_USDC`).
+ * It sends the seller nothing ($0 probe cost); its whole evidence is public:
  *
  * - the offer: the seller's signed peer metadata as the auditor received it, so the price is the seller's word, not
  *   the auditor's;
  * - the usage share: that seller's settled volume on the model in the last finished epoch over that seller's whole
- *   settled volume in that epoch, from `ChannelSettled` metadata on chain (`usage-share.ts`); strictly above 20%;
+ *   settled volume in that epoch, from `ChannelSettled` metadata on chain (`usage-share.ts`); strictly above 20% and
+ *   at least `minModelVolumeUsdc` (default $500 USDC) on the model;
  * - the reference: the model's reference price as the auditor resolved it (`resolveAuditPriceCap`), with its source.
  *
  * The seller flags when its input, output or cached-input price is above the reference times the ratio (default 1.2, 20% above;
@@ -25,6 +27,8 @@ import type { ModelUsageShare } from '../../usage-share.js'
 
 export const EXCESSIVE_PRICE_RULE_ID = 'excessive-price-v1' as const
 export const DEFAULT_EXCESSIVE_PRICE_RATIO = 1.2
+/** Minimum prior-epoch settled volume on the model before an excessive price flags: $500 USDC (6 decimals). */
+export const DEFAULT_EXCESSIVE_PRICE_MIN_MODEL_VOLUME_USDC = 500_000_000n
 
 export type ExcessivePriceOutcome = 'flag' | 'pass' | 'inconclusive' | 'not-applicable'
 
@@ -56,6 +60,8 @@ export interface ExcessivePriceRecordV1 {
   reference: { model: string; source: AuditPriceCap['source']; pricing: TokenPricingUsdPerMillion }
   /** The ratio, in bps (15,000 = 1.5). */
   ratioBps: number
+  /** Minimum prior-epoch settled volume on the model, in USDC base units (6 decimals). */
+  minModelVolume?: string
   usage: { epoch: string; seller?: string; modelVolume: string; totalVolume: string; shareBps: string; topUsed: boolean; serviceIds: string[] }
   outcome: ExcessivePriceOutcome
   reason: string
@@ -129,6 +135,15 @@ export function signedOfferProblem(offer: Pick<SignedOfferV1, 'peerId' | 'servic
   return null
 }
 
+/** Formats integer USDC base units (6 decimals) as a dollar string without float math. */
+function formatUsdc(baseUnits: bigint): string {
+  const whole = baseUnits / 1_000_000n
+  const frac = baseUnits % 1_000_000n
+  if (frac === 0n) return `$${whole}`
+  if (frac % 10_000n === 0n) return `$${whole}.${(frac / 10_000n).toString().padStart(2, '0')}`
+  return `$${whole}.${frac.toString().padStart(6, '0').replace(/0+$/, '')}`
+}
+
 /** Judges one offer. */
 export function judgeExcessivePrice(input: {
   epoch: bigint
@@ -137,9 +152,13 @@ export function judgeExcessivePrice(input: {
   offer: SignedOfferV1
   cap: Pick<AuditPriceCap, 'model' | 'reference' | 'source'> | null
   ratio: number
+  /** Minimum prior-epoch settled volume on the model, in USDC base units (6 decimals). Defaults to $500. */
+  minModelVolumeUsdc?: bigint
   usage: ModelUsageShare & { epoch: bigint }
 }): ExcessivePriceRecordV1 {
   const bps = ratioBps(input.ratio)
+  const minModelVolume = input.minModelVolumeUsdc ?? DEFAULT_EXCESSIVE_PRICE_MIN_MODEL_VOLUME_USDC
+  if (minModelVolume < 0n) throw new Error(`the excessive-price minimum volume must be non-negative, not ${minModelVolume}`)
   const usage = {
     epoch: input.usage.epoch.toString(),
     ...(input.usage.seller ? { seller: input.usage.seller } : {}),
@@ -163,6 +182,7 @@ export function judgeExcessivePrice(input: {
       ? { model: input.cap.model, source: input.cap.source, pricing: { inputUsdPerMillion: input.cap.reference.inputUsdPerMillion, outputUsdPerMillion: input.cap.reference.outputUsdPerMillion } }
       : { model: input.model, source: 'configured' as const, pricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
     ratioBps: bps,
+    minModelVolume: minModelVolume.toString(),
     usage,
   }
   if (!input.usage.topUsed) {
@@ -172,6 +192,15 @@ export function judgeExcessivePrice(input: {
       reason: usage.seller
         ? `seller ${usage.seller} had ${usage.shareBps} bps of its epoch ${usage.epoch} settled volume on ${input.model}, not more than 20%`
         : `${input.model} had ${usage.shareBps} bps of epoch ${usage.epoch}'s settled volume, not more than 20%`,
+    }
+  }
+  if (input.usage.modelVolume < minModelVolume) {
+    return {
+      ...base,
+      outcome: 'not-applicable',
+      reason: usage.seller
+        ? `seller ${usage.seller} settled ${formatUsdc(input.usage.modelVolume)} on ${input.model} in epoch ${usage.epoch}, below the ${formatUsdc(minModelVolume)} minimum`
+        : `${input.model} settled ${formatUsdc(input.usage.modelVolume)} in epoch ${usage.epoch}, below the ${formatUsdc(minModelVolume)} minimum`,
     }
   }
   if (!input.cap) return { ...base, outcome: 'inconclusive', reason: `no reference price for ${input.model}` }
@@ -185,7 +214,7 @@ export function judgeExcessivePrice(input: {
   if (offer.cachedInputUsdPerMillion != null && aboveCap(offer.cachedInputUsdPerMillion, reference.inputUsdPerMillion, bps)) {
     over.push(`cached input $${offer.cachedInputUsdPerMillion} > $${reference.inputUsdPerMillion} × ${bps / 10_000}`)
   }
-  if (over.length > 0) return { ...base, outcome: 'flag', reason: `priced above the reference on a model with >20% of the seller's volume: ${over.join('; ')}` }
+  if (over.length > 0) return { ...base, outcome: 'flag', reason: `priced above the reference on a model with >20% of the seller's volume (${formatUsdc(input.usage.modelVolume)} settled): ${over.join('; ')}` }
   return { ...base, outcome: 'pass', reason: `priced within ${bps / 10_000}× the reference` }
 }
 

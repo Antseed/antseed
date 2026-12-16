@@ -23,6 +23,7 @@ export function judgeCapturedOffers(input: {
     | ReadonlyMap<string, ModelUsageShare & { epoch: bigint }>
     | ((offer: CapturedOfferV1) => (ModelUsageShare & { epoch: bigint }) | null)
   ratio?: number
+  minModelVolumeUsdc?: bigint
 }): ExcessivePriceRecordV1[] {
   const latest = new Map<string, CapturedOfferV1>()
   for (const offer of input.offers) {
@@ -37,7 +38,9 @@ export function judgeCapturedOffers(input: {
     if (!usage) continue
     records.push(judgeExcessivePrice({
       epoch: input.epoch, model: offer.model, agentId: BigInt(offer.agentId!), offer: offer.offer, cap: offer.cap,
-      ratio: input.ratio ?? DEFAULT_EXCESSIVE_PRICE_RATIO, usage,
+      ratio: input.ratio ?? DEFAULT_EXCESSIVE_PRICE_RATIO,
+      ...(input.minModelVolumeUsdc !== undefined ? { minModelVolumeUsdc: input.minModelVolumeUsdc } : {}),
+      usage,
     }))
   }
   return records.sort((a, b) => a.model.localeCompare(b.model) || (BigInt(a.agentId) < BigInt(b.agentId) ? -1 : BigInt(a.agentId) > BigInt(b.agentId) ? 1 : a.serviceHash.localeCompare(b.serviceHash)))

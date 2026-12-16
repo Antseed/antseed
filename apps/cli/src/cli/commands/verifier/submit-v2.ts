@@ -15,7 +15,7 @@ import {
 import { createPublishedFlagReader, sameCheckFilter } from '../../../verifier/same-check.js'
 import type { TestTimingConfig } from '../../../verifier/test-timing.js'
 import { auditedModels, findAuditedModelKey } from '../../../verifier/audited-models.js'
-import { readCapturedOffers, type ExcessivePriceRecordV1 } from '../../../verifier/methods/excessive-price/excessive-price.js'
+import { microUsd, readCapturedOffers, type ExcessivePriceRecordV1 } from '../../../verifier/methods/excessive-price/excessive-price.js'
 import { judgeCapturedOffers, previousEpochVolume, sellerUsageShare, writeExcessivePriceFile } from '../../../verifier/methods/excessive-price/judge-epoch.js'
 import { prepareKbfV2, recheckKbfV2, sendKbfV2 } from '../../../verifier/publish/kbf-v2.js'
 import { attachExcessivePrice, excessivePriceOnlyAudit, prepareBilling, recheckBilling, sendBilling, splitBillingAudit } from '../../../verifier/publish/billing.js'
@@ -366,7 +366,10 @@ async function excessivePriceRecords(input: SubmitV2Input & { audited: bigint; r
       epoch: input.audited,
       offers,
       usage: sellerUsageShare(read, models, sellerByAgent),
-      ...(verifier?.excessivePriceRatio ? { ratio: verifier.excessivePriceRatio } : {}),
+      ...(verifier?.excessivePriceRatio !== undefined ? { ratio: verifier.excessivePriceRatio } : {}),
+      ...(verifier?.excessivePriceMinVolumeUsd !== undefined
+        ? { minModelVolumeUsdc: microUsd(verifier.excessivePriceMinVolumeUsd) }
+        : {}),
     })
     const path = await writeExcessivePriceFile(input.evidenceDir, input.audited.toString(), records)
     console.log(chalk.dim(`Excessive-price check: ${records.length} offer(s) judged, ${records.filter((r) => r.outcome === 'flag').length} flagged, epoch ${read.epoch}'s volume ${read.cached ? 'from the cache' : 'read from the chain'} (${path})`))

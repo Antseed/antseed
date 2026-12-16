@@ -300,7 +300,8 @@ async function makeAuditors(world: World, tag: string): Promise<Auditor[]> {
     await writeFile(join(dataDir, 'identity.key'), `${wallet.privateKey.slice(2)}\n`, { mode: 0o600 })
     await writeFile(configPath, JSON.stringify({
       payments: { preferredMethod: 'crypto', crypto: world.crypto },
-      verifier: { evidenceDir, banksDir, auditor: wallet.address, testModels: [MODEL], ...FIXTURE_CONFIG },
+      // Local Anvil settlements stay under FIRST_SIGN_CAP ($1), so lower the $500 excessive-price floor for e2e fixtures.
+      verifier: { evidenceDir, banksDir, auditor: wallet.address, testModels: [MODEL], excessivePriceMinVolumeUsd: 0.05, ...FIXTURE_CONFIG },
     }))
     auditors.push({ name, wallet, dataDir, configPath, evidenceDir, banksDir })
   }
