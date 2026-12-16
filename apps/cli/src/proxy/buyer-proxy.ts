@@ -6303,6 +6303,8 @@ export class BuyerProxy {
         isVideo: boolean
       },
     ): PeerDispatchResult => {
+      // The seller may have billed this reply: tell the client's SDK not to buy it again. Set here, since a seller's own copy is dropped.
+      if (!allowReplay) res.setHeader('x-should-retry', 'false')
       const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs)
       // Translated 2xx replies, buffered JSON or buffered SSE, follow the adapter's canonical
       // no-answer verdict (`endedWithoutAnswer`), matching streamed translations; native and

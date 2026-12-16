@@ -136,11 +136,14 @@ test('planning every model costs a small multiple of listing the network without
 test('routing chat requests over a large network reads the open channels once per request', async () => {
   const peers = makeNetwork()
   const { proxy, channelReads } = makeProxy(peers)
-  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => ({
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string; path: string }) => ({
     requestId: request.requestId,
     statusCode: 200,
     headers: { 'content-type': 'application/json' },
-    body: Buffer.from(JSON.stringify({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] })),
+    // Each seller answers in the protocol routing chose for it.
+    body: Buffer.from(JSON.stringify(request.path === '/v1/messages'
+      ? { type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' }
+      : { choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] })),
   })
 
   for (let i = 0; i < 20; i += 1) {

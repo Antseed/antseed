@@ -7915,8 +7915,73 @@ for (const [code, statusCode] of [['rate_limit_exceeded', 429], ['server_error',
     assert.equal(response.statusCode, statusCode, response.body)
     assert.equal(calls.routing, 1)
     assert.deepEqual(calls.requests.map(entry => entry.peer.peerId), [first.peerId])
+    assert.equal(headerValue(response.headers, 'x-should-retry'), 'false')
   })
 }
+
+/** A header of the client's reply, whatever its case. */
+function headerValue(headers: Record<string, string>, name: string): string | undefined {
+  return Object.entries(headers).find(([key]) => key.toLowerCase() === name)?.[1]
+}
+
+for (const stream of [false, true]) {
+  test(`a seller's HTTP 200 the buyer turns into an error tells the client's SDK not to buy it again, whatever the seller said (stream: ${stream})`, async () => {
+    const failed = (code: string) => ({
+      id: 'resp_1', object: 'response', status: 'failed', output: [], usage: { input_tokens: 1000, output_tokens: 100 }, error: { code, message: 'upstream said no' },
+    })
+    const queued = sseEvent('response.queued', { response: { id: 'resp_job', status: 'queued' } })
+    for (const [protocol, body, statusCode] of <Array<[ServiceApiProtocol, unknown, number]>>[
+      ['openai-responses', failed('rate_limit_exceeded'), 429],
+      ['openai-responses', failed('server_error'), 502],
+      ['openai-responses', failed('context_length_exceeded'), 400],
+      ['anthropic-messages', messagesFailure('overloaded_error'), 503],
+      // A job the seller accepted, which a translated client gets as a 502.
+      ['openai-responses', queued, 502],
+    ]) {
+      for (const sellerSays of <Array<Record<string, string>>>[{ 'X-Should-Retry': 'true' }, { 'x-should-retry': 'true' }]) {
+        const label = `${protocol} ${statusCode} ${JSON.stringify(sellerSays)}`
+        const answerBody = protocol === 'anthropic-messages' ? messagesAnswer : responsesAnswer
+        const { res, attempts, peers } = await translatedFailover(protocol, { body, headers: sellerSays }, answerBody, stream)
+        assert.deepEqual(attempts, [peers.cheap.peerId], label)
+        assert.equal(res.statusCode, statusCode, label)
+        assert.equal(headerValue(res.headers, 'x-should-retry'), 'false', label)
+      }
+    }
+  })
+}
+
+test('a genuine upstream error or a native accepted job leaves the client\'s retries alone, and drops the seller\'s retry advice', async () => {
+  const job = { id: 'resp_job', object: 'response', status: 'queued', background: true, output: [] }
+  for (const [protocol, sellerStatus, body, path, clientStatus] of <Array<[ServiceApiProtocol, number, unknown, string, number]>>[
+    ['openai-responses', 429, { error: { code: 'rate_limit_exceeded', message: 'slow down' } }, '/v1/chat/completions', 429],
+    ['openai-responses', 502, { error: { code: 'server_error', message: 'upstream said no' } }, '/v1/chat/completions', 502],
+    ['openai-chat-completions', 503, { error: { type: 'overloaded_error', message: 'busy' } }, '/v1/chat/completions', 503],
+    ['anthropic-messages', 529, messagesFailure('overloaded_error'), '/v1/chat/completions', 503],
+    ['openai-responses', 200, job, '/v1/responses', 200],
+  ]) {
+    const label = `${protocol} ${sellerStatus}`
+    const { cheap, extra } = makeModelSellers()
+    const { proxy } = makeBufferedReplyFixture({
+      protocol, peers: [cheap, extra],
+      reply: (requestId) => {
+        const response = jsonResponse(requestId, sellerStatus, body)
+        return { ...response, headers: { ...response.headers, 'X-Should-Retry': 'true', 'retry-after': '0' } }
+      },
+    })
+    const prompt = path === '/v1/responses' ? { input: 'hi', background: true } : { messages: [{ role: 'user', content: 'hi' }] }
+    const res = await invokeProxy(proxy, makeProxyRequest({ path, body: { model: 'gpt-5', ...prompt } }))
+    assert.equal(res.statusCode, clientStatus, label)
+    assert.equal(headerValue(res.headers, 'x-should-retry'), undefined, label)
+  }
+})
+
+test('an explicit Responses HTTP 502 that names a rate limit moves on to the next seller, as any 502 does', async () => {
+  const rateLimited = { error: { type: 'api_error', code: 'rate_limit_exceeded', message: 'slow down' } }
+  const { res, attempts, peers } = await translatedFailover('openai-responses', { statusCode: 502, body: rateLimited, headers: { 'retry-after': '0' } }, responsesAnswer)
+  assert.deepEqual(attempts, [peers.cheap.peerId, peers.extra.peerId])
+  assert.equal(res.statusCode, 200)
+  assert.equal(JSON.parse(res.body).choices[0].message.content, 'answer')
+})
 
 test('a seller\'s HTTP 200 failure translated to 429 with a long Retry-After is sent again to no seller, and puts it last for later requests', async () => {
   const failed = { id: 'resp_1', object: 'response', status: 'failed', output: [], error: { code: 'rate_limit_exceeded', message: 'slow down' } }

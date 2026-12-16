@@ -483,9 +483,10 @@ function collapseResponsesSseResponse(
   response: SerializedHttpResponse,
   movedInstructions?: string,
 ): SerializedHttpResponse {
-  const text = new TextDecoder().decode(response.body);
-  // The blank line ends a last event the upstream left open; one cut mid-data is ignored instead.
-  const answer = bufferedSseAnswer('openai-responses', `${text}\n\n`) ?? bufferedSseAnswer('openai-responses', text);
+  // A last event the upstream left without its blank line is read as dispatched; one cut mid-data is ignored instead.
+  const answer = bufferedSseAnswer('openai-responses', new TextDecoder().decode(response.body), {
+    tryDispatchTrailingEvent: true,
+  });
   if (!answer) return response;
   // A job still queued or in progress is a Response too: the client reads its ID from the JSON.
   const failed = answer.type === 'error' || answer.status === 'failed' || answer.status === 'cancelled';

@@ -90,10 +90,12 @@ type AttemptRecord = {
   firstByteAtMs: number | null
   streamed: boolean
   /**
-   * `unfinished`: a streamed answer that ended without its protocol's end signal, or a background job the seller accepted and has not ended (not sent; it only keeps the seller from counting as the one that answered).
-   * `acceptedJob`: that background job. It is neither a seller success nor a failure, so it sends no `buyer_seller_attempt`.
+   * `answerState` (not sent; either keeps the seller from counting as the one that answered):
+   * `unfinished`, a streamed answer that ended without its protocol's end signal;
+   * `accepted-job`, a background job the seller accepted and has not ended. It is neither a seller
+   * success nor a failure, so it sends no `buyer_seller_attempt`, and no answer timing.
    */
-  result: { outcome: RequestOutcome; failureReason: AttemptFailureReason; httpStatus?: number; emptyAnswer: boolean; unfinished?: boolean; acceptedJob?: boolean } | null
+  result: { outcome: RequestOutcome; failureReason: AttemptFailureReason; httpStatus?: number; emptyAnswer: boolean; answerState?: 'unfinished' | 'accepted-job' } | null
 }
 
 /**
@@ -239,10 +241,10 @@ export class RequestTrace {
     const emptyAnswer = result.done
       ? result.outcome === 'empty' || (result.outcome === 'incomplete-client-answer' && result.reason === 'empty')
       : result.emptyAnswer === true
-    const acceptedJob = result.done && result.outcome === 'accepted-job'
-    const unfinished = acceptedJob || (result.done
+    const unfinished = result.done
       && ((result.outcome === 'incomplete-client-answer' && result.reason === 'unfinished')
-        || (result.outcome === 'seller-interrupted' && result.reason === 'missing-end-signal')))
+        || (result.outcome === 'seller-interrupted' && result.reason === 'missing-end-signal'))
+    const answerState = result.done && result.outcome === 'accepted-job' ? 'accepted-job' : unfinished ? 'unfinished' : undefined
     if (result.done) {
       // A video download marks the trace itself instead of returning this.
       const interrupted = dispatchInterruption(result) ?? this.interrupted
@@ -269,7 +271,7 @@ export class RequestTrace {
       failureReason = classifyFailureReason(signal, failureText, context)
       httpStatus = failureHttpStatus(signal, failureText)
     }
-    this._closeOpenAttempt(atMs, { outcome, failureReason, ...(httpStatus !== undefined ? { httpStatus } : {}), emptyAnswer, ...(unfinished ? { unfinished } : {}), ...(acceptedJob ? { acceptedJob } : {}) })
+    this._closeOpenAttempt(atMs, { outcome, failureReason, ...(httpStatus !== undefined ? { httpStatus } : {}), emptyAnswer, ...(answerState ? { answerState } : {}) })
   }
 
   /** Ends the running attempt; with no result given, it failed in a way the proxy did not report. */
@@ -314,7 +316,7 @@ export class RequestTrace {
   /** The seller that answered the request: it and its last attempt succeeded, with an answer neither empty nor unfinished. Null otherwise. */
   answeringSeller(outcome: RequestOutcome): string | null {
     const result = this.attemptLog.at(-1)?.result
-    const answered = outcome === 'success' && result?.outcome === 'success' && !result.emptyAnswer && !result.unfinished
+    const answered = outcome === 'success' && result?.outcome === 'success' && !result.emptyAnswer && !result.answerState
     return answered ? this.lastSeller : null
   }
 
@@ -386,8 +388,10 @@ export class RequestTrace {
     })
     const { choice, reason } = this._sellerChoice(outcome)
     const usage = outcome === 'success' ? this.usage : null
-    const ttftMs = this.firstByteAtMs === null ? null : Math.max(0, this.firstByteAtMs - this.startedAtMs)
-    const sellerTtftMs = this.firstByteAtMs === null ? null : Math.max(0, this.firstByteAtMs - this.attemptStartedAtMs)
+    // An accepted background job has not answered yet.
+    const firstByteAtMs = this.attemptLog.at(-1)?.result?.answerState === 'accepted-job' ? null : this.firstByteAtMs
+    const ttftMs = firstByteAtMs === null ? null : Math.max(0, firstByteAtMs - this.startedAtMs)
+    const sellerTtftMs = firstByteAtMs === null ? null : Math.max(0, firstByteAtMs - this.attemptStartedAtMs)
     const durationMs = Math.max(0, nowMs - this.startedAtMs)
     return {
       request_id: this.requestId,
@@ -446,7 +450,7 @@ export function attemptEventProperties(trace: RequestTrace): Array<Record<string
   // Numbered before any is left out, so every attempt keeps its place in the request,
   // and capped after, so an attempt that sends nothing takes no place under the cap.
   const records = trace.attemptRecords().flatMap((attempt, index) => (
-    attempt.result && !attempt.result.acceptedJob && SELLER_ID_PATTERN.test(attempt.seller)
+    attempt.result && attempt.result.answerState !== 'accepted-job' && SELLER_ID_PATTERN.test(attempt.seller)
       ? [{ attempt, number: index + 1, result: attempt.result }]
       : []
   ))

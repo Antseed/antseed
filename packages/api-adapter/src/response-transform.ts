@@ -179,8 +179,6 @@ function mapRelayedErrorStatus(statusCode: number, error: unknown, options: Serv
   if (!isRecord(error)) return statusCode;
   // A relayed `billing_error` is the seller's upstream account out of credit, as on a 2xx (see MESSAGES_ERROR_STATUS).
   if (statusCode === 402 && options.from === 'anthropic-messages' && error.type === 'billing_error') return 502;
-  // A seller that collapses a failed Responses stream into JSON sends every failure as a 502, a bad request included.
-  if (statusCode === 502 && options.from === 'openai-responses') return openAIErrorStatus(error);
   return statusCode;
 }
 

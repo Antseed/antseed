@@ -1238,16 +1238,157 @@ describe('provider-openai-responses plugin', () => {
       expect(JSON.parse(own.text).error.message).toBe('inner');
     });
 
-    it('passing on as sent a stream whose broken data follows a queued job, never the stale job', async () => {
+    it('never returning the stale job a queued stream left before broken data, but the failure that follows it', async () => {
       const queued = event('response.queued', { response: { id: 'resp_1', object: 'response', status: 'queued', background: true } });
       const broken = 'event: response.output_text.delta\ndata: broken\n\n';
       const failed = event('response.failed', { response: { id: 'resp_1', status: 'failed', error: { message: 'failed' } } });
-      for (const sse of [queued + broken + failed, queued + broken]) {
-        const { response, text } = await collapse(sse);
-        expect(text).toBe(sse);
+      const reported = await collapse(queued + broken + failed);
+      expect(reported.response.statusCode).toBe(502);
+      expect(JSON.parse(reported.text)).toEqual({ error: { type: 'api_error', message: 'failed' } });
+      const unread = await collapse(queued + broken);
+      expect(unread.text).toBe(queued + broken);
+      for (const { response } of [reported, unread]) {
         const translated = transformResponseWithOutcome(response, { from: 'openai-responses', to: 'openai-chat-completions' });
         expect(translated?.response.statusCode).toBe(502);
         expect(translated?.acceptedJob).toBeUndefined();
+      }
+    });
+
+    it('returning, after broken data, only a terminal response whole by itself as JSON', async () => {
+      const broken = 'event: response.output_text.delta\ndata: broken\n\n';
+      const stale = event('response.output_text.delta', { output_index: 0, delta: 'stale' })
+        + event('response.output_item.done', { output_index: 1, item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '{}' } });
+      const late = event('response.output_text.delta', { output_index: 0, delta: 'late' });
+      for (const ending of [
+        terminal('response.completed', [message('Final')]),
+        event('response.completed', { response: { status: 'completed', output: [], output_text: 'Final' } }),
+      ]) {
+        const { response, text } = await collapse(created + stale + broken + late + ending);
+        expect(response.statusCode).toBe(200);
+        expect(response.headers['content-type']).toBe('application/json');
+        expect(outputOf(text)).toEqual([message('Final')]);
+      }
+      for (const ending of [ended, terminal('response.completed', [{ type: 'message', content: [] }])]) {
+        const sse = created + stale + broken + late + ending;
+        expect((await collapse(sse)).text).toBe(sse);
+      }
+    });
+
+    it('leaving out a closed function or custom tool call the terminal [message] omits, but keeping one beside flat text', async () => {
+      const calls = [
+        { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '{"x":1}', status: 'completed' },
+        { type: 'custom_tool_call', id: 'ctc_1', call_id: 'call_2', name: 'apply_patch', input: '*** Begin Patch', status: 'completed' },
+      ];
+      for (const item of calls) {
+        const closed = event('response.output_item.done', { output_index: 0, item });
+        const { response, text } = await collapse(created + closed + terminal('response.completed', [message('done')]));
+        expect(response.statusCode).toBe(200);
+        expect(outputOf(text)).toEqual([message('done')]);
+        const flat = await collapse(created + closed + event('response.completed', { response: { status: 'completed', output: [], output_text: 'done' } }));
+        expect(outputOf(flat.text)).toEqual([item, message('done')]);
+      }
+    });
+
+    it('keeping a terminal content part it does not assemble at its place', async () => {
+      const custom = (n: number) => ({ type: 'x_relay_part', data: `kept ${n}` });
+      const textPart = { type: 'output_text', text: 'answer', annotations: [{ type: 'url_citation', url: 'https://example.com' }] };
+      const delta = (content_index: number, value: string) => event('response.output_text.delta', { output_index: 0, content_index, delta: value });
+      const contentOf = async (sse: string) => (outputOf((await collapse(created + sse)).text) as Array<{ content: unknown }>)[0]?.content;
+      const whole = (content: unknown[]) => terminal('response.completed', [{ type: 'message', content }]);
+      expect(await contentOf(delta(1, 'ans') + whole([custom(0), textPart, custom(2)]))).toEqual([custom(0), textPart, custom(2)]);
+      expect(await contentOf(delta(1, 'hi') + whole([custom(0)]))).toEqual([custom(0), { type: 'output_text', text: 'hi' }]);
+      expect(await contentOf(delta(0, 'draft') + whole([custom(0)]))).toEqual([custom(0)]);
+      // An empty terminal text part keeps its annotations beside the text the stream gave it.
+      const annotated = { type: 'output_text', text: '', annotations: textPart.annotations };
+      expect(await contentOf(delta(0, 'answer') + whole([annotated, custom(1)]))).toEqual([textPart, custom(1)]);
+    });
+
+    const chatOf = (response: { statusCode: number; headers: Record<string, string>; body: Uint8Array }) => {
+      const translated = transformResponseWithOutcome(response, { from: 'openai-responses', to: 'openai-chat-completions' });
+      return { status: translated?.response.statusCode, noAnswer: translated?.noAnswer, text: new TextDecoder().decode(translated?.response.body) };
+    };
+
+    it('taking the messages a terminal message gives over separate streamed ones, and a whole item snapshot over its parts', async () => {
+      const delta = (output_index: number, value: string, content_index = 0) => event('response.output_text.delta', { output_index, content_index, delta: value });
+      const streamed = delta(0, 'First. ') + delta(1, 'Second.');
+      for (const text of ['First. Second.', 'Second.']) {
+        const { response, text: body } = await collapse(created + streamed + terminal('response.completed', [message(text)]));
+        expect(outputOf(body)).toEqual([message(text)]);
+        expect(JSON.parse(chatOf(response).text).choices[0].message.content).toBe(text);
+      }
+      const snapshot = event('response.output_item.done', { output_index: 0, item: message('AB') });
+      const { text } = await collapse(created + delta(0, 'A', 0) + delta(0, 'B', 1) + snapshot + ended);
+      expect(outputOf(text)).toEqual([message('AB')]);
+    });
+
+    it('giving flat output_text to empty message shells, or beside a part of another kind', async () => {
+      const shell = { type: 'message', content: [] };
+      const flat = (output: unknown[], text: string) => event('response.completed', { response: { status: 'completed', output, output_text: text } });
+      const twoShells = await collapse(created + flat([shell, shell], 'Final'));
+      expect(outputOf(twoShells.text)).toEqual([message('Final'), shell]);
+      expect(chatOf(twoShells.response).noAnswer).toBeFalsy();
+      expect(JSON.parse(chatOf(twoShells.response).text).choices[0].message.content).toBe('Final');
+      const added = event('response.output_item.added', { output_index: 0, item: shell });
+      const partial = await collapse(created + added + event('response.output_text.delta', { output_index: 1, delta: 'Hel' }) + flat([], 'Hello'));
+      expect(outputOf(partial.text)).toEqual([shell, message('Hello')]);
+      const custom = { type: 'x_relay_part', data: 'kept' };
+      const beside = await collapse(created + flat([{ type: 'message', content: [custom] }], 'Final'));
+      expect(outputOf(beside.text)).toEqual([{ type: 'message', content: [custom, { type: 'output_text', text: 'Final' }] }]);
+    });
+
+    it("matching a sparse terminal call to the streamed call of its name, never another call's arguments", async () => {
+      const closed = (output_index: number, name: string, args: string) => event('response.output_item.done', {
+        output_index, item: { type: 'function_call', id: `fc_${name}`, call_id: `call_${name}`, name, arguments: args, status: 'completed' },
+      });
+      const { response, text } = await collapse(created + closed(0, 'first', '{"x":1}') + closed(1, 'second', '{"x":2}')
+        + terminal('response.completed', [{ type: 'function_call', name: 'second', arguments: '' }]));
+      expect(outputOf(text)).toEqual([
+        { type: 'function_call', id: 'fc_second', call_id: 'call_second', name: 'second', arguments: '{"x":2}', status: 'completed' },
+      ]);
+      expect(JSON.parse(chatOf(response).text).choices[0].message.tool_calls).toEqual([
+        expect.objectContaining({ id: 'call_second', function: { name: 'second', arguments: '{"x":2}' } }),
+      ]);
+    });
+
+    it('after broken data, never offering an unfinished call for execution, nor answering with an output shell', async () => {
+      const broken = 'event: response.output_text.delta\ndata: broken\n\n';
+      const item = { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup' };
+      const opened = event('response.output_item.added', { output_index: 0, item: { ...item, arguments: '', status: 'in_progress' } });
+      for (const [stated, status] of [[{}, 'incomplete'], [{ status: 'completed' }, 'completed']] as const) {
+        const ending = terminal('response.incomplete', [{ ...item, arguments: '{"a":1}', ...stated }]);
+        // Dispatched, or a last event without its blank line.
+        for (const sse of [created + opened + broken + ending, created + opened + broken + ending.slice(0, -2)]) {
+          const { response, text } = await collapse(sse);
+          expect(response.statusCode).toBe(200);
+          expect(outputOf(text)).toMatchObject([{ name: 'lookup', status }]);
+          const chat = chatOf(response);
+          if (status === 'completed') expect(JSON.parse(chat.text).choices[0].message.tool_calls).toHaveLength(1);
+          else expect(chat.text).not.toContain('lookup');
+        }
+      }
+      for (const shell of [[{ type: 'reasoning' }], [{ type: 'custom_tool_call', name: 'x', call_id: 'c1' }], [null]]) {
+        const sse = created + broken + terminal('response.completed', shell);
+        const { response, text } = await collapse(sse);
+        expect(text, JSON.stringify(shell)).toBe(sse);
+        expect(chatOf(response).status).toBe(502);
+      }
+    });
+
+    it('keeping an explicit upstream HTTP 502 for native and translated clients, and mapping only a failure in an HTTP 200', async () => {
+      vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: TimerHandler) => {
+        if (typeof fn === 'function') fn();
+        return 0 as unknown as ReturnType<typeof setTimeout>;
+      }) as typeof setTimeout);
+      for (const [code, mapped] of [['rate_limit_exceeded', 429], ['context_length_exceeded', 400]] as const) {
+        const sse = event('error', { error: { code, message: 'no' } });
+        for (const [status, expected] of [[502, 502], [200, mapped]] as const) {
+          const { response } = await collapse(sse, { status });
+          expect(response.statusCode, `${code} over HTTP ${status}`).toBe(expected);
+          for (const to of ['openai-chat-completions', 'anthropic-messages'] as const) {
+            const translated = transformResponseWithOutcome(response, { from: 'openai-responses', to });
+            expect(translated?.response.statusCode, `${code} over HTTP ${status} to ${to}`).toBe(expected);
+          }
+        }
       }
     });
   });

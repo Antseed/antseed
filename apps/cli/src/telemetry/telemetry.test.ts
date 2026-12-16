@@ -1481,7 +1481,7 @@ test('buyer_seller_attempt: each way a dispatch finished is recorded as it was',
     assert.equal(record.outcome, outcome, label)
     assert.equal(record.failureReason, failureReason, label)
     assert.equal(record.emptyAnswer, emptyAnswer, label)
-    assert.equal(record.unfinished === true, unfinished, label)
+    assert.equal(record.answerState === 'unfinished', unfinished, label)
     assert.equal(trace.answeringSeller('success'), answered ? SELLER : null, label)
     trace.finish(status, false, 20)
     const [attempt] = attemptEventProperties(trace)
@@ -1500,7 +1500,7 @@ test('buyer_seller_attempt: each way a dispatch finished is recorded as it was',
   assert.equal(video.attemptRecords()[0]!.result!.failureReason, 'seller_dropped_mid_answer')
 })
 
-test('buyer_seller_attempt: an accepted background job sends none, whatever status the client got', () => {
+test('buyer_seller_attempt: an accepted background job sends none, whatever status the client got, and no answer timing', () => {
   const FAILING = '1'.repeat(40)
   const ACCEPTING = '2'.repeat(40)
   for (const status of [200, 502]) {
@@ -1509,10 +1509,26 @@ test('buyer_seller_attempt: an accepted background job sends none, whatever stat
     trace.noteAttempt(FAILING, 0)
     trace.noteAttemptResult({ done: false, statusCode: 503, responseBody: Buffer.from('overloaded'), errorMessage: null }, 503, 5)
     trace.noteAttempt(ACCEPTING, 6)
+    // The job's acknowledgment arrives like any reply, but it is no answer.
+    trace.noteFirstByte(8)
     trace.noteAttemptResult({ done: true, outcome: 'accepted-job' }, status, 10)
     assert.equal(trace.answeringSeller(status < 400 ? 'success' : 'failed'), null)
-    trace.finish(status, false, 20)
+    const finished = trace.finish(status, false, 20)
+    assert.equal(finished?.['ttft_ms'], undefined)
+    assert.equal(finished?.['seller_ttft_ms'], undefined)
+    assert.equal(finished?.['duration_ms'], 20)
     assert.deepEqual(attemptEventProperties(trace).map((attempt) => [attempt['seller_id'], attempt['outcome'], attempt['attempt_number']]), [[FAILING, 'failed', 1]])
+  }
+  // An answer, finished or cut short, keeps its timing.
+  for (const result of [{ done: true, outcome: 'completed' }, { done: true, outcome: 'incomplete-client-answer', reason: 'unfinished' }] as const) {
+    const trace = new RequestTrace(0, true)
+    trace.model = 'gpt-5'
+    trace.noteAttempt(ACCEPTING, 6)
+    trace.noteFirstByte(8)
+    trace.noteAttemptResult(result, 200, 10)
+    const finished = trace.finish(200, false, 20)
+    assert.equal(finished?.['ttft_ms'], 8, result.outcome)
+    assert.equal(finished?.['seller_ttft_ms'], 2, result.outcome)
   }
 })
 
@@ -1539,6 +1555,10 @@ test('an accepted background job reports its request but no seller attempt, nati
         const finished = events.filter((event) => event.event === 'buyer_request_finished')
         assert.equal(finished.length, 1, label)
         assert.equal(finished[0]?.properties['outcome'], native ? 'success' : 'failed', label)
+        // A job no seller has answered yet gives no answer timing, only the request's duration.
+        assert.equal(finished[0]?.properties['ttft_ms'], undefined, label)
+        assert.equal(finished[0]?.properties['seller_ttft_ms'], undefined, label)
+        assert.equal(typeof finished[0]?.properties['duration_ms'], 'number', label)
         const attempts = events.filter((event) => event.event === 'buyer_seller_attempt').map((event) => event.properties)
         const expected = FAILING in answers ? [[FAILING, 'failed', 1]] : []
         assert.deepEqual(attempts.map((attempt) => [attempt['seller_id'], attempt['outcome'], attempt['attempt_number']]), expected, label)

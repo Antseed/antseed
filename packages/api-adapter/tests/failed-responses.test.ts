@@ -232,18 +232,20 @@ describe('translated buffered replies', () => {
     expect(translate(responses, chat, multiline.replaceAll('\n', '\r\n')).json().choices[0].message.content).toBe('joined');
   });
 
-  it('keeps streamed items a partial terminal output leaves out or repeats as empty shells', () => {
+  it('keeps streamed text a partial terminal output leaves out or repeats as an empty shell, and only the calls it holds', () => {
     const fc = { ...call('{"x":1}'), id: 'fc_1' };
     const streamedItems = event('response.output_text.delta', { output_index: 0, delta: 'Looking it up' })
       + event('response.output_item.done', { output_index: 1, item: fc });
-    const expected = [
-      { type: 'text', text: 'Looking it up' },
-      { type: 'tool_use', id: 'call_1', name: 'lookup', input: { x: 1 } },
-    ];
-    for (const output of [[fc], [{ type: 'message', content: [] }, fc], [{ type: 'message', content: [] }]]) {
+    const text = { type: 'text', text: 'Looking it up' };
+    for (const output of [[fc], [{ type: 'message', content: [] }, fc]]) {
       const ended = event('response.completed', { response: { status: 'completed', output } });
-      expect(translate(responses, messages, streamedItems + ended).json().content).toEqual(expected);
+      expect(translate(responses, messages, streamedItems + ended).json().content).toEqual([
+        text, { type: 'tool_use', id: 'call_1', name: 'lookup', input: { x: 1 } },
+      ]);
     }
+    // A call the terminal output leaves out is no part of the answer.
+    const shellOnly = event('response.completed', { response: { status: 'completed', output: [{ type: 'message', content: [] }] } });
+    expect(translate(responses, messages, streamedItems + shellOnly).json().content).toEqual([text]);
     // A terminal snapshot may finish streamed arguments.
     const partial = event('response.output_item.added', { output_index: 0, item: call('') })
       + event('response.function_call_arguments.delta', { output_index: 0, delta: '{"x":' });
@@ -361,16 +363,20 @@ describe('translated buffered replies', () => {
     ]);
   });
 
-  it('maps request errors a seller collapsed into a Responses HTTP 502, and leaves other 502s alone', () => {
-    for (const [code, status] of [['context_length_exceeded', 400], ['rate_limit_exceeded', 429], ['server_error', 502]] as const) {
+  it('keeps an explicit Responses HTTP 502 whatever its error says, and maps only a failure inside an HTTP 200', () => {
+    for (const code of ['context_length_exceeded', 'rate_limit_exceeded', 'server_error']) {
       for (const error of [{ type: code, message: 'failed' }, { type: 'api_error', code, message: 'failed' }]) {
         for (const to of [chat, messages] as const) {
-          expect(translate(responses, to, { error }, false, 502).status).toBe(status);
+          expect(translate(responses, to, { error }, false, 502).status).toBe(502);
         }
       }
     }
+    for (const [code, status] of [['context_length_exceeded', 400], ['rate_limit_exceeded', 429]] as const) {
+      for (const to of [chat, messages] as const) {
+        expect(translate(responses, to, { status: 'failed', error: { code, message: 'failed' } }).status).toBe(status);
+      }
+    }
     expect(translate(responses, chat, { error: 'context_length_exceeded' }, false, 502).status).toBe(502);
-    // Only a 502 hides the real status, and only from a Responses seller.
     expect(translate(responses, chat, { error: { code: 'context_length_exceeded' } }, false, 503).status).toBe(503);
     expect(translate(chat, responses, { error: { code: 'context_length_exceeded' } }, false, 502).status).toBe(502);
   });
@@ -523,19 +529,22 @@ describe('translated buffered replies', () => {
       response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output },
     });
     const incomplete = ended('response.incomplete', []);
+    const lookup = { ...call('{"a":1}'), status: 'completed' };
     for (const body of [
       done + added({}) + args + incomplete,
       done + added({ status: null }) + args + incomplete,
       done + added({}) + incomplete,
       done + args + incomplete,
       // A terminal item without a status ends no `in_progress` when the response itself is incomplete.
-      done + added({ status: 'in_progress' }) + args + ended('response.completed', [{ ...cut, arguments: '{"x":1}' }]),
+      done + added({ status: 'in_progress' }) + args + ended('response.completed', [lookup, { ...cut, arguments: '{"x":1}' }]),
       // A cut answer's terminal item without a definite status does not close a call the stream left open.
-      done + added({}) + args + ended('response.incomplete', [{ ...cut, arguments: '{"x":1}' }]),
-      done + added({ status: 'in_progress' }) + args + ended('response.incomplete', [{ ...cut, arguments: '{"x":1}', status: null }]),
+      done + added({}) + args + ended('response.incomplete', [lookup, { ...cut, arguments: '{"x":1}' }]),
+      done + added({ status: 'in_progress' }) + args + ended('response.incomplete', [lookup, { ...cut, arguments: '{"x":1}', status: null }]),
     ]) {
       expect(executableCalls(body)).toEqual(Array(4).fill(['lookup']));
     }
+    // A terminal output that holds only the unfinished call holds no call to execute.
+    expect(executableCalls(done + added({}) + args + ended('response.incomplete', [{ ...cut, arguments: '{"x":1}' }]))).toEqual(Array(4).fill([]));
   });
 
   it('leaves out a call a cut answer ended before any arguments, which Responses marks incomplete', () => {
@@ -988,7 +997,7 @@ describe('translated buffered replies', () => {
     }
   });
 
-  it('leaves out a streamed call a non-empty completed output omits unless the stream closed it whole', () => {
+  it('leaves out every streamed call a non-empty completed output omits, and keeps one closed whole only when the output is empty', () => {
     const message = { type: 'message', content: [{ type: 'output_text', text: 'done' }] };
     const completed = (output: unknown[]) => event('response.completed', { response: { status: 'completed', output } });
     const added = (item: object) => event('response.output_item.added', { output_index: 0, item: { ...call(''), ...item } });
@@ -1004,6 +1013,8 @@ describe('translated buffered replies', () => {
       // Closed calls whose arguments were cut.
       added({}) + args('{"x":') + closed({}),
       added({}) + args('{"x":') + closed({ arguments: '' }),
+      // A call closed whole: the terminal output says which calls the answer holds.
+      added({}) + args('{"x":1}') + closed({}),
     ]) {
       const body = stream + completed([message]);
       for (const to of [chat, messages]) {
@@ -1018,11 +1029,29 @@ describe('translated buffered replies', () => {
     // An empty terminal output says nothing of the calls: the cut arguments stay, and are rejected.
     const cutClosed = added({}) + args('{"x":') + closed({});
     expect(translate(responses, chat, cutClosed + completed([])).status).toBe(502);
-    // A call the stream closed whole joins the terminal message.
-    const whole = added({}) + args('{"x":1}') + closed({}) + completed([message]);
+    // A call the stream closed whole is the answer when the terminal output is empty.
+    const whole = added({}) + args('{"x":1}') + closed({}) + completed([]);
     expect(translate(responses, chat, whole).json().choices[0].message).toMatchObject({
-      content: 'done', tool_calls: [{ function: { name: 'lookup', arguments: '{"x":1}' } }],
+      tool_calls: [{ function: { name: 'lookup', arguments: '{"x":1}' } }],
     });
+  });
+
+  it('leaves out a closed function or custom tool call a terminal [message] omits, but keeps one beside flat text', () => {
+    const message = { type: 'message', content: [{ type: 'output_text', text: 'done' }] };
+    const completed = (response: object) => event('response.completed', { response: { status: 'completed', ...response } });
+    const fc = { ...call('{"x":1}'), id: 'fc_1', status: 'completed' };
+    const patch = { type: 'custom_tool_call', id: 'ctc_1', call_id: 'call_2', name: 'apply_patch', input: '*** Begin Patch', status: 'completed' };
+    for (const item of [fc, patch]) {
+      const closed = event('response.output_item.done', { output_index: 0, item });
+      expect(bufferedSseAnswer(responses, closed + completed({ output: [message] }))?.output).toEqual([message]);
+      for (const to of [chat, messages] as const) {
+        const result = translate(responses, to, closed + completed({ output: [message] }));
+        expect(result.status).toBe(200);
+        expect(result.text).not.toContain(item.name);
+      }
+      // Flat text says nothing of the calls: one the stream closed stays.
+      expect(bufferedSseAnswer(responses, closed + completed({ output: [], output_text: 'done' }))?.output).toEqual([item, message]);
+    }
   });
 
   it('takes corrected text from a terminal output or item snapshot over the streamed text', () => {
@@ -1120,8 +1149,8 @@ describe('translated buffered replies', () => {
       const output = (body: string) => bufferedSseAnswer(responses, body)?.output;
       // The empty shell at position 1 repeats the streamed message there; the first one is new.
       expect(output(delta(1, 'second') + completed([text('first'), { type: 'message', content: [] }]))).toEqual([text('first'), text('second')]);
-      // Of two streamed messages, the terminal one repeats the one with its text.
-      expect(output(delta(1, 'first') + delta(2, 'second') + completed([text('second')]))).toEqual([text('first'), text('second')]);
+      // Of two streamed messages, the terminal one repeats the one with its text; the message it omits goes with it.
+      expect(output(delta(1, 'first') + delta(2, 'second') + completed([text('second')]))).toEqual([text('second')]);
       // A terminal message renamed at the same position is the same message, and its text stands.
       const renamed = delta(0, 'Monday', 'msg_a') + completed([{ id: 'msg_b', ...text('Tuesday') }]);
       expect(output(renamed)).toEqual([{ id: 'msg_b', ...text('Tuesday') }]);
@@ -1145,6 +1174,42 @@ describe('translated buffered replies', () => {
       + event('response.refusal.delta', { output_index: 0, content_index: 1, delta: 'two' })
       + event('response.completed', { response: { status: 'completed', output: [], output_text: 'one' } });
     expect(translate(responses, chat, parts).json().choices[0].message.content).toBe('one\ntwo');
+  });
+
+  it('never repeats streamed text that a terminal aggregate or a one-part message already holds', () => {
+    const text = (value: string) => ({ type: 'message', content: [{ type: 'output_text', text: value }] });
+    const delta = (output_index: number, value: string, content_index = 0) => event('response.output_text.delta', { output_index, content_index, delta: value });
+    const shell = (output_index: number) => event('response.output_item.added', { output_index, item: { type: 'message', content: [] } });
+    const completed = (response: object) => event('response.completed', { response: { status: 'completed', ...response } });
+    const flat = completed({ output: [], output_text: 'First. Second.' });
+    // Two streamed messages keep their boundaries: the aggregate is both of them.
+    const two = delta(0, 'First. ') + delta(1, 'Second.') + flat;
+    expect(bufferedSseAnswer(responses, two)?.output).toEqual([text('First. '), text('Second.')]);
+    expect(translate(responses, chat, two).json().choices[0].message.content.match(/Second\./g)).toHaveLength(1);
+    // An empty shell beside a text message, in either order, takes no copy of the text.
+    for (const body of [shell(0) + delta(1, 'Hello') + completed({ output: [], output_text: 'Hello' }), delta(0, 'Hello') + shell(1) + completed({ output: [], output_text: 'Hello' })]) {
+      expect(translate(responses, chat, body).json().choices[0].message.content).toBe('Hello');
+    }
+    // A lone empty shell takes the flat text.
+    expect(bufferedSseAnswer(responses, shell(0) + completed({ output: [], output_text: 'Hello' }))?.output).toEqual([text('Hello')]);
+    // Two streamed parts of one message: a one-part terminal message is the whole of it.
+    const parts = delta(0, 'First. ', 0) + delta(0, 'Second.', 1) + completed({ output: [text('First. Second.')] });
+    expect(bufferedSseAnswer(responses, parts)?.output).toEqual([text('First. Second.')]);
+    expect(translate(responses, chat, parts).json().choices[0].message.content).toBe('First. Second.');
+  });
+
+  it('keeps a terminal content part the reader does not assemble at its place', () => {
+    const custom = (n: number) => ({ type: 'x_relay_part', data: `kept ${n}` });
+    const annotations = [{ type: 'url_citation', url: 'https://example.com' }];
+    const delta = (content_index: number, value: string) => event('response.output_text.delta', { output_index: 0, content_index, delta: value });
+    const completed = (content: unknown[]) => event('response.completed', { response: { status: 'completed', output: [{ type: 'message', content }] } });
+    const content = (body: string) => (bufferedSseAnswer(responses, body)?.output as Array<{ content: unknown }>)[0]?.content;
+    const textPart = { type: 'output_text', text: 'answer', annotations };
+    expect(content(delta(1, 'ans') + completed([custom(0), textPart, custom(2)]))).toEqual([custom(0), textPart, custom(2)]);
+    // Streamed text beside a part only the terminal output gives.
+    expect(content(delta(1, 'hi') + completed([custom(0)]))).toEqual([custom(0), { type: 'output_text', text: 'hi' }]);
+    // A terminal part of another kind replaces the text streamed at its place.
+    expect(content(delta(0, 'draft') + completed([custom(0)]))).toEqual([custom(0)]);
   });
 
   it('never returns an item left open, or reconstructed arguments, that the answer did not finish', () => {
@@ -1315,17 +1380,193 @@ describe('translated buffered replies', () => {
     expect(own.json().error.message).toBe('inner');
   });
 
-  it('accepts no job once broken data stops the buffered stream, whatever follows it', () => {
+  it('accepts no job once broken data stops the buffered stream, and reports a failure that follows it', () => {
     const queued = event('response.queued', { response: { id: 'resp_1', status: 'queued' } });
     const broken = 'event: response.output_text.delta\ndata: broken\n\n';
     const failed = event('response.failed', { response: { id: 'resp_1', error: { message: 'failed' } } });
+    expect(bufferedSseAnswer(responses, queued + broken + failed)).toMatchObject({ status: 'failed', error: { message: 'failed' } });
+    expect(bufferedSseAnswer(responses, queued + broken)).toBeNull();
     for (const body of [queued + broken + failed, queued + broken]) {
-      expect(bufferedSseAnswer(responses, body)).toBeNull();
       for (const stream of [false, true]) {
         const result = translate(responses, chat, body, stream);
         expect(result.status).toBe(502);
         expect(result.acceptedJob).toBeUndefined();
       }
     }
+  });
+
+  it('after broken data, answers only with a terminal response whole by itself, never with what streamed around it', () => {
+    const text = (value: string) => ({ type: 'message', content: [{ type: 'output_text', text: value }] });
+    const broken = 'event: response.output_text.delta\ndata: broken\n\n';
+    const before = event('response.output_text.delta', { output_index: 0, delta: 'stale' })
+      + event('response.output_item.done', { output_index: 1, item: { ...call('{"x":1}'), id: 'fc_1' } });
+    const after = event('response.output_text.delta', { output_index: 0, delta: 'late' })
+      + event('response.output_item.done', { output_index: 1, item: { ...call('{"y":2}'), id: 'fc_2' } });
+    const completed = (response: object) => event('response.completed', { response: { status: 'completed', ...response } });
+    for (const ending of [completed({ output: [text('Final')] }), completed({ output: [], output_text: 'Final' })]) {
+      const body = before + broken + after + ending;
+      expect(bufferedSseAnswer(responses, body)?.output).toEqual([text('Final')]);
+      const result = translate(responses, chat, body);
+      expect(result.status).toBe(200);
+      expect(result.json().choices[0].message.content).toBe('Final');
+      expect(result.text).not.toContain('lookup');
+    }
+    // A terminal response that needs the stream it came after is no answer.
+    for (const ending of [
+      completed({ output: [] }),
+      completed({ output: [{ type: 'message', content: [] }] }),
+      completed({ output: [{ ...call(''), id: 'fc_1' }] }),
+      '',
+    ]) {
+      expect(bufferedSseAnswer(responses, before + broken + after + ending), ending).toBeNull();
+    }
+    // Chat and Messages still stop at broken data.
+    const chatText = 'data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}\n\n';
+    expect(bufferedSseAnswer(chat, 'event: chat.completion.chunk\ndata: broken\n\n' + chatText)).toBeNull();
+    const messagesText = event('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'done' } }) + event('message_stop', {});
+    expect(bufferedSseAnswer(messages, 'event: content_block_delta\ndata: broken\n\n' + messagesText)).toBeNull();
+  });
+
+  it('never takes an event a seller named [EOF] for the end of the stream', () => {
+    const queued = event('response.queued', { response: { id: 'resp_1', status: 'queued' } });
+    const completed = event('response.completed', { response: { id: 'resp_1', status: 'completed', output: [
+      { type: 'message', content: [{ type: 'output_text', text: 'done' }] },
+    ] } });
+    const answer = bufferedSseAnswer(responses, `${queued}data: {"type":"[EOF]"}\n\n${completed}`);
+    expect(answer).toMatchObject({ status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'done' }] }] });
+  });
+
+  it('reads a last event without its blank line as dispatched only when asked, in one pass', () => {
+    const queued = event('response.queued', { response: { id: 'resp_1', status: 'queued' } });
+    const completed = event('response.completed', { response: { id: 'resp_1', status: 'completed', output: [
+      { type: 'message', content: [{ type: 'output_text', text: 'done' }] },
+    ] } }).slice(0, -2);
+    const failed = event('response.failed', { response: { id: 'resp_1', error: { message: 'failed' } } }).slice(0, -2);
+    const read = (body: string, tryDispatchTrailingEvent: boolean) => bufferedSseAnswer(responses, body, { tryDispatchTrailingEvent });
+    for (const ending of ['\n\n', '\n', '']) {
+      const dispatched = ending === '\n\n';
+      expect(read(completed + ending, true)).toMatchObject({ status: 'completed' });
+      expect(read(completed + ending, false), JSON.stringify(ending)).toEqual(dispatched ? read(completed + ending, true) : null);
+      expect(read(queued + failed + ending, true)).toMatchObject({ status: 'failed', error: { message: 'failed' } });
+      expect(read(queued + failed + ending, false)?.status ?? null).toBe(dispatched ? 'failed' : null);
+    }
+    // A later event cut mid-JSON at EOF leaves the queued job standing, either way.
+    for (const tryDispatchTrailingEvent of [true, false]) {
+      expect(read(`${queued}event: response.in_progress\ndata: {"type":`, tryDispatchTrailingEvent)).toEqual({
+        object: 'response', output: [], id: 'resp_1', status: 'queued',
+      });
+      // A terminal event with broken data ends the job, with no answer.
+      expect(read(`${queued}event: response.completed\ndata: broken`, tryDispatchTrailingEvent)).toBeNull();
+    }
+  });
+});
+
+describe('reconciling a buffered Responses stream with its terminal response', () => {
+  const text = (value: string, id?: string) => ({ ...(id ? { id } : {}), type: 'message', content: [{ type: 'output_text', text: value }] });
+  const delta = (output_index: number, value: string, extra: object = {}) => event('response.output_text.delta', { output_index, delta: value, ...extra });
+  const completed = (response: object) => event('response.completed', { response: { status: 'completed', ...response } });
+  const output = (body: string) => bufferedSseAnswer(responses, body)?.output;
+  const chatContent = (body: string) => translate(responses, chat, body).json().choices[0].message.content;
+  const broken = 'event: response.output_text.delta\ndata: broken\n\n';
+
+  it('takes the messages a terminal message gives over separate streamed ones, never repeating or overwriting them', () => {
+    const plain = delta(0, 'First. ') + delta(1, 'Second.');
+    const ided = delta(0, 'First. ', { item_id: 'msg_a' }) + delta(1, 'Second.', { item_id: 'msg_b' });
+    for (const [body, expected] of [
+      [plain + completed({ output: [text('First. Second.')] }), text('First. Second.')],
+      [ided + completed({ output: [text('First. Second.', 'msg_a')] }), text('First. Second.', 'msg_a')],
+      [plain + completed({ output: [text('Second.')] }), text('Second.')],
+    ] as const) {
+      expect(output(body)).toEqual([expected]);
+      expect(chatContent(body)).toBe(expected.content[0].text);
+    }
+    // Streamed text still stands beside a terminal call or an empty message shell.
+    const lookup = { type: 'function_call', name: 'lookup', call_id: 'call_1', arguments: '{}' };
+    expect(output(delta(0, 'Hello') + completed({ output: [lookup] }))).toEqual([text('Hello'), lookup]);
+    expect(output(delta(0, 'Hello') + completed({ output: [{ type: 'message', content: [] }] }))).toEqual([text('Hello')]);
+    // A whole item snapshot covers the parts streamed past its end, as a terminal message does.
+    const parts = delta(0, 'A', { content_index: 0 }) + delta(0, 'B', { content_index: 1 })
+      + event('response.output_item.done', { output_index: 0, item: text('AB') }) + completed({ output: [] });
+    expect(output(parts)).toEqual([text('AB')]);
+    expect(chatContent(parts)).toBe('AB');
+  });
+
+  it('gives flat output_text to empty message shells, or beside a part of another kind', () => {
+    const shell = { type: 'message', content: [] };
+    const added = (output_index: number) => event('response.output_item.added', { output_index, item: shell });
+    for (const body of [
+      completed({ output: [shell, shell], output_text: 'Final' }),
+      added(0) + added(1) + completed({ output: [], output_text: 'Final' }),
+    ]) {
+      expect(output(body)).toEqual([text('Final'), shell]);
+      const result = translate(responses, chat, body);
+      expect(result.noAnswer).toBeFalsy();
+      expect(result.json().choices[0].message.content).toBe('Final');
+    }
+    const partial = added(0) + delta(1, 'Hel') + completed({ output: [], output_text: 'Hello' });
+    expect(output(partial)).toEqual([shell, text('Hello')]);
+    expect(chatContent(partial)).toBe('Hello');
+    const custom = { type: 'x_relay_part', data: 'kept' };
+    const beside = completed({ output: [{ type: 'message', content: [custom] }], output_text: 'Final' });
+    expect(output(beside)).toEqual([{ type: 'message', content: [custom, { type: 'output_text', text: 'Final' }] }]);
+    expect(chatContent(beside)).toBe('Final');
+  });
+
+  it("matches a sparse terminal call to the streamed call of its name, never another call's arguments", () => {
+    const closed = (output_index: number, name: string, args: string) => event('response.output_item.done', {
+      output_index, item: { type: 'function_call', id: `fc_${name}`, call_id: `call_${name}`, name, arguments: args, status: 'completed' },
+    });
+    const body = closed(0, 'first', '{"x":1}') + closed(1, 'second', '{"x":2}')
+      + completed({ output: [{ type: 'function_call', name: 'second', arguments: '' }] });
+    expect(output(body)).toEqual([
+      { type: 'function_call', id: 'fc_second', call_id: 'call_second', name: 'second', arguments: '{"x":2}', status: 'completed' },
+    ]);
+    expect(translate(responses, messages, body).json().content).toEqual([
+      expect.objectContaining({ type: 'tool_use', id: 'call_second', name: 'second', input: { x: 2 } }),
+    ]);
+    // An ID shared with a streamed call of another name or call ID is no repeat of it.
+    for (const other of [{ name: 'other' }, { call_id: 'call_other' }]) {
+      const item = { type: 'function_call', id: 'fc_first', call_id: 'call_first', name: 'first', arguments: '{"y":3}', ...other };
+      expect(output(closed(0, 'first', '{"x":1}') + completed({ output: [item] }))).toEqual([item]);
+    }
+  });
+
+  it('after broken data, never offers an unfinished call for execution, nor answers with an output shell', () => {
+    const opened = event('response.output_item.added', {
+      output_index: 0, item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '', status: 'in_progress' },
+    });
+    const incomplete = (item: object) => event('response.incomplete', { response: {
+      status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' },
+      output: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '{"a":1}', ...item }],
+    } });
+    for (const [item, status] of [[{}, 'incomplete'], [{ status: 'completed' }, 'completed']] as const) {
+      const ending = incomplete(item);
+      // Dispatched, or a last event without its blank line read as dispatched.
+      for (const body of [opened + broken + ending, opened + broken + ending.slice(0, -2)]) {
+        expect(bufferedSseAnswer(responses, body, { tryDispatchTrailingEvent: true })?.output).toMatchObject([{ name: 'lookup', status }]);
+      }
+      const translated = translate(responses, chat, opened + broken + ending);
+      expect(translated.status).toBe(200);
+      if (status === 'completed') expect(translated.json().choices[0].message.tool_calls).toHaveLength(1);
+      else expect(translated.text).not.toContain('lookup');
+    }
+    for (const shell of [[{ type: 'reasoning' }], [{ type: 'custom_tool_call', name: 'x', call_id: 'c1' }], [null]]) {
+      const body = delta(0, 'stale') + broken + completed({ output: shell });
+      expect(bufferedSseAnswer(responses, body), JSON.stringify(shell)).toBeNull();
+      expect(translate(responses, chat, body).status).toBe(502);
+    }
+    // A whole custom tool call, or reasoning beside an answer, still stands.
+    const customCall = { type: 'custom_tool_call', name: 'x', call_id: 'c1', input: 'patch' };
+    expect(output(delta(0, 'stale') + broken + completed({ output: [customCall] }))).toEqual([customCall]);
+    const reasoning = { type: 'reasoning', summary: [] };
+    expect(output(delta(0, 'stale') + broken + completed({ output: [reasoning, text('Final')] }))).toEqual([reasoning, text('Final')]);
+  });
+
+  it('keeps the annotations of an empty terminal text part the stream gave its text', () => {
+    const annotations = [{ type: 'url_citation', url: 'https://example.com' }];
+    const custom = { type: 'x_relay_part', data: 'kept' };
+    const body = delta(0, 'cited') + completed({ output: [{ type: 'message', content: [{ type: 'output_text', text: '', annotations }, custom] }] });
+    expect(output(body)).toEqual([{ type: 'message', content: [{ type: 'output_text', text: 'cited', annotations }, custom] }]);
+    expect(chatContent(body)).toBe('cited');
   });
 });
