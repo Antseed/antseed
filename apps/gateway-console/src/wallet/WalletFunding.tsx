@@ -103,7 +103,7 @@ function Withdraw({ workspaceId, wallet, chain, onDone, onAuthorize }: Props) {
   const [amount, setAmount] = useState('')
   const deposits = contractAddress(chain, 'deposits')
   if (!deposits) return <Alert tone="warning">The gateway did not report the deposits contract address.</Alert>
-  const gate = operatorGate(operator.data, address, 'withdraw')
+  const gate = operatorGate(operator.data, address, 'withdraw', { usdcToOperator: true })
   if (!gate.ok) return <OperatorGateAlert gate={gate} state={operator.data} connected={address} onAuthorize={onAuthorize} />
   const units = parseAmount(amount)
   const available = usdcToNumber(wallet.available)

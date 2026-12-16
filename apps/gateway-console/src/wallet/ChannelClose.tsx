@@ -3,10 +3,10 @@ import { readContract, simulateContract } from 'wagmi/actions'
 import { Alert, Button } from '@antseed/ui'
 import type { Channel, ChainInfo } from '../api/types'
 import { CopyButton } from '../components/ui'
-import { contractAddress, sameAddress } from '../lib/chain'
+import { contractAddress } from '../lib/chain'
 import { CHANNEL_CLOSE_GRACE_MS, formatCountdown, unspent, withdrawableAt } from '../lib/channels'
 import { formatUsd, shortId } from '../lib/format'
-import { OperatorPreflightError, operatorGate, useOperator, useOperatorRefresh } from '../lib/operator'
+import { OperatorPreflightError, operatorGate, selfOperatorElsewhere, useOperator, useOperatorRefresh } from '../lib/operator'
 import { CHANNELS_CLOSE_ABI } from './operator-abi'
 import { ConnectedWallet } from './ConnectWallet'
 import { OperatorGateAlert } from './OperatorGateAlert'
@@ -54,7 +54,7 @@ function Steps({ workspaceId, channel, chain, step, onDone, onAuthorize }: Chann
   const contract = contractAddress(chain, 'channels')
   if (!contract) return <Alert tone="warning">The gateway did not report the payment channels contract address.</Alert>
 
-  if (operator.data?.relation === 'self' && !sameAddress(address, operator.data.operator)) return <CliFallback channel={channel} step={step} />
+  if (selfOperatorElsewhere(operator.data, address)) return <CliFallback channel={channel} step={step} />
   const gate = operatorGate(operator.data, address, VERB[step])
   if (!gate.ok) return <OperatorGateAlert gate={gate} state={operator.data} connected={address} onAuthorize={onAuthorize} />
 

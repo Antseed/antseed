@@ -77,7 +77,7 @@ export interface OperatorView {
 /**
  * The panel for each state:
  *   none     → owner: authorize one of their wallets; others: read only.
- *   self     → the gateway-held wallet is its own operator; hand it over from the CLI.
+ *   self     → the gateway-held wallet is its own operator; hand it over from the CLI, or connect it to transfer.
  *   yours    → connect it to transfer or clear.
  *   member   → that member connects it to transfer or clear.
  *   unknown  → danger: only that address can change it.
@@ -112,10 +112,10 @@ export function operatorView(state: OperatorState, connected: string | null | un
         badge: 'Workspace wallet',
         title: 'The workspace wallet authorizes itself',
         summary: 'Withdrawals and rewards stay in the wallet the gateway holds.',
-        body: 'Withdrawals and rewards stay in the wallet the gateway holds. To hand the role to a personal wallet, run `antseed gateway workspace operator transfer <workspace> <address>` on the gateway host (the workspace wallet pays the gas).',
+        body: 'Withdrawals and rewards stay in the wallet the gateway holds. To hand the role to a personal wallet, run `antseed gateway workspace operator transfer <workspace> <address>` on the gateway host, or connect the workspace wallet here if you hold its key (the workspace wallet pays the gas).',
         canAuthorize: false,
-        canManage: false,
-        manageHint: null,
+        canManage: isOperator,
+        manageHint: isOperator ? null : `Only ${short} can transfer or remove it: run \`antseed gateway workspace operator transfer\` on the gateway host, or connect ${short} if you hold its key.`,
         canLink: false,
       }
     case 'yours':
@@ -167,10 +167,21 @@ export interface Gate {
 }
 
 /**
- * Withdrawals (USDC) and reward claims (ANTS) are sent to the operator and
- * must be signed by it. `verb` is "withdraw" or "claim rewards".
+ * The gateway-held wallet is its own operator and the connected wallet is not
+ * it: only the CLI on the gateway host can sign for it.
  */
-export function operatorGate(state: OperatorState | null | undefined, connected: string | null | undefined, verb: string): Gate {
+export function selfOperatorElsewhere(state: OperatorState | null | undefined, connected: string | null | undefined): boolean {
+  return state?.relation === 'self' && !sameAddress(connected, state.operator)
+}
+
+/**
+ * Withdrawals (USDC) and reward claims (ANTS) are sent to the operator and
+ * must be signed by it; channel closes are signed by it too. `verb` is
+ * "withdraw", "claim rewards" or a channel action. `usdcToOperator` marks a
+ * USDC withdrawal: for a self-authorized wallet it would land in the
+ * gateway-held wallet, where the deposit watcher sweeps it back into credits.
+ */
+export function operatorGate(state: OperatorState | null | undefined, connected: string | null | undefined, verb: string, options: { usdcToOperator?: boolean } = {}): Gate {
   if (!state) return { ok: false, reason: 'Checking the authorized wallet…', operator: null }
   const operator = isSetAddress(state.operator) ? state.operator : null
   if (!operator) {
@@ -180,9 +191,12 @@ export function operatorGate(state: OperatorState | null | undefined, connected:
       reason: `Only the authorized wallet can ${verb}, and none is set. ${state.canAuthorize ? 'Authorize one of your wallets under Authorized wallet.' : 'Ask the organization owner to authorize one.'}`,
     }
   }
-  // The gateway-held wallet is its own operator. Whoever also holds its key in a browser wallet
-  // can sign like any other operator; everyone else signs from the gateway host.
-  if (state.relation === 'self' && !sameAddress(connected, operator)) {
+  if (state.relation === 'self' && options.usdcToOperator) {
+    return { ok: false, operator, reason: `This workspace's authorized wallet is the gateway-held wallet ${shortId(operator)} itself, so a withdrawal would land in that wallet and be swept back into credits. Transfer the role to a personal wallet under Authorized wallet first, then withdraw.` }
+  }
+  // Whoever also holds the gateway-held wallet's key in a browser wallet signs like any other
+  // operator; everyone else signs from the gateway host.
+  if (selfOperatorElsewhere(state, connected)) {
     return { ok: false, operator, reason: `This workspace's authorized wallet is the gateway-held wallet ${shortId(operator)} itself. Connect it if you hold its key, use the antseed CLI on the gateway host, or transfer the role to a personal wallet.` }
   }
   if (!connected) return { ok: false, operator, reason: `Connect the authorized wallet ${shortId(operator)} to ${verb}. Funds go to that wallet.` }
