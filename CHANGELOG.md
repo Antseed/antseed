@@ -6,6 +6,12 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-12-16 — CLI 0.1.281
+
+### Packages
+
+- `@antseed/cli@0.1.281`
+
 ### Added
 
 - Website: the brand kit now includes the green-on-black ANTS token icon.
