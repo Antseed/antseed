@@ -45,7 +45,7 @@ export type PublicationTarget = { kind: 'pinata'; jwt: string } | { kind: 'local
 import { retireEpochQuestionSet } from '../../../verifier/probe-bank.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { DIFF_HOLD_EPOCHS, diffHolds } from '../../../verifier/diff-hold.js'
-import { createVerificationSuite, createVerifierClient, requireCryptoConfig, useVerifierEventCache } from '../../payment-utils.js'
+import { createVerificationSuite, createVerifierClient, requireCryptoConfig, shouldUseVerificationV2, useVerifierEventCache } from '../../payment-utils.js'
 import { submitV2 } from './submit-v2.js'
 import { resolveAuditorAddress, resolveAuditorSigner } from './auditor-identity.js'
 import { writeEpochOverview } from '../../../verifier/epoch-overview.js'
@@ -77,6 +77,7 @@ interface SubmitOptions {
   rpcUrl?: string
   keystore?: string
   skipVersionCheck?: boolean
+  v2?: boolean
 }
 
 interface PendingModelAudit {
@@ -144,6 +145,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
     .option('--rpc-url <url>', 'Base JSON-RPC URL override')
     .option('--keystore <path>', 'sign with this encrypted JSON keystore (e.g. a Foundry keystore) instead of verifier.keystore or the data-dir identity; the password is asked on the terminal')
     .option('--skip-version-check', 'submit even if the latest release audits differently from this CLI, or the check cannot be made')
+    .option('--v2', 'submit to the V2 verification contracts even while the V2 points policy is inactive')
     .action(async (options: SubmitOptions, command: Command) => {
       const globalOptions = getGlobalOptions(command)
       useVerifierEventCache(globalOptions.dataDir)
@@ -175,9 +177,13 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         }
         process.once('exit', () => lock.releaseSync())
       }
-      // The V2 contracts (M005), when this chain has them: model verdicts to KBF V2, billing flags to the billing audits.
-      const suite = createVerificationSuite(config, rpcOverride ? { rpcUrl: rpcOverride } : {})
-      if (suite) {
+      // The V2 contracts (M005) take over once the V2 policy is active (or with --v2 / when M003 is absent);
+      // pre-cutover, keep publishing model verdicts to M003 even once V2 addresses are in chain-config.
+      const cryptoOverrides = rpcOverride ? { rpcUrl: rpcOverride } : {}
+      const suite = createVerificationSuite(config, cryptoOverrides)
+      const hasM003 = Boolean(requireCryptoConfig(config, cryptoOverrides).verificationContractAddress)
+      const useV2 = await shouldUseVerificationV2({ suite, hasM003, explicitV2: options.v2 === true })
+      if (useV2 && suite) {
         if (options.publishOnly) throw new Error('--publish-only is not supported by the V2 verification contracts; run a plain submit')
         const { wallet: signer, address: self } = options.auditor
           ? { wallet: null, address: getAddress(options.auditor) }
@@ -210,6 +216,9 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         console.log(`  Excessive-price flags: ${outcome.excessivePrice}; rows left out: ${outcome.dropped.length}`)
         if (tallies.some((tally) => tally.failed > 0 || tally.rerun > 0)) process.exitCode = 1
         return
+      }
+      if (suite) {
+        console.log(chalk.dim('V2 verification policy is inactive; submitting to M003 (pass --v2 to submit to V2).'))
       }
       const verifierClient = createVerifierClient(config, options.rpcUrl ? { rpcUrl: String(options.rpcUrl) } : {})
       let manifest: VerifierRunManifestV1 | null

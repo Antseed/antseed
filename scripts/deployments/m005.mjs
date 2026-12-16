@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { call, cast, chainId, hasCode, numberValue, sameAddress, transactionSucceeded } from './runtime/chain.mjs';
+import { call, cast, chainId, firstValue, hasCode, numberValue, sameAddress, transactionSucceeded } from './runtime/chain.mjs';
 import { sourceCommit } from './runtime/exec.mjs';
 import { requireEnvironment } from './runtime/env.mjs';
 import { fileExists, readJson } from './runtime/fsx.mjs';
@@ -19,8 +19,9 @@ import { verificationOwner } from './m003.mjs';
  * rewards, epoch boundaries, PolicyV2 and the KBF, billing, captive-base and TEE modules), deployed
  * from `VERIFICATION_OWNER` at nonces N..N+9 and wired by their owner in the same broadcast.
  *
- * The checkpoint pins N, the owner, the baseline, the block hash store and the rewards shares at
- * the first run, so a resumed run always passes the ORIGINAL N to the script.
+ * The checkpoint pins N, the owner, the baseline, the block hash store, the rewards shares and any
+ * requested optional wiring at the first run, so a resumed run always passes the ORIGINAL N and
+ * wiring settings to the script.
  */
 export const RELEASE = '005-verification-modules';
 export const POLICY_NOTE = 'M005 deploys the V2 verification contracts and wires what their owner can wire alone: module '
@@ -32,6 +33,18 @@ const ZERO = '0x0000000000000000000000000000000000000000';
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const BASE_MAINNET = 8453;
 const TARGET = 'script/migrations/M005VerificationModules/Deploy.s.sol:M005DeployVerificationModules';
+const REWARDS_OFF = (1n << 64n) - 1n;
+const MAX_UINT32 = 0xffff_ffff;
+const MIN_CLAIM_DELAY_EPOCHS = 1;
+const MAX_CLAIM_DELAY_EPOCHS = 8;
+const OPTIONAL_WIRING_ENV = [
+  ['V2_REWARDS_START_EPOCH', 'rewardsStartEpoch'],
+  ['VERIFICATION_REGISTRY_GRACE_SECONDS', 'registryGraceSeconds'],
+  ['VERIFICATION_REWARDS_GRACE_SECONDS', 'rewardsGraceSeconds'],
+  ['VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS', 'rewardsClaimDelayEpochs'],
+  ['V2_AUDITORS', 'auditors'],
+  ['V2_AUDITOR_ROLE_MASK', 'auditorRoleMask'],
+];
 
 /** Solidity contract name → ledger key, in deployment (nonce) order. */
 const CONTRACT_NAMES = {
@@ -89,17 +102,91 @@ function sharesOf(checkpoint) {
 }
 
 /**
+ * Optional owner wiring requested at the first run. Only the settings explicitly provided in `env`
+ * are included in the returned object so checkpoints without optional wiring stay compact.
+ */
+export function parseOptionalWiring(env = process.env) {
+  const uint = (name, max) => {
+    const value = env[name]?.trim();
+    if (value === undefined || value === '') return undefined;
+    if (!/^\d+$/.test(value)) throw new Error(`${name} must be a non-negative integer`);
+    const parsed = Number(value);
+    if (!Number.isSafeInteger(parsed) || parsed > max) {
+      throw new Error(`${name} must be an integer from 0 to ${max}`);
+    }
+    return parsed;
+  };
+  const result = {};
+  const startRaw = env.V2_REWARDS_START_EPOCH?.trim();
+  if (startRaw !== undefined && startRaw !== '') {
+    if (!/^\d+$/.test(startRaw) || BigInt(startRaw) >= REWARDS_OFF || !Number.isSafeInteger(Number(startRaw))) {
+      throw new Error('V2_REWARDS_START_EPOCH must be a non-negative integer below 2^64 - 1');
+    }
+    result.rewardsStartEpoch = Number(startRaw);
+  }
+  const registryGrace = uint('VERIFICATION_REGISTRY_GRACE_SECONDS', MAX_UINT32);
+  if (registryGrace !== undefined) result.registryGraceSeconds = registryGrace;
+  const rewardsGrace = uint('VERIFICATION_REWARDS_GRACE_SECONDS', MAX_UINT32);
+  if (rewardsGrace !== undefined) result.rewardsGraceSeconds = rewardsGrace;
+  const claimDelayRaw = env.VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS?.trim();
+  if (claimDelayRaw !== undefined && claimDelayRaw !== '') {
+    if (!/^\d+$/.test(claimDelayRaw)) {
+      throw new Error(`VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS must be an integer from ${MIN_CLAIM_DELAY_EPOCHS} to ${MAX_CLAIM_DELAY_EPOCHS}`);
+    }
+    const parsed = Number(claimDelayRaw);
+    if (!Number.isSafeInteger(parsed) || parsed < MIN_CLAIM_DELAY_EPOCHS || parsed > MAX_CLAIM_DELAY_EPOCHS) {
+      throw new Error(`VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS must be an integer from ${MIN_CLAIM_DELAY_EPOCHS} to ${MAX_CLAIM_DELAY_EPOCHS}`);
+    }
+    result.rewardsClaimDelayEpochs = parsed;
+  }
+  const auditorsRaw = env.V2_AUDITORS?.trim();
+  if (auditorsRaw !== undefined && auditorsRaw !== '') {
+    const auditors = auditorsRaw.split(',').map((entry) => entry.trim());
+    if (auditors.some((entry) => !ADDRESS.test(entry) || sameAddress(entry, ZERO))) {
+      throw new Error('V2_AUDITORS must be a comma-separated list of nonzero addresses');
+    }
+    result.auditors = auditors;
+  }
+  const roleMask = uint('V2_AUDITOR_ROLE_MASK', MAX_UINT32);
+  if (roleMask !== undefined) result.auditorRoleMask = roleMask;
+  return result;
+}
+
+function optionalWiringOf(checkpoint) {
+  return {
+    rewardsStartEpoch: checkpoint.rewardsStartEpoch ?? null,
+    registryGraceSeconds: checkpoint.registryGraceSeconds ?? null,
+    rewardsGraceSeconds: checkpoint.rewardsGraceSeconds ?? null,
+    rewardsClaimDelayEpochs: checkpoint.rewardsClaimDelayEpochs ?? null,
+    auditors: checkpoint.auditors ?? [],
+    auditorRoleMask: checkpoint.auditorRoleMask ?? null,
+  };
+}
+
+function sameAddressList(left, right) {
+  return left.length === right.length && left.every((address, index) => sameAddress(address, right[index]));
+}
+
+/**
  * The epoch boundaries' block hash store, fixed at the first run: `EPOCH_BOUNDARIES_BLOCKHASH_STORE`;
  * else the zero address when `EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE=true`; else the store M001's
- * wash-trading registry reads (the Chainlink store on Base). Base mainnet never gets none by default.
+ * wash-trading registry reads (the Chainlink store on Base). Base mainnet rejects zero (whether
+ * implicit or explicit) unless `EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE=true`.
  */
 export function resolveBlockhashStore(context, env = process.env, read = call) {
   const explicit = env.EPOCH_BOUNDARIES_BLOCKHASH_STORE?.trim();
+  const allowNone = env.EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE === 'true';
   if (explicit) {
     if (!ADDRESS.test(explicit)) throw new Error('EPOCH_BOUNDARIES_BLOCKHASH_STORE must be an address');
+    if (sameAddress(explicit, ZERO)) {
+      if (context.canonical.chainId === BASE_MAINNET && !allowNone) {
+        throw new Error('M005 needs EPOCH_BOUNDARIES_BLOCKHASH_STORE on Base mainnet (or EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE=true)');
+      }
+      return ZERO;
+    }
     return explicit;
   }
-  if (env.EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE === 'true') return ZERO;
+  if (allowNone) return ZERO;
   const washTrading = context.canonical.contracts?.washTradingRegistry?.address;
   if (washTrading) {
     const store = read(context.rpcUrl, washTrading, 'blockhashStore()(address)');
@@ -240,26 +327,67 @@ async function checkDeployed(context, key, address, reads, artifacts) {
   }
 }
 
+function parseAuditConfig(output) {
+  const match = String(output).trim().match(/^\(\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*([^)]+)\)$/);
+  if (!match) return { listed: false, rewardsStartEpoch: REWARDS_OFF };
+  return {
+    listed: match[1].trim() === 'true',
+    rewardsStartEpoch: BigInt(firstValue(match[5].trim())),
+  };
+}
+
 /**
- * Slots 0..3 hold the modules, and KBF and billing are listed on the rewards with their shares. A share is in place when it is the recorded one, or any non-zero share (the script only ever sets a
- * zero share, so a different non-zero one is the owner's); a recorded share still at zero means the broadcast stopped
- * before `setAuditShareBps`, and the deployment is resumed rather than recorded.
+ * Slots 0..3 hold the modules, KBF and billing are listed on the rewards with their shares, and any
+ * optional wiring requested at the first run (rewards start epoch, timing, bootstrap auditors) has
+ * been applied. Every check preserves deliberate non-default owner changes: a non-zero share, a
+ * non-default start epoch/grace/claim delay, or any auditor role (or `revocationNonce() > 0`) counts
+ * as wired, while a requested setting still at its contract default keeps the deployment `'ready'` so
+ * an interrupted broadcast resumes instead of activating early.
  */
 export function wired(rpcUrl, checkpoint, read = call) {
   const registry = checkpoint.verificationRegistryAddress;
   const slotsSet = SLOTS.every((key, slot) => (
     numberValue(read(rpcUrl, registry, 'moduleSlotPlusOne(address)(uint8)', [checkpoint[`${key}Address`]])) === slot + 1
   ));
+  if (!slotsSet) return false;
   const rewards = checkpoint.verificationRewardsAddress;
-  const listed = ['kbfAuditsV2Address', 'billingAuditsAddress'].every((field) => (
-    /^\(true\b/.test(read(rpcUrl, rewards, 'auditConfig(address)((bool,bool,uint8,uint32,uint64))', [checkpoint[field]]))
+  const auditConfigs = ['kbfAuditsV2Address', 'billingAuditsAddress'].map((field) => (
+    parseAuditConfig(read(rpcUrl, rewards, 'auditConfig(address)((bool,bool,uint8,uint32,uint64))', [checkpoint[field]]))
   ));
+  if (!auditConfigs.every((config) => config.listed)) return false;
   const { kbfShareBps, billingShareBps } = sharesOf(checkpoint);
   const shared = [['kbfAuditsV2Address', kbfShareBps], ['billingAuditsAddress', billingShareBps]].every(([field, expected]) => {
     const share = numberValue(read(rpcUrl, rewards, 'auditShareBps(address)(uint16)', [checkpoint[field]]));
     return share === expected || share !== 0;
   });
-  return slotsSet && listed && shared;
+  if (!shared) return false;
+
+  const optional = optionalWiringOf(checkpoint);
+  if (optional.rewardsStartEpoch !== null && auditConfigs.some((config) => config.rewardsStartEpoch === REWARDS_OFF)) {
+    return false;
+  }
+  if (optional.registryGraceSeconds !== null && optional.registryGraceSeconds !== 0
+    && numberValue(read(rpcUrl, registry, 'graceSeconds()(uint32)')) === 0) {
+    return false;
+  }
+  if (optional.rewardsGraceSeconds !== null && optional.rewardsGraceSeconds !== 0
+    && numberValue(read(rpcUrl, rewards, 'graceSeconds()(uint32)')) === 0) {
+    return false;
+  }
+  if (optional.rewardsClaimDelayEpochs !== null && optional.rewardsClaimDelayEpochs !== MIN_CLAIM_DELAY_EPOCHS
+    && numberValue(read(rpcUrl, rewards, 'claimDelayEpochs()(uint8)')) === MIN_CLAIM_DELAY_EPOCHS) {
+    return false;
+  }
+  if (optional.auditors.length > 0) {
+    const roster = checkpoint.auditorRosterAddress;
+    const revocationNonce = BigInt(firstValue(read(rpcUrl, roster, 'revocationNonce()(uint256)').trim()));
+    if (revocationNonce === 0n && optional.auditors.some((auditor) => (
+      numberValue(read(rpcUrl, roster, 'roles(address)(uint32)', [auditor])) === 0
+    ))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 async function observe(context) {
@@ -299,10 +427,12 @@ async function observe(context) {
     // N is fixed here, once: every later run resumes from this checkpoint with the same N.
     const deploymentNonce = numberValue(cast(rpcUrl, ['nonce', owner, '--block', 'pending']));
     const blockhashStore = resolveBlockhashStore(context);
+    const allowNoBlockhashStore = process.env.EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE === 'true';
     checkpoint = {
       ...expected, owner, deploymentNonce, ...predictAddresses(rpcUrl, owner, deploymentNonce),
-      blockhashStore, allowNoBlockhashStore: sameAddress(blockhashStore, ZERO),
+      blockhashStore, allowNoBlockhashStore,
       ...parseShares(),
+      ...parseOptionalWiring(),
       sourceCommit: sourceCommit(), contracts: {}, transactions: [],
     };
   } else {
@@ -317,6 +447,19 @@ async function observe(context) {
     if (process.env.EPOCH_BOUNDARIES_BLOCKHASH_STORE?.trim()
       && !sameAddress(process.env.EPOCH_BOUNDARIES_BLOCKHASH_STORE.trim(), checkpoint.blockhashStore)) {
       throw new Error('M005 block hash store differs from the original deployment');
+    }
+    const providedOptional = OPTIONAL_WIRING_ENV.filter(([name]) => process.env[name]?.trim());
+    if (providedOptional.length) {
+      const asked = optionalWiringOf(parseOptionalWiring());
+      const recorded = optionalWiringOf(checkpoint);
+      const differs = providedOptional.some(([, field]) => (
+        field === 'auditors'
+          ? !sameAddressList(asked.auditors, recorded.auditors)
+          : asked[field] !== recorded[field]
+      ));
+      if (differs) {
+        throw new Error('M005 optional wiring differs from the original deployment; change it on the contracts instead');
+      }
     }
     checkpoint = await collectReceipts(context, checkpoint);
   }
@@ -439,7 +582,8 @@ export const migration = {
   expectedSigner: (_role, _context, observation) => observation.deployment.checkpoint.owner,
   environment(context, observation, signers, extra = {}) {
     const checkpoint = observation.deployment.checkpoint;
-    return {
+    const optional = optionalWiringOf(checkpoint);
+    const env = {
       ...process.env, ...extra, EXPECTED_CHAIN_ID: String(context.canonical.chainId),
       ANTSEED_REGISTRY: checkpoint.registry, EXPECTED_IDENTITY_REGISTRY: checkpoint.identityRegistry,
       SELLER_POOLS: checkpoint.sellerPools, USAGE_ACCOUNTING: checkpoint.usageAccounting,
@@ -452,6 +596,17 @@ export const migration = {
       BILLING_SHARE_BPS: String(sharesOf(checkpoint).billingShareBps),
       ...(context.forkTest ? { FOUNDRY_BROADCAST: path.join(context.receiptDirectory, 'broadcast') } : {}),
     };
+    const bindOptional = (name, value) => {
+      if (value === null || value === undefined) delete env[name];
+      else env[name] = String(value);
+    };
+    bindOptional('V2_REWARDS_START_EPOCH', optional.rewardsStartEpoch);
+    bindOptional('VERIFICATION_REGISTRY_GRACE_SECONDS', optional.registryGraceSeconds);
+    bindOptional('VERIFICATION_REWARDS_GRACE_SECONDS', optional.rewardsGraceSeconds);
+    bindOptional('VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS', optional.rewardsClaimDelayEpochs);
+    bindOptional('V2_AUDITORS', optional.auditors.length ? optional.auditors.join(',') : null);
+    bindOptional('V2_AUDITOR_ROLE_MASK', optional.auditorRoleMask);
+    return env;
   },
   verifyRoles(context, observation, environment) {
     if (!sameAddress(environment.VERIFICATION_OWNER, observation.deployment.checkpoint.owner)) throw new Error('M005 wrong verificationOwner signer');

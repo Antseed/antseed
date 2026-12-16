@@ -9946,3 +9946,58 @@ test('BuyerProxy telemetry and session fallback emit model tariff and normalized
     assert.equal(res.headers['x-antseed-cached-input-usd-per-million'], '0.3', `stream=${stream}`)
   }
 })
+
+test('POST /_antseed/verification/check refreshes a pre-epoch cached pass when minCheckedAtMs is provided while keeping 24h display cache otherwise', async () => {
+  let now = 1_000_000
+  const peer = makePeer('a', ['openai'])
+  peer.capabilities = ['verifier.antseed-verifier']
+  const policy = { require: false, prefer: ['antseed-verifier'] }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter(), () => now)
+  const verification = new TeeVerification(policy, () => now)
+  ;(proxy as any)._verifier = policy
+  ;(proxy as any)._teeVerification = verification
+  ;(proxy as any)._cachedPeers = [peer]
+  const teeControl = (proxy as any)._teeControl
+  teeControl.ready = true
+  let runs = 0
+  ;(proxy as any)._runVerifier = async () => {
+    runs += 1
+    return { ok: true, verified: true, sellerNodeVerified: true, sdk: 'antseed-verifier', claims: [] }
+  }
+  const token = teeControl.token as string
+  const postCheck = async (body: Record<string, unknown>) => {
+    // Bypass TeeControl's 1s wall-clock rate limit in unit tests.
+    teeControl.lastCheck = 0
+    const req = makeProxyRequest({
+      method: 'POST',
+      path: '/_antseed/verification/check',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body,
+    })
+    ;(req as any).socket = { remoteAddress: '127.0.0.1' }
+    return invokeProxy(proxy, req)
+  }
+
+  // Initial pre-epoch check.
+  const first = await postCheck({ peerId: peer.peerId })
+  assert.equal(first.statusCode, 200, first.body)
+  assert.equal(runs, 1)
+  assert.equal(JSON.parse(first.body).evidence[0].checkedAt, 1_000_000)
+
+  // Advance into a new epoch (still well inside the 24h display cache).
+  const epochStartMs = 1_060_000
+  now = epochStartMs + 5_000
+
+  // Ordinary display check without minCheckedAtMs reuses the cached pre-epoch pass.
+  const cached = await postCheck({ peerId: peer.peerId })
+  assert.equal(cached.statusCode, 200, cached.body)
+  assert.equal(runs, 1)
+  assert.equal(JSON.parse(cached.body).evidence[0].checkedAt, 1_000_000)
+
+  // Live TEE audit with minCheckedAtMs refreshes the pre-epoch pass.
+  const refreshed = await postCheck({ peerId: peer.peerId, minCheckedAtMs: epochStartMs })
+  assert.equal(refreshed.statusCode, 200, refreshed.body)
+  assert.equal(runs, 2)
+  assert.equal(JSON.parse(refreshed.body).evidence[0].checkedAt, epochStartMs + 5_000)
+  verification.close()
+})

@@ -317,9 +317,10 @@ async function makeAuditors(world: World, tag: string): Promise<Auditor[]> {
 
 /**
  * One run per auditor over six sellers of one model. The questions pass for all but the sixth; the billing tests flag
- * input (bit 0), output (bit 1) and an impossible cache read (bit 2), and one seller is paid above its usage (bit 3,
- * observed). The model verdicts go to KBF V2 only (a billing flag is never a KBF DIFF), the billing bits to the billing
- * audits only, from the same evidence hash. A second auditor confirms; a settlement then carries the multipliers.
+ * input (bit 0), output (bit 1) and an impossible cache read (bit 2), while one seller's cumulative paid-above-usage
+ * diagnostic stays local-only (never raising CLAIM_OVERCHARGE on-chain). The model verdicts go to KBF V2 only (a
+ * billing flag is never a KBF DIFF), the billing bits to the billing audits only, from the same evidence hash. A second
+ * auditor confirms; a settlement then carries the multipliers.
  */
 async function kbfAndBillingScenario(world: World): Promise<void> {
   const { suite, sellers, auditors } = world
@@ -335,8 +336,8 @@ async function kbfAndBillingScenario(world: World): Promise<void> {
   assert.match(status.output, new RegExp(`Epoch: ${epoch}; grace ${GRACE_SECONDS}s`))
   assert.match(status.output, new RegExp(`Roles: ${AUDITOR_ROLES}`))
   assert.match(status.output, /Model bit 0 the questions \(kbf\): on/)
-  assert.match(status.output, /Model bit 1 the token-count pre-check \(tokens\): on/)
-  assert.match(status.output, /Model bit 2 the randomness check \(flips\): on/)
+  assert.match(status.output, /Model bit 1 the randomness check \(flips\): on/)
+  assert.match(status.output, /Billing TOKENIZER: 50%/)
   // A dry run prints what would go out and sends nothing.
   const dry = runCli(world, a1, ['submit', '--dry-run', '--skip-version-check'])
   assert.equal(dry.status, 0, dry.output)
@@ -430,7 +431,7 @@ async function kbfAndBillingScenario(world: World): Promise<void> {
     [BILLING_CLEAN, 0],
     [BILLING_CLEAN, 0],
   ])
-  assert.equal(Number(billing[4]!.observedFlags), 1 << BILLING_CHECK.CLAIM_OVERCHARGE, 'paid above usage is observed only, once two auditors report it')
+  assert.equal(Number(billing[4]!.observedFlags), 0, 'paid above usage stays local-only and never raises on-chain CLAIM_OVERCHARGE')
   assert.equal(Number(billing[1]!.penaltyBps), 1_000, 'the input-overbill check\'s penalty, frozen at confirmation')
 
   // Settlements carry the live multipliers into the points: an honest seller's, and a faulted one's below its raw points.

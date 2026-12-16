@@ -46,6 +46,7 @@ import {
   loadCryptoContext,
   openChannelStore,
   requireCryptoConfig,
+  shouldUseVerificationV2,
   useVerifierEventCache,
 } from '../../payment-utils.js'
 import { testPublicationFor } from '../../../verifier/test-publication.js'
@@ -370,9 +371,9 @@ export async function loadRunHandovers(input: {
   now: number
 }): Promise<AuditHandover[]> {
   if (input.epochWindow.source !== 'onchain') return []
-  let client: ReturnType<typeof modelReportReader>
+  let client: Awaited<ReturnType<typeof modelReportReader>>
   try {
-    client = modelReportReader(input.config, input.epochWindow)
+    client = await modelReportReader(input.config, input.epochWindow)
   } catch {
     return []
   }
@@ -402,23 +403,40 @@ export async function loadRunHandovers(input: {
   }
 }
 
-const runSuites = new WeakMap<AntseedConfig, VerificationV2Suite | null>()
+const runSuites = new WeakMap<AntseedConfig, Promise<VerificationV2Suite | null>>()
 
 /**
- * The V2 verification contracts `verifier run` reads instead of the M003 KBF audits contract, when the configuration
- * names them; null on a network without them (the M003 path, unchanged). A configuration that names only some of
- * them is said and treated as M003, as `verifier watch` does.
+ * The V2 verification contracts `verifier run` reads instead of the M003 KBF audits contract, once V2 is active
+ * (or when M003 is absent); null before cutover or on a network without V2 (the M003 path, unchanged). A configuration
+ * that names only some of the nine V2 addresses is warned and treated as M003, as `verifier watch` does.
  */
-export function runV2Suite(config: AntseedConfig): VerificationV2Suite | null {
-  if (runSuites.has(config)) return runSuites.get(config)!
-  let suite: VerificationV2Suite | null = null
-  try {
-    suite = config.payments?.crypto ? createVerificationSuite(config) : null
-  } catch (error) {
-    console.warn(chalk.yellow(`The V2 verification contracts are not usable (${asError(error).message}); reading the M003 KBF audits contract`))
-  }
-  runSuites.set(config, suite)
-  return suite
+export async function runV2Suite(config: AntseedConfig): Promise<VerificationV2Suite | null> {
+  const cached = runSuites.get(config)
+  if (cached) return cached
+  const pending = (async (): Promise<VerificationV2Suite | null> => {
+    if (!config.payments?.crypto) return null
+    let suite: VerificationV2Suite | null = null
+    try {
+      suite = createVerificationSuite(config)
+    } catch (error) {
+      console.warn(chalk.yellow(`The V2 verification contracts are not usable (${asError(error).message}); reading the M003 KBF audits contract`))
+      return null
+    }
+    if (!suite) return null
+    const hasM003 = Boolean(requireCryptoConfig(config).verificationContractAddress)
+    try {
+      return (await shouldUseVerificationV2({ suite, hasM003 })) ? suite : null
+    } catch (error) {
+      runSuites.delete(config)
+      if (hasM003) {
+        console.warn(chalk.yellow(`Could not read V2 verification policyActive() (${asError(error).message}); reading the M003 KBF audits contract`))
+        return null
+      }
+      throw error
+    }
+  })()
+  runSuites.set(config, pending)
+  return pending
 }
 
 /**
@@ -426,7 +444,7 @@ export function runV2Suite(config: AntseedConfig): VerificationV2Suite | null {
  * roster of paid auditors (`rosterAt`), so the model rotation matches the duties'.
  */
 export async function loadApprovedAuditors(config: AntseedConfig, dataDir: string, epoch: AuditEpochWindow): Promise<string[]> {
-  const suite = runV2Suite(config)
+  const suite = await runV2Suite(config)
   if (suite) return v2Roster(suite, BigInt(epoch.epoch))
   const events = await loadAuditorSetEvents(createVerifierClient(config), dataDir, (message) => console.log(chalk.dim(message)))
   return approvedAuditorsAt(events, epoch.startedAt)
@@ -434,14 +452,14 @@ export async function loadApprovedAuditors(config: AntseedConfig, dataDir: strin
 
 /** Auditors revoked since the epoch started, from the same events; on V2 the roster's auditors that can no longer act. */
 async function loadRevokedAuditors(config: AntseedConfig, dataDir: string, epoch: AuditEpochWindow): Promise<Set<string>> {
-  const suite = runV2Suite(config)
+  const suite = await runV2Suite(config)
   if (suite) return v2RevokedAuditors(suite, BigInt(epoch.epoch))
   return revokedSinceEpochStart(await loadAuditorSetEvents(createVerifierClient(config), dataDir), epoch.startedAt)
 }
 
 /** The contract whose model reports this run reads: M003's KBF audits contract, or KBF V2's. */
-export function modelReportReader(config: AntseedConfig, epoch: AuditEpochWindow) {
-  const suite = runV2Suite(config)
+export async function modelReportReader(config: AntseedConfig, epoch: AuditEpochWindow) {
+  const suite = await runV2Suite(config)
   if (suite) return v2ReportSources(suite, BigInt(epoch.epoch))[0]!
   return createVerifierClient(config)
 }
@@ -450,7 +468,7 @@ export function modelReportReader(config: AntseedConfig, epoch: AuditEpochWindow
 async function epochDisputes(config: AntseedConfig, epochWindow: AuditEpochWindow): Promise<Set<string>> {
   if (epochWindow.source !== 'onchain') return new Set()
   try {
-    const client = modelReportReader(config, epochWindow)
+    const client = await modelReportReader(config, epochWindow)
     return await loadDisputedSellers({ reader: client, epochStartedAt: epochWindow.startedAt, deploymentBlock: client.deploymentBlock })
   } catch {
     return new Set()
@@ -517,7 +535,7 @@ export async function loadRunConfirmations(input: {
   testTiming?: TestTimingConfig | null
 }): Promise<Map<string, Map<string, ConfirmationTarget>>> {
   if (input.epochWindow.source !== 'onchain' || input.models.length === 0) return new Map()
-  const suite = runV2Suite(input.config)
+  const suite = await runV2Suite(input.config)
   if (!suite) {
     let client: ReturnType<typeof createVerifierClient>
     try {
@@ -560,6 +578,10 @@ type ConfirmationSource = EpochReportReader & SettledConfirmationReader & Publis
   contractAddress: string
   /** Reports a DIFF (or FAULT) needs, when the contract has one number for it. */
   requiredDiffReports(): Promise<number | null>
+  /** Module-scoped eligible auditors and inactive ones (V2); absent on M003, which uses the approved roster. */
+  confirmationRoster?: () => Promise<{ auditors: string[]; revoked: Set<string> }>
+  /** True on billing, whose standalone excessive-price evidence carries `excessivePrice` without `results`. */
+  allowPriceOnly?: boolean
 }
 
 async function confirmationsFrom(client: ConfirmationSource, input: Parameters<typeof loadRunConfirmations>[0]): Promise<Map<string, Map<string, ConfirmationTarget>>> {
@@ -567,12 +589,16 @@ async function confirmationsFrom(client: ConfirmationSource, input: Parameters<t
     const auditor = await resolveAuditorAddress({
       config: input.config.verifier, dataDir: input.dataDir, flag: input.auditorFlag,
     })
-    const [auditors, events, required] = await Promise.all([
-      input.approvedAuditors ?? loadApprovedAuditors(input.config, input.dataDir, input.epochWindow),
+    const [{ auditors, revoked }, events, required] = await Promise.all([
+      client.confirmationRoster
+        ? client.confirmationRoster()
+        : Promise.all([
+          input.approvedAuditors ?? loadApprovedAuditors(input.config, input.dataDir, input.epochWindow),
+          loadRevokedAuditors(input.config, input.dataDir, input.epochWindow),
+        ]).then(([list, inactive]) => ({ auditors: list, revoked: inactive })),
       loadEpochAuditEvents({ reader: client, epochStartedAt: input.epochWindow.startedAt, deploymentBlock: client.deploymentBlock }),
       client.requiredDiffReports(),
     ])
-    const revoked = await loadRevokedAuditors(input.config, input.dataDir, input.epochWindow)
     const reports = epochReports(events, { observationRequired: required })
     if (required !== null && required > auditors.length) {
       console.warn(chalk.yellow(
@@ -580,7 +606,7 @@ async function confirmationsFrom(client: ConfirmationSource, input: Parameters<t
       ))
     }
     const blockTimestamps = await loadBlockTimestamps(
-      { getBlock: (block) => client.provider.getBlock(block) }, waitingReportBlocks(reports),
+      { getBlock: (block) => client.provider.getBlock(block) }, waitingReportBlocks(reports, revoked),
     )
     const pending = await dropSettledConfirmations(pendingConfirmations({
       reports,
@@ -634,6 +660,7 @@ async function confirmationsFrom(client: ConfirmationSource, input: Parameters<t
       ),
       log: (line) => console.log(chalk.yellow(line)),
       timing: input.testTiming,
+      ...(client.allowPriceOnly ? { allowPriceOnly: true } : {}),
     })
     // When this auditor reported on a seller in a round the contract no longer counts, a local
     // result only answers the confirmation if its audit finished after the audit behind that report: the ordering
@@ -983,7 +1010,7 @@ export async function runVerifierRound(
         // The rotation is fixed at the epoch's start, so an auditor removed since then is still in it. The
         // contract refuses everything it submits: stop before building questions or paying a seller.
         // On V2 the gate is whether the auditor can still act this epoch as a KBF or billing auditor (`canActAt`).
-        const v2 = runV2Suite(config)
+        const v2 = await runV2Suite(config)
         const approvalClient = v2 ? null : createVerifierClient(config)
         const approvalGate = createAuditorApprovalGate({
           read: () => (v2 ? v2CanAct(v2, auditor.address, BigInt(epochWindow.epoch)) : approvalClient!.approvedAuditor(auditor.address)),
@@ -1024,10 +1051,10 @@ export async function runVerifierRound(
       // is not audited again, unless the planner makes it a confirmation. Read once per run.
       let othersOpinions: ReadonlyMap<string, ReadonlyMap<string, OtherOpinion>> = new Map()
       if (epochWindow.source === 'onchain' && !requestedResumeManifest) {
-        let client: ReturnType<typeof modelReportReader> | null = null
+        let client: Awaited<ReturnType<typeof modelReportReader>> | null = null
         let me = ''
         try {
-          client = modelReportReader(config, epochWindow)
+          client = await modelReportReader(config, epochWindow)
           me = (await resolveAuditorAddress({ config: config.verifier, dataDir: globalOptions.dataDir, flag: options.auditor })).address
         } catch (error) {
           // No KBF audits contract or auditor identity configured: nothing this run audits can be submitted.
@@ -1058,7 +1085,7 @@ export async function runVerifierRound(
       if (epochWindow.source === 'onchain' && holdEpochs > 0) {
         try {
           // On V2 the stored verdict is KBF V2's: a DIFF recorded there holds the seller as M003's does.
-          const holdClient = modelReportReader(config, epochWindow)
+          const holdClient = await modelReportReader(config, epochWindow)
           holds = diffHolds({
             epoch: BigInt(epochWindow.epoch),
             holdEpochs,
@@ -1525,7 +1552,7 @@ export async function runVerifierRound(
         }
         // On V2, capture every peer's signed offers for ALL OpenRouter-priced services (not only AUDITED_MODELS)
         // at $0 probe cost so CHECK_EXCESSIVE_PRICE covers any model >20% of a seller's settled volume.
-        if (runV2Suite(config)) {
+        if (await runV2Suite(config)) {
           let catalog = null
           if (config.verifier?.referenceEndpoint) {
             try {
@@ -2647,7 +2674,7 @@ export async function runVerifierRound(
           } satisfies EpochAuditSummaryV1
           const epochSummaryPath = await writeEpochAuditSummary(evidenceDir, epoch, epochSummary)
           // Only a V2 submit judges the offers (the excessive-price check); an M003 run writes none.
-          if (runV2Suite(config)) await offerCapture.write(evidenceDir, runId, epoch).catch((error) => {
+          if (await runV2Suite(config)) await offerCapture.write(evidenceDir, runId, epoch).catch((error) => {
             console.warn(chalk.yellow(`Could not write the offers this run saw (the excessive-price check reads them): ${asError(error).message}`))
           })
           const manifestPath = await writeVerifierRunManifest(evidenceDir, {

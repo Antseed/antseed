@@ -1,4 +1,4 @@
-import { createVerificationSuite } from '../../payment-utils.js'
+import { createVerificationSuite, requireCryptoConfig, shouldUseVerificationV2 } from '../../payment-utils.js'
 import type { Command } from 'commander'
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
@@ -79,7 +79,7 @@ export async function runWatchLoop(input: {
   intervalMs: number
   once: boolean
   /** Each tick's steps, in order (`watchSteps`); default `run` then `submit`. */
-  steps?: readonly WatchStep[]
+  steps?: readonly WatchStep[] | (() => Promise<readonly WatchStep[]>)
   signal: AbortSignal
   step: (step: WatchStep) => Promise<number>
   sleep: (ms: number, signal: AbortSignal) => Promise<void>
@@ -95,7 +95,8 @@ export async function runWatchLoop(input: {
     ticks += 1
     failed = []
     input.log(chalk.bold(`\n[${now().toISOString()}] verifier watch: tick ${ticks}`))
-    for (const step of input.steps ?? ['run', 'submit']) {
+    const tickSteps = typeof input.steps === 'function' ? await input.steps() : (input.steps ?? ['run', 'submit'])
+    for (const step of tickSteps) {
       if (input.signal.aborted) break
       const code = await input.step(step)
       if (code !== 0 && !input.signal.aborted) {
@@ -264,7 +265,7 @@ export function registerVerifierWatchCommand(verifier: Command): void {
         const { failed } = await runWatchLoop({
           intervalMs,
           once: options.once === true,
-          steps: watchSteps(options, v2Configured(config, options.rpcUrl)),
+          steps: () => v2Active(config, options.rpcUrl).then((v2) => watchSteps(options, v2)),
           signal: controller.signal,
           log: (line) => console.log(line),
           sleep: abortableSleep,
@@ -319,10 +320,15 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
   })
 }
 
-/** Whether this chain has the V2 verification contracts configured; a partial configuration is reported, not fatal. */
-function v2Configured(config: Parameters<typeof createVerificationSuite>[0], rpcUrl?: string): boolean {
+/** Whether this chain's V2 verification contracts are active (or V2-only); a partial configuration is reported, not fatal. */
+async function v2Active(config: Parameters<typeof createVerificationSuite>[0], rpcUrl?: string): Promise<boolean> {
   try {
-    return config.payments?.crypto ? createVerificationSuite(config, rpcUrl ? { rpcUrl } : {}) !== null : false
+    if (!config.payments?.crypto) return false
+    const overrides = rpcUrl ? { rpcUrl } : {}
+    const suite = createVerificationSuite(config, overrides)
+    if (!suite) return false
+    const hasM003 = Boolean(requireCryptoConfig(config, overrides).verificationContractAddress)
+    return await shouldUseVerificationV2({ suite, hasM003 })
   } catch (error) {
     console.warn(chalk.yellow(`V2 duties are off: ${(error as Error).message}`))
     return false

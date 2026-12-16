@@ -133,17 +133,6 @@ function narrowerWindow(error: unknown, width: number): number | null {
   return hint !== undefined && hint < width ? hint : Math.max(1, Math.floor(width / 2));
 }
 
-/**
- * Stream `query` over `[fromBlock, toBlock]` in ascending windows of at most
- * `chunkBlocks` blocks, passing each window's results to `onChunk` without
- * retaining earlier windows in memory. A window the RPC refuses as too wide
- * (`isLogRangeLimitError`) is retried narrower, at the RPC's named limit or
- * half the width, down to a single block; later windows keep the narrower width.
- * When `concurrency > 1`, the first window calibrates `width` sequentially and
- * subsequent waves run up to `concurrency` windows in flight while still
- * delivering `onChunk` strictly in ascending block order. Any other error, or a
- * one-block window refused, is thrown.
- */
 const MAX_RATE_LIMIT_RETRIES = 5;
 const DEFAULT_RATE_LIMIT_BASE_DELAY_MS = 500;
 
@@ -164,6 +153,17 @@ async function queryWithRateLimitRetry<T>(
   }
 }
 
+/**
+ * Stream `query` over `[fromBlock, toBlock]` in ascending windows of at most
+ * `chunkBlocks` blocks, passing each window's results to `onChunk` without
+ * retaining earlier windows in memory. A window the RPC refuses as too wide
+ * (`isLogRangeLimitError`) is retried narrower, at the RPC's named limit or
+ * half the width, down to a single block; later windows keep the narrower width.
+ * When `concurrency > 1`, the first window calibrates `width` sequentially and
+ * subsequent waves run up to `concurrency` windows in flight while still
+ * delivering `onChunk` strictly in ascending block order. Any other error, or a
+ * one-block window refused, is thrown.
+ */
 export async function forEachBlockChunk<T>(
   fromBlock: number,
   toBlock: number,
@@ -193,24 +193,6 @@ export async function forEachBlockChunk<T>(
   let calibrated = false;
   for (let start = fromBlock; start <= toBlock;) {
     const waveSize = calibrated ? concurrency : 1;
-    if (waveSize === 1) {
-      const end = Math.min(start + width - 1, toBlock);
-      const endTag: number | 'latest' = end === toBlock && options.openEnded ? 'latest' : end;
-      let found: readonly T[];
-      try {
-        found = await queryWithRateLimitRetry(query, start, endTag, rateLimitBaseDelayMs);
-      } catch (error) {
-        const narrower = narrowerWindow(error, end - start + 1);
-        if (narrower === null) throw error;
-        width = narrower;
-        continue;
-      }
-      calibrated = true;
-      await onChunk(found, start, endTag);
-      start = end + 1;
-      continue;
-    }
-
     const wave: Array<{ start: number; end: number; endTag: number | 'latest' }> = [];
     for (let cursor = start; cursor <= toBlock && wave.length < waveSize;) {
       const end = Math.min(cursor + width - 1, toBlock);
@@ -223,6 +205,7 @@ export async function forEachBlockChunk<T>(
       const w = wave[i]!;
       const outcome = settled[i]!;
       if (outcome.status === 'fulfilled') {
+        calibrated = true;
         await onChunk(outcome.value, w.start, w.endTag);
         start = w.end + 1;
         continue;

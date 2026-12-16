@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { getAddress } from 'ethers'
-import { BILLING_MAX_RESULTS, BILLING_VERDICT, billingFlag, BILLING_CHECK, modelHash, type BillingCheckConfig, type VerificationV2Suite } from '@antseed/node/payments'
+import {
+  BILLING_CHECK, BILLING_MAX_RESULTS, BILLING_VERDICT, VERIFIER_VERDICT, billingFlag, modelHash,
+  type BillingCheckConfig, type ServiceBillingAuditedEvent, type VerificationV2Suite,
+} from '@antseed/node/payments'
+import { canonicalJsonStringify } from '@antseed/fingerprints'
 import type { CheckReading } from '../audit-checks.js'
 import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
 import type { ExcessivePriceRecordV1 } from '../methods/excessive-price/excessive-price.js'
-import { attachExcessivePrice, excessivePriceOnlyAudit, prepareBilling, splitBillingAudit } from './billing.js'
+import { sameCheckFilter, type PublishedFlagReader } from '../same-check.js'
+import { attachExcessivePrice, excessivePriceOnlyAudit, prepareBilling, probeBillingEvents, splitBillingAudit } from './billing.js'
+import { asServiceAudited } from './v2-common.js'
 
 const SELF = getAddress('0x' + '1'.repeat(40))
 const SELLER_OWNER = getAddress('0x' + '9'.repeat(40))
@@ -202,4 +208,111 @@ test('a top-used model none of whose sellers was audited still reports its flags
   assert.deepEqual(standalone.evidence.excessivePrice!.map((entry) => entry.agentId), ['7'])
   assert.equal(standalone.expectedEpoch, 12n)
   assert.equal(excessivePriceOnlyAudit({ evidenceDir: '/evidence', runId: 'run', epoch: '12', auditor: SELF, model: MODEL, records: [record('8', 'pass')] }), null)
+})
+
+test('a pending price-only billing report never suppresses an independent probe-based billing fault', async () => {
+  const OTHER = getAddress('0x' + '5'.repeat(40))
+  const INPUT_BIT = billingFlag(BILLING_CHECK.INPUT_OVERBILL)
+  const CLAIM_BIT = billingFlag(BILLING_CHECK.CLAIM_OVERCHARGE)
+  const TX = '0x' + 'cc'.repeat(32)
+  const CID = 'bafypriceonlytest'
+
+  // Auditor OTHER published a standalone excessive-price-only audit (evidence.results = [], evidence.excessivePrice = [flag]).
+  const standalone = excessivePriceOnlyAudit({
+    evidenceDir: '/evidence', runId: 'other-run', epoch: '12', auditor: OTHER, model: MODEL, records: [record('7', 'flag')],
+  })!
+  const priceOnlyEvent: ServiceBillingAuditedEvent = {
+    agentId: 7n, serviceHash: SERVICE_HASH, auditor: OTHER, modelHash: modelHash(MODEL),
+    verdict: BILLING_VERDICT.FAULT, faultFlags: PRICE_BIT, round: 0n,
+    reports: 1, required: 2, blockNumber: 50, logIndex: 1, transactionHash: TX,
+  }
+  // Auditor SELF independently probed seller 7 and found a probe-based billing fault (input-overhead -> bit 0).
+  const probeFaultAudit = audit({
+    rows: ['7'],
+    readings: { '7': [reading('billing', 'pass'), reading('input-overhead', 'flag')] },
+  })
+
+  // 1. Through `probeBillingEvents` (the submit-v2 fast path): price-only FAULTs are downgraded from DIFF to
+  // UNDETERMINED so `sameCheckFilter` does not even need IPFS and never blocks the probe-based billing fault.
+  let fetchedIpfs = false
+  const failingIpfsReader: PublishedFlagReader = {
+    modelAudits: async () => [],
+    fetchText: async () => { fetchedIpfs = true; throw new Error('should not be fetched for price-only event') },
+    reportRound: async () => 0,
+    blockTimestamp: async () => 100,
+  }
+  const viaProbeFilter = await prepareBilling({
+    suite: fakeSuite({ checks: DEFAULT }),
+    self: SELF,
+    audit: probeFaultAudit,
+    sameCheck: sameCheckFilter({
+      events: probeBillingEvents([priceOnlyEvent], CLAIM_BIT),
+      auditor: SELF,
+      reader: failingIpfsReader,
+      allowPriceOnly: true,
+    }),
+  })
+  assert.equal(fetchedIpfs, false, 'price-only on-chain event does not trigger IPFS fetch')
+  assert.deepEqual(viaProbeFilter.results, [{
+    agentId: 7n, serviceHash: SERVICE_HASH, verdict: BILLING_VERDICT.FAULT, faultFlags: INPUT_BIT,
+  }])
+  assert.deepEqual(viaProbeFilter.dropped, [])
+
+  // Also check superseding: an earlier probe fault replaced by a later price-only fault by the same auditor does not linger.
+  const superseded = probeBillingEvents([
+    { ...priceOnlyEvent, faultFlags: INPUT_BIT, blockNumber: 49, logIndex: 1 },
+    { ...priceOnlyEvent, faultFlags: PRICE_BIT | CLAIM_BIT, blockNumber: 50, logIndex: 2 },
+  ], CLAIM_BIT)
+  assert.deepEqual(superseded.map((e) => e.verdict), [VERIFIER_VERDICT.DIFF, VERIFIER_VERDICT.UNDETERMINED])
+
+  // 2. Directly through `same-check.ts` evidence reader (`allowPriceOnly: true`) with raw ServiceAuditedEvent:
+  // reading the published `excessivePriceOnlyAudit` (results: [], excessivePrice: [flag]) succeeds without throwing
+  // and does not hold or drop the independent probe-based billing fault.
+  const publishedFiles = new Map<string, string>([
+    ['publication.json', JSON.stringify({ kind: 'antseed-verifier-ipfs-publication', evidencePath: 'evidence.json' })],
+    ['evidence.json', canonicalJsonStringify(standalone.evidence)],
+  ])
+  const publishedReader: PublishedFlagReader = {
+    modelAudits: async () => [{
+      modelHash: modelHash(MODEL), auditor: OTHER, epoch: 12n,
+      evidenceHash: standalone.evidenceHash, evidenceUri: `ipfs://${CID}`,
+      resultCount: 1, blockNumber: 50, logIndex: 2, transactionHash: TX,
+    }],
+    fetchText: async (cidPath) => {
+      const text = publishedFiles.get(cidPath.slice(`${CID}/`.length))
+      if (text === undefined) throw new Error(`missing ${cidPath}`)
+      return text
+    },
+    reportRound: async () => 0,
+    blockTimestamp: async () => 50,
+  }
+  const viaEvidenceReader = await prepareBilling({
+    suite: fakeSuite({ checks: DEFAULT }),
+    self: SELF,
+    audit: probeFaultAudit,
+    sameCheck: sameCheckFilter({
+      events: [asServiceAudited(priceOnlyEvent)],
+      auditor: SELF,
+      reader: publishedReader,
+      allowPriceOnly: true,
+    }),
+  })
+  assert.deepEqual(viaEvidenceReader.results, [{
+    agentId: 7n, serviceHash: SERVICE_HASH, verdict: BILLING_VERDICT.FAULT, faultFlags: INPUT_BIT,
+  }])
+  assert.deepEqual(viaEvidenceReader.dropped, [])
+
+  // Legacy M003 default (`allowPriceOnly` unset) still holds if evidence has no DIFF entry in `results`.
+  const legacyHeld = await prepareBilling({
+    suite: fakeSuite({ checks: DEFAULT }),
+    self: SELF,
+    audit: probeFaultAudit,
+    sameCheck: sameCheckFilter({
+      events: [asServiceAudited(priceOnlyEvent)],
+      auditor: SELF,
+      reader: publishedReader,
+    }),
+  })
+  assert.equal(legacyHeld.audit, null)
+  assert.match(legacyHeld.dropped[0]!.reason, /has no result for agent 7/)
 })

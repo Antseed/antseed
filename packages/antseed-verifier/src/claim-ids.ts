@@ -19,6 +19,8 @@ export function claimId(capId: string): string {
 
 /** The Antseed seller node's own TEE (mints its quote locally via configfs). */
 export const NODE_TEE_CAP_ID = 'seller-node-tee-genuine'
+/** The seller's identity signature binding the evidence bundle to this peer and round. */
+export const SELLER_BOUND_CAP_ID = 'seller-bound'
 /** The downstream inference provider's TEE (quote fetched from the provider's evidence route). */
 export const PROVIDER_TEE_CAP_ID = 'seller-provider-tee-genuine'
 /** The downstream inference provider's GPUs in confidential-computing mode. */

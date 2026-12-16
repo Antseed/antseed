@@ -31,6 +31,7 @@ import {
   type SerializedHttpRequest,
   type SerializedHttpResponse,
 } from '@antseed/node'
+import { BILLING_CHECK, BILLING_VERDICT, billingFlag } from '@antseed/node/payments'
 import { BuyerProxy } from '../../../proxy/buyer-proxy.js'
 import { createReferencePriceSource } from '../../../proxy/reference-prices.js'
 import { NATIVE_PROTOCOL_ONLY_HEADER } from '../../../proxy/routing.js'
@@ -41,6 +42,7 @@ import { createReferenceRequestLimiter } from '../../model-reference.js'
 import { loadBuyerProxySnapshot } from '../../model-run.js'
 import { openResponseAuthReader } from '../../response-auth-reader.js'
 import { openRequestSpendReader, verifierSpendTag } from '../../spend-reader.js'
+import { projectBilling, raisedBillingBits } from '../../publish/projection.js'
 import { fairUsageMicroUsd, judgeBillingCanary } from './billing-judge.js'
 import { readSignedBillingUsage } from './billing-usage.js'
 import { billingCanaryInput, createBillingScreen, measureBillingReference, summarizeBilling, validateBilling, type BillingV1 } from './billing.js'
@@ -380,15 +382,36 @@ test('local buyer: a payment above the signed usage, signed by the real payment 
   assert.deepEqual(judgement.diffFindings, [])
 })
 
-test('local buyer: an honest seller whose channel step also pays another request still owed to it is clean, not PAID_ABOVE_USAGE DIFF', async () => {
+test('local buyer: an honest seller whose channel step also pays another request still owed to it is clean, not PAID_ABOVE_USAGE DIFF or CLAIM_OVERCHARGE', async () => {
   // Two requests to one seller overlap: the other's cost frame is lost, so the payment manager signs both costs in
   // the step of the audit's call, and the spend feed records that step under the audit's request.
   const result = await auditThroughBuyer({ behaviour: MESSAGES, service: CLAUDE, owedBeside: { calls: [2, 5], costMicroUsd: 900n } })
   assertTransport(result, '/v1/messages')
   const judgement = result.record.judgement!
   assert.deepEqual(judgement.paid.flagged, ['g1#2', 'g1#5'])
+  assert.ok(judgement.findings.some((finding) => finding.code === 'PAID_ABOVE_USAGE'))
   assert.equal(result.record.outcome, 'clean', result.record.reason ?? '')
   assert.deepEqual(judgement.diffFindings, [])
+  const billingSummary = { diffFindings: judgement.diffFindings, findings: judgement.findings.map((finding) => finding.code) }
+  const readings = [
+    { check: 'billing' as const, subject: 'billing' as const, outcome: 'pass' as const },
+    { check: 'input-overhead' as const, subject: 'billing' as const, outcome: 'pass' as const },
+  ]
+  assert.equal(raisedBillingBits({ readings, billing: billingSummary }) & billingFlag(BILLING_CHECK.CLAIM_OVERCHARGE), 0)
+  const projected = projectBilling({
+    readings,
+    billing: billingSummary,
+    checks: [
+      { enabled: true, penaltyBps: 1_000 },
+      { enabled: true, penaltyBps: 5_000 },
+      { enabled: true, penaltyBps: 5_000 },
+      { enabled: true, penaltyBps: 0 },
+      { enabled: true, penaltyBps: 5_000 },
+      { enabled: true, penaltyBps: 5_000 },
+    ],
+  })
+  assert.equal(projected.verdict, BILLING_VERDICT.CLEAN)
+  assert.equal(projected.flags, 0)
 })
 
 test('local buyer: a backing seller that speaks Messages only is asked in Messages, and the inflating seller\'s flag holds on its JSON round trip', async () => {

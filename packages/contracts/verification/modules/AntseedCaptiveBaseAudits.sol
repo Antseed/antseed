@@ -391,7 +391,10 @@ contract AntseedCaptiveBaseAudits is AntseedStateAuditBase {
 
     function _store(CaptiveRecord memory record, uint256 epoch, uint256 agentId) private returns (bool) {
         CaptiveRecord memory existing = _records[epoch][agentId];
-        if (existing.captiveHit && _strength(record) <= _strength(existing)) {
+        if (
+            existing.captiveHit
+                && (_strength(record) <= _strength(existing) || record.validUntilEpoch < existing.validUntilEpoch)
+        ) {
             return false;
         }
         _records[epoch][agentId] = record;

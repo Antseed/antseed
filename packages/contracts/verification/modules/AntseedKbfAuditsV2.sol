@@ -656,18 +656,12 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
             service.verdict == verdict && service.epoch == epoch && service.validUntilEpoch == validUntilEpoch
                 && service.diffChecks == diffChecks
         ) return;
-        uint64 previousEpoch = service.epoch;
-        uint64 previousValidUntil = service.validUntilEpoch;
-        uint16 previousChecks = service.diffChecks;
         _recount(agentId, service, verdict, validUntilEpoch);
         service.verdict = verdict;
         service.epoch = uint64(epoch);
         service.validUntilEpoch = validUntilEpoch;
         service.diffChecks = diffChecks;
         if (previous != verdict) service.updatedAt = uint64(block.timestamp);
-        else if (previousEpoch == epoch && previousValidUntil == validUntilEpoch && previousChecks == diffChecks) {
-            return;
-        }
         _emitModelChange(agentId, serviceHash, service, previous, epoch);
     }
 

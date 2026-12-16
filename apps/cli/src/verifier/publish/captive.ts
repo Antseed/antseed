@@ -87,7 +87,7 @@ async function alreadyAnswered(suite: VerificationV2Suite, epoch: bigint, agentI
 
 /**
  * Captive-base audits of the finished `epoch`, when it is this auditor's duty (`duty.ts`). Each agent whose witness
- * the contract would accept is sent: in one `audit()` up to 64 buyers, else `stageAudit`, chunks of 64 and
+ * the contract would accept is sent: in one `audit()` up to 64 witness entries, else `stageAudit`, chunks of 64 entries and
  * `finalizeAudit`, each step simulated first. An agent already recorded under the current parameters, or cleared by
  * the owner, is skipped, read before building and again right before sending. After a new hit, later epochs that are
  * not claimable yet are re-evaluated, so the tier ladder counts it.
@@ -142,7 +142,7 @@ export async function runCaptiveAudits(input: {
       continue
     }
     if (input.dryRun) {
-      results.push({ agentId, candidate, transactions: [], ...outcome('skipped', `dry run: would send (${candidate.reason}, ${candidate.buyers.length} buyers)`) })
+      results.push({ agentId, candidate, transactions: [], ...outcome('skipped', `dry run: would send (${candidate.reason}, ${witnessSummary(candidate.buyers)})`) })
       continue
     }
     results.push(await sendCaptiveAudit({ suite, signer: input.signer, self, candidate, paramsVersion }))
@@ -184,6 +184,11 @@ async function reevaluateIfMoved(suite: VerificationV2Suite, signer: AbstractSig
   return (await suite.captive.reevaluate(signer, epoch, agentId)).hash
 }
 
+function witnessSummary(buyers: readonly string[]): string {
+  const unique = new Set(buyers).size
+  return unique === buyers.length ? `${unique} buyers` : `${unique} buyers (${buyers.length} witness entries)`
+}
+
 async function sendCaptiveAudit(input: {
   suite: VerificationV2Suite
   signer: AbstractSigner
@@ -212,7 +217,7 @@ async function sendCaptiveAudit(input: {
     const finalized = captiveFinalizedOf(sent)
     return {
       agentId, candidate, transactions, ...(finalized ? { record: finalized.record } : {}),
-      ...outcome('sent', `audit(): ${buyers.length} buyers, ${candidate.reason}${finalized ? `, tier ${finalized.record.tier}` : ''}`, sent.hash),
+      ...outcome('sent', `audit(): ${witnessSummary(buyers)}, ${candidate.reason}${finalized ? `, tier ${finalized.record.tier}` : ''}`, sent.hash),
     }
   }
   try {
@@ -243,6 +248,6 @@ async function sendCaptiveAudit(input: {
   const event = captiveFinalizedOf(finalized)
   return {
     agentId, candidate, transactions, ...(event ? { record: event.record } : {}),
-    ...outcome('sent', `stageAudit + ${Math.ceil(buyers.length / CAPTIVE_MAX_CHUNK_BUYERS)} chunks + finalizeAudit: ${buyers.length} buyers, ${candidate.reason}${event ? `, tier ${event.record.tier}` : ''}`, finalized.hash),
+    ...outcome('sent', `stageAudit + ${Math.ceil(buyers.length / CAPTIVE_MAX_CHUNK_BUYERS)} chunks + finalizeAudit: ${witnessSummary(buyers)}, ${candidate.reason}${event ? `, tier ${event.record.tier}` : ''}`, finalized.hash),
   }
 }

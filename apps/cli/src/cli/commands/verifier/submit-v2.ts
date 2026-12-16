@@ -18,11 +18,12 @@ import { auditedModels, findAuditedModelKey } from '../../../verifier/audited-mo
 import { microUsd, readCapturedOffers, type ExcessivePriceRecordV1 } from '../../../verifier/methods/excessive-price/excessive-price.js'
 import { judgeCapturedOffers, previousEpochVolume, sellerUsageShare, writeExcessivePriceFile } from '../../../verifier/methods/excessive-price/judge-epoch.js'
 import { prepareKbfV2, recheckKbfV2, sendKbfV2 } from '../../../verifier/publish/kbf-v2.js'
-import { attachExcessivePrice, excessivePriceOnlyAudit, prepareBilling, recheckBilling, sendBilling, splitBillingAudit } from '../../../verifier/publish/billing.js'
+import { attachExcessivePrice, excessivePriceOnlyAudit, prepareBilling, probeBillingEvents, recheckBilling, sendBilling, splitBillingAudit } from '../../../verifier/publish/billing.js'
 import { asServiceAudited, v2FlagChain, type DroppedRow } from '../../../verifier/publish/v2-common.js'
+import { billingObserveMask, queryBillingServiceAuditsForEpoch } from '../../../verifier/run-chain.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { requireCryptoConfig } from '../../payment-utils.js'
-import { epochSubmissionManifest, publish, sendModelAudits, type PublicationTarget, type SendLoopTally } from './submit.js'
+import { epochSubmissionManifest, pendingTransactionCount, publish, sendModelAudits, type PublicationTarget, type SendLoopTally } from './submit.js'
 
 /**
  * `verifier submit` against the V2 contracts (M005), when they are configured. Each model audit goes out twice: its
@@ -52,6 +53,8 @@ export interface SubmitV2Input {
   runId?: string
   /** Asked once with the number of transactions before any is sent; it throws to cancel. */
   confirm?: (count: number) => Promise<void>
+  /** Delay between the two pending-nonce reads (`pendingTransactionCount`); tests override to 0. */
+  pendingTxSettleMs?: number
 }
 
 /** One epoch's submission: its manifest and the runs it holds. */
@@ -107,6 +110,27 @@ export interface SubmitV2Result {
   excessivePrice: number
 }
 
+function deferredTally(keys: readonly string[], reason: string): SendLoopTally {
+  return {
+    submitted: 0,
+    recovered: 0,
+    rerun: 0,
+    failed: keys.length,
+    notMined: 0,
+    deferred: keys.length,
+    held: 0,
+    heldForRun: 0,
+    unsent: keys.map((key) => `${key}: ${reason}`),
+  }
+}
+
+interface PendingBatch {
+  label: 'KBF V2' | 'billing'
+  keys: string[]
+  send: () => Promise<SendLoopTally>
+  record: (tally: SendLoopTally) => void
+}
+
 export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
   const { suite, evidenceDir, banksDir, address } = input
   const result: SubmitV2Result = { kbf: null, billing: [], dropped: [], excessivePrice: 0 }
@@ -114,6 +138,7 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
   const epoch = await suite.registry.currentEpoch()
   const chainId = (await suite.provider.getNetwork()).chainId
   const deployBlock = suite.kbf.deploymentBlock ?? 0
+  const billingDeployBlock = suite.billing.deploymentBlock ?? deployBlock
   const firstBlock = Number(await suite.boundaries.firstBlockAtOrAfter(await suite.registry.epochStartTime(epoch), deployBlock) ?? deployBlock)
   const fetchText = (cidPath: string) => fetchIpfsText(cidPath, input.testGatewayUrl ? { ipfsGateway: input.testGatewayUrl } : {})
 
@@ -124,19 +149,64 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
     ...(input.runId ? { runId: input.runId } : {}),
   })
 
+  // Pending-transaction guard (matches M003 submit): check the signer's pending nonce once before the first V2 send,
+  // and stop every remaining V2 batch (including billing) whenever any send loop leaves an unmined transaction.
+  let pendingChecked = false
+  let haltedReason: string | null = null
+  const ensureReadyToSend = async (): Promise<boolean> => {
+    if (haltedReason) return false
+    if (pendingChecked) return true
+    pendingChecked = true
+    const sender = input.signer ? await input.signer.getAddress() : address
+    const stillPending = await pendingTransactionCount(suite, sender, input.pendingTxSettleMs)
+    if (stillPending !== 0) {
+      console.warn(chalk.yellow(stillPending === null
+        ? `Could not read whether ${sender} has a transaction still pending, so nothing is sent this time, `
+          + 'to be sure no audit goes out twice. The next `antseed verifier submit` or watch tick tries again.'
+        : `${stillPending} transaction(s) from ${sender} are still pending, perhaps an earlier submit's. `
+          + 'Nothing is sent until they are mined or dropped, so no audit goes out twice; the next `antseed verifier submit` or watch tick checks again. '
+          + 'If one stays stuck, replace it: send 0 ETH to your own address on the same nonce (`cast nonce --block latest <address>`) with a higher fee, '
+          + 'or wait until the RPC drops it. Results not sent by the end of the epoch are lost.'))
+      haltedReason = stillPending === null
+        ? 'not sent: could not check pending transactions'
+        : 'not sent while earlier transaction(s) are pending'
+      return false
+    }
+    return true
+  }
+  const runBatch = async (batch: PendingBatch): Promise<void> => {
+    if (!await ensureReadyToSend()) {
+      batch.record(deferredTally(batch.keys, haltedReason!))
+      return
+    }
+    const tally = await batch.send()
+    batch.record(tally)
+    if (tally.notMined > 0) {
+      haltedReason = 'not sent after an unmined transaction'
+      console.warn(chalk.yellow(
+        `Stopping remaining V2 submissions after an unmined ${batch.label} transaction; the next submit or watch tick sends them.`,
+      ))
+    }
+  }
   // With a confirmation, every send waits until all are prepared and the count is confirmed.
-  const pending: Array<{ count: number; send: () => Promise<void> }> = []
-  const dispatch = async (count: number, send: () => Promise<void>) => {
-    if (input.confirm) pending.push({ count, send })
-    else await send()
+  const pending: PendingBatch[] = []
+  const dispatch = async (batch: PendingBatch) => {
+    if (input.confirm) pending.push(batch)
+    else await runBatch(batch)
   }
 
   // One upload per evidence document, whichever audit asks first.
   const published = new Map<string, Promise<AuditPublicationV1>>()
   for (const { epoch: audited, kbf, manifest, runIds } of sources) {
+    if (haltedReason) break
     const dropped: SubmitV2Result['dropped'] = []
-    const auditedFirstBlock = audited === epoch ? firstBlock
-      : Number(await suite.boundaries.firstBlockAtOrAfter(await suite.registry.epochStartTime(audited), deployBlock) ?? deployBlock)
+    const flushDropped = () => {
+      for (const drop of dropped) console.log(chalk.dim(`${drop.model} agent ${drop.agentId} (${drop.audit}): left out: ${drop.reason}`))
+      result.dropped.push(...dropped)
+    }
+    const auditedFirstBlock = audited === epoch && billingDeployBlock === deployBlock
+      ? firstBlock
+      : Number(await suite.boundaries.firstBlockAtOrAfter(await suite.registry.epochStartTime(audited), billingDeployBlock) ?? billingDeployBlock)
 
     // Close audit windows whose sellers are all finished (or that the end of the epoch closes), matching M003 submit.
     if (!input.dryRun) {
@@ -214,7 +284,7 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
     if (kbf) {
       const kbfFlags = createPublishedFlagReader(v2FlagChain({
         provider: suite.provider,
-        modelAudits: memoized((filter, from) => suite.kbf.queryModelAudits({ modelHash: filter.modelHash, auditor: filter.auditor }, from)),
+        modelAudits: memoized((filter, from) => suite.kbf.queryModelAudits({ modelHash: filter.modelHash, auditor: filter.auditor, epoch: audited }, from)),
         reportRound: (agentId, service) => suite.kbf.reportRound(agentId, service),
       }), fetchText)
       const kbfEvents = (await suite.kbf.queryServiceAudits({}, firstBlock)).map(asServiceAudited)
@@ -235,13 +305,20 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
         const ledgerPath = modelAuditLedgerPath(evidenceDir, manifest.runId, chainId, contract)
         const ledger = await readModelAuditLedger(ledgerPath, { runId: manifest.runId, epoch: manifest.epoch, auditor: address, chainId, contract })
         const kbfResultsOf = new Map(kbfItems.map(({ audit, results }) => [audit.key, results]))
-        await dispatch(kbfItems.length, async () => {
-          result.kbf = await sendModelAudits(kbfItems.map(({ audit }) => ({ audit, previous: ledger.models[audit.key] ?? null })), ledger, {
-            ...deps('KBF V2', ledgerPath, ownEvents(() => suite.kbf.queryModelAudits({ auditor: address }, firstBlock))),
+        await dispatch({
+          label: 'KBF V2',
+          keys: kbfItems.map(({ audit }) => audit.key),
+          send: () => sendModelAudits(kbfItems.map(({ audit }) => ({ audit, previous: ledger.models[audit.key] ?? null })), ledger, {
+            ...deps('KBF V2', ledgerPath, ownEvents(() => suite.kbf.queryModelAudits({ auditor: address, epoch: audited }, firstBlock))),
             recheckBeforeSend: (audit) => recheckKbfV2(suite, address, audit),
             submit: (audit, evidenceUri) => sendKbfV2({ suite, signer: signer!, audit, results: kbfResultsOf.get(audit.key)!, evidenceUri }),
-          })
+          }),
+          record: (tally) => { result.kbf = tally },
         })
+        if (haltedReason) {
+          flushDropped()
+          break
+        }
       }
     }
 
@@ -260,15 +337,21 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
     }
     const billingFlags = createPublishedFlagReader(v2FlagChain({
       provider: suite.provider,
-      modelAudits: memoized((filter, from) => suite.billing.queryBillingModelAudits({ modelHash: filter.modelHash, auditor: filter.auditor }, from)),
+      modelAudits: memoized((filter, from) => suite.billing.queryBillingModelAudits({ modelHash: filter.modelHash, auditor: filter.auditor, epoch: audited }, from)),
       reportRound: (agentId, service) => suite.billing.reportRoundAt(audited, agentId, service),
     }), fetchText)
-    const billingEvents = (await suite.billing.queryServiceBillingAudits({}, auditedFirstBlock)).map(asServiceAudited)
+    const [scopedBillingEvents, observeMask] = await Promise.all([
+      queryBillingServiceAuditsForEpoch(suite.billing, audited, auditedFirstBlock),
+      billingObserveMask(suite.billing),
+    ])
+    const billingEvents = probeBillingEvents(scopedBillingEvents, observeMask)
     const billingItems: Array<{ audit: PreparedModelAudit; results: Awaited<ReturnType<typeof prepareBilling>>['results'] }> = []
     for (const audit of billingAudits) {
       const billing = await prepareBilling({
         suite, self: address, audit,
-        sameCheck: sameCheckFilter({ events: billingEvents, auditor: address, reader: billingFlags, timing: input.testTiming }),
+        sameCheck: sameCheckFilter({
+          events: billingEvents, auditor: address, reader: billingFlags, timing: input.testTiming, allowPriceOnly: true,
+        }),
       })
       dropped.push(...billing.dropped.map((row) => ({ ...row, audit: 'billing' as const, model: audit.model })))
       // At most one transaction's rows each: price flags on unaudited sellers can take a part past the limit.
@@ -276,8 +359,7 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
       else console.log(chalk.dim(`${audit.key}: billing: ${billing.reason}`))
     }
     // This epoch's drops, once.
-    for (const drop of dropped) console.log(chalk.dim(`${drop.model} agent ${drop.agentId} (${drop.audit}): left out: ${drop.reason}`))
-    result.dropped.push(...dropped)
+    flushDropped()
     if (input.dryRun) {
       for (const { audit, results } of billingItems) console.log(`${audit.key}: billing epoch ${audit.expectedEpoch}: ${results.map((r) => `${r.agentId}=${r.verdict}/${r.faultFlags}`).join(' ')}`)
       continue
@@ -287,18 +369,22 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
       const ledgerPath = modelAuditLedgerPath(evidenceDir, manifest.runId, chainId, contract)
       const ledger = await readModelAuditLedger(ledgerPath, { runId: manifest.runId, epoch: manifest.epoch, auditor: address, chainId, contract })
       const resultsOf = new Map(billingItems.map(({ audit, results }) => [audit.key, results]))
-      await dispatch(billingItems.length, async () => {
-        result.billing.push(await sendModelAudits(billingItems.map(({ audit }) => ({ audit, previous: ledger.models[audit.key] ?? null })), ledger, {
-          ...deps('billing', ledgerPath, ownEvents(() => suite.billing.queryBillingModelAudits({ auditor: address }, auditedFirstBlock))),
+      await dispatch({
+        label: 'billing',
+        keys: billingItems.map(({ audit }) => audit.key),
+        send: () => sendModelAudits(billingItems.map(({ audit }) => ({ audit, previous: ledger.models[audit.key] ?? null })), ledger, {
+          ...deps('billing', ledgerPath, ownEvents(() => suite.billing.queryBillingModelAudits({ auditor: address, epoch: audited }, auditedFirstBlock))),
           recheckBeforeSend: (audit) => recheckBilling(suite, address, audit),
           submit: (audit, evidenceUri) => sendBilling({ suite, signer: signer!, audit, results: resultsOf.get(audit.key)!, evidenceUri }),
-        }))
+        }),
+        record: (tally) => { result.billing.push(tally) },
       })
+      if (haltedReason) break
     }
   }
   if (input.confirm && pending.length > 0) {
-    await input.confirm(pending.reduce((sum, entry) => sum + entry.count, 0))
-    for (const entry of pending) await entry.send()
+    await input.confirm(pending.reduce((sum, entry) => sum + entry.keys.length, 0))
+    for (const entry of pending) await runBatch(entry)
   }
   return result
 }
@@ -335,13 +421,16 @@ async function excessivePriceRecords(input: SubmitV2Input & { audited: bigint; r
     const models = new Map<string, string[]>()
     for (const model of new Set(offers.map((offer) => offer.model))) {
       const names = new Set(builtInModelNames(model))
+      const vendorQualified = model.includes('/')
       for (const offer of offers) {
         if (normalized(offer.model) !== normalized(model)) continue
         names.add(offer.offer.service)
         if (offer.cap.upstreamModel) {
           names.add(offer.cap.upstreamModel)
-          const slash = offer.cap.upstreamModel.indexOf('/')
-          if (slash >= 0) names.add(offer.cap.upstreamModel.slice(slash + 1))
+          if (!vendorQualified) {
+            const slash = offer.cap.upstreamModel.indexOf('/')
+            if (slash >= 0) names.add(offer.cap.upstreamModel.slice(slash + 1))
+          }
         }
       }
       models.set(model, [...names])

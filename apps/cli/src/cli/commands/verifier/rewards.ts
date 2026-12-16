@@ -5,7 +5,7 @@ import type { Command } from 'commander'
 import { formatUnits, getAddress } from 'ethers'
 import { VERIFICATION_REWARDS_OFF } from '@antseed/node/payments'
 import { loadConfig } from '../../../config/loader.js'
-import { createVerificationSuite, createVerifierClient } from '../../payment-utils.js'
+import { createVerificationSuite, createVerifierClient, requireCryptoConfig, shouldUseVerificationV2 } from '../../payment-utils.js'
 import type { AntseedConfig } from '../../../config/types.js'
 import type { VerificationV2Suite } from '@antseed/node/payments'
 import { auditorRewards, claimAuditorRewards, settleRewardsRemainder } from '../../../verifier/publish/rewards.js'
@@ -61,8 +61,18 @@ export function registerVerifierRewardsCommand(verifierCmd: Command): void {
       const config = await loadConfig(globalOptions.config)
       const epochs = parseEpochList(options.epochs)
       if (options.legacy && (options.settle || options.force)) throw new Error('--settle and --force are V2 only; drop --legacy')
-      // M003 rewards stay claimable after V2 is deployed: --legacy reads them instead of V2's.
-      const suite = options.legacy ? null : createVerificationSuite(config, options.rpcUrl ? { rpcUrl: String(options.rpcUrl) } : {})
+      // M003 rewards stay active pre-cutover and remain claimable with --legacy after V2 takes over.
+      const cryptoOverrides = options.rpcUrl ? { rpcUrl: String(options.rpcUrl) } : {}
+      const candidateSuite = options.legacy ? null : createVerificationSuite(config, cryptoOverrides)
+      if ((options.settle || options.force) && !candidateSuite) {
+        throw new Error('--settle and --force require the V2 verification contracts to be configured for this chain')
+      }
+      const hasM003 = Boolean(requireCryptoConfig(config, cryptoOverrides).verificationContractAddress)
+      const suite = (await shouldUseVerificationV2({
+        suite: candidateSuite,
+        hasM003,
+        explicitV2: Boolean(options.settle || options.force),
+      })) ? candidateSuite : null
       if (suite) {
         await v2Rewards({ suite, config, dataDir: globalOptions.dataDir, epochs, options })
         return

@@ -260,10 +260,24 @@ contract DeployLocalFull is Script {
         require(pointsPolicyRegistry.owner() == deployer, "deployer must own the points policy registry");
         require(policyV2.owner() == deployer, "deployer must own the V2 points policy");
 
-        (, uint32 v1Share,) = gate.minters(VERIFICATION_MINTER_ID);
+        (address v1Controller, uint32 v1Share,) = gate.minters(VERIFICATION_MINTER_ID);
         (address v2Controller, uint32 v2Share,) = gate.minters(VERIFICATION_V2_MINTER_ID);
         bool v2Wired = v2Controller == address(rewards) && v2Share != 0;
         uint256 share = w.minterShare != 0 ? w.minterShare : v1Share;
+        // If an interrupted cutover already removed V1 before setting V2, recover the removed V1 share
+        // from V1's still-active epoch budget (checking the previous epoch if a rollover happened mid-resume).
+        if (share == 0 && !v2Wired && v1Controller != address(0)) {
+            uint256 epoch = gate.currentEpoch();
+            uint256 budget = gate.minterEpochBudget(VERIFICATION_MINTER_ID, epoch);
+            if (budget == 0 && epoch > 0) {
+                --epoch;
+                budget = gate.minterEpochBudget(VERIFICATION_MINTER_ID, epoch);
+            }
+            uint256 emission = gate.getEpochEmission(epoch);
+            if (budget != 0 && emission != 0) {
+                share = (budget * gate.SHARE_DENOMINATOR() + emission - 1) / emission;
+            }
+        }
         require(v2Wired || (share != 0 && share <= type(uint32).max), "no share for the V2 verification minter");
 
         vm.startBroadcast(key);

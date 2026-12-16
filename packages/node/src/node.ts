@@ -637,6 +637,8 @@ export function providerPeerCapabilities(provider: Provider, announcedName: stri
     capability === own ? workerE2EProviderCapability(announcedName) : capability);
 }
 
+type CachedVerificationStatus = ServiceVerdicts & { services: string[]; fetchedAt: number };
+
 export class AntseedNode extends EventEmitter {
   private _config: NodeConfig;
   private _identity: Identity | null = null;
@@ -678,7 +680,7 @@ export class AntseedNode extends EventEmitter {
   /** Batched reader for live DIFF verdicts on `AntseedVerificationResults`. */
   private _verificationSignalsClient: VerificationSignalsReader | null = null;
   /** Last good verification read per agent id, keyed by the services it covered. */
-  private _verificationStatusCache = new Map<number, { services: string[]; diffServices: string[]; sameServices: string[]; billingFaultServices: string[]; agent?: ServiceVerdicts['agent']; fetchedAt: number }>();
+  private _verificationStatusCache = new Map<number, CachedVerificationStatus>();
   private _sellerAddressResolver: SellerAddressResolver | null = null;
   private _identityClient: IdentityClient | null = null;
   private _paymentMuxes = new Map<PeerId, PaymentMux>();
@@ -1503,10 +1505,10 @@ export class AntseedNode extends EventEmitter {
       targets.push({ peer, agentId, services });
     }
     if (targets.length === 0) return;
-    const apply = (peer: PeerInfo, services: readonly string[], entry: { diffServices: string[]; sameServices: string[]; billingFaultServices: string[]; agent?: ServiceVerdicts['agent']; fetchedAt: number }): void => {
-      peer.onChainDiffServices = entry.diffServices.filter((service) => services.includes(service));
-      peer.onChainSameServices = entry.sameServices.filter((service) => services.includes(service));
-      peer.onChainBillingFaultServices = entry.billingFaultServices.filter((service) => services.includes(service));
+    const apply = (peer: PeerInfo, services: readonly string[], entry: CachedVerificationStatus): void => {
+      peer.onChainDiffServices = entry.diff.filter((service) => services.includes(service));
+      peer.onChainSameServices = entry.same.filter((service) => services.includes(service));
+      peer.onChainBillingFaultServices = (entry.billingFault ?? []).filter((service) => services.includes(service));
       if (entry.agent) peer.onChainVerificationStatus = { ...entry.agent };
       else delete peer.onChainVerificationStatus;
       peer.onChainVerificationFetchedAt = entry.fetchedAt;
@@ -1549,7 +1551,7 @@ export class AntseedNode extends EventEmitter {
     for (const [agentId, services] of stale) {
       const verdicts = read.get(agentId);
       if (verdicts) {
-        this._verificationStatusCache.set(agentId, { services: [...services], diffServices: verdicts.diff, sameServices: verdicts.same, billingFaultServices: verdicts.billingFault ?? [], agent: verdicts.agent, fetchedAt });
+        this._verificationStatusCache.set(agentId, { ...verdicts, services: [...services], fetchedAt });
       }
     }
     // The cache now holds this read where it succeeded and the last good read
@@ -2968,9 +2970,22 @@ export class AntseedNode extends EventEmitter {
       debugLog(`[Node] TrustSignalsClient initialized (pools=${Boolean(payments.sellerPoolsAddress)} usage=${Boolean(payments.usageAccountingAddress)} wash=${Boolean(payments.washTradingRegistryAddress)})`);
     }
     if (this._channelsClient && payments.verificationV2) {
+      const provider = payments.readProvider ?? this._channelsClient.provider;
+      // Pre-cutover (V2 addresses published while V2 policy is still inactive): fall back to M003
+      // routing verdicts so live DIFF penalties are not dropped before V2 activates.
+      const legacy = payments.verificationContractAddress || payments.verificationResultsAddress
+        ? new VerificationSignalsClient(
+            provider,
+            payments.verificationContractAddress ?? '',
+            payments.verificationResultsAddress,
+            payments.verificationPointsPolicyAddress,
+          )
+        : undefined;
       this._verificationSignalsClient = new VerificationV2SignalsClient(
-        payments.readProvider ?? this._channelsClient.provider,
+        provider,
         payments.verificationV2,
+        undefined,
+        legacy,
       );
       debugLog(`[Node] VerificationV2SignalsClient initialized (registry=${payments.verificationV2.verificationRegistry.slice(0, 10)}...)`);
     } else if (this._channelsClient && payments.verificationContractAddress) {

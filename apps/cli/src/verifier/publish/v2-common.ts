@@ -11,11 +11,7 @@ export interface DroppedRow {
 }
 
 /** Rows sorted as the V2 audits require: by agent id, then service hash, strictly ascending. */
-export function sortRows<T extends { agentId: bigint; serviceHash: string }>(rows: readonly T[]): T[] {
-  return [...rows].sort((left, right) => (left.agentId === right.agentId
-    ? (BigInt(left.serviceHash) < BigInt(right.serviceHash) ? -1 : BigInt(left.serviceHash) > BigInt(right.serviceHash) ? 1 : 0)
-    : left.agentId < right.agentId ? -1 : 1))
-}
+export { sortByAgentAndService as sortRows } from '@antseed/node/payments'
 
 /**
  * The agents this auditor may not report on: owned by its signing address or by its payout address at the epoch.

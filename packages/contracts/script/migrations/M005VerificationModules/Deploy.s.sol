@@ -41,7 +41,7 @@ interface IM005UsageAccounting {
 ///         place or kept.
 ///         Resumable with the ORIGINAL N: deploys whose predicted address has code are skipped, and a
 ///         nonce just past an earlier M005 deployment is refused. The wiring only fills what is still
-///         unset (an empty slot, an unlisted audit, a zero share, timing at the contract default, an auditor with no roles), so a re-run never undoes what the
+///         unset (an empty slot, an unlisted audit, a zero share, timing at the contract default, an auditor with no roles while no revocation has occurred), so a re-run never undoes what the
 ///         owner changed after the deployment. The emissions gate minter and the points policy
 ///         registry belong to other owners and stay manual; see README.
 contract M005DeployVerificationModules is Script {
@@ -423,8 +423,15 @@ contract M005DeployVerificationModules is Script {
         console2.log(string.concat("M005 ", name, ": ", vm.toString(after_), before == after_ ? " (kept)" : " (set)"));
     }
 
-    /// @dev An auditor with no roles on the roster gets the mask; one that has roles keeps them.
+    /// @dev An auditor with no roles on the roster gets the mask during initial bootstrap (while
+    ///      `revocationNonce == 0`); once any role has been revoked, bootstrap grants are skipped so
+    ///      a re-run never re-approves a revoked auditor. An auditor that already has roles keeps them.
     function _wireAuditors(Config memory config, Deployment memory d) private {
+        if (config.auditors.length == 0) return;
+        if (d.auditorRoster.revocationNonce() != 0) {
+            console2.log("M005 auditors: bootstrap grants skipped after revocation");
+            return;
+        }
         uint32 mask = auditorRoleMask(config, d.auditorRegistry);
         for (uint256 i; i < config.auditors.length; ++i) {
             uint32 roles = d.auditorRoster.roles(config.auditors[i]);

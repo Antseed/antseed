@@ -177,7 +177,7 @@ Every seller your buyer has found that offers the model. A seller is skipped whe
 |---|---|
 | `missing_response_auth` | It doesn't sign its responses |
 | `reputation_below_minimum` | Its trust score is below `buyer.minPeerReputation` |
-| `price_above_reference` | It charges more than the model's upstream price |
+| `price_above_reference` | It charges more than your configured `verifier.auditPriceRatio` cap (only when `auditPriceRatio` is set) |
 | `policy_rejected` | Its price for the model couldn't be read, or your buyer would refuse it (for example cached input priced above input) |
 
 ### After a DIFF
@@ -194,10 +194,10 @@ glm-5.3: agent 12 (glm-5.3, peer <peerId>…) held: its DIFF from epoch 30 stand
 
 ### Your buyer's price cap
 
-Audit requests go through your running buyer, which refuses sellers above its own `buyer.maxPricing`. Before sending anything, `verifier run` checks that the running buyer's caps are at or above every audited model's reference price. They don't have to match it. If one is lower, the run stops:
+Audit requests go through your running buyer, which refuses sellers above its own `buyer.maxPricing`. When you configure an opt-in `verifier.auditPriceRatio` cap, `verifier run` checks before sending anything that the running buyer's caps are at or above every audited model's audit cap (`reference × auditPriceRatio`). They don't have to match it. If one is lower, the run stops:
 
 ```
-the running buyer would refuse sellers priced at or below the reference:
+the running buyer would refuse sellers priced at or below the audit cap:
   - claude-fable-5.1: the buyer price cap is below its reference price (input $5 < $10, output $30 < $50, cached input $5 < $10 per 1M)
 Set buyer.maxPricing.defaults to at least input $10, output $50 (and cachedInputUsdPerMillion, if set, to at least the input value) and restart the buyer.
 ```
@@ -205,7 +205,7 @@ Set buyer.maxPricing.defaults to at least input $10, output $50 (and cachedInput
 The check reads the cap the running buyer reports, so a config change only counts after you restart it. A buyer set up for another app, such as a desktop buyer, may have a much lower cap than an audit needs.
 
 :::warning A high cap applies to everything sent through that buyer
-Raising the cap doesn't raise what an audit pays, because a seller above the model's reference price is skipped before any request. Other traffic through the same buyer can pay up to the cap, so keep a high-cap buyer for audits only.
+With `verifier.auditPriceRatio` configured, raising `buyer.maxPricing` doesn't raise what an audit pays above `reference × auditPriceRatio`, because a seller above the audit cap is skipped before any request. Without `verifier.auditPriceRatio` (the default), or for other traffic through the same buyer, requests can pay up to `buyer.maxPricing`, so keep a high-cap buyer for audits only.
 :::
 
 ### Checks before the run
@@ -244,15 +244,33 @@ Eight local settings change the rules, so `verifier run` stops when they differ 
 
 ### Price limit
 
-The auditor doesn't pay a seller more than the most any OpenRouter provider charges for the model. Input and output each take the highest price across OpenRouter's providers for the model, leaving out speed tiers (`fast`, `ultrafast`, `flex`), which are the same model at a different speed and price. If the model's reference upstream or `verifier.models.<model>.pricing` is higher, that is used instead. If OpenRouter lists no providers for the model, the reference upstream, `verifier.models.<model>.pricing` or the OpenRouter catalog price is used. A seller priced above it is skipped:
+By default, there is **no audit price cap**: `verifier.auditPriceRatio` is unset (opt-in), so `verifier run` audits every seller with a valid advertised price regardless of how high its price is, subject only to your running buyer's own `buyer.maxPricing` limit.
+
+Even with no audit price cap set, the auditor still resolves a reference price for every model: input and output each take the highest price across OpenRouter's providers for the model, leaving out speed tiers (`fast`, `ultrafast`, `flex`), which are the same model at a different speed and price. If the model's reference upstream or `verifier.models.<model>.pricing` is higher, that is used instead. If OpenRouter lists no providers for the model, the reference upstream, `verifier.models.<model>.pricing` or the OpenRouter catalog price is used. That reference price always feeds the retrospective **excessive-price check** (`CHECK_EXCESSIVE_PRICE`, billing check bit 4), which judges sellers' signed peer metadata at `$0` probe cost against `1.2×` the reference price (when a model is more than 20% of the seller's prior-epoch settled volume and at least `$500` USDC settled) without skipping sellers before auditing.
+
+To enable an opt-in pre-audit price cap, set `verifier.auditPriceRatio` in your config — for example `1` to cap audits at 1× the reference price, or `1.1` for up to 10% more:
+
+```json
+{
+  "verifier": {
+    "auditPriceRatio": 1
+  }
+}
+```
+
+When `verifier.auditPriceRatio` is configured, a seller priced above `reference × auditPriceRatio` is skipped before any probe (`price_above_reference`):
 
 ```
 priced $17/$85 per 1M, above the claude-fable-5.1 reference $10/$50 · not audited
 ```
 
-When an audit still needs to send [native billing probes](#billing-check) (the billing check is on and the running buyer supports native-only billing probes), the offer selected for those probes must also have valid pricing and meet this limit, or the seller is skipped for the entire model audit, even when another of its offers for the model is priced below it. Usable close-call extensions and repairs that retain valid billing evidence send no new native billing probes, so only the question-route price limit applies to them.
+When an audit cap is configured and the audit still needs to send [native billing probes](#billing-check) (the billing check is on and the running buyer supports native-only billing probes), the offer selected for those probes must also have valid pricing and meet this limit, or the seller is skipped for the entire model audit, even when another of its offers for the model is priced below it. Usable close-call extensions and repairs that retain valid billing evidence send no new native billing probes, so only the question-route price limit applies to them.
 
-`verifier.auditPriceRatio` (default 1) lets you audit sellers that charge somewhat more, for example `1.1` for up to 10% more.
+Keep the three price controls distinct:
+
+- **Your buyer's price limit (`buyer.maxPricing`):** enforced by the buyer proxy on every request it forwards, whether or not `verifier.auditPriceRatio` is set.
+- **Opt-in audit price cap (`verifier.auditPriceRatio`, unset by default):** when configured, skips sellers above `reference × auditPriceRatio` before sending audit probes and requires `buyer.maxPricing` to cover that cap.
+- **Retrospective excessive-price check (`CHECK_EXCESSIVE_PRICE`):** always runs on captured signed offers against the resolved reference price (default `1.2×`), never skips sellers before auditing, and costs `$0` in probes.
 
 ## Reference banks
 
@@ -456,7 +474,7 @@ All keys live in the `verifier` block of the config file. The most used:
 | `keystore` | | Keystore that signs `submit` and `rewards --claim` |
 | `auditor` | data-dir identity | Your approved auditor address |
 | `logQueryChunkBlocks` | 1000 | Most blocks one `eth_getLogs` request spans. The contract's events are kept in `<data dir>/verifier/chain-cache/`, so only the first read of a data dir scans the whole history (about 2,200 requests of 1,000 blocks in November 2026); later ones read only new blocks. A keyed RPC that accepts wider ranges makes that first read cheaper. A cache read from another chain (a fork of the same contract, or a restarted fork) is noticed by its block hash and read again; deleting `verifier/chain-cache/` and `verifier/auditor-set.json` is always safe and costs one first read |
-| `auditPriceRatio` | 1 | Audit sellers priced up to this multiple of the upstream price |
+| `auditPriceRatio` | unset (no cap) | Opt-in pre-audit price cap: when set (e.g. `1` for 1× or `1.1` for 10% above), skips sellers priced above this multiple of the reference price before probing. Separate from `buyer.maxPricing` and the retrospective excessive-price check. See [Price limit](#price-limit) |
 | `diffHoldEpochs` | 1 | Epochs after a recorded `DIFF` in which the seller isn't audited. See [After a DIFF](#after-a-diff). Every auditor uses the same value |
 | `tokenizerPrecheck` | true | Check how a seller counts input tokens before its questions: the tokenizer pre-check and the [input overhead check](#input-overhead-check). See [Tokenizer pre-check](#tokenizer-pre-check). Every auditor uses the same value |
 | `billing` | true | Run the [billing check](#billing-check) after a seller's questions. Every auditor uses the same value |

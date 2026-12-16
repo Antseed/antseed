@@ -1,8 +1,7 @@
 import { request } from 'node:http'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { AbstractSigner } from 'ethers'
-import { getAddress } from 'ethers'
+import { Contract, getAddress, type AbstractSigner } from 'ethers'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
 import { teeLevelFromVerify } from '@antseed/antseed-verifier/tee-level'
 import type { PeerInfo } from '@antseed/node'
@@ -41,6 +40,8 @@ export type ProxyPost = (url: string, token: string, body: unknown) => Promise<{
 const CHECK_PATH = '/_antseed/verification/check'
 /** The proxy's own limit is 31 s per check; the call allows for it. */
 const CHECK_TIMEOUT_MS = 45_000
+const SELLER_POOLS_ABI = ['function agentIdForSeller(address seller) view returns (uint256)'] as const
+const SELLER_CONTRACT_ABI = ['function isOperator(address operator) view returns (bool)'] as const
 
 /** POSTs JSON to the local buyer with no Origin header, which the verification routes refuse. */
 export const postToProxy: ProxyPost = (url, token, body) => new Promise((resolve, reject) => {
@@ -76,12 +77,14 @@ function portOf(snapshot: Pick<BuyerProxySnapshot, 'baseUrl'>): number {
 
 /**
  * Asks the running buyer to check `peer`'s TEE now and returns its evidence for that peer. The proxy answers one check
- * a second; a busy answer is retried a few times.
+ * a second; a busy answer is retried a few times. When `minCheckedAtMs` is set, the proxy refreshes any cached verdict
+ * older than `minCheckedAtMs` instead of reusing its 24h display cache.
  */
 export async function checkTeeThroughProxy(input: {
   dataDir: string
   snapshot: Pick<BuyerProxySnapshot, 'baseUrl'>
   peer: Pick<PeerInfo, 'peerId'>
+  minCheckedAtMs?: number
   post?: ProxyPost
   sleep?: (ms: number) => Promise<void>
 }): Promise<TeeEvidence> {
@@ -96,8 +99,11 @@ export async function checkTeeThroughProxy(input: {
   }
   if (typeof token !== 'string' || token.length === 0) throw new Error(`${tokenPath} holds no verification token`)
   const url = new URL(CHECK_PATH, input.snapshot.baseUrl).toString()
+  const body = input.minCheckedAtMs !== undefined
+    ? { peerId: input.peer.peerId, minCheckedAtMs: input.minCheckedAtMs }
+    : { peerId: input.peer.peerId }
   for (let attempt = 0; ; attempt += 1) {
-    const response = await post(url, token, { peerId: input.peer.peerId })
+    const response = await post(url, token, body)
     if (response.status === 429 && attempt < 3) {
       await sleep(1_100)
       continue
@@ -156,8 +162,60 @@ export function teeCheckRecordPath(evidenceDir: string, record: Pick<TeeCheckRec
 }
 
 /**
- * The whole `--peer` flow: the peer from the running buyer's state, its agent (`peer.onChainAgentId`, or `agentId`,
- * which must match it when both are known), the check, the saved record, and `submitTeeAttestation`.
+ * Resolves the checked peer's authoritative on-chain seller address and registered agent id on the
+ * configured chain. For a proxy-contract seller (`peer.metadata.sellerContract`), verifies on chain
+ * that the peer is an authorized operator before reading `agentIdForSeller`. Returns a refusal
+ * message whenever the peer's on-chain agent cannot be verified.
+ */
+async function resolvePeerOnChainAgent(
+  suite: VerificationV2Suite,
+  peer: Pick<PeerInfo, 'peerId' | 'metadata'>,
+): Promise<{ agentId: bigint; owner: string } | { refused: string }> {
+  const peerAddress = getAddress(`0x${bare(peer.peerId)}`)
+  let sellerAddress = peerAddress
+  const rawContract = peer.metadata?.sellerContract?.trim()
+  if (rawContract) {
+    if (!/^(?:0x)?[0-9a-f]{40}$/i.test(rawContract)) {
+      return { refused: `${peer.peerId} advertises a malformed seller contract (${rawContract})` }
+    }
+    const contractAddress = getAddress(`0x${bare(rawContract)}`)
+    let authorized = false
+    try {
+      authorized = Boolean(await new Contract(contractAddress, SELLER_CONTRACT_ABI, suite.provider).getFunction('isOperator')(peerAddress))
+    } catch (error) {
+      return { refused: `could not verify ${peer.peerId} as an operator of seller contract ${contractAddress}: ${(error as Error).message}` }
+    }
+    if (!authorized) {
+      return { refused: `${peer.peerId} is not an authorized operator of seller contract ${contractAddress}` }
+    }
+    sellerAddress = contractAddress
+  }
+  let resolved: bigint
+  try {
+    const poolsAddress = await suite.kbf.sellerPools()
+    resolved = BigInt(await new Contract(poolsAddress, SELLER_POOLS_ABI, suite.provider).getFunction('agentIdForSeller')(sellerAddress))
+  } catch (error) {
+    return { refused: `could not resolve on-chain agent for ${peer.peerId} (${sellerAddress}): ${(error as Error).message}` }
+  }
+  if (resolved <= 0n) {
+    return { refused: `${peer.peerId} (${sellerAddress}) has no registered on-chain agent` }
+  }
+  let owner: string
+  try {
+    owner = getAddress(await suite.agentOwner(resolved))
+  } catch (error) {
+    return { refused: `could not verify owner of agent ${resolved} for ${peer.peerId}: ${(error as Error).message}` }
+  }
+  if (owner !== sellerAddress) {
+    return { refused: `agent ${resolved} is owned by ${owner}, not ${sellerAddress}` }
+  }
+  return { agentId: resolved, owner }
+}
+
+/**
+ * The whole `--peer` flow: the peer from the running buyer's state, its verified on-chain agent
+ * (`--agent`, if passed, is strictly an assertion that must match), the fresh-for-epoch check,
+ * the saved record, and `submitTeeAttestation`.
  */
 export async function attestTeeFromProxy(input: {
   suite: VerificationV2Suite
@@ -174,18 +232,27 @@ export async function attestTeeFromProxy(input: {
   const snapshot = await (input.loadSnapshot ?? loadBuyerProxySnapshot)(input.dataDir)
   const peer = snapshot.peers.find((candidate) => bare(candidate.peerId) === bare(input.peerId))
   if (!peer) return outcome('refused', `the running buyer has not discovered ${input.peerId}`)
+  const resolved = await resolvePeerOnChainAgent(input.suite, peer)
+  if ('refused' in resolved) return outcome('refused', resolved.refused)
   const known = typeof peer.onChainAgentId === 'number' && Number.isSafeInteger(peer.onChainAgentId) && peer.onChainAgentId > 0
     ? BigInt(peer.onChainAgentId)
     : undefined
-  if (known !== undefined && input.agentId !== undefined && known !== input.agentId) {
-    return outcome('refused', `${peer.peerId} is agent ${known}, not agent ${input.agentId}`)
+  if (known !== undefined && known !== resolved.agentId) {
+    return outcome('refused', `the running buyer reports ${peer.peerId} as agent ${known}, but on chain it is agent ${resolved.agentId}`)
   }
-  const agentId = input.agentId ?? known
-  if (agentId === undefined) return outcome('refused', `the buyer knows no on-chain agent for ${peer.peerId}; pass --agent`)
+  if (input.agentId !== undefined && input.agentId !== resolved.agentId) {
+    return outcome('refused', `${peer.peerId} is agent ${resolved.agentId}, not agent ${input.agentId}`)
+  }
+  const { agentId, owner } = resolved
   const epoch = await input.suite.tee.currentEpoch()
-  const [owner, epochStartSec] = await Promise.all([input.suite.agentOwner(agentId), input.suite.registry.epochStartTime(epoch)])
+  const epochStartSec = await input.suite.registry.epochStartTime(epoch)
   const evidence = await checkTeeThroughProxy({
-    dataDir: input.dataDir, snapshot, peer, ...(input.post ? { post: input.post } : {}), ...(input.sleep ? { sleep: input.sleep } : {}),
+    dataDir: input.dataDir,
+    snapshot,
+    peer,
+    minCheckedAtMs: Number(epochStartSec) * 1_000,
+    ...(input.post ? { post: input.post } : {}),
+    ...(input.sleep ? { sleep: input.sleep } : {}),
   })
   const record = teeCheckRecord({ peerId: peer.peerId, agentId, owner, epoch, epochStartSec, evidence })
   const recordPath = teeCheckRecordPath(input.evidenceDir, record)

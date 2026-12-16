@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
+import { AntseedRegistry } from "../../core/AntseedRegistry.sol";
 import { AntseedUsageAccounting } from "../../emissions/AntseedUsageAccounting.sol";
+import { AntseedChannels } from "../../payments/AntseedChannels.sol";
+import { AntseedDeposits } from "../../payments/AntseedDeposits.sol";
 import { AntseedPointsPolicyRegistry } from "../../policies/AntseedPointsPolicyRegistry.sol";
+import { AntseedStaking } from "../../staking/AntseedStaking.sol";
 import { AntseedVerificationRegistry } from "../../verification/AntseedVerificationRegistry.sol";
 import { IAntseedVerificationRewards } from "../../interfaces/IAntseedVerificationRewards.sol";
 import { AntseedBillingAudits, BillingCodes } from "../../verification/modules/AntseedBillingAudits.sol";
@@ -11,6 +15,7 @@ import { AntseedKbfAuditsV2 } from "../../verification/modules/AntseedKbfAuditsV
 import { AntseedTeeAttestationAudits } from "../../verification/modules/AntseedTeeAttestationAudits.sol";
 import { MockAuditorBackend } from "../mocks/MockAuditorBackend.sol";
 import { MockERC8004Registry } from "../mocks/MockERC8004Registry.sol";
+import { MockUSDC } from "../mocks/MockUSDC.sol";
 import { MockVerificationModule } from "../mocks/MockVerificationModule.sol";
 import { MockVerificationSellerPools } from "../mocks/MockVerificationSellerPools.sol";
 import { StateAuditTestBase } from "./modules/StateAuditTestBase.sol";
@@ -594,77 +599,218 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         realCaptive.audit(NOW_EPOCH, agent2, _one(bCap), _noOthers(1));
     }
 
+    bytes32 private constant RESERVE_AUTH_TYPEHASH =
+        keccak256("ReserveAuth(bytes32 channelId,uint128 maxAmount,uint256 deadline)");
+    bytes32 private constant SPENDING_AUTH_TYPEHASH =
+        keccak256("SpendingAuth(bytes32 channelId,uint256 cumulativeAmount,bytes32 metadataHash)");
+
+    struct C1Fixture {
+        MockUSDC usdc;
+        AntseedRegistry coreRegistry;
+        AntseedStaking staking;
+        AntseedDeposits deposits;
+        AntseedChannels channels;
+        AntseedUsageAccounting realAccounting;
+        address protocolReserve;
+        address buyerOperator;
+    }
+
+    function _deployC1Fixture() private returns (C1Fixture memory f) {
+        f.protocolReserve = address(0xFEE);
+        f.buyerOperator = address(0xAA01);
+        f.usdc = new MockUSDC();
+        f.coreRegistry = new AntseedRegistry();
+        f.staking = new AntseedStaking(address(f.usdc), address(f.coreRegistry));
+        f.deposits = new AntseedDeposits(address(f.usdc));
+        f.channels = new AntseedChannels(address(f.coreRegistry));
+        f.realAccounting = new AntseedUsageAccounting(address(pools), address(f.channels), address(gate));
+        f.realAccounting.setPointsPolicy(address(chain));
+
+        f.coreRegistry.setChannels(address(f.channels));
+        f.coreRegistry.setDeposits(address(f.deposits));
+        f.coreRegistry.setStaking(address(f.staking));
+        f.coreRegistry.setIdentityRegistry(address(identity));
+        f.coreRegistry.setProtocolReserve(f.protocolReserve);
+        f.coreRegistry.setEmissions(address(f.realAccounting));
+        f.deposits.setRegistry(address(f.coreRegistry));
+        f.channels.setFirstSignCap(1_000_000_000);
+
+        // Stake seller on AntseedStaking so AntseedChannels.reserve/settle follow the full production path.
+        vm.prank(seller);
+        uint256 sellerTokenId = identity.register();
+        f.usdc.mint(seller, 10_000_000);
+        vm.startPrank(seller);
+        f.usdc.approve(address(f.staking), 10_000_000);
+        f.staking.stake(sellerTokenId, 10_000_000);
+        vm.stopPrank();
+    }
+
+    function _setupC1BuyerChannel(
+        C1Fixture memory f,
+        uint256 buyerPk,
+        bytes32 salt,
+        uint128 maxAmount
+    ) private returns (address buyerAddr, bytes32 channelId) {
+        buyerAddr = vm.addr(buyerPk);
+        f.deposits.setCreditLimitOverride(buyerAddr, type(uint256).max);
+        uint256 nonce = f.deposits.getOperatorNonce(buyerAddr);
+        bytes32 opStruct = keccak256(abi.encode(f.deposits.SET_OPERATOR_TYPEHASH(), f.buyerOperator, nonce));
+        bytes32 opDigest = keccak256(abi.encodePacked("\x19\x01", f.deposits.domainSeparator(), opStruct));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(buyerPk, opDigest);
+        f.deposits.setOperator(buyerAddr, f.buyerOperator, nonce, abi.encodePacked(r, s, v));
+
+        f.usdc.mint(f.buyerOperator, maxAmount);
+        vm.startPrank(f.buyerOperator);
+        f.usdc.approve(address(f.deposits), maxAmount);
+        f.deposits.deposit(buyerAddr, maxAmount);
+        vm.stopPrank();
+
+        channelId = f.channels.computeChannelId(buyerAddr, seller, salt);
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes32 resStruct = keccak256(abi.encode(RESERVE_AUTH_TYPEHASH, channelId, maxAmount, deadline));
+        bytes32 resDigest = keccak256(abi.encodePacked("\x19\x01", f.channels.domainSeparator(), resStruct));
+        (v, r, s) = vm.sign(buyerPk, resDigest);
+        vm.prank(seller);
+        f.channels.reserve(buyerAddr, salt, maxAmount, deadline, abi.encodePacked(r, s, v));
+    }
+
+    function _signC1Spend(
+        AntseedChannels channels,
+        uint256 buyerPk,
+        bytes32 channelId,
+        uint128 cumulativeAmount,
+        bytes memory metadata
+    ) private view returns (bytes memory) {
+        bytes32 structHash =
+            keccak256(abi.encode(SPENDING_AUTH_TYPEHASH, channelId, uint256(cumulativeAmount), keccak256(metadata)));
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", channels.domainSeparator(), structHash));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(buyerPk, digest);
+        return abi.encodePacked(r, s, v);
+    }
+
+    function _coolC1Path(C1Fixture memory f, address buyerAddr) private {
+        vm.cool(address(f.channels));
+        vm.cool(address(f.deposits));
+        vm.cool(address(f.staking));
+        vm.cool(address(f.coreRegistry));
+        vm.cool(address(f.usdc));
+        vm.cool(address(f.realAccounting));
+        vm.cool(address(pools));
+        vm.cool(address(gate));
+        vm.cool(address(chain));
+        vm.cool(address(pointsPolicy));
+        vm.cool(address(verificationRegistry));
+        vm.cool(address(kbf));
+        vm.cool(address(captive));
+        vm.cool(address(tee));
+        vm.cool(address(billing));
+        vm.cool(address(mockModule));
+        vm.cool(address(registry));
+        vm.cool(buyerAddr);
+        vm.cool(seller);
+        vm.cool(f.protocolReserve);
+    }
+
     /// @dev C-1 regression: sweeps gas limits across the former eth_estimateGas poison band on the
-    ///      full UsageAccounting -> PointsPolicyRegistry -> VerificationPointsPolicyV2 ->
-    ///      VerificationRegistry settlement path (plus ~35k gas payout work mimicking
-    ///      AntseedChannels._settleSpend). Every tx must either revert or record full verified points
-    ///      — NEVER succeed with 0 points (`PointsPolicyFailed`).
+    ///      real AntseedChannels.settle() -> AntseedUsageAccounting -> AntseedPointsPolicyRegistry ->
+    ///      AntseedVerificationPointsPolicyV2 -> AntseedVerificationRegistry -> modules ->
+    ///      AntseedDeposits.chargeAndCreditPayouts path. Tests both cold (EIP-2929 `vm.cool`) and
+    ///      warm settlements at default and MAX_MODULE_CALL_GAS. Every call must either revert or
+    ///      record full verified points AND credit the USDC payout — NEVER succeed with 0 points.
     function test_c1_noGasStarvationPoisonBandInSettlement() public {
-        AntseedUsageAccounting realAccounting = new AntseedUsageAccounting(address(pools), address(this), address(gate));
-        realAccounting.setPointsPolicy(address(chain));
+        C1Fixture memory f = _deployC1Fixture();
         pools.setFlatStake(AGENT, 25_000e18);
         _attestFullStack();
         _kbfAudit(AntseedKbfAuditsV2.ModelVerdict.SAME);
 
-        C1SettleHarness harness = new C1SettleHarness(realAccounting);
-        realAccounting.setUsageRecorder(address(harness), true);
+        uint128 settleDelta = 100_000_000; // 100 USDC
+        uint256 expectedDeltaPts = 127_000_000; // +27% (Full TEE +25% + KBF SAME +2%)
+        uint256 expectedSellerDeltaUsdc = settleDelta - (uint256(settleDelta) * f.channels.PLATFORM_FEE_BPS()) / 10_000;
+        bytes memory meta = abi.encode(uint256(1), uint256(1_000), uint256(500), uint256(0));
 
-        // Test both default (50_000) and MAX_MODULE_CALL_GAS (250_000), on both cold and warm settlements.
+        uint256 coldBuyerPk = 0xC01D;
+        uint256 warmBuyerPk = 0xAA02;
+        (address coldBuyer, bytes32 coldChannelId) =
+            _setupC1BuyerChannel(f, coldBuyerPk, keccak256("c1-cold"), 500_000_000);
+        (address warmBuyer, bytes32 warmChannelId) =
+            _setupC1BuyerChannel(f, warmBuyerPk, keccak256("c1-warm"), 500_000_000);
+
+        // Pre-settle once on the warm channel so storage slots are already populated.
+        bytes memory warmInitSig = _signC1Spend(f.channels, warmBuyerPk, warmChannelId, settleDelta, meta);
+        vm.prank(seller);
+        f.channels.settle(warmChannelId, settleDelta, meta, warmInitSig);
+        uint256 warmBasePts = f.realAccounting.buyerAgentEpochUsage(NOW_EPOCH, warmBuyer, AGENT).points;
+        assertEq(warmBasePts, expectedDeltaPts);
+
+        bytes memory coldCall = abi.encodeCall(
+            f.channels.settle,
+            (coldChannelId, settleDelta, meta, _signC1Spend(f.channels, coldBuyerPk, coldChannelId, settleDelta, meta))
+        );
+        bytes memory warmCall = abi.encodeCall(
+            f.channels.settle,
+            (
+                warmChannelId,
+                settleDelta * 2,
+                meta,
+                _signC1Spend(f.channels, warmBuyerPk, warmChannelId, settleDelta * 2, meta)
+            )
+        );
+
         uint32[2] memory limits = [verificationRegistry.moduleCallGasLimit(), verificationRegistry.MAX_MODULE_CALL_GAS()];
-        address warmBuyer = _nextBuyer();
-        harness.settleLikeChannels(bytes32(uint256(1)), warmBuyer, seller, 1_000e6);
-        uint256 warmBase = realAccounting.buyerAgentEpochUsage(NOW_EPOCH, warmBuyer, AGENT).points;
-        assertEq(warmBase, 1_270e6);
-
         for (uint256 m; m < limits.length; ++m) {
             verificationRegistry.setModuleCallGasLimit(limits[m]);
             for (uint256 warm; warm < 2; ++warm) {
+                address b = warm == 0 ? coldBuyer : warmBuyer;
+                bytes memory payload = warm == 0 ? coldCall : warmCall;
+                uint256 expectedPts = warm == 0 ? expectedDeltaPts : warmBasePts + expectedDeltaPts;
+                uint256 sellerUsdcBefore = f.usdc.balanceOf(seller);
+
                 bool sawRevert;
-                bool sawFullSuccess;
-                uint256 maxGas = warm == 0 ? 550_000 : 420_000;
-                for (uint256 gasLimit = 30_000; gasLimit <= maxGas; gasLimit += 4_000) {
+                uint256 firstOkGas;
+                uint256 maxGas = warm == 0 ? 900_000 : 750_000;
+                for (uint256 gasLimit = 100_000; gasLimit <= maxGas; gasLimit += 5_000) {
                     uint256 snap = vm.snapshotState();
-                    address b = warm == 0 ? _nextBuyer() : warmBuyer;
-                    uint256 expected = warm == 0 ? 1_270e6 : warmBase + 1_270e6;
-                    (bool ok,) = address(harness).call{ gas: gasLimit }(
-                        abi.encodeCall(harness.settleLikeChannels, (bytes32(gasLimit), b, seller, 1_000e6))
-                    );
+                    if (warm == 0) _coolC1Path(f, b);
+                    vm.prank(seller);
+                    (bool ok,) = address(f.channels).call{ gas: gasLimit }(payload);
                     if (!ok) {
                         sawRevert = true;
                     } else {
-                        uint256 recorded = realAccounting.buyerAgentEpochUsage(NOW_EPOCH, b, AGENT).points;
                         assertEq(
-                            recorded,
-                            expected,
-                            "C-1 poison band: settle succeeded with zeroed points instead of reverting OOG"
+                            f.realAccounting.buyerAgentEpochUsage(NOW_EPOCH, b, AGENT).points,
+                            expectedPts,
+                            "C-1 poison band: AntseedChannels.settle succeeded with zeroed points"
                         );
-                        sawFullSuccess = true;
+                        assertEq(
+                            f.usdc.balanceOf(seller),
+                            sellerUsdcBefore + expectedSellerDeltaUsdc,
+                            "seller USDC payout must match settled delta"
+                        );
+                        if (firstOkGas == 0) firstOkGas = gasLimit;
                     }
                     vm.revertToState(snap);
                 }
                 assertTrue(sawRevert, "low gas must revert");
-                assertTrue(sawFullSuccess, "sufficient gas must succeed with verified points");
+                assertGt(firstOkGas, 0, "sufficient gas must succeed with verified points");
+
+                // Fine 1_000-gas sweep around the exact revert/success boundary.
+                uint256 fineStart = firstOkGas > 20_000 ? firstOkGas - 20_000 : 100_000;
+                uint256 fineEnd = firstOkGas + 20_000;
+                for (uint256 gasLimit = fineStart; gasLimit <= fineEnd; gasLimit += 1_000) {
+                    uint256 snap = vm.snapshotState();
+                    if (warm == 0) _coolC1Path(f, b);
+                    vm.prank(seller);
+                    (bool ok,) = address(f.channels).call{ gas: gasLimit }(payload);
+                    if (ok) {
+                        assertEq(
+                            f.realAccounting.buyerAgentEpochUsage(NOW_EPOCH, b, AGENT).points,
+                            expectedPts,
+                            "C-1 poison band on fine boundary sweep"
+                        );
+                    }
+                    vm.revertToState(snap);
+                }
             }
         }
-    }
-}
-
-/// @dev Mimics AntseedChannels._settleSpend: accrues usage through UsageAccounting, then executes
-///      ~35k gas of state writes representing Deposits.chargeAndCreditPayouts.
-contract C1SettleHarness {
-    AntseedUsageAccounting public immutable accounting;
-    mapping(uint256 => uint256) private _payoutSink;
-    uint256 private _seq;
-
-    constructor(AntseedUsageAccounting accounting_) {
-        accounting = accounting_;
-    }
-
-    function settleLikeChannels(bytes32 channelId, address buyer, address seller, uint256 amount) external {
-        accounting.accruePoints(channelId, buyer, seller, amount);
-        // ~40k gas (2 cold SSTOREs), modeling AntseedDeposits.chargeAndCreditPayouts after accrual.
-        uint256 s = ++_seq;
-        _payoutSink[s] = amount;
-        _payoutSink[s + 1_000_000] = amount;
     }
 }

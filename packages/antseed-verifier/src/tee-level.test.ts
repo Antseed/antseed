@@ -1,25 +1,36 @@
 import { describe, expect, it } from 'vitest'
 import { TEE_LEVEL, imageDigestBytes32, teeLevelFromVerify } from './tee-level.js'
 import { GPU_CAP_ID } from './caps/gpu-nvidia.js'
+import { sellerBoundCapability } from './caps/seller-bound.js'
 import { NODE_TEE_CAP_ID, PROVIDER_TEE_CAP_ID } from './caps/tee-tdx.js'
 import { claimId } from './shared.js'
 
 const DIGEST = 'ab'.repeat(32)
 const node = (ok: boolean, detail = `genuine Intel TDX quote (TCB UpToDate); Antseed TEE seller image 0.0.0-test (sha256:${DIGEST}) on dstack test, bound to this connection; bound to this round (antseed-rd-v1)`) =>
   ({ claim: claimId(NODE_TEE_CAP_ID), ok, detail })
+const bound = (ok: boolean, detail?: string) => ({ claim: claimId(sellerBoundCapability.id), ok, ...(detail ? { detail } : {}) })
 const provider = (ok: boolean) => ({ claim: claimId(PROVIDER_TEE_CAP_ID), ok })
 const gpu = (ok: boolean) => ({ claim: claimId(GPU_CAP_ID), ok })
 
 describe('teeLevelFromVerify', () => {
-  it('NODE for an approved node image without an attested upstream', () => {
-    const verdict = teeLevelFromVerify({ ok: true, claims: [node(true), provider(false)] })
-    expect(verdict).toMatchObject({ level: TEE_LEVEL.NODE, imageDigest: `0x${DIGEST}` })
+  it('NODE for an approved node image bound to the seller without an attested upstream', () => {
+    const verdict = teeLevelFromVerify({ ok: true, claims: [node(true), bound(true), provider(false)] })
+    expect(verdict).toMatchObject({ level: TEE_LEVEL.NODE, imageDigest: `0x${DIGEST}`, inconclusive: false })
   })
 
-  it('FULL_STACK only when the provider TDX quote and its GPUs are attested too', () => {
-    expect(teeLevelFromVerify({ ok: true, claims: [node(true), provider(true), gpu(true)] }).level).toBe(TEE_LEVEL.FULL_STACK)
-    expect(teeLevelFromVerify({ ok: true, claims: [node(true), provider(true), gpu(false)] }).level).toBe(TEE_LEVEL.NODE)
-    expect(teeLevelFromVerify({ ok: true, claims: [node(true), gpu(true)] }).level).toBe(TEE_LEVEL.NODE)
+  it('FULL_STACK only when the node, seller-bound, provider TDX quote and GPUs are all attested', () => {
+    expect(teeLevelFromVerify({ ok: true, claims: [node(true), bound(true), provider(true), gpu(true)] }).level).toBe(TEE_LEVEL.FULL_STACK)
+    expect(teeLevelFromVerify({ ok: true, claims: [node(true), bound(true), provider(true), gpu(false)] }).level).toBe(TEE_LEVEL.NODE)
+    expect(teeLevelFromVerify({ ok: true, claims: [node(true), bound(true), gpu(true)] }).level).toBe(TEE_LEVEL.NODE)
+  })
+
+  it('inconclusive NONE when the node quote passes but seller-bound is missing or failed', () => {
+    expect(teeLevelFromVerify({ ok: true, claims: [node(true), provider(true), gpu(true)] }))
+      .toMatchObject({ level: TEE_LEVEL.NONE, imageDigest: null, inconclusive: true })
+    expect(teeLevelFromVerify({ ok: false, claims: [node(true), bound(false, 'signer 1111… does not match peer aaaa…')] }))
+      .toMatchObject({ level: TEE_LEVEL.NONE, imageDigest: null, inconclusive: true, reason: 'signer 1111… does not match peer aaaa…' })
+    expect(teeLevelFromVerify({ ok: true, claims: [node(true), bound(true), bound(false, 'duplicate mismatch'), provider(true), gpu(true)] }))
+      .toMatchObject({ level: TEE_LEVEL.NONE, imageDigest: null, inconclusive: true })
   })
 
   it('an affirmative NONE when a judged quote fails its checks', () => {
@@ -47,12 +58,12 @@ describe('teeLevelFromVerify', () => {
       expect(teeLevelFromVerify({ ok: false, claims: [node(false, detail)] })).toMatchObject({ level: TEE_LEVEL.NONE, inconclusive: true })
     }
     expect(teeLevelFromVerify({ ok: false, claims: [] })).toMatchObject({ level: TEE_LEVEL.NONE, inconclusive: true })
-    expect(teeLevelFromVerify({ ok: true, claims: [node(true, 'genuine Intel TDX quote; MRTD 00…')] }))
+    expect(teeLevelFromVerify({ ok: true, claims: [node(true, 'genuine Intel TDX quote; MRTD 00…'), bound(true)] }))
       .toMatchObject({ level: TEE_LEVEL.NONE, inconclusive: true })
   })
 
   it('reads each claim by its own ok, not the overall verdict', () => {
-    expect(teeLevelFromVerify({ ok: false, claims: [node(true)] }).level).toBe(TEE_LEVEL.NODE)
+    expect(teeLevelFromVerify({ ok: false, claims: [node(true), bound(true)] }).level).toBe(TEE_LEVEL.NODE)
   })
 })
 
@@ -73,7 +84,8 @@ describe('the tee-level entry point', () => {
 
   it('reads the same claim ids the caps report', async () => {
     const ids = await import('./claim-ids.js')
-    expect([ids.NODE_TEE_CAP_ID, ids.PROVIDER_TEE_CAP_ID, ids.GPU_CAP_ID]).toEqual([NODE_TEE_CAP_ID, PROVIDER_TEE_CAP_ID, GPU_CAP_ID])
+    expect([ids.NODE_TEE_CAP_ID, ids.SELLER_BOUND_CAP_ID, ids.PROVIDER_TEE_CAP_ID, ids.GPU_CAP_ID])
+      .toEqual([NODE_TEE_CAP_ID, sellerBoundCapability.id, PROVIDER_TEE_CAP_ID, GPU_CAP_ID])
     expect(ids.claimId(NODE_TEE_CAP_ID)).toBe(claimId(NODE_TEE_CAP_ID))
   })
 })

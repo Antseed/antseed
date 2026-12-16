@@ -1,6 +1,10 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { AbiCoder, Interface, type AbstractProvider } from 'ethers';
-import { VerificationV2SignalsClient } from '../src/payments/evm/verification-signals-client.js';
+import { AntseedNode } from '../src/node.js';
+import { VerificationSignalsClient, VerificationV2SignalsClient } from '../src/payments/evm/verification-signals-client.js';
 import { serviceHash } from '../src/payments/evm/verifier-client.js';
 import { MULTICALL3_ADDRESS } from '../src/payments/evm/multicall.js';
 import {
@@ -181,5 +185,79 @@ describe('VerificationV2SignalsClient', () => {
     now = 61 * 60_000;
     await client.readServiceVerdicts([{ agentId: 3, services: ['m'] }]);
     expect(policyCalls()).toBe(2);
+  });
+
+  it('falls back to M003 verdicts while V2 policy is inactive and switches to V2 at cutover', async () => {
+    let now = 0;
+    const state = chain({
+      policyActive: false,
+      model: { [`7:${serviceHash('m')}`]: 1 },
+      modelStatus: { 7: [1, 0] },
+      multipliers: { 7: [10_200, 10_200, false] },
+    });
+    const { provider, call } = fakeProvider(state);
+    const m003 = {
+      readServiceVerdicts: vi.fn(async () => new Map([[7, {
+        diff: ['m'],
+        same: [],
+        billingFault: [],
+        agent: { sameCount: 0, diffCount: 1, pointsMultiplierBps: 9_600 },
+      }]])),
+    };
+    const client = new VerificationV2SignalsClient(provider, ADDRESSES, () => now, m003);
+
+    // Pre-cutover: reads policyActive (false) once and delegates to M003.
+    const first = await client.readServiceVerdicts([{ agentId: 7, services: ['m'] }]);
+    expect(first.get(7)?.diff).toEqual(['m']);
+    expect(first.get(7)?.agent?.pointsMultiplierBps).toBe(9_600);
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(m003.readServiceVerdicts).toHaveBeenCalledTimes(1);
+
+    // Within TTL: skips V2 multicall entirely and reads M003 directly.
+    now = 10 * 60_000;
+    const cached = await client.readServiceVerdicts([{ agentId: 7, services: ['m'] }]);
+    expect(cached.get(7)?.diff).toEqual(['m']);
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(m003.readServiceVerdicts).toHaveBeenCalledTimes(2);
+
+    // Cutover flips policyActive on-chain; next hourly refresh switches to V2.
+    state.policyActive = true;
+    now = 61 * 60_000;
+    const post = await client.readServiceVerdicts([{ agentId: 7, services: ['m'] }]);
+    expect(post.get(7)?.diff).toEqual([]);
+    expect(post.get(7)?.same).toEqual(['m']);
+    expect(post.get(7)?.agent?.pointsMultiplierBps).toBe(10_200);
+    expect(call).toHaveBeenCalledTimes(2);
+    expect(m003.readServiceVerdicts).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('AntseedNode verification signals cutover wiring', () => {
+  it('wires M003 fallback under VerificationV2SignalsClient when both V2 and M003 are configured', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'antseed-v2-cutover-'));
+    const node = new AntseedNode({
+      role: 'buyer',
+      dataDir: dir,
+      payments: {
+        enabled: true,
+        rpcUrl: 'http://127.0.0.1:1',
+        chainId: 31337,
+        channelsAddress: address('c1'),
+        verificationV2: ADDRESSES,
+        verificationContractAddress: address('e1'),
+        verificationResultsAddress: address('e2'),
+        verificationPointsPolicyAddress: address('e3'),
+      },
+    });
+    try {
+      await (node as any)._initializePayments(dir);
+      const client = (node as any)._verificationSignalsClient;
+      expect(client).toBeInstanceOf(VerificationV2SignalsClient);
+      expect((client as any)._preCutoverFallback).toBeInstanceOf(VerificationSignalsClient);
+    } finally {
+      (node as any)._rpcHealth?.stop();
+      (node as any)._channelStore?.close();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

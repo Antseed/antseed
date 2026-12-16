@@ -70,8 +70,9 @@ test('each billing finding raises its check bit', () => {
   // A reply past the requested limit is not overbilling by itself: output-cap raises no bit.
   assert.equal(raisedBillingBits({ readings: [reading('output-cap', 'billing', 'flag')] }), 0)
   assert.equal(raisedBillingBits({ readings: flagged, billing: { diffFindings: ['READ_PAST_EDIT'], findings: [] } }), 1 << 2)
-  // PAID_ABOVE_USAGE is recorded whatever the check's outcome.
-  assert.equal(raisedBillingBits({ readings: [reading('billing', 'billing', 'pass')], billing: { diffFindings: [], findings: ['PAID_ABOVE_USAGE'] } }), 1 << 3)
+  // PAID_ABOVE_USAGE is a local cumulative-step diagnostic only and never raises CLAIM_OVERCHARGE (bit 3).
+  assert.equal(raisedBillingBits({ readings: [reading('billing', 'billing', 'pass')], billing: { diffFindings: [], findings: ['PAID_ABOVE_USAGE'] } }), 0)
+  assert.equal(raisedBillingBits({ readings: flagged, billing: { diffFindings: [], findings: ['PAID_ABOVE_USAGE'] } }), 0)
   assert.equal(raisedBillingBits({ excessive: { outcome: 'flag' } }), 1 << 4)
   assert.equal(raisedBillingBits({ readings: [reading('tokens', 'billing', 'flag')] }), 1 << 5)
   // Tokenizer mismatch makes a billing FAULT (bit 5) and never a KBF DIFF.
@@ -82,19 +83,32 @@ test('each billing finding raises its check bit', () => {
   assert.equal(raisedBillingBits({ readings: [reading('billing', 'billing', 'pass')], billing: { diffFindings: ['INFLATED_INPUT'], findings: [] } }), 0)
 })
 
-test('an observe-only finding rides on CLEAN, never a FAULT', () => {
+test('an observe-only finding rides on CLEAN, never a FAULT; PAID_ABOVE_USAGE stays local', () => {
   const readings = [reading('billing', 'billing', 'pass'), reading('input-overhead', 'billing', 'pass')]
-  const result = projectBilling({ readings, billing: { diffFindings: [], findings: ['PAID_ABOVE_USAGE'] }, checks: DEFAULT })
-  assert.equal(result.verdict, BILLING_VERDICT.CLEAN)
-  assert.equal(result.flags, 1 << 3)
+  const localOnly = projectBilling({ readings, billing: { diffFindings: [], findings: ['PAID_ABOVE_USAGE'] }, checks: DEFAULT })
+  assert.equal(localOnly.verdict, BILLING_VERDICT.CLEAN)
+  assert.equal(localOnly.flags, 0)
+  const observed = projectBilling({
+    readings,
+    billing: { diffFindings: [], findings: [] },
+    excessive: { outcome: 'flag', reason: 'priced above' },
+    checks: [cut(1_000), cut(5_000), cut(5_000), OBSERVE, OBSERVE, cut(5_000)],
+  })
+  assert.equal(observed.verdict, BILLING_VERDICT.CLEAN)
+  assert.equal(observed.flags, 1 << 4)
 })
 
 test('a FAULT carries every enabled raised bit and drops disabled ones', () => {
   const readings = [reading('billing', 'billing', 'flag'), reading('input-overhead', 'billing', 'flag')]
   const billing = { diffFindings: ['OUTPUT_INFLATED'], findings: ['PAID_ABOVE_USAGE'] }
-  const result = projectBilling({ readings, billing, checks: [OFF, cut(5_000), cut(5_000), OBSERVE, cut(5_000)] })
+  const result = projectBilling({
+    readings,
+    billing,
+    excessive: { outcome: 'flag', reason: 'priced above' },
+    checks: [OFF, cut(5_000), cut(5_000), OBSERVE, OBSERVE],
+  })
   assert.equal(result.verdict, BILLING_VERDICT.FAULT)
-  assert.equal(result.flags, (1 << 1) | (1 << 3))
+  assert.equal(result.flags, (1 << 1) | (1 << 4))
   assert.equal(result.disabled, 1 << 0)
 })
 

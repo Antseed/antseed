@@ -226,12 +226,13 @@ export function createCatalogReferenceIndex(input: {
     knownByLower.set(normalized(cap.model), cap)
   }
 
-  const byFullId = new Map<string, { slug: string; upstreamModel: string; pricing: VerifierModelPricingConfig }>()
-  const byDotFullId = new Map<string, Array<{ slug: string; upstreamModel: string; pricing: VerifierModelPricingConfig }>>()
-  const bySlug = new Map<string, Array<{ slug: string; upstreamModel: string; pricing: VerifierModelPricingConfig }>>()
-  const byDotSlug = new Map<string, Array<{ slug: string; upstreamModel: string; pricing: VerifierModelPricingConfig }>>()
+  type CatalogRecord = { full: string; slug: string; upstreamModel: string; pricing: VerifierModelPricingConfig }
+  const byFullId = new Map<string, CatalogRecord>()
+  const byDotFullId = new Map<string, CatalogRecord[]>()
+  const bySlug = new Map<string, CatalogRecord[]>()
+  const byDotSlug = new Map<string, CatalogRecord[]>()
 
-  const push = <K>(map: Map<K, Array<{ slug: string; upstreamModel: string; pricing: VerifierModelPricingConfig }>>, key: K, item: { slug: string; upstreamModel: string; pricing: VerifierModelPricingConfig }) => {
+  const push = <K>(map: Map<K, CatalogRecord[]>, key: K, item: CatalogRecord) => {
     const list = map.get(key)
     if (list) list.push(item)
     else map.set(key, [item])
@@ -242,15 +243,16 @@ export function createCatalogReferenceIndex(input: {
     if (!id || id.startsWith('~') || id.includes(':')) continue
     if (entry.pricing.inputUsdPerMillion <= 0 && entry.pricing.outputUsdPerMillion <= 0) continue
     const full = normalized(id)
+    if (byFullId.has(full)) continue
     const slug = bareCatalogSlug(id)
-    const record = { slug, upstreamModel: id, pricing: entry.pricing }
+    const record: CatalogRecord = { full, slug, upstreamModel: id, pricing: entry.pricing }
     byFullId.set(full, record)
     push(byDotFullId, dotNormalizeVersion(full), record)
     push(bySlug, slug, record)
     push(byDotSlug, dotNormalizeVersion(slug), record)
   }
 
-  const single = <K>(map: Map<K, Array<{ slug: string; upstreamModel: string; pricing: VerifierModelPricingConfig }>>, key: K) => {
+  const single = <K>(map: Map<K, CatalogRecord[]>, key: K) => {
     const list = map.get(key)
     return list && list.length === 1 ? list[0]! : null
   }
@@ -302,8 +304,11 @@ export function createCatalogReferenceIndex(input: {
       ?? (norm.includes('/') ? single(byDotFullId, dotNormalizeVersion(norm)) : null)
       ?? (!norm.includes('/') ? single(byDotSlug, dotNormalizeVersion(norm)) : null)
     if (!matched) return null
+    // When multiple vendors share the same bare slug, keep the canonical vendor-qualified id so distinct models
+    // never collide into one usage bucket or inherit each other's settled volume.
+    const ambiguousSlug = (bySlug.get(matched.slug)?.length ?? 0) > 1
     return {
-      model: matched.slug,
+      model: ambiguousSlug ? matched.full : matched.slug,
       reference: matched.pricing,
       source: 'catalog',
       upstreamModel: matched.upstreamModel,

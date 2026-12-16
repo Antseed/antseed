@@ -489,8 +489,7 @@ export function createVerifierClient(config: AntseedConfig, overrides?: CryptoCo
 
 /**
  * The V2 verification contracts (M005) as one suite, or null when this chain has none configured (built in or in
- * `payments.crypto`): the verifier then submits to the M003 KBF audits contract, unchanged. Throws when only some of
- * the nine addresses are set.
+ * `payments.crypto`). Throws when only some of the nine addresses are set.
  */
 export function createVerificationSuite(config: AntseedConfig, overrides?: CryptoConfigOverrides): VerificationV2Suite | null {
   const crypto = requireCryptoConfig(config, overrides);
@@ -506,6 +505,27 @@ export function createVerificationSuite(config: AntseedConfig, overrides?: Crypt
     receiptWaitLimitMs: VERIFIER_RECEIPT_WAIT_LIMIT_MS,
     ...(chain.verificationV2DeployBlock !== undefined ? { deploymentBlock: chain.verificationV2DeployBlock } : {}),
   });
+}
+
+/**
+ * Whether `verifier submit` publishes to the V2 contracts instead of M003:
+ * `--v2` always picks V2 (requiring V2 addresses); when M003 is absent V2 is the only target;
+ * when both are configured, V2 takes over once `policy.policyActive()` is true on-chain.
+ */
+export async function shouldUseVerificationV2(input: {
+  suite: { policy: Pick<VerificationV2Suite['policy'], 'policyActive'> } | null;
+  hasM003: boolean;
+  explicitV2?: boolean;
+}): Promise<boolean> {
+  if (input.explicitV2) {
+    if (!input.suite) {
+      throw new Error('--v2 requires the V2 verification contracts to be configured for this chain');
+    }
+    return true;
+  }
+  if (!input.suite) return false;
+  if (!input.hasM003) return true;
+  return input.suite.policy.policyActive();
 }
 
 /**

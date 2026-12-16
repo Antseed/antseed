@@ -197,6 +197,11 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     ///      grace-epoch `FAULT` from resurrecting after remediation while allowing a grace-epoch
     ///      `FAULT` to override a pre-fault `CLEAN` or `UNDETERMINED` from the new epoch.
     mapping(uint256 agentId => mapping(bytes32 serviceHash => uint64 epoch)) private _faultClearedEpoch;
+    /// @dev Earliest epoch contributing to the service's current live `FAULT`; 0 when none.
+    ///      Preserved across cross-epoch fault merges so clearing a merged `(E, E+1)` fault in
+    ///      `E+1` records `_faultClearedEpoch` and blocks a stale grace-epoch `E` fault, while
+    ///      clearing an `E+1`-only fault still allows grace-epoch `E` faults to land.
+    mapping(uint256 agentId => mapping(bytes32 serviceHash => uint64 epoch)) private _faultOriginEpoch;
 
     event ReportParamsSet(
         uint8 requiredCleanReports,
@@ -729,6 +734,12 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         uint64 validUntil =
             liveFault && service.validUntilEpoch > incomingUntil ? service.validUntilEpoch : incomingUntil;
         uint64 newEpoch = olderEpoch && liveFault ? service.epoch : uint64(epoch);
+        uint64 faultOrigin = uint64(epoch);
+        if (liveFault) {
+            uint64 existingOrigin = _faultOriginEpoch[agentId][serviceHash];
+            if (existingOrigin == 0) existingOrigin = service.epoch;
+            if (existingOrigin < faultOrigin) faultOrigin = existingOrigin;
+        }
 
         if (
             sameEpochFault && mergedFlags == service.faultFlags && newPenalty == service.penaltyBps
@@ -743,6 +754,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         service.observedFlags = mergedObserved;
         service.epoch = newEpoch;
         service.validUntilEpoch = validUntil;
+        _faultOriginEpoch[agentId][serviceHash] = faultOrigin;
         _count(agentId, service);
 
         if (!liveFault) service.updatedAt = uint64(block.timestamp);
@@ -772,7 +784,8 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         bool wasLiveFault = previous == BillingVerdict.FAULT;
         // An inconclusive UNDETERMINED verdict can never clear a live FAULT (even across a model change).
         if (wasLiveFault && verdict == BillingVerdict.UNDETERMINED) return;
-        uint64 prevEpoch = service.epoch;
+        uint64 faultOrigin = _faultOriginEpoch[agentId][serviceHash];
+        if (faultOrigin == 0) faultOrigin = service.epoch;
         uint64 validUntil = uint64(epoch + validityEpochs);
         uint16 mergedObserved = (sameModelEpoch ? service.observedFlags : 0) | observedFlags;
 
@@ -793,8 +806,9 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
 
         if (previous != verdict) service.updatedAt = uint64(block.timestamp);
         if (wasLiveFault) {
+            delete _faultOriginEpoch[agentId][serviceHash];
             _roundNonce[agentId][serviceHash] += 1;
-            if (verdict == BillingVerdict.CLEAN && prevEpoch < epoch) {
+            if (verdict == BillingVerdict.CLEAN && faultOrigin < epoch) {
                 _faultClearedEpoch[agentId][serviceHash] = uint64(epoch);
             }
         }
@@ -815,6 +829,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         service.validUntilEpoch = 0;
         service.updatedAt = uint64(block.timestamp);
         delete _faultClearedEpoch[agentId][serviceHash];
+        delete _faultOriginEpoch[agentId][serviceHash];
         if (previous != BillingVerdict.NONE) {
             emit BillingServiceStatusChanged(agentId, serviceHash, modelHash, BillingVerdict.NONE, previous, 0, 0, 0);
         }

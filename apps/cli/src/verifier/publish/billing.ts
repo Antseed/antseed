@@ -1,15 +1,36 @@
 import { getAddress, type AbstractSigner } from 'ethers'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
 import {
-  AUDITOR_ROLE, BILLING_CHECK, BILLING_CHECK_BITS, BILLING_MAX_RESULTS, BILLING_VERDICT, billingCheckLabel, billingCheckMode, billingFlag, modelHash,
-  type BillingServiceResult, type VerificationV2Suite,
+  AUDITOR_ROLE, BILLING_CHECK, BILLING_CHECK_BITS, BILLING_MAX_RESULTS, BILLING_VERDICT, VERIFIER_VERDICT,
+  billingCheckLabel, billingCheckMode, billingFlag, modelHash,
+  type BillingServiceResult, type ServiceAuditedEvent, type ServiceBillingAuditedEvent, type VerificationV2Suite,
 } from '@antseed/node/payments'
 import { KBF_VERIFY_OPTIONS, modelAuditEvidencePath, resultTimeKey, type ModelAuditEvidenceV1, type PreparedModelAudit } from '../model-audit.js'
 import type { SameCheckCandidate, SameCheckDecision } from '../same-check.js'
 import type { ExcessivePriceRecordV1 } from '../methods/excessive-price/excessive-price.js'
 import { projectBilling, describeBits } from './projection.js'
 import { revertReason } from './outcome.js'
-import { sameCheckCandidate, sameCheckDrop, selfOwnedAgents, sortRows, type DroppedRow } from './v2-common.js'
+import { asServiceAudited, sameCheckCandidate, sameCheckDrop, selfOwnedAgents, sortRows, type DroppedRow } from './v2-common.js'
+
+const EXCESSIVE_PRICE_BIT = billingFlag(BILLING_CHECK.EXCESSIVE_PRICE)
+
+/**
+ * Converts `ServiceBillingAudited` logs for the probe-based same-check reader: a billing FAULT carrying only non-probe
+ * flags (`EXCESSIVE_PRICE` bit 4 and/or observe-only bits) has no probe-based seller result to match against in
+ * `same-check.ts`, so it is downgraded from DIFF to UNDETERMINED while staying in chronological order (so a later
+ * non-probe report still supersedes an earlier probe-based fault from the same auditor).
+ */
+export function probeBillingEvents(
+  events: readonly ServiceBillingAuditedEvent[],
+  observeMask = 0,
+): ServiceAuditedEvent[] {
+  return events.map((event) => {
+    const base = asServiceAudited(event)
+    if (event.verdict !== BILLING_VERDICT.FAULT) return base
+    const probeFaultFlags = event.faultFlags & ~observeMask & ~EXCESSIVE_PRICE_BIT
+    return probeFaultFlags === 0 ? { ...base, verdict: VERIFIER_VERDICT.UNDETERMINED } : base
+  })
+}
 
 /**
  * The billing audit of one prepared model audit: each seller's billing flags alone (`projectBilling`), for the audited

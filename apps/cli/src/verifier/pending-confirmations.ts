@@ -15,11 +15,13 @@ import { isFreshConfirmation } from './same-check.js'
 import type { TestTimingConfig } from './test-timing.js'
 
 /**
- * One report as the confirmation helpers read it. `observedFlags`: the observe-only billing check bits riding on a
- * CLEAN or UNDETERMINED billing report (the contract counts each bit's auditors apart from the verdict); absent for
- * every other contract.
+ * One report as the confirmation helpers read it.
+ * - `checkFlags`: penalizing check/flag bits carried by a V2 DIFF or billing FAULT (KBF V2 `checks`, or billing
+ *   `faultFlags & ~observeMask`); 0 on non-DIFF/non-FAULT V2 reports, and absent on legacy M003 reports.
+ * - `observedFlags`: observe-only billing check bits carried on a billing report (CLEAN, UNDETERMINED, or mixed
+ *   FAULT); absent for every other contract.
  */
-export type ReportEvent = ServiceAuditedEvent & { observedFlags?: number }
+export type ReportEvent = ServiceAuditedEvent & { checkFlags?: number; observedFlags?: number }
 
 /** The reads the confirmation helpers need from the KBF audits and results contracts. */
 export interface EpochReportReader {
@@ -47,12 +49,20 @@ export interface EpochReport {
   firstReportBlock: Map<VerifierVerdict, number>
   /** Checksummed auditor address to its latest SAME or DIFF this epoch, in any round. UNDETERMINED is no opinion. */
   opinions: Map<string, VerifierVerdict>
+  /** True when the contract reports per-check masks (V2 KBF / billing); absent on legacy M003. */
+  perCheck?: boolean
+  /** Checksummed auditor address to its latest penalizing check mask in this round, when non-zero (V2). */
+  checkFlags?: Map<string, number>
+  /** Earliest block in this round where each penalizing check bit appeared. */
+  firstCheckBlock?: Map<number, number>
   /** Checksummed auditor address to the observe-only bits of its latest report in this round, when it had any. */
   observations?: Map<string, number>
   /** Distinct auditors an observe-only bit needs (billing's `requiredFaultReports`); 0 or absent when nothing observes. */
   observationRequired?: number
   /** Block of the first report in this round that carried observe-only bits. */
   firstObservationBlock?: number
+  /** Earliest block in this round where each observe-only check bit appeared. */
+  firstObservedBlock?: Map<number, number>
 }
 
 export interface VerdictTally {
@@ -79,7 +89,7 @@ export async function loadEpochAuditEvents(input: {
   epochStartedAt: number
   /** Lower bound for the block search, e.g. the contract's deployment block. */
   deploymentBlock?: number
-}): Promise<ServiceAuditedEvent[]> {
+}): Promise<ReportEvent[]> {
   const fromBlock = await input.reader.firstBlockAtOrAfter(input.epochStartedAt, input.deploymentBlock ?? 0)
   return input.reader.queryServiceAudits(null, null, fromBlock, 'latest')
 }
@@ -168,11 +178,24 @@ export function epochReports(
     }
     const auditor = getAddress(event.auditor)
     report.byAuditor.set(auditor, event.verdict)
-    // A later report replaces the auditor's earlier one on chain, its bits included.
+    // A later report replaces the auditor's earlier one on chain, its check and observe-only bits included.
+    if (event.checkFlags !== undefined) {
+      report.perCheck = true
+      report.checkFlags ??= new Map()
+      report.firstCheckBlock ??= new Map()
+      if (event.checkFlags !== 0) {
+        report.checkFlags.set(auditor, event.checkFlags)
+        recordFirstBitBlocks(report.firstCheckBlock, event.checkFlags, event.blockNumber)
+      } else {
+        report.checkFlags.delete(auditor)
+      }
+    }
     const observed = event.observedFlags ?? 0
     if (observed !== 0) {
       report.observations!.set(auditor, observed)
       report.firstObservationBlock ??= event.blockNumber
+      report.firstObservedBlock ??= new Map()
+      recordFirstBitBlocks(report.firstObservedBlock, observed, event.blockNumber)
     } else {
       report.observations!.delete(auditor)
     }
@@ -182,37 +205,69 @@ export function epochReports(
   return reports
 }
 
+function recordFirstBitBlocks(byBit: Map<number, number>, flags: number, blockNumber: number): void {
+  for (let bit = 0; bit < 16; bit += 1) {
+    if ((flags & (1 << bit)) !== 0 && !byBit.has(bit)) byBit.set(bit, blockNumber)
+  }
+}
+
+function countBits(masks: ReadonlyMap<string, number> | undefined, revoked?: ReadonlySet<string>): Map<number, number> {
+  const counts = new Map<number, number>()
+  if (!masks) return counts
+  for (const [auditor, flags] of masks) {
+    if (revoked?.has(auditor)) continue
+    for (let bit = 0; bit < 16; bit += 1) {
+      if ((flags & (1 << bit)) !== 0) counts.set(bit, (counts.get(bit) ?? 0) + 1)
+    }
+  }
+  return counts
+}
+
 /** Each verdict reported on the service this epoch: distinct auditors reporting it now, and reports it needs. */
-export function verdictTallies(report: EpochReport): VerdictTally[] {
+export function verdictTallies(report: EpochReport, revoked?: ReadonlySet<string>): VerdictTally[] {
   const tallies: VerdictTally[] = []
   for (const [verdict, required] of report.required) {
     const name = VERDICT_NAMES[verdict]
     if (!name) continue
-    const reports = [...report.byAuditor.values()].filter((entry) => entry === verdict).length
+    let reports: number
+    if (report.perCheck && verdict === VERIFIER_VERDICT.DIFF) {
+      // V2 DIFF / billing FAULT counts each check bit independently against `required`.
+      const counts = [...countBits(report.checkFlags, revoked).values()]
+      const awaiting = counts.filter((count) => count < required)
+      reports = awaiting.length > 0 ? Math.max(...awaiting) : counts.length > 0 ? Math.max(...counts) : 0
+    } else {
+      reports = [...report.byAuditor.values()].filter((entry) => entry === verdict).length
+    }
     tallies.push({ verdict: name, reports, required })
   }
   return tallies.sort((left, right) => left.verdict.localeCompare(right.verdict))
 }
 
-function waitingTallies(report: EpochReport): VerdictTally[] {
-  return verdictTallies(report).filter((tally) => tally.reports > 0 && tally.reports < tally.required)
+function waitingTallies(report: EpochReport, revoked?: ReadonlySet<string>): VerdictTally[] {
+  return verdictTallies(report, revoked).filter((tally) => tally.reports > 0 && tally.reports < tally.required)
 }
 
-/** The observe-only bits some auditor reported and that still have fewer auditors than they need. */
-export function waitingObservations(report: EpochReport): number {
-  const required = report.observationRequired ?? 0
-  if (required <= 0 || !report.observations) return 0
-  const counts = new Map<number, number>()
-  for (const flags of report.observations.values()) {
-    for (let bit = 0; bit < 16; bit += 1) if ((flags & (1 << bit)) !== 0) counts.set(bit, (counts.get(bit) ?? 0) + 1)
-  }
+/** V2 penalizing check/flag bits with at least one auditor and fewer than they need; 0 on M003. */
+export function waitingCheckFlags(report: EpochReport, revoked?: ReadonlySet<string>): number {
+  if (!report.perCheck) return 0
+  const required = report.required.get(VERIFIER_VERDICT.DIFF) ?? 0
+  if (required <= 0) return 0
   let waiting = 0
-  for (const [bit, count] of counts) if (count < required) waiting |= 1 << bit
+  for (const [bit, count] of countBits(report.checkFlags, revoked)) if (count < required) waiting |= 1 << bit
   return waiting
 }
 
-function isWaiting(report: EpochReport): boolean {
-  return waitingTallies(report).length > 0 || waitingObservations(report) !== 0
+/** The observe-only bits some auditor reported and that still have fewer auditors than they need. */
+export function waitingObservations(report: EpochReport, revoked?: ReadonlySet<string>): number {
+  const required = report.observationRequired ?? 0
+  if (required <= 0) return 0
+  let waiting = 0
+  for (const [bit, count] of countBits(report.observations, revoked)) if (count < required) waiting |= 1 << bit
+  return waiting
+}
+
+function isWaiting(report: EpochReport, revoked?: ReadonlySet<string>): boolean {
+  return waitingTallies(report, revoked).length > 0 || waitingObservations(report, revoked) !== 0
 }
 
 /** Whether two auditors gave opposite opinions on this service and model this epoch, in any round. */
@@ -234,22 +289,43 @@ export function disputedSellers(reports: ReadonlyMap<string, EpochReport>): Set<
   return disputed
 }
 
+function earliestBitBlocks(bits: number, firstByBit: ReadonlyMap<number, number> | undefined, fallback: number | undefined): number[] {
+  if (bits === 0) return []
+  const blocks: number[] = []
+  if (firstByBit) {
+    for (let bit = 0; bit < 16; bit += 1) {
+      if ((bits & (1 << bit)) !== 0) {
+        const block = firstByBit.get(bit)
+        if (block !== undefined) blocks.push(block)
+      }
+    }
+  }
+  if (blocks.length === 0 && fallback !== undefined) blocks.push(fallback)
+  return blocks
+}
+
 /** The block the report's waiting started in: the earliest first report of a verdict or observation that still waits. */
-function waitingSinceBlock(report: EpochReport): number {
-  const waiting = new Set(waitingTallies(report).map((tally) => tally.verdict))
-  const blocks = [...report.firstReportBlock]
-    .filter(([verdict]) => waiting.has(VERDICT_NAMES[verdict]!))
-    .map(([, block]) => block)
-  if (waitingObservations(report) !== 0 && report.firstObservationBlock !== undefined) blocks.push(report.firstObservationBlock)
+function waitingSinceBlock(report: EpochReport, revoked?: ReadonlySet<string>): number {
+  const waiting = new Set(waitingTallies(report, revoked).map((tally) => tally.verdict))
+  const blocks: number[] = []
+  for (const [verdict, block] of report.firstReportBlock) {
+    if (!waiting.has(VERDICT_NAMES[verdict]!)) continue
+    if (report.perCheck && verdict === VERIFIER_VERDICT.DIFF) {
+      blocks.push(...earliestBitBlocks(waitingCheckFlags(report, revoked), report.firstCheckBlock, block))
+    } else {
+      blocks.push(block)
+    }
+  }
+  blocks.push(...earliestBitBlocks(waitingObservations(report, revoked), report.firstObservedBlock, report.firstObservationBlock))
   return Math.min(...blocks)
 }
 
 /** The blocks whose timestamps `pendingConfirmations` needs. */
-export function waitingReportBlocks(reports: ReadonlyMap<string, EpochReport>): number[] {
+export function waitingReportBlocks(reports: ReadonlyMap<string, EpochReport>, revoked?: ReadonlySet<string>): number[] {
   const blocks = new Set<number>()
   for (const report of reports.values()) {
     // Disputed reports too: an opinion of a revoked auditor does not count, so one may not be disputed after all.
-    if (isWaiting(report)) blocks.add(waitingSinceBlock(report))
+    if (isWaiting(report, revoked)) blocks.add(waitingSinceBlock(report, revoked))
   }
   return [...blocks]
 }
@@ -283,6 +359,8 @@ export interface PendingConfirmation {
   round: number
   /** Verdicts with at least one report and fewer than they need. */
   waiting: VerdictTally[]
+  /** V2 penalizing check/flag bits still awaiting quorum (`waitingCheckFlags`); 0 on M003. */
+  waitingChecks: number
   /** Observe-only billing check bits with at least one auditor and fewer than they need (`waitingObservations`). */
   observing: number
   /** Auditors that reported on this service and model this epoch. */
@@ -324,8 +402,9 @@ export function pendingConfirmations(input: {
   for (const report of input.reports.values()) {
     const model = modelsByHash.get(normalized(report.modelHash))
     if (!model) continue
-    const waiting = waitingTallies(report)
-    const observing = waitingObservations(report)
+    const waiting = waitingTallies(report, input.revoked)
+    const waitingChecks = waitingCheckFlags(report, input.revoked)
+    const observing = waitingObservations(report, input.revoked)
     if (waiting.length === 0 && observing === 0) continue
     const reporters = [...report.byAuditor.keys()]
     const reported = new Set([...reporters, ...report.opinions.keys()])
@@ -334,7 +413,9 @@ export function pendingConfirmations(input: {
     // for a result `submit` would then drop as a third opinion.
     const counted = [...report.opinions].filter(([auditor]) => !input.revoked?.has(auditor)).map(([, verdict]) => verdict)
     const disputed = new Set(counted).size > 1
-    const twoOpinions = counted.length >= 2
+    // Legacy M003 caps a seller at two opinions; V2 counts each check/flag bit independently, so disjoint masks keep
+    // scheduling confirmers until a bit reaches quorum.
+    const twoOpinions = counted.length >= 2 && !(report.perCheck && (waitingChecks !== 0 || observing !== 0))
     // The rotation depends only on the model and the epoch's inputs, so it is computed once per model.
     let rotation = rotations.get(model)
     if (rotation === undefined) {
@@ -345,7 +426,7 @@ export function pendingConfirmations(input: {
     }
     const confirmer = disputed || twoOpinions ? null : confirmerOnTurn(
       rotation.filter((auditor) => !reported.has(auditor) && !input.revoked?.has(auditor)),
-      input.blockTimestamps?.get(waitingSinceBlock(report)),
+      input.blockTimestamps?.get(waitingSinceBlock(report, input.revoked)),
       input.now,
       input.timing?.confirmationWindowSeconds ?? CONFIRMATION_WINDOW_SECONDS,
     )
@@ -356,6 +437,7 @@ export function pendingConfirmations(input: {
       serviceHash: report.serviceHash,
       round: report.round,
       waiting,
+      waitingChecks,
       observing,
       reporters,
       disputed,

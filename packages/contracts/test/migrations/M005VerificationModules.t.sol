@@ -389,6 +389,36 @@ contract M005VerificationModulesTest is Test {
         assertEq(d.auditorRoster.roles(auditor), d.auditorRoster.ROLE_TEE_ATTESTATION());
     }
 
+    /// @dev Once an auditor has been revoked (bumping `revocationNonce`), re-running M005 with the
+    ///      same `V2_AUDITORS` skips bootstrap grants so the revoked auditor stays at role mask 0.
+    function test_rerunNeverReapprovesRevokedAuditor() public {
+        M005DeployVerificationModules.Config memory settings = config();
+        settings.auditors = new address[](2);
+        settings.auditors[0] = auditor;
+        settings.auditors[1] = otherAuditor;
+        M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
+        AntseedAuditorRoster roster = d.auditorRoster;
+        uint32 mask = roster.ROLE_KBF() | roster.ROLE_BILLING() | roster.ROLE_TEE_ATTESTATION();
+        assertEq(roster.roles(auditor), mask);
+        assertEq(roster.roles(otherAuditor), mask);
+        assertEq(roster.revocationNonce(), 0);
+
+        // Revoke `auditor`'s full role mask to 0.
+        vm.prank(owner);
+        roster.setAuditorRoles(auditor, 0);
+        assertEq(roster.roles(auditor), 0);
+        assertEq(roster.revocationNonce(), 1);
+
+        // Re-running with the same V2_AUDITORS sends nothing and leaves the revoked auditor at 0.
+        uint64 nonce = vm.getNonce(owner);
+        vm.recordLogs();
+        script.runWith(settings);
+        assertEq(vm.getRecordedLogs().length, 0, "no bootstrap grants after a revocation");
+        assertEq(vm.getNonce(owner), nonce);
+        assertEq(roster.roles(auditor), 0, "revoked auditor stays revoked");
+        assertEq(roster.roles(otherAuditor), mask, "active auditor keeps its roles");
+    }
+
     /// @dev A broadcast that stopped after some creates, and one that finished: re-run with the nonce the
     ///      owner has then, instead of the original N, M005 refuses rather than deploying a second set.
     function test_refusesTheNonceAfterAnEarlierDeployment() public {
@@ -675,5 +705,51 @@ contract M005VerificationModulesTest is Test {
         vm.recordLogs();
         local.wireVerificationV2With(w);
         assertEq(vm.getRecordedLogs().length, 0, "a second run changes nothing");
+    }
+
+    /// @dev `wireVerificationV2` resumed with default `minterShare == 0` right after `removeMinter(v1)`
+    ///      recovers V1's exact share (10_000) from its in-progress epoch budget, even when total gate
+    ///      shares sum to less than 100_000.
+    function test_resumedWireVerificationV2RecoversRemovedV1ShareWithDefaultConfig() public {
+        address deployer = vm.addr(ANVIL_ACCOUNT_0_KEY);
+        bytes32 v1Id = keccak256("antseed.emissions.verification.v1");
+        bytes32 v2Id = keccak256("antseed.emissions.verification.v2");
+        vm.warp(1_775_728_461 + 10 * 7 days + 1);
+        vm.startPrank(deployer);
+        // Total shares = 15_000 + 15_000 + 10_000 = 40_000 (< 100_000), ensuring recovery reads V1's
+        // exact share rather than `SHARE_DENOMINATOR - totalMinterShareBps`.
+        AntseedEmissionsGate realGate = new AntseedEmissionsGate(address(0x7EA), address(0x5E5E), 15_000, 15_000);
+        realGate.setMinter(v1Id, address(0x9999), 10_000, true);
+        vm.stopPrank();
+        vm.warp(block.timestamp + 7 days);
+        _deployProtocol(address(realGate), deployer);
+        address policyV1 = address(new M005V1PolicyStandIn());
+        vm.prank(deployer);
+        pointsPolicyRegistry.registerPolicy(policyV1);
+
+        owner = deployer;
+        M005DeployVerificationModules.Deployment memory d = script.runWith(config());
+        // Simulate interruption right after removing the V1 minter and before setting V2.
+        vm.prank(deployer);
+        realGate.removeMinter(v1Id);
+
+        DeployLocalFull local = new DeployLocalFull();
+        DeployLocalFull.WireVerificationV2 memory w = DeployLocalFull.WireVerificationV2({
+            deployerKey: ANVIL_ACCOUNT_0_KEY,
+            gate: address(realGate),
+            pointsPolicyRegistry: address(pointsPolicyRegistry),
+            rewards: address(d.rewards),
+            policyV2: address(d.policy),
+            policyV1: address(0),
+            minterShare: 0
+        });
+        local.wireVerificationV2With(w);
+
+        (address v2Controller, uint32 v2Share,) = realGate.minters(v2Id);
+        assertEq(v2Controller, address(d.rewards));
+        assertEq(v2Share, 10_000, "recovers exact removed V1 share without inflating to remaining denom");
+        assertFalse(pointsPolicyRegistry.isPolicyRegistered(policyV1));
+        assertTrue(pointsPolicyRegistry.isPolicyRegistered(address(d.policy)));
+        assertTrue(d.policy.policyActive());
     }
 }

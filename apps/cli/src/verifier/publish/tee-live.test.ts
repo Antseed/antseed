@@ -5,20 +5,28 @@ import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import { getAddress, type AbstractSigner } from 'ethers'
+import { Interface, getAddress, type AbstractSigner } from 'ethers'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
 import type { PeerInfo } from '@antseed/node'
 import { TEE_LEVEL, type VerificationV2Suite } from '@antseed/node/payments'
 import { teeControlFileName, type TeeEvidence } from '@antseed/node/tee-status'
+import { TeeControl } from '../../proxy/tee-control.js'
+import { TeeVerification } from '../../proxy/tee-verification.js'
 import { attestTeeFromProxy, type TeeCheckRecordV1 } from './tee-live.js'
 
 const SELF = getAddress('0x' + '1'.repeat(40))
-const OWNER = getAddress('0x' + '9'.repeat(40))
+const POOLS = getAddress('0x' + '7'.repeat(40))
+const PROXY_CONTRACT = getAddress('0x' + '8'.repeat(40))
 const DIGEST = 'ab'.repeat(32)
 const PEER = 'a'.repeat(40)
+const PEER_ADDRESS = getAddress(`0x${PEER}`)
 const TOKEN = 'f'.repeat(64)
 /** The current epoch began at this second; the checks below are made after it unless they say otherwise. */
 const EPOCH_START_SEC = 1_000n
+const EPOCH_START_MS = Number(EPOCH_START_SEC) * 1_000
+
+const POOLS_IFACE = new Interface(['function agentIdForSeller(address seller) view returns (uint256)'])
+const SELLER_CONTRACT_IFACE = new Interface(['function isOperator(address operator) view returns (bool)'])
 
 const NODE_CLAIM = `genuine Intel TDX quote (TCB UpToDate); Antseed TEE seller image 0.0.0-test (sha256:${DIGEST}) on dstack test, bound to this connection; bound to this round (antseed-rd-v1)`
 const passing = (): Partial<TeeEvidence> => ({
@@ -30,11 +38,44 @@ const passing = (): Partial<TeeEvidence> => ({
 })
 
 /** A TEE contract with a live attestation for agent 7; it counts what is simulated and sent. */
-function fakeSuite(live = true) {
+function fakeSuite(options: {
+  live?: boolean
+  agentBySeller?: Record<string, bigint>
+  ownerByAgent?: Record<string, string>
+  operators?: Record<string, string[]>
+} = {}) {
+  const live = options.live ?? true
+  const agentBySeller = new Map(
+    Object.entries(options.agentBySeller ?? { [PEER_ADDRESS]: 7n }).map(([seller, id]) => [getAddress(seller), id]),
+  )
+  const ownerByAgent = new Map(
+    Object.entries(options.ownerByAgent ?? { '7': PEER_ADDRESS }).map(([id, owner]) => [id, getAddress(owner)]),
+  )
+  const operators = new Map(
+    Object.entries(options.operators ?? {}).map(([contract, ops]) => [getAddress(contract), new Set(ops.map((op) => getAddress(op)))]),
+  )
   const calls = { simulated: 0, sent: [] as Array<{ level: number; imageDigest: string; evidenceHash: string }> }
+  const provider = {
+    call: async (tx: { to?: string; data?: string }) => {
+      const to = getAddress(String(tx.to))
+      const data = String(tx.data ?? '')
+      if (to === POOLS) {
+        const seller = String(POOLS_IFACE.decodeFunctionData('agentIdForSeller', data)[0])
+        return POOLS_IFACE.encodeFunctionResult('agentIdForSeller', [agentBySeller.get(getAddress(seller)) ?? 0n])
+      }
+      const operator = String(SELLER_CONTRACT_IFACE.decodeFunctionData('isOperator', data)[0])
+      return SELLER_CONTRACT_IFACE.encodeFunctionResult('isOperator', [operators.get(to)?.has(getAddress(operator)) ?? false])
+    },
+  }
   const suite = {
-    agentOwner: async () => OWNER,
+    provider,
+    agentOwner: async (agentId: bigint) => {
+      const owner = ownerByAgent.get(agentId.toString())
+      if (!owner) throw new Error(`unknown agent ${agentId}`)
+      return owner
+    },
     auditorRegistry: { payoutOfAt: async () => SELF, canActAt: async () => true },
+    kbf: { sellerPools: async () => POOLS },
     registry: { epochStartTime: async () => EPOCH_START_SEC },
     tee: {
       currentEpoch: async () => 9n,
@@ -58,7 +99,7 @@ const signer = { getAddress: async () => SELF } as unknown as AbstractSigner
  * A buyer proxy's verification check route: it answers `POST /_antseed/verification/check` with the evidence the test
  * gives it, refusing a request without the token or with an Origin header as the real route does.
  */
-async function fakeProxy(t: TestContext, answer: () => { status: number; body: unknown }) {
+async function fakeProxy(t: TestContext, answer: () => { status: number; body: unknown }, peerOverrides: Partial<PeerInfo> = {}) {
   const requests: Array<{ authorization?: string; origin?: string; body: unknown; path?: string }> = []
   const server = createServer(async (req: IncomingMessage, res) => {
     let raw = ''
@@ -75,7 +116,7 @@ async function fakeProxy(t: TestContext, answer: () => { status: number; body: u
   const port = (server.address() as AddressInfo).port
   const dataDir = await mkdtemp(join(tmpdir(), 'tee-live-'))
   await writeFile(join(dataDir, teeControlFileName(port)), JSON.stringify({ token: TOKEN, sessionId: 'session', port }))
-  const peer: PeerInfo = { peerId: PEER as PeerInfo['peerId'], lastSeen: Date.now(), providers: ['example'], onChainAgentId: 7 }
+  const peer: PeerInfo = { peerId: PEER as PeerInfo['peerId'], lastSeen: Date.now(), providers: ['example'], onChainAgentId: 7, ...peerOverrides }
   const loadSnapshot = async () => ({ baseUrl: `http://127.0.0.1:${port}`, statePath: join(dataDir, 'buyer.state.json'), pid: process.pid, peers: [peer] })
   return { dataDir, requests, loadSnapshot }
 }
@@ -95,7 +136,7 @@ test('a live proxy check that attests the seller node goes through teeLevelFromV
   const result = await attestTeeFromProxy({ suite, signer, dataDir: proxy.dataDir, evidenceDir, peerId: `0x${PEER.toUpperCase()}`, loadSnapshot: proxy.loadSnapshot })
   assert.equal(result.status, 'sent', result.reason)
   assert.equal(result.agentId, 7n)
-  assert.deepEqual(proxy.requests.map((request) => [request.path, request.body]), [['/_antseed/verification/check', { peerId: PEER }]])
+  assert.deepEqual(proxy.requests.map((request) => [request.path, request.body]), [['/_antseed/verification/check', { peerId: PEER, minCheckedAtMs: EPOCH_START_MS }]])
   assert.equal(calls.sent.length, 1)
   assert.equal(calls.sent[0]!.level, TEE_LEVEL.NODE)
   assert.equal(calls.sent[0]!.imageDigest, `0x${DIGEST}`)
@@ -105,9 +146,28 @@ test('a live proxy check that attests the seller node goes through teeLevelFromV
   assert.equal(calls.sent[0]!.evidenceHash, canonicalHashBytes32(saved))
   assert.equal(saved.agentId, '7')
   assert.equal(saved.epoch, '9')
-  assert.equal(saved.owner, OWNER)
+  assert.equal(saved.owner, PEER_ADDRESS)
   assert.equal(saved.inconclusive, false)
   assert.equal(saved.reason, 'node attested; provider TDX and GPU confidential computing not attested')
+})
+
+test('a passing node quote whose seller-bound claim is missing or failed is inconclusive and submits nothing', async (t) => {
+  for (const claims of [
+    [{ claim: 'antseed-verifier:seller-node-tee-genuine', ok: true, detail: NODE_CLAIM }],
+    [
+      { claim: 'antseed-verifier:seller-node-tee-genuine', ok: true, detail: NODE_CLAIM },
+      { claim: 'antseed-verifier:seller-bound', ok: false, detail: 'signer 1111… does not match peer aaaa…' },
+    ],
+  ]) {
+    const proxy = await fakeProxy(t, () => snapshotOf({ sellerNodeVerified: false, claims }))
+    const { suite, calls } = fakeSuite()
+    const result = await attestTeeFromProxy({ suite, signer, dataDir: proxy.dataDir, evidenceDir: join(proxy.dataDir, 'evidence'), peerId: PEER, loadSnapshot: proxy.loadSnapshot })
+    assert.equal(result.status, 'skipped')
+    assert.equal(result.record?.inconclusive, true)
+    assert.equal(result.record?.level, TEE_LEVEL.NONE)
+    assert.equal(calls.simulated, 0)
+    assert.equal(calls.sent.length, 0)
+  }
 })
 
 test('a live proxy check that could not reach the seller is inconclusive and sends nothing', async (t) => {
@@ -175,4 +235,145 @@ test("a proxy that refuses the check (verification off) is an error, never a rep
     /refused the TEE check \(HTTP 400\): Verification is disabled/,
   )
   assert.equal(calls.sent.length, 0)
+})
+
+test('on-chain agent verification refuses unregistered or mismatched --agent when peer.onChainAgentId is absent', async (t) => {
+  // Peer has no onChainAgentId in buyer.state.json AND is unregistered on chain: --agent is refused.
+  const proxy = await fakeProxy(t, () => snapshotOf(passing()), { onChainAgentId: undefined })
+  const unregistered = fakeSuite({ agentBySeller: {}, ownerByAgent: {} })
+  const refusedUnregistered = await attestTeeFromProxy({
+    suite: unregistered.suite, signer, dataDir: proxy.dataDir, evidenceDir: join(proxy.dataDir, 'evidence'),
+    peerId: PEER, agentId: 7n, loadSnapshot: proxy.loadSnapshot,
+  })
+  assert.equal(refusedUnregistered.status, 'refused')
+  assert.match(refusedUnregistered.reason, /no registered on-chain agent/)
+  assert.equal(proxy.requests.length, 0)
+  assert.equal(unregistered.calls.sent.length, 0)
+
+  // Peer resolves on chain to agent 9: --agent 7 is refused.
+  const otherAgent = fakeSuite({ agentBySeller: { [PEER_ADDRESS]: 9n }, ownerByAgent: { '9': PEER_ADDRESS } })
+  const refusedMismatch = await attestTeeFromProxy({
+    suite: otherAgent.suite, signer, dataDir: proxy.dataDir, evidenceDir: join(proxy.dataDir, 'evidence'),
+    peerId: PEER, agentId: 7n, loadSnapshot: proxy.loadSnapshot,
+  })
+  assert.equal(refusedMismatch.status, 'refused')
+  assert.match(refusedMismatch.reason, /is agent 9, not agent 7/)
+  assert.equal(proxy.requests.length, 0)
+  assert.equal(otherAgent.calls.sent.length, 0)
+
+  // Peer resolves on chain to agent 7 even without peer.onChainAgentId: matching --agent 7 succeeds.
+  const matched = fakeSuite()
+  const sent = await attestTeeFromProxy({
+    suite: matched.suite, signer, dataDir: proxy.dataDir, evidenceDir: join(proxy.dataDir, 'evidence'),
+    peerId: PEER, agentId: 7n, loadSnapshot: proxy.loadSnapshot,
+  })
+  assert.equal(sent.status, 'sent', sent.reason)
+  assert.equal(sent.agentId, 7n)
+  assert.equal(matched.calls.sent.length, 1)
+
+  // Stale buyer.state.json onChainAgentId (7) disagrees with on-chain agent (9): refused.
+  const staleProxy = await fakeProxy(t, () => snapshotOf(passing()), { onChainAgentId: 7 })
+  const refusedStale = await attestTeeFromProxy({
+    suite: otherAgent.suite, signer, dataDir: staleProxy.dataDir, evidenceDir: join(staleProxy.dataDir, 'evidence'),
+    peerId: PEER, loadSnapshot: staleProxy.loadSnapshot,
+  })
+  assert.equal(refusedStale.status, 'refused')
+  assert.match(refusedStale.reason, /reports .* as agent 7, but on chain it is agent 9/)
+  assert.equal(staleProxy.requests.length, 0)
+})
+
+test('proxy-contract sellers verify operator authorization on chain before resolving their agent', async (t) => {
+  const sellerContract = PROXY_CONTRACT.slice(2).toLowerCase()
+  const metadata = { sellerContract } as PeerInfo['metadata']
+  const proxy = await fakeProxy(t, () => snapshotOf(passing()), { onChainAgentId: undefined, metadata })
+
+  const unauthorized = fakeSuite({
+    agentBySeller: { [PROXY_CONTRACT]: 7n },
+    ownerByAgent: { '7': PROXY_CONTRACT },
+    operators: { [PROXY_CONTRACT]: [] },
+  })
+  const refused = await attestTeeFromProxy({
+    suite: unauthorized.suite, signer, dataDir: proxy.dataDir, evidenceDir: join(proxy.dataDir, 'evidence'),
+    peerId: PEER, agentId: 7n, loadSnapshot: proxy.loadSnapshot,
+  })
+  assert.equal(refused.status, 'refused')
+  assert.match(refused.reason, /not an authorized operator/)
+  assert.equal(proxy.requests.length, 0)
+
+  const authorized = fakeSuite({
+    agentBySeller: { [PROXY_CONTRACT]: 7n },
+    ownerByAgent: { '7': PROXY_CONTRACT },
+    operators: { [PROXY_CONTRACT]: [PEER_ADDRESS] },
+  })
+  const sent = await attestTeeFromProxy({
+    suite: authorized.suite, signer, dataDir: proxy.dataDir, evidenceDir: join(proxy.dataDir, 'evidence'),
+    peerId: PEER, agentId: 7n, loadSnapshot: proxy.loadSnapshot,
+  })
+  assert.equal(sent.status, 'sent', sent.reason)
+  assert.equal(sent.record?.owner, PROXY_CONTRACT)
+  assert.equal(authorized.calls.sent.length, 1)
+})
+
+test('a pre-epoch cached pass on the proxy is refreshed for a live TEE audit while ordinary checks keep the 24h cache', async (t) => {
+  let now = EPOCH_START_MS - 60_000
+  let verifierRuns = 0
+  const verification = new TeeVerification({ require: false, prefer: ['antseed-verifier'] }, () => now)
+  const control = new TeeControl(verification.sessionId)
+  const peer: PeerInfo = {
+    peerId: PEER as PeerInfo['peerId'],
+    lastSeen: now,
+    providers: ['example'],
+    capabilities: ['verifier.antseed-verifier'],
+    onChainAgentId: 7,
+  }
+  const runVerifier = async () => {
+    verifierRuns += 1
+    return {
+      ok: true,
+      verified: true,
+      sellerNodeVerified: true,
+      sdk: 'antseed-verifier',
+      claims: passing().claims!,
+    }
+  }
+  // Seed a pre-epoch cached display pass.
+  await verification.verifyForDisplay(peer, runVerifier)
+  assert.equal(verifierRuns, 1)
+  assert.equal(verification.snapshot([peer]).evidence[0]?.checkedAt, EPOCH_START_MS - 60_000)
+
+  // Move into the new epoch (still well within the 24h display cache TTL).
+  now = EPOCH_START_MS + 10_000
+
+  // Ordinary display check without minCheckedAtMs reuses the pre-epoch 24h cache.
+  await verification.verifyForDisplay(peer, runVerifier)
+  assert.equal(verifierRuns, 1)
+
+  const server = createServer((req, res) => {
+    void control.handle(
+      req, res, req.method!, req.url!,
+      () => verification.snapshot([peer]),
+      async (peerId, options) => {
+        assert.equal(peerId, PEER)
+        await verification.verifyForDisplay(peer, runVerifier, options)
+      },
+    )
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as AddressInfo).port
+  const dataDir = await mkdtemp(join(tmpdir(), 'tee-live-refresh-'))
+  await control.publish(dataDir, port)
+  t.after(async () => {
+    verification.close()
+    await control.close()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  })
+
+  const { suite, calls } = fakeSuite()
+  const loadSnapshot = async () => ({ baseUrl: `http://127.0.0.1:${port}`, statePath: join(dataDir, 'buyer.state.json'), pid: process.pid, peers: [peer] })
+  const result = await attestTeeFromProxy({ suite, signer, dataDir, evidenceDir: join(dataDir, 'evidence'), peerId: PEER, loadSnapshot })
+  assert.equal(result.status, 'sent', result.reason)
+  assert.equal(verifierRuns, 2, 'live TEE audit refreshed the pre-epoch cached pass')
+  assert.equal(result.record?.check.checkedAt, EPOCH_START_MS + 10_000)
+  assert.equal(calls.sent.length, 1)
+  assert.equal(calls.sent[0]!.level, TEE_LEVEL.NODE)
 })

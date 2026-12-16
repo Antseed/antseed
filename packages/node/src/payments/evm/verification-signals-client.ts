@@ -278,6 +278,7 @@ export class VerificationV2SignalsClient implements VerificationSignalsReader {
     provider: AbstractProvider,
     addresses: VerificationV2Addresses,
     private readonly _now: () => number = Date.now,
+    private readonly _preCutoverFallback?: VerificationSignalsReader,
   ) {
     this._read = createCachedMulticallReader(provider);
     this._addresses = {
@@ -294,36 +295,49 @@ export class VerificationV2SignalsClient implements VerificationSignalsReader {
     const out = new Map<number, ServiceVerdicts & { billingFault: string[] }>();
     const agents = groupQueries(queries);
     if (agents.size === 0) return out;
-    const a = this._addresses;
-    const requests: MulticallRequest[] = [{ target: a.verificationRegistry, iface: REGISTRY_IFACE, method: 'currentEpoch' }];
     const needsPolicy = this._policyActive === undefined || this._now() - this._policyActive.readAt >= VERIFICATION_POLICY_ACTIVE_TTL_MS;
-    const policyIndex = requests.length;
-    if (needsPolicy) requests.push({ target: a.verificationPointsPolicyV2, iface: POLICY_V2_IFACE, method: 'policyActive' });
+    if (this._preCutoverFallback && !needsPolicy && !this._policyActive!.value) {
+      return this._preCutoverFallback.readServiceVerdicts(queries);
+    }
+    const a = this._addresses;
+    const requests: MulticallRequest[] = [];
+    const push = (request: MulticallRequest): number => requests.push(request) - 1;
+    const epochIndex = push({ target: a.verificationRegistry, iface: REGISTRY_IFACE, method: 'currentEpoch' });
+    const policyIndex = needsPolicy
+      ? push({ target: a.verificationPointsPolicyV2, iface: POLICY_V2_IFACE, method: 'policyActive' })
+      : -1;
     const serviceCalls: Array<{ agentId: number; key: string; model: number; billing: number }> = [];
-    const agentCalls = new Map<number, number>();
+    const agentCalls = new Map<number, { model: number; multipliers: number; teeVerified: number; tee: number; captive: number }>();
     for (const [agentId, keys] of agents) {
       const id = BigInt(agentId);
       for (const key of keys) {
         const hash = serviceHash(key);
-        serviceCalls.push({ agentId, key, model: requests.length, billing: requests.length + 1 });
-        requests.push({ target: a.kbfAuditsV2, iface: KBF_V2_IFACE, method: 'liveModelVerdict', args: [id, hash] });
-        requests.push({ target: a.billingAudits, iface: BILLING_IFACE, method: 'liveBillingVerdict', args: [id, hash] });
+        serviceCalls.push({
+          agentId,
+          key,
+          model: push({ target: a.kbfAuditsV2, iface: KBF_V2_IFACE, method: 'liveModelVerdict', args: [id, hash] }),
+          billing: push({ target: a.billingAudits, iface: BILLING_IFACE, method: 'liveBillingVerdict', args: [id, hash] }),
+        });
       }
-      agentCalls.set(agentId, requests.length);
-      requests.push({ target: a.kbfAuditsV2, iface: KBF_V2_IFACE, method: 'modelStatus', args: [id] });
-      requests.push({ target: a.verificationRegistry, iface: REGISTRY_IFACE, method: 'agentMultipliers', args: [id] });
-      requests.push({ target: a.teeAttestationAudits, iface: TEE_IFACE, method: 'isTeeVerified', args: [id] });
-      requests.push({ target: a.teeAttestationAudits, iface: TEE_IFACE, method: 'latestAttestation', args: [id] });
-      requests.push({ target: a.captiveBaseAudits, iface: CAPTIVE_IFACE, method: 'latestPenalty', args: [id] });
+      agentCalls.set(agentId, {
+        model: push({ target: a.kbfAuditsV2, iface: KBF_V2_IFACE, method: 'modelStatus', args: [id] }),
+        multipliers: push({ target: a.verificationRegistry, iface: REGISTRY_IFACE, method: 'agentMultipliers', args: [id] }),
+        teeVerified: push({ target: a.teeAttestationAudits, iface: TEE_IFACE, method: 'isTeeVerified', args: [id] }),
+        tee: push({ target: a.teeAttestationAudits, iface: TEE_IFACE, method: 'latestAttestation', args: [id] }),
+        captive: push({ target: a.captiveBaseAudits, iface: CAPTIVE_IFACE, method: 'latestPenalty', args: [id] }),
+      });
     }
     const results = await this._read(requests);
-    const currentEpoch = first(results[0]);
-    if (typeof currentEpoch !== 'bigint') throw new Error('verification registry currentEpoch read failed');
     if (needsPolicy) {
       const active = first(results[policyIndex]);
       // A failed read keeps the last good answer.
       if (typeof active === 'boolean') this._policyActive = { value: active, readAt: this._now() };
     }
+    if (this._preCutoverFallback && this._policyActive?.value === false) {
+      return this._preCutoverFallback.readServiceVerdicts(queries);
+    }
+    const currentEpoch = first(results[epochIndex]);
+    if (typeof currentEpoch !== 'bigint') throw new Error('verification registry currentEpoch read failed');
 
     const failed = new Set<number>();
     for (const [agentId] of agents) out.set(agentId, { diff: [], same: [], billingFault: [] });
@@ -339,13 +353,13 @@ export class VerificationV2SignalsClient implements VerificationSignalsReader {
       else if (model === KBF_V2_VERDICT.SAME) entry.same.push(call.key);
       if (billing === BILLING_VERDICT.FAULT) entry.billingFault.push(call.key);
     }
-    for (const [agentId, index] of agentCalls) {
+    for (const [agentId, indices] of agentCalls) {
       const entry = out.get(agentId)!;
-      const model = results[index];
-      const multipliers = results[index + 1];
-      const teeVerified = first(results[index + 2]);
-      const tee = first(results[index + 3]) as unknown[] | undefined;
-      const captive = first(results[index + 4]) as unknown[] | undefined;
+      const model = results[indices.model];
+      const multipliers = results[indices.multipliers];
+      const teeVerified = first(results[indices.teeVerified]);
+      const tee = first(results[indices.tee]) as unknown[] | undefined;
+      const captive = first(results[indices.captive]) as unknown[] | undefined;
       const sameCount = toNumber(model?.[0]);
       const diffCount = toNumber(model?.[1]);
       const sellerBps = toNumber(multipliers?.[0]);

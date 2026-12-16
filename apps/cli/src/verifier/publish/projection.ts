@@ -56,7 +56,7 @@ export const BILLING_BIT_SOURCES: Readonly<Record<BillingCheckBit, string>> = {
   [BILLING_CHECK.INPUT_OVERBILL]: 'input-overhead flag, or billing INFLATED_INPUT',
   [BILLING_CHECK.OUTPUT_OVERBILL]: 'billing OUTPUT_INFLATED, or the echo or fixed-amount check flag',
   [BILLING_CHECK.IMPOSSIBLE_CACHE]: 'billing CACHED_ABOVE_INPUT, READ_PAST_EDIT, READ_ABOVE_PREFIX or FIRST_CALL_READ',
-  [BILLING_CHECK.CLAIM_OVERCHARGE]: 'billing PAID_ABOVE_USAGE',
+  [BILLING_CHECK.CLAIM_OVERCHARGE]: 'unmapped (cumulative-step PAID_ABOVE_USAGE stays local until per-request authenticated claims exist)',
   [BILLING_CHECK.EXCESSIVE_PRICE]: 'excessive-price flag',
   [BILLING_CHECK.TOKENIZER]: 'token-count pre-check flag',
 }
@@ -91,12 +91,14 @@ export function raisedBillingBits(input: { readings?: readonly CheckReading[]; b
   const flagged = (check: AuditCheckId) => readingOf(readings, check)?.outcome === 'flag'
   const billingFlagged = flagged('billing')
   const diff = billingFlagged ? new Set(input.billing?.diffFindings ?? []) : new Set<string>()
-  const findings = new Set(input.billing?.findings ?? [])
   let bits = 0
   if (flagged('input-overhead') || diff.has('INFLATED_INPUT')) bits |= billingFlag(BILLING_CHECK.INPUT_OVERBILL)
   if (diff.has('OUTPUT_INFLATED') || OUTPUT_TESTS.some(flagged)) bits |= billingFlag(BILLING_CHECK.OUTPUT_OVERBILL)
   if ([...diff].some((code) => IMPOSSIBLE_CACHE_CODES.has(code as never))) bits |= billingFlag(BILLING_CHECK.IMPOSSIBLE_CACHE)
-  if (findings.has('PAID_ABOVE_USAGE')) bits |= billingFlag(BILLING_CHECK.CLAIM_OVERCHARGE)
+  // BILLING_CHECK.CLAIM_OVERCHARGE is intentionally not raised from `PAID_ABOVE_USAGE`: that diagnostic compares
+  // the channel's cumulative SpendingAuth delta against one probe's fair cost, which falsely triggers on honest
+  // catch-up steps covering other requests still owed on the same channel. Keep it as a local report finding until
+  // per-request authenticated seller claims exist.
   if (input.excessive?.outcome === 'flag') bits |= billingFlag(BILLING_CHECK.EXCESSIVE_PRICE)
   if (flagged('tokens')) bits |= billingFlag(BILLING_CHECK.TOKENIZER)
   return bits

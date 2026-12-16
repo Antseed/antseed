@@ -859,6 +859,69 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(_status(SERVICE_B).penaltyBps, 5_000, "cross-model 10% fault cannot downgrade live 50% fault");
     }
 
+    /// @dev Clearing a merged `(E, E+1)` fault with 2 fresh `E+1` CLEANs records remediation for `E`
+    ///      via oldest-epoch provenance, blocking a later grace-epoch `E` fault from resurrecting
+    ///      the remediated fault (in both `E -> E+1` and `E+1 -> E` merge orders), while leaving
+    ///      new `E+1` faults and `E+1`-only fault clears unaffected.
+    function test_mergedFaultClearedInNewEpochBlocksGraceFaultResurrection() public {
+        // Order A: E fault lands first, then E+1 fault merges into it (advancing service.epoch to E+1).
+        _fault(auditorA, SERVICE_A, INPUT);
+        _fault(auditorB, SERVICE_A, INPUT);
+        assertEq(_status(SERVICE_A).epoch, EPOCH);
+
+        _enterEpoch(EPOCH + 1, 0);
+        _fault(auditorA, SERVICE_A, OUTPUT);
+        _fault(auditorB, SERVICE_A, OUTPUT);
+        assertEq(_status(SERVICE_A).epoch, EPOCH + 1, "merged fault carries newer epoch");
+        assertEq(_status(SERVICE_A).penaltyBps, 5_000);
+        assertEq(_status(SERVICE_A).faultFlags, INPUT | OUTPUT);
+
+        // 2 fresh E+1 CLEANs clear the merged fault.
+        _clean(auditorC, SERVICE_A);
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(FAULT), "1 CLEAN cannot clear");
+        _clean(auditorD, SERVICE_A);
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(CLEAN), "2 CLEANs clear merged fault");
+        assertEq(billing.liveEffect(agentId).sellerCapBps, BPS);
+
+        // A fresh grace-epoch E fault quorum is blocked from resurrecting the remediated E fault.
+        _submitAt(auditorA, EPOCH, MODEL_A, _list(_res(agentId, SERVICE_A, FAULT, IMPOSSIBLE)));
+        _submitAt(auditorB, EPOCH, MODEL_A, _list(_res(agentId, SERVICE_A, FAULT, IMPOSSIBLE)));
+        assertEq(
+            uint8(billing.liveBillingVerdict(agentId, SERVICE_A)),
+            uint8(CLEAN),
+            "remediated merged E fault must not resurrect from grace epoch"
+        );
+        assertEq(billing.liveEffect(agentId).sellerCapBps, BPS);
+
+        // Order B: Mild E+1 fault lands first, harsher grace-epoch E fault upgrades/merges into it,
+        // then 2 fresh E+1 CLEANs clear the merged fault; a subsequent grace-epoch E fault is blocked.
+        _fault(auditorA, SERVICE_B, INPUT);
+        _fault(auditorB, SERVICE_B, INPUT);
+        _submitAt(auditorC, EPOCH, MODEL_A, _list(_res(agentId, SERVICE_B, FAULT, OUTPUT)));
+        _submitAt(auditorD, EPOCH, MODEL_A, _list(_res(agentId, SERVICE_B, FAULT, OUTPUT)));
+        assertEq(_status(SERVICE_B).epoch, EPOCH + 1);
+        assertEq(_status(SERVICE_B).penaltyBps, 5_000);
+
+        _clean(auditorC, SERVICE_B);
+        _clean(auditorD, SERVICE_B);
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_B)), uint8(CLEAN));
+
+        _submitAt(auditorA, EPOCH, MODEL_A, _list(_res(agentId, SERVICE_B, FAULT, IMPOSSIBLE)));
+        _submitAt(auditorB, EPOCH, MODEL_A, _list(_res(agentId, SERVICE_B, FAULT, IMPOSSIBLE)));
+        assertEq(
+            uint8(billing.liveBillingVerdict(agentId, SERVICE_B)),
+            uint8(CLEAN),
+            "cleared upgraded (E+1 <- E) fault must also block stale E faults"
+        );
+        assertEq(billing.liveEffect(agentId).sellerCapBps, BPS);
+
+        // New E+1 violations on SERVICE_A can still be recorded normally after remediation.
+        _fault(auditorA, SERVICE_A, INPUT);
+        _fault(auditorB, SERVICE_A, INPUT);
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(FAULT));
+        assertEq(billing.liveEffect(agentId).sellerCapBps, 9_000);
+    }
+
     function test_h10_creditsPerAuditZeroLimitsCreditsToAllowlistedModels() public {
         billing.setCreditsPerAudit(0);
         billing.setModelCreditsPerAudit(MODEL_A, 2);
@@ -1014,12 +1077,32 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
     // ── bounds & fuzz ────────────────────────────────────────────────
 
     function test_liveEffect_withinStipend() public {
+        // Worst-case active fault path: max validity (4 expiry buckets), cold accounts & storage,
+        // checked through the registry at `MIN_MODULE_CALL_GAS` (25,000).
+        billing.setReportParams(1, 1, 2, 2, billing.MAX_VALIDITY_EPOCHS());
         for (uint256 i; i < 40; ++i) {
             _submit(auditorA, _res(agentId, bytes32(100 + i), CLEAN, 0));
         }
-        uint256 before = gasleft();
-        billing.liveEffect(agentId);
-        assertLt(before - gasleft(), 50_000);
+        _fault(auditorA, SERVICE_A, OUTPUT);
+        _fault(auditorB, SERVICE_A, OUTPUT);
+        assertEq(_status(SERVICE_A).validUntilEpoch, EPOCH + billing.MAX_VALIDITY_EPOCHS());
+
+        uint32 stipend = verificationRegistry.MIN_MODULE_CALL_GAS();
+        verificationRegistry.setModuleCallGasLimit(stipend);
+
+        vm.cool(address(billing));
+        vm.cool(address(gate));
+        IVerificationModule.Effect memory effect = billing.liveEffect{ gas: stipend }(agentId);
+        assertEq(effect.sellerCapBps, 5_000);
+        assertEq(effect.buyerCapBps, 5_000);
+        assertEq(effect.flags & VerificationEffects.FLAG_FAULT, VerificationEffects.FLAG_FAULT);
+
+        vm.cool(address(billing));
+        vm.cool(address(gate));
+        vm.cool(address(verificationRegistry));
+        (uint16 sellerBps, uint16 buyerBps) = verificationRegistry.settlementMultipliers(agentId);
+        assertEq(sellerBps, 5_000, "cold settlement at MIN_MODULE_CALL_GAS enforces billing penalty");
+        assertEq(buyerBps, 5_000);
     }
 
     /// @dev Expiry counters and penalty sums never drift across arbitrary verdicts, penalty changes,

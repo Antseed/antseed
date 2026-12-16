@@ -820,6 +820,51 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         assertEq(audits.liveEffect(fullCaptiveAgent).sellerCapBps, 0);
     }
 
+    /// @dev Cross-version re-audit cannot shorten an existing hit's `validUntilEpoch` even when
+    ///      a newer `paramsVersion` assigns a higher tier with a shorter `validityEpochs`.
+    function test_crossVersionReauditNeverShortensLivePenalty() public {
+        // Under default params (validityEpochs = 8, tier2Hits = 2), confirm a Tier-1 hit for AUDITED (validUntil = AUDITED + 8).
+        accounting.setAgentEpochPoints(AUDITED, AGENT, DEFAULT_EPOCH_POINTS);
+        address buyer = _captiveBuyer(AUDITED, AGENT, DEFAULT_EPOCH_POINTS);
+        vm.prank(anyone);
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory r1, bool rec1) =
+            audits.audit(AUDITED, AGENT, _one(buyer), _noOthers(1));
+        assertTrue(rec1);
+        assertEq(r1.tier, 1);
+        assertEq(r1.validUntilEpoch, AUDITED + 8);
+        assertEq(_effect().sellerCapBps, 5_000);
+
+        // Governance shortens validityEpochs to 2 and lowers tier2Hits to 1.
+        AntseedCaptiveBaseAudits.CaptiveParams memory shorter = _defaultParams();
+        shorter.validityEpochs = 2;
+        shorter.tier2Hits = 1;
+        audits.setParams(shorter);
+
+        // At AUDITED + 2 (still within windowEpochs = 4), a fresh audit evaluates to Tier 2 with
+        // validUntil = AUDITED + 2 (already expired), which MUST NOT replace or shorten the Tier-1 hit.
+        _enterEpoch(AUDITED + 2, 0);
+        vm.prank(anyone);
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory r2, bool rec2) =
+            audits.audit(AUDITED, AGENT, _one(buyer), _noOthers(1));
+        assertFalse(rec2, "re-audit with shorter validUntilEpoch must be rejected");
+        assertEq(r2.tier, 2);
+        assertEq(r2.validUntilEpoch, AUDITED + 2);
+
+        AntseedCaptiveBaseAudits.CaptiveRecord memory stored = audits.recordAt(AUDITED, AGENT);
+        assertEq(stored.tier, 1, "original Tier-1 record stays intact");
+        assertEq(stored.validUntilEpoch, AUDITED + 8);
+        assertEq(_effect().sellerCapBps, 5_000, "live Tier-1 penalty is not erased");
+        assertEq(_effect().buyerCapBps, 5_000);
+
+        // Penalty remains live through AUDITED + 7 and expires at AUDITED + 8.
+        _enterEpoch(AUDITED + 7, 0);
+        assertEq(_effect().sellerCapBps, 5_000, "still live through AUDITED + 7");
+        assertEq(audits.latestPenalty(AGENT).validUntilEpoch, AUDITED + 8);
+
+        _enterEpoch(AUDITED + 8, 0);
+        assertEq(_effect().sellerCapBps, BPS, "expires cleanly at AUDITED + 8");
+    }
+
     /// @dev REG-3: Changing tier caps via `setParams` never carries an expired stricter cap past
     ///      expiry and keeps `liveEffect()`, `latestPenalty()`, and `_rebuildPenaltyCache()` in sync.
     function test_reg3_capChangeNeverFabricatesExpiredCapOrDesyncsViews() public {

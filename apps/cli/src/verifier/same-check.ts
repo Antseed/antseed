@@ -151,6 +151,8 @@ export interface FirstFlag {
   evidenceHash: string
   reportedAt: number
   checks: AuditCheckId[]
+  /** True for billing excessive-price-only evidence (no probe-based seller result to match against). */
+  priceOnly?: boolean
 }
 
 /**
@@ -166,9 +168,11 @@ export function sameCheckFilter(input: {
   revoked?: ReadonlySet<string>
   /** A dry run's `verifier.testTiming`; without it, the rules' confirmation delay. */
   timing?: TestTimingConfig | null
+  /** True on billing audits: treat price-only `excessivePrice` evidence as non-probe rather than unreadable. */
+  allowPriceOnly?: boolean
 }): (modelHash: string, candidates: readonly SameCheckCandidate[]) => Promise<Array<SameCheckDecision | null>> {
   const waiting = waitingDiffs(input.events, input.auditor, input.revoked)
-  const readFirst = firstFlagReader(input.reader)
+  const readFirst = firstFlagReader(input.reader, { allowPriceOnly: input.allowPriceOnly })
   return async (modelHash, candidates) => Promise.all(candidates.map(async (candidate): Promise<SameCheckDecision | null> => {
     if (candidate.verdict === VERIFIER_VERDICT.DIFF && candidate.flaggedBy.length === 0) {
       return { kind: 'exclude', code: 'diff-names-no-check', reason: 'a DIFF that names no check that flagged it is not valid evidence, so it is not sent' }
@@ -181,7 +185,9 @@ export function sameCheckFilter(input: {
       const round = await input.reader.reportRound(candidate.agentId, candidate.serviceHash)
       const live = reports.filter((report) => report.round === round)
       if (live.length === 0) return null
-      firsts = await Promise.all(live.map((report) => readFirst(report, candidate.agentId, candidate.serviceHash)))
+      const allFirsts = await Promise.all(live.map((report) => readFirst(report, candidate.agentId, candidate.serviceHash)))
+      firsts = allFirsts.filter((first) => !first.priceOnly)
+      if (firsts.length === 0) return null
       // The publication says which agent its evidence is about, and its signatures are bound to the seller address it
       // names. Which address is the agent's is not the publication's to say: it is the one this auditor's own buyer
       // bound to the agent on-chain and audited. Evidence about any other address is not evidence about this seller.
@@ -357,7 +363,10 @@ export function waitingDiffs(
  * each flag is recomputed from what the evidence stores, never read from a label. Throws when anything does not
  * hold; the caller treats that as unreadable.
  */
-export function firstFlagReader(reader: PublishedFlagReader): (report: ServiceAuditedEvent, agentId: bigint, serviceHash: string) => Promise<FirstFlag> {
+export function firstFlagReader(
+  reader: PublishedFlagReader,
+  options: { allowPriceOnly?: boolean } = {},
+): (report: ServiceAuditedEvent, agentId: bigint, serviceHash: string) => Promise<FirstFlag> {
   const audits = new Map<string, Promise<PublishedModelAudit>>()
   const flags = new Map<string, Promise<FirstFlag>>()
   return (report, agentId, serviceHash) => {
@@ -367,12 +376,12 @@ export function firstFlagReader(reader: PublishedFlagReader): (report: ServiceAu
       const auditKey = `${getAddress(report.auditor)}:${report.transactionHash.toLowerCase()}`
       let audit = audits.get(auditKey)
       if (!audit) {
-        audit = readPublishedModelAudit(reader, report)
+        audit = readPublishedModelAudit(reader, report, options)
         audits.set(auditKey, audit)
       }
       flag = (async () => {
         const published = await audit
-        const { checks, peerId } = await published.checksOf(agentId, serviceHash)
+        const { checks, peerId, priceOnly } = await published.checksOf(agentId, serviceHash)
         return {
           auditor: getAddress(report.auditor),
           peerId,
@@ -380,6 +389,7 @@ export function firstFlagReader(reader: PublishedFlagReader): (report: ServiceAu
           evidenceHash: published.evidenceHash,
           reportedAt: await reader.blockTimestamp(report.blockNumber),
           checks,
+          ...(priceOnly ? { priceOnly: true } : {}),
         }
       })()
       flags.set(flagKey, flag)
@@ -407,9 +417,11 @@ export async function attachFirstFlags(
     log: (line: string) => void
     /** A dry run's `verifier.testTiming`; without it, the rules' confirmation delay. */
     timing?: TestTimingConfig | null
+    /** True on billing audits: ignore price-only `excessivePrice` evidence instead of rejecting the target. */
+    allowPriceOnly?: boolean
   },
 ): Promise<void> {
-  const readFirst = firstFlagReader(input.reader)
+  const readFirst = firstFlagReader(input.reader, { allowPriceOnly: input.allowPriceOnly })
   const waiting = waitingDiffs(input.events, input.auditor, input.revoked)
   for (const [model, agents] of targets) {
     for (const [key, target] of agents) {
@@ -418,7 +430,9 @@ export async function attachFirstFlags(
       const reports = waiting.get(opinionKey(target.agentId, service, modelHash(model))) ?? []
       try {
         if (reports.length === 0) throw new Error('no waiting DIFF was found for it')
-        const firsts = await Promise.all(reports.map((report) => readFirst(report, target.agentId, service)))
+        const allFirsts = await Promise.all(reports.map((report) => readFirst(report, target.agentId, service)))
+        const firsts = allFirsts.filter((first) => !first.priceOnly)
+        if (firsts.length === 0) continue
         target.firstChecks = AUDIT_CHECK_IDS.filter((check) => firsts.some((first) => first.checks.includes(check)))
         target.firstReportedAt = Math.max(...firsts.map((first) => first.reportedAt))
       } catch (error) {
@@ -443,16 +457,23 @@ interface PublishedModelAudit {
   evidenceUri: string
   evidenceHash: string
   /** The checks that flagged the seller, and the seller address the evidence is about (`target.peerId`). */
-  checksOf(agentId: bigint, serviceHash: string): Promise<{ checks: AuditCheckId[]; peerId: string }>
+  checksOf(agentId: bigint, serviceHash: string): Promise<{ checks: AuditCheckId[]; peerId: string; priceOnly?: boolean }>
 }
 
-async function readPublishedModelAudit(reader: PublishedFlagReader, report: ServiceAuditedEvent): Promise<PublishedModelAudit> {
+async function readPublishedModelAudit(
+  reader: PublishedFlagReader,
+  report: ServiceAuditedEvent,
+  options: { allowPriceOnly?: boolean } = {},
+): Promise<PublishedModelAudit> {
   const events = await reader.modelAudits({ model: report.modelHash, auditor: report.auditor }, report.blockNumber)
-  const event = events.find((entry) => (
+  const sameTx = events.filter((entry) => (
     entry.transactionHash.toLowerCase() === report.transactionHash.toLowerCase()
     && normalized(entry.modelHash) === normalized(report.modelHash)
     && getAddress(entry.auditor) === getAddress(report.auditor)
-  ))
+  )).sort((left, right) => left.logIndex - right.logIndex)
+  // Prefer the first ModelAudited log emitted after the service log in the same tx (on-chain order), falling back to
+  // the first matching tx event for fixtures that omit log indices.
+  const event = sameTx.find((entry) => entry.logIndex > report.logIndex) ?? sameTx[0]
   if (!event) throw new Error('no model audit was found in the transaction of its report')
   if (!event.evidenceUri.startsWith('ipfs://')) throw new Error('its evidence was not published to IPFS')
   const cid = event.evidenceUri.slice('ipfs://'.length).replace(/\/+$/, '')
@@ -528,6 +549,7 @@ async function readPublishedModelAudit(reader: PublishedFlagReader, report: Serv
     return parsed
   }
   const results = evidence['results'] as unknown[]
+  const excessivePrice = Array.isArray(evidence['excessivePrice']) ? evidence['excessivePrice'] as unknown[] : []
   return {
     evidenceUri: event.evidenceUri,
     evidenceHash: event.evidenceHash,
@@ -536,8 +558,25 @@ async function readPublishedModelAudit(reader: PublishedFlagReader, report: Serv
         isRecord(entry) && entry['agentId'] === agentId.toString()
         && typeof entry['serviceHash'] === 'string' && normalized(entry['serviceHash']) === normalized(serviceHash)
       ))
-      if (!result) throw new Error(`its evidence has no result for agent ${agentId} on this service`)
-      if (result['verdict'] !== 'DIFF') throw new Error(`its evidence gives agent ${agentId} ${String(result['verdict'])}, not DIFF`)
+      if (!result || result['verdict'] !== 'DIFF') {
+        if (options.allowPriceOnly) {
+          // Price-only billing submissions (`excessivePriceOnlyAudit` or audited sellers where only bit 4 flagged)
+          // carry their flag in `evidence.excessivePrice` rather than as a probe-based DIFF in `evidence.results`.
+          const priceFlag = excessivePrice.find((entry): entry is Record<string, unknown> => (
+            isRecord(entry) && entry['agentId'] === agentId.toString()
+            && typeof entry['serviceHash'] === 'string' && normalized(entry['serviceHash']) === normalized(serviceHash)
+            && entry['outcome'] === 'flag'
+          ))
+          if (priceFlag) {
+            const offer = isRecord(priceFlag['offer']) ? priceFlag['offer'] : null
+            const peerId = typeof result?.['peerId'] === 'string' ? result['peerId']
+              : typeof offer?.['peerId'] === 'string' ? offer['peerId'] : ''
+            return { checks: [], peerId, priceOnly: true }
+          }
+        }
+        if (!result) throw new Error(`its evidence has no result for agent ${agentId} on this service`)
+        throw new Error(`its evidence gives agent ${agentId} ${String(result['verdict'])}, not DIFF`)
+      }
       const first = await sellerEvidence(result['audit'], agentId, serviceHash, result['referenceId'])
       if (typeof result['peerId'] !== 'string' || normalized(result['peerId']) !== normalized(first.target.peerId)) {
         throw new Error(`its result for agent ${agentId} names another seller address than its audit evidence is about`)

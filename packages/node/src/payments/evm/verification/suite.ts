@@ -7,7 +7,7 @@ import { EpochBoundariesClient } from './epoch-boundaries-client.js';
 import { KbfAuditsV2Client } from './kbf-audits-v2-client.js';
 import { TeeAttestationAuditsClient } from './tee-attestation-audits-client.js';
 import { VerificationPointsPolicyV2Client, VerificationRegistryClient } from './verification-registry-client.js';
-import { VerificationRewardsClient } from './verification-rewards-client.js';
+import { REWARDS_AUDIT_MODE, VerificationRewardsClient } from './verification-rewards-client.js';
 
 /** The nine V2 verification contracts of one deployment (M005). */
 export interface VerificationV2Addresses {
@@ -111,8 +111,8 @@ export class VerificationV2Suite {
   /**
    * Checks that the nine contracts are one deployment: each module names this auditor registry,
    * verification registry (and rewards, for the paid ones), sits in a registry slot, the paid modules
-   * are audits of the rewards contract, the points policy reads this registry, and every contract
-   * answers the same emissions gate. Read once; a failure is not cached.
+   * are listed as PRO_RATA audits on the rewards contract, the points policy reads this registry, and
+   * every contract answers the same emissions gate. Read once; a failure is not cached.
    */
   assertWiring(): Promise<void> {
     this._wired ??= this._assertWiring();
@@ -155,9 +155,16 @@ export class VerificationV2Suite {
     ['kbfAuditsV2', 'billingAudits', 'captiveBaseAudits', 'teeAttestationAudits'].forEach((name, index) => {
       if (slots[index] === null) mismatches.push(`${name} is in no verification registry slot`);
     });
-    const [kbfIsAudit, billingIsAudit] = await Promise.all([this.rewards.isAudit(a.kbfAuditsV2), this.rewards.isAudit(a.billingAudits)]);
-    if (!kbfIsAudit) mismatches.push('kbfAuditsV2 is not an audit of the rewards contract');
-    if (!billingIsAudit) mismatches.push('billingAudits is not an audit of the rewards contract');
+    const [kbfConfig, billingConfig] = await Promise.all([
+      this.rewards.auditConfig(a.kbfAuditsV2),
+      this.rewards.auditConfig(a.billingAudits),
+    ]);
+    for (const [name, config] of [['kbfAuditsV2', kbfConfig], ['billingAudits', billingConfig]] as const) {
+      if (!config.listed) mismatches.push(`${name} is not listed on the rewards contract`);
+      else if (config.mode !== REWARDS_AUDIT_MODE.PRO_RATA) {
+        mismatches.push(`${name} has rewards mode ${config.mode}, expected PRO_RATA (${REWARDS_AUDIT_MODE.PRO_RATA})`);
+      }
+    }
     if (mismatches.length > 0) throw new VerificationV2WiringError(mismatches);
   }
 }

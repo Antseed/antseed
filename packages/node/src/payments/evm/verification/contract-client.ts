@@ -114,9 +114,7 @@ export abstract class VerificationContractClient extends BaseEvmClient {
 
   /** Sends `method` from `signer`, waits for it to mine and returns this contract's decoded logs. */
   protected async write(signer: AbstractSigner, method: string, ...args: unknown[]): Promise<VerificationWriteResult> {
-    const hash = await this._execWrite(signer, this._abi, method, ...args);
-    const receipt = await this._provider.getTransactionReceipt(hash);
-    if (!receipt) throw new Error(`transaction ${hash} mined but its receipt is unavailable`);
+    const receipt = await this._execWriteReceipt(signer, this._abi, method, ...args);
     const target = this._contractAddress.toLowerCase();
     const logs = receipt.logs.flatMap((log) => {
       if (log.address.toLowerCase() !== target) return [];
@@ -127,7 +125,7 @@ export abstract class VerificationContractClient extends BaseEvmClient {
         return [];
       }
     });
-    return { hash, blockNumber: receipt.blockNumber, logs };
+    return { hash: receipt.hash, blockNumber: receipt.blockNumber, logs };
   }
 
   /** The custom error name of a revert of this contract, or null. */

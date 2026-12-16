@@ -24,9 +24,10 @@
 //   reported only.
 // Output suspects the reference could not count, enough of them to change the output verdict, leave the check
 // inconclusive (`UNMEASURED_OUTPUT`) rather than clean, unless something else already flags.
-// The buyer's signed payment step for each call is held against the call's usage too (`PAID_ABOVE_USAGE`), as a report
-// only: the step is how far the buyer's cumulative SpendingAuth on the seller's channel grew when the call was signed
-// for, and it can include other requests to the seller still owed then. It never makes the check flag.
+// The buyer's signed payment step for each call is held against the call's usage too (`PAID_ABOVE_USAGE`), as a local
+// report/diagnostic finding only: the step is how far the buyer's cumulative SpendingAuth on the seller's channel grew
+// when the call was signed for, and it can include other requests to the seller still owed then. It never makes the
+// check flag and never projects onto on-chain `CLAIM_OVERCHARGE`.
 // Cache recognition (`judgeCacheRecognition`: h and its interval, retention, edit reuse, branch hits and their findings)
 // is report and routing evidence only: it never makes the check flag and never keeps a SAME from standing.
 
@@ -1364,7 +1365,7 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
     add('OUTPUT_INFLATED', output.flagged, `visible output billed ${flaggedCalls.map((call) => `${call.visibleBilled} for a ${call.refAnswer}-token answer`).join(', ')}`)
   }
   const paid = judgePaidAboveUsage(input, rule)
-  // Report only: the step can carry another request's cost, so it is never an accusation.
+  // Local report/diagnostic only: the step can carry another request's cost, so it is never an accusation or on-chain bit.
   if (paid.aboveUsage) {
     add('PAID_ABOVE_USAGE', paid.flagged, 'the buyer\'s signed channel step for the call is above its usage at the call\'s advertised prices, beyond the '
       + 'rounding allowance; the step can include other requests to the seller, so it is reported only')

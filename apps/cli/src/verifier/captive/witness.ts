@@ -11,8 +11,9 @@ import { CAPTIVE_MAX_BAD_AGENTS, type CaptiveParams, type UsagePointsAccruedEven
  * contract, never re-derived), must stay strictly below `minExternalBps` of its epoch total.
  *
  * Only buyers that score captive are witnessed: leaving a buyer out can only lower the proven share, since the
- * contract divides by `max(witnessed, agentEpochPoints)`. A buyer that needs more than `MAX_BAD_AGENTS` other agents to
- * prove it is left out too.
+ * contract divides by `max(witnessed, agentEpochPoints)`. When a captive buyer has more than `MAX_BAD_AGENTS`
+ * unestablished other agents, we keep only as many (largest points first) as needed to cross `minExternalBps`, and
+ * split any buyer still above `MAX_BAD_AGENTS` into ordered continuation entries matching `AntseedStateAuditBase`.
  */
 
 export const BPS = 10_000n
@@ -46,7 +47,7 @@ export interface CaptiveCandidate {
   epoch: bigint
   agentId: bigint
   agentPoints: bigint
-  /** The witness, buyers strictly ascending by address. */
+  /** The witness entries: buyers non-decreasing by address, repeating a buyer for continuation slices above `MAX_BAD_AGENTS`. */
   buyers: string[]
   badAgents: bigint[][]
   witnessedPoints: bigint
@@ -81,6 +82,33 @@ export function captiveShare(input: { agentPoints: bigint; witnessedPoints: bigi
 }
 
 const byAddress = (a: string, b: string) => (BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0)
+const byAgentId = (a: bigint, b: bigint) => (a < b ? -1 : a > b ? 1 : 0)
+
+/**
+ * When a captive buyer has more than `CAPTIVE_MAX_BAD_AGENTS` unestablished other agents, keep only the fewest
+ * (largest points first, then ascending by agent id) needed to cross `minExternalBps`.
+ */
+function selectBadAgents(input: {
+  total: bigint
+  atAgent: bigint
+  minExternalBps: bigint
+  candidates: ReadonlyArray<{ agentId: bigint; points: bigint }>
+}): bigint[] {
+  const { total, atAgent, minExternalBps, candidates } = input
+  if (candidates.length <= CAPTIVE_MAX_BAD_AGENTS) return candidates.map((entry) => entry.agentId)
+  if (scoreCaptiveBuyer({ total, atAgent, badOutside: 0n, minExternalBps })) return []
+  const byPointsDesc = candidates
+    .filter((entry) => entry.points > 0n)
+    .sort((a, b) => (a.points > b.points ? -1 : a.points < b.points ? 1 : byAgentId(a.agentId, b.agentId)))
+  let badOutside = 0n
+  const picked: bigint[] = []
+  for (const entry of byPointsDesc) {
+    badOutside += entry.points
+    picked.push(entry.agentId)
+    if (scoreCaptiveBuyer({ total, atAgent, badOutside, minExternalBps })) break
+  }
+  return picked.sort(byAgentId)
+}
 
 /**
  * Every agent with at least `minEpochPoints` in `epoch`, scored: the witness to send and whether the contract would
@@ -122,30 +150,50 @@ export async function scanCaptiveEpoch(input: {
       continue
     }
     const scored: WitnessBuyer[] = []
+    const minExternalBps = BigInt(params.minExternalBps)
     for (const buyer of [...buyers].sort(byAddress)) {
       const [atAgent, total] = await Promise.all([reader.buyerAgentPoints(epoch, buyer, agentId), reader.buyerPoints(epoch, buyer)])
       if (atAgent === 0n) continue
-      const others = [...(agentsOf.get(buyer) ?? [])].filter((other) => other !== agentId).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
-      const badAgents: bigint[] = []
-      for (const other of others) if (!await isEstablished(other)) badAgents.push(other)
-      const badPoints = await Promise.all(badAgents.map((other) => reader.buyerAgentPoints(epoch, buyer, other)))
+      const others = [...(agentsOf.get(buyer) ?? [])].filter((other) => other !== agentId).sort(byAgentId)
+      const unestablished: bigint[] = []
+      for (const other of others) if (!await isEstablished(other)) unestablished.push(other)
+      const badPoints = await Promise.all(unestablished.map((other) => reader.buyerAgentPoints(epoch, buyer, other)))
       const badOutside = badPoints.reduce((sum, points) => sum + points, 0n)
-      const captive = scoreCaptiveBuyer({ total, atAgent, badOutside, minExternalBps: BigInt(params.minExternalBps) })
-      const entry: WitnessBuyer = { buyer, atAgent, total, badAgents, captive }
-      if (captive && badAgents.length > CAPTIVE_MAX_BAD_AGENTS) entry.leftOut = `needs ${badAgents.length} other agents to prove, more than ${CAPTIVE_MAX_BAD_AGENTS}`
-      scored.push(entry)
+      const captive = scoreCaptiveBuyer({ total, atAgent, badOutside, minExternalBps })
+      const badAgents = captive
+        ? selectBadAgents({
+            total,
+            atAgent,
+            minExternalBps,
+            candidates: unestablished.map((other, idx) => ({ agentId: other, points: badPoints[idx]! })),
+          })
+        : unestablished
+      scored.push({ buyer, atAgent, total, badAgents, captive })
     }
-    const witness = scored.filter((entry) => entry.captive && !entry.leftOut)
+    const witness = scored.filter((entry) => entry.captive)
     const witnessedPoints = witness.reduce((sum, entry) => sum + entry.atAgent, 0n)
     if (witness.length === 0) {
       candidates.push({ ...base, scored, decision: 'no-captive-buyers', reason: 'no buyer scores captive' })
       continue
     }
+    const witnessBuyers: string[] = []
+    const witnessBadAgents: bigint[][] = []
+    for (const entry of witness) {
+      if (entry.badAgents.length <= CAPTIVE_MAX_BAD_AGENTS) {
+        witnessBuyers.push(entry.buyer)
+        witnessBadAgents.push(entry.badAgents)
+        continue
+      }
+      for (let i = 0; i < entry.badAgents.length; i += CAPTIVE_MAX_BAD_AGENTS) {
+        witnessBuyers.push(entry.buyer)
+        witnessBadAgents.push(entry.badAgents.slice(i, i + CAPTIVE_MAX_BAD_AGENTS))
+      }
+    }
     const share = captiveShare({ agentPoints, witnessedPoints, matchedPoints: witnessedPoints, params })
     candidates.push({
       ...base,
-      buyers: witness.map((entry) => entry.buyer),
-      badAgents: witness.map((entry) => entry.badAgents),
+      buyers: witnessBuyers,
+      badAgents: witnessBadAgents,
       witnessedPoints,
       captivePoints: witnessedPoints,
       shareBps: share.shareBps,

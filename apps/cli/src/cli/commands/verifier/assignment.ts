@@ -60,8 +60,8 @@ export function registerVerifierAssignmentCommand(verifier: Command): void {
       const first = options.epoch === undefined ? BigInt(resolved.window.epoch) : BigInt(options.epoch.trim())
       const availableModels = configuredVerifierModels(config.verifier)
       // On V2 the rotation is each epoch's roster of paid auditors (`rosterAt`), as `verifier run` and the duties read it.
-      const suite = runV2Suite(config)
-      const client = modelReportReader(config, resolved.window)
+      const suite = await runV2Suite(config)
+      const client = await modelReportReader(config, resolved.window)
       const events = suite ? [] : await loadAuditorSetEvents(createVerifierClient(config), globalOptions.dataDir, (message) => console.error(chalk.dim(message)))
       const rosters = new Map<string, { auditors: string[]; revoked: Set<string> }>()
       for (let index = 0; index < count; index++) {

@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { bytesToHex, identityFromPrivateKeyHex, signData, type PeerInfo } from '@antseed/node'
+import { encodeMetadataForSigning, METADATA_VERSION, type PeerMetadata } from '@antseed/node/discovery'
+import { getServiceMetadataId } from '@antseed/node/payments'
 import type { VerifierCLIConfig } from '../config/types.js'
 import {
   auditPriceRejection,
@@ -9,7 +12,10 @@ import {
   resolveAuditPriceCap,
   resolveAuditPriceCaps,
 } from './audit-price.js'
+import { captureCatalogOffers, DEFAULT_EXCESSIVE_PRICE_RATIO, OfferCapture } from './methods/excessive-price/excessive-price.js'
+import { judgeCapturedOffers, sellerUsageShare } from './methods/excessive-price/judge-epoch.js'
 import type { VerifierModelCatalog } from './openrouter-catalog.js'
+import { settledVolume } from './usage-share.js'
 
 const endpoint = {
   baseUrl: 'https://openrouter.test/api/v1',
@@ -224,7 +230,88 @@ test('createCatalogReferenceIndex resolves non-audited OpenRouter models and rej
   assert.equal(resolve('~openai/gpt-astra-latest'), null)
   assert.equal(resolve('free-only'), null)
   assert.equal(resolve('shared-slug'), null)
-  // Full vendor id resolves even when the bare slug is ambiguous across vendors.
-  assert.equal(resolve('vendor-b/shared-slug')?.reference.inputUsdPerMillion, 5)
+  // Full vendor id resolves even when the bare slug is ambiguous across vendors, keeping distinct vendor-qualified keys.
+  assert.deepEqual(resolve('vendor-a/shared-slug'), {
+    model: 'vendor-a/shared-slug', reference: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, source: 'catalog', upstreamModel: 'vendor-a/shared-slug',
+  })
+  assert.deepEqual(resolve('vendor-b/shared-slug'), {
+    model: 'vendor-b/shared-slug', reference: { inputUsdPerMillion: 5, outputUsdPerMillion: 10 }, source: 'catalog', upstreamModel: 'vendor-b/shared-slug',
+  })
   assert.equal(resolve('bytedance/seedance-2.5/text-to-video'), null)
+})
+
+test('shared-slug vendor-qualified catalog models keep separate usage buckets for one seller', () => {
+  const sharedCatalog: VerifierModelCatalog = new Map([
+    ['vendor-a/shared-slug', { upstreamModel: 'vendor-a/shared-slug', pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, capabilityRank: null }],
+    ['vendor-b/shared-slug', { upstreamModel: 'vendor-b/shared-slug', pricing: { inputUsdPerMillion: 5, outputUsdPerMillion: 10 }, capabilityRank: null }],
+  ])
+  const resolve = createCatalogReferenceIndex({ catalog: sharedCatalog })
+  const identity = identityFromPrivateKeyHex('11'.repeat(32))
+  const unsignedMetadata: PeerMetadata = {
+    peerId: identity.peerId,
+    version: METADATA_VERSION,
+    providers: [{
+      provider: 'mixed',
+      services: ['vendor-a/shared-slug', 'vendor-b/shared-slug'],
+      defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+      servicePricing: {
+        // Fairly priced high-volume model.
+        'vendor-a/shared-slug': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        // Overpriced low-volume model sharing the same bare slug.
+        'vendor-b/shared-slug': { inputUsdPerMillion: 50, outputUsdPerMillion: 100 },
+      },
+      maxConcurrency: 4,
+      currentLoad: 0,
+    }],
+    region: 'us-east',
+    timestamp: 1_700_000_000_000,
+    signature: '',
+  }
+  const signedMetadata: PeerMetadata = {
+    ...unsignedMetadata,
+    signature: bytesToHex(signData(identity.wallet, encodeMetadataForSigning(unsignedMetadata))),
+  }
+  const peer: PeerInfo = {
+    peerId: identity.peerId,
+    onChainAgentId: 42,
+    providers: ['mixed'],
+    metadata: signedMetadata,
+    reputationScore: 100,
+    lastSeen: 1_700_000_000_000,
+  } as PeerInfo
+
+  const capture = new OfferCapture()
+  assert.equal(captureCatalogOffers(capture, [peer], resolve, 1_700_000_000_000), 2)
+  const capturedOffers = [...(capture as unknown as { offers: Map<string, Parameters<typeof judgeCapturedOffers>[0]['offers'][number]> }).offers.values()]
+  assert.deepEqual(capturedOffers.map((entry) => entry.model).sort(), ['vendor-a/shared-slug', 'vendor-b/shared-slug'])
+
+  const USDC = 1_000_000n
+  const volume = settledVolume(new Map([
+    [identity.wallet.address, new Map([
+      [getServiceMetadataId('vendor-a/shared-slug').toLowerCase(), 800n * USDC],
+      [getServiceMetadataId('vendor-b/shared-slug').toLowerCase(), 100n * USDC],
+      [getServiceMetadataId('other-model').toLowerCase(), 100n * USDC],
+    ])],
+  ]))
+  const models = new Map<string, string[]>([
+    ['vendor-a/shared-slug', ['vendor-a/shared-slug']],
+    ['vendor-b/shared-slug', ['vendor-b/shared-slug']],
+  ])
+  const sellerByAgent = new Map([['42', identity.wallet.address]])
+  const records = judgeCapturedOffers({
+    epoch: 5n,
+    ratio: DEFAULT_EXCESSIVE_PRICE_RATIO,
+    usage: sellerUsageShare({ epoch: 4n, volume }, models, sellerByAgent),
+    offers: capturedOffers,
+  })
+  assert.equal(records.length, 2)
+  const byModel = new Map(records.map((record) => [record.model, record]))
+  // vendor-a/shared-slug: $800 / $1,000 = 80% (>20%, >=$500), fairly priced -> pass.
+  assert.equal(byModel.get('vendor-a/shared-slug')?.outcome, 'pass')
+  assert.equal(byModel.get('vendor-a/shared-slug')?.usage.modelVolume, (800n * USDC).toString())
+  assert.equal(byModel.get('vendor-a/shared-slug')?.usage.shareBps, '8000')
+  // vendor-b/shared-slug: $100 / $1,000 = 10% (<=20%, <$500), stays separate and never inherits vendor-a's volume -> not-applicable.
+  assert.equal(byModel.get('vendor-b/shared-slug')?.outcome, 'not-applicable')
+  assert.equal(byModel.get('vendor-b/shared-slug')?.usage.modelVolume, (100n * USDC).toString())
+  assert.equal(byModel.get('vendor-b/shared-slug')?.usage.shareBps, '1000')
 })

@@ -54,11 +54,14 @@ function audited(input: {
   required?: number
   round?: number
   block?: number
+  /** V2 penalizing check/flag bits carried by a DIFF / billing FAULT report. */
+  checks?: number
   /** Observe-only billing bits riding on the report. */
   observed?: number
 }): ReportEvent {
   logIndex += 1
   return {
+    ...(input.checks !== undefined ? { checkFlags: input.checks } : {}),
     ...(input.observed !== undefined ? { observedFlags: input.observed } : {}),
     agentId: input.agentId ?? 1n,
     serviceHash: serviceHash(input.service ?? input.model ?? 'model-a'),
@@ -634,4 +637,93 @@ test('a waiting entry names its observed bits', () => {
   const names = (flags: number) => (flags === CLAIM_OVERCHARGE ? 'claim overcharge' : String(flags))
   assert.equal(describePending({ waiting: [], observing: CLAIM_OVERCHARGE }, names), 'observed claim overcharge waits for another auditor')
   assert.equal(describePending({ waiting: [{ verdict: 'DIFF', reports: 1, required: 2 }], observing: 0 }, names), 'DIFF 1/2')
+})
+
+const KBF_QUESTIONS = 1 << 0
+const KBF_RANDOMNESS = 1 << 1
+const INPUT_OVERBILL = 1 << 0
+const OUTPUT_OVERBILL = 1 << 1
+
+test('V2 KBF disjoint DIFF check masks keep scheduling a confirmer until a bit reaches quorum', () => {
+  const auditors = [A, B, C]
+  // A flags QUESTIONS (bit 0) and B flags RANDOMNESS (bit 1): neither bit has 2/2 on-chain, so C is asked next.
+  const disjoint = [
+    audited({ auditor: A, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS }),
+    audited({ auditor: B, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_RANDOMNESS }),
+  ]
+  const [entry] = pendingFor(C, disjoint, { auditors })
+  assert.ok(entry, 'disjoint DIFF masks still wait for quorum')
+  assert.deepEqual(entry.waiting, [{ verdict: 'DIFF', reports: 1, required: 2 }])
+  assert.equal(entry.waitingChecks, KBF_QUESTIONS | KBF_RANDOMNESS)
+  assert.equal(entry.disputed, false)
+  assert.equal(entry.confirmer, C)
+  assert.equal(entry.mine, true)
+  // Once two auditors flag the same check bit, quorum is reached and nothing waits.
+  const matched = [
+    audited({ auditor: A, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS }),
+    audited({ auditor: B, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS }),
+  ]
+  assert.deepEqual(pendingFor(C, matched, { auditors }), [])
+  // Legacy M003 (no checkFlags) still stops at two DIFFs without scheduling C.
+  const legacy = [
+    audited({ auditor: A, verdict: VERIFIER_VERDICT.DIFF }),
+    audited({ auditor: B, verdict: VERIFIER_VERDICT.DIFF }),
+  ]
+  assert.deepEqual(pendingFor(C, legacy, { auditors }), [])
+})
+
+test('V2 billing disjoint FAULT flag masks keep scheduling a confirmer until a bit reaches quorum', () => {
+  const auditors = [A, B, C]
+  const disjoint = [
+    audited({ auditor: A, verdict: VERIFIER_VERDICT.DIFF, checks: INPUT_OVERBILL, observed: 0 }),
+    audited({ auditor: B, verdict: VERIFIER_VERDICT.DIFF, checks: OUTPUT_OVERBILL, observed: 0 }),
+  ]
+  const [entry] = pendingFor(C, disjoint, { auditors, observationRequired: 2 })
+  assert.ok(entry, 'disjoint billing FAULT masks still wait')
+  assert.deepEqual(entry.waiting, [{ verdict: 'DIFF', reports: 1, required: 2 }])
+  assert.equal(entry.waitingChecks, INPUT_OVERBILL | OUTPUT_OVERBILL)
+  assert.equal(entry.confirmer, C)
+  assert.equal(entry.mine, true)
+  // An auditor replacing its mask moves its bit support.
+  const replaced = [
+    ...disjoint,
+    audited({ auditor: B, verdict: VERIFIER_VERDICT.DIFF, checks: INPUT_OVERBILL, observed: 0 }),
+  ]
+  assert.deepEqual(pendingFor(C, replaced, { auditors, observationRequired: 2 }), [])
+})
+
+test('a billing FAULT carrying an observe-only bit preserves observe-only support and confirmation scheduling', () => {
+  const auditors = [A, B, C]
+  // A reports a mixed FAULT carrying penalizing bit 0 AND observe-only CLAIM_OVERCHARGE (bit 3).
+  const mixed = [
+    audited({ auditor: A, verdict: VERIFIER_VERDICT.DIFF, checks: INPUT_OVERBILL, observed: CLAIM_OVERCHARGE }),
+  ]
+  const [first] = pendingFor(B, mixed, { auditors, observationRequired: 2 })
+  assert.ok(first)
+  assert.equal(first.waitingChecks, INPUT_OVERBILL)
+  assert.equal(first.observing, CLAIM_OVERCHARGE)
+
+  // B confirms penalizing bit 0 without bit 3: bit 0 reaches 2/2, while observe-only bit 3 still waits for C!
+  const faultConfirmedObsWaiting = [
+    ...mixed,
+    audited({ auditor: B, verdict: VERIFIER_VERDICT.DIFF, checks: INPUT_OVERBILL, observed: 0 }),
+  ]
+  const [obsOnly] = pendingFor(C, faultConfirmedObsWaiting, { auditors, observationRequired: 2 })
+  assert.ok(obsOnly, 'observe-only bit from A\'s mixed FAULT still awaits a second auditor')
+  assert.deepEqual(obsOnly.waiting, [])
+  assert.equal(obsOnly.waitingChecks, 0)
+  assert.equal(obsOnly.observing, CLAIM_OVERCHARGE)
+  assert.equal(obsOnly.confirmer, C)
+  assert.equal(obsOnly.mine, true)
+
+  // B reports CLEAN carrying CLAIM_OVERCHARGE: A's mixed FAULT + B's CLEAN together reach 2/2 for bit 3!
+  const obsConfirmed = [
+    ...mixed,
+    audited({ auditor: B, verdict: VERIFIER_VERDICT.SAME, checks: 0, observed: CLAIM_OVERCHARGE, required: 1 }),
+  ]
+  const [afterClean] = pendingFor(C, obsConfirmed, { auditors, observationRequired: 2 })
+  assert.ok(afterClean)
+  assert.equal(afterClean.observing, 0, 'observe-only bit reached 2/2 across A\'s mixed FAULT and B\'s CLEAN')
+  assert.equal(afterClean.disputed, true, 'FAULT vs CLEAN is disputed')
+  assert.equal(afterClean.confirmer, null)
 })

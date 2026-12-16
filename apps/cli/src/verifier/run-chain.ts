@@ -1,8 +1,12 @@
-import type { AbstractProvider } from 'ethers'
-import { BILLING_VERDICT, KBF_V2_VERDICT, type ModelAuditedEvent, type VerificationV2Suite, type VerifierVerdict } from '@antseed/node/payments'
+import { getAddress, type AbstractProvider } from 'ethers'
+import {
+  AUDITOR_ROLE, BILLING_VERDICT, KBF_V2_VERDICT,
+  type ModelAuditedEvent, type ServiceBillingAuditedEvent, type V2ModelAuditedEvent, type VerificationV2Suite, type VerifierVerdict,
+} from '@antseed/node/payments'
 import type { ReportEvent } from './pending-confirmations.js'
-import { readDutyRoster, readPaidRoster } from './publish/duty.js'
+import { readDutyRoster, readPaidRoster, sortRoster } from './publish/duty.js'
 import { asServiceAudited } from './publish/v2-common.js'
+import { normalized } from './utils.js'
 
 /**
  * What `verifier run` reads from the V2 contracts (M005), when they are configured, in the shape its M003 readers take
@@ -10,10 +14,11 @@ import { asServiceAudited } from './publish/v2-common.js'
  *
  * - the roster and rotation: every auditor holding ROLE_KBF or ROLE_BILLING (`readPaidRoster`), sorted, as the duties
  *   (`publish/duty.ts`) read it, so the model rotation and the duty rotation agree;
+ * - confirmation rosters: per-module (`AUDITOR_ROLE.KBF` / `AUDITOR_ROLE.BILLING`) filtered by `canActAt`, so a
+ *   confirmation is assigned only to an auditor that can submit it to that module;
  * - the approval gate: whether the auditor can still act this epoch in either role;
- * - the reports: one source per audit contract (KBF V2, billing). A billing FAULT waits for its second report as a
- *   KBF DIFF does, so each source's waiting reports become confirmation targets on their own, and a seller with both
- *   is audited once.
+ * - the reports: one source per audit contract (KBF V2, billing), carrying each event's check/flag mask and (for
+ *   billing) scoped strictly to `auditedEpoch` via each service log's enclosing `BillingModelAudited` event.
  */
 
 /** One V2 audit contract's reports, as the M003 readers take them. */
@@ -22,6 +27,8 @@ export interface V2ReportSource {
   contractAddress: string
   deploymentBlock: number | undefined
   provider: AbstractProvider
+  /** True on billing, whose standalone excessive-price submissions carry `excessivePrice` without `results`. */
+  allowPriceOnly?: boolean
   firstBlockAtOrAfter(timestamp: number, floor?: number): Promise<number>
   queryServiceAudits(agentId: null, service: null, fromBlock?: number, toBlock?: number | 'latest'): Promise<ReportEvent[]>
   queryModelAudits(filter: { model?: string | null; auditor?: string | null }, fromBlock?: number, toBlock?: number | 'latest'): Promise<ModelAuditedEvent[]>
@@ -30,6 +37,8 @@ export interface V2ReportSource {
   serviceStatusByHash(agentId: bigint, serviceHash: string): Promise<{ verdict: VerifierVerdict; epoch: bigint }>
   /** Reports a DIFF needs (KBF V2), or that a FAULT or observe-only check bit needs (billing's `requiredFaultReports`). */
   requiredDiffReports(): Promise<number | null>
+  /** Auditors eligible to confirm this module's reports at the epoch (holding its role and able to act), plus revoked ones. */
+  confirmationRoster(): Promise<{ auditors: string[]; revoked: Set<string> }>
 }
 
 async function firstBlock(suite: VerificationV2Suite, timestamp: number, floor = 0): Promise<number> {
@@ -38,7 +47,82 @@ async function firstBlock(suite: VerificationV2Suite, timestamp: number, floor =
   return first === null ? Number(await suite.boundaries.latestBlockNumber()) + 1 : Number(first)
 }
 
-/** The KBF V2 and billing report sources of `epoch` (billing reads its round at that epoch). */
+/** The billing contract's observe-only bitmask (one `observeChecks()` view, falling back to `checkConfigs()`). */
+export async function billingObserveMask(
+  billing: Pick<VerificationV2Suite['billing'], 'observeChecks' | 'checkConfigs'>,
+): Promise<number> {
+  if (typeof billing.observeChecks === 'function') return billing.observeChecks()
+  const configs = await billing.checkConfigs()
+  return configs.reduce((mask, cfg, bit) => (cfg.enabled && cfg.penaltyBps === 0 ? mask | (1 << bit) : mask), 0)
+}
+
+/**
+ * Pairs each `ServiceBillingAudited` log with its enclosing `BillingModelAudited` event — the first subsequent
+ * `BillingModelAudited` in the same transaction with matching `auditor` and `modelHash` (`submitBillingAudit` emits N
+ * service logs followed by 1 model log) — and returns only those whose enclosing event is for `auditedEpoch`.
+ */
+export function filterBillingServiceAuditsByEpoch(
+  serviceEvents: readonly ServiceBillingAuditedEvent[],
+  modelEvents: readonly V2ModelAuditedEvent[],
+  auditedEpoch: bigint,
+): ServiceBillingAuditedEvent[] {
+  const keyOf = (txHash: string, auditor: string, modelHash: string) =>
+    `${txHash.toLowerCase()}:${getAddress(auditor)}:${normalized(modelHash)}`
+  const modelsByKey = new Map<string, V2ModelAuditedEvent[]>()
+  for (const modelAudit of modelEvents) {
+    const key = keyOf(modelAudit.transactionHash, modelAudit.auditor, modelAudit.modelHash)
+    const list = modelsByKey.get(key)
+    if (list) list.push(modelAudit)
+    else modelsByKey.set(key, [modelAudit])
+  }
+  for (const list of modelsByKey.values()) list.sort((a, b) => a.logIndex - b.logIndex)
+  const scoped: ServiceBillingAuditedEvent[] = []
+  for (const event of serviceEvents) {
+    const candidates = modelsByKey.get(keyOf(event.transactionHash, event.auditor, event.modelHash))
+    if (!candidates) continue
+    const enclosing = candidates.find((modelAudit) => modelAudit.logIndex > event.logIndex)
+    if (enclosing && enclosing.epoch === auditedEpoch) scoped.push(event)
+  }
+  return scoped
+}
+
+/** Reads `ServiceBillingAudited` logs in `[fromBlock, toBlock]` belonging strictly to `auditedEpoch`. */
+export async function queryBillingServiceAuditsForEpoch(
+  billing: Pick<VerificationV2Suite['billing'], 'queryServiceBillingAudits' | 'queryBillingModelAudits'> & {
+    latestBlockNumber?: () => Promise<bigint>
+  },
+  auditedEpoch: bigint,
+  fromBlock?: number,
+  toBlock: number | 'latest' = 'latest',
+): Promise<ServiceBillingAuditedEvent[]> {
+  const end = toBlock === 'latest' && typeof billing.latestBlockNumber === 'function'
+    ? Number(await billing.latestBlockNumber())
+    : toBlock
+  if (fromBlock !== undefined && typeof end === 'number' && end < fromBlock) return []
+  // Read every BillingModelAudited log in the range (not filtered by epoch) so a same-tx batch for epoch E followed by
+  // E+1 pairs each service log with its own enclosing model event before filtering to `auditedEpoch`.
+  const [serviceEvents, modelEvents] = await Promise.all([
+    billing.queryServiceBillingAudits({}, fromBlock, end),
+    billing.queryBillingModelAudits({}, fromBlock, end),
+  ])
+  return filterBillingServiceAuditsByEpoch(serviceEvents, modelEvents, auditedEpoch)
+}
+
+/** Auditors holding `role` at `epoch` that can act now (`canActAt`), sorted, and the role roster's inactive ones. */
+export async function v2RoleRoster(
+  suite: Pick<VerificationV2Suite, 'auditorRegistry'>,
+  epoch: bigint,
+  role: number,
+): Promise<{ auditors: string[]; revoked: Set<string> }> {
+  const roster = sortRoster(await suite.auditorRegistry.rosterAt(epoch, role))
+  const active = await Promise.all(roster.map((auditor) => suite.auditorRegistry.canActAt(auditor, epoch, role)))
+  return {
+    auditors: roster.filter((_, index) => active[index]),
+    revoked: new Set(roster.filter((_, index) => !active[index])),
+  }
+}
+
+/** The KBF V2 and billing report sources of `epoch` (billing reads its round and events scoped to that epoch). */
 export function v2ReportSources(suite: VerificationV2Suite, epoch: bigint): V2ReportSource[] {
   const provider = suite.provider
   const kbf: V2ReportSource = {
@@ -47,7 +131,8 @@ export function v2ReportSources(suite: VerificationV2Suite, epoch: bigint): V2Re
     deploymentBlock: suite.kbf.deploymentBlock,
     provider,
     firstBlockAtOrAfter: (timestamp, floor) => firstBlock(suite, timestamp, floor),
-    queryServiceAudits: async (_agentId, _service, fromBlock, toBlock) => (await suite.kbf.queryServiceAudits({}, fromBlock, toBlock)).map(asServiceAudited),
+    queryServiceAudits: async (_agentId, _service, fromBlock, toBlock) => (await suite.kbf.queryServiceAudits({}, fromBlock, toBlock))
+      .map((event) => ({ ...asServiceAudited(event), checkFlags: event.verdict === KBF_V2_VERDICT.DIFF ? event.checks : 0 })),
     queryModelAudits: (filter, fromBlock, toBlock) => suite.kbf.queryModelAudits({
       ...(filter.model ? { modelHash: filter.model } : {}), ...(filter.auditor ? { auditor: filter.auditor } : {}),
     }, fromBlock, toBlock),
@@ -57,17 +142,28 @@ export function v2ReportSources(suite: VerificationV2Suite, epoch: bigint): V2Re
       return { verdict: status.verdict as VerifierVerdict, epoch: status.epoch }
     },
     requiredDiffReports: () => suite.kbf.requiredReports(KBF_V2_VERDICT.DIFF),
+    confirmationRoster: () => v2RoleRoster(suite, epoch, AUDITOR_ROLE.KBF),
   }
   const billing: V2ReportSource = {
     label: 'billing',
     contractAddress: suite.addresses.billingAudits,
     deploymentBlock: suite.billing.deploymentBlock,
     provider,
+    allowPriceOnly: true,
     firstBlockAtOrAfter: (timestamp, floor) => firstBlock(suite, timestamp, floor),
-    // The bits on a CLEAN or UNDETERMINED are all observe-only (the contract refuses others); they wait for their own
-    // confirmation. A FAULT waits as a DIFF does.
-    queryServiceAudits: async (_agentId, _service, fromBlock, toBlock) => (await suite.billing.queryServiceBillingAudits({}, fromBlock, toBlock))
-      .map((event) => ({ ...asServiceAudited(event), observedFlags: event.verdict === BILLING_VERDICT.FAULT ? 0 : event.faultFlags })),
+    // Split every billing report's `faultFlags` into penalizing check bits (`checkFlags`, on FAULT) and observe-only
+    // bits (`observedFlags`, on CLEAN, UNDETERMINED, and mixed FAULT alike), scoped strictly to `epoch`.
+    queryServiceAudits: async (_agentId, _service, fromBlock, toBlock) => {
+      const [events, observeMask] = await Promise.all([
+        queryBillingServiceAuditsForEpoch(suite.billing, epoch, fromBlock, toBlock),
+        billingObserveMask(suite.billing),
+      ])
+      return events.map((event) => ({
+        ...asServiceAudited(event),
+        checkFlags: event.verdict === BILLING_VERDICT.FAULT ? (event.faultFlags & ~observeMask) : 0,
+        observedFlags: event.faultFlags & observeMask,
+      }))
+    },
     queryModelAudits: (filter, fromBlock, toBlock) => suite.billing.queryBillingModelAudits({
       ...(filter.model ? { modelHash: filter.model } : {}), ...(filter.auditor ? { auditor: filter.auditor } : {}), epoch,
     }, fromBlock, toBlock),
@@ -77,6 +173,7 @@ export function v2ReportSources(suite: VerificationV2Suite, epoch: bigint): V2Re
       return { verdict: status.verdict as VerifierVerdict, epoch: status.epoch }
     },
     requiredDiffReports: () => suite.billing.requiredFaultReports(),
+    confirmationRoster: () => v2RoleRoster(suite, epoch, AUDITOR_ROLE.BILLING),
   }
   return [kbf, billing]
 }

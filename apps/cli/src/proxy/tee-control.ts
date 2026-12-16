@@ -4,6 +4,10 @@ import { join } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { teeControlFileName, type TeeSnapshot } from '@antseed/node/tee-status'
 
+export interface TeeCheckOptions {
+  minCheckedAtMs?: number
+}
+
 export class TeeControl {
   private readonly token = randomBytes(32).toString('hex')
   private file: string | undefined
@@ -36,7 +40,7 @@ export class TeeControl {
   }
 
   async handle(req: IncomingMessage, res: ServerResponse, method: string, path: string,
-    snapshot: () => TeeSnapshot, check: (peerId: string) => Promise<void>,
+    snapshot: () => TeeSnapshot, check: (peerId: string, options?: TeeCheckOptions) => Promise<void>,
     /** True when the caller already proved it is the local gateway (control secret). */
     gatewayAuthenticated = false): Promise<void> {
     const reply = (status: number, body: unknown): void => {
@@ -79,13 +83,22 @@ export class TeeControl {
         }
       } finally { clearTimeout(timer) }
       const body: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-      if (!body || typeof body !== 'object' || Array.isArray(body)
-        || Object.keys(body).length !== 1 || !('peerId' in body)
-        || typeof body.peerId !== 'string' || !/^(?:0x)?[a-f0-9]{40}$/i.test(body.peerId)) {
+      const keys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : null
+      if (!keys || !keys.includes('peerId') || keys.some((key) => key !== 'peerId' && key !== 'minCheckedAtMs')) {
         reply(400, { error: 'A known seller peerId is required' })
         return
       }
-      await check(body.peerId)
+      const parsed = body as { peerId?: unknown; minCheckedAtMs?: unknown }
+      if (typeof parsed.peerId !== 'string' || !/^(?:0x)?[a-f0-9]{40}$/i.test(parsed.peerId)) {
+        reply(400, { error: 'A known seller peerId is required' })
+        return
+      }
+      if (parsed.minCheckedAtMs !== undefined
+        && (typeof parsed.minCheckedAtMs !== 'number' || !Number.isSafeInteger(parsed.minCheckedAtMs) || parsed.minCheckedAtMs < 0)) {
+        reply(400, { error: 'minCheckedAtMs must be a non-negative integer' })
+        return
+      }
+      await check(parsed.peerId, parsed.minCheckedAtMs !== undefined ? { minCheckedAtMs: parsed.minCheckedAtMs } : undefined)
       reply(200, snapshot())
     } catch (error) {
       reply(400, { error: error instanceof Error ? error.message : 'Verification unavailable' })
