@@ -6,11 +6,15 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
-## 2026-12-16 — CLI 0.1.281
+## 2026-12-16 — CLI 0.1.281, Desktop 0.2.113
 
 ### Packages
 
 - `@antseed/cli@0.1.281`
+
+### Desktop
+
+- `@antseed/desktop@0.2.113`
 
 ### Added
 
