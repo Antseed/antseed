@@ -16,6 +16,10 @@ This project uses selective package publishing. Each release entry lists the pub
 - Website: the March 2026 blog post on private AI infrastructure no longer calls Antseed censorship-resistant, a claim Antseed does not make.
 - Website: the /coding hero and FAQ and the /agents lead and description say the best available price, replacing price superlatives the rules ban.
 
+### Fixed
+
+- Gateway: the low-credits alert counts a workspace's credits plus the USDC still in its wallet. Credits are capped at the wallet's credit limit, so after a large top-up the alert fired, and repeated, while most of the funds waited in the wallet to be swept in. Alerts now also report `funds_usd`, and `suggested_topup_usd` counts the wallet.
+
 ## 2026-12-12 — CLI 0.1.280, Node 0.2.205, Desktop 0.2.112
 
 ### Packages
