@@ -141,17 +141,23 @@ function transformErrorResponse(
   };
 }
 
-/** The Messages API's error type for an HTTP status, as it answers one itself. */
+/**
+ * The Messages API's error type for an HTTP status, as it answers one itself. It may give
+ * `invalid_request_error` for a 4xx status it names no type for.
+ */
 function anthropicErrorType(statusCode: number): string {
   switch (statusCode) {
     case 400: return 'invalid_request_error';
     case 401: return 'authentication_error';
+    case 402: return 'billing_error';
     case 403: return 'permission_error';
     case 404: return 'not_found_error';
+    case 409: return 'conflict_error';
     case 413: return 'request_too_large';
     case 429: return 'rate_limit_error';
+    case 504: return 'timeout_error';
     case 529: return 'overloaded_error';
-    default: return 'api_error';
+    default: return statusCode >= 400 && statusCode < 500 ? 'invalid_request_error' : 'api_error';
   }
 }
 
