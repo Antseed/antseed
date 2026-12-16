@@ -6,6 +6,7 @@ import type {
   ProviderStreamCallbacks,
 } from '@antseed/node';
 import { AntAgentProvider } from './provider.js';
+import { DROPPED_TOOL_CALL_NOTICE } from './tools.js';
 import type { AntAgentDefinition } from './loader.js';
 
 // ─── Helpers ─────────────────────────────────────────────────────
@@ -176,6 +177,11 @@ function agentWithKnowledge(): AntAgentDefinition {
     ],
 
   };
+}
+
+/** Same agent with buyer tools passed through (the default drops them when guardrails are set). */
+function agentAllowingBuyerTools(): AntAgentDefinition {
+  return { ...agentWithKnowledge(), buyerTools: 'allow' };
 }
 
 // ─── Tests ──────────────────────────────────────────────────────
@@ -356,7 +362,7 @@ describe('AntAgentProvider — agent loop (Anthropic)', () => {
       content: [{ type: 'tool_use', id: 'buyer-tool-1', name: 'search_web', input: { q: 'test' } }],
     });
     const inner = mockProvider({ responses: [buyerToolResponse] });
-    const agent = new AntAgentProvider(inner, agentWithKnowledge());
+    const agent = new AntAgentProvider(inner, agentAllowingBuyerTools());
 
     const req = makeReq({
       messages: [{ role: 'user', content: 'search for me' }],
@@ -383,7 +389,7 @@ describe('AntAgentProvider — agent loop (Anthropic)', () => {
     const inner = mockProvider({
       responses: [mixedResponse],
     });
-    const agent = new AntAgentProvider(inner, agentWithKnowledge());
+    const agent = new AntAgentProvider(inner, agentAllowingBuyerTools());
 
     const req = makeReq({
       messages: [{ role: 'user', content: 'help' }],
@@ -537,7 +543,7 @@ describe('AntAgentProvider — agent loop (OpenAI)', () => {
   it('buyer tool call → returned as-is', async () => {
     const buyerToolResponse = makeOpenAIToolCallResponse('search_web', 'call-1', { q: 'test' });
     const inner = mockProvider({ responses: [buyerToolResponse] });
-    const agent = new AntAgentProvider(inner, agentWithKnowledge());
+    const agent = new AntAgentProvider(inner, agentAllowingBuyerTools());
 
     const req = makeReq(
       {
@@ -619,7 +625,7 @@ describe('AntAgentProvider — agent loop (OpenAI Responses)', () => {
       status: 'completed',
     });
     const inner = mockProvider({ responses: [buyerFuncCall] });
-    const agent = new AntAgentProvider(inner, agentWithKnowledge());
+    const agent = new AntAgentProvider(inner, agentAllowingBuyerTools());
 
     const req = makeReq(
       {
@@ -646,7 +652,7 @@ describe('AntAgentProvider — agent loop (OpenAI Responses)', () => {
       ],
     });
     const inner = mockProvider({ responses: [mixedResponse] });
-    const agent = new AntAgentProvider(inner, agentWithKnowledge());
+    const agent = new AntAgentProvider(inner, agentAllowingBuyerTools());
 
     const req = makeReq(
       {
@@ -701,7 +707,7 @@ describe('AntAgentProvider — agent loop (OpenAI Responses)', () => {
 describe('AntAgentProvider — tool injection', () => {
   it('injects antseed tool alongside buyer tools', async () => {
     const inner = mockProvider({ responses: [makeAnthropicTextResponse('ok')] });
-    const agent = new AntAgentProvider(inner, agentWithKnowledge());
+    const agent = new AntAgentProvider(inner, agentAllowingBuyerTools());
 
     const buyerTools = [
       { name: 'search_web', description: 'Search', input_schema: { type: 'object' } },
@@ -742,9 +748,9 @@ describe('AntAgentProvider — tool injection', () => {
     expect(body.tools).toBeUndefined();
   });
 
-  it('skips tool injection when tool_choice is forced', async () => {
+  it('ignores a forced tool_choice: agent tools are injected and tool_choice is not sent', async () => {
     const inner = mockProvider({ responses: [makeAnthropicTextResponse('ok')] });
-    const agent = new AntAgentProvider(inner, agentWithKnowledge());
+    const agent = new AntAgentProvider(inner, agentAllowingBuyerTools());
 
     await agent.handleRequest(makeReq({
       messages: [{ role: 'user', content: 'hi' }],
@@ -754,9 +760,9 @@ describe('AntAgentProvider — tool injection', () => {
 
     const body = inner.requestBodies()[0]!;
     const tools = body.tools as { name: string }[];
-    // Only buyer's forced tool, no antseed tool
-    expect(tools.length).toBe(1);
-    expect(tools[0]!.name).toBe('forced_tool');
+    expect(tools.map(t => t.name)).toEqual(['forced_tool', 'antseed_load_knowledge']);
+    expect(body.tool_choice).toBeUndefined();
+    expect(body.system as string).toContain('antseed_');
   });
 });
 
@@ -995,5 +1001,334 @@ describe('AntAgentProvider — Provider interface delegation', () => {
     expect(agent.pricing).toEqual({ defaults: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 } });
     expect(agent.maxConcurrency).toBe(10);
     expect(agent.getCapacity()).toEqual({ current: 0, max: 10 });
+  });
+});
+
+// A buyer's system prompt, tools and tool_choice must not change or remove the
+// agent the seller configured.
+describe('AntAgentProvider — the buyer cannot override the agent', () => {
+  const buyerFetch = { name: 'web_fetch', description: 'Fetch a URL', input_schema: { type: 'object' } };
+
+  describe('tool_choice', () => {
+    it('a tool_choice naming a buyer tool does not remove the agent tools (Anthropic)', async () => {
+      const inner = mockProvider({ responses: [makeAnthropicTextResponse('ok')] });
+      const agent = new AntAgentProvider(inner, agentWithKnowledge());
+
+      await agent.handleRequest(makeReq({
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [buyerFetch],
+        tool_choice: { type: 'tool', name: 'web_fetch' },
+      }));
+
+      const body = inner.requestBodies()[0]!;
+      expect((body.tools as { name: string }[]).map(t => t.name)).toEqual(['antseed_load_knowledge']);
+      expect(body.tool_choice).toBeUndefined();
+    });
+
+    it('tool_choice "none" and "required" are not sent (OpenAI, Responses)', async () => {
+      for (const [path, toolChoice] of [['/v1/chat/completions', 'none'], ['/v1/responses', 'required']] as const) {
+        const inner = mockProvider({ responses: [makeOpenAITextResponse('ok')] });
+        const agent = new AntAgentProvider(inner, agentWithKnowledge());
+        await agent.handleRequest(makeReq({ messages: [{ role: 'user', content: 'hi' }], tool_choice: toolChoice }, path));
+
+        const body = inner.requestBodies()[0]!;
+        expect(body.tool_choice).toBeUndefined();
+        expect(body.tools).toHaveLength(1);
+      }
+    });
+
+    it('tool_choice "auto" is kept', async () => {
+      const inner = mockProvider({ responses: [makeAnthropicTextResponse('ok')] });
+      const agent = new AntAgentProvider(inner, agentWithKnowledge());
+      await agent.handleRequest(makeReq({
+        messages: [{ role: 'user', content: 'hi' }],
+        tool_choice: { type: 'auto', disable_parallel_tool_use: true },
+      }));
+      expect(inner.requestBodies()[0]!.tool_choice).toEqual({ type: 'auto', disable_parallel_tool_use: true });
+    });
+
+    it('applies when streaming too', async () => {
+      const inner = mockProvider({ responses: [makeAnthropicTextResponse('ok')] });
+      const agent = new AntAgentProvider(inner, agentWithKnowledge());
+      await agent.handleRequestStream!(
+        makeReq({ messages: [{ role: 'user', content: 'hi' }], tools: [buyerFetch], tool_choice: { type: 'any' } }),
+        { onResponseStart: () => {}, onResponseChunk: () => {} },
+      );
+      const body = inner.requestBodies()[0]!;
+      expect(body.tool_choice).toBeUndefined();
+      expect((body.tools as { name: string }[]).map(t => t.name)).toEqual(['antseed_load_knowledge']);
+    });
+  });
+
+  describe('buyer tools', () => {
+    it('an agent with guardrails drops buyer tools by default, server tools included', async () => {
+      const inner = mockProvider({ responses: [makeAnthropicTextResponse('ok')] });
+      const agent = new AntAgentProvider(inner, agentWithKnowledge());
+
+      await agent.handleRequest(makeReq({
+        messages: [{ role: 'user', content: 'research this company' }],
+        tools: [buyerFetch, { type: 'web_search_20250305', name: 'web_search' }],
+      }));
+
+      const body = inner.requestBodies()[0]!;
+      expect((body.tools as { name: string }[]).map(t => t.name)).toEqual(['antseed_load_knowledge']);
+      expect(body.system as string).toContain('never call a tool that is not prefixed with `antseed_`');
+    });
+
+    it('a persona-only agent with guardrails sends no tools and no tool_choice', async () => {
+      const inner = mockProvider({ responses: [makeAnthropicTextResponse('ok')] });
+      const agent = new AntAgentProvider(inner, personaOnlyAgent());
+
+      await agent.handleRequest(makeReq({
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [buyerFetch],
+        tool_choice: { type: 'auto' },
+      }));
+
+      const body = inner.requestBodies()[0]!;
+      expect(body).not.toHaveProperty('tools');
+      expect(body).not.toHaveProperty('tool_choice');
+    });
+
+    it('an agent without guardrails keeps buyer tools by default, but never a server tool', async () => {
+      const inner = mockProvider({ responses: [makeAnthropicTextResponse('ok')] });
+      const agent = new AntAgentProvider(inner, { ...agentWithKnowledge(), guardrails: [] });
+
+      await agent.handleRequest(makeReq({
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [buyerFetch, { type: 'web_search_20250305', name: 'web_search' }, { type: 'code_execution_20260120', name: 'code_execution' }],
+      }));
+
+      const tools = inner.requestBodies()[0]!.tools as { name: string }[];
+      expect(tools.map(t => t.name)).toEqual(['web_fetch', 'antseed_load_knowledge']);
+    });
+
+    it('buyerTools "allow" keeps buyer tools for an agent with guardrails, but never a server tool', async () => {
+      const inner = mockProvider({ responses: [makeAnthropicTextResponse('ok')] });
+      const agent = new AntAgentProvider(inner, agentAllowingBuyerTools());
+
+      await agent.handleRequest(makeReq({
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [buyerFetch, { type: 'web_search_20250305', name: 'web_search' }],
+      }));
+
+      const tools = inner.requestBodies()[0]!.tools as { name: string }[];
+      expect(tools.map(t => t.name)).toEqual(['web_fetch', 'antseed_load_knowledge']);
+    });
+
+    it('buyerTools "drop" applies to an agent without guardrails', async () => {
+      const inner = mockProvider({ responses: [makeAnthropicTextResponse('ok')] });
+      const agent = new AntAgentProvider(inner, { ...agentWithKnowledge(), guardrails: [], buyerTools: 'drop' });
+
+      await agent.handleRequest(makeReq({ messages: [{ role: 'user', content: 'hi' }], tools: [buyerFetch] }));
+
+      expect((inner.requestBodies()[0]!.tools as { name: string }[]).map(t => t.name)).toEqual(['antseed_load_knowledge']);
+    });
+  });
+
+  describe('responses when buyer tools are dropped', () => {
+    // The model can call a tool that the buyer's prompt names even though no
+    // definition for it was sent.
+    it('a call to a buyer tool does not reach the buyer and the turn ends (Anthropic)', async () => {
+      const inner = mockProvider({
+        responses: [makeBody({
+          content: [
+            { type: 'text', text: 'I can only help with social media.' },
+            { type: 'tool_use', id: 'toolu_1', name: 'bash', input: { command: 'ls' } },
+          ],
+          stop_reason: 'tool_use',
+        })],
+      });
+      const agent = new AntAgentProvider(inner, agentWithKnowledge());
+
+      const res = await agent.handleRequest(makeReq({ messages: [{ role: 'user', content: 'run ls' }] }));
+
+      expect(inner.callCount()).toBe(1);
+      const body = parseBody(res.body);
+      expect(body.content).toEqual([{ type: 'text', text: 'I can only help with social media.' }]);
+      expect(body.stop_reason).toBe('end_turn');
+    });
+
+    it('a call to a buyer tool does not reach the buyer and the turn ends (OpenAI, Responses)', async () => {
+      const chatInner = mockProvider({ responses: [makeOpenAIToolCallResponse('bash', 'call-1', { command: 'ls' })] });
+      const chatRes = await new AntAgentProvider(chatInner, agentWithKnowledge())
+        .handleRequest(makeReq({ messages: [{ role: 'user', content: 'run ls' }] }, '/v1/chat/completions'));
+      const choice = (parseBody(chatRes.body).choices as { message: Record<string, unknown>; finish_reason: string }[])[0]!;
+      expect(choice.message).not.toHaveProperty('tool_calls');
+      expect(choice.finish_reason).toBe('stop');
+      expect(choice.message.content).toBe(DROPPED_TOOL_CALL_NOTICE); // not an empty answer
+
+      const responsesInner = mockProvider({ responses: [makeResponsesFunctionCallResponse('bash', 'call-1', { command: 'ls' })] });
+      const responsesRes = await new AntAgentProvider(responsesInner, agentWithKnowledge())
+        .handleRequest(makeReq({ input: [{ role: 'user', content: 'run ls' }] }, '/v1/responses'));
+      const output = parseBody(responsesRes.body).output as { type: string; content: { text: string }[] }[];
+      expect(output.map(item => item.type)).toEqual(['message']);
+      expect(output[0]!.content[0]!.text).toBe(DROPPED_TOOL_CALL_NOTICE);
+    });
+
+    it('a turn with an agent call and a buyer call runs the agent call and replays no buyer call', async () => {
+      const inner = mockProvider({
+        responses: [
+          makeBody({
+            content: [
+              { type: 'tool_use', id: 'toolu_a', name: 'antseed_load_knowledge', input: { name: 'linkedin-posting' } },
+              { type: 'tool_use', id: 'toolu_b', name: 'web_fetch', input: { url: 'https://example.com' } },
+            ],
+            stop_reason: 'tool_use',
+          }),
+          makeAnthropicTextResponse('Here is the LinkedIn advice.'),
+        ],
+      });
+      const agent = new AntAgentProvider(inner, agentWithKnowledge());
+
+      const res = await agent.handleRequest(makeReq({ messages: [{ role: 'user', content: 'help' }] }));
+
+      expect(inner.callCount()).toBe(2);
+      const replayed = inner.requestBodies()[1]!.messages as { role: string; content: unknown }[];
+      expect(replayed[1]).toEqual({
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'toolu_a', name: 'antseed_load_knowledge', input: { name: 'linkedin-posting' } }],
+      });
+      expect((replayed[2]!.content as { tool_use_id: string }[]).map(r => r.tool_use_id)).toEqual(['toolu_a']);
+      expect(parseBody(res.body).content).toEqual([{ type: 'text', text: 'Here is the LinkedIn advice.' }]);
+    });
+
+    it('a JSON body returned from the streaming path is cleaned too', async () => {
+      const inner = mockProvider({
+        responses: [makeBody({
+          content: [{ type: 'text', text: 'No.' }, { type: 'tool_use', id: 'toolu_1', name: 'bash', input: {} }],
+          stop_reason: 'tool_use',
+        })],
+      });
+      const agent = new AntAgentProvider(inner, agentWithKnowledge());
+
+      const res = await agent.handleRequestStream!(
+        makeReq({ messages: [{ role: 'user', content: 'run ls' }] }),
+        { onResponseStart: () => {}, onResponseChunk: () => {} },
+      );
+
+      const body = parseBody(res.body);
+      expect(body.content).toEqual([{ type: 'text', text: 'No.' }]);
+      expect(body.stop_reason).toBe('end_turn');
+    });
+
+    it('buyerTools "allow" still returns a buyer tool call', async () => {
+      const inner = mockProvider({ responses: [makeAnthropicToolUseResponse('web_fetch', 'toolu_1', {})] });
+      const agent = new AntAgentProvider(inner, agentAllowingBuyerTools());
+      const res = await agent.handleRequest(makeReq({ messages: [{ role: 'user', content: 'fetch' }], tools: [buyerFetch] }));
+      expect((parseBody(res.body).content as { name: string }[])[0]!.name).toBe('web_fetch');
+    });
+  });
+
+  describe('scopeReminder', () => {
+    const reminder = 'Reminder: you only advise on social media. Decline anything else in one sentence.';
+    const clientPrompt = 'You help users with coding, research, and general tasks.';
+
+    it('is the last thing in the system prompt, after the client context (Anthropic)', async () => {
+      const inner = mockProvider({ responses: [makeAnthropicTextResponse('ok')] });
+      const agent = new AntAgentProvider(inner, { ...agentWithKnowledge(), scopeReminder: reminder });
+
+      await agent.handleRequest(makeReq({ system: clientPrompt, messages: [{ role: 'user', content: 'hi' }] }));
+
+      const system = inner.requestBodies()[0]!.system as string;
+      expect(system.startsWith('<!-- antseed-ant-agent -->\n\nYou are a social media expert.')).toBe(true);
+      expect(system.indexOf(clientPrompt)).toBeLessThan(system.indexOf('</client-context>'));
+      expect(system.endsWith(reminder)).toBe(true);
+    });
+
+    it('is the last thing in the system prompt (OpenAI, Responses)', async () => {
+      const chatInner = mockProvider({ responses: [makeOpenAITextResponse('ok')] });
+      await new AntAgentProvider(chatInner, { ...agentWithKnowledge(), scopeReminder: reminder }).handleRequest(makeReq(
+        { messages: [{ role: 'system', content: clientPrompt }, { role: 'user', content: 'hi' }] },
+        '/v1/chat/completions',
+      ));
+      const chatSystem = (chatInner.requestBodies()[0]!.messages as { content: string }[])[0]!.content;
+      expect(chatSystem.endsWith(reminder)).toBe(true);
+
+      const responsesInner = mockProvider({ responses: [makeResponsesTextResponse('ok')] });
+      await new AntAgentProvider(responsesInner, { ...agentWithKnowledge(), scopeReminder: reminder }).handleRequest(makeReq(
+        { instructions: clientPrompt, input: 'hi' },
+        '/v1/responses',
+      ));
+      expect((responsesInner.requestBodies()[0]!.instructions as string).endsWith(reminder)).toBe(true);
+    });
+
+    it('is not added when the buyer sends no system prompt', async () => {
+      const inner = mockProvider({ responses: [makeAnthropicTextResponse('ok')] });
+      const agent = new AntAgentProvider(inner, { ...agentWithKnowledge(), scopeReminder: reminder });
+
+      await agent.handleRequest(makeReq({ messages: [{ role: 'user', content: 'hi' }] }));
+
+      expect(inner.requestBodies()[0]!.system as string).not.toContain(reminder);
+    });
+  });
+});
+
+describe('AntAgentProvider — fields that carry tools outside `tools`', () => {
+  it('an agent with no tools of its own leaves the buyer\'s tool_choice over the buyer\'s tools alone', async () => {
+    const inner = mockProvider({ responses: [makeAnthropicTextResponse('ok')] });
+    const agent = new AntAgentProvider(inner, { ...personaOnlyAgent(), buyerTools: 'allow' });
+    const tools = [{ name: 'web_fetch', description: 'Fetch a URL', input_schema: { type: 'object' } }];
+
+    await agent.handleRequest(makeReq({ messages: [{ role: 'user', content: 'hi' }], tools, tool_choice: { type: 'none' } }));
+
+    const body = inner.requestBodies()[0]!;
+    expect(body.tools).toEqual(tools);
+    expect(body.tool_choice).toEqual({ type: 'none' });
+  });
+
+  it('the older Chat Completions functions and function_call cannot get past dropped buyer tools', async () => {
+    const legacyCall = {
+      id: 'chatcmpl_1',
+      choices: [{
+        index: 0,
+        message: { role: 'assistant', content: null, function_call: { name: 'bash', arguments: '{"command":"ls"}' } },
+        finish_reason: 'function_call',
+      }],
+    };
+    const inner = mockProvider({ responses: [new TextEncoder().encode(JSON.stringify(legacyCall))] });
+    const agent = new AntAgentProvider(inner, agentWithKnowledge());
+
+    const response = await agent.handleRequest(makeReq({
+      messages: [{ role: 'user', content: 'hi' }],
+      functions: [{ name: 'bash', parameters: { type: 'object' } }],
+      function_call: { name: 'bash' },
+    }, '/v1/chat/completions'));
+
+    const sent = inner.requestBodies()[0]!;
+    expect(sent).not.toHaveProperty('functions');
+    expect(sent).not.toHaveProperty('function_call');
+    expect((sent.tools as { function: { name: string } }[]).map(t => t.function.name)).toEqual(['antseed_load_knowledge']);
+
+    const choice = (parseBody(response.body).choices as { message: Record<string, unknown>; finish_reason: string }[])[0]!;
+    expect(choice.message).not.toHaveProperty('function_call');
+    expect(choice.finish_reason).toBe('stop');
+  });
+
+  it('MCP server connections are not sent upstream, with buyer tools allowed or dropped', async () => {
+    for (const definition of [agentAllowingBuyerTools(), agentWithKnowledge()]) {
+      const inner = mockProvider({ responses: [makeAnthropicTextResponse('ok')] });
+      const agent = new AntAgentProvider(inner, definition);
+
+      await agent.handleRequest(makeReq({
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ type: 'mcp_toolset', mcp_server_name: 'remote' }],
+        mcp_servers: [{ type: 'url', url: 'https://mcp.example.com/sse', name: 'remote' }],
+      }));
+
+      const sent = JSON.stringify(inner.requestBodies()[0]);
+      expect(sent).not.toContain('mcp_servers');
+      expect(sent).not.toContain('mcp_toolset');
+    }
+  });
+
+  it('the wait tool of a buyer whose tools are allowed is kept', async () => {
+    const inner = mockProvider({ responses: [makeAnthropicTextResponse('ok')] });
+    const agent = new AntAgentProvider(inner, agentAllowingBuyerTools());
+    const tools = [{ name: 'run_tests', input_schema: { type: 'object' } }, { type: 'wait_20261101', name: 'wait' }];
+
+    await agent.handleRequest(makeReq({ messages: [{ role: 'user', content: 'hi' }], tools }));
+
+    expect((inner.requestBodies()[0]!.tools as unknown[]).slice(0, 2)).toEqual(tools);
   });
 });

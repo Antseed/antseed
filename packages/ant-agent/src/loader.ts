@@ -12,6 +12,9 @@ export interface KnowledgeModule {
   content: string;
 }
 
+/** Whether the tools a buyer sends are offered to the model. */
+export type BuyerToolsMode = 'allow' | 'drop';
+
 export interface AntAgentDefinition {
   /** Agent name. */
   name: string;
@@ -25,6 +28,20 @@ export interface AntAgentDefinition {
   tools?: AntAgentTool[];
   /** Custom confidentiality prompt. Uses a built-in default when omitted. */
   confidentialityPrompt?: string;
+  /**
+   * `'drop'` removes the buyer's tools from every request and any call to them
+   * from every response; `'allow'` passes them through. Defaults to `'drop'`
+   * when the agent declares guardrails, else `'allow'`. Anthropic server tools
+   * and MCP server connections are never sent upstream either way.
+   */
+  buyerTools?: BuyerToolsMode;
+  /**
+   * Short restatement of the agent's scope, placed right after the buyer's
+   * system prompt where that prompt is wrapped as client context: Anthropic
+   * `system`, the first OpenAI `system` message, Responses `instructions`.
+   * Not added when the buyer sends none of those.
+   */
+  scopeReminder?: string;
 }
 
 /**
@@ -42,7 +59,9 @@ export interface AntAgentDefinition {
  *   "knowledge": [
  *     { "name": "linkedin-posting", "description": "Creating LinkedIn posts", "file": "./knowledge/linkedin.md" },
  *     { "name": "x-threads", "description": "Writing X threads", "file": "./knowledge/x-threads.md" }
- *   ]
+ *   ],
+ *   "buyerTools": "drop",
+ *   "scopeReminder": "Reminder: you only advise on social media."
  * }
  * ```
  */
@@ -53,6 +72,8 @@ interface AgentManifest {
   knowledge?: { name: string; description: string; file: string }[];
   tools?: { name: string; description: string; parameters?: Record<string, unknown>; execute: string }[];
   confidentialityPrompt?: string;
+  buyerTools?: string;
+  scopeReminder?: string;
 }
 
 /**
@@ -124,6 +145,13 @@ export async function loadAntAgent(agentDir: string): Promise<AntAgentDefinition
     }
   }
 
+  if (manifest.buyerTools !== undefined && manifest.buyerTools !== 'allow' && manifest.buyerTools !== 'drop') {
+    throw new Error('agent.json "buyerTools" must be "allow" or "drop"');
+  }
+  if (manifest.scopeReminder !== undefined && typeof manifest.scopeReminder !== 'string') {
+    throw new Error('agent.json "scopeReminder" must be a string');
+  }
+
   return {
     name: manifest.name,
     persona,
@@ -131,5 +159,7 @@ export async function loadAntAgent(agentDir: string): Promise<AntAgentDefinition
     knowledge,
     ...(tools.length > 0 ? { tools } : {}),
     confidentialityPrompt: manifest.confidentialityPrompt,
+    ...(manifest.buyerTools !== undefined ? { buyerTools: manifest.buyerTools } : {}),
+    ...(manifest.scopeReminder?.trim() ? { scopeReminder: manifest.scopeReminder.trim() } : {}),
   };
 }

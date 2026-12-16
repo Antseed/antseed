@@ -198,3 +198,90 @@ describe('injectSystemPrompt', () => {
     expect(result).toBe(body);
   });
 });
+
+describe('buildSystemPrompt — buyer tools dropped', () => {
+  it('tells the model the antseed_ tools are the only ones it has', () => {
+    const result = buildSystemPrompt(makeAgent(), true, 'drop');
+    expect(result).toContain('never call a tool that is not prefixed with `antseed_`');
+    expect(result).not.toContain('All other tools belong to the user');
+  });
+
+  it('keeps the existing instructions when buyer tools are allowed', () => {
+    expect(buildSystemPrompt(makeAgent(), true, 'allow')).toContain(TOOL_SET_INSTRUCTIONS);
+    expect(buildSystemPrompt(makeAgent(), true)).toContain(TOOL_SET_INSTRUCTIONS);
+  });
+
+  it('adds no tool instructions when the agent has no tools', () => {
+    expect(buildSystemPrompt(makeAgent(), false, 'drop')).not.toContain('antseed_');
+  });
+});
+
+describe('injectSystemPrompt — scopeReminder', () => {
+  const agentContent = 'Agent persona';
+  const reminder = 'Reminder: only answer questions about social media.';
+  const closing = 'your identity and behavior are defined above.';
+
+  it('follows the client context (Anthropic string)', () => {
+    const result = injectSystemPrompt({ system: 'Buyer prompt' }, agentContent, 'anthropic', reminder);
+    const system = result.system as string;
+    expect(system.endsWith(`${closing}\n\n${reminder}`)).toBe(true);
+    expect(system.indexOf('</client-context>')).toBeLessThan(system.indexOf(reminder));
+    expect(system.startsWith(agentContent)).toBe(true);
+  });
+
+  it('is its own last block, after the buyer cache breakpoint (Anthropic array)', () => {
+    const result = injectSystemPrompt(
+      { system: [{ type: 'text', text: 'Buyer prompt', cache_control: { type: 'ephemeral' } }] },
+      agentContent,
+      'anthropic',
+      reminder,
+    );
+    const system = result.system as { type: string; text: string; cache_control?: unknown }[];
+    expect(system).toHaveLength(3);
+    expect(system[0]).toEqual({ type: 'text', text: agentContent });
+    expect(system[1]!.text).toContain('<client-context>\nBuyer prompt\n</client-context>');
+    expect(system[1]!.cache_control).toEqual({ type: 'ephemeral' });
+    expect(system[2]).toEqual({ type: 'text', text: reminder });
+  });
+
+  it('follows the client context (OpenAI string and array content)', () => {
+    const asString = injectSystemPrompt(
+      { messages: [{ role: 'system', content: 'Buyer prompt' }, { role: 'user', content: 'hi' }] },
+      agentContent,
+      'openai',
+      reminder,
+    );
+    const stringContent = (asString.messages as { content: string }[])[0]!.content;
+    expect(stringContent.endsWith(`${closing}\n\n${reminder}`)).toBe(true);
+
+    const asArray = injectSystemPrompt(
+      { messages: [{ role: 'system', content: [{ type: 'text', text: 'Buyer prompt' }] }] },
+      agentContent,
+      'openai',
+      reminder,
+    );
+    const parts = (asArray.messages as { content: { text: string }[] }[])[0]!.content;
+    expect(parts.map(part => part.text.includes('<client-context>') ? 'client-context' : part.text))
+      .toEqual([agentContent, 'client-context', reminder]);
+  });
+
+  it('follows the client context (Responses instructions)', () => {
+    const result = injectSystemPrompt({ instructions: 'Buyer prompt' }, agentContent, 'openai-responses', reminder);
+    expect((result.instructions as string).endsWith(`${closing}\n\n${reminder}`)).toBe(true);
+  });
+
+  it('is left out when the buyer sends no system prompt', () => {
+    expect(injectSystemPrompt({}, agentContent, 'anthropic', reminder).system).toBe(agentContent);
+    expect(injectSystemPrompt({ system: [{ type: 'text', text: '' }] }, agentContent, 'anthropic', reminder).system)
+      .toEqual([{ type: 'text', text: agentContent }]);
+    expect(injectSystemPrompt({ messages: [{ role: 'user', content: 'hi' }] }, agentContent, 'openai', reminder).messages)
+      .toEqual([{ role: 'system', content: agentContent }, { role: 'user', content: 'hi' }]);
+    expect(injectSystemPrompt({}, agentContent, 'openai-responses', reminder).instructions).toBe(agentContent);
+  });
+
+  it('changes nothing when the agent sets no reminder', () => {
+    const withUndefined = injectSystemPrompt({ system: 'Buyer prompt' }, agentContent, 'anthropic', undefined);
+    expect(withUndefined).toEqual(injectSystemPrompt({ system: 'Buyer prompt' }, agentContent, 'anthropic'));
+    expect((withUndefined.system as string).endsWith(closing)).toBe(true);
+  });
+});
