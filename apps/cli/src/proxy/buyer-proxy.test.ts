@@ -8442,6 +8442,38 @@ test('a failing native seller the policy blocks is no health error: the allowed 
   }
 })
 
+test('a healthy native seller the policy blocks does not hide an allowed native seller failing its health check', async () => {
+  const { cheap, pricier, extra } = makeSellersWithMessagesOnlyCheapRoute()
+  const failing: PeerInfo['providerServiceHealth'] = { openai: { services: { 'gpt-5': { status: 'failing', reason: 'timeout' } } } }
+  const send = async (router: unknown, headers: Record<string, string> = {}) => {
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier, extra], [cheap, pricier, extra], router, undefined, priceAndTrustPreferences)
+    ;(proxy as any)._isGatewayAuthenticated = () => true
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      attempts.push(peer.peerId)
+      return jsonResponse(request.requestId, 200, answer('{}'))
+    }
+    const res = await invokeProxy(proxy, jsonModeRequest('gpt-5', headers))
+    return { res, attempts }
+  }
+  const blockedByBuyer = { ...permissiveRouter(), allowsPeerForPolicy: (_request: unknown, peer: PeerInfo) => peer.peerId !== extra.peerId }
+  const blockedByGateway = {
+    [GATEWAY_CONTROL_HEADER]: 'secret', [ROUTING_POLICY_HEADER]: encodePolicyHeader({ allowedModels: ['gpt-5'], blockedPeerIds: [extra.peerId] }),
+  }
+  for (const [router, headers] of [[blockedByBuyer, {}], [permissiveRouter(), blockedByGateway]] as const) {
+    pricier.providerServiceHealth = failing
+    const outage = await send(router, headers)
+    assert.equal(outage.res.statusCode, SELF_HEALTH_ERROR_STATUS, outage.res.body)
+    assert.equal(JSON.parse(outage.res.body).error.code, SELLER_SELF_HEALTH_FAILING_CODE)
+    assert.deepEqual(outage.attempts, [])
+    // Once its health check passes again, the allowed native seller takes the request.
+    pricier.providerServiceHealth = undefined
+    const recovered = await send(router, headers)
+    assert.equal(recovered.res.statusCode, 200, recovered.res.body)
+    assert.deepEqual(recovered.attempts, [pricier.peerId])
+  }
+})
+
 test('a malformed falsy Messages output format answers 400 naming the field before a translated route is chosen', async () => {
   const { pricier } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([pricier], [pricier], permissiveRouter(), undefined, priceAndTrustPreferences)

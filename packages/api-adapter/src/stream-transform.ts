@@ -266,6 +266,8 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
   let rawUsage: Record<string, unknown> = {};
   let finishReason: string | null = null;
   let responseStarted = false;
+  // Visible text sent as ordinary text, before any stop reason.
+  let sentPlainText = false;
   const toolBlockIndexes = new Map<number, number>();
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
   // Thoughts of a later thinking block start on a new line, as a buffered answer joins them.
@@ -312,7 +314,12 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
     type: 'response_done',
     id: responseId,
     model: responseModel,
-    finishReason: finishReason ?? 'stop',
+    // A Responses client already holds refused prose as a finished message, as a buffered answer gives it;
+    // Chat clients still learn of the refusal from its stop.
+    finishReason: finishReason === 'refusal' && options.to === 'openai-responses'
+      && !options.structuredOutput && sentPlainText && toolCalls.size === 0
+      ? 'stop'
+      : finishReason ?? 'stop',
     usage,
     toolCalls: sortedToolCalls(toolCalls),
   });
@@ -393,7 +400,10 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
             if (held) {
               held.deltas.push(delta.text);
               held.hasText ||= delta.text.length > 0;
-            } else emitted.push({ type: 'text_delta', delta: delta.text });
+            } else {
+              sentPlainText ||= delta.text.trim().length > 0;
+              emitted.push({ type: 'text_delta', delta: delta.text });
+            }
             continue;
           }
           if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
@@ -465,6 +475,8 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
     text_delta: { sent: '' },
     refusal_delta: { sent: '' },
   };
+  // Text and refusals as they went out together, in wire order.
+  let sentInOrder = '';
   const doneItems = new Map<number, Record<string, unknown>>();
   const toolOutputIndexes = new Map<number, number>();
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
@@ -528,7 +540,6 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
             const run = state.latestRun;
             // One position is one run, even when the item id appears, disappears or changes between its deltas.
             if (run && run.outputIndex === position.outputIndex && run.contentIndex === position.contentIndex) {
-              run.text += answer.delta;
               if (!run.itemIdConflict && position.itemId !== undefined) {
                 if (run.itemId === undefined) {
                   run.itemId = position.itemId;
@@ -539,9 +550,10 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
                 }
               }
             } else {
-              state.latestRun = { ...position, startOffset: state.sent.length, text: answer.delta, itemIdConflict: false };
+              state.latestRun = { ...position, startOffset: state.sent.length, itemIdConflict: false };
             }
             state.sent += answer.delta;
+            sentInOrder += answer.delta;
             emitted.push(answer);
           }
           continue;
@@ -602,7 +614,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           emitStart(emitted);
           // Text and refusals the stream left out come from the terminal response, in its order.
           const replay = unstreamedAnswerParts(
-            completedAnswerParts(terminalOutput, response.output_text), streamed, options,
+            completedAnswerParts(terminalOutput, response.output_text), streamed, sentInOrder, options,
           );
           emitted.push(...replay.deltas);
           // Text missing before a part that already went out cannot be sent in its place: the answer is incomplete.
@@ -1339,7 +1351,7 @@ function responseError(failure: unknown): CanonicalStreamEvent {
 /** Where a streamed delta or a finished content part sits in a Responses answer. */
 type PartPosition = { itemId?: string; outputIndex?: number; contentIndex?: number };
 /** The latest run of deltas of one kind streamed at one position, and where it starts in what streamed. */
-type StreamedRun = PartPosition & { startOffset: number; text: string; itemIdConflict: boolean };
+type StreamedRun = PartPosition & { startOffset: number; itemIdConflict: boolean };
 /** Everything streamed of one kind, and the run that kind streamed last, to continue the finished part it belongs to. */
 type StreamedAnswer = { sent: string; latestRun?: StreamedRun };
 type AnswerPart = PartPosition & { type: AnswerDelta['type']; value: string };
@@ -1381,12 +1393,13 @@ const visibleLength = (value: string): number => value.replace(/\s/g, '').length
  * at one finished part, and agrees with it, continues from that part; otherwise its parts are matched in order
  * against everything streamed of their kind, so text on the wire is neither reordered nor repeated. Messages
  * shows text and refusals in one block, so there nothing new may follow the furthest part streamed of either kind.
- * JSON counts every character, whitespace too, and is joined as it is; plain text sent only now keeps its parts on
- * separate lines, as a buffered answer does.
+ * JSON is always matched in order and must equal the finished answer exactly, whitespace inside it too, apart from
+ * surrounding whitespace; plain text sent only now keeps its parts on separate lines, as a buffered answer does.
  */
 function unstreamedAnswerParts(
   parts: AnswerPart[],
   streamed: Record<AnswerDelta['type'], StreamedAnswer>,
+  sentInOrder: string,
   { to, structuredOutput }: Pick<StreamTransformInternals, 'to' | 'structuredOutput'>,
 ): { deltas: AnswerDelta[]; missingPrefix: boolean } {
   // A finished answer of only whitespace adds nothing to say.
@@ -1395,39 +1408,49 @@ function unstreamedAnswerParts(
   let missingPrefix = false;
   // The furthest finished part, of either kind, that streamed data reached.
   let lastMatched = -1;
+  const indexedParts = parts.map((part, index) => ({ part, index }));
+  // In Messages, text after a streamed refusal shares its block: a text boundary may not shift across the refusal.
+  const refusalInBlock = to === 'anthropic-messages' && streamed.refusal_delta.sent.length > 0;
   for (const type of ['text_delta', 'refusal_delta'] as const) {
-    const ofType = parts.filter((part) => part.type === type);
+    const ofType = indexedParts.filter(({ part }) => part.type === type);
+    const expected = ofType.map(({ part }) => part.value).join('');
     const { sent, latestRun: run } = streamed[type];
-    const index = run ? anchoredPartIndex(ofType, run) : -1;
+    const runText = run ? sent.slice(run.startOffset) : '';
+    // JSON, and plain text whose runs together begin the finished answer, match in order: a part boundary
+    // that moved between stream and finished answer must not repeat or drop text.
+    const jsonText = structuredOutput && type === 'text_delta';
+    const allowBoundaryShift = !(refusalInBlock && type === 'text_delta');
+    const index = run && (!allowBoundaryShift || (!jsonText && !(run.startOffset > 0 && expected.startsWith(sent))))
+      ? anchoredPartIndex(ofType, run, runText)
+      : -1;
     const anchored = ofType[index];
     if (run && anchored) {
       // The anchored part continues where its run stopped; every part after it is new.
-      ofType.slice(index).forEach((part, i) => replayed.set(part, i === 0 ? part.value.slice(run.text.length) : part.value));
-      lastMatched = Math.max(lastMatched, parts.indexOf(anchored));
-      const before = ofType.slice(0, index).map((part) => part.value).join('');
+      ofType.slice(index).forEach(({ part }, i) => replayed.set(part, i === 0 ? part.value.slice(runText.length) : part.value));
+      lastMatched = Math.max(lastMatched, anchored.index);
+      const before = ofType.slice(0, index).map(({ part }) => part.value).join('');
       if (visibleLength(sent.slice(0, run.startOffset)) < visibleLength(before)) missingPrefix = true;
     } else {
       let left = sent;
       const agrees = (streamText: string, part: AnswerPart) => streamText.startsWith(part.value) || part.value.startsWith(streamText);
-      for (const part of ofType) {
+      for (const { part, index: partIndex } of ofType) {
         // Plain text may stream with other whitespace before a part than the finished answer holds.
         const streamLeft = !agrees(left, part) && !structuredOutput && visibleLength(left) > 0 ? left.trimStart() : left;
         const matches = agrees(streamLeft, part);
         // Streamed text that differs from this part, in more than whitespace, may belong to a later part.
         if (!matches && left.trim().length > 0) continue;
-        if (matches && streamLeft.length > 0) lastMatched = Math.max(lastMatched, parts.indexOf(part));
+        if (matches && streamLeft.length > 0) lastMatched = Math.max(lastMatched, partIndex);
         replayed.set(part, matches ? part.value.slice(streamLeft.length) : part.value);
         left = matches ? streamLeft.slice(part.value.length) : '';
       }
       // Visible text streamed that no part took went out after every part of its kind that streamed before it.
       const lastOfType = ofType[ofType.length - 1];
-      if (visibleLength(left) > 0 && lastOfType) lastMatched = Math.max(lastMatched, parts.indexOf(lastOfType));
+      if (visibleLength(left) > 0 && lastOfType) lastMatched = Math.max(lastMatched, lastOfType.index);
     }
-    const delivered = sent + ofType.map((part) => replayed.get(part) ?? '').join('');
-    const expected = ofType.map((part) => part.value).join('');
+    const delivered = sent + ofType.map(({ part }) => replayed.get(part) ?? '').join('');
     if (index < 0 && visibleLength(delivered) < visibleLength(expected)) missingPrefix = true;
-    // A space missing inside JSON changes its value.
-    if (structuredOutput && delivered.trim().length < expected.trim().length) missingPrefix = true;
+    // JSON that differs from the finished answer by even one character, apart from surrounding whitespace, has another value.
+    if (jsonText && ofType.length > 0 && delivered.trim() !== expected.trim()) missingPrefix = true;
   }
   if (to === 'anthropic-messages') {
     // Anything left before the furthest part streamed would arrive after it, out of order.
@@ -1447,6 +1470,16 @@ function unstreamedAnswerParts(
       && (replayed.get(previous) ?? '').length > 0;
     return [{ type: part.type, delta: newLine ? `\n${delta}` : delta }];
   });
+  if (refusalInBlock && streamed.text_delta.sent.length > 0) {
+    // Text and refusals streamed into one Messages block must read as the finished answer in its order:
+    // JSON apart from surrounding whitespace, plain text apart from any whitespace.
+    const wireDelivered = sentInOrder + deltas.map((d) => d.delta).join('');
+    const wireExpected = parts.map((p) => p.value).join('');
+    const wireMatches = structuredOutput
+      ? wireDelivered.trim() === wireExpected.trim()
+      : wireDelivered.replace(/\s/g, '') === wireExpected.replace(/\s/g, '');
+    if (!wireMatches) missingPrefix = true;
+  }
   return { deltas, missingPrefix };
 }
 
@@ -1454,18 +1487,18 @@ function unstreamedAnswerParts(
  * The one finished part a streamed run sits at, if it agrees; else -1. A part with the run's item id and content
  * index decides alone; only without one does the output and content index place the run.
  */
-function anchoredPartIndex(parts: AnswerPart[], run: StreamedRun): number {
+function anchoredPartIndex(parts: ReadonlyArray<{ part: AnswerPart }>, run: StreamedRun, runText: string): number {
   const { contentIndex, itemId, outputIndex } = run;
   if (contentIndex === undefined) return -1;
   const at = (keep: (part: AnswerPart) => boolean) =>
-    parts.flatMap((part, index) => (part.contentIndex === contentIndex && keep(part) ? [{ index, part }] : []));
+    parts.flatMap(({ part }, index) => (part.contentIndex === contentIndex && keep(part) ? [{ index, part }] : []));
   const byId = itemId === undefined ? [] : at((part) => part.itemId === itemId);
   const matches = byId.length > 0
     ? byId
     : at((part) => outputIndex !== undefined && part.outputIndex === outputIndex
       && (itemId === undefined || part.itemId === undefined || part.itemId === itemId));
   const [match] = matches;
-  return matches.length === 1 && match && match.part.value.startsWith(run.text) ? match.index : -1;
+  return matches.length === 1 && match && match.part.value.startsWith(runText) ? match.index : -1;
 }
 
 function emitCompletedResponseOutput(

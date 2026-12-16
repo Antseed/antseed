@@ -624,15 +624,27 @@ describe('refusals', () => {
     }
   });
 
-  it('ends a Messages refusal sent as plain text, or with none, with content_filter on Chat and Responses', () => {
-    for (const texts of [[REFUSAL], []]) {
-      const messagesStream = messagesFrames(texts, 'refusal').join('');
-      const chat = stream(MESSAGES, CHAT, messagesStream).events;
-      expect([chatContent(chat), chatRefusal(chat), finishReasons(chat)]).toEqual([texts.join(''), '', ['content_filter']]);
-      const responses = stream(MESSAGES, RESPONSES, messagesStream);
-      expect(responses.events.at(-1)).toMatchObject({ type: 'response.incomplete', response: { ...filtered, output_text: texts.join('') } });
-      expect(responses.outcome).toBe('incomplete');
-    }
+  it('completes a Messages refusal streamed as plain text for Responses, as buffered, and ends it with content_filter on Chat', () => {
+    const messagesStream = messagesFrames([REFUSAL], 'refusal').join('');
+    const chat = stream(MESSAGES, CHAT, messagesStream).events;
+    expect([chatContent(chat), chatRefusal(chat), finishReasons(chat)]).toEqual([REFUSAL, '', ['content_filter']]);
+    const responses = stream(MESSAGES, RESPONSES, messagesStream);
+    const completed = { status: 'completed', output_text: REFUSAL };
+    expect(responses.events.at(-1)).toMatchObject({ type: 'response.completed', response: completed });
+    expect(responses.events.at(-1)?.response.incomplete_details ?? null).toBeNull();
+    expect(responses.events.find((event) => event.type === 'response.output_item.done')?.item)
+      .toMatchObject({ type: 'message', status: 'completed', content: [{ type: 'output_text', text: REFUSAL }] });
+    expect(responses.outcome).toBe('completed');
+    expect(answer(MESSAGES, RESPONSES, messagesBody).json).toMatchObject({ status: 'completed', output: [refusalMessage] });
+  });
+
+  it('ends a Messages refusal with no text with content_filter on Chat and Responses', () => {
+    const messagesStream = messagesFrames([], 'refusal').join('');
+    const chat = stream(MESSAGES, CHAT, messagesStream).events;
+    expect([chatContent(chat), chatRefusal(chat), finishReasons(chat)]).toEqual(['', '', ['content_filter']]);
+    const responses = stream(MESSAGES, RESPONSES, messagesStream);
+    expect(responses.events.at(-1)).toMatchObject({ type: 'response.incomplete', response: { ...filtered, output_text: '' } });
+    expect(responses.outcome).toBe('incomplete');
     const empty = { ...messagesBody, content: [] };
     expect(answer(MESSAGES, RESPONSES, empty).json).toMatchObject({ ...filtered, output: [], output_text: '' });
     expect(answer(MESSAGES, RESPONSES, empty, true).events.at(-1)).toMatchObject({ type: 'response.incomplete', response: filtered });
@@ -936,6 +948,65 @@ describe('refusals', () => {
         const deltas = ids.map((id) => atItem('A', id, 0, 0));
         const chat = replayStream([withId('msg_1', text('AA'), text('B'))], deltas);
         expect([chatContent(chat.events), chat.outcome]).toEqual(['AAB', 'completed']);
+      }
+    });
+
+    it('reconciles a part boundary the finished answer moved, and ends JSON that differs from it with an error', () => {
+      const unindexed = (value: string) => responsesEvent({ type: 'response.output_text.delta', delta: value });
+      const cases = [
+        // [finished parts, the two streamed deltas, JSON, what the client gets, whether it ends with an error]
+        [['{"s":"a', 'aa"}'], ['{"s":"aa', 'a'], true, '{"s":"aaa"}', false],
+        [['{"s":"a', 'aa"}'], ['{"s":"aa', 'a'], false, '{"s":"aaa"}', false],
+        // An earlier byte the stream sent differently, and a byte the finished answer does not hold.
+        [['{"a":"z', 'y"}'], ['{"a":"x', 'y'], true, '{"a":"xy', true],
+        [['{"s":"a', 'aa"}'], ['{"s":"aaa', 'a'], true, '{"s":"aaaa', true],
+      ] as const;
+      for (const [parts, [first, second], json, client, error] of cases) {
+        const output = [message(...parts.map(text))];
+        for (const deltas of [[at('output_text', first, 0, 0), at('output_text', second, 0, 1)], [unindexed(first), unindexed(second)]]) {
+          const chat = replayStream(output, deltas, CHAT, json);
+          expect([chatContent(chat.events), chat.outcome]).toEqual([client, error ? 'error' : 'completed']);
+          const messages = replayStream(output, deltas, MESSAGES, json);
+          expect([messagesText(messages.events), messages.outcome]).toEqual([client, error ? 'error' : 'completed']);
+        }
+      }
+    });
+
+    it('completes JSON that streamed with whitespace around it, and still ends JSON altered inside with an error', () => {
+      const unindexed = (value: string) => responsesEvent({ type: 'response.output_text.delta', delta: value });
+      const cases = [
+        // [streamed text, the finished JSON, whether it ends with an error]
+        ['{"a":1}\n', '{"a":1}', false],
+        ['\n{"a":1}', '{"a":1}', false],
+        ['{"a":"x y"}', '{"a":"x  y"}', true],
+        ['{"a":2}', '{"a":1}', true],
+        ['{"a":12}', '{"a":1}', true],
+      ] as const;
+      for (const [streamedText, finished, error] of cases) {
+        const output = [message(text(finished))];
+        for (const deltas of [[at('output_text', streamedText, 0, 0)], [unindexed(streamedText)]]) {
+          for (const to of [CHAT, MESSAGES]) {
+            const result = replayStream(output, deltas, to, true);
+            expect([to, streamedText, result.outcome]).toEqual([to, streamedText, error ? 'error' : 'completed']);
+          }
+        }
+      }
+    });
+
+    it('ends Messages with an error when a text part boundary moved across a streamed refusal', () => {
+      const unindexed = (type: 'output_text' | 'refusal', value: string) => responsesEvent({ type: `response.${type}.delta`, delta: value });
+      const output = [message(text('{"s":"aa'), refusal('No'), text('aa"}'))];
+      const indexed = [at('output_text', '{"s":"a', 0, 0), at('refusal', 'No', 0, 1), at('output_text', 'aa', 0, 2)];
+      const plain = [unindexed('output_text', '{"s":"a'), unindexed('refusal', 'No'), unindexed('output_text', 'aa')];
+      for (const json of [true, false]) {
+        for (const deltas of [indexed, plain]) {
+          const messages = replayStream(output, deltas, MESSAGES, json);
+          expect(messages.outcome).toBe('error');
+          expect(messages.events.some((event) => event.type === 'error')).toBe(true);
+          expect(messages.events.some((event) => event.type === 'message_stop')).toBe(false);
+        }
+        // A part placed by its index continues where its run stopped: the text the stream sent is not repeated.
+        expect(messagesText(replayStream(output, indexed, MESSAGES, json).events)).toBe('{"s":"aNoaa"}');
       }
     });
 

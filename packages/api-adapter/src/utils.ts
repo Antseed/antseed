@@ -730,7 +730,8 @@ export function openAIResponsesStopReason(
 }
 
 /** How a Responses answer reports a canonical finish reason: one cut at a limit is `incomplete`, with the reason.
- * A refusal it carries as a refusal part completes; one whose text went out as output text, or with none, is a content filter stop. */
+ * A refusal it carries as a refusal part completes, and so does a Messages refusal streamed as ordinary text (the stream reports
+ * that one as a stop); an empty refusal is a content filter stop. */
 export function openAIResponsesEnding(finishReason: string | null, hasRefusal = false): {
   status: 'completed' | 'incomplete';
   incomplete_details?: { reason: string };

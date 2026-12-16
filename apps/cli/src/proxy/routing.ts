@@ -10,7 +10,6 @@ import {
   type NetworkServiceOffer,
   type PeerInfo,
   type SerializedHttpRequest,
-  type ServiceHealth,
 } from '@antseed/node'
 import { canonicalModelKey } from '@antseed/node/model-identity'
 import {
@@ -296,18 +295,18 @@ export function findMissingRouteParameters(
 }
 
 /**
- * Sellers that could take the request but whose own health check announces
- * the model failing. For explaining why automatic routing found no peer.
+ * Sellers with a route that could take the request but whose own health check
+ * announces it failing. For explaining why automatic routing found no peer.
  */
-export function findFailingServiceRoutes(
+export function findFailingServicePeerIds(
   peers: PeerInfo[],
   requestProtocol: ServiceApiProtocol | null,
   requestedService: string,
   explicitProvider: string | null,
   requiredParameters: readonly string[],
   schemaProblemFor?: SchemaProblemLookup,
-): Array<{ peerId: string; serviceId: string; health: ServiceHealth }> {
-  const routes: Array<{ peerId: string; serviceId: string; health: ServiceHealth }> = []
+): Set<string> {
+  const peerIds = new Set<string>()
   for (const peer of peers) {
     // Each provider's route is its own: a healthy one without the required
     // parameters must not hide a capable one that is failing.
@@ -318,11 +317,11 @@ export function findFailingServiceRoutes(
       const health = providerServiceHealthFor(peer.providerServiceHealth, plan.provider, plan.serviceId)
       if (!isServiceHealthFailing(health)) continue
       if (findMissingRouteParameters(peer, plan, requestedService, requiredParameters).length > 0) continue
-      routes.push({ peerId: peer.peerId, serviceId: plan.serviceId, health })
+      peerIds.add(peer.peerId)
       break
     }
   }
-  return routes
+  return peerIds
 }
 
 /**

@@ -146,9 +146,10 @@ silently. This holds for a stream and for a whole answer rendered as one
 (`transformResponse` with `streamRequested`). A stop at the output or context
 limit (`length` / `max_tokens` / `model_context_window_exceeded`) or by a
 content filter stays `incomplete`, an explicit `stop_sequence` or `pause_turn`
-retains its own outcome, and a refusal stays an answer. A Messages refusal that
-reaches the client with no refusal part (streamed as ordinary text, or empty)
-ends as a content filter stop. The streaming adapter's
+retains its own outcome, and a refusal stays an answer. A Messages refusal
+streamed as ordinary text completes for Responses clients and ends with
+`content_filter` for Chat Completions clients; an empty Messages refusal ends
+as a content filter stop for both. The streaming adapter's
 `outcome()` reports the canonical terminal verdict
 (`'completed'`, `'incomplete'`, `'no_answer'`, `'error'`, `'cut_off'`, or
 `null` until the stream ends — for a Responses client `'no_answer'` ends the

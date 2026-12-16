@@ -306,23 +306,16 @@ export async function executeRouterSelection(args: {
     if (!resolved.length) throw new Error('Selected router returned no eligible recommendation')
     return resolved
   }
-  try {
-    return await attempt()
-  } catch (error) {
-    // Nothing was left to rank, or the options were refused, before any call: the cached model list is not at fault, so keep it.
-    if (error instanceof NoEligibleCandidatesError || error instanceof InvalidRouterOptionsError) throw error
-    modelsCache.invalidate(routingService)
-    // The router cannot rank any candidate: our cached model list may be stale. Refresh it and retry once; failed ranks are not charged.
-    if (error instanceof RouterCannotRankError) {
-      try {
-        return await attempt()
-      } catch (retryError) {
-        // The refreshed list is kept when the retry, too, stops before any call.
-        if (!(retryError instanceof NoEligibleCandidatesError || retryError instanceof InvalidRouterOptionsError)) modelsCache.invalidate(routingService)
-        throw retryError
-      }
+  for (let attemptNumber = 0; ; attemptNumber++) {
+    try {
+      return await attempt()
+    } catch (error) {
+      // Nothing was left to rank, or the options were refused, before any call: the cached model list is not at fault, so keep it.
+      if (error instanceof NoEligibleCandidatesError || error instanceof InvalidRouterOptionsError) throw error
+      modelsCache.invalidate(routingService)
+      // The router cannot rank any candidate: our cached model list may be stale. Refresh it and retry once; failed ranks are not charged.
+      if (attemptNumber > 0 || !(error instanceof RouterCannotRankError)) throw error
     }
-    throw error
   }
 }
 

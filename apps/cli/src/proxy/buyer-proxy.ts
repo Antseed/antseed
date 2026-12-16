@@ -124,7 +124,7 @@ import {
   type NetworkRouterEntry,
 } from './network-models.js'
 import {
-  findFailingServiceRoutes,
+  findFailingServicePeerIds,
   findMissingRouteParameters,
   createSchemaProblemLookup,
   findUnannouncedRequestParameters,
@@ -5515,7 +5515,7 @@ export class BuyerProxy {
         selection = selectModelPeers(discoveredPeers)
         plan = planRoutes(selection)
       }
-      const { candidatePeers: modelPeers, routePlanByPeerId: modelPlans } = selection
+      const { routePlanByPeerId: modelPlans } = selection
       const { candidates, verdicts, effectivePolicy, explored, selections, firstPick } = plan
       const requireVerified = effectivePolicy?.requireVerified === true
       const requireTee = effectivePolicy?.requireTee === true
@@ -5541,25 +5541,10 @@ export class BuyerProxy {
           }))
         }
         const capabilityRequired = routeRequiredParameters.length > 0
-        // Served, but the health check of every seller that could take it
-        // announces the route failing (the model, or the protocol this request
-        // needs). Only when no healthy seller could take it either: if one
-        // could and policy ruled it out, the policy answer below is the true one.
-        const healthyRouteExists = modelPeers.some((peer) => {
-          const plan = modelPlans.get(peer.peerId)
-            ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, {
-              preferFreeRoutes: freeOnly,
-              requiredParameters: routeRequiredParameters,
-            })
-          return plan?.serviceId != null
-            && findMissingRouteParameters(peer, plan, requestedService, routeRequiredParameters).length === 0
-        })
-        const reportedFailing = healthyRouteExists
-          ? []
-          : findFailingServiceRoutes(discoveredPeers, requestProtocol, requestedService, explicitProvider, routeRequiredParameters, schemaProblemFor)
-        // Only a route the buyer's and gateway's policies would take once healthy makes it worth trying again,
-        // and the health reported is that route's own: its provider and service.
-        const failingIds = new Set(reportedFailing.map(({ peerId }) => peerId))
+        // Served, but the health check of every seller that could take it announces the route failing (the model,
+        // or the protocol this request needs). Only a route the buyer's and gateway's policies would take once
+        // healthy makes it worth trying again, and the health reported is that route's own: its provider and service.
+        const failingIds = findFailingServicePeerIds(discoveredPeers, requestProtocol, requestedService, explicitProvider, routeRequiredParameters, schemaProblemFor)
         let failingRoutes: Array<{ peerId: string; serviceId: string; health: ServiceHealth }> = []
         if (failingIds.size > 0) {
           const recovered = discoveredPeers.map((peer) => (failingIds.has(peer.peerId) ? { ...peer, providerServiceHealth: undefined } : peer))
