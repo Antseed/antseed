@@ -1,12 +1,17 @@
 import { useState, type ReactNode } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useAccount, useConfig, useReadContract, useWriteContract } from 'wagmi'
 import { simulateContract } from 'wagmi/actions'
 import { formatUnits, isAddress, parseUnits } from 'viem'
 import { DEPOSITS_ABI, ERC20_ABI } from '@antseed/wallet-config/abis'
-import { Alert, Button, TextField } from '@antseed/ui'
+import { Alert, Button, TextField, useToast } from '@antseed/ui'
+import { api, errorMessage } from '../api'
+import { useConsole } from '../app/context'
 import type { ChainInfo, Wallet } from '../api/types'
 import { contractAddress } from '../lib/chain'
-import { operatorGate, useOperator, useOperatorRefresh } from '../lib/operator'
+import { operatorGate, selfWithdrawSweepNotice, useOperator, useOperatorRefresh, type OperatorState } from '../lib/operator'
+import { isOrgAdmin } from '../lib/nav'
+import { qk } from '../lib/queries'
 import { formatUsd, shortId, usdcToNumber } from '../lib/format'
 import { DEPOSITS_OPERATOR_ABI } from './operator-abi'
 import { ConnectedWallet, ConnectWalletButton as Connect } from './ConnectWallet'
@@ -89,6 +94,38 @@ function Deposit({ wallet, chain, onDone }: Props) {
 }
 
 /**
+ * A self-authorized workspace wallet withdraws into the buyer's own wallet,
+ * which auto-sweep deposits straight back. Offers org admins to turn
+ * auto-sweep off (a gateway-wide buyer setting; the buyer restarts).
+ */
+function SelfSweepNotice({ state }: { state: OperatorState | undefined }) {
+  const { viewer } = useConsole()
+  const admin = isOrgAdmin(viewer)
+  const queryClient = useQueryClient()
+  const toast = useToast()
+  const settings = useQuery({ queryKey: qk.settings, queryFn: api.settings.get, enabled: admin && state?.relation === 'self' })
+  const turnOff = useMutation({
+    mutationFn: () => api.settings.updateBuyer({ payments: { autoSweep: false } }),
+    onSuccess: ({ restartRequired, ...next }) => {
+      queryClient.setQueryData(qk.settings, next)
+      toast(restartRequired ? 'Auto-sweep is off. Restart the buyer to apply it.' : 'Auto-sweep is off. The buyer is restarting.')
+    },
+  })
+  const notice = selfWithdrawSweepNotice(state, settings.data?.buyer.payments.autoSweep, admin)
+  if (!notice) return null
+  return (
+    <p className="gc-seller-notice" role="status">
+      <span className="gc-attention" aria-hidden="true" />
+      {notice === 'turn-off'
+        ? <>Auto-sweep is on: USDC withdrawn to this wallet is deposited back into credits.{' '}
+          <Button variant="link" size="sm" disabled={turnOff.isPending} onClick={() => turnOff.mutate()}>{turnOff.isPending ? 'Turning off…' : 'Turn off auto-sweep'}</Button>
+          {turnOff.error ? <> {errorMessage(turnOff.error)}</> : null}</>
+        : <>If auto-sweep is on, USDC withdrawn to this wallet is deposited back into credits. An organization admin can turn it off in Settings.</>}
+    </p>
+  )
+}
+
+/**
  * AntseedDeposits.withdraw(buyer, amount): only the authorized wallet can
  * call it and the USDC goes to that wallet. Gated on the operator the
  * gateway reads from the chain, not on the cached balance read.
@@ -115,6 +152,7 @@ function Withdraw({ workspaceId, wallet, chain, onDone, onAuthorize }: Props) {
   return (
     <div className="gc-stack">
       <div className="gc-kv"><span>Sending to</span><code>{shortId(address)}</code><span>{formatUsd(available)} available</span></div>
+      <SelfSweepNotice state={operator.data} />
       <TextField label="Amount (USDC)" inputMode="decimal" value={amount} error={validation} onChange={(event) => setAmount(event.target.value)} />
       <TxFeedback chain={chain} runner={runner} done="Withdrawal confirmed." />
       <Button fullWidth disabled={runner.running || !amount || !!validation}

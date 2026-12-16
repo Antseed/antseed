@@ -4,7 +4,7 @@ import { seed } from '../mock/data'
 import { mockOperatorState, OPERATOR_SCENARIOS, scenarioOperator, UNKNOWN_OPERATOR } from '../mock/operator'
 import { DEPOSITS_OPERATOR_ABI } from '../wallet/operator-abi'
 import {
-  authorizeBlocker, authorizeNeedsSignInWallet, checkAuthorization, eligibleWallets, OperatorPreflightError, operatorGate, operatorTxError, operatorView, relationFor, revertErrorName, selfOperatorNotConnected,
+  authorizeBlocker, authorizeNeedsSignInWallet, checkAuthorization, eligibleWallets, OperatorPreflightError, operatorGate, operatorTxError, operatorView, relationFor, revertErrorName, selfOperatorNotConnected, selfWithdrawSweepNotice,
   type OperatorState,
 } from './operator'
 
@@ -87,6 +87,18 @@ describe('operatorGate (withdraw, claim, channel actions)', () => {
     expect(selfOperatorNotConnected(self, null)).toBe(true)
     expect(selfOperatorNotConnected(self, OTHER)).toBe(true)
     expect(selfOperatorNotConnected(state({ operator: MINE, relation: 'yours' }), OTHER)).toBe(false)
+  })
+})
+
+describe('selfWithdrawSweepNotice', () => {
+  it('warns a self-authorized withdrawal about auto-sweep: admins can turn it off, others ask one', () => {
+    const self = state({ operator: BUYER, relation: 'self' })
+    expect(selfWithdrawSweepNotice(self, true, true)).toBe('turn-off')
+    expect(selfWithdrawSweepNotice(self, false, true)).toBeNull()
+    expect(selfWithdrawSweepNotice(self, undefined, true)).toBeNull()
+    expect(selfWithdrawSweepNotice(self, undefined, false)).toBe('ask-admin')
+    expect(selfWithdrawSweepNotice(state({ operator: MINE, relation: 'yours' }), true, true)).toBeNull()
+    expect(selfWithdrawSweepNotice(undefined, true, true)).toBeNull()
   })
 })
 

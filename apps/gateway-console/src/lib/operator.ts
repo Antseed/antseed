@@ -213,6 +213,19 @@ export function operatorGate(state: OperatorState | null | undefined, connected:
   return { ok: true, operator, reason: null }
 }
 
+/**
+ * What the Withdraw form says about auto-sweep. A self-authorized workspace
+ * wallet withdraws into the buyer's own wallet, which the deposit watcher
+ * sweeps back into credits while auto-sweep is on. Org admins (who can read
+ * the setting) get a way to turn it off; anyone else is told to ask one.
+ * `autoSweep` is undefined while unknown (loading, or not readable).
+ */
+export function selfWithdrawSweepNotice(state: OperatorState | null | undefined, autoSweep: boolean | undefined, isOrgAdmin: boolean): 'turn-off' | 'ask-admin' | null {
+  if (state?.relation !== 'self') return null
+  if (!isOrgAdmin) return 'ask-admin'
+  return autoSweep === true ? 'turn-off' : null
+}
+
 export interface EligibleWallet {
   address: string
   eligibleAt: number
