@@ -3,11 +3,12 @@ import { AntseedNode } from '../src/node.js';
 import { ConnectionState } from '../src/types/connection.js';
 import {
   CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1,
+  SWEEP_EIP1271_CAPABILITY,
   type SweepRequestPayload,
 } from '../src/types/protocol.js';
 import { toPeerId } from '../src/types/peer.js';
 
-function makePayload(): SweepRequestPayload {
+function makePayload(sigBytes = 65): SweepRequestPayload {
   return {
     version: 1,
     evmChainId: 31337,
@@ -17,7 +18,7 @@ function makePayload(): SweepRequestPayload {
     validAfter: 0,
     validBefore: 2_000_000_000,
     nonce: '0x' + 'aa'.repeat(32),
-    sig3009: '0x' + 'ab'.repeat(65),
+    sig3009: '0x' + 'ab'.repeat(sigBytes),
   };
 }
 
@@ -56,6 +57,38 @@ describe('AntseedNode sweep broadcast capabilities', () => {
     expect(node.broadcastSweepRequest(makePayload())).toBe(1);
     expect(sendSweepRequest).toHaveBeenCalledTimes(1);
   });
+
+  it('only broadcasts EIP-1271 sweeps (requireEip1271 or non-65B sig) to peers advertising SWEEP_EIP1271_CAPABILITY', () => {
+    const eip1271Peer = toPeerId('a'.repeat(40));
+    const legacyRelayPeer = toPeerId('b'.repeat(40));
+    const node = new AntseedNode({ role: 'buyer' });
+    const sentPeers: string[] = [];
+
+    const internals = node as unknown as NodeInternals;
+    internals._connectionManager = {
+      getConnection: () => ({ state: ConnectionState.Open }),
+    };
+    internals._muxes = new Map([
+      [eip1271Peer, {}],
+      [legacyRelayPeer, {}],
+    ]);
+    internals._peerCapabilities = new Map([
+      [eip1271Peer, new Set([CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1, SWEEP_EIP1271_CAPABILITY])],
+      [legacyRelayPeer, new Set([CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1])],
+    ]);
+    internals._getOrCreateSweepMux = (peerId: string) => ({
+      sendSweepRequest: () => { sentPeers.push(peerId); },
+    });
+
+    // 65-byte wrapped sig with explicit requireEip1271
+    expect(node.broadcastSweepRequest(makePayload(65), { requireEip1271: true })).toBe(1);
+    expect(sentPeers).toEqual([eip1271Peer]);
+
+    // 72-byte wrapped sig automatically requires SWEEP_EIP1271_CAPABILITY even without opts
+    sentPeers.length = 0;
+    expect(node.broadcastSweepRequest(makePayload(72))).toBe(1);
+    expect(sentPeers).toEqual([eip1271Peer]);
+  });
 });
 
 type NodeInternals = {
@@ -69,7 +102,12 @@ type NodeInternals = {
  *  what the peer does when offered a sweep: a receipt status (sent async),
  *  or 'silent' to never respond. Returns the per-peer offer log. */
 function makeDispatchNode(
-  peers: Array<{ peerId: string; behavior: 'submitted' | 'confirmed' | 'rejected' | 'silent' | 'submitted-then-failed' | 'submitted-then-failed-later'; capable?: boolean }>,
+  peers: Array<{
+    peerId: string;
+    behavior: 'submitted' | 'confirmed' | 'rejected' | 'silent' | 'submitted-then-failed' | 'submitted-then-failed-later';
+    capable?: boolean;
+    capabilities?: string[];
+  }>,
 ): { node: AntseedNode; offers: string[] } {
   const node = new AntseedNode({ role: 'buyer' });
   const offers: string[] = [];
@@ -81,7 +119,7 @@ function makeDispatchNode(
   internals._muxes = new Map(peers.map((p) => [p.peerId, {}]));
   internals._peerCapabilities = new Map(peers.map((p) => [
     p.peerId,
-    new Set(p.capable === false ? [] : [CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1]),
+    new Set(p.capabilities ?? (p.capable === false ? [] : [CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1])),
   ]));
   internals._getOrCreateSweepMux = (peerId: string) => ({
     sendSweepRequest: (payload: SweepRequestPayload) => {
@@ -253,5 +291,36 @@ describe('AntseedNode sequential sweep dispatch', () => {
     const result = await node.dispatchSweepRequest(payload, { perPeerTimeoutMs: 200 });
     expect(result).toEqual({ offered: 0, accepted: false });
     expect(offers).toHaveLength(0);
+  });
+
+  it('never offers EIP-1271 sweeps to legacy relayers lacking SWEEP_EIP1271_CAPABILITY', async () => {
+    const legacy = toPeerId('a'.repeat(40));
+    const upgraded = toPeerId('b'.repeat(40));
+    const { node, offers } = makeDispatchNode([
+      { peerId: legacy, behavior: 'submitted', capabilities: [CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1] },
+      { peerId: upgraded, behavior: 'confirmed', capabilities: [CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1, SWEEP_EIP1271_CAPABILITY] },
+    ]);
+
+    const res65 = await node.dispatchSweepRequest(makePayload(65), { perPeerTimeoutMs: 200, requireEip1271: true });
+    expect(res65).toEqual({ offered: 1, accepted: true });
+    expect(offers).toEqual([upgraded]);
+
+    offers.length = 0;
+    const res72 = await node.dispatchSweepRequest(makePayload(72), { perPeerTimeoutMs: 200 });
+    expect(res72).toEqual({ offered: 1, accepted: true });
+    expect(offers).toEqual([upgraded]);
+  });
+
+  it('returns offered=0 when EIP-1271 sweep has only legacy relayers connected', async () => {
+    const legacy = toPeerId('a'.repeat(40));
+    const { node, offers } = makeDispatchNode([
+      { peerId: legacy, behavior: 'submitted', capabilities: [CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1] },
+    ]);
+
+    expect(await node.dispatchSweepRequest(makePayload(65), { perPeerTimeoutMs: 200, requireEip1271: true }))
+      .toEqual({ offered: 0, accepted: false });
+    expect(await node.dispatchSweepRequest(makePayload(72), { perPeerTimeoutMs: 200 }))
+      .toEqual({ offered: 0, accepted: false });
+    expect(offers).toEqual([]);
   });
 });

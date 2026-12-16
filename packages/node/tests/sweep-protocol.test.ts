@@ -131,4 +131,19 @@ describe('sweep codec', () => {
     expect(decoded.txHash).toBeUndefined();
     expect(decoded.reason).toBeUndefined();
   });
+
+  describe('EIP-1271 sig3009 lengths', () => {
+    it('roundtrips 65-byte, 72-byte, and 256-byte even-length hex signatures', () => {
+      for (const byteLen of [65, 72, 256]) {
+        const req: SweepRequestPayload = { ...validRequest, sig3009: '0x' + 'ab'.repeat(byteLen) };
+        expect(decodeSweepRequest(encodeSweepRequest(req))).toEqual(req);
+      }
+    });
+
+    it('rejects signatures shorter than 65 bytes, odd-length hex, or longer than 256 bytes', () => {
+      expect(() => decodeSweepRequest(encodeSweepRequest({ ...validRequest, sig3009: '0x' + 'ab'.repeat(64) }))).toThrow(/sig3009/);
+      expect(() => decodeSweepRequest(encodeSweepRequest({ ...validRequest, sig3009: '0x' + 'ab'.repeat(65) + 'c' }))).toThrow(/sig3009/);
+      expect(() => decodeSweepRequest(encodeSweepRequest({ ...validRequest, sig3009: '0x' + 'ab'.repeat(257) }))).toThrow(/sig3009/);
+    });
+  });
 });

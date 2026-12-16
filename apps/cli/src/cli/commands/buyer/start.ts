@@ -11,7 +11,7 @@ import { watchForUpdates } from '../../../update/watch.js'
 import { loadConfig } from '../../../config/loader.js'
 import { networkNodeOptions } from '../../../config/network.js'
 import { DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS } from '../../../config/defaults.js'
-import { AntseedNode, DepositRelayClient, DepositsClient, getInstance, peerRelaysSweeps, resolveChainConfig } from '@antseed/node'
+import { AntseedNode, DepositRelayClient, DepositsClient, getInstance, peerRelaysEip1271Sweeps, peerRelaysSweeps, resolveChainConfig } from '@antseed/node'
 import type { Identity, NodePaymentsConfig } from '@antseed/node'
 import { OFFICIAL_BOOTSTRAP_NODES, parseBootstrapList, toBootstrapConfig } from '@antseed/node/discovery'
 import { setupShutdownHandler } from '../../shutdown.js'
@@ -620,6 +620,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
         ...(effectiveBuyerConfig.maxVideoDownloads !== undefined ? { maxVideoDownloads: effectiveBuyerConfig.maxVideoDownloads } : {}),
         ...(verifierPolicy ? { verifier: verifierPolicy } : {}),
         ...(chainReader ? { balanceReader: chainReader } : {}),
+        usdcAddress: chainConfig.usdcContractAddress,
         ...(isSupervisedProcess()
           ? {
               onRestartRequested: async () => {
@@ -706,6 +707,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
           rpcUrl: chainConfig.rpcUrl,
           ...(chainConfig.fallbackRpcUrls ? { fallbackRpcUrls: chainConfig.fallbackRpcUrls } : {}),
           contractAddress: depositRelayAddress,
+          usdcAddress: chainConfig.usdcContractAddress,
           evmChainId: chainConfig.evmChainId,
         })
         const sharedRelayClient = constantRelayReads(newRelayClient().withProvider(sharedChainProvider(chainConfig)))
@@ -715,6 +717,10 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
           ...(shared
             ? { depositsClient: reader.reads, relayClient: sharedRelayClient, scheduler: hub }
             : { depositsClient: newDepositsClient(), relayClient: newRelayClient() }),
+          connectEip1271Relayers: async () => {
+            const relayers = (await node.discoverPeers()).filter(peerRelaysEip1271Sweeps)
+            await Promise.allSettled(relayers.slice(0, 4).map((peer) => node.connectToPeer(peer)))
+          },
           // Without auto-sweep a workspace wallet is watched only while a
           // deposit flow is open (and its linger window), never at a resting
           // cadence. The default wallet keeps its earlier behavior.
@@ -732,7 +738,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
           sessionReserveBaseUnits: reserveBaseUnits(config.payments?.maxReserveAmountUsdc),
           evmChainId: chainConfig.evmChainId,
           depositRelayAddress,
-          dispatch: (payload) => node.dispatchSweepRequest(payload),
+          dispatch: (payload, opts) => node.dispatchSweepRequest(payload, opts),
           connectRelayers: async () => {
             const relayers = (await node.discoverPeers()).filter(peerRelaysSweeps)
             await Promise.allSettled(relayers.slice(0, 4).map((peer) => node.connectToPeer(peer)))

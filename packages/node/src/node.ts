@@ -62,6 +62,7 @@ import { VerificationMux } from "./verification/verification-mux.js";
 import { DepositRelayer } from "./payments/deposit-relayer.js";
 import {
   CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1,
+  SWEEP_EIP1271_CAPABILITY,
   CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
   CONNECTION_CAPABILITY_WEBRTC_V1,
   peerSupportsCooperativeClose,
@@ -3186,7 +3187,7 @@ export class AntseedNode extends EventEmitter {
    */
   async dispatchSweepRequest(
     payload: SweepRequestPayload,
-    opts?: { perPeerTimeoutMs?: number; submitFailureGraceMs?: number },
+    opts?: { perPeerTimeoutMs?: number; submitFailureGraceMs?: number; requireEip1271?: boolean },
   ): Promise<{ offered: number; accepted: boolean }> {
     if (!this._connectionManager) {
       throw new Error('Node not started');
@@ -3196,9 +3197,12 @@ export class AntseedNode extends EventEmitter {
     const candidates: Array<{ peerId: PeerId; conn: PeerConnection }> = [];
     const skipped: Array<{ peerId: PeerId; conn: PeerConnection }> = [];
     const now = Date.now();
+    const requiredCapability = (opts?.requireEip1271 === true || payload.sig3009.length !== 132)
+      ? SWEEP_EIP1271_CAPABILITY
+      : CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1;
     for (const peerId of this._muxes.keys()) {
       const capabilities = this._peerCapabilities.get(peerId);
-      if (!capabilities?.has(CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1)) continue;
+      if (!capabilities?.has(requiredCapability)) continue;
       const conn = this._connectionManager.getConnection(peerId);
       if (!conn) continue;
       if (conn.state !== ConnectionState.Open && conn.state !== ConnectionState.Authenticated) continue;
@@ -3306,14 +3310,20 @@ export class AntseedNode extends EventEmitter {
    * Prefer {@link dispatchSweepRequest} — simultaneous broadcast makes relayers
    * race each other and losers burn gas on reverted transactions.
    */
-  broadcastSweepRequest(payload: SweepRequestPayload): number {
+  broadcastSweepRequest(
+    payload: SweepRequestPayload,
+    opts?: { requireEip1271?: boolean },
+  ): number {
     if (!this._connectionManager) {
       throw new Error('Node not started');
     }
     let sent = 0;
+    const requiredCapability = (opts?.requireEip1271 === true || payload.sig3009.length !== 132)
+      ? SWEEP_EIP1271_CAPABILITY
+      : CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1;
     for (const peerId of this._muxes.keys()) {
       const capabilities = this._peerCapabilities.get(peerId);
-      if (!capabilities?.has(CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1)) continue;
+      if (!capabilities?.has(requiredCapability)) continue;
       const conn = this._connectionManager.getConnection(peerId);
       if (!conn) continue;
       if (conn.state !== ConnectionState.Open && conn.state !== ConnectionState.Authenticated) continue;

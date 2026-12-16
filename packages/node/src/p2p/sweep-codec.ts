@@ -8,7 +8,8 @@ const MAX_PAYLOAD_SIZE = 8192; // 8KB
 
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const BYTES32_RE = /^0x[0-9a-fA-F]{64}$/;
-const SIGNATURE_RE = /^0x[0-9a-fA-F]{130}$/; // 65-byte r||s||v
+// Standard 65-byte ECDSA (r||s||v) or EIP-1271 wrapped byte payload (65-256 bytes, even-length hex).
+const SIGNATURE_RE = /^0x(?:[0-9a-fA-F]{2}){65,256}$/;
 const UINT256_DECIMAL_RE = /^[0-9]{1,78}$/;
 
 const RECEIPT_STATUSES: readonly SweepReceiptStatus[] = ['submitted', 'confirmed', 'rejected'];

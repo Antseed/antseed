@@ -1,11 +1,18 @@
-import { describe, expect, it, vi } from 'vitest';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 const debug = vi.hoisted(() => ({ log: vi.fn() }));
 vi.mock('../src/utils/debug.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../src/utils/debug.js')>(),
   debugLog: debug.log,
 }));
-import { Interface, JsonRpcProvider, Wallet } from 'ethers';
-import { DepositRelayClient } from '../src/payments/evm/deposit-relay-client.js';
+import { Interface, JsonRpcProvider, Wallet, getAddress, keccak256, makeError, toUtf8Bytes } from 'ethers';
+import {
+  DepositRelayClient,
+  EIP1271_PROBE_DIGEST,
+  checkEip3009SignerSupport,
+  parseEip7702Delegate,
+} from '../src/payments/evm/deposit-relay-client.js';
 
 const RELAY = '0x8A791620dd6260079BF849Dc5567aDC3F2FdC318';
 const BUYER = '0x1111111111111111111111111111111111111111';
@@ -215,5 +222,290 @@ describe('DepositRelayClient.estimateSweepProfit', () => {
     const estimate = await client.estimateSweepProfit(RELAYER_WALLET, SWEEP_PARAMS);
 
     expect(estimate.profitUsdc).toBeLessThan(0n);
+  });
+});
+
+const DELEGATE_ADDR = getAddress('0x3333333333333333333333333333333333333333');
+const USDC_ADDR = getAddress('0x4444444444444444444444444444444444444444');
+const DELEGATION_CODE = `0xef0100${DELEGATE_ADDR.slice(2).toLowerCase()}`;
+const PROBE_DIGEST = '0x' + 'cc'.repeat(32);
+const PROBE_SIG = '0x' + 'dd'.repeat(65);
+const EIP1271_MAGIC_WORD = '0x1626ba7e' + '0'.repeat(56);
+const EIP1271_MAGIC_64_BYTES = EIP1271_MAGIC_WORD + 'ab'.repeat(32);
+const EIP1271_INVALID_WORD = '0xffffffff' + '0'.repeat(56);
+
+function makeProbeProvider() {
+  const provider = new JsonRpcProvider('http://127.0.0.1:1', 8453, { staticNetwork: true });
+  const getCode = vi.spyOn(provider, 'getCode');
+  const call = vi.spyOn(provider, 'call');
+  return { provider, getCode, call };
+}
+
+type FakeRpcHandler = (req: { method: string; params: unknown[] }) =>
+  | { httpStatus: number; body?: string }
+  | { result: unknown }
+  | { error: { code: number; message: string; data?: string } };
+
+/**
+ * Ephemeral local JSON-RPC HTTP server so ethers' real JsonRpcProvider transport
+ * and getRpcError() mapping execute end to end (no provider.call mocks).
+ */
+async function startFakeRpcServer(handler: FakeRpcHandler): Promise<{
+  url: string;
+  requests: Array<{ method: string; params: unknown[] }>;
+  close: () => Promise<void>;
+}> {
+  const requests: Array<{ method: string; params: unknown[] }> = [];
+  const server: Server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { id: number; method: string; params?: unknown[] };
+      const entry = { method: payload.method, params: payload.params ?? [] };
+      requests.push(entry);
+      const outcome = handler(entry);
+      if ('httpStatus' in outcome) {
+        res.statusCode = outcome.httpStatus;
+        res.setHeader('content-type', 'text/plain');
+        res.end(outcome.body ?? 'Service Unavailable');
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: payload.id, ...outcome }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    requests,
+    close: () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+  };
+}
+
+describe('EIP1271_PROBE_DIGEST', () => {
+  it('matches the fixed non-spendable probe preimage', () => {
+    expect(EIP1271_PROBE_DIGEST).toBe(keccak256(toUtf8Bytes('antseed:eip1271-probe:v1')));
+  });
+});
+
+describe('parseEip7702Delegate', () => {
+  it('extracts a checksummed target address from a valid EIP-7702 designator', () => {
+    const rawAddr = '0xabcdef0123456789abcdef0123456789abcdef01';
+    expect(parseEip7702Delegate(`0xef0100${rawAddr.slice(2)}`)).toBe(getAddress(rawAddr));
+    expect(parseEip7702Delegate(`0xEF0100${rawAddr.slice(2).toUpperCase()}`)).toBe(getAddress(rawAddr));
+  });
+
+  it('returns undefined for empty code, non-7702 bytecode, or malformed designators', () => {
+    expect(parseEip7702Delegate('0x')).toBeUndefined();
+    expect(parseEip7702Delegate('')).toBeUndefined();
+    expect(parseEip7702Delegate('0x6080604052')).toBeUndefined();
+    expect(parseEip7702Delegate('0xef01001234')).toBeUndefined();
+    expect(parseEip7702Delegate(`${DELEGATION_CODE}00`)).toBeUndefined();
+  });
+});
+
+describe('checkEip3009SignerSupport', () => {
+  it('passes pure EOAs without calling isValidSignature', async () => {
+    const { provider, getCode, call } = makeProbeProvider();
+    getCode.mockResolvedValue('0x');
+
+    const result = await checkEip3009SignerSupport(provider, BUYER, PROBE_DIGEST, PROBE_SIG);
+
+    expect(result).toEqual({ supported: true, hasCode: false });
+    expect(call).not.toHaveBeenCalled();
+  });
+
+  it('passes compatible EIP-7702 delegates returning 32-byte or 64-byte magic word', async () => {
+    const { provider, getCode, call } = makeProbeProvider();
+    getCode.mockResolvedValue(DELEGATION_CODE);
+    call.mockResolvedValueOnce(EIP1271_MAGIC_WORD).mockResolvedValueOnce(EIP1271_MAGIC_64_BYTES);
+
+    expect(await checkEip3009SignerSupport(provider, BUYER, PROBE_DIGEST, PROBE_SIG, { from: USDC_ADDR }))
+      .toEqual({ supported: true, hasCode: true, delegatedTo: DELEGATE_ADDR });
+    expect(call).toHaveBeenCalledWith(expect.objectContaining({ from: USDC_ADDR, to: BUYER }));
+
+    expect(await checkEip3009SignerSupport(provider, BUYER, PROBE_DIGEST, PROBE_SIG))
+      .toEqual({ supported: true, hasCode: true, delegatedTo: DELEGATE_ADDR });
+  });
+
+  it('rejects incompatible EIP-7702 delegates returning 0xffffffff', async () => {
+    const { provider, getCode, call } = makeProbeProvider();
+    getCode.mockResolvedValue(DELEGATION_CODE);
+    call.mockResolvedValue(EIP1271_INVALID_WORD);
+
+    const result = await checkEip3009SignerSupport(provider, BUYER, PROBE_DIGEST, PROBE_SIG);
+
+    expect(result).toEqual({ supported: false, hasCode: true, delegatedTo: DELEGATE_ADDR });
+  });
+
+  it('rejects incompatible EIP-7702 delegates that revert with CALL_EXCEPTION revert data', async () => {
+    const { provider, getCode, call } = makeProbeProvider();
+    getCode.mockResolvedValue(DELEGATION_CODE);
+    call.mockRejectedValue(makeError('execution reverted', 'CALL_EXCEPTION', {
+      action: 'call',
+      data: '0x151d90fe',
+      reason: null,
+      invocation: null,
+      revert: null,
+      transaction: { to: BUYER, data: '0x1626ba7e' },
+    }));
+
+    const result = await checkEip3009SignerSupport(provider, BUYER, PROBE_DIGEST, PROBE_SIG);
+
+    expect(result).toEqual({ supported: false, hasCode: true, delegatedTo: DELEGATE_ADDR });
+  });
+
+  it('fails open on CALL_EXCEPTION with missing revert data and non-revert RPC message', async () => {
+    const { provider, getCode, call } = makeProbeProvider();
+    getCode.mockResolvedValue(DELEGATION_CODE);
+    call.mockRejectedValue(makeError('missing revert data', 'CALL_EXCEPTION', {
+      action: 'call',
+      data: null,
+      reason: null,
+      invocation: null,
+      revert: null,
+      transaction: { to: BUYER, data: '0x1626ba7e' },
+      info: { error: { code: -32000, message: 'header not found' } },
+    }));
+
+    const result = await checkEip3009SignerSupport(provider, BUYER, PROBE_DIGEST, PROBE_SIG);
+
+    expect(result).toEqual({ supported: true, hasCode: true, delegatedTo: DELEGATE_ADDR, indeterminate: true });
+  });
+
+  it.each([
+    ['empty 0x', '0x'],
+    ['unpadded 4-byte magic', '0x1626ba7e'],
+    ['dirty trailing bits in first word', '0x1626ba7e' + '0'.repeat(55) + '1'],
+    ['trailing non-hex garbage', EIP1271_MAGIC_WORD + 'zz'],
+    ['malformed hex', 'not-hex'],
+  ])('rejects EIP-7702 delegates returning %s', async (_label, raw) => {
+    const { provider, getCode, call } = makeProbeProvider();
+    getCode.mockResolvedValue(DELEGATION_CODE);
+    call.mockResolvedValue(raw);
+
+    const result = await checkEip3009SignerSupport(provider, BUYER, PROBE_DIGEST, PROBE_SIG);
+
+    expect(result).toEqual({ supported: false, hasCode: true, delegatedTo: DELEGATE_ADDR });
+  });
+
+  it('checks non-7702 smart contracts without setting delegatedTo', async () => {
+    const { provider, getCode, call } = makeProbeProvider();
+    getCode.mockResolvedValue('0x6080604052');
+    call.mockResolvedValueOnce(EIP1271_MAGIC_WORD).mockResolvedValueOnce('0x');
+
+    expect(await checkEip3009SignerSupport(provider, BUYER, PROBE_DIGEST, PROBE_SIG))
+      .toEqual({ supported: true, hasCode: true });
+    expect(await checkEip3009SignerSupport(provider, BUYER, PROBE_DIGEST, PROBE_SIG))
+      .toEqual({ supported: false, hasCode: true });
+  });
+
+  it('fails open with indeterminate=true on transient getCode RPC error', async () => {
+    const { provider, getCode, call } = makeProbeProvider();
+    getCode.mockRejectedValue(makeError('request timeout', 'TIMEOUT'));
+
+    const result = await checkEip3009SignerSupport(provider, BUYER, PROBE_DIGEST, PROBE_SIG);
+
+    expect(result).toEqual({ supported: true, hasCode: false, indeterminate: true });
+    expect(call).not.toHaveBeenCalled();
+  });
+
+  it('fails open with indeterminate=true on transient eth_call RPC error', async () => {
+    const { provider, getCode, call } = makeProbeProvider();
+    getCode.mockResolvedValue(DELEGATION_CODE);
+    call.mockRejectedValue(makeError('server response 503', 'SERVER_ERROR', { request: {} as never }));
+
+    const result = await checkEip3009SignerSupport(provider, BUYER, PROBE_DIGEST, PROBE_SIG);
+
+    expect(result).toEqual({ supported: true, hasCode: true, delegatedTo: DELEGATE_ADDR, indeterminate: true });
+  });
+});
+
+describe('checkEip3009SignerSupport over real JsonRpcProvider transport', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()!();
+    }
+  });
+
+  async function makeRealTransportClient(handler: FakeRpcHandler) {
+    const server = await startFakeRpcServer(handler);
+    const client = new DepositRelayClient({
+      rpcUrl: server.url,
+      contractAddress: RELAY,
+      evmChainId: 8453,
+      usdcAddress: USDC_ADDR,
+    });
+    cleanups.push(async () => {
+      client.provider.destroy();
+      await server.close();
+    });
+    return { client, server };
+  }
+
+  it('sends from=usdcAddress on eth_call and accepts a 64-byte magic return', async () => {
+    const { client, server } = await makeRealTransportClient(({ method }) => {
+      if (method === 'eth_getCode') return { result: DELEGATION_CODE };
+      if (method === 'eth_call') return { result: EIP1271_MAGIC_64_BYTES };
+      return { error: { code: -32601, message: `unexpected ${method}` } };
+    });
+
+    const result = await client.checkSignerSupport(BUYER, EIP1271_PROBE_DIGEST, PROBE_SIG);
+
+    expect(result).toEqual({ supported: true, hasCode: true, delegatedTo: DELEGATE_ADDR });
+    const callReq = server.requests.find((r) => r.method === 'eth_call');
+    expect(callReq).toBeDefined();
+    expect((callReq!.params[0] as { from?: string; to?: string }).from?.toLowerCase()).toBe(USDC_ADDR.toLowerCase());
+    expect((callReq!.params[0] as { to?: string }).to?.toLowerCase()).toBe(BUYER.toLowerCase());
+  });
+
+  it.each([
+    ['JSON-RPC code 3 with custom error data', { code: 3, message: 'execution reverted', data: '0x151d90fe' }],
+    ['bare execution reverted (-32000)', { code: -32000, message: 'execution reverted' }],
+    ['invalid opcode (-32000)', { code: -32000, message: 'invalid opcode: INVALID' }],
+  ])('classifies real RPC %s as supported=false', async (_label, rpcError) => {
+    const { client } = await makeRealTransportClient(({ method }) => {
+      if (method === 'eth_getCode') return { result: DELEGATION_CODE };
+      if (method === 'eth_call') return { error: rpcError };
+      return { error: { code: -32601, message: `unexpected ${method}` } };
+    });
+
+    const result = await client.checkSignerSupport(BUYER, EIP1271_PROBE_DIGEST, PROBE_SIG);
+
+    expect(result).toEqual({ supported: false, hasCode: true, delegatedTo: DELEGATE_ADDR });
+  });
+
+  it.each([
+    ['-32000 header not found', { code: -32000, message: 'header not found' }],
+    ['-32603 Internal error', { code: -32603, message: 'Internal error' }],
+    ['-32002 request timed out', { code: -32002, message: 'request timed out' }],
+    ['-32000 request reverted by proxy', { code: -32000, message: 'request reverted by proxy' }],
+    ['-32000 out of gas credits for this key', { code: -32000, message: 'out of gas credits for this key' }],
+  ])('fails open with indeterminate=true on real transient JSON-RPC error %s', async (_label, rpcError) => {
+    const { client } = await makeRealTransportClient(({ method }) => {
+      if (method === 'eth_getCode') return { result: DELEGATION_CODE };
+      if (method === 'eth_call') return { error: rpcError };
+      return { error: { code: -32601, message: `unexpected ${method}` } };
+    });
+
+    const result = await client.checkSignerSupport(BUYER, EIP1271_PROBE_DIGEST, PROBE_SIG);
+
+    expect(result).toEqual({ supported: true, hasCode: true, delegatedTo: DELEGATE_ADDR, indeterminate: true });
+  });
+
+  it('fails open with indeterminate=true on real HTTP 503 response', async () => {
+    const { client } = await makeRealTransportClient(({ method }) => {
+      if (method === 'eth_getCode') return { result: DELEGATION_CODE };
+      if (method === 'eth_call') return { httpStatus: 503, body: 'Service Unavailable' };
+      return { error: { code: -32601, message: `unexpected ${method}` } };
+    });
+
+    const result = await client.checkSignerSupport(BUYER, EIP1271_PROBE_DIGEST, PROBE_SIG);
+
+    expect(result).toEqual({ supported: true, hasCode: true, delegatedTo: DELEGATE_ADDR, indeterminate: true });
   });
 });

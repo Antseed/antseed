@@ -11,8 +11,24 @@ import {
   formatUsdc,
   parseUsdcToBaseUnits,
 } from '../../payment-utils.js'
-import { AntseedNode, buildReceiveAuthorization, makeUsdcDomain, peerRelaysSweeps } from '@antseed/node'
-import type { DepositRelayClient, DepositsClient, SweepRequestPayload, SweepReceiptPayload } from '@antseed/node'
+import {
+  AntseedNode,
+  EIP1271_PROBE_DIGEST,
+  buildReceiveAuthorization,
+  getEip1271SweepAdapter,
+  hashSweepEip3009Digest,
+  makeUsdcDomain,
+  peerRelaysEip1271Sweeps,
+  peerRelaysSweeps,
+} from '@antseed/node'
+import type {
+  DepositRelayClient,
+  DepositsClient,
+  Eip3009SignerSupportResult,
+  Identity,
+  SweepReceiptPayload,
+  SweepRequestPayload,
+} from '@antseed/node'
 import { parseBootstrapList, toBootstrapConfig } from '@antseed/node/discovery'
 import { buildBuyerBootstrapEntries } from './start.js'
 import { daemonFetch } from './daemon.js'
@@ -62,14 +78,86 @@ async function daemonBroadcast(
   return { sent: body.sent, ...(typeof body.accepted === 'boolean' ? { accepted: body.accepted } : {}) }
 }
 
+export type SweepSignatureResolution =
+  | { kind: 'standard'; sig3009: string }
+  | { kind: 'eip1271'; adapterId: string; delegatedTo: string; sig3009: string }
+  | { kind: 'unsupported'; reason: 'no-adapter' | 'wrapped-rejected'; delegatedTo?: string }
+
+/**
+ * Probe whether `payload.from` accepts raw ECDSA signatures or requires an
+ * allowlisted EIP-1271 wrapped signature using the non-spendable probe digest
+ * (so the real EIP-3009 authorization is never sent to third-party RPCs before
+ * dispatch). Fails open to `'standard'` on transient RPC errors (`indeterminate`
+ * or throw).
+ */
+export async function resolveSweepSignature(params: {
+  wallet: Identity['wallet']
+  payload: SweepRequestPayload
+  usdcAddress: string
+  checkSignerSupport: (
+    signer: string,
+    digest: string,
+    signature: string,
+    opts?: { from?: string },
+  ) => Promise<Eip3009SignerSupportResult>
+}): Promise<SweepSignatureResolution> {
+  const { wallet, payload, usdcAddress, checkSignerSupport } = params
+  const probeRawSig = wallet.signingKey.sign(EIP1271_PROBE_DIGEST).serialized
+  const support = await checkSignerSupport(
+    payload.from,
+    EIP1271_PROBE_DIGEST,
+    probeRawSig,
+    { from: usdcAddress },
+  ).catch((): Eip3009SignerSupportResult => ({ supported: true, hasCode: false, indeterminate: true }))
+  if (support.indeterminate || support.supported) {
+    return { kind: 'standard', sig3009: payload.sig3009 }
+  }
+  const adapter = support.delegatedTo ? getEip1271SweepAdapter(support.delegatedTo) : undefined
+  if (!adapter) {
+    return {
+      kind: 'unsupported',
+      reason: 'no-adapter',
+      ...(support.delegatedTo ? { delegatedTo: support.delegatedTo } : {}),
+    }
+  }
+  const probeWrappedSig = adapter.sign(wallet, EIP1271_PROBE_DIGEST, payload.evmChainId, payload.from)
+  const wrappedSupport = await checkSignerSupport(
+    payload.from,
+    EIP1271_PROBE_DIGEST,
+    probeWrappedSig,
+    { from: usdcAddress },
+  ).catch((): Eip3009SignerSupportResult => ({
+    supported: true,
+    hasCode: true,
+    ...(support.delegatedTo ? { delegatedTo: support.delegatedTo } : {}),
+    indeterminate: true,
+  }))
+  if (!wrappedSupport.indeterminate && !wrappedSupport.supported) {
+    return {
+      kind: 'unsupported',
+      reason: 'wrapped-rejected',
+      ...(support.delegatedTo ? { delegatedTo: support.delegatedTo } : {}),
+    }
+  }
+  const eip3009Digest = hashSweepEip3009Digest(payload, usdcAddress)
+  const wrappedSig = adapter.sign(wallet, eip3009Digest, payload.evmChainId, payload.from)
+  return {
+    kind: 'eip1271',
+    adapterId: adapter.id,
+    delegatedTo: support.delegatedTo!,
+    sig3009: wrappedSig,
+  }
+}
+
 /** Ask the daemon to refresh discovery and eagerly connect to a few sellers. */
-async function daemonRefreshAndConnect(port: number): Promise<void> {
+async function daemonRefreshAndConnect(port: number, requiresEip1271 = false): Promise<void> {
   await daemonFetch(port, '/_antseed/peers/refresh', { method: 'POST' }, 30_000)
   const res = await daemonFetch(port, '/_antseed/peers')
   const body = await res?.json().catch(() => null) as {
     peers?: Array<{ peerId: string; capabilities?: string[]; metadata?: { capabilities?: string[] } }>
   } | null
-  const peers = (body?.peers ?? []).filter(peerRelaysSweeps)
+  const filter = requiresEip1271 ? peerRelaysEip1271Sweeps : peerRelaysSweeps
+  const peers = (body?.peers ?? []).filter(filter)
   await Promise.allSettled(
     peers.slice(0, MAX_PEERS_TO_CONNECT).map((p) =>
       daemonFetch(port, '/_antseed/connect', {
@@ -267,21 +355,20 @@ export function registerBuyerSweepCommand(buyerCmd: Command): void {
           process.exit(1)
         }
 
-        const signSpinner = ora('Signing sweep authorization (offline)...').start()
+        const signSpinner = ora('Preparing sweep authorization...').start()
         const nowSecs = Math.floor(Date.now() / 1000)
         const validAfter = nowSecs - 60
         const validBefore = nowSecs + AUTH_VALIDITY_SECS
         // The single EIP-3009 signature, addressed to the relay contract, is
         // the consent to its immutable fixed FEE — no second signature.
-        const { message, signature: sig3009 } = await buildReceiveAuthorization(wallet, usdcDomain, {
+        const { message, signature: rawSig } = await buildReceiveAuthorization(wallet, usdcDomain, {
           to: crypto.depositRelayAddress,
           value: amount,
           validAfter: BigInt(validAfter),
           validBefore: BigInt(validBefore),
         })
-        signSpinner.succeed(`Signed sweep of ${formatUsdc(amount)} USDC (fixed fee ${formatUsdc(fee)} USDC)`)
 
-        const payload: SweepRequestPayload = {
+        const basePayload: SweepRequestPayload = {
           version: 1,
           evmChainId: crypto.evmChainId,
           relayAddress: crypto.depositRelayAddress,
@@ -290,8 +377,34 @@ export function registerBuyerSweepCommand(buyerCmd: Command): void {
           validAfter,
           validBefore,
           nonce: message.nonce,
-          sig3009,
+          sig3009: rawSig,
         }
+
+        // Probe EIP-1271 compatibility using the non-spendable probe digest;
+        // delegated wallets with a verified adapter automatically wrap the real
+        // EIP-3009 authorization without modifying the wallet.
+        const sigResolution = await resolveSweepSignature({
+          wallet,
+          payload: basePayload,
+          usdcAddress: crypto.usdcContractAddress,
+          checkSignerSupport: (signer, digest, sig, opts) => relayClient.checkSignerSupport(signer, digest, sig, opts),
+        })
+        if (sigResolution.kind === 'unsupported') {
+          signSpinner.stop()
+          const msg = sigResolution.reason === 'wrapped-rejected'
+            ? 'Error: This smart-contract wallet\'s signature configuration blocks gasless USDC sweeps.'
+            : 'Error: This smart-contract wallet blocks gasless USDC sweeps.'
+          console.error(chalk.red(msg))
+          console.error(chalk.dim('Pay from a connected wallet instead.'))
+          process.exit(1)
+        }
+        const requireEip1271 = sigResolution.kind === 'eip1271'
+        const payload: SweepRequestPayload = { ...basePayload, sig3009: sigResolution.sig3009 }
+        signSpinner.succeed(
+          sigResolution.kind === 'eip1271'
+            ? `Signed EIP-1271 (${sigResolution.adapterId}) sweep of ${formatUsdc(amount)} USDC (fixed fee ${formatUsdc(fee)} USDC)`
+            : `Signed sweep of ${formatUsdc(amount)} USDC (fixed fee ${formatUsdc(fee)} USDC)`,
+        )
 
         // Prefer the running buyer daemon: it already holds authenticated
         // seller connections, and a second node with the same identity would
@@ -304,13 +417,19 @@ export function registerBuyerSweepCommand(buyerCmd: Command): void {
 
         if (dispatchResult !== null) {
           if (dispatchResult.sent === 0) {
-            netSpinner.text = 'Daemon has no connected sweep relayers — refreshing discovery...'
-            await daemonRefreshAndConnect(proxyPort)
+            netSpinner.text = requireEip1271
+              ? 'Daemon has no connected relayers supporting EIP-1271 sweeps — refreshing discovery...'
+              : 'Daemon has no connected sweep relayers — refreshing discovery...'
+            await daemonRefreshAndConnect(proxyPort, requireEip1271)
             dispatchResult = await daemonBroadcast(proxyPort, payload) ?? { sent: 0 }
           }
           sent = dispatchResult.sent
           if (sent === 0) {
-            netSpinner.fail(chalk.red('Buyer daemon is running but could not reach any sweep relayers.'))
+            netSpinner.fail(chalk.red(
+              requireEip1271
+                ? 'Buyer daemon is running but could not reach any relayers supporting EIP-1271 smart-account sweeps.'
+                : 'Buyer daemon is running but could not reach any sweep relayers.',
+            ))
             console.log(chalk.dim('Your funds have not moved — check the daemon\'s network connectivity and retry.'))
             process.exit(1)
           }
@@ -339,9 +458,14 @@ export function registerBuyerSweepCommand(buyerCmd: Command): void {
           })
           await node.start()
 
-          const peers = (await node.discoverPeers()).filter(peerRelaysSweeps)
+          const peerFilter = requireEip1271 ? peerRelaysEip1271Sweeps : peerRelaysSweeps
+          const peers = (await node.discoverPeers()).filter(peerFilter)
           if (peers.length === 0) {
-            netSpinner.fail(chalk.red('No sweep relayers found on the network. Your funds have not moved — try again later.'))
+            netSpinner.fail(chalk.red(
+              requireEip1271
+                ? 'No relayers supporting EIP-1271 smart-account sweeps found on the network. Your funds have not moved — try again later.'
+                : 'No sweep relayers found on the network. Your funds have not moved — try again later.',
+            ))
             process.exit(1)
           }
           await Promise.allSettled(peers.slice(0, MAX_PEERS_TO_CONNECT).map((peer) => node!.connectToPeer(peer)))
@@ -353,7 +477,10 @@ export function registerBuyerSweepCommand(buyerCmd: Command): void {
           getReceipt = async () => latestReceipt
 
           netSpinner.text = 'Offering sweep request to relayers one at a time...'
-          const dispatch = await node.dispatchSweepRequest(payload)
+          const dispatch = await node.dispatchSweepRequest(
+            payload,
+            requireEip1271 ? { requireEip1271: true } : undefined,
+          )
           sent = dispatch.offered
           if (sent === 0) {
             netSpinner.fail(chalk.red('Could not reach any peers. Your funds have not moved — try again later.'))

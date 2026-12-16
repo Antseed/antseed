@@ -1,5 +1,5 @@
-import { Contract, Interface, TypedDataEncoder, getBigInt } from 'ethers';
-import type { AbstractSigner, TypedDataDomain } from 'ethers';
+import { Contract, Interface, TypedDataEncoder, getAddress, getBigInt, isError, keccak256, toUtf8Bytes } from 'ethers';
+import type { AbstractProvider, AbstractSigner, TypedDataDomain } from 'ethers';
 import { BaseEvmClient, bufferedGasLimit } from './base-evm-client.js';
 import { debugLog } from '../../utils/debug.js';
 import { formatRpcErrorForLog } from '../rpc-error-log.js';
@@ -11,6 +11,8 @@ export interface DepositRelayClientConfig {
   evmChainId?: number;
   /** Chainlink ETH/USD aggregator the profit estimate reads (chain-config `ethUsdPriceFeedAddress`). */
   ethUsdPriceFeedAddress?: string;
+  /** Optional USDC token address used as `from` for EIP-1271 signer compatibility probes. */
+  usdcAddress?: string;
 }
 
 export interface SweepParams {
@@ -55,6 +57,189 @@ export interface SweepEventConfirmation {
   authNonce: string;
 }
 
+/**
+ * Result of checking whether a buyer address can produce signatures accepted by
+ * Base USDC's EIP-3009 `receiveWithAuthorization` (which routes addresses with
+ * non-empty bytecode — including EIP-7702 delegations — through EIP-1271
+ * `isValidSignature` instead of `ecrecover`).
+ */
+export interface Eip3009SignerSupportResult {
+  supported: boolean;
+  hasCode: boolean;
+  delegatedTo?: string;
+  indeterminate?: boolean;
+}
+
+export interface CheckEip3009SignerSupportOptions {
+  /**
+   * Caller (`from`) address for the EIP-1271 `eth_call`. Pass the USDC token
+   * address so caller-allowlisting delegates see the same caller as on-chain
+   * `receiveWithAuthorization`.
+   */
+  from?: string;
+}
+
+/**
+ * Non-spendable 32-byte digest used for read-only EIP-1271 `isValidSignature`
+ * probes before funding or sweeping. Its 24-byte preimage cannot collide with
+ * an EVM transaction, EIP-191 personal message, or EIP-712 typed-data digest.
+ */
+export const EIP1271_PROBE_DIGEST = keccak256(toUtf8Bytes('antseed:eip1271-probe:v1'));
+
+const EIP7702_DESIGNATOR_RE = /^0xef0100([0-9a-f]{40})$/i;
+const EIP1271_MAGIC_VALUE = '0x1626ba7e';
+const EIP1271_MAGIC_WORD = `${EIP1271_MAGIC_VALUE}${'0'.repeat(56)}`;
+const HEX_BYTES_RE = /^0x(?:[0-9a-f]{2})+$/i;
+const EVM_REVERT_MESSAGE_RE = /\bexecution reverted\b|\breverted with\b|\binvalid opcode\b|\binvalid jump\b|\bstack (?:under|over)flow\b|\bvm execution error\b/i;
+const EIP1271_INTERFACE = new Interface([
+  'function isValidSignature(bytes32 hash, bytes signature) view returns (bytes4)',
+]);
+
+/**
+ * Extract the target address from an EIP-7702 delegation designator
+ * (`0xef0100` + 20-byte address, 48 hex chars). Returns `undefined` for empty
+ * code (`0x`) or any non-7702 contract bytecode.
+ */
+export function parseEip7702Delegate(code: string): string | undefined {
+  const match = EIP7702_DESIGNATOR_RE.exec(code);
+  if (!match) return undefined;
+  return getAddress(`0x${match[1]!.toLowerCase()}`);
+}
+
+function hasJsonRpcRevertCode(obj: unknown): boolean {
+  if (!obj || typeof obj !== 'object') return false;
+  const record = obj as Record<string, unknown>;
+  if (record.code === 3) return true;
+  if (record.error && hasJsonRpcRevertCode(record.error)) return true;
+  if (record.info && hasJsonRpcRevertCode(record.info)) return true;
+  return false;
+}
+
+function extractNestedRpcErrorMessage(obj: unknown): string | undefined {
+  if (!obj || typeof obj !== 'object') return undefined;
+  const record = obj as { error?: unknown; info?: unknown };
+  if (record.info && typeof record.info === 'object') {
+    const infoErr = (record.info as { error?: unknown }).error;
+    if (infoErr && typeof infoErr === 'object' && typeof (infoErr as { message?: unknown }).message === 'string') {
+      return (infoErr as { message: string }).message;
+    }
+  }
+  if (record.error && typeof record.error === 'object' && typeof (record.error as { message?: unknown }).message === 'string') {
+    return (record.error as { message: string }).message;
+  }
+  return undefined;
+}
+
+function matchesEvmRevertMessage(text: string): boolean {
+  // ethers uses "missing revert data" for CALL_EXCEPTIONs built from non-revert JSON-RPC errors.
+  if (/missing revert data/i.test(text)) return false;
+  return EVM_REVERT_MESSAGE_RE.test(text);
+}
+
+function isEvmCallRevert(err: unknown): boolean {
+  if (
+    isError(err, 'TIMEOUT')
+    || isError(err, 'NETWORK_ERROR')
+    || isError(err, 'SERVER_ERROR')
+    || isError(err, 'CANCELLED')
+  ) {
+    return false;
+  }
+  if (hasJsonRpcRevertCode(err)) return true;
+
+  // ethers 6 wraps EVERY eth_call JSON-RPC error (including -32000 header not found,
+  // -32603 Internal error, -32002 request timed out) as CALL_EXCEPTION. Only treat it
+  // as an on-chain revert when the node returned revert data, a decoded reason, or an
+  // explicit EVM revert/exception RPC error message.
+  if (isError(err, 'CALL_EXCEPTION')) {
+    if (typeof err.data === 'string' && err.data !== '0x' && HEX_BYTES_RE.test(err.data)) {
+      return true;
+    }
+    if (typeof err.reason === 'string' && err.reason.length > 0) {
+      return true;
+    }
+    const rpcMessage = extractNestedRpcErrorMessage(err);
+    if (rpcMessage !== undefined) {
+      return matchesEvmRevertMessage(rpcMessage);
+    }
+    const shortMessage = typeof err.shortMessage === 'string' ? err.shortMessage : '';
+    return matchesEvmRevertMessage(shortMessage);
+  }
+
+  const rpcMessage = extractNestedRpcErrorMessage(err);
+  if (rpcMessage !== undefined) {
+    return matchesEvmRevertMessage(rpcMessage);
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  return matchesEvmRevertMessage(message);
+}
+
+/**
+ * Probe whether `signerAddress` accepts a raw 65-byte ECDSA `signature` over
+ * `digest` in USDC's EIP-3009 `receiveWithAuthorization`.
+ *
+ * - Pure EOAs (`getCode === '0x'`) always pass without extra RPC calls.
+ * - Addresses with code (such as EIP-7702 delegated EOAs) are checked via an
+ *   on-chain EIP-1271 `isValidSignature(bytes32,bytes)` `eth_call` (passing
+ *   `opts.from` — typically the USDC token address — to mirror USDC's caller).
+ *   Matching Circle's `SignatureChecker`, any return of at least 32 bytes whose
+ *   first 32-byte word is `0x1626ba7e` right-padded with zeros passes; other
+ *   return values or genuine EVM reverts fail closed (`supported: false`).
+ * - Transient RPC/network/JSON-RPC errors fail open with `indeterminate: true`.
+ * - Known limitation: `eth_call` runs with `gasPrice = 0` (setting a non-zero
+ *   gas price against a zero-ETH token contract requires state overrides that
+ *   not all public RPCs support). Smart-account delegates that intentionally
+ *   accept raw hashes only off-chain when `tx.gasprice == 0` can therefore read
+ *   as `supported: true` here and still be rejected by relayer simulation.
+ */
+export async function checkEip3009SignerSupport(
+  provider: AbstractProvider,
+  signerAddress: string,
+  digest: string,
+  signature: string,
+  opts?: CheckEip3009SignerSupportOptions,
+): Promise<Eip3009SignerSupportResult> {
+  let code: string;
+  try {
+    code = await provider.getCode(signerAddress);
+  } catch {
+    return { supported: true, hasCode: false, indeterminate: true };
+  }
+  if (!code || code === '0x') {
+    return { supported: true, hasCode: false };
+  }
+
+  const delegatedTo = parseEip7702Delegate(code);
+  const base: Pick<Eip3009SignerSupportResult, 'hasCode' | 'delegatedTo'> = delegatedTo
+    ? { hasCode: true, delegatedTo }
+    : { hasCode: true };
+
+  const data = EIP1271_INTERFACE.encodeFunctionData('isValidSignature', [digest, signature]);
+  let raw: string;
+  try {
+    raw = await provider.call({
+      ...(opts?.from ? { from: opts.from } : {}),
+      to: signerAddress,
+      data,
+    });
+  } catch (err) {
+    if (isEvmCallRevert(err)) {
+      return { supported: false, ...base };
+    }
+    return { supported: true, ...base, indeterminate: true };
+  }
+
+  if (
+    typeof raw === 'string'
+    && raw.length >= 66
+    && HEX_BYTES_RE.test(raw)
+    && raw.slice(0, 66).toLowerCase() === EIP1271_MAGIC_WORD
+  ) {
+    return { supported: true, ...base };
+  }
+  return { supported: false, ...base };
+}
+
 const USD_E8 = 10n ** 8n;
 /**
  * ETH/USD when neither the caller nor a fresh Chainlink reading gives one: the fixed price the
@@ -87,10 +272,12 @@ const DEPOSIT_RELAY_INTERFACE = new Interface(DEPOSIT_RELAY_ABI);
 
 export class DepositRelayClient extends BaseEvmClient {
   private readonly _ethUsdPriceFeedAddress: string | null;
+  private readonly _usdcAddress: string | null;
 
   constructor(config: DepositRelayClientConfig) {
     super(config.rpcUrl, config.contractAddress, config.fallbackRpcUrls, config.evmChainId);
     this._ethUsdPriceFeedAddress = config.ethUsdPriceFeedAddress ?? null;
+    this._usdcAddress = config.usdcAddress ?? null;
   }
 
   // ─── Relayer Operations ────────────────────────────────────────────
@@ -282,5 +469,25 @@ export class DepositRelayClient extends BaseEvmClient {
     );
     const onChain = await usdc.getFunction('DOMAIN_SEPARATOR')() as string;
     return onChain.toLowerCase() === TypedDataEncoder.hashDomain(domain).toLowerCase();
+  }
+
+  /**
+   * Check whether `signerAddress` supports raw ECDSA signatures under USDC's
+   * EIP-3009 `receiveWithAuthorization` (handles EIP-7702 / EIP-1271 accounts).
+   */
+  async checkSignerSupport(
+    signerAddress: string,
+    digest: string,
+    signature: string,
+    opts?: CheckEip3009SignerSupportOptions,
+  ): Promise<Eip3009SignerSupportResult> {
+    const from = opts?.from ?? this._usdcAddress ?? undefined;
+    return checkEip3009SignerSupport(
+      this._provider,
+      signerAddress,
+      digest,
+      signature,
+      from !== undefined ? { from } : undefined,
+    );
   }
 }

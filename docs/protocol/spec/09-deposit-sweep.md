@@ -69,7 +69,45 @@ length, version) — payloads are untrusted peer input.
 | validAfter   | number | EIP-3009 window start, unix seconds (exclusive) |
 | validBefore  | number | EIP-3009 window end, unix seconds (exclusive) |
 | nonce        | string | EIP-3009 nonce (bytes32 hex); correlation key |
-| sig3009      | string | 65-byte buyer signature over `ReceiveWithAuthorization` |
+| sig3009      | string | Buyer signature over `ReceiveWithAuthorization` (65-byte ECDSA or 65–256 byte EIP-1271 wrapped hex) |
+
+#### EIP-1271 wrapped signatures (`payments.relays-sweeps-eip1271.v1`)
+
+Circle USDC's `receiveWithAuthorization` routes accounts with non-empty bytecode
+(including EIP-7702 delegated EOAs) through EIP-1271 `isValidSignature(bytes32,bytes)`
+instead of `ecrecover`. Some EIP-7702 delegate contracts reject raw 65-byte ECDSA
+signatures and instead validate a contract-specific wrapped EIP-712 digest (or
+prefixed byte payload).
+
+To keep gasless sweeps working without altering the buyer wallet's delegation or
+requiring ETH:
+- `sig3009` accepts even-length `0x`-prefixed hex signatures from **65 to 256 bytes**
+  (inclusive). Ordinary plain-EOA and raw-ECDSA-compatible delegated wallets continue
+  sending standard 65-byte ECDSA signatures with no capability upgrade required.
+- Before dispatching an EIP-1271 wrapped signature, the buyer **self-probes**
+  `isValidSignature(probeDigest, wrappedProbeSig)` against the non-spendable
+  `keccak256("antseed:eip1271-probe:v1")` digest via `eth_call` (with `from` set
+  to the USDC token address) to confirm the account returns the EIP-1271 magic
+  value `0x1626ba7e` (left-aligned in at least 32 bytes), keeping the real
+  spendable EIP-3009 authorization private until dispatch.
+- Relayers verify `sig3009` completely off-chain before touching RPC: first as a
+  standard 65-byte EIP-3009 signature, and otherwise against the allowlisted
+  delegate wrapper formats below. Unknown or invalid signatures are rejected
+  before simulation; valid wrapped signatures are simulated and submitted via
+  normal `sweepDeposit` transactions.
+
+Allowlisted delegate wrapper formats (where `eip3009Digest` is the EIP-712 hash
+of USDC `ReceiveWithAuthorization` and the inner ECDSA signature is canonical
+low-`s`, `0 < s <= secp256k1.n / 2`, `v ∈ {27, 28}`):
+
+- **`Biz.v1.0.0`** (`0xd2E28229f6F2C235e57de2EbC727025a1d0530fB`, **65 bytes**):
+  - EIP-712 domain: `{ name: "Biz", version: "v1.0.0", chainId: evmChainId, verifyingContract: from, salt: 0x000000000000000000000000d2e28229f6f2c235e57de2ebc727025a1d0530fb }` (delegate address left-padded to 32 bytes).
+  - Primary struct: `Biz(bytes32 msgHash)` with `msgHash = eip3009Digest`.
+  - Wire bytes (`sig3009`): 65-byte ECDSA `r || s || v` over the wrapped EIP-712 digest.
+- **`SemiModularAccount7702`** (`0x69007702764179f14F51cdce752f4f775d74E139`, **72 bytes**):
+  - EIP-712 domain: `{ chainId: evmChainId, verifyingContract: from }` (no `name`, `version`, or `salt`).
+  - Primary struct: `ReplaySafeHash(bytes32 hash)` with `hash = eip3009Digest`.
+  - Wire bytes (`sig3009`): 7-byte header `0x0000000000ff00` (5-byte `ValidationLocator` with `options = 0x00` and `FALLBACK_VALIDATION_ID = 0x00000000`, 1-byte `RESERVED_VALIDATION_DATA_INDEX = 0xff`, 1-byte `SignatureType.EOA = 0x00`) followed by the 65-byte ECDSA `r || s || v` over the wrapped EIP-712 digest.
 
 ### SweepReceipt (0xA1)
 
@@ -103,9 +141,13 @@ addressing it to the relay is complete consent — no second signature exists.
 ## Relayer behavior (sellers, opt-out)
 
 Sellers that support deposit sweeps MUST announce the peer metadata capability
-`payments.relays-sweeps.v1`. Sellers set this capability only when the relayer
-is enabled and the configured chain has a deposit relay address. Buyers MUST
-target sweep broadcasts only to peers that announce this capability.
+`payments.relays-sweeps.v1`. Sellers that also verify and relay EIP-1271 wrapped
+sweep signatures MUST additionally announce `payments.relays-sweeps-eip1271.v1`.
+Sellers set these capabilities only when the relayer is enabled and the
+configured chain has a deposit relay address. Buyers MUST target ordinary raw
+ECDSA sweep offers only to peers announcing `payments.relays-sweeps.v1`, and
+MUST target EIP-1271 wrapped sweep offers strictly to peers announcing
+`payments.relays-sweeps-eip1271.v1` (never to legacy relayers).
 
 On `SweepRequest`, in order:
 
@@ -113,7 +155,9 @@ On `SweepRequest`, in order:
    configuration — never submit to a peer-supplied contract address.
 2. Drop already-seen nonces (bounded LRU) and enforce per-peer rate limits
    (default 6/min) and a global in-flight cap (default 2).
-3. Verify the 3009 signature locally and check the validity window.
+3. Check the validity window and verify `sig3009` locally (either as a standard
+   65-byte EIP-3009 signature or against the allowlisted EIP-1271 wrapped
+   signature formats, rejecting `'invalid signature'` before any RPC call).
 4. Simulate the call (`eth_estimateGas`); reject on any revert.
 5. Accept when `FEE - estimatedGasCostUsdc >= relayer.minProfitBaseUnits`
    (default `"0"`; may be negative to relay at a loss, e.g. local testing

@@ -26,6 +26,7 @@ import {
   isRequestFreeByPrice,
   computeTrustScore,
   decodeSweepRequest,
+  verifyAnySweepSignature,
   faultAttributionOf,
   faultCodeOf,
   isModelRouteCoolingDown,
@@ -283,6 +284,8 @@ export interface BuyerProxyConfig {
   adaptiveRouting?: { random?: () => number; spreadTolerance?: number; explorationRate?: number }
   /** Verifier-SDK policy: which verifier the buyer commits to + whether it is required. */
   verifier?: VerifierPolicy
+  /** USDC token address on the active chain, used to validate EIP-3009 / EIP-1271 sweep signatures. */
+  usdcAddress?: string
   /** Loads stored buyer identities on demand; defaults to one reading `dataDir`. */
   buyerIdentities?: BuyerIdentityLoader
   /** `buyer.minPeerReputation`, so gateway policies narrow under it (also enforced by the router plugin). */
@@ -1703,6 +1706,7 @@ export class BuyerProxy {
   private _controlSecretForcedAt = 0
   private _loggedUnauthenticatedPolicy = false
   private readonly _balanceReader: BuyerBalanceReader | null
+  private readonly _usdcAddress: string | null
   private readonly _balanceCache = new ChainReadCache()
   private readonly _restartHandler: (() => void | Promise<void>) | null
   private readonly _settingOverrides: string[]
@@ -1717,6 +1721,7 @@ export class BuyerProxy {
     this._maxPricing = config.maxPricing ? { ...config.maxPricing } : null
     this._maxReserveAmountUsdc = config.maxReserveAmountUsdc ?? null
     this._balanceReader = config.balanceReader ?? null
+    this._usdcAddress = config.usdcAddress ?? null
     this._restartHandler = config.onRestartRequested ?? null
     this._restartAllowedAt = Date.now() + (config.minRestartIntervalMs ?? MIN_RESTART_INTERVAL_MS)
     this._settingOverrides = [...(config.settingOverrides ?? [])]
@@ -4190,7 +4195,19 @@ export class BuyerProxy {
       try {
         // Re-validate through the wire codec — same rules as inbound P2P frames.
         const payload = decodeSweepRequest(new Uint8Array(Buffer.concat(chunks)))
-        const { offered, accepted } = await this._node.dispatchSweepRequest(payload)
+        const usdcAddress = this._usdcAddress ?? this._depositWatcher?.usdcAddress ?? null
+        let requireEip1271 = payload.sig3009.length !== 132
+        if (usdcAddress) {
+          const sigKind = verifyAnySweepSignature(payload, usdcAddress)
+          if (sigKind === null) {
+            throw new Error('Sweep signature does not match payload.from')
+          }
+          requireEip1271 = sigKind === 'eip1271'
+        }
+        const { offered, accepted } = await this._node.dispatchSweepRequest(
+          payload,
+          requireEip1271 ? { requireEip1271: true } : undefined,
+        )
         log(`Sweep request ${payload.nonce.slice(0, 10)}... offered to ${offered} peer(s), accepted=${accepted}`)
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ ok: true, sent: offered, accepted }))
