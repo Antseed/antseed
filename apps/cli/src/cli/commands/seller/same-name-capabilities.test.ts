@@ -168,6 +168,39 @@ describe('same-name providers whose upstreams fill capabilities differently', ()
     assert.doesNotThrow(() => assertSameNameUpstreamsAgree([a, b]))
   })
 
+  it('keeps reasoning efforts both upstreams agree on when only their token limits differ', async () => {
+    const efforts = { reasoning: true, reasoningEfforts: ['low', 'high'] }
+    // Only one upstream states a window; both list the same efforts (in another order).
+    const a = makeProvider('openai', {}, (caps) => { caps.m = { ...efforts, contextWindow: 200000 } })
+    const b = makeProvider('openai', {}, (caps) => { caps.m = { reasoning: true, reasoningEfforts: ['high', 'low'] } })
+    const { warnings } = await startProviders([a, b])
+    assert.equal(warnings.length, 1)
+    assert.deepEqual(a.serviceCapabilities, { m: efforts })
+    assert.deepEqual(b.serviceCapabilities, { m: { reasoning: true, reasoningEfforts: ['high', 'low'] } })
+    assert.doesNotThrow(() => assertSameNameUpstreamsAgree([a, b]))
+  })
+
+  it('keeps token limits both upstreams agree on when only their reasoning efforts differ', async () => {
+    const configured = { m: { toolUse: true } }
+    const limits = { contextWindow: 131072, maxOutputTokens: 32768 }
+    const a = makeProvider('openai', structuredClone(configured), (caps) => { caps.m = { ...caps.m, ...limits, reasoning: true, reasoningEfforts: ['low'] } })
+    const b = makeProvider('openai', structuredClone(configured), (caps) => { caps.m = { ...caps.m, ...limits } })
+    const { warnings } = await startProviders([a, b])
+    assert.equal(warnings.length, 1)
+    for (const provider of [a, b]) assert.deepEqual(provider.serviceCapabilities, { m: { toolUse: true, ...limits } })
+    assert.doesNotThrow(() => assertSameNameUpstreamsAgree([a, b]))
+  })
+
+  it('puts back the whole entry when a field outside the filled groups differs', async () => {
+    const configured = { m: { reasoning: false } }
+    const a = makeProvider('openai', structuredClone(configured), (caps) => { caps.m = { ...caps.m, contextWindow: 8192, toolUse: true } })
+    const b = makeProvider('openai', structuredClone(configured), (caps) => { caps.m = { ...caps.m, contextWindow: 8192 } })
+    const { warnings } = await startProviders([a, b])
+    assert.equal(warnings.length, 1)
+    for (const provider of [a, b]) assert.deepEqual(provider.serviceCapabilities, configured)
+    assert.doesNotThrow(() => assertSameNameUpstreamsAgree([a, b]))
+  })
+
   it('puts back a configured window when only one upstream fills the output cap', async () => {
     const configured = { m: { contextWindow: 64000 } }
     const a = makeProvider('local-llm', structuredClone(configured), (caps) => { caps.m = { ...caps.m, maxOutputTokens: 8000 } })

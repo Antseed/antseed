@@ -27,10 +27,56 @@ function ownCapabilities(map: CapabilityMap | undefined, service: string): Servi
 }
 
 function restoreService(capabilities: CapabilityMap, before: CapabilityMap | undefined, service: string): void {
-  const prior = ownCapabilities(before, service)
-  if (prior === undefined) delete capabilities[service]
+  writeService(capabilities, service, ownCapabilities(before, service))
+}
+
+function writeService(capabilities: CapabilityMap, service: string, value: ServiceCapabilities | undefined): void {
+  if (value === undefined) delete capabilities[service]
   // Defined, not assigned, so a service named `__proto__` is an entry and not the map's prototype.
-  else Object.defineProperty(capabilities, service, { value: structuredClone(prior), writable: true, enumerable: true, configurable: true })
+  else Object.defineProperty(capabilities, service, { value: structuredClone(value), writable: true, enumerable: true, configurable: true })
+}
+
+/**
+ * The fields a fill writes, in groups an upstream reads together: one group can differ between
+ * upstreams sharing a name while the other agrees, and only the group that differs goes back.
+ */
+const FILLED_GROUPS = [
+  ['reasoning', 'reasoningEfforts'],
+  ['contextWindow', 'maxOutputTokens'],
+] as const satisfies ReadonlyArray<ReadonlyArray<keyof ServiceCapabilities>>
+const FILLED_FIELDS: ReadonlySet<string> = new Set(FILLED_GROUPS.flat())
+
+/** The entry's defined fields among `fields`, or the fields outside every group when `fields` is null. */
+function project(capabilities: ServiceCapabilities | undefined, fields: readonly string[] | null): ServiceCapabilities {
+  const out: Record<string, unknown> = {}
+  for (const [field, value] of Object.entries(capabilities ?? {})) {
+    if (value !== undefined && (fields ? fields.includes(field) : !FILLED_FIELDS.has(field))) out[field] = value
+  }
+  return out as ServiceCapabilities
+}
+
+const projectionKey = (capabilities: ServiceCapabilities | undefined, fields: readonly string[] | null): string =>
+  sameNameCapabilitiesKey(project(capabilities, fields))
+
+/**
+ * What a member announces once the groups in `restore` are back to `before`: those fields come from `before`,
+ * the rest stay as filled, and an entry left empty where `before` had none is no entry at all.
+ */
+function withGroupsRestored(
+  current: ServiceCapabilities | undefined,
+  prior: ServiceCapabilities | undefined,
+  restore: ReadonlyArray<readonly string[]>,
+): ServiceCapabilities | undefined {
+  const next: Record<string, unknown> = { ...(current ?? {}) }
+  for (const fields of restore) {
+    for (const field of fields) {
+      const value = (prior as Record<string, unknown> | undefined)?.[field]
+      if (prior && Object.hasOwn(prior, field) && value !== undefined) next[field] = structuredClone(value)
+      else delete next[field]
+    }
+  }
+  if (prior === undefined && Object.keys(next).length === 0) return undefined
+  return next as ServiceCapabilities
 }
 
 /**
@@ -39,7 +85,9 @@ function restoreService(capabilities: CapabilityMap, before: CapabilityMap | und
  * capabilities from its upstream at start (`fillCapabilities()`), and two upstreams
  * can answer differently (one publishes a list, the other fails or publishes none).
  * For each shared service whose capabilities agreed before the fill and differ after it,
- * this puts back what every provider involved had before, in place. It never
+ * this puts back, in place, what every provider involved had before for the group of
+ * fields that differs (reasoning, or token limits), keeping a group they all filled
+ * alike; when a field outside those groups differs, the whole entry goes back. It never
  * throws: an entry that can't be written (a map the plugin froze) is left as filled
  * and named in the warning, and the node's own check refuses the start if they
  * still differ.
@@ -66,12 +114,21 @@ export function restoreDivergedCapabilities(entries: readonly InitializedProvide
     const key = name.toLowerCase()
     const entry = restored.get(key) ?? { name, services: [], failed: [] }
     restored.set(key, entry)
+    const filled = (member: InitializedProvider) => ownCapabilities(member.provider.serviceCapabilities, service)
+    const agreeOn = (fields: readonly string[] | null) => new Set(members.map((member) => projectionKey(filled(member), fields))).size === 1
+    // Fields outside the groups differ: the whole entry goes back. Otherwise only the groups that differ do.
+    const restoreGroups: ReadonlyArray<readonly string[]> | null = agreeOn(null)
+      ? FILLED_GROUPS.filter((fields) => !agreeOn(fields))
+      : null
     for (const member of members) {
       const capabilities = member.provider.serviceCapabilities
-      // Only a member whose fill changed the entry is written, so one that did not fill is left untouched.
-      if (!capabilities || sameNameCapabilitiesKey(ownCapabilities(capabilities, service)) === sameNameCapabilitiesKey(ownCapabilities(member.before, service))) continue
+      const prior = ownCapabilities(member.before, service)
+      const current = ownCapabilities(capabilities, service)
+      const next = restoreGroups ? withGroupsRestored(current, prior, restoreGroups) : prior
+      // Only a member whose entry changes is written, so one that did not fill is left untouched.
+      if (!capabilities || sameNameCapabilitiesKey(current) === sameNameCapabilitiesKey(next)) continue
       try {
-        restoreService(capabilities, member.before, service)
+        writeService(capabilities, service, next)
       } catch (err) {
         // A map the plugin made read-only stays as filled; the node's start check then refuses the disagreement.
         entry.failed.push(`${service} (${err instanceof Error ? err.message : String(err)})`)

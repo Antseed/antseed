@@ -18,7 +18,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Sellers: a service named like a built-in object property (`__proto__`, `constructor`) keeps its configured token and unit price, capabilities, alias, categories, agent directory and fallback entry from config to plugin, passes the routing and same-name start checks and is served without an entry of its own, and a `constructor` service without a price of its own is billed, checked against same-name upstreams and counted as paid or free by the provider's default price.
+- Sellers: a service named like a built-in object property (`__proto__`, `constructor`) keeps its configured token and unit price, capabilities, alias, categories, agent directory and fallback entry from config to plugin, passes the routing and same-name start checks and is served without an entry of its own, and a `constructor` service without a price of its own is billed, checked against same-name upstreams and counted as paid or free by the provider's default price, in the colony pool too. A disabled `__proto__` service with a free tier no longer gives other services a free tier, a multipart request for a `constructor` service without an alias is relayed under its own name instead of failing with 502, and a Venice image edit for one without an edit model is refused before any upstream call.
 
 ## 2026-12-12 — CLI 0.1.280, Node 0.2.205, Desktop 0.2.112
 

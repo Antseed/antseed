@@ -25,6 +25,7 @@ import type { SerializedHttpRequest } from '@antseed/node';
 import type { WorkerLedger } from './ledger.js';
 import type { DeviceAttestor } from './mdm.js';
 import { splitModelPin } from './model-pins.js';
+import { ownServiceEntry } from './service-price.js';
 import { isNewRank, newRank, rankWorkers, recordOutcome, recordSpeed, type WorkerRank } from './ranking.js';
 import {
   COLONY_POOL_PROTOCOL_VERSION,
@@ -1503,7 +1504,7 @@ export class ColonyPool {
 
   /** Whether the pool prices `service` at zero, as workers read it from the welcome. */
   private isFree(service: string): boolean {
-    const price = this.opts.prices?.[service];
+    const price = ownServiceEntry(this.opts.prices, service);
     return price !== undefined && !isChargeablePrice(price);
   }
 

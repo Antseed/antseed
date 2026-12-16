@@ -129,7 +129,9 @@ async function adaptRequest(
     return reject(400, `x-antseed-service "${headerService}" does not match the requested model "${requestedService}".`, 'model');
   }
 
-  const editModel = editModelMap[requestedService.toLowerCase()];
+  // The map's own entry only: a service named `constructor` without an edit model must not read the inherited function.
+  const editKey = requestedService.toLowerCase();
+  const editModel = Object.hasOwn(editModelMap, editKey) ? editModelMap[editKey] : undefined;
   if (!editModel) {
     return reject(
       400,

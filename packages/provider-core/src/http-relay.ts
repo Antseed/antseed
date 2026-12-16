@@ -100,6 +100,17 @@ export interface RelayFallbackUpstream {
 }
 
 /** The services a fallback serves, keyed as the relay reads a request's service; null serves every service. */
+/**
+ * The upstream model a service is rewritten to: the map's own entry for the lowercased service, and only a
+ * string, so a service named `constructor` without an alias keeps its name instead of reading the inherited function.
+ */
+function ownRewrite(map: Record<string, string> | undefined, service: string): string | undefined {
+  const key = service.toLowerCase();
+  if (!map || !Object.hasOwn(map, key)) return undefined;
+  const value: unknown = map[key];
+  return typeof value === 'string' ? value : undefined;
+}
+
 function fallbackServiceKeys(services: readonly string[] | undefined): ReadonlySet<string> | null {
   return services ? new Set(services.map(serviceAliasKey)) : null;
 }
@@ -519,7 +530,7 @@ export class HttpRelay {
           || fields.get('model')
           || '';
         if (requestedService) {
-          const rewrittenService = upstream.serviceRewriteMap?.[requestedService.toLowerCase()]?.trim();
+          const rewrittenService = ownRewrite(upstream.serviceRewriteMap, requestedService)?.trim();
           const upstreamModel = pinnedModel || rewrittenService || requestedService;
           // Venice's multi-image edit names the model `modelId` and rejects a `model` field.
           const modelField = !fields.has('model') && fields.has('modelId') ? 'modelId' : 'model';
@@ -535,7 +546,7 @@ export class HttpRelay {
           const requestedService = (transformed.service ?? transformed.model) as string | undefined;
 
           if (upstream.serviceRewriteMap && typeof requestedService === 'string' && requestedService.trim().length > 0) {
-            const rewrittenService = upstream.serviceRewriteMap[requestedService.trim().toLowerCase()];
+            const rewrittenService = ownRewrite(upstream.serviceRewriteMap, requestedService.trim());
             if (typeof rewrittenService === 'string' && rewrittenService.trim().length > 0) {
               transformed.model = rewrittenService.trim();
             }

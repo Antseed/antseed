@@ -336,6 +336,17 @@ describe('Venice image edits', () => {
     expect(new TextDecoder().decode(response.body)).toContain('does not have a Venice image edit model configured');
   });
 
+  it('rejects a Venice edit before fetch for a constructor service without an edit model of its own', async () => {
+    const fetchMock = mockFetch(neverCalled);
+    const provider = await plugin.createProvider({ ...coverArtConfig, ANTSEED_ALLOWED_SERVICES: 'cover-art,constructor' });
+
+    const response = await sendImageEdit(provider, imageEditForm('constructor'));
+
+    expect(response.statusCode).toBe(400);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(JSON.parse(new TextDecoder().decode(response.body)).error.message).toBe('Service "constructor" does not have a Venice image edit model configured.');
+  });
+
   it.each(['size', 'background', 'output_compression', 'user', 'unexpected'])(
     'rejects unsupported Venice edit field %s before fetch',
     async (field) => {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDefaultConfig } from './defaults.js';
+import { configFromObject } from './loader.js';
 import {
   buyerSettingOverrides,
   dropDisabledServices,
@@ -181,6 +182,39 @@ test('resolveSellerFreeTier merges the seller-wide program with the selected pro
     services: { 'free-model': own, 'other-model': { maxRequestsPerIp: 1 } },
   });
   assert.deepEqual(resolveSellerFreeTier(config.seller, []), { maxRequestsPerAddress: 100 });
+});
+
+test('a disabled __proto__ service with a free tier gives no other service a free tier and leaves Object.prototype alone', () => {
+  const config = configFromObject(JSON.parse(`{"seller":{"providers":{
+    "a":{"plugin":"openai","services":{"__proto__":{"enabled":false,"freeTier":{"maxRequestsPerAddress":5}},"shared":{}}},
+    "b":{"plugin":"openai","defaults":{"inputUsdPerMillion":1,"outputUsdPerMillion":2},"services":{"paid":{},"constructor":{}}}}}}`));
+  delete config.seller.freeTier;
+  const seller = resolveEffectiveSellerConfig({ config, env: {} });
+  try {
+    const { off } = dropDisabledServices(seller, ['a', 'b']);
+    assert.deepEqual(off, ['a/__proto__']);
+    assert.equal(({} as Record<string, unknown>)['freeTier'], undefined);
+    assert.equal(seller.providers['b']!.services['paid']!.freeTier, undefined);
+    assert.equal(resolveSellerFreeTier(seller, ['a', 'b']), undefined);
+  } finally {
+    // Never leave a polluted prototype for the tests after this one.
+    delete (Object.prototype as Record<string, unknown>)['freeTier'];
+  }
+});
+
+test('an enabled __proto__ service keeps its free tier, alone or beside another service', () => {
+  for (const services of [
+    '{"__proto__":{"freeTier":{"maxRequestsPerAddress":5}}}',
+    '{"__proto__":{"freeTier":{"maxRequestsPerAddress":5}},"other":{"freeTier":{"maxRequestsPerIp":1}}}',
+  ]) {
+    const config = configFromObject(JSON.parse(`{"seller":{"providers":{"a":{"plugin":"openai","services":${services}}}}}`));
+    delete config.seller.freeTier;
+    const seller = resolveEffectiveSellerConfig({ config, env: {} });
+    dropDisabledServices(seller, ['a']);
+    const freeTier = resolveSellerFreeTier(seller, ['a']);
+    assert.ok(freeTier?.services && Object.hasOwn(freeTier.services, '__proto__'), services);
+    assert.deepEqual(Object.entries(freeTier.services), Object.entries(JSON.parse(services) as Record<string, { freeTier: unknown }>).map(([id, s]) => [id, s.freeTier]), services);
+  }
 });
 
 test('pricedSellerServices lists services that charge, by their own pricing or the provider default', () => {

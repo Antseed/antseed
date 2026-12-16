@@ -445,6 +445,44 @@ describe('HttpRelay', () => {
     expect(forwarded.has('model')).toBe(false);
   });
 
+  it('relays a multipart request for an unaliased constructor service under its own name', async () => {
+    fetchMock.mockResolvedValueOnce(new Response('{}', { status: 200 }));
+    const responses: SerializedHttpResponse[] = [];
+    const relay = new HttpRelay(
+      makeConfig({ allowedServices: ['constructor', 'cover-art'], serviceRewriteMap: { 'cover-art': 'gpt-image-1' } }),
+      { onResponse: (res) => responses.push(res) },
+    );
+    const form = new FormData();
+    form.append('prompt', 'a cube');
+    form.append('model', 'constructor');
+    form.append('image', new Blob([new Uint8Array([1])], { type: 'image/png' }), 'a.png');
+    const webRequest = new Request('https://buyer.invalid/v1/images/edits', { method: 'POST', body: form });
+
+    await relay.handleRequest(makeRequest({
+      path: '/v1/images/edits',
+      headers: { 'content-type': webRequest.headers.get('content-type') ?? '', 'x-antseed-service': 'constructor' },
+      body: new Uint8Array(await webRequest.arrayBuffer()),
+    }));
+
+    expect(responses[0]?.statusCode).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [, options] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const sentHeaders = options.headers as Record<string, string>;
+    const forwarded = await new Response(options.body, { headers: { 'content-type': sentHeaders['content-type'] ?? '' } }).formData();
+    expect(forwarded.get('model')).toBe('constructor');
+  });
+
+  it('relays a JSON request for an unaliased constructor service under its own name', async () => {
+    fetchMock.mockResolvedValueOnce(new Response('{}', { status: 200 }));
+    const relay = new HttpRelay(
+      makeConfig({ allowedServices: ['constructor', 'kimi2.5'], serviceRewriteMap: { 'kimi2.5': 'together/kimi2.5' } }),
+      { onResponse: () => undefined },
+    );
+    await relay.handleRequest(makeRequest({ body: new TextEncoder().encode(JSON.stringify({ model: 'constructor', messages: [] })) }));
+    const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(new TextDecoder().decode(opts.body as Uint8Array)).model).toBe('constructor');
+  });
+
   it('rewrites announced service names to upstream service IDs before relay', async () => {
     fetchMock.mockResolvedValueOnce(new Response('{}', { status: 200 }));
 
