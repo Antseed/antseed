@@ -6,6 +6,7 @@ import type {
   ProviderStreamCallbacks,
 } from '@antseed/node';
 import { AntAgentProvider } from './provider.js';
+import { DROPPED_TOOL_CALL_NOTICE } from './tools.js';
 import type { AntAgentDefinition } from './loader.js';
 
 // ─── Helpers ─────────────────────────────────────────────────────
@@ -1155,11 +1156,14 @@ describe('AntAgentProvider — the buyer cannot override the agent', () => {
       const choice = (parseBody(chatRes.body).choices as { message: Record<string, unknown>; finish_reason: string }[])[0]!;
       expect(choice.message).not.toHaveProperty('tool_calls');
       expect(choice.finish_reason).toBe('stop');
+      expect(choice.message.content).toBe(DROPPED_TOOL_CALL_NOTICE); // not an empty answer
 
       const responsesInner = mockProvider({ responses: [makeResponsesFunctionCallResponse('bash', 'call-1', { command: 'ls' })] });
       const responsesRes = await new AntAgentProvider(responsesInner, agentWithKnowledge())
         .handleRequest(makeReq({ input: [{ role: 'user', content: 'run ls' }] }, '/v1/responses'));
-      expect(parseBody(responsesRes.body).output).toEqual([]);
+      const output = parseBody(responsesRes.body).output as { type: string; content: { text: string }[] }[];
+      expect(output.map(item => item.type)).toEqual(['message']);
+      expect(output[0]!.content[0]!.text).toBe(DROPPED_TOOL_CALL_NOTICE);
     });
 
     it('a turn with an agent call and a buyer call runs the agent call and replays no buyer call', async () => {

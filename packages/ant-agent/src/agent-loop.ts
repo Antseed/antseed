@@ -21,7 +21,8 @@ import {
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
 import { parseSSEResponse } from './sse-parser.js';
-import { createBuyerToolCallFilter } from './buyer-tool-filter.js';
+import { createToolCallFilter } from './tool-call-filter.js';
+import { createBlockIndexShift } from './sse-event.js';
 import { TOOL_PREFIX } from './tools.js';
 
 const encoder = new TextEncoder();
@@ -188,7 +189,7 @@ function eventHasInternalToolCall(event: string, format: RequestFormat): boolean
 function prepareBody(
   req: SerializedHttpRequest,
   resolve: AgentResolver,
-): { body: Record<string, unknown>; agent: ResolvedAgent; reqTag: string; dropBuyerTools: boolean } | null {
+): { body: Record<string, unknown>; agent: ResolvedAgent; reqTag: string; format: RequestFormat; dropBuyerTools: boolean } | null {
   let body: Record<string, unknown>;
   try {
     body = JSON.parse(decoder.decode(req.body)) as Record<string, unknown>;
@@ -211,7 +212,7 @@ function prepareBody(
   body = injectSystemPrompt(body, systemPrompt, format, definition.scopeReminder);
   body = injectTools(body, tools, format, buyerTools);
 
-  return { body, agent, reqTag, dropBuyerTools: buyerTools === 'drop' };
+  return { body, agent, reqTag, format, dropBuyerTools: buyerTools === 'drop' };
 }
 
 /** Strip what the buyer must not receive from a response that ends the loop. */
@@ -243,9 +244,8 @@ export async function runAgentLoop(
   const prepared = prepareBody(req, resolve);
   if (!prepared) return inner.handleRequest(req);
 
-  const { agent, reqTag, dropBuyerTools } = prepared;
+  const { agent, reqTag, format, dropBuyerTools } = prepared;
   let { body } = prepared;
-  const format = detectRequestFormat(req.path);
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
 
   // Force non-streaming for the buffered loop
@@ -313,12 +313,13 @@ export async function runAgentLoopStream(
   const prepared = prepareBody(req, resolve);
   if (!prepared) return inner.handleRequestStream!(req, callbacks);
 
-  const { agent, reqTag, dropBuyerTools } = prepared;
+  const { agent, reqTag, format, dropBuyerTools } = prepared;
   let { body } = prepared;
-  const format = detectRequestFormat(req.path);
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
   let headersSent = false;
   let messageStartSent = false;
+  // One buyer-facing Anthropic message is built from several upstream calls.
+  const blockIndexShift = format === 'anthropic' ? createBlockIndexShift() : null;
 
   for (let i = 0; i < maxIterations; i++) {
     debugLog(`${reqTag}: stream iteration ${i + 1}/${maxIterations}`);
@@ -337,25 +338,26 @@ export async function runAgentLoopStream(
     let streamResponse: SerializedHttpResponse;
     let suppressingChunks = false;
     const eventBuffer = createSseEventBuffer();
-    const buyerToolFilter = dropBuyerTools ? createBuyerToolCallFilter(format) : null;
+    const buyerToolFilter = dropBuyerTools ? createToolCallFilter(format, 'buyer') : null;
     const forwardEvent = (rawEvent: string): void => {
       if (suppressingChunks) return;
       if (eventHasInternalToolCall(rawEvent, format)) {
         suppressingChunks = true;
         return;
       }
-      const event = buyerToolFilter ? buyerToolFilter(rawEvent) : rawEvent;
-      if (event === null) return;
-      if (format === 'anthropic' && eventHasMessageStart(event)) {
-        // Suppress message_start if we already sent one (one continuous envelope)
-        if (messageStartSent) return;
-        messageStartSent = true;
+      for (const filtered of buyerToolFilter ? buyerToolFilter(rawEvent) : [rawEvent]) {
+        const event = blockIndexShift ? blockIndexShift.apply(filtered) : filtered;
+        if (format === 'anthropic' && eventHasMessageStart(event)) {
+          // Suppress message_start if we already sent one (one continuous envelope)
+          if (messageStartSent) continue;
+          messageStartSent = true;
+        }
+        if (format === 'openai-responses' && eventHasResponseCreated(event)) {
+          if (messageStartSent) continue;
+          messageStartSent = true;
+        }
+        callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(event), done: false });
       }
-      if (format === 'openai-responses' && eventHasResponseCreated(event)) {
-        if (messageStartSent) return;
-        messageStartSent = true;
-      }
-      callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(event), done: false });
     };
     try {
       streamResponse = await inner.handleRequestStream!(augReq, {
@@ -430,6 +432,7 @@ export async function runAgentLoopStream(
     const results = await executeTools(action.internalCalls, agent.tools);
     debugLog(`${reqTag}: stream iteration ${i + 1} — tool results: ${results.map(r => `${r.id}:${r.isError ? 'error' : 'ok'}`).join(', ')}`);
     body = appendToolLoop(body, responseBody, results, format);
+    blockIndexShift?.nextCall();
 
     // If this was the last allowed iteration, break to make a final streaming call
     if (isLastAllowedIteration) {
@@ -444,14 +447,17 @@ export async function runAgentLoopStream(
     body: encoder.encode(JSON.stringify({ ...body, stream: true })),
   };
   const finalEventBuffer = createSseEventBuffer();
-  const finalBuyerToolFilter = dropBuyerTools ? createBuyerToolCallFilter(format) : null;
+  // The loop runs no tool after this call, so the buyer must not receive a
+  // call to an agent tool: it could not answer it. The stream still ends properly.
+  const finalToolFilter = createToolCallFilter(format, dropBuyerTools ? 'all' : 'internal');
   const forwardFinalEvent = (rawEvent: string): void => {
-    const event = finalBuyerToolFilter ? finalBuyerToolFilter(rawEvent) : rawEvent;
-    if (event === null) return;
-    if (format === 'anthropic' && messageStartSent && eventHasMessageStart(event)) return;
-    // Responses API: suppress response.created if we already sent one
-    if (format === 'openai-responses' && messageStartSent && eventHasResponseCreated(event)) return;
-    callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(event), done: false });
+    for (const filtered of finalToolFilter(rawEvent)) {
+      const event = blockIndexShift ? blockIndexShift.apply(filtered) : filtered;
+      if (format === 'anthropic' && messageStartSent && eventHasMessageStart(event)) continue;
+      // Responses API: suppress response.created if we already sent one
+      if (format === 'openai-responses' && messageStartSent && eventHasResponseCreated(event)) continue;
+      callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(event), done: false });
+    }
   };
   const finalResponse = await inner.handleRequestStream!(finalReq, {
     onResponseStart: (res) => {
@@ -463,12 +469,13 @@ export async function runAgentLoopStream(
       forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => { callbacks.onResponseChunk(c); });
     },
   });
-  if (!dropBuyerTools || !isJsonResponse(finalResponse)) return finalResponse;
+  if (!isJsonResponse(finalResponse)) return finalResponse;
   // A JSON body is delivered as the returned response, not as events.
   try {
     const parsed = JSON.parse(decoder.decode(finalResponse.body)) as Record<string, unknown>;
-    const stripped = stripBuyerToolCalls(parsed, format);
-    return stripped === parsed ? finalResponse : { ...finalResponse, body: encoder.encode(JSON.stringify(stripped)) };
+    const cleaned = JSON.stringify(cleanFinalResponse(parsed, format, dropBuyerTools));
+    // Unchanged answers keep the upstream's own bytes.
+    return cleaned === JSON.stringify(parsed) ? finalResponse : { ...finalResponse, body: encoder.encode(cleaned) };
   } catch {
     return finalResponse;
   }

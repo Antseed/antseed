@@ -10,6 +10,7 @@ import {
   stripInternalToolCalls,
   stripBuyerToolCalls,
   dropForcedToolChoice,
+  DROPPED_TOOL_CALL_NOTICE,
   resolveBuyerTools,
   TOOL_PREFIX,
 } from './tools.js';
@@ -722,5 +723,105 @@ describe('stripBuyerToolCalls', () => {
       output: [{ type: 'function_call', call_id: 'c', name: `${TOOL_PREFIX}load_knowledge`, arguments: '{}' }],
     };
     expect(stripBuyerToolCalls(body, format)).toBe(body);
+  });
+});
+
+describe('injectTools — a tool_choice that names a removed tool', () => {
+  const clientTool = { name: 'lookup', input_schema: { type: 'object' } };
+  const serverTool = { type: 'web_search_20250305', name: 'web_search' };
+
+  it('is cleared when the named server tool was removed and another tool stays (Anthropic)', () => {
+    const body = { tools: [clientTool, serverTool], tool_choice: { type: 'tool', name: 'web_search' }, messages: [] };
+    const result = injectTools(body, [], 'anthropic', 'allow');
+    expect(result.tools).toEqual([clientTool]);
+    expect(result).not.toHaveProperty('tool_choice');
+  });
+
+  it('is kept when it names a tool that stays', () => {
+    const body = { tools: [clientTool, serverTool], tool_choice: { type: 'tool', name: 'lookup' }, messages: [] };
+    expect(injectTools(body, [], 'anthropic', 'allow').tool_choice).toEqual({ type: 'tool', name: 'lookup' });
+  });
+
+  it('is kept when nothing was removed, and a choice that names no tool is always kept', () => {
+    const unknown = { tools: [clientTool], tool_choice: { type: 'tool', name: 'not_in_the_list' }, messages: [] };
+    expect(injectTools(unknown, testTools, 'anthropic', 'allow').tool_choice).toEqual(unknown.tool_choice);
+    const any = { tools: [clientTool, serverTool], tool_choice: { type: 'any' }, messages: [] };
+    expect(injectTools(any, [], 'anthropic', 'allow').tool_choice).toEqual({ type: 'any' });
+  });
+
+  it.each([
+    ['Chat Completions', 'openai', { type: 'function', function: { name: 'bash' } }, { type: 'function', function: { name: 'bash' } }],
+    ['Responses', 'openai-responses', { type: 'function', name: 'bash' }, { type: 'function', name: 'bash' }],
+  ] as const)('is cleared when buyer tools are dropped and agent tools stay (%s)', (_label, format, tool, choice) => {
+    const result = injectTools({ tools: [tool], tool_choice: choice, messages: [] }, testTools, format, 'drop');
+    expect((result.tools as unknown[])).toHaveLength(1);
+    expect(result).not.toHaveProperty('tool_choice');
+  });
+});
+
+describe('stripBuyerToolCalls — nothing left to read', () => {
+  it('answers with the notice when the turn was only a buyer call (Anthropic)', () => {
+    const body = { content: [{ type: 'tool_use', id: 't1', name: 'bash', input: {} }], stop_reason: 'tool_use', usage: { output_tokens: 9 } };
+    expect(stripBuyerToolCalls(body, 'anthropic')).toEqual({
+      content: [{ type: 'text', text: DROPPED_TOOL_CALL_NOTICE }],
+      stop_reason: 'end_turn',
+      usage: { output_tokens: 9 },
+    });
+  });
+
+  it('answers with the notice when only whitespace or thinking is left (Anthropic)', () => {
+    const body = {
+      content: [{ type: 'thinking', thinking: 'hm' }, { type: 'text', text: '\n' }, { type: 'tool_use', id: 't1', name: 'bash', input: {} }],
+      stop_reason: 'tool_use',
+    };
+    const content = stripBuyerToolCalls(body, 'anthropic').content as { type: string; text?: string }[];
+    expect(content.at(-1)).toEqual({ type: 'text', text: DROPPED_TOOL_CALL_NOTICE });
+    expect(content).toHaveLength(3);
+  });
+
+  it('answers with the notice when the turn was only a buyer call (OpenAI)', () => {
+    const body = {
+      choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'bash', arguments: '{}' } }] }, finish_reason: 'tool_calls' }],
+    };
+    const choice = (stripBuyerToolCalls(body, 'openai').choices as { message: Record<string, unknown>; finish_reason: string }[])[0]!;
+    expect(choice.message.content).toBe(DROPPED_TOOL_CALL_NOTICE);
+    expect(choice.finish_reason).toBe('stop');
+  });
+
+  it('answers with the notice when the turn was only a buyer call (Responses)', () => {
+    const body = { output: [{ type: 'reasoning', id: 'rs_1', summary: [] }, { type: 'function_call', call_id: 'c1', name: 'bash', arguments: '{}' }] };
+    const output = stripBuyerToolCalls(body, 'openai-responses').output as { type: string; role?: string; content?: { type: string; text: string }[] }[];
+    expect(output.map(item => item.type)).toEqual(['reasoning', 'message']);
+    expect(output[1]!.role).toBe('assistant');
+    expect(output[1]!.content![0]).toMatchObject({ type: 'output_text', text: DROPPED_TOOL_CALL_NOTICE });
+  });
+
+  it.each([
+    ['anthropic', { content: [{ type: 'text', text: 'Sure.' }, { type: 'tool_use', id: 't1', name: 'bash', input: {} }], stop_reason: 'tool_use' }],
+    ['anthropic', { content: [{ type: 'tool_use', id: 't0', name: 'antseed_load_knowledge', input: {} }, { type: 'tool_use', id: 't1', name: 'bash', input: {} }], stop_reason: 'tool_use' }],
+    ['openai', { choices: [{ message: { role: 'assistant', content: 'Sure.', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'bash', arguments: '{}' } }] }, finish_reason: 'tool_calls' }] }],
+    ['openai-responses', { output: [{ type: 'message', content: [{ type: 'output_text', text: 'Sure.' }] }, { type: 'function_call', call_id: 'c1', name: 'bash', arguments: '{}' }] }],
+    ['openai-responses', { output: [{ type: 'function_call', call_id: 'c0', name: 'antseed_load_knowledge', arguments: '{}' }, { type: 'function_call', call_id: 'c1', name: 'bash', arguments: '{}' }] }],
+  ] as const)('adds no notice when text or an agent call is left (%s)', (format, body) => {
+    expect(JSON.stringify(stripBuyerToolCalls(body, format))).not.toContain(DROPPED_TOOL_CALL_NOTICE);
+  });
+});
+
+describe('stripBuyerToolCalls — Responses items a client acts on', () => {
+  it.each(['local_shell_call', 'shell_call', 'apply_patch_call', 'computer_call', 'mcp_approval_request'])('removes a %s item', (type) => {
+    const message = { type: 'message', content: [{ type: 'output_text', text: 'On it.' }] };
+    const body = { output: [message, { type, id: 'item_1', call_id: 'call_1', action: { type: 'exec', command: ['ls'] } }] };
+    expect(stripBuyerToolCalls(body, 'openai-responses').output).toEqual([message]);
+  });
+
+  it('keeps messages, reasoning and the agent\'s own calls', () => {
+    const body = {
+      output: [
+        { type: 'reasoning', id: 'rs_1', summary: [] },
+        { type: 'message', content: [{ type: 'output_text', text: 'Hi' }] },
+        { type: 'function_call', call_id: 'c0', name: 'antseed_load_knowledge', arguments: '{}' },
+      ],
+    };
+    expect(stripBuyerToolCalls(body, 'openai-responses')).toBe(body);
   });
 });

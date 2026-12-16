@@ -79,7 +79,7 @@ my-agent/
 | `tools[].parameters` | No | JSON Schema for tool parameters (defaults to empty object) |
 | `tools[].execute` | Yes | Path to a JS file that exports a default function |
 | `confidentialityPrompt` | No | Custom confidentiality instruction (has a sensible default) |
-| `buyerTools` | No | `"drop"` or `"allow"`: whether tools sent by the buyer's app reach the model. Defaults to `"drop"` when `guardrails` is set, otherwise `"allow"`. See [Buyer tools](#buyer-tools) |
+| `buyerTools` | No | `"drop"` or `"allow"`: whether tools sent by the buyer's app reach the model. Defaults to `"drop"` when `guardrails` contains at least one rule, otherwise `"allow"`. See [Buyer tools](#buyer-tools) |
 | `scopeReminder` | No | Short restatement of the agent's scope, placed after the buyer's system prompt. See [What gets injected](#what-gets-injected) |
 
 ## Usage
@@ -204,14 +204,15 @@ Manifest tools and programmatic tools are merged together.
 
 Buyer apps often send their own tools (file access, a shell, web fetch) and their own system prompt. `buyerTools` decides whether those tools reach the model:
 
-- `"drop"`: the buyer's tools are removed from every request (`tools`, and the older Chat Completions `functions`), so the model is offered only the agent's `antseed_*` tools. A model can still call a tool that the buyer's prompt merely names, so calls to any tool that is not the agent's are also removed from the answer, streamed or not. A turn that stopped only to call such a tool is ended instead (`end_turn`, `stop`). If the model wrote no text before the call, the buyer receives an answer with no content. Use this for an agent with a defined scope.
+- `"drop"`: the buyer's tools are removed from every request (`tools`, and the older Chat Completions `functions`), so the model is offered only the agent's `antseed_*` tools. A model can still call a tool that the buyer's prompt merely names, so calls to any tool that is not the agent's are also removed from the answer, streamed or not. A turn that stopped only to call such a tool is ended instead (`end_turn`, `stop`). If that leaves nothing to read (no text and no agent call), the answer is a fixed one-line notice, exported as `DROPPED_TOOL_CALL_NOTICE`, so the buyer's client does not take it for a seller that failed to answer. In Responses requests this covers the native items a client acts on as well (`local_shell_call`, `shell_call`, `apply_patch_call`, `computer_call`, `mcp_approval_request`). Use this for an agent with a defined scope.
 - `"allow"`: the buyer's tools are passed through, and calls to them are returned to the buyer's app to run.
 
-When `buyerTools` is not set, it is `"drop"` if the agent declares `guardrails` and `"allow"` if it does not.
+When `buyerTools` is not set, it is `"drop"` if `guardrails` contains at least one rule and `"allow"` otherwise. An empty `guardrails` array counts as none.
 
 Two rules apply in both modes:
 
 - Anthropic server tools in the buyer's list (web search, web fetch, code execution, tool search, MCP toolsets, advisor) and the buyer's `mcp_servers` are never sent upstream. They would run on your API key, and their per-use fees are not part of token metering. An Anthropic tool type that ant-agent does not know is treated the same way; the ones a buyer's app runs itself (bash, text editor, computer, browser, memory, wait) are kept. Hosted tools of the OpenAI Responses API are not covered by this rule: with `"allow"` they are passed through.
+- A `tool_choice` that names a tool which was removed is removed with it.
 - When the agent has tools, a buyer `tool_choice` other than `auto` is removed (and the older Chat Completions `function_call`). A forced choice would decide for the agent whether and which tool it calls, and buyers cannot name the agent's tools. This includes `none`: a buyer whose tools are allowed cannot switch tool calls off for a turn.
 
 ## What gets injected

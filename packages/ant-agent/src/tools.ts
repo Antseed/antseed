@@ -170,6 +170,9 @@ export function injectTools(
   const all = [...kept, ...tools.map(tool => toApiFormat(tool, format))];
   if (all.length > 0) {
     next.tools = all;
+    // A choice that names a tool which was just removed would be rejected upstream.
+    const chosen = kept.length < buyer.length ? namedToolChoice(next.tool_choice) : null;
+    if (chosen !== null && !all.some(tool => toolName(tool) === chosen)) delete next.tool_choice;
   } else {
     // No tool is left: upstream APIs reject these fields without `tools`.
     delete next.tools;
@@ -177,6 +180,23 @@ export function injectTools(
     delete next.parallel_tool_calls;
   }
   return next;
+}
+
+/** The tool a `tool_choice` names, in any of the three formats; null for `auto`, `any`, `none` and the like. */
+function namedToolChoice(choice: unknown): string | null {
+  if (choice === null || typeof choice !== 'object') return null;
+  const c = choice as { type?: unknown; name?: unknown; function?: { name?: unknown }; custom?: { name?: unknown } };
+  if (c.type !== 'tool' && c.type !== 'function' && c.type !== 'custom') return null;
+  for (const name of [c.name, c.function?.name, c.custom?.name]) {
+    if (typeof name === 'string') return name;
+  }
+  return null;
+}
+
+function toolName(tool: unknown): string | null {
+  const t = tool as { name?: unknown; function?: { name?: unknown } } | null;
+  if (typeof t?.name === 'string') return t.name;
+  return typeof t?.function?.name === 'string' ? t.function.name : null;
 }
 
 // ─── Response inspection ────────────────────────────────────────
@@ -400,11 +420,38 @@ export function stripInternalToolCalls(
 }
 
 /**
- * Strip every tool call that is not one of the agent's antseed_* tools.
+ * What a buyer reads when a turn held nothing but a call to a tool that is
+ * not the agent's. Without it the answer would be empty, which a buyer's
+ * client cannot tell from a seller that failed to answer.
+ */
+export const DROPPED_TOOL_CALL_NOTICE = 'This agent does not use tools provided by the client, so no tool was called.';
+
+/** The notice as a Responses API output item. */
+export function droppedToolCallNoticeItem(): Record<string, unknown> {
+  return {
+    type: 'message',
+    id: 'msg_antseed_notice',
+    role: 'assistant',
+    status: 'completed',
+    content: [{ type: 'output_text', text: DROPPED_TOOL_CALL_NOTICE, annotations: [] }],
+  };
+}
+
+/** Whether a message's content (a string, or an array of parts or blocks) holds any text. */
+export function hasText(content: unknown): boolean {
+  if (typeof content === 'string') return content.trim().length > 0;
+  return Array.isArray(content)
+    && (content as { text?: unknown }[]).some(part => typeof part?.text === 'string' && part.text.trim().length > 0);
+}
+
+/**
+ * Remove every tool call that is not the agent's own (`buyerTools: 'drop'`).
  *
- * Used when buyer tools are dropped: the model can still call a tool that the
- * buyer's prompt names without any definition having been sent, and the
- * buyer's app would run it. When no tool call is left the turn ends.
+ * A model can call a tool that the buyer's prompt merely names, even though
+ * its definition was not sent upstream, and the buyer's app would run it. A
+ * turn that stopped only for such a call is ended. If nothing is left to read
+ * (no text and no agent call), the answer becomes DROPPED_TOOL_CALL_NOTICE.
+ * Returns the same object when there is nothing to remove.
  */
 export function stripBuyerToolCalls(
   responseBody: Record<string, unknown>,
@@ -430,6 +477,7 @@ export function stripBuyerToolCalls(
         if (internal.length > 0) msg.tool_calls = internal;
         else delete msg.tool_calls;
       }
+      if (internal.length === 0 && !hasText(msg.content)) msg.content = DROPPED_TOOL_CALL_NOTICE;
       const endsOnToolCall = choice.finish_reason === 'tool_calls' || choice.finish_reason === 'function_call';
       return internal.length === 0 && endsOnToolCall
         ? { ...choice, message: msg, finish_reason: 'stop' }
@@ -438,21 +486,20 @@ export function stripBuyerToolCalls(
     return changed ? { ...responseBody, choices: cleaned } : responseBody;
   }
 
-  if (format === 'openai-responses') {
-    const output = responseBody.output as { type: string; name?: string }[] | undefined;
-    if (!Array.isArray(output)) return responseBody;
-    const filtered = output.filter(item => !isBuyerResponsesCall(item));
-    return filtered.length === output.length ? responseBody : { ...responseBody, output: filtered };
-  }
+  if (format === 'openai-responses') return stripBuyerResponsesOutput(responseBody);
 
-  const content = responseBody.content as { type: string; name?: string }[] | undefined;
+  const content = responseBody.content as { type: string; name?: string; text?: string }[] | undefined;
   if (!Array.isArray(content)) return responseBody;
   const filtered = content.filter(
     block => !(block.type === 'tool_use' && !block.name?.startsWith(TOOL_PREFIX)),
   );
   if (filtered.length === content.length) return responseBody;
+  const callsLeft = filtered.some(b => b.type === 'tool_use');
+  if (!callsLeft && !hasText(filtered.filter(b => b.type === 'text'))) {
+    filtered.push({ type: 'text', text: DROPPED_TOOL_CALL_NOTICE });
+  }
   // Only a turn that stopped to call a tool is ended; `max_tokens` and the like stay.
-  const endsTurn = responseBody.stop_reason === 'tool_use' && !filtered.some(b => b.type === 'tool_use');
+  const endsTurn = responseBody.stop_reason === 'tool_use' && !callsLeft;
   return {
     ...responseBody,
     content: filtered,
@@ -460,8 +507,38 @@ export function stripBuyerToolCalls(
   };
 }
 
-/** A Responses API output item that asks the buyer's app to run a tool. */
+/**
+ * The Responses API form of stripBuyerToolCalls, for a whole response object:
+ * a non-streamed body, or the `response` of a stream's closing event.
+ */
+export function stripBuyerResponsesOutput(response: Record<string, unknown>): Record<string, unknown> {
+  const output = response.output as { type?: unknown; name?: unknown; content?: unknown }[] | undefined;
+  if (!Array.isArray(output)) return response;
+  const filtered: Record<string, unknown>[] = output.filter(item => !isBuyerResponsesCall(item));
+  if (filtered.length === output.length) return response;
+  const callsLeft = filtered.some(item => isResponsesCallItem(item));
+  const textLeft = filtered.some(item => item.type === 'message' && hasText(item.content));
+  if (!callsLeft && !textLeft) filtered.push(droppedToolCallNoticeItem());
+  return { ...response, output: filtered };
+}
+
+/** A Responses API output item that is a call to the agent's own tool. */
+export function isInternalResponsesCall(item: { type?: unknown; name?: unknown }): boolean {
+  return (item.type === 'function_call' || item.type === 'custom_tool_call')
+    && typeof item.name === 'string' && item.name.startsWith(TOOL_PREFIX);
+}
+
+function isResponsesCallItem(item: { type?: unknown }): boolean {
+  return typeof item.type === 'string' && (item.type.endsWith('_call') || item.type === 'mcp_approval_request');
+}
+
+/**
+ * A Responses API output item that calls a tool other than the agent's. With
+ * buyer tools dropped only the agent's tools were offered, so this is every
+ * other call item: function and custom tool calls, and the native ones a
+ * client acts on (`local_shell_call`, `shell_call`, `apply_patch_call`,
+ * `computer_call`, `mcp_approval_request`).
+ */
 export function isBuyerResponsesCall(item: { type?: unknown; name?: unknown }): boolean {
-  if (item.type !== 'function_call' && item.type !== 'custom_tool_call') return false;
-  return !(typeof item.name === 'string' && item.name.startsWith(TOOL_PREFIX));
+  return isResponsesCallItem(item) && !isInternalResponsesCall(item);
 }

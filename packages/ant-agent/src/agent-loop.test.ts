@@ -6,7 +6,7 @@ import type {
   ProviderStreamCallbacks,
 } from '@antseed/node';
 import { runAgentLoop, runAgentLoopStream } from './agent-loop.js';
-import { knowledgeTool } from './tools.js';
+import { DROPPED_TOOL_CALL_NOTICE, knowledgeTool } from './tools.js';
 import type { AntAgentDefinition, KnowledgeModule } from './loader.js';
 
 // ─── Helpers ─────────────────────────────────────────────────────
@@ -708,5 +708,179 @@ describe('agent loop — buyer tools dropped on every way out', () => {
 
     expect(calls).toBe(answers.length);
     expectNoBuyerCall(response.body);
+  });
+});
+
+// ─── One buyer-facing message built from several upstream calls ──
+
+/** Put an Anthropic stream back together the way a client does: blocks keyed by index. */
+function assembleByIndex(text: string): { type: string; text: string; name?: string }[] {
+  const blocks = new Map<number, { type: string; text: string; name?: string }>();
+  for (const d of eventData(expectWellFormedSse(text))) {
+    const index = d.index as number;
+    if (d.type === 'content_block_start') {
+      const block = d.content_block as { type: string; name?: string };
+      blocks.set(index, { type: block.type, text: '', ...(block.name ? { name: block.name } : {}) });
+    } else if (d.type === 'content_block_delta') {
+      const delta = d.delta as { text?: string };
+      blocks.get(index)!.text += delta.text ?? '';
+    }
+  }
+  return [...blocks.entries()].sort(([a], [b]) => a - b).map(([, block]) => block);
+}
+
+describe('runAgentLoopStream — block indices across upstream calls', () => {
+  it('numbers the blocks of a later call after the ones already sent', async () => {
+    const { text } = await runLoop(streamFake([ITER1_SSE, ITER2_SSE], [every37(ITER1_SSE), every37(ITER2_SSE)]));
+
+    const data = eventData(expectWellFormedSse(text));
+    expect(data.filter(d => d.type === 'content_block_start').map(d => d.index)).toEqual([0, 1]);
+    expect(data.filter(d => d.type === 'content_block_stop').map(d => d.index)).toEqual([0, 1]);
+    expect(assembleByIndex(text)).toEqual([
+      { type: 'text', text: 'Hello buyer' },
+      { type: 'text', text: 'Final answer' },
+    ]);
+  });
+
+  it('keeps both texts of a turn that continued after a dropped buyer call', async () => {
+    const { inner } = recordingStreamFake([MIXED_CALL_SSE, ITER2_SSE], [every37(MIXED_CALL_SSE), every37(ITER2_SSE)]);
+
+    const { text } = await runDropLoop(inner);
+
+    expect(assembleByIndex(text)).toEqual([
+      { type: 'text', text: 'Checking. ' },
+      { type: 'text', text: 'Final answer' },
+    ]);
+  });
+
+  it('continues the numbering into the final call after the last allowed tool round', async () => {
+    const buyer = collectBuyerStream();
+    await runAgentLoopStream(
+      streamFake([ITER1_SSE, ITER1_SSE, ITER2_SSE], [[], [], []]),
+      makeReq(),
+      () => ({ definition: AGENT, tools: [knowledgeTool(KNOWLEDGE)] }),
+      buyer.callbacks,
+      { maxIterations: 2 },
+    );
+
+    expect(assembleByIndex(buyer.text()).map(b => b.text)).toEqual(['Hello buyer', 'Hello buyer', 'Final answer']);
+  });
+
+  it('leaves a single upstream call byte for byte', async () => {
+    const { text } = await runLoop(streamFake([ITER2_SSE], [every37(ITER2_SSE)]));
+    expect(text).toBe(ITER2_SSE);
+  });
+});
+
+// ─── The final call: no tool runs after it ───────────────────────
+
+describe('runAgentLoopStream — the final call after the last allowed tool round', () => {
+  it.each([
+    ['buyer tools allowed', { ...AGENT, buyerTools: 'allow' as const }],
+    ['buyer tools dropped', DROP_AGENT],
+  ])('does not send the buyer an agent tool call it cannot answer (%s)', async (_label, definition) => {
+    const buyer = collectBuyerStream();
+    await runAgentLoopStream(
+      streamFake([ITER1_SSE, ITER1_SSE], [every37(ITER1_SSE), every37(ITER1_SSE)]),
+      makeReq(),
+      () => ({ definition, tools: [knowledgeTool(KNOWLEDGE)] }),
+      buyer.callbacks,
+      { maxIterations: 1 },
+    );
+
+    const text = buyer.text();
+    const data = eventData(expectWellFormedSse(text));
+    expect(text).not.toContain('antseed_');
+    expect(assembleByIndex(text)).toEqual([{ type: 'text', text: 'Hello buyer' }, { type: 'text', text: 'Hello buyer' }]);
+    // The stream still ends properly, as a finished turn.
+    expect(data.slice(-2)).toEqual([{ type: 'message_delta', delta: { stop_reason: 'end_turn' } }, { type: 'message_stop' }]);
+    expect(buyer.doneCount()).toBe(1);
+  });
+
+  it('with buyer tools allowed, still sends the buyer a call to the buyer\'s own tool', async () => {
+    const buyer = collectBuyerStream();
+    await runAgentLoopStream(
+      streamFake([ITER1_SSE, BUYER_CALL_SSE], [[], []]),
+      makeReq(),
+      () => ({ definition: { ...AGENT, buyerTools: 'allow' as const }, tools: [knowledgeTool(KNOWLEDGE)] }),
+      buyer.callbacks,
+      { maxIterations: 1 },
+    );
+
+    const blocks = assembleByIndex(buyer.text());
+    expect(blocks.map(b => b.name ?? b.text)).toEqual(['Hello buyer', 'Let me run that.', 'bash']);
+    expect(eventData(expectWellFormedSse(buyer.text())).at(-2)).toMatchObject({ delta: { stop_reason: 'tool_use' } });
+  });
+
+  it('a final call answered with a JSON body is returned without the agent tool call', async () => {
+    const stream = streamFake([ITER1_SSE], [[]]);
+    let calls = 0;
+    const inner: Provider = {
+      ...stream,
+      handleRequestStream: async (req, callbacks) => (
+        calls++ === 0 ? stream.handleRequestStream!(req, callbacks) : jsonResponse(req, INTERNAL_CALL_JSON)
+      ),
+    };
+    const buyer = collectBuyerStream();
+
+    const response = await runAgentLoopStream(
+      inner,
+      makeReq(),
+      () => ({ definition: { ...AGENT, buyerTools: 'allow' as const }, tools: [knowledgeTool(KNOWLEDGE)] }),
+      buyer.callbacks,
+      { maxIterations: 1 },
+    );
+
+    const body = JSON.parse(decoder.decode(response.body)) as { content: unknown[]; stop_reason: string };
+    expect(body.content).toEqual([]);
+    expect(body.stop_reason).toBe('end_turn');
+  });
+});
+
+// ─── A turn that was only a dropped buyer call ───────────────────
+
+const ONLY_BUYER_CALL_SSE = [
+  sse('message_start', { type: 'message_start', message: { id: 'msg_1', model: 'claude' } }),
+  sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_b', name: 'bash', input: {} } }),
+  sse('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"command": "ls"}' } }),
+  sse('content_block_stop', { type: 'content_block_stop', index: 0 }),
+  sse('message_delta', { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 12 } }),
+  sse('message_stop', { type: 'message_stop' }),
+].join('');
+
+describe('agent loop — a turn that was only a dropped buyer call is not an empty answer', () => {
+  it('streaming (Anthropic): the buyer reads the notice', async () => {
+    const { inner } = recordingStreamFake([ONLY_BUYER_CALL_SSE], [every37(ONLY_BUYER_CALL_SSE)]);
+
+    const { text, doneCount } = await runDropLoop(inner);
+
+    expect(assembleByIndex(text)).toEqual([{ type: 'text', text: DROPPED_TOOL_CALL_NOTICE }]);
+    expect(eventData(expectWellFormedSse(text)).at(-2)).toEqual({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 12 } });
+    expect(doneCount).toBe(1);
+  });
+
+  it('streaming (Chat Completions, Responses): the buyer reads the notice', async () => {
+    const chat = chatCall(0, 'call_b', 'bash', '{"command":"ls"}') + chatChunk({}, 'tool_calls') + 'data: [DONE]\n\n';
+    const chatOut = await runDropLoopAt('/v1/chat/completions', recordingStreamFake([chat], [every37(chat)]).inner);
+    expect(chatOut.text).toContain(JSON.stringify(DROPPED_TOOL_CALL_NOTICE));
+    expect(chatOut.text).not.toContain('bash');
+
+    const responses = responsesStream([responsesCall('call_b', 'bash', '{"command":"ls"}')]);
+    const responsesOut = await runDropLoopAt('/v1/responses', recordingStreamFake([responses], [every37(responses)]).inner);
+    const closing = eventData(expectWellFormedSse(responsesOut.text)).at(-1)!.response as { output: { type: string }[] };
+    expect(closing.output.map(o => o.type)).toEqual(['message']);
+    expect(responsesOut.text).toContain(JSON.stringify(DROPPED_TOOL_CALL_NOTICE));
+    expect(responsesOut.text).not.toContain('bash');
+  });
+
+  it('buffered: the buyer reads the notice', async () => {
+    const onlyCall = { ...BUYER_CALL_JSON, content: [BUYER_CALL_JSON.content[1]!] };
+    const inner: Provider = { ...streamFake([], []), handleRequest: async (req) => jsonResponse(req, onlyCall) };
+
+    const response = await runAgentLoop(inner, makeReq(), () => ({ definition: DROP_AGENT, tools: [knowledgeTool(KNOWLEDGE)] }));
+
+    const body = JSON.parse(decoder.decode(response.body)) as { content: unknown[]; stop_reason: string };
+    expect(body.content).toEqual([{ type: 'text', text: DROPPED_TOOL_CALL_NOTICE }]);
+    expect(body.stop_reason).toBe('end_turn');
   });
 });

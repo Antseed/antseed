@@ -7,19 +7,21 @@
 - `src/provider.ts` — the wrapper; picks an agent per request (exact service or model, then `'*'`).
 - `src/loader.ts` — `loadAntAgent(dir)` reads `agent.json`, persona, knowledge and manifest tools.
 - `src/system-prompt.ts`, `src/tools.ts`, `src/agent-loop.ts`, `src/sse-parser.ts` — prompt injection, tool handling, the buffered and streaming loops, SSE reassembly.
-- `src/buyer-tool-filter.ts` — removes calls to tools that are not the agent's from streamed events when buyer tools are dropped.
+- `src/tool-call-filter.ts` — removes tool calls from streamed events: calls to tools that are not the agent's when buyer tools are dropped, and the agent's own calls on the final call.
+- `src/sse-event.ts` — rewrites the JSON payloads of one SSE event, and keeps Anthropic block indices unique across upstream calls.
 - A new built-in tool is an `AntAgentTool` in `tools.ts`, added in `resolveTools` (`provider.ts`). Name it without the prefix; `antseed_` is added on injection and stripped on execution.
 
 | Rule | Enforced by |
 | --- | --- |
 | The agent's prompt comes first. The buyer's system prompt (Anthropic `system`, the first OpenAI `system` message, Responses `instructions`) follows, wrapped as client context, and then the agent's `scopeReminder` if it has one. Other buyer instructions (`developer` messages, later `system` messages) are neither wrapped nor followed by the reminder. | `src/system-prompt.test.ts` |
 | With buyer tools allowed, a response mixing internal and buyer tool calls ends the loop and the internal call is not run, because a re-prompt would leave the buyer's call without a result. | `src/provider.test.ts`, `src/tools.test.ts` |
-| `buyerTools` is `drop` by default when the agent declares guardrails, else `allow`. With `drop`, no buyer tool is sent upstream (`tools`, legacy `functions`) and no call to one reaches the buyer or is replayed. Every way out of both loops is filtered: streamed events, a JSON body returned from the stream path, the fallback after a stream error and the final call after `maxIterations`. A turn that stopped only for such a call is ended. A new exit path needs the filter and a test. | `src/provider.test.ts`, `src/agent-loop.test.ts`, `src/buyer-tool-filter.test.ts`, `src/tools.test.ts` |
+| `buyerTools` is `drop` by default when the agent has at least one guardrail, else `allow`. With `drop`, no buyer tool is sent upstream (`tools`, legacy `functions`) and no call to one reaches the buyer or is replayed. Every way out of both loops is filtered: streamed events, a JSON body returned from the stream path, the fallback after a stream error and the final call after `maxIterations`. A turn that stopped only for such a call is ended, and when nothing is left to read the answer is `DROPPED_TOOL_CALL_NOTICE`: the buyer's proxy retries an empty answer on another seller or counts it against this one. A new exit path needs the filter and a test. | `src/provider.test.ts`, `src/agent-loop.test.ts`, `src/tool-call-filter.test.ts`, `src/tools.test.ts` |
 | Anthropic server tools and `mcp_servers` are never sent upstream: they run on the seller's key outside metering. A typed tool is dropped unless its type is a known client-run one, so a new client-run Anthropic tool needs an entry in `ANTHROPIC_CLIENT_TOOL_TYPE`. Responses hosted tools are not filtered. | `src/tools.test.ts`, `src/provider.test.ts` |
 | Discovery metadata is forwarded one field at a time, so a new `Provider` field needs its own line in `provider.ts`. | `src/provider.test.ts` |
 | Sellers run `runAgentLoopStream`, not the buffered loop: the node passes stream callbacks on every request, and each round sets `stream: true`. | review only |
 | Any path other than chat completions or responses is handled as Anthropic format. | review only |
 | The `<!-- antseed-ant-agent -->` marker makes injection idempotent. When the agent has tools, a buyer `tool_choice` other than `auto` (and legacy `function_call`) is removed, so the agent's tools are always injected and callable. | `src/system-prompt.test.ts`, `src/tools.test.ts`, `src/provider.test.ts` |
+| The final call after `maxIterations` never sends the buyer an `antseed_*` call, streamed or as JSON, and the stream still ends as a finished turn. Anthropic content block indices are unique across the upstream calls of one message. | `src/agent-loop.test.ts`, `src/tool-call-filter.test.ts` |
 | A non-JSON body or no matching agent passes through unchanged; a throwing or unknown tool becomes an error tool result, never a failed request. | `src/provider.test.ts`, `src/tools.test.ts` |
 | The buffered loop strips `antseed_*` calls from the final response, even after max iterations. Anthropic array system prompts keep the last buyer `cache_control`. | `src/provider.test.ts`, `src/system-prompt.test.ts` |
 
@@ -32,7 +34,8 @@
 ## Traps
 
 - Discovery fields were dropped twice (`serviceCapabilities`, `serviceUnitBillingModels`), so agent sellers announced no capabilities or unit billing. Forward every new `Provider` field.
-- After `maxIterations` the streaming loop makes one more call with the `antseed_*` tools still in the body and does not suppress `antseed_*` calls in it. Buyer tool calls are filtered there when `buyerTools` is `drop`.
+- After `maxIterations` both loops make one more call with the `antseed_*` tools still in the body. No tool runs after it, so `antseed_*` calls are removed from that answer; if the model only called a tool, the buyer gets an answer with no content.
+- One buyer-facing Anthropic message is built from several upstream calls, each numbering its content blocks from 0. `createBlockIndexShift` renumbers them; a path that forwards events without it sends duplicate indices. Responses `output_index` values are not renumbered across calls.
 - The buyer-tool stream filter passes an event through when its `data:` payload is not a JSON object. That is right for `[DONE]` and keep-alives, and it means a malformed upstream event is not filtered.
 - If `handleRequestStream` throws, the stream falls back to `inner.handleRequest` and sends the JSON body as one chunk, possibly after SSE went out.
 - Stream suppression is substring matching on chunk text; a tool name split across chunks leaks.
