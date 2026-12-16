@@ -892,6 +892,42 @@ describe('BuyerRequestHandler HTTP errors sent as an event stream', () => {
     }
   }
 
+  /** The client's copy of an error the seller streamed in `chunks`. */
+  const streamedError = async (statusCode: number, chunks: string[]) => {
+    const { handler } = sellerAnswering(statusCode, { name: 'chunked', whole: false, start: '', chunks });
+    const response = await handler.sendRequest(chatPeer(), chatRequest(), {});
+    expect(response.headers['content-type']).toBe('application/json');
+    return { response, error: (JSON.parse(decode(response.body)) as { error: Record<string, unknown> }).error };
+  };
+
+  it('keeps a flat code in an error event the client\'s to act on', async () => {
+    const { error } = await streamedError(400, ['event: error\ndata: {"code":"context_length_exceeded",', '"message":"too long"}\n\n']);
+    expect(error).toEqual({ code: 'context_length_exceeded', message: 'too long', type: 'api_error' });
+  });
+
+  it('tells a seller\'s error by the details beside it', async () => {
+    const { error } = await streamedError(400, [`event: error\ndata: ${JSON.stringify({ error: { message: 'Bad' }, details: { size: { _errors: ['too big'] } } })}\n\n`]);
+    expect(error.antseed_fault).toBe('peer');
+    expect(error.peer_message).toBe('Bad: size: too big');
+  });
+
+  it('rebuilds a seller\'s failing self health check sent as an event stream', async () => {
+    const failingSince = Date.UTC(2026, 9, 30, 2, 38);
+    const sellerError = {
+      type: 'seller_self_health_failing', code: 'seller_self_health_failing', upstream_status: 429,
+      message: 'seller prose that is not shown as the lead', service: 'gpt-6-sol',
+      service_health: { status: 'failing', reason: 'timeout', consecutiveFailures: 3, failingSince, injected: 'x' },
+    };
+    const { response, error } = await streamedError(503, [`event: error\ndata: ${JSON.stringify({ error: sellerError })}\n\n`]);
+    expect(response.statusCode).toBe(503);
+    expect(error.code).toBe('seller_self_health_failing');
+    expect(error.service_health).toEqual({ status: 'failing', reason: 'timeout', consecutiveFailures: 3, failingSince });
+    expect(error.upstream_status).toBe(429);
+    expect((error.message as string).split('\n')[0]).toBe(
+      'The seller\'s self health check for "gpt-6-sol" has been failing since 2026-10-30 02:38 UTC (the upstream timed out, 3 failed checks in a row).',
+    );
+  });
+
   it('counts a split error\'s start frame toward the buffer limit, up to the limit exactly', async () => {
     const { error } = errors.context_length_exceeded;
     const stream = `event: error\ndata: ${JSON.stringify({ error })}\n\n`;

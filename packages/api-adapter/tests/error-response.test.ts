@@ -5,6 +5,7 @@ import {
   type SerializedHttpResponse,
   type ServiceApiProtocol,
 } from '../src/index.js';
+import { MAX_SSE_ERROR_FRAMES } from '../src/response-transform.js';
 
 const CONTEXT_ERROR = {
   message: 'This model\'s maximum context length is 128000 tokens.',
@@ -29,41 +30,65 @@ const STALE_HEADERS = {
   'x-request-id': 'upstream-1',
 };
 
-describe('transformResponse with an HTTP error and a streamed request', () => {
-  const pairs: Array<{ from: ServiceApiProtocol; to: ServiceApiProtocol }> = [
-    { from: 'openai-chat-completions', to: 'openai-responses' },
-    { from: 'openai-responses', to: 'openai-chat-completions' },
-    { from: 'openai-chat-completions', to: 'anthropic-messages' },
-  ];
+const PROTOCOLS: ServiceApiProtocol[] = ['openai-chat-completions', 'openai-responses', 'anthropic-messages'];
+const TRANSLATED_PAIRS = PROTOCOLS.flatMap((from) => PROTOCOLS.filter((to) => to !== from).map((to) => ({ from, to })));
 
-  for (const { from, to } of pairs) {
+describe('transformResponse with an HTTP error and a streamed request', () => {
+  /** The seller's error as its protocol writes it. */
+  const sellerError = (from: ServiceApiProtocol, error: { message: string; type: string } & Record<string, unknown>) =>
+    from === 'anthropic-messages' ? { type: 'error', error: { type: error.type, message: error.message } } : { error };
+
+  for (const { from, to } of TRANSLATED_PAIRS) {
     it(`answers a 400 context_length_exceeded from ${from} as ${to} JSON, never SSE`, () => {
       const result = transformResponse(
-        response(400, STALE_HEADERS, JSON.stringify({ error: CONTEXT_ERROR })),
+        response(400, STALE_HEADERS, JSON.stringify(sellerError(from, CONTEXT_ERROR))),
         { from, to, streamRequested: true },
       )!;
       expect(result.statusCode).toBe(400);
       expect(result.headers).toEqual({ 'x-request-id': 'upstream-1', 'content-type': 'application/json' });
       if (to === 'anthropic-messages') {
-        expect(jsonOf(result)).toEqual({ type: 'error', error: { type: 'api_error', message: CONTEXT_ERROR.message } });
+        expect(jsonOf(result)).toEqual({ type: 'error', error: { type: 'invalid_request_error', message: CONTEXT_ERROR.message } });
       } else {
-        expect(jsonOf(result)).toEqual({ error: CONTEXT_ERROR });
+        expect(jsonOf(result)).toEqual({
+          error: from === 'anthropic-messages' ? { type: 'invalid_request_error', message: CONTEXT_ERROR.message } : CONTEXT_ERROR,
+        });
       }
     });
 
     it(`answers a 429 from ${from} as ${to} JSON, never SSE`, () => {
       const result = transformResponse(
-        response(429, STALE_HEADERS, JSON.stringify({ error: { message: 'Rate limit exceeded', type: 'rate_limit_error' } })),
+        response(429, STALE_HEADERS, JSON.stringify(sellerError(from, { message: 'Rate limit exceeded', type: 'rate_limit_error' }))),
         { from, to, streamRequested: true },
       )!;
       expect(result.statusCode).toBe(429);
       expect(result.headers).toEqual({ 'x-request-id': 'upstream-1', 'content-type': 'application/json' });
       expect(new TextDecoder().decode(result.body)).not.toContain('event:');
       expect(jsonOf(result)).toEqual(to === 'anthropic-messages'
-        ? { type: 'error', error: { type: 'api_error', message: 'Rate limit exceeded' } }
+        ? { type: 'error', error: { type: 'rate_limit_error', message: 'Rate limit exceeded' } }
         : { error: { message: 'Rate limit exceeded', type: 'rate_limit_error' } });
     });
   }
+
+  it('gives a Messages client the error type the Messages API gives for the status', () => {
+    const types: Record<number, string> = {
+      400: 'invalid_request_error',
+      401: 'authentication_error',
+      403: 'permission_error',
+      404: 'not_found_error',
+      413: 'request_too_large',
+      429: 'rate_limit_error',
+      529: 'overloaded_error',
+      500: 'api_error',
+      503: 'api_error',
+    };
+    for (const [status, type] of Object.entries(types)) {
+      const result = transformResponse(
+        response(Number(status), {}, JSON.stringify({ error: { message: 'Failed.', type: 'server_error' } })),
+        { from: 'openai-chat-completions', to: 'anthropic-messages' },
+      )!;
+      expect(jsonOf(result), `status ${status}`).toEqual({ type: 'error', error: { type, message: 'Failed.' } });
+    }
+  });
 });
 
 describe('transformResponse with an HTTP error sent as an event stream', () => {
@@ -73,7 +98,7 @@ describe('transformResponse with an HTTP error sent as an event stream', () => {
     'openai-responses': `event: error\ndata: ${JSON.stringify({ type: 'error', code: 'context_length_exceeded', message: CONTEXT_ERROR.message, param: 'input', sequence_number: 0 })}\n\n`,
     'anthropic-messages': `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: PROMPT_TOO_LONG } })}\n\n`,
   };
-  const protocols = Object.keys(streams) as Array<keyof typeof streams>;
+  const protocols = PROTOCOLS as Array<keyof typeof streams>;
 
   for (const from of protocols) {
     for (const to of protocols.filter((protocol) => protocol !== from)) {
@@ -87,7 +112,7 @@ describe('transformResponse with an HTTP error sent as an event stream', () => {
         const message = from === 'anthropic-messages' ? PROMPT_TOO_LONG : CONTEXT_ERROR.message;
         const body = jsonOf(result);
         if (to === 'anthropic-messages') {
-          expect(body).toEqual({ type: 'error', error: { type: 'api_error', message } });
+          expect(body).toEqual({ type: 'error', error: { type: 'invalid_request_error', message } });
         } else {
           const error = body.error as Record<string, unknown>;
           expect(error.message).toBe(message);
@@ -251,12 +276,56 @@ describe('errorEventStreamAsJson', () => {
       .toEqual({ error: { message: 'upstream failed', type: 'api_error' } });
     expect(jsonOf(errorEventStreamAsJson(response(502, sse, '  Bad gateway  '), 'anthropic-messages')))
       .toEqual({ type: 'error', error: { type: 'api_error', message: 'Bad gateway' } });
+    // With no type of its own, a Messages error takes the one the Messages API gives the status.
+    expect(jsonOf(errorEventStreamAsJson(response(404, sse, 'event: error\ndata: no such model\n\n'), 'anthropic-messages')))
+      .toEqual({ type: 'error', error: { type: 'not_found_error', message: 'no such model' } });
     expect(jsonOf(errorEventStreamAsJson(response(502, sse, 'data: [DONE]\n\n'), 'openai-chat-completions')))
       .toEqual({ error: { message: 'Upstream error', type: 'api_error' } });
     expect(jsonOf(errorEventStreamAsJson(response(502, sse, ''), 'openai-chat-completions')))
       .toEqual({ error: { message: 'Upstream error', type: 'api_error' } });
     const long = jsonOf(errorEventStreamAsJson(response(502, sse, 'x'.repeat(5_000)), 'openai-responses'));
     expect(((long.error as Record<string, unknown>).message as string).length).toBe(1_000);
+  });
+
+  it('reads the error shapes the buyer reads from a JSON error body', () => {
+    // A flat code and message in an `event: error` frame.
+    expect(jsonOf(errorEventStreamAsJson(
+      response(400, sse, `event: error\ndata: ${JSON.stringify({ code: 'context_length_exceeded', message: 'too long' })}\n\n`),
+      'openai-chat-completions',
+    ))).toEqual({ error: { code: 'context_length_exceeded', message: 'too long', type: 'api_error' } });
+    // Not without the event name: data with a code and a message is not an error by itself.
+    expect(jsonOf(errorEventStreamAsJson(
+      response(400, sse, `data: ${JSON.stringify({ code: 'context_length_exceeded', message: 'too long' })}\n\n`),
+      'openai-chat-completions',
+    ))).toEqual({ error: { message: JSON.stringify({ code: 'context_length_exceeded', message: 'too long' }), type: 'api_error' } });
+    // A code alone.
+    expect(jsonOf(errorEventStreamAsJson(
+      response(404, sse, `event: error\ndata: ${JSON.stringify({ error: 'model_not_found' })}\n\n`),
+      'openai-responses',
+    ))).toEqual({ error: { code: 'model_not_found', message: 'model_not_found', type: 'api_error' } });
+    // Details beside the error join it; an error's own details stay.
+    const details = { size: { _errors: ['too big'] } };
+    expect(jsonOf(errorEventStreamAsJson(
+      response(400, sse, `event: error\ndata: ${JSON.stringify({ error: { message: 'Bad' }, details })}\n\n`),
+      'openai-chat-completions',
+    ))).toEqual({ error: { message: 'Bad', details, type: 'api_error' } });
+    const own = { field: 'own' };
+    expect(jsonOf(errorEventStreamAsJson(
+      response(400, sse, `event: error\ndata: ${JSON.stringify({ error: { message: 'Bad', details: own }, details })}\n\n`),
+      'openai-chat-completions',
+    ))).toEqual({ error: { message: 'Bad', details: own, type: 'api_error' } });
+  });
+
+  it(`reads at most ${MAX_SSE_ERROR_FRAMES} frames for the error`, () => {
+    const error = { code: 'context_length_exceeded', message: 'too long' };
+    const stream = (before: number) => 'data: {x\n\n'.repeat(before) + `data: ${JSON.stringify({ error })}\n\n`;
+    // The last frame read.
+    expect(jsonOf(errorEventStreamAsJson(response(400, sse, stream(MAX_SSE_ERROR_FRAMES - 1)), 'openai-responses')))
+      .toEqual({ error: { ...error, type: 'api_error' } });
+    // One frame past it: the text read so far stands for the error.
+    const past = jsonOf(errorEventStreamAsJson(response(400, sse, stream(MAX_SSE_ERROR_FRAMES)), 'openai-responses')).error as Record<string, unknown>;
+    expect(past.code).toBeUndefined();
+    expect(past.message).toBe(Array.from({ length: 333 }, () => '{x').join('\n') + '\n{');
   });
 
   it('returns a success or a non-stream error as it is', () => {

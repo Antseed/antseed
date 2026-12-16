@@ -523,14 +523,17 @@ export class BuyerRequestHandler {
 
       resetTimeout(streamInitialResponseTimeoutMs);
 
-      const finish = (response: SerializedHttpResponse, raw: SerializedHttpResponse = response, errorStartBody?: Uint8Array): void => {
+      // `clientStartBody`: the start-frame body of an error stream, for the client's copy only. Passed by
+      // the stream's end alone, never read from `errorStartBody`: an answer can still end in a whole
+      // response after a stream started, and that one has no start frame.
+      const finish = (response: SerializedHttpResponse, raw: SerializedHttpResponse = response, clientStartBody?: Uint8Array): void => {
         if (settled) return;
         settled = true;
         if (activeTimeout) clearTimeout(activeTimeout);
         cleanupAbortListener();
         cleanupConnectionListener();
         const cleaned = stripPeerControlledResponseHeaders(stripStreamingHeader(response));
-        if (errorStartBody && errorStartBody.length > 0) streamedErrorStartBodies.set(cleaned, errorStartBody);
+        if (clientStartBody && clientStartBody.length > 0) streamedErrorStartBodies.set(cleaned, clientStartBody);
         // The wire bytes differ only for a sealed worker answer; receipts otherwise use the cleaned response.
         wireResponse = raw === response ? null : stripPeerControlledResponseHeaders(stripStreamingHeader(raw));
         debugLog(`[BuyerRequest] Response for ${req.requestId.slice(0, 8)}: status=${cleaned.statusCode} (${Date.now() - startTime}ms, ${cleaned.body.length}b)`);

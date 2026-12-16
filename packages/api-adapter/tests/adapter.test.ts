@@ -1733,7 +1733,7 @@ describe('transformResponse', () => {
     const body = JSON.parse(new TextDecoder().decode(transformed!.body)) as Record<string, unknown>;
     expect(body).toEqual({
       type: 'error',
-      error: { type: 'api_error', message: 'Rate limit exceeded' },
+      error: { type: 'rate_limit_error', message: 'Rate limit exceeded' },
     });
   });
 
@@ -3329,7 +3329,7 @@ describe('transformResponse responses to anthropic', () => {
     expect(body).toEqual({
       type: 'error',
       error: {
-        type: 'api_error',
+        type: 'rate_limit_error',
         message: 'Rate limit exceeded',
       },
     });

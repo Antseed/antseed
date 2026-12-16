@@ -132,7 +132,7 @@ function transformErrorResponse(
   options: ServiceApiResponseTransformOptions,
 ): SerializedHttpResponse {
   const body = options.to === 'anthropic-messages'
-    ? { type: 'error', error: { type: 'api_error', message: extractErrorMessage(parsed) } }
+    ? { type: 'error', error: { type: anthropicErrorType(response.statusCode), message: extractErrorMessage(parsed) } }
     : { error: normalizeOpenAIError(parsed) };
   return {
     ...response,
@@ -141,8 +141,29 @@ function transformErrorResponse(
   };
 }
 
+/** The Messages API's error type for an HTTP status, as it answers one itself. */
+function anthropicErrorType(statusCode: number): string {
+  switch (statusCode) {
+    case 400: return 'invalid_request_error';
+    case 401: return 'authentication_error';
+    case 403: return 'permission_error';
+    case 404: return 'not_found_error';
+    case 413: return 'request_too_large';
+    case 429: return 'rate_limit_error';
+    case 529: return 'overloaded_error';
+    default: return 'api_error';
+  }
+}
+
 /** Error text with no structured error is cut to this many characters. */
 const MAX_ERROR_TEXT_CHARS = 1_000;
+
+/**
+ * An error stream is read for at most this many frames. Past them, its error is its text so far: a
+ * stream of frames that are not errors (each one a failed parse) must not hold the event loop for
+ * the whole of what the buyer buffered.
+ */
+export const MAX_SSE_ERROR_FRAMES = 1_000;
 
 /**
  * Fields a seller's free-tier refusal carries beside its error, flat (as the seller writes them) or
@@ -172,7 +193,7 @@ export function errorEventStreamAsJson(
 
   const headers = errorJsonHeaders(response.headers);
   const text = decoder.decode(response.body).trim();
-  if (parseJsonObject(text)) return { ...response, headers };
+  if (text.startsWith('{') && parseJsonObject(text)) return { ...response, headers };
 
   const { error, envelope } = readSseError(text);
   const refusal: Record<string, unknown> = {};
@@ -185,7 +206,7 @@ export function errorEventStreamAsJson(
         type: 'error',
         error: {
           ...error,
-          type: typeof error.type === 'string' && error.type.length > 0 ? error.type : 'api_error',
+          type: typeof error.type === 'string' && error.type.length > 0 ? error.type : anthropicErrorType(response.statusCode),
           message: extractErrorMessage({ error }),
         },
       }
@@ -196,13 +217,14 @@ export function errorEventStreamAsJson(
 /**
  * The error of an SSE body, read in one pass over its events (LF, CRLF or lone-CR lines): the
  * first frame with a structured error, with the frame it came in; else the events' data as text
- * (never `[DONE]`), or the body itself when it has no events.
+ * (never `[DONE]`), or the body itself when it has no events. Only the first
+ * `MAX_SSE_ERROR_FRAMES` frames are read, and only data that opens a JSON object is parsed.
  */
 function readSseError(text: string): { error: Record<string, unknown>; envelope: Record<string, unknown> | null } {
   const lines = text.replace(/\r\n?/g, '\n');
   let fallback = '';
   let sawEvent = false;
-  for (let start = 0; start < lines.length;) {
+  for (let start = 0, frames = 0; start < lines.length && frames < MAX_SSE_ERROR_FRAMES; frames++) {
     const end = lines.indexOf('\n\n', start);
     const block = lines.slice(start, end === -1 ? lines.length : end);
     start = end === -1 ? lines.length : end + 2;
@@ -211,8 +233,8 @@ function readSseError(text: string): { error: Record<string, unknown>; envelope:
     sawEvent = true;
     const data = event.data.trim();
     if (data.length === 0 || data === '[DONE]') continue;
-    const parsed = parseJsonObject(data);
-    const error = parsed ? errorObjectOf(parsed) : null;
+    const parsed = data.startsWith('{') ? parseJsonObject(data) : null;
+    const error = parsed ? errorObjectOf(parsed, event.event) : null;
     if (error) return { error, envelope: parsed };
     // Only as much text as the message can hold is kept.
     const room = MAX_ERROR_TEXT_CHARS - fallback.length;
@@ -222,19 +244,32 @@ function readSseError(text: string): { error: Record<string, unknown>; envelope:
   return { error: { message: message || 'Upstream error' }, envelope: null };
 }
 
-function errorObjectOf(parsed: Record<string, unknown>): Record<string, unknown> | null {
+/**
+ * The error in one frame, in every shape the buyer reads from a JSON error body (`parsePeerError`).
+ * `eventName` is the frame's `event:`; an outer `details` joins an error that has none.
+ */
+function errorObjectOf(parsed: Record<string, unknown>, eventName: string | null): Record<string, unknown> | null {
+  const error = frameErrorOf(parsed, eventName);
+  return error && parsed.details !== undefined && error.details === undefined
+    ? { ...error, details: parsed.details }
+    : error;
+}
+
+function frameErrorOf(parsed: Record<string, unknown>, eventName: string | null): Record<string, unknown> | null {
   // Chat `{"error":{...}}`, Responses `event: error` and Anthropic `{"type":"error","error":{...}}`.
   if (isRecord(parsed.error)) return parsed.error;
-  // A flat error: `{"error":"<code>","message":"..."}`.
-  if (typeof parsed.error === 'string' && typeof parsed.message === 'string') {
-    return { message: parsed.message, code: parsed.error };
+  // A flat error: `{"error":"<code>","message":"..."}`, or the code alone.
+  if (typeof parsed.error === 'string' && parsed.error.trim().length > 0) {
+    return { message: typeof parsed.message === 'string' ? parsed.message : parsed.error, code: parsed.error };
   }
   // Responses `response.failed`.
   if (isRecord(parsed.response) && isRecord(parsed.response.error)) return parsed.response.error;
-  // Responses' top-level error event `{"type":"error","code":...,"message":...}`: its `type` names
-  // the event, not the error.
-  if (parsed.type === 'error' && typeof parsed.message === 'string') {
-    const { type: _event, sequence_number: _sequence, ...fields } = parsed;
+  // Responses' top-level error event `{"type":"error","code":...,"message":...}`, or a flat
+  // `{"code":...,"message":...}` in an `event: error` frame. A `type` of `error` names the event,
+  // not the error.
+  if ((parsed.type === 'error' || eventName === 'error') && typeof parsed.message === 'string') {
+    const { sequence_number: _sequence, ...fields } = parsed;
+    if (fields.type === 'error') delete fields.type;
     return fields;
   }
   return null;

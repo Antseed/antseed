@@ -6409,6 +6409,7 @@ export class BuyerProxy {
       const upstreamJson = peerResponseProtocol ? errorEventStreamAsJson(upstream, peerResponseProtocol) : upstream
       let prepared = adaptBuyerFaultErrorResponse(upstreamJson, requestProtocol)
       // Read before translation: a Messages error has no `code`, so a translated reply no longer says it.
+      // No later step adds that code to a 400 or 404, so this verdict is the reply's.
       const modelNotFound = !isControlPlaneServicesPath(requestForPeer.path) && isModelNotFoundResponse(prepared)
       const freeTierRefusal = adaptFreeTierRefusal(prepared)
       prepared = freeTierRefusal ?? adaptPeerResponse(prepared)
@@ -6436,13 +6437,7 @@ export class BuyerProxy {
       if (prepared.statusCode === 402) {
         prepared = inject402PeerId(prepared, selectedPeer.peerId)
       }
-      return {
-        response: prepared,
-        freeTierRefusal,
-        adaptedNoAnswer,
-        untranslatedClientEmpty,
-        modelNotFound: modelNotFound || (!isControlPlaneServicesPath(requestForPeer.path) && isModelNotFoundResponse(prepared)),
-      }
+      return { response: prepared, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty, modelNotFound }
     }
     const startTime = Date.now()
     const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs)
