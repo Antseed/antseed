@@ -87,8 +87,8 @@ contract M005VerificationModulesTest is Test {
         c.captiveSlot = script.defaultGuardrails(1);
         c.teeSlot = script.defaultGuardrails(2);
         c.billingSlot = script.defaultGuardrails(3);
-        c.kbfShareBps = 5_000;
-        c.billingShareBps = 5_000;
+        c.kbfShareBps = 10_000;
+        c.billingShareBps = 0;
         c.rewardsStartEpoch = script.UNSET();
         c.registryGraceSeconds = script.UNSET();
         c.rewardsGraceSeconds = script.UNSET();
@@ -130,7 +130,7 @@ contract M005VerificationModulesTest is Test {
         assertEq(address(d.billing), vm.computeCreateAddress(owner, n + 7));
         assertEq(address(d.captive), vm.computeCreateAddress(owner, n + 8));
         assertEq(address(d.tee), vm.computeCreateAddress(owner, n + 9));
-        assertEq(vm.getNonce(owner), n + 10 + 4 + 2 + 2, "10 deploys, 4 slots, 2 audits, 2 shares");
+        assertEq(vm.getNonce(owner), n + 10 + 4 + 2 + 1, "10 deploys, 4 slots, 2 audits, 1 non-zero share");
 
         // Clock and wiring.
         assertEq(address(d.auditorRoster.emissionsGate()), address(gate));
@@ -182,16 +182,17 @@ contract M005VerificationModulesTest is Test {
         _assertSlot(vr, 2, address(d.tee), false, 10_000, 10_000, 2_500, 2_500);
         _assertSlot(vr, 3, address(d.billing), true, 0, 0, 0, 0);
 
-        // Rewards: KBF and billing are pro-rata audits at 50% each, rewards off.
+        // Rewards: KBF and billing are listed as pro-rata audits, with 100% KBF / 0% billing by default, rewards off.
         for (uint256 i; i < 2; ++i) {
             address audit = i == 0 ? address(d.kbf) : address(d.billing);
+            uint256 expectedShare = i == 0 ? 10_000 : 0;
             assertTrue(d.rewards.isAudit(audit));
             AntseedVerificationRewards.AuditConfig memory c = d.rewards.auditConfig(audit);
             assertTrue(c.mode == IAntseedVerificationRewards.AuditMode.PRO_RATA);
             assertEq(c.rewardsStartEpoch, d.rewards.REWARDS_OFF(), "rewards stay off");
-            assertEq(d.rewards.auditShareBps(audit), 5_000);
+            assertEq(d.rewards.auditShareBps(audit), expectedShare);
             assertEq(d.rewards.auditShareBpsAt(audit, 3), 0, "shares apply from the next epoch");
-            assertEq(d.rewards.auditShareBpsAt(audit, 4), 5_000);
+            assertEq(d.rewards.auditShareBpsAt(audit, 4), expectedShare);
         }
         assertFalse(d.rewards.isAudit(address(d.captive)));
         assertFalse(d.rewards.isAudit(address(d.tee)));
@@ -240,8 +241,8 @@ contract M005VerificationModulesTest is Test {
         _assertSlot(vr, 1, address(d.captive), true, 0, 0, 0, 0);
         _assertSlot(vr, 2, address(d.tee), false, 10_000, 10_000, 2_500, 2_500);
         _assertSlot(vr, 3, address(d.billing), true, 0, 0, 0, 0);
-        assertEq(d.rewards.auditShareBps(address(d.kbf)), 5_000);
-        assertEq(d.rewards.auditShareBps(address(d.billing)), 5_000);
+        assertEq(d.rewards.auditShareBps(address(d.kbf)), 10_000);
+        assertEq(d.rewards.auditShareBps(address(d.billing)), 0);
         assertEq(d.rewards.auditConfig(address(d.kbf)).rewardsStartEpoch, d.rewards.REWARDS_OFF(), "rewards off");
         assertEq(d.rewards.auditConfig(address(d.billing)).rewardsStartEpoch, d.rewards.REWARDS_OFF());
         assertEq(d.boundaries.blockhashStore(), address(0));
@@ -481,7 +482,7 @@ contract M005VerificationModulesTest is Test {
         script.runWith(settings);
 
         settings = config();
-        settings.billingShareBps = 5_001;
+        settings.billingShareBps = 1;
         vm.expectRevert("M005: audit shares above 100%");
         script.runWith(settings);
 

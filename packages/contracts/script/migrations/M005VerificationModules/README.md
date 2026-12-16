@@ -86,13 +86,14 @@ In the same broadcast, from `VERIFICATION_OWNER`:
    | 3 | `AntseedBillingAudits` | true | true | 0 | 0 | 0 | 0 |
 
 2. **Rewards:** `rewards.setAudit(kbf, true, PRO_RATA)` and `rewards.setAudit(billing, true,
-   PRO_RATA)`, then `setAuditShareBps` for each (5,000 and 5,000 by default). Rewards stay off
+   PRO_RATA)`, then `setAuditShareBps` for each non-zero share (10,000 for KBF and 0 for billing by
+   default, so only KBF earns credits until billing's share is raised). Rewards stay off
    (`REWARDS_OFF`) unless `V2_REWARDS_START_EPOCH` is set; then `setRewardsStartEpoch(kbf, epoch)` and
    `setRewardsStartEpoch(billing, epoch)`. Each audit's `maxAuditorShareBps` (2,000) and
    `maxCreditsPerAuditorPerEpoch` (100) stay at the contract's defaults. The captive-base and TEE
    modules earn no rewards.
 3. **Timing, only when set:** `verificationRegistry.setGraceSeconds`, `rewards.setGraceSeconds`,
-   `rewards.setClaimDelayEpochs`. Unset, the contracts keep their defaults (no grace, no delay).
+   `rewards.setClaimDelayEpochs`. Unset, the contracts keep their defaults (no grace, 1-epoch claim delay).
    When the run sets a grace, the rewards grace must be at least the registry grace (each read from
    the contract when unset): the registry takes last epoch's billing reports for its grace, and one
    that arrives after the rewards grace closed records its verdict but earns no credit. The script
@@ -136,8 +137,8 @@ Optional:
 | `<MODULE>_SLOT_MIN_BUYER_CAP_BPS` | per slot table | 0 to 10,000 |
 | `<MODULE>_SLOT_MAX_SELLER_BONUS_BPS` | per slot table | 0 to 10,000 (the registry's cap) |
 | `<MODULE>_SLOT_MAX_BUYER_BONUS_BPS` | per slot table | 0 to 10,000 |
-| `KBF_V2_SHARE_BPS` | 5,000 | KBF's share of the V2 rewards budget |
-| `BILLING_SHARE_BPS` | 5,000 | Billing's share; the two together at most 10,000 |
+| `KBF_V2_SHARE_BPS` | 10,000 | KBF's share of the V2 rewards budget (100% by default) |
+| `BILLING_SHARE_BPS` | 0 | Billing's share (0 by default: earns no credits while 0); the two together at most 10,000 |
 | `V2_REWARDS_START_EPOCH` | unset (rewards off) | First epoch KBF and billing credits count |
 | `VERIFICATION_REGISTRY_GRACE_SECONDS` | unset | Audit window into the next epoch, 0 to one epoch |
 | `VERIFICATION_REWARDS_GRACE_SECONDS` | unset | Credit window into the next epoch, 0 to one epoch, at least the registry grace |

@@ -57,21 +57,25 @@ function receiptFile(context, simulated = false) {
   return context.forkTest ? path.join(context.receiptDirectory, path.relative(CONTRACTS_ROOT, file)) : file;
 }
 
-/** The script's defaults for the KBF and billing rewards shares. */
-export const DEFAULT_SHARE_BPS = 5_000;
+/** The script's defaults for the KBF and billing rewards shares (100% KBF, 0% billing). */
+export const DEFAULT_KBF_SHARE_BPS = 10_000;
+export const DEFAULT_BILLING_SHARE_BPS = 0;
 
 /**
- * The KBF and billing rewards shares, fixed at the first run: `KBF_V2_SHARE_BPS` and `BILLING_SHARE_BPS`, 5000 each by
- * default, whole bps from 0 to 10000 that add up to at most 10000.
+ * The KBF and billing rewards shares, fixed at the first run: `KBF_V2_SHARE_BPS` (default 10000) and
+ * `BILLING_SHARE_BPS` (default 0), whole bps from 0 to 10000 that add up to at most 10000.
  */
 export function parseShares(env = process.env) {
-  const share = (name) => {
+  const share = (name, fallback) => {
     const value = env[name]?.trim();
-    if (value === undefined || value === '') return DEFAULT_SHARE_BPS;
+    if (value === undefined || value === '') return fallback;
     if (!/^\d+$/.test(value) || Number(value) > 10_000) throw new Error(`${name} must be whole bps from 0 to 10000`);
     return Number(value);
   };
-  const shares = { kbfShareBps: share('KBF_V2_SHARE_BPS'), billingShareBps: share('BILLING_SHARE_BPS') };
+  const shares = {
+    kbfShareBps: share('KBF_V2_SHARE_BPS', DEFAULT_KBF_SHARE_BPS),
+    billingShareBps: share('BILLING_SHARE_BPS', DEFAULT_BILLING_SHARE_BPS),
+  };
   if (shares.kbfShareBps + shares.billingShareBps > 10_000) throw new Error('KBF_V2_SHARE_BPS and BILLING_SHARE_BPS add up to more than 10000');
   return shares;
 }
@@ -79,8 +83,8 @@ export function parseShares(env = process.env) {
 /** A checkpoint's shares; one written before they were recorded has the defaults. */
 function sharesOf(checkpoint) {
   return {
-    kbfShareBps: checkpoint.kbfShareBps ?? DEFAULT_SHARE_BPS,
-    billingShareBps: checkpoint.billingShareBps ?? DEFAULT_SHARE_BPS,
+    kbfShareBps: checkpoint.kbfShareBps ?? DEFAULT_KBF_SHARE_BPS,
+    billingShareBps: checkpoint.billingShareBps ?? DEFAULT_BILLING_SHARE_BPS,
   };
 }
 

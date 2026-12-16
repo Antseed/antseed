@@ -2761,7 +2761,7 @@ test('M005 binds the deploy environment to the original nonce, store and shares'
   assert.equal(environment.EPOCH_BOUNDARIES_BLOCKHASH_STORE, M005_STORE);
   assert.equal(environment.EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE, 'false');
   assert.equal(environment.BILLING_EXCESSIVE_PRICE_SEVERITY, undefined, 'the billing checks keep their contract defaults');
-  assert.deepEqual([environment.KBF_V2_SHARE_BPS, environment.BILLING_SHARE_BPS], ['5000', '5000'], 'a checkpoint without shares has the defaults');
+  assert.deepEqual([environment.KBF_V2_SHARE_BPS, environment.BILLING_SHARE_BPS], ['10000', '0'], 'a checkpoint without shares has the defaults');
   const shared = m005.environment(context, { state: 'ready', deployment: { checkpoint: { ...checkpoint, kbfShareBps: 7000, billingShareBps: 3000 } } },
     { verificationOwner: checkpoint.owner }, { KBF_V2_SHARE_BPS: '100' });
   assert.deepEqual([shared.KBF_V2_SHARE_BPS, shared.BILLING_SHARE_BPS], ['7000', '3000'], 'always the first run\'s shares');
@@ -2823,15 +2823,15 @@ test('M005 refuses a changed store, owner, shares or baseline before sending tra
 });
 
 
-test('M005 takes whole-bps shares that add up to at most 100%, 5000 each by default', () => {
-  assert.deepEqual(parseM005Shares({}), { kbfShareBps: 5000, billingShareBps: 5000 });
-  assert.deepEqual(parseM005Shares({ KBF_V2_SHARE_BPS: '10000', BILLING_SHARE_BPS: '0' }), { kbfShareBps: 10000, billingShareBps: 0 });
-  assert.throws(() => parseM005Shares({ KBF_V2_SHARE_BPS: '6000' }), /add up to more than 10000/);
+test('M005 takes whole-bps shares that add up to at most 100%, 10000 KBF / 0 billing by default', () => {
+  assert.deepEqual(parseM005Shares({}), { kbfShareBps: 10000, billingShareBps: 0 });
+  assert.deepEqual(parseM005Shares({ KBF_V2_SHARE_BPS: '5000', BILLING_SHARE_BPS: '5000' }), { kbfShareBps: 5000, billingShareBps: 5000 });
+  assert.throws(() => parseM005Shares({ BILLING_SHARE_BPS: '1' }), /add up to more than 10000/);
   assert.throws(() => parseM005Shares({ BILLING_SHARE_BPS: '1.5' }), /whole bps/);
   assert.throws(() => parseM005Shares({ BILLING_SHARE_BPS: '10001' }), /whole bps/);
 });
 
-test('M005 is active only once both audit shares are set: a broadcast stopped before setAuditShareBps resumes', () => {
+test('M005 is active only once all non-zero audit shares are set: a broadcast stopped before setAuditShareBps resumes', () => {
   const checkpoint = m005Checkpoint();
   const state = (shares) => (_rpcUrl, address, signature, args = []) => {
     if (signature.startsWith('moduleSlotPlusOne')) {
@@ -2843,11 +2843,14 @@ test('M005 is active only once both audit shares are set: a broadcast stopped be
     if (signature.startsWith('auditShareBps')) return String(args[0] === checkpoint.kbfAuditsV2Address ? shares[0] : shares[1]);
     assert.fail(`unexpected read ${address} ${signature}`);
   };
-  assert.equal(m005Wired('http://127.0.0.1:0', checkpoint, state([5000, 5000])), true);
-  assert.equal(m005Wired('http://127.0.0.1:0', checkpoint, state([5000, 0])), false, 'stopped before the billing share');
-  assert.equal(m005Wired('http://127.0.0.1:0', checkpoint, state([0, 0])), false, 'stopped before both shares');
+  // Default shares: 10000 KBF, 0 billing (a zero share is never sent, so zero is in place).
+  assert.equal(m005Wired('http://127.0.0.1:0', checkpoint, state([10000, 0])), true);
+  assert.equal(m005Wired('http://127.0.0.1:0', checkpoint, state([0, 0])), false, 'stopped before the KBF share');
+  // Explicit 50/50 split requires both non-zero shares before active.
+  const split = { ...checkpoint, kbfShareBps: 5000, billingShareBps: 5000 };
+  assert.equal(m005Wired('http://127.0.0.1:0', split, state([5000, 5000])), true);
+  assert.equal(m005Wired('http://127.0.0.1:0', split, state([5000, 0])), false, 'stopped before the billing share');
+  assert.equal(m005Wired('http://127.0.0.1:0', split, state([0, 0])), false, 'stopped before both shares');
   // A share the owner changed afterwards is the owner's: still active.
   assert.equal(m005Wired('http://127.0.0.1:0', checkpoint, state([2000, 8000])), true);
-  // A share recorded as zero is never sent, so zero is in place.
-  assert.equal(m005Wired('http://127.0.0.1:0', { ...checkpoint, kbfShareBps: 10000, billingShareBps: 0 }, state([10000, 0])), true);
 });

@@ -66,8 +66,8 @@ contract M005DeployVerificationModules is Script {
     uint256 public constant MIN_CLAIM_DELAY_EPOCHS = 1;
     uint256 public constant MAX_CLAIM_DELAY_EPOCHS = 8;
 
-    uint256 public constant DEFAULT_KBF_SHARE_BPS = 5_000;
-    uint256 public constant DEFAULT_BILLING_SHARE_BPS = 5_000;
+    uint256 public constant DEFAULT_KBF_SHARE_BPS = 10_000;
+    uint256 public constant DEFAULT_BILLING_SHARE_BPS = 0;
 
     struct Config {
         uint256 chainId;

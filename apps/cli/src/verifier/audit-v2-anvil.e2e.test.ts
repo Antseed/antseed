@@ -245,6 +245,9 @@ async function setUpWorld(input: {
     V2_AUDITORS: auditorWallets.map((wallet) => wallet.address).join(','),
     V2_AUDITOR_ROLE_MASK: String(AUDITOR_ROLES),
     V2_REWARDS_START_EPOCH: String(epoch),
+    // Explicitly split 50/50 here (default is 100% KBF / 0% billing) so rewardsScenario tests multi-audit batch claiming.
+    KBF_V2_SHARE_BPS: '5000',
+    BILLING_SHARE_BPS: '5000',
     VERIFICATION_REGISTRY_GRACE_SECONDS: String(GRACE_SECONDS),
     VERIFICATION_REWARDS_GRACE_SECONDS: String(GRACE_SECONDS),
     VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS: '1',
