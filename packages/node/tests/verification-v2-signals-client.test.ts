@@ -141,7 +141,7 @@ describe('VerificationV2SignalsClient', () => {
     expect(result.get(5)!.agent!.captive).toBeUndefined();
   });
 
-  it('ignores a captive penalty recorded under older parameters, as the contract\'s live effect does', async () => {
+  it('keeps a live captive penalty recorded under older parameters, as the contract\'s live effect does', async () => {
     const { provider } = fakeProvider(chain({
       captiveVersion: 2,
       captive: { 4: { tier: 2, cap: 2_500, until: 33, version: 1 }, 5: { tier: 1, cap: 5_000, until: 33, version: 2 } },
@@ -150,7 +150,7 @@ describe('VerificationV2SignalsClient', () => {
       { agentId: 4, services: ['m'] },
       { agentId: 5, services: ['m'] },
     ]);
-    expect(result.get(4)!.agent!.captive).toBeUndefined();
+    expect(result.get(4)!.agent!.captive).toEqual({ tier: 2, sellerCapBps: 2_500, validUntilEpoch: 33 });
     expect(result.get(5)!.agent!.captive).toEqual({ tier: 1, sellerCapBps: 5_000, validUntilEpoch: 33 });
   });
 

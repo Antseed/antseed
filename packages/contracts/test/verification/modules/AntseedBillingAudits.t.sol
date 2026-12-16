@@ -29,6 +29,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
     uint16 private constant IMPOSSIBLE = BillingCodes.FAULT_IMPOSSIBLE_CACHE;
     uint16 private constant CLAIM_OVERCHARGE = BillingCodes.FAULT_CLAIM_OVERCHARGE;
     uint16 private constant EXCESSIVE_PRICE = BillingCodes.FAULT_EXCESSIVE_PRICE;
+    uint16 private constant TOKENIZER = BillingCodes.FAULT_TOKENIZER;
 
     AntseedBillingAudits.BillingVerdict private constant NONE = AntseedBillingAudits.BillingVerdict.NONE;
     AntseedBillingAudits.BillingVerdict private constant CLEAN = AntseedBillingAudits.BillingVerdict.CLEAN;
@@ -180,15 +181,16 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(billing.faultReplacementReports(), 2);
         assertEq(billing.validityEpochs(), 2);
         assertEq(billing.configRound(), 0);
-        assertEq(billing.enabledChecks(), INPUT | OUTPUT | IMPOSSIBLE | CLAIM_OVERCHARGE | EXCESSIVE_PRICE);
+        assertEq(billing.enabledChecks(), INPUT | OUTPUT | IMPOSSIBLE | CLAIM_OVERCHARGE | EXCESSIVE_PRICE | TOKENIZER);
         assertEq(billing.observeChecks(), CLAIM_OVERCHARGE);
         assertEq(_penalty(BillingCodes.CHECK_INPUT_OVERBILL), 1_000);
         assertEq(_penalty(BillingCodes.CHECK_OUTPUT_OVERBILL), 5_000);
         assertEq(_penalty(BillingCodes.CHECK_IMPOSSIBLE_CACHE), 5_000);
         assertEq(_penalty(BillingCodes.CHECK_CLAIM_OVERCHARGE), 0);
         assertEq(_penalty(BillingCodes.CHECK_EXCESSIVE_PRICE), 5_000);
+        assertEq(_penalty(BillingCodes.CHECK_TOKENIZER), 5_000);
         assertTrue(billing.checkConfig(BillingCodes.CHECK_CLAIM_OVERCHARGE).enabled);
-        AntseedBillingAudits.CheckConfig memory unused = billing.checkConfig(5);
+        AntseedBillingAudits.CheckConfig memory unused = billing.checkConfig(6);
         assertFalse(unused.enabled);
         assertEq(unused.penaltyBps, 0);
     }
@@ -221,35 +223,35 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
         billing.setCheck(16, _check(true, 1_000));
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.setCheck(5, _check(true, 10_001));
+        billing.setCheck(6, _check(true, 10_001));
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.setCheck(5, _check(false, 1_000));
+        billing.setCheck(6, _check(false, 1_000));
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
         billing.checkConfig(16);
         vm.prank(address(0xBAD));
         vm.expectRevert();
-        billing.setCheck(5, _check(true, 0));
+        billing.setCheck(6, _check(true, 0));
 
         uint64 beforeRound = billing.configRound();
         billing.setCheck(BillingCodes.CHECK_INPUT_OVERBILL, _check(true, 1_000));
         assertEq(billing.configRound(), beforeRound, "no-op does not bump configRound");
 
         vm.expectEmit(true, false, false, true, address(billing));
-        emit AntseedBillingAudits.CheckConfigSet(5, _check(true, 0), beforeRound + 1);
-        billing.setCheck(5, _check(true, 0));
+        emit AntseedBillingAudits.CheckConfigSet(6, _check(true, 0), beforeRound + 1);
+        billing.setCheck(6, _check(true, 0));
         assertEq(billing.configRound(), beforeRound + 1);
-        assertTrue(billing.enabledChecks() & (uint16(1) << 5) != 0);
-        assertTrue(billing.observeChecks() & (uint16(1) << 5) != 0, "penalty 0 is observe-only");
+        assertTrue(billing.enabledChecks() & (uint16(1) << 6) != 0);
+        assertTrue(billing.observeChecks() & (uint16(1) << 6) != 0, "penalty 0 is observe-only");
 
-        billing.setCheck(5, _check(true, 2_500));
+        billing.setCheck(6, _check(true, 2_500));
         assertEq(billing.configRound(), beforeRound + 2, "a penalty change alone restarts the votes");
-        assertEq(_penalty(5), 2_500);
-        assertTrue(billing.observeChecks() & (uint16(1) << 5) == 0);
+        assertEq(_penalty(6), 2_500);
+        assertTrue(billing.observeChecks() & (uint16(1) << 6) == 0);
 
-        billing.setCheck(5, _check(false, 0));
+        billing.setCheck(6, _check(false, 0));
         assertEq(billing.configRound(), beforeRound + 3);
-        assertTrue(billing.enabledChecks() & (uint16(1) << 5) == 0);
-        assertTrue(billing.observeChecks() & (uint16(1) << 5) == 0);
+        assertTrue(billing.enabledChecks() & (uint16(1) << 6) == 0);
+        assertTrue(billing.observeChecks() & (uint16(1) << 6) == 0);
 
         // Batch update bumps configRound once; an unchanged batch bumps nothing.
         uint8[] memory bits = new uint8[](2);
@@ -373,7 +375,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, FAULT, 0)));
         vm.expectRevert(AntseedBillingAudits.InvalidResults.selector);
         billing.submitBillingAudit(
-            EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, FAULT, uint16(1) << 5))
+            EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, FAULT, uint16(1) << 6))
         );
         vm.expectRevert(AntseedBillingAudits.InvalidResults.selector);
         billing.submitBillingAudit(
@@ -436,6 +438,22 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(penalty, 0);
         assertEq(verificationRegistry.agentActiveMask(agentId), 0, "clean agent costs settlements nothing");
         assertEq(billing.liveEffect(agentId).sellerCapBps, BPS);
+    }
+
+    function test_tokenizer_halvesRewardsAndNeedsTwoReports() public {
+        _fault(auditorA, SERVICE_A, TOKENIZER);
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(NONE));
+        assertEq(billing.liveEffect(agentId).sellerCapBps, BPS);
+
+        _fault(auditorB, SERVICE_A, TOKENIZER);
+        AntseedBillingAudits.BillingServiceStatus memory s = _status(SERVICE_A);
+        assertEq(uint8(s.verdict), uint8(FAULT));
+        assertEq(s.penaltyBps, 5_000);
+        assertEq(s.faultFlags, TOKENIZER);
+        IVerificationModule.Effect memory live = billing.liveEffect(agentId);
+        assertEq(live.sellerCapBps, 5_000);
+        assertEq(live.buyerCapBps, 5_000);
+        assertEq(live.flags & VerificationEffects.FLAG_FAULT, VerificationEffects.FLAG_FAULT);
     }
 
     function test_excessivePrice_halvesRewardsAndNeedsTwoReports() public {

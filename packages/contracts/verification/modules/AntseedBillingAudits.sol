@@ -9,8 +9,8 @@ import { IVerificationModule, VerificationEffects } from "../../interfaces/IVeri
 import { AntseedVerificationModuleBase } from "../base/AntseedVerificationModuleBase.sol";
 import { VerificationLib } from "../lib/VerificationLib.sol";
 
-/// @notice Check bit indices and flag masks for `AntseedBillingAudits`. Bits `0..4` are pre-assigned;
-///         bits `5..15` can be enabled with `setCheck` without redeployment.
+/// @notice Check bit indices and flag masks for `AntseedBillingAudits`. Bits `0..5` are pre-assigned;
+///         bits `6..15` can be enabled with `setCheck` without redeployment.
 library BillingCodes {
     uint8 internal constant CHECK_INPUT_OVERBILL = 0;
     uint8 internal constant CHECK_OUTPUT_OVERBILL = 1;
@@ -21,12 +21,16 @@ library BillingCodes {
     ///         auditors evaluate models above the >10% usage threshold against market reference caps
     ///         and submit confirmed `FAULT`s with signed offer + reference snapshot evidence.
     uint8 internal constant CHECK_EXCESSIVE_PRICE = 4;
+    /// @notice The token-count pre-check: the seller's signed input-token differences disagree with
+    ///         the model's tokenizer across corroborated rounds.
+    uint8 internal constant CHECK_TOKENIZER = 5;
 
     uint16 internal constant FAULT_INPUT_OVERBILL = uint16(1) << CHECK_INPUT_OVERBILL;
     uint16 internal constant FAULT_OUTPUT_OVERBILL = uint16(1) << CHECK_OUTPUT_OVERBILL;
     uint16 internal constant FAULT_IMPOSSIBLE_CACHE = uint16(1) << CHECK_IMPOSSIBLE_CACHE;
     uint16 internal constant FAULT_CLAIM_OVERCHARGE = uint16(1) << CHECK_CLAIM_OVERCHARGE;
     uint16 internal constant FAULT_EXCESSIVE_PRICE = uint16(1) << CHECK_EXCESSIVE_PRICE;
+    uint16 internal constant FAULT_TOKENIZER = uint16(1) << CHECK_TOKENIZER;
 }
 
 /// @notice Billing integrity audits, as a penalty-only verification module that owns its verdicts.
@@ -36,7 +40,7 @@ library BillingCodes {
 ///         Checks: up to 16 billing check bits (`0..15`). The owner sets each one's `CheckConfig`:
 ///         whether it is enabled, and the penalty one confirmed fault of it costs (`penaltyBps`).
 ///         Defaults: input overbill 10%, output overbill 50%, impossible cache 50%, claim overcharge
-///         0% and excessive price 50%. A check with penalty 0 is observe-only: its confirmed findings
+///         0%, excessive price 50% and tokenizer mismatch 50%. A check with penalty 0 is observe-only: its confirmed findings
 ///         are recorded and emitted, but never overwrite a `CLEAN` verdict, never set `FLAG_FAULT`,
 ///         never cut anything and never mark the agent active. Auditors may attach observe-only bits
 ///         to `CLEAN`, `UNDETERMINED` or `FAULT` results. A new check can start observe-only and get a
@@ -280,6 +284,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         _setCheckBit(BillingCodes.CHECK_IMPOSSIBLE_CACHE, CheckConfig({ enabled: true, penaltyBps: 5_000 }));
         _setCheckBit(BillingCodes.CHECK_CLAIM_OVERCHARGE, CheckConfig({ enabled: true, penaltyBps: 0 }));
         _setCheckBit(BillingCodes.CHECK_EXCESSIVE_PRICE, CheckConfig({ enabled: true, penaltyBps: 5_000 }));
+        _setCheckBit(BillingCodes.CHECK_TOKENIZER, CheckConfig({ enabled: true, penaltyBps: 5_000 }));
     }
 
     // ═══════════════════════════════════════════════════════════════════

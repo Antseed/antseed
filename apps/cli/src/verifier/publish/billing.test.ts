@@ -63,8 +63,8 @@ function audit(input: { rows?: string[]; part?: number; records?: ExcessivePrice
 }
 
 const reading = (check: CheckReading['check'], outcome: CheckReading['outcome']): CheckReading => ({ check, subject: 'billing', outcome })
-/** The contract's defaults: 10%, 50%, 50%, observe-only, 50%. */
-const DEFAULT = [cut(1_000), cut(5_000), cut(5_000), OBSERVE, cut(5_000)]
+/** The contract's defaults: 10%, 50%, 50%, observe-only, 50%, 50%. */
+const DEFAULT = [cut(1_000), cut(5_000), cut(5_000), OBSERVE, cut(5_000), cut(5_000)]
 
 test('a faulted seller that prices above the audit cap but under 1.2x cannot clear its fault by being skipped', async () => {
   // The audit skipped the seller (priced above its cap), and the price check passes (under 1.2x): nothing may go out,

@@ -11,9 +11,8 @@ const SELLER_OWNER = getAddress('0x' + '9'.repeat(40))
 const MODEL = 'example-model'
 const SERVICE_HASH = '0x' + 'ab'.repeat(32)
 const QUESTIONS = kbfV2CheckFlag(KBF_V2_CHECK.QUESTIONS)
-const TOKENIZER = kbfV2CheckFlag(KBF_V2_CHECK.TOKENIZER)
 const RANDOMNESS = kbfV2CheckFlag(KBF_V2_CHECK.RANDOMNESS)
-const ALL = QUESTIONS | TOKENIZER | RANDOMNESS
+const ALL = QUESTIONS | RANDOMNESS
 
 function fakeSuite(input: { enabled?: number; reported?: { verdict: number; checks: number } } = {}) {
   const submitted: unknown[] = []
@@ -52,35 +51,35 @@ function audit(readings: CheckReading[], questions: 'SAME' | 'DIFF' | 'UNDETERMI
 
 test('a KBF V2 DIFF names the check of every model test that flagged it', async () => {
   const { suite } = fakeSuite()
-  const prepared = await prepareKbfV2({ suite, self: SELF, audit: audit([reading('kbf', 'flag'), reading('tokens', 'pass'), reading('flips', 'flag')], 'DIFF') })
+  const prepared = await prepareKbfV2({ suite, self: SELF, audit: audit([reading('kbf', 'flag'), reading('flips', 'flag')], 'DIFF') })
   assert.deepEqual(prepared.results.map((r) => [r.verdict, r.checks]), [[KBF_V2_VERDICT.DIFF, QUESTIONS | RANDOMNESS]])
 })
 
 test('a KBF V2 SAME names no check', async () => {
   const { suite } = fakeSuite()
-  const prepared = await prepareKbfV2({ suite, self: SELF, audit: audit([reading('kbf', 'pass'), reading('tokens', 'pass'), reading('flips', 'pass')], 'SAME') })
+  const prepared = await prepareKbfV2({ suite, self: SELF, audit: audit([reading('kbf', 'pass'), reading('flips', 'pass')], 'SAME') })
   assert.deepEqual(prepared.results.map((r) => [r.verdict, r.checks]), [[KBF_V2_VERDICT.SAME, 0]])
 })
 
 test('a model test whose check is disabled on chain does not count', async () => {
-  // Only the tokenizer flagged, and the owner turned it off: the questions' SAME stands.
-  const { suite } = fakeSuite({ enabled: QUESTIONS | RANDOMNESS })
-  const prepared = await prepareKbfV2({ suite, self: SELF, audit: audit([reading('kbf', 'pass'), reading('tokens', 'flag'), reading('flips', 'pass')], 'SAME') })
+  // Only randomness flagged, and the owner turned it off: the questions' SAME stands.
+  const { suite } = fakeSuite({ enabled: QUESTIONS })
+  const prepared = await prepareKbfV2({ suite, self: SELF, audit: audit([reading('kbf', 'pass'), reading('flips', 'flag')], 'SAME') })
   assert.deepEqual(prepared.results.map((r) => [r.verdict, r.checks]), [[KBF_V2_VERDICT.SAME, 0]])
 })
 
 test('the same verdict on other checks goes out again, the same verdict and checks does not', async () => {
-  const readings = [reading('kbf', 'flag'), reading('tokens', 'flag')]
+  const readings = [reading('kbf', 'flag'), reading('flips', 'flag')]
   const other = await prepareKbfV2({ suite: fakeSuite({ reported: { verdict: KBF_V2_VERDICT.DIFF, checks: QUESTIONS } }).suite, self: SELF, audit: audit(readings, 'DIFF') })
-  assert.deepEqual(other.results.map((r) => r.checks), [QUESTIONS | TOKENIZER])
-  const same = await prepareKbfV2({ suite: fakeSuite({ reported: { verdict: KBF_V2_VERDICT.DIFF, checks: QUESTIONS | TOKENIZER } }).suite, self: SELF, audit: audit(readings, 'DIFF') })
+  assert.deepEqual(other.results.map((r) => r.checks), [QUESTIONS | RANDOMNESS])
+  const same = await prepareKbfV2({ suite: fakeSuite({ reported: { verdict: KBF_V2_VERDICT.DIFF, checks: QUESTIONS | RANDOMNESS } }).suite, self: SELF, audit: audit(readings, 'DIFF') })
   assert.deepEqual(same.results, [])
   assert.match(same.dropped[0]!.reason, /already reported DIFF this round/)
 })
 
 test('sendKbfV2 sends the prepared rows with their checks', async () => {
   const { suite, submitted } = fakeSuite()
-  const results: KbfV2ServiceResult[] = [{ agentId: 7n, serviceHash: SERVICE_HASH, verdict: KBF_V2_VERDICT.DIFF, checks: TOKENIZER }]
+  const results: KbfV2ServiceResult[] = [{ agentId: 7n, serviceHash: SERVICE_HASH, verdict: KBF_V2_VERDICT.DIFF, checks: RANDOMNESS }]
   const signer = { getAddress: async () => SELF } as never
   await sendKbfV2({ suite, signer, audit: audit([], 'DIFF'), results, evidenceUri: 'ipfs://example' })
   assert.deepEqual((submitted[0] as { results: KbfV2ServiceResult[] }).results, results)
@@ -90,8 +89,7 @@ test('v2-status lists each model check on or off', async () => {
   const lines = await describeModelChecks(fakeSuite({ enabled: QUESTIONS | RANDOMNESS }).suite)
   assert.deepEqual(lines, [
     'bit 0 the questions (kbf): on',
-    'bit 1 the token-count pre-check (tokens): off',
-    'bit 2 the randomness check (flips): on',
+    'bit 1 the randomness check (flips): on',
   ])
 })
 
@@ -99,8 +97,7 @@ test('v2-status also lists an enabled check this verifier has no test for', asyn
   const lines = await describeModelChecks(fakeSuite({ enabled: QUESTIONS | (1 << 5) | (1 << 15) }).suite)
   assert.deepEqual(lines, [
     'bit 0 the questions (kbf): on',
-    'bit 1 the token-count pre-check (tokens): off',
-    'bit 2 the randomness check (flips): off',
+    'bit 1 the randomness check (flips): off',
     'bit 5: on, no test in this verifier yet',
     'bit 15: on, no test in this verifier yet',
   ])

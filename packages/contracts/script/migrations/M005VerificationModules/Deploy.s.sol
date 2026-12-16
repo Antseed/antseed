@@ -147,7 +147,6 @@ contract M005DeployVerificationModules is Script {
     function defaultGuardrails(uint8 slot) public pure returns (AntseedVerificationRegistry.ModuleGuardrails memory g) {
         g.enabled = true;
         if (slot == KBF_SLOT) {
-            g.canRevokeBonuses = true;
             g.maxSellerBonusBps = 2_000;
             g.maxBuyerBonusBps = 2_000;
         } else if (slot == CAPTIVE_SLOT || slot == BILLING_SLOT) {

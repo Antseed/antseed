@@ -177,7 +177,7 @@ contract M005VerificationModulesTest is Test {
 
         // Slots and guardrails.
         AntseedVerificationRegistry vr = d.verificationRegistry;
-        _assertSlot(vr, 0, address(d.kbf), true, 0, 0, 2_000, 2_000);
+        _assertSlot(vr, 0, address(d.kbf), false, 0, 0, 2_000, 2_000);
         _assertSlot(vr, 1, address(d.captive), true, 0, 0, 0, 0);
         _assertSlot(vr, 2, address(d.tee), false, 10_000, 10_000, 2_500, 2_500);
         _assertSlot(vr, 3, address(d.billing), true, 0, 0, 0, 0);
@@ -200,8 +200,11 @@ contract M005VerificationModulesTest is Test {
         AntseedBillingAudits.CheckConfig memory excessive = d.billing.checkConfig(BillingCodes.CHECK_EXCESSIVE_PRICE);
         assertTrue(excessive.enabled);
         assertEq(excessive.penaltyBps, 5_000, "the constructor's 50%: M005 sends no check transaction");
+        AntseedBillingAudits.CheckConfig memory tokenizer = d.billing.checkConfig(BillingCodes.CHECK_TOKENIZER);
+        assertTrue(tokenizer.enabled);
+        assertEq(tokenizer.penaltyBps, 5_000, "tokenizer mismatch cuts 50% in billing");
         assertEq(d.billing.configRound(), 0, "no check change, no new billing round");
-        assertEq(d.kbf.enabledChecks(), 7, "the questions, the tokenizer and randomness, from the constructor");
+        assertEq(d.kbf.enabledChecks(), 3, "the statistical questions and randomness checks, from the constructor");
         assertEq(d.kbf.configRound(), 0, "no check change, no new KBF round");
         assertEq(d.auditorRoster.auditorCount(), 0, "no auditors by default");
         assertEq(vr.graceSeconds(), 0);
@@ -233,7 +236,7 @@ contract M005VerificationModulesTest is Test {
         M005DeployVerificationModules.Deployment memory d = script.run();
 
         AntseedVerificationRegistry vr = d.verificationRegistry;
-        _assertSlot(vr, 0, address(d.kbf), true, 0, 0, 2_000, 2_000);
+        _assertSlot(vr, 0, address(d.kbf), false, 0, 0, 2_000, 2_000);
         _assertSlot(vr, 1, address(d.captive), true, 0, 0, 0, 0);
         _assertSlot(vr, 2, address(d.tee), false, 10_000, 10_000, 2_500, 2_500);
         _assertSlot(vr, 3, address(d.billing), true, 0, 0, 0, 0);
@@ -248,6 +251,7 @@ contract M005VerificationModulesTest is Test {
         assertEq(d.rewards.claimDelayEpochs(), 1);
 
         vm.setEnv("KBF_SLOT_MAX_SELLER_BONUS_BPS", "1500");
+        vm.setEnv("KBF_SLOT_CAN_REVOKE_BONUSES", "true");
         vm.setEnv("TEE_SLOT_CAN_REVOKE_BONUSES", "true");
         vm.setEnv("CAPTIVE_SLOT_ENABLED", "false");
         vm.setEnv("BILLING_SLOT_MIN_SELLER_CAP_BPS", "2500");
@@ -262,6 +266,7 @@ contract M005VerificationModulesTest is Test {
         M005DeployVerificationModules.Config memory c = script.withEnvOptions(config());
         assertEq(c.kbfSlot.maxSellerBonusBps, 1_500);
         assertEq(c.kbfSlot.maxBuyerBonusBps, 2_000, "unset fields keep their default");
+        assertTrue(c.kbfSlot.canRevokeBonuses);
         assertTrue(c.teeSlot.canRevokeBonuses);
         assertFalse(c.captiveSlot.enabled);
         assertEq(c.billingSlot.minSellerCapBps, 2_500);

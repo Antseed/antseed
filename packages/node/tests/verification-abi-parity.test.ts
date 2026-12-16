@@ -131,6 +131,6 @@ describe('V2 verification client ABIs match the contracts', () => {
     expect(Object.fromEntries(kbfBits)).toEqual(KBF_V2_CHECK);
     expect(KBF_V2_CHECK_BITS).toEqual(Object.values(KBF_V2_CHECK));
     const defaults = /enabledChecks =\s*([^;]+);/.exec(kbf);
-    expect(defaults?.[1].replace(/\s+/g, ' ')).toBe('ModelCheckCodes.DIFF_QUESTIONS | ModelCheckCodes.DIFF_TOKENIZER | ModelCheckCodes.DIFF_RANDOMNESS');
+    expect(defaults?.[1].replace(/\s+/g, ' ')).toBe('ModelCheckCodes.DIFF_QUESTIONS | ModelCheckCodes.DIFF_RANDOMNESS');
   });
 });

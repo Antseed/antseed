@@ -299,9 +299,6 @@ export class VerificationV2SignalsClient implements VerificationSignalsReader {
     const needsPolicy = this._policyActive === undefined || this._now() - this._policyActive.readAt >= VERIFICATION_POLICY_ACTIVE_TTL_MS;
     const policyIndex = requests.length;
     if (needsPolicy) requests.push({ target: a.verificationPointsPolicyV2, iface: POLICY_V2_IFACE, method: 'policyActive' });
-    // A captive penalty is live only under the current parameters (`liveEffect`): a re-parameterization voids older ones.
-    const captiveVersionIndex = requests.length;
-    requests.push({ target: a.captiveBaseAudits, iface: CAPTIVE_IFACE, method: 'paramsVersion' });
     const serviceCalls: Array<{ agentId: number; key: string; model: number; billing: number }> = [];
     const agentCalls = new Map<number, number>();
     for (const [agentId, keys] of agents) {
@@ -322,7 +319,6 @@ export class VerificationV2SignalsClient implements VerificationSignalsReader {
     const results = await this._read(requests);
     const currentEpoch = first(results[0]);
     if (typeof currentEpoch !== 'bigint') throw new Error('verification registry currentEpoch read failed');
-    const captiveVersion = toNumber(first(results[captiveVersionIndex]));
     if (needsPolicy) {
       const active = first(results[policyIndex]);
       // A failed read keeps the last good answer.
@@ -356,7 +352,7 @@ export class VerificationV2SignalsClient implements VerificationSignalsReader {
       const buyerBps = toNumber(multipliers?.[1]);
       const anyFault = multipliers?.[2];
       if (sameCount === null || diffCount === null || sellerBps === null || buyerBps === null || typeof anyFault !== 'boolean'
-        || typeof teeVerified !== 'boolean' || !tee || !captive || captiveVersion === null) {
+        || typeof teeVerified !== 'boolean' || !tee || !captive) {
         failed.add(agentId);
         continue;
       }
@@ -369,7 +365,7 @@ export class VerificationV2SignalsClient implements VerificationSignalsReader {
       if (teeVerified) status.tee = { level: Number(tee[1]), validUntilEpoch: Number(tee[3]) };
       const captiveTier = Number(captive[1]);
       const captiveUntil = BigInt(captive[6] as bigint);
-      if (captiveTier > 0 && Number(captive[4]) === captiveVersion && currentEpoch < captiveUntil) {
+      if (captiveTier > 0 && currentEpoch < captiveUntil) {
         status.captive = { tier: captiveTier, sellerCapBps: Number(captive[2]), validUntilEpoch: Number(captiveUntil) };
       }
       entry.agent = status;

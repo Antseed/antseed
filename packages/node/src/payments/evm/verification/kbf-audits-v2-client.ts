@@ -83,11 +83,11 @@ export const KBF_V2_VERDICT = { NONE: 0, SAME: 1, DIFF: 2, UNDETERMINED: 3 } as 
 export type KbfV2Verdict = (typeof KBF_V2_VERDICT)[keyof typeof KBF_V2_VERDICT];
 /** `AntseedKbfAuditsV2.MAX_RESULTS_PER_AUDIT`. */
 export const KBF_V2_MAX_RESULTS = 256;
-/** `ModelCheckCodes`: the model tests a DIFF names, by check bit. Bits 3..15 are free for later tests. */
-export const KBF_V2_CHECK = { QUESTIONS: 0, TOKENIZER: 1, RANDOMNESS: 2 } as const;
+/** `ModelCheckCodes`: the statistical model tests a DIFF names, by check bit. Bits 2..15 are free for later tests. */
+export const KBF_V2_CHECK = { QUESTIONS: 0, RANDOMNESS: 1 } as const;
 export type KbfV2CheckBit = (typeof KBF_V2_CHECK)[keyof typeof KBF_V2_CHECK];
 /** The check bits in use, in bit order. */
-export const KBF_V2_CHECK_BITS: readonly KbfV2CheckBit[] = [KBF_V2_CHECK.QUESTIONS, KBF_V2_CHECK.TOKENIZER, KBF_V2_CHECK.RANDOMNESS];
+export const KBF_V2_CHECK_BITS: readonly KbfV2CheckBit[] = [KBF_V2_CHECK.QUESTIONS, KBF_V2_CHECK.RANDOMNESS];
 export function kbfV2CheckFlag(bit: KbfV2CheckBit): number { return 1 << bit; }
 
 /** `checks`: for a DIFF, the enabled check bits that flagged it (at least one); 0 for any other verdict. */

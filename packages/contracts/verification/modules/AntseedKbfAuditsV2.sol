@@ -9,18 +9,16 @@ import { IVerificationModule, VerificationEffects } from "../../interfaces/IVeri
 import { AntseedVerificationModuleBase } from "../base/AntseedVerificationModuleBase.sol";
 import { VerificationLib } from "../lib/VerificationLib.sol";
 
-/// @notice Check bit indices for `AntseedKbfAuditsV2`: the model tests a DIFF names. Bits `0..2` are on from
-///         deployment; bits `3..15` can be enabled with `setCheck` without redeployment.
+/// @notice Check bit indices for `AntseedKbfAuditsV2`: the statistical model tests a DIFF names.
+///         Bits `0..1` are on from deployment; bits `2..15` can be enabled with `setCheck` without
+///         redeployment.
 library ModelCheckCodes {
     /// @notice The KBF questions: the seller's answers differ from the reference model's.
     uint8 internal constant CHECK_QUESTIONS = 0;
-    /// @notice The token-count pre-check: the seller counts text in another tokenizer than the model's.
-    uint8 internal constant CHECK_TOKENIZER = 1;
     /// @notice The randomness check (FLIPS): the seller's choices do not follow the model's pattern.
-    uint8 internal constant CHECK_RANDOMNESS = 2;
+    uint8 internal constant CHECK_RANDOMNESS = 1;
 
     uint16 internal constant DIFF_QUESTIONS = uint16(1) << CHECK_QUESTIONS;
-    uint16 internal constant DIFF_TOKENIZER = uint16(1) << CHECK_TOKENIZER;
     uint16 internal constant DIFF_RANDOMNESS = uint16(1) << CHECK_RANDOMNESS;
 }
 
@@ -33,7 +31,7 @@ library ModelCheckCodes {
 ///         skipped without reverting the batch.
 ///
 ///         Checks: a DIFF names the model tests that flagged it (`checks`, bits of `ModelCheckCodes`), and
-///         only enabled ones (`enabledChecks`; the questions, the tokenizer and randomness from deployment).
+///         only enabled ones (`enabledChecks`; the questions and randomness from deployment).
 ///         SAME and UNDETERMINED name none. The owner turns a check on or off with `setCheck`; any change
 ///         bumps `configRound`, so reports made before it stop counting.
 ///
@@ -58,9 +56,10 @@ library ModelCheckCodes {
 ///         credited audits per auditor, model and epoch (default 1). A rewards contract that refuses
 ///         never blocks a verdict.
 ///
-///         Effects: live DIFFs and live UNDETERMINEDs always flag a fault (clearing all bonuses
-///         across modules) and cut the seller using a monotonic shared-base quadratic curve
-///         (`penaltyBpsPerUndeterminedSq == 0` by default, so UNDETERMINED clears all bonuses with
+///         Effects: live DIFFs and live UNDETERMINEDs always flag a fault (cancelling KBF's own
+///         SAME bonus, and clearing other modules' bonuses when the registry slot enables
+///         `canRevokeBonuses`) and cut the seller using a monotonic shared-base quadratic curve
+///         (`penaltyBpsPerUndeterminedSq == 0` by default, so UNDETERMINED cancels KBF bonuses with
 ///         no slash while DIFFs cut `diff^2 * penaltyBpsPerDiffSq`; setting
 ///         `penaltyBpsPerUndeterminedSq > 0` adds a quadratic slash on UNDETERMINED too). The
 ///         combined cut is clamped at 10,000 bps and buyers take `buyerPenaltyShareBps` of it (all
@@ -232,8 +231,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         requiredReports[ModelVerdict.SAME] = 1;
         requiredReports[ModelVerdict.DIFF] = 2;
         requiredReports[ModelVerdict.UNDETERMINED] = 2;
-        enabledChecks =
-            ModelCheckCodes.DIFF_QUESTIONS | ModelCheckCodes.DIFF_TOKENIZER | ModelCheckCodes.DIFF_RANDOMNESS;
+        enabledChecks = ModelCheckCodes.DIFF_QUESTIONS | ModelCheckCodes.DIFF_RANDOMNESS;
     }
 
     // ═══════════════════════════════════════════════════════════════════

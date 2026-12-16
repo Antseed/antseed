@@ -80,7 +80,7 @@ In the same broadcast, from `VERIFICATION_OWNER`:
 
    | Slot | Module | enabled | canRevokeBonuses | minSellerCapBps | minBuyerCapBps | maxSellerBonusBps | maxBuyerBonusBps |
    |---|---|---|---|---|---|---|---|
-   | 0 | `AntseedKbfAuditsV2` | true | true | 0 | 0 | 2,000 | 2,000 |
+   | 0 | `AntseedKbfAuditsV2` | true | false | 0 | 0 | 2,000 | 2,000 |
    | 1 | `AntseedCaptiveBaseAudits` | true | true | 0 | 0 | 0 | 0 |
    | 2 | `AntseedTeeAttestationAudits` | true | false | 10,000 | 10,000 | 2,500 | 2,500 |
    | 3 | `AntseedBillingAudits` | true | true | 0 | 0 | 0 | 0 |
@@ -100,14 +100,14 @@ In the same broadcast, from `VERIFICATION_OWNER`:
 4. **Auditors, only when set:** each address in `V2_AUDITORS` gets
    `auditorRoster.setAuditorRoles(auditor, mask)`.
 
-The billing checks keep the contract's defaults: input overbilling cuts 10%, output overbilling and an
-impossible cache read 50% each, a claim above usage is observed only, and an excessive price cuts 50%.
-The owner changes a check later with `billing.setCheck(bit, (enabled, penaltyBps))`.
+The billing checks keep the contract's defaults: input overbilling cuts 10%, output overbilling, an
+impossible cache read, an excessive price and a tokenizer mismatch cut 50% each, and a claim above
+usage is observed only. The owner changes a check later with `billing.setCheck(bit, (enabled, penaltyBps))`.
 
-KBF V2's model checks are all on from its constructor: the questions (bit 0), the token-count
-pre-check (bit 1) and the randomness check (bit 2). A `DIFF` names the checks that flagged it, and
-is recorded only when two auditors flag the same check. The owner turns one off or on later with
-`kbf.setCheck(bit, enabled)`; bits 3 to 15 are free for later tests.
+KBF V2's statistical model checks are on from its constructor: the questions (bit 0) and the
+randomness check (bit 1). A `DIFF` names the checks that flagged it, and is recorded only when two
+auditors flag the same check. The owner turns one off or on later with `kbf.setCheck(bit, enabled)`;
+bits 2 to 15 are free for later tests.
 
 ## Environment
 

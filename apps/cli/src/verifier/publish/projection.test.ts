@@ -8,8 +8,8 @@ const reading = (check: CheckReading['check'], subject: CheckReading['subject'],
 const OFF: BillingCheckConfig = { enabled: false, penaltyBps: 0 }
 const OBSERVE: BillingCheckConfig = { enabled: true, penaltyBps: 0 }
 const cut = (penaltyBps: number): BillingCheckConfig => ({ enabled: true, penaltyBps })
-/** The contract's defaults: 10%, 50%, 50%, observe-only, 50%. */
-const DEFAULT = [cut(1_000), cut(5_000), cut(5_000), OBSERVE, cut(5_000)]
+/** The contract's defaults: 10%, 50%, 50%, observe-only, 50%, 50%. */
+const DEFAULT = [cut(1_000), cut(5_000), cut(5_000), OBSERVE, cut(5_000), cut(5_000)]
 
 test('a billing flag never makes a model DIFF', () => {
   const readings = [reading('billing', 'billing', 'flag'), reading('output-echo', 'billing', 'flag'), reading('kbf', 'model', 'pass')]
@@ -33,11 +33,11 @@ test('a confirmation keeps only the model tests it repeats', () => {
   assert.equal(projectModel({ readings, questions: 'SAME', confirming: ['billing'] }).verdict, 'SAME')
 })
 
-test('a model DIFF names its tests\' check bits: questions 0, tokenizer 1, randomness 2', () => {
-  const readings = [reading('kbf', 'model', 'pass'), reading('tokens', 'model', 'flag'), reading('flips', 'model', 'flag')]
+test('a model DIFF names its statistical tests\' check bits: questions 0, randomness 1', () => {
+  const readings = [reading('kbf', 'model', 'pass'), reading('tokens', 'billing', 'flag'), reading('flips', 'model', 'flag')]
   const model = projectModel({ readings, questions: 'SAME', confirming: null })
   assert.equal(model.verdict, 'DIFF')
-  assert.equal(model.checks, (1 << 1) | (1 << 2))
+  assert.equal(model.checks, 1 << 1)
   assert.equal(projectModel({ readings: [reading('kbf', 'model', 'flag')], questions: 'DIFF', confirming: null }).checks, 1 << 0)
   assert.equal(projectModel({ readings: [reading('kbf', 'model', 'pass')], questions: 'SAME', confirming: null }).checks, 0)
 })
@@ -45,15 +45,15 @@ test('a model DIFF names its tests\' check bits: questions 0, tokenizer 1, rando
 test('a DIFF no check flagged is sent as UNDETERMINED, so it never reverts the batch', () => {
   // The questions say DIFF but left no reading of their own: no check names the DIFF, and the contract refuses a DIFF
   // with no check (InvalidResults), which would revert every seller of the model's submission.
-  const model = projectModel({ readings: [reading('tokens', 'model', 'pass')], questions: 'DIFF', confirming: null })
+  const model = projectModel({ readings: [reading('flips', 'model', 'pass')], questions: 'DIFF', confirming: null })
   assert.equal(model.verdict, 'UNDETERMINED')
   assert.equal(model.value, KBF_V2_VERDICT.UNDETERMINED)
   assert.equal(model.checks, 0)
 })
 
 test('a model test whose check is disabled does not count', () => {
-  const readings = [reading('kbf', 'model', 'pass'), reading('tokens', 'model', 'flag')]
-  const model = projectModel({ readings, questions: 'SAME', confirming: null }, (1 << 0) | (1 << 2))
+  const readings = [reading('kbf', 'model', 'pass'), reading('flips', 'model', 'flag')]
+  const model = projectModel({ readings, questions: 'SAME', confirming: null }, 1 << 0)
   assert.equal(model.verdict, 'SAME')
   assert.equal(model.checks, 0)
   // With the questions off, their verdict decides nothing: a flag of theirs makes no DIFF and a pass no SAME.
@@ -73,6 +73,11 @@ test('each billing finding raises its check bit', () => {
   // PAID_ABOVE_USAGE is recorded whatever the check's outcome.
   assert.equal(raisedBillingBits({ readings: [reading('billing', 'billing', 'pass')], billing: { diffFindings: [], findings: ['PAID_ABOVE_USAGE'] } }), 1 << 3)
   assert.equal(raisedBillingBits({ excessive: { outcome: 'flag' } }), 1 << 4)
+  assert.equal(raisedBillingBits({ readings: [reading('tokens', 'billing', 'flag')] }), 1 << 5)
+  // Tokenizer mismatch makes a billing FAULT (bit 5) and never a KBF DIFF.
+  const tokBilling = projectBilling({ readings: [reading('tokens', 'billing', 'flag')], checks: DEFAULT })
+  assert.equal(tokBilling.verdict, BILLING_VERDICT.FAULT)
+  assert.equal(tokBilling.flags, 1 << 5)
   // Accusations count only when the check flagged.
   assert.equal(raisedBillingBits({ readings: [reading('billing', 'billing', 'pass')], billing: { diffFindings: ['INFLATED_INPUT'], findings: [] } }), 0)
 })

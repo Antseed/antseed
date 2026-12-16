@@ -17,7 +17,7 @@ import {
 export const TOKENS_CHECK: RecordCheck<'tokenizerPrecheck'> = {
   slot: 'tokenizerPrecheck',
   findings: [{
-    id: 'tokens', subject: 'model', label: 'the token-count pre-check',
+    id: 'tokens', subject: 'billing', label: 'the token-count pre-check',
     ofRecord: (record) => outcome(record.outcome, 'mismatch', 'match'),
     ofSummary: (summary) => outcome(summary.outcome, 'mismatch', 'match'),
     // The pre-check's reference gate (`runTokenizerPrecheck`): without a reference difference for every round of its

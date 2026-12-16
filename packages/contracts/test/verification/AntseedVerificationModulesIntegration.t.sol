@@ -232,6 +232,59 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         assertEq(b, (RAW * 12_900) / BPS);
     }
 
+    function test_kbfCanRevokeBonusesFalseKeepsTeeBonusAndIsEditableAcrossModules() public {
+        // Production default: KBF slot has canRevokeBonuses = false (statistical module does not wipe TEE).
+        AntseedVerificationRegistry.ModuleGuardrails memory kbfG;
+        kbfG.enabled = true;
+        kbfG.maxSellerBonusBps = 2_000;
+        kbfG.maxBuyerBonusBps = 2_000;
+        kbfG.canRevokeBonuses = false;
+        verificationRegistry.setModule(KBF_SLOT, address(kbf), kbfG);
+
+        _attestFullStack();
+        _kbfReport(kbfAuditors[0], NOW_EPOCH, bytes32(uint256(1)), AntseedKbfAuditsV2.ModelVerdict.SAME);
+        (uint256 s, uint256 b) = _settle(otherBuyer);
+        assertEq(s, (RAW * 12_700) / BPS, "Full TEE +25% + KBF SAME +2%");
+
+        // 1) KBF UNDETERMINED cancels KBF SAME bonus but leaves Full TEE +25% intact.
+        _kbfReport(kbfAuditors[0], NOW_EPOCH, bytes32(uint256(2)), AntseedKbfAuditsV2.ModelVerdict.UNDETERMINED);
+        _kbfReport(kbfAuditors[1], NOW_EPOCH, bytes32(uint256(2)), AntseedKbfAuditsV2.ModelVerdict.UNDETERMINED);
+        (s, b) = _settle(otherBuyer);
+        assertEq(s, (RAW * 12_500) / BPS, "KBF UNDETERMINED drops KBF +2% only; TEE +25% stays");
+        assertEq(b, (RAW * 12_500) / BPS);
+
+        // 2) KBF DIFF slashes 4% (96% cap) and cancels KBF SAME bonus, while Full TEE +25% stays intact: 96% * 125% = 120%.
+        _kbfReport(kbfAuditors[0], NOW_EPOCH, bytes32(uint256(2)), AntseedKbfAuditsV2.ModelVerdict.DIFF);
+        _kbfReport(kbfAuditors[1], NOW_EPOCH, bytes32(uint256(2)), AntseedKbfAuditsV2.ModelVerdict.DIFF);
+        (s, b) = _settle(otherBuyer);
+        assertEq(s, (RAW * 12_000) / BPS, "KBF DIFF with canRevokeBonuses=false: 96% cap * 125% TEE = 120%");
+        assertEq(b, (RAW * 12_000) / BPS);
+
+        // 3) Owner flips KBF canRevokeBonuses = true live via setModule -> immediately wipes TEE too.
+        kbfG.canRevokeBonuses = true;
+        verificationRegistry.setModule(KBF_SLOT, address(kbf), kbfG);
+        (s, b) = _settle(otherBuyer);
+        assertEq(s, (RAW * 9_600) / BPS, "enabling canRevokeBonuses on KBF wipes TEE immediately");
+
+        // 4) Owner can likewise toggle canRevokeBonuses off on Billing live via setModule.
+        kbfG.canRevokeBonuses = false;
+        verificationRegistry.setModule(KBF_SLOT, address(kbf), kbfG);
+        _billingAudit(bytes32(uint256(1)), AntseedBillingAudits.BillingVerdict.FAULT, BillingCodes.FAULT_INPUT_OVERBILL);
+        (s, b) = _settle(otherBuyer);
+        assertEq(s, (RAW * 9_600 * 9_000) / (BPS * BPS), "Billing canRevokeBonuses=true wipes TEE");
+
+        AntseedVerificationRegistry.ModuleGuardrails memory billG;
+        billG.enabled = true;
+        billG.canRevokeBonuses = false;
+        verificationRegistry.setModule(BILLING_SLOT, address(billing), billG);
+        (s, b) = _settle(otherBuyer);
+        assertEq(
+            s,
+            (((RAW * 9_600 * 9_000) / (BPS * BPS)) * 12_500) / BPS,
+            "disabling canRevokeBonuses on Billing restores TEE while caps still multiply"
+        );
+    }
+
     function test_undeterminedPenaltyWipesTeeBonusAndCutsSettlements() public {
         _attestFullStack();
         kbf.setRequiredReports(AntseedKbfAuditsV2.ModelVerdict.UNDETERMINED, 2);

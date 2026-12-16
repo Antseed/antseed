@@ -5,10 +5,10 @@ import { IMPOSSIBLE_CACHE_CODES } from '../methods/billing/billing-judge.js'
 import type { ExcessivePriceRecordV1 } from '../methods/excessive-price/excessive-price.js'
 
 /**
- * How one seller audit splits into the two V2 audits. KBF V2 gets the model's verdict from the tests that judge which
- * model answers (`subject === 'model'`: the questions, tokens, flips); the billing audits get one flag per check bit
- * from the tests that judge how the seller bills (`subject === 'billing'`) and the excessive-price check. A billing
- * flag never makes a model DIFF, and a model finding never reaches the billing audits.
+ * How one seller audit splits into the two V2 audits. KBF V2 gets the model's verdict from the statistical model tests
+ * (`subject === 'model'`: the questions and flips); the billing audits get one flag per check bit from the definitive
+ * tests (`subject === 'billing'`: billing, input overhead, output checks, token-count pre-check) and the
+ * excessive-price check. A billing flag never makes a model DIFF, and a model finding never reaches the billing audits.
  */
 
 export type ModelProjection = Pick<AuditVerdict, 'verdict' | 'flaggedBy' | 'passedBy'> & {
@@ -20,7 +20,6 @@ export type ModelProjection = Pick<AuditVerdict, 'verdict' | 'flaggedBy' | 'pass
 /** Which model test is which KBF V2 check bit. A model test without a bit never reaches the contract. */
 export const MODEL_CHECK_BITS: Readonly<Partial<Record<AuditCheckId, KbfV2CheckBit>>> = {
   kbf: KBF_V2_CHECK.QUESTIONS,
-  tokens: KBF_V2_CHECK.TOKENIZER,
   flips: KBF_V2_CHECK.RANDOMNESS,
 }
 
@@ -59,6 +58,7 @@ export const BILLING_BIT_SOURCES: Readonly<Record<BillingCheckBit, string>> = {
   [BILLING_CHECK.IMPOSSIBLE_CACHE]: 'billing CACHED_ABOVE_INPUT, READ_PAST_EDIT, READ_ABOVE_PREFIX or FIRST_CALL_READ',
   [BILLING_CHECK.CLAIM_OVERCHARGE]: 'billing PAID_ABOVE_USAGE',
   [BILLING_CHECK.EXCESSIVE_PRICE]: 'excessive-price flag',
+  [BILLING_CHECK.TOKENIZER]: 'token-count pre-check flag',
 }
 
 /**
@@ -98,11 +98,12 @@ export function raisedBillingBits(input: { readings?: readonly CheckReading[]; b
   if ([...diff].some((code) => IMPOSSIBLE_CACHE_CODES.has(code as never))) bits |= billingFlag(BILLING_CHECK.IMPOSSIBLE_CACHE)
   if (findings.has('PAID_ABOVE_USAGE')) bits |= billingFlag(BILLING_CHECK.CLAIM_OVERCHARGE)
   if (input.excessive?.outcome === 'flag') bits |= billingFlag(BILLING_CHECK.EXCESSIVE_PRICE)
+  if (flagged('tokens')) bits |= billingFlag(BILLING_CHECK.TOKENIZER)
   return bits
 }
 
 /**
- * The billing verdict under the contract's current check configs (`checkConfig(0..4)`, indexed by bit):
+ * The billing verdict under the contract's current check configs (`checkConfig(0..5)`, indexed by bit):
  * - a disabled bit is dropped (the contract refuses it);
  * - FAULT when a raised bit's check has a penalty, with every enabled raised bit;
  * - otherwise CLEAN when the billing and input-overhead tests both ran and passed and no billing test flagged, with

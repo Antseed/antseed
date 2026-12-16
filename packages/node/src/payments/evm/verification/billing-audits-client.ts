@@ -91,10 +91,11 @@ export const BILLING_CHECK = {
   IMPOSSIBLE_CACHE: 2,
   CLAIM_OVERCHARGE: 3,
   EXCESSIVE_PRICE: 4,
+  TOKENIZER: 5,
 } as const;
 export type BillingCheckBit = (typeof BILLING_CHECK)[keyof typeof BILLING_CHECK];
 /** Every check bit the contract defines, in order. */
-export const BILLING_CHECK_BITS: readonly BillingCheckBit[] = [0, 1, 2, 3, 4];
+export const BILLING_CHECK_BITS: readonly BillingCheckBit[] = [0, 1, 2, 3, 4, 5];
 export const BILLING_MAX_RESULTS = 256;
 
 export function billingFlag(bit: BillingCheckBit): number {
