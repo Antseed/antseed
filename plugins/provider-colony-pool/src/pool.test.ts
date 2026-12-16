@@ -385,6 +385,23 @@ describe('colony pool', () => {
     await waitFor(() => provider.services.length === 0);
   });
 
+  it('refuses workers without a valid attestation when every service is pinned with a files digest, and admits one with no model yet', async () => {
+    const model = 'mlx-community/Qwen3-30B-A3B-4bit@0123456789abcdef';
+    await setup({ verifyOnJoin: false, models: new Map([[SERVICE, `${model}#${'ab'.repeat(32)}`], ['other-model', `${model}#${'cd'.repeat(32)}`]]) });
+    startWorker({ models: { [SERVICE]: model } });
+    // An hour old from its first attestation on: as from a Mac whose clock is off.
+    startWorker({ models: { [SERVICE]: model }, attester: fakeAttester({ staleAfter: 0 }) });
+    await waitFor(() => logs.filter((line) => line.includes('rejected a worker')).length >= 2);
+    expect(logs).toContain('[colony-pool] rejected a worker: this pool pins the files of every model it serves, and admits only workers that attest them');
+    expect(logs).toContain('[colony-pool] rejected a worker: attestation rejected: attestation is stale');
+    expect(pool.workerSummaries()).toEqual([]);
+    // A Mac that has no model yet attests none, and still joins to learn the pins.
+    const mac = startWorker({ paused: true, attester: fakeAttester() });
+    await waitFor(() => pool.workerSummaries().length === 1);
+    expect(pool.workerSummaries()[0]!.address).toBe(mac.address.toLowerCase());
+    expect(provider.services).toEqual([]);
+  });
+
   it('passes tool calls through unchanged: tools, tool messages and streamed tool-call deltas', async () => {
     await setup();
     startWorker();

@@ -180,6 +180,7 @@ export interface ColonyPoolOptions {
    * Service → the model workers must report for it (`repo@revision`); services not listed take any.
    * A pin with `#<sha256>` also routes the service only from workers whose latest valid attestation
    * names that checkpoint with that digest of its files (self-reported, like the attestation).
+   * When every catalog service has one, a worker that joins without a valid attestation is refused.
    */
   models?: Map<string, string>;
   /** How often to ask again while Apple still returns an attestation past its 7-day reissue interval (default daily). */
@@ -447,6 +448,8 @@ const STOP_GRACE_MS = 1_000;
 export class ColonyPool {
   private opts: ColonyPoolOptions;
   private readonly catalog: Set<string>;
+  /** Every catalog service is pinned with a files digest, so a worker without a valid attestation is refused at join. */
+  private readonly attestedFilesOnly: boolean;
   private readonly workers = new Map<string, ConnectedWorker>();
   private readonly changeListeners: Array<() => void> = [];
   private server: HttpServer | null = null;
@@ -474,6 +477,10 @@ export class ColonyPool {
   constructor(opts: ColonyPoolOptions) {
     this.opts = opts;
     this.catalog = new Set(opts.catalog);
+    this.attestedFilesOnly = opts.catalog.length > 0 && opts.catalog.every((service) => {
+      const pin = opts.models?.get(service);
+      return pin !== undefined && splitModelPin(pin).sha256 !== undefined;
+    });
   }
 
   async start(): Promise<number> {
@@ -1181,13 +1188,17 @@ export class ColonyPool {
       if (check.valid) {
         attestation = hello.attestation;
         hardened = check.hardened;
-      } else if (this.opts.requireDeviceAttestation) {
-        // Apple's attestation is looked up for the Mac the worker's attestation names.
+      } else if (this.opts.requireDeviceAttestation || this.attestedFilesOnly) {
+        // Apple's attestation is looked up for the Mac the worker's attestation names, and pinned files are read from it.
         this.reject(ws, `attestation rejected: ${check.reason}`);
         return null;
       } else {
         this.log(`worker ${address}'s attestation did not verify (${check.reason}); admitting it unattested`);
       }
+    } else if (this.attestedFilesOnly) {
+      // It could never be routed a service, so it isn't listed as online either.
+      this.reject(ws, 'this pool pins the files of every model it serves, and admits only workers that attest them');
+      return null;
     }
     this.reconnecting.delete(address);
     // One connection per worker: a reconnect replaces the stale socket, and shares its rank (which the
