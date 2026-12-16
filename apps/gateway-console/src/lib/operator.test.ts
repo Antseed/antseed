@@ -4,7 +4,7 @@ import { seed } from '../mock/data'
 import { mockOperatorState, OPERATOR_SCENARIOS, scenarioOperator, UNKNOWN_OPERATOR } from '../mock/operator'
 import { DEPOSITS_OPERATOR_ABI } from '../wallet/operator-abi'
 import {
-  authorizeBlocker, authorizeNeedsSignInWallet, checkAuthorization, eligibleWallets, OperatorPreflightError, operatorGate, operatorTxError, operatorView, relationFor, revertErrorName, selfOperatorElsewhere,
+  authorizeBlocker, authorizeNeedsSignInWallet, checkAuthorization, eligibleWallets, OperatorPreflightError, operatorGate, operatorTxError, operatorView, relationFor, revertErrorName, selfOperatorNotConnected,
   type OperatorState,
 } from './operator'
 
@@ -63,35 +63,39 @@ describe('operatorView', () => {
   })
 })
 
-describe('operatorGate (withdraw, claim)', () => {
+describe('operatorGate (withdraw, claim, channel actions)', () => {
   it('explains each blocked state and passes only the connected operator', () => {
     expect(operatorGate(undefined, MINE, 'withdraw').ok).toBe(false)
     expect(operatorGate(state({ canAuthorize: true }), MINE, 'withdraw').reason).toMatch(/none is set\. Authorize one of your wallets/)
-    expect(operatorGate(state({}), MINE, 'claim rewards').reason).toMatch(/Ask the organization owner/)
-    expect(operatorGate(state({ operator: BUYER, relation: 'self' }), null, 'claim rewards').reason).toMatch(/is the gateway-held wallet 0x[0-9a-f]+…[0-9a-f]+ itself\. Connect it/)
-    expect(operatorGate(state({ operator: BUYER, relation: 'self' }), OTHER, 'claim rewards').reason).toMatch(/gateway-held wallet .* itself/)
+    expect(operatorGate(state({}), MINE, 'claim').reason).toMatch(/can claim rewards, and none is set\. Ask the organization owner/)
     expect(operatorGate(state({ operator: MINE, relation: 'yours' }), null, 'withdraw').reason).toMatch(/^Connect the authorized wallet 0x0a0a/)
-    expect(operatorGate(state({ operator: MINE, relation: 'yours' }), OTHER, 'claim rewards').reason).toMatch(/is not the authorized wallet/)
-    expect(operatorGate(state({ operator: MINE, relation: 'yours' }), MINE, 'withdraw')).toEqual({ ok: true, reason: null, operator: MINE })
-  })
-
-  it('self: the gateway-held wallet connected in the browser claims and closes channels like any operator', () => {
-    const self = state({ operator: BUYER, relation: 'self' })
-    expect(operatorGate(self, BUYER, 'claim rewards')).toEqual({ ok: true, reason: null, operator: BUYER })
-    expect(operatorGate(self, BUYER.toUpperCase().replace('0X', '0x'), 'withdraw channel reserves').ok).toBe(true)
-    expect(selfOperatorElsewhere(self, BUYER)).toBe(false)
-    expect(selfOperatorElsewhere(self, OTHER)).toBe(true)
-    expect(selfOperatorElsewhere(state({ operator: MINE, relation: 'yours' }), OTHER)).toBe(false)
-  })
-
-  it('self: a USDC withdrawal stays blocked, since the deposit watcher would sweep it back; points at a transfer', () => {
-    const self = state({ operator: BUYER, relation: 'self' })
-    for (const connected of [BUYER, OTHER, null]) {
-      const gate = operatorGate(self, connected, 'withdraw', { usdcToOperator: true })
-      expect(gate.ok).toBe(false)
-      expect(gate.reason).toMatch(/swept back into credits\. Transfer the role to a personal wallet/)
+    expect(operatorGate(state({ operator: MINE, relation: 'yours' }), OTHER, 'claim').reason).toMatch(/is not the authorized wallet/)
+    for (const action of ['withdraw', 'claim', 'request-close', 'withdraw-reserve'] as const) {
+      expect(operatorGate(state({ operator: MINE, relation: 'yours' }), MINE, action)).toEqual({ ok: true, reason: null, operator: MINE })
     }
-    expect(operatorGate(state({ operator: MINE, relation: 'yours' }), MINE, 'withdraw', { usdcToOperator: true }).ok).toBe(true)
+  })
+
+  it('self: channel actions need the workspace wallet connected, and then pass like any operator', () => {
+    const self = state({ operator: BUYER, relation: 'self' })
+    expect(operatorGate(self, null, 'request-close').reason).toMatch(/is the gateway-held wallet 0x[0-9a-f]+…[0-9a-f]+ itself\. Connect it/)
+    expect(operatorGate(self, OTHER, 'withdraw-reserve').ok).toBe(false)
+    expect(operatorGate(self, BUYER, 'request-close')).toEqual({ ok: true, reason: null, operator: BUYER })
+    expect(operatorGate(self, BUYER.toUpperCase().replace('0X', '0x'), 'withdraw-reserve').ok).toBe(true)
+    expect(selfOperatorNotConnected(self, BUYER)).toBe(false)
+    expect(selfOperatorNotConnected(self, null)).toBe(true)
+    expect(selfOperatorNotConnected(self, OTHER)).toBe(true)
+    expect(selfOperatorNotConnected(state({ operator: MINE, relation: 'yours' }), OTHER)).toBe(false)
+  })
+
+  it('self: withdrawals and reward claims stay blocked, since they would pay the signing wallet; points at a transfer', () => {
+    const self = state({ operator: BUYER, relation: 'self' })
+    for (const action of ['withdraw', 'claim'] as const) {
+      for (const connected of [BUYER, OTHER, null]) {
+        const gate = operatorGate(self, connected, action)
+        expect(gate.ok).toBe(false)
+        expect(gate.reason).toMatch(/would pay the gateway's signing wallet, which must not hold funds\. Transfer the role to a personal wallet/)
+      }
+    }
   })
 })
 

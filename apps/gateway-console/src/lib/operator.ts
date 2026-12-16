@@ -166,22 +166,39 @@ export interface Gate {
   operator: string | null
 }
 
+/** An action only the authorized wallet can sign. */
+export type OperatorGateAction = 'withdraw' | 'claim' | 'request-close' | 'withdraw-reserve'
+
+const GATE_VERB: Record<OperatorGateAction, string> = {
+  withdraw: 'withdraw',
+  claim: 'claim rewards',
+  'request-close': 'close channels on chain',
+  'withdraw-reserve': 'withdraw channel reserves',
+}
+
 /**
- * The gateway-held wallet is its own operator and the connected wallet is not
- * it: only the CLI on the gateway host can sign for it.
+ * Actions that pay the operator itself (USDC withdrawals, ANTS claims). A
+ * channel reserve goes back to the deposits balance, not to the signer.
  */
-export function selfOperatorElsewhere(state: OperatorState | null | undefined, connected: string | null | undefined): boolean {
+const PAYS_OPERATOR: ReadonlySet<OperatorGateAction> = new Set(['withdraw', 'claim'])
+
+/**
+ * The gateway-held wallet is its own operator, and the browser has no wallet
+ * connected or a different one: whoever holds its key connects it, anyone
+ * else signs from the gateway host.
+ */
+export function selfOperatorNotConnected(state: OperatorState | null | undefined, connected: string | null | undefined): boolean {
   return state?.relation === 'self' && !sameAddress(connected, state.operator)
 }
 
 /**
  * Withdrawals (USDC) and reward claims (ANTS) are sent to the operator and
- * must be signed by it; channel closes are signed by it too. `verb` is
- * "withdraw", "claim rewards" or a channel action. `usdcToOperator` marks a
- * USDC withdrawal: for a self-authorized wallet it would land in the
- * gateway-held wallet, where the deposit watcher sweeps it back into credits.
+ * must be signed by it; channel closes are signed by it too. A self-authorized
+ * workspace wallet is the buyer's signing wallet, which must never receive
+ * funds, so actions that pay the operator need the role moved first.
  */
-export function operatorGate(state: OperatorState | null | undefined, connected: string | null | undefined, verb: string, options: { usdcToOperator?: boolean } = {}): Gate {
+export function operatorGate(state: OperatorState | null | undefined, connected: string | null | undefined, action: OperatorGateAction): Gate {
+  const verb = GATE_VERB[action]
   if (!state) return { ok: false, reason: 'Checking the authorized wallet…', operator: null }
   const operator = isSetAddress(state.operator) ? state.operator : null
   if (!operator) {
@@ -191,12 +208,12 @@ export function operatorGate(state: OperatorState | null | undefined, connected:
       reason: `Only the authorized wallet can ${verb}, and none is set. ${state.canAuthorize ? 'Authorize one of your wallets under Authorized wallet.' : 'Ask the organization owner to authorize one.'}`,
     }
   }
-  if (state.relation === 'self' && options.usdcToOperator) {
-    return { ok: false, operator, reason: `This workspace's authorized wallet is the gateway-held wallet ${shortId(operator)} itself, so a withdrawal would land in that wallet and be swept back into credits. Transfer the role to a personal wallet under Authorized wallet first, then withdraw.` }
+  if (state.relation === 'self' && PAYS_OPERATOR.has(action)) {
+    return { ok: false, operator, reason: `This workspace's authorized wallet is the gateway-held wallet ${shortId(operator)} itself, so this would pay the gateway's signing wallet, which must not hold funds. Transfer the role to a personal wallet under Authorized wallet first, then ${verb}.` }
   }
   // Whoever also holds the gateway-held wallet's key in a browser wallet signs like any other
   // operator; everyone else signs from the gateway host.
-  if (selfOperatorElsewhere(state, connected)) {
+  if (selfOperatorNotConnected(state, connected)) {
     return { ok: false, operator, reason: `This workspace's authorized wallet is the gateway-held wallet ${shortId(operator)} itself. Connect it if you hold its key, use the antseed CLI on the gateway host, or transfer the role to a personal wallet.` }
   }
   if (!connected) return { ok: false, operator, reason: `Connect the authorized wallet ${shortId(operator)} to ${verb}. Funds go to that wallet.` }
