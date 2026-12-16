@@ -6,6 +6,20 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Ant agents (`@antseed/ant-agent`, CLI): `agent.json` takes `scopeReminder`, a short restatement of the agent's scope that is placed after the buyer's system prompt, so a general-purpose client prompt no longer has the last word.
+- Ant agents (`@antseed/ant-agent`, CLI): `agent.json` takes `buyerTools`, `"drop"` or `"allow"`. With `"drop"` the tools a buyer's app sends are not offered to the model, a call to any tool that is not the agent's is removed from the answer, streamed or not, and a turn that stopped only for such a call is ended.
+
+### Changed
+
+- Ant agents (`@antseed/ant-agent`, CLI): an agent that declares `guardrails` now drops buyer tools unless its `agent.json` sets `"buyerTools": "allow"`. Until now buyer tools always reached the model next to the agent's, which let a buyer use a scoped agent as a general tool-using model. Agents without guardrails keep passing buyer tools through.
+- Ant agents (`@antseed/ant-agent`, CLI): for an agent that has tools, a buyer `tool_choice` other than `auto` is no longer sent upstream, `none` included. A forced choice used to remove the agent's own tools from the request.
+
+### Fixed
+
+- Ant agents (`@antseed/ant-agent`, CLI): Anthropic server tools in a buyer's request (web search, web fetch, code execution, MCP servers and the like) are no longer passed upstream, where they ran on the seller's API key with per-use fees outside token metering.
+
 ## 2026-12-16 — CLI 0.1.282, Desktop 0.2.114
 
 ### Packages

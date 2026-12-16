@@ -1,4 +1,4 @@
 export { AntAgentProvider } from './provider.js';
-export { loadAntAgent, type AntAgentDefinition, type KnowledgeModule } from './loader.js';
+export { loadAntAgent, type AntAgentDefinition, type BuyerToolsMode, type KnowledgeModule } from './loader.js';
 export { type AgentLoopOptions } from './agent-loop.js';
 export { type AntAgentTool, knowledgeTool } from './tools.js';

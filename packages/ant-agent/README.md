@@ -79,6 +79,8 @@ my-agent/
 | `tools[].parameters` | No | JSON Schema for tool parameters (defaults to empty object) |
 | `tools[].execute` | Yes | Path to a JS file that exports a default function |
 | `confidentialityPrompt` | No | Custom confidentiality instruction (has a sensible default) |
+| `buyerTools` | No | `"drop"` or `"allow"`: whether tools sent by the buyer's app reach the model. Defaults to `"drop"` when `guardrails` is set, otherwise `"allow"`. See [Buyer tools](#buyer-tools) |
+| `scopeReminder` | No | Short restatement of the agent's scope, placed after the buyer's system prompt. See [What gets injected](#what-gets-injected) |
 
 ## Usage
 
@@ -135,7 +137,7 @@ Then run `antseed seller start` as usual.
 
 ## Knowledge loading
 
-When knowledge modules are defined, the `antseed_load_knowledge` tool is injected into the request alongside any buyer tools. The tool description includes a catalog of available module names and descriptions.
+When knowledge modules are defined, the `antseed_load_knowledge` tool is injected into the request. The tool description includes a catalog of available module names and descriptions.
 
 The LLM decides which modules to load based on the conversation. It can:
 
@@ -174,7 +176,7 @@ export default async function(args) {
 }
 ```
 
-Tool names are automatically prefixed with `antseed_` when injected (e.g., `fetch_trends` becomes `antseed_fetch_trends`). The LLM sees all internal tools alongside buyer tools, with system prompt instructions to use `antseed_*` tools for context gathering and buyer tools only as requested.
+Tool names are automatically prefixed with `antseed_` when injected (e.g., `fetch_trends` becomes `antseed_fetch_trends`). The system prompt tells the LLM to use `antseed_*` tools for context gathering. Whether it also sees the buyer's tools depends on [`buyerTools`](#buyer-tools).
 
 If a tool's execute function throws, the error message is returned to the LLM as an error result so it can recover gracefully.
 
@@ -198,15 +200,35 @@ new AntAgentProvider(innerProvider, agent, { tools: [customTool] });
 
 Manifest tools and programmatic tools are merged together.
 
+## Buyer tools
+
+Buyer apps often send their own tools (file access, a shell, web fetch) and their own system prompt. `buyerTools` decides whether those tools reach the model:
+
+- `"drop"`: the buyer's tools are removed from every request (`tools`, and the older Chat Completions `functions`), so the model is offered only the agent's `antseed_*` tools. A model can still call a tool that the buyer's prompt merely names, so calls to any tool that is not the agent's are also removed from the answer, streamed or not. A turn that stopped only to call such a tool is ended instead (`end_turn`, `stop`). If the model wrote no text before the call, the buyer receives an answer with no content. Use this for an agent with a defined scope.
+- `"allow"`: the buyer's tools are passed through, and calls to them are returned to the buyer's app to run.
+
+When `buyerTools` is not set, it is `"drop"` if the agent declares `guardrails` and `"allow"` if it does not.
+
+Two rules apply in both modes:
+
+- Anthropic server tools in the buyer's list (web search, web fetch, code execution, tool search, MCP toolsets, advisor) and the buyer's `mcp_servers` are never sent upstream. They would run on your API key, and their per-use fees are not part of token metering. An Anthropic tool type that ant-agent does not know is treated the same way; the ones a buyer's app runs itself (bash, text editor, computer, browser, memory, wait) are kept. Hosted tools of the OpenAI Responses API are not covered by this rule: with `"allow"` they are passed through.
+- When the agent has tools, a buyer `tool_choice` other than `auto` is removed (and the older Chat Completions `function_call`). A forced choice would decide for the agent whether and which tool it calls, and buyers cannot name the agent's tools. This includes `none`: a buyer whose tools are allowed cannot switch tool calls off for a turn.
+
 ## What gets injected
 
 The system prompt is assembled in this order:
 
 1. **Persona** — the agent's identity and expertise
-2. **Tool-set instructions** — tells the LLM how to use `antseed_` tools vs buyer tools (only when knowledge modules exist)
+2. **Tool-set instructions** — tells the LLM how to use `antseed_` tools, and whether the buyer's tools may be used (only when the agent has tools)
 3. **Guardrails** — hard rules
 4. **Confidentiality prompt** — prevents the LLM from revealing injected content
 
-Additionally, `antseed_*` tools are added to the request's tool list alongside any buyer-provided tools. This includes the built-in `antseed_load_knowledge` (when knowledge modules are defined) and any custom tools passed via options.
+Additionally, `antseed_*` tools are added to the request's tool list: the built-in `antseed_load_knowledge` (when knowledge modules are defined) and any custom tools. The buyer's tools stay in that list only with `buyerTools: "allow"`.
 
-The buyer's own system prompt (if any) is preserved after the agent's content.
+The buyer's own system prompt (if any) follows the agent's content, wrapped as client context. A general-purpose client prompt can outweigh the agent's scope simply by coming last, so `scopeReminder` puts the agent's scope after it. The reminder follows the prompt that is wrapped as client context: the Anthropic `system` field, the first `system` message of a Chat Completions request, or the Responses `instructions` field. It is not added when the buyer sends none of these, and it does not follow instructions a buyer sends another way (a `developer` message, a second `system` message, system items inside Responses `input`).
+
+```json
+{
+  "scopeReminder": "Reminder: you only advise on social media. Decline anything else in one sentence."
+}
+```

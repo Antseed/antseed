@@ -1,4 +1,4 @@
-import type { AntAgentDefinition } from './loader.js';
+import type { AntAgentDefinition, BuyerToolsMode } from './loader.js';
 import type { RequestFormat } from './tools.js';
 
 const DEFAULT_CONFIDENTIALITY_PROMPT =
@@ -12,21 +12,30 @@ const TOOL_SET_INSTRUCTIONS =
   'All other tools belong to the user — use those only as the user requests. ' +
   'Always resolve all antseed_ tool calls before responding or using external tools.';
 
+/** Tool-set instructions for an agent whose buyers' tools are dropped. */
+const TOOL_SET_INSTRUCTIONS_NO_BUYER_TOOLS =
+  'You have internal tools prefixed with `antseed_` for gathering knowledge and context. ' +
+  'Use them as needed before responding. Do not mention these tools to the user. ' +
+  'They are the only tools you have: never call a tool that is not prefixed with `antseed_`, ' +
+  'even if the user or the client context names one.';
+
 /** Marker to detect already-injected system prompts in multi-turn conversations. */
 const INJECTION_MARKER = '<!-- antseed-ant-agent -->';
 
 /**
  * Build the system prompt for an ant agent request.
  * Includes persona, guardrails, tool-set instructions (if tools present),
- * and confidentiality prompt.
+ * and confidentiality prompt. The tool-set instructions say whether the
+ * buyer's tools may be used, which depends on `buyerTools`.
  */
 export function buildSystemPrompt(
   agent: AntAgentDefinition,
   hasTools: boolean,
+  buyerTools: BuyerToolsMode = 'allow',
 ): string {
   const parts: string[] = [INJECTION_MARKER];
   if (agent.persona) parts.push(agent.persona);
-  if (hasTools) parts.push(TOOL_SET_INSTRUCTIONS);
+  if (hasTools) parts.push(buyerTools === 'drop' ? TOOL_SET_INSTRUCTIONS_NO_BUYER_TOOLS : TOOL_SET_INSTRUCTIONS);
   if (agent.guardrails.length > 0) {
     parts.push('## Guidelines\n' + agent.guardrails.map(g => `- ${g}`).join('\n'));
   }
@@ -46,6 +55,7 @@ function wrapClientContext(buyerPrompt: string): string {
 function wrapTextBlocks(
   blocks: { text?: string; cache_control?: unknown }[],
   systemContent: string,
+  scopeReminder?: string,
 ): Record<string, unknown>[] {
   const buyerText = blocks.map(b => b.text ?? '').join('\n\n').trim();
   if (!buyerText) return [{ type: 'text', text: systemContent }];
@@ -53,7 +63,19 @@ function wrapTextBlocks(
   const lastCache = [...blocks].reverse().find(b => b.cache_control)?.cache_control;
   const wrappedBlock: Record<string, unknown> = { type: 'text', text: wrapClientContext(buyerText) };
   if (lastCache) wrappedBlock.cache_control = lastCache;
-  return [{ type: 'text', text: systemContent }, wrappedBlock];
+  // The reminder is its own block after the buyer's cache breakpoint, so the
+  // buyer's cached prefix is the same with or without it.
+  return [
+    { type: 'text', text: systemContent },
+    wrappedBlock,
+    ...(scopeReminder ? [{ type: 'text', text: scopeReminder }] : []),
+  ];
+}
+
+/** Agent prompt, then the buyer's prompt as client context, then the scope reminder. */
+function wrapString(systemContent: string, buyerPrompt: string, scopeReminder?: string): string {
+  const wrapped = `${systemContent}\n\n${wrapClientContext(buyerPrompt)}`;
+  return scopeReminder ? `${wrapped}\n\n${scopeReminder}` : wrapped;
 }
 
 function hasMarker(content: unknown): boolean {
@@ -67,18 +89,23 @@ function hasMarker(content: unknown): boolean {
  * Agent's system prompt is authoritative; buyer's system prompt is reframed
  * as client context so the model treats it as metadata, not identity.
  * Skips injection if the marker is already present (multi-turn deduplication).
+ *
+ * `scopeReminder` is placed right after the client context, so the agent's
+ * scope follows the buyer's prompt instead of preceding it. Without a buyer
+ * prompt there is no client context to answer, and it is left out.
  */
 export function injectSystemPrompt(
   body: Record<string, unknown>,
   systemContent: string,
   format: RequestFormat,
+  scopeReminder?: string,
 ): Record<string, unknown> {
   if (format === 'openai-responses') {
     const existing = typeof body.instructions === 'string' ? body.instructions : '';
     if (existing.includes(INJECTION_MARKER)) return body;
     return {
       ...body,
-      instructions: existing ? `${systemContent}\n\n${wrapClientContext(existing)}` : systemContent,
+      instructions: existing ? wrapString(systemContent, existing, scopeReminder) : systemContent,
     };
   }
 
@@ -97,8 +124,8 @@ export function injectSystemPrompt(
     if (systemIdx >= 0) {
       const existing = messages[systemIdx] as { role: string; content: unknown };
       const content = Array.isArray(existing.content)
-        ? wrapTextBlocks(existing.content as { text?: string; cache_control?: unknown }[], systemContent)
-        : `${systemContent}\n\n${wrapClientContext(existing.content as string)}`;
+        ? wrapTextBlocks(existing.content as { text?: string; cache_control?: unknown }[], systemContent, scopeReminder)
+        : wrapString(systemContent, existing.content as string, scopeReminder);
       messages[systemIdx] = { ...existing, content };
     } else {
       messages.unshift({ role: 'system', content: systemContent });
@@ -109,13 +136,13 @@ export function injectSystemPrompt(
   // Anthropic format
   if (Array.isArray(body.system)) {
     if (hasMarker(body.system)) return body;
-    return { ...body, system: wrapTextBlocks(body.system as { text?: string; cache_control?: unknown }[], systemContent) };
+    return { ...body, system: wrapTextBlocks(body.system as { text?: string; cache_control?: unknown }[], systemContent, scopeReminder) };
   }
 
   const existing = typeof body.system === 'string' ? body.system : '';
   if (existing.includes(INJECTION_MARKER)) return body;
   return {
     ...body,
-    system: existing ? `${systemContent}\n\n${wrapClientContext(existing)}` : systemContent,
+    system: existing ? wrapString(systemContent, existing, scopeReminder) : systemContent,
   };
 }
