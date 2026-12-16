@@ -75,10 +75,12 @@ describe('operatorGate (withdraw, claim, channel actions)', () => {
     }
   })
 
-  it('self: channel actions need the workspace wallet connected, and then pass like any operator', () => {
+  it('self: claims and channel actions need the workspace wallet connected, and then pass like any operator', () => {
     const self = state({ operator: BUYER, relation: 'self' })
     expect(operatorGate(self, null, 'request-close').reason).toMatch(/is the gateway-held wallet 0x[0-9a-f]+…[0-9a-f]+ itself\. Connect it/)
+    expect(operatorGate(self, OTHER, 'claim').ok).toBe(false)
     expect(operatorGate(self, OTHER, 'withdraw-reserve').ok).toBe(false)
+    expect(operatorGate(self, BUYER, 'claim')).toEqual({ ok: true, reason: null, operator: BUYER })
     expect(operatorGate(self, BUYER, 'request-close')).toEqual({ ok: true, reason: null, operator: BUYER })
     expect(operatorGate(self, BUYER.toUpperCase().replace('0X', '0x'), 'withdraw-reserve').ok).toBe(true)
     expect(selfOperatorNotConnected(self, BUYER)).toBe(false)
@@ -87,14 +89,12 @@ describe('operatorGate (withdraw, claim, channel actions)', () => {
     expect(selfOperatorNotConnected(state({ operator: MINE, relation: 'yours' }), OTHER)).toBe(false)
   })
 
-  it('self: withdrawals and reward claims stay blocked, since they would pay the signing wallet; points at a transfer', () => {
+  it('self: a USDC withdrawal stays blocked, since it would land in the signing wallet; points at a transfer', () => {
     const self = state({ operator: BUYER, relation: 'self' })
-    for (const action of ['withdraw', 'claim'] as const) {
-      for (const connected of [BUYER, OTHER, null]) {
-        const gate = operatorGate(self, connected, action)
-        expect(gate.ok).toBe(false)
-        expect(gate.reason).toMatch(/would pay the gateway's signing wallet, which must not hold funds\. Transfer the role to a personal wallet/)
-      }
+    for (const connected of [BUYER, OTHER, null]) {
+      const gate = operatorGate(self, connected, 'withdraw')
+      expect(gate.ok).toBe(false)
+      expect(gate.reason).toMatch(/a withdrawal would land in the gateway's signing wallet and can be swept back into credits\. Transfer the role to a personal wallet/)
     }
   })
 })
