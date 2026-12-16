@@ -13,6 +13,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Website: the March 2026 blog post on private AI infrastructure no longer calls Antseed censorship-resistant, a claim Antseed does not make.
 - Website: the /coding hero and FAQ and the /agents lead and description say the best available price, replacing price superlatives the rules ban.
 
@@ -51,6 +52,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Website: llms.txt now links the five Local AI docs pages (overview, Earn with your Mac, other machines, run a colony pool, privacy) and states Colony's phase 1 status from the 12 Dec post: a testing round, with the earning colony on a private test chain. Before, agents reading llms.txt found no Local AI page and only a waitlist line, which left room to answer that Macs already earn on the public network.
 - Website: the /providers page description (the line Google and AI answers show) now opens with "Sell AI inference on Antseed", the words people use for this job. The rest of the sentence is unchanged.
 - Website: the /apps page description now says what the page is for search engines and AI answers: "Antseed Gateway is an OpenAI-compatible API gateway", with fallback across providers and one console for keys and budgets. It previously opened on lower cost and never used the phrase people search for.
@@ -175,6 +177,7 @@ This project uses selective package publishing. Each release entry lists the pub
 - Colony hardening (review round 10): Apple-verified Macs are read the way Apple encodes their attestation, so a Mac with SIP on is no longer rejected as SIP off (SIP and third-party kernel extensions are numbers, 0 meaning enabled and none allowed; only `Full Security` counts as full Secure Boot), and the freshness code is compared with the nonce itself as Apple documents for DeviceInformation. Workers say in their `hello` whether they serve free requests (`serveFree`) and pools route free services only to workers that do. A pool relays only the content type of a worker's answer, so worker headers can't make a buyer reject a valid encrypted answer, and a worker whose ledger can't be written keeps reconnecting instead of exiting. Antseed Colony never follows a redirect on the pool socket and attests device identifiers only on a connection that reached the enrolled endpoint, takes at most 32 models from a pool's welcome and looks their sizes up one at a time, closes loopback requests that never finish arriving, replaces a cached model file with the right size but wrong contents on import, and the payments page claims a Mac's earlier ANTS only while the pool still pays the connected wallet. Colony releases publish the DMG and its feed from a draft made public only once both are uploaded, move `colony-latest` to the newest complete release, and a manual release reserves its tag on the built commit first.
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Source builds: building from source needs pnpm 12 (`packageManager` pins 12.26.0; pnpm 9 no longer gets fixes). The settings that were in `package.json#pnpm` and `.npmrc` now live in `pnpm-workspace.yaml`, and the dependencies allowed to run install scripts are the ones set to `true` under its `allowBuilds`. The Nix flake builds the same pnpm release.
 - PR guard: the `PR guard` check now also fails, for authors outside the team, on a change to a workspace setting other than `packages`, `catalog` and `catalogs`, on a pnpm settings file, lockfile, `.npmrc`, pnpmfile or `binding.gyp` anywhere but the root workspace file and lockfile, on a change to the pnpm version or a runtime in a `package.json` or in the lockfile, on an added or changed install script pnpm 12 runs, and on YAML in the workspace file that pnpm could read differently. For every author, it fails on a package in `pnpm-lock.yaml`, or in the npm lockfiles of the guard and the TEE seller image, that does not come from the npm registry under its own name and version.
 - CLI: the buyer proxy now checks seller SSE streams for completion, errors, and finish reasons as chunks arrive, using bounded tracking state instead of waiting to inspect the buffered response body. A stream longer than 4 MiB is now judged like any other: one cut off before its end signal counts against its seller instead of as an answer, and its finish reason is recorded. A streamed answer that carries an error event now also tells the buyer's router plugin the request failed. An SSE stream that reports an error or ends unfinished no longer clears an existing seller cooldown. A stream a seller sends without a content type is read as the SSE it is served as by every check, so an empty one counts as an empty answer like any other. An event spread over several `data:` lines is read as the one JSON object its lines join into, and a stream whose failure is named only by its `event: response.failed` line counts as failed.
@@ -248,6 +251,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - CLI seller: `antseed config seller remove-service` now refuses a provider's last service whatever its plugin and the shell's environment, since `seller start` stops on a provider with no services; remove the provider or turn the service off instead. It used to refuse only for plugins that need their services listed, and only when the shell didn't set `ANTSEED_ALLOWED_SERVICES`, and otherwise removed the service with a warning that the seller would start the provider from its environment or its plugin's defaults. The `--skip-prereq-check` help and the prerequisites error now say it skips the on-chain readiness checks only (gas balance, registration, and stake), and that service checks still apply. `scripts/deploy-provider.sh`, which deployed a seller configured only through `ANTSEED_ALLOWED_SERVICES`, is removed. A seller it set up starts again only once its provider and services are in the CLI config: as the user its `antseed-provider` systemd unit runs as, add them with `antseed config seller add-provider <name> --plugin <plugin>` and `antseed config seller add-service <name> <serviceId> --input <usd> --output <usd>` (or its unit prices), and you can then drop the unit's `ANTSEED_ALLOWED_SERVICES` line. After that, update the CLI the way its `--update-only` mode did: run `antseed update` on the server, or install `@antseed/cli@latest` the way it was installed, and restart the seller's service ([Updating](apps/website/docs/reference/commands.md#updating)).
 
 ### Fixed
@@ -284,6 +288,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - CLI: a seller whose streamed answer ends without its protocol's end signal (no finish reason or end marker, and no error event) is no longer counted as having answered. The buyer proxy counts it against the seller like a broken stream: automatic routing moves away from a seller that cuts answers off, an automatically routed chat no longer takes that seller as its route, and telemetry and the buyer's router plugin see the request as failed.
 
 ### Fixed
@@ -309,6 +314,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Desktop: Studio is on for everyone and always in the sidebar. The **Settings → Preview** switch that turned it on is gone, and chats always load the Studio skill.
 
 ### Fixed
@@ -411,6 +417,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - `@antseed/node`: a seller builds its `GET /metadata` response once per metadata update instead of on every request, and answers each remote address up to 60 metadata requests a minute (`429` with `Retry-After` past that; local clients are not limited). A seller that every buyer reaches through one address (a TLS gateway or forwarder) should raise it: `seller.metadataRequestsPerIpPerMinute` in the CLI config, or `metadataRequestsPerIpPerMinute` in `NodeConfig`; 0 turns it off. Buyers treat a `429` as a skipped round, not a failed endpoint, so they don't back off from the seller.
 - Website: every **Join the local AI Telegram group** button on the `/colony/` page (the first screen, the "Find your place in a Colony" card and the Waitlist section) shows the Telegram mark, in Telegram's blue, on a first screen with two actions: **Join the waitlist** and **Join the local AI Telegram group** now fit on one row on a computer. Its **How it works** button, which wrapped onto a second row on its own, is gone; the How it works section is still on the page, after the "Where this goes" and "Find your place in a Colony" sections.
 - Website: while AntSeedStats is down, the site's links to it go to Antscan instead. Each page load checks AntSeedStats once, after the page has loaded; if it doesn't answer within 4 seconds, live prices, models and free staking offers open Antscan's marketplace, and the footer's **AntSeedStats** link becomes **Antscan**. The AntSeedStats card in the ecosystem directory stays as it is.
@@ -433,6 +440,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - CLI: buyers verify TEE sellers with `@antseed/antseed-verifier@0.1.13`, which accepts a seller that declares `ANTSEED_BASE_FALLBACK_RPC_URLS` as an encrypted variable. CLI 0.1.270 still used 0.1.12, which refuses such a seller.
 
 ## 2026-12-02 — CLI 0.1.270, Node 0.2.198
@@ -461,6 +469,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Website: on a phone, the homepage's first screen has its **Desktop app** and **Set Up Gateway** tabs again. **Get Antseed Desktop** opens the Get started page (`/get-started/`), which sets up the Telegram bot from the phone, and **Set Up Gateway** opens the gateway quickstart. Under each button, **Send me the link** shares that page's address so you can open it on your computer, copies it where the phone has no share sheet, or shows it to copy by hand. The menu has a **Get Antseed Desktop** button too, and on a phone or tablet wide enough for the full nav bar it takes the bar's **Set Up Gateway** place. Where touch-only hardware is the only sign of a phone, each tab also keeps an **On a computer?** link to all versions or the gateway's command.
 - Website: the Get started page has its own painting, day and night: an ant on its phone sends a paper plane to an ant waiting at the computer.
 - Website: on a computer, the last step of the Get started page (`/get-started/`) has the Antseed Desktop download button, for people who sent the page's link from their phone. Recognized computers get their system's download at any window width, a touch-only Windows device too; a computer whose system isn't recognized gets a link to the latest release, and a phone or tablet a link to every desktop installer.
@@ -543,6 +552,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Video sellers (`@antseed/provider-fal-video`, `@antseed/provider-alibaba-video`): a finished video's link is followed only through https redirects (at most 20, as before), never to plain HTTP or a URL with credentials. A finished video is fetched only once one of the seller's download slots is free, so a busy seller answers `video_download_busy` without opening the file; the same holds for a Venice private model's signed file (`@antseed/provider-venice-video`), while a Venice video the retrieve itself returns comes as before.
 - fal video sellers (`@antseed/provider-fal-video`): a completed job whose result answer is too large to read now ends as failed only when its status says fal refused the job or no longer has it (400, 404, 410, 422); any other status, such as an edge's 401 or 403, keeps the job open and the buyer polls again. A 401 or 403 on a completed job's result now keeps it open whatever its body says, since it is about the fetch, not the job; only a 500 `downstream_service_error` still ends a job from a temporary status. An answer without fal's reason (empty, `{}`, or not JSON: an edge's page) ends a job only on 400, 404, 410 or 422, as an unread one does. A compressed answer is measured by its decoded bytes, not its Content-Length.
 
@@ -592,6 +602,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Website: the `/brand/` page is rebuilt in the site's design, with sections for the logo, colour, type, the ant (its full spec and the $ANTS coin), example pieces, backgrounds and the watercolour prompt, and new downloads (ant examples, a profile picture, the pixel font and a one-file brand summary). The repo gains a brand kit for agents making Antseed pages and pictures outside the site: `apps/website/brand-kit/`, starting at `DESIGN.md`, with a starter page that renders whole on its own.
 - Website: the closing "Ask anything, on any model." band shows a dot mosaic of a meadow with ants that follow the pointer and answer a click or a tap.
 - Website: true night paintings for the Colony sign-up steps and for the Coding, Apps and Get started first screens, in place of dimmed day paintings.
@@ -686,6 +697,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Video sellers (`@antseed/provider-fal-video`, `@antseed/provider-alibaba-video`, `@antseed/provider-venice-video`, `@antseed/provider-core`): a provider now streams up to 6 finished videos to buyers at the same time instead of 2, and `ANTSEED_MAX_VIDEO_DOWNLOADS` sets the limit. With only 2 slots, a seller with several buyers downloading at once turned extra retrieves away with HTTP 429 `video_download_busy`.
 - Buyer and gateway (`@antseed/cli`): the buyer now downloads up to 6 finished videos at once for its clients instead of 2, and `buyer.maxVideoDownloads` in the config (or `ANTSEED_BUYER_MAX_VIDEO_DOWNLOADS`) sets the limit. A gateway sends every key's downloads through its one buyer, so with several clients polling finished jobs most retrieves were turned away. A retrieve past the limit still gets 429 `video_download_busy`, now with `Retry-After` and `retryable: true`, so clients know to try again; the job is kept and nothing is charged.
 
@@ -735,6 +747,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Verifiers (CLI): every audited model is asked to think one fixed way, the same for every auditor: a level in the audit rules' table, with one fallback for an endpoint that refuses it (rule `audit-thinking-table-v1`). Models whose thinking can be turned off (DeepSeek V4 Pro, Kimi K3, Kimi K3.1 Pro, MiMo v2.6 Pro, Qwen 3.8 27B) are asked with `none`; models that always think (the Claude, Gemini 4, GPT-6.2, Grok 4.7 and GLM 5.3 models) with `low`, their lowest level. The table was chosen from a measurement of each model's genuine route and every seller of it on the network. The reference is asked in OpenRouter's `reasoning: {effort}` and every seller in OpenAI Chat Completions' own `reasoning_effort` (passed on as `reasoning.effort` to a seller that speaks OpenAI Responses). Thinking discovery no longer chooses a setting for these models: its ten test questions only check that the setting is taken, with the request the seller signed kept in the evidence, and a reply that reports no reasoning count has an unknown count instead of 0. Every question batch a seller signs must carry its setting. A bank asked with another setting than the table's level or its fallback is rebuilt; a bank asked on a maker's own API keeps the reference-first discovery. Before, each auditor discovered a setting on its own, and for a model whose thinking cannot be turned off two auditors could choose different ones. The audit rules change: part of verifier compat 5.
 - Verifiers (CLI): thinking discovery on a seller first tries the reference's own setting, the one the model's bank found on the genuine endpoint, and keeps it when it gets at least 5 of the ten test answers with no reasoning tokens (rule `kbf-discovery-reference-first-v1`, in `@antseed/fingerprints`). The seller's questions, cap check, echo check and FLIPS are then asked as the reference was. Before, a seller that also accepted an earlier setting in the order was asked with that one, for example `reasoning: {effort: "none"}` for a model whose reference endpoint refuses it and was asked with `"minimal"`. A seller that refuses the reference's `reasoning: {effort: "minimal"}` (an HTTP 4xx other than 429) is asked with `"low"` next, its nearest equivalent, on the same terms, and never falls to `"none"` first; FLIPS counts a seller on `"low"` as asked the reference's way and judges it. Otherwise discovery goes on in the usual order, reading that first answer in its place without asking it again; a bank that stored no discovery, or whose setting sends nothing, gives no reference setting, and the usual order runs alone. A seller's discovery evidence names its rule (`sellerThinking.rule`); evidence without one was made under `kbf-discovery-least-reasoning-v1` and still validates. The audit rules change: part of verifier compat 5.
 - Verifiers (CLI): a question set that leaves too many questions unanswered for an ordinary `DIFF` (under 80% scored, but at least half) is `DIFF` when the answers it does give are decisive on their own: a binomial p-value of at most 1e-6 over at least 50 scored answers (rule `kbf-coverage-v1`, in `@antseed/fingerprints`). This applies to a close call's pooled look too. A seller whose batches fail whole can no longer leave its far-off answers undecided. Each set's evidence names the rule it was decided by, and `verifier submit` and a confirming auditor judge every stored set by the rule it names, so sets from before keep their old verdict. The audit rules change: part of verifier compat 5.
@@ -795,6 +808,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Website: `llms.txt` now opens with the current positioning (the open intelligence network), the mission, the vision and the three value props. It gains a list of who can provide, with Colony and Diem Antseed as examples of a pool serving as one provider, a model verification section (results, the effect on routing and `antseed verifier check`), a list of the agent skills, an ANTS section on liquid inference that gathers the staking and rewards pages, and links to the site's pages. It also links the "Test your seller before going live" doc, and no longer calls `/network/` a live view of peers and models.
 
 ### Fixed
@@ -891,6 +905,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Website: the Telegram buttons on `/colony/` now read "Join the local AI Telegram group".
 - Website: the Colony page no longer says early access is invite-only while we test.
 - Website: the Colony waitlist card now leads with the waitlist number in large type, and it only appears once the number is known, from the welcome email's link to `/colony/joined/`. Before that, the sign-up's last step and `/colony/joined/` say the card with the number comes by email. On a computer, Share on X copies the card to the clipboard before it opens X, so one paste attaches the picture to the post. If the browser refuses the copy, the page says to save the image instead.
@@ -919,6 +934,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Sellers (`@antseed/node`): a single video job still undownloaded an hour after it started no longer holds the buyer back from new videos on that seller (`409 video_jobs_uncollected`). A job stuck upstream stayed undownloaded however often the buyer polled, so one failed job blocked every video the buyer started there until its channel expired a day later. Undownloaded jobs still count toward the limit of 16 (`409 video_jobs_open_limit`), and a downloaded video that isn't paid for still holds the buyer back.
 - Verifier docs: "Become a verifier" and "How audits run" now lead with `verifier watch` as the way to run an approved auditor. A single `verifier run` and `verifier submit` per epoch misses the `DIFF`s other auditors submit later, which need your confirmation within 12 hours. "Become a verifier" has a new step, "Keep it running", and the cron example calls `watch --once`. Its setup also explains the two keys a verifier uses (the buyer wallet that pays sellers and the auditor key that signs submits and holds the gas) and how to create the auditor keystore.
 
@@ -950,6 +966,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Website: the light paper is removed from the docs, the sidebar, the footer and `llms.txt`. `/lightpaper` and `/docs/lightpaper` redirect to the protocol overview, and links in the blog and docs point there. The desktop app's chat assistant links to the protocol overview instead.
 - The network stats service (`@antseed/network-stats`, `network.antseed.com/stats`) is retired. Read cached peers and prices from Antscan instead: `GET https://antscan.co/api/marketplace?limit=5000` (public JSON, CORS `*`); `PRICING.md`, the routing docs and `llms.txt` now show it. `@antseed/node`'s chain config drops `networkStatsUrl`, and the payments portal's `/api/config` no longer returns it.
 - Website: antseed.com has a new design. The homepage, `/network/`, `/providers/` and `/ecosystem/` are redesigned. There are two new pages: `/ants/` (the token page, which replaces `/ants-token/`; the old URL redirects) and `/colony/`, whose waitlist sign-up at `/colony/join/` asks one question at a time (people without a Mac can join too), then hands off to a Google Form that confirms the visitor's email (one sign-up per Mac). The last step and the new `/colony/joined/` page, where the form's thank-you note and the welcome email lead, point people to the Local AI Colony group on Telegram first, then show a waitlist card to share on X or save. A link from the welcome email puts the waitlist number on the card, on any device. A post shared from there links to a page for that Mac (`/colony/mac/macbook-pro/` and so on), so X and other apps show the card for their Mac as the post's picture. Its Telegram buttons lead to the Local AI Colony group. The other marketing pages, `/brand/` and the integration guides are rebuilt in the same design. The docs and the blog share the new navigation, footer, fonts and colours. Dark mode is opt-in. The header links to gateway setup, GitHub and X. The network diagram uses watercolour layers. Network figures and live model prices (text, image, video and voice) now come from Antscan.
@@ -1005,6 +1022,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Verifier docs: "How audits run" has a section for running several auditors (approve 72 hours before the auditor's first epoch, one data dir, buyer and reference key per auditor, remove auditors at an epoch boundary, one CLI release for all) and explains the 10-minute submit wait, pending transactions and results lost at an epoch change.
 - Verifiers (CLI): each model now runs in its own lane in `verifier run` and `watch`. A model's audits start as soon as its question set is ready, instead of waiting for every other model's build. A model that can't be audited no longer stops the others, whether its build failed, its question set can't be used (with `--no-enroll`, a missing set used to stop the whole run) or the buyer or a `--peer` seller went away during its build. It's reported, and the run exits with an error. Docs: **Verify → Audits**.
 - Verifiers (CLI): a question build that runs into the last 45 minutes of the epoch no longer opens an audit window or starts paid audits. The cutoff is read again after the build and when the model gets its audit slot. Such a model stops without an error and waits for the next epoch; a model whose window is already open keeps finishing, and confirmations are still audited. A window also no longer opens late just because the model has a confirmation. A model that waits for its audit slot until the epoch is over starts no audit, not even for an open window or a confirmation, and the next round plans it for the new epoch; before, it paid sellers for results `verifier submit` then refused.
@@ -1092,6 +1110,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Sellers: a buyer's video jobs that it hasn't collected now hold it back from new videos on that seller, since the seller pays its upstream when a job runs but is paid only when the buyer downloads it. A new video create gets HTTP 409 with a message saying what to do: `video_payment_pending` while a video the buyer downloaded isn't paid for (`retry-after: 5`), `video_jobs_uncollected` while a job is still undownloaded an hour after it started (`retry-after: 60`, until the buyer collects it or its channel ends), and `video_jobs_open_limit` at 16 accepted jobs not yet downloaded (`retry-after: 5`). `error.jobs` lists the jobs that hold the buyer back (`id`, `protocol`), so a client can download them. Only the buyer's own jobs count. Buyers pass these answers to the client as they are, instead of wrapping them as a seller failure. The gateway shows each key only the jobs it created, and a key held back only by other keys' jobs gets `409 video_jobs_held` with no job listed.
 - Moving the Diem solution away from the Antseed Foundation: the DIEM staking app (`apps/diem-staking`, diemantseed.com), the `DiemStakingProxy` contract with its interface, deploy script and tests, and the Diem proxy protocol doc are no longer in this repository, and the root `build:diem-staking`, `dev:diem-staking` and `typecheck:diem-staking` scripts are gone. Nothing else changes: the M001 migration scripts and the generic seller-contract support keep working as before.
 
@@ -1127,6 +1146,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Development: the monorepo builds and type-checks with TypeScript 7.0 (the native compiler), pinned once in the `pnpm-workspace.yaml` catalog (`typescript: catalog:` in each package); the plugin templates in `docs/protocol/templates` use `^7.0.2`. A full `pnpm run typecheck` takes about 3 s instead of about 30 s, and a clean `pnpm run build` about 80 s instead of about 160 s. The published declaration files describe the same types; only their formatting differs (quote style, union and property order). A few tsconfigs changed for TypeScript 7's removed `baseUrl` and new defaults (`strict`, `types`, `rootDir`, checked side-effect imports), and `@antseed/ui/styles` now ships a type stub for its stylesheet import.
 
 ### Fixed
@@ -1165,6 +1185,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Sellers never expose their upstream API's own response headers or costs to buyers, whichever provider plugin serves the request. A seller passes on only Antseed's `x-antseed-*` headers and `content-type`, `content-disposition`, `content-language`, `cache-control` and `retry-after`; the upstream account's plan and usage limits, request and session ids, cookies, and CDN or security headers stay with the seller. In response bodies, streamed or not, `usage.estimated_cost` is now the seller's own price for the tokens in USD, on every token-priced response; what the upstream says the request cost the seller (`usage.estimated_cost`, `usage.cost`, `cost_details`) and OpenRouter's upstream `provider` name are removed. Image and video responses, charged on delivery, carry no estimate. Buyers (and so gateways) apply the header rule to every seller's response, so sellers on older versions are covered for headers too.
 - Desktop Home: the rewards tile is labeled **Pending rewards**. Its amount is the same pending figure the Rewards page shows as **Pending $ANTS**.
 
@@ -1333,6 +1354,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Desktop: the sidebar's **Dashboard** item is now **Gateway** and opens a page in the app. It shows how a gateway gives people, agents and a company their own keys, limits and usage, and **Try it out** walks through creating a key, calling the gateway with a ready-to-copy `curl` request, and finding the request in the console's log. **Open full console** still opens the console in the browser.
 - Docs for the gateway background service and the new agent skills: the Hermes and OpenClaw integration pages explain that the skills (and OpenClaw's `setup.sh`) set up a gateway on this computer with `antseed gateway service install` when you have none, show the by-hand commands, list models from the gateway's live `/v1/models?type=text`, test with `max_tokens: 64` so reasoning models can answer, and cover a stopped local gateway and `429 free_tier_exhausted`. **Connect agents**, **Quickstart**, **Install** and `llms.txt` mention running the gateway in the background, and **Wallet keys** says the service needs `ANTSEED_PASSPHRASE_FILE` for encrypted keys.
 - Docs: package READMEs match the code. `packages/contracts` builds and tests from `packages/contracts`, gives the `AntseedChannels` EIP-712 domain version as `1`, says Deposits `withdraw` pays the operator, and lists the 2% platform fee and 1 USDC minimum deposit. The `@antseed/protocol` README gives the current metadata versions (SpendingAuth `5n`, peer metadata `17`); `@antseed/router-core` documents `ModelRoutingClient`, `PeerMetricsTracker.recordResult`/`isCoolingDown` and the real default weights; `@antseed/provider-core` no longer shows a `serviceCategories` option `BaseProvider` doesn't take; `@antseed/web-sdk` lists all its runtime dependencies and the shared 240 KiB upload threshold. Plugin READMEs and the `@antseed/node` and CLI READMEs replace `antseed plugin add`, which doesn't exist, with `antseed config seller add-provider`, which installs the plugin; `provider-claude-oauth` uses its real package name and marks `CLAUDE_OAUTH_CLIENT_ID` optional. The website, network-stats, diem-staking and e2e READMEs describe their current stack, `/stats` response and package names.
@@ -1472,6 +1494,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Sellers (`@antseed/node`, CLI, buyer): the new `seller.announceProviderIds` setting (off by default) makes a seller announce each provider by an ID instead of its plugin name, so buyers no longer see which plugin, and so which upstream, serves a model. The ID is 12 hex characters derived from the provider name and the seller's private key: stable for a seller, different between sellers, and not reversible to the plugin name. Providers that share a name share an ID, as before. Buyers send it back in `x-antseed-provider` as they did the name; the seller accepts both. With it on, the seller also announces the API protocols buyers used to guess from a provider's name (for example `anthropic-messages` for `anthropic`), and its signed response receipts name the ID. It is off by default because buyers from before this release refuse a pinned request naming a provider the peer doesn't announce, which older desktop conversations do; it will become the default in a later release. Buyers from this release send such a pinned request to the provider the peer would pick instead of failing; automatic routing still skips peers without the named provider. Docs: **API** response headers.
 - TEE seller images are approved by their build record (`@antseed/antseed-verifier` 0.1.3, CLI, `deploy/tee-seller`): buyers accept an image as soon as the **Publish TEE seller image** workflow builds it from main, with no approval pull request or release. The seller fetches the image's signed build provenance from GitHub's attestations API and sends it with its attestation, and the buyer verifies it offline against Sigstore's public trust root: the signing certificate must name that workflow on `refs/heads/main` and the record must name the image's digest. Digests in the approved list are still accepted; `REVOKED_SELLER_IMAGES` and `IMAGES_BUILT_AFTER` withdraw images. The workflow's actions are pinned by commit, it runs only on main, and it no longer opens an approval pull request.
 - Website, docs, CLI, gateway and payment pages: the brand is spelled Antseed in the text you read, and GitHub links use the `Antseed` organization. Wallet connection names and out-of-credits messages changed with it; signed text such as the Peer Pay checkout authorization keeps its old casing, since a signature covers it; anything matching those messages should ignore case.
@@ -1508,6 +1531,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Docs: the **Earn from your local AI model** blog post and the `provider-local-llm` README replace `antseed plugin add`, which doesn't exist, with `antseed config seller add-provider <name> --plugin local-llm` (which installs the plugin), `add-service` and `seller settings set --max-buyers 1`. Both now say a seller accepts 50 concurrent buyers by default, not one.
 - Docs: the `join-provider` agent skill now uses commands the CLI accepts. Prices go through `config seller add-service` and `seller settings set --price` (which handles ids like `kimi-k2.6`) instead of `pricing.*` keys that `config seller set` rejects; the identity step no longer needs the interactive wizard; `seller start` no longer takes a plugin type or a cached-price flag that doesn't exist; rewards use `seller rewards`. It says what needs ETH (registration and settlement gas, with the 0.00005 ETH advertising floor) and stops for the user's go-ahead before registering and before announcing.
 - Docs: **Routing and catalog** explains how answer length and speed weigh against price in automatic routing, documents the `x-antseed-route-selection` response header, and adds **Using only free models** (zero price caps, pinning a free seller, or a free-only gateway preset). `/v1/models` peers are described in their real order (eligible first, then by price), not as the routing order. The API response-header table drops `x-antseed-peer-reputation`, which is never sent, and lists the headers that are. The intro, protocol overview and lightpaper no longer say routing always picks the cheapest seller.
@@ -1594,6 +1618,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - CLI/Desktop/Gateway console: trust score views now explain what the verification policy did to a seller's score: the verdict counts, the share of normal points the seller earns, and the score before and after. The seller Reputation page gains a Model checks tile and a next step when DIFF verdicts cost points, and `antseed seller reputation` prints the effect.
 - Node/CLI/Desktop/Gateway console: the trust score now estimates what a buyer's spend with a seller earns. It is `min(100, min(100, power + usage + identity + freeModels) * verification multiplier)` with power up to 70 and usage up to 30, both reaching full marks at a 50% network share, plus the unchanged verified identity (up to 20) and free-model bonus (5). Verified services now raise the score as well as DIFFs lowering it. Settled service history is shown but no longer scored, so a seller with no pool stake, no identity and no free model scores 0. The default minimum trust score stays at 60.
 - Desktop telemetry is now off by default (opt-in): nothing is sent until the user turns on **Preferences → Privacy → Product telemetry**. Existing installs start off as well, since the old opt-out setting was the same for everyone and was never a choice to share. Turning it on also turns on the buyer the app is already running, without a restart. `DO_NOT_TRACK=1` and `ANTSEED_TELEMETRY=0` now turn desktop telemetry off as well, like every other AntSeed product.
@@ -1630,6 +1655,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Contracts (`AntseedVerificationPointsPolicy`): the verification bonus and penalty now scale buyer points as well as seller points, with the same multiplier, so a buyer earns fewer points on a seller with a live DIFF and more on a verified one. Buyer points used to pass through. The penalty now grows with the square of the seller's DIFF services (`diffCount^2 * penaltyBps`) instead of linearly, so at 400 bps one DIFF costs 4%, two 16% and five all points. A deployed policy keeps its old behaviour, so the contract must be redeployed and the new address registered in `AntseedPointsPolicyRegistry`.
 
 ### Fixed
@@ -1691,6 +1717,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Docs and website: every integration guide (Claude Code, Codex, OpenCode, Pi, OpenClaw, Hermes, GenLayer Studio, Vercel AI SDK, LangChain, curl), the **Run Antseed first** steps, `/llms-connect.txt`, **Connect agents** and the Hermes and OpenClaw skills now lead with a gateway, recommended on a small server (VPS) so every tool on every machine reaches it over HTTPS: a base URL ending in `/v1` and a gateway API key sent as `Authorization: Bearer`. The quickstart and gateway overview mark the server option as recommended. The local buyer proxy on port 8377 stays as the same-computer option, and the guides say it is localhost-only and must never be published. Claude Code connects to a gateway with `ANTHROPIC_AUTH_TOKEN` (not `ANTHROPIC_API_KEY`, which sends `x-api-key`). OpenClaw uses `api: "openai-completions"` with `authHeader: true`. GenLayer Studio points at a gateway, because the buyer proxy refuses requests addressed to `host.docker.internal`. The Codex page is labelled OpenAI Responses and Pi multi-format, matching what they send. The Pi guide installs pi from its new package, `@earendil-works/pi-coding-agent`, and matches pi-antseed 0.2.0, which works with a gateway on pi 1.x and older pi: it discovers models through `GET /v1/models` with the gateway key, sends that key on every request, and keeps model ids stable (no reputation in the id).
 - Website: the Claude Code, Codex, OpenCode and Pi integration pages suggest current models (DeepSeek V4.1 Flash, GLM-5.3 Flash, GLM-5.2, Kimi K3) and show the model ids `/v1/models` returns today. The Claude Code page points to the desktop app's **Connected apps** as the quickest setup, and covers the background-task and subagent models, the context window setting, a `~/.claude/settings.json` example, and a `402` with a free seller. The manual Codex and OpenCode configs set a context window, and the Pi page explains its per-seller model entries.
 - CLI verifier and `@antseed/fingerprints`: close calls get up to two extra sets of questions (`kbf-extension-v2`, not part of the KBF reference code). A first audit with a p-value below 0.005 is decided as before (a `DIFF` still needs its recheck), and one at 0.20 or above is `SAME`. Between the two, the seller is asked one more set of never-seen questions of the same size and the sets are pooled. If the pooled p-value is still between 0.005 and 0.20, a second extra set is asked and the verdict is taken on all three sets together at 0.05; otherwise the pooled look is decided right away (below 0.005 `DIFF`, 0.20 or above `SAME`). A combined `DIFF` still goes to the recheck. With the limit held fixed and a seller exactly at it, the chance of a `DIFF` over all looks is at most about 3.4% (about 4.0% with one extra set, 5% for the old single look). Pooled looks re-estimate the limit, which tightens it: a seller at the reference's own rate is called `DIFF` in under 0.2% of audits, and one sitting at the first look's limit in about 7 to 11%. When an extra set can't run (no fresh questions, reference down, seller skipped), the audit is kept, not submitted, and finished by the next `verifier run` in the same epoch. The epoch plan, overview and audit report show close calls and the combined p-value, and the submitted evidence includes the extra sets (`extension`, `extension2`, `extensionRule`, `extensionRules`); each extra set has its own probe reservation and evidence folder. New `verifier.closeCallExtensions` (2 by default; 1 keeps one extra set, `kbf-extension-v1`; 0 keeps the single-look rule). Close calls already decided under `kbf-extension-v1` stay valid. New exports `KBF_EXTENSION_RULE` (now v2), `KBF_EXTENSION_RULE_V1`, `KBF_EXTENSION_RULE_V2`, `kbfExtensionRuleById`, `classifyKbfFirstLook` and `computeKbfPooledVerdict` (takes `extensions`).
@@ -1738,6 +1765,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Contracts: M003 now only deploys `AntseedKbfVerification` and `AntseedKbfVerificationPointsPolicy`. It approves no auditors (it refuses to run when `VERIFICATION_AUDITORS` is set; the owner approves auditors afterwards with `setAuditor`) and no longer registers the policy in the points policy registry, so the deploying wallet no longer has to own that registry. Set `VERIFICATION_OWNER` to the deploying wallet, which owns both contracts. The registry owner registers the policy later with `registerPolicy(policy)`; until then verdicts are recorded on-chain but change no seller points. The deployment record (`history/003-kbf-verification.json`, `current.json`) and the CLI chain config are written as before.
 - CLI verifier: only the newest version of each model line is audited. Claude Sonnet 5 (`claude-sonnet-5`), Claude Opus 5 (`claude-opus-5`), Claude Opus 4.6 (`claude-opus-4-6`), GPT-5.6 Sol (`gpt-5.6-sol`) and Grok 4.5 (`grok-4.5`) are no longer in the built-in audited list; Claude Sonnet 5.5, Claude Opus 5.5, GPT-6.1 Sol and Grok 4.7 replace them. Sellers that advertise only an older version are not audited, and an older version never matches its newer model. Their existing probe banks stay on disk unused.
 - CLI verifier: `antseed verifier submit` publishes the audit evidence to IPFS by default, so `--publish-ipfs` is gone. It needs `PINATA_JWT`; `--no-publish-ipfs` submits without publishing, and `--dry-run` only warns when the key is missing.
@@ -1813,6 +1841,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Website: replace the staked free-tier blog post with the ANTS liquid inference program article, including the illustrated cover, offer comparison and staking diagrams, while keeping `/blog/staked-free-tier/`.
 - Website: update the staked free-tier article title and opening to “#1: ANTS as a Liquid Token for AI Inference”, explaining free model usage with participating providers and the tradable lANTS position.
 - Sellers (`@antseed/node`, CLI) and buyers (`@antseed/node`, `@antseed/buyer-core`, `@antseed/router-local`, `@antseed/web-sdk`, CLI, desktop, gateway console): a model that fails the seller's health checks stays advertised with its **self health check status** instead of being withdrawn. Peer metadata v13 adds a signed `providers[].serviceHealth` map per service: `status` (`unknown`, `healthy`, `failing`), `checkedAt`, `source` (`probe` or `traffic`), `failingSince`, `consecutiveFailures`, a fixed `reason` code (`timeout`, `rate_limited`, `out_of_credit`, `auth`, `model_unavailable`, `upstream_error`, `unreachable`, `init_failed`) and `httpStatus`, never upstream error text. Buyers leave failing models out of `/v1/models`, the desktop and console catalogs and automatic routing (the healthy provider is preferred when a seller serves a model through more than one). A request pinned to `peer@model` is still sent and prefers a provider whose check passes. If it fails upstream, the seller answers `503` with `error.code: "seller_self_health_failing"`, the upstream status and error code, and the upstream's retry headers, but not its error message. When every seller of a model reports it failing, automatic routing answers the same error instead of `model_not_found` (or `required_capability_unavailable`, when the failing sellers advertise the required parameters). The buyer shows e.g. `The seller's self health check for "gpt-6-sol" has been failing since 2026-10-30 02:38 UTC (the upstream timed out, 3 failed checks in a row).`, built from the structured fields.
@@ -1876,6 +1905,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - ANTS dashboard: **My positions** shows that a split, merge or move doesn't lose rewards. The original positions stay listed as **Earning until epoch N** ("merged into #31") until the new position takes over, the new position shows **Takes over epoch N** instead of **Activates epoch N**, and the split, merge and move dialogs give the handover epoch. Pool stake no longer counts a merged or split amount again as pending activation during the handover epoch. The withdraw dialog says withdrawing stops a position earning in the current epoch, and the Unlocks column marks the last epoch a lock can still be extended; a matured position's status says it earns nothing and can only be withdrawn and staked again.
 - ANTS dashboard: staking yields are shown as a simple APR (the last complete epoch's reward repeated for a year, not compounded) instead of a compounded APY, in the pools table, the pool page, the stake form and **My positions**. Estimates for a new stake count the points the stake adds to the pool's share of the network staker budget, so they no longer understate it in small pools; when a pool-weight policy is set (for example a cap), they keep the pool's reward fixed instead. The pools table sorts by **APR · max lock** for a new 10,000 ANTS stake and shows the epoch in progress under it; the pool page's **Estimated APR by lock** shows ANTS per epoch and this epoch's rate for each lock, and the stake form shows ANTS per epoch next to the APR. Last-epoch volume shows its change from the epoch before (w/w).
 - Gateway console: purchase statements are in USDC only (1 USDC = 1 USD). The EUR column, the ECB exchange rate and the CSV's `amount_eur` column are removed, and a month no longer waits for the exchange rate to become final. Console API: `PurchaseStatement.eurRate` is removed.
@@ -1942,6 +1972,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Docs: the local buyer proxy is documented as loopback-only. **Local buyer proxy**, **Buyer configuration** and the buyer start flags reference say it always listens on `127.0.0.1`, with no `--host` flag or host setting, and point to an SSH port forward or a gateway (`--host` on a private network, a tunnel or a server) for access from other machines.
 
 ### Fixed
@@ -1995,6 +2026,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - CLI gateway: `antseed gateway settings show` now prints the config file it read, and `antseed gateway routing preview` says which file the `Buyer config:` limits came from. `--config` and `--data-dir` default independently (`~/.antseed/config.json` and `~/.antseed`), so on a host that runs several roles — a seller on `~/.antseed`, a gateway on `--data-dir ~/.antseed-buyer` — the buyer limits shown could come from another role's file with nothing in the output saying so. When `--data-dir` holds a `config.json` that is not the file being read, both commands now say so and name the `--config` flag that would read it.
 - Gateway console: while a self-hosted gateway updates itself (**Restart & update**), the console shows the current step in plain words with a one-line explanation, an elapsed timer (mm:ss), and a step bar (step N of 5): downloading, restarting the buyer, waiting for in-flight requests to finish (up to the gateway's 90-second stop timeout), starting the new gateway, and checking it. While the gateway is down mid-update, the console says "The gateway is restarting" and keeps polling until it is back, instead of showing an error. Afterwards it shows the versions it went from and to, with how long the update took. If the update fails, it shows the error, that the gateway still runs the previous version, and how to retry.
   - Gateway installer (`install-gateway.sh`): the root updater writes `phase`, `phaseStartedAt` and `phaseMaxMs` to `/var/lib/antseed-update/status.json` while it runs. Earlier readers ignore the new fields. Existing servers get step reporting the next time the installer runs; until then the console shows the timer without steps.
@@ -2050,6 +2082,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Buyer (`@antseed/buyer-core`, CLI, desktop): with several requests in flight to one seller, a seller's catch-up payment request (its spend ran ahead of the signed amount) is now covered in full, up to the per-request limit for each in-flight request and never beyond the channel reserve. The buyer retries while the gap shrinks (at most three attempts), and if the gap stops shrinking or is still not covered returns a `payment_negotiation_failed` error instead of passing through the seller's raw 402.
 - CLI buyer: the local buyer proxy only answers local clients. A request whose Host is a hostname other than `localhost`, or that a browser sends from a page other than a local one (an `Origin` other than a loopback address or `file://`, or a cross-site fetch), gets `403 non_local_request`. CLI tools, SDKs and local pages are unaffected, and IP-address hosts (such as the WSL relay's) still work. The API-key gateway and system proxy no longer pass the client's `Origin`, `Referer` and `Sec-Fetch-*` headers on to the buyer.
 - Desktop: the chat's per-seller usage stats are read through the main process instead of from the page.
@@ -2083,6 +2116,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Gateway console: **Deposits** on **Wallet & Funding** lists the money that came into the workspace: each transfer of USDC to the workspace wallet, and each direct deposit from a connected wallet. Each has a printable confirmation and can be approved.
   - A transfer is listed once its USDC starts moving into the credits, usually within a minute. It is the transfer the move's own on-chain check found (USDC sent to the wallet in the half hour before), so the list needs no extra search of the chain, and transfers made before this change are listed too. A transfer the check missed can be added with **Add a past deposit**.
   - The automatic moves (sweeps) from the wallet into the credits are no longer listed. One transfer is often moved in several small pieces, so listing them counted the money more than once. A sweep approved earlier stays listed with its approval, for the amount it moved; the transfer it came from is approved on its own.
@@ -2120,6 +2154,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Gateway console: a model's providers (Models, Chat and **Try a request**) are listed in the order your routing policy tries them, showing the sellers **in range**. An **In range / All** switch (or **Show them** under the list) adds the sellers your policy filters out, dimmed, each with the reason (for example "trust 42 below 70" or "over input price cap"). Every seller has **Allow…** for the filtered ones, and **Prefer for this model…** and **Block…** in its ⋯ menu, applied at the level you pick. On **Providers**, picking a model adds a **Routing** column and sorts by it.
 - Gateway console: on the **Routing** page, **Try a request** is now a button that opens the route preview in a dialog, so the page starts with the rules themselves. After you try a model, each level of **Rules that apply** still says how many of its sellers it keeps out.
 - Gateway console: the routing policy editor and **Settings → Buyer** have one quality score, the minimum trust score, with an ⓘ that explains what it is made of. That is service history (up to 50), recognized usage (20), staking power (10) and verified identity (20), plus 5 for a free model; a proven wash trader scores 0. The separate minimum-reputation slider is gone. A policy or buyer config that still sets a reputation minimum says so, with **Remove it**.
@@ -2191,6 +2226,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - CLI buyer: automatic routing now learns from its own traffic which sellers serve each model well, instead of always sending every request to the cheapest seller. For each seller and model the buyer keeps a time-decayed record of successes, failures, time to first token and output speed (half-life 15 minutes, saved in `buyer.state.json`), and ranks sellers by the expected cost of one successful answer: price plus the time it takes, divided by the chance it succeeds. A seller that keeps failing drops behind within a few requests and comes back as soon as it serves again; there is no fixed cooldown. With no record yet, the order is price order as before, and trust stays a filter, not a ranking.
   - A failure is anything that does not answer: an error status, a dropped or timed-out request, an empty answer (a 200 with no text and no tool call), or a seller-signed receipt that does not match the response. A client error or an empty answer can be the request's own fault, so the buyer asks one more seller, and only if that seller answers does the failure count. A seller's record on one model counts, at half weight, for models it has not served this buyer yet.
   - Traffic is spread across sellers within 30% of the best expected cost, weighted toward the cheapest, instead of all going to one. Requests of one conversation stay on one seller so its prompt cache keeps working: conversations identified by a session id (Claude Code, Codex, OpenCode) or an OpenAI `prompt_cache_key` always map to the same seller while it stays healthy.
@@ -2256,6 +2292,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Desktop AI VPN: add routing-service selection and settings (the model picker names the selected router, e.g. "Irp Router · Auto model"). Router settings are built from the options each router advertises for its protocol (for `irp-suggest`, a 0–10 cost/quality slider) and saved as `options`, with a link back to the router's default; per-router model choices and automatic persistence. Remove stale saved model choices and reset empty or fully unavailable selections to all supported models.
 - Desktop routing: preserve router selection across discovery refreshes, connected apps, and new chats; retain explicit model overrides and display the model that answered each chat reply.
 - CLI routing: expose available routing services, per-ranking prices, and canonically matched supported models through `GET /_antseed/routing-services`. Reuse the ranking model-list cache, report expiry and discovery errors, and exclude sellers advertising multiple routing services.
@@ -2304,6 +2341,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - CLI gateway console chat: one slim bar at the top shows the model, **Auto** or the pinned seller, and what this chat has cost. Prices and why Auto picked a seller (its ranking, the minimum trust, a cheaper seller it skips and why) show on hover. Each answer has one quiet line with the seller, its trust and the cost, plus **Pin** and **Try another seller**, which answers again with the next-ranked seller. Web, Files and Shell are switches in the message box, and the gateway only gives the agent the tools that are switched on. Shell, for organization admins, starts off. The help text, the paying key and the seller colour dots no longer take space above the chat.
 - CLI gateway console: the gateway's version shows at the foot of the navigation, instead of the dot ant.
 - Docs: the documentation is reorganized around the Gateway Console as the main path for end users. A new Quickstart takes you from install to a first API call, and the Gateway Console section splits the old guide into pages for servers, moving a gateway, sign-in, models and providers, chat, funding, budgets, routing and presets, calling the API, logs and audit, wallet-key encryption, the management API and troubleshooting. Desktop, tools and agents, provider, plugin, protocol and reference pages are rewritten against the current code, with one page owning each topic. Every moved page keeps its old URL as a redirect.
@@ -2376,6 +2414,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - CLI gateway: far fewer Base RPC calls for the gateway's own reads. The gateway, and the buyer when answering it (workspace balances, operator settings, credit limits, rewards, workspace wallets' deposit watchers), read through one shared RPC client per chain that shares identical in-flight reads, folds concurrent reads whose answer does not depend on the caller (balances, credit limits, operators, token and relay constants) into Multicall3, remembers chain constants, paces requests per endpoint and backs off (with jitter, up to a minute) from endpoints that answer 429 or fail, failing fast with cached values instead of retrying. Workspace wallets are watched by one deposit watcher loop that reads them in a single batched call per tick. When the RPC is throttling, the console's Wallet & Funding and Rewards pages show the last known values with a note. The default wallet's deposit watcher and the node's chain clients work as before. On-chain seller stats are now cached per seller for two minutes across discovery passes, and a seller with no agent id is re-checked after two minutes. Operators can point the buyer and gateway at their own endpoint with `ANTSEED_BASE_RPC_URL` (documented in the gateway server and console guides).
 - CLI buyer: `ANTSEED_BASE_RPC_URL` now overrides the chain RPC of `antseed buyer start`, taking precedence over `payments.crypto.rpcUrl` in the config file, with or without a gateway. It applies whatever the configured chain id, so unset it before starting a buyer on another chain. A buyer that cannot reach its RPC now prints only the endpoint's scheme and host, not the full URL with any API key in it.
 
@@ -2406,6 +2445,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Desktop: Connected apps now uses the shared `@antseed/connected-apps` package for config patching instead of its own copy. Behaviour is unchanged: `.antseed.bak` backups, removing only what AntSeed added, `.antseed.state.json` sidecars, WSL support, source headers, and clean disconnects for configs patched by older desktop versions.
 - Desktop Add credits now offers Peer Pay as a hosted bank/payment-app deposit method with a directly editable amount and destination-wallet-signed checkout requests.
 
@@ -2465,6 +2505,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Website: the Terms of Service page now carries the Antseed Terms of Use Agreement (last updated October 9, 2026), replacing the May 15, 2026 Protocol Terms. Desktop: the Help screen's Privacy Policy link now opens its data-sharing section (6.2).
 - Website: refresh the Antseed Gateway blog header and social-preview image, mention agents in the introduction, and clarify the buyer's role and wallets assigned to shared keys.
 - Node, CLI, desktop: seller trust score adds a 5-point bonus for sellers that offer at least one free model ($0 input and output, and $0 cached input when priced), on top of the existing weights and capped at 100. A free model only adds to an already-scored seller. `antseed network peer` and the desktop trust tooltip show the new part.
@@ -2517,6 +2558,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Buyer payment channel listings and history now include one-off video channels, and the CLI can release their reserved funds with `request-close` followed by `withdraw`. Chat-session lookups remain separate; cooperative `close` directs video channels to the timeout recovery flow.
 - Payments: every paid video create now gets its own one-off payment channel, bound to the create's `requestId`, instead of raising the buyer's chat channel reserve. The seller replies 402 `one_off_channel_required` with a `oneOffPlan`; the buyer opens a fresh channel that reserves the video price (with the `TOP_UP_SETTLED_THRESHOLD_BPS` serious fee and `topUp()` only when the price is above `FIRST_SIGN_CAP`), and the seller closes it at the price on delivery, or at the already-settled amount when the job fails, is rejected or is abandoned. Chat and image spending never touch a video's reserve, the chat channel is never closed or superseded by a video, and the one-video-at-a-time limit (`video_create_in_progress`) is removed: a buyer can run any number of videos in parallel, each needing only enough deposits to cover its price. Adds the `one_off` channel kind (channels migration 006). Replaces the shared-channel `reservePlan` 402 field.
 - Video: status and download requests no longer run new-generation price estimation, fixing retrieval failures for per-second-priced models while retaining ownership checks and the saved delivery charge.
@@ -2562,6 +2604,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Desktop AI VPN: far fewer Base RPC calls and rate-limit errors. Balance, channel and rewards reads share one rotating RPC provider, contract addresses are cached for five minutes, channel status checks are batched through Multicall3, and display-only reads are cached briefly (balance 4 s, channel status 20 s, rewards 60 s). Payment decisions, explicit refreshes and the payment card always read live, and the cache is cleared after payments, deposits, closes and staking actions.
 
 ## 2026-10-02 — CLI 0.1.167–0.1.168, Node 0.2.127–0.2.128
@@ -2579,6 +2622,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Docs: document `seller.freeUsage` record batching in the configuration guide and the CLI README.
 
 ### Fixed
@@ -2595,6 +2639,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - CLI/node: free-usage channels opened by buyers now default to a 1-hour deadline (was 15 minutes), so sellers submit fewer open/close transactions per active buyer. Sellers can batch free-usage record transactions with `seller.freeUsage.recordBatchSize` (default 16) and `seller.freeUsage.recordFlushIntervalMs` (default 900000, flushed earlier when the channel deadline is near).
 
 ## 2026-09-28 — CLI 0.1.165, Node 0.2.125
@@ -2612,6 +2657,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Website: the homepage hero subtitle and the site-wide meta and social-preview descriptions now read "Save on every AI model. No usage limits, no middleman, always anonymous." The navbar gains an Ecosystem link.
 - Website: consolidate marketing copy and calls to action. Every page now uses one vocabulary (AI VPN, Antseed CLI, your local endpoint, provider, the skill, Live prices) and one of three actions: "Download the AI VPN", "Install the CLI" (to `/docs/install`), or give your agent the skill (`gh skill install Antseed/antseed join-buyer`). Shared blocks appear once: the VPN steps, persona cards, and pillars on the homepage; a new "What a provider sees" table on the privacy page. The Anonymous/Private cards appear on the homepage and the privacy page, and on the coding and agents pages with copy written for that audience. Persona cards link to the audience pages, the agents page gains a "What the skill does" section, the providers page moves policy text into a "Before you start" box and uses reserve/authorize/settle wording, and audience-page FAQs shrink to at most four questions with the rest moved to `/docs/faq`. The homepage hero's third tab is "Install the skill" and the homepage closing band keeps its original line.
 - Website: lighter pages. The homepage price cards share one market fetch instead of three (nine API requests down to three on a cold load), the ANTS page reads token supply once, the hero dot canvas and logo marquees pause while scrolled out of view, dead hero code and duplicated download buttons and FAQ structured-data builders are removed, and the copy button on integration pages no longer throws when the clipboard is unavailable.
@@ -2639,6 +2685,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Desktop AI VPN: keep the chat model menu above the chat body so its lower models remain visible and selectable when opened from the header, and give the model name spare header width instead of reserving it for the right-side controls.
 - Desktop AI VPN: add integrated copy-link buttons beside Claim rewards and Manage staking so the authenticated dashboard can be opened in another browser on the same computer. Keep open and copy actions independent, explain how to reopen expired dashboard sessions, and remove the Network rewards card from Profile while retaining the dedicated Rewards page.
 - ANTS dashboard: keep seller loading states visible through bounded explorer recovery, retain previously loaded sellers while updating, and offer retry only after recovery fails. Distinguish partial own-pool results from a complete seller list and avoid caching temporary fallback results as fresh.
@@ -2656,6 +2703,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Desktop AI VPN: replace Help in the sidebar with a Rewards tab for ANTS claims and staking, using a solid brand ant inside an outlined circle. Add Help under Profile while keeping its credit balance, usage statistics, payment channels, and wallet controls unchanged.
 - Desktop AI VPN: add plain Settings and Help icons beside the credit balance across page headers and remove Prefs from the sidebar. Settings opens the existing Preferences page; the Profile Help shortcut remains available.
 
@@ -2694,6 +2742,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - ANTS Network page: lead with current contract-calculated staker, buyer, and seller reward budgets, separate emission bucket allowances from actual rewards, and explain remainder settlement to the burn destination and Reserve beyond its base allowance. Share a block-pinned, batched network snapshot with Overview; show next-epoch changes separately, identify Anvil and stale/unavailable data, and load historical usage, legacy emissions, and verification details only when expanded. Remove the Editable column.
 - ANTS dashboard and CLI: share Antscan PR #8's paginated positions-with-rewards response for position status, personal pool totals, and staking rewards, including closed positions. Remove separate live-feed requests, duplicate GraphQL position reads, and per-position RPC display fallbacks when Antscan is configured; keep live transaction validation and direct reads for explicitly unconfigured local setups. Display unavailable rewards distinctly from zero. Keep only an in-memory post-transaction freshness marker during dashboard sessions, with no checkpoint files or cross-process persistence.
 - Payments: add a Disconnect button to the wallet authorization dialog. Disconnection does not revoke on-chain authorization and is disabled while authorization is in progress.
@@ -2790,6 +2839,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Node/CLI/Desktop: trust-score weights rebalance from history 55 / usage 15 / power 10 / identity 20 to history 50 / usage 20 / power 10 / identity 20. Settled service history alone no longer clears the default `minTrustScore: 60` routing gate; a seller also needs recognized usage from the last epoch, staking-power share, or a verified identity.
 
 ### Fixed
@@ -2819,6 +2869,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Node/CLI/Desktop: trust-score weights rebalance from history 55 / usage 15 / power 10 / identity 20 to history 60 / usage 15 / power 5 / identity 20. A seller that has saturated both service-history targets (100 settled sessions, 100 USDC settled volume) now reaches 60 from demonstrated service alone, so established sellers clear the default `minTrustScore: 60` routing gate without needing usage-epoch or staking-power share first.
 - Website and docs: wording only. "VPR" and "Virtual Private Router" → "AI VPN", "AntSeed" → "Antseed" in copy (URLs, package names and identifiers unchanged), "seller" → "provider" and "on-chain" → "onchain" in marketing copy. No code or layout changes.
 - Desktop and agent skills: same wording pass. The app is now "Antseed AI VPN" (window title, notifications, update hints, DMG/installer product name, help center, connected-app provider names written into third-party configs, chat system prompt). Runtime internals (IPC channels, local-storage keys, bundle id, packaged bundle/executable name, data directory, `x-vpr-session-id`, local CA name) are intentionally unchanged so existing installs, updates, conversations, and trusted certificates keep working. The macOS updater also clears stale ShipIt registrations before handing off an install.
@@ -2849,6 +2900,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Desktop: "More options" in the Add Credits chooser gains a "Deposit using Outerfound" row that opens the AntSeed Pay page on its Stripe integration (card, US only), alongside Meridian.
 - Desktop: the Add Credits chooser now leads with the AntSeed Pay card checkout (Crossmint) for every region, opened in a narrow in-app popup. The Fun (fun.xyz) checkout, its API key (`payments.funkit.apiKey` / `ANTSEED_FUNKIT_API_KEY`), and the region probe that gated the primary CTA are removed; dev builds target a local pay page via `ANTSEED_PAY_URL`.
 
@@ -2898,6 +2950,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Contracts: the wash-trading registry now flags sellers only when finalized proven wash volume is at least 25% of their authenticated total volume. Below-threshold proofs remain recorded; existing proof bytes and guest vkeys are unchanged. The policy requires deploying the updated registry.
 
 ### Fixed
@@ -2922,6 +2975,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Desktop first-run setup screen now leads with what the user gets rather than raw network tallies: a drifting marquee of the model families on the network, and a miniature VPR window at the app's real proportions that plays as a walkthrough-loader — cycling Home (composer, app pills, usage tiles with the saving highlighted), Chat ("What is AntSeed?" asked and answered), Models (free and paid rows with price chips), and Connected apps (toggles flipping on for Claude, ChatGPT, Cursor, OpenCode, Telegram), with the left nav highlight following the scenes and a caption line narrating each one. The walkthrough content is fixed, so first-run users see it in full before discovery finds anything; the node/seller/model counts in the footer remain live. The headline text is gone; the bottom note now reads "Setting up — only on first run, takes 2 minutes max." The node/seller/model/free counts and the current-activity line remain, smaller, at the bottom of the screen.
 - Desktop Home shows the Usage tiles (requests, tokens, saving) from the first launch — including for users without connected apps, at zero — instead of only once an app is connected. Saving reads "$0" rather than "-" until there is priced usage.
 - Desktop Chat now opens wide by default — the window switches to the standard (wide) preset with the conversation list showing as soon as the Chat view is entered; the in-view toggle still collapses it to the thin panel.
@@ -2947,6 +3001,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - The `download.antseed.com` proxy now reports download telemetry per download instead of per HTTP request. Download managers that fetch an installer as several concurrent byte ranges, and browsers resuming a paused download, previously produced one `download_started`/`download_completed` per range (about 3× inflation for those clients); now only the request covering the first byte starts a download and only the one delivering the last byte finishes it, with other segments logged locally. Every proxy event also carries an `attributed` (1/0) GA4 param saying whether the visitor's browser passed its GA ids — `attributed=0` downloads come from browsers that blocked GA and so never fired the website's `download_vpr` click, which explains why server-side download counts can exceed click counts.
 
 ### Fixed
@@ -2969,6 +3024,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Ox Alpha is no longer part of the desktop's curated free model lineup (first-run default and free-first model lists).
 
 ### Fixed
@@ -2993,6 +3049,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Desktop Connected Apps now includes Droid. Connecting adds and selects an `AntSeed Auto` custom model in the live-reloaded Factory settings shared by Droid CLI and Factory Desktop, routes it through the local VPR, refuses to overwrite an existing `antseed` custom model, and restores the user's previous default model on disconnect.
 - Desktop installers are dramatically smaller. The Windows installer drops from ~424 MB to roughly a third of that: it previously packed both an x64 and an arm64 app into one universal installer — and the arm64 half shipped x64 native modules, so it could not have started anyway. Windows now ships x64 only (Windows-on-ARM runs it under emulation). All platforms additionally shed the bundled ~74 MB Whisper Tiny voice model (see below), dead transitive code that was never reachable at runtime (an OCR engine and PDF-rendering backends pulled in by the document-attachment parser, which only extracts text with OCR disabled), duplicate minified/sandbox/browser builds, other platforms' Whisper binaries, and sourcemaps/type declarations across the app and the bundled plugin runtime.
 - Desktop voice transcription now downloads the Whisper Tiny model (~75 MB) on first use instead of bundling it with the installer. The first transcription takes longer while the model downloads to the app's data directory; everything after that is unchanged, and a previously bundled or installed model keeps working. The Base model install flow is unaffected.
@@ -3022,6 +3079,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Desktop and CLI now expose the authenticated VPR model API through optional ngrok or Cloudflare HTTPS tunnels for Cursor, remote agents, servers, and OpenAI-compatible SDKs. Desktop manages provider credentials, generated API keys, connection details, and endpoint lifecycle in one shared modal that opens from **Agents**, **Connected apps**, **Preferences**, and **Help**. Connected apps includes a tunnel-gated Cursor card with the exact URL, API key, model, and native launch steps. The **Agents** view links maintained Hermes and OpenClaw integration pages and setup skills, while website docs and skills cover Hermes' current `providers:` schema, OpenClaw's required `authHeader: true` bearer authentication and current model commands, supported routes, Cursor setup, CLI usage, and troubleshooting.
 
 ## 2026-08-22 — Desktop 0.2.30
@@ -3061,6 +3119,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Desktop Help now explains the Virtual Private Router as a VPN for AI and adds practical guidance for built-in chat, connected apps, per-conversation model and seller selection, floating-window controls, routing, credits, rewards, the local API, and troubleshooting. Each subject links to a new comprehensive VPR guide or relevant supporting source.
 - Desktop model prices and the **Free** badge now reflect only sellers the routing trust gate can actually select, so a low-trust seller's $0 or teaser offer no longer advertises a price a send would never be billed at (picking such a "Free" model previously failed with a 402 for unfunded users). Savings percentages in the model dropdown, model page, and model lists now consistently compare that eligible live price with the retail reference baseline. The Recommended list's free ride-along models are trust-gated the same way, and the first-run default model is chosen from a free-model priority list (DeepSeek Flash, MiniMax, Haiku, Qwen, Nemotron, Gemma, Mistral Large), falling back to the free offer from the highest-trust seller.
 
@@ -3087,6 +3146,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Desktop Connected Apps now uses the correct Hermes portrait brand mark instead of the temporary pixel-art icon.
 - Desktop Connected Apps now includes Hermes Agent, configures its named OpenAI-compatible provider in `~/.hermes/config.yaml`, launches the installed Hermes desktop app by default, and shows concise app descriptions with website/download links directly in each app's settings header. Hermes chats now appear in Recent Chats even though Hermes does not send an explicit session header: the buyer derives a stable, privacy-preserving conversation key from the initial user-turn prefix and ignores title-generation housekeeping requests.
 - Nested desktop info tooltips now stack above their parent tooltip instead of being hidden behind it.
@@ -3110,6 +3170,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Desktop image chats now require sellers that advertise `moderation` support and send `moderation: "low"`, preventing automatic fallback to sellers that would silently restore provider-side Safe Mode blurring. Model lists show reviewed tags such as **Uncensored**, **Coding**, **Reasoning**, **Vision**, **Web search**, and **Open weights** from a versioned declarative registry covering maintained OpenRouter and Venice catalogs with per-model provenance, instead of trusting seller-announced categories. Seller rows identify offers with **Moderation control**, and requests fail clearly when no compatible seller is available.
 - The AntSeed X (Twitter) account moved from `@antseedai` to `@antseed`; all website, desktop help, and brand guideline links now point to https://x.com/antseed.
 
@@ -3140,6 +3201,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Desktop Connected Apps now opens directly to the complete app list without the redundant search field at the top; application-picker searches remain available when choosing an installed app. The Home notice for apps that need restarting can now be dismissed for the current app launch and returns after Desktop is relaunched.
 - Desktop Connected Apps now includes GooeyPi, configures its Pi harness through `~/.pi/agent/models.json`, auto-detects the installed desktop app, and stamps distinct `originator` headers for Pi and GooeyPi so VPR conversations are attributed to the correct client instead of the underlying OpenAI SDK.
 - Buyer request and streaming duration limits are now configurable through `buyer.requestTimeoutMs` and `buyer.maxStreamDurationMs`, allowing slow or long-running generations to exceed the previous fixed five-minute cap.
@@ -3219,6 +3281,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Website docs and integration pages now use open-source models actually live on the network (`deepseek-v4-flash`, `kimi-k2.6`, `minimax-m2.7`, `gpt-oss-120b`, `glm-5`, `flux.1-schnell`) in every example instead of closed models, and show the `<peerId>@<model>` routing form in every tool section (Claude Code, Codex, OpenCode, curl, images, SDK integrations). The Using the API guide also gained previously undocumented material: `/v1/models` and `/v1/messages/count_tokens` endpoints, pin-mechanism precedence, the protocol-translation matrix and its limits, response telemetry headers (`x-antseed-estimated-cost-usd`, token counts, peer attribution), a buyer error catalogue, and the `/_antseed/*` health endpoints.
 - The default Base mainnet RPC changed from publicnode to Tenderly's public gateway (`base.gateway.tenderly.co`), with fallbacks drpc → nodies → `mainnet.base.org`. publicnode now rejects archive-depth requests on its free tier with a 403 ("Archive requests require a personal token"), which broke commands like `antseed <role> emissions claim`; llamarpc was dropped as unreliable. The seller-start public-RPC warning still recognizes the removed hosts for users who have them saved in config.
 
@@ -3261,6 +3324,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - diemantseed.com: eligible $ANTS incentives are now claimed directly from the staking page's Claim tab (same wallet, per completed epoch) instead of requiring the desktop app; the claim banner, how-it-works steps, and FAQ were updated to match. Desktop download links and copy now use the current VPR branding (formerly AntStation). Failed wallet transactions show the concise error message instead of the full request dump.
 - Removed the DIEM claim flow from the desktop app and payments portal now that DIEM staking $ANTS are claimed on diemantseed.com: the VPR Rewards view no longer shows the "DIEM staking rewards" card, the portal's DIEM claim page is gone, and legacy `diem-rewards` portal links fold into the network-rewards claim page.
 
@@ -3296,6 +3360,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Desktop: redesigned the Add Credits chooser. The Fun checkout is now a "Deposit" row ("Powered by fun.xyz") showing the accepted card networks (Mastercard, Apple Pay, Google Pay, Visa), the USDC-on-Base quick deposit is always visible with a note that the AntSeed relayer network credits it, and the Meridian option moved behind "More options" as "Deposit using Meridian". Payment and chain badges now use the official brand logos, and the primary CTA follows the app theme (dark surface in light mode, light surface in dark mode).
 - Desktop: the Fun checkout's sign-in and payment popups (Google sign-in, card checkout pages) now open as app-owned windows instead of tabs in the default browser, and close automatically once the sign-in completes or the purchased USDC arrives at the wallet. Popups from those pages carry a standard browser user agent so Google no longer rejects the embedded sign-in, and the desktop IPC bridge is only exposed to the app's own pages, never to third-party checkout content.
 
@@ -3311,6 +3376,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - The desktop Balance page's two deposit buttons (Credit Card / USDC on Base) are now a single full-width "Add Credits" button opening the Add-credits chooser, and the separate "Pay with card" options page (including the embedded Crossmint checkout) is removed — the Fun-led chooser is the deposit flow. Dropping Crossmint also cuts the renderer bundle roughly in half.
 
 ### Fixed
@@ -3329,6 +3395,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - The desktop renderer runs on React 19.
 
 ## 2026-08-05 — Desktop 0.2.1
@@ -3379,6 +3446,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Set generated model metadata for supported connected tools and CLI wrappers to a 280,000-token context window, with an 8,192-token output limit where the tool supports one.
 
 ### Fixed
@@ -3394,6 +3462,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - AntSeed VPR graduates from alpha to beta and becomes the recommended desktop build, replacing AntStation 0.1.114 as the latest release. Existing AntStation installs auto-update to it; alpha-channel installs graduate to it.
 - Highlights since 0.1.114: in-app deposit flow (QR → hot wallet → sponsored sweep, with live status), per-chat model routing with conversation pins and float-pill chat/model dropdowns, Telegram bridge over the local agent, network reachability diagnostics surfaced as a banner, opt-in update downloads with staged macOS installs, and large idle CPU reductions in the main process and compositor.
 - The Fun checkout CTA and the Stripe payment option are hidden for the beta; the deposit chooser lists the USDC options directly.
@@ -3439,6 +3508,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Update downloads are now opt-in: detecting a new version shows an "Update available" banner with a Download button instead of fetching hundreds of megabytes automatically. Download progress, background verification, and the "Restart & update" step follow only after clicking. Dismissing the banner hides it for the current session; it returns the next time the app opens until the update is taken.
 - The Home usage card shows the measured savings amount without the percentage suffix.
 - The bundled runtime picks up the latest payment and protocol work from main, including buyer-requested cooperative channel close, seller channel-recovery fixes, and the parallel-tool-call adapter fix (see Unreleased for the package-level details).
@@ -3451,6 +3521,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Deposit chooser polish: single-line option rows with tighter padding — USDC on Base, USDC from any chain (Meridian behind the scenes, with ETH/Arbitrum/BNB/Polygon chain badges), and Stripe with its official mark. The main CTA now reads just "Deposit", and the verbose trust card is replaced by a compact strip: payment/crypto icon row, the encrypted/non-custodial line, and a pay-per-request line.
 - Faster, clearer macOS updates: the "Update available" button now appears only after the update is fully staged and signature-verified in the background, so clicking "Restart & update" goes straight to the final bundle swap instead of silently stalling for tens of seconds. The update watchdog also steps in after ~2–6 seconds instead of a fixed wait, and a system notification ("Installing the update — the app will reopen shortly") covers the brief gap while the app is closed.
 
@@ -3467,6 +3538,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Wallet pay pages (deposit, withdraw, authorize, claims, channel close) and the card-purchase page now open in a regular browser tab in the default browser instead of a chromeless app-mode window.
 
 ## 2026-07-30 — Desktop alpha: reliable macOS update installs
@@ -3487,6 +3559,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - The menu-bar tray menu is now three actions — show the app, show the floating window, and Connect/Disconnect — replacing the old peer/model/per-app submenus, and it stays in sync with the runtime state. The Connect/Disconnect entry toggles the main routing runtime, and "Show Floating Window" opens the app first when no window is up.
 - Preferences copy: the floating-window auto-open setting now reads "Show on traffic".
 
@@ -3577,6 +3650,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: robots.txt now names the AI search and user agents (OAI-SearchBot, Claude-SearchBot, Claude-User, Perplexity-User) next to the crawlers it already welcomed.
 - Changed API adapter streaming transforms to use canonical stream events with per-protocol normalizers and renderers, so new stream protocols can be added without pairwise routes.
 - Changed Desktop renderer navigation to load only the active view, preload likely next views, and show a lightweight loading state while lazily loaded pages resolve.
 - Reduced the default buyer response-auth evidence sample rate from 20% to 0.5% to limit local `verification_samples` growth during high-request sessions.
