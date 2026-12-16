@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { AntAgentProvider, DROPPED_TOOL_CALL_NOTICE, type AntAgentDefinition } from '@antseed/ant-agent'
+import { AntAgentProvider, DROPPED_TOOL_CALL_NOTICE, UNFINISHED_ANSWER_NOTICE, type AntAgentDefinition } from '@antseed/ant-agent'
 import type { Provider, SerializedHttpRequest } from '@antseed/node'
 import { classifySellerStream, isEmptyAnswer, summarizeStreamBody } from './response-quality.js'
 
 // An ant agent that drops buyer tools removes a call to a tool that is not its
 // own. When that call was the whole answer, the buyer must not read the reply
 // as a seller that failed to answer: an empty answer is retried on another
-// seller, or counted against this one.
+// seller, or counted against this one. The same holds when the agent's last
+// allowed call answers with only a call to one of its own tools.
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
@@ -119,8 +120,8 @@ function upstream(answer: { json: Record<string, unknown>; sse: string }): Provi
 }
 
 /** What a buyer receives from the agent seller: the buffered body, and the streamed bytes. */
-async function throughAgent(fixture: Fixture, answer: { json: Record<string, unknown>; sse: string }): Promise<{ buffered: Uint8Array; streamed: Uint8Array }> {
-  const agent = new AntAgentProvider(upstream(answer), AGENT)
+async function throughAgent(fixture: Fixture, answer: { json: Record<string, unknown>; sse: string }, definition: AntAgentDefinition = AGENT): Promise<{ buffered: Uint8Array; streamed: Uint8Array }> {
+  const agent = new AntAgentProvider(upstream(answer), definition)
   const request = (stream: boolean): SerializedHttpRequest => ({
     requestId: 'request-1',
     method: 'POST',
@@ -161,3 +162,45 @@ for (const [format, fixture] of Object.entries(FIXTURES)) {
     assert.equal(classifySellerStream(summarizeStreamBody(SSE_TYPE, streamed), false), 'empty')
   })
 }
+
+test('OpenAI Responses: a dropped call that appears only in the closing event still leaves a notice', async () => {
+  const fixture = FIXTURES['OpenAI Responses']!
+  const sse = named(
+    { type: 'response.created', sequence_number: 0, response: { ...responsesBody([]), status: 'in_progress' } },
+    { type: 'response.completed', sequence_number: 1, response: responsesBody([responsesCall]) },
+  )
+  const { streamed } = await throughAgent(fixture, { json: fixture.onlyBuyerCall.json, sse })
+
+  assert.ok(decoder.decode(streamed).includes(JSON.stringify(DROPPED_TOOL_CALL_NOTICE)), 'streamed reply carries the notice')
+  assert.ok(!decoder.decode(streamed).includes('bash'), 'streamed reply carries no tool call')
+  const summary = summarizeStreamBody(SSE_TYPE, streamed)
+  assert.equal(summary.hasError, false)
+  assert.equal(summary.streamState, 'answered')
+  assert.equal(classifySellerStream(summary, false), 'other', 'streamed reply is not counted against the seller')
+})
+
+test("an agent seller whose last allowed call only calls its own tool answers with a notice, not an empty answer", async () => {
+  const fixture = FIXTURES['Anthropic Messages']!
+  const call = { type: 'tool_use', id: 'toolu_1', name: 'antseed_load_knowledge', input: { name: 'guide' } }
+  const answer = {
+    json: { id: 'msg_1', type: 'message', role: 'assistant', content: [call], stop_reason: 'tool_use' },
+    sse: named(
+      { type: 'message_start', message: { id: 'msg_1', role: 'assistant', content: [] } },
+      { type: 'content_block_start', index: 0, content_block: { ...call, input: {} } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"name":"guide"}' } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'tool_use' } },
+      { type: 'message_stop' },
+    ),
+  }
+  const agent: AntAgentDefinition = { ...AGENT, knowledge: [{ name: 'guide', description: 'The guide.', content: 'Text of the guide.' }] }
+  const { buffered, streamed } = await throughAgent(fixture, answer, agent)
+
+  assert.ok(decoder.decode(buffered).includes(JSON.stringify(UNFINISHED_ANSWER_NOTICE)), 'buffered reply carries the notice')
+  assert.equal(isEmptyAnswer(JSON_TYPE, buffered), false)
+  assert.ok(decoder.decode(streamed).includes(JSON.stringify(UNFINISHED_ANSWER_NOTICE)), 'streamed reply carries the notice')
+  assert.ok(!decoder.decode(streamed).includes('antseed_load_knowledge'), 'streamed reply carries no agent tool call')
+  const summary = summarizeStreamBody(SSE_TYPE, streamed)
+  assert.equal(summary.streamState, 'answered')
+  assert.equal(classifySellerStream(summary, false), 'other')
+})

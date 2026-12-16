@@ -11,6 +11,8 @@ import {
   stripBuyerToolCalls,
   dropForcedToolChoice,
   DROPPED_TOOL_CALL_NOTICE,
+  UNFINISHED_ANSWER_NOTICE,
+  stripUnrunToolCalls,
   resolveBuyerTools,
   TOOL_PREFIX,
 } from './tools.js';
@@ -823,5 +825,101 @@ describe('stripBuyerToolCalls — Responses items a client acts on', () => {
       ],
     };
     expect(stripBuyerToolCalls(body, 'openai-responses')).toBe(body);
+  });
+});
+
+describe('appendToolLoop — Responses input given as a string', () => {
+  const call = { type: 'function_call', id: 'fc_1', call_id: 'c1', name: 'antseed_load_knowledge', arguments: '{"name":"pricing"}' };
+  const results = [{ id: 'c1', content: 'Price is $10/mo', isError: false }];
+
+  it('keeps the question as a user message before the tool exchange', () => {
+    const next = appendToolLoop({ model: 'm', input: 'What does it cost?' }, { output: [call] }, results, 'openai-responses');
+    expect(next.input).toEqual([
+      { role: 'user', content: 'What does it cost?' },
+      call,
+      { type: 'function_call_output', call_id: 'c1', output: 'Price is $10/mo' },
+    ]);
+  });
+
+  it('leaves an input array as it was, and a missing input empty', () => {
+    const items = [{ role: 'user', content: 'What does it cost?' }];
+    expect((appendToolLoop({ input: items }, { output: [call] }, results, 'openai-responses').input as unknown[]).slice(0, 1)).toEqual(items);
+    expect(appendToolLoop({}, { output: [call] }, results, 'openai-responses').input).toHaveLength(2);
+  });
+});
+
+describe('Chat Completions custom tool calls', () => {
+  const custom = { id: 'call_c', type: 'custom', custom: { name: 'shell', input: 'ls' } };
+  const internal = { id: 'call_a', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{}' } };
+  const answer = (calls: unknown[], content: string | null = null) => ({
+    choices: [{ index: 0, message: { role: 'assistant', content, tool_calls: calls }, finish_reason: 'tool_calls' }],
+  });
+  const message = (body: Record<string, unknown>) => (body.choices as { message: Record<string, unknown>; finish_reason: string }[])[0]!;
+
+  it('stripInternalToolCalls keeps a custom call and does not throw on it', () => {
+    const cleaned = stripInternalToolCalls(answer([internal, custom]), 'openai');
+    expect(message(cleaned).message.tool_calls).toEqual([custom]);
+  });
+
+  it('stripBuyerToolCalls removes a custom call, also one named like an agent tool', () => {
+    const cleaned = stripBuyerToolCalls(answer([internal, custom, { ...custom, custom: { name: 'antseed_load_knowledge', input: '' } }]), 'openai');
+    expect(message(cleaned).message.tool_calls).toEqual([internal]);
+  });
+
+  it('stripUnrunToolCalls removes it with buyer tools dropped and keeps it otherwise', () => {
+    const dropped = message(stripUnrunToolCalls(answer([custom], 'Sure.'), 'openai', true));
+    expect(dropped.message).not.toHaveProperty('tool_calls');
+    expect(dropped.finish_reason).toBe('stop');
+    expect(message(stripUnrunToolCalls(answer([custom], 'Sure.'), 'openai', false)).message.tool_calls).toEqual([custom]);
+  });
+});
+
+describe('stripUnrunToolCalls — an answer that was only a call the loop will not run', () => {
+  const internalUse = { type: 'tool_use', id: 't0', name: 'antseed_load_knowledge', input: {} };
+  const buyerUse = { type: 'tool_use', id: 't1', name: 'bash', input: {} };
+  const internalCall = { id: 'c0', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{}' } };
+  const internalItem = { type: 'function_call', call_id: 'c0', name: 'antseed_load_knowledge', arguments: '{}' };
+
+  it('answers with the unfinished-answer notice (Anthropic)', () => {
+    const cleaned = stripUnrunToolCalls({ content: [internalUse], stop_reason: 'tool_use' }, 'anthropic', false);
+    expect(cleaned).toEqual({ content: [{ type: 'text', text: UNFINISHED_ANSWER_NOTICE }], stop_reason: 'end_turn' });
+  });
+
+  it('answers with the unfinished-answer notice (OpenAI)', () => {
+    const body = { choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [internalCall] }, finish_reason: 'tool_calls' }] };
+    const choice = (stripUnrunToolCalls(body, 'openai', false).choices as { message: Record<string, unknown>; finish_reason: string }[])[0]!;
+    expect(choice.message).toEqual({ role: 'assistant', content: UNFINISHED_ANSWER_NOTICE });
+    expect(choice.finish_reason).toBe('stop');
+  });
+
+  it('answers with the unfinished-answer notice (Responses)', () => {
+    const output = stripUnrunToolCalls({ output: [internalItem] }, 'openai-responses', false).output as { type: string; content?: { text: string }[] }[];
+    expect(output.map(item => item.type)).toEqual(['message']);
+    expect(output[0]!.content![0]!.text).toBe(UNFINISHED_ANSWER_NOTICE);
+  });
+
+  it('adds no notice when the model also wrote text', () => {
+    const cleaned = stripUnrunToolCalls({ content: [{ type: 'text', text: 'Here it is.' }, internalUse], stop_reason: 'tool_use' }, 'anthropic', false);
+    expect(cleaned.content).toEqual([{ type: 'text', text: 'Here it is.' }]);
+  });
+
+  it('adds no notice when a call to the buyer\'s own tool is returned', () => {
+    const cleaned = stripUnrunToolCalls({ content: [internalUse, buyerUse], stop_reason: 'tool_use' }, 'anthropic', false);
+    expect(cleaned).toEqual({ content: [buyerUse], stop_reason: 'tool_use' });
+  });
+
+  it('with buyer tools dropped, an agent call and a buyer call leave the unfinished-answer notice only', () => {
+    const cleaned = stripUnrunToolCalls({ content: [internalUse, buyerUse], stop_reason: 'tool_use' }, 'anthropic', true);
+    expect(cleaned).toEqual({ content: [{ type: 'text', text: UNFINISHED_ANSWER_NOTICE }], stop_reason: 'end_turn' });
+  });
+
+  it('with buyer tools dropped, a buyer call alone leaves the dropped-call notice', () => {
+    const cleaned = stripUnrunToolCalls({ content: [buyerUse], stop_reason: 'tool_use' }, 'anthropic', true);
+    expect(cleaned.content).toEqual([{ type: 'text', text: DROPPED_TOOL_CALL_NOTICE }]);
+  });
+
+  it('leaves an answer with no call alone', () => {
+    const body = { content: [{ type: 'text', text: '' }], stop_reason: 'end_turn' };
+    expect(stripUnrunToolCalls(body, 'anthropic', true)).toEqual(body);
   });
 });

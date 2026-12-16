@@ -9,7 +9,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Added
 
 - Ant agents (`@antseed/ant-agent`, CLI): `agent.json` takes `scopeReminder`, a short restatement of the agent's scope that is appended after the buyer's system prompt where that prompt is wrapped as client context.
-- Ant agents (`@antseed/ant-agent`, CLI): `agent.json` takes `buyerTools`, `"drop"` or `"allow"`. With `"drop"` the tools a buyer's app sends are not offered to the model, a call to any tool that is not the agent's is removed from the answer, streamed or not, and a turn that stopped only for such a call is ended. When that leaves nothing to read, the answer is a one-line notice instead of an empty reply.
+- Ant agents (`@antseed/ant-agent`, CLI): `agent.json` takes `buyerTools`, `"drop"` or `"allow"`. With `"drop"` the tools a buyer's app sends are not offered to the model, a call to any tool that is not the agent's is removed from the answer, streamed or not, and a turn that stopped only for such a call is ended. When that leaves nothing to read, the answer is a one-line notice instead of an empty reply; a streamed Responses answer gets it only when it ends `completed`.
 
 ### Changed
 
@@ -20,7 +20,8 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Ant agents (`@antseed/ant-agent`, CLI): Anthropic server tools in a buyer's request (web search, web fetch, code execution, MCP servers and the like) are no longer passed upstream, where they ran on the seller's API key with per-use fees outside token metering.
 - Ant agents (`@antseed/ant-agent`, CLI): when an agent answers a streamed Anthropic request in more than one model call, the content blocks of the later calls no longer reuse the indices of the earlier ones, so a client that assembles the answer by block index keeps all of the text.
-- Ant agents (`@antseed/ant-agent`, CLI): when an agent reaches its tool-round limit, a streamed answer no longer hands the buyer a call to one of the agent's internal `antseed_*` tools.
+- Ant agents (`@antseed/ant-agent`, CLI): when an agent reaches its tool-round limit, a streamed answer no longer hands the buyer a call to one of the agent's internal `antseed_*` tools. If the model's last answer is only such a call, the buyer reads a one-line notice instead of an empty reply, streamed or not.
+- Ant agents (`@antseed/ant-agent`, CLI): a Responses request that gives `input` as a string keeps that question when the agent runs one of its tools. The next model call used to get the tool result without it.
 
 ## 2026-12-16 — CLI 0.1.282, Desktop 0.2.114
 

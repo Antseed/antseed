@@ -316,7 +316,11 @@ export function appendToolLoop(
   format: RequestFormat,
 ): Record<string, unknown> {
   if (format === 'openai-responses') {
-    const input = Array.isArray(body.input) ? [...(body.input as unknown[])] : [];
+    // A string `input` is shorthand for one user message. Keep it: the next
+    // call needs the question as well as the tool result.
+    const input: unknown[] = Array.isArray(body.input)
+      ? [...(body.input as unknown[])]
+      : typeof body.input === 'string' && body.input.length > 0 ? [{ role: 'user', content: body.input }] : [];
     // Append the function_call items from the response output
     const output = assistantResponse.output as { type: string }[] | undefined;
     if (output) {
@@ -378,9 +382,7 @@ export function stripInternalToolCalls(
     const cleaned = choices.map(choice => {
       if (!choice.message?.tool_calls) return choice;
       const msg = { ...choice.message };
-      msg.tool_calls = (msg.tool_calls as { function: { name: string } }[]).filter(
-        tc => !tc.function.name.startsWith(TOOL_PREFIX),
-      );
+      msg.tool_calls = (msg.tool_calls as unknown[]).filter(tc => !isInternalChatCall(tc));
       if ((msg.tool_calls as unknown[]).length === 0) {
         delete msg.tool_calls;
         return { ...choice, message: msg, finish_reason: 'stop' };
@@ -426,15 +428,40 @@ export function stripInternalToolCalls(
  */
 export const DROPPED_TOOL_CALL_NOTICE = 'This agent does not use tools provided by the client, so no tool was called.';
 
-/** The notice as a Responses API output item. */
-export function droppedToolCallNoticeItem(): Record<string, unknown> {
+/**
+ * What a buyer reads when the loop's last call answered with nothing but a
+ * call to an agent tool that will not run: the tool-round limit was reached,
+ * or streaming failed and the answer came from the non-streaming fallback.
+ */
+export const UNFINISHED_ANSWER_NOTICE = 'This agent stopped before it could finish its answer.';
+
+/** A notice as a Responses API output item. */
+export type ResponsesNoticeItem = {
+  type: 'message';
+  id: string;
+  role: 'assistant';
+  status: 'completed';
+  content: [{ type: 'output_text'; text: string; annotations: unknown[] }];
+};
+
+export function responsesNoticeItem(text: string): ResponsesNoticeItem {
   return {
     type: 'message',
     id: 'msg_antseed_notice',
     role: 'assistant',
     status: 'completed',
-    content: [{ type: 'output_text', text: DROPPED_TOOL_CALL_NOTICE, annotations: [] }],
+    content: [{ type: 'output_text', text, annotations: [] }],
   };
+}
+
+/**
+ * Whether a Chat Completions tool call is a call to one of the agent's tools.
+ * The agent's tools are function tools; a custom tool call (`type: 'custom'`,
+ * named under `custom`) is never one of them.
+ */
+export function isInternalChatCall(call: unknown): boolean {
+  const name = (call as { function?: { name?: unknown } } | null)?.function?.name;
+  return typeof name === 'string' && name.startsWith(TOOL_PREFIX);
 }
 
 /** Whether a message's content (a string, or an array of parts or blocks) holds any text. */
@@ -463,8 +490,8 @@ export function stripBuyerToolCalls(
     let changed = false;
     const cleaned = choices.map(choice => {
       if (!choice.message) return choice;
-      const calls = choice.message.tool_calls as { function?: { name?: string } }[] | undefined;
-      const internal = Array.isArray(calls) ? calls.filter(tc => tc.function?.name?.startsWith(TOOL_PREFIX)) : [];
+      const calls = choice.message.tool_calls as unknown[] | undefined;
+      const internal = Array.isArray(calls) ? calls.filter(isInternalChatCall) : [];
       const removedCalls = Array.isArray(calls) && internal.length < calls.length;
       // The older single-call field. The agent's tools are never sent that way.
       const removedLegacy = choice.message.function_call != null;
@@ -507,19 +534,77 @@ export function stripBuyerToolCalls(
   };
 }
 
-/**
- * The Responses API form of stripBuyerToolCalls, for a whole response object:
- * a non-streamed body, or the `response` of a stream's closing event.
- */
-export function stripBuyerResponsesOutput(response: Record<string, unknown>): Record<string, unknown> {
+/** The Responses API form of stripBuyerToolCalls, for a non-streamed body. */
+function stripBuyerResponsesOutput(response: Record<string, unknown>): Record<string, unknown> {
   const output = response.output as { type?: unknown; name?: unknown; content?: unknown }[] | undefined;
   if (!Array.isArray(output)) return response;
   const filtered: Record<string, unknown>[] = output.filter(item => !isBuyerResponsesCall(item));
   if (filtered.length === output.length) return response;
   const callsLeft = filtered.some(item => isResponsesCallItem(item));
   const textLeft = filtered.some(item => item.type === 'message' && hasText(item.content));
-  if (!callsLeft && !textLeft) filtered.push(droppedToolCallNoticeItem());
+  if (!callsLeft && !textLeft) filtered.push(responsesNoticeItem(DROPPED_TOOL_CALL_NOTICE));
   return { ...response, output: filtered };
+}
+
+/**
+ * Clean the answer to a call after which the loop runs no tool: the agent's
+ * own calls are removed, and with `dropBuyerTools` every other call too. If
+ * removing an agent call leaves the buyer nothing to read (no text, and no
+ * call it will receive), the answer becomes UNFINISHED_ANSWER_NOTICE rather
+ * than an empty one.
+ */
+export function stripUnrunToolCalls(
+  responseBody: Record<string, unknown>,
+  format: RequestFormat,
+  dropBuyerTools: boolean,
+): Record<string, unknown> {
+  let cleaned = stripInternalToolCalls(responseBody, format);
+  if (countAnswerCalls(cleaned, format) < countAnswerCalls(responseBody, format)
+    && !answerHasText(cleaned, format)
+    && (dropBuyerTools || countAnswerCalls(cleaned, format) === 0)) {
+    cleaned = withAnswerText(cleaned, format, UNFINISHED_ANSWER_NOTICE);
+  }
+  return dropBuyerTools ? stripBuyerToolCalls(cleaned, format) : cleaned;
+}
+
+type ChatChoice = { message?: { content?: unknown; tool_calls?: unknown; function_call?: unknown } };
+
+/** How many tool calls an answer holds, the agent's or not. */
+function countAnswerCalls(body: Record<string, unknown>, format: RequestFormat): number {
+  if (format === 'openai') {
+    const choices = Array.isArray(body.choices) ? body.choices as ChatChoice[] : [];
+    return choices.reduce((n, choice) => n
+      + (Array.isArray(choice.message?.tool_calls) ? choice.message.tool_calls.length : 0)
+      + (choice.message?.function_call != null ? 1 : 0), 0);
+  }
+  if (format === 'openai-responses') {
+    return Array.isArray(body.output) ? (body.output as { type?: unknown }[]).filter(isResponsesCallItem).length : 0;
+  }
+  return Array.isArray(body.content) ? (body.content as { type?: unknown }[]).filter(b => b.type === 'tool_use').length : 0;
+}
+
+function answerHasText(body: Record<string, unknown>, format: RequestFormat): boolean {
+  if (format === 'openai') {
+    const choices = Array.isArray(body.choices) ? body.choices as ChatChoice[] : [];
+    return choices.some(choice => hasText(choice.message?.content));
+  }
+  if (format === 'openai-responses') {
+    const output = Array.isArray(body.output) ? body.output as { type?: unknown; content?: unknown }[] : [];
+    return output.some(item => item.type === 'message' && hasText(item.content));
+  }
+  return Array.isArray(body.content) && hasText((body.content as { type?: unknown }[]).filter(b => b.type === 'text'));
+}
+
+/** Give an answer that has no text `text` as its text. */
+function withAnswerText(body: Record<string, unknown>, format: RequestFormat, text: string): Record<string, unknown> {
+  if (format === 'openai') {
+    const choices = Array.isArray(body.choices) ? body.choices as ChatChoice[] : [];
+    return { ...body, choices: choices.map(choice => (choice.message ? { ...choice, message: { ...choice.message, content: text } } : choice)) };
+  }
+  if (format === 'openai-responses') {
+    return { ...body, output: [...(Array.isArray(body.output) ? body.output as unknown[] : []), responsesNoticeItem(text)] };
+  }
+  return { ...body, content: [...(Array.isArray(body.content) ? body.content as unknown[] : []), { type: 'text', text }] };
 }
 
 /** A Responses API output item that is a call to the agent's own tool. */
@@ -528,7 +613,8 @@ export function isInternalResponsesCall(item: { type?: unknown; name?: unknown }
     && typeof item.name === 'string' && item.name.startsWith(TOOL_PREFIX);
 }
 
-function isResponsesCallItem(item: { type?: unknown }): boolean {
+/** A Responses API output item that calls a tool, the agent's or not. */
+export function isResponsesCallItem(item: { type?: unknown }): boolean {
   return typeof item.type === 'string' && (item.type.endsWith('_call') || item.type === 'mcp_approval_request');
 }
 

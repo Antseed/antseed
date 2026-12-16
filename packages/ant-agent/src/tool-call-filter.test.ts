@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { type DroppedCalls, createToolCallFilter } from './tool-call-filter.js';
-import { DROPPED_TOOL_CALL_NOTICE, type RequestFormat } from './tools.js';
+import { DROPPED_TOOL_CALL_NOTICE, UNFINISHED_ANSWER_NOTICE, type RequestFormat } from './tools.js';
 
 function sse(event: string | null, data: unknown): string {
   return `${event ? `event: ${event}\n` : ''}data: ${JSON.stringify(data)}\n\n`;
@@ -307,7 +307,7 @@ describe('createToolCallFilter — nothing left to read', () => {
     expect(closing.usage).toEqual({ output_tokens: 7 });
   });
 
-  it('adds no notice when the model wrote text, or when only an agent call was removed', () => {
+  it('adds no notice when the model wrote text', () => {
     const text = run('anthropic', [
       sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
       sse('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Sure.' } }),
@@ -316,11 +316,6 @@ describe('createToolCallFilter — nothing left to read', () => {
     ]);
     expect(text.join('')).not.toContain(DROPPED_TOOL_CALL_NOTICE);
 
-    const internalOnly = run('anthropic', [
-      sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 't1', name: 'antseed_load_knowledge', input: {} } }),
-      sse('message_delta', { type: 'message_delta', delta: { stop_reason: 'tool_use' } }),
-    ], 'internal');
-    expect(internalOnly.map(e => dataOf(e))).toEqual([{ type: 'message_delta', delta: { stop_reason: 'end_turn' } }]);
   });
 });
 
@@ -375,7 +370,8 @@ describe('createToolCallFilter — which calls are removed', () => {
     const data = run('anthropic', anthropicCalls, drop).map(e => dataOf(e));
     // With every call gone and no text, the notice block is what remains.
     const starts = data.filter(d => d.type === 'content_block_start' && (d.content_block as { type: string }).type === 'tool_use');
-    expect(JSON.stringify(data).includes(DROPPED_TOOL_CALL_NOTICE)).toBe(drop === 'all');
+    expect(JSON.stringify(data)).not.toContain(DROPPED_TOOL_CALL_NOTICE);
+    expect(JSON.stringify(data).includes(UNFINISHED_ANSWER_NOTICE)).toBe(drop === 'all');
     expect(starts.map(d => (d.content_block as { name: string }).name)).toEqual(keptNames);
     expect(starts.map(d => d.index)).toEqual(keptNames.map((_name, i) => i));
     expect((data.at(-1)!.delta as { stop_reason: string }).stop_reason).toBe(stopReason);
@@ -401,5 +397,211 @@ describe('createToolCallFilter — which calls are removed', () => {
     expect(data.slice(0, -1).map(d => label(d.item as { type: string; name?: string }))).toEqual(kept);
     expect(data.slice(0, -1).map(d => d.output_index)).toEqual(kept.map((_k, i) => i));
     expect((data.at(-1)!.response as { output: { type: string; name?: string }[] }).output.map(label)).toEqual(kept);
+  });
+});
+
+describe('createToolCallFilter — Chat Completions custom tool calls', () => {
+  const chunk = (delta: Record<string, unknown>, finish: string | null = null) =>
+    sse(null, { id: 'c1', choices: [{ index: 0, delta, finish_reason: finish }] });
+  const choiceOf = (event: string) => (dataOf(event).choices as { delta: Record<string, unknown>; finish_reason: string | null }[])[0]!;
+
+  it('drops a custom call with its input deltas and ends the turn', () => {
+    const out = run('openai', [
+      chunk({ role: 'assistant', content: 'On it. ' }),
+      chunk({ tool_calls: [{ index: 0, id: 'call_c', type: 'custom', custom: { name: 'shell', input: '' } }] }),
+      chunk({ tool_calls: [{ index: 0, custom: { input: 'ls -la' } }] }),
+      chunk({}, 'tool_calls'),
+    ]);
+
+    expect(out.join('')).not.toContain('custom');
+    expect(out.join('')).not.toContain('ls -la');
+    expect(out.map(choiceOf)).toEqual([
+      { delta: { role: 'assistant', content: 'On it. ' }, finish_reason: null, index: 0 },
+      { delta: {}, finish_reason: 'stop', index: 0 },
+    ]);
+  });
+
+  it('sends the notice when the custom call was the whole answer', () => {
+    const out = run('openai', [
+      chunk({ tool_calls: [{ index: 0, id: 'call_c', type: 'custom', custom: { name: 'shell', input: 'ls' } }] }),
+      chunk({}, 'tool_calls'),
+    ]);
+    expect(out.map(choiceOf).map(c => c.delta.content ?? c.finish_reason)).toEqual([DROPPED_TOOL_CALL_NOTICE, 'stop']);
+  });
+
+  it('keeps an agent call next to a dropped custom call, and a custom call when only agent calls are removed', () => {
+    const calls = [
+      chunk({ tool_calls: [{ index: 0, id: 'a', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{}' } }] }),
+      chunk({ tool_calls: [{ index: 1, id: 'b', type: 'custom', custom: { name: 'shell', input: 'ls' } }] }),
+      chunk({}, 'tool_calls'),
+    ];
+    const names = (drop: DroppedCalls) => run('openai', calls, drop)
+      .flatMap(e => (choiceOf(e).delta.tool_calls ?? []) as { function?: { name: string }; custom?: { name: string } }[])
+      .map(call => call.function?.name ?? call.custom?.name);
+    expect(names('buyer')).toEqual(['antseed_load_knowledge']);
+    expect(names('internal')).toEqual(['shell']);
+    expect(names('all')).toEqual([]);
+  });
+});
+
+describe('createToolCallFilter — Responses notice events', () => {
+  const call = { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'bash', arguments: '{}' };
+  const numbered = (events: Record<string, unknown>[]) => events.map((event, i) => sse(event.type as string, { type: event.type, sequence_number: i, ...event }));
+
+  it('numbers the notice events in the order the buyer receives them', () => {
+    const data = run('openai-responses', numbered([
+      { type: 'response.created', response: { id: 'r', output: [] } },
+      { type: 'response.output_item.added', output_index: 0, item: { ...call, arguments: '' } },
+      { type: 'response.function_call_arguments.delta', item_id: 'fc_1', output_index: 0, delta: '{}' },
+      { type: 'response.output_item.done', output_index: 0, item: call },
+      { type: 'response.completed', response: { id: 'r', status: 'completed', output: [call] } },
+    ])).map(e => dataOf(e));
+
+    expect(data.map(d => [d.type, d.sequence_number])).toEqual([
+      ['response.created', 0],
+      ['response.output_item.added', 1],
+      ['response.content_part.added', 2],
+      ['response.output_text.delta', 3],
+      ['response.output_text.done', 4],
+      ['response.content_part.done', 5],
+      ['response.output_item.done', 6],
+      ['response.completed', 7],
+    ]);
+  });
+
+  it('gives each notice event the fields of its type', () => {
+    const data = run('openai-responses', numbered([
+      { type: 'response.created', response: { id: 'r', output: [] } },
+      { type: 'response.output_item.added', output_index: 0, item: call },
+      { type: 'response.completed', response: { id: 'r', status: 'completed', output: [call] } },
+    ])).map(e => dataOf(e));
+    const part = { type: 'output_text', text: DROPPED_TOOL_CALL_NOTICE, annotations: [] };
+    const item = { type: 'message', id: 'msg_antseed_notice', role: 'assistant', status: 'completed', content: [part] };
+    const at = { item_id: 'msg_antseed_notice', output_index: 0, content_index: 0 };
+
+    expect(data.slice(1, 7)).toEqual([
+      { type: 'response.output_item.added', sequence_number: 1, output_index: 0, item: { ...item, status: 'in_progress', content: [] } },
+      { type: 'response.content_part.added', sequence_number: 2, ...at, part: { ...part, text: '' } },
+      { type: 'response.output_text.delta', sequence_number: 3, ...at, delta: DROPPED_TOOL_CALL_NOTICE, logprobs: [] },
+      { type: 'response.output_text.done', sequence_number: 4, ...at, text: DROPPED_TOOL_CALL_NOTICE, logprobs: [] },
+      { type: 'response.content_part.done', sequence_number: 5, ...at, part },
+      { type: 'response.output_item.done', sequence_number: 6, output_index: 0, item },
+    ]);
+    expect(data[7]).toEqual({ type: 'response.completed', sequence_number: 7, response: { id: 'r', status: 'completed', output: [item] } });
+  });
+
+  it('keeps the numbers consecutive after a dropped call when the model wrote text', () => {
+    const message = { type: 'message', id: 'msg_1', role: 'assistant', content: [{ type: 'output_text', text: 'Hi' }] };
+    const events = numbered([
+      { type: 'response.created', response: { id: 'r', output: [] } },
+      { type: 'response.output_item.added', output_index: 0, item: call },
+      { type: 'response.output_item.done', output_index: 0, item: call },
+      { type: 'response.output_item.added', output_index: 1, item: message },
+      { type: 'response.output_item.done', output_index: 1, item: message },
+      { type: 'response.completed', response: { id: 'r', status: 'completed', output: [call, message] } },
+    ]);
+    const out = run('openai-responses', events);
+
+    expect(out[0]).toBe(events[0]);
+    expect(out.map(e => dataOf(e)).map(d => [d.type, d.sequence_number, d.output_index])).toEqual([
+      ['response.created', 0, undefined],
+      ['response.output_item.added', 1, 0],
+      ['response.output_item.done', 2, 0],
+      ['response.completed', 3, undefined],
+    ]);
+  });
+
+  it('adds no sequence numbers for an upstream that sends none', () => {
+    const out = run('openai-responses', [
+      sse('response.output_item.added', { type: 'response.output_item.added', output_index: 0, item: call }),
+      sse('response.completed', { type: 'response.completed', response: { id: 'r', status: 'completed', output: [call] } }),
+    ]);
+    expect(out).toHaveLength(7);
+    expect(out.join('')).not.toContain('sequence_number');
+  });
+
+  it('sends the notice for a call that appears only in the closing event', () => {
+    const data = run('openai-responses', [
+      sse('response.created', { type: 'response.created', response: { id: 'r', output: [] } }),
+      sse('response.completed', { type: 'response.completed', response: { id: 'r', status: 'completed', output: [call] } }),
+    ]).map(e => dataOf(e));
+
+    expect(data).toHaveLength(8);
+    expect(data[3]).toMatchObject({ type: 'response.output_text.delta', delta: DROPPED_TOOL_CALL_NOTICE });
+    const output = (data[7]!.response as { output: { type: string }[] }).output;
+    expect(output.map(item => item.type)).toEqual(['message']);
+    expect(JSON.stringify(data)).not.toContain('bash');
+  });
+
+  it('adds no notice to a response that ends incomplete, and still removes the call', () => {
+    const data = run('openai-responses', [
+      sse('response.output_item.added', { type: 'response.output_item.added', output_index: 0, item: call }),
+      sse('response.incomplete', { type: 'response.incomplete', response: { id: 'r', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [call] } }),
+    ]).map(e => dataOf(e));
+
+    expect(data).toEqual([
+      { type: 'response.incomplete', response: { id: 'r', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [] } },
+    ]);
+  });
+});
+
+describe('createToolCallFilter — an agent call the loop will not run was the whole answer', () => {
+  it('Anthropic: sends the unfinished-answer notice', () => {
+    const data = run('anthropic', [
+      sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 't1', name: 'antseed_load_knowledge', input: {} } }),
+      sse('content_block_stop', { type: 'content_block_stop', index: 0 }),
+      sse('message_delta', { type: 'message_delta', delta: { stop_reason: 'tool_use' } }),
+    ], 'internal').map(e => dataOf(e));
+
+    expect(data).toEqual([
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: UNFINISHED_ANSWER_NOTICE } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' } },
+    ]);
+  });
+
+  it('Chat Completions: sends the unfinished-answer notice', () => {
+    const chunk = (delta: Record<string, unknown>, finish: string | null = null) =>
+      sse(null, { id: 'c1', choices: [{ index: 0, delta, finish_reason: finish }] });
+    const choices = run('openai', [
+      chunk({ tool_calls: [{ index: 0, id: 'a', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{}' } }] }),
+      chunk({}, 'tool_calls'),
+    ], 'internal').map(e => (dataOf(e).choices as { delta: { content?: string }; finish_reason: string | null }[])[0]!);
+
+    expect(choices.map(c => c.delta.content ?? c.finish_reason)).toEqual([UNFINISHED_ANSWER_NOTICE, 'stop']);
+  });
+
+  it('Responses: sends the unfinished-answer notice', () => {
+    const call = { type: 'function_call', id: 'fc_a', call_id: 'a', name: 'antseed_load_knowledge', arguments: '{}' };
+    const data = run('openai-responses', [
+      sse('response.output_item.added', { type: 'response.output_item.added', output_index: 0, item: call }),
+      sse('response.completed', { type: 'response.completed', response: { id: 'r', status: 'completed', output: [call] } }),
+    ], 'internal').map(e => dataOf(e));
+
+    expect(data[2]).toMatchObject({ type: 'response.output_text.delta', delta: UNFINISHED_ANSWER_NOTICE });
+    expect(JSON.stringify(data)).not.toContain('antseed_load_knowledge');
+  });
+
+  it('adds no notice when a call to the buyer\'s own tool is kept', () => {
+    const calls = [
+      { type: 'function_call', id: 'fc_a', call_id: 'a', name: 'antseed_load_knowledge', arguments: '{}' },
+      { type: 'function_call', id: 'fc_b', call_id: 'b', name: 'bash', arguments: '{}' },
+    ];
+    const out = run('openai-responses', [
+      ...calls.map((item, i) => sse('response.output_item.added', { type: 'response.output_item.added', output_index: i, item })),
+      sse('response.completed', { type: 'response.completed', response: { id: 'r', status: 'completed', output: calls } }),
+    ], 'internal');
+
+    expect(out).toHaveLength(2);
+    expect(out.join('')).not.toContain(UNFINISHED_ANSWER_NOTICE);
+
+    // The same when both calls appear only in the closing event.
+    const closingOnly = run('openai-responses', [
+      sse('response.completed', { type: 'response.completed', response: { id: 'r', status: 'completed', output: calls } }),
+    ], 'internal');
+    expect(closingOnly.map(e => dataOf(e))).toEqual([
+      { type: 'response.completed', response: { id: 'r', status: 'completed', output: [calls[1]] } },
+    ]);
   });
 });

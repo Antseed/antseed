@@ -12,10 +12,13 @@ import {
   type RequestFormat,
   TOOL_PREFIX,
   DROPPED_TOOL_CALL_NOTICE,
-  droppedToolCallNoticeItem,
+  UNFINISHED_ANSWER_NOTICE,
   hasText,
   isBuyerResponsesCall,
+  isInternalChatCall,
   isInternalResponsesCall,
+  isResponsesCallItem,
+  responsesNoticeItem,
 } from './tools.js';
 import { type Json, rewriteSseEvent, sseEvent, withIndex } from './sse-event.js';
 
@@ -33,6 +36,19 @@ export type ToolCallFilter = (event: string) => string[];
 
 function isInternal(name: unknown): boolean {
   return typeof name === 'string' && name.startsWith(TOOL_PREFIX);
+}
+
+/** Whether a filter removes a call, given whether the call is to one of the agent's tools. */
+function shouldDropCall(drop: DroppedCalls, internal: boolean): boolean {
+  return drop === 'all' || drop === (internal ? 'internal' : 'buyer');
+}
+
+/**
+ * The text sent when removing calls left the buyer nothing to read. An agent
+ * call is only removed on a call whose tool calls the loop will not run.
+ */
+function noticeFor(droppedInternalCall: boolean): string {
+  return droppedInternalCall ? UNFINISHED_ANSWER_NOTICE : DROPPED_TOOL_CALL_NOTICE;
 }
 
 /** Position of a kept item once the dropped ones before it are gone. */
@@ -56,7 +72,7 @@ type PayloadFilter = (data: Json, eventName: string, before: string[]) => Json |
 function anthropicFilter(drop: DroppedCalls): PayloadFilter {
   const dropped = new Set<number>();
   let keptToolUse = 0;
-  let droppedBuyerCall = false;
+  let droppedInternalCall = false;
   let sawText = false;
   let blocksForwarded = 0;
 
@@ -67,9 +83,9 @@ function anthropicFilter(drop: DroppedCalls): PayloadFilter {
       const block = data.content_block as { type?: unknown; name?: unknown; text?: unknown } | undefined;
       if (block?.type === 'tool_use') {
         const internal = isInternal(block.name);
-        if (drop === 'all' || (drop === 'internal') === internal) {
+        if (shouldDropCall(drop, internal)) {
           if (typeof data.index === 'number') dropped.add(data.index);
-          if (!internal) droppedBuyerCall = true;
+          if (internal) droppedInternalCall = true;
           return null;
         }
         keptToolUse++;
@@ -87,12 +103,12 @@ function anthropicFilter(drop: DroppedCalls): PayloadFilter {
     }
 
     if (type === 'message_delta' && dropped.size > 0 && keptToolUse === 0) {
-      if (droppedBuyerCall && !sawText) {
+      if (!sawText) {
         const index = blocksForwarded++;
         sawText = true;
         before.push(
           sseEvent({ type: 'content_block_start', index, content_block: { type: 'text', text: '' } }),
-          sseEvent({ type: 'content_block_delta', index, delta: { type: 'text_delta', text: DROPPED_TOOL_CALL_NOTICE } }),
+          sseEvent({ type: 'content_block_delta', index, delta: { type: 'text_delta', text: noticeFor(droppedInternalCall) } }),
           sseEvent({ type: 'content_block_stop', index }),
         );
       }
@@ -112,7 +128,7 @@ function openAiFilter(drop: DroppedCalls): PayloadFilter {
   const dropped = new Set<string>();
   const keptCalls = new Set<number>();
   const droppedChoices = new Set<number>();
-  const droppedBuyerChoices = new Set<number>();
+  const droppedInternalChoices = new Set<number>();
   const choicesWithText = new Set<number>();
 
   return (data, _eventName, before) => {
@@ -125,17 +141,18 @@ function openAiFilter(drop: DroppedCalls): PayloadFilter {
       const choiceIndex = choice.index ?? 0;
       let next = choice;
 
-      const calls = choice.delta?.tool_calls as { index?: number; function?: { name?: unknown } }[] | undefined;
+      const calls = choice.delta?.tool_calls as { index?: number; function?: { name?: unknown }; custom?: { name?: unknown } }[] | undefined;
       if (Array.isArray(calls)) {
         const kept = calls.filter((call) => {
           const key = `${choiceIndex}:${call.index ?? 0}`;
           // Only the first chunk of a call carries its name; later ones are matched by index.
-          if (call.function?.name != null) {
-            const internal = isInternal(call.function.name);
-            if (drop === 'all' || (drop === 'internal') === internal) {
+          // A function call is named under `function`, a custom tool call under `custom`.
+          if (call.function?.name != null || call.custom?.name != null) {
+            const internal = isInternalChatCall(call);
+            if (shouldDropCall(drop, internal)) {
               dropped.add(key);
               droppedChoices.add(choiceIndex);
-              if (!internal) droppedBuyerChoices.add(choiceIndex);
+              if (internal) droppedInternalChoices.add(choiceIndex);
             }
           }
           if (dropped.has(key)) return false;
@@ -155,7 +172,6 @@ function openAiFilter(drop: DroppedCalls): PayloadFilter {
       if (drop !== 'internal' && next.delta?.function_call != null) {
         changed = true;
         droppedChoices.add(choiceIndex);
-        droppedBuyerChoices.add(choiceIndex);
         const delta: Json = { ...next.delta };
         delete delta.function_call;
         next = { ...next, delta };
@@ -164,11 +180,11 @@ function openAiFilter(drop: DroppedCalls): PayloadFilter {
       if (typeof next.delta?.content === 'string' && next.delta.content.trim()) choicesWithText.add(choiceIndex);
 
       if (next.finish_reason != null && droppedChoices.has(choiceIndex) && !keptCalls.has(choiceIndex)) {
-        if (droppedBuyerChoices.has(choiceIndex) && !choicesWithText.has(choiceIndex)) {
+        if (!choicesWithText.has(choiceIndex)) {
           choicesWithText.add(choiceIndex);
           before.push(`data: ${JSON.stringify({
             ...data,
-            choices: [{ index: choiceIndex, delta: { content: DROPPED_TOOL_CALL_NOTICE }, finish_reason: null }],
+            choices: [{ index: choiceIndex, delta: { content: noticeFor(droppedInternalChoices.has(choiceIndex)) }, finish_reason: null }],
             usage: undefined,
           })}\n\n`);
         }
@@ -191,30 +207,38 @@ function openAiFilter(drop: DroppedCalls): PayloadFilter {
 function responsesFilter(drop: DroppedCalls): PayloadFilter {
   const droppedIndexes = new Set<number>();
   const droppedItemIds = new Set<string>();
-  let droppedBuyerCall = false;
+  let droppedCall = false;
+  let droppedInternalCall = false;
   let keptCall = false;
   let sawText = false;
   let itemsForwarded = 0;
+  /** Events added minus events dropped so far: what keeps `sequence_number` consecutive. */
+  let sequenceShift = 0;
 
-  const drops = (item: { type?: unknown; name?: unknown }): boolean => {
+  type Item = { type?: unknown; name?: unknown; id?: unknown; content?: unknown };
+
+  const drops = (item: Item): boolean => {
     const internal = isInternalResponsesCall(item);
     if (internal) return drop !== 'buyer';
     return drop !== 'internal' && isBuyerResponsesCall(item);
   };
+  const noteDropped = (item: Item): void => {
+    droppedCall = true;
+    if (isInternalResponsesCall(item)) droppedInternalCall = true;
+  };
 
-  return (data, eventName, before) => {
-    const type = typeof data.type === 'string' ? data.type : eventName;
-
-    const item = data.item as { type?: unknown; name?: unknown; id?: unknown; content?: unknown } | undefined;
+  /** Returns as a PayloadFilter does. Events to send first are pushed to `added` as payloads. */
+  const filter = (data: Json, type: string, added: Json[]): Json | null => {
+    const item = data.item as Item | undefined;
     if ((type === 'response.output_item.added' || type === 'response.output_item.done') && item) {
       if (drops(item)) {
         if (typeof data.output_index === 'number') droppedIndexes.add(data.output_index);
         if (typeof item.id === 'string') droppedItemIds.add(item.id);
-        if (!isInternalResponsesCall(item)) droppedBuyerCall = true;
+        noteDropped(item);
         return null;
       }
       if (type === 'response.output_item.added') itemsForwarded++;
-      if (isInternalResponsesCall(item)) keptCall = true;
+      if (isResponsesCallItem(item)) keptCall = true;
       if (item.type === 'message' && hasText(item.content)) sawText = true;
       return renumber(data, 'output_index', droppedIndexes);
     }
@@ -225,33 +249,62 @@ function responsesFilter(drop: DroppedCalls): PayloadFilter {
 
     if (type === 'response.output_text.delta' && typeof data.delta === 'string' && data.delta.trim()) sawText = true;
 
-    // The closing event repeats the whole output.
+    // The closing event repeats the whole output. A call can appear there
+    // without an item event of its own.
     const response = data.response as Json | undefined;
     if (Array.isArray(response?.output)) {
-      const output = response.output as { type?: unknown; name?: unknown }[];
-      const kept: Json[] = output.filter(entry => !drops(entry));
-      if (kept.some(entry => entry.type === 'message' && hasText(entry.content))) sawText = true;
-      if (type === 'response.completed' && droppedBuyerCall && !keptCall && !sawText) {
-        const notice = droppedToolCallNoticeItem();
-        const part = (notice.content as Json[])[0]!;
-        const at = { item_id: notice.id, output_index: itemsForwarded++, content_index: 0 };
+      const output = response.output as Item[];
+      const kept: Json[] = [];
+      for (const entry of output) {
+        if (drops(entry)) {
+          noteDropped(entry);
+          continue;
+        }
+        kept.push(entry);
+        if (isResponsesCallItem(entry)) keptCall = true;
+        if (entry.type === 'message' && hasText(entry.content)) sawText = true;
+      }
+      let outputChanged = kept.length !== output.length;
+      // Only a completed response gets the notice: an incomplete or failed one keeps its own ending.
+      if (type === 'response.completed' && droppedCall && !keptCall && !sawText) {
+        const notice = responsesNoticeItem(noticeFor(droppedInternalCall));
+        const [part] = notice.content;
+        const outputIndex = itemsForwarded++;
+        const at = { item_id: notice.id, output_index: outputIndex, content_index: 0 };
         sawText = true;
-        before.push(
-          sseEvent({ type: 'response.output_item.added', output_index: at.output_index, item: { ...notice, status: 'in_progress', content: [] } }),
-          sseEvent({ type: 'response.content_part.added', ...at, part: { ...part, text: '' } }),
-          sseEvent({ type: 'response.output_text.delta', ...at, delta: DROPPED_TOOL_CALL_NOTICE }),
-          sseEvent({ type: 'response.output_text.done', ...at, text: DROPPED_TOOL_CALL_NOTICE }),
-          sseEvent({ type: 'response.content_part.done', ...at, part }),
-          sseEvent({ type: 'response.output_item.done', output_index: at.output_index, item: notice }),
+        added.push(
+          { type: 'response.output_item.added', output_index: outputIndex, item: { ...notice, status: 'in_progress', content: [] } },
+          { type: 'response.content_part.added', ...at, part: { ...part, text: '' } },
+          { type: 'response.output_text.delta', ...at, delta: part.text, logprobs: [] },
+          { type: 'response.output_text.done', ...at, text: part.text, logprobs: [] },
+          { type: 'response.content_part.done', ...at, part },
+          { type: 'response.output_item.done', output_index: outputIndex, item: notice },
         );
         kept.push(notice);
+        outputChanged = true;
       }
-      if (kept.length !== output.length || kept.some((entry, i) => entry !== output[i])) {
-        return { ...data, response: { ...response, output: kept } };
-      }
+      if (outputChanged) return { ...data, response: { ...response, output: kept } };
     }
 
     return renumber(data, 'output_index', droppedIndexes);
+  };
+
+  return (data, eventName, before) => {
+    const type = typeof data.type === 'string' ? data.type : eventName;
+    // An upstream that numbers its events gets consecutive numbers back: the
+    // added events are numbered, and the ones after a dropped or added event
+    // are renumbered. One that does not number them is left that way.
+    const sequence = typeof data.sequence_number === 'number' ? data.sequence_number : null;
+    const added: Json[] = [];
+    const result = filter(data, type, added);
+    for (const event of added) {
+      before.push(sseEvent(sequence === null ? event : { type: event.type, sequence_number: sequence + sequenceShift++, ...event }));
+    }
+    if (result === null) {
+      if (sequence !== null) sequenceShift--;
+      return null;
+    }
+    return sequence !== null && sequenceShift !== 0 ? { ...result, sequence_number: sequence + sequenceShift } : result;
   };
 }
 
@@ -260,9 +313,10 @@ function responsesFilter(drop: DroppedCalls): PayloadFilter {
  * (`data: [DONE]`, comments, keep-alives) and events it has no reason to
  * change are returned byte for byte.
  *
- * When removing a call that was not the agent's leaves the buyer nothing to
- * read (no text and no call), the filter sends DROPPED_TOOL_CALL_NOTICE as the
- * answer's text before the event that ends it.
+ * When removing calls leaves the buyer nothing to read (no text and no call),
+ * the filter sends a notice as the answer's text before the event that ends
+ * it: DROPPED_TOOL_CALL_NOTICE, or UNFINISHED_ANSWER_NOTICE when an agent call
+ * was among them. A Responses stream gets it only when it ends `completed`.
  */
 export function createToolCallFilter(format: RequestFormat, drop: DroppedCalls): ToolCallFilter {
   const filter = format === 'openai'

@@ -6,7 +6,7 @@ import type {
   ProviderStreamCallbacks,
 } from '@antseed/node';
 import { runAgentLoop, runAgentLoopStream } from './agent-loop.js';
-import { DROPPED_TOOL_CALL_NOTICE, knowledgeTool } from './tools.js';
+import { DROPPED_TOOL_CALL_NOTICE, UNFINISHED_ANSWER_NOTICE, knowledgeTool } from './tools.js';
 import type { AntAgentDefinition, KnowledgeModule } from './loader.js';
 
 // ─── Helpers ─────────────────────────────────────────────────────
@@ -832,7 +832,7 @@ describe('runAgentLoopStream — the final call after the last allowed tool roun
     );
 
     const body = JSON.parse(decoder.decode(response.body)) as { content: unknown[]; stop_reason: string };
-    expect(body.content).toEqual([]);
+    expect(body.content).toEqual([{ type: 'text', text: UNFINISHED_ANSWER_NOTICE }]);
     expect(body.stop_reason).toBe('end_turn');
   });
 });
@@ -881,6 +881,136 @@ describe('agent loop — a turn that was only a dropped buyer call is not an emp
 
     const body = JSON.parse(decoder.decode(response.body)) as { content: unknown[]; stop_reason: string };
     expect(body.content).toEqual([{ type: 'text', text: DROPPED_TOOL_CALL_NOTICE }]);
+    expect(body.stop_reason).toBe('end_turn');
+  });
+});
+
+// ─── Responses input given as a string ───────────────────────────
+
+describe('agent loop — a Responses request whose input is a string', () => {
+  const QUESTION = 'What should I post this week?';
+  const internalCall = responsesCall('call_a', 'antseed_load_knowledge', '{"name":"linkedin-posting"}');
+  const expectQuestionAndResult = (input: unknown): void => {
+    const items = input as Record<string, unknown>[];
+    expect(items[0]).toEqual({ role: 'user', content: QUESTION });
+    expect(items.map(item => item.type)).toEqual([undefined, 'function_call', 'function_call_output']);
+    expect(items[2]!.call_id).toBe('call_a');
+  };
+
+  it('streaming: the call after a tool round still carries the question', async () => {
+    const first = responsesStream([internalCall]);
+    const { inner, bodies } = recordingStreamFake([first, RESPONSES_FINAL_SSE], [every37(first), every37(RESPONSES_FINAL_SSE)]);
+    const buyer = collectBuyerStream();
+
+    await runAgentLoopStream(
+      inner,
+      { ...makeReq(), path: '/v1/responses', body: encoder.encode(JSON.stringify({ model: 'gpt', input: QUESTION })) },
+      () => ({ definition: AGENT, tools: [knowledgeTool(KNOWLEDGE)] }),
+      buyer.callbacks,
+    );
+
+    expect(bodies()).toHaveLength(2);
+    expect(bodies()[0]!.input).toBe(QUESTION);
+    expectQuestionAndResult(bodies()[1]!.input);
+    expect(buyer.text()).toContain('Final answer');
+  });
+
+  it('buffered: the call after a tool round still carries the question', async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const answers = [{ object: 'response', output: [internalCall] }, { object: 'response', output: [responsesMessage('Final answer')] }];
+    const inner: Provider = {
+      ...streamFake([], []),
+      handleRequest: async (req) => {
+        bodies.push(JSON.parse(decoder.decode(req.body)) as Record<string, unknown>);
+        return jsonResponse(req, answers[bodies.length - 1]!);
+      },
+    };
+
+    await runAgentLoop(
+      inner,
+      { ...makeReq(), path: '/v1/responses', body: encoder.encode(JSON.stringify({ model: 'gpt', input: QUESTION })) },
+      () => ({ definition: AGENT, tools: [knowledgeTool(KNOWLEDGE)] }),
+    );
+
+    expect(bodies).toHaveLength(2);
+    expectQuestionAndResult(bodies[1]!.input);
+  });
+});
+
+// ─── A Chat Completions custom tool call ─────────────────────────
+
+describe('runAgentLoopStream — a Chat Completions custom tool call with buyer tools dropped', () => {
+  it('never reaches the buyer, and the turn ends', async () => {
+    const stream = chatChunk({ role: 'assistant', content: 'Let me run that.' })
+      + chatChunk({ tool_calls: [{ index: 0, id: 'call_c', type: 'custom', custom: { name: 'shell', input: '' } }] })
+      + chatChunk({ tool_calls: [{ index: 0, custom: { input: 'ls -la' } }] })
+      + chatChunk({}, 'tool_calls') + 'data: [DONE]\n\n';
+
+    const { text, doneCount } = await runDropLoopAt('/v1/chat/completions', recordingStreamFake([stream], [every37(stream)]).inner);
+
+    expect(text).toContain('Let me run that.');
+    expect(text).not.toContain('custom');
+    expect(text).not.toContain('ls -la');
+    expect(text).toContain('"finish_reason":"stop"');
+    expect(text).not.toContain('"finish_reason":"tool_calls"');
+    expect(text.endsWith('data: [DONE]\n\n')).toBe(true);
+    expect(doneCount).toBe(1);
+  });
+
+  it('a final call answered with a JSON body is returned without it', async () => {
+    const json = { choices: [{ index: 0, message: { role: 'assistant', content: 'Sure.', tool_calls: [{ id: 'call_c', type: 'custom', custom: { name: 'shell', input: 'ls' } }] }, finish_reason: 'tool_calls' }] };
+    const inner: Provider = { ...streamFake([], []), handleRequestStream: async (req) => jsonResponse(req, json) };
+
+    const { response } = await runDropLoopAt('/v1/chat/completions', inner, { maxIterations: 0 });
+
+    const choice = (JSON.parse(decoder.decode(response.body)) as { choices: { message: Record<string, unknown>; finish_reason: string }[] }).choices[0]!;
+    expect(choice.message).toEqual({ role: 'assistant', content: 'Sure.' });
+    expect(choice.finish_reason).toBe('stop');
+  });
+});
+
+// ─── The tool-round limit reached with nothing to read ───────────
+
+const ONLY_INTERNAL_CALL_SSE = [
+  sse('message_start', { type: 'message_start', message: { id: 'msg_1', model: 'claude' } }),
+  sse('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_a', name: 'antseed_load_knowledge', input: {} } }),
+  sse('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"name": "linkedin-posting"}' } }),
+  sse('content_block_stop', { type: 'content_block_stop', index: 0 }),
+  sse('message_delta', { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 12 } }),
+  sse('message_stop', { type: 'message_stop' }),
+].join('');
+
+describe('agent loop — the last allowed call answers with only an agent tool call', () => {
+  it.each([
+    ['buyer tools allowed', { ...AGENT, buyerTools: 'allow' as const }],
+    ['buyer tools dropped', DROP_AGENT],
+  ])('streaming: the buyer reads the unfinished-answer notice (%s)', async (_label, definition) => {
+    const buyer = collectBuyerStream();
+    await runAgentLoopStream(
+      streamFake([ONLY_INTERNAL_CALL_SSE, ONLY_INTERNAL_CALL_SSE], [every37(ONLY_INTERNAL_CALL_SSE), every37(ONLY_INTERNAL_CALL_SSE)]),
+      makeReq(),
+      () => ({ definition, tools: [knowledgeTool(KNOWLEDGE)] }),
+      buyer.callbacks,
+      { maxIterations: 1 },
+    );
+
+    const text = buyer.text();
+    expect(text).not.toContain('antseed_');
+    expect(assembleByIndex(text)).toEqual([{ type: 'text', text: UNFINISHED_ANSWER_NOTICE }]);
+    expect(eventData(expectWellFormedSse(text)).slice(-2)).toEqual([
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 12 } },
+      { type: 'message_stop' },
+    ]);
+    expect(buyer.doneCount()).toBe(1);
+  });
+
+  it('buffered: the buyer reads the unfinished-answer notice', async () => {
+    const inner: Provider = { ...streamFake([], []), handleRequest: async (req) => jsonResponse(req, INTERNAL_CALL_JSON) };
+
+    const response = await runAgentLoop(inner, makeReq(), () => ({ definition: AGENT, tools: [knowledgeTool(KNOWLEDGE)] }), { maxIterations: 1 });
+
+    const body = JSON.parse(decoder.decode(response.body)) as { content: unknown[]; stop_reason: string };
+    expect(body.content).toEqual([{ type: 'text', text: UNFINISHED_ANSWER_NOTICE }]);
     expect(body.stop_reason).toBe('end_turn');
   });
 });
