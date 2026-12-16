@@ -6,6 +6,12 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-12-16 — Desktop 0.2.114
+
+### Desktop
+
+- `@antseed/desktop@0.2.114`
+
 ### Fixed
 
 - Gateway console: when a workspace's authorized wallet is its own gateway-held wallet and that wallet is connected in the browser, it can now withdraw, claim ANTS rewards, close channels and transfer or remove the role there, instead of only from the CLI. Its Withdraw form warns that auto-sweep deposits the withdrawn USDC back and lets an organization admin turn auto-sweep off there, warning until the buyer has restarted with it off.
