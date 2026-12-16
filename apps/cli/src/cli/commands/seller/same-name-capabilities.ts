@@ -75,6 +75,8 @@ function withGroupsRestored(
       else delete next[field]
     }
   }
+  // A field left `undefined` (by a fill that wrote one) is announced as absent, so it is dropped here too.
+  for (const field of Object.keys(next)) if (next[field] === undefined) delete next[field]
   if (prior === undefined && Object.keys(next).length === 0) return undefined
   return next as ServiceCapabilities
 }
@@ -87,12 +89,14 @@ function withGroupsRestored(
  * For each shared service whose capabilities agreed before the fill and differ after it,
  * this puts back, in place, what every provider involved had before for the group of
  * fields that differs (reasoning, or token limits), keeping a group they all filled
- * alike; when a field outside those groups differs, the whole entry goes back. It never
+ * alike; when a field outside those groups differs, the whole entry goes back. A field
+ * set to `undefined` counts as absent, as the announcement leaves it out. It never
  * throws: an entry that can't be written (a map the plugin froze) is left as filled
  * and named in the warning, and the node's own check refuses the start if they
  * still differ.
  *
- * Returns one warning line per provider name it changed.
+ * Returns one warning line per provider name it changed, saying the configured values
+ * are announced where the upstreams differ.
  */
 export function restoreDivergedCapabilities(entries: readonly InitializedProvider[]): string[] {
   const shared = new Map<string, { name: string; service: string; members: InitializedProvider[] }>()
@@ -138,7 +142,7 @@ export function restoreDivergedCapabilities(entries: readonly InitializedProvide
   }
 
   return [...restored.values()].map(({ name, services, failed }) => failed.length === 0
-    ? `Providers named "${name}" read different capabilities from their upstreams for ${services.join(', ')}; announcing the configured capabilities for all of them`
-    : `Providers named "${name}" read different capabilities from their upstreams for ${services.join(', ')}, and could not put back the configured capabilities for ${failed.join(', ')}`,
+    ? `Providers named "${name}" read different capabilities from their upstreams for ${services.join(', ')}; announcing the configured values where they differ`
+    : `Providers named "${name}" read different capabilities from their upstreams for ${services.join(', ')}, and could not put back the configured values for ${failed.join(', ')}`,
   )
 }

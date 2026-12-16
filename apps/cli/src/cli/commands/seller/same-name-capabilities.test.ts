@@ -142,7 +142,7 @@ describe('same-name providers whose upstreams fill capabilities differently', ()
     let warnings: string[] = []
     await assert.doesNotReject(async () => { ({ warnings } = await startProviders([frozen, plain])) })
     assert.equal(warnings.length, 1)
-    assert.match(warnings[0]!, /could not put back the configured capabilities for m/)
+    assert.match(warnings[0]!, /could not put back the configured values for m/)
     assert.deepEqual(plain.serviceCapabilities, configured)
     assert.throws(() => assertSameNameUpstreamsAgree([frozen, plain]), /sharing the name "openai" offer "m"/)
   })
@@ -166,6 +166,24 @@ describe('same-name providers whose upstreams fill capabilities differently', ()
       assert.deepEqual(provider.serviceCapabilities, { m: { contextWindow: 272000, maxOutputTokens: 128000 } })
     }
     assert.doesNotThrow(() => assertSameNameUpstreamsAgree([a, b]))
+  })
+
+  it('treats a field a fill left undefined as absent, so same-name providers still agree', async () => {
+    // Beside an entry both configure: the explicit undefined announces nothing, so nothing is rolled back.
+    const configured = { m: { toolUse: true } }
+    const a = makeProvider('openai', structuredClone(configured), (caps) => { caps.m = { ...caps.m, contextWindow: undefined } })
+    const b = makeProvider('openai', structuredClone(configured), () => {})
+    const first = await startProviders([a, b])
+    assert.deepEqual(first.warnings, [])
+    assert.doesNotThrow(() => assertSameNameUpstreamsAgree([a, b]))
+    // Where neither configures one: the fill's entry holds only the undefined field, and goes.
+    const c = makeProvider('openai', {}, (caps) => { caps.m = { contextWindow: undefined } })
+    const d = makeProvider('openai', {}, () => {})
+    const second = await startProviders([c, d])
+    assert.equal(second.warnings.length, 1)
+    assert.match(second.warnings[0]!, /; announcing the configured values where they differ$/)
+    assert.equal(Object.hasOwn(c.serviceCapabilities ?? {}, 'm'), false)
+    assert.doesNotThrow(() => assertSameNameUpstreamsAgree([c, d]))
   })
 
   it('keeps reasoning efforts both upstreams agree on when only their token limits differ', async () => {

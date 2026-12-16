@@ -99,7 +99,6 @@ export interface RelayFallbackUpstream {
   pathRewrite?: Record<string, string>;
 }
 
-/** The services a fallback serves, keyed as the relay reads a request's service; null serves every service. */
 /**
  * The upstream model a service is rewritten to: the map's own entry for the lowercased service, and only a
  * string, so a service named `constructor` without an alias keeps its name instead of reading the inherited function.
@@ -111,6 +110,7 @@ function ownRewrite(map: Record<string, string> | undefined, service: string): s
   return typeof value === 'string' ? value : undefined;
 }
 
+/** The services a fallback serves, keyed as the relay reads a request's service; null serves every service. */
 function fallbackServiceKeys(services: readonly string[] | undefined): ReadonlySet<string> | null {
   return services ? new Set(services.map(serviceAliasKey)) : null;
 }

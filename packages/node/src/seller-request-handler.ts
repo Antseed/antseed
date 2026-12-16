@@ -179,11 +179,16 @@ function comparableCapabilities(capabilities: ServiceCapabilities | undefined): 
   return efforts ? { ...capabilities, reasoningEfforts: [...efforts].sort() } : capabilities ?? null;
 }
 
-/** JSON with object keys sorted, so equal values compare equal. */
+/**
+ * JSON with object keys sorted, so equal values compare equal. A field set to `undefined` is left out,
+ * as the announcement leaves it out: `{ contextWindow: undefined }` announces the same as `{}`.
+ */
 function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
   if (value && typeof value === 'object') {
-    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`).join(',')}}`;
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record).filter((key) => record[key] !== undefined).sort();
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`;
   }
   return JSON.stringify(value) ?? 'null';
 }
