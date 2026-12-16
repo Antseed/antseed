@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Gateway console: when a workspace's authorized wallet is its own gateway-held wallet and that wallet is connected in the browser, it can now transfer or remove the role, claim ANTS rewards and close channels there instead of only from the CLI. USDC withdrawals stay blocked in that case, since they would land in the gateway's signing wallet, and the notice now says to transfer the role first.
+- Gateway console: when a workspace's authorized wallet is its own gateway-held wallet and that wallet is connected in the browser, it can now withdraw, claim ANTS rewards, close channels and transfer or remove the role there, instead of only from the CLI.
 
 ## 2026-12-16 — CLI 0.1.281, Desktop 0.2.113
 

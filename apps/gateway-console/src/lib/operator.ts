@@ -177,15 +177,6 @@ const GATE_VERB: Record<OperatorGateAction, string> = {
 }
 
 /**
- * Actions a self-authorized workspace wallet may not take, even connected: a
- * USDC withdrawal would land in the gateway's signing wallet, where the
- * deposit watcher can sweep it back into credits. ANTS claims are allowed
- * there (the wallet may hold ANTS), and a channel reserve goes back to the
- * deposits balance, not to the signer.
- */
-const BLOCKED_FOR_SELF: ReadonlySet<OperatorGateAction> = new Set(['withdraw'])
-
-/**
  * The gateway-held wallet is its own operator, and the browser has no wallet
  * connected or a different one: whoever holds its key connects it, anyone
  * else signs from the gateway host.
@@ -197,8 +188,7 @@ export function selfOperatorNotConnected(state: OperatorState | null | undefined
 /**
  * Withdrawals (USDC) and reward claims (ANTS) are sent to the operator and
  * must be signed by it; channel closes are signed by it too. A self-authorized
- * workspace wallet signs them when connected, except USDC withdrawals, which
- * need the role moved to a personal wallet first.
+ * workspace wallet signs all of them when connected, like any other operator.
  */
 export function operatorGate(state: OperatorState | null | undefined, connected: string | null | undefined, action: OperatorGateAction): Gate {
   const verb = GATE_VERB[action]
@@ -210,9 +200,6 @@ export function operatorGate(state: OperatorState | null | undefined, connected:
       operator: null,
       reason: `Only the authorized wallet can ${verb}, and none is set. ${state.canAuthorize ? 'Authorize one of your wallets under Authorized wallet.' : 'Ask the organization owner to authorize one.'}`,
     }
-  }
-  if (state.relation === 'self' && BLOCKED_FOR_SELF.has(action)) {
-    return { ok: false, operator, reason: `This workspace's authorized wallet is the gateway-held wallet ${shortId(operator)} itself, so a withdrawal would land in the gateway's signing wallet and can be swept back into credits. Transfer the role to a personal wallet under Authorized wallet first, then ${verb}.` }
   }
   // Whoever also holds the gateway-held wallet's key in a browser wallet signs like any other
   // operator; everyone else signs from the gateway host.
