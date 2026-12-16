@@ -2,7 +2,7 @@
 pragma solidity ^0.8.24;
 
 import { IAntseedVerificationRewards } from "../../../interfaces/IAntseedVerificationRewards.sol";
-import { IVerificationModule } from "../../../interfaces/IVerificationModule.sol";
+import { IVerificationModule, VerificationEffects } from "../../../interfaces/IVerificationModule.sol";
 import { AntseedAuditorRegistry } from "../../../verification/AntseedAuditorRegistry.sol";
 import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
 import { AntseedKbfAuditsV2, ModelCheckCodes } from "../../../verification/modules/AntseedKbfAuditsV2.sol";
@@ -166,15 +166,30 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
     }
 
     function test_selfAudit_ownerAndPayoutRecipient() public {
+        // H-8: self-owned agents are skipped without reverting the batch, earn no credits, and record no verdict.
         _addAuditor(sellerOwner, roleKbf);
         vm.prank(sellerOwner);
-        vm.expectRevert(VerificationLib.SelfAudit.selector);
+        vm.expectEmit(true, true, false, false, address(kbf));
+        emit AntseedKbfAuditsV2.SelfAuditSkipped(agentId, MODEL_A);
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
+        assertEq(uint8(_verdict()), uint8(NONE));
+        assertEq(_credits(sellerOwner), 0);
 
+        // Batch with an unsolicited transferred self-owned agent skips only that agent and audits the honest one.
+        vm.prank(address(0x0A22));
+        uint256 honestAgent = identity.register();
+        kbfPools.setPower(honestAgent, EPOCH, 1e18);
         _payoutNow(auditorA, sellerOwner);
+        AntseedKbfAuditsV2.ServiceResult[] memory batch = new AntseedKbfAuditsV2.ServiceResult[](2);
+        batch[0] = _row(agentId, SERVICE_A, SAME);
+        batch[1] = _row(honestAgent, SERVICE_A, SAME);
         vm.prank(auditorA);
-        vm.expectRevert(VerificationLib.SelfAudit.selector);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
+        vm.expectEmit(true, true, false, false, address(kbf));
+        emit AntseedKbfAuditsV2.SelfAuditSkipped(agentId, MODEL_A);
+        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, batch);
+        assertEq(uint8(_verdict()), uint8(NONE), "payout-owned agent skipped");
+        assertEq(uint8(kbf.liveModelVerdict(honestAgent, SERVICE_A)), uint8(SAME), "honest agent still audited");
+        assertEq(_credits(auditorA), 1, "honest staked agent in batch still credited");
     }
 
     // ── validation ───────────────────────────────────────────────────
@@ -288,24 +303,24 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(uint8(_verdict()), 0);
     }
 
-    /// @dev Matches old KBF: `diffReplacementReports` defaults to 1, and owner can raise it to 2.
+    /// @dev H-5: `diffReplacementReports` defaults to 2 so a single rogue auditor cannot erase a live DIFF.
     function test_diffReplacementReports_defaultsToOneAndConfigurable() public {
-        assertEq(kbf.diffReplacementReports(), 1);
+        assertEq(kbf.diffReplacementReports(), 2);
         _report(auditorA, DIFF);
         _report(auditorB, DIFF);
         assertEq(uint8(_verdict()), uint8(DIFF));
 
         _report(auditorC, SAME);
-        assertEq(uint8(_verdict()), uint8(SAME), "default 1 replaces a live DIFF");
-
-        kbf.setDiffReplacementReports(2);
-        _report(auditorA, DIFF);
-        _report(auditorB, DIFF);
-        assertEq(uint8(_verdict()), uint8(DIFF));
-        _report(auditorC, SAME);
-        assertEq(uint8(_verdict()), uint8(DIFF), "one SAME cannot replace when diffReplacementReports is 2");
+        assertEq(uint8(_verdict()), uint8(DIFF), "one SAME cannot replace a live DIFF by default");
         _report(auditorD, SAME);
-        assertEq(uint8(_verdict()), uint8(SAME));
+        assertEq(uint8(_verdict()), uint8(SAME), "two SAME reports replace a live DIFF");
+
+        kbf.setDiffReplacementReports(1);
+        _report(auditorA, DIFF);
+        _report(auditorB, DIFF);
+        assertEq(uint8(_verdict()), uint8(DIFF));
+        _report(auditorC, SAME);
+        assertEq(uint8(_verdict()), uint8(SAME), "owner can still configure replacement threshold");
     }
 
     function test_round_suspensionDropsWaitingReports() public {
@@ -334,10 +349,12 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
 
     function test_undetermined() public {
         _report(auditorA, UNDETERMINED);
+        assertEq(uint8(_verdict()), uint8(NONE), "H-5: 1 UNDETERMINED cannot overwrite live verdicts by default");
+        assertEq(_credits(auditorA), 1, "matches old KBF: staked agent earns routine credit even on UNDETERMINED");
+        _report(auditorB, UNDETERMINED);
         assertEq(uint8(_verdict()), uint8(UNDETERMINED));
         (uint32 same, uint32 diff) = kbf.modelStatus(agentId);
         assertEq(same + diff, 0);
-        assertEq(_credits(auditorA), 1, "matches old KBF: staked agent earns routine credit even on UNDETERMINED");
     }
 
     // ── credits (old KBF rules) ──────────────────────────────────────
@@ -422,8 +439,8 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
     function test_params() public {
         assertEq(kbf.requiredReports(SAME), 1);
         assertEq(kbf.requiredReports(DIFF), 2);
-        assertEq(kbf.requiredReports(UNDETERMINED), 1);
-        assertEq(kbf.diffReplacementReports(), 1);
+        assertEq(kbf.requiredReports(UNDETERMINED), 2);
+        assertEq(kbf.diffReplacementReports(), 2);
         assertEq(kbf.validityEpochs(), 2);
         assertEq(kbf.creditsPerAudit(), 1);
         assertEq(kbf.maxCreditsPerModelPerEpoch(), 1);
@@ -434,6 +451,17 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         kbf.setRequiredReports(DIFF, 0);
         kbf.setRequiredReports(DIFF, 3);
         assertEq(kbf.requiredReports(DIFF), 3);
+
+        // H-5: cannot enable undetermined penalty while requiredReports[UNDETERMINED] < 2, or lower it below 2 while active.
+        kbf.setRequiredReports(UNDETERMINED, 1);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        kbf.setUndeterminedPenalty(400);
+        kbf.setRequiredReports(UNDETERMINED, 2);
+        kbf.setUndeterminedPenalty(400);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        kbf.setRequiredReports(UNDETERMINED, 1);
+        kbf.setUndeterminedPenalty(0);
+
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
         kbf.setDiffReplacementReports(0);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
@@ -443,8 +471,10 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         kbf.setValidityEpochs(1);
         assertEq(kbf.validityEpochs(), 1, "1..4 allowed as in old KBF");
         kbf.setValidityEpochs(4);
-        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        // H-10: creditsPerAudit == 0 is allowed to restrict credits to allowlisted modelCreditsPerAudit entries.
         kbf.setCreditsPerAudit(0);
+        assertEq(kbf.creditsPerAudit(), 0);
+        kbf.setCreditsPerAudit(1);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
         kbf.setMaxCreditsPerModelPerEpoch(0);
 
@@ -668,8 +698,10 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         (, uint32 diffs) = kbf.modelStatus(agentId);
         assertEq(diffs, 1, "still one faulted service");
 
-        // A SAME that replaces the DIFF clears its checks.
+        // Two SAMEs replace the live DIFF and clear its checks (default diffReplacementReports == 2).
         _report(auditorA, SAME);
+        assertEq(uint8(_verdict()), uint8(DIFF), "1 SAME does not clear DIFF");
+        _report(auditorB, SAME);
         assertEq(uint8(_verdict()), uint8(SAME));
         assertEq(kbf.serviceStatus(agentId, SERVICE_A).diffChecks, 0);
     }
@@ -712,20 +744,42 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
 
     // ── undetermined penalty ─────────────────────────────────────────
 
-    function test_undeterminedPenalty_defaultZeroIsNeutralAndTracksCount() public {
+    function test_undeterminedPenalty_defaultZeroCancelsAllBonusesAndClearsWithOneSame() public {
         assertEq(kbf.penaltyBpsPerUndeterminedSq(), 0);
         _report(auditorA, SAME);
+        assertEq(_effect().sellerBonusBps, 200);
+        assertTrue(kbf.isModelVerified(agentId));
+
+        // Two UNDETERMINED reports on SERVICE_B clear all bonuses via FLAG_FAULT without slashing.
         _submit(auditorA, MODEL_A, _one(agentId, SERVICE_B, UNDETERMINED));
+        _submit(auditorB, MODEL_A, _one(agentId, SERVICE_B, UNDETERMINED));
         assertEq(kbf.undeterminedCount(agentId), 1);
-        assertTrue(kbf.isModelVerified(agentId), "neutral UNDETERMINED does not break SAME verification");
+        assertFalse(kbf.isModelVerified(agentId), "live UNDETERMINED revokes verification");
         IVerificationModule.Effect memory e = _effect();
         assertEq(e.sellerCapBps, BPS);
-        assertEq(e.sellerBonusBps, 200);
+        assertEq(e.buyerCapBps, BPS);
+        assertEq(e.sellerBonusBps, 0, "UNDETERMINED clears KBF SAME bonus");
+        assertEq(e.buyerBonusBps, 0);
+        assertEq(e.flags, VerificationEffects.FLAG_FAULT, "FLAG_FAULT clears bonuses across all modules");
+        assertEq(verificationRegistry.agentActiveMask(agentId), uint16(1) << KBF_SLOT);
+
+        // A single SAME report clears an unpenalized UNDETERMINED and restores bonuses.
+        _submit(auditorC, MODEL_A, _one(agentId, SERVICE_B, SAME));
+        assertEq(kbf.undeterminedCount(agentId), 0);
+        assertTrue(kbf.isModelVerified(agentId));
+        e = _effect();
+        assertEq(e.sellerBonusBps, 400);
+        assertEq(e.buyerBonusBps, 400);
         assertEq(e.flags, 0);
 
-        // Expires with validityEpochs just like SAME and DIFF.
+        // Round rotated on exit, so the same auditors can re-flag UNDETERMINED; expiry clears it.
+        _submit(auditorA, MODEL_A, _one(agentId, SERVICE_B, UNDETERMINED));
+        _submit(auditorB, MODEL_A, _one(agentId, SERVICE_B, UNDETERMINED));
+        assertEq(kbf.undeterminedCount(agentId), 1);
+        assertEq(_effect().flags, VerificationEffects.FLAG_FAULT);
         _enterEpoch(EPOCH + 2, 0);
         assertEq(kbf.undeterminedCount(agentId), 0);
+        assertEq(_effect().flags, 0);
     }
 
     function test_undeterminedPenalty_ownerOnlyAndValidated() public {
@@ -746,6 +800,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
     function test_undeterminedPenalty_quadraticFaultLikeDiffAndStacksWithDiff() public {
         kbf.setUndeterminedPenalty(400);
         _submit(auditorA, MODEL_A, _one(agentId, SERVICE_A, UNDETERMINED));
+        _submit(auditorB, MODEL_A, _one(agentId, SERVICE_A, UNDETERMINED));
         assertEq(kbf.undeterminedCount(agentId), 1);
         assertFalse(kbf.isModelVerified(agentId));
         IVerificationModule.Effect memory e = _effect();
@@ -756,14 +811,19 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
 
         // Second UNDETERMINED scales quadratically (2^2 * 400 = 1,600 bps).
         _submit(auditorA, MODEL_A, _one(agentId, SERVICE_B, UNDETERMINED));
+        _submit(auditorB, MODEL_A, _one(agentId, SERVICE_B, UNDETERMINED));
         assertEq(kbf.undeterminedCount(agentId), 2);
         assertEq(_effect().sellerCapBps, BPS - 1_600);
 
-        // Replacing SERVICE_B with DIFF stacks both quadratic penalties (1^2 * 400 + 1^2 * 400 = 800 bps).
+        // H-7: Escalating SERVICE_B from UNDETERMINED -> DIFF is monotonic: (1 + 1)^2 * 400 = 1,600 bps (never drops).
         _submit(auditorA, MODEL_A, _one(agentId, SERVICE_B, DIFF));
         _submit(auditorB, MODEL_A, _one(agentId, SERVICE_B, DIFF));
         assertEq(kbf.undeterminedCount(agentId), 1);
-        assertEq(_effect().sellerCapBps, BPS - 800);
+        assertEq(_effect().sellerCapBps, BPS - 1_600);
+
+        // When pDiff > pUndet (600 > 400), 1D + 1U = (2^2 * 400) + (1^2 * 200) = 1,800 bps > 2U (1,600 bps).
+        kbf.setEffectParams(200, 5_000, 600, 10_000);
+        assertEq(_effect().sellerCapBps, BPS - 1_800);
 
         // Buyer penalty share and saturation match DIFF.
         kbf.setEffectParams(200, 5_000, 5_000, 5_000);
@@ -772,13 +832,18 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(e.sellerCapBps, 0, "saturates at zero");
         assertEq(e.buyerCapBps, BPS / 2, "buyers take half the penalty");
 
-        // Setting penalty back to 0 restores neutrality on UNDETERMINED immediately.
+        // Setting penalty back to 0 removes the slash while keeping FLAG_FAULT (bonuses cleared) on live UNDETERMINED.
         bytes32[] memory toClear = new bytes32[](1);
         toClear[0] = SERVICE_B;
         kbf.clearModelServiceStatuses(agentId, toClear);
         kbf.setUndeterminedPenalty(0);
         assertEq(_effect().sellerCapBps, BPS);
+        assertEq(_effect().flags, VerificationEffects.FLAG_FAULT);
+
+        // One SAME report clears the unpenalized UNDETERMINED and removes FLAG_FAULT.
+        _report(auditorC, SAME);
         assertEq(_effect().flags, 0);
+        assertEq(_effect().sellerBonusBps, 200);
     }
 
     function test_undeterminedPenalty_quorumReplacementAndRoundReset() public {
@@ -809,6 +874,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
     function test_undeterminedPenalty_ownerClearResetsCountAndPenalty() public {
         kbf.setUndeterminedPenalty(400);
         _report(auditorA, UNDETERMINED);
+        _report(auditorB, UNDETERMINED);
         assertEq(kbf.undeterminedCount(agentId), 1);
         assertEq(_effect().sellerCapBps, BPS - 400);
 
@@ -818,5 +884,121 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(kbf.undeterminedCount(agentId), 0);
         assertEq(_effect().sellerCapBps, BPS);
         assertEq(_effect().flags, 0);
+    }
+
+    function test_h9_crossEpochDiffExtensionAndNewChecksRotateRound() public {
+        // Confirm DIFF(QUESTIONS) in EPOCH.
+        _reportChecks(auditorA, QUESTIONS);
+        _reportChecks(auditorB, QUESTIONS);
+        assertEq(uint8(_verdict()), uint8(DIFF));
+
+        // Move to EPOCH + 1 (DIFF still live until EPOCH + 2).
+        _enterEpoch(EPOCH + 1, 0);
+        kbfPools.setPower(agentId, EPOCH + 1, 1e18);
+        uint256 roundAtStart = kbf.reportRound(agentId, SERVICE_A);
+
+        // Auditor C submits a pre-extension SAME vote (1/2 in roundAtStart).
+        _report(auditorC, SAME);
+        assertEq(uint8(_verdict()), uint8(DIFF));
+
+        // Auditors A & B extend the live DIFF into EPOCH + 1 -> MUST rotate the round!
+        _reportChecks(auditorA, QUESTIONS);
+        _reportChecks(auditorB, QUESTIONS);
+        assertEq(kbf.reportRound(agentId, SERVICE_A), roundAtStart + 1, "cross-epoch DIFF extension rotates round");
+
+        // Auditor D submits SAME -> must NOT combine with Auditor C's stale pre-extension SAME vote!
+        _report(auditorD, SAME);
+        assertEq(uint8(_verdict()), uint8(DIFF), "stale pre-extension SAME vote invalidated");
+
+        // Now Auditors A & B add a new check bit (RANDOMNESS) in the same epoch -> MUST rotate the round again!
+        _reportChecks(auditorA, RANDOMNESS);
+        _reportChecks(auditorB, RANDOMNESS);
+        assertEq(kbf.reportRound(agentId, SERVICE_A), roundAtStart + 2, "adding diffChecks rotates round");
+
+        // Auditor C submits SAME -> must NOT combine with Auditor D's stale pre-new-check SAME vote!
+        _report(auditorC, SAME);
+        assertEq(uint8(_verdict()), uint8(DIFF), "stale pre-new-check SAME vote invalidated");
+
+        // A second fresh SAME in the new round finally clears DIFF.
+        _report(auditorD, SAME);
+        assertEq(uint8(_verdict()), uint8(SAME));
+    }
+
+    function test_h10_creditsPerAuditZeroLimitsCreditsToAllowlistedModels() public {
+        kbf.setCreditsPerAudit(0);
+        kbf.setModelCreditsPerAudit(MODEL_A, 3);
+        // Fake unconfigured modelHash earns 0 credits.
+        _submit(auditorA, keccak256("fake-model"), _one(agentId, SERVICE_A, UNDETERMINED));
+        assertEq(_credits(auditorA), 0, "unconfigured modelHash earns no credits when creditsPerAudit == 0");
+        // Explicitly allowlisted modelHash still earns configured credits.
+        _submit(auditorA, MODEL_A, _one(agentId, SERVICE_A, SAME));
+        assertEq(_credits(auditorA), 3);
+    }
+
+    function testFuzz_h7_monotonicUndeterminedAndDiffPenalty(uint8 d, uint8 u, uint16 pDiff, uint16 pUndet) public {
+        d = uint8(bound(d, 0, 5));
+        u = uint8(bound(u, 1, 5));
+        pDiff = uint16(bound(pDiff, 1, 2_000));
+        pUndet = uint16(bound(pUndet, 1, pDiff));
+
+        kbf.setEffectParams(200, 5_000, pDiff, 10_000);
+        kbf.setUndeterminedPenalty(pUndet);
+
+        for (uint256 i; i < d; ++i) {
+            bytes32 s = bytes32(uint256(100 + i));
+            _submit(auditorA, MODEL_A, _one(agentId, s, DIFF));
+            _submit(auditorB, MODEL_A, _one(agentId, s, DIFF));
+        }
+        for (uint256 i; i < u; ++i) {
+            bytes32 s = bytes32(uint256(200 + i));
+            _submit(auditorA, MODEL_A, _one(agentId, s, UNDETERMINED));
+            _submit(auditorB, MODEL_A, _one(agentId, s, UNDETERMINED));
+        }
+        uint16 capBefore = _effect().sellerCapBps;
+
+        // Escalating one UNDETERMINED service to DIFF must NEVER reduce penalty (cap must not increase).
+        bytes32 escalated = bytes32(uint256(200));
+        _submit(auditorA, MODEL_A, _one(agentId, escalated, DIFF));
+        _submit(auditorB, MODEL_A, _one(agentId, escalated, DIFF));
+        uint16 capAfter = _effect().sellerCapBps;
+        assertLe(capAfter, capBefore, "escalating UNDETERMINED -> DIFF must never reduce penalty");
+    }
+
+    function test_new1_undeterminedNeverClearsLiveDiff() public {
+        _report(auditorA, DIFF);
+        _report(auditorB, DIFF);
+        assertEq(uint8(_verdict()), uint8(DIFF));
+        assertEq(_effect().sellerCapBps, BPS - 400);
+
+        // Two honest UNDETERMINED reports on the same model never clear a standing DIFF.
+        _report(auditorC, UNDETERMINED);
+        _report(auditorD, UNDETERMINED);
+        assertEq(uint8(_verdict()), uint8(DIFF), "UNDETERMINED cannot clear live DIFF");
+        assertEq(_effect().sellerCapBps, BPS - 400);
+
+        // Two honest UNDETERMINED reports on a DIFFERENT modelHash on the same serviceHash also never clear DIFF.
+        _submit(auditorA, MODEL_B, _one(agentId, SERVICE_A, UNDETERMINED));
+        _submit(auditorB, MODEL_B, _one(agentId, SERVICE_A, UNDETERMINED));
+        assertEq(uint8(_verdict()), uint8(DIFF), "cross-model UNDETERMINED cannot clear live DIFF");
+        assertEq(kbf.serviceStatus(agentId, SERVICE_A).modelHash, MODEL_A, "modelHash unchanged");
+        assertEq(_effect().sellerCapBps, BPS - 400);
+
+        // Next epoch (still live): UNDETERMINED still cannot clear DIFF.
+        _enterEpoch(EPOCH + 1, 0);
+        kbfPools.setPower(agentId, EPOCH + 1, 1e18);
+        _report(auditorA, UNDETERMINED);
+        _report(auditorB, UNDETERMINED);
+        assertEq(uint8(_verdict()), uint8(DIFF), "next-epoch UNDETERMINED cannot clear live DIFF");
+
+        // Positive proof (2 SAME reports) DOES clear the DIFF.
+        _report(auditorC, SAME);
+        _report(auditorD, SAME);
+        assertEq(uint8(_verdict()), uint8(SAME));
+        assertEq(_effect().sellerCapBps, BPS);
+
+        // Once the DIFF has expired (or been cleared), UNDETERMINED records normally again.
+        _report(auditorA, UNDETERMINED);
+        _report(auditorB, UNDETERMINED);
+        assertEq(uint8(_verdict()), uint8(UNDETERMINED));
     }
 }

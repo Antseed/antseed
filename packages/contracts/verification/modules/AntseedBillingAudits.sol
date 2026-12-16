@@ -45,14 +45,19 @@ library BillingCodes {
 ///         Verdicts and submission rules: any auditor holding `ROLE_BILLING` may submit one model's
 ///         sorted `(agent, service)` results while `verificationRegistry.isAuditWindowOpen(epoch)`
 ///         is open (the current epoch, or the previous epoch during `graceSeconds`). Unknown agents
-///         are skipped; an auditor never audits an agent owned by itself or by its `payoutOfAt`
-///         recipient. Votes are counted per auditor (`msg.sender`). A `CLEAN` or `UNDETERMINED`
+///         and agents owned by the auditor or its `payoutOfAt` recipient are skipped without
+///         reverting the batch. Votes are counted per auditor (`msg.sender`). A `CLEAN` or `UNDETERMINED`
 ///         verdict records once `requiredCleanReports` or `requiredUndeterminedReports` auditors
 ///         report it (default 1). A check bit, observe-only or not, confirms once
 ///         `requiredFaultReports` distinct auditors (default 2) back that same bit in the same
 ///         `(epoch, agent, service, model, round)`: two auditors flagging different checks confirm
-///         neither. Replacing a live `FAULT` needs at least `faultReplacementReports` (default 2). A
-///         report about the grace epoch never replaces a live status from a newer epoch. A round moves
+///         neither. Replacing a live `FAULT` requires `faultReplacementReports` (default 2) `CLEAN`
+///         reports: an inconclusive `UNDETERMINED` never clears a live `FAULT`. A
+///         non-FAULT report about the grace epoch never replaces a live status from a newer epoch;
+///         a confirmed grace-epoch `FAULT` overrides a pre-fault `CLEAN` or `UNDETERMINED` from the
+///         new epoch and upgrades any milder newer `FAULT` unless an earlier-epoch `FAULT` was
+///         already cleared in the new epoch. A live `FAULT` never downgrades its penalty or expiry
+///         on subsequent faults. A round moves
 ///         whenever a service enters, escalates, extends or leaves a fault, when the owner clears it,
 ///         when any check's config changes (`configRound`), or when any auditor loses a role
 ///         (`revocationNonceAt`).
@@ -184,6 +189,10 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     /// @dev Latest expiry any of the agent's CLEAN or penalizing FAULT verdicts ever had; 0 while none.
     mapping(uint256 agentId => uint64 expiry) private _lastExpiry;
     mapping(uint256 agentId => mapping(bytes32 serviceHash => uint256 nonce)) private _roundNonce;
+    /// @dev Latest epoch in which a `CLEAN` verdict cleared a live `FAULT`; prevents an earlier
+    ///      grace-epoch `FAULT` from resurrecting after remediation while allowing a grace-epoch
+    ///      `FAULT` to override a pre-fault `CLEAN` or `UNDETERMINED` from the new epoch.
+    mapping(uint256 agentId => mapping(bytes32 serviceHash => uint64 epoch)) private _faultClearedEpoch;
 
     event ReportParamsSet(
         uint8 requiredCleanReports,
@@ -243,6 +252,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         uint256 indexed epoch, address indexed recipient, bytes32 indexed modelHash, uint256 requested, uint256 credited
     );
     event UnknownAgentSkipped(uint256 indexed agentId, bytes32 indexed modelHash);
+    event SelfAuditSkipped(uint256 indexed agentId, bytes32 indexed modelHash);
 
     error NotAuditor();
     error InvalidResults();
@@ -326,8 +336,9 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         }
     }
 
+    /// @notice Default credits per audit when `modelCreditsPerAudit[modelHash]` is 0. Setting 0
+    ///         limits credits to explicitly configured `modelCreditsPerAudit` entries.
     function setCreditsPerAudit(uint32 credits) external onlyOwner {
-        if (credits == 0) revert InvalidValue();
         creditsPerAudit = credits;
         emit CreditsPerAuditSet(credits);
     }
@@ -383,6 +394,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         if (count == 0 || count > MAX_RESULTS_PER_AUDIT) revert InvalidResults();
 
         address payout = auditorRegistry.payoutOfAt(msg.sender, auditedEpoch);
+        address nowPayout = auditedEpoch == nowEpoch ? payout : auditorRegistry.payoutOfAt(msg.sender, nowEpoch);
         uint256 nonce = auditorRegistry.revocationNonceAt(auditedEpoch);
         uint16 enabled = enabledChecks;
         uint16 observe = observeChecks;
@@ -405,7 +417,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
                 revert InvalidResults();
             }
             if (i == 0 || result.agentId != previousAgent) {
-                (skipAgent, stakedAgent) = _checkAgent(result.agentId, auditedEpoch, modelHash, payout);
+                (skipAgent, stakedAgent) = _checkAgent(result.agentId, auditedEpoch, modelHash, payout, nowPayout);
                 if (stakedAgent) anyStaked = true;
                 previousAgent = result.agentId;
             }
@@ -515,7 +527,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         return _roundNonce[agentId][serviceHash] + configRound + nonce;
     }
 
-    function _checkAgent(uint256 agentId, uint256 epoch, bytes32 modelHash, address payout)
+    function _checkAgent(uint256 agentId, uint256 epoch, bytes32 modelHash, address payout, address nowPayout)
         private
         returns (bool skip, bool staked)
     {
@@ -525,7 +537,10 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
             emit UnknownAgentSkipped(agentId, modelHash);
             return (true, false);
         }
-        if (owner == msg.sender || owner == payout) revert VerificationLib.SelfAudit();
+        if (owner == msg.sender || owner == payout || owner == nowPayout) {
+            emit SelfAuditSkipped(agentId, modelHash);
+            return (true, false);
+        }
         staked = VerificationLib.poolWeight(sellerPools, agentId, epoch) != 0;
     }
 
@@ -643,7 +658,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     {
         required = verdict == BillingVerdict.CLEAN ? requiredCleanReports : requiredUndeterminedReports;
         if (
-            faultReplacementReports > required
+            verdict == BillingVerdict.CLEAN && faultReplacementReports > required
                 && _liveVerdict(_services[agentId][serviceHash], nowEpoch) == BillingVerdict.FAULT
         ) {
             required = faultReplacementReports;
@@ -653,6 +668,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     function _creditAudit(uint256 epoch, bytes32 modelHash, address payout) private {
         if (creditedAudits[epoch][msg.sender][modelHash] >= maxCreditsPerModelPerEpoch) return;
         uint256 requested = creditsFor(modelHash);
+        if (requested == 0) return;
         uint256 credited;
         try rewards.credit(epoch, payout, requested) returns (uint256 granted) {
             credited = granted;
@@ -690,18 +706,24 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         uint256 nowEpoch
     ) private {
         BillingServiceStatus storage service = _services[agentId][serviceHash];
-        if (epoch < service.epoch) return;
+        bool olderEpoch = epoch < service.epoch;
+        if (olderEpoch && epoch < _faultClearedEpoch[agentId][serviceHash]) return;
 
-        bool sameEpochFault =
-            service.modelHash == modelHash && service.verdict == BillingVerdict.FAULT && service.epoch == epoch;
         BillingVerdict previous = _liveVerdict(service, nowEpoch);
-        uint16 prevLivePenalty = previous == BillingVerdict.FAULT ? service.penaltyBps : 0;
-        uint16 prevFlags = sameEpochFault ? service.faultFlags : 0;
+        bool liveFault = previous == BillingVerdict.FAULT;
+        uint16 prevLivePenalty = liveFault ? service.penaltyBps : 0;
+        if (olderEpoch && liveFault && confirmedPenaltyBps <= prevLivePenalty) return;
+
+        bool sameEpochFault = liveFault && service.modelHash == modelHash && service.epoch == epoch;
+        uint16 prevFlags = liveFault ? service.faultFlags : 0;
         uint16 mergedFlags = prevFlags | confirmedFlags;
-        uint16 basePenalty = sameEpochFault ? service.penaltyBps : 0;
-        uint16 newPenalty = confirmedPenaltyBps > basePenalty ? confirmedPenaltyBps : basePenalty;
-        uint16 mergedObserved = (sameEpochFault ? service.observedFlags : 0) | observedFlags;
-        uint64 validUntil = uint64(epoch + validityEpochs);
+        uint16 newPenalty = confirmedPenaltyBps > prevLivePenalty ? confirmedPenaltyBps : prevLivePenalty;
+        uint16 mergedObserved =
+            (liveFault && service.modelHash == modelHash ? service.observedFlags : 0) | observedFlags;
+        uint64 incomingUntil = uint64(epoch + validityEpochs);
+        uint64 validUntil =
+            liveFault && service.validUntilEpoch > incomingUntil ? service.validUntilEpoch : incomingUntil;
+        uint64 newEpoch = olderEpoch && liveFault ? service.epoch : uint64(epoch);
 
         if (
             sameEpochFault && mergedFlags == service.faultFlags && newPenalty == service.penaltyBps
@@ -714,11 +736,11 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         service.penaltyBps = newPenalty;
         service.faultFlags = mergedFlags;
         service.observedFlags = mergedObserved;
-        service.epoch = uint64(epoch);
+        service.epoch = newEpoch;
         service.validUntilEpoch = validUntil;
         _count(agentId, service);
 
-        if (previous != BillingVerdict.FAULT) service.updatedAt = uint64(block.timestamp);
+        if (!liveFault) service.updatedAt = uint64(block.timestamp);
         if (prevLivePenalty == 0 || mergedFlags != prevFlags || newPenalty > prevLivePenalty || !sameEpochFault) {
             _roundNonce[agentId][serviceHash] += 1;
         }
@@ -743,6 +765,9 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         bool sameModelEpoch = service.modelHash == modelHash && service.epoch == epoch;
         BillingVerdict previous = _liveVerdict(service, nowEpoch);
         bool wasLiveFault = previous == BillingVerdict.FAULT;
+        // An inconclusive UNDETERMINED verdict can never clear a live FAULT (even across a model change).
+        if (wasLiveFault && verdict == BillingVerdict.UNDETERMINED) return;
+        uint64 prevEpoch = service.epoch;
         uint64 validUntil = uint64(epoch + validityEpochs);
         uint16 mergedObserved = (sameModelEpoch ? service.observedFlags : 0) | observedFlags;
 
@@ -762,7 +787,12 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         _count(agentId, service);
 
         if (previous != verdict) service.updatedAt = uint64(block.timestamp);
-        if (wasLiveFault) _roundNonce[agentId][serviceHash] += 1;
+        if (wasLiveFault) {
+            _roundNonce[agentId][serviceHash] += 1;
+            if (verdict == BillingVerdict.CLEAN && prevEpoch < epoch) {
+                _faultClearedEpoch[agentId][serviceHash] = uint64(epoch);
+            }
+        }
         emit BillingServiceStatusChanged(agentId, serviceHash, modelHash, verdict, previous, 0, 0, validUntil);
     }
 
@@ -779,6 +809,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         service.epoch = 0;
         service.validUntilEpoch = 0;
         service.updatedAt = uint64(block.timestamp);
+        delete _faultClearedEpoch[agentId][serviceHash];
         if (previous != BillingVerdict.NONE) {
             emit BillingServiceStatusChanged(agentId, serviceHash, modelHash, BillingVerdict.NONE, previous, 0, 0, 0);
         }

@@ -35,9 +35,21 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
     uint8 public constant MAX_VALIDITY_EPOCHS = 52;
     uint16 public constant MAX_GOOD_BONUS_BPS = 10_000;
     uint32 public constant MIN_MODULE_CALL_GAS = 25_000;
-    uint32 public constant MAX_MODULE_CALL_GAS = 1_000_000;
+    uint32 public constant MAX_MODULE_CALL_GAS = 250_000;
     /// @dev Bytes of an ABI-encoded `Effect`: five words.
     uint256 private constant EFFECT_BYTES = 160;
+
+    /// @dev Gas enforcement mode for `_liveEffect`:
+    ///      `VIEW`: no stipend check (views and `syncActive`).
+    ///      `STRICT_REVERT`: clean `InsufficientGas()` revert (`pruneInactive`).
+    ///      `STRICT_CONSUME`: burn all frame gas via `invalid()` (`settlementMultipliers`) so
+    ///      `AntseedUsageAccounting`'s `try/catch` cannot catch a clean revert and silently zero
+    ///      points while letting `AntseedChannels.settle()` succeed in a gas-starvation poison band.
+    enum GasMode {
+        VIEW,
+        STRICT_REVERT,
+        STRICT_CONSUME
+    }
 
     /// @notice The guardrails a slot's effects are clamped to.
     /// @param minSellerCapBps Floor on the seller cap (10,000: the module can never cut the seller).
@@ -78,7 +90,7 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
     uint256 public immutable epochDuration;
 
     uint16 public maxTotalBonusBps = 10_000;
-    uint32 public moduleCallGasLimit = 100_000;
+    uint32 public moduleCallGasLimit = 50_000;
     /// @notice How long into epoch `e + 1` audits of `e` may still land (0 to `epochDuration`).
     uint32 public override graceSeconds;
     /// @notice Every epoch below this stays final, whatever `graceSeconds` becomes.
@@ -252,7 +264,7 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
     ///         it, for agents a module marked before it moved slots. Anyone may call it.
     function syncActive(uint8 slotIdx, uint256 agentId) external returns (bool marked) {
         address module = _usedSlot(slotIdx).module;
-        (bool ok, uint256[5] memory e) = _liveEffect(module, agentId, false);
+        (bool ok, uint256[5] memory e) = _liveEffect(module, agentId, GasMode.VIEW);
         if (!ok || _isNeutral(e)) return false;
         uint16 bit = uint16(1) << slotIdx;
         uint16 mask = _agentActiveMask[agentId];
@@ -273,7 +285,7 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
         if (mask & bit == 0) return false;
         address module = _slots[slotIdx].module;
         if (module != address(0)) {
-            (bool ok, uint256[5] memory e) = _liveEffect(module, agentId, true);
+            (bool ok, uint256[5] memory e) = _liveEffect(module, agentId, GasMode.STRICT_REVERT);
             if (!ok || !_isNeutral(e)) return false;
         }
         _agentActiveMask[agentId] = mask & ~bit;
@@ -340,11 +352,12 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
     function _aggregateLive(uint256 agentId, uint256 mask, bool settling) private view returns (Aggregate memory a) {
         a.sellerCap = BPS;
         a.buyerCap = BPS;
+        GasMode gasMode = settling ? GasMode.STRICT_CONSUME : GasMode.VIEW;
         for (uint256 i; mask != 0; ++i) {
             if (mask & 1 != 0) {
                 ModuleSlot storage slot = _slots[i];
                 if (slot.enabled) {
-                    (bool ok, uint256[5] memory e) = _liveEffect(slot.module, agentId, settling);
+                    (bool ok, uint256[5] memory e) = _liveEffect(slot.module, agentId, gasMode);
                     if (ok) _fold(a, slot, e);
                 }
             }
@@ -368,10 +381,11 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
     /// @dev `module.liveEffect(agentId)` as one staticcall with the module stipend into a fixed
     ///      five-word buffer, so neither a gas-hungry module nor an oversized or malformed return can
     ///      revert the caller; `ok` only with a full `Effect` returned. The words are read raw and
-    ///      clamped by the caller, never ABI-validated. With `settling` (the settlement path) a call
-    ///      that cannot get its full stipend reverts (accounting then records zero points), so a
-    ///      settler cannot starve a module of gas to skip its penalty.
-    function _liveEffect(address module, uint256 agentId, bool settling)
+    ///      clamped by the caller, never ABI-validated. On `STRICT_CONSUME` (the settlement path), a
+    ///      call that cannot get its full stipend executes `invalid()` to consume all remaining frame
+    ///      gas so outer `try/catch` blocks cannot succeed with zeroed points in an `eth_estimateGas`
+    ///      poison band. On `STRICT_REVERT` (`pruneInactive`), it reverts with `InsufficientGas()`.
+    function _liveEffect(address module, uint256 agentId, GasMode gasMode)
         private
         view
         returns (bool ok, uint256[5] memory e)
@@ -379,7 +393,14 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
         bytes memory data = abi.encodeCall(IVerificationModule.liveEffect, (agentId));
         uint256 gasLimit = moduleCallGasLimit;
         // The callee gets at most 63/64 of the gas left; demand enough that it gets its full stipend.
-        if (settling && gasleft() < gasLimit + gasLimit / 63 + 10_000) revert InsufficientGas();
+        if (gasMode != GasMode.VIEW && gasleft() < gasLimit + gasLimit / 63 + 10_000) {
+            if (gasMode == GasMode.STRICT_CONSUME) {
+                assembly ("memory-safe") {
+                    invalid()
+                }
+            }
+            revert InsufficientGas();
+        }
         bool success;
         uint256 size;
         assembly ("memory-safe") {

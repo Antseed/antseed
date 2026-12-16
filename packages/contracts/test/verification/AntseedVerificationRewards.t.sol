@@ -174,6 +174,8 @@ contract AntseedVerificationRewardsTest is Test {
         vm.expectRevert(AntseedVerificationRewards.InvalidValue.selector);
         rewards.setMaxCreditsPerAuditorPerEpoch(address(kbf), 0);
         vm.expectRevert(AntseedVerificationRewards.InvalidValue.selector);
+        rewards.setClaimDelayEpochs(0);
+        vm.expectRevert(AntseedVerificationRewards.InvalidValue.selector);
         rewards.setClaimDelayEpochs(9);
         vm.expectRevert(AntseedVerificationRewards.InvalidValue.selector);
         rewards.setGraceSeconds(7 days + 1);
@@ -338,15 +340,17 @@ contract AntseedVerificationRewardsTest is Test {
         (AntseedVerificationRewards fresh,) = _freshRewards();
         assertEq(fresh.genesis(), GENESIS);
         assertEq(fresh.epochDuration(), 7 days);
-        assertEq(fresh.claimDelayEpochs(), 0);
+        assertEq(fresh.MIN_CLAIM_DELAY_EPOCHS(), 1);
+        assertEq(fresh.claimDelayEpochs(), 1);
         assertEq(fresh.graceSeconds(), 0);
         gate.setSchedule(GENESIS, 0);
         vm.expectRevert(AntseedVerificationRewards.InvalidValue.selector);
         new AntseedVerificationRewards(address(gate), MINTER_ID, address(this));
     }
 
-    /// @dev The defaults match M003: credits for E arrive only during E, E is claimable (and its
-    ///      remainder settles) from the first second of E + 1, and forfeits close then.
+    /// @dev H-10: defaults enforce a 1-epoch claim delay (no grace): credits for E arrive only during
+    ///      E, E stays held back through E + 1 so last-block credit farmers can be forfeited, and E
+    ///      becomes claimable at E + 2.
     function test_window_defaultsMatchM003() public {
         (AntseedVerificationRewards fresh, CreditingAudit audit) = _freshRewards();
         audit.credit(EPOCH, alice, 2);
@@ -356,20 +360,27 @@ contract AntseedVerificationRewardsTest is Test {
         _at(EPOCH, 7 days - 1);
         audit.credit(EPOCH, carol, 1);
 
+        // At block 0 of E + 1: credits for E are closed, E is NOT claimable yet, and owner can forfeit carol!
         _at(EPOCH + 1, 0);
         vm.expectRevert(AntseedVerificationRewards.EpochClosed.selector);
         audit.credit(EPOCH, alice, 1);
-        assertTrue(fresh.isClaimable(EPOCH), "claimable at once");
-        vm.expectRevert(AntseedVerificationRewards.ForfeitWindowClosed.selector);
+        assertFalse(fresh.isClaimable(EPOCH), "held back for 1 full epoch");
         fresh.forfeitAuditorEpochCredits(address(audit), EPOCH, carol);
-        // 4,000 audit budget over 3 credits, each recipient capped at 20% of it (800).
+
+        // At E + 2: E is claimable and forfeit window is closed.
+        _at(EPOCH + 2, 0);
+        assertTrue(fresh.isClaimable(EPOCH), "claimable after 1-epoch holdback");
+        vm.expectRevert(AntseedVerificationRewards.ForfeitWindowClosed.selector);
+        fresh.forfeitAuditorEpochCredits(address(audit), EPOCH, alice);
+        // 4,000 audit budget over 2 remaining credits (alice), capped at 20% of it (800).
         assertEq(fresh.claimAuditorReward(address(audit), EPOCH, alice), 800e18);
         (uint256 burned, uint256 toReserve) = fresh.settleEpochRemainder(EPOCH);
         assertEq(burned + toReserve, 6_000e18, "the unshared 60%");
     }
 
-    /// @dev A one-day grace: credits for E arrive until a day into E + 1, and E is claimable from
-    ///      that very second, and stays so through E + 2.
+    /// @dev A one-day grace with the default 1-epoch delay: credits for E arrive until a day into
+    ///      E + 1, E stays held back for one full epoch after that (forfeit stays open), and turns
+    ///      claimable at E + 2 + 1 day.
     function test_window_subEpochGrace() public {
         (AntseedVerificationRewards fresh, CreditingAudit audit) = _freshRewards();
         vm.expectEmit(false, false, false, true, address(fresh));
@@ -385,11 +396,14 @@ contract AntseedVerificationRewardsTest is Test {
         _at(EPOCH + 1, 1 days);
         vm.expectRevert(AntseedVerificationRewards.EpochClosed.selector);
         audit.credit(EPOCH, bob, 1);
-        assertTrue(fresh.isClaimable(EPOCH), "claimable the second the window closes");
+        assertFalse(fresh.isClaimable(EPOCH), "still held back by 1-epoch claimDelayEpochs");
 
-        _at(EPOCH + 2, 0);
-        assertTrue(fresh.isClaimable(EPOCH), "stays claimable");
-        assertFalse(fresh.isClaimable(EPOCH + 1), "E + 1 has its own window");
+        _at(EPOCH + 2, 1 days - 1);
+        assertFalse(fresh.isClaimable(EPOCH), "still held back before E+2 grace ends");
+
+        _at(EPOCH + 2, 1 days);
+        assertTrue(fresh.isClaimable(EPOCH), "claimable one epoch after the credit window closed");
+        assertFalse(fresh.isClaimable(EPOCH + 1), "E + 1 has its own holdback");
     }
 
     /// @dev A full-epoch grace and one epoch of holdback: credits for E arrive through E + 1, the
@@ -416,7 +430,7 @@ contract AntseedVerificationRewardsTest is Test {
     function test_window_raisingNeverRelocks() public {
         (AntseedVerificationRewards fresh, CreditingAudit audit) = _freshRewards();
         audit.credit(EPOCH, alice, 1);
-        _at(EPOCH + 1, 0);
+        _at(EPOCH + 2, 0);
         assertTrue(fresh.isClaimable(EPOCH));
         fresh.setGraceSeconds(7 days);
         assertEq(fresh.highestClaimableEpochPlusOne(), EPOCH + 1);

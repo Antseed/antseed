@@ -247,7 +247,7 @@ async function setUpWorld(input: {
     V2_REWARDS_START_EPOCH: String(epoch),
     VERIFICATION_REGISTRY_GRACE_SECONDS: String(GRACE_SECONDS),
     VERIFICATION_REWARDS_GRACE_SECONDS: String(GRACE_SECONDS),
-    VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS: '0',
+    VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS: '1',
   })
   const at = (offset: number) => getCreateAddress({ from: deployer.address, nonce: nonce + offset })
   const addresses: VerificationV2Addresses = {
@@ -911,7 +911,7 @@ async function rewardsScenario(world: World): Promise<void> {
   const credited = await Promise.all([world.addresses.kbfAuditsV2, world.addresses.billingAudits].map((audit) => suite.rewards.recipientCredits(audit, epoch, payout)))
   assert.ok(credited.every((credits) => credits > 0n), `credits to the payout address: ${credited.join(', ')}`)
 
-  await warpTo(provider, Number(await suite.registry.epochStartTime(epoch + 1n)) + GRACE_SECONDS + 60)
+  await warpTo(provider, Number(await suite.registry.epochStartTime(epoch + 2n)) + GRACE_SECONDS + 60)
   assert.equal(await suite.rewards.isClaimable(epoch), true)
   const pending = await Promise.all([world.addresses.kbfAuditsV2, world.addresses.billingAudits].map((audit) => suite.rewards.pendingAuditorReward(audit, payout, epoch)))
   const due = pending.reduce((sum, entry) => sum + entry.reward, 0n)

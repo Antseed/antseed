@@ -28,8 +28,12 @@ import { VerificationLib } from "../lib/VerificationLib.sol";
 ///         higher level.
 ///
 ///         Reports and attestations are bound to the agent's owner when reported: once the agent
-///         changes hands, pending reports no longer count and a confirmed attestation gives nothing,
-///         so the new owner needs its own attestation.
+///         changes hands, pending attestations no longer count and a confirmed attestation gives
+///         nothing, so the new owner needs its own attestation. Revocations (`NONE`) bind to the
+///         unexpired stored attestation's owner when one exists (and otherwise to the current owner),
+///         so hopping the NFT across wallets cannot defeat quorum revocation while an attestation
+///         remains reclaimable, and a revocation prepared for a prior owner cannot revoke a new
+///         owner's attestation once replaced.
 ///
 ///         An attestation stays bound to the owner it was confirmed for, so an agent that goes from
 ///         `A` to `B` and back to `A` before `validUntilEpoch` gets `A`'s attestation back at once. If
@@ -180,8 +184,9 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
 
     /// @notice Reports the TEE level `agentId` proves in the current epoch; NONE (with no image)
     ///         reports that it no longer runs in a TEE. Reverts unless `expectedEpoch`,
-    ///         `expectedRound` and `expectedOwner` are `currentEpoch()`, `currentRound(agentId)` and
-    ///         the agent's owner now.
+    ///         `expectedRound` and `expectedOwner` match `currentEpoch()`, `currentRound(agentId)`
+    ///         and the target owner (the agent's current owner for attestations, or the unexpired
+    ///         stored attestation's owner for revocations when one exists).
     function submitTeeAttestation(
         uint256 expectedEpoch,
         uint256 expectedRound,
@@ -193,7 +198,8 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
     ) external {
         if (agentId == 0) revert VerificationLib.UnknownAgent();
         if (evidenceHash == bytes32(0)) revert InvalidValue();
-        if ((level == TeeLevel.NONE) != (imageDigest == bytes32(0))) revert InvalidValue();
+        bool revoke = level == TeeLevel.NONE;
+        if (revoke != (imageDigest == bytes32(0))) revert InvalidValue();
 
         uint256 epoch = currentEpoch();
         if (expectedEpoch != epoch) revert StaleEpoch();
@@ -201,16 +207,19 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
         address reporter = auditorRegistry.payoutOfAt(msg.sender, epoch);
         (bool known, address owner) = VerificationLib.agentOwner(identityRegistry, agentId);
         if (!known) revert VerificationLib.UnknownAgent();
-        if (owner != expectedOwner) revert StaleOwner();
-        if (owner == msg.sender || owner == reporter) revert VerificationLib.SelfAudit();
+        address targetOwner = revoke ? _revokeTargetOwner(agentId, epoch, owner) : owner;
+        if (targetOwner != expectedOwner) revert StaleOwner();
+        if (owner == msg.sender || owner == reporter || targetOwner == msg.sender || targetOwner == reporter) {
+            revert VerificationLib.SelfAudit();
+        }
 
         uint256 round = currentRound(agentId);
         if (expectedRound != round) revert StaleRound();
-        bytes32 position = _position(epoch, agentId, owner, round, level == TeeLevel.NONE);
+        bytes32 position = _position(epoch, agentId, targetOwner, round, revoke);
         if (_reportedBy[position][reporter]) revert AlreadyReported();
         _reportedBy[position][reporter] = true;
 
-        bytes32 key = reportKey(epoch, agentId, owner, level, imageDigest, round);
+        bytes32 key = reportKey(epoch, agentId, targetOwner, level, imageDigest, round);
         uint256 reports = ++reportCount[key];
         emit TeeAttestationSubmitted(
             epoch, agentId, msg.sender, reporter, round, level, imageDigest, evidenceHash, reports
@@ -218,7 +227,7 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
         if (reports < quorum || confirmed[key]) return;
         confirmed[key] = true;
 
-        if (level == TeeLevel.NONE) {
+        if (revoke) {
             delete _latest[agentId];
             revocationRound[agentId] += 1;
             emit TeeAttestationRevoked(epoch, agentId, evidenceHash);
@@ -276,11 +285,13 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
     }
 
     /// @notice Whether `reporter` (a payout address) already reported on `agentId` in the current
-    ///         epoch, under its current owner and round; false for an unknown agent.
+    ///         epoch, under its target owner and round; false for an unknown agent.
     function hasReported(uint256 agentId, bool revoke, address reporter) external view returns (bool) {
         (bool known, address owner) = VerificationLib.agentOwner(identityRegistry, agentId);
         if (!known) return false;
-        return _reportedBy[_position(currentEpoch(), agentId, owner, currentRound(agentId), revoke)][reporter];
+        uint256 epoch = currentEpoch();
+        address targetOwner = revoke ? _revokeTargetOwner(agentId, epoch, owner) : owner;
+        return _reportedBy[_position(epoch, agentId, targetOwner, currentRound(agentId), revoke)][reporter];
     }
 
     /// @notice The stored attestation, live or not; see `isTeeVerified`.
@@ -291,6 +302,14 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
     /// @notice Whether `agentId` has an unexpired attestation confirmed under its current owner.
     function isTeeVerified(uint256 agentId) external view returns (bool) {
         return _isLive(agentId, _latest[agentId]);
+    }
+
+    function _revokeTargetOwner(uint256 agentId, uint256 epoch, address currentOwner) private view returns (address) {
+        TeeAttestation memory latest = _latest[agentId];
+        if (latest.level != TeeLevel.NONE && epoch < latest.validUntilEpoch) {
+            return latest.owner;
+        }
+        return currentOwner;
     }
 
     function _isLive(uint256 agentId, TeeAttestation memory latest) private view returns (bool) {

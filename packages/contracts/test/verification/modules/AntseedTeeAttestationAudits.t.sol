@@ -424,23 +424,26 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertEq(_settledSellerBps(), 12_500);
     }
 
-    /// @dev Reports prepared for the old owner, an attestation or a revocation, revert once the agent
-    ///      changed hands before they mined, and record nothing.
+    /// @dev Attestations prepared for the old owner revert once the agent changed hands, while
+    ///      revocations target the unexpired stored attestation's owner (`sellerOwner`) until a new
+    ///      owner replaces it (H-3), after which stale revocations for `sellerOwner` revert `StaleOwner`.
     function test_inFlightReportsForTheOldOwnerRevert() public {
         _confirm(FULL);
         uint256 round = tee.currentRound(agentId);
         identity.setOwner(agentId, newOwner);
 
-        _submitFor(
-            auditors[2], EPOCH, round, sellerOwner, NONE, bytes32(0), AntseedTeeAttestationAudits.StaleOwner.selector
-        );
         _submitFor(auditors[2], EPOCH, round, sellerOwner, NODE, IMAGE, AntseedTeeAttestationAudits.StaleOwner.selector);
-        assertFalse(tee.hasReported(agentId, true, auditors[2]));
         assertFalse(tee.hasReported(agentId, false, auditors[2]));
         assertEq(tee.reportCount(tee.reportKey(EPOCH, agentId, sellerOwner, NODE, IMAGE, round)), 0);
-        assertEq(tee.reportCount(tee.reportKey(EPOCH, agentId, sellerOwner, NONE, bytes32(0), round)), 0);
+
+        // Before newOwner replaces _latest, a revocation targeting sellerOwner's unexpired attestation succeeds (1/2).
+        vm.prank(auditors[2]);
+        tee.submitTeeAttestation(EPOCH, round, agentId, sellerOwner, NONE, bytes32(0), EVIDENCE);
+        assertTrue(tee.hasReported(agentId, true, auditors[2]));
+        assertEq(tee.reportCount(tee.reportKey(EPOCH, agentId, sellerOwner, NONE, bytes32(0), round)), 1);
         assertEq(tee.revocationRound(agentId), 0);
 
+        // New owner confirms its own NODE attestation -> replaces _latest.owner with newOwner.
         vm.prank(auditors[2]);
         tee.submitTeeAttestation(EPOCH, round, agentId, newOwner, NODE, IMAGE, EVIDENCE);
         vm.prank(auditors[3]);
@@ -448,12 +451,50 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertTrue(tee.isTeeVerified(agentId), "reports naming the new owner confirm");
         assertEq(tee.latestAttestation(agentId).owner, newOwner);
 
+        // A stale revocation naming sellerOwner now reverts StaleOwner and cannot combine with auditors[2]'s old vote!
+        _submitFor(
+            auditors[3], EPOCH, round, sellerOwner, NONE, bytes32(0), AntseedTeeAttestationAudits.StaleOwner.selector
+        );
+        assertTrue(tee.isTeeVerified(agentId), "stale revocation for old owner cannot revoke new owner");
+
         vm.prank(auditors[0]);
         tee.submitTeeAttestation(EPOCH, round, agentId, newOwner, NONE, bytes32(0), EVIDENCE);
         vm.prank(auditors[1]);
         tee.submitTeeAttestation(EPOCH, round, agentId, newOwner, NONE, bytes32(0), EVIDENCE);
         assertFalse(tee.isTeeVerified(agentId), "revocations naming the new owner confirm");
         assertEq(tee.revocationRound(agentId), 1);
+    }
+
+    function test_h3_nftHoppingCannotDefeatRevocation() public {
+        _confirm(FULL);
+        assertEq(_settledSellerBps(), 12_500);
+        uint256 round = tee.currentRound(agentId);
+
+        // Seller shuts down TEE and hops NFT to wallet B1.
+        address hop1 = address(0xB001);
+        address hop2 = address(0xB002);
+        identity.setOwner(agentId, hop1);
+
+        // Auditor 0 submits revocation targeting sellerOwner's unexpired attestation.
+        vm.prank(auditors[0]);
+        tee.submitTeeAttestation(EPOCH, round, agentId, sellerOwner, NONE, bytes32(0), EVIDENCE);
+        assertTrue(tee.hasReported(agentId, true, auditors[0]));
+
+        // Seller hops NFT B1 -> B2 before Auditor 1 lands.
+        identity.setOwner(agentId, hop2);
+        assertTrue(tee.hasReported(agentId, true, auditors[0]), "revocation position survives NFT hop");
+
+        // Auditor 1 completes revocation quorum despite the NFT hop!
+        vm.prank(auditors[1]);
+        tee.submitTeeAttestation(EPOCH, round, agentId, sellerOwner, NONE, bytes32(0), EVIDENCE);
+        assertEq(tee.revocationRound(agentId), 1);
+        assertEq(uint8(tee.latestAttestation(agentId).level), uint8(NONE));
+
+        // Seller atomically reclaims B2 -> sellerOwner and calls syncActive -> bonus is permanently gone.
+        identity.setOwner(agentId, sellerOwner);
+        assertFalse(verificationRegistry.syncActive(SLOT, agentId));
+        assertEq(_bonus(), 0);
+        assertEq(_settledSellerBps(), BPS);
     }
 
     function test_staleOwnerForAStrangerReverts() public {

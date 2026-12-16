@@ -67,6 +67,7 @@ export const BILLING_AUDITS_ABI = [
   'event MaxCreditsPerModelPerEpochSet(uint32 maxCredits)',
   'event ModelCreditsPerAuditSet(bytes32 indexed modelHash, uint32 credits)',
   'event ReportParamsSet(uint8 requiredCleanReports, uint8 requiredUndeterminedReports, uint8 requiredFaultReports, uint8 faultReplacementReports, uint8 validityEpochs)',
+  'event SelfAuditSkipped(uint256 indexed agentId, bytes32 indexed modelHash)',
   'event ServiceBillingAudited(uint256 indexed agentId, bytes32 indexed serviceHash, address indexed auditor, bytes32 modelHash, uint8 verdict, uint16 faultFlags, uint256 round, uint256 reports, uint256 required)',
   'event UnknownAgentSkipped(uint256 indexed agentId, bytes32 indexed modelHash)',
   'event VerificationRegistrySet(address indexed verificationRegistry)',
@@ -77,7 +78,6 @@ export const BILLING_AUDITS_ABI = [
   'error InvalidUri()',
   'error InvalidValue()',
   'error NotAuditor()',
-  'error SelfAudit()',
   'error UnknownAgent()',
 ] as const;
 

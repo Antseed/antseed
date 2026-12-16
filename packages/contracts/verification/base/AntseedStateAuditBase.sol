@@ -9,15 +9,16 @@ import { AntseedVerificationModuleBase } from "./AntseedVerificationModuleBase.s
 ///         witness that lists a seller's buyers for a finished epoch. A state audit earns no auditor
 ///         credits and has no rewards contract.
 ///
-///         An audit is staged for (epoch, agent), fed with buyer chunks in strictly ascending buyer
-///         order (so no buyer counts twice, across any number of chunks), then finalized by the
-///         concrete module. Each witnessed buyer comes with the other agents it spends at, strictly
-///         ascending. Points of buyers missing from the witness count as unmatched, so leaving buyers
-///         out can only lower the matched share. Every parameter change bumps `paramsVersion`; an
-///         audit staged under older parameters, or under another verification registry, cannot
-///         finish. Buyer spend is compared in unweighted recognized points, never stake-weighted
-///         ones: weighted points scale with each seller's pool, so a large pool could otherwise make
-///         a buyer look diversified (or captive) at will.
+///         An audit is staged for (epoch, agent), fed with buyer chunks in ascending buyer order
+///         (repeating the current `lastBuyer` with non-empty strictly ascending `otherAgents` slices
+///         to accumulate arbitrarily many other agents for one buyer across chunks without double
+///         counting), then finalized by the concrete module. Each witnessed buyer comes with the
+///         other agents it spends at, strictly ascending. Points of buyers missing from the witness
+///         count as unmatched, so leaving buyers out can only lower the matched share. Every
+///         parameter change bumps `paramsVersion`; an audit staged under older parameters, or under
+///         another verification registry, cannot finish. Buyer spend is compared in unweighted
+///         recognized points, never stake-weighted ones: weighted points scale with each seller's
+///         pool, so a large pool could otherwise make a buyer look diversified (or captive) at will.
 abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
     uint256 public constant MAX_CHUNK_BUYERS = 64;
     uint256 public constant MAX_OTHER_AGENTS = 8;
@@ -38,6 +39,16 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
         address registryAtStage;
     }
 
+    /// @dev Per-submission cursor for the most recently witnessed buyer, allowing its `otherAgents`
+    ///      list to span arbitrarily many witness entries/chunks in strictly ascending order.
+    struct BuyerCursor {
+        bool matched;
+        uint256 buyerPoints;
+        uint256 totalPoints;
+        uint256 accumulated;
+        uint256 lastOther;
+    }
+
     uint8 public constant MAX_LOOKBACK_EPOCHS = 16;
 
     IAntseedUsageAccounting public immutable usageAccounting;
@@ -50,6 +61,7 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
     uint256 public standingMinEpochPoints = 100e6;
 
     mapping(bytes32 subId => Submission submission) internal _submissions;
+    mapping(bytes32 subId => BuyerCursor cursor) private _buyerCursor;
     // Established-seller lookups cached per submission: 1 = established, 2 = not.
     mapping(bytes32 subId => mapping(uint256 agentId => uint8 standing)) private _standing;
     uint256 public submissionNonce;
@@ -162,15 +174,17 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
     /// @dev Optional pre-staging check run after `epoch < currentEpoch()` and `agentId != 0`.
     function _beforeStageAudit(uint256, uint256) internal view virtual { }
 
-    /// @dev Whether the module's rule matches `buyer` (whose `buyerPoints` in `sub.epoch` at
-    ///      `sub.agentId` were already read from `usageAccounting`).
+    /// @dev Processes one slice of `others` for `buyer` (starting a new buyer when `isNew` is true,
+    ///      or continuing `cursor` for the current `lastBuyer` when `isNew` is false), updating
+    ///      `cursor.matched`, `cursor.accumulated` and `cursor.lastOther` in place.
     function _scoreBuyer(
         bytes32 subId,
         Submission storage sub,
+        BuyerCursor memory cursor,
         address buyer,
-        uint256 buyerPoints,
-        uint256[] calldata others
-    ) internal virtual returns (bool matched);
+        uint256[] calldata others,
+        bool isNew
+    ) internal virtual;
 
     // ═══════════════════════════════════════════════════════════════════
     //                        INTERNAL
@@ -209,25 +223,42 @@ abstract contract AntseedStateAuditBase is AntseedVerificationModuleBase {
         uint256 agentId = sub.agentId;
         uint256 maxOthers = _maxOtherAgents();
         address last = sub.lastBuyer;
+        BuyerCursor memory cursor = last == address(0) ? BuyerCursor(false, 0, 0, 0, 0) : _buyerCursor[subId];
+        uint256 newBuyers;
         uint256 matched;
         uint256 witnessed;
         for (uint256 i; i < count; ++i) {
             address buyer = buyers[i];
-            if (buyer <= last) revert BuyersNotAscending();
-            last = buyer;
+            if (buyer == address(0) || buyer < last) revert BuyersNotAscending();
             if (otherAgents[i].length > maxOthers) revert LengthMismatch();
-            uint256 buyerPoints = usageAccounting.buyerAgentEpochUsage(epoch, buyer, agentId).points;
-            if (buyerPoints == 0) revert BuyerNotActive(buyer);
-            witnessed += buyerPoints;
-            if (_scoreBuyer(subId, sub, buyer, buyerPoints, otherAgents[i])) {
-                matched += buyerPoints;
+            if (buyer == last) {
+                if (otherAgents[i].length == 0) revert BuyersNotAscending();
+                bool wasMatched = cursor.matched;
+                _scoreBuyer(subId, sub, cursor, buyer, otherAgents[i], false);
+                if (!wasMatched && cursor.matched) matched += cursor.buyerPoints;
+            } else {
+                last = buyer;
+                uint256 buyerPoints = usageAccounting.buyerAgentEpochUsage(epoch, buyer, agentId).points;
+                if (buyerPoints == 0) revert BuyerNotActive(buyer);
+                witnessed += buyerPoints;
+                newBuyers += 1;
+                cursor = BuyerCursor({
+                    matched: false,
+                    buyerPoints: buyerPoints,
+                    totalPoints: 0,
+                    accumulated: 0,
+                    lastOther: 0
+                });
+                _scoreBuyer(subId, sub, cursor, buyer, otherAgents[i], true);
+                if (cursor.matched) matched += buyerPoints;
             }
         }
         sub.lastBuyer = last;
-        sub.buyerCount += uint32(count);
+        sub.buyerCount += uint32(newBuyers);
         sub.matchedEpochPoints += matched;
         sub.witnessedEpochPoints += witnessed;
-        emit WitnessChunkAdded(subId, count, last);
+        _buyerCursor[subId] = cursor;
+        emit WitnessChunkAdded(subId, newBuyers, last);
     }
 
     /// @dev Opens the stager's submission and marks it finalized.

@@ -61,8 +61,9 @@ contract M005DeployVerificationModules is Script {
     uint8 public constant TEE_SLOT = 2;
     uint8 public constant BILLING_SLOT = 3;
 
-    /// @notice The verification registry's bonus cap (`MAX_GOOD_BONUS_BPS`) and both contracts' claim delay cap.
+    /// @notice The verification registry's bonus cap (`MAX_GOOD_BONUS_BPS`) and claim delay bounds.
     uint256 public constant MAX_BONUS_BPS = 10_000;
+    uint256 public constant MIN_CLAIM_DELAY_EPOCHS = 1;
     uint256 public constant MAX_CLAIM_DELAY_EPOCHS = 8;
 
     uint256 public constant DEFAULT_KBF_SHARE_BPS = 5_000;
@@ -412,7 +413,7 @@ contract M005DeployVerificationModules is Script {
         }
         if (config.rewardsClaimDelayEpochs != UNSET) {
             uint256 current = rewards.claimDelayEpochs();
-            if (current == 0 && config.rewardsClaimDelayEpochs != 0) {
+            if (current == rewards.MIN_CLAIM_DELAY_EPOCHS() && config.rewardsClaimDelayEpochs != current) {
                 rewards.setClaimDelayEpochs(uint8(config.rewardsClaimDelayEpochs));
             }
             _logTiming("rewards claim delay epochs", current, rewards.claimDelayEpochs());
@@ -688,8 +689,10 @@ contract M005DeployVerificationModules is Script {
             "M005: rewards grace above one epoch"
         );
         require(
-            config.rewardsClaimDelayEpochs == UNSET || config.rewardsClaimDelayEpochs <= MAX_CLAIM_DELAY_EPOCHS,
-            "M005: rewards claim delay above 8 epochs"
+            config.rewardsClaimDelayEpochs == UNSET
+                || (config.rewardsClaimDelayEpochs >= MIN_CLAIM_DELAY_EPOCHS
+                    && config.rewardsClaimDelayEpochs <= MAX_CLAIM_DELAY_EPOCHS),
+            "M005: rewards claim delay outside 1..8 epochs"
         );
         _validateGuardrails(config.kbfSlot);
         _validateGuardrails(config.captiveSlot);

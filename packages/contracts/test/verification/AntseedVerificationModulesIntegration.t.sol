@@ -207,6 +207,31 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         assertEq(b, (RAW * 9_600) / BPS, "the buyer is cut with the seller");
     }
 
+    function test_defaultUndeterminedCancelsAllBonusesAndClearsWithOneSame() public {
+        _attestFullStack();
+        // Even with zero KBF SAME verdicts, 2 UNDETERMINED reports mark KBF active and wipe Full TEE +25%.
+        _kbfReport(kbfAuditors[0], NOW_EPOCH, bytes32(uint256(2)), AntseedKbfAuditsV2.ModelVerdict.UNDETERMINED);
+        (uint256 s, uint256 b) = _settle(otherBuyer);
+        assertEq(s, (RAW * 12_500) / BPS, "one report is below quorum: Full TEE +25% still holds");
+
+        _kbfReport(kbfAuditors[1], NOW_EPOCH, bytes32(uint256(2)), AntseedKbfAuditsV2.ModelVerdict.UNDETERMINED);
+        (s, b) = _settle(otherBuyer);
+        assertEq(s, RAW, "live UNDETERMINED wipes Full TEE +25% bonus with 0% slash");
+        assertEq(b, RAW);
+
+        // Adding a SAME on service 1 still grants no bonus while service 2 is UNDETERMINED.
+        _kbfReport(kbfAuditors[0], NOW_EPOCH, bytes32(uint256(1)), AntseedKbfAuditsV2.ModelVerdict.SAME);
+        (s, b) = _settle(otherBuyer);
+        assertEq(s, RAW, "UNDETERMINED cancels both KBF SAME and Full TEE bonuses");
+        assertEq(b, RAW);
+
+        // One SAME report clears the unpenalized UNDETERMINED and restores Full TEE +25% and KBF SAME bonuses.
+        _kbfReport(kbfAuditors[0], NOW_EPOCH, bytes32(uint256(2)), AntseedKbfAuditsV2.ModelVerdict.SAME);
+        (s, b) = _settle(otherBuyer);
+        assertEq(s, (RAW * 12_900) / BPS, "one SAME clears UNDETERMINED: Full TEE +25% + 2 KBF SAME +4%");
+        assertEq(b, (RAW * 12_900) / BPS);
+    }
+
     function test_undeterminedPenaltyWipesTeeBonusAndCutsSettlements() public {
         _attestFullStack();
         kbf.setRequiredReports(AntseedKbfAuditsV2.ModelVerdict.UNDETERMINED, 2);
@@ -514,5 +539,79 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         vm.prank(anyone);
         vm.expectRevert(AntseedCaptiveBaseAudits.BelowMinCaptiveShare.selector);
         realCaptive.audit(NOW_EPOCH, agent2, _one(bCap), _noOthers(1));
+    }
+
+    /// @dev C-1 regression: sweeps gas limits across the former eth_estimateGas poison band on the
+    ///      full UsageAccounting -> PointsPolicyRegistry -> VerificationPointsPolicyV2 ->
+    ///      VerificationRegistry settlement path (plus ~35k gas payout work mimicking
+    ///      AntseedChannels._settleSpend). Every tx must either revert or record full verified points
+    ///      — NEVER succeed with 0 points (`PointsPolicyFailed`).
+    function test_c1_noGasStarvationPoisonBandInSettlement() public {
+        AntseedUsageAccounting realAccounting = new AntseedUsageAccounting(address(pools), address(this), address(gate));
+        realAccounting.setPointsPolicy(address(chain));
+        pools.setFlatStake(AGENT, 25_000e18);
+        _attestFullStack();
+        _kbfAudit(AntseedKbfAuditsV2.ModelVerdict.SAME);
+
+        C1SettleHarness harness = new C1SettleHarness(realAccounting);
+        realAccounting.setUsageRecorder(address(harness), true);
+
+        // Test both default (50_000) and MAX_MODULE_CALL_GAS (250_000), on both cold and warm settlements.
+        uint32[2] memory limits = [verificationRegistry.moduleCallGasLimit(), verificationRegistry.MAX_MODULE_CALL_GAS()];
+        address warmBuyer = _nextBuyer();
+        harness.settleLikeChannels(bytes32(uint256(1)), warmBuyer, seller, 1_000e6);
+        uint256 warmBase = realAccounting.buyerAgentEpochUsage(NOW_EPOCH, warmBuyer, AGENT).points;
+        assertEq(warmBase, 1_270e6);
+
+        for (uint256 m; m < limits.length; ++m) {
+            verificationRegistry.setModuleCallGasLimit(limits[m]);
+            for (uint256 warm; warm < 2; ++warm) {
+                bool sawRevert;
+                bool sawFullSuccess;
+                uint256 maxGas = warm == 0 ? 550_000 : 420_000;
+                for (uint256 gasLimit = 30_000; gasLimit <= maxGas; gasLimit += 4_000) {
+                    uint256 snap = vm.snapshotState();
+                    address b = warm == 0 ? _nextBuyer() : warmBuyer;
+                    uint256 expected = warm == 0 ? 1_270e6 : warmBase + 1_270e6;
+                    (bool ok,) = address(harness).call{ gas: gasLimit }(
+                        abi.encodeCall(harness.settleLikeChannels, (bytes32(gasLimit), b, seller, 1_000e6))
+                    );
+                    if (!ok) {
+                        sawRevert = true;
+                    } else {
+                        uint256 recorded = realAccounting.buyerAgentEpochUsage(NOW_EPOCH, b, AGENT).points;
+                        assertEq(
+                            recorded,
+                            expected,
+                            "C-1 poison band: settle succeeded with zeroed points instead of reverting OOG"
+                        );
+                        sawFullSuccess = true;
+                    }
+                    vm.revertToState(snap);
+                }
+                assertTrue(sawRevert, "low gas must revert");
+                assertTrue(sawFullSuccess, "sufficient gas must succeed with verified points");
+            }
+        }
+    }
+}
+
+/// @dev Mimics AntseedChannels._settleSpend: accrues usage through UsageAccounting, then executes
+///      ~35k gas of state writes representing Deposits.chargeAndCreditPayouts.
+contract C1SettleHarness {
+    AntseedUsageAccounting public immutable accounting;
+    mapping(uint256 => uint256) private _payoutSink;
+    uint256 private _seq;
+
+    constructor(AntseedUsageAccounting accounting_) {
+        accounting = accounting_;
+    }
+
+    function settleLikeChannels(bytes32 channelId, address buyer, address seller, uint256 amount) external {
+        accounting.accruePoints(channelId, buyer, seller, amount);
+        // ~40k gas (2 cold SSTOREs), modeling AntseedDeposits.chargeAndCreditPayouts after accrual.
+        uint256 s = ++_seq;
+        _payoutSink[s] = amount;
+        _payoutSink[s + 1_000_000] = amount;
     }
 }

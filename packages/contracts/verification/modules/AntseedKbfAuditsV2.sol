@@ -29,8 +29,8 @@ library ModelCheckCodes {
 ///
 ///         Verdicts and submission rules follow `AntseedKbfAudits`: any auditor holding `ROLE_KBF`
 ///         may submit one model's sorted (agent, service) results for the current epoch. Unknown
-///         agents are skipped; an auditor never audits an agent owned by itself or by its payout
-///         recipient (`payoutOfAt`).
+///         agents and agents owned by the auditor or its payout recipient (`payoutOfAt`) are
+///         skipped without reverting the batch.
 ///
 ///         Checks: a DIFF names the model tests that flagged it (`checks`, bits of `ModelCheckCodes`), and
 ///         only enabled ones (`enabledChecks`; the questions, the tokenizer and randomness from deployment).
@@ -44,8 +44,8 @@ library ModelCheckCodes {
 ///         first DIFF moves the round, so a later check needs two fresh reports in the new round, even
 ///         when the reports that confirmed the first check named it too. SAME and
 ///         UNDETERMINED are recorded once `requiredReports[verdict]` auditors report them (defaults: SAME 1,
-///         DIFF 2, UNDETERMINED 1). Replacing a live DIFF needs at least `diffReplacementReports` reports
-///         (default 1). A later report replaces the auditor's earlier one; a repeated report adds no
+///         DIFF 2, UNDETERMINED 2). Replacing a live DIFF requires `diffReplacementReports` (default 2)
+///         `SAME` reports: an inconclusive `UNDETERMINED` never clears a live `DIFF`. A later report replaces the auditor's earlier one; a repeated report adds no
 ///         support, so it records again only when one report is enough. A round moves whenever the
 ///         service's DIFF state moves, the owner clears it or changes a check, or any auditor loses a role
 ///         (`revocationNonce`). SAME and DIFF are counted per expiry epoch, so an agent's status sums
@@ -58,13 +58,14 @@ library ModelCheckCodes {
 ///         credited audits per auditor, model and epoch (default 1). A rewards contract that refuses
 ///         never blocks a verdict.
 ///
-///         Effects: live DIFFs cut the seller by `diff^2 * penaltyBpsPerDiffSq` and live
-///         UNDETERMINEDs cut the seller by `undetermined^2 * penaltyBpsPerUndeterminedSq` (0 by
-///         default, leaving UNDETERMINED neutral). When any DIFF is live or the UNDETERMINED
-///         penalty is non-zero, the combined cut is clamped at 10,000 bps, buyers take
-///         `buyerPenaltyShareBps` of it (all of it by default), and a fault is flagged (wiping
-///         bonuses). Otherwise live SAMEs give the seller and buyers
-///         `min(same * bonusBpsPerSame, maxBonusBps)`.
+///         Effects: live DIFFs and live UNDETERMINEDs always flag a fault (clearing all bonuses
+///         across modules) and cut the seller using a monotonic shared-base quadratic curve
+///         (`penaltyBpsPerUndeterminedSq == 0` by default, so UNDETERMINED clears all bonuses with
+///         no slash while DIFFs cut `diff^2 * penaltyBpsPerDiffSq`; setting
+///         `penaltyBpsPerUndeterminedSq > 0` adds a quadratic slash on UNDETERMINED too). The
+///         combined cut is clamped at 10,000 bps and buyers take `buyerPenaltyShareBps` of it (all
+///         of it by default). When no DIFF or UNDETERMINED is live, live SAMEs give the seller and
+///         buyers `min(same * bonusBpsPerSame, maxBonusBps)`.
 contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     uint256 public constant MAX_RESULTS_PER_AUDIT = 256;
     uint256 public constant MAX_EVIDENCE_URI_BYTES = 256;
@@ -120,7 +121,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
 
     // ── reports ──
     mapping(ModelVerdict verdict => uint8 reports) public requiredReports;
-    uint8 public diffReplacementReports = 1;
+    uint8 public diffReplacementReports = 2;
     uint8 public validityEpochs = 2;
 
     // ── credits ──
@@ -135,7 +136,8 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     uint16 public maxBonusBps = 5_000;
     uint16 public penaltyBpsPerDiffSq = 400;
     uint16 public buyerPenaltyShareBps = 10_000;
-    /// @notice Quadratic penalty per live UNDETERMINED service; 0 (default) leaves UNDETERMINED neutral.
+    /// @notice Quadratic penalty per live UNDETERMINED service; 0 (default) applies no slash while
+    ///         still clearing all bonuses via `FLAG_FAULT`.
     uint16 public penaltyBpsPerUndeterminedSq;
 
     // Per report key (epoch, agent, service, model, round): reports per verdict and each auditor's report.
@@ -193,6 +195,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         uint256 indexed epoch, address indexed recipient, bytes32 indexed modelHash, uint256 requested, uint256 credited
     );
     event UnknownAgentSkipped(uint256 indexed agentId, bytes32 indexed modelHash);
+    event SelfAuditSkipped(uint256 indexed agentId, bytes32 indexed modelHash);
     event ModelServiceStatusChanged(
         uint256 indexed agentId,
         bytes32 indexed serviceHash,
@@ -228,7 +231,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         requiredRole = IAntseedAuditorRegistry(auditorRegistry_).ROLE_KBF();
         requiredReports[ModelVerdict.SAME] = 1;
         requiredReports[ModelVerdict.DIFF] = 2;
-        requiredReports[ModelVerdict.UNDETERMINED] = 1;
+        requiredReports[ModelVerdict.UNDETERMINED] = 2;
         enabledChecks =
             ModelCheckCodes.DIFF_QUESTIONS | ModelCheckCodes.DIFF_TOKENIZER | ModelCheckCodes.DIFF_RANDOMNESS;
     }
@@ -250,7 +253,10 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     }
 
     function setRequiredReports(ModelVerdict verdict, uint8 reports) external onlyOwner {
-        if (verdict == ModelVerdict.NONE || reports == 0) revert InvalidValue();
+        if (
+            verdict == ModelVerdict.NONE || reports == 0
+                || (verdict == ModelVerdict.UNDETERMINED && reports < 2 && penaltyBpsPerUndeterminedSq != 0)
+        ) revert InvalidValue();
         requiredReports[verdict] = reports;
         emit RequiredReportsSet(verdict, reports);
     }
@@ -267,8 +273,9 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         emit ValidityEpochsSet(epochs);
     }
 
+    /// @notice Default credits per audit when `modelCreditsPerAudit[modelHash]` is 0. Setting 0
+    ///         limits credits to explicitly configured `modelCreditsPerAudit` entries.
     function setCreditsPerAudit(uint32 credits) external onlyOwner {
-        if (credits == 0) revert InvalidValue();
         creditsPerAudit = credits;
         emit CreditsPerAuditSet(credits);
     }
@@ -311,7 +318,10 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     ///         once; if raised from 0 while agents already hold live UNDETERMINED verdicts without an
     ///         active registry bit, call `verificationRegistry.syncActive(slot, agentId)`.
     function setUndeterminedPenalty(uint16 penaltyBpsPerUndeterminedSq_) external onlyOwner {
-        if (penaltyBpsPerUndeterminedSq_ > BPS) revert InvalidValue();
+        if (
+            penaltyBpsPerUndeterminedSq_ > BPS
+                || (penaltyBpsPerUndeterminedSq_ != 0 && requiredReports[ModelVerdict.UNDETERMINED] < 2)
+        ) revert InvalidValue();
         penaltyBpsPerUndeterminedSq = penaltyBpsPerUndeterminedSq_;
         emit UndeterminedPenaltySet(penaltyBpsPerUndeterminedSq_);
     }
@@ -392,9 +402,20 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         uint256 epoch = currentEpoch();
         if (last <= epoch) return VerificationEffects.neutral();
         (uint32 same, uint32 diff, uint32 undetermined) = _modelCountsAt(agentId, epoch);
-        uint256 diffPenalty = uint256(diff) * diff * penaltyBpsPerDiffSq;
-        uint256 undetPenalty = uint256(undetermined) * undetermined * penaltyBpsPerUndeterminedSq;
-        if (diff != 0 || undetPenalty != 0) return _penaltyEffect(diffPenalty + undetPenalty);
+        uint256 pDiff = penaltyBpsPerDiffSq;
+        uint256 pUndet = penaltyBpsPerUndeterminedSq;
+        if (diff != 0 || undetermined != 0) {
+            uint256 total = uint256(diff) + undetermined;
+            uint256 penalty;
+            if (pUndet == 0) {
+                penalty = uint256(diff) * diff * pDiff;
+            } else if (pDiff >= pUndet) {
+                penalty = total * total * pUndet + uint256(diff) * diff * (pDiff - pUndet);
+            } else {
+                penalty = total * total * pDiff + uint256(undetermined) * undetermined * (pUndet - pDiff);
+            }
+            return _penaltyEffect(penalty);
+        }
         uint256 bonus = uint256(same) * bonusBpsPerSame;
         uint256 maxBonus = maxBonusBps;
         return VerificationEffects.symmetricBonus(uint16(bonus > maxBonus ? maxBonus : bonus));
@@ -471,7 +492,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     function isModelVerified(uint256 agentId) external view returns (bool) {
         if (_lastModelExpiry[agentId] == 0) return false;
         (uint32 same, uint32 diff, uint32 undetermined) = _modelCountsAt(agentId, currentEpoch());
-        return same > 0 && diff == 0 && (penaltyBpsPerUndeterminedSq == 0 || undetermined == 0);
+        return same > 0 && diff == 0 && undetermined == 0;
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -498,7 +519,10 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
             emit UnknownAgentSkipped(agentId, modelHash);
             return (true, false);
         }
-        if (owner == msg.sender || owner == payout) revert VerificationLib.SelfAudit();
+        if (owner == msg.sender || owner == payout) {
+            emit SelfAuditSkipped(agentId, modelHash);
+            return (true, false);
+        }
         staked = VerificationLib.poolWeight(sellerPools, agentId, epoch) != 0;
     }
 
@@ -573,8 +597,8 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         }
     }
 
-    /// @dev Auditors `verdict` needs; replacing a live DIFF (or a live penalized UNDETERMINED)
-    ///      takes at least `diffReplacementReports`.
+    /// @dev Auditors `verdict` needs; clearing a live DIFF (or a live penalized UNDETERMINED) with
+    ///      SAME takes at least `diffReplacementReports`.
     function _requiredFor(ModelVerdict verdict, uint256 agentId, bytes32 serviceHash, uint256 epoch)
         private
         view
@@ -582,10 +606,9 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     {
         required = requiredReports[verdict];
         ModelVerdict live = _liveModel(_services[agentId][serviceHash], epoch);
-        bool replacingPenalty = (verdict != ModelVerdict.DIFF && live == ModelVerdict.DIFF)
-            || (penaltyBpsPerUndeterminedSq != 0
-                && verdict != ModelVerdict.UNDETERMINED
-                && live == ModelVerdict.UNDETERMINED);
+        bool replacingPenalty = verdict == ModelVerdict.SAME
+            && (live == ModelVerdict.DIFF
+                || (penaltyBpsPerUndeterminedSq != 0 && live == ModelVerdict.UNDETERMINED));
         if (replacingPenalty && diffReplacementReports > required) required = diffReplacementReports;
     }
 
@@ -595,6 +618,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     function _creditAudit(uint256 epoch, bytes32 modelHash, address payout) private {
         if (creditedAudits[epoch][msg.sender][modelHash] >= maxCreditsPerModelPerEpoch) return;
         uint256 requested = creditsFor(modelHash);
+        if (requested == 0) return;
         uint256 credited;
         try rewards.credit(epoch, payout, requested) returns (uint256 granted) {
             credited = granted;
@@ -617,6 +641,8 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         uint256 epoch
     ) private {
         ModelServiceStatus storage service = _services[agentId][serviceHash];
+        // An inconclusive UNDETERMINED verdict can never clear a live DIFF (even across a model change).
+        if (verdict == ModelVerdict.UNDETERMINED && _liveModel(service, epoch) == ModelVerdict.DIFF) return;
         if (service.modelHash != modelHash) {
             if (service.modelHash != bytes32(0)) _resetService(agentId, serviceHash, service, epoch);
             service.modelHash = modelHash;
@@ -632,6 +658,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
             service.verdict == verdict && service.epoch == epoch && service.validUntilEpoch == validUntilEpoch
                 && service.diffChecks == diffChecks
         ) return;
+        uint64 previousEpoch = service.epoch;
         uint64 previousValidUntil = service.validUntilEpoch;
         uint16 previousChecks = service.diffChecks;
         _recount(agentId, service, verdict, validUntilEpoch);
@@ -640,7 +667,9 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         service.validUntilEpoch = validUntilEpoch;
         service.diffChecks = diffChecks;
         if (previous != verdict) service.updatedAt = uint64(block.timestamp);
-        else if (previousValidUntil == validUntilEpoch && previousChecks == diffChecks) return;
+        else if (previousEpoch == epoch && previousValidUntil == validUntilEpoch && previousChecks == diffChecks) {
+            return;
+        }
         _emitModelChange(agentId, serviceHash, service, previous, epoch);
     }
 
@@ -655,9 +684,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         if (verdict == ModelVerdict.SAME) counts.same += 1;
         else if (verdict == ModelVerdict.DIFF) counts.diff += 1;
         else counts.undetermined += 1;
-        if (verdict != ModelVerdict.UNDETERMINED || penaltyBpsPerUndeterminedSq != 0) {
-            verificationRegistry.markActive(agentId);
-        }
+        verificationRegistry.markActive(agentId);
     }
 
     function _penaltyEffect(uint256 penalty) private view returns (Effect memory) {
@@ -724,13 +751,11 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         uint256 epoch
     ) private {
         // Counted for audit writes and owner clears alike, so report rounds start over whenever the
-        // service's DIFF (or penalized UNDETERMINED) state moves, whoever moved it.
+        // service's DIFF or UNDETERMINED state enters, exits, extends across epochs or adds
+        // confirmed checks, whoever moved it.
         ModelVerdict current = service.verdict;
-        bool penaltyMoved = previous != current
-            && (previous == ModelVerdict.DIFF
-                || current == ModelVerdict.DIFF
-                || (penaltyBpsPerUndeterminedSq != 0
-                    && (previous == ModelVerdict.UNDETERMINED || current == ModelVerdict.UNDETERMINED)));
+        bool penaltyMoved = previous == ModelVerdict.DIFF || current == ModelVerdict.DIFF
+            || previous == ModelVerdict.UNDETERMINED || current == ModelVerdict.UNDETERMINED;
         if (penaltyMoved) {
             _diffChanges[agentId][serviceHash] += 1;
         }

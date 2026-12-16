@@ -25,11 +25,12 @@ import { IAntseedVerificationRewards } from "../interfaces/IAntseedVerificationR
 ///         `PRO_RATA` claims follow `AntseedVerificationResults`: `gross = auditBudget * credits /
 ///         totalCredits`, the recipient receives up to the share cap and the rest is minted to the
 ///         emissions reserve in the same claim. `BOUNTY` claims pay the awarded amount. By default
-///         (no grace, no delay) credits for epoch `e` arrive only during `e`, and `e` is claimable
-///         from the first second of `e + 1`. `graceSeconds` keeps credits for `e` open that long
-///         into `e + 1` and holds `e` back until then; `claimDelayEpochs` holds it back that many
-///         more epochs, while the owner can still forfeit. Bounties arrive until `e` is claimable.
-///         Raising either setting never locks an epoch that was claimable.
+///         (no grace, 1-epoch claim delay) credits for epoch `e` arrive only during `e`, and `e` is
+///         held back through `e + 1` so the owner can forfeit misconduct before `e` turns claimable
+///         at `e + 2`. `graceSeconds` keeps credits for `e` open that long into `e + 1` and holds
+///         `e` back until then; `claimDelayEpochs` (1 to 8) holds it back that many more epochs.
+///         Bounties arrive until `e` is claimable. Raising either setting never locks an epoch that
+///         was claimable.
 ///
 ///         Nothing before `firstEpoch` (the epoch after the one it was deployed in, the first with a
 ///         share) is ever credited, awarded or settled here, so a gate minter id that paid another
@@ -44,7 +45,7 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     uint256 public constant BPS = 10_000;
     uint256 public constant MAX_AUDITS = 32;
     uint256 public constant MAX_BATCH_CLAIMS = 64;
-    uint8 public constant MIN_CLAIM_DELAY_EPOCHS = 0;
+    uint8 public constant MIN_CLAIM_DELAY_EPOCHS = 1;
     uint8 public constant MAX_CLAIM_DELAY_EPOCHS = 8;
     uint16 public constant DEFAULT_MAX_AUDITOR_SHARE_BPS = 2_000;
     uint32 public constant DEFAULT_MAX_CREDITS_PER_AUDITOR_PER_EPOCH = 100;
@@ -66,7 +67,7 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     ///         the first any audit share can apply to.
     uint256 public immutable firstEpoch;
 
-    uint8 public override claimDelayEpochs;
+    uint8 public override claimDelayEpochs = 1;
     /// @notice How long into epoch `e + 1` credits for `e` may still arrive (0 to `epochDuration`).
     uint32 public override graceSeconds;
     /// @notice Every epoch below this stays claimable, whatever `claimDelayEpochs` becomes.
@@ -175,7 +176,7 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
         emit MaxCreditsPerAuditorPerEpochSet(audit, maxCredits);
     }
 
-    /// @notice Whole epochs of holdback after the credit window, 0 to 8. Raising it never locks an
+    /// @notice Whole epochs of holdback after the credit window, 1 to 8. Raising it never locks an
     ///         epoch that is already claimable.
     function setClaimDelayEpochs(uint8 epochs) external onlyOwner {
         if (epochs < MIN_CLAIM_DELAY_EPOCHS || epochs > MAX_CLAIM_DELAY_EPOCHS) revert InvalidValue();

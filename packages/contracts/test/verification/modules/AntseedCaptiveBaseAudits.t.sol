@@ -520,18 +520,136 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
     }
 
     function test_finalRecordNeverReplaced() public {
-        _confirmHit(AUDITED - 1);
-        _confirmHit(AUDITED);
-        _enterEpoch(NOW_EPOCH + 1, 0);
-        _confirmHit(AUDITED - 2);
+        // H-1: Captive Base is strictly prospective; reverse-chronological self-auditing cannot lock
+        // Tier 1 even when `claimableAt(epoch)` is true (e.g., default `graceSeconds == 0`).
+        verificationRegistry.setGraceSeconds(0);
+        assertTrue(verificationRegistry.claimableAt(AUDITED));
 
-        (, bool recorded) = audits.reevaluate(AUDITED, AGENT);
-        assertFalse(recorded, "the epoch is final");
+        // Attacker self-audits in reverse chronological order: AUDITED, then AUDITED - 1, then AUDITED - 2.
+        assertEq(_confirmHit(AUDITED).tier, 1);
+        assertEq(_confirmHit(AUDITED - 1).tier, 1);
+        assertEq(_confirmHit(AUDITED - 2).tier, 1);
+        assertEq(_effect().sellerCapBps, 5_000, "stuck at tier 1 before reevaluate");
 
-        // Even after a params bump, re-auditing a final epoch never replaces its record.
+        // Anyone can reevaluate within windowEpochs to upgrade to Tier 2 and Tier 3 (51-epoch ban).
+        vm.prank(anyone);
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory r2, bool rec2) = audits.reevaluate(AUDITED - 1, AGENT);
+        assertTrue(rec2);
+        assertEq(r2.tier, 2);
+        assertEq(r2.sellerCapBps, 2_500);
+        assertEq(_effect().sellerCapBps, 2_500);
+
+        vm.prank(anyone);
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory r3, bool rec3) = audits.reevaluate(AUDITED, AGENT);
+        assertTrue(rec3);
+        assertEq(r3.tier, 3);
+        assertEq(r3.sellerCapBps, 0);
+        assertEq(r3.validUntilEpoch, AUDITED + 51);
+        assertEq(_effect().sellerCapBps, 0);
+
+        // Once AUDITED ages past windowEpochs, reevaluate stops updating it.
+        _enterEpoch(AUDITED + 5, 0);
+        (, bool recordedOld) = audits.reevaluate(AUDITED, AGENT);
+        assertFalse(recordedOld, "outside windowEpochs");
+
+        // A params bump never downgrades an already-confirmed hit.
         audits.setParams(_defaultParams());
-        _confirmHit(AUDITED);
-        assertEq(audits.recordAt(AUDITED, AGENT).sellerCapBps, 2_500);
+        assertEq(audits.recordAt(AUDITED, AGENT).tier, 3);
+        assertEq(_effect().sellerCapBps, 0, "confirmed Tier 3 ban survives setParams");
+    }
+
+    function test_h2_shorterHigherTierExpiryPreservesLongerLowerTierPenalty() public {
+        // Tier 1 at AUDITED - 1, Tier 2 at AUDITED (cap 25%, validUntil AUDITED + 8).
+        _confirmHit(AUDITED - 1);
+        AntseedCaptiveBaseAudits.CaptiveRecord memory tier2 = _confirmHit(AUDITED);
+        assertEq(tier2.tier, 2);
+        assertEq(tier2.validUntilEpoch, AUDITED + 8);
+
+        // Stay clean for 3 epochs (AUDITED + 1..3), then wash again in AUDITED + 4 -> fresh Tier 1
+        // (cap 50%, validUntil AUDITED + 12, outliving the Tier 2 ban by 4 epochs).
+        _enterEpoch(AUDITED + 5, 1_000);
+        AntseedCaptiveBaseAudits.CaptiveRecord memory tier1 = _confirmHit(AUDITED + 4);
+        assertEq(tier1.tier, 1);
+        assertEq(tier1.validUntilEpoch, AUDITED + 12);
+
+        // While Tier 2 is still live (AUDITED + 5..7), Tier 2's stricter 25% cap applies.
+        assertEq(_effect().sellerCapBps, 2_500);
+        assertEq(audits.latestPenalty(AGENT).auditedEpoch, AUDITED);
+
+        // At AUDITED + 8..11, Tier 2 has expired, but Tier 1's 50% cap MUST remain active (not dropped!).
+        _enterEpoch(AUDITED + 8, 0);
+        assertEq(_effect().sellerCapBps, 5_000, "Tier 1 takes over when shorter Tier 2 expires");
+        assertEq(_effect().buyerCapBps, 5_000);
+        assertEq(audits.latestPenalty(AGENT).auditedEpoch, AUDITED + 4);
+        assertFalse(verificationRegistry.pruneInactive(SLOT, AGENT), "still penalized, cannot prune");
+
+        _enterEpoch(AUDITED + 11, 0);
+        assertEq(_effect().sellerCapBps, 5_000, "still capped on final active epoch of Tier 1");
+
+        // At AUDITED + 12, both have expired -> neutral and prunable.
+        _enterEpoch(AUDITED + 12, 0);
+        assertEq(_effect().sellerCapBps, BPS);
+        assertTrue(verificationRegistry.pruneInactive(SLOT, AGENT));
+    }
+
+    function test_h4_multiChunkBadAgentsCatches100SybilSpray() public {
+        // Attacker routes 80% to AGENT ($8,000) and splits 20% ($2,000) evenly across 100 unstaked sybils ($20 each).
+        accounting.setAgentEpochPoints(AUDITED, AGENT, 8_000e6);
+        address buyer = _nextBuyer();
+        accounting.setBuyerEpochPoints(AUDITED, buyer, AGENT, 8_000e6);
+        for (uint256 k; k < 100; ++k) {
+            accounting.setBuyerEpochPoints(AUDITED, buyer, 2_000 + k, 20e6);
+        }
+
+        // Duplicate buyer with empty badAgents still reverts BuyersNotAscending.
+        vm.startPrank(anyone);
+        bytes32 badSub = audits.stageAudit(AUDITED, AGENT);
+        address[] memory dup = new address[](2);
+        dup[0] = buyer;
+        dup[1] = buyer;
+        vm.expectRevert(AntseedStateAuditBase.BuyersNotAscending.selector);
+        audits.addWitnessChunk(badSub, dup, _noOthers(2));
+
+        // Non-ascending badAgents across continuation chunks reverts OtherAgentsNotAscending.
+        bytes32 subId = audits.stageAudit(AUDITED, AGENT);
+        uint256[][] memory chunk1 = new uint256[][](1);
+        chunk1[0] = new uint256[](32);
+        for (uint256 k; k < 32; ++k) chunk1[0][k] = 2_000 + k;
+        audits.addWitnessChunk(subId, _one(buyer), chunk1);
+
+        uint256[][] memory overlap = new uint256[][](1);
+        overlap[0] = new uint256[](1);
+        overlap[0][0] = 2_031; // same as last of chunk1
+        vm.expectRevert(AntseedStateAuditBase.OtherAgentsNotAscending.selector);
+        audits.addWitnessChunk(subId, _one(buyer), overlap);
+
+        // Feed remaining 68 bad agents across 3 continuation chunks (32 + 32 + 4).
+        uint256[][] memory chunk2 = new uint256[][](1);
+        chunk2[0] = new uint256[](32);
+        for (uint256 k; k < 32; ++k) chunk2[0][k] = 2_032 + k;
+        audits.addWitnessChunk(subId, _one(buyer), chunk2);
+
+        uint256[][] memory chunk3 = new uint256[][](1);
+        chunk3[0] = new uint256[](32);
+        for (uint256 k; k < 32; ++k) chunk3[0][k] = 2_064 + k;
+        audits.addWitnessChunk(subId, _one(buyer), chunk3);
+
+        uint256[][] memory chunk4 = new uint256[][](1);
+        chunk4[0] = new uint256[](4);
+        for (uint256 k; k < 4; ++k) chunk4[0][k] = 2_096 + k;
+        audits.addWitnessChunk(subId, _one(buyer), chunk4);
+
+        AntseedStateAuditBase.Submission memory sub = audits.submission(subId);
+        assertEq(sub.buyerCount, 1, "buyer counted once across continuation chunks");
+        assertEq(sub.witnessedEpochPoints, 8_000e6, "witnessed points counted once");
+        assertEq(sub.matchedEpochPoints, 8_000e6, "matched points counted once");
+
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory record, bool recorded) = audits.finalizeAudit(subId);
+        vm.stopPrank();
+        assertTrue(recorded);
+        assertEq(record.tier, 1);
+        assertEq(record.captiveShareBps, BPS);
+        assertEq(_effect().sellerCapBps, 5_000);
     }
 
     function test_clearRecordDeletesAndBlocksResubmission() public {
@@ -615,8 +733,8 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         assertEq(_effect().sellerCapBps, BPS);
     }
 
-    /// @dev A record under older parameters no longer counts, so a re-audit of a not yet final epoch
-    ///      under the new parameters replaces it, whatever its tier.
+    /// @dev H-6: Parameter updates never pardon confirmed live bans or wipe strike history, and
+    ///      clearing an older-version record does not block auditing under the new version.
     function test_paramsBumpReauditsUnderTheNewRules() public {
         _confirmHit(AUDITED - 2);
         _confirmHit(AUDITED - 1);
@@ -624,14 +742,170 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         assertEq(r.tier, 3);
 
         audits.setStandingParams(25_000e18, 4, 3, 100e6);
-        assertEq(_effect().sellerCapBps, BPS, "the old-version record stops counting");
+        assertEq(_effect().sellerCapBps, 0, "live Tier 3 ban stays frozen across parameter updates");
+        assertEq(audits.hitsInWindow(AUDITED, AGENT, 4), 3, "rolling strike history stays intact");
+
+        // Owner clearing an old-version hit does NOT block re-auditing under the new paramsVersion.
+        audits.clearRecord(AUDITED, AGENT);
+        assertEq(audits.clearedVersion(AUDITED, AGENT), 0, "clearing an old-version record leaves new version open");
+        assertEq(_effect().sellerCapBps, 2_500, "earlier Tier 2 ban remains live");
 
         address buyer = _captiveBuyer(AUDITED, AGENT, DEFAULT_EPOCH_POINTS);
         vm.prank(anyone);
         (, bool recorded) = audits.audit(AUDITED, AGENT, _one(buyer), _noOthers(1));
         assertTrue(recorded);
-        assertEq(audits.recordAt(AUDITED, AGENT).tier, 1, "one hit under the new rules");
+        assertEq(audits.recordAt(AUDITED, AGENT).tier, 3, "counts earlier hits in the rolling window");
+        assertEq(_effect().sellerCapBps, 0);
+    }
+
+    /// @dev REG-1: `reevaluate` refuses to escalate hits recorded under an older `paramsVersion`;
+    ///      upgrading across parameter changes requires a fresh `audit()` proving the new rules.
+    function test_reg1_reevaluateRejectsOldParamsVersion() public {
+        // Under version 1, allow a 75%-captive hit (minCaptiveShareBps = 7_000).
+        AntseedCaptiveBaseAudits.CaptiveParams memory p1 = _defaultParams();
+        p1.minCaptiveShareBps = 7_000;
+        audits.setParams(p1);
+
+        accounting.setAgentEpochPoints(AUDITED, AGENT, 10_000e6);
+        address[] memory buyers = new address[](2);
+        buyers[0] = _captiveBuyer(AUDITED, AGENT, 7_500e6);
+        buyers[1] = _diversifiedBuyer(AUDITED, AGENT, 2_500e6, 2_500e6, 2_500e6, 0);
+        vm.prank(anyone);
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory r1, bool rec1) =
+            audits.audit(AUDITED, AGENT, buyers, _noOthers(2));
+        assertTrue(rec1);
+        assertEq(r1.tier, 1);
+
+        // Governance raises minCaptiveShareBps to 95% and makes 1 hit a 51-epoch Tier-3 ban.
+        AntseedCaptiveBaseAudits.CaptiveParams memory p2 = _defaultParams();
+        p2.minCaptiveShareBps = 9_500;
+        p2.tier1Hits = 1;
+        p2.tier2Hits = 1;
+        p2.tier3Hits = 1;
+        audits.setParams(p2);
+
+        // `reevaluate` MUST NOT retroactively escalate the old 75% hit to Tier 3.
+        vm.prank(anyone);
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory afterReeval, bool recorded) = audits.reevaluate(AUDITED, AGENT);
+        assertFalse(recorded, "old-version hit cannot be reevaluated under new paramsVersion");
+        assertEq(afterReeval.tier, 1);
+        assertEq(audits.recordAt(AUDITED, AGENT).tier, 1);
         assertEq(_effect().sellerCapBps, 5_000);
+
+        // Fresh audit also properly rejects the 75% evidence under the new 95% threshold.
+        vm.prank(anyone);
+        vm.expectRevert(AntseedCaptiveBaseAudits.BelowMinCaptiveShare.selector);
+        audits.audit(AUDITED, AGENT, buyers, _noOthers(2));
+
+        // A hit that genuinely qualifies under the new params CAN still be upgraded via a fresh audit.
+        uint256 fullCaptiveAgent = 77;
+        accounting.setAgentEpochPoints(AUDITED, fullCaptiveAgent, 10_000e6);
+        address bFull = _captiveBuyer(AUDITED, fullCaptiveAgent, 10_000e6);
+        audits.setParams(p1);
+        vm.prank(anyone);
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory f1,) =
+            audits.audit(AUDITED, fullCaptiveAgent, _one(bFull), _noOthers(1));
+        assertEq(f1.tier, 1);
+
+        audits.setParams(p2);
+        vm.prank(anyone);
+        (, bool reevalFull) = audits.reevaluate(AUDITED, fullCaptiveAgent);
+        assertFalse(reevalFull, "reevaluate still refuses mismatched version");
+
+        vm.prank(anyone);
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory f2, bool recFull) =
+            audits.audit(AUDITED, fullCaptiveAgent, _one(bFull), _noOthers(1));
+        assertTrue(recFull, "fresh audit upgrades when evidence satisfies new params");
+        assertEq(f2.tier, 3);
+        assertEq(audits.liveEffect(fullCaptiveAgent).sellerCapBps, 0);
+    }
+
+    /// @dev REG-3: Changing tier caps via `setParams` never carries an expired stricter cap past
+    ///      expiry and keeps `liveEffect()`, `latestPenalty()`, and `_rebuildPenaltyCache()` in sync.
+    function test_reg3_capChangeNeverFabricatesExpiredCapOrDesyncsViews() public {
+        // Case 1 (chronological softening): Tier 1 at cap 20% (until 16), soften to 75%, second Tier 1 (until 18).
+        AntseedCaptiveBaseAudits.CaptiveParams memory p = _defaultParams();
+        p.windowEpochs = 2;
+        p.validityEpochs = 6;
+        p.severeValidityEpochs = 10;
+        p.tier1Hits = 1;
+        p.tier2Hits = 2;
+        p.tier3Hits = 2;
+        p.tier1CapBps = 2_000;
+        p.tier2CapBps = 1_000;
+        p.tier3CapBps = 0;
+        audits.setParams(p);
+
+        _enterEpoch(11, 1_000);
+        AntseedCaptiveBaseAudits.CaptiveRecord memory hit10 = _confirmHit(10);
+        assertEq(hit10.tier, 1);
+        assertEq(hit10.validUntilEpoch, 16);
+        assertEq(_effect().sellerCapBps, 2_000);
+        assertEq(audits.latestPenalty(AGENT).sellerCapBps, 2_000);
+
+        // Soften tier1CapBps from 20% to 75%.
+        p.tier1CapBps = 7_500;
+        audits.setParams(p);
+
+        // Confirm second Tier 1 at epoch 12 (outside 2-epoch window [11..12] => still Tier 1, validUntil 18).
+        _enterEpoch(13, 1_000);
+        AntseedCaptiveBaseAudits.CaptiveRecord memory hit12 = _confirmHit(12);
+        assertEq(hit12.tier, 1);
+        assertEq(hit12.validUntilEpoch, 18);
+
+        // Both during overlap (epoch 13) and after epoch 10 expires (epoch 16..17), liveEffect and latestPenalty agree on 75%.
+        assertEq(_effect().sellerCapBps, 7_500, "liveEffect uses current tier1CapBps");
+        assertEq(audits.latestPenalty(AGENT).sellerCapBps, 7_500, "latestPenalty matches liveEffect");
+        assertEq(audits.latestPenalty(AGENT).auditedEpoch, 12);
+        assertEq(audits.latestPenalty(AGENT).validUntilEpoch, 18);
+
+        _enterEpoch(16, 0);
+        assertEq(_effect().sellerCapBps, 7_500, "expired 20% cap is never extended into epochs 16..17");
+        assertEq(audits.latestPenalty(AGENT).sellerCapBps, 7_500);
+        assertEq(audits.latestPenalty(AGENT).auditedEpoch, 12);
+
+        // Clearing epoch 10 rebuilds cache without jumping liveEffect.
+        audits.clearRecord(10, AGENT);
+        assertEq(_effect().sellerCapBps, 7_500, "rebuild keeps liveEffect identical");
+        assertEq(audits.latestPenalty(AGENT).sellerCapBps, 7_500);
+
+        // Case 2 (out-of-order tightening): epoch 14 audited first at 75% (until 20), tighten to 20%, then epoch 11 audited (until 17).
+        uint256 agentB = 88;
+        p.windowEpochs = 4;
+        p.tier1Hits = 1;
+        p.tier2Hits = 3;
+        p.tier3Hits = 4;
+        p.tier1CapBps = 7_500;
+        audits.setParams(p);
+
+        _enterEpoch(15, 1_000);
+        accounting.setAgentEpochPoints(14, agentB, DEFAULT_EPOCH_POINTS);
+        address b14 = _captiveBuyer(14, agentB, DEFAULT_EPOCH_POINTS);
+        vm.prank(anyone);
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory r14,) = audits.audit(14, agentB, _one(b14), _noOthers(1));
+        assertEq(r14.tier, 1);
+        assertEq(r14.validUntilEpoch, 20);
+
+        p.tier1CapBps = 2_000;
+        audits.setParams(p);
+
+        accounting.setAgentEpochPoints(11, agentB, DEFAULT_EPOCH_POINTS);
+        address b11 = _captiveBuyer(11, agentB, DEFAULT_EPOCH_POINTS);
+        vm.prank(anyone);
+        (AntseedCaptiveBaseAudits.CaptiveRecord memory r11,) = audits.audit(11, agentB, _one(b11), _noOthers(1));
+        assertEq(r11.tier, 1);
+        assertEq(r11.validUntilEpoch, 17);
+
+        // At epoch 18 (epoch 11 expired, epoch 14 still live until 20): latestPenalty MUST still point to live epoch 14.
+        _enterEpoch(18, 0);
+        assertEq(audits.liveEffect(agentB).sellerCapBps, 2_000);
+        AntseedCaptiveBaseAudits.CaptiveRecord memory latestB = audits.latestPenalty(agentB);
+        assertEq(latestB.auditedEpoch, 14, "latestPenalty keeps longest-lived epoch 14, not expired epoch 11");
+        assertEq(latestB.validUntilEpoch, 20);
+        assertEq(latestB.sellerCapBps, 2_000, "latestPenalty matches liveEffect");
+
+        _enterEpoch(20, 0);
+        assertEq(audits.liveEffect(agentB).sellerCapBps, BPS);
     }
 
     function test_weakerCapNeverOverwritesStrongerActiveLivePenalty() public {
@@ -685,7 +959,7 @@ contract AntseedCaptiveBaseAuditsTest is StateAuditTestBase {
         vm.expectRevert(AntseedStateAuditBase.ConfigChanged.selector);
         audits.finalizeAudit(subId);
 
-        assertEq(_effect().sellerCapBps, BPS, "a penalty under older rules stops counting");
+        assertEq(_effect().sellerCapBps, 2_500, "confirmed live penalty stays active across parameter changes");
         assertEq(audits.recordAt(AUDITED, AGENT).sellerCapBps, 2_500, "the record stays as recorded");
     }
 

@@ -40,7 +40,8 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
     function test_defaults() public {
         AntseedVerificationRegistry fresh = new AntseedVerificationRegistry(address(gate), address(this));
         assertEq(fresh.maxTotalBonusBps(), 10_000);
-        assertEq(fresh.moduleCallGasLimit(), 100_000);
+        assertEq(fresh.moduleCallGasLimit(), 50_000);
+        assertEq(fresh.MAX_MODULE_CALL_GAS(), 250_000);
         assertEq(fresh.graceSeconds(), 0);
         assertEq(fresh.emissionsGate(), address(gate));
         assertEq(fresh.epochStartTime(2), GENESIS + 2 * EPOCH_DURATION);
@@ -59,7 +60,7 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
         verificationRegistry.setModuleCallGasLimit(24_999);
         vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
-        verificationRegistry.setModuleCallGasLimit(1_000_001);
+        verificationRegistry.setModuleCallGasLimit(250_001);
         vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
         verificationRegistry.setGraceSeconds(uint32(EPOCH_DURATION + 1));
 
@@ -384,11 +385,12 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
     function test_failOpen_starvedCallRevertsInsteadOfSkipping() public {
         _mark(moduleA);
         moduleA.setLive(0, 0, 0, 1);
-        (bool ok,) = address(pointsPolicy).call{ gas: 90_000 }(
+        (bool ok, bytes memory ret) = address(pointsPolicy).call{ gas: 50_000 }(
             abi.encodeCall(pointsPolicy.points, (bytes32(0), buyer, seller, RAW, RAW))
         );
         assertFalse(ok, "a settler cannot starve a module to skip its penalty");
-        (ok,) = address(pointsPolicy).call{ gas: 300_000 }(
+        assertEq(ret.length, 0, "settlement starvation burns frame gas via invalid()");
+        (ok,) = address(pointsPolicy).call{ gas: 200_000 }(
             abi.encodeCall(pointsPolicy.points, (bytes32(0), buyer, seller, RAW, RAW))
         );
         assertTrue(ok);
@@ -469,12 +471,23 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         assertEq(buyerView, buyerBps);
         assertTrue(fault);
 
-        (bool ok, bytes memory ret) = address(verificationRegistry).call{ gas: 80_000 }(
+        uint256 gasBefore = gasleft();
+        (bool ok, bytes memory ret) = address(verificationRegistry).call{ gas: 50_000 }(
             abi.encodeCall(verificationRegistry.settlementMultipliers, (AGENT))
+        );
+        uint256 gasUsed = gasBefore - gasleft();
+        assertFalse(ok);
+        assertEq(ret.length, 0, "settlementMultipliers executes invalid() instead of clean revert");
+        assertGt(gasUsed, 45_000, "invalid() consumes the frame gas instead of refunding it");
+
+        // pruneInactive still uses a clean InsufficientGas() revert.
+        (ok, ret) = address(verificationRegistry).call{ gas: 50_000 }(
+            abi.encodeCall(verificationRegistry.pruneInactive, (0, AGENT))
         );
         assertFalse(ok);
         assertEq(bytes4(ret), AntseedVerificationRegistry.InsufficientGas.selector);
-        (ok,) = address(verificationRegistry).call{ gas: 80_000 }(
+
+        (ok,) = address(verificationRegistry).call{ gas: 50_000 }(
             abi.encodeCall(verificationRegistry.agentMultipliers, (AGENT))
         );
         assertTrue(ok, "the view never demands the full stipend");

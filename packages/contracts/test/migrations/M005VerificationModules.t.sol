@@ -205,7 +205,7 @@ contract M005VerificationModulesTest is Test {
         assertEq(d.kbf.configRound(), 0, "no check change, no new KBF round");
         assertEq(d.auditorRoster.auditorCount(), 0, "no auditors by default");
         assertEq(vr.graceSeconds(), 0);
-        assertEq(d.rewards.claimDelayEpochs(), 0);
+        assertEq(d.rewards.claimDelayEpochs(), 1);
         assertEq(pointsPolicyRegistry.policyCount(), 0, "M005 never touches the points policy registry");
 
         uint64 nonce = vm.getNonce(owner);
@@ -245,7 +245,7 @@ contract M005VerificationModulesTest is Test {
         assertEq(d.auditorRoster.auditorCount(), 0);
         assertEq(vr.graceSeconds(), 0);
         assertEq(d.rewards.graceSeconds(), 0);
-        assertEq(d.rewards.claimDelayEpochs(), 0);
+        assertEq(d.rewards.claimDelayEpochs(), 1);
 
         vm.setEnv("KBF_SLOT_MAX_SELLER_BONUS_BPS", "1500");
         vm.setEnv("TEE_SLOT_CAN_REVOKE_BONUSES", "true");
@@ -502,8 +502,13 @@ contract M005VerificationModulesTest is Test {
         script.runWith(settings);
 
         settings = config();
+        settings.rewardsClaimDelayEpochs = 0;
+        vm.expectRevert("M005: rewards claim delay outside 1..8 epochs");
+        script.runWith(settings);
+
+        settings = config();
         settings.rewardsClaimDelayEpochs = 9;
-        vm.expectRevert("M005: rewards claim delay above 8 epochs");
+        vm.expectRevert("M005: rewards claim delay outside 1..8 epochs");
         script.runWith(settings);
 
         settings = config();

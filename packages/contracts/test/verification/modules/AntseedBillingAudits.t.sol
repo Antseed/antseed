@@ -272,9 +272,10 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
         billing.setChecks(bits, configs);
 
-        // Credit params
-        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        // Credit params (creditsPerAudit == 0 enables allowlist-only crediting via modelCreditsPerAudit)
         billing.setCreditsPerAudit(0);
+        assertEq(billing.creditsPerAudit(), 0);
+        billing.setCreditsPerAudit(1);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
         billing.setMaxCreditsPerModelPerEpoch(0);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
@@ -328,14 +329,29 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
 
     function test_selfAudit_keyAndPayout() public {
         _addAuditor(sellerOwner, roleBilling);
+        // H-8: self-owned agents are skipped without reverting the batch, earn no credits, and record no verdict.
         vm.prank(sellerOwner);
-        vm.expectRevert(VerificationLib.SelfAudit.selector);
+        vm.expectEmit(true, true, false, false, address(billing));
+        emit AntseedBillingAudits.SelfAuditSkipped(agentId, MODEL_A);
         billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, 0)));
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(NONE));
+        assertEq(_credits(sellerOwner), 0);
 
+        // Batch containing an unsolicited self-owned agent still processes other honest agents.
+        vm.prank(address(0x0A22));
+        uint256 honestAgent = identity.register();
+        billPools.setPower(honestAgent, EPOCH, 1e18);
         _payoutNow(auditorA, sellerOwner);
+        AntseedBillingAudits.ServiceBillingResult[] memory batch = new AntseedBillingAudits.ServiceBillingResult[](2);
+        batch[0] = _res(agentId, SERVICE_A, CLEAN, 0);
+        batch[1] = _res(honestAgent, SERVICE_A, CLEAN, 0);
         vm.prank(auditorA);
-        vm.expectRevert(VerificationLib.SelfAudit.selector);
-        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, 0)));
+        vm.expectEmit(true, true, false, false, address(billing));
+        emit AntseedBillingAudits.SelfAuditSkipped(agentId, MODEL_A);
+        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, batch);
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(NONE), "payout-owned agent skipped");
+        assertEq(uint8(billing.liveBillingVerdict(honestAgent, SERVICE_A)), uint8(CLEAN), "other agent still audited");
+        assertEq(_credits(sellerOwner), 1, "honest staked agent in batch still credited");
     }
 
     function test_validation_resultsAndFlags() public {
@@ -718,11 +734,153 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
 
     function test_graceEpoch_neverReplacesNewerStatus() public {
         _enterEpoch(EPOCH + 1, 0);
+        // C-2: A single E+1 CLEAN (pre-fault) must NOT suppress a confirmed grace-epoch E FAULT.
         _clean(auditorC, SERVICE_A);
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(CLEAN));
+
         _submitAt(auditorA, EPOCH, MODEL_A, _list(_res(agentId, SERVICE_A, FAULT, INPUT)));
         _submitAt(auditorB, EPOCH, MODEL_A, _list(_res(agentId, SERVICE_A, FAULT, INPUT)));
-        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(CLEAN), "newer CLEAN stays");
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(FAULT), "grace FAULT overrides pre-fault E+1 CLEAN");
+        assertEq(_status(SERVICE_A).epoch, EPOCH);
+        assertEq(billing.liveEffect(agentId).sellerCapBps, 9_000);
+
+        // Once 2 fresh E+1 CLEANs explicitly clear the FAULT, a subsequent grace-epoch E FAULT does not resurrect it.
+        _clean(auditorC, SERVICE_A);
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(FAULT), "1 CLEAN cannot clear");
+        _clean(auditorD, SERVICE_A);
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(CLEAN), "2 CLEANs clear the FAULT");
         assertEq(_status(SERVICE_A).epoch, EPOCH + 1);
+
+        _submitAt(auditorA, EPOCH, MODEL_A, _list(_res(agentId, SERVICE_A, FAULT, OUTPUT)));
+        _submitAt(auditorB, EPOCH, MODEL_A, _list(_res(agentId, SERVICE_A, FAULT, OUTPUT)));
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(CLEAN), "remediated E+1 CLEAN blocks stale E FAULT");
+
+        // Grace-epoch UNDETERMINED / CLEAN still never replaces a newer E+1 status, and pre-fault E+1 UNDETERMINED
+        // never suppresses a confirmed grace-epoch E FAULT.
+        _submit(auditorC, _res(agentId, SERVICE_B, UNDETERMINED, 0));
+        assertEq(_status(SERVICE_B).epoch, EPOCH + 1);
+        _submitAt(auditorA, EPOCH, MODEL_A, _list(_res(agentId, SERVICE_B, CLEAN, 0)));
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_B)), uint8(UNDETERMINED), "grace CLEAN never replaces E+1");
+        _submitAt(auditorA, EPOCH, MODEL_A, _list(_res(agentId, SERVICE_B, FAULT, OUTPUT)));
+        _submitAt(auditorB, EPOCH, MODEL_A, _list(_res(agentId, SERVICE_B, FAULT, OUTPUT)));
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_B)), uint8(FAULT), "grace FAULT overrides E+1 UNDETERMINED");
+        assertEq(billing.liveEffect(agentId).sellerCapBps, 5_000);
+
+        // A milder grace-epoch E FAULT never downgrades a harsher E+1 FAULT, while a harsher
+        // grace-epoch E FAULT upgrades a milder E+1 FAULT (REG-2).
+        _fault(auditorA, SERVICE_C, INPUT);
+        _fault(auditorB, SERVICE_C, INPUT);
+        assertEq(_status(SERVICE_C).epoch, EPOCH + 1);
+        assertEq(_status(SERVICE_C).penaltyBps, 1_000);
+        _submitAt(auditorC, EPOCH, MODEL_A, _list(_res(agentId, SERVICE_C, FAULT, OUTPUT)));
+        _submitAt(auditorD, EPOCH, MODEL_A, _list(_res(agentId, SERVICE_C, FAULT, OUTPUT)));
+        assertEq(_status(SERVICE_C).epoch, EPOCH + 1, "newer E+1 epoch stays");
+        assertEq(_status(SERVICE_C).validUntilEpoch, EPOCH + 3, "newer E+1 validity stays");
+        assertEq(_status(SERVICE_C).penaltyBps, 5_000, "harsher grace FAULT upgrades milder E+1 FAULT");
+        assertEq(_status(SERVICE_C).faultFlags, INPUT | OUTPUT);
+
+        // Once E+1 holds the harsher 50% FAULT, a milder 10% grace FAULT is ignored without rotating the round.
+        uint256 roundBeforeMild = billing.reportRound(agentId, SERVICE_C);
+        _submitAt(auditorA, EPOCH, MODEL_A, _list(_res(agentId, SERVICE_C, FAULT, INPUT)));
+        _submitAt(auditorB, EPOCH, MODEL_A, _list(_res(agentId, SERVICE_C, FAULT, INPUT)));
+        assertEq(_status(SERVICE_C).penaltyBps, 5_000);
+        assertEq(billing.reportRound(agentId, SERVICE_C), roundBeforeMild, "milder grace fault is a no-op");
+    }
+
+    /// @dev REG-2: A self-induced mild E+1 FAULT (10%) can neither shield against a severe (50%)
+    ///      grace-epoch E FAULT nor pre-clear E via E+1 remediation, and live FAULTs never downgrade.
+    function test_reg2_mildNewEpochFaultCannotShieldOrClearSevereGraceFault() public {
+        _enterEpoch(EPOCH + 1, 0);
+
+        // Attack A: Trigger 10% INPUT in E+1, then 50% OUTPUT for grace-epoch E arrives.
+        _fault(auditorA, SERVICE_A, INPUT);
+        _fault(auditorB, SERVICE_A, INPUT);
+        assertEq(billing.liveEffect(agentId).sellerCapBps, 9_000);
+
+        // One pre-upgrade CLEAN in E+1 must NOT combine with one post-upgrade CLEAN after E's 50% lands.
+        _clean(auditorC, SERVICE_A);
+
+        _submitAt(auditorC, EPOCH, MODEL_A, _list(_res(agentId, SERVICE_A, FAULT, OUTPUT)));
+        _submitAt(auditorD, EPOCH, MODEL_A, _list(_res(agentId, SERVICE_A, FAULT, OUTPUT)));
+        assertEq(_status(SERVICE_A).penaltyBps, 5_000, "50% grace fault upgrades 10% E+1 fault");
+        assertEq(_status(SERVICE_A).faultFlags, INPUT | OUTPUT);
+        assertEq(_status(SERVICE_A).epoch, EPOCH + 1);
+        assertEq(_status(SERVICE_A).validUntilEpoch, EPOCH + 3);
+        assertEq(billing.liveEffect(agentId).sellerCapBps, 5_000);
+
+        _clean(auditorD, SERVICE_A);
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(FAULT), "round rotated on upgrade");
+
+        // Attack B: Trigger 10% INPUT in E+1, immediately clear it with 2 E+1 CLEANs, then E's 50% arrives.
+        _fault(auditorA, SERVICE_B, INPUT);
+        _fault(auditorB, SERVICE_B, INPUT);
+        _clean(auditorC, SERVICE_B);
+        _clean(auditorD, SERVICE_B);
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_B)), uint8(CLEAN));
+
+        _submitAt(auditorA, EPOCH, MODEL_A, _list(_res(agentId, SERVICE_B, FAULT, OUTPUT)));
+        _submitAt(auditorB, EPOCH, MODEL_A, _list(_res(agentId, SERVICE_B, FAULT, OUTPUT)));
+        assertEq(
+            uint8(billing.liveBillingVerdict(agentId, SERVICE_B)),
+            uint8(FAULT),
+            "clearing an E+1 fault must NOT suppress a grace-epoch E fault"
+        );
+        assertEq(_status(SERVICE_B).penaltyBps, 5_000);
+        assertEq(_status(SERVICE_B).epoch, EPOCH);
+
+        // Attack C: Live 50% fault cannot be downgraded to 10% by committing a 10% fault in E+1 or on another model.
+        _fault(auditorC, SERVICE_B, INPUT);
+        _fault(auditorD, SERVICE_B, INPUT);
+        assertEq(_status(SERVICE_B).penaltyBps, 5_000, "10% E+1 fault cannot downgrade live 50% E fault");
+        assertEq(_status(SERVICE_B).faultFlags, OUTPUT | INPUT);
+        assertEq(_status(SERVICE_B).epoch, EPOCH + 1);
+        assertEq(_status(SERVICE_B).validUntilEpoch, EPOCH + 3);
+
+        _submitAt(auditorA, EPOCH + 1, MODEL_B, _list(_res(agentId, SERVICE_B, FAULT, INPUT)));
+        _submitAt(auditorB, EPOCH + 1, MODEL_B, _list(_res(agentId, SERVICE_B, FAULT, INPUT)));
+        assertEq(_status(SERVICE_B).penaltyBps, 5_000, "cross-model 10% fault cannot downgrade live 50% fault");
+    }
+
+    function test_h10_creditsPerAuditZeroLimitsCreditsToAllowlistedModels() public {
+        billing.setCreditsPerAudit(0);
+        billing.setModelCreditsPerAudit(MODEL_A, 2);
+        // Fake unconfigured modelHash earns 0 credits.
+        _submitAt(auditorA, EPOCH, keccak256("fake-model"), _list(_res(agentId, SERVICE_A, UNDETERMINED, 0)));
+        assertEq(_credits(auditorA), 0, "unconfigured modelHash earns no credits when creditsPerAudit == 0");
+        // Explicitly configured modelHash still earns credits.
+        _submitAt(auditorA, EPOCH, MODEL_A, _list(_res(agentId, SERVICE_A, CLEAN, 0)));
+        assertEq(_credits(auditorA), 2);
+    }
+
+    function test_new1_undeterminedNeverClearsLiveFault() public {
+        _fault(auditorA, SERVICE_A, OUTPUT);
+        _fault(auditorB, SERVICE_A, OUTPUT);
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(FAULT));
+        assertEq(billing.liveEffect(agentId).sellerCapBps, 5_000);
+
+        // Even 2+ UNDETERMINED reports on same or different model never clear a standing FAULT.
+        _submit(auditorC, _res(agentId, SERVICE_A, UNDETERMINED, 0));
+        _submit(auditorD, _res(agentId, SERVICE_A, UNDETERMINED, 0));
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(FAULT), "UNDETERMINED cannot clear FAULT");
+        assertEq(billing.liveEffect(agentId).sellerCapBps, 5_000);
+
+        _submitAt(auditorA, EPOCH, MODEL_B, _list(_res(agentId, SERVICE_A, UNDETERMINED, 0)));
+        _submitAt(auditorB, EPOCH, MODEL_B, _list(_res(agentId, SERVICE_A, UNDETERMINED, 0)));
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(FAULT), "cross-model UNDETERMINED cannot clear FAULT");
+        assertEq(billing.liveEffect(agentId).sellerCapBps, 5_000);
+
+        // Next epoch (while FAULT is still live): UNDETERMINED still cannot clear FAULT.
+        _enterEpoch(EPOCH + 1, 0);
+        _submit(auditorA, _res(agentId, SERVICE_A, UNDETERMINED, 0));
+        _submit(auditorB, _res(agentId, SERVICE_A, UNDETERMINED, 0));
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(FAULT));
+        assertEq(billing.liveEffect(agentId).sellerCapBps, 5_000);
+
+        // Positive proof (2 CLEAN reports) DOES clear the FAULT.
+        _clean(auditorC, SERVICE_A);
+        _clean(auditorD, SERVICE_A);
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(CLEAN));
+        assertEq(billing.liveEffect(agentId).sellerCapBps, BPS);
     }
 
     /// @dev Regression: a grace-epoch FAULT landing over an expired earlier FAULT rotates the round

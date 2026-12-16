@@ -1438,6 +1438,25 @@
     },
     {
       "type": "event",
+      "name": "SelfAuditSkipped",
+      "inputs": [
+        {
+          "name": "agentId",
+          "type": "uint256",
+          "indexed": true,
+          "internalType": "uint256"
+        },
+        {
+          "name": "modelHash",
+          "type": "bytes32",
+          "indexed": true,
+          "internalType": "bytes32"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "event",
       "name": "ServiceBillingAudited",
       "inputs": [
         {
@@ -1585,11 +1604,6 @@
           "internalType": "address"
         }
       ]
-    },
-    {
-      "type": "error",
-      "name": "SelfAudit",
-      "inputs": []
     },
     {
       "type": "error",

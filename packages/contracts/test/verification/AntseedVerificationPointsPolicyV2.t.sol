@@ -111,12 +111,12 @@ contract AntseedVerificationPointsPolicyV2Test is ActivityTestBase {
 
         module.setMode(MockVerificationModule.Mode.NORMAL);
         module.setLive(0, 0, 0, 1);
-        (bool ok, bytes memory ret) = address(pointsPolicy).call{ gas: 90_000 }(
+        (bool ok, bytes memory ret) = address(pointsPolicy).call{ gas: 50_000 }(
             abi.encodeCall(pointsPolicy.points, (bytes32(0), buyer, seller, RAW, RAW))
         );
         assertFalse(ok);
-        assertEq(bytes4(ret), AntseedVerificationRegistry.InsufficientGas.selector);
-        (ok, ret) = address(pointsPolicy).call{ gas: 300_000 }(
+        assertEq(ret.length, 0, "starvation consumes frame gas via invalid()");
+        (ok, ret) = address(pointsPolicy).call{ gas: 200_000 }(
             abi.encodeCall(pointsPolicy.points, (bytes32(0), buyer, seller, RAW, RAW))
         );
         assertTrue(ok);

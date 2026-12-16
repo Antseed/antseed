@@ -7,7 +7,7 @@ import { VerificationContractClient, big, compareHex, type VerificationContractC
  * A DIFF names the model tests that flagged it (`checks`, bits of `KBF_V2_CHECK`, only enabled ones) and
  * is confirmed once `requiredReports(DIFF)` distinct auditors flag the same check in the same report round;
  * the round moves with any role removal (`revocationNonce`) and any check change (`configRound`). Credits go to the auditor's payout for the epoch.
- * A result for an agent owned by the auditor or by its payout reverts the whole call (`SelfAudit`).
+ * A result for an agent owned by the auditor or by its payout is skipped (`SelfAuditSkipped`) without reverting the batch.
  */
 export const KBF_AUDITS_V2_ABI = [
   'function auditorRegistry() view returns (address)',
@@ -62,6 +62,7 @@ export const KBF_AUDITS_V2_ABI = [
   'event ModelServiceStatusChanged(uint256 indexed agentId, bytes32 indexed serviceHash, bytes32 modelHash, uint8 previous, uint8 current, uint16 diffChecks, uint256 epoch, uint64 validUntilEpoch)',
   'event ModelStatusChanged(uint256 indexed agentId, uint32 sameCount, uint32 diffCount)',
   'event RequiredReportsSet(uint8 indexed verdict, uint8 reports)',
+  'event SelfAuditSkipped(uint256 indexed agentId, bytes32 indexed modelHash)',
   'event ServiceAudited(uint256 indexed agentId, bytes32 indexed serviceHash, address indexed auditor, bytes32 modelHash, uint8 verdict, uint16 checks, uint256 round, uint256 reports, uint256 required)',
   'event UndeterminedPenaltySet(uint16 penaltyBpsPerUndeterminedSq)',
   'event UnknownAgentSkipped(uint256 indexed agentId, bytes32 indexed modelHash)',
@@ -74,7 +75,6 @@ export const KBF_AUDITS_V2_ABI = [
   'error InvalidUri()',
   'error InvalidValue()',
   'error NotAuditor()',
-  'error SelfAudit()',
   'error UnknownAgent()',
 ] as const;
 

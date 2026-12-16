@@ -141,7 +141,7 @@ Optional:
 | `V2_REWARDS_START_EPOCH` | unset (rewards off) | First epoch KBF and billing credits count |
 | `VERIFICATION_REGISTRY_GRACE_SECONDS` | unset | Audit window into the next epoch, 0 to one epoch |
 | `VERIFICATION_REWARDS_GRACE_SECONDS` | unset | Credit window into the next epoch, 0 to one epoch, at least the registry grace |
-| `VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS` | unset | 0 to 8 |
+| `VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS` | unset (1) | 1 to 8 |
 | `V2_AUDITORS` | none | Comma-separated auditor addresses |
 | `V2_AUDITOR_ROLE_MASK` | `ROLE_KBF \| ROLE_BILLING \| ROLE_TEE_ATTESTATION` (25) | Role mask for every address in `V2_AUDITORS` |
 
