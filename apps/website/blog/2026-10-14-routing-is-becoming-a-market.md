@@ -60,6 +60,6 @@ Routing brings more of Antseed's value into each request. Your agents can access
 
 Together, those choices create more opportunities to save: a less expensive model for a simple task, a better-priced seller for the same model, or a more capable model when the work needs it. You choose how to balance quality and cost, and your router handles the decisions request by request.
 
-That's what we're building Antseed for: a place where your agents can get the capabilities they need at competitive prices, with the freedom to choose who provides them. Opening routing to more builders gives the whole network more ways to improve those decisions.
+That's what we're building Antseed for: a place where your agents can get the capabilities they need at the best available price, with the freedom to choose who provides them. Opening routing to more builders gives the whole network more ways to improve those decisions.
 
 [Get started with Antseed](/docs/install).
