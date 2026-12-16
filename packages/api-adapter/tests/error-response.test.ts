@@ -280,9 +280,12 @@ describe('errorEventStreamAsJson', () => {
       .toEqual({ error: { message: 'upstream failed', type: 'api_error' } });
     expect(jsonOf(errorEventStreamAsJson(response(502, sse, '  Bad gateway  '), 'anthropic-messages')))
       .toEqual({ type: 'error', error: { type: 'api_error', message: 'Bad gateway' } });
-    // With no type of its own, a Messages error takes the one the Messages API gives the status.
-    expect(jsonOf(errorEventStreamAsJson(response(404, sse, 'event: error\ndata: no such model\n\n'), 'anthropic-messages')))
-      .toEqual({ type: 'error', error: { type: 'not_found_error', message: 'no such model' } });
+    // With no type of its own, a Messages error is an api_error, whatever its status: a type read from the
+    // status (invalid_request_error for a 400) would make the seller's failure look like the client's.
+    for (const status of [400, 404, 408]) {
+      expect(jsonOf(errorEventStreamAsJson(response(status, sse, 'event: error\ndata: no such model\n\n'), 'anthropic-messages')))
+        .toEqual({ type: 'error', error: { type: 'api_error', message: 'no such model' } });
+    }
     expect(jsonOf(errorEventStreamAsJson(response(502, sse, 'data: [DONE]\n\n'), 'openai-chat-completions')))
       .toEqual({ error: { message: 'Upstream error', type: 'api_error' } });
     expect(jsonOf(errorEventStreamAsJson(response(502, sse, ''), 'openai-chat-completions')))

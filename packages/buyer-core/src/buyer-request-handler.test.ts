@@ -928,6 +928,33 @@ describe('BuyerRequestHandler HTTP errors sent as an event stream', () => {
     );
   });
 
+  it('blames the seller for an untyped error stream to a Messages request, not the client', async () => {
+    const messagesRequest: SerializedHttpRequest = {
+      requestId: 'messages-request',
+      method: 'POST',
+      path: '/v1/messages',
+      headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
+      body: Buffer.from(JSON.stringify({ model: 'k3', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] })),
+    };
+    const frames = [
+      `event: error\ndata: ${JSON.stringify({ type: 'error', error: { message: 'The upstream failed.' } })}\n\n`,
+      'event: error\ndata: The upstream failed.\n\n',
+    ];
+    for (const [index, frame] of frames.entries()) {
+      for (const statusCode of [400, 408]) {
+        const { handler } = sellerAnswering(statusCode, { name: 'chunked', whole: false, start: '', chunks: [frame] });
+        const response = await handler.sendRequest(chatPeer(), messagesRequest, {});
+        const body = JSON.parse(decode(response.body)) as { type: string; error: Record<string, unknown> };
+        const label = `frame ${index}, status ${statusCode}`;
+        expect(response.statusCode, label).toBe(statusCode);
+        expect(body.type, label).toBe('error');
+        expect(body.error.type, label).toBe('api_error');
+        expect(body.error.antseed_fault, label).toBe('peer');
+        expect(body.error.peer_message, label).toBe('The upstream failed.');
+      }
+    }
+  });
+
   it('counts a split error\'s start frame toward the buffer limit, up to the limit exactly', async () => {
     const { error } = errors.context_length_exceeded;
     const stream = `event: error\ndata: ${JSON.stringify({ error })}\n\n`;

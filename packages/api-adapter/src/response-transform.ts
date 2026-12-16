@@ -212,7 +212,10 @@ export function errorEventStreamAsJson(
         type: 'error',
         error: {
           ...error,
-          type: typeof error.type === 'string' && error.type.length > 0 ? error.type : anthropicErrorType(response.statusCode),
+          // Not the type the status would give: this runs before the buyer's peer-fault check, which
+          // passes `invalid_request_error` on as the client's to fix. Translation (transformErrorResponse)
+          // gives the status's type after that check.
+          type: typeof error.type === 'string' && error.type.length > 0 ? error.type : 'api_error',
           message: extractErrorMessage({ error }),
         },
       }
