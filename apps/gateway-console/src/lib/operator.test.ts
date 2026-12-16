@@ -66,10 +66,16 @@ describe('operatorGate (withdraw, claim)', () => {
     expect(operatorGate(undefined, MINE, 'withdraw').ok).toBe(false)
     expect(operatorGate(state({ canAuthorize: true }), MINE, 'withdraw').reason).toMatch(/none is set\. Authorize one of your wallets/)
     expect(operatorGate(state({}), MINE, 'claim rewards').reason).toMatch(/Ask the organization owner/)
-    expect(operatorGate(state({ operator: BUYER, relation: 'self' }), BUYER, 'withdraw').reason).toMatch(/gateway-held wallet itself/)
+    expect(operatorGate(state({ operator: BUYER, relation: 'self' }), null, 'withdraw').reason).toMatch(/is the gateway-held wallet 0x[0-9a-f]+…[0-9a-f]+ itself\. Connect it/)
+    expect(operatorGate(state({ operator: BUYER, relation: 'self' }), OTHER, 'withdraw').reason).toMatch(/gateway-held wallet .* itself/)
     expect(operatorGate(state({ operator: MINE, relation: 'yours' }), null, 'withdraw').reason).toMatch(/^Connect the authorized wallet 0x0a0a/)
     expect(operatorGate(state({ operator: MINE, relation: 'yours' }), OTHER, 'claim rewards').reason).toMatch(/is not the authorized wallet/)
     expect(operatorGate(state({ operator: MINE, relation: 'yours' }), MINE, 'withdraw')).toEqual({ ok: true, reason: null, operator: MINE })
+  })
+
+  it('self: the gateway-held wallet connected in the browser signs like any operator', () => {
+    expect(operatorGate(state({ operator: BUYER, relation: 'self' }), BUYER, 'withdraw')).toEqual({ ok: true, reason: null, operator: BUYER })
+    expect(operatorGate(state({ operator: BUYER, relation: 'self' }), BUYER.toUpperCase().replace('0X', '0x'), 'claim rewards').ok).toBe(true)
   })
 })
 

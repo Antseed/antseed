@@ -3,7 +3,7 @@ import { readContract, simulateContract } from 'wagmi/actions'
 import { Alert, Button } from '@antseed/ui'
 import type { Channel, ChainInfo } from '../api/types'
 import { CopyButton } from '../components/ui'
-import { contractAddress } from '../lib/chain'
+import { contractAddress, sameAddress } from '../lib/chain'
 import { CHANNEL_CLOSE_GRACE_MS, formatCountdown, unspent, withdrawableAt } from '../lib/channels'
 import { formatUsd, shortId } from '../lib/format'
 import { OperatorPreflightError, operatorGate, useOperator, useOperatorRefresh } from '../lib/operator'
@@ -33,12 +33,12 @@ export interface ChannelCloseProps {
 
 const VERB = { request: 'close channels on chain', withdraw: 'withdraw channel reserves' } as const
 
-/** The gateway-held wallet is its own operator: the CLI on the gateway host signs with it. */
+/** The gateway-held wallet is its own operator and is not connected here: the CLI on the gateway host signs with it. */
 function CliFallback({ channel, step }: { channel: Channel; step: 'request' | 'withdraw' }) {
   const command = `antseed buyer channels ${step === 'request' ? 'request-close' : 'withdraw'} ${channel.channelId}`
   return (
     <div className="gc-stack gc-stack--tight">
-      <p className="gc-muted">This workspace's authorized wallet is the wallet the gateway holds, so a browser wallet cannot sign this. Run on the gateway host (the workspace wallet pays the network fee in ETH):</p>
+      <p className="gc-muted">This workspace's authorized wallet is the wallet the gateway holds. Connect it if you hold its key, or run on the gateway host (the workspace wallet pays the network fee in ETH):</p>
       <div className="gc-address"><code className="gc-mono">{command}</code><CopyButton value={command} label="Copy command" /></div>
     </div>
   )
@@ -54,7 +54,7 @@ function Steps({ workspaceId, channel, chain, step, onDone, onAuthorize }: Chann
   const contract = contractAddress(chain, 'channels')
   if (!contract) return <Alert tone="warning">The gateway did not report the payment channels contract address.</Alert>
 
-  if (operator.data?.relation === 'self') return <CliFallback channel={channel} step={step} />
+  if (operator.data?.relation === 'self' && !sameAddress(address, operator.data.operator)) return <CliFallback channel={channel} step={step} />
   const gate = operatorGate(operator.data, address, VERB[step])
   if (!gate.ok) return <OperatorGateAlert gate={gate} state={operator.data} connected={address} onAuthorize={onAuthorize} />
 

@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Gateway console: a workspace whose authorized wallet is its own gateway-held wallet can now withdraw, claim rewards and close channels from the browser when that same wallet is connected, instead of always being sent to the CLI.
+
 ## 2026-12-16 — CLI 0.1.281, Desktop 0.2.113
 
 ### Packages

@@ -180,8 +180,10 @@ export function operatorGate(state: OperatorState | null | undefined, connected:
       reason: `Only the authorized wallet can ${verb}, and none is set. ${state.canAuthorize ? 'Authorize one of your wallets under Authorized wallet.' : 'Ask the organization owner to authorize one.'}`,
     }
   }
-  if (state.relation === 'self') {
-    return { ok: false, operator, reason: `This workspace's authorized wallet is the gateway-held wallet itself, so a browser wallet cannot ${verb}. Use the antseed CLI on the gateway host, or transfer the role to a personal wallet.` }
+  // The gateway-held wallet is its own operator. Whoever also holds its key in a browser wallet
+  // can sign like any other operator; everyone else signs from the gateway host.
+  if (state.relation === 'self' && !sameAddress(connected, operator)) {
+    return { ok: false, operator, reason: `This workspace's authorized wallet is the gateway-held wallet ${shortId(operator)} itself. Connect it if you hold its key, use the antseed CLI on the gateway host, or transfer the role to a personal wallet.` }
   }
   if (!connected) return { ok: false, operator, reason: `Connect the authorized wallet ${shortId(operator)} to ${verb}. Funds go to that wallet.` }
   if (!sameAddress(connected, operator)) {
