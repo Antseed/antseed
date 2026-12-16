@@ -66,6 +66,17 @@ test('strict required parameters reject absent metadata and accept announced sup
   )
 })
 
+test('required parameters are checked against the exact service spelling before a case-insensitive match', () => {
+  const peer = makePeer({
+    providerServiceCapabilities: {
+      openai: { services: { 'example-model': { supportedParameters: ['temperature'] }, 'Example-Model': { supportedParameters: ['top_p'] } } },
+    },
+  })
+  assert.deepEqual(findMissingRequiredParameters(peer, 'openai', 'Example-Model', ['temperature']), ['temperature'])
+  assert.deepEqual(findMissingRequiredParameters(peer, 'openai', 'Example-Model', ['top_p']), [])
+  assert.deepEqual(findMissingRequiredParameters(peer, 'openai', 'example-model', ['temperature']), [])
+})
+
 test('flags parameters outside the announced list plus protocol baseline', () => {
   const unannounced = findUnannouncedRequestParameters(
     imagePeer,

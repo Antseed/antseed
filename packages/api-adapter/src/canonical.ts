@@ -258,18 +258,23 @@ function filterTargetMediaItem(item: CanonicalInputItem, allowed: ReadonlySet<st
     if (typeof item.output === 'string') return item;
     return { ...item, output: toolOutputFromParts(item.output.filter((part) => part.type === 'text' || allowed.has(part.type))) };
   }
-  if (item.type !== 'message' || allowed.has('pdf') || !hasDroppablePdf(item)) return item;
-  if (item.content.some((part) => part.type !== 'pdf' && carriesContent(part))) {
-    return { ...item, content: item.content.map((part) => (part.type === 'pdf' ? { type: 'text', text: '' } : part)) };
-  }
-  return undefined;
+  if (item.type !== 'message' || allowed.has('pdf')) return item;
+  const disposition = pdfDispositionWithoutSupport(item);
+  if (disposition === 'keep') return item;
+  if (disposition === 'omit-item') return undefined;
+  return { ...item, content: item.content.map((part) => (part.type === 'pdf' ? { type: 'text', text: '' } : part)) };
 }
 
-/** A message whose PDF a target without `'pdf'` loses: one beside other content, or a tool result's turn fragment. */
-function hasDroppablePdf(item: Extract<CanonicalInputItem, { type: 'message' }>): boolean {
-  if (!item.content.some((part) => part.type === 'pdf')) return false;
-  if (item.content.some((part) => part.type !== 'pdf' && carriesContent(part))) return true;
-  return item.role === 'user' && item.sameMessageAsToolResult === true;
+/**
+ * What a target without `'pdf'` does with a message: strips its PDFs when it holds other content, omits a
+ * PDF-only fragment of a tool result's turn, and keeps anything else.
+ */
+function pdfDispositionWithoutSupport(
+  item: Extract<CanonicalInputItem, { type: 'message' }>,
+): 'keep' | 'strip-parts' | 'omit-item' {
+  if (!item.content.some((part) => part.type === 'pdf')) return 'keep';
+  if (item.content.some((part) => part.type !== 'pdf' && carriesContent(part))) return 'strip-parts';
+  return item.role === 'user' && item.sameMessageAsToolResult === true ? 'omit-item' : 'keep';
 }
 
 /** Attachment modalities (`'image'`, `'pdf'`) that `keepAcceptedTargetMedia` would drop if the target omits them. */
@@ -278,7 +283,7 @@ export function canonicalAttachmentModalities(request: CanonicalLlmRequest): ('i
   for (const item of request.input) {
     if (item.type === 'function_call_output' && typeof item.output !== 'string') {
       for (const part of item.output) if (part.type !== 'text') found.add(part.type);
-    } else if (item.type === 'message' && hasDroppablePdf(item)) {
+    } else if (item.type === 'message' && pdfDispositionWithoutSupport(item) !== 'keep') {
       found.add('pdf');
     }
   }
@@ -772,7 +777,11 @@ const MIN_SYNTHESIZED_CACHE_CHARS = 6_000;
  * the standard pair: after the tools + system preamble, and after the last
  * turn, so the next turn reads back everything before its own input.
  */
-function resolveCacheBreakpoints(request: CanonicalLlmRequest): CanonicalCacheBreakpoints {
+function resolveCacheBreakpoints(request: CanonicalLlmRequest): {
+  breakpoints: CanonicalCacheBreakpoints;
+  /** A synthesized end-of-request marker, put on the last block sent. */
+  markFinalBlock: boolean;
+} {
   const declared = request.cacheBreakpoints;
   if (declared && (
     parseAnthropicCacheControl(declared.root) !== undefined
@@ -780,7 +789,7 @@ function resolveCacheBreakpoints(request: CanonicalLlmRequest): CanonicalCacheBr
     || declared.tools
     || declared.inputIndices.length > 0
   )) {
-    return declared;
+    return { breakpoints: declared, markFinalBlock: false };
   }
 
   const instructionsLength = request.instructions?.length ?? 0;
@@ -792,21 +801,24 @@ function resolveCacheBreakpoints(request: CanonicalLlmRequest): CanonicalCacheBr
     return total;
   }, 0);
   if (instructionsLength + inputLength < MIN_SYNTHESIZED_CACHE_CHARS) {
-    return { instructions: false, tools: false, inputIndices: [] };
+    return { breakpoints: { instructions: false, tools: false, inputIndices: [] }, markFinalBlock: false };
   }
 
   return {
-    // Tools sit before the system prompt in Anthropic's prefix order, so one
-    // marker after the system prompt already covers both.
-    instructions: instructionsLength > 0,
-    tools: instructionsLength === 0 && (request.tools?.length ?? 0) > 0,
-    inputIndices: request.input.length > 0 ? [request.input.length - 1] : [],
+    breakpoints: {
+      // Tools sit before the system prompt in Anthropic's prefix order, so one
+      // marker after the system prompt already covers both.
+      instructions: instructionsLength > 0,
+      tools: instructionsLength === 0 && (request.tools?.length ?? 0) > 0,
+      inputIndices: [],
+    },
+    markFinalBlock: request.input.length > 0,
   };
 }
 
 export function renderCanonicalRequestToAnthropicMessagesBody(request: CanonicalLlmRequest): Record<string, unknown> {
   const messages: Array<{ role: 'user' | 'assistant'; content: unknown[] }> = [];
-  const breakpoints = resolveCacheBreakpoints(request);
+  const { breakpoints, markFinalBlock } = resolveCacheBreakpoints(request);
 
   const appendBlock = (role: 'user' | 'assistant', block: Record<string, unknown>): void => {
     const previous = messages[messages.length - 1];
@@ -837,8 +849,6 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
     deferredBlocks.length = 0;
     toolReplies.reset();
   };
-  // A synthesized end-of-request marker goes on the last block sent, after any deferred content.
-  const synthesized = breakpoints !== request.cacheBreakpoints;
 
   for (const [index, item] of request.input.entries()) {
     if (item.type === 'message') {
@@ -867,7 +877,7 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
         content: typeof item.output === 'string' ? item.output : renderCanonicalContentToAnthropic(item.output),
       });
     }
-    if (!synthesized && breakpoints.inputIndices.includes(index)) {
+    if (breakpoints.inputIndices.includes(index)) {
       const partIndices = breakpoints.inputPartIndices && Object.hasOwn(breakpoints.inputPartIndices, index)
         ? breakpoints.inputPartIndices[index]
         : undefined;
@@ -881,7 +891,8 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
     }
   }
   flushDeferredBlocks();
-  if (synthesized && breakpoints.inputIndices.length > 0) markLastBlock();
+  // A synthesized end-of-request marker goes on the last block sent, after any deferred content.
+  if (markFinalBlock) markLastBlock();
 
   const body: Record<string, unknown> = {
     ...(request.model ? { model: request.model } : {}),

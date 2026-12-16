@@ -1,5 +1,5 @@
 import { QueryClient } from '@tanstack/query-core'
-import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest } from '@antseed/node'
+import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, isRouteFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest } from '@antseed/node'
 import { detectRequestServiceApiProtocol } from './service-api-adapter.js'
 import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, lostAttachmentCount, narrowOfferToFreeProtocols, resolvePeerRoutePlan } from './routing.js'
 import { overrideRoutedModelInBody, withProviderHeader } from './request-utils.js'
@@ -51,8 +51,11 @@ function modelsKey(target: RoutingServiceTarget): readonly [string, string, stri
   return [target.peerId, target.provider, target.serviceId]
 }
 
-/** `lostAttachments`: how many of the request's attachment modalities this route drops (`lostAttachmentCount`). */
-type ExecutionCandidate = RouteCandidate & { peer: PeerInfo; lostAttachments: number }
+/**
+ * `lostAttachments`: how many of the request's attachment modalities this route drops (`lostAttachmentCount`).
+ * `free`: whether the route bills nothing on the protocol it is sent on.
+ */
+export type ExecutionCandidate = RouteCandidate & { peer: PeerInfo; lostAttachments: number; free: boolean }
 
 /**
  * Build the text-model destinations this buyer's policies allow. The router chooses among them.
@@ -111,9 +114,13 @@ export function eligibleRouterCandidates(
     // Check peer policy against the model/provider we would actually send, not the automatic alias.
     const policyRequest = withProviderHeader({ ...request, body: rewritten.body, headers: rewritten.headers }, offer.provider)
     if (!allowsPeer(policyRequest, peer)) continue
+    const targetProtocol = plan.selection?.targetProtocol ?? protocol
     const candidate = {
       peer, peerId: peer.peerId, provider: offer.provider, serviceId: plan.serviceId,
       lostAttachments: lostAttachmentCount(plan, options.attachmentModalities),
+      free: targetProtocol !== null
+        ? isRouteFreeByPrice(peer, offer.provider, plan.serviceId, targetProtocol)
+        : selectedOffer.inputUsdPerMillion === 0 && selectedOffer.outputUsdPerMillion === 0,
       inputUsdPerMillion: selectedOffer.inputUsdPerMillion, outputUsdPerMillion: selectedOffer.outputUsdPerMillion,
       ...(selectedOffer.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: selectedOffer.cachedInputUsdPerMillion } : {}),
     }
@@ -165,6 +172,37 @@ export function resolveRouterRecommendations(routes: readonly RouteRecommendatio
   return resolved
 }
 
+export interface RankedRouteRecommendation {
+  recommendation: RouteRecommendation
+  /** 1-based rank assigned by the routing service before attachment ordering. */
+  rank: number
+  /** The fewest attachments a matching candidate drops (`lostAttachmentCount`). */
+  lostAttachments: number
+  /** Whether a matching candidate bills nothing. */
+  free: boolean
+}
+
+/**
+ * The order to try `routes` (`resolveRouterRecommendations`' answer) in: the ones that drop fewer
+ * of the request's attachments first, the router's order among ones that drop as many.
+ */
+export function orderRouterRecommendations(
+  routes: readonly RouteRecommendation[],
+  candidates: readonly (RouteCandidate & { lostAttachments?: number; free?: boolean })[],
+): RankedRouteRecommendation[] {
+  return routes.map((recommendation, index) => {
+    const matching = candidates.filter((candidate) => candidate.serviceId === recommendation.serviceId
+      && candidate.provider === recommendation.provider
+      && (recommendation.peerId === undefined || candidate.peerId === recommendation.peerId))
+    return {
+      recommendation,
+      rank: index + 1,
+      lostAttachments: matching.length > 0 ? Math.min(...matching.map((candidate) => candidate.lostAttachments ?? 0)) : 0,
+      free: matching.some((candidate) => candidate.free === true),
+    }
+  }).sort((a, b) => a.lostAttachments - b.lostAttachments)
+}
+
 /**
  * Turn one recommendation into an ordinary inference request: set the model, and pin
  * the seller/provider when the router chose them. The normal dispatch path does the rest.
@@ -196,6 +234,8 @@ export async function executeRouterSelection(args: {
   signal: AbortSignal;
   modelsCache?: RoutingModelsCache;
   onRoutingRequest?: (requestId: string) => void;
+  /** The candidates sent to the router (its model list and price limits applied), once per ranking attempt. */
+  onListedCandidates?: (listed: readonly ExecutionCandidate[]) => void;
   /** Buyer identity that pays for the ranking (a gateway key's wallet); the default identity when unset. */
   buyerIdentity?: string;
   /** Send the conversation to the router only on this attested connection (a required TEE check's). */
@@ -223,11 +263,8 @@ export async function executeRouterSelection(args: {
       return model ? [{ ...candidate, routerModel: model }] : []
     })
     if (!listed.length) throw new NoEligibleCandidatesError('None of the allowed models can be ranked by this router.')
-    // Of those, rank only the routes that keep the most of the request's attachments.
-    const fewestLost = Math.min(...listed.map((candidate) => candidate.lostAttachments))
-    const candidates: RouteCandidate[] = listed
-      .filter((candidate) => candidate.lostAttachments === fewestLost)
-      .map(({ peer: _peer, lostAttachments: _lostAttachments, ...candidate }) => candidate)
+    args.onListedCandidates?.(listed)
+    const candidates: RouteCandidate[] = listed.map(({ peer: _peer, lostAttachments: _lostAttachments, free: _free, ...candidate }) => candidate)
     const routes = await untilAborted(signal, client.selectRoute(request, peers, {
       signal, conversationKey, candidates, routingService,
       ...(options !== undefined ? { options } : {}),

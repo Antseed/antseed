@@ -43,6 +43,8 @@ import {
   rotateEqualReputationHead,
   SellerHealthBook,
   orderAdaptiveRoutes,
+  scoreAdaptiveRoute,
+  networkSpeed,
   reportedSuccessPrior,
   adaptiveFirstTokenTimeoutMs,
   sanitizePeerDisplayName,
@@ -53,6 +55,7 @@ import {
   type BuyerSpendEvent,
   type ServiceHealth,
   type ResponseAuthEvent,
+  type AdaptiveRouteInput,
   type AdaptiveRouteScore,
   type SellerSuccessSample,
   type RouteRequestShape,
@@ -67,7 +70,6 @@ import {
   type Router,
   type RoutingSelection,
   type RoutingServiceTarget,
-  type RouteRecommendation,
   type SerializedHttpRequest,
   type SerializedHttpResponse,
   type SerializedHttpResponseChunk,
@@ -136,7 +138,7 @@ import {
   parseRequiredParametersHeader,
   REQUIRED_PARAMETERS_HEADER,
   resolvePeerRoutePlan,
-  routeOfferKey,
+  resolvePeerRoutePlans,
   selectCandidatePeersForRouting,
   type CandidatePeerRouteSelection,
   type PeerProtocolRoutePlan,
@@ -164,7 +166,7 @@ import {
   type ConversationIdentity,
 } from './conversation-identity.js'
 import { ConversationStore, conversationId, removeLegacyConversationFiles, type ConversationRouterSelection, type StoredConversation } from './conversation-store.js'
-import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
+import { eligibleRouterCandidates, executeRouterSelection, orderRouterRecommendations, type ExecutionCandidate, type RankedRouteRecommendation, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
 import { recordRouterUsage } from './routing-usage.js'
 import { ATTRIBUTED_SPEND_PATH, CAPABILITIES_ONLY_PARAM, SPEND_ATTRIBUTION_DB_FILE, SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed, parseSpendAttributionTag, type SpendPurpose } from './spend-attribution.js'
 import { DEPOSIT_WATCH_ACTIVE_TTL_MS, supersedesSweepReceipt, type AttributedSweepReceipt, type DepositWatcher } from './deposit-watcher.js'
@@ -457,7 +459,8 @@ function retryableStatusCodesFor(gatewayAutoRoute: boolean): Set<number> {
  * tell which. A 402 the buyer wrote itself (it cannot pay this seller, e.g.
  * no deposits) also moves on: the routing loop then tries only sellers that
  * need no deposits, and returns that 402 when none is left. A pinned request
- * keeps the pinned seller's answer.
+ * keeps the pinned seller's answer, except a routing service's pick with a free
+ * recommendation still to try (`allowBuyer402Fallback`), which moves on after that 402.
  */
 function shouldTryNextPeer(
   statusCode: number,
@@ -467,17 +470,19 @@ function shouldTryNextPeer(
     gatewayAutoRoute,
     extraAttempt = false,
     buyerFault = false,
+    allowBuyer402Fallback = false,
   }: {
     modelNotFound: boolean
     pinned: boolean
     gatewayAutoRoute: boolean
     extraAttempt?: boolean
     buyerFault?: boolean
+    allowBuyer402Fallback?: boolean
   },
 ): boolean {
   return retryableStatusCodesFor(gatewayAutoRoute).has(statusCode)
     || (modelNotFound && !pinned)
-    || (statusCode === 402 && buyerFault && !pinned)
+    || (statusCode === 402 && buyerFault && (!pinned || allowBuyer402Fallback))
     || (extraAttempt && !pinned && statusCode >= 400 && statusCode < 500 && statusCode !== 402)
 }
 
@@ -896,6 +901,16 @@ type BuyerDispatchContext = {
   spendAttributionTag: string | null
   /** Request IDs tracked for chat spend while this client request runs; ended when it is done. */
   trackedRequestIds: string[]
+  /** `attachmentModalitiesFor`'s answer, read once per client request. */
+  attachmentModalities?: readonly string[]
+}
+
+/** The attachment modalities a translated request would lose on a route whose service does not take them. */
+function attachmentModalitiesFor(context: BuyerDispatchContext, requestProtocol: ServiceApiProtocol | null): readonly string[] {
+  context.attachmentModalities ??= requestProtocol && context.conversationBody
+    ? requestAttachmentModalities(requestProtocol, context.conversationBody)
+    : []
+  return context.attachmentModalities
 }
 
 type PeerDispatchResult =
@@ -2010,26 +2025,6 @@ export class BuyerProxy {
   }
 
   /**
-   * Whether the buyer's limits, and the gateway's `requestPolicy` if any, let
-   * `peer` serve `routedRequest` (the request naming `plan`'s service) on `offer`.
-   */
-  private _routeAllowedByPolicy(
-    peer: PeerInfo,
-    routedRequest: SerializedHttpRequest,
-    plan: PeerProtocolRoutePlan,
-    offer: NetworkServiceOffer,
-    requestPolicy: RoutingPolicy | null,
-    requestProtocol: ServiceApiProtocol | null,
-  ): boolean {
-    const policyRouter = this._node.router as BuyerPolicyRouter | null | undefined
-    return peerAllowedByPolicy(policyRouter, withProviderHeader(routedRequest, plan.provider), peer)
-      && (!requestPolicy || policyExclusionReasons(requestPolicy, this._policyFacts(peer, offer, {
-        includeFreeOnlyPricing: isFreeOnlyPolicy(requestPolicy),
-        targetProtocol: plan.selection?.targetProtocol ?? requestProtocol,
-      })).length === 0)
-  }
-
-  /**
    * Native-request free-billing check shared by automatic and pinned routing.
    * Transformed requests are rechecked after transformation right before dispatch.
    */
@@ -2157,7 +2152,6 @@ export class BuyerProxy {
     // chain: the gateway narrows it, never replaces it.
     const effectivePolicy = requestPolicy ? narrowPolicy(this._buyerPolicy(), requestPolicy) : null
     const verdicts = new Map<string, ModelRouteVerdict>()
-    const routeCandidates = []
     // A speech seller refuses a voice it does not list, so it is not a route for one.
     const speechBody = requestProtocol === 'openai-audio-speech' ? extractRequestBodyFields(request.headers, request.body) : null
     const voice = speechBody?.['voice']
@@ -2175,143 +2169,176 @@ export class BuyerProxy {
       return cached
     }
     const planOptions = { voice, preferFreeRoutes: freeOnlyPlan, requiredParameters, attachmentModalities }
-    // Whether the buyer's limits and the gateway policy let `peer` serve this request on `plan`.
-    const planAllowed = (peer: PeerInfo, plan: PeerProtocolRoutePlan): boolean => {
-      const offer = plan.serviceId ? findExactAdvertisedServiceOffer(peer, plan.provider, plan.serviceId) : null
-      return plan.serviceId !== null && offer !== null
-        && this._routeAllowedByPolicy(peer, routedRequestFor(plan.serviceId), plan, offer, requestPolicy, requestProtocol)
-    }
-    // Of `peer`'s other offers, the allowed one that keeps the most attachments; null when none is allowed.
-    const allowedAttachmentPlan = (peer: PeerInfo, rejected: PeerProtocolRoutePlan): PeerProtocolRoutePlan | null => {
-      const excludeOffers = new Set([routeOfferKey(rejected)])
-      for (;;) {
-        const next = resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { ...planOptions, excludeOffers })
-        if (!next || excludeOffers.has(routeOfferKey(next))) return null
-        if (planAllowed(peer, next)) return next
-        excludeOffers.add(routeOfferKey(next))
-      }
-    }
+    const includeFreeOnlyPricing = isFreeOnlyPolicy(requestPolicy)
+    const peerRoutes = []
     for (const peer of modelPeers) {
-      let plan = modelPlans.get(peer.peerId)
-        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, planOptions)
-      // The offer that keeps the attachments may be ruled out (a price cap) where another
-      // offer of this seller is allowed. With none allowed, the verdict below says why.
-      const allowedPlan = plan && attachmentModalities.length > 0 && !planAllowed(peer, plan)
-        ? allowedAttachmentPlan(peer, plan)
-        : null
-      if (allowedPlan) {
-        plan = allowedPlan
-        modelPlans.set(peer.peerId, plan)
+      // With attachments, each offer of the seller is a route: the one that keeps
+      // them may be ruled out (a price cap) where another is allowed.
+      const plans = attachmentModalities.length > 0
+        ? resolvePeerRoutePlans(peer, requestProtocol, requestedService, explicitProvider, planOptions)
+        : [modelPlans.get(peer.peerId) ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, planOptions)]
+      const offers = []
+      let rejected: ModelRouteVerdict | null = null
+      for (const plan of plans) {
+        if (!plan?.serviceId) continue
+        const serviceId = plan.serviceId
+        const offer = findExactAdvertisedServiceOffer(peer, plan.provider, serviceId)
+        if (!offer) continue
+        // Price policy against the provider this route sends through, not the router's own pick.
+        const policyRequest = withProviderHeader(routedRequestFor(serviceId), plan.provider)
+        const missingRequired = findMissingRouteParameters(peer, plan, serviceId, requiredParameters)
+        let reason: string | null = null
+        if (missingRequired.length > 0) {
+          log(
+            `Capability filter: peer ${peer.peerId.slice(0, 12)}... service="${serviceId}" `
+            + `missing required parameter(s): ${missingRequired.join(', ')}`,
+          )
+          reason = `missing required parameter(s): ${missingRequired.join(', ')}`
+        } else if (voice !== undefined && speechVoiceProblem(offer.capabilities?.speech, voice)) {
+          log(`Voice filter: peer ${peer.peerId.slice(0, 12)}... service="${serviceId}" does not offer the requested voice`)
+          reason = UNSUPPORTED_VOICE_REASON
+        } else if (!peerAllowedByPolicy(policyRouter, policyRequest, peer)) {
+          reason = buyerConfigReason(policyRouter?.explainPolicyRejection?.(policyRequest, peer) ?? 'outside buyer pricing/reputation limits')
+        }
+        if (reason !== null) {
+          rejected ??= { peer, serviceId, offer, eligible: false, rank: null, reasons: [reason] }
+          continue
+        }
+        const targetProtocol = plan.selection?.targetProtocol ?? requestProtocol
+        const nativeBillingReason = freeOnlyPlan
+          ? this._nativeBillingExclusion(peer, policyRequest, plan.selection?.requiresTransform === true)
+          : null
+        // The gateway's policy judges raw trust (with a live DIFF verdict's cut), never the buyer's price penalty.
+        const facts = requestPolicy ? this._policyFacts(peer, offer, { includeFreeOnlyPricing, targetProtocol }) : null
+        const gatewayReasons = requestPolicy && facts ? policyExclusionReasons(requestPolicy, facts) : []
+        if (includeFreeOnlyPricing && nativeBillingReason) gatewayReasons.push(nativeBillingReason)
+        const pricing = {
+          inputUsdPerMillion: offer.inputUsdPerMillion ?? null,
+          outputUsdPerMillion: offer.outputUsdPerMillion ?? null,
+          minImageUsdPerImage: offer.minImageUsdPerImage ?? null,
+          speechUsdPerCharacter: speechOfferUsdPerCharacter(offer),
+        }
+        offers.push({
+          plan,
+          offer,
+          peer,
+          peerId: peer.peerId,
+          serviceId,
+          targetProtocol,
+          lostAttachments: lostAttachmentCount(plan, attachmentModalities),
+          facts,
+          gatewayReasons,
+          reputation: normalizedModelReputationScore(peer) ?? -1,
+          hasCachedInputPricing: offer.cachedInputUsdPerMillion !== undefined,
+          hasDiffVerdict: hasLiveDiffVerdict(peer, serviceId, this._now()),
+          ...pricing,
+          // Free as the seller bills the protocol the request is sent on.
+          isFree: targetProtocol !== null
+            ? isRouteFreeByPrice(peer, plan.provider, serviceId, targetProtocol)
+            : modelRouteTotalPrice({ peerId: peer.peerId, ...pricing }) === 0,
+        })
       }
-      if (!plan?.serviceId) continue
-      const offer = findExactAdvertisedServiceOffer(peer, plan.provider, plan.serviceId)
-      if (!offer) continue
-      const verdict: ModelRouteVerdict = { peer, serviceId: plan.serviceId, offer, eligible: false, rank: null, reasons: [] }
-      verdicts.set(peer.peerId, verdict)
-      const missingRequired = findMissingRouteParameters(peer, plan, plan.serviceId, requiredParameters)
-      if (missingRequired.length > 0) {
-        log(
-          `Capability filter: peer ${peer.peerId.slice(0, 12)}... service="${plan.serviceId}" `
-          + `missing required parameter(s): ${missingRequired.join(', ')}`,
-        )
-        verdict.reasons.push(`missing required parameter(s): ${missingRequired.join(', ')}`)
-        continue
-      }
-      if (voice !== undefined && speechVoiceProblem(offer.capabilities?.speech, voice)) {
-        log(`Voice filter: peer ${peer.peerId.slice(0, 12)}... service="${plan.serviceId}" does not offer the requested voice`)
-        verdict.reasons.push(UNSUPPORTED_VOICE_REASON)
-        continue
-      }
-      const requestForPolicy = routedRequestFor(plan.serviceId)
-      // Price policy against the provider this route sends through, not the router's own pick.
-      const policyRequest = withProviderHeader(requestForPolicy, plan.provider)
-      if (!peerAllowedByPolicy(policyRouter, policyRequest, peer)) {
-        verdict.reasons.push(buyerConfigReason(policyRouter?.explainPolicyRejection?.(policyRequest, peer) ?? 'outside buyer pricing/reputation limits'))
-        continue
-      }
-      const nativeBillingReason = freeOnlyPlan
-        ? this._nativeBillingExclusion(peer, policyRequest, plan.selection?.requiresTransform === true)
-        : null
-      routeCandidates.push({
-        offer,
-        peer,
-        peerId: peer.peerId,
-        serviceId: plan.serviceId,
-        targetProtocol: plan.selection?.targetProtocol ?? requestProtocol,
-        lostAttachments: lostAttachmentCount(plan, attachmentModalities),
-        nativeBillingReason,
-        reputation: normalizedModelReputationScore(peer) ?? -1,
-        hasCachedInputPricing: offer.cachedInputUsdPerMillion !== undefined,
-        hasDiffVerdict: hasLiveDiffVerdict(peer, plan.serviceId, this._now()),
-        inputUsdPerMillion: offer.inputUsdPerMillion ?? null,
-        outputUsdPerMillion: offer.outputUsdPerMillion ?? null,
-        minImageUsdPerImage: offer.minImageUsdPerImage ?? null,
-        speechUsdPerCharacter: speechOfferUsdPerCharacter(offer),
-      })
+      if (offers.length > 0 || rejected) peerRoutes.push({ peer, offers, rejected })
     }
     const now = this._now()
-    const preferCachedPricing = routeCandidates.some((candidate) => candidate.hasCachedInputPricing)
-    const ranked = routeCandidates.map((candidate) => {
-      const health = this._peerHealth.get(candidate.peer.peerId)
-      const isFree = modelRouteTotalPrice(candidate) === 0
-      return {
-        ...candidate,
-        cachedInputPenalty: preferCachedPricing && !candidate.hasCachedInputPricing && !isFree,
-        effectiveReputationScore: effectiveModelReputationScore(
-          candidate.reputation >= 0 ? candidate.reputation : null,
-          candidate.hasCachedInputPricing,
-          preferCachedPricing,
-          isFree,
-          candidate.hasDiffVerdict,
-        ),
-        peerCooldownUntil: health?.cooldownUntil ?? null,
-        peerFailureStreak: health?.failureStreak ?? 0,
-      }
-    })
-    let candidates: typeof ranked
     const routingPreferences = this._routingPreferences
+    // Under a gateway policy, the buyer's preferences judge the effective trust
+    // its own automatic routing uses. (The buyer's hard limits were already
+    // applied by the router plugin above.)
+    const buyerPreferences = requestPolicy ? this._buyerPreferencePolicy() : null
+    type OfferRoute = (typeof peerRoutes)[number]['offers'][number]
+    // Whether the gateway policy and the buyer's limits allow an offer before any
+    // cached-input penalty, which never cuts an offer that lists a cached-input price.
+    const preliminaryAllowed = (candidate: OfferRoute): boolean => {
+      if (candidate.gatewayReasons.length > 0) return false
+      const trust = effectiveModelReputationScore(
+        candidate.reputation >= 0 ? candidate.reputation : null,
+        candidate.hasCachedInputPricing,
+        false,
+        candidate.isFree,
+        candidate.hasDiffVerdict,
+      )
+      if (buyerPreferences && candidate.facts) {
+        return policyExclusionReasons(buyerPreferences, { ...candidate.facts, trustScore: trust, trustPenalty: null }).length === 0
+      }
+      if (!requestPolicy && routingPreferences) return isModelRouteEligible({ ...candidate, effectiveReputationScore: trust }, routingPreferences)
+      return true
+    }
+    // Read once, from each seller's offer as first chosen (with attachments, the first
+    // the policies allow): an alias a seller is not routed on never costs the others
+    // the missing cached-input price penalty.
+    const preferCachedPricing = peerRoutes.some(({ offers }) => (
+      attachmentModalities.length > 0 ? offers.find(preliminaryAllowed) : offers[0]
+    )?.hasCachedInputPricing === true)
+    type Route = OfferRoute & {
+      cachedInputPenalty: boolean
+      effectiveReputationScore: number | null
+      peerCooldownUntil: number | null
+      peerFailureStreak: number
+    }
+    const ranked: Route[] = []
+    // A seller's free offer the policies allow, for its paid one that keeps the
+    // attachments: tried without deposits, only after a 402.
+    const freeAlternatives = new Map<Route, Route>()
+    for (const { peer, offers, rejected } of peerRoutes) {
+      const health = this._peerHealth.get(peer.peerId)
+      const judged = offers.map((candidate) => {
+        const route: Route = {
+          ...candidate,
+          cachedInputPenalty: preferCachedPricing && !candidate.hasCachedInputPricing && !candidate.isFree,
+          effectiveReputationScore: effectiveModelReputationScore(
+            candidate.reputation >= 0 ? candidate.reputation : null,
+            candidate.hasCachedInputPricing,
+            preferCachedPricing,
+            candidate.isFree,
+            candidate.hasDiffVerdict,
+          ),
+          peerCooldownUntil: health?.cooldownUntil ?? null,
+          peerFailureStreak: health?.failureStreak ?? 0,
+        }
+        // Excluded by the merged policy exactly when excluded by either level.
+        const reasons = [...candidate.gatewayReasons]
+        if (buyerPreferences && candidate.facts) {
+          addBuyerConfigReasons(reasons, policyExclusionReasons(buyerPreferences, {
+            ...candidate.facts, trustScore: modelRouteReputationScore(route), trustPenalty: trustPenalty(route),
+          }))
+        } else if (!requestPolicy && routingPreferences && !isModelRouteEligible(route, routingPreferences)) {
+          reasons.push(...preferenceExclusionReasons(routingPreferences, route.peerId, modelRouteReputationScore(route), trustPenalty(route)))
+        }
+        return { route, reasons }
+      })
+      const primary = judged.find(({ reasons }) => reasons.length === 0)?.route
+      if (!primary) {
+        // Why the seller is out, told on the offer it was first chosen on: one the
+        // gateway allows, else the one its limits ruled out first.
+        const shown = judged.find(({ route }) => route.gatewayReasons.length === 0) ?? (rejected ? null : judged[0])
+        const verdict: ModelRouteVerdict | null = shown
+          ? { peer, serviceId: shown.route.serviceId, offer: shown.route.offer, eligible: false, rank: null, reasons: shown.reasons }
+          : rejected
+        if (verdict) verdicts.set(peer.peerId, verdict)
+        continue
+      }
+      verdicts.set(peer.peerId, { peer, serviceId: primary.serviceId, offer: primary.offer, eligible: false, rank: null, reasons: [] })
+      ranked.push(primary)
+      const freeAlternative = attachmentModalities.length > 0 && !primary.isFree
+        ? judged.find(({ route, reasons }) => reasons.length === 0 && route.isFree)?.route
+        : undefined
+      if (freeAlternative) freeAlternatives.set(primary, freeAlternative)
+    }
+    let candidates: typeof ranked
     const advanceRotation = input.deterministic !== true
     if (requestPolicy && effectivePolicy) {
-      // Exclusions from the merged chain, reported per level: the gateway's
-      // policy on raw trust, the buyer's preferences on the effective trust
-      // its own automatic routing uses. (The buyer's hard limits were
-      // already applied by the router plugin above.) Excluded by the merged
-      // policy exactly when excluded by either level.
-      const buyerPreferences = this._buyerPreferencePolicy()
-      const includeFreeOnlyPricing = isFreeOnlyPolicy(requestPolicy)
-      const allowed = ranked.filter((candidate) => {
-        const facts = this._policyFacts(candidate.peer, candidate.offer, { includeFreeOnlyPricing, targetProtocol: candidate.targetProtocol })
-        const reasons = policyExclusionReasons(requestPolicy, facts)
-        if (includeFreeOnlyPricing && candidate.nativeBillingReason) {
-          reasons.push(candidate.nativeBillingReason)
-        }
-        addBuyerConfigReasons(reasons, policyExclusionReasons(buyerPreferences, {
-          ...facts, trustScore: modelRouteReputationScore(candidate), trustPenalty: trustPenalty(candidate),
-        }))
-        if (reasons.length === 0) return true
-        verdicts.get(candidate.peerId)?.reasons.push(...reasons)
-        return false
-      })
       candidates = routingPreferences
-        ? rankModelRoutes(allowed, rankingPreferences(routingPreferences, effectivePolicy), now, {
+        ? rankModelRoutes(ranked, rankingPreferences(routingPreferences, effectivePolicy), now, {
           rotationKey: requestedService,
           advance: advanceRotation,
         })
-        : this._readyFirst(allowed, verdicts, now, { advance: advanceRotation, key: requestedService })
+        : this._readyFirst(ranked, verdicts, now, { advance: advanceRotation, key: requestedService })
     } else if (routingPreferences) {
-      candidates = []
-      for (const candidate of rankModelRoutes(ranked, routingPreferences, now, {
+      candidates = rankModelRoutes(ranked, routingPreferences, now, {
         rotationKey: requestedService,
         advance: advanceRotation,
-      })) {
-        if (isModelRouteEligible(candidate, routingPreferences)) {
-          candidates.push(candidate)
-        } else {
-          verdicts.get(candidate.peerId)?.reasons.push(
-            ...preferenceExclusionReasons(routingPreferences, candidate.peerId, modelRouteReputationScore(candidate), trustPenalty(candidate)),
-          )
-        }
-      }
+      })
     } else {
       candidates = this._readyFirst(ranked, verdicts, now, { advance: !input.deterministic, key: requestedService })
     }
@@ -2330,7 +2357,7 @@ export class BuyerProxy {
     // seen them do: expected cost of a successful answer, spread across the
     // sellers close to the best. An explicit gateway sort or route chain
     // reorders afterwards, but still tries unhealthy sellers late.
-    const adaptive = orderAdaptiveRoutes(candidates, (candidate) => ({
+    const adaptiveInput = (candidate: (typeof ranked)[number]): AdaptiveRouteInput => ({
       peerId: candidate.peerId,
       serviceId: this._healthServiceKey(candidate.serviceId),
       inputUsdPerMillion: candidate.inputUsdPerMillion,
@@ -2339,11 +2366,12 @@ export class BuyerProxy {
         ? candidate.speechUsdPerCharacter * speechCharacters
         : candidate.minImageUsdPerImage,
       coolingDown: isCooling(candidate) || isRateLimited(candidate),
-      ...(openChannels ? { channelOpen: modelRouteTotalPrice(candidate) === 0 || openChannels.has(candidate.peerId.toLowerCase()) } : {}),
+      ...(openChannels ? { channelOpen: candidate.isFree || openChannels.has(candidate.peerId.toLowerCase()) } : {}),
       saturated: typeof candidate.peer.maxConcurrency === 'number' && candidate.peer.maxConcurrency > 0
         && (this._inFlightBySeller.get(candidate.peerId.toLowerCase()) ?? 0) >= candidate.peer.maxConcurrency,
       reported: candidate.offer.performance ?? null,
-    }), this._sellerHealth, shape, {
+    })
+    const adaptive = orderAdaptiveRoutes(candidates, adaptiveInput, this._sellerHealth, shape, {
       now,
       affinityKey: input.affinityKey ?? null,
       ...this._adaptiveRouting,
@@ -2424,6 +2452,45 @@ export class BuyerProxy {
     const poolWeight = (candidate: (typeof ranked)[number]): number => 1 / Math.max(healthOf(candidate).score, 1e-9) ** 2
     const poolTotal = pool.reduce((sum, candidate) => sum + poolWeight(candidate), 0)
     const selections = new Map<(typeof ranked)[number], RouteSelection>()
+    // Why `candidate` serves, for the gateway's request log, from its `health` score.
+    const routeSelection = (candidate: (typeof ranked)[number], health: AdaptiveRouteScore): RouteSelection => {
+      const position = chainPosition?.get(normalizePolicyPeerId(candidate.peerId))
+      const reported = candidate.offer.performance
+      const stats = health.stats
+      const inPool = pool.includes(candidate)
+      return {
+        expectedCostUsd: health.score,
+        expectedPriceUsd: health.expectedPriceUsd,
+        expectedSeconds: health.expectedSeconds,
+        successRate: health.successProbability,
+        observations: stats ? stats.successes + stats.failures : 0,
+        record: !stats ? 'none' : this._sellerHealth.hasRecord(candidate.peerId, this._healthServiceKey(candidate.serviceId)) ? 'model' : 'other-models',
+        firstTokenMs: health.observedFirstTokenMs,
+        tokensPerSecond: health.observedTokensPerSecond,
+        lastSuccessAt: stats && stats.lastSuccessAt > 0 ? stats.lastSuccessAt : null,
+        lastFailureAt: stats && stats.lastFailureAt > 0 ? stats.lastFailureAt : null,
+        lastFailureReason: stats?.lastFailureReason ?? null,
+        failing: health.unhealthy,
+        coolingDown: isCooling(candidate),
+        stale: health.stale,
+        ordering: selectionOrdering,
+        sharesTraffic: inPool && pool.length > 1,
+        trafficShare: inPool && pool.length > 1 && poolTotal > 0 ? poolWeight(candidate) / poolTotal : null,
+        poolSize: pool.length,
+        channel: candidate.isFree ? 'free' : openChannels ? (openChannels.has(candidate.peerId.toLowerCase()) ? 'open' : 'new') : null,
+        inFlight: this._inFlightBySeller.get(candidate.peerId.toLowerCase()) ?? 0,
+        maxConcurrency: typeof candidate.peer.maxConcurrency === 'number' && candidate.peer.maxConcurrency > 0 ? candidate.peer.maxConcurrency : null,
+        routeChainPosition: position !== undefined ? position + 1 : null,
+        ...(reported ? {
+          reported: {
+            requests: reported.requests,
+            successRate: reported.successRate,
+            firstTokenMsP50: reported.firstTokenMsP50 ?? null,
+            tokensPerSecondP50: reported.tokensPerSecondP50 ?? null,
+          },
+        } : {}),
+      }
+    }
     candidates.forEach((candidate, index) => {
       const verdict = verdicts.get(candidate.peerId)
       if (!verdict) return
@@ -2435,7 +2502,7 @@ export class BuyerProxy {
       if (isCooling(candidate)) verdict.reasons.push('cooling down (tried last)')
       else if (health.unhealthy) verdict.reasons.push(`failing lately: ${health.stats?.lastFailureReason ?? 'failed requests'} (tried after healthy sellers)`)
       if (pool.length > 1 && pool.includes(candidate)) verdict.reasons.push(`shares traffic with ${pool.length - 1} other seller(s)`)
-      if (modelRouteTotalPrice(candidate) === 0) verdict.reasons.push('free')
+      if (candidate.isFree) verdict.reasons.push('free')
       const reported = candidate.offer.performance
       let basis = ''
       if (!health.stats) {
@@ -2447,45 +2514,19 @@ export class BuyerProxy {
       if (latency !== null) verdict.reasons.push(`first token ~${Math.round(latency)}ms`)
       const throughput = health.observedTokensPerSecond
       if (throughput !== null) verdict.reasons.push(`~${Math.round(throughput)} tok/s`)
-      const healthKey = this._healthServiceKey(candidate.serviceId)
-      const stats = health.stats
-      const inPool = pool.includes(candidate)
-      const maxConcurrency = typeof candidate.peer.maxConcurrency === 'number' && candidate.peer.maxConcurrency > 0 ? candidate.peer.maxConcurrency : null
-      const selection: RouteSelection = {
-        expectedCostUsd: health.score,
-        expectedPriceUsd: health.expectedPriceUsd,
-        expectedSeconds: health.expectedSeconds,
-        successRate: health.successProbability,
-        observations: stats ? stats.successes + stats.failures : 0,
-        record: !stats ? 'none' : this._sellerHealth.hasRecord(candidate.peerId, healthKey) ? 'model' : 'other-models',
-        firstTokenMs: latency,
-        tokensPerSecond: throughput,
-        lastSuccessAt: stats && stats.lastSuccessAt > 0 ? stats.lastSuccessAt : null,
-        lastFailureAt: stats && stats.lastFailureAt > 0 ? stats.lastFailureAt : null,
-        lastFailureReason: stats?.lastFailureReason ?? null,
-        failing: health.unhealthy,
-        coolingDown: isCooling(candidate),
-        stale: health.stale,
-        ordering: selectionOrdering,
-        sharesTraffic: inPool && pool.length > 1,
-        trafficShare: inPool && pool.length > 1 && poolTotal > 0 ? poolWeight(candidate) / poolTotal : null,
-        poolSize: pool.length,
-        channel: modelRouteTotalPrice(candidate) === 0 ? 'free' : openChannels ? (openChannels.has(candidate.peerId.toLowerCase()) ? 'open' : 'new') : null,
-        inFlight: this._inFlightBySeller.get(candidate.peerId.toLowerCase()) ?? 0,
-        maxConcurrency,
-        routeChainPosition: position !== undefined ? position + 1 : null,
-        ...(reported ? {
-          reported: {
-            requests: reported.requests,
-            successRate: reported.successRate,
-            firstTokenMsP50: reported.firstTokenMsP50 ?? null,
-            tokensPerSecondP50: reported.tokensPerSecondP50 ?? null,
-          },
-        } : {}),
-      }
+      const selection = routeSelection(candidate, health)
       verdict.selection = selection
       selections.set(candidate, selection)
     })
+    // A free alternative is scored as a route of its own: its own price and record,
+    // against the same network speed, with no channel to open and no traffic share.
+    const network = networkSpeed([...adaptive.scores.values()].map(({ stats }) => stats), shape.streamed)
+    for (const [primary, alternative] of freeAlternatives) {
+      if (!selections.has(primary)) continue
+      const stats = this._sellerHealth.stats(alternative.peerId, this._healthServiceKey(alternative.serviceId), now)
+      const free = { ...adaptiveInput(alternative), inputUsdPerMillion: 0, outputUsdPerMillion: 0, requestUsd: 0, channelOpen: true }
+      selections.set(alternative, routeSelection(alternative, scoreAdaptiveRoute(free, stats, shape, network, now)))
+    }
     // How the first seller came to be first, for the request's record.
     const first = candidates[0]
     let firstPick: ServedSelection['pick'] = 'order'
@@ -2494,7 +2535,7 @@ export class BuyerProxy {
       else if (conversationFirst || (input.affinityKey && pool.length > 1 && pool.includes(first) && first === adaptive.ordered[0])) firstPick = 'conversation'
       else if (first === adaptive.ordered[0] && pool.includes(first)) firstPick = pool.length > 1 ? 'spread' : 'best'
     }
-    return { candidates, verdicts: [...verdicts.values()], effectivePolicy, explored: adaptive.explored, selections, firstPick }
+    return { candidates, verdicts: [...verdicts.values()], effectivePolicy, explored: adaptive.explored, selections, firstPick, freeAlternatives }
   }
 
   /**
@@ -5079,9 +5120,8 @@ export class BuyerProxy {
     selection: RouterSelection,
     peers: PeerInfo[],
   ): Promise<void> {
-    const { request, requiredParameters, requestPolicy, signal, routingConversationKey, spendAttributionTag, conversationBody } = context
-    const requestProtocol = detectRequestServiceApiProtocol(request)
-    const attachmentModalities = requestProtocol && conversationBody ? requestAttachmentModalities(requestProtocol, conversationBody) : []
+    const { request, requiredParameters, requestPolicy, signal, routingConversationKey, spendAttributionTag } = context
+    const attachmentModalities = attachmentModalitiesFor(context, detectRequestServiceApiProtocol(request))
     const conversationId = this._trackRouterConversation(context)
     if (conversationId && selection.service) this._conversations.setLastRouter(conversationId, `${selection.service.peerId}@${selection.service.serviceId}`)
     // Merged into whatever answer this request gets, so a gateway can tell routed requests (and failed rankings) apart.
@@ -5089,7 +5129,7 @@ export class BuyerProxy {
       res.setHeader(ROUTER_PEER_ID_HEADER, selection.service.peerId.toLowerCase())
       res.setHeader(ROUTER_SERVICE_HEADER, selection.service.serviceId)
     }
-    let recommendations: RouteRecommendation[]
+    let ordered: RankedRouteRecommendation[]
     try {
       const client = this._modelRoutingClient
       if (!selection.service) throw new Error('Select an exact routing-service target')
@@ -5109,7 +5149,9 @@ export class BuyerProxy {
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
         { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), attachmentModalities }))
-      recommendations = await executeRouterSelection({
+      // Recommendations are ordered by what the router was actually offered (its model list and price limits applied).
+      let listedCandidates: readonly ExecutionCandidate[] = candidates
+      const recommendations = await executeRouterSelection({
         node: this._node, client, request, peers, candidates,
         conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
         freeOnly: isFreeOnlyPolicy(requestPolicy),
@@ -5120,7 +5162,9 @@ export class BuyerProxy {
           if (spendAttributionTag) this._spendAttribution.track(requestId, spendAttributionTag, 'routing')
           if (conversationId) this._trackRequestConversation(requestId, conversationId, context.trackedRequestIds, { purpose: 'routing' })
         },
+        onListedCandidates: (listed) => { listedCandidates = listed },
       })
+      ordered = orderRouterRecommendations(recommendations, listedCandidates)
     } catch (error) {
       // Report routing failures rather than silently choosing a model for the user.
       const message = error instanceof Error ? error.message : String(error)
@@ -5139,17 +5183,27 @@ export class BuyerProxy {
     }
 
     let lastFailure: DispatchFailure | null = null
-    for (const [index, recommendation] of recommendations.entries()) {
+    // Set once a recommended seller refused for lack of deposits: only free recommendations are still worth trying.
+    let unfunded = false
+    for (const [index, { recommendation, rank, free }] of ordered.entries()) {
       // Never switch sellers once the user has disconnected or a response has started.
       if (signal.aborted || res.headersSent || res.writableEnded) return
-      res.setHeader(ROUTER_RANK_HEADER, String(index + 1))
+      if (unfunded && !free) continue
+      // A free recommendation the attachment order put later is still a route for a buyer without deposits.
+      const freeLeft = attachmentModalities.length > 0 && ordered.slice(index + 1).some((entry) => entry.free)
+      res.setHeader(ROUTER_RANK_HEADER, String(rank))
       // Each attempt has its own billing ID, but all attempts count as one chat turn.
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
       if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
       if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, context.trackedRequestIds, { parentRequestId: request.requestId })
-      const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation')
+      const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation', { allowBuyer402Fallback: freeLeft, unfunded })
       if (result.done) return
       lastFailure = result
+      if (result.statusCode === 402 && isBuyerFault(result) && freeLeft) {
+        unfunded = true
+        log(`No deposits to pay recommendation ${recommendation.serviceId}; trying free recommendations only.`)
+        continue
+      }
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
       // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
       if (result.errorMessage !== null || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
@@ -5391,6 +5445,15 @@ export class BuyerProxy {
     trackedConversationId: string | null,
     /** `recommendation`: a routing service's pick, whose seller, if it names one, is pinned, but not by the user. */
     source: 'direct' | 'recommendation',
+    {
+      allowBuyer402Fallback = false,
+      unfunded: initialUnfunded = false,
+    }: {
+      /** A free recommendation is still to try: a pinned seller's 402 to this buyer is returned, not written. */
+      allowBuyer402Fallback?: boolean
+      /** An earlier recommendation's seller already refused this buyer for lack of deposits. */
+      unfunded?: boolean
+    } = {},
   ): Promise<PeerDispatchResult> {
     // A chat switched while this request is in flight must keep the new route.
     const conversationPinAtRouting = trackedConversationId
@@ -5423,10 +5486,6 @@ export class BuyerProxy {
     const explicitProvider = getExplicitProviderOverride(serializedReq)
     const explicitPeerId = getExplicitPeerIdOverride(serializedReq, effectivePinnedPeer ?? undefined, bodyPinnedPeer)
     log(`Routing hints: provider=${explicitProvider ?? 'auto'} pin-peer=${explicitPeerId ?? 'none'}`)
-    // What a translated request would lose on a route whose service does not take it.
-    const attachmentModalities = requestProtocol && context.conversationBody
-      ? requestAttachmentModalities(requestProtocol, context.conversationBody)
-      : []
     const trace = traceFor(res)
     if (trace) {
       trace.protocol = telemetryProtocol(requestProtocol, nativeVideo !== null)
@@ -5492,6 +5551,7 @@ export class BuyerProxy {
     }
 
     if (!explicitPeerId && requestedService) {
+      const attachmentModalities = attachmentModalitiesFor(context, requestProtocol)
       // An image edit needs a seller that takes an input image, so automatic
       // routing requires `image` as if the caller had sent it in
       // REQUIRED_PARAMETERS_HEADER. A pinned seller stays the caller's choice.
@@ -5557,7 +5617,7 @@ export class BuyerProxy {
         plan = planRoutes(selection)
       }
       const { candidatePeers: modelPeers, routePlanByPeerId: modelPlans } = selection
-      const { candidates, verdicts, effectivePolicy, explored, selections, firstPick } = plan
+      const { candidates, verdicts, effectivePolicy, explored, selections, firstPick, freeAlternatives } = plan
       const requireVerified = effectivePolicy?.requireVerified === true
       const requireTee = effectivePolicy?.requireTee === true
       if (candidates.length === 0) {
@@ -5656,7 +5716,7 @@ export class BuyerProxy {
       let lastVerificationError: string | null = null
       // Set once a seller refused for lack of deposits: every other paid
       // seller would too, so only free ones are still worth trying.
-      let unfunded = false
+      let unfunded = initialUnfunded
       // Sellers that failed this request, whatever the failure: an error
       // status, a dropped request, an empty answer. If a later seller serves
       // the same request, they could have too, and each failure counts
@@ -5683,55 +5743,30 @@ export class BuyerProxy {
       // A priced model with its own free allowance may still serve a buyer
       // without deposits: the seller answers 402 only when the allowance is out.
       const servesUnfunded = (candidate: (typeof candidates)[number]): boolean =>
-        modelRouteTotalPrice(candidate) === 0
-        || parseServiceFreeTierProgram(candidate.peer.capabilities, candidate.serviceId) !== null
-      // A request with attachments may have planned a seller's paid offer that
-      // keeps them over its free one that would not. Without deposits, the free
-      // offers the policies allow, of the sellers from `from` on, are still worth trying.
-      // A paid offer with its own free allowance counts too: the allowance may be used up.
-      const freeOfferCandidates = (from: number): typeof candidates => candidates.slice(from).flatMap((candidate) => {
-        const { peer } = candidate
-        if (modelRouteTotalPrice(candidate) === 0) return []
-        const freePlan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, {
-          voice: requestedVoice, preferFreeRoutes: true, requiredParameters: routeRequiredParameters,
-        })
-        const targetProtocol = freePlan?.selection?.targetProtocol
-        if (!freePlan?.serviceId || !targetProtocol
-          || routeOfferKey(freePlan) === routeOfferKey({ provider: candidate.offer.provider, serviceId: candidate.serviceId })
-          || !isRouteFreeByPrice(peer, freePlan.provider, freePlan.serviceId, targetProtocol)) return []
-        const offer = findExactAdvertisedServiceOffer(peer, freePlan.provider, freePlan.serviceId)
-        if (!offer || !this._routeAllowedByPolicy(peer, withRoutedModel(serializedReq, freePlan.serviceId), freePlan, offer, requestPolicy, requestProtocol)) return []
-        modelPlans.set(peer.peerId, freePlan)
-        const freeCandidate = {
-          ...candidate,
-          offer,
-          serviceId: freePlan.serviceId,
-          targetProtocol,
-          lostAttachments: lostAttachmentCount(freePlan, attachmentModalities),
-          inputUsdPerMillion: 0,
-          outputUsdPerMillion: 0,
-        }
-        // The gateway's record of why this seller served names the free offer, not the refused paid one.
-        const selection = selections.get(candidate)
-        if (selection) {
-          selections.set(freeCandidate, {
-            ...selection,
-            expectedCostUsd: Math.max(0, selection.expectedCostUsd - (selection.expectedPriceUsd ?? 0) / Math.max(selection.successRate, 0.01)),
-            expectedPriceUsd: 0,
-            channel: 'free',
-          })
-        }
-        return [freeCandidate]
-      })
+        candidate.isFree || parseServiceFreeTierProgram(candidate.peer.capabilities, candidate.serviceId) !== null
       if (trace) {
-        trace.freeSellersKnown = candidates.filter((candidate) => modelRouteTotalPrice(candidate) === 0).length
+        trace.freeSellersKnown = candidates.filter((candidate) => candidate.isFree || freeAlternatives.has(candidate)).length
         trace.previousSkipped = this._previousSellerSkipped(trace.previousSeller, candidates, verdicts)
       }
+      // Counted before a 402 appends sellers' free offers: each seller once, at its planned rank.
+      const eligibleSellerCount = candidates.length
+      const sellerRankByPeer = new Map(candidates.map((candidate, rank) => [candidate.peerId, rank + 1]))
+      // Already refused by an earlier recommendation: a seller's free offer without the attachments is still a route.
+      if (unfunded && attachmentModalities.length > 0) {
+        for (const candidate of candidates.slice()) {
+          const alternative = freeAlternatives.get(candidate)
+          if (alternative) candidates.push(alternative)
+        }
+      }
+      let attemptCount = 0
       for (const [index, selected] of candidates.entries()) {
         if (unfunded && !servesUnfunded(selected)) {
           if (trace && selected.peerId.toLowerCase() === trace.previousSeller) trace.previousSkipped = 'needs_funds'
           continue
         }
+        // A seller that fails its verification below was still tried.
+        const attempt = attemptCount
+        attemptCount += 1
         const buyerIdentity = serializedReq.headers[BUYER_IDENTITY_HEADER]
         // A passing TEE check on a required route pins the request to the attested connection.
         let teeBinding: string | null = null
@@ -5747,21 +5782,24 @@ export class BuyerProxy {
 
         // Why this seller serves the request, for the gateway's request log. A
         // seller that fails is replaced by the next one's before any header goes out.
+        const sellerRank = sellerRankByPeer.get(selected.peerId) ?? index + 1
         const selection = selections.get(selected)
         if (selection && !res.headersSent) {
           res.setHeader(ROUTE_SELECTION_HEADER, encodeServedSelection({
             ...selection,
-            rank: index + 1,
-            of: candidates.length,
-            attempt: index,
-            pick: index === 0 ? firstPick : failedSellers.size > 0 || lastRetry !== null ? 'failover' : 'order',
+            rank: sellerRank,
+            of: eligibleSellerCount,
+            attempt,
+            pick: attempt === 0 ? firstPick : failedSellers.size > 0 || lastRetry !== null ? 'failover' : 'order',
           }))
         }
         const rateLimitKey = rateLimitedSellerKey(buyerIdentity, selected.peer.peerId, selected.offer.provider, selected.serviceId)
+        // The sellers still to try: without deposits, only those that may serve free.
+        const remaining = candidates.slice(index + 1).filter((candidate) => !unfunded || servesUnfunded(candidate))
         // Sellers that asked this buyer to retry later are ordered last and
         // are no fallback to time this one against: it keeps the full timeout.
         const now = this._now()
-        const unmarkedAfter = candidates.slice(index + 1).some((candidate) =>
+        const unmarkedAfter = remaining.some((candidate) =>
           !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now))
         for (let peerAttempt = 0; peerAttempt < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER; peerAttempt += 1) {
           // A long retry-after from an earlier attempt marks this seller; its answer ends that mark.
@@ -5773,18 +5811,17 @@ export class BuyerProxy {
             + `attempt=${peerAttempt + 1}/${MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER}`,
           )
           if (trace) {
-            trace.sellerTier = modelRouteTotalPrice(selected) === 0 ? 'free' : 'paid'
-            trace.candidates = candidates.length
-            trace.rank = index + 1
+            trace.sellerTier = selected.isFree ? 'free' : 'paid'
+            trace.candidates = eligibleSellerCount
+            trace.rank = sellerRank
           }
           const result = await this._dispatchToPeer(
             res,
             serializedReq,
             selected.peer,
-            modelPlans,
+            selected.plan,
             requestProtocol,
             selected.serviceId,
-            explicitProvider,
             router,
             false,
             signal,
@@ -5792,13 +5829,13 @@ export class BuyerProxy {
               gatewayRouted: requestPolicy !== null,
               freeOnly,
               routingConversationKey,
-              extraAttempt: !comparisonUsed && index + 1 < candidates.length,
+              extraAttempt: !comparisonUsed && remaining.length > 0,
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
               // seller it stands in for would.
               attemptTimeoutMs: unmarkedAfter && !nativeVideo
-                ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1]! : selected, shape)
+                ? this._attemptTimeoutMs(selected === explored ? (remaining[0] ?? selected) : selected, shape)
                 : null,
               teeBinding,
             },
@@ -5844,10 +5881,13 @@ export class BuyerProxy {
             }
           }
           if (isBuyerFault(result)) {
-            if (result.statusCode === 402 && !unfunded && attachmentModalities.length > 0
-              && !candidates.slice(index + 1).some(servesUnfunded)) {
-              // Tried after the sellers still in the list, which the loop skips.
-              candidates.push(...freeOfferCandidates(index))
+            if (result.statusCode === 402 && !unfunded && attachmentModalities.length > 0) {
+              // A seller planned on a paid offer that keeps the attachments may still
+              // answer on its free one without them: tried after the sellers still in the list.
+              for (const candidate of candidates.slice(index)) {
+                const alternative = freeAlternatives.get(candidate)
+                if (alternative) candidates.push(alternative)
+              }
             }
             const freeLeft = candidates.slice(index + 1).some(servesUnfunded)
             if (result.statusCode === 402 && freeLeft) {
@@ -6112,14 +6152,13 @@ export class BuyerProxy {
       res,
       pinnedRequest,
       selectedPeer,
-      routingPlans,
+      selectedPlan,
       requestProtocol,
       requestedService,
-      explicitProvider,
       router,
       true,
       signal,
-      { routingConversationKey, teeBinding, freeOnly: isFreeOnlyPolicy(pinnedPolicy) },
+      { routingConversationKey, teeBinding, freeOnly: isFreeOnlyPolicy(pinnedPolicy), allowBuyer402Fallback },
     )
     trace?.noteAttemptResult(result, res.statusCode, Date.now())
     const interruption = result.done ? dispatchInterruption(result) : null
@@ -6273,10 +6312,9 @@ export class BuyerProxy {
     res: ServerResponse,
     serializedReq: SerializedHttpRequest,
     selectedPeer: PeerInfo,
-    routePlanByPeerId: Map<string, PeerProtocolRoutePlan>,
+    selectedRoutePlan: PeerProtocolRoutePlan | null,
     requestProtocol: ServiceApiProtocol | null,
     requestedService: string | null,
-    explicitProvider: string | null,
     router: Router | null,
     pinned: boolean,
     requestSignal: AbortSignal,
@@ -6287,6 +6325,7 @@ export class BuyerProxy {
       extraAttempt = false,
       attemptTimeoutMs = null,
       teeBinding = null,
+      allowBuyer402Fallback = false,
     }: {
       gatewayRouted?: boolean
       freeOnly?: boolean
@@ -6296,12 +6335,12 @@ export class BuyerProxy {
       attemptTimeoutMs?: number | null
       /** Send only on the connection with this session hash (a required TEE attestation's). */
       teeBinding?: string | null
+      /** A pinned seller's own 402 to this buyer is returned, not written, so the caller can try a free route. */
+      allowBuyer402Fallback?: boolean
     } = {},
   ): Promise<PeerDispatchResult> {
     traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now())
     const gatewayAutoRoute = gatewayRouted && !pinned
-    const selectedRoutePlan = routePlanByPeerId.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode: 'lenient' })
 
     if (!selectedRoutePlan) {
       return { done: false, statusCode: 502, responseBody: Buffer.from('No compatible provider route'), responseHeaders: { 'content-type': 'text/plain' }, errorMessage: null }
@@ -6386,6 +6425,7 @@ export class BuyerProxy {
         gatewayAutoRoute,
         extraAttempt: extraAttempt && responseFault !== 'buyer',
         buyerFault: responseFault === 'buyer',
+        allowBuyer402Fallback,
       })) {
         return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer }
       }

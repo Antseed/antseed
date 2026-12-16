@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { DEFAULT_MODEL_ROUTING_PREFERENCES, type PeerInfo, type SerializedHttpRequest } from '@antseed/node'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
-import { RouterCannotRankError } from '@antseed/router-core'
-import { eligibleRouterCandidates, executeRouterSelection, requestForRecommendation, resolveRouterRecommendations, RoutingModelsCache } from './router-execution.js'
+import { ModelRoutingClient, RouterCannotRankError } from '@antseed/router-core'
+import { eligibleRouterCandidates, executeRouterSelection, orderRouterRecommendations, requestForRecommendation, resolveRouterRecommendations, RoutingModelsCache } from './router-execution.js'
 
 const peer = {
   peerId: 'a'.repeat(40) as PeerInfo['peerId'], providers: ['openai'], lastSeen: Date.now(), reputationScore: 90,
@@ -348,42 +348,55 @@ test('one seller advertising a model under several names is sent to the router o
   }
 })
 
-test('paid routing ranks only the candidates that keep the request attachments, unless the limits rule them out', async () => {
-  const screenshot: SerializedHttpRequest = {
-    ...request, path: '/v1/messages', headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
-    body: Buffer.from(JSON.stringify({ model: 'antseed', max_tokens: 100, messages: [
-      { role: 'user', content: 'Show me the screenshot.' },
+const screenshotTurn = (withScreenshot: boolean): SerializedHttpRequest => ({
+  ...request, path: '/v1/messages', headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
+  body: Buffer.from(JSON.stringify({ model: 'antseed', max_tokens: 100, messages: [
+    { role: 'user', content: 'Show me the screenshot.' },
+    ...(withScreenshot ? [
       { role: 'assistant', content: [{ type: 'tool_use', id: 'c1', name: 'screenshot', input: {} }] },
       { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: [
         { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } },
       ] }] },
-    ] })),
-  }
-  const seller = (id: string, serviceId: string, usd: number, inputs: Array<'text' | 'image'>) => ({
-    ...peer, peerId: id.repeat(40) as PeerInfo['peerId'],
-    providerPricing: { openai: { defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd }, services: { [serviceId]: { inputUsdPerMillion: usd, outputUsdPerMillion: usd } } } },
-    providerServiceApiProtocols: { openai: { services: { [serviceId]: ['openai-chat-completions'] } } },
-    providerServiceCapabilities: { openai: { services: { [serviceId]: { inputs } } } },
-  }) as PeerInfo
-  const imageSeller = seller('b', 'model-vision', 5, ['text', 'image'])
-  const textSeller = seller('c', 'model-a', 1, ['text'])
+    ] : []),
+  ] })),
+})
+const attachmentSeller = (id: string, serviceId: string, usd: number, inputs: Array<'text' | 'image'>) => ({
+  ...peer, peerId: id.repeat(40) as PeerInfo['peerId'],
+  providerPricing: { openai: { defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd }, services: { [serviceId]: { inputUsdPerMillion: usd, outputUsdPerMillion: usd } } } },
+  providerServiceApiProtocols: { openai: { services: { [serviceId]: ['openai-chat-completions'] } } },
+  providerServiceCapabilities: { openai: { services: { [serviceId]: { inputs } } } },
+}) as PeerInfo
+
+test('paid routing ranks every eligible candidate and tries the ones that keep the request attachments first', async () => {
+  const screenshot = screenshotTurn(true)
+  const imageSeller = attachmentSeller('b', 'model-vision', 5, ['text', 'image'])
+  const textSeller = attachmentSeller('c', 'model-a', 1, ['text'])
   const peers = [imageSeller, textSeller]
   const found = eligibleRouterCandidates(screenshot, peers, [], null, () => true, { attachmentModalities: ['image'] })
-  assert.deepEqual(found.map(candidate => [candidate.serviceId, candidate.lostAttachments]), [['model-vision', 0], ['model-a', 1]])
+  assert.deepEqual(found.map(candidate => [candidate.serviceId, candidate.lostAttachments, candidate.free]), [['model-vision', 0, false], ['model-a', 1, false]])
 
-  let sent: readonly object[] = []
+  let sent: ReadonlyArray<{ serviceId: string }> = []
   let maxPricing: { inputUsdPerMillion: number; cachedInputUsdPerMillion: number; outputUsdPerMillion: number } | undefined
   const client: ModelRoutingClientApi = {
     listModels: async () => [{ id: '*', ...(maxPricing ? { maxPricing } : {}) }],
+    // A router that ranks the cheapest first: the text-only route ahead of the one that keeps the screenshot.
     async selectRoute(_request, _peers, context) {
       sent = context.candidates
-      return context.candidates.map(({ serviceId }) => ({ serviceId }))
+      return [...context.candidates].sort((a, b) => a.inputUsdPerMillion - b.inputUsdPerMillion).map(({ serviceId }) => ({ serviceId }))
     },
   }
   const args = { node: unusedNode, client, request: screenshot, peers, candidates: found, conversationKey: null,
     signal: new AbortController().signal, selection: routerSelection }
-  assert.deepEqual(await executeRouterSelection(args), [{ serviceId: 'model-vision', provider: 'openai' }])
-  assert.deepEqual(sent.map(candidate => Object.keys(candidate).filter(key => key === 'peer' || key === 'lostAttachments')), [[]])
+  // The router's order is kept, and its ranks travel with the attachment order.
+  const recommended = await executeRouterSelection(args)
+  assert.deepEqual(recommended, [
+    { serviceId: 'model-a', provider: 'openai' },
+    { serviceId: 'model-vision', provider: 'openai' },
+  ])
+  assert.deepEqual(orderRouterRecommendations(recommended, found).map(({ recommendation, rank }) => [recommendation.serviceId, rank]),
+    [['model-vision', 2], ['model-a', 1]])
+  assert.deepEqual(sent.map(candidate => candidate.serviceId), ['model-vision', 'model-a'])
+  assert.deepEqual(sent.map(candidate => Object.keys(candidate).filter(key => key === 'peer' || key === 'lostAttachments' || key === 'free')), [[], []])
 
   // Left out by the allow list or the router's price limit, the preserving seller yields to the text-only one.
   const allowedModels = [{ provider: 'openai', serviceId: 'model-a' }]
@@ -408,8 +421,13 @@ test('paid routing ranks only the candidates that keep the request attachments, 
   const aliasArgs = { ...args, peers: [aliased], candidates: aliases, modelsCache: new RoutingModelsCache(0) }
   assert.deepEqual(await executeRouterSelection(aliasArgs), [{ serviceId: 'glm-5-3', provider: 'openai' }])
   maxPricing = undefined
-  assert.deepEqual(await executeRouterSelection({ ...aliasArgs, modelsCache: new RoutingModelsCache(0) }),
-    [{ serviceId: 'glm-5.3', provider: 'openai' }])
+  const aliasRecommended = await executeRouterSelection({ ...aliasArgs, modelsCache: new RoutingModelsCache(0) })
+  assert.deepEqual(aliasRecommended, [
+    { serviceId: 'glm-5-3', provider: 'openai' },
+    { serviceId: 'glm-5.3', provider: 'openai' },
+  ])
+  assert.deepEqual(orderRouterRecommendations(aliasRecommended, aliases).map(({ recommendation, rank }) => [recommendation.serviceId, rank]),
+    [['glm-5.3', 2], ['glm-5-3', 1]])
 
   // A buyer limit on the image name keeps the text one, at its own price.
   const sentModel = (candidateRequest: SerializedHttpRequest) => (JSON.parse(Buffer.from(candidateRequest.body).toString('utf8')) as { model: string }).model
@@ -417,4 +435,97 @@ test('paid routing ranks only the candidates that keep the request attachments, 
   assert.deepEqual(capped.map(candidate => [candidate.serviceId, candidate.inputUsdPerMillion, candidate.lostAttachments]), [['glm-5-3', 1, 1]])
   assert.deepEqual(await executeRouterSelection({ ...aliasArgs, candidates: capped, modelsCache: new RoutingModelsCache(0) }),
     [{ serviceId: 'glm-5-3', provider: 'openai' }])
+})
+
+test('a model-only recommendation is ordered by the sellers the router was offered, not one its price limit left out', async () => {
+  const screenshot = screenshotTurn(true)
+  // model-a: an expensive seller that keeps the screenshot and a cheap text-only one; model-vision keeps it at a mid price.
+  const expensiveVision = attachmentSeller('b', 'model-a', 5, ['text', 'image'])
+  const cheapText = attachmentSeller('c', 'model-a', 1, ['text'])
+  const midVision = attachmentSeller('d', 'model-vision', 2, ['text', 'image'])
+  const peers = [expensiveVision, cheapText, midVision]
+  const found = eligibleRouterCandidates(screenshot, peers, [], null, () => true, { attachmentModalities: ['image'] })
+  const client: ModelRoutingClientApi = {
+    listModels: async () => [{ id: '*', maxPricing: { inputUsdPerMillion: 3, cachedInputUsdPerMillion: 3, outputUsdPerMillion: 3 } }],
+    // Ranks the cheapest model first and names no seller.
+    async selectRoute(_request, _peers, context) {
+      return [...context.candidates].sort((a, b) => a.inputUsdPerMillion - b.inputUsdPerMillion).map(({ serviceId }) => ({ serviceId }))
+    },
+  }
+  let listed: Parameters<typeof orderRouterRecommendations>[1] = found
+  const recommended = await executeRouterSelection({ node: unusedNode, client, request: screenshot, peers, candidates: found,
+    conversationKey: null, signal: new AbortController().signal, selection: routerSelection, modelsCache: new RoutingModelsCache(0),
+    onListedCandidates: (sent) => { listed = sent } })
+  assert.deepEqual(listed.map(candidate => [candidate.peerId, candidate.serviceId]).sort(),
+    [[cheapText.peerId, 'model-a'], [midVision.peerId, 'model-vision']])
+  // The expensive seller of model-a was never offered, so model-a drops the screenshot.
+  assert.deepEqual(orderRouterRecommendations(recommended, listed).map(({ recommendation, rank, lostAttachments }) => [recommendation.serviceId, rank, lostAttachments]),
+    [['model-vision', 2, 0], ['model-a', 1, 1]])
+})
+
+test('recommendations that drop as many attachments keep the router order and rank', () => {
+  const route = (peerId: string, serviceId: string, lostAttachments: number, free = false) => ({
+    peerId, provider: 'openai', serviceId, inputUsdPerMillion: 1, outputUsdPerMillion: 1, lostAttachments, free,
+  })
+  const b = 'b'.repeat(40)
+  const c = 'c'.repeat(40)
+  const d = 'd'.repeat(40)
+  const available = [route(b, 'model-a', 1, true), route(c, 'model-vision', 0), route(d, 'model-vision', 0), route(b, 'model-b', 1)]
+  const recommended = resolveRouterRecommendations([
+    { serviceId: 'model-b', peerId: b },
+    { serviceId: 'model-vision', peerId: d },
+    { serviceId: 'model-a', peerId: b },
+    { serviceId: 'model-vision', peerId: c },
+  ], available)
+  // Resolving keeps the router's order; ordering moves the routes that keep the attachments first.
+  assert.deepEqual(recommended.map(({ serviceId, peerId }) => [serviceId, peerId]),
+    [['model-b', b], ['model-vision', d], ['model-a', b], ['model-vision', c]])
+  assert.deepEqual(orderRouterRecommendations(recommended, available), [
+    { recommendation: { serviceId: 'model-vision', provider: 'openai', peerId: d }, rank: 2, lostAttachments: 0, free: false },
+    { recommendation: { serviceId: 'model-vision', provider: 'openai', peerId: c }, rank: 4, lostAttachments: 0, free: false },
+    { recommendation: { serviceId: 'model-b', provider: 'openai', peerId: b }, rank: 1, lostAttachments: 1, free: false },
+    { recommendation: { serviceId: 'model-a', provider: 'openai', peerId: b }, rank: 3, lostAttachments: 1, free: true },
+  ])
+  // A model-only pick matching several sellers counts the one that keeps the most.
+  const modelOnly = [route(b, 'model-a', 1), route(c, 'model-vision', 1), route(d, 'model-vision', 0)]
+  assert.deepEqual(orderRouterRecommendations(resolveRouterRecommendations([{ serviceId: 'model-a' }, { serviceId: 'model-vision' }], modelOnly), modelOnly)
+    .map(({ recommendation, rank }) => [recommendation.serviceId, rank]), [['model-vision', 2], ['model-a', 1]])
+})
+
+test('a ranking reused for the next request of the turn is tried in attachment-keeping order', async () => {
+  const routerId = 'e'.repeat(40)
+  const routerPeer = { peerId: routerId, lastSeen: Date.now(), providers: ['routing-vendor'], metadata: { version: 12, peerId: routerId, providers: [{
+    provider: 'routing-vendor', services: ['route'], defaultPricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, maxConcurrency: 1, currentLoad: 0,
+    serviceApiProtocols: { route: ['irp-suggest'] },
+  }] } } as unknown as PeerInfo
+  const imageSeller = attachmentSeller('b', 'model-vision', 5, ['text', 'image'])
+  const textSeller = attachmentSeller('c', 'model-a', 1, ['text'])
+  const peers = [routerPeer, imageSeller, textSeller]
+  let purchases = 0
+  // The router ranks the cheapest first: the text-only seller, then the one that takes images.
+  const node = { sendRequest: async (_target: PeerInfo, serviceRequest: SerializedHttpRequest) => {
+    purchases++
+    const body = JSON.parse(Buffer.from(serviceRequest.body).toString('utf8')) as { routing: { candidates: Array<{ id: string; pricing: { input: number } }> } }
+    const ranked = [...body.routing.candidates].sort((a, b) => a.pricing.input - b.pricing.input).map(candidate => ({ candidate_id: candidate.id }))
+    return { requestId: serviceRequest.requestId, statusCode: 200, headers: {}, body: Buffer.from(JSON.stringify({
+      id: 'rank-1', object: 'routing.ranking', created: 1, router: { id: 'routing-vendor', version: '1' }, ranked,
+    })) }
+  } }
+  const client = new ModelRoutingClient()
+  const selection = { kind: 'router' as const, service: { peerId: routerId, provider: 'routing-vendor', serviceId: 'route' } }
+  const modelsCache = { get: async () => [{ id: '*' }], invalidate: () => {} } as unknown as RoutingModelsCache
+  const turn = async (withScreenshot: boolean) => {
+    const turnRequest = screenshotTurn(withScreenshot)
+    const candidates = eligibleRouterCandidates(turnRequest, peers, [], null, () => true, { attachmentModalities: withScreenshot ? ['image'] : [] })
+    const recommended = await executeRouterSelection({
+      node, client, request: turnRequest, peers, conversationKey: 'chat-1', selection, modelsCache, signal: new AbortController().signal, candidates,
+    })
+    return orderRouterRecommendations(recommended, candidates).map(({ recommendation, rank }) => [recommendation, rank])
+  }
+  const textSellerRoute = { serviceId: 'model-a', peerId: textSeller.peerId, provider: 'openai' }
+  const imageSellerRoute = { serviceId: 'model-vision', peerId: imageSeller.peerId, provider: 'openai' }
+  assert.deepEqual(await turn(false), [[textSellerRoute, 1], [imageSellerRoute, 2]])
+  // The tool's screenshot continues the same user turn: the saved ranking is reused, not bought again.
+  assert.deepEqual(await turn(true), [[imageSellerRoute, 2], [textSellerRoute, 1]])
+  assert.equal(purchases, 1)
 })
