@@ -11,6 +11,7 @@ export {
   type BuyerUsageServicePoint,
   type BuyerChannelSummary,
   type NodeRequestOptions,
+  type ConnectivityProbeOptions,
   type BuyerIdentitySummary,
   type ResponseAuthEvent,
 } from './node.js';
@@ -141,7 +142,14 @@ export {
   identityPassphraseEnv,
   type ScryptParams,
 } from './p2p/identity-envelope.js';
-export { DHTNode, DEFAULT_DHT_CONFIG } from './discovery/dht-node.js';
+export {
+  DHTNode,
+  DEFAULT_DHT_CONFIG,
+  isPublicIP,
+  isPublicProbeIP,
+  type ConnectivityProbeResult,
+  type DHTProbeReachabilityOptions,
+} from './discovery/dht-node.js';
 export { MAX_SERVICES_PER_PROVIDER, MAX_SERVICE_NAME_LENGTH } from './discovery/metadata-validator.js';
 export { OFFICIAL_BOOTSTRAP_NODES, PUBLIC_FALLBACK_BOOTSTRAP_NODES, mergeBootstrapNodes, toBootstrapConfig } from './discovery/bootstrap.js';
 export {

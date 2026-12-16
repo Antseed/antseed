@@ -235,7 +235,7 @@ export class PeerConnection extends EventEmitter {
    * never had a socket attached (tests, unusual transports).
    */
   get remoteAddress(): string | null {
-    return this._remoteAddress;
+    return this._remoteAddress ?? this._rawSocket?.remoteAddress ?? this._signalingSocket?.remoteAddress ?? null;
   }
 
   setRemoteCapabilities(capabilities: Iterable<string>): void {
@@ -252,7 +252,13 @@ export class PeerConnection extends EventEmitter {
 
   attachSignalingSocket(socket: Socket): void {
     this._signalingSocket = socket;
-    this._remoteAddress ??= socket.remoteAddress ?? null;
+    if (socket.remoteAddress) {
+      this._remoteAddress ??= socket.remoteAddress;
+    } else {
+      socket.once("connect", () => {
+        this._remoteAddress ??= socket.remoteAddress ?? null;
+      });
+    }
   }
 
   attachDataChannel(channel: NativeDataChannel): void {

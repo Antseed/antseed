@@ -1,6 +1,8 @@
 export {
   DHTNode,
   DEFAULT_DHT_CONFIG,
+  isPublicIP,
+  isPublicProbeIP,
   topicToInfoHash,
   ANTSEED_WILDCARD_TOPIC,
   capabilityTopic,
@@ -11,6 +13,8 @@ export {
   SUBNET_COUNT,
   type DHTPeerEndpoint,
   type DHTNodeConfig,
+  type ConnectivityProbeResult,
+  type DHTProbeReachabilityOptions,
 } from './dht-node.js';
 export { PeerAnnouncer, type AnnouncerConfig } from './announcer.js';
 export { PeerLookup, DEFAULT_LOOKUP_CONFIG, type LookupConfig, type LookupResult } from './peer-lookup.js';

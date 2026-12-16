@@ -18,6 +18,15 @@ declare module "bittorrent-dht" {
     nodes: { toArray(): unknown[] };
     /** Pings a node without an id and adds it to the routing table once it answers. */
     addNode(node: { host: string; port: number; id?: Buffer }): void;
+    /** Sends a single BEP-5 ping RPC to a DHT node; a valid pong updates bucket timestamps. */
+    _sendPing?(
+      node: { host: string; port: number; id?: Buffer },
+      callback: (err: Error | null, node?: { id: Buffer; host: string; port: number }) => void,
+    ): void;
+    /** Internal k-rpc state exposed by bittorrent-dht for slot-contention checks. */
+    _rpc?: {
+      pending?: unknown[];
+    };
     toJSON(): { nodes: Array<{ host: string; port: number }> };
   }
 

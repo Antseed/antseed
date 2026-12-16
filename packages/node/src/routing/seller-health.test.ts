@@ -659,4 +659,23 @@ describe('seller health', () => {
     expect(result.pool).toEqual([openAlternative]);
     expect(result.ordered.map((s) => s.peerId[0])).toEqual(['b', 'a']);
   });
+
+  it('rollbackFailure removes only the rolled-back decayed failure weight while preserving successes and other failures', () => {
+    const book = new SellerHealthBook();
+    const peerId = 'a'.repeat(40);
+    // Rolling back the only failure deletes the empty record cleanly.
+    book.recordFailure(peerId, 'model-x', NOW, 'timed out', 0.5);
+    book.rollbackFailure(peerId, 'model-x', NOW, 0.5, NOW + 5_000);
+    expect(book.stats(peerId, 'model-x', NOW + 5_000)).toBeNull();
+
+    // Rolling back a transport failure preserves prior successes and independent HTTP failures.
+    book.recordSuccess(peerId, 'model-x', NOW, { firstTokenMs: 500, streamed: true });
+    book.recordFailure(peerId, 'model-x', NOW + 1_000, 'timed out', 0.5);
+    book.recordFailure(peerId, 'model-x', NOW + 2_000, 'HTTP 503', 1);
+    book.rollbackFailure(peerId, 'model-x', NOW + 1_000, 0.5, NOW + 6_000);
+    const after = book.stats(peerId, 'model-x', NOW + 6_000)!;
+    expect(after.successes).toBeGreaterThan(0.99);
+    // Remaining failure weight equals the decayed HTTP 503 (weight 1 over 4s elapsed).
+    expect(after.failures).toBeCloseTo(0.5 ** (4_000 / (15 * 60_000)), 6);
+  });
 });

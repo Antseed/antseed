@@ -9,10 +9,79 @@ import { isIP } from "node:net";
 import { debugWarn } from "../utils/debug.js";
 import type { PeerId } from "../types/peer.js";
 import { OFFICIAL_BOOTSTRAP_NODES, toBootstrapConfig } from "./bootstrap.js";
+import { shuffle } from "./shuffle.js";
 
 export interface DHTPeerEndpoint {
   host: string;
   port: number;
+}
+
+export type ConnectivityProbeResult = "online" | "offline" | "indeterminate";
+
+export interface DHTProbeReachabilityOptions {
+  /** Maximum time to wait for a pong before declaring offline (ms). Default: 2000. */
+  timeoutMs?: number;
+  /** Number of routing-table nodes to ping in parallel. Default: 4. */
+  sampleSize?: number;
+  /** Host IP to skip when sampling (e.g. the failed seller's own IP). */
+  excludeHost?: string;
+  /** When true, ignore loopback, link-local, and private/non-public routing-table hosts. Default: false. */
+  publicOnly?: boolean;
+  /** Optional observer invoked with the responding host when the probe proves `'online'`. */
+  onOnline?: (host: string) => void;
+}
+
+export function normalizeProbeTimeoutMs(
+  timeoutMs: number | undefined,
+  defaultMs = 2_000,
+): number {
+  return typeof timeoutMs === "number" && Number.isFinite(timeoutMs)
+    ? Math.max(1, timeoutMs)
+    : defaultMs;
+}
+
+export function notifyProbeOnline(
+  onOnline: ((host: string) => void) | undefined,
+  host: string,
+): void {
+  if (!onOnline) return;
+  try {
+    onOnline(host);
+  } catch {
+    // Observer errors must never prevent a successful probe from settling online.
+  }
+}
+
+export function beginProbe(
+  activeProbes: Set<() => void>,
+  timeoutMs: number,
+  onTimeout: () => ConnectivityProbeResult,
+  cleanup?: () => void,
+): {
+  promise: Promise<ConnectivityProbeResult>;
+  finish: (result: ConnectivityProbeResult) => void;
+  isSettled: () => boolean;
+} {
+  let settled = false;
+  let resolvePromise!: (result: ConnectivityProbeResult) => void;
+  const promise = new Promise<ConnectivityProbeResult>((resolve) => {
+    resolvePromise = resolve;
+  });
+
+  const finish = (result: ConnectivityProbeResult): void => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    activeProbes.delete(cancel);
+    cleanup?.();
+    resolvePromise(result);
+  };
+  const cancel = (): void => finish("indeterminate");
+  const timer = setTimeout(() => finish(onTimeout()), timeoutMs);
+  timer.unref?.();
+  activeProbes.add(cancel);
+
+  return { promise, finish, isSettled: () => settled };
 }
 
 export interface DHTNodeConfig {
@@ -85,17 +154,29 @@ export const DEFAULT_DHT_CONFIG: Omit<DHTNodeConfig, "peerId"> = {
   operationTimeoutMs: 25_000,
 };
 
-function isPublicIP(host: string): boolean {
-  if (host === "localhost" || host === "::1") return false;
-  const parts = host.split(".");
-  if (parts.length !== 4) return false;
-  const [a, b] = parts.map(Number);
-  if (a === 127) return false; // loopback
-  if (a === 10) return false; // 10.0.0.0/8
-  if (a === 172 && b !== undefined && b >= 16 && b <= 31) return false; // 172.16.0.0/12
-  if (a === 192 && b === 168) return false; // 192.168.0.0/16
+export function isPublicIP(host: string): boolean {
+  if (isIP(host) !== 4) return false;
+  const [a, b] = host.split(".").map(Number);
+  if (a === undefined || b === undefined) return false;
+  if (a === 0 || a === 10 || a === 127) return false;
   if (a === 169 && b === 254) return false; // link-local
-  if (a === 0) return false;
+  if (a === 172 && b >= 16 && b <= 31) return false; // 172.16.0.0/12
+  if (a === 192 && b === 168) return false; // 192.168.0.0/16
+  return true;
+}
+
+/**
+ * Stricter public IPv4 filter used only for external reachability probes:
+ * additionally excludes CGNAT (100.64.0.0/10), benchmark (198.18.0.0/15), and
+ * multicast/reserved (>=224.0.0.0) ranges without altering ordinary discovery.
+ */
+export function isPublicProbeIP(host: string): boolean {
+  if (!isPublicIP(host)) return false;
+  const [a, b] = host.split(".").map(Number);
+  if (a === undefined || b === undefined) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false; // CGNAT 100.64.0.0/10
+  if (a === 198 && (b === 18 || b === 19)) return false; // benchmark 198.18.0.0/15
+  if (a >= 224) return false; // multicast and reserved
   return true;
 }
 
@@ -111,6 +192,21 @@ function parseEndpoint(value: unknown): DHTPeerEndpoint | null {
   return { host, port };
 }
 
+function collectUniqueEndpoints(
+  nodes: readonly unknown[],
+  accept: (node: DHTPeerEndpoint, key: string) => boolean = () => true,
+): DHTPeerEndpoint[] {
+  const unique = new Map<string, DHTPeerEndpoint>();
+  for (const value of nodes) {
+    const node = parseEndpoint(value);
+    if (!node) continue;
+    const key = endpointKey(node);
+    if (!accept(node, key)) continue;
+    unique.set(key, node);
+  }
+  return [...unique.values()];
+}
+
 /**
  * Picks up to `max` valid IPv4 nodes, spread evenly over the list. A routing
  * table lists its nodes bucket by bucket, so the pick spans the ID space
@@ -121,19 +217,40 @@ export function pickKnownNodes(
   options: { exclude?: ReadonlySet<string>; allowPrivateIPs?: boolean; max?: number } = {},
 ): DHTPeerEndpoint[] {
   const max = options.max ?? MAX_KNOWN_NODES;
-  const unique = new Map<string, DHTPeerEndpoint>();
-  for (const value of nodes) {
-    const node = parseEndpoint(value);
-    if (!node) continue;
-    const key = endpointKey(node);
-    if (options.exclude?.has(key)) continue;
-    if (!options.allowPrivateIPs && !isPublicIP(node.host)) continue;
-    unique.set(key, node);
-  }
-  const candidates = [...unique.values()];
+  const candidates = collectUniqueEndpoints(
+    nodes,
+    (node, key) => !options.exclude?.has(key) && (options.allowPrivateIPs || isPublicIP(node.host)),
+  );
   if (candidates.length <= max) return candidates;
   const step = candidates.length / max;
   return Array.from({ length: max }, (_, i) => candidates[Math.floor(i * step)]!);
+}
+
+function pickProbeTargets(
+  rawNodes: readonly unknown[],
+  excludedHost: string | undefined,
+  sampleSize: number,
+  publicOnly: boolean,
+): DHTPeerEndpoint[] {
+  const allCandidates = shuffle(
+    collectUniqueEndpoints(
+      rawNodes,
+      (node) => (!excludedHost || node.host !== excludedHost) && (!publicOnly || isPublicProbeIP(node.host)),
+    ),
+  );
+  if (allCandidates.length === 0) return [];
+
+  // Prefer distinct hosts so one dead multi-port host does not fill the whole sample;
+  // fall back to distinct host:port when all entries share a host (e.g. local 127.0.0.1 tests).
+  const distinctHosts: DHTPeerEndpoint[] = [];
+  const seenHosts = new Set<string>();
+  for (const candidate of allCandidates) {
+    if (seenHosts.has(candidate.host)) continue;
+    seenHosts.add(candidate.host);
+    distinctHosts.push(candidate);
+  }
+  const pool = distinctHosts.length <= 1 && allCandidates.length > 1 ? allCandidates : distinctHosts;
+  return pool.slice(0, sampleSize);
 }
 
 async function writeFileAtomic(file: string, body: string): Promise<void> {
@@ -246,6 +363,8 @@ export class DHTNode {
   private knownNodesWrite: Promise<void> = Promise.resolve();
   private lastRejoinAt = 0;
   private rejoin: Promise<void> | null = null;
+  private stopping = false;
+  private readonly activeProbes = new Set<() => void>();
 
   constructor(config: DHTNodeConfig) {
     this.config = config;
@@ -364,6 +483,7 @@ export class DHTNode {
   }
 
   async start(): Promise<void> {
+    this.stopping = false;
     const configured = await this.resolveEndpoints(this.config.bootstrapNodes);
     if (configured.length === 0 && this.config.bootstrapNodes.length > 0) {
       debugWarn(`[DHTNode] No IPv4 bootstrap addresses resolved from ${this.config.bootstrapNodes.length} configured node(s)`);
@@ -418,6 +538,10 @@ export class DHTNode {
   }
 
   async stop(): Promise<void> {
+    this.stopping = true;
+    for (const cancel of [...this.activeProbes]) {
+      cancel();
+    }
     await this.saveKnownNodes();
     return new Promise<void>((resolve) => {
       if (!this.dht) {
@@ -511,6 +635,94 @@ export class DHTNode {
         });
       }
     });
+  }
+
+  /**
+   * Actively probe UDP DHT reachability against nodes already in the live
+   * routing table (never unreached bootstrap nodes). Returns `'online'` on the
+   * first valid pong, `'offline'` when all sampled nodes fail or time out, or
+   * `'indeterminate'` when the DHT is stopped/empty or `stop()` interrupts the
+   * probe.
+   */
+  probeReachability(options: DHTProbeReachabilityOptions = {}): Promise<ConnectivityProbeResult> {
+    const dht = this.dht;
+    if (!dht || this.stopping || typeof dht._sendPing !== "function") {
+      return Promise.resolve("indeterminate");
+    }
+
+    const timeoutMs = normalizeProbeTimeoutMs(options.timeoutMs);
+    const sampleSize = typeof options.sampleSize === "number" && Number.isFinite(options.sampleSize)
+      ? Math.max(1, Math.trunc(options.sampleSize))
+      : 4;
+    const excluded = options.excludeHost?.trim().replace(/^\[|\]$/g, "").toLowerCase();
+
+    let rawNodes: unknown;
+    try {
+      rawNodes = dht.toJSON()?.nodes;
+    } catch {
+      return Promise.resolve("indeterminate");
+    }
+    if (!Array.isArray(rawNodes) || rawNodes.length === 0) {
+      return Promise.resolve("indeterminate");
+    }
+
+    const targets = pickProbeTargets(rawNodes, excluded, sampleSize, options.publicOnly === true);
+    if (targets.length === 0) {
+      return Promise.resolve("indeterminate");
+    }
+
+    const rpc = dht._rpc;
+    const pendingQueue = Array.isArray(rpc?.pending) ? rpc.pending : null;
+    const queuedEntries: unknown[] = [];
+    let dispatchedImmediately = 0;
+    let completedFailure = false;
+    const hasReliableOfflineEvidence = (): boolean => dispatchedImmediately > 0 || completedFailure;
+
+    const { promise, finish, isSettled } = beginProbe(
+      this.activeProbes,
+      timeoutMs,
+      () => (hasReliableOfflineEvidence() ? "offline" : "indeterminate"),
+      () => {
+        if (!pendingQueue || queuedEntries.length === 0) return;
+        for (const entry of queuedEntries) {
+          const idx = pendingQueue.indexOf(entry);
+          if (idx !== -1) pendingQueue.splice(idx, 1);
+        }
+      },
+    );
+    let remaining = targets.length;
+    for (const target of targets) {
+      if (isSettled()) break;
+      const pendingBefore = pendingQueue ? pendingQueue.length : -1;
+      let callbackRan = false;
+      try {
+        dht._sendPing!(target, (err, pong) => {
+          callbackRan = true;
+          if (isSettled()) return;
+          if (!err && pong) {
+            notifyProbeOnline(options.onOnline, pong.host ?? target.host);
+            finish("online");
+            return;
+          }
+          completedFailure = true;
+          remaining -= 1;
+          if (remaining <= 0) {
+            finish("offline");
+          }
+        });
+        if (!callbackRan && pendingQueue && pendingBefore >= 0 && pendingQueue.length > pendingBefore) {
+          queuedEntries.push(pendingQueue[pendingQueue.length - 1]);
+        } else {
+          dispatchedImmediately += 1;
+        }
+      } catch {
+        remaining -= 1;
+      }
+    }
+    if (!isSettled() && remaining <= 0) {
+      finish(hasReliableOfflineEvidence() ? "offline" : "indeterminate");
+    }
+    return promise;
   }
 
   getNodeCount(): number {

@@ -4,6 +4,7 @@ import {
   recordPeerFailureEntry,
   markPeerAnswered,
   clearPeerHealthEntry,
+  didFailureEpisodeChange,
   isCoolingDown,
   parsePersistedPeerHealth,
   prunePeerHealth,
@@ -122,6 +123,11 @@ test('a backwards clock jump resets the window rather than compounding', () => {
   const backwards = recordPeerFailureEntry(twoFailures, 'request-failed', NOW - 60_000, true)
   assert.equal(backwards.failureStreak, 1)
   assert.equal(backwards.cooldownUntil, 0)
+
+  const cooling = escalatingFailures(3)
+  const backwardsCooling = recordPeerFailureEntry(cooling, 'request-failed', NOW - 60_000, true)
+  assert.equal(backwardsCooling.failureStreak, 1)
+  assert.equal(backwardsCooling.cooldownUntil, 0)
 })
 
 test('a success clears the streak and releases the cooldown', () => {
@@ -279,4 +285,42 @@ test('prunePeerHealth caps the map keeping the most recently active peers', () =
   // The freshest peer survives; the stalest is evicted.
   assert.ok(pruned.has((total - 1).toString(16).padStart(40, '0')))
   assert.equal(pruned.has((0).toString(16).padStart(40, '0')), false)
+})
+
+test('didFailureEpisodeChange tracks streak, cooldown, and episode-start changes', () => {
+  const first = recordPeerFailureEntry(undefined, 'request-failed', NOW, true)
+  assert.equal(didFailureEpisodeChange(undefined, first), true)
+
+  const coalesced = recordPeerFailureEntry(first, 'request-failed', NOW + 100, true)
+  assert.equal(didFailureEpisodeChange(first, coalesced), false)
+
+  const diagnosticOnly = { ...first, lastReason: 'seller-5xx' as const, lastFailureAt: NOW + 5_000 }
+  assert.equal(didFailureEpisodeChange(first, diagnosticOnly), false)
+
+  const nextEpisode = recordPeerFailureEntry(first, 'request-failed', NOW + 2_000, true)
+  assert.equal(didFailureEpisodeChange(first, nextEpisode), true)
+})
+
+test('diagnostic-only failures do not extend a failure streak past its original 5-minute window', () => {
+  const after2 = escalatingFailures(2, NOW, 2_000)
+  assert.equal(after2.failureStreak, 2)
+
+  // Just before the 5-minute window lapses, a suppressed link-down failure is recorded diagnostically.
+  const diagnostic = recordPeerFailureEntry(
+    after2,
+    'request-failed',
+    after2.episodeStartedAt + PEER_HEALTH_WINDOW_MS - 1_000,
+    false,
+  )
+  assert.equal(diagnostic.failureStreak, 2)
+
+  // Past the original 5-minute window from the last counted failure, the next real failure must start at strike 1.
+  const afterRecovery = recordPeerFailureEntry(
+    diagnostic,
+    'request-failed',
+    after2.episodeStartedAt + PEER_HEALTH_WINDOW_MS + 1_000,
+    true,
+  )
+  assert.equal(afterRecovery.failureStreak, 1)
+  assert.equal(afterRecovery.cooldownUntil, 0)
 })
