@@ -8,8 +8,8 @@ import { CHANNEL_CLOSE_GRACE_MS, formatCountdown, unspent, withdrawableAt } from
 import { formatUsd, shortId } from '../lib/format'
 import { OperatorPreflightError, operatorGate, selfOperatorNotConnected, useOperator, useOperatorRefresh } from '../lib/operator'
 import { CHANNELS_CLOSE_ABI } from './operator-abi'
-import { ConnectedWallet, ConnectWalletButton } from './ConnectWallet'
-import { OperatorGateAlert } from './OperatorGateAlert'
+import { ConnectedWallet } from './ConnectWallet'
+import { ConnectOperatorButton, OperatorGateAlert } from './OperatorGateAlert'
 import { WalletProvider } from './provider'
 import { TxFeedback } from './TxFeedback'
 import { useTxRunner } from './useTx'
@@ -43,7 +43,7 @@ function CliFallback({ channel, step, operator, connected }: { channel: Channel;
     <div className="gc-stack gc-stack--tight">
       <p className="gc-muted">This workspace's authorized wallet is the wallet the gateway holds. Connect it if you hold its key, or run on the gateway host (the workspace wallet pays the network fee in ETH):</p>
       <div className="gc-address"><code className="gc-mono">{command}</code><CopyButton value={command} label="Copy command" /></div>
-      {!connected && operator && <ConnectWalletButton label={`Connect ${shortId(operator)}`} />}
+      <ConnectOperatorButton operator={operator} connected={connected} />
     </div>
   )
 }

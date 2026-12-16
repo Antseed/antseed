@@ -4,7 +4,7 @@ import { seed } from '../mock/data'
 import { mockOperatorState, OPERATOR_SCENARIOS, scenarioOperator, UNKNOWN_OPERATOR } from '../mock/operator'
 import { DEPOSITS_OPERATOR_ABI } from '../wallet/operator-abi'
 import {
-  authorizeBlocker, authorizeNeedsSignInWallet, checkAuthorization, eligibleWallets, OperatorPreflightError, operatorGate, operatorTxError, operatorView, relationFor, revertErrorName, selfOperatorNotConnected, selfWithdrawSweepNotice,
+  authorizeBlocker, authorizeNeedsSignInWallet, checkAuthorization, eligibleWallets, OperatorPreflightError, operatorGate, operatorTxError, operatorView, relationFor, revertErrorName, selfOperatorNotConnected, selfWithdrawSweepNotice, SWEEP_RESTART_GRACE_MS,
   type OperatorState,
 } from './operator'
 
@@ -91,14 +91,25 @@ describe('operatorGate (withdraw, claim, channel actions)', () => {
 })
 
 describe('selfWithdrawSweepNotice', () => {
+  const self = state({ operator: BUYER, relation: 'self' })
+  const notice = (extra: Partial<Parameters<typeof selfWithdrawSweepNotice>[0]>) =>
+    selfWithdrawSweepNotice({ state: self, autoSweep: true, isOrgAdmin: true, restart: null, now: NOW, ...extra })
+
   it('warns a self-authorized withdrawal about auto-sweep: admins can turn it off, others ask one', () => {
-    const self = state({ operator: BUYER, relation: 'self' })
-    expect(selfWithdrawSweepNotice(self, true, true)).toBe('turn-off')
-    expect(selfWithdrawSweepNotice(self, false, true)).toBeNull()
-    expect(selfWithdrawSweepNotice(self, undefined, true)).toBeNull()
-    expect(selfWithdrawSweepNotice(self, undefined, false)).toBe('ask-admin')
-    expect(selfWithdrawSweepNotice(state({ operator: MINE, relation: 'yours' }), true, true)).toBeNull()
-    expect(selfWithdrawSweepNotice(undefined, true, true)).toBeNull()
+    expect(notice({})).toBe('turn-off')
+    expect(notice({ autoSweep: false })).toBeNull()
+    expect(notice({ autoSweep: undefined })).toBeNull()
+    expect(notice({ autoSweep: undefined, isOrgAdmin: false })).toBe('ask-admin')
+    expect(notice({ state: state({ operator: MINE, relation: 'yours' }) })).toBeNull()
+    expect(notice({ state: undefined })).toBeNull()
+  })
+
+  it('keeps warning after turning it off until the buyer has restarted', () => {
+    // A PATCH answered with restartRequired: the setting is saved off, the running watcher still sweeps.
+    expect(notice({ autoSweep: false, restart: { kind: 'manual', at: NOW - HOUR } })).toBe('restart-needed')
+    expect(notice({ autoSweep: false, isOrgAdmin: false, restart: { kind: 'manual', at: NOW } })).toBe('restart-needed')
+    expect(notice({ autoSweep: false, restart: { kind: 'auto', at: NOW - 1_000 } })).toBe('restarting')
+    expect(notice({ autoSweep: false, restart: { kind: 'auto', at: NOW - SWEEP_RESTART_GRACE_MS } })).toBeNull()
   })
 })
 

@@ -213,17 +213,34 @@ export function operatorGate(state: OperatorState | null | undefined, connected:
   return { ok: true, operator, reason: null }
 }
 
+/** Auto-sweep was just turned off from the Withdraw form: the buyer restarts itself, or must be restarted by hand. */
+export interface SweepRestart { kind: 'auto' | 'manual'; at: number }
+
+/** How long after an automatic restart the form keeps saying the buyer is restarting. */
+export const SWEEP_RESTART_GRACE_MS = 30_000
+
+export type SelfSweepNotice = 'turn-off' | 'restarting' | 'restart-needed' | 'ask-admin'
+
 /**
  * What the Withdraw form says about auto-sweep. A self-authorized workspace
  * wallet withdraws into the buyer's own wallet, which the deposit watcher
- * sweeps back into credits while auto-sweep is on. Org admins (who can read
- * the setting) get a way to turn it off; anyone else is told to ask one.
- * `autoSweep` is undefined while unknown (loading, or not readable).
+ * sweeps back into credits while auto-sweep runs. Org admins (who can read
+ * the setting) get a way to turn it off; anyone else is told to ask one. A
+ * saved "off" is not yet a stopped watcher: until the buyer has restarted,
+ * the form keeps warning. `autoSweep` is undefined while unknown.
  */
-export function selfWithdrawSweepNotice(state: OperatorState | null | undefined, autoSweep: boolean | undefined, isOrgAdmin: boolean): 'turn-off' | 'ask-admin' | null {
-  if (state?.relation !== 'self') return null
-  if (!isOrgAdmin) return 'ask-admin'
-  return autoSweep === true ? 'turn-off' : null
+export function selfWithdrawSweepNotice(input: {
+  state: OperatorState | null | undefined
+  autoSweep: boolean | undefined
+  isOrgAdmin: boolean
+  restart: SweepRestart | null | undefined
+  now: number
+}): SelfSweepNotice | null {
+  if (input.state?.relation !== 'self') return null
+  if (input.restart?.kind === 'manual') return 'restart-needed'
+  if (input.restart?.kind === 'auto' && input.now - input.restart.at < SWEEP_RESTART_GRACE_MS) return 'restarting'
+  if (!input.isOrgAdmin) return 'ask-admin'
+  return input.autoSweep === true ? 'turn-off' : null
 }
 
 export interface EligibleWallet {
