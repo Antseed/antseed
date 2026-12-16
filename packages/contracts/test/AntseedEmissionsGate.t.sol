@@ -3032,18 +3032,18 @@ contract AntseedEmissionsGateTest is Test {
 
     /// @dev Two pools with the same usage. The big pool holds 300 ANTS from its seller plus
     ///      `backerStake` from a backer, all locked 52 epochs; the small pool holds 100 ANTS for
-    ///      52 epochs. With `capStake` non-zero the real cap policy is installed.
-    function _powerCapRun(uint256 capStake, uint256 backerStake) internal returns (PowerCapRun memory run) {
+    ///      52 epochs. With `shareBps` non-zero the real cap policy is installed.
+    function _powerCapRun(uint256 shareBps, uint256 backerStake) internal returns (PowerCapRun memory run) {
         _deployGate(4);
         sellerPools = new AntseedSellerPools(address(token), address(gate), address(identityRegistry), address(sellerAgentLookup));
         usageAccounting.setSellerPools(address(sellerPools));
         sellerPoolsRewards = new AntseedSellerPoolsRewards(address(gate), address(sellerPools), address(usageAccounting));
         sellerPools.setRewardStaker(address(sellerPoolsRewards), true);
         _setSellerPoolsMinter(address(sellerPoolsRewards));
-        if (capStake != 0) {
-            AntseedPoolPowerCapPolicy cap = new AntseedPoolPowerCapPolicy(capStake, address(this));
-            assertEq(cap.MAX_STAKE_EPOCHS(), sellerPools.MAX_STAKE_EPOCHS(), "cap uses the pools' longest lock");
-            usageAccounting.setPoolWeightPolicy(address(cap));
+        if (shareBps != 0) {
+            usageAccounting.setPoolWeightPolicy(
+                address(new AntseedPoolPowerCapPolicy(address(sellerPools), shareBps, address(this)))
+            );
         }
 
         deal(address(token), seller, 300 ether);
@@ -3074,16 +3074,17 @@ contract AntseedEmissionsGateTest is Test {
         run.smallPoolReward = sellerPoolsRewards.pendingStakerReward(smallPosition, 5);
     }
 
-    function test_poolPowerCapCountsPowerUpToTheCap() public {
-        // Cap: 100 ANTS at the longest lock = 10,400 ANTS-epochs. Big pool: 300 x 52 = 15,600.
-        PowerCapRun memory run = _powerCapRun(100 ether, 0);
+    function test_poolPowerCapCountsPowerUpToTheShare() public {
+        // A pool may be at most half of the network's power. Big pool: 300 x 52; the small
+        // pool, the only other, holds 100 x 52, so the big pool counts 100 x 52.
+        PowerCapRun memory run = _powerCapRun(5_000, 0);
         assertEq(run.bigPoolPower, 300 ether * 52);
-        assertEq(run.bigPoolWeighted, 1_000 * 100 ether * 104);
+        assertEq(run.bigPoolWeighted, 1_000 * 100 ether * 52);
         // The small pool is under the cap and keeps its full power.
         assertEq(run.smallPoolWeighted, 1_000 * 100 ether * 52);
-        // Same usage: the big pool now gets 2/3 of the staker budget instead of 3/4.
-        assertApproxEqAbs(run.sellerReward, (run.stakerBudget * 2) / 3, 2);
-        assertApproxEqAbs(run.smallPoolReward, run.stakerBudget / 3, 2);
+        // Same usage: the big pool now gets 1/2 of the staker budget instead of 3/4.
+        assertApproxEqAbs(run.sellerReward, run.stakerBudget / 2, 2);
+        assertApproxEqAbs(run.smallPoolReward, run.stakerBudget / 2, 2);
     }
 
     function test_poolPowerCapUncappedMatchesLinearWeight() public {
@@ -3095,9 +3096,9 @@ contract AntseedEmissionsGateTest is Test {
 
     function test_poolPowerCapStakeAboveCapDilutesThePoolsStakers() public {
         uint256 snapshot = vm.snapshotState();
-        PowerCapRun memory alone = _powerCapRun(100 ether, 0);
+        PowerCapRun memory alone = _powerCapRun(5_000, 0);
         vm.revertToState(snapshot);
-        PowerCapRun memory backed = _powerCapRun(100 ether, 300 ether);
+        PowerCapRun memory backed = _powerCapRun(5_000, 300 ether);
 
         // The backer doubles the pool's raw power but its counted power is already at the cap,
         // so the pool's reward and the other pool's reward do not move.
@@ -3112,27 +3113,27 @@ contract AntseedEmissionsGateTest is Test {
 
     function test_poolPowerCapStakeAboveCapKeepsTheShareWhenTheBudgetGrows() public {
         uint256 snapshot = vm.snapshotState();
-        PowerCapRun memory alone = _powerCapRun(100 ether, 0);
+        PowerCapRun memory alone = _powerCapRun(5_000, 0);
         vm.revertToState(snapshot);
-        PowerCapRun memory backed = _powerCapRun(100 ether, 10_000_000 ether);
+        PowerCapRun memory backed = _powerCapRun(5_000, 10_000_000 ether);
 
         // Enough stake to raise the network staker budget: weighted points do not move, but the
-        // budget does, so every pool's payout rises while the capped pool's share stays at 2/3.
+        // budget does, so every pool's payout rises while the capped pool's share stays at 1/2.
         assertGt(backed.stakerBudget, alone.stakerBudget, "budget grows with total stake");
         assertEq(backed.bigPoolWeighted, alone.bigPoolWeighted);
         assertEq(backed.smallPoolWeighted, alone.smallPoolWeighted);
         assertGt(backed.sellerReward + backed.backerReward, alone.sellerReward);
         assertGt(backed.smallPoolReward, alone.smallPoolReward);
-        assertApproxEqAbs(backed.sellerReward + backed.backerReward, (backed.stakerBudget * 2) / 3, 2);
-        assertApproxEqAbs(backed.smallPoolReward, backed.stakerBudget / 3, 2);
+        assertApproxEqAbs(backed.sellerReward + backed.backerReward, backed.stakerBudget / 2, 2);
+        assertApproxEqAbs(backed.smallPoolReward, backed.stakerBudget / 2, 2);
     }
 
     function test_poolPowerCapStakeBelowCapStillRaisesThePool() public {
-        // Cap of 1,000 ANTS at the longest lock: neither pool is near it.
+        // A 90% share: the big pool may hold 9x the small pool's power, and stays under it.
         uint256 snapshot = vm.snapshotState();
-        PowerCapRun memory alone = _powerCapRun(1_000 ether, 0);
+        PowerCapRun memory alone = _powerCapRun(9_000, 0);
         vm.revertToState(snapshot);
-        PowerCapRun memory backed = _powerCapRun(1_000 ether, 300 ether);
+        PowerCapRun memory backed = _powerCapRun(9_000, 300 ether);
 
         assertEq(backed.bigPoolWeighted, alone.bigPoolWeighted * 2);
         assertGt(backed.sellerReward + backed.backerReward, alone.sellerReward);
