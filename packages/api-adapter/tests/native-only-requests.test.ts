@@ -68,6 +68,13 @@ const hostedMessagesHistory = [
   ...['web_search_tool_result', 'web_fetch_tool_result', 'code_execution_tool_result', 'bash_code_execution_tool_result',
     'text_editor_code_execution_tool_result', 'tool_search_tool_result', 'mcp_tool_result'].map(type => ({ type, tool_use_id: 'srvtoolu_1', content: [] })),
 ];
+/** Each API's own spelling of "no tool calls" and of "call `read`". */
+const disabledChoice: Record<Protocol, unknown> = { [chat]: 'none', [responses]: 'none', [messages]: { type: 'none' } };
+const forcedReadChoice: Record<Protocol, unknown> = {
+  [chat]: { type: 'function', function: { name: 'read' } },
+  [responses]: { type: 'function', name: 'read' },
+  [messages]: { type: 'tool', name: 'read' },
+};
 const cases: [Protocol, string, Record<string, unknown>][] = [
   // Stored state the target cannot see.
   [responses, 'previous_response_id', { previous_response_id: 'resp_a' }],
@@ -216,6 +223,10 @@ const cases: [Protocol, string, Record<string, unknown>][] = [
   [messages, 'top_k', { top_k: 5 }],
   [messages, 'container', { container: 'container_a' }],
   [messages, 'compaction', { compaction: { type: 'auto' } }],
+  [messages, 'context_management.edits', { context_management: { edits: [{ type: 'compact_20260112' }] } }],
+  [messages, 'context_management.edits', { context_management: { edits: [{ type: 'clear_thinking_20251015', keep: 'all' }, { type: 'compact_20260112' }] } }],
+  [messages, 'context_management.edits', { context_management: { edits: [{ type: 'clear_thinking_20251015', keep: { type: 'thinking_turns', value: 1 } }] } }],
+  [responses, 'context_management', { context_management: [{ type: 'compaction', compact_threshold: 100000 }] }],
   [messages, 'output_config.format', { output_config: { format: { type: 'json_schema', schema: { type: 'object' } } } }],
   [messages, 'output_format', { output_format: { type: 'json_schema', schema: { type: 'object' } } }],
   [messages, 'max_tokens', { max_tokens: 0 }],
@@ -386,10 +397,17 @@ describe('native-only requests', () => {
       [messages, { tools: [strictMessagesFn, messagesFn], tool_choice: { type: 'none' } }],
       [messages, { tools: [strictMessagesFn, messagesFn], tool_choice: { type: 'tool', name: 'read' } }],
     ] as const) {
+      const choice: unknown = 'tool_choice' in fields ? fields.tool_choice : undefined;
+      const disabled = choice === 'none' || JSON.stringify(choice) === JSON.stringify({ type: 'none' });
       for (const to of protocols) {
         if (to === from) continue;
         expect(untranslatableRequest(from, to, request(from, fields)), `${JSON.stringify(fields)} toward ${to}`).toBeNull();
         expect(transformRequest(request(from, fields), { from, to })).not.toBeNull();
+        // The target must still disable calls, or force the loose `read`, never the strict `write`.
+        if (choice !== undefined) {
+          expect(translate(from, fields, to).tool_choice, `${JSON.stringify(fields)} toward ${to}`)
+            .toEqual(disabled ? disabledChoice[to] : forcedReadChoice[to]);
+        }
       }
     }
   });
@@ -438,13 +456,14 @@ describe('native-only requests', () => {
 
   it('translates a default-strict Responses tool the model may not call', () => {
     const write = { ...defaultStrictFn, name: 'write' };
-    for (const fields of [
-      { tools: [defaultStrictFn], tool_choice: 'none' },
-      { tools: [write, fn], tool_choice: { type: 'function', name: 'read' } },
-    ]) {
+    for (const [fields, expected] of [
+      [{ tools: [defaultStrictFn], tool_choice: 'none' }, disabledChoice],
+      [{ tools: [write, fn], tool_choice: { type: 'function', name: 'read' } }, forcedReadChoice],
+    ] as const) {
       for (const to of [chat, messages] as const) {
         expect(untranslatableRequest(responses, to, request(responses, fields)), `${JSON.stringify(fields)} toward ${to}`).toBeNull();
         expect(transformRequest(request(responses, fields), { from: responses, to })).not.toBeNull();
+        expect(translate(responses, fields, to).tool_choice, `${JSON.stringify(fields)} toward ${to}`).toEqual(expected[to]);
       }
     }
   });
@@ -734,9 +753,62 @@ describe('native-only requests', () => {
   it('keeps every output limit above zero, and reads the limit the source API reads', () => {
     expect(untranslatableRequest(chat, messages, request(chat, { max_completion_tokens: 64, max_tokens: 0 }))).toBeNull();
     expect(bodyOf(transformRequest(request(chat, { max_completion_tokens: 64, max_tokens: 0 }), { from: chat, to: messages })).max_tokens).toBe(64);
-    expect(bodyOf(transformRequest(request(chat, { max_tokens: 1 }), { from: chat, to: responses })).max_output_tokens).toBe(1);
+    expect(bodyOf(transformRequest(request(chat, { max_tokens: 16 }), { from: chat, to: responses })).max_output_tokens).toBe(16);
     expect(bodyOf(transformRequest(request(responses, { max_output_tokens: 1 }), { from: responses, to: messages })).max_tokens).toBe(1);
     expect(bodyOf(transformRequest(request(messages, { max_tokens: 1 }), { from: messages, to: chat })).max_tokens).toBe(1);
+  });
+
+  describe('output limits below the Responses minimum of 16', () => {
+    const limits = [
+      [chat, 'max_tokens', messages, 'max_tokens'],
+      [chat, 'max_completion_tokens', messages, 'max_tokens'],
+      [messages, 'max_tokens', chat, 'max_tokens'],
+    ] as const;
+
+    it.each(limits.flatMap(([from, field, other, otherField]) => [1, 15].map(cap => [from, field, cap, other, otherField] as const)))(
+      'keeps %s %s: %i off Responses and translates it unchanged elsewhere', (from, field, cap, other, otherField) => {
+        const req = request(from, { [field]: cap });
+        expect(untranslatableRequest(from, responses, req)).toMatchObject({ code: 'native_protocol_required', param: field });
+        expect(transformRequest(req, { from, to: responses })).toBeNull();
+        expect(transformRequest(req, { from, to: from })?.request).toBe(req);
+        expect(untranslatableRequest(from, other, req)).toBeNull();
+        expect(translate(from, { [field]: cap }, other)[otherField]).toBe(cap);
+      });
+
+    it.each(limits)('translates %s %s: 16 to Responses', (from, field) => {
+      expect(untranslatableRequest(from, responses, request(from, { [field]: 16 }))).toBeNull();
+      expect(translate(from, { [field]: 16 }, responses).max_output_tokens).toBe(16);
+    });
+
+    it('judges the Chat limit the hub reads, `max_completion_tokens` first', () => {
+      expect(untranslatableRequest(chat, responses, request(chat, { max_tokens: 1, max_completion_tokens: 16 }))).toBeNull();
+      expect(translate(chat, { max_tokens: 1, max_completion_tokens: 16 }, responses).max_output_tokens).toBe(16);
+      expect(untranslatableRequest(chat, responses, request(chat, { max_tokens: 64, max_completion_tokens: 1 })))
+        .toMatchObject({ param: 'max_completion_tokens' });
+    });
+
+    it('skips Responses for the next fallback', () => {
+      const check = createRequestTranslationChecker(chat, request(chat, { max_completion_tokens: 1 }));
+      expect(selectTargetProtocolForRequest(chat, [responses, messages], to => check(to) === null))
+        .toEqual({ targetProtocol: messages, requiresTransform: true });
+    });
+  });
+
+  it('translates context management that asks for no edits', () => {
+    for (const [from, values] of [
+      // Claude Code's default with thinking on: keeping every thinking block clears nothing.
+      [messages, [null, {}, { edits: [] }, { edits: [{ type: 'clear_thinking_20251015', keep: 'all' }] }]],
+      [responses, [null, []]],
+    ] as const) {
+      for (const context_management of values) {
+        for (const to of protocols) {
+          if (to === from) continue;
+          const req = request(from, { context_management });
+          expect(untranslatableRequest(from, to, req), `${JSON.stringify(context_management)} toward ${to}`).toBeNull();
+          expect(transformRequest(req, { from, to })).not.toBeNull();
+        }
+      }
+    }
   });
 
   it('refuses logprobs and moderation toward every fallback, Chat and Responses included', () => {

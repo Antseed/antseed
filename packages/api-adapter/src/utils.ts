@@ -1211,52 +1211,26 @@ export type CanonicalToolChoice =
   | 'required'
   | { type: 'function'; name: string };
 
-export function normalizeAnthropicToolChoice(toolChoice: unknown): CanonicalToolChoice | undefined {
-  if (typeof toolChoice === 'string') {
-    if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
-    return undefined;
-  }
-  if (!toolChoice || typeof toolChoice !== 'object' || Array.isArray(toolChoice)) return undefined;
-  const choice = toolChoice as Record<string, unknown>;
-  if (choice.type === 'auto') return 'auto';
-  if (choice.type === 'none') return 'none';
-  if (choice.type === 'any') return 'required';
-  if (choice.type === 'tool' && typeof choice.name === 'string' && choice.name.length > 0) {
-    return { type: 'function', name: choice.name };
-  }
-  return undefined;
-}
-
-export function normalizeChatToolChoice(toolChoice: unknown): CanonicalToolChoice | undefined {
-  if (typeof toolChoice === 'string') {
-    if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
-    return undefined;
-  }
-  if (!toolChoice || typeof toolChoice !== 'object' || Array.isArray(toolChoice)) return undefined;
-  const choice = toolChoice as Record<string, unknown>;
-  if (choice.type === 'function' && choice.function && typeof choice.function === 'object') {
-    const fn = choice.function as Record<string, unknown>;
-    if (typeof fn.name === 'string') return { type: 'function', name: fn.name };
-  }
-  return undefined;
-}
-
-export function normalizeResponsesToolChoice(toolChoice: unknown): CanonicalToolChoice | undefined {
-  if (typeof toolChoice === 'string') {
-    if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
-    return undefined;
-  }
-  if (!toolChoice || typeof toolChoice !== 'object' || Array.isArray(toolChoice)) return undefined;
-  const choice = toolChoice as Record<string, unknown>;
-  if (choice.type === 'function' && typeof choice.name === 'string') {
-    return { type: 'function', name: choice.name };
-  }
-  return undefined;
-}
-
 /** The tool choice the hub reads from a request of the given API. */
 export function normalizeToolChoice(from: ServiceApiProtocol, value: unknown): CanonicalToolChoice | undefined {
-  if (from === 'anthropic-messages') return normalizeAnthropicToolChoice(value);
-  if (from === 'openai-chat-completions') return normalizeChatToolChoice(value);
-  return normalizeResponsesToolChoice(value);
+  if (value === 'auto' || value === 'none' || value === 'required') return value;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const choice = value as Record<string, unknown>;
+  switch (from) {
+    case 'anthropic-messages':
+      if (choice.type === 'auto') return 'auto';
+      if (choice.type === 'none') return 'none';
+      if (choice.type === 'any') return 'required';
+      return choice.type === 'tool' && typeof choice.name === 'string' && choice.name.length > 0
+        ? { type: 'function', name: choice.name }
+        : undefined;
+    case 'openai-chat-completions': {
+      const fn = choice.function;
+      if (choice.type !== 'function' || !fn || typeof fn !== 'object' || Array.isArray(fn)) return undefined;
+      const name = (fn as Record<string, unknown>).name;
+      return typeof name === 'string' ? { type: 'function', name } : undefined;
+    }
+    default:
+      return choice.type === 'function' && typeof choice.name === 'string' ? { type: 'function', name: choice.name } : undefined;
+  }
 }

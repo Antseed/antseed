@@ -4,7 +4,7 @@ import { createRequestTranslationChecker, detectRequestServiceApiProtocol, type 
 import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan, selectOfferProtocol, type PeerProtocolRoutePlan, type RoutePlanOptions } from './routing.js'
 import { overrideRoutedModelInBody, withProviderHeader } from './request-utils.js'
 import type { RoutingSelection, RoutingServiceTarget } from '@antseed/node'
-import { candidatePricing, InvalidRouterOptionsError, RouterCannotRankError, routerModelResolver, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
+import { candidatePricing, RouterCannotRankError, routerModelResolver, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
 
 const MODELS_TIMEOUT_MS = 5_000
 
@@ -38,13 +38,6 @@ export class RoutingModelsCache {
     return structuredClone(models)
   }
 
-  /** The catalog still fresh in the cache, without fetching; null when absent, expired or removed. */
-  peek(target: RoutingServiceTarget): RouterModelEntry[] | null {
-    const state = this.queries.getQueryState<RouterModelEntry[]>(modelsKey(target))
-    if (!state?.data || state.isInvalidated || state.dataUpdatedAt + this.ttlMs <= Date.now()) return null
-    return structuredClone(state.data)
-  }
-
   invalidate(target: RoutingServiceTarget): void {
     this.queries.removeQueries({ queryKey: modelsKey(target), exact: true })
   }
@@ -62,12 +55,6 @@ function modelsKey(target: RoutingServiceTarget): readonly [string, string, stri
 function catalogModelFor(models: readonly RouterModelEntry[]): (candidate: RouteCandidate) => string | undefined {
   const routerModel = routerModelResolver(models)
   return candidate => routerModel(candidate.serviceId, candidatePricing(candidate))
-}
-
-/** Whether a router with this catalog can rank a destination. */
-export function catalogRanker(models: readonly RouterModelEntry[]): (candidate: RouteCandidate) => boolean {
-  const modelFor = catalogModelFor(models)
-  return candidate => Boolean(modelFor(candidate))
 }
 
 type ExecutionCandidate = RouteCandidate & { peer: PeerInfo }
@@ -256,8 +243,11 @@ export async function executeRouterSelection(args: {
   onRoutingRequest?: (requestId: string) => void;
   /** Buyer identity that pays for the ranking (a gateway key's wallet); the default identity when unset. */
   buyerIdentity?: string;
-  /** Send the conversation to the router only on this attested connection (a required TEE check's). */
-  channelBinding?: string;
+  /**
+   * A required TEE check of the router, run only once there is something to rank. It returns the attested
+   * connection, the only one the conversation is then sent on.
+   */
+  verifyRouter?: (signal: AbortSignal) => Promise<string | undefined>;
   /** Under a free-only policy, refuse any rank request that buyer-core would classify as paid. */
   freeOnly?: boolean;
 }): Promise<RouteRecommendation[]> {
@@ -269,30 +259,34 @@ export async function executeRouterSelection(args: {
   // Check the router settings against the router's own protocol before anything is fetched or bought.
   const protocol = routingProtocolOfTarget(peers, routingService)
   const options = protocol ? validateRouterOptions(routingClientAdapter(protocol).options, args.selection.options) : args.selection.options
+  // An empty allow list admits nothing, now or after discovery: no catalog can change that.
+  if (allowedModels?.length === 0) {
+    throw new NoEligibleCandidatesError('None of the allowed models is in this router’s model allow list.')
+  }
+  let routerUnverified = false
   const attempt = async (): Promise<RouteRecommendation[]> => {
     const models = await untilAborted(signal, modelsCache.get(client, routingService, peers, node))
     const listedModelFor = catalogModelFor(models)
-    const canRank = (candidate: RouteCandidate) => Boolean(listedModelFor(candidate))
-    const allowed = args.candidates.filter(candidate => isAllowedRouterModel(allowedModels, candidate.provider, candidate.serviceId))
-    if (!allowed.length && allowedModels !== undefined) {
-      // An allowed seller may still be discovered, unless the allow list is empty.
-      throw new NoEligibleCandidatesError(
-        'None of the allowed models is in this router’s model allow list.',
-        null,
-        allowedModels.length > 0 ? canRank : undefined,
-      )
-    }
+    const allowed = (candidate: RouteCandidate) => isAllowedRouterModel(allowedModels, candidate.provider, candidate.serviceId)
+    const canRank = (candidate: RouteCandidate) => allowed(candidate) && Boolean(listedModelFor(candidate))
+    const allowedCandidates = args.candidates.filter(allowed)
     // Send only models the router lists, within its price limits, named the way the router names them.
-    const candidates: RouteCandidate[] = allowed.flatMap(({ peer: _peer, ...candidate }) => {
+    const candidates: RouteCandidate[] = allowedCandidates.flatMap(({ peer: _peer, ...candidate }) => {
       const model = listedModelFor(candidate)
       return model ? [{ ...candidate, routerModel: model }] : []
     })
     if (!candidates.length) {
-      const refusal = args.refused?.find(candidate =>
-        isAllowedRouterModel(allowedModels, candidate.provider, candidate.serviceId) && canRank(candidate),
-      )?.refusal ?? null
-      throw new NoEligibleCandidatesError('None of the allowed models can be ranked by this router.', refusal, canRank)
+      // A refused destination the router could rank explains the empty set, allow list or not.
+      const refusal = args.refused?.find(canRank)?.refusal ?? null
+      const message = !allowedCandidates.length && allowedModels !== undefined
+        ? 'None of the allowed models is in this router’s model allow list.'
+        : 'None of the allowed models can be ranked by this router.'
+      throw new NoEligibleCandidatesError(message, refusal, canRank)
     }
+    const channelBinding = args.verifyRouter
+      ? await untilAborted(signal, args.verifyRouter(signal)).catch((error: unknown) => { routerUnverified = true; throw error })
+      : undefined
+    signal.throwIfAborted()
     const routes = await untilAborted(signal, client.selectRoute(request, peers, {
       signal, conversationKey, candidates, routingService,
       ...(options !== undefined ? { options } : {}),
@@ -310,7 +304,7 @@ export async function executeRouterSelection(args: {
         return node.sendRequest(peer, stampedRequest, {
           ...options, signal,
           ...(args.buyerIdentity ? { buyerIdentity: args.buyerIdentity } : {}),
-          ...(args.channelBinding ? { channelBinding: args.channelBinding } : {}),
+          ...(channelBinding ? { channelBinding } : {}),
         })
       },
     }))
@@ -319,29 +313,24 @@ export async function executeRouterSelection(args: {
     if (!resolved.length) throw new Error('Selected router returned no eligible recommendation')
     return resolved
   }
-  try {
-    return await attempt()
-  } catch (error) {
-    // Nothing was left to rank, or the options were refused, before any call: the cached model list is not at fault, so keep it.
-    if (error instanceof NoEligibleCandidatesError || error instanceof InvalidRouterOptionsError) throw error
-    modelsCache.invalidate(routingService)
-    // The router cannot rank any candidate: our cached model list may be stale. Refresh it and retry once; failed ranks are not charged.
-    if (error instanceof RouterCannotRankError) {
-      try {
-        return await attempt()
-      } catch (retryError) {
-        modelsCache.invalidate(routingService)
-        throw retryError
-      }
+  for (let retried = false; ; retried = true) {
+    try {
+      return await attempt()
+    } catch (error) {
+      // Nothing was left to rank or the router failed its TEE check before any ranking call:
+      // the cached model list is not at fault, so keep it.
+      if (error instanceof NoEligibleCandidatesError || routerUnverified) throw error
+      modelsCache.invalidate(routingService)
+      // The router cannot rank any candidate: our cached model list may be stale. Refresh it and retry once; failed ranks are not charged.
+      if (retried || !(error instanceof RouterCannotRankError)) throw error
     }
-    throw error
   }
 }
 
 /**
  * No candidate is left to rank once the buyer's, the key's and the router's model limits apply; nothing was paid.
  * `refusal` says why when a destination the router could rank was refused for translation. `canRank`, set when
- * the router's catalog left nothing to rank, says whether it lists a destination (a seller found later) within its price limits.
+ * the router's catalog was read, says whether a destination (a seller found later) is allowed and listed within its price limits.
  */
 export class NoEligibleCandidatesError extends Error {
   constructor(

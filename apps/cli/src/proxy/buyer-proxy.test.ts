@@ -399,7 +399,8 @@ test('native-only continuations reach neither ranking nor inference when every o
       headers: route === 'pinned' ? { 'x-antseed-pin-peer': defined(peers[0]).peerId } : {},
       body: { model: route === 'router' ? 'antseed' : 'model-a', input: 'continue', previous_response_id: 'resp_a', stream: route === 'pinned' },
     }))
-    assert.deepEqual([listings, calls.routing, calls.requests.length, streams], [0, 0, 0, 0], route)
+    // A router's free model list is read to tell which refusal it could have ranked; nothing is ranked or sent.
+    assert.deepEqual([listings, calls.routing, calls.requests.length, streams], [route === 'router' ? 1 : 0, 0, 0, 0], route)
     assert.equal(res.statusCode, 400, res.body)
     const error = JSON.parse(res.body).error
     assert.equal(error.type, 'invalid_request_error')
@@ -1002,39 +1003,54 @@ async function cacheRouterModels(proxy: BuyerProxy, models: RouterModelEntry[]):
   await cache.get({ listModels: async () => models }, chatRouterSelection('a', 5).service, [], proxy['_node'])
 }
 
-test('a fresh cached router model list decides which refused seller explains a routed request, with no listing', async () => {
-  const send = async (models: RouterModelEntry[] | null, options: { native?: boolean; discovering?: boolean; expired?: boolean } = {}) => {
-    const { proxy, peers, calls, listed, send } = makeDiscoveringRouterFixture([{ id: 'model-a' }])
+test('a routed request\'s refusal comes from the router catalog, cold or cached, with no ranking or TEE check', async () => {
+  type CacheState = 'cold' | 'warm' | 'expired'
+  const send = async (models: RouterModelEntry[], options: { cache?: CacheState; native?: boolean; discovering?: boolean; listFails?: boolean } = {}) => {
+    const fixture = makeDiscoveringRouterFixture(models)
+    const { proxy, peers, calls, listed } = fixture
     proxy['_initialDiscoveryPending'] = options.discovering === true
     proxy['_initialDiscoveryWaitMs'] = 30
-    // The known sellers sell model-a and model-b over Chat Completions only; the native seller sells unlisted model-a.
+    // The known sellers sell model-a and model-b over Chat Completions only; the native seller sells model-a.
     if (options.native) peers.push(makeNativeResponsesPeer())
     let verifications = 0
     proxy['_effectivePolicy'] = () => ({ requireTee: true })
-    proxy['_verifyPeer'] = async () => { verifications++; return { ok: false, verified: false, reason: 'unexpected check' } }
-    if (options.expired) (proxy as any)._routingModels = new RoutingModelsCache(0)
-    if (models) await cacheRouterModels(proxy, models)
-    const res = await send()
-    assert.deepEqual([listed.listings, calls.routing, calls.requests.length, verifications], [0, 0, 0, 0], JSON.stringify({ models, options }))
-    return { status: res.statusCode, code: JSON.parse(res.body).error.code }
+    proxy['_verifyPeer'] = async () => { verifications++; return { ok: false, verified: false, reason: 'not an approved build' } }
+    const cache = options.cache ?? 'cold'
+    if (cache === 'expired') (proxy as any)._routingModels = new RoutingModelsCache(0)
+    if (cache !== 'cold') await cacheRouterModels(proxy, models)
+    if (options.listFails) fixture.client.listModels = async () => { listed.listings++; throw new Error('router unreachable') }
+    const res = await fixture.send()
+    const error = JSON.parse(res.body).error
+    return { status: res.statusCode, code: error.code ?? error.type, counts: [listed.listings, calls.routing, calls.requests.length, verifications] }
   }
   const unlisted = [{ id: 'model-z' }]
   const free = [{ id: '*', maxPricing: { inputUsdPerMillion: 0, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 0 } }]
   const noEligible = { status: 422, code: 'no_eligible_candidates' }
   const refused = { status: 400, code: 'native_protocol_required' }
-  const waiting = { status: 503, code: 'discovery_in_progress' }
-  assert.deepEqual(await send(unlisted), noEligible)
-  assert.deepEqual(await send(unlisted, { native: true }), noEligible)
-  assert.deepEqual(await send(unlisted, { discovering: true }), waiting)
-  assert.deepEqual(await send(free), noEligible)
-  assert.deepEqual(await send([]), noEligible)
-  // The router lists model-b, offered after model-a: its refusal explains the request.
-  assert.deepEqual(await send([{ id: 'model-b' }]), refused)
-  // Without a fresh list, the first refused seller explains it, and nothing is listed to find out.
-  for (const expired of [false, true]) {
-    const models = expired ? unlisted : null
-    assert.deepEqual(await send(models, { expired }), refused, `expired: ${expired}`)
-    assert.deepEqual(await send(models, { expired, discovering: true }), waiting, `expired: ${expired}`)
+  for (const cache of ['cold', 'warm'] as const) {
+    // A cold catalog is read once, for free; a cached one is not read again. The answer is the same.
+    const listing = cache === 'cold' ? 1 : 0
+    for (const [models, options, expected] of [
+      [unlisted, {}, noEligible],
+      [unlisted, { native: true }, noEligible],
+      [free, {}, noEligible],
+      [[], {}, noEligible],
+      // The router lists model-b, offered after model-a: its refusal explains the request.
+      [[{ id: 'model-b' }], {}, refused],
+    ] as const) {
+      const label = JSON.stringify({ cache, models, options })
+      assert.deepEqual(await send([...models], { ...options, cache }), { ...expected, counts: [listing, 0, 0, 0] }, label)
+    }
+  }
+  // While discovery runs, nothing found yet is worth listing the catalog for.
+  assert.deepEqual(await send(unlisted, { discovering: true }), { status: 503, code: 'discovery_in_progress', counts: [0, 0, 0, 0] })
+  // An expired catalog is read again.
+  assert.deepEqual(await send([{ id: 'model-b' }], { cache: 'expired' }), { ...refused, counts: [1, 0, 0, 0] })
+  // A catalog that cannot be read fails the routing, and nothing is ranked or checked.
+  assert.deepEqual(await send(unlisted, { listFails: true }), { status: 502, code: 'routing_error', counts: [1, 0, 0, 0] })
+  // The router's TEE check runs only once there is a destination to rank, and its failure buys no ranking.
+  for (const cache of ['cold', 'warm'] as const) {
+    assert.deepEqual(await send([{ id: 'model-a' }], { cache, native: true }), { status: 502, code: 'routing_error', counts: [cache === 'cold' ? 1 : 0, 0, 0, 1] }, cache)
   }
 })
 
@@ -1054,34 +1070,120 @@ test('with a fresh cached router model list, a routed request passes over an unl
 })
 
 test('a routed native-only request with a model allow list waits while discovery runs for an allowed seller', async () => {
-  const send = async (options: { joins?: boolean; ended?: boolean; chat?: boolean } = {}) => {
+  type AllowedModels = Array<{ provider: string; serviceId: string }>
+  const send = async (options: { joins?: boolean; ended?: boolean; chat?: boolean; allowedModels?: AllowedModels } = {}) => {
     // The router lists and the buyer allows only model-z; no known seller sells it, natively or not.
     const arriving = makeProtocolSeller('e', 'model-z', 'openai-responses')
-    const fixture = makeDiscoveringRouterFixture([{ id: 'model-z' }], () => {
-      if (options.joins) fixture.peers.push(arriving)
-      if (options.ended) fixture.proxy['_initialDiscoveryPending'] = false
-    })
+    const fixture = makeDiscoveringRouterFixture([{ id: 'model-z' }])
     const { proxy, peers, calls, listed } = fixture
-    setRouter(proxy, { kind: 'router', service: chatRouterSelection('a', 5).service, allowedModels: [{ provider: 'openai', serviceId: 'model-z' }] })
+    const allowedModels = options.allowedModels ?? [{ provider: 'openai', serviceId: 'model-z' }]
+    setRouter(proxy, { kind: 'router', service: chatRouterSelection('a', 5).service, allowedModels })
     peers.push(makeNativeResponsesPeer())
-    proxy['_initialDiscoveryWaitMs'] = 30
+    // A short budget, except where the test shows no wait happens at all.
+    proxy['_initialDiscoveryWaitMs'] = options.allowedModels ? 5_000 : 30
+    let waits = 0
+    const wait = proxy['_waitForInitialDiscovery'].bind(proxy)
+    proxy['_waitForInitialDiscovery'] = (...args: Parameters<typeof wait>) => { waits++; return wait(...args) }
+    // Discovery finds the allowed seller, or ends, while the request waits.
+    const found = setTimeout(() => {
+      if (options.joins) peers.push(arriving)
+      if (options.ended) proxy['_initialDiscoveryPending'] = false
+    }, 10)
     const started = Date.now()
     const res = options.chat
       ? await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] } }))
       : await fixture.send()
+    clearTimeout(found)
     const routed = calls.requests.map(({ peer, request }) => [peer.peerId, request.path])
-    return { status: res.statusCode, code: res.statusCode === 200 ? null : JSON.parse(res.body).error.code, listings: listed.listings, routed, ms: Date.now() - started, arriving }
+    return {
+      status: res.statusCode, code: res.statusCode === 200 ? null : JSON.parse(res.body).error.code,
+      listings: listed.listings, rankings: calls.routing, waits, routed, ms: Date.now() - started, arriving,
+    }
   }
   const waiting = await send()
-  assert.deepEqual([waiting.status, waiting.code, waiting.listings, waiting.routed], [503, 'discovery_in_progress', 1, []])
+  assert.deepEqual([waiting.status, waiting.code, waiting.listings, waiting.rankings, waiting.waits, waiting.routed], [503, 'discovery_in_progress', 0, 0, 1, []])
   const joined = await send({ joins: true })
-  assert.deepEqual([joined.status, joined.listings, joined.routed], [200, 1, [[joined.arriving.peerId, '/v1/responses']]])
+  assert.deepEqual([joined.status, joined.listings, joined.rankings, joined.waits, joined.routed], [200, 1, 1, 1, [[joined.arriving.peerId, '/v1/responses']]])
   const ended = await send({ ended: true })
-  assert.deepEqual([ended.status, ended.code, ended.listings, ended.routed], [422, 'no_eligible_candidates', 1, []])
+  assert.deepEqual([ended.status, ended.code, ended.listings, ended.rankings, ended.routed], [422, 'no_eligible_candidates', 1, 0, []])
   // A request every chat API can carry has nothing to wait for.
   const chat = await send({ chat: true })
-  assert.deepEqual([chat.status, chat.code, chat.listings, chat.routed], [422, 'no_eligible_candidates', 1, []])
+  assert.deepEqual([chat.status, chat.code, chat.listings, chat.rankings, chat.waits, chat.routed], [422, 'no_eligible_candidates', 1, 0, 0, []])
   assert.ok(chat.ms < 1_000, 'no discovery wait')
+  // Nor does an empty allow list, which no seller found later can pass; the router's catalog is not read either.
+  const empty = await send({ allowedModels: [] })
+  assert.deepEqual([empty.status, empty.code, empty.listings, empty.rankings, empty.waits, empty.routed], [422, 'no_eligible_candidates', 0, 0, 0, []])
+  assert.ok(empty.ms < 1_000, 'no discovery wait')
+})
+
+/** A routing service that advertises IRP (`irp-suggest`), whose `cost_quality_tradeoff` runs from 0 to 10. */
+function makeIrpRouterPeer(seed: string): PeerInfo {
+  const routingPeer = makePeer(seed, ['alpha'])
+  routingPeer.metadata = {
+    peerId: routingPeer.peerId, version: 12, timestamp: Date.now(), signature: '', region: 'test',
+    providers: [{ provider: 'alpha', services: ['alpha-route'], maxConcurrency: 1, currentLoad: 0,
+      defaultPricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+      serviceApiProtocols: { 'alpha-route': ['irp-suggest'] },
+    }],
+  } as NonNullable<PeerInfo['metadata']>
+  return routingPeer
+}
+
+test('invalid router options are refused before the catalog is read, a ranking is bought or discovery is waited for', async () => {
+  for (const state of ['cold', 'warm', 'discovering'] as const) {
+    const fixture = makeDiscoveringRouterFixture([{ id: 'model-a' }])
+    const { proxy, peers, calls, listed } = fixture
+    const routingPeer = makeIrpRouterPeer('f')
+    peers.push(routingPeer)
+    const service = { peerId: routingPeer.peerId, provider: 'alpha', serviceId: 'alpha-route' }
+    setRouter(proxy, { kind: 'router', service, options: { cost_quality_tradeoff: 11 } })
+    proxy['_initialDiscoveryPending'] = state === 'discovering'
+    if (state === 'warm') {
+      const cache: RoutingModelsCache = proxy['_routingModels']
+      await cache.get({ listModels: async () => [{ id: 'model-a' }] }, service, [], proxy['_node'])
+    }
+    const started = Date.now()
+    const res = await fixture.send()
+    assert.equal(res.statusCode, 400, `${state}: ${res.body}`)
+    const error = JSON.parse(res.body).error
+    assert.deepEqual([error.code, error.param], ['invalid_routing', 'routing'], state)
+    assert.deepEqual([listed.listings, calls.routing, calls.requests.length], [0, 0, 0], state)
+    assert.ok(Date.now() - started < 1_000, `${state}: no discovery wait`)
+  }
+})
+
+test('invalid router options are refused when the router joins during the discovery wait', async () => {
+  const fixture = makeDiscoveringRouterFixture([{ id: 'model-a' }])
+  const { proxy, peers, calls, listed } = fixture
+  // The router is not found yet, and no seller that speaks Responses joins while the request waits.
+  const routingPeer = makeIrpRouterPeer('f')
+  setRouter(proxy, { kind: 'router', service: { peerId: routingPeer.peerId, provider: 'alpha', serviceId: 'alpha-route' }, options: { cost_quality_tradeoff: 11 } })
+  proxy['_initialDiscoveryWaitMs'] = 100
+  const routerJoins = setTimeout(() => peers.push(routingPeer), 10)
+  const res = await fixture.send()
+  clearTimeout(routerJoins)
+  assert.equal(res.statusCode, 400, res.body)
+  const error = JSON.parse(res.body).error
+  assert.deepEqual([error.code, error.param], ['invalid_routing', 'routing'])
+  assert.deepEqual([listed.listings, calls.routing, calls.requests.length], [0, 0, 0])
+})
+
+test('an empty model allow list does not start a peer discovery', async () => {
+  const fixture = makeDiscoveringRouterFixture([{ id: 'model-a' }])
+  const { proxy, calls, listed } = fixture
+  setRouter(proxy, { kind: 'router', service: chatRouterSelection('a', 5).service, allowedModels: [] })
+  // No peer is cached yet, so the real peer lookup (not the fixture's stub) would block on discovery.
+  delete (proxy as any)._getPeers
+  proxy['_cachedPeers'] = []
+  let discoveries = 0
+  let waits = 0
+  ;(proxy as any)._node.discoverPeers = async () => { discoveries++; return [] }
+  const wait = proxy['_waitForInitialDiscovery'].bind(proxy)
+  proxy['_waitForInitialDiscovery'] = (...args: Parameters<typeof wait>) => { waits++; return wait(...args) }
+  const res = await fixture.send()
+  assert.equal(res.statusCode, 422, res.body)
+  assert.equal(JSON.parse(res.body).error.code, 'no_eligible_candidates')
+  assert.deepEqual([discoveries, waits, listed.listings, calls.routing], [0, 0, 0, 0])
 })
 
 /** One seller of model-a: provider `alpha` over Chat Completions at $3/$1, provider `beta` over Messages at $1/$5. */

@@ -139,7 +139,7 @@ function outputRestriction(from: ServiceApiProtocol, body: Fields): string | nul
   return null;
 }
 
-/** Every rule here applies to every cross-protocol target; an image's `detail` and stop sequences depend on the target. */
+/** Every rule here applies to every cross-protocol target; an image's `detail`, stop sequences and small output limits depend on the target. */
 function unsupportedParameter(from: ServiceApiProtocol, body: Fields): string | null {
   const messages = from === 'anthropic-messages';
   const responses = from === 'openai-responses';
@@ -161,12 +161,19 @@ function unsupportedParameter(from: ServiceApiProtocol, body: Fields): string | 
       if (isNonEmptyString(body.reasoning.summary)) return 'reasoning.summary';
       if (isNonEmptyString(body.reasoning.generate_summary)) return 'reasoning.generate_summary';
     }
+    // Server-side compaction: no other API runs it.
+    if (Array.isArray(body.context_management) && body.context_management.length > 0) return 'context_management';
   } else if (messages) {
     if (record(body.thread) && (body.thread.type === 'continue' || body.thread.previous_message_id != null)) return 'thread';
     for (const field of ['container', 'inference_geo', 'compaction', 'top_k']) {
       if (body[field] != null) return field;
     }
     if (Array.isArray(body.mcp_servers) && body.mcp_servers.length > 0) return 'mcp_servers';
+    // Context edits (clearing, compaction) run only on Anthropic's server. Keeping all thinking clears nothing.
+    if (record(body.context_management) && Array.isArray(body.context_management.edits)
+      && body.context_management.edits.some((edit) => !record(edit) || edit.type !== 'clear_thinking_20251015' || edit.keep !== 'all')) {
+      return 'context_management.edits';
+    }
   } else {
     if (typeof body.n === 'number' && body.n > 1) return 'n';
     // Legacy function calling: the hub reads only `tools` and `tool_choice`.
@@ -222,13 +229,20 @@ interface SourceVerdict {
   responsesParam: string | null;
 }
 
-/** Responses has no stop sequences. `'\n'` is a real delimiter, so only an empty string means none. */
+/**
+ * Responses has no stop sequences, and rejects an output limit below 16. `'\n'` is a real delimiter,
+ * so only an empty string means no stop.
+ */
 const hasStop = (value: unknown): boolean =>
   (Array.isArray(value) ? value : [value]).some((stop) => typeof stop === 'string' && stop.length > 0);
 
 function responsesOnlyParameter(from: TranslatedProtocol, fields: Fields): string | null {
-  if (from === 'openai-chat-completions') return hasStop(fields.stop) ? 'stop' : null;
-  if (from === 'anthropic-messages') return Array.isArray(fields.stop_sequences) && hasStop(fields.stop_sequences) ? 'stop_sequences' : null;
+  if (from === 'openai-chat-completions' && hasStop(fields.stop)) return 'stop';
+  if (from === 'anthropic-messages' && Array.isArray(fields.stop_sequences) && hasStop(fields.stop_sequences)) return 'stop_sequences';
+  if (from === 'openai-responses') return null;
+  const limit = from === 'openai-chat-completions' ? chatOutputTokenField(fields) : 'max_tokens';
+  const cap = fields[limit];
+  if (typeof cap === 'number' && cap > 0 && cap < 16) return limit;
   return null;
 }
 

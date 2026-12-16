@@ -10,9 +10,7 @@ import {
   isAnthropicClientToolType,
   isNonEmptyString as isMarkableText,
   mapFinishReasonToAnthropicStopReason,
-  normalizeAnthropicToolChoice,
-  normalizeChatToolChoice,
-  normalizeResponsesToolChoice,
+  normalizeToolChoice,
   openAIChatFinishReason,
   openAIResponsesEnding,
   openAIResponsesItemStatus,
@@ -776,7 +774,7 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
   if (typeof body.temperature === 'number') request.temperature = body.temperature;
   if (typeof body.top_p === 'number') request.topP = body.top_p;
   if (Array.isArray(body.stop_sequences)) request.stop = body.stop_sequences as string[];
-  const toolChoice = normalizeAnthropicToolChoice(body.tool_choice);
+  const toolChoice = normalizeToolChoice('anthropic-messages', body.tool_choice);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
   if (body.tool_choice && typeof body.tool_choice === 'object' && !Array.isArray(body.tool_choice)
     && (body.tool_choice as Record<string, unknown>).disable_parallel_tool_use === true) {
@@ -855,7 +853,7 @@ export function normalizeOpenAIChatRequestBody(body: Record<string, unknown>): C
   if (typeof body.top_p === 'number') request.topP = body.top_p;
   if (typeof body.stop === 'string' || Array.isArray(body.stop)) request.stop = body.stop as string | string[];
   if (Array.isArray(body.tools)) request.tools = normalizeChatTools(body.tools);
-  const toolChoice = normalizeChatToolChoice(body.tool_choice);
+  const toolChoice = normalizeToolChoice('openai-chat-completions', body.tool_choice);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
   if (body.parallel_tool_calls === false) request.parallelToolCalls = false;
   if (body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)) {
@@ -951,7 +949,7 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
   if (typeof body.top_p === 'number') request.topP = body.top_p;
   if (typeof body.stop === 'string' || Array.isArray(body.stop)) request.stop = body.stop as string | string[];
   if (Array.isArray(body.tools)) request.tools = normalizeResponsesTools(body.tools);
-  const toolChoice = normalizeResponsesToolChoice(body.tool_choice);
+  const toolChoice = normalizeToolChoice('openai-responses', body.tool_choice);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
   if (body.parallel_tool_calls === false) request.parallelToolCalls = false;
   if (body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)) {

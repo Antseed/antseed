@@ -141,28 +141,23 @@ test('concurrent model lists share one request and refresh after invalidation or
   assert.equal(calls, 4)
 })
 
-test('peek reads only a fresh cached model list, as a copy, and never fetches one', async () => {
-  let calls = 0
-  let models: RouterModelEntry[] = [{ id: 'model-a' }]
-  const client: Pick<ModelRoutingClientApi, 'listModels'> = { async listModels() { calls++; return models } }
-  const modelsCache = new RoutingModelsCache()
-  assert.equal(modelsCache.peek(routingService), null)
-  assert.equal(calls, 0)
-  await modelsCache.get(client, routingService, [peer], unusedNode)
-  const peeked = modelsCache.peek(routingService)
-  assert.deepEqual(peeked, [{ id: 'model-a' }])
-  peeked?.push({ id: 'mutated' })
-  assert.deepEqual(modelsCache.peek(routingService), [{ id: 'model-a' }])
-  assert.equal(modelsCache.peek({ ...routingService, serviceId: 'other-route' }), null)
-  modelsCache.invalidate(routingService)
-  assert.equal(modelsCache.peek(routingService), null)
-  const expired = new RoutingModelsCache(0)
-  await expired.get(client, routingService, [peer], unusedNode)
-  assert.equal(expired.peek(routingService), null)
-  models = []
-  await modelsCache.get(client, routingService, [peer], unusedNode)
-  assert.deepEqual(modelsCache.peek(routingService), [])
-  assert.equal(calls, 3)
+test('an empty model allow list is refused before the router is asked for its models', async () => {
+  let listed = 0
+  let ranked = 0
+  const client: ModelRoutingClientApi = {
+    listModels: async () => { listed += 1; return [{ id: 'model-a' }] },
+    selectRoute: async () => { ranked += 1; return [{ serviceId: 'model-a' }] },
+  }
+  const error = await executeRouterSelection({
+    node: unusedNode, client, request, peers: [peer], candidates: candidates(), conversationKey: null,
+    selection: { ...routerSelection, allowedModels: [] }, signal: new AbortController().signal,
+  }).then(() => null, (failure: unknown) => failure)
+  assert.ok(error instanceof NoEligibleCandidatesError)
+  assert.match(error.message, /model allow list/)
+  // No seller found later can pass an empty allow list, so there is nothing to wait for.
+  assert.equal(error.canRank, undefined)
+  assert.equal(error.refusal, null)
+  assert.deepEqual([listed, ranked], [0, 0])
 })
 
 test('model-list requests are free control-plane calls to the selected routing peer', async () => {
@@ -236,6 +231,67 @@ test('a declined recommendation fails closed and cancellation applies even if th
   const pending = executeRouterSelection({ ...args, signal: abort.signal })
   abort.abort(new Error('client disconnected'))
   await assert.rejects(pending, /client disconnected/)
+})
+
+test('the router TEE check runs only with something to rank, binds the ranking, and its failure keeps the catalog', async () => {
+  let listed = 0
+  const verified: string[] = []
+  const bindings: Array<string | undefined> = []
+  let pass = true
+  const client: ModelRoutingClientApi = {
+    listModels: async () => { listed += 1; return [{ id: 'model-a' }] },
+    async selectRoute(_request, peers, context) {
+      const routingPeer = peers[0]
+      assert.ok(routingPeer)
+      await context.sendRequest(routingPeer, { ...request, requestId: 'rank-1' }, {})
+      return [{ serviceId: 'model-a' }]
+    },
+  }
+  const node = { sendRequest: async (_peer: PeerInfo, served: SerializedHttpRequest, options?: { channelBinding?: string }) => {
+    bindings.push(options?.channelBinding)
+    return { requestId: served.requestId, statusCode: 200, headers: {}, body: new Uint8Array() }
+  } }
+  const modelsCache = new RoutingModelsCache()
+  const args = {
+    node, client, request, peers: [peer], conversationKey: null, modelsCache, signal: new AbortController().signal, selection: routerSelection,
+    verifyRouter: async () => { verified.push('check'); if (!pass) throw new Error('Routing service failed its TEE check'); return 'c'.repeat(64) },
+  }
+  const [listedCandidate] = candidates()
+  assert.ok(listedCandidate)
+  // Nothing the router lists: no check.
+  await assert.rejects(executeRouterSelection({ ...args, candidates: [{ ...listedCandidate, serviceId: 'model-z' }] }), NoEligibleCandidatesError)
+  assert.deepEqual([listed, verified.length], [1, 0])
+  pass = false
+  await assert.rejects(executeRouterSelection({ ...args, candidates: candidates() }), /TEE check/)
+  pass = true
+  assert.deepEqual(await executeRouterSelection({ ...args, candidates: candidates() }), [{ serviceId: 'model-a', provider: 'openai' }])
+  // The failed check left the catalog cached, and the ranking went over the attested connection.
+  assert.deepEqual([listed, verified.length], [1, 2])
+  assert.deepEqual(bindings, ['c'.repeat(64)])
+})
+
+test('a retry after a stale catalog keeps the refreshed catalog when the router fails its TEE check or lists nothing', async () => {
+  for (const failure of ['tee', 'unlisted'] as const) {
+    let listed = 0
+    let verified = 0
+    const client: ModelRoutingClientApi = {
+      listModels: async () => { listed += 1; return [{ id: failure === 'unlisted' && listed > 1 ? 'model-z' : 'model-a' }] },
+      selectRoute: async () => { throw new RouterCannotRankError('cannot rank') },
+    }
+    const modelsCache = new RoutingModelsCache()
+    await assert.rejects(executeRouterSelection({
+      node: unusedNode, client, request, peers: [peer], candidates: candidates(), conversationKey: null, modelsCache,
+      signal: new AbortController().signal, selection: routerSelection,
+      verifyRouter: async () => {
+        verified += 1
+        if (failure === 'tee' && verified > 1) throw new Error('Routing service failed its TEE check')
+        return 'c'.repeat(64)
+      },
+    }), failure === 'tee' ? /TEE check/ : NoEligibleCandidatesError)
+    assert.equal(listed, 2, failure)
+    await modelsCache.get(client, routingService, [peer], unusedNode)
+    assert.equal(listed, 2, `${failure}: the refreshed catalog stays cached`)
+  }
 })
 
 test('routing purchases cannot substitute a different routing-service peer', async () => {
@@ -487,6 +543,28 @@ test('a catalog miss exposes rankability even when no refused destination is lis
   assert.equal(error.canRank?.(unlisted), false)
   assert.equal(error.canRank?.({ ...unlisted, serviceId: 'model-z' }), true)
   assert.equal(ranked, 0)
+})
+
+test('a model allow list keeps the refusal of an allowed destination the router lists', async () => {
+  const allowedModels = [{ provider: 'openai', serviceId: 'model-a' }]
+  for (const peers of [[peer], [nativePeer, peer]]) {
+    const { candidates, refused } = diagnose(peers, { allowedModels })
+    assert.deepEqual(candidates, [])
+    let ranked = 0
+    const client: ModelRoutingClientApi = { listModels: async () => [{ id: 'model-a' }], selectRoute: async () => { ranked += 1; return [] } }
+    const error = await executeRouterSelection({
+      node: unusedNode, client, request: nativeOnly, peers, candidates, refused, conversationKey: null,
+      selection: { ...routerSelection, allowedModels }, signal: new AbortController().signal,
+    }).then(() => null, (failure: unknown) => failure)
+    assert.ok(error instanceof NoEligibleCandidatesError)
+    assert.equal(error.refusal?.param, 'previous_response_id')
+    assert.equal(ranked, 0)
+    // An allowed destination the router lists can be waited for; one outside the allow list cannot.
+    const [blocked] = refused
+    assert.ok(blocked)
+    assert.equal(error.canRank?.(blocked), true)
+    assert.equal(error.canRank?.({ ...blocked, provider: 'other' }), false)
+  }
 })
 
 /** One seller selling one model under two names: `glm-5.3` over Chat Completions, `glm-5-3` over Responses. */
