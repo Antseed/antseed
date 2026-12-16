@@ -9,6 +9,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Added
 
 - Website: the brand kit now includes the green-on-black ANTS token icon.
+- Website: the Antseed mark in brand green on a transparent background is available as `/brand/downloads/antseed-mark-green.svg` and `.png`.
 
 ### Changed
 
