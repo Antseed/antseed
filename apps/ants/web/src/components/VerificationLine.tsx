@@ -21,7 +21,7 @@ export function hasVerdicts(verification: PoolVerification | undefined): verific
   return !!verification && (verification.sameCount > 0 || verification.diffCount > 0);
 }
 
-const EXPLANATION = 'Auditors check that this seller serves the models it lists. Verified models add to the points its sales earn; a DIFF (the served model didn’t match) takes points away. The pool’s rewards follow those points, so these results move its APR.';
+const EXPLANATION = 'Auditors check that this seller serves the models it lists. Verified models add to the points its sales earn; a DIFF (the served model didn’t match) takes points away. Billing and other checks can also change the points. The pool’s rewards follow those points, so these results move its APR.';
 
 /**
  * The seller's model checks for a pool: a dot (amber with a DIFF, green when every check passed), one line and, in full form,

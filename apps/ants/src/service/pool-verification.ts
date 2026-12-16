@@ -6,10 +6,9 @@
  * Verdict counts come from one cached Antscan read for every provider; the policy's two
  * rates are read on-chain at most once an hour, inside a multicall the pools view already runs.
  *
- * With the V2 verification contracts (M005) configured, the multiplier is no longer computed here:
- * it is the verification registry's `agentMultipliers(agentId).sellerBps`, the product of every
- * enabled module's live effect, and it applies only while the V2 points policy is active. Those
- * reads go in one multicall per view load.
+ * Once the V2 points policy (M005) is active, the multiplier is no longer computed here: it is the
+ * verification registry's `agentMultipliers(agentId).sellerBps`, every enabled module's live effect
+ * combined. Those reads go in one multicall per view load.
  */
 
 import { Interface } from 'ethers';
@@ -82,16 +81,14 @@ export function verificationServiceUrl(baseUrl: string, agentId: number, service
   return `${baseUrl.replace(/\/$/, '')}/verification-service/${agentId}~${serviceHash.toLowerCase()}`;
 }
 
-/** The V2 registry's multipliers for the agents of one view load, read on-chain. */
+/** The V2 registry's seller multipliers (bps, by agent id) for one view load, read on-chain. */
 export interface V2Multipliers {
   /** Whether the V2 points policy applies the multipliers now. */
   policyActive: boolean;
-  agents: Map<number, { sellerBps: number; buyerBps: number; anyFault: boolean }>;
+  agents: Map<number, number>;
   /** The on-chain read failed: no multiplier is shown, never M003's rates in its place. */
   unread?: boolean;
 }
-
-const NEUTRAL_BPS = 10_000;
 
 /** The V2 registry and points policy of this chain, when both are configured. */
 export function verificationV2Addresses(ctx: AntsContext): { registry: string; policy: string } | null {
@@ -121,68 +118,51 @@ export async function loadV2Multipliers(ctx: AntsContext, agentIds: readonly num
   try { results = await multicallRead(ctx.requirePools().provider, requests); } catch { return unread; }
   const active = results[0]?.[0];
   if (typeof active !== 'boolean') return unread;
-  const agents = new Map<number, { sellerBps: number; buyerBps: number; anyFault: boolean }>();
+  const agents = new Map<number, number>();
   ids.forEach((id, index) => {
-    const row = results[index + 1];
-    const seller = row?.[0], buyer = row?.[1], fault = row?.[2];
-    if ((typeof seller === 'bigint' || typeof seller === 'number') && (typeof buyer === 'bigint' || typeof buyer === 'number') && typeof fault === 'boolean') {
-      agents.set(id, { sellerBps: Number(seller), buyerBps: Number(buyer), anyFault: fault });
-    }
+    const seller = results[index + 1]?.[0];
+    if (typeof seller === 'bigint' || typeof seller === 'number') agents.set(id, Number(seller));
   });
   return { policyActive: active, agents };
 }
 
-/**
- * The pool's verification line, or undefined when there is nothing to show: no SAME or DIFF
- * verdict, no V2 billing fault, TEE attestation or captive penalty, and a neutral V2 multiplier.
- */
+/** The pool's verification line, or undefined when the seller has no SAME or DIFF verdict. */
 export function poolVerification(
   agentId: number,
-  verifications: IndexedVerifications | null,
+  verifications: IndexedVerifications,
   rates: VerificationRates | null,
   v2: V2Multipliers | null = null,
 ): PoolVerification | undefined {
-  const provider = verifications?.providers.get(agentId);
-  const multipliers = v2?.agents.get(agentId) ?? provider?.multipliers;
-  const billingFaults = provider?.billing?.services.filter(service => service.verdict === 'FAULT') ?? [];
-  const hasVerdicts = !!provider && (provider.sameCount > 0 || provider.diffCount > 0);
-  const hasV2 = billingFaults.length > 0 || !!provider?.tee || !!provider?.captive
-    || (!!multipliers && (multipliers.sellerBps !== NEUTRAL_BPS || multipliers.buyerBps !== NEUTRAL_BPS || multipliers.anyFault));
-  if (!hasVerdicts && !hasV2) return undefined;
+  const provider = verifications.providers.get(agentId);
+  if (!provider || (provider.sameCount === 0 && provider.diffCount === 0)) return undefined;
   const link = (service: { service: string; serviceHash: string }) => ({
     service: service.service,
-    url: verificationServiceUrl(verifications?.baseUrl ?? '', agentId, service.serviceHash),
+    url: verificationServiceUrl(verifications.baseUrl, agentId, service.serviceHash),
   });
-  const sameCount = provider?.sameCount ?? 0;
-  const diffCount = provider?.diffCount ?? 0;
-  // V2: the registry's multiplier while the V2 policy is active (none otherwise); M003: the policy rates.
-  const pointsMultiplierBps = v2
-    ? (v2.policyActive ? (v2.agents.get(agentId)?.sellerBps ?? null) : null)
-    : rates ? verificationPointsMultiplierBps(sameCount, diffCount, rates) : null;
-  const verification: PoolVerification = {
+  const { sameCount, diffCount } = provider;
+  // V2: the registry's multiplier once the V2 policy is active; while the V2 read failed (`unread`),
+  // leave it unknown instead of guessing; while V2 is inactive (pre-cutover), keep M003's rates.
+  const pointsMultiplierBps = v2?.policyActive
+    ? (v2.agents.get(agentId) ?? null)
+    : v2?.unread
+      ? null
+      : rates ? verificationPointsMultiplierBps(sameCount, diffCount, rates) : null;
+  return {
     sameCount,
     diffCount,
     pointsMultiplierBps,
-    sameServices: provider?.services.filter(service => service.verdict === 'SAME').map(link) ?? [],
-    diffServices: provider?.services.filter(service => service.verdict === 'DIFF').map(link) ?? [],
+    sameServices: provider.services.filter(service => service.verdict === 'SAME').map(link),
+    diffServices: provider.services.filter(service => service.verdict === 'DIFF').map(link),
   };
-  if (billingFaults.length > 0) verification.billingFaultServices = billingFaults.map(link);
-  if (multipliers) verification.multipliers = { ...multipliers };
-  if (provider?.tee) verification.tee = { ...provider.tee };
-  if (provider?.captive) verification.captive = { ...provider.captive };
-  return verification;
 }
 
-/**
- * Set `verification` on each view. A missing or failed Antscan read leaves the views untouched,
- * unless the V2 multipliers were read on-chain: those alone still describe the pool.
- */
+/** Set `verification` on each view; a missing or failed Antscan read leaves the views untouched. */
 export function attachVerification(views: PoolView[], verifications: IndexedVerifications | null, rates: VerificationRates | null, v2: V2Multipliers | null = null): void {
-  if (!verifications && !v2) return;
+  if (!verifications) return;
   for (const view of views) {
     const verification = poolVerification(view.agentId, verifications, rates, v2);
     if (verification) view.verification = verification;
-    else if (verifications) delete view.verification;
+    else delete view.verification;
   }
 }
 
