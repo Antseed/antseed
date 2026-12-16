@@ -360,7 +360,7 @@ test('after compaction, the kept history leaves room for the summary, the next m
   assert.deepEqual(medium, { reserveTokens: 19_000, keepRecentTokens: 9_500 });
   assert.ok(medium.keepRecentTokens * 2 <= 38_000 - 19_000);
   // A large window keeps pi's own settings; a reply above pi's reserve raises it.
-  assert.deepEqual(chatCompaction({ contextWindow: 280_000, maxTokens: 16_384 }, PI_DEFAULTS), PI_DEFAULTS);
+  assert.deepEqual(chatCompaction({ contextWindow: 200_000, maxTokens: 16_384 }, PI_DEFAULTS), PI_DEFAULTS);
   assert.deepEqual(chatCompaction({ contextWindow: 200_000, maxTokens: 32_000 }, PI_DEFAULTS), { reserveTokens: 32_000, keepRecentTokens: 20_000 });
   // A small window: the reserve is at most half of it, so the prompt keeps the other half and compaction keeps history,
   // rather than summarising everything after every run.
