@@ -40,7 +40,7 @@ function normalize(value: unknown): unknown {
  * doesn't state is none of its business.
  */
 function writtenModels(written: WrittenModels): unknown[] {
-  return written.modelIds.map((id) => ({ id, ...written.capabilities[id] }));
+  return written.modelIds.map((id) => ({ id, ...written.capabilities?.[id] }));
 }
 
 /**
