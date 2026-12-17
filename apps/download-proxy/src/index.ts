@@ -15,12 +15,15 @@
  * Routes:
  *   GET /vpr/<platform>-<arch>   stream the latest installer
  *                                (mac|win|linux × arm64|x64)
+ *   POST /claim                  a new gateway's wallet credits a campaign code
+ *                                (see claim.ts)
  *   anything unresolvable        302 to the GitHub releases page, so a stale
  *                                link or partial release still lands somewhere
  *                                useful
  */
 
 import {matchAsset, parseTarget} from './assets';
+import {handleClaim} from './claim';
 import {getLatestRelease} from './release';
 import {trackedStream} from './stream';
 import {
@@ -65,11 +68,14 @@ function emit(env: Env, ctx: ExecutionContext, event: DownloadEvent, ids?: GaIds
 export default {
   async fetch(request, env, ctx): Promise<Response> {
     const releasesUrl = `https://github.com/${env.GITHUB_REPO}/releases/latest`;
+    const url = new URL(request.url);
+    if (url.pathname === '/claim') {
+      if (request.method !== 'POST') return new Response('method not allowed', {status: 405, headers: {allow: 'POST'}});
+      return handleClaim(request, {measurementId: env.GA4_MEASUREMENT_ID, apiSecret: env.GA4_API_SECRET});
+    }
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return new Response('method not allowed', {status: 405, headers: {allow: 'GET, HEAD'}});
     }
-
-    const url = new URL(request.url);
     if (url.pathname === '/' || url.pathname === '/vpr' || url.pathname === '/vpr/') {
       return Response.redirect(releasesUrl, 302);
     }

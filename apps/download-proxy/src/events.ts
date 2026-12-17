@@ -137,7 +137,7 @@ export function segmentEvent(ctx: DownloadContext, pump: PumpResult): DownloadEv
   };
 }
 
-const GA4_ENDPOINT = 'https://www.google-analytics.com/mp/collect';
+export const GA4_ENDPOINT = 'https://www.google-analytics.com/mp/collect';
 
 const GA_CLIENT_ID_RE = /^\d{5,15}\.\d{5,15}$/;
 const GA_SESSION_ID_RE = /^\d{8,12}$/;

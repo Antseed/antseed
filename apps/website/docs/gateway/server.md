@@ -100,6 +100,7 @@ These configure how people sign in to the console. They need an `https` console 
 | `--port <n>` | `8379`, the gateway port |
 | `--host <addr>` | `127.0.0.1`. Ignored with `--domain` or a tunnel, which always listen on `127.0.0.1` behind the proxy. |
 | `--key-label <name>` | `admin`, the label of the first key |
+| `--ref <code>` | None. The campaign code of the setup link you followed, saved for a new setup and not sent. `antseed gateway campaign` shows it and sends it only if you agree |
 | `--x402-facilitator <cdp\|payai\|url>` | Off. Turns on x402 top-ups (see [API keys](/docs/gateway/api)). For `cdp`, pass `CDP_API_KEY_ID` and `CDP_API_KEY_SECRET` in the environment. |
 | `--cli-version <version>` | `latest` |
 | `--dry-run` | Validates the options and prints what would be installed, without changing anything |
