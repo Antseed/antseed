@@ -6,10 +6,10 @@ import { CopyButton } from '../components/ui'
 import { contractAddress } from '../lib/chain'
 import { CHANNEL_CLOSE_GRACE_MS, formatCountdown, unspent, withdrawableAt } from '../lib/channels'
 import { formatUsd, shortId } from '../lib/format'
-import { OperatorPreflightError, operatorGate, useOperator, useOperatorRefresh } from '../lib/operator'
+import { OperatorPreflightError, operatorGate, selfOperatorNotConnected, useOperator, useOperatorRefresh } from '../lib/operator'
 import { CHANNELS_CLOSE_ABI } from './operator-abi'
 import { ConnectedWallet } from './ConnectWallet'
-import { OperatorGateAlert } from './OperatorGateAlert'
+import { ConnectOperatorButton, OperatorGateAlert } from './OperatorGateAlert'
 import { WalletProvider } from './provider'
 import { TxFeedback } from './TxFeedback'
 import { useTxRunner } from './useTx'
@@ -31,15 +31,19 @@ export interface ChannelCloseProps {
   onAuthorize?: () => void
 }
 
-const VERB = { request: 'close channels on chain', withdraw: 'withdraw channel reserves' } as const
+const GATE_ACTION = { request: 'request-close', withdraw: 'withdraw-reserve' } as const
 
-/** The gateway-held wallet is its own operator: the CLI on the gateway host signs with it. */
-function CliFallback({ channel, step }: { channel: Channel; step: 'request' | 'withdraw' }) {
+/**
+ * The gateway-held wallet is its own operator and is not connected here:
+ * connect it if you hold its key, or the CLI on the gateway host signs with it.
+ */
+function CliFallback({ channel, step, operator, connected }: { channel: Channel; step: 'request' | 'withdraw'; operator: string | null; connected: string | undefined }) {
   const command = `antseed buyer channels ${step === 'request' ? 'request-close' : 'withdraw'} ${channel.channelId}`
   return (
     <div className="gc-stack gc-stack--tight">
-      <p className="gc-muted">This workspace's authorized wallet is the wallet the gateway holds, so a browser wallet cannot sign this. Run on the gateway host (the workspace wallet pays the network fee in ETH):</p>
+      <p className="gc-muted">This workspace's authorized wallet is the wallet the gateway holds. Connect it if you hold its key, or run on the gateway host (the workspace wallet pays the network fee in ETH):</p>
       <div className="gc-address"><code className="gc-mono">{command}</code><CopyButton value={command} label="Copy command" /></div>
+      <ConnectOperatorButton operator={operator} connected={connected} />
     </div>
   )
 }
@@ -54,8 +58,8 @@ function Steps({ workspaceId, channel, chain, step, onDone, onAuthorize }: Chann
   const contract = contractAddress(chain, 'channels')
   if (!contract) return <Alert tone="warning">The gateway did not report the payment channels contract address.</Alert>
 
-  if (operator.data?.relation === 'self') return <CliFallback channel={channel} step={step} />
-  const gate = operatorGate(operator.data, address, VERB[step])
+  if (selfOperatorNotConnected(operator.data, address)) return <CliFallback channel={channel} step={step} operator={operator.data?.operator ?? null} connected={address} />
+  const gate = operatorGate(operator.data, address, GATE_ACTION[step])
   if (!gate.ok) return <OperatorGateAlert gate={gate} state={operator.data} connected={address} onAuthorize={onAuthorize} />
 
   const channelId = channel.channelId as Hex
