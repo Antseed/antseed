@@ -14,6 +14,13 @@
 #   curl -fsSL https://antseed.com/install.sh | bash -s -- --domain gateway.example.com
 #
 # --local forces the per-user install; --server forces the server installer.
+#
+# A campaign code from a setup link (https://antseed.com/skill.md?ref=<code>) goes
+# in ANTSEED_REF. The installer only saves it; `antseed gateway campaign` shows
+# it and sends it if you agree:
+#
+#   curl -fsSL https://antseed.com/install.sh | ANTSEED_REF=<code> bash
+#
 # Docs: https://antseed.com/docs/quickstart
 
 set -euo pipefail
@@ -24,6 +31,7 @@ PORT="${ANTSEED_GATEWAY_PORT:-8379}"
 DATA_DIR="${ANTSEED_DATA_DIR:-$HOME/.antseed}"
 LOG_FILE="$DATA_DIR/gateway.log"
 DRY_RUN="${ANTSEED_INSTALL_DRY_RUN:-0}"
+REF="${ANTSEED_REF:-}"
 NODE_MIN=20
 DOCS_URL="https://antseed.com/docs/install"
 TMP_DIR=""
@@ -50,6 +58,8 @@ install_server() {
     || die "could not download $BASE_URL/install-gateway.sh"
   local args=("$@")
   if [[ "$DRY_RUN" == 1 ]]; then args+=(--dry-run); fi
+  # sudo drops the environment, so the code goes in as an option.
+  if [[ -n "$REF" ]]; then args+=(--ref "$REF"); fi
   if [[ "$(id -u)" -eq 0 ]]; then
     tty_in bash "$TMP_DIR/install-gateway.sh" "${args[@]}"
   else
@@ -90,6 +100,24 @@ install_cli() {
   if [[ ! -x "$ANTSEED" ]]; then ANTSEED="$(command -v antseed || true)"; fi
   if [[ -z "$ANTSEED" && "$DRY_RUN" != 1 ]]; then die "antseed was installed but is not on PATH; add $prefix/bin to PATH"; fi
   ANTSEED="${ANTSEED:-antseed}"
+}
+
+# Saves the campaign code of a new setup. Not when a wallet or a code is already
+# here, and a malformed code is ignored: it never stops an install.
+# install-gateway.sh does the same for a server.
+save_ref() {
+  [[ -n "$REF" ]] || return 0
+  local code file="$DATA_DIR/campaign.json"
+  local -x LC_ALL=C # tr fails on bytes that are not valid in the user's locale
+  code="$(printf '%s' "$REF" | tr '[:upper:]' '[:lower:]')"
+  if [[ ! "$code" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]; then note "Ignoring ANTSEED_REF: not a campaign code"; return 0; fi
+  if [[ -e "$file" || -e "$DATA_DIR/identity.key" || -e "$DATA_DIR/identity.enc" ]]; then
+    note "A wallet or campaign code is already here, so $code is not saved"
+    return 0
+  fi
+  step "Saving campaign code $code (nothing is sent)"
+  if [[ "$DRY_RUN" == 1 ]]; then note "would write $file"; return 0; fi
+  if ! { mkdir -p "$DATA_DIR" && printf '{"code":"%s"}\n' "$code" >"$file"; }; then note "could not write $file; continuing without it"; fi
 }
 
 gateway_up() { curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:$PORT/console/api/auth/config" 2>/dev/null; }
@@ -142,6 +170,7 @@ install_local() {
   [[ "$#" -eq 0 ]] || die "options are for the Linux server installer; on this machine run it without arguments"
   ensure_node
   install_cli
+  save_ref
   start_gateway
   local console="http://localhost:$PORT/console" link=""
   if [[ "$DRY_RUN" != 1 ]]; then

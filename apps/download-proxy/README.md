@@ -24,6 +24,7 @@ GA4 event) and "user actually received the installer".
 | Route | Behavior |
 | --- | --- |
 | `GET /vpr/<platform>-<arch>` | Streams the latest matching installer. Platforms: `mac` (.dmg), `win` (.exe), `linux` (.AppImage); arch `arm64` \| `x64`. |
+| `POST /claim` | A new gateway's wallet credits a campaign code (see Campaign claims). |
 | `GET /` and unresolvable targets | 302 to the GitHub releases page. |
 
 "Latest" is resolved from the GitHub API and cached at the edge for 5
@@ -67,6 +68,48 @@ event carries `attributed` (1/0) in both the console line and the GA4 params;
 `attributed=0` downloads can never have a matching `download_vpr` click, which
 is why the proxy's `download_started` is the reliable top of the download
 funnel and the click event is best read for page/section breakdowns only.
+
+## Campaign claims
+
+A creator or an ad shares `antseed.com/skill.md?ref=<code>`. The user's agent
+passes the code to the installer, which saves it. If the user agrees,
+`antseed gateway campaign --confirm` sends `POST /claim` with the code, the
+gateway's default wallet address, the CLI version and the wallet's signature.
+The Worker checks the signature and sends one `campaign_claim` event to the GA4
+property above, with the params `campaign_code`, `wallet` and `cli_version`.
+
+- Codes need no setup: any code of up to 32 lowercase letters, digits, `-` and
+  `_` is counted. Keep your own list of which code belongs to whom, and ignore
+  codes that are not on it.
+- A claim proves the wallet's owner sent it, not that they are a new or a real
+  customer: anyone can claim with wallets of their own. Use the numbers to
+  compare campaigns. Paying per claim or per deposit needs more checks.
+- Without `GA4_API_SECRET`, or when GA4 does not answer, the route answers 503
+  and the CLI keeps the code to send later. Downloads are not affected.
+- Workers Logs (`[observability]` in `wrangler.toml`) can hold request metadata
+  for a few days. The Worker's own log line has the code, never the wallet.
+- GA4 answers 2xx even to an event it drops (a wrong secret, for example), so
+  after a deploy send one claim and check that it shows up in GA4.
+- The route is open to anyone, so add a Cloudflare rate limiting rule for
+  `POST /claim` before sharing links.
+
+In GA4, register `campaign_code` and `wallet` once as event-scoped custom
+dimensions (Admin → Custom definitions); GA4 reports them only from then on.
+Setups per code are then the total users of `campaign_claim` by `campaign_code`:
+the wallet is the client id, so a claim sent twice still counts once.
+
+For deposits and spend, make an Exploration of `campaign_claim` with the
+dimensions `wallet`, `campaign_code` and date, export it as a CSV and look the
+wallets up on Base:
+
+```bash
+node scripts/campaign-report.mjs claims.csv
+```
+
+The spend figures are only as complete as that export: GA4 can group rare values
+under `(other)`, withhold small groups and delete event data after the
+property's retention period. Export regularly. The file links wallets to
+campaigns: don't commit or share it.
 
 ## Deploy
 

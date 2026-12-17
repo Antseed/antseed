@@ -13,6 +13,7 @@ import { getGlobalOptions } from '../types.js'
 import { parsePositiveInteger } from '../parse-positive-integer.js'
 import { registerGatewayActivityCommands } from './activity.js'
 import { registerGatewayAdminTokenCommands } from './admin-token.js'
+import { registerGatewayCampaignCommand } from './campaign.js'
 import { registerGatewayConsoleLinkCommand } from './console-link.js'
 import { registerGatewayKeyCommands } from './key.js'
 import { registerGatewayMemberCommands } from './member.js'
@@ -131,6 +132,7 @@ export function registerGatewayCommands(program: Command): void {
 
   registerGatewayKeyCommands(gateway)
   registerGatewayConsoleLinkCommand(gateway)
+  registerGatewayCampaignCommand(gateway)
   registerGatewayMemberCommands(gateway)
   registerGatewayWorkspaceCommands(gateway)
   registerGatewayAdminTokenCommands(gateway)

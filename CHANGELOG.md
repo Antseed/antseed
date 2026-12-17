@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Setup skill: a link with a campaign code (`antseed.com/skill.md?ref=<code>`) credits whoever shared it, if the user agrees. The installers (`ANTSEED_REF`, or `--ref` on a server) save the code for a new setup and send nothing; `antseed gateway campaign` shows the code, wallet address and CLI version it would send, `--confirm` sends them once to Antseed's Google Analytics, signed by the wallet, and `--decline` sends nothing.
+
 ## 2026-12-17 — CLI 0.1.283, Node 0.2.206
 
 ### Packages

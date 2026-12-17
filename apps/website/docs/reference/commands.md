@@ -51,6 +51,7 @@ Serve the buyer API to many users with API keys, spend limits, routing policies 
 | `antseed gateway service status` | Whether the service is installed, running and answering; exits 1 when it isn't answering | `--port` (8379) |
 | `antseed gateway service uninstall` | Stop the service and remove it; keys, wallets and settings stay | |
 | `antseed gateway console-link` | Print the one-time owner setup link, or the console URL once it has an owner | `--recover`, `--member <id\|email>`, `--public-url`, `--port` |
+| `antseed gateway campaign` | Show the campaign code this setup came from and what crediting it sends; sends nothing without `--confirm` | `--confirm`, `--decline`, `--buyer-port` |
 | `antseed gateway peers` | Sellers the running buyer knows, with trust, TEE, prices and this gateway's 24 h stats | `--model <id>`, `--tee` |
 | `antseed gateway settings show` | Show buyer and observability settings | `--reveal` |
 | `antseed gateway settings set-buyer` | Change buyer settings (price caps, allow/block lists, verifiers, RPC, timeouts) | `--max-input-price`, `--max-output-price`, `--min-trust`, `--allow-peer`, `--block-peer`, `--auto-sweep on\|off`, `--rpc-url` |

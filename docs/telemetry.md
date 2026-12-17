@@ -11,7 +11,8 @@ sent to one PostHog project:
 
 The split is simple: a host reports only its own UI (the desktop's screens,
 the gateway's setup steps), and all usage and reliability data comes from the
-buyer, the same way for every host. Other CLI commands send nothing. A
+buyer, the same way for every host. Other CLI commands send no telemetry
+(crediting a campaign is separate, see [Campaign codes](#campaign-codes-not-telemetry)). A
 gateway's requests are reported by the buyer it runs, tagged
 `buyer_host: gateway`.
 
@@ -452,6 +453,25 @@ started before an interrupted install.
 Immediately before the first valid chat is submitted, the app reads the current
 on-chain deposit balance locally and converts it to `had_deposit` and a coarse
 bucket. The exact balance never enters the telemetry service.
+
+## Campaign codes (not telemetry)
+
+A setup link can carry a campaign code (`antseed.com/skill.md?ref=<code>`), so
+that whoever shared it can be credited. This is separate from telemetry and does
+not follow its switch:
+
+- The installer saves the code in `campaign.json` in the data directory, for a
+  new setup only, and sends nothing.
+- `antseed gateway campaign` shows the code and exactly what crediting it sends.
+  `--confirm` sends it once: the code, the address of the gateway's default
+  wallet and the CLI version, signed by that wallet. `--decline` sends nothing.
+- The download server (`POST /claim` in `apps/download-proxy`) checks the
+  signature and records those three values as one `campaign_claim` event in
+  Antseed's Google Analytics. It forwards no IP address or user agent.
+  Cloudflare, which runs the server, handles the request like any web request
+  and can keep it in its request logs for a few days. The wallet's deposits and
+  payments, which are public on Base, are then added up per code
+  (`apps/download-proxy/scripts/campaign-report.mjs`).
 
 ## On-chain identifier
 

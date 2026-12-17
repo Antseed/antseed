@@ -59,6 +59,7 @@ IMPORT_BUNDLE="${ANTSEED_GATEWAY_IMPORT:-}"
 IMPORT_PASSWORD_FILE="${ANTSEED_GATEWAY_IMPORT_PASSWORD_FILE:-}"
 IMPORT_FORCE="${ANTSEED_GATEWAY_IMPORT_FORCE:-0}"
 IMPORT_PASSWORD=""
+REF="${ANTSEED_REF:-}"
 PASSPHRASE="${ANTSEED_PASSPHRASE:-}"
 REPLACE_PASSPHRASE="${ANTSEED_GATEWAY_REPLACE_PASSPHRASE:-0}"
 PASSPHRASE_STORED=0
@@ -103,6 +104,8 @@ Console sign-in with your own identity provider (optional; needs an https URL):
   --cf-access-team-domain <d>  Cloudflare Access team domain, e.g. myteam.cloudflareaccess.com.
   --cf-access-aud <tag>        Cloudflare Access application audience (AUD) tag.
   --cli-version <version>      @antseed/cli version or dist-tag to install (default: latest).
+  --ref <code>                 Campaign code of the setup link you followed. Only saved here, for a new
+                               setup; `antseed gateway campaign` shows it and sends it if you agree.
 
 Wallet keys (optional; environment only, never a flag):
   ANTSEED_PASSPHRASE           Keeps wallet keys encrypted at rest. A copy of the passphrase lives
@@ -132,7 +135,7 @@ Environment variables (same as the flags):
   ANTSEED_OIDC_ISSUER, ANTSEED_OIDC_CLIENT_ID, ANTSEED_OIDC_CLIENT_SECRET,
   ANTSEED_OIDC_ALLOWED_DOMAINS, ANTSEED_CF_ACCESS_TEAM_DOMAIN, ANTSEED_CF_ACCESS_AUD,
   ANTSEED_GATEWAY_IMPORT, ANTSEED_GATEWAY_IMPORT_PASSWORD_FILE, ANTSEED_GATEWAY_IMPORT_FORCE=1,
-  ANTSEED_GATEWAY_REPLACE_PASSPHRASE=1,
+  ANTSEED_REF, ANTSEED_GATEWAY_REPLACE_PASSPHRASE=1,
   ANTSEED_INSTALL_DRY_RUN=1, ANTSEED_INSTALL_VERBOSE=1, NO_COLOR=1
   CDP_API_KEY_ID, CDP_API_KEY_SECRET (for --x402-facilitator cdp)
   ANTSEED_PASSPHRASE (wallet keys encrypted at rest; see above)
@@ -189,6 +192,7 @@ parse_args() {
       --import) IMPORT_BUNDLE="${2:?--import needs a bundle file}"; shift 2 ;;
       --import-password-file) IMPORT_PASSWORD_FILE="${2:?--import-password-file needs a file}"; shift 2 ;;
       --import-force) IMPORT_FORCE=1; shift ;;
+      --ref) REF="${2?--ref needs a value}"; shift 2 ;;
       --replace-passphrase) REPLACE_PASSPHRASE=1; shift ;;
       --dry-run) DRY_RUN=1; shift ;;
       --verbose) VERBOSE=1; shift ;;
@@ -544,6 +548,26 @@ create_user() {
   mkdir -p "$SERVICE_HOME"
   chown "$SERVICE_USER:$SERVICE_USER" "$SERVICE_HOME"
   chmod 0700 "$SERVICE_HOME"
+}
+
+# Saves the campaign code of a new setup, before the buyer creates its wallet.
+# Not when a wallet, a code or an imported gateway is here, and a malformed code
+# is ignored: it never stops an install. install.sh does the same for one user.
+save_ref() {
+  [[ -n "$REF" ]] || return 0
+  local code file="$DATA_DIR/campaign.json"
+  local -x LC_ALL=C # tr fails on bytes that are not valid in the user's locale
+  code="$(printf '%s' "$REF" | tr '[:upper:]' '[:lower:]')"
+  if [[ ! "$code" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]; then note "Ignoring --ref: not a campaign code"; return 0; fi
+  if [[ -n "$IMPORT_BUNDLE" || -e "$file" || -e "$DATA_DIR/identity.key" || -e "$DATA_DIR/identity.enc" ]]; then
+    note "A wallet or campaign code is already here, so $code is not saved"
+    return 0
+  fi
+  step "Saving campaign code $code (nothing is sent)"
+  if [[ ! -d "$DATA_DIR" ]]; then install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$DATA_DIR"; fi
+  # Written as the service user, who owns the directory.
+  printf '{"code":"%s"}\n' "$code" | runuser -u "$SERVICE_USER" -- tee "$file" >/dev/null \
+    || note "could not write $file; continuing without it"
 }
 
 install_wrapper() {
@@ -1057,6 +1081,7 @@ main() {
   quiet_x check_passphrase_length
   install_cli
   create_user
+  save_ref
   install_wrapper
   quiet_x write_env_file
   write_units

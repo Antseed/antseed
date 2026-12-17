@@ -11,8 +11,12 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
+  "dependencies": {
+    "@antseed/protocol": "workspace:*"
+  },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250101.0",
+    "ethers": "~6.16.0",
     "typescript": "catalog:",
     "vitest": "^2.0.0",
     "wrangler": "^4.0.0"

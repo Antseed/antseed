@@ -30,6 +30,7 @@ Use these values; ask the user only for what you cannot infer:
 
 - `where` — `local` (default: this computer) or `server` (always-on Linux host)
 - `domain` — for `server`: a hostname whose DNS points at the server, to serve HTTPS. Without it, the gateway listens only on the server.
+- `ref` — a campaign code, only when the link the user gave you for this file has one: `kr-01` in `antseed.com/skill.md?ref=kr-01`. Lowercase letters, digits, `-` and `_`, at most 32 characters. Never make one up.
 - `tool` — what to connect: `claude-code`, `codex`, `opencode`, `hermes`, `openclaw`, `cursor`, `python`, `curl`, or `any` (default: any OpenAI-compatible client)
 
 Run the steps in order. Steps 2 and 3 need the user in a browser; wait for them.
@@ -41,6 +42,14 @@ One line:
 ```bash
 curl -fsSL https://antseed.com/install.sh | bash
 ```
+
+If the user's link had a `ref`, pass it to the installer, with the same options as without it:
+
+```bash
+curl -fsSL https://antseed.com/install.sh | ANTSEED_REF=<ref> bash
+```
+
+The installer saves the code on this machine and sends nothing. Step 2 asks the user about it.
 
 - **macOS**: installs `@antseed/cli` with npm, starts `antseed gateway start` in the background and prints the console setup link.
 - **Linux desktop session or WSL**: same as macOS (per-user, no sudo). Add `--local` to force this anywhere: `curl -fsSL https://antseed.com/install.sh | bash -s -- --local`.
@@ -83,6 +92,23 @@ Passkeys are bound to the hostname they were made on. They work on `localhost` a
 ```bash
 ssh -N -L 8379:127.0.0.1:8379 <user>@<server>
 ```
+
+### Campaign code
+
+Only if you passed a `ref` in Step 1. Ask now, while the user is with you; don't wait for the later steps. Show what crediting the campaign sends:
+
+```bash
+antseed gateway campaign
+```
+
+It prints the code, the wallet address and the CLI version, and sends nothing. Show the user those three values, say that they go to Antseed's Google Analytics and that Antseed can then count that wallet's public deposits and payments on Base for the campaign, ask whether they want to credit the campaign, and wait for their answer. **Never decide for them.** Then run one of:
+
+```bash
+antseed gateway campaign --confirm   # the user said yes
+antseed gateway campaign --decline   # the user said no
+```
+
+If it says there is no campaign code (Antseed was already set up here) or the claim fails, tell the user and move on: the gateway works either way.
 
 ## Step 3: The user adds funds
 
@@ -249,6 +275,7 @@ The wrappers `antseed claude | codex | opencode` work against it unchanged. Full
 - [ ] For paid models: **Wallet & Funding** shows an available balance
 - [ ] `GET /v1/models` with the key lists models
 - [ ] The user's tool answers a prompt, and the request appears in **Logs**
+- [ ] If the link had a `ref`: the user answered the campaign question, and you ran `--confirm` or `--decline`
 
 ## Troubleshooting
 
