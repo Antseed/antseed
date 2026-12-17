@@ -38,7 +38,8 @@ import type { ProxyAuditEvidenceV1 } from './proxy-evidence.js'
 import { pooledCloseCallVerdict } from './close-call.js'
 import { EPOCH_QUESTION_SET_METHOD, retireEpochQuestionSet } from './probe-bank.js'
 import { EXTRA_QUESTIONS_PUBLISHED } from './outcome-reason.js'
-import { alreadyOnChainFilter, ownReportFinishedAt, type SubmissionCandidate } from './submission-delta.js'
+import { projectModel } from './publish/projection.js'
+import { ownReportFinishedAt, type AlreadyOnChain, type SubmissionCandidate } from './submission-delta.js'
 
 const randomWallet = (): Wallet => new Wallet(Wallet.createRandom().privateKey)
 const auditor = randomWallet()
@@ -61,6 +62,7 @@ async function withRun(
     diffHold?: Parameters<typeof prepareModelAudits>[0]['diffHold']
     auditWindow?: Parameters<typeof prepareModelAudits>[0]['auditWindow']
     sameCheck?: Parameters<typeof prepareModelAudits>[0]['sameCheck']
+    projectCandidate?: Parameters<typeof prepareModelAudits>[0]['projectCandidate']
   } = {},
 ): Promise<void> {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-model-audit-'))
@@ -82,6 +84,7 @@ async function withRun(
       ...(options.diffHold ? { diffHold: options.diffHold } : {}),
       ...(options.auditWindow ? { auditWindow: options.auditWindow } : {}),
       ...(options.sameCheck ? { sameCheck: options.sameCheck } : {}),
+      ...(options.projectCandidate ? { projectCandidate: options.projectCandidate } : {}),
     })
     await body({ evidenceDir, prepared })
   } finally {
@@ -347,6 +350,35 @@ test('two rows of one seller: the latest stands, another report\'s row only when
       }
     },
   })
+})
+
+test('with projectCandidate a row is judged by its projected verdict, and only chosen here: its publisher leaves rows out', async () => {
+  const projectCandidate = (readings: Parameters<typeof projectModel>[0]) => {
+    const model = projectModel(readings)
+    return { verdict: model.value, flaggedBy: model.flaggedBy, passedBy: model.passedBy }
+  }
+  // Seller 1 lists two services: the pre-check flags one, whose questions pass. Seller 2's questions flag it.
+  const rows: FixtureAudit[] = [
+    { ...audit('1', sellers[0]!, 'model-a', 'DIFF'), tokenizerMismatch: true }, { ...audit('1', sellers[2]!, 'model-a'), service: 'model-a-alias' },
+    audit('2', sellers[1]!, 'model-a', 'DIFF'),
+  ]
+  const seen: Array<[bigint, number, string[], string[]]> = []
+  const sameCheck: NonNullable<Parameters<typeof prepareModelAudits>[0]['sameCheck']> = async (_model, candidates) => candidates.map((candidate) => {
+    seen.push([candidate.agentId, candidate.verdict, [...candidate.flaggedBy], [...candidate.passedBy]])
+    return { kind: 'exclude', code: 'other-test-only', reason: 'not sent' }
+  })
+  await withRun(rows, async ({ prepared }) => {
+    assert.deepEqual(seen, [[1n, VERIFIER_VERDICT.SAME, [], ['kbf']], [1n, VERIFIER_VERDICT.SAME, [], ['kbf']], [2n, VERIFIER_VERDICT.DIFF, ['kbf'], []]])
+    // One SAME per seller by the projection; seller 2 is still there for the publisher's own same-check.
+    assert.deepEqual(prepared.audits[0]!.evidence.results.map((row) => row.agentId), ['1', '2'])
+    assert.ok(prepared.excluded.some((entry) => entry.agentId === '1' && /already verified for this model/.test(entry.reason)))
+  }, { sameCheck, projectCandidate })
+  // Without it, every test's verdict decides, and the decisions are applied here.
+  seen.length = 0
+  await withRun(rows, async ({ prepared }) => {
+    assert.deepEqual(seen.map(([agentId, verdict]) => [agentId, verdict]), [[1n, VERIFIER_VERDICT.DIFF], [1n, VERIFIER_VERDICT.SAME], [2n, VERIFIER_VERDICT.DIFF]])
+    assert.deepEqual(prepared.audits, [])
+  }, { sameCheck })
 })
 
 test('submit recomputes each first look from its stored answers: a relabelled look and a DIFF with nothing scored are refused', async () => {
@@ -995,21 +1027,14 @@ test('an UNDETERMINED first look already sent does not hold back the resumed ret
     agentId: 1n, serviceHash: serviceHash('model-a'), auditor: auditor.address, modelHash: modelHash('model-a'),
     verdict: VERIFIER_VERDICT.UNDETERMINED, round: 0, reports: 1, required: 1, blockNumber: 10, logIndex: 1, transactionHash: '0xsent',
   }
-  const filterWith = (reportedFinish: (retryFinished: number) => number) => async (model: string, candidates: readonly SubmissionCandidate[]) => {
-    const retryFinished = candidates[0]!.auditedAt
-    const filter = alreadyOnChainFilter({
-      events: [ownReport], auditor: auditor.address, epoch: 7n,
-      reader: {
-        reportRound: async () => 0,
-        serviceStatusByHash: async () => ({ modelHash: modelHash('model-a'), verdict: VERIFIER_VERDICT.UNDETERMINED, epoch: 7n }),
-        // The report was mined an hour after the retry finished.
-        blockTimestamp: async () => retryFinished + 3_600,
-      },
-      auditorSetEvents: async () => [],
-      reportedAuditTime: async (own) => (own.transactionHash === '0xsent' ? reportedFinish(retryFinished) : null),
-    })
-    return filter(model, candidates)
-  }
+  // The caller's on-chain filter: this audit's row replaces the own report only when it finished after the one behind that report.
+  const filterWith = (fromLedger: (retryFinished: number) => number | null) => (_model: string, candidates: readonly SubmissionCandidate[]) => (
+    Promise.all(candidates.map(async ({ auditedAt }): Promise<AlreadyOnChain> => {
+      // The report was mined an hour after the retry finished.
+      const reported = await ownReportFinishedAt(ownReport, async () => fromLedger(auditedAt), { blockTimestamp: async () => auditedAt + 3_600 })
+      return auditedAt > reported ? false : 'superseded'
+    }))
+  )
   await withRun([audit('1', sellers[0]!, 'model-a', 'DIFF')], async ({ prepared }) => {
     assert.deepEqual(prepared.audits.flatMap((entry) => entry.results.map((result) => result.verdict)), [VERIFIER_VERDICT.DIFF])
     assert.deepEqual(prepared.alreadyOnChain, [])
@@ -1025,19 +1050,7 @@ test('an UNDETERMINED first look already sent does not hold back the resumed ret
   // No ledger knows the report: its block time stands in, and the retry that finished before it is held.
   await withRun([audit('1', sellers[0]!, 'model-a', 'DIFF')], async ({ prepared }) => {
     assert.deepEqual(prepared.audits, [])
-  }, { alreadyOnChain: async (model, candidates) => {
-    const filter = alreadyOnChainFilter({
-      events: [{ ...ownReport, transactionHash: '0xelsewhere' }], auditor: auditor.address, epoch: 7n,
-      reader: {
-        reportRound: async () => 0,
-        serviceStatusByHash: async () => ({ modelHash: modelHash('model-a'), verdict: VERIFIER_VERDICT.UNDETERMINED, epoch: 7n }),
-        blockTimestamp: async () => candidates[0]!.auditedAt + 3_600,
-      },
-      auditorSetEvents: async () => [],
-      reportedAuditTime: async () => null,
-    })
-    return filter(model, candidates)
-  } })
+  }, { alreadyOnChain: filterWith(() => null) })
 })
 
 test('the planner and submit read the same finish time for the audit behind an own report: any run\'s ledger, else the block', async () => {

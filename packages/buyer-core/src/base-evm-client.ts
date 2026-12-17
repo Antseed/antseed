@@ -346,6 +346,16 @@ export abstract class BaseEvmClient {
     return signer.connect(this._provider);
   }
 
+  /** `_execWrite` returning the mined receipt directly, so callers do not fetch it a second time. */
+  protected async _execWriteReceipt(
+    signer: AbstractSigner,
+    abi: InterfaceAbi,
+    method: string,
+    ...args: unknown[]
+  ): Promise<TransactionReceipt> {
+    return this._execWriteReceiptWithin(signer, null, abi, method, ...args);
+  }
+
   protected async _execWrite(
     signer: AbstractSigner,
     abi: InterfaceAbi,
@@ -366,12 +376,21 @@ export abstract class BaseEvmClient {
     method: string,
     ...args: unknown[]
   ): Promise<string> {
+    return (await this._execWriteReceiptWithin(signer, maxFeePerGasWei, abi, method, ...args)).hash;
+  }
+
+  private async _execWriteReceiptWithin(
+    signer: AbstractSigner,
+    maxFeePerGasWei: bigint | null,
+    abi: InterfaceAbi,
+    method: string,
+    ...args: unknown[]
+  ): Promise<TransactionReceipt> {
     const connected = this._ensureConnected(signer);
     const signerAddress = await connected.getAddress();
     const contract = new Contract(this._contractAddress, abi, connected);
     const populated = await contract.getFunction(method).populateTransaction(...args);
-    const receipt = await this._sendAndWait(connected, signerAddress, populated, maxFeePerGasWei);
-    return receipt.hash;
+    return this._sendAndWait(connected, signerAddress, populated, maxFeePerGasWei);
   }
 
   /**

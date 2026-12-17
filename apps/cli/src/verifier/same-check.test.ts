@@ -9,8 +9,8 @@ import { Wallet, keccak256 } from 'ethers'
 import { canonicalHashBytes32, canonicalJsonStringify } from '@antseed/fingerprints'
 import { transformRequest } from '@antseed/api-adapter'
 import { bytesToHex, decodeHttpRequest, encodeHttpRequest, encodeResponseAuthSigningPayload, signData, type SerializedHttpRequest } from '@antseed/node'
-import { VERIFIER_VERDICT, serviceHash, type ModelAuditedEvent, type ServiceAuditedEvent, type VerifierVerdict } from '@antseed/node/payments'
-import { flaggingChecks, passedChecks } from './audit-checks.js'
+import { VERIFIER_VERDICT, serviceHash, verifierVerdict, type ModelAuditedEvent, type VerifierVerdict } from '@antseed/node/payments'
+import { AUDIT_CHECK_IDS, flaggingChecks, passedChecks } from './audit-checks.js'
 import { prepareAuditPublication } from './ipfs-publication.js'
 import { modelAuditUpstreams, prepareModelAudits, writeModelAuditEvidence, type PreparedModelAudit } from './model-audit.js'
 import { FIXTURE_CONFIG, peerIdOf, referenceFixture, writeSignedAuditRun, type FixtureAudit } from './model-audit-fixtures.test-support.js'
@@ -19,12 +19,15 @@ import {
   attachFirstFlags,
   decide,
   sameCheckFilter,
+  waitingDiffs,
   type FirstFlag,
   type PublishedFlagReader,
   type SameCheckCandidate,
 } from './same-check.js'
 import { sellerSignatureProblem, type StoredSignedAnswer } from './seller-signature.js'
-import { sameCheckChanged } from '../cli/commands/verifier/submit.js'
+import type { ReportEvent } from './pending-confirmations.js'
+import { modelCheckFlag } from './publish/projection.js'
+import { guardRows, recheckRows, rowAuditedAt, sameCheckCandidate, type GuardedRow } from './publish/v2-common.js'
 
 const randomWallet = (): Wallet => new Wallet(Wallet.createRandom().privateKey)
 const first = randomWallet()
@@ -104,7 +107,7 @@ function reader(files: Map<string, string>, evidenceHash: string, overrides: Par
   }
 }
 
-function report(agentId: bigint, verdict: VerifierVerdict, extra: Partial<ServiceAuditedEvent> = {}): ServiceAuditedEvent {
+function report(agentId: bigint, verdict: VerifierVerdict, extra: Partial<ReportEvent> = {}): ReportEvent {
   return {
     agentId, serviceHash: serviceHash(MODEL), auditor: first.address, modelHash: currentModelHash, verdict,
     round: 0, reports: 1, required: verdict === VERIFIER_VERDICT.DIFF ? 2 : 1,
@@ -119,6 +122,28 @@ const candidate = (
   passedBy: SameCheckCandidate['passedBy'] = [],
   auditedAt = REPORTED_AT + CONFIRMATION_MIN_DELAY_SECONDS,
 ): SameCheckCandidate => ({ agentId, peerId: peerIdOf(sellers[Number(agentId) - 1]!), serviceHash: serviceHash(MODEL), verdict, auditedAt, flaggedBy, passedBy })
+
+/** The re-check right before a send (`recheckRows`), on the same-check rule alone. */
+async function changedSincePrepared(
+  audit: Pick<PreparedModelAudit, 'modelHash' | 'evidence'>, sameCheck: ReturnType<typeof sameCheckFilter>,
+): Promise<string | null> {
+  const prepared = { evidencePath: 'audit.evidence.json', evidenceHash: '0x', ...audit } as PreparedModelAudit
+  const rows = audit.evidence.results.map((row): GuardedRow => {
+    const verdict = verifierVerdict(row.verdict)
+    return {
+      agentId: BigInt(row.agentId), serviceHash: row.serviceHash, verdict, flags: 0, auditedAt: rowAuditedAt(prepared, row),
+      candidate: sameCheckCandidate(row, verdict, row.flaggedBy ?? [], row.passedBy ?? []),
+    }
+  })
+  return recheckRows(prepared, rows, async () => {
+    const { kept, dropped } = await guardRows(audit.modelHash, rows, { sameCheck })
+    const results = audit.evidence.results.map(({ confirmation: _confirmation, ...row }) => {
+      const confirmation = kept.find((entry) => entry.agentId === BigInt(row.agentId))?.confirmation
+      return confirmation ? { ...row, confirmation } : row
+    })
+    return { audit: { ...prepared, evidence: { ...audit.evidence, results } }, rows: kept, dropped, reason: null }
+  })
+}
 
 type SignedAuth = StoredSignedAnswer & { record: NonNullable<StoredSignedAnswer['record']> }
 
@@ -230,13 +255,14 @@ test('the final reread before sending keeps a FLIPS confirmation\'s identity: a 
   const result = {
     agentId: '2', serviceHash: serviceHash(MODEL), verdict: 'DIFF', auditedAt, flaggedBy: ['flips'], passedBy: ['kbf'],
     confirmation: prepared.kind === 'send' ? prepared.confirmation : undefined, confirming,
-  } as unknown as Parameters<typeof sameCheckChanged>[1][number]
-  assert.equal(await sameCheckChanged('0xmodel', [result], filter([waiting])), null, 'sent as prepared')
+  } as unknown as PreparedModelAudit['evidence']['results'][number]
+  const sending = (row: typeof result) => ({ modelHash: '0xmodel', evidence: { results: [row] } as unknown as PreparedModelAudit['evidence'] })
+  assert.equal(await changedSincePrepared(sending(result), filter([waiting])), null, 'sent as prepared')
   // The same row without its identity reads as a first look: held.
   const { confirming: _dropped, ...untagged } = result as unknown as Record<string, unknown>
-  assert.match(await sameCheckChanged('0xmodel', [untagged as never], filter([waiting])) ?? '', /only a confirmation of it/)
+  assert.match(await changedSincePrepared(sending(untagged as never), filter([waiting])) ?? '', /only a confirmation of it/)
   // The waiting report changed since: held, and built again.
-  assert.match(await sameCheckChanged('0xmodel', [result], filter([{ ...waiting, reportedAt: REPORTED_AT + 60 }])) ?? '', /confirms another report/)
+  assert.match(await changedSincePrepared(sending(result), filter([{ ...waiting, reportedAt: REPORTED_AT + 60 }])) ?? '', /confirms another report/)
 })
 
 test('a confirmation is credited only to the report it was made for: the same tests and the same report time', () => {
@@ -274,10 +300,34 @@ test('a result answering a waiting DIFF is sent only when the same check flagged
   assert.match(early.kind === 'exclude' ? early.reason : '', /less than an hour after the waiting DIFF/)
   const before = decide(candidate(2n, VERIFIER_VERDICT.DIFF, ['tokens'], [], REPORTED_AT - 1), [tokens])
   assert.match(before.kind === 'exclude' ? before.reason : '', /made before the waiting DIFF/)
-  // Two waiting DIFFs fail closed: the same check must have flagged in each.
+})
+
+test('two waiting DIFFs of different checks: a fresh DIFF confirms the one whose check it flags, and nothing else is let through', () => {
+  const tokens: FirstFlag = { auditor: first.address, peerId: peerIdOf(sellers[1]!), evidenceUri: `ipfs://${CID}`, evidenceHash: '0x1', reportedAt: REPORTED_AT, checks: ['tokens'] }
   const kbf: FirstFlag = { ...tokens, auditor: second.address, checks: ['kbf'] }
-  assert.equal(decide(candidate(2n, VERIFIER_VERDICT.DIFF, ['tokens']), [tokens, kbf]).kind, 'exclude')
-  assert.equal(decide(candidate(2n, VERIFIER_VERDICT.DIFF, ['tokens', 'kbf']), [tokens, kbf]).kind, 'send')
+  const diff = (flaggedBy: AuditCheckId[], firsts: FirstFlag[], auditedAt?: number) => {
+    const decision = decide(candidate(2n, VERIFIER_VERDICT.DIFF, flaggedBy, [], auditedAt), firsts)
+    return decision.kind === 'send' ? [decision.kind, decision.confirmation.auditor, decision.confirmation.sameCheck]
+      : [decision.kind, decision.kind === 'exclude' ? decision.code : null]
+  }
+  // The record names the report it confirms, whichever of the two comes first.
+  for (const firsts of [[tokens, kbf], [kbf, tokens]]) {
+    assert.deepEqual(diff(['tokens'], firsts), ['send', first.address, 'tokens'])
+    assert.deepEqual(diff(['kbf'], firsts), ['send', second.address, 'kbf'])
+    assert.equal(diff(['tokens', 'kbf'], firsts)[0], 'send')
+    assert.deepEqual(diff(['output-cap'], firsts), ['exclude', 'other-test-only'], 'it confirms neither')
+    assert.deepEqual(diff(['tokens'], firsts, REPORTED_AT + 60), ['exclude', 'confirmation-not-fresh'])
+  }
+  // The same as a confirmation made for both reports.
+  const confirming = { checks: AUDIT_CHECK_IDS.filter((check) => check === 'tokens' || check === 'kbf'), reportedAt: REPORTED_AT }
+  assert.equal(decide({ ...candidate(2n, VERIFIER_VERDICT.DIFF, ['tokens']), confirming }, [tokens, kbf]).kind, 'send')
+  // Two reports of the same check both bind: fresh for the first and not for the second is not fresh.
+  const later: FirstFlag = { ...tokens, auditor: second.address, reportedAt: REPORTED_AT + 3_000 }
+  for (const firsts of [[tokens, later], [later, tokens]]) assert.deepEqual(diff(['tokens'], firsts), ['exclude', 'confirmation-not-fresh'])
+  // A SAME or an UNDETERMINED still answers every report or none.
+  const same = decide(candidate(2n, VERIFIER_VERDICT.SAME, [], ['tokens']), [tokens, kbf])
+  assert.equal(same.kind === 'exclude' ? same.code : null, 'repeated-test-open')
+  assert.equal(decide(candidate(2n, VERIFIER_VERDICT.UNDETERMINED, ['tokens']), [tokens, kbf]).kind, 'exclude')
 })
 
 test('the first auditor\'s checks are read from its published evidence, close calls included', async () => {
@@ -515,7 +565,7 @@ test('a waiting DIFF from an earlier round, a revoked auditor or one already rec
     reportRound: async () => 0,
     blockTimestamp: async () => REPORTED_AT,
   }
-  const check = (events: ServiceAuditedEvent[], options: { revoked?: Set<string>; round?: number } = {}) => sameCheckFilter({
+  const check = (events: ReportEvent[], options: { revoked?: Set<string>; round?: number } = {}) => sameCheckFilter({
     events, auditor: second.address, reader: { ...never, reportRound: async () => options.round ?? 0 }, ...(options.revoked ? { revoked: options.revoked } : {}),
   })(currentModelHash, [candidate(2n, VERIFIER_VERDICT.DIFF, ['tokens'])])
   // A revocation moved the contract's round on with no event for the service: the old report no longer counts.
@@ -549,10 +599,10 @@ test('submit leaves out a DIFF another check flagged, holds one it cannot read, 
     assert.deepEqual(confirming.prepared.heldBack.map((line) => line.split(':')[0]), ['model-a 4'], 'only the unreadable one is tried again')
 
     // Right before the send the rule is decided again on fresh events: the same evidence still holds…
-    assert.equal(await sameCheckChanged(audit.modelHash, audit.evidence.results, filter), null)
+    assert.equal(await changedSincePrepared(audit, filter), null)
     // …and a first report that changed meanwhile (here: it is no longer waiting) makes it be built again.
     const later = sameCheckFilter({ events: [], auditor: second.address, reader: reader(files, firstAudit.evidenceHash) })
-    assert.match(await sameCheckChanged(audit.modelHash, audit.evidence.results, later) ?? '', /the waiting DIFF it answers changed since its evidence was prepared/)
+    assert.match(await changedSincePrepared(audit, later) ?? '', /the waiting DIFF it answers changed since its evidence was prepared/)
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
@@ -570,7 +620,7 @@ test('a first look prepared before the other auditor\'s DIFF landed is decided a
     assert.equal(audit.evidence.results[0]?.confirmation, undefined)
     // A's DIFF on agent 3, by its questions, lands before B sends: B's evidence would now confirm another check.
     const now = sameCheckFilter({ events: [report(3n, VERIFIER_VERDICT.DIFF)], auditor: second.address, reader: reader(files, firstAudit.evidenceHash) })
-    assert.match(await sameCheckChanged(audit.modelHash, audit.evidence.results, now) ?? '', /agent 3: .*a DIFF is confirmed only by the same check/)
+    assert.match(await changedSincePrepared(audit, now) ?? '', /agent 3: .*a DIFF is confirmed only by the same check/)
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
@@ -660,4 +710,41 @@ test('a dry run\'s verifier.testTiming shortens the fresh-material delay a confi
   assert.equal(decide(soon, [waiting], undefined, null).kind, 'exclude')
   assert.equal(decide(soon, [waiting], undefined, { confirmationMinDelaySeconds: 300 }).kind, 'send')
   assert.equal(decide(soon, [waiting], undefined, { confirmationMinDelaySeconds: 301 }).kind, 'exclude')
+})
+
+test('two keys with one payout: neither answers the other\'s waiting DIFF, and another operator answers the two as one report', async () => {
+  currentModelHash = `0x${'11'.repeat(32)}`
+  const payout = Wallet.createRandom().address
+  const unread = async (): Promise<never> => { throw new Error('not read') }
+  const never: PublishedFlagReader = { modelAudits: unread, fetchText: unread, reportRound: async () => 0, blockTimestamp: async () => REPORTED_AT }
+  const own = { ...report(2n, VERIFIER_VERDICT.DIFF), reporter: payout }
+  // `second` is the sibling key of `first`: the filter takes the payout as the auditor, and the DIFF is its own.
+  const sibling = sameCheckFilter({ events: [own], auditor: payout, reader: never })
+  assert.deepEqual(await sibling(currentModelHash, [candidate(2n, VERIFIER_VERDICT.DIFF, ['kbf'])]), [null])
+  // For another operator both keys' reports are one waiting DIFF: the latest one.
+  const later = { ...report(2n, VERIFIER_VERDICT.DIFF, { auditor: second.address, blockNumber: 11 }), reporter: payout }
+  const waiting = [...waitingDiffs([own, later], sellers[0]!.address).values()]
+  assert.deepEqual(waiting.map((reports) => reports.map((entry) => entry.auditor)), [[second.address]])
+})
+
+test('only the checks a report names on chain wait for a confirmation', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-same-check-'))
+  try {
+    const { audit, files } = await firstAuditor(directory)
+    const decideOn = async (agentId: bigint, checkFlags: number, flaggedBy: AuditCheckId[]) => {
+      const filter = sameCheckFilter({
+        events: [{ ...report(agentId, VERIFIER_VERDICT.DIFF), checkFlags }], auditor: second.address, reader: reader(files, audit.evidenceHash),
+      })
+      return (await filter(audit.modelHash, [candidate(agentId, VERIFIER_VERDICT.DIFF, flaggedBy)]))[0]
+    }
+    const questions = modelCheckFlag('kbf')
+    const named = await decideOn(3n, questions, ['kbf'])
+    assert.deepEqual(named?.kind === 'send' && named.confirmation.firstChecks, ['kbf'])
+    // Agent 2's evidence shows only the token counts, which the contract has no bit for: its report names nothing it shows.
+    const other = await decideOn(2n, questions, ['tokens'])
+    assert.equal(other?.kind, 'hold')
+    assert.match(other?.kind === 'hold' ? other.reason : '', /no flag of a check its report names/)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
 })

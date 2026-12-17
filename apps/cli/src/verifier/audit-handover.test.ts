@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { modelHash } from '@antseed/node/payments'
-import { VERIFIER_VERDICT, serviceHash, type ServiceAuditedEvent } from '@antseed/node/payments'
+import { VERIFIER_VERDICT, serviceHash } from '@antseed/node/payments'
 import { auditorRotationForModel } from './audit-assignment.js'
-import { CONFIRMATION_WINDOW_SECONDS, epochReports, pendingConfirmations } from './pending-confirmations.js'
+import { CONFIRMATION_WINDOW_SECONDS, epochReports, pendingConfirmations, type ReportEvent } from './pending-confirmations.js'
 import {
   auditHandovers,
   countingModelAudits,
@@ -32,8 +32,8 @@ const modelEvent = (model: string, auditor: string, transactionHash = '0x1', epo
   modelHash: modelHash(model), auditor, epoch, evidenceHash: '0x', evidenceUri: '', resultCount: 1, blockNumber: 1, logIndex: 0, transactionHash,
 })
 const serviceEvent = (
-  model: string, auditor: string, agentId: number, verdict: ServiceAuditedEvent['verdict'], transactionHash = '0x1', blockNumber = 1,
-): ServiceAuditedEvent => ({
+  model: string, auditor: string, agentId: number, verdict: ReportEvent['verdict'], transactionHash = '0x1', blockNumber = 1,
+): ReportEvent => ({
   agentId: BigInt(agentId), serviceHash: serviceHash(model), auditor, modelHash: modelHash(model), verdict,
   round: 0, reports: 1, required: 1, blockNumber, logIndex: agentId, transactionHash,
 })
@@ -285,7 +285,7 @@ test('a revoked auditor is never a stand-in, and its finished audits stand', () 
 test('a stand-in\'s DIFF on a handed-over model is confirmed by the next auditor, without waiting for the absent one', () => {
   const [absent, standIn, third, fourth] = rotationOf('model-a') as [string, string, string, string]
   const now = START + LENGTH / 2
-  const diff: ServiceAuditedEvent = {
+  const diff: ReportEvent = {
     agentId: 1n, serviceHash: serviceHash('model-a'), auditor: standIn, modelHash: modelHash('model-a'),
     verdict: VERIFIER_VERDICT.DIFF, round: 0, reports: 1, required: 2, blockNumber: 1, logIndex: 0, transactionHash: '0x',
   }

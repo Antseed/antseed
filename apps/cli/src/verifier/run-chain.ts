@@ -1,0 +1,113 @@
+import { ZeroAddress, getAddress, type AbstractProvider } from 'ethers'
+import { AUDITOR_ROLE, VERIFIER_VERDICT, type ModelAuditedEvent, type VerificationV2Suite, type VerifierVerdict } from '@antseed/node/payments'
+import type { ReportEvent } from './pending-confirmations.js'
+import { readPaidRoster, sortRoster } from './publish/duty.js'
+import { asServiceAudited } from './publish/v2-common.js'
+import type { RecordedStatus } from './submission-delta.js'
+
+/**
+ * What `verifier run` and `verifier submit` read from the V2 contracts, in the shape their readers take
+ * (`pending-confirmations.ts`, `audit-handover.ts`, `same-check.ts`, `diff-hold.ts`).
+ *
+ * The auditor roster applies a role change at once and in every epoch: a removed auditor is no longer listed, so it is
+ * found among the keys that reported this epoch (`v2RevokedAuditors`). Payout addresses are kept per epoch.
+ */
+
+/** One V2 audit contract's reports, as the run's readers take them. */
+export interface V2ReportSource {
+  label: 'KBF V2'
+  contractAddress: string
+  deploymentBlock: number | undefined
+  provider: AbstractProvider
+  firstBlockAtOrAfter(timestamp: number, floor?: number): Promise<number>
+  queryServiceAudits(agentId: null, service: null, fromBlock?: number, toBlock?: number | 'latest'): Promise<ReportEvent[]>
+  queryModelAudits(filter: { model?: string | null; auditor?: string | null }, fromBlock?: number, toBlock?: number | 'latest'): Promise<ModelAuditedEvent[]>
+  reportRound(agentId: bigint, serviceHash: string): Promise<number>
+  /** The stored verdict, the epoch and model it was recorded for, and the check bits recorded with a DIFF. */
+  serviceStatusByHash(agentId: bigint, serviceHash: string): Promise<{
+    verdict: VerifierVerdict; epoch: bigint; flags: number; modelHash: string
+  }>
+  /** The whole stored verdict, for what this auditor already has on chain (`submission-delta.ts`). */
+  recordedStatus(agentId: bigint, serviceHash: string): Promise<RecordedStatus>
+  /** Reports a DIFF needs, per check. */
+  requiredDiffReports(): Promise<number>
+  /** Auditors that can confirm this contract's reports now, and each one's payout address at the epoch. */
+  confirmationRoster(): Promise<{ auditors: string[]; payoutByAuditor: Map<string, string> }>
+  /** Who `auditor`'s reports of the epoch count for. */
+  payoutOf(auditor: string): Promise<string>
+  /** Those of `auditors` that can no longer act: their reports no longer count. */
+  revokedAuditors(auditors: readonly string[]): Promise<Set<string>>
+}
+
+async function firstBlock(suite: VerificationV2Suite, timestamp: number, floor = 0): Promise<number> {
+  const first = await suite.firstBlockAtOrAfter(BigInt(timestamp), floor)
+  // No block at or after it yet: nothing was reported since, so the scan starts past the head.
+  return first === null ? Number(await suite.registry.latestBlockNumber()) + 1 : Number(first)
+}
+
+/** Auditors holding `role` that can act now, sorted. */
+export async function v2RoleRoster(suite: Pick<VerificationV2Suite, 'roster'>, epoch: bigint, role: number): Promise<string[]> {
+  return sortRoster(await suite.roster.rosterAt(epoch, role))
+}
+
+/** Each auditor's payout address at `epoch`, by checksummed auditor address. */
+export async function v2Payouts(suite: Pick<VerificationV2Suite, 'roster'>, epoch: bigint, auditors: readonly string[]): Promise<Map<string, string>> {
+  return new Map(await Promise.all(auditors.map(async (auditor) => [getAddress(auditor), await payoutOf(suite, epoch, auditor)] as const)))
+}
+
+/** `auditor`'s payout address at `epoch`; an auditor without one is its own. */
+async function payoutOf(suite: Pick<VerificationV2Suite, 'roster'>, epoch: bigint, auditor: string): Promise<string> {
+  const payout = await suite.roster.payoutOfAt(auditor, epoch)
+  return getAddress(payout === ZeroAddress ? auditor : payout)
+}
+
+/** The KBF V2 contract's reports of `epoch`. */
+export function v2ReportSource(suite: VerificationV2Suite, epoch: bigint): V2ReportSource {
+  return {
+    label: 'KBF V2',
+    contractAddress: suite.addresses.kbfAuditsV2,
+    deploymentBlock: suite.kbf.deploymentBlock,
+    provider: suite.provider,
+    firstBlockAtOrAfter: (timestamp, floor) => firstBlock(suite, timestamp, floor),
+    queryServiceAudits: async (_agentId, _service, fromBlock, toBlock) => (await suite.kbf.queryServiceAudits({}, fromBlock, toBlock)).map(asServiceAudited),
+    queryModelAudits: (filter, fromBlock, toBlock) => suite.kbf.queryModelAudits({
+      ...(filter.model ? { modelHash: filter.model } : {}), ...(filter.auditor ? { auditor: filter.auditor } : {}),
+    }, fromBlock, toBlock),
+    reportRound: async (agentId, serviceHash) => Number(await suite.kbf.reportRound(agentId, serviceHash)),
+    serviceStatusByHash: async (agentId, serviceHash) => {
+      const status = await suite.kbf.serviceStatus(agentId, serviceHash)
+      return { verdict: status.verdict, epoch: status.epoch, flags: status.diffChecks, modelHash: status.modelHash }
+    },
+    recordedStatus: async (agentId, serviceHash) => {
+      const status = await suite.kbf.serviceStatus(agentId, serviceHash)
+      return {
+        modelHash: status.modelHash, verdict: status.verdict, epoch: status.epoch,
+        flags: status.diffChecks, updatedAt: Number(status.updatedAt),
+      }
+    },
+    requiredDiffReports: () => suite.kbf.requiredReports(VERIFIER_VERDICT.DIFF),
+    confirmationRoster: async () => {
+      const auditors = await v2RoleRoster(suite, epoch, AUDITOR_ROLE.KBF)
+      return { auditors, payoutByAuditor: await v2Payouts(suite, epoch, auditors) }
+    },
+    payoutOf: (auditor) => payoutOf(suite, epoch, auditor),
+    revokedAuditors: (auditors) => v2RevokedAuditors(suite, epoch, auditors),
+  }
+}
+
+/** The paid auditors, sorted: the model rotation's roster and the duties'. */
+export async function v2Roster(suite: VerificationV2Suite, epoch: bigint): Promise<string[]> {
+  return readPaidRoster(suite, epoch)
+}
+
+/** Those of `auditors` (the keys that reported this epoch) that no longer hold ROLE_KBF: no work is given to them. */
+export async function v2RevokedAuditors(suite: Pick<VerificationV2Suite, 'roster'>, epoch: bigint, auditors: readonly string[]): Promise<Set<string>> {
+  const keys = sortRoster(auditors)
+  const active = await Promise.all(keys.map((auditor) => suite.roster.canActAt(auditor, epoch, AUDITOR_ROLE.KBF)))
+  return new Set(keys.filter((_, index) => !active[index]))
+}
+
+/** Whether `auditor` can still act this epoch: `verifier run`'s approval gate. */
+export async function v2CanAct(suite: Pick<VerificationV2Suite, 'roster'>, auditor: string, epoch: bigint): Promise<boolean> {
+  return suite.roster.canActAt(auditor, epoch, AUDITOR_ROLE.KBF)
+}

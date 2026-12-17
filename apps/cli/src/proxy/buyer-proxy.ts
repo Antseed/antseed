@@ -732,11 +732,11 @@ function previewTrust(modelTrust: { trust: number | null; raw: number | null; cu
 /** A persisted `onChainVerificationStatus`, validated; null when absent or malformed. */
 function parseVerificationStatus(value: unknown): PeerInfo['onChainVerificationStatus'] | null {
   if (!value || typeof value !== 'object') return null
-  const { sameCount, diffCount, pointsMultiplierBps } = value as Record<string, unknown>
+  const { sameCount, diffCount, sellerMultiplierBps, buyerMultiplierBps, anyFault, policyActive } = value as Record<string, unknown>
   const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
-  if (!count(sameCount) || !count(diffCount)) return null
-  if (pointsMultiplierBps !== null && !count(pointsMultiplierBps)) return null
-  return { sameCount, diffCount, pointsMultiplierBps: pointsMultiplierBps as number | null }
+  if (!count(sameCount) || !count(diffCount) || !count(sellerMultiplierBps) || !count(buyerMultiplierBps)) return null
+  if (typeof anyFault !== 'boolean' || typeof policyActive !== 'boolean') return null
+  return { sameCount, diffCount, sellerMultiplierBps, buyerMultiplierBps, anyFault, policyActive }
 }
 
 function trustPenalty(candidate: {
@@ -3296,7 +3296,7 @@ export class BuyerProxy {
         onChainSybilRisk: p.onChainSybilRisk ?? null,
         onChainSybilFlags: p.onChainSybilFlags ?? null,
         onChainStatsFetchedAt: p.onChainStatsFetchedAt ?? null,
-        // Services with a live DIFF verdict on AntseedVerificationResults; their
+        // Services with a live DIFF verdict on AntseedKbfAuditsV2; their
         // effective reputation keeps 10%.
         onChainDiffServices: p.onChainDiffServices ?? null,
         onChainSameServices: p.onChainSameServices ?? null,

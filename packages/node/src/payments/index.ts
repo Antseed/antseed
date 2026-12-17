@@ -40,20 +40,8 @@ export type { StakingClientConfig } from './evm/staking-client.js';
 export { UsdcEthSwapClient, usdcEthSwapDeployment } from './evm/usdc-eth-swap-client.js';
 export type { UsdcEthSwapClientConfig } from './evm/usdc-eth-swap-client.js';
 
-// Verifier network client
-export {
-  VerifierClient,
-  serviceHash,
-  modelHash,
-  sortServiceResults,
-  verifierVerdict,
-  VERIFIER_VERDICT,
-  MAX_RESULTS_PER_MODEL_AUDIT,
-  MAX_AUDITOR_PROFILE_NAME_BYTES,
-  MAX_AUDITOR_PROFILE_URI_BYTES,
-  VERIFICATION_REWARDS_OFF,
-  validateAuditorProfile,
-} from './evm/verifier-client.js';
+// Verification contracts (V2): auditor roster, registry, rewards and KBF audits
+export * from './evm/verification/index.js';
 // The verifier's tokenizer pre-check: which probe text counts are compared on, and the input tokens a seller signed
 export { isSafeProbe, PROBE_GUARD_RANGES } from './evm/tokenizer-probe-guard.js';
 export { promptTokensOfBody } from './evm/tokenizer-usage.js';
@@ -61,24 +49,14 @@ export { responseBodyInputUsage, signedResponseInputUsage } from './evm/tokenize
 export type { SignedInputUsage } from './evm/tokenizer-signed-usage.js';
 export {
   DEFAULT_LOG_QUERY_CHUNK_BLOCKS,
+  forEachBlockChunk,
+  isLogRangeLimitError,
+  isLogRateLimitError,
+  logRangeLimitHint,
   queryInBlockChunks,
   resolveScanFromBlock,
 } from './evm/block-range.js';
 export type { BlockRangeOptions } from './evm/block-range.js';
-export type {
-  VerifierClientConfig,
-  ServiceResultInput,
-  SubmitModelAuditInput,
-  ServiceAuditedEvent,
-  ModelAuditedEvent,
-  AuditorSetEvent,
-  AuditorCredits,
-  AuditorProfile,
-  RequiredReports,
-  VerifierServiceStatus,
-  VerifierVerdict,
-  VerifierVerdictName,
-} from './evm/verifier-client.js';
 
 export {
   signSpendingAuth,

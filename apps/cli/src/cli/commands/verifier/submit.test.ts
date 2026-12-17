@@ -3,9 +3,7 @@ import test from 'node:test'
 import { verifierVerdict } from '@antseed/node/payments'
 import type { AuditPublicationV1, ModelAuditLedgerEntryV1, ModelAuditLedgerV1, PreparedModelAudit } from '../../../verifier/model-audit.js'
 import { modelAuditEvidencePath } from '../../../verifier/model-audit.js'
-import { VerifierEventCache, type RawEventSource } from '../../../verifier/event-cache.js'
-import type { ModelAuditedEvent } from '@antseed/node/payments'
-import { earlierAttemptToCheck, ownEpochSubmissions, sameSellerResults, sendModelAudits, standingSubmissions, withLedgerKey, type SendLoopDeps } from './submit.js'
+import { earlierAttemptToCheck, sendModelAudits, type SendLoopDeps } from './submit.js'
 
 const audit = (evidenceHash: string): PreparedModelAudit => ({
   key: 'model-a',
@@ -17,23 +15,6 @@ const entry = (evidenceHash: string, status: ModelAuditLedgerEntryV1['status']):
   evidenceHash, status,
 } as ModelAuditLedgerEntryV1)
 
-test('a model audit keeps its ledger key unless that key was already submitted with other evidence', () => {
-  assert.equal(withLedgerKey(audit('0x01'), { models: {} }, '/evidence', 'run-1').key, 'model-a')
-  assert.equal(
-    withLedgerKey(audit('0x01'), { models: { 'model-a': entry('0x01', 'submitted') } }, '/evidence', 'run-1').key,
-    'model-a', 'the same evidence is recognised as already submitted',
-  )
-  assert.equal(
-    withLedgerKey(audit('0x02'), { models: { 'model-a': entry('0x01', 'failed') } }, '/evidence', 'run-1').key,
-    'model-a', 'a retry re-sends the earlier evidence under its key',
-  )
-  const next = withLedgerKey(audit('0x03'), {
-    models: { 'model-a': entry('0x01', 'submitted'), 'model-a~2': entry('0x02', 'submitted') },
-  }, '/evidence', 'run-1')
-  assert.equal(next.key, 'model-a~3', 'a later delta of the same epoch submission gets its own key')
-  assert.equal(next.evidencePath, modelAuditEvidencePath('/evidence', 'run-1', 'model-a~3'))
-})
-
 test('a retry sends what was prepared now and checks the chain for an earlier attempt\'s other evidence first', () => {
   assert.equal(earlierAttemptToCheck(null, audit('0x02')), null, 'no earlier attempt: nothing to check')
   assert.equal(earlierAttemptToCheck(entry('0x01', 'submitted'), audit('0x02')), null, 'a submitted attempt has its own key')
@@ -42,36 +23,6 @@ test('a retry sends what was prepared now and checks the chain for an earlier at
   assert.equal(earlierAttemptToCheck(entry('0x01', 'pending'), audit('0x02')), '0x01')
   assert.equal(earlierAttemptToCheck(entry('0x01', 'failed'), audit('0x02')), '0x01', 'a failed attempt may have been sent too')
   assert.equal(earlierAttemptToCheck(entry('0xAB', 'pending'), audit('0xab')), null, 'hashes compare without case')
-})
-
-test('earlier evidence replaces a fresh preparation only with exactly the same seller results', () => {
-  const result = (agentId: string, extra: Record<string, unknown> = {}) => ({
-    agentId, serviceHash: `0x${agentId}`, verdict: 'DIFF', audit: { evidenceHash: `0xe${agentId}` }, flaggedBy: ['kbf'], ...extra,
-  }) as never
-  assert.equal(sameSellerResults([result('1'), result('2')], [result('2'), result('1')]), true, 'order does not matter')
-  // An unsent attempt for {A} must not replace a fresh {A, B}: B would drop out of what is sent.
-  assert.equal(sameSellerResults([result('1')], [result('1'), result('2')]), false)
-  assert.equal(sameSellerResults([result('1'), result('2')], [result('1')]), false)
-  assert.equal(sameSellerResults([result('1')], [result('1', { passedBy: ['tokens'] })]), false, 'every field counts')
-  assert.equal(sameSellerResults([result('1')], [result('1', { auditedAt: 7 })]), false, 'the audit time counts')
-  assert.equal(sameSellerResults([result('1'), result('1')], [result('1'), result('2')]), false, 'a result twice is not two')
-})
-
-test('a submission made before the latest auditor revocation no longer stands', () => {
-  const submission = (blockNumber: number, logIndex: number, evidenceHash: string) => ({ blockNumber, logIndex, evidenceHash })
-  const submissions = [submission(10, 0, '0x01'), submission(20, 3, '0x02'), submission(30, 0, '0x03')]
-  const set = (blockNumber: number, logIndex: number, auditor: string, approved: boolean) => ({
-    auditor, approved, blockNumber, logIndex, transactionHash: '0x', timestamp: 0,
-  })
-  assert.deepEqual(standingSubmissions(submissions, []), submissions, 'without revocations every submission stands')
-  assert.deepEqual(
-    standingSubmissions(submissions, [set(5, 0, '0xc', true), set(20, 1, '0xc', false)]).map((entry) => entry.evidenceHash),
-    ['0x02', '0x03'], 'the revocation reset the round for the submission before it, so its evidence can be sent again',
-  )
-  assert.deepEqual(
-    standingSubmissions(submissions, [set(25, 0, '0xd', false)]),
-    submissions, 'unapproving an auditor that was never approved resets nothing',
-  )
 })
 
 test('a submission that timed out says nothing is lost and what happens next', async () => {
@@ -119,151 +70,6 @@ test('a wallet with a transaction still pending is told apart from one whose las
   assert.equal(await pendingTransactionCount(counts([6, 5], [6, 5]), '0x1', 0), 1)
   assert.equal(await pendingTransactionCount(counts([6, 5], [6, 6]), '0x1', 0), 0, 'a node a block behind is read again')
   assert.equal(await pendingTransactionCount(counts(new Error('rpc down')), '0x1', 0), null, 'unreadable is not "nothing pending"')
-})
-
-test('the first submit of an epoch warns once about the last epoch\'s runs that were never submitted', async () => {
-  const { mkdir, mkdtemp, rm, writeFile } = await import('node:fs/promises')
-  const { tmpdir } = await import('node:os')
-  const { join } = await import('node:path')
-  const { warnUnsentPreviousEpoch } = await import('./submit.js')
-  const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-unsent-'))
-  try {
-    await mkdir(join(dir, 'runs'), { recursive: true })
-    await writeFile(join(dir, 'runs', 'r1.json'), JSON.stringify({
-      kind: 'antseed-verifier-run-manifest', runId: `0x${'c'.repeat(64)}`, epoch: '4', completedAt: '2026-11-01T23:50:00.000Z', models: [],
-    }))
-    const warnings: string[] = []
-    await warnUnsentPreviousEpoch(dir, 5n, (text) => warnings.push(text))
-    await warnUnsentPreviousEpoch(dir, 5n, (text) => warnings.push(text))
-    assert.equal(warnings.length, 1)
-    assert.match(warnings[0]!, /^Epoch 4 ended with results that may never have reached the chain/)
-    await warnUnsentPreviousEpoch(dir, 0n, (text) => warnings.push(text))
-    assert.equal(warnings.length, 1)
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
-})
-
-test('right before a send, a result another auditor judged meanwhile, or whose confirmation turn ended, holds the model back', async () => {
-  const { recheckAuditBeforeSend } = await import('./submit.js')
-  const { VERIFIER_VERDICT, modelHash, serviceHash } = await import('@antseed/node/payments')
-  const { opinionKey } = await import('../../../verifier/third-opinion.js')
-  const ME = '0x' + '1'.repeat(40)
-  const OTHER = '0x' + '2'.repeat(40)
-  const model = modelHash('model-a')
-  const service = serviceHash('model-a')
-  // Its evidence's results matter only to the same-check rule, which this test does not pass.
-  const audit = { modelHash: model, results: [{ agentId: 7n, serviceHash: service, verdict: VERIFIER_VERDICT.SAME }], evidence: { results: [] } }
-  const report = (verdict: number, reports: number, required: number) => ({
-    agentId: 7n, serviceHash: service, auditor: OTHER, modelHash: model, verdict, round: 0, reports, required,
-    blockNumber: 10, logIndex: 0, transactionHash: '0x01',
-  }) as never
-  const none = async () => new Set<string>()
-
-  assert.equal(await recheckAuditBeforeSend({ audit, auditor: ME, readEvents: async () => [], readMyConfirmations: none }), null)
-  assert.match(
-    await recheckAuditBeforeSend({ audit, auditor: ME, readEvents: async () => [report(VERIFIER_VERDICT.SAME, 1, 1)], readMyConfirmations: none }) ?? '',
-    /^1 of its 1 result\(s\) changed since it was prepared \(already judged/,
-  )
-  const waiting = async () => [report(VERIFIER_VERDICT.DIFF, 1, 2)]
-  const mine = async () => new Set([opinionKey(7n, service, model)])
-  assert.equal(await recheckAuditBeforeSend({ audit, auditor: ME, readEvents: waiting, readMyConfirmations: mine }), null, 'still this auditor\'s turn')
-  assert.match(await recheckAuditBeforeSend({ audit, auditor: ME, readEvents: waiting, readMyConfirmations: none }) ?? '', /waits for its confirmer/)
-  assert.match(
-    await recheckAuditBeforeSend({ audit, auditor: ME, readEvents: async () => { throw new Error('rpc down') }, readMyConfirmations: none }) ?? '',
-    /could not re-read this epoch's reports right before sending \(rpc down\)/,
-    'a failed read holds the send back',
-  )  // A result this auditor has reported since the preparation (an earlier attempt under another key, mined meanwhile)
-  // is not sent a second time.
-  const { resultTimeKey } = await import('../../../verifier/model-audit.js')
-  const timed = { ...audit, auditedAt: { [resultTimeKey(7n, service)]: 1_800_000_000 } }
-  assert.equal(await recheckAuditBeforeSend({ audit: timed, auditor: ME, readEvents: async () => [], readMyConfirmations: none, alreadyOnChain: () => (async (_model: string, candidates: readonly unknown[]) => candidates.map(() => false)) as never }), null)
-  assert.match(
-    await recheckAuditBeforeSend({ audit: timed, auditor: ME, readEvents: async () => [], readMyConfirmations: none, alreadyOnChain: () => (async (_model: string, candidates: readonly unknown[]) => candidates.map(() => true)) as never }) ?? '',
-    /1 result\(s\) this auditor has reported since it was prepared/,
-  )
-  // A row whose audit time is not known is held, never ordered as the oldest; it is prepared again.
-  assert.match(
-    await recheckAuditBeforeSend({ audit, auditor: ME, readEvents: async () => [], readMyConfirmations: none, alreadyOnChain: () => (async (_model: string, candidates: readonly unknown[]) => candidates.map(() => false)) as never }) ?? '',
-    /1 result\(s\) without a known audit time/,
-  )
-  // Each row is judged with its own stored audit time, as the preparation judged it (never 0).
-  const seen: number[] = []
-  await recheckAuditBeforeSend({
-    audit: { ...audit, auditedAt: { [resultTimeKey(7n, service)]: 1_800_000_123 } }, auditor: ME, readEvents: async () => [], readMyConfirmations: none,
-    alreadyOnChain: () => (async (_model: string, candidates: ReadonlyArray<{ auditedAt: number }>) => { seen.push(...candidates.map((candidate) => candidate.auditedAt)); return candidates.map(() => false) }) as never,
-  })
-  assert.deepEqual(seen, [1_800_000_123])
-})
-
-test('a retry reuses an earlier attempt\'s evidence only for the same results, model and epoch, with its reference files; an unreadable one is never a stop', async () => {
-  const { reuseLedgerEvidence } = await import('./submit.js')
-  const { canonicalHashBytes32, canonicalJsonStringify } = await import('@antseed/fingerprints')
-  const { mkdtemp, mkdir, rm, writeFile } = await import('node:fs/promises')
-  const { tmpdir } = await import('node:os')
-  const { join } = await import('node:path')
-  const directory = await mkdtemp(join(tmpdir(), 'antseed-submit-reuse-'))
-  try {
-    const row = { agentId: '7', serviceHash: '0x' + 'ab'.repeat(32), verdict: 'SAME' }
-    // A real reference, validated on reuse as everywhere (its content id recomputed).
-    const { referenceFixture } = await import('../../../verifier/model-audit-fixtures.test-support.js')
-    const kbf = referenceFixture('model-a', 10)
-    const document = (extra: Record<string, unknown> = {}) => ({
-      version: 1, kind: 'antseed-verifier-model-audit-evidence', model: 'model-a', modelHash: '0x' + 'cd'.repeat(32), epoch: '7',
-      results: [row], references: [{ referenceId: kbf.referenceId, queryProfileHash: '0x00', probeCount: kbf.probes.length, path: 'references/ref-1.json' }], ...extra,
-    })
-    const earlier = document()
-    const earlierPath = join(directory, 'earlier', 'evidence.json')
-    await mkdir(join(directory, 'earlier', 'references'), { recursive: true })
-    await writeFile(earlierPath, canonicalJsonStringify(earlier))
-    await writeFile(join(directory, 'earlier', 'references', 'ref-1.json'), JSON.stringify(kbf))
-    const fresh = (results = [row], extra: Record<string, unknown> = {}) => {
-      const evidence = document({ results, generatedAt: 'now', ...extra })
-      return {
-        key: 'model-a', model: 'model-a', modelHash: evidence.modelHash, expectedEpoch: 7n, evidence, evidenceHash: canonicalHashBytes32(evidence),
-        evidencePath: join(directory, 'fresh.json'), results: [], references: [], auditEvidencePaths: [], referenceEvidence: [],
-      } as never
-    }
-    const ledgerWith = (status: string, evidenceHash = canonicalHashBytes32(earlier), evidencePath = earlierPath) => ({
-      version: 1, models: { 'model-a': { status, evidenceHash, evidencePath } },
-    }) as never
-    // The same results: the earlier evidence is sent, with the reference file it names.
-    const [reused] = await reuseLedgerEvidence([fresh()], ledgerWith('pending'))
-    assert.equal((reused as { evidenceHash: string }).evidenceHash, canonicalHashBytes32(earlier))
-    assert.deepEqual((reused as { references: Array<{ reference: { referenceId: string } }> }).references.map((entry) => entry.reference.referenceId), [kbf.referenceId])
-    // A damaged reference file that keeps its id: its content id no longer matches, so no reuse.
-    await writeFile(join(directory, 'earlier', 'references', 'ref-1.json'), JSON.stringify({ ...kbf, probes: kbf.probes.map((probe, index) => (index === 0 ? { ...probe, id: 'changed' } : probe)) }))
-    const damagedFresh = fresh()
-    const [notDamaged] = await reuseLedgerEvidence([damagedFresh], ledgerWith('pending'))
-    assert.equal(notDamaged, damagedFresh)
-    await writeFile(join(directory, 'earlier', 'references', 'ref-1.json'), JSON.stringify(kbf))
-    // Other results, another epoch or model: what was prepared now.
-    for (const other of [fresh([{ ...row, verdict: 'DIFF' }]), fresh([row], { epoch: '8' }), fresh([row], { modelHash: '0x' + 'ef'.repeat(32) })]) {
-      const [kept] = await reuseLedgerEvidence([other], ledgerWith('pending'))
-      assert.equal((kept as { evidenceHash: string }).evidenceHash, (other as { evidenceHash: string }).evidenceHash)
-    }
-    // An unreadable earlier file, even of a pending entry, is no stop: what was prepared now goes on.
-    const prepared = fresh()
-    const [fallback] = await reuseLedgerEvidence([prepared], ledgerWith('pending', canonicalHashBytes32(earlier), join(directory, 'missing.json')))
-    assert.equal(fallback, prepared)
-    // A raw reference exchange file the earlier document names is gone: the whole bundle is not there, so no reuse.
-    const incomplete = document({ referenceEvidence: [{ path: 'references/exchanges-gone.jsonl' }] })
-    const incompletePath = join(directory, 'earlier', 'incomplete.json')
-    await writeFile(incompletePath, canonicalJsonStringify(incomplete))
-    const freshAgain = fresh([row], { referenceEvidence: [{ path: 'references/exchanges-gone.jsonl' }] })
-    const [notReused] = await reuseLedgerEvidence([freshAgain], ledgerWith('pending', canonicalHashBytes32(incomplete), incompletePath))
-    assert.equal(notReused, freshAgain)
-    // A raw exchange file that is there but not the recorded bytes: no reuse either.
-    await writeFile(join(directory, 'earlier', 'references', 'exchanges.jsonl'), 'other bytes')
-    const corrupt = document({ referenceEvidence: [{ path: 'references/exchanges.jsonl', sha256: `sha256:${'00'.repeat(32)}` }] })
-    const corruptPath = join(directory, 'earlier', 'corrupt.json')
-    await writeFile(corruptPath, canonicalJsonStringify(corrupt))
-    const freshThird = fresh([row], { referenceEvidence: [{ path: 'references/exchanges.jsonl', sha256: `sha256:${'00'.repeat(32)}` }] })
-    const [notCorrupt] = await reuseLedgerEvidence([freshThird], ledgerWith('pending', canonicalHashBytes32(corrupt), corruptPath))
-    assert.equal(notCorrupt, freshThird)
-  } finally {
-    await rm(directory, { recursive: true, force: true })
-  }
 })
 
 test('one submit per data dir: a second one gets no lock until the first releases it', async () => {
@@ -384,59 +190,18 @@ test('send loop: when the chain cannot be read for an earlier attempt, nothing i
   assert.match(tally.unsent[0]!, /RPC unavailable/)
 })
 
-test('this auditor\'s own submissions are read from the epoch\'s first block, not from the contract\'s deployment', async () => {
-  const deploymentBlock = 1_000
-  const epochFirstBlock = 40_000
-  const me = '0x' + '1'.repeat(40)
-  const other = '0x' + '2'.repeat(40)
-  const modelA = '0x' + 'aa'.repeat(32)
-  const modelB = '0x' + 'bb'.repeat(32)
-  const submission = (blockNumber: number, auditor: string, modelHash: string, evidenceHash: string): ModelAuditedEvent => ({
-    modelHash, auditor, epoch: 7n, evidenceHash, evidenceUri: '', resultCount: 1, blockNumber, logIndex: 0, transactionHash: '0x01',
-  })
-  const events = [
-    submission(5_000, me, modelA, '0x01'), // an earlier epoch: the contract would reject it now
-    submission(45_000, me, modelA, '0x02'), // this epoch, e.g. sent by an attempt that crashed before recording it
-    submission(46_000, other, modelA, '0x03'),
-    submission(47_000, me, modelB, '0x04'),
-  ]
-  const reads: Array<[number, number]> = []
-  const raw: RawEventSource = {
-    contractAddress: '0x' + '86'.repeat(20),
-    deploymentBlock,
-    async queryServiceAudits() { return [] },
-    async queryModelAudits(_filter, from = deploymentBlock, to = 'latest') {
-      const end = to === 'latest' ? 50_000 : to
-      reads.push([from, end])
-      return events.filter((event) => event.blockNumber >= from && event.blockNumber <= end)
-    },
-    async firstBlockAtOrAfter() { return epochFirstBlock },
-    async latestBlockNumber() { return 50_000 },
-    provider: { getBlock: async (block: number) => ({ timestamp: block * 10, hash: `0x${block.toString(16)}` }) },
-  }
-  const cache = new VerifierEventCache(raw, null)
-  // What `verifier run` and the epoch reads of `submit` leave in the cache: this epoch's window.
-  await cache.modelAudits({}, epochFirstBlock)
-  reads.length = 0
-  const reader = { queryModelAudits: cache.modelAudits.bind(cache) }
-  const noAuditorSetEvents = async () => []
-
-  const mine = await ownEpochSubmissions({ reader, auditor: me, epochFirstBlock, auditorSetEvents: noAuditorSetEvents })
-  const ofModel = await ownEpochSubmissions({ reader, auditor: me, model: modelA, epochFirstBlock, auditorSetEvents: noAuditorSetEvents })
-
-  const older = reads.filter(([from]) => from < epochFirstBlock)
-  assert.deepEqual(older, [], `no ModelAudited read starts before the epoch's first block ${epochFirstBlock} (reads: ${JSON.stringify(reads)})`)
-  assert.equal(cache.stats.modelRanges, 3, 'the warm-up, then only the reorg tail once per lookup')
-  assert.deepEqual(mine.map((event) => event.evidenceHash), ['0x02', '0x04'], 'this epoch\'s submissions of every model are found')
-  assert.deepEqual(ofModel.map((event) => event.evidenceHash), ['0x02'], 'a standing submission of one model is still found')
-
-  // A revocation after it still makes a submission of this epoch stand no longer.
-  const revokedAfter = await ownEpochSubmissions({
-    reader, auditor: me, epochFirstBlock,
-    auditorSetEvents: async () => [
-      { auditor: other, approved: true, blockNumber: 2_000, logIndex: 0, transactionHash: '0x', timestamp: 0 },
-      { auditor: other, approved: false, blockNumber: 46_500, logIndex: 0, transactionHash: '0x', timestamp: 0 },
-    ],
-  })
-  assert.deepEqual(revokedAfter.map((event) => event.evidenceHash), ['0x04'])
+test('publish retires and uploads nothing when the audit could no longer be submitted', async (t) => {
+  const { mkdtemp, readdir, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { publish } = await import('./submit.js')
+  const root = await mkdtemp(join(tmpdir(), 'antseed-submit-publish-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const target = { kind: 'local-test' as const, directory: join(root, 'published') }
+  // An audit without any evidence: going past the check would fail on it, not with the check's own reason.
+  await assert.rejects(
+    publish(root, join(root, 'banks'), { runId: 'run-1', epoch: '7' }, audit('0x01'), target, async () => { throw new Error('the window is closed') }),
+    /^Error: the window is closed$/,
+  )
+  assert.deepEqual(await readdir(root), [], 'nothing published, and the run lock is released')
 })

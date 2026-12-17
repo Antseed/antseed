@@ -5379,13 +5379,13 @@ test('parsePersistedPeers keeps a fresh verification penalty on the restored tru
     onChainTotalVolumeUsdcMicros: 100_000_000,
     onChainWashFlagged: false,
     onChainSameServices: ['Claude-Opus-5.5'],
-    onChainVerificationStatus: { sameCount: 2, diffCount: 4, pointsMultiplierBps: 4_000 },
+    onChainVerificationStatus: { sameCount: 2, diffCount: 4, sellerMultiplierBps: 4_000, buyerMultiplierBps: 4_000, anyFault: true, policyActive: true },
     onChainVerificationFetchedAt: NOW - 60_000,
   }
   const [fresh] = parsePersistedPeers({ discoveredPeers: [entry] }, NOW)
   const [raw] = parsePersistedPeers({ discoveredPeers: [{ ...entry, onChainVerificationStatus: undefined }] }, NOW)
   assert.deepEqual(fresh?.onChainSameServices, ['claude-opus-5.5'])
-  assert.deepEqual(fresh?.onChainVerificationStatus, { sameCount: 2, diffCount: 4, pointsMultiplierBps: 4_000 })
+  assert.deepEqual(fresh?.onChainVerificationStatus, { sameCount: 2, diffCount: 4, sellerMultiplierBps: 4_000, buyerMultiplierBps: 4_000, anyFault: true, policyActive: true })
   assert.ok(Math.abs(fresh!.onChainReputationScore! - raw!.onChainReputationScore! * 0.4) < 1e-9)
   const [stale] = parsePersistedPeers({ discoveredPeers: [{ ...entry, onChainVerificationFetchedAt: NOW - 16 * 60_000 }] }, NOW)
   assert.equal(stale?.onChainReputationScore, raw?.onChainReputationScore)

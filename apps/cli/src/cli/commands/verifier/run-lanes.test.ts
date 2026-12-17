@@ -16,9 +16,8 @@ import type { RunOptions, VerifierRoundOutcome } from './run.js'
  */
 type Fakes = Record<string, (...args: never[]) => unknown>
 const FAKE_EXPORTS: Readonly<Record<string, readonly string[]>> = {
-  'cli/payment-utils.js': ['createVerifierClient'],
+  'cli/payment-utils.js': ['createDepositsClient', 'createVerificationSuite', 'loadCryptoContext', 'openChannelStore'],
   'cli/commands/verifier/auditor-identity.js': ['resolveAuditorAddress'],
-  'verifier/auditor-set.js': ['loadAuditorSetEvents'],
   'verifier/pending-confirmations.js': ['confirmationTargetsByModel', 'loadEpochAuditEvents', 'pendingConfirmations'],
   'verifier/same-check.js': ['attachFirstFlags'],
   'config/loader.js': ['loadConfig'],
@@ -138,13 +137,13 @@ interface Scenario {
   firstReportedAt?: number
   /** The tests the waiting report names; the questions when unset. */
   firstChecks?: string[]
-  /** Run the auditor's assigned models (no `--all`); the auditor is approved before the epoch starts. */
+  /** Run the auditor's assigned models (no `--all`); the auditor is the only one on the roster. */
   assigned: boolean
-  /** A KBF audits contract is configured even without confirmations. */
+  /** The verification contracts are configured even without confirmations. */
   clientAvailable: boolean
   /** Seller agents whose service has a recorded DIFF, with the epoch it was recorded in (`serviceStatusByHash`). */
   recordedDiffs: Map<number, bigint>
-  /** `approvedAuditor` on the contract; counted in `approvalReads`. */
+  /** Whether the roster lets the auditor act now (`canActAt`); counted in `approvalReads`. */
   approved: () => Promise<boolean>
   approvalReads: number
   run(options?: Partial<RunOptions>): Promise<VerifierRoundOutcome>
@@ -189,27 +188,36 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
   let reservationsMade = 0
   const realNow = Date.now
   fakeHolder.laneFakes = {
-    createVerifierClient: () => {
-      if (scenario.confirmations.length === 0 && !scenario.assigned && !scenario.clientAvailable) throw new Error('no KBF audits contract configured')
-      return {
-        provider: { getBlock: async () => null },
-        requiredReports: async () => ({ DIFF: 2 }),
-        deploymentBlock: 0,
-        approvedAuditor: async () => {
+    // The deposit check before a run: no open channels and a deposit that covers new ones.
+    loadCryptoContext: async () => ({ address: AUDITOR }),
+    openChannelStore: () => ({ getActiveChannelsByBuyer: () => [], close: () => undefined }),
+    createDepositsClient: () => ({ getBuyerBalance: async () => ({ available: 10n ** 12n }) }),
+    createVerificationSuite: () => ({
+      provider: { getBlock: async () => null },
+      addresses: { kbfAuditsV2: '0x2222222222222222222222222222222222222222' },
+      firstBlockAtOrAfter: async () => 1n,
+      roster: {
+        rosterAt: async () => [AUDITOR],
+        canActAt: async () => {
           scenario.approvalReads += 1
           return scenario.approved()
         },
+        payoutOfAt: async (auditor: string) => auditor,
+      },
+      kbf: {
+        requiredReports: async () => 2,
+        deploymentBlock: 0,
+        reportRound: async () => 0n,
+        queryServiceAudits: async () => [],
+        queryModelAudits: async () => [],
         // VERIFIER_VERDICT: 2 is DIFF, 0 no verdict.
-        serviceStatusByHash: async (agentId: bigint) => {
+        serviceStatus: async (agentId: bigint) => {
           const epoch = scenario.recordedDiffs.get(Number(agentId))
-          return epoch === undefined ? { verdict: 0, epoch: 0n } : { verdict: 2, epoch }
+          return { modelHash: '0x', diffChecks: 0, updatedAt: 0n, ...(epoch === undefined ? { verdict: 0, epoch: 0n } : { verdict: 2, epoch }) }
         },
-      }
-    },
+      },
+    }),
     resolveAuditorAddress: () => ({ address: AUDITOR, source: 'flag' }),
-    loadAuditorSetEvents: () => (scenario.assigned
-      ? [{ auditor: AUDITOR, approved: true, blockNumber: 1, logIndex: 0, timestamp: scenario.window.startedAt - 100, transactionHash: '0x01' }]
-      : []),
     loadEpochAuditEvents: () => [],
     pendingConfirmations: () => [],
     // The first auditor's DIFF was flagged by its questions, long enough ago to be confirmed.
@@ -232,6 +240,7 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
     },
     loadConfig: () => ({
       buyer: { proxyPort: 1 },
+      ...(scenario.confirmations.length > 0 || scenario.assigned || scenario.clientAvailable ? { payments: { crypto: {} } } : {}),
       verifier: {
         evidenceDir, banksDir: join(dir, 'banks'), referencesDir: join(dir, 'references'),
         auditMaxConcurrentModels: scenario.maxConcurrentModels,

@@ -936,7 +936,7 @@ export interface Peer {
   /** How the buyer built `trustScore`, part by part; absent when it has no breakdown. */
   trustBreakdown?: TrustBreakdownView
   /**
-   * Services with a live DIFF verdict on AntseedVerificationResults (lowercase names): auditors found
+   * Services with a live DIFF verdict on AntseedKbfAuditsV2 (lowercase names): auditors found
    * they very likely serve a different model. Their routing reputation keeps 10%.
    */
   diffServices?: string[]

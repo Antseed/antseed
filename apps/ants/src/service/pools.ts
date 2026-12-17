@@ -13,7 +13,7 @@ import { displayData, type DisplayData } from './display-snapshot.js';
 import { liveWalletPositions } from './indexed-wallet.js';
 import type { LivePositions } from './position-feed.js';
 import { IndexerSyncingError } from '../read-state.js';
-import { attachVerification, claimVerificationRatesRead, verificationPolicyAddress, loadVerifications, verificationRates, VERIFICATION_POLICY_IFACE } from './pool-verification.js';
+import { attachVerification, loadV2Multipliers, loadVerifications } from './pool-verification.js';
 
 const VOLUME_EPOCHS = 9;
 /** Epochs of per-pool history returned by the single-pool endpoint for charts. */
@@ -65,19 +65,10 @@ class Batch {
   }
 }
 
-/** Adds the hourly verification-policy rate reads to `batch` when they are due; call the result after it runs. */
-function addVerificationRateReads(ctx: AntsContext, batch: Batch): () => void {
-  const store = claimVerificationRatesRead(ctx);
-  if (!store) return () => {};
-  const address = verificationPolicyAddress(ctx);
-  const bonus = batch.add(address, VERIFICATION_POLICY_IFACE, 'bonusBps', []);
-  const penalty = batch.add(address, VERIFICATION_POLICY_IFACE, 'penaltyBps', []);
-  return () => store(bonus(), penalty());
-}
-
-/** Seller verification on each view, from the Antscan read started with the view and the cached policy rates. */
+/** Seller verification on each view, from the Antscan read started with the view and the registry's multipliers. */
 async function addVerification(ctx: AntsContext, views: PoolView[], verifications: Promise<IndexedVerifications | null>): Promise<void> {
-  attachVerification(views, await verifications, verificationRates(ctx));
+  const [indexed, v2] = await Promise.all([verifications, loadV2Multipliers(ctx, views.map(view => view.agentId))]);
+  attachVerification(views, indexed, v2);
 }
 
 const big = (read: () => unknown[] | null, index = 0): bigint => {
@@ -474,9 +465,7 @@ async function enrichYields(ctx: AntsContext, context: PoolContext, views: PoolV
     emission: historical.get(view.agentId)?.settled ? () => [true, BigInt(historical.get(view.agentId)!.reward)] : batch.add(ctx.chain.sellerPoolsRewardsAddress, REWARDS_IFACE, 'poolEpochEmissions', [Math.max(0, epoch), view.agentId]),
     points: batch.add(ctx.chain.usageAccountingAddress, ACCOUNTING_IFACE, 'agentEpochUsage', [Math.max(0, epoch), view.agentId]),
   }));
-  const storeRates = addVerificationRateReads(ctx, batch);
   await batch.run(ctx);
-  storeRates();
   candidates.forEach((view, i) => {
     const read = reads[i]!;
     const emission = read.emission(), principal = read.principal()?.[0];
@@ -532,9 +521,7 @@ async function indexedYields(ctx: AntsContext, context: PoolContext, views: Pool
   const batch = new Batch();
   const minLock = batch.add(ctx.chain.sellerPoolsAddress, POOLS_IFACE, 'minStakeEpochs', []);
   const maxLock = batch.add(ctx.chain.sellerPoolsAddress, POOLS_IFACE, 'MAX_STAKE_EPOCHS', []);
-  const storeRates = addVerificationRateReads(ctx, batch);
   await batch.run(ctx);
-  storeRates();
   for (const view of views) {
     view.displaySource = context.display.source;
     const now = current.get(view.agentId);

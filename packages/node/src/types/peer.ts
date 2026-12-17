@@ -28,6 +28,22 @@ import type {
 
 import type { TrustBreakdown } from '../reputation/trust-score.js';
 
+/** A seller agent's live status on the verification contracts, every service counted, advertised or not. */
+export interface OnChainVerificationStatus {
+  /** Services with a live SAME verdict. */
+  sameCount: number;
+  /** Services with a live DIFF verdict. */
+  diffCount: number;
+  /** The verification registry's multiplier on the seller's points, in bps (10,000 = unchanged). */
+  sellerMultiplierBps: number;
+  /** Its multiplier on buyers' points for this seller's settlements, in bps. */
+  buyerMultiplierBps: number;
+  /** Whether a module that may revoke bonuses holds a live fault on the agent. */
+  anyFault: boolean;
+  /** Whether settlements apply the multipliers; only then does the seller's scale its trust score. */
+  policyActive: boolean;
+}
+
 export interface PeerVerificationResults {
   /** Buyer-collected public history for verified identities (GitHub portfolio, domain registration). */
   identityHistory?: import('../reputation/identity-history.js').IdentityHistoryEvidence;
@@ -123,7 +139,7 @@ export interface PeerInfo {
   /** Proven wash share of the seller's volume, in basis points. */
   onChainWashShareBps?: number;
   /**
-   * Advertised services with a live DIFF verdict on `AntseedVerificationResults`, as
+   * Advertised services with a live DIFF verdict on `AntseedKbfAuditsV2`, as
    * trimmed lowercase service names. Each one keeps 10% of its effective
    * reputation (see `effectiveModelReputationScore`). Absent when unread.
    */
@@ -133,12 +149,8 @@ export interface PeerInfo {
    * names. Display only: reputation does not use them. Absent when unread.
    */
   onChainSameServices?: string[];
-  /**
-   * The seller agent's on-chain verification status (every service with a live verdict) and
-   * the points multiplier the verification policy gives it, in bps (null when the rates are
-   * unread). A multiplier below 10,000 cuts the trust score by the same factor.
-   */
-  onChainVerificationStatus?: { sameCount: number; diffCount: number; pointsMultiplierBps: number | null };
+  /** The seller agent's on-chain verification status. Absent when unread. */
+  onChainVerificationStatus?: OnChainVerificationStatus;
   /** Unix ms of the verification read behind `onChainDiffServices` and `onChainSameServices`. */
   onChainVerificationFetchedAt?: number;
   /**

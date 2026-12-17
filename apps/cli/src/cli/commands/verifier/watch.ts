@@ -1,3 +1,4 @@
+import { createVerificationSuite } from '../../payment-utils.js'
 import type { Command } from 'commander'
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
@@ -29,11 +30,15 @@ interface WatchOptions extends Pick<RunOptions,
 
 export const DEFAULT_WATCH_INTERVAL_MINUTES = 10
 
-export type WatchStep = 'run' | 'submit'
+export type WatchStep = 'run' | 'submit' | 'duties'
 
-/** The steps of every tick: `run`, then `submit`, or only `run` with `--no-submit`. */
-export function watchSteps(options: Pick<WatchOptions, 'submit'>): readonly WatchStep[] {
-  return options.submit === false ? ['run'] : ['run', 'submit']
+/**
+ * The steps of every tick: `run`, then `submit`, or only `run` with `--no-submit`. With the verification contracts
+ * configured, a submitting tick starts with `duties` (reward remainders), so a long audit run never uses up its turn.
+ */
+export function watchSteps(options: Pick<WatchOptions, 'submit'>, contracts = false): readonly WatchStep[] {
+  if (options.submit === false) return ['run']
+  return contracts ? ['duties', 'run', 'submit'] : ['run', 'submit']
 }
 
 /**
@@ -51,6 +56,11 @@ export function watchStepArgs(step: WatchStep, globals: Pick<GlobalOptions, 'con
     return args
   }
   args.push('--yes')
+  if (step === 'duties') {
+    if (options.keystore) args.push('--keystore', options.keystore)
+    if (options.rpcUrl) args.push('--rpc-url', options.rpcUrl)
+    return args
+  }
   if (options.publishIpfs === false) args.push('--no-publish-ipfs')
   if (options.keystore) args.push('--keystore', options.keystore)
   if (options.rpcUrl) args.push('--rpc-url', options.rpcUrl)
@@ -84,7 +94,7 @@ export async function runWatchLoop(input: {
     ticks += 1
     failed = []
     input.log(chalk.bold(`\n[${now().toISOString()}] verifier watch: tick ${ticks}`))
-    for (const step of input.steps ?? ['run', 'submit']) {
+    for (const step of input.steps ?? (['run', 'submit'] as const)) {
       if (input.signal.aborted) break
       const code = await input.step(step)
       if (code !== 0 && !input.signal.aborted) {
@@ -253,7 +263,7 @@ export function registerVerifierWatchCommand(verifier: Command): void {
         const { failed } = await runWatchLoop({
           intervalMs,
           once: options.once === true,
-          steps: watchSteps(options),
+          steps: watchSteps(options, contractsConfigured(config, options.rpcUrl)),
           signal: controller.signal,
           log: (line) => console.log(line),
           sleep: abortableSleep,
@@ -306,4 +316,15 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
     }
     signal.addEventListener('abort', done, { once: true })
   })
+}
+
+/** Whether this chain has the verification contracts; a partial configuration is reported, not fatal. */
+function contractsConfigured(config: Parameters<typeof createVerificationSuite>[0], rpcUrl?: string): boolean {
+  try {
+    if (!config.payments?.crypto) return false
+    return createVerificationSuite(config, rpcUrl ? { rpcUrl } : {}) !== null
+  } catch (error) {
+    console.warn(chalk.yellow(`verifier duties is off: ${(error as Error).message}`))
+    return false
+  }
 }

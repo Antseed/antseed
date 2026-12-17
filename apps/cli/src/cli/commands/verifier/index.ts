@@ -10,6 +10,7 @@ import { registerVerifierRunCommand } from './run.js'
 import { registerVerifierStatusCommand } from './status.js'
 import { registerVerifierSubmitCommand } from './submit.js'
 import { registerVerifierWatchCommand } from './watch.js'
+import { registerVerifierV2Commands } from './v2.js'
 
 export function registerVerifierCommands(program: Command): void {
   const verifier = program
@@ -27,4 +28,5 @@ export function registerVerifierCommands(program: Command): void {
   registerVerifierProfileCommand(verifier)
   registerVerifierCheckCommand(verifier)
   registerVerifierLogsCommand(verifier)
+  registerVerifierV2Commands(verifier)
 }

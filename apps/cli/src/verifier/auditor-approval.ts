@@ -1,7 +1,7 @@
 /**
- * Whether this auditor is still approved on the KBF audits contract, asked while a run is going.
+ * Whether this auditor still holds its role on the auditor roster, asked while a run is going.
  *
- * The rotation is fixed at the epoch's start, so an auditor the owner removes mid-epoch keeps its
+ * A run plans its models when it starts, so an auditor the owner removes meanwhile keeps its
  * models in `verifier run`'s plan. The contract refuses everything it submits from then on, but
  * nothing told the run: it went on building question sets and paying sellers until its `submit` was
  * refused. `verifier run` asks this gate at the start of a tick, before a question build, before a
@@ -16,7 +16,7 @@ export type AuditorApprovalState = 'approved' | 'revoked' | 'unknown'
 export const AUDITOR_APPROVAL_TTL_MS = 60_000
 
 export function createAuditorApprovalGate(input: {
-  /** `VerifierClient.approvedAuditor(address)`. */
+  /** Whether the auditor can still act this epoch (`v2CanAct`). */
   read: () => Promise<boolean>
   ttlMs?: number
   now?: () => number

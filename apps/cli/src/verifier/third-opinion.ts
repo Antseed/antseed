@@ -1,13 +1,14 @@
 import { getAddress } from 'ethers'
-import { VERIFIER_VERDICT, modelHash, serviceHash, type ServiceAuditedEvent, type VerifierVerdict } from '@antseed/node/payments'
+import { VERIFIER_VERDICT, modelHash, serviceHash, type VerifierVerdict } from '@antseed/node/payments'
+import { voterOf, type ReportEvent } from './pending-confirmations.js'
 import type { SubmissionCandidate } from './submission-delta.js'
 import { normalized } from './utils.js'
 
 /**
  * Never a third opinion: in one epoch a seller's service is judged by its model's assigned auditor
  * and, when that verdict is a DIFF, by one confirmer. Nobody else reports on it. The contract does not
- * enforce this (any approved auditor may report on any seller, and with `diffReplacementReports` at 1
- * a single later SAME clears a DIFF two auditors agreed on), so the CLI does: a returning auditor whose
+ * enforce this (any approved auditor may report on any seller, and with `diffReplacementReports` at 2
+ * two later SAMEs clear a DIFF two auditors agreed on), so the CLI does: a returning auditor whose
  * model a stand-in already audited, a second stand-in, a manual `verifier run <model>` on someone
  * else's model, or a confirmation that another auditor settled while this run was going, are all left
  * out here. An UNDETERMINED is no opinion (it moves a confirmation on, see `pending-confirmations.ts`),
@@ -17,6 +18,7 @@ import { normalized } from './utils.js'
  * the next round having no reports does not make the seller free for a third auditor.
  */
 export interface OtherOpinion {
+  /** Who the opinion counts for (`voterOf`). */
   auditor: string
   verdict: VerifierVerdict
   /** Reports and reports needed at the auditor's latest event: `reports < required` is a waiting report. */
@@ -31,21 +33,21 @@ export function opinionKey(agentId: bigint | number | string, service: string, m
 }
 
 /**
- * Each other auditor's latest report per (agent, service, model) this epoch, keyed by `opinionKey` with service and
- * model hashes, then by auditor. Reports by `auditor` itself and by an auditor in `revoked` are left out. Of two
- * reports at one position the later in `events` is kept.
+ * Each other voter's latest report per (agent, service, model) this epoch, keyed by `opinionKey` with service and
+ * model hashes, then by voter (`voterOf`). Reports that count for `auditor` (its payout address) and reports sent by a key
+ * in `revoked` are left out. Of two reports at one position the later in `events` is kept.
  */
 export function latestOtherReports(
-  events: readonly ServiceAuditedEvent[],
+  events: readonly ReportEvent[],
   auditor: string,
   /** Auditors revoked this epoch (`revokedSinceEpochStart`): their reports no longer count. */
   revoked?: ReadonlySet<string>,
-): Map<string, Map<string, ServiceAuditedEvent>> {
+): Map<string, Map<string, ReportEvent>> {
   const me = getAddress(auditor)
-  const latest = new Map<string, Map<string, ServiceAuditedEvent>>()
+  const latest = new Map<string, Map<string, ReportEvent>>()
   for (const event of events) {
-    const who = getAddress(event.auditor)
-    if (who === me || revoked?.has(who)) continue
+    const who = voterOf(event)
+    if (who === me || revoked?.has(getAddress(event.auditor))) continue
     const key = opinionKey(event.agentId, event.serviceHash, event.modelHash)
     let byAuditor = latest.get(key)
     if (!byAuditor) {
@@ -65,7 +67,7 @@ export function latestOtherReports(
  * with service and model hashes. Reports by `auditor` itself and UNDETERMINED reports are left out.
  */
 export function otherOpinions(
-  events: readonly ServiceAuditedEvent[],
+  events: readonly ReportEvent[],
   auditor: string,
   /** Auditors revoked this epoch (`revokedSinceEpochStart`): their reports no longer count, so they are no opinion. */
   revoked?: ReadonlySet<string>,
@@ -122,7 +124,7 @@ export function thirdOpinionReason(
  * `ServiceAudited` events (`loadEpochAuditEvents`).
  */
 export function thirdOpinionFilter(input: {
-  events: readonly ServiceAuditedEvent[]
+  events: readonly ReportEvent[]
   auditor: string
   /** `opinionKey`s of the waiting DIFFs whose current confirmer is this auditor (`pendingConfirmations().mine`). */
   myConfirmations?: ReadonlySet<string>
