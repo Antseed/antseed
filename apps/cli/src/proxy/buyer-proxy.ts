@@ -3711,7 +3711,7 @@ export class BuyerProxy {
     if (path.startsWith('/_antseed/verification')) {
       await this._teeControl.handle(req, res, method, path,
         () => this._teeVerification.snapshot(this._cachedPeers),
-        async (peerId) => {
+        async (peerId, options) => {
           const peer = this._cachedPeers.find((candidate) => candidate.peerId === peerId)
           if (!peer || !parseVerifierCapabilities(peer.capabilities).supported.includes(TEE_VERIFIER_ID)) {
             throw new Error('Seller is unknown or does not advertise TEE support')
@@ -3719,7 +3719,8 @@ export class BuyerProxy {
           if (!this._verifier) throw new Error('Verification is disabled by the buyer CLI')
           const signal = AbortSignal.timeout(31_000)
           const outcome = await this._teeVerification.verifyForDisplay(peer,
-            () => this._runVerifier(peer, { require: false, prefer: [TEE_VERIFIER_ID] }, signal))
+            () => this._runVerifier(peer, { require: false, prefer: [TEE_VERIFIER_ID] }, signal),
+            options)
           if (outcome.code === 'busy') throw new Error(outcome.reason)
         }, this._isGatewayAuthenticated(req.headers))
       return

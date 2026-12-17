@@ -45,12 +45,12 @@ function command(): Command {
   return program
 }
 
-test('verifier exposes run, assignment, logs, models, overview, status, submit, watch, rewards, duties, v2-status, and check workflows', () => {
+test('verifier exposes run, assignment, logs, models, overview, status, submit, watch, rewards, duties, tee, v2-status, and check workflows', () => {
   const verifier = command().commands.find((entry) => entry.name() === 'verifier')
   assert.ok(verifier)
   assert.deepEqual(
     verifier.commands.map((entry) => entry.name()).sort(),
-    ['assignment', 'check', 'duties', 'logs', 'models', 'overview', 'profile', 'rewards', 'run', 'status', 'submit', 'v2-status', 'watch'],
+    ['assignment', 'check', 'duties', 'logs', 'models', 'overview', 'profile', 'rewards', 'run', 'status', 'submit', 'tee', 'v2-status', 'watch'],
   )
 })
 

@@ -508,6 +508,11 @@ export interface PaymentsCLIConfig {
     verificationRegistryAddress?: string;
     verificationRewardsAddress?: string;
     kbfAuditsV2Address?: string;
+    /**
+     * Optional: the TEE attestation audits module on that deployment. Without it the `verifier tee` commands refuse
+     * to run and `verifier watch` reports no TEE attestation; the model audits are unaffected.
+     */
+    teeAttestationAuditsAddress?: string;
     /** Deployment block of the V2 verification contracts; floor for their event scans */
     verificationV2DeployBlock?: number;
     legacyEmissionsContractAddress?: string;

@@ -401,3 +401,35 @@ test('a seller counts as proven TEE only once its own attestation passed, while 
   await sealed.verifyForDisplay(peer, async () => ({ ...pass, claims: [{ claim: 'antseed-verifier:seller-provider-tee-genuine', ok: true }] }));
   assert.equal(sealed.teeProvenScope(peer), 'end-to-end');
 });
+
+test('minCheckedAtMs refreshes a pre-epoch cached display pass while ordinary display checks still use the 24h cache', async () => {
+  let now = 1_000_000;
+  let runs = 0;
+  const service = new TeeVerification(strict, () => now);
+  const run = async () => { runs += 1; return pass; };
+
+  // Initial check happens before the new epoch starts.
+  await service.verifyForDisplay(peer, run);
+  assert.equal(runs, 1);
+  assert.equal(service.snapshot([peer]).evidence[0]?.checkedAt, 1_000_000);
+
+  // Move into the new epoch (well inside the 24h display cache TTL).
+  const epochStartMs = 1_060_000;
+  now = epochStartMs + 5_000;
+
+  // Ordinary display check without minCheckedAtMs reuses the 24h cache.
+  await service.verifyForDisplay(peer, run);
+  assert.equal(runs, 1);
+  assert.equal(service.snapshot([peer]).evidence[0]?.checkedAt, 1_000_000);
+
+  // Live TEE audit passing minCheckedAtMs = epochStartMs refreshes the pre-epoch pass.
+  await service.verifyForDisplay(peer, run, { minCheckedAtMs: epochStartMs });
+  assert.equal(runs, 2);
+  assert.equal(service.snapshot([peer]).evidence[0]?.checkedAt, epochStartMs + 5_000);
+
+  // Subsequent check in the same epoch reuses the refreshed pass.
+  now += 10_000;
+  await service.verifyForDisplay(peer, run, { minCheckedAtMs: epochStartMs });
+  assert.equal(runs, 2);
+  service.close();
+});

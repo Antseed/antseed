@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { VERIFICATION_V2_ADDRESS_KEYS, type NodePaymentsConfig } from '@antseed/node';
 import type { AntseedConfig } from '../config/types.js';
 import { buildPaymentsConfig } from './commands/network/chain-config-helper.js';
-import { createVerificationSuite, parseUsdcToBaseUnits, requireVerificationSuite } from './payment-utils.js';
+import { createVerificationSuite, parseUsdcToBaseUnits, requireCryptoConfig, requireTeeVerificationSuite, requireVerificationSuite } from './payment-utils.js';
 
 test('parseUsdcToBaseUnits parses plain and fractional amounts exactly', () => {
   assert.equal(parseUsdcToBaseUnits('5'), 5_000_000n);
@@ -41,6 +41,24 @@ test('a command that needs the verification contracts says which addresses to se
   const { auditorRosterAddress, ...partial } = v2Addresses;
   assert.throws(() => requireVerificationSuite(configWith(partial)), /partly configured; missing auditorRosterAddress/);
   assert.equal(requireVerificationSuite(configWith(v2Addresses)).addresses.auditorRoster, auditorRosterAddress);
+});
+
+test('the TEE module is optional: only a command that needs it refuses to run without its address', () => {
+  const teeAttestationAuditsAddress = `0x${'9'.repeat(40)}`;
+  assert.equal(requireVerificationSuite(configWith(v2Addresses)).tee, null);
+  assert.throws(
+    () => requireTeeVerificationSuite(configWith(v2Addresses)),
+    /TEE attestation audits are not configured for chain `base-local`.*payments\.crypto\.teeAttestationAuditsAddress/,
+  );
+  const configured = configWith({ ...v2Addresses, teeAttestationAuditsAddress });
+  assert.equal(requireCryptoConfig(configured).teeAttestationAuditsAddress, teeAttestationAuditsAddress);
+  assert.equal(requireTeeVerificationSuite(configured).tee.contractAddress.toLowerCase(), teeAttestationAuditsAddress);
+  assert.throws(() => createVerificationSuite(configWith({ teeAttestationAuditsAddress })), /partly configured; missing auditorRosterAddress/);
+  assert.equal(
+    buildPaymentsConfig({ chainId: 'base-local', rpcUrl: 'http://127.0.0.1:1', ...v2Addresses, teeAttestationAuditsAddress })
+      ?.verificationV2?.teeAttestationAudits,
+    teeAttestationAuditsAddress,
+  );
 });
 
 test('a short-lived buyer node reads the configured verification contracts; a partial set only turns them off', () => {

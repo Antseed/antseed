@@ -47,6 +47,7 @@ The built-in configuration lists no Base mainnet addresses for the verification 
 | AntseedVerificationRegistry | Verification modules, the audit window, and the multipliers applied to usage points |
 | AntseedVerificationRewards | Auditor credits and rewards |
 | AntseedKbfAuditsV2 | Model audits: `SAME`, `DIFF` and `UNDETERMINED` |
+| AntseedTeeAttestationAudits | Confirmed [TEE attestations](/docs/model-verification#tee-attestations) and their level. Optional: migration `M006` adds it to the other four |
 
 ### Legacy contracts
 

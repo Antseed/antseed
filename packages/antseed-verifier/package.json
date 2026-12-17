@@ -17,6 +17,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./tee-level": {
+      "types": "./dist/tee-level.d.ts",
+      "import": "./dist/tee-level.js"
     }
   },
   "engines": {

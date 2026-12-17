@@ -59,6 +59,10 @@ import {
   migration as m005, parseOptionalWiring as parseM005OptionalWiring, parseShares as parseM005Shares,
   RELEASE as M005_RELEASE, V2_MINTER_ID, wired as m005Wired,
 } from './deployments/m005.mjs';
+import {
+  activationRecords as m006ActivationRecords, expectedConstructorArguments as m006ConstructorArguments, migration as m006,
+  parseSettings as parseM006Settings, RELEASE as M006_RELEASE, wired as m006Wired,
+} from './deployments/m006.mjs';
 import { activationRecords, DEPLOYMENTS, migration as m003, parseBonusBps, rejectAuditorList, RELEASE as M003_RELEASE, verificationOwner } from './deployments/m003.mjs';
 
 const ADDRESS = {
@@ -496,7 +500,7 @@ test('reports incomplete network baselines before deployment', () => {
 
 test('registers migrations explicitly', () => {
   assert.equal(getDeploymentMigration('M001').id, 'M001');
-  assert.deepEqual([...deploymentMigrations.keys()], ['M001', 'M002', 'M003', 'M004', 'M005']);
+  assert.deepEqual([...deploymentMigrations.keys()], ['M001', 'M002', 'M003', 'M004', 'M005', 'M006']);
   assert.equal(getDeploymentMigration('M002').id, 'M002');
 });
 
@@ -3232,4 +3236,440 @@ test('M005 never redoes its wiring once recorded: a zeroed share and rewards tur
   const other = m005Checkpoint({ kbfAuditsV2Address: ADDRESS.channels });
   await writeJsonAtomic(historyPath, m005ActivationRecords(context, other).record);
   await assert.rejects(m005.observe(context), /M005 history address mismatch/);
+});
+
+// ---------------------------------------------------------------------------
+// M006
+// ---------------------------------------------------------------------------
+
+const M006_MODULE = '0x0000000000000000000000000000000000000600';
+const M006_SLOT_READ = 'moduleSlot(uint8)((address,bool,uint16,uint16,uint16,uint16,bool))';
+const M006_AUDITORS = ['0x0000000000000000000000000000000000000a01', '0x0000000000000000000000000000000000000a02'];
+const M006_SETTINGS_ENV = {
+  TEE_SLOT_ENABLED: 'false', TEE_SLOT_MIN_SELLER_CAP_BPS: '10000', TEE_SLOT_MIN_BUYER_CAP_BPS: '10000',
+  TEE_SLOT_MAX_SELLER_BONUS_BPS: '2000', TEE_SLOT_MAX_BUYER_BONUS_BPS: '1500', TEE_SLOT_CAN_REVOKE_BONUSES: 'false',
+  TEE_AUDITORS: M006_AUDITORS.join(','),
+};
+const M006_SETTINGS = {
+  teeSlotEnabled: false, teeSlotMinSellerCapBps: 10000, teeSlotMinBuyerCapBps: 10000,
+  teeSlotMaxSellerBonusBps: 2000, teeSlotMaxBuyerBonusBps: 1500, teeSlotCanRevokeBonuses: false,
+  auditors: M006_AUDITORS,
+};
+
+function m006Canonical(chainId = 8453) {
+  return {
+    chainId, network: chainId === 8453 ? 'base-mainnet' : 'base-sepolia', release: M005_RELEASE,
+    contracts: {
+      registry: { address: ADDRESS.registry }, identityRegistry: { address: ADDRESS.channels }, emissionsGate: { address: M003.gate },
+      auditorRoster: { address: M005_ADDRESSES.auditorRosterAddress, deploymentBlock: 100 },
+      verificationRegistry: { address: M005_ADDRESSES.verificationRegistryAddress, deploymentBlock: 101 },
+      verificationRewards: { address: M005_ADDRESSES.verificationRewardsAddress, deploymentBlock: 102 },
+      kbfAuditsV2: { address: M005_ADDRESSES.kbfAuditsV2Address, deploymentBlock: 103 },
+    },
+    verificationConfiguration: { verificationV2: { deploymentNonce: 40 } },
+  };
+}
+
+function m006Checkpoint(overrides = {}) {
+  const config = {
+    ...m006.expectedState(m006Canonical()), owner: ADDRESS.ants, deploymentNonce: 60,
+    teeAttestationAuditsAddress: M006_MODULE, bootstrapRevocationNonce: 0, ...overrides,
+  };
+  const hash = `0x${'6'.repeat(64)}`;
+  return {
+    ...config, sourceCommit: 'c'.repeat(40),
+    contracts: { teeAttestationAudits: {
+      address: config.teeAttestationAuditsAddress, owner: config.owner, deployedInRelease: true, deploymentBlock: 200,
+      runtimeCodeHash: `0x${'cd'.repeat(32)}`, constructorArguments: m006ConstructorArguments(config), transactionHash: hash,
+    } },
+    transactions: [{ action: 'deploy teeAttestationAudits', hash, blockNumber: 200, from: config.owner, to: null }],
+  };
+}
+
+const m006Slot = (module = M006_MODULE, { enabled = true, seller = 10000, buyer = 10000, revoke = false } = {}) =>
+  `(${module}, ${enabled}, ${seller}, ${buyer}, 2500, 2500, ${revoke})`;
+
+test('M006 registers one deploy phase and rehearses after M005', () => {
+  assert.equal(getDeploymentMigration('M006'), m006);
+  assert.deepEqual(m006.phases.map((phase) => phase.id), ['deploy']);
+  assert.deepEqual(m006.phases[0].signers(), ['verificationOwner']);
+  assert.equal(buildReleaseOwners().get(M006_RELEASE), m006);
+  for (const network of ['base-sepolia', 'base-mainnet']) {
+    assert.equal(parseDeployArgs(['M006', '--network', network, '--dry-run']).migration, 'M006');
+  }
+  assert.throws(() => parseDeployArgs(['M006', '--network', 'base-sepolia', '--fork-test']), /M006 supports/);
+  const rehearsal = resolveRehearsal(m006, { ...REHEARSAL_OPTIONS, migration: 'M006' }, deploymentMigrations);
+  assert.deepEqual(rehearsal.migrations.map((entry) => entry.id), ['M001', 'M005', 'M006']);
+  assert.throws(() => m006.validateBaseline({ contracts: {} }), /M006 missing registry/);
+  const withoutM005 = m006Canonical();
+  delete withoutM005.contracts.auditorRoster;
+  assert.throws(() => m006.validateBaseline(withoutM005), /M006 missing auditorRoster; run M005 first/);
+});
+
+test('M006 activation adds one contract to the M005 ones and renders its optional chain config address', () => {
+  const baseline = m006Canonical();
+  const before = renderNetwork(baseline);
+  assert.equal(Object.hasOwn(before, 'teeAttestationAuditsAddress'), false, 'absent until M006');
+  const { record, current } = m006ActivationRecords({ network: 'base-mainnet', canonical: baseline }, m006Checkpoint());
+  assert.deepEqual(m006.recordErrors(record), []);
+  assert.deepEqual(recordErrors(record), []);
+  assert.equal(current.release, M006_RELEASE);
+  assert.deepEqual(Object.keys(record.contracts), ['teeAttestationAudits']);
+  assert.deepEqual(current.verificationConfiguration.verificationV2, baseline.verificationConfiguration.verificationV2, 'M005 configuration kept');
+  for (const [key, contract] of Object.entries(baseline.contracts)) assert.equal(current.contracts[key].address, contract.address, `${key} kept`);
+  const rendered = renderNetwork(current);
+  assert.deepEqual(rendered, { ...before, teeAttestationAuditsAddress: M006_MODULE }, 'nothing else changes, the V2 deploy block included');
+
+  const change = (edit) => {
+    const changed = structuredClone(record);
+    edit(changed);
+    return m006.recordErrors(changed);
+  };
+  assert.deepEqual(change((r) => { r.contracts.teeAttestationAudits.constructorArguments[0] = ADDRESS.ants; }), ['M006 teeAttestationAudits constructor mismatch']);
+  assert.deepEqual(change((r) => { r.contracts.teeAttestationAudits.owner = ADDRESS.channels; }), ['M006 teeAttestationAudits owner mismatch']);
+  assert.deepEqual(change((r) => { r.contracts.teeAttestationAudits.address = ADDRESS.channels; }), ['M006 teeAttestationAudits address mismatch']);
+  for (const [field, value] of [['teeSlotMinSellerCapBps', 9999], ['teeSlotMinBuyerCapBps', 0], ['teeSlotCanRevokeBonuses', true]]) {
+    assert.deepEqual(change((r) => { r.verificationConfiguration.teeAttestation[field] = value; }), ['M006 slot is not bonus-only'], field);
+  }
+  assert.ok(m006.recordErrors({ ...record, contracts: {} }).length);
+});
+
+test('M006 takes bonus limits and auditors, and no setting that lets the TEE slot cut points', () => {
+  assert.deepEqual(parseM006Settings({}), {});
+  assert.deepEqual(parseM006Settings({ TEE_SLOT_ENABLED: ' ', TEE_AUDITORS: '' }), {}, 'empty is unset');
+  assert.deepEqual(parseM006Settings(M006_SETTINGS_ENV), M006_SETTINGS);
+  for (const name of ['TEE_SLOT_MIN_SELLER_CAP_BPS', 'TEE_SLOT_MIN_BUYER_CAP_BPS']) {
+    for (const value of ['0', '500', '9999']) {
+      assert.throws(() => parseM006Settings({ [name]: value }), /must be 10000: the TEE slot never cuts points/, `${name}=${value}`);
+    }
+  }
+  assert.throws(() => parseM006Settings({ TEE_SLOT_CAN_REVOKE_BONUSES: 'true' }), /must be false: the TEE slot never revokes bonuses/);
+  for (const name of Object.keys(M006_SETTINGS_ENV).filter((key) => key !== 'TEE_AUDITORS')) {
+    for (const value of name.endsWith('_BPS') ? ['10001', '-1', '1.5', 'true'] : ['1', '0', 'yes', 'TRUE']) {
+      assert.throws(() => parseM006Settings({ [name]: value }), new RegExp(`${name} must be`), `${name}=${value}`);
+    }
+  }
+  for (const value of [M004_ZERO, '0x12', `${M006_AUDITORS[0]},`]) {
+    assert.throws(() => parseM006Settings({ TEE_AUDITORS: value }), /nonzero addresses/, value);
+  }
+});
+
+test('M006 is active only once the module holds slot 2 and its auditors have the TEE role', () => {
+  const reader = ({ slot = m006Slot(), nonce = 0, roles = {} }) => (_rpcUrl, address, signature, args = []) => {
+    if (signature === M006_SLOT_READ) {
+      assert.deepEqual([address, args], [M005_ADDRESSES.verificationRegistryAddress, ['2']]);
+      return slot;
+    }
+    assert.equal(address, M005_ADDRESSES.auditorRosterAddress);
+    if (signature === 'revocationNonce()(uint256)') return String(nonce);
+    if (signature === 'ROLE_TEE_ATTESTATION()(uint32)') return '8';
+    if (signature === 'roles(address)(uint32)') return String(roles[args[0]] ?? 0);
+    assert.fail(`unexpected read ${address} ${signature}`);
+  };
+  const isWired = (values, overrides) => m006Wired('http://127.0.0.1:0', m006Checkpoint(overrides), reader(values));
+  assert.equal(isWired({}), true);
+  assert.equal(isWired({ slot: m006Slot(M004_ZERO, { seller: 0, buyer: 0 }) }), false, 'stopped before the slot');
+  assert.equal(isWired({ slot: m006Slot(M006_MODULE, { enabled: false }) }), true, 'deployed disabled');
+  assert.throws(() => isWired({ slot: m006Slot(ADDRESS.channels) }), /slot 2 holds another module/);
+  for (const unsafe of [{ seller: 9999 }, { buyer: 0 }, { revoke: true }]) {
+    assert.throws(() => isWired({ slot: m006Slot(M006_MODULE, unsafe) }), /slot 2 is not bonus-only/, JSON.stringify(unsafe));
+  }
+  assert.throws(() => isWired({ slot: 'nonsense' }), /cannot read slot 2/);
+
+  const [a, b] = M006_AUDITORS;
+  const auditors = { auditors: M006_AUDITORS };
+  assert.equal(isWired({ roles: { [a]: 8 } }, auditors), false, 'stopped before the second auditor');
+  assert.equal(isWired({ roles: { [a]: 1, [b]: 8 } }, auditors), false, 'a KBF auditor still needs the TEE bit');
+  assert.equal(isWired({ roles: { [a]: 9, [b]: 8 } }, auditors), true, 'other roles are kept');
+  assert.equal(isWired({ nonce: 1, roles: { [b]: 8 } }, auditors), true, 'a role revoked since the first run is the owner\'s choice');
+  assert.equal(isWired({ nonce: 3, roles: { [b]: 8 } }, { ...auditors, bootstrapRevocationNonce: 3 }), false, 'pinned on a roster with earlier revocations');
+});
+
+/** A mocked chain for `m006.observe`, as `m005ObserveFixture`. Any command but git and cast fails. */
+async function m006ObserveFixture(t) {
+  const directory = await mkdtemp(path.join(tmpdir(), 'antseed-m006-observe-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const envKeys = ['VERIFICATION_OWNER', ...Object.keys(M006_SETTINGS_ENV)];
+  for (const key of envKeys) {
+    const original = process.env[key];
+    delete process.env[key];
+    t.after(() => {
+      if (original === undefined) delete process.env[key];
+      else process.env[key] = original;
+    });
+  }
+  const artifactsRoot = path.join(CONTRACTS_ROOT, 'out');
+  const artifactDirectory = path.join(artifactsRoot, 'AntseedTeeAttestationAudits.sol');
+  const artifactFile = path.join(artifactDirectory, 'AntseedTeeAttestationAudits.json');
+  const realReadFile = fsPromises.readFile;
+  const realReaddir = fsPromises.readdir;
+  t.mock.method(fsPromises, 'readFile', async (file, ...args) => (file === artifactFile
+    ? JSON.stringify({ deployedBytecode: { object: '0x01', immutableReferences: {} } })
+    : realReadFile(file, ...args)));
+  t.mock.method(fsPromises, 'readdir', async (dir, ...args) => {
+    if (dir === artifactsRoot) return [{ name: path.basename(artifactDirectory), isDirectory: () => true }];
+    if (dir === artifactDirectory) return [path.basename(artifactFile)];
+    return realReaddir(dir, ...args);
+  });
+  const makeContext = (chainId, name) => {
+    const canonical = m006Canonical(chainId);
+    return {
+      network: canonical.network, rpcUrl: 'http://127.0.0.1:0', canonical, expected: m006.expectedState(canonical),
+      outputRoot: directory, checkpointFile: path.join(directory, `${name}.json`),
+      receiptDirectory: path.join(directory, `receipts-${name}`), forkTest: true,
+    };
+  };
+  const state = {
+    chainId: 8453, deployed: false, nonce: undefined, slot: m006Slot(M004_ZERO, { seller: 0, buyer: 0 }), revocationNonce: 0, roles: {}, replies: {},
+  };
+  t.mock.method(childProcess, 'spawnSync', (command, args) => {
+    const reply = (stdout) => ({ status: 0, stdout: String(stdout), stderr: '' });
+    if (command === 'git') return reply('c'.repeat(40));
+    assert.equal(command, 'cast');
+    if (args[0] === 'chain-id') return reply(state.chainId);
+    if (args[0] === 'receipt') return reply(JSON.stringify({ status: '0x1' }));
+    if (args[0] === 'nonce') return reply(state.nonce ?? (state.deployed ? 62 : 60));
+    if (args[0] === 'compute-address') {
+      assert.deepEqual(args.slice(1, 4), [ADDRESS.ants, '--nonce', '60']);
+      return reply(M006_MODULE);
+    }
+    if (args[0] === 'code') return reply(args[1] !== M006_MODULE || state.deployed ? '0x01' : '0x');
+    assert.equal(args[0], 'call', `unexpected command ${command} ${args}`);
+    const [, address, signature, ...callArgs] = args;
+    const changed = state.replies[`${address} ${signature}`];
+    if (changed !== undefined) return reply(changed);
+    const replies = {
+      'identityRegistry()(address)': ADDRESS.channels,
+      'emissionsGate()(address)': M003.gate,
+      'owner()(address)': ADDRESS.ants,
+      'pendingOwner()(address)': M004_ZERO,
+      'auditorRegistry()(address)': M005_ADDRESSES.auditorRosterAddress,
+      'verificationRegistry()(address)': M005_ADDRESSES.verificationRegistryAddress,
+      [M006_SLOT_READ]: state.slot,
+      'revocationNonce()(uint256)': state.revocationNonce,
+      'ROLE_TEE_ATTESTATION()(uint32)': 8,
+      'roles(address)(uint32)': state.roles[callArgs[0]] ?? 0,
+    };
+    assert.ok(Object.hasOwn(replies, signature), `unexpected call ${address} ${signature}`);
+    return reply(replies[signature]);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  return { directory, envKeys, makeContext, state };
+}
+
+test('M006 pins the first run and refuses to start on the wrong owner, slot or ledger', async (t) => {
+  const { makeContext, state } = await m006ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+
+  state.chainId = 84532;
+  const plain = await m006.observe(makeContext(84532, 'sepolia'));
+  assert.equal(plain.state, 'ready');
+  assert.deepEqual(plain.deployment.checkpoint, {
+    ...m006.expectedState(m006Canonical()), owner: ADDRESS.ants, deploymentNonce: 60, teeAttestationAuditsAddress: M006_MODULE,
+    bootstrapRevocationNonce: 0, sourceCommit: 'c'.repeat(40), contracts: {}, transactions: [],
+  });
+  state.chainId = 8453;
+
+  Object.assign(process.env, M006_SETTINGS_ENV);
+  state.revocationNonce = 3;
+  const configured = (await m006.observe(makeContext(8453, 'configured'))).deployment.checkpoint;
+  for (const [field, value] of Object.entries(M006_SETTINGS)) assert.deepEqual(configured[field], value, field);
+  assert.equal(configured.bootstrapRevocationNonce, 3);
+
+  const context = makeContext(8453, 'refused');
+  const { auditorRosterAddress: roster, verificationRegistryAddress: registry } = M005_ADDRESSES;
+  state.replies = { [`${registry} owner()(address)`]: ADDRESS.channels };
+  await assert.rejects(m006.observe(context), /does not own the verification registry/);
+  state.replies = { [`${roster} owner()(address)`]: ADDRESS.channels };
+  await assert.rejects(m006.observe(context), /does not own the auditor roster/);
+  delete process.env.TEE_AUDITORS;
+  assert.equal((await m006.observe(context)).state, 'ready', 'without auditors the roster is not touched');
+  state.replies = { [`${roster} emissionsGate()(address)`]: ADDRESS.channels };
+  await assert.rejects(m006.observe(context), /auditorRoster mismatch/);
+  state.replies = {};
+  state.slot = m006Slot(ADDRESS.channels);
+  await assert.rejects(m006.observe(context), /slot 2 already holds a module/);
+  state.slot = m006Slot(M004_ZERO);
+  context.canonical.contracts.teeAttestationAudits = { address: M006_MODULE };
+  await assert.rejects(m006.observe(context), /exists without its history record/);
+  state.chainId = 1;
+  await assert.rejects(m006.observe(makeContext(8453, 'chain')), /wrong RPC chain/);
+});
+
+test('M006 resumes an interrupted broadcast with the first run\'s values and refuses others', async (t) => {
+  const { envKeys, makeContext, state } = await m006ObserveFixture(t);
+  const context = makeContext(8453, 'resumed');
+  await writeJsonAtomic(context.checkpointFile, m006Checkpoint({ ...M006_SETTINGS, bootstrapRevocationNonce: 3 }));
+  Object.assign(state, { deployed: true, revocationNonce: 3 });
+
+  const created = await m006.observe(context);
+  assert.equal(created.state, 'ready', 'stopped before the slot');
+  assert.equal(m006.phases[0].guard(created), true);
+  const bound = m006.environment(context, created, { verificationOwner: ADDRESS.ants }, {
+    TEE_DEPLOYMENT_NONCE: '99', TEE_AUDITORS: ADDRESS.registry, TEE_SLOT_ENABLED: 'true', AUDITOR_ROSTER: ADDRESS.ants,
+  });
+  for (const [name, value] of Object.entries(M006_SETTINGS_ENV)) assert.equal(bound[name], value, `${name} from the checkpoint`);
+  assert.equal(bound.TEE_DEPLOYMENT_NONCE, '60', 'always the first run\'s N');
+  assert.equal(bound.TEE_BOOTSTRAP_REVOCATION_NONCE, '3');
+  assert.equal(bound.AUDITOR_ROSTER, M005_ADDRESSES.auditorRosterAddress);
+  assert.equal(bound.VERIFICATION_REGISTRY, M005_ADDRESSES.verificationRegistryAddress);
+  assert.doesNotThrow(() => m006.verifyRoles(context, created, bound));
+  assert.throws(() => m006.verifyRoles(context, created, { ...bound, VERIFICATION_OWNER: ADDRESS.channels }), /wrong verificationOwner/);
+  const plan = m006.phases[0].plan(context, created);
+  assert.equal(plan.pointerChanges['current.contracts.teeAttestationAudits'].after, M006_MODULE);
+  assert.match(plan.pointerChanges['auditorRoster.roles'].after, new RegExp(M006_AUDITORS[1]));
+
+  state.slot = m006Slot(M006_MODULE, { enabled: false });
+  state.roles = { [M006_AUDITORS[0]]: 9 };
+  assert.equal((await m006.observe(context)).state, 'ready', 'stopped before the second auditor');
+  state.roles[M006_AUDITORS[1]] = 8;
+  const complete = await m006.observe(context);
+  assert.equal(complete.state, 'active');
+  assert.equal(m006.phases[0].guard(complete), false);
+
+  // The same values again are fine; each changed one is refused.
+  Object.assign(process.env, M006_SETTINGS_ENV, { VERIFICATION_OWNER: ADDRESS.ants });
+  assert.equal((await m006.observe(context)).state, 'active');
+  for (const [name, value] of [
+    ['TEE_SLOT_ENABLED', 'true'], ['TEE_SLOT_MAX_SELLER_BONUS_BPS', '2500'], ['TEE_SLOT_MAX_BUYER_BONUS_BPS', '2500'], ['TEE_AUDITORS', M006_AUDITORS[0]],
+  ]) {
+    process.env[name] = value;
+    await assert.rejects(m006.observe(context), /settings differ from the original deployment/, name);
+    process.env[name] = M006_SETTINGS_ENV[name];
+  }
+  process.env.VERIFICATION_OWNER = ADDRESS.channels;
+  await assert.rejects(m006.observe(context), /VERIFICATION_OWNER differs/);
+  for (const key of envKeys) delete process.env[key];
+  context.expected = { ...context.expected, auditorRoster: ADDRESS.ants };
+  await assert.rejects(m006.observe(context), /checkpoint baseline mismatch/);
+
+  // A first run without settings records none: a resume cannot add one, and the script keeps its own defaults.
+  const unset = makeContext(8453, 'unset');
+  await writeJsonAtomic(unset.checkpointFile, m006Checkpoint());
+  const observed = await m006.observe(unset);
+  const defaults = m006.environment(unset, observed, { verificationOwner: ADDRESS.ants }, { TEE_AUDITORS: ADDRESS.registry });
+  for (const name of Object.keys(M006_SETTINGS_ENV)) assert.equal(Object.hasOwn(defaults, name), false, name);
+  process.env.TEE_AUDITORS = M006_AUDITORS[0];
+  await assert.rejects(m006.observe(unset), /settings differ/);
+});
+
+test('M006 refuses a spent nonce, a checkpoint without receipts and a slot taken meanwhile', async (t) => {
+  const { makeContext, state } = await m006ObserveFixture(t);
+  const pending = makeContext(8453, 'pending');
+  await writeJsonAtomic(pending.checkpointFile, { ...m006Checkpoint(), contracts: {}, transactions: [] });
+  assert.equal((await m006.observe(pending)).state, 'ready', 'nothing sent yet');
+  state.nonce = 61;
+  await assert.rejects(m006.observe(pending), /nonce is in use/);
+  state.nonce = undefined;
+  state.deployed = true;
+  await assert.rejects(m006.observe(pending), /restore confirmed teeAttestationAudits deployment receipts/);
+
+  const taken = makeContext(8453, 'taken');
+  await writeJsonAtomic(taken.checkpointFile, m006Checkpoint());
+  state.slot = m006Slot(ADDRESS.channels);
+  await assert.rejects(m006.observe(taken), /slot 2 holds another module/);
+  state.slot = m006Slot(M006_MODULE, { seller: 5000 });
+  await assert.rejects(m006.observe(taken), /slot 2 is not bonus-only/);
+});
+
+test('M006 stays active once recorded, sends nothing on a rerun and still checks what cannot change', async (t) => {
+  const { directory, makeContext, state } = await m006ObserveFixture(t);
+  const context = makeContext(8453, 'recorded');
+  await writeJsonAtomic(context.checkpointFile, m006Checkpoint({ auditors: M006_AUDITORS }));
+  Object.assign(state, { deployed: true, slot: m006Slot(), roles: Object.fromEntries(M006_AUDITORS.map((auditor) => [auditor, 8])) });
+  const changes = {
+    [`${M006_MODULE} owner()(address)`]: ADDRESS.registry,
+    [`${M006_MODULE} pendingOwner()(address)`]: ADDRESS.registry,
+    [`${M006_MODULE} auditorRegistry()(address)`]: ADDRESS.registry,
+    [`${M006_MODULE} verificationRegistry()(address)`]: ADDRESS.registry,
+  };
+  for (const [read, value] of Object.entries(changes)) {
+    state.replies = { [read]: value };
+    await assert.rejects(m006.observe(context), /wiring or ownership mismatch/, read);
+  }
+  state.replies = {};
+  const completed = await m006.observe(context);
+  assert.equal(await m006.finalize(context, completed, 'dry-run'), false);
+  assert.equal(await m006.finalize(context, completed, 'broadcast'), true);
+  assert.equal(await historyRecordExists(context, M006_RELEASE), true);
+
+  // The owner hands it over, moves it, empties its slot and removes an auditor; a rerun from a checkout
+  // without the checkpoint sends nothing: the fixture fails on any forge command.
+  Object.assign(state, { replies: changes, slot: m006Slot(M004_ZERO), roles: {} });
+  process.env.VERIFICATION_OWNER = ADDRESS.registry;
+  assert.equal((await m006.observe(context)).state, 'active');
+  const rerun = makeContext(8453, 'rerun');
+  rerun.canonical = JSON.parse(await readFile(path.join(directory, 'base-mainnet', 'current.json'), 'utf8'));
+  const result = await executePhases(m006, { mode: 'broadcast', signers: {} }, {}, rerun);
+  assert.equal(result.state, 'active');
+  assert.deepEqual(result.deployment.checkpoint.transactions, m006Checkpoint().transactions);
+
+  for (const read of ['emissionsGate()(address)', 'identityRegistry()(address)']) {
+    state.replies = { [`${M006_MODULE} ${read}`]: ADDRESS.ants };
+    await assert.rejects(m006.observe(context), /wiring or ownership mismatch/, read);
+  }
+  state.replies = {};
+  state.deployed = false;
+  await assert.rejects(m006.observe(context), /M006 deployment is missing/);
+  state.deployed = true;
+  // A record of another module is never taken for this deployment.
+  const other = m006Checkpoint({ teeAttestationAuditsAddress: ADDRESS.channels });
+  await writeJsonAtomic(path.join(directory, 'base-mainnet', 'history', `${M006_RELEASE}.json`), m006ActivationRecords(context, other).record);
+  await assert.rejects(m006.observe(context), /M006 history address mismatch/);
+});
+
+test('M006 takes only its own create and the owner\'s wiring from the broadcast file it shares with M005', async (t) => {
+  const { makeContext, state } = await m006ObserveFixture(t);
+  const context = makeContext(8453, 'receipts');
+  const checkpoint = { ...m006Checkpoint(), contracts: {}, transactions: [] };
+  await writeJsonAtomic(context.checkpointFile, checkpoint);
+  const file = path.join(context.receiptDirectory, 'broadcast', 'Deploy.s.sol', '8453', 'run-latest.json');
+  // M005's own broadcast: not this deployment's.
+  await writeJsonAtomic(file, { chain: 8453, commit: 'c'.repeat(40), receipts: [], transactions: [
+    { hash: `0x${'5'.repeat(64)}`, transactionType: 'CREATE', contractName: 'AntseedAuditorRoster', contractAddress: M005_ADDRESSES.auditorRosterAddress,
+      arguments: [], transaction: { from: ADDRESS.ants, to: null, input: '0x' } },
+  ] });
+  const observed = await m006.observe(context);
+  assert.equal(observed.state, 'ready');
+  assert.deepEqual(observed.deployment.checkpoint.transactions, []);
+  assert.deepEqual(observed.deployment.checkpoint.contracts, {});
+
+  // A resume whose own create is already recorded: M005's owner calls reach the same registry and roster, and are still not this deployment's.
+  const word = (digit) => `0x${digit.repeat(64)}`;
+  const owned = (hash, to, name) => ({
+    hash, transactionType: to ? 'CALL' : 'CREATE', contractName: name, function: to ? name : null,
+    contractAddress: to ?? M005_ADDRESSES.auditorRosterAddress, arguments: [], transaction: { from: ADDRESS.ants, to, input: '0x' },
+  });
+  const m005Calls = [
+    owned(word('5'), null, 'AntseedAuditorRoster'),
+    owned(word('8'), M005_ADDRESSES.verificationRegistryAddress, 'setModule(uint8,address,(bool,uint16,uint16,uint16,uint16,bool))'),
+    owned(word('9'), M005_ADDRESSES.auditorRosterAddress, 'setAuditorRoles(address,uint32)'),
+  ];
+  const receiptsOf = (transactions) => transactions.map(({ hash, transaction }) => ({
+    transactionHash: hash, status: '0x1', blockNumber: '0x1', from: transaction.from, to: transaction.to,
+  }));
+  state.deployed = true;
+  const resumed = makeContext(8453, 'resumed');
+  const resumedFile = path.join(resumed.receiptDirectory, 'broadcast', 'Deploy.s.sol', '8453', 'run-latest.json');
+  await writeJsonAtomic(resumed.checkpointFile, m006Checkpoint());
+  await writeJsonAtomic(resumedFile, { chain: 8453, commit: 'c'.repeat(40), receipts: receiptsOf(m005Calls), transactions: m005Calls });
+  const untouched = await m006.observe(resumed);
+  assert.deepEqual(untouched.deployment.checkpoint.transactions, m006Checkpoint().transactions);
+  assert.deepEqual(JSON.parse(await readFile(resumed.checkpointFile, 'utf8')), m006Checkpoint());
+  // Its own resumed broadcast, with the owner's calls and no create, is recorded.
+  const ownCalls = m005Calls.slice(1);
+  await writeJsonAtomic(resumedFile, { chain: 8453, commit: 'c'.repeat(40), receipts: receiptsOf(ownCalls), transactions: ownCalls });
+  const own = await m006.observe(resumed);
+  assert.deepEqual(own.deployment.checkpoint.transactions.map((transaction) => transaction.hash),
+    [...m006Checkpoint().transactions.map((transaction) => transaction.hash), word('8'), word('9')]);
+
+  // A prior M006 broadcast without its checkpoint is never overwritten by a new first run.
+  const broadcast = JSON.parse(await readFile(file, 'utf8'));
+  broadcast.transactions[0].contractName = 'AntseedTeeAttestationAudits';
+  const fresh = makeContext(8453, 'fresh');
+  await writeJsonAtomic(path.join(fresh.receiptDirectory, 'broadcast', 'Deploy.s.sol', '8453', 'run-latest.json'), broadcast);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  state.deployed = false;
+  await assert.rejects(m006.observe(fresh), /M006 prior broadcast exists/);
 });

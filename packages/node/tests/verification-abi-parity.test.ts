@@ -12,6 +12,8 @@ import {
   MAX_AUDITOR_PROFILE_NAME_BYTES,
   MAX_AUDITOR_PROFILE_URI_BYTES,
   MAX_RESULTS_PER_MODEL_AUDIT,
+  TEE_ATTESTATION_AUDITS_ABI,
+  TEE_LEVEL,
   VERIFICATION_REGISTRY_ABI,
   VERIFICATION_REWARDS_ABI,
   VERIFIER_VERDICT,
@@ -33,6 +35,7 @@ const CLIENTS: Array<[contract: string, abi: readonly string[], file: string]> =
   ['AntseedVerificationRegistry', VERIFICATION_REGISTRY_ABI, 'verification-registry-client.ts'],
   ['AntseedVerificationRewards', VERIFICATION_REWARDS_ABI, 'verification-rewards-client.ts'],
   ['AntseedKbfAuditsV2', KBF_AUDITS_V2_ABI, 'kbf-audits-v2-client.ts'],
+  ['AntseedTeeAttestationAudits', TEE_ATTESTATION_AUDITS_ABI, 'tee-attestation-audits-client.ts'],
 ];
 
 function contractInterface(contract: string): Interface {
@@ -100,5 +103,10 @@ describe('V2 verification constants', () => {
     const verdicts = /enum ModelVerdict \{([^}]*)\}/.exec(kbf)![1]!.split(',').map((name) => name.trim());
     expect(verdicts).toEqual(Object.keys(VERIFIER_VERDICT));
     expect(Object.values(VERIFIER_VERDICT)).toEqual([0, 1, 2, 3]);
+
+    const levels = /enum TeeLevel \{([^}]*)\}/.exec(source(join('modules', 'AntseedTeeAttestationAudits.sol')))![1]!
+      .split(',').map((name) => name.trim());
+    expect(levels).toEqual(Object.keys(TEE_LEVEL));
+    expect(Object.values(TEE_LEVEL)).toEqual([0, 1, 2]);
   });
 });

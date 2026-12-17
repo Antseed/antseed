@@ -1,13 +1,15 @@
 import {
   resolveChainConfig,
   VERIFICATION_V2_ADDRESS_KEYS,
+  VERIFICATION_V2_MODULE_KEYS,
   verificationV2Addresses,
   type VerificationV2AddressKey,
+  type VerificationV2ModuleKey,
   type NodePaymentsConfig,
 } from '@antseed/node';
 
-/** The V2 verification fields of `payments.crypto`: the four addresses and their deployment block. */
-export type VerificationV2Overrides = Partial<Record<`${VerificationV2AddressKey}Address`, string>> & {
+/** The V2 verification fields of `payments.crypto`: the four addresses, the optional modules and their deployment block. */
+export type VerificationV2Overrides = Partial<Record<`${VerificationV2AddressKey | VerificationV2ModuleKey}Address`, string>> & {
   verificationV2DeployBlock?: number;
 };
 
@@ -46,9 +48,12 @@ export interface ChainCryptoOverrides extends VerificationV2Overrides {
   explorerApiUrl?: string;
 }
 
-/** The V2 verification fields set in the config. The addresses are one deployment: any of them replaces the built-in set. */
+/**
+ * The V2 verification fields set in the config. The four addresses are one deployment: any of them replaces the built-in
+ * set, optional modules included. A module address alone is added to the built-in deployment.
+ */
 export function verificationV2Overrides(crypto: VerificationV2Overrides | undefined): VerificationV2Overrides {
-  const addresses: VerificationV2Overrides = Object.fromEntries(VERIFICATION_V2_ADDRESS_KEYS.flatMap((key) => {
+  const addresses: VerificationV2Overrides = Object.fromEntries([...VERIFICATION_V2_ADDRESS_KEYS, ...VERIFICATION_V2_MODULE_KEYS].flatMap((key) => {
     const value = crypto?.[`${key}Address`];
     return value ? [[`${key}Address`, value]] : [];
   }));

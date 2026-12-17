@@ -134,8 +134,9 @@ neither staging a proof nor backfilling its hashes makes it finalized.
 ## Verification policy
 
 `AntseedVerificationRegistry` scales points by the seller's verification results. Each
-verification method is a module in one of its slots, and KBF model audits
-(`AntseedKbfAuditsV2`) are the first. The registry asks every enabled module for its current
+verification method is a module in one of its slots: KBF model audits
+(`AntseedKbfAuditsV2`), and TEE attestations (`AntseedTeeAttestationAudits`) where that contract
+is deployed. The registry asks every enabled module for its current
 effect on the seller and works out two multipliers, one for the seller's points and one for
 the buyer's:
 
@@ -148,7 +149,7 @@ The buyer multiplier is never above the seller's. Each slot limits what its modu
 far it can cut the seller and the buyer, how much bonus it can give each of them, and whether a
 fault it reports turns off the bonuses of every module.
 
-With KBF as the only module, the result depends on the seller's live SAME and DIFF services:
+KBF audits cut or add points by the seller's live SAME and DIFF services:
 
 - **No DIFF:** +2% per SAME service, at most +20% in total.
 - **Any DIFF:** no bonus, and a 4% penalty that grows with the square of the DIFF count:
@@ -164,6 +165,19 @@ With KBF as the only module, the result depends on the seller's live SAME and DI
 For example, a seller with 6 SAME services gets 112% of its points. With 6 SAME and 1 DIFF it
 gets 96%, because the DIFF turns the SAME bonus off. Its buyers get the same multiplier, so they
 earn more on verified sellers and less on sellers serving a different model.
+
+TEE attestations can only add to that:
+
+- **Full TEE** (`FULL_STACK`), confirmed by two auditors, adds 25% for the seller and its buyers.
+- **Partial TEE** (`NODE`) is recorded and adds nothing.
+- **Its slot can't cut points.** Both of its lowest caps are 100% and it may not turn off other
+  modules' bonuses, so a missing or expired attestation costs nothing.
+
+Bonuses add up, so the seller with 6 SAME services gets 137% with Full TEE. A DIFF turns off every
+bonus, so with 1 DIFF it stays at 96%. See
+[TEE attestations](/docs/model-verification#tee-attestations).
+
+A few rules hold for all modules:
 
 - **It counts the whole seller.** The multiplier applies to every settlement with that seller,
   whichever model the request used.

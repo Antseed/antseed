@@ -13,7 +13,7 @@ import {
   type InterfaceAbi, type Log, type TransactionResponse,
 } from 'ethers'
 import {
-  AUDITOR_ROLE, KBF_V2_CHECK, VERIFIER_VERDICT, VerificationV2Suite, modelHash, serviceHash,
+  AUDITOR_ROLE, KBF_V2_CHECK, TEE_LEVEL, VERIFIER_VERDICT, VerificationV2Suite, modelHash, serviceHash,
 } from '@antseed/node/payments'
 import { FIXTURE_CONFIG, referenceFixture, writeSignedAuditRun, type FixtureAudit } from './model-audit-fixtures.test-support.js'
 import { auditorRotationForModel } from './audit-assignment.js'
@@ -23,9 +23,9 @@ import { dutyOrder } from './publish/duty.js'
 import { v2ReportSource } from './run-chain.js'
 
 /**
- * The four V2 verification contracts (auditor roster, verification registry, rewards and KBF V2) end to end on a local
- * Anvil: deployed from the Foundry artifacts over a mock emissions gate, seller pools and identity registry, with the
- * guardrails the migration gives them. Auditors run the real CLI (`antseed verifier ...`) on fixture runs; every scenario
+ * The four V2 verification contracts (auditor roster, verification registry, rewards and KBF V2) and the optional TEE
+ * attestation module end to end on a local Anvil: deployed from the Foundry artifacts over a mock emissions gate, seller pools and identity registry, with the
+ * guardrails the migrations give them. Auditors run the real CLI (`antseed verifier ...`) on fixture runs; every scenario
  * starts from the same snapshot. Opt-in: ANTSEED_RUN_VERIFIER_ANVIL_E2E=1, with anvil on the PATH and the contracts built
  * (`forge build` in packages/contracts).
  */
@@ -55,6 +55,8 @@ let keySeed = 0
 const testWallet = (): Wallet => new Wallet(keccak256(toUtf8Bytes(`antseed-verifier-v2-e2e:key:${++keySeed}`)))
 
 const MODEL_AUDITED = 'event ModelAudited(bytes32 indexed modelHash, address indexed auditor, uint256 indexed epoch, bytes32 evidenceHash, string evidenceUri, uint256 resultCount)'
+const TEE_SUBMITTED = 'event TeeAttestationSubmitted(uint256 indexed epoch, uint256 indexed agentId, address indexed auditor, address reporter, uint256 round, uint8 level, bytes32 imageDigest, bytes32 evidenceHash, uint256 reports)'
+const TEE_REVOKED = 'event TeeAttestationRevoked(uint256 indexed epoch, uint256 indexed agentId, bytes32 evidenceHash)'
 const REMAINDER_SETTLED = 'event VerificationRemainderSettled(uint256 indexed epoch, uint256 unallocatedAmount, uint256 burnedAmount, uint256 reserveAmount)'
 
 interface CommandResult {
@@ -76,7 +78,7 @@ interface World {
   directory: string
   rpcUrl: string
   provider: JsonRpcProvider
-  contracts: Record<'gate' | 'pools' | 'identity' | 'roster' | 'registry' | 'rewards' | 'kbf', Contract>
+  contracts: Record<'gate' | 'pools' | 'identity' | 'roster' | 'registry' | 'rewards' | 'kbf' | 'tee', Contract>
   suite: VerificationV2Suite
   /** The emissions reserve: gets the remainders and what is above an auditor's share cap. */
   reserve: string
@@ -91,7 +93,7 @@ interface World {
   tag: string
 }
 
-test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per payout address, rewards and remainders', {
+test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per payout address, TEE attestations, rewards and remainders', {
   skip: !RUN_ANVIL_E2E,
   timeout: 900_000,
 }, async (t) => {
@@ -126,6 +128,9 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await scenario('a SAME counts at once and a DIFF from the second auditor on, and both move the seller\'s multipliers', verdictsScenario)
     await scenario('v2-status shows the settings and a dry run sends nothing', readOnlyScenario)
     await scenario('two keys with one payout address are one vote, and their credits go to that address', sharedPayoutScenario)
+    await scenario('two TEE attestations give FULL_STACK +25% on both sides and NODE nothing, beside KBF, until two NONE reports revoke them', teeScenario)
+    await scenario('two keys with one payout address are one TEE report', sharedPayoutTeeScenario)
+    await scenario('without the TEE module the other commands work as before and the TEE ones say what to set', withoutTeeScenario)
     await scenario('rewards are claimed to the payout address once the claim delay is over', rewardsScenario)
     await scenario('duties settle an epoch\'s unallocated budget once, by the auditor whose turn it is', dutiesScenario)
   } finally {
@@ -161,11 +166,16 @@ async function setUpWorld(input: { directory: string; rpcUrl: string; provider: 
   const registry = await deploy('AntseedVerificationRegistry', gate.target, pools.target, owner)
   const rewards = await deploy('AntseedVerificationRewards', gate.target, registry.target, keccak256(toUtf8Bytes('antseed.emissions.verification.v2')), owner)
   const kbf = await deploy('AntseedKbfAuditsV2', roster.target, registry.target, rewards.target, pools.target, identity.target, owner)
-  const contracts = { gate, pools, identity, roster, registry, rewards, kbf }
+  const tee = await deploy('AntseedTeeAttestationAudits', roster.target, registry.target, identity.target, owner)
+  const contracts = { gate, pools, identity, roster, registry, rewards, kbf, tee }
 
   await call(registry, 'setGraceSeconds', GRACE_SECONDS)
   // The migration's guardrails: up to +20% per side, no floor, and a DIFF may cancel other bonuses.
-  await call(registry, 'setModule', 0, kbf.target, await guardrails())
+  await call(registry, 'setModule', 0, kbf.target, await guardrails({ enabled: true, maxSellerBonusBps: 2_000, maxBuyerBonusBps: 2_000, canRevokeBonuses: true }))
+  // M006's: a bonus of up to +25% per side, and no effect below the raw points.
+  await call(registry, 'setModule', 2, tee.target, await guardrails({
+    enabled: true, minSellerCapBps: 10_000, minBuyerCapBps: 10_000, maxSellerBonusBps: 2_500, maxBuyerBonusBps: 2_500,
+  }))
   await call(registry, 'setPolicyActive', true)
   await call(rewards, 'setAudit', kbf.target, true)
   await call(rewards, 'setAuditShareBps', kbf.target, 10_000)
@@ -186,12 +196,12 @@ async function setUpWorld(input: { directory: string; rpcUrl: string; provider: 
   const auditorWallets = [testWallet(), testWallet(), testWallet()].map((wallet) => wallet.connect(provider))
   for (const wallet of auditorWallets) {
     await fund(provider, wallet.address)
-    await call(roster, 'setAuditorRoles', wallet.address, AUDITOR_ROLE.KBF)
+    await call(roster, 'setAuditorRoles', wallet.address, AUDITOR_ROLE.KBF | AUDITOR_ROLE.TEE_ATTESTATION)
   }
 
   const addresses = {
     auditorRoster: String(roster.target), verificationRegistry: String(registry.target),
-    verificationRewards: String(rewards.target), kbfAuditsV2: String(kbf.target),
+    verificationRewards: String(rewards.target), kbfAuditsV2: String(kbf.target), teeAttestationAudits: String(tee.target),
   }
   const suite = new VerificationV2Suite({ rpcUrl, evmChainId: 31337, addresses, deploymentBlock: deployBlock })
   await suite.assertWiring()
@@ -222,11 +232,10 @@ async function artifact(name: string): Promise<{ abi: InterfaceAbi; bytecode: st
   return { abi, bytecode: bytecode.object }
 }
 
-/** `ModuleGuardrails` for KBF V2, by field name, so a reordered struct cannot change what is set. */
-async function guardrails(): Promise<Record<string, unknown>> {
+/** `ModuleGuardrails` by field name, so a reordered struct cannot change what is set; a field left out is 0 or false. */
+async function guardrails(set: Record<string, unknown>): Promise<Record<string, unknown>> {
   const { abi } = await artifact('AntseedVerificationRegistry')
   const fields = new Interface(abi).getFunction('setModule')!.inputs[2]!.components!
-  const set: Record<string, unknown> = { enabled: true, maxSellerBonusBps: 2_000, maxBuyerBonusBps: 2_000, canRevokeBonuses: true }
   return Object.fromEntries(fields.map((field) => [field.name, set[field.name] ?? (field.type === 'bool' ? false : 0)]))
 }
 
@@ -319,6 +328,9 @@ async function readOnlyScenario(world: World): Promise<void> {
   assert.match(status.output, /3 auditor\(s\), 3 with the KBF role/)
   assert.match(status.output, new RegExp(`epoch ${EPOCH}; grace ${GRACE_SECONDS}s; multipliers active`))
   assert.match(status.output, /KBF slot 0: enabled; .*highest bonus seller 20%, buyer 20%; can revoke bonuses/)
+  assert.match(status.output, /reports needed 2; an attestation holds 2 epoch\(s\); seller and buyer bonus NODE 0%, FULL_STACK 25%/)
+  assert.match(status.output, /TEE slot 2: enabled; lowest cap seller 100%, buyer 100%; highest bonus seller 25%, buyer 25%; cannot revoke bonuses/)
+  assert.match(status.output, /3 auditor\(s\) with the TEE role/)
   assert.match(status.output, new RegExp(`KBF share 100%, paid from epoch ${EPOCH}`))
   assert.match(status.output, /reports needed SAME 1, DIFF 2 per check/)
   for (const address of Object.values(suite.addresses)) assert.ok(status.output.includes(getAddress(address)), `${address} is shown`)
@@ -392,6 +404,125 @@ async function sharedPayoutScenario(world: World): Promise<void> {
   const kbf = suite.addresses.kbfAuditsV2
   assert.deepEqual(await Promise.all([cold.address, first.wallet.address, sibling.wallet.address, other.wallet.address]
     .map((recipient) => suite.rewards.recipientCredits(kbf, epoch, recipient))), [1n, 0n, 0n, 1n], 'one credit per payout address')
+}
+
+const IMAGE_DIGEST = `0x${'ab'.repeat(32)}`
+const TEE_RESULTS = {
+  node: { level: TEE_LEVEL.NODE, imageDigest: IMAGE_DIGEST, reason: 'node attested', inconclusive: false },
+  full: { level: TEE_LEVEL.FULL_STACK, imageDigest: IMAGE_DIGEST, reason: 'node, provider TDX and GPU confidential computing attested', inconclusive: false },
+  failed: { level: TEE_LEVEL.NONE, imageDigest: null, reason: 'TCB status not acceptable: OutOfDate', inconclusive: false },
+  unreachable: { level: TEE_LEVEL.NONE, imageDigest: null, reason: 'attestation request failed: connect ECONNREFUSED', inconclusive: true },
+}
+
+/** `verifier tee submit` of one result by `auditor`; returns what it printed. */
+async function reportTee(world: World, auditor: Auditor, agentId: bigint, result: keyof typeof TEE_RESULTS): Promise<string> {
+  const path = join(auditor.dataDir, `tee-${result}.json`)
+  await writeFile(path, JSON.stringify(TEE_RESULTS[result]))
+  const { status, output } = runCli(world, auditor, ['tee', 'submit', '--agent', String(agentId), '--result', path])
+  assert.equal(status, 0, output)
+  return output
+}
+
+const teeEvents = (world: World, signature: string) => eventsOf(world, signature, world.suite.addresses.teeAttestationAudits!)
+
+async function teeScenario(world: World): Promise<void> {
+  const { suite, sellers, auditors } = world
+  const tee = suite.tee!
+  const [first, second, third] = auditors as [Auditor, Auditor, Auditor]
+  const [full, node, untouched] = sellers as [World['sellers'][number], World['sellers'][number], World['sellers'][number]]
+
+  // FULL_STACK: one report is below the quorum of two; the second gives both sides +25%.
+  assert.match(await reportTee(world, first, full.agentId, 'full'), /reported level 2 for agent 1/)
+  assert.equal(await tee.isTeeVerified(full.agentId), false)
+  assert.deepEqual(await multipliersOf(world, full.agentId), [10_000, 10_000, false])
+  assert.match(await reportTee(world, first, full.agentId, 'full'), /already reported agent 1/)
+  await reportTee(world, second, full.agentId, 'full')
+  assert.equal(await tee.isTeeVerified(full.agentId), true)
+  assert.deepEqual(await multipliersOf(world, full.agentId), [12_500, 12_500, false], 'the same bonus for seller and buyer')
+  const { sellerPoints, buyerPoints } = await suite.registry.points(full.wallet.address, 1_000_000n, 1_000_000n)
+  assert.deepEqual([sellerPoints, buyerPoints], [1_250_000n, 1_250_000n], 'settlements carry it')
+
+  // NODE: verified, with no bonus.
+  for (const auditor of [first, second]) await reportTee(world, auditor, node.agentId, 'node')
+  const attestation = await tee.latestAttestation(node.agentId)
+  assert.deepEqual(attestation, { owner: node.wallet.address, level: TEE_LEVEL.NODE, auditedEpoch: EPOCH, validUntilEpoch: EPOCH + 2n })
+  assert.equal(await tee.isTeeVerified(node.agentId), true)
+  assert.deepEqual(await multipliersOf(world, node.agentId), [10_000, 10_000, false])
+
+  // A KBF SAME adds its own +2%.
+  await writeRun(world, first, 'same', { SAME: [full] })
+  submit(world, first)
+  assert.deepEqual(await multipliersOf(world, full.agentId), [12_700, 12_700, false])
+
+  const status = runCli(world, third, ['tee', 'status', '--agent', `${full.agentId},${untouched.agentId}`])
+  assert.equal(status.status, 0, status.output)
+  assert.match(status.output, new RegExp(`Agent 1: FULL_STACK of ${full.wallet.address} from epoch ${EPOCH}, live until epoch ${EPOCH + 2n}; round 0; this auditor reported nothing`))
+  assert.match(status.output, /Agent 3: no attestation/)
+
+  // An unreachable seller is no vote, and neither is a NONE for an agent that was never attested.
+  assert.match(await reportTee(world, first, full.agentId, 'unreachable'), /inconclusive/)
+  assert.match(await reportTee(world, first, untouched.agentId, 'failed'), /no unexpired attestation to revoke/)
+  await reportTee(world, first, full.agentId, 'failed')
+  assert.equal(await tee.isTeeVerified(full.agentId), true, 'one NONE is below the quorum')
+  await reportTee(world, third, full.agentId, 'failed')
+  assert.equal(await tee.isTeeVerified(full.agentId), false)
+  assert.deepEqual(await multipliersOf(world, full.agentId), [10_200, 10_200, false], 'the raw points and the KBF bonus, never a cut')
+  assert.deepEqual((await teeEvents(world, TEE_REVOKED)).map((event) => event.args['agentId']), [full.agentId])
+  assert.equal(await tee.isTeeVerified(node.agentId), true, 'another agent\'s attestation stands')
+  assert.equal((await teeEvents(world, TEE_SUBMITTED)).length, 6, 'nothing else was sent')
+}
+
+/** One operator's two keys share a payout address: the CLI does not send the second report, and the contract refuses it. */
+async function sharedPayoutTeeScenario(world: World): Promise<void> {
+  const { suite, sellers, auditors, provider, contracts } = world
+  const tee = suite.tee!
+  const [first, other] = auditors as [Auditor, Auditor]
+  const seller = sellers[0]!
+  const siblingWallet = testWallet().connect(provider)
+  await fund(provider, siblingWallet.address)
+  await owned(world, 'roster', 'setAuditorPayout', siblingWallet.address, first.wallet.address)
+  await owned(world, 'roster', 'setAuditorRoles', siblingWallet.address, AUDITOR_ROLE.TEE_ATTESTATION)
+  const sibling = await makeAuditor(world, 'sibling', siblingWallet)
+  const epoch = EPOCH + 1n
+  await enterEpoch(world, epoch, 3_600)
+  assert.equal(await suite.roster.payoutOfAt(siblingWallet.address, epoch), first.wallet.address)
+
+  await reportTee(world, first, seller.agentId, 'full')
+  assert.match(await reportTee(world, sibling, seller.agentId, 'full'), /this payout already reported agent 1/)
+  await assert.rejects(
+    tee.simulateAttestation(siblingWallet.address, {
+      expectedEpoch: epoch, expectedRound: await tee.currentRound(seller.agentId), agentId: seller.agentId, expectedOwner: seller.wallet.address,
+      level: TEE_LEVEL.FULL_STACK, imageDigest: IMAGE_DIGEST, evidenceHash: keccak256(toUtf8Bytes('sibling evidence')),
+    }),
+    (error: unknown) => tee.errorName(error) === 'AlreadyReported',
+  )
+  assert.equal(await tee.isTeeVerified(seller.agentId), false, 'still one report')
+  await reportTee(world, other, seller.agentId, 'full')
+  assert.equal(await tee.isTeeVerified(seller.agentId), true, 'another operator confirms it')
+  assert.deepEqual((await teeEvents(world, TEE_SUBMITTED)).map((event) => [event.args['reporter'], event.args['reports']]),
+    [[first.wallet.address, 1n], [other.wallet.address, 2n]])
+
+  // An auditor without the role checks nobody: `tee attest --all`, as watch runs it, needs no running buyer then.
+  await send((contracts.roster).getFunction('setAuditorRoles')(other.wallet.address, AUDITOR_ROLE.KBF), provider)
+  const sweep = runCli(world, other, ['tee', 'attest', '--all'])
+  assert.equal(sweep.status, 0, sweep.output)
+  assert.match(sweep.output, /does not hold the TEE attestation role/)
+}
+
+async function withoutTeeScenario(world: World): Promise<void> {
+  const { teeAttestationAuditsAddress: _tee, ...crypto } = world.crypto
+  const auditor = await makeAuditor({ ...world, crypto }, 'core-only', world.auditorWallets[0]!)
+  const status = runCli(world, auditor, ['v2-status'])
+  assert.equal(status.status, 0, status.output)
+  assert.match(status.output, /TEE attestation audits: not configured/)
+  await writeRun(world, auditor, 'same', { SAME: [world.sellers[0]!] })
+  submit(world, auditor)
+  assert.deepEqual(await multipliersOf(world, world.sellers[0]!.agentId), [10_200, 10_200, false])
+  for (const args of [['tee', 'status'], ['tee', 'attest', '--all']]) {
+    const refused = runCli(world, auditor, args)
+    assert.notEqual(refused.status, 0)
+    assert.match(refused.output, /TEE attestation audits are not configured for chain `base-local`.*teeAttestationAuditsAddress/)
+  }
 }
 
 async function rewardsScenario(world: World): Promise<void> {

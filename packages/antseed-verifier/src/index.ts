@@ -114,6 +114,10 @@ export {
 } from './nras.js'
 export type { NvidiaGpuEvidence, NrasEvidenceItem, NrasRequest, NrasSubmitFn, EarVerification } from './nras.js'
 
+// The on-chain TEE attestation level a verify result supports (AntseedTeeAttestationAudits).
+export { TEE_LEVEL, teeLevelFromVerify, imageDigestBytes32, isInconclusiveNodeDetail } from './tee-level.js'
+export type { TeeLevel, TeeLevelVerdict } from './tee-level.js'
+
 // Shared constants and helpers.
 export {
   VERIFIER_ID,

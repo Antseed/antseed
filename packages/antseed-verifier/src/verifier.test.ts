@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomBytes } from 'node:crypto'
 import type { SellerRequest, SellerResponse, VerifyContext } from './antseed-node-types.js'
 import { runVerify } from './verifier.js'
+import { TEE_LEVEL, teeLevelFromVerify } from './tee-level.js'
 import {
   ATTEST_PATH,
   VERIFIER_ID,
@@ -377,5 +378,18 @@ describe('runVerify — transport failures fail every required cap', () => {
     const r = await runVerify(ctx, okVerify)
     expect(r.ok).toBe(false)
     expect(r.claims[0]?.detail).toMatch(/attestation request failed: peer unreachable/)
+  })
+
+  it('a transport failure is an inconclusive TEE level, never a NONE revocation vote', async () => {
+    const unreachable: VerifyContext = {
+      peerId: PEER, verifierId: VERIFIER_ID, attestPath: ATTEST_PATH,
+      fetchFromSeller: async () => { throw new Error('connect ECONNREFUSED') },
+    }
+    const results = [
+      await runVerify(unreachable, okVerify),
+      await runVerify(makeCtx(() => ({ statusCode: 503, headers: {}, body: new Uint8Array() })).ctx, okVerify),
+      await runVerify(makeCtx(() => ok200(new TextEncoder().encode('not json'))).ctx, okVerify),
+    ]
+    for (const r of results) expect(teeLevelFromVerify(r)).toMatchObject({ level: TEE_LEVEL.NONE, inconclusive: true })
   })
 })

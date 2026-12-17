@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { keccak_256 } from '@noble/hashes/sha3.js'
 import { antseedRdV1 } from './report-data.js'
+import { SELLER_BOUND_CAP_ID, VERIFIER_ID } from './claim-ids.js'
 
 /**
  * Shared constants and wire codecs used by both halves of the SDK (buyer verifier
@@ -8,19 +9,7 @@ import { antseedRdV1 } from './report-data.js'
  * response shape and the seller-bound preimage, so both sides agree byte-for-byte.
  */
 
-/**
- * The advertised and pinned verifier id (also the seller-side prover's name).
- * Hyphenated — no '@' or '/' — so capability strings satisfy PEER_CAPABILITY_PATTERN.
- */
-export const VERIFIER_ID = 'antseed-verifier'
-
-/**
- * A claim id is the verifier id namespaced by the capability id, e.g.
- * 'antseed-verifier:seller-node-tee-genuine'. One claim per capability.
- */
-export function claimId(capId: string): string {
-  return `${VERIFIER_ID}:${capId}`
-}
+export { VERIFIER_ID, claimId } from './claim-ids.js'
 
 /**
  * Reserved control-plane path the buyer's verifier reaches the seller's prover at.
@@ -70,9 +59,6 @@ export function normalizeChannelBinding(binding: string): string {
  * mirrored rather than imported so this package stays free of an @antseed/node dependency.
  */
 export const CHANNEL_BINDING_HEADER = 'x-antseed-channel-binding'
-
-/** The dependent capability whose own evidence is excluded from the bundle it signs over. */
-const SELLER_BOUND_CAP_ID = 'seller-bound'
 
 /**
  * Canonical digest over the whole attestation bundle — every cap's evidence entry

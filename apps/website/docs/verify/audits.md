@@ -361,6 +361,24 @@ A `DIFF` is recorded only when two auditors flag the seller with the same check.
 
 After a submission, `submit` lists your results that still wait for another auditor, for example `agent 1234: DIFF 1/2`. The count is of distinct payout addresses.
 
+## TEE attestations
+
+Auditors with the TEE role on `AntseedAuditorRoster` can also confirm which sellers run in a [TEE](/docs/provide/tee). It is a separate role from the KBF one, an address can hold both, and it needs `AntseedTeeAttestationAudits`, which a deployment may not have. `antseed verifier v2-status` shows both.
+
+```bash
+antseed verifier tee attest --peer <peerId>   # check one seller and report its level
+antseed verifier tee attest --all             # every discovered seller that advertises a TEE
+antseed verifier tee status --agent <id>      # what is recorded for an agent; signs nothing
+```
+
+Your running buyer makes the check, with the same verifier buyers use, and the CLI reports the level it proves: `FULL_STACK` (Full TEE) or `NODE` (Partial TEE). A check that reached no answer, for example because the seller was offline, reports nothing. When a seller with a live attestation fails the check itself, the CLI reports `NONE`, and two such reports end the attestation. The record of each check is saved in the `tee` folder of your evidence folder, and its hash goes on-chain with the report.
+
+The contract confirms a level once two payout addresses report the same level and image in the same epoch. It then counts for that epoch and the next (`validityEpochs`), so it has to be confirmed again each time. `verifier watch` does that for you: it runs `tee attest --all`, which attests each seller that advertises a TEE once per round and doesn't check it again after that. If a seller stops serving from its TEE later in the epoch, report it with `antseed verifier tee attest --peer <peerId>`; your buyer can reuse a check the seller passed in this epoch for up to a day. Without two such reports, the attestation ends when it expires.
+
+If the seller moved its agent to another wallet, add `--agent <id>` to that command. The attestation stays with the previous owner and doesn't count for the new one, but it counts again if the agent moves back, so a failed check of the previous owner still revokes it. If you verified a seller another way, `antseed verifier tee submit --agent <id> --result <file>` reports from a result file.
+
+You can't report on a seller that you or your payout address owns, and TEE reports earn no credits. What an attestation does to points is in [Model verification](/docs/model-verification#tee-attestations).
+
 ## Keeping a verifier running
 
 `antseed verifier watch` does the run and the submit for you, on a timer:
@@ -376,6 +394,7 @@ Every tick runs `verifier run` (your models, plus the confirmations you're respo
 - Before the run, each tick settles the part of claimable epochs' auditor budget that nobody can claim, when it is your turn. Auditors take turns, so only one pays the gas. If the first in turn doesn't act, the next one does halfway through the epoch, and the one after that from three quarters on. `antseed verifier duties` does it once by hand, and `--force` skips the wait for your turn. With `--no-submit` it is skipped.
 - Signing runs without a terminal. With a keystore (`--keystore` or `verifier.keystore`), set `ANTSEED_KEYSTORE_PASSWORD` or type the password once when `watch` starts. `watch` unlocks the keystore right away, so a wrong password, or a keystore that signs as another address than `--auditor` or `verifier.auditor`, stops it before the first run instead of at the first submit. `--keystore` also decides which auditor's models and confirmations are run, unless `--auditor` is given.
 - `--no-submit` keeps the auditing, retries and confirmations going without signing anything: every tick runs only `verifier run`, nothing is signed, published or sent, and no keystore is unlocked or password asked. The results wait in the evidence folder until you run `antseed verifier submit`, in the same epoch: results not submitted before the epoch ends are lost. The auditor comes from `--auditor` or `verifier.auditor`, or the address a `verifier.keystore` records; `watch` stops at once if the only way to learn it is unlocking a keystore (`--keystore` without `--auditor`, or a `verifier.keystore` that doesn't record its address and no `verifier.auditor`). With `--once --no-submit`, `watch` runs one `run` and exits with its result.
+- After the submit, an auditor with the TEE role also reports [TEE attestations](#tee-attestations), when the contract for them is configured. With `--no-submit` it is skipped.
 - Set `PINATA_JWT` for the evidence, or pass `--no-publish-ipfs`.
 - `watch` takes `run`'s tuning options and passes them to every tick's run: `--max-rounds <n>`, `--max-enrollment-requests <n>`, `--no-enroll`, `--ignore-pre-run-checks` and `--no-confirm`. Without them, each tick uses `run`'s defaults (3 rounds, 2,000 requests per build and round). A build that keeps failing continues on the next tick until its total (`verifier.referenceMaxRequestsPerBuild`, default 3 times the per-round limit), so watch the reference spend.
 - Only one `watch` runs per data dir. Run it under systemd, pm2 or tmux to keep it up.
