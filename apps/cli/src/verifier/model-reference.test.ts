@@ -2667,6 +2667,37 @@ test('a new bank\'s pin leaves out providers OpenRouter no longer lists; an exte
   }
 })
 
+test('a pin on google-vertex accepts the provider name OpenRouter reports for it, and no other Google provider', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-vertex-pin-'))
+  const value = config()
+  value.referenceEndpoint!.baseUrl = 'https://openrouter.ai/api/v1'
+  let served = 'Google'
+  const fetchFn: typeof fetch = async (url, init) => {
+    if (String(url).endsWith('/endpoints')) {
+      return Response.json({ data: { endpoints: [
+        { tag: 'google-vertex/global', provider_name: 'Google' }, { tag: 'google-vertex/global/priority', provider_name: 'Google' },
+      ] } })
+    }
+    const body = JSON.parse(String(init?.body)) as { model: string; messages: Array<{ content: string }> }
+    return providerResponse(successfulContent(body.model, body.messages.at(-1)?.content ?? ''), served)
+  }
+  try {
+    setAuditedModelsForTesting({ [MODEL]: { upstreamModel: 'upstream-test', contrastModels: [], referenceProvider: ['google-ai-studio'] } })
+    const built = await buildModelReference({ model: MODEL, referencesDir: join(directory, 'vertex'), config: value, fetchFn })
+    await built.finalize()
+    assert.deepEqual((built.reference.generator.params.referenceProvider as { pinned: unknown }).pinned, { order: ['google-vertex/global'], allowFallbacks: false })
+
+    served = 'Google AI Studio'
+    await assert.rejects(
+      buildModelReference({ model: MODEL, referencesDir: join(directory, 'studio'), config: value, fetchFn }),
+      /served upstream-test from provider Google AI Studio, outside the pinned providers google-vertex\/global/,
+    )
+  } finally {
+    setAuditedModelsForTesting({ [MODEL]: { upstreamModel: 'upstream-test', contrastModels: [] } })
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
 test('the KBF layout filter drops probes whose answer moves under audit layout and self-tests only the survivors', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-layout-filter-'))
   // Facts numbered 3 mod 7 answer right in the stability passes and in the self-test, but far off

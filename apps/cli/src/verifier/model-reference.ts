@@ -2887,9 +2887,22 @@ function toAnthropicMessagesBody(body: Record<string, unknown>): Record<string, 
 }
 
 /**
+ * OpenRouter providers whose reported name is not their tag's provider part, as its `/providers`
+ * list pairs them. Kept here rather than read from a listing because a bank that is extended keeps
+ * its recorded pin without one.
+ */
+const PROVIDER_NAMES_BY_TAG: Readonly<Record<string, string>> = {
+  'claude-on-aws': 'Claude Platform on AWS',
+  'google-vertex': 'Google',
+  mancer: 'Mancer 2',
+  sakana: 'Sakana AI',
+}
+
+/**
  * OpenRouter pins a provider by endpoint tag (`alibaba/prime`, `amazon-bedrock`) and enforces the
  * pin itself (`allow_fallbacks: false`), but reports only the provider name (`Alibaba`, `Amazon
- * Bedrock`). So the served name matches a pin when it equals the tag or the tag's provider part.
+ * Bedrock`). So the served name matches a pin when it equals the tag, the tag's provider part, or
+ * the name OpenRouter gives that provider (`google-vertex/global` is served by `Google`).
  */
 function providerKey(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]/g, '')
@@ -2898,8 +2911,11 @@ function providerKey(value: string): string {
 function assertPinnedProvider(route: ReferenceRequestRoute, provider: string | null): void {
   if (!route.providerRouting || provider === null) return
   const served = providerKey(provider)
-  const matches = route.providerRouting.order.some((pin) => providerKey(pin) === served
-    || providerKey(pin.split('/')[0] ?? '') === served)
+  const matches = route.providerRouting.order.some((pin) => {
+    const tagProvider = pin.trim().toLowerCase().split('/')[0] ?? ''
+    return [pin, tagProvider, PROVIDER_NAMES_BY_TAG[tagProvider]]
+      .some((name) => name !== undefined && providerKey(name) === served)
+  })
   if (!matches) {
     throw new Error(
       `reference endpoint served ${route.model} from provider ${provider}, `
