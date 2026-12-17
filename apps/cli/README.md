@@ -633,16 +633,20 @@ Provider-specific options are configured via each plugin's config schema (see th
 
 `antseed verifier` runs **KBF audits** (Knowledge Boundary Fingerprinting). KBF is
 one of the first of many verification methods Antseed is launching; more are coming.
-Auditors submit KBF audits to `AntseedKbfAudits` (`payments.crypto.verificationContractAddress`),
-which records verdicts into `AntseedVerificationResults`, the one contract buyers and the
-points policy read. The owner approves auditors on `AntseedKbfAudits`. The CLI finds the
-results address through the KBF contract; `payments.crypto.verificationResultsAddress`
-overrides it. Each new verification method is its own contract next to `AntseedKbfAudits`.
-They replace the earlier single contract, `AntseedKbfVerification`, which this CLI can no
-longer read. On Base mainnet the CLI defaults to `AntseedKbfAudits`
-`0x86B92DC48EF7c5a12de6e44409E83C8EF36657Ff` and `AntseedVerificationResults`
-`0x139ab1722a62a23371f491220902c460E9fAeAb2` (release `003-verification-audits`), so no
-configuration is needed.
+It works with four contracts:
+
+| Contract | `payments.crypto` key | What it holds |
+| --- | --- | --- |
+| `AntseedAuditorRoster` | `auditorRosterAddress` | The auditors, their roles, payout addresses and public profiles. The owner approves an auditor by giving it the KBF role. |
+| `AntseedVerificationRegistry` | `verificationRegistryAddress` | The verification methods in use, and the seller and buyer points multipliers they add up to. |
+| `AntseedVerificationRewards` | `verificationRewardsAddress` | Audit credits and the auditors' share of emissions. |
+| `AntseedKbfAuditsV2` | `kbfAuditsV2Address` | The KBF audits and each seller service's verdict. Auditors submit here. |
+
+The four addresses are one deployment: set all of them or none. `verificationV2DeployBlock`
+is the block they were deployed in, where the CLI starts reading their events. This
+release has no built-in addresses for Base mainnet yet, so set them in
+`payments.crypto`. `antseed verifier v2-status` shows how the contracts are set, and
+this auditor's role and payout address.
 
 The audited models are a list built into the CLI (`src/verifier/audited-models.ts`):
 each model's service id, the aliases sellers use for it, and its OpenRouter id. A
@@ -708,19 +712,20 @@ buyer proxy's caps, so set `buyer.maxPricing.defaults` at least as high as the
 most expensive reference price.
 
 Every `verifier run` labels its evidence with the current on-chain epoch from the
-emissions gate, the epoch `AntseedKbfAudits` checks on submit. When no chain
+emissions gate, the epoch `AntseedKbfAuditsV2` checks on submit. When no chain
 is reachable it falls back to the UTC-day epoch with a warning; that evidence
 cannot be submitted on-chain. The assignment uses the same epoch: every audited
-model is audited every epoch, split round robin across the auditors approved when
-the epoch started (read from the KBF contract's `AuditorSet` events). Auditors are
+model is audited every epoch, split round robin across the auditors that hold the KBF
+role on the auditor roster now. The roster keeps no past epochs, so approving or
+removing an auditor changes the split at once, also in the current epoch. Auditors are
 sorted by address and models by name, and in epoch `e` model `i` goes to auditor
 `(i + e) mod auditors`. `antseed verifier assignment [--epoch <n>] [--epochs <count>]`
-shows every auditor's models; an epoch that has not started yet is a preview with the
-auditors approved so far. The split is off-chain only: halfway through the
+shows every auditor's models; any epoch but the current one is a preview with the
+auditors approved now. The split is off-chain only: halfway through the
 epoch, a model with no audit that counts yet (at least 20% of its sellers got a
 SAME or DIFF) goes to the next auditor in its rotation with such an audit this
 epoch (from three quarters on, to the one after that), who audits it like its
-own; a revoked auditor's models move straight away; `verifier assignment` shows these
+own; `verifier assignment` shows these
 stand-ins and `verifier run` prints `Stand-in: …`. How far the epoch has come is
 read from the chain's latest block. `--auditor` cannot be
 combined with `<model>`, `--all`, or `--resume-run`.
@@ -763,23 +768,31 @@ Each model's submission covers every seller result for that model: `SAME`,
 be submitted. The contract rejects any other epoch, so submit before the epoch
 ends. Results the contract would reject (your own agent, unknown agents,
 evidence that no longer matches its hash) are listed as excluded and do not
-block the model. Only what changes the auditor's on-chain position is sent: a
-seller result the auditor already reported this epoch with the same verdict is
-left out before the evidence is built, so the evidence's results match the
-transaction's `resultCount`, and a model with nothing new is skipped ("nothing new
-to submit (23 already on-chain)"). A first report, a confirmation of another
+block the model. Only what changes the auditor's on-chain position is sent.
+`verifier submit` prints each result it leaves out with the reason
+("claude-opus-5.5 agent 1234: left out: already reported SAME this round") and
+their number at the end. The published evidence holds only the results that are
+sent, with their own references and audit files, so its results match the
+transaction's `resultCount`; a model with nothing left is skipped ("no model
+result left to send"). With `--no-publish-ipfs` only the DIFFs are held back, since
+a confirmer could not read them. A first report, a confirmation of another
 auditor's report and a changed verdict are always sent; a report is sent again
 only when an auditor revocation stopped it counting, or when the audit is newer
 than a DIFF change that started a new report round. Re-running is safe: a ledger under
 `<evidenceDir>/submissions/<run-id>/` records each model, a retry after a failed
 transaction re-sends the same evidence, and models already recorded on-chain are
 skipped. A seller service's SAME or DIFF verdict counts
-through the next epoch and then drops out on its own; the latest result always
-wins, and an UNDETERMINED clears an earlier verdict.
+through the next epoch and then drops out on its own. One report records a SAME;
+a DIFF needs two auditors that flag the same check. An UNDETERMINED needs two
+reports: it clears a SAME and its bonus, but never a DIFF that still counts.
+Replacing a DIFF that still counts takes two SAME reports.
 
 A DIFF is submitted as found: it is one auditor's report, and the contract
-records it only once a second auditor confirms it (`antseed verifier assignment`
-shows each model's confirmer). Auditors don't recheck their own DIFFs; the
+records it only once a second auditor confirms it with the same check (`antseed
+verifier assignment` shows each model's confirmer). The contract counts payout
+addresses, not keys: auditors that share a payout address are one auditor, so they
+never confirm each other, and a result one of them already reported is not sent again.
+After a submit the CLI lists the results still waiting for another auditor (`agent 1234: DIFF 1/2`). Auditors don't recheck their own DIFFs; the
 confirmer's independent audit is the second check.
 
 Every seller of a model gets the same questions: the auditor's question set for
@@ -803,19 +816,24 @@ the epoch's runs, merged in submit order, with the reason for each inconclusive
 or skipped result in the same words as AntScan. `verifier overview [--epoch <n>]
 [--run <ids...>]` rebuilds it.
 
-`verifier rewards --epochs <list>` shows the credits earned per epoch and claims
-the auditor share once an epoch is final; the current epoch shows 0 until it ends.
-Rewards are claimed on `AntseedVerificationResults` from the KBF audit's share of
-the verification bucket, one transaction per epoch
-(`claimAuditorReward(kbf, epoch)`); the command prints both addresses, whether
-KBF rewards are on yet, KBF's share and the per-auditor cap (20% by default; the
-rest of a capped reward goes to the emissions reserve in the same claim). Credits
-per audit are set by the KBF owner (one by default, optionally per model).
+`verifier rewards --epochs <list>` shows the KBF audit credits and the reward of each
+epoch, whether it is claimable, and the payout address it goes to; the current epoch
+shows 0 until it ends. `--claim` claims what is claimable on
+`AntseedVerificationRewards`. An epoch becomes claimable once it is final and the
+contract's claim delay is over. The reward always goes to the auditor's payout address,
+so the auditor key can claim for a separate wallet. One payout address gets at most the
+per-auditor cap (20% by default); the rest of a capped reward goes to the emissions
+reserve in the same claim.
 
-`verifier profile` shows your public auditor profile on the KBF audits contract;
+`verifier duties` settles the part of an epoch's budget that no audit earned. Anyone may
+do it, so the auditors take turns: the CLI sends the transaction only when it is this
+auditor's turn, and `--force` sends it anyway. `verifier watch` runs it at every tick
+that submits. `verifier rewards --epochs <list> --settle` does the same for the listed epochs.
+
+`verifier profile` shows your public auditor profile on the auditor roster;
 `--name`, `--icon` and `--url` set it (each flag replaces its field, `""` clears
 it; links must be `https://` or `ipfs://`). It signs like `verifier rewards
---claim`, and only approved auditors can set one. `--auditor <address>` shows
+--claim`, and only auditors with a role on the roster can set one. `--auditor <address>` shows
 another auditor's profile.
 
 ## Checking Other Endpoints

@@ -1,0 +1,537 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import { AntseedRegistry } from "../../core/AntseedRegistry.sol";
+import { AntseedUsageAccounting } from "../../emissions/AntseedUsageAccounting.sol";
+import { AntseedChannels } from "../../payments/AntseedChannels.sol";
+import { AntseedDeposits } from "../../payments/AntseedDeposits.sol";
+import { IAntseedWashTradingStatus } from "../../interfaces/IAntseedWashTradingStatus.sol";
+import { AntseedPointsPolicyRegistry } from "../../policies/AntseedPointsPolicyRegistry.sol";
+import { AntseedWashTradingPointsPolicy } from "../../policies/AntseedWashTradingPointsPolicy.sol";
+import { AntseedStaking } from "../../staking/AntseedStaking.sol";
+import { AntseedAuditorRoster } from "../../verification/AntseedAuditorRoster.sol";
+import { AntseedVerificationRegistry } from "../../verification/AntseedVerificationRegistry.sol";
+import { AntseedKbfAuditsV2 } from "../../verification/modules/AntseedKbfAuditsV2.sol";
+import { MockERC8004Registry } from "../mocks/MockERC8004Registry.sol";
+import { MockUSDC } from "../mocks/MockUSDC.sol";
+import { MockVerificationModule } from "../mocks/MockVerificationModule.sol";
+import { ActivityTestBase } from "./modules/ActivityTestBase.sol";
+
+/// @notice A wash-trading registry that has proven nobody.
+contract CleanWashTradingStatus is IAntseedWashTradingStatus {
+    function isProvenWashTrader(address) external pure override returns (bool) {
+        return false;
+    }
+}
+
+/// @notice The four V2 contracts (auditor roster, verification registry, rewards and KBF) together,
+///         read through the points policy registry the way usage accounting reads them. Slot 7 holds a
+///         mock module that stands in for a later verification method.
+contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
+    uint256 private constant NOW_EPOCH = 10;
+    uint256 private constant AGENT = 7;
+    uint8 private constant KBF_SLOT = 0;
+    uint8 private constant MOCK_SLOT = 7;
+    bytes32 private constant KBF_MODEL = keccak256("example-kbf-model");
+    uint256 private constant RAW = 1_000_000;
+
+    AntseedKbfAuditsV2.ModelVerdict private constant SAME = AntseedKbfAuditsV2.ModelVerdict.SAME;
+    AntseedKbfAuditsV2.ModelVerdict private constant DIFF = AntseedKbfAuditsV2.ModelVerdict.DIFF;
+    AntseedKbfAuditsV2.ModelVerdict private constant UNDETERMINED = AntseedKbfAuditsV2.ModelVerdict.UNDETERMINED;
+
+    AntseedPointsPolicyRegistry private chain;
+    MockVerificationModule private mockModule;
+    AntseedKbfAuditsV2 private kbf;
+    MockERC8004Registry private identity;
+
+    address private seller = address(0x5E11);
+    address private sellerOwner = address(0x0A11);
+    address private buyer = address(0xC1);
+    address[2] private kbfAuditors = [address(0xCBF0), address(0xCBF1)];
+
+    function setUp() public {
+        _deployStack();
+        _enterEpoch(NOW_EPOCH - 1, 1_000);
+        identity = new MockERC8004Registry();
+        vm.startPrank(sellerOwner);
+        for (uint256 i; i < AGENT; ++i) {
+            identity.register();
+        }
+        vm.stopPrank();
+        pools.setSeller(seller, AGENT);
+        pools.setPower(AGENT, NOW_EPOCH, 1e18);
+
+        kbf = new AntseedKbfAuditsV2(
+            address(registry),
+            address(verificationRegistry),
+            address(rewards),
+            address(pools),
+            address(identity),
+            address(this)
+        );
+        mockModule = new MockVerificationModule();
+        _setKbfSlot(true);
+        _registerModule(MOCK_SLOT, address(mockModule));
+        rewards.setAudit(address(kbf), true);
+        rewards.setAuditShareBps(address(kbf), 10_000);
+        _startRewards(address(kbf));
+        verificationRegistry.setPolicyActive(true);
+
+        chain = new AntseedPointsPolicyRegistry(address(this));
+        chain.registerPolicy(address(verificationRegistry));
+        for (uint256 i; i < kbfAuditors.length; ++i) {
+            _addAuditor(kbfAuditors[i], registry.ROLE_KBF());
+        }
+        _enterEpoch(NOW_EPOCH, 1_000);
+    }
+
+    /// @dev KBF with the guardrails the migration gives it.
+    function _setKbfSlot(bool canRevokeBonuses) private {
+        AntseedVerificationRegistry.ModuleGuardrails memory g;
+        g.enabled = true;
+        g.maxSellerBonusBps = 2_000;
+        g.maxBuyerBonusBps = 2_000;
+        g.canRevokeBonuses = canRevokeBonuses;
+        verificationRegistry.setModule(KBF_SLOT, address(kbf), g);
+    }
+
+    function _settle() private view returns (uint256 sellerPoints, uint256 buyerPoints) {
+        return chain.points(bytes32(0), buyer, seller, RAW);
+    }
+
+    function _assertSettles(uint256 bps, string memory reason) private view {
+        (uint256 s, uint256 b) = _settle();
+        assertEq(s, (RAW * bps) / BPS, reason);
+        assertEq(b, (RAW * bps) / BPS, reason);
+    }
+
+    function _kbfReport(address auditor, bytes32 service, AntseedKbfAuditsV2.ModelVerdict verdict) private {
+        AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](1);
+        // A DIFF names the questions (bit 0), as the verifier sends it.
+        list[0] = AntseedKbfAuditsV2.ServiceResult(AGENT, service, verdict, verdict == DIFF ? 1 : 0);
+        vm.prank(auditor);
+        kbf.submitModelAudit(NOW_EPOCH, KBF_MODEL, keccak256("evidence"), "ipfs://example", list);
+    }
+
+    /// @dev Both KBF auditors report `verdict` for `service`.
+    function _kbfAudit(bytes32 service, AntseedKbfAuditsV2.ModelVerdict verdict) private {
+        for (uint256 i; i < kbfAuditors.length; ++i) {
+            _kbfReport(kbfAuditors[i], service, verdict);
+        }
+    }
+
+    function test_unauditedSellerSettlesRaw() public view {
+        _assertSettles(BPS, "no verdict");
+    }
+
+    /// @dev Until the owner turns it on, the registered registry changes no settlement.
+    function test_shadowModeThenLive() public {
+        _kbfAudit(bytes32(uint256(1)), DIFF);
+        verificationRegistry.setPolicyActive(false);
+        _assertSettles(BPS, "shadow mode");
+        (uint16 sellerBps,, bool fault) = verificationRegistry.agentMultipliers(AGENT);
+        assertEq(sellerBps, 9_600, "what would apply");
+        assertTrue(fault);
+        verificationRegistry.setPolicyActive(true);
+        _assertSettles(9_600, "live");
+    }
+
+    function test_bonusesStackAndTheTotalIsCapped() public {
+        mockModule.setLive(10_000, 10_000, 2_500, 0);
+        _kbfAudit(bytes32(uint256(1)), SAME);
+        _assertSettles(12_700, "KBF SAME +2%, the other module +25%");
+        verificationRegistry.setMaxTotalBonusBps(1_200);
+        _assertSettles(11_200, "capped by maxTotalBonusBps");
+    }
+
+    function test_kbfBonusCappedByItsSlot() public {
+        kbf.setEffectParams(1_000, 5_000, 400, 10_000);
+        for (uint256 i = 1; i <= 3; ++i) {
+            _kbfAudit(bytes32(i), SAME);
+        }
+        _assertSettles(12_000, "three SAMEs at +10% each, held to the slot's +20%");
+    }
+
+    /// @dev A DIFF always cancels KBF's own bonus and cuts; only a slot allowed to revoke bonuses also
+    ///      cancels other modules' bonuses, and the owner can change that live.
+    function test_diffRevokesOtherBonusesOnlyWhenAllowed() public {
+        mockModule.setLive(10_000, 10_000, 2_500, 0);
+        _kbfAudit(bytes32(uint256(1)), SAME);
+        _kbfAudit(bytes32(uint256(2)), DIFF);
+        _assertSettles(9_600, "one DIFF: 4% cut, every bonus gone");
+        _setKbfSlot(false);
+        _assertSettles(12_000, "96% cap, the other module's +25% stands");
+        _setKbfSlot(true);
+        _assertSettles(9_600, "revoked again at once");
+    }
+
+    function test_undeterminedChangesNoSettlement() public {
+        mockModule.setLive(10_000, 10_000, 2_500, 0);
+        _kbfAudit(bytes32(uint256(1)), SAME);
+        _kbfAudit(bytes32(uint256(2)), UNDETERMINED);
+        _assertSettles(12_700, "both bonuses stand");
+    }
+
+    function test_brokenModuleNeverBlocksTheOthers() public {
+        _kbfAudit(bytes32(uint256(1)), SAME);
+        MockVerificationModule.Mode[4] memory modes = [
+            MockVerificationModule.Mode.REVERT,
+            MockVerificationModule.Mode.BURN_GAS,
+            MockVerificationModule.Mode.SHORT_RETURN,
+            MockVerificationModule.Mode.HUGE_RETURN
+        ];
+        for (uint256 i; i < modes.length; ++i) {
+            mockModule.setMode(modes[i]);
+            _assertSettles(10_200, "KBF still applies");
+        }
+    }
+
+    /// @dev With KBF's `buyerPenaltyShareBps` at 0, the registry still keeps buyer points at or below
+    ///      seller points in real usage accounting.
+    function test_usageAccountingRecordsClampedPoints() public {
+        AntseedUsageAccounting accounting = new AntseedUsageAccounting(address(pools), address(this), address(gate));
+        accounting.setPointsPolicy(address(chain));
+        kbf.setEffectParams(200, 5_000, 5_000, 0);
+        _kbfAudit(bytes32(uint256(1)), DIFF);
+        assertEq(kbf.liveEffect(AGENT).buyerCapBps, BPS, "the module itself does not cut buyers");
+        accounting.accruePoints(bytes32(uint256(1)), buyer, seller, 10_000e6);
+        assertEq(accounting.agentEpochUsage(NOW_EPOCH, AGENT).points, 5_000e6);
+        assertEq(accounting.buyerAgentEpochUsage(NOW_EPOCH, buyer, AGENT).points, 5_000e6);
+    }
+
+    /// @dev Audits earn credits, the owner swaps the auditor roster, and both rosters' auditors are
+    ///      paid by the same rewards contract once the epoch is claimable.
+    function test_rosterSwapKeepsRewardsAndVerdicts() public {
+        _kbfReport(kbfAuditors[0], bytes32(uint256(1)), SAME);
+        AntseedAuditorRoster next = new AntseedAuditorRoster(address(gate), address(this));
+        address newAuditor = address(0xCBF2);
+        next.setAuditorRoles(newAuditor, next.ROLE_KBF());
+        kbf.setAuditorRegistry(address(next));
+        _assertSettles(10_200, "the live verdict stands");
+        _kbfReport(newAuditor, bytes32(uint256(2)), SAME);
+        _assertSettles(10_400, "and the new roster's audits count");
+
+        gate.setBudget(address(rewards), NOW_EPOCH, 10_000e18);
+        gate.setEmissionsReserve(address(0x5E5E));
+        _enterEpoch(NOW_EPOCH + 3, 0);
+        assertEq(rewards.claimAuditorReward(address(kbf), NOW_EPOCH, kbfAuditors[0]), 2_000e18, "20% share cap");
+        assertEq(rewards.claimAuditorReward(address(kbf), NOW_EPOCH, newAuditor), 2_000e18);
+    }
+
+    bytes32 private constant RESERVE_AUTH_TYPEHASH =
+        keccak256("ReserveAuth(bytes32 channelId,uint128 maxAmount,uint256 deadline)");
+    bytes32 private constant SPENDING_AUTH_TYPEHASH =
+        keccak256("SpendingAuth(bytes32 channelId,uint256 cumulativeAmount,bytes32 metadataHash)");
+
+    struct SettleFixture {
+        MockUSDC usdc;
+        AntseedRegistry coreRegistry;
+        AntseedStaking staking;
+        AntseedDeposits deposits;
+        AntseedChannels channels;
+        AntseedUsageAccounting realAccounting;
+        address protocolReserve;
+        address buyerOperator;
+    }
+
+    function _deploySettleFixture() private returns (SettleFixture memory f) {
+        f.protocolReserve = address(0xFEE);
+        f.buyerOperator = address(0xAA01);
+        f.usdc = new MockUSDC();
+        f.coreRegistry = new AntseedRegistry();
+        f.staking = new AntseedStaking(address(f.usdc), address(f.coreRegistry));
+        f.deposits = new AntseedDeposits(address(f.usdc));
+        f.channels = new AntseedChannels(address(f.coreRegistry));
+        f.realAccounting = new AntseedUsageAccounting(address(pools), address(f.channels), address(gate));
+        f.realAccounting.setPointsPolicy(address(chain));
+
+        f.coreRegistry.setChannels(address(f.channels));
+        f.coreRegistry.setDeposits(address(f.deposits));
+        f.coreRegistry.setStaking(address(f.staking));
+        f.coreRegistry.setIdentityRegistry(address(identity));
+        f.coreRegistry.setProtocolReserve(f.protocolReserve);
+        f.coreRegistry.setEmissions(address(f.realAccounting));
+        f.deposits.setRegistry(address(f.coreRegistry));
+        f.channels.setFirstSignCap(1_000_000_000);
+
+        // Stake seller on AntseedStaking so AntseedChannels.reserve/settle follow the full production path.
+        vm.prank(seller);
+        uint256 sellerTokenId = identity.register();
+        f.usdc.mint(seller, 10_000_000);
+        vm.startPrank(seller);
+        f.usdc.approve(address(f.staking), 10_000_000);
+        f.staking.stake(sellerTokenId, 10_000_000);
+        vm.stopPrank();
+    }
+
+    function _setupBuyerChannel(SettleFixture memory f, uint256 buyerPk, bytes32 salt, uint128 maxAmount)
+        private
+        returns (address buyerAddr, bytes32 channelId)
+    {
+        buyerAddr = vm.addr(buyerPk);
+        f.deposits.setCreditLimitOverride(buyerAddr, type(uint256).max);
+        uint256 nonce = f.deposits.getOperatorNonce(buyerAddr);
+        bytes32 opStruct = keccak256(abi.encode(f.deposits.SET_OPERATOR_TYPEHASH(), f.buyerOperator, nonce));
+        bytes32 opDigest = keccak256(abi.encodePacked("\x19\x01", f.deposits.domainSeparator(), opStruct));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(buyerPk, opDigest);
+        f.deposits.setOperator(buyerAddr, f.buyerOperator, nonce, abi.encodePacked(r, s, v));
+
+        f.usdc.mint(f.buyerOperator, maxAmount);
+        vm.startPrank(f.buyerOperator);
+        f.usdc.approve(address(f.deposits), maxAmount);
+        f.deposits.deposit(buyerAddr, maxAmount);
+        vm.stopPrank();
+
+        channelId = f.channels.computeChannelId(buyerAddr, seller, salt);
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes32 resStruct = keccak256(abi.encode(RESERVE_AUTH_TYPEHASH, channelId, maxAmount, deadline));
+        bytes32 resDigest = keccak256(abi.encodePacked("\x19\x01", f.channels.domainSeparator(), resStruct));
+        (v, r, s) = vm.sign(buyerPk, resDigest);
+        vm.prank(seller);
+        f.channels.reserve(buyerAddr, salt, maxAmount, deadline, abi.encodePacked(r, s, v));
+    }
+
+    function _signSpend(
+        AntseedChannels channels,
+        uint256 buyerPk,
+        bytes32 channelId,
+        uint128 cumulativeAmount,
+        bytes memory metadata
+    ) private view returns (bytes memory) {
+        bytes32 structHash = keccak256(
+            abi.encode(SPENDING_AUTH_TYPEHASH, channelId, uint256(cumulativeAmount), keccak256(metadata))
+        );
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", channels.domainSeparator(), structHash));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(buyerPk, digest);
+        return abi.encodePacked(r, s, v);
+    }
+
+    function _coolSettlePath(SettleFixture memory f, address buyerAddr) private {
+        vm.cool(address(f.channels));
+        vm.cool(address(f.deposits));
+        vm.cool(address(f.staking));
+        vm.cool(address(f.coreRegistry));
+        vm.cool(address(f.usdc));
+        vm.cool(address(f.realAccounting));
+        vm.cool(address(pools));
+        vm.cool(address(gate));
+        vm.cool(address(chain));
+        vm.cool(address(verificationRegistry));
+        vm.cool(address(kbf));
+        vm.cool(address(mockModule));
+        vm.cool(address(registry));
+        vm.cool(address(identity));
+        vm.cool(buyerAddr);
+        vm.cool(seller);
+        vm.cool(f.protocolReserve);
+    }
+
+    /// @dev Sweeps gas limits across the eth_estimateGas poison band on the
+    ///      real AntseedChannels.settle() -> AntseedUsageAccounting -> AntseedPointsPolicyRegistry ->
+    ///      AntseedVerificationRegistry.points() -> modules -> AntseedDeposits.chargeAndCreditPayouts path. Tests both cold (EIP-2929 `vm.cool`) and
+    ///      warm settlements at the default and the largest stipend two modules may get. Every call must either revert or
+    ///      record full verified points AND credit the USDC payout — NEVER succeed with 0 points.
+    function test_noGasStarvationPoisonBandInSettlement() public {
+        SettleFixture memory f = _deploySettleFixture();
+        mockModule.setLive(10_000, 10_000, 2_500, 0);
+        _kbfReport(kbfAuditors[0], bytes32(uint256(1)), SAME);
+
+        uint128 settleDelta = 100_000_000; // 100 USDC
+        uint256 expectedDeltaPts = 127_000_000; // +27% (the other module +25% + KBF SAME +2%)
+        uint256 expectedSellerDeltaUsdc = settleDelta - (uint256(settleDelta) * f.channels.PLATFORM_FEE_BPS()) / 10_000;
+        bytes memory meta = abi.encode(uint256(1), uint256(1_000), uint256(500), uint256(0));
+
+        uint256 coldBuyerPk = 0xC01D;
+        uint256 warmBuyerPk = 0xAA02;
+        (address coldBuyer, bytes32 coldChannelId) = _setupBuyerChannel(f, coldBuyerPk, keccak256("cold"), 500_000_000);
+        (address warmBuyer, bytes32 warmChannelId) = _setupBuyerChannel(f, warmBuyerPk, keccak256("warm"), 500_000_000);
+
+        // Pre-settle once on the warm channel so storage slots are already populated.
+        bytes memory warmInitSig = _signSpend(f.channels, warmBuyerPk, warmChannelId, settleDelta, meta);
+        vm.prank(seller);
+        f.channels.settle(warmChannelId, settleDelta, meta, warmInitSig);
+        uint256 warmBasePts = f.realAccounting.buyerAgentEpochUsage(NOW_EPOCH, warmBuyer, AGENT).points;
+        assertEq(warmBasePts, expectedDeltaPts);
+
+        bytes memory coldCall = abi.encodeCall(
+            f.channels.settle,
+            (coldChannelId, settleDelta, meta, _signSpend(f.channels, coldBuyerPk, coldChannelId, settleDelta, meta))
+        );
+        bytes memory warmCall = abi.encodeCall(
+            f.channels.settle,
+            (
+                warmChannelId,
+                settleDelta * 2,
+                meta,
+                _signSpend(f.channels, warmBuyerPk, warmChannelId, settleDelta * 2, meta)
+            )
+        );
+
+        uint32[2] memory limits =
+            [verificationRegistry.moduleCallGasLimit(), verificationRegistry.MAX_TOTAL_MODULE_GAS() / 2];
+        for (uint256 m; m < limits.length; ++m) {
+            verificationRegistry.setModuleCallGasLimit(limits[m]);
+            for (uint256 warm; warm < 2; ++warm) {
+                address b = warm == 0 ? coldBuyer : warmBuyer;
+                bytes memory payload = warm == 0 ? coldCall : warmCall;
+                uint256 expectedPts = warm == 0 ? expectedDeltaPts : warmBasePts + expectedDeltaPts;
+                uint256 sellerUsdcBefore = f.usdc.balanceOf(seller);
+
+                bool sawRevert;
+                uint256 firstOkGas;
+                uint256 maxGas = warm == 0 ? 900_000 : 750_000;
+                for (uint256 gasLimit = 100_000; gasLimit <= maxGas; gasLimit += 5_000) {
+                    uint256 snap = vm.snapshotState();
+                    if (warm == 0) _coolSettlePath(f, b);
+                    vm.prank(seller);
+                    (bool ok,) = address(f.channels).call{ gas: gasLimit }(payload);
+                    if (!ok) {
+                        sawRevert = true;
+                    } else {
+                        assertEq(
+                            f.realAccounting.buyerAgentEpochUsage(NOW_EPOCH, b, AGENT).points,
+                            expectedPts,
+                            "AntseedChannels.settle succeeded without the verified points"
+                        );
+                        assertEq(
+                            f.usdc.balanceOf(seller),
+                            sellerUsdcBefore + expectedSellerDeltaUsdc,
+                            "seller USDC payout must match settled delta"
+                        );
+                        if (firstOkGas == 0) firstOkGas = gasLimit;
+                    }
+                    vm.revertToState(snap);
+                }
+                assertTrue(sawRevert, "low gas must revert");
+                assertGt(firstOkGas, 0, "sufficient gas must succeed with verified points");
+
+                // Fine 1_000-gas sweep around the exact revert/success boundary.
+                uint256 fineStart = firstOkGas > 20_000 ? firstOkGas - 20_000 : 100_000;
+                uint256 fineEnd = firstOkGas + 20_000;
+                for (uint256 gasLimit = fineStart; gasLimit <= fineEnd; gasLimit += 1_000) {
+                    uint256 snap = vm.snapshotState();
+                    if (warm == 0) _coolSettlePath(f, b);
+                    vm.prank(seller);
+                    (bool ok,) = address(f.channels).call{ gas: gasLimit }(payload);
+                    if (ok) {
+                        assertEq(
+                            f.realAccounting.buyerAgentEpochUsage(NOW_EPOCH, b, AGENT).points,
+                            expectedPts,
+                            "settle succeeded without the verified points (fine sweep)"
+                        );
+                    }
+                    vm.revertToState(snap);
+                }
+            }
+        }
+    }
+
+    // The same sweep in the worst case the gas budget allows: behind the wash-trading policy, modules that
+    // burn their whole stipend run before the one that cuts both sides to half, for several ways to split
+    // `MAX_TOTAL_MODULE_GAS`. The more gas the points read takes, the more each caller keeps when it runs
+    // out (1/64), so this is where a settlement could most likely finish with zero points. The storage is
+    // warm from a settlement in the same transaction, so the rest of the settlement is as cheap as it gets.
+    // One test each, to stay within the gas of one test.
+
+    function test_noGasStarvationPoisonBandWithBurnGasAndWashTrading_oneBurner() public {
+        _checkNoPoisonBandAtFullBudget(2);
+    }
+
+    function test_noGasStarvationPoisonBandWithBurnGasAndWashTrading_twoBurners() public {
+        _checkNoPoisonBandAtFullBudget(3);
+    }
+
+    function test_noGasStarvationPoisonBandWithBurnGasAndWashTrading_defaultStipend() public {
+        _checkNoPoisonBandAtFullBudget(
+            verificationRegistry.MAX_TOTAL_MODULE_GAS() / verificationRegistry.moduleCallGasLimit()
+        );
+    }
+
+    function test_noGasStarvationPoisonBandWithBurnGasAndWashTrading_mostModules() public {
+        _checkNoPoisonBandAtFullBudget(
+            verificationRegistry.MAX_TOTAL_MODULE_GAS() / verificationRegistry.MIN_MODULE_CALL_GAS()
+        );
+    }
+
+    function _checkNoPoisonBandAtFullBudget(uint256 moduleCount) private {
+        chain.removePolicy(address(verificationRegistry));
+        chain.registerPolicy(address(new AntseedWashTradingPointsPolicy(address(new CleanWashTradingStatus()))));
+        chain.registerPolicy(address(verificationRegistry));
+        verificationRegistry.removeModule(KBF_SLOT);
+        verificationRegistry.removeModule(MOCK_SLOT);
+        _fillGasBudget(moduleCount, verificationRegistry.MAX_TOTAL_MODULE_GAS());
+        _sweepWarmSettle(_deploySettleFixture(), 100_000_000);
+    }
+
+    /// @dev `count` modules sharing `budget`: all burn their stipend but the last, which halves both sides.
+    function _fillGasBudget(uint256 count, uint32 budget) private {
+        verificationRegistry.setModuleCallGasLimit(uint32(budget / count));
+        for (uint256 i; i < count; ++i) {
+            MockVerificationModule module = new MockVerificationModule();
+            if (i + 1 == count) module.setLive(5_000, 5_000, 0, 1);
+            else module.setMode(MockVerificationModule.Mode.BURN_GAS);
+            _registerModule(uint8(i), address(module));
+        }
+        vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
+        verificationRegistry.setModuleCallGasLimit(uint32(budget / count) + 1);
+    }
+
+    /// @dev The settlement a gas sweep repeats, and the points it has to leave.
+    struct Sweep {
+        address channels;
+        AntseedUsageAccounting accounting;
+        address buyer;
+        uint256 expectedPoints;
+        bytes payload;
+    }
+
+    /// @dev Settles once, then tries the next settlement with every gas limit in steps of 2,000, and of
+    ///      25 around where it starts to succeed. Each one either reverts or records the halved points.
+    function _sweepWarmSettle(SettleFixture memory f, uint128 delta) private {
+        Sweep memory sweep;
+        sweep.channels = address(f.channels);
+        sweep.accounting = f.realAccounting;
+        sweep.expectedPoints = delta;
+        bytes32 channelId;
+        (sweep.buyer, channelId) = _setupBuyerChannel(f, 0xAA03, keccak256("sweep"), delta * 2);
+
+        bytes memory first = _settleCall(f.channels, channelId, delta);
+        vm.prank(seller);
+        (bool settled,) = sweep.channels.call(first);
+        assertTrue(settled);
+        assertEq(sweep.accounting.buyerAgentEpochUsage(NOW_EPOCH, sweep.buyer, AGENT).points, delta / 2, "penalized");
+
+        sweep.payload = _settleCall(f.channels, channelId, delta * 2);
+        uint256 firstOk = _sweepGas(sweep, 100_000, 900_000, 2_000);
+        assertGt(firstOk, 100_000, "low gas reverts and enough gas settles");
+        _sweepGas(sweep, firstOk - 10_000, firstOk + 2_000, 25);
+    }
+
+    function _settleCall(AntseedChannels channels, bytes32 channelId, uint128 cumulativeAmount)
+        private
+        view
+        returns (bytes memory)
+    {
+        bytes memory meta = abi.encode(uint256(1), uint256(1_000), uint256(500), uint256(0));
+        bytes memory signature = _signSpend(channels, 0xAA03, channelId, cumulativeAmount, meta);
+        return abi.encodeCall(channels.settle, (channelId, cumulativeAmount, meta, signature));
+    }
+
+    /// @return firstOk The lowest gas limit tried that settles.
+    function _sweepGas(Sweep memory sweep, uint256 from, uint256 to, uint256 step) private returns (uint256 firstOk) {
+        for (uint256 gasLimit = from; gasLimit <= to; gasLimit += step) {
+            uint256 snap = vm.snapshotState();
+            vm.prank(seller);
+            (bool ok,) = sweep.channels.call{ gas: gasLimit }(sweep.payload);
+            if (ok) {
+                assertEq(
+                    sweep.accounting.buyerAgentEpochUsage(NOW_EPOCH, sweep.buyer, AGENT).points,
+                    sweep.expectedPoints,
+                    "settle succeeded without the penalized points"
+                );
+                if (firstOk == 0) firstOk = gasLimit;
+            }
+            vm.revertToState(snap);
+        }
+    }
+}

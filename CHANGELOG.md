@@ -6,6 +6,23 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Contracts: a new verification core of four contracts, with the deployment migration `M005`. `AntseedAuditorRoster` holds the auditors, their roles, profiles and payout addresses. `AntseedVerificationRegistry` combines verification modules into one points multiplier for the seller and one for its buyers, runs the one audit window they all share, and is itself the points modifier, off until its owner switches it on. `AntseedVerificationRewards` pays auditors by credits. `AntseedKbfAuditsV2` holds the model verdicts. They are not deployed on Base mainnet yet.
+- Contracts: auditor rewards can go to another payout address, which has to accept first (`proposeAuditorPayout`, then `acceptAuditorPayout`), from the next epoch on. Reports, quorums and credits count payout addresses, so auditors that share one are a single vote.
+- Verifier (`@antseed/cli`): `verifier v2-status` shows your auditor roles, payout address, the epoch and its audit window. `verifier duties` settles the part of the auditor budget nobody can claim when it is your turn, and `verifier watch` does it each tick. `verifier rewards --settle` does it for the epochs you name.
+
+### Changed
+
+- Verifier and buyers (`@antseed/cli`, `@antseed/node`, `@antseed/ants`): model verification now uses the new contracts only. For your own deployment, set `auditorRosterAddress`, `verificationRegistryAddress`, `verificationRewardsAddress` and `kbfAuditsV2Address` under `payments.crypto`, all four or none, and optionally `verificationV2DeployBlock`. On a chain without them, Base mainnet included until they are deployed there, verifiers can't submit, buyers apply no verification results and `verifier check` needs `--audit <ipfs://cid>`.
+- Verifier (`@antseed/cli`): a `DIFF` needs two auditors that flag the same check, and replacing one that still counts takes a `SAME` from two auditors instead of one. `UNDETERMINED` needs two auditors and never lifts a `DIFF`. Only the questions can make an on-chain `DIFF` for now: tokenizer pre-check and echo check flags stay in the published evidence.
+- Rewards: by the new contracts' defaults, verified services add 2% each up to +20% instead of +50%, and a `DIFF` on any service turns that bonus off. The `DIFF` penalty is unchanged.
+- Staking dashboard (`@antseed/ants`): a pool's points multiplier is read from the verification registry and shown only while the registry adjusts points.
+
+### Removed
+
+- `@antseed/node` and `@antseed/cli`: the clients for the earlier verification contracts, their `payments.crypto` keys (`verificationContractAddress`, `verificationResultsAddress`, `verificationPointsPolicyAddress`, `verificationDeployBlock`) and `verifier submit --publish-only`.
+
 ## 2026-12-16 — CLI 0.1.282, Desktop 0.2.114
 
 ### Packages

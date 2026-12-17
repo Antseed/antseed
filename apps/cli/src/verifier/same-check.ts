@@ -1,8 +1,8 @@
 import { posix } from 'node:path'
 import { getAddress } from 'ethers'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
-import { VERIFIER_VERDICT, modelHash, serviceHash as hashService, type ModelAuditedEvent, type ServiceAuditedEvent } from '@antseed/node/payments'
-import type { ConfirmationTarget } from './pending-confirmations.js'
+import { VERIFIER_VERDICT, modelHash, serviceHash as hashService, type ModelAuditedEvent } from '@antseed/node/payments'
+import type { ConfirmationTarget, ReportEvent } from './pending-confirmations.js'
 import { sanitizeOutcomeSummary } from './outcome-reason.js'
 import {
   ALL_TESTS_FORMAT, AUDIT_CHECK_IDS, CONFIRMATION_ONLY_FINDINGS, assertSellerSignatures, describeAuditCheck, flaggingChecks, sameConfirmation,
@@ -10,6 +10,7 @@ import {
   type AuditCheckId, type ConfirmationOnlyCheckId, type ConfirmationOnlyFinding,
 } from './audit-checks.js'
 import { adjudicateQuestions } from './model-audit.js'
+import { modelCheckFlag } from './publish/projection.js'
 import { assertQuestionsFromSignedBytes } from './signed-questions.js'
 import { proxyAuditEvidenceHash, type ProxyAuditEvidenceV1 } from './proxy-evidence.js'
 import type { SubmissionCandidate } from './submission-delta.js'
@@ -19,7 +20,8 @@ import { normalized } from './utils.js'
 
 /**
  * A DIFF is a verdict only when two auditors flag the seller with the same check, each on its own fresh
- * material. The contract counts any two DIFF reports, so the CLI holds a confirming report to this.
+ * material. The contract counts each check by itself but can't see the material, so the CLI holds a confirming report
+ * to this.
  *
  * Before `verifier run` audits a seller whose DIFF waits for it, it reads which check flagged in the first
  * auditor's published evidence (the `ModelAudited` event of the report's transaction names its IPFS URI and
@@ -159,7 +161,7 @@ export interface FirstFlag {
  * this runs (`third-opinion.ts`).
  */
 export function sameCheckFilter(input: {
-  events: readonly ServiceAuditedEvent[]
+  events: readonly ReportEvent[]
   auditor: string
   reader: PublishedFlagReader
   /** Auditors revoked this epoch: their reports no longer count. */
@@ -203,7 +205,9 @@ function peerAddress(peerId: string): string | null {
 }
 
 /**
- * The decision for one candidate against every first flag it answers (more than one fails closed: each must agree).
+ * The decision for one candidate against every first flag it answers. More than one fails closed, each must agree, with
+ * one exception: a DIFF that confirms one waiting report is not vetoed by another report that only other checks flagged.
+ * The contract counts each check by itself, so it adds no support to that other report.
  * `confirmationOnly` is the list's (`CONFIRMATION_ONLY_FINDINGS`); only a test passes its own.
  */
 export function decide(
@@ -318,7 +322,10 @@ export function decide(
         + 'it is not sent, and a confirmation of it answers the report',
     }
   })
-  return decisions.find((decision) => decision.kind !== 'send') ?? decisions[0]!
+  const unrelated = (decision: SameCheckDecision) => decision.kind === 'exclude' && decision.code === 'other-test-only'
+  const confirmed = candidate.verdict === VERIFIER_VERDICT.DIFF ? decisions.find((decision) => decision.kind === 'send') : undefined
+  const blocking = decisions.find((decision) => decision.kind !== 'send' && !(confirmed && unrelated(decision)))
+  return blocking ?? confirmed ?? decisions[0]!
 }
 
 function describeChecks(checks: readonly AuditCheckId[]): string {
@@ -337,12 +344,12 @@ function holdReason(error: unknown): string {
  * Their round is compared with the contract's round by the caller.
  */
 export function waitingDiffs(
-  events: readonly ServiceAuditedEvent[],
+  events: readonly ReportEvent[],
   auditor: string,
   revoked?: ReadonlySet<string>,
-): Map<string, ServiceAuditedEvent[]> {
+): Map<string, ReportEvent[]> {
   const latest = latestOtherReports(events, auditor, revoked)
-  const waiting = new Map<string, ServiceAuditedEvent[]>()
+  const waiting = new Map<string, ReportEvent[]>()
   for (const [key, byAuditor] of latest) {
     const diffs = [...byAuditor.values()].filter((event) => event.verdict === VERIFIER_VERDICT.DIFF && event.reports < event.required)
     if (diffs.length > 0) waiting.set(key, diffs)
@@ -354,10 +361,11 @@ export function waitingDiffs(
  * Reads the first auditor's flag on one seller from a waiting report, once per transaction for the model
  * audit and once per seller for its evidence. Evidence published by another auditor is read as untrusted data:
  * every file is checked against its hash, the files must be about this seller, service, model and epoch, and
- * each flag is recomputed from what the evidence stores, never read from a label. Throws when anything does not
- * hold; the caller treats that as unreadable.
+ * each flag is recomputed from what the evidence stores, never read from a label. Of those, only the checks the report
+ * names on chain count (`ReportEvent.checkFlags`): no other flag is waiting for a confirmation. Throws when anything does
+ * not hold; the caller treats that as unreadable.
  */
-export function firstFlagReader(reader: PublishedFlagReader): (report: ServiceAuditedEvent, agentId: bigint, serviceHash: string) => Promise<FirstFlag> {
+export function firstFlagReader(reader: PublishedFlagReader): (report: ReportEvent, agentId: bigint, serviceHash: string) => Promise<FirstFlag> {
   const audits = new Map<string, Promise<PublishedModelAudit>>()
   const flags = new Map<string, Promise<FirstFlag>>()
   return (report, agentId, serviceHash) => {
@@ -372,7 +380,10 @@ export function firstFlagReader(reader: PublishedFlagReader): (report: ServiceAu
       }
       flag = (async () => {
         const published = await audit
-        const { checks, peerId } = await published.checksOf(agentId, serviceHash)
+        const { checks: flagged, peerId } = await published.checksOf(agentId, serviceHash)
+        const named = report.checkFlags ?? 0
+        const checks = named === 0 ? flagged : flagged.filter((check) => (modelCheckFlag(check) & named) !== 0)
+        if (checks.length === 0) throw new Error(`its evidence for agent ${agentId} shows no flag of a check its report names`)
         return {
           auditor: getAddress(report.auditor),
           peerId,
@@ -398,7 +409,7 @@ export function firstFlagReader(reader: PublishedFlagReader): (report: ServiceAu
 export async function attachFirstFlags(
   targets: Map<string, Map<string, ConfirmationTarget>>,
   input: {
-    events: readonly ServiceAuditedEvent[]
+    events: readonly ReportEvent[]
     auditor: string
     revoked?: ReadonlySet<string>
     reader: PublishedFlagReader
@@ -415,8 +426,11 @@ export async function attachFirstFlags(
     for (const [key, target] of agents) {
       if (!target.waiting.some((tally) => tally.verdict === 'DIFF')) continue
       const service = hashService(target.service)
-      const reports = waiting.get(opinionKey(target.agentId, service, modelHash(model))) ?? []
       try {
+        // Only the round the contract counts now, as at submit (`sameCheckFilter`): an earlier round's flag would make
+        // this a confirmation of another report than the one waiting.
+        const round = await input.reader.reportRound(target.agentId, service)
+        const reports = (waiting.get(opinionKey(target.agentId, service, modelHash(model))) ?? []).filter((report) => report.round === round)
         if (reports.length === 0) throw new Error('no waiting DIFF was found for it')
         const firsts = await Promise.all(reports.map((report) => readFirst(report, target.agentId, service)))
         target.firstChecks = AUDIT_CHECK_IDS.filter((check) => firsts.some((first) => first.checks.includes(check)))
@@ -446,13 +460,15 @@ interface PublishedModelAudit {
   checksOf(agentId: bigint, serviceHash: string): Promise<{ checks: AuditCheckId[]; peerId: string }>
 }
 
-async function readPublishedModelAudit(reader: PublishedFlagReader, report: ServiceAuditedEvent): Promise<PublishedModelAudit> {
+async function readPublishedModelAudit(reader: PublishedFlagReader, report: ReportEvent): Promise<PublishedModelAudit> {
   const events = await reader.modelAudits({ model: report.modelHash, auditor: report.auditor }, report.blockNumber)
-  const event = events.find((entry) => (
+  const sameTx = events.filter((entry) => (
     entry.transactionHash.toLowerCase() === report.transactionHash.toLowerCase()
     && normalized(entry.modelHash) === normalized(report.modelHash)
     && getAddress(entry.auditor) === getAddress(report.auditor)
-  ))
+  )).sort((left, right) => left.logIndex - right.logIndex)
+  // The contract emits a submission's service reports before its model audit: the first one after the report is its own.
+  const event = sameTx.find((entry) => entry.logIndex > report.logIndex) ?? sameTx[0]
   if (!event) throw new Error('no model audit was found in the transaction of its report')
   if (!event.evidenceUri.startsWith('ipfs://')) throw new Error('its evidence was not published to IPFS')
   const cid = event.evidenceUri.slice('ipfs://'.length).replace(/\/+$/, '')

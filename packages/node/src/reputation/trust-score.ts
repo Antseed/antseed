@@ -190,10 +190,12 @@ export function computeTrustScore(peer: PeerInfo, nowMs = Date.now()): TrustBrea
 
 /**
  * The seller's verification points multiplier from a read at most VERIFICATION_STATUS_STALE_MAX_MS
- * old; null otherwise, so stale reads fail open.
+ * old; null otherwise, so stale reads fail open,
+ * and null while the registry's points policy is inactive.
  */
 function verificationMultiplierBps(peer: PeerInfo, nowMs: number): number | null {
-  const multiplier = peer.onChainVerificationStatus?.pointsMultiplierBps;
+  const status = peer.onChainVerificationStatus;
+  const multiplier = status?.policyActive ? status.sellerMultiplierBps : null;
   const fetchedAt = peer.onChainVerificationFetchedAt;
   if (typeof multiplier !== 'number' || !Number.isFinite(multiplier)) return null;
   if (typeof fetchedAt !== 'number' || nowMs - fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS) return null;

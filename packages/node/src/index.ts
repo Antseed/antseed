@@ -417,9 +417,9 @@ export { SellerPaymentManager } from './payments/seller-payment-manager.js';
 export type { SellerPaymentConfig, ReserveFailure } from './payments/seller-payment-manager.js';
 export { ChannelStore } from './payments/channel-store.js';
 export type { StoredChannel, StoredReceipt } from './payments/channel-store.js';
-export { getChainConfig, resolveChainConfig, DEFAULT_CHAIN_ID, CHAIN_CONFIGS } from './payments/chain-config.js';
+export { getChainConfig, resolveChainConfig, DEFAULT_CHAIN_ID, CHAIN_CONFIGS, VERIFICATION_V2_ADDRESS_KEYS, verificationV2Addresses } from './payments/chain-config.js';
 export { COLONY_POOL_RUNTIME_CODE_HASHES } from './payments/generated-contract-addresses.js';
-export type { ChainConfig, RecognizedUsageDeployment, UsdcEthSwapDeployment } from './payments/chain-config.js';
+export type { ChainConfig, RecognizedUsageDeployment, UsdcEthSwapDeployment, VerificationV2AddressKey, VerificationV2Addresses } from './payments/chain-config.js';
 export { formatUsdc, parseUsdc } from './payments/usdc-utils.js';
 export { ProxyMux } from './proxy/proxy-mux.js';
 export { encodeHttpRequest, encodeHttpResponse, decodeHttpRequest, decodeHttpResponse } from './proxy/request-codec.js';
@@ -524,12 +524,7 @@ export {
   type VerificationDiffSource,
 } from './reputation/model-reputation.js';
 export { verificationServiceUrl } from './reputation/model-verification-links.js';
-export {
-  VERIFICATION_POINTS_BPS,
-  VERIFICATION_POINTS_MAX_BONUS_BPS,
-  verificationPointsMultiplierBps,
-  type VerificationPointsRates,
-} from './reputation/verification-points.js';
+export { VERIFICATION_POINTS_BPS } from './reputation/verification-points.js';
 export {
   buildSybilContext,
   computeOnChainSybilRisk,

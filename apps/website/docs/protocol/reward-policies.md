@@ -51,7 +51,7 @@ rules and its ability to execute reliably.
 
 ## Historical wash-trading policy
 
-The points registry on Base mainnet runs two modifiers, in this order:
+Two modifiers are described here, and they run in this order:
 `AntseedWashTradingPointsPolicy` and then the
 [verification policy](#verification-policy). For each usage record, the wash-trading policy asks
 the pinned `AntseedWashTradingRegistry` whether the seller is a proven wash
@@ -133,20 +133,25 @@ neither staging a proof nor backfilling its hashes makes it finalized.
 
 ## Verification policy
 
-`AntseedVerificationPointsPolicy` scales points by the seller's model-verification
-results. It reads the seller agent's live verdicts from `AntseedVerificationResults`,
-the contract that holds the verdicts of every verification method (KBF is the first),
-and turns them into one multiplier:
+`AntseedVerificationRegistry` scales points by the seller's verification results. Each
+verification method is a module in one of its slots, and KBF model audits
+(`AntseedKbfAuditsV2`) are the first. The registry asks every enabled module for its current
+effect on the seller and works out two multipliers, one for the seller's points and one for
+the buyer's:
 
 ```text
-multiplier = max(0, 1 + min(SAME services × bonus, 50%) − (DIFF services)² × penalty)
+seller multiplier = product of the modules' seller caps × (1 + sum of their seller bonuses)
+buyer multiplier  = product of the modules' buyer caps × (1 + sum of their buyer bonuses)
 ```
 
-The same multiplier applies to the seller's points and the buyer's points for that
-settlement, so buyers earn more on verified sellers and less on sellers serving a
-different model. On Base mainnet the policy runs with a **2% bonus** per SAME service
-(`bonusBps` 200, at most +50% in total) and a **4% penalty** (`penaltyBps` 400) that grows
-with the square of the DIFF count:
+The buyer multiplier is never above the seller's. Each slot limits what its module may do: how
+far it can cut the seller and the buyer, how much bonus it can give each of them, and whether a
+fault it reports turns off the bonuses of every module.
+
+With KBF as the only module, the result depends on the seller's live SAME and DIFF services:
+
+- **No DIFF:** +2% per SAME service, at most +20% in total.
+- **Any DIFF:** no bonus, and a 4% penalty that grows with the square of the DIFF count:
 
 | DIFF services | Penalty |
 |---|---|
@@ -156,25 +161,30 @@ with the square of the DIFF count:
 | 4 | −64% |
 | 5 or more | −100% (no points) |
 
-For example, a seller with 6 SAME and 1 DIFF services gets 1 + 12% − 4% = 108% of its
-points, and a seller with 2 SAME and 4 DIFF gets 1 + 4% − 64% = 40%.
+For example, a seller with 6 SAME services gets 112% of its points. With 6 SAME and 1 DIFF it
+gets 96%, because the DIFF turns the SAME bonus off. Its buyers get the same multiplier, so they
+earn more on verified sellers and less on sellers serving a different model.
 
-- **It counts the whole agent.** The SAME and DIFF counts cover all of the seller
-  agent's services, and the multiplier applies to every settlement with that seller,
+- **It counts the whole seller.** The multiplier applies to every settlement with that seller,
   whichever model the request used.
-- **Only recorded, live verdicts count.** A DIFF reported by one auditor and still
-  waiting for a second one counts for nothing, and verdicts stop counting when they
-  expire. UNDETERMINED and missing results count as neither SAME nor DIFF. See
-  [Model verification](/docs/model-verification) for how verdicts are recorded.
-- **It applies from the next settlement.** Changing a verdict or a rate does not
-  change points already recorded.
-- **It fails open.** If the policy cannot read a seller's verdicts, the points pass
-  through unchanged, so a broken read never zeroes a settlement.
+- **Only recorded, live verdicts count.** A DIFF reported by one auditor and still waiting for
+  a second one counts for nothing, and verdicts stop counting when they expire. UNDETERMINED and
+  missing results count as neither SAME nor DIFF. See
+  [Model verification](/docs/model-verification#what-goes-on-chain) for how verdicts are recorded.
+- **It applies from the next settlement.** A new verdict or setting does not change points
+  already recorded.
+- **It skips what it can't read.** A module that fails is left out, and points pass through
+  unchanged for a seller without an agent ID, so a broken read never zeroes a settlement.
+- **It starts in shadow mode.** Points pass through unchanged until the owner switches the
+  adjustment on (`policyActive`). Until then `agentMultipliers(agentId)` shows what would apply.
 
-The owner can change both rates (`setBonusBps`, `setPenaltyBps`). The policy runs after
-the wash-trading policy in the registry, so a proven wash trader stays at zero whatever
-its verification results. This deployment replaced an earlier version that scaled only
-seller points with a linear penalty and was never registered.
+These are the contracts' default settings, and the owner can change them. The policy runs after
+the wash-trading policy in the points registry, so a proven wash trader stays at zero whatever
+its verification results.
+
+These contracts are not on Base mainnet yet (see
+[Contract addresses](/docs/contracts#verification-contracts)). Until they replace it, an earlier
+verification policy with its own rates stays registered there.
 
 ## Other policy interfaces
 

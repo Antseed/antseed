@@ -191,7 +191,7 @@ Notes on `full`:
 - Sellers' ANTS come from the legacy emissions escrow, as on the fork. M002 (legacy seller claims) is not run: it needs the legacy V2 emissions and the seller rewards pool, which a fresh chain never had.
 - The team wallet and the verification bucket's first controller are anvil accounts 8 and 9 (the gate takes one minter per controller; the deployer, anvil account 0, is the protocol reserve). No KBF auditor is approved and verification rewards are off, as M003 leaves them.
 
-`manifest.chain.contracts` and `tb.contracts` name every address (`registry`, `deposits`, `channels`, `usdc`, `antsToken`, `staking`, `emissions`, `sellerPools`, `sellerRegistry`, `usageAccounting`, `emissionsGate`, `freeUsage`, `verification`, `verificationResults`, ..., plus `legacyAntsToken`, `washTradingVerifier`, `washTradingPointsPolicy` and `verificationPointsPolicy` on the local chain); `manifest.localDeploy.timingsMs` has the time of each deploy step.
+`manifest.chain.contracts` and `tb.contracts` name every address (`registry`, `deposits`, `channels`, `usdc`, `antsToken`, `staking`, `emissions`, `sellerPools`, `sellerRegistry`, `usageAccounting`, `emissionsGate`, `freeUsage`, ..., plus `verification`, `verificationResults`, `legacyAntsToken`, `washTradingVerifier`, `washTradingPointsPolicy` and `verificationPointsPolicy` on the local chain); `manifest.localDeploy.timingsMs` has the time of each deploy step.
 
 `run` picks the chain from `--chain`, else the running testbench's chain, else the scenario's first `targets` entry. A scenario lists the chains it supports in `meta.targets`.
 

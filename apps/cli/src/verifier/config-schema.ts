@@ -186,8 +186,8 @@ export const VerifierConfigSchema = strictObject({
   auditConcurrencyPromotionLatencyMs: positiveIntegerSchema.optional(),
   /**
    * Most blocks one `eth_getLogs` request of the verifier spans (default 1,000, which every public Base
-   * RPC accepts). A keyed RPC that allows wider ranges needs fewer requests for the first scan of a
-   * data dir; later scans only read new blocks (`verifier/event-cache.ts`).
+   * RPC accepts). A keyed RPC that allows wider ranges needs fewer requests to read an
+   * epoch's reports.
    */
   logQueryChunkBlocks: positiveIntegerSchema.optional(),
   /** How long one seller audit waits for its next answered batch before it gives up (default 10 minutes). */

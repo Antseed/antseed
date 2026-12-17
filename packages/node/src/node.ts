@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { IDENTITY_HISTORY_TTL_MS, IdentityHistoryCollector } from './reputation/identity-history.js';
 import { computeTrustScore } from './reputation/trust-score.js';
 import { TrustSignalsClient, type TrustSignals } from './payments/evm/trust-signals-client.js';
-import { VerificationSignalsClient, type ServiceVerdicts } from './payments/evm/verification-signals-client.js';
+import { VerificationV2SignalsClient, type ServiceVerdicts } from './payments/evm/verification-signals-client.js';
+import type { VerificationV2Addresses } from './payments/chain-config.js';
 import { VERIFICATION_STATUS_STALE_MAX_MS, verificationServiceKey } from './reputation/model-reputation.js';
 
 import type { Identity, IdentityStore } from "./p2p/identity.js";
@@ -290,12 +291,11 @@ export interface NodePaymentsConfig {
   usageAccountingAddress?: string;
   /** AntseedWashTradingRegistry contract address (buyer trust score: proven wash traders). */
   washTradingRegistryAddress?: string;
-  /** AntseedKbfAudits contract address (buyer reputation: services with a live DIFF verdict keep 10%). */
-  verificationContractAddress?: string;
-  /** AntseedVerificationResults address; discovered from the KBF contract when absent. */
-  verificationResultsAddress?: string;
-  /** AntseedVerificationPointsPolicy address (buyer trust: a seller's points multiplier below 100% cuts its trust). */
-  verificationPointsPolicyAddress?: string;
+  /**
+   * The V2 verification contracts (`verificationV2Addresses`): a service with a live DIFF keeps 10% of its
+   * reputation, and the registry's active multiplier scales the seller's trust. Unset, buyers read no verification.
+   */
+  verificationV2?: VerificationV2Addresses;
   /** Chain ID for EIP-712 domain. Default: 8453 (Base) */
   chainId?: number;
   /** Default maximum USDC per spending auth. Default: 500000 ($0.50) */
@@ -631,6 +631,8 @@ export function providerPeerCapabilities(provider: Provider, announcedName: stri
     capability === own ? workerE2EProviderCapability(announcedName) : capability);
 }
 
+type CachedVerificationStatus = ServiceVerdicts & { services: string[]; fetchedAt: number };
+
 export class AntseedNode extends EventEmitter {
   private _config: NodeConfig;
   private _identity: Identity | null = null;
@@ -669,10 +671,10 @@ export class AntseedNode extends EventEmitter {
   private _stakingClient: StakingClient | null = null;
   /** Batched reader for the on-chain inputs of the buyer trust score. */
   private _trustSignalsClient: TrustSignalsClient | null = null;
-  /** Batched reader for live DIFF verdicts on `AntseedVerificationResults`. */
-  private _verificationSignalsClient: VerificationSignalsClient | null = null;
+  /** Batched reader for the sellers' live verification verdicts; null without the V2 addresses. */
+  private _verificationSignalsClient: VerificationV2SignalsClient | null = null;
   /** Last good verification read per agent id, keyed by the services it covered. */
-  private _verificationStatusCache = new Map<number, { services: string[]; diffServices: string[]; sameServices: string[]; agent?: ServiceVerdicts['agent']; fetchedAt: number }>();
+  private _verificationStatusCache = new Map<number, CachedVerificationStatus>();
   private _sellerAddressResolver: SellerAddressResolver | null = null;
   private _identityClient: IdentityClient | null = null;
   private _paymentMuxes = new Map<PeerId, PaymentMux>();
@@ -1478,7 +1480,7 @@ export class AntseedNode extends EventEmitter {
 
   /**
    * Mark each peer's services that have a live DIFF verdict on
-   * `AntseedVerificationResults` (`onChainDiffServices`). Needs the agent id from the
+   * `AntseedKbfAuditsV2` (`onChainDiffServices`). Needs the agent id from the
    * trust read. Reads are batched and cached per agent for
    * VERIFICATION_STATUS_TTL_MS; a failed read reuses the last good one for up
    * to VERIFICATION_STATUS_STALE_MAX_MS and otherwise leaves the peer
@@ -1497,11 +1499,10 @@ export class AntseedNode extends EventEmitter {
       targets.push({ peer, agentId, services });
     }
     if (targets.length === 0) return;
-    const apply = (peer: PeerInfo, services: readonly string[], entry: { diffServices: string[]; sameServices: string[]; agent?: ServiceVerdicts['agent']; fetchedAt: number }): void => {
-      peer.onChainDiffServices = entry.diffServices.filter((service) => services.includes(service));
-      peer.onChainSameServices = entry.sameServices.filter((service) => services.includes(service));
-      if (entry.agent) peer.onChainVerificationStatus = { ...entry.agent };
-      else delete peer.onChainVerificationStatus;
+    const apply = (peer: PeerInfo, services: readonly string[], entry: CachedVerificationStatus): void => {
+      peer.onChainDiffServices = entry.diff.filter((service) => services.includes(service));
+      peer.onChainSameServices = entry.same.filter((service) => services.includes(service));
+      peer.onChainVerificationStatus = { ...entry.agent };
       peer.onChainVerificationFetchedAt = entry.fetchedAt;
       // The trust score carries the verification multiplier: recompute it from its parts.
       applyTrust(peer);
@@ -1542,7 +1543,7 @@ export class AntseedNode extends EventEmitter {
     for (const [agentId, services] of stale) {
       const verdicts = read.get(agentId);
       if (verdicts) {
-        this._verificationStatusCache.set(agentId, { services: [...services], diffServices: verdicts.diff, sameServices: verdicts.same, agent: verdicts.agent, fetchedAt });
+        this._verificationStatusCache.set(agentId, { ...verdicts, services: [...services], fetchedAt });
       }
     }
     // The cache now holds this read where it succeeded and the last good read
@@ -2959,14 +2960,12 @@ export class AntseedNode extends EventEmitter {
       });
       debugLog(`[Node] TrustSignalsClient initialized (pools=${Boolean(payments.sellerPoolsAddress)} usage=${Boolean(payments.usageAccountingAddress)} wash=${Boolean(payments.washTradingRegistryAddress)})`);
     }
-    if (this._channelsClient && payments.verificationContractAddress) {
-      this._verificationSignalsClient = new VerificationSignalsClient(
+    if (this._channelsClient && payments.verificationV2) {
+      this._verificationSignalsClient = new VerificationV2SignalsClient(
         payments.readProvider ?? this._channelsClient.provider,
-        payments.verificationContractAddress,
-        payments.verificationResultsAddress,
-        payments.verificationPointsPolicyAddress,
+        payments.verificationV2,
       );
-      debugLog(`[Node] VerificationSignalsClient initialized (contract=${payments.verificationContractAddress.slice(0, 10)}...)`);
+      debugLog(`[Node] VerificationV2SignalsClient initialized (registry=${payments.verificationV2.verificationRegistry.slice(0, 10)}...)`);
     }
 
     // Initialize IdentityClient (ERC-8004 IdentityRegistry)

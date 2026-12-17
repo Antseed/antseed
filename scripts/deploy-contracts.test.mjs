@@ -53,6 +53,12 @@ import { recordErrors } from './validate-contract-deployments.mjs';
 import { assertSignerOwners, parseSignerSpecs, resolveSigners, signerEnvironment } from './deployments/runtime/signers.mjs';
 import { parseSandboxArgs } from './m001-sandbox.mjs';
 import { renderNetwork } from './generate-contract-chain-config.mjs';
+import { keccak256, toUtf8Bytes } from 'ethers';
+import {
+  activationRecords as m005ActivationRecords, DEPLOYMENTS as M005_DEPLOYMENTS, expectedConstructorArguments as m005ConstructorArguments,
+  migration as m005, parseOptionalWiring as parseM005OptionalWiring, parseShares as parseM005Shares,
+  RELEASE as M005_RELEASE, V2_MINTER_ID, wired as m005Wired,
+} from './deployments/m005.mjs';
 import { activationRecords, DEPLOYMENTS, migration as m003, parseBonusBps, rejectAuditorList, RELEASE as M003_RELEASE, verificationOwner } from './deployments/m003.mjs';
 
 const ADDRESS = {
@@ -490,7 +496,7 @@ test('reports incomplete network baselines before deployment', () => {
 
 test('registers migrations explicitly', () => {
   assert.equal(getDeploymentMigration('M001').id, 'M001');
-  assert.deepEqual([...deploymentMigrations.keys()], ['M001', 'M002', 'M003', 'M004']);
+  assert.deepEqual([...deploymentMigrations.keys()], ['M001', 'M002', 'M003', 'M004', 'M005']);
   assert.equal(getDeploymentMigration('M002').id, 'M002');
 });
 
@@ -2651,4 +2657,579 @@ test('M004 records keep the registry CREATE receipt from an interrupted earlier 
 test('forge verification passes --etherscan-api-version only to Foundry versions that have it', () => {
   assert.equal(forgeSupportsEtherscanApiVersion('      --etherscan-api-key <KEY>\n      --etherscan-api-version <VERSION>'), true);
   assert.equal(forgeSupportsEtherscanApiVersion('      --etherscan-api-key <KEY>\n'), false);
+});
+
+// ---------------------------------------------------------------------------
+// M005
+// ---------------------------------------------------------------------------
+
+const M005_ADDRESSES = Object.fromEntries(M005_DEPLOYMENTS.map(([, field], index) => [
+  field, `0x00000000000000000000000000000000000005${index.toString(16).padStart(2, '0')}`,
+]));
+const M005_REWARDS_OFF = '18446744073709551615';
+
+function m005Checkpoint(overrides = {}) {
+  const config = {
+    registry: ADDRESS.registry, identityRegistry: ADDRESS.channels, sellerPools: ADDRESS.sellerRewardsPool,
+    usageAccounting: ADDRESS.usageAccounting, pointsPolicyRegistry: ADDRESS.pointsPolicyRegistry, emissionsGate: M003.gate,
+    owner: ADDRESS.ants, deploymentNonce: 40, ...M005_ADDRESSES, ...overrides,
+  };
+  const constructorArguments = m005ConstructorArguments(config);
+  const contracts = Object.fromEntries(M005_DEPLOYMENTS.map(([key, field], index) => [key, {
+    address: config[field], owner: config.owner, deployedInRelease: true,
+    deploymentBlock: 100 + index, runtimeCodeHash: `0x${'cd'.repeat(32)}`,
+    constructorArguments: constructorArguments[key], transactionHash: `0x${(index + 1).toString(16).repeat(64).slice(0, 64)}`,
+  }]));
+  const transactions = Object.values(contracts).map((contract, index) => ({
+    action: `deploy ${M005_DEPLOYMENTS[index][0]}`, hash: contract.transactionHash, blockNumber: contract.deploymentBlock,
+    from: config.owner, to: null,
+  }));
+  return { ...config, sourceCommit: 'b'.repeat(40), contracts, transactions };
+}
+
+test('M005 registers one deploy phase, rehearses after M001 and uses its own minter id', () => {
+  assert.equal(getDeploymentMigration('M005'), m005);
+  assert.deepEqual(m005.phases.map((phase) => phase.id), ['deploy']);
+  assert.deepEqual(m005.phases[0].signers(), ['verificationOwner']);
+  assert.equal(buildReleaseOwners().get(M005_RELEASE), m005);
+  for (const network of ['base-sepolia', 'base-mainnet']) {
+    assert.equal(parseDeployArgs(['M005', '--network', network, '--dry-run']).migration, 'M005');
+  }
+  assert.throws(() => parseDeployArgs(['M005', '--network', 'base-sepolia', '--fork-test']), /M005 supports/);
+  const rehearsal = resolveRehearsal(m005, { ...REHEARSAL_OPTIONS, migration: 'M005' }, deploymentMigrations);
+  assert.deepEqual(rehearsal.migrations.map((entry) => entry.id), ['M001', 'M005']);
+  assert.equal(V2_MINTER_ID, keccak256(toUtf8Bytes('antseed.emissions.verification.v2')));
+  assert.throws(() => m005.validateBaseline({ contracts: {} }), /M005 missing registry/);
+});
+
+test('M005 activation records the four contracts and renders them into chain config', () => {
+  const baseline = { chainId: 8453, network: 'base-mainnet', release: '004-legacy-emissions-lock', contracts: {
+    registry: { address: ADDRESS.registry }, kbfAudits: { address: M003.kbf },
+  }, verificationConfiguration: { verificationRegistry: { kbfAddress: M003.kbf } } };
+  const checkpoint = m005Checkpoint();
+  const { record, current } = m005ActivationRecords({ network: 'base-mainnet', canonical: baseline }, checkpoint);
+  assert.deepEqual(m005.recordErrors(record), []);
+  assert.deepEqual(recordErrors(record), []);
+  assert.equal(current.release, M005_RELEASE);
+  assert.equal(current.verificationConfiguration.verificationRegistry.kbfAddress, M003.kbf, 'M003 configuration kept');
+  assert.equal(current.contracts.kbfAudits.address, M003.kbf, 'M003 contracts kept');
+  const rendered = renderNetwork(current);
+  for (const [, field] of M005_DEPLOYMENTS) assert.equal(rendered[field], M005_ADDRESSES[field]);
+  assert.equal(rendered.verificationV2DeployBlock, 100);
+  assert.equal(rendered.verificationContractAddress, M003.kbf);
+
+  const wrongRewards = structuredClone(record);
+  wrongRewards.contracts.verificationRewards.constructorArguments[2] = keccak256(toUtf8Bytes('antseed.emissions.verification.v1'));
+  assert.ok(m005.recordErrors(wrongRewards).includes('M005 verificationRewards constructor mismatch'));
+  const otherRoster = structuredClone(record);
+  otherRoster.contracts.kbfAuditsV2.constructorArguments[0] = ADDRESS.ants;
+  assert.ok(m005.recordErrors(otherRoster).includes('M005 kbfAuditsV2 constructor mismatch'));
+  const otherOwner = structuredClone(record);
+  otherOwner.contracts.auditorRoster.owner = ADDRESS.channels;
+  assert.ok(m005.recordErrors(otherOwner).includes('M005 auditorRoster owner mismatch'));
+  assert.ok(m005.recordErrors({ ...record, contracts: {} }).length);
+});
+
+test('M005 binds the deploy environment to the original nonce and share', () => {
+  const checkpoint = m005Checkpoint();
+  const context = { forkTest: true, receiptDirectory: '/tmp/m005-test-receipts', canonical: { chainId: 8453 } };
+  const observation = { state: 'ready', deployment: { checkpoint } };
+  const environment = m005.environment(context, observation, { verificationOwner: checkpoint.owner }, {
+    VERIFICATION_V2_DEPLOYMENT_NONCE: '49', ANTSEED_REGISTRY: ADDRESS.ants,
+  });
+  assert.equal(environment.VERIFICATION_V2_DEPLOYMENT_NONCE, '40', 'always the first run\'s N');
+  assert.equal(environment.ANTSEED_REGISTRY, checkpoint.registry);
+  assert.equal(environment.KBF_V2_SHARE_BPS, '10000', 'a checkpoint without a share has the default');
+  const shared = m005.environment(context, { state: 'ready', deployment: { checkpoint: { ...checkpoint, kbfShareBps: 7000 } } },
+    { verificationOwner: checkpoint.owner }, { KBF_V2_SHARE_BPS: '100' });
+  assert.equal(shared.KBF_V2_SHARE_BPS, '7000', 'always the first run\'s share');
+  assert.doesNotThrow(() => m005.verifyRoles(context, observation, environment));
+  assert.throws(() => m005.verifyRoles(context, observation, { ...environment, VERIFICATION_OWNER: ADDRESS.channels }), /wrong verificationOwner/);
+  assert.equal(m005.phases[0].guard(observation), true);
+  assert.equal(m005.phases[0].guard({ state: 'active' }), false);
+  const plan = m005.phases[0].plan({ ...context, canonical: { chainId: 8453, contracts: {} } }, observation);
+  assert.deepEqual(Object.keys(plan.pointerChanges).filter((key) => key.startsWith('current.')),
+    M005_DEPLOYMENTS.map(([key]) => `current.contracts.${key}`));
+});
+
+test('M005 refuses a changed owner, share or baseline before sending transactions', async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'antseed-m005-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const canonical = { chainId: 8453, contracts: {
+    registry: { address: ADDRESS.registry }, identityRegistry: { address: ADDRESS.channels },
+    sellerPools: { address: ADDRESS.sellerRewardsPool }, usageAccounting: { address: ADDRESS.usageAccounting },
+    pointsPolicyRegistry: { address: ADDRESS.pointsPolicyRegistry }, emissionsGate: { address: M003.gate },
+  } };
+  const context = {
+    network: 'base-mainnet', rpcUrl: 'http://127.0.0.1:0', canonical, expected: m005.expectedState(canonical), outputRoot: directory,
+    checkpointFile: path.join(directory, 'checkpoint.json'), receiptDirectory: path.join(directory, 'receipts'), forkTest: true,
+  };
+  await writeJsonAtomic(context.checkpointFile, m005Checkpoint());
+  for (const name of ['VERIFICATION_OWNER', 'KBF_V2_SHARE_BPS']) {
+    const original = process.env[name];
+    delete process.env[name];
+    t.after(() => {
+      if (original === undefined) delete process.env[name];
+      else process.env[name] = original;
+    });
+  }
+  mockCast(t, (args) => {
+    if (args[0] === 'chain-id') return '8453';
+    if (args[0] === 'code') return '0x01';
+    if (args[0] === 'call') {
+      if (args[2] === 'emissions()(address)') return ADDRESS.usageAccounting;
+      if (args[2] === 'sellerPools()(address)') return ADDRESS.sellerRewardsPool;
+      if (args[2] === 'pointsPolicy()(address)') return ADDRESS.pointsPolicyRegistry;
+      if (args[2] === 'emissionsGate()(address)') return M003.gate;
+      return ADDRESS.channels;
+    }
+    assert.fail(`unexpected call ${args}`);
+  });
+  process.env.VERIFICATION_OWNER = ADDRESS.channels;
+  await assert.rejects(m005.observe(context), /VERIFICATION_OWNER differs/);
+  delete process.env.VERIFICATION_OWNER;
+  process.env.KBF_V2_SHARE_BPS = '7000';
+  await assert.rejects(m005.observe(context), /rewards share differs from the original deployment/);
+  delete process.env.KBF_V2_SHARE_BPS;
+  context.expected.registry = ADDRESS.ants;
+  await assert.rejects(m005.observe(context), /checkpoint baseline mismatch/);
+});
+
+test('M005 takes a whole-bps KBF share from 1 to 10000, 10000 by default', () => {
+  assert.deepEqual(parseM005Shares({}), { kbfShareBps: 10000 });
+  assert.deepEqual(parseM005Shares({ KBF_V2_SHARE_BPS: '5000' }), { kbfShareBps: 5000 });
+  for (const value of ['0', '1.5', '10001', '-1', 'all']) {
+    assert.throws(() => parseM005Shares({ KBF_V2_SHARE_BPS: value }), /whole bps from 1 to 10000/);
+  }
+});
+
+test('M005 is active only once KBF has its slot, listing, share and started rewards', () => {
+  const checkpoint = m005Checkpoint();
+  const state = ({ slot = 1, listed = true, allowed = true, start = '5', share = 10000 }) => (_rpcUrl, address, signature, args = []) => {
+    assert.deepEqual(args, [checkpoint.kbfAuditsV2Address]);
+    if (signature === 'moduleSlotPlusOne(address)(uint8)') return String(slot);
+    if (signature === 'auditConfig(address)((bool,bool,uint32,uint64))') return `(${listed}, ${allowed}, 100, ${start})`;
+    if (signature === 'auditShareBps(address)(uint16)') return String(share);
+    assert.fail(`unexpected read ${address} ${signature}`);
+  };
+  const isWired = (values) => m005Wired('http://127.0.0.1:0', checkpoint, state(values));
+  assert.equal(isWired({}), true);
+  assert.equal(isWired({ slot: 0 }), false, 'stopped before the slot');
+  assert.equal(isWired({ slot: 2 }), false, 'another slot');
+  assert.equal(isWired({ listed: false, allowed: false, start: '0', share: 0 }), false, 'stopped before the listing');
+  // No start epoch was asked for; rewards that never started still keep the deployment ready.
+  assert.equal(isWired({ start: M005_REWARDS_OFF }), false, 'rewards off');
+  assert.equal(isWired({ start: `${M005_REWARDS_OFF} [1.844e19]` }), false, 'rewards off, as cast prints it');
+  assert.equal(isWired({ share: 0 }), false, 'stopped before the share');
+  // What the owner changed afterwards is the owner's: still active.
+  assert.equal(isWired({ share: 2000, start: '9' }), true);
+  // Stopping the audit turns its rewards off on chain; only the owner does that, after the listing.
+  assert.equal(isWired({ allowed: false, start: M005_REWARDS_OFF }), true, 'stopped by the owner');
+});
+
+test('M005 parses optional wiring and checks pending rewards, timing and auditors before active', () => {
+  const auditorA = '0x0000000000000000000000000000000000000a01';
+  const auditorB = '0x0000000000000000000000000000000000000a02';
+  assert.deepEqual(parseM005OptionalWiring({}), {});
+  assert.deepEqual(parseM005OptionalWiring({
+    V2_REWARDS_START_EPOCH: '5',
+    VERIFICATION_REGISTRY_GRACE_SECONDS: '3600',
+    VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS: '2',
+    V2_AUDITORS: ` ${auditorA} , ${auditorB} `,
+    V2_AUDITOR_ROLE_MASK: '17',
+  }), {
+    rewardsStartEpoch: 5,
+    registryGraceSeconds: 3600,
+    rewardsClaimDelayEpochs: 2,
+    auditors: [auditorA, auditorB],
+    auditorRoleMask: 17,
+  });
+  assert.throws(() => parseM005OptionalWiring({ V2_REWARDS_START_EPOCH: '18446744073709551615' }), /V2_REWARDS_START_EPOCH/);
+  assert.throws(() => parseM005OptionalWiring({ VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS: '0' }), /from 1 to 8/);
+  assert.throws(() => parseM005OptionalWiring({ VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS: '9' }), /from 1 to 8/);
+  assert.throws(() => parseM005OptionalWiring({ V2_AUDITORS: M004_ZERO }), /nonzero addresses/);
+
+  const base = m005Checkpoint({
+    rewardsStartEpoch: 5,
+    registryGraceSeconds: 3600,
+    rewardsClaimDelayEpochs: 2,
+    auditors: [auditorA, auditorB],
+    auditorRoleMask: 17,
+  });
+  const makeReader = (state) => (_rpcUrl, address, signature, args = []) => {
+    if (signature.startsWith('moduleSlotPlusOne')) return '1';
+    if (signature.startsWith('auditConfig')) return `(true, true, 100, ${state.kbfStart})`;
+    if (signature.startsWith('auditShareBps')) return '10000';
+    if (signature === 'graceSeconds()(uint32)') {
+      assert.equal(address, base.verificationRegistryAddress, 'the registry alone has a grace');
+      return String(state.registryGrace);
+    }
+    if (signature === 'claimDelayEpochs()(uint8)') return String(state.claimDelay);
+    if (signature === 'revocationNonce()(uint256)') return String(state.revocationNonce);
+    if (signature === 'roles(address)(uint32)') return String(state.roles[args[0]] ?? 0);
+    assert.fail(`unexpected read ${address} ${signature}`);
+  };
+
+  const complete = {
+    kbfStart: '5', registryGrace: 3600, claimDelay: 2,
+    revocationNonce: 0, roles: { [auditorA]: 17, [auditorB]: 17 },
+  };
+  assert.equal(m005Wired('http://127.0.0.1:0', base, makeReader(complete)), true);
+  // Interrupted after shares, before each optional step:
+  assert.equal(m005Wired('http://127.0.0.1:0', base, makeReader({ ...complete, kbfStart: M005_REWARDS_OFF })), false, 'pending KBF start epoch');
+  assert.equal(m005Wired('http://127.0.0.1:0', base, makeReader({ ...complete, registryGrace: 0 })), false, 'pending registry grace');
+  assert.equal(m005Wired('http://127.0.0.1:0', base, makeReader({ ...complete, claimDelay: 1 })), false, 'pending claim delay');
+  assert.equal(m005Wired('http://127.0.0.1:0', base, makeReader({ ...complete, roles: { [auditorA]: 17, [auditorB]: 0 } })), false, 'pending second auditor');
+  // Deliberate non-default owner changes stay active:
+  assert.equal(m005Wired('http://127.0.0.1:0', base, makeReader({
+    kbfStart: '9', registryGrace: 1800, claimDelay: 4,
+    revocationNonce: 0, roles: { [auditorA]: 25, [auditorB]: 1 },
+  })), true, 'non-default owner changes count as wired');
+  // Revoked auditor after revocationNonce > 0 is satisfied without re-approving:
+  assert.equal(m005Wired('http://127.0.0.1:0', base, makeReader({
+    ...complete, revocationNonce: 1, roles: { [auditorA]: 0, [auditorB]: 17 },
+  })), true, 'revocationNonce > 0 treats bootstrap auditors as satisfied');
+  // Requested contract defaults need no transaction:
+  assert.equal(m005Wired('http://127.0.0.1:0', m005Checkpoint({
+    registryGraceSeconds: 0, rewardsClaimDelayEpochs: 1,
+  }), makeReader({ ...complete, registryGrace: 0, claimDelay: 1 })), true);
+});
+
+/** A mocked chain for `m005.observe`: the test sets what it reads back through `state`. Any command but git and cast fails. */
+async function m005ObserveFixture(t) {
+  const directory = await mkdtemp(path.join(tmpdir(), 'antseed-m005-observe-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const envKeys = [
+    'VERIFICATION_OWNER', 'KBF_V2_SHARE_BPS', 'V2_REWARDS_START_EPOCH', 'VERIFICATION_REGISTRY_GRACE_SECONDS',
+    'VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS', 'V2_AUDITORS', 'V2_AUDITOR_ROLE_MASK',
+    'KBF_SLOT_ENABLED', 'KBF_SLOT_MIN_SELLER_CAP_BPS', 'KBF_SLOT_MIN_BUYER_CAP_BPS',
+    'KBF_SLOT_MAX_SELLER_BONUS_BPS', 'KBF_SLOT_MAX_BUYER_BONUS_BPS', 'KBF_SLOT_CAN_REVOKE_BONUSES',
+  ];
+  for (const key of envKeys) {
+    const original = process.env[key];
+    delete process.env[key];
+    t.after(() => {
+      if (original === undefined) delete process.env[key];
+      else process.env[key] = original;
+    });
+  }
+
+  const M005_ARTIFACTS = [
+    'AntseedAuditorRoster', 'AntseedVerificationRegistry', 'AntseedVerificationRewards', 'AntseedKbfAuditsV2',
+  ];
+  const artifactsRoot = path.join(CONTRACTS_ROOT, 'out');
+  const artifactFiles = new Map(M005_ARTIFACTS.map((name) => [
+    path.join(artifactsRoot, `${name}.sol`), path.join(artifactsRoot, `${name}.sol`, `${name}.json`),
+  ]));
+  const realReadFile = fsPromises.readFile;
+  const realReaddir = fsPromises.readdir;
+  t.mock.method(fsPromises, 'readFile', async (file, ...args) => {
+    if ([...artifactFiles.values()].includes(file)) {
+      return JSON.stringify({ deployedBytecode: { object: '0x01', immutableReferences: {} } });
+    }
+    return realReadFile(file, ...args);
+  });
+  t.mock.method(fsPromises, 'readdir', async (dir, ...args) => {
+    if (dir === artifactsRoot) return M005_ARTIFACTS.map((name) => ({ name: `${name}.sol`, isDirectory: () => true }));
+    if (artifactFiles.has(dir)) return [path.basename(artifactFiles.get(dir))];
+    return realReaddir(dir, ...args);
+  });
+
+  const baseCanonical = (chainId) => ({
+    chainId,
+    contracts: {
+      registry: { address: ADDRESS.registry }, identityRegistry: { address: ADDRESS.channels },
+      sellerPools: { address: ADDRESS.sellerRewardsPool }, usageAccounting: { address: ADDRESS.usageAccounting },
+      pointsPolicyRegistry: { address: ADDRESS.pointsPolicyRegistry }, emissionsGate: { address: M003.gate },
+    },
+  });
+  const makeContext = (chainId, name) => {
+    const canonical = baseCanonical(chainId);
+    return {
+      network: chainId === 8453 ? 'base-mainnet' : 'base-sepolia',
+      rpcUrl: 'http://127.0.0.1:0', canonical, expected: m005.expectedState(canonical),
+      outputRoot: directory, checkpointFile: path.join(directory, `${name}.json`),
+      receiptDirectory: path.join(directory, `receipts-${name}`), forkTest: true,
+    };
+  };
+
+  const state = {
+    chainId: 8453,
+    deployed: false,
+    kbfShare: 10000,
+    kbfStart: M005_REWARDS_OFF,
+    registryGrace: 0,
+    claimDelay: 1,
+    revocationNonce: 0,
+    auditorRole: 0,
+    /** Replies that replace the defaults, by `<address> <signature>`. */
+    replies: {},
+  };
+  const addrOrder = M005_DEPLOYMENTS.map(([, field]) => M005_ADDRESSES[field]);
+  t.mock.method(childProcess, 'spawnSync', (command, args) => {
+    if (command === 'git') return { status: 0, stdout: 'b'.repeat(40), stderr: '' };
+    assert.equal(command, 'cast');
+    if (args[0] === 'chain-id') return { status: 0, stdout: String(state.chainId), stderr: '' };
+    if (args[0] === 'nonce') return { status: 0, stdout: state.deployed ? '44' : '40', stderr: '' };
+    if (args[0] === 'compute-address') {
+      const nonce = Number(args[args.indexOf('--nonce') + 1]);
+      return { status: 0, stdout: addrOrder[nonce - 40], stderr: '' };
+    }
+    if (args[0] === 'code') {
+      const isNew = addrOrder.includes(args[1]);
+      return { status: 0, stdout: !isNew || state.deployed ? '0x01' : '0x', stderr: '' };
+    }
+    if (args[0] === 'call') {
+      const [, address, signature, ...callArgs] = args;
+      const replies = {
+        'identityRegistry()(address)': ADDRESS.channels,
+        'emissions()(address)': ADDRESS.usageAccounting,
+        'sellerPools()(address)': ADDRESS.sellerRewardsPool,
+        'pointsPolicy()(address)': ADDRESS.pointsPolicyRegistry,
+        'emissionsGate()(address)': M003.gate,
+        'owner()(address)': ADDRESS.ants,
+        'pendingOwner()(address)': M004_ZERO,
+        'minterId()(bytes32)': V2_MINTER_ID,
+        'verificationRegistry()(address)': M005_ADDRESSES.verificationRegistryAddress,
+        'auditorRegistry()(address)': M005_ADDRESSES.auditorRosterAddress,
+        'rewards()(address)': M005_ADDRESSES.verificationRewardsAddress,
+      };
+      const changed = state.replies[`${address} ${signature}`];
+      if (changed !== undefined) return { status: 0, stdout: changed, stderr: '' };
+      if (Object.hasOwn(replies, signature)) return { status: 0, stdout: replies[signature], stderr: '' };
+      if (signature === 'moduleSlotPlusOne(address)(uint8)') {
+        return { status: 0, stdout: callArgs[0] === M005_ADDRESSES.kbfAuditsV2Address ? '1' : '0', stderr: '' };
+      }
+      if (signature === 'auditConfig(address)((bool,bool,uint32,uint64))') {
+        return { status: 0, stdout: `(true, true, 100, ${state.kbfStart})`, stderr: '' };
+      }
+      if (signature.startsWith('auditShareBps')) return { status: 0, stdout: String(state.kbfShare), stderr: '' };
+      if (signature === 'graceSeconds()(uint32)' && address === M005_ADDRESSES.verificationRegistryAddress) {
+        return { status: 0, stdout: String(state.registryGrace), stderr: '' };
+      }
+      if (signature === 'claimDelayEpochs()(uint8)') return { status: 0, stdout: String(state.claimDelay), stderr: '' };
+      if (signature === 'revocationNonce()(uint256)') return { status: 0, stdout: String(state.revocationNonce), stderr: '' };
+      if (signature === 'roles(address)(uint32)') return { status: 0, stdout: String(state.auditorRole), stderr: '' };
+      assert.fail(`unexpected call ${address} ${signature}`);
+    }
+    assert.fail(`unexpected command ${command} ${args}`);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  return { directory, envKeys, makeContext, state };
+}
+
+test('M005 observe checkpoints optional wiring and stays ready until it is applied', async (t) => {
+  const { envKeys, makeContext, state } = await m005ObserveFixture(t);
+  const auditorA = '0x0000000000000000000000000000000000000a01';
+
+  // 1. A first run without optional wiring records only the KBF share, on either network.
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  state.chainId = 84532;
+  const plain = await m005.observe(makeContext(84532, 'sepolia'));
+  assert.equal(plain.state, 'ready');
+  assert.equal(plain.deployment.checkpoint.kbfShareBps, 10000);
+  assert.equal(plain.deployment.checkpoint.deploymentNonce, 40);
+  assert.equal(Object.hasOwn(plain.deployment.checkpoint, 'rewardsStartEpoch'), false, 'left to the script');
+  state.chainId = 8453;
+
+  // 2. A first run with optional wiring persists every field and binds it into environment().
+  process.env.V2_REWARDS_START_EPOCH = '5';
+  process.env.VERIFICATION_REGISTRY_GRACE_SECONDS = '3600';
+  process.env.VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS = '2';
+  process.env.V2_AUDITORS = auditorA;
+  process.env.V2_AUDITOR_ROLE_MASK = '17';
+
+  const optCtx = makeContext(8453, 'optional-wiring');
+  const first = await m005.observe(optCtx);
+  assert.equal(first.state, 'ready');
+  assert.equal(first.deployment.checkpoint.rewardsStartEpoch, 5);
+  assert.equal(first.deployment.checkpoint.registryGraceSeconds, 3600);
+  assert.equal(first.deployment.checkpoint.rewardsClaimDelayEpochs, 2);
+  assert.deepEqual(first.deployment.checkpoint.auditors, [auditorA]);
+  assert.equal(first.deployment.checkpoint.auditorRoleMask, 17);
+
+  // Environment binds checkpointed optional wiring even if env/extra differ.
+  const bound = m005.environment(optCtx, first, { verificationOwner: ADDRESS.ants }, {
+    V2_REWARDS_START_EPOCH: '99', V2_AUDITORS: ADDRESS.registry,
+  });
+  assert.equal(bound.V2_REWARDS_START_EPOCH, '5');
+  assert.equal(bound.VERIFICATION_REGISTRY_GRACE_SECONDS, '3600');
+  assert.equal(bound.VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS, '2');
+  assert.equal(bound.V2_AUDITORS, auditorA);
+  assert.equal(bound.V2_AUDITOR_ROLE_MASK, '17');
+
+  // 3. An interrupted broadcast: all 4 contracts deployed, slot and share set, optional wiring still pending.
+  const partialCheckpoint = {
+    ...m005Checkpoint({
+      rewardsStartEpoch: 5, registryGraceSeconds: 3600,
+      rewardsClaimDelayEpochs: 2, auditors: [auditorA], auditorRoleMask: 17,
+    }),
+  };
+  await writeJsonAtomic(optCtx.checkpointFile, partialCheckpoint);
+  state.deployed = true;
+  // Clear ambient optional env vars to prove resume reads them from the checkpoint.
+  for (const key of envKeys) delete process.env[key];
+  assert.equal((await m005.observe(optCtx)).state, 'ready', 'stays ready while optional rewards/timing/auditors are pending');
+
+  // Applying rewards start + timing still leaves auditors pending -> still ready.
+  state.kbfStart = '5';
+  state.registryGrace = 3600;
+  state.claimDelay = 2;
+  assert.equal((await m005.observe(optCtx)).state, 'ready', 'stays ready while auditor bootstrap is pending');
+
+  // Applying auditor role completes wiring -> active.
+  state.auditorRole = 17;
+  assert.equal((await m005.observe(optCtx)).state, 'active', 'active once all requested optional wiring is applied');
+
+  // Conflicting optional wiring on resume is rejected.
+  process.env.V2_REWARDS_START_EPOCH = '9';
+  await assert.rejects(m005.observe(optCtx), /optional wiring differs/);
+});
+
+const M005_KBF_SLOT_ENV = {
+  KBF_SLOT_ENABLED: 'false', KBF_SLOT_MIN_SELLER_CAP_BPS: '0', KBF_SLOT_MIN_BUYER_CAP_BPS: '500',
+  KBF_SLOT_MAX_SELLER_BONUS_BPS: '1500', KBF_SLOT_MAX_BUYER_BONUS_BPS: '10000', KBF_SLOT_CAN_REVOKE_BONUSES: 'true',
+};
+const M005_KBF_SLOT_SETTINGS = {
+  kbfSlotEnabled: false, kbfSlotMinSellerCapBps: 0, kbfSlotMinBuyerCapBps: 500,
+  kbfSlotMaxSellerBonusBps: 1500, kbfSlotMaxBuyerBonusBps: 10000, kbfSlotCanRevokeBonuses: true,
+};
+
+test('M005 takes KBF slot guardrails as true or false and 0 to 10000 bps', () => {
+  assert.deepEqual(parseM005OptionalWiring(M005_KBF_SLOT_ENV), M005_KBF_SLOT_SETTINGS);
+  assert.deepEqual(parseM005OptionalWiring({ KBF_SLOT_ENABLED: ' ', KBF_SLOT_MAX_SELLER_BONUS_BPS: '' }), {}, 'empty is unset');
+  for (const name of Object.keys(M005_KBF_SLOT_ENV)) {
+    const isBps = name.endsWith('_BPS');
+    for (const value of isBps ? ['10001', '-1', '1.5', 'true'] : ['1', '0', 'yes', 'TRUE']) {
+      assert.throws(() => parseM005OptionalWiring({ [name]: value }), new RegExp(`${name} must be`), `${name}=${value}`);
+    }
+  }
+});
+
+test('M005 keeps the first run\'s KBF slot guardrails on resume and refuses others', async (t) => {
+  const { envKeys, makeContext, state } = await m005ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  process.env.KBF_SLOT_MAX_SELLER_BONUS_BPS = '10001';
+  await assert.rejects(m005.observe(makeContext(8453, 'bad-slot')), /KBF_SLOT_MAX_SELLER_BONUS_BPS must be an integer from 0 to 10000/);
+
+  Object.assign(process.env, M005_KBF_SLOT_ENV);
+  const context = makeContext(8453, 'slot');
+  const first = await m005.observe(context);
+  const saved = first.deployment.checkpoint;
+  for (const [field, value] of Object.entries(M005_KBF_SLOT_SETTINGS)) assert.equal(saved[field], value, field);
+
+  // The broadcast stopped after the four creates, before the slot was set.
+  await writeJsonAtomic(context.checkpointFile, m005Checkpoint(M005_KBF_SLOT_SETTINGS));
+  state.deployed = true;
+  for (const key of envKeys) delete process.env[key];
+  const resumed = await m005.observe(context);
+  assert.equal(resumed.state, 'ready');
+  const signers = { verificationOwner: ADDRESS.ants };
+  const bound = m005.environment(context, resumed, signers, { KBF_SLOT_ENABLED: 'true' });
+  for (const [name, value] of Object.entries(M005_KBF_SLOT_ENV)) assert.equal(bound[name], value, `${name} from the checkpoint`);
+
+  // The same values again are fine; each changed one is refused.
+  Object.assign(process.env, M005_KBF_SLOT_ENV);
+  assert.equal((await m005.observe(context)).state, 'ready');
+  for (const name of Object.keys(M005_KBF_SLOT_ENV)) {
+    process.env[name] = name.endsWith('_BPS') ? '7' : String(M005_KBF_SLOT_ENV[name] !== 'true');
+    await assert.rejects(m005.observe(context), /optional wiring differs/, name);
+    process.env[name] = M005_KBF_SLOT_ENV[name];
+  }
+
+  // A first run without them records none: a resume cannot add one, and the script keeps its own defaults.
+  for (const key of envKeys) delete process.env[key];
+  const plain = makeContext(8453, 'plain-slot');
+  await writeJsonAtomic(plain.checkpointFile, m005Checkpoint());
+  const observed = await m005.observe(plain);
+  const unbound = m005.environment(plain, observed, signers, { KBF_SLOT_ENABLED: 'false' });
+  for (const name of Object.keys(M005_KBF_SLOT_ENV)) assert.equal(Object.hasOwn(unbound, name), false, name);
+  process.env.KBF_SLOT_ENABLED = 'false';
+  await assert.rejects(m005.observe(plain), /optional wiring differs/);
+});
+
+test('M005 stays active once recorded, whatever its owner hands over or swaps, and still checks what cannot change', async (t) => {
+  const { directory, makeContext, state } = await m005ObserveFixture(t);
+  const kbf = M005_ADDRESSES.kbfAuditsV2Address;
+  const changes = {
+    owner: Object.values(M005_ADDRESSES).map((address) => [`${address} owner()(address)`, ADDRESS.registry]),
+    pendingOwner: Object.values(M005_ADDRESSES).map((address) => [`${address} pendingOwner()(address)`, ADDRESS.registry]),
+    auditorRegistry: [[`${kbf} auditorRegistry()(address)`, ADDRESS.channels]],
+    verificationRegistry: [[`${kbf} verificationRegistry()(address)`, ADDRESS.channels]],
+  };
+  const context = makeContext(8453, 'handed-over');
+  await writeJsonAtomic(context.checkpointFile, m005Checkpoint());
+  Object.assign(state, { deployed: true, kbfStart: '5' });
+
+  // While the deployment is not recorded, each of them stops it.
+  for (const [name, replies] of Object.entries(changes)) {
+    state.replies = Object.fromEntries(replies);
+    await assert.rejects(m005.observe(context), /wiring or ownership mismatch/, name);
+  }
+  state.replies = {};
+  assert.equal(await m005.finalize(context, await m005.observe(context), 'broadcast'), true);
+
+  for (const [name, replies] of Object.entries(changes)) {
+    state.replies = Object.fromEntries(replies);
+    assert.equal((await m005.observe(context)).state, 'active', name);
+  }
+  // All at once, with the new owner in the environment, from a checkout without the checkpoint. Nothing is
+  // sent: the fixture fails on any forge command.
+  state.replies = Object.fromEntries(Object.values(changes).flat());
+  process.env.VERIFICATION_OWNER = ADDRESS.registry;
+  const rerun = makeContext(8453, 'handed-over-rerun');
+  rerun.canonical = JSON.parse(await readFile(path.join(directory, 'base-mainnet', 'current.json'), 'utf8'));
+  assert.equal((await executePhases(m005, { mode: 'broadcast', signers: {} }, {}, rerun)).state, 'active');
+
+  const { auditorRosterAddress: roster, verificationRegistryAddress: registry, verificationRewardsAddress: rewards } = M005_ADDRESSES;
+  for (const read of [
+    `${roster} emissionsGate()(address)`, `${registry} emissionsGate()(address)`, `${registry} sellerPools()(address)`,
+    `${rewards} emissionsGate()(address)`, `${rewards} verificationRegistry()(address)`, `${rewards} minterId()(bytes32)`,
+    `${kbf} emissionsGate()(address)`, `${kbf} rewards()(address)`, `${kbf} sellerPools()(address)`,
+    `${kbf} identityRegistry()(address)`,
+  ]) {
+    state.replies = { [read]: ADDRESS.ants };
+    await assert.rejects(m005.observe(context), /wiring or ownership mismatch/, read);
+  }
+  state.replies = {};
+  state.deployed = false;
+  await assert.rejects(m005.observe(context), /M005 deployment is missing/);
+});
+
+test('M005 never redoes its wiring once recorded: a zeroed share and rewards turned off stay as the owner set them', async (t) => {
+  const { directory, makeContext, state } = await m005ObserveFixture(t);
+  const rewardsOff = state.kbfStart;
+  const checkpoint = m005Checkpoint({ rewardsStartEpoch: 5 });
+  const context = makeContext(8453, 'recorded');
+  await writeJsonAtomic(context.checkpointFile, checkpoint);
+  state.deployed = true;
+
+  // Before the history record, the same values mean an interrupted broadcast.
+  Object.assign(state, { kbfShare: 0, kbfStart: '5' });
+  assert.equal((await m005.observe(context)).state, 'ready', 'zero share, not recorded');
+  Object.assign(state, { kbfShare: 10000, kbfStart: rewardsOff });
+  assert.equal((await m005.observe(context)).state, 'ready', 'rewards off, not recorded');
+
+  Object.assign(state, { kbfStart: '5' });
+  const completed = await m005.observe(context);
+  assert.equal(completed.state, 'active');
+  assert.equal(await m005.finalize(context, completed, 'broadcast'), true);
+  assert.equal(await historyRecordExists(context, M005_RELEASE), true);
+
+  Object.assign(state, { kbfShare: 0, kbfStart: rewardsOff });
+  assert.equal((await m005.observe(context)).state, 'active', 'recorded');
+
+  // A rerun from another checkout (no checkpoint) sends nothing: the fixture fails on any forge command.
+  const rerun = makeContext(8453, 'rerun');
+  rerun.canonical = JSON.parse(await readFile(path.join(directory, 'base-mainnet', 'current.json'), 'utf8'));
+  const result = await executePhases(m005, { mode: 'broadcast', signers: {} }, {}, rerun);
+  assert.equal(result.state, 'active');
+  assert.deepEqual(result.deployment.checkpoint.transactions, checkpoint.transactions);
+
+  // A record of other contracts is never taken for this deployment.
+  const historyPath = path.join(directory, 'base-mainnet', 'history', `${M005_RELEASE}.json`);
+  const other = m005Checkpoint({ kbfAuditsV2Address: ADDRESS.channels });
+  await writeJsonAtomic(historyPath, m005ActivationRecords(context, other).record);
+  await assert.rejects(m005.observe(context), /M005 history address mismatch/);
 });

@@ -1,74 +1,50 @@
 /**
- * Seller model-verification results per pool. The verification points policy scales every
- * settlement's seller and buyer points by one multiplier from the seller agent's live SAME
- * and DIFF verdicts, and pool rewards follow those points, so a pool's APR moves with them.
+ * Seller model-verification results per pool. The verification registry scales every settlement's
+ * seller and buyer points, and pool rewards follow those points, so a pool's APR moves with them.
  *
- * Verdict counts come from one cached Antscan read for every provider; the policy's two
- * rates are read on-chain at most once an hour, inside a multicall the pools view already runs.
+ * Verdict counts come from one cached Antscan read for every provider. The multiplier is the
+ * registry's `agentMultipliers(agentId).sellerBps`, every enabled module's live effect combined,
+ * shown while `policyActive` is true. Those reads go in one multicall per view load.
  */
 
 import { Interface } from 'ethers';
-import { getChainConfig, verificationPointsMultiplierBps, type VerificationPointsRates } from '@antseed/node';
+import { multicallRead, VERIFICATION_REGISTRY_ABI, type MulticallRequest } from '@antseed/node/payments';
 import type { AntsContext } from './context.js';
 import type { PoolVerification, PoolView } from '../api-types.js';
 import type { IndexedVerifications } from './indexer.js';
 
-export const VERIFICATION_POLICY_IFACE = new Interface([
-  'function bonusBps() view returns (uint256)',
-  'function penaltyBps() view returns (uint256)',
-]);
+const REGISTRY_IFACE = new Interface(VERIFICATION_REGISTRY_ABI);
 
-/** How long the policy rates stay cached; they change only by an owner transaction. */
-export const RATES_TTL_MS = 60 * 60_000;
-
-export type VerificationRates = VerificationPointsRates;
-
-/** The policy multiplier in bps, exactly as `AntseedVerificationPointsPolicy.points` computes it. */
-export function pointsMultiplierBps(sameCount: number, diffCount: number, rates: VerificationRates): number {
-  return verificationPointsMultiplierBps(sameCount, diffCount, rates);
+/** The verification registry's seller multipliers for one view load. */
+export interface V2Multipliers {
+  /** Whether settlements apply the multipliers now; false is the registry's shadow mode. */
+  policyActive: boolean;
+  /** Seller multiplier in bps by agent id; an agent whose read failed is left out. */
+  agents: Map<number, number>;
 }
 
 /**
- * The verification points policy for this chain: the configured address, else the built-in one
- * when this config uses the built-in usage accounting the policy is bound to (hosts that list
- * contract fields one by one may not pass the policy through yet).
+ * `policyActive()` and `agentMultipliers(agentId)` for every agent, in one multicall; null when the
+ * registry is not configured or the read fails.
  */
-export function verificationPolicyAddress(ctx: AntsContext): string | null {
-  if (ctx.chain.verificationPointsPolicyAddress) return ctx.chain.verificationPointsPolicyAddress;
-  const builtIn = getChainConfig(ctx.chain.chainId);
-  const accounting = ctx.chain.usageAccountingAddress?.toLowerCase();
-  return builtIn.chainId === ctx.chain.chainId && builtIn.evmChainId === ctx.chain.evmChainId
-    && !!accounting && accounting === builtIn.usageAccountingAddress?.toLowerCase()
-    ? builtIn.verificationPointsPolicyAddress ?? null : null;
-}
-
-const rateCache = new WeakMap<AntsContext, { address: string; at: number; rates: VerificationRates | null }>();
-
-/** The last policy rates read for this chain; null when never read, unreadable, or no policy is configured. */
-export function verificationRates(ctx: AntsContext): VerificationRates | null {
-  const address = verificationPolicyAddress(ctx)?.toLowerCase();
-  const entry = rateCache.get(ctx);
-  return address && entry?.address === address ? entry.rates : null;
-}
-
-/**
- * Claim the hourly `bonusBps()` / `penaltyBps()` read. Returns null while the cached rates are
- * fresh (or another view already claimed the read), otherwise a callback taking the two batched
- * results (null = failed). The claim keeps earlier rates visible until the read lands, and the
- * cache lives outside the context memos so refreshes after a transaction do not re-read.
- */
-export function claimVerificationRatesRead(ctx: AntsContext, now = Date.now()): ((bonus: unknown[] | null, penalty: unknown[] | null) => void) | null {
-  const address = verificationPolicyAddress(ctx)?.toLowerCase();
-  if (!address) return null;
-  const entry = rateCache.get(ctx);
-  if (entry && entry.address === address && now - entry.at < RATES_TTL_MS) return null;
-  const claim = { address, at: now, rates: entry?.address === address ? entry.rates : null };
-  rateCache.set(ctx, claim);
-  return (bonus, penalty) => {
-    const b = bonus?.[0], p = penalty?.[0];
-    if (rateCache.get(ctx) !== claim) return;
-    claim.rates = typeof b === 'bigint' && typeof p === 'bigint' ? { bonusBps: b, penaltyBps: p } : claim.rates;
-  };
+export async function loadV2Multipliers(ctx: AntsContext, agentIds: readonly number[]): Promise<V2Multipliers | null> {
+  const target = ctx.chain.verificationRegistryAddress;
+  if (!target) return null;
+  const ids = [...new Set(agentIds.filter(id => Number.isSafeInteger(id) && id > 0))];
+  const requests: MulticallRequest[] = [
+    { target, iface: REGISTRY_IFACE, method: 'policyActive', args: [] },
+    ...ids.map(id => ({ target, iface: REGISTRY_IFACE, method: 'agentMultipliers', args: [id] })),
+  ];
+  let results: Array<unknown[] | null>;
+  try { results = await multicallRead(ctx.requirePools().provider, requests); } catch { return null; }
+  const policyActive = results[0]?.[0];
+  if (typeof policyActive !== 'boolean') return null;
+  const agents = new Map<number, number>();
+  ids.forEach((id, index) => {
+    const sellerBps = results[index + 1]?.[0];
+    if (sellerBps !== undefined) agents.set(id, Number(sellerBps));
+  });
+  return { policyActive, agents };
 }
 
 /** Antscan's page for one service of one agent. */
@@ -80,7 +56,7 @@ export function verificationServiceUrl(baseUrl: string, agentId: number, service
 export function poolVerification(
   agentId: number,
   verifications: IndexedVerifications,
-  rates: VerificationRates | null,
+  v2: V2Multipliers | null,
 ): PoolVerification | undefined {
   const provider = verifications.providers.get(agentId);
   if (!provider || (provider.sameCount === 0 && provider.diffCount === 0)) return undefined;
@@ -91,17 +67,17 @@ export function poolVerification(
   return {
     sameCount: provider.sameCount,
     diffCount: provider.diffCount,
-    pointsMultiplierBps: rates ? pointsMultiplierBps(provider.sameCount, provider.diffCount, rates) : null,
+    pointsMultiplierBps: v2?.policyActive ? v2.agents.get(agentId) ?? null : null,
     sameServices: provider.services.filter(service => service.verdict === 'SAME').map(link),
     diffServices: provider.services.filter(service => service.verdict === 'DIFF').map(link),
   };
 }
 
 /** Set `verification` on each view; a missing or failed Antscan read leaves the views untouched. */
-export function attachVerification(views: PoolView[], verifications: IndexedVerifications | null, rates: VerificationRates | null): void {
+export function attachVerification(views: PoolView[], verifications: IndexedVerifications | null, v2: V2Multipliers | null): void {
   if (!verifications) return;
   for (const view of views) {
-    const verification = poolVerification(view.agentId, verifications, rates);
+    const verification = poolVerification(view.agentId, verifications, v2);
     if (verification) view.verification = verification;
     else delete view.verification;
   }
