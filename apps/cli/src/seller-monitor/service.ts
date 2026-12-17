@@ -68,9 +68,9 @@ export class SellerMonitor {
   constructor(private readonly _options: SellerMonitorOptions) {
     this._env = _options.env ?? process.env
     this._checks = _options.verificationChecks ?? new VerificationChecks()
-    const load = _options.network ?? (() => {
-      const { dataDir, configPath } = this.seller()
-      return sellerOnlyNetworkLoader({ dataDir, configPath })()
+    const load = _options.network ?? (async () => {
+      const { peerId, dataDir, configPath } = await this._me()
+      return sellerOnlyNetworkLoader({ dataDir, configPath, peerId })()
     })
     this._network = new BackgroundValue(load, { ttlMs: NETWORK_SNAPSHOT_TTL_MS })
   }

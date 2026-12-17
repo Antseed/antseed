@@ -193,7 +193,7 @@ export function trustOfRow(row: PeerRow | undefined): SellerTrust | null {
 
 /** A plain next step for each part with room to grow, biggest gain first. */
 export function trustSteps(trust: SellerTrust | null): SellerReputation['steps'] {
-  if (!trust) return [{ part: 'standing', text: 'Buyers have no trust score for this seller yet. It appears once the seller is discovered and its on-chain data is read; a seller pool with stake and paid requests build it.' }]
+  if (!trust) return [{ part: 'standing', text: 'There is no trust score to show for this seller yet. It appears once the seller is discovered and its on-chain data is read; a seller pool with stake and paid requests build it.' }]
   if (trust.washFlagged) return [{ part: 'wash', text: 'The wash-trading registry flags this seller, so its trust score is 0 whatever else it has. Only genuine, independent buyers count.' }]
   const steps: Array<SellerReputation['steps'][number] & { gain: number }> = []
   const room = (part: { score: number; max: number } | null, max: number) => max - (part?.score ?? 0)

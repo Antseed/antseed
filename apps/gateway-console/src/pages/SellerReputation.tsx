@@ -52,7 +52,9 @@ function TrustTiles({ data }: { data: Reputation }) {
     return (
       <Panel title="Trust score">
         <EmptyState title={data.network.refreshedAt ? 'No score yet' : 'Loading'}
-          body={data.network.refreshedAt ? 'Buyers have not scored this seller: it was not found on the network, or nothing about it is on-chain yet.' : 'The score appears once the network snapshot is in.'} />
+          body={!data.network.refreshedAt ? 'The score appears once the network snapshot is in.'
+            : data.found ? 'This seller is on the network, but no on-chain data was read for it.'
+              : 'This seller was not found on the network this time. Check that it is running and reachable from outside, then refresh.'} />
       </Panel>
     )
   }
