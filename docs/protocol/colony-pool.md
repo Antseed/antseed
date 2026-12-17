@@ -433,6 +433,10 @@ seal under its response key.
   from workers whose latest valid attestation names that checkpoint with that
   digest (`models` in the attestation), so a worker that stops attesting it,
   or attests other files, stops getting the service at its next attestation.
+  When every service the pool sells is pinned with a digest, the pool also
+  refuses a worker at `hello` (close 4003) unless it sends a valid
+  attestation: one that can't attest could never be routed a service. A Mac
+  without a model yet still attests, and joins to learn the pins.
   The digest is SHA-256 over the lines `shasum -a 256` prints for every file
   in the snapshot directory, sorted bytewise (`modelFilesDigest`):
 

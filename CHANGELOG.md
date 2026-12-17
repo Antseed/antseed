@@ -53,6 +53,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Website: the March 2026 blog post on private AI infrastructure no longer calls Antseed censorship-resistant, a claim Antseed does not make.
 - Website: the /coding hero and FAQ and the /agents lead and description say the best available price, replacing price superlatives the rules ban.
+- Colony pool: when every service in `COLONY_POOL_MODELS` is pinned with a files digest (`#<sha256>`), the pool refuses workers that join without a valid attestation, such as a Node.js worker, instead of listing them online with no requests.
 
 ### Fixed
 
