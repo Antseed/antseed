@@ -31,7 +31,7 @@ import { assertProfilePlatform, MAINNET_PROFILE, prepareMainnetProfile, profileD
 import { cleanupShare, findNoVncDir, funnelEnabled, parseTailscaleStatus } from './lib/share.mjs';
 import { cliEntry } from './lib/cli-node.mjs';
 import { DEFAULT_START_TIMEOUT_SECONDS, reattachDecision, resolveIdleMinutes, startHeartbeat, startingDecision } from './lib/watchdog.mjs';
-import { assertScenarioSupported, assertUpstreamReusable, chooseMode, chooseTarget, normalizeTopology, requestedMode, requestedUpstream, topologyDifferences, topologyFingerprint, topologySummary, validateScenarioModule } from './lib/topology.mjs';
+import { assertScenarioSupported, assertUpstreamReusable, chooseMode, chooseTarget, effectiveManifestTopology, normalizeTopology, requestedMode, requestedUpstream, topologyDifferences, topologyFingerprint, topologySummary, validateScenarioModule } from './lib/topology.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '../..');
@@ -395,8 +395,9 @@ async function prepareRun(options, ctx, report) {
   // Same overrides as `up`; a fork block the run does not pin is whatever the running testbench forked at.
   const block = options.block ?? scenario.topology?.chain?.block ?? before.manifest.topology.chain?.block;
   const wanted = normalizeTopology(scenario.topology ?? {}, source.cleaned, { mode, contracts: options.contracts, depositUsdc: options.depositUsdc, block, trees: otherTrees(trees, ctx.worktree) });
-  if (topologyFingerprint(wanted) !== topologyFingerprint(before.manifest.topology)) {
-    throw new Error(`Running testbench topology (${topologySummary(before.manifest.topology)}) does not match scenario ${scenario.name} (${topologySummary(wanted)}); differs in ${topologyDifferences(wanted, before.manifest.topology).join(', ')}; run pnpm testbench down first or use --slot`);
+  const runningTopology = effectiveManifestTopology(before.manifest);
+  if (topologyFingerprint(wanted) !== topologyFingerprint(runningTopology)) {
+    throw new Error(`Running testbench topology (${topologySummary(runningTopology)}) does not match scenario ${scenario.name} (${topologySummary(wanted)}); differs in ${topologyDifferences(wanted, runningTopology).join(', ')}; run pnpm testbench down first or use --slot`);
   }
   warnSeedIgnored(options, before.manifest);
   return { scenario, target, mode, manifest: before.manifest, startedHere: false };

@@ -359,6 +359,24 @@ export function topologyFingerprint(normalized) {
   return `${topologySummary(normalized)}@${createHash('sha256').update(stableStringify(reuseKey(normalized))).digest('hex').slice(0, 16)}`;
 }
 
+/**
+ * Effective topology of a running testbench for reuse checks: overlays the buyer video limits
+ * applied at the buyer's most recent successful startup (`manifest.effectiveBuyerLimits`) onto
+ * `manifest.topology` without mutating the recorded startup topology.
+ */
+export function effectiveManifestTopology(manifest) {
+  const topology = manifest?.topology;
+  const limits = manifest?.effectiveBuyerLimits;
+  if (!topology || !limits || typeof limits !== 'object') return topology;
+  const buyer = { ...topology.buyer };
+  for (const key of ['maxVideoDownloadBytes', 'maxVideoDownloads']) {
+    if (!Object.hasOwn(limits, key)) continue;
+    if (limits[key] === null || limits[key] === undefined) delete buyer[key];
+    else buyer[key] = limits[key];
+  }
+  return { ...topology, buyer };
+}
+
 /** Dotted paths of the settings that differ between two normalized topologies, for the reuse refusal (at most `limit`). */
 export function topologyDifferences(a, b, limit = 6) {
   const out = [];

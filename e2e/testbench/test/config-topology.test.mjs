@@ -6,7 +6,7 @@ import { after, describe, it } from 'node:test';
 import { assertNoInlineSecrets, bindUpstream, configHash, DEFAULT_SOURCE_CONFIG, listModels, loadSourceConfig, repriceProviders, resolveConfigSource, sanitizeConfig, workspacePluginDirs } from '../lib/config.mjs';
 import { pathToFileURL } from 'node:url';
 import { scenarioFile, scenarioFiles } from '../lib/scenarios.mjs';
-import { assertScenarioSupported, assertUpstreamReusable, buyerRoutingPreferences, chooseMode, chooseTarget, isValidVideoDownloadBytes, isValidVideoDownloadCount, MAX_SELLERS, normalizeMockVideo, normalizeTopology, requestedMode, requestedUpstream, topologyDifferences, topologyFingerprint, topologySummary, validateScenarioModule, VIDEO_DOWNLOAD_HARD_MAX_BYTES, VIDEO_MOCK_MAX_DURATION_MS } from '../lib/topology.mjs';
+import { assertScenarioSupported, assertUpstreamReusable, buyerRoutingPreferences, chooseMode, chooseTarget, effectiveManifestTopology, isValidVideoDownloadBytes, isValidVideoDownloadCount, MAX_SELLERS, normalizeMockVideo, normalizeTopology, requestedMode, requestedUpstream, topologyDifferences, topologyFingerprint, topologySummary, validateScenarioModule, VIDEO_DOWNLOAD_HARD_MAX_BYTES, VIDEO_MOCK_MAX_DURATION_MS } from '../lib/topology.mjs';
 
 const tmp = await mkdtemp(join(tmpdir(), 'testbench-config-'));
 after(() => rm(tmp, { recursive: true, force: true }));
@@ -288,6 +288,18 @@ describe('topology', () => {
         { providers: { c: { plugin: '@antseed/provider-openai' } } },
       ],
     }), ['provider-venice-video', undefined, 'provider-openai']);
+
+    // effectiveManifestTopology overlays applied buyer video limits without mutating the startup topology.
+    const manifestWithRaised = {
+      topology: configured,
+      effectiveBuyerLimits: { maxVideoDownloadBytes: 8 * 1024 * 1024, maxVideoDownloads: null },
+    };
+    const effective = effectiveManifestTopology(manifestWithRaised);
+    assert.equal(effective.buyer.maxVideoDownloadBytes, 8 * 1024 * 1024);
+    assert.equal(Object.hasOwn(effective.buyer, 'maxVideoDownloads'), false);
+    assert.equal(configured.buyer.maxVideoDownloadBytes, 4 * 1024 * 1024, 'startup topology stays untouched');
+    assert.equal(configured.buyer.maxVideoDownloads, 2);
+    assert.equal(effectiveManifestTopology({ topology: plain }), plain);
   });
 
   it('buyer routing keeps config prefs but forces trust 0 and only our sellers', () => {

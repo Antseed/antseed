@@ -25,7 +25,7 @@ export async function run(tb) {
   const {
     deposit,
     signed,
-    createVideo,
+    createQueuedVideo,
     retrieveVideo,
     waitForNewOneOffChannel,
     waitForChannelClosed,
@@ -44,13 +44,7 @@ export async function run(tb) {
     omitContentLength: false,
     cutAfterBytes: null,
   });
-  const createA = await createVideo('5s', 'failing short job');
-  const queueIdA = createA.json?.queue_id;
-  tb.check(
-    'part A create ($0.50, 5s) returned 200 with queue_id',
-    createA.status === 200 && typeof queueIdA === 'string' && queueIdA.length > 0,
-    { status: createA.status, body: errorPreview(createA) },
-  );
+  const queueIdA = await createQueuedVideo('5s', 'failing short job', 'part A create ($0.50, 5s) returned 200 with queue_id');
   const chA = await waitForNewOneOffChannel('part A one-off channel');
 
   const pollA1 = await retrieveVideo(queueIdA);
@@ -95,13 +89,7 @@ export async function run(tb) {
     omitContentLength: false,
     cutAfterBytes: null,
   });
-  const createB = await createVideo('20s', 'failing long job');
-  const queueIdB = createB.json?.queue_id;
-  tb.check(
-    'part B create ($2.00, 20s) returned 200 with queue_id',
-    createB.status === 200 && typeof queueIdB === 'string' && queueIdB.length > 0,
-    { status: createB.status, body: errorPreview(createB) },
-  );
+  const queueIdB = await createQueuedVideo('20s', 'failing long job', 'part B create ($2.00, 20s) returned 200 with queue_id');
   const chB = await waitForNewOneOffChannel('part B one-off channel');
 
   const pollB = await retrieveVideo(queueIdB);
@@ -141,13 +129,7 @@ export async function run(tb) {
     omitContentLength: false,
     cutAfterBytes: CUT_AFTER_BYTES,
   });
-  const createC = await createVideo('5s', 'mid-stream cut then retry');
-  const queueIdC = createC.json?.queue_id;
-  tb.check(
-    'part C create ($0.50, 5s) returned 200 with queue_id',
-    createC.status === 200 && typeof queueIdC === 'string' && queueIdC.length > 0,
-    { status: createC.status, body: errorPreview(createC) },
-  );
+  const queueIdC = await createQueuedVideo('5s', 'mid-stream cut then retry', 'part C create ($0.50, 5s) returned 200 with queue_id');
   const chC = await waitForNewOneOffChannel('part C one-off channel');
 
   const cut = await retrieveVideo(queueIdC);

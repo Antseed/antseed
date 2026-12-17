@@ -78,17 +78,22 @@ export function buildSyntheticMp4Header(totalBytes, durationMs = 5000) {
   return header;
 }
 
+function* syntheticMp4Chunks(header, limit) {
+  const headerSlice = limit < header.length ? header.subarray(0, limit) : header;
+  yield headerSlice;
+  let written = headerSlice.length;
+  while (written < limit) {
+    const size = Math.min(MP4_FILL_CHUNK.length, limit - written);
+    yield size === MP4_FILL_CHUNK.length ? MP4_FILL_CHUNK : MP4_FILL_CHUNK.subarray(0, size);
+    written += size;
+  }
+}
+
 /** SHA-256 hex digest of the synthetic MP4 emitted by `streamSyntheticMp4`, computed in O(1) memory. */
 export function syntheticMp4Sha256(totalBytes, durationMs = 5000) {
   const header = buildSyntheticMp4Header(totalBytes, durationMs);
   const hash = createHash('sha256');
-  hash.update(header);
-  let remaining = totalBytes - header.length;
-  while (remaining > 0) {
-    const size = Math.min(MP4_FILL_CHUNK.length, remaining);
-    hash.update(size === MP4_FILL_CHUNK.length ? MP4_FILL_CHUNK : MP4_FILL_CHUNK.subarray(0, size));
-    remaining -= size;
-  }
+  for (const chunk of syntheticMp4Chunks(header, totalBytes)) hash.update(chunk);
   return hash.digest('hex');
 }
 
@@ -157,17 +162,10 @@ export async function streamSyntheticMp4(response, { totalBytes, durationMs = 50
   };
 
   let written = 0;
-  const headerSlice = limit < header.length ? header.subarray(0, limit) : header;
-  if (!await writeChunk(headerSlice, shouldCut && headerSlice.length === limit)) return;
-  written += headerSlice.length;
-
-  while (written < limit) {
-    const remaining = limit - written;
-    const size = Math.min(MP4_FILL_CHUNK.length, remaining);
-    const slice = size === MP4_FILL_CHUNK.length ? MP4_FILL_CHUNK : MP4_FILL_CHUNK.subarray(0, size);
-    const isFinalCutChunk = shouldCut && written + size === limit;
-    if (!await writeChunk(slice, isFinalCutChunk)) return;
-    written += size;
+  for (const chunk of syntheticMp4Chunks(header, limit)) {
+    written += chunk.length;
+    const isFinalCutChunk = shouldCut && written === limit;
+    if (!await writeChunk(chunk, isFinalCutChunk)) return;
   }
 
   if (shouldCut) {
@@ -473,7 +471,15 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
         const id = decodeURIComponent(path.slice('/mock-video/'.length));
         requestRecord.queueId = id;
         const job = state.videoJobs.get(id);
-        if (!job) return json(404, { error: { message: `Video job ${id} not found`, code: 'resource_not_found' } });
+        if (!job || job.deliveryMode !== 'download_url') {
+          return json(404, { error: { message: `Video job ${id} not found`, code: 'resource_not_found' } });
+        }
+        if (state.video.status === 'FAILED') {
+          return json(409, { error: { message: `Video job ${id} failed`, code: 'video_failed' } });
+        }
+        if (!job.downloadReady) {
+          return json(409, { error: { message: `Video job ${id} is not ready for download`, code: 'video_not_ready' } });
+        }
         if (state.latencyMs > 0) await sleep(state.latencyMs);
         return await sendVideo(job);
       }
@@ -497,6 +503,7 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
           durationMs: parseVideoDurationMs(body.duration) ?? cfg.durationMs ?? 5000,
           pollsLeft: cfg.pollsBeforeComplete,
           deliveryMode: cfg.deliveryMode,
+          downloadReady: false,
         };
         state.videoJobs.set(id, job);
         requestRecord.queueId = id;
@@ -518,9 +525,11 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
         }
         const cfg = state.video;
         if (cfg.status === 'FAILED') {
+          job.downloadReady = false;
           return json(200, { status: 'FAILED', error: 'mock upstream video failed' });
         }
         if (job.deliveryMode === 'download_url') {
+          job.downloadReady = true;
           return json(200, { status: 'COMPLETED' });
         }
         return await sendVideo(job);

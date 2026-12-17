@@ -26,7 +26,7 @@ export async function run(tb) {
   const [seller] = tb.sellers;
   const {
     deposit,
-    createVideo,
+    createQueuedVideo,
     retrieveVideo,
     waitForNewOneOffChannel,
     waitForChannelClosed,
@@ -44,12 +44,11 @@ export async function run(tb) {
     omitContentLength: false,
     cutAfterBytes: null,
   });
-  const create1 = await createVideo('5s', 'a red fox running through snow');
-  const queueId1 = create1.json?.queue_id;
-  tb.check(
+  const queueId1 = await createQueuedVideo(
+    '5s',
+    'a red fox running through snow',
     'job 1 create ($0.50, 5s) returned 200 with queue_id and no download_url',
-    create1.status === 200 && typeof queueId1 === 'string' && queueId1.length > 0 && create1.json?.download_url === undefined,
-    { status: create1.status, body: errorPreview(create1) },
+    { expectNoDownloadUrl: true },
   );
   const ch1 = await waitForNewOneOffChannel('job 1 one-off channel');
 
@@ -85,20 +84,30 @@ export async function run(tb) {
     requireLocalSettled: true,
     label: 'job 1 one-off channel settlement and reserve release',
   });
+  const ch1Events = await tb.channelEvents(ch1.channelId);
+  const ch1SettledOnClose = ch1Events.settled.length === 1
+    && ch1Events.settled[0].args.delta === JOB1_COST
+    && ch1Events.topUps.length === 0
+    && ch1Events.closed.length === 1
+    && ch1Events.settled[0].transactionHash === ch1Events.closed[0].transactionHash;
   tb.check(
-    'job 1 settled $0.50 on-chain, released all reserve, and marked the buyer one-off channel settled',
+    'job 1 settled $0.50 on-chain in close(), released all reserve, and marked the buyer one-off channel settled',
     job1Done.chain.status === 2
       && job1Done.chain.settled === String(JOB1_COST)
       && job1Done.balance.reserved === 0n
       && job1Done.balance.available === deposit - JOB1_COST
       && job1Done.local.status === 'settled'
-      && job1Done.local.cumulativeSigned === String(JOB1_COST),
+      && job1Done.local.cumulativeSigned === String(JOB1_COST)
+      && ch1SettledOnClose,
     {
       chain: job1Done.chain,
       available: String(job1Done.balance.available),
       reserved: String(job1Done.balance.reserved),
       localStatus: job1Done.local.status,
       cumulativeSigned: job1Done.local.cumulativeSigned,
+      settledTxHashes: ch1Events.settled.map((entry) => entry.transactionHash),
+      topUpTxHashes: ch1Events.topUps.map((entry) => entry.transactionHash),
+      closedTxHashes: ch1Events.closed.map((entry) => entry.transactionHash),
     },
   );
 
@@ -111,12 +120,11 @@ export async function run(tb) {
     omitContentLength: false,
     cutAfterBytes: null,
   });
-  const create2 = await createVideo('20s', 'aerial coastline at golden hour');
-  const queueId2 = create2.json?.queue_id;
-  tb.check(
+  const queueId2 = await createQueuedVideo(
+    '20s',
+    'aerial coastline at golden hour',
     'job 2 create ($2.00, 20s) returned 200 with queue_id and stripped upstream download_url',
-    create2.status === 200 && typeof queueId2 === 'string' && queueId2.length > 0 && create2.json?.download_url === undefined,
-    { status: create2.status, body: errorPreview(create2) },
+    { expectNoDownloadUrl: true },
   );
   const ch2 = await waitForNewOneOffChannel('job 2 one-off channel');
 
@@ -162,23 +170,32 @@ export async function run(tb) {
     requireLocalSettled: true,
     label: 'job 2 one-off channel settlement and reserve release',
   });
-  const ch2Events = (await tb.settledEvents(seller.id)).filter(
-    (entry) => String(entry.args.channelId).toLowerCase() === ch2.channelId.toLowerCase(),
-  );
-  const ch2Deltas = ch2Events.map((entry) => entry.args.delta);
+  const ch2Events = await tb.channelEvents(ch2.channelId);
+  const ch2Deltas = ch2Events.settled.map((entry) => entry.args.delta);
+  const topUpTxMatch = ch2Events.topUps.length === 1
+    && ch2Events.settled.length === 2
+    && ch2Events.settled[0].transactionHash === ch2Events.topUps[0].transactionHash;
+  const closeTxMatch = ch2Events.closed.length === 1
+    && ch2Events.settled.length === 2
+    && ch2Events.settled[1].transactionHash === ch2Events.closed[0].transactionHash;
   tb.check(
-    'job 2 closed on-chain at $2.00 with two ChannelSettled deltas ($0.65 opening fee + $1.35 delivery) and zero reserve',
+    'job 2 closed on-chain at $2.00 with $0.65 settled in topUp() and $1.35 delivery settled in close() and zero reserve',
     job2Done.chain.status === 2
       && job2Done.chain.settled === String(JOB2_COST)
       && job2Done.balance.reserved === 0n
       && ch2Deltas.length === 2
       && ch2Deltas[0] === OPENING_FEE
-      && ch2Deltas[1] === JOB2_REMAINDER,
+      && ch2Deltas[1] === JOB2_REMAINDER
+      && topUpTxMatch
+      && closeTxMatch,
     {
       chain: job2Done.chain,
       reserved: String(job2Done.balance.reserved),
       deltas: ch2Deltas.map(String),
       expectedDeltas: [String(OPENING_FEE), String(JOB2_REMAINDER)],
+      settledTxHashes: ch2Events.settled.map((entry) => entry.transactionHash),
+      topUpTxHashes: ch2Events.topUps.map((entry) => entry.transactionHash),
+      closedTxHashes: ch2Events.closed.map((entry) => entry.transactionHash),
     },
   );
 

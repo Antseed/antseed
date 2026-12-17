@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { closeBuyerChannels } from '../lib/chain.mjs';
 import { controlClient, createBuyerControl, newToken, startControlServer } from '../lib/control.mjs';
 import { buildSyntheticMp4Header, longWriteFile, MAX_LONG_WRITE_TOKENS, MOCK_USAGE, startMock, streamSyntheticMp4, syntheticMp4Sha256 } from '../lib/mock.mjs';
 import { createTestbenchApi, parseSse, RAW_TEXT_CAPTURE_LIMIT } from '../lib/tb.mjs';
@@ -156,12 +157,24 @@ describe('mock upstream', () => {
       assert.deepEqual(inspector1.finish(), { durationMs: 5000 });
       assert.equal(createHash('sha256').update(directBuf).digest('hex'), syntheticMp4Sha256(directBytes, 5000));
 
-      // download_url mode + omitContentLength + 20s duration.
+      // Direct-delivery jobs are never served on /mock-video/:id.
+      assert.equal((await fetch(`${mock.url}/mock-video/${created1.queue_id}`)).status, 404);
+
+      // download_url mode + omitContentLength + 20s duration + pollsBeforeComplete=1:
+      // GET /mock-video/:id must refuse until retrieve returns COMPLETED.
       const urlBytes = 96 * 1024;
-      mock.setVideo({ bytes: urlBytes, pollsBeforeComplete: 0, deliveryMode: 'download_url', omitContentLength: true });
+      mock.setVideo({ bytes: urlBytes, pollsBeforeComplete: 1, deliveryMode: 'download_url', omitContentLength: true });
       const created2 = await (await post('/api/v1/video/queue', { model: 'mock-venice-video', prompt: 'p', duration: '20s' })).json();
       assert.equal(created2.queue_id, 'mock-video-2');
       assert.equal(created2.download_url, `${mock.url}/mock-video/mock-video-2`);
+      const earlyRes1 = await fetch(created2.download_url);
+      assert.equal(earlyRes1.status, 409);
+      assert.equal((await earlyRes1.json()).error.code, 'video_not_ready');
+      const processing2 = await (await post('/api/v1/video/retrieve', { model: 'mock-venice-video', queue_id: created2.queue_id })).json();
+      assert.deepEqual(processing2, { status: 'PROCESSING' });
+      const earlyRes2 = await fetch(created2.download_url);
+      assert.equal(earlyRes2.status, 409);
+      assert.equal((await earlyRes2.json()).error.code, 'video_not_ready');
       const completed2 = await (await post('/api/v1/video/retrieve', { model: 'mock-venice-video', queue_id: created2.queue_id })).json();
       assert.deepEqual(completed2, { status: 'COMPLETED' });
       const fileRes = await fetch(created2.download_url);
@@ -176,7 +189,11 @@ describe('mock upstream', () => {
       assert.equal(createHash('sha256').update(fileBuf).digest('hex'), syntheticMp4Sha256(urlBytes, 20_000));
       assert.ok(mock.state.requests.some((entry) => entry.method === 'GET' && entry.path === '/mock-video/mock-video-2' && entry.queueId === 'mock-video-2'));
 
-      // FAILED status.
+      // FAILED status: retrieve reports FAILED and GET /mock-video/:id refuses to serve MP4 bytes.
+      mock.setVideo({ status: 'FAILED', deliveryMode: 'download_url', omitContentLength: false });
+      const failedUrlRes = await fetch(created2.download_url);
+      assert.equal(failedUrlRes.status, 409);
+      assert.equal((await failedUrlRes.json()).error.code, 'video_failed');
       mock.setVideo({ status: 'FAILED', deliveryMode: 'direct', omitContentLength: false });
       const failedRes = await (await post('/api/v1/video/retrieve', { model: 'mock-venice-video', queue_id: created1.queue_id })).json();
       assert.equal(failedRes.status, 'FAILED');
@@ -293,7 +310,10 @@ describe('control API', () => {
     const server = await startControlServer({
       token,
       routes: {
-        'POST /buyer/start': async () => ({ started: (await buyerControl.start(43123)).started }),
+        'POST /buyer/start': async () => {
+          const { started, limits } = await buyerControl.start(43123);
+          return { started, ...(started ? { effectiveBuyerLimits: limits } : {}) };
+        },
         'POST /buyer/stop': async () => ({ stopped: await buyerControl.stop() }),
         'POST /buyer/config': ({ body }) => buyerControl.updateConfig(body),
       },
@@ -320,7 +340,11 @@ describe('control API', () => {
       releaseLaunch();
       const startRes = await startReq;
       assert.equal(startRes.status, 200);
-      assert.deepEqual(await startRes.json(), { ok: true, started: true });
+      assert.deepEqual(await startRes.json(), {
+        ok: true,
+        started: true,
+        effectiveBuyerLimits: { maxVideoDownloadBytes: 1024 * 1024, maxVideoDownloads: null },
+      });
       assert.equal(state.buyerStarting, false);
       assert.equal(state.buyer.maxVideoDownloadBytes, 1024 * 1024);
 
@@ -351,9 +375,112 @@ describe('control API', () => {
       assert.equal(state.buyerStarting, false);
       assert.equal(state.buyer, null);
       assert.equal((await post('/buyer/config', { maxVideoDownloadBytes: 2 * 1024 * 1024 })).status, 200);
+      // Restarting after the config change reports the newly applied limits.
+      armLaunch();
+      const restartReq = post('/buyer/start');
+      assert.equal(await launchEntered, 2 * 1024 * 1024);
+      releaseLaunch();
+      assert.deepEqual(await (await restartReq).json(), {
+        ok: true,
+        started: true,
+        effectiveBuyerLimits: { maxVideoDownloadBytes: 2 * 1024 * 1024, maxVideoDownloads: 2 },
+      });
     } finally {
       await server.stop();
     }
+  });
+
+  it('closeBuyerChannels keeps one-off reserves in the seller-scoped close check without sending cooperative close for one-off channels', async () => {
+    const sellers = [
+      { id: 's1', peerId: '1'.repeat(40) },
+      { id: 's2', peerId: '2'.repeat(40) },
+    ];
+    const chainChannels = {
+      '0xsession1': { status: 1, deposit: '300000' },
+      '0xoneoff1': { status: 1, deposit: '500000' },
+      '0xsession2': { status: 1, deposit: '1000000' },
+    };
+    const closedRequests = [];
+    const activeChannels = [
+      { channelId: '0xsession1', peerId: sellers[0].peerId, channelKind: 'paid' },
+      { channelId: '0xoneoff1', peerId: sellers[0].peerId, channelKind: 'one_off' },
+      { channelId: '0xsession2', peerId: sellers[1].peerId, channelKind: 'paid' },
+    ];
+    const buyer = {
+      getActiveBuyerChannels: async () => activeChannels,
+      requestChannelClose: async (peerId) => {
+        closedRequests.push(peerId);
+        // Session channel closes immediately; one-off channel remains active on-chain.
+        chainChannels['0xsession1'].status = 2;
+        return { status: 'closed' };
+      },
+    };
+    const reader = {
+      channelState: async (id) => chainChannels[id],
+      buyerBalance: async () => {
+        const reserved = Object.values(chainChannels)
+          .filter((ch) => ch.status === 1)
+          .reduce((sum, ch) => sum + BigInt(ch.deposit), 0n);
+        return { available: 10_000_000n - reserved, reserved };
+      },
+    };
+    const fastWaitFor = async (check, label) => {
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const value = await check();
+        if (value) return value;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      throw new Error(`Timed out waiting for ${label}`);
+    };
+
+    // Session closes, but s1's one-off reserve is still active on-chain -> scoped close must NOT report success.
+    await assert.rejects(
+      () => closeBuyerChannels({
+        sellerIds: ['s1'],
+        sellers,
+        buyer,
+        isSellerOnline: () => true,
+        reader,
+        buyerAddress: '0xbuyer',
+        scoped: true,
+        waitFor: fastWaitFor,
+      }),
+      /Timed out waiting for the selected channels to close and release their reserves/,
+    );
+    assert.deepEqual(closedRequests, [sellers[0].peerId]);
+
+    // Once s1's one-off channel also closes on-chain, scoped close succeeds even while s2's session remains active.
+    chainChannels['0xoneoff1'].status = 2;
+    const done = await closeBuyerChannels({
+      sellerIds: ['s1'],
+      sellers,
+      buyer,
+      isSellerOnline: () => true,
+      reader,
+      buyerAddress: '0xbuyer',
+      scoped: true,
+      waitFor: fastWaitFor,
+    });
+    assert.equal(done.results.s1, 'closed');
+    assert.equal(done.buyer.reservedMicroUsdc, '1000000');
+
+    // A seller with only a retired (already closed on-chain) one-off row does not call requestChannelClose and passes.
+    chainChannels['0xsession2'].status = 2;
+    closedRequests.length = 0;
+    const retiredOnly = await closeBuyerChannels({
+      sellerIds: ['s1'],
+      sellers,
+      buyer: {
+        getActiveBuyerChannels: async () => [{ channelId: '0xoneoff1', peerId: sellers[0].peerId, channelKind: 'one_off' }],
+        requestChannelClose: async () => { throw new Error('must not cooperatively close one_off channels'); },
+      },
+      isSellerOnline: () => true,
+      reader,
+      buyerAddress: '0xbuyer',
+      scoped: true,
+      waitFor: fastWaitFor,
+    });
+    assert.equal(retiredOnly.results.s1, 'no-channel');
   });
 });
 

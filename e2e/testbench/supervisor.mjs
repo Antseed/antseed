@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { createBuyerRouter } from './lib/buyer-router.mjs';
 import { bindUpstream, listModels, repriceProviders, workspacePluginDirs } from './lib/config.mjs';
 import { blocksInUse, copyIn, pruneCache, resolveForkBlock, seedFromLegacy, writeBack } from './lib/cache.mjs';
-import { ANVIL_FEE_ARGS, chainReader, prepareChain, prepareLocalChain, selectedReservesReleased } from './lib/chain.mjs';
+import { ANVIL_FEE_ARGS, chainReader, closeBuyerChannels, prepareChain, prepareLocalChain } from './lib/chain.mjs';
 import { chainContracts, deployLocalStack, killForge, localGenesisTimestamp } from './lib/local-deploy.mjs';
 import { createBuyerControl, newToken, startControlServer } from './lib/control.mjs';
 import { startRpcRelay } from './lib/rpc-relay.mjs';
@@ -411,6 +411,10 @@ async function startBuyerProcess(port) {
 /** Starts the buyer node and its BuyerProxy (on `port`, or a free one the first time). */
 async function startBuyerInProcess(port) {
   const { sdk, BuyerProxy, bootstrapNodes, payments, chain, routingPreferences, maxVideoDownloadBytes, maxVideoDownloads } = buyerRuntime;
+  const videoLimits = {
+    ...(maxVideoDownloadBytes !== undefined ? { maxVideoDownloadBytes } : {}),
+    ...(maxVideoDownloads !== undefined ? { maxVideoDownloads } : {}),
+  };
   const buyerChain = { ...chain, rpcUrl: payments.rpcUrl };
   state.buyer = new sdk.AntseedNode({
     ...testbenchNodeOptions({ role: 'buyer', dataDir: paths.buyer, bootstrapNodes, payments }),
@@ -423,8 +427,7 @@ async function startBuyerInProcess(port) {
       buyer: {
         proxyPort: candidatePort, minPeerReputation: 0, routingPreferences,
         ...(plan.topology.buyer.maxPricing ? { maxPricing: plan.topology.buyer.maxPricing } : {}),
-        ...(maxVideoDownloadBytes !== undefined ? { maxVideoDownloadBytes } : {}),
-        ...(maxVideoDownloads !== undefined ? { maxVideoDownloads } : {}),
+        ...videoLimits,
       },
       payments: { crypto: { ...buyerChain, explorerApiUrl: '' } },
       network: { bootstrapNodes: bootstrapNodes.map((n) => `${n.host}:${n.port}`) },
@@ -438,8 +441,7 @@ async function startBuyerInProcess(port) {
       node: state.buyer, port: candidatePort, dataDir: paths.buyer, configPath: manifest.buyerConfig,
       routingPreferences: loaded.buyer.routingPreferences,
       backgroundRefreshIntervalMs: plan.topology.buyer.peerRefreshIntervalMs ?? TESTBENCH_PEER_REFRESH_INTERVAL_MS,
-      ...(maxVideoDownloadBytes !== undefined ? { maxVideoDownloadBytes } : {}),
-      ...(maxVideoDownloads !== undefined ? { maxVideoDownloads } : {}),
+      ...videoLimits,
     });
     await candidate.start();
     return candidate;
@@ -486,37 +488,16 @@ async function discover(sellerIds) {
 
 /** Closes the sellers' channels. `scoped`: only those are waited for; otherwise (close-all, shutdown) the whole reserve must reach zero. */
 async function closeChannels(sellerIds, { scoped = false } = {}) {
-  const results = {};
-  const selected = [];
-  for (const id of sellerIds) {
-    const seller = manifest.sellers.find((entry) => entry.id === id);
-    if (!seller) throw Object.assign(new Error(`Unknown seller ${id}`), { statusCode: 404 });
-    if (!state.buyer) { results[id] = 'buyer-offline'; continue; }
-    // Only session channels close cooperatively via requestChannelClose; one-off video channels settle/close on their own
-    // (and retired failed one-off rows stay `active` locally even after on-chain close). The reserve-zero wait below still
-    // enforces that no one-off channel leaves locked reserves.
-    const active = (await state.buyer.getActiveBuyerChannels()).filter((channel) => channel.peerId === seller.peerId && channel.channelKind !== 'one_off');
-    if (active.length === 0) { results[id] = 'no-channel'; continue; }
-    if (!state.workers.has(id)) { results[id] = 'seller-offline'; continue; }
-    await waitFor(async () => {
-      const closed = await state.buyer.requestChannelClose(seller.peerId, { timeoutMs: 60_000 });
-      if (closed.status === 'closed') return true;
-      if (!['busy', 'no_channel'].includes(closed.code)) throw new Error(`close ${id}: ${JSON.stringify(closed)}`);
-      return closed.code === 'no_channel';
-    }, `channel close for ${id}`, 180_000, 2000);
-    results[id] = 'closed';
-    selected.push(...active.map((channel) => channel.channelId));
-  }
-  if (!scoped) {
-    await waitFor(async () => (await state.reader.buyerBalance(manifest.buyer.address)).reserved === 0n || Object.values(results).some((result) => result.endsWith('-offline')), 'reserves released', 120_000, 500);
-  } else if (selected.length) {
-    await waitFor(async () => {
-      const others = (await state.buyer.getActiveBuyerChannels()).map((channel) => channel.channelId).filter((id) => !selected.includes(id));
-      return selectedReservesReleased({ reader: state.reader, buyer: manifest.buyer.address, selected, others });
-    }, 'the selected channels to close and release their reserves', 120_000, 500);
-  }
-  const balance = await state.reader.buyerBalance(manifest.buyer.address);
-  return { results, buyer: { availableMicroUsdc: String(balance.available), reservedMicroUsdc: String(balance.reserved) } };
+  return closeBuyerChannels({
+    sellerIds,
+    sellers: manifest.sellers,
+    buyer: state.buyer,
+    isSellerOnline: (id) => state.workers.has(id),
+    reader: state.reader,
+    buyerAddress: manifest.buyer.address,
+    scoped,
+    waitFor,
+  });
 }
 
 async function liveStatus() {
@@ -790,7 +771,7 @@ async function main() {
     maxVideoDownloadBytes: plan.topology.buyer.maxVideoDownloadBytes,
     maxVideoDownloads: plan.topology.buyer.maxVideoDownloads,
   };
-  const { port: proxyPort } = await buyerControl.start();
+  const { port: proxyPort, limits: effectiveBuyerLimits } = await buyerControl.start();
   const proxyUrl = `http://127.0.0.1:${proxyPort}`;
   assertLocalUrl(proxyUrl, 'proxyUrl');
   const buyerStatus = await (await fetch(`${proxyUrl}/_antseed/status`, { signal: AbortSignal.timeout(30_000) })).json();
@@ -798,7 +779,7 @@ async function main() {
   await chmod(join(paths.home, '.antseed', 'identity.key'), 0o600);
 
   await writeManifest({
-    proxyUrl, proxyPort, buyerStartedAt: buyerStatus.startedAt,
+    proxyUrl, proxyPort, buyerStartedAt: buyerStatus.startedAt, effectiveBuyerLimits,
     buyer: { peerId: state.buyer.peerId, address: chainState.buyer, dhtPort: state.buyer.dhtPort },
     sellers: sellers.map(({ spec, ...rest }) => rest),
     bootstrap: { host: '127.0.0.1', port: state.bootstrap.getPort() },
@@ -896,10 +877,10 @@ async function main() {
         return { stopped };
       },
       'POST /buyer/start': async () => {
-        const { started } = await buyerControl.start(manifest.proxyPort);
+        const { started, limits: effectiveBuyerLimits } = await buyerControl.start(manifest.proxyPort);
         if (!started) return { started: false };
         const status = await (await fetch(`${manifest.proxyUrl}/_antseed/status`)).json();
-        await writeManifest({ buyerOnline: true, buyerStartedAt: status.startedAt });
+        await writeManifest({ buyerOnline: true, buyerStartedAt: status.startedAt, effectiveBuyerLimits });
         await discover(manifest.sellers.filter((seller) => state.workers.has(seller.id)).map((seller) => seller.id));
         log('Buyer node and proxy restarted on the same port');
         return { started: true };

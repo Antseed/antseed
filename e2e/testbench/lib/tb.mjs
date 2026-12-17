@@ -47,6 +47,69 @@ const SETTLE_WATCH_MS = 90_000;
 export const RAW_TEXT_CAPTURE_LIMIT = 256 * 1024;
 
 /**
+ * Streams a raw HTTP response in O(1) memory: keeps the first 64 raw bytes (`head`), exact raw
+ * `bytes` count, and streaming `sha256` hex digest; for textual responses captures at most
+ * `RAW_TEXT_CAPTURE_LIMIT` bytes for `text` and parses `json` only when the full body fits.
+ */
+async function captureRawResponse(response, verb) {
+  const headers = Object.fromEntries(response.headers);
+  const contentType = (headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+  const isTextual = contentType === 'application/json' || contentType.endsWith('+json') || contentType.startsWith('text/');
+  let bytes = 0;
+  const prefix = Buffer.alloc(64);
+  let headLen = 0;
+  const hash = createHash('sha256');
+  const textChunks = isTextual ? [] : null;
+  let textLen = 0;
+  let interrupted = false;
+  let error = null;
+  const reader = response.body?.getReader();
+  if (reader) {
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!value || value.length === 0) continue;
+        bytes += value.length;
+        hash.update(value);
+        if (headLen < prefix.length) {
+          const take = Math.min(prefix.length - headLen, value.length);
+          prefix.set(value.subarray(0, take), headLen);
+          headLen += take;
+        }
+        if (textChunks && textLen < RAW_TEXT_CAPTURE_LIMIT) {
+          const take = Math.min(RAW_TEXT_CAPTURE_LIMIT - textLen, value.length);
+          textChunks.push(Buffer.from(value.subarray(0, take)));
+          textLen += take;
+        }
+      }
+    } catch (err) {
+      interrupted = true;
+      error = err?.message ?? String(err);
+    } finally {
+      try { reader.releaseLock(); } catch { /* already released */ }
+    }
+  }
+  const head = prefix.subarray(0, headLen);
+  const sha256 = hash.digest('hex');
+  const declared = headers['content-length'] !== undefined ? Number(headers['content-length']) : null;
+  const noBodyExpected = verb.toUpperCase() === 'HEAD' || response.status === 204 || response.status === 304;
+  if (!interrupted && !noBodyExpected && !headers['content-encoding'] && declared !== null && Number.isFinite(declared) && bytes < declared) {
+    interrupted = true;
+    error = `Truncated response: received ${bytes} of ${declared} bytes`;
+  }
+  let text = null;
+  let json = null;
+  if (textChunks && (textLen > 0 || !interrupted)) {
+    text = new TextDecoder('utf-8').decode(Buffer.concat(textChunks, textLen));
+    if (!interrupted && bytes <= RAW_TEXT_CAPTURE_LIMIT) {
+      try { json = JSON.parse(text); } catch { /* not JSON */ }
+    }
+  }
+  return { headers, bytes, head, sha256, json, text, interrupted, error };
+}
+
+/**
  * The object every scenario receives. Talks to the buyer proxy like a real client and to the
  * supervisor control API for privileged actions. Records events, checks and metrics for the report.
  */
@@ -240,69 +303,10 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
         await event('request-raw', { path, method: verb, status: 0, bytes: 0, interrupted: true, error: message, latencyMs });
         return { status: 0, headers: {}, bytes: 0, head: Buffer.alloc(0), sha256: null, json: null, text: null, interrupted: true, error: message, latencyMs };
       }
-      const resHeaders = Object.fromEntries(response.headers);
-      const contentType = (resHeaders['content-type'] ?? '').split(';')[0].trim().toLowerCase();
-      const isTextual = contentType === 'application/json' || contentType.endsWith('+json') || contentType.startsWith('text/');
-      let bytes = 0;
-      const prefix = Buffer.alloc(64);
-      let headLen = 0;
-      const hash = createHash('sha256');
-      const textChunks = isTextual ? [] : null;
-      let textLen = 0;
-      let textTruncated = false;
-      let interrupted = false;
-      let error = null;
-      const reader = response.body?.getReader();
-      if (reader) {
-        try {
-          while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            if (!value || value.length === 0) continue;
-            bytes += value.length;
-            hash.update(value);
-            if (headLen < prefix.length) {
-              const take = Math.min(prefix.length - headLen, value.length);
-              prefix.set(value.subarray(0, take), headLen);
-              headLen += take;
-            }
-            if (textChunks) {
-              if (textLen < RAW_TEXT_CAPTURE_LIMIT) {
-                const take = Math.min(RAW_TEXT_CAPTURE_LIMIT - textLen, value.length);
-                textChunks.push(Buffer.from(value.subarray(0, take)));
-                textLen += take;
-                if (take < value.length) textTruncated = true;
-              } else {
-                textTruncated = true;
-              }
-            }
-          }
-        } catch (err) {
-          interrupted = true;
-          error = err?.message ?? String(err);
-        } finally {
-          try { reader.releaseLock(); } catch { /* already released */ }
-        }
-      }
-      const head = prefix.subarray(0, headLen);
-      const sha256 = hash.digest('hex');
-      const declared = resHeaders['content-length'] !== undefined ? Number(resHeaders['content-length']) : null;
-      const noBodyExpected = verb.toUpperCase() === 'HEAD' || response.status === 204 || response.status === 304;
-      if (!interrupted && !noBodyExpected && !resHeaders['content-encoding'] && declared !== null && Number.isFinite(declared) && bytes < declared) {
-        interrupted = true;
-        error = `Truncated response: received ${bytes} of ${declared} bytes`;
-      }
-      let text = null;
-      let json = null;
-      if (textChunks && (textLen > 0 || !interrupted)) {
-        text = new TextDecoder('utf-8').decode(Buffer.concat(textChunks, textLen));
-        if (!interrupted && !textTruncated) {
-          try { json = JSON.parse(text); } catch { /* not JSON */ }
-        }
-      }
+      const captured = await captureRawResponse(response, verb);
       const latencyMs = Date.now() - started;
-      await event('request-raw', { path, method: verb, status: response.status, bytes, interrupted, ...(error ? { error } : {}), latencyMs });
-      return { status: response.status, headers: resHeaders, bytes, head, sha256, json, text, interrupted, error, latencyMs };
+      await event('request-raw', { path, method: verb, status: response.status, bytes: captured.bytes, interrupted: captured.interrupted, ...(captured.error ? { error: captured.error } : {}), latencyMs });
+      return { status: response.status, ...captured, latencyMs };
     },
     /** Chat through the proxy; pins to a seller with <peerId>@<model> when sellerId is given. */
     async chat({ model, prompt = 'Say hello.', stream = false, sellerId } = {}) {
@@ -755,6 +759,8 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
     usdcBalance: (address) => reader.usdcBalance(address),
     /** On-chain ChannelSettled events between the buyer and a seller since the testbench started. */
     settledEvents: (sellerId) => reader.settledEvents(manifest.buyer.address, tb.seller(sellerId).address, manifest.chainStartBlock),
+    /** On-chain ChannelSettled, ChannelTopUp, and ChannelClosed events for one channel since the testbench started. */
+    channelEvents: (channelId) => reader.channelEvents(channelId, manifest.chainStartBlock),
     /** Exact on-chain settlement against what the buyer signed; call after closeAll(). */
     async assertSettlementMatchesSigned(expectedBySeller) {
       const expected = expectedBySeller ?? await tb.signedBySeller();

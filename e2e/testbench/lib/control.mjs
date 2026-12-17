@@ -106,7 +106,16 @@ export async function loadControlClient(controlPath) {
   return controlClient(control);
 }
 
-const BUYER_CONFIG_KEYS = new Set(['maxVideoDownloadBytes', 'maxVideoDownloads']);
+const BUYER_CONFIG_RULES = new Map([
+  ['maxVideoDownloadBytes', {
+    accepts: isValidVideoDownloadBytes,
+    expected: `null or an integer in range 1-${VIDEO_DOWNLOAD_HARD_MAX_BYTES}`,
+  }],
+  ['maxVideoDownloads', {
+    accepts: isValidVideoDownloadCount,
+    expected: 'null or a positive integer',
+  }],
+]);
 
 /**
  * Coordinates buyer start/stop and stopped-only config patches for the supervisor control API.
@@ -115,14 +124,19 @@ const BUYER_CONFIG_KEYS = new Set(['maxVideoDownloadBytes', 'maxVideoDownloads']
  */
 export function createBuyerControl({ state, getRuntime, launchBuyer, stopBuyerProcess }) {
   const start = async (port) => {
-    if (state.buyer) return { started: false, port: null };
+    if (state.buyer) return { started: false, port: null, limits: null };
     if (state.buyerStarting) {
       throw Object.assign(new Error('Buyer is already starting'), { statusCode: 409 });
     }
     state.buyerStarting = true;
     try {
+      const runtime = getRuntime();
+      const limits = {
+        maxVideoDownloadBytes: runtime.maxVideoDownloadBytes ?? null,
+        maxVideoDownloads: runtime.maxVideoDownloads ?? null,
+      };
       const boundPort = await launchBuyer(port);
-      return { started: true, port: boundPort };
+      return { started: true, port: boundPort, limits };
     } finally {
       state.buyerStarting = false;
     }
@@ -148,30 +162,21 @@ export function createBuyerControl({ state, getRuntime, launchBuyer, stopBuyerPr
     const bad = (message) => Object.assign(new Error(message), { statusCode: 400 });
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('buyer config patch must be an object');
     for (const key of Object.keys(body)) {
-      if (!BUYER_CONFIG_KEYS.has(key)) throw bad(`Unknown buyer config key ${JSON.stringify(key)}`);
+      if (!BUYER_CONFIG_RULES.has(key)) throw bad(`Unknown buyer config key ${JSON.stringify(key)}`);
     }
-    let nextMaxBytes = runtime.maxVideoDownloadBytes;
-    let nextMaxDownloads = runtime.maxVideoDownloads;
-    if (body.maxVideoDownloadBytes !== undefined) {
-      if (body.maxVideoDownloadBytes === null) {
-        nextMaxBytes = undefined;
-      } else if (!isValidVideoDownloadBytes(body.maxVideoDownloadBytes)) {
-        throw bad(`maxVideoDownloadBytes must be null or an integer in range 1-${VIDEO_DOWNLOAD_HARD_MAX_BYTES}`);
+    const patch = {};
+    for (const [key, rule] of BUYER_CONFIG_RULES) {
+      const value = body[key];
+      if (value === undefined) continue;
+      if (value === null) {
+        patch[key] = undefined;
+      } else if (!rule.accepts(value)) {
+        throw bad(`${key} must be ${rule.expected}`);
       } else {
-        nextMaxBytes = body.maxVideoDownloadBytes;
+        patch[key] = value;
       }
     }
-    if (body.maxVideoDownloads !== undefined) {
-      if (body.maxVideoDownloads === null) {
-        nextMaxDownloads = undefined;
-      } else if (!isValidVideoDownloadCount(body.maxVideoDownloads)) {
-        throw bad('maxVideoDownloads must be null or a positive integer');
-      } else {
-        nextMaxDownloads = body.maxVideoDownloads;
-      }
-    }
-    runtime.maxVideoDownloadBytes = nextMaxBytes;
-    runtime.maxVideoDownloads = nextMaxDownloads;
+    Object.assign(runtime, patch);
     return {
       maxVideoDownloadBytes: runtime.maxVideoDownloadBytes ?? null,
       maxVideoDownloads: runtime.maxVideoDownloads ?? null,

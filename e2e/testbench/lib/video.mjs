@@ -3,8 +3,10 @@ import { buildSyntheticMp4Header, syntheticMp4Sha256 } from './mock.mjs';
 
 export const VIDEO_MODEL = 'mock-venice-video';
 export const USD_PER_SECOND = 0.10;
-/** 6500 bps of the $1.00 opening reserve, matching Base mainnet's TOP_UP_SETTLED_THRESHOLD_BPS. */
-export const OPENING_FEE = 650_000n;
+/** Base mainnet's TOP_UP_SETTLED_THRESHOLD_BPS (65% of the $1.00 opening reserve). */
+export const TOP_UP_THRESHOLD_BPS = 6500;
+/** Expected opening fee in micro-USDC derived from `TOP_UP_THRESHOLD_BPS` on the $1.00 opening reserve. */
+export const OPENING_FEE = (1_000_000n * BigInt(TOP_UP_THRESHOLD_BPS)) / 10_000n;
 
 /** FourCC box type at bytes 4..8 of an MP4 buffer (e.g. 'ftyp'), or null when too short. */
 export const mp4BoxType = (head) => (head && head.length >= 8
@@ -69,7 +71,7 @@ export function inspectMp4Download(reply, expectedBytes, expectedDurationMs = 50
 export function videoTopology({ sellerEnv, buyer } = {}) {
   return {
     mode: 'cli',
-    chain: { topUpThresholdBps: 6500 },
+    chain: { topUpThresholdBps: TOP_UP_THRESHOLD_BPS },
     sellers: [{
       id: 'seller',
       ...(sellerEnv ? { env: { ...sellerEnv } } : {}),
@@ -107,6 +109,20 @@ export function createVideoHelper(tb, seller) {
     body: { model: VIDEO_MODEL, prompt, duration },
     timeoutMs: 60_000,
   });
+
+  const createQueuedVideo = async (duration, prompt, label, { expectNoDownloadUrl = false } = {}) => {
+    const reply = await createVideo(duration, prompt);
+    const queueId = reply.json?.queue_id;
+    tb.check(
+      label,
+      reply.status === 200
+        && typeof queueId === 'string'
+        && queueId.length > 0
+        && (!expectNoDownloadUrl || reply.json?.download_url === undefined),
+      { status: reply.status, body: errorPreview(reply) },
+    );
+    return queueId;
+  };
 
   const retrieveVideo = (queueId, timeoutMs = 60_000) => tb.requestRaw('/api/v1/video/retrieve', {
     method: 'POST',
@@ -188,6 +204,7 @@ export function createVideoHelper(tb, seller) {
     deposit,
     signed,
     createVideo,
+    createQueuedVideo,
     retrieveVideo,
     waitForNewOneOffChannel,
     waitForChannelClosed,

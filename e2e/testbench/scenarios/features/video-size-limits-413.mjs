@@ -27,13 +27,31 @@ export async function run(tb) {
   const [seller] = tb.sellers;
   const {
     deposit,
-    createVideo,
+    createQueuedVideo,
     retrieveVideo,
     waitForNewOneOffChannel,
     waitForChannelClosed,
     checkFreshStart,
     checkRetiredRetry,
   } = createVideoHelper(tb, seller);
+
+  const checkSizeLimitReply = (label, reply, { bytes, retired }) => {
+    tb.check(
+      label,
+      reply.status === 413
+        && reply.json?.error?.code === 'video_too_large'
+        && reply.json?.error?.bytes === bytes
+        && reply.json?.error?.max_bytes === BUYER_INITIAL_MAX_BYTES
+        && reply.json?.error?.seller_max_bytes === SELLER_MAX_BYTES
+        && reply.json?.retryable === false
+        && reply.headers?.['x-antseed-video-job-retired'] === (retired ? '1' : undefined),
+      {
+        status: reply.status,
+        retiredHeader: reply.headers?.['x-antseed-video-job-retired'] ?? null,
+        body: errorPreview(reply),
+      },
+    );
+  };
 
   await checkFreshStart();
 
@@ -46,30 +64,14 @@ export async function run(tb) {
     omitContentLength: false,
     cutAfterBytes: null,
   });
-  const createA = await createVideo('5s', 'oversized short clip');
-  const queueIdA = createA.json?.queue_id;
-  tb.check(
-    'part A create ($0.50, 5s) returned 200 with queue_id',
-    createA.status === 200 && typeof queueIdA === 'string' && queueIdA.length > 0,
-    { status: createA.status, body: errorPreview(createA) },
-  );
+  const queueIdA = await createQueuedVideo('5s', 'oversized short clip', 'part A create ($0.50, 5s) returned 200 with queue_id');
   const chA = await waitForNewOneOffChannel('part A one-off channel');
 
   const retrieveA = await retrieveVideo(queueIdA);
-  tb.check(
+  checkSizeLimitReply(
     'part A retrieve returned permanent 413 video_too_large with size metadata and x-antseed-video-job-retired: 1',
-    retrieveA.status === 413
-      && retrieveA.json?.error?.code === 'video_too_large'
-      && retrieveA.json?.error?.bytes === PERMANENT_TOO_LARGE_BYTES
-      && retrieveA.json?.error?.max_bytes === BUYER_INITIAL_MAX_BYTES
-      && retrieveA.json?.error?.seller_max_bytes === SELLER_MAX_BYTES
-      && retrieveA.json?.retryable === false
-      && retrieveA.headers?.['x-antseed-video-job-retired'] === '1',
-    {
-      status: retrieveA.status,
-      retiredHeader: retrieveA.headers?.['x-antseed-video-job-retired'] ?? null,
-      body: errorPreview(retrieveA),
-    },
+    retrieveA,
+    { bytes: PERMANENT_TOO_LARGE_BYTES, retired: true },
   );
 
   await checkRetiredRetry(
@@ -89,30 +91,14 @@ export async function run(tb) {
   );
 
   // Part B: Permanent 413 (> $1.00, $2.00): 5 MiB > seller_max_bytes (4 MiB).
-  const createB = await createVideo('20s', 'oversized long clip');
-  const queueIdB = createB.json?.queue_id;
-  tb.check(
-    'part B create ($2.00, 20s) returned 200 with queue_id',
-    createB.status === 200 && typeof queueIdB === 'string' && queueIdB.length > 0,
-    { status: createB.status, body: errorPreview(createB) },
-  );
+  const queueIdB = await createQueuedVideo('20s', 'oversized long clip', 'part B create ($2.00, 20s) returned 200 with queue_id');
   const chB = await waitForNewOneOffChannel('part B one-off channel');
 
   const retrieveB = await retrieveVideo(queueIdB);
-  tb.check(
+  checkSizeLimitReply(
     'part B retrieve returned permanent 413 video_too_large with x-antseed-video-job-retired: 1',
-    retrieveB.status === 413
-      && retrieveB.json?.error?.code === 'video_too_large'
-      && retrieveB.json?.error?.bytes === PERMANENT_TOO_LARGE_BYTES
-      && retrieveB.json?.error?.max_bytes === BUYER_INITIAL_MAX_BYTES
-      && retrieveB.json?.error?.seller_max_bytes === SELLER_MAX_BYTES
-      && retrieveB.json?.retryable === false
-      && retrieveB.headers?.['x-antseed-video-job-retired'] === '1',
-    {
-      status: retrieveB.status,
-      retiredHeader: retrieveB.headers?.['x-antseed-video-job-retired'] ?? null,
-      body: errorPreview(retrieveB),
-    },
+    retrieveB,
+    { bytes: PERMANENT_TOO_LARGE_BYTES, retired: true },
   );
 
   const partBDone = await waitForChannelClosed(chB.channelId, {
@@ -142,30 +128,14 @@ export async function run(tb) {
     omitContentLength: false,
     cutAfterBytes: null,
   });
-  const createC = await createVideo('5s', 'recoverable clip above buyer 1 MiB cap');
-  const queueIdC = createC.json?.queue_id;
-  tb.check(
-    'part C create ($0.50, 5s) returned 200 with queue_id',
-    createC.status === 200 && typeof queueIdC === 'string' && queueIdC.length > 0,
-    { status: createC.status, body: errorPreview(createC) },
-  );
+  const queueIdC = await createQueuedVideo('5s', 'recoverable clip above buyer 1 MiB cap', 'part C create ($0.50, 5s) returned 200 with queue_id');
   const chC = await waitForNewOneOffChannel('part C one-off channel');
 
   const retrieveC1 = await retrieveVideo(queueIdC);
-  tb.check(
+  checkSizeLimitReply(
     'part C retrieve #1 returned recoverable 413 video_too_large without retiring the job',
-    retrieveC1.status === 413
-      && retrieveC1.json?.error?.code === 'video_too_large'
-      && retrieveC1.json?.error?.bytes === RECOVERABLE_TOO_LARGE_BYTES
-      && retrieveC1.json?.error?.max_bytes === BUYER_INITIAL_MAX_BYTES
-      && retrieveC1.json?.error?.seller_max_bytes === SELLER_MAX_BYTES
-      && retrieveC1.json?.retryable === false
-      && retrieveC1.headers?.['x-antseed-video-job-retired'] === undefined,
-    {
-      status: retrieveC1.status,
-      retiredHeader: retrieveC1.headers?.['x-antseed-video-job-retired'] ?? null,
-      body: errorPreview(retrieveC1),
-    },
+    retrieveC1,
+    { bytes: RECOVERABLE_TOO_LARGE_BYTES, retired: false },
   );
 
   const chCBeforeRestart = await tb.channelState(chC.channelId);
