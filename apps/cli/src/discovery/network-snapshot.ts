@@ -55,12 +55,31 @@ export async function loadBuyerSnapshot(dataDir: string): Promise<NetworkSnapsho
 }
 
 /**
+ * One bounded discovery pass: it usually ends before every subnet was asked,
+ * so a live peer can be missing from it. `includePeerId` (a seller reading its
+ * own standing) is therefore also looked up directly, with its domain and
+ * GitHub claims checked, because the pass does not wait for those.
+ */
+export async function discoverPeersIncluding(
+  node: Pick<AntseedNode, 'discoverPeers' | 'findPeer'>,
+  options: { serviceFilter?: string; includePeerId?: string } = {},
+): Promise<PeerInfo[]> {
+  // First, while no background sweep shares the DHT socket. A failed lookup never costs the caller the network view.
+  const included = options.includePeerId
+    ? await node.findPeer(options.includePeerId, { awaitExternalVerification: true }).catch(() => null)
+    : null
+  const peers = await node.discoverPeers(options.serviceFilter)
+  if (!included) return peers
+  return [included, ...peers.filter((peer) => peer.peerId.toLowerCase() !== included.peerId.toLowerCase())]
+}
+
+/**
  * One discovery pass with a short-lived buyer node (its own temporary identity), then stop. On-chain
  * enrichment reads go through the process's shared ChainRpcProvider (batched
  * into Multicall3: two round trips for every seller, plus one call per
  * delegated seller contract), tagged with `rpcSource`.
  */
-export async function discoverNetwork(config: AntseedConfig, options: { serviceFilter?: string; rpcSource?: string } = {}): Promise<NetworkSnapshot> {
+export async function discoverNetwork(config: AntseedConfig, options: { serviceFilter?: string; rpcSource?: string; includePeerId?: string } = {}): Promise<NetworkSnapshot> {
   const bootstrapNodes = config.network.bootstrapNodes.length > 0 ? toBootstrapConfig(parseBootstrapList(config.network.bootstrapNodes)) : undefined
   const payments = buildPaymentsConfig(config.payments?.crypto)
   const readProvider = payments?.rpcUrl && payments.chainId
@@ -83,7 +102,7 @@ export async function discoverNetwork(config: AntseedConfig, options: { serviceF
       try {
         // Inside the try: a start that fails partway is still stopped (the node releases what it opened).
         await node.start()
-        const peers = await node.discoverPeers(options.serviceFilter)
+        const peers = await discoverPeersIncluding(node, options)
         // Only stamp a refresh time when enrichment could have run, from the per-peer read times.
         const latest = peers.map((peer) => peer.onChainStatsFetchedAt ?? 0).reduce((max, value) => (value > max ? value : max), 0)
         return { peers, onChainStatsRefreshedAt: latest > 0 ? latest : null, sourceLabel: 'live DHT discovery' }

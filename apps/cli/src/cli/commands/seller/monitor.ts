@@ -4,7 +4,7 @@ import chalk from 'chalk';
 import Table from 'cli-table3';
 import pkg from '../../../../package.json' with { type: 'json' };
 import { resolveConfigPath } from '../../../config/loader.js';
-import type { FreeTierProgramView, SellerFreeTierProgramPatch, SellerLogDetail, SellerSettingsPatch, SellerSettingsService, SellerUnitComponent } from '../../../gateway/console-api/types.js';
+import type { FreeTierProgramView, SellerFreeTierProgramPatch, SellerLogDetail, SellerReputation, SellerSettingsPatch, SellerSettingsService, SellerUnitComponent } from '../../../gateway/console-api/types.js';
 import { SellerMonitor } from '../../../seller-monitor/service.js';
 import { unitPriceText } from '../../../seller-monitor/card.js';
 import { getGlobalOptions } from '../types.js';
@@ -27,6 +27,13 @@ export function sellerCommand(cmd: Command, sub: string): string {
 export function sellerMonitorFor(cmd: Command): SellerMonitor {
   const { dataDir, config } = getGlobalOptions(cmd);
   return new SellerMonitor({ dataDir: () => dataDir, configPath: () => resolveConfigPath(config), version: pkg.version });
+}
+
+/** Why there is no trust score: the network was not read, this seller was not found on it, or nothing about it is on-chain. */
+export function missingTrustText(reputation: Pick<SellerReputation, 'found' | 'network'>): string {
+  if (reputation.found) return 'No trust score yet: this seller is on the network, but no on-chain data was read for it.';
+  if (reputation.network.refreshedAt === null) return `No trust score to show: the network could not be read${reputation.network.error ? ` (${reputation.network.error})` : ''}.`;
+  return 'No trust score to show: this seller was not found on the network this time. Check that it is running and reachable from outside, then try again with --refresh.';
 }
 
 /** Runs a command body: `--json` prints the result as is, errors print their message and exit 1. */
@@ -306,7 +313,7 @@ export function registerSellerMonitorCommands(sellerCmd: Command): void {
     .option('--json', 'output as JSON', false)
     .action((options: { refresh: boolean; json: boolean }) => runMonitorCommand(options.json, () => sellerMonitorFor(sellerCmd).reputation({ wait: true, refresh: options.refresh }), (reputation) => {
       const trust = reputation.trust;
-      if (!trust) console.log(chalk.yellow('No trust score yet: this seller was not found on the network, or nothing about it is on-chain.'));
+      if (!trust) console.log(chalk.yellow(missingTrustText(reputation)));
       else {
         console.log(`${chalk.bold('Trust score')} ${trust.washFlagged ? 0 : trust.score.toFixed(1)} / 100${reputation.rank ? chalk.dim(`  (#${reputation.rank.position} of ${reputation.rank.of})`) : ''}`);
         const part = (label: string, value: { score: number; max: number } | null) => console.log(`  ${label.padEnd(18)} ${value ? `${value.score.toFixed(1)} / ${value.max}` : '—'}`);

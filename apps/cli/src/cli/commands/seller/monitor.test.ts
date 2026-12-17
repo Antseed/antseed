@@ -6,7 +6,7 @@ import test from 'node:test';
 import { Command } from 'commander';
 import { writeSellerFixture } from '../../../seller-monitor/fixture.js';
 import { registerSellerAlertsCommand } from './alerts.js';
-import { freeTierSummary, parseModelFreeTier, parsePrice, parseSince, parseStakeTiers, registerSellerMonitorCommands, resolvePriceTarget } from './monitor.js';
+import { freeTierSummary, missingTrustText, parseModelFreeTier, parsePrice, parseSince, parseStakeTiers, registerSellerMonitorCommands, resolvePriceTarget } from './monitor.js';
 
 const PEER = '5e11e5' + '0'.repeat(34);
 
@@ -145,4 +145,11 @@ test('free-tier flags: staked tiers, a model\'s own program, and the summary lin
   assert.deepEqual(service.freeTier, { maxRequestsPerAddress: 50 });
   assert.equal(service.pricing.inputUsdPerMillion, 0.6);
   assert.match((await run(env, ['settings'])).out, /50\/day per address, then paid · staked: 10000 ANTS 5×/);
+});
+
+test('a missing trust score says which of the three reasons it is', () => {
+  const network = { source: 'test', refreshedAt: 1, refreshing: false, error: null, peers: 3 };
+  assert.match(missingTrustText({ found: true, network }), /no on-chain data/);
+  assert.match(missingTrustText({ found: false, network }), /not found on the network this time/);
+  assert.match(missingTrustText({ found: false, network: { ...network, refreshedAt: null, error: 'dht down' } }), /could not be read \(dht down\)/);
 });
