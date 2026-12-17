@@ -98,4 +98,73 @@ describe('TrustSignalsClient', () => {
     expect(signals.get(SELLER_A)?.usageShareBps).toBe(2_500);
     expect(calls.mock.calls.length).toBeGreaterThan(2);
   });
+
+  it('omits sellers with incomplete configured on-chain reads from both signals and unregistered', async () => {
+    const makePartialProvider = (fail: (method: string, seller: string | undefined, agentId: bigint | undefined) => boolean) => {
+      const calls = vi.fn(async (tx: { to?: string; data?: string }): Promise<string> => {
+        const [requests] = MULTICALL_IFACE.decodeFunctionData('aggregate3', tx.data!) as unknown as [Array<{ target: string; callData: string }>];
+        const results = requests.map((request) => {
+          const parsed = IFACE.parseTransaction({ data: request.callData })!;
+          const [arg0, arg1] = parsed.args as unknown[];
+          const seller = typeof arg0 === 'string' ? arg0.toLowerCase() : typeof arg1 === 'string' ? arg1.toLowerCase() : undefined;
+          const agentId = typeof arg0 === 'bigint' && (parsed.name === 'getAgentStats' || parsed.name === 'poolWeightAtEpoch' || parsed.name === 'poolActiveStakeAtEpoch') ? arg0 : undefined;
+          if (fail(parsed.name, seller, agentId)) {
+            return { success: false, returnData: '0x' };
+          }
+          try { return { success: true, returnData: answer(request.target, request.callData) }; }
+          catch { return { success: false, returnData: '0x' }; }
+        });
+        return MULTICALL_IFACE.encodeFunctionResult('aggregate3', [results]);
+      });
+      const provider = { call: calls, getCode: vi.fn(async () => '0x6080'), provider: undefined } as unknown as AbstractProvider;
+      (provider as unknown as { provider: unknown }).provider = provider;
+      return provider;
+    };
+
+    // Failed currentEpoch leaves usage and power unread: registered sellers must be treated as failed reads,
+    // while confirmed unregistered sellers remain unregistered.
+    const noEpoch = await new TrustSignalsClient(
+      makePartialProvider((method) => method === 'currentEpoch'),
+      addresses,
+    ).readWithMisses([SELLER_A, SELLER_C]);
+    expect(noEpoch.signals.has(SELLER_A)).toBe(false);
+    expect(noEpoch.unregistered.has(SELLER_A)).toBe(false);
+    expect(noEpoch.unregistered.has(SELLER_C)).toBe(true);
+
+    // Failed usage read for SELLER_A only: SELLER_A omitted, SELLER_B still returned.
+    const partialUsage = await new TrustSignalsClient(
+      makePartialProvider((method, seller) => method === 'sellerPointsByEpoch' && seller === SELLER_A),
+      addresses,
+    ).readWithMisses([SELLER_A, SELLER_B]);
+    expect(partialUsage.signals.has(SELLER_A)).toBe(false);
+    expect(partialUsage.unregistered.has(SELLER_A)).toBe(false);
+    expect(partialUsage.signals.has(SELLER_B)).toBe(true);
+
+    // Failed pool weight read for SELLER_A only: SELLER_A omitted, SELLER_B still returned.
+    const partialPower = await new TrustSignalsClient(
+      makePartialProvider((method, _seller, agentId) => method === 'poolWeightAtEpoch' && agentId === 7n),
+      addresses,
+    ).readWithMisses([SELLER_A, SELLER_B]);
+    expect(partialPower.signals.has(SELLER_A)).toBe(false);
+    expect(partialPower.unregistered.has(SELLER_A)).toBe(false);
+    expect(partialPower.signals.has(SELLER_B)).toBe(true);
+
+    // Failed wash-trading verdict read when washTradingRegistry is configured: SELLER_A omitted.
+    const partialWash = await new TrustSignalsClient(
+      makePartialProvider((method, seller) => method === 'isProvenWashTrader' && seller === SELLER_A),
+      addresses,
+    ).readWithMisses([SELLER_A, SELLER_B]);
+    expect(partialWash.signals.has(SELLER_A)).toBe(false);
+    expect(partialWash.unregistered.has(SELLER_A)).toBe(false);
+    expect(partialWash.signals.has(SELLER_B)).toBe(true);
+
+    // Failed getAgentStats read for SELLER_A only: SELLER_A omitted, SELLER_B still returned.
+    const partialStats = await new TrustSignalsClient(
+      makePartialProvider((method, _seller, agentId) => method === 'getAgentStats' && agentId === 7n),
+      addresses,
+    ).readWithMisses([SELLER_A, SELLER_B]);
+    expect(partialStats.signals.has(SELLER_A)).toBe(false);
+    expect(partialStats.unregistered.has(SELLER_A)).toBe(false);
+    expect(partialStats.signals.has(SELLER_B)).toBe(true);
+  });
 });

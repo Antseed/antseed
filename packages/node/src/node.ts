@@ -162,6 +162,10 @@ export const ON_CHAIN_STATS_TTL_MS = 120_000;
  */
 export const ON_CHAIN_STATS_MISS_TTL_MS = 2 * 60_000;
 const ON_CHAIN_STATS_CACHE_MAX_ENTRIES = 4096;
+/** Initial backoff before retrying failed/incomplete on-chain trust signal reads. */
+const TRUST_RETRY_BASE_MS = 10_000;
+/** Upper bound on the backoff between on-chain trust signal retries. */
+const TRUST_RETRY_MAX_MS = 60_000;
 /** How long a verification read of a seller's services is reused before it is read again. */
 export const VERIFICATION_STATUS_TTL_MS = 120_000;
 /**
@@ -208,6 +212,7 @@ function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number): 
   if (read.washFlagged !== undefined) p.onChainWashFlagged = read.washFlagged;
   if (read.washShareBps !== undefined) p.onChainWashShareBps = read.washShareBps;
   p.onChainStatsFetchedAt = fetchedAt;
+  p.onChainStatsUnavailable = false;
 }
 
 export type { Provider, ProviderStreamCallbacks };
@@ -738,6 +743,10 @@ export class AntseedNode extends EventEmitter {
    * the seller-address resolution and the chain read.
    */
   private _onChainStatsCache = new Map<PeerId, { signals: TrustSignals | null; fetchedAt: number; sellerContract: string | null }>();
+  /** Peers whose latest on-chain trust read failed or returned incomplete data; retried on RPC recovery or backoff. */
+  private _pendingTrustRetryPeers = new Map<PeerId, PeerInfo>();
+  private _trustRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private _trustRetryAttempt = 0;
   /** Serializes non-blocking external claim verification for discovered peers. */
   private _externalVerificationChain: Promise<void> = Promise.resolve();
   private _identityHistoryCollector: IdentityHistoryCollector | undefined;
@@ -1148,6 +1157,9 @@ export class AntseedNode extends EventEmitter {
     this._verificationStatusCache.clear();
     this._onChainStatsCache.clear();
     this._pendingPartialEnrichment.clear();
+    this._pendingTrustRetryPeers.clear();
+    this._clearTrustRetryTimer();
+    this._trustRetryAttempt = 0;
     this._identityClient = null;
     this._sellerAddressResolver = null;
     this._buyerPaymentManager = null;
@@ -1273,7 +1285,11 @@ export class AntseedNode extends EventEmitter {
       if (!this._started) {
         return;
       }
-      const enriched = peersToEnrich.filter((peer) => typeof peer.onChainStatsFetchedAt === "number");
+      const enriched = peersToEnrich.filter((peer) =>
+        typeof peer.onChainStatsFetchedAt === "number"
+        || peer.onChainStatsUnavailable !== undefined
+        || typeof peer.onChainReputationScore === "number",
+      );
       if (enriched.length === 0) {
         return;
       }
@@ -1387,11 +1403,34 @@ export class AntseedNode extends EventEmitter {
         results,
       });
       peer.verificationResults = results;
-      applyTrust(peer);
+      this._applyTrustAfterExternalVerification(peer);
       return peer;
     } catch (err) {
       debugWarn(`[Node] External verification failed for ${peer.peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
       return null;
+    }
+  }
+
+  /**
+   * Recompute trust after external claim verification completes. When on-chain
+   * trust reads are enabled, only score once this peer has a confirmed on-chain
+   * outcome (complete stats or confirmed unregistered), so an RPC outage or
+   * slower chain read never produces a partial identity+free-model score.
+   */
+  private _applyTrustAfterExternalVerification(peer: PeerInfo): void {
+    if (!this._trustSignalsClient || typeof peer.onChainStatsFetchedAt === 'number') {
+      applyTrust(peer);
+      return;
+    }
+    const cached = this._onChainStatsCache.get(peer.peerId);
+    if (cached && cached.sellerContract === sellerContractOf(peer)) {
+      if (cached.signals) {
+        applyTrustSignals(peer, cached.signals, cached.fetchedAt);
+        applyTrust(peer);
+      } else if (Date.now() - cached.fetchedAt < ON_CHAIN_STATS_MISS_TTL_MS) {
+        peer.onChainStatsUnavailable = false;
+        applyTrust(peer);
+      }
     }
   }
 
@@ -1562,6 +1601,52 @@ export class AntseedNode extends EventEmitter {
     }
   }
 
+  private _clearTrustRetryTimer(): void {
+    if (this._trustRetryTimer) {
+      clearTimeout(this._trustRetryTimer);
+      this._trustRetryTimer = null;
+    }
+  }
+
+  private _scheduleTrustRetry(): void {
+    if (!this._started || !this._trustSignalsClient || this._pendingTrustRetryPeers.size === 0) return;
+    if (this._rpcHealth && !this._rpcHealth.reachable) return;
+    if (this._trustRetryTimer) return;
+    const delay = Math.min(TRUST_RETRY_BASE_MS * 2 ** this._trustRetryAttempt, TRUST_RETRY_MAX_MS);
+    this._trustRetryAttempt += 1;
+    this._trustRetryTimer = setTimeout(() => {
+      this._trustRetryTimer = null;
+      this._retryPendingTrustEnrichment();
+    }, delay);
+    this._trustRetryTimer.unref?.();
+  }
+
+  private _onRpcReady(): void {
+    debugLog("[Node] Chain RPC reachable — on-chain reads enabled");
+    this.emit("payments:rpc-ready");
+    this._trustRetryAttempt = 0;
+    this._retryPendingTrustEnrichment();
+  }
+
+  private _retryPendingTrustEnrichment(): void {
+    if (!this._started || !this._trustSignalsClient || this._pendingTrustRetryPeers.size === 0) return;
+    this._clearTrustRetryTimer();
+    this._partialPeerEnrichmentChain = this._partialPeerEnrichmentChain.then(async () => {
+      if (!this._started || !this._trustSignalsClient || this._pendingTrustRetryPeers.size === 0) return;
+      if (this._rpcHealth && !this._rpcHealth.reachable) return;
+      const peersToRetry = [...this._pendingTrustRetryPeers.values()];
+      this._attachCachedExternalVerificationResults(peersToRetry);
+      await this._enrichPeersWithOnChainStats(peersToRetry);
+      if (!this._started) return;
+      const resolved = peersToRetry.filter((peer) => !this._pendingTrustRetryPeers.has(peer.peerId));
+      if (resolved.length === 0) return;
+      debugLog(`[Node] Retried on-chain enrichment resolved ${resolved.length} peer(s)`);
+      this.emit("peers:discovered", resolved);
+    }).catch((err) => {
+      debugWarn(`[Node] Retried on-chain enrichment failed: ${err instanceof Error ? err.message : err}`);
+    });
+  }
+
   private async _enrichPeersWithTrustSignals(peers: PeerInfo[]): Promise<void> {
     const client = this._trustSignalsClient;
     if (!client || peers.length === 0) {
@@ -1571,8 +1656,28 @@ export class AntseedNode extends EventEmitter {
     const nowMs = Date.now();
     const peersWithCompleteStats = new Set<PeerInfo>();
     const toResolve: PeerInfo[] = [];
+    const markFailed = (p: PeerInfo): void => {
+      const previous = this._onChainStatsCache.get(p.peerId);
+      if (previous?.signals && previous.sellerContract === sellerContractOf(p)) {
+        applyTrustSignals(p, previous.signals, previous.fetchedAt);
+        peersWithCompleteStats.add(p);
+      } else if (typeof p.onChainStatsFetchedAt !== 'number') {
+        p.onChainStatsUnavailable = true;
+      }
+      if (!this._pendingTrustRetryPeers.has(p.peerId) && this._pendingTrustRetryPeers.size >= ON_CHAIN_STATS_CACHE_MAX_ENTRIES) {
+        const oldest = this._pendingTrustRetryPeers.keys().next().value;
+        if (oldest !== undefined) this._pendingTrustRetryPeers.delete(oldest);
+      }
+      this._pendingTrustRetryPeers.set(p.peerId, p);
+    };
+    const markResolved = (p: PeerInfo): void => {
+      this._pendingTrustRetryPeers.delete(p.peerId);
+    };
+
     for (const p of peers) {
       if (typeof p.onChainStatsFetchedAt === 'number' && nowMs - p.onChainStatsFetchedAt < ON_CHAIN_STATS_TTL_MS) {
+        p.onChainStatsUnavailable = false;
+        markResolved(p);
         peersWithCompleteStats.add(p);
         continue;
       }
@@ -1580,15 +1685,35 @@ export class AntseedNode extends EventEmitter {
       // A changed seller contract resolves to another address: read again.
       const cacheTtlMs = cached?.signals ? ON_CHAIN_STATS_TTL_MS : ON_CHAIN_STATS_MISS_TTL_MS;
       if (cached && cached.sellerContract === sellerContractOf(p) && nowMs - cached.fetchedAt < cacheTtlMs) {
+        markResolved(p);
         if (cached.signals) {
           applyTrustSignals(p, cached.signals, cached.fetchedAt);
           peersWithCompleteStats.add(p);
+        } else {
+          p.onChainStatsUnavailable = false;
+          if (typeof p.onChainStatsFetchedAt !== 'number' && typeof p.onChainReputationScore !== 'number') {
+            peersWithCompleteStats.add(p);
+          }
         }
         continue;
       }
       toResolve.push(p);
     }
+    if (toResolve.length === 0) {
+      this._applyTrust(peers, peersWithCompleteStats);
+      if (this._pendingTrustRetryPeers.size === 0) {
+        this._trustRetryAttempt = 0;
+        this._clearTrustRetryTimer();
+      }
+      return;
+    }
+    if (this._rpcHealth && !this._rpcHealth.reachable) {
+      for (const p of toResolve) markFailed(p);
+      this._applyTrust(peers, peersWithCompleteStats);
+      return;
+    }
     const stale: Array<{ peer: PeerInfo; address: string }> = [];
+    let hadFailure = false;
     // Resolving a seller contract's operator is an eth_call per peer (cached
     // by the resolver), so they run one at a time.
     for (const p of toResolve) {
@@ -1598,11 +1723,17 @@ export class AntseedNode extends EventEmitter {
           : peerIdToAddress(p.peerId);
         stale.push({ peer: p, address });
       } catch {
-        // Unresolvable seller address: leave the previous snapshot in place.
+        // Unresolvable seller address: keep previous snapshot if any and retry later.
+        hadFailure = true;
+        markFailed(p);
       }
     }
     if (stale.length === 0) {
       this._applyTrust(peers, peersWithCompleteStats);
+      if (hadFailure) {
+        this._rpcHealth?.reportFailure();
+        this._scheduleTrustRetry();
+      }
       return;
     }
     let signals: Map<string, TrustSignals>;
@@ -1611,7 +1742,10 @@ export class AntseedNode extends EventEmitter {
       ({ signals, unregistered } = await client.readWithMisses([...new Set(stale.map((entry) => entry.address))]));
     } catch (err) {
       debugWarn(`[Node] On-chain trust signal read failed: ${err instanceof Error ? err.message : err}`);
+      for (const { peer: p } of stale) markFailed(p);
       this._applyTrust(peers, peersWithCompleteStats);
+      this._rpcHealth?.reportFailure();
+      this._scheduleTrustRetry();
       return;
     }
     const fetchedAt = Date.now();
@@ -1621,20 +1755,30 @@ export class AntseedNode extends EventEmitter {
       if (read) {
         this._onChainStatsCache.set(p.peerId, { signals: read, fetchedAt, sellerContract: sellerContractOf(p) });
         applyTrustSignals(p, read, fetchedAt);
+        markResolved(p);
         peersWithCompleteStats.add(p);
       } else if (unregistered.has(address)) {
         this._onChainStatsCache.set(p.peerId, { signals: null, fetchedAt, sellerContract: sellerContractOf(p) });
-      } else {
-        // The read failed (e.g. a throttled call): nothing is cached, so the
-        // next pass retries it, and a previous snapshot is still shown.
-        const previous = this._onChainStatsCache.get(p.peerId);
-        if (previous?.signals && previous.sellerContract === sellerContractOf(p)) {
-          applyTrustSignals(p, previous.signals, previous.fetchedAt);
+        p.onChainStatsUnavailable = false;
+        markResolved(p);
+        if (typeof p.onChainStatsFetchedAt !== 'number' && typeof p.onChainReputationScore !== 'number') {
           peersWithCompleteStats.add(p);
         }
+      } else {
+        // The read failed or returned incomplete data: nothing is cached, so
+        // the next pass retries it, and a previous snapshot is still shown.
+        hadFailure = true;
+        markFailed(p);
       }
     }
     this._applyTrust(peers, peersWithCompleteStats);
+    if (this._pendingTrustRetryPeers.size === 0) {
+      this._trustRetryAttempt = 0;
+      this._clearTrustRetryTimer();
+    } else if (hadFailure) {
+      this._rpcHealth?.reportFailure();
+      this._scheduleTrustRetry();
+    }
   }
 
   private _pruneOnChainStatsCache(nowMs: number): void {
@@ -2850,10 +2994,7 @@ export class AntseedNode extends EventEmitter {
       this._rpcHealth = new RpcHealthMonitor({
         rpcUrls: [payments.rpcUrl, ...(payments.fallbackRpcUrls ?? [])],
       });
-      this._rpcHealth.onReady(() => {
-        debugLog("[Node] Chain RPC reachable — on-chain reads enabled");
-        this.emit("payments:rpc-ready");
-      });
+      this._rpcHealth.onReady(() => this._onRpcReady());
       this._rpcHealth.start();
     }
 

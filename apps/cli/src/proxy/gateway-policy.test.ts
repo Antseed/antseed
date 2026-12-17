@@ -2123,3 +2123,54 @@ test('a speech request the buyer cannot fund falls back to a free speech seller'
   // The dearest (most trusted) seller refused; the other paid one is skipped; the free one answered.
   assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [dearSpeech.peerId, freeSpeech.peerId])
 })
+
+test('route-preview marks unavailable on-chain trust clearly, enforces minTrustScore, and refreshes once data arrives', async (t) => {
+  const unavailablePeer: PeerInfo = {
+    ...makePeer('e', { input: 1, output: 1, trust: 0 }),
+    onChainReputationScore: undefined,
+    onChainStatsUnavailable: true,
+  }
+  const h = await startHarness(t, [unavailablePeer], { routingPreferences: prefs60 })
+  ;(h.proxy as any)._getPeers = async () => (h.proxy as any)._cachedPeers
+
+  const before = await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers: withPolicy({ minTrustScore: 60 }) })
+  assert.equal(before.status, 200)
+  const beforeBody = await before.json() as { candidates: Array<{ peerId: string; eligible: boolean; trustScore: number | null; reasons: string[] }> }
+  const candidateBefore = beforeBody.candidates.find((c) => c.peerId === unavailablePeer.peerId)
+  assert.ok(candidateBefore)
+  assert.equal(candidateBefore.eligible, false)
+  assert.equal(candidateBefore.trustScore, null)
+  assert.ok(
+    candidateBefore.reasons.some((reason) => reason.includes('on-chain data unavailable')),
+    `expected unavailable on-chain reason, got ${JSON.stringify(candidateBefore.reasons)}`,
+  )
+  // Standalone buyer routing preferences (without a gateway policy header) report the same unavailable reason.
+  const beforeStandalone = await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers: { [GATEWAY_CONTROL_HEADER]: SECRET } })
+  assert.equal(beforeStandalone.status, 200)
+  const standaloneBody = await beforeStandalone.json() as { candidates: Array<{ peerId: string; eligible: boolean; trustScore: number | null; reasons: string[] }> }
+  const standaloneBefore = standaloneBody.candidates.find((c) => c.peerId === unavailablePeer.peerId)
+  assert.ok(standaloneBefore)
+  assert.equal(standaloneBefore.eligible, false)
+  assert.equal(standaloneBefore.trustScore, null)
+  assert.ok(
+    standaloneBefore.reasons.some((reason) => reason.includes('on-chain data unavailable')),
+    `expected standalone unavailable on-chain reason, got ${JSON.stringify(standaloneBefore.reasons)}`,
+  )
+  // Trust threshold stays enforced while on-chain trust cannot be verified.
+  assert.notEqual((await chat(h, withPolicy({ minTrustScore: 60 }))).status, 200)
+
+  // Once on-chain stats arrive, eligibility and trust score recover automatically.
+  ;(h.proxy as any)._replacePeers([{
+    ...makePeer('e', { input: 1, output: 1, trust: 72.67 }),
+    onChainStatsFetchedAt: Date.now(),
+  }])
+  const after = await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers: withPolicy({ minTrustScore: 60 }) })
+  assert.equal(after.status, 200)
+  const afterBody = await after.json() as { candidates: Array<{ peerId: string; eligible: boolean; trustScore: number | null; reasons: string[] }> }
+  const candidateAfter = afterBody.candidates.find((c) => c.peerId === unavailablePeer.peerId)
+  assert.ok(candidateAfter)
+  assert.equal(candidateAfter.eligible, true)
+  assert.equal(candidateAfter.trustScore, 72.67)
+  assert.ok(candidateAfter.reasons.every((reason) => !reason.includes('trust') && !reason.includes('unavailable')))
+  assert.equal((await chat(h, withPolicy({ minTrustScore: 60 }))).status, 200)
+})

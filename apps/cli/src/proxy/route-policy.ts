@@ -91,6 +91,8 @@ export interface PolicyPeerFacts {
   peerId: string
   /** Buyer trust score, 0–100 (null when unscored). */
   trustScore: number | null
+  /** True when the buyer could not read on-chain trust data for this seller. */
+  trustUnavailable?: boolean
   /** Why `trustScore` is below the seller's own score (a ranking penalty), named in trust exclusions. */
   trustPenalty?: string | null
   /** Reputation used by the buyer's `minPeerReputation`, 0–100 (null when unknown). */
@@ -137,7 +139,11 @@ export function policyExclusionReasons(policy: RoutingPolicy, facts: PolicyPeerF
     reasons.push(idIn(policy.blockedPeerIds, facts.peerId) ? 'blocked' : 'not in allow list')
   }
   if (policy.minTrustScore !== undefined && policy.minTrustScore > 0) {
-    if (facts.trustScore === null) reasons.push(`trust unknown, minimum ${policy.minTrustScore}`)
+    if (facts.trustScore === null) {
+      reasons.push(facts.trustUnavailable
+        ? `trust unverified (on-chain data unavailable), minimum ${policy.minTrustScore}`
+        : `trust unknown, minimum ${policy.minTrustScore}`)
+    }
     else if (facts.trustScore < policy.minTrustScore) reasons.push(`${trustLabel(facts.trustScore, facts.trustPenalty)} below ${policy.minTrustScore}`)
   }
   if (policy.minReputation !== undefined && policy.minReputation > 0) {
@@ -212,12 +218,17 @@ export function preferenceExclusionReasons(
   peerId: string,
   effectiveTrust: number | null,
   trustPenalty: string | null = null,
+  trustUnavailable = false,
 ): string[] {
   const reasons: string[] = []
   if (idIn(prefs.blockedPeerIds, peerId)) reasons.push('blocked by buyer config')
   else if (prefs.allowedPeerIds.length > 0 && !idIn(prefs.allowedPeerIds, peerId)) reasons.push('not in buyer allow list')
   if (prefs.minTrustScore > 0) {
-    if (effectiveTrust === null) reasons.push(`trust unknown, buyer minimum ${prefs.minTrustScore}`)
+    if (effectiveTrust === null) {
+      reasons.push(trustUnavailable
+        ? `trust unverified (on-chain data unavailable), buyer minimum ${prefs.minTrustScore}`
+        : `trust unknown, buyer minimum ${prefs.minTrustScore}`)
+    }
     else if (effectiveTrust < prefs.minTrustScore) reasons.push(`${trustLabel(effectiveTrust, trustPenalty)} below buyer minimum ${prefs.minTrustScore}`)
   }
   return reasons

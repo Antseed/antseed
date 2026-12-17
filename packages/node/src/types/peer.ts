@@ -146,6 +146,13 @@ export interface PeerInfo {
    * Used to throttle repeat chain reads across discovery cycles.
    */
   onChainStatsFetchedAt?: number;
+  /**
+   * True when the buyer attempted to read on-chain trust signals for this peer,
+   * the read failed or returned incomplete data, and no cached on-chain snapshot
+   * was available. False once an on-chain check succeeds (including a confirmed
+   * unregistered seller) so merged peer updates clear any prior unavailable mark.
+   */
+  onChainStatsUnavailable?: boolean;
   /** Full peer metadata, if available (set after metadata resolution). */
   metadata?: PeerMetadata;
   /** Buyer-computed results for external ownership claims announced in metadata. */

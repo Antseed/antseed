@@ -1319,6 +1319,9 @@ export function parsePersistedPeers(
     if (typeof entry.onChainStatsFetchedAt === 'number' && Number.isFinite(entry.onChainStatsFetchedAt)) {
       peer.onChainStatsFetchedAt = entry.onChainStatsFetchedAt
     }
+    if (entry.onChainStatsUnavailable === true && peer.onChainStatsFetchedAt === undefined) {
+      peer.onChainStatsUnavailable = true
+    }
     for (const key of ['onChainDiffServices', 'onChainSameServices'] as const) {
       const services = entry[key]
       if (!Array.isArray(services)) continue
@@ -1352,11 +1355,19 @@ export function parsePersistedPeers(
     }
     // Re-score from the persisted signals rather than trusting the stored
     // number: identity evidence expires, so a cached score can go stale. When
-    // nothing scoreable was persisted, keep whatever score the row carried.
-    const trust = computeTrustScore(peer, nowMs)
-    if (trust) {
-      peer.trust = trust
-      peer.onChainReputationScore = trust.score
+    // on-chain trust reads were unavailable (and no complete snapshot was
+    // persisted), keep the peer unscored instead of computing an off-chain
+    // identity+free-model score. When nothing scoreable was persisted, keep
+    // whatever score the row carried.
+    if (peer.onChainStatsUnavailable === true) {
+      delete peer.trust
+      delete peer.onChainReputationScore
+    } else {
+      const trust = computeTrustScore(peer, nowMs)
+      if (trust) {
+        peer.trust = trust
+        peer.onChainReputationScore = trust.score
+      }
     }
     peers.push(peer)
   }
@@ -1993,6 +2004,7 @@ export class BuyerProxy {
     return {
       peerId: peer.peerId,
       trustScore: modelTrust.trust,
+      ...(peer.onChainStatsUnavailable === true ? { trustUnavailable: true } : {}),
       ...(modelTrust.cut ? { trustPenalty: diffTrustPenalty(modelTrust.raw) } : {}),
       reputation: score,
       inputUsdPerMillion: offer?.inputUsdPerMillion ?? null,
@@ -2254,7 +2266,13 @@ export class BuyerProxy {
           candidates.push(candidate)
         } else {
           verdicts.get(candidate.peerId)?.reasons.push(
-            ...preferenceExclusionReasons(routingPreferences, candidate.peerId, modelRouteReputationScore(candidate), trustPenalty(candidate)),
+            ...preferenceExclusionReasons(
+              routingPreferences,
+              candidate.peerId,
+              modelRouteReputationScore(candidate),
+              trustPenalty(candidate),
+              candidate.peer.onChainStatsUnavailable === true,
+            ),
           )
         }
       }
@@ -3186,12 +3204,50 @@ export class BuyerProxy {
     const prevById = new Map(this._cachedPeers.map((p) => [p.peerId, p]))
     const now = Date.now()
 
+    const hasRawOnChainSignals = (candidate: PeerInfo): boolean => (
+      candidate.onChainUsageEpoch !== undefined
+      || candidate.onChainPoolPowerShareBps !== undefined
+      || candidate.onChainUsageShareBps !== undefined
+      || candidate.onChainChannelCount !== undefined
+      || candidate.onChainWashFlagged !== undefined
+    )
+
+    const onChainSnapshotFields = [
+      'onChainStatsFetchedAt',
+      'onChainAgentId',
+      'onChainChannelCount',
+      'onChainGhostCount',
+      'onChainTotalVolumeUsdcMicros',
+      'onChainLastSettledAtSec',
+      'onChainStakedAtSec',
+      'onChainUsageEpoch',
+      'onChainUsageShareBps',
+      'onChainUsageLastEpochUsdcMicros',
+      'onChainPoolStakeAnts',
+      'onChainPoolPowerShareBps',
+      'onChainWashFlagged',
+      'onChainWashShareBps',
+      'onChainSybilRisk',
+      'onChainSybilFlags',
+      'onChainReputationScore',
+      'trust',
+    ] as const satisfies readonly (keyof PeerInfo)[]
+
     // For peers re-observed in this scan, preserve `lastReachedAt` from the
     // previous cache entry — the DHT announcement doesn't carry that field,
     // and losing it on each refresh would defeat the carry-forward tracking.
     const merged: PeerInfo[] = incoming.map((peer) => {
       const prev = prevById.get(peer.peerId)
-      if (!prev) return peer
+      if (!prev) {
+        const nextPeer: PeerInfo = { ...peer }
+        if (nextPeer.onChainStatsUnavailable === true && typeof nextPeer.onChainStatsFetchedAt !== 'number') {
+          delete nextPeer.onChainReputationScore
+          delete nextPeer.trust
+        } else if (nextPeer.onChainStatsUnavailable === false) {
+          delete nextPeer.onChainStatsUnavailable
+        }
+        return nextPeer
+      }
       const metadata = peer.metadata || prev.metadata
         ? { ...(prev.metadata ?? {}), ...(peer.metadata ?? {}) } as PeerMetadata
         : undefined
@@ -3208,6 +3264,40 @@ export class BuyerProxy {
       }
       if (prev.lastReachedAt && (!peer.lastReachedAt || prev.lastReachedAt > peer.lastReachedAt)) {
         mergedPeer.lastReachedAt = prev.lastReachedAt
+      }
+      // Keep on-chain trust state coherent across async discovery, external
+      // verification, and retried on-chain enrichment updates.
+      const incomingHasChainStats = typeof peer.onChainStatsFetchedAt === 'number'
+      const prevHasChainStats = typeof prev.onChainStatsFetchedAt === 'number'
+      if (incomingHasChainStats) {
+        delete mergedPeer.onChainStatsUnavailable
+        if (peer.verificationResults === undefined && prev.verificationResults !== undefined && hasRawOnChainSignals(mergedPeer)) {
+          const combined = computeTrustScore(mergedPeer, now)
+          if (combined) {
+            mergedPeer.trust = combined
+            mergedPeer.onChainReputationScore = combined.score
+          }
+        }
+      } else if (prevHasChainStats) {
+        delete mergedPeer.onChainStatsUnavailable
+        const restoreField = <K extends (typeof onChainSnapshotFields)[number]>(field: K): void => {
+          if (prev[field] !== undefined) mergedPeer[field] = prev[field]
+          else delete mergedPeer[field]
+        }
+        for (const field of onChainSnapshotFields) restoreField(field)
+        if (peer.verificationResults !== undefined && hasRawOnChainSignals(mergedPeer)) {
+          const combined = computeTrustScore(mergedPeer, now)
+          if (combined) {
+            mergedPeer.trust = combined
+            mergedPeer.onChainReputationScore = combined.score
+          }
+        }
+      } else if (peer.onChainStatsUnavailable === true) {
+        mergedPeer.onChainStatsUnavailable = true
+        delete mergedPeer.onChainReputationScore
+        delete mergedPeer.trust
+      } else if (peer.onChainStatsUnavailable === false) {
+        delete mergedPeer.onChainStatsUnavailable
       }
       return mergedPeer
     })
@@ -3296,6 +3386,7 @@ export class BuyerProxy {
         onChainSybilRisk: p.onChainSybilRisk ?? null,
         onChainSybilFlags: p.onChainSybilFlags ?? null,
         onChainStatsFetchedAt: p.onChainStatsFetchedAt ?? null,
+        ...(p.onChainStatsUnavailable === true ? { onChainStatsUnavailable: true } : {}),
         // Services with a live DIFF verdict on AntseedVerificationResults; their
         // effective reputation keeps 10%.
         onChainDiffServices: p.onChainDiffServices ?? null,
@@ -3784,6 +3875,7 @@ export class BuyerProxy {
         providerServicePerformance: p.providerServicePerformance,
         reputationScore: p.reputationScore,
         onChainReputationScore: p.onChainReputationScore ?? null,
+        ...(p.onChainStatsUnavailable === true ? { onChainStatsUnavailable: true } : {}),
         trust: p.trust ?? null,
         onChainAgentId: p.onChainAgentId ?? null,
         onChainPoolStakeAnts: p.onChainPoolStakeAnts ?? null,

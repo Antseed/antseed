@@ -5792,6 +5792,172 @@ test('parsePersistedPeers restores GitHub identity history but never trusts pers
   assert.equal(stale, undefined)
 })
 
+test('parsePersistedPeers keeps peers with unavailable on-chain stats unscored across restarts', () => {
+  const verificationResults = {
+    identityHistory: {
+      version: 1,
+      identities: [{
+        kind: 'domain', claim: 'example.com', identityId: 'domain:example.com',
+        status: 'available', fetchedAtMs: NOW - 500, createdAtMs: NOW - 10 * 365.25 * 86_400_000,
+      }],
+    },
+    verified: true,
+    checkedAtMs: NOW - 500,
+    domains: [{
+      domain: 'example.com', peerId: validPeerId, verified: true, method: 'dns-txt',
+      checkedAtMs: NOW - 500, attempts: [{ method: 'dns-txt', verified: true }],
+    }],
+    github: [],
+  }
+  const [peer] = parsePersistedPeers({
+    discoveredPeers: [{
+      peerId: validPeerId,
+      providers: ['openai'],
+      providerPricing: {
+        openai: {
+          defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+          services: { 'free-model': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+        },
+      },
+      lastSeen: NOW - 1_000,
+      onChainStatsUnavailable: true,
+      onChainStatsFetchedAt: null,
+      onChainReputationScore: null,
+      verifications: { domains: [{ domain: 'example.com', methods: ['dns-txt'] }] },
+      verificationResults,
+    }],
+  }, NOW)
+  assert.ok(peer)
+  assert.equal(peer!.onChainStatsUnavailable, true)
+  assert.equal(peer!.onChainReputationScore, undefined)
+  assert.equal(peer!.trust, undefined)
+})
+
+test('BuyerProxy._replacePeers preserves verified on-chain scores against partial updates and clears onChainStatsUnavailable on recovery', () => {
+  const recent = Date.now()
+  const peerId = 'a'.repeat(40) as PeerInfo['peerId']
+  const verified: PeerInfo = {
+    peerId,
+    providers: ['openai'],
+    lastSeen: recent - 10_000,
+    onChainAgentId: 7,
+    onChainChannelCount: 40,
+    onChainTotalVolumeUsdcMicros: 100_000_000,
+    onChainUsageEpoch: 22,
+    onChainUsageShareBps: 500,
+    onChainPoolPowerShareBps: 1_000,
+    onChainWashFlagged: false,
+    onChainStatsFetchedAt: recent - 10_000,
+    onChainReputationScore: 73.5,
+    trust: {
+      score: 73.5,
+      history: { score: 0, channelCount: 40, totalVolumeUsdcMicros: 100_000_000 },
+      usage: { score: 20, shareBps: 500, epoch: 21 },
+      power: { score: 53.5, shareBps: 1_000, epoch: 22 },
+      identity: null,
+      freeModels: null,
+      washFlagged: false,
+    },
+  }
+  const proxy = makeBuyerProxyWithPeers([verified], [verified], permissiveRouter())
+  ;(proxy as any)._mergeStateFile = async () => true
+  ;(proxy as any)._replacePeers([verified])
+
+  // An incoming update without onChainStatsFetchedAt (including explicit undefined
+  // on-chain fields emitted by _lookupResultToPeerInfo plus external verification results)
+  // must preserve the verified on-chain snapshot fields and combine them with verified identity.
+  const verifiedDomainResults = {
+    verified: true,
+    checkedAtMs: recent,
+    domains: [{
+      domain: 'example.com', peerId, verified: true, method: 'dns-txt' as const,
+      checkedAtMs: recent, attempts: [{ method: 'dns-txt' as const, verified: true }],
+    }],
+    github: [],
+    identityHistory: {
+      version: 1 as const,
+      identities: [{
+        kind: 'domain' as const, claim: 'example.com', identityId: 'domain:example.com',
+        status: 'available' as const, fetchedAtMs: recent, createdAtMs: recent - 10 * 365.25 * 86_400_000,
+      }],
+    },
+  }
+  const partialUpdate: PeerInfo = {
+    peerId,
+    providers: ['openai'],
+    lastSeen: recent,
+    onChainChannelCount: undefined,
+    onChainGhostCount: undefined,
+    onChainStatsFetchedAt: undefined,
+    verificationResults: verifiedDomainResults,
+    onChainReputationScore: 5.16,
+    trust: {
+      score: 5.16,
+      history: null,
+      usage: null,
+      power: null,
+      identity: { score: 0.16, kind: 'domain', claim: 'example.com' },
+      freeModels: { score: 5, service: 'free-model' },
+      washFlagged: null,
+    },
+  }
+  ;(proxy as any)._replacePeers([partialUpdate])
+  const afterPartial = ((proxy as any)._cachedPeers as PeerInfo[])[0]!
+  assert.ok((afterPartial.onChainReputationScore ?? 0) > 60, `expected verified score to survive, got ${afterPartial.onChainReputationScore}`)
+  assert.equal(afterPartial.onChainChannelCount, 40)
+  assert.equal(afterPartial.onChainStatsFetchedAt, recent - 10_000)
+  assert.equal(afterPartial.trust?.history?.channelCount, 40)
+  assert.notEqual(afterPartial.trust?.power, null)
+  assert.equal(afterPartial.trust?.identity?.kind, 'domain')
+
+  // A cold-start peer with unavailable on-chain stats drops any partial score and clears the flag once a read succeeds.
+  const coldId = 'b'.repeat(40) as PeerInfo['peerId']
+  const coldUnavailable: PeerInfo = {
+    peerId: coldId,
+    providers: ['openai'],
+    lastSeen: recent,
+    onChainReputationScore: 5.16,
+    onChainStatsUnavailable: true,
+  }
+  ;(proxy as any)._replacePeers([coldUnavailable])
+  const cachedCold = ((proxy as any)._cachedPeers as PeerInfo[]).find((p) => p.peerId === coldId)!
+  assert.equal(cachedCold.onChainStatsUnavailable, true)
+  assert.equal(cachedCold.onChainReputationScore, undefined)
+
+  // Recovery: full on-chain stats arrive and clear onChainStatsUnavailable.
+  ;(proxy as any)._replacePeers([{
+    peerId: coldId,
+    providers: ['openai'],
+    lastSeen: recent + 5_000,
+    onChainAgentId: 8,
+    onChainStatsFetchedAt: recent + 5_000,
+    onChainStatsUnavailable: false,
+    onChainReputationScore: 72.67,
+  }])
+  const recovered = ((proxy as any)._cachedPeers as PeerInfo[]).find((p) => p.peerId === coldId)!
+  assert.equal(recovered.onChainStatsUnavailable, undefined)
+  assert.equal(recovered.onChainReputationScore, 72.67)
+
+  // A peer hydrated with onChainStatsUnavailable: true also clears the mark once confirmed unregistered.
+  const unregId = 'c'.repeat(40) as PeerInfo['peerId']
+  ;(proxy as any)._replacePeers([{
+    peerId: unregId,
+    providers: ['openai'],
+    lastSeen: recent,
+    onChainStatsUnavailable: true,
+  }])
+  ;(proxy as any)._replacePeers([{
+    peerId: unregId,
+    providers: ['openai'],
+    lastSeen: recent + 5_000,
+    onChainStatsUnavailable: false,
+    onChainReputationScore: 5.16,
+  }])
+  const confirmedUnreg = ((proxy as any)._cachedPeers as PeerInfo[]).find((p) => p.peerId === unregId)!
+  assert.equal(confirmedUnreg.onChainStatsUnavailable, undefined)
+  assert.equal(confirmedUnreg.onChainReputationScore, 5.16)
+})
+
 test('parsePersistedPeers leaves metadata undefined when sellerContract is absent', () => {
   const [peer] = parsePersistedPeers(
     {
