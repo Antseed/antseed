@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Docs: the Quickstart opens with a prompt to paste into a coding agent, which sets up the gateway with the skill at antseed.com/skill.md and leaves claiming the console and adding funds to you.
+
 ## 2026-12-16 — CLI 0.1.282, Desktop 0.2.114
 
 ### Packages

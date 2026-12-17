@@ -8,6 +8,18 @@ description: Run an Antseed gateway, claim its console, add funds, create an API
 
 This guide takes you from nothing to a working API request through your own Antseed gateway. The gateway gives you an OpenAI- and Anthropic-compatible API, API keys with budgets, and a web console at `/console` where you manage everything.
 
+## Let your agent set it up
+
+If you use a coding agent such as Claude Code or Codex, copy and paste this to it:
+
+```text
+Set up Antseed for me with the skill at https://antseed.com/skill.md. Run the gateway on this computer, send me the console link, and connect this tool.
+```
+
+The agent installs and starts the gateway and connects your tool to it. Two steps stay with you, because the skill leaves them to you. You open the console link to [claim the console](#claim-the-console), and you [add funds](#add-funds) by card or USDC if you want paid models. Providers marked **Free** work without funds.
+
+To do it yourself, follow the steps below.
+
 Pick where the gateway runs, then follow the common steps.
 
 - **On a server** (recommended): always on, reachable over HTTPS by your team, your agents and your tools on any machine.
