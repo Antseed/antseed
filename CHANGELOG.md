@@ -6,6 +6,35 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-12-17 — CLI 0.1.283, Node 0.2.206
+
+### Packages
+
+- `@antseed/api-adapter@0.1.77`
+- `@antseed/buyer-core@0.1.67`
+- `@antseed/connected-apps@0.1.19`
+- `@antseed/node@0.2.206`
+- `@antseed/protocol@0.1.25`
+- `@antseed/provider-core@0.2.77`
+- `@antseed/web-sdk@0.1.61`
+- `@antseed/provider-alibaba-video@0.1.26`
+- `@antseed/provider-anthropic@0.1.71`
+- `@antseed/provider-claude-code@0.1.71`
+- `@antseed/provider-claude-oauth@0.1.77`
+- `@antseed/provider-colony-pool@0.1.4`
+- `@antseed/provider-fal-image@0.1.22`
+- `@antseed/provider-fal-video@0.1.38`
+- `@antseed/provider-local-llm@0.1.71`
+- `@antseed/provider-openai@0.2.70`
+- `@antseed/provider-openai-responses@0.1.66`
+- `@antseed/provider-runware-image@0.1.8`
+- `@antseed/provider-runware-video@0.1.7`
+- `@antseed/provider-typesafe@0.1.23`
+- `@antseed/provider-venice-video@0.1.39`
+- `@antseed/cli@0.1.283`
+- `@antseed/payments@0.1.133`
+- `@antseed/ants@0.1.92`
+
 ### Added
 
 - Buyer and video sellers (`@antseed/cli`, `@antseed/node`, `@antseed/protocol`, `@antseed/buyer-core`, `@antseed/provider-core`, `@antseed/provider-venice-video`, `@antseed/provider-fal-video`, `@antseed/provider-alibaba-video`, `@antseed/provider-runware-video`): finished video downloads now negotiate their maximum size via `x-antseed-video-max-bytes` and can be configured up to `4 GiB - 1` via `buyer.maxVideoDownloadBytes` (`ANTSEED_BUYER_MAX_VIDEO_DOWNLOAD_BYTES`) on the buyer and `ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES` on video sellers. Oversized finished videos now return a distinct non-retryable HTTP `413 video_too_large` error with `bytes`, `max_bytes`, and `seller_max_bytes`.
