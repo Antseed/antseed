@@ -1,17 +1,18 @@
-import { createVideoHelper, errorPreview, isMp4ContentType, mp4BoxType, OPENING_FEE, videoTopology } from '../../lib/video.mjs';
+import { createVideoHelper, errorPreview, inspectMp4Download, OPENING_FEE, videoTopology } from '../../lib/video.mjs';
 
 export const meta = {
-  description: 'Native Venice video delivery and on-chain settlement: a <= $1.00 66 MiB MP4 (past the 64 MiB legacy cap) streams directly with valid ftyp/mvhd and settles once; a > $1.00 ($2.00) download_url job strips download_url on create, mines the $0.65 opening-fee topUp(), streams from the upstream download_url, settles the remaining $1.35 delta on close, and matches signed totals with zero leftover reserves.',
+  description: 'Native Venice video delivery and on-chain settlement: a <= $1.00 66 MiB MP4 (past the 64 MiB legacy cap) streams directly with valid ftyp/mvhd and exact payload digest and settles once; a > $1.00 ($2.00) download_url job strips download_url on create, mines the $0.65 opening-fee topUp(), streams 2 MiB from the upstream download_url, settles the remaining $1.35 delta on close, and matches signed totals with zero leftover reserves.',
   targets: ['local', 'fork'],
   requires: ['mockControl'],
   covers: [
     'Venice video direct and download_url streaming (plugins/provider-venice-video/src/index.ts, packages/provider-core/src/video-download.ts)',
-    'buyer streaming download window and 512 MiB default cap (apps/cli/src/proxy/video-download.ts, packages/protocol/src/http.ts)',
+    'buyer 512 MiB default video download cap and negotiated max-bytes header (apps/cli/src/proxy/video-download.ts, packages/protocol/src/http.ts)',
     'one-off video channel reserve, topUp opening fee, delivery settlement and close (packages/buyer-core/src/buyer-payment-manager.ts, packages/node/src/payments/seller-payment-manager.ts)',
   ],
 };
 
-// Past the 64 MiB legacy download cap: proves the raised default cap and sliding download window.
+// Past the 64 MiB legacy download cap: proves the raised default size cap end-to-end
+// (sliding-window pipelining is verified separately in packages/node/tests/proxy-mux-download.test.ts).
 const DIRECT_BYTES = 66 * 1024 * 1024;
 const DOWNLOAD_URL_BYTES = 2 * 1024 * 1024;
 const JOB1_COST = 500_000n;       // 5s x $0.10 = $0.50 (<= $1.00)
@@ -69,23 +70,11 @@ export async function run(tb) {
   const download1Start = Date.now();
   const download1 = await retrieveVideo(queueId1, 180_000);
   const download1Ms = Date.now() - download1Start;
-  const box1 = mp4BoxType(download1.head);
+  const mp4Direct = inspectMp4Download(download1, DIRECT_BYTES, 5000);
   tb.check(
     'job 1 poll #2 streamed the full 66 MiB valid MP4 directly (past the 64 MiB legacy cap)',
-    download1.status === 200
-      && download1.interrupted === false
-      && isMp4ContentType(download1.headers)
-      && download1.bytes === DIRECT_BYTES
-      && box1 === 'ftyp',
-    {
-      status: download1.status,
-      interrupted: download1.interrupted,
-      contentType: download1.headers?.['content-type'] ?? null,
-      bytes: download1.bytes,
-      expectedBytes: DIRECT_BYTES,
-      boxType: box1,
-      error: download1.error ?? null,
-    },
+    mp4Direct.ok,
+    mp4Direct.detail,
   );
   tb.metric('directVideoBytes', download1.bytes);
   tb.metric('directVideoDownloadMs', download1Ms);
@@ -157,27 +146,13 @@ export async function run(tb) {
   );
 
   const download2 = await retrieveVideo(queueId2);
-  const box2 = mp4BoxType(download2.head);
+  const mp4Url = inspectMp4Download(download2, DOWNLOAD_URL_BYTES, 20_000);
   const upstreamAfterJob2 = await tb.mockRequests(seller.id);
   const fetchedDownloadUrl = upstreamAfterJob2.some((entry) => entry.method === 'GET' && entry.path === `/mock-video/${queueId2}`);
   tb.check(
     'job 2 poll #2 streamed the exact 2 MiB MP4 fetched from the upstream download_url',
-    download2.status === 200
-      && download2.interrupted === false
-      && isMp4ContentType(download2.headers)
-      && download2.bytes === DOWNLOAD_URL_BYTES
-      && box2 === 'ftyp'
-      && fetchedDownloadUrl,
-    {
-      status: download2.status,
-      interrupted: download2.interrupted,
-      contentType: download2.headers?.['content-type'] ?? null,
-      bytes: download2.bytes,
-      expectedBytes: DOWNLOAD_URL_BYTES,
-      boxType: box2,
-      fetchedDownloadUrl,
-      error: download2.error ?? null,
-    },
+    mp4Url.ok && fetchedDownloadUrl,
+    { ...mp4Url.detail, fetchedDownloadUrl },
   );
   tb.metric('downloadUrlVideoBytes', download2.bytes);
 

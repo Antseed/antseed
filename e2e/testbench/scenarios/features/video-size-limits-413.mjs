@@ -1,4 +1,4 @@
-import { createVideoHelper, errorPreview, isMp4ContentType, mp4BoxType, OPENING_FEE, videoTopology } from '../../lib/video.mjs';
+import { createVideoHelper, errorPreview, inspectMp4Download, OPENING_FEE, videoTopology } from '../../lib/video.mjs';
 
 export const meta = {
   description: 'Video download size limits and HTTP 413 video_too_large: permanent seller-limit 413 retires the job with x-antseed-video-job-retired: 1 and closes immediately at $0 (<= $1.00) or $0.65 (> $1.00) with zero reserves; a recoverable buyer-cap 413 keeps the job and one-off channel open across a buyer restart with a raised buyer.maxVideoDownloadBytes, then delivers and settles cleanly on retry of the same queue_id.',
@@ -32,6 +32,7 @@ export async function run(tb) {
     waitForNewOneOffChannel,
     waitForChannelClosed,
     checkFreshStart,
+    checkRetiredRetry,
   } = createVideoHelper(tb, seller);
 
   await checkFreshStart();
@@ -71,22 +72,9 @@ export async function run(tb) {
     },
   );
 
-  const upstreamBeforeRetryA = (await tb.mockRequests(seller.id)).length;
-  const retryA = await retrieveVideo(queueIdA);
-  const upstreamAfterRetryA = (await tb.mockRequests(seller.id)).length;
-  tb.check(
+  await checkRetiredRetry(
+    queueIdA,
     'retrying retired part A job answers 404 video_route_not_found with x-antseed-video-job-retired: 1 and hits no upstream',
-    retryA.status === 404
-      && retryA.json?.error?.code === 'video_route_not_found'
-      && retryA.headers?.['x-antseed-video-job-retired'] === '1'
-      && upstreamAfterRetryA === upstreamBeforeRetryA,
-    {
-      status: retryA.status,
-      retiredHeader: retryA.headers?.['x-antseed-video-job-retired'] ?? null,
-      body: errorPreview(retryA),
-      upstreamBefore: upstreamBeforeRetryA,
-      upstreamAfter: upstreamAfterRetryA,
-    },
   );
 
   const partADone = await waitForChannelClosed(chA.channelId, {
@@ -208,23 +196,11 @@ export async function run(tb) {
   );
 
   const retrieveC2 = await retrieveVideo(queueIdC);
-  const boxC = mp4BoxType(retrieveC2.head);
+  const mp4C = inspectMp4Download(retrieveC2, RECOVERABLE_TOO_LARGE_BYTES, 5000);
   tb.check(
     'retrying part C on the same queue_id after raising buyer cap delivered the exact 2 MiB MP4',
-    retrieveC2.status === 200
-      && retrieveC2.interrupted === false
-      && isMp4ContentType(retrieveC2.headers)
-      && retrieveC2.bytes === RECOVERABLE_TOO_LARGE_BYTES
-      && boxC === 'ftyp',
-    {
-      status: retrieveC2.status,
-      interrupted: retrieveC2.interrupted,
-      contentType: retrieveC2.headers?.['content-type'] ?? null,
-      bytes: retrieveC2.bytes,
-      expectedBytes: RECOVERABLE_TOO_LARGE_BYTES,
-      boxType: boxC,
-      error: retrieveC2.error ?? null,
-    },
+    mp4C.ok,
+    mp4C.detail,
   );
   tb.metric('recoveredVideoBytes', retrieveC2.bytes);
 

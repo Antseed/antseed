@@ -1,4 +1,5 @@
 // Shared topology and proxy/chain helpers for native Venice video testbench scenarios.
+import { buildSyntheticMp4Header, syntheticMp4Sha256 } from './mock.mjs';
 
 export const VIDEO_MODEL = 'mock-venice-video';
 export const USD_PER_SECOND = 0.10;
@@ -15,6 +16,51 @@ export const isMp4ContentType = (headers) => String(headers?.['content-type'] ??
 
 /** Parsed JSON body or truncated text preview for `tb.check` failure details. */
 export const errorPreview = (reply) => (reply.json ?? (typeof reply.text === 'string' ? reply.text.slice(0, 300) : null));
+
+/**
+ * Verifies a client-received synthetic MP4 download in O(1) memory: HTTP 200, uninterrupted,
+ * `video/mp4` content type, exact byte length, full 64-byte header (`ftyp` + `moov`/`mvhd`
+ * duration + `mdat`), and streaming SHA-256 digest of the entire payload.
+ */
+export function inspectMp4Download(reply, expectedBytes, expectedDurationMs = 5000) {
+  const expectedHeader = buildSyntheticMp4Header(expectedBytes, expectedDurationMs);
+  const expectedSha256 = syntheticMp4Sha256(expectedBytes, expectedDurationMs);
+  const headBuf = reply.head
+    ? Buffer.from(reply.head.buffer, reply.head.byteOffset, reply.head.byteLength)
+    : Buffer.alloc(0);
+  const boxType = mp4BoxType(headBuf);
+  const mvhdDurationMs = headBuf.length >= 56 && headBuf.subarray(32, 36).toString('ascii') === 'mvhd'
+    ? headBuf.readUInt32BE(52)
+    : null;
+  const headerMatches = headBuf.length === expectedHeader.length && headBuf.equals(expectedHeader);
+  const sha256Matches = reply.sha256 === expectedSha256;
+  const ok = reply.status === 200
+    && reply.interrupted === false
+    && isMp4ContentType(reply.headers)
+    && reply.bytes === expectedBytes
+    && boxType === 'ftyp'
+    && headerMatches
+    && sha256Matches;
+  return {
+    ok,
+    detail: {
+      status: reply.status,
+      interrupted: reply.interrupted,
+      contentType: reply.headers?.['content-type'] ?? null,
+      bytes: reply.bytes,
+      expectedBytes,
+      boxType,
+      headerMatches,
+      mvhdDurationMs,
+      expectedDurationMs,
+      sha256Matches,
+      sha256: reply.sha256 ?? null,
+      expectedSha256,
+      ...(reply.status === 200 ? {} : { body: errorPreview(reply) }),
+      error: reply.error ?? null,
+    },
+  };
+}
 
 /**
  * CLI-mode single-seller Venice video topology with Base mainnet's 6500 bps top-up threshold
@@ -117,6 +163,27 @@ export function createVideoHelper(tb, seller) {
     );
   };
 
+  const checkRetiredRetry = async (queueId, label) => {
+    const upstreamBefore = (await tb.mockRequests(seller.id)).length;
+    const retry = await retrieveVideo(queueId);
+    const upstreamAfter = (await tb.mockRequests(seller.id)).length;
+    tb.check(
+      label,
+      retry.status === 404
+        && retry.json?.error?.code === 'video_route_not_found'
+        && retry.headers?.['x-antseed-video-job-retired'] === '1'
+        && upstreamAfter === upstreamBefore,
+      {
+        status: retry.status,
+        retiredHeader: retry.headers?.['x-antseed-video-job-retired'] ?? null,
+        body: errorPreview(retry),
+        upstreamBefore,
+        upstreamAfter,
+      },
+    );
+    return retry;
+  };
+
   return {
     deposit,
     signed,
@@ -125,5 +192,6 @@ export function createVideoHelper(tb, seller) {
     waitForNewOneOffChannel,
     waitForChannelClosed,
     checkFreshStart,
+    checkRetiredRetry,
   };
 }

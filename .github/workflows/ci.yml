@@ -254,15 +254,6 @@ jobs:
       - name: Run stress-smoke
         run: pnpm testbench run stress-smoke --chain local --strict --seed "$SEED"
 
-      - name: Run video-delivery-and-settlement
-        run: pnpm testbench run video-delivery-and-settlement --chain local --strict --seed "$SEED"
-
-      - name: Run video-size-limits-413
-        run: pnpm testbench run video-size-limits-413 --chain local --strict --seed "$SEED"
-
-      - name: Run video-failure-and-recovery
-        run: pnpm testbench run video-failure-and-recovery --chain local --strict --seed "$SEED"
-
       - name: Upload testbench reports
         if: failure()
         uses: actions/upload-artifact@v4

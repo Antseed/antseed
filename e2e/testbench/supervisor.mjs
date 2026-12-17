@@ -9,11 +9,11 @@ import { chmod, copyFile, mkdir, readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createBuyerRouter } from './lib/buyer-router.mjs';
-import { bindUpstream, listModels, repriceProviders, WORKSPACE_PLUGINS } from './lib/config.mjs';
+import { bindUpstream, listModels, repriceProviders, workspacePluginDirs } from './lib/config.mjs';
 import { blocksInUse, copyIn, pruneCache, resolveForkBlock, seedFromLegacy, writeBack } from './lib/cache.mjs';
 import { ANVIL_FEE_ARGS, chainReader, prepareChain, prepareLocalChain, selectedReservesReleased } from './lib/chain.mjs';
 import { chainContracts, deployLocalStack, killForge, localGenesisTimestamp } from './lib/local-deploy.mjs';
-import { newToken, startControlServer } from './lib/control.mjs';
+import { createBuyerControl, newToken, startControlServer } from './lib/control.mjs';
 import { startRpcRelay } from './lib/rpc-relay.mjs';
 import { DEFAULT_IDLE_MINUTES, DEFAULT_START_TIMEOUT_SECONDS, startupDecision, STARTUP_WATCH_INTERVAL_MS, watchdogDecision, WATCHDOG_INTERVAL_MS } from './lib/watchdog.mjs';
 import { assertSellerPaymentsOn, assertSingleBootstrap, buyerProxyListening, cliArgs, cliBuyerClient, cliNodeEnv, CLI_STOP_GRACE_MS, crashChild, linkPlugins, sellerReady, spawnCliNode, stopWithGrace, waitForCliReady } from './lib/cli-node.mjs';
@@ -25,7 +25,7 @@ import { assertCliConfig, cliBuyerConfig, cliSellerConfig, paymentsConfig, TESTB
 import { resetRunState, testbenchPaths } from './lib/paths.mjs';
 import { logOffsets, peerLogs } from './lib/stress.mjs';
 import { createPrng, derive } from './lib/prng.mjs';
-import { buyerRoutingPreferences, normalizeMockVideo, VIDEO_DOWNLOAD_HARD_MAX_BYTES } from './lib/topology.mjs';
+import { buyerRoutingPreferences, normalizeMockVideo } from './lib/topology.mjs';
 import { startRpcProxy } from '../stress/rpc-proxy.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -63,7 +63,7 @@ const untilAborted = (signal) => new Promise((_, reject) => {
 });
 
 const state = {
-  anvil: null, rpcRelay: null, bootstrap: null, mocks: new Map(), workers: new Map(), buyer: null, proxy: null, control: null, reader: null,
+  anvil: null, rpcRelay: null, bootstrap: null, mocks: new Map(), workers: new Map(), buyer: null, buyerStarting: false, proxy: null, control: null, reader: null,
   // forge processes of the local deploy that are still running.
   tools: new Set(),
   needAuthLoss: { remaining: 0, lost: [] },
@@ -453,10 +453,10 @@ async function startBuyerInProcess(port) {
   return started.port;
 }
 
-const startBuyer = (port) => (cliMode ? startBuyerProcess(port) : startBuyerInProcess(port));
+const launchBuyer = (port) => (cliMode ? startBuyerProcess(port) : startBuyerInProcess(port));
 
 /** Stops the buyer proxy and node; sellers see the peer disconnect (settle-on-disconnect). */
-async function stopBuyer() {
+async function stopBuyerProcess() {
   if (!state.buyer) return false;
   await state.proxy?.stop();
   await state.buyer.stop();
@@ -464,6 +464,13 @@ async function stopBuyer() {
   state.buyer = null;
   return true;
 }
+
+const buyerControl = createBuyerControl({
+  state,
+  getRuntime: () => buyerRuntime,
+  launchBuyer,
+  stopBuyerProcess,
+});
 
 async function discover(sellerIds) {
   if (!state.buyer) return;
@@ -743,7 +750,7 @@ async function main() {
   log(`Private bootstrap DHT on 127.0.0.1:${state.bootstrap.getPort()}`);
 
   if (cliMode) {
-    const providerPlugins = plan.topology.sellers.flatMap((seller) => Object.values(seller.providers).map((provider) => WORKSPACE_PLUGINS[provider.plugin]));
+    const providerPlugins = workspacePluginDirs(plan.topology);
     await linkPlugins(paths.home, plan.trees.buyer.path, ['router-local', ...providerPlugins]);
     if (sellerHome !== paths.home) await linkPlugins(sellerHome, plan.trees.seller.path, ['router-local', ...providerPlugins]);
   }
@@ -783,7 +790,7 @@ async function main() {
     maxVideoDownloadBytes: plan.topology.buyer.maxVideoDownloadBytes,
     maxVideoDownloads: plan.topology.buyer.maxVideoDownloads,
   };
-  const proxyPort = await startBuyer();
+  const { port: proxyPort } = await buyerControl.start();
   const proxyUrl = `http://127.0.0.1:${proxyPort}`;
   assertLocalUrl(proxyUrl, 'proxyUrl');
   const buyerStatus = await (await fetch(`${proxyUrl}/_antseed/status`, { signal: AbortSignal.timeout(30_000) })).json();
@@ -883,14 +890,14 @@ async function main() {
         return { pricing };
       },
       'POST /buyer/stop': async () => {
-        const stopped = await stopBuyer();
+        const stopped = await buyerControl.stop();
         await writeManifest({ buyerOnline: false });
         log('Buyer node and proxy stopped (control request)');
         return { stopped };
       },
       'POST /buyer/start': async () => {
-        if (state.buyer) return { started: false };
-        await startBuyer(manifest.proxyPort);
+        const { started } = await buyerControl.start(manifest.proxyPort);
+        if (!started) return { started: false };
         const status = await (await fetch(`${manifest.proxyUrl}/_antseed/status`)).json();
         await writeManifest({ buyerOnline: true, buyerStartedAt: status.startedAt });
         await discover(manifest.sellers.filter((seller) => state.workers.has(seller.id)).map((seller) => seller.id));
@@ -899,40 +906,9 @@ async function main() {
       },
       // Buyer download limits are read once at startup, so changes apply while stopped for the next start.
       'POST /buyer/config': ({ body }) => {
-        if (state.buyer) throw Object.assign(new Error('Buyer is running; stop it before changing buyer config'), { statusCode: 409 });
-        const bad = (message) => Object.assign(new Error(message), { statusCode: 400 });
-        if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('buyer config patch must be an object');
-        const allowedKeys = new Set(['maxVideoDownloadBytes', 'maxVideoDownloads']);
-        for (const key of Object.keys(body)) {
-          if (!allowedKeys.has(key)) throw bad(`Unknown buyer config key ${JSON.stringify(key)}`);
-        }
-        let nextMaxBytes = buyerRuntime.maxVideoDownloadBytes;
-        let nextMaxDownloads = buyerRuntime.maxVideoDownloads;
-        if (body.maxVideoDownloadBytes !== undefined) {
-          if (body.maxVideoDownloadBytes === null) {
-            nextMaxBytes = undefined;
-          } else if (!Number.isInteger(body.maxVideoDownloadBytes) || body.maxVideoDownloadBytes < 1 || body.maxVideoDownloadBytes > VIDEO_DOWNLOAD_HARD_MAX_BYTES) {
-            throw bad(`maxVideoDownloadBytes must be null or an integer in range 1-${VIDEO_DOWNLOAD_HARD_MAX_BYTES}`);
-          } else {
-            nextMaxBytes = body.maxVideoDownloadBytes;
-          }
-        }
-        if (body.maxVideoDownloads !== undefined) {
-          if (body.maxVideoDownloads === null) {
-            nextMaxDownloads = undefined;
-          } else if (!Number.isInteger(body.maxVideoDownloads) || body.maxVideoDownloads < 1) {
-            throw bad('maxVideoDownloads must be null or a positive integer');
-          } else {
-            nextMaxDownloads = body.maxVideoDownloads;
-          }
-        }
-        buyerRuntime.maxVideoDownloadBytes = nextMaxBytes;
-        buyerRuntime.maxVideoDownloads = nextMaxDownloads;
-        log(`Buyer config updated: maxVideoDownloadBytes=${buyerRuntime.maxVideoDownloadBytes ?? 'default'} maxVideoDownloads=${buyerRuntime.maxVideoDownloads ?? 'default'} (control request)`);
-        return {
-          maxVideoDownloadBytes: buyerRuntime.maxVideoDownloadBytes ?? null,
-          maxVideoDownloads: buyerRuntime.maxVideoDownloads ?? null,
-        };
+        const updated = buyerControl.updateConfig(body);
+        log(`Buyer config updated: maxVideoDownloadBytes=${updated.maxVideoDownloadBytes ?? 'default'} maxVideoDownloads=${updated.maxVideoDownloads ?? 'default'} (control request)`);
+        return updated;
       },
       'GET /faults/buyer/need-auth-loss': () => state.needAuthLoss,
       'POST /faults/buyer/need-auth-loss': ({ body }) => {

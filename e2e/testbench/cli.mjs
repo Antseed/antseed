@@ -9,7 +9,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveInstancePorts } from '../../apps/desktop/scripts/dev-instance-config.mjs';
 import { legacyCacheHome, sharedCacheHome } from './lib/cache.mjs';
-import { loadSourceConfig, resolveConfigSource, WORKSPACE_PLUGINS } from './lib/config.mjs';
+import { loadSourceConfig, resolveConfigSource, workspacePluginDirs } from './lib/config.mjs';
 import { loadControlClient } from './lib/control.mjs';
 import { BUYER_KEY_ENV, isolatedEnv, parseEnvFile, resolveBuyerKey, resolveForkUrl, resolveLiveKeys, writeBuyerKey } from './lib/env.mjs';
 import { assertAttachOnlyPlatform, attachOnlyEnv, electronRootArgs, FFMPEG_INSTALL, playwrightFfmpeg, startTestbenchGateway } from './lib/desktop.mjs';
@@ -113,13 +113,7 @@ function checkBuilt(target = 'fork', mode = 'sdk') {
 }
 
 function checkTopologyPluginsBuilt(topology, sellerTree = repo) {
-  const pluginDirs = [...new Set(
-    topology.sellers.flatMap((seller) =>
-      Object.values(seller.providers)
-        .map((provider) => WORKSPACE_PLUGINS[provider.plugin])
-        .filter(Boolean),
-    ),
-  )];
+  const pluginDirs = [...new Set(workspacePluginDirs(topology).filter(Boolean))];
   const missing = pluginDirs
     .map((dir) => `plugins/${dir}/dist/index.js`)
     .filter((file) => !existsSync(join(sellerTree, file)));

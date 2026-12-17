@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { controlClient, newToken, startControlServer } from '../lib/control.mjs';
-import { buildSyntheticMp4Header, longWriteFile, MAX_LONG_WRITE_TOKENS, MOCK_USAGE, startMock, streamSyntheticMp4 } from '../lib/mock.mjs';
-import { createTestbenchApi, parseSse } from '../lib/tb.mjs';
+import { controlClient, createBuyerControl, newToken, startControlServer } from '../lib/control.mjs';
+import { buildSyntheticMp4Header, longWriteFile, MAX_LONG_WRITE_TOKENS, MOCK_USAGE, startMock, streamSyntheticMp4, syntheticMp4Sha256 } from '../lib/mock.mjs';
+import { createTestbenchApi, parseSse, RAW_TEXT_CAPTURE_LIMIT } from '../lib/tb.mjs';
+import { VIDEO_DOWNLOAD_HARD_MAX_BYTES, VIDEO_MOCK_MAX_DURATION_MS } from '../lib/topology.mjs';
+import { inspectMp4Download } from '../lib/video.mjs';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '../../..');
 const { createMp4Inspector } = await import(pathToFileURL(join(repoRoot, 'packages/api-adapter/dist/index.js')).href);
@@ -151,6 +154,7 @@ describe('mock upstream', () => {
       inspector1.update(directBuf.subarray(0, 17));
       inspector1.update(directBuf.subarray(17));
       assert.deepEqual(inspector1.finish(), { durationMs: 5000 });
+      assert.equal(createHash('sha256').update(directBuf).digest('hex'), syntheticMp4Sha256(directBytes, 5000));
 
       // download_url mode + omitContentLength + 20s duration.
       const urlBytes = 96 * 1024;
@@ -169,6 +173,7 @@ describe('mock upstream', () => {
       const inspector2 = createMp4Inspector();
       inspector2.update(fileBuf);
       assert.deepEqual(inspector2.finish(), { durationMs: 20_000 });
+      assert.equal(createHash('sha256').update(fileBuf).digest('hex'), syntheticMp4Sha256(urlBytes, 20_000));
       assert.ok(mock.state.requests.some((entry) => entry.method === 'GET' && entry.path === '/mock-video/mock-video-2' && entry.queueId === 'mock-video-2'));
 
       // FAILED status.
@@ -187,9 +192,21 @@ describe('mock upstream', () => {
       assert.equal(cutRes.status, 200);
       await assert.rejects(() => cutRes.arrayBuffer());
 
-      // buildSyntheticMp4Header and streamSyntheticMp4 reject invalid bounds; setVideo ignores undefined fields.
+      // buildSyntheticMp4Header, startMock, mock.setVideo, and streamSyntheticMp4 enforce exact bounds.
       assert.throws(() => buildSyntheticMp4Header(63), /totalBytes/);
-      assert.throws(() => buildSyntheticMp4Header(0xFFFF_FFFF + 1), /totalBytes/);
+      assert.throws(() => buildSyntheticMp4Header(VIDEO_DOWNLOAD_HARD_MAX_BYTES + 1), /totalBytes/);
+      assert.throws(() => buildSyntheticMp4Header(128, 0), /durationMs/);
+      assert.throws(() => buildSyntheticMp4Header(128, VIDEO_MOCK_MAX_DURATION_MS + 1), /durationMs/);
+      assert.throws(() => mock.setVideo({ durationMs: VIDEO_MOCK_MAX_DURATION_MS + 1 }), /durationMs/);
+      await assert.rejects(() => startMock({ models: ['mock-venice-video'], video: { durationMs: VIDEO_MOCK_MAX_DURATION_MS + 1 } }), /durationMs/);
+      // Largest 32-bit mvhd duration is accepted and round-trips through createMp4Inspector().
+      const maxDurHeader = buildSyntheticMp4Header(64, VIDEO_MOCK_MAX_DURATION_MS);
+      const maxDurInspector = createMp4Inspector();
+      maxDurInspector.update(maxDurHeader);
+      assert.deepEqual(maxDurInspector.finish(), { durationMs: VIDEO_MOCK_MAX_DURATION_MS });
+      mock.setVideo({ durationMs: VIDEO_MOCK_MAX_DURATION_MS });
+      assert.equal(mock.state.video.durationMs, VIDEO_MOCK_MAX_DURATION_MS);
+      mock.setVideo({ durationMs: null });
       const dummyRes = { destroyed: false, writableEnded: false, writeHead() { throw new Error('should not write'); } };
       for (const badCut of [0, -5, 1.5]) {
         await assert.rejects(() => streamSyntheticMp4(dummyRes, { totalBytes: 128, cutAfterBytes: badCut }), /cutAfterBytes/);
@@ -236,6 +253,104 @@ describe('control API', () => {
       const failed = await fetch(`${server.url}/fail`, { method: 'POST', headers: { authorization: `Bearer ${token}` } });
       assert.equal(failed.status, 400);
       assert.throws(() => controlClient({ url: 'http://example.com:1', token }), /owned http/);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it('rejects concurrent /buyer/config with 409 while CLI buyer startup is in progress and recovers if launch fails', async () => {
+    const token = newToken();
+    const state = { buyer: null, buyerStarting: false };
+    const runtime = { maxVideoDownloadBytes: 1024 * 1024, maxVideoDownloads: undefined };
+    let launchEntered;
+    let launchEnteredResolve;
+    let releaseLaunch;
+    let launchDonePromise;
+    let launchError = null;
+    const armLaunch = (error = null) => {
+      launchError = error;
+      launchEntered = new Promise((resolve) => { launchEnteredResolve = resolve; });
+      launchDonePromise = new Promise((resolve) => { releaseLaunch = resolve; });
+    };
+    const buyerControl = createBuyerControl({
+      state,
+      getRuntime: () => runtime,
+      launchBuyer: async () => {
+        // Simulates CLI startup: snapshots limits, writes config, awaits process ready before assigning state.buyer.
+        const snapshottedLimit = runtime.maxVideoDownloadBytes;
+        launchEnteredResolve(snapshottedLimit);
+        await launchDonePromise;
+        if (launchError) throw launchError;
+        state.buyer = { maxVideoDownloadBytes: snapshottedLimit };
+        return 43123;
+      },
+      stopBuyerProcess: async () => {
+        if (!state.buyer) return false;
+        state.buyer = null;
+        return true;
+      },
+    });
+    const server = await startControlServer({
+      token,
+      routes: {
+        'POST /buyer/start': async () => ({ started: (await buyerControl.start(43123)).started }),
+        'POST /buyer/stop': async () => ({ stopped: await buyerControl.stop() }),
+        'POST /buyer/config': ({ body }) => buyerControl.updateConfig(body),
+      },
+    });
+    const post = (path, body = {}) => fetch(`${server.url}${path}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    try {
+      // Pause CLI buyer launch; while starting (state.buyer is still null), /buyer/config must return 409.
+      armLaunch();
+      const startReq = post('/buyer/start');
+      assert.equal(await launchEntered, 1024 * 1024);
+      assert.equal(state.buyer, null);
+      assert.equal(state.buyerStarting, true);
+
+      const concurrentPatch = await post('/buyer/config', { maxVideoDownloadBytes: 8 * 1024 * 1024 });
+      assert.equal(concurrentPatch.status, 409);
+      assert.equal(runtime.maxVideoDownloadBytes, 1024 * 1024, 'starting guard left runtime limits unchanged');
+      assert.equal((await post('/buyer/start')).status, 409, 'duplicate start while starting returns 409');
+      assert.equal((await post('/buyer/stop')).status, 409, 'stop while starting returns 409');
+
+      releaseLaunch();
+      const startRes = await startReq;
+      assert.equal(startRes.status, 200);
+      assert.deepEqual(await startRes.json(), { ok: true, started: true });
+      assert.equal(state.buyerStarting, false);
+      assert.equal(state.buyer.maxVideoDownloadBytes, 1024 * 1024);
+
+      // Running buyer also returns 409 on config changes; stopped buyer accepts valid patches and rejects bad ones.
+      assert.equal((await post('/buyer/config', { maxVideoDownloadBytes: 8 * 1024 * 1024 })).status, 409);
+      assert.equal((await post('/buyer/stop')).status, 200);
+
+      const updated = await post('/buyer/config', { maxVideoDownloadBytes: 8 * 1024 * 1024, maxVideoDownloads: 2 });
+      assert.equal(updated.status, 200);
+      assert.deepEqual(await updated.json(), { ok: true, maxVideoDownloadBytes: 8 * 1024 * 1024, maxVideoDownloads: 2 });
+
+      const reset = await post('/buyer/config', { maxVideoDownloadBytes: null });
+      assert.equal(reset.status, 200);
+      assert.deepEqual(await reset.json(), { ok: true, maxVideoDownloadBytes: null, maxVideoDownloads: 2 });
+
+      assert.equal((await post('/buyer/config', { maxVideoDownloadBytes: 0 })).status, 400);
+      assert.equal((await post('/buyer/config', { maxVideoDownloadBytes: VIDEO_DOWNLOAD_HARD_MAX_BYTES + 1 })).status, 400);
+      assert.equal((await post('/buyer/config', { maxVideoDownloads: 0 })).status, 400);
+      assert.equal((await post('/buyer/config', { unknown: 1 })).status, 400);
+
+      // If CLI launch fails, finally clears buyerStarting so config updates work again.
+      armLaunch(new Error('cli launch failed'));
+      const failingStart = post('/buyer/start');
+      await launchEntered;
+      assert.equal((await post('/buyer/config', { maxVideoDownloadBytes: 2 * 1024 * 1024 })).status, 409);
+      releaseLaunch();
+      assert.equal((await failingStart).status, 500);
+      assert.equal(state.buyerStarting, false);
+      assert.equal(state.buyer, null);
+      assert.equal((await post('/buyer/config', { maxVideoDownloadBytes: 2 * 1024 * 1024 })).status, 200);
     } finally {
       await server.stop();
     }
@@ -337,6 +452,44 @@ describe('scenario api', () => {
         res.end(JSON.stringify({ contentType: req.headers['content-type'] ?? null }));
         return;
       }
+      if (req.url === '/bom-json') {
+        const raw = Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from('{"ok":true}', 'utf8')]);
+        res.writeHead(200, { 'content-type': 'application/json', 'content-length': String(raw.length) });
+        res.end(raw);
+        return;
+      }
+      if (req.url === '/mislabeled-huge-json') {
+        const total = RAW_TEXT_CAPTURE_LIMIT + 64 * 1024;
+        const hugeHeader = buildSyntheticMp4Header(total, 7000);
+        res.writeHead(200, { 'content-type': 'application/json', 'content-length': String(total) });
+        res.write(hugeHeader);
+        res.end(Buffer.alloc(total - hugeHeader.length, 0x07));
+        return;
+      }
+      if (req.url === '/exact-limit-json') {
+        const prefix = '{"pad":"';
+        const suffix = '"}';
+        const payload = `${prefix}${'a'.repeat(RAW_TEXT_CAPTURE_LIMIT - prefix.length - suffix.length)}${suffix}`;
+        res.writeHead(200, { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)) });
+        res.end(payload);
+        return;
+      }
+      if (req.url === '/short-bin') {
+        res.writeHead(200, { 'content-type': 'application/octet-stream' });
+        res.end(Buffer.from('hello world!'));
+        return;
+      }
+      if (req.url === '/empty-bin') {
+        res.writeHead(200, { 'content-type': 'application/octet-stream' });
+        res.end();
+        return;
+      }
+      if (req.url === '/truncated-json') {
+        res.writeHead(200, { 'content-type': 'application/json', 'content-length': '100' });
+        res.write('{"partial":');
+        setTimeout(() => res.socket?.destroy(), 20);
+        return;
+      }
       res.writeHead(404);
       res.end();
     });
@@ -360,10 +513,26 @@ describe('scenario api', () => {
       assert.equal(mp4Res.bytes, mp4Bytes);
       assert.equal(mp4Res.head.length, 64);
       assert.equal(mp4Res.head.subarray(4, 8).toString('ascii'), 'ftyp');
+      assert.equal(mp4Res.head.equals(mp4Header), true);
+      assert.equal(mp4Res.sha256, syntheticMp4Sha256(mp4Bytes, 5000));
       assert.equal(mp4Res.json, null);
       assert.equal(mp4Res.text, null);
       assert.equal(mp4Res.interrupted, false);
       assert.equal(mp4Res.error, null);
+
+      // inspectMp4Download validates the full 64-byte header (including mvhd duration) and payload digest.
+      assert.equal(inspectMp4Download(mp4Res, mp4Bytes, 5000).ok, true);
+      assert.equal(inspectMp4Download(mp4Res, mp4Bytes, 20_000).ok, false);
+      const badHeader = Buffer.from(mp4Res.head);
+      badHeader.writeUInt32BE(9999, 52);
+      const corruptedMvhd = inspectMp4Download({ ...mp4Res, head: badHeader }, mp4Bytes, 5000);
+      assert.equal(corruptedMvhd.ok, false);
+      assert.equal(corruptedMvhd.detail.headerMatches, false);
+      assert.equal(corruptedMvhd.detail.mvhdDurationMs, 9999);
+      const corruptedPayload = inspectMp4Download({ ...mp4Res, sha256: '0'.repeat(64) }, mp4Bytes, 5000);
+      assert.equal(corruptedPayload.ok, false);
+      assert.equal(corruptedPayload.detail.headerMatches, true);
+      assert.equal(corruptedPayload.detail.sha256Matches, false);
 
       const cutRes = await tb.requestRaw('/cut');
       assert.equal(cutRes.status, 200);
@@ -376,8 +545,48 @@ describe('scenario api', () => {
       const headRes = await tb.requestRaw('/head', { method: 'HEAD' });
       assert.equal(headRes.status, 200);
       assert.equal(headRes.bytes, 0);
+      assert.equal(headRes.head.length, 0);
       assert.equal(headRes.interrupted, false);
       assert.equal(headRes.error, null);
+
+      // Short and empty binary responses return only the received bytes in head.
+      const shortRes = await tb.requestRaw('/short-bin');
+      assert.equal(shortRes.bytes, 12);
+      assert.equal(shortRes.head.length, 12);
+      assert.equal(shortRes.head.toString('utf8'), 'hello world!');
+      const emptyRes = await tb.requestRaw('/empty-bin');
+      assert.equal(emptyRes.bytes, 0);
+      assert.equal(emptyRes.head.length, 0);
+
+      // UTF-8 BOM JSON preserves raw byte count and BOM prefix while decoding/parsing cleanly.
+      const bomRes = await tb.requestRaw('/bom-json');
+      assert.equal(bomRes.bytes, 14);
+      assert.deepEqual([...bomRes.head.subarray(0, 3)], [0xEF, 0xBB, 0xBF]);
+      assert.equal(bomRes.head.length, 14);
+      assert.equal(bomRes.text, '{"ok":true}');
+      assert.deepEqual(bomRes.json, { ok: true });
+
+      // Oversized body mislabeled as JSON streams in bounded memory, skips JSON.parse, and reports raw bytes/head/digest.
+      const hugeTotal = RAW_TEXT_CAPTURE_LIMIT + 64 * 1024;
+      const hugeRes = await tb.requestRaw('/mislabeled-huge-json');
+      assert.equal(hugeRes.status, 200);
+      assert.equal(hugeRes.interrupted, false);
+      assert.equal(hugeRes.bytes, hugeTotal);
+      assert.equal(hugeRes.head.equals(buildSyntheticMp4Header(hugeTotal, 7000)), true);
+      assert.equal(hugeRes.sha256, syntheticMp4Sha256(hugeTotal, 7000));
+      assert.equal(hugeRes.json, null);
+      assert.equal(typeof hugeRes.text, 'string');
+      assert.ok(hugeRes.text.length <= RAW_TEXT_CAPTURE_LIMIT);
+
+      // Textual body fitting exactly within RAW_TEXT_CAPTURE_LIMIT parses JSON normally.
+      const exactRes = await tb.requestRaw('/exact-limit-json');
+      assert.equal(exactRes.bytes, RAW_TEXT_CAPTURE_LIMIT);
+      assert.equal(exactRes.json?.pad.length, RAW_TEXT_CAPTURE_LIMIT - '{"pad":""}'.length);
+
+      // Truncated textual body is flagged interrupted and not parsed as JSON.
+      const truncRes = await tb.requestRaw('/truncated-json');
+      assert.equal(truncRes.interrupted, true);
+      assert.equal(truncRes.json, null);
 
       // Mixed-case Content-Type is preserved without duplicate JSON default, and Uint8Array bodies omit JSON default.
       const mixedCt = await tb.requestRaw('/echo-ct', { method: 'POST', headers: { 'Content-Type': 'application/vnd.custom+json' }, body: '{}' });

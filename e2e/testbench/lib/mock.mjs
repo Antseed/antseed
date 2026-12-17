@@ -1,9 +1,10 @@
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createPrng, derive } from './prng.mjs';
-import { VIDEO_DOWNLOAD_HARD_MAX_BYTES } from './topology.mjs';
+import { normalizeMockVideo, VIDEO_DOWNLOAD_HARD_MAX_BYTES, VIDEO_MOCK_MAX_DURATION_MS } from './topology.mjs';
 
 const FIXTURE_PNG = join(dirname(fileURLToPath(import.meta.url)), '..', 'fixtures', 'pixel.png');
 export const MOCK_USAGE = { prompt_tokens: 10, completion_tokens: 8, total_tokens: 18 };
@@ -56,7 +57,10 @@ export function buildSyntheticMp4Header(totalBytes, durationMs = 5000) {
   if (!Number.isInteger(totalBytes) || totalBytes < MP4_HEADER_BYTES || totalBytes > VIDEO_DOWNLOAD_HARD_MAX_BYTES) {
     throw new Error(`totalBytes must be an integer in range ${MP4_HEADER_BYTES}-${VIDEO_DOWNLOAD_HARD_MAX_BYTES}`);
   }
-  const safeDuration = Math.max(1, Math.min(0xFFFF_FFFF, Math.round(durationMs ?? 5000)));
+  const resolvedDuration = durationMs ?? 5000;
+  if (!Number.isInteger(resolvedDuration) || resolvedDuration < 1 || resolvedDuration > VIDEO_MOCK_MAX_DURATION_MS) {
+    throw new Error(`durationMs must be an integer in range 1-${VIDEO_MOCK_MAX_DURATION_MS}`);
+  }
   const header = Buffer.alloc(MP4_HEADER_BYTES);
   header.writeUInt32BE(20, 0);
   header.write('ftyp', 4, 'ascii');
@@ -68,19 +72,39 @@ export function buildSyntheticMp4Header(totalBytes, durationMs = 5000) {
   header.writeUInt32BE(28, 28);
   header.write('mvhd', 32, 'ascii');
   header.writeUInt32BE(1000, 48);
-  header.writeUInt32BE(safeDuration, 52);
+  header.writeUInt32BE(resolvedDuration, 52);
   header.writeUInt32BE(totalBytes - 56, 56);
   header.write('mdat', 60, 'ascii');
   return header;
 }
 
+/** SHA-256 hex digest of the synthetic MP4 emitted by `streamSyntheticMp4`, computed in O(1) memory. */
+export function syntheticMp4Sha256(totalBytes, durationMs = 5000) {
+  const header = buildSyntheticMp4Header(totalBytes, durationMs);
+  const hash = createHash('sha256');
+  hash.update(header);
+  let remaining = totalBytes - header.length;
+  while (remaining > 0) {
+    const size = Math.min(MP4_FILL_CHUNK.length, remaining);
+    hash.update(size === MP4_FILL_CHUNK.length ? MP4_FILL_CHUNK : MP4_FILL_CHUNK.subarray(0, size));
+    remaining -= size;
+  }
+  return hash.digest('hex');
+}
+
 function parseVideoDurationMs(value) {
-  if (typeof value === 'number' && Number.isFinite(value) && value > 0) return Math.round(value * 1000);
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    const ms = Math.round(value * 1000);
+    return ms >= 1 && ms <= VIDEO_MOCK_MAX_DURATION_MS ? ms : null;
+  }
   if (typeof value === 'string') {
     const match = value.trim().match(/^(\d+(?:\.\d+)?)s?$/i);
     if (match) {
       const seconds = Number(match[1]);
-      if (Number.isFinite(seconds) && seconds > 0) return Math.round(seconds * 1000);
+      if (Number.isFinite(seconds) && seconds > 0) {
+        const ms = Math.round(seconds * 1000);
+        return ms >= 1 && ms <= VIDEO_MOCK_MAX_DURATION_MS ? ms : null;
+      }
     }
   }
   return null;
@@ -203,7 +227,7 @@ export function usageCost(price = {}, { prompt = 0, completion = 0, images = 0 }
  */
 export async function startMock({ models, label = 'mock', latencyMs = 0, usage = 'fixed', latencyRangeMs = [50, 3000], outTokens = [100, 4000], fault500Rate = 0, disconnectRate = 0, pricing = {}, reasoningEfforts = {}, video = {}, random = Math.random }) {
   const png = await readFile(FIXTURE_PNG);
-  const state = { latencyMs, faults: { fault500Rate, disconnectRate }, video: { ...DEFAULT_VIDEO_MOCK, ...video }, videoJobs: new Map(), requests: [], deliveries: new Map(), active: 0, maxActive: 0 };
+  const state = { latencyMs, faults: { fault500Rate, disconnectRate }, video: { ...DEFAULT_VIDEO_MOCK, ...normalizeMockVideo(video, 'mock.video') }, videoJobs: new Map(), requests: [], deliveries: new Map(), active: 0, maxActive: 0 };
   let videoSeq = 0;
   let mockUrl = '';
   const known = new Set(models);
@@ -395,6 +419,16 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
     };
     let gone = false;
     response.on('close', () => { if (!response.writableEnded) gone = true; });
+    const sendVideo = (job) => {
+      const cfg = state.video;
+      return streamSyntheticMp4(response, {
+        totalBytes: cfg.bytes,
+        durationMs: cfg.durationMs ?? job.durationMs,
+        omitContentLength: cfg.omitContentLength,
+        cutAfterBytes: cfg.cutAfterBytes,
+        gone: () => gone,
+      });
+    };
     state.active += 1;
     state.maxActive = Math.max(state.maxActive, state.active);
     try {
@@ -441,14 +475,7 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
         const job = state.videoJobs.get(id);
         if (!job) return json(404, { error: { message: `Video job ${id} not found`, code: 'resource_not_found' } });
         if (state.latencyMs > 0) await sleep(state.latencyMs);
-        const cfg = state.video;
-        return await streamSyntheticMp4(response, {
-          totalBytes: cfg.bytes,
-          durationMs: cfg.durationMs ?? job.durationMs,
-          omitContentLength: cfg.omitContentLength,
-          cutAfterBytes: cfg.cutAfterBytes,
-          gone: () => gone,
-        });
+        return await sendVideo(job);
       }
       if (request.method !== 'POST') return json(404, { error: { message: `No mock route for ${request.method} ${path}`, type: 'invalid_request_error' } });
       if (body.model !== undefined && !known.has(body.model)) {
@@ -496,13 +523,7 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
         if (job.deliveryMode === 'download_url') {
           return json(200, { status: 'COMPLETED' });
         }
-        return await streamSyntheticMp4(response, {
-          totalBytes: cfg.bytes,
-          durationMs: cfg.durationMs ?? job.durationMs,
-          omitContentLength: cfg.omitContentLength,
-          cutAfterBytes: cfg.cutAfterBytes,
-          gone: () => gone,
-        });
+        return await sendVideo(job);
       }
       return json(404, { error: { message: `No mock route for ${path}`, type: 'invalid_request_error' } });
     } catch (error) {
@@ -531,11 +552,8 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
     },
     /** Merges new Venice video mock settings (`bytes`, `durationMs`, `pollsBeforeComplete`, `status`, `deliveryMode`, `omitContentLength`, `cutAfterBytes`). */
     setVideo(patch = {}) {
-      const next = { ...state.video };
-      for (const [key, value] of Object.entries(patch)) {
-        if (value !== undefined) next[key] = value;
-      }
-      state.video = next;
+      const validated = normalizeMockVideo(patch, 'mock.video');
+      state.video = { ...state.video, ...validated };
       return state.video;
     },
     chatCount() { return state.requests.filter((entry) => entry.path === '/v1/chat/completions').length; },

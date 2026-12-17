@@ -17,6 +17,11 @@ export const WORKSPACE_PLUGINS = {
   '@antseed/provider-venice-video': 'provider-venice-video',
 };
 
+/** Workspace plugin directory names referenced by a normalized topology (entries are undefined for non-workspace plugins). */
+export function workspacePluginDirs(topology) {
+  return topology.sellers.flatMap(({ providers }) => Object.values(providers).map(({ plugin }) => WORKSPACE_PLUGINS[plugin]));
+}
+
 const PROVIDER_KEYS = new Set(['plugin', 'baseUrl', 'apiKeyEnv', 'pathRewrite', 'defaults', 'services']);
 const SERVICE_KEYS = new Set(['upstreamModel', 'categories', 'pricing', 'capabilities', 'unitBillingModels', 'freeTier']);
 const SECRET_KEY = /(^|[-_])?(api[-_]?key|secret|token|password|passphrase|private[-_]?key|mnemonic|seed[-_]?phrase|credential|authorization)$/i;

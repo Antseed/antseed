@@ -3,10 +3,10 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
-import { assertNoInlineSecrets, bindUpstream, configHash, DEFAULT_SOURCE_CONFIG, listModels, loadSourceConfig, repriceProviders, resolveConfigSource, sanitizeConfig } from '../lib/config.mjs';
+import { assertNoInlineSecrets, bindUpstream, configHash, DEFAULT_SOURCE_CONFIG, listModels, loadSourceConfig, repriceProviders, resolveConfigSource, sanitizeConfig, workspacePluginDirs } from '../lib/config.mjs';
 import { pathToFileURL } from 'node:url';
 import { scenarioFile, scenarioFiles } from '../lib/scenarios.mjs';
-import { assertScenarioSupported, assertUpstreamReusable, buyerRoutingPreferences, chooseMode, chooseTarget, MAX_SELLERS, normalizeTopology, requestedMode, requestedUpstream, topologyDifferences, topologyFingerprint, topologySummary, validateScenarioModule } from '../lib/topology.mjs';
+import { assertScenarioSupported, assertUpstreamReusable, buyerRoutingPreferences, chooseMode, chooseTarget, isValidVideoDownloadBytes, isValidVideoDownloadCount, MAX_SELLERS, normalizeMockVideo, normalizeTopology, requestedMode, requestedUpstream, topologyDifferences, topologyFingerprint, topologySummary, validateScenarioModule, VIDEO_DOWNLOAD_HARD_MAX_BYTES, VIDEO_MOCK_MAX_DURATION_MS } from '../lib/topology.mjs';
 
 const tmp = await mkdtemp(join(tmpdir(), 'testbench-config-'));
 after(() => rm(tmp, { recursive: true, force: true }));
@@ -239,6 +239,8 @@ describe('topology', () => {
     assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { video: { bytes: 32 } } }] }, source), /mock\.video\.bytes/);
     assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { video: { bytes: 0xFFFF_FFFF + 1 } } }] }, source), /mock\.video\.bytes/);
     assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { video: { durationMs: 0 } } }] }, source), /mock\.video\.durationMs/);
+    assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { video: { durationMs: VIDEO_MOCK_MAX_DURATION_MS + 1 } } }] }, source), /mock\.video\.durationMs/);
+    assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { video: { durationMs: 1.5 } } }] }, source), /mock\.video\.durationMs/);
     assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { video: { pollsBeforeComplete: 21 } } }] }, source), /mock\.video\.pollsBeforeComplete/);
     assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { video: { status: 'PENDING' } } }] }, source), /mock\.video\.status/);
     assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { video: { deliveryMode: 'ftp' } } }] }, source), /mock\.video\.deliveryMode/);
@@ -262,6 +264,30 @@ describe('topology', () => {
     assert.deepEqual(configured.sellers[0].mock.video, {
       bytes: 1024, durationMs: null, pollsBeforeComplete: 2, status: 'COMPLETED', deliveryMode: 'download_url', omitContentLength: true, cutAfterBytes: 512,
     });
+
+    // 32-bit mvhd duration boundary: largest accepted value and first rejected value.
+    assert.equal(
+      normalizeTopology({ sellers: [{ id: 'seller', mock: { video: { durationMs: VIDEO_MOCK_MAX_DURATION_MS } } }] }, source).sellers[0].mock.video.durationMs,
+      VIDEO_MOCK_MAX_DURATION_MS,
+    );
+    assert.deepEqual(normalizeMockVideo({ durationMs: VIDEO_MOCK_MAX_DURATION_MS, bytes: undefined }), { durationMs: VIDEO_MOCK_MAX_DURATION_MS });
+    assert.throws(() => normalizeMockVideo({ durationMs: VIDEO_MOCK_MAX_DURATION_MS + 1 }), /durationMs/);
+
+    // Shared buyer video limit predicates and workspace plugin lookup helper.
+    assert.equal(isValidVideoDownloadBytes(1), true);
+    assert.equal(isValidVideoDownloadBytes(VIDEO_DOWNLOAD_HARD_MAX_BYTES), true);
+    assert.equal(isValidVideoDownloadBytes(0), false);
+    assert.equal(isValidVideoDownloadBytes(VIDEO_DOWNLOAD_HARD_MAX_BYTES + 1), false);
+    assert.equal(isValidVideoDownloadBytes(1.5), false);
+    assert.equal(isValidVideoDownloadCount(1), true);
+    assert.equal(isValidVideoDownloadCount(0), false);
+    assert.equal(isValidVideoDownloadCount(1.5), false);
+    assert.deepEqual(workspacePluginDirs({
+      sellers: [
+        { providers: { a: { plugin: 'venice-video' }, b: { plugin: 'unknown-plugin' } } },
+        { providers: { c: { plugin: '@antseed/provider-openai' } } },
+      ],
+    }), ['provider-venice-video', undefined, 'provider-openai']);
   });
 
   it('buyer routing keeps config prefs but forces trust 0 and only our sellers', () => {

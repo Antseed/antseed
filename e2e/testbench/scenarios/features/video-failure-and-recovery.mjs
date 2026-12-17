@@ -1,4 +1,4 @@
-import { createVideoHelper, errorPreview, isMp4ContentType, mp4BoxType, OPENING_FEE, videoTopology } from '../../lib/video.mjs';
+import { createVideoHelper, errorPreview, inspectMp4Download, OPENING_FEE, videoTopology } from '../../lib/video.mjs';
 
 export const meta = {
   description: 'Video failure retirement and mid-stream recovery: upstream FAILED retires jobs with x-antseed-video-job-retired: 1 and closes one-off channels at $0 (<= $1.00) or $0.65 (> $1.00) with zero reserves; a mid-stream cut charges $0 and releases the seller\'s single concurrent download slot (ANTSEED_MAX_VIDEO_DOWNLOADS=1), allowing retry on the same queue_id to deliver and settle once, followed by a free re-download with zero extra settlement.',
@@ -30,6 +30,7 @@ export async function run(tb) {
     waitForNewOneOffChannel,
     waitForChannelClosed,
     checkFreshStart,
+    checkRetiredRetry,
   } = createVideoHelper(tb, seller);
 
   await checkFreshStart();
@@ -69,22 +70,9 @@ export async function run(tb) {
     { status: pollA2.status, retiredHeader: pollA2.headers?.['x-antseed-video-job-retired'] ?? null, body: errorPreview(pollA2) },
   );
 
-  const upstreamBeforeAfterA = (await tb.mockRequests(seller.id)).length;
-  const pollA3 = await retrieveVideo(queueIdA);
-  const upstreamAfterA = (await tb.mockRequests(seller.id)).length;
-  tb.check(
+  await checkRetiredRetry(
+    queueIdA,
     'subsequent retrieve on retired part A job answers 404 video_route_not_found with x-antseed-video-job-retired: 1 and hits no upstream',
-    pollA3.status === 404
-      && pollA3.json?.error?.code === 'video_route_not_found'
-      && pollA3.headers?.['x-antseed-video-job-retired'] === '1'
-      && upstreamAfterA === upstreamBeforeAfterA,
-    {
-      status: pollA3.status,
-      retiredHeader: pollA3.headers?.['x-antseed-video-job-retired'] ?? null,
-      body: errorPreview(pollA3),
-      upstreamBefore: upstreamBeforeAfterA,
-      upstreamAfter: upstreamAfterA,
-    },
   );
 
   const partADone = await waitForChannelClosed(chA.channelId, {
@@ -196,24 +184,11 @@ export async function run(tb) {
   await tb.setMockVideo(seller.id, { cutAfterBytes: null });
 
   const retryC = await retrieveVideo(queueIdC);
-  const boxRetry = mp4BoxType(retryC.head);
+  const mp4Retry = inspectMp4Download(retryC, VIDEO_BYTES, 5000);
   tb.check(
     'part C retrieve #2 on the same queue_id succeeded (not 429 video_download_busy) with the full 2 MiB MP4',
-    retryC.status === 200
-      && retryC.interrupted === false
-      && isMp4ContentType(retryC.headers)
-      && retryC.bytes === VIDEO_BYTES
-      && boxRetry === 'ftyp',
-    {
-      status: retryC.status,
-      interrupted: retryC.interrupted,
-      contentType: retryC.headers?.['content-type'] ?? null,
-      bytes: retryC.bytes,
-      expectedBytes: VIDEO_BYTES,
-      boxType: boxRetry,
-      body: retryC.status === 200 ? undefined : errorPreview(retryC),
-      error: retryC.error ?? null,
-    },
+    mp4Retry.ok,
+    mp4Retry.detail,
   );
 
   const partCDone = await waitForChannelClosed(chC.channelId, {
@@ -234,27 +209,20 @@ export async function run(tb) {
   const signedBeforeRedownload = await signed();
   const channelsBeforeRedownload = (await tb.oneOffChannels(seller.id)).length;
   const redownload = await retrieveVideo(queueIdC);
-  const boxRedownload = mp4BoxType(redownload.head);
+  const mp4Redownload = inspectMp4Download(redownload, VIDEO_BYTES, 5000);
   const settledEventsAfterRedownload = (await tb.settledEvents(seller.id)).length;
   const signedAfterRedownload = await signed();
   const channelsAfterRedownload = (await tb.oneOffChannels(seller.id)).length;
   const balAfterRedownload = await tb.buyerBalance();
   tb.check(
     'part C retrieve #3 on the same queue_id served a free 2 MiB re-download with zero additional settlement',
-    redownload.status === 200
-      && redownload.interrupted === false
-      && isMp4ContentType(redownload.headers)
-      && redownload.bytes === VIDEO_BYTES
-      && boxRedownload === 'ftyp'
+    mp4Redownload.ok
       && settledEventsAfterRedownload === settledEventsBeforeRedownload
       && signedAfterRedownload === signedBeforeRedownload
       && channelsAfterRedownload === channelsBeforeRedownload
       && balAfterRedownload.reserved === 0n,
     {
-      status: redownload.status,
-      interrupted: redownload.interrupted,
-      bytes: redownload.bytes,
-      boxType: boxRedownload,
+      ...mp4Redownload.detail,
       settledEventsBefore: settledEventsBeforeRedownload,
       settledEventsAfter: settledEventsAfterRedownload,
       signedBefore: String(signedBeforeRedownload),
@@ -262,7 +230,6 @@ export async function run(tb) {
       channelsBefore: channelsBeforeRedownload,
       channelsAfter: channelsAfterRedownload,
       reserved: String(balAfterRedownload.reserved),
-      error: redownload.error ?? null,
     },
   );
 

@@ -3,6 +3,10 @@ import { sanitizeConfig, stableStringify } from './config.mjs';
 
 export const MAX_SELLERS = 8;
 export const VIDEO_DOWNLOAD_HARD_MAX_BYTES = 0xFFFF_FFFF;
+export const VIDEO_MOCK_MAX_DURATION_MS = 0xFFFF_FFFF;
+
+export const isValidVideoDownloadBytes = (value) => Number.isInteger(value) && value >= 1 && value <= VIDEO_DOWNLOAD_HARD_MAX_BYTES;
+export const isValidVideoDownloadCount = (value) => Number.isInteger(value) && value >= 1;
 const SELLER_ID = /^[a-z0-9][a-z0-9-]{0,23}$/;
 export const TARGET_CAPABILITIES = {
   fork: new Set(['warpTime', 'sellerControl', 'mockControl', 'liveUpstream', 'desktop', 'buyerControl', 'buyerFaults']),
@@ -89,11 +93,11 @@ export function normalizeTopology(topology = {}, source, overrides = {}) {
   const peerRefreshIntervalMs = buyerIn.peerRefreshIntervalMs;
   if (peerRefreshIntervalMs !== undefined && !(Number.isInteger(peerRefreshIntervalMs) && peerRefreshIntervalMs >= 1000 && peerRefreshIntervalMs <= 3_600_000)) throw new Error('buyer.peerRefreshIntervalMs must be 1000-3600000');
   const maxVideoDownloadBytes = buyerIn.maxVideoDownloadBytes;
-  if (maxVideoDownloadBytes !== undefined && !(Number.isInteger(maxVideoDownloadBytes) && maxVideoDownloadBytes >= 1 && maxVideoDownloadBytes <= VIDEO_DOWNLOAD_HARD_MAX_BYTES)) {
+  if (maxVideoDownloadBytes !== undefined && !isValidVideoDownloadBytes(maxVideoDownloadBytes)) {
     throw new Error(`buyer.maxVideoDownloadBytes must be an integer in range 1-${VIDEO_DOWNLOAD_HARD_MAX_BYTES}`);
   }
   const maxVideoDownloads = buyerIn.maxVideoDownloads;
-  if (maxVideoDownloads !== undefined && !(Number.isInteger(maxVideoDownloads) && maxVideoDownloads >= 1)) {
+  if (maxVideoDownloads !== undefined && !isValidVideoDownloadCount(maxVideoDownloads)) {
     throw new Error('buyer.maxVideoDownloads must be a positive integer');
   }
   const caps = {};
@@ -201,40 +205,48 @@ function rate(value, label) {
   return value;
 }
 
-const VIDEO_MOCK_KEYS = new Set(['bytes', 'durationMs', 'pollsBeforeComplete', 'status', 'deliveryMode', 'omitContentLength', 'cutAfterBytes']);
 const VIDEO_MOCK_STATUSES = new Set(['COMPLETED', 'FAILED']);
 const VIDEO_MOCK_DELIVERY_MODES = new Set(['direct', 'download_url']);
+const VIDEO_MOCK_RULES = new Map([
+  ['bytes', {
+    accepts: (value) => Number.isInteger(value) && value >= 64 && value <= VIDEO_DOWNLOAD_HARD_MAX_BYTES,
+    expected: `an integer in range 64-${VIDEO_DOWNLOAD_HARD_MAX_BYTES}`,
+  }],
+  ['durationMs', {
+    accepts: (value) => value === null || (Number.isInteger(value) && value >= 1 && value <= VIDEO_MOCK_MAX_DURATION_MS),
+    expected: `null or an integer in range 1-${VIDEO_MOCK_MAX_DURATION_MS}`,
+  }],
+  ['pollsBeforeComplete', {
+    accepts: (value) => Number.isInteger(value) && value >= 0 && value <= 20,
+    expected: 'an integer in range 0-20',
+  }],
+  ['status', {
+    accepts: (value) => VIDEO_MOCK_STATUSES.has(value),
+    expected: `one of ${[...VIDEO_MOCK_STATUSES].join(', ')}`,
+  }],
+  ['deliveryMode', {
+    accepts: (value) => VIDEO_MOCK_DELIVERY_MODES.has(value),
+    expected: `one of ${[...VIDEO_MOCK_DELIVERY_MODES].join(', ')}`,
+  }],
+  ['omitContentLength', {
+    accepts: (value) => typeof value === 'boolean',
+    expected: 'a boolean',
+  }],
+  ['cutAfterBytes', {
+    accepts: (value) => value === null || (Number.isInteger(value) && value >= 1),
+    expected: 'null or a positive integer',
+  }],
+]);
 
 /** Validates a mock video configuration or live patch, returning only the keys present. */
 export function normalizeMockVideo(video, label = 'mock.video') {
   if (!video || typeof video !== 'object' || Array.isArray(video)) throw new Error(`${label} must be an object`);
   const out = {};
   for (const [key, value] of Object.entries(video)) {
-    if (!VIDEO_MOCK_KEYS.has(key)) throw new Error(`${label}.${key} is not a mock video setting (${[...VIDEO_MOCK_KEYS].join(', ')})`);
+    const rule = VIDEO_MOCK_RULES.get(key);
+    if (!rule) throw new Error(`${label}.${key} is not a mock video setting (${[...VIDEO_MOCK_RULES.keys()].join(', ')})`);
     if (value === undefined) continue;
-    if (key === 'bytes') {
-      if (!Number.isInteger(value) || value < 64 || value > VIDEO_DOWNLOAD_HARD_MAX_BYTES) {
-        throw new Error(`${label}.bytes must be an integer in range 64-${VIDEO_DOWNLOAD_HARD_MAX_BYTES}`);
-      }
-    } else if (key === 'durationMs') {
-      if (value !== null && (!Number.isInteger(value) || value < 1)) {
-        throw new Error(`${label}.durationMs must be null or a positive integer`);
-      }
-    } else if (key === 'pollsBeforeComplete') {
-      if (!Number.isInteger(value) || value < 0 || value > 20) {
-        throw new Error(`${label}.pollsBeforeComplete must be an integer in range 0-20`);
-      }
-    } else if (key === 'status') {
-      if (!VIDEO_MOCK_STATUSES.has(value)) throw new Error(`${label}.status must be one of ${[...VIDEO_MOCK_STATUSES].join(', ')}`);
-    } else if (key === 'deliveryMode') {
-      if (!VIDEO_MOCK_DELIVERY_MODES.has(value)) throw new Error(`${label}.deliveryMode must be one of ${[...VIDEO_MOCK_DELIVERY_MODES].join(', ')}`);
-    } else if (key === 'omitContentLength') {
-      if (typeof value !== 'boolean') throw new Error(`${label}.omitContentLength must be a boolean`);
-    } else if (key === 'cutAfterBytes') {
-      if (value !== null && (!Number.isInteger(value) || value < 1)) {
-        throw new Error(`${label}.cutAfterBytes must be null or a positive integer`);
-      }
-    }
+    if (!rule.accepts(value)) throw new Error(`${label}.${key} must be ${rule.expected}`);
     out[key] = value;
   }
   return out;
