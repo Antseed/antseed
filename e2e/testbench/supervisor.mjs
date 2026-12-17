@@ -25,7 +25,7 @@ import { assertCliConfig, cliBuyerConfig, cliSellerConfig, paymentsConfig, TESTB
 import { resetRunState, testbenchPaths } from './lib/paths.mjs';
 import { logOffsets, peerLogs } from './lib/stress.mjs';
 import { createPrng, derive } from './lib/prng.mjs';
-import { buyerRoutingPreferences } from './lib/topology.mjs';
+import { buyerRoutingPreferences, normalizeMockVideo, VIDEO_DOWNLOAD_HARD_MAX_BYTES } from './lib/topology.mjs';
 import { startRpcProxy } from '../stress/rpc-proxy.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -369,9 +369,9 @@ function injectNeedAuthLoss(bpm) {
 
 /** cli mode: `antseed buyer start` (on `port`, or a free one the first time). state.buyer gets the node's API over the proxy. */
 async function startBuyerProcess(port) {
-  const { peerId, bootstrapNodes, payments, chain, routingPreferences } = buyerRuntime;
+  const { peerId, bootstrapNodes, payments, chain, routingPreferences, maxVideoDownloadBytes, maxVideoDownloads } = buyerRuntime;
   const launch = async (candidatePort) => {
-    await saveJson(manifest.buyerConfig, assertCliConfig(cliBuyerConfig({ proxyPort: candidatePort, routingPreferences, maxPricing: plan.topology.buyer.maxPricing, chain, bootstrapNodes, payments, peerRefreshIntervalMs: plan.topology.buyer.peerRefreshIntervalMs }), 'buyer'));
+    await saveJson(manifest.buyerConfig, assertCliConfig(cliBuyerConfig({ proxyPort: candidatePort, routingPreferences, maxPricing: plan.topology.buyer.maxPricing, chain, bootstrapNodes, payments, peerRefreshIntervalMs: plan.topology.buyer.peerRefreshIntervalMs, maxVideoDownloadBytes, maxVideoDownloads }), 'buyer'));
     const url = `http://127.0.0.1:${candidatePort}`;
     const { node } = await launchCliNode({
       who: 'buyer',
@@ -410,14 +410,22 @@ async function startBuyerProcess(port) {
 
 /** Starts the buyer node and its BuyerProxy (on `port`, or a free one the first time). */
 async function startBuyerInProcess(port) {
-  const { sdk, BuyerProxy, bootstrapNodes, payments, chain, routingPreferences } = buyerRuntime;
+  const { sdk, BuyerProxy, bootstrapNodes, payments, chain, routingPreferences, maxVideoDownloadBytes, maxVideoDownloads } = buyerRuntime;
   const buyerChain = { ...chain, rpcUrl: payments.rpcUrl };
-  state.buyer = new sdk.AntseedNode(testbenchNodeOptions({ role: 'buyer', dataDir: paths.buyer, bootstrapNodes, payments }));
+  state.buyer = new sdk.AntseedNode({
+    ...testbenchNodeOptions({ role: 'buyer', dataDir: paths.buyer, bootstrapNodes, payments }),
+    ...(maxVideoDownloadBytes !== undefined ? { maxVideoDownloadBytes } : {}),
+  });
   await state.buyer.start();
   injectNeedAuthLoss(state.buyer.buyerPaymentManager);
   const launch = async (candidatePort) => {
     await saveJson(manifest.buyerConfig, {
-      buyer: { proxyPort: candidatePort, minPeerReputation: 0, routingPreferences, ...(plan.topology.buyer.maxPricing ? { maxPricing: plan.topology.buyer.maxPricing } : {}) },
+      buyer: {
+        proxyPort: candidatePort, minPeerReputation: 0, routingPreferences,
+        ...(plan.topology.buyer.maxPricing ? { maxPricing: plan.topology.buyer.maxPricing } : {}),
+        ...(maxVideoDownloadBytes !== undefined ? { maxVideoDownloadBytes } : {}),
+        ...(maxVideoDownloads !== undefined ? { maxVideoDownloads } : {}),
+      },
       payments: { crypto: { ...buyerChain, explorerApiUrl: '' } },
       network: { bootstrapNodes: bootstrapNodes.map((n) => `${n.host}:${n.port}`) },
       relayer: { enabled: false },
@@ -426,7 +434,13 @@ async function startBuyerInProcess(port) {
     const loaded = await loadConfig(manifest.buyerConfig);
     // As `antseed buyer start` does, so maxPricing and the reputation floor apply here too; set before the proxy serves.
     state.buyer.setRouter(await createBuyerRouter(repo, loaded));
-    const candidate = new BuyerProxy({ node: state.buyer, port: candidatePort, dataDir: paths.buyer, configPath: manifest.buyerConfig, routingPreferences: loaded.buyer.routingPreferences, backgroundRefreshIntervalMs: plan.topology.buyer.peerRefreshIntervalMs ?? TESTBENCH_PEER_REFRESH_INTERVAL_MS });
+    const candidate = new BuyerProxy({
+      node: state.buyer, port: candidatePort, dataDir: paths.buyer, configPath: manifest.buyerConfig,
+      routingPreferences: loaded.buyer.routingPreferences,
+      backgroundRefreshIntervalMs: plan.topology.buyer.peerRefreshIntervalMs ?? TESTBENCH_PEER_REFRESH_INTERVAL_MS,
+      ...(maxVideoDownloadBytes !== undefined ? { maxVideoDownloadBytes } : {}),
+      ...(maxVideoDownloads !== undefined ? { maxVideoDownloads } : {}),
+    });
     await candidate.start();
     return candidate;
   };
@@ -471,7 +485,10 @@ async function closeChannels(sellerIds, { scoped = false } = {}) {
     const seller = manifest.sellers.find((entry) => entry.id === id);
     if (!seller) throw Object.assign(new Error(`Unknown seller ${id}`), { statusCode: 404 });
     if (!state.buyer) { results[id] = 'buyer-offline'; continue; }
-    const active = (await state.buyer.getActiveBuyerChannels()).filter((channel) => channel.peerId === seller.peerId);
+    // Only session channels close cooperatively via requestChannelClose; one-off video channels settle/close on their own
+    // (and retired failed one-off rows stay `active` locally even after on-chain close). The reserve-zero wait below still
+    // enforces that no one-off channel leaves locked reserves.
+    const active = (await state.buyer.getActiveBuyerChannels()).filter((channel) => channel.peerId === seller.peerId && channel.channelKind !== 'one_off');
     if (active.length === 0) { results[id] = 'no-channel'; continue; }
     if (!state.workers.has(id)) { results[id] = 'seller-offline'; continue; }
     await waitFor(async () => {
@@ -761,7 +778,11 @@ async function main() {
   const routingPreferences = buyerRoutingPreferences(plan.topology, sellers.map((seller) => seller.peerId));
   const buyerCaps = { ...(plan.topology.buyer.maxReserveMicros ? { maxReserveAmountUsdc: plan.topology.buyer.maxReserveMicros } : {}), ...(plan.topology.buyer.maxPerRequestMicros ? { maxPerRequestUsdc: plan.topology.buyer.maxPerRequestMicros } : {}) };
   const buyerPayments = { ...paymentsConfig(chainState.chain, await chainLink('buyer'), paymentOptions), ...buyerCaps };
-  buyerRuntime = { sdk, BuyerProxy, peerId: buyerIdentity.peerId, bootstrapNodes, payments: buyerPayments, chain: chainState.chain, routingPreferences };
+  buyerRuntime = {
+    sdk, BuyerProxy, peerId: buyerIdentity.peerId, bootstrapNodes, payments: buyerPayments, chain: chainState.chain, routingPreferences,
+    maxVideoDownloadBytes: plan.topology.buyer.maxVideoDownloadBytes,
+    maxVideoDownloads: plan.topology.buyer.maxVideoDownloads,
+  };
   const proxyPort = await startBuyer();
   const proxyUrl = `http://127.0.0.1:${proxyPort}`;
   assertLocalUrl(proxyUrl, 'proxyUrl');
@@ -876,6 +897,43 @@ async function main() {
         log('Buyer node and proxy restarted on the same port');
         return { started: true };
       },
+      // Buyer download limits are read once at startup, so changes apply while stopped for the next start.
+      'POST /buyer/config': ({ body }) => {
+        if (state.buyer) throw Object.assign(new Error('Buyer is running; stop it before changing buyer config'), { statusCode: 409 });
+        const bad = (message) => Object.assign(new Error(message), { statusCode: 400 });
+        if (!body || typeof body !== 'object' || Array.isArray(body)) throw bad('buyer config patch must be an object');
+        const allowedKeys = new Set(['maxVideoDownloadBytes', 'maxVideoDownloads']);
+        for (const key of Object.keys(body)) {
+          if (!allowedKeys.has(key)) throw bad(`Unknown buyer config key ${JSON.stringify(key)}`);
+        }
+        let nextMaxBytes = buyerRuntime.maxVideoDownloadBytes;
+        let nextMaxDownloads = buyerRuntime.maxVideoDownloads;
+        if (body.maxVideoDownloadBytes !== undefined) {
+          if (body.maxVideoDownloadBytes === null) {
+            nextMaxBytes = undefined;
+          } else if (!Number.isInteger(body.maxVideoDownloadBytes) || body.maxVideoDownloadBytes < 1 || body.maxVideoDownloadBytes > VIDEO_DOWNLOAD_HARD_MAX_BYTES) {
+            throw bad(`maxVideoDownloadBytes must be null or an integer in range 1-${VIDEO_DOWNLOAD_HARD_MAX_BYTES}`);
+          } else {
+            nextMaxBytes = body.maxVideoDownloadBytes;
+          }
+        }
+        if (body.maxVideoDownloads !== undefined) {
+          if (body.maxVideoDownloads === null) {
+            nextMaxDownloads = undefined;
+          } else if (!Number.isInteger(body.maxVideoDownloads) || body.maxVideoDownloads < 1) {
+            throw bad('maxVideoDownloads must be null or a positive integer');
+          } else {
+            nextMaxDownloads = body.maxVideoDownloads;
+          }
+        }
+        buyerRuntime.maxVideoDownloadBytes = nextMaxBytes;
+        buyerRuntime.maxVideoDownloads = nextMaxDownloads;
+        log(`Buyer config updated: maxVideoDownloadBytes=${buyerRuntime.maxVideoDownloadBytes ?? 'default'} maxVideoDownloads=${buyerRuntime.maxVideoDownloads ?? 'default'} (control request)`);
+        return {
+          maxVideoDownloadBytes: buyerRuntime.maxVideoDownloadBytes ?? null,
+          maxVideoDownloads: buyerRuntime.maxVideoDownloads ?? null,
+        };
+      },
       'GET /faults/buyer/need-auth-loss': () => state.needAuthLoss,
       'POST /faults/buyer/need-auth-loss': ({ body }) => {
         if (cliMode) throw Object.assign(new Error('The NeedAuth-loss fault hooks an in-process buyer; this testbench runs the CLI buyer (--mode cli), use --mode sdk'), { statusCode: 409 });
@@ -890,10 +948,11 @@ async function main() {
         const mock = state.mocks.get(params.id);
         if (!mock) throw Object.assign(new Error(`No mock for seller ${params.id}`), { statusCode: 404 });
         const bad = (message) => Object.assign(new Error(message), { statusCode: 400 });
+        let nextLatencyMs;
         if (body.latencyMs !== undefined) {
           const latencyMs = Number(body.latencyMs);
           if (!Number.isInteger(latencyMs) || latencyMs < 0 || latencyMs > 60_000) throw bad('latencyMs must be 0..60000');
-          mock.setLatency(latencyMs);
+          nextLatencyMs = latencyMs;
         }
         const faults = {};
         for (const key of ['fault500Rate', 'disconnectRate']) {
@@ -901,8 +960,18 @@ async function main() {
           if (typeof body[key] !== 'number' || !(body[key] >= 0 && body[key] <= 1)) throw bad(`${key} must be 0..1`);
           faults[key] = body[key];
         }
+        let videoPatch;
+        if (body.video !== undefined) {
+          try {
+            videoPatch = normalizeMockVideo(body.video, `mock ${params.id} video`);
+          } catch (error) {
+            throw bad(error.message);
+          }
+        }
+        if (nextLatencyMs !== undefined) mock.setLatency(nextLatencyMs);
         if (Object.keys(faults).length) log(`Mock ${params.id} faults ${JSON.stringify(mock.setFaults(faults))} (control request)`);
-        return { latencyMs: mock.state.latencyMs, faults: mock.state.faults };
+        if (videoPatch !== undefined) log(`Mock ${params.id} video ${JSON.stringify(mock.setVideo(videoPatch))} (control request)`);
+        return { latencyMs: mock.state.latencyMs, faults: mock.state.faults, video: mock.state.video };
       },
       // The seller's Base-like RPC link keeps its next topUp() transaction back (`arm`) until `drop` answers it with an
       // error, unsent: a restart in between is a seller that stopped with a verified top-up not yet on-chain.

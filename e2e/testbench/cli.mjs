@@ -9,7 +9,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveInstancePorts } from '../../apps/desktop/scripts/dev-instance-config.mjs';
 import { legacyCacheHome, sharedCacheHome } from './lib/cache.mjs';
-import { loadSourceConfig, resolveConfigSource } from './lib/config.mjs';
+import { loadSourceConfig, resolveConfigSource, WORKSPACE_PLUGINS } from './lib/config.mjs';
 import { loadControlClient } from './lib/control.mjs';
 import { BUYER_KEY_ENV, isolatedEnv, parseEnvFile, resolveBuyerKey, resolveForkUrl, resolveLiveKeys, writeBuyerKey } from './lib/env.mjs';
 import { assertAttachOnlyPlatform, attachOnlyEnv, electronRootArgs, FFMPEG_INSTALL, playwrightFfmpeg, startTestbenchGateway } from './lib/desktop.mjs';
@@ -112,6 +112,26 @@ function checkBuilt(target = 'fork', mode = 'sdk') {
   }
 }
 
+function checkTopologyPluginsBuilt(topology, sellerTree = repo) {
+  const pluginDirs = [...new Set(
+    topology.sellers.flatMap((seller) =>
+      Object.values(seller.providers)
+        .map((provider) => WORKSPACE_PLUGINS[provider.plugin])
+        .filter(Boolean),
+    ),
+  )];
+  const missing = pluginDirs
+    .map((dir) => `plugins/${dir}/dist/index.js`)
+    .filter((file) => !existsSync(join(sellerTree, file)));
+  if (missing.length) {
+    throw new Error(
+      sellerTree === repo
+        ? `Build first (pnpm run build). Missing: ${missing.join(', ')}`
+        : `--seller-tree: ${sellerTree} is not built (missing ${missing.join(', ')}); run pnpm run build there`,
+    );
+  }
+}
+
 /** A running testbench keeps the seed it started with; say so when the command line asked for another. */
 function warnSeedIgnored(options, manifest) {
   if (options.seedGiven && manifest.seed !== options.seed) say(`Ignoring --seed ${options.seed}: this testbench started with seed ${manifest.seed ?? 'unknown'}; run pnpm testbench down first to use another`);
@@ -161,6 +181,7 @@ async function up(options, ctx, topologyOverride) {
   const source = resolveConfigSource({ explicit: options.config, worktree: ctx.worktree });
   const config = await loadSourceConfig(source);
   const topology = normalizeTopology(topologyOverride ?? scenario?.topology ?? {}, config.cleaned, { depositUsdc: options.depositUsdc, block: options.block, mode: options.mode, contracts: options.contracts, trees: otherTrees(trees, ctx.worktree) });
+  checkTopologyPluginsBuilt(topology, trees.seller.path);
   const upstream = requestedUpstream(options.live);
   const liveKeys = [];
   let liveEnv = {};

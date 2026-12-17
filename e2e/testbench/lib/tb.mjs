@@ -207,6 +207,90 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
       await event('request', { path, method: verb, stream, status: response.status, latencyMs });
       return { status: response.status, headers: Object.fromEntries(response.headers), json, text, latencyMs };
     },
+    /**
+     * Raw proxy request for binary downloads (such as streamed MP4s) and mid-stream disconnects.
+     * Streams binary bodies in O(1) memory, keeping only the first 64 bytes (`head`) and exact `bytes` count;
+     * parses JSON responses into `json`/`text`; returns `{ interrupted: true, error }` cleanly on mid-stream cut.
+     */
+    async requestRaw(path, { method, body, headers = {}, timeoutMs = 120_000 } = {}) {
+      const hasBody = body !== undefined;
+      const verb = method ?? (hasBody ? 'POST' : 'GET');
+      const started = Date.now();
+      let response;
+      const hasContentType = Object.keys(headers).some((key) => key.toLowerCase() === 'content-type');
+      const requestHeaders = {
+        ...(hasBody && !(body instanceof Uint8Array) && !hasContentType ? { 'content-type': 'application/json' } : {}),
+        ...headers,
+      };
+      try {
+        response = await proxy(path, {
+          method: verb,
+          headers: requestHeaders,
+          ...(hasBody ? { body: typeof body === 'string' || body instanceof Uint8Array ? body : JSON.stringify(body) } : {}),
+          timeoutMs,
+        });
+      } catch (err) {
+        const latencyMs = Date.now() - started;
+        const message = err?.message ?? String(err);
+        await event('request-raw', { path, method: verb, status: 0, bytes: 0, interrupted: true, error: message, latencyMs });
+        return { status: 0, headers: {}, bytes: 0, head: Buffer.alloc(0), json: null, text: null, interrupted: true, error: message, latencyMs };
+      }
+      const resHeaders = Object.fromEntries(response.headers);
+      const contentType = (resHeaders['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+      const isTextual = contentType === 'application/json' || contentType.endsWith('+json') || contentType.startsWith('text/');
+      let bytes = 0;
+      let head = Buffer.alloc(0);
+      let json = null;
+      let text = null;
+      let interrupted = false;
+      let error = null;
+      if (isTextual) {
+        try {
+          text = await response.text();
+          const buf = Buffer.from(text, 'utf8');
+          bytes = buf.length;
+          head = buf.subarray(0, 64);
+          try { json = JSON.parse(text); } catch { /* not JSON */ }
+        } catch (err) {
+          interrupted = true;
+          error = err?.message ?? String(err);
+        }
+      } else {
+        const headParts = [];
+        let headLen = 0;
+        const reader = response.body?.getReader();
+        if (reader) {
+          try {
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              if (!value || value.length === 0) continue;
+              bytes += value.length;
+              if (headLen < 64) {
+                const take = Math.min(64 - headLen, value.length);
+                headParts.push(Buffer.from(value.subarray(0, take)));
+                headLen += take;
+              }
+            }
+          } catch (err) {
+            interrupted = true;
+            error = err?.message ?? String(err);
+          } finally {
+            try { reader.releaseLock(); } catch { /* already released */ }
+          }
+        }
+        head = headParts.length ? Buffer.concat(headParts) : Buffer.alloc(0);
+        const declared = resHeaders['content-length'] !== undefined ? Number(resHeaders['content-length']) : null;
+        const noBodyExpected = verb.toUpperCase() === 'HEAD' || response.status === 204 || response.status === 304;
+        if (!interrupted && !noBodyExpected && declared !== null && Number.isFinite(declared) && bytes < declared) {
+          interrupted = true;
+          error = `Truncated response: received ${bytes} of ${declared} bytes`;
+        }
+      }
+      const latencyMs = Date.now() - started;
+      await event('request-raw', { path, method: verb, status: response.status, bytes, interrupted, ...(error ? { error } : {}), latencyMs });
+      return { status: response.status, headers: resHeaders, bytes, head, json, text, interrupted, error, latencyMs };
+    },
     /** Chat through the proxy; pins to a seller with <peerId>@<model> when sellerId is given. */
     async chat({ model, prompt = 'Say hello.', stream = false, sellerId } = {}) {
       assert(model, 'chat needs a model');
@@ -244,6 +328,11 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
         (bySeller[key] ??= []).push(channel);
       }
       return bySeller;
+    },
+    /** One-off channels (e.g. native video jobs) for a seller, across all stored statuses. */
+    async oneOffChannels(sellerId) {
+      const all = await tb.channels({ all: true });
+      return (all[sellerId] ?? []).filter((channel) => channel.channelKind === 'one_off');
     },
     /**
      * The seller's open channels once the buyer has stored the payment for the answered requests: the proxy answers
@@ -316,6 +405,8 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
     stopBuyer: async () => { await event('buyer-stop'); return control.stopBuyer(); },
     /** Restarts the buyer node and proxy on the same proxy URL and rediscovers online sellers. */
     startBuyer: async () => { await event('buyer-start'); return control.startBuyer(); },
+    /** Updates buyer runtime config while the buyer is stopped (`{ maxVideoDownloadBytes, maxVideoDownloads }`; `null` resets to default). */
+    setBuyerConfig: async (patch) => { await event('buyer-config', patch); return control.setBuyerConfig(patch); },
     /** Polls until the predicate returns a truthy value (default 60s); returns it. */
     async waitFor(predicate, label, { timeoutMs = 60_000, intervalMs = 500 } = {}) {
       const deadline = Date.now() + timeoutMs;
@@ -336,6 +427,8 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
     setMockLatency: async (id, latencyMs) => { await event('mock-latency', { id, latencyMs }); return control.setMockLatency(id, latencyMs); },
     /** Upstream faults on a seller's mock from now on: { fault500Rate, disconnectRate } (0..1 each; 0 turns one off). */
     setMockFaults: async (id, faults) => { await event('mock-faults', { id, ...faults }); return control.setMockFaults(id, faults); },
+    /** Venice video mock settings on a seller's mock from now on (`bytes`, `durationMs`, `pollsBeforeComplete`, `status`, `deliveryMode`, `omitContentLength`, `cutAfterBytes`). */
+    setMockVideo: async (id, video) => { await event('mock-video', { id, ...video }); return control.setMockVideo(id, video); },
     /** A seller mock's delivery ledger: per `[req:TAG]` what reached the wire and its cost, plus totals. */
     deliveries: (id) => control.deliveries(id),
     /** Crashes, unexpected peer exits, stops that needed SIGKILL, and Base-like RPC counters, since `up`. */

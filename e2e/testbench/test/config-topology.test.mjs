@@ -143,6 +143,34 @@ describe('bindUpstream', () => {
     assert.ok(!Object.values(sellerEnv).includes('real'), 'real key never reaches a mock seller');
   });
 
+  it('mock mode accepts venice-video plugins and preserves unitBillingModels and capabilities', () => {
+    for (const plugin of ['venice-video', '@antseed/provider-venice-video']) {
+      const cfg = sanitizeConfig({
+        seller: {
+          providers: {
+            video: {
+              plugin,
+              services: {
+                'mock-venice-video': {
+                  upstreamModel: 'ignored-in-mock',
+                  capabilities: { outputs: ['video'] },
+                  unitBillingModels: { 'venice-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.10 }] } },
+                },
+              },
+            },
+          },
+        },
+      }).cleaned;
+      const { providers, sellerEnv } = bindUpstream(cfg, { mode: 'mock', mockUrl: 'http://127.0.0.1:5000' });
+      assert.equal(providers.video.baseUrl, 'http://127.0.0.1:5000');
+      assert.equal(providers.video.apiKeyEnv, 'TESTBENCH_KEY_VIDEO');
+      assert.deepEqual(sellerEnv, { TESTBENCH_KEY_VIDEO: 'mock-only' });
+      assert.equal(providers.video.services['mock-venice-video'].upstreamModel, undefined);
+      assert.deepEqual(providers.video.services['mock-venice-video'].capabilities, { outputs: ['video'] });
+      assert.deepEqual(providers.video.services['mock-venice-video'].unitBillingModels, { 'venice-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.10 }] } });
+    }
+  });
+
   it('mock mode refuses plugins without a mock', () => {
     const config = sanitizeConfig({ seller: { providers: { a: { plugin: 'anthropic', services: { m: {} } } } } }).cleaned;
     assert.throws(() => bindUpstream(config, { mode: 'mock', mockUrl: 'http://127.0.0.1:1' }), /no testbench mock yet/);
@@ -202,7 +230,38 @@ describe('topology', () => {
     assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { reasoningEfforts: { m: [] } } }] }, source), /mock.reasoningEfforts.m must be a non-empty list/);
     assert.throws(() => normalizeTopology({ buyer: { peerRefreshIntervalMs: 500 } }, source), /peerRefreshIntervalMs must be 1000-3600000/);
     assert.throws(() => normalizeTopology({ buyer: { peerRefreshIntervalMs: '60000' } }, source), /peerRefreshIntervalMs/);
+    assert.throws(() => normalizeTopology({ buyer: { maxVideoDownloadBytes: 0 } }, source), /maxVideoDownloadBytes/);
+    assert.throws(() => normalizeTopology({ buyer: { maxVideoDownloadBytes: 0xFFFF_FFFF + 1 } }, source), /maxVideoDownloadBytes/);
+    assert.throws(() => normalizeTopology({ buyer: { maxVideoDownloadBytes: 1.5 } }, source), /maxVideoDownloadBytes/);
+    assert.throws(() => normalizeTopology({ buyer: { maxVideoDownloads: 0 } }, source), /maxVideoDownloads/);
+    assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { video: 'bad' } }] }, source), /mock\.video must be an object/);
+    assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { video: { unknown: 1 } } }] }, source), /not a mock video setting/);
+    assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { video: { bytes: 32 } } }] }, source), /mock\.video\.bytes/);
+    assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { video: { bytes: 0xFFFF_FFFF + 1 } } }] }, source), /mock\.video\.bytes/);
+    assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { video: { durationMs: 0 } } }] }, source), /mock\.video\.durationMs/);
+    assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { video: { pollsBeforeComplete: 21 } } }] }, source), /mock\.video\.pollsBeforeComplete/);
+    assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { video: { status: 'PENDING' } } }] }, source), /mock\.video\.status/);
+    assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { video: { deliveryMode: 'ftp' } } }] }, source), /mock\.video\.deliveryMode/);
+    assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { video: { omitContentLength: 'yes' } } }] }, source), /mock\.video\.omitContentLength/);
+    assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { video: { cutAfterBytes: 0 } } }] }, source), /mock\.video\.cutAfterBytes/);
     assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', providers: { p: { plugin: 'openai', apiKey: 'sk', services: { m: {} } } } }] }, source), /inline secret/);
+  });
+
+  it('validates and preserves buyer video limits and seller.mock.video without changing unset fingerprints', () => {
+    const plain = normalizeTopology({}, source);
+    assert.equal(Object.hasOwn(plain.buyer, 'maxVideoDownloadBytes'), false);
+    assert.equal(Object.hasOwn(plain.buyer, 'maxVideoDownloads'), false);
+    assert.equal(Object.hasOwn(plain.sellers[0].mock, 'video'), false);
+
+    const configured = normalizeTopology({
+      buyer: { maxVideoDownloadBytes: 4 * 1024 * 1024, maxVideoDownloads: 2 },
+      sellers: [{ id: 'seller', mock: { video: { bytes: 1024, durationMs: null, pollsBeforeComplete: 2, status: 'COMPLETED', deliveryMode: 'download_url', omitContentLength: true, cutAfterBytes: 512 } } }],
+    }, source);
+    assert.equal(configured.buyer.maxVideoDownloadBytes, 4 * 1024 * 1024);
+    assert.equal(configured.buyer.maxVideoDownloads, 2);
+    assert.deepEqual(configured.sellers[0].mock.video, {
+      bytes: 1024, durationMs: null, pollsBeforeComplete: 2, status: 'COMPLETED', deliveryMode: 'download_url', omitContentLength: true, cutAfterBytes: 512,
+    });
   });
 
   it('buyer routing keeps config prefs but forces trust 0 and only our sellers', () => {
@@ -224,6 +283,8 @@ describe('topology', () => {
       'buyer.maxPricing': { buyer: { maxPricing: { defaults: { inputUsdPerMillion: 1 } } } },
       'buyer.env': { buyer: { env: { ANTSEED_DEBUG: '1' } } },
       'buyer.peerRefreshIntervalMs': { buyer: { peerRefreshIntervalMs: 1_800_000 } },
+      'buyer.maxVideoDownloadBytes': { buyer: { maxVideoDownloadBytes: 2 * 1024 * 1024 } },
+      'buyer.maxVideoDownloads': { buyer: { maxVideoDownloads: 3 } },
       'payments.settlementIdleMs': { payments: { settlementIdleMs: 5000 } },
       'payments.minBudgetPerRequestMicros': { payments: { minBudgetPerRequestUsdc: '0.01' } },
       'chain.topUpThresholdBps': { chain: { topUpThresholdBps: 5000 } },
@@ -231,6 +292,7 @@ describe('topology', () => {
       'sellers.0.mock.latencyMs': { sellers: [{ id: 'seller', mock: { latencyMs: 250 } }] },
       'sellers.0.mock.fault500Rate': { sellers: [{ id: 'seller', mock: { fault500Rate: 0.1 } }] },
       'sellers.0.mock.reasoningEfforts': { sellers: [{ id: 'seller', mock: { reasoningEfforts: { m: ['high'] } } }] },
+      'sellers.0.mock.video': { sellers: [{ id: 'seller', mock: { video: { bytes: 2048 } } }] },
       'sellers.0.env': { sellers: [{ id: 'seller', env: { ANTSEED_DEBUG: '1' } }] },
     };
     for (const [path, topology] of Object.entries(variants)) {
@@ -355,7 +417,8 @@ describe('scenario modules', () => {
 
   it('every shipped scenario is valid', async () => {
     const stress = ['stress-smoke', 'stress-seq', 'stress-c8', 'stress-c32', 'stress-c64', 'stress-smallreserve', 'stress-images', 'stress-faults', 'stress-restart-buyer', 'stress-restart-seller', 'stress-restart-seller-topup', 'issue-1050-stale-channel'];
-    const cliScenarios = ['cli-buyer-commands', 'buyer-withdraw-and-exit', 'free-tier'];
+    const videoScenarios = ['video-delivery-and-settlement', 'video-size-limits-413', 'video-failure-and-recovery'];
+    const cliScenarios = ['cli-buyer-commands', 'buyer-withdraw-and-exit', 'free-tier', ...videoScenarios];
     for (const name of ['chat-basic', 'routing-smoke', 'desktop-chat', 'payment-flow', 'issue-1200-spendingauth-catchup', ...stress, ...cliScenarios]) {
       const scenario = validateScenarioModule(await import(pathToFileURL(scenarioFile(name)).href), name);
       for (const target of scenario.targets) assertScenarioSupported(scenario, target);
@@ -364,6 +427,9 @@ describe('scenario modules', () => {
       if (cliScenarios.includes(name)) {
         assert.equal(topology.mode, 'cli', `${name} drives the CLI next to a CLI buyer`);
         assert.equal(topology.chain.contracts, undefined, `${name} runs on the full local layout`);
+      }
+      if (videoScenarios.includes(name)) {
+        assert.equal(topology.chain.topUpThresholdBps, 6500, `${name} pins topUpThresholdBps to Base mainnet 6500`);
       }
     }
   });

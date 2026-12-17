@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { sanitizeConfig, stableStringify } from './config.mjs';
 
 export const MAX_SELLERS = 8;
+export const VIDEO_DOWNLOAD_HARD_MAX_BYTES = 0xFFFF_FFFF;
 const SELLER_ID = /^[a-z0-9][a-z0-9-]{0,23}$/;
 export const TARGET_CAPABILITIES = {
   fork: new Set(['warpTime', 'sellerControl', 'mockControl', 'liveUpstream', 'desktop', 'buyerControl', 'buyerFaults']),
@@ -87,6 +88,14 @@ export function normalizeTopology(topology = {}, source, overrides = {}) {
   // How often the buyer rediscovers sellers (the CLI default is 5 minutes; the testbench uses 1 minute unless set).
   const peerRefreshIntervalMs = buyerIn.peerRefreshIntervalMs;
   if (peerRefreshIntervalMs !== undefined && !(Number.isInteger(peerRefreshIntervalMs) && peerRefreshIntervalMs >= 1000 && peerRefreshIntervalMs <= 3_600_000)) throw new Error('buyer.peerRefreshIntervalMs must be 1000-3600000');
+  const maxVideoDownloadBytes = buyerIn.maxVideoDownloadBytes;
+  if (maxVideoDownloadBytes !== undefined && !(Number.isInteger(maxVideoDownloadBytes) && maxVideoDownloadBytes >= 1 && maxVideoDownloadBytes <= VIDEO_DOWNLOAD_HARD_MAX_BYTES)) {
+    throw new Error(`buyer.maxVideoDownloadBytes must be an integer in range 1-${VIDEO_DOWNLOAD_HARD_MAX_BYTES}`);
+  }
+  const maxVideoDownloads = buyerIn.maxVideoDownloads;
+  if (maxVideoDownloads !== undefined && !(Number.isInteger(maxVideoDownloads) && maxVideoDownloads >= 1)) {
+    throw new Error('buyer.maxVideoDownloads must be a positive integer');
+  }
   const caps = {};
   for (const key of ['maxReserveUsdc', 'maxPerRequestUsdc']) {
     if (buyerIn[key] !== undefined) caps[key.replace('Usdc', 'Micros')] = String(microsFromUsdc(buyerIn[key], `buyer.${key}`));
@@ -101,6 +110,8 @@ export function normalizeTopology(topology = {}, source, overrides = {}) {
       ...(buyerIn.maxPricing ?? source.buyer.maxPricing ? { maxPricing: structuredClone(buyerIn.maxPricing ?? source.buyer.maxPricing) } : {}),
       ...caps,
       ...(peerRefreshIntervalMs !== undefined ? { peerRefreshIntervalMs } : {}),
+      ...(maxVideoDownloadBytes !== undefined ? { maxVideoDownloadBytes } : {}),
+      ...(maxVideoDownloads !== undefined ? { maxVideoDownloads } : {}),
       ...(buyerIn.env ? { env: normalizeEnv(buyerIn.env, 'buyer') } : {}),
     },
     chain: {
@@ -190,9 +201,49 @@ function rate(value, label) {
   return value;
 }
 
+const VIDEO_MOCK_KEYS = new Set(['bytes', 'durationMs', 'pollsBeforeComplete', 'status', 'deliveryMode', 'omitContentLength', 'cutAfterBytes']);
+const VIDEO_MOCK_STATUSES = new Set(['COMPLETED', 'FAILED']);
+const VIDEO_MOCK_DELIVERY_MODES = new Set(['direct', 'download_url']);
+
+/** Validates a mock video configuration or live patch, returning only the keys present. */
+export function normalizeMockVideo(video, label = 'mock.video') {
+  if (!video || typeof video !== 'object' || Array.isArray(video)) throw new Error(`${label} must be an object`);
+  const out = {};
+  for (const [key, value] of Object.entries(video)) {
+    if (!VIDEO_MOCK_KEYS.has(key)) throw new Error(`${label}.${key} is not a mock video setting (${[...VIDEO_MOCK_KEYS].join(', ')})`);
+    if (value === undefined) continue;
+    if (key === 'bytes') {
+      if (!Number.isInteger(value) || value < 64 || value > VIDEO_DOWNLOAD_HARD_MAX_BYTES) {
+        throw new Error(`${label}.bytes must be an integer in range 64-${VIDEO_DOWNLOAD_HARD_MAX_BYTES}`);
+      }
+    } else if (key === 'durationMs') {
+      if (value !== null && (!Number.isInteger(value) || value < 1)) {
+        throw new Error(`${label}.durationMs must be null or a positive integer`);
+      }
+    } else if (key === 'pollsBeforeComplete') {
+      if (!Number.isInteger(value) || value < 0 || value > 20) {
+        throw new Error(`${label}.pollsBeforeComplete must be an integer in range 0-20`);
+      }
+    } else if (key === 'status') {
+      if (!VIDEO_MOCK_STATUSES.has(value)) throw new Error(`${label}.status must be one of ${[...VIDEO_MOCK_STATUSES].join(', ')}`);
+    } else if (key === 'deliveryMode') {
+      if (!VIDEO_MOCK_DELIVERY_MODES.has(value)) throw new Error(`${label}.deliveryMode must be one of ${[...VIDEO_MOCK_DELIVERY_MODES].join(', ')}`);
+    } else if (key === 'omitContentLength') {
+      if (typeof value !== 'boolean') throw new Error(`${label}.omitContentLength must be a boolean`);
+    } else if (key === 'cutAfterBytes') {
+      if (value !== null && (!Number.isInteger(value) || value < 1)) {
+        throw new Error(`${label}.cutAfterBytes must be null or a positive integer`);
+      }
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
 /**
  * A seller's mock upstream: latency, usage mode and the fault rates it starts with (all but usage can change at run
- * time), and optionally `reasoningEfforts` (`{ model: ['low', ...] }`), the levels its `/v1/models` lists per model.
+ * time), and optionally `reasoningEfforts` (`{ model: ['low', ...] }`), the levels its `/v1/models` lists per model,
+ * or `video` for Venice video mock behaviour.
  */
 export function normalizeMock(mock, id) {
   const latencyMs = mock.latencyMs ?? 0;
@@ -208,6 +259,7 @@ export function normalizeMock(mock, id) {
   }
   // Left out when unset, so topologies (and their fingerprints) from before the option read the same.
   if (mock.reasoningEfforts !== undefined) normalized.reasoningEfforts = reasoningEfforts(mock.reasoningEfforts, `seller ${id} mock.reasoningEfforts`);
+  if (mock.video !== undefined) normalized.video = normalizeMockVideo(mock.video, `seller ${id} mock.video`);
   return normalized;
 }
 

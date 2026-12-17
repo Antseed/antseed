@@ -4,8 +4,8 @@ import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
 export const SUPPORTED_CHAIN_IDS = new Set(['base-mainnet']);
-/** Plugins whose upstream speaks the OpenAI chat API and can be pointed at the testbench mock. */
-export const MOCKABLE_PLUGINS = new Set(['openai', '@antseed/provider-openai']);
+/** Plugins whose upstream speaks a testbench-mocked API (OpenAI-compatible or Venice video). */
+export const MOCKABLE_PLUGINS = new Set(['openai', '@antseed/provider-openai', 'venice-video', '@antseed/provider-venice-video']);
 export const WORKSPACE_PLUGINS = {
   openai: 'provider-openai',
   '@antseed/provider-openai': 'provider-openai',
@@ -13,6 +13,8 @@ export const WORKSPACE_PLUGINS = {
   '@antseed/provider-anthropic': 'provider-anthropic',
   'local-llm': 'provider-local-llm',
   '@antseed/provider-local-llm': 'provider-local-llm',
+  'venice-video': 'provider-venice-video',
+  '@antseed/provider-venice-video': 'provider-venice-video',
 };
 
 const PROVIDER_KEYS = new Set(['plugin', 'baseUrl', 'apiKeyEnv', 'pathRewrite', 'defaults', 'services']);
@@ -166,7 +168,7 @@ export function bindUpstream(cleaned, { mode, mockUrl, env = process.env }) {
     if (!WORKSPACE_PLUGINS[provider.plugin]) throw new Error(`Provider "${name}" uses plugin "${provider.plugin}", which the testbench cannot load from this workspace`);
     if (mode === 'mock') {
       if (!MOCKABLE_PLUGINS.has(provider.plugin)) {
-        throw new Error(`Provider "${name}" (${provider.plugin}) has no testbench mock yet; only OpenAI-compatible providers work in mock mode (use --live)`);
+        throw new Error(`Provider "${name}" (${provider.plugin}) has no testbench mock yet; only OpenAI-compatible or Venice video providers work in mock mode (use --live)`);
       }
       if (!mockUrl) throw new Error('mockUrl is required in mock mode');
       provider.baseUrl = mockUrl;
