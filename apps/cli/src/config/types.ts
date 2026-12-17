@@ -393,6 +393,12 @@ export interface BuyerCLIConfig {
    * `video_download_busy` with Retry-After. Default: 6.
    */
   maxVideoDownloads?: number;
+  /**
+   * Largest finished video the buyer accepts and streams to clients, in bytes.
+   * Sent to sellers in `x-antseed-video-max-bytes` on retrieve; a finished video
+   * above either peer's limit returns 413 `video_too_large`. Default: 512 MiB.
+   */
+  maxVideoDownloadBytes?: number;
   /** Disable per-service attribution in buyer-signed metadata v2. */
   disableMetadataV2Services: boolean;
   /**
