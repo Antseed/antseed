@@ -11,7 +11,7 @@ import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit }
 import type { ExcessivePriceRecordV1 } from '../methods/excessive-price/excessive-price.js'
 import { sameCheckFilter, type PublishedFlagReader } from '../same-check.js'
 import { attachExcessivePrice, excessivePriceOnlyAudit, prepareBilling, probeBillingEvents, splitBillingAudit } from './billing.js'
-import { asServiceAudited, billingReportEvent } from './v2-common.js'
+import { asServiceAudited, billingReportEvent, withEvidenceVariant } from './v2-common.js'
 
 const SELF = getAddress('0x' + '1'.repeat(40))
 const SELLER_OWNER = getAddress('0x' + '9'.repeat(40))
@@ -198,6 +198,19 @@ test('a price flag goes with the part that audited the seller, or only the first
   // A part with nothing attached keeps its evidence hash: the one KBF V2 names.
   const untouched = attachExcessivePrice([audit({ rows: ['7'] })], [record('7', 'inconclusive')])
   assert.equal(untouched[0]!.evidenceHash, '0x' + '00'.repeat(32))
+  assert.equal(untouched[0]!.evidencePath, '/evidence/x.json', 'and its file')
+})
+
+test('evidence that hashes differently gets its own file beside the original, with the same name every time', () => {
+  const original = { ...audit({ rows: ['7'] }), evidencePath: '/evidence/x.evidence.json' }
+  const withPrices = () => attachExcessivePrice([original], [record('7', 'pass')])[0]!
+  const priced = withPrices()
+  assert.equal(priced.evidencePath, `/evidence/x.excessive-price-${priced.evidenceHash.slice(2, 10)}.evidence.json`)
+  assert.equal(withPrices().evidencePath, priced.evidencePath)
+  assert.equal(original.evidencePath, '/evidence/x.evidence.json', 'the audit KBF V2 sends keeps its file')
+  // The same evidence again keeps its path; other evidence never shares one.
+  assert.equal(withEvidenceVariant(priced, { ...priced.evidence }, 'confirmations').evidencePath, priced.evidencePath)
+  assert.notEqual(attachExcessivePrice([original], [record('7', 'flag')])[0]!.evidencePath, priced.evidencePath)
 })
 
 test('a top-used model none of whose sellers was audited still reports its flags', () => {

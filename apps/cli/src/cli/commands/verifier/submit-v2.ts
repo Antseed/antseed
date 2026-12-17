@@ -82,9 +82,10 @@ export interface V2SubmissionSource {
 }
 
 /**
- * What one V2 submit sends: the current epoch's runs merged (KBF and billing), and the last epoch's while its billing
- * grace window is open (billing only). With `runId`, that run alone, and only when it is a completed run of one of
- * those epochs on the on-chain clock: a missing or other run is an error, and no other run is read.
+ * What one V2 submit sends, in order: the last epoch's runs merged while its billing grace window is open (billing only;
+ * first, since that window is the next to close), then the current epoch's (KBF and billing). With `runId`, that run
+ * alone, and only when it is a completed run of one of those epochs on the on-chain clock: a missing or other run is an
+ * error, and no other run is read.
  */
 export async function v2SubmissionSources(input: {
   evidenceDir: string
@@ -109,8 +110,9 @@ export async function v2SubmissionSources(input: {
       + (input.previousWindowOpen ? `, and only epoch ${epoch - 1n}'s billing grace window is still open` : ''))
   }
   const sources: V2SubmissionSource[] = []
-  const epochs: Array<{ epoch: bigint; kbf: boolean }> = [{ epoch, kbf: true }]
+  const epochs: Array<{ epoch: bigint; kbf: boolean }> = []
   if (epoch > 0n && input.previousWindowOpen) epochs.push({ epoch: epoch - 1n, kbf: false })
+  epochs.push({ epoch, kbf: true })
   for (const entry of epochs) {
     const merged = await epochSubmissionManifest(input.evidenceDir, entry.epoch, input.testTiming)
     if (merged) sources.push({ ...entry, manifest: merged.manifest, runIds: merged.runIds, held: merged.held })
@@ -205,7 +207,7 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
   const auditedModelNames = configuredVerifierModels(input.config.verifier)
   const fetchText = (cidPath: string) => fetchIpfsText(cidPath, input.testGatewayUrl ? { ipfsGateway: input.testGatewayUrl } : {})
 
-  // The epochs to submit: this one (KBF and billing), and the last one for billing while its grace window is open.
+  // The epochs to submit: the last one for billing while its grace window is open, then this one (KBF and billing).
   const previousWindowOpen = epoch > 0n && await suite.registry.isAuditWindowOpen(epoch - 1n)
   if (!input.runId) await warnUnsentPreviousEpoch(evidenceDir, epoch, previousWindowOpen)
   const sources = await v2SubmissionSources({
@@ -271,7 +273,11 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
   const unsent: string[] = []
   let disputed: ReadonlySet<string> = new Set()
   for (const { epoch: audited, kbf, manifest, runIds, held } of sources) {
-    if (haltedReason) break
+    if (haltedReason) {
+      // The last epoch's sends stopped the submit before this epoch's turn: none of its results went out.
+      if (kbf) unsent.push(...held, `KBF V2 and billing: ${haltedReason}`)
+      continue
+    }
     const dropped: SubmitV2Result['dropped'] = []
     const outcomes: ModuleOutcome[] = []
     const leaveUnsent = (lines: readonly string[]) => { if (kbf) unsent.push(...lines) }
@@ -529,7 +535,6 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
           leaveUnsent(tally.unsent.map((line) => `billing: ${line}`))
         },
       })
-      if (haltedReason) break
     }
   }
   if (input.confirm && pending.length > 0) {

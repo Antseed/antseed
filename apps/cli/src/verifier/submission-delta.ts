@@ -82,8 +82,8 @@ const READ_CONCURRENCY = 8
  *    - in the current round, it adds nothing;
  *    - the service's recorded verdict already is this one, for this model and epoch, with these bits: recording it moved
  *      the round, and the report again would wait there as a bogus 1 of 2;
- *    - the round moved but the recorded verdict did not since the report (a revocation, or a check change): the report
- *      was dropped, not outvoted, so it is sent again to count in the new round;
+ *    - the round moved but the recorded verdict did not since the report (a revocation, a check change, or other checks
+ *      merged into a live DIFF): the report was dropped, not outvoted, so it is sent again to count in the new round;
  *    - the verdict changed since: sent only from a newer audit, or the old support would be carried over by hand.
  * 3. Another verdict or other bits than this auditor's own report: sent only from a newer audit, so an earlier run
  *    submitted by hand never replaces a newer verdict. Three reports may still change without one:
@@ -137,10 +137,15 @@ export function alreadyOnChainFilter(input: {
       ownReportFinishedAt(own, async () => ledgerTime, { blockTimestamp }),
     ])
     const newer = candidate.auditedAt > finishedAt
+    // A DIFF whose checks the recorded DIFF does not have. Both contracts merge a newly confirmed check into a live DIFF
+    // and move the round without touching `updatedAt`, while anything that clears a DIFF sets it: a DIFF that stands
+    // since before the report never took these checks in, whether a merge of others or a revocation moved the round.
+    const unrecordedChecks = own.verdict === VERIFIER_VERDICT.DIFF && candidate.verdict === VERIFIER_VERDICT.DIFF
+      && status.verdict === VERIFIER_VERDICT.DIFF && (candidate.flags & ~status.flags) !== 0
     // Nothing recorded since the report: the round moved without a verdict, so the report was dropped, not outvoted.
     const dropped = async (): Promise<boolean> => own.round < round
       && status.updatedAt < await blockTimestamp(own.blockNumber)
-      && !(status.epoch >= input.epoch && input.roundMovers.includes(status.verdict))
+      && (unrecordedChecks || !(status.epoch >= input.epoch && input.roundMovers.includes(status.verdict)))
     const ownFlags = own.flags ?? 0
 
     if (own.verdict === candidate.verdict && ownFlags === candidate.flags) {

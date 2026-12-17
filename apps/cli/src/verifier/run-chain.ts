@@ -34,8 +34,13 @@ export interface V2ReportSource {
   queryServiceAudits(agentId: null, service: null, fromBlock?: number, toBlock?: number | 'latest'): Promise<ReportEvent[]>
   queryModelAudits(filter: { model?: string | null; auditor?: string | null }, fromBlock?: number, toBlock?: number | 'latest'): Promise<ModelAuditedEvent[]>
   reportRound(agentId: bigint, serviceHash: string): Promise<number>
-  /** The stored verdict and the epoch it was recorded in, with a billing FAULT as a DIFF (both 2). */
-  serviceStatusByHash(agentId: bigint, serviceHash: string): Promise<{ verdict: VerifierVerdict; epoch: bigint }>
+  /**
+   * The stored verdict, the epoch and model it was recorded for, and the penalizing check bits recorded with it, with a
+   * billing FAULT as a DIFF (both 2).
+   */
+  serviceStatusByHash(agentId: bigint, serviceHash: string): Promise<{
+    verdict: VerifierVerdict; epoch: bigint; flags: number; modelHash: string
+  }>
   /** The whole stored verdict, for what this auditor already has on chain (`submission-delta.ts`). */
   recordedStatus(agentId: bigint, serviceHash: string): Promise<RecordedStatus>
   /** Reports a DIFF needs (KBF V2), or that a FAULT or observe-only check bit needs (billing's `requiredFaultReports`). */
@@ -142,7 +147,7 @@ export function v2ReportSources(suite: VerificationV2Suite, epoch: bigint): V2Re
     reportRound: async (agentId, serviceHash) => Number(await suite.kbf.reportRound(agentId, serviceHash)),
     serviceStatusByHash: async (agentId, serviceHash) => {
       const status = await suite.kbf.serviceStatus(agentId, serviceHash)
-      return { verdict: status.verdict as VerifierVerdict, epoch: status.epoch }
+      return { verdict: status.verdict as VerifierVerdict, epoch: status.epoch, flags: status.diffChecks, modelHash: status.modelHash }
     },
     recordedStatus: async (agentId, serviceHash) => {
       const status = await suite.kbf.serviceStatus(agentId, serviceHash)
@@ -175,7 +180,7 @@ export function v2ReportSources(suite: VerificationV2Suite, epoch: bigint): V2Re
     reportRound: async (agentId, serviceHash) => Number(await suite.billing.reportRoundAt(epoch, agentId, serviceHash)),
     serviceStatusByHash: async (agentId, serviceHash) => {
       const status = await suite.billing.serviceStatus(agentId, serviceHash)
-      return { verdict: status.verdict as VerifierVerdict, epoch: status.epoch }
+      return { verdict: status.verdict as VerifierVerdict, epoch: status.epoch, flags: status.faultFlags, modelHash: status.modelHash }
     },
     recordedStatus: async (agentId, serviceHash) => {
       const status = await suite.billing.serviceStatus(agentId, serviceHash)

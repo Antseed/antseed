@@ -10,7 +10,7 @@ import { canonicalHashBytes32, canonicalJsonStringify } from '@antseed/fingerpri
 import { transformRequest } from '@antseed/api-adapter'
 import { bytesToHex, decodeHttpRequest, encodeHttpRequest, encodeResponseAuthSigningPayload, signData, type SerializedHttpRequest } from '@antseed/node'
 import { VERIFIER_VERDICT, serviceHash, type ModelAuditedEvent, type ServiceAuditedEvent, type VerifierVerdict } from '@antseed/node/payments'
-import { assertSellerSignatures, flaggingChecks, passedChecks, validateStoredChecks } from './audit-checks.js'
+import { AUDIT_CHECK_IDS, assertSellerSignatures, flaggingChecks, passedChecks, validateStoredChecks } from './audit-checks.js'
 import { ConcurrencyLimiter } from './audit-concurrency.js'
 import { prepareAuditPublication } from './ipfs-publication.js'
 import { modelAuditUpstreams, prepareModelAudits, writeModelAuditEvidence, type PreparedModelAudit } from './model-audit.js'
@@ -258,10 +258,34 @@ test('a result answering a waiting DIFF is sent only when the same check flagged
   assert.match(early.kind === 'exclude' ? early.reason : '', /less than an hour after the waiting DIFF/)
   const before = decide(candidate(2n, VERIFIER_VERDICT.DIFF, ['tokens'], [], REPORTED_AT - 1), [tokens])
   assert.match(before.kind === 'exclude' ? before.reason : '', /made before the waiting DIFF/)
-  // Two waiting DIFFs fail closed: the same check must have flagged in each.
+})
+
+test('two waiting DIFFs of different checks: a fresh DIFF confirms the one whose check it flags, and nothing else is let through', () => {
+  const tokens: FirstFlag = { auditor: first.address, peerId: peerIdOf(sellers[1]!), evidenceUri: `ipfs://${CID}`, evidenceHash: '0x1', reportedAt: REPORTED_AT, checks: ['tokens'] }
   const kbf: FirstFlag = { ...tokens, auditor: second.address, checks: ['kbf'] }
-  assert.equal(decide(candidate(2n, VERIFIER_VERDICT.DIFF, ['tokens']), [tokens, kbf]).kind, 'exclude')
-  assert.equal(decide(candidate(2n, VERIFIER_VERDICT.DIFF, ['tokens', 'kbf']), [tokens, kbf]).kind, 'send')
+  const diff = (flaggedBy: AuditCheckId[], firsts: FirstFlag[], auditedAt?: number) => {
+    const decision = decide(candidate(2n, VERIFIER_VERDICT.DIFF, flaggedBy, [], auditedAt), firsts)
+    return decision.kind === 'send' ? [decision.kind, decision.confirmation.auditor, decision.confirmation.sameCheck]
+      : [decision.kind, decision.kind === 'exclude' ? decision.code : null]
+  }
+  // The record names the report it confirms, whichever of the two comes first.
+  for (const firsts of [[tokens, kbf], [kbf, tokens]]) {
+    assert.deepEqual(diff(['tokens'], firsts), ['send', first.address, 'tokens'])
+    assert.deepEqual(diff(['kbf'], firsts), ['send', second.address, 'kbf'])
+    assert.equal(diff(['tokens', 'kbf'], firsts)[0], 'send')
+    assert.deepEqual(diff(['output-cap'], firsts), ['exclude', 'other-test-only'], 'it confirms neither')
+    assert.deepEqual(diff(['tokens'], firsts, REPORTED_AT + 60), ['exclude', 'confirmation-not-fresh'])
+  }
+  // The same as a confirmation made for both reports.
+  const confirming = { checks: AUDIT_CHECK_IDS.filter((check) => check === 'tokens' || check === 'kbf'), reportedAt: REPORTED_AT }
+  assert.equal(decide({ ...candidate(2n, VERIFIER_VERDICT.DIFF, ['tokens']), confirming }, [tokens, kbf]).kind, 'send')
+  // Two reports of the same check both bind: fresh for the first and not for the second is not fresh.
+  const later: FirstFlag = { ...tokens, auditor: second.address, reportedAt: REPORTED_AT + 3_000 }
+  for (const firsts of [[tokens, later], [later, tokens]]) assert.deepEqual(diff(['tokens'], firsts), ['exclude', 'confirmation-not-fresh'])
+  // A SAME or an UNDETERMINED still answers every report or none.
+  const same = decide(candidate(2n, VERIFIER_VERDICT.SAME, [], ['tokens']), [tokens, kbf])
+  assert.equal(same.kind === 'exclude' ? same.code : null, 'repeated-test-open')
+  assert.equal(decide(candidate(2n, VERIFIER_VERDICT.UNDETERMINED, ['tokens']), [tokens, kbf]).kind, 'exclude')
 })
 
 test('the first auditor\'s checks are read from its published evidence, close calls included', async () => {
@@ -750,6 +774,18 @@ test('before a confirmation is audited, the first checks are read and stored; un
     assert.deepEqual(read.get(MODEL)!.get('2'), { ...target(2n), firstChecks: ['tokens'], firstReportedAt: REPORTED_AT })
     assert.equal(read.get(MODEL)!.has('3'), false, 'its first evidence cannot be read')
     assert.match(lines.join('\n'), /agent 3 is not audited now: which check flagged its waiting DIFF could not be read/)
+    // A flag of a round the contract no longer counts is not what this confirmation answers, as at submit: the report of
+    // the round it counts is (here one that cannot be read, and then none at all).
+    const moved = targets()
+    const inRoundOne = { ...reader(files, audit.evidenceHash), reportRound: async () => 1 }
+    await attachFirstFlags(moved, { events, auditor: second.address, reader: inRoundOne, now: REPORTED_AT + 2 * 3_600, log: () => {} })
+    assert.equal(moved.get(MODEL)!.has('2'), false, 'its only flag is of an earlier round')
+    const current = targets()
+    await attachFirstFlags(current, {
+      events: [report(2n, VERIFIER_VERDICT.DIFF, { auditor: randomWallet().address, transactionHash: `0x${'cd'.repeat(32)}` }), { ...events[0]!, round: 1 }],
+      auditor: second.address, reader: inRoundOne, now: REPORTED_AT + 2 * 3_600, log: () => {},
+    })
+    assert.deepEqual(current.get(MODEL)!.get('2'), { ...target(2n), firstChecks: ['tokens'], firstReportedAt: REPORTED_AT }, 'an earlier round\'s report is not read')
     const early = targets()
     await attachFirstFlags(early, { events, auditor: second.address, reader: reader(files, audit.evidenceHash), now: REPORTED_AT + 600, log: () => {} })
     assert.equal(early.get(MODEL)!.has('2'), false, 'younger than an hour: audited by a later run')

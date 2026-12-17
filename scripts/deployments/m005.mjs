@@ -342,7 +342,8 @@ function parseAuditConfig(output) {
  * been applied. Every check preserves deliberate non-default owner changes: a non-zero share, a
  * non-default start epoch/grace/claim delay, or any auditor role (or `revocationNonce() > 0`) counts
  * as wired, while a requested setting still at its contract default keeps the deployment `'ready'` so
- * an interrupted broadcast resumes instead of activating early.
+ * an interrupted broadcast resumes instead of activating early. Only asked until the release is
+ * recorded in history (`observe`).
  */
 export function wired(rpcUrl, checkpoint, read = call) {
   const registry = checkpoint.verificationRegistryAddress;
@@ -386,6 +387,22 @@ export function wired(rpcUrl, checkpoint, read = call) {
     ))) {
       return false;
     }
+  }
+  return true;
+}
+
+/**
+ * Whether the history already records this deployment. A record is written only once the bootstrap
+ * wiring is complete, so from then on the owner may change any of it. Throws when the record is
+ * invalid or names other contracts.
+ */
+async function recordedInHistory(context, checkpoint) {
+  if (!(await historyRecordExists(context, RELEASE))) return false;
+  const record = await readJson(historyFile(context, RELEASE));
+  const errors = recordErrors(record);
+  if (errors.length) throw new Error(errors.join('\n'));
+  if (DEPLOYMENTS.some(([key, field]) => !sameAddress(record.contracts[key].address, checkpoint[field]))) {
+    throw new Error('M005 history address mismatch');
   }
   return true;
 }
@@ -484,7 +501,10 @@ async function observe(context) {
   for (const [key] of DEPLOYMENTS.slice(0, count)) {
     if (!checkpoint.contracts[key]) throw new Error(`M005 restore confirmed ${key} deployment receipts before continuing`);
   }
-  const state = count === DEPLOYMENTS.length && wired(rpcUrl, checkpoint) ? 'active' : 'ready';
+  // Once recorded, bootstrap is over: a share zeroed or rewards turned off since is the owner's choice, not a resume.
+  const active = count === DEPLOYMENTS.length
+    && (await recordedInHistory(context, checkpoint) || wired(rpcUrl, checkpoint));
+  const state = active ? 'active' : 'ready';
   // The gate minter and the points policy cutover are manual steps outside M005 (README).
   return { state, deployment: { checkpoint } };
 }
@@ -514,12 +534,7 @@ async function finalize(context, observation, mode) {
   const { record, current } = activationRecords(context, checkpoint);
   const errors = recordErrors(record);
   if (errors.length) throw new Error(errors.join('\n'));
-  if (await historyRecordExists(context, RELEASE)) {
-    const recorded = await readJson(historyFile(context, RELEASE));
-    if (!sameAddress(recorded.contracts.auditorRegistry?.address, checkpoint.auditorRegistryAddress)) {
-      throw new Error('M005 history address mismatch');
-    }
-  }
+  await recordedInHistory(context, checkpoint);
   await writeActivationRecords(context, record, current);
   await clearPlan(context, RELEASE);
   return true;

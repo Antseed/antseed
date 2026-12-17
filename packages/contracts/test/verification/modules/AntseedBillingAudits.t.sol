@@ -732,6 +732,35 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(billing.liveEffect(agentId).sellerCapBps, BPS);
     }
 
+    function test_faultExtensionStartsANewRound() public {
+        _fault(auditorA, SERVICE_A, INPUT);
+        _fault(auditorB, SERVICE_A, INPUT);
+        assertEq(_status(SERVICE_A).validUntilEpoch, EPOCH + 2);
+
+        _clean(auditorC, SERVICE_A);
+        uint256 round = billing.reportRound(agentId, SERVICE_A);
+
+        // Same epoch, flags and penalty: only the expiry moves.
+        billing.setReportParams(1, 1, 2, 2, 3);
+        _fault(auditorA, SERVICE_A, INPUT);
+        assertEq(billing.reportRound(agentId, SERVICE_A), round, "one report extends nothing");
+        _fault(auditorB, SERVICE_A, INPUT);
+        AntseedBillingAudits.BillingServiceStatus memory s = _status(SERVICE_A);
+        assertEq(s.validUntilEpoch, EPOCH + 3);
+        assertEq(s.faultFlags, INPUT);
+        assertEq(s.penaltyBps, 1_000);
+        assertEq(billing.reportRound(agentId, SERVICE_A), round + 1, "the extension starts a new round");
+
+        _clean(auditorD, SERVICE_A);
+        assertEq(
+            uint8(billing.liveBillingVerdict(agentId, SERVICE_A)),
+            uint8(FAULT),
+            "a CLEAN from before the extension no longer counts"
+        );
+        _clean(auditorC, SERVICE_A);
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(CLEAN));
+    }
+
     function test_suspensionStartsANewRound() public {
         _fault(auditorA, SERVICE_A, INPUT);
         uint256 round = billing.reportRound(agentId, SERVICE_A);

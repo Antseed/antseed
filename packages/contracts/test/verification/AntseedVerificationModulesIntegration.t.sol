@@ -706,6 +706,7 @@ contract AntseedVerificationModulesIntegrationTest is StateAuditTestBase {
         vm.cool(address(billing));
         vm.cool(address(mockModule));
         vm.cool(address(registry));
+        vm.cool(address(identity));
         vm.cool(buyerAddr);
         vm.cool(seller);
         vm.cool(f.protocolReserve);

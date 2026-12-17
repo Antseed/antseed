@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { Wallet, getAddress } from 'ethers'
 import {
-  BILLING_CHECK, BILLING_VERDICT, KBF_V2_VERDICT, ReceiptWaitTimeoutError, billingFlag, modelHash, serviceHash,
+  BILLING_CHECK, BILLING_VERDICT, KBF_V2_VERDICT, ReceiptWaitTimeoutError, billingFlag, getServiceMetadataId, modelHash, serviceHash,
   type BillingCheckConfig, type KbfV2ServiceAuditedEvent, type KbfV2ServiceStatus, type ServiceBillingAuditedEvent, type V2ModelAuditedEvent, type VerificationV2Suite,
 } from '@antseed/node/payments'
 import { writeVerifierRunManifest, type VerifierRunManifestV1 } from '../../../verifier/audit-artifacts.js'
@@ -17,7 +17,10 @@ import { loadEpochState } from '../../../verifier/epoch-plan.js'
 import { epochOverviewPath } from '../../../verifier/epoch-overview.js'
 import { dryRunPreparedPath, recordSubmitOutcome, unsentEpochRuns } from '../../../verifier/epoch-submission-record.js'
 import { capturedOffersPath } from '../../../verifier/methods/excessive-price/excessive-price.js'
-import type { PreparedRowDecisionV1 } from '../../../verifier/model-audit.js'
+import { settledVolumeCachePath } from '../../../verifier/methods/excessive-price/judge-epoch.js'
+import { signedOfferFixture } from '../../../verifier/methods/excessive-price/signed-offer.test-support.js'
+import { readModelAuditEvidence, type ModelAuditLedgerV1, type PreparedRowDecisionV1 } from '../../../verifier/model-audit.js'
+import { requireCryptoConfig } from '../../payment-utils.js'
 import { decisionsAfterGuards, submitV2, v2SubmissionSources, type SubmitV2Input } from './submit-v2.js'
 
 function manifest(runId: string, epoch: string, overrides: Partial<VerifierRunManifestV1> = {}): VerifierRunManifestV1 {
@@ -191,8 +194,9 @@ test('submit --run-id on V2 reads that run alone, never the other runs of the ep
 
   // Without --run-id the current epoch's completed runs merge, and the last epoch's while its billing window is open.
   const all = await sources(undefined, true)
-  assert.deepEqual(all.map((source) => [source.epoch, source.kbf]), [[7n, true], [6n, false]])
-  assert.ok(all[0]!.runIds.includes('run-a') && all[0]!.runIds.includes('run-bb'))
+  // The last epoch's go first: their window is the one about to close.
+  assert.deepEqual(all.map((source) => [source.epoch, source.kbf]), [[6n, false], [7n, true]])
+  assert.ok(all[1]!.runIds.includes('run-a') && all[1]!.runIds.includes('run-bb'))
 
   // With --run-id, that run only: KBF and billing for a current run, billing only for the last epoch's in its window.
   const one = await sources('run-a', true)
@@ -292,31 +296,52 @@ test('submitV2 stops billing sends whenever an earlier KBF V2 send leaves an unm
   assert.equal(confirmed.billing[0]!.deferred, 1)
   assert.equal(confirmed.billing[0]!.submitted, 0)
 
-  // Also when current-epoch billing times out unmined, grace-epoch billing is skipped too.
-  const graceRoot = await mkdtemp(join(tmpdir(), 'antseed-submit-v2-grace-'))
-  t.after(() => rm(graceRoot, { recursive: true, force: true }))
-  const graceEvidence = join(graceRoot, 'evidence')
-  const graceBanks = join(graceRoot, 'banks')
-  const graceSeller = new Wallet(Wallet.createRandom().privateKey)
-  for (const [ep, runId] of [['7', 'run-7'], ['6', 'run-6']] as const) {
-    const auditEntry: FixtureAudit = {
-      agentId: '1', seller: graceSeller, model: 'model-a', service: 'model-a', verdict: 'SAME',
-      reference: referenceFixture('model-a', 20),
-    }
-    const bill = await signedBilling({ audit: auditEntry, behaviour: { protocols: ['openai-chat-completions'], cache: 'exact' } })
-    await writeSignedAuditRun({ evidenceDir: graceEvidence, banksDir: graceBanks, runId, epoch: ep, auditor, audits: [{ ...auditEntry, billing: bill }] })
-  }
+  // Also when grace-epoch billing, which goes first, times out unmined: nothing of the current epoch is sent, and it is
+  // recorded as unsent.
+  const graceFixture = await twoEpochFixture(t)
   const billingTimeoutMock = mockV2Suite({
     epoch: 7n, previousWindowOpen: true, billingSubmit: async () => { throw timeout },
   })
-  const billingTimeoutOutcome = await submitV2({
-    config, suite: billingTimeoutMock.suite, evidenceDir: graceEvidence, banksDir: graceBanks,
-    address: auditor.address, signer: auditor, testTiming: null, target: null, dryRun: false, pendingTxSettleMs: 0,
-  })
-  assert.equal(billingTimeoutMock.kbfCalls.length, 1, 'current-epoch KBF sent')
-  assert.equal(billingTimeoutMock.billingCalls.length, 1, 'grace-epoch billing must not broadcast after current-epoch billing timed out')
+  const billingTimeoutOutcome = await submitFixture(graceFixture, billingTimeoutMock.suite)
+  assert.equal(billingTimeoutMock.billingCalls.length, 1)
+  assert.equal((billingTimeoutMock.billingCalls[0] as { auditedEpoch: bigint }).auditedEpoch, 6n)
+  assert.equal(billingTimeoutMock.kbfCalls.length, 0, 'current-epoch KBF must not broadcast after grace-epoch billing timed out')
   assert.equal(billingTimeoutOutcome.billing.length, 1)
   assert.equal(billingTimeoutOutcome.billing[0]!.notMined, 1)
+  assert.deepEqual((await unsentEpochRuns(graceFixture.evidenceDir, '7'))?.outstanding?.items, ['KBF V2 and billing: not sent after an unmined transaction'])
+})
+
+/** One audited seller in epoch 7 and one in epoch 6, whose billing grace window may still be open. */
+async function twoEpochFixture(t: test.TestContext) {
+  const root = await mkdtemp(join(tmpdir(), 'antseed-submit-v2-grace-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const evidenceDir = join(root, 'evidence')
+  const banksDir = join(root, 'banks')
+  const [auditor, seller] = Array.from({ length: 2 }, () => new Wallet(Wallet.createRandom().privateKey)) as [Wallet, Wallet]
+  for (const epoch of ['7', '6']) {
+    const audit: FixtureAudit = { agentId: '1', seller, model: 'model-a', service: 'model-a', verdict: 'SAME', reference: referenceFixture('model-a', 20) }
+    const billing = await signedBilling({ audit, behaviour: { protocols: ['openai-chat-completions'], cache: 'exact' } })
+    await writeSignedAuditRun({ evidenceDir, banksDir, runId: `run-${epoch}`, epoch, auditor, audits: [{ ...audit, billing }] })
+  }
+  return { evidenceDir, banksDir, auditor, seller, config: { verifier: FIXTURE_CONFIG } as unknown as AntseedConfig }
+}
+
+test('the last epoch\'s billing goes out before anything of the current epoch, whose sends can outlast its grace window', async (t) => {
+  const fixture = await twoEpochFixture(t)
+  const order: string[] = []
+  let graceOpen = true
+  const mock = mockV2Suite({
+    epoch: 7n, windowOpen: (epoch) => epoch === 7n || (graceOpen && epoch === 6n),
+    // The current epoch's first transaction takes until after the grace window closed.
+    kbfSubmit: async () => { order.push('kbf 7'); graceOpen = false; return { hash: '0x' + '11'.repeat(32), blockNumber: 20, logs: [] } },
+    billingSubmit: async () => {
+      order.push(`billing ${(mock.billingCalls.at(-1) as { auditedEpoch: bigint }).auditedEpoch}`)
+      return { hash: '0x' + '22'.repeat(32), blockNumber: 21, logs: [] }
+    },
+  })
+  const outcome = await submitFixture(fixture, mock.suite)
+  assert.deepEqual(order, ['billing 6', 'kbf 7', 'billing 7'])
+  assert.deepEqual([outcome.kbf?.submitted, outcome.billing.map((tally) => tally.submitted)], [1, [1, 1]])
 })
 
 test('submitV2 scopes billing event replay to the audited epoch so grace epoch E never contaminates epoch E+1', async (t) => {
@@ -589,4 +614,41 @@ test('captured offers the excessive-price check cannot use never stop the billin
     assert.equal(mock.billingCalls.length, 1)
     assert.ok(lines.some((line) => /captured offers|excessive-price check could not run/.test(line)))
   }
+})
+
+test('KBF V2 and billing keep a file each when billing adds price records, and each ledger names evidence that is there', async (t) => {
+  const fixture = await prepareFixtureRun(t, '7')
+  const config = { ...fixture.config, payments: { crypto: { chainId: 'base-mainnet' } } } as unknown as AntseedConfig
+  const sellerOwner = getAddress('0x' + '9'.repeat(40))
+  // The run captured the seller's signed offer, above the reference, and the model is all the seller sold last epoch.
+  const write = async (path: string, value: unknown) => { await mkdir(join(path, '..'), { recursive: true }); await writeFile(path, JSON.stringify(value)) }
+  await write(capturedOffersPath(fixture.evidenceDir, 'run-1'), {
+    version: 1, kind: 'antseed-verifier-captured-offers', runId: 'run-1', epoch: '7',
+    offers: [{
+      model: 'model-a', agentId: '1',
+      offer: signedOfferFixture({ privateKeyHex: fixture.seller.privateKey.slice(2), service: 'model-a', pricing: { inputUsdPerMillion: 9, outputUsdPerMillion: 9 } }),
+      cap: { model: 'model-a', reference: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, source: 'configured' },
+    }],
+  })
+  const channelsAddress = requireCryptoConfig(config).channelsContractAddress!
+  const sold = { byService: { [getServiceMetadataId('model-a')]: '600000000' }, total: '600000000' }
+  await write(settledVolumeCachePath(join(fixture.evidenceDir, 'chain-cache'), 8453n, channelsAddress, 6n), {
+    version: 3, kind: 'antseed-verifier-settled-volume', chainId: '8453', channelsAddress, epoch: '6', blocks: { fromBlock: 1, toBlock: 2 },
+    lookbackFromBlock: 0, ...sold, bySeller: { [sellerOwner]: sold },
+  })
+  const mock = mockV2Suite({ epoch: 7n, sellerOwner })
+  const outcome = await submitFixture({ ...fixture, config }, mock.suite, { target: { kind: 'local-test', directory: join(fixture.evidenceDir, '..', 'published') } })
+  assert.equal(outcome.excessivePrice, 1)
+  assert.deepEqual([mock.kbfCalls.length, mock.billingCalls.length], [1, 1])
+
+  const ledgers = await Promise.all((await readdir(fixture.evidenceDir, { recursive: true })).filter((name) => /(^|\/)ledger-[^/]*\.json$/.test(name))
+    .map(async (name) => JSON.parse(await readFile(join(fixture.evidenceDir, name), 'utf8')) as ModelAuditLedgerV1))
+  const entryFor = (call: unknown) => ledgers.flatMap((ledger) => Object.values(ledger.models))
+    .find((entry) => entry.evidenceHash === (call as { evidenceHash: string }).evidenceHash)!
+  const [kbf, billing] = [entryFor(mock.kbfCalls[0]), entryFor(mock.billingCalls[0])]
+  assert.notEqual(kbf.evidenceHash, billing.evidenceHash)
+  assert.notEqual(kbf.evidencePath, billing.evidencePath)
+  // Each file is there and hashes to what its ledger names (`readModelAuditEvidence` checks it).
+  assert.equal((await readModelAuditEvidence(kbf.evidencePath, kbf.evidenceHash)).excessivePrice, undefined)
+  assert.deepEqual((await readModelAuditEvidence(billing.evidencePath, billing.evidenceHash)).excessivePrice?.map((record) => record.outcome), ['flag'])
 })

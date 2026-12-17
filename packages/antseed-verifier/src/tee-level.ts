@@ -16,7 +16,8 @@ import { GPU_CAP_ID, NODE_TEE_CAP_ID, PROVIDER_TEE_CAP_ID, SELLER_BOUND_CAP_ID, 
  *   a revocation; a seller that never claimed a TEE is not audited.
  *
  * A NONE is a revocation vote only when the round judged a quote: `inconclusive` marks a NONE the
- * round could not decide (the seller unreachable, an HTTP error, a malformed answer, no quote, the
+ * round could not decide (the seller unreachable, an HTTP error, a malformed answer, no quote, no
+ * connection binding on the buyer's side, the
  * quote's collateral or the token's signing keys not reachable, a passing node claim whose `seller-bound` claim is missing or
  * failed, or a passing node claim without an image digest). Nothing is reported for an
  * inconclusive verdict.
@@ -39,8 +40,9 @@ const DIGEST = /sha256:([0-9a-f]{64})/
 
 /**
  * Node-claim details that say nothing about the seller's TEE: the round never got a quote to judge
- * (`runVerify`'s transport failures, the cap's missing quote), or the quote or Confidential Space
- * token could not be checked because its collateral or Google's signing keys were out of reach. A
+ * (`runVerify`'s transport failures, the cap's missing quote), the buyer had no connection binding
+ * of its own to check the quote or token against, or the quote or Confidential Space token could not
+ * be checked because its collateral or Google's signing keys were out of reach. A
  * quote or token that was checked and failed is not here, nor is a token naming a key Google does
  * not publish (`no applicable key found`): the seller picks that key id.
  */
@@ -51,6 +53,7 @@ const INCONCLUSIVE_DETAILS: readonly RegExp[] = [
   /^invalid peerId/i,
   /^seller returned no TDX quote$/,
   /^TDX quote was not verified$/,
+  /^no connection binding:/,
   /^quote verification failed: .*(fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|timed? ?out|network)/i,
   // jose's key-set fetch errors. "Extension Header Parameter" errors quote a name the seller put in
   // its token, so they never count, whatever that name says.

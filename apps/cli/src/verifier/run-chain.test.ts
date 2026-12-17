@@ -94,7 +94,7 @@ function fakeSuite(input: {
       deploymentBlock: 1,
       queryServiceAudits: async () => input.kbf ?? [],
       reportRound: async () => 0n,
-      serviceStatus: async () => ({ verdict: KBF_V2_VERDICT.NONE, epoch: 0n }),
+      serviceStatus: async () => ({ verdict: KBF_V2_VERDICT.DIFF, epoch: 9n, modelHash: modelHash(MODEL), diffChecks: 1 << 1 }),
       requiredReports: async () => 2,
     },
     billing: {
@@ -106,7 +106,9 @@ function fakeSuite(input: {
         return filter?.epoch !== undefined ? all.filter((entry) => entry.epoch === filter.epoch) : all
       },
       reportRoundAt: async (epoch: bigint) => { roundsAt.push(epoch); return 0n },
-      serviceStatus: async () => ({ verdict: BILLING_VERDICT.FAULT, epoch: 9n }),
+      serviceStatus: async () => ({
+        verdict: BILLING_VERDICT.FAULT, epoch: 9n, modelHash: modelHash(MODEL), faultFlags: INPUT_OVERBILL, observedFlags: CLAIM_OVERCHARGE,
+      }),
       requiredFaultReports: async () => 2,
     },
   } as unknown as VerificationV2Suite
@@ -210,7 +212,9 @@ test('a 1-of-2 KBF V2 DIFF and a 1-of-2 billing FAULT each wait for this auditor
   // Billing reads its report round at the audited epoch.
   await billing!.reportRound(8n, serviceHash(MODEL))
   assert.deepEqual(roundsAt, [9n])
-  assert.deepEqual(await billing!.serviceStatusByHash(8n, serviceHash(MODEL)), { verdict: 2, epoch: 9n })
+  // The stored checks are the ones a waiting report is confirmed by: an observed bit is not a confirmed penalizing one.
+  assert.deepEqual(await billing!.serviceStatusByHash(8n, serviceHash(MODEL)), { verdict: 2, epoch: 9n, flags: INPUT_OVERBILL, modelHash: modelHash(MODEL) })
+  assert.deepEqual(await kbf!.serviceStatusByHash(7n, serviceHash(MODEL)), { verdict: 2, epoch: 9n, flags: 1 << 1, modelHash: modelHash(MODEL) })
 })
 
 test('billing splits observe-only bits on CLEAN, UNDETERMINED, and mixed FAULT alike using observeChecks()', async () => {

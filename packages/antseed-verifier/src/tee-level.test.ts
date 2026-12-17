@@ -52,6 +52,7 @@ describe('teeLevelFromVerify', () => {
       'malformed attestation response: Unexpected token',
       'seller returned no TDX quote',
       'TDX quote was not verified',
+      'no connection binding: TEE attestation needs an encrypted TCP connection to the seller',
       'quote verification failed: fetch failed',
       'quote verification failed: connect ETIMEDOUT 10.0.0.1:443',
     ]) {

@@ -468,16 +468,20 @@ function confirmerOnTurn(candidates: readonly string[], reportedAt: number | und
 /** The on-chain reads `dropSettledConfirmations` needs. */
 export interface SettledConfirmationReader {
   reportRound(agentId: bigint, serviceHash: string): Promise<number>
-  serviceStatusByHash(agentId: bigint, serviceHash: string): Promise<{ verdict: VerifierVerdict; epoch: bigint }>
+  /** `flags`: the penalizing check bits recorded with a DIFF (FAULT); `modelHash`: the model it was recorded under. */
+  serviceStatusByHash(agentId: bigint, serviceHash: string): Promise<{
+    verdict: VerifierVerdict; epoch: bigint; flags?: number; modelHash?: string
+  }>
 }
 
 /**
  * Drops waiting reports there is nothing left to confirm for, read from the contract:
  * - the service's report round moved past them (a DIFF was given or cleared, or an auditor was
  *   revoked, after they were made), so the contract no longer counts them;
- * - every waiting verdict is already the service's verdict recorded this epoch, e.g. an auditor
- *   resubmitting its DIFF after another auditor confirmed it, and no observe-only bit waits (an
- *   observation needs its own auditors whatever verdict is recorded).
+ * - every waiting verdict is already the service's verdict recorded this epoch for the model, e.g. an auditor
+ *   resubmitting its DIFF after another auditor confirmed it, with every waiting check bit among the recorded ones
+ *   (each bit is confirmed by itself, and a newly confirmed one merges into the recorded DIFF), and no observe-only bit
+ *   waits (an observation needs its own auditors whatever verdict is recorded).
  * Only the entries this auditor would act on are read.
  */
 export async function dropSettledConfirmations(
@@ -493,7 +497,10 @@ export async function dropSettledConfirmations(
     ])
     if (round > entry.round) return null
     const recorded = VERDICT_NAMES[status.verdict]
-    if (status.epoch === epoch && entry.observing === 0 && entry.waiting.every((tally) => tally.verdict === recorded)) return null
+    const sameModel = status.modelHash === undefined || normalized(status.modelHash) === normalized(entry.modelHash)
+    if (status.epoch === epoch && sameModel && entry.observing === 0
+      && (entry.waitingChecks & ~(status.flags ?? 0)) === 0
+      && entry.waiting.every((tally) => tally.verdict === recorded)) return null
     return entry
   })
   return checked.filter((entry): entry is PendingConfirmation => entry !== null)

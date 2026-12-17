@@ -146,3 +146,21 @@ test('an unknown ledger time never orders a report: the block time stands in', a
   for (const time of [null, 0, Number.NaN]) assert.equal(await ownReportFinishedAt(own, async () => time, { blockTimestamp: async () => 1_000 }), 1_000)
   assert.equal(await ownReportFinishedAt(own, async () => 900, { blockTimestamp: async () => 1_000 }), 900)
 })
+
+test('a DIFF whose check the live DIFF never took in is sent again once the round moved', async () => {
+  // The questions are recorded since block 5. This auditor flagged randomness at block 10, then the round moved: on a
+  // revocation, or on another check merged into the live DIFF, which leaves `updatedAt` as it was.
+  const own = [report(A, DIFF, 10, { round: 1, flags: RANDOMNESS })]
+  const row = candidate(DIFF, timeOf(9), { flags: RANDOMNESS })
+  const OTHER_CHECK = 1 << 2
+  for (const billing of [false, true]) {
+    const after = (round: number, status: RecordedStatus) => filterFor(own, { round, status, billing })(row)
+    assert.deepEqual(await after(2, recorded(DIFF, timeOf(5))), [false], 'a revocation')
+    assert.deepEqual(await after(2, recorded(DIFF, timeOf(5), { flags: QUESTIONS | OTHER_CHECK })), [false], 'another check merged')
+    assert.deepEqual(await after(1, recorded(DIFF, timeOf(5))), [true], 'still counted in its round')
+    assert.deepEqual(await after(2, recorded(DIFF, timeOf(5), { flags: QUESTIONS | RANDOMNESS })), [true], 'recorded with it')
+    // Cleared after the report, and a new DIFF since: the old support is not carried over.
+    assert.deepEqual(await after(4, recorded(DIFF, timeOf(12))), [true])
+    assert.deepEqual(await after(3, recorded(SAME, timeOf(12))), [true])
+  }
+})

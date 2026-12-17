@@ -727,3 +727,22 @@ test('a billing FAULT carrying an observe-only bit preserves observe-only suppor
   assert.equal(afterClean.disputed, true, 'FAULT vs CLEAN is disputed')
   assert.equal(afterClean.confirmer, null)
 })
+
+test('a waiting check the recorded DIFF does not have is still confirmed, and is settled once it does', async () => {
+  // Round 0 recorded the questions from two auditors and moved the round; in round 1 C flags randomness.
+  const events = [
+    audited({ auditor: A, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS }),
+    audited({ auditor: B, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS }),
+    audited({ auditor: C, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_RANDOMNESS, round: 1 }),
+  ]
+  const pending = pendingFor(D, events, { auditors: [A, B, C, D] })
+  assert.deepEqual(pending.map((entry) => [entry.mine, entry.waitingChecks]), [[true, KBF_RANDOMNESS]])
+  const kept = (flags: number | undefined, model = 'model-a') => dropSettledConfirmations(pending, {
+    reportRound: async () => 1,
+    serviceStatusByHash: async () => ({ verdict: VERIFIER_VERDICT.DIFF, epoch: 7n, flags, modelHash: modelHash(model) }),
+  }, 7n)
+  assert.equal((await kept(KBF_QUESTIONS)).length, 1, 'randomness can still merge into the recorded DIFF')
+  assert.equal((await kept(KBF_QUESTIONS | KBF_RANDOMNESS)).length, 0, 'randomness is recorded too')
+  assert.equal((await kept(KBF_QUESTIONS | KBF_RANDOMNESS, 'model-b')).length, 1, 'another model\'s DIFF settles nothing here')
+  assert.equal((await kept(undefined)).length, 1, 'recorded checks that are not known settle no check')
+})

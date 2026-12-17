@@ -8,7 +8,7 @@ import type { SameCheckCandidate, SameCheckConfirmationV1, SameCheckDecision } f
 import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
 import type { ReportEvent } from '../pending-confirmations.js'
 import type { AlreadyOnChain, DeltaCandidate, SubmissionCandidate } from '../submission-delta.js'
-import { asError } from '../utils.js'
+import { asError, normalized } from '../utils.js'
 
 /** A row the V2 publishers dropped before sending, with why. */
 export interface DroppedRow {
@@ -179,6 +179,20 @@ export async function guardRows<R extends GuardedRow>(
 }
 
 /**
+ * The audit with `evidence` in place of its own and its hash again. KBF V2 and billing send one prepared audit, each with
+ * its own additions, so evidence that hashes differently gets a file of its own beside the original, named by `tag` and
+ * its hash: one contract's evidence never overwrites the file the other's ledger names, and the same evidence always has
+ * the same name. Evidence that hashes the same keeps its path.
+ */
+export function withEvidenceVariant(audit: PreparedModelAudit, evidence: PreparedModelAudit['evidence'], tag: string): PreparedModelAudit {
+  const evidenceHash = canonicalHashBytes32(evidence)
+  if (normalized(evidenceHash) === normalized(audit.evidenceHash)) return { ...audit, evidence }
+  const suffix = ['.evidence.json', '.json'].find((end) => audit.evidencePath.endsWith(end)) ?? ''
+  const stem = audit.evidencePath.slice(0, audit.evidencePath.length - suffix.length)
+  return { ...audit, evidence, evidenceHash, evidencePath: `${stem}.${tag}-${evidenceHash.slice(2, 10)}${suffix}` }
+}
+
+/**
  * The audit with the waiting DIFF each sent row answers in its evidence, as `prepareModelAudits` stores it, and its
  * evidence hash again. Without any it is returned unchanged, so KBF V2 and billing keep naming one document.
  */
@@ -189,8 +203,7 @@ export function withConfirmations(audit: PreparedModelAudit, rows: readonly Guar
     const confirmation = confirmations.get(resultTimeKey(BigInt(row.agentId), row.serviceHash))
     return confirmation ? { ...row, confirmation } : row
   })
-  const evidence = { ...audit.evidence, results }
-  return { ...audit, evidence, evidenceHash: canonicalHashBytes32(evidence) }
+  return withEvidenceVariant(audit, { ...audit.evidence, results }, 'confirmations')
 }
 
 /** The rows of an audit about to be sent, as they were prepared, and the audit they were prepared from. */

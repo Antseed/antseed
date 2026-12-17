@@ -746,6 +746,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
                 && mergedObserved == service.observedFlags && validUntil == service.validUntilEpoch
         ) return;
 
+        uint64 prevValidUntil = service.validUntilEpoch;
         _uncount(agentId, service);
         service.modelHash = modelHash;
         service.verdict = BillingVerdict.FAULT;
@@ -758,7 +759,10 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         _count(agentId, service);
 
         if (!liveFault) service.updatedAt = uint64(block.timestamp);
-        if (prevLivePenalty == 0 || mergedFlags != prevFlags || newPenalty > prevLivePenalty || !sameEpochFault) {
+        if (
+            prevLivePenalty == 0 || mergedFlags != prevFlags || newPenalty > prevLivePenalty || !sameEpochFault
+                || validUntil > prevValidUntil
+        ) {
             _roundNonce[agentId][serviceHash] += 1;
         }
         verificationRegistry.markActive(agentId);

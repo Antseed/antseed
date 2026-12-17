@@ -209,7 +209,9 @@ function peerAddress(peerId: string): string | null {
 }
 
 /**
- * The decision for one candidate against every first flag it answers (more than one fails closed: each must agree).
+ * The decision for one candidate against every first flag it answers. More than one fails closed, each must agree, with
+ * one exception: a DIFF that confirms one waiting report is not vetoed by another report that only other checks flagged.
+ * The contracts count each check bit by itself, so it adds no support to that other report.
  * `confirmationOnly` is the list's (`CONFIRMATION_ONLY_FINDINGS`); only a test passes its own.
  */
 export function decide(
@@ -324,7 +326,10 @@ export function decide(
         + 'it is not sent, and a confirmation of it answers the report',
     }
   })
-  return decisions.find((decision) => decision.kind !== 'send') ?? decisions[0]!
+  const unrelated = (decision: SameCheckDecision) => decision.kind === 'exclude' && decision.code === 'other-test-only'
+  const confirmed = candidate.verdict === VERIFIER_VERDICT.DIFF ? decisions.find((decision) => decision.kind === 'send') : undefined
+  const blocking = decisions.find((decision) => decision.kind !== 'send' && !(confirmed && unrelated(decision)))
+  return blocking ?? confirmed ?? decisions[0]!
 }
 
 function describeChecks(checks: readonly AuditCheckId[]): string {
@@ -427,8 +432,11 @@ export async function attachFirstFlags(
     for (const [key, target] of agents) {
       if (!target.waiting.some((tally) => tally.verdict === 'DIFF')) continue
       const service = hashService(target.service)
-      const reports = waiting.get(opinionKey(target.agentId, service, modelHash(model))) ?? []
       try {
+        // Only the round the contract counts now, as at submit (`sameCheckFilter`): an earlier round's flag would make
+        // this a confirmation of another report than the one waiting.
+        const round = await input.reader.reportRound(target.agentId, service)
+        const reports = (waiting.get(opinionKey(target.agentId, service, modelHash(model))) ?? []).filter((report) => report.round === round)
         if (reports.length === 0) throw new Error('no waiting DIFF was found for it')
         const allFirsts = await Promise.all(reports.map((report) => readFirst(report, target.agentId, service)))
         const firsts = allFirsts.filter((first) => !first.priceOnly)

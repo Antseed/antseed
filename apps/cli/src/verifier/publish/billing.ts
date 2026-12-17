@@ -12,7 +12,7 @@ import type { ExcessivePriceRecordV1 } from '../methods/excessive-price/excessiv
 import { projectBilling, describeBits } from './projection.js'
 import { revertReason } from './outcome.js'
 import {
-  guardRows, recheckRows, rowAuditedAt, sameCheckCandidate, selfOwnedAgents, sortRows, withConfirmations,
+  guardRows, recheckRows, rowAuditedAt, sameCheckCandidate, selfOwnedAgents, sortRows, withConfirmations, withEvidenceVariant,
   type DroppedRow, type GuardedRow, type ModuleGuards, type RecheckInput,
 } from './v2-common.js'
 
@@ -89,8 +89,7 @@ function withExcessivePrice(audit: PreparedModelAudit, records: readonly Excessi
   const sorted = [...records].sort((a, b) => (BigInt(a.agentId) === BigInt(b.agentId)
     ? a.serviceHash.localeCompare(b.serviceHash)
     : BigInt(a.agentId) < BigInt(b.agentId) ? -1 : 1))
-  const evidence = { ...audit.evidence, excessivePrice: sorted }
-  return { ...audit, evidence, evidenceHash: canonicalHashBytes32(evidence) }
+  return withEvidenceVariant(audit, { ...audit.evidence, excessivePrice: sorted }, 'excessive-price')
 }
 
 /**

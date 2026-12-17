@@ -2956,10 +2956,10 @@ test('M005 parses optional wiring and checks pending rewards, timing and auditor
   }), makeReader({ ...complete, registryGrace: 0, rewardsGrace: 0, claimDelay: 1 })), true);
 });
 
-test('M005 observe checkpoints optional wiring, stays ready until applied, and persists explicit allowNoBlockhashStore', async (t) => {
-  const directory = await mkdtemp(path.join(tmpdir(), 'antseed-m005-opt-'));
+/** A mocked chain for `m005.observe`: the test sets what it reads back through `state`. Any command but git and cast fails. */
+async function m005ObserveFixture(t) {
+  const directory = await mkdtemp(path.join(tmpdir(), 'antseed-m005-observe-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const auditorA = '0x0000000000000000000000000000000000000a01';
   const envKeys = [
     'VERIFICATION_OWNER', 'EPOCH_BOUNDARIES_BLOCKHASH_STORE', 'EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE',
     'KBF_V2_SHARE_BPS', 'BILLING_SHARE_BPS', 'V2_REWARDS_START_EPOCH',
@@ -3019,6 +3019,7 @@ test('M005 observe checkpoints optional wiring, stays ready until applied, and p
   const state = {
     chainId: 8453,
     deployed: false,
+    kbfShare: 10000,
     kbfStart: '18446744073709551615',
     billingStart: '18446744073709551615',
     registryGrace: 0,
@@ -3069,7 +3070,7 @@ test('M005 observe checkpoints optional wiring, stays ready until applied, and p
         return { status: 0, stdout: `(true, true, 1, 100, ${start})`, stderr: '' };
       }
       if (signature.startsWith('auditShareBps')) {
-        return { status: 0, stdout: callArgs[0] === M005_ADDRESSES.kbfAuditsV2Address ? '10000' : '0', stderr: '' };
+        return { status: 0, stdout: callArgs[0] === M005_ADDRESSES.kbfAuditsV2Address ? String(state.kbfShare) : '0', stderr: '' };
       }
       if (signature === 'graceSeconds()(uint32)') {
         return { status: 0, stdout: String(address === M005_ADDRESSES.verificationRegistryAddress ? state.registryGrace : state.rewardsGrace), stderr: '' };
@@ -3083,6 +3084,12 @@ test('M005 observe checkpoints optional wiring, stays ready until applied, and p
   });
   syncBuiltinESMExports();
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  return { directory, envKeys, makeContext, state };
+}
+
+test('M005 observe checkpoints optional wiring, stays ready until applied, and persists explicit allowNoBlockhashStore', async (t) => {
+  const { envKeys, makeContext, state } = await m005ObserveFixture(t);
+  const auditorA = '0x0000000000000000000000000000000000000a01';
 
   // 1. Base Sepolia without explicit opt-in records blockhashStore=ZERO with allowNoBlockhashStore=false.
   process.env.VERIFICATION_OWNER = ADDRESS.ants;
@@ -3162,4 +3169,41 @@ test('M005 observe checkpoints optional wiring, stays ready until applied, and p
   // Conflicting optional wiring on resume is rejected.
   process.env.V2_REWARDS_START_EPOCH = '9';
   await assert.rejects(m005.observe(optCtx), /optional wiring differs/);
+});
+
+test('M005 never redoes its wiring once recorded: a zeroed share and rewards turned off stay as the owner set them', async (t) => {
+  const { directory, makeContext, state } = await m005ObserveFixture(t);
+  const rewardsOff = state.kbfStart;
+  const checkpoint = m005Checkpoint({ rewardsStartEpoch: 5 });
+  const context = makeContext(8453, 'recorded');
+  await writeJsonAtomic(context.checkpointFile, checkpoint);
+  state.deployed = true;
+
+  // Before the history record, the same values mean an interrupted broadcast.
+  Object.assign(state, { kbfShare: 0, kbfStart: '5', billingStart: '5' });
+  assert.equal((await m005.observe(context)).state, 'ready', 'zero share, not recorded');
+  Object.assign(state, { kbfShare: 10000, kbfStart: rewardsOff, billingStart: rewardsOff });
+  assert.equal((await m005.observe(context)).state, 'ready', 'rewards off, not recorded');
+
+  Object.assign(state, { kbfStart: '5', billingStart: '5' });
+  const completed = await m005.observe(context);
+  assert.equal(completed.state, 'active');
+  assert.equal(await m005.finalize(context, completed, 'broadcast'), true);
+  assert.equal(await historyRecordExists(context, M005_RELEASE), true);
+
+  Object.assign(state, { kbfShare: 0, kbfStart: rewardsOff, billingStart: rewardsOff });
+  assert.equal((await m005.observe(context)).state, 'active', 'recorded');
+
+  // A rerun from another checkout (no checkpoint) sends nothing: the fixture fails on any forge command.
+  const rerun = makeContext(8453, 'rerun');
+  rerun.canonical = JSON.parse(await readFile(path.join(directory, 'base-mainnet', 'current.json'), 'utf8'));
+  const result = await executePhases(m005, { mode: 'broadcast', signers: {} }, {}, rerun);
+  assert.equal(result.state, 'active');
+  assert.deepEqual(result.deployment.checkpoint.transactions, checkpoint.transactions);
+
+  // A record of other contracts is never taken for this deployment.
+  const historyPath = path.join(directory, 'base-mainnet', 'history', `${M005_RELEASE}.json`);
+  const other = m005Checkpoint({ teeAttestationAuditsAddress: ADDRESS.channels });
+  await writeJsonAtomic(historyPath, m005ActivationRecords(context, other).record);
+  await assert.rejects(m005.observe(context), /M005 history address mismatch/);
 });
