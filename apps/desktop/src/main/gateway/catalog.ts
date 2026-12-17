@@ -111,17 +111,6 @@ function entryType(entry: GatewayModelEntry, protocols: string[]): string {
   return 'text';
 }
 
-/**
- * Image input: the gateway's input modalities (what every seller takes) when
- * it lists them, otherwise every peer serving the model takes images (the
- * gateway may route to any of them). An input list says more than a category.
- */
-function entrySupportsImages(entry: GatewayModelEntry, peers: Array<Record<string, unknown>>): boolean {
-  const inputs = record(entry['architecture'])['input_modalities'];
-  if (Array.isArray(inputs)) return strings(inputs).includes('image');
-  return peers.length > 0 && peers.every(peerTakesImages);
-}
-
 function peerReasons(peer: Record<string, unknown>): boolean {
   return record(peer['capabilities'])['reasoning'] === true;
 }
@@ -135,21 +124,17 @@ function entryReasonsEverywhere(entry: GatewayModelEntry, peers: Array<Record<st
   return record(entry['capabilities'])['reasoning'] === true || (peers.length > 0 && peers.every(peerReasons));
 }
 
-function sellerIds(peers: Array<Record<string, unknown>>, keep: (peer: Record<string, unknown>) => boolean): string[] {
+function sellerIds(peers: Array<Record<string, unknown>>, keep: (peer: Record<string, unknown>, index: number) => boolean): string[] {
   return peers
     .filter(keep)
     .flatMap((peer) => (typeof peer['peerId'] === 'string' ? [normalizeSellerId(peer['peerId'])] : []));
 }
 
 /** A seller's own input list when it has one; the `multimodal` category only when it says nothing more exact. */
-function peerTakesImages(peer: Record<string, unknown>): boolean {
+function peerImageInput(peer: Record<string, unknown>): boolean | undefined {
   const inputs = record(peer['capabilities'])['inputs'];
   if (Array.isArray(inputs)) return strings(inputs).includes('image');
-  return strings(peer['categories']).includes('multimodal');
-}
-
-function imageInputSellerIds(peers: Array<Record<string, unknown>>): string[] {
-  return sellerIds(peers, peerTakesImages);
+  return strings(peer['categories']).includes('multimodal') ? true : undefined;
 }
 
 /** Each seller's price per image, for the seller picker: the route preview prices tokens only. */
@@ -238,14 +223,16 @@ export type EntryCapabilities = {
 };
 
 export function readEntryCapabilities(entry: GatewayModelEntry, peers = records(entry['peers'])): EntryCapabilities {
+  const inputs = record(entry['architecture'])['input_modalities'];
+  const peerInputs = peers.map(peerImageInput);
   return {
     // The gateway lists `context_length` and `max_output_tokens` only when every seller announces one.
     context: sellerTokenLimits([entry['context_length'], entry['context_window']], peers, 'contextWindow'),
     output: sellerTokenLimits([entry['max_output_tokens']], peers, 'maxOutputTokens'),
-    supportsImages: entrySupportsImages(entry, peers),
-    announcesInputs: Array.isArray(record(entry['architecture'])['input_modalities'])
-      || peers.some((peer) => Array.isArray(record(peer['capabilities'])['inputs']) || strings(peer['categories']).includes('multimodal')),
-    imageInputSellerIds: imageInputSellerIds(peers),
+    // The gateway can route to any seller. Its own list takes precedence, even when empty.
+    supportsImages: Array.isArray(inputs) ? strings(inputs).includes('image') : peerInputs.length > 0 && peerInputs.every((value) => value === true),
+    announcesInputs: Array.isArray(inputs) || peerInputs.some((value) => value !== undefined),
+    imageInputSellerIds: sellerIds(peers, (_, index) => peerInputs[index] === true),
   };
 }
 
