@@ -4,7 +4,6 @@ import {
   VIDEO_DELIVERED_HEADER,
   VIDEO_DELIVERY_UNRECORDED,
   VIDEO_DOWNLOAD_DEFAULT_WINDOW,
-  VIDEO_DOWNLOAD_HARD_MAX_BYTES,
   VIDEO_DOWNLOAD_MAX_BYTES,
   VIDEO_DOWNLOAD_MAX_BYTES_HEADER,
   VIDEO_DOWNLOAD_STREAM_HEADER,
@@ -12,20 +11,24 @@ import {
   VIDEO_DOWNLOAD_WINDOW_HEADER,
   VIDEO_JOB_RETIRED_HEADER,
   VIDEO_TOO_LARGE_CODE,
+  clampVideoDownloadMaxBytes,
+  headerValue,
   isPermanentVideoTooLargeResponse,
   type RequestStreamCallbacks,
   type SerializedHttpRequest,
   type SerializedHttpResponse,
 } from '@antseed/node'
+import {
+  VIDEO_DOWNLOAD_IDLE_TIMEOUT_MS,
+  VIDEO_DOWNLOAD_MAX_DURATION_MS,
+  videoDownloadSignal,
+} from '@antseed/provider-core'
 
 type SendDownload = (request: SerializedHttpRequest, callbacks: RequestStreamCallbacks, signal: AbortSignal) => Promise<SerializedHttpResponse>
 
 /** Seconds a client is told to wait when every download slot is taken; a slot frees when a transfer ends. */
 export const VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS = 5
-/** Idle timeout (ms) before a stalled download is aborted; reset on response start and each chunk. */
-export const VIDEO_DOWNLOAD_IDLE_TIMEOUT_MS = 60_000
-/** Maximum total wall-clock duration (ms) for one video download, bounding slow-loris stalls. */
-export const VIDEO_DOWNLOAD_MAX_DURATION_MS = 30 * 60_000
+export { VIDEO_DOWNLOAD_IDLE_TIMEOUT_MS, VIDEO_DOWNLOAD_MAX_DURATION_MS }
 
 export interface DownloadVideoOptions {
   /** Largest finished video this buyer accepts in bytes. Default: VIDEO_DOWNLOAD_MAX_BYTES (512 MiB). */
@@ -117,15 +120,6 @@ function withNormalizedStatus(body: Uint8Array): Uint8Array {
   return Buffer.from(JSON.stringify({ ...parsed, status, upstream_status: parsed.status }))
 }
 
-function headerValue(headers: Record<string, string>, name: string): string | undefined {
-  if (headers[name] !== undefined) return headers[name]
-  const lower = name.toLowerCase()
-  for (const [key, value] of Object.entries(headers)) {
-    if (key.toLowerCase() === lower) return value
-  }
-  return undefined
-}
-
 function sellerErrorCode(body: Uint8Array): string | null {
   if (body.length > 4096) return null
   try {
@@ -173,45 +167,12 @@ export async function downloadVideo(
       { 'retry-after': String(VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS) })
     return
   }
-  const rawMaxBytes = options.maxBytes ?? VIDEO_DOWNLOAD_MAX_BYTES
-  const maxBytes = Number.isSafeInteger(rawMaxBytes) && rawMaxBytes >= 1
-    ? Math.min(rawMaxBytes, VIDEO_DOWNLOAD_HARD_MAX_BYTES)
-    : VIDEO_DOWNLOAD_MAX_BYTES
-  const idleTimeoutMs = options.idleTimeoutMs ?? VIDEO_DOWNLOAD_IDLE_TIMEOUT_MS
-  const maxDurationMs = options.maxDurationMs ?? VIDEO_DOWNLOAD_MAX_DURATION_MS
-  const timeoutController = new AbortController()
-  let idleTimer: ReturnType<typeof setTimeout> | null = null
-  let totalTimer: ReturnType<typeof setTimeout> | null = null
-  const clearTimers = () => {
-    if (idleTimer !== null) {
-      clearTimeout(idleTimer)
-      idleTimer = null
-    }
-    if (totalTimer !== null) {
-      clearTimeout(totalTimer)
-      totalTimer = null
-    }
-  }
-  const abortTimeout = (reason: string) => {
-    clearTimers()
-    if (!timeoutController.signal.aborted) timeoutController.abort(new Error(reason))
-  }
-  const resetIdleTimer = () => {
-    if (idleTimer !== null) clearTimeout(idleTimer)
-    if (timeoutController.signal.aborted || clientSignal.aborted) {
-      idleTimer = null
-      return
-    }
-    idleTimer = setTimeout(() => abortTimeout('Video download idle timeout'), idleTimeoutMs)
-    idleTimer.unref?.()
-  }
-  if (!clientSignal.aborted) {
-    clientSignal.addEventListener('abort', clearTimers, { once: true })
-    totalTimer = setTimeout(() => abortTimeout('Video download exceeded maximum duration'), maxDurationMs)
-    totalTimer.unref?.()
-    resetIdleTimer()
-  }
-  const signal = AbortSignal.any([clientSignal, timeoutController.signal])
+  const maxBytes = clampVideoDownloadMaxBytes(options.maxBytes, VIDEO_DOWNLOAD_MAX_BYTES)
+  const timeout = videoDownloadSignal(clientSignal, {
+    idleTimeoutMs: options.idleTimeoutMs,
+    maxDurationMs: options.maxDurationMs,
+  })
+  const { signal } = timeout
   // The flow-control window and download size limit are the buyer's own choices, never a client's.
   const headers = Object.fromEntries(Object.entries(request.headers).filter(([key]) => !STRIPPED_REQUEST_HEADERS.has(key.toLowerCase())))
   let length: number | null = null
@@ -235,7 +196,7 @@ export async function downloadVideo(
     }, {
       onResponseStart: (start, metadata) => {
         sellerAnswered = true
-        resetIdleTimer()
+        timeout.progress()
         if (!metadata.streaming) return
         const lengthHeader = headerValue(start.headers, 'content-length')
         length = lengthHeader === undefined ? null : Number(lengthHeader)
@@ -245,12 +206,12 @@ export async function downloadVideo(
       },
       onResponseChunk: async chunk => {
         signal.throwIfAborted()
-        if (chunk.data.length > 0) resetIdleTimer()
+        if (chunk.data.length > 0) timeout.progress()
         received += chunk.data.length
         if (received > maxBytes || (length !== null && received > length)) throw new Error('Invalid video size')
         if (chunk.data.length && !response.write(Buffer.from(chunk.data))) {
           await once(response, 'drain', { signal })
-          resetIdleTimer()
+          timeout.progress()
         }
       },
     }, signal)
@@ -310,8 +271,7 @@ export async function downloadVideo(
     else if (sellerAnswered) error(502, 'video_download_failed')
     else pending(signal.aborted ? 504 : 502, 'seller_unreachable', 'video_download_failed', 'The seller holding this video job could not be reached; the job is kept, poll again later')
   } finally {
-    clientSignal.removeEventListener('abort', clearTimers)
-    clearTimers()
+    timeout.done()
     slots.release()
   }
 }

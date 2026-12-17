@@ -360,7 +360,7 @@ const plugin: AntseedProviderPlugin = {
               await file.body?.cancel();
               return { answer: error(request, 502, 'video_download_unavailable', 'Runware result is not available; try again') };
             });
-          }, { requestHeaders: request.headers });
+          });
           // The streamer marks a video it sent in full; any other answer delivered nothing.
           delivered = response.headers[ANTSEED_STREAMING_RESPONSE_HEADER] === '1';
           return response;

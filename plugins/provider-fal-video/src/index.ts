@@ -606,7 +606,7 @@ const plugin: AntseedProviderPlugin = {
           // fal's result links have been fetched following redirects; only https ones are followed.
           // Fetched only once a download slot is free, so a busy seller never opens the file.
           return VideoFile.at(video.url, signal, { followHttpsRedirects: true });
-        }, { requestHeaders: request.headers });
+        });
       },
     };
   },

@@ -32,6 +32,8 @@ export {
   parseVideoDownloadWindow,
   parseVideoDownloadMaxBytes,
   resolveBuyerVideoDownloadMaxBytes,
+  clampVideoDownloadMaxBytes,
+  headerValue,
   isPermanentVideoTooLargeResponse,
   ANTSEED_STREAMING_RESPONSE_HEADER,
   ANTSEED_REQUIRE_TEE_HEADER,

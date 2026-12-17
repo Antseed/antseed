@@ -1,6 +1,10 @@
 import { VIDEO_DOWNLOAD_HARD_MAX_BYTES } from '@antseed/node';
 import type { BuyerCLIConfig, AntseedConfig, SellerCLIConfig, SellerFreeTierCLIConfig } from './types.js';
-import { MIN_BUYER_MAX_STREAM_DURATION_MS, MIN_BUYER_METADATA_FETCH_TIMEOUT_MS } from './validation.js';
+import {
+  isValidMaxVideoDownloadBytes,
+  MIN_BUYER_MAX_STREAM_DURATION_MS,
+  MIN_BUYER_METADATA_FETCH_TIMEOUT_MS,
+} from './validation.js';
 
 export interface SellerRuntimeOverrides {
   reserveFloor?: number;
@@ -68,7 +72,7 @@ function assertValidMaxVideoDownloads(value: number, sourceLabel: string): void 
 }
 
 function assertValidMaxVideoDownloadBytes(value: number, sourceLabel: string): void {
-  if (Number.isSafeInteger(value) && value >= 1 && value <= VIDEO_DOWNLOAD_HARD_MAX_BYTES) return;
+  if (isValidMaxVideoDownloadBytes(value)) return;
   throw new Error(`${sourceLabel} must be an integer in range 1-${VIDEO_DOWNLOAD_HARD_MAX_BYTES}`);
 }
 

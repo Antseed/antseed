@@ -1,9 +1,13 @@
 import { createMp4Inspector } from '@antseed/api-adapter';
-import { VIDEO_DOWNLOAD_HARD_MAX_BYTES, VIDEO_DOWNLOAD_MAX_BYTES } from '@antseed/protocol/http';
+import {
+  ANTSEED_STREAMING_RESPONSE_HEADER,
+  VIDEO_DOWNLOAD_MAX_BYTES,
+  clampVideoDownloadMaxBytes,
+  type SerializedHttpRequest,
+  type SerializedHttpResponse,
+} from '@antseed/protocol/http';
 import type { Wallet } from 'ethers';
 import type { ResponseAuthPayload } from '@antseed/protocol/messages';
-import type { SerializedHttpRequest, SerializedHttpResponse } from '@antseed/protocol/http';
-import { ANTSEED_STREAMING_RESPONSE_HEADER } from '@antseed/protocol/http';
 import { bytesToHex, hexToBytes, signData, verifySignature } from '@antseed/protocol/signing';
 import { encodeHttpRequestPrefix, encodeHttpResponsePrefix } from '@antseed/protocol/request-codec';
 import { createIncrementalKeccak256, keccak256HexOfParts } from './keccak.js';
@@ -124,9 +128,7 @@ export function hashResponse(response: SerializedHttpResponse): string {
 }
 
 export function createStreamingResponseHash(response: SerializedHttpResponse, maxBytes: number = VIDEO_DOWNLOAD_MAX_BYTES) {
-  const limit = Number.isNaN(maxBytes)
-    ? VIDEO_DOWNLOAD_MAX_BYTES
-    : Math.min(VIDEO_DOWNLOAD_HARD_MAX_BYTES, Math.max(1, Math.floor(maxBytes)));
+  const limit = clampVideoDownloadMaxBytes(maxBytes, VIDEO_DOWNLOAD_MAX_BYTES);
   const rawLength = response.headers['content-length'];
   if (rawLength !== undefined) {
     const declaredLength = Number(rawLength);

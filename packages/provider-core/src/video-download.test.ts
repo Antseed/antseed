@@ -407,15 +407,18 @@ describe('streamVideoResponse size negotiation, 413 video_too_large, and edge ca
   });
 
   it('reports seller limit exceeded when bytes exceed both buyerMaxBytes and sellerMaxBytes', async () => {
+    const req: SerializedHttpRequest = {
+      ...request,
+      headers: { [VIDEO_DOWNLOAD_MAX_BYTES_HEADER]: '200' },
+    };
     const upstream = new Response(new ReadableStream<Uint8Array>({}), {
       status: 200,
       headers: { 'content-type': 'video/mp4', 'content-length': '500' },
     });
     const download = videoDownloadSignal(new AbortController().signal);
     try {
-      const response = await streamVideoResponse(request, upstream, callbacks(), download, {
+      const response = await streamVideoResponse(req, upstream, callbacks(), download, {
         maxBytes: 300,
-        requestHeaders: { [VIDEO_DOWNLOAD_MAX_BYTES_HEADER]: '200' },
       });
       expect(response.statusCode).toBe(413);
       expect(response.headers[VIDEO_JOB_RETIRED_HEADER]).toBeUndefined();
@@ -446,19 +449,119 @@ describe('streamVideoResponse size negotiation, 413 video_too_large, and edge ca
       },
       cancel() { cancelled = true; },
     });
+    const req: SerializedHttpRequest = {
+      ...request,
+      headers: { [VIDEO_DOWNLOAD_MAX_BYTES_HEADER]: '128' },
+    };
     const upstream = new Response(body, { status: 200, headers: { 'content-type': 'video/mp4' } });
     const download = videoDownloadSignal(new AbortController().signal);
     const chunks: Array<{ done: boolean }> = [];
     try {
-      await expect(streamVideoResponse(request, upstream, {
+      await expect(streamVideoResponse(req, upstream, {
         signal: new AbortController().signal,
         onResponseStart() {},
         onResponseChunk(chunk) { chunks.push({ done: chunk.done }); },
-      }, download, { maxBytes: 128, requestHeaders: { [VIDEO_DOWNLOAD_MAX_BYTES_HEADER]: '128' } })).rejects.toThrow();
+      }, download, { maxBytes: 128 })).rejects.toThrow();
       expect(cancelled).toBe(true);
       expect(chunks.some(c => c.done)).toBe(false);
     } finally {
       download.done();
+    }
+  });
+
+  it.each([Number.NaN, 0, -1, 1.5, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])(
+    'rejects invalid programmatic seller maxBytes (%s) instead of silently restoring the default',
+    async (invalidMaxBytes) => {
+      const expected = `maxBytes must be an integer in [1, ${VIDEO_DOWNLOAD_HARD_MAX_BYTES}], got ${invalidMaxBytes}`;
+      expect(() => createVideoResponseStreamer(1, { maxBytes: invalidMaxBytes })).toThrow(expected);
+
+      let cancelled = false;
+      const upstream = new Response(new ReadableStream<Uint8Array>({ cancel() { cancelled = true; } }), {
+        status: 200,
+        headers: { 'content-type': 'video/mp4', 'content-length': '16' },
+      });
+      const download = videoDownloadSignal(new AbortController().signal);
+      try {
+        await expect(streamVideoResponse(request, upstream, callbacks(), download, { maxBytes: invalidMaxBytes }))
+          .rejects.toThrow(expected);
+        expect(cancelled).toBe(true);
+      } finally {
+        download.done();
+      }
+
+      const retrieveReq: SerializedHttpRequest = { ...request, headers: { 'x-antseed-video-download': 'video-stream-v1' } };
+      await expect(retrieveVideo(
+        retrieveReq,
+        callbacks(),
+        createVideoResponseStreamer(1),
+        'Upstream',
+        async () => videoJsonResponse(retrieveReq, 200, { status: 'IN_QUEUE' }),
+        { maxBytes: invalidMaxBytes },
+      )).rejects.toThrow(expected);
+    },
+  );
+
+  it('clamps programmatic seller maxBytes above VIDEO_DOWNLOAD_HARD_MAX_BYTES to VIDEO_DOWNLOAD_HARD_MAX_BYTES', async () => {
+    const req: SerializedHttpRequest = {
+      ...request,
+      headers: { [VIDEO_DOWNLOAD_MAX_BYTES_HEADER]: String(VIDEO_DOWNLOAD_HARD_MAX_BYTES) },
+    };
+    const oversized = new Response(new ReadableStream<Uint8Array>({}), {
+      status: 200,
+      headers: { 'content-type': 'video/mp4', 'content-length': String(VIDEO_DOWNLOAD_HARD_MAX_BYTES + 1) },
+    });
+    const download = videoDownloadSignal(new AbortController().signal);
+    try {
+      const response = await streamVideoResponse(req, oversized, callbacks(), download, {
+        maxBytes: VIDEO_DOWNLOAD_HARD_MAX_BYTES + 1024,
+      });
+      expect(response.statusCode).toBe(413);
+      expect(JSON.parse(Buffer.from(response.body).toString()).error).toMatchObject({
+        code: VIDEO_TOO_LARGE_CODE,
+        max_bytes: VIDEO_DOWNLOAD_HARD_MAX_BYTES,
+        seller_max_bytes: VIDEO_DOWNLOAD_HARD_MAX_BYTES,
+      });
+    } finally {
+      download.done();
+    }
+  });
+
+  it('still loads and matches headers case-insensitively under an older @antseed/node without headerValue', async () => {
+    vi.resetModules();
+    vi.doMock('@antseed/node', async () => {
+      const actual = await vi.importActual<Record<string, unknown>>('@antseed/node');
+      const { headerValue: _omitted, ...legacyNode } = actual;
+      return legacyNode;
+    });
+    try {
+      const legacyMod = await import('./video-download.js');
+      const req: SerializedHttpRequest = {
+        ...request,
+        headers: {
+          'X-Antseed-Video-Download': 'video-stream-v1',
+          'X-Antseed-Video-Max-Bytes': '100',
+        },
+      };
+      const oversized = new Response(new ReadableStream<Uint8Array>({}), {
+        status: 200,
+        headers: { 'content-type': 'video/mp4', 'content-length': '150' },
+      });
+      const response = await legacyMod.retrieveVideo(
+        req,
+        callbacks(),
+        legacyMod.createVideoResponseStreamer(1, { maxBytes: 500 }),
+        'LegacyUpstream',
+        async () => new legacyMod.VideoFile(oversized),
+      );
+      expect(response.statusCode).toBe(413);
+      expect(JSON.parse(Buffer.from(response.body).toString()).error).toMatchObject({
+        code: VIDEO_TOO_LARGE_CODE,
+        max_bytes: 100,
+        seller_max_bytes: 500,
+      });
+    } finally {
+      vi.doUnmock('@antseed/node');
+      vi.resetModules();
     }
   });
 

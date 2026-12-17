@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { createStreamingResponseHash, hashResponse, createResponseAuthPayload, verifyResponseAuth } from '../src/verification/response-auth.js';
-import { VIDEO_DOWNLOAD_HARD_MAX_BYTES } from '../src/types/http.js';
+import { VIDEO_DOWNLOAD_HARD_MAX_BYTES, VIDEO_DOWNLOAD_MAX_BYTES } from '../src/types/http.js';
 import { Wallet } from 'ethers';
 
 const request = { requestId: 'video', method: 'POST', path: '/api/v1/video/retrieve', headers: {}, body: new TextEncoder().encode('{"queue_id":"job"}') };
@@ -62,10 +62,11 @@ it('enforces custom maxBytes for both declared and unknown-length streams and cl
   bounded.update(new Uint8Array(1024));
   expect(() => bounded.update(new Uint8Array(1))).toThrow('exceeds');
 
-  // Clamping: <= 0 clamps to 1, > uint32 ceiling clamps to VIDEO_DOWNLOAD_HARD_MAX_BYTES, NaN falls back to default.
-  expect(() => createStreamingResponseHash({ ...unknownLength, headers: { ...unknownLength.headers, 'content-length': '2' } }, 0))
+  // Clamping: 1 enforces 1-byte cap, fractional values >= 1 floor, > uint32 ceiling clamps to VIDEO_DOWNLOAD_HARD_MAX_BYTES,
+  // and invalid values (<= 0, < 1, NaN, Infinity) fall back to VIDEO_DOWNLOAD_MAX_BYTES.
+  expect(() => createStreamingResponseHash({ ...unknownLength, headers: { ...unknownLength.headers, 'content-length': '2' } }, 1))
     .toThrow('Invalid video content length');
-  const minHash = createStreamingResponseHash({ ...unknownLength, headers: { ...unknownLength.headers, 'content-length': '1' } }, -5);
+  const minHash = createStreamingResponseHash({ ...unknownLength, headers: { ...unknownLength.headers, 'content-length': '1' } }, 1.9);
   minHash.update(new Uint8Array(1));
   expect(minHash.finish().byteLength).toBe(1);
 
@@ -74,6 +75,9 @@ it('enforces custom maxBytes for both declared and unknown-length streams and cl
   const maxHeaderHash = createStreamingResponseHash({ ...unknownLength, headers: { ...unknownLength.headers, 'content-length': String(VIDEO_DOWNLOAD_HARD_MAX_BYTES) } }, Number.MAX_SAFE_INTEGER);
   expect(maxHeaderHash).toBeDefined();
 
-  const nanFallback = createStreamingResponseHash({ ...unknownLength, headers: { ...unknownLength.headers, 'content-length': String(75 * 1024 * 1024) } }, Number.NaN);
-  expect(nanFallback).toBeDefined();
+  for (const invalid of [0, -5, 0.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    expect(createStreamingResponseHash({ ...unknownLength, headers: { ...unknownLength.headers, 'content-length': String(VIDEO_DOWNLOAD_MAX_BYTES) } }, invalid)).toBeDefined();
+    expect(() => createStreamingResponseHash({ ...unknownLength, headers: { ...unknownLength.headers, 'content-length': String(VIDEO_DOWNLOAD_MAX_BYTES + 1) } }, invalid))
+      .toThrow('Invalid video content length');
+  }
 });

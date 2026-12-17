@@ -35,6 +35,10 @@ export const MIN_BUYER_METADATA_FETCH_TIMEOUT_MS = 100;
 export const MIN_BUYER_MAX_STREAM_DURATION_MS = 1;
 const PEER_ID_PATTERN = /^(?:0x)?[0-9a-f]{40}$/i;
 
+export function isValidMaxVideoDownloadBytes(value: number): boolean {
+  return Number.isInteger(value) && value >= 1 && value <= VIDEO_DOWNLOAD_HARD_MAX_BYTES;
+}
+
 function validatePricingLeaf(
   path: string,
   value: TokenPricingUsdPerMillion,
@@ -500,7 +504,7 @@ export function validateConfig(config: AntseedConfig): string[] {
 
   if (
     config.buyer.maxVideoDownloadBytes !== undefined &&
-    (!Number.isInteger(config.buyer.maxVideoDownloadBytes) || config.buyer.maxVideoDownloadBytes < 1 || config.buyer.maxVideoDownloadBytes > VIDEO_DOWNLOAD_HARD_MAX_BYTES)
+    !isValidMaxVideoDownloadBytes(config.buyer.maxVideoDownloadBytes)
   ) {
     errors.push(`buyer.maxVideoDownloadBytes must be an integer in range 1-${VIDEO_DOWNLOAD_HARD_MAX_BYTES}`);
   }

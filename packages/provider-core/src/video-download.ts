@@ -1,3 +1,4 @@
+import * as nodePkg from '@antseed/node';
 import {
   ANTSEED_STREAMING_RESPONSE_HEADER,
   type ConfigField,
@@ -282,11 +283,22 @@ export function parseMaxVideoDownloadBytes(config: Record<string, string | undef
   return value;
 }
 
-function lookupHeader(headers: Record<string, string> | undefined, name: string): string | undefined {
+type HeaderLookup = (headers: Record<string, string> | undefined, name: string) => string | undefined;
+
+const fallbackHeaderValue: HeaderLookup = (headers, name) => {
   if (!headers) return undefined;
   const lower = name.toLowerCase();
   return Object.entries(headers).find(([key]) => key.toLowerCase() === lower)?.[1];
-}
+};
+
+/**
+ * Uses `@antseed/node`'s `headerValue` when present, falling back locally so
+ * this package still loads under an older `@antseed/node` release.
+ */
+const lookupHeader: HeaderLookup =
+  'headerValue' in nodePkg && typeof (nodePkg as { headerValue?: unknown }).headerValue === 'function'
+    ? (nodePkg as { headerValue: HeaderLookup }).headerValue
+    : fallbackHeaderValue;
 
 /**
  * Resolves the buyer's video download byte cap from `x-antseed-video-max-bytes`.
@@ -303,15 +315,15 @@ function resolveBuyerMaxBytes(headers: Record<string, string> | undefined): numb
 
 function normalizeSellerMaxBytes(maxBytes: number | undefined): number {
   if (maxBytes === undefined) return DEFAULT_MAX_VIDEO_DOWNLOAD_BYTES;
-  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) return DEFAULT_MAX_VIDEO_DOWNLOAD_BYTES;
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+    throw new Error(`maxBytes must be an integer in [1, ${VIDEO_DOWNLOAD_HARD_MAX_BYTES}], got ${maxBytes}`);
+  }
   return Math.min(maxBytes, VIDEO_DOWNLOAD_HARD_MAX_BYTES);
 }
 
 export interface VideoDownloadLimitOptions {
   /** Seller's maximum video size in bytes (clamped to `[1, 0xFFFF_FFFF]`, default {@link DEFAULT_MAX_VIDEO_DOWNLOAD_BYTES}). */
   maxBytes?: number;
-  /** Incoming request headers used to read `x-antseed-video-max-bytes` (default `request.headers`). */
-  requestHeaders?: Record<string, string>;
 }
 
 /**
@@ -328,6 +340,13 @@ export async function streamVideoResponse(
   download: { signal: AbortSignal; progress: () => void },
   options?: VideoDownloadLimitOptions,
 ): Promise<SerializedHttpResponse> {
+  let sellerMaxBytes: number;
+  try {
+    sellerMaxBytes = normalizeSellerMaxBytes(options?.maxBytes);
+  } catch (err) {
+    await upstream.body?.cancel();
+    throw err;
+  }
   if (upstream.status !== 200) {
     await upstream.body?.cancel();
     return videoDownloadError(
@@ -346,8 +365,7 @@ export async function streamVideoResponse(
     await upstream.body?.cancel();
     return videoDownloadError(request, 502, 'video_download_unavailable', 'Video is unavailable or exceeds download limits');
   }
-  const sellerMaxBytes = normalizeSellerMaxBytes(options?.maxBytes);
-  const buyerMaxBytes = resolveBuyerMaxBytes(options?.requestHeaders ?? request.headers);
+  const buyerMaxBytes = resolveBuyerMaxBytes(request.headers);
   const effectiveMaxBytes = Math.min(sellerMaxBytes, buyerMaxBytes);
   if (length !== null && length > effectiveMaxBytes) {
     await upstream.body?.cancel();
@@ -439,18 +457,24 @@ export type VideoStreamer = (
  * fetched is fetched only once it has a slot, so a busy seller never opens it.
  */
 export function createVideoResponseStreamer(maxDownloads: number, streamerOptions?: VideoStreamerOptions): VideoStreamer {
+  const defaultMaxBytes = normalizeSellerMaxBytes(streamerOptions?.maxBytes);
   let activeDownloads = 0;
   return async (request, source, callbacks, download, callOptions) => {
+    let maxBytes: number;
+    try {
+      maxBytes = callOptions?.maxBytes !== undefined
+        ? normalizeSellerMaxBytes(callOptions.maxBytes)
+        : defaultMaxBytes;
+    } catch (err) {
+      if (typeof source !== 'function') await source.body?.cancel();
+      throw err;
+    }
     if (activeDownloads >= maxDownloads) {
       if (typeof source !== 'function') await source.body?.cancel();
       return videoDownloadError(request, 429, VIDEO_DOWNLOAD_BUSY_CODE, 'Too many concurrent video downloads; retry shortly',
         { 'retry-after': String(VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS) });
     }
-    const effectiveMaxBytes = callOptions?.maxBytes ?? streamerOptions?.maxBytes;
-    const streamOptions: VideoDownloadLimitOptions = {
-      ...(effectiveMaxBytes !== undefined ? { maxBytes: effectiveMaxBytes } : {}),
-      ...(callOptions?.requestHeaders !== undefined ? { requestHeaders: callOptions.requestHeaders } : {}),
-    };
+    const streamOptions: VideoDownloadLimitOptions = { maxBytes };
     activeDownloads += 1;
     try {
       if (typeof source !== 'function') return await streamVideoResponse(request, source, callbacks, download, streamOptions);
@@ -491,6 +515,9 @@ export async function retrieveVideo(
   poll: (signal: AbortSignal) => Promise<SerializedHttpResponse | VideoFile>,
   options?: RetrieveVideoOptions,
 ): Promise<SerializedHttpResponse> {
+  const limitOptions: VideoDownloadLimitOptions | undefined = options?.maxBytes !== undefined
+    ? { maxBytes: normalizeSellerMaxBytes(options.maxBytes) }
+    : undefined;
   if (lookupHeader(request.headers, VIDEO_DOWNLOAD_STREAM_HEADER) !== VIDEO_DOWNLOAD_STREAM_VERSION || !callbacks.signal) {
     return videoDownloadError(request, 400, 'unsupported_video_download', 'A streaming video download is required');
   }
@@ -505,18 +532,10 @@ export async function retrieveVideo(
     },
     onResponseChunk: (chunk) => callbacks.onResponseChunk(chunk),
   };
-  const limitOptions: VideoDownloadLimitOptions | undefined = options?.maxBytes !== undefined || options?.requestHeaders !== undefined
-    ? {
-        ...(options.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
-        ...(options.requestHeaders !== undefined ? { requestHeaders: options.requestHeaders } : {}),
-      }
-    : undefined;
   try {
     const answer = await poll(download.signal);
     if (!(answer instanceof VideoFile)) return answer;
-    return limitOptions
-      ? await stream(request, answer.source, tracked, download, limitOptions)
-      : await stream(request, answer.source, tracked, download);
+    return await stream(request, answer.source, tracked, download, limitOptions);
   } catch (cause) {
     if (started) throw cause;
     return videoDownloadError(request, download.signal.aborted ? 504 : 502, 'video_download_failed', `Could not retrieve video from ${upstreamName}`);

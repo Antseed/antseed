@@ -8,6 +8,8 @@ import {
   VIDEO_DOWNLOAD_MAX_BYTES,
   VIDEO_DOWNLOAD_MAX_BYTES_HEADER,
   VIDEO_TOO_LARGE_CODE,
+  clampVideoDownloadMaxBytes,
+  headerValue,
   isPermanentVideoTooLargeResponse,
   parseVideoDownloadMaxBytes,
   parseVideoDownloadWindow,
@@ -72,6 +74,32 @@ describe('video download size limits', () => {
     expect(resolveBuyerVideoDownloadMaxBytes({ [VIDEO_DOWNLOAD_MAX_BYTES_HEADER]: 'bad' })).toBe(VIDEO_DOWNLOAD_LEGACY_MAX_BYTES);
     expect(resolveBuyerVideoDownloadMaxBytes({ 'X-Antseed-Video-Max-Bytes': '268435456' })).toBe(256 * 1024 * 1024);
     expect(resolveBuyerVideoDownloadMaxBytes({ [VIDEO_DOWNLOAD_MAX_BYTES_HEADER]: '999999999999' })).toBe(VIDEO_DOWNLOAD_HARD_MAX_BYTES);
+  });
+
+  it('looks up headers case-insensitively and ignores missing maps or prototype keys', () => {
+    expect(headerValue(undefined, 'content-type')).toBeUndefined();
+    expect(headerValue({}, 'content-type')).toBeUndefined();
+    expect(headerValue({}, 'toString')).toBeUndefined();
+    expect(headerValue({ 'Content-Type': 'video/mp4' }, 'content-type')).toBe('video/mp4');
+    expect(headerValue({ 'content-type': 'video/mp4' }, 'CONTENT-TYPE')).toBe('video/mp4');
+    expect(headerValue({ 'X-Custom': '' }, 'x-custom')).toBe('');
+  });
+
+  it('clamps configured download byte limits to [1, uint32] and falls back for invalid values', () => {
+    const fallback = VIDEO_DOWNLOAD_MAX_BYTES;
+    expect(clampVideoDownloadMaxBytes(undefined, fallback)).toBe(fallback);
+    expect(clampVideoDownloadMaxBytes(Number.NaN, fallback)).toBe(fallback);
+    expect(clampVideoDownloadMaxBytes(Number.POSITIVE_INFINITY, fallback)).toBe(fallback);
+    expect(clampVideoDownloadMaxBytes(Number.NEGATIVE_INFINITY, fallback)).toBe(fallback);
+    expect(clampVideoDownloadMaxBytes(0, fallback)).toBe(fallback);
+    expect(clampVideoDownloadMaxBytes(-5, fallback)).toBe(fallback);
+    expect(clampVideoDownloadMaxBytes(0.5, fallback)).toBe(fallback);
+    expect(clampVideoDownloadMaxBytes(1, fallback)).toBe(1);
+    expect(clampVideoDownloadMaxBytes(1.9, fallback)).toBe(1);
+    expect(clampVideoDownloadMaxBytes(1024.7, fallback)).toBe(1024);
+    expect(clampVideoDownloadMaxBytes(VIDEO_DOWNLOAD_HARD_MAX_BYTES, fallback)).toBe(VIDEO_DOWNLOAD_HARD_MAX_BYTES);
+    expect(clampVideoDownloadMaxBytes(VIDEO_DOWNLOAD_HARD_MAX_BYTES + 1, fallback)).toBe(VIDEO_DOWNLOAD_HARD_MAX_BYTES);
+    expect(clampVideoDownloadMaxBytes(Number.MAX_SAFE_INTEGER, fallback)).toBe(VIDEO_DOWNLOAD_HARD_MAX_BYTES);
   });
 
   it('identifies permanent seller-side 413 video_too_large responses only when bytes exceed seller_max_bytes', () => {

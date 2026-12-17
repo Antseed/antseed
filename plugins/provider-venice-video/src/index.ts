@@ -490,16 +490,13 @@ const plugin: AntseedProviderPlugin = {
       while (downloadUrls.size > MAX_DOWNLOAD_URLS) downloadUrls.delete(downloadUrls.keys().next().value!);
       saveDownloadUrls(dataDir, downloadUrls);
     };
-    const hasDownloadUrl = (queueId: string): boolean => {
-      const entry = downloadUrls.get(queueId);
-      return entry !== undefined && entry.expiresAt > Date.now();
-    };
     const takeDownloadUrl = (queueId: string): string | undefined => {
       const entry = downloadUrls.get(queueId);
       if (entry && entry.expiresAt > Date.now()) return entry.url;
       if (downloadUrls.delete(queueId)) saveDownloadUrls(dataDir, downloadUrls);
       return undefined;
     };
+    const hasDownloadUrl = (queueId: string): boolean => takeDownloadUrl(queueId) !== undefined;
 
     const handleRequest: Provider['handleRequest'] = async (request) => {
       const { videoRoute, service } = route(request);
@@ -609,7 +606,7 @@ const plugin: AntseedProviderPlugin = {
           // Fetched only once a download slot is free, so a busy seller never opens the file.
           if (result.kind === 'download_url') return VideoFile.at(result.url, signal);
           return result.answer;
-        }, { requestHeaders: request.headers });
+        });
       },
     };
   },

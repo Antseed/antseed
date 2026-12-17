@@ -21,6 +21,25 @@ export const VIDEO_DOWNLOAD_MAX_BYTES_HEADER = 'x-antseed-video-max-bytes';
 export const VIDEO_TOO_LARGE_CODE = 'video_too_large';
 export const VIDEO_DOWNLOAD_CHUNK_BYTES = 64 * 1024;
 
+/** Case-insensitive lookup in a header map; `undefined` when absent. */
+export function headerValue(headers: Record<string, string> | undefined, name: string): string | undefined {
+  if (!headers) return undefined;
+  const lower = name.toLowerCase();
+  return Object.entries(headers).find(([key]) => key.toLowerCase() === lower)?.[1];
+}
+
+/**
+ * Clamps a configured video download byte limit to `[1, VIDEO_DOWNLOAD_HARD_MAX_BYTES]`;
+ * `undefined`, non-finite numbers, and values `< 1` fall back to `fallback`.
+ */
+export function clampVideoDownloadMaxBytes(
+  value: number | undefined,
+  fallback: number = VIDEO_DOWNLOAD_MAX_BYTES,
+): number {
+  if (value === undefined || !Number.isFinite(value) || value < 1) return fallback;
+  return Math.min(Math.floor(value), VIDEO_DOWNLOAD_HARD_MAX_BYTES);
+}
+
 /**
  * Parses a positive decimal byte limit, clamped to {@link VIDEO_DOWNLOAD_HARD_MAX_BYTES}.
  * Returns `undefined` for absent, empty, zero, negative, or malformed values.
@@ -38,9 +57,7 @@ export function parseVideoDownloadMaxBytes(value: string | undefined): number | 
  * back to {@link VIDEO_DOWNLOAD_LEGACY_MAX_BYTES} when absent or malformed.
  */
 export function resolveBuyerVideoDownloadMaxBytes(headers: Record<string, string> | undefined): number {
-  if (!headers) return VIDEO_DOWNLOAD_LEGACY_MAX_BYTES;
-  const entry = Object.entries(headers).find(([name]) => name.toLowerCase() === VIDEO_DOWNLOAD_MAX_BYTES_HEADER);
-  return parseVideoDownloadMaxBytes(entry?.[1]) ?? VIDEO_DOWNLOAD_LEGACY_MAX_BYTES;
+  return parseVideoDownloadMaxBytes(headerValue(headers, VIDEO_DOWNLOAD_MAX_BYTES_HEADER)) ?? VIDEO_DOWNLOAD_LEGACY_MAX_BYTES;
 }
 
 const httpTextDecoder = new TextDecoder();
@@ -58,7 +75,7 @@ export function isPermanentVideoTooLargeResponse(
 ): boolean {
   if (response.statusCode !== 413 || response.streamedBody) return false;
   if (response.body.length === 0 || response.body.length > MAX_VIDEO_TOO_LARGE_ERROR_BODY_BYTES) return false;
-  const contentType = Object.entries(response.headers).find(([name]) => name.toLowerCase() === 'content-type')?.[1];
+  const contentType = headerValue(response.headers, 'content-type');
   if (!contentType?.trim().toLowerCase().startsWith('application/json')) return false;
   let parsed: unknown;
   try {
