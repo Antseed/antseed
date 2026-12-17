@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Buyer trust scoring (`@antseed/node`, `@antseed/cli`, `@antseed/gateway-console`): when on-chain trust reads fail or return incomplete data (such as an unreachable chain RPC on buyer restart), sellers with verified identity claims or free models are no longer scored from those off-chain signals alone or allowed to overwrite previously verified scores. Routing preview keeps the trust threshold enforced while reporting `trust unverified (on-chain data unavailable)` (and `trust score unavailable` in the gateway console) instead of a low partial score or zero, and the buyer retries missing on-chain reads on RPC recovery and backoff until eligibility refreshes. Fixes #2096.
+
 ## 2026-12-16 — CLI 0.1.282, Desktop 0.2.114
 
 ### Packages

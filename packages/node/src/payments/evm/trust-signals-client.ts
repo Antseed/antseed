@@ -156,15 +156,28 @@ export class TrustSignalsClient {
         unregistered.add(call.seller);
         continue;
       }
+      const flagged = round1.value(call.washFlagged);
+      if (washTradingRegistry && typeof flagged !== 'boolean') {
+        // Configured wash-trading verdict unread: treat this seller's read as failed rather than partial.
+        continue;
+      }
       agentIds.set(call.seller, agentId);
       const signals: TrustSignals = { agentId };
-      const flagged = round1.value(call.washFlagged);
       if (typeof flagged === 'boolean') signals.washFlagged = flagged;
       const share = toSafeNumber(round1.value(call.washShare));
       if (share !== undefined) signals.washShareBps = share;
       out.set(call.seller, signals);
     }
     if (agentIds.size === 0) return { signals: out, unregistered };
+
+    // When recognized-usage accounting is configured, epoch is required to read
+    // both usage and pool power shares. A failed currentEpoch read cannot yield
+    // complete trust signals, so omit registered sellers (leaving confirmed
+    // unregistered sellers intact) and skip round 2.
+    if (usageAccounting && epoch === undefined) {
+      out.clear();
+      return { signals: out, unregistered };
+    }
 
     // Round 2: channel stats, pool power, last epoch's recognized usage.
     const poolsEnabled = Boolean(sellerPools) && epoch !== undefined;
@@ -203,6 +216,14 @@ export class TrustSignalsClient {
         // Epoch 0 has no previous epoch to score.
         signals.usageLastEpochUsdcMicros = epoch === 0 ? 0 : toSafeNumber(points);
         signals.usageShareBps = epoch === 0 ? 0 : shareBps(points, totalPoints);
+      }
+      const hasStats = signals.channelCount !== undefined && signals.totalVolumeUsdcMicros !== undefined;
+      const hasPower = !poolsEnabled || signals.poolPowerShareBps !== undefined;
+      const hasUsage = !usageEnabled || (signals.usageEpoch !== undefined && signals.usageShareBps !== undefined);
+      if (!hasStats || !hasPower || !hasUsage) {
+        // Incomplete configured read: omit from signals so callers keep any
+        // prior snapshot and retry instead of computing a collapsed score.
+        out.delete(call.seller);
       }
     }
     return { signals: out, unregistered };
