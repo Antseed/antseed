@@ -36,6 +36,7 @@ antseed gateway service install
 - [Skill: join as a buyer](https://antseed.com/skill.md): The agent setup guide. Install, start a gateway, create a key, connect a tool, fund.
 - [Introduction](https://antseed.com/docs/): What Antseed is and which way to use it: the Gateway Console, the desktop app or the CLI.
 - [Quickstart](https://antseed.com/docs/quickstart/): Run a gateway, claim its console, add funds, create an API key and send your first request.
+- [One API key for every model](https://antseed.com/docs/one-api-key/): Get one OpenAI-compatible API key that works with many models through your own gateway, in about five minutes.
 - [Install](https://antseed.com/docs/install/): Install the gateway, the desktop app or the CLI.
 
 ## Gateway Console
