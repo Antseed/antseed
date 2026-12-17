@@ -15,7 +15,7 @@ This guide sets up **KBF audits** (Knowledge Boundary Fingerprinting). KBF is on
 Once you're set up (steps 1 and 2 below) and approved, you run two commands and leave them running:
 
 ```bash
-# Terminal 1: the buyer
+# Terminal 1: the buyer (or `antseed-verifier gateway start` for Console funding and alerts)
 antseed-verifier buyer start
 
 # Terminal 2: audit, confirm and submit, every 10 minutes, every epoch
@@ -135,6 +135,8 @@ antseed-verifier buyer deposit    # shows where to send USDC
 antseed-verifier buyer start
 ```
 
+To manage deposits in the [Gateway Console](/docs/gateway) and get Telegram, webhook or email alerts for the verifier, run `antseed-verifier gateway start` instead of `buyer start`. The gateway runs and supervises the buyer in the same data directory, so `verifier run` finds `buyer.state.json` automatically. Keep that gateway dedicated to auditing so its higher price cap does not apply to everyday traffic.
+
 If another Antseed app already uses port 8377, set `buyer.proxyPort` to a free port in the config first.
 
 If its price cap is too low for an audited model, `verifier run` stops and says what to set (see [Your buyer's price cap](/docs/verify/audits#your-buyers-price-cap)).
@@ -167,6 +169,10 @@ antseed-verifier verifier watch
 ```
 
 It asks for your auditor key's password once when it starts; under systemd or pm2, set `ANTSEED_KEYSTORE_PASSWORD` instead. Every 10 minutes it audits your models, confirms the `DIFF`s other auditors need you to confirm, and submits what isn't on-chain yet. A new epoch starts on the next tick. If you stop it, your confirmations go to the next auditor after 12 hours, and results you haven't submitted when the epoch ends are lost. See [Keeping a verifier running](/docs/verify/audits#keeping-a-verifier-running).
+
+### Alerts
+
+When a gateway runs in the verifier's data directory (`antseed-verifier gateway start`) or is pointed at it with `ANTSEED_VERIFIER_DATA_DIR=$ANTSEED_VERIFIER_DIR`, the console's **Alerts** page shows the verifier's status right away (even before you start `watch`) and lets you send **Verifier** alerts to a webhook, Telegram or email (watch stopped, deposit shortfall, low or empty auditor ETH, failed runs or submits, and approaching deadlines). Turn on **Credits** with a low-credits threshold alongside **Verifier** to hear about low buyer USDC before a run stops. See [Verifier alerts](/docs/gateway/alerts#verifier-alerts).
 
 ## Logs
 

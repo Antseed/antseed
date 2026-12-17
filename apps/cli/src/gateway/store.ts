@@ -3150,7 +3150,7 @@ export const ALERT_DELIVERIES_KEPT = 500
 
 export type AlertDestinationKind = 'webhook' | 'telegram' | 'email'
 /** What a destination subscribes to: the workspace's balance, its spend limits, the gateway's spend tracking. */
-export type AlertEventGroup = 'balance' | 'limits' | 'gateway'
+export type AlertEventGroup = 'balance' | 'limits' | 'gateway' | 'verifier'
 
 /** A workspace's alert thresholds, in USDC base units; null turns one off. */
 export interface AlertSettingsRecord {

@@ -635,8 +635,8 @@ export interface ChainInfo {
 // DELETE /workspaces/:id/alerts/destinations/:dest            → { ok: true }
 // GET    /workspaces/:id/alerts/deliveries                    → AlertDelivery[] (newest first)
 export type AlertDestinationKind = 'webhook' | 'telegram' | 'email'
-/** balance: low credits, out of credits and topped up; limits: a spend limit near or reached; gateway: spend tracking down. */
-export type AlertEventGroup = 'balance' | 'limits' | 'gateway'
+/** balance: low credits, out of credits and topped up; limits: a spend limit near or reached; gateway: spend tracking down; verifier: the verifier on the gateway's host needs its operator. */
+export type AlertEventGroup = 'balance' | 'limits' | 'gateway' | 'verifier'
 
 export interface AlertSettings {
   /** Alert once the credits available drop below this; null turns it off. */
@@ -706,11 +706,25 @@ export interface AlertDelivery {
   at: number
 }
 
+/** How the verifier on the gateway's host is doing. */
+export interface VerifierAlertSummary {
+  running: boolean
+  /** True when a verifier is configured on this host, but `antseed verifier watch` has not started yet. */
+  notStarted?: boolean
+  /** When its last finished tick ended; null before the first one. */
+  lastTickAt: number | null
+  epoch: string | null
+  issues: Array<{ code: string; severity: 'warning' | 'critical'; title: string; message: string }>
+}
+
 export interface AlertsConfig {
   settings: AlertSettings
   destinations: AlertDestination[]
   /** Whether the gateway host has an SMTP server for alert emails (ANTSEED_GATEWAY_SMTP_URL and ANTSEED_GATEWAY_SMTP_FROM). */
   emailAvailable: boolean
+  /** Whether a verifier is configured or has run on the gateway's host. Absent from older gateways. */
+  verifierAvailable?: boolean
+  verifier?: VerifierAlertSummary | null
 }
 
 // ── Chat ────────────────────────────────────────────────────────────────

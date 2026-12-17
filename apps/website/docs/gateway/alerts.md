@@ -19,6 +19,8 @@ Alerts tell you about a problem before your requests start failing: a workspace 
 | Spend limit reached (`limit.reached`) | A spend limit is used up, so its requests are refused. | The next period, a raised limit or a removed key. No recovery alert is sent. |
 | Spend tracking down (`spend_tracking.down`) | For a few minutes the gateway cannot read spend from its buyer, so keys with a spend limit are refused. | Spend tracking recovered (`spend_tracking.ok`). |
 
+A gateway on the same host as a [verifier](/docs/verify) can also send the [verifier's alerts](#verifier-alerts).
+
 Each alert goes out once when its condition starts. Credits and spend tracking alerts get one recovery when the condition ends; spend limit alerts end quietly. To get reminders, set **Repeat an open alert**; the alert is then sent again on that schedule until it resolves.
 
 ## Thresholds
@@ -29,7 +31,7 @@ Each alert goes out once when its condition starts. Credits and spend tracking a
 
 ## Destinations
 
-Add as many destinations as you need, up to 20 per workspace. For each one, choose which alerts it gets: **Credits**, **Spend limits** and **Spend tracking**. Use **Send a test alert** in a destination's menu to check that it works. **Recent deliveries** lists every alert sent, including retries. A failed delivery is retried three times over about 12 minutes. A retry is dropped once its condition ends, once a newer alert or recovery for it is sent, or once the destination no longer takes that alert, so an old alert never arrives after a newer one.
+Add as many destinations as you need, up to 20 per workspace. For each one, choose which alerts it gets: **Credits**, **Spend limits**, **Spend tracking** and, with a verifier on the gateway's host, **Verifier**. Use **Send a test alert** in a destination's menu to check that it works. **Recent deliveries** lists every alert sent, including retries. A failed delivery is retried three times over about 12 minutes. A retry is dropped once its condition ends, once a newer alert or recovery for it is sent, or once the destination no longer takes that alert, so an old alert never arrives after a newer one.
 
 ### Webhook
 
@@ -90,6 +92,23 @@ Email goes through an SMTP server you configure on the gateway host. Set both va
 | `ANTSEED_GATEWAY_SMTP_FROM` | `Antseed Gateway <alerts@example.com>` |
 
 Any SMTP provider works. Until both variables are set, the console cannot add email destinations. Each email destination takes up to 10 addresses.
+
+## Verifier alerts
+
+When a verifier is configured on the gateway's host (through `verifier` settings in `config.json` or `ANTSEED_VERIFIER_DATA_DIR`), or `antseed verifier watch` runs or ran there, the **Alerts** page shows how the verifier is doing and destinations can subscribe to **Verifier**. Before `watch` starts for the first time, the page shows that the verifier is not started yet without firing a stopped alert, so you can configure destinations ahead of time. The gateway reads verifier status from a small file the verifier writes (`verifier/evidence/health.json` in its data directory). It makes no chain requests for it.
+
+| Alert | When | Resolves with |
+| --- | --- | --- |
+| Verifier stopped (`verifier.stopped`) | The watch process is gone, or it has made no progress for a long time. | `verifier.running` |
+| Deposit too low (`verifier.deposit_shortfall`) | A run stopped, or the buyer refused an audit, for lack of USDC deposits. | `verifier.deposit_ok` |
+| ETH low (`verifier.gas_low`), out of ETH (`verifier.gas_out`) | The auditor wallet has less than 0.001 ETH on Base, or a submit could not pay for gas. | `verifier.gas_ok` |
+| Run failed (`verifier.run_failed`) | A run or some of its models failed, or the Base RPC did not answer two runs in a row. One seller's own failure does not count. | `verifier.run_ok` |
+| Submit failed (`verifier.submit_failed`) | A submit failed, a transaction stayed pending for two submits, the Base RPC did not answer two submits in a row, or an epoch ended with results that were not submitted. | `verifier.submit_ok`; results an epoch ended without get no recovery. |
+| Deadline close (`verifier.deadline_risk`) | The epoch ends within 2 hours and results are not submitted, or a confirmation this auditor owes is due within 3 hours. | `verifier.deadline_ok` |
+
+The gateway looks in its own data directory, or in `verifier.evidenceDir` when the config sets it. For a verifier with another data directory, set `ANTSEED_VERIFIER_DATA_DIR` to it in the gateway's environment and restart the gateway. Enable **Credits** (with a **Low credits below** threshold) alongside **Verifier** to get warned before buyer USDC runs too low for new payment channels.
+
+Stopping `verifier watch` on purpose also raises `verifier.stopped`. When you stop running a verifier on this host for good, delete its `health.json` and remove `ANTSEED_VERIFIER_DATA_DIR` or the `verifier` settings from the gateway's config, and the gateway no longer shows it.
 
 ## Who can see and change alerts
 

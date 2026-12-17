@@ -3,13 +3,14 @@ import { after, before, test } from 'node:test'
 import { MAX_ALERT_DESTINATIONS } from '../../services/alerts.js'
 import type { AlertDestinationRecord } from '../../store.js'
 import { FakeConsoleAuth, addActiveMember, call, memberPrincipal, startConsole, tempDataDir, testDeps } from '../test-support.js'
-import type { AlertDelivery, AlertDestination, AlertDestinationCreated, AlertsConfig, AlertSettings } from '../types.js'
+import type { AlertDelivery, AlertDestination, AlertDestinationCreated, AlertsConfig, AlertSettings, VerifierAlertSummary } from '../types.js'
 import { registerAlertRoutes } from './alerts.js'
 
 const temp = tempDataDir()
 const { store } = temp
 const auth = new FakeConsoleAuth()
 const tested: AlertDestinationRecord[] = []
+let verifier: VerifierAlertSummary | null = null
 let server: { port: number; close: () => Promise<void> }
 let base: string
 
@@ -27,6 +28,7 @@ before(async () => {
         return { ok: false, error: 'The webhook answered HTTP 404.' }
       },
       emailConfigured: () => true,
+      verifier: async () => verifier,
     },
   }), auth, [registerAlertRoutes])
 })
@@ -55,6 +57,19 @@ test('settings round-trip in USD, and a top-up target must be above the threshol
   const bad = await call(server.port, 'PUT', `${base}/settings`, { who: 'owner', body: { lowBalanceUsd: '10', topupTargetUsd: '5' } })
   assert.equal(bad.status, 400)
   assert.equal((await call(server.port, 'PUT', `${base}/settings`, { who: 'owner', body: { limitWarnPercent: 120 } })).status, 400)
+})
+
+test('the verifier is reported only where one runs, and destinations can subscribe to it', async () => {
+  const without = (await call(server.port, 'GET', base, { who: 'owner' })).body as AlertsConfig
+  assert.deepEqual([without.verifierAvailable, without.verifier], [false, null])
+  verifier = { running: false, lastTickAt: null, epoch: '7', issues: [{ code: 'verifier.stopped', severity: 'critical', title: 'Verifier stopped', message: 'x' }] }
+  const withOne = (await call(server.port, 'GET', base, { who: 'owner' })).body as AlertsConfig
+  assert.deepEqual([withOne.verifierAvailable, withOne.verifier], [true, verifier])
+  const created = await call(server.port, 'POST', `${base}/destinations`, { who: 'owner', body: { kind: 'email', label: 'Verifier', target: 'ops@example.com', events: ['verifier'] } })
+  assert.equal(created.status, 201)
+  const { destination } = created.body as AlertDestinationCreated
+  assert.deepEqual(destination.events, ['verifier'])
+  assert.equal((await call(server.port, 'DELETE', `${base}/destinations/${destination.id}`, { who: 'owner' })).status, 200)
 })
 
 test('a webhook shows its signing secret once and its URL masked after', async () => {

@@ -89,6 +89,7 @@ import {
   DEFAULT_MAX_RESERVE_AMOUNT_USDC,
   depositShortfall,
   preRunError,
+  type PreRunProblems,
 } from '../../../verifier/pre-run-checks.js'
 import { buyerCapShortfall, describeAuditPriceCap, requiredBuyerCap, resolveAuditPriceCaps } from '../../../verifier/audit-price.js'
 import { loadConfiguredVerifierModelCatalog, loadHighestEndpointPrice, loadVerifierModelCatalog } from '../../../verifier/openrouter-catalog.js'
@@ -133,6 +134,10 @@ import {
   type EpochCell,
   type EpochState,
 } from '../../../verifier/epoch-plan.js'
+import {
+  ChainUnreadableError, epochHealth, isRpcError, recordFailedRunStatus, recordRunHealth, runAuditProblems, updateVerifierHealth, verifierEvidenceDir,
+  type RunAuditProblems,
+} from '../../../verifier/health.js'
 import { getGlobalOptions } from '../types.js'
 import { BUILD_REQUEST_RUNS, ensureEpochQuestionSet } from '../../../verifier/ensure-auditable-reference.js'
 import {
@@ -315,7 +320,7 @@ export function resolveAssignedAuditModels(
   if (epoch.source !== 'onchain') {
     // Usually a short RPC outage. Auditing a model by hand would not help: without the on-chain epoch
     // its evidence cannot be submitted either.
-    throw new Error(chainUnreachableMessage())
+    throw new ChainUnreadableError(chainUnreachableMessage())
   }
   const availableModels = configuredVerifierModels(config.verifier)
   if (availableModels.length === 0) throw new Error('no audited models are built into this CLI')
@@ -471,6 +476,8 @@ export async function loadRunConfirmations(input: {
   now?: number
   /** A dry run's `verifier.testTiming` (`verifierTestTiming`); without it, the rules' waits. */
   testTiming?: TestTimingConfig | null
+  /** Told the seconds left to answer the most urgent report this auditor is to confirm, or null without one. */
+  onDeadline?: (remainingSeconds: number | null) => void
 }): Promise<Map<string, Map<string, ConfirmationTarget>>> {
   if (input.epochWindow.source !== 'onchain' || input.models.length === 0) return new Map()
   let client: ReturnType<typeof createVerifierClient>
@@ -521,6 +528,11 @@ export async function loadRunConfirmations(input: {
       }
     }
     const targets = confirmationTargetsByModel(pending, (model) => verifierModelServices(input.config.verifier, model))
+    // Left until the turn passes to another auditor or the epoch ends, for the reports this CLI can confirm.
+    const deadlines = pending
+      .filter((entry) => entry.mine && targets.get(entry.model)?.has(entry.agentId.toString()))
+      .map((entry) => Math.min(entry.turnEndsAt ?? Infinity, input.epochWindow.endsAt) - (input.now ?? Math.floor(Date.now() / 1_000)))
+    input.onDeadline?.(deadlines.length > 0 ? Math.min(...deadlines) : null)
     // Confirmations of this auditor's that cannot become a target: one per seller and model is
     // audited per run, and only on a service the model's configuration names.
     for (const entry of pending) {
@@ -724,10 +736,25 @@ export function registerVerifierRunCommand(verifier: Command): void {
   run
     .action(async (modelValue: string | undefined, options: RunOptions, command: Command) => {
       validateAssignedModeOptions(modelValue, options)
-      const last = await runVerifierRounds(
-        maxRunRounds(options),
-        (round) => runVerifierRound(modelValue, round === 1 ? options : { ...options, fresh: false }, command),
-      )
+      const rounds = maxRunRounds(options)
+      const startedAt = Date.now()
+      const globals = getGlobalOptions(command)
+      const evidenceDir = verifierEvidenceDir((await loadConfig(globals.config).catch(() => null))?.verifier, globals.dataDir)
+      let last: VerifierRoundOutcome | null
+      try {
+        last = await runVerifierRounds(
+          rounds,
+          (round) => runVerifierRound(modelValue, round === 1 ? options : { ...options, fresh: false }, command),
+        )
+      } catch (error) {
+        await recordFailedRunStatus(evidenceDir, startedAt, error)
+        await recordRunHealth(evidenceDir, { failedModels: new Map(), depositShortfall: null, error })
+        throw error
+      }
+      await recordRunHealth(evidenceDir, {
+        failedModels: new Map([...last?.enrollmentFailures ?? [], ...last?.problems?.failedModels ?? []]),
+        depositShortfall: last?.problems?.depositShortfall ?? null,
+      })
       const exitCode = runCommandExitCode(last)
       if (exitCode !== 0) process.exitCode = exitCode
       console.log(`Next: antseed verifier submit`)
@@ -821,6 +848,8 @@ export interface VerifierRoundOutcome {
   enrollmentFailures?: Map<string, string>
   /** An audit failed in this round. The command exits with an error when its last round has one. */
   failed?: boolean
+  /** What of it the operator has to fix, for the health snapshot. */
+  problems?: RunAuditProblems
 }
 
 /** A seller the DIFF hold (`diff-hold.ts`) keeps out of this run's plan. */
@@ -960,6 +989,7 @@ export async function runVerifierRound(
             throw new Error(
               `could not read other auditors' reports this epoch (${asError(error).message}), so nothing was audited: `
               + 'a seller another auditor already judged would be paid for and its result left out at submit. `verifier watch` tries again at its next tick.',
+              { cause: error },
             )
           }
         }
@@ -984,6 +1014,7 @@ export async function runVerifierRound(
       const judgedByOthers = new Map<string, number>()
       // Verdicts other auditors reported this epoch that still need more auditors: their sellers
       // are audited here too, as the same model, on this auditor's own probes.
+      let minConfirmationRemainingSec: number | null | undefined
       const confirmations = requestedResumeManifest || options.confirm === false
         ? new Map<string, Map<string, ConfirmationTarget>>()
         : await loadRunConfirmations({
@@ -991,7 +1022,13 @@ export async function runVerifierRound(
           // An explicit model run confirms only that model's reports; the assigned run confirms
           // every audited model's it is responsible for.
           models: assignedModels ? configuredVerifierModels(config.verifier) : requestedModels,
+          onDeadline: (remaining) => { minConfirmationRemainingSec = remaining },
         })
+      if (epochWindow.source === 'onchain') {
+        await updateVerifierHealth(evidenceDir, (current) => ({
+          epoch: epochHealth(current.epoch, { epoch: epochWindow.epoch, endsAt: epochWindow.endsAt, minConfirmationRemainingSec }),
+        }))
+      }
       // Models outside this run's own models are audited only for the sellers awaiting a confirmation.
       const confirmationOnly = new Map<string, Map<string, ConfirmationTarget>>([...confirmations].filter(([model]) => (
         !requestedModels.some((entry) => entry.toLowerCase() === model.toLowerCase())
@@ -1028,6 +1065,7 @@ export async function runVerifierRound(
       let status: VerifierStatusV1 | null = null
       let runProgress: VerifierRunProgress | null = null
       const enrollmentFailures = new Map<string, string>()
+      const auditOutcomes: Array<Pick<ModelAuditSummaryV1, 'model' | 'results' | 'failures'>> = []
       // Asked again before every paid step, so a removal during a run stops it within a minute or so
       // instead of at the next tick. Said once.
       let removalAnnounced = false
@@ -1298,6 +1336,8 @@ export async function runVerifierRound(
         }
         // A model skipped for want of a price fails the round, and so the command if it is still skipped in the last.
         const skippedUnpriced = unpriced.length > 0
+        // For a round that ends before it audits anything.
+        const unpricedOutcome = skippedUnpriced ? { failed: true, problems: { failedModels: new Map(unpriced), depositShortfall: null } } : {}
         runModels = runModels.filter((model) => priceCaps.caps.has(model))
         if (runModels.length === 0) throw new Error('no audited model has a reference price; see the warnings above')
         // Audit requests go through the running buyer, which refuses sellers above its own cap.
@@ -1514,6 +1554,7 @@ export async function runVerifierRound(
             throw new Error(
               `could not read whether ${planned.model}'s sellers have a recent DIFF (${asError(error).message}), so they were not audited: `
               + 'an audit could clear a DIFF that must stand. `verifier watch` tries again at its next tick.',
+              { cause: error },
             )
           }
           const targets: PlannedModel['targets'] = []
@@ -1590,7 +1631,7 @@ export async function runVerifierRound(
             printEpochTable(epoch, await loadEpochState(evidenceDir, epoch, testTiming), runModels.length > 0 ? runModels : models)
             console.log(chalk.green(`Epoch ${epoch}: nothing left to audit (sellers still skipped are listed above).`))
             console.log(`Next: antseed verifier submit`)
-            return { left: 0, secondsLeftInEpoch: epochWindow.endsAt - await clock() }
+            return { left: 0, secondsLeftInEpoch: epochWindow.endsAt - await clock(), ...unpricedOutcome }
           }
         }
         const heldCount = plannedModels.reduce((total, entry) => total + entry.held.length, 0)
@@ -1598,7 +1639,7 @@ export async function runVerifierRound(
           throw new Error(`peer ${selectedPeerId} does not currently advertise any selected verifier model`)
         }
         // Problems on the auditor's side stop the run here, before any request is paid for.
-        const preRunProblems = await collectRunWideProblems({
+        const { problems: preRunProblems, ...preRunCauses } = await collectRunWideProblems({
           config,
           dataDir: globalOptions.dataDir,
           epochSource: epochWindow.source,
@@ -1606,7 +1647,7 @@ export async function runVerifierRound(
           sellerPeerIds: preparedModels.flatMap(({ targets }) => targets.map((target) => target.peer.peerId)),
         })
         if (preRunProblems.length > 0) {
-          if (!options.ignorePreRunChecks) throw preRunError(preRunProblems)
+          if (!options.ignorePreRunChecks) throw preRunError(preRunProblems, preRunCauses)
           console.log(chalk.yellow(`Ignoring ${preRunProblems.length} pre-run problem(s) (--ignore-pre-run-checks):`))
           for (const problem of preRunProblems) console.log(chalk.yellow(`  - ${problem}`))
         }
@@ -2161,6 +2202,7 @@ export async function runVerifierRound(
             results,
             referenceSources: [...referenceSources.values()],
           })
+          auditOutcomes.push({ model, results, failures })
           const summaryPath = await writeModelAuditSummary(evidenceDir, epoch, model, {
             version: 1,
             kind: 'antseed-verifier-model-summary',
@@ -2463,6 +2505,7 @@ export async function runVerifierRound(
             left: epochChangedTo === undefined ? enrollmentFailures.size : 0,
             secondsLeftInEpoch: epochWindow.endsAt - await clock(),
             enrollmentFailures,
+            ...unpricedOutcome,
             ...(epochChangedTo === undefined ? {} : { epochChanged: epochChangedTo }),
           }
         }
@@ -2522,11 +2565,16 @@ export async function runVerifierRound(
         } else if (modelsPastCutoff.size === 0) {
           console.log(chalk.green(`Epoch ${epoch}: every eligible seller is finished.`))
         }
+        const auditProblems = runAuditProblems(auditOutcomes)
         return {
           left: remaining,
           secondsLeftInEpoch: epochWindow.endsAt - await clock(),
           enrollmentFailures,
           failed: status.failures > 0 || skippedUnpriced,
+          problems: {
+            ...auditProblems,
+            failedModels: new Map([...unpriced, ...auditProblems.failedModels]),
+          },
           ...(epochChangedTo === undefined ? {} : { epochChanged: epochChangedTo }),
         }
       } catch (error) {
@@ -2655,9 +2703,11 @@ async function collectRunWideProblems(input: {
   epochSource: AuditEpochWindow['source']
   reserveUsdc: bigint | null
   sellerPeerIds: readonly string[]
-}): Promise<string[]> {
+}): Promise<PreRunProblems> {
   const problems: string[] = []
-  if (input.epochSource !== 'onchain') {
+  let shortfall: string | null = null
+  let chainUnreadable = input.epochSource !== 'onchain'
+  if (chainUnreadable) {
     problems.push('the chain can\'t be reached (on-chain epoch unavailable), so this run\'s evidence could not be submitted. '
       + 'Check payments.crypto.rpcUrl or ANTSEED_BASE_RPC_URL')
   }
@@ -2677,7 +2727,7 @@ async function collectRunWideProblems(input: {
       const configured = input.config.payments?.maxReserveAmountUsdc
       const reserveUsdc = input.reserveUsdc
         ?? (configured && /^\d+$/.test(configured) ? BigInt(configured) : DEFAULT_MAX_RESERVE_AMOUNT_USDC)
-      const shortfall = depositShortfall({
+      shortfall = depositShortfall({
         availableUsdc: balance.available,
         reserveUsdc,
         newChannelCount: sellers.filter((seller) => !open.has(seller)).length,
@@ -2685,9 +2735,10 @@ async function collectRunWideProblems(input: {
       if (shortfall) problems.push(`deposit: ${shortfall}`)
     } catch (error) {
       problems.push(`deposit: could not read the buyer deposit (${asError(error).message}); check the chain connection`)
+      chainUnreadable ||= isRpcError(error)
     }
   }
-  return problems
+  return { problems, depositShortfall: shortfall, chainUnreadable }
 }
 
 /**

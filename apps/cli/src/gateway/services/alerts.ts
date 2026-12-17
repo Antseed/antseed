@@ -18,7 +18,7 @@ import { recordAudit, requiredText, type Actor, type ServiceContext } from './co
 
 export const MAX_ALERT_DESTINATIONS = 20
 const KINDS: readonly AlertDestinationKind[] = ['webhook', 'telegram', 'email']
-const GROUPS: readonly AlertEventGroup[] = ['balance', 'limits', 'gateway']
+const GROUPS: readonly AlertEventGroup[] = ['balance', 'limits', 'gateway', 'verifier']
 const MAX_EMAILS = 10
 const SIGNING_SECRET_PREFIX = 'whsec_'
 

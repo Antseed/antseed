@@ -26,10 +26,13 @@ export function registerAlertRoutes(router: ConsoleRouter, deps: ConsoleDeps): v
 
   router.add('GET', '/workspaces/:id/alerts', async (request): Promise<AlertsConfig> => {
     const ws = workspace(request)
+    const verifier = await deps.alerts?.verifier?.() ?? null
     return {
       settings: alertSettingsView(store.getAlertSettings(ws.id)),
       destinations: store.listAlertDestinations(ws.id).map(alertDestinationView),
       emailAvailable: deps.alerts ? deps.alerts.emailConfigured() : emailConfigured(process.env),
+      verifierAvailable: verifier !== null,
+      verifier,
     }
   })
 

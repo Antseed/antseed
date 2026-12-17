@@ -1020,7 +1020,7 @@ function adaptOpenAICompatibleErrorResponse(
   }
 }
 
-function adaptBuyerFaultErrorResponse(
+export function adaptBuyerFaultErrorResponse(
   response: SerializedHttpResponse,
   requestProtocol: ServiceApiProtocol | null,
 ): SerializedHttpResponse {

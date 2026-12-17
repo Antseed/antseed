@@ -10,6 +10,7 @@ import { keystoreAddress, loadKeystoreSigner } from './auditor-identity.js'
 import { RUN_TUNING_OPTIONS, auditEpochReader, chainClock, runTuningArgs, validateRunTuningOptions, verifierTestTiming, type RunOptions } from './run.js'
 import { describeTestTiming } from '../../../verifier/test-timing.js'
 import { resolveAuditEpochWindow } from '../../../verifier/audit-epoch.js'
+import { recordStepExit, updateVerifierHealth, type WatchHealth } from '../../../verifier/health.js'
 import { getGlobalOptions, type GlobalOptions } from '../types.js'
 
 /** Besides its own options, `watch` takes `run`'s tuning options (`RUN_TUNING_OPTIONS`) for every tick's run. */
@@ -76,6 +77,8 @@ export async function runWatchLoop(input: {
   now?: () => Date
   /** How long to wait before the next tick; default `intervalMs` (see `nextWatchTickDelayMs`). */
   nextDelayMs?: () => Promise<number>
+  /** Called before each tick's steps and after them. */
+  onTick?: (phase: 'started' | 'finished', tick: number) => Promise<void>
 }): Promise<{ ticks: number; failed: WatchStep[] }> {
   const now = input.now ?? (() => new Date())
   let ticks = 0
@@ -84,6 +87,7 @@ export async function runWatchLoop(input: {
     ticks += 1
     failed = []
     input.log(chalk.bold(`\n[${now().toISOString()}] verifier watch: tick ${ticks}`))
+    await input.onTick?.('started', ticks)
     for (const step of input.steps ?? ['run', 'submit']) {
       if (input.signal.aborted) break
       const code = await input.step(step)
@@ -94,6 +98,7 @@ export async function runWatchLoop(input: {
           : `verifier ${step} exited with ${code}; the next tick retries what is left`))
       }
     }
+    await input.onTick?.('finished', ticks)
     if (input.once || input.signal.aborted) break
     const delayMs = input.nextDelayMs ? await input.nextDelayMs() : input.intervalMs
     input.log(chalk.dim(delayMs < input.intervalMs
@@ -239,7 +244,14 @@ export function registerVerifierWatchCommand(verifier: Command): void {
       }
       process.on('SIGINT', stop)
       process.on('SIGTERM', stop)
+      const startedAt = Date.now()
+      const health: WatchHealth = {
+        pid: process.pid, intervalMs, startedAt, lastTickStartedAt: startedAt, lastTickFinishedAt: null, tickCount: 0,
+        ...(options.once ? { once: true } : {}),
+      }
+      const recordHealth = () => updateVerifierHealth(evidenceDir, () => ({ watch: health }))
       try {
+        await recordHealth()
         console.log(chalk.cyan(
           options.once ? 'verifier watch: one tick' : `verifier watch: a tick every ${Math.round(intervalMs / 60_000)} minute(s); stop with Ctrl-C`,
         ))
@@ -257,6 +269,11 @@ export function registerVerifierWatchCommand(verifier: Command): void {
           signal: controller.signal,
           log: (line) => console.log(line),
           sleep: abortableSleep,
+          onTick: async (phase, tick) => {
+            if (phase === 'started') Object.assign(health, { lastTickStartedAt: Date.now(), tickCount: tick })
+            else health.lastTickFinishedAt = Date.now()
+            await recordHealth()
+          },
           nextDelayMs: async () => {
             try {
               const { window } = await resolveAuditEpochWindow(() => auditEpochReader(config))
@@ -265,21 +282,26 @@ export function registerVerifierWatchCommand(verifier: Command): void {
               return intervalMs
             }
           },
-          step: (step) => new Promise<number>((resolve) => {
-            console.log(chalk.cyan(`$ antseed verifier ${step}`))
-            child = spawn(process.execPath, [...process.execArgv, process.argv[1]!, ...watchStepArgs(step, globals, stepOptions)], {
-              env,
-              stdio: ['ignore', 'inherit', 'inherit'],
+          step: async (step) => {
+            const stepStartedAt = Date.now()
+            const code = await new Promise<number>((resolve) => {
+              console.log(chalk.cyan(`$ antseed verifier ${step}`))
+              child = spawn(process.execPath, [...process.execArgv, process.argv[1]!, ...watchStepArgs(step, globals, stepOptions)], {
+                env,
+                stdio: ['ignore', 'inherit', 'inherit'],
+              })
+              child.on('error', (error) => {
+                console.warn(chalk.yellow(`verifier ${step} could not start: ${error.message}`))
+                resolve(1)
+              })
+              child.on('exit', (exitCode, signal) => {
+                child = null
+                resolve(exitCode ?? (signal ? 1 : 0))
+              })
             })
-            child.on('error', (error) => {
-              console.warn(chalk.yellow(`verifier ${step} could not start: ${error.message}`))
-              resolve(1)
-            })
-            child.on('exit', (code, signal) => {
-              child = null
-              resolve(code ?? (signal ? 1 : 0))
-            })
-          }),
+            if (!controller.signal.aborted) await recordStepExit(evidenceDir, step, code, stepStartedAt)
+            return code
+          },
         })
         // A continuous watch retries on its next tick; `--once` has none, so a failed step is the
         // command's failure (for cron and other supervisors to see).

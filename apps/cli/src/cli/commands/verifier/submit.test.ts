@@ -5,7 +5,7 @@ import type { AuditPublicationV1, ModelAuditLedgerEntryV1, ModelAuditLedgerV1, P
 import { modelAuditEvidencePath } from '../../../verifier/model-audit.js'
 import { VerifierEventCache, type RawEventSource } from '../../../verifier/event-cache.js'
 import type { ModelAuditedEvent } from '@antseed/node/payments'
-import { earlierAttemptToCheck, ownEpochSubmissions, sameSellerResults, sendModelAudits, standingSubmissions, withLedgerKey, type SendLoopDeps } from './submit.js'
+import { earlierAttemptToCheck, everythingOnChain, ownEpochSubmissions, sameSellerResults, sendModelAudits, standingSubmissions, withLedgerKey, type SendLoopDeps } from './submit.js'
 
 const audit = (evidenceHash: string): PreparedModelAudit => ({
   key: 'model-a',
@@ -55,6 +55,13 @@ test('earlier evidence replaces a fresh preparation only with exactly the same s
   assert.equal(sameSellerResults([result('1')], [result('1', { passedBy: ['tokens'] })]), false, 'every field counts')
   assert.equal(sameSellerResults([result('1')], [result('1', { auditedAt: 7 })]), false, 'the audit time counts')
   assert.equal(sameSellerResults([result('1'), result('1')], [result('1'), result('2')]), false, 'a result twice is not two')
+})
+
+test('a submit with nothing to send counts this epoch as sent only when its results are on-chain and none is held', () => {
+  assert.equal(everythingOnChain([], 2, 0), true, 'sent by an earlier submit, or found mined now')
+  assert.equal(everythingOnChain([], 0, 1), true, 'nothing new to report')
+  assert.equal(everythingOnChain(['model-a'], 2, 0), false, 'a held model is still to be sent')
+  assert.equal(everythingOnChain([], 0, 0), false, 'nothing of this epoch was ever sent')
 })
 
 test('a submission made before the latest auditor revocation no longer stands', () => {
@@ -133,8 +140,8 @@ test('the first submit of an epoch warns once about the last epoch\'s runs that 
       kind: 'antseed-verifier-run-manifest', runId: `0x${'c'.repeat(64)}`, epoch: '4', completedAt: '2026-11-01T23:50:00.000Z', models: [],
     }))
     const warnings: string[] = []
-    await warnUnsentPreviousEpoch(dir, 5n, (text) => warnings.push(text))
-    await warnUnsentPreviousEpoch(dir, 5n, (text) => warnings.push(text))
+    assert.deepEqual(await warnUnsentPreviousEpoch(dir, 5n, (text) => warnings.push(text)), { epoch: '4', summary: '1 run(s) were never submitted in full' })
+    assert.equal(await warnUnsentPreviousEpoch(dir, 5n, (text) => warnings.push(text)), null)
     assert.equal(warnings.length, 1)
     assert.match(warnings[0]!, /^Epoch 4 ended with results that may never have reached the chain/)
     await warnUnsentPreviousEpoch(dir, 0n, (text) => warnings.push(text))
@@ -374,6 +381,8 @@ test('send loop: when the chain cannot be read for an earlier attempt, nothing i
   assert.equal(calls.sent.length, 0)
   assert.equal(calls.evidence, 0)
   assert.deepEqual(calls.published, [])
+  assert.equal(tally.errors.length, 1)
+  assert.match(String(tally.errors[0]), /could not|RPC unavailable/)
   const entry = ledger.models['model-a']!
   assert.equal(entry.evidenceHash, '0x01', 'still the earlier attempt, so the next submit looks it up again')
   assert.equal(entry.publication?.evidenceHash, '0x01')

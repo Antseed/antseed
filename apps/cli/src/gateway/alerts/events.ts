@@ -16,7 +16,26 @@ export type AlertEventType =
   | 'limit.reached'
   | 'spend_tracking.down'
   | 'spend_tracking.ok'
+  | VerifierIssueType
+  | VerifierRecoveryType
   | 'test'
+
+export type VerifierIssueType =
+  | 'verifier.stopped'
+  | 'verifier.deposit_shortfall'
+  | 'verifier.gas_low'
+  | 'verifier.gas_out'
+  | 'verifier.run_failed'
+  | 'verifier.submit_failed'
+  | 'verifier.deadline_risk'
+
+export type VerifierRecoveryType =
+  | 'verifier.running'
+  | 'verifier.deposit_ok'
+  | 'verifier.gas_ok'
+  | 'verifier.run_ok'
+  | 'verifier.submit_ok'
+  | 'verifier.deadline_ok'
 
 export type AlertSeverity = 'info' | 'warning' | 'critical'
 
@@ -194,6 +213,45 @@ export function spendTrackingOkEvent(workspace: Workspace, now: number): AlertEv
     title: `${workspace.name}: spend tracking recovered`,
     message: 'The gateway reads spend from its buyer again; API keys under a spend limit are served.',
     data: {},
+  }
+}
+
+/** One thing wrong with the verifier on the gateway's host (`verifier.ts` finds them). */
+export interface VerifierIssue {
+  type: VerifierIssueType
+  /** The incident it is alerted under. */
+  incident: string
+  severity: 'warning' | 'critical'
+  title: string
+  message: string
+  data: Record<string, unknown>
+}
+
+export function verifierIssueEvent(workspace: Workspace, issue: VerifierIssue, consoleUrl: string | null, now: number): AlertEvent {
+  return {
+    ...base(issue.type, 'verifier', issue.severity, workspace, now),
+    title: `${workspace.name}: ${issue.title.charAt(0).toLowerCase()}${issue.title.slice(1)}`,
+    message: issue.message,
+    data: { ...issue.data, ...(consoleUrl ? { console_url: consoleUrl } : {}) },
+  }
+}
+
+const VERIFIER_RECOVERY: Record<VerifierRecoveryType, { title: string; message: string }> = {
+  'verifier.running': { title: 'verifier is running again', message: 'The verifier on the gateway host is running its ticks again.' },
+  'verifier.deposit_ok': { title: 'verifier deposit shortfall is over', message: 'The latest verifier run was not stopped by the buyer’s USDC deposit.' },
+  'verifier.gas_ok': { title: 'auditor wallet has enough ETH again', message: 'The auditor wallet has enough ETH on Base to submit results.' },
+  'verifier.run_ok': { title: 'verifier runs recovered', message: 'The latest verifier run finished without a problem.' },
+  'verifier.submit_ok': { title: 'verifier submits recovered', message: 'The latest verifier submit finished without a problem.' },
+  'verifier.deadline_ok': { title: 'verifier deadline risk is over', message: 'No verifier result or confirmation is close to a deadline now.' },
+}
+
+export function verifierRecoveryEvent(workspace: Workspace, type: VerifierRecoveryType, consoleUrl: string | null, now: number): AlertEvent {
+  const { title, message } = VERIFIER_RECOVERY[type]
+  return {
+    ...base(type, 'verifier', 'info', workspace, now),
+    title: `${workspace.name}: ${title}`,
+    message,
+    data: consoleUrl ? { console_url: consoleUrl } : {},
   }
 }
 

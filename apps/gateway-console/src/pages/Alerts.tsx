@@ -2,17 +2,47 @@ import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Button, DataTable, Modal, TextField, useToast } from '@antseed/ui'
 import { api } from '../api'
-import type { AlertDelivery, AlertDestination, AlertsConfig, AlertSettings } from '../api/types'
+import type { AlertDelivery, AlertDestination, AlertsConfig, AlertSettings, VerifierAlertSummary } from '../api/types'
 import { useConsole } from '../app/context'
 import { Icon } from '../components/icons'
 import { Badge, CodeBlock, ConfirmDialog, EmptyState, ErrorAlert, Mono, PageHeader, Panel, QueryView, SecretReveal, Segmented, SelectField, Switch } from '../components/ui'
 import {
-  ALERT_GROUPS, alertSettingsDraft, alertSettingsErrors, alertSettingsInput, destinationChanges, destinationReady, EMPTY_DESTINATION, KIND_LABELS,
-  newDestinationInput, REPEAT_OPTIONS, TARGET_FIELD, WEBHOOK_VERIFY_SNIPPET, type AlertSettingsDraft, type DestinationDraft,
+  ALERT_GROUPS, alertGroupsFor, alertSettingsDraft, alertSettingsErrors, alertSettingsInput, destinationChanges, destinationReady, EMPTY_DESTINATION, KIND_LABELS,
+  newDestinationInput, REPEAT_OPTIONS, TARGET_FIELD, verifierStatusText, WEBHOOK_VERIFY_SNIPPET, type AlertSettingsDraft, type DestinationDraft,
 } from '../lib/alerts'
 import { formatDateTime, formatRelative } from '../lib/format'
 import { useConsoleMutation } from '../lib/mutations'
-import { qk } from '../lib/queries'
+import { qk, useAlertsConfig } from '../lib/queries'
+
+/** The verifier on the gateway's host: one line, then what needs its operator. */
+function VerifierStatus({ verifier }: { verifier: VerifierAlertSummary }) {
+  const status = verifierStatusText(verifier)
+  const details = [
+    verifier.epoch === null ? null : `epoch ${verifier.epoch}`,
+    verifier.lastTickAt === null ? null : `last tick ${formatRelative(verifier.lastTickAt)}`,
+  ].filter(Boolean).join(' · ')
+  const hasIssues = verifier.issues.length > 0
+  const dotClass = hasIssues ? 'gc-attention' : verifier.notStarted ? 'gc-attention gc-attention--idle' : 'gc-attention gc-attention--ok'
+  return (
+    <div className="gc-stack gc-stack--tight" role="status">
+      <span className={`gc-status-line gc-status-line--${hasIssues ? 'attention' : 'ok'}`}>
+        <span className={dotClass} aria-hidden="true" />
+        {status}
+        {details && <span className="gc-fineprint">{details}</span>}
+      </span>
+      {!hasIssues && verifier.notStarted && (
+        <span className="gc-fineprint">Run antseed verifier watch to start auditing and submitting.</span>
+      )}
+      {hasIssues && (
+        <ul className="gc-list">
+          {verifier.issues.map((issue) => (
+            <li key={`${issue.code}:${issue.title}`} className="gc-fineprint">{issue.title === status ? null : <strong>{issue.title}. </strong>}{issue.message}</li>
+          ))}
+        </ul>
+      )}
+    </div>
+  )
+}
 
 function Thresholds({ workspaceId, settings }: { workspaceId: string; settings: AlertSettings }) {
   const [draft, setDraft] = useState<AlertSettingsDraft>(() => alertSettingsDraft(settings))
@@ -50,9 +80,10 @@ function Thresholds({ workspaceId, settings }: { workspaceId: string; settings: 
   )
 }
 
-function DestinationDialog({ workspaceId, emailAvailable, editing, onClose, onSecret }: {
+function DestinationDialog({ workspaceId, emailAvailable, verifierAvailable, editing, onClose, onSecret }: {
   workspaceId: string
   emailAvailable: boolean
+  verifierAvailable: boolean
   editing: AlertDestination | null
   onClose: () => void
   onSecret: (secret: string) => void
@@ -104,7 +135,7 @@ function DestinationDialog({ workspaceId, emailAvailable, editing, onClose, onSe
             onChange={(event) => setDraft((current) => ({ ...current, botToken: event.target.value }))} />
         )}
         <div className="gc-stack gc-stack--tight">
-          {ALERT_GROUPS.map((group) => (
+          {alertGroupsFor(verifierAvailable, editing?.events ?? []).map((group) => (
             <Switch key={group.id} label={group.label} description={group.description} checked={draft.events.includes(group.id)}
               onChange={(on) => toggle(group.id, on)} />
           ))}
@@ -172,7 +203,7 @@ function Destinations({ workspaceId, config }: { workspaceId: string; config: Al
           { key: 'status', header: 'Last delivery', render: lastDelivery },
         ]} />
       {dialog && (
-        <DestinationDialog workspaceId={workspaceId} emailAvailable={config.emailAvailable} editing={dialog.editing}
+        <DestinationDialog workspaceId={workspaceId} emailAvailable={config.emailAvailable} verifierAvailable={config.verifierAvailable === true} editing={dialog.editing}
           onClose={() => setDialog(null)} onSecret={setSecret} />
       )}
       <Modal isOpen={secret !== null} onClose={() => setSecret(null)} title="Webhook signing secret">
@@ -205,6 +236,19 @@ const EVENT_LABELS: Record<string, string> = {
   'limit.reached': 'Spend limit reached',
   'spend_tracking.down': 'Spend tracking down',
   'spend_tracking.ok': 'Spend tracking recovered',
+  'verifier.stopped': 'Verifier stopped',
+  'verifier.running': 'Verifier running again',
+  'verifier.deposit_shortfall': 'Verifier deposit too low',
+  'verifier.deposit_ok': 'Verifier deposit recovered',
+  'verifier.gas_low': 'Auditor ETH low',
+  'verifier.gas_out': 'Auditor out of ETH',
+  'verifier.gas_ok': 'Auditor ETH topped up',
+  'verifier.run_failed': 'Verifier run failed',
+  'verifier.run_ok': 'Verifier runs recovered',
+  'verifier.submit_failed': 'Verifier submit failed',
+  'verifier.submit_ok': 'Verifier submits recovered',
+  'verifier.deadline_risk': 'Verifier deadline close',
+  'verifier.deadline_ok': 'Verifier deadline risk over',
   test: 'Test',
 }
 
@@ -231,13 +275,14 @@ function Deliveries({ workspaceId, destinations }: { workspaceId: string; destin
 
 export default function Alerts() {
   const { workspace } = useConsole()
-  const config = useQuery({ queryKey: qk.alerts(workspace.id), queryFn: () => api.alerts.get(workspace.id) })
+  const config = useAlertsConfig(workspace.id)
   return (
     <div className="gc-page">
       <PageHeader title="Alerts" description={`Hear about low credits and spend limits in ${workspace.name} before requests start failing.`} />
       <QueryView query={config}>
         {(data) => (
           <div className="gc-stack">
+            {data.verifierAvailable && data.verifier && <VerifierStatus verifier={data.verifier} />}
             <Destinations workspaceId={workspace.id} config={data} />
             <Thresholds workspaceId={workspace.id} settings={data.settings} />
             <Deliveries workspaceId={workspace.id} destinations={data.destinations} />

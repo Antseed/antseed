@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { alertSettingsDraft, alertSettingsErrors, alertSettingsInput, destinationChanges, destinationReady, EMPTY_DESTINATION, newDestinationInput } from './alerts'
+import {
+  alertGroupsFor, alertSettingsDraft, alertSettingsErrors, alertSettingsInput, destinationChanges, destinationReady, EMPTY_DESTINATION, newDestinationInput,
+  verifierAttention, verifierStatusText,
+} from './alerts'
 
 describe('alert settings form', () => {
   it('shows saved USD amounts without trailing zeros and sends them back as typed', () => {
@@ -39,5 +42,33 @@ describe('destination form', () => {
     expect(destinationReady({ ...EMPTY_DESTINATION, kind: 'telegram', label: 'a', target: '-1' }, false)).toBe(false)
     expect(destinationReady({ ...EMPTY_DESTINATION, label: 'a', events: [] }, true)).toBe(false)
     expect(destinationReady({ ...EMPTY_DESTINATION, label: 'a' }, true)).toBe(true)
+  })
+})
+
+describe('verifier alerts', () => {
+  const issue = (title: string) => ({ code: 'verifier.run_failed', severity: 'critical' as const, title, message: 'why' })
+  const verifier = { running: true, lastTickAt: 1, epoch: '7', issues: [] as ReturnType<typeof issue>[] }
+
+  it('are offered only with a verifier on the host, or where already chosen', () => {
+    const ids = (available: boolean, saved: Parameters<typeof alertGroupsFor>[1]) => alertGroupsFor(available, saved).map((group) => group.id)
+    expect(ids(false, ['balance'])).toEqual(['balance', 'limits', 'gateway'])
+    expect(ids(true, [])).toEqual(['balance', 'limits', 'gateway', 'verifier'])
+    expect(ids(false, ['verifier'])).toContain('verifier')
+  })
+
+  it('say how the verifier is doing in one line', () => {
+    expect(verifierStatusText(verifier)).toBe('Verifier running')
+    expect(verifierStatusText({ ...verifier, issues: [issue('a')] })).toBe('Verifier: 1 issue')
+    expect(verifierStatusText({ ...verifier, running: false, issues: [issue('a'), issue('b')] })).toBe('Verifier stopped')
+    expect(verifierStatusText({ ...verifier, running: false, notStarted: true, lastTickAt: null, epoch: null, issues: [] })).toBe('Verifier not started yet')
+    expect(verifierStatusText({ ...verifier, running: false, notStarted: true, issues: [issue('a')] })).toBe('Verifier: 1 issue')
+  })
+
+  it('mark the nav item only for open issues; an older gateway reports none', () => {
+    expect(verifierAttention(undefined)).toBeNull()
+    expect(verifierAttention({})).toBeNull()
+    expect(verifierAttention({ verifierAvailable: true, verifier })).toBeNull()
+    expect(verifierAttention({ verifierAvailable: true, verifier: { ...verifier, issues: [issue('Verifier run failed')] } })).toBe('Verifier run failed')
+    expect(verifierAttention({ verifierAvailable: true, verifier: { ...verifier, issues: [issue('a'), issue('b')] } })).toBe('Verifier: 2 issues')
   })
 })

@@ -1,0 +1,256 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, test } from 'node:test'
+import { acquirePidFileLock, LockHeldError } from './atomic-files.js'
+import { readVerifierStatus, writeVerifierRunManifest, writeVerifierStatus, type VerifierRunManifestV1, type VerifierStatusV1 } from './audit-artifacts.js'
+import {
+  ChainUnreadableError, epochHealth, healthMessage, isRpcError, readVerifierHealth, recordFailedRunStatus, recordRunHealth, recordStepExit, recordSubmitHealth,
+  runAuditProblems, updateVerifierHealth, verifierHealthPath, type RunAuditProblems,
+} from './health.js'
+import { preRunError } from './pre-run-checks.js'
+
+const NONE: RunAuditProblems = { failedModels: new Map(), depositShortfall: null }
+const coded = (message: string, code: string) => Object.assign(new Error(message), { code })
+
+let dir: string
+beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), 'antseed-verifier-health-')) })
+afterEach(async () => { await rm(dir, { recursive: true, force: true }) })
+
+const run = async () => (await readVerifierHealth(dir))!.run!
+const submit = async () => (await readVerifierHealth(dir))!.submit!
+
+test('sections are merged, and an unreadable or newer snapshot reads as none', async () => {
+  assert.equal(await readVerifierHealth(dir), null)
+  const watch = { pid: 1, intervalMs: 60_000, startedAt: 1, lastTickStartedAt: 1, lastTickFinishedAt: null, tickCount: 0 }
+  await updateVerifierHealth(dir, () => ({ watch }), 10)
+  await recordRunHealth(dir, NONE, 20)
+  const health = (await readVerifierHealth(dir))!
+  assert.deepEqual(health.watch, watch)
+  assert.equal(health.updatedAt, 20)
+  assert.equal(health.run!.ok, true)
+  await writeFile(verifierHealthPath(dir), '{"version":2}')
+  assert.equal(await readVerifierHealth(dir), null)
+  await writeFile(verifierHealthPath(dir), 'nope')
+  assert.equal(await readVerifierHealth(dir), null)
+})
+
+test('a snapshot that cannot be written never throws', async () => {
+  await writeFile(join(dir, 'file'), '')
+  await recordRunHealth(join(dir, 'file', 'evidence'), NONE)
+  await recordSubmitHealth(join(dir, 'file', 'evidence'), { errors: [] })
+})
+
+test('messages carry no URL secrets, tokens or keys, and stay on one line', () => {
+  const message = healthMessage(new Error(
+    `rpc https://rpc.example.com/v2/secret-key failed\n  Bearer abc.def sk-aaaaaaaaaaaaaaaa eyJhbGci.eyJzdWIi.c2ln 0x${'ab'.repeat(32)}`,
+  ))
+  assert.equal(message, 'rpc https://rpc.example.com/… failed Bearer [redacted] [redacted] [redacted] [redacted]')
+  assert.equal(healthMessage(Object.assign(new Error('long (transaction={...})'), { shortMessage: 'insufficient funds' })), 'insufficient funds')
+})
+
+test('an RPC failure is found in the causes too, and a refused buyer connection is none', () => {
+  assert.equal(isRpcError(new Error('could not read', { cause: coded('x', 'TIMEOUT') })), true)
+  assert.equal(isRpcError(new ChainUnreadableError('x')), true)
+  assert.equal(isRpcError(coded('connect', 'ECONNREFUSED')), false)
+})
+
+test('runs: shortfall, repeated RPC errors, other failures and recovery', async () => {
+  await recordRunHealth(dir, { ...NONE, error: preRunError(['deposit: $2.00 needed'], { depositShortfall: '$2.00 needed' }) })
+  assert.deepEqual([(await run()).kind, (await run()).depositShortfall, (await run()).message], ['deposit_shortfall', '$2.00 needed', '$2.00 needed'])
+
+  await recordRunHealth(dir, { ...NONE, error: new ChainUnreadableError('no chain') })
+  await recordRunHealth(dir, { ...NONE, error: preRunError(['no chain'], { chainUnreadable: true }) })
+  assert.deepEqual([(await run()).kind, (await run()).consecutiveRpcErrors], ['rpc_error', 2])
+
+  await recordRunHealth(dir, { ...NONE, error: new Error('buyer proxy is not connected') })
+  assert.deepEqual([(await run()).kind, (await run()).consecutiveRpcErrors, (await run()).message], ['failed', 0, 'buyer proxy is not connected'])
+
+  await recordRunHealth(dir, { failedModels: new Map([['model-a', 'no bank'], ['model-b', 'x']]), depositShortfall: null })
+  assert.deepEqual((await run()).failedModels, ['model-a', 'model-b'])
+  assert.equal((await run()).message, 'model-a: no bank (and 1 more model(s))')
+
+  await recordRunHealth(dir, NONE)
+  assert.deepEqual([(await run()).ok, (await run()).message], [true, null])
+})
+
+test('a run that finds the data dir busy leaves the last outcome and its status alone', async () => {
+  const busy = new LockHeldError('/x/.run.lock', null)
+  await recordRunHealth(dir, { ...NONE, error: busy }, 5)
+  assert.equal((await run()).ok, true)
+  await recordRunHealth(dir, { ...NONE, error: new Error('broken') }, 10)
+  await recordRunHealth(dir, { ...NONE, error: busy }, 20)
+  assert.deepEqual([(await run()).kind, (await run()).at], ['failed', 20])
+  await recordFailedRunStatus(dir, 0, busy)
+  assert.equal(await readVerifierStatus(dir), null)
+})
+
+test('only what the operator can fix fails a run: not a seller\'s own failure, nor a model nobody sells', () => {
+  const failure = (agentId: string | null, code: string, reason: string, extra = {}) => ({
+    agentId, reason, outcomeReason: { code, summary: reason, ...extra } as never,
+  })
+  const problems = runAuditProblems([
+    { model: 'seller-down', results: [], failures: [failure('1', 'request_timeout', 'timed out')] },
+    { model: 'unsold', results: [], failures: [failure(null, 'audit_failed', 'no peers advertise it')] },
+    { model: 'ours', results: [], failures: [failure('1', 'policy_rejected', 'refused by our policy')] },
+  ])
+  assert.deepEqual([...problems.failedModels], [['ours', 'refused by our policy']])
+  assert.equal(problems.depositShortfall, null)
+})
+
+test('a run that stops before its status is written leaves a failed one, keeping an unfinished run\'s id', async () => {
+  await recordFailedRunStatus(dir, 1_000, new Error('buyer proxy is not connected'), 2_000)
+  const first = (await readVerifierStatus(dir))!
+  assert.deepEqual([first.state, first.message, first.epoch], ['failed', 'buyer proxy is not connected', 'unknown'])
+
+  // An interrupted run: the next run finds its checkpoints by this id.
+  await updateVerifierHealth(dir, () => ({ epoch: epochHealth(undefined, { epoch: '7', endsAt: 9_000 }) }))
+  const interrupted: VerifierStatusV1 = { ...first, state: 'running', runId: '0xrun', epoch: '7', completedAt: null, auditsCompleted: 3 }
+  await writeVerifierStatus(dir, interrupted)
+  await recordFailedRunStatus(dir, 3_000, new Error('no chain'), 4_000)
+  const kept = (await readVerifierStatus(dir))!
+  assert.deepEqual([kept.runId, kept.auditsCompleted, kept.state, kept.message], ['0xrun', 3, 'failed', 'no chain'])
+
+  // A finished one is another run: it is not marked failed.
+  await writeVerifierStatus(dir, { ...interrupted, state: 'completed' })
+  await recordFailedRunStatus(dir, 5_000, new Error('no chain'), 6_000)
+  assert.notEqual((await readVerifierStatus(dir))!.runId, '0xrun')
+
+  // So is one that finished with failed audits: its counts are not this run's.
+  await writeVerifierStatus(dir, { ...interrupted, state: 'failed', completedAt: new Date(1).toISOString() })
+  await writeVerifierRunManifest(dir, { version: 1, kind: 'antseed-verifier-run-manifest', runId: '0xrun', models: [] } as unknown as VerifierRunManifestV1)
+  await recordFailedRunStatus(dir, 5_000, new Error('no chain'), 6_000)
+  assert.deepEqual([(await readVerifierStatus(dir))!.runId === '0xrun', (await readVerifierStatus(dir))!.auditsCompleted], [false, 0])
+
+  // The run's own failed status stands.
+  const own: VerifierStatusV1 = { ...interrupted, state: 'failed', completedAt: new Date(8_000).toISOString(), message: 'own' }
+  await writeVerifierStatus(dir, own)
+  await recordFailedRunStatus(dir, 7_000, new Error('again'), 9_000)
+  assert.equal((await readVerifierStatus(dir))!.message, 'own')
+})
+
+test('submits: gas, stuck transactions, RPC errors and other failures', async () => {
+  await recordSubmitHealth(dir, { errors: [new Error('PINATA_JWT is required')], auditorAddress: '0xauditor', ethBalanceWei: 5n })
+  assert.deepEqual([(await submit()).kind, (await submit()).message, (await submit()).ethBalanceWei], ['failed', 'PINATA_JWT is required', '5'])
+
+  // Out of gas outranks another model's failure.
+  await recordSubmitHealth(dir, { errors: [new Error('x'), coded('cannot pay', 'INSUFFICIENT_FUNDS')] })
+  assert.equal((await submit()).kind, 'gas_out')
+
+  await recordSubmitHealth(dir, { errors: [], pendingTxCount: 2 })
+  await recordSubmitHealth(dir, { errors: [], pendingTxCount: 2 })
+  assert.deepEqual([(await submit()).kind, (await submit()).consecutiveStuckTicks, (await submit()).pendingTxCount], ['stuck_tx', 2, 2])
+
+  await recordSubmitHealth(dir, { errors: [new ChainUnreadableError('x')] })
+  await recordSubmitHealth(dir, { errors: [new Error('wrapped', { cause: coded('x', 'SERVER_ERROR') })] })
+  assert.deepEqual([(await submit()).kind, (await submit()).consecutiveRpcErrors, (await submit()).consecutiveStuckTicks], ['rpc_error', 2, 0])
+
+  // Another submit has the data dir: the last outcome stands.
+  await recordSubmitHealth(dir, { errors: [new Error('ignored')], skipped: true }, 99)
+  assert.deepEqual([(await submit()).kind, (await submit()).at], ['rpc_error', 99])
+
+  await recordSubmitHealth(dir, { errors: [] })
+  assert.deepEqual([(await submit()).ok, (await submit()).consecutiveRpcErrors], [true, 0])
+})
+
+test('lost results stay reported until this epoch\'s are sent or the epoch after is over', async () => {
+  const lost = { epoch: '4', summary: 'model-a: failed' }
+  const epoch = { epoch: '5', endsAt: 9_000 }
+  // The submit that finds them does not clear them, whatever else it does.
+  await recordSubmitHealth(dir, { errors: [], epoch, sent: true, unsentPreviousEpoch: lost })
+  assert.deepEqual((await submit()).unsentPreviousEpoch, lost)
+  await recordSubmitHealth(dir, { errors: [], epoch })
+  assert.deepEqual((await submit()).unsentPreviousEpoch, lost)
+  await recordSubmitHealth(dir, { errors: [], epoch, sent: true })
+  assert.equal((await submit()).unsentPreviousEpoch, null)
+
+  await recordSubmitHealth(dir, { errors: [], skipped: true, unsentPreviousEpoch: lost })
+  assert.deepEqual((await submit()).unsentPreviousEpoch, lost, 'a dry run is told only once too')
+  await recordSubmitHealth(dir, { errors: [], epoch: { epoch: '6', endsAt: 99_000 } })
+  assert.equal((await submit()).unsentPreviousEpoch, null)
+})
+
+test('what is known of an epoch is kept within it and dropped with it', () => {
+  const first = epochHealth(undefined, { epoch: '7', endsAt: 100, minConfirmationRemainingSec: 60 }, 1_000)
+  assert.deepEqual(first, { epoch: '7', endsAt: 100, unsubmittedModels: [], minConfirmationRemainingSec: 60, confirmationCheckedAt: 1_000 })
+  const submitted = epochHealth(first, { epoch: '7', endsAt: 100, unsubmittedModels: ['model-a'] }, 2_000)
+  assert.deepEqual(submitted, { ...first, unsubmittedModels: ['model-a'] })
+  assert.deepEqual(epochHealth(submitted, { epoch: '8', endsAt: 200 }, 3_000),
+    { epoch: '8', endsAt: 200, unsubmittedModels: [], minConfirmationRemainingSec: null, confirmationCheckedAt: null })
+})
+
+test('a step that crashed without recording anything counts as failed; one that recorded its outcome does not', async () => {
+  await recordStepExit(dir, 'run', 0, 10)
+  assert.equal(await readVerifierHealth(dir), null)
+  await recordStepExit(dir, 'run', 134, 10, 20)
+  assert.equal((await run()).kind, 'failed')
+  assert.match((await run()).message!, /verifier run exited with 134/)
+  await recordRunHealth(dir, NONE, 40)
+  await recordStepExit(dir, 'run', 1, 30, 50)
+  assert.equal((await run()).ok, true)
+  await recordSubmitHealth(dir, { errors: [], ethBalanceWei: 7n }, 60)
+  await recordStepExit(dir, 'submit', 1, 70, 80)
+  assert.equal((await submit()).kind, 'failed')
+  assert.equal(JSON.parse(await readFile(verifierHealthPath(dir), 'utf8')).version, 1)
+})
+
+test('concurrent writers keep each other\'s sections', async () => {
+  const watch = { pid: 1, intervalMs: 60_000, startedAt: 1, lastTickStartedAt: 1, lastTickFinishedAt: null, tickCount: 0 }
+  await Promise.all([
+    updateVerifierHealth(dir, () => ({ watch })),
+    updateVerifierHealth(dir, () => ({ epoch: epochHealth(undefined, { epoch: '7', endsAt: 100 }) })),
+    recordRunHealth(dir, NONE),
+    recordSubmitHealth(dir, { errors: [] }),
+  ])
+  const health = (await readVerifierHealth(dir))!
+  assert.deepEqual([health.watch?.pid, health.epoch?.epoch, health.run?.ok, health.submit?.ok], [1, '7', true, true])
+})
+
+test('a run that fails before it tries the lock leaves the active run\'s status and outcome alone', async () => {
+  await recordRunHealth(dir, NONE, 1)
+  const active = { state: 'running', runId: '0xactive', epoch: '7', completedAt: null } as VerifierStatusV1
+  await writeVerifierStatus(dir, active)
+  const lock = await acquirePidFileLock(join(dir, '.run.lock'))
+  const failRun = async () => {
+    const error = new Error('unknown model')
+    await recordFailedRunStatus(dir, 2, error)
+    await recordRunHealth(dir, { ...NONE, error }, 3)
+  }
+  await failRun()
+  assert.equal((await readVerifierStatus(dir))!.state, 'running')
+  assert.equal((await run()).ok, true)
+  await lock.release()
+  await failRun()
+  assert.equal((await readVerifierStatus(dir))!.state, 'failed')
+  assert.equal((await run()).kind, 'failed')
+})
+
+test('a submit with no run to send clears only an RPC error: any other failure stands', async () => {
+  const idle = { errors: [], idle: true, epoch: { epoch: '9', endsAt: 100 }, unsubmittedModels: [] }
+  await recordSubmitHealth(dir, { errors: [new Error('PINATA_JWT is required')], unsentPreviousEpoch: { epoch: '4', summary: 'x' } })
+  await recordSubmitHealth(dir, idle)
+  assert.deepEqual([(await submit()).ok, (await submit()).kind, (await submit()).message], [false, 'failed', 'PINATA_JWT is required'])
+  assert.equal((await submit()).unsentPreviousEpoch, null, 'the epoch after the lost one is over too')
+  assert.equal((await readVerifierHealth(dir))!.epoch!.epoch, '9')
+  await recordSubmitHealth(dir, { errors: [], pendingTxCount: 1 })
+  await recordSubmitHealth(dir, idle)
+  assert.deepEqual([(await submit()).kind, (await submit()).consecutiveStuckTicks], ['stuck_tx', 1])
+  await recordSubmitHealth(dir, { errors: [new ChainUnreadableError('x')] })
+  await recordSubmitHealth(dir, idle)
+  assert.deepEqual([(await submit()).ok, (await submit()).consecutiveRpcErrors], [true, 0])
+})
+
+test('a balance a submit did not read keeps the last one of the same wallet', async () => {
+  await recordSubmitHealth(dir, { errors: [], auditorAddress: '0xa', ethBalanceWei: 5n })
+  await recordSubmitHealth(dir, { errors: [new ChainUnreadableError('x')] })
+  assert.deepEqual([(await submit()).ethBalanceWei, (await submit()).auditorAddress], ['5', '0xa'])
+  await recordSubmitHealth(dir, { errors: [], auditorAddress: '0xb', ethBalanceWei: null })
+  assert.deepEqual([(await submit()).ethBalanceWei, (await submit()).auditorAddress], [null, '0xb'])
+})
+
+test('an epoch that is no number never stops a submit from being recorded', async () => {
+  await recordSubmitHealth(dir, { errors: [], unsentPreviousEpoch: { epoch: 'unknown', summary: 'x' } })
+  await recordSubmitHealth(dir, { errors: [new Error('broken')], epoch: { epoch: '9', endsAt: 100 } })
+  assert.equal((await submit()).kind, 'failed')
+})

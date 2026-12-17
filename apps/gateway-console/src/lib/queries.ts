@@ -194,6 +194,16 @@ export function useStatus() {
   return useQuery({ queryKey: qk.status, queryFn: api.settings.status, refetchInterval: 30_000 })
 }
 
+/** A workspace's alert setup (workspace admins); read again every minute while a verifier runs on the gateway's host. */
+export function useAlertsConfig(workspaceId: string, enabled = true) {
+  return useQuery({
+    queryKey: qk.alerts(workspaceId),
+    queryFn: () => api.alerts.get(workspaceId),
+    enabled,
+    refetchInterval: (query) => (query.state.data?.verifierAvailable ? 60_000 : false),
+  })
+}
+
 /** Antseed updates (org admins): polls fast while an update runs, so the console notices the restart. */
 export function useUpdate(enabled = true) {
   return useQuery({

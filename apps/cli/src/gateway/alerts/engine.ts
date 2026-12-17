@@ -2,7 +2,8 @@
  * The gateway's alerts. Each condition is an incident, kept in the store:
  * alerted once when it opens (and again every `repeatMinutes` while it stays
  * open, when set), with a recovery alert when it closes after one was sent.
- * Conditions are found by a poll (credits, spend limits, spend tracking) and
+ * Conditions are found by a poll (credits, spend limits, spend tracking, the
+ * verifier on this host) and
  * by the request path (a cap refusing a request, the buyer out of credits).
  * A failed delivery is retried a few times, unless its incident has closed,
  * opened again or been alerted again since, or its destination no longer takes
@@ -12,14 +13,16 @@ import { effectiveKeyLimits } from '../accounting.js'
 import { errorMessage } from '../errors.js'
 import { cappedPeriods, periodResetsAt, periodStart, type BudgetLevel, type BudgetLimits, type BudgetPeriod, type LimitBreach } from '../limits.js'
 import { decimalToUsdc } from '../money.js'
+import type { VerifierAlertSummary } from '../console-api/types.js'
 import type { SpendFeedState } from '../spend-feed.js'
 import type { AlertDestinationRecord, AlertEventGroup, AlertIncidentRecord, AlertSettingsRecord, ApiKeyRecord, BudgetScope, GatewayStore, WorkspaceRecord } from '../store.js'
 import type { AlertTransport } from './channels.js'
 import {
   balanceEmptyEvent, balanceLowEvent, balanceOkEvent, fundsUsdc, limitNearEvent, limitReachedEvent,
-  spendTrackingDownEvent, spendTrackingOkEvent, testEvent,
+  spendTrackingDownEvent, spendTrackingOkEvent, testEvent, verifierIssueEvent, verifierRecoveryEvent,
   type AlertEvent, type BalanceFacts, type LimitFacts,
 } from './events.js'
+import { checkVerifier, verifierSummary, VERIFIER_EPOCH_UNSENT, type VerifierCheck, type VerifierSnapshot } from './verifier.js'
 
 /** What the engine reads about a workspace wallet; USD amounts as the buyer's decimal strings. */
 export interface AlertWalletBalance {
@@ -40,6 +43,8 @@ export interface GatewayAlertsOptions {
   consoleUrl?: () => string | null
   /** Credits that close an out-of-credits incident in a workspace without a low-balance threshold (one request's hold). */
   emptyRecoveryUsdc: number
+  /** Reads the verifier on this host; null without one. */
+  verifier?: () => Promise<VerifierSnapshot | null>
   now?: () => number
   log?: (line: string) => void
   /** How often limits and spend tracking are checked. */
@@ -178,8 +183,21 @@ export class GatewayAlerts {
     return this._deliver(destination, testEvent(workspace, this._now()))
   }
 
+  /** The verifier on this host for the console, or null without one. */
+  async verifierSummary(): Promise<VerifierAlertSummary | null> {
+    try {
+      const snapshot = await this._options.verifier?.()
+      return snapshot ? verifierSummary(snapshot, this._now()) : null
+    } catch (error) {
+      this._log(`gateway alerts: could not read the verifier: ${errorMessage(error)}`)
+      return null
+    }
+  }
+
   private async _tick(): Promise<void> {
     const workspaces = this._store.listWorkspaces()
+    // Read at most once per pass, and only when a destination takes verifier alerts.
+    let verifier: Promise<VerifierSnapshot | null> | undefined
     await this._checkSpendTracking(workspaces)
     for (const workspace of workspaces) {
       if (this._stopped) return
@@ -189,6 +207,14 @@ export class GatewayAlerts {
       const groups = new Set(destinations.flatMap((destination) => destination.events))
       if (groups.has('limits')) await this._safely(() => this._checkLimits(workspace, settings))
       if (groups.has('balance')) await this._safely(() => this._checkBalance(workspace, settings))
+      if (groups.has('verifier') && this._options.verifier) {
+        const read = this._options.verifier
+        await this._safely(async () => {
+          const snapshot = await (verifier ??= read())
+          if (snapshot) await this._checkVerifier(workspace, checkVerifier(snapshot, this._now()))
+          else this._closeVerifier(workspace.id)
+        })
+      }
     }
   }
 
@@ -276,6 +302,31 @@ export class GatewayAlerts {
       return
     }
     await this._resolve(workspace, emptyOver ? [BALANCE_LOW, BALANCE_EMPTY] : [BALANCE_LOW], () => balanceOkEvent(workspace, facts, this._now()))
+  }
+
+  /** The host no longer has a verifier: whatever was open about it is over, and nothing recovered. */
+  private _closeVerifier(workspaceId: string): void {
+    for (const { incident } of this._store.listAlertIncidents(workspaceId)) {
+      if (incident.startsWith('verifier.')) this._close(workspaceId, incident)
+    }
+  }
+
+  private async _checkVerifier(workspace: WorkspaceRecord, { issues, superseded, recovered }: VerifierCheck): Promise<void> {
+    const consoleUrl = this._link('/alerts')
+    for (const issue of issues) {
+      // Lost results cannot be recovered, so they are never repeated.
+      if (issue.incident.startsWith(VERIFIER_EPOCH_UNSENT) && this._store.getAlertIncident(workspace.id, issue.incident)) continue
+      await this._raise(workspace, issue.incident, verifierIssueEvent(workspace, issue, consoleUrl, this._now()))
+    }
+    for (const incident of superseded) this._close(workspace.id, incident)
+    for (const { type, incidents } of recovered) {
+      await this._resolve(workspace, incidents, () => verifierRecoveryEvent(workspace, type, consoleUrl, this._now()))
+    }
+    // The epoch's results that were lost are no news once later ones reach the chain; nothing was recovered.
+    const open = new Set(issues.map((issue) => issue.incident))
+    for (const { incident } of this._store.listAlertIncidents(workspace.id)) {
+      if (incident.startsWith(VERIFIER_EPOCH_UNSENT) && !open.has(incident)) this._close(workspace.id, incident)
+    }
   }
 
   /** The wallet as the buyer reports it now; null when it is unread or stale. */

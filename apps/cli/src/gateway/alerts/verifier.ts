@@ -1,0 +1,215 @@
+/**
+ * The verifier on the gateway's host, as the gateway's alerts and console see it. Everything comes from
+ * the snapshot the verifier writes (`verifier/health.ts`) and whether its process is alive: the gateway
+ * makes no chain reads for it. A host where `antseed verifier watch` never ran has none.
+ */
+import { join } from 'node:path'
+import { formatEther } from 'ethers'
+import { readJsonIfExists } from '../../verifier/atomic-files.js'
+import { LOW_GAS_WEI, verifierEvidenceDir, verifierHealthPath, type VerifierHealthV1, type WatchHealth } from '../../verifier/health.js'
+import type { VerifierAlertSummary } from '../console-api/types.js'
+import { processExists } from '../process-exists.js'
+import type { VerifierIssue, VerifierRecoveryType } from './events.js'
+
+/** The data dir of a verifier that does not share the gateway's. */
+export const VERIFIER_DATA_DIR_ENV = 'ANTSEED_VERIFIER_DATA_DIR'
+
+/** The incident of one epoch's lost results: `verifier.epoch_unsent:<epoch>`. */
+export const VERIFIER_EPOCH_UNSENT = 'verifier.epoch_unsent:'
+
+const MINUTE = 60_000
+const HOUR_SECONDS = 3_600
+const IDLE_GRACE_MS = 5 * MINUTE
+/** A tick audits for a long time when sellers are slow. */
+const TICK_GRACE_MS = 90 * MINUTE
+const EPOCH_END_WARNING_SECONDS = 2 * HOUR_SECONDS
+const CONFIRMATION_WARNING_SECONDS = 3 * HOUR_SECONDS
+
+export interface VerifierSnapshot {
+  /** Null while a watch that writes no snapshot (an older CLI) runs. */
+  health: VerifierHealthV1 | null
+  /** Whether the process `health.watch` names exists. */
+  watchAlive: boolean
+}
+
+/** Config fields that are only set when the operator configured a verifier (absent in default gateway configs). */
+export interface VerifierReaderConfig {
+  evidenceDir?: string
+  referenceEndpoint?: unknown
+  keystore?: string
+  auditor?: string
+  upstreams?: Record<string, unknown>
+}
+
+function isVerifierConfigured(config: VerifierReaderConfig | undefined, verifierDataDir: string | undefined): boolean {
+  if (verifierDataDir) return true
+  if (!config) return false
+  return Boolean(
+    config.referenceEndpoint
+    || config.keystore?.trim()
+    || config.auditor?.trim()
+    || config.evidenceDir?.trim()
+    || (config.upstreams && Object.keys(config.upstreams).length > 0),
+  )
+}
+
+/** Reads the verifier on this host; null without one. A file that cannot be read throws, so it is not taken for none. */
+export function createVerifierReader(options: {
+  dataDir: string
+  config?: VerifierReaderConfig
+  env?: NodeJS.ProcessEnv
+  alive?: (pid: number) => boolean
+}): () => Promise<VerifierSnapshot | null> {
+  const verifierDataDir = (options.env ?? process.env)[VERIFIER_DATA_DIR_ENV]?.trim()
+  const configured = isVerifierConfigured(options.config, verifierDataDir)
+  const evidenceDir = verifierDataDir ? verifierEvidenceDir(undefined, verifierDataDir) : verifierEvidenceDir(options.config, options.dataDir)
+  const exists = options.alive ?? processExists
+  // Signal 0 to 0 or a negative id probes a process group.
+  const alive = (pid: unknown): boolean => Number.isInteger(pid) && Number(pid) > 0 && exists(Number(pid))
+  return async () => {
+    const file = await readJsonIfExists<VerifierHealthV1>(verifierHealthPath(evidenceDir))
+    const health = file?.version === 1 ? file : null
+    if (health?.watch) return { health, watchAlive: alive(health.watch.pid) }
+    const lock = await readJsonIfExists<{ pid?: unknown }>(join(evidenceDir, '.watch.lock')).catch(() => null)
+    if (alive(lock?.pid)) return { health, watchAlive: true }
+    return configured ? { health, watchAlive: false } : null
+  }
+}
+
+export interface VerifierCheck {
+  issues: VerifierIssue[]
+  /** Incidents another issue stands in for; closed without a recovery. */
+  superseded: string[]
+  /** What is known to be over. A condition the snapshot cannot tell is in neither list and stays as it is. */
+  recovered: Array<{ type: VerifierRecoveryType; incidents: string[] }>
+}
+
+/** Why `watch` counts as stopped, or null while it runs. */
+function stoppedReason(health: VerifierHealthV1, watch: WatchHealth, alive: boolean, now: number): string | null {
+  if (watch.once) return null
+  if (!alive) return 'The verifier watch process is gone, so nothing is audited or submitted.'
+  const ticking = watch.lastTickFinishedAt === null || watch.lastTickStartedAt > watch.lastTickFinishedAt
+  // Within a tick, each round of its run updates the snapshot.
+  const since = ticking ? Math.max(watch.lastTickStartedAt, health.updatedAt) : watch.lastTickFinishedAt!
+  if (now - since <= Math.max(2 * watch.intervalMs, ticking ? TICK_GRACE_MS : IDLE_GRACE_MS)) return null
+  return `The verifier watch process exists, but it has made no progress for ${Math.round((now - since) / MINUTE)} minutes.`
+}
+
+function sentence(text: string): string {
+  return /[.!?…]$/.test(text) ? text : `${text}.`
+}
+
+function duration(seconds: number): string {
+  const minutes = Math.max(1, Math.floor(seconds / 60))
+  return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`
+}
+
+export function checkVerifier({ health, watchAlive }: VerifierSnapshot, now: number): VerifierCheck {
+  const check: VerifierCheck = { issues: [], superseded: [], recovered: [] }
+  if (!health) return check
+  const { watch, epoch, run, submit } = health
+  const add = (issue: Omit<VerifierIssue, 'incident'> & { incident?: string }) => check.issues.push({ incident: issue.type, ...issue })
+  const over = (type: VerifierRecoveryType, ...incidents: string[]) => check.recovered.push({ type, incidents })
+
+  if (watch) {
+    const reason = stoppedReason(health, watch, watchAlive, now)
+    if (reason) {
+      add({
+        type: 'verifier.stopped', severity: 'critical', title: 'Verifier stopped',
+        message: `${reason} ${watchAlive ? 'Restart antseed verifier watch.' : 'Start antseed verifier watch again.'}`,
+        data: { last_tick_at: watch.lastTickFinishedAt === null ? null : new Date(watch.lastTickFinishedAt).toISOString() },
+      })
+    } else over('verifier.running', 'verifier.stopped')
+  }
+
+  if (run) {
+    const reason = sentence(run.message ?? 'The verifier recorded no reason')
+    if (run.kind === 'deposit_shortfall') {
+      add({
+        type: 'verifier.deposit_shortfall', severity: 'critical', title: 'Verifier buyer needs USDC',
+        message: `Audits stopped for lack of buyer deposits: ${reason}`, data: { reason: run.message },
+      })
+    } else if (run.ok) over('verifier.deposit_ok', 'verifier.deposit_shortfall')
+    if (run.kind === 'failed' || (run.kind === 'rpc_error' && run.consecutiveRpcErrors >= 2)) {
+      add({
+        type: 'verifier.run_failed', severity: 'critical',
+        title: run.failedModels.length > 0 ? `Verifier could not audit ${run.failedModels.length} model${run.failedModels.length === 1 ? '' : 's'}` : 'Verifier run failed',
+        message: reason, data: { reason: run.message, failed_models: run.failedModels },
+      })
+    } else if (run.ok) over('verifier.run_ok', 'verifier.run_failed')
+  }
+
+  if (submit) {
+    const reason = sentence(submit.message ?? 'The verifier recorded no reason')
+    const balance = /^\d+$/.test(submit.ethBalanceWei ?? '') ? BigInt(submit.ethBalanceWei!) : null
+    const gasData = { auditor_address: submit.auditorAddress, eth_balance: balance === null ? null : formatEther(balance) }
+    const wallet = submit.auditorAddress ? `the auditor wallet ${submit.auditorAddress}` : 'the auditor wallet'
+    if (submit.kind === 'gas_out') {
+      add({
+        type: 'verifier.gas_out', severity: 'critical', title: 'Auditor wallet is out of ETH',
+        message: `A submit failed because it cannot pay for gas. Send ETH on Base to ${wallet}.`, data: gasData,
+      })
+      check.superseded.push('verifier.gas_low')
+    } else if (balance !== null && balance < LOW_GAS_WEI) {
+      add({
+        type: 'verifier.gas_low', severity: 'warning', title: 'Auditor wallet is low on ETH',
+        message: `${formatEther(balance)} ETH left, below ${formatEther(LOW_GAS_WEI)} ETH. Send ETH on Base to ${wallet} so results can still be submitted.`,
+        data: gasData,
+      })
+      check.superseded.push('verifier.gas_out')
+    } else if (balance !== null) over('verifier.gas_ok', 'verifier.gas_low', 'verifier.gas_out')
+
+    if (submit.kind === 'failed' || (submit.kind === 'stuck_tx' && submit.consecutiveStuckTicks >= 2)
+      || (submit.kind === 'rpc_error' && submit.consecutiveRpcErrors >= 2)) {
+      add({
+        type: 'verifier.submit_failed', severity: 'critical',
+        title: submit.kind === 'stuck_tx' ? 'Verifier transaction is stuck' : 'Verifier submit failed',
+        message: reason.charAt(0).toUpperCase() + reason.slice(1), data: { reason: submit.message, pending_tx_count: submit.pendingTxCount },
+      })
+    } else if (submit.ok) over('verifier.submit_ok', 'verifier.submit_failed')
+
+    const lost = submit.unsentPreviousEpoch
+    if (lost) {
+      add({
+        type: 'verifier.submit_failed', incident: `${VERIFIER_EPOCH_UNSENT}${lost.epoch}`, severity: 'critical',
+        title: `Verifier results of epoch ${lost.epoch} were not all submitted`,
+        message: `The epoch ended first, so they may be lost: ${sentence(lost.summary)} Keep antseed verifier watch running through the end of an epoch.`,
+        data: { reason: lost.summary, unsent_epoch: lost.epoch },
+      })
+    }
+  }
+
+  if (epoch) {
+    const untilEnd = epoch.endsAt - Math.floor(now / 1_000)
+    const unsubmitted = untilEnd > 0 && untilEnd <= EPOCH_END_WARNING_SECONDS ? epoch.unsubmittedModels : []
+    const confirmation = epoch.minConfirmationRemainingSec === null ? 0
+      : epoch.minConfirmationRemainingSec - Math.floor((now - (epoch.confirmationCheckedAt ?? now)) / 1_000)
+    const confirming = untilEnd > 0 && confirmation > 0 && confirmation <= CONFIRMATION_WARNING_SECONDS
+    if (unsubmitted.length > 0 || confirming) {
+      add({
+        type: 'verifier.deadline_risk', severity: 'warning', title: 'Verifier deadline is close',
+        message: [
+          unsubmitted.length > 0 ? `Epoch ${epoch.epoch} ends in ${duration(untilEnd)} and ${unsubmitted.length} model(s) are not submitted: ${unsubmitted.join(', ')}.` : '',
+          confirming ? `A DIFF waits for this auditor’s confirmation, due in ${duration(confirmation)}.` : '',
+        ].filter(Boolean).join(' '),
+        data: {
+          epoch: epoch.epoch, epoch_ends_at: new Date(epoch.endsAt * 1_000).toISOString(), unsubmitted_models: unsubmitted,
+          confirmation_remaining_seconds: confirming ? confirmation : null,
+        },
+      })
+    } else over('verifier.deadline_ok', 'verifier.deadline_risk')
+  }
+  return check
+}
+
+export function verifierSummary(snapshot: VerifierSnapshot, now: number): VerifierAlertSummary {
+  const { issues } = checkVerifier(snapshot, now)
+  const notStarted = !snapshot.health?.watch && !snapshot.watchAlive
+  return {
+    running: !notStarted && !issues.some((issue) => issue.type === 'verifier.stopped'),
+    ...(notStarted ? { notStarted: true } : {}),
+    lastTickAt: snapshot.health?.watch?.lastTickFinishedAt ?? null,
+    epoch: snapshot.health?.epoch?.epoch ?? null,
+    issues: issues.map(({ type, severity, title, message }) => ({ code: type, severity, title, message })),
+  }
+}
