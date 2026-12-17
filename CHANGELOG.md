@@ -6,15 +6,45 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-12-16 — CLI 0.1.282, Desktop 0.2.114
+
+### Packages
+
+- `@antseed/cli@0.1.282`
+- `@antseed/gateway-console@0.1.43`
+
+### Desktop
+
+- `@antseed/desktop@0.2.114`
+
+### Fixed
+
+- Gateway console: when a workspace's authorized wallet is its own gateway-held wallet and that wallet is connected in the browser, it can now withdraw, claim ANTS rewards, close channels and transfer or remove the role there, instead of only from the CLI. Its Withdraw form warns that auto-sweep deposits the withdrawn USDC back and lets an organization admin turn auto-sweep off there, warning until the buyer has restarted with it off.
+
+## 2026-12-16 — CLI 0.1.281, Desktop 0.2.113
+
+### Packages
+
+- `@antseed/cli@0.1.281`
+
+### Desktop
+
+- `@antseed/desktop@0.2.113`
+
 ### Added
 
 - Website: the brand kit now includes the green-on-black ANTS token icon.
+- Website: the Antseed mark in brand green on a transparent background is available as `/brand/downloads/antseed-mark-green.svg` and `.png`.
 
 ### Changed
 
 - Website: the March 2026 blog post on private AI infrastructure no longer calls Antseed censorship-resistant, a claim Antseed does not make.
 - Website: the /apps FAQ answers "Is Antseed Gateway an OpenAI-compatible API gateway?", so the page body says what its description already says, with the API surface from the docs and card or USDC payment.
 - Website: the /coding hero and FAQ and the /agents lead and description say the best available price, replacing price superlatives the rules ban.
+
+### Fixed
+
+- Gateway: the low-credits alert counts a workspace's credits plus the USDC still in its wallet. Credits are capped at the wallet's credit limit, so after a large top-up the alert fired, and repeated, while most of the funds waited in the wallet to be swept in. Alerts now also report `funds_usd`, and `suggested_topup_usd` counts the wallet.
 
 ## 2026-12-12 — CLI 0.1.280, Node 0.2.205, Desktop 0.2.112
 
