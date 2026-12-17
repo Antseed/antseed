@@ -381,7 +381,7 @@ export async function prepareModelAudits(input: {
   config?: VerifierCLIConfig
   maxResultsPerSubmission?: number
   /**
-   * Flags the results of a model the auditor already has on-chain (see `resultsAlreadyOnChain`), one
+   * Flags the results of a model the auditor already has on-chain (`AlreadyOnChain`), one
    * per candidate. They are left out before the evidence is built, so the evidence lists exactly the
    * results sent; a model with nothing left is not prepared at all.
    */

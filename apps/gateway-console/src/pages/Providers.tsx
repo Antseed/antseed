@@ -42,7 +42,7 @@ function score(value: number | null): string {
 
 /**
  * The trust routing ranks a provider by: for a picked model, its trust for that model (cut to
- * 10% by a live DIFF verifier check); across all models, its trust score.
+ * 10% by a live DIFF model check); across all models, its trust score.
  */
 function providerTrust(peer: Peer, model: string): number | null {
   return offerTrust(peer.trustScore, model ? serviceFor(peer, model)?.modelCheck : undefined)

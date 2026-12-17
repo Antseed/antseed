@@ -500,15 +500,9 @@ export interface PaymentsCLIConfig {
     identityRegistryAddress?: string;
     /** Deployed AntseedEmissions contract address */
     emissionsContractAddress?: string;
-    /** Deployed AntseedKbfAudits contract address (the KBF source auditors submit to; holds the approved auditors) */
-    verificationContractAddress?: string;
-    /** AntseedVerificationResults address; discovered from the KBF contract when unset */
-    verificationResultsAddress?: string;
-    /** Deployment block of the KBF audits contract; floor for verifier event scans */
-    verificationDeployBlock?: number;
     /**
      * The V2 verification deployment (M005). The nine addresses are one deployment: setting any of them replaces the
-     * built-in set, so set all nine. Without them the verifier submits to the KBF audits contract above (M003).
+     * built-in set, so set all nine. Without them the verifier commands that read or write the chain refuse to run.
      */
     auditorRegistryAddress?: string;
     verificationRegistryAddress?: string;
@@ -535,7 +529,6 @@ export interface PaymentsCLIConfig {
     legacyEmissionsEscrowAddress?: string;
     washTradingRegistryAddress?: string;
     pointsPolicyRegistryAddress?: string;
-    verificationPointsPolicyAddress?: string;
     /** Explorer REST base for seller profiles in `antseed ants`; empty string disables the lookup. */
     explorerApiUrl?: string;
     /** Deployed AntseedDepositRelay contract address (gasless deposit sweeps) */

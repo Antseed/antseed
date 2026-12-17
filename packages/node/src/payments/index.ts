@@ -40,23 +40,7 @@ export type { StakingClientConfig } from './evm/staking-client.js';
 export { UsdcEthSwapClient, usdcEthSwapDeployment } from './evm/usdc-eth-swap-client.js';
 export type { UsdcEthSwapClientConfig } from './evm/usdc-eth-swap-client.js';
 
-// Verifier network client
-export {
-  VerifierClient,
-  serviceHash,
-  modelHash,
-  sortServiceResults,
-  verifierVerdict,
-  VERIFIER_VERDICT,
-  MAX_RESULTS_PER_MODEL_AUDIT,
-  MAX_AUDITOR_PROFILE_NAME_BYTES,
-  MAX_AUDITOR_PROFILE_URI_BYTES,
-  VERIFICATION_REWARDS_OFF,
-  validateAuditorProfile,
-} from './evm/verifier-client.js';
-export { VerificationResultsClient, VERIFICATION_RESULTS_ABI } from './evm/verification-results-client.js';
-export type { VerificationResultsClientConfig, AuditRewardSettings } from './evm/verification-results-client.js';
-// V2 verification contracts (M005): auditor and verification registries, rewards, epoch boundaries and the four modules
+// Verification contracts: shared helpers, auditor and verification registries, rewards, epoch boundaries and the four modules
 export * from './evm/verification/index.js';
 // The verifier's tokenizer pre-check: which probe text counts are compared on, and the input tokens a seller signed
 export { isSafeProbe, PROBE_GUARD_RANGES } from './evm/tokenizer-probe-guard.js';
@@ -73,20 +57,6 @@ export {
   resolveScanFromBlock,
 } from './evm/block-range.js';
 export type { BlockRangeOptions } from './evm/block-range.js';
-export type {
-  VerifierClientConfig,
-  ServiceResultInput,
-  SubmitModelAuditInput,
-  ServiceAuditedEvent,
-  ModelAuditedEvent,
-  AuditorSetEvent,
-  AuditorCredits,
-  AuditorProfile,
-  RequiredReports,
-  VerifierServiceStatus,
-  VerifierVerdict,
-  VerifierVerdictName,
-} from './evm/verifier-client.js';
 
 export {
   signSpendingAuth,

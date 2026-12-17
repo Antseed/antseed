@@ -1,10 +1,12 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { bytesToHex, hexToBytes, verifySignature, type PeerInfo, type TokenPricingUsdPerMillion } from '@antseed/node'
-import { decodeMetadata, encodeMetadata as encodePeerMetadata, encodeMetadataForSigning } from '@antseed/node/discovery'
+import { hexToBytes, verifySignature, type PeerInfo, type TokenPricingUsdPerMillion } from '@antseed/node'
+import { decodeMetadata, encodeMetadataForSigning } from '@antseed/node/discovery'
 import { serviceHash } from '@antseed/node/payments'
+import { signedMetadataHex } from '../../../proxy/signed-metadata.js'
 import type { AuditPriceCap } from '../../audit-price.js'
 import type { ModelUsageShare } from '../../usage-share.js'
+import { peerComparisonKey } from '../../utils.js'
 
 /**
  * The excessive-price check (billing bit 4, `CHECK_EXCESSIVE_PRICE`): a seller that advertises an audited or catalog
@@ -87,13 +89,8 @@ export function aboveCap(price: number, reference: number, bps: number): boolean
 /** The seller's signed offer for `service`, from its peer metadata; null without metadata or a price for it. */
 export function captureSignedOffer(peer: PeerInfo, service: string, pricing: TokenPricingUsdPerMillion, now = Date.now()): SignedOfferV1 | null {
   const metadata = peer.metadata
-  if (!metadata?.signature) return null
-  let signed: string
-  try {
-    signed = bytesToHex(encodePeerMetadata(metadata))
-  } catch {
-    return null
-  }
+  const signed = signedMetadataHex(metadata)
+  if (!metadata || signed === null) return null
   return { peerId: peer.peerId, service, pricing: { ...pricing }, signedMetadata: signed, metadataVersion: metadata.version, receivedAt: now }
 }
 
@@ -111,8 +108,7 @@ export function signedOfferProblem(offer: Pick<SignedOfferV1, 'peerId' | 'servic
   } catch (error) {
     return `its signed metadata does not decode (${error instanceof Error ? error.message : String(error)})`
   }
-  const bare = (peerId: string) => peerId.toLowerCase().replace(/^0x/, '')
-  if (bare(metadata.peerId) !== bare(offer.peerId)) return 'its signed metadata is another peer\'s'
+  if (peerComparisonKey(metadata.peerId) !== peerComparisonKey(offer.peerId)) return 'its signed metadata is another peer\'s'
   if (!metadata.signature) return 'its metadata is not signed'
   let signature: Uint8Array
   try {
@@ -329,19 +325,23 @@ export function captureCatalogOffers(
   return capture.size - before
 }
 
-/** The offers the given runs captured; a run without a file captured none. */
-export async function readCapturedOffers(evidenceDir: string, runIds: readonly string[]): Promise<CapturedOfferV1[]> {
+/** The offers the given runs captured; a run without a file captured none, and an unreadable file is warned about and skipped. */
+export async function readCapturedOffers(
+  evidenceDir: string,
+  runIds: readonly string[],
+  onWarn: (message: string) => void = (message) => console.warn(message),
+): Promise<CapturedOfferV1[]> {
   const out: CapturedOfferV1[] = []
   for (const runId of runIds) {
-    let raw: string
+    const path = capturedOffersPath(evidenceDir, runId)
     try {
-      raw = await readFile(capturedOffersPath(evidenceDir, runId), 'utf8')
-    } catch {
-      continue
+      const file = JSON.parse(await readFile(path, 'utf8')) as CapturedOffersFileV1
+      if (file.kind !== 'antseed-verifier-captured-offers' || !Array.isArray(file.offers)) continue
+      out.push(...file.offers)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+      onWarn(`Skipped the captured offers of run ${runId}: could not read ${path} (${error instanceof Error ? error.message : String(error)})`)
     }
-    const file = JSON.parse(raw) as CapturedOffersFileV1
-    if (file.kind !== 'antseed-verifier-captured-offers' || !Array.isArray(file.offers)) continue
-    out.push(...file.offers)
   }
   return out
 }

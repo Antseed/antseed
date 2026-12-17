@@ -85,7 +85,7 @@ describe('local contract layout', () => {
     assert.equal(contracts.registry, preset.registryContractAddress);
     assert.equal(contracts.usdc, preset.usdcContractAddress);
     assert.equal(contracts.freeUsage, preset.freeUsageContractAddress);
-    assert.equal(contracts.verification, preset.verificationContractAddress);
+    assert.equal(contracts.verification, localLayout('full').chain.verificationContractAddress);
     assert.equal(contracts.staking, preset.sellerRegistryAddress);
     assert.equal(contracts.legacyStaking, preset.stakingContractAddress);
     assert.equal(contracts.verificationPointsPolicy, localLayout('full').extra.verificationPointsPolicy);

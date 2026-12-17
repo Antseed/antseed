@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { Wallet, getAddress } from 'ethers'
 import { bytesToHex, identityFromPrivateKeyHex, signData, type PeerInfo } from '@antseed/node'
@@ -9,8 +12,8 @@ import { VerifierConfigSchema } from '../../config-schema.js'
 import type { VerifierModelCatalog } from '../../openrouter-catalog.js'
 import { settledVolume } from '../../usage-share.js'
 import {
-  aboveCap, captureCatalogOffers, DEFAULT_EXCESSIVE_PRICE_MIN_MODEL_VOLUME_USDC, DEFAULT_EXCESSIVE_PRICE_RATIO,
-  judgeExcessivePrice, OfferCapture, ratioBps, signedOfferProblem, type SignedOfferV1,
+  aboveCap, captureCatalogOffers, capturedOffersPath, DEFAULT_EXCESSIVE_PRICE_MIN_MODEL_VOLUME_USDC, DEFAULT_EXCESSIVE_PRICE_RATIO,
+  judgeExcessivePrice, OfferCapture, ratioBps, readCapturedOffers, signedOfferProblem, type CapturedOfferV1, type SignedOfferV1,
 } from './excessive-price.js'
 import { judgeCapturedOffers, sellerUsageShare } from './judge-epoch.js'
 import { signedOfferFixture } from './signed-offer.test-support.js'
@@ -254,6 +257,23 @@ test('captureCatalogOffers captures non-audited OpenRouter models from signed pe
   assert.equal(records[0]!.outcome, 'flag')
   assert.equal(records[0]!.model, 'gpt-5.4-pro')
   assert.match(records[0]!.reason, /input \$45 > \$30 × 1.2/)
+})
+
+test('a corrupt captured-offers file is skipped with a warning, and the other runs still count', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'captured-offers-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const captured: CapturedOfferV1 = { model: 'example-model', agentId: '7', offer: offer({ inputUsdPerMillion: 2, outputUsdPerMillion: 8 }), cap }
+  const valid = JSON.stringify({ version: 1, kind: 'antseed-verifier-captured-offers', runId: 'valid', epoch: '5', offers: [captured] })
+  await mkdir(dirname(capturedOffersPath(dir, 'valid')), { recursive: true })
+  await writeFile(capturedOffersPath(dir, 'truncated'), valid.slice(0, valid.length / 2))
+  await writeFile(capturedOffersPath(dir, 'null'), 'null')
+  await writeFile(capturedOffersPath(dir, 'valid'), valid)
+
+  const warnings: string[] = []
+  assert.deepEqual(await readCapturedOffers(dir, ['truncated', 'null', 'missing', 'valid'], (message) => warnings.push(message)), [captured])
+  assert.equal(warnings.length, 2, 'a run without a file is not worth a warning')
+  assert.match(warnings[0]!, /run truncated/)
+  assert.match(warnings[1]!, /run null/)
 })
 
 test('VerifierConfigSchema validates excessivePriceMinVolumeUsd', () => {

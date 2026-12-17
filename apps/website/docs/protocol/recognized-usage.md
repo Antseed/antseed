@@ -77,13 +77,13 @@ transform buyer and seller points before accounting records them. The historical
 wash-trading policy zeros both sides when the seller's finalized proven wash
 volume reaches 25% of its authenticated historical total. It does not block USDC
 settlement or starter positions, and it does not erase previously recorded points.
-The verification policy then scales both sides by the seller's model-verification
-results: +2% per verified service (up to +50%) and a penalty that grows with the square
-of the services marked DIFF, reaching zero points at five.
+The verification policy, once active, then scales both sides by the seller's verification
+results: a bonus for verified models and Full TEE, and cuts for services marked DIFF, billing
+faults and usage that comes mostly from captive buyers.
 
 See [Reward policies](/docs/reward-policies) for how policies compose, the
 wash-trading rule, how SP1 proofs are anchored to Base history, and the
-verification bonus and penalty.
+verification bonuses and cuts.
 
 ## Emissions and destinations
 
@@ -152,7 +152,7 @@ and `dynamicUsageConfigAt(epoch)` on the reward contracts.
 
 ### Destinations
 
-USDC protocol fees go to the protocol reserve configured in AntseedRegistry. Team emissions go to the registry's team wallet, reserve emissions to the emissions reserve, and the verification allocation to its controller, the verification results layer, which pays auditors by credits (see [Model verification](/docs/model-verification)); what its auditors never claim stays unminted and is not swept into a remainder. See [Contract addresses](/docs/contracts) for the protocol reserve. For pre-migration claims and reserve and team flushes, see [Legacy emissions](/docs/legacy-emissions#escrow-and-flushes).
+USDC protocol fees go to the protocol reserve configured in AntseedRegistry. Team emissions go to the registry's team wallet, reserve emissions to the emissions reserve, and the verification allocation to its controller, `AntseedVerificationRewards`, which pays auditors by credits (see [Auditor rewards](/docs/model-verification#auditor-rewards)). See [Contract addresses](/docs/contracts) for the protocol reserve. For pre-migration claims and reserve and team flushes, see [Legacy emissions](/docs/legacy-emissions#escrow-and-flushes).
 
 ### Unallocated emissions and burns
 
@@ -176,7 +176,7 @@ to the emissions reserve. If the remainder is only 100 ANTS, all 100 is burned;
 
 Settlement is explicit: after the epoch ends, anyone can call
 `settleEpochRemainder(epoch)` on each seller-pool or usage reward controller with a
-remainder (the verification results layer has no remainder settlement). An epoch
+remainder. `AntseedVerificationRewards` has the same call, open once the epoch is claimable. An epoch
 ending does not itself execute a burn transaction. The gate's
 `epochBurnedAmount(epoch)` records the emission amount burned for that epoch;
 remainder-settlement events report both the burned and reserve amounts.

@@ -32,7 +32,9 @@ import {
   decodeHttpRequest,
   decodeHttpResponse,
   isRequestFreeByPrice,
+  isServiceHealthFailing,
   resolveAdvertisedSessionPricing,
+  selectLowestPricedNetworkServiceOffer,
   trustScore,
   type PeerInfo,
   type SerializedHttpRequest,
@@ -50,11 +52,10 @@ import { AuditNotStarted, type MethodScreen, type SellerAudit, type SellerAuditS
 import { asSuppression, needsSellerDiscovery, referenceDiscoveryStrategy, requestApiOf, requestCarries, resolveThinking, type ThinkingSetting } from './audit-thinking.js'
 import { settleAuditVerdict } from './close-call.js'
 import { parsePersistedPeers } from '../proxy/buyer-proxy.js'
-import { detectRequestServiceApiProtocol } from '@antseed/api-adapter'
-import { findAdvertisedServiceProtocols, resolvePeerRoutePlan } from '../proxy/routing.js'
+import { detectRequestServiceApiProtocol, type ServiceApiProtocol } from '@antseed/api-adapter'
+import { findAdvertisedServiceOffer, findAdvertisedServiceProtocols, findExactAdvertisedServiceOffer, resolvePeerRoutePlan, type PeerProtocolRoutePlan } from '../proxy/routing.js'
 import { BILLING_NATIVE_PROTOCOLS, billingPathOf, chooseBillingVariant } from './methods/billing/billing-prompts.js'
-import { keepsCarriedBillingRecord, nativeBillingWork } from './methods/billing/method.js'
-export { nativeBillingWork }
+import { keepsCarriedBillingRecord } from './methods/billing/method.js'
 import { createIdleBudgetTracker, type IdleBudgetTracker } from './methods/shared/seller-clock.js'
 import { auditPriceRejection, type AuditPriceCap } from './audit-price.js'
 import { kbfAuditBatches } from './kbf-batching.js'
@@ -262,8 +263,6 @@ export interface BuyerProxySnapshot {
   peers: PeerInfo[]
   /** The limits the running buyer enforces; null when it did not record them (an older build). */
   settings?: RunningBuyerSettings | null
-  /** Whether the running buyer's `/_antseed/status` endpoint reports native-only routing support. */
-  nativeProtocolOnly?: boolean
 }
 
 /**
@@ -541,13 +540,6 @@ export interface VerificationTargetPolicy {
    */
   observeOffer?: (peer: PeerInfo, service: string, offer: TokenPricingUsdPerMillion) => void
   /**
-   * Whether the running buyer supports `x-antseed-native-protocol-only`. When explicitly provided (every `run.ts`
-   * caller passes a boolean derived from the run's once-per-run capability probe), the native billing price gate
-   * runs only when `nativeBillingWork(billingEnabled, buyerSupportsNativeOnly)` is true; when omitted in direct
-   * unit-level policy calls, `billingEnabled !== false` governs. The Chat price gate is always unconditional.
-   */
-  buyerSupportsNativeOnly?: boolean
-  /**
    * What the attempt sends; `full` when left unset. A question-only `extension` or a `no-billing` repair that already
    * retains a kept billing record sends no billing probe, so its native offer is not read either, while the offer its
    * questions are asked on is held to the cap as always.
@@ -555,39 +547,7 @@ export interface VerificationTargetPolicy {
   work?: VerificationTargetWork
 }
 
-/**
- * Probes the running buyer's `/_antseed/status` endpoint to verify it honours
- * `x-antseed-native-protocol-only` on pinned billing requests. Returns false when
- * the capability flag is absent, false, or the status endpoint cannot be read.
- */
-export async function buyerSupportsNativeProtocolOnly(
-  baseUrl: string,
-  options: { fetchFn?: typeof fetch; timeoutMs?: number } = {},
-): Promise<boolean> {
-  const fetchFn = options.fetchFn ?? fetch
-  const timeoutMs = options.timeoutMs ?? 2_000
-  try {
-    const response = await fetchFn(`${baseUrl.replace(/\/+$/, '')}/_antseed/status`, {
-      method: 'GET',
-      signal: AbortSignal.timeout(timeoutMs),
-    })
-    if (!response.ok) return false
-    const body = await response.json() as { nativeProtocolOnly?: unknown } | null
-    return body?.nativeProtocolOnly === true
-  } catch {
-    return false
-  }
-}
-
-export async function loadBuyerProxySnapshot(
-  dataDir: string,
-  options?: {
-    fetchFn?: typeof fetch
-    statusTimeoutMs?: number
-    probeNativeProtocolOnly?: boolean
-    reuseCapabilityFrom?: Pick<BuyerProxySnapshot, 'pid' | 'baseUrl' | 'nativeProtocolOnly'>
-  },
-): Promise<BuyerProxySnapshot> {
+export async function loadBuyerProxySnapshot(dataDir: string): Promise<BuyerProxySnapshot> {
   const statePath = join(dataDir, 'buyer.state.json')
   let parsed: {
     state?: unknown
@@ -613,28 +573,12 @@ export async function loadBuyerProxySnapshot(
   }
   const peers = parsePersistedPeers(parsed)
   if (peers.length === 0) throw new Error('buyer proxy has no live discovered peers')
-  const pid = Number(parsed.pid)
-  const baseUrl = `http://127.0.0.1:${String(parsed.port)}`
-  const reused = options?.reuseCapabilityFrom
-  const canReuseCapability = reused !== undefined
-    && reused.nativeProtocolOnly !== undefined
-    && reused.pid === pid
-    && reused.baseUrl === baseUrl
-  const nativeProtocolOnly = options?.probeNativeProtocolOnly === false
-    ? undefined
-    : canReuseCapability
-      ? reused.nativeProtocolOnly
-      : await buyerSupportsNativeProtocolOnly(baseUrl, {
-        ...(options?.fetchFn ? { fetchFn: options.fetchFn } : {}),
-        ...(options?.statusTimeoutMs !== undefined ? { timeoutMs: options.statusTimeoutMs } : {}),
-      })
   return {
-    baseUrl,
+    baseUrl: `http://127.0.0.1:${String(parsed.port)}`,
     statePath,
-    pid,
+    pid: Number(parsed.pid),
     peers,
     settings: parseRunningBuyerSettings(parsed.settings),
-    ...(nativeProtocolOnly !== undefined ? { nativeProtocolOnly } : {}),
   }
 }
 
@@ -714,9 +658,8 @@ function rejectAdvertisedPrice(
 
 /**
  * Price gate for pinned native billing probes (the billing check and its witnesses):
- * resolves the exact native offer the buyer proxy dispatches via `resolvePeerRoutePlan`
- * with `nativeProtocolOnly: true` and holds it to the audit cap. When `witnessOnly` is
- * true, a peer announcing protocols without a resolvable native route is refused; minimal
+ * resolves the native offer the probes name their provider for (`planNativeBillingRoute`)
+ * and holds it to the audit cap. When `witnessOnly` is true, a peer announcing protocols without a resolvable native route is refused; minimal
  * protocol-less fixtures fall back to their advertised offer.
  */
 function checkNativeBillingRoutePriceGate(
@@ -744,7 +687,7 @@ function checkNativeBillingRoutePriceGate(
     return null
   }
   if (!witnessOnly) return null
-  if (plan?.serviceId || protocols.length > 0) {
+  if (!plan || plan.serviceId || protocols.length > 0) {
     return {
       eligible: false,
       code: 'policy_rejected',
@@ -782,12 +725,9 @@ export function classifyVerificationTarget(
 
   // The billing check probes the seller in its own API, on the offer that route is dispatched to: the audit pays that
   // offer's price, so it is held to the same cap, and an invalid one is refused as the buyer refuses it. When billing
-  // cannot run (toggle off or buyer without native-only routing support), on a question-only extension, or on a repair
-  // retaining a kept billing record, that offer is never paid, so it is not read.
-  const nativeBillingRuns = policy.buyerSupportsNativeOnly === undefined
-    ? policy.billingEnabled !== false
-    : nativeBillingWork(policy.billingEnabled, policy.buyerSupportsNativeOnly)
-  if (nativeBillingRuns && policy.work !== 'extension' && policy.work !== 'no-billing') {
+  // is off, on a question-only extension, or on a repair retaining a kept billing record, that offer is never paid, so
+  // it is not read.
+  if (policy.billingEnabled !== false && policy.work !== 'extension' && policy.work !== 'no-billing') {
     const nativeRejection = checkNativeBillingRoutePriceGate(peer, shared.service, shared.matchedService, policy, false)
     if (nativeRejection) return nativeRejection
   }
@@ -870,6 +810,19 @@ export function classifyScheduledTarget(
     ?? classifyVerificationTargetServices(peer, fullServices(), { ...policy, work: 'full' })
 }
 
+/** One seller of a crowd: the service it is asked for and, when it announces any, the APIs it advertises for it. */
+export type AuditableSeller = TokenizerPrecheckSeller & {
+  protocols?: string[]
+  /** On the billing route, the provider its probes name (`planNativeBillingRoute`). */
+  provider?: string
+}
+
+function auditableSeller(peer: PeerInfo, service: string, route: 'chat' | 'billing'): AuditableSeller {
+  const protocols = preferredBillingProtocols(peer, service)
+  const provider = route === 'billing' ? planNativeBillingRoute(peer, service, protocols)?.provider : undefined
+  return { peerId: peer.peerId, service, ...(protocols.length > 0 ? { protocols } : {}), ...(provider ? { provider } : {}) }
+}
+
 /**
  * The model's sellers this run would ask on one route, the crowd of the tests that ask a model's other sellers: every
  * peer the buyer sees that it would audit for the model under the model's own service names, whether or not this run
@@ -886,8 +839,8 @@ export function auditableSellers(
   services: readonly string[],
   policy: VerificationTargetPolicy,
   route: 'chat' | 'billing' = 'chat',
-): Array<TokenizerPrecheckSeller & { protocols?: string[] }> {
-  const sellers = new Map<string, TokenizerPrecheckSeller & { protocols?: string[] }>()
+): AuditableSeller[] {
+  const sellers = new Map<string, AuditableSeller>()
   const chatPolicy: VerificationTargetPolicy = { ...policy, billingEnabled: false }
   for (const peer of peers) {
     const key = peerComparisonKey(peer.peerId)
@@ -896,9 +849,7 @@ export function auditableSellers(
       ? classifyPeerServices(peer, services, (service) => classifyBillingWitness(peer, service, policy))
       : classifyVerificationTargetServices(peer, services, chatPolicy)
     if (!eligibility.eligible) continue
-    // The APIs it advertises for the service: a test that asks it in its own API reads them (the billing check's crowd).
-    const protocols = preferredBillingProtocols(peer, eligibility.service)
-    sellers.set(key, { peerId: peer.peerId, service: eligibility.service, ...(protocols.length > 0 ? { protocols } : {}) })
+    sellers.set(key, auditableSeller(peer, eligibility.service, route))
   }
   return [...sellers.values()]
 }
@@ -914,11 +865,11 @@ export function auditableSellerOffers(
   services: readonly string[],
   policy: VerificationTargetPolicy,
   route: 'chat' | 'billing' = 'chat',
-): Array<TokenizerPrecheckSeller & { protocols?: string[] }> {
+): AuditableSeller[] {
   const names = services
     .map((service) => service.trim().toLowerCase())
     .filter((service, index, all) => service.length > 0 && all.indexOf(service) === index)
-  const offers: Array<TokenizerPrecheckSeller & { protocols?: string[] }> = []
+  const offers: AuditableSeller[] = []
   const seen = new Set<string>()
   const chatPolicy: VerificationTargetPolicy = { ...policy, billingEnabled: false }
   const classify = (peer: PeerInfo, service: string): TargetEligibility => (
@@ -937,8 +888,7 @@ export function auditableSellerOffers(
       const offerKey = `${peerKey}\u0000${eligibility.service.trim().toLowerCase()}`
       if (seen.has(offerKey)) continue
       seen.add(offerKey)
-      const protocols = preferredBillingProtocols(peer, eligibility.service)
-      offers.push({ peerId: peer.peerId, service: eligibility.service, ...(protocols.length > 0 ? { protocols } : {}) })
+      offers.push(auditableSeller(peer, eligibility.service, route))
     }
   }
   return offers
@@ -1055,12 +1005,16 @@ function currentServiceNames(model: string): string[] {
  * The APIs a seller advertises for a service, as a test that asks it in its own API chooses from them: those of its
  * healthy offers when one of them speaks an API the billing check probes natively, so a failing offer of the same model
  * never displaces a healthy one; otherwise every offer's, failing ones included, since a failing offer is better than none.
+ * An API the billing check cannot reach untranslated (`planNativeRoute`) is left out, so it probes one it can.
  */
 function preferredBillingProtocols(peer: PeerInfo, service: string): string[] {
-  const healthy = findAdvertisedServiceProtocols([peer], service, false)
   const native: readonly string[] = BILLING_NATIVE_PROTOCOLS
-  if (healthy.some((protocol) => native.includes(protocol))) return healthy
-  return findAdvertisedServiceProtocols([peer], service, true)
+  const healthy = findAdvertisedServiceProtocols([peer], service, false)
+  const advertised = healthy.some((protocol) => native.includes(protocol))
+    ? healthy
+    : findAdvertisedServiceProtocols([peer], service, true)
+  return advertised.filter((protocol) => !native.includes(protocol)
+    || planNativeRoute(peer, protocol as ServiceApiProtocol, service) !== null)
 }
 
 /** Own-property lookup on an optional record, never reading prototype keys. */
@@ -1202,21 +1156,46 @@ function resolvePlannedChatOffer(peer: PeerInfo, service: string, matchedService
   return resolveAdvertisedOffer(peer, matchedService)
 }
 
-/** Plans the native route the buyer proxy dispatches for a pinned native-only billing probe. */
+/**
+ * The route of a pinned billing probe that names its provider: the seller's best provider that speaks the probe's API
+ * natively. Each provider is planned alone, as the buyer proxy plans a request naming it, and one the proxy would
+ * translate for is left out. Of the rest a healthy offer goes before a failing one, then the proxy's own price order
+ * decides (the cheapest valid price, else the first). Null when the probe cannot reach the seller untranslated.
+ */
+function planNativeRoute(peer: PeerInfo, protocol: ServiceApiProtocol, service: string): PeerProtocolRoutePlan | null {
+  const providers = [...new Set(peer.providers.map((provider) => provider.trim().toLowerCase()).filter(Boolean))]
+  const plans = providers.flatMap((provider) => {
+    const plan = resolvePeerRoutePlan(peer, protocol, service, provider, { serviceFilterMode: 'lenient' })
+    return plan && !plan.selection?.requiresTransform ? [plan] : []
+  })
+  const listed = plans.flatMap((plan) => {
+    const offer = plan.serviceId ? findExactAdvertisedServiceOffer(peer, plan.provider, plan.serviceId, true) : null
+    return offer ? [{ plan, offer }] : []
+  })
+  if (listed.length > 0) {
+    const healthy = listed.filter(({ offer }) => !isServiceHealthFailing(offer.health))
+    const pool = healthy.length > 0 ? healthy : listed
+    const best = selectLowestPricedNetworkServiceOffer(pool.map(({ offer }) => offer))
+    return pool.find(({ offer }) => offer === best)?.plan ?? null
+  }
+  // A plan without a listed service only guesses from the provider's APIs: never for a service another provider lists.
+  return providers.some((provider) => findAdvertisedServiceOffer(peer, provider, service, true) !== null) ? null : plans[0] ?? null
+}
+
+/** The native route of the billing check's probes, in the API the check chooses from `protocols`. */
 function planNativeBillingRoute(
   peer: PeerInfo,
   service: string,
   protocols: readonly string[] = preferredBillingProtocols(peer, service),
-) {
+): PeerProtocolRoutePlan | null {
   const variant = chooseBillingVariant({ protocols, model: service })
   const protocol = detectRequestServiceApiProtocol({ path: billingPathOf(variant), headers: {} })
-  if (protocol === null) return null
-  return resolvePeerRoutePlan(peer, protocol, service, null, { serviceFilterMode: 'lenient', nativeProtocolOnly: true })
+  return protocol === null ? null : planNativeRoute(peer, protocol, service)
 }
 
 /**
- * The route and offer the billing check's probes are dispatched to: the provider and service the buyer proxy plans for
- * a pinned, native-only request in the API the check chooses for the seller, read from the path the probes are sent
+ * The route and offer the billing check's probes are dispatched to: the provider they name and the service the buyer
+ * proxy plans there, in the API the check chooses for the seller, read from the path the probes are sent
  * on, together with that route's exact provider offer (null when no native route for an advertised service is planned).
  * `protocols` are the APIs the seller advertises for the service, when already read.
  */
@@ -1236,17 +1215,23 @@ function resolveNativeBillingOffer(
 
 /**
  * The APIs a seller advertises for a service (`preferredBillingProtocols`) and the valid advertised prices of the offer
- * its native billing probes are dispatched to, as a test that probes the seller in its own API reads them
- * (`SellerAuditStart.seller`). Each is left out when the seller announces none, and the prices when that offer's are
- * invalid, rather than read from another provider.
+ * its native billing probes are dispatched to, with the provider they name, as a test that probes the seller in its own
+ * API reads them (`SellerAuditStart.seller`). The APIs are left out when the seller announces none, and the prices when
+ * that offer's are invalid, rather than read from another provider. `provider` is null when no provider speaks the
+ * probes' API natively.
  */
-export function sellerOfferTerms(peer: PeerInfo, service: string): { protocols?: string[]; pricing?: TokenPricingUsdPerMillion } {
+export function sellerOfferTerms(
+  peer: PeerInfo,
+  service: string,
+): { protocols?: string[]; pricing?: TokenPricingUsdPerMillion; provider: string | null } {
   const protocols = preferredBillingProtocols(peer, service)
-  const offer = resolveNativeBillingOffer(peer, service, protocols).offer
+  const native = resolveNativeBillingOffer(peer, service, protocols)
+  const offer = native.offer
     ?? resolvePlannedChatOffer(peer, service, service.trim().toLowerCase())
   return {
     ...(protocols.length > 0 ? { protocols } : {}),
     ...(offer?.kind === 'valid' ? { pricing: { ...offer.offer } } : {}),
+    provider: native.plan?.provider ?? null,
   }
 }
 

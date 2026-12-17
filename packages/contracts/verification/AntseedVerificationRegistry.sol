@@ -23,7 +23,8 @@ import { IVerificationModule, VerificationEffects } from "../interfaces/IVerific
 ///         Seller caps and buyer caps multiply separately; seller and buyer bonuses add up
 ///         separately, each to `maxTotalBonusBps`; an allowed fault turns every bonus off. The seller
 ///         gets `sellerCap * (1 + sellerBonus)` and the buyer `buyerCap * (1 + buyerBonus)`. Anyone
-///         may clear a slot's mark once its module's live effect is neutral again (`pruneInactive`).
+///         may clear a slot's mark once its module's live effect is neutral again and no unexpired
+///         verdict is behind it (`pruneInactive`).
 ///
 ///         Audit window: by default (no grace) epoch `e` is audited only during `e` and is final
 ///         (`claimableAt`) from the first second of `e + 1`, after which no module records anything
@@ -260,8 +261,9 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
         return _agentActiveMask[agentId];
     }
 
-    /// @notice Sets `agentId`'s active bit for `slotIdx` when the slot's module has a live effect on
-    ///         it, for agents a module marked before it moved slots. Anyone may call it.
+    /// @notice Sets `agentId`'s active bit for `slotIdx` when the slot's module has a live effect or
+    ///         an unexpired verdict (`FLAG_LIVE`) on it, for agents a module marked before it moved
+    ///         slots. Anyone may call it.
     function syncActive(uint8 slotIdx, uint256 agentId) external returns (bool marked) {
         address module = _usedSlot(slotIdx).module;
         (bool ok, uint256[5] memory e) = _liveEffect(module, agentId, GasMode.VIEW);
@@ -276,8 +278,10 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
     }
 
     /// @notice Clears `agentId`'s active bit for `slotIdx` once the slot is empty or its module's live
-    ///         effect is neutral, so settlements stop calling it. Anyone may call it. The module call
-    ///         gets its full stipend (or this reverts), and a module that fails keeps its bit.
+    ///         effect is neutral, so settlements stop calling it. Anyone may call it. A module that
+    ///         reports `FLAG_LIVE` keeps its bit, so an unexpired verdict counts at once when its bonus
+    ///         is raised from 0. The module call gets its full stipend (or this reverts), and a module
+    ///         that fails keeps its bit.
     function pruneInactive(uint8 slotIdx, uint256 agentId) external returns (bool pruned) {
         if (slotIdx >= MAX_MODULES) revert InvalidSlot();
         uint16 bit = uint16(1) << slotIdx;
@@ -410,8 +414,10 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, Ownable2St
         ok = success && size >= EFFECT_BYTES;
     }
 
+    /// @dev Whether the active bit may go: no cap, bonus or fault, and no unexpired verdict either.
     function _isNeutral(uint256[5] memory e) private pure returns (bool) {
-        return e[0] >= BPS && e[1] >= BPS && e[2] == 0 && e[3] == 0 && e[4] & VerificationEffects.FLAG_FAULT == 0;
+        return e[0] >= BPS && e[1] >= BPS && e[2] == 0 && e[3] == 0
+            && e[4] & (VerificationEffects.FLAG_FAULT | VerificationEffects.FLAG_LIVE) == 0;
     }
 
     /// @dev Enforces `buyer <= seller` so no combination of module guardrails or asymmetric penalty

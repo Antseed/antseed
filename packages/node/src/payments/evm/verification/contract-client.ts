@@ -150,7 +150,7 @@ export abstract class VerificationContractClient extends BaseEvmClient {
       from,
       to,
       (start, end) => contract.queryFilter(factory(...filter) as ContractEventName, start, end),
-      { chunkBlocks: this._logQueryChunkBlocks, openEnded },
+      { chunkBlocks: this._logQueryChunkBlocks, openEnded, resolveLatestBlock: () => this._provider.getBlockNumber() },
     );
     return logs
       .filter((log): log is EventLog => log instanceof EventLog)

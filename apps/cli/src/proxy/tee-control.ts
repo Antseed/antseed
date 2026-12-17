@@ -8,6 +8,19 @@ export interface TeeCheckOptions {
   minCheckedAtMs?: number
 }
 
+/** The body of a check request, or why it is refused: exactly a `peerId` and an optional `minCheckedAtMs`. */
+function parseCheckRequest(body: unknown): { peerId: string; options?: TeeCheckOptions } | { error: string } {
+  const { peerId, minCheckedAtMs, ...unknownKeys } = (body ?? {}) as Record<string, unknown>
+  if (typeof peerId !== 'string' || !/^(?:0x)?[a-f0-9]{40}$/i.test(peerId) || Object.keys(unknownKeys).length > 0) {
+    return { error: 'A known seller peerId is required' }
+  }
+  if (minCheckedAtMs === undefined) return { peerId }
+  if (typeof minCheckedAtMs !== 'number' || !Number.isSafeInteger(minCheckedAtMs) || minCheckedAtMs < 0) {
+    return { error: 'minCheckedAtMs must be a non-negative integer' }
+  }
+  return { peerId, options: { minCheckedAtMs } }
+}
+
 export class TeeControl {
   private readonly token = randomBytes(32).toString('hex')
   private file: string | undefined
@@ -82,23 +95,12 @@ export class TeeControl {
           chunks.push(bytes)
         }
       } finally { clearTimeout(timer) }
-      const body: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-      const keys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : null
-      if (!keys || !keys.includes('peerId') || keys.some((key) => key !== 'peerId' && key !== 'minCheckedAtMs')) {
-        reply(400, { error: 'A known seller peerId is required' })
+      const parsed = parseCheckRequest(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+      if ('error' in parsed) {
+        reply(400, { error: parsed.error })
         return
       }
-      const parsed = body as { peerId?: unknown; minCheckedAtMs?: unknown }
-      if (typeof parsed.peerId !== 'string' || !/^(?:0x)?[a-f0-9]{40}$/i.test(parsed.peerId)) {
-        reply(400, { error: 'A known seller peerId is required' })
-        return
-      }
-      if (parsed.minCheckedAtMs !== undefined
-        && (typeof parsed.minCheckedAtMs !== 'number' || !Number.isSafeInteger(parsed.minCheckedAtMs) || parsed.minCheckedAtMs < 0)) {
-        reply(400, { error: 'minCheckedAtMs must be a non-negative integer' })
-        return
-      }
-      await check(parsed.peerId, parsed.minCheckedAtMs !== undefined ? { minCheckedAtMs: parsed.minCheckedAtMs } : undefined)
+      await check(parsed.peerId, parsed.options)
       reply(200, snapshot())
     } catch (error) {
       reply(400, { error: error instanceof Error ? error.message : 'Verification unavailable' })

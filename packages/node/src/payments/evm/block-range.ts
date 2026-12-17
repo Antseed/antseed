@@ -20,6 +20,13 @@ export interface BlockRangeOptions {
    */
   openEnded?: boolean;
   /**
+   * Reads the current head block, for an `openEnded` scan. The head moves on
+   * during a long scan, so the final `'latest'` window can span more blocks than
+   * the RPC allows; the scan then extends `toBlock` to this head and pages the
+   * new blocks too. Without it, such a scan ends at the `toBlock` it was given.
+   */
+  resolveLatestBlock?: () => Promise<number>;
+  /**
    * Maximum number of windows in flight at once after the first window calibrates
    * the RPC's accepted width (default 1 = sequential). Results are still passed to
    * `onChunk` / concatenated in strict ascending block order.
@@ -133,6 +140,19 @@ function narrowerWindow(error: unknown, width: number): number | null {
   return hint !== undefined && hint < width ? hint : Math.max(1, Math.floor(width / 2));
 }
 
+/** How often one open-ended scan re-reads the head, so a fast chain cannot keep it going forever. */
+const MAX_HEAD_REFRESHES = 5;
+
+/** The current head, or undefined when the caller gave no resolver or it failed. */
+async function readHead(options: BlockRangeOptions): Promise<number | undefined> {
+  try {
+    const head = await options.resolveLatestBlock?.();
+    return head !== undefined && Number.isSafeInteger(head) ? head : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 const MAX_RATE_LIMIT_RETRIES = 5;
 const DEFAULT_RATE_LIMIT_BASE_DELAY_MS = 500;
 
@@ -163,6 +183,12 @@ async function queryWithRateLimitRetry<T>(
  * subsequent waves run up to `concurrency` windows in flight while still
  * delivering `onChunk` strictly in ascending block order. Any other error, or a
  * one-block window refused, is thrown.
+ *
+ * With `openEnded`, a refused final `'latest'` window may be too wide only
+ * because the head moved on: the scan re-reads the head (`resolveLatestBlock`)
+ * and pages up to it. When it cannot, it narrows as usual, and a refused
+ * one-block `'latest'` window is asked again up to the known last block, so
+ * head drift never fails the scan.
  */
 export async function forEachBlockChunk<T>(
   fromBlock: number,
@@ -184,19 +210,31 @@ export async function forEachBlockChunk<T>(
   }
   if (fromBlock > toBlock) {
     // A head snapshot below the floor may simply be stale; let the node decide.
-    if (options.openEnded) {
-      await onChunk(await queryWithRateLimitRetry(query, fromBlock, 'latest', rateLimitBaseDelayMs), fromBlock, 'latest');
+    if (!options.openEnded) return;
+    let found: readonly T[];
+    try {
+      found = await queryWithRateLimitRetry(query, fromBlock, 'latest', rateLimitBaseDelayMs);
+    } catch (error) {
+      // Too wide for one query, or no block there yet: page up to the real head, if it can be read.
+      const head = isLogRangeLimitError(error) ? await readHead(options) : undefined;
+      if (head === undefined) throw error;
+      if (head >= fromBlock) await forEachBlockChunk(fromBlock, head, query, onChunk, options);
+      return;
     }
+    await onChunk(found, fromBlock, 'latest');
     return;
   }
   let width = chunkBlocks;
   let calibrated = false;
-  for (let start = fromBlock; start <= toBlock;) {
+  let lastBlock = toBlock;
+  let openEnded = options.openEnded ?? false;
+  let headRefreshes = 0;
+  for (let start = fromBlock; start <= lastBlock;) {
     const waveSize = calibrated ? concurrency : 1;
     const wave: Array<{ start: number; end: number; endTag: number | 'latest' }> = [];
-    for (let cursor = start; cursor <= toBlock && wave.length < waveSize;) {
-      const end = Math.min(cursor + width - 1, toBlock);
-      const endTag: number | 'latest' = end === toBlock && options.openEnded ? 'latest' : end;
+    for (let cursor = start; cursor <= lastBlock && wave.length < waveSize;) {
+      const end = Math.min(cursor + width - 1, lastBlock);
+      const endTag: number | 'latest' = end === lastBlock && openEnded ? 'latest' : end;
       wave.push({ start: cursor, end, endTag });
       cursor = end + 1;
     }
@@ -210,7 +248,23 @@ export async function forEachBlockChunk<T>(
         start = w.end + 1;
         continue;
       }
-      const narrower = narrowerWindow(outcome.reason, w.end - w.start + 1);
+      let span = w.end - w.start + 1;
+      if (w.endTag === 'latest' && isLogRangeLimitError(outcome.reason)) {
+        if (headRefreshes < MAX_HEAD_REFRESHES) {
+          headRefreshes += 1;
+          const head = await readHead(options);
+          if (head !== undefined && head > lastBlock) {
+            lastBlock = head;
+            span = head - w.start + 1;
+          }
+        }
+        if (span === 1) {
+          // Only blocks past `lastBlock` can make this window too wide: stop at `lastBlock`.
+          openEnded = false;
+          break;
+        }
+      }
+      const narrower = narrowerWindow(outcome.reason, span);
       if (narrower === null) throw outcome.reason;
       width = Math.min(width, narrower);
       break;
@@ -224,6 +278,7 @@ export async function forEachBlockChunk<T>(
  * as too wide (`isLogRangeLimitError`) is retried narrower, at the RPC's named
  * limit or half the width, down to a single block; later windows keep the
  * narrower width. Any other error, or a one-block window refused, is thrown.
+ * `openEnded` scans handle a moving head as `forEachBlockChunk` does.
  */
 export async function queryInBlockChunks<T>(
   fromBlock: number,

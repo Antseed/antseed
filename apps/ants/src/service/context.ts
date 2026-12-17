@@ -53,11 +53,9 @@ export interface AntsChainConfig {
   legacyEmissionsEscrowAddress?: string;
   washTradingRegistryAddress?: string;
   pointsPolicyRegistryAddress?: string;
-  /** AntseedVerificationPointsPolicy: scales points by the seller's model-verification verdicts. */
-  verificationPointsPolicyAddress?: string;
-  /** V2 (M005) AntseedVerificationRegistry: every module's combined points multipliers per agent. */
+  /** AntseedVerificationRegistry: every module's combined points multipliers per agent. */
   verificationRegistryAddress?: string;
-  /** V2 (M005) AntseedVerificationPointsPolicyV2: applies the registry's multipliers while active. */
+  /** AntseedVerificationPointsPolicyV2: applies the registry's multipliers while active. */
   verificationPointsPolicyV2Address?: string;
   /** Multicall3 for batching view calls; `null` turns batching off. Defaults to the built-in chain's. */
   multicall3Address?: string | null;
@@ -379,7 +377,6 @@ export class AntsContext {
       ['usageRewards', this.chain.usageRewardsAddress],
       ['positionInit', this.chain.positionInitAddress],
       ['pointsPolicyRegistry', this.chain.pointsPolicyRegistryAddress],
-      ['verificationPointsPolicy', this.chain.verificationPointsPolicyAddress],
       ['verificationRegistry', this.chain.verificationRegistryAddress],
       ['verificationPointsPolicyV2', this.chain.verificationPointsPolicyV2Address],
       ['washTradingRegistry', this.chain.washTradingRegistryAddress],

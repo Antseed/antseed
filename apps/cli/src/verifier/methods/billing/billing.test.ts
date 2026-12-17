@@ -999,7 +999,7 @@ test('the billing reference is asked with the bank\'s thinking fields and a repl
     const run = { epoch: '1', epochDir: '', runId: 'run-1', auditor: async () => '', ownLimiters: {}, warn: () => {} } as unknown as MethodRun
     const env = {
       model: GPT, sellers: [],
-      seller: { proxyBaseUrl: 'http://127.0.0.1:8390', responseAuthReader: mockBuyerProxy(new Map()).responseAuthReader, limiter: new ConcurrencyLimiter(1), requestTimeoutMs: 1_000, nativeProtocolOnly: true },
+      seller: { proxyBaseUrl: 'http://127.0.0.1:8390', responseAuthReader: mockBuyerProxy(new Map()).responseAuthReader, limiter: new ConcurrencyLimiter(1), requestTimeoutMs: 1_000 },
       reference, limiters: { reference: {} },
       report: { reference: () => {}, file: async () => {}, warn: () => {}, note: () => {} },
     } as unknown as MethodEnv
@@ -2181,7 +2181,6 @@ test('billing default warnings emit only allowlisted failure categories without 
       responseAuthReader: unusedResponseAuth,
       limiter: new ConcurrencyLimiter(4),
       spendReader: null,
-      nativeProtocolOnly: true,
       // Non-retryable 400 so the test does not sleep through retry backoffs while still carrying upstream error text.
       fetchFn: async () => new Response(`upstream rejected key=${customToken} at ${privateUrl}`, { status: 400 }),
     },
@@ -2291,7 +2290,6 @@ test('billing debug logs emit only structured allowlisted failure fields when AN
         responseAuthReader: unusedResponseAuth,
         limiter: new ConcurrencyLimiter(4),
         spendReader: null,
-        nativeProtocolOnly: true,
         fetchFn: async () => new Response(`upstream rejected key=${customToken} at ${privateUrl}`, { status: 400 }),
       },
       reference: {
@@ -2343,7 +2341,6 @@ test('billing debug logs emit only structured allowlisted failure fields when AN
         responseAuthReader: unusedResponseAuth,
         limiter: new ConcurrencyLimiter(4),
         spendReader: null,
-        nativeProtocolOnly: true,
         fetchFn: async () => {
           sellerStop.abort()
           return new Response(`upstream rejected key=${customToken} at ${privateUrl}`, { status: 400 })
@@ -2418,7 +2415,7 @@ test('billing stores opaque provider labels and never copies upstream provider t
       model: SERVICE,
       sellers: [{ peerId: '11'.repeat(20), service: SERVICE, protocols: MESSAGES.protocols }],
       billingSellers: [{ peerId: '11'.repeat(20), service: SERVICE, protocols: MESSAGES.protocols }],
-      seller: { proxyBaseUrl: 'http://127.0.0.1:8390', responseAuthReader: unusedResponseAuth, limiter: new ConcurrencyLimiter(4), spendReader: null, nativeProtocolOnly: true },
+      seller: { proxyBaseUrl: 'http://127.0.0.1:8390', responseAuthReader: unusedResponseAuth, limiter: new ConcurrencyLimiter(4), spendReader: null },
       reference: {
         replies: async (_bank: unknown, { bodies }: { bodies: readonly Record<string, unknown>[] }) => {
           const ok = await mockReferenceAsk()(bodies)

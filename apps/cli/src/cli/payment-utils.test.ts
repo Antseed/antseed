@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseUsdcToBaseUnits } from './payment-utils.js';
+import { VERIFICATION_V2_ADDRESS_FIELDS, type NodePaymentsConfig } from '@antseed/node';
+import type { AntseedConfig } from '../config/types.js';
+import { buildPaymentsConfig } from './commands/network/chain-config-helper.js';
+import { createVerificationSuite, parseUsdcToBaseUnits, requireVerificationSuite } from './payment-utils.js';
 
 test('parseUsdcToBaseUnits parses plain and fractional amounts exactly', () => {
   assert.equal(parseUsdcToBaseUnits('5'), 5_000_000n);
@@ -23,4 +26,37 @@ test('parseUsdcToBaseUnits rejects text that is not a plain decimal number', () 
   for (const bad of ['5,5', '5abc', '1e3', '-1', '+1', 'Infinity', '1e400', '', '.', '0x10']) {
     assert.throws(() => parseUsdcToBaseUnits(bad), Error, `should reject ${JSON.stringify(bad)}`);
   }
+});
+
+const v2Addresses = Object.fromEntries(
+  Object.values(VERIFICATION_V2_ADDRESS_FIELDS).map((field, index) => [field, `0x${String(index + 1).padStart(40, '0')}`]),
+);
+const configWith = (crypto: Record<string, unknown>) => (
+  { payments: { crypto: { chainId: 'base-local', rpcUrl: 'http://127.0.0.1:1', ...crypto } } } as unknown as AntseedConfig
+);
+
+test('a command that needs the verification contracts says which addresses to set; a partial set is refused', () => {
+  assert.equal(createVerificationSuite(configWith({})), null);
+  assert.throws(() => requireVerificationSuite(configWith({})), /not configured for chain `base-local`.*auditorRegistryAddress.*verificationPointsPolicyV2Address/);
+  const { auditorRegistryAddress, ...partial } = v2Addresses;
+  assert.throws(() => requireVerificationSuite(configWith(partial)), /partly configured; missing auditorRegistryAddress/);
+  assert.equal(requireVerificationSuite(configWith(v2Addresses)).addresses.auditorRegistry, auditorRegistryAddress);
+});
+
+test('a short-lived buyer node reads the configured verification contracts; a partial set only turns them off', () => {
+  const build = (crypto: Record<string, unknown>): NodePaymentsConfig | undefined => (
+    buildPaymentsConfig({ chainId: 'base-local', rpcUrl: 'http://127.0.0.1:1', ...crypto })
+  );
+  assert.equal(build(v2Addresses)?.verificationV2?.kbfAuditsV2, v2Addresses['kbfAuditsV2Address']);
+  const warn = console.warn;
+  const warnings: string[] = [];
+  console.warn = (line: string) => { warnings.push(line); };
+  try {
+    const partial = build({ kbfAuditsV2Address: v2Addresses['kbfAuditsV2Address'] });
+    assert.ok(partial, 'the rest of the on-chain stats still work');
+    assert.equal(partial.verificationV2, undefined);
+  } finally {
+    console.warn = warn;
+  }
+  assert.match(warnings.join('\n'), /V2 verification signals are off: .*partly configured/);
 });

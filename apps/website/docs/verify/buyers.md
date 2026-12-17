@@ -11,7 +11,7 @@ You don't need to set anything up. Your buyer reads every seller's verification 
 
 ## Routing skips sellers with a DIFF
 
-When a seller's service has a DIFF, its reputation for that service drops to 10%. With the default minimum trust score of 60, automatic routing no longer picks it. The seller's overall trust score also drops by the same amount its ANTS points do (4% for one DIFF service, up to zero at five), so it ranks lower for every model. A DIFF that is still waiting for a second auditor changes nothing.
+When a seller's service has a DIFF, its reputation for that service drops to 10%. With the default minimum trust score of 60, automatic routing no longer picks it. The seller's overall trust score is scaled like its ANTS points (4% lower for one DIFF service, down to zero at five), so it ranks lower for every model. A billing FAULT lowers the overall score the same way but leaves no single service at 10%. A DIFF or FAULT that is still waiting for a second auditor changes nothing.
 
 You can still reach a DIFF service on purpose by pinning it. If you lower your buyer's minimum trust score far enough, automatic routing can pick it again. [Routing](/docs/api/routing) has the details.
 
@@ -21,10 +21,11 @@ Your buyer checks results at most every two minutes per seller. If it can't reac
 
 Buyers earn ANTS for paid usage. How much depends on the points each settlement earns, and those points follow the seller's results:
 
-- On a seller with SAME results and no DIFF, you get 2% more points for each verified service, up to 50% more.
+- On a seller with SAME results and no DIFF, you get 2% more points for each verified service, up to 20% more. Confirmed Full TEE adds 25%.
 - On a seller with DIFF results, you get fewer: 4% fewer with one DIFF service, 16% with two, 36% with three, 64% with four, and none from five on.
+- On a seller with a billing FAULT, you get 10% or 50% fewer for each faulted service, depending on the fault, and no bonus.
 
-So the same spend earns more on sellers with a clean record. The rates are the current Base mainnet settings and can change. See [Recognized usage](/docs/recognized-usage) for how points turn into ANTS.
+So the same spend earns more on sellers with a clean record. These are the contracts' default rates. They apply once the points policy is switched on, and they can change. See [Recognized usage](/docs/recognized-usage) for how points turn into ANTS.
 
 ## Check a seller yourself
 

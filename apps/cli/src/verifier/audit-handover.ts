@@ -95,7 +95,7 @@ export function handoverModelsFor(auditor: string, input: HandoverInput): AuditH
   return auditHandovers(input).filter((entry) => entry.standIn === me)
 }
 
-/** The reads `loadEpochModelAudits` needs from the KBF audits contract. */
+/** The reads `loadEpochModelAudits` needs from the KBF V2 audits (`v2ReportSources`). */
 export interface EpochModelAuditReader {
   queryModelAudits(
     filter: { model?: string | null; auditor?: string | null },

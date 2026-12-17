@@ -1,10 +1,8 @@
 /**
- * On-chain verifier checks: auditors give each seller's offer of a model a
- * verdict, SAME (the auditor's verdict that the seller serves the model; the
- * audit says which checks ran and what they found) or DIFF (a verifier check
- * failed: a different model, inflated token counts or impossible cache
- * reporting; the audit says which). Routing keeps 10% of a DIFF offer's
- * reputation, as the buyer does.
+ * On-chain model checks: auditors give each seller's offer of a model a
+ * verdict, SAME (the genuine model) or DIFF (very likely a different one).
+ * A billing finding is a FAULT of its own and never makes a DIFF. Routing
+ * keeps 10% of a DIFF offer's reputation, as the buyer does.
  */
 import type { ModelCheckView, Peer } from '../api/types'
 
@@ -14,19 +12,19 @@ export const DIFF_ROUTING_SHARE = 0.1
 export const DIFF_ROUTING_NOTE = `${Math.round(DIFF_ROUTING_SHARE * 100)}% in routing`
 
 export function modelCheckLabel(check: ModelCheckView): string {
-  return check.verdict === 'diff' ? 'Verifier check: DIFF' : 'Verified model'
+  return check.verdict === 'diff' ? 'Model check: DIFF' : 'Verified model'
 }
 
 export function modelCheckTitle(check: ModelCheckView): string {
   if (check.verdict !== 'diff') return 'Auditors checked this seller and found it serves this model.'
-  const cut = `A verifier check failed for this seller here, so routing counts only ${Math.round(DIFF_ROUTING_SHARE * 100)}% of its reputation for it.`
+  const cut = `Auditors found this seller very likely serves a different model here, so routing counts only ${Math.round(DIFF_ROUTING_SHARE * 100)}% of its reputation for it.`
   // Pointed to the audit only when there is a link to it.
-  return check.auditUrl ? `${cut} Open the audit for the reason.` : cut
+  return check.auditUrl ? `${cut} Open the audit for the details.` : cut
 }
 
 /** The trust figure's title for a model whose live DIFF cuts it, pointing to the audit only when there is a link to it. */
 export function trustCutTitle(trustScore: number, model: string, check: ModelCheckView | undefined): string {
-  return `Cut from ${Math.round(trustScore)}: a verifier check failed (DIFF) on ${model}${check?.auditUrl ? ' (open the audit for the reason)' : ''}`
+  return `Cut from ${Math.round(trustScore)}: a DIFF model check on ${model}${check?.auditUrl ? ' (open the audit for the details)' : ''}`
 }
 
 /** The trust routing judges an offer by: the seller's score, cut to 10% by a live DIFF verdict. */

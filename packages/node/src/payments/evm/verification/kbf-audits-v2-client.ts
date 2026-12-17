@@ -106,7 +106,7 @@ export interface KbfV2SubmitInput {
   results: readonly KbfV2ServiceResult[];
 }
 
-/** `serviceStatus`: field order differs from M003's results layer (epoch before validUntilEpoch, updatedAt last). */
+/** `serviceStatus` of one seller service. */
 export interface KbfV2ServiceStatus {
   modelHash: string;
   verdict: KbfV2Verdict;

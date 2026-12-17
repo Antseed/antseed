@@ -46,7 +46,6 @@ import {
   reportedSuccessPrior,
   adaptiveFirstTokenTimeoutMs,
   sanitizePeerDisplayName,
-  bytesToHex,
   hexToBytes,
   speechOfferUsdPerCharacter,
   speechVoiceProblem,
@@ -79,7 +78,8 @@ import {
 } from '@antseed/node'
 import { encodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection, type ServedSelection } from './route-selection.js'
 import { canonicalModelKey } from '@antseed/node/model-identity'
-import { decodeMetadata, encodeMetadata } from '@antseed/node/discovery'
+import { decodeMetadata } from '@antseed/node/discovery'
+import { signedMetadataHex } from './signed-metadata.js'
 import {
   createStreamingAdapter,
   detectRequestServiceApiProtocol,
@@ -132,9 +132,7 @@ import {
   findFailingServiceOffers,
   getExplicitProviderOverride,
   getExplicitPeerIdOverride,
-  isNativeProtocolOnlyHeader,
   isOfferFreeByPrice,
-  NATIVE_PROTOCOL_ONLY_HEADER,
   narrowOfferToFreeProtocols,
   parseRequiredParametersHeader,
   REQUIRED_PARAMETERS_HEADER,
@@ -1195,19 +1193,6 @@ const PROTOCOL_TRANSFORMS: Record<string, ProtocolTransformStrategy> = {
 }
 
 /**
- * The hex of `metadata` as signed (`encodeMetadata`: body and signature), or null when it is unsigned or does not
- * encode, such as the partial metadata an older state file rebuilt.
- */
-function signedMetadataHex(metadata: PeerMetadata | undefined): string | null {
-  if (!metadata?.signature) return null
-  try {
-    return bytesToHex(encodeMetadata(metadata))
-  } catch {
-    return null
-  }
-}
-
-/**
  * The `discoveredPeers` rows of buyer.state.json: what the dashboard, the hosts and verifier runs read without their
  * own DHT node. parsePersistedPeers reads them back. Exported for unit testing.
  */
@@ -1265,8 +1250,8 @@ export function buildPersistedPeers(peers: readonly PeerInfo[]): Array<Record<st
       onChainSybilRisk: p.onChainSybilRisk ?? null,
       onChainSybilFlags: p.onChainSybilFlags ?? null,
       onChainStatsFetchedAt: p.onChainStatsFetchedAt ?? null,
-      // Services with a live DIFF verdict on AntseedVerificationResults; their
-      // effective reputation keeps 10%.
+      // Services with a live DIFF verdict in the V2 model audits
+      // (AntseedKbfAuditsV2); their effective reputation keeps 10%.
       onChainDiffServices: p.onChainDiffServices ?? null,
       onChainSameServices: p.onChainSameServices ?? null,
       onChainBillingFaultServices: p.onChainBillingFaultServices ?? null,
@@ -3819,7 +3804,6 @@ export class BuyerProxy {
         startedAt: this._startedAtMs,
         uptimeMs: this._startedAtMs > 0 ? Date.now() - this._startedAtMs : 0,
         discovering: this._initialDiscoveryRunning(),
-        nativeProtocolOnly: true,
       }))
       return
     }
@@ -5425,10 +5409,6 @@ export class BuyerProxy {
     log(`Routing: protocol=${requestProtocol ?? 'null'} service=${requestedService ?? 'null'}`)
     const explicitProvider = getExplicitProviderOverride(serializedReq)
     const explicitPeerId = getExplicitPeerIdOverride(serializedReq, effectivePinnedPeer ?? undefined, bodyPinnedPeer)
-    // A pinned request that must reach its seller in its own API (the verifier's billing probes): never translated.
-    // Honoured only with the caller's own pin, so a client cannot make automatic routing, or a seller a routing service
-    // picked, refuse sellers that translate.
-    const nativeProtocolOnly = source === 'direct' && Boolean(explicitPeerId) && isNativeProtocolOnlyHeader(serializedReq.headers[NATIVE_PROTOCOL_ONLY_HEADER])
     log(`Routing hints: provider=${explicitProvider ?? 'auto'} pin-peer=${explicitPeerId ?? 'none'}`)
     const trace = traceFor(res)
     if (trace) {
@@ -5866,7 +5846,7 @@ export class BuyerProxy {
 
     const pinnedFreeOnly = isFreeOnlyPolicy(requestPolicy)
     // One set of options for choosing the pinned peer's route and for planning it again below, so the two never drift.
-    const pinnedRouteOptions = { serviceFilterMode: 'lenient' as const, voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters, nativeProtocolOnly }
+    const pinnedRouteOptions = { serviceFilterMode: 'lenient' as const, voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters }
     const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
       narrowToPinned(candidateSources),
       requestProtocol,
@@ -6255,10 +6235,8 @@ export class BuyerProxy {
   ): Promise<PeerDispatchResult> {
     traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now())
     const gatewayAutoRoute = gatewayRouted && !pinned
-    // Only a pinned request may ask for a native route; the header is stripped below either way.
-    const nativeProtocolOnly = pinned && isNativeProtocolOnlyHeader(serializedReq.headers[NATIVE_PROTOCOL_ONLY_HEADER])
     const selectedRoutePlan = routePlanByPeerId.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode: 'lenient', nativeProtocolOnly })
+      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode: 'lenient' })
 
     if (!selectedRoutePlan) {
       return { done: false, statusCode: 502, responseBody: Buffer.from('No compatible provider route'), responseHeaders: { 'content-type': 'text/plain' }, errorMessage: null }
@@ -6288,7 +6266,6 @@ export class BuyerProxy {
       [BUYER_IDENTITY_HEADER]: buyerIdentity,
       [MAX_VIDEO_COST_HEADER]: maxVideoCostHeader,
       [REQUIRED_PARAMETERS_HEADER]: _requiredParameters,
-      [NATIVE_PROTOCOL_ONLY_HEADER]: _nativeProtocolOnly,
       'x-vpr-session-id': _vprSession,
       // Legacy desktop builds (pre AntStation → VPR rename) still send this.
       'x-antstation-session-id': _antstationSession,
@@ -6359,15 +6336,6 @@ export class BuyerProxy {
       return bodiless || untranslatedClientEmpty ? { done: true, outcome: 'incomplete-client-answer', reason: 'empty' } : { done: true, outcome: 'completed' }
     }
 
-    if (selectedRoutePlan.selection?.requiresTransform && nativeProtocolOnly) {
-      // Defence in depth: routing plans no translated route for such a request, and none is sent.
-      // The buyer refused it, so it never counts against the seller's health.
-      return dispatchFailure(
-        502,
-        { 'content-type': 'text/plain', [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' },
-        'No provider route speaks the request\'s API natively',
-      )
-    }
     if (selectedRoutePlan.selection?.requiresTransform) {
       const transformKey = `${requestProtocol}→${selectedRoutePlan.selection.targetProtocol}`
       const strategy = PROTOCOL_TRANSFORMS[transformKey]

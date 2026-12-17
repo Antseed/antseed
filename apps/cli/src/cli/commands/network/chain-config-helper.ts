@@ -1,5 +1,8 @@
 import {
   resolveChainConfig,
+  VERIFICATION_V2_ADDRESS_FIELDS,
+  verificationV2Addresses,
+  type VerificationV2AddressField,
   type NodePaymentsConfig,
 } from '@antseed/node';
 
@@ -8,7 +11,7 @@ import {
  * network commands actually consume. Matches the shape of
  * `AntseedConfig.payments.crypto` from the CLI's config/types.ts.
  */
-export interface ChainCryptoOverrides {
+export interface ChainCryptoOverrides extends Partial<Record<VerificationV2AddressField, string>> {
   chainId?: 'base-local' | 'base-sepolia' | 'base-mainnet';
   rpcUrl?: string;
   fallbackRpcUrls?: string[];
@@ -19,8 +22,6 @@ export interface ChainCryptoOverrides {
   usdcContractAddress?: string;
   stakingContractAddress?: string;
   identityRegistryAddress?: string;
-  verificationContractAddress?: string;
-  verificationResultsAddress?: string;
   emissionsContractAddress?: string;
   legacyEmissionsContractAddress?: string;
   legacyStakingContractAddress?: string;
@@ -38,6 +39,29 @@ export interface ChainCryptoOverrides {
   pointsPolicyRegistryAddress?: string;
   /** Explorer REST base for seller profiles in `antseed ants`; empty string disables the lookup. */
   explorerApiUrl?: string;
+}
+
+/** The V2 verification addresses set in the config. They are one deployment: any of them replaces the built-in set. */
+export function verificationV2Overrides(
+  crypto: Partial<Record<VerificationV2AddressField, string>> | undefined,
+): Partial<Record<VerificationV2AddressField, string>> {
+  return Object.fromEntries(Object.values(VERIFICATION_V2_ADDRESS_FIELDS).flatMap((field) => {
+    const value = crypto?.[field];
+    return value ? [[field, value]] : [];
+  }));
+}
+
+/** The chain's V2 verification deployment; null, after a `warn`, when only some of its addresses are set. */
+export function usableVerificationV2(
+  chain: Parameters<typeof verificationV2Addresses>[0],
+  warn: (message: string) => void,
+): ReturnType<typeof verificationV2Addresses> {
+  try {
+    return verificationV2Addresses(chain);
+  } catch (err) {
+    warn(`V2 verification signals are off: ${(err as Error).message}`);
+    return null;
+  }
 }
 
 /**
@@ -70,9 +94,9 @@ export function buildPaymentsConfig(
       channelsContractAddress: cryptoOverrides?.channelsContractAddress,
       freeUsageContractAddress: cryptoOverrides?.freeUsageContractAddress,
       usdcContractAddress: cryptoOverrides?.usdcContractAddress,
-      verificationContractAddress: cryptoOverrides?.verificationContractAddress,
-      verificationResultsAddress: cryptoOverrides?.verificationResultsAddress,
+      ...verificationV2Overrides(cryptoOverrides),
     });
+    const verificationV2 = usableVerificationV2(resolved, (message) => console.warn(message));
     const paymentsConfig: NodePaymentsConfig = {
       enabled: true,
       rpcUrl: resolved.rpcUrl,
@@ -84,15 +108,10 @@ export function buildPaymentsConfig(
       chainId: resolved.evmChainId,
       ...(resolved.stakingContractAddress ? { stakingAddress: resolved.stakingContractAddress } : {}),
       ...(resolved.identityRegistryAddress ? { identityRegistryAddress: resolved.identityRegistryAddress } : {}),
-      ...(resolved.verificationContractAddress
-        ? { verificationContractAddress: resolved.verificationContractAddress }
-        : {}),
-      ...(resolved.verificationResultsAddress
-        ? { verificationResultsAddress: resolved.verificationResultsAddress }
-        : {}),
       ...(resolved.sellerPoolsAddress ? { sellerPoolsAddress: resolved.sellerPoolsAddress } : {}),
       ...(resolved.usageAccountingAddress ? { usageAccountingAddress: resolved.usageAccountingAddress } : {}),
       ...(resolved.washTradingRegistryAddress ? { washTradingRegistryAddress: resolved.washTradingRegistryAddress } : {}),
+      ...(verificationV2 ? { verificationV2 } : {}),
     };
     return paymentsConfig;
   } catch {

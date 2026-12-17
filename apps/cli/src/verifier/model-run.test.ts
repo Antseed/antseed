@@ -44,7 +44,6 @@ import {
   classifyVerificationTarget,
   classifyVerificationTargetServices,
   loadBuyerProxySnapshot,
-  nativeBillingWork,
   readModelAuditCheckpoints,
   auditableSellers,
   sellerOfferTerms,
@@ -1665,7 +1664,10 @@ async function auditWithBilling(t: TestContext, options: {
   try {
     const service = 'GPT-5.6-SOL'
     const wallet = sellerWallet()
-    const target = peer({ peerId: wallet.peerId as PeerId })
+    const target = peer({
+      peerId: wallet.peerId as PeerId,
+      providerServiceApiProtocols: { test: { services: { [service]: ['openai-chat-completions'] } } },
+    } as Partial<PeerInfo>)
     const proxy = mockBuyerProxy(new Map([[wallet.peerId, { behaviour: { protocols: ['openai-chat-completions'], cache: 'exact' }, wallet, service }]]))
     let billingCalls = 0
     const billing = createBillingScreen<KbfReferenceV1>({
@@ -1867,6 +1869,7 @@ test('sellerOfferTerms gives the billing check the APIs and the valid prices a s
   assert.deepEqual(sellerOfferTerms(announced, 'gpt-5.6-sol'), {
     protocols: ['openai-chat-completions', 'openai-responses'],
     pricing: { inputUsdPerMillion: 2, outputUsdPerMillion: 10, cachedInputUsdPerMillion: 0.2 },
+    provider: 'test',
   })
   // A name the seller lists differently cased is the same service.
   assert.deepEqual(sellerOfferTerms(announced, 'GPT-5.6-SOL'), sellerOfferTerms(announced, 'gpt-5.6-sol'))
@@ -1874,8 +1877,11 @@ test('sellerOfferTerms gives the billing check the APIs and the valid prices a s
   const invalid = { ...announced, providerPricing: { test: { defaults: { inputUsdPerMillion: -1, outputUsdPerMillion: 1 }, services: { 'GPT-5.6-SOL': { inputUsdPerMillion: -1, outputUsdPerMillion: 1 } } } } } as PeerInfo
   assert.equal(sellerOfferTerms(invalid, 'gpt-5.6-sol').pricing, undefined)
   assert.deepEqual(sellerOfferTerms(invalid, 'gpt-5.6-sol').protocols, ['openai-chat-completions', 'openai-responses'])
-  // A service the seller does not sell has no terms.
-  assert.deepEqual(sellerOfferTerms(announced, 'another-model'), {})
+  // A service the seller does not list has no APIs or prices; its provider is only a guess from the APIs it speaks.
+  assert.deepEqual(sellerOfferTerms(announced, 'another-model'), { provider: 'test' })
+  // No provider speaks the API the probe is written in: a probe could only be translated, so there is none to name.
+  const embeddings = { ...announced, providerServiceApiProtocols: { test: { services: { 'GPT-5.6-SOL': ['openai-images'] } } } } as PeerInfo
+  assert.equal(sellerOfferTerms(embeddings, 'gpt-5.6-sol').provider, null)
 })
 
 test('the crowd carries the APIs each seller advertises for the service, so the billing check asks a backer in its own API', () => {
@@ -2278,7 +2284,7 @@ test('the long input-overhead probe still ends at once when the audit itself is 
   bounded.close()
 })
 
-test('native billing preflight checks the price of the exact case-distinct service selected by the route plan', () => {
+test('native billing preflight checks the exact case-distinct listing a probe naming its provider is dispatched to', () => {
   const id = (byte: string) => byte.repeat(20) as PeerId
   const model = 'claude-sonnet-5'
   const cased = 'Claude-Sonnet-5'
@@ -2287,7 +2293,9 @@ test('native billing preflight checks the price of the exact case-distinct servi
     priceCap: { ...targetPolicy.priceCap, model, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } },
   }
   const protocols = { gateway: { services: { [model]: ['openai-chat-completions'], [cased]: ['anthropic-messages'] } } }
-  // One provider lists the model twice, spelled apart: the Chat listing within the cap first, the Messages listing above it.
+  // One provider lists the model twice, spelled apart: the Chat listing within the cap, the Messages listing above it.
+  // A request naming the provider goes to the cheaper Chat listing, so Messages cannot be reached untranslated and the
+  // check probes Chat, at the Chat listing's price.
   const mixedCase = peer({
     peerId: id('d1'),
     providers: ['gateway'],
@@ -2301,27 +2309,32 @@ test('native billing preflight checks the price of the exact case-distinct servi
     providerServiceApiProtocols: protocols,
     reputationScore: 90,
   } as Partial<PeerInfo>)
-  const classified = classifyVerificationTarget(mixedCase, model, policy)
-  assert.equal(classified.eligible, false, JSON.stringify(classified))
-  assert.equal((classified as { code?: string }).code, 'price_above_reference')
-  assert.deepEqual(sellerOfferTerms(mixedCase, model).pricing, { inputUsdPerMillion: 5, outputUsdPerMillion: 20 })
+  assert.deepEqual(classifyVerificationTarget(mixedCase, model, policy), { eligible: true, service: model })
+  assert.deepEqual(sellerOfferTerms(mixedCase, model), {
+    protocols: ['openai-chat-completions'], pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, provider: 'gateway',
+  })
 
-  // The Messages listing has no price of its own: the buyer prices it at the provider's defaults, above the cap.
+  // The Messages listing has no price of its own: the buyer prices it at its provider's defaults, above the cap.
   const defaulted = peer({
     peerId: id('d2'),
-    providers: ['gateway'],
-    providerPricing: { gateway: {
-      defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 },
-      services: { [model]: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
-    } },
-    providerServiceApiProtocols: protocols,
-    metadata: { providers: [{ provider: 'gateway', services: [model, cased] }] } as unknown as PeerInfo['metadata'],
+    providers: ['chat', 'gateway'],
+    providerPricing: {
+      chat: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { [model]: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
+      gateway: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 } },
+    },
+    providerServiceApiProtocols: {
+      chat: { services: { [model]: ['openai-chat-completions'] } },
+      gateway: { services: { [cased]: ['anthropic-messages'] } },
+    },
+    metadata: { providers: [{ provider: 'chat', services: [model] }, { provider: 'gateway', services: [cased] }] } as unknown as PeerInfo['metadata'],
     reputationScore: 90,
   } as Partial<PeerInfo>)
   const fallback = classifyVerificationTarget(defaulted, model, policy)
   assert.equal(fallback.eligible, false, JSON.stringify(fallback))
   assert.equal((fallback as { code?: string }).code, 'price_above_reference')
-  assert.deepEqual(sellerOfferTerms(defaulted, model).pricing, { inputUsdPerMillion: 5, outputUsdPerMillion: 20 })
+  const terms = sellerOfferTerms(defaulted, model)
+  assert.deepEqual(terms.pricing, { inputUsdPerMillion: 5, outputUsdPerMillion: 20 })
+  assert.equal(terms.provider, 'gateway')
 })
 
 test('native billing preflight prices the provider the buyer dispatches to when two provider names differ only in case', () => {
@@ -2825,7 +2838,7 @@ test('LazyAuditDeadline measures elapsed total audit time monotonically even whe
   }
 })
 
-test('nativeBillingWork gates native price check on buyer capability and auditableSellerOffers preserves replayable offers per peer', () => {
+test('the billing switch gates the native price check and auditableSellerOffers preserves replayable offers per peer', () => {
   const id = (byte: string) => byte.repeat(20) as PeerId
   const model = 'claude-opus-5.5'
   const configuredAlias = 'custom-opus-alias'
@@ -2834,12 +2847,6 @@ test('nativeBillingWork gates native price check on buyer capability and auditab
     defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
     services: { [service]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
   })
-  assert.equal(nativeBillingWork(true, true), true)
-  assert.equal(nativeBillingWork(undefined, true), true)
-  assert.equal(nativeBillingWork(false, true), false)
-  assert.equal(nativeBillingWork(true, false), false)
-  assert.equal(nativeBillingWork(true, undefined), false)
-
   const seller = peer({
     peerId: id('e1'),
     providers: ['openai-compat', 'anthropic'],
@@ -2853,8 +2860,8 @@ test('nativeBillingWork gates native price check on buyer capability and auditab
     },
     reputationScore: 90,
   } as Partial<PeerInfo>)
-  assert.equal(classifyVerificationTarget(seller, model, { minReputation: 50, priceCap, billingEnabled: true, buyerSupportsNativeOnly: false }).eligible, true)
-  assert.equal(classifyVerificationTarget(seller, model, { minReputation: 50, priceCap, billingEnabled: true, buyerSupportsNativeOnly: true }).eligible, false)
+  assert.equal(classifyVerificationTarget(seller, model, { minReputation: 50, priceCap, billingEnabled: false }).eligible, true)
+  assert.equal(classifyVerificationTarget(seller, model, { minReputation: 50, priceCap, billingEnabled: true }).eligible, false)
 
   // Peer advertising both a configured alias (listed first in services) and a built-in alias: auditableSellerOffers
   // preserves BOTH eligible offers on both Chat and billing routes so checks can apply replay admission per peer.
@@ -2883,7 +2890,7 @@ test('nativeBillingWork gates native price check on buyer capability and auditab
     },
     reputationScore: 90,
   } as Partial<PeerInfo>)
-  const policy = { minReputation: 50, priceCap, billingEnabled: true, buyerSupportsNativeOnly: true }
+  const policy = { minReputation: 50, priceCap, billingEnabled: true }
   assert.deepEqual(
     auditableSellerOffers([dualAliasPeer], [configuredAlias, model], policy, 'chat').map((entry) => entry.service),
     [configuredAlias, model],
@@ -2901,7 +2908,6 @@ test('native billing price gate honors buyer-core isRequestFreeByPrice before se
     minReputation: 50,
     priceCap: { ...targetPolicy.priceCap, model, reference: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } },
     billingEnabled: true,
-    buyerSupportsNativeOnly: true,
   }
   // Free case-variant fixture matching telemetry.test.ts:
   // - 'chat-in-cap' offers an in-cap native Chat route ($0/$0, so Chat selects it directly and passes the Chat gate)
@@ -2979,59 +2985,66 @@ test('native billing price gate honors buyer-core isRequestFreeByPrice before se
   assert.deepEqual(auditableSellers([paidFallbackPeer], [model], policy, 'billing'), [])
 })
 
-test('loadBuyerProxySnapshot reuses nativeProtocolOnly only while PID and baseUrl match, and re-probes when either changes', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'antseed-verifier-proxy-reuse-'))
-  try {
-    await writeFile(join(directory, 'buyer.state.json'), JSON.stringify({
-      state: 'connected',
-      pid: process.pid,
-      port: 8377,
-      discoveredPeers: [peer()],
-    }))
-    let probes = 0
-    const statusFetch = (nativeProtocolOnly: boolean): typeof fetch => (async () => {
-      probes += 1
-      return new Response(JSON.stringify({ nativeProtocolOnly }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      })
-    }) as typeof fetch
-
-    const initial = await loadBuyerProxySnapshot(directory, { fetchFn: statusFetch(true) })
-    assert.equal(initial.nativeProtocolOnly, true)
-    assert.equal(probes, 1)
-
-    // Same PID + same port: reuses initial capability without probing again.
-    const sameBuyer = await loadBuyerProxySnapshot(directory, {
-      fetchFn: statusFetch(false),
-      reuseCapabilityFrom: initial,
-    })
-    assert.equal(sameBuyer.nativeProtocolOnly, true)
-    assert.equal(probes, 1)
-
-    // Changed port (URL): re-probes the replacement buyer.
-    await writeFile(join(directory, 'buyer.state.json'), JSON.stringify({
-      state: 'connected',
-      pid: process.pid,
-      port: 8378,
-      discoveredPeers: [peer()],
-    }))
-    const changedUrl = await loadBuyerProxySnapshot(directory, {
-      fetchFn: statusFetch(false),
-      reuseCapabilityFrom: initial,
-    })
-    assert.equal(changedUrl.baseUrl, 'http://127.0.0.1:8378')
-    assert.equal(changedUrl.nativeProtocolOnly, false)
-    assert.equal(probes, 2)
-
-    // Changed PID with same URL: re-probes the replacement buyer.
-    const changedPid = await loadBuyerProxySnapshot(directory, {
-      fetchFn: statusFetch(true),
-      reuseCapabilityFrom: { pid: process.pid + 999, baseUrl: 'http://127.0.0.1:8378', nativeProtocolOnly: false },
-    })
-    assert.equal(changedPid.nativeProtocolOnly, true)
-    assert.equal(probes, 3)
-  } finally {
-    await rm(directory, { recursive: true, force: true })
+test('billing probes name the provider that speaks the probed API natively, the cheapest healthy one first', () => {
+  const model = 'gpt-5'
+  const offer = (input: number, output: number) => ({
+    defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output },
+    services: { [model]: { inputUsdPerMillion: input, outputUsdPerMillion: output } },
+  })
+  const policy = { minReputation: 50, priceCap: null, billingEnabled: true }
+  const seller = (
+    offers: Record<string, { price: ReturnType<typeof offer>; protocol: string; failing?: boolean }>,
+  ) => peer({
+    providers: Object.keys(offers),
+    providerPricing: Object.fromEntries(Object.entries(offers).map(([name, entry]) => [name, entry.price])),
+    providerServiceApiProtocols: Object.fromEntries(Object.entries(offers).map(([name, entry]) => [name, { services: { [model]: [entry.protocol] } }])),
+    providerServiceHealth: Object.fromEntries(Object.entries(offers).flatMap(([name, entry]) => (
+      entry.failing ? [[name, { services: { [model]: { status: 'failing', reason: 'upstream_error', checkedAt: Date.now() } } }]] : []
+    ))),
+    reputationScore: 90,
+  } as unknown as Partial<PeerInfo>)
+  const providerOf = (target: PeerInfo) => {
+    const terms = sellerOfferTerms(target, model)
+    // A crowd vote is asked on the same provider as the seller's own check.
+    const witness = auditableSellers([target], [model], policy, 'billing')[0]
+    assert.equal(witness?.provider ?? null, terms.provider)
+    return { provider: terms.provider, input: terms.pricing?.inputUsdPerMillion }
   }
+  const chat = { price: offer(0.5, 1), protocol: 'openai-chat-completions' }
+  // The Chat offer is the cheapest, but the proxy would translate for it.
+  assert.deepEqual(providerOf(seller({ chat, responses: { price: offer(2, 4), protocol: 'openai-responses' } })), { provider: 'responses', input: 2 })
+  assert.deepEqual(providerOf(seller({
+    dear: { price: offer(3, 6), protocol: 'openai-responses' }, chat, Cheap: { price: offer(2, 4), protocol: 'openai-responses' },
+  })), { provider: 'cheap', input: 2 })
+  // A failing offer never displaces a healthy one, but is asked when it is the only one.
+  assert.deepEqual(providerOf(seller({
+    healthy: { price: offer(3, 6), protocol: 'openai-responses' }, failing: { price: offer(2, 4), protocol: 'openai-responses', failing: true },
+  })), { provider: 'healthy', input: 3 })
+  assert.deepEqual(providerOf(seller({ failing: { price: offer(2, 4), protocol: 'openai-responses', failing: true } })), { provider: 'failing', input: 2 })
+  // The Chat crowd names no provider: its requests may be translated.
+  assert.equal(auditableSellers([seller({ chat })], [model], policy, 'chat')[0]?.provider, undefined)
+})
+
+test('a provider that lists the model cheaper over another API is probed in that API, never through a translation', () => {
+  // A Responses request naming the provider would go to its cheaper Chat listing, translated: the check asks Chat instead.
+  const target = peer({
+    providers: ['mixed'],
+    providerPricing: {
+      mixed: {
+        defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        services: {
+          'gpt-5': { inputUsdPerMillion: 2, outputUsdPerMillion: 4 },
+          'openai/gpt-5': { inputUsdPerMillion: 0.5, outputUsdPerMillion: 1 },
+        },
+      },
+    },
+    providerServiceApiProtocols: { mixed: { services: { 'gpt-5': ['openai-responses'], 'openai/gpt-5': ['openai-chat-completions'] } } },
+    reputationScore: 90,
+  } as unknown as Partial<PeerInfo>)
+  assert.deepEqual(sellerOfferTerms(target, 'gpt-5'), {
+    protocols: ['openai-chat-completions'], pricing: { inputUsdPerMillion: 0.5, outputUsdPerMillion: 1 }, provider: 'mixed',
+  })
+  assert.deepEqual(auditableSellers([target], ['gpt-5'], { minReputation: 50, priceCap: null, billingEnabled: true }, 'billing'), [
+    { peerId: target.peerId, service: 'gpt-5', protocols: ['openai-chat-completions'], provider: 'mixed' },
+  ])
 })

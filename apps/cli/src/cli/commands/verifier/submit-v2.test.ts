@@ -1,17 +1,24 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { Wallet, getAddress } from 'ethers'
 import {
   BILLING_CHECK, BILLING_VERDICT, KBF_V2_VERDICT, ReceiptWaitTimeoutError, billingFlag, modelHash, serviceHash,
-  type BillingCheckConfig, type ServiceBillingAuditedEvent, type V2ModelAuditedEvent, type VerificationV2Suite,
+  type BillingCheckConfig, type KbfV2ServiceAuditedEvent, type KbfV2ServiceStatus, type ServiceBillingAuditedEvent, type V2ModelAuditedEvent, type VerificationV2Suite,
 } from '@antseed/node/payments'
 import { writeVerifierRunManifest, type VerifierRunManifestV1 } from '../../../verifier/audit-artifacts.js'
-import { FIXTURE_CONFIG, referenceFixture, signedBilling, writeSignedAuditRun, type FixtureAudit } from '../../../verifier/model-audit-fixtures.test-support.js'
+import { FIXTURE_CONFIG, peerIdOf, referenceFixture, signedBilling, writeSignedAuditRun, type FixtureAudit } from '../../../verifier/model-audit-fixtures.test-support.js'
 import type { AntseedConfig } from '../../../config/types.js'
-import { submitV2, v2SubmissionSources } from './submit-v2.js'
+import { auditedModels } from '../../../verifier/audited-models.js'
+import { closeFinishedAuditWindows, openAuditWindow } from '../../../verifier/audit-window.js'
+import { loadEpochState } from '../../../verifier/epoch-plan.js'
+import { epochOverviewPath } from '../../../verifier/epoch-overview.js'
+import { dryRunPreparedPath, recordSubmitOutcome, unsentEpochRuns } from '../../../verifier/epoch-submission-record.js'
+import { capturedOffersPath } from '../../../verifier/methods/excessive-price/excessive-price.js'
+import type { PreparedRowDecisionV1 } from '../../../verifier/model-audit.js'
+import { decisionsAfterGuards, submitV2, v2SubmissionSources, type SubmitV2Input } from './submit-v2.js'
 
 function manifest(runId: string, epoch: string, overrides: Partial<VerifierRunManifestV1> = {}): VerifierRunManifestV1 {
   return {
@@ -50,9 +57,19 @@ function mockV2Suite(input: {
   kbfSubmit?: () => Promise<{ hash: string; blockNumber: number; logs: [] }>
   billingSubmit?: () => Promise<{ hash: string; blockNumber: number; logs: [] }>
   previousWindowOpen?: boolean
+  /** The chain moving on while a submit runs; default the epoch it started in. */
+  epochNow?: () => bigint
+  windowOpen?: (epoch: bigint) => boolean
+  onNonceRead?: () => void
   billingServiceEvents?: ServiceBillingAuditedEvent[]
   billingModelEvents?: V2ModelAuditedEvent[]
   sellerOwner?: string
+  roster?: string[]
+  /** Read on every call, so a test can change the chain between the preparation and a send. */
+  kbfServiceEvents?: () => KbfV2ServiceAuditedEvent[]
+  kbfModelEvents?: V2ModelAuditedEvent[]
+  kbfStatus?: () => Partial<KbfV2ServiceStatus>
+  kbfRound?: () => bigint
 }) {
   const kbfCalls: unknown[] = []
   const billingCalls: unknown[] = []
@@ -68,6 +85,7 @@ function mockV2Suite(input: {
       getBlock: async () => ({ timestamp: Math.floor(Date.parse('2026-10-07T02:00:00.000Z') / 1_000) }),
       getTransactionCount: async (_addr: string, tag: string) => {
         if (input.nonceError) throw input.nonceError
+        input.onNonceRead?.()
         return tag === 'pending' ? (input.pendingNonce ?? 5) : (input.latestNonce ?? 5)
       },
     },
@@ -75,9 +93,9 @@ function mockV2Suite(input: {
     agentOwner: async () => sellerOwner,
     agentOwners: async (ids: readonly bigint[]) => ids.map(() => sellerOwner),
     registry: {
-      currentEpoch: async () => input.epoch,
+      currentEpoch: async () => input.epochNow?.() ?? input.epoch,
       epochStartTime: async (e: bigint) => BigInt(Math.floor(Date.parse('2026-10-07T00:00:00.000Z') / 1_000)) + (e - input.epoch) * 86_400n,
-      isAuditWindowOpen: async (e: bigint) => e === input.epoch || (input.previousWindowOpen === true && e === input.epoch - 1n),
+      isAuditWindowOpen: async (e: bigint) => input.windowOpen?.(e) ?? (e === input.epoch || (input.previousWindowOpen === true && e === input.epoch - 1n)),
     },
     boundaries: {
       firstBlockAtOrAfter: async () => 10n,
@@ -85,16 +103,21 @@ function mockV2Suite(input: {
     auditorRegistry: {
       canActAt: async () => true,
       payoutOfAt: async (addr: string) => addr,
+      rosterAt: async () => input.roster ?? [],
     },
     kbf: {
       deploymentBlock: 1,
       enabledChecks: async () => 0b11,
-      reportRound: async () => 0n,
+      reportRound: async () => input.kbfRound?.() ?? 0n,
+      requiredReports: async () => 2,
+      serviceStatus: async () => ({
+        modelHash: '0x' + '00'.repeat(32), verdict: KBF_V2_VERDICT.NONE, epoch: 0n, validUntilEpoch: 0n, updatedAt: 0n, diffChecks: 0, ...input.kbfStatus?.(),
+      }),
       reportKey: async () => '0x' + '00'.repeat(32),
       reportOf: async () => KBF_V2_VERDICT.NONE,
       reportChecksOf: async () => 0,
-      queryServiceAudits: async () => [],
-      queryModelAudits: async () => [],
+      queryServiceAudits: async () => input.kbfServiceEvents?.() ?? [],
+      queryModelAudits: async () => input.kbfModelEvents ?? [],
       simulateSubmit: async () => {},
       errorName: () => null,
       submitModelAudit: async (_signer: unknown, payload: unknown) => {
@@ -108,6 +131,10 @@ function mockV2Suite(input: {
       checkConfigs: async () => DEFAULT_CHECKS,
       liveBillingVerdict: async () => BILLING_VERDICT.NONE,
       reportRoundAt: async () => 0n,
+      requiredFaultReports: async () => 2,
+      serviceStatus: async () => ({
+        modelHash: '0x' + '00'.repeat(32), verdict: BILLING_VERDICT.NONE, penaltyBps: 0, faultFlags: 0, observedFlags: 0, epoch: 0n, validUntilEpoch: 0n, updatedAt: 0n,
+      }),
       reportKey: async () => '0x' + '00'.repeat(32),
       reportOf: async () => ({ verdict: BILLING_VERDICT.NONE, faultFlags: 0 }),
       queryServiceBillingAudits: async () => input.billingServiceEvents ?? [],
@@ -181,6 +208,23 @@ test('submit --run-id on V2 reads that run alone, never the other runs of the ep
   await assert.rejects(sources('run-ccc', false), /run run-ccc belongs to epoch 6/)
   await assert.rejects(sources('run-live', true), /has not completed yet/)
   await assert.rejects(sources('run-day', true), /utc-day epoch fallback/)
+})
+
+test('a run that waited less than the rules is refused off a local fork, also once the config no longer says so', async (t) => {
+  const evidenceDir = await mkdtemp(join(tmpdir(), 'antseed-submit-v2-timing-'))
+  t.after(() => rm(evidenceDir, { recursive: true, force: true }))
+  await writeVerifierRunManifest(evidenceDir, manifest('run-fast', '7', { testTiming: { sellerRetrySpacingSeconds: 1 } }))
+  const { suite, kbfCalls, billingCalls } = mockV2Suite({ epoch: 7n })
+  const submit = (rpcUrl: string, runId?: string) => submitV2({
+    config: { verifier: FIXTURE_CONFIG, payments: { crypto: { chainId: 'base-mainnet' } } } as unknown as AntseedConfig,
+    suite, evidenceDir, banksDir: join(evidenceDir, 'banks'), address: getAddress('0x' + '1'.repeat(40)), signer: null,
+    testTiming: null, target: null, dryRun: true, rpcUrl, ...(runId ? { runId } : {}),
+  })
+  for (const runId of ['run-fast', undefined]) {
+    await assert.rejects(submit('https://rpc.example.com', runId), /waited less than the audit rules .*not rpc\.example\.com/)
+  }
+  await submit('http://127.0.0.1:8545', 'run-fast')
+  assert.deepEqual([kbfCalls, billingCalls], [[], []])
 })
 
 test('submitV2 skips all V2 sends when the signer has a pending transaction or its pending nonce is unreadable', async (t) => {
@@ -300,4 +344,249 @@ test('submitV2 scopes billing event replay to the audited epoch so grace epoch E
     address: auditor.address, signer: auditor, testTiming: null, target: null, dryRun: true,
   })
   assert.deepEqual(dryOutcome.dropped, [], 'grace-epoch 6 billing FAULT must not contaminate epoch 7 billing submission')
+})
+
+/** One submit of a prepared fixture, with nothing published and nothing to confirm unless `overrides` say so. */
+function submitFixture(
+  fixture: Awaited<ReturnType<typeof prepareFixtureRun>>, suite: VerificationV2Suite, overrides: Partial<SubmitV2Input> = {},
+) {
+  return submitV2({
+    config: fixture.config, suite, evidenceDir: fixture.evidenceDir, banksDir: fixture.banksDir, address: fixture.auditor.address,
+    signer: fixture.auditor, testTiming: null, target: null, dryRun: false, pendingTxSettleMs: 0, ...overrides,
+  })
+}
+
+/** The lines `console` printed while `run` ran. */
+async function captured<T>(run: () => Promise<T>): Promise<{ value: T; lines: string[] }> {
+  const { log, warn } = console
+  const lines: string[] = []
+  console.log = (...args: unknown[]) => { lines.push(args.join(' ')) }
+  console.warn = (...args: unknown[]) => { lines.push(args.join(' ')) }
+  try {
+    return { value: await run(), lines }
+  } finally {
+    console.log = log
+    console.warn = warn
+  }
+}
+
+const OTHER_AUDITOR = getAddress('0x' + '6'.repeat(40))
+function kbfEvent(auditor: string, overrides: Partial<KbfV2ServiceAuditedEvent> = {}): KbfV2ServiceAuditedEvent {
+  return {
+    agentId: 1n, serviceHash: serviceHash('model-a'), auditor, modelHash: modelHash('model-a'), verdict: KBF_V2_VERDICT.SAME, checks: 0, round: 0n,
+    reports: 1, required: 1, blockNumber: 15, logIndex: 1, transactionHash: '0x' + 'a1'.repeat(32), ...overrides,
+  }
+}
+
+test('once the chain is in the next epoch KBF V2 publishes nothing, and billing still goes out in its own window', async (t) => {
+  const fixture = await prepareFixtureRun(t, '7')
+  const directory = join(fixture.evidenceDir, '..', 'published')
+  let now = 7n
+  // The epoch moves right before the first send: after the preparation, before anything is public.
+  const mock = mockV2Suite({ epoch: 7n, epochNow: () => now, onNonceRead: () => { now = 8n }, windowOpen: (epoch) => epoch === 7n || epoch === 8n })
+  const outcome = await submitFixture(fixture, mock.suite, { target: { kind: 'local-test', directory } })
+  assert.equal(mock.kbfCalls.length, 0)
+  assert.equal(outcome.kbf?.failed, 1)
+  assert.match(outcome.kbf!.unsent[0]!, /the chain is in epoch 8 now, so nothing of model-a from epoch 7 is published/)
+  assert.equal(mock.billingCalls.length, 1, 'the failed publication is not reused: billing publishes the evidence itself')
+  assert.match((mock.billingCalls[0] as { evidenceUri: string }).evidenceUri, /^ipfs:\/\//)
+})
+
+test('an unreadable epoch right before the upload publishes nothing', async (t) => {
+  const fixture = await prepareFixtureRun(t, '7')
+  const directory = join(fixture.evidenceDir, '..', 'published')
+  let sending = false
+  const down = () => { if (sending) throw new Error('rpc down') }
+  const mock = mockV2Suite({
+    epoch: 7n, epochNow: () => { down(); return 7n }, windowOpen: (epoch) => { down(); return epoch === 7n }, onNonceRead: () => { sending = true },
+  })
+  const outcome = await submitFixture(fixture, mock.suite, { target: { kind: 'local-test', directory }, confirm: async () => {} })
+  assert.match(outcome.kbf!.unsent[0]!, /could not read the epoch on the chain right before the upload \(rpc down\)/)
+  assert.match(outcome.billing[0]!.unsent[0]!, /could not read the epoch on the chain/)
+  assert.deepEqual([mock.kbfCalls, mock.billingCalls], [[], []])
+  assert.deepEqual(await readdir(directory).catch(() => []), [])
+})
+
+test('a publication KBF V2 made is not reused by billing once the billing window closed', async (t) => {
+  const fixture = await prepareFixtureRun(t, '7')
+  const directory = join(fixture.evidenceDir, '..', 'published')
+  const run = async (closes: boolean) => {
+    let open = true
+    const mock = mockV2Suite({
+      epoch: 7n, windowOpen: (epoch) => open && epoch === 7n,
+      kbfSubmit: async () => { open = !closes; return { hash: '0x' + '11'.repeat(32), blockNumber: 20, logs: [] } },
+    })
+    // Both are prepared before the first send, as with the confirmation prompt.
+    return { mock, outcome: await submitFixture(fixture, mock.suite, { target: { kind: 'local-test', directory }, confirm: async () => {} }) }
+  }
+  const open = await run(false)
+  const uri = (call: unknown) => (call as { evidenceUri: string }).evidenceUri
+  assert.equal(uri(open.mock.billingCalls[0]), uri(open.mock.kbfCalls[0]), 'one upload for both')
+
+  const again = await prepareFixtureRun(t, '7')
+  Object.assign(fixture, again)
+  const closed = await run(true)
+  assert.equal(closed.mock.kbfCalls.length, 1)
+  assert.equal(closed.mock.billingCalls.length, 0)
+  assert.match(closed.outcome.billing[0]!.unsent[0]!, /the billing audit window of epoch 7 is closed, so nothing of model-a from epoch 7 is published/)
+})
+
+/** A built-in audited model: only their waiting reports have a confirmer. */
+const WAITING_MODEL = Object.keys(auditedModels()).sort()[0]!
+
+/** An epoch whose only result waits beside a confirmation of seller 2 that has started and is to be audited again. */
+async function waitingConfirmationFixture(t: test.TestContext) {
+  const root = await mkdtemp(join(tmpdir(), 'antseed-submit-v2-hold-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const evidenceDir = join(root, 'evidence')
+  const banksDir = join(root, 'banks')
+  const [auditor, seller, confirmed] = Array.from({ length: 3 }, () => new Wallet(Wallet.createRandom().privateKey)) as [Wallet, Wallet, Wallet]
+  const audit: FixtureAudit = { agentId: '1', seller, model: WAITING_MODEL, service: WAITING_MODEL, verdict: 'SAME', reference: referenceFixture(WAITING_MODEL, 20) }
+  const billing = await signedBilling({ audit, behaviour: { protocols: ['openai-chat-completions'], cache: 'exact' } })
+  await openAuditWindow({ evidenceDir, epoch: '7', model: WAITING_MODEL, runId: 'run-1', sellers: [peerIdOf(seller)], now: () => Date.parse('2026-10-07T00:01:00.000Z') })
+  await writeSignedAuditRun({
+    evidenceDir, banksDir, runId: 'run-1', epoch: '7', auditor, audits: [{ ...audit, billing }],
+    failures: { [WAITING_MODEL]: [{
+      peerId: peerIdOf(confirmed), agentId: '2', service: WAITING_MODEL, status: 'FAILED' as const, reason: 'connection reset',
+      outcomeReason: { version: 1, code: 'transport_error', summary: 'connection reset', retryable: true, source: 'transport', affectedBatchCount: 1, totalBatchCount: 1, nextAction: 'retry later' } as never,
+      confirming: ['kbf'], confirmingReportedAt: Date.parse('2026-10-06T22:00:00.000Z') / 1_000,
+    }] },
+  })
+  await closeFinishedAuditWindows({ evidenceDir, epoch: '7', state: await loadEpochState(evidenceDir, '7'), secondsLeftInEpoch: 86_400 })
+  const config = { verifier: FIXTURE_CONFIG } as unknown as AntseedConfig
+  return { evidenceDir, banksDir, auditor, seller, config }
+}
+
+test('a model is held in both contracts while a confirmation of it, still this auditor\'s turn, waits to be audited again', async (t) => {
+  const fixture = await waitingConfirmationFixture(t)
+  const waiting = { agentId: 2n, modelHash: modelHash(WAITING_MODEL), serviceHash: serviceHash(WAITING_MODEL), verdict: KBF_V2_VERDICT.DIFF, checks: 1, required: 2 }
+  const roster = [OTHER_AUDITOR, fixture.auditor.address]
+  // The other auditor's DIFF on seller 2 waits in KBF V2, and this auditor confirms it.
+  const held = mockV2Suite({ epoch: 7n, roster, kbfServiceEvents: () => [kbfEvent(OTHER_AUDITOR, waiting)] })
+  const { value, lines } = await captured(() => submitFixture(fixture, held.suite))
+  assert.deepEqual([held.kbfCalls, held.billingCalls], [[], []])
+  assert.equal(value.kbf, null)
+  assert.ok(lines.some((line) => /confirmation\(s\) of this model wait to be audited again/.test(line)))
+  const unsent = await unsentEpochRuns(fixture.evidenceDir, '7')
+  assert.ok(unsent?.outstanding?.items.some((item) => /1: held for the model's confirmations/.test(item)))
+
+  // Unreadable turns hold it too.
+  const unreadable = mockV2Suite({ epoch: 7n, roster, kbfServiceEvents: () => { throw new Error('rpc down') } })
+  const failed = await captured(() => submitFixture(fixture, unreadable.suite).catch((error: Error) => error.message))
+  assert.ok(failed.lines.some((line) => /every confirmation waiting to be audited again holds its model this time/.test(line)))
+  assert.deepEqual([unreadable.kbfCalls, unreadable.billingCalls], [[], []])
+
+  // Settled, or never this auditor's: nothing waits any more, so the model goes out.
+  const settled = mockV2Suite({ epoch: 7n, roster, kbfServiceEvents: () => [kbfEvent(OTHER_AUDITOR, waiting)], kbfRound: () => 1n })
+  await submitFixture(fixture, settled.suite)
+  assert.deepEqual([settled.kbfCalls.length, settled.billingCalls.length], [1, 1])
+})
+
+test('an audit reported this epoch is not sent again, and goes out on the same evidence once a revocation dropped it', async (t) => {
+  const fixture = await prepareFixtureRun(t, '7')
+  const first = mockV2Suite({ epoch: 7n })
+  await submitFixture(fixture, first.suite)
+  const evidenceHash = (first.kbfCalls[0] as { evidenceHash: string }).evidenceHash
+  const own = kbfEvent(fixture.auditor.address, { transactionHash: '0x' + '11'.repeat(32) })
+  const chain = {
+    kbfServiceEvents: () => [own],
+    kbfModelEvents: [{
+      modelHash: modelHash('model-a'), auditor: fixture.auditor.address, epoch: 7n, evidenceHash, evidenceUri: '', resultCount: 1,
+      blockNumber: 15, logIndex: 2, transactionHash: own.transactionHash,
+    }],
+  }
+  const again = mockV2Suite({ epoch: 7n, ...chain })
+  const left = await submitFixture(fixture, again.suite)
+  assert.equal(again.kbfCalls.length, 0)
+  assert.deepEqual(left.dropped.filter((row) => row.audit === 'kbf').map((row) => row.code), ['already-on-chain'])
+  // The round moved and nothing was recorded since: the report no longer counts.
+  const revoked = mockV2Suite({ epoch: 7n, ...chain, kbfRound: () => 1n })
+  const resent = await submitFixture(fixture, revoked.suite)
+  assert.equal(revoked.kbfCalls.length, 1)
+  assert.deepEqual([resent.kbf?.submitted, resent.kbf?.recovered], [1, 0])
+})
+
+test('a report another auditor makes after the preparation stops the send', async (t) => {
+  const fixture = await prepareFixtureRun(t, '7')
+  let sending = false
+  const mock = mockV2Suite({ epoch: 7n, onNonceRead: () => { sending = true }, kbfServiceEvents: () => (sending ? [kbfEvent(OTHER_AUDITOR)] : []) })
+  const outcome = await submitFixture(fixture, mock.suite)
+  assert.equal(mock.kbfCalls.length, 0)
+  assert.equal(outcome.kbf?.held, 1)
+  assert.match(outcome.kbf!.unsent[0]!, /already judged this epoch/)
+  assert.equal(mock.billingCalls.length, 1, 'billing has its own reports')
+})
+
+test('a submit records what it left unsent, then covers its runs, and writes the epoch overview', async (t) => {
+  const fixture = await prepareFixtureRun(t, '7')
+  const pending = mockV2Suite({ epoch: 7n, pendingNonce: 6, latestNonce: 5 })
+  await submitFixture(fixture, pending.suite, { confirm: async () => {} })
+  const left = await unsentEpochRuns(fixture.evidenceDir, '7')
+  assert.deepEqual(left?.runIds, ['run-1'])
+  assert.deepEqual(left?.outstanding?.items, [
+    'KBF V2: model-a: not sent while earlier transaction(s) are pending', 'billing: model-a: not sent while earlier transaction(s) are pending',
+  ])
+  await submitFixture(fixture, mockV2Suite({ epoch: 7n }).suite)
+  assert.equal(await unsentEpochRuns(fixture.evidenceDir, '7'), null, 'everything was sent')
+  assert.match(await readFile(epochOverviewPath(fixture.evidenceDir, '7'), 'utf8'), /model-a/)
+})
+
+test('the first submit of an epoch says once what the last one left, and that its billing can still go out', async (t) => {
+  const fixture = await prepareFixtureRun(t, '6')
+  await recordSubmitOutcome(fixture.evidenceDir, '6', ['run-1'], ['KBF V2: model-a: failed (rpc down)'])
+  const submit = () => captured(() => submitFixture(fixture, mockV2Suite({ epoch: 7n, previousWindowOpen: true }).suite))
+  const warned = (lines: string[]) => lines.filter((line) => /Epoch 6 ended with results that may never have reached the chain/.test(line))
+  const first = warned((await submit()).lines)
+  assert.equal(first.length, 1)
+  assert.match(first[0]!, /KBF V2: model-a: failed \(rpc down\).*billing audit window is still open/)
+  assert.deepEqual(warned((await submit()).lines), [])
+  const idle = await captured(() => submitFixture(fixture, mockV2Suite({ epoch: 9n }).suite))
+  assert.ok(idle.lines.some((line) => /Nothing to submit: no verifier run completed this epoch yet/.test(line)))
+})
+
+test('a dry run leaves what both contracts decided, and no submission record', async (t) => {
+  const fixture = await prepareFixtureRun(t, '7')
+  const read = async () => JSON.parse(await readFile(dryRunPreparedPath(fixture.evidenceDir, '7'), 'utf8')) as { state: string; runIds: string[]; rows: PreparedRowDecisionV1[] }
+  await submitFixture(fixture, mockV2Suite({ epoch: 7n }).suite, { dryRun: true })
+  const sent = await read()
+  assert.deepEqual([sent.state, sent.runIds, sent.rows.map((row) => row.decision)], ['complete', ['run-1'], ['send']])
+  assert.equal((await unsentEpochRuns(fixture.evidenceDir, '7'))?.outstanding, null)
+  // A dry run that fails half-way never leaves the older file looking current.
+  await assert.rejects(submitFixture(fixture, mockV2Suite({ epoch: 7n, kbfServiceEvents: () => { throw new Error('rpc down') } }).suite, { dryRun: true }), /rpc down/)
+  assert.equal((await read()).state, 'incomplete')
+})
+
+test('a dry run\'s row is sent when either contract takes it, else it has the reason closest to a send', () => {
+  const row = (agentId: string, decision: PreparedRowDecisionV1['decision'] = 'send'): PreparedRowDecisionV1 => ({
+    model: 'model-a', peerId: '', agentId, service: 'model-a', serviceHash: serviceHash('model-a'), auditId: null, reportKey: null, evidenceHash: null,
+    verdict: 'SAME', decision, reasonCode: decision === 'send' ? null : 'failed',
+  })
+  const drop = (agentId: bigint, code: string, held = false) => ({ agentId, serviceHash: serviceHash('model-a'), reason: code, code, ...(held ? { held: true as const } : {}) })
+  const result = decisionsAfterGuards([row('1'), row('2'), row('3'), row('4', 'excluded')], [
+    { model: 'model-a', sent: [], dropped: [drop(1n, 'third-opinion'), drop(2n, 'third-opinion'), drop(3n, 'already-on-chain')], none: null },
+    { model: 'model-a', sent: [{ agentId: 1n, serviceHash: serviceHash('model-a') }], dropped: [drop(2n, 'confirmation-hold', true), drop(3n, 'already-on-chain')], none: null },
+  ])
+  assert.deepEqual(result.decisions.map((entry) => [entry.decision, entry.reasonCode]), [
+    ['send', null], ['held', 'confirmation-hold'], ['already-on-chain', 'already-on-chain'], ['excluded', 'failed'],
+  ])
+  assert.deepEqual(result.alreadyOnChain, [{ model: 'model-a', count: 1 }])
+  assert.deepEqual(decisionsAfterGuards([row('1')], [{ model: 'model-a', sent: [], dropped: [], none: 'no-role' }]).decisions[0]!.reasonCode, 'no-role')
+})
+
+test('captured offers the excessive-price check cannot use never stop the billing results', async (t) => {
+  // An unreadable file, a malformed one, and offers with no chain configured to judge them against.
+  for (const write of [
+    async (path: string) => { await mkdir(path, { recursive: true }) },
+    async (path: string) => { await writeFile(path, JSON.stringify({ kind: 'antseed-verifier-captured-offers', offers: [null] })) },
+    async (path: string) => { await writeFile(path, JSON.stringify({ kind: 'antseed-verifier-captured-offers', offers: [{ model: 'model-a' }] })) },
+  ]) {
+    const fixture = await prepareFixtureRun(t, '7')
+    const path = capturedOffersPath(fixture.evidenceDir, 'run-1')
+    await mkdir(join(path, '..'), { recursive: true })
+    await write(path)
+    const mock = mockV2Suite({ epoch: 7n })
+    const { lines } = await captured(() => submitFixture(fixture, mock.suite))
+    assert.equal(mock.billingCalls.length, 1)
+    assert.ok(lines.some((line) => /captured offers|excessive-price check could not run/.test(line)))
+  }
 })

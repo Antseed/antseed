@@ -13,7 +13,7 @@ import {
   type ResolvedAuditReference,
 } from '@antseed/model-verifier'
 import { loadConfig } from '../../../config/loader.js'
-import { createVerifierClient, useVerifierEventCache } from '../../payment-utils.js'
+import { requireVerificationSuite } from '../../payment-utils.js'
 import { getGlobalOptions } from '../types.js'
 
 interface CheckOptions {
@@ -74,10 +74,9 @@ export function registerVerifierCheckCommand(verifier: Command): void {
       if (options.audit) {
         resolved = await resolveAuditReference(options.audit, resolveOptions)
       } else {
-        useVerifierEventCache(getGlobalOptions(command).dataDir)
         const config = await loadConfig(getGlobalOptions(command).config)
-        const verifierClient = createVerifierClient(config, options.rpcUrl ? { rpcUrl: options.rpcUrl } : {})
-        const latest = latestPublishedAudit(await verifierClient.queryModelAudits({ model: modelHash(model) }))
+        const suite = requireVerificationSuite(config, options.rpcUrl ? { rpcUrl: options.rpcUrl } : {})
+        const latest = latestPublishedAudit(await suite.kbf.queryModelAudits({ modelHash: modelHash(model) }))
         if (!latest) throw new Error(`no published on-chain audit found for ${model}`)
         log(`Audit      ${latest.evidenceUri} (epoch ${latest.epoch}, block ${latest.blockNumber})`)
         resolved = await resolveAuditReference(latest.evidenceUri, { ...resolveOptions, evidenceHash: latest.evidenceHash })

@@ -438,13 +438,11 @@ export interface MethodEnv {
    * the native-route price gate (before peer deduplication so replay admission can select a replay-recognized offer),
    * regardless of their Chat-route price. Absent where no run lists it apart; then `sellers` stands for it.
    */
-  readonly billingSellers?: ReadonlyArray<{ peerId: string; service: string; protocols?: readonly string[] }>
+  readonly billingSellers?: ReadonlyArray<{ peerId: string; service: string; protocols?: readonly string[]; provider?: string | null }>
   /** How a request reaches a seller with its signed bytes captured (`sendSignedRequest`); the limiter is the questions'. */
   seller: Required<Pick<SignedSellerRequestInput, 'proxyBaseUrl' | 'responseAuthReader' | 'limiter' | 'requestTimeoutMs'>> & {
     /** The buyer's spend feed, read-only, when it can be opened: what the billing check compares payments with. */
     spendReader?: RequestSpendReader | null
-    /** Whether the running buyer reports native-only routing support (`/_antseed/status`). */
-    nativeProtocolOnly?: boolean
   }
   /** The audited model itself, asked by the auditor. */
   reference: ReferenceOracle
@@ -482,6 +480,8 @@ export interface SellerAuditStart {
     protocols?: readonly string[]
     /** The seller's advertised prices for the service; absent when unknown. */
     pricing?: BillingCallPrices | null
+    /** The seller's provider that speaks its native API untranslated (`BillingSeller.provider`). */
+    provider?: string | null
   }
   /** The audit's question set: a test asks its reference on the route this set was enrolled on. */
   bank: KbfReferenceV1

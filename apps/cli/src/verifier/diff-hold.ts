@@ -19,7 +19,7 @@ import type { SubmissionCandidate } from './submission-delta.js'
  */
 export const DIFF_HOLD_EPOCHS = 1
 
-/** The part of a service's on-chain status the hold reads (`VerifierClient.serviceStatusByHash`). */
+/** The part of a service's on-chain status the hold reads (`V2ReportSource.serviceStatusByHash`). */
 export interface DiffHoldStatus {
   verdict: VerifierVerdict
   /** The epoch the stored verdict was recorded in; 0 when there is none. */

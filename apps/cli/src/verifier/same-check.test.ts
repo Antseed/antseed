@@ -29,7 +29,6 @@ import {
   type SameCheckCandidate,
 } from './same-check.js'
 import { sellerSignatureProblem, type StoredSignedAnswer } from './seller-signature.js'
-import { sameCheckChanged } from '../cli/commands/verifier/submit.js'
 
 const randomWallet = (): Wallet => new Wallet(Wallet.createRandom().privateKey)
 const first = randomWallet()
@@ -222,26 +221,6 @@ test('a DIFF that only FLIPS flagged, through the confirmer\'s audit: each FLIPS
   assert.deepEqual(firstLook([], ['flips', 'kbf'], VERIFIER_VERDICT.SAME), ['exclude', 'flips-not-confirmation'])
   // Another test the waiting DIFF also names still confirms from a first look, as before.
   assert.deepEqual(firstLook(['kbf', 'flips'], [], VERIFIER_VERDICT.DIFF, ['kbf', 'flips']), ['send', 'kbf'])
-})
-
-test('the final reread before sending keeps a FLIPS confirmation\'s identity: a confirmation is sent as prepared, an untagged first look and a changed report are held', async () => {
-  const waiting: FirstFlag = { auditor: first.address, peerId: peerIdOf(sellers[1]!), evidenceUri: `ipfs://${CID}`, evidenceHash: '0x1', reportedAt: REPORTED_AT, checks: ['flips'] }
-  const auditedAt = REPORTED_AT + CONFIRMATION_MIN_DELAY_SECONDS
-  const filter = (firsts: FirstFlag[]) => async (_model: string, candidates: readonly SameCheckCandidate[]) => candidates.map((candidate) => decide(candidate, firsts))
-  // As prepared: a confirmation of FLIPS whose confirm-stage FLIPS flagged, with the decision it stores.
-  const confirming = { checks: ['flips'] as AuditCheckId[], reportedAt: REPORTED_AT }
-  const prepared = decide({ ...candidate(2n, VERIFIER_VERDICT.DIFF, ['flips'], ['kbf'], auditedAt), confirming }, [waiting])
-  assert.equal(prepared.kind, 'send')
-  const result = {
-    agentId: '2', serviceHash: serviceHash(MODEL), verdict: 'DIFF', auditedAt, flaggedBy: ['flips'], passedBy: ['kbf'],
-    confirmation: prepared.kind === 'send' ? prepared.confirmation : undefined, confirming,
-  } as unknown as Parameters<typeof sameCheckChanged>[1][number]
-  assert.equal(await sameCheckChanged('0xmodel', [result], filter([waiting])), null, 'sent as prepared')
-  // The same row without its identity reads as a first look: held.
-  const { confirming: _dropped, ...untagged } = result as unknown as Record<string, unknown>
-  assert.match(await sameCheckChanged('0xmodel', [untagged as never], filter([waiting])) ?? '', /only a confirmation of it/)
-  // The waiting report changed since: held, and built again.
-  assert.match(await sameCheckChanged('0xmodel', [result], filter([{ ...waiting, reportedAt: REPORTED_AT + 60 }])) ?? '', /confirms another report/)
 })
 
 test('a confirmation is credited only to the report it was made for: the same tests and the same report time', () => {
@@ -552,12 +531,6 @@ test('submit leaves out a DIFF another check flagged, holds one it cannot read, 
     assert.match(excluded.get('3') ?? '', /a DIFF is confirmed only by the same check, so nothing is sent and the seller keeps its record/)
     assert.match(excluded.get('4') ?? '', /could not be read from its published evidence \(no model audit was found/)
     assert.deepEqual(confirming.prepared.heldBack.map((line) => line.split(':')[0]), ['model-a 4'], 'only the unreadable one is tried again')
-
-    // Right before the send the rule is decided again on fresh events: the same evidence still holds…
-    assert.equal(await sameCheckChanged(audit.modelHash, audit.evidence.results, filter), null)
-    // …and a first report that changed meanwhile (here: it is no longer waiting) makes it be built again.
-    const later = sameCheckFilter({ events: [], auditor: second.address, reader: reader(files, firstAudit.evidenceHash) })
-    assert.match(await sameCheckChanged(audit.modelHash, audit.evidence.results, later) ?? '', /the waiting DIFF it answers changed since its evidence was prepared/)
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
@@ -711,24 +684,6 @@ test('a waiting billing DIFF is read from the first auditor\'s signed evidence, 
     const refusedUsage = await prepare(directory, first, 'tampered', [{ ...fixture('2', 'DIFF'), reference, billing: tampered }])
     assert.deepEqual(refusedUsage.prepared.audits.flatMap((entry) => entry.results), [])
     assert.match(refusedUsage.prepared.excluded.map((entry) => entry.reason).join('\n'), /invalid audit evidence: .*billing check session g1 call 4: its usage is not the one in its signed response/)
-  } finally {
-    await rm(directory, { recursive: true, force: true })
-  }
-})
-
-test('a first look prepared before the other auditor\'s DIFF landed is decided again before it is sent', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'antseed-same-check-'))
-  try {
-    const { audit: firstAudit, files } = await firstAuditor(directory)
-    // B prepares agent 3's DIFF (its pre-check) while nothing waits: a first look.
-    const own = await prepare(directory, second, 'second', [fixture('3', 'DIFF', true)], {
-      sameCheck: sameCheckFilter({ events: [], auditor: second.address, reader: reader(files, firstAudit.evidenceHash) }),
-    })
-    const [audit] = own.prepared.audits as [PreparedModelAudit]
-    assert.equal(audit.evidence.results[0]?.confirmation, undefined)
-    // A's DIFF on agent 3, by its questions, lands before B sends: B's evidence would now confirm another check.
-    const now = sameCheckFilter({ events: [report(3n, VERIFIER_VERDICT.DIFF)], auditor: second.address, reader: reader(files, firstAudit.evidenceHash) })
-    assert.match(await sameCheckChanged(audit.modelHash, audit.evidence.results, now) ?? '', /agent 3: .*a DIFF is confirmed only by the same check/)
   } finally {
     await rm(directory, { recursive: true, force: true })
   }

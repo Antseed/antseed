@@ -17,7 +17,7 @@ import { GPU_CAP_ID, NODE_TEE_CAP_ID, PROVIDER_TEE_CAP_ID, SELLER_BOUND_CAP_ID, 
  *
  * A NONE is a revocation vote only when the round judged a quote: `inconclusive` marks a NONE the
  * round could not decide (the seller unreachable, an HTTP error, a malformed answer, no quote, the
- * quote's collateral not reachable, a passing node claim whose `seller-bound` claim is missing or
+ * quote's collateral or the token's signing keys not reachable, a passing node claim whose `seller-bound` claim is missing or
  * failed, or a passing node claim without an image digest). Nothing is reported for an
  * inconclusive verdict.
  */
@@ -39,8 +39,10 @@ const DIGEST = /sha256:([0-9a-f]{64})/
 
 /**
  * Node-claim details that say nothing about the seller's TEE: the round never got a quote to judge
- * (`runVerify`'s transport failures, the cap's missing quote), or the quote could not be checked
- * because its collateral was out of reach. A quote that was checked and failed is not here.
+ * (`runVerify`'s transport failures, the cap's missing quote), or the quote or Confidential Space
+ * token could not be checked because its collateral or Google's signing keys were out of reach. A
+ * quote or token that was checked and failed is not here, nor is a token naming a key Google does
+ * not publish (`no applicable key found`): the seller picks that key id.
  */
 const INCONCLUSIVE_DETAILS: readonly RegExp[] = [
   /^attestation request failed:/,
@@ -50,6 +52,9 @@ const INCONCLUSIVE_DETAILS: readonly RegExp[] = [
   /^seller returned no TDX quote$/,
   /^TDX quote was not verified$/,
   /^quote verification failed: .*(fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|timed? ?out|network)/i,
+  // jose's key-set fetch errors. "Extension Header Parameter" errors quote a name the seller put in
+  // its token, so they never count, whatever that name says.
+  /^Confidential Space token verification failed: (?!Extension Header Parameter )(?:Expected 200 OK from the JSON Web Key Set|Failed to parse the JSON Web Key Set|JSON Web Key Set (?:malformed|members)|.*(?:fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ERR_JWKS_TIMEOUT|socket hang up|timed? ?out|network|\bHTTP (?:429|5\d\d)\b))/i,
 ]
 
 /** Whether a failed node claim's detail says the round could not judge the TEE at all. */

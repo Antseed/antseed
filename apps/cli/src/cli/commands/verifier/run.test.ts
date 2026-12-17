@@ -14,7 +14,6 @@ import {
 import { setAuditedModelsForTesting } from '../../../verifier/audited-models.js'
 import { sellerLedgerPath } from '../../../verifier/probe-bank.js'
 import { registerVerifierCommands } from './index.js'
-import { validateRunEpoch } from './submit.js'
 import {
   enrollmentRequestBudget,
   filterCompatibleResumeCandidates,
@@ -58,8 +57,8 @@ test('verifier submit and rewards expose the auditor controls', () => {
   const verifier = command().commands.find((entry) => entry.name() === 'verifier')!
   const options = (name: string) => verifier.commands.find((entry) => entry.name() === name)!
     .options.map((option) => option.long)
-  assert.deepEqual(options('submit'), ['--run-id', '--no-publish-ipfs', '--dry-run', '--publish-only', '--auditor', '--yes', '--rpc-url', '--keystore', '--skip-version-check', '--v2'])
-  assert.deepEqual(options('rewards'), ['--epochs', '--claim', '--yes', '--auditor', '--rpc-url', '--settle', '--force', '--legacy'])
+  assert.deepEqual(options('submit'), ['--run-id', '--no-publish-ipfs', '--dry-run', '--auditor', '--yes', '--rpc-url', '--keystore', '--skip-version-check'])
+  assert.deepEqual(options('rewards'), ['--epochs', '--claim', '--yes', '--auditor', '--rpc-url', '--settle', '--force'])
 })
 
 test('verifier run accepts one model, all configured models, or an auditor assignment', () => {
@@ -381,30 +380,6 @@ test('--auditor cannot be combined with an explicit model, --all, or --resume-ru
   assert.throws(() => validateAssignedModeOptions('model-a', { auditor }), /--auditor/)
   assert.throws(() => validateAssignedModeOptions(undefined, { auditor, all: true }), /--auditor/)
   assert.throws(() => validateAssignedModeOptions(undefined, { auditor, resumeRun: 'run-1' }), /--resume-run/)
-})
-
-test('submit only accepts runs audited in the current on-chain epoch', () => {
-  const manifest = {
-    version: 1 as const,
-    kind: 'antseed-verifier-run-manifest' as const,
-    runId: 'run-1',
-    state: 'completed' as const,
-    epoch: '7',
-    epochSource: 'onchain' as const,
-    epochStartedAt: '1970-01-01T00:11:40.000Z',
-    epochEndsAt: '1970-01-01T00:13:20.000Z',
-    startedAt: '1970-01-01T00:12:00.000Z',
-    completedAt: '1970-01-01T00:13:00.000Z',
-    summaryPath: '/tmp/summary.json',
-    modelOrder: [],
-    models: [],
-    failureCount: 0,
-  }
-  const window = { epoch: 7n, startedAt: 700, endsAt: 800 }
-  assert.doesNotThrow(() => validateRunEpoch(manifest, window))
-  assert.throws(() => validateRunEpoch({ ...manifest, epochSource: 'utc-day' }, window), /epoch fallback/)
-  assert.throws(() => validateRunEpoch(manifest, { ...window, epoch: 8n }), /current on-chain epoch is 8/)
-  assert.throws(() => validateRunEpoch({ ...manifest, completedAt: '1970-01-01T00:13:30.000Z' }, window), /outside/)
 })
 
 test('verifier run retries what is left for up to --max-rounds rounds; --resume-run is one round', async () => {

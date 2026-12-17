@@ -64,7 +64,8 @@ library ModelCheckCodes {
 ///         `penaltyBpsPerUndeterminedSq > 0` adds a quadratic slash on UNDETERMINED too). The
 ///         combined cut is clamped at 10,000 bps and buyers take `buyerPenaltyShareBps` of it (all
 ///         of it by default). When no DIFF or UNDETERMINED is live, live SAMEs give the seller and
-///         buyers `min(same * bonusBpsPerSame, maxBonusBps)`.
+///         buyers `min(same * bonusBpsPerSame, maxBonusBps)`. While that is 0, live SAMEs keep the
+///         agent's active bit (`FLAG_LIVE`), so a bonus raised later applies to them at once.
 contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     uint256 public constant MAX_RESULTS_PER_AUDIT = 256;
     uint256 public constant MAX_EVIDENCE_URI_BYTES = 256;
@@ -414,9 +415,12 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
             }
             return _penaltyEffect(penalty);
         }
-        uint256 bonus = uint256(same) * bonusBpsPerSame;
+        if (same == 0) return VerificationEffects.neutral();
+        uint256 capped = uint256(same) * bonusBpsPerSame;
         uint256 maxBonus = maxBonusBps;
-        return VerificationEffects.symmetricBonus(uint16(bonus > maxBonus ? maxBonus : bonus));
+        if (capped > maxBonus) capped = maxBonus;
+        if (capped == 0) return VerificationEffects.neutralLive();
+        return VerificationEffects.symmetricBonus(uint16(capped));
     }
 
     // ═══════════════════════════════════════════════════════════════════

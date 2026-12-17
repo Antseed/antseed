@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { getChainConfig, resolveChainConfig, verificationV2Addresses } from '../src/payments/chain-config.js';
+import { CHAIN_CONFIGS, getChainConfig, resolveChainConfig, verificationV2Addresses } from '../src/payments/chain-config.js';
 import { DEPLOYED_CONTRACT_ADDRESSES } from '../src/payments/generated-contract-addresses.js';
 
 describe('recognized-usage deployment configuration', () => {
@@ -84,6 +84,13 @@ describe('recognized-usage deployment configuration', () => {
     const config = resolveChainConfig({ chainId: 'base-local', kbfAuditsV2Address: '0x0000000000000000000000000000000000000a05' });
     expect(config.auditorRegistryAddress).toBeUndefined();
     expect(() => verificationV2Addresses(config)).toThrow(/partly configured/);
+  });
+
+  it('exposes no retired V1 verification field on any chain', () => {
+    const retired = ['verificationContractAddress', 'verificationResultsAddress', 'verificationPointsPolicyAddress', 'verificationDeployBlock'];
+    for (const config of [...Object.values(CHAIN_CONFIGS), resolveChainConfig({ chainId: 'base-mainnet' })]) {
+      expect(Object.keys(config).filter((key) => retired.includes(key)), config.chainId).toEqual([]);
+    }
   });
 
   it('does not expose mainnet deployment metadata for local chains', () => {

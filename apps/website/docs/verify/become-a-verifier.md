@@ -1,14 +1,14 @@
 ---
 title: Become a verifier
 slug: /verify
-description: Set up an Antseed verifier from scratch and run your first KBF audit, one of the first of many verification methods on the network, checking that sellers serve the models they advertise.
+description: Set up an Antseed verifier from scratch and run your first audit, checking that sellers serve the models they advertise and bill them correctly.
 ---
 
 # Become a verifier
 
-A verifier (on-chain: an **auditor**) checks that sellers serve the model they advertise. It buys from sellers like any other buyer, compares their answers with the genuine model's, and gives each seller a `SAME`, `DIFF` or `UNDETERMINED` verdict.
+A verifier (on-chain: an **auditor**) checks that sellers serve the model they advertise. It buys from sellers like any other buyer, compares their answers with the genuine model's, and gives each seller a model verdict (`SAME`, `DIFF` or `UNDETERMINED`) and a billing verdict (`CLEAN`, `FAULT` or `UNDETERMINED`).
 
-This guide sets up **KBF audits** (Knowledge Boundary Fingerprinting). KBF is one of the first verification methods Antseed is launching, and one of many: more ways to verify sellers and protect model integrity are coming. See [Model verification](/docs/model-verification#one-method-among-many).
+This guide sets up **model audits** (Knowledge Boundary Fingerprinting, KBF) and the **billing audits** made in the same run. See [What goes on-chain](/docs/model-verification#what-goes-on-chain) for every kind of audit and its contract.
 
 ## Quick start
 
@@ -27,7 +27,7 @@ antseed-verifier verifier status
 ```
 
 - Each `watch` tick runs `verifier run` and then `verifier submit --yes`. The run builds each model's question set for the epoch (the same questions for every seller, never used again), audits every seller of your models and retries failures. The submit sends only the results that aren't on-chain yet.
-- Keep `watch` running all epoch. Other auditors submit `DIFF`s that need your confirmation at any time, and you have 12 hours to confirm each one before the next auditor is asked. `watch` picks them up within one tick (see [Confirmations](/docs/verify/audits#confirmations-from-other-auditors)). A single `verifier run` and `verifier submit` sends your own audits once and confirms nothing that arrives later.
+- Keep `watch` running all epoch. Other auditors submit `DIFF`s and billing `FAULT`s that need your confirmation at any time, and you have 12 hours to confirm each one before the next auditor is asked. `watch` picks them up within one tick (see [Confirmations](/docs/verify/audits#confirmations-from-other-auditors)). A single `verifier run` and `verifier submit` sends your own audits once and confirms nothing that arrives later.
 - `submit` publishes the audit evidence on IPFS, so set `PINATA_JWT` first (`--no-publish-ipfs` submits without it).
 - Optional: before you're approved, you can try an audit with `antseed-verifier verifier run --all` (see [step 3](#3-try-an-audit-optional)). It isn't submitted.
 - To check every submit yourself, run `verifier watch --no-submit`: it audits and confirms without signing anything, and you send the results with `verifier submit` before each confirmation's 12 hours and the epoch are over. See [Keeping a verifier running](/docs/verify/audits#keeping-a-verifier-running).
@@ -79,7 +79,7 @@ Then open `$ANTSEED_VERIFIER_DIR/config.json` and add the chain and the referenc
 }
 ```
 
-- You don't set the verification contract: the CLI knows its address and deploy block on Base. Only for your own deployment (for example a local test chain), set `payments.crypto.verificationContractAddress` together with `verificationDeployBlock`, the block it was deployed in. Without the block, the CLI searches the whole chain history for the approved auditors.
+- The verification contracts come from the CLI's built-in chain configuration, which lists none on Base mainnet yet (see [Contract addresses](/docs/contracts#verification-contracts)). For your own deployment, such as a local test chain, set all nine under `payments.crypto`: `auditorRegistryAddress`, `verificationRegistryAddress`, `verificationRewardsAddress`, `epochBoundariesAddress`, `kbfAuditsV2Address`, `billingAuditsAddress`, `captiveBaseAuditsAddress`, `teeAttestationAuditsAddress` and `verificationPointsPolicyV2Address`. They are one deployment, so setting only some of them doesn't work. Set `verificationV2DeployBlock` too, the block they were deployed from, as the floor for event searches.
 - `referenceEndpoint` is where the genuine answers come from. The example uses OpenRouter, which serves every audited model with one key. To use other providers, see [Reference upstreams](/docs/verify/audits#reference-upstreams).
 - Leave `buyer.maxPricing` at the `config init` default. If you start from an existing config, such as your desktop app's, check its cap first: a lower one stops the audit.
 
@@ -166,7 +166,7 @@ export PINATA_JWT=…
 antseed-verifier verifier watch
 ```
 
-It asks for your auditor key's password once when it starts; under systemd or pm2, set `ANTSEED_KEYSTORE_PASSWORD` instead. Every 10 minutes it audits your models, confirms the `DIFF`s other auditors need you to confirm, and submits what isn't on-chain yet. A new epoch starts on the next tick. If you stop it, your confirmations go to the next auditor after 12 hours, and results you haven't submitted when the epoch ends are lost. See [Keeping a verifier running](/docs/verify/audits#keeping-a-verifier-running).
+It asks for your auditor key's password once when it starts; under systemd or pm2, set `ANTSEED_KEYSTORE_PASSWORD` instead. Every 10 minutes it does the [duties](/docs/verify/audits#keeping-a-verifier-running) that are yours, audits your models, confirms the `DIFF`s and `FAULT`s other auditors need you to confirm, and submits what isn't on-chain yet. A new epoch starts on the next tick. If you stop it, your confirmations go to the next auditor after 12 hours, and results you haven't submitted when the epoch ends are lost. See [Keeping a verifier running](/docs/verify/audits#keeping-a-verifier-running).
 
 ## Logs
 

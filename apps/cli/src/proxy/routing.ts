@@ -35,17 +35,6 @@ export type CandidatePeerRouteSelection = {
 }
 
 export const REQUIRED_PARAMETERS_HEADER = 'x-antseed-required-parameters'
-
-/**
- * An internal buyer routing constraint the verifier's billing probes send: the request reaches the pinned seller only in
- * its own API, through an offer that speaks it natively, never translated to another API. Never forwarded to a seller.
- */
-export const NATIVE_PROTOCOL_ONLY_HEADER = 'x-antseed-native-protocol-only'
-
-/** Whether the native-protocol-only header asks for a native route: exactly `1`, spaces aside. */
-export function isNativeProtocolOnlyHeader(value: string | undefined): boolean {
-  return value?.trim() === '1'
-}
 const REQUIRED_PARAMETER_PATTERN = /^[a-z][a-z0-9_.-]{0,63}$/
 const MAX_REQUIRED_PARAMETERS = 16
 
@@ -107,8 +96,6 @@ export interface RoutePlanOptions {
   preferFreeRoutes?: boolean
   /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
   requiredParameters?: readonly string[]
-  /** Only an offer that speaks the request's API natively: no route that translates it (`NATIVE_PROTOCOL_ONLY_HEADER`). */
-  nativeProtocolOnly?: boolean
 }
 
 export function getExplicitProviderOverride(request: SerializedHttpRequest): string | null {
@@ -232,7 +219,10 @@ export function findAdvertisedServiceOffer(
 
 /**
  * Look up the offer for one exact `(provider, serviceId)` already chosen by
- * route planning, without expanding to other canonical aliases.
+ * route planning, without expanding to other canonical aliases. A seller can
+ * advertise ids that differ only in case, at different prices: the id in the
+ * planned case wins (a healthy offer of it first), and another case is used
+ * only when the seller has no offer in the planned one.
  */
 export function findExactAdvertisedServiceOffer(
   peer: PeerInfo,
@@ -241,7 +231,8 @@ export function findExactAdvertisedServiceOffer(
   includeFailing = false,
 ): NetworkServiceOffer | null {
   const wantedProvider = provider.toLowerCase()
-  const wantedService = serviceId.trim().toLowerCase()
+  const plannedService = serviceId.trim()
+  const wantedService = plannedService.toLowerCase()
   const modelKey = canonicalModelKey(serviceId)
   if (!wantedService || !modelKey) return null
   const offers = buildNetworkServiceOffers([peer], {
@@ -250,7 +241,8 @@ export function findExactAdvertisedServiceOffer(
     only: (offerProvider, advertisedService) => offerProvider.toLowerCase() === wantedProvider
       && advertisedService.trim().toLowerCase() === wantedService,
   })
-  return offers[0] ?? null
+  const sameCase = offers.filter((offer) => offer.serviceId.trim() === plannedService)
+  return sameCase.find((offer) => !isServiceHealthFailing(offer.health)) ?? sameCase[0] ?? offers[0] ?? null
 }
 
 /**
@@ -335,7 +327,6 @@ function selectProviderByProtocol(
   candidates: string[],
   requestProtocol: ServiceApiProtocol,
   getSupportedProtocols: (provider: string) => ServiceApiProtocol[],
-  nativeProtocolOnly = false,
 ): PeerProtocolRoutePlan | null {
   let transformedFallback: PeerProtocolRoutePlan | null = null
   for (const provider of candidates) {
@@ -352,7 +343,7 @@ function selectProviderByProtocol(
     }
   }
 
-  return nativeProtocolOnly ? null : transformedFallback
+  return transformedFallback
 }
 
 function offerBillingProtocols(offer: NetworkServiceOffer): string[] {
@@ -440,22 +431,16 @@ type CompatiblePlan = PeerProtocolRoutePlan & {
   selection: NonNullable<PeerProtocolRoutePlan['selection']>
 }
 
-interface AdvertisedProtocolSelectionOptions {
-  includeFailing: boolean
-  voice: unknown
-  preferFreeRoutes: boolean
-  requiredParameters: readonly string[]
-  nativeProtocolOnly?: boolean
-}
-
 function selectAdvertisedServiceByProtocol(
   peer: PeerInfo,
   candidates: string[],
   requestProtocol: ServiceApiProtocol,
   requestedService: string,
-  options: AdvertisedProtocolSelectionOptions,
+  includeFailing: boolean,
+  voice: unknown,
+  preferFreeRoutes: boolean,
+  requiredParameters: readonly string[],
 ): PeerProtocolRoutePlan | null {
-  const { includeFailing, voice, preferFreeRoutes, requiredParameters, nativeProtocolOnly = false } = options
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
     const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
@@ -476,7 +461,6 @@ function selectAdvertisedServiceByProtocol(
       }
       const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols)
       if (!selection) continue
-      if (nativeProtocolOnly && selection.requiresTransform) continue
       compatible.push({
         offer,
         plan: { provider, selection, serviceId: offer.serviceId },
@@ -520,7 +504,7 @@ export function resolvePeerRoutePlan(
   explicitProvider: string | null,
   options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
-  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [], nativeProtocolOnly = false } = options
+  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [] } = options
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
     .filter((provider) => provider.length > 0)
@@ -582,13 +566,10 @@ export function resolvePeerRoutePlan(
         candidates,
         requestProtocol,
         requestedService,
-        {
-          includeFailing,
-          voice,
-          preferFreeRoutes,
-          requiredParameters,
-          nativeProtocolOnly,
-        },
+        includeFailing,
+        voice,
+        preferFreeRoutes,
+        requiredParameters,
       )
       if (exactPlan) return exactPlan
     }
@@ -605,7 +586,6 @@ export function resolvePeerRoutePlan(
     candidates,
     requestProtocol,
     (provider) => getPeerProviderProtocols(peer, provider, requestedService, serviceFilterMode),
-    nativeProtocolOnly,
   )
 }
 

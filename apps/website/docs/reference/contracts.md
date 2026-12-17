@@ -29,9 +29,6 @@ Settlement, fees, and channel mechanics are described in [Payments](/docs/paymen
 | AntseedPointsPolicyRegistry | `0x212D2C1058b84507de248a147aaFeB08fb19E3b6` | Ordered usage-point policies |
 | AntseedWashTradingPointsPolicy | `0x7a605aaa3c725aa25012dfDeD6B5dddcC561D6e5` | Zeroes points for proven wash traders |
 | AntseedWashTradingRegistry | `0xc02a111CB94332Cc31C08E079cbe781880b2121C` | Proven wash-trading verdicts |
-| AntseedVerificationPointsPolicy | `0xD58393a752b3b7bdBea6231E0e24C11403e9f32f` | Scales points by model-verification results |
-| AntseedVerificationResults | `0x139ab1722a62a23371f491220902c460E9fAeAb2` | Model-verification verdicts and verifier rewards |
-| AntseedKbfAudits | `0x86B92DC48EF7c5a12de6e44409E83C8EF36657Ff` | KBF audits: auditors, reports and credits |
 | AntseedEmissionsGate | `0xE60a31E6CD2F8455503cA0B3f6545Dd3DDF543BD` | ANTS emission schedule and allocations |
 | AntseedSellerPoolsRewards | `0x83cc5B9AA0c8cB8683F35462c385a5BAAa755EE5` | Staker rewards |
 | AntseedUsageRewards | `0x78330bF154172F1137219Bb559d4F3A270B3201F` | Buyer and seller usage rewards |
@@ -39,6 +36,22 @@ Settlement, fees, and channel mechanics are described in [Payments](/docs/paymen
 | AntseedLegacyRewardsPoolRegistry | `0xF76590430d9fCe0E871107Aa1f1AE796B0d03a11` | Legacy locked-rewards pool adapter |
 
 The protocol reserve that receives USDC protocol fees is read from `AntseedRegistry.protocolReserve()` (currently `0xBF348D3eEDA2012c60375ebFe4Eb46511859f70F`).
+
+### Verification contracts
+
+The built-in configuration lists no Base mainnet addresses for the verification contracts yet. [Model verification](/docs/model-verification#what-goes-on-chain) explains how they work together.
+
+| Contract | Role |
+|---|---|
+| AntseedVerificationRegistry | Combines the verification results into one multiplier per seller |
+| AntseedKbfAuditsV2 | Model audits: SAME, DIFF and UNDETERMINED |
+| AntseedBillingAudits | Billing audits: CLEAN, FAULT and UNDETERMINED |
+| AntseedCaptiveBaseAudits | Captive-buyer audits of finished epochs |
+| AntseedTeeAttestationAudits | Confirmed TEE attestations |
+| AntseedVerificationRewards | Auditor credits and rewards |
+| AntseedVerificationPointsPolicyV2 | Applies the registry's multipliers to usage points |
+| AntseedAuditorRegistry | Auditor roles and payout addresses per epoch |
+| AntseedEpochBoundaries | First block of each epoch |
 
 ### Legacy contracts
 

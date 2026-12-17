@@ -1,4 +1,4 @@
-import { computeCostUsdc, extractRequestedService, isExposedResponseHeader, isRequestFreeByPrice, selectBillingRoute, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse, type ServicePricing } from '@antseed/node'
+import { computeCostUsdc, extractRequestedService, isExposedResponseHeader, isRequestFreeByPrice, normalizeRoutedService, selectBillingRoute, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse, type ServicePricing } from '@antseed/node'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { pickProviderForPeer } from './routing.js'
 import { TELEMETRY_HEADERS } from './telemetry-headers.js'
@@ -112,6 +112,18 @@ function toResolvedPricing(pricing: ServicePricing | null | undefined): Resolved
 }
 
 /**
+ * Normalizes the requested service name the exact same way buyer-core (`resolveRequestBilling`)
+ * does before selecting a billing route, looking up active session pricing, or emitting the
+ * `x-antseed-service` telemetry header.
+ */
+export function resolveTelemetryService(
+  peer: PeerInfo,
+  request: SerializedHttpRequest,
+): string | undefined {
+  return normalizeRoutedService(extractRequestedService(peer, request))
+}
+
+/**
  * Resolves the provider, token tariff, and unit-pricing flag from the same
  * buyer-core billing route (`selectBillingRoute`) and free-by-price gate
  * (`isRequestFreeByPrice`) that meter the request, so telemetry never diverges
@@ -121,19 +133,6 @@ function toResolvedPricing(pricing: ServicePricing | null | undefined): Resolved
  * rates unknown (omitting rate headers) otherwise rather than reconstructing
  * refreshed discovery pricing.
  */
-/**
- * Normalizes the requested service name the exact same way buyer-core (`resolveRequestBilling`)
- * does before selecting a billing route, looking up active session pricing, or emitting the
- * `x-antseed-service` telemetry header.
- */
-export function resolveTelemetryService(
-  peer: PeerInfo,
-  request: SerializedHttpRequest,
-): string | undefined {
-  const requested = extractRequestedService(peer, request)
-  return requested?.trim() || requested
-}
-
 function resolveTelemetryBilling(
   peer: PeerInfo,
   request: SerializedHttpRequest,

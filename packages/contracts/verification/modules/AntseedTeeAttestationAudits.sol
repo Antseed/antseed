@@ -50,11 +50,11 @@ import { VerificationLib } from "../lib/VerificationLib.sol";
 ///
 ///         Parameter lifetimes: bonuses apply at once to every live attestation; `validityEpochs`
 ///         applies to confirmations from then on; a quorum change starts a new round (pending reports
-///         are dropped, live attestations stay). If `nodeSellerBonusBps` is raised from 0 while
-///         agents already hold live NODE attestations without an active bit, call
-///         `verificationRegistry.syncActive(slot, agentId)`. To pause TEE bonuses, disable the slot
-///         with `verificationRegistry.setModuleEnabled(slot, false)`: live Full-TEE attestations keep
-///         their active bit and come back at once when the slot is re-enabled.
+///         are dropped, live attestations stay). Every live attestation keeps its active bit, NODE at
+///         a 0 bonus included (`FLAG_LIVE`), so raising `nodeSellerBonusBps` from 0 applies to live
+///         NODE attestations at once. To pause TEE bonuses, disable the slot with
+///         `verificationRegistry.setModuleEnabled(slot, false)`: live attestations keep their active
+///         bit and come back at once when the slot is re-enabled.
 ///
 ///         Auditor registry requirements: `payoutOfAt` is stable within an epoch, and
 ///         `revocationNonce()` never decreases.
@@ -244,9 +244,7 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
         uint256 validUntil = epoch + validityEpochs;
         if (validUntil > type(uint40).max) revert InvalidValue();
         _latest[agentId] = TeeAttestation(owner, level, uint40(epoch), uint40(validUntil));
-        if (level == TeeLevel.FULL_STACK || nodeSellerBonusBps != 0) {
-            verificationRegistry.markActive(agentId);
-        }
+        verificationRegistry.markActive(agentId);
         emit TeeAttestationConfirmed(epoch, agentId, owner, level, imageDigest, uint40(validUntil), evidenceHash);
     }
 
@@ -259,7 +257,7 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
         TeeAttestation memory latest = _latest[agentId];
         if (!_isLive(agentId, latest)) return VerificationEffects.neutral();
         uint16 bonusBps = latest.level == TeeLevel.FULL_STACK ? fullStackSellerBonusBps : nodeSellerBonusBps;
-        if (bonusBps == 0) return VerificationEffects.neutral();
+        if (bonusBps == 0) return VerificationEffects.neutralLive();
         return VerificationEffects.symmetricBonus(bonusBps);
     }
 

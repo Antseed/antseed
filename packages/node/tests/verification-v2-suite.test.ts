@@ -5,6 +5,11 @@ import {
   VerificationContractClient,
   VerificationV2Suite,
   VerificationV2WiringError,
+  VerificationRegistryClient,
+  VERIFIER_VERDICT,
+  serviceHash,
+  sortServiceResults,
+  validateAuditorProfile,
   type AuditRewardsConfig,
   type VerificationV2Addresses,
 } from '../src/payments/evm/verification/index.js';
@@ -103,6 +108,67 @@ describe('VerificationV2Suite.assertWiring', () => {
     expect(mismatches).toMatch(/tee\.identityRegistry\(\)/);
     expect(mismatches).toMatch(/billing\.sellerPools\(\)/);
     expect(mismatches).toMatch(/captive\.sellerPools\(\)/);
+  });
+});
+
+describe('shared verification helpers', () => {
+  it('normalizes service names before hashing', () => {
+    expect(serviceHash('  GPT-5.6-SOL ')).toBe(serviceHash('gpt-5.6-sol'));
+  });
+
+  it('orders results by agent, then service hash', () => {
+    const hash = (byte: string) => '0x' + byte.repeat(32);
+    const result = (agentId: bigint, serviceHash: string) => ({ agentId, serviceHash, verdict: VERIFIER_VERDICT.SAME });
+    expect(sortServiceResults([result(2n, hash('01')), result(1n, hash('02')), result(1n, hash('01'))]))
+      .toEqual([result(1n, hash('01')), result(1n, hash('02')), result(2n, hash('01'))]);
+  });
+
+  it('mirrors the contract verdict enum', () => {
+    expect(VERIFIER_VERDICT).toEqual({ NONE: 0, SAME: 1, DIFF: 2, UNDETERMINED: 3 });
+  });
+
+  it('validates auditor profile lengths and links', () => {
+    expect(() => validateAuditorProfile({ name: 'Acme', iconUri: 'ipfs://bafy', url: 'https://acme.example/a?b=1' })).not.toThrow();
+    expect(() => validateAuditorProfile({ name: '', iconUri: '', url: '' })).not.toThrow();
+    expect(() => validateAuditorProfile({ name: 'a'.repeat(65), iconUri: '', url: '' })).toThrow(/longer than 64/);
+    expect(() => validateAuditorProfile({ name: 'a\nb', iconUri: '', url: '' })).toThrow(/control/);
+    for (const bad of ['javascript:alert(1)', 'http://x.example', 'https://', 'https://x.example/a b', 'https://x.example/"x', 'https://x.example/<x>']) {
+      expect(() => validateAuditorProfile({ name: '', iconUri: bad, url: '' }), bad).toThrow(/profile icon/);
+    }
+    expect(() => validateAuditorProfile({ name: '', iconUri: '', url: `https://${'a'.repeat(250)}` })).toThrow(/longer than 256/);
+  });
+
+  it('refuses the profile characters the roster refuses', () => {
+    // Every printable ASCII character the contract's `isSafeChar` accepts.
+    const safe = Array.from({ length: 0x7e - 0x20 }, (_, i) => String.fromCharCode(0x21 + i)).filter((c) => !'"\'<>\\`'.includes(c)).join('');
+    for (let i = 0; i < safe.length; i += 60) {
+      const part = safe.slice(i, i + 60);
+      expect(() => validateAuditorProfile({ name: ` ${part}`, iconUri: `ipfs://${part}`, url: `https://${part}` }), part).not.toThrow();
+    }
+    for (const bad of ['"', "'", '<', '>', '\\', '`', '\n', '\x00', '\x7f', '\x80', 'é', '\u0430', '\u200b', '\u202e', '😀']) {
+      const label = JSON.stringify(bad);
+      expect(() => validateAuditorProfile({ name: `a${bad}b`, iconUri: '', url: '' }), label).toThrow(/profile name contains/);
+      expect(() => validateAuditorProfile({ name: '', iconUri: `ipfs://a${bad}b`, url: '' }), label).toThrow(/profile icon contains/);
+      expect(() => validateAuditorProfile({ name: '', iconUri: '', url: `https://a${bad}b` }), label).toThrow(/profile url contains/);
+    }
+    expect(() => validateAuditorProfile({ name: 'a b', iconUri: '', url: '' })).not.toThrow();
+    expect(() => validateAuditorProfile({ name: '', iconUri: '', url: 'https://a b' })).toThrow(/profile url contains/);
+  });
+});
+
+describe('VerificationContractClient read cache', () => {
+  it('reads without ethers\' 250 ms cache, on the fallback provider and its backends too', async () => {
+    const option = (provider: unknown) => (provider as { _getOption(key: string): unknown })._getOption('cacheTimeout');
+    const config = { rpcUrl: 'http://127.0.0.1:1', contractAddress: ADDRESSES.verificationRegistry, evmChainId: 31337 };
+    expect(option(new VerificationRegistryClient(config).provider)).toBe(-1);
+    const { provider } = new VerificationRegistryClient({ ...config, fallbackRpcUrls: ['http://127.0.0.1:2'] });
+    const backends = (provider as unknown as { providerConfigs: Array<{ provider: unknown }> }).providerConfigs;
+    expect(backends.map((backend) => option(backend.provider))).toEqual([-1, -1]);
+    // The fallback provider keeps no option getter: two identical reads within 250 ms must both reach it.
+    const perform = vi.spyOn(provider as unknown as { _perform(request: unknown): Promise<unknown> }, '_perform').mockResolvedValue('0x10');
+    await provider.getBlockNumber();
+    await provider.getBlockNumber();
+    expect(perform).toHaveBeenCalledTimes(2);
   });
 });
 

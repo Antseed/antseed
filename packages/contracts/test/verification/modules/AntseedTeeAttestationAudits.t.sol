@@ -7,7 +7,7 @@ import { ERC721 } from "@openzeppelin/contracts/token/ERC721/ERC721.sol";
 import { ERC1967Proxy } from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 
 import { IERC8004Registry } from "../../../interfaces/IERC8004Registry.sol";
-import { IVerificationModule } from "../../../interfaces/IVerificationModule.sol";
+import { IVerificationModule, VerificationEffects } from "../../../interfaces/IVerificationModule.sol";
 import { AntseedVerificationRegistry } from "../../../verification/AntseedVerificationRegistry.sol";
 import { AntseedAuditorRegistry } from "../../../verification/AntseedAuditorRegistry.sol";
 import { AntseedTeeAttestationAudits } from "../../../verification/modules/AntseedTeeAttestationAudits.sol";
@@ -179,7 +179,9 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertEq(uint8(a.level), uint8(NODE));
         assertEq(a.auditedEpoch, EPOCH);
         assertEq(a.validUntilEpoch, EPOCH + 2);
-        assertEq(verificationRegistry.agentActiveMask(agentId), 0, "neutral NODE does not mark active");
+        assertEq(
+            verificationRegistry.agentActiveMask(agentId), uint16(1) << SLOT, "a live NODE marks active at 0 bonus"
+        );
         assertTrue(tee.confirmed(_key(NODE, IMAGE)));
 
         IVerificationModule.Effect memory e = tee.liveEffect(agentId);
@@ -187,7 +189,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertEq(e.buyerCapBps, BPS);
         assertEq(e.sellerBonusBps, 0);
         assertEq(e.buyerBonusBps, 0);
-        assertEq(e.flags, 0);
+        assertEq(e.flags, VerificationEffects.FLAG_LIVE);
     }
 
     function test_fullStackDefaultGivesTwentyFivePercentSymmetricBonus() public {
@@ -414,13 +416,13 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         AntseedTeeAttestationAudits.TeeAttestation memory a = tee.latestAttestation(agentId);
         assertEq(a.owner, newOwner);
         assertEq(uint8(a.level), uint8(NODE));
-        assertFalse(_activeBit(SLOT), "neutral NODE keeps active bit clear");
+        assertTrue(_activeBit(SLOT), "a live NODE sets the active bit again");
         assertEq(_settledSellerBps(), BPS);
 
-        // Full TEE restores the active bit and +25% bonus for the new owner.
+        // Full TEE gives the new owner the +25% bonus.
         _attest(auditors[2], FULL, IMAGE);
         _attest(auditors[3], FULL, IMAGE);
-        assertTrue(_activeBit(SLOT), "Full TEE restores the active bit");
+        assertTrue(_activeBit(SLOT));
         assertEq(_settledSellerBps(), 12_500);
     }
 
@@ -723,6 +725,51 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         _confirm(FULL);
         assertTrue(_activeBit(SLOT));
         assertEq(_settledSellerBps(), 12_500);
+    }
+
+    /// @dev Confirms NODE at a 0 bonus, raises the bonus to 500 and lowers it to 0 again: the live
+    ///      attestation keeps its bit throughout, so each change applies without `syncActive`.
+    function _confirmNodeAndToggleBonus() private {
+        assertEq(tee.nodeSellerBonusBps(), 0);
+        _confirm(NODE);
+        assertTrue(_activeBit(SLOT));
+        assertEq(_settledSellerBps(), 10_000);
+        assertFalse(verificationRegistry.pruneInactive(SLOT, agentId), "a live NODE keeps its bit");
+        assertTrue(_activeBit(SLOT));
+
+        tee.setParams(500, 2_500, 2, 2);
+        (uint16 sellerBps, uint16 buyerBps) = verificationRegistry.settlementMultipliers(agentId);
+        assertEq(sellerBps, 10_500, "raised without syncActive");
+        assertEq(buyerBps, 10_500);
+
+        tee.setParams(0, 2_500, 2, 2);
+        assertFalse(verificationRegistry.pruneInactive(SLOT, agentId));
+        assertEq(tee.liveEffect(agentId).flags, VerificationEffects.FLAG_LIVE);
+    }
+
+    function _assertPruned() private {
+        assertEq(tee.liveEffect(agentId).flags, 0, "plain neutral");
+        assertTrue(verificationRegistry.pruneInactive(SLOT, agentId));
+        assertFalse(_activeBit(SLOT));
+    }
+
+    function test_zeroBonusNodeStaysActiveUntilExpired() public {
+        _confirmNodeAndToggleBonus();
+        _enterEpoch(EPOCH + 2, 0);
+        _assertPruned();
+    }
+
+    function test_zeroBonusNodeStaysActiveUntilRevoked() public {
+        _confirmNodeAndToggleBonus();
+        _revoke(auditors[2]);
+        _revoke(auditors[3]);
+        _assertPruned();
+    }
+
+    function test_zeroBonusNodeStaysActiveUntilTransferred() public {
+        _confirmNodeAndToggleBonus();
+        identity.setOwner(agentId, newOwner);
+        _assertPruned();
     }
 
     // ── registry wiring ──────────────────────────────────────────────

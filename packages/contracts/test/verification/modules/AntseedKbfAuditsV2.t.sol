@@ -304,7 +304,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
     }
 
     /// @dev H-5: `diffReplacementReports` defaults to 2 so a single rogue auditor cannot erase a live DIFF.
-    function test_diffReplacementReports_defaultsToOneAndConfigurable() public {
+    function test_diffReplacementReports_defaultsToTwoAndConfigurable() public {
         assertEq(kbf.diffReplacementReports(), 2);
         _report(auditorA, DIFF);
         _report(auditorB, DIFF);
@@ -585,6 +585,48 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         _report(auditorA, SAME);
         _enterEpoch(EPOCH + 2, 0);
         assertEq(_effect().sellerBonusBps, 0, "validityEpochs passed");
+    }
+
+    /// @dev A live SAME keeps its active bit while either bonus parameter is 0, so restoring the
+    ///      bonus applies at once; an expired one is pruned.
+    function test_effect_zeroBonusKeepsLiveSameActive() public {
+        _report(auditorA, SAME);
+        assertEq(_settledBps(), 10_200);
+        uint16[2][2] memory zeroed = [[uint16(0), 5_000], [uint16(200), 0]];
+        for (uint256 i; i < zeroed.length; ++i) {
+            kbf.setEffectParams(zeroed[i][0], zeroed[i][1], 400, 10_000);
+            assertEq(_effect().sellerBonusBps, 0);
+            assertEq(_effect().flags, VerificationEffects.FLAG_LIVE);
+            assertEq(_settledBps(), BPS);
+            assertFalse(verificationRegistry.pruneInactive(KBF_SLOT, agentId), "a live SAME keeps its bit");
+            assertEq(verificationRegistry.agentActiveMask(agentId), uint16(1) << KBF_SLOT);
+
+            kbf.setEffectParams(200, 5_000, 400, 10_000);
+            assertEq(_settledBps(), 10_200, "restored without syncActive");
+        }
+
+        kbf.setEffectParams(0, 5_000, 400, 10_000);
+        _enterEpoch(EPOCH + 2, 0);
+        assertEq(_effect().flags, 0, "expired: plain neutral");
+        assertTrue(verificationRegistry.pruneInactive(KBF_SLOT, agentId));
+        assertEq(verificationRegistry.agentActiveMask(agentId), 0);
+    }
+
+    /// @dev An owner clear leaves no live verdict behind, so the bit goes even before the old expiry.
+    function test_effect_clearedSameIsPruned() public {
+        _report(auditorA, SAME);
+        bytes32[] memory services = new bytes32[](1);
+        services[0] = SERVICE_A;
+        kbf.clearModelServiceStatuses(agentId, services);
+        assertEq(_effect().flags, 0);
+        assertTrue(verificationRegistry.pruneInactive(KBF_SLOT, agentId));
+        assertEq(verificationRegistry.agentActiveMask(agentId), 0);
+    }
+
+    function _settledBps() private view returns (uint16 sellerBps) {
+        uint16 buyerBps;
+        (sellerBps, buyerBps) = verificationRegistry.settlementMultipliers(agentId);
+        assertEq(buyerBps, sellerBps, "symmetric");
     }
 
     function test_effect_paramsValidation() public {

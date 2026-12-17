@@ -21,23 +21,6 @@ import {
   type BillingV1,
 } from './billing.js'
 
-/** Run-cause inactivity reason recorded when the running buyer does not report native-only routing support. */
-export const BUYER_NATIVE_PROTOCOL_UNSUPPORTED_REASON = 'the running buyer does not support native-only billing probes'
-const BILLING_INACTIVE_FILE = 'billing-inactive.json'
-
-/**
- * Shared predicate for whether native billing probes can run: requires both the billing check toggle
- * (`billingEnabled !== false`) and a running buyer verified to support native-only routing
- * (`buyerSupportsNativeOnly === true`). Used across retry give-up, planning, enrollment, target
- * classification, and screen creation so an unsupported or unknown buyer never applies the native price gate.
- */
-export function nativeBillingWork(
-  billingEnabled: boolean | undefined,
-  buyerSupportsNativeOnly: boolean | undefined,
-): boolean {
-  return billingEnabled !== false && buyerSupportsNativeOnly === true
-}
-
 /**
  * Whether a carried billing record is kept on resume/retry rather than re-probed:
  * a record stopped before its first call asked the seller nothing, so a resume/retry asks it;
@@ -108,32 +91,21 @@ export const BILLING_CHECK: RecordCheck<'billing'> = {
     // stopped while running is kept, so the calls it paid for stay in the audit's cost.
     keeps: keepsCarriedBillingRecord,
     ready: (audit) => own.ready(audit.bank),
-    check: (audit) => own.check(
+    // Without a provider that speaks the seller's API natively the buyer proxy would translate the probes, so none is sent.
+    check: async (audit) => (audit.seller.provider === null ? null : own.check(
       { ...audit.seller, protocols: audit.seller.protocols ?? [], pricing: audit.seller.pricing ?? null },
       audit.bank,
       { suppression: asSuppression(audit.thinking.seller), unsuppressed: reasoningUnsuppressed(audit.thinking.seller) },
       audit.clock,
-    ),
+    )),
   }),
   toggle: { key: 'billing', pinned: true },
   fingerprint: billingFingerprint,
-  whyNoRecord: async (read) => {
-    const stored = await read(BILLING_INACTIVE_FILE)
-    if (stored && typeof stored === 'object' && typeof (stored as { reason?: unknown }).reason === 'string') {
-      return (stored as { reason: string }).reason
-    }
-    return null
-  },
   // The billing check of this model's sellers (`createBillingScreen`): the skeleton is written and measured on the
   // reference once, and its crowd is every seller of the model the buyer would audit with its native offer within the
   // cap (`MethodEnv.billingSellers`), since the crowd is asked in its own API too.
   forRun: (run) => (env) => {
     const { model, seller, reference, limiters, report } = env
-    if (!nativeBillingWork(true, seller.nativeProtocolOnly)) {
-      void report.file(BILLING_INACTIVE_FILE, { model, reason: BUYER_NATIVE_PROTOCOL_UNSUPPORTED_REASON }).catch(() => undefined)
-      report.warn(`${model}: ${BUYER_NATIVE_PROTOCOL_UNSUPPORTED_REASON}; restart the buyer to run the billing check`)
-      return null
-    }
     const ask = (bank: KbfReferenceV1): BillingReferenceAsk => {
       // The bank's own thinking fields go before each ask's own, so a reasoning model answers within the reply limit.
       // Never its prefill: an assistant turn is input the reference would count.
@@ -157,7 +129,7 @@ export const BILLING_CHECK: RecordCheck<'billing'> = {
         }
       }
     }
-    const { spendReader, nativeProtocolOnly: _nativeProtocolOnly, ...sellerInput } = seller
+    const { spendReader, ...sellerInput } = seller
     return createBillingScreen<KbfReferenceV1>({
       model,
       sellers: env.billingSellers ?? env.sellers,

@@ -51,7 +51,7 @@ export function untilAbortedOr<T, U>(promise: Promise<T>, signal: AbortSignal, f
   return raceAbort<T, U>(promise, signal, (resolve) => resolve(fallback))
 }
 
-/** A seller's peer id as the verifier compares it: lower case, without `0x`. It does not trim. */
+/** A seller's peer id as the verifier compares it: trimmed, lower case, without `0x`. */
 export function peerComparisonKey(peerId: string): string {
-  return peerId.toLowerCase().replace(/^0x/, '')
+  return peerId.trim().toLowerCase().replace(/^0x/, '')
 }

@@ -126,7 +126,7 @@ export class UsageAccountingClient extends BaseEvmClient {
       fromBlock,
       toBlock,
       (start, end) => contract.queryFilter(eventFilter, start, end),
-      options,
+      { resolveLatestBlock: () => this._provider.getBlockNumber(), ...options },
     );
     return logs.flatMap((log) => {
       if (!('args' in log) || !log.args) return [];

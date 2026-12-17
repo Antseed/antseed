@@ -2,17 +2,19 @@ import type { AbstractSigner } from 'ethers'
 import { AUDITOR_ROLE, KBF_V2_VERDICT, kbfV2CheckFlag, type KbfV2ServiceResult, type VerificationV2Suite } from '@antseed/node/payments'
 import { checkLabel, type AuditCheckId } from '../audit-checks.js'
 import { resultTimeKey, type PreparedModelAudit } from '../model-audit.js'
-import type { SameCheckCandidate, SameCheckDecision } from '../same-check.js'
 import { MODEL_CHECK_BITS, projectModel } from './projection.js'
 import { outcome, revertReason, type PublishOutcome } from './outcome.js'
-import { sameCheckCandidate, sameCheckDrop, selfOwnedAgents, sortRows, type DroppedRow } from './v2-common.js'
+import {
+  guardRows, recheckRows, rowAuditedAt, sameCheckCandidate, selfOwnedAgents, sortRows, withConfirmations,
+  type DroppedRow, type GuardedRow, type ModuleGuards, type RecheckInput,
+} from './v2-common.js'
 
 /**
  * The KBF V2 audit of one prepared model audit: each seller's model verdict alone (`projectModel`), for the current
  * epoch only. A DIFF names the checks of the model tests that flagged it, and only checks enabled on chain; a test whose
  * check is disabled does not count. Rows go out only when this auditor holds the KBF role now, the agent is not its own
- * or its payout's, its report this round (verdict or checks) differs, and the same-check lets a DIFF that answers a
- * waiting one through.
+ * or its payout's, its report this round (verdict or checks) differs, and the guards (`guardRows`) let it through. A row
+ * that answers a waiting DIFF names it in the evidence (`withConfirmations`).
  */
 export interface KbfV2Prepared {
   /** The audit with model verdicts, or null when nothing of it can go out. */
@@ -20,56 +22,57 @@ export interface KbfV2Prepared {
   results: KbfV2ServiceResult[]
   dropped: DroppedRow[]
   reason: string | null
+  /** Nothing can go out because the epoch moved on: its results are lost. */
+  closed?: true
 }
 
 export async function prepareKbfV2(input: {
   suite: VerificationV2Suite
   self: string
   audit: PreparedModelAudit
-  sameCheck?: (modelHash: string, candidates: readonly SameCheckCandidate[]) => Promise<Array<SameCheckDecision | null>>
-}): Promise<KbfV2Prepared> {
+} & Partial<ModuleGuards>): Promise<KbfV2Prepared> {
   const { suite, self, audit } = input
   const none = (reason: string): KbfV2Prepared => ({ audit: null, results: [], dropped: [], reason })
   const epoch = await suite.registry.currentEpoch()
-  if (audit.expectedEpoch !== epoch) return none(`KBF V2 takes only the current epoch (${epoch}); this audit is of epoch ${audit.expectedEpoch}`)
+  if (audit.expectedEpoch !== epoch) {
+    return { ...none(`KBF V2 takes only the current epoch (${epoch}); this audit is of epoch ${audit.expectedEpoch}`), closed: true }
+  }
   if (!await suite.auditorRegistry.canActAt(self, epoch, AUDITOR_ROLE.KBF)) return none(`${self} has no KBF role in epoch ${epoch}`)
   const payout = await suite.auditorRegistry.payoutOfAt(self, epoch)
   const enabledChecks = await suite.kbf.enabledChecks()
   const rows = audit.evidence.results
   const own = await selfOwnedAgents(suite, rows.map((row) => BigInt(row.agentId)), self, payout)
   const dropped: DroppedRow[] = []
-  const kept: Array<{ row: (typeof rows)[number]; value: number; checks: number; candidate: SameCheckCandidate }> = []
+  const ready: GuardedRow[] = []
   for (const row of rows) {
     const agentId = BigInt(row.agentId)
-    const drop = (reason: string) => dropped.push({ agentId, serviceHash: row.serviceHash, reason })
-    if (own.has(agentId)) { drop('the agent is owned by this auditor or its payout address'); continue }
+    const drop = (reason: string, code: string) => dropped.push({ agentId, serviceHash: row.serviceHash, reason, code })
+    if (own.has(agentId)) { drop('the agent is owned by this auditor or its payout address', 'self-audit'); continue }
     const readings = audit.readings?.[resultTimeKey(agentId, row.serviceHash)]
-    if (!readings) { drop('no readings for this result'); continue }
+    if (!readings) { drop('no readings for this result', 'no-readings'); continue }
     const model = projectModel(readings, enabledChecks)
     const round = await suite.kbf.reportRound(agentId, row.serviceHash)
     const key = await suite.kbf.reportKey(epoch, agentId, row.serviceHash, audit.modelHash, round)
     if (await suite.kbf.reportOf(key, self) === model.value && await suite.kbf.reportChecksOf(key, self) === model.checks) {
-      drop(`already reported ${model.verdict} this round`)
+      drop(`already reported ${model.verdict} this round`, 'already-on-chain')
       continue
     }
-    kept.push({ row, value: model.value, checks: model.checks, candidate: sameCheckCandidate(row, model.value, model.flaggedBy, model.passedBy) })
+    ready.push({
+      agentId, serviceHash: row.serviceHash, verdict: model.value, flags: model.checks, auditedAt: rowAuditedAt(audit, row),
+      candidate: sameCheckCandidate(row, model.value, model.flaggedBy, model.passedBy),
+    })
   }
-  if (input.sameCheck && kept.length > 0) {
-    const decisions = await input.sameCheck(audit.modelHash, kept.map((entry) => entry.candidate))
-    for (let index = kept.length - 1; index >= 0; index -= 1) {
-      const reason = sameCheckDrop(decisions[index])
-      if (reason) {
-        dropped.push({ agentId: BigInt(kept[index]!.row.agentId), serviceHash: kept[index]!.row.serviceHash, reason })
-        kept.splice(index, 1)
-      }
-    }
-  }
-  const results = sortRows(kept.map(({ row, value, checks }) => ({
-    agentId: BigInt(row.agentId), serviceHash: row.serviceHash, verdict: value as KbfV2ServiceResult['verdict'], checks,
+  const guarded = await guardRows(audit.modelHash, ready, input)
+  dropped.push(...guarded.dropped)
+  const results = sortRows(guarded.kept.map(({ agentId, serviceHash, verdict, flags }) => ({
+    agentId, serviceHash, verdict: verdict as KbfV2ServiceResult['verdict'], checks: flags,
   })))
   if (results.length === 0) return { audit: null, results, dropped, reason: 'no model result left to send' }
   return {
-    audit: { ...audit, results: results.map((result) => ({ agentId: result.agentId, serviceHash: result.serviceHash, verdict: result.verdict })) },
+    audit: {
+      ...withConfirmations(audit, guarded.kept),
+      results: results.map((result) => ({ agentId: result.agentId, serviceHash: result.serviceHash, verdict: result.verdict })),
+    },
     results, dropped, reason: null,
   }
 }
@@ -102,12 +105,21 @@ export async function sendKbfV2(input: {
   return { transactionHash: sent.hash, blockNumber: sent.blockNumber }
 }
 
-/** Checks right before a send: the epoch has not moved and the role still holds. */
-export async function recheckKbfV2(suite: VerificationV2Suite, self: string, audit: PreparedModelAudit): Promise<string | null> {
+/**
+ * Checks right before a send: the epoch has not moved, the role still holds, and every row still goes out as it was
+ * prepared on the reports read now (`recheckRows`).
+ */
+export async function recheckKbfV2(
+  suite: VerificationV2Suite, self: string, audit: PreparedModelAudit, again: RecheckInput<KbfV2ServiceResult>,
+): Promise<string | null> {
   const epoch = await suite.registry.currentEpoch()
   if (epoch !== audit.expectedEpoch) return `the epoch moved on to ${epoch}`
   if (!await suite.auditorRegistry.canActAt(self, epoch, AUDITOR_ROLE.KBF)) return 'this auditor lost its KBF role'
-  return null
+  const rowsOf = (results: readonly KbfV2ServiceResult[]) => results.map((result) => ({ ...result, flags: result.checks }))
+  return recheckRows(audit, rowsOf(again.results), async () => {
+    const now = await prepareKbfV2({ suite, self, audit: again.original, ...await again.guards() })
+    return { ...now, rows: rowsOf(now.results) }
+  })
 }
 
 export function kbfV2Outcome(prepared: KbfV2Prepared, model: string): PublishOutcome {

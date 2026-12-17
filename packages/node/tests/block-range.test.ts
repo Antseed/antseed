@@ -7,6 +7,7 @@ import {
   isLogRateLimitError,
   logRangeLimitHint,
   queryInBlockChunks,
+  resolveScanFromBlock,
 } from '../src/payments/evm/block-range.js';
 
 /** The refusal a keyless Base RPC sends for an `eth_getLogs` range above 1,000 blocks, verbatim. */
@@ -33,6 +34,38 @@ function rangeLimitedGetLogs(maxBlocks: number, every: number) {
   };
   return { getLogs, ranges, provider };
 }
+
+describe('block windows', () => {
+  it('pages an inclusive range in bounded windows', async () => {
+    const query = vi.fn(async (from: number, to: number | 'latest') => [`${from}-${to}`]);
+    await expect(queryInBlockChunks(100, 25_099, query, { chunkBlocks: 10_000 })).resolves.toEqual([
+      '100-10099',
+      '10100-20099',
+      '20100-25099',
+    ]);
+    await expect(queryInBlockChunks(7, 7, query)).resolves.toEqual(['7-7']);
+    query.mockClear();
+    await expect(queryInBlockChunks(10, 9, query)).resolves.toEqual([]);
+    expect(query).not.toHaveBeenCalled();
+    await expect(queryInBlockChunks(0, 1, query, { chunkBlocks: 0 })).rejects.toThrow(/chunkBlocks/);
+  });
+
+  it('leaves the final window open-ended when scanning to head', async () => {
+    const query = vi.fn(async (from: number, to: number | 'latest') => [`${from}-${to}`]);
+    await expect(queryInBlockChunks(0, 15_000, query, { openEnded: true })).resolves.toEqual([
+      '0-9999',
+      '10000-latest',
+    ]);
+    // A stale head snapshot below the floor still asks the node for new blocks.
+    await expect(queryInBlockChunks(20, 10, query, { openEnded: true })).resolves.toEqual(['20-latest']);
+  });
+
+  it('defaults the lower bound to the deployment block and never to genesis', () => {
+    expect(resolveScanFromBlock(undefined, 500)).toBe(500);
+    expect(resolveScanFromBlock(0, 500)).toBe(0);
+    expect(() => resolveScanFromBlock(undefined, undefined)).toThrow(/explicit fromBlock/);
+  });
+});
 
 describe('log scans against a range-limited RPC', () => {
   it("narrows a 10,000-block default window to the RPC's 1,000 on its exact refusal and keeps every log in block order", async () => {
@@ -122,6 +155,87 @@ describe('log scans against a range-limited RPC', () => {
       expect(emitted[i]![0]).toBe(emitted[i - 1]![1] + 1);
     }
     expect(seen.length).toBe(emitted.length);
+  });
+});
+
+describe('open-ended scans while the head moves on', () => {
+  /** An RPC capped at `maxBlocks` per query whose head is `head()`; each block holds one entry, its number. */
+  function driftingRpc(maxBlocks: number, head: () => number, refusal = 'Block range too large: maximum 1000 blocks') {
+    const calls: Array<[number, number | 'latest']> = [];
+    const query = async (from: number, to: number | 'latest') => {
+      calls.push([from, to]);
+      const end = to === 'latest' ? head() : to;
+      if (end - from + 1 > maxBlocks) throw new Error(refusal);
+      return blocks(from, end);
+    };
+    return { query, calls };
+  }
+  const blocks = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+
+  it('pages up to the refreshed head when the final latest window outgrew the RPC limit', async () => {
+    // The scan was given head 2,499; 5,000 blocks were mined since.
+    const rpc = driftingRpc(1_000, () => 7_499);
+    const resolveLatestBlock = vi.fn(async () => 7_499);
+    const out = await queryInBlockChunks(0, 2_499, rpc.query, { chunkBlocks: 1_000, openEnded: true, resolveLatestBlock });
+    expect(out).toEqual(blocks(0, 7_499));
+    expect(resolveLatestBlock).toHaveBeenCalledTimes(1);
+    // One refused window, and the accepted width is kept for the new blocks.
+    expect(rpc.calls.length).toBe(2 + 1 + 6);
+    expect(rpc.calls.at(-1)).toEqual([7_000, 'latest']);
+  });
+
+  it('keeps block order and covers every block once with windows in flight together', async () => {
+    const rpc = driftingRpc(1_000, () => 9_300, 'query returned more than 10000 results');
+    const out = await queryInBlockChunks(0, 4_200, rpc.query, {
+      chunkBlocks: 1_000, concurrency: 3, openEnded: true, resolveLatestBlock: async () => 9_300,
+    });
+    expect(out).toEqual(blocks(0, 9_300));
+  });
+
+  it('completes up to the block it was given when no head can be read', async () => {
+    const failing = vi.fn(async () => { throw new Error('head unavailable'); });
+    for (const resolveLatestBlock of [undefined, failing, async () => 2_499]) {
+      const rpc = driftingRpc(1_000, () => 7_499);
+      const out = await queryInBlockChunks(0, 2_499, rpc.query, {
+        chunkBlocks: 1_000, openEnded: true, ...(resolveLatestBlock ? { resolveLatestBlock } : {}),
+      });
+      expect(out).toEqual(blocks(0, 2_499));
+      expect(rpc.calls.at(-1)).toEqual([2_499, 2_499]);
+      expect(rpc.calls.length).toBeLessThan(30);
+    }
+    expect(failing).toHaveBeenCalled();
+  });
+
+  it('stops chasing a head that keeps racing away', async () => {
+    let head = 999;
+    const resolveLatestBlock = vi.fn(async () => head);
+    const rpc = driftingRpc(100, () => (head += 500));
+    const out = await queryInBlockChunks(0, 999, rpc.query, { chunkBlocks: 100, openEnded: true, resolveLatestBlock });
+    expect(resolveLatestBlock).toHaveBeenCalledTimes(5);
+    expect(out).toEqual(blocks(0, out.at(-1)!));
+    expect(out.at(-1)).toBeGreaterThan(999);
+  });
+
+  it('still throws when the RPC refuses a single concrete block, and any other error', async () => {
+    const always = vi.fn(async () => { throw new Error('Block range too large: maximum 1000 blocks'); });
+    await expect(queryInBlockChunks(5, 50, always, { openEnded: true })).rejects.toThrow(/Block range too large/);
+    expect(always.mock.calls.at(-1)).toEqual([5, 5]);
+    const resolveLatestBlock = vi.fn(async () => 99);
+    const other = vi.fn(async () => { throw new Error('missing revert data'); });
+    await expect(queryInBlockChunks(0, 10, other, { openEnded: true, resolveLatestBlock })).rejects.toThrow('missing revert data');
+    expect(other).toHaveBeenCalledTimes(1);
+    expect(resolveLatestBlock).not.toHaveBeenCalled();
+  });
+
+  it('pages from a floor above a stale head snapshot', async () => {
+    const stale = driftingRpc(1_000, () => 4_999);
+    await expect(queryInBlockChunks(2_000, 1_500, stale.query, { openEnded: true, resolveLatestBlock: async () => 4_999 }))
+      .resolves.toEqual(blocks(2_000, 4_999));
+    // The node refuses a floor it has not reached yet, and the head confirms there is nothing to scan.
+    const early = async () => { throw Object.assign(new Error('invalid block range params'), { code: -32602 }); };
+    await expect(queryInBlockChunks(2_000, 1_500, early, { openEnded: true, resolveLatestBlock: async () => 1_600 })).resolves.toEqual([]);
+    // Without a head, skipped blocks are never passed off as an empty result.
+    await expect(queryInBlockChunks(2_000, 1_500, stale.query, { openEnded: true })).rejects.toThrow(/Block range too large/);
   });
 });
 

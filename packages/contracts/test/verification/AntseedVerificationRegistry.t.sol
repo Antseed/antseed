@@ -2,6 +2,7 @@
 pragma solidity ^0.8.24;
 
 import { AntseedPointsPolicyRegistry } from "../../policies/AntseedPointsPolicyRegistry.sol";
+import { VerificationEffects } from "../../interfaces/IVerificationModule.sol";
 import { AntseedVerificationRegistry } from "../../verification/AntseedVerificationRegistry.sol";
 import { MockVerificationModule } from "../mocks/MockVerificationModule.sol";
 import { ActivityTestBase } from "./modules/ActivityTestBase.sol";
@@ -546,12 +547,12 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         moduleA.setMode(MockVerificationModule.Mode.BURN_GAS);
         assertFalse(verificationRegistry.pruneInactive(0, AGENT));
         moduleA.setMode(MockVerificationModule.Mode.NORMAL);
-        moduleA.setLive(10_000, 10_000, 0, 2);
+        moduleA.setLive(10_000, 10_000, 0, 4);
         vm.expectEmit(true, true, false, false, address(verificationRegistry));
         emit AntseedVerificationRegistry.AgentPrunedInactive(AGENT, 0);
         vm.prank(address(0xA11CE));
         assertTrue(
-            verificationRegistry.pruneInactive(0, AGENT), "neutral caps and bonus; a non-fault flag alone is no effect"
+            verificationRegistry.pruneInactive(0, AGENT), "neutral caps and bonus; an unknown flag alone is no effect"
         );
         assertEq(verificationRegistry.agentActiveMask(AGENT), 2);
 
@@ -560,6 +561,31 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         assertEq(verificationRegistry.agentActiveMask(AGENT), 0);
         vm.expectRevert(AntseedVerificationRegistry.InvalidSlot.selector);
         verificationRegistry.pruneInactive(16, AGENT);
+    }
+
+    /// @dev `FLAG_LIVE` (an unexpired verdict with a 0 effect) keeps and sets the active bit, and
+    ///      never revokes a bonus or moves a multiplier, even from a slot allowed to revoke.
+    function test_flagLive_keepsTheBitAndLeavesMultipliersAlone() public {
+        assertTrue(verificationRegistry.moduleSlot(0).canRevokeBonuses);
+        moduleA.setLive(10_000, 10_000, 0, VerificationEffects.FLAG_LIVE);
+        moduleB.setLive(10_000, 10_000, 1_000, 0);
+        _mark(moduleB);
+        assertTrue(verificationRegistry.syncActive(0, AGENT), "an unexpired verdict is marked");
+        assertEq(verificationRegistry.agentActiveMask(AGENT), 3);
+
+        (uint16 sellerBps, uint16 buyerBps, bool anyFault) = verificationRegistry.agentMultipliers(AGENT);
+        assertEq(sellerBps, 11_000, "the other module's bonus stands");
+        assertEq(buyerBps, 11_000);
+        assertFalse(anyFault);
+        (sellerBps, buyerBps) = verificationRegistry.settlementMultipliers(AGENT);
+        assertEq(sellerBps, 11_000);
+        assertEq(buyerBps, 11_000);
+
+        assertFalse(verificationRegistry.pruneInactive(0, AGENT), "an unexpired verdict keeps its bit");
+        assertEq(verificationRegistry.agentActiveMask(AGENT), 3);
+        moduleA.setLive(10_000, 10_000, 0, 0);
+        assertTrue(verificationRegistry.pruneInactive(0, AGENT));
+        assertEq(verificationRegistry.agentActiveMask(AGENT), 2);
     }
 
     /// @dev L-03: anyone may mark an agent a slot's module has a live effect on.

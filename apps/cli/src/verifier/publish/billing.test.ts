@@ -11,7 +11,7 @@ import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit }
 import type { ExcessivePriceRecordV1 } from '../methods/excessive-price/excessive-price.js'
 import { sameCheckFilter, type PublishedFlagReader } from '../same-check.js'
 import { attachExcessivePrice, excessivePriceOnlyAudit, prepareBilling, probeBillingEvents, splitBillingAudit } from './billing.js'
-import { asServiceAudited } from './v2-common.js'
+import { asServiceAudited, billingReportEvent } from './v2-common.js'
 
 const SELF = getAddress('0x' + '1'.repeat(40))
 const SELLER_OWNER = getAddress('0x' + '9'.repeat(40))
@@ -246,7 +246,7 @@ test('a pending price-only billing report never suppresses an independent probe-
     self: SELF,
     audit: probeFaultAudit,
     sameCheck: sameCheckFilter({
-      events: probeBillingEvents([priceOnlyEvent], CLAIM_BIT),
+      events: probeBillingEvents([billingReportEvent(priceOnlyEvent, CLAIM_BIT)]),
       auditor: SELF,
       reader: failingIpfsReader,
       allowPriceOnly: true,
@@ -262,7 +262,7 @@ test('a pending price-only billing report never suppresses an independent probe-
   const superseded = probeBillingEvents([
     { ...priceOnlyEvent, faultFlags: INPUT_BIT, blockNumber: 49, logIndex: 1 },
     { ...priceOnlyEvent, faultFlags: PRICE_BIT | CLAIM_BIT, blockNumber: 50, logIndex: 2 },
-  ], CLAIM_BIT)
+  ].map((event) => billingReportEvent(event, CLAIM_BIT)))
   assert.deepEqual(superseded.map((e) => e.verdict), [VERIFIER_VERDICT.DIFF, VERIFIER_VERDICT.UNDETERMINED])
 
   // 2. Directly through `same-check.ts` evidence reader (`allowPriceOnly: true`) with raw ServiceAuditedEvent:
@@ -302,7 +302,7 @@ test('a pending price-only billing report never suppresses an independent probe-
   }])
   assert.deepEqual(viaEvidenceReader.dropped, [])
 
-  // Legacy M003 default (`allowPriceOnly` unset) still holds if evidence has no DIFF entry in `results`.
+  // The default (`allowPriceOnly` unset) still holds if evidence has no DIFF entry in `results`.
   const legacyHeld = await prepareBilling({
     suite: fakeSuite({ checks: DEFAULT }),
     self: SELF,

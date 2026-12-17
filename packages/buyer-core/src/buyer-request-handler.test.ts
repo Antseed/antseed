@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BuyerRequestHandler, isRequestFreeByPrice, isRouteFreeByPrice, selectBillingRoute, stripPeerControlledResponseHeaders } from './buyer-request-handler.js';
+import { BuyerRequestHandler, isRequestFreeByPrice, isRouteFreeByPrice, normalizeRoutedService, selectBillingRoute, stripPeerControlledResponseHeaders } from './buyer-request-handler.js';
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
 import { hashRequest } from './response-auth.js';
@@ -798,5 +798,15 @@ describe('BuyerRequestHandler seller timing', () => {
     expect(vi.getTimerCount()).toBe(0);
     expect(removeListener).toHaveBeenCalledWith('abort', expect.any(Function));
     expect(connection.off).toHaveBeenCalledWith('stateChange', expect.any(Function));
+  });
+});
+
+describe('normalizeRoutedService', () => {
+  it('trims a padded service and leaves a blank or missing one as it is', () => {
+    expect(normalizeRoutedService('  example-model ')).toBe('example-model');
+    expect(normalizeRoutedService('example-model')).toBe('example-model');
+    expect(normalizeRoutedService('   ')).toBe('   ');
+    expect(normalizeRoutedService('')).toBe('');
+    expect(normalizeRoutedService(undefined)).toBeUndefined();
   });
 });

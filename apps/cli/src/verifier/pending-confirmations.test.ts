@@ -664,7 +664,7 @@ test('V2 KBF disjoint DIFF check masks keep scheduling a confirmer until a bit r
     audited({ auditor: B, verdict: VERIFIER_VERDICT.DIFF, checks: KBF_QUESTIONS }),
   ]
   assert.deepEqual(pendingFor(C, matched, { auditors }), [])
-  // Legacy M003 (no checkFlags) still stops at two DIFFs without scheduling C.
+  // Reports without check masks still stop at two DIFFs without scheduling C.
   const legacy = [
     audited({ auditor: A, verdict: VERIFIER_VERDICT.DIFF }),
     audited({ auditor: B, verdict: VERIFIER_VERDICT.DIFF }),

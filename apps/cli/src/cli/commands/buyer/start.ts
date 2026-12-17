@@ -9,9 +9,10 @@ import { getGlobalOptions } from '../types.js'
 import pkg from '../../../../package.json' with { type: 'json' }
 import { watchForUpdates } from '../../../update/watch.js'
 import { loadConfig } from '../../../config/loader.js'
+import { usableVerificationV2, verificationV2Overrides } from '../network/chain-config-helper.js'
 import { networkNodeOptions } from '../../../config/network.js'
 import { DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS } from '../../../config/defaults.js'
-import { AntseedNode, DepositRelayClient, DepositsClient, getInstance, peerRelaysSweeps, resolveChainConfig, VERIFICATION_V2_ADDRESS_FIELDS, verificationV2Addresses } from '@antseed/node'
+import { AntseedNode, DepositRelayClient, DepositsClient, getInstance, peerRelaysSweeps, resolveChainConfig } from '@antseed/node'
 import type { Identity, NodePaymentsConfig } from '@antseed/node'
 import { OFFICIAL_BOOTSTRAP_NODES, parseBootstrapList, toBootstrapConfig } from '@antseed/node/discovery'
 import { setupShutdownHandler } from '../../shutdown.js'
@@ -348,22 +349,10 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
         channelsContractAddress: cryptoOverrides?.channelsContractAddress,
         freeUsageContractAddress: cryptoOverrides?.freeUsageContractAddress,
         usdcContractAddress: cryptoOverrides?.usdcContractAddress,
-        verificationContractAddress: cryptoOverrides?.verificationContractAddress,
-        verificationResultsAddress: cryptoOverrides?.verificationResultsAddress,
-        verificationPointsPolicyAddress: cryptoOverrides?.verificationPointsPolicyAddress,
-        // The V2 deployment is one set: any of its addresses in the config replaces the built-in set.
-        ...Object.fromEntries(Object.values(VERIFICATION_V2_ADDRESS_FIELDS).flatMap((field) => {
-          const value = (cryptoOverrides as Record<string, unknown> | undefined)?.[field]
-          return typeof value === 'string' && value ? [[field, value]] : []
-        })),
+        ...verificationV2Overrides(cryptoOverrides),
       })
       // Live verdicts from the V2 contracts (KBF V2 model DIFFs, billing FAULTs) when this chain has them.
-      let verificationV2: ReturnType<typeof verificationV2Addresses> = null
-      try {
-        verificationV2 = verificationV2Addresses(chainConfig)
-      } catch (err) {
-        console.warn(chalk.yellow(`V2 verification signals are off: ${(err as Error).message}`))
-      }
+      const verificationV2 = usableVerificationV2(chainConfig, (message) => console.warn(chalk.yellow(message)))
       const settlementEnabled = settlementEnv ?? true
 
       // Advisory only: a transient RPC failure at launch must not disable
@@ -401,12 +390,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
           ...(chainConfig.sellerPoolsAddress ? { sellerPoolsAddress: chainConfig.sellerPoolsAddress } : {}),
           ...(chainConfig.usageAccountingAddress ? { usageAccountingAddress: chainConfig.usageAccountingAddress } : {}),
           ...(chainConfig.washTradingRegistryAddress ? { washTradingRegistryAddress: chainConfig.washTradingRegistryAddress } : {}),
-          // Live DIFF verdicts on AntseedVerificationResults (found through the
-          // KBF audits contract) cut a service's effective reputation to 10%.
-          ...(chainConfig.verificationContractAddress ? { verificationContractAddress: chainConfig.verificationContractAddress } : {}),
-          ...(chainConfig.verificationResultsAddress ? { verificationResultsAddress: chainConfig.verificationResultsAddress } : {}),
-          // The seller's verification points multiplier, when below 100%, cuts its trust score.
-          ...(chainConfig.verificationPointsPolicyAddress ? { verificationPointsPolicyAddress: chainConfig.verificationPointsPolicyAddress } : {}),
+          // Live model DIFFs cut a service's reputation, and the registry's multiplier the seller's trust score.
           ...(verificationV2 ? { verificationV2 } : {}),
           chainId: chainConfig.evmChainId,
           defaultDepositAmountUSDC: cryptoOverrides?.defaultLockAmountUSDC

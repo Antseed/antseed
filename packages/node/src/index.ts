@@ -113,7 +113,7 @@ export { adaptPeerFaultErrorResponse, describeFreeTierLimit, FREE_TIER_EXHAUSTED
 export type { FreeTierLimit, FreeTierLimitStakeTier } from '@antseed/buyer-core';
 export { reconcileStoredChannels, type ChannelReconcileResult, type LivePaymentSessions } from '@antseed/buyer-core';
 // The verifier's output-token checks read a seller's signed answer exactly as the buyer bills it.
-export { advertisedPeerDefaultPricing, extractRequestedService, isRequestFreeByPrice, isRouteFreeByPrice, resolveAdvertisedSessionPricing, selectBillingRoute, usageForBilling, type SelectedBillingRoute } from '@antseed/buyer-core';
+export { advertisedPeerDefaultPricing, extractRequestedService, isRequestFreeByPrice, isRouteFreeByPrice, normalizeRoutedService, resolveAdvertisedSessionPricing, selectBillingRoute, usageForBilling, type SelectedBillingRoute } from '@antseed/buyer-core';
 
 // Submodule re-exports (commonly used)
 export {
@@ -526,12 +526,7 @@ export {
   type VerificationDiffSource,
 } from './reputation/model-reputation.js';
 export { verificationServiceUrl } from './reputation/model-verification-links.js';
-export {
-  VERIFICATION_POINTS_BPS,
-  VERIFICATION_POINTS_MAX_BONUS_BPS,
-  verificationPointsMultiplierBps,
-  type VerificationPointsRates,
-} from './reputation/verification-points.js';
+export { VERIFICATION_POINTS_BPS } from './reputation/verification-points.js';
 export {
   buildSybilContext,
   computeOnChainSybilRisk,

@@ -1,15 +1,16 @@
 import { getAddress, type AbstractProvider } from 'ethers'
 import {
-  AUDITOR_ROLE, BILLING_VERDICT, KBF_V2_VERDICT,
+  AUDITOR_ROLE, KBF_V2_VERDICT,
   type ModelAuditedEvent, type ServiceBillingAuditedEvent, type V2ModelAuditedEvent, type VerificationV2Suite, type VerifierVerdict,
 } from '@antseed/node/payments'
 import type { ReportEvent } from './pending-confirmations.js'
 import { readDutyRoster, readPaidRoster, sortRoster } from './publish/duty.js'
-import { asServiceAudited } from './publish/v2-common.js'
+import { asServiceAudited, billingReportEvent } from './publish/v2-common.js'
+import type { RecordedStatus } from './submission-delta.js'
 import { normalized } from './utils.js'
 
 /**
- * What `verifier run` reads from the V2 contracts (M005), when they are configured, in the shape its M003 readers take
+ * What `verifier run` reads from the V2 contracts (M005), in the shape its readers take
  * (`pending-confirmations.ts`, `audit-handover.ts`, `same-check.ts`, `diff-hold.ts`):
  *
  * - the roster and rotation: every auditor holding ROLE_KBF or ROLE_BILLING (`readPaidRoster`), sorted, as the duties
@@ -21,7 +22,7 @@ import { normalized } from './utils.js'
  *   billing) scoped strictly to `auditedEpoch` via each service log's enclosing `BillingModelAudited` event.
  */
 
-/** One V2 audit contract's reports, as the M003 readers take them. */
+/** One V2 audit contract's reports, as the run's readers take them. */
 export interface V2ReportSource {
   label: 'KBF V2' | 'billing'
   contractAddress: string
@@ -35,6 +36,8 @@ export interface V2ReportSource {
   reportRound(agentId: bigint, serviceHash: string): Promise<number>
   /** The stored verdict and the epoch it was recorded in, with a billing FAULT as a DIFF (both 2). */
   serviceStatusByHash(agentId: bigint, serviceHash: string): Promise<{ verdict: VerifierVerdict; epoch: bigint }>
+  /** The whole stored verdict, for what this auditor already has on chain (`submission-delta.ts`). */
+  recordedStatus(agentId: bigint, serviceHash: string): Promise<RecordedStatus>
   /** Reports a DIFF needs (KBF V2), or that a FAULT or observe-only check bit needs (billing's `requiredFaultReports`). */
   requiredDiffReports(): Promise<number | null>
   /** Auditors eligible to confirm this module's reports at the epoch (holding its role and able to act), plus revoked ones. */
@@ -141,6 +144,13 @@ export function v2ReportSources(suite: VerificationV2Suite, epoch: bigint): V2Re
       const status = await suite.kbf.serviceStatus(agentId, serviceHash)
       return { verdict: status.verdict as VerifierVerdict, epoch: status.epoch }
     },
+    recordedStatus: async (agentId, serviceHash) => {
+      const status = await suite.kbf.serviceStatus(agentId, serviceHash)
+      return {
+        modelHash: status.modelHash, verdict: status.verdict as VerifierVerdict, epoch: status.epoch,
+        flags: status.diffChecks, updatedAt: Number(status.updatedAt),
+      }
+    },
     requiredDiffReports: () => suite.kbf.requiredReports(KBF_V2_VERDICT.DIFF),
     confirmationRoster: () => v2RoleRoster(suite, epoch, AUDITOR_ROLE.KBF),
   }
@@ -151,18 +161,13 @@ export function v2ReportSources(suite: VerificationV2Suite, epoch: bigint): V2Re
     provider,
     allowPriceOnly: true,
     firstBlockAtOrAfter: (timestamp, floor) => firstBlock(suite, timestamp, floor),
-    // Split every billing report's `faultFlags` into penalizing check bits (`checkFlags`, on FAULT) and observe-only
-    // bits (`observedFlags`, on CLEAN, UNDETERMINED, and mixed FAULT alike), scoped strictly to `epoch`.
+    // Scoped strictly to `epoch`.
     queryServiceAudits: async (_agentId, _service, fromBlock, toBlock) => {
       const [events, observeMask] = await Promise.all([
         queryBillingServiceAuditsForEpoch(suite.billing, epoch, fromBlock, toBlock),
         billingObserveMask(suite.billing),
       ])
-      return events.map((event) => ({
-        ...asServiceAudited(event),
-        checkFlags: event.verdict === BILLING_VERDICT.FAULT ? (event.faultFlags & ~observeMask) : 0,
-        observedFlags: event.faultFlags & observeMask,
-      }))
+      return events.map((event) => billingReportEvent(event, observeMask))
     },
     queryModelAudits: (filter, fromBlock, toBlock) => suite.billing.queryBillingModelAudits({
       ...(filter.model ? { modelHash: filter.model } : {}), ...(filter.auditor ? { auditor: filter.auditor } : {}), epoch,
@@ -171,6 +176,13 @@ export function v2ReportSources(suite: VerificationV2Suite, epoch: bigint): V2Re
     serviceStatusByHash: async (agentId, serviceHash) => {
       const status = await suite.billing.serviceStatus(agentId, serviceHash)
       return { verdict: status.verdict as VerifierVerdict, epoch: status.epoch }
+    },
+    recordedStatus: async (agentId, serviceHash) => {
+      const status = await suite.billing.serviceStatus(agentId, serviceHash)
+      return {
+        modelHash: status.modelHash, verdict: status.verdict as VerifierVerdict, epoch: status.epoch,
+        flags: status.faultFlags | status.observedFlags, updatedAt: Number(status.updatedAt),
+      }
     },
     requiredDiffReports: () => suite.billing.requiredFaultReports(),
     confirmationRoster: () => v2RoleRoster(suite, epoch, AUDITOR_ROLE.BILLING),

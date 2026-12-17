@@ -1,6 +1,5 @@
 import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto'
 import { canonicalJsonStringify, thinkingLevelOf, thinkingStrategyRequest, type ThinkingDiscoveryStrategy } from '@antseed/fingerprints'
-import { NATIVE_PROTOCOL_ONLY_HEADER } from '../../../proxy/routing.js'
 import { SPEND_ATTRIBUTION_HEADER } from '../../../proxy/spend-attribution.js'
 import { coveredByFreeAllowance } from '../../../proxy/telemetry.js'
 import { TELEMETRY_HEADERS } from '../../../proxy/telemetry-headers.js'
@@ -993,9 +992,14 @@ export interface BillingSeller {
   protocols?: readonly string[]
   /** The seller's advertised prices for the service. */
   pricing?: BillingCallPrices | null
+  /**
+   * The seller's provider whose offer speaks the probed API natively: every probe names it (`x-antseed-provider`), so
+   * the buyer proxy never picks a cheaper offer it would have to translate to. Null when the seller has no such offer.
+   */
+  provider?: string | null
 }
 
-type SellerAskInput = Omit<SignedSellerRequestInput, 'onSend' | 'path' | 'extraHeaders'>
+type SellerAskInput = Omit<SignedSellerRequestInput, 'onSend' | 'path' | 'extraHeaders'> & Pick<BillingSeller, 'provider'>
 
 /**
  * How the check waits: between calls, drawn in `gapRangeS`, off the seller's clock and off the audit's total time;
@@ -1021,7 +1025,8 @@ const newCall = (planned: BillingPlannedCall, variant: BillingProbeVariant, gapS
 })
 
 /**
- * Sends one call, pinned to the seller's own API (`NATIVE_PROTOCOL_ONLY_HEADER`: the buyer proxy never translates it).
+ * Sends one call to the seller's provider that speaks its API natively (`BillingSeller.provider`), so the buyer proxy
+ * routes it there and never translates it.
  * Its usage is read from the verified signed answer, only once the signed request is the call's (`signedForCall`).
  * Never rejects.
  */
@@ -1038,7 +1043,7 @@ async function sendCall(
   onSend?: () => void,
 ): Promise<BillingCallV1> {
   const body = new TextEncoder().encode(JSON.stringify(request.body))
-  const extraHeaders = { ...input.extraHeaders, [NATIVE_PROTOCOL_ONLY_HEADER]: '1', ...request.headers }
+  const extraHeaders = { ...input.extraHeaders, ...(input.provider ? { 'x-antseed-provider': input.provider } : {}), ...request.headers }
   const baseWait = input.wait ?? waitUnlessStopped
   // Pause the parent audit clock during retry backoff waits so backoff delays never exhaust the seller's total time.
   const retryWait = (ms: number, signal?: AbortSignal): Promise<void> => runOffClock(input.clock, () => baseWait(ms, signal))
@@ -1463,7 +1468,7 @@ export function createBillingScreen<Settings>(input: BillingTiming & {
   /** The audited model name for witness replay-admission matching (`isReplayWitnessService`). */
   model?: string
   /** The crowd, each seller with the APIs it advertises for the service (may list multiple eligible offers per peer). */
-  sellers: ReadonlyArray<{ peerId: string; service: string; protocols?: readonly string[] }>
+  sellers: ReadonlyArray<{ peerId: string; service: string; protocols?: readonly string[]; provider?: string | null }>
   reference: (settings: Settings, sanitizeProvider: ProviderLabelSanitizer) => Promise<BillingReferenceV1>
   /** Maps `settings` (bank) to an isolation key for reference measurements, provider sanitizers, and witness votes. */
   settingsKey?: (settings: Settings) => string
@@ -1489,7 +1494,7 @@ export function createBillingScreen<Settings>(input: BillingTiming & {
 }): BillingScreen<Settings> {
   const rule = input.rule ?? BILLING_RULE
   const key = (seller: Pick<BillingSeller, 'peerId'>): string => peerComparisonKey(seller.peerId)
-  type Peer = { peerId: string; service: string; serviceAliases?: readonly string[]; protocols?: readonly string[] }
+  type Peer = { peerId: string; service: string; serviceAliases?: readonly string[]; protocols?: readonly string[]; provider?: string | null }
   const peers = new Map<string, Peer[]>()
   for (const seller of input.sellers) addPeerOffer(peers, key(seller), seller)
   type Vote = BillingVote
@@ -1544,6 +1549,7 @@ export function createBillingScreen<Settings>(input: BillingTiming & {
           const planned = billingSessionCalls(skeleton, 'g1', nonce, rule)[0]!
           const asking = {
             ...sellerAskInput(input, { ...other, serviceAliases: witnessAliases }, { signal: limit }),
+            ...(other.provider ? { provider: other.provider } : {}),
             ...(input.onFailure ? { onFailure: input.onFailure } : {}),
             ...(input.onDebugFailure ? { onDebugFailure: input.onDebugFailure } : {}),
             label: `crowd ${other.peerId}`,
@@ -1595,6 +1601,7 @@ export function createBillingScreen<Settings>(input: BillingTiming & {
       }
       const record = await runBilling({
         ...sellerAskInput(input, seller, own),
+        ...(seller.provider ? { provider: seller.provider } : {}),
         ...(input.gapMs ? { gapMs: input.gapMs } : {}),
         ...(input.pause ? { pause: input.pause } : {}),
         ...(input.now ? { now: input.now } : {}),

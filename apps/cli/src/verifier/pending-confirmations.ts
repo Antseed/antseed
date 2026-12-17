@@ -17,7 +17,7 @@ import type { TestTimingConfig } from './test-timing.js'
 /**
  * One report as the confirmation helpers read it.
  * - `checkFlags`: penalizing check/flag bits carried by a V2 DIFF or billing FAULT (KBF V2 `checks`, or billing
- *   `faultFlags & ~observeMask`); 0 on non-DIFF/non-FAULT V2 reports, and absent on legacy M003 reports.
+ *   `faultFlags & ~observeMask`); 0 on non-DIFF/non-FAULT V2 reports, and absent on reports without per-check masks.
  * - `observedFlags`: observe-only billing check bits carried on a billing report (CLEAN, UNDETERMINED, or mixed
  *   FAULT); absent for every other contract.
  */
@@ -49,7 +49,7 @@ export interface EpochReport {
   firstReportBlock: Map<VerifierVerdict, number>
   /** Checksummed auditor address to its latest SAME or DIFF this epoch, in any round. UNDETERMINED is no opinion. */
   opinions: Map<string, VerifierVerdict>
-  /** True when the contract reports per-check masks (V2 KBF / billing); absent on legacy M003. */
+  /** True when the contract reports per-check masks (V2 KBF / billing); absent without masks. */
   perCheck?: boolean
   /** Checksummed auditor address to its latest penalizing check mask in this round, when non-zero (V2). */
   checkFlags?: Map<string, number>
@@ -116,10 +116,12 @@ export interface OwnReport {
   logIndex: number
   /** The transaction it was sent in: the ledger finds the audit behind it by this. */
   transactionHash?: string
+  /** Every check bit the report named (`ReportEvent.checkFlags` and `observedFlags`); absent on events without masks. */
+  flags?: number
 }
 
 /** `auditor`'s latest report this epoch on each service and model, in any report round, keyed by `reportKey`. */
-export function ownLatestReports(events: readonly ServiceAuditedEvent[], auditor: string): Map<string, OwnReport> {
+export function ownLatestReports(events: readonly ReportEvent[], auditor: string): Map<string, OwnReport> {
   const me = getAddress(auditor)
   const reports = new Map<string, OwnReport>()
   for (const event of events) {
@@ -128,7 +130,11 @@ export function ownLatestReports(events: readonly ServiceAuditedEvent[], auditor
     const current = reports.get(key)
     if (current && (current.blockNumber > event.blockNumber
       || (current.blockNumber === event.blockNumber && current.logIndex > event.logIndex))) continue
-    reports.set(key, { verdict: event.verdict, round: event.round, blockNumber: event.blockNumber, logIndex: event.logIndex, transactionHash: event.transactionHash })
+    const masked = event.checkFlags !== undefined || event.observedFlags !== undefined
+    reports.set(key, {
+      verdict: event.verdict, round: event.round, blockNumber: event.blockNumber, logIndex: event.logIndex, transactionHash: event.transactionHash,
+      ...(masked ? { flags: (event.checkFlags ?? 0) | (event.observedFlags ?? 0) } : {}),
+    })
   }
   return reports
 }
@@ -247,7 +253,7 @@ function waitingTallies(report: EpochReport, revoked?: ReadonlySet<string>): Ver
   return verdictTallies(report, revoked).filter((tally) => tally.reports > 0 && tally.reports < tally.required)
 }
 
-/** V2 penalizing check/flag bits with at least one auditor and fewer than they need; 0 on M003. */
+/** V2 penalizing check/flag bits with at least one auditor and fewer than they need; 0 without per-check masks. */
 export function waitingCheckFlags(report: EpochReport, revoked?: ReadonlySet<string>): number {
   if (!report.perCheck) return 0
   const required = report.required.get(VERIFIER_VERDICT.DIFF) ?? 0
@@ -359,7 +365,7 @@ export interface PendingConfirmation {
   round: number
   /** Verdicts with at least one report and fewer than they need. */
   waiting: VerdictTally[]
-  /** V2 penalizing check/flag bits still awaiting quorum (`waitingCheckFlags`); 0 on M003. */
+  /** V2 penalizing check/flag bits still awaiting quorum (`waitingCheckFlags`); 0 without per-check masks. */
   waitingChecks: number
   /** Observe-only billing check bits with at least one auditor and fewer than they need (`waitingObservations`). */
   observing: number
@@ -413,7 +419,7 @@ export function pendingConfirmations(input: {
     // for a result `submit` would then drop as a third opinion.
     const counted = [...report.opinions].filter(([auditor]) => !input.revoked?.has(auditor)).map(([, verdict]) => verdict)
     const disputed = new Set(counted).size > 1
-    // Legacy M003 caps a seller at two opinions; V2 counts each check/flag bit independently, so disjoint masks keep
+    // Without per-check masks a seller gets at most two opinions; with them each bit is counted by itself, so disjoint masks keep
     // scheduling confirmers until a bit reaches quorum.
     const twoOpinions = counted.length >= 2 && !(report.perCheck && (waitingChecks !== 0 || observing !== 0))
     // The rotation depends only on the model and the epoch's inputs, so it is computed once per model.

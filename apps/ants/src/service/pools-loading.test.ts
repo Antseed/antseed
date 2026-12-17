@@ -206,6 +206,7 @@ describe('pool loading', () => {
 });
 
 describe('pool verification', () => {
+  const REGISTRY = '0x00000000000000000000000000000000000000d4';
   const POLICY = '0x00000000000000000000000000000000000000d5';
   const HASH = `0x${'ab'.repeat(32)}`;
   const verifications = {
@@ -216,21 +217,22 @@ describe('pool verification', () => {
     ] }]]),
   };
 
-  function withPolicy(rates: unknown[] | null = [200n]) {
+  /** The registry's `agentMultipliers` answer (null = failed read) and whether the points policy is active. */
+  function withRegistry(multipliers: unknown[] | null = [10_800n, 10_800n, false], active = true) {
     const setupResult = setup();
     const { ctx, indexer } = setupResult;
-    Object.assign(ctx.chain, { verificationPointsPolicyAddress: POLICY });
+    Object.assign(ctx.chain, { verificationRegistryAddress: REGISTRY, verificationPointsPolicyV2Address: POLICY });
     Object.assign(indexer, { verifications: vi.fn(async () => verifications) });
     const base = vi.mocked(multicallRead).getMockImplementation()!;
     vi.mocked(multicallRead).mockImplementation(async (provider, requests) => {
       const results = await base(provider, requests);
-      return requests.map((r, i) => r.method === 'bonusBps' ? rates : r.method === 'penaltyBps' ? (rates ? [400n] : null) : results[i]!);
+      return requests.map((r, i) => r.method === 'policyActive' ? [active] : r.method === 'agentMultipliers' ? multipliers : results[i]!);
     });
     return setupResult;
   }
 
-  it('adds verdicts and the policy multiplier to the list and the detail, reading the rates once', async () => {
-    const { ctx, methods } = withPolicy();
+  it('adds verdicts and the registry multiplier to the list and the detail', async () => {
+    const { ctx } = withRegistry();
     const list = await poolsView(ctx);
     expect(list.pools[0]!.verification).toEqual({
       sameCount: 6, diffCount: 1, pointsMultiplierBps: 10_800,
@@ -238,18 +240,18 @@ describe('pool verification', () => {
       diffServices: [{ service: 'model-b', url: `https://scan/verification-service/1~0x${'cd'.repeat(32)}` }],
     });
     expect((await singlePool(ctx, 1)).verification).toEqual(list.pools[0]!.verification);
-    await poolsView(ctx);
-    expect(methods.filter(method => method === 'bonusBps')).toHaveLength(1);
-    expect(methods.filter(method => method === 'penaltyBps')).toHaveLength(1);
   });
 
-  it('shows counts without a multiplier when the rates cannot be read', async () => {
-    const { ctx } = withPolicy(null);
+  it.each([
+    ['the registry read fails', null, true],
+    ['the points policy is not active', [10_800n, 10_800n, false], false],
+  ] as const)('shows counts without a multiplier when %s', async (_case, multipliers, active) => {
+    const { ctx } = withRegistry(multipliers as unknown[] | null, active);
     expect((await poolsView(ctx)).pools[0]!.verification).toMatchObject({ sameCount: 6, diffCount: 1, pointsMultiplierBps: null });
   });
 
   it('leaves the pools view intact when Antscan verifications fail', async () => {
-    const { ctx, indexer } = withPolicy();
+    const { ctx, indexer } = withRegistry();
     Object.assign(indexer, { verifications: vi.fn(async () => { throw new Error('down'); }) });
     const list = await poolsView(ctx);
     expect(list.source).toBe('indexer');

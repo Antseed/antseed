@@ -1,5 +1,25 @@
 export { VerificationContractClient, revertErrorName, compareHex } from './contract-client.js';
 export type { VerificationContractClientConfig, VerificationWriteResult } from './contract-client.js';
+export {
+  serviceHash,
+  modelHash,
+  sortServiceResults,
+  verifierVerdict,
+  VERIFIER_VERDICT,
+  MAX_RESULTS_PER_MODEL_AUDIT,
+  MAX_AUDITOR_PROFILE_NAME_BYTES,
+  MAX_AUDITOR_PROFILE_URI_BYTES,
+  VERIFICATION_REWARDS_OFF,
+  validateAuditorProfile,
+} from './common.js';
+export type {
+  ServiceResultInput,
+  ServiceAuditedEvent,
+  ModelAuditedEvent,
+  AuditorProfile,
+  VerifierVerdict,
+  VerifierVerdictName,
+} from './common.js';
 export { AuditorRegistryClient, AuditorRosterClient, AUDITOR_REGISTRY_ABI, AUDITOR_ROSTER_ABI, AUDITOR_ROLE } from './auditor-registry-client.js';
 export type { V2AuditorProfile } from './auditor-registry-client.js';
 export {

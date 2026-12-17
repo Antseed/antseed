@@ -8,6 +8,7 @@ import type { PeerInfo } from '@antseed/node'
 import type { VerificationV2Suite } from '@antseed/node/payments'
 import { TEE_VERIFIER_ID, teeControlFileName, type TeeClaim, type TeeEvidence, type TeeSnapshot } from '@antseed/node/tee-status'
 import { loadBuyerProxySnapshot, type BuyerProxySnapshot } from '../model-run.js'
+import { peerComparisonKey } from '../utils.js'
 import { outcome, type PublishOutcome } from './outcome.js'
 import { submitTeeAttestation, type TeeLevelVerdictLike } from './tee.js'
 
@@ -66,8 +67,6 @@ export const postToProxy: ProxyPost = (url, token, body) => new Promise((resolve
   req.end(payload)
 })
 
-const bare = (peerId: string) => peerId.trim().toLowerCase().replace(/^0x/, '')
-
 /** The running buyer's port, from the snapshot's base URL. */
 function portOf(snapshot: Pick<BuyerProxySnapshot, 'baseUrl'>): number {
   const port = Number(new URL(snapshot.baseUrl).port)
@@ -113,7 +112,7 @@ export async function checkTeeThroughProxy(input: {
       throw new Error(`the buyer proxy refused the TEE check (HTTP ${response.status})${typeof error === 'string' ? `: ${error}` : ''}`)
     }
     const evidence = (response.body as Partial<TeeSnapshot> | null)?.evidence
-    const found = Array.isArray(evidence) ? evidence.find((entry) => bare(entry.peerId) === bare(input.peer.peerId)) : undefined
+    const found = Array.isArray(evidence) ? evidence.find((entry) => peerComparisonKey(entry.peerId) === peerComparisonKey(input.peer.peerId)) : undefined
     if (!found) throw new Error(`the buyer proxy recorded no TEE check for ${input.peer.peerId}`)
     return found
   }
@@ -171,14 +170,14 @@ async function resolvePeerOnChainAgent(
   suite: VerificationV2Suite,
   peer: Pick<PeerInfo, 'peerId' | 'metadata'>,
 ): Promise<{ agentId: bigint; owner: string } | { refused: string }> {
-  const peerAddress = getAddress(`0x${bare(peer.peerId)}`)
+  const peerAddress = getAddress(`0x${peerComparisonKey(peer.peerId)}`)
   let sellerAddress = peerAddress
   const rawContract = peer.metadata?.sellerContract?.trim()
   if (rawContract) {
     if (!/^(?:0x)?[0-9a-f]{40}$/i.test(rawContract)) {
       return { refused: `${peer.peerId} advertises a malformed seller contract (${rawContract})` }
     }
-    const contractAddress = getAddress(`0x${bare(rawContract)}`)
+    const contractAddress = getAddress(`0x${peerComparisonKey(rawContract)}`)
     let authorized = false
     try {
       authorized = Boolean(await new Contract(contractAddress, SELLER_CONTRACT_ABI, suite.provider).getFunction('isOperator')(peerAddress))
@@ -230,7 +229,7 @@ export async function attestTeeFromProxy(input: {
 }): Promise<PublishOutcome & { agentId?: bigint; record?: TeeCheckRecordV1; recordPath?: string }> {
   if (!/^(?:0x)?[0-9a-f]{40}$/i.test(input.peerId.trim())) return outcome('refused', `invalid peer id: ${input.peerId}`)
   const snapshot = await (input.loadSnapshot ?? loadBuyerProxySnapshot)(input.dataDir)
-  const peer = snapshot.peers.find((candidate) => bare(candidate.peerId) === bare(input.peerId))
+  const peer = snapshot.peers.find((candidate) => peerComparisonKey(candidate.peerId) === peerComparisonKey(input.peerId))
   if (!peer) return outcome('refused', `the running buyer has not discovered ${input.peerId}`)
   const resolved = await resolvePeerOnChainAgent(input.suite, peer)
   if ('refused' in resolved) return outcome('refused', resolved.refused)

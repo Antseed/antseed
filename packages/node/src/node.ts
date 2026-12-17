@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { IDENTITY_HISTORY_TTL_MS, IdentityHistoryCollector } from './reputation/identity-history.js';
 import { computeTrustScore } from './reputation/trust-score.js';
 import { TrustSignalsClient, type TrustSignals } from './payments/evm/trust-signals-client.js';
-import { VerificationSignalsClient, VerificationV2SignalsClient, type ServiceVerdicts, type VerificationSignalsReader } from './payments/evm/verification-signals-client.js';
+import { VerificationV2SignalsClient, type ServiceVerdicts, type VerificationSignalsReader } from './payments/evm/verification-signals-client.js';
 import type { VerificationV2Addresses } from './payments/evm/verification/suite.js';
 import { VERIFICATION_STATUS_STALE_MAX_MS, verificationServiceKey } from './reputation/model-reputation.js';
 
@@ -291,15 +291,9 @@ export interface NodePaymentsConfig {
   usageAccountingAddress?: string;
   /** AntseedWashTradingRegistry contract address (buyer trust score: proven wash traders). */
   washTradingRegistryAddress?: string;
-  /** AntseedKbfAudits contract address (buyer reputation: services with a live DIFF verdict keep 10%). */
-  verificationContractAddress?: string;
-  /** AntseedVerificationResults address; discovered from the KBF contract when absent. */
-  verificationResultsAddress?: string;
-  /** AntseedVerificationPointsPolicy address (buyer trust: a seller's points multiplier below 100% cuts its trust). */
-  verificationPointsPolicyAddress?: string;
   /**
-   * The V2 verification contracts (M005). When set, buyer trust reads the V2 modules and the V2
-   * registry's multipliers instead of the M003 KBF contracts above.
+   * The V2 verification contracts (M005): live model DIFFs cut a service's reputation and the registry's
+   * multiplier scales the seller's trust. Unset, buyers read no verification.
    */
   verificationV2?: VerificationV2Addresses;
   /** Chain ID for EIP-712 domain. Default: 8453 (Base) */
@@ -677,7 +671,7 @@ export class AntseedNode extends EventEmitter {
   private _stakingClient: StakingClient | null = null;
   /** Batched reader for the on-chain inputs of the buyer trust score. */
   private _trustSignalsClient: TrustSignalsClient | null = null;
-  /** Batched reader for live DIFF verdicts on `AntseedVerificationResults`. */
+  /** Batched reader for the sellers' live verification verdicts; null without V2 addresses. */
   private _verificationSignalsClient: VerificationSignalsReader | null = null;
   /** Last good verification read per agent id, keyed by the services it covered. */
   private _verificationStatusCache = new Map<number, CachedVerificationStatus>();
@@ -1485,8 +1479,8 @@ export class AntseedNode extends EventEmitter {
   }
 
   /**
-   * Mark each peer's services that have a live DIFF verdict on
-   * `AntseedVerificationResults` (`onChainDiffServices`). Needs the agent id from the
+   * Mark each peer's services that have a live model DIFF verdict on
+   * `AntseedKbfAuditsV2` (`onChainDiffServices`). Needs the agent id from the
    * trust read. Reads are batched and cached per agent for
    * VERIFICATION_STATUS_TTL_MS; a failed read reuses the last good one for up
    * to VERIFICATION_STATUS_STALE_MAX_MS and otherwise leaves the peer
@@ -2971,31 +2965,8 @@ export class AntseedNode extends EventEmitter {
     }
     if (this._channelsClient && payments.verificationV2) {
       const provider = payments.readProvider ?? this._channelsClient.provider;
-      // Pre-cutover (V2 addresses published while V2 policy is still inactive): fall back to M003
-      // routing verdicts so live DIFF penalties are not dropped before V2 activates.
-      const legacy = payments.verificationContractAddress || payments.verificationResultsAddress
-        ? new VerificationSignalsClient(
-            provider,
-            payments.verificationContractAddress ?? '',
-            payments.verificationResultsAddress,
-            payments.verificationPointsPolicyAddress,
-          )
-        : undefined;
-      this._verificationSignalsClient = new VerificationV2SignalsClient(
-        provider,
-        payments.verificationV2,
-        undefined,
-        legacy,
-      );
+      this._verificationSignalsClient = new VerificationV2SignalsClient(provider, payments.verificationV2);
       debugLog(`[Node] VerificationV2SignalsClient initialized (registry=${payments.verificationV2.verificationRegistry.slice(0, 10)}...)`);
-    } else if (this._channelsClient && payments.verificationContractAddress) {
-      this._verificationSignalsClient = new VerificationSignalsClient(
-        payments.readProvider ?? this._channelsClient.provider,
-        payments.verificationContractAddress,
-        payments.verificationResultsAddress,
-        payments.verificationPointsPolicyAddress,
-      );
-      debugLog(`[Node] VerificationSignalsClient initialized (contract=${payments.verificationContractAddress.slice(0, 10)}...)`);
     }
 
     // Initialize IdentityClient (ERC-8004 IdentityRegistry)

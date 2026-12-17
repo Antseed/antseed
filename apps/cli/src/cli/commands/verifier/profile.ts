@@ -1,9 +1,8 @@
 import chalk from 'chalk'
 import type { Command } from 'commander'
-import { getAddress } from 'ethers'
 import { validateAuditorProfile, type AuditorProfile } from '@antseed/node/payments'
 import { loadConfig } from '../../../config/loader.js'
-import { createVerifierClient } from '../../payment-utils.js'
+import { requireVerificationSuite } from '../../payment-utils.js'
 import { resolveAuditorAddress, resolveAuditorSigner } from './auditor-identity.js'
 import { getGlobalOptions } from '../types.js'
 
@@ -34,7 +33,7 @@ export function nextAuditorProfile(current: AuditorProfile, options: ProfileOpti
 export function registerVerifierProfileCommand(verifierCmd: Command): void {
   verifierCmd
     .command('profile')
-    .description('Show or set your public KBF auditor profile (name, icon, link) on the KBF audits contract')
+    .description('Show or set your public auditor profile (name, icon, link) on the auditor roster')
     .option('--name <name>', 'display name (at most 64 bytes; "" clears it)')
     .option('--icon <uri>', 'https:// or ipfs:// link to a square image ("" clears it)')
     .option('--url <uri>', 'https:// or ipfs:// website or profile link ("" clears it)')
@@ -44,7 +43,7 @@ export function registerVerifierProfileCommand(verifierCmd: Command): void {
     .action(async (options: ProfileOptions, command: Command) => {
       const globalOptions = getGlobalOptions(command)
       const config = await loadConfig(globalOptions.config)
-      const verifierClient = createVerifierClient(config, options.rpcUrl ? { rpcUrl: String(options.rpcUrl) } : {})
+      const suite = requireVerificationSuite(config, options.rpcUrl ? { rpcUrl: String(options.rpcUrl) } : {})
       const writing = options.name !== undefined || options.icon !== undefined || options.url !== undefined
       if (writing && options.auditor) throw new Error('setting a profile signs as your own auditor; drop --auditor')
 
@@ -54,16 +53,17 @@ export function registerVerifierProfileCommand(verifierCmd: Command): void {
       const auditor = signer?.address ?? (await resolveAuditorAddress({
         config: config.verifier, dataDir: globalOptions.dataDir, flag: options.auditor,
       })).address
-      const current = await verifierClient.auditorProfile(auditor)
+      const current = await suite.auditorRegistry.auditorProfile(auditor)
       const next = nextAuditorProfile(current, options)
 
       if (next) {
-        if (!(await verifierClient.approvedAuditor(auditor))) {
-          throw new Error(`auditor wallet ${auditor} is not approved by the KBF audits contract ${getAddress(verifierClient.contractAddress)}`)
+        const roster = await suite.auditorRegistry.roster()
+        if ((await roster.roles(auditor)) === 0) {
+          throw new Error(`auditor wallet ${auditor} holds no role on the auditor roster ${roster.contractAddress}`)
         }
-        const transactionHash = await verifierClient.setAuditorProfile(signer!.wallet, next)
+        const { hash } = await roster.setAuditorProfile(signer!.wallet, next)
         // Keep stdout one JSON object with --json; the confirmation goes to stderr there.
-        const confirmation = `Updated the auditor profile of ${auditor} (${transactionHash})`
+        const confirmation = `Updated the auditor profile of ${auditor} (${hash})`
         if (options.json) console.error(confirmation)
         else console.log(chalk.green(confirmation))
       }

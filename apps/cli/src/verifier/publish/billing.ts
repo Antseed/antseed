@@ -3,33 +3,34 @@ import { canonicalHashBytes32 } from '@antseed/fingerprints'
 import {
   AUDITOR_ROLE, BILLING_CHECK, BILLING_CHECK_BITS, BILLING_MAX_RESULTS, BILLING_VERDICT, VERIFIER_VERDICT,
   billingCheckLabel, billingCheckMode, billingFlag, modelHash,
-  type BillingServiceResult, type ServiceAuditedEvent, type ServiceBillingAuditedEvent, type VerificationV2Suite,
+  type BillingServiceResult, type VerificationV2Suite,
 } from '@antseed/node/payments'
 import { KBF_VERIFY_OPTIONS, modelAuditEvidencePath, resultTimeKey, type ModelAuditEvidenceV1, type PreparedModelAudit } from '../model-audit.js'
-import type { SameCheckCandidate, SameCheckDecision } from '../same-check.js'
+import type { ReportEvent } from '../pending-confirmations.js'
+import type { SameCheckCandidate } from '../same-check.js'
 import type { ExcessivePriceRecordV1 } from '../methods/excessive-price/excessive-price.js'
 import { projectBilling, describeBits } from './projection.js'
 import { revertReason } from './outcome.js'
-import { asServiceAudited, sameCheckCandidate, sameCheckDrop, selfOwnedAgents, sortRows, type DroppedRow } from './v2-common.js'
+import {
+  guardRows, recheckRows, rowAuditedAt, sameCheckCandidate, selfOwnedAgents, sortRows, withConfirmations,
+  type DroppedRow, type GuardedRow, type ModuleGuards, type RecheckInput,
+} from './v2-common.js'
 
-const EXCESSIVE_PRICE_BIT = billingFlag(BILLING_CHECK.EXCESSIVE_PRICE)
+/** The check bit judged on public data (a signed offer, settlement events, a reference price), not on an audit. */
+export const EXCESSIVE_PRICE_BIT = billingFlag(BILLING_CHECK.EXCESSIVE_PRICE)
 
 /**
- * Converts `ServiceBillingAudited` logs for the probe-based same-check reader: a billing FAULT carrying only non-probe
+ * Billing reports as the probe-based same-check and the third-opinion rule read them: a billing FAULT carrying only non-probe
  * flags (`EXCESSIVE_PRICE` bit 4 and/or observe-only bits) has no probe-based seller result to match against in
  * `same-check.ts`, so it is downgraded from DIFF to UNDETERMINED while staying in chronological order (so a later
  * non-probe report still supersedes an earlier probe-based fault from the same auditor).
  */
-export function probeBillingEvents(
-  events: readonly ServiceBillingAuditedEvent[],
-  observeMask = 0,
-): ServiceAuditedEvent[] {
-  return events.map((event) => {
-    const base = asServiceAudited(event)
-    if (event.verdict !== BILLING_VERDICT.FAULT) return base
-    const probeFaultFlags = event.faultFlags & ~observeMask & ~EXCESSIVE_PRICE_BIT
-    return probeFaultFlags === 0 ? { ...base, verdict: VERIFIER_VERDICT.UNDETERMINED } : base
-  })
+export function probeBillingEvents(events: readonly ReportEvent[]): ReportEvent[] {
+  return events.map((event) => (
+    event.verdict === VERIFIER_VERDICT.DIFF && ((event.checkFlags ?? 0) & ~EXCESSIVE_PRICE_BIT) === 0
+      ? { ...event, verdict: VERIFIER_VERDICT.UNDETERMINED }
+      : event
+  ))
 }
 
 /**
@@ -42,8 +43,12 @@ export interface BillingPrepared {
   results: BillingServiceResult[]
   /** Each result's reason, by `resultTimeKey`. */
   reasons: Record<string, string>
+  /** Sent rows whose tests' flags wait for a later submit: only their excessive-price flag goes out now. */
+  heldFlags: string[]
   dropped: DroppedRow[]
   reason: string | null
+  /** Nothing can go out because the epoch's audit window closed: its results are lost. */
+  closed?: true
 }
 
 const keyOf = (agentId: string | bigint, serviceHash: string) => resultTimeKey(BigInt(agentId), serviceHash)
@@ -140,12 +145,13 @@ export async function prepareBilling(input: {
   suite: VerificationV2Suite
   self: string
   audit: PreparedModelAudit
-  sameCheck?: (modelHash: string, candidates: readonly SameCheckCandidate[]) => Promise<Array<SameCheckDecision | null>>
-}): Promise<BillingPrepared> {
+} & Partial<ModuleGuards>): Promise<BillingPrepared> {
   const { suite, self, audit } = input
-  const none = (reason: string): BillingPrepared => ({ audit: null, results: [], reasons: {}, dropped: [], reason })
+  const none = (reason: string): BillingPrepared => ({ audit: null, results: [], reasons: {}, heldFlags: [], dropped: [], reason })
   const epoch = audit.expectedEpoch
-  if (!await suite.registry.isAuditWindowOpen(epoch)) return none(`the billing audit window of epoch ${epoch} is closed`)
+  if (!await suite.registry.isAuditWindowOpen(epoch)) {
+    return { ...none(`the billing audit window of epoch ${epoch} is closed`), closed: true }
+  }
   if (!await suite.auditorRegistry.canActAt(self, epoch, AUDITOR_ROLE.BILLING)) return none(`${self} has no billing role in epoch ${epoch}`)
   const [payout, checks] = await Promise.all([suite.auditorRegistry.payoutOfAt(self, epoch), suite.billing.checkConfigs()])
   const excessiveMode = billingCheckMode(checks[BILLING_CHECK.EXCESSIVE_PRICE])
@@ -158,7 +164,7 @@ export async function prepareBilling(input: {
 
   const dropped: DroppedRow[] = []
   const reasons: Record<string, string> = {}
-  const kept: Array<{ agentId: bigint; serviceHash: string; verdict: number; flags: number; candidate: SameCheckCandidate | null; priceOnly: ReturnType<typeof projectBilling> | null }> = []
+  const ready: GuardedRow[] = []
   /**
    * `observationOnly`: the row is an UNDETERMINED with nothing behind it but observe-only bits (no billing test ran). One
    * report replaces a live CLEAN and two a live FAULT on chain, so such a row never goes out over either decisive
@@ -166,45 +172,48 @@ export async function prepareBilling(input: {
    */
   const consider = async (
     agentId: bigint, serviceHash: string, projection: ReturnType<typeof projectBilling>, candidate: SameCheckCandidate | null,
-    options: { observationOnly: boolean; priceOnly: ReturnType<typeof projectBilling> | null },
+    options: { observationOnly: boolean; priceOnly: ReturnType<typeof projectBilling> | null; auditedAt: number },
   ) => {
-    const drop = (reason: string) => dropped.push({ agentId, serviceHash, reason })
-    if (own.has(agentId)) return drop('the agent is owned by this auditor or its payout address')
-    if (projection.verdict === null) return drop(projection.reason)
+    const drop = (reason: string, code: string) => dropped.push({ agentId, serviceHash, reason, code })
+    if (own.has(agentId)) return drop('the agent is owned by this auditor or its payout address', 'self-audit')
+    if (projection.verdict === null) return drop(projection.reason, 'no-billing-test')
     if (options.observationOnly && projection.verdict === BILLING_VERDICT.UNDETERMINED) {
       const live = await suite.billing.liveBillingVerdict(agentId, serviceHash)
       if (live === BILLING_VERDICT.FAULT || live === BILLING_VERDICT.CLEAN) {
-        return drop(`an observation alone is not sent over the seller's live billing ${live === BILLING_VERDICT.FAULT ? 'FAULT' : 'CLEAN'}`)
+        return drop(`an observation alone is not sent over the seller's live billing ${live === BILLING_VERDICT.FAULT ? 'FAULT' : 'CLEAN'}`, 'observation-only')
       }
     }
     const round = await suite.billing.reportRoundAt(epoch, agentId, serviceHash)
     const key = await suite.billing.reportKey(epoch, agentId, serviceHash, audit.modelHash, round)
     const previous = await suite.billing.reportOf(key, self)
-    if (previous.verdict === projection.verdict && previous.faultFlags === projection.flags) return drop('already reported this round')
+    if (previous.verdict === projection.verdict && previous.faultFlags === projection.flags) return drop('already reported this round', 'already-on-chain')
     reasons[keyOf(agentId, serviceHash)] = projection.reason
-    kept.push({ agentId, serviceHash, verdict: projection.verdict, flags: projection.flags, candidate, priceOnly: options.priceOnly })
+    const fallback = options.priceOnly?.verdict === BILLING_VERDICT.FAULT ? { verdict: options.priceOnly.verdict, flags: options.priceOnly.flags } : null
+    ready.push({
+      agentId, serviceHash, verdict: projection.verdict, flags: projection.flags, auditedAt: options.auditedAt, candidate,
+      ...(options.observationOnly ? { publicOnly: true } : {}), ...(candidate && fallback ? { fallback } : {}),
+    })
   }
-  const excessiveBit = billingFlag(BILLING_CHECK.EXCESSIVE_PRICE)
   for (const { row, agentId, serviceHash } of rows) {
     const readings = audit.readings?.[keyOf(agentId, serviceHash)]
-    if (!readings) { dropped.push({ agentId, serviceHash, reason: 'no readings for this result' }); continue }
+    if (!readings) { dropped.push({ agentId, serviceHash, reason: 'no readings for this result', code: 'no-readings' }); continue }
     const record = excessive.get(keyOf(agentId, serviceHash)) ?? null
     const projection = projectBilling({ readings: readings.readings, billing: readings.billing, excessive: record, checks })
     const billingReadings = readings.readings.filter((reading) => reading.subject === 'billing' && reading.inactive === undefined)
     const testsRan = billingReadings.some((reading) => reading.outcome !== 'not-run')
     // The excessive-price bit is judged on public data (a signed offer, settlement events, a reference price), not on
-    // fresh material of this auditor's: a FAULT that only bit 4 makes skips the same-check, and one the same-check
-    // drops still goes out with bit 4 alone when that bit is a fault by itself.
-    const priceFault = (projection.fault & excessiveBit) !== 0
+    // fresh material of this auditor's: a FAULT that only bit 4 makes skips the third-opinion rule and the same-check,
+    // and one they hold still goes out with bit 4 alone when that bit is a fault by itself.
+    const priceFault = (projection.fault & EXCESSIVE_PRICE_BIT) !== 0
       ? projectBilling({ excessive: record, checks })
       : null
-    const testFault = (projection.fault & ~excessiveBit) !== 0
+    const testFault = (projection.fault & ~EXCESSIVE_PRICE_BIT) !== 0
     const candidate = projection.verdict === null || (projection.verdict === BILLING_VERDICT.FAULT && !testFault) ? null : sameCheckCandidate(
       row, projection.verdict === BILLING_VERDICT.FAULT ? 2 : projection.verdict,
       billingReadings.filter((reading) => reading.outcome === 'flag').map((reading) => reading.check),
       billingReadings.filter((reading) => reading.outcome === 'pass').map((reading) => reading.check),
     )
-    await consider(agentId, serviceHash, projection, candidate, { observationOnly: !testsRan, priceOnly: priceFault })
+    await consider(agentId, serviceHash, projection, candidate, { observationOnly: !testsRan, priceOnly: priceFault, auditedAt: rowAuditedAt(audit, row) })
   }
   for (const record of unaudited) {
     const agentId = BigInt(record.agentId)
@@ -212,42 +221,34 @@ export async function prepareBilling(input: {
     // when bit 4 has a penalty, else an observation (never over a live CLEAN or FAULT). A pass, or a disabled bit 4, sends
     // nothing: an UNDETERMINED on it would replace the seller's live verdict without any billing test behind it.
     if (record.outcome !== 'flag') {
-      dropped.push({ agentId, serviceHash: record.serviceHash, reason: `not audited, and its excessive-price check is ${record.outcome}: nothing is sent` })
+      dropped.push({ agentId, serviceHash: record.serviceHash, reason: `not audited, and its excessive-price check is ${record.outcome}: nothing is sent`, code: 'not-audited' })
       continue
     }
     if (excessiveMode === 'disabled') {
-      dropped.push({ agentId, serviceHash: record.serviceHash, reason: 'not audited, and the excessive-price check is disabled on chain' })
+      dropped.push({ agentId, serviceHash: record.serviceHash, reason: 'not audited, and the excessive-price check is disabled on chain', code: 'not-audited' })
       continue
     }
     const projection = projectBilling({ excessive: record, checks })
-    await consider(agentId, record.serviceHash, projection, null, { observationOnly: true, priceOnly: null })
+    await consider(agentId, record.serviceHash, projection, null, { observationOnly: true, priceOnly: null, auditedAt: 0 })
   }
-  if (input.sameCheck) {
-    const checked = kept.filter((entry) => entry.candidate !== null && entry.flags !== 0 && entry.verdict === BILLING_VERDICT.FAULT)
-    if (checked.length > 0) {
-      const decisions = await input.sameCheck(audit.modelHash, checked.map((entry) => entry.candidate!))
-      checked.forEach((entry, index) => {
-        const reason = sameCheckDrop(decisions[index])
-        if (!reason) return
-        if (entry.priceOnly?.verdict === BILLING_VERDICT.FAULT) {
-          // The tests' flags wait for the same-check; the price flag does not.
-          entry.verdict = entry.priceOnly.verdict
-          entry.flags = entry.priceOnly.flags
-          reasons[keyOf(entry.agentId, entry.serviceHash)] = `${entry.priceOnly.reason} (the tests' flags are held: ${reason})`
-          return
-        }
-        dropped.push({ agentId: entry.agentId, serviceHash: entry.serviceHash, reason })
-        kept.splice(kept.indexOf(entry), 1)
-      })
-    }
+  const guarded = await guardRows(audit.modelHash, ready, input)
+  dropped.push(...guarded.dropped)
+  const heldFlags: string[] = []
+  for (const row of guarded.kept) {
+    if (row.fallbackReason === undefined) continue
+    if (row.fallbackHeld) heldFlags.push(`agent ${row.agentId}: its tests' flags are held (${row.fallbackReason})`)
+    reasons[keyOf(row.agentId, row.serviceHash)] = `raised ${describeBits(row.flags)} (the tests' flags are held: ${row.fallbackReason})`
   }
-  const results = sortRows(kept.map(({ agentId, serviceHash, verdict, flags }) => ({
+  const results = sortRows(guarded.kept.map(({ agentId, serviceHash, verdict, flags }) => ({
     agentId, serviceHash, verdict: verdict as BillingServiceResult['verdict'], faultFlags: flags,
   })))
-  if (results.length === 0) return { audit: null, results, reasons, dropped, reason: 'no billing result left to send' }
+  if (results.length === 0) return { audit: null, results, reasons, heldFlags, dropped, reason: 'no billing result left to send' }
   return {
-    audit: { ...audit, results: results.map((result) => ({ agentId: result.agentId, serviceHash: result.serviceHash, verdict: result.verdict as never })) },
-    results, reasons, dropped, reason: null,
+    audit: {
+      ...withConfirmations(audit, guarded.kept),
+      results: results.map((result) => ({ agentId: result.agentId, serviceHash: result.serviceHash, verdict: result.verdict as never })),
+    },
+    results, reasons, heldFlags, dropped, reason: null,
   }
 }
 
@@ -309,11 +310,20 @@ export async function sendBilling(input: {
   return { transactionHash: sent.hash, blockNumber: sent.blockNumber }
 }
 
-/** Checks right before a send: the window is still open and the role still holds at the audited epoch. */
-export async function recheckBilling(suite: VerificationV2Suite, self: string, audit: PreparedModelAudit): Promise<string | null> {
+/**
+ * Checks right before a send: the window is still open, the role still holds at the audited epoch, and every row still
+ * goes out as it was prepared on the reports read now (`recheckRows`).
+ */
+export async function recheckBilling(
+  suite: VerificationV2Suite, self: string, audit: PreparedModelAudit, again: RecheckInput<BillingServiceResult>,
+): Promise<string | null> {
   if (!await suite.registry.isAuditWindowOpen(audit.expectedEpoch)) return `the billing audit window of epoch ${audit.expectedEpoch} closed`
   if (!await suite.auditorRegistry.canActAt(self, audit.expectedEpoch, AUDITOR_ROLE.BILLING)) return 'this auditor lost its billing role'
-  return null
+  const rowsOf = (results: readonly BillingServiceResult[]) => results.map((result) => ({ ...result, flags: result.faultFlags }))
+  return recheckRows(audit, rowsOf(again.results), async () => {
+    const now = await prepareBilling({ suite, self, audit: again.original, ...await again.guards() })
+    return { ...now, rows: rowsOf(now.results) }
+  })
 }
 
 /** One line per check bit of the contract: `disabled`, `observe` or its penalty, for `verifier v2-status`. */

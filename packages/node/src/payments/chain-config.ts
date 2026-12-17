@@ -68,8 +68,6 @@ export interface ChainConfig {
   legacyEmissionsEscrowAddress?: string;
   washTradingRegistryAddress?: string;
   pointsPolicyRegistryAddress?: string;
-  /** AntseedVerificationPointsPolicy: scales seller and buyer points by the seller's model-verification verdicts. */
-  verificationPointsPolicyAddress?: string;
   recognizedUsage?: RecognizedUsageDeployment;
   /** Block when Channels contract was deployed. Floor for event log scans. */
   channelsDeployBlock?: number;
@@ -80,22 +78,9 @@ export interface ChainConfig {
   /** Public REST API of the chain explorer (Antscan). Serves per-seller on-chain stats at /api/sellers. */
   explorerApiUrl?: string;
   /**
-   * The contract auditors submit KBF audits to: `AntseedKbfAudits` (M003), which also holds the
-   * approved auditors. The results layer is discovered from it unless overridden below.
-   *
-   * Base mainnet defaults to the M003 deployment (release `003-verification-split`); the earlier
-   * `AntseedKbfVerification` it replaces has an ABI the split client cannot read.
-   */
-  verificationContractAddress?: string;
-  /** `AntseedVerificationResults` (verdicts and verification rewards); read from `kbf.results()` when absent. */
-  verificationResultsAddress?: string;
-  /** Block when the KBF audits contract was deployed. Floor for verifier event scans. */
-  verificationDeployBlock?: number;
-  /**
    * V2 verification (M005): the auditor and verification registries, auditor rewards, epoch
-   * boundaries, the four modules and the V2 points policy. All nine or none: readers and the
-   * verifier use the V2 contracts only when every address is set (`verificationV2Addresses`), and
-   * keep the M003 KBF contracts above otherwise.
+   * boundaries, the four modules and the V2 points policy. All nine or none
+   * (`verificationV2Addresses`); without them a chain has no on-chain verification.
    */
   auditorRegistryAddress?: string;
   verificationRegistryAddress?: string;
@@ -116,6 +101,15 @@ export interface ChainConfig {
   ethUsdPriceFeedAddress?: string;
 }
 
+// The generated ledger still records the retired M003 verification contracts; nothing reads them, so they stay out.
+const {
+  verificationContractAddress: _verificationContract,
+  verificationResultsAddress: _verificationResults,
+  verificationPointsPolicyAddress: _verificationPointsPolicy,
+  verificationDeployBlock: _verificationDeployBlock,
+  ...BASE_MAINNET_CONTRACTS
+} = DEPLOYED_CONTRACT_ADDRESSES['base-mainnet'];
+
 /**
  * Official contract addresses per chain.
  * These are the protocol defaults — users only need to override
@@ -123,7 +117,7 @@ export interface ChainConfig {
  */
 const CHAIN_CONFIGS: Record<ChainId, ChainConfig> = {
   'base-mainnet': {
-    ...DEPLOYED_CONTRACT_ADDRESSES['base-mainnet'],
+    ...BASE_MAINNET_CONTRACTS,
     chainId: 'base-mainnet',
     multicall3Address: MULTICALL3_ADDRESS,
     // Benchmarked 2026-08-10 (3-concurrent eth_call, archive-depth support):
@@ -194,8 +188,6 @@ const CHAIN_CONFIGS: Record<ChainId, ChainConfig> = {
     usageRewardsAddress: '0x4826533B4897376654Bb4d4AD88B7faFD0C98528',
     legacyEmissionsEscrowAddress: '0x9d4454B023096f34B160D6B654540c56A1F81688',
     freeUsageContractAddress: '0xFD471836031dc5108809D173A067e8486B9047A3',
-    verificationResultsAddress: '0x1429859428C0aBc9C2C47C8Ee9FBaf82cFA0F20f',
-    verificationContractAddress: '0xB0D4afd8879eD9F52b28595d31B441D079B2Ca07',
   },
 };
 
@@ -269,8 +261,6 @@ export function resolveChainConfig(overrides?: {
   legacyStakingContractAddress?: string;
   legacyEmissionsV1ContractAddress?: string;
   antsTokenAddress?: string;
-  verificationContractAddress?: string;
-  verificationResultsAddress?: string;
   emissionsGateAddress?: string;
   sellerPoolsAddress?: string;
   sellerRegistryAddress?: string;
@@ -281,7 +271,6 @@ export function resolveChainConfig(overrides?: {
   legacyEmissionsEscrowAddress?: string;
   washTradingRegistryAddress?: string;
   pointsPolicyRegistryAddress?: string;
-  verificationPointsPolicyAddress?: string;
   depositRelayAddress?: string;
 } & Partial<Record<VerificationV2AddressField, string>> & { verificationV2DeployBlock?: number }): ChainConfig {
   const base = getChainConfig(overrides?.chainId);
@@ -291,12 +280,6 @@ export function resolveChainConfig(overrides?: {
   const rpcOverridden = !!overrides?.rpcUrl;
   const resolvedFallbacks = overrides?.fallbackRpcUrls
     ?? (rpcOverridden ? [] : base.fallbackRpcUrls);
-  // The results address belongs to the KBF deployment it came with. A caller that points at another
-  // KBF contract without naming its results contract gets none, so readers discover it through
-  // `kbf.results()` instead of reading verdicts from an unrelated default deployment.
-  const kbfOverridden = !!overrides?.verificationContractAddress
-    && overrides.verificationContractAddress.toLowerCase() !== base.verificationContractAddress?.toLowerCase();
-  const { verificationResultsAddress: defaultResultsAddress, ...baseWithoutResults } = base;
   // The nine V2 addresses are one deployment: overriding any of them replaces the whole set, so a
   // local deployment never inherits a default module of another one.
   const v2Fields = Object.values(VERIFICATION_V2_ADDRESS_FIELDS);
@@ -307,10 +290,8 @@ export function resolveChainConfig(overrides?: {
         verificationV2DeployBlock: overrides?.verificationV2DeployBlock,
       }
     : {};
-  const inheritedResults = kbfOverridden || !defaultResultsAddress ? {} : { verificationResultsAddress: defaultResultsAddress };
   return {
-    ...baseWithoutResults,
-    ...inheritedResults,
+    ...base,
     ...(overrides?.rpcUrl ? { rpcUrl: overrides.rpcUrl } : {}),
     ...(resolvedFallbacks !== undefined ? { fallbackRpcUrls: resolvedFallbacks } : {}),
     ...(overrides?.depositsContractAddress ? { depositsContractAddress: overrides.depositsContractAddress } : {}),
@@ -325,12 +306,6 @@ export function resolveChainConfig(overrides?: {
     ...(overrides?.legacyStakingContractAddress ? { legacyStakingContractAddress: overrides.legacyStakingContractAddress } : {}),
     ...(overrides?.legacyEmissionsV1ContractAddress ? { legacyEmissionsV1ContractAddress: overrides.legacyEmissionsV1ContractAddress } : {}),
     ...(overrides?.antsTokenAddress ? { antsTokenAddress: overrides.antsTokenAddress } : {}),
-    ...(overrides?.verificationContractAddress
-      ? { verificationContractAddress: overrides.verificationContractAddress }
-      : {}),
-    ...(overrides?.verificationResultsAddress
-      ? { verificationResultsAddress: overrides.verificationResultsAddress }
-      : {}),
     ...(overrides?.emissionsGateAddress ? { emissionsGateAddress: overrides.emissionsGateAddress } : {}),
     ...(overrides?.sellerPoolsAddress ? { sellerPoolsAddress: overrides.sellerPoolsAddress } : {}),
     ...(overrides?.sellerRegistryAddress ? { sellerRegistryAddress: overrides.sellerRegistryAddress } : {}),
@@ -341,7 +316,6 @@ export function resolveChainConfig(overrides?: {
     ...(overrides?.legacyEmissionsEscrowAddress ? { legacyEmissionsEscrowAddress: overrides.legacyEmissionsEscrowAddress } : {}),
     ...(overrides?.washTradingRegistryAddress ? { washTradingRegistryAddress: overrides.washTradingRegistryAddress } : {}),
     ...(overrides?.pointsPolicyRegistryAddress ? { pointsPolicyRegistryAddress: overrides.pointsPolicyRegistryAddress } : {}),
-    ...(overrides?.verificationPointsPolicyAddress ? { verificationPointsPolicyAddress: overrides.verificationPointsPolicyAddress } : {}),
     ...(overrides?.depositRelayAddress ? { depositRelayAddress: overrides.depositRelayAddress } : {}),
     ...v2Overrides,
   };
