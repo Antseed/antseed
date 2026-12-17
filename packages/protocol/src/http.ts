@@ -9,9 +9,101 @@ export const ANTSEED_STREAMING_RESPONSE_HEADER = 'x-antseed-streaming';
 export const ANTSEED_REQUIRE_TEE_HEADER = 'x-antseed-require-tee';
 export const VIDEO_DOWNLOAD_STREAM_HEADER = 'x-antseed-video-download';
 export const VIDEO_DOWNLOAD_STREAM_VERSION = 'video-stream-v1';
-/** Keep the first native-video download path bounded and predictable. */
-export const VIDEO_DOWNLOAD_MAX_BYTES = 64 * 1024 * 1024;
+/** Default maximum size (bytes) for a streamed native-video download (512 MiB). */
+export const VIDEO_DOWNLOAD_MAX_BYTES = 512 * 1024 * 1024;
+/** Fallback maximum size (bytes) assumed for legacy buyers that omit `x-antseed-video-max-bytes` (64 MiB). */
+export const VIDEO_DOWNLOAD_LEGACY_MAX_BYTES = 64 * 1024 * 1024;
+/** Hard wire ceiling (bytes) imposed by the uint32 bodyLength field in `encodeHttpResponsePrefix`. */
+export const VIDEO_DOWNLOAD_HARD_MAX_BYTES = 0xFFFF_FFFF;
+/** Request header advertising the buyer's maximum accepted video download size in bytes. */
+export const VIDEO_DOWNLOAD_MAX_BYTES_HEADER = 'x-antseed-video-max-bytes';
+/** Seller 413 error code when a finished video exceeds the seller's or buyer's download byte limit. */
+export const VIDEO_TOO_LARGE_CODE = 'video_too_large';
 export const VIDEO_DOWNLOAD_CHUNK_BYTES = 64 * 1024;
+
+/**
+ * Parses a positive decimal byte limit, clamped to {@link VIDEO_DOWNLOAD_HARD_MAX_BYTES}.
+ * Returns `undefined` for absent, empty, zero, negative, or malformed values.
+ */
+export function parseVideoDownloadMaxBytes(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  if (!/^[1-9][0-9]*$/.test(trimmed)) return undefined;
+  return Math.min(Number(trimmed), VIDEO_DOWNLOAD_HARD_MAX_BYTES);
+}
+
+/**
+ * Resolves the buyer's accepted video download byte limit from request headers
+ * (case-insensitive lookup of {@link VIDEO_DOWNLOAD_MAX_BYTES_HEADER}), falling
+ * back to {@link VIDEO_DOWNLOAD_LEGACY_MAX_BYTES} when absent or malformed.
+ */
+export function resolveBuyerVideoDownloadMaxBytes(headers: Record<string, string> | undefined): number {
+  if (!headers) return VIDEO_DOWNLOAD_LEGACY_MAX_BYTES;
+  const entry = Object.entries(headers).find(([name]) => name.toLowerCase() === VIDEO_DOWNLOAD_MAX_BYTES_HEADER);
+  return parseVideoDownloadMaxBytes(entry?.[1]) ?? VIDEO_DOWNLOAD_LEGACY_MAX_BYTES;
+}
+
+const httpTextDecoder = new TextDecoder();
+const MAX_VIDEO_TOO_LARGE_ERROR_BODY_BYTES = 64 * 1024;
+
+/**
+ * True when a retrieve response is a permanent seller-side HTTP 413
+ * `video_too_large` error (the video exceeds the seller's own download limit,
+ * so retrying with a higher buyer limit cannot deliver it and both sides can
+ * retire the job). Returns `false` when only the buyer's limit was lower
+ * (`bytes <= seller_max_bytes`).
+ */
+export function isPermanentVideoTooLargeResponse(
+  response: Pick<SerializedHttpResponse, 'statusCode' | 'headers' | 'body' | 'streamedBody'>,
+): boolean {
+  if (response.statusCode !== 413 || response.streamedBody) return false;
+  if (response.body.length === 0 || response.body.length > MAX_VIDEO_TOO_LARGE_ERROR_BODY_BYTES) return false;
+  const contentType = Object.entries(response.headers).find(([name]) => name.toLowerCase() === 'content-type')?.[1];
+  if (!contentType?.trim().toLowerCase().startsWith('application/json')) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(httpTextDecoder.decode(response.body));
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  const err = (parsed as { error?: unknown }).error;
+  if (!err || typeof err !== 'object' || Array.isArray(err)) return false;
+  const { code, bytes, seller_max_bytes: sellerMaxBytes } = err as {
+    code?: unknown;
+    bytes?: unknown;
+    seller_max_bytes?: unknown;
+  };
+  return code === VIDEO_TOO_LARGE_CODE
+    && typeof bytes === 'number'
+    && typeof sellerMaxBytes === 'number'
+    && Number.isFinite(bytes)
+    && Number.isFinite(sellerMaxBytes)
+    && sellerMaxBytes > 0
+    && bytes > sellerMaxBytes;
+}
+/**
+ * Request header of a `video-stream-v1` download: how many chunks the buyer
+ * takes before acknowledging the oldest one. A seller that ignores it, or a
+ * request without it, sends one chunk at a time, so peers on the previous
+ * release keep the stop-and-wait flow they speak. Each side reads the value
+ * with {@link parseVideoDownloadWindow}, so both hold the same bound.
+ */
+export const VIDEO_DOWNLOAD_WINDOW_HEADER = 'x-antseed-download-window';
+/** The window a buyer asks for: 16 chunks of 64 KiB, so at most 1 MiB is in flight per download. */
+export const VIDEO_DOWNLOAD_DEFAULT_WINDOW = 16;
+/** The largest window either side accepts: 32 chunks, 2 MiB in flight. A larger value is read as this. */
+export const MAX_VIDEO_DOWNLOAD_WINDOW = 32;
+
+/**
+ * The window a `x-antseed-download-window` value grants: a positive decimal
+ * integer clamped to {@link MAX_VIDEO_DOWNLOAD_WINDOW}, and 1 (stop-and-wait)
+ * for anything else, an absent header included.
+ */
+export function parseVideoDownloadWindow(value: string | undefined): number {
+  if (value === undefined || !/^[1-9][0-9]*$/.test(value.trim())) return 1;
+  return Math.min(Number(value.trim()), MAX_VIDEO_DOWNLOAD_WINDOW);
+}
 export const ANTSEED_FAULT_ATTRIBUTION_HEADER = 'x-antseed-fault-attribution';
 export const ANTSEED_BUYER_FAULT_ERROR_CODE = 'antseed_buyer_fault';
 /** Header carrying a pre-signed SpendingAuth for manual payment approval. Base64-encoded JSON. */

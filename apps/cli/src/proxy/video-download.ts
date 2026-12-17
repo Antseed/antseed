@@ -1,11 +1,51 @@
 import { once } from 'node:events'
 import type { ServerResponse } from 'node:http'
-import { VIDEO_DELIVERED_HEADER, VIDEO_DELIVERY_UNRECORDED, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_JOB_RETIRED_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, VIDEO_DOWNLOAD_MAX_BYTES, type RequestStreamCallbacks, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
+import {
+  VIDEO_DELIVERED_HEADER,
+  VIDEO_DELIVERY_UNRECORDED,
+  VIDEO_DOWNLOAD_DEFAULT_WINDOW,
+  VIDEO_DOWNLOAD_HARD_MAX_BYTES,
+  VIDEO_DOWNLOAD_MAX_BYTES,
+  VIDEO_DOWNLOAD_MAX_BYTES_HEADER,
+  VIDEO_DOWNLOAD_STREAM_HEADER,
+  VIDEO_DOWNLOAD_STREAM_VERSION,
+  VIDEO_DOWNLOAD_WINDOW_HEADER,
+  VIDEO_JOB_RETIRED_HEADER,
+  VIDEO_TOO_LARGE_CODE,
+  isPermanentVideoTooLargeResponse,
+  type RequestStreamCallbacks,
+  type SerializedHttpRequest,
+  type SerializedHttpResponse,
+} from '@antseed/node'
 
 type SendDownload = (request: SerializedHttpRequest, callbacks: RequestStreamCallbacks, signal: AbortSignal) => Promise<SerializedHttpResponse>
 
 /** Seconds a client is told to wait when every download slot is taken; a slot frees when a transfer ends. */
 export const VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS = 5
+/** Idle timeout (ms) before a stalled download is aborted; reset on response start and each chunk. */
+export const VIDEO_DOWNLOAD_IDLE_TIMEOUT_MS = 60_000
+/** Maximum total wall-clock duration (ms) for one video download, bounding slow-loris stalls. */
+export const VIDEO_DOWNLOAD_MAX_DURATION_MS = 30 * 60_000
+
+export interface DownloadVideoOptions {
+  /** Largest finished video this buyer accepts in bytes. Default: VIDEO_DOWNLOAD_MAX_BYTES (512 MiB). */
+  maxBytes?: number
+  /** Idle timeout in ms, reset on response start and each non-empty chunk. Default: 60_000. */
+  idleTimeoutMs?: number
+  /** Maximum total wall-clock duration in ms. Default: 30 * 60_000. */
+  maxDurationMs?: number
+}
+
+/** Request headers the buyer proxy controls itself on video retrieves, never accepted from local clients. */
+const STRIPPED_REQUEST_HEADERS = new Set([
+  'range',
+  'if-range',
+  'content-length',
+  'accept-encoding',
+  VIDEO_DOWNLOAD_STREAM_HEADER,
+  VIDEO_DOWNLOAD_WINDOW_HEADER,
+  VIDEO_DOWNLOAD_MAX_BYTES_HEADER,
+])
 
 /** The finished videos one buyer streams at once (`buyer.maxVideoDownloads`), shared by every client of the buyer. */
 export class VideoDownloadSlots {
@@ -24,7 +64,7 @@ export class VideoDownloadSlots {
 /** Seller error codes safe to pass to clients, so they can tell a temporary failure from a lasting one. */
 const SELLER_ERROR_CODES = new Set([
   'video_download_failed', 'video_download_unavailable', 'video_download_busy', 'video_status_unavailable',
-  'unsupported_video_download', 'unsupported_video_request', 'resource_ownership_unavailable',
+  VIDEO_TOO_LARGE_CODE, 'unsupported_video_download', 'unsupported_video_request', 'resource_ownership_unavailable',
 ])
 const RETURNED_STATUSES = new Set([400, 404, 409, 410, 413, 429])
 /** The seller no longer has the job: it can never be delivered. */
@@ -77,6 +117,15 @@ function withNormalizedStatus(body: Uint8Array): Uint8Array {
   return Buffer.from(JSON.stringify({ ...parsed, status, upstream_status: parsed.status }))
 }
 
+function headerValue(headers: Record<string, string>, name: string): string | undefined {
+  if (headers[name] !== undefined) return headers[name]
+  const lower = name.toLowerCase()
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === lower) return value
+  }
+  return undefined
+}
+
 function sellerErrorCode(body: Uint8Array): string | null {
   if (body.length > 4096) return null
   try {
@@ -89,8 +138,9 @@ function sellerErrorCode(body: Uint8Array): string | null {
 
 /**
  * Streams a finished video, or answers the job's status. Before an answer that
- * ends the job (it failed, including a JSON `completed` with no video, or the
- * seller answers 404/410: it no longer has the job), `retire` must durably
+ * ends the job (it failed, including a JSON `completed` with no video, the
+ * seller answers 404/410 because it no longer has the job, or a 413
+ * `video_too_large` exceeds the seller's own limit), `retire` must durably
  * retire it; that answer then carries VIDEO_JOB_RETIRED_HEADER. When the job
  * cannot be retired, the answer is a retryable `unknown` instead, so no caller
  * treats the job as finished while it can still be charged.
@@ -109,6 +159,7 @@ export async function downloadVideo(
   slots: VideoDownloadSlots,
   retire: () => Promise<boolean> = async () => true,
   onInterrupted: (by: 'seller' | 'buyer' | 'cancelled') => void = () => {},
+  options: DownloadVideoOptions = {},
 ): Promise<void> {
   const reply = (httpStatus: number, body: Record<string, unknown>, extraHeaders: Record<string, string> = {}) => {
     response.writeHead(httpStatus, { 'content-type': 'application/json', 'cache-control': 'no-store', ...extraHeaders })
@@ -122,8 +173,47 @@ export async function downloadVideo(
       { 'retry-after': String(VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS) })
     return
   }
-  const signal = AbortSignal.any([clientSignal, AbortSignal.timeout(5 * 60_000)])
-  const headers = Object.fromEntries(Object.entries(request.headers).filter(([key]) => !['range', 'if-range', 'content-length', 'accept-encoding'].includes(key.toLowerCase())))
+  const rawMaxBytes = options.maxBytes ?? VIDEO_DOWNLOAD_MAX_BYTES
+  const maxBytes = Number.isSafeInteger(rawMaxBytes) && rawMaxBytes >= 1
+    ? Math.min(rawMaxBytes, VIDEO_DOWNLOAD_HARD_MAX_BYTES)
+    : VIDEO_DOWNLOAD_MAX_BYTES
+  const idleTimeoutMs = options.idleTimeoutMs ?? VIDEO_DOWNLOAD_IDLE_TIMEOUT_MS
+  const maxDurationMs = options.maxDurationMs ?? VIDEO_DOWNLOAD_MAX_DURATION_MS
+  const timeoutController = new AbortController()
+  let idleTimer: ReturnType<typeof setTimeout> | null = null
+  let totalTimer: ReturnType<typeof setTimeout> | null = null
+  const clearTimers = () => {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer)
+      idleTimer = null
+    }
+    if (totalTimer !== null) {
+      clearTimeout(totalTimer)
+      totalTimer = null
+    }
+  }
+  const abortTimeout = (reason: string) => {
+    clearTimers()
+    if (!timeoutController.signal.aborted) timeoutController.abort(new Error(reason))
+  }
+  const resetIdleTimer = () => {
+    if (idleTimer !== null) clearTimeout(idleTimer)
+    if (timeoutController.signal.aborted || clientSignal.aborted) {
+      idleTimer = null
+      return
+    }
+    idleTimer = setTimeout(() => abortTimeout('Video download idle timeout'), idleTimeoutMs)
+    idleTimer.unref?.()
+  }
+  if (!clientSignal.aborted) {
+    clientSignal.addEventListener('abort', clearTimers, { once: true })
+    totalTimer = setTimeout(() => abortTimeout('Video download exceeded maximum duration'), maxDurationMs)
+    totalTimer.unref?.()
+    resetIdleTimer()
+  }
+  const signal = AbortSignal.any([clientSignal, timeoutController.signal])
+  // The flow-control window and download size limit are the buyer's own choices, never a client's.
+  const headers = Object.fromEntries(Object.entries(request.headers).filter(([key]) => !STRIPPED_REQUEST_HEADERS.has(key.toLowerCase())))
   let length: number | null = null
   let received = 0
   let sellerAnswered = false
@@ -131,36 +221,54 @@ export async function downloadVideo(
   let unrecorded = false
   try {
     const body = request.method === 'GET' ? new Uint8Array(0) : request.body
-    const result = await send({ ...request, headers: { ...headers, [VIDEO_DOWNLOAD_STREAM_HEADER]: VIDEO_DOWNLOAD_STREAM_VERSION }, body }, {
+    const result = await send({
+      ...request,
+      headers: {
+        ...headers,
+        [VIDEO_DOWNLOAD_STREAM_HEADER]: VIDEO_DOWNLOAD_STREAM_VERSION,
+        // A seller on this release sends up to this many chunks before an acknowledgement; an older one, one at a time.
+        [VIDEO_DOWNLOAD_WINDOW_HEADER]: String(VIDEO_DOWNLOAD_DEFAULT_WINDOW),
+        // Tell the seller the largest video this buyer accepts; sellers before this release ignore it and cap at 64 MiB.
+        [VIDEO_DOWNLOAD_MAX_BYTES_HEADER]: String(maxBytes),
+      },
+      body,
+    }, {
       onResponseStart: (start, metadata) => {
         sellerAnswered = true
+        resetIdleTimer()
         if (!metadata.streaming) return
-        const lengthHeader = start.headers['content-length']
+        const lengthHeader = headerValue(start.headers, 'content-length')
         length = lengthHeader === undefined ? null : Number(lengthHeader)
-        if (start.statusCode !== 200 || start.headers['content-type'] !== 'video/mp4'
-          || (length !== null && (!Number.isSafeInteger(length) || length <= 0 || length > VIDEO_DOWNLOAD_MAX_BYTES))) throw new Error('Invalid video stream')
+        if (start.statusCode !== 200 || headerValue(start.headers, 'content-type')?.trim().toLowerCase() !== 'video/mp4'
+          || (length !== null && (!Number.isSafeInteger(length) || length <= 0 || length > maxBytes))) throw new Error('Invalid video stream')
         response.writeHead(200, { 'content-type': 'video/mp4', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
       },
       onResponseChunk: async chunk => {
         signal.throwIfAborted()
+        if (chunk.data.length > 0) resetIdleTimer()
         received += chunk.data.length
-        if (received > VIDEO_DOWNLOAD_MAX_BYTES || (length !== null && received > length)) throw new Error('Invalid video size')
-        if (chunk.data.length && !response.write(Buffer.from(chunk.data))) await once(response, 'drain', { signal })
+        if (received > maxBytes || (length !== null && received > length)) throw new Error('Invalid video size')
+        if (chunk.data.length && !response.write(Buffer.from(chunk.data))) {
+          await once(response, 'drain', { signal })
+          resetIdleTimer()
+        }
       },
     }, signal)
     signal.throwIfAborted()
     if (!response.headersSent) {
       // A JSON answer instead of a stream: a status such as Venice "PROCESSING", or a seller error.
-      const isJson = result.headers['content-type']?.startsWith('application/json') === true
+      const isJson = headerValue(result.headers, 'content-type')?.trim().toLowerCase().startsWith('application/json') === true
       if (isJson && result.statusCode < 500) {
         const answer = result.statusCode === 200 ? withNormalizedStatus(result.body) : result.body
-        const ends = result.statusCode === 200 ? parseObject(answer)?.status === 'failed' : JOB_GONE_STATUSES.has(result.statusCode)
+        const ends = result.statusCode === 200
+          ? parseObject(answer)?.status === 'failed'
+          : JOB_GONE_STATUSES.has(result.statusCode) || isPermanentVideoTooLargeResponse(result)
         if (ends && !await retire().catch(() => false)) {
           pending(200, 'unknown', 'video_status_unavailable', 'The video job status could not be recorded; poll again')
           return
         }
         // A seller that is busy (429) says when to try again; that is the only seller header passed on.
-        const retryAfter = result.statusCode === 429 ? result.headers['retry-after'] : undefined
+        const retryAfter = result.statusCode === 429 ? headerValue(result.headers, 'retry-after')?.trim() : undefined
         response.writeHead(result.statusCode, {
           'content-type': 'application/json', 'cache-control': 'no-store', ...(ends ? RETIRED : {}),
           ...(retryAfter && /^\d{1,6}$/.test(retryAfter) ? { 'retry-after': retryAfter } : {}),
@@ -187,7 +295,7 @@ export async function downloadVideo(
     // off, so no client or gateway takes it for one. A rejected file is retired first (it would only be rejected
     // again), so the next poll answers it is gone and a gateway stops holding its price; a good file whose delivery
     // could not be saved keeps its job, so it can be downloaded again.
-    const delivered = result.headers[VIDEO_DELIVERED_HEADER]
+    const delivered = headerValue(result.headers, VIDEO_DELIVERED_HEADER)
     if (delivered === VIDEO_DELIVERY_UNRECORDED) unrecorded = true
     if (delivered !== '1') {
       if (delivered !== VIDEO_DELIVERY_UNRECORDED) await retire().catch(() => false)
@@ -202,6 +310,8 @@ export async function downloadVideo(
     else if (sellerAnswered) error(502, 'video_download_failed')
     else pending(signal.aborted ? 504 : 502, 'seller_unreachable', 'video_download_failed', 'The seller holding this video job could not be reached; the job is kept, poll again later')
   } finally {
+    clientSignal.removeEventListener('abort', clearTimers)
+    clearTimers()
     slots.release()
   }
 }

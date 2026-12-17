@@ -16,9 +16,11 @@ import {
   parseRequiredUnitPricing,
   UNIT_BILLING_MODELS_CONFIG_FIELD,
   MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
+  MAX_VIDEO_DOWNLOAD_BYTES_CONFIG_FIELD,
   createVideoResponseStreamer,
   fetchVideoFile,
   parseMaxVideoDownloads,
+  parseMaxVideoDownloadBytes,
   readRunwareAccountStatus,
   readVideoJson as readJson,
   retrieveVideo,
@@ -100,6 +102,7 @@ const plugin: AntseedProviderPlugin = {
     { key: 'ANTSEED_SERVICE_CAPABILITIES_JSON', label: 'Capabilities', type: 'string' },
     MAX_CONCURRENCY_CONFIG_FIELD,
     MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
+    MAX_VIDEO_DOWNLOAD_BYTES_CONFIG_FIELD,
   ],
   createProvider(config): Provider {
     const apiKey = config['RUNWARE_VIDEO_API_KEY']?.trim();
@@ -129,6 +132,7 @@ const plugin: AntseedProviderPlugin = {
     const minBalanceUsd = parseMinBalanceUsd(config, 'RUNWARE_VIDEO_MIN_BALANCE_USD');
     const dataDir = config['ANTSEED_DATA_DIR']?.trim() || undefined;
     const maxDownloads = parseMaxVideoDownloads(config);
+    const maxDownloadBytes = parseMaxVideoDownloadBytes(config);
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
     const authorization = `Bearer ${apiKey}`;
     /** The tag of this provider's Runware key, in each job's request ID. */
@@ -252,7 +256,7 @@ const plugin: AntseedProviderPlugin = {
       }
     };
 
-    const streamUpstream = createVideoResponseStreamer(maxDownloads);
+    const streamUpstream = createVideoResponseStreamer(maxDownloads, { maxBytes: maxDownloadBytes });
     const deliveries = deliveryTracker();
     /** Where Runware says a task stands. A status that says nothing about the job is read as soon as it arrives: its body may never come. */
     const pollRunware = async (taskUUID: string, signal: AbortSignal): Promise<RunwarePoll> => {
@@ -356,7 +360,7 @@ const plugin: AntseedProviderPlugin = {
               await file.body?.cancel();
               return { answer: error(request, 502, 'video_download_unavailable', 'Runware result is not available; try again') };
             });
-          });
+          }, { requestHeaders: request.headers });
           // The streamer marks a video it sent in full; any other answer delivered nothing.
           delivered = response.headers[ANTSEED_STREAMING_RESPONSE_HEADER] === '1';
           return response;

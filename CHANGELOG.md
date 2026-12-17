@@ -6,6 +6,19 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Buyer and video sellers (`@antseed/cli`, `@antseed/node`, `@antseed/protocol`, `@antseed/buyer-core`, `@antseed/provider-core`, `@antseed/provider-venice-video`, `@antseed/provider-fal-video`, `@antseed/provider-alibaba-video`, `@antseed/provider-runware-video`): finished video downloads now negotiate their maximum size via `x-antseed-video-max-bytes` and can be configured up to `4 GiB - 1` via `buyer.maxVideoDownloadBytes` (`ANTSEED_BUYER_MAX_VIDEO_DOWNLOAD_BYTES`) on the buyer and `ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES` on video sellers. Oversized finished videos now return a distinct non-retryable HTTP `413 video_too_large` error with `bytes`, `max_bytes`, and `seller_max_bytes`.
+- Node and buyer (`@antseed/protocol`, `@antseed/buyer-core`, `@antseed/node`, `@antseed/cli`): video downloads now negotiate a sliding flow-control window (`x-antseed-download-window`, default 16 chunks, up to 32) instead of stop-and-wait, keeping multi-hundred-megabyte transfers fast over high-latency links while remaining backwards compatible with older peers.
+
+### Changed
+
+- Video downloads (`@antseed/protocol`, `@antseed/buyer-core`, `@antseed/node`, `@antseed/provider-core`, `@antseed/cli`): raised the default finished video download limit from 64 MiB to 512 MiB (falling back to 64 MiB for older buyers that omit `x-antseed-video-max-bytes`), and replaced the fixed 5-minute download timeout with a 60-second idle timeout and a 30-minute total duration ceiling.
+
+### Fixed
+
+- Buyer, gateway, and video sellers (`@antseed/node`, `@antseed/provider-core`, `@antseed/cli`): when a finished video exceeds the seller's own download size limit (`413 video_too_large` with `bytes > seller_max_bytes`), the seller now closes the one-off payment channel at its already-settled amount and the buyer durably retires the job so the gateway releases its budget hold immediately instead of holding it for 30 days.
+
 ## 2026-12-16 — CLI 0.1.282, Desktop 0.2.114
 
 ### Packages

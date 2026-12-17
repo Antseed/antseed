@@ -1,5 +1,5 @@
 import { createMp4Inspector } from '@antseed/api-adapter';
-import { VIDEO_DOWNLOAD_MAX_BYTES } from '@antseed/protocol/http';
+import { VIDEO_DOWNLOAD_HARD_MAX_BYTES, VIDEO_DOWNLOAD_MAX_BYTES } from '@antseed/protocol/http';
 import type { Wallet } from 'ethers';
 import type { ResponseAuthPayload } from '@antseed/protocol/messages';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '@antseed/protocol/http';
@@ -123,11 +123,14 @@ export function hashResponse(response: SerializedHttpResponse): string {
   return keccak256HexOfParts([encodeHttpResponsePrefix(responseWithoutBody, body.length), body]);
 }
 
-export function createStreamingResponseHash(response: SerializedHttpResponse) {
+export function createStreamingResponseHash(response: SerializedHttpResponse, maxBytes: number = VIDEO_DOWNLOAD_MAX_BYTES) {
+  const limit = Number.isNaN(maxBytes)
+    ? VIDEO_DOWNLOAD_MAX_BYTES
+    : Math.min(VIDEO_DOWNLOAD_HARD_MAX_BYTES, Math.max(1, Math.floor(maxBytes)));
   const rawLength = response.headers['content-length'];
   if (rawLength !== undefined) {
     const declaredLength = Number(rawLength);
-    if (!/^[1-9][0-9]*$/.test(rawLength) || !Number.isSafeInteger(declaredLength) || declaredLength > VIDEO_DOWNLOAD_MAX_BYTES) {
+    if (!/^[1-9][0-9]*$/.test(rawLength) || !Number.isSafeInteger(declaredLength) || declaredLength > limit) {
       throw new Error('Invalid video content length');
     }
   }
@@ -141,7 +144,7 @@ export function createStreamingResponseHash(response: SerializedHttpResponse) {
   return {
     update(data: Uint8Array): void {
       received += data.length;
-      if (received > VIDEO_DOWNLOAD_MAX_BYTES || (byteLength !== undefined && received > byteLength)) throw new Error('Video exceeds content length');
+      if (received > limit || (byteLength !== undefined && received > byteLength)) throw new Error('Video exceeds content length');
       hash.update(data);
       mp4.update(data);
     },

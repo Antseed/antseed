@@ -8,7 +8,7 @@ import type {
   SellerProviderConfig,
   TokenPricingUsdPerMillion,
 } from './types.js';
-import { FREE_TIER_MOVED_CONVERSATIONS_MODES, MAX_FREE_TIER_DELEGATIONS, SellerFreeTierLimiter, validateFreeTierStakeTiers } from '@antseed/node';
+import { FREE_TIER_MOVED_CONVERSATIONS_MODES, MAX_FREE_TIER_DELEGATIONS, SellerFreeTierLimiter, validateFreeTierStakeTiers, VIDEO_DOWNLOAD_HARD_MAX_BYTES } from '@antseed/node';
 import { validateServiceMetadata } from './service-metadata.js';
 import { parseHostPort } from './public-address.js';
 import { appendVerifierConfigErrors } from '../verifier/config-schema.js';
@@ -496,6 +496,13 @@ export function validateConfig(config: AntseedConfig): string[] {
 
   if (config.buyer.maxVideoDownloads !== undefined && (!Number.isInteger(config.buyer.maxVideoDownloads) || config.buyer.maxVideoDownloads < 1)) {
     errors.push('buyer.maxVideoDownloads must be an integer >= 1');
+  }
+
+  if (
+    config.buyer.maxVideoDownloadBytes !== undefined &&
+    (!Number.isInteger(config.buyer.maxVideoDownloadBytes) || config.buyer.maxVideoDownloadBytes < 1 || config.buyer.maxVideoDownloadBytes > VIDEO_DOWNLOAD_HARD_MAX_BYTES)
+  ) {
+    errors.push(`buyer.maxVideoDownloadBytes must be an integer in range 1-${VIDEO_DOWNLOAD_HARD_MAX_BYTES}`);
   }
 
   if (typeof config.buyer.disableMetadataV2Services !== 'boolean') {

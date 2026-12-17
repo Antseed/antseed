@@ -17,7 +17,25 @@ export {
 export { DEFAULT_BUYER_IDENTITY, isValidBuyerIdentityName } from './buyer-identity-context.js';
 export type { Provider, ProviderRequestCharge, ProviderRequestRefusal, ProviderStreamCallbacks, ServiceHealthStatus, UpstreamAccountStatus } from './interfaces/seller-provider.js';
 export { PROVIDER_BUSY_HEADER } from './interfaces/seller-provider.js';
-export { VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, VIDEO_DOWNLOAD_MAX_BYTES, VIDEO_DOWNLOAD_CHUNK_BYTES, ANTSEED_STREAMING_RESPONSE_HEADER, ANTSEED_REQUIRE_TEE_HEADER } from './types/http.js';
+export {
+  VIDEO_DOWNLOAD_STREAM_HEADER,
+  VIDEO_DOWNLOAD_STREAM_VERSION,
+  VIDEO_DOWNLOAD_MAX_BYTES,
+  VIDEO_DOWNLOAD_LEGACY_MAX_BYTES,
+  VIDEO_DOWNLOAD_HARD_MAX_BYTES,
+  VIDEO_DOWNLOAD_MAX_BYTES_HEADER,
+  VIDEO_TOO_LARGE_CODE,
+  VIDEO_DOWNLOAD_CHUNK_BYTES,
+  VIDEO_DOWNLOAD_WINDOW_HEADER,
+  VIDEO_DOWNLOAD_DEFAULT_WINDOW,
+  MAX_VIDEO_DOWNLOAD_WINDOW,
+  parseVideoDownloadWindow,
+  parseVideoDownloadMaxBytes,
+  resolveBuyerVideoDownloadMaxBytes,
+  isPermanentVideoTooLargeResponse,
+  ANTSEED_STREAMING_RESPONSE_HEADER,
+  ANTSEED_REQUIRE_TEE_HEADER,
+} from './types/http.js';
 export {
   ModelHealthChecker,
   DEFAULT_HEALTH_CHECK_INTERVAL_MS,

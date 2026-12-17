@@ -9,9 +9,11 @@ import {
   parseRequiredUnitPricing,
   UNIT_BILLING_MODELS_CONFIG_FIELD,
   MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
+  MAX_VIDEO_DOWNLOAD_BYTES_CONFIG_FIELD,
   createVideoResponseStreamer,
   videoFrames,
   parseMaxVideoDownloads,
+  parseMaxVideoDownloadBytes,
   readVideoJson as readJson,
   retrieveVideo,
   VideoFile,
@@ -111,6 +113,7 @@ const plugin: AntseedProviderPlugin = {
     { key: 'ANTSEED_SERVICE_CAPABILITIES_JSON', label: 'Capabilities', type: 'string' },
     MAX_CONCURRENCY_CONFIG_FIELD,
     MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
+    MAX_VIDEO_DOWNLOAD_BYTES_CONFIG_FIELD,
   ],
   createProvider(config): Provider {
     const apiKey = config['ALIBABA_VIDEO_API_KEY']?.trim();
@@ -122,6 +125,7 @@ const plugin: AntseedProviderPlugin = {
     const serviceUnitBillingModels = parseRequiredUnitPricing(config, services, PROTOCOL);
     const maxConcurrency = parseMaxConcurrency(config);
     const maxDownloads = parseMaxVideoDownloads(config);
+    const maxDownloadBytes = parseMaxVideoDownloadBytes(config);
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
     const authorization = `Bearer ${apiKey}`;
 
@@ -181,7 +185,7 @@ const plugin: AntseedProviderPlugin = {
       }
     };
 
-    const streamUpstream = createVideoResponseStreamer(maxDownloads);
+    const streamUpstream = createVideoResponseStreamer(maxDownloads, { maxBytes: maxDownloadBytes });
 
     return {
       name: 'alibaba-video',
@@ -253,7 +257,7 @@ const plugin: AntseedProviderPlugin = {
           // Model Studio's result links have been fetched following redirects; only https ones are followed.
           // Fetched only once a download slot is free, so a busy seller never opens the file.
           return VideoFile.at(output.video_url, signal, { followHttpsRedirects: true });
-        });
+        }, { requestHeaders: request.headers });
       },
     };
   },
