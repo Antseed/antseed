@@ -6,6 +6,17 @@ interface IAntseedDeposits {
     function deposit(address buyer, uint256 amount) external;
     function MIN_BUYER_DEPOSIT() external view returns (uint256);
     function getBuyerCreditLimit(address buyer) external view returns (uint256);
+    function buyers(address buyer)
+        external
+        view
+        returns (
+            uint256 balance,
+            uint256 reserved,
+            uint256 lastActivityAt,
+            uint256 firstChannelAt,
+            address operator,
+            uint256 operatorNonce
+        );
     function getBuyerBalance(address buyer)
         external
         view
