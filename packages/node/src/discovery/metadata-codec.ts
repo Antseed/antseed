@@ -17,5 +17,6 @@ export {
   type MetadataVersionCodec,
   type MetadataVocabulary,
   type MetadataVocabularyNameKind,
+  type VerifyMetadataBytesOptions,
   type VerifyMetadataOptions,
 } from "@antseed/protocol/metadata-codec";

@@ -1,7 +1,20 @@
+import http from 'node:http';
 import net from 'node:net';
 import { once } from 'node:events';
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { WebSocket } from 'ws';
+import { Wallet } from 'ethers';
+import { toPeerId, type PeerMetadata } from '@antseed/node';
+import {
+  DEFAULT_LOOKUP_CONFIG,
+  DHTNode,
+  HttpMetadataResolver,
+  METADATA_VERSION_HEADER,
+  PeerLookup,
+  encodeMetadataForSigning,
+  verifyAndDecodeMetadataBytes,
+} from '@antseed/node/discovery';
+import { signData } from '@antseed/node/p2p';
 import { isForbiddenIp } from './address-guard.js';
 import { RelayServer } from './server.js';
 import { SellerCache, parseHostPort, parseStaticSellers } from './seller-cache.js';
@@ -191,7 +204,6 @@ describe('RelayServer bridge', () => {
       rawMetadata: Buffer.from('v20-bytes').toString('base64'),
       variants: new Map([
         [12, { metadata: v12Meta, rawMetadata: Buffer.from('v12-bytes').toString('base64') }],
-        [20, { metadata: v20Meta, rawMetadata: Buffer.from('v20-bytes').toString('base64') }],
       ]),
     });
     internals.discovered.set(peerOnlyNew, {
@@ -221,6 +233,223 @@ describe('RelayServer bridge', () => {
       expect(newestSnap.peers.map((p) => [p.peerId, p.version])).toEqual([[peerA, 20], [peerOnlyNew, 20]]);
     } finally {
       await versionedRelay.stop();
+    }
+  });
+
+  it('excludes expired variants before choosing the highest compatible version', () => {
+    const cache = new SellerCache({
+      dht: false,
+      pollIntervalMs: 60_000,
+      staticSellers: [],
+    });
+    const peerA = 'aa'.repeat(20);
+    const now = Date.now();
+    const expiredTs = now - 3 * 60 * 60_000;
+    const v18Meta = { peerId: peerA, version: 18, publicAddress: '1.2.3.4:6882', timestamp: now };
+    const v19ExpiredMeta = { peerId: peerA, version: 19, publicAddress: '1.2.3.4:6882', timestamp: expiredTs };
+    const v20Meta = { peerId: peerA, version: 20, publicAddress: '1.2.3.4:6882', timestamp: now };
+
+    const internals = cache as unknown as { discovered: Map<string, unknown> };
+    internals.discovered.set(peerA, {
+      metadata: v20Meta,
+      rawMetadata: Buffer.from('v20-bytes').toString('base64'),
+      variants: new Map([
+        [18, { metadata: v18Meta, rawMetadata: Buffer.from('v18-bytes').toString('base64') }],
+        [19, { metadata: v19ExpiredMeta, rawMetadata: Buffer.from('v19-expired').toString('base64') }],
+      ]),
+    });
+
+    const snap = cache.snapshot(19);
+    expect(snap.peers).toEqual([v18Meta]);
+    expect(snap.rawMetadata).toEqual({ [peerA]: Buffer.from('v18-bytes').toString('base64') });
+  });
+
+  it('verifies legacy JSON fallback variants during poll using locale-aware recovery', async () => {
+    const wallet = new Wallet('0x' + '51'.repeat(32));
+    const sellerPeerId = toPeerId(wallet.address.slice(2).toLowerCase());
+    const svCollator = new Intl.Collator('sv-SE');
+    const enCollator = new Intl.Collator('en-US');
+
+    const signSwedishJson = (version: number): PeerMetadata => {
+      const doc: PeerMetadata = {
+        peerId: sellerPeerId,
+        version,
+        region: 'eu-north-1',
+        publicAddress: '203.0.113.10:6882',
+        timestamp: Date.now(),
+        providers: [{
+          provider: 'openai',
+          services: ['a', 'Z', 'ä'],
+          defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+          // Deliberately non-sorted key order that matches neither en-US nor code-unit.
+          servicePricing: {
+            ä: { inputUsdPerMillion: 5, outputUsdPerMillion: 6 },
+            a: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+            Z: { inputUsdPerMillion: 3, outputUsdPerMillion: 4 },
+          },
+          maxConcurrency: 4,
+          currentLoad: 0,
+        }],
+        signature: '',
+      };
+      const body = encodeMetadataForSigning(doc, { locale: 'sv-SE' });
+      return { ...doc, signature: Buffer.from(signData(wallet, body)).toString('hex') };
+    };
+
+    const docsByVersion = new Map<number, PeerMetadata>([
+      [12, signSwedishJson(12)],
+      [20, signSwedishJson(20)],
+    ]);
+
+    const jsonOnlySeller = http.createServer((req, res) => {
+      const requested = Number(req.headers[METADATA_VERSION_HEADER] ?? 12);
+      const doc = requested >= 20 ? docsByVersion.get(20)! : docsByVersion.get(12)!;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(doc));
+    });
+    jsonOnlySeller.listen(0, '127.0.0.1');
+    await once(jsonOnlySeller, 'listening');
+    const port = (jsonOnlySeller.address() as net.AddressInfo).port;
+
+    const localeSpy = vi.spyOn(String.prototype, 'localeCompare').mockImplementation(function (this: string, other: string) {
+      return enCollator.compare(this, other);
+    });
+    try {
+      const cache = new SellerCache({
+        dht: false,
+        pollIntervalMs: 60_000,
+        staticSellers: [],
+        discoverPeers: async (resolver) => {
+          const lookup = new PeerLookup({
+            ...DEFAULT_LOOKUP_CONFIG,
+            dht: new DHTNode({ peerId: '00'.repeat(20), port: 0, bootstrapNodes: [] }),
+            metadataResolver: resolver,
+          });
+          const res = await (lookup as unknown as {
+            _resolveSinglePeer(peer: { host: string; port: number }): Promise<import('@antseed/node/discovery').LookupResult | null>;
+          })._resolveSinglePeer({ host: '127.0.0.1', port });
+          return res ? [res] : [];
+        },
+      });
+      await cache.poll();
+
+      const snap18 = cache.snapshot(18);
+      expect(snap18.peers).toHaveLength(1);
+      expect(snap18.peers[0]!.peerId).toBe(sellerPeerId);
+      expect(snap18.peers[0]!.version).toBe(12);
+      const rawB64 = snap18.rawMetadata?.[sellerPeerId];
+      expect(rawB64).toBeDefined();
+      const verified = verifyAndDecodeMetadataBytes(new Uint8Array(Buffer.from(rawB64!, 'base64')));
+      expect(verified?.peerId).toBe(sellerPeerId);
+      expect(verified?.version).toBe(12);
+      // Confirm Swedish collation genuinely differs from English collation for these keys.
+      expect(['a', 'Z', 'ä'].sort((a, b) => svCollator.compare(a, b))).not.toEqual(
+        ['a', 'Z', 'ä'].sort((a, b) => enCollator.compare(a, b)),
+      );
+    } finally {
+      localeSpy.mockRestore();
+      jsonOnlySeller.close();
+    }
+  });
+
+  it('prevents primary discovery from starving fallback variant fetches under a 1-request seller quota', async () => {
+    const wallet = new Wallet('0x' + '62'.repeat(32));
+    const sellerPeerId = toPeerId(wallet.address.slice(2).toLowerCase());
+    let nowMs = Date.now();
+
+    const signDoc = (version: number): PeerMetadata => {
+      const doc: PeerMetadata = {
+        peerId: sellerPeerId,
+        version,
+        region: 'us-east-1',
+        publicAddress: '203.0.113.11:6882',
+        timestamp: nowMs,
+        providers: [{
+          provider: 'openai',
+          services: ['gpt-4o'],
+          defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+          maxConcurrency: 4,
+          currentLoad: 0,
+        }],
+        signature: '',
+      };
+      const body = encodeMetadataForSigning(doc);
+      return { ...doc, signature: Buffer.from(signData(wallet, body)).toString('hex') };
+    };
+
+    const v12Doc = signDoc(12);
+    const v20Doc = signDoc(20);
+    let requestsInCurrentWindow = 0;
+    let totalRequests = 0;
+
+    const rateLimitedSeller = http.createServer((req, res) => {
+      totalRequests += 1;
+      requestsInCurrentWindow += 1;
+      if (requestsInCurrentWindow > 1) {
+        res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '60' });
+        res.end(JSON.stringify({ error: 'too many requests' }));
+        return;
+      }
+      const requested = Number(req.headers[METADATA_VERSION_HEADER] ?? 12);
+      const doc = requested >= 20 ? v20Doc : v12Doc;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(doc));
+    });
+    rateLimitedSeller.listen(0, '127.0.0.1');
+    await once(rateLimitedSeller, 'listening');
+    const port = (rateLimitedSeller.address() as net.AddressInfo).port;
+
+    try {
+      const cache = new SellerCache({
+        dht: false,
+        pollIntervalMs: 60_000,
+        staticSellers: [],
+        now: () => nowMs,
+        discoverPeers: async (resolver) => {
+          const lookup = new PeerLookup({
+            ...DEFAULT_LOOKUP_CONFIG,
+            dht: new DHTNode({ peerId: '00'.repeat(20), port: 0, bootstrapNodes: [] }),
+            metadataResolver: resolver,
+          });
+          const res = await (lookup as unknown as {
+            _resolveSinglePeer(peer: { host: string; port: number }): Promise<import('@antseed/node/discovery').LookupResult | null>;
+          })._resolveSinglePeer({ host: '127.0.0.1', port });
+          return res ? [res] : [];
+        },
+      });
+
+      // Poll 1 (window 1): primary v20 consumes the sole slot; fallback v12 gets 429 + Retry-After: 60s.
+      await cache.poll();
+      expect(cache.snapshot(20).peers.map((p) => p.version)).toEqual([20]);
+      expect(cache.snapshot(18).peers).toEqual([]);
+
+      // Poll 1b (still within Retry-After window): respects Retry-After and does not spam fallback fetches.
+      nowMs += 10_000;
+      const beforeThrottledPoll = totalRequests;
+      await cache.poll();
+      expect(totalRequests - beforeThrottledPoll).toBe(1); // Only primary lookup attempted; fallback honored Retry-After.
+
+      // Window 2 (past Retry-After): Poll 2 prioritizes the due fallback variant BEFORE primary discovery,
+      // caching verified v12 while carrying forward the still-fresh primary v20!
+      requestsInCurrentWindow = 0;
+      nowMs += 60_000;
+      await cache.poll();
+
+      const snap18 = cache.snapshot(18);
+      expect(snap18.peers.map((p) => [p.peerId, p.version])).toEqual([[sellerPeerId, 12]]);
+      expect(verifyAndDecodeMetadataBytes(new Uint8Array(Buffer.from(snap18.rawMetadata![sellerPeerId]!, 'base64')))?.version).toBe(12);
+
+      const snap20 = cache.snapshot(20);
+      expect(snap20.peers.map((p) => [p.peerId, p.version])).toEqual([[sellerPeerId, 20]]);
+
+      // Window 3: primary refreshes while the fresh cached v12 variant is retained across polls.
+      requestsInCurrentWindow = 0;
+      nowMs += 60_000;
+      await cache.poll();
+      expect(cache.snapshot(18).peers.map((p) => p.version)).toEqual([12]);
+      expect(cache.snapshot(20).peers.map((p) => p.version)).toEqual([20]);
+    } finally {
+      rateLimitedSeller.close();
     }
   });
 });

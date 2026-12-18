@@ -551,7 +551,7 @@ describe('web-sdk transport security', () => {
 
     await client.connect(SELLER_PEER_ID);
     const legacyWiring = await client.requireSession(SELLER_PEER_ID);
-    expect(legacyWiring.authenticatedSdp).toBe(false);
+    expect(legacyWiring.conn.authenticatedSdp).toBe(false);
     expect(harness.connectionCount()).toBe(1);
 
     // Verified signed-sdp discovery must NOT reuse the connection whose active final answer was unsigned.
@@ -564,6 +564,86 @@ describe('web-sdk transport security', () => {
     ).rejects.toThrow(/unsigned SDP/i);
     expect(harness.connectionCount()).toBe(2);
     await client.close();
+  });
+
+  it('waits for the final SDP answer before resolving when the DataChannel opens on pranswer', async () => {
+    // 1. Strict mode: DataChannel opens on signed pranswer, but connect() stays pending until the final signed answer arrives.
+    let strictRelay: RelayResponder | null = null;
+    const strictHarness = createSignalingHarness((_offer, _send, relay) => {
+      strictRelay = relay;
+      const pranswerAuth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'pranswer', PRANSWER_SDP);
+      relay.send({ type: 'sdp', descriptionType: 'pranswer', sdp: PRANSWER_SDP, auth: pranswerAuth });
+    });
+
+    let strictSettled = false;
+    const strictConnPromise = SellerConnection.connect(
+      `ws://relay.invalid/bridge/${SELLER_PEER_ID}`,
+      BUYER_WALLET,
+      strictHarness.env,
+      { sellerPeerId: SELLER_PEER_ID, requireSignedSdp: true, connectTimeoutMs: 2_000 },
+    ).then((conn) => {
+      strictSettled = true;
+      return conn;
+    });
+
+    await waitForCondition(() => strictHarness.appliedRemoteDescriptions.length === 1);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(strictSettled).toBe(false);
+
+    const finalAuth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
+    strictRelay!.send({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth: finalAuth });
+    const strictConn = await strictConnPromise;
+    expect(strictConn.isOpen).toBe(true);
+    expect(strictConn.authenticatedSdp).toBe(true);
+    expect(strictHarness.appliedRemoteDescriptions.map((d) => d.type)).toEqual(['pranswer', 'answer']);
+    strictConn.close();
+
+    // 2. Legacy mode: DataChannel opens on signed pranswer, followed later by an unsigned final answer -> authenticatedSdp is false.
+    let legacyRelay: RelayResponder | null = null;
+    const legacyHarness = createSignalingHarness((_offer, _send, relay) => {
+      legacyRelay = relay;
+      const pranswerAuth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'pranswer', PRANSWER_SDP);
+      relay.send({ type: 'sdp', descriptionType: 'pranswer', sdp: PRANSWER_SDP, auth: pranswerAuth });
+    });
+
+    let legacySettled = false;
+    const legacyConnPromise = SellerConnection.connect(
+      `ws://relay.invalid/bridge/${SELLER_PEER_ID}`,
+      BUYER_WALLET,
+      legacyHarness.env,
+      { sellerPeerId: SELLER_PEER_ID, requireSignedSdp: false, connectTimeoutMs: 2_000 },
+    ).then((conn) => {
+      legacySettled = true;
+      return conn;
+    });
+
+    await waitForCondition(() => legacyHarness.appliedRemoteDescriptions.length === 1);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(legacySettled).toBe(false);
+
+    legacyRelay!.send({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP });
+    const legacyConn = await legacyConnPromise;
+    expect(legacyConn.isOpen).toBe(true);
+    expect(legacyConn.authenticatedSdp).toBe(false);
+    expect(legacyHarness.appliedRemoteDescriptions.map((d) => d.type)).toEqual(['pranswer', 'answer']);
+    legacyConn.close();
+
+    // 3. Strict mode: DataChannel opens on signed pranswer, followed later by an unsigned final answer -> rejects!
+    let rejectRelay: RelayResponder | null = null;
+    const rejectHarness = createSignalingHarness((_offer, _send, relay) => {
+      rejectRelay = relay;
+      const pranswerAuth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'pranswer', PRANSWER_SDP);
+      relay.send({ type: 'sdp', descriptionType: 'pranswer', sdp: PRANSWER_SDP, auth: pranswerAuth });
+    });
+    const rejectPromise = SellerConnection.connect(
+      `ws://relay.invalid/bridge/${SELLER_PEER_ID}`,
+      BUYER_WALLET,
+      rejectHarness.env,
+      { sellerPeerId: SELLER_PEER_ID, requireSignedSdp: true, connectTimeoutMs: 2_000 },
+    );
+    await waitForCondition(() => rejectHarness.appliedRemoteDescriptions.length === 1);
+    rejectRelay!.send({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP });
+    await expect(rejectPromise).rejects.toThrow(/unsigned SDP/i);
   });
 
   it('preserves configured signed-SDP capabilities when merging with a seller summary lacking signed-sdp', async () => {
@@ -666,8 +746,82 @@ describe('web-sdk transport security', () => {
     expect(strictSession.peer.peerId).toBe(SELLER_PEER_ID);
     expect(legacySession.peer.peerId).toBe(SELLER_PEER_ID);
     const liveWiring = await client.requireSession(SELLER_PEER_ID, [CONNECTION_CAPABILITY_SIGNED_SDP_V1]);
-    expect(liveWiring.authenticatedSdp).toBe(true);
+    expect(liveWiring.conn.authenticatedSdp).toBe(true);
     expect(harness.connectionCount()).toBe(2);
+    await client.close();
+  });
+
+  it('cancels a slow legacy handshake before starting its signed replacement so a delayed legacy hello cannot displace it', async () => {
+    const receivedHellos: Record<string, unknown>[] = [];
+    const activeRelays: RelayResponder[] = [];
+    const harness = createSignalingHarness(
+      (_offer, sendFromRelay) => {
+        const signedAuth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
+        sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth: signedAuth });
+      },
+      {
+        onHello: (hello, relay) => {
+          receivedHellos.push(hello);
+          // Model Node ConnectionManager: a later hello from the same buyer closes the existing session.
+          for (const older of activeRelays.splice(0)) {
+            older.close(1000, 'replaced by later hello');
+          }
+          activeRelays.push(relay);
+        },
+      },
+    );
+
+    // Delay ONLY the first (legacy v1) hello signature until after the signed replacement starts.
+    let releaseLegacySign!: () => void;
+    let legacySignStarted = false;
+    const delayedWallet = new Proxy(BUYER_WALLET, {
+      get(target, prop, receiver) {
+        if (prop === 'signMessage') {
+          return async (message: string | Uint8Array) => {
+            if (!legacySignStarted && typeof message === 'string' && message.startsWith('antseed-msg-v1:hello|')) {
+              legacySignStarted = true;
+              await new Promise<void>((resolve) => {
+                releaseLegacySign = resolve;
+              });
+            }
+            return target.signMessage(message);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+
+    const client = AntseedWebClient.ephemeral({
+      relayUrl: 'http://relay.invalid',
+      wallet: delayedWallet,
+      payment: { rpcUrl: '' },
+      connection: { connectTimeoutMs: 2_000, requireSignedSdp: false },
+      env: harness.env,
+    });
+
+    const legacyPromise = client.connect(SELLER_PEER_ID);
+    await waitForCondition(() => legacySignStarted);
+
+    // Start the strict signed replacement while legacy hello signing is still suspended.
+    const strictPromise = client.connect({
+      peerId: SELLER_PEER_ID,
+      providers: [],
+      capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
+    });
+
+    // Now unblock the delayed legacy hello signing — it must abort without sending its hello.
+    releaseLegacySign();
+
+    const [legacySession, strictSession] = await Promise.all([legacyPromise, strictPromise]);
+    expect(strictSession.peer.peerId).toBe(SELLER_PEER_ID);
+    expect(legacySession.peer.peerId).toBe(SELLER_PEER_ID);
+    // Only the signed v2 hello ever reached the seller; the cancelled legacy hello was never sent.
+    expect(receivedHellos).toHaveLength(1);
+    expect((receivedHellos[0]!.auth as { v?: number }).v).toBe(2);
+    const liveWiring = await client.requireSession(SELLER_PEER_ID, [CONNECTION_CAPABILITY_SIGNED_SDP_V1]);
+    expect(liveWiring.conn.authenticatedSdp).toBe(true);
+    expect(liveWiring.conn.isOpen).toBe(true);
     await client.close();
   });
 
@@ -758,7 +912,7 @@ describe('web-sdk transport security', () => {
     // 1. JSON-only older relay whose JSON preserves the seller's insertion order (a, Z, ä) verifies via preserve order.
     expect(verifyAndDecodeMetadata(signedDoc)?.peerId).toBe(SELLER_PEER_ID);
 
-    // 2. JSON-only older relay whose JSON keys were re-ordered (ä, a, Z) verifies via explicit legacyMetadataLocales.
+    // 2. JSON-only older relay whose JSON keys were shuffled (ä, a, Z) verifies AUTOMATICALLY by default (no legacyMetadataLocales required).
     const reorderedJsonDoc: PeerMetadata = {
       ...signedDoc,
       providers: [{
@@ -770,24 +924,23 @@ describe('web-sdk transport security', () => {
         },
       }],
     };
-    expect(verifyAndDecodeMetadata(reorderedJsonDoc)).toBeNull();
+    expect(verifyAndDecodeMetadata(reorderedJsonDoc)?.peerId).toBe(SELLER_PEER_ID);
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(JSON.stringify({
       peers: [reorderedJsonDoc],
       static: [],
       updatedAt: new Date().toISOString(),
     }), { status: 200 }));
-    const localeClient = AntseedWebClient.ephemeral({
+    const defaultCrossLocaleClient = AntseedWebClient.ephemeral({
       relayUrl: 'http://relay.invalid',
       wallet: BUYER_WALLET,
       payment: { rpcUrl: '' },
-      legacyMetadataLocales: ['sv-SE'],
       env: {
         RTCPeerConnection: class {} as unknown as typeof RTCPeerConnection,
         WebSocket: class {} as never,
       },
     });
-    expect((await localeClient.sellers()).map((s) => s.peerId)).toEqual([SELLER_PEER_ID]);
-    await localeClient.close();
+    expect((await defaultCrossLocaleClient.sellers()).map((s) => s.peerId)).toEqual([SELLER_PEER_ID]);
+    await defaultCrossLocaleClient.close();
 
     // 3. Upgraded relay carrying rawMetadata verifies exact wire bytes without legacyMetadataLocales, and rejects tampered raw bytes.
     const tamperedRaw = new Uint8Array(rawWire);

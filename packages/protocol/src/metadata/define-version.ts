@@ -36,6 +36,10 @@ export interface MetadataEncodeOptions {
   serviceOrder?: "legacy-locale" | "code-unit" | "preserve";
   /** Explicit BCP-47 locale tag for `Intl.Collator` when verifying cross-locale legacy JSON. */
   locale?: string;
+  /** Optional pre-built comparator (overrides `locale` / `serviceOrder`). */
+  compareService?: (a: string, b: string) => number;
+  /** Maximum encoded body size in bytes; aborts encoding early when exceeded. */
+  maxBodyBytes?: number;
 }
 
 export interface MetadataVersionCodec {
@@ -93,13 +97,15 @@ export function defineMetadataVersion(spec: MetadataVersionSpec): MetadataVersio
 
     encodeBody(metadata, options) {
       let encodeCtx: MetadataFieldContext = ctx;
-      if (options?.locale) {
+      if (options?.compareService) {
+        encodeCtx = { ...ctx, compareService: options.compareService };
+      } else if (options?.locale) {
         const collator = new Intl.Collator(options.locale);
         encodeCtx = { ...ctx, compareService: (a, b) => collator.compare(a, b) };
       } else if (options?.serviceOrder === "code-unit" || options?.serviceOrder === "preserve") {
         encodeCtx = { ...ctx, serviceOrder: options.serviceOrder };
       }
-      const writer = new MetadataWriter();
+      const writer = new MetadataWriter(options?.maxBodyBytes);
       writer.u8(spec.version);
       writer.bytes(hexToBytes(metadata.peerId));
       writer.utf8Wrapping(metadata.region);

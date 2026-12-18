@@ -1,4 +1,5 @@
 export * from './messages.js';
+export * from './base64.js';
 export * from './peer-id.js';
 export * from './http.js';
 export * from './framing.js';
@@ -41,5 +42,6 @@ export {
   type MetadataVersionCodec,
   type MetadataVocabulary,
   type MetadataVocabularyNameKind,
+  type VerifyMetadataBytesOptions,
   type VerifyMetadataOptions,
 } from './metadata/index.js';

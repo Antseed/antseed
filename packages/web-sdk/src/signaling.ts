@@ -40,17 +40,53 @@ export class SignalingSocket {
     this.ws = ws;
   }
 
-  static async connect(url: string, WebSocketImpl: WebSocketCtor): Promise<SignalingSocket> {
+  static async connect(
+    url: string,
+    WebSocketImpl: WebSocketCtor,
+    signal?: AbortSignal,
+  ): Promise<SignalingSocket> {
+    if (signal?.aborted) {
+      throw abortSignalError(signal);
+    }
     const ws = new WebSocketImpl(url);
     ws.binaryType = 'arraybuffer';
     const socket = new SignalingSocket(ws);
     await new Promise<void>((resolve, reject) => {
-      ws.addEventListener('open', () => resolve());
-      ws.addEventListener('error', () => reject(new Error(`signaling connect failed: ${url}`)));
-      ws.addEventListener('close', (event: { code?: number; reason?: string }) =>
-        reject(new Error(`signaling closed: ${event.code} ${event.reason ?? ''}`)),
-      );
+      let settled = false;
+      const cleanup = (): void => {
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        socket.close();
+        reject(abortSignalError(signal!));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      ws.addEventListener('open', () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      });
+      ws.addEventListener('error', () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error(`signaling connect failed: ${url}`));
+      });
+      ws.addEventListener('close', (event: { code?: number; reason?: string }) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error(`signaling closed: ${event.code} ${event.reason ?? ''}`));
+      });
     });
+    if (signal?.aborted) {
+      socket.close();
+      throw abortSignalError(signal);
+    }
     ws.addEventListener('message', (event: { data: unknown }) => socket.handleData(event.data));
     ws.addEventListener('close', (event: { code?: number; reason?: string }) =>
       socket.onClose(`${event.code ?? ''} ${event.reason ?? ''}`.trim()),
@@ -59,6 +95,7 @@ export class SignalingSocket {
   }
 
   sendHello(hello: HelloMessage): void {
+    if (this.ws.readyState !== 1) return;
     this.ws.send(JSON.stringify(hello) + '\n');
   }
 
@@ -112,4 +149,11 @@ export class SignalingSocket {
       this.onMessage(parsed);
     }
   }
+}
+
+export function abortSignalError(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason;
+  if (reason instanceof Error) return reason;
+  if (typeof reason === 'string' && reason.length > 0) return new Error(reason);
+  return new Error('connection aborted');
 }
