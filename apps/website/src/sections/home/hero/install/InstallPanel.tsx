@@ -2,7 +2,7 @@ import {useEffect, useRef, useState, type JSX, type KeyboardEvent, type ReactNod
 import clsx from 'clsx';
 import Link from '@docusaurus/Link';
 import {OS_NAMES, useDesktopDownload, type Os} from '../../../../parts/DownloadButton/useDesktopDownload';
-import {ASSETS, GATEWAY_COMMAND, SKILL_LINE} from '../data';
+import {ASSETS, GATEWAY_COMMAND, SKILL_LINE, SKILL_PATH} from '../data';
 import {UI_ATTR} from '../seed/hand';
 import {OsIcon} from './OsIcon';
 import {VersionsDialog} from './VersionsDialog';
@@ -14,13 +14,6 @@ import {CopyField} from '../../../../parts/CopyField';
 import {useTabThumb} from './useTabThumb';
 import styles from './InstallPanel.module.css';
 
-type TabId = 'skill' | 'app' | 'gateway';
-/** `short`: the label on a phone's narrow bar, where the three full labels don't fit. */
-const TABS: {id: TabId; label: string; short: string}[] = [
-  {id: 'skill', label: 'Agent skill', short: 'Skill'},
-  {id: 'app', label: 'Desktop app', short: 'Desktop'},
-  {id: 'gateway', label: 'Set Up Gateway', short: 'Gateway'},
-];
 const KEY_STEP: Record<string, (i: number, n: number) => number> = {
   ArrowRight: (i) => i + 1, ArrowLeft: (i) => i - 1, Home: () => 0, End: (_, n) => n - 1,
 };
@@ -51,12 +44,18 @@ function PhoneFace({destination, labelSuffix = '', runsOn, computer}: {
   );
 }
 
+/** What each copy row holds: the gateway's install command, typed in a terminal, or the skill's line, pasted into an agent. */
+const COPY_ROWS = {
+  gateway: {value: GATEWAY_COMMAND, label: 'Command to copy'},
+  skill: {value: SKILL_LINE, label: 'Line to copy'},
+};
+
 /** A line to copy with its copy button: the gateway's install command by default. `focus`: the copy button takes the focus when it appears, in place of the
  *  button that revealed the command, so a keyboard or screen reader keeps its place. Where the browser blocks copying, the whole
- *  command shows under the row, selected to copy by hand, since a narrow row cuts it short. */
-function CommandRow({focus = false, value = GATEWAY_COMMAND, label = 'Command to copy', line = false}: {
-  focus?: boolean; value?: string; label?: string; line?: boolean;
-}): JSX.Element {
+ *  command shows under the row, selected to copy by hand, since a narrow row cuts it short. The skill's line wraps and has no `$`. */
+function CommandRow({focus = false, mode = 'gateway'}: {focus?: boolean; mode?: keyof typeof COPY_ROWS}): JSX.Element {
+  const {value, label} = COPY_ROWS[mode];
+  const line = mode === 'skill';
   const {copied, copy} = useCopy();
   const [manual, setManual] = useState(false);
   const button = useRef<HTMLButtonElement>(null);
@@ -83,9 +82,9 @@ function CommandRow({focus = false, value = GATEWAY_COMMAND, label = 'Command to
 function SkillPanel(): JSX.Element {
   return (
     <>
-      <CommandRow value={SKILL_LINE} label="Line to copy" line />
+      <CommandRow mode="skill" />
       {/* pathname:// keeps the router out of it: the skill is a static file */}
-      <p className={styles.foot}>Paste it into your coding agent. Free models need nothing. <Link to="pathname:///skill.md">Read the skill →</Link></p>
+      <p className={styles.foot}>Paste it into your coding agent. No deposit needed for free models. <Link to={`pathname://${SKILL_PATH}`}>Read the skill →</Link></p>
     </>
   );
 }
@@ -140,7 +139,12 @@ function AppPanel(): JSX.Element {
   );
 }
 
-const PANELS: Record<TabId, () => JSX.Element> = {skill: SkillPanel, app: AppPanel, gateway: GatewayPanel};
+/** The tabs in order, the skill first and open by default. `short`: the label on a phone's narrow bar, where the three full labels don't fit. */
+const TABS = [
+  {id: 'skill', label: 'Agent skill', short: 'Skill', Panel: SkillPanel},
+  {id: 'app', label: 'Desktop app', short: 'Desktop', Panel: AppPanel},
+  {id: 'gateway', label: 'Set Up Gateway', short: 'Gateway', Panel: GatewayPanel},
+];
 
 /** How to start: the line that sets Antseed up from the skill, the Desktop app's download, or the AI gateway's install command; on a
  *  phone, the app's and the gateway's way in (PhoneFace). */
@@ -170,11 +174,10 @@ export function InstallPanel({rootRef}: {rootRef?: RefObject<HTMLDivElement | nu
         ))}
       </div>
       <div className={styles.panels}>
-        {TABS.map((t, i) => {
-          const Panel = PANELS[t.id];
+        {TABS.map(({id, Panel}, i) => {
           return (
-            <div key={t.id} ref={(el) => { panels.current[i] = el; }} className={styles.panel} id={`hero-panel-${t.id}`} role="tabpanel"
-              aria-labelledby={`hero-tab-${t.id}`} inert={i !== selected}>
+            <div key={id} ref={(el) => { panels.current[i] = el; }} className={styles.panel} id={`hero-panel-${id}`} role="tabpanel"
+              aria-labelledby={`hero-tab-${id}`} inert={i !== selected}>
               <Panel />
             </div>
           );
