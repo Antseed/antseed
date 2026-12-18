@@ -10,6 +10,7 @@
  * wrote is left untouched.
  */
 import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 import { ANTSEED_MODEL_CONTEXT_WINDOW } from '@antseed/protocol/service-api';
 import type { CodexConfigPatchDef, ResolvedTarget } from '../config-patch.js';
 import {
@@ -127,7 +128,9 @@ function readTomlTopLevelRaw(lines: readonly string[], key: string): string | un
  * while Codex has no such catalog (the legacy proxy, a Codex inside WSL, one
  * that rejected the catalog) and dropped once the catalog is in use.
  */
-const FALLBACK_CONTEXT_WINDOW = String(ANTSEED_MODEL_CONTEXT_WINDOW);
+// Keep ownership on the assignment itself. An unmarked 280000 is indistinguishable
+// from a user override, even when the provider and catalog are both ours.
+const FALLBACK_CONTEXT_WINDOW = `${ANTSEED_MODEL_CONTEXT_WINDOW} # Antseed fallback`;
 
 function withFallbackContextWindow(lines: readonly string[]): string[] {
   return setTomlTopLevelValue(lines, 'model_context_window', FALLBACK_CONTEXT_WINDOW);
@@ -143,7 +146,8 @@ function withFallbackUnlessSet(lines: readonly string[]): string[] {
 
 /** Drops only our fallback: a window the user set while connected stays. */
 function withoutFallbackContextWindow(lines: readonly string[]): string[] {
-  return readTomlTopLevelRaw(lines, 'model_context_window') === FALLBACK_CONTEXT_WINDOW
+  const line = lines[tomlTopLevelKeyIndex(lines, 'model_context_window')];
+  return line?.trim() === `model_context_window = ${FALLBACK_CONTEXT_WINDOW}`
     ? removeTomlTopLevelKey(lines, 'model_context_window')
     : [...lines];
 }
@@ -151,6 +155,19 @@ function withoutFallbackContextWindow(lines: readonly string[]): string[] {
 /** Whether the config points Codex at our catalog and that catalog is on disk. */
 function usesOwnCodexCatalog(filePath: string, lines: readonly string[]): boolean {
   return readTomlTopLevelString(lines, 'model_catalog_json') === CODEX_MODEL_CATALOG_FILE && codexModelCatalogOwner(filePath) === 'ours';
+}
+
+/** A failed bundled-model query leaves the previous catalog on disk. A refresh
+ * must report those windows, even if the gateway now announces different ones. */
+function retainedCatalogWindows(filePath: string, lines: readonly string[]): Record<string, Partial<ModelCapabilities>> | undefined {
+  if (readTomlTopLevelRaw(lines, 'model_context_window') !== undefined || !usesOwnCodexCatalog(filePath, lines)) return undefined;
+  try {
+    const raw = readFileSync(path.join(path.dirname(filePath), CODEX_MODEL_CATALOG_FILE), 'utf8');
+    const { models } = JSON.parse(raw) as { models: Array<{ slug: string; context_window: number }> };
+    return Object.fromEntries(models.map((model) => [model.slug, { contextWindow: model.context_window }]));
+  } catch {
+    return undefined;
+  }
 }
 
 export function applyCodexProviderToFile(filePath: string, patch: CodexConfigPatchDef, baseURL: string, t: ResolvedTarget): void {
@@ -247,7 +264,8 @@ export async function finishCodexConfigPatch(
   };
   const catalog = await buildCodexModelCatalog(filePath, models);
   // A catalog of the user's under our file name is never overwritten.
-  if (!catalog || !isCurrent() || !fileIs(written) || !writeCodexModelCatalog(filePath, catalog)) return undefined;
+  if (!isCurrent() || !fileIs(written)) return undefined;
+  if (!catalog || !writeCodexModelCatalog(filePath, catalog)) return retainedCatalogWindows(filePath, lines);
   const catalogLines = setTomlTopLevelString(lines, 'model_catalog_json', CODEX_MODEL_CATALOG_FILE);
   const withCatalog = `${catalogLines.join('\n')}\n`;
   writeTextFile(filePath, withCatalog);
