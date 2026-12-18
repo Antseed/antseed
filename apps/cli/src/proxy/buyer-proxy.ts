@@ -6762,20 +6762,30 @@ export class BuyerProxy {
       if (hadSentHeaders) {
         // Headers already sent (streaming), can't retry
         if (!res.writableEnded) {
-          // No final chunk came, so a translated stream has not ended in the client's protocol yet. The adapter
-          // ends it: as cut off, unless the answer had already finished.
-          const ending = streamResponseAdapter?.adaptChunk({ requestId: requestForPeer.requestId, data: new Uint8Array(0), done: true }) ?? []
-          const endingHasBytes = ending.some((chunk) => chunk.data.length > 0)
-          const endingOutcome = streamResponseAdapter?.outcome?.() ?? null
-          if (faultCode === 'buyer-stream-limit' && (!endingHasBytes || (endingOutcome !== 'cut_off' && endingOutcome !== 'error'))) {
-            // Native streams (and adapters that did not emit a protocol-native error frame) have no
-            // in-band failure signal once HTTP 200 headers are sent: abort the HTTP transfer instead
-            // of terminating cleanly with a chunked EOF. Mark the trace before destroying so the
-            // synchronous/nextTick 'close' handler records a local interruption rather than a client cancel.
-            const trace = traceFor(res)
-            if (trace && trace.interrupted === null) trace.interrupted = 'buyer'
-            res.destroy()
+          if (faultCode === 'buyer-stream-limit') {
+            const ending = streamResponseAdapter?.failStream?.(
+              requestForPeer.requestId,
+              'Response exceeded local stream buffer limit',
+              'buyer_stream_limit',
+            ) ?? []
+            if (ending.some((chunk) => chunk.data.length > 0)) {
+              for (const chunk of ending) {
+                writeToClient(chunk.data)
+              }
+              res.end()
+            } else {
+              // Native streams (and adapters that already closed) have no in-band failure signal
+              // once HTTP 200 headers are sent: abort the HTTP transfer instead of terminating
+              // cleanly with a chunked EOF. Mark the trace before destroying so the 'close'
+              // handler records a local interruption rather than a client cancel.
+              const trace = traceFor(res)
+              if (trace && trace.interrupted === null) trace.interrupted = 'buyer'
+              res.destroy()
+            }
           } else {
+            // No final chunk came, so a translated stream has not ended in the client's protocol yet. The adapter
+            // ends it: as cut off, unless the answer had already finished.
+            const ending = streamResponseAdapter?.adaptChunk({ requestId: requestForPeer.requestId, data: new Uint8Array(0), done: true }) ?? []
             for (const chunk of ending) {
               writeToClient(chunk.data)
             }

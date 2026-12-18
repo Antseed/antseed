@@ -220,8 +220,8 @@ describe('BuyerRequestHandler streaming security guards', () => {
     expect([...chunks[0]!]).toEqual([1, 0, 2, 3]);
   });
 
-  it('enforces max buffered size in streaming callback mode', async () => {
-    const requestId = 'stream-callback-limit';
+  it('does not enforce buffer limit in streaming callback mode', async () => {
+    const requestId = 'stream-no-limit';
     const { handler, harness } = createHandler({
       maxStreamBufferBytes: 4,
       maxStreamDurationMs: 60_000,
@@ -246,17 +246,17 @@ describe('BuyerRequestHandler streaming security guards', () => {
     harness.emitStreamingStart();
     harness.emitChunk({
       requestId,
-      data: new Uint8Array([1, 2, 3]),
+      data: new Uint8Array([1, 2, 3, 4, 5]),
       done: false,
     });
     harness.emitChunk({
       requestId,
-      data: new Uint8Array([4, 5]),
+      data: new Uint8Array([6, 7, 8, 9, 10]),
       done: true,
     });
 
-    await expect(promise).rejects.toThrow('exceeded max buffered size');
-    expect(harness.mux.cancelProxyRequest).toHaveBeenCalledWith(requestId);
-    expect(chunks.length).toBe(1);
+    const response = await promise;
+    expect(response.statusCode).toBe(200);
+    expect(chunks.length).toBe(2);
   });
 });

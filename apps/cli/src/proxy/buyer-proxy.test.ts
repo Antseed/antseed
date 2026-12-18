@@ -9651,28 +9651,25 @@ test('chat cache_control: an Anthropic request to an Anthropic seller passes as 
   assert.equal(await bytesSentToPeer(peer, raw, '/v1/messages'), raw)
 })
 
+function streamLimitFault(requestId: string): never {
+  throw buyerFault(`Stream ${requestId} exceeded max buffered size (128 bytes)`, 'buyer-stream-limit')
+}
+
 test('mid-stream buyer-stream-limit aborts native HTTP streams instead of ending with a clean 200 EOF', async () => {
   const peer = chatOnlySeller('b')
   const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
   let releaseOverflow!: () => void
   const overflowGate = new Promise<void>((resolve) => { releaseOverflow = resolve })
-  ;(proxy as any)._node.sendRequestStream = async (
-    _peer: PeerInfo,
-    request: SerializedHttpRequest,
-    callbacks: RequestStreamCallbacks,
-  ) => {
-    callbacks.onResponseStart?.(
-      { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() },
-      { streaming: true },
-    )
-    callbacks.onResponseChunk?.({
-      requestId: request.requestId,
-      data: Buffer.from('data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"partial"}}]}\n\n'),
-      done: false,
-    })
-    await overflowGate
-    throw buyerFault(`Stream ${request.requestId} exceeded max buffered size (128 bytes)`, 'buyer-stream-limit')
-  }
+  ;(proxy as any)._node.sendRequestStream = streamingSellerStub(
+    ['data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"partial"}}]}\n\n'],
+    { 'content-type': 'text/event-stream' },
+    {
+      failAfterChunks: async (requestId) => {
+        await overflowGate
+        return streamLimitFault(requestId)
+      },
+    },
+  )
 
   const serverErrors: Error[] = []
   const server = createServer((req, res) => {
@@ -9749,25 +9746,14 @@ test('mid-stream buyer-stream-limit aborts native HTTP streams instead of ending
   }
 })
 
-test('mid-stream buyer-stream-limit emits a protocol-native error frame on translated streams instead of message_stop', async () => {
+test('mid-stream buyer-stream-limit reports the local buffer limit on translated streams and aborts if already ended', async () => {
   const peer = chatOnlySeller('d')
   const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
-  ;(proxy as any)._node.sendRequestStream = async (
-    _peer: PeerInfo,
-    request: SerializedHttpRequest,
-    callbacks: RequestStreamCallbacks,
-  ) => {
-    callbacks.onResponseStart?.(
-      { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() },
-      { streaming: true },
-    )
-    callbacks.onResponseChunk?.({
-      requestId: request.requestId,
-      data: Buffer.from('data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"example-model","choices":[{"index":0,"delta":{"role":"assistant","content":"partial"},"finish_reason":null}]}\n\n'),
-      done: false,
-    })
-    throw buyerFault(`Stream ${request.requestId} exceeded max buffered size (128 bytes)`, 'buyer-stream-limit')
-  }
+  ;(proxy as any)._node.sendRequestStream = streamingSellerStub(
+    ['data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"example-model","choices":[{"index":0,"delta":{"role":"assistant","content":"partial"},"finish_reason":null}]}\n\n'],
+    { 'content-type': 'text/event-stream' },
+    { failAfterChunks: streamLimitFault },
+  )
 
   const res = await invokeProxy(proxy, messagesRequest({ ...cachedMessagesBody(), stream: true }))
   assert.equal(res.statusCode, 200)
@@ -9775,28 +9761,31 @@ test('mid-stream buyer-stream-limit emits a protocol-native error frame on trans
   assert.equal(res.writableEnded, true)
   assert.match(res.body, /partial/)
   assert.match(res.body, /event: error/)
+  assert.match(res.body, /local stream buffer limit/)
+  assert.doesNotMatch(res.body, /upstream ended the stream/i)
   assert.doesNotMatch(res.body, /event: message_stop/)
 
-  // If the adapter already ended cleanly before trailing bytes hit buyer-stream-limit, abort instead of res.end().
-  ;(proxy as any)._node.sendRequestStream = async (
-    _peer: PeerInfo,
-    request: SerializedHttpRequest,
-    callbacks: RequestStreamCallbacks,
-  ) => {
-    callbacks.onResponseStart?.(
-      { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() },
-      { streaming: true },
-    )
-    callbacks.onResponseChunk?.({
-      requestId: request.requestId,
-      data: Buffer.from(
-        'data: {"id":"chatcmpl-2","object":"chat.completion.chunk","model":"example-model","choices":[{"index":0,"delta":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}\n\n',
-      ),
-      done: false,
-    })
-    throw buyerFault(`Stream ${request.requestId} exceeded max buffered size (128 bytes)`, 'buyer-stream-limit')
+  // If the adapter already ended cleanly (e.g. Anthropic message_stop) before trailing bytes hit buyer-stream-limit, abort instead of res.end().
+  const anthropicPeer = makePeer('e', ['anthropic'])
+  anthropicPeer.providerServiceApiProtocols = {
+    anthropic: { services: { 'example-model': ['anthropic-messages'] } },
   }
-  const trailingOverflow = await invokeProxy(proxy, messagesRequest({ ...cachedMessagesBody(), stream: true }))
+  const anthropicProxy = makeBuyerProxyWithPeers([anthropicPeer], [anthropicPeer], permissiveRouter())
+  ;(anthropicProxy as any)._node.sendRequestStream = streamingSellerStub(
+    [
+      'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_2","model":"example-model","usage":{"input_tokens":5,"output_tokens":0}}}\n\n'
+      + 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}\n\n'
+      + 'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n'
+      + 'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ],
+    { 'content-type': 'text/event-stream' },
+    { failAfterChunks: streamLimitFault },
+  )
+  const trailingOverflow = await invokeProxy(anthropicProxy, makeProxyRequest({
+    path: '/v1/chat/completions',
+    headers: { accept: 'text/event-stream' },
+    body: { model: 'example-model', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+  }))
   assert.equal(trailingOverflow.statusCode, 200)
   assert.equal(trailingOverflow.destroyed, true)
   assert.equal(trailingOverflow.writableEnded, false)

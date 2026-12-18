@@ -10,7 +10,9 @@ describe('BoundedChunkBuffer', () => {
     expect(buf.maxBytes).toBe(4);
     expect(buf.tryAppend(new Uint8Array([1, 2, 3, 4]))).toBe(true);
     expect(buf.tryAppend(new Uint8Array([5]))).toBe(false);
-    expect([...buf.toUint8Array()]).toEqual([1, 2, 3, 4]);
+    expect([...buf.takeUint8Array()]).toEqual([1, 2, 3, 4]);
+    expect(buf.byteLength).toBe(0);
+    expect(buf.slabCount).toBe(0);
   });
 
   it('reconstructs exact bytes up to maxBytes and rejects overflow without mutating state', () => {
@@ -21,26 +23,32 @@ describe('BoundedChunkBuffer', () => {
     expect(buf.byteLength).toBe(6);
     expect(buf.tryAppend(new Uint8Array([7, 8]))).toBe(true);
     expect(buf.byteLength).toBe(8);
-    expect([...buf.toUint8Array()]).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect([...buf.takeUint8Array()]).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
   });
 
-  it('coalesces 100,000 1-byte chunks into a small bounded number of slabs', () => {
+  it.each([
+    { label: 'capped', maxBytes: 100_000 },
+    { label: 'unbounded', maxBytes: undefined },
+  ])('coalesces 100,000 1-byte chunks into a small bounded number of slabs ($label)', ({ maxBytes }) => {
     const count = 100_000;
-    const buf = new BoundedChunkBuffer(count);
+    const buf = new BoundedChunkBuffer(maxBytes);
     const oneByte = new Uint8Array(1);
     for (let i = 0; i < count; i++) {
       oneByte[0] = i & 0xff;
       expect(buf.tryAppend(oneByte)).toBe(true);
     }
-    expect(buf.tryAppend(oneByte)).toBe(false);
-    expect(buf.byteLength).toBe(count);
+    expect(buf.tryAppend(oneByte)).toBe(maxBytes === undefined);
+    const expectedLength = maxBytes === undefined ? count + 1 : count;
+    expect(buf.byteLength).toBe(expectedLength);
     // 4 KiB + 8 KiB + 16 KiB + 32 KiB + ~40 KiB = 5 slabs instead of 100,000 typed arrays.
     expect(buf.slabCount).toBeLessThanOrEqual(6);
-    const out = buf.toUint8Array();
-    expect(out.length).toBe(count);
+    const out = buf.takeUint8Array();
+    expect(out.length).toBe(expectedLength);
     expect(out[0]).toBe(0);
     expect(out[255]).toBe(255);
     expect(out[count - 1]).toBe((count - 1) & 0xff);
+    expect(buf.byteLength).toBe(0);
+    expect(buf.slabCount).toBe(0);
   });
 
   it('copies bytes out of oversized caller slabs and ignores empty chunks', () => {
@@ -50,7 +58,7 @@ describe('BoundedChunkBuffer', () => {
     view.set([10, 20, 30, 40, 50, 60, 70, 80]);
     expect(buf.tryAppend(view)).toBe(true);
     for (let i = 0; i < 1_000; i++) expect(buf.tryAppend(new Uint8Array(0))).toBe(true);
-    const out = buf.toUint8Array();
+    const out = buf.takeUint8Array();
     expect(out.buffer.byteLength).toBe(8);
     expect([...out]).toEqual([10, 20, 30, 40, 50, 60, 70, 80]);
   });
@@ -96,6 +104,6 @@ describe('BoundedChunkBuffer', () => {
     buf.clear();
     expect(buf.byteLength).toBe(0);
     expect(buf.slabCount).toBe(0);
-    expect([...buf.toUint8Array()]).toEqual([]);
+    expect([...buf.takeUint8Array()]).toEqual([]);
   });
 });

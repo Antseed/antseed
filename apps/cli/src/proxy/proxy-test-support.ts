@@ -10,13 +10,16 @@ import type { BuyerProxy } from './buyer-proxy.js'
 export function streamingSellerStub(
   chunks: string[],
   headers: Record<string, string> = { 'content-type': 'text/event-stream' },
+  options?: { failAfterChunks?: (requestId: string) => Promise<never> | never },
 ): AntseedNode['sendRequestStream'] {
   return async (_peer, sent, callbacks) => {
     const start = { requestId: sent.requestId, statusCode: 200, headers, body: new Uint8Array() }
     callbacks.onResponseStart?.(start, { streaming: true })
     for (const [index, part] of chunks.entries()) {
-      await callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(part), done: index === chunks.length - 1 })
+      const done = !options?.failAfterChunks && index === chunks.length - 1
+      await callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(part), done })
     }
+    if (options?.failAfterChunks) return await options.failAfterChunks(sent.requestId)
     return { ...start, body: Buffer.from(chunks.join('')) }
   }
 }
