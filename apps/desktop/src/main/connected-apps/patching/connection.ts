@@ -11,7 +11,7 @@
  */
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { finishConfigPatchWithCapabilities, isConfigPatchConnected, removeConfigPatch, writeConfigPatchWithCapabilities, type ConfigPatchDef, type WrittenModels } from '@antseed/connected-apps/config-patch';
+import { activeCodexCatalogWindows, finishConfigPatchWithCapabilities, isConfigPatchConnected, removeConfigPatch, writeConfigPatchWithCapabilities, type ConfigPatchDef, type WrittenModels } from '@antseed/connected-apps/config-patch';
 import { RETIRED_APP_PROFILES } from '@antseed/connected-apps/defaults';
 import { readWslTargets } from '@antseed/connected-apps/wsl';
 import type { AppLaunchTarget } from '../launch-settings.js';
@@ -203,6 +203,10 @@ async function patchApp(name: string, modelsFor: (endpoint: GatewayEndpoint) => 
   let catalog: WrittenModels['capabilities'];
   try {
     catalog = await finishConfigPatchWithCapabilities(profile.configPatch, target, { isCurrent: () => !shuttingDown });
+  } catch (error) {
+    // The catalog writer may have rolled back after failing to save ownership.
+    if (profile.configPatch.format === 'codex') catalog = activeCodexCatalogWindows(profile.configPatch);
+    throw error;
   } finally {
     // Written either way: a catalog that failed to land leaves the config as written.
     configChanges.recordWrite(name, target, catalog === undefined ? written : { ...written, capabilities: catalog });
