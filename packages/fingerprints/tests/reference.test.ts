@@ -3,6 +3,7 @@ import {
   KBF_CALIBRATION_METHOD,
   KBF_DEFAULT_PROMPT_VARIANT_ID,
   KBF_PARSER_VERSION,
+  KBF_REFERENCE_REASONING_STRATEGIES,
   aggregateKbfSelfTestOutcomes,
   assertMatchingQueryProfile,
   clopperPearsonUpper,
@@ -13,6 +14,7 @@ import {
   kbfAuditBaseline,
   kbfCalibrationPower,
   kbfPromptVariantsHash,
+  kbfTargetThinkingSuppression,
   queryProfileHash,
   referenceCompatibilityProfileHash,
   referenceEndpointRequest,
@@ -22,6 +24,7 @@ import {
   verifyKbf,
   type KbfReferenceCalibrationV1,
   type KbfReferenceV1,
+  type ReferenceReasoningStrategy,
 } from '../src/index.js';
 
 const RUNS = 3;
@@ -243,6 +246,54 @@ describe('validateKbfReferenceV1', () => {
     unsupported.generator.params.referenceEndpointRequest = { ...settings, reasoningStrategy: 'loud' };
     unsupported.referenceId = computeReferenceId(unsupported);
     expect(() => validateKbfReferenceV1(unsupported)).toThrow(/unsupported reasoning strategy/);
+  });
+
+  it('accepts chat-reasoning-effort strategies in referenceEndpointRequest and legacy queryProfile while rejecting unknown ones', () => {
+    const chatStrategies: Array<{ strategy: ReferenceReasoningStrategy; effort: string }> = [
+      { strategy: 'chat-reasoning-effort-none', effort: 'none' },
+      { strategy: 'chat-reasoning-effort-minimal', effort: 'minimal' },
+      { strategy: 'chat-reasoning-effort-low', effort: 'low' },
+    ];
+
+    for (const { strategy, effort } of chatStrategies) {
+      expect(KBF_REFERENCE_REASONING_STRATEGIES).toContain(strategy);
+
+      const recorded = reference();
+      recorded.generator.params.referenceEndpointRequest = {
+        reasoningStrategy: strategy,
+        requestOverrides: { reasoning_effort: effort },
+        requestOmissions: [],
+      };
+      recorded.referenceId = computeReferenceId(recorded);
+      expect(() => validateKbfReferenceV1(recorded)).not.toThrow();
+      expect(kbfTargetThinkingSuppression(recorded)).toEqual({
+        strategy,
+        overrides: { reasoning_effort: effort },
+      });
+
+      const legacy = reference();
+      legacy.queryProfile.reasoningStrategy = strategy;
+      legacy.queryProfile.requestOverrides = { reasoning_effort: effort };
+      legacy.queryProfile.requestOmissions = [];
+      legacy.referenceId = computeReferenceId(legacy);
+      expect(() => validateKbfReferenceV1(legacy)).not.toThrow();
+    }
+
+    for (const invalid of ['chat-reasoning-effort-high', 'reasoning-effort-high', 'loud', '']) {
+      const recorded = reference();
+      recorded.generator.params.referenceEndpointRequest = {
+        reasoningStrategy: invalid,
+        requestOverrides: {},
+        requestOmissions: [],
+      };
+      recorded.referenceId = computeReferenceId(recorded);
+      expect(() => validateKbfReferenceV1(recorded)).toThrow(/unsupported reasoning strategy/);
+
+      const legacy = reference();
+      legacy.queryProfile.reasoningStrategy = invalid as ReferenceReasoningStrategy;
+      legacy.referenceId = computeReferenceId(legacy);
+      expect(() => validateKbfReferenceV1(legacy)).toThrow(/unsupported reasoning strategy/);
+    }
   });
 
   it('validates recorded contrast detection against the binomial audit test', () => {

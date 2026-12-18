@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- `@antseed/fingerprints`: added `'chat-reasoning-effort-none'`, `'chat-reasoning-effort-minimal'`, and `'chat-reasoning-effort-low'` to `KBF_REFERENCE_REASONING_STRATEGIES` so `validateKbfReferenceV1` accepts all strategies in `ReferenceReasoningStrategy`.
+
 ## 2026-12-17 — CLI 0.1.283, Node 0.2.206
 
 ### Packages

@@ -72,31 +72,7 @@ export interface ReferenceQueryProfileV1 {
   requestOmissions?: Array<'temperature' | 'top_p'>;
 }
 
-/**
- * How hidden reasoning ("thinking") was suppressed. New references discover it
- * like the KBF reference code: each strategy is tried in order on a fixed test
- * batch and the first one that yields at least 5/10 parseable answers with zero
- * reasoning tokens is kept (`bare` may think). `bare-expanded` means nothing
- * suppressed thinking, so requests get a much larger token budget instead.
- * `reasoning-effort-minimum-supported` is only found in older references.
- * `reasoning-effort-low` is never a reference's: a seller is sent it only as the nearest equivalent of a reference's
- * `reasoning-effort-minimal` it refuses (`THINKING_REFERENCE_EQUIVALENTS`).
- */
-export type ReferenceReasoningStrategy =
-  | 'reasoning-effort-none'
-  | 'reasoning-effort-minimal'
-  | 'reasoning-effort-low'
-  | 'reasoning-effort-minimum-supported'
-  | 'disable-thinking'
-  | 'enable-thinking-false'
-  | 'prefill'
-  | 'bare'
-  | 'bare-expanded'
-  | 'chat-reasoning-effort-none'
-  | 'chat-reasoning-effort-minimal'
-  | 'chat-reasoning-effort-low';
-
-export const KBF_REFERENCE_REASONING_STRATEGIES: readonly ReferenceReasoningStrategy[] = Object.freeze([
+const REFERENCE_REASONING_STRATEGIES = [
   'reasoning-effort-none',
   'reasoning-effort-minimal',
   // A bank built under the thinking table (`THINKING_TABLE_RULE`) for a model whose level is `low`.
@@ -107,7 +83,26 @@ export const KBF_REFERENCE_REASONING_STRATEGIES: readonly ReferenceReasoningStra
   'prefill',
   'bare',
   'bare-expanded',
-]);
+  'chat-reasoning-effort-none',
+  'chat-reasoning-effort-minimal',
+  'chat-reasoning-effort-low',
+] as const;
+
+/**
+ * How hidden reasoning ("thinking") was suppressed. New references discover it
+ * like the KBF reference code: each strategy is tried in order on a fixed test
+ * batch and the first one that yields at least 5/10 parseable answers with zero
+ * reasoning tokens is kept (`bare` may think). `bare-expanded` means nothing
+ * suppressed thinking, so requests get a much larger token budget instead.
+ * `reasoning-effort-minimum-supported` is only found in older references.
+ * `reasoning-effort-low` is never a reference's: a seller is sent it only as the nearest equivalent of a reference's
+ * `reasoning-effort-minimal` it refuses (`THINKING_REFERENCE_EQUIVALENTS`).
+ */
+export type ReferenceReasoningStrategy = (typeof REFERENCE_REASONING_STRATEGIES)[number];
+
+export const KBF_REFERENCE_REASONING_STRATEGIES: readonly ReferenceReasoningStrategy[] = Object.freeze(
+  REFERENCE_REASONING_STRATEGIES,
+);
 
 /** Assistant prefill used by the `prefill` strategy (OpenAI Chat Completions only). */
 export const KBF_THINKING_PREFILL = '<think></think>';
