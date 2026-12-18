@@ -9,81 +9,62 @@ import { IAntseedPointsModifier } from "../interfaces/IAntseedPointsModifier.sol
 import { IAntseedSellerPools } from "../interfaces/IAntseedSellerPools.sol";
 import { IAntseedUsageAccounting } from "../interfaces/IAntseedUsageAccounting.sol";
 
-/// @dev The accounting getters this policy reads that the shared interface does not declare.
-interface IStakeBackedAccounting is IAntseedUsageAccounting {
-    function sellerPools() external view returns (IAntseedSellerPools);
-    function firstRewardedEpoch() external view returns (uint256);
+/// @dev The `AntseedPointsPolicyRegistry` getters this policy reads to check its place in the chain.
+interface IStakeBackedPolicyRegistry {
+    function policyCount() external view returns (uint256);
+    function policyAt(uint256 index) external view returns (address);
 }
 
 /// @title AntseedStakeBackedUsagePolicy
-/// @notice Limits the usage a seller pool is rewarded for to what its committed stake backs.
+/// @notice Caps the points a seller pool earns per epoch at `pointsPerAnts x` its committed stake
+///         (1 point = 1 micro-USDC settled). Usage above the cap still settles in USDC and earns
+///         no points; once a pool reaches its cap, later settlements in the epoch earn nothing.
 ///
-///         A pool is rewarded for at most `pointsPerAnts x committed stake` points per epoch
-///         (1 point = 1 micro-USDC settled). Usage above that still settles in USDC and earns no
-///         points; once a pool reaches its limit, later settlements in the epoch earn nothing.
+///         - Committed stake is the lowest active stake the pool has in any epoch from the current
+///           one through `COMMITMENT_EPOCHS` later. Stake that ends sooner, or has not activated
+///           yet, does not count, and short stakes cannot fill a gap in any of those epochs.
+///         - Stake changes and moves take effect from the next epoch, so a moved position leaves
+///           the source pool's window at once and enters the destination's only once active.
+///         - Buyer points never exceed the seller points of the same settlement, so the buyer
+///           points booked with a pool stay within its cap too.
+///         - The cap is linear in stake, so splitting stake across pools gains nothing.
 ///
-///         - `pointsPerAnts` is set by the owner.
-///         - Committed stake is the smaller of the pool's stake active now and its stake active
-///           `commitmentEpochs` from now, so short locks do not count.
-///         - `maxCommittedStake` optionally caps the committed stake one pool counts, which makes
-///           `maxCommittedStake x pointsPerAnts` the most usage any one pool is rewarded for.
+///         The cap is compared with the pool's booked points, which are the points after every
+///         modifier, so this policy must be the LAST modifier in the accounting's points policy
+///         registry. While enabled it reverts otherwise, and the accounting books no points for
+///         that settlement.
 ///
-///         Without the ceiling the limit is linear in stake, so splitting stake across pools gains
-///         nothing. The ceiling is per pool, so splitting can get around it.
-///
-///         Register this contract as the LAST points modifier in `AntseedPointsPolicyRegistry`:
-///         the limit is compared with the pool's booked points, which are the points after every
-///         modifier, so it has to see the final figure. A bonus from an earlier modifier makes a
-///         pool reach its limit on less usage; a penalty, on more.
-///
-/// @dev    Settings apply to the next settlement. Stake figures are position weights, so a
-///         restaked reward's weight bonus counts. The stake active later also includes stake
-///         scheduled to arrive, and positions are not matched one by one.
+/// @dev    `pointsPerAnts` applies to the next settlement. Stake figures are position weights, so
+///         a restaked reward's weight bonus counts. Stake scheduled in later epochs can still be
+///         withdrawn early, at the seller pools' early-exit slash.
 contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
-    /// @notice `AntseedSellerPools.MAX_STAKE_EPOCHS`: the commitment must be shorter.
-    uint256 public constant MAX_STAKE_EPOCHS = 104;
+    /// @notice Stake must stay in the pool this many epochs past the current one to count.
+    uint256 public constant COMMITMENT_EPOCHS = 10;
     uint256 internal constant ONE_ANTS = 1e18;
 
-    /// @dev One storage slot.
-    struct Config {
-        bool enabled;
-        /// @dev Stake counts only if it is still active this many epochs from now.
-        uint16 commitmentEpochs;
-        /// @dev Most committed stake one pool counts, in ANTS wei. 0 = no ceiling.
-        uint128 maxCommittedStake;
-        /// @dev Points a pool can be rewarded for per whole committed ANTS per epoch.
-        uint64 pointsPerAnts;
-    }
-
-    IStakeBackedAccounting public immutable usageAccounting;
+    IAntseedUsageAccounting public immutable usageAccounting;
     /// @dev Copied from the accounting contract, where it is immutable: usage before this epoch is
     ///      booked under it.
     uint256 public immutable firstRewardedEpoch;
 
-    Config private _config;
+    /// @notice Points a pool can earn per whole staked ANTS per epoch. 0 turns the policy off.
+    uint256 public pointsPerAnts;
 
-    event ConfigSet(bool enabled, uint16 commitmentEpochs, uint128 maxCommittedStake, uint64 pointsPerAnts);
+    event PointsPerAntsSet(uint256 pointsPerAnts);
 
     error InvalidAddress();
-    error InvalidValue();
+    error NotLastModifier();
 
     constructor(address usageAccounting_, address initialOwner) Ownable(initialOwner) {
         if (usageAccounting_.code.length == 0) revert InvalidAddress();
-        usageAccounting = IStakeBackedAccounting(usageAccounting_);
-        firstRewardedEpoch = IStakeBackedAccounting(usageAccounting_).firstRewardedEpoch();
+        usageAccounting = IAntseedUsageAccounting(usageAccounting_);
+        firstRewardedEpoch = IAntseedUsageAccounting(usageAccounting_).firstRewardedEpoch();
     }
 
-    /// @notice Set the settings. They apply to the next settlement.
-    function setConfig(Config calldata c) external onlyOwner {
-        if (c.commitmentEpochs >= MAX_STAKE_EPOCHS) revert InvalidValue();
-        // Enabled with no capacity would zero every pool's rewards.
-        if (c.enabled && c.pointsPerAnts == 0) revert InvalidValue();
-        _config = c;
-        emit ConfigSet(c.enabled, c.commitmentEpochs, c.maxCommittedStake, c.pointsPerAnts);
-    }
-
-    function config() external view returns (Config memory) {
-        return _config;
+    /// @notice Set the rate. 0 turns the policy off. Applies to the next settlement.
+    function setPointsPerAnts(uint256 pointsPerAnts_) external onlyOwner {
+        pointsPerAnts = pointsPerAnts_;
+        emit PointsPerAntsSet(pointsPerAnts_);
     }
 
     /// @inheritdoc IAntseedPointsModifier
@@ -92,49 +73,53 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         view
         returns (uint256, uint256)
     {
-        if (!_config.enabled) return (sellerPoints, buyerPoints);
-        (uint256 limit, uint256 used) = usageLimit(seller);
-        uint256 room = Math.saturatingSub(limit, used);
-        // Both sides shrink by the same ratio, sized on the larger side.
-        uint256 basis = sellerPoints > buyerPoints ? sellerPoints : buyerPoints;
-        if (basis > room) {
-            sellerPoints = Math.mulDiv(sellerPoints, room, basis);
-            buyerPoints = Math.mulDiv(buyerPoints, room, basis);
-        }
-        // The limit is measured on booked seller points, so a settlement that books none would
-        // never use up room: it earns no buyer points either.
-        if (sellerPoints == 0) buyerPoints = 0;
+        uint256 rate = pointsPerAnts;
+        if (rate == 0) return (sellerPoints, buyerPoints);
+        _requireLastModifier();
+        (uint256 cap, uint256 used) = _pointsCap(seller, rate);
+        sellerPoints = Math.min(sellerPoints, Math.saturatingSub(cap, used));
+        buyerPoints = Math.min(buyerPoints, sellerPoints);
         return (sellerPoints, buyerPoints);
     }
 
-    /// @notice A seller pool's points limit for the current epoch and the points it has booked.
-    ///         The limit is `type(uint256).max` while the policy is off.
-    function usageLimit(address seller) public view returns (uint256 limit, uint256 used) {
-        Config memory c = _config;
-        if (!c.enabled) return (type(uint256).max, 0);
-        IStakeBackedAccounting accounting = usageAccounting;
+    /// @notice A seller pool's points cap for the current epoch and the points it has booked.
+    ///         The cap is `type(uint256).max` while the policy is off.
+    function pointsCap(address seller) external view returns (uint256 cap, uint256 used) {
+        uint256 rate = pointsPerAnts;
+        if (rate == 0) return (type(uint256).max, 0);
+        return _pointsCap(seller, rate);
+    }
+
+    function _pointsCap(address seller, uint256 rate) private view returns (uint256 cap, uint256 used) {
+        IAntseedUsageAccounting accounting = usageAccounting;
         IAntseedSellerPools pools = accounting.sellerPools();
         uint256 agentId = pools.agentIdForSeller(seller);
         uint256 epoch = accounting.currentEpoch();
         if (epoch < firstRewardedEpoch) epoch = firstRewardedEpoch;
         used = accounting.agentPoolPointsByEpoch(epoch, agentId);
-        limit = Math.mulDiv(_committedStake(pools, agentId, epoch, c), c.pointsPerAnts, ONE_ANTS);
+        cap = Math.mulDiv(_committedStake(pools, agentId, epoch), rate, ONE_ANTS);
     }
 
-    /// @notice Committed stake a pool counts in `epoch`, in ANTS wei.
+    /// @notice A pool's committed stake in `epoch`, in ANTS wei.
     function committedStake(uint256 agentId, uint256 epoch) external view returns (uint256) {
-        return _committedStake(usageAccounting.sellerPools(), agentId, epoch, _config);
+        return _committedStake(usageAccounting.sellerPools(), agentId, epoch);
     }
 
-    function _committedStake(IAntseedSellerPools pools, uint256 agentId, uint256 epoch, Config memory c)
+    function _committedStake(IAntseedSellerPools pools, uint256 agentId, uint256 epoch)
         private
         view
         returns (uint256 stake)
     {
         stake = pools.poolActiveStakeAtEpoch(agentId, epoch);
-        if (stake != 0 && c.commitmentEpochs != 0) {
-            stake = Math.min(stake, pools.poolActiveStakeAtEpoch(agentId, epoch + c.commitmentEpochs));
+        for (uint256 e = epoch + 1; stake != 0 && e <= epoch + COMMITMENT_EPOCHS; ++e) {
+            stake = Math.min(stake, pools.poolActiveStakeAtEpoch(agentId, e));
         }
-        if (c.maxCommittedStake != 0 && stake > c.maxCommittedStake) stake = c.maxCommittedStake;
+    }
+
+    /// @dev A later modifier could raise points past the cap, so the cap only holds when it runs last.
+    function _requireLastModifier() private view {
+        IStakeBackedPolicyRegistry registry = IStakeBackedPolicyRegistry(address(usageAccounting.pointsPolicy()));
+        uint256 count = registry.policyCount();
+        if (count == 0 || registry.policyAt(count - 1) != address(this)) revert NotLastModifier();
     }
 }

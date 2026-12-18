@@ -8,22 +8,28 @@ import { AntseedUsageAccounting } from "../emissions/AntseedUsageAccounting.sol"
 import { AntseedStakeBackedUsagePolicy } from "../policies/AntseedStakeBackedUsagePolicy.sol";
 import { AntseedPointsPolicyRegistry } from "../policies/AntseedPointsPolicyRegistry.sol";
 import { AntseedVerificationPointsPolicy } from "../policies/AntseedVerificationPointsPolicy.sol";
-import { IAntseedVerificationResults } from "../interfaces/IAntseedVerificationResults.sol";
 import { AntseedSellerPools } from "../sellers/AntseedSellerPools.sol";
 import { AntseedSellerRegistry } from "../sellers/AntseedSellerRegistry.sol";
 import { MockERC8004Registry } from "./mocks/MockERC8004Registry.sol";
 import { MockLegacySellerStaking } from "./mocks/MockLegacySellerStaking.sol";
+import { MockVerificationResults } from "./mocks/MockVerificationResults.sol";
 
-/// Stand-in for the verification results layer: verified and DIFF service counts per agent.
-contract VerificationCountsMock {
-    mapping(uint256 => IAntseedVerificationResults.AgentStatus) internal _status;
+/// A modifier that returns fixed shares of the points it receives, in basis points.
+contract ShareModifierMock {
+    uint256 public sellerBps;
+    uint256 public buyerBps;
 
-    function set(uint256 agentId, uint16 verified, uint16 diff) external {
-        _status[agentId] = IAntseedVerificationResults.AgentStatus(verified, diff);
+    constructor(uint256 sellerBps_, uint256 buyerBps_) {
+        sellerBps = sellerBps_;
+        buyerBps = buyerBps_;
     }
 
-    function agentStatus(uint256 agentId) external view returns (IAntseedVerificationResults.AgentStatus memory) {
-        return _status[agentId];
+    function points(bytes32, address, address, uint256 sellerPoints, uint256 buyerPoints)
+        external
+        view
+        returns (uint256, uint256)
+    {
+        return (sellerPoints * sellerBps / 10_000, buyerPoints * buyerBps / 10_000);
     }
 }
 
@@ -44,7 +50,6 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     address buyer = address(0xB0B);
     uint256 constant USD = 1e6;
     uint256 constant ANTS = 1e18;
-    uint16 constant COMMITMENT = 26;
 
     // Two pools: 2M and 1M ANTS at max lock.
     address steadyA;
@@ -71,7 +76,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         policy = new AntseedStakeBackedUsagePolicy(address(accounting), address(this));
         policies.registerPolicy(address(policy));
         accounting.setPointsPolicy(address(policies));
-        _setConfig(20_000); // $0.02 of usage per committed ANTS per epoch
+        _setConfig(20_000); // $0.02 of usage per staked ANTS per epoch
 
         (steadyA, agentA) = _seller("steadyA");
         (steadyB, agentB) = _seller("steadyB");
@@ -90,19 +95,8 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     }
 
     // ─── helpers ─────────────────────────────────────────────────────
-    function _setConfig(uint64 pointsPerAnts) internal {
-        _setConfig(pointsPerAnts, 0);
-    }
-
-    function _setConfig(uint64 pointsPerAnts, uint128 maxCommittedStake) internal {
-        policy.setConfig(
-            AntseedStakeBackedUsagePolicy.Config({
-                enabled: true,
-                commitmentEpochs: COMMITMENT,
-                maxCommittedStake: maxCommittedStake,
-                pointsPerAnts: pointsPerAnts
-            })
-        );
+    function _setConfig(uint256 pointsPerAnts) internal {
+        policy.setPointsPerAnts(pointsPerAnts);
     }
 
     function _seller(string memory name) internal returns (address seller, uint256 agentId) {
@@ -139,35 +133,32 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         uint256 inTotal = accounting.buyerUsageTotal(buyer).points;
         accounting.accruePoints(bytes32(0), buyer, seller, usd * USD);
         booked = accounting.agentPoolPointsByEpoch(e, agentId) - before;
-        assertEq(accounting.buyerAgentUsageTotal(buyer, agentId).points - withPool, booked, "buyer points with the pool");
+        assertEq(
+            accounting.buyerAgentUsageTotal(buyer, agentId).points - withPool, booked, "buyer points with the pool"
+        );
         assertEq(accounting.buyerUsageTotal(buyer).points - inTotal, booked, "buyer points in total");
     }
 
-    function _limit(address seller) internal view returns (uint256) {
-        (uint256 limit,) = policy.usageLimit(seller);
-        return limit / USD;
-    }
-
-    function _eff(uint256 agentId) internal view returns (uint256) {
-        return policy.committedStake(agentId, currentEpoch()) / ANTS;
+    function _cap(address seller) internal view returns (uint256) {
+        (uint256 cap,) = policy.pointsCap(seller);
+        return cap / USD;
     }
 
     // ═════════════════════════════════════════════════════════════════
-    // The limit
+    // The cap
     // ═════════════════════════════════════════════════════════════════
-    function test_limitIsPointsPerAntsTimesCommittedStake() public view {
+    function test_capIsPointsPerAntsTimesActiveStake() public view {
         // 2M and 1M ANTS at $0.02 each.
-        assertEq(_limit(steadyA), 40_000);
-        assertEq(_limit(steadyB), 20_000);
-        assertEq(_eff(agentA), 2_000_000);
+        assertEq(_cap(steadyA), 40_000);
+        assertEq(_cap(steadyB), 20_000);
     }
 
-    function test_usageUnderTheLimitIsRewardedInFull() public {
+    function test_usageUnderTheCapIsRewardedInFull() public {
         assertEq(_use(steadyA, agentA, 20_000), 20_000);
         assertEq(_use(steadyA, agentA, 20_000), 20_000);
     }
 
-    function test_usageAboveTheLimitIsCutAndLaterUsageEarnsNothing() public {
+    function test_usageAboveTheCapIsCutAndLaterUsageEarnsNothing() public {
         assertEq(_use(steadyA, agentA, 30_000), 30_000);
         // Only $10,000 of room left: the settlement is cut to it, buyer and seller alike.
         assertEq(_use(steadyA, agentA, 30_000), 10_000);
@@ -176,39 +167,45 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         assertEq(_use(steadyB, agentB, 20_000), 20_000);
     }
 
-    function test_limitResetsEachEpoch() public {
+    function test_capResetsEachEpoch() public {
         assertEq(_use(steadyA, agentA, 100_000), 40_000);
         _next();
         assertEq(_use(steadyA, agentA, 100_000), 40_000);
     }
 
     // ═════════════════════════════════════════════════════════════════
-    // Committed stake
+    // Stake
     // ═════════════════════════════════════════════════════════════════
-    function test_stakeLockedShorterThanTheCommitmentDoesNotCount() public {
+    function test_stakeEndingWithinTheCommitmentDoesNotCount() public {
         (address entrant, uint256 agent) = _seller("entrant");
-        _stake(entrant, agent, 1_000_000, COMMITMENT);
+        _stake(entrant, agent, 1_000_000, 10); // active for 10 epochs: ends one short of the window
         _next();
-        assertEq(_eff(agent), 0);
+        assertEq(_cap(entrant), 0);
         assertEq(_usePoints(entrant, agent, 1_000), 0);
     }
 
-    function test_stakeLockedPastTheCommitmentCountsUntilItNoLongerReaches() public {
+    function test_stakeCoveringTheCommitmentCountsUntilItNoLongerDoes() public {
         (address entrant, uint256 agent) = _seller("entrant");
-        _stake(entrant, agent, 1_000_000, COMMITMENT + 1);
+        _stake(entrant, agent, 1_000_000, 11); // covers the current epoch and the 10 after it
         _next();
-        assertEq(_eff(agent), 1_000_000);
+        assertEq(_cap(entrant), 20_000);
         assertEq(_use(entrant, agent, 100_000), 20_000);
         _next();
-        // One epoch on, the lock no longer reaches the commitment horizon.
-        assertEq(_eff(agent), 0);
+        assertEq(_cap(entrant), 0);
         assertEq(_usePoints(entrant, agent, 1_000), 0);
+    }
+
+    function test_shortStakeOnTopOfCommittedStakeAddsNothing() public {
+        _stake(makeAddr("burst"), agentB, 5_000_000, 2);
+        _next();
+        // 6M active now, but only the 1M stays through the window.
+        assertEq(_cap(steadyB), 20_000);
     }
 
     function test_stakeThatHasNotActivatedDoesNotCount() public {
         (address entrant, uint256 agent) = _seller("entrant");
         _stake(entrant, agent, 1_000_000, 104);
-        assertEq(_eff(agent), 0);
+        assertEq(_cap(entrant), 0);
         assertEq(_usePoints(entrant, agent, 1_000), 0);
     }
 
@@ -218,8 +215,29 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         assertEq(_usePoints(entrant, agent, 1_000), 0);
     }
 
+    function test_aMovedPositionCountsInOnePoolAtMost() public {
+        (address entrant, uint256 agent) = _seller("entrant");
+        address staker = makeAddr("mover");
+        uint256 id = _stake(staker, agentB, 1_000_000, 104);
+        _next();
+        assertEq(_cap(steadyB), 40_000);
+
+        vm.prank(staker);
+        pools.moveStake(id, agent);
+        // The position leaves the source from next epoch, so it drops out of the source's window
+        // at once, and the destination counts it only once it is active there.
+        assertEq(_cap(steadyB), 20_000);
+        assertEq(_cap(entrant), 0);
+        assertEq(_usePoints(entrant, agent, 1_000), 0);
+
+        _next();
+        assertEq(_cap(steadyB), 20_000);
+        assertEq(_cap(entrant), 20_000);
+        assertEq(_use(steadyB, agentB, 100_000) + _use(entrant, agent, 100_000), 40_000);
+    }
+
     // ═════════════════════════════════════════════════════════════════
-    // Splitting and the per-pool ceiling
+    // Splitting
     // ═════════════════════════════════════════════════════════════════
     function test_splittingStakeAcrossPoolsGainsNothing() public {
         (address one, uint256 agentOne) = _seller("one");
@@ -235,40 +253,12 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         assertEq(split, single);
     }
 
-    function test_maxCommittedStakeCapsOnePool() public {
-        _setConfig(20_000, 1_500_000 * uint128(ANTS));
-        assertEq(_eff(agentA), 1_500_000);
-        assertEq(_limit(steadyA), 30_000);
-        // Under the ceiling: unchanged.
-        assertEq(_limit(steadyB), 20_000);
-        assertEq(_use(steadyA, agentA, 100_000), 30_000);
-
-        // More stake behind the capped pool adds nothing.
-        _stake(makeAddr("more"), agentA, 1_000_000, 104);
-        _next();
-        assertEq(_limit(steadyA), 30_000);
-    }
-
-    function test_maxCommittedStakeIsPerPool() public {
-        // The ceiling bounds one pool. Splitting the same stake across pools gets around it.
-        _setConfig(20_000, 500_000 * uint128(ANTS));
-        (address one, uint256 agentOne) = _seller("one");
-        (address a, uint256 agentSplitA) = _seller("splitA");
-        (address b, uint256 agentSplitB) = _seller("splitB");
-        _stake(one, agentOne, 1_000_000, 104);
-        _stake(a, agentSplitA, 500_000, 104);
-        _stake(b, agentSplitB, 500_000, 104);
-        _next();
-        assertEq(_use(one, agentOne, 1_000_000), 10_000);
-        assertEq(_use(a, agentSplitA, 1_000_000) + _use(b, agentSplitB, 1_000_000), 20_000);
-    }
-
     // ═════════════════════════════════════════════════════════════════
     // Owner settings
     // ═════════════════════════════════════════════════════════════════
     function test_ownerChangeAppliesToTheNextSettlement() public {
         assertEq(_use(steadyA, agentA, 30_000), 30_000);
-        _setConfig(10_000); // $0.01 per ANTS: the pool's limit is now $20,000, already used
+        _setConfig(10_000); // $0.01 per ANTS: the pool's cap is now $20,000, already used
         assertEq(_usePoints(steadyA, agentA, 1_000), 0);
         _setConfig(40_000); // $80,000
         assertEq(_use(steadyA, agentA, 100_000), 50_000);
@@ -276,21 +266,17 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
 
     function test_disablingPassesEverythingThrough() public {
         assertEq(_use(steadyA, agentA, 100_000), 40_000);
-        policy.setConfig(
-            AntseedStakeBackedUsagePolicy.Config({
-                enabled: false, commitmentEpochs: COMMITMENT, maxCommittedStake: 0, pointsPerAnts: 0
-            })
-        );
+        _setConfig(0);
         assertEq(_use(steadyA, agentA, 100_000), 100_000);
     }
 
     // ═════════════════════════════════════════════════════════════════
     // Other modifiers
     // ═════════════════════════════════════════════════════════════════
-    function test_limitIsOnBookedPointsAfterTheOtherModifiers() public {
-        // The real verification policy runs before the limit: +10% per verified service,
-        // -4% x (DIFF services)^2. The limit is on the points booked after it.
-        VerificationCountsMock counts = new VerificationCountsMock();
+    function test_capIsOnBookedPointsAfterTheOtherModifiers() public {
+        // The real verification policy runs before the cap: +10% per verified service,
+        // -4% x (DIFF services)^2. The cap is on the points booked after it.
+        MockVerificationResults counts = new MockVerificationResults();
         AntseedVerificationPointsPolicy verification =
             new AntseedVerificationPointsPolicy(address(counts), address(accounting), 1_000, address(this));
         verification.setPenaltyBps(400);
@@ -300,10 +286,10 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         counts.set(agentA, 2, 0); // 1.2x
         counts.set(agentB, 0, 1); // 0.96x
 
-        // Below the limit the bonus and penalty apply as usual.
+        // Below the cap the bonus and penalty apply as usual.
         assertEq(_usePoints(steadyA, agentA, 10_000), 12_000 * USD);
         assertEq(_usePoints(steadyB, agentB, 10_000), 9_600 * USD);
-        // At the limit, both book exactly the limit: the bonus pool gets there on less usage.
+        // At the cap, both book exactly the cap: the bonus pool gets there on less usage.
         assertEq(_usePoints(steadyA, agentA, 100_000), 28_000 * USD);
         assertEq(_usePoints(steadyB, agentB, 100_000), 10_400 * USD);
         assertEq(_usePoints(steadyA, agentA, 100_000), 0);
@@ -312,5 +298,52 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         _next();
         counts.set(agentB, 0, 5);
         assertEq(_usePoints(steadyB, agentB, 100_000), 0);
+    }
+
+    function test_buyerPointsStayWithinTheCapWhenAnEarlierModifierHalvesTheSellerSide() public {
+        ShareModifierMock halve = new ShareModifierMock(5_000, 10_000);
+        policies.removePolicy(address(policy));
+        policies.registerPolicy(address(halve));
+        policies.registerPolicy(address(policy));
+
+        // Six settlements of $20,000: the seller side books $10,000 each until the $40,000 cap.
+        uint256 sellerBooked;
+        for (uint256 i = 0; i < 6; ++i) {
+            sellerBooked += _usePoints(steadyA, agentA, 20_000);
+        }
+        assertEq(sellerBooked, 40_000 * USD);
+        // _usePoints checks the buyer booked the same as the seller each time, so the buyer's
+        // total with the pool is within the cap too.
+        assertEq(accounting.buyerAgentUsageTotal(buyer, agentA).points, 40_000 * USD);
+    }
+
+    function test_buyerPointsNeverExceedSellerPoints() public {
+        ShareModifierMock halveBuyer = new ShareModifierMock(10_000, 5_000);
+        policies.removePolicy(address(policy));
+        policies.registerPolicy(address(halveBuyer));
+        policies.registerPolicy(address(policy));
+        accounting.accruePoints(bytes32(0), buyer, steadyA, 1_000 * USD);
+        assertEq(accounting.agentPoolPointsByEpoch(currentEpoch(), agentA), 1_000 * USD);
+        assertEq(accounting.buyerAgentUsageTotal(buyer, agentA).points, 500 * USD);
+    }
+
+    function test_aModifierAfterTheCapStopsAllPoints() public {
+        // A bonus appended after the cap could raise points past it, so the cap reverts and the
+        // accounting books nothing for the settlement.
+        ShareModifierMock bonus = new ShareModifierMock(12_000, 12_000);
+        policies.registerPolicy(address(bonus));
+        assertEq(_usePoints(steadyA, agentA, 1_000), 0);
+
+        // Moving the cap back to the end restores it.
+        policies.removePolicy(address(policy));
+        policies.registerPolicy(address(policy));
+        assertEq(_usePoints(steadyA, agentA, 1_000), 1_200 * USD);
+    }
+
+    function test_offItDoesNotCareWhereItSits() public {
+        ShareModifierMock bonus = new ShareModifierMock(12_000, 12_000);
+        policies.registerPolicy(address(bonus));
+        _setConfig(0);
+        assertEq(_usePoints(steadyA, agentA, 1_000), 1_200 * USD);
     }
 }

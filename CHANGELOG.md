@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Added
 
-- Stake-backed usage policy (contracts): `AntseedStakeBackedUsagePolicy` is an opt-in points modifier that caps the points each seller pool earns per epoch at `pointsPerAnts x` the pool's active stake. The owner sets `pointsPerAnts` (0 turns it off) and a change applies to the next settlement. Usage above the cap still settles in USDC and earns no points, and buyer points never exceed the seller points of the same settlement. It must be the last points modifier: otherwise it reverts and the settlement earns no points. This change does not deploy or enable the policy.
+- Stake-backed usage policy (contracts): `AntseedStakeBackedUsagePolicy` is an opt-in points modifier that caps the points each seller pool earns per epoch at `pointsPerAnts x` the pool's committed stake: the lowest stake it has active in any epoch from the current one through 10 epochs later, so short stakes do not count. The owner sets `pointsPerAnts` (0 turns it off) and a change applies to the next settlement. Usage above the cap still settles in USDC and earns no points, and buyer points never exceed the seller points of the same settlement. It must be the last points modifier: otherwise it reverts and the settlement earns no points. A settlement costs about 66,000 more gas with it enabled. This change does not deploy or enable the policy.
 
 ## 2026-12-17 — CLI 0.1.283, Node 0.2.206
 
