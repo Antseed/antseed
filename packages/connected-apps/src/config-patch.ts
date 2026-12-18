@@ -434,6 +434,8 @@ export type WrittenModels = {
    * the tool with nothing to pick is `configPatchNeedsModelList`.
    */
   readonly savedModelsKept?: boolean;
+  /** At least one native or WSL config needs a static list and has no usable model. */
+  readonly needsModelRetry?: true;
 };
 
 /**
@@ -581,22 +583,27 @@ export function writeConfigPatch(patch: ConfigPatchDef, target: ConfigPatchTarge
   const modelIds = new Set<string>();
   const defaulted = new Set<string>();
   let picked = false;
+  let emptyPick = false;
   // Folded over every config written (native and each WSL distro); unset when no writer reported.
   let savedModelsKept: boolean | undefined;
   const t: ResolvedTarget = {
     ...resolveTarget(target),
     recordPick: (pick) => {
       picked = true;
+      if (pick.modelIds.length === 0) emptyPick = true;
       for (const id of pick.modelIds) modelIds.add(id);
       for (const id of pick.defaulted) defaulted.add(id);
     },
     recordKept: (hasModels) => { savedModelsKept = (savedModelsKept ?? true) && hasModels; },
   };
   writeConfigPatchFor(patch, t, wslTargetsFile);
+  // A retained unlisted selection may be the only usable model in just one distro.
+  const empty = t.modelsLoaded ? (picked ? emptyPick : t.modelIds.length === 0) : savedModelsKept === false;
   // A writer that doesn't pick (it lists the target's models and selects none) writes the target's list.
   return {
     modelIds: [...(picked ? modelIds : t.modelIds)].sort(),
     defaulted: [...defaulted].sort(),
+    ...(!t.legacy && empty && configPatchNeedsModelList(patch) ? { needsModelRetry: true as const } : {}),
     ...(savedModelsKept !== undefined ? { savedModelsKept } : {}),
   };
 }
