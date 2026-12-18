@@ -315,8 +315,9 @@ export class GatewayAlerts {
     const consoleUrl = this._link(`/alerts?workspace=${encodeURIComponent(workspace.id)}`)
     for (const issue of issues) {
       // Lost results cannot be recovered, so they are never repeated.
-      if (issue.incident.startsWith(VERIFIER_EPOCH_UNSENT) && this._store.getAlertIncident(workspace.id, issue.incident)) continue
-      await this._raise(workspace, issue.incident, verifierIssueEvent(workspace, issue, consoleUrl, this._now()))
+      await this._raise(workspace, issue.incident, verifierIssueEvent(workspace, issue, consoleUrl, this._now()), {
+        repeat: !issue.incident.startsWith(VERIFIER_EPOCH_UNSENT),
+      })
     }
     for (const incident of superseded) this._close(workspace.id, incident)
     for (const { type, incidents } of recovered) {
@@ -355,14 +356,20 @@ export class GatewayAlerts {
   }
 
   /**
-   * Opens `incident` and alerts it, or, while it stays open, alerts it again
-   * once `repeatMinutes` have passed. Nothing opens without a destination for
-   * it, so one added later still hears of a condition that is still there.
+   * Opens `incident` and alerts it, or, while it stays open and `repeat` is true, alerts it again
+   * once `repeatMinutes` have passed. Nothing opens without a destination for it, so one added
+   * later still hears of a condition that is still there.
    */
-  private async _raise(workspace: WorkspaceRecord, incident: string, event: AlertEvent): Promise<void> {
+  private async _raise(
+    workspace: WorkspaceRecord,
+    incident: string,
+    event: AlertEvent,
+    options: { repeat?: boolean } = {},
+  ): Promise<void> {
     const destinations = this._destinations(workspace.id, event.group ?? undefined)
     if (destinations.length === 0) return
     if (!this._store.openAlertIncident(workspace.id, incident)) {
+      if (options.repeat === false) return
       const open = this._store.getAlertIncident(workspace.id, incident)
       if (!open || !this._reminderDue(workspace.id, open.lastSentAt)) return
     }
@@ -457,7 +464,7 @@ export class GatewayAlerts {
       this._store.markAlertDestination(destination.id, {
         ok: error === null,
         error,
-        verifier: event.type.startsWith('verifier.'),
+        verifier: event.group === 'verifier',
       })
     } catch (failure) {
       this._log(`gateway alerts: could not log a delivery: ${errorMessage(failure)}`)

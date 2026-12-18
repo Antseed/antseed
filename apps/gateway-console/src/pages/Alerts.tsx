@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
 import { Button, DataTable, Modal, TextField, useToast } from '@antseed/ui'
 import { api } from '../api'
 import type { AlertDelivery, AlertDestination, AlertsConfig, AlertSettings, VerifierAlertSummary } from '../api/types'
@@ -12,8 +11,8 @@ import {
 } from '../lib/alerts'
 import { formatDateTime, formatRelative } from '../lib/format'
 import { useConsoleMutation } from '../lib/mutations'
-import { isOrgAdmin } from '../lib/nav'
-import { isTerminalAlertsError, qk, useAlertsConfig } from '../lib/queries'
+import { canManageVerifierAlerts } from '../lib/nav'
+import { isTerminalAlertsError, qk, useAlertDeliveries, useAlertsConfig } from '../lib/queries'
 
 /** The verifier on the gateway's host: one line, then what needs its operator. */
 function VerifierStatus({ verifier }: { verifier: VerifierAlertSummary }) {
@@ -52,7 +51,7 @@ function Thresholds({ workspaceId, settings }: { workspaceId: string; settings: 
   const dirty = JSON.stringify(draft) !== JSON.stringify(alertSettingsDraft(settings))
   const save = useConsoleMutation({
     mutationFn: () => api.alerts.saveSettings(workspaceId, alertSettingsInput(draft)),
-    invalidate: [qk.alerts(workspaceId)],
+    invalidate: [qk.alertsScope(workspaceId)],
     toast: 'Alert settings saved',
   })
   const set = (field: keyof AlertSettingsDraft) => (value: string) => setDraft((current) => ({ ...current, [field]: value }))
@@ -106,7 +105,7 @@ function DestinationDialog({ workspaceId, emailAvailable, verifierAvailable, edi
       onClose()
       if (secret) onSecret(secret)
     },
-    invalidate: [qk.alerts(workspaceId)],
+    invalidate: [qk.alertsScope(workspaceId)],
     toast: editing ? 'Destination saved' : 'Destination added',
   })
   const toggle = (group: DestinationDraft['events'][number], on: boolean) =>
@@ -164,7 +163,7 @@ function Destinations({ workspaceId, config, canManageVerifier }: { workspaceId:
   const [secret, setSecret] = useState<string | null>(null)
   const [deleting, setDeleting] = useState<AlertDestination | null>(null)
   const [rotating, setRotating] = useState<AlertDestination | null>(null)
-  const invalidate = [qk.alerts(workspaceId)]
+  const invalidate = [qk.alertsScope(workspaceId)]
   const test = useConsoleMutation({
     mutationFn: (destination: AlertDestination) => api.alerts.test(workspaceId, destination.id),
     onSuccess: (result, destination) => toast(result.ok ? `Test alert sent to ${destination.label}` : `Test to ${destination.label} failed: ${result.error}`, result.ok ? 'success' : 'danger'),
@@ -257,8 +256,12 @@ const EVENT_LABELS: Record<string, string> = {
   test: 'Test',
 }
 
-function Deliveries({ workspaceId, destinations }: { workspaceId: string; destinations: AlertDestination[] }) {
-  const deliveries = useQuery({ queryKey: qk.alertDeliveries(workspaceId), queryFn: () => api.alerts.deliveries(workspaceId), refetchInterval: 30_000 })
+function Deliveries({ workspaceId, destinations, canManageVerifier }: {
+  workspaceId: string
+  destinations: AlertDestination[]
+  canManageVerifier: boolean
+}) {
+  const deliveries = useAlertDeliveries(workspaceId, canManageVerifier)
   const names = new Map(destinations.map((destination) => [destination.id, destination.label]))
   return (
     <Panel flush title="Recent deliveries" description="The latest alerts sent from this workspace, with each retry.">
@@ -280,8 +283,8 @@ function Deliveries({ workspaceId, destinations }: { workspaceId: string; destin
 
 export default function Alerts() {
   const { workspace, viewer } = useConsole()
-  const canManageVerifier = workspace.isDefault && isOrgAdmin(viewer)
-  const config = useAlertsConfig(workspace.id)
+  const canManageVerifier = canManageVerifierAlerts(viewer, workspace)
+  const config = useAlertsConfig(workspace.id, canManageVerifier)
   return (
     <div className="gc-page">
       <PageHeader title="Alerts" description={`Hear about low credits and spend limits in ${workspace.name} before requests start failing.`} />
@@ -291,7 +294,7 @@ export default function Alerts() {
             {canManageVerifier && data.verifierAvailable && data.verifier && <VerifierStatus verifier={data.verifier} />}
             <Destinations workspaceId={workspace.id} config={data} canManageVerifier={canManageVerifier} />
             <Thresholds workspaceId={workspace.id} settings={data.settings} />
-            <Deliveries workspaceId={workspace.id} destinations={data.destinations} />
+            <Deliveries workspaceId={workspace.id} destinations={data.destinations} canManageVerifier={canManageVerifier} />
           </div>
         )}
       </QueryView>

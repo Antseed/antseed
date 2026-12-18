@@ -1,6 +1,8 @@
 import type { Command } from 'commander'
 import { spawn } from 'node:child_process'
 import chalk from 'chalk'
+import { DEFAULT_BUYER_IDENTITY } from '@antseed/node'
+import { buyerIdentityAddress } from '../../../buyer-identities/store.js'
 import { loadConfig } from '../../../config/loader.js'
 import { acquirePidFileLock } from '../../../verifier/atomic-files.js'
 import { promptHidden } from '../../prompt-hidden.js'
@@ -244,7 +246,12 @@ export function registerVerifierWatchCommand(verifier: Command): void {
       process.on('SIGINT', stop)
       process.on('SIGTERM', stop)
       const startedAt = Date.now()
-      const monitoredAuditor = auditor ? getAddress(auditor) : undefined
+      const monitoredRaw = auditor
+        ?? keystoreSigner
+        ?? config.verifier?.auditor
+        ?? (config.verifier?.keystore ? await keystoreAddress(config.verifier.keystore).catch(() => null) : null)
+        ?? await buyerIdentityAddress(globals.dataDir, DEFAULT_BUYER_IDENTITY)
+      const monitoredAuditor = monitoredRaw ? getAddress(monitoredRaw) : undefined
       const health: WatchHealth = {
         pid: process.pid, intervalMs, startedAt, lastTickStartedAt: startedAt, lastTickFinishedAt: null, tickCount: 0,
         ...(monitoredAuditor ? { auditor: monitoredAuditor } : {}),

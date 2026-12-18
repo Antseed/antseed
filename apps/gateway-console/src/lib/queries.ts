@@ -33,8 +33,9 @@ export const qk = {
   deposits: (workspaceId: string) => ['deposits', workspaceId] as const,
   billingProfile: (workspaceId: string) => ['billing-profile', workspaceId] as const,
   statements: (workspaceId: string) => ['statements', workspaceId] as const,
-  alerts: (workspaceId: string) => ['alerts', workspaceId] as const,
-  alertDeliveries: (workspaceId: string) => ['alerts', workspaceId, 'deliveries'] as const,
+  alertsScope: (workspaceId: string) => ['alerts', workspaceId] as const,
+  alerts: (workspaceId: string, includeVerifier = false) => ['alerts', workspaceId, includeVerifier ? 'verifier' : 'workspace'] as const,
+  alertDeliveries: (workspaceId: string, includeVerifier = false) => ['alerts', workspaceId, includeVerifier ? 'verifier' : 'workspace', 'deliveries'] as const,
   statement: (workspaceId: string, period: string) => ['statements', workspaceId, period] as const,
   channels: (workspaceId: string, all: boolean) => ['channels', workspaceId, all] as const,
   /** Authorized-wallet status of every workspace the viewer can open (markers). */
@@ -219,18 +220,40 @@ export function alertsRefetchInterval(
   return false
 }
 
-export function alertsConfigQueryOptions(workspaceId: string, enabled = true, fetchAlerts: (id: string) => Promise<AlertsConfig> = api.alerts.get) {
+export function alertsConfigQueryOptions(
+  workspaceId: string,
+  includeVerifier = false,
+  enabled = true,
+  fetchAlerts: (id: string) => Promise<AlertsConfig> = api.alerts.get,
+) {
   return queryOptions({
-    queryKey: qk.alerts(workspaceId),
+    queryKey: qk.alerts(workspaceId, includeVerifier),
     queryFn: () => fetchAlerts(workspaceId),
     enabled,
     refetchInterval: (query) => alertsRefetchInterval(query.state.data, query.state.error),
   })
 }
 
+export function alertDeliveriesQueryOptions(
+  workspaceId: string,
+  includeVerifier = false,
+  fetchDeliveries: (id: string) => ReturnType<typeof api.alerts.deliveries> = api.alerts.deliveries,
+) {
+  return queryOptions({
+    queryKey: qk.alertDeliveries(workspaceId, includeVerifier),
+    queryFn: () => fetchDeliveries(workspaceId),
+    refetchInterval: 30_000,
+  })
+}
+
 /** A workspace's alert setup (workspace admins); polls every minute with a verifier, slower without one on current gateways. */
-export function useAlertsConfig(workspaceId: string, enabled = true) {
-  return useQuery(alertsConfigQueryOptions(workspaceId, enabled))
+export function useAlertsConfig(workspaceId: string, includeVerifier = false, enabled = true) {
+  return useQuery(alertsConfigQueryOptions(workspaceId, includeVerifier, enabled))
+}
+
+/** A workspace's recent alert deliveries, scoped to the viewer's current verifier access. */
+export function useAlertDeliveries(workspaceId: string, includeVerifier = false) {
+  return useQuery(alertDeliveriesQueryOptions(workspaceId, includeVerifier))
 }
 
 /** Antseed updates (org admins): polls fast while an update runs, so the console notices the restart. */

@@ -19,6 +19,11 @@ export function isWorkspaceAdmin(viewer: Viewer): boolean {
   return isOrgAdmin(viewer) || viewer.workspaceRole === 'admin'
 }
 
+/** Whether the viewer can see and manage host verifier alerts (org admins in the default workspace). */
+export function canManageVerifierAlerts(viewer: Viewer, workspace: { isDefault: boolean }): boolean {
+  return workspace.isDefault && isOrgAdmin(viewer)
+}
+
 type Access = 'member' | 'workspaceAdmin' | 'orgAdmin'
 
 export const NAV_ITEMS: Array<{ id: PageId; label: string; group: string; access: Access }> = [

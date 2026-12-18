@@ -3,6 +3,7 @@ import { appendFile, mkdir, readdir, readFile } from 'node:fs/promises'
 import { basename, dirname, join, relative, sep } from 'node:path'
 import { canonicalJsonStringify } from '@antseed/fingerprints'
 import { readJsonIfExists, writeJsonAtomic, writeTextAtomic } from './atomic-files.js'
+import { mapConcurrently } from './audit-concurrency.js'
 import type { AuditCostSummaryV1 } from './proxy-evidence.js'
 import type { VerificationOutcomeReasonV1 } from './outcome-reason.js'
 import type {
@@ -302,6 +303,13 @@ export async function readVerifierRunManifest(
   return parsed
 }
 
+const MANIFEST_READ_CONCURRENCY = 16
+
+/** Orders completed run manifests oldest first (submit order). */
+export function compareRunManifestCompletion(left: VerifierRunManifestV1, right: VerifierRunManifestV1): number {
+  return (left.completedAt ?? '').localeCompare(right.completedAt ?? '')
+}
+
 /** All completed run manifests under `<evidenceDir>/runs`, unsorted. */
 export async function listVerifierRunManifests(evidenceDir: string): Promise<VerifierRunManifestV1[]> {
   const runsDir = join(evidenceDir, 'runs')
@@ -312,23 +320,23 @@ export async function listVerifierRunManifests(evidenceDir: string): Promise<Ver
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
     throw error
   }
-  const manifests: VerifierRunManifestV1[] = []
-  for (const name of names) {
-    if (!name.endsWith('.json') || name.endsWith('.summary.json')) continue
+  const eligible = names.filter((name) => name.endsWith('.json') && !name.endsWith('.summary.json'))
+  const loaded = await mapConcurrently(eligible, MANIFEST_READ_CONCURRENCY, async (name): Promise<VerifierRunManifestV1 | null> => {
     try {
       const parsed = JSON.parse(await readFile(join(runsDir, name), 'utf8')) as VerifierRunManifestV1
-      if (parsed.kind === 'antseed-verifier-run-manifest') manifests.push(parsed)
+      return parsed.kind === 'antseed-verifier-run-manifest' ? parsed : null
     } catch {
       // A manifest being written or a foreign file: leave it out.
+      return null
     }
-  }
-  return manifests
+  })
+  return loaded.filter((manifest): manifest is VerifierRunManifestV1 => manifest !== null)
 }
 
 /** Completed run manifests of one epoch, oldest first (submit order). */
 export async function epochVerifierRunManifests(evidenceDir: string, epoch: string): Promise<VerifierRunManifestV1[]> {
   const manifests = (await listVerifierRunManifests(evidenceDir)).filter((manifest) => manifest.epoch === epoch)
-  return manifests.sort((left, right) => (left.completedAt ?? '').localeCompare(right.completedAt ?? ''))
+  return manifests.sort(compareRunManifestCompletion)
 }
 
 export async function writeModelAuditReports(

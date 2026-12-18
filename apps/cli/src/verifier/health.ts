@@ -95,8 +95,6 @@ export async function updateVerifierHealth(
   await writeVerifierHealthUpdate(evidenceDir, change, now)
 }
 
-const MAX_RETAINED_UNSENT_EPOCHS = 16
-
 function mergeUnsentEpochs(
   existing: readonly UnsentEpochNotice[] | undefined,
   incoming: readonly UnsentEpochNotice[],
@@ -104,35 +102,40 @@ function mergeUnsentEpochs(
   const byEpoch = new Map<string, UnsentEpochNotice>()
   for (const notice of existing ?? []) byEpoch.set(notice.epoch, notice)
   for (const notice of incoming) byEpoch.set(notice.epoch, notice)
-  return [...byEpoch.values()]
-    .sort((left, right) => {
-      const lNum = /^\d+$/.test(left.epoch)
-      const rNum = /^\d+$/.test(right.epoch)
-      if (lNum && rNum) {
-        const diff = BigInt(right.epoch) - BigInt(left.epoch)
-        return diff > 0n ? 1 : diff < 0n ? -1 : 0
-      }
-      return right.epoch.localeCompare(left.epoch)
-    })
-    .slice(0, MAX_RETAINED_UNSENT_EPOCHS)
+  return [...byEpoch.values()].sort((left, right) => {
+    const lNum = /^\d+$/.test(left.epoch)
+    const rNum = /^\d+$/.test(right.epoch)
+    if (lNum && rNum) {
+      const diff = BigInt(right.epoch) - BigInt(left.epoch)
+      return diff > 0n ? 1 : diff < 0n ? -1 : 0
+    }
+    return right.epoch.localeCompare(left.epoch)
+  })
 }
 
 /**
  * Durably persists newly discovered expired-epoch notices into `health.json` (both in the durable
- * `unsentEpochs` ring that later submits never clear, and in `submit.unsentPreviousEpoch` for the
- * Console banner) before marking epochs reported on disk.
+ * `unsentEpochs` list that later submits never clear, and in `submit.unsentPreviousEpoch` for the
+ * Console banner) before marking epochs reported on disk. Returns the set of epoch strings retained
+ * in `health.json`, or `null` when writing the snapshot failed.
  */
 export async function recordUnsentEpochs(
   evidenceDir: string,
   notices: readonly UnsentEpochNotice[],
   now = Date.now(),
-): Promise<boolean> {
-  if (notices.length === 0) return true
+): Promise<ReadonlySet<string> | null> {
+  if (notices.length === 0) return new Set()
   const newest = notices[0]!
-  return writeVerifierHealthUpdate(evidenceDir, (current) => ({
-    unsentEpochs: mergeUnsentEpochs(current.unsentEpochs, notices),
-    submit: { ...(current.submit ?? IDLE_SUBMIT), unsentPreviousEpoch: newest },
-  }), now)
+  let persisted: ReadonlySet<string> | null = null
+  const ok = await writeVerifierHealthUpdate(evidenceDir, (current) => {
+    const merged = mergeUnsentEpochs(current.unsentEpochs, notices)
+    persisted = new Set(merged.map((entry) => entry.epoch))
+    return {
+      unsentEpochs: merged,
+      submit: { ...(current.submit ?? IDLE_SUBMIT), unsentPreviousEpoch: newest },
+    }
+  }, now)
+  return ok ? persisted : null
 }
 
 const PROBE_BANK_UNUSABLE = /the probe bank for epoch (\d+) can't be used \(.*\);\s*move .+ aside and run again to build a new one/gi
@@ -404,14 +407,30 @@ export async function recordFailedRunStatus(evidenceDir: string, startedAt: numb
 
 // ── submit ──────────────────────────────────────────────────────────────
 
+/** Which step of `verifier submit` threw, so non-transaction billing errors are never classified as ETH gas failures. */
+export type SubmitErrorStage = 'publish' | 'transaction' | 'other'
+
+export interface SubmitStageError {
+  stage: SubmitErrorStage
+  error: unknown
+}
+
+function isSubmitStageError(value: unknown): value is SubmitStageError {
+  if (!value || typeof value !== 'object' || value instanceof Error) return false
+  const candidate = value as { stage?: unknown; error?: unknown }
+  return (candidate.stage === 'publish' || candidate.stage === 'transaction' || candidate.stage === 'other') && 'error' in candidate
+}
+
 /** What one submit learned, filled in as it goes and recorded when it ends (`recordSubmitHealth`). */
 export interface SubmitReport {
-  /** Nothing was tried (a dry run, or another submit has the data dir): the last outcome stands. */
+  /** Nothing was tried (a dry run, cancellation, or another submit has the data dir): the last outcome stands. */
   skipped?: boolean
   /** There was no run to submit, so nothing but the epoch was checked: an earlier failure still stands. */
   idle?: boolean
-  /** What stopped it, or stopped some of its models. */
-  errors: unknown[]
+  /** Confirmed on an idle tick that a previously stuck wallet has zero pending transactions left. */
+  stuckCleared?: boolean
+  /** What stopped it, or stopped some of its models (optionally tagged with its submit stage). */
+  errors: Array<unknown | SubmitStageError>
   epoch?: Pick<EpochHealth, 'epoch' | 'endsAt'>
   /** Authoritative epoch-wide unsubmitted models (set only after an epoch-wide reconciliation). */
   unsubmittedModels?: string[]
@@ -432,17 +451,24 @@ export interface SubmitReport {
   unsentPreviousEpoch?: SubmitHealth['unsentPreviousEpoch']
 }
 
-function submitErrorKind(error: unknown): SubmitHealthKind {
-  if (error instanceof ReceiptWaitTimeoutError) return 'stuck_tx'
-  if (errorCodes(error).includes('INSUFFICIENT_FUNDS') || /insufficient funds/i.test(asError(error).message)) return 'gas_out'
-  return isRpcError(error) ? 'rpc_error' : 'failed'
+function submitErrorKind(entry: unknown | SubmitStageError): { error: unknown; kind: SubmitHealthKind } {
+  const stage = isSubmitStageError(entry) ? entry.stage : undefined
+  const error = isSubmitStageError(entry) ? entry.error : entry
+  if (error instanceof ReceiptWaitTimeoutError) return { error, kind: 'stuck_tx' }
+  if (stage !== 'publish' && stage !== 'other') {
+    if (errorCodes(error).includes('INSUFFICIENT_FUNDS')
+      || (stage === 'transaction' && /\binsufficient funds\b/i.test(asError(error).message))) {
+      return { error, kind: 'gas_out' }
+    }
+  }
+  return { error, kind: isRpcError(error) ? 'rpc_error' : 'failed' }
 }
 
 const SUBMIT_FAILURE_PRIORITY: readonly SubmitHealthKind[] = ['gas_out', 'failed', 'stuck_tx', 'rpc_error']
 
 /** The error the operator has to act on first, by severity order. */
-function primarySubmitFailure(errors: readonly unknown[]): { error: unknown; kind: SubmitHealthKind } | undefined {
-  const classified = errors.map((error) => ({ error, kind: submitErrorKind(error) }))
+function primarySubmitFailure(errors: ReadonlyArray<unknown | SubmitStageError>): { error: unknown; kind: SubmitHealthKind } | undefined {
+  const classified = errors.map(submitErrorKind)
   for (const priority of SUBMIT_FAILURE_PRIORITY) {
     const match = classified.find((failure) => failure.kind === priority)
     if (match) return match
@@ -517,6 +543,7 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
     const reported = !report.unsentPreviousEpoch && lost !== null
       && ((kind === 'ok' && report.sent === true) || expiredNotice)
     const stands = report.idle === true && kind === 'ok' && !previous.ok && previous.kind !== 'rpc_error'
+      && !(previous.kind === 'stuck_tx' && report.stuckCleared === true)
     const gas = nextSubmitGasState(previous, report, kind, stands, now)
     return {
       ...(report.epoch ? {

@@ -94,6 +94,7 @@ export function safeReturnPath(raw: string | null | undefined): string | null {
   if (rawSegments.some((segment) => segment === '.' || segment === '..')) return null
   const parsed = parseLocation(`${BASE_PATH}/${pathname}`, search ? `?${search}` : '')
   if (!NAV_ITEMS.some((item) => item.id === parsed.page)) return null
+  if ([parsed.page, ...parsed.rest].some((segment) => segment === '.' || segment === '..' || /[\\\r\n\0]/.test(segment))) return null
   return formatConsolePath({ page: parsed.page, rest: parsed.rest, query: parsed.query })
 }
 

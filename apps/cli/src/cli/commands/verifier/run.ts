@@ -478,7 +478,12 @@ export async function loadRunConfirmations(input: {
   observedAt?: number
   /** A dry run's `verifier.testTiming` (`verifierTestTiming`); without it, the rules' waits. */
   testTiming?: TestTimingConfig | null
-}): Promise<{ targets: Map<string, Map<string, ConfirmationTarget>>; minConfirmationRemainingSec: number | null | undefined; confirmationCheckedAt: number }> {
+}): Promise<{
+  targets: Map<string, Map<string, ConfirmationTarget>>
+  minConfirmationRemainingSec: number | null | undefined
+  confirmationCheckedAt: number
+  auditorAddress?: string
+}> {
   const confirmationCheckedAt = input.observedAt ?? Date.now()
   const nowSec = input.now ?? Math.floor(confirmationCheckedAt / 1_000)
   if (input.epochWindow.source !== 'onchain' || input.models.length === 0) {
@@ -491,10 +496,12 @@ export async function loadRunConfirmations(input: {
     return { targets: new Map(), minConfirmationRemainingSec: undefined, confirmationCheckedAt }
   }
   let minConfirmationRemainingSec: number | null | undefined
+  let auditorAddress: string | undefined
   try {
     const auditor = await resolveAuditorAddress({
       config: input.config.verifier, dataDir: input.dataDir, flag: input.auditorFlag,
     })
+    auditorAddress = auditor.address
     const [auditors, events, required] = await Promise.all([
       input.approvedAuditors ?? loadApprovedAuditors(input.config, input.dataDir, input.epochWindow),
       loadEpochAuditEvents({ reader: client, epochStartedAt: input.epochWindow.startedAt, deploymentBlock: client.deploymentBlock }),
@@ -598,10 +605,10 @@ export async function loadRunConfirmations(input: {
         )
       }
     }
-    return { targets, minConfirmationRemainingSec, confirmationCheckedAt }
+    return { targets, minConfirmationRemainingSec, confirmationCheckedAt, auditorAddress }
   } catch (error) {
     console.warn(chalk.yellow(`Could not read reports waiting for a confirmation: ${asError(error).message}`))
-    return { targets: new Map(), minConfirmationRemainingSec, confirmationCheckedAt }
+    return { targets: new Map(), minConfirmationRemainingSec, confirmationCheckedAt, auditorAddress }
   }
 }
 
@@ -776,13 +783,17 @@ export function isFullConfirmationScan(input: {
   resumeRun: boolean
   confirmEnabled: boolean
   auditorFlag?: string
+  /** Resolved auditor address whose confirmations were scanned. */
+  auditorAddress?: string
   /** Auditor selected by the active `verifier watch` session, if any (`WatchHealth.auditor`). */
   monitoredAuditor?: string | null
 }): boolean {
   if (input.resumeRun || !input.confirmEnabled) return false
-  const explicitAuditor = input.auditorFlag?.trim()
-  if (explicitAuditor) {
-    if (!input.monitoredAuditor || explicitAuditor.toLowerCase() !== input.monitoredAuditor.toLowerCase()) return false
+  const resolvedAuditor = input.auditorAddress ?? input.auditorFlag?.trim()
+  if (input.monitoredAuditor) {
+    if (!resolvedAuditor || resolvedAuditor.toLowerCase() !== input.monitoredAuditor.toLowerCase()) return false
+  } else if (input.auditorFlag?.trim()) {
+    return false
   }
   if (input.assigned) return true
   const scanned = new Set(input.scannedModels.map((model) => model.toLowerCase()))
@@ -1049,8 +1060,8 @@ export async function runVerifierRound(
       const scanNow = requestedResumeManifest || options.confirm === false
         ? null
         : { nowSec: await clock(), observedAt: Date.now() }
-      const { targets: confirmations, minConfirmationRemainingSec, confirmationCheckedAt } = scanNow === null
-        ? { targets: new Map<string, Map<string, ConfirmationTarget>>(), minConfirmationRemainingSec: undefined, confirmationCheckedAt: Date.now() }
+      const { targets: confirmations, minConfirmationRemainingSec, confirmationCheckedAt, auditorAddress } = scanNow === null
+        ? { targets: new Map<string, Map<string, ConfirmationTarget>>(), minConfirmationRemainingSec: undefined, confirmationCheckedAt: Date.now(), auditorAddress: undefined }
         : await loadRunConfirmations({
           config, dataDir: globalOptions.dataDir, auditorFlag: options.auditor, epochWindow, approvedAuditors,
           now: scanNow.nowSec, observedAt: scanNow.observedAt, testTiming,
@@ -1058,7 +1069,7 @@ export async function runVerifierRound(
           // every audited model's it is responsible for.
           models: confirmationModels,
         })
-      const monitoredAuditor = options.auditor?.trim() ? (await readVerifierHealth(evidenceDir))?.watch?.auditor ?? null : null
+      const monitoredAuditor = (await readVerifierHealth(evidenceDir))?.watch?.auditor ?? null
       const fullConfirmationScan = isFullConfirmationScan({
         assigned: Boolean(assignedModels),
         configuredModels,
@@ -1066,6 +1077,7 @@ export async function runVerifierRound(
         resumeRun: Boolean(requestedResumeManifest),
         confirmEnabled: options.confirm !== false,
         auditorFlag: options.auditor,
+        auditorAddress,
         monitoredAuditor,
       })
       if (epochWindow.source === 'onchain') {

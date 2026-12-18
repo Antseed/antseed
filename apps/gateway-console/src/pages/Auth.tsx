@@ -64,14 +64,13 @@ function AuthLayout({ title, subtitle, children }: { title: ReactNode; subtitle?
   )
 }
 
-function useSignedIn(restoreReturnPath = false) {
+function useSignedIn(next?: string | null) {
   const queryClient = useQueryClient()
-  const location = useLocation()
   return (me: MeResponse) => {
     queryClient.setQueryData(qk.me, me)
     const saved = takeReturnPath()
-    const next = restoreReturnPath && me.kind === 'member' ? (safeReturnPath(location.query.get('next')) ?? saved) : null
-    navigate(me.kind === 'key' ? 'key' : (next ?? 'overview'), { replace: true })
+    const destination = next !== undefined && me.kind === 'member' ? (next ?? saved) : null
+    navigate(me.kind === 'key' ? 'key' : (destination ?? 'overview'), { replace: true })
   }
 }
 
@@ -161,9 +160,9 @@ function MethodList({ config, enrollment, onSignedIn, mode }: { config: AuthConf
 export function LoginPage() {
   const config = useAuthConfig()
   const location = useLocation()
-  const onSignedIn = useSignedIn(true)
   const errorCode = location.query.get('error')
   const next = safeReturnPath(location.query.get('next'))
+  const onSignedIn = useSignedIn(next)
   useEffect(() => {
     if (next) rememberReturnPath(next)
   }, [next])

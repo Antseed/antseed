@@ -1,7 +1,7 @@
 import { readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { readJsonIfExists, writeJsonAtomic } from './atomic-files.js'
-import { epochDirectory, epochVerifierRunManifests, listVerifierRunManifests, type VerifierRunManifestV1 } from './audit-artifacts.js'
+import { compareRunManifestCompletion, epochDirectory, epochVerifierRunManifests, listVerifierRunManifests, type VerifierRunManifestV1 } from './audit-artifacts.js'
 import { epochSubmissionRunId } from './epoch-plan.js'
 import { modelAuditsDirectory, type PreparedRowDecisionV1 } from './model-audit.js'
 
@@ -125,7 +125,7 @@ export async function unsentExpiredEpochs(evidenceDir: string, currentEpoch: big
     const epoch = epochValue.toString()
     const record = await readJsonIfExists<SubmittedRunsV1>(recordPath(evidenceDir, epoch)).catch(() => null)
     if (record?.unsentReportedAt) continue
-    epochManifests.sort((left, right) => (left.completedAt ?? '').localeCompare(right.completedAt ?? ''))
+    epochManifests.sort(compareRunManifestCompletion)
     const unsent = await reconcileEpochManifests(evidenceDir, epoch, epochManifests, record)
     if (unsent) results.push(unsent)
   }

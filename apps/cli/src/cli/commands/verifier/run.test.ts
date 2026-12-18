@@ -611,6 +611,21 @@ test('a scoped single-model run preserves another model\'s imminent confirmation
       }),
       false,
     )
+    // Even without --auditor, a manual run resolved to a different auditor must not replace watch's countdown.
+    assert.equal(
+      isFullConfirmationScan({
+        assigned: false, configuredModels, scannedModels: configuredModels, resumeRun: false, confirmEnabled: true,
+        auditorAddress: otherAuditor, monitoredAuditor,
+      }),
+      false,
+    )
+    assert.equal(
+      isFullConfirmationScan({
+        assigned: false, configuredModels, scannedModels: configuredModels, resumeRun: false, confirmEnabled: true,
+        auditorAddress: watchedAuditor.toLowerCase(), monitoredAuditor,
+      }),
+      true,
+    )
     await updateVerifierHealth(dir, (current) => ({
       epoch: epochHealth(current.epoch, { epoch: '7', endsAt: ENDS_AT, minConfirmationRemainingSec: 1_800, confirmationCheckedAt: NOW }, NOW),
     }), NOW)

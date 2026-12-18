@@ -7,7 +7,11 @@ import {
   alertGroupsFor, alertSettingsDraft, alertSettingsErrors, alertSettingsInput, destinationChanges, destinationReady, EMPTY_DESTINATION, newDestinationInput,
   verifierAttention, verifierStatusText,
 } from './alerts'
-import { ALERTS_VERIFIER_POLL_MS, ALERTS_VERIFIER_REDISCOVER_MS, alertsConfigQueryOptions, alertsRefetchInterval, isTerminalAlertsError } from './queries'
+import { canManageVerifierAlerts } from './nav'
+import {
+  ALERTS_VERIFIER_POLL_MS, ALERTS_VERIFIER_REDISCOVER_MS, alertDeliveriesQueryOptions, alertsConfigQueryOptions, alertsRefetchInterval,
+  isTerminalAlertsError,
+} from './queries'
 import { formatConsolePath, loginPathFor, parseLocation, safeReturnPath } from './router'
 
 describe('alert settings form', () => {
@@ -115,7 +119,7 @@ describe('verifier alerts', () => {
       ]
       let calls = 0
       const fetchAlerts = vi.fn(async () => responses[Math.min(calls++, responses.length - 1)]!)
-      const observer = new QueryObserver(client, alertsConfigQueryOptions('ws_default', true, fetchAlerts))
+      const observer = new QueryObserver(client, alertsConfigQueryOptions('ws_default', true, true, fetchAlerts))
       const unsubscribe = observer.subscribe(() => undefined)
       try {
         await vi.advanceTimersByTimeAsync(0)
@@ -137,7 +141,7 @@ describe('verifier alerts', () => {
 
       // Older gateway omitting verifierAvailable never schedules another poll.
       const legacyFetch = vi.fn(async () => base)
-      const legacy = new QueryObserver(client, alertsConfigQueryOptions('ws_legacy', true, legacyFetch))
+      const legacy = new QueryObserver(client, alertsConfigQueryOptions('ws_legacy', true, true, legacyFetch))
       const unsubLegacy = legacy.subscribe(() => undefined)
       try {
         await vi.advanceTimersByTimeAsync(0)
@@ -155,7 +159,7 @@ describe('verifier alerts', () => {
         if (outageCalls === 1) throw new ConsoleApiError(502, 'bad_gateway', 'temporary outage')
         return { ...base, verifierAvailable: true, verifier }
       })
-      const outageObserver = new QueryObserver(client, alertsConfigQueryOptions('ws_outage', true, outageFetch))
+      const outageObserver = new QueryObserver(client, alertsConfigQueryOptions('ws_outage', true, true, outageFetch))
       const unsubOutage = outageObserver.subscribe(() => undefined)
       try {
         await vi.advanceTimersByTimeAsync(0)
@@ -170,7 +174,7 @@ describe('verifier alerts', () => {
 
       // An initial 403 authorization error does not schedule background rediscovery polls.
       const forbiddenFetch = vi.fn(async () => { throw new ConsoleApiError(403, 'forbidden', 'denied') })
-      const forbiddenObserver = new QueryObserver(client, alertsConfigQueryOptions('ws_forbidden', true, forbiddenFetch))
+      const forbiddenObserver = new QueryObserver(client, alertsConfigQueryOptions('ws_forbidden', true, true, forbiddenFetch))
       const unsubForbidden = forbiddenObserver.subscribe(() => undefined)
       try {
         await vi.advanceTimersByTimeAsync(0)
@@ -188,7 +192,7 @@ describe('verifier alerts', () => {
         if (revokedCalls === 1) return { ...base, verifierAvailable: true, verifier }
         throw new ConsoleApiError(403, 'forbidden', 'access revoked')
       })
-      const revokedObserver = new QueryObserver(client, alertsConfigQueryOptions('ws_revoked', true, revokedFetch))
+      const revokedObserver = new QueryObserver(client, alertsConfigQueryOptions('ws_revoked', true, true, revokedFetch))
       const unsubRevoked = revokedObserver.subscribe(() => undefined)
       try {
         await vi.advanceTimersByTimeAsync(0)
@@ -260,12 +264,69 @@ describe('verifier alerts', () => {
     // An inaccessible workspace falls back to the remembered one.
     expect(pickWorkspace(me, 'ws_team', 'ws_other')?.id).toBe('ws_team')
 
-    // External URLs, protocol-relative paths, traversals and auth pages are rejected.
+    // External URLs, protocol-relative paths, raw/encoded traversals and auth pages are rejected.
     expect(safeReturnPath('https://evil.example/alerts')).toBeNull()
     expect(safeReturnPath('//evil.example/alerts')).toBeNull()
     expect(safeReturnPath('javascript:alert(1)')).toBeNull()
     expect(safeReturnPath('alerts/../settings')).toBeNull()
+    expect(safeReturnPath('alerts/%2e%2e/settings')).toBeNull()
+    expect(safeReturnPath('alerts/%2E%2E/settings')).toBeNull()
+    expect(safeReturnPath('alerts/%2e/settings')).toBeNull()
+    expect(safeReturnPath('alerts/%2e%2e')).toBeNull()
+    expect(safeReturnPath('alerts/%5csettings')).toBeNull()
     expect(safeReturnPath('login?next=alerts')).toBeNull()
     expect(safeReturnPath('\\evil')).toBeNull()
+  })
+
+  it('immediately hides cached verifier issues, destination status and deliveries when an org admin is demoted', () => {
+    const defaultWorkspace = { isDefault: true }
+    const orgAdmin = { orgRole: 'admin' as const, workspaceRole: 'admin' as const }
+    const wsAdmin = { orgRole: 'member' as const, workspaceRole: 'admin' as const }
+    expect(canManageVerifierAlerts(orgAdmin, defaultWorkspace)).toBe(true)
+    expect(canManageVerifierAlerts(wsAdmin, defaultWorkspace)).toBe(false)
+    expect(canManageVerifierAlerts(orgAdmin, { isDefault: false })).toBe(false)
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    try {
+      const privilegedConfig: AlertsConfig = {
+        settings: { lowBalance: null, topupTarget: null, limitWarnPercent: null, repeatMinutes: null },
+        destinations: [{
+          id: 'dest_1', kind: 'webhook', label: 'Ops', target: 'https://hooks.example.test/…', secretHint: null,
+          events: ['balance', 'verifier'], enabled: true, createdAt: 1, lastSentAt: 100, lastError: 'HTTP 502 verifier',
+        }],
+        emailAvailable: false,
+        verifierAvailable: true,
+        verifier: { ...verifier, issues: [issue('Verifier stopped')] },
+      }
+      const privilegedDeliveries = [{
+        id: 1, destinationId: 'dest_1', eventType: 'verifier.stopped', summary: 'Default: verifier stopped',
+        ok: false, error: 'HTTP 502 verifier', at: 100,
+      }]
+
+      // Org admin populates privileged alert config and delivery caches in the Default workspace.
+      const privilegedConfigOpts = alertsConfigQueryOptions('ws_default', true, true, async () => privilegedConfig)
+      const privilegedDeliveriesOpts = alertDeliveriesQueryOptions('ws_default', true, async () => privilegedDeliveries)
+      client.setQueryData(privilegedConfigOpts.queryKey, privilegedConfig)
+      client.setQueryData(privilegedDeliveriesOpts.queryKey, privilegedDeliveries)
+      expect(verifierAttention(client.getQueryData(privilegedConfigOpts.queryKey))).toBe('Verifier stopped')
+
+      // Viewer is demoted to Default workspace admin without changing workspaces.
+      // Before any refetch completes, all three surfaces (sidebar, Alerts page config/destinations, deliveries)
+      // must hide the privileged cached verifier data.
+      const canManageAfterDemotion = canManageVerifierAlerts(wsAdmin, defaultWorkspace)
+      expect(canManageAfterDemotion).toBe(false)
+
+      const pendingConfig = new Promise<AlertsConfig>(() => undefined)
+      const pendingDeliveries = new Promise<typeof privilegedDeliveries>(() => undefined)
+      const restrictedConfigObs = new QueryObserver(client, alertsConfigQueryOptions('ws_default', canManageAfterDemotion, true, () => pendingConfig))
+      const restrictedDeliveriesObs = new QueryObserver(client, alertDeliveriesQueryOptions('ws_default', canManageAfterDemotion, () => pendingDeliveries))
+
+      const sidebarAttention = canManageAfterDemotion ? verifierAttention(restrictedConfigObs.getCurrentResult().data) : null
+      expect(sidebarAttention).toBeNull()
+      expect(restrictedConfigObs.getCurrentResult().data).toBeUndefined()
+      expect(restrictedDeliveriesObs.getCurrentResult().data).toBeUndefined()
+    } finally {
+      client.clear()
+    }
   })
 })

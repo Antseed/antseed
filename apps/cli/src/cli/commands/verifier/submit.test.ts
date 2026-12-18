@@ -11,7 +11,9 @@ import type { ModelAuditedEvent } from '@antseed/node/payments'
 import { epochHealth, readVerifierHealth, recordSubmitHealth, updateVerifierHealth, type SubmitReport } from '../../../verifier/health.js'
 import { checkVerifier } from '../../../gateway/alerts/verifier.js'
 import {
-  applySendTallyToReport, earlierAttemptToCheck, everythingOnChain, ownEpochSubmissions, readLiveConfirmationDeadline, readSubmitGasTelemetry, sameSellerResults, sendModelAudits, standingSubmissions, unsubmittedModelsFor, warnUnsentPreviousEpoch, withLedgerKey,
+  applySendTallyToReport, canUpdateMonitoredConfirmationDeadline, earlierAttemptToCheck, everythingOnChain, ownEpochSubmissions,
+  readLiveConfirmationDeadline, readSubmitGasTelemetry, recheckStuckSubmitOnIdle, recordSubmitCatch, sameSellerResults, sendModelAudits,
+  standingSubmissions, SubmissionCancelledError, unsubmittedModelsFor, warnUnsentPreviousEpoch, withLedgerKey,
   type SendLoopDeps,
 } from './submit.js'
 
@@ -641,7 +643,7 @@ test('warnUnsentPreviousEpoch detects and preserves missed results after skippin
       version: 1, kind: 'antseed-verifier-run-manifest', runId: runB, state: 'completed', epoch: '5', epochSource: 'onchain',
       startedAt: '2026-10-30T10:00:00.000Z', completedAt: '2026-10-30T10:05:00.000Z', models: [], modelOrder: [],
     }))
-    const failedPersist = await warnUnsentPreviousEpoch(dir, 6n, () => undefined, async () => false)
+    const failedPersist = await warnUnsentPreviousEpoch(dir, 6n, () => undefined, async () => null)
     assert.equal(failedPersist?.epoch, '5')
     const retried = await warnUnsentPreviousEpoch(dir, 6n, () => undefined)
     assert.equal(retried?.epoch, '5', 'still unreported after a failed health write, so the next submit alerts it')
@@ -700,5 +702,153 @@ test('readSubmitGasTelemetry never creates a buyer identity key and skips --dry-
     )
   } finally {
     await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('declining the interactive submit prompt preserves previous submit health without opening or resolving incidents', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-cancel-'))
+  try {
+    // Previously healthy -> cancel must not raise verifier.submit_failed.
+    await recordSubmitHealth(dir, { errors: [] }, 10)
+    const cancelFromHealthy: SubmitReport = { errors: [] }
+    recordSubmitCatch(cancelFromHealthy, new SubmissionCancelledError())
+    assert.equal(cancelFromHealthy.skipped, true)
+    await recordSubmitHealth(dir, cancelFromHealthy, 20)
+    const afterHealthyCancel = checkVerifier({ health: (await readVerifierHealth(dir))!, watchAlive: true }, 30)
+    assert.deepEqual(afterHealthyCancel.issues, [])
+
+    // Previously failed -> cancel must not clear or recover verifier.submit_failed.
+    await recordSubmitHealth(dir, { errors: [new Error('rpc broke')] }, 40)
+    const cancelFromFailed: SubmitReport = { errors: [] }
+    recordSubmitCatch(cancelFromFailed, new SubmissionCancelledError())
+    await recordSubmitHealth(dir, cancelFromFailed, 50)
+    const afterFailedCancel = checkVerifier({ health: (await readVerifierHealth(dir))!, watchAlive: true }, 60)
+    assert.deepEqual(afterFailedCancel.issues.map((issue) => issue.type), ['verifier.submit_failed'])
+    assert.deepEqual(afterFailedCancel.recovered, [])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('gas_out classification applies only to transaction errors, never to publication billing errors', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-stage-'))
+  try {
+    // Pinata upload billing error containing "insufficient funds" -> submit_failed, never gas_out.
+    const pubLoop = sendLoop()
+    pubLoop.deps.publish = async () => { throw new Error('Pinata upload failed with HTTP 402: insufficient funds') }
+    const pubItems = [{ audit: sendable('0x10'), previous: null }]
+    const pubTally = await sendModelAudits(pubItems, pubLoop.ledger, pubLoop.deps)
+    assert.equal(pubTally.failures[0]!.stage, 'publish')
+    const pubReport: SubmitReport = { errors: [] }
+    applySendTallyToReport(pubReport, pubTally, pubItems, pubLoop.ledger, [], 'antseed verifier submit')
+    await recordSubmitHealth(dir, pubReport, 100)
+    const pubHealth = (await readVerifierHealth(dir))!
+    assert.equal(pubHealth.submit!.kind, 'failed')
+    assert.deepEqual(
+      checkVerifier({ health: pubHealth, watchAlive: true }, 110).issues.map((issue) => issue.type),
+      ['verifier.submit_failed'],
+    )
+
+    // Transaction send error containing "insufficient funds" -> gas_out.
+    const txLoop = sendLoop()
+    txLoop.deps.submit = async () => { throw new Error('insufficient funds for gas * price + value') }
+    const txItems = [{ audit: sendable('0x20'), previous: null }]
+    const txTally = await sendModelAudits(txItems, txLoop.ledger, txLoop.deps)
+    assert.equal(txTally.failures[0]!.stage, 'transaction')
+    const txReport: SubmitReport = { errors: [] }
+    applySendTallyToReport(txReport, txTally, txItems, txLoop.ledger, [], 'antseed verifier submit')
+    await recordSubmitHealth(dir, txReport, 200)
+    const txHealth = (await readVerifierHealth(dir))!
+    assert.equal(txHealth.submit!.kind, 'gas_out')
+    assert.deepEqual(
+      checkVerifier({ health: txHealth, watchAlive: true }, 210).issues.map((issue) => issue.type),
+      ['verifier.gas_out'],
+    )
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('alternate-keystore submits do not overwrite the monitored watch auditor\'s confirmation deadline', () => {
+  const watched = '0x00000000000000000000000000000000000000Aa'
+  const other = '0x00000000000000000000000000000000000000bB'
+  assert.equal(canUpdateMonitoredConfirmationDeadline({ auditor: watched.toLowerCase(), explicitOverride: true, monitoredAuditor: watched }), true)
+  assert.equal(canUpdateMonitoredConfirmationDeadline({ auditor: other, explicitOverride: true, monitoredAuditor: watched }), false)
+  assert.equal(canUpdateMonitoredConfirmationDeadline({ auditor: other, explicitOverride: false, monitoredAuditor: watched }), false)
+  assert.equal(canUpdateMonitoredConfirmationDeadline({ auditor: other, explicitOverride: true, monitoredAuditor: null }), false)
+  assert.equal(canUpdateMonitoredConfirmationDeadline({ auditor: watched, explicitOverride: false, monitoredAuditor: null }), true)
+})
+
+test('idle submit ticks recheck a known stuck transaction and clear it once the wallet has zero pending', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-idle-stuck-'))
+  const auditor = '0x00000000000000000000000000000000000000Aa'
+  try {
+    await recordSubmitHealth(dir, { errors: [], auditorAddress: auditor, pendingTxCount: 1 }, 10)
+    await recordSubmitHealth(dir, { errors: [], auditorAddress: auditor, pendingTxCount: 1 }, 20)
+    assert.equal((await readVerifierHealth(dir))!.submit!.kind, 'stuck_tx')
+    assert.equal((await readVerifierHealth(dir))!.submit!.consecutiveStuckTicks, 2)
+
+    // Unreadable nonce on idle tick keeps stuck_tx open.
+    const unreadable: SubmitReport = { errors: [], idle: true, unsubmittedModels: [] }
+    await recheckStuckSubmitOnIdle({
+      health: await readVerifierHealth(dir), report: unreadable, config: undefined, dataDir: dir,
+      checkPending: async () => null,
+    })
+    await recordSubmitHealth(dir, unreadable, 30)
+    assert.equal((await readVerifierHealth(dir))!.submit!.kind, 'stuck_tx')
+
+    // Still pending keeps stuck_tx open.
+    const stillPending: SubmitReport = { errors: [], idle: true, unsubmittedModels: [] }
+    await recheckStuckSubmitOnIdle({
+      health: await readVerifierHealth(dir), report: stillPending, config: undefined, dataDir: dir,
+      checkPending: async () => 1,
+    })
+    await recordSubmitHealth(dir, stillPending, 40)
+    assert.equal((await readVerifierHealth(dir))!.submit!.kind, 'stuck_tx')
+    assert.equal((await readVerifierHealth(dir))!.submit!.consecutiveStuckTicks, 3)
+
+    // Confirmed zero pending clears stuck_tx and triggers verifier.submit_ok recovery.
+    const cleared: SubmitReport = { errors: [], idle: true, unsubmittedModels: [] }
+    await recheckStuckSubmitOnIdle({
+      health: await readVerifierHealth(dir), report: cleared, config: undefined, dataDir: dir,
+      checkPending: async (addr) => { assert.equal(addr, auditor); return 0 },
+    })
+    assert.equal(cleared.stuckCleared, true)
+    await recordSubmitHealth(dir, cleared, 50)
+    const afterClear = (await readVerifierHealth(dir))!
+    assert.equal(afterClear.submit!.ok, true)
+    assert.equal(afterClear.submit!.kind, 'ok')
+    assert.deepEqual(
+      checkVerifier({ health: afterClear, watchAlive: true }, 60).recovered.map((entry) => entry.type),
+      ['verifier.submit_ok'],
+    )
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('warnUnsentPreviousEpoch retains batches larger than 16 and only marks retained epochs reported', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-many-unsent-'))
+  try {
+    await mkdir(join(dir, 'runs'), { recursive: true })
+    for (let epoch = 1; epoch <= 20; epoch += 1) {
+      const runId = `0x${epoch.toString(16).padStart(64, '0')}`
+      await writeFile(join(dir, 'runs', `${runId}.json`), JSON.stringify({
+        version: 1, kind: 'antseed-verifier-run-manifest', runId, state: 'completed', epoch: String(epoch), epochSource: 'onchain',
+        startedAt: '2026-10-01T00:00:00.000Z', completedAt: '2026-10-01T00:05:00.000Z', models: [], modelOrder: [],
+      }))
+    }
+
+    // If a persistence handler only retains epoch 20, epochs 1..19 stay unreported for the next submit.
+    await warnUnsentPreviousEpoch(dir, 21n, () => undefined, async () => new Set(['20']))
+    const afterPartial = await warnUnsentPreviousEpoch(dir, 21n, () => undefined)
+    assert.equal(afterPartial?.epoch, '19', 'epochs omitted from persisted set were not marked reported')
+    const retained = (await readVerifierHealth(dir))!.unsentEpochs ?? []
+    assert.equal(retained.length, 19, 'all 19 remaining expired epochs are retained without dropping the oldest')
+    assert.equal(retained[0]!.epoch, '19')
+    assert.equal(retained.at(-1)!.epoch, '1')
+    assert.equal(await warnUnsentPreviousEpoch(dir, 21n, () => undefined), null, 'all retained epochs are now marked reported')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
   }
 })

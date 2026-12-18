@@ -10,7 +10,7 @@ import { api } from '../api'
 import { useConsole } from '../app/context'
 import { verifierAttention } from './alerts'
 import { withdrawableSummary } from './channels'
-import { isOrgAdmin, isWorkspaceAdmin } from './nav'
+import { canManageVerifierAlerts, isWorkspaceAdmin } from './nav'
 import { lacksOperator, useWorkspaceOperators } from './operator'
 import { qk, useAlertsConfig } from './queries'
 
@@ -54,6 +54,7 @@ export function useWalletAttention(): WalletAttention {
 /** Why the Alerts nav item gets a dot, or null. */
 export function useVerifierAttention(): string | null {
   const { workspace, viewer } = useConsole()
-  const config = useAlertsConfig(workspace.id, workspace.isDefault && isOrgAdmin(viewer))
-  return verifierAttention(config.data, config.error)
+  const canManage = canManageVerifierAlerts(viewer, workspace)
+  const config = useAlertsConfig(workspace.id, canManage, canManage)
+  return canManage ? verifierAttention(config.data, config.error) : null
 }

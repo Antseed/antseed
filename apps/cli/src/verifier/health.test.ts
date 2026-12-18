@@ -248,8 +248,16 @@ test('submits: gas, stuck transactions, RPC errors and other failures', async ()
   await recordSubmitHealth(dir, { errors: [new Error('PINATA_JWT is required')], auditorAddress: '0xauditor', ethBalanceWei: 5n })
   assert.deepEqual([(await submit()).kind, (await submit()).message, (await submit()).ethBalanceWei], ['failed', 'PINATA_JWT is required', '5'])
 
-  // Out of gas outranks another model's failure.
+  // Out of gas outranks another model's failure, but only for transaction errors (never upload billing text).
+  await recordSubmitHealth(dir, {
+    errors: [{ stage: 'publish', error: coded('Pinata upload failed with HTTP 402: insufficient funds', 'INSUFFICIENT_FUNDS') }],
+  })
+  assert.equal((await submit()).kind, 'failed')
+  await recordSubmitHealth(dir, { errors: [new Error('insufficient funds on billing account')] })
+  assert.equal((await submit()).kind, 'failed')
   await recordSubmitHealth(dir, { errors: [new Error('x'), coded('cannot pay', 'INSUFFICIENT_FUNDS')] })
+  assert.equal((await submit()).kind, 'gas_out')
+  await recordSubmitHealth(dir, { errors: [{ stage: 'transaction', error: new Error('insufficient funds for gas * price + value') }] })
   assert.equal((await submit()).kind, 'gas_out')
 
   await recordSubmitHealth(dir, { errors: [], pendingTxCount: 2 })
