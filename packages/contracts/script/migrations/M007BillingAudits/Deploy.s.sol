@@ -14,10 +14,10 @@ import { AntseedBillingAudits } from "../../../verification/modules/AntseedBilli
 ///         N   `AntseedEpochBoundaries(emissionsGate, blockhashStore)`
 ///         N+1 `AntseedBillingAudits(auditorRegistry, verificationRegistry, rewards, sellerPools, identityRegistry, owner)`
 ///         then, in the same broadcast, the wiring: billing allowed to credit the one shared rewards pool M005
-///         started, then billing in slot 3 of the verification registry, and the optional auditor roles.
+///         started, then billing in slot 2 of the verification registry, and the optional auditor roles.
 ///         Every setting is logged as set, in place or kept. Nothing M005 deployed or wired is changed.
 ///         Resumable with the ORIGINAL N: deploys whose predicted address has code are skipped, and a
-///         nonce just past an earlier M007 deployment is refused. Filling slot 3 is the commit point: billing
+///         nonce just past an earlier M007 deployment is refused. Filling slot 2 is the commit point: billing
 ///         is allowed on the rewards contract only while the slot is still empty, right before it is set, so
 ///         an interrupted broadcast finishes both on resume, and a re-run after the slot is set never allows
 ///         again an audit the owner stopped. Roles are only added while the auditor registry's
@@ -32,7 +32,7 @@ contract M007DeployBillingAudits is Script {
     ///         the wiring a broadcast sends after them.
     uint256 public constant EARLIER_DEPLOYMENT_LOOKBACK = 64;
 
-    uint8 public constant BILLING_SLOT = 3;
+    uint8 public constant BILLING_SLOT = 2;
 
     struct Config {
         uint256 chainId;
@@ -218,7 +218,7 @@ contract M007DeployBillingAudits is Script {
         require(
             AntseedVerificationRegistry(config.verificationRegistry).moduleSlot(BILLING_SLOT).module
                 == address(d.billing),
-            "M007: slot 3 holds another module"
+            "M007: slot 2 holds another module"
         );
     }
 
@@ -273,7 +273,7 @@ contract M007DeployBillingAudits is Script {
     function _validateFirstWiring(Config memory config) private view {
         require(
             AntseedVerificationRegistry(config.verificationRegistry).moduleSlot(BILLING_SLOT).module == address(0),
-            "M007: slot 3 already holds a module"
+            "M007: slot 2 already holds a module"
         );
     }
 
@@ -346,7 +346,7 @@ contract M007DeployBillingAudits is Script {
         AntseedVerificationRegistry.ModuleSlot memory s = registry.moduleSlot(BILLING_SLOT);
         console2.log(
             string.concat(
-                "M007 slot 3 billing: ",
+                "M007 slot 2 billing: ",
                 action,
                 "; enabled=",
                 vm.toString(s.enabled),

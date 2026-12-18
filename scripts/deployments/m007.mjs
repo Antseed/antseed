@@ -24,7 +24,7 @@ import { verificationOwner } from './m003.mjs';
  */
 export const RELEASE = '007-billing-audits';
 export const POLICY_NOTE = 'M007 deploys the epoch boundaries and the billing audits module and wires what the verification '
-  + 'owner can wire alone: billing as an audit of the shared rewards pool, then in module slot 3, where it may cut both sides '
+  + 'owner can wire alone: billing as an audit of the shared rewards pool, then in module slot 2, where it may cut both sides '
   + 'and cancel bonuses but never gives one. Billing verdicts change points as soon as the verification registry\'s policy is '
   + 'active.';
 const ZERO = '0x0000000000000000000000000000000000000000';
@@ -32,7 +32,7 @@ const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const TARGET = 'script/migrations/M007BillingAudits/Deploy.s.sol:M007DeployBillingAudits';
 const BASE_MAINNET = 8453;
 /** Billing's module slot in the verification registry. */
-const BILLING_SLOT = 3;
+const BILLING_SLOT = 2;
 /** `AntseedAuditorRegistry.ROLE_BILLING`. */
 const ROLE_BILLING = 1 << 4;
 
@@ -253,7 +253,7 @@ function revokedSinceFirstRun(rpcUrl, checkpoint, read = call) {
 }
 
 /**
- * Billing holds slot 3, the commit point of the script (it is made a rewards audit before), and the auditors
+ * Billing holds slot 2, the commit point of the script (it is made a rewards audit before), and the auditors
  * requested at the first run hold the billing role. A revocation on the auditor registry since the first run counts
  * as wired: the script then grants none. Until then the deployment stays `'ready'`, so an interrupted broadcast
  * resumes instead of activating early. Only asked until the release is recorded in history (`observe`).
@@ -421,8 +421,8 @@ const deployPhase = {
           before: context.canonical.contracts[key]?.address ?? 'not deployed',
           after: checkpoint[field],
         }])),
-        'verificationRegistry.slots': { before: 'slot 3 empty', after: 'billing in slot 3 (an empty slot only)' },
-        'verificationRewards.audits': { before: 'without billing', after: 'billing credits the shared pool (before slot 3 is set only)' },
+        'verificationRegistry.slots': { before: 'slot 2 empty', after: 'billing in slot 2 (an empty slot only)' },
+        'verificationRewards.audits': { before: 'without billing', after: 'billing credits the shared pool (before slot 2 is set only)' },
         'auditorRegistry.roles': {
           before: 'unchanged',
           after: plannedRoles(observation.deployment),

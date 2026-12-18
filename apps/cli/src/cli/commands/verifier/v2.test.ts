@@ -117,7 +117,7 @@ test('v2-status shows the billing audits and the epoch boundaries only where the
     },
     registry: {
       currentEpoch: async () => 12n, policyActive: async () => true,
-      moduleSlotPlusOne: async (module: string) => (module === kbf ? 1 : 4),
+      moduleSlotPlusOne: async (module: string) => (module === kbf ? 1 : 3),
       moduleSlot: async (slot: number) => ({
         enabled: true, canRevokeBonuses: true, minSellerCapBps: 0, minBuyerCapBps: 0, maxSellerBonusBps: slot === 0 ? 2_000 : 0, maxBuyerBonusBps: slot === 0 ? 2_000 : 0,
       }),
@@ -141,7 +141,7 @@ test('v2-status shows the billing audits and the epoch boundaries only where the
   assert.ok(text.startsWith(core), 'the core lines stay as they are')
   assert.match(text, new RegExp(`Epoch boundaries ${boundaries}: epoch 12's first block is not recorded yet`))
   assert.match(text, new RegExp(`Billing audits ${billing}: this auditor does not hold the billing role; billing stopped`))
-  assert.match(text, /billing slot 3: enabled; .*highest bonus seller 0%, buyer 0%; can revoke bonuses/)
+  assert.match(text, /billing slot 2: enabled; .*highest bonus seller 0%, buyer 0%; can revoke bonuses/)
   assert.match(text, /reports needed CLEAN 1, FAULT 2 per check, UNDETERMINED 1, to replace a FAULT 2; a verdict holds 2 epoch\(s\)/)
   const bits = lines.filter((line) => /^ {2}bit \d/.test(line) && /OVERBILL|CACHE|OVERCHARGE|TOKENIZER/.test(line))
   assert.deepEqual(bits.map((line) => /^ {2}bit (\d) (\w+): ([^(]+?) \(/.exec(line)?.slice(1)), [

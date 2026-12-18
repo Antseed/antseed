@@ -3374,7 +3374,7 @@ test('M007 binds the deploy environment to the first run\'s settings', () => {
   assert.match(planned({ checkpoint, grantsSkipped: true }), /^unchanged: a role was revoked since the first run/);
 });
 
-test('M007 is active only once billing holds slot 3 and the asked auditors hold the billing role', () => {
+test('M007 is active only once billing holds slot 2 and the asked auditors hold the billing role', () => {
   const billing = M007_ADDRESSES.billingAuditsAddress;
   const complete = { module: billing, revocationNonce: 0, roles: [17, 16] };
   const reader = (state) => (_rpcUrl, address, signature, args = []) => {
@@ -3382,7 +3382,7 @@ test('M007 is active only once billing holds slot 3 and the asked auditors hold 
     if (address === auditorRegistry && signature === 'revocationNonce()(uint256)') return String(state.revocationNonce);
     if (address === auditorRegistry && signature === 'roles(address)(uint32)') return String(state.roles[M007_AUDITORS.indexOf(args[0])]);
     if (address === verificationRegistry && signature === 'moduleSlot(uint8)((address,bool,uint16,uint16,uint16,uint16,bool))') {
-      assert.deepEqual(args, ['3']);
+      assert.deepEqual(args, ['2']);
       return `(${state.module}, true, 0, 0, 0, 0, true)`;
     }
     assert.fail(`unexpected read ${address} ${signature}`);
@@ -3392,7 +3392,7 @@ test('M007 is active only once billing holds slot 3 and the asked auditors hold 
   // By default: the slot alone, which the script sets last.
   assert.equal(isWired({}, {}), true);
   assert.equal(isWired({}, { module: M004_ZERO }), false, 'stopped before the slot');
-  assert.equal(isWired({}, { module: ADDRESS.ants }), false, 'another module in slot 3');
+  assert.equal(isWired({}, { module: ADDRESS.ants }), false, 'another module in slot 2');
   assert.equal(isWired({}, { module: 'garbage' }), false, 'an unreadable slot');
 
   const asked = { auditors: M007_AUDITORS };

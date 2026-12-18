@@ -61,7 +61,7 @@ const BILLING_MODEL_AUDITED = 'event BillingModelAudited(bytes32 indexed modelHa
 const CREDITS_RECORDED = 'event CreditsRecorded(address indexed audit, uint256 indexed auditedEpoch, address indexed recipient, uint256 requested, uint256 credited)'
 const INPUT_OVERBILL = billingFlag(BILLING_CHECK.INPUT_OVERBILL)
 /** The registry slot the migration gives the billing audits. */
-const BILLING_SLOT = 3
+const BILLING_SLOT = 2
 
 interface CommandResult {
   status: number
@@ -232,7 +232,7 @@ async function deployContract(provider: JsonRpcProvider, name: string, ...args: 
 }
 
 /**
- * Adds the epoch boundaries and the billing audits to the chain as the migration does: billing in slot 3, where it can
+ * Adds the epoch boundaries and the billing audits to the chain as the migration does: billing in slot 2, where it can
  * cut both sides to 0 and cancel every bonus but gives none, and credits the same rewards pool as KBF V2.
  * Every auditor gets the billing role, and fresh data dirs whose config names the two contracts.
  */
@@ -550,7 +550,7 @@ async function billingFaultScenario(world: ModulesWorld): Promise<void> {
   const [honest, overbilling] = sellers as [World['sellers'][number], World['sellers'][number]]
   const status = runCli(world, first, ['v2-status'])
   assert.equal(status.status, 0, status.output)
-  assert.match(status.output, /billing slot 3: enabled; .*highest bonus seller 0%, buyer 0%; can revoke bonuses/)
+  assert.match(status.output, /billing slot 2: enabled; .*highest bonus seller 0%, buyer 0%; can revoke bonuses/)
   assert.match(status.output, /this auditor holds the billing role/)
   assert.match(status.output, /reports needed CLEAN 1, FAULT 2 per check/)
   assert.match(status.output, /bit 0 INPUT_OVERBILL: 10%/)

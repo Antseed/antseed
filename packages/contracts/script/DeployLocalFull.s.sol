@@ -329,7 +329,7 @@ contract DeployLocalFull is Script {
 
     /**
      * @notice M007 (script/migrations/M007BillingAudits/README.md) on top of a local M005, not part of run():
-     *         epoch boundaries, and billing audits in slot 3, allowed to credit the shared rewards pool. The
+     *         epoch boundaries, and billing audits in slot 2, allowed to credit the shared rewards pool. The
      *         core's other addresses are read from the verification registry and the KBF module in slot 0.
      *
      * Env: DEPLOYER_PRIVATE_KEY (optional; must own the V2 core), VERIFICATION_REGISTRY (V2),

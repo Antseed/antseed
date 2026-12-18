@@ -32,7 +32,7 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
     uint256 private constant NOW_EPOCH = 10;
     uint256 private constant AGENT = 7;
     uint8 private constant KBF_SLOT = 0;
-    uint8 private constant BILLING_SLOT = 3;
+    uint8 private constant BILLING_SLOT = 2;
     uint8 private constant MOCK_SLOT = 7;
     bytes32 private constant KBF_MODEL = keccak256("example-kbf-model");
     bytes32 private constant BILLED_MODEL = keccak256("example-billed-model");
@@ -214,7 +214,7 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         _assertSettles(9_600, "revoked again at once");
     }
 
-    // ── KBF (slot 0) with billing audits (slot 3) ────────────────────
+    // ── KBF (slot 0) with billing audits (slot 2) ────────────────────
 
     /// @dev A confirmed billing fault cuts the seller and the buyer alike and cancels KBF's SAME bonus,
     ///      because billing's slot may revoke bonuses; one report alone changes nothing.

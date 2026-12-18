@@ -83,10 +83,10 @@ contract M007BillingAuditsTest is Test {
     }
 
     function _assertSlot(address billing) private view {
-        AntseedVerificationRegistry.ModuleSlot memory s = verificationRegistry.moduleSlot(3);
+        AntseedVerificationRegistry.ModuleSlot memory s = verificationRegistry.moduleSlot(2);
         assertEq(s.module, billing, "slot module");
-        assertEq(verificationRegistry.moduleSlotPlusOne(billing), 4);
-        assertEq(verificationRegistry.enabledSlotsMask(), 1 | (1 << 3), "KBF and billing");
+        assertEq(verificationRegistry.moduleSlotPlusOne(billing), 3);
+        assertEq(verificationRegistry.enabledSlotsMask(), 1 | (1 << 2), "KBF and billing");
         assertTrue(s.enabled);
         assertTrue(s.canRevokeBonuses, "a billing fault cancels every bonus");
         assertEq(s.minSellerCapBps, 0);
@@ -182,7 +182,7 @@ contract M007BillingAuditsTest is Test {
         assertEq(rewards.epochTotalCredits(EPOCH), 1);
     }
 
-    /// @dev Once slot 3 holds billing, a re-run never allows again an audit the owner stopped.
+    /// @dev Once slot 2 holds billing, a re-run never allows again an audit the owner stopped.
     function test_rerunNeverReallowsAStoppedAudit() public {
         M007DeployBillingAudits.Config memory settings = config();
         address billing = address(script.runWith(settings).billing);
@@ -287,7 +287,7 @@ contract M007BillingAuditsTest is Test {
                 );
             }
             if (done > 2) rewards.setAudit(address(billing), true);
-            if (done > 3) verificationRegistry.setModule(3, address(billing), script.guardrails());
+            if (done > 3) verificationRegistry.setModule(2, address(billing), script.guardrails());
             if (done > 4) auditorRegistry.setAuditorRoles(auditor, billingRole);
             vm.stopPrank();
 
@@ -312,23 +312,23 @@ contract M007BillingAuditsTest is Test {
         g.canRevokeBonuses = false;
         g.minBuyerCapBps = 5_000;
         vm.prank(owner);
-        verificationRegistry.setModule(3, billing, g);
+        verificationRegistry.setModule(2, billing, g);
         uint64 nonce = vm.getNonce(owner);
 
         script.runWith(settings);
         assertEq(vm.getNonce(owner), nonce, "nothing is sent");
-        assertFalse(verificationRegistry.moduleSlot(3).canRevokeBonuses);
-        assertEq(verificationRegistry.moduleSlot(3).minBuyerCapBps, 5_000);
+        assertFalse(verificationRegistry.moduleSlot(2).canRevokeBonuses);
+        assertEq(verificationRegistry.moduleSlot(2).minBuyerCapBps, 5_000);
 
         address other = address(new MockVerificationModule());
         vm.startPrank(owner);
-        verificationRegistry.removeModule(3);
-        verificationRegistry.setModule(3, other, g);
+        verificationRegistry.removeModule(2);
+        verificationRegistry.setModule(2, other, g);
         vm.stopPrank();
         nonce = vm.getNonce(owner);
-        vm.expectRevert("M007: slot 3 holds another module");
+        vm.expectRevert("M007: slot 2 holds another module");
         script.runWith(settings);
-        assertEq(verificationRegistry.moduleSlot(3).module, other, "another module is never replaced");
+        assertEq(verificationRegistry.moduleSlot(2).module, other, "another module is never replaced");
         assertEq(vm.getNonce(owner), nonce, "and nothing is sent");
     }
 
@@ -435,9 +435,9 @@ contract M007BillingAuditsTest is Test {
         address other = address(new MockVerificationModule());
         AntseedVerificationRegistry.ModuleGuardrails memory g = script.guardrails();
         vm.prank(owner);
-        verificationRegistry.setModule(3, other, g);
+        verificationRegistry.setModule(2, other, g);
         M007DeployBillingAudits.Config memory settings = config();
-        vm.expectRevert("M007: slot 3 already holds a module");
+        vm.expectRevert("M007: slot 2 already holds a module");
         script.runWith(settings);
         assertEq(vm.getNonce(owner), settings.deploymentNonce);
     }
