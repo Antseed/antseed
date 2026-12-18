@@ -10,9 +10,13 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fakeCodexScript } from './fixtures/fake-codex.test.js';
 import { parse, parseDocument } from 'yaml';
 
-import { finishConfigPatch, removeConfigPatch, writeConfigPatch, type ConfigPatchDef, type ConfigPatchModel, type ConfigPatchTarget, type WrittenModels } from './config-patch.js';
+import {
+  finishConfigPatch, finishConfigPatchWithCapabilities, removeConfigPatch, writeConfigPatch, writeConfigPatchWithCapabilities,
+  type ConfigPatchDef, type ConfigPatchModel, type ConfigPatchTarget, type ModelCapabilities, type WrittenModels,
+} from './config-patch.js';
 
 const KEY = 'antseed_test_0123456789';
 const A = { id: 'model-a', label: 'Model A' };
@@ -35,49 +39,29 @@ async function withDir(fn: (dir: string) => Promise<void>): Promise<void> {
 const readJson = async (file: string): Promise<Record<string, any>> => JSON.parse(await readFile(file, 'utf8'));
 const readYaml = async (file: string): Promise<Record<string, any>> => (parse(await readFile(file, 'utf8')) ?? {}) as Record<string, any>;
 
-/** What a config says about a model's limits and image input; each app keeps only some of these. */
-type Caps = { context?: number; output?: number; images?: boolean };
-
 /** One writer: its patch, and how to read (and, as the user would in the app, change) its list and selection. */
 type Writer = {
   name: string;
   patch: (dir: string) => ConfigPatchDef;
-  /** The model ids the config lists; null for a tool that keeps no list. */
-  listed: (dir: string) => Promise<string[] | null>;
-  /** Each listed model's capabilities as the config writes them, read from the same list as `listed`. */
-  caps?: (dir: string) => Promise<Array<[string, Caps]>>;
+  /** Each model and the capabilities the config states, or null if the tool keeps no list. */
+  readModels: (dir: string) => Promise<ModelEntry[] | null>;
   /** Every selection the config holds (Crush has two). */
   selected: (dir: string) => Promise<unknown[]>;
   select: (dir: string, id: string) => Promise<void>;
 };
 
-/** A listing writer's models in config order, as [id, entry] pairs: one traversal for `listed` and `caps`. */
-type ModelReader<T> = (dir: string) => Promise<Array<[string, T]>>;
-const ids = <T>(read: ModelReader<T>) => async (dir: string): Promise<string[]> => (await read(dir)).map(([id]) => id);
-const capsOf = <T>(read: ModelReader<T>, project: (model: T, id: string) => Caps) =>
-  async (dir: string): Promise<Array<[string, Caps]>> => (await read(dir)).map(([id, model]) => [id, project(model, id)]);
-
+type ModelEntry = [string, Partial<ModelCapabilities>];
 type OpencodeModel = { attachment: boolean; modalities: { input: string[] }; limit: { context: number; output: number } };
-const readOpencodeModels: ModelReader<OpencodeModel> = async (dir) =>
-  Object.entries((await readJson(path.join(dir, 'opencode.json')))['provider']['antseed']['models'] as Record<string, OpencodeModel>);
 type DroidModel = { model: string; maxOutputTokens: number };
-const readDroidModels: ModelReader<DroidModel> = async (dir) =>
-  (((await readJson(path.join(dir, 'droid.json')))['customModels'] ?? []) as DroidModel[]).map((entry) => [entry.model, entry]);
 type PiModel = { id: string; contextWindow: number; maxTokens: number };
-const readPiModels: ModelReader<PiModel> = async (dir) =>
-  ((await readJson(path.join(dir, 'models.json')))['providers']['antseed']['models'] as PiModel[]).map((model) => [model.id, model]);
 type CrushModel = { id: string; context_window: number; default_max_tokens: number };
-const readCrushModels: ModelReader<CrushModel> = async (dir) =>
-  ((await readJson(path.join(dir, 'crush.json')))['providers']['antseed']['models'] as CrushModel[]).map((model) => [model.id, model]);
 type GooseModel = { name: string; context_limit: number };
-const readGooseModels: ModelReader<GooseModel> = async (dir) =>
-  ((await readJson(path.join(dir, 'custom_providers', 'custom_antseed.json')))['models'] as GooseModel[]).map((model) => [model.name, model]);
 type HermesModel = { context_length: number };
-const readHermesModels: ModelReader<HermesModel> = async (dir) =>
-  Object.entries((await readYaml(path.join(dir, 'hermes.yaml')))['providers']['antseed']['models'] as Record<string, HermesModel>);
 type ZedModel = { name: string; max_tokens: number };
-const readZedModels: ModelReader<ZedModel> = async (dir) =>
-  ((await readJson(path.join(dir, 'zed.json')))['language_models']['openai_compatible']['Antseed']['available_models'] as ZedModel[]).map((model) => [model.name, model]);
+
+async function listedIds(writer: Writer, dir: string): Promise<string[] | undefined> {
+  return (await writer.readModels(dir))?.map(([id]) => id);
+}
 
 async function editJson(file: string, edit: (config: Record<string, any>) => void): Promise<void> {
   const config = await readJson(file);
@@ -89,20 +73,23 @@ const WRITERS: Writer[] = [
   {
     name: 'OpenCode',
     patch: (dir) => ({ configPath: path.join(dir, 'opencode.json'), providerKey: 'antseed', npm: '@ai-sdk/openai-compatible', providerName: 'Antseed', baseURL: 'http://localhost:{buyerPort}/v1' }),
-    listed: ids(readOpencodeModels),
-    caps: capsOf(readOpencodeModels, (model, id) => {
-      // OpenCode decides on attachments from both fields; they must agree.
-      assert.equal(model.attachment, model.modalities.input.includes('image'), id);
-      return { context: model.limit.context, output: model.limit.output, images: model.attachment };
-    }),
+    readModels: async (dir) => {
+      const models = (await readJson(path.join(dir, 'opencode.json')))['provider']['antseed']['models'] as Record<string, OpencodeModel>;
+      return Object.entries(models).map<ModelEntry>(([id, model]) => {
+        assert.equal(model.attachment, model.modalities.input.includes('image'), id);
+        return [id, { contextWindow: model.limit.context, maxOutputTokens: model.limit.output, images: model.attachment }];
+      });
+    },
     selected: async (dir) => [(await readJson(path.join(dir, 'opencode.json')))['model']?.replace(/^antseed\//, '')],
     select: (dir, id) => editJson(path.join(dir, 'opencode.json'), (config) => { config['model'] = `antseed/${id}`; }),
   },
   {
     name: 'Droid',
     patch: (dir) => ({ format: 'droid', configPath: path.join(dir, 'droid.json'), providerKey: 'antseed', providerName: 'Antseed Auto', baseURL: 'http://localhost:{buyerPort}/v1', originator: 'droid' }),
-    listed: ids(readDroidModels),
-    caps: capsOf(readDroidModels, (entry) => ({ output: entry.maxOutputTokens })),
+    readModels: async (dir) => {
+      const models = ((await readJson(path.join(dir, 'droid.json')))['customModels'] ?? []) as DroidModel[];
+      return models.map<ModelEntry>((entry) => [entry.model, { maxOutputTokens: entry.maxOutputTokens }]);
+    },
     selected: async (dir) => {
       const config = await readJson(path.join(dir, 'droid.json'));
       const id = config['sessionDefaultSettings']?.['model'];
@@ -116,16 +103,20 @@ const WRITERS: Writer[] = [
   {
     name: 'pi',
     patch: (dir) => ({ format: 'pi', configPath: path.join(dir, 'models.json'), settingsPath: path.join(dir, 'settings.json'), providerKey: 'antseed', baseURL: 'http://localhost:{buyerPort}/v1', api: 'openai-completions' }),
-    listed: ids(readPiModels),
-    caps: capsOf(readPiModels, (model) => ({ context: model.contextWindow, output: model.maxTokens })),
+    readModels: async (dir) => {
+      const models = (await readJson(path.join(dir, 'models.json')))['providers']['antseed']['models'] as PiModel[];
+      return models.map<ModelEntry>((model) => [model.id, { contextWindow: model.contextWindow, maxOutputTokens: model.maxTokens }]);
+    },
     selected: async (dir) => [(await readJson(path.join(dir, 'settings.json')))['defaultModel']],
     select: (dir, id) => editJson(path.join(dir, 'settings.json'), (settings) => { settings['defaultModel'] = id; }),
   },
   {
     name: 'Crush',
     patch: (dir) => ({ format: 'crush', configPath: path.join(dir, 'crush.json'), providerKey: 'antseed', providerName: 'Antseed', baseURL: 'http://localhost:{buyerPort}/v1' }),
-    listed: ids(readCrushModels),
-    caps: capsOf(readCrushModels, (model) => ({ context: model.context_window, output: model.default_max_tokens })),
+    readModels: async (dir) => {
+      const models = (await readJson(path.join(dir, 'crush.json')))['providers']['antseed']['models'] as CrushModel[];
+      return models.map<ModelEntry>((model) => [model.id, { contextWindow: model.context_window, maxOutputTokens: model.default_max_tokens }]);
+    },
     selected: async (dir) => {
       const models = (await readJson(path.join(dir, 'crush.json')))['models'];
       return [models['large']['model'], models['small']['model']];
@@ -138,8 +129,10 @@ const WRITERS: Writer[] = [
   {
     name: 'goose',
     patch: (dir) => ({ format: 'goose', configPath: path.join(dir, 'config.yaml'), providerKey: 'openai', baseURL: 'http://localhost:{buyerPort}' }),
-    listed: ids(readGooseModels),
-    caps: capsOf(readGooseModels, (model) => ({ context: model.context_limit })),
+    readModels: async (dir) => {
+      const models = (await readJson(path.join(dir, 'custom_providers', 'custom_antseed.json')))['models'] as GooseModel[];
+      return models.map<ModelEntry>((model) => [model.name, { contextWindow: model.context_limit }]);
+    },
     selected: async (dir) => [(await readYaml(path.join(dir, 'config.yaml')))['GOOSE_MODEL']],
     select: async (dir, id) => {
       const file = path.join(dir, 'config.yaml');
@@ -149,8 +142,10 @@ const WRITERS: Writer[] = [
   {
     name: 'Hermes',
     patch: (dir) => ({ format: 'hermes', configPath: path.join(dir, 'hermes.yaml'), providerKey: 'antseed', baseURL: 'http://localhost:{buyerPort}/v1' }),
-    listed: ids(readHermesModels),
-    caps: capsOf(readHermesModels, (model) => ({ context: model.context_length })),
+    readModels: async (dir) => {
+      const models = (await readYaml(path.join(dir, 'hermes.yaml')))['providers']['antseed']['models'] as Record<string, HermesModel>;
+      return Object.entries(models).map<ModelEntry>(([id, model]) => [id, { contextWindow: model.context_length }]);
+    },
     selected: async (dir) => {
       const config = await readYaml(path.join(dir, 'hermes.yaml'));
       return [config['model']['default'], config['providers']['antseed']['default_model']];
@@ -165,22 +160,24 @@ const WRITERS: Writer[] = [
   {
     name: 'Zed',
     patch: (dir) => ({ format: 'zed', configPath: path.join(dir, 'zed.json'), providerKey: 'antseed', providerName: 'Antseed', baseURL: 'http://localhost:{buyerPort}/v1' }),
-    listed: ids(readZedModels),
-    caps: capsOf(readZedModels, (model) => ({ context: model.max_tokens })),
+    readModels: async (dir) => {
+      const models = (await readJson(path.join(dir, 'zed.json')))['language_models']['openai_compatible']['Antseed']['available_models'] as ZedModel[];
+      return models.map<ModelEntry>((model) => [model.name, { contextWindow: model.max_tokens }]);
+    },
     selected: async (dir) => [(await readJson(path.join(dir, 'zed.json')))['agent']['default_model']['model']],
     select: (dir, id) => editJson(path.join(dir, 'zed.json'), (config) => { config['agent']['default_model']['model'] = id; }),
   },
   {
     name: 'Claude Code',
     patch: (dir) => ({ format: 'claude-code', configPath: path.join(dir, 'claude.json'), providerKey: 'antseed', baseURL: 'http://localhost:{buyerPort}' }),
-    listed: async () => null,
+    readModels: async () => null,
     selected: async (dir) => [(await readJson(path.join(dir, 'claude.json')))['model']],
     select: (dir, id) => editJson(path.join(dir, 'claude.json'), (config) => { config['model'] = id; }),
   },
   {
     name: 'Codex',
     patch: (dir) => ({ format: 'codex', configPath: path.join(dir, 'config.toml'), providerKey: 'antseed', providerName: 'Antseed', baseURL: 'http://localhost:{buyerPort}/v1' }),
-    listed: async () => null,
+    readModels: async () => null,
     selected: async (dir) => [/^model = "(.*)"$/m.exec(await readFile(path.join(dir, 'config.toml'), 'utf8'))?.[1]],
     select: async (dir, id) => {
       const file = path.join(dir, 'config.toml');
@@ -198,19 +195,19 @@ for (const writer of WRITERS) {
       // A privacy switch: only low-trust sellers serve C now, so the list leaves it out.
       writeConfigPatch(patch, target([A, B], { unlistedModels: [C] }));
       for (const selected of await writer.selected(dir)) assert.equal(selected, C.id);
-      const listed = await writer.listed(dir);
+      const listed = await listedIds(writer, dir);
       if (listed) assert.deepEqual(listed, [A.id, B.id, C.id]);
       // A refresh with C still unlisted lists it once.
       writeConfigPatch(patch, target([A, B], { unlistedModels: [C] }));
-      if (listed) assert.deepEqual(await writer.listed(dir), [A.id, B.id, C.id]);
+      if (listed) assert.deepEqual(await listedIds(writer, dir), [A.id, B.id, C.id]);
       // Gone from the gateway: replaced by the default, and no longer listed.
       writeConfigPatch(patch, target([A, B], { defaultModel: B.id }));
       for (const selected of await writer.selected(dir)) assert.equal(selected, B.id);
-      if (listed) assert.deepEqual(await writer.listed(dir), [A.id, B.id]);
+      if (listed) assert.deepEqual(await listedIds(writer, dir), [A.id, B.id]);
       // A model the target doesn't serve at all is never added.
       await writer.select(dir, A.id);
       writeConfigPatch(patch, target([A, B], { unlistedModels: [C] }));
-      if (listed) assert.deepEqual(await writer.listed(dir), [A.id, B.id]);
+      if (listed) assert.deepEqual(await listedIds(writer, dir), [A.id, B.id]);
       removeConfigPatch(patch);
     });
   });
@@ -288,15 +285,15 @@ for (const writer of LISTING_WRITERS) {
       const patch = writer.patch(dir);
       writeConfigPatch(patch, target([A, B]));
       writeConfigPatch(patch, { ...target([]), modelsLoaded: false });
-      assert.deepEqual(await writer.listed(dir), [A.id, B.id]);
+      assert.deepEqual(await listedIds(writer, dir), [A.id, B.id]);
       // Without the flag, an empty list still reads as one that didn't load.
       writeConfigPatch(patch, { origin: 'http://localhost:8379', apiKey: KEY, models: [] });
-      assert.deepEqual(await writer.listed(dir), [A.id, B.id]);
+      assert.deepEqual(await listedIds(writer, dir), [A.id, B.id]);
       writeConfigPatch(patch, target([]));
-      assert.deepEqual(await writer.listed(dir), []);
+      assert.deepEqual(await listedIds(writer, dir), []);
       // The models come back.
       writeConfigPatch(patch, target([A]));
-      assert.deepEqual(await writer.listed(dir), [A.id]);
+      assert.deepEqual(await listedIds(writer, dir), [A.id]);
       removeConfigPatch(patch);
     });
   });
@@ -363,6 +360,7 @@ type CodexHarness = {
   apply: (t: ConfigPatchTarget) => Promise<{ written: WrittenModels; catalog: WrittenModels['capabilities'] | undefined }>;
   /** From now on Codex accepts (true) or rejects the catalogs it is asked to check. */
   acceptCatalogs: (accept: boolean) => Promise<void>;
+  failBuild: () => Promise<void>;
   /** The top-level `model_context_window` as written, or undefined when the config has none. */
   contextWindow: () => Promise<string | undefined>;
   /** Each catalog model's window by slug. */
@@ -381,10 +379,7 @@ async function withCodexPatch(fn: (codex: CodexHarness) => Promise<void>, { vali
     const verdict = path.join(dir, 'validate-exit');
     const acceptCatalogs = (accept: boolean) => writeFile(verdict, accept ? '0' : '1', 'utf8');
     await acceptCatalogs(validate);
-    await writeFile(path.join(bin, 'codex'), `#!/bin/sh
-if [ "$3" = "--bundled" ]; then echo '{"models":[{"base_instructions":"be good","truncation_policy":{"mode":"tokens","limit":1}}]}'; exit 0; fi
-exit $(cat '${verdict}')
-`, { mode: 0o755 });
+    await writeFile(path.join(bin, 'codex'), fakeCodexScript(`exit $(cat '${verdict}')`), { mode: 0o755 });
     const originalPath = process.env['PATH'];
     process.env['PATH'] = `${bin}${path.delimiter}${originalPath}`;
     try {
@@ -396,11 +391,12 @@ exit $(cat '${verdict}')
         catalogPath,
         patch,
         apply: async (t) => {
-          const written = writeConfigPatch(patch, t);
-          return { written, catalog: await finishConfigPatch(patch, t) };
+          const written = writeConfigPatchWithCapabilities(patch, t);
+          return { written, catalog: await finishConfigPatchWithCapabilities(patch, t) };
         },
         acceptCatalogs,
-        contextWindow: async () => /^model_context_window = (\S+)$/m.exec(await readFile(configPath, 'utf8'))?.[1],
+        failBuild: () => writeFile(path.join(bin, 'codex'), '#!/bin/sh\nexit 1\n'),
+        contextWindow: async () => /^model_context_window = (\S+)(?: #.*)?$/m.exec(await readFile(configPath, 'utf8'))?.[1],
         catalogWindows: async () => Object.fromEntries((await readJson(catalogPath))['models']
           .map((model: { slug: string; context_window: number }) => [model.slug, model.context_window])),
       });
@@ -438,46 +434,128 @@ const TIGHT: ConfigPatchModel = { id: 'tight', label: 'Tight', contextWindow: 8_
 // A caller that reports no capabilities gets what every model got before.
 const PLAIN: ConfigPatchModel = { id: 'plain', label: 'Plain' };
 
-const EXPECTED_CAPS: Record<string, Required<Caps>> = {
-  [SMALL.id]: { context: 32_768, output: 4_096, images: false },
-  [ROOMY.id]: { context: 200_000, output: 64_000, images: true },
-  [TIGHT.id]: { context: 8_192, output: 4_096, images: false },
-  [PLAIN.id]: { context: 280_000, output: 8_192, images: true },
+const EXPECTED_CAPS: Record<string, ModelCapabilities> = {
+  [SMALL.id]: { contextWindow: 32_768, maxOutputTokens: 4_096, images: false },
+  [ROOMY.id]: { contextWindow: 200_000, maxOutputTokens: 64_000, images: true },
+  [TIGHT.id]: { contextWindow: 8_192, maxOutputTokens: 4_096, images: false },
+  [PLAIN.id]: { contextWindow: 280_000, maxOutputTokens: 8_192, images: true },
 };
 
 for (const writer of WRITERS) {
-  const readCaps = writer.caps;
-  if (!readCaps) continue;
-  test(`${writer.name}: each model is listed with the window, reply limit and image input the gateway reports`, async () => {
+  test(`${writer.name}: the write reports exactly the capabilities in the config`, async () => {
     await withDir(async (dir) => {
-      const reported = writeConfigPatch(writer.patch(dir), target([SMALL, ROOMY, TIGHT, PLAIN])).capabilities;
-      const caps = Object.fromEntries(await readCaps(dir));
+      const { capabilities } = writeConfigPatchWithCapabilities(writer.patch(dir), target([SMALL, ROOMY, TIGHT, PLAIN]));
+      const models = await writer.readModels(dir);
+      assert.deepEqual(capabilities, Object.fromEntries(models ?? []));
+      if (!models) return;
+      const caps = Object.fromEntries(models);
       for (const [id, expected] of Object.entries(EXPECTED_CAPS)) {
-        // Each app keeps only some of the fields; compare those it writes.
         const written = caps[id];
         assert.ok(written, `${writer.name} lists ${id}`);
-        for (const field of Object.keys(written) as Array<keyof Caps>) {
+        for (const field of Object.keys(written) as Array<keyof ModelCapabilities>) {
           assert.equal(written[field], expected[field], `${writer.name} ${id} ${field}`);
         }
-        // The write reports what the config states, and only that: the restart check compares it.
-        const stated = reported[id] ?? {};
-        assert.deepEqual(
-          { context: stated.contextWindow, output: stated.maxOutputTokens, images: stated.images },
-          { context: written.context, output: written.output, images: written.images },
-          `${writer.name} ${id} reported`,
-        );
       }
     });
   });
 }
 
-for (const writer of WRITERS.filter((writer) => !writer.caps)) {
-  test(`${writer.name}: a config that states no window, reply limit or image input reports none`, async () => {
-    await withDir(async (dir) => {
-      assert.deepEqual(writeConfigPatch(writer.patch(dir), target([SMALL, ROOMY])).capabilities, {});
-    });
+test('Codex: existing callers can omit capabilities and still await a void finish', { skip: process.platform === 'win32' }, async () => {
+  await withCodexPatch(async ({ patch, contextWindow }) => {
+    const t = target([SMALL]);
+    const expected: WrittenModels = { modelIds: [SMALL.id], defaulted: [SMALL.id] };
+    assert.deepEqual(writeConfigPatch(patch, t), expected);
+    const finish = (): Promise<void> => finishConfigPatch(patch, t);
+    assert.equal(await finish(), undefined);
+    assert.equal(await contextWindow(), undefined);
   });
-}
+});
+
+test('Codex: a failed rebuild reports the windows still in use, even if the gateway limits changed', { skip: process.platform === 'win32' }, async () => {
+  await withCodexPatch(async ({ apply, failBuild, contextWindow, catalogWindows, patch }) => {
+    const t = target([SMALL, ROOMY]);
+    const first = await apply(t);
+    assert.ok(first.catalog);
+    await failBuild();
+    assert.deepEqual((await apply(t)).catalog, first.catalog);
+    const changed = target([{ ...SMALL, contextWindow: 65_536 }, ROOMY]);
+    assert.deepEqual((await apply(changed)).catalog, first.catalog);
+    assert.equal((await catalogWindows())[SMALL.id], 32_768);
+    assert.equal(await contextWindow(), undefined);
+    removeConfigPatch(patch);
+  });
+});
+
+test('Codex: a previous fallback goes when the catalog lands, a matching user value stays', { skip: process.platform === 'win32' }, async () => {
+  await withCodexPatch(async ({ configPath, patch, apply, contextWindow, acceptCatalogs }) => {
+    await apply(target([SMALL]));
+    assert.equal(await contextWindow(), '280000');
+    await acceptCatalogs(true);
+    await apply(target([SMALL]));
+    assert.equal(await contextWindow(), undefined);
+    await writeFile(configPath, 'model_context_window = 280000\n' + await readFile(configPath, 'utf8'));
+    assert.equal((await apply(target([SMALL]))).catalog, undefined);
+    assert.equal(await contextWindow(), '280000');
+    await apply(target([], { modelsLoaded: false }));
+    assert.equal(await contextWindow(), '280000');
+    removeConfigPatch(patch);
+  }, { validate: false });
+});
+
+test('pi: switching models uses the active window without changing other providers', async () => {
+  await withDir(async (dir) => {
+    const writer = WRITERS.find((item) => item.name === 'pi')!;
+    const patch = writer.patch(dir);
+    const file = path.join(dir, 'settings.json');
+    const original = { compaction: { reserveTokens: 16_384, modelOverrides: { 'other/tight': { reserveTokens: 512 } } } };
+    await writeFile(file, JSON.stringify(original));
+    writeConfigPatch(patch, target([ROOMY, TIGHT]));
+    // Pi resolves each field by provider/model, then the ordinary setting, then its default.
+    const threshold = async () => {
+      const { defaultProvider, defaultModel, compaction } = await readJson(file);
+      const entry = compaction.modelOverrides?.[`${defaultProvider}/${defaultModel}`];
+      const window = (await writer.readModels(dir))!.find(([id]) => id === defaultModel)![1].contextWindow!;
+      return window - (entry?.reserveTokens ?? compaction.reserveTokens ?? 16_384);
+    };
+    assert.equal(await threshold(), 136_000);
+    await writer.select(dir, TIGHT.id);
+    assert.equal(await threshold(), 4_096);
+    const { compaction } = await readJson(file);
+    assert.equal(compaction.modelOverrides['antseed/tight'].keepRecentTokens, 2_048);
+    assert.equal(compaction.modelOverrides['other/tight'].reserveTokens, 512);
+    assert.equal(compaction.reserveTokens, 16_384);
+    writeConfigPatch(patch, target([], { modelsLoaded: false }));
+    assert.equal(await threshold(), 4_096);
+    removeConfigPatch(patch);
+    assert.deepEqual(await readJson(file), original);
+  });
+});
+
+test('pi: refresh restores old budgets and disconnect keeps edits and the other provider', async () => {
+  await withDir(async (dir) => {
+    const patch = WRITERS.find((item) => item.name === 'pi')!.patch(dir);
+    assert.ok(patch.format === 'pi');
+    const gooey = { ...patch, providerKey: 'antseed-gooeypi' };
+    const file = path.join(dir, 'settings.json');
+    const key = 'antseed/team/tight';
+    const model = { ...TIGHT, id: 'team/tight' };
+    const prior = { reserveTokens: 12_000, keepRecentTokens: 6_000 };
+    await writeFile(file, JSON.stringify({ compaction: { modelOverrides: { [key]: prior } } }));
+    const overrides = async () => (await readJson(file))['compaction'].modelOverrides;
+    writeConfigPatch(patch, target([model]));
+    assert.deepEqual((await overrides())[key], { reserveTokens: 4_096, keepRecentTokens: 2_048 });
+    writeConfigPatch(patch, target([PLAIN]));
+    assert.deepEqual((await overrides())[key], prior);
+    writeConfigPatch(patch, target([model]));
+    writeConfigPatch(gooey, target([TIGHT]));
+    await editJson(file, (settings) => { settings['compaction'].modelOverrides[key].keepRecentTokens = 800; });
+    removeConfigPatch(patch);
+    assert.deepEqual((await overrides())[key], { ...prior, keepRecentTokens: 800 });
+    assert.equal((await overrides())['antseed-gooeypi/tight'].reserveTokens, 4_096);
+    removeConfigPatch(gooey);
+    assert.deepEqual(await overrides(), { [key]: { ...prior, keepRecentTokens: 800 } });
+  });
+});
 
 test('Codex: with the catalog in use each model gets its own window, and no top-level window overrides it', { skip: process.platform === 'win32' }, async () => {
   await withCodexPatch(async ({ configPath, patch, apply, contextWindow, catalogWindows }) => {
