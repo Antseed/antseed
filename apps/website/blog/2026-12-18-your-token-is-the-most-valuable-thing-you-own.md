@@ -5,7 +5,10 @@ authors: [foundation]
 tags: [ANTS, foundation, Base]
 description: "Why the Antseed Foundation launched ANTS on Uniswap on Base and how it weighed exchange listings, market makers and the long-term cost of paying in tokens."
 date: 2026-12-18
+image: /img/blog/your-token-is-the-most-valuable-thing-you-own/og.jpg
 ---
+
+![An Antseed ant plants a green ANTS token in the soil. The token casts the shadow of a full-grown tree.](/img/blog/your-token-is-the-most-valuable-thing-you-own/cover.webp)
 
 **A note from the Foundation.** We’re sharing our experience in the hope that it helps other founders ask better questions about their own launches. Every project has different users, resources and circumstances. What made sense for Antseed may not be right for yours. This is our perspective, not financial or investment advice or a recommendation to buy, sell or hold ANTS or any other token. We discuss the proposals we received to explain our decisions, not to single anyone out. There are good people working at exchanges, at market makers and alongside project teams, even when their interests or judgments differ.
 
