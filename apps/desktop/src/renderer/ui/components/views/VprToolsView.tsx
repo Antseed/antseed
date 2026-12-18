@@ -213,29 +213,29 @@ function AppCardFooter({ profile, busy, notInstalled, needsKey, needsAttention, 
         {shortError(profile.error)}
       </span>
     );
-    const action = (kind: 'connect' | 'retry' | 'disconnect') => (
-      <button
-        key={kind}
-        type="button"
-        className={styles.appChip}
-        disabled={busy !== null}
-        onClick={kind === 'disconnect' ? onDisconnect : onConnect}
-        aria-label={kind === 'retry' ? `Retry connecting ${profile.displayName}` : kind === 'disconnect' ? `Disconnect ${profile.displayName}` : undefined}
-      >
-        {kind === 'connect' ? 'Connect' : kind === 'retry' ? 'Retry' : 'Disconnect'}
-      </button>
-    );
-    const actions = errorCardActions(connected);
+    const buttons = {
+      connect: { label: 'Connect', onClick: onConnect, ariaLabel: `Connect ${profile.displayName}` },
+      retry: { label: 'Retry', onClick: onConnect, ariaLabel: `Retry connecting ${profile.displayName}` },
+      disconnect: { label: 'Disconnect', onClick: onDisconnect, ariaLabel: `Disconnect ${profile.displayName}` },
+    };
+    const actions = errorCardActions(connected).map((kind) => {
+      const { label, onClick, ariaLabel } = buttons[kind];
+      return (
+        <button key={kind} type="button" className={styles.appChip} disabled={busy !== null} onClick={onClick} aria-label={ariaLabel}>
+          {label}
+        </button>
+      );
+    });
     // Connected: the actions take over from the error while the card is hovered or focused, as Disconnect does.
     return connected ? (
       <span className={styles.appConnectedRow}>
         {status}
-        <div className={styles.appErrorActions}>{actions.map(action)}</div>
+        <div className={styles.appErrorActions}>{actions}</div>
       </span>
     ) : (
       <>
         {status}
-        {actions.map(action)}
+        {actions}
       </>
     );
   }
