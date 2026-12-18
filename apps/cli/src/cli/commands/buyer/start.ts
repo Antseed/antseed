@@ -10,7 +10,7 @@ import pkg from '../../../../package.json' with { type: 'json' }
 import { watchForUpdates } from '../../../update/watch.js'
 import { loadConfig } from '../../../config/loader.js'
 import { networkNodeOptions } from '../../../config/network.js'
-import { DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS } from '../../../config/defaults.js'
+import { DEFAULT_BUYER_MAX_VIDEO_DOWNLOAD_BYTES, DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS } from '../../../config/defaults.js'
 import { AntseedNode, DepositRelayClient, DepositsClient, getInstance, peerRelaysSweeps, resolveChainConfig } from '@antseed/node'
 import type { Identity, NodePaymentsConfig } from '@antseed/node'
 import { OFFICIAL_BOOTSTRAP_NODES, parseBootstrapList, toBootstrapConfig } from '@antseed/node/discovery'
@@ -437,6 +437,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
       console.log(chalk.dim(`  request timeout: ${effectiveBuyerConfig.requestTimeoutMs}ms`))
       console.log(chalk.dim(`  max stream duration: ${effectiveBuyerConfig.maxStreamDurationMs}ms`))
       console.log(chalk.dim(`  max video downloads at once: ${effectiveBuyerConfig.maxVideoDownloads ?? DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS}`))
+      console.log(chalk.dim(`  max video download size: ${effectiveBuyerConfig.maxVideoDownloadBytes ?? DEFAULT_BUYER_MAX_VIDEO_DOWNLOAD_BYTES} bytes`))
       console.log(chalk.dim(`  metadata v2 service opt-out: ${effectiveBuyerConfig.disableMetadataV2Services ? 'enabled' : 'disabled'}`))
       if (logFilter.length > 0) {
         console.log(chalk.dim(`  debug log filter: ${logFilter}`))
@@ -462,6 +463,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
         metadataFetchTimeoutMs: effectiveBuyerConfig.metadataFetchTimeoutMs,
         requestTimeoutMs: effectiveBuyerConfig.requestTimeoutMs,
         maxStreamDurationMs: effectiveBuyerConfig.maxStreamDurationMs,
+        ...(effectiveBuyerConfig.maxVideoDownloadBytes !== undefined ? { maxVideoDownloadBytes: effectiveBuyerConfig.maxVideoDownloadBytes } : {}),
         payments: paymentsConfig,
         verification: effectiveBuyerConfig.verification,
         ...(config.buyer.freeTierDelegations ? { freeTierDelegations: config.buyer.freeTierDelegations } : {}),
@@ -618,6 +620,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
         settingOverrides: buyerSettingOverrides({ buyerOverrides: runtimeOverrides, verifierFlags }),
         backgroundRefreshIntervalMs: effectiveBuyerConfig.peerRefreshIntervalMs,
         ...(effectiveBuyerConfig.maxVideoDownloads !== undefined ? { maxVideoDownloads: effectiveBuyerConfig.maxVideoDownloads } : {}),
+        ...(effectiveBuyerConfig.maxVideoDownloadBytes !== undefined ? { maxVideoDownloadBytes: effectiveBuyerConfig.maxVideoDownloadBytes } : {}),
         ...(verifierPolicy ? { verifier: verifierPolicy } : {}),
         ...(chainReader ? { balanceReader: chainReader } : {}),
         ...(isSupervisedProcess()

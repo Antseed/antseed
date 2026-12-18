@@ -5,6 +5,7 @@ const DIR = '/brand/downloads';
 export const BRAND_KIT = `${DIR}/antseed-brand-assets.zip`;
 export const BRAND_KIT_SIZE = 'ZIP, 9 MB';
 export const BRAND_GUIDE = `${DIR}/antseed-brand.md`;
+export const ANTS_TOKEN_ICON = `${DIR}/antseed-ants-token.png`;
 
 export type LogoKind = 'logo' | 'mark';
 export type LogoTone = 'black' | 'white';

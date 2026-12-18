@@ -405,6 +405,8 @@ export interface NodeConfig {
   metadataFetchTimeoutMs?: number;
   /** Maximum buffered body size (bytes) while reconstructing streaming responses. Default: 16 MiB. */
   maxStreamBufferBytes?: number;
+  /** Maximum size (bytes) accepted by a buyer for a streamed video download. Default: 512 MiB, clamped to [1, VIDEO_DOWNLOAD_HARD_MAX_BYTES]. */
+  maxVideoDownloadBytes?: number;
   /** Maximum upload body size (bytes) a seller will accept per request. Default: 64 MiB. */
   maxUploadBodyBytes?: number;
   /**
@@ -2141,6 +2143,7 @@ export class AntseedNode extends EventEmitter {
         requestTimeoutMs: this._config.requestTimeoutMs,
         maxStreamBufferBytes: this._config.maxStreamBufferBytes,
         maxStreamDurationMs: this._config.maxStreamDurationMs,
+        maxVideoDownloadBytes: this._config.maxVideoDownloadBytes,
       },
       maxUploadBodyBytes: this._config.maxUploadBodyBytes,
       requireSecureTransport: this._config.requireSecureTransport,
@@ -2684,6 +2687,7 @@ export class AntseedNode extends EventEmitter {
         requestTimeoutMs: this._config.requestTimeoutMs,
         maxStreamBufferBytes: this._config.maxStreamBufferBytes,
         maxStreamDurationMs: this._config.maxStreamDurationMs,
+        maxVideoDownloadBytes: this._config.maxVideoDownloadBytes,
       },
       {
         localPeerId: identity.peerId,

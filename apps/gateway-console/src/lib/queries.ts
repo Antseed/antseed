@@ -17,6 +17,8 @@ export const qk = {
   status: ['status'] as const,
   update: ['update'] as const,
   settings: ['settings'] as const,
+  /** Client-only: a buyer restart pending after the Withdraw form turned auto-sweep off. */
+  sweepRestart: ['settings', 'sweep-restart'] as const,
   workspaces: ['workspaces', 'list'] as const,
   workspace: (workspaceId: string) => ['workspaces', 'detail', workspaceId] as const,
   workspaceMembers: (workspaceId: string) => ['workspaces', 'members', workspaceId] as const,

@@ -62,7 +62,13 @@ import {
 } from './types/protocol.js';
 import { VerificationMux } from './verification/verification-mux.js';
 import { createResponseAuthPayload, createStreamingResponseHash, hashRequest } from './verification/response-auth.js';
-import { ANTSEED_STREAMING_RESPONSE_HEADER, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION } from '@antseed/protocol/http';
+import {
+  ANTSEED_STREAMING_RESPONSE_HEADER,
+  VIDEO_DOWNLOAD_HARD_MAX_BYTES,
+  VIDEO_DOWNLOAD_STREAM_HEADER,
+  VIDEO_DOWNLOAD_STREAM_VERSION,
+  isPermanentVideoTooLargeResponse,
+} from '@antseed/protocol/http';
 import { isServiceHealthFailing, preferHealthyUpstream, serviceHealthOf } from '@antseed/protocol/peer-metadata';
 import { hasJsonContentType, tryParseJsonObject } from './utils/json-codec.js';
 import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUsage, UnitBillingUsageReportV1 } from './types/billing.js';
@@ -1192,7 +1198,7 @@ export class SellerRequestHandler {
             signal: isDownload ? mux.downloadSignal(request.requestId) : colonyPoolRoute ? requestSignal(request.requestId) : undefined,
             onResponseStart: (streamResponseStart) => {
               markFreeAllowance(streamResponseStart.headers, coveredByAllowance);
-              if (isDownload) downloadHash = createStreamingResponseHash(streamResponseStart);
+              if (isDownload) downloadHash = createStreamingResponseHash(streamResponseStart, VIDEO_DOWNLOAD_HARD_MAX_BYTES);
               streamedResponseStarted = true;
               responseStartedAt = Date.now();
               statusCode = streamResponseStart.statusCode;
@@ -1210,7 +1216,8 @@ export class SellerRequestHandler {
               // Hold the done chunk — send it after usage is parsed so we can append cost trailer
               if (chunk.done) {
                 heldDoneChunkData = chunk.data;
-                return;
+                // A download's end waits until the buyer acknowledged every chunk it was sent.
+                return isDownload ? mux.drainDownload(request.requestId) : undefined;
               }
               if (chunk.data.byteLength > 0) streamTail = [...streamTail, ...chunk.data.subarray(-2)].slice(-2);
               mux.sendProxyChunk(chunk);
@@ -1293,6 +1300,8 @@ export class SellerRequestHandler {
           if (!streamedResponseStarted) {
             reportDelivery(mux.sendProxyResponse(response));
           } else if (heldDoneChunkData !== null) {
+            // A download's end never overtakes chunks the buyer has not acknowledged yet.
+            if (isDownload) await mux.drainDownload(request.requestId);
             // Streaming: send the held done chunk as-is (no trailer).
             // Cost data is sent via NeedAuth on the PaymentMux.
             reportDelivery(mux.sendProxyChunk({
@@ -1313,6 +1322,10 @@ export class SellerRequestHandler {
           if (streamedResponseStarted && isDownload) {
             statusCode = 502;
             responseForAuth = null;
+            // Like the end, the error waits for the chunks already sent while the download is healthy, so the
+            // buyer consumes them first. A cancelled, failed or timed-out download does not wait (it rejects at once),
+            // and a buyer that stops acknowledging fails it within the acknowledgement timeout.
+            await mux.drainDownload(request.requestId).catch(() => {});
             mux.sendProxyError(request.requestId);
           } else if (streamedResponseStarted) {
             // A stream cut mid-line or mid-event is closed first, so the error frame reads as an event of its own.
@@ -1657,17 +1670,26 @@ export class SellerRequestHandler {
   }
 
   /**
-   * Close the one-off channel of a video job that failed upstream, so the
-   * buyer's reserve is released without waiting for the channel TTL.
+   * Close the one-off channel of a video job that failed upstream or exceeded
+   * the seller's own download size limit, so the buyer's reserve is released
+   * without waiting for the channel TTL.
    */
   private _closeFailedVideoJob(route: NativeVideoRoute, response: SerializedHttpResponse, buyerPeerId: string): void {
     if (!route.resourceId || response.streamedBody) return;
-    const body = tryParseJsonObject(response.body);
-    const status = typeof body?.status === 'string' ? body.status.toUpperCase() : '';
-    if (status !== 'FAILED' && status !== 'ERROR' && status !== 'CANCELLED') return;
+    let reason: string | null = null;
+    if (isPermanentVideoTooLargeResponse(response)) {
+      reason = 'video too large';
+    } else {
+      const body = tryParseJsonObject(response.body);
+      const status = typeof body?.status === 'string' ? body.status.toUpperCase() : '';
+      if (status === 'FAILED' || status === 'ERROR' || status === 'CANCELLED') {
+        reason = `video job ${status.toLowerCase()}`;
+      }
+    }
+    if (!reason) return;
     try {
       const charge = this._deps.resourceOwnershipStore?.getPendingCharge(route.protocol, route.resourceId, buyerPeerId.toLowerCase());
-      if (charge) this._closeOneOffBestEffort(charge.channelId, `video job ${status.toLowerCase()}`);
+      if (charge) this._closeOneOffBestEffort(charge.channelId, reason);
     } catch (err) {
       debugWarn(`[SellerHandler] Failed to look up failed video job ${route.resourceId}: ${err instanceof Error ? err.message : err}`);
     }

@@ -2,6 +2,7 @@
 .stage { display: grid; place-items: center; height: 440px; }
 .stage .logo { width: 340px; height: auto; }
 .stage .mark { width: 136px; height: auto; }
+.token { display: flex; align-items: center; gap: 16px; }
 
 @media (max-width: 899px) {
   .stage { height: 280px; }

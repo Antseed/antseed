@@ -8,9 +8,90 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Added
 
-- Stake-backed usage policy (contracts): `AntseedStakeBackedUsagePolicy` is an opt-in points modifier that limits the usage each seller pool is rewarded for to `pointsPerAnts x committed stake` per epoch. Committed stake is the pool's stake that is active now and still active `commitmentEpochs` from now, so short locks do not count, and an optional `maxCommittedStake` caps what one pool can count. The owner sets all three and a change applies to the next settlement. Usage above the limit still settles in USDC and earns no points. Register it as the last points modifier. A settlement costs about 29,000 more gas with it enabled. This change does not deploy or enable the policy.
+- Stake-backed usage policy (contracts): `AntseedStakeBackedUsagePolicy` is an opt-in points modifier that caps the points each seller pool earns per epoch at `pointsPerAnts x` the pool's active stake. The owner sets `pointsPerAnts` (0 turns it off) and a change applies to the next settlement. Usage above the cap still settles in USDC and earns no points, and buyer points never exceed the seller points of the same settlement. It must be the last points modifier: otherwise it reverts and the settlement earns no points. This change does not deploy or enable the policy.
 
-## 2026-12-12 — CLI 0.1.280, Node 0.2.205
+## 2026-12-17 — CLI 0.1.283, Node 0.2.206
+
+### Packages
+
+- `@antseed/api-adapter@0.1.77`
+- `@antseed/buyer-core@0.1.67`
+- `@antseed/connected-apps@0.1.19`
+- `@antseed/node@0.2.206`
+- `@antseed/protocol@0.1.25`
+- `@antseed/provider-core@0.2.77`
+- `@antseed/web-sdk@0.1.61`
+- `@antseed/provider-alibaba-video@0.1.26`
+- `@antseed/provider-anthropic@0.1.71`
+- `@antseed/provider-claude-code@0.1.71`
+- `@antseed/provider-claude-oauth@0.1.77`
+- `@antseed/provider-colony-pool@0.1.4`
+- `@antseed/provider-fal-image@0.1.22`
+- `@antseed/provider-fal-video@0.1.38`
+- `@antseed/provider-local-llm@0.1.71`
+- `@antseed/provider-openai@0.2.70`
+- `@antseed/provider-openai-responses@0.1.66`
+- `@antseed/provider-runware-image@0.1.8`
+- `@antseed/provider-runware-video@0.1.7`
+- `@antseed/provider-typesafe@0.1.23`
+- `@antseed/provider-venice-video@0.1.39`
+- `@antseed/cli@0.1.283`
+- `@antseed/payments@0.1.133`
+- `@antseed/ants@0.1.92`
+
+### Added
+
+- Buyer and video sellers (`@antseed/cli`, `@antseed/node`, `@antseed/protocol`, `@antseed/buyer-core`, `@antseed/provider-core`, `@antseed/provider-venice-video`, `@antseed/provider-fal-video`, `@antseed/provider-alibaba-video`, `@antseed/provider-runware-video`): finished video downloads now negotiate their maximum size via `x-antseed-video-max-bytes` and can be configured up to `4 GiB - 1` via `buyer.maxVideoDownloadBytes` (`ANTSEED_BUYER_MAX_VIDEO_DOWNLOAD_BYTES`) on the buyer and `ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES` on video sellers. Oversized finished videos now return a distinct non-retryable HTTP `413 video_too_large` error with `bytes`, `max_bytes`, and `seller_max_bytes`.
+- Node and buyer (`@antseed/protocol`, `@antseed/buyer-core`, `@antseed/node`, `@antseed/cli`): video downloads now negotiate a sliding flow-control window (`x-antseed-download-window`, default 16 chunks, up to 32) instead of stop-and-wait, keeping multi-hundred-megabyte transfers fast over high-latency links while remaining backwards compatible with older peers.
+
+### Changed
+
+- Video downloads (`@antseed/protocol`, `@antseed/buyer-core`, `@antseed/node`, `@antseed/provider-core`, `@antseed/cli`): raised the default finished video download limit from 64 MiB to 512 MiB (falling back to 64 MiB for older buyers that omit `x-antseed-video-max-bytes`), and replaced the fixed 5-minute download timeout with a 60-second idle timeout and a 30-minute total duration ceiling.
+
+### Fixed
+
+- Buyer, gateway, and video sellers (`@antseed/node`, `@antseed/provider-core`, `@antseed/cli`): when a finished video exceeds the seller's own download size limit (`413 video_too_large` with `bytes > seller_max_bytes`), the seller now closes the one-off payment channel at its already-settled amount and the buyer durably retires the job so the gateway releases its budget hold immediately instead of holding it for 30 days.
+
+## 2026-12-16 — CLI 0.1.282, Desktop 0.2.114
+
+### Packages
+
+- `@antseed/cli@0.1.282`
+- `@antseed/gateway-console@0.1.43`
+
+### Desktop
+
+- `@antseed/desktop@0.2.114`
+
+### Fixed
+
+- Gateway console: when a workspace's authorized wallet is its own gateway-held wallet and that wallet is connected in the browser, it can now withdraw, claim ANTS rewards, close channels and transfer or remove the role there, instead of only from the CLI. Its Withdraw form warns that auto-sweep deposits the withdrawn USDC back and lets an organization admin turn auto-sweep off there, warning until the buyer has restarted with it off.
+
+## 2026-12-16 — CLI 0.1.281, Desktop 0.2.113
+
+### Packages
+
+- `@antseed/cli@0.1.281`
+
+### Desktop
+
+- `@antseed/desktop@0.2.113`
+
+### Added
+
+- Website: the brand kit now includes the green-on-black ANTS token icon.
+- Website: the Antseed mark in brand green on a transparent background is available as `/brand/downloads/antseed-mark-green.svg` and `.png`.
+
+### Changed
+
+- Website: the March 2026 blog post on private AI infrastructure no longer calls Antseed censorship-resistant, a claim Antseed does not make.
+- Website: the /coding hero and FAQ and the /agents lead and description say the best available price, replacing price superlatives the rules ban.
+
+### Fixed
+
+- Gateway: the low-credits alert counts a workspace's credits plus the USDC still in its wallet. Credits are capped at the wallet's credit limit, so after a large top-up the alert fired, and repeated, while most of the funds waited in the wallet to be swept in. Alerts now also report `funds_usd`, and `suggested_topup_usd` counts the wallet.
+
+## 2026-12-12 — CLI 0.1.280, Node 0.2.205, Desktop 0.2.112
 
 ### Packages
 
@@ -39,6 +120,10 @@ This project uses selective package publishing. Each release entry lists the pub
 - `@antseed/payments@0.1.132`
 - `@antseed/ants@0.1.91`
 
+### Desktop
+
+- `@antseed/desktop@0.2.112`
+
 ### Changed
 
 - Website: llms.txt now links the five Local AI docs pages (overview, Earn with your Mac, other machines, run a colony pool, privacy) and states Colony's phase 1 status from the 12 Dec post: a testing round, with the earning colony on a private test chain. Before, agents reading llms.txt found no Local AI page and only a waitlist line, which left room to answer that Macs already earn on the public network.
@@ -47,6 +132,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- Antseed Colony: a request to the Mac's local endpoint that is refused because no model is loaded yet no longer counts as the owner using the model. Before, it withdrew the Mac from the pool for the 60-second idle delay, so a model that finished loading meanwhile was not offered to the pool until the delay ran out.
 - Antseed Colony: switching to another model no longer announces the new model while the previous one is still loaded. A reconnect in between offered the new service with the old checkpoint's attestation, which the pool refused, so the Mac kept rejoining without serving; it now offers nothing until the new model loads.
 - Website: the home FAQ answer to "Isn't this just like P2P file sharing?" no longer says the network has "no markup", which contradicted the 4% protocol fee shown on the same page. It now says buyers pay the provider's own price and the protocol fee today is 4%, taken out of the provider's payout.
 - Desktop Studio: the project chat shows the agent at work on the ant above the message box, instead of a second, small walking ant under the messages. The ant keeps its thinking face until the request ends, shows the request's current step beside it, and looks happy only when a reply has finished. The main chat keeps its walking ant.
