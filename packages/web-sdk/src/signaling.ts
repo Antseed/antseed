@@ -11,8 +11,9 @@
 import type { ConnectionAuthEnvelope } from './identity.js';
 
 export type SignalingMessage =
-  | { type: 'sdp'; sdp: string; descriptionType: string }
-  | { type: 'candidate'; candidate: string; mid: string };
+  | { type: 'sdp'; sdp: string; descriptionType: string; auth?: ConnectionAuthEnvelope }
+  | { type: 'candidate'; candidate: string; mid: string }
+  | { type: 'refused'; reason?: string };
 
 export interface HelloMessage {
   type: 'hello';

@@ -84,6 +84,17 @@ export interface TokenPricingUsdPerMillion {
   cachedInputUsdPerMillion?: number;
 }
 
+/** Shortest decimal with the same IEEE-754 float32 as wire-encoded metadata prices. */
+export function announcedPrice(price: number): number {
+  const single = Math.fround(price);
+  if (!Number.isFinite(single)) return single;
+  for (let digits = 1; digits <= 9; digits++) {
+    const candidate = Number(single.toPrecision(digits));
+    if (Math.fround(candidate) === single) return candidate;
+  }
+  return single;
+}
+
 export const SERVICE_CAPABILITY_MODALITIES = ["text", "image", "audio", "video", "pdf"] as const;
 export type ServiceCapabilityModality = (typeof SERVICE_CAPABILITY_MODALITIES)[number];
 export const VIDEO_INPUT_KINDS = ["first_frame", "last_frame", "reference_image", "video", "reference_video", "audio"] as const;

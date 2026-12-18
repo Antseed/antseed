@@ -8,7 +8,7 @@ Published to npm. Runs in Node (the CLI, the desktop's CLI child, the gateway); 
 
 - `src/node.ts` — `AntseedNode`, one class for both roles; `_wireConnection` wires every mux onto a connection.
 - `src/seller-request-handler.ts` — every request a seller receives, in order, from model match through payment checks to metering.
-- `src/discovery/metadata/` — the signed metadata codec, one `versions/vNN.ts` per version. A new version: field module, `versions/vNN.ts`, register it in `index.ts`, bump `METADATA_VERSION` in `packages/protocol/src/peer-metadata.ts`.
+- `src/discovery/metadata-codec.ts` — re-exports the signed metadata codec from `@antseed/protocol/metadata-codec` (`packages/protocol/src/metadata/`).
 - `src/p2p/` — identity, `connection-manager.ts` (encrypted TCP first, WebRTC fallback), `connection-auth.ts`, `secure-channel.ts`.
 - A migration goes in `src/storage/migrations/<domain>/` (`add-migration` skill). A new subpath needs an `exports` entry in `package.json`.
 - Two-line files saying `// Moved to @antseed/buyer-core` or `@antseed/protocol` are re-exports; edit the target package. Most tests are in `tests/`.
@@ -33,7 +33,7 @@ Published to npm. Runs in Node (the CLI, the desktop's CLI child, the gateway); 
 
 - Depends on `@antseed/protocol`, `@antseed/buyer-core` and `@antseed/api-adapter` (build tier 0; node's tests import their `dist`, so build them first). Used by the CLI, payments, ants, desktop, gateway, provider-core, router-core and every plugin.
 - Release: pnpm publishes `workspace:*` as an exact pin, so a node bump needs cli, payments and ants bumps (`scripts/npm-publish-plan.mjs` checks).
-- Kept in sync: `METADATA_VERSION` in `packages/protocol/src/peer-metadata.ts` with the codec registry in `src/discovery/metadata/index.ts` (throws at import without a codec); EIP-712 strings in `packages/protocol/src/signatures.ts` with `packages/contracts`; `src/payments/generated-contract-addresses.ts` is generated from `packages/contracts/deployments/` (`pnpm contracts:check`, not run in CI).
+- Kept in sync: `METADATA_VERSION` in `packages/protocol/src/peer-metadata.ts` with the codec registry in `packages/protocol/src/metadata/index.ts` (throws at import without a codec); EIP-712 strings in `packages/protocol/src/signatures.ts` with `packages/contracts`; `src/payments/generated-contract-addresses.ts` is generated from `packages/contracts/deployments/` (`pnpm contracts:check`, not run in CI).
 - DHT topics and `SUBNET_COUNT` in `dht-node.ts` are shared by every deployed peer; changing them is a coordinated upgrade. Seller tx fees live in buyer-core's `base-evm-client.ts`.
 
 ## Traps

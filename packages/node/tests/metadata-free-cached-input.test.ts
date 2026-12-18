@@ -2,8 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { Wallet } from 'ethers';
 import { signData, verifySignature } from '@antseed/protocol';
 import { decodeMetadata, encodeMetadata, encodeMetadataForSigning, getMetadataCodec, negotiateMetadataVersion, SERVED_METADATA_VERSIONS } from '../src/discovery/metadata-codec.js';
-import { freeCachedInputField } from '../src/discovery/metadata/fields/free-cached-input.js';
-import { MetadataReader, MetadataWriter } from '../src/discovery/metadata/wire.js';
+import { freeCachedInputField, MetadataReader, MetadataWriter } from '@antseed/protocol/metadata-codec';
 import { validateMetadata } from '../src/discovery/metadata-validator.js';
 import { FREE_CACHED_INPUT_METADATA_VERSION, METADATA_VERSION, mergeProviderAnnouncements, type PeerMetadata, type ProviderAnnouncement } from '../src/discovery/peer-metadata.js';
 

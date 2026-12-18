@@ -21,7 +21,21 @@ export * from './colony-pool.js';
 export * from './reasoning.js';
 export { canonicalModelKey, findModelById, sameCanonicalModel } from './model-identity.js';
 // Both signatures (SpendingAuth metadata, 2n) and peer-metadata (discovery
-// records, 10) define METADATA_VERSION. The root export keeps the payments
-// one, matching @antseed/node's public API; use the ./peer-metadata subpath
-// for the discovery constant.
+// records, 10) define METADATA_VERSION and encodeMetadata. The root export
+// keeps the payments ones, matching @antseed/node's public API; use the
+// ./peer-metadata and ./metadata-codec subpaths for the discovery symbols.
 export { METADATA_VERSION } from './signatures.js';
+export {
+  decodeMetadata,
+  encodeMetadataForSigning,
+  getMetadataCodec,
+  metadataVersionIntroducing,
+  negotiateMetadataVersion,
+  SERVED_METADATA_VERSIONS,
+  verifyAndDecodeMetadata,
+  verifyMetadataSignature,
+  type MetadataEncodeOptions,
+  type MetadataVersionCodec,
+  type MetadataVocabulary,
+  type MetadataVocabularyNameKind,
+} from './metadata/index.js';

@@ -8,6 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- Web SDK (`@antseed/web-sdk`, `@antseed/protocol`): WebRTC handshakes now advertise `transport.signed-sdp.v1` in a v2 capability-bound `hello`, sign outgoing SDP offers, and fail closed on unsigned, tampered, expired, or replayed seller SDP answers; `AntseedWebClient.sellers()` now verifies secp256k1 signatures and timestamp freshness on relay-served peer metadata (with issue #1678 code-unit fallback) and drops forged or stale entries.
 - Node (`@antseed/node`): connection and SDP auth verification now checks the nonce replay guard read-only before signature verification and records a nonce only after its signature verifies, so forged envelopes cannot fill the replay cache or evict accepted nonces.
 - Website: on a phone, the homepage hero again offers the Telegram guide into Antseed Desktop ("Get Antseed Desktop →"); computers keep the prompt for a coding agent.
 

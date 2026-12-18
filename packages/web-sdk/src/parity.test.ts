@@ -25,9 +25,19 @@ import {
   ZERO_METADATA_HASH as NODE_ZERO_METADATA_HASH,
 } from '@antseed/node/payments';
 import {
+  encodeMetadataForSigning as nodeEncodeMetadataForSigning,
+} from '@antseed/node/discovery';
+import {
+  buildSdpAuthEnvelope as nodeBuildSdpAuthEnvelope,
+  verifyConnectionAuthEnvelope as nodeVerifyConnectionAuthEnvelope,
+  verifySdpAuthEnvelope as nodeVerifySdpAuthEnvelope,
+} from '../../node/src/p2p/connection-auth.js';
+import {
+  CONNECTION_CAPABILITY_SIGNED_SDP_V1,
   MessageType,
   FrameDecoder,
   encodeFrame,
+  encodeMetadataForSigning,
   decodeSpendingAuth,
   computeChannelId,
   computeMetadataHash,
@@ -37,7 +47,7 @@ import {
   clampVideoDownloadMaxBytes,
   headerValue,
 } from '@antseed/protocol';
-import { buildHelloEnvelope } from './identity.js';
+import { buildHelloEnvelope, buildSdpAuthEnvelope, verifySdpAuthEnvelope } from './identity.js';
 
 const wallet = new Wallet('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d');
 
@@ -53,16 +63,53 @@ describe('shared protocol wiring', () => {
     expect(NODE_ZERO_METADATA_HASH).toBe(ZERO_METADATA_HASH);
     expect(nodeHeaderValue).toBe(headerValue);
     expect(nodeClampVideoDownloadMaxBytes).toBe(clampVideoDownloadMaxBytes);
+    expect(nodeEncodeMetadataForSigning).toBe(encodeMetadataForSigning);
   });
 });
 
-describe('hello envelope', () => {
-  it('is accepted by the node-side verifier', async () => {
+describe('hello and sdp auth envelopes', () => {
+  it('v1 hello envelope is accepted by the node-side verifier', async () => {
     const envelope = await buildHelloEnvelope(wallet);
     expect(envelope.peerId).toBe(wallet.address.slice(2).toLowerCase());
     expect(envelope.nonce).toMatch(/^[0-9a-f]{32}$/);
     expect(envelope.sig).toMatch(/^[0-9a-f]{130}$/);
     const payload = buildConnectionAuthPayload('hello', envelope.peerId, envelope.ts, envelope.nonce);
     expect(verifyUtf8(toPeerId(envelope.peerId), payload, envelope.sig)).toBe(true);
+  });
+
+  it('v2 capability-bound hello envelope is accepted by the node-side verifier', async () => {
+    const capabilities = [CONNECTION_CAPABILITY_SIGNED_SDP_V1];
+    const envelope = await buildHelloEnvelope(wallet, capabilities);
+    expect(envelope.v).toBe(2);
+    expect(nodeVerifyConnectionAuthEnvelope({
+      type: 'hello',
+      auth: envelope,
+      wireCapabilities: capabilities,
+    }).ok).toBe(true);
+    expect(nodeVerifyConnectionAuthEnvelope({
+      type: 'hello',
+      auth: envelope,
+      wireCapabilities: [],
+    }).ok).toBe(false);
+  });
+
+  it('sdp auth envelopes interoperate bidirectionally with @antseed/node', async () => {
+    const sdp = 'v=0\r\na=fingerprint:sha-256 AA:BB:CC:DD\r\n';
+    const browserOffer = await buildSdpAuthEnvelope(wallet, 'offer', sdp);
+    expect(nodeVerifySdpAuthEnvelope({
+      auth: browserOffer,
+      expectedPeerId: toPeerId(browserOffer.peerId),
+      descriptionType: 'offer',
+      sdp,
+    }).ok).toBe(true);
+
+    const peerId = toPeerId(wallet.address.slice(2).toLowerCase());
+    const nodeAnswer = nodeBuildSdpAuthEnvelope(peerId, wallet, 'answer', sdp);
+    expect((await verifySdpAuthEnvelope({
+      auth: nodeAnswer,
+      expectedPeerId: peerId,
+      descriptionType: 'answer',
+      sdp,
+    })).ok).toBe(true);
   });
 });

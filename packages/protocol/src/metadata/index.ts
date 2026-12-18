@@ -11,7 +11,7 @@
 import type { PeerMetadata } from "../peer-metadata.js";
 import { LEGACY_METADATA_VERSION, METADATA_VERSION } from "../peer-metadata.js";
 import type { MetadataEncodeOptions } from "./define-version.js";
-import { hexToBytes } from "../../utils/hex.js";
+import { hexToBytes, verifySignature } from "../signing.js";
 import type { MetadataVersionCodec } from "./define-version.js";
 import type { MetadataVocabularyNameKind } from "./vocabulary.js";
 import { metadataV10 } from "./versions/v10.js";
@@ -28,6 +28,8 @@ import { metadataV20 } from "./versions/v20.js";
 
 export type { MetadataEncodeOptions, MetadataVersionCodec } from "./define-version.js";
 export type { MetadataVocabulary, MetadataVocabularyNameKind } from "./vocabulary.js";
+export { MetadataReader, MetadataWriter, serviceMap } from "./wire.js";
+export { freeCachedInputField } from "./fields/free-cached-input.js";
 
 const CODECS = new Map<number, MetadataVersionCodec>(
   [metadataV10, metadataV11, metadataV12, metadataV13, metadataV14, metadataV15, metadataV16, metadataV17, metadataV18, metadataV19, metadataV20].map((codec) => [codec.version, codec]),
@@ -91,4 +93,52 @@ export function encodeMetadata(metadata: PeerMetadata): Uint8Array {
 export function decodeMetadata(data: Uint8Array): PeerMetadata {
   if (data.length < 1) throw new Error("Truncated metadata buffer");
   return getMetadataCodec(data[0]!).decode(data);
+}
+
+const PEER_ID_HEX_REGEX = /^[0-9a-f]{40}$/i;
+const METADATA_SIG_HEX_REGEX = /^[0-9a-f]{130}$/i;
+
+function verifySignedMetadataBody(metadata: PeerMetadata): { body: Uint8Array; signature: Uint8Array } | null {
+  if (!metadata || typeof metadata !== "object") return null;
+  if (typeof metadata.peerId !== "string" || !PEER_ID_HEX_REGEX.test(metadata.peerId)) return null;
+  if (typeof metadata.signature !== "string" || !METADATA_SIG_HEX_REGEX.test(metadata.signature)) return null;
+  if (typeof metadata.version !== "number" || !Number.isInteger(metadata.version)) return null;
+  if (typeof metadata.region !== "string") return null;
+  if (typeof metadata.timestamp !== "number" || !Number.isSafeInteger(metadata.timestamp) || metadata.timestamp < 0) {
+    return null;
+  }
+  if (!Array.isArray(metadata.providers) || metadata.providers.length > 255) return null;
+
+  try {
+    const signature = hexToBytes(metadata.signature);
+    const legacyBody = encodeMetadataForSigning(metadata);
+    if (verifySignature(metadata.peerId, signature, legacyBody)) {
+      return { body: legacyBody, signature };
+    }
+    // Issue #1678: compatibility candidate for sellers whose host locale collation differs.
+    const codeUnitBody = encodeMetadataForSigning(metadata, { serviceOrder: "code-unit" });
+    if (verifySignature(metadata.peerId, signature, codeUnitBody)) {
+      return { body: codeUnitBody, signature };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function verifyMetadataSignature(metadata: PeerMetadata): boolean {
+  return verifySignedMetadataBody(metadata) !== null;
+}
+
+export function verifyAndDecodeMetadata(metadata: PeerMetadata): PeerMetadata | null {
+  const verified = verifySignedMetadataBody(metadata);
+  if (!verified) return null;
+  const full = new Uint8Array(verified.body.length + verified.signature.length);
+  full.set(verified.body, 0);
+  full.set(verified.signature, verified.body.length);
+  try {
+    return decodeMetadata(full);
+  } catch {
+    return null;
+  }
 }
