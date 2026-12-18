@@ -7,15 +7,15 @@
  * after quit took a local gateway's patch off) is then written with no
  * models, so it can't be used, and nothing would read the list again until
  * the next reconnect. This reads it again a few times, further apart each
- * time, and re-patches that app once the gateway answers.
+ * time, until the app has a usable model or the attempts run out.
  */
 
 /** Delays before each retry: about four minutes in all, then the app shows the error. */
 export const MODEL_RETRY_DELAYS_MS: readonly number[] = [5_000, 15_000, 30_000, 60_000, 120_000];
 
 export type ModelRetryDeps = {
-  /** Re-patches the app with a fresh read of the list; its write schedules the next retry if the list still can't be read. */
-  retry: (name: string) => void;
+  /** Check isCurrent inside the write queue, even when the gateway and key haven't changed. */
+  retry: (name: string, isCurrent: () => boolean) => void;
   /** Every retry is used up. */
   giveUp: (name: string) => void;
 };
@@ -53,7 +53,8 @@ export function createModelRetry({ retry, giveUp }: ModelRetryDeps): ModelRetry 
       const entry: { attempt: number; timer: ReturnType<typeof setTimeout> | null } = { attempt, timer: null };
       entry.timer = setTimeout(() => {
         entry.timer = null;
-        retry(name);
+        // The entry survives its timer. Clearing or replacing it also invalidates a read in flight.
+        retry(name, () => retries.get(name) === entry);
       }, delay);
       // Waiting for a retry never keeps the desktop from quitting.
       entry.timer.unref?.();
