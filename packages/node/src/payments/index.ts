@@ -40,7 +40,7 @@ export type { StakingClientConfig } from './evm/staking-client.js';
 export { UsdcEthSwapClient, usdcEthSwapDeployment } from './evm/usdc-eth-swap-client.js';
 export type { UsdcEthSwapClientConfig } from './evm/usdc-eth-swap-client.js';
 
-// Verification contracts (V2): auditor registry, registry, rewards and KBF audits
+// Verification contracts (V2): auditor registry, verification registry, rewards and KBF audits, and the optional epoch boundaries and billing audits
 export * from './evm/verification/index.js';
 // The verifier's tokenizer pre-check: which probe text counts are compared on, and the input tokens a seller signed
 export { isSafeProbe, PROBE_GUARD_RANGES } from './evm/tokenizer-probe-guard.js';

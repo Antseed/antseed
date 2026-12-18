@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { PeerInfo } from '@antseed/node'
 import {
+  findExactAdvertisedServiceOffer,
   findMissingRequiredParameters,
   findUnannouncedRequestParameters,
   parseRequiredParametersHeader,
@@ -173,3 +174,32 @@ test('skips unparseable bodies and requests without a resolved service or protoc
   assert.deepEqual(findUnannouncedRequestParameters(imagePeer, 'openai', 'gpt-image-1', null, request), [])
 })
 
+test('an exact offer lookup prefers the planned case over a case twin with another price', () => {
+  const twins = (failing: string[] = []): PeerInfo => makePeer({
+    providerPricing: {
+      openai: {
+        defaults: { inputUsdPerMillion: 9, outputUsdPerMillion: 9 },
+        services: {
+          'example-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+          'Example-Model': { inputUsdPerMillion: 3, outputUsdPerMillion: 4 },
+        },
+      },
+    },
+    providerServiceHealth: {
+      openai: { services: Object.fromEntries(failing.map((service) => [service, { status: 'failing', checkedAt: Date.now() }])) },
+    },
+  } as unknown as Partial<PeerInfo>)
+  const price = (peer: PeerInfo, service: string, includeFailing = false) => {
+    const offer = findExactAdvertisedServiceOffer(peer, 'OpenAI', service, includeFailing)
+    return offer && [offer.serviceId, offer.inputUsdPerMillion]
+  }
+  assert.deepEqual(price(twins(), 'example-model'), ['example-model', 1])
+  assert.deepEqual(price(twins(), 'Example-Model'), ['Example-Model', 3])
+  assert.deepEqual(price(twins(), ' Example-Model '), ['Example-Model', 3])
+  // No offer in that case: another case of the same id still answers.
+  assert.deepEqual(price(twins(), 'EXAMPLE-MODEL'), ['example-model', 1])
+  assert.equal(price(twins(), 'other-model'), null)
+  // A failing offer is left out, unless the caller asks for failing ones too.
+  assert.deepEqual(price(twins(['Example-Model']), 'Example-Model'), ['example-model', 1])
+  assert.deepEqual(price(twins(['Example-Model']), 'Example-Model', true), ['Example-Model', 3])
+})

@@ -3,6 +3,7 @@ export * from './errors.js';
 export * from './channel-store-types.js';
 export * from './debug.js';
 export * from './pricing.js';
+export * from './advertised-pricing.js';
 export * from './unit-billing.js';
 export * from './usdc-utils.js';
 export * from './response-usage.js';

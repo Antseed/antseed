@@ -23,6 +23,7 @@ import {
   CONFIRMATION_RECHECK_SPACING_SECONDS,
   reportCellKey,
   reportKey,
+  sharedConfirmationCell,
   splitEpochRuns,
   type EpochCell,
   type RetryGiveUpV1,
@@ -505,6 +506,26 @@ test('the submission leaves out a held confirmation UNDETERMINED and says why', 
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
+})
+
+test('a confirmation made for two contracts still answers the one report left once the other is settled', () => {
+  const confirmed = (auditId: string, confirming: AuditCheckId[], reportedAt: number) => result('a', 'SAME', {
+    auditId, confirmsDiff: true, confirming, confirmingReportedAt: reportedAt,
+  } as Partial<ModelVerificationTargetResult>)
+  const cellsOf = (entry: ModelVerificationTargetResult) => ({
+    reportCells: splitEpochRuns(EPOCH, [run('r1', '2026-10-28T20:00:00.000Z', [{ model: 'm', results: [entry] }])]).reports,
+  })
+  const service = confirmed('x', ['kbf'], 1).service
+  const answered = (entry: ModelVerificationTargetResult, firstChecks: AuditCheckId[], firstReportedAt: number) => (
+    sharedConfirmationCell(cellsOf(entry), 'm', 'a', { service, firstChecks, firstReportedAt })?.result?.auditId
+  )
+  const both = confirmed('both', ['kbf', 'tokens'], 200)
+  assert.equal(answered(both, ['tokens'], 200), 'both')
+  assert.equal(answered(both, ['kbf'], 100), 'both', 'the KBF V2 report was the earlier one')
+  assert.equal(answered(both, ['kbf'], 201), undefined, 'a newer report is another one')
+  assert.equal(answered(both, ['billing'], 200), undefined, 'and so is one of other checks')
+  // Two checks of one contract are one report: it never answers one of them alone.
+  assert.equal(answered(confirmed('flips', ['kbf', 'flips'], 200), ['kbf'], 200), undefined)
 })
 
 test('the submission offers each report\'s own decided result after the seller\'s latest, so the one for the report waiting now can be sent', async () => {

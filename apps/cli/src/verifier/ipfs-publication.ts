@@ -7,7 +7,8 @@ import { safeServiceSlug } from './slug.js'
 const PINATA_UPLOAD_URL = 'https://uploads.pinata.cloud/v3/files'
 const PINATA_UPLOAD_ATTEMPTS = 3
 const PINATA_UPLOAD_TIMEOUT_MS = 10 * 60_000
-const PINATA_MAX_MULTIPART_FILES = 150
+/** The most files one upload takes; `splitBillingAudit` cuts a billing audit to it. */
+export const PINATA_MAX_MULTIPART_FILES = 150
 
 export interface VerificationPublicationFile {
   path: string

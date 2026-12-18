@@ -1,8 +1,8 @@
 import { ZeroAddress, type AbstractSigner } from 'ethers'
 import { AUDITOR_ROLE, VERIFIER_VERDICT, type KbfV2ServiceResult, type VerificationV2Suite } from '@antseed/node/payments'
-import { checkLabel, type AuditCheckId } from '../audit-checks.js'
+import { checkLabel, scopeConfirmation, type AuditCheckId } from '../audit-checks.js'
 import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
-import { MODEL_CHECK_BITS, projectModel, type ModelProjection } from './projection.js'
+import { MODEL_CHECK_BITS, modelCheckFlag, projectModel, type ModelProjection } from './projection.js'
 import { revertReason } from './outcome.js'
 import {
   guardRows, pruneAuditToKept, recheckRows, rowAuditedAt, sameCheckCandidate, selfOwnedAgents, sortRows,
@@ -59,12 +59,13 @@ export async function prepareKbfV2(input: {
     projected.push({ row, agentId, model })
   }
   // One SAME per seller by the model's verdict: `prepareModelAudits` chose it by every test's, so a service another test
-  // flagged can still be a SAME here. Chosen before anything on chain is read, so it is always the same service.
+  // flagged can still be a SAME here. Chosen before anything on chain is read, so it is always the same service. A SAME
+  // that confirms a KBF report is preferred and never dropped.
   const sameOf = oneSamePerSeller(projected)
   const ready: GuardedRow[] = []
   for (const { row, agentId, model } of projected) {
     const same = sameOf.get(agentId)
-    if (model.value === VERIFIER_VERDICT.SAME && same && same.serviceHash !== row.serviceHash) {
+    if (model.value === VERIFIER_VERDICT.SAME && same && same.serviceHash !== row.serviceHash && !isKbfConfirming(row)) {
       drop(row, `seller already verified for this model via ${same.service}; the bonus counts once per model`, 'one-same-per-seller')
       continue
     }
@@ -77,7 +78,7 @@ export async function prepareKbfV2(input: {
     }
     ready.push({
       agentId, serviceHash: row.serviceHash, verdict: model.value, flags: model.checks, auditedAt: rowAuditedAt(audit, row),
-      candidate: sameCheckCandidate(row, model.value, model.flaggedBy, model.passedBy),
+      candidate: sameCheckCandidate(row, model.value, model, modelCheckFlag),
       // Without a same-check to decide it again, the row keeps the confirmation its preparation stored.
       ...(!input.sameCheck && row.confirmation ? { confirmation: row.confirmation } : {}),
     })
@@ -107,15 +108,25 @@ export async function prepareKbfV2(input: {
   }
 }
 
-/** Each seller's one SAME among `rows`: the lowest service hash, the rule `prepareModelAudits` uses. */
-function oneSamePerSeller(
+/** Whether a row answers a KBF report: it carries a confirmation, or its evidence names a report of the KBF checks. */
+const isKbfConfirming = (row: ModelAuditSellerResultV1): boolean => (
+  Boolean(row.confirmation) || scopeConfirmation(row.confirming, modelCheckFlag) !== undefined
+)
+
+/**
+ * Each seller's one SAME among `rows`, the rule `prepareModelAudits` uses: a KBF-confirming one first, else the lowest
+ * service hash. A confirming SAME is never dropped (`prepareKbfV2`), so a seller can keep more than one.
+ */
+export function oneSamePerSeller(
   rows: ReadonlyArray<{ row: ModelAuditSellerResultV1; agentId: bigint; model: ModelProjection }>,
 ): Map<bigint, ModelAuditSellerResultV1> {
   const kept = new Map<bigint, ModelAuditSellerResultV1>()
   for (const { row, agentId, model } of rows) {
     if (model.value !== VERIFIER_VERDICT.SAME) continue
     const current = kept.get(agentId)
-    if (!current || row.serviceHash < current.serviceHash) kept.set(agentId, row)
+    const confirming = isKbfConfirming(row)
+    const better = !current || (confirming !== isKbfConfirming(current) ? confirming : row.serviceHash < current.serviceHash)
+    if (better) kept.set(agentId, row)
   }
   return kept
 }

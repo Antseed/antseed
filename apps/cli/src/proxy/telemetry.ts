@@ -1,7 +1,10 @@
-import { computeCostUsdc, isExposedResponseHeader, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
+import {
+  computeCostUsdc, extractRequestedService, isExposedResponseHeader, isRequestFreeByPrice, normalizeRoutedService, selectBillingRoute,
+  usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse, type ServicePricing,
+} from '@antseed/node'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { pickProviderForPeer } from './routing.js'
-import { extractRequestedService } from './request-utils.js'
+import { TELEMETRY_HEADERS } from './telemetry-headers.js'
 import { FREE_TIER_SERVED_COVERED, FREE_TIER_SERVED_HEADER } from '@antseed/node/free-tier-program'
 
 /** Whether the seller marked a response as covered by its free allowance (nothing charged). */
@@ -35,6 +38,7 @@ export type ResponseTelemetry = {
   usage: TokenUsageSummary
   pricing: RoutingPricing
   estimatedCostUsd: number | null
+  unitPriced: boolean | null
 }
 
 function toFiniteNumberOrNull(value: unknown): number | null {
@@ -53,12 +57,12 @@ function setFiniteNumberHeader(
 }
 
 function setPeerIdentityHeaders(headers: Record<string, string>, selectedPeer: PeerInfo): void {
-  headers['x-antseed-peer-id'] = selectedPeer.peerId
+  headers[TELEMETRY_HEADERS.peerId] = selectedPeer.peerId
   if (selectedPeer.publicAddress) {
-    headers['x-antseed-peer-address'] = selectedPeer.publicAddress
+    headers[TELEMETRY_HEADERS.peerAddress] = selectedPeer.publicAddress
   }
   if (selectedPeer.providers.length > 0) {
-    headers['x-antseed-peer-providers'] = selectedPeer.providers.join(',')
+    headers[TELEMETRY_HEADERS.peerProviders] = selectedPeer.providers.join(',')
   }
 }
 
@@ -69,9 +73,9 @@ type ResolvedPricing = {
 }
 
 function setPricingHeaders(headers: Record<string, string>, pricing: ResolvedPricing): void {
-  setFiniteNumberHeader(headers, 'x-antseed-input-usd-per-million', pricing.inputUsdPerMillion)
-  setFiniteNumberHeader(headers, 'x-antseed-output-usd-per-million', pricing.outputUsdPerMillion)
-  setFiniteNumberHeader(headers, 'x-antseed-cached-input-usd-per-million', pricing.cachedInputUsdPerMillion)
+  setFiniteNumberHeader(headers, TELEMETRY_HEADERS.inputPrice, pricing.inputUsdPerMillion)
+  setFiniteNumberHeader(headers, TELEMETRY_HEADERS.outputPrice, pricing.outputUsdPerMillion)
+  setFiniteNumberHeader(headers, TELEMETRY_HEADERS.cachedInputPrice, pricing.cachedInputUsdPerMillion)
 }
 
 /**
@@ -79,35 +83,95 @@ function setPricingHeaders(headers: Record<string, string>, pricing: ResolvedPri
  * second, speech character), so zero token prices alone do not make it free:
  * `1` when a published unit price is positive, `0` when none is.
  */
-function setUnitPricedHeader(headers: Record<string, string>, peer: PeerInfo, provider: string, service: string | null): void {
+function setUnitPricedHeader(
+  headers: Record<string, string>,
+  service: string | null,
+  unitPriced: boolean | null,
+): void {
   if (!service) return
-  const models = peer.providerServiceUnitBillingModels?.[provider]?.services?.[service]
-  const priced = Object.values(models ?? {}).some((model) => (model?.components ?? []).some((component) => component.priceUsd > 0))
-  headers['x-antseed-unit-priced'] = priced ? '1' : '0'
+  headers[TELEMETRY_HEADERS.unitPriced] = unitPriced ? '1' : '0'
 }
 
-function resolvePeerPricing(peer: PeerInfo, provider: string, service: string | null): ResolvedPricing {
-  const providerPricing = peer.providerPricing?.[provider]
-  if (providerPricing) {
-    const servicePricing = service ? providerPricing.services?.[service] : undefined
-    if (servicePricing) {
-      return {
-        inputUsdPerMillion: toFiniteNumberOrNull(servicePricing.inputUsdPerMillion),
-        outputUsdPerMillion: toFiniteNumberOrNull(servicePricing.outputUsdPerMillion),
-        cachedInputUsdPerMillion: toFiniteNumberOrNull(servicePricing.cachedInputUsdPerMillion),
-      }
-    }
+function findAdvertisedProvider(peer: PeerInfo, provider: string): string {
+  const wanted = provider.toLowerCase()
+  return peer.providers.find((candidate) => candidate.toLowerCase() === wanted)
+    ?? Object.keys(peer.providerPricing ?? {}).find((candidate) => candidate.toLowerCase() === wanted)
+    ?? provider
+}
+
+const UNKNOWN_PRICING: ResolvedPricing = Object.freeze({
+  inputUsdPerMillion: null,
+  outputUsdPerMillion: null,
+  cachedInputUsdPerMillion: null,
+})
+
+function toResolvedPricing(pricing: ServicePricing | null | undefined): ResolvedPricing {
+  if (!pricing) return UNKNOWN_PRICING
+  return {
+    inputUsdPerMillion: toFiniteNumberOrNull(pricing.inputUsdPerMillion),
+    outputUsdPerMillion: toFiniteNumberOrNull(pricing.outputUsdPerMillion),
+    cachedInputUsdPerMillion: toFiniteNumberOrNull(pricing.cachedInputUsdPerMillion),
+  }
+}
+
+/**
+ * Normalizes the requested service name the exact same way buyer-core (`resolveRequestBilling`)
+ * does before selecting a billing route, looking up active session pricing, or emitting the
+ * `x-antseed-service` telemetry header.
+ */
+export function resolveTelemetryService(
+  peer: PeerInfo,
+  request: SerializedHttpRequest,
+): string | undefined {
+  return normalizeRoutedService(extractRequestedService(peer, request))
+}
+
+/**
+ * Resolves the provider, token tariff, and unit-pricing flag from the same
+ * buyer-core billing route (`selectBillingRoute`) and free-by-price gate
+ * (`isRequestFreeByPrice`) that meter the request, so telemetry never diverges
+ * from signed spend (e.g., mixed-case provider keys or free pinned case-twin
+ * providers). On a paid billing fallback (no route-level token pricing), uses
+ * the active payment session's tariff when provided by the caller and leaves
+ * rates unknown (omitting rate headers) otherwise rather than reconstructing
+ * refreshed discovery pricing.
+ */
+function resolveTelemetryBilling(
+  peer: PeerInfo,
+  request: SerializedHttpRequest,
+  activeSessionPricing?: ServicePricing | null,
+): {
+  provider: string
+  service: string | null
+  pricing: ResolvedPricing
+  unitPriced: boolean | null
+} {
+  const service = resolveTelemetryService(peer, request) ?? null
+  const billingRoute = service ? selectBillingRoute(peer, request, service) : null
+  if (billingRoute) {
     return {
-      inputUsdPerMillion: toFiniteNumberOrNull(providerPricing.defaults.inputUsdPerMillion),
-      outputUsdPerMillion: toFiniteNumberOrNull(providerPricing.defaults.outputUsdPerMillion),
-      cachedInputUsdPerMillion: toFiniteNumberOrNull(providerPricing.defaults.cachedInputUsdPerMillion),
+      provider: billingRoute.provider,
+      service,
+      pricing: toResolvedPricing(billingRoute.tokenPricing ?? activeSessionPricing),
+      unitPriced: (billingRoute.unitModel?.components ?? []).some((component) => component.priceUsd > 0),
     }
   }
-
+  const provider = findAdvertisedProvider(peer, pickProviderForPeer(peer, request))
+  // When `selectBillingRoute` is null, mirror the buyer request handler's own free-by-price
+  // decision before treating the request as a paid session-tariff fallback.
+  if (service && isRequestFreeByPrice(peer, request)) {
+    return {
+      provider,
+      service,
+      pricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: null },
+      unitPriced: false,
+    }
+  }
   return {
-    inputUsdPerMillion: toFiniteNumberOrNull(peer.defaultInputUsdPerMillion),
-    outputUsdPerMillion: toFiniteNumberOrNull(peer.defaultOutputUsdPerMillion),
-    cachedInputUsdPerMillion: toFiniteNumberOrNull(peer.defaultCachedInputUsdPerMillion),
+    provider,
+    service,
+    pricing: toResolvedPricing(activeSessionPricing),
+    unitPriced: service ? false : null,
   }
 }
 
@@ -119,10 +183,9 @@ export function computeResponseTelemetry(
   request: SerializedHttpRequest,
   response: Pick<SerializedHttpResponse, 'statusCode' | 'headers' | 'body'>,
   selectedPeer: PeerInfo,
+  activeSessionPricing?: ServicePricing | null,
 ): ResponseTelemetry {
-  const provider = pickProviderForPeer(selectedPeer, request)
-  const service = extractRequestedService(request)
-  const pricing = resolvePeerPricing(selectedPeer, provider, service)
+  const { provider, service, pricing, unitPriced } = resolveTelemetryBilling(selectedPeer, request, activeSessionPricing)
   // The seller bills the same figure from the same bytes.
   const { usage: billed, estimated } = usageForBilling(request.body, response)
   const totalTokens = billed.inputTokens + billed.outputTokens
@@ -158,6 +221,7 @@ export function computeResponseTelemetry(
       cachedInputUsdPerMillion: pricing.cachedInputUsdPerMillion,
     },
     estimatedCostUsd,
+    unitPriced,
   }
 }
 
@@ -184,8 +248,32 @@ const BUYER_ROUTING_HEADERS = new Set([ROUTER_PEER_ID_HEADER, ROUTER_SERVICE_HEA
  * covered (`isExposedResponseHeader` is the same rule a seller applies).
  */
 export function withoutRouterHeaders(headers: Record<string, string>): Record<string, string> {
-  return Object.fromEntries(Object.entries(headers).filter(([name]) =>
-    isExposedResponseHeader(name) && !BUYER_ROUTING_HEADERS.has(name.toLowerCase())))
+  return filterResponseHeaders(headers, false)
+}
+
+/**
+ * Headers only the buyer sets on a response it passes on: its own request and timing, the seller it chose, the prices it
+ * resolved from the seller's offer, and the usage it signs for. A seller's copy of any of them is dropped in any letter
+ * case, so the client reads the buyer's value or none: a rate the offer does not set (a cached-input rate) stays absent,
+ * and the buyer then charges those tokens at the fresh rate.
+ */
+const BUYER_TELEMETRY_HEADERS: ReadonlySet<string> = new Set(Object.values(TELEMETRY_HEADERS))
+
+/** The seller's headers the buyer passes on (`withoutRouterHeaders`), without its copies of the buyer's own telemetry. */
+function withoutBuyerTelemetryHeaders(headers: Record<string, string>): Record<string, string> {
+  return filterResponseHeaders(headers, true)
+}
+
+/**
+ * The exposed headers of a response, in one pass, without the buyer's routing headers and, with `stripTelemetry`, its
+ * own telemetry headers, each name compared in lower case.
+ */
+function filterResponseHeaders(headers: Record<string, string>, stripTelemetry: boolean): Record<string, string> {
+  return Object.fromEntries(Object.entries(headers).filter(([name]) => {
+    if (!isExposedResponseHeader(name)) return false
+    const lower = name.toLowerCase()
+    return !BUYER_ROUTING_HEADERS.has(lower) && !(stripTelemetry && BUYER_TELEMETRY_HEADERS.has(lower))
+  }))
 }
 
 export function attachAntseedTelemetryHeaders(
@@ -195,26 +283,26 @@ export function attachAntseedTelemetryHeaders(
   requestId: string,
   latencyMs: number,
 ): Record<string, string> {
-  const headers: Record<string, string> = withoutRouterHeaders(upstreamHeaders)
-  headers['x-antseed-request-id'] = requestId
-  headers['x-antseed-latency-ms'] = String(Math.max(0, Math.floor(latencyMs)))
+  const headers: Record<string, string> = withoutBuyerTelemetryHeaders(upstreamHeaders)
+  headers[TELEMETRY_HEADERS.requestId] = requestId
+  headers[TELEMETRY_HEADERS.latency] = String(Math.max(0, Math.floor(latencyMs)))
   setPeerIdentityHeaders(headers, selectedPeer)
-  setFiniteNumberHeader(headers, 'x-antseed-peer-reputation', selectedPeer.reputationScore)
-  setFiniteNumberHeader(headers, 'x-antseed-peer-current-load', selectedPeer.currentLoad)
-  setFiniteNumberHeader(headers, 'x-antseed-peer-max-concurrency', selectedPeer.maxConcurrency)
-  headers['x-antseed-provider'] = telemetry.pricing.provider
+  setFiniteNumberHeader(headers, TELEMETRY_HEADERS.peerReputation, selectedPeer.reputationScore)
+  setFiniteNumberHeader(headers, TELEMETRY_HEADERS.peerCurrentLoad, selectedPeer.currentLoad)
+  setFiniteNumberHeader(headers, TELEMETRY_HEADERS.peerMaxConcurrency, selectedPeer.maxConcurrency)
+  headers[TELEMETRY_HEADERS.provider] = telemetry.pricing.provider
   if (telemetry.pricing.service) {
-    headers['x-antseed-service'] = telemetry.pricing.service
+    headers[TELEMETRY_HEADERS.service] = telemetry.pricing.service
   }
   setPricingHeaders(headers, telemetry.pricing)
-  setUnitPricedHeader(headers, selectedPeer, telemetry.pricing.provider, telemetry.pricing.service)
-  headers['x-antseed-token-source'] = telemetry.usage.source
-  headers['x-antseed-input-tokens'] = String(telemetry.usage.inputTokens)
-  headers['x-antseed-cached-input-tokens'] = String(telemetry.usage.cachedInputTokens)
-  headers['x-antseed-output-tokens'] = String(telemetry.usage.outputTokens)
-  headers['x-antseed-total-tokens'] = String(telemetry.usage.totalTokens)
+  setUnitPricedHeader(headers, telemetry.pricing.service, telemetry.unitPriced)
+  headers[TELEMETRY_HEADERS.tokenSource] = telemetry.usage.source
+  headers[TELEMETRY_HEADERS.inputTokens] = String(telemetry.usage.inputTokens)
+  headers[TELEMETRY_HEADERS.cachedInputTokens] = String(telemetry.usage.cachedInputTokens)
+  headers[TELEMETRY_HEADERS.outputTokens] = String(telemetry.usage.outputTokens)
+  headers[TELEMETRY_HEADERS.totalTokens] = String(telemetry.usage.totalTokens)
   if (telemetry.estimatedCostUsd !== null && Number.isFinite(telemetry.estimatedCostUsd)) {
-    headers['x-antseed-estimated-cost-usd'] = telemetry.estimatedCostUsd.toFixed(6)
+    headers[TELEMETRY_HEADERS.estimatedCost] = telemetry.estimatedCostUsd.toFixed(6)
   }
   return headers
 }
@@ -228,15 +316,15 @@ export function attachStreamingAntseedHeaders(
   selectedPeer: PeerInfo,
   request: SerializedHttpRequest,
   firstTokenMs?: number,
+  activeSessionPricing?: ServicePricing | null,
 ): Record<string, string> {
-  const headers: Record<string, string> = withoutRouterHeaders(upstreamHeaders)
-  headers['x-antseed-request-id'] = request.requestId
-  if (firstTokenMs !== undefined) headers['x-antseed-first-token-ms'] = String(Math.max(0, Math.floor(firstTokenMs)))
+  const headers: Record<string, string> = withoutBuyerTelemetryHeaders(upstreamHeaders)
+  headers[TELEMETRY_HEADERS.requestId] = request.requestId
+  if (firstTokenMs !== undefined) headers[TELEMETRY_HEADERS.firstToken] = String(Math.max(0, Math.floor(firstTokenMs)))
   setPeerIdentityHeaders(headers, selectedPeer)
-  const service = extractRequestedService(request)
-  if (service) headers['x-antseed-service'] = service
-  const provider = pickProviderForPeer(selectedPeer, request)
-  setPricingHeaders(headers, resolvePeerPricing(selectedPeer, provider, service))
-  setUnitPricedHeader(headers, selectedPeer, provider, service)
+  const { service, pricing, unitPriced } = resolveTelemetryBilling(selectedPeer, request, activeSessionPricing)
+  if (service) headers[TELEMETRY_HEADERS.service] = service
+  setPricingHeaders(headers, pricing)
+  setUnitPricedHeader(headers, service, unitPriced)
   return headers
 }

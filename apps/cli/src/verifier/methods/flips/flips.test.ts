@@ -184,13 +184,13 @@ test('a model no longer audited is refused and has no FLIPS settings; FLIPS on t
   const { record, rule } = recordOf(fixture('swap-caught-near-threshold'))
   const stored = { ...record, rule: rule.id, referenceUpstream: null, reasks: 0, ...judgeFlips(record, rule) } as FlipsV1
   const storedFor = (model: string) => flipsAlone({ ...stored, draw: { ...stored.draw, model } })
-  for (const model of ['gemini-3.1-pro-preview', 'gpt-6.1-sol', 'gpt-6-astra', 'minimax-m3']) {
+  for (const model of ['gemini-3.1-pro-preview', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6.2-astra', 'minimax-m3']) {
     assert.equal(findAuditedModelKey(model), undefined, `${model} is not audited`)
     assert.throws(() => resolveVerifierCommandModels(undefined, model, false), /not an audited model/, model)
     assert.equal(flipsRequestFor(model).measured, false, `${model} keeps no FLIPS settings`)
   }
-  // The eval never measured GPT-6.2 Sol, GPT-6.2 Astra or Gemini 4 Neon: a FLIPS flag on them is recorded only.
-  for (const model of ['gpt-6.2-sol', 'gpt-6.2-astra', 'gemini-4-neon']) {
+  // The eval never measured GPT-6.2 Sol, GPT-6.3 Astra or Gemini 4 Neon: a FLIPS flag on them is recorded only.
+  for (const model of ['gpt-6.2-sol', 'gpt-6.3-astra', 'gemini-4-neon']) {
     assert.equal(findAuditedModelKey(model), model)
     assert.equal(verdictOf(readingsOfEvidence(storedFor(model), 'SAME', { ...TABLE_COUNTS, flips: COUNTING }), 'SAME').verdict, 'SAME', `${model} was never measured`)
   }
@@ -539,7 +539,7 @@ test('the finish reason is read in each API\'s own terms', () => {
 
 test('a stored FLIPS is the audit\'s own: the confirmation stage exactly when it confirms FLIPS, and the audit\'s model', async () => {
   const record = await stored(fakeSeller((call) => symbols(['amber', 'basin'], call + 300)))
-  const context = (audit: { confirming?: AuditCheckId[]; referenceModel?: string; epoch?: string; auditor?: string }) => ({ auditedPeerId: PEER, records: {}, reader: 'submit' as const, audit })
+  const context = (audit: { confirming?: AuditCheckId[]; referenceModel?: string; epoch?: string; auditor?: string }) => ({ auditedPeerId: PEER, auditedService: MODEL, records: {}, reader: 'submit' as const, audit })
   assert.doesNotThrow(() => FLIPS_CHECK.validate(record, context({ referenceModel: MODEL })))
   assert.throws(() => FLIPS_CHECK.validate(record, context({ confirming: ['flips'], referenceModel: MODEL })), /stage is not the one its audit calls for/)
   assert.doesNotThrow(() => FLIPS_CHECK.validate(record, context({ confirming: ['output-cap'], referenceModel: MODEL })), 'a confirmation of another test is a first look for FLIPS')

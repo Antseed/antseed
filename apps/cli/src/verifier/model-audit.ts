@@ -50,8 +50,8 @@ import type { AlreadyOnChain, SubmissionCandidate } from './submission-delta.js'
 import { confirmationReportKey } from './epoch-plan.js'
 import {
   ALL_TESTS_FORMAT, AUDIT_CHECK_IDS, NO_RECORD_REASON_LENGTH, auditVerdictReason, checksWith, earliestAuditorTime, inactiveChecks, readingsOfEvidence,
-  readingsOfSummary, validateCheckRecordsAgainstSummary, validateNoRecord, verdictOf,
-  type AuditCheckId, type AuditVerdictValue, type CheckReading, type InactiveTest, type ReportOfAudit,
+  readingsOfSummary, scopeConfirmation, validateCheckRecordsAgainstSummary, validateNoRecord, verdictOf,
+  type AuditCheckId, type AuditVerdictValue, type CheckReading, type InactiveTest, type ReportOfAudit, type ScopedConfirmation,
 } from './audit-checks.js'
 import { METHODS } from './methods/index.js'
 import { asError, normalized } from './utils.js'
@@ -231,6 +231,11 @@ export interface ModelAuditEvidenceV1 {
   results: ModelAuditSellerResultV1[]
   excluded: ExcludedSellerAuditV1[]
   /**
+   * Which of a billing audit's transactions this evidence goes with, when its rows are more than one transaction holds
+   * (`splitBillingAudit`): each chunk has its own evidence, so a sent chunk never stands for another.
+   */
+  billingChunk?: { chunk: number; chunkCount: number }
+  /**
    * A dry run's shortened waits (`verifier.testTiming`) from its run manifest, so a reader tells its timing from the
    * rules'. Absent on every run that waits as the rules say, and so on every audit recorded on Base.
    */
@@ -267,6 +272,19 @@ export interface ResultReadings {
   questions: AuditVerdictValue
   /** The tests a confirmation repeats; null on a first look. */
   confirming: AuditCheckId[] | null
+  /** The billing check's accusations (`judgement.diffFindings`) and every finding code it recorded; null when it judged nothing. */
+  billing: { diffFindings: string[]; findings: string[] } | null
+}
+
+/** The tests of one result, read from its evidence. */
+function resultReadingsOf(evidence: ProxyAuditEvidenceV1, questions: AuditVerdictValue): ResultReadings {
+  const judgement = evidence.billing?.judgement ?? null
+  return {
+    readings: readingsOfEvidence(evidence, questions),
+    questions,
+    confirming: evidence.confirming ? [...evidence.confirming.checks] : null,
+    billing: judgement ? { diffFindings: [...judgement.diffFindings], findings: judgement.findings.map((finding) => finding.code) } : null,
+  }
 }
 
 export interface PreparedModelAudit {
@@ -404,9 +422,19 @@ export async function prepareModelAudits(input: {
   /**
    * The verdict the contract this is prepared for takes from a result's tests, when it takes only some of them
    * (`projectModel`). `sameCheck` and the one SAME per seller then go by it, and the decisions only choose each seller's
-   * row: the publisher runs its guards, the same-check among them, on the rows chosen and says what it leaves out.
+   * row: the publisher runs its guards, the same-check among them, on the rows chosen and says what it leaves out. Null
+   * when none of the contract's tests ran for the result: it stands for nothing there and never takes a seller's row.
    */
-  projectCandidate?: (input: ResultReadings) => { verdict: VerifierVerdict; flaggedBy: AuditCheckId[]; passedBy: AuditCheckId[] }
+  projectCandidate?: (input: ResultReadings) => { verdict: VerifierVerdict; flaggedBy: AuditCheckId[]; passedBy: AuditCheckId[] } | null
+  /** With `projectCandidate`, the tests that contract has a check bit for: a result confirms its reports by those alone. */
+  checkFlags?: (check: AuditCheckId) => number
+  /**
+   * False when every service of a seller keeps its own row (the billing audits, which judge each service's bills).
+   * Default true: at most one SAME per seller and model, since KBF V2's seller bonus counts once per model.
+   */
+  oneSamePerSeller?: boolean
+  /** Added to each evidence file's name, so two contracts' audits of one run never share a file. */
+  evidenceSuffix?: string
   /** Set when the evidence is not published: every DIFF is left out with this reason, since no confirmer could read it. */
   unpublishedDiffs?: string
 }): Promise<{
@@ -654,12 +682,16 @@ export async function prepareModelAudits(input: {
 
     allExcluded.push(...excluded.map((entry) => ({ ...entry, model })))
     if (accepted.length === 0 || referenceModel === null) continue
+    // The report a row confirms, as the contract prepared for reads it: none of it when the row confirms only another's.
+    const confirmingOf = ({ evidence }: (typeof accepted)[number]): ScopedConfirmation | undefined => (
+      input.checkFlags ? scopeConfirmation(evidence.confirming, input.checkFlags) : evidence.confirming
+    )
     const candidatesOf = (): SubmissionCandidate[] => accepted.map((entry) => ({
       agentId: entry.agentId,
       serviceHash: serviceHash(entry.result.service),
       verdict: verifierVerdict(entry.result.status),
       auditedAt: auditedAt(entry),
-      confirmsDiff: entry.result.confirmsDiff === true,
+      confirmsDiff: entry.result.confirmsDiff === true && (!input.checkFlags || confirmingOf(entry) !== undefined),
     }))
     const drop = (index: number, reason: string, code: string): void => {
       const { result } = accepted[index]!
@@ -668,16 +700,16 @@ export async function prepareModelAudits(input: {
       accepted.splice(index, 1)
     }
     const projections = new Map(!input.projectCandidate ? [] : accepted.map((entry) => {
-      const questions = questionsVerdictOf(entry.result)
-      return [entry, input.projectCandidate!({
-        readings: readingsOfEvidence(entry.evidence, questions), questions,
-        confirming: entry.evidence.confirming ? [...entry.evidence.confirming.checks] : null,
-      })] as const
+      return [entry, input.projectCandidate!(resultReadingsOf(entry.evidence, questionsVerdictOf(entry.result)))] as const
     }))
     // The confirmation decision of every row first: the choice of one row per seller depends on it.
-    if (input.sameCheck) {
-      const decisions = await input.sameCheck(modelHash(referenceModel), candidatesOf().map((candidate, index) => {
-        const entry = accepted[index]!
+    // A row the contract's tests say nothing about is asked nothing and never takes a seller's row.
+    const judged = accepted.filter((entry) => projections.get(entry) !== null)
+    if (input.sameCheck && judged.length > 0) {
+      const candidates = candidatesOf()
+      const decisions = await input.sameCheck(modelHash(referenceModel), judged.map((entry) => {
+        const candidate = candidates[accepted.indexOf(entry)]!
+        const confirming = confirmingOf(entry)
         // The tests' readings of this evidence once: the three lists come from them.
         const readings = readingsOfEvidence(entry.evidence, questionsVerdictOf(entry.result))
         return {
@@ -688,11 +720,11 @@ export async function prepareModelAudits(input: {
           betweenBy: readings.filter((reading) => reading.between === true).map((reading) => reading.check),
           // Freshness is the earliest request used, on the auditor's clock, over the first set and its extra sets (0: none).
           auditedAt: earliestAuditorTime([entry.evidence, entry.extensionEvidence, entry.extension2Evidence]) ?? 0,
-          ...(entry.evidence.confirming ? { confirming: entry.evidence.confirming } : {}),
+          ...(confirming ? { confirming } : {}),
           ...projections.get(entry),
         }
       }))
-      for (const [index, entry] of accepted.entries()) {
+      for (const [index, entry] of judged.entries()) {
         const decision = decisions[index]
         if (decision) entry.decision = decision
       }
@@ -705,7 +737,7 @@ export async function prepareModelAudits(input: {
     {
       const sends = (entry: (typeof accepted)[number]) => entry.decision?.kind === 'send'
       const rank = (entry: (typeof accepted)[number]): number => (
-        sends(entry) && entry.evidence.confirming ? 3 : sends(entry) ? 2 : entry.alternate ? 0 : 1
+        projections.get(entry) === null ? 0 : sends(entry) && confirmingOf(entry) ? 3 : sends(entry) ? 2 : entry.alternate ? 0 : 1
       )
       const kept = new Map<string, number>()
       for (const [index, entry] of accepted.entries()) {
@@ -717,6 +749,10 @@ export async function prepareModelAudits(input: {
       for (let index = accepted.length - 1; index >= 0; index -= 1) {
         const entry = accepted[index]!
         if (kept.get(`${entry.agentId}:${serviceHash(entry.result.service)}`) === index) continue
+        if (projections.get(entry) === null) {
+          drop(index, 'no test of this contract ran for this seller', 'no-billing-test')
+          continue
+        }
         const winner = accepted[kept.get(`${entry.agentId}:${serviceHash(entry.result.service)}`) ?? -1]
         drop(index, entry.alternate
           ? 'another report\'s result of this seller, not sent for the report waiting now'
@@ -726,11 +762,17 @@ export async function prepareModelAudits(input: {
     }
     // After the choice, so the SAME kept per seller is the same one whether or not it is already on-chain (another of
     // its services is never sent in its place).
-    {
+    if (input.oneSamePerSeller !== false) {
       const before = accepted.length
       const sameExcluded: typeof excluded = []
       const keptRows = new Map(accepted.map((entry) => [entry.result.auditId, entry.result]))
-      keepOneSamePerSeller(accepted, sameExcluded, (entry) => (projections.get(entry)?.verdict ?? verifierVerdict(entry.result.status)) === verifierVerdict('SAME'))
+      keepOneSamePerSeller(
+        accepted, sameExcluded,
+        (entry) => (projections.get(entry)?.verdict ?? verifierVerdict(entry.result.status)) === verifierVerdict('SAME'),
+        // A SAME that answers a waiting report (sent for it, or naming one this contract reads and not excluded) is
+        // never the one dropped: it carries a confirmation another auditor's report waits on.
+        (entry) => entry.decision?.kind === 'send' || (entry.decision?.kind !== 'exclude' && confirmingOf(entry) !== undefined),
+      )
       for (const entry of sameExcluded) decide(model, keptRows.get(entry.auditId ?? '') ?? entry, 'excluded', 'one-same-per-seller')
       // As before: these are listed in the published evidence too.
       excluded.push(...sameExcluded)
@@ -809,7 +851,7 @@ export async function prepareModelAudits(input: {
     for (let part = 1; part <= partCount; part += 1) {
       const slice = accepted.slice((part - 1) * maxResults, part * maxResults)
       const key = partCount === 1 ? model : `${model}#${part}`
-      const evidencePath = modelAuditEvidencePath(input.evidenceDir, input.manifest.runId, key)
+      const evidencePath = modelAuditEvidencePath(input.evidenceDir, input.manifest.runId, `${key}${input.evidenceSuffix ?? ''}`)
       const evidenceDirectory = dirname(evidencePath)
       const references: PreparedModelAudit['references'] = []
       const referenceEntries: ModelAuditEvidenceV1['references'] = []
@@ -874,11 +916,10 @@ export async function prepareModelAudits(input: {
       const results: ModelAuditSellerResultV1[] = slice.map(({ agentId, result, evidence, extensionEvidence, extension2Evidence, confirmation }, index) => {
         // The tests' readings of this evidence once: the audit's verdict, and each list of the row, come from them.
         const questions = questionsVerdictOf(result)
-        const readings = readingsOfEvidence(evidence, questions)
+        const read = resultReadingsOf(evidence, questions)
+        const { readings } = read
         const audit = verdictOf(readings, questions, evidence.confirming?.checks)
-        resultReadings[resultTimeKey(agentId, serviceHash(result.service))] = {
-          readings, questions, confirming: evidence.confirming ? [...evidence.confirming.checks] : null,
-        }
+        resultReadings[resultTimeKey(agentId, serviceHash(result.service))] = read
         const betweenBy = readings.filter((reading) => reading.between === true).map((reading) => reading.check)
         return {
         agentId: agentId.toString(),
@@ -1086,26 +1127,31 @@ export async function sentAuditTimes(
 
 /**
  * The seller bonus is meant to count once per verified model, but the contract counts SAME services.
- * So each seller gets at most one SAME per model on-chain: the one with the lowest service hash,
- * which every auditor picks the same way. Extra SAMEs stay in the evidence as excluded; DIFF and
- * UNDETERMINED results are always submitted.
+ * So each seller gets at most one SAME per model on-chain: a confirming one first (it answers a report
+ * another auditor waits on), else the one with the lowest service hash, which every auditor picks the
+ * same way. A confirming SAME is never dropped, so two of them both stay. Extra SAMEs stay in the
+ * evidence as excluded; DIFF and UNDETERMINED results are always submitted.
  */
-function keepOneSamePerSeller<T extends { agentId: bigint; result: ModelAuditSummaryV1['results'][number] }>(
+export function keepOneSamePerSeller<T extends { agentId: bigint; result: ModelAuditSummaryV1['results'][number] }>(
   accepted: T[],
   excluded: ExcludedSellerAuditV1[],
   isSame: (entry: T) => boolean,
+  isConfirming: (entry: T) => boolean = () => false,
 ): void {
-  const kept = new Map<string, { service: string; hash: string }>()
+  const kept = new Map<string, { service: string; hash: string; confirming: boolean }>()
   for (const entry of accepted) {
     if (!isSame(entry)) continue
     const { agentId, result } = entry
     const hash = serviceHash(result.service)
+    const confirming = isConfirming(entry)
     const current = kept.get(agentId.toString())
-    if (!current || hash < current.hash) kept.set(agentId.toString(), { service: result.service, hash })
+    const better = !current || (confirming !== current.confirming ? confirming : hash < current.hash)
+    if (better) kept.set(agentId.toString(), { service: result.service, hash, confirming })
   }
   for (let index = accepted.length - 1; index >= 0; index -= 1) {
-    const { agentId, result } = accepted[index]!
-    if (!isSame(accepted[index]!)) continue
+    const entry = accepted[index]!
+    const { agentId, result } = entry
+    if (!isSame(entry) || isConfirming(entry)) continue
     const keep = kept.get(agentId.toString())!
     if (serviceHash(result.service) === keep.hash) continue
     accepted.splice(index, 1)

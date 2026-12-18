@@ -2,14 +2,14 @@
 title: Model verification
 sidebar_label: Overview
 slug: /verify/overview
-description: How Antseed checks that sellers serve the models they advertise, what the results mean, and how they affect routing and ANTS rewards.
+description: How Antseed checks that sellers serve the models they advertise and bill them correctly, what the results mean, and how they affect routing and ANTS rewards.
 ---
 
 # Model verification
 
 When you pay a seller for Claude Opus or GLM, you should get Claude Opus or GLM, not a cheaper model sold under the same name. Model verification is how the network checks this. Independent auditors buy from sellers like any other buyer, test the answers, and record the result on-chain, where anyone can look it up.
 
-The first method running on the network is the **KBF audit**. More methods will follow. Each records its own results, and one registry combines them into their effect on ANTS rewards.
+The first method is the **KBF audit**, which checks the model. **Billing audits**, made in the same run, check that a seller bills what was sent and delivered. More methods will follow. Each records its own results, and one registry combines them into their effect on ANTS rewards.
 
 ## How a KBF audit works
 
@@ -29,12 +29,12 @@ Audit requests are ordinary paid requests with no special label, and the seller 
 
 A few rules keep this fair:
 
-- One auditor can't mark a seller DIFF on its own. A DIFF is recorded only after a second auditor tests the same seller on its own material and the same check flags it again. Lifting a DIFF that still counts takes two auditors as well.
-- Results expire. A result counts for the epoch it was given in and the next one, so one to two weeks. Sellers are audited every epoch, except in the one after a DIFF, and a seller that fixes its setup recovers once the DIFF expires or two auditors clear it.
+- One auditor can't mark a seller DIFF on its own. A DIFF is recorded only after a second auditor tests the same seller on its own material and the same check flags it again.
+- Results expire. A result counts for the epoch it was given in and the next one, so one to two weeks. Sellers are audited every epoch, except in the one after a DIFF (so the DIFF stands through that epoch), and a seller that fixes its setup recovers once the DIFF expires and the next SAME lands.
 - Each result covers one service: one seller's offer of one model.
 - The evidence is public. The questions, the seller's answers and the statistics go to IPFS, and anyone can run the same check again.
 
-The auditors also look at how a seller counts and bills tokens. Those findings are published with the evidence, and they don't change the on-chain result.
+The auditors also check how a seller counts and bills tokens. That gives a separate billing result, **CLEAN**, **FAULT** or **UNDETERMINED**, and never changes the model result. A FAULT also needs two auditors that find the same problem, and it expires the same way. See [Billing audits](/docs/model-verification#billing-audits).
 
 ## What a result changes
 
@@ -54,7 +54,7 @@ The auditors also look at how a seller counts and bills tokens. Those findings a
 | 4 | −64% |
 | 5 or more | No points at all |
 
-A seller with 6 SAME services and no DIFF earns 112% of its usual points. Its buyers earn 112% too. With 6 SAME and 1 DIFF, both get 96% of that, about 107.5%. Because staker rewards follow the points of the seller's pool, people staking in that pool see the same effect.
+A seller with 6 SAME services and no DIFF earns 112% of its usual points. Its buyers earn 112% too. With 6 SAME and 1 DIFF, both get 96% of that, about 107.5%. A billing FAULT takes away 10% or 50% per service, depending on the check, and turns the bonus off too. Because staker rewards follow the points of the seller's pool, people staking in that pool see the same effect.
 
 These are the contracts' default settings, and they apply once the points adjustment is switched on. The contracts are [not on Base mainnet yet](/docs/contracts#verification-contracts), and until they are, buyers there apply no results to routing. The contract owner can change the settings, and a change applies from the next settlement.
 

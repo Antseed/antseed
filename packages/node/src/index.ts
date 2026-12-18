@@ -114,6 +114,11 @@ export type { FreeTierLimit, FreeTierLimitStakeTier } from '@antseed/buyer-core'
 export { reconcileStoredChannels, type ChannelReconcileResult, type LivePaymentSessions } from '@antseed/buyer-core';
 // The verifier's output-token checks read a seller's signed answer exactly as the buyer bills it.
 export { isRequestFreeByPrice, isRouteFreeByPrice, usageForBilling } from '@antseed/buyer-core';
+// The service, route and price the buyer bills a request under: its telemetry and the verifier's price screens use them too.
+export {
+  advertisedPeerDefaultPricing, buildAdvertisedServicePricingMap, extractRequestedService, normalizeRoutedService,
+  resolveAdvertisedSessionPricing, selectBillingRoute,
+} from '@antseed/buyer-core';
 
 // Submodule re-exports (commonly used)
 export {
@@ -417,9 +422,9 @@ export { SellerPaymentManager } from './payments/seller-payment-manager.js';
 export type { SellerPaymentConfig, ReserveFailure } from './payments/seller-payment-manager.js';
 export { ChannelStore } from './payments/channel-store.js';
 export type { StoredChannel, StoredReceipt } from './payments/channel-store.js';
-export { getChainConfig, resolveChainConfig, DEFAULT_CHAIN_ID, CHAIN_CONFIGS, VERIFICATION_V2_ADDRESS_KEYS, verificationV2Addresses } from './payments/chain-config.js';
+export { getChainConfig, resolveChainConfig, DEFAULT_CHAIN_ID, CHAIN_CONFIGS, VERIFICATION_V2_ADDRESS_KEYS, VERIFICATION_V2_MODULE_KEYS, verificationV2Addresses } from './payments/chain-config.js';
 export { COLONY_POOL_RUNTIME_CODE_HASHES } from './payments/generated-contract-addresses.js';
-export type { ChainConfig, RecognizedUsageDeployment, UsdcEthSwapDeployment, VerificationV2AddressKey, VerificationV2Addresses } from './payments/chain-config.js';
+export type { ChainConfig, RecognizedUsageDeployment, UsdcEthSwapDeployment, VerificationV2AddressKey, VerificationV2Addresses, VerificationV2ModuleKey } from './payments/chain-config.js';
 export { formatUsdc, parseUsdc } from './payments/usdc-utils.js';
 export { ProxyMux } from './proxy/proxy-mux.js';
 export { encodeHttpRequest, encodeHttpResponse, decodeHttpRequest, decodeHttpResponse } from './proxy/request-codec.js';

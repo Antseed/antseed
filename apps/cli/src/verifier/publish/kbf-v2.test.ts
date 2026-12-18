@@ -66,7 +66,7 @@ function auditOf(rows: Row[]): PreparedModelAudit {
     references: referenceIds.map((referenceId) => ({ path: `/evidence/run/references/${referenceId}.json`, reference: { referenceId } })) as unknown as PreparedModelAudit['references'],
     auditEvidencePaths: sets.map((set) => `/evidence/sellers/${set.audit.evidencePath.split('/').at(-1)}`), referenceEvidence: [],
     auditedAt: Object.fromEntries(keys.map((key) => [key, 100])),
-    readings: Object.fromEntries(rows.map((row, index) => [keys[index]!, { readings: row.readings, questions: row.questions, confirming: null }])),
+    readings: Object.fromEntries(rows.map((row, index) => [keys[index]!, { readings: row.readings, questions: row.questions, confirming: null, billing: null }])),
   }
 }
 
@@ -227,4 +227,26 @@ test('a seller gets one SAME per model by the model\'s verdict, also for a servi
   assert.deepEqual((await sent([same('7', { serviceHash: low }), flagged(high, 'tokens')], { verdict: VERIFIER_VERDICT.SAME, checks: 0 })).sent, [])
   // Another seller's SAME, and the same seller's DIFF on another service, are theirs.
   assert.deepEqual((await sent([same('7', { serviceHash: low }), diff('7', { serviceHash: high }), same('8', { serviceHash: high })])).sent, [[7n, low], [7n, high], [8n, high]])
+})
+
+test('a SAME that confirms a KBF report is the seller\'s SAME, and every confirming SAME is kept', async () => {
+  const [low, mid, high] = ['0x' + '0a'.repeat(32), '0x' + '0b'.repeat(32), '0x' + '0c'.repeat(32)] as [string, string, string]
+  const confirmingOf = (checks: CheckReading['check'][]) => ({ extra: { confirming: { checks, reportedAt: 1 } } as Partial<ModelAuditSellerResultV1> })
+  const kbfConfirming = confirmingOf(['kbf'])
+  const sent = async (rows: Row[]) => {
+    const prepared = await prepareKbfV2({ suite: fakeSuite().suite, self: SELF, audit: auditOf(rows) })
+    return { sent: prepared.results.map((row) => [row.agentId, row.serviceHash]), dropped: prepared.dropped.map((row) => [row.serviceHash, row.code]) }
+  }
+  // A KBF-confirming SAME on the higher service hash wins over a plain one, or one confirming a billing report.
+  for (const other of [same('7', { serviceHash: low }), same('7', { serviceHash: low, ...confirmingOf(['billing']) })]) {
+    assert.deepEqual(await sent([other, same('7', { serviceHash: high, ...kbfConfirming })]), { sent: [[7n, high]], dropped: [[low, 'one-same-per-seller']] })
+  }
+  // Two KBF-confirming SAMEs both go out; a lower, non-confirming third is the one dropped.
+  assert.deepEqual(await sent([same('7', { serviceHash: low }), same('7', { serviceHash: mid, ...kbfConfirming }), same('7', { serviceHash: high, ...kbfConfirming })]), {
+    sent: [[7n, mid], [7n, high]], dropped: [[low, 'one-same-per-seller']],
+  })
+  // Without a confirming SAME, the lowest service hash as before.
+  assert.deepEqual(await sent([same('7', { serviceHash: high }), same('7', { serviceHash: low }), same('7', { serviceHash: mid })]), {
+    sent: [[7n, low]], dropped: [[high, 'one-same-per-seller'], [mid, 'one-same-per-seller']],
+  })
 })

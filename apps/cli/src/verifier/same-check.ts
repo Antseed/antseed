@@ -5,9 +5,9 @@ import { VERIFIER_VERDICT, modelHash, serviceHash as hashService, type ModelAudi
 import type { ConfirmationTarget, ReportEvent } from './pending-confirmations.js'
 import { sanitizeOutcomeSummary } from './outcome-reason.js'
 import {
-  ALL_TESTS_FORMAT, AUDIT_CHECK_IDS, CONFIRMATION_ONLY_FINDINGS, assertSellerSignatures, describeAuditCheck, flaggingChecks, sameConfirmation,
+  ALL_TESTS_FORMAT, AUDIT_CHECK_IDS, CONFIRMATION_ONLY_FINDINGS, assertSellerSignatures, describeAuditCheck, confirmationAnswers, flaggingChecks,
   validateStoredChecks,
-  type AuditCheckId, type ConfirmationOnlyCheckId, type ConfirmationOnlyFinding,
+  type AuditCheckId, type ConfirmationOnlyCheckId, type ConfirmationOnlyFinding, type ScopedConfirmation,
 } from './audit-checks.js'
 import { adjudicateQuestions } from './model-audit.js'
 import { modelCheckFlag } from './publish/projection.js'
@@ -102,8 +102,11 @@ export type SameCheckCandidate = SubmissionCandidate & {
   passedBy: readonly AuditCheckId[]
   /** Checks scored between their bars where such a score clears like a pass (`betweenChecks`); none when absent. */
   betweenBy?: readonly AuditCheckId[]
-  /** The report the audit's evidence says it confirms (`ProxyAuditEvidenceV1.confirming`); absent on a first look. */
-  confirming?: { checks: readonly AuditCheckId[]; reportedAt?: number }
+  /**
+   * The report the audit's evidence says it confirms (`ProxyAuditEvidenceV1.confirming`), in the checks of the contract
+   * decided for alone (`scopeConfirmation`); absent on a first look, and on a confirmation of another contract's report.
+   */
+  confirming?: ScopedConfirmation
 }
 
 export interface PublishedFlagReader {
@@ -118,6 +121,8 @@ export interface PublishedFlagReader {
   reportRound(agentId: bigint, serviceHash: string): Promise<number>
   /** Unix seconds of a block. */
   blockTimestamp(blockNumber: number): Promise<number>
+  /** The contract's check bits a test's flag can stand for, 0 for a test it has none for; default KBF V2's (`modelCheckFlag`). */
+  checkFlags?(check: AuditCheckId): number
 }
 
 /** What `createPublishedFlagReader` reads of the chain: the verifier client gives it. */
@@ -125,6 +130,7 @@ export interface PublishedFlagChain {
   queryModelAudits(filter: { model: string; auditor: string }, fromBlock: number): Promise<ModelAuditedEvent[]>
   reportRound(agentId: bigint, serviceHash: string): Promise<number>
   provider: { getBlock(blockNumber: number): Promise<{ timestamp: number } | null> }
+  checkFlags?(check: AuditCheckId): number
 }
 
 /**
@@ -141,6 +147,7 @@ export function createPublishedFlagReader(chain: PublishedFlagChain, fetchText: 
       if (!block) throw new Error(`block ${blockNumber} is unavailable`)
       return block.timestamp
     },
+    ...(chain.checkFlags ? { checkFlags: chain.checkFlags } : {}),
   }
 }
 
@@ -235,7 +242,7 @@ export function decide(
       checks: AUDIT_CHECK_IDS.filter((check) => firsts.some((first) => first.checks.includes(check))),
       reportedAt: Math.max(...firsts.map((first) => first.reportedAt)),
     }
-    if (!sameConfirmation(candidate.confirming, live)) {
+    if (!confirmationAnswers(candidate.confirming, live)) {
       return { kind: 'exclude', code: 'confirms-another-report', reason: 'this audit confirms another report than the DIFF waiting now; it is not sent, and the seller is audited again' }
     }
   }
@@ -368,6 +375,7 @@ export function waitingDiffs(
 export function firstFlagReader(reader: PublishedFlagReader): (report: ReportEvent, agentId: bigint, serviceHash: string) => Promise<FirstFlag> {
   const audits = new Map<string, Promise<PublishedModelAudit>>()
   const flags = new Map<string, Promise<FirstFlag>>()
+  const flagOf = reader.checkFlags ?? modelCheckFlag
   return (report, agentId, serviceHash) => {
     const flagKey = `${getAddress(report.auditor)}:${report.transactionHash.toLowerCase()}:${agentId}:${normalized(serviceHash)}`
     let flag = flags.get(flagKey)
@@ -382,7 +390,7 @@ export function firstFlagReader(reader: PublishedFlagReader): (report: ReportEve
         const published = await audit
         const { checks: flagged, peerId } = await published.checksOf(agentId, serviceHash)
         const named = report.checkFlags ?? 0
-        const checks = named === 0 ? flagged : flagged.filter((check) => (modelCheckFlag(check) & named) !== 0)
+        const checks = named === 0 ? flagged : flagged.filter((check) => (flagOf(check) & named) !== 0)
         if (checks.length === 0) throw new Error(`its evidence for agent ${agentId} shows no flag of a check its report names`)
         return {
           auditor: getAddress(report.auditor),
@@ -461,6 +469,7 @@ interface PublishedModelAudit {
 }
 
 async function readPublishedModelAudit(reader: PublishedFlagReader, report: ReportEvent): Promise<PublishedModelAudit> {
+  const flagOf = reader.checkFlags ?? modelCheckFlag
   const events = await reader.modelAudits({ model: report.modelHash, auditor: report.auditor }, report.blockNumber)
   const sameTx = events.filter((entry) => (
     entry.transactionHash.toLowerCase() === report.transactionHash.toLowerCase()
@@ -553,8 +562,13 @@ async function readPublishedModelAudit(reader: PublishedFlagReader, report: Repo
         && typeof entry['serviceHash'] === 'string' && normalized(entry['serviceHash']) === normalized(serviceHash)
       ))
       if (!result) throw new Error(`its evidence has no result for agent ${agentId} on this service`)
-      if (result['verdict'] !== 'DIFF') throw new Error(`its evidence gives agent ${agentId} ${String(result['verdict'])}, not DIFF`)
+      const notDiff = new Error(`its evidence gives agent ${agentId} ${String(result['verdict'])}, not DIFF`)
+      // Every published result has the verdict of all its tests. Only an audit that confirms the other contract's report
+      // can flag here under another verdict: what it found besides that report is a first look for this contract.
+      if (result['verdict'] !== 'DIFF' && !isRecord(result['confirming'])) throw notDiff
       const first = await sellerEvidence(result['audit'], agentId, serviceHash, result['referenceId'])
+      const confirming = first.confirming?.checks ?? []
+      if (result['verdict'] !== 'DIFF' && (confirming.length === 0 || confirming.some((check) => flagOf(check) !== 0))) throw notDiff
       if (typeof result['peerId'] !== 'string' || normalized(result['peerId']) !== normalized(first.target.peerId)) {
         throw new Error(`its result for agent ${agentId} names another seller address than its audit evidence is about`)
       }

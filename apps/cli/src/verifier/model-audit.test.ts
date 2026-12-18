@@ -15,9 +15,11 @@ import {
   prepareModelAudits,
   sentAuditTimes,
   auditFinishedAt,
+  keepOneSamePerSeller,
   preparedFromEvidence,
   readModelAuditEvidence,
   readModelAuditLedger,
+  resultTimeKey,
   validateAuditMatchesSummary,
   writeModelAuditEvidence,
   writeModelAuditLedger,
@@ -29,11 +31,12 @@ import {
   peerIdOf,
   freshReferenceFixture,
   referenceFixture,
+  signedBilling,
   writeCalibratedEpochSet,
   writeSignedAuditRun,
   type FixtureAudit,
 } from './model-audit-fixtures.test-support.js'
-import { readVerifierRunManifest } from './audit-artifacts.js'
+import { readVerifierRunManifest, type ModelAuditSummaryV1 } from './audit-artifacts.js'
 import type { ProxyAuditEvidenceV1 } from './proxy-evidence.js'
 import { pooledCloseCallVerdict } from './close-call.js'
 import { EPOCH_QUESTION_SET_METHOD, retireEpochQuestionSet } from './probe-bank.js'
@@ -63,6 +66,8 @@ async function withRun(
     auditWindow?: Parameters<typeof prepareModelAudits>[0]['auditWindow']
     sameCheck?: Parameters<typeof prepareModelAudits>[0]['sameCheck']
     projectCandidate?: Parameters<typeof prepareModelAudits>[0]['projectCandidate']
+    oneSamePerSeller?: boolean
+    evidenceSuffix?: string
   } = {},
 ): Promise<void> {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-model-audit-'))
@@ -85,6 +90,8 @@ async function withRun(
       ...(options.auditWindow ? { auditWindow: options.auditWindow } : {}),
       ...(options.sameCheck ? { sameCheck: options.sameCheck } : {}),
       ...(options.projectCandidate ? { projectCandidate: options.projectCandidate } : {}),
+      ...(options.oneSamePerSeller === undefined ? {} : { oneSamePerSeller: options.oneSamePerSeller }),
+      ...(options.evidenceSuffix ? { evidenceSuffix: options.evidenceSuffix } : {}),
     })
     await body({ evidenceDir, prepared })
   } finally {
@@ -640,6 +647,49 @@ test('submits one SAME per seller and model, but every DIFF', async () => {
     for (const exclusion of prepared.excluded) assert.match(exclusion.reason, /bonus counts once per model/)
     assert.equal(entry.evidence.excluded.length, 2)
   })
+})
+
+test('one SAME per seller: a confirming SAME wins over a lower service hash and is never dropped', () => {
+  const [low, mid, high] = ['model-a', 'model-a-fast', 'model-a-alias', 'model-a-mini'].sort((a, b) => (serviceHash(a) < serviceHash(b) ? -1 : 1)) as [string, string, string]
+  type Entry = { agentId: bigint; confirming: boolean; result: ModelAuditSummaryV1['results'][number] }
+  const entry = (service: string, confirming = false, agentId = 1n): Entry => ({
+    agentId, confirming, result: { peerId: 'peer', agentId: String(agentId), service, auditId: `${agentId}-${service}` } as unknown as Entry['result'],
+  })
+  const choose = (entries: Entry[], isConfirming?: (entry: Entry) => boolean) => {
+    const accepted = [...entries]
+    const excluded: Parameters<typeof keepOneSamePerSeller>[1] = []
+    keepOneSamePerSeller(accepted, excluded, () => true, isConfirming)
+    return { kept: accepted.map((kept) => kept.result.service), excluded: excluded.map((row) => [row.service, row.reason.match(/via (\S+);/)?.[1]]) }
+  }
+  const confirming = (row: Entry) => row.confirming
+  // A confirming SAME on a higher service hash is the seller's SAME; the lower non-confirming one goes.
+  assert.deepEqual(choose([entry(low), entry(high, true)], confirming), { kept: [high], excluded: [[low, high]] })
+  // A SAME that confirms only another contract's report counts as none here: the caller's predicate says no.
+  assert.deepEqual(choose([entry(low), entry(high)], confirming), { kept: [low], excluded: [[high, low]] })
+  // Two confirming SAMEs both stay; a third, lower and non-confirming, is dropped.
+  assert.deepEqual(choose([entry(low), entry(mid, true), entry(high, true)], confirming), { kept: [mid, high], excluded: [[low, mid]] })
+  // Without confirmations, the lowest service hash, as every auditor picks it.
+  assert.deepEqual(choose([entry(high), entry(low), entry(mid)], confirming), { kept: [low], excluded: [[mid, low], [high, low]] })
+  assert.deepEqual(choose([entry(high, true), entry(low, true)]), { kept: [low], excluded: [[high, low]] }, 'no predicate: none confirms')
+  // Each seller is its own.
+  assert.deepEqual(choose([entry(low, false, 2n), entry(high, true)], confirming).kept, [low, high])
+})
+
+test('for the billing audits every service of a seller keeps its row, with what the billing check found, in a file of its own', async () => {
+  const seller = sellers[0]!
+  const overbilled: FixtureAudit = { ...audit('1', seller, 'model-a', 'DIFF'), questionsVerdict: 'SAME' }
+  overbilled.billing = await signedBilling({
+    audit: overbilled, behaviour: { protocols: ['anthropic-messages'], cache: 'exact', inflateInput: 1_500, inflateFrom: 2 },
+  })
+  const rows: FixtureAudit[] = [overbilled, { ...audit('1', sellers[2]!, 'model-a'), service: 'model-a-fast' }, { ...audit('1', sellers[1]!, 'model-a'), service: 'model-a-alias' }]
+  await withRun(rows, async ({ prepared }) => {
+    const [entry] = prepared.audits as [PreparedModelAudit]
+    assert.deepEqual([entry.results.length, prepared.excluded], [3, []])
+    assert.match(entry.evidencePath, /_billing\.evidence\.json$/)
+    const billingOf = (service: string) => entry.readings![resultTimeKey(1n, serviceHash(service))]!.billing
+    assert.ok(billingOf('model-a')!.diffFindings.includes('INFLATED_INPUT'))
+    assert.equal(billingOf('model-a-fast'), null, 'no billing check ran')
+  }, { oneSamePerSeller: false, evidenceSuffix: ' billing' })
 })
 
 test('kbf-extension-v2 close calls get a second extra set and are re-verified from all three evidence files', async () => {

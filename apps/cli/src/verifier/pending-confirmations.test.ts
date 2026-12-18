@@ -24,9 +24,11 @@ import {
   pendingConfirmations,
   verdictTallies,
   waitingReportBlocks,
+  mergeConfirmationTargets,
+  type ConfirmationTarget,
   type ReportEvent,
 } from './pending-confirmations.js'
-import { localConfirmationDecision } from './audit-checks.js'
+import { localConfirmationDecision, type AuditCheckId } from './audit-checks.js'
 
 const A = getAddress('0x00000000000000000000000000000000000000a1')
 const B = getAddress('0x00000000000000000000000000000000000000b2')
@@ -719,4 +721,22 @@ test('an operator with two keys gets one confirmation turn, then the next operat
   assert.equal(confirmerAt(LATE + CONFIRMATION_WINDOW_SECONDS, payoutByAuditor), hot, 'the turns start over')
   // Keys without a shared payout are operators of their own.
   assert.equal(confirmerAt(LATE), sibling)
+})
+
+test('a seller both contracts wait for is confirmed once for both; on two services the second follows the first', () => {
+  const target = (service: string, checks: AuditCheckId[], firstReportedAt: number, ownReportedAt: number | null = null): ConfirmationTarget => ({
+    agentId: 5n, service, waiting: [{ verdict: 'DIFF', reports: 1, required: 2 }], ownReportedAt, firstChecks: checks, firstReportedAt,
+  })
+  const of = (entry: ConfirmationTarget) => new Map([['model-a', new Map([['5', entry]])]])
+  const merged = (kbf: ConfirmationTarget, billing: ConfirmationTarget) => mergeConfirmationTargets([of(kbf), of(billing)]).get('model-a')!.get('5')!
+
+  const both = merged(target('model-a', ['kbf'], 1_000), target('Model-A', ['tokens', 'billing'], 2_000, 1_500))
+  assert.deepEqual([...both.firstChecks!].sort(), ['billing', 'kbf', 'tokens'], 'every check either report names is repeated')
+  assert.deepEqual([both.firstReportedAt, both.ownReportedAt, both.waiting.length, both.next], [2_000, 1_500, 2, undefined], 'fresh for the later report')
+
+  const [model, billing] = [target('model-a', ['kbf'], 1_000), target('model-a-fast', ['tokens'], 2_000)]
+  assert.deepEqual(merged(model, billing), { ...model, next: billing })
+
+  // A seller only one contract waits for stays as it is.
+  assert.deepEqual(mergeConfirmationTargets([new Map(), of(billing)]).get('model-a')!.get('5'), billing)
 })

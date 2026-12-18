@@ -1,4 +1,4 @@
-import { keccak256, toUtf8Bytes } from 'ethers';
+import { keccak256, toUtf8Bytes, type EventLog } from 'ethers';
 import { compareHex } from './contract-client.js';
 
 /** The verdict of a model audit: `AntseedKbfAuditsV2.ModelVerdict`. */
@@ -30,6 +30,10 @@ export interface EventPosition {
   transactionHash: string;
 }
 
+export function positionOf(log: EventLog): EventPosition {
+  return { blockNumber: log.blockNumber, logIndex: log.index, transactionHash: log.transactionHash };
+}
+
 /** `ServiceAudited`: one auditor's report on one seller service. */
 export interface ServiceAuditedEvent extends EventPosition {
   agentId: bigint;
@@ -50,7 +54,7 @@ export interface ServiceAuditedEvent extends EventPosition {
   required: number;
 }
 
-/** `ModelAudited`: one per submission, naming its evidence. */
+/** `ModelAudited`, or billing's `BillingModelAudited`: one per submission, naming its evidence. */
 export interface ModelAuditedEvent extends EventPosition {
   modelHash: string;
   auditor: string;

@@ -11,6 +11,7 @@ import { AntseedWashTradingPointsPolicy } from "../../policies/AntseedWashTradin
 import { AntseedStaking } from "../../staking/AntseedStaking.sol";
 import { AntseedAuditorRegistry } from "../../verification/AntseedAuditorRegistry.sol";
 import { AntseedVerificationRegistry } from "../../verification/AntseedVerificationRegistry.sol";
+import { AntseedBillingAudits, BillingCodes } from "../../verification/modules/AntseedBillingAudits.sol";
 import { AntseedKbfAuditsV2 } from "../../verification/modules/AntseedKbfAuditsV2.sol";
 import { MockERC8004Registry } from "../mocks/MockERC8004Registry.sol";
 import { MockUSDC } from "../mocks/MockUSDC.sol";
@@ -24,15 +25,17 @@ contract CleanWashTradingStatus is IAntseedWashTradingStatus {
     }
 }
 
-/// @notice The four V2 contracts (auditor registry, verification registry, rewards and KBF) together,
+/// @notice The V2 contracts (auditor registry, verification registry, rewards, KBF and billing) together,
 ///         read through the points policy registry the way usage accounting reads them. Slot 7 holds a
 ///         mock module that stands in for a later verification method.
 contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
     uint256 private constant NOW_EPOCH = 10;
     uint256 private constant AGENT = 7;
     uint8 private constant KBF_SLOT = 0;
+    uint8 private constant BILLING_SLOT = 2;
     uint8 private constant MOCK_SLOT = 7;
     bytes32 private constant KBF_MODEL = keccak256("example-kbf-model");
+    bytes32 private constant BILLED_MODEL = keccak256("example-billed-model");
     uint256 private constant RAW = 1_000_000;
 
     AntseedKbfAuditsV2.ModelVerdict private constant SAME = AntseedKbfAuditsV2.ModelVerdict.SAME;
@@ -42,12 +45,14 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
     AntseedPointsPolicyRegistry private chain;
     MockVerificationModule private mockModule;
     AntseedKbfAuditsV2 private kbf;
+    AntseedBillingAudits private billing;
     MockERC8004Registry private identity;
 
     address private seller = address(0x5E11);
     address private sellerOwner = address(0x0A11);
     address private buyer = address(0xC1);
     address[2] private kbfAuditors = [address(0xCBF0), address(0xCBF1)];
+    address[2] private billingAuditors = [address(0xB111), address(0xB112)];
 
     function setUp() public {
         _deployStack();
@@ -92,6 +97,49 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         g.maxBuyerBonusBps = 2_000;
         g.canRevokeBonuses = canRevokeBonuses;
         verificationRegistry.setModule(KBF_SLOT, address(kbf), g);
+    }
+
+    /// @dev Billing with the guardrails its migration gives it, and two auditors.
+    function _deployBilling() private {
+        billing = new AntseedBillingAudits(
+            address(registry),
+            address(verificationRegistry),
+            address(rewards),
+            address(pools),
+            address(identity),
+            address(this)
+        );
+        _setBillingSlot(true);
+        rewards.setAudit(address(billing), true);
+        for (uint256 i; i < billingAuditors.length; ++i) {
+            _addAuditor(billingAuditors[i], registry.ROLE_BILLING());
+        }
+    }
+
+    function _setBillingSlot(bool canRevokeBonuses) private {
+        AntseedVerificationRegistry.ModuleGuardrails memory g;
+        g.enabled = true;
+        g.canRevokeBonuses = canRevokeBonuses;
+        verificationRegistry.setModule(BILLING_SLOT, address(billing), g);
+    }
+
+    function _billingReport(
+        address auditor,
+        bytes32 service,
+        AntseedBillingAudits.BillingVerdict verdict,
+        uint16 faultFlags
+    ) private {
+        AntseedBillingAudits.ServiceBillingResult[] memory list = new AntseedBillingAudits.ServiceBillingResult[](1);
+        list[0] = AntseedBillingAudits.ServiceBillingResult(AGENT, service, verdict, faultFlags);
+        vm.prank(auditor);
+        billing.submitBillingAudit(NOW_EPOCH, BILLED_MODEL, keccak256("evidence"), "ipfs://example", list);
+    }
+
+    /// @dev Both billing auditors report a FAULT with `faultFlags` for `service`.
+    function _billingFault(bytes32 service, uint16 faultFlags) private {
+        for (uint256 i; i < billingAuditors.length; ++i) {
+            _billingReport(billingAuditors[i], service, AntseedBillingAudits.BillingVerdict.FAULT, faultFlags);
+        }
     }
 
     function _settle() private view returns (uint256 sellerPoints, uint256 buyerPoints) {
@@ -164,6 +212,114 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         _assertSettles(12_192, "96% cap times KBF's +2% and the other module's +25%");
         _setKbfSlot(true);
         _assertSettles(9_600, "revoked again at once");
+    }
+
+    // ── KBF (slot 0) with billing audits (slot 2) ────────────────────
+
+    /// @dev A confirmed billing fault cuts the seller and the buyer alike and cancels KBF's SAME bonus,
+    ///      because billing's slot may revoke bonuses; one report alone changes nothing.
+    function test_billingFaultCutsBothSidesAndRevokesTheKbfBonus() public {
+        _setKbfSlot(false); // as M005 wires KBF
+        _deployBilling();
+        bytes32 service = bytes32(uint256(1));
+        _kbfAudit(service, SAME);
+        _assertSettles(10_200, "KBF SAME +2%");
+
+        _billingReport(
+            billingAuditors[0],
+            service,
+            AntseedBillingAudits.BillingVerdict.FAULT,
+            BillingCodes.FAULT_INPUT_OVERBILL
+        );
+        _assertSettles(10_200, "one report is no fault");
+        _billingReport(
+            billingAuditors[1],
+            service,
+            AntseedBillingAudits.BillingVerdict.FAULT,
+            BillingCodes.FAULT_INPUT_OVERBILL
+        );
+        _assertSettles(9_000, "10% cut on both sides, KBF's +2% gone");
+        (uint16 sellerBps, uint16 buyerBps, bool fault) = verificationRegistry.agentMultipliers(AGENT);
+        assertEq(sellerBps, 9_000);
+        assertEq(buyerBps, 9_000);
+        assertTrue(fault);
+
+        _setBillingSlot(false);
+        _assertSettles(9_180, "a slot that may not revoke leaves the bonus: 90% of 102%");
+        _setBillingSlot(true);
+        _assertSettles(9_000, "revoked again at once");
+
+        verificationRegistry.setModuleEnabled(BILLING_SLOT, false);
+        _assertSettles(10_200, "without billing, KBF's bonus stands");
+    }
+
+    /// @dev Caps of different modules multiply; billing's own cuts add up over the faulted services.
+    function test_billingAndKbfCutsMultiply() public {
+        _setKbfSlot(false);
+        _deployBilling();
+        _kbfAudit(bytes32(uint256(1)), SAME);
+        _kbfAudit(bytes32(uint256(2)), DIFF);
+        _assertSettles(9_792, "KBF alone: its DIFF's 96% and, on a slot that revokes nothing, its SAME's +2%");
+        _billingFault(bytes32(uint256(1)), BillingCodes.FAULT_INPUT_OVERBILL);
+        _assertSettles(8_640, "96% of 90%: billing's FAULT revokes KBF's bonus");
+        _billingFault(bytes32(uint256(3)), BillingCodes.FAULT_OUTPUT_OVERBILL);
+        _assertSettles(3_840, "96% of 40%: 10% for one service and 50% for another");
+    }
+
+    /// @dev A clean bill gives no bonus and an observe-only fault cuts nothing, so KBF's bonus stands beside
+    ///      both.
+    function test_cleanAndObserveOnlyBillingLeaveTheKbfBonus() public {
+        _setKbfSlot(false);
+        _deployBilling();
+        _kbfAudit(bytes32(uint256(1)), SAME);
+        _billingReport(billingAuditors[0], bytes32(uint256(1)), AntseedBillingAudits.BillingVerdict.CLEAN, 0);
+        _assertSettles(10_200, "CLEAN");
+        _billingFault(bytes32(uint256(2)), BillingCodes.FAULT_CLAIM_OVERCHARGE);
+        _assertSettles(10_200, "observe-only");
+    }
+
+    /// @dev Two faulting billing keys that pay one address are one reporter, so KBF's bonus stands until a
+    ///      second payout confirms.
+    function test_billingKeysOfOnePayoutNeverCutTheKbfBonus() public {
+        _setKbfSlot(false);
+        _deployBilling();
+        address operator = address(0xC01D);
+        address[2] memory shared = [address(0xB113), address(0xB114)];
+        for (uint256 i; i < shared.length; ++i) {
+            registry.setAuditorPayout(shared[i], operator); // before the first role: applies at once
+            _addAuditor(shared[i], registry.ROLE_BILLING());
+        }
+        bytes32 service = bytes32(uint256(1));
+        _kbfAudit(service, SAME);
+        for (uint256 i; i < shared.length; ++i) {
+            _billingReport(
+                shared[i],
+                service,
+                AntseedBillingAudits.BillingVerdict.FAULT,
+                BillingCodes.FAULT_INPUT_OVERBILL
+            );
+        }
+        _assertSettles(10_200, "one payout, one report");
+        _billingReport(
+            billingAuditors[0],
+            service,
+            AntseedBillingAudits.BillingVerdict.FAULT,
+            BillingCodes.FAULT_INPUT_OVERBILL
+        );
+        _assertSettles(9_000, "confirmed by another payout");
+    }
+
+    /// @dev Usage accounting records the cut points of a faulting seller for both sides.
+    function test_usageAccountingRecordsTheBillingCut() public {
+        _setKbfSlot(false);
+        _deployBilling();
+        AntseedUsageAccounting accounting = new AntseedUsageAccounting(address(pools), address(this), address(gate));
+        accounting.setPointsPolicy(address(chain));
+        _kbfAudit(bytes32(uint256(1)), SAME);
+        _billingFault(bytes32(uint256(1)), BillingCodes.FAULT_OUTPUT_OVERBILL);
+        accounting.accruePoints(bytes32(uint256(1)), buyer, seller, 10_000e6);
+        assertEq(accounting.agentEpochUsage(NOW_EPOCH, AGENT).points, 5_000e6);
+        assertEq(accounting.buyerAgentEpochUsage(NOW_EPOCH, buyer, AGENT).points, 5_000e6);
     }
 
     function test_undeterminedChangesNoSettlement() public {

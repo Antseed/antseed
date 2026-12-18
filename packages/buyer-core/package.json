@@ -31,6 +31,10 @@
       "import": "./dist/index.js",
       "types": "./dist/index.d.ts"
     },
+    "./advertised-pricing": {
+      "import": "./dist/advertised-pricing.js",
+      "types": "./dist/advertised-pricing.d.ts"
+    },
     "./base-evm-client": {
       "import": "./dist/base-evm-client.js",
       "types": "./dist/base-evm-client.d.ts"
