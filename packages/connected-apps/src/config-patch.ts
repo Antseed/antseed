@@ -442,8 +442,9 @@ export type WrittenModels = {
  * Whether the tool picks only from the model list written into its config, so
  * a config written without the gateway's list and with none saved leaves it
  * with nothing to use. Every format decides: a new one must say. goose and
- * Hermes list models too, but discover them from the gateway when their
- * config has none; Codex keeps its catalog, and the others need no list.
+ * Hermes list models too. goose can discover models itself; Hermes only
+ * does so when the gateway list could not be read. Codex keeps its catalog,
+ * and the others need no list.
  */
 const NEEDS_MODEL_LIST = {
   opencode: true,
@@ -459,9 +460,9 @@ const NEEDS_MODEL_LIST = {
   'claude-desktop': false,
 } satisfies Record<NonNullable<ConfigPatchDef['format']>, boolean>;
 
-/** Whether the tool can use only the models its config lists (see NEEDS_MODEL_LIST). */
-export function configPatchNeedsModelList(patch: ConfigPatchDef): boolean {
-  return NEEDS_MODEL_LIST[patch.format ?? 'opencode'];
+/** Whether the tool needs a static list. A loaded Hermes list disables discovery. */
+export function configPatchNeedsModelList(patch: ConfigPatchDef, modelsLoaded = false): boolean {
+  return NEEDS_MODEL_LIST[patch.format ?? 'opencode'] || (patch.format === 'hermes' && modelsLoaded);
 }
 
 /** A ConfigPatchTarget (or legacy buyer port) normalized for the writers. */
@@ -603,7 +604,7 @@ export function writeConfigPatch(patch: ConfigPatchDef, target: ConfigPatchTarge
   return {
     modelIds: [...(picked ? modelIds : t.modelIds)].sort(),
     defaulted: [...defaulted].sort(),
-    ...(!t.legacy && empty && configPatchNeedsModelList(patch) ? { needsModelRetry: true as const } : {}),
+    ...(!t.legacy && empty && configPatchNeedsModelList(patch, t.modelsLoaded) ? { needsModelRetry: true as const } : {}),
     ...(savedModelsKept !== undefined ? { savedModelsKept } : {}),
   };
 }
