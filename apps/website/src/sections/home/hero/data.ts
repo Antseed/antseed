@@ -4,6 +4,10 @@ export const PILL = {href: '/blog/funding-the-open-intelligence-network/', lead:
 export const TITLE = {ink: 'The open', muted: 'intelligence network'};
 
 export const GATEWAY_COMMAND = 'curl -fsSL https://antseed.com/install.sh | bash';
+/** The skill's static file, served at the site's root. */
+export const SKILL_PATH = '/skill.md';
+/** What a visitor pastes into their coding agent to set up Antseed from the skill. */
+export const SKILL_LINE = `Set me up with Antseed using antseed.com${SKILL_PATH}`;
 
 export type Build = {os: Os; id: string; detail: string};
 export const BUILDS: Build[] = [

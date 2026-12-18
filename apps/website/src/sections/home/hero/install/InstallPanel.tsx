@@ -2,7 +2,7 @@ import {useEffect, useRef, useState, type JSX, type KeyboardEvent, type ReactNod
 import clsx from 'clsx';
 import Link from '@docusaurus/Link';
 import {OS_NAMES, useDesktopDownload, type Os} from '../../../../parts/DownloadButton/useDesktopDownload';
-import {ASSETS, GATEWAY_COMMAND} from '../data';
+import {ASSETS, GATEWAY_COMMAND, SKILL_LINE, SKILL_PATH} from '../data';
 import {UI_ATTR} from '../seed/hand';
 import {OsIcon} from './OsIcon';
 import {VersionsDialog} from './VersionsDialog';
@@ -14,11 +14,6 @@ import {CopyField} from '../../../../parts/CopyField';
 import {useTabThumb} from './useTabThumb';
 import styles from './InstallPanel.module.css';
 
-type TabId = 'app' | 'gateway';
-const TABS: {id: TabId; label: string}[] = [
-  {id: 'app', label: 'Desktop app'},
-  {id: 'gateway', label: 'Set Up Gateway'},
-];
 const KEY_STEP: Record<string, (i: number, n: number) => number> = {
   ArrowRight: (i) => i + 1, ArrowLeft: (i) => i - 1, Home: () => 0, End: (_, n) => n - 1,
 };
@@ -49,10 +44,18 @@ function PhoneFace({destination, labelSuffix = '', runsOn, computer}: {
   );
 }
 
-/** The gateway's install command with its copy button. `focus`: the copy button takes the focus when it appears, in place of the
+/** What each copy row holds: the gateway's install command, typed in a terminal, or the skill's line, pasted into an agent. */
+const COPY_ROWS = {
+  gateway: {value: GATEWAY_COMMAND, label: 'Command to copy'},
+  skill: {value: SKILL_LINE, label: 'Line to copy'},
+};
+
+/** A line to copy with its copy button: the gateway's install command by default. `focus`: the copy button takes the focus when it appears, in place of the
  *  button that revealed the command, so a keyboard or screen reader keeps its place. Where the browser blocks copying, the whole
- *  command shows under the row, selected to copy by hand, since a narrow row cuts it short. */
-function CommandRow({focus = false}: {focus?: boolean}): JSX.Element {
+ *  command shows under the row, selected to copy by hand, since a narrow row cuts it short. The skill's line wraps and has no `$`. */
+function CommandRow({focus = false, mode = 'gateway'}: {focus?: boolean; mode?: keyof typeof COPY_ROWS}): JSX.Element {
+  const {value, label} = COPY_ROWS[mode];
+  const line = mode === 'skill';
   const {copied, copy} = useCopy();
   const [manual, setManual] = useState(false);
   const button = useRef<HTMLButtonElement>(null);
@@ -60,17 +63,28 @@ function CommandRow({focus = false}: {focus?: boolean}): JSX.Element {
   // cleared first, so a second failed try shows the field again, focused and selected
   const onCopy = async () => {
     setManual(false);
-    setManual(!(await copy(GATEWAY_COMMAND)));
+    setManual(!(await copy(value)));
   };
   return (
     <>
-      <div className={styles.row}>
-        <em className={styles.prompt}>$</em><code className={styles.command}>{GATEWAY_COMMAND}</code>
+      <div className={clsx(styles.row, line && styles.lineRow)}>
+        {!line && <em className={styles.prompt}>$</em>}<code className={clsx(styles.command, line && styles.wrap)}>{value}</code>
         <button ref={button} className={styles.copy} type="button" aria-label={copied ? 'Copied' : 'Copy'} onClick={onCopy}>
           <img src={copied ? CHECK_ICON : ASSETS.copy} width={14} height={14} alt="" />
         </button>
       </div>
-      {manual && <CopyField value={GATEWAY_COMMAND} label="Command to copy" />}
+      {manual && <CopyField value={value} label={label} />}
+    </>
+  );
+}
+
+/** The skill: the line to paste into a coding agent, the same on every screen, and a link to the skill itself. */
+function SkillPanel(): JSX.Element {
+  return (
+    <>
+      <CommandRow mode="skill" />
+      {/* pathname:// keeps the router out of it: the skill is a static file */}
+      <p className={styles.foot}>Paste it into your coding agent. No deposit needed for free models. <Link to={`pathname://${SKILL_PATH}`}>Read the skill →</Link></p>
     </>
   );
 }
@@ -125,9 +139,15 @@ function AppPanel(): JSX.Element {
   );
 }
 
-const PANELS: Record<TabId, () => JSX.Element> = {app: AppPanel, gateway: GatewayPanel};
+/** The tabs in order, the skill first and open by default. `short`: the label on a phone's narrow bar, where the three full labels don't fit. */
+const TABS = [
+  {id: 'skill', label: 'Agent skill', short: 'Skill', Panel: SkillPanel},
+  {id: 'app', label: 'Desktop app', short: 'Desktop', Panel: AppPanel},
+  {id: 'gateway', label: 'Set Up Gateway', short: 'Gateway', Panel: GatewayPanel},
+];
 
-/** How to start: the Desktop app's download, or the AI gateway's install command; on a phone, each tab's way in (PhoneFace). */
+/** How to start: the line that sets Antseed up from the skill, the Desktop app's download, or the AI gateway's install command; on a
+ *  phone, the app's and the gateway's way in (PhoneFace). */
 export function InstallPanel({rootRef}: {rootRef?: RefObject<HTMLDivElement | null>}): JSX.Element {
   const [selected, setSelected] = useState(0);
   const list = useRef<HTMLDivElement>(null);
@@ -148,15 +168,16 @@ export function InstallPanel({rootRef}: {rootRef?: RefObject<HTMLDivElement | nu
       <div ref={list} className={styles.tabs} role="tablist" aria-label="How to start">
         {TABS.map((t, i) => (
           <button key={t.id} type="button" role="tab" id={`hero-tab-${t.id}`} aria-selected={i === selected} aria-controls={`hero-panel-${t.id}`}
-            tabIndex={i === selected ? 0 : -1} onClick={() => setSelected(i)} onKeyDown={(e) => onKey(e, i)}>{t.label}</button>
+            tabIndex={i === selected ? 0 : -1} onClick={() => setSelected(i)} onKeyDown={(e) => onKey(e, i)}>
+            <span className={styles.tabLong}>{t.label}</span><span className={styles.tabShort}>{t.short}</span>
+          </button>
         ))}
       </div>
       <div className={styles.panels}>
-        {TABS.map((t, i) => {
-          const Panel = PANELS[t.id];
+        {TABS.map(({id, Panel}, i) => {
           return (
-            <div key={t.id} ref={(el) => { panels.current[i] = el; }} className={styles.panel} id={`hero-panel-${t.id}`} role="tabpanel"
-              aria-labelledby={`hero-tab-${t.id}`} inert={i !== selected}>
+            <div key={id} ref={(el) => { panels.current[i] = el; }} className={styles.panel} id={`hero-panel-${id}`} role="tabpanel"
+              aria-labelledby={`hero-tab-${id}`} inert={i !== selected}>
               <Panel />
             </div>
           );
