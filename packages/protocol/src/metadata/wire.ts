@@ -3,7 +3,7 @@
  * are big-endian.
  */
 
-import { announcedPrice } from '@antseed/buyer-core/pricing';
+import { announcedPrice } from '../peer-metadata.js';
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();

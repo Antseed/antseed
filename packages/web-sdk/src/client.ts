@@ -30,6 +30,7 @@ import {
   MessageType,
   mergeProviderAnnouncements,
   toPeerId,
+  verifyAndDecodeMetadata,
   type CloseChannelResultPayload,
   type PeerMetadata,
   type PeerId,
@@ -38,7 +39,7 @@ import {
 } from '@antseed/protocol';
 import { SellerConnection, type ConnectionOptions, type RtcEnvironment } from './connection.js';
 import { IndexedDbChannelStore, MemoryChannelStore } from './channel-store.js';
-import { signerFromPrivateKey } from './identity.js';
+import { SdpNonceReplayGuard, signerFromPrivateKey } from './identity.js';
 import { BuyerTabLock, type WebLockManagerLike } from './tab-lock.js';
 
 export interface SellerSummary extends BuyerPeerView {
@@ -84,6 +85,10 @@ export interface ClientOptions {
   onPersistenceError?: (error: Error) => void;
   /** Reject non-empty DHT snapshots older than this. Defaults to 15 minutes. */
   maxSellerSnapshotAgeMs?: number;
+  /** Reject signed peer metadata older than this. Defaults to 30 minutes. */
+  maxAnnouncementAgeMs?: number;
+  /** Reject signed peer metadata timestamped further in the future than this. Defaults to 5 minutes. */
+  maxFutureSkewMs?: number;
   /** Override RTCPeerConnection/WebSocket (browser globals by default). */
   env?: Partial<RtcEnvironment>;
   /**
@@ -131,6 +136,8 @@ const BASE_MAINNET: WebPaymentConfig = {
 // Stay under the ~256 KiB SCTP message ceiling browsers negotiate with
 // libdatachannel sellers; the shared mux default (512 KiB) assumes node peers.
 const BROWSER_UPLOAD_THRESHOLD_BYTES = 192 * 1024;
+const DEFAULT_MAX_ANNOUNCEMENT_AGE_MS = 30 * 60_000;
+const DEFAULT_MAX_FUTURE_SKEW_MS = 5 * 60_000;
 
 interface SessionWiring {
   conn: SellerConnection;
@@ -148,6 +155,7 @@ export class AntseedWebClient {
   readonly negotiator: BuyerPaymentNegotiator;
   private readonly sessions = new Map<PeerId, SessionWiring>();
   private readonly sessionPromises = new Map<PeerId, Promise<SessionWiring>>();
+  private readonly sdpReplayGuard = new SdpNonceReplayGuard();
   private closed = false;
 
   constructor(
@@ -251,7 +259,7 @@ export class AntseedWebClient {
         negotiator: this.negotiator,
         verificationStorage: null,
         verificationSampler: null,
-        getConnection: (peer) => this.requireSession(peer.peerId).then((s) => s.conn),
+        getConnection: (peer) => this.requireSession(peer.peerId, peer.capabilities).then((s) => s.conn),
         getMux: (peerId) => this.sessions.get(peerId)!.proxyMux,
         getVerificationMux: (peerId) => this.sessions.get(peerId)!.verificationMux,
         registerPaymentMux: () => {},
@@ -311,28 +319,41 @@ export class AntseedWebClient {
   async sellers(): Promise<SellerSummary[]> {
     const res = await fetch(`${this.options.relayUrl.replace(/\/$/, '')}/sellers`);
     if (!res.ok) throw new Error(`relay /sellers failed: ${res.status}`);
-    const body = (await res.json()) as {
-      peers: PeerMetadata[];
-      static: { peerId: string; host: string; port: number }[];
-      updatedAt: string;
-    };
-    let useDiscoveredPeers = body.peers.length > 0;
+    const raw = (await res.json()) as {
+      peers?: PeerMetadata[];
+      static?: { peerId: string; host: string; port: number }[];
+      updatedAt?: string;
+    } | null;
+    const body = raw && typeof raw === 'object' ? raw : {};
+    const rawPeers = Array.isArray(body.peers) ? body.peers : [];
+    const rawStatic = Array.isArray(body.static) ? body.static : [];
+    let useDiscoveredPeers = rawPeers.length > 0;
     if (useDiscoveredPeers) {
-      const updatedAt = Date.parse(body.updatedAt);
+      const updatedAt = Date.parse(body.updatedAt ?? '');
       const maxAge = this.options.maxSellerSnapshotAgeMs ?? 15 * 60_000;
       if (!Number.isFinite(updatedAt) || Date.now() - updatedAt > maxAge) {
-        if (body.static.length === 0) throw new Error('relay seller snapshot is stale');
+        if (rawStatic.length === 0) throw new Error('relay seller snapshot is stale');
         useDiscoveredPeers = false;
       }
     }
     const byId = new Map<string, SellerSummary>();
-    for (const entry of body.static) {
+    for (const entry of rawStatic) {
       const peerId = toPeerId(entry.peerId.toLowerCase());
       byId.set(peerId, { peerId, providers: [], publicAddress: `${entry.host}:${entry.port}` });
     }
     if (useDiscoveredPeers) {
-      for (const metadata of body.peers) {
-        const peer = sellerSummaryFromMetadata(metadata);
+      const now = Date.now();
+      const maxAnnouncementAgeMs = this.options.maxAnnouncementAgeMs ?? DEFAULT_MAX_ANNOUNCEMENT_AGE_MS;
+      const maxFutureSkewMs = this.options.maxFutureSkewMs ?? DEFAULT_MAX_FUTURE_SKEW_MS;
+      for (const metadata of rawPeers) {
+        // Verify each seller's secp256k1 signature and decode canonical signed bytes
+        // so a malicious relay cannot forge pricing, peerIds, or unsigned fields.
+        const verified = verifyAndDecodeMetadata(metadata);
+        if (!verified) continue;
+        // Bound the signed timestamp itself so a relay cannot replay stale metadata with a forged updatedAt.
+        const ageMs = now - verified.timestamp;
+        if (ageMs > maxAnnouncementAgeMs || ageMs < -maxFutureSkewMs) continue;
+        const peer = sellerSummaryFromMetadata(verified);
         byId.set(peer.peerId, peer);
       }
     }
@@ -351,12 +372,12 @@ export class AntseedWebClient {
       ? {}
       : seller as unknown as Partial<BuyerPeerView>;
     const peerView: BuyerPeerView = { ...sellerView, ...peer, peerId };
-    await this.requireSession(peerId);
+    await this.requireSession(peerId, peerView.capabilities);
     return new SellerSession(this, peerView);
   }
 
   /** @internal */
-  async requireSession(peerId: PeerId): Promise<SessionWiring> {
+  async requireSession(peerId: PeerId, sellerCapabilities?: string[]): Promise<SessionWiring> {
     this.assertOpen();
     const existing = this.sessions.get(peerId);
     if (existing) {
@@ -369,7 +390,7 @@ export class AntseedWebClient {
     const pending = this.sessionPromises.get(peerId);
     if (pending) return pending;
 
-    const opening = this.openSession(peerId);
+    const opening = this.openSession(peerId, sellerCapabilities);
     this.sessionPromises.set(peerId, opening);
     try {
       return await opening;
@@ -380,9 +401,14 @@ export class AntseedWebClient {
     }
   }
 
-  private async openSession(peerId: PeerId): Promise<SessionWiring> {
+  private async openSession(peerId: PeerId, sellerCapabilities?: string[]): Promise<SessionWiring> {
     const bridgeUrl = `${this.options.relayUrl.replace(/\/$/, '').replace(/^http/, 'ws')}/bridge/${peerId}`;
-    const conn = await SellerConnection.connect(bridgeUrl, this.identity.wallet, this.env, this.options.connection);
+    const conn = await SellerConnection.connect(bridgeUrl, this.identity.wallet, this.env, {
+      ...this.options.connection,
+      sellerPeerId: peerId,
+      replayGuard: this.options.connection?.replayGuard ?? this.sdpReplayGuard,
+      ...(sellerCapabilities ? { sellerCapabilities } : {}),
+    });
     if (this.closed) {
       conn.close();
       throw new Error('AntseedWebClient is closed');
@@ -413,7 +439,7 @@ export class AntseedWebClient {
     req: SerializedHttpRequest,
     callbacks?: { onChunk?: (data: Uint8Array, done: boolean) => void },
   ): Promise<SerializedHttpResponse> {
-    const session = await this.requireSession(peer.peerId);
+    const session = await this.requireSession(peer.peerId, peer.capabilities);
     await this.negotiator.recoverPendingReserveBeforeRequest(peer, session.conn);
     const streamCallbacks = callbacks?.onChunk
       ? {
@@ -488,7 +514,7 @@ export class AntseedWebClient {
     peer: BuyerPeerView,
     options?: { includeAuth?: boolean; timeoutMs?: number },
   ): Promise<CloseChannelResultPayload> {
-    const session = await this.requireSession(peer.peerId);
+    const session = await this.requireSession(peer.peerId, peer.capabilities);
     const result = await this.negotiator.requestChannelClose(peer.peerId, session.conn, options);
     await this.store.flush?.();
     return result;

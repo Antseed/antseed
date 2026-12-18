@@ -1,6 +1,6 @@
 import type { PeerMetadata, ProviderAnnouncement } from "../peer-metadata.js";
-import { toPeerId } from "../../types/peer.js";
-import { bytesToHex, hexToBytes } from "../../utils/hex.js";
+import { toPeerId } from "../peer-id.js";
+import { bytesToHex, hexToBytes } from "../signing.js";
 import type { MetadataFieldContext, PeerField, ProviderField } from "./field.js";
 import { MetadataReader, MetadataWriter, SIGNATURE_LENGTH } from "./wire.js";
 import { withinVocabulary, type MetadataVocabulary } from "./vocabulary.js";

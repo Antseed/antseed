@@ -1,4 +1,4 @@
-import { bytesToHex, hexToBytes } from "../../../utils/hex.js";
+import { bytesToHex, hexToBytes } from "../../signing.js";
 import type { PeerField } from "../field.js";
 
 /** [flag:1]([len:1][displayName:N])? */

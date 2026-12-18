@@ -1,4 +1,4 @@
-import type { PeerOffering } from "../../../types/capability.js";
+import type { PeerOffering } from "../../capability.js";
 import type { PeerField } from "../field.js";
 
 const PRICING_UNIT_IDS: Record<string, number> = { token: 0, request: 1, minute: 2, task: 3 };
