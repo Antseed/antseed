@@ -1,11 +1,19 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { verifierVerdict } from '@antseed/node/payments'
 import type { AuditPublicationV1, ModelAuditLedgerEntryV1, ModelAuditLedgerV1, PreparedModelAudit } from '../../../verifier/model-audit.js'
 import { modelAuditEvidencePath } from '../../../verifier/model-audit.js'
 import { VerifierEventCache, type RawEventSource } from '../../../verifier/event-cache.js'
 import type { ModelAuditedEvent } from '@antseed/node/payments'
-import { earlierAttemptToCheck, everythingOnChain, ownEpochSubmissions, sameSellerResults, sendModelAudits, standingSubmissions, withLedgerKey, type SendLoopDeps } from './submit.js'
+import { epochHealth, readVerifierHealth, recordSubmitHealth, updateVerifierHealth, type SubmitReport } from '../../../verifier/health.js'
+import { checkVerifier } from '../../../gateway/alerts/verifier.js'
+import {
+  applySendTallyToReport, earlierAttemptToCheck, everythingOnChain, ownEpochSubmissions, readConfirmationDeadline, sameSellerResults, sendModelAudits, standingSubmissions, unsubmittedModelsFor, withLedgerKey,
+  type SendLoopDeps,
+} from './submit.js'
 
 const audit = (evidenceHash: string): PreparedModelAudit => ({
   key: 'model-a',
@@ -350,6 +358,70 @@ test('send loop: an earlier attempt whose evidence is on chain is recorded, noth
   assert.equal(tally.submitted, 0)
   assert.equal(tally.unsent.length, 1)
   assert.match(calls.warned.join('\n'), /antseed verifier submit --run-id run-1/)
+
+  // Newer evidence (0x02) must stay pending in health and report a retry-required failure instead of success.
+  const items = [{ audit: sendable('0x02'), previous }]
+  assert.deepEqual(unsubmittedModelsFor(items, ledger, []), ['model-a'])
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-health-'))
+  try {
+    await recordSubmitHealth(dir, { errors: [], unsentPreviousEpoch: { epoch: '2', summary: 'old' } }, 10)
+    const report: SubmitReport = { errors: [], epoch: { epoch: '3', endsAt: 10_000 } }
+    applySendTallyToReport(report, tally, items, ledger, [], deps.submitAgain)
+    assert.equal(report.sent, false, 'recovering an older tx does not count as sending the newer evidence')
+    assert.deepEqual(report.unsubmittedModels, ['model-a'])
+    await recordSubmitHealth(dir, report, 20)
+    const health = (await readVerifierHealth(dir))!
+    assert.deepEqual(health.epoch!.unsubmittedModels, ['model-a'])
+    assert.equal(health.submit!.ok, false)
+    assert.equal(health.submit!.kind, 'failed')
+    assert.match(health.submit!.message ?? '', /results left to send/)
+    assert.deepEqual(health.submit!.unsentPreviousEpoch, { epoch: '2', summary: 'old' })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('watch tick starting with an imminent confirmation clears its deadline alert once submit confirms it', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-confirm-'))
+  const NOW = Date.UTC(2026, 10, 10, 12)
+  const ENDS_AT = NOW / 1_000 + 24 * 3_600
+  try {
+    // Run recorded one imminent confirmation (<3h left) before auditing.
+    await updateVerifierHealth(dir, () => ({
+      watch: { pid: 42, intervalMs: 600_000, startedAt: NOW - 60_000, lastTickStartedAt: NOW - 30_000, lastTickFinishedAt: null, tickCount: 1 },
+      epoch: epochHealth(undefined, { epoch: '3', endsAt: ENDS_AT, unsubmittedModels: ['model-a'], minConfirmationRemainingSec: 1_800 }, NOW),
+    }), NOW)
+    const before = (await readVerifierHealth(dir))!
+    assert.deepEqual(
+      checkVerifier({ health: before, watchAlive: true }, NOW + 1_000).issues.map((issue) => issue.type),
+      ['verifier.deadline_risk'],
+    )
+
+    // Submit lands the confirmation on-chain and refreshes pending confirmations (now empty).
+    const { ledger, deps } = sendLoop()
+    const items = [{ audit: sendable('0x02'), previous: null }]
+    const tally = await sendModelAudits(items, ledger, deps)
+    const report: SubmitReport = { errors: [], epoch: { epoch: '3', endsAt: ENDS_AT } }
+    applySendTallyToReport(report, tally, items, ledger, [], deps.submitAgain)
+    report.minConfirmationRemainingSec = await readConfirmationDeadline({
+      events: [],
+      endsAt: ENDS_AT,
+      nowSec: Math.floor((NOW + 10_000) / 1_000),
+      pending: async () => [],
+      dropSettled: async (entries) => [...entries],
+      servicesFor: () => ['model-a'],
+    })
+    await recordSubmitHealth(dir, report, NOW + 10_000)
+
+    const after = (await readVerifierHealth(dir))!
+    assert.deepEqual(after.epoch!.unsubmittedModels, [])
+    assert.equal(after.epoch!.minConfirmationRemainingSec, null)
+    const checked = checkVerifier({ health: after, watchAlive: true }, NOW + 11_000)
+    assert.deepEqual(checked.issues, [])
+    assert.ok(checked.recovered.some((entry) => entry.type === 'verifier.deadline_ok'))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 test('send loop: an earlier attempt not on chain gives way to the fresh evidence, sent with its own publication', async () => {

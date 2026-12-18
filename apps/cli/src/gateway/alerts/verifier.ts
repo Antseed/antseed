@@ -6,7 +6,7 @@
 import { join } from 'node:path'
 import { formatEther } from 'ethers'
 import { readJsonIfExists } from '../../verifier/atomic-files.js'
-import { LOW_GAS_WEI, verifierEvidenceDir, verifierHealthPath, type VerifierHealthV1, type WatchHealth } from '../../verifier/health.js'
+import { LOW_GAS_WEI, readVerifierHealthFile, verifierEvidenceDir, type VerifierHealthV1, type WatchHealth } from '../../verifier/health.js'
 import type { VerifierAlertSummary } from '../console-api/types.js'
 import { processExists } from '../process-exists.js'
 import type { VerifierIssue, VerifierRecoveryType } from './events.js'
@@ -67,8 +67,7 @@ export function createVerifierReader(options: {
   // Signal 0 to 0 or a negative id probes a process group.
   const alive = (pid: unknown): boolean => Number.isInteger(pid) && Number(pid) > 0 && exists(Number(pid))
   return async () => {
-    const file = await readJsonIfExists<VerifierHealthV1>(verifierHealthPath(evidenceDir))
-    const health = file?.version === 1 ? file : null
+    const health = await readVerifierHealthFile(evidenceDir)
     if (health?.watch) return { health, watchAlive: alive(health.watch.pid) }
     const lock = await readJsonIfExists<{ pid?: unknown }>(join(evidenceDir, '.watch.lock')).catch(() => null)
     if (alive(lock?.pid)) return { health, watchAlive: true }
@@ -111,7 +110,7 @@ export function checkVerifier({ health, watchAlive }: VerifierSnapshot, now: num
   const add = (issue: Omit<VerifierIssue, 'incident'> & { incident?: string }) => check.issues.push({ incident: issue.type, ...issue })
   const over = (type: VerifierRecoveryType, ...incidents: string[]) => check.recovered.push({ type, incidents })
 
-  if (watch) {
+  if (watch && !watch.once) {
     const reason = stoppedReason(health, watch, watchAlive, now)
     if (reason) {
       add({
@@ -144,7 +143,9 @@ export function checkVerifier({ health, watchAlive }: VerifierSnapshot, now: num
     const balance = /^\d+$/.test(submit.ethBalanceWei ?? '') ? BigInt(submit.ethBalanceWei!) : null
     const gasData = { auditor_address: submit.auditorAddress, eth_balance: balance === null ? null : formatEther(balance) }
     const wallet = submit.auditorAddress ? `the auditor wallet ${submit.auditorAddress}` : 'the auditor wallet'
-    if (submit.kind === 'gas_out') {
+    const gasOutActive = submit.kind === 'gas_out' || (submit.gasOut !== undefined && submit.gasOut !== null)
+    const freshBalance = submit.ethBalanceAt === undefined || submit.ethBalanceAt === submit.at
+    if (gasOutActive) {
       add({
         type: 'verifier.gas_out', severity: 'critical', title: 'Auditor wallet is out of ETH',
         message: `A submit failed because it cannot pay for gas. Send ETH on Base to ${wallet}.`, data: gasData,
@@ -157,7 +158,9 @@ export function checkVerifier({ health, watchAlive }: VerifierSnapshot, now: num
         data: gasData,
       })
       check.superseded.push('verifier.gas_out')
-    } else if (balance !== null) over('verifier.gas_ok', 'verifier.gas_low', 'verifier.gas_out')
+    } else if (balance !== null && (freshBalance || submit.ok)) {
+      over('verifier.gas_ok', 'verifier.gas_low', 'verifier.gas_out')
+    }
 
     if (submit.kind === 'failed' || (submit.kind === 'stuck_tx' && submit.consecutiveStuckTicks >= 2)
       || (submit.kind === 'rpc_error' && submit.consecutiveRpcErrors >= 2)) {
@@ -204,11 +207,14 @@ export function checkVerifier({ health, watchAlive }: VerifierSnapshot, now: num
 
 export function verifierSummary(snapshot: VerifierSnapshot, now: number): VerifierAlertSummary {
   const { issues } = checkVerifier(snapshot, now)
-  const notStarted = !snapshot.health?.watch && !snapshot.watchAlive
+  const watch = snapshot.health?.watch
+  const notStarted = !watch && !snapshot.watchAlive
+  const idle = Boolean(watch?.once && !snapshot.watchAlive)
   return {
-    running: !notStarted && !issues.some((issue) => issue.type === 'verifier.stopped'),
+    running: !notStarted && !idle && !issues.some((issue) => issue.type === 'verifier.stopped'),
     ...(notStarted ? { notStarted: true } : {}),
-    lastTickAt: snapshot.health?.watch?.lastTickFinishedAt ?? null,
+    ...(idle ? { idle: true } : {}),
+    lastTickAt: watch?.lastTickFinishedAt ?? null,
     epoch: snapshot.health?.epoch?.epoch ?? null,
     issues: issues.map(({ type, severity, title, message }) => ({ code: type, severity, title, message })),
   }

@@ -94,6 +94,8 @@ test('stopped: a dead process, or no tick for two intervals; a long tick gets lo
   assert.equal(ticking(80 * MINUTE), 0)
   assert.equal(ticking(100 * MINUTE), 1)
   assert.deepEqual(incidents({ watch: watch({ once: true }) }, false), [], '--once is gone between ticks on purpose')
+  assert.deepEqual(recoveries({ watch: watch({ once: true }) }, false), [], '--once never falsely resolves verifier.stopped')
+  assert.deepEqual(recoveries({ watch: watch({ once: true }) }, true), [], 'a running --once tick is not a continuous watch')
 })
 
 test('runs: a shortfall, a failure, and RPC errors only from the second in a row', () => {
@@ -117,6 +119,21 @@ test('gas: low under 0.001 ETH, out when a submit could not pay, unknown when un
   assert.deepEqual(gas({ ethBalanceWei: '999999999999999' }), { issues: ['verifier.gas_low'], superseded: ['verifier.gas_out'], recovered: ['verifier.submit_ok'] })
   assert.deepEqual(gas({ ethBalanceWei: '1000000000000000' }), { issues: [], superseded: [], recovered: ['verifier.gas_ok', 'verifier.submit_ok'] })
   assert.deepEqual(gas({ ok: false, kind: 'gas_out' }), { issues: ['verifier.gas_out'], superseded: ['verifier.gas_low'], recovered: [] })
+  assert.deepEqual(
+    gas({ ok: false, kind: 'rpc_error', ethBalanceWei: '5000000000000000', ethBalanceAt: NOW - MINUTE, gasOut: { at: NOW - MINUTE, balanceWei: '5000000000000000' } }),
+    { issues: ['verifier.gas_out'], superseded: ['verifier.gas_low'], recovered: [] },
+    'an active gas_out stays open across an unrelated RPC error using a cached balance',
+  )
+  assert.deepEqual(
+    gas({ ok: false, kind: 'rpc_error', ethBalanceWei: '5000000000000000', ethBalanceAt: NOW - MINUTE, gasOut: null }),
+    { issues: [], superseded: [], recovered: [] },
+    'a stale cached balance on a failed submit never reports gas recovery',
+  )
+  assert.deepEqual(
+    gas({ ok: false, kind: 'failed', ethBalanceWei: '5000000000000000', ethBalanceAt: NOW, gasOut: null }),
+    { issues: ['verifier.submit_failed'], superseded: [], recovered: ['verifier.gas_ok'] },
+    'a fresh higher balance read can recover gas even when another step failed',
+  )
   assert.deepEqual(gas({ ethBalanceWei: 'abc' }), { issues: [], superseded: [], recovered: ['verifier.submit_ok'] })
   assert.deepEqual(gas({ ethBalanceWei: null }), { issues: [], superseded: [], recovered: ['verifier.submit_ok'] })
 })
@@ -155,4 +172,9 @@ test('the console summary lists the issues without their data', () => {
   assert.equal(trialFailed.running, false)
   assert.equal(trialFailed.notStarted, true)
   assert.deepEqual(trialFailed.issues.map((issue) => issue.code), ['verifier.run_failed'])
+
+  const oneShotDone = verifierSummary(snapshot({ watch: watch({ once: true }), epoch: epoch() }, false), NOW)
+  assert.deepEqual(oneShotDone, { running: false, idle: true, lastTickAt: NOW - 2 * MINUTE, epoch: '7', issues: [] })
+  const oneShotRunning = verifierSummary(snapshot({ watch: watch({ once: true }), epoch: epoch() }, true), NOW)
+  assert.deepEqual(oneShotRunning, { running: true, lastTickAt: NOW - 2 * MINUTE, epoch: '7', issues: [] })
 })

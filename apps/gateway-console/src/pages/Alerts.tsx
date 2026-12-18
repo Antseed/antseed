@@ -22,7 +22,7 @@ function VerifierStatus({ verifier }: { verifier: VerifierAlertSummary }) {
     verifier.lastTickAt === null ? null : `last tick ${formatRelative(verifier.lastTickAt)}`,
   ].filter(Boolean).join(' · ')
   const hasIssues = verifier.issues.length > 0
-  const dotClass = hasIssues ? 'gc-attention' : verifier.notStarted ? 'gc-attention gc-attention--idle' : 'gc-attention gc-attention--ok'
+  const dotClass = hasIssues ? 'gc-attention' : (verifier.notStarted || verifier.idle) ? 'gc-attention gc-attention--idle' : 'gc-attention gc-attention--ok'
   return (
     <div className="gc-stack gc-stack--tight" role="status">
       <span className={`gc-status-line gc-status-line--${hasIssues ? 'attention' : 'ok'}`}>

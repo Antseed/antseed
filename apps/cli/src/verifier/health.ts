@@ -65,7 +65,11 @@ export interface SubmitHealth {
   message: string | null
   /** The auditor's ETH on Base as a submit last read it; null when none has. */
   ethBalanceWei: string | null
+  /** When `ethBalanceWei` was actually read from the chain; null before any read. */
+  ethBalanceAt?: number | null
   auditorAddress: string | null
+  /** Active gas-out failure; stays set across unrelated errors until a send succeeds or a fresh balance exceeds it. */
+  gasOut?: { at: number; balanceWei: string | null } | null
   /** Results of the epoch before this one that never reached the chain. */
   unsentPreviousEpoch: { epoch: string; summary: string } | null
 }
@@ -91,10 +95,15 @@ export function verifierHealthPath(evidenceDir: string): string {
   return join(evidenceDir, 'health.json')
 }
 
+/** Reads and checks the snapshot's version; returns null when missing or another version, and throws on read/parse errors. */
+export async function readVerifierHealthFile(evidenceDir: string): Promise<VerifierHealthV1 | null> {
+  const value = await readJsonIfExists<VerifierHealthV1>(verifierHealthPath(evidenceDir))
+  return value?.version === 1 ? value : null
+}
+
 /** The snapshot, or null when there is none this version can read. */
 export async function readVerifierHealth(evidenceDir: string): Promise<VerifierHealthV1 | null> {
-  const value = await readJsonIfExists<VerifierHealthV1>(verifierHealthPath(evidenceDir)).catch(() => null)
-  return value?.version === 1 ? value : null
+  return readVerifierHealthFile(evidenceDir).catch(() => null)
 }
 
 const HEALTH_LOCK_ATTEMPTS = 40
@@ -164,17 +173,39 @@ export class ChainUnreadableError extends Error {
   readonly code = 'RPC_UNAVAILABLE'
 }
 
+/** Seconds left to answer the most urgent confirmation this auditor can run, or null when none waits. */
+export function minConfirmationDeadlineSeconds(
+  pending: ReadonlyArray<{ mine: boolean; model: string; agentId: bigint; turnEndsAt: number | null }>,
+  targets: ReadonlyMap<string, ReadonlyMap<string, unknown>>,
+  epochEndsAt: number,
+  nowSec: number,
+): number | null {
+  const deadlines = pending
+    .filter((entry) => entry.mine && targets.get(entry.model)?.has(entry.agentId.toString()))
+    .map((entry) => Math.min(entry.turnEndsAt ?? Infinity, epochEndsAt) - nowSec)
+  return deadlines.length > 0 ? Math.min(...deadlines) : null
+}
+
 /** Records the current epoch; what is known about its submissions and confirmations is kept within the epoch. */
 export function epochHealth(
   current: EpochHealth | undefined,
-  next: Pick<EpochHealth, 'epoch' | 'endsAt'> & { unsubmittedModels?: string[]; minConfirmationRemainingSec?: number | null },
+  next: Pick<EpochHealth, 'epoch' | 'endsAt'> & {
+    unsubmittedModels?: string[]
+    addUnsubmittedModels?: readonly string[]
+    minConfirmationRemainingSec?: number | null
+  },
   now = Date.now(),
 ): EpochHealth {
   const known = current?.epoch === next.epoch ? current : undefined
+  const base = next.unsubmittedModels ?? known?.unsubmittedModels ?? []
+  const unsubmittedModels = [...base]
+  for (const model of next.addUnsubmittedModels ?? []) {
+    if (!unsubmittedModels.some((entry) => entry.toLowerCase() === model.toLowerCase())) unsubmittedModels.push(model)
+  }
   return {
     epoch: next.epoch,
     endsAt: next.endsAt,
-    unsubmittedModels: next.unsubmittedModels ?? known?.unsubmittedModels ?? [],
+    unsubmittedModels,
     ...(next.minConfirmationRemainingSec === undefined
       ? { minConfirmationRemainingSec: known?.minConfirmationRemainingSec ?? null, confirmationCheckedAt: known?.confirmationCheckedAt ?? null }
       : { minConfirmationRemainingSec: next.minConfirmationRemainingSec, confirmationCheckedAt: now }),
@@ -304,6 +335,8 @@ export interface SubmitReport {
   errors: unknown[]
   epoch?: Pick<EpochHealth, 'epoch' | 'endsAt'>
   unsubmittedModels?: string[]
+  /** Updated confirmation deadline when this submit re-checked pending confirmations on-chain. */
+  minConfirmationRemainingSec?: number | null
   auditorAddress?: string
   ethBalanceWei?: bigint | null
   /** Transactions still pending, so nothing (more) was sent. */
@@ -319,12 +352,24 @@ function submitErrorKind(error: unknown): SubmitHealthKind {
   return isRpcError(error) ? 'rpc_error' : 'failed'
 }
 
+const SUBMIT_FAILURE_PRIORITY: readonly SubmitHealthKind[] = ['gas_out', 'failed', 'stuck_tx', 'rpc_error']
+
+/** The error the operator has to act on first, by severity order. */
+function primarySubmitFailure(errors: readonly unknown[]): { error: unknown; kind: SubmitHealthKind } | undefined {
+  const classified = errors.map((error) => ({ error, kind: submitErrorKind(error) }))
+  for (const priority of SUBMIT_FAILURE_PRIORITY) {
+    const match = classified.find((failure) => failure.kind === priority)
+    if (match) return match
+  }
+  return undefined
+}
+
 const STUCK_MESSAGE = 'a transaction from the auditor wallet is not mined yet, so nothing more is sent. If it stays stuck, replace it: '
   + 'send 0 ETH to your own address on the same nonce with a higher fee, or wait until the RPC drops it'
 
 const IDLE_SUBMIT: SubmitHealth = {
   at: 0, ok: true, kind: 'ok', consecutiveStuckTicks: 0, consecutiveRpcErrors: 0, pendingTxCount: 0, message: null,
-  ethBalanceWei: null, auditorAddress: null, unsentPreviousEpoch: null,
+  ethBalanceWei: null, ethBalanceAt: null, auditorAddress: null, gasOut: null, unsentPreviousEpoch: null,
 }
 
 /** How many epochs `later` is after `earlier`; 0 when either is no epoch number. */
@@ -337,18 +382,40 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
     const previous = current.submit ?? IDLE_SUBMIT
     const lost = report.unsentPreviousEpoch ?? previous.unsentPreviousEpoch
     if (report.skipped) return { submit: { ...previous, at: now, unsentPreviousEpoch: lost } }
-    const failures = report.errors.map((error) => ({ error, kind: submitErrorKind(error) }))
-    // The one the operator has to act on first.
-    const worst = (['gas_out', 'failed', 'stuck_tx', 'rpc_error'] as const)
-      .flatMap((kind) => failures.filter((failure) => failure.kind === kind))[0]
+    const worst = primarySubmitFailure(report.errors)
     const kind = worst?.kind ?? (report.pendingTxCount ? 'stuck_tx' : 'ok')
     // Lost results are reported until this epoch's reach the chain, or the epoch after it is over too.
     const reported = !report.unsentPreviousEpoch && lost !== null
       && ((kind === 'ok' && report.sent === true) || (report.epoch !== undefined && epochsApart(lost.epoch, report.epoch.epoch) > 1n))
     const stands = report.idle === true && kind === 'ok' && !previous.ok && previous.kind !== 'rpc_error'
     const sameAuditor = !report.auditorAddress || report.auditorAddress === previous.auditorAddress
+    const freshBalance = report.ethBalanceWei !== undefined && report.ethBalanceWei !== null
+    const ethBalanceWei = freshBalance ? report.ethBalanceWei!.toString() : (sameAuditor ? previous.ethBalanceWei : null)
+    const ethBalanceAt = freshBalance ? now : (sameAuditor ? (previous.ethBalanceAt ?? null) : null)
+    const previousGasOut = sameAuditor
+      ? (previous.gasOut ?? (previous.kind === 'gas_out' ? { at: previous.at, balanceWei: previous.ethBalanceWei } : null))
+      : null
+    const toppedUpPastGasOut = freshBalance
+      && report.ethBalanceWei! >= LOW_GAS_WEI
+      && (previousGasOut?.balanceWei != null
+        ? (/^\d+$/.test(previousGasOut.balanceWei) && report.ethBalanceWei! > BigInt(previousGasOut.balanceWei))
+        : kind === 'ok')
+    const gasOutCleared = (kind === 'ok' && report.sent === true) || toppedUpPastGasOut
+    const gasOut = kind === 'gas_out'
+      ? { at: now, balanceWei: ethBalanceWei }
+      : stands
+        ? previousGasOut
+        : previousGasOut && !gasOutCleared
+          ? previousGasOut
+          : null
     return {
-      ...(report.epoch ? { epoch: epochHealth(current.epoch, { ...report.epoch, unsubmittedModels: report.unsubmittedModels }, now) } : {}),
+      ...(report.epoch ? {
+        epoch: epochHealth(current.epoch, {
+          ...report.epoch,
+          unsubmittedModels: report.unsubmittedModels,
+          ...(report.minConfirmationRemainingSec !== undefined ? { minConfirmationRemainingSec: report.minConfirmationRemainingSec } : {}),
+        }, now),
+      } : {}),
       submit: {
         ...(stands ? previous : {
           ok: kind === 'ok',
@@ -356,12 +423,14 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
           consecutiveStuckTicks: kind === 'stuck_tx' ? previous.consecutiveStuckTicks + 1 : 0,
           consecutiveRpcErrors: kind === 'rpc_error' ? previous.consecutiveRpcErrors + 1 : 0,
           pendingTxCount: report.pendingTxCount ?? (kind === 'stuck_tx' ? 1 : 0),
-          message: kind === 'ok' ? null : kind === 'stuck_tx' ? STUCK_MESSAGE : healthMessage(worst!.error),
+          message: kind === 'ok' ? null : kind === 'stuck_tx' ? STUCK_MESSAGE : worst ? healthMessage(worst.error) : null,
         }),
         at: now,
         // Unread this time, the last balance of the same wallet is still the best known.
-        ethBalanceWei: report.ethBalanceWei?.toString() ?? (sameAuditor ? previous.ethBalanceWei : null),
+        ethBalanceWei,
+        ethBalanceAt,
         auditorAddress: report.auditorAddress ?? previous.auditorAddress,
+        gasOut,
         unsentPreviousEpoch: reported ? null : lost,
       },
     }
@@ -374,8 +443,9 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
 export async function recordStepExit(
   evidenceDir: string, step: 'run' | 'submit', code: number, startedAt: number, now = Date.now(),
 ): Promise<void> {
+  if (code === 0) return
   const section = (await readVerifierHealth(evidenceDir))?.[step]
-  if (code === 0 || (section && section.at >= startedAt)) return
+  if (section && section.at >= startedAt) return
   const error = new Error(`verifier ${step} exited with ${code} before it recorded a result; see the output of verifier watch`)
   if (step === 'run') await recordRunHealth(evidenceDir, { failedModels: new Map(), depositShortfall: null, error }, now)
   else await recordSubmitHealth(evidenceDir, { errors: [error] }, now)

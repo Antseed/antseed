@@ -7,18 +7,18 @@
 import { randomBytes } from 'node:crypto'
 import { redact } from '../../proxy/chain-rpc.js'
 import { emailRecipients } from '../alerts/channels.js'
+import { ALERT_EVENT_GROUPS, type AlertEventGroup } from '../alerts/groups.js'
 import { badRequest, notFound } from '../console-api/serialize.js'
 import type {
   AlertDelivery, AlertDestination, AlertDestinationCreated, AlertDestinationInput, AlertSettings, AlertSettingsInput,
 } from '../console-api/types.js'
 import { errorMessage } from '../errors.js'
 import { optionalUsdcToDecimalString, parseUsdToUsdc } from '../money.js'
-import type { AlertDeliveryRecord, AlertDestinationKind, AlertDestinationRecord, AlertEventGroup, AlertSettingsRecord, WorkspaceRecord } from '../store.js'
+import type { AlertDeliveryRecord, AlertDestinationKind, AlertDestinationRecord, AlertSettingsRecord, WorkspaceRecord } from '../store.js'
 import { recordAudit, requiredText, type Actor, type ServiceContext } from './context.js'
 
 export const MAX_ALERT_DESTINATIONS = 20
 const KINDS: readonly AlertDestinationKind[] = ['webhook', 'telegram', 'email']
-const GROUPS: readonly AlertEventGroup[] = ['balance', 'limits', 'gateway', 'verifier']
 const MAX_EMAILS = 10
 const SIGNING_SECRET_PREFIX = 'whsec_'
 
@@ -87,8 +87,8 @@ export function updateAlertSettings(ctx: ServiceContext, actor: Actor, workspace
 }
 
 function cleanEvents(value: unknown): AlertEventGroup[] {
-  if (!Array.isArray(value) || !value.every((item) => typeof item === 'string' && (GROUPS as readonly string[]).includes(item))) {
-    throw badRequest(`events must be a list of ${GROUPS.join(', ')}`)
+  if (!Array.isArray(value) || !value.every((item) => typeof item === 'string' && (ALERT_EVENT_GROUPS as readonly string[]).includes(item))) {
+    throw badRequest(`events must be a list of ${ALERT_EVENT_GROUPS.join(', ')}`)
   }
   const events = [...new Set(value as AlertEventGroup[])]
   if (events.length === 0) throw badRequest('Choose at least one kind of alert')

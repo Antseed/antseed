@@ -20,6 +20,7 @@ export type { RouteSelection, ServedSelection } from '../../proxy/route-selectio
 export type { OperatorRelation, OperatorState, OperatorAuthorization, WorkspaceOperatorSummary } from './operator-types.js'
 export type { FreeTierProgramView, FreeTierSharing, FreeTierStake, FreeTierStakePosition, FreeTierStaker } from './free-tier-types.js'
 import type { FreeTierProgramView } from './free-tier-types.js'
+import type { AlertEventGroup } from '../alerts/groups.js'
 
 export const CONSOLE_BASE_PATH = '/console'
 export const CONSOLE_API_PATH = '/console/api'
@@ -636,7 +637,7 @@ export interface ChainInfo {
 // GET    /workspaces/:id/alerts/deliveries                    → AlertDelivery[] (newest first)
 export type AlertDestinationKind = 'webhook' | 'telegram' | 'email'
 /** balance: low credits, out of credits and topped up; limits: a spend limit near or reached; gateway: spend tracking down; verifier: the verifier on the gateway's host needs its operator. */
-export type AlertEventGroup = 'balance' | 'limits' | 'gateway' | 'verifier'
+export type { AlertEventGroup }
 
 export interface AlertSettings {
   /** Alert once the credits available drop below this; null turns it off. */
@@ -711,6 +712,8 @@ export interface VerifierAlertSummary {
   running: boolean
   /** True when a verifier is configured on this host, but `antseed verifier watch` has not started yet. */
   notStarted?: boolean
+  /** True when the latest run was `antseed verifier watch --once` and has finished (process exited on purpose). */
+  idle?: boolean
   /** When its last finished tick ended; null before the first one. */
   lastTickAt: number | null
   epoch: string | null

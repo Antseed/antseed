@@ -549,3 +549,25 @@ test('every workspace that takes verifier alerts gets its own, from one read per
   assert.deepEqual(await tick(), ['Default verifier.running'])
   assert.equal(reads, 1)
 })
+
+test('verifier: a completed one-shot watch never falsely resolves an open verifier.stopped incident', async () => {
+  let health: VerifierHealthV1 = {
+    version: 1, updatedAt: now,
+    watch: { pid: 1, intervalMs: 600_000, startedAt: now - 10_000, lastTickStartedAt: now - 5_000, lastTickFinishedAt: now - 1_000, tickCount: 1 },
+  }
+  let watchAlive = false
+  alerts = makeAlerts({ verifier: async () => ({ health, watchAlive }) })
+  destination(['verifier'])
+  const tick = async () => { sent = []; await alerts.tick(); await settle(); return sent.map(({ event }) => event.type) }
+
+  assert.deepEqual(await tick(), ['verifier.stopped'])
+  // Operator runs a single `verifier watch --once` tick and it exits cleanly.
+  health = { ...health, watch: { ...health.watch!, once: true } }
+  assert.deepEqual(await tick(), [], 'one-shot exit must not emit verifier.running')
+  assert.ok(store.getAlertIncident(workspaceId(), 'verifier.stopped'), 'stopped incident remains open until continuous watch resumes')
+
+  // Starting continuous watch again resolves verifier.stopped.
+  health = { ...health, watch: { ...health.watch!, once: undefined } }
+  watchAlive = true
+  assert.deepEqual(await tick(), ['verifier.running'])
+})

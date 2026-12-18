@@ -10,7 +10,7 @@ import { keystoreAddress, loadKeystoreSigner } from './auditor-identity.js'
 import { RUN_TUNING_OPTIONS, auditEpochReader, chainClock, runTuningArgs, validateRunTuningOptions, verifierTestTiming, type RunOptions } from './run.js'
 import { describeTestTiming } from '../../../verifier/test-timing.js'
 import { resolveAuditEpochWindow } from '../../../verifier/audit-epoch.js'
-import { recordStepExit, updateVerifierHealth, type WatchHealth } from '../../../verifier/health.js'
+import { recordStepExit, updateVerifierHealth, verifierEvidenceDir, type WatchHealth } from '../../../verifier/health.js'
 import { getGlobalOptions, type GlobalOptions } from '../types.js'
 
 /** Besides its own options, `watch` takes `run`'s tuning options (`RUN_TUNING_OPTIONS`) for every tick's run. */
@@ -232,7 +232,7 @@ export function registerVerifierWatchCommand(verifier: Command): void {
       const auditor = resolveWatchAuditor(options, keystoreSigner)
       if (auditor && !options.auditor) console.log(chalk.dim(`Auditing as ${auditor}, the address of ${options.keystore}`))
       const stepOptions: WatchOptions = { ...options, auditor }
-      const evidenceDir = config.verifier?.evidenceDir ?? join(globals.dataDir, 'verifier', 'evidence')
+      const evidenceDir = verifierEvidenceDir(config.verifier, globals.dataDir)
       const lock = await acquirePidFileLock(join(evidenceDir, '.watch.lock'))
       const controller = new AbortController()
       let child: ReturnType<typeof spawn> | null = null

@@ -172,7 +172,7 @@ It asks for your auditor key's password once when it starts; under systemd or pm
 
 ### Alerts
 
-When a gateway runs in the verifier's data directory (`antseed-verifier gateway start`) or is pointed at it with `ANTSEED_VERIFIER_DATA_DIR=$ANTSEED_VERIFIER_DIR`, the console's **Alerts** page shows the verifier's status right away (even before you start `watch`) and lets you send **Verifier** alerts to a webhook, Telegram or email (watch stopped, deposit shortfall, low or empty auditor ETH, failed runs or submits, and approaching deadlines). Turn on **Credits** with a low-credits threshold alongside **Verifier** to hear about low buyer USDC before a run stops. See [Verifier alerts](/docs/gateway/alerts#verifier-alerts).
+When a gateway runs in the verifier's data directory (`antseed-verifier gateway start`) or is pointed at it with `ANTSEED_VERIFIER_DATA_DIR=$ANTSEED_VERIFIER_DIR` (or `verifier.evidenceDir` in the gateway's config for a custom evidence path, with `ANTSEED_VERIFIER_DATA_DIR` unset), the console's **Alerts** page shows the verifier's status right away (even before you start `watch`) and lets you send **Verifier** alerts to a webhook, Telegram or email (watch stopped, deposit shortfall, low or empty auditor ETH, failed runs or submits, and approaching deadlines). When the selected gateway workspace monitors the same buyer wallet the verifier uses (for example, running in the verifier's data directory), turn on **Credits** with a low-credits threshold alongside **Verifier** to hear about low buyer USDC before a run stops; otherwise **Verifier** detects deposit shortfalls once an audit is blocked or refused. See [Verifier alerts](/docs/gateway/alerts#verifier-alerts).
 
 ## Logs
 

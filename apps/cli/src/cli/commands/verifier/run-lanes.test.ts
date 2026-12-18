@@ -57,6 +57,7 @@ registerHooks({
 const { setAuditedModelsForTesting } = await import('../../../verifier/audited-models.js')
 const { registerVerifierRunCommand, runVerifierRound, updateRetryGiveUps } = await import('./run.js')
 const { isRpcError, readVerifierHealth, recordSubmitHealth } = await import('../../../verifier/health.js')
+const { checkVerifier } = await import('../../../gateway/alerts/verifier.js')
 const { registerVerifierSubmitCommand } = await import('./submit.js')
 const { readVerifierStatus } = await import('../../../verifier/audit-artifacts.js')
 const { emptyAuditCostSummary } = await import('../../../verifier/proxy-evidence.js')
@@ -1784,4 +1785,23 @@ test('a submit with no run to send keeps an earlier submit\'s failure and balanc
   const health = (await readVerifierHealth(scenario.evidenceDir))!
   assert.equal(health.epoch!.epoch, EPOCH, 'this submit did run')
   assert.deepEqual([health.submit!.kind, health.submit!.ethBalanceWei, health.submit!.auditorAddress], ['failed', '1', AUDITOR])
+}))
+
+test('an audit-only run records newly completed submittable models so deadline alerts fire without submit', async () => withScenario(async (scenario) => {
+  const peer = 'aa'.repeat(20)
+  scenario.snapshots = [snapshot([{ ...seller(peer, ['model-a']), onChainAgentId: 7 } as PeerInfo])]
+  const verdict = computeKbfVerdict({ selfHamming: 30, selfTotal: 300, minCoverage: 0.5, minDiffCoverage: 0.8, targetMatchVector: Array.from({ length: 100 }, () => 1) })
+  scenario.firstResult = (model, peerId) => ({
+    ...closeCallResult(model, peerId), agentId: '7', status: verdict.verdict, stats: { ...verdict.stats, selfCoverage: 1 },
+    correctProbeCount: 100, incorrectProbeCount: 0, correctRate: 1,
+  })
+  scenario.questionSets = new Set(['model-a'])
+  await scenario.run()
+  const health = (await readVerifierHealth(scenario.evidenceDir))!
+  assert.deepEqual(health.epoch!.unsubmittedModels, ['model-a'])
+  // Entering the last 2 hours of the epoch without running submit must raise verifier.deadline_risk.
+  const nearEndMs = (scenario.window.endsAt - 3_600) * 1_000
+  const checked = checkVerifier({ health, watchAlive: true }, nearEndMs)
+  assert.deepEqual(checked.issues.map((issue) => issue.type), ['verifier.deadline_risk'])
+  assert.match(checked.issues[0]!.message, /model-a/)
 }))

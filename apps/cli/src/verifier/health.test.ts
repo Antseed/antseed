@@ -6,7 +6,7 @@ import { afterEach, beforeEach, test } from 'node:test'
 import { acquirePidFileLock, LockHeldError } from './atomic-files.js'
 import { readVerifierStatus, writeVerifierRunManifest, writeVerifierStatus, type VerifierRunManifestV1, type VerifierStatusV1 } from './audit-artifacts.js'
 import {
-  ChainUnreadableError, epochHealth, healthMessage, isRpcError, readVerifierHealth, recordFailedRunStatus, recordRunHealth, recordStepExit, recordSubmitHealth,
+  ChainUnreadableError, epochHealth, healthMessage, isRpcError, minConfirmationDeadlineSeconds, readVerifierHealth, readVerifierHealthFile, recordFailedRunStatus, recordRunHealth, recordStepExit, recordSubmitHealth,
   runAuditProblems, updateVerifierHealth, verifierHealthPath, type RunAuditProblems,
 } from './health.js'
 import { preRunError } from './pre-run-checks.js'
@@ -253,4 +253,99 @@ test('an epoch that is no number never stops a submit from being recorded', asyn
   await recordSubmitHealth(dir, { errors: [], unsentPreviousEpoch: { epoch: 'unknown', summary: 'x' } })
   await recordSubmitHealth(dir, { errors: [new Error('broken')], epoch: { epoch: '9', endsAt: 100 } })
   assert.equal((await submit()).kind, 'failed')
+})
+
+test('readVerifierHealthFile throws on corrupted JSON while readVerifierHealth returns null', async () => {
+  await writeFile(verifierHealthPath(dir), '{broken')
+  await assert.rejects(() => readVerifierHealthFile(dir))
+  assert.equal(await readVerifierHealth(dir), null)
+})
+
+test('epochHealth merges newly pending models within an epoch and resets on a new epoch', () => {
+  const first = epochHealth(undefined, { epoch: '7', endsAt: 1_000, addUnsubmittedModels: ['model-a'] }, 10)
+  assert.deepEqual(first.unsubmittedModels, ['model-a'])
+  const merged = epochHealth(first, { epoch: '7', endsAt: 1_000, addUnsubmittedModels: ['MODEL-A', 'model-b'] }, 20)
+  assert.deepEqual(merged.unsubmittedModels, ['model-a', 'model-b'])
+  const reconciled = epochHealth(merged, { epoch: '7', endsAt: 1_000, unsubmittedModels: ['model-b'] }, 30)
+  assert.deepEqual(reconciled.unsubmittedModels, ['model-b'])
+  const nextEpoch = epochHealth(reconciled, { epoch: '8', endsAt: 2_000, addUnsubmittedModels: ['model-c'] }, 40)
+  assert.deepEqual(nextEpoch.unsubmittedModels, ['model-c'])
+})
+
+test('recordSubmitHealth refreshes confirmation deadlines when provided and preserves them when omitted', async () => {
+  await updateVerifierHealth(dir, () => ({
+    epoch: epochHealth(undefined, { epoch: '7', endsAt: 10_000, minConfirmationRemainingSec: 1_800 }, 100),
+  }), 100)
+  await recordSubmitHealth(dir, { errors: [], epoch: { epoch: '7', endsAt: 10_000 }, unsubmittedModels: [] }, 200)
+  assert.equal((await readVerifierHealth(dir))!.epoch!.minConfirmationRemainingSec, 1_800)
+  assert.equal((await readVerifierHealth(dir))!.epoch!.confirmationCheckedAt, 100)
+
+  await recordSubmitHealth(dir, {
+    errors: [], epoch: { epoch: '7', endsAt: 10_000 }, unsubmittedModels: [], minConfirmationRemainingSec: null, sent: true,
+  }, 300)
+  assert.equal((await readVerifierHealth(dir))!.epoch!.minConfirmationRemainingSec, null)
+  assert.equal((await readVerifierHealth(dir))!.epoch!.confirmationCheckedAt, 300)
+})
+
+test('gas_out stays active across unrelated errors until a fresh top-up or successful send', async () => {
+  // Failed for insufficient funds even though balance was above LOW_GAS_WEI (0.001 ETH).
+  await recordSubmitHealth(dir, {
+    errors: [coded('insufficient funds for gas', 'INSUFFICIENT_FUNDS')],
+    auditorAddress: '0xa',
+    ethBalanceWei: 1_500_000_000_000_000n,
+  }, 100)
+  assert.deepEqual((await submit()).gasOut, { at: 100, balanceWei: '1500000000000000' })
+  assert.equal((await submit()).ethBalanceAt, 100)
+
+  // Next submit fails on initial RPC read before reading balance: gasOut stays active, ethBalanceAt stays stale.
+  await recordSubmitHealth(dir, { errors: [coded('rpc down', 'TIMEOUT')] }, 200)
+  assert.equal((await submit()).kind, 'rpc_error')
+  assert.equal((await submit()).ethBalanceWei, '1500000000000000')
+  assert.equal((await submit()).ethBalanceAt, 100)
+  assert.deepEqual((await submit()).gasOut, { at: 100, balanceWei: '1500000000000000' })
+
+  // Same balance read before an unrelated error still does not clear gasOut.
+  await recordSubmitHealth(dir, {
+    errors: [new Error('PINATA_JWT is required')],
+    auditorAddress: '0xa',
+    ethBalanceWei: 1_500_000_000_000_000n,
+  }, 300)
+  assert.equal((await submit()).ethBalanceAt, 300)
+  assert.deepEqual((await submit()).gasOut, { at: 100, balanceWei: '1500000000000000' })
+
+  // A fresh higher balance above LOW_GAS_WEI clears gasOut.
+  await recordSubmitHealth(dir, {
+    errors: [new Error('PINATA_JWT is required')],
+    auditorAddress: '0xa',
+    ethBalanceWei: 5_000_000_000_000_000n,
+  }, 400)
+  assert.equal((await submit()).gasOut, null)
+  assert.equal((await submit()).ethBalanceAt, 400)
+
+  // A successful on-chain send also clears gasOut even if the balance did not increase.
+  await recordSubmitHealth(dir, {
+    errors: [coded('insufficient funds for gas', 'INSUFFICIENT_FUNDS')],
+    auditorAddress: '0xa',
+    ethBalanceWei: 2_000_000_000_000_000n,
+  }, 500)
+  assert.ok((await submit()).gasOut !== null)
+  await recordSubmitHealth(dir, {
+    errors: [],
+    auditorAddress: '0xa',
+    ethBalanceWei: 1_800_000_000_000_000n,
+    sent: true,
+  }, 600)
+  assert.equal((await submit()).gasOut, null)
+})
+
+test('minConfirmationDeadlineSeconds picks the soonest target deadline or null', () => {
+  const targets = new Map([['model-a', new Map([['7', {}]])]])
+  assert.equal(minConfirmationDeadlineSeconds([], targets, 10_000, 1_000), null)
+  assert.equal(
+    minConfirmationDeadlineSeconds([
+      { mine: true, model: 'model-a', agentId: 7n, turnEndsAt: 4_000 },
+      { mine: true, model: 'model-b', agentId: 8n, turnEndsAt: 2_000 },
+    ], targets, 10_000, 1_000),
+    3_000,
+  )
 })

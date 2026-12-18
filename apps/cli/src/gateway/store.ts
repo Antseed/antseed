@@ -25,6 +25,7 @@ import { MIGRATIONS } from './store-migrations.js'
 import { HOUR_MS as ROLLUP_HOUR_MS, USAGE_TOTALS, usageRollupLedgerBackfillSql, usageRollupRequestBackfillSql } from './usage-rollup-sql.js'
 import { parseServedSelection, type ServedSelection } from '../proxy/route-selection.js'
 import { requestVideoJob } from './video-jobs.js'
+import type { AlertEventGroup } from './alerts/groups.js'
 
 export type ApiKeySource = 'created' | 'tunnel-env'
 export type ApiKeyStatus = 'active' | 'revoked'
@@ -3149,8 +3150,8 @@ function storedRouteSelection(value: unknown): ServedSelection | null {
 export const ALERT_DELIVERIES_KEPT = 500
 
 export type AlertDestinationKind = 'webhook' | 'telegram' | 'email'
-/** What a destination subscribes to: the workspace's balance, its spend limits, the gateway's spend tracking. */
-export type AlertEventGroup = 'balance' | 'limits' | 'gateway' | 'verifier'
+/** What a destination subscribes to: the workspace's balance, its spend limits, the gateway's spend tracking, or the verifier on this host. */
+export type { AlertEventGroup }
 
 /** A workspace's alert thresholds, in USDC base units; null turns one off. */
 export interface AlertSettingsRecord {

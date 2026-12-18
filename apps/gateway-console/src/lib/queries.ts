@@ -1,6 +1,6 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { queryOptions, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, type ApiClient, type UsageFilter } from '../api'
-import type { Workspace } from '../api/types'
+import type { AlertsConfig, Workspace } from '../api/types'
 import { isDepositPending } from './channels'
 
 /**
@@ -194,14 +194,32 @@ export function useStatus() {
   return useQuery({ queryKey: qk.status, queryFn: api.settings.status, refetchInterval: 30_000 })
 }
 
-/** A workspace's alert setup (workspace admins); read again every minute while a verifier runs on the gateway's host. */
-export function useAlertsConfig(workspaceId: string, enabled = true) {
-  return useQuery({
+export const ALERTS_VERIFIER_POLL_MS = 60_000
+export const ALERTS_VERIFIER_REDISCOVER_MS = 5 * 60_000
+
+/**
+ * Poll every minute while a verifier is present, slower when a current gateway explicitly reports none
+ * (so a verifier started later or a transient snapshot read failure still appears), and stop only on
+ * older gateways that omit `verifierAvailable`.
+ */
+export function alertsRefetchInterval(data: Pick<AlertsConfig, 'verifierAvailable'> | undefined): number | false {
+  if (data?.verifierAvailable === true) return ALERTS_VERIFIER_POLL_MS
+  if (data?.verifierAvailable === false) return ALERTS_VERIFIER_REDISCOVER_MS
+  return false
+}
+
+export function alertsConfigQueryOptions(workspaceId: string, enabled = true, fetchAlerts: (id: string) => Promise<AlertsConfig> = api.alerts.get) {
+  return queryOptions({
     queryKey: qk.alerts(workspaceId),
-    queryFn: () => api.alerts.get(workspaceId),
+    queryFn: () => fetchAlerts(workspaceId),
     enabled,
-    refetchInterval: (query) => (query.state.data?.verifierAvailable ? 60_000 : false),
+    refetchInterval: (query) => alertsRefetchInterval(query.state.data),
   })
+}
+
+/** A workspace's alert setup (workspace admins); polls every minute with a verifier, slower without one on current gateways. */
+export function useAlertsConfig(workspaceId: string, enabled = true) {
+  return useQuery(alertsConfigQueryOptions(workspaceId, enabled))
 }
 
 /** Antseed updates (org admins): polls fast while an update runs, so the console notices the restart. */

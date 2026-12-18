@@ -20,6 +20,7 @@ function issueCount(count: number): string {
 /** The verifier in one line. */
 export function verifierStatusText(verifier: VerifierAlertSummary): string {
   if (verifier.notStarted) return verifier.issues.length > 0 ? `Verifier: ${issueCount(verifier.issues.length)}` : 'Verifier not started yet'
+  if (verifier.idle) return verifier.issues.length > 0 ? `Verifier: ${issueCount(verifier.issues.length)}` : 'Verifier idle'
   if (!verifier.running) return 'Verifier stopped'
   return verifier.issues.length > 0 ? `Verifier: ${issueCount(verifier.issues.length)}` : 'Verifier running'
 }

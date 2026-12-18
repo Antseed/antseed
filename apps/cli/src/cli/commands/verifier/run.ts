@@ -135,7 +135,7 @@ import {
   type EpochState,
 } from '../../../verifier/epoch-plan.js'
 import {
-  ChainUnreadableError, epochHealth, isRpcError, recordFailedRunStatus, recordRunHealth, runAuditProblems, updateVerifierHealth, verifierEvidenceDir,
+  ChainUnreadableError, epochHealth, isRpcError, minConfirmationDeadlineSeconds, recordFailedRunStatus, recordRunHealth, runAuditProblems, updateVerifierHealth, verifierEvidenceDir,
   type RunAuditProblems,
 } from '../../../verifier/health.js'
 import { getGlobalOptions } from '../types.js'
@@ -476,16 +476,17 @@ export async function loadRunConfirmations(input: {
   now?: number
   /** A dry run's `verifier.testTiming` (`verifierTestTiming`); without it, the rules' waits. */
   testTiming?: TestTimingConfig | null
-  /** Told the seconds left to answer the most urgent report this auditor is to confirm, or null without one. */
-  onDeadline?: (remainingSeconds: number | null) => void
-}): Promise<Map<string, Map<string, ConfirmationTarget>>> {
-  if (input.epochWindow.source !== 'onchain' || input.models.length === 0) return new Map()
+}): Promise<{ targets: Map<string, Map<string, ConfirmationTarget>>; minConfirmationRemainingSec: number | null | undefined }> {
+  if (input.epochWindow.source !== 'onchain' || input.models.length === 0) {
+    return { targets: new Map(), minConfirmationRemainingSec: undefined }
+  }
   let client: ReturnType<typeof createVerifierClient>
   try {
     client = createVerifierClient(input.config)
   } catch {
-    return new Map()
+    return { targets: new Map(), minConfirmationRemainingSec: undefined }
   }
+  let minConfirmationRemainingSec: number | null | undefined
   try {
     const auditor = await resolveAuditorAddress({
       config: input.config.verifier, dataDir: input.dataDir, flag: input.auditorFlag,
@@ -529,10 +530,9 @@ export async function loadRunConfirmations(input: {
     }
     const targets = confirmationTargetsByModel(pending, (model) => verifierModelServices(input.config.verifier, model))
     // Left until the turn passes to another auditor or the epoch ends, for the reports this CLI can confirm.
-    const deadlines = pending
-      .filter((entry) => entry.mine && targets.get(entry.model)?.has(entry.agentId.toString()))
-      .map((entry) => Math.min(entry.turnEndsAt ?? Infinity, input.epochWindow.endsAt) - (input.now ?? Math.floor(Date.now() / 1_000)))
-    input.onDeadline?.(deadlines.length > 0 ? Math.min(...deadlines) : null)
+    minConfirmationRemainingSec = minConfirmationDeadlineSeconds(
+      pending, targets, input.epochWindow.endsAt, input.now ?? Math.floor(Date.now() / 1_000),
+    )
     // Confirmations of this auditor's that cannot become a target: one per seller and model is
     // audited per run, and only on a service the model's configuration names.
     for (const entry of pending) {
@@ -585,7 +585,7 @@ export async function loadRunConfirmations(input: {
         const own = ownReports.get(reportKey(target.agentId, serviceHash(target.service), modelHash(model)))
         if (!own) continue
         sent ??= await sentAuditTimes(
-          input.config.verifier?.evidenceDir ?? join(input.dataDir, 'verifier', 'evidence'),
+          verifierEvidenceDir(input.config.verifier, input.dataDir),
           (await client.provider.getNetwork()).chainId, getAddress(client.contractAddress),
         )
         const key = resultTimeKey(target.agentId, serviceHash(target.service))
@@ -594,10 +594,10 @@ export async function loadRunConfirmations(input: {
         )
       }
     }
-    return targets
+    return { targets, minConfirmationRemainingSec }
   } catch (error) {
     console.warn(chalk.yellow(`Could not read reports waiting for a confirmation: ${asError(error).message}`))
-    return new Map()
+    return { targets: new Map(), minConfirmationRemainingSec }
   }
 }
 
@@ -949,7 +949,7 @@ export async function runVerifierRound(
       }
       const selectedPeerId = options.peer ? normalizeVerifierPeerId(options.peer) : null
       const banksDir = config.verifier?.banksDir ?? join(globalOptions.dataDir, 'verifier', 'banks')
-      const evidenceDir = config.verifier?.evidenceDir ?? join(globalOptions.dataDir, 'verifier', 'evidence')
+      const evidenceDir = verifierEvidenceDir(config.verifier, globalOptions.dataDir)
       const requestedResumeManifest = options.resumeRun
         ? await readVerifierRunManifest(evidenceDir, options.resumeRun)
         : null
@@ -1014,15 +1014,13 @@ export async function runVerifierRound(
       const judgedByOthers = new Map<string, number>()
       // Verdicts other auditors reported this epoch that still need more auditors: their sellers
       // are audited here too, as the same model, on this auditor's own probes.
-      let minConfirmationRemainingSec: number | null | undefined
-      const confirmations = requestedResumeManifest || options.confirm === false
-        ? new Map<string, Map<string, ConfirmationTarget>>()
+      const { targets: confirmations, minConfirmationRemainingSec } = requestedResumeManifest || options.confirm === false
+        ? { targets: new Map<string, Map<string, ConfirmationTarget>>(), minConfirmationRemainingSec: undefined }
         : await loadRunConfirmations({
           config, dataDir: globalOptions.dataDir, auditorFlag: options.auditor, epochWindow, approvedAuditors, now: await clock(), testTiming,
           // An explicit model run confirms only that model's reports; the assigned run confirms
           // every audited model's it is responsible for.
           models: assignedModels ? configuredVerifierModels(config.verifier) : requestedModels,
-          onDeadline: (remaining) => { minConfirmationRemainingSec = remaining },
         })
       if (epochWindow.source === 'onchain') {
         await updateVerifierHealth(evidenceDir, (current) => ({
@@ -1065,7 +1063,8 @@ export async function runVerifierRound(
       let status: VerifierStatusV1 | null = null
       let runProgress: VerifierRunProgress | null = null
       const enrollmentFailures = new Map<string, string>()
-      const auditOutcomes: Array<Pick<ModelAuditSummaryV1, 'model' | 'results' | 'failures'>> = []
+      const auditProblems: RunAuditProblems = { failedModels: new Map(), depositShortfall: null }
+      const submittableModels = new Set<string>()
       // Asked again before every paid step, so a removal during a run stops it within a minute or so
       // instead of at the next tick. Said once.
       let removalAnnounced = false
@@ -2202,7 +2201,12 @@ export async function runVerifierRound(
             results,
             referenceSources: [...referenceSources.values()],
           })
-          auditOutcomes.push({ model, results, failures })
+          const modelProblems = runAuditProblems([{ model, results, failures }])
+          auditProblems.depositShortfall ??= modelProblems.depositShortfall
+          for (const [failedModel, reason] of modelProblems.failedModels) auditProblems.failedModels.set(failedModel, reason)
+          if (results.some((entry) => entry.agentId !== null && /^\d+$/.test(entry.agentId) && BigInt(entry.agentId) > 0n)) {
+            submittableModels.add(model)
+          }
           const summaryPath = await writeModelAuditSummary(evidenceDir, epoch, model, {
             version: 1,
             kind: 'antseed-verifier-model-summary',
@@ -2450,6 +2454,16 @@ export async function runVerifierRound(
             // A dry run's shortened waits, so its manifest and its published evidence tell its timing from the rules'.
             ...(testTiming ? { testTiming } : {}),
           })
+          const pendingSubmitModels = models.map((entry) => entry.model).filter((model) => submittableModels.has(model))
+          if (epochWindow.source === 'onchain' && pendingSubmitModels.length > 0) {
+            await updateVerifierHealth(evidenceDir, (current) => ({
+              epoch: epochHealth(current.epoch, {
+                epoch: epochWindow.epoch,
+                endsAt: epochWindow.endsAt,
+                addUnsubmittedModels: pendingSubmitModels,
+              }),
+            }))
+          }
           return { completedAt, epochSummary, epochSummaryPath, manifestPath }
         }
         const recordRun = (final: boolean): Promise<Awaited<ReturnType<typeof writeRunRecord>>> => {
@@ -2565,7 +2579,6 @@ export async function runVerifierRound(
         } else if (modelsPastCutoff.size === 0) {
           console.log(chalk.green(`Epoch ${epoch}: every eligible seller is finished.`))
         }
-        const auditProblems = runAuditProblems(auditOutcomes)
         return {
           left: remaining,
           secondsLeftInEpoch: epochWindow.endsAt - await clock(),
