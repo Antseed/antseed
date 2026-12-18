@@ -6544,7 +6544,7 @@ export class BuyerProxy {
         if (usageTrace) {
           // A stream's first frame (Anthropic's message_start) can carry the
           // input and cache counts, so its usage is read from the whole body.
-          const fullTelemetry = started && started.body.length > 0
+          const fullTelemetry = !response.streamedUsage && started && started.body.length > 0
             ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer)
             : telemetry
           usageTrace.noteUsage(fullTelemetry.usage)

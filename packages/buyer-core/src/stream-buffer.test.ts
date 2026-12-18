@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { estimateChatAnswerUsage } from './estimated-usage.js';
 import { BoundedChunkBuffer, StreamingUsageTracker } from './stream-buffer.js';
 
 const encoder = new TextEncoder();
@@ -15,11 +16,10 @@ describe('BoundedChunkBuffer', () => {
     expect([...buf.toUint8Array()]).toEqual([2, 3, 4, 5]);
   });
 
-  it('retains exact bytes without truncation when within maxBytes', () => {
+  it('retains exact bytes without eviction when within maxBytes', () => {
     const buf = new BoundedChunkBuffer(8);
     buf.push(new Uint8Array([1, 2, 3]));
     buf.push(new Uint8Array([4, 5, 6, 7, 8]));
-    expect(buf.isTruncated).toBe(false);
     expect(buf.byteLength).toBe(8);
     expect([...buf.toUint8Array()]).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
   });
@@ -30,7 +30,6 @@ describe('BoundedChunkBuffer', () => {
       buf.push(new Uint8Array([i]));
       expect(buf.byteLength).toBeLessThanOrEqual(6);
     }
-    expect(buf.isTruncated).toBe(true);
     expect(buf.byteLength).toBe(6);
     expect([...buf.toUint8Array()]).toEqual([94, 95, 96, 97, 98, 99]);
   });
@@ -40,7 +39,6 @@ describe('BoundedChunkBuffer', () => {
     const huge = new Uint8Array(64 * 1024);
     huge.set([10, 11, 12, 13], huge.length - 4);
     buf.push(huge);
-    expect(buf.isTruncated).toBe(true);
     expect(buf.byteLength).toBe(16);
     const out = buf.toUint8Array();
     expect(out.buffer.byteLength).toBe(16);
@@ -51,7 +49,6 @@ describe('BoundedChunkBuffer', () => {
     const view = slab.subarray(100, 108);
     view.set([1, 2, 3, 4, 5, 6, 7, 8]);
     slabBuf.push(view);
-    expect(slabBuf.isTruncated).toBe(false);
     expect(slabBuf.toUint8Array().buffer.byteLength).toBe(8);
     expect([...slabBuf.toUint8Array()]).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
   });
@@ -62,7 +59,6 @@ describe('BoundedChunkBuffer', () => {
     const second = new Uint8Array(6 * 1024).fill(2);
     buf.push(first);
     buf.push(second);
-    expect(buf.isTruncated).toBe(true);
     expect(buf.byteLength).toBe(8 * 1024);
     const retained = [...buf.retainedChunks()];
     expect(retained[0]!.length).toBe(2 * 1024);
@@ -92,10 +88,13 @@ describe('StreamingUsageTracker', () => {
       tracker.push(stream.subarray(i, i + 7));
     }
     expect(tracker.finish()).toEqual({
-      inputTokens: 15_020,
-      freshInputTokens: 20,
-      cachedInputTokens: 15_000,
-      outputTokens: 250,
+      reportedUsage: {
+        inputTokens: 15_020,
+        freshInputTokens: 20,
+        cachedInputTokens: 15_000,
+        outputTokens: 250,
+      },
+      estimatedChatOutputTokens: null,
     });
   });
 
@@ -112,7 +111,7 @@ describe('StreamingUsageTracker', () => {
     ].join('\n'));
     const t1 = new StreamingUsageTracker();
     t1.push(pretty);
-    expect(t1.finish()).toEqual({ inputTokens: 120, freshInputTokens: 120, cachedInputTokens: 0, outputTokens: 45 });
+    expect(t1.finish().reportedUsage).toEqual({ inputTokens: 120, freshInputTokens: 120, cachedInputTokens: 0, outputTokens: 45 });
 
     const lineDelimited = encoder.encode([
       `data: ${JSON.stringify({ choices: [{ delta: { content: 'a' } }] })}`,
@@ -120,22 +119,19 @@ describe('StreamingUsageTracker', () => {
     ].join('\n'));
     const t2 = new StreamingUsageTracker();
     t2.push(lineDelimited);
-    expect(t2.finish()).toEqual({ inputTokens: 50, freshInputTokens: 50, cachedInputTokens: 0, outputTokens: 12 });
+    expect(t2.finish().reportedUsage).toEqual({ inputTokens: 50, freshInputTokens: 50, cachedInputTokens: 0, outputTokens: 12 });
   });
 
   it('drops oversized newline-less lines and unbounded multi-line floods while still parsing later usage events', () => {
     const tracker = new StreamingUsageTracker();
-    const junk = new Uint8Array(256 * 1024).fill(0x61); // 'a'
-    // 2 MiB single line without newline -> exceeds 1 MiB line cap and drops without growing.
+    const junk = new Uint8Array(256 * 1024).fill(0x61);
     for (let i = 0; i < 8; i++) tracker.push(junk);
     tracker.push(encoder.encode('\n'));
-    // Unbounded multi-line non-JSON flood with no blank lines.
     const openBrace = encoder.encode(`data: ${'{'.repeat(16 * 1024)}\n`);
     for (let i = 0; i < 80; i++) tracker.push(openBrace);
-    // Valid final usage event after floods.
     tracker.push(encoder.encode(`data: ${JSON.stringify({ usage: { prompt_tokens: 300, completion_tokens: 80 } })}\n\n`));
 
-    expect(tracker.finish()).toEqual({
+    expect(tracker.finish().reportedUsage).toEqual({
       inputTokens: 300,
       freshInputTokens: 300,
       cachedInputTokens: 0,
@@ -143,9 +139,27 @@ describe('StreamingUsageTracker', () => {
     });
   });
 
-  it('returns undefined when no usage event was reported', () => {
+  it('matches full-stream fallback chat output estimation across many chunks and clears on error events', () => {
+    const reqBody = encoder.encode(JSON.stringify({ model: 'k3', messages: [{ role: 'user', content: 'hi' }] }));
+    const sentence = 'Seeds store a young plant, its food and a coat. ';
+    const events: string[] = [];
+    for (let i = 0; i < 300; i++) {
+      events.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: sentence } }] })}\n\n`);
+    }
+    events.push('data: [DONE]\n\n');
+    const fullBody = encoder.encode(events.join(''));
+    const expected = estimateChatAnswerUsage(reqBody, fullBody)!;
+
     const tracker = new StreamingUsageTracker();
-    tracker.push(encoder.encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n'));
-    expect(tracker.finish()).toBeUndefined();
+    for (let i = 0; i < fullBody.length; i += 257) {
+      tracker.push(fullBody.subarray(i, i + 257));
+    }
+    const summary = tracker.finish();
+    expect(summary.reportedUsage).toBeNull();
+    expect(summary.estimatedChatOutputTokens).toBe(expected.outputTokens);
+
+    const errored = new StreamingUsageTracker();
+    errored.push(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: 'partial' } }] })}\n\nevent: error\ndata: {"message":"boom"}\n\n`));
+    expect(errored.finish()).toEqual({ reportedUsage: null, estimatedChatOutputTokens: null });
   });
 });

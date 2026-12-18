@@ -17,6 +17,20 @@ export interface SerializedHttpResponse {
    * MP4 with a readable duration.
    */
   streamedBody?: { byteLength: number; responseHash: string; videoDurationMs?: number };
+  /**
+   * Locally computed usage of a streamed SSE response whose `body` keeps only
+   * the trailing buffer window (never read from the wire).
+   */
+  streamedUsage?: {
+    bodyTruncated: true;
+    reportedUsage: {
+      inputTokens: number;
+      outputTokens: number;
+      freshInputTokens: number;
+      cachedInputTokens: number;
+    } | null;
+    estimatedChatOutputTokens: number | null;
+  };
 }
 
 export interface SerializedHttpResponseChunk {

@@ -117,7 +117,7 @@ function resolvePeerPricing(peer: PeerInfo, provider: string, service: string | 
  */
 export function computeResponseTelemetry(
   request: SerializedHttpRequest,
-  response: Pick<SerializedHttpResponse, 'statusCode' | 'headers' | 'body'>,
+  response: Pick<SerializedHttpResponse, 'statusCode' | 'headers' | 'body' | 'streamedUsage'>,
   selectedPeer: PeerInfo,
 ): ResponseTelemetry {
   const provider = pickProviderForPeer(selectedPeer, request)

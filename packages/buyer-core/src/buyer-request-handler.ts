@@ -25,11 +25,10 @@ import type { ResponseAuthSampler } from './interfaces.js';
 import type { BuyerFreeUsageManager } from './buyer-free-usage-manager.js';
 import {
   verifyResponseAuth,
+  verifyResponseAuthWithoutBodyHash,
   createIncrementalResponseHash,
   createStreamingResponseHash,
-  parseResponseContentLength,
 } from './response-auth.js';
-import type { ResponseUsage } from './response-usage.js';
 import { BoundedChunkBuffer, StreamingUsageTracker } from './stream-buffer.js';
 import { encodeHttpRequest, encodeHttpResponse } from '@antseed/protocol/request-codec';
 import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
@@ -357,10 +356,6 @@ export class BuyerRequestHandler {
     const handedBack = new Set<string>();
     // Workers were chosen (and reserved) for this request, though sealing it may still fail.
     let reserved = false;
-    let wireResponse: SerializedHttpResponse | null = null;
-    let streamedBodyHash: SerializedHttpResponse['streamedBody'] | undefined;
-    let responseHashUnverifiable = false;
-    let streamedUsage: ResponseUsage | undefined;
     // Workers and keys the latest attempt was encrypted to: a retry (after a payment, say) stays with them.
     let sealedFor: readonly WorkerRecipientKey[] | null = null;
     /** Seal the request for this attempt; only with `newWorkers` (a handback or a failover) may it go to workers it was not sealed for. */
@@ -418,11 +413,18 @@ export class BuyerRequestHandler {
     // Paid work in flight sizes the buyer's reserve top-ups (see beginPaidRequest) and flags unconfirmed opening reserves.
     const bpm = isFreeService ? undefined : this._deps.negotiator?.bpm;
 
-    const executeRequest = (): Promise<SerializedHttpResponse> => new Promise<SerializedHttpResponse>((resolve, reject) => {
+    type StreamReceiptMeta = {
+      streamedBody?: SerializedHttpResponse['streamedBody'];
+      unverifiableReason?: 'response_hash_mismatch' | 'response_body_truncated';
+    };
+    type AttemptOutcome = {
+      answer: SerializedHttpResponse;
+      wireResponse: SerializedHttpResponse | null;
+      receipt?: StreamReceiptMeta;
+    };
+
+    const executeRequest = (): Promise<AttemptOutcome> => new Promise<AttemptOutcome>((resolve, reject) => {
       const session = sealed;
-      streamedBodyHash = undefined;
-      responseHashUnverifiable = false;
-      streamedUsage = undefined;
       const rawChunks: Uint8Array[] = [];
       let rawBytes = 0;
       // The worker session a sealed SSE stream is opened with; null for any other stream.
@@ -440,11 +442,11 @@ export class BuyerRequestHandler {
       let settled = false;
       let streamStarted = false;
       let streamStartedAtMs = 0;
+      let streamReceivedBytes = 0;
       let streamStartResponse: SerializedHttpResponse | null = null;
       let forwardStreamToCallbacks = false;
       let streamIsSse = false;
       let streamExpectsResponseAuth = false;
-      let streamCanHashIncrementally = false;
       const streamBuffer = new BoundedChunkBuffer(maxStreamBufferBytes);
       let streamingUsage: StreamingUsageTracker | null = null;
       let responseHash: ReturnType<typeof createIncrementalResponseHash> = null;
@@ -506,10 +508,13 @@ export class BuyerRequestHandler {
         const callerGaveUp = (abortSignal?.reason as { name?: unknown } | undefined)?.name === 'AbortError';
         if (requestSent && callerGaveUp && negotiator && !isFreeService) {
           const partial = { ...(streamStartResponse ?? { requestId: req.requestId, statusCode: 200, headers: {} }), body: streamBuffer.toUint8Array() };
-          const partialUsage = streamingUsage?.finish();
+          const partialSummary = streamingUsage?.finish();
           if (!isCoveredByFreeAllowance(partial)) {
-            if (partialUsage) {
-              negotiator.estimateCostFromPartialResponse(peer, req, partial, requestedService, partialUsage);
+            if (partialSummary) {
+              negotiator.estimateCostFromPartialResponse(peer, req, partial, requestedService, {
+                receivedBytes: streamReceivedBytes,
+                ...(partialSummary.estimatedChatOutputTokens !== null ? { chatOutputTokens: partialSummary.estimatedChatOutputTokens } : {}),
+              });
             } else {
               negotiator.estimateCostFromPartialResponse(peer, req, partial, requestedService);
             }
@@ -555,7 +560,7 @@ export class BuyerRequestHandler {
       const finish = (
         response: SerializedHttpResponse,
         raw: SerializedHttpResponse = response,
-        meta?: { streamedBody?: SerializedHttpResponse['streamedBody']; hashUnverifiable?: boolean; usage?: ResponseUsage },
+        receipt?: StreamReceiptMeta,
       ): void => {
         if (settled) return;
         settled = true;
@@ -563,14 +568,11 @@ export class BuyerRequestHandler {
         cleanupAbortListener();
         cleanupConnectionListener();
         releaseBuffers();
-        streamedBodyHash = meta?.streamedBody;
-        responseHashUnverifiable = meta?.hashUnverifiable === true;
-        streamedUsage = meta?.usage;
         const cleaned = stripPeerControlledResponseHeaders(stripStreamingHeader(response));
         // The wire bytes differ only for a sealed worker answer; receipts otherwise use the cleaned response.
-        wireResponse = raw === response ? null : stripPeerControlledResponseHeaders(stripStreamingHeader(raw));
+        const cleanedWire = raw === response ? null : stripPeerControlledResponseHeaders(stripStreamingHeader(raw));
         debugLog(`[BuyerRequest] Response for ${req.requestId.slice(0, 8)}: status=${cleaned.statusCode} (${Date.now() - startTime}ms, ${cleaned.body.length}b)`);
-        resolve(cleaned);
+        resolve({ answer: cleaned, wireResponse: cleanedWire, ...(receipt ? { receipt } : {}) });
       };
 
       const fail = (error: Error): void => {
@@ -581,6 +583,13 @@ export class BuyerRequestHandler {
         cleanupConnectionListener();
         releaseBuffers();
         reject(error);
+      };
+      const failStreamBufferLimit = (): void => {
+        mux.cancelProxyRequest(req.requestId);
+        fail(buyerFault(
+          `Stream ${req.requestId} exceeded max buffered size (${maxStreamBufferBytes} bytes)`,
+          'buyer-stream-limit',
+        ));
       };
       // A worker stream the buyer rejects ends for the client with an error event, after the deltas it already had.
       const failSealedStream = (message: string, before?: Uint8Array): void => {
@@ -643,10 +652,10 @@ export class BuyerRequestHandler {
             streamStarted = true;
             streamStartedAtMs = Date.now();
             streamStartResponse = stripPeerControlledResponseHeaders(stripStreamingHeader(response));
+            streamReceivedBytes = streamStartResponse.body.length;
             forwardStreamToCallbacks = response.statusCode < 400;
             streamIsSse = (headerValue(response.headers, 'content-type') ?? '').toLowerCase().includes('text/event-stream');
             streamExpectsResponseAuth = shouldExpectResponseAuth(peer, streamStartResponse, requestedService);
-            streamCanHashIncrementally = parseResponseContentLength(streamStartResponse.headers) !== null;
             streamSession = streamIsSse ? session : null;
             streamEndHold = streamSession && forwardStreamToCallbacks ? new WorkerStreamEndHold() : null;
             // A worker's successful answer streams only as sealed SSE; anything else would skip decryption and verification.
@@ -720,8 +729,7 @@ export class BuyerRequestHandler {
             // the opener ignores add wire bytes without any plaintext.
             rawBytes += chunk.data.length;
             if (rawBytes > maxStreamBufferBytes) {
-              mux.cancelProxyRequest(req.requestId);
-              fail(buyerFault(`Stream ${req.requestId} exceeded max buffered size (${maxStreamBufferBytes} bytes)`, 'buyer-stream-limit'));
+              failStreamBufferLimit();
               return;
             }
             if (chunk.data.length > 0) rawChunks.push(chunk.data);
@@ -742,21 +750,16 @@ export class BuyerRequestHandler {
             }
           }
 
-          // Tail-retaining overflow is only safe for unsealed SSE streams when ResponseAuth
-          // is either not expected or can be hashed incrementally via a valid content-length.
+          // Only unsealed callback-forwarded SSE streams may overflow into tail retention;
+          // non-SSE, sealed, error, and non-callback streams fail closed at the buffer cap.
           const canOverflowSse =
             !streamSession
             && streamIsSse
             && forwardStreamToCallbacks
-            && Boolean(callbacks?.onResponseChunk)
-            && (!streamExpectsResponseAuth || streamCanHashIncrementally);
+            && Boolean(callbacks?.onResponseChunk);
           const enforceBufferLimit = !canOverflowSse;
           if (chunk.data.length > 0 && enforceBufferLimit && streamBuffer.byteLength + chunk.data.length > maxStreamBufferBytes) {
-            mux.cancelProxyRequest(req.requestId);
-            fail(buyerFault(
-              `Stream ${req.requestId} exceeded max buffered size (${maxStreamBufferBytes} bytes)`,
-              'buyer-stream-limit',
-            ));
+            failStreamBufferLimit();
             return;
           }
 
@@ -768,10 +771,15 @@ export class BuyerRequestHandler {
           if (settled) return;
 
           if (chunk.data.length > 0) {
+            streamReceivedBytes += chunk.data.length;
             if (!enforceBufferLimit) {
               if (!streamingUsage && streamBuffer.byteLength + chunk.data.length > maxStreamBufferBytes) {
                 streamingUsage = new StreamingUsageTracker();
                 responseHash = streamExpectsResponseAuth ? createIncrementalResponseHash(streamStartResponse!) : null;
+                if (streamStartResponse!.body.length > 0) {
+                  streamingUsage.push(streamStartResponse!.body);
+                  responseHash?.update(streamStartResponse!.body);
+                }
                 for (const existing of streamBuffer.retainedChunks()) {
                   streamingUsage.push(existing);
                   responseHash?.update(existing);
@@ -793,15 +801,28 @@ export class BuyerRequestHandler {
             return;
           }
 
-          const finalUsage = streamingUsage?.finish();
-          const finalStreamedBody = responseHash ? responseHash.finish() : undefined;
-          const hashUnverifiable = responseHash !== null && finalStreamedBody === null;
+          const overflowSummary = streamingUsage?.finish();
+          let receipt: StreamReceiptMeta | undefined;
+          if (overflowSummary) {
+            if (responseHash) {
+              const finalStreamedBody = responseHash.finish();
+              receipt = finalStreamedBody
+                ? { streamedBody: finalStreamedBody }
+                : { unverifiableReason: 'response_hash_mismatch' };
+            } else if (streamExpectsResponseAuth) {
+              receipt = { unverifiableReason: 'response_body_truncated' };
+            }
+          }
           const body = streamBuffer.toUint8Array();
           const rawBody = streamSession ? concatChunks(rawChunks) : undefined;
           finish(
-            { ...streamStartResponse, body },
+            {
+              ...streamStartResponse,
+              body,
+              ...(overflowSummary ? { streamedUsage: { bodyTruncated: true as const, ...overflowSummary } } : {}),
+            },
             rawBody ? { ...streamStartResponse, body: rawBody } : undefined,
-            { streamedBody: finalStreamedBody ?? undefined, hashUnverifiable, usage: finalUsage },
+            receipt,
           );
         },
         // A colony pool is told when its request is cancelled, so its worker stops and frees the slot.
@@ -819,7 +840,7 @@ export class BuyerRequestHandler {
       && Boolean(negotiator)
       && !externalSpendingAuth
       && (!videoRoute || isPaymentRequired402(answer));
-    const executeCountedRequest = async (): Promise<SerializedHttpResponse> => {
+    const executeCountedRequest = async (): Promise<AttemptOutcome> => {
       bpm?.beginPaidRequest(peer.peerId);
       let answered = false;
       attemptSent = false;
@@ -830,7 +851,7 @@ export class BuyerRequestHandler {
         const verified = session.verified && session.usageConsistent;
         this._deps.negotiator?.bpm?.recordWorkerDelivery(peer.peerId, plainReq.requestId, verified ? session.usage : null, session.worker);
       };
-      const attempt = async (newWorkers = false): Promise<{ answer: SerializedHttpResponse; session: SealedWorkerRequest | null }> => {
+      const attempt = async (newWorkers = false): Promise<AttemptOutcome & { session: SealedWorkerRequest | null }> => {
         try {
           await sealForAttempt(newWorkers);
         } catch (error) {
@@ -842,7 +863,7 @@ export class BuyerRequestHandler {
         // Whether this attempt, the latest, reaches the wire.
         attemptSent = false;
         try {
-          return { answer: await executeRequest(), session };
+          return { ...(await executeRequest()), session };
         } catch (error) {
           if (session) this._deps.negotiator?.bpm?.recordWorkerDelivery(peer.peerId, plainReq.requestId, null);
           throw error;
@@ -876,22 +897,22 @@ export class BuyerRequestHandler {
           }
           first = await attempt();
         }
-        let { answer, session } = first;
+        let outcome = first;
         // Handed back unsent (its worker busy, another free): encrypted for another of the held
         // workers and sent again (a pool assigns up to 3), only when the buyer opted into that:
         // nothing but the pool's word says the first worker never read it.
-        for (let reassigned = 0; workerE2E?.reassign && session && isWorkerReassign(answer) && reassigned < 2; reassigned++) {
-          for (const worker of session.recipients) handedBack.add(worker.toLowerCase());
-          delivered(session);
-          ({ answer, session } = await attempt(true));
+        for (let reassigned = 0; workerE2E?.reassign && outcome.session && isWorkerReassign(outcome.answer) && reassigned < 2; reassigned++) {
+          for (const worker of outcome.session.recipients) handedBack.add(worker.toLowerCase());
+          delivered(outcome.session);
+          outcome = await attempt(true);
         }
-        if (session && isWorkerUnavailable(answer)) {
+        if (outcome.session && isWorkerUnavailable(outcome.answer)) {
           // None of the assigned workers could take it (the pool already tried each).
           workerE2E!.forget(peer.peerId, workerService!);
           // Take new ones, once, only if the buyer already lets several workers read a request.
           if (workerE2E!.failover) {
-            delivered(session);
-            ({ answer, session } = await attempt(true));
+            delivered(outcome.session);
+            outcome = await attempt(true);
           }
         }
         answered = true;
@@ -899,19 +920,20 @@ export class BuyerRequestHandler {
           // Price what arrived before anything else runs: the seller's NeedAuth
           // for it is the next frame, travels on another mux, and is judged
           // against this. A 402 the buyer retries leaves nothing to charge.
-          if (negotiator && !isFreeService && !startsPaymentNegotiation(answer)) {
-            this._estimatePaidCost(negotiator, peer, plainReq, answer, requestedService, streamedUsage);
+          if (negotiator && !isFreeService && !startsPaymentNegotiation(outcome.answer)) {
+            this._estimatePaidCost(negotiator, peer, plainReq, outcome.answer, requestedService);
           }
         } finally {
           // Only after it is priced: a NeedAuth waiting on the verification must find what is owed for it.
-          delivered(session);
+          delivered(outcome.session);
         }
-        return answer;
+        return { answer: outcome.answer, wireResponse: outcome.wireResponse, ...(outcome.receipt ? { receipt: outcome.receipt } : {}) };
       } finally {
         bpm?.endPaidRequest(peer.peerId, paidRequestId, answered, attemptSent);
       }
     };
-    const response = await executeCountedRequest();
+    const initialOutcome = await executeCountedRequest();
+    const response = initialOutcome.answer;
 
     // A seller demanded payment while this buyer runs no payment machinery
     // (payments disabled or unconfigured). Forwarding the raw seller 402 would
@@ -944,7 +966,7 @@ export class BuyerRequestHandler {
     }
 
     // The answer the caller gets: the first attempt's, or the retry's once a 402 is paid.
-    let finalResponse = response;
+    let finalOutcome = initialOutcome;
     if (negotiator && startsPaymentNegotiation(response)) {
       // Parallel requests can leave the seller's spend several requests ahead
       // of the signed cumulative. Keep catching up while the gap shrinks or
@@ -962,11 +984,12 @@ export class BuyerRequestHandler {
           return adaptPeerResponse(result.response);
         }
         startTime = Date.now();
-        const retriedResponse = await executeCountedRequest();
+        const retriedOutcome = await executeCountedRequest();
+        const retriedResponse = retriedOutcome.answer;
         const previous = catchUpState(paymentResponse);
         const current = catchUpState(retriedResponse);
         if (current == null || previous == null) {
-          finalResponse = retriedResponse;
+          finalOutcome = retriedOutcome;
           break;
         }
         const progressing = current.gap < previous.gap || current.accepted > previous.accepted;
@@ -977,18 +1000,19 @@ export class BuyerRequestHandler {
       }
     }
 
+    const finalResponse = finalOutcome.answer;
     const videoDelivered = this._recordVideoDelivery(peer, finalResponse, trackedVideoRetrieve, videoDuration, videoRoute, videoJobId, req.requestId);
-    const responseForAuth = wireResponse ?? finalResponse;
+    const responseForAuth = finalOutcome.wireResponse ?? finalResponse;
     this._recordResponseAuth(
       peer,
       req,
-      streamedBodyHash && !responseForAuth.streamedBody
-        ? { ...responseForAuth, streamedBody: streamedBodyHash }
+      finalOutcome.receipt?.streamedBody && !responseForAuth.streamedBody
+        ? { ...responseForAuth, streamedBody: finalOutcome.receipt.streamedBody }
         : responseForAuth,
       requestedService,
       verificationMux,
       options?.captureResponseAuthPreimages === true,
-      responseHashUnverifiable,
+      finalOutcome.receipt?.unverifiableReason,
     );
     return withVideoDelivered(adaptPeerResponse(finalResponse), videoDelivered);
   }
@@ -1035,7 +1059,6 @@ export class BuyerRequestHandler {
     request: SerializedHttpRequest,
     response: SerializedHttpResponse,
     service: string | undefined,
-    streamedUsage?: ResponseUsage,
   ): void {
     const { requestId } = request;
     if (isCoveredByFreeAllowance(response)) {
@@ -1043,11 +1066,7 @@ export class BuyerRequestHandler {
       negotiator.bpm.markRequestCovered(peer.peerId, requestId);
       return;
     }
-    if (streamedUsage) {
-      negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body, streamedUsage);
-    } else {
-      negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body);
-    }
+    negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body);
   }
 
   private _prepareDirectFreeUsageOpen(peer: BuyerPeerView, conn: BuyerConnection, freeTierDelegations: string | null): void {
@@ -1079,7 +1098,7 @@ export class BuyerRequestHandler {
     requestedService: string | undefined,
     verificationMux: VerificationMux,
     capturePreimages: boolean,
-    responseHashUnverifiable = false,
+    unverifiableReason?: 'response_hash_mismatch' | 'response_body_truncated',
   ): void {
     if (!shouldExpectResponseAuth(peer, response, requestedService)) {
       return;
@@ -1100,16 +1119,19 @@ export class BuyerRequestHandler {
 
     void responseAuthPromise
       .then((payload) => {
-        const verification = responseHashUnverifiable
+        const expected = {
+          request,
+          response,
+          buyerPeerId: this._deps.localPeerId,
+          sellerPeerId: peer.peerId,
+          advertisedService,
+          channelId: expectedChannelId,
+        };
+        const verification = unverifiableReason === 'response_hash_mismatch'
           ? { valid: false, reason: 'response_hash_mismatch' }
-          : verifyResponseAuth(payload, {
-              request,
-              response,
-              buyerPeerId: this._deps.localPeerId,
-              sellerPeerId: peer.peerId,
-              advertisedService,
-              channelId: expectedChannelId,
-            });
+          : unverifiableReason === 'response_body_truncated'
+            ? verifyResponseAuthWithoutBodyHash(payload, expected)
+            : verifyResponseAuth(payload, expected);
 
         if (!verification.valid) {
           debugWarn(
@@ -1123,7 +1145,7 @@ export class BuyerRequestHandler {
           verified: verification.valid,
           verificationError: verification.reason ?? null,
           requestPreimage: capturePreimages ? encodeHttpRequest(request) : null,
-          responsePreimage: capturePreimages && !response.streamedBody && !responseHashUnverifiable
+          responsePreimage: capturePreimages && !response.streamedBody && !unverifiableReason
             ? encodeHttpResponse(stripStreamingHeader(response))
             : null,
         }, { sellerPeerId: peer.peerId, requestedService: advertisedService });

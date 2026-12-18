@@ -1,4 +1,5 @@
 import { isEncryptedReasoning, isStreamError, parseJsonObject } from '@antseed/api-adapter';
+import type { SerializedHttpResponseStreamedUsage } from '@antseed/protocol/http';
 import { estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
 import { parseResponseUsage, readStreamEvents, type ResponseUsage } from './response-usage.js';
 
@@ -146,6 +147,24 @@ function chatOutputLimit(request: Record<string, unknown> | null): number {
   return Math.max(positive(request?.max_completion_tokens), positive(request?.max_tokens)) * Math.max(1, positive(request?.n));
 }
 
+/** The text of the choices in a chat response or stream event; null when it has no choices. */
+export function extractChatEventText(value: unknown): string | null {
+  return isRecord(value) ? choicesText(value) : null;
+}
+
+/** Builds a fallback chat usage estimate from the prompt and counted output tokens, capped at the request's output limit. */
+export function buildEstimatedChatUsage(requestBody: Uint8Array, outputTokens: number): ResponseUsage {
+  const request = parseJsonObject(requestBody);
+  const inputTokens = promptTokens(request, requestBody);
+  const maxOutputTokens = chatOutputLimit(request);
+  return {
+    inputTokens,
+    freshInputTokens: inputTokens,
+    cachedInputTokens: 0,
+    outputTokens: maxOutputTokens > 0 ? Math.min(outputTokens, maxOutputTokens) : outputTokens,
+  };
+}
+
 /**
  * What a chat answer that arrived with no usage figure is billed as: the
  * prompt's estimated tokens plus the tokens of the text the model wrote,
@@ -157,16 +176,7 @@ function chatOutputLimit(request: Record<string, unknown> | null): number {
 export function estimateChatAnswerUsage(requestBody: Uint8Array, responseBody: Uint8Array): ResponseUsage | null {
   const text = chatAnswerText(responseBody);
   if (text === null) return null;
-  const request = parseJsonObject(requestBody);
-  const inputTokens = promptTokens(request, requestBody);
-  const outputTokens = estimateTokensFromBytes(encoder.encode(text));
-  const maxOutputTokens = chatOutputLimit(request);
-  return {
-    inputTokens,
-    freshInputTokens: inputTokens,
-    cachedInputTokens: 0,
-    outputTokens: maxOutputTokens > 0 ? Math.min(outputTokens, maxOutputTokens) : outputTokens,
-  };
+  return buildEstimatedChatUsage(requestBody, estimateTokensFromBytes(encoder.encode(text)));
 }
 
 /**
@@ -177,8 +187,16 @@ export function estimateChatAnswerUsage(requestBody: Uint8Array, responseBody: U
  */
 export function usageForBilling(
   requestBody: Uint8Array,
-  response: { statusCode: number; body: Uint8Array },
+  response: { statusCode: number; body: Uint8Array; streamedUsage?: SerializedHttpResponseStreamedUsage },
 ): { usage: ResponseUsage; estimated: boolean } {
+  if (response.streamedUsage) {
+    const { reportedUsage, estimatedChatOutputTokens } = response.streamedUsage;
+    if (reportedUsage) return { usage: reportedUsage, estimated: false };
+    if (response.statusCode >= 400 || estimatedChatOutputTokens === null) {
+      return { usage: { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 }, estimated: false };
+    }
+    return { usage: buildEstimatedChatUsage(requestBody, estimatedChatOutputTokens), estimated: true };
+  }
   const usage = parseResponseUsage(response.body);
   if (response.statusCode >= 400 || usage.inputTokens + usage.outputTokens > 0) return { usage, estimated: false };
   const estimate = estimateChatAnswerUsage(requestBody, response.body);

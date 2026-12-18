@@ -91,13 +91,29 @@ export interface StreamEvent {
   closed: boolean;
 }
 
-const NOT_JSON = Symbol('not JSON');
+export const NOT_JSON = Symbol('not JSON');
 
-function parseJson(payload: string): unknown {
+export function parseSseJson(payload: string): unknown {
   try {
     return JSON.parse(payload) as unknown;
   } catch {
     return NOT_JSON;
+  }
+}
+
+/** Yields the joined JSON object when multiple `data:` lines parse together, otherwise each individually parseable line. */
+export function* readSseJsonValues(dataLines: readonly string[]): Generator<unknown> {
+  if (dataLines.length === 0) return;
+  if (dataLines.length > 1) {
+    const joined = parseSseJson(dataLines.join('\n'));
+    if (joined !== NOT_JSON) {
+      yield joined;
+      return;
+    }
+  }
+  for (const payload of dataLines) {
+    const parsed = parseSseJson(payload);
+    if (parsed !== NOT_JSON) yield parsed;
   }
 }
 
@@ -113,9 +129,8 @@ export function* readStreamEvents(text: string): Generator<StreamEvent> {
   let dataLines: string[] = [];
   let allDataLines: string[] = [];
   const takeEvent = (closed: boolean): StreamEvent | null => {
-    const joined = dataLines.length > 1 ? parseJson(dataLines.join('\n')) : NOT_JSON;
     const event = names.length > 0 || dataLines.length > 0
-      ? { names, values: joined === NOT_JSON ? dataLines.map(parseJson).filter((value) => value !== NOT_JSON) : [joined], data: allDataLines.join('\n'), closed }
+      ? { names, values: [...readSseJsonValues(dataLines)], data: allDataLines.join('\n'), closed }
       : null;
     names = [];
     dataLines = [];

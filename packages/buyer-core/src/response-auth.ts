@@ -62,18 +62,21 @@ export function createResponseAuthPayload(input: ResponseAuthInput, signer: Wall
   return { ...payload, signature };
 }
 
-export function verifyResponseAuth(
+function verifyResponseAuthFields(
   payload: ResponseAuthPayload,
   expected: ResponseAuthVerificationExpected,
+  checkResponseHash: boolean,
 ): ResponseAuthVerificationResult {
   const expectedRequestHash = hashRequest(expected.request);
   if (payload.requestHash !== expectedRequestHash) {
     return { valid: false, reason: 'request_hash_mismatch' };
   }
 
-  const expectedResponseHash = hashResponse(expected.response);
-  if (payload.responseHash !== expectedResponseHash) {
-    return { valid: false, reason: 'response_hash_mismatch' };
+  if (checkResponseHash) {
+    const expectedResponseHash = hashResponse(expected.response);
+    if (payload.responseHash !== expectedResponseHash) {
+      return { valid: false, reason: 'response_hash_mismatch' };
+    }
   }
 
   if (payload.requestId !== expected.request.requestId) {
@@ -111,7 +114,29 @@ export function verifyResponseAuth(
     return { valid: false, reason: 'invalid_signature' };
   }
 
-  return { valid: true };
+  return checkResponseHash
+    ? { valid: true }
+    : { valid: false, reason: 'response_body_truncated' };
+}
+
+export function verifyResponseAuth(
+  payload: ResponseAuthPayload,
+  expected: ResponseAuthVerificationExpected,
+): ResponseAuthVerificationResult {
+  return verifyResponseAuthFields(payload, expected, true);
+}
+
+/**
+ * Verifies every v1 receipt field and the seller signature when an unknown-length
+ * SSE stream exceeded `maxStreamBufferBytes` and its body digest cannot be recomputed.
+ * Always returns `valid: false`, preserving `invalid_signature` and metadata mismatches
+ * while reporting `response_body_truncated` when everything else verified.
+ */
+export function verifyResponseAuthWithoutBodyHash(
+  payload: ResponseAuthPayload,
+  expected: ResponseAuthVerificationExpected,
+): ResponseAuthVerificationResult {
+  return verifyResponseAuthFields(payload, expected, false);
 }
 
 /** Keccak-256 of the request's wire encoding. The body is hashed in place, not copied into an encoding first. */
@@ -126,6 +151,16 @@ export function hashResponse(response: SerializedHttpResponse): string {
   const { body: sentBody, ...responseWithoutBody } = stripStreamingHeader(response);
   const body = sentBody ?? new Uint8Array(0);
   return keccak256HexOfParts([encodeHttpResponsePrefix(responseWithoutBody, body.length), body]);
+}
+
+function createResponseWireDigest(response: SerializedHttpResponse, bodyLength: number) {
+  const { body: _body, ...head } = stripStreamingHeader(response);
+  const hash = createIncrementalKeccak256();
+  hash.update(encodeHttpResponsePrefix(head, bodyLength));
+  return {
+    update: (data: Uint8Array) => hash.update(data),
+    digestHex: () => `0x${bytesToHex(hash.digest())}`,
+  };
 }
 
 /** Parses a valid uint32 `content-length` header, or `null` when absent or malformed. */
@@ -145,21 +180,19 @@ export function parseResponseContentLength(headers: Record<string, string>): num
 export function createIncrementalResponseHash(response: SerializedHttpResponse) {
   const declaredLength = parseResponseContentLength(response.headers);
   if (declaredLength === null) return null;
-  const { body: _body, ...responseWithoutBody } = stripStreamingHeader(response);
-  const hash = createIncrementalKeccak256();
-  hash.update(encodeHttpResponsePrefix(responseWithoutBody, declaredLength));
+  const digest = createResponseWireDigest(response, declaredLength);
   let received = 0;
   return {
     update(data: Uint8Array): void {
       if (data.length === 0) return;
       received += data.length;
-      hash.update(data);
+      digest.update(data);
     },
     finish(): NonNullable<SerializedHttpResponse['streamedBody']> | null {
       if (received !== declaredLength) return null;
       return {
         byteLength: received,
-        responseHash: `0x${bytesToHex(hash.digest())}`,
+        responseHash: digest.digestHex(),
       };
     },
   };
@@ -175,17 +208,14 @@ export function createStreamingResponseHash(response: SerializedHttpResponse, ma
     }
   }
   const byteLength = rawLength === undefined ? undefined : Number(rawLength);
-  const { body: _body, ...responseWithoutBody } = stripStreamingHeader(response);
-  const prefix = encodeHttpResponsePrefix(responseWithoutBody, byteLength ?? 0);
-  const hash = createIncrementalKeccak256();
-  hash.update(prefix);
+  const digest = createResponseWireDigest(response, byteLength ?? 0);
   const mp4 = createMp4Inspector();
   let received = 0;
   return {
     update(data: Uint8Array): void {
       received += data.length;
       if (received > limit || (byteLength !== undefined && received > byteLength)) throw new Error('Video exceeds content length');
-      hash.update(data);
+      digest.update(data);
       mp4.update(data);
     },
     finish(): NonNullable<SerializedHttpResponse['streamedBody']> {
@@ -193,7 +223,7 @@ export function createStreamingResponseHash(response: SerializedHttpResponse, ma
       const video = mp4.finish();
       return {
         byteLength: received,
-        responseHash: `0x${bytesToHex(hash.digest())}`,
+        responseHash: digest.digestHex(),
         ...(video ? { videoDurationMs: video.durationMs } : {}),
       };
     },
