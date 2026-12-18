@@ -67,6 +67,7 @@ export interface BuyerIdentityContextOptions {
     requestTimeoutMs?: number;
     maxStreamBufferBytes?: number;
     maxStreamDurationMs?: number;
+    maxVideoDownloadBytes?: number;
   };
   maxUploadBodyBytes?: number;
   requireSecureTransport?: boolean;

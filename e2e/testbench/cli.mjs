@@ -9,7 +9,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveInstancePorts } from '../../apps/desktop/scripts/dev-instance-config.mjs';
 import { legacyCacheHome, sharedCacheHome } from './lib/cache.mjs';
-import { loadSourceConfig, resolveConfigSource } from './lib/config.mjs';
+import { loadSourceConfig, resolveConfigSource, workspacePluginDirs } from './lib/config.mjs';
 import { loadControlClient } from './lib/control.mjs';
 import { BUYER_KEY_ENV, isolatedEnv, parseEnvFile, resolveBuyerKey, resolveForkUrl, resolveLiveKeys, writeBuyerKey } from './lib/env.mjs';
 import { assertAttachOnlyPlatform, attachOnlyEnv, electronRootArgs, FFMPEG_INSTALL, playwrightFfmpeg, startTestbenchGateway } from './lib/desktop.mjs';
@@ -31,7 +31,7 @@ import { assertProfilePlatform, MAINNET_PROFILE, prepareMainnetProfile, profileD
 import { cleanupShare, findNoVncDir, funnelEnabled, parseTailscaleStatus } from './lib/share.mjs';
 import { cliEntry } from './lib/cli-node.mjs';
 import { DEFAULT_START_TIMEOUT_SECONDS, reattachDecision, resolveIdleMinutes, startHeartbeat, startingDecision } from './lib/watchdog.mjs';
-import { assertScenarioSupported, assertUpstreamReusable, chooseMode, chooseTarget, normalizeTopology, requestedMode, requestedUpstream, topologyDifferences, topologyFingerprint, topologySummary, validateScenarioModule } from './lib/topology.mjs';
+import { assertScenarioSupported, assertUpstreamReusable, chooseMode, chooseTarget, effectiveManifestTopology, normalizeTopology, requestedMode, requestedUpstream, topologyDifferences, topologyFingerprint, topologySummary, validateScenarioModule } from './lib/topology.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '../..');
@@ -112,6 +112,20 @@ function checkBuilt(target = 'fork', mode = 'sdk') {
   }
 }
 
+function checkTopologyPluginsBuilt(topology, sellerTree = repo) {
+  const pluginDirs = [...new Set(workspacePluginDirs(topology).filter(Boolean))];
+  const missing = pluginDirs
+    .map((dir) => `plugins/${dir}/dist/index.js`)
+    .filter((file) => !existsSync(join(sellerTree, file)));
+  if (missing.length) {
+    throw new Error(
+      sellerTree === repo
+        ? `Build first (pnpm run build). Missing: ${missing.join(', ')}`
+        : `--seller-tree: ${sellerTree} is not built (missing ${missing.join(', ')}); run pnpm run build there`,
+    );
+  }
+}
+
 /** A running testbench keeps the seed it started with; say so when the command line asked for another. */
 function warnSeedIgnored(options, manifest) {
   if (options.seedGiven && manifest.seed !== options.seed) say(`Ignoring --seed ${options.seed}: this testbench started with seed ${manifest.seed ?? 'unknown'}; run pnpm testbench down first to use another`);
@@ -161,6 +175,7 @@ async function up(options, ctx, topologyOverride) {
   const source = resolveConfigSource({ explicit: options.config, worktree: ctx.worktree });
   const config = await loadSourceConfig(source);
   const topology = normalizeTopology(topologyOverride ?? scenario?.topology ?? {}, config.cleaned, { depositUsdc: options.depositUsdc, block: options.block, mode: options.mode, contracts: options.contracts, trees: otherTrees(trees, ctx.worktree) });
+  checkTopologyPluginsBuilt(topology, trees.seller.path);
   const upstream = requestedUpstream(options.live);
   const liveKeys = [];
   let liveEnv = {};
@@ -380,8 +395,9 @@ async function prepareRun(options, ctx, report) {
   // Same overrides as `up`; a fork block the run does not pin is whatever the running testbench forked at.
   const block = options.block ?? scenario.topology?.chain?.block ?? before.manifest.topology.chain?.block;
   const wanted = normalizeTopology(scenario.topology ?? {}, source.cleaned, { mode, contracts: options.contracts, depositUsdc: options.depositUsdc, block, trees: otherTrees(trees, ctx.worktree) });
-  if (topologyFingerprint(wanted) !== topologyFingerprint(before.manifest.topology)) {
-    throw new Error(`Running testbench topology (${topologySummary(before.manifest.topology)}) does not match scenario ${scenario.name} (${topologySummary(wanted)}); differs in ${topologyDifferences(wanted, before.manifest.topology).join(', ')}; run pnpm testbench down first or use --slot`);
+  const runningTopology = effectiveManifestTopology(before.manifest);
+  if (topologyFingerprint(wanted) !== topologyFingerprint(runningTopology)) {
+    throw new Error(`Running testbench topology (${topologySummary(runningTopology)}) does not match scenario ${scenario.name} (${topologySummary(wanted)}); differs in ${topologyDifferences(wanted, runningTopology).join(', ')}; run pnpm testbench down first or use --slot`);
   }
   warnSeedIgnored(options, before.manifest);
   return { scenario, target, mode, manifest: before.manifest, startedHere: false };
