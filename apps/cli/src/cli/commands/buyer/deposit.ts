@@ -14,7 +14,7 @@ import {
   parseUsdcToBaseUnits,
 } from '../../payment-utils.js'
 import { AntseedNode, peerRelaysSweeps } from '@antseed/node'
-import { standaloneBuyerNodeOptions } from './start.js'
+import { standaloneBuyerNodeOptions } from '../../../config/buyer-network.js'
 import {
   DepositWatcher,
   reserveBaseUnits,

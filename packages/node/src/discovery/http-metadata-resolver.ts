@@ -1,6 +1,6 @@
 import http from 'node:http';
 import type net from 'node:net';
-import type { Transform } from 'node:stream';
+import { Transform } from 'node:stream';
 import zlib from 'node:zlib';
 import type { PeerEndpoint, MetadataResolver } from './metadata-resolver.js';
 import { METADATA_VERSION, METADATA_VERSION_HEADER, type PeerMetadata } from './peer-metadata.js';
@@ -59,7 +59,70 @@ class MetadataTimeoutError extends Error {
   }
 }
 
-const MAX_CONTENT_ENCODING_STAGES = 4;
+const MAX_CONTENT_ENCODING_STAGES = 8;
+
+function isZlibHeader(b0: number, b1: number): boolean {
+  return (b0 & 0x0f) === 0x08 && (b0 >>> 4) <= 7 && (((b0 << 8) | b1) % 31 === 0);
+}
+
+// Match fetch's deflate compatibility: accept both RFC 1950 zlib-wrapped and raw DEFLATE streams.
+function createDeflateAuto(): Transform {
+  let inner: Transform | null = null;
+  let pending: Buffer = Buffer.alloc(0);
+
+  const attachInner = (outer: Transform, head: Buffer): Transform => {
+    inner = head.byteLength >= 2 && isZlibHeader(head[0]!, head[1]!)
+      ? zlib.createInflate()
+      : zlib.createInflateRaw();
+    inner.on('data', (chunk) => outer.push(chunk));
+    inner.on('error', (err) => outer.destroy(err));
+    return inner;
+  };
+
+  const stream = new Transform({
+    transform(chunk: Buffer, _enc, callback) {
+      if (inner) {
+        inner.write(chunk, callback);
+        return;
+      }
+      pending = pending.byteLength > 0 ? Buffer.concat([pending, chunk]) : chunk;
+      if (pending.byteLength < 2) {
+        callback();
+        return;
+      }
+      const target = attachInner(stream, pending);
+      const initial = pending;
+      pending = Buffer.alloc(0);
+      target.write(initial, callback);
+    },
+    flush(callback) {
+      if (!inner) {
+        if (pending.byteLength === 0) {
+          callback();
+          return;
+        }
+        const target = attachInner(stream, pending);
+        const initial = pending;
+        pending = Buffer.alloc(0);
+        target.write(initial);
+      }
+      inner!.once('end', () => callback());
+      inner!.end();
+    },
+    destroy(err, callback) {
+      inner?.destroy();
+      callback(err);
+    },
+  });
+  return stream;
+}
+
+const CONTENT_DECODERS = new Map<string, () => Transform>([
+  ['gzip', () => zlib.createGunzip()],
+  ['x-gzip', () => zlib.createGunzip()],
+  ['deflate', createDeflateAuto],
+  ['br', () => zlib.createBrotliDecompress()],
+]);
 
 function parseContentEncodings(raw: string | string[] | undefined): string[] {
   if (raw === undefined) return [];
@@ -76,17 +139,14 @@ function parseContentEncodings(raw: string | string[] | undefined): string[] {
 
 function createDecompressors(raw: string | string[] | undefined): Transform[] {
   const codings = parseContentEncodings(raw);
+  const factories: Array<() => Transform> = [];
   for (const coding of codings) {
-    if (coding !== 'gzip' && coding !== 'x-gzip' && coding !== 'deflate' && coding !== 'br') {
-      throw new Error(`unsupported content-encoding: ${coding}`);
-    }
+    const factory = CONTENT_DECODERS.get(coding);
+    if (!factory) throw new Error(`unsupported content-encoding: ${coding}`);
+    factories.push(factory);
   }
   // HTTP applies encodings in header order, so decode in reverse (outermost first).
-  return codings.reverse().map((coding) => {
-    if (coding === 'gzip' || coding === 'x-gzip') return zlib.createGunzip();
-    if (coding === 'deflate') return zlib.createInflate();
-    return zlib.createBrotliDecompress();
-  });
+  return factories.reverse().map((create) => create());
 }
 
 export class HttpMetadataResolver implements MetadataResolver {
@@ -127,9 +187,30 @@ export class HttpMetadataResolver implements MetadataResolver {
       return null;
     }
 
-    const endpointKey = this.getEndpointKey(trimmedHost.toLowerCase(), metadataPort);
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(`http://${formatPublicAddress(trimmedHost, metadataPort)}/metadata`);
+    } catch {
+      debugWarn(`[MetadataResolver] Blocked invalid endpoint ${trimmedHost}:${metadataPort}`);
+      return null;
+    }
+    const parsedPort = parsedUrl.port ? Number(parsedUrl.port) : 80;
+    if (
+      parsedPort !== metadataPort
+      || parsedUrl.pathname !== '/metadata'
+      || parsedUrl.search
+      || parsedUrl.hash
+      || parsedUrl.username
+      || parsedUrl.password
+    ) {
+      debugWarn(`[MetadataResolver] Blocked invalid endpoint ${trimmedHost}:${metadataPort}`);
+      return null;
+    }
 
-    if (!this.allowPrivateAddresses && isBlockedHost(trimmedHost)) {
+    const dialHost = unwrapBracketedHost(parsedUrl.hostname);
+    const endpointKey = this.getEndpointKey(dialHost, metadataPort);
+
+    if (!this.allowPrivateAddresses && isBlockedHost(dialHost)) {
       debugWarn(`[MetadataResolver] Blocked ${endpointKey}: refusing to dial blocked address`);
       return null;
     }
@@ -155,8 +236,7 @@ export class HttpMetadataResolver implements MetadataResolver {
       }
     }
 
-    const dialHost = unwrapBracketedHost(trimmedHost);
-    const url = `http://${formatPublicAddress(trimmedHost, metadataPort)}/metadata`;
+    const url = parsedUrl.href;
 
     await this.acquireSlot();
     try {
@@ -313,7 +393,6 @@ export class HttpMetadataResolver implements MetadataResolver {
         const serverDateMs = Number.isFinite(parsedDateMs) ? parsedDateMs : undefined;
 
         const chunks: Buffer[] = [];
-        let wireBytes = 0;
         let decodedBytes = 0;
         let responseEnded = false;
 
@@ -359,43 +438,38 @@ export class HttpMetadataResolver implements MetadataResolver {
         });
 
         if (firstDecoder && lastDecoder) {
+          const forwardWithinLimit = (next: Transform) => {
+            let bytes = 0;
+            return (chunk: Buffer | string): void => {
+              if (settled) return;
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              bytes += buf.byteLength;
+              if (bytes > this.maxResponseBytes) {
+                rejectOversizedResponse();
+                return;
+              }
+              next.write(buf);
+            };
+          };
+
           for (const stage of decoders) {
             stage.on('error', (err) => {
               finish(err instanceof Error ? err : new Error(String(err)));
               destroyActive();
             });
           }
-          // Bound intermediate stages as well as raw wire and final decoded output.
+          // Bound raw wire bytes, every intermediate stage, and final decoded output.
           for (let i = 0; i < decoders.length - 1; i += 1) {
             const current = decoders[i]!;
             const next = decoders[i + 1]!;
-            let stageBytes = 0;
-            current.on('data', (chunk: Buffer | string) => {
-              if (settled) return;
-              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-              stageBytes += buf.byteLength;
-              if (stageBytes > this.maxResponseBytes) {
-                rejectOversizedResponse();
-                return;
-              }
-              next.write(buf);
-            });
+            current.on('data', forwardWithinLimit(next));
             current.on('end', () => {
               if (!settled) next.end();
             });
           }
           lastDecoder.on('data', collectDecoded);
           lastDecoder.on('end', finishBody);
-          res.on('data', (chunk: Buffer | string) => {
-            if (settled) return;
-            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-            wireBytes += buf.byteLength;
-            if (wireBytes > this.maxResponseBytes) {
-              rejectOversizedResponse();
-              return;
-            }
-            firstDecoder.write(buf);
-          });
+          res.on('data', forwardWithinLimit(firstDecoder));
         } else {
           res.on('data', collectDecoded);
         }

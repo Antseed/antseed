@@ -9,11 +9,12 @@ import { getGlobalOptions } from '../types.js'
 import pkg from '../../../../package.json' with { type: 'json' }
 import { watchForUpdates } from '../../../update/watch.js'
 import { loadConfig } from '../../../config/loader.js'
+import { buildBuyerBootstrapEntries } from '../../../config/buyer-network.js'
 import { networkNodeOptions } from '../../../config/network.js'
 import { DEFAULT_BUYER_MAX_VIDEO_DOWNLOAD_BYTES, DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS } from '../../../config/defaults.js'
 import { AntseedNode, DepositRelayClient, DepositsClient, getInstance, peerRelaysSweeps, resolveChainConfig } from '@antseed/node'
-import type { Identity, NodeConfig, NodePaymentsConfig } from '@antseed/node'
-import { OFFICIAL_BOOTSTRAP_NODES, parseBootstrapList, toBootstrapConfig } from '@antseed/node/discovery'
+import type { Identity, NodePaymentsConfig } from '@antseed/node'
+import { parseBootstrapList, toBootstrapConfig } from '@antseed/node/discovery'
 import { setupShutdownHandler } from '../../shutdown.js'
 import { walletPassphraseForStart } from '../../wallet-passphrase.js'
 import { loadRouterPlugin, loadVerifierPlugin, buildPluginConfig, getPackageVersions } from '../../../plugins/loader.js'
@@ -28,7 +29,7 @@ import { resolveBaseRpcUrlOverride } from '../../payment-utils.js'
 import { BuyerIdentityLoader } from '../../../buyer-identities/loader.js'
 import { curatedVerifierIds, resolveVerifierPolicy, type VerifierPolicy } from '../../../plugins/verifier.js'
 import { buyerSettingOverrides, resolveEffectiveBuyerConfig, type BuyerRuntimeOverrides } from '../../../config/effective.js'
-import type { BuyerCLIConfig, NetworkCLIConfig } from '../../../config/types.js'
+import type { BuyerCLIConfig } from '../../../config/types.js'
 import { BuyerTelemetry } from '../../../telemetry/buyer.js'
 import { formatToolHints, toolHintBaseUrl, type ToolHint } from '@antseed/router-core'
 
@@ -106,53 +107,6 @@ export function buyerToolHintLines(proxyUrl: string, toolHints: ToolHint[]): str
 
 export function resolveBuyerRouterName(options: { router?: string }): string {
   return (options.router as string | undefined) ?? 'local'
-}
-
-export function buildBuyerBootstrapEntries(
-  configuredBootstrapNodes: string[] | undefined,
-  localSeederDhtPort?: number,
-  noOfficialBootstrap = false,
-): string[] {
-  const configured = Array.isArray(configuredBootstrapNodes)
-    ? configuredBootstrapNodes.filter((entry) => typeof entry === 'string' && entry.trim().length > 0)
-    : []
-  const baseEntries = configured.length > 0 || noOfficialBootstrap
-    ? configured
-    : OFFICIAL_BOOTSTRAP_NODES.map((node) => `${node.host}:${node.port}`)
-  const entries = [...baseEntries]
-
-  if (Number.isFinite(localSeederDhtPort) && (localSeederDhtPort ?? 0) > 0) {
-    const localBootstrap = `127.0.0.1:${Math.floor(localSeederDhtPort as number)}`
-    if (!entries.includes(localBootstrap)) {
-      entries.unshift(localBootstrap)
-    }
-  }
-
-  return entries
-}
-
-/**
- * Node options for short-lived standalone buyer commands (`deposit`, `sweep`),
- * keeping discovery isolation (`noOfficialBootstrap`, bootstrap list, network
- * settings) aligned with `allowPrivateAddresses` just like `buyer start`.
- */
-export function standaloneBuyerNodeOptions(
-  network: NetworkCLIConfig | undefined,
-  dataDir: string,
-): NodeConfig {
-  const bootstrapEntries = buildBuyerBootstrapEntries(
-    network?.bootstrapNodes,
-    undefined,
-    network?.noOfficialBootstrap,
-  )
-  return {
-    role: 'buyer',
-    bootstrapNodes: toBootstrapConfig(parseBootstrapList(bootstrapEntries)),
-    allowPrivateIPs: true,
-    ...(network ? networkNodeOptions(network) : { allowPrivateAddresses: false }),
-    dataDir,
-    autoReconcileBuyerChannels: false,
-  }
 }
 
 function parseOptionalBoolEnv(value: string | undefined): boolean | null {

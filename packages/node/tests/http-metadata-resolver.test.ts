@@ -233,23 +233,25 @@ describe('HttpMetadataResolver', () => {
     expect(observed.chunksDelivered).toBe(3);
   });
 
-  it('decodes gzip, deflate, and brotli metadata responses and enforces the cap on decompressed bytes', async () => {
+  it('decodes gzip, wrapped deflate, raw deflate, and brotli metadata responses and enforces the cap on decompressed bytes', async () => {
     const metadata = buildMetadata();
     const raw = Buffer.from(JSON.stringify(metadata), 'utf8');
 
-    for (const [encoding, compressed] of [
-      ['gzip', zlib.gzipSync(raw)],
-      ['deflate', zlib.deflateSync(raw)],
-      ['br', zlib.brotliCompressSync(raw)],
+    for (const [label, encoding, compressed] of [
+      ['gzip', 'gzip', zlib.gzipSync(raw)],
+      ['wrapped-deflate', 'deflate', zlib.deflateSync(raw)],
+      ['raw-deflate', 'deflate', zlib.deflateRawSync(raw)],
+      ['br', 'br', zlib.brotliCompressSync(raw)],
     ] as const) {
       stubHttpRequest(() => ({
         statusCode: 200,
         headers: { 'content-type': 'application/json', 'content-encoding': encoding },
-        body: compressed,
+        // Deliver 1-byte header + remainder to exercise multi-chunk header detection on deflate.
+        chunks: [compressed.subarray(0, 1), compressed.subarray(1)],
       }));
       const resolver = new HttpMetadataResolver({ timeoutMs: 200, failureCooldownMs: 0 });
       const resolved = await resolver.resolve({ host: '1.1.1.1', port: 6882 });
-      expect(resolved?.peerId, encoding).toBe(metadata.peerId);
+      expect(resolved?.peerId, label).toBe(metadata.peerId);
       vi.restoreAllMocks();
     }
 
@@ -276,45 +278,102 @@ describe('HttpMetadataResolver', () => {
     await expect(bounded.resolve({ host: '1.1.1.1', port: 6882 })).resolves.toBeNull();
   });
 
-  it('decodes stacked content encodings in reverse order and bounds intermediate stages', async () => {
+  it('decodes stacked content encodings in reverse order and isolates intermediate-size and stage-count limits', async () => {
     const metadata = buildMetadata();
     const raw = Buffer.from(JSON.stringify(metadata), 'utf8');
-    // Applied as gzip first, then brotli (RFC 9110: Content-Encoding: gzip, br).
-    const stacked = zlib.brotliCompressSync(zlib.gzipSync(raw));
 
+    // Valid 5-stage stacked response (matches encodings accepted by fetch).
+    const fiveStage = zlib.brotliCompressSync(
+      zlib.gzipSync(
+        zlib.brotliCompressSync(
+          zlib.deflateRawSync(
+            zlib.gzipSync(raw),
+          ),
+        ),
+      ),
+    );
     stubHttpRequest(() => ({
       statusCode: 200,
-      headers: { 'content-type': 'application/json', 'content-encoding': 'identity, gzip, br' },
-      body: stacked,
+      headers: { 'content-type': 'application/json', 'content-encoding': 'identity, gzip, deflate, br, gzip, br' },
+      body: fiveStage,
     }));
-    const resolver = new HttpMetadataResolver({ timeoutMs: 200, failureCooldownMs: 0 });
-    const resolved = await resolver.resolve({ host: '1.1.1.1', port: 6882 });
-    expect(resolved?.peerId).toBe(metadata.peerId);
+    const resolver = new HttpMetadataResolver({ timeoutMs: 500, failureCooldownMs: 0 });
+    expect((await resolver.resolve({ host: '1.1.1.1', port: 6882 }))?.peerId).toBe(metadata.peerId);
     vi.restoreAllMocks();
 
-    // Intermediate stage overflow: outer brotli expands past maxResponseBytes before inner gunzip completes.
-    const largeRaw = Buffer.from(JSON.stringify(buildMetadata({ displayName: 'z'.repeat(4_000) })), 'utf8');
-    const innerGzip = zlib.gzipSync(largeRaw);
-    const stackedBomb = zlib.brotliCompressSync(innerGzip);
-    expect(stackedBomb.byteLength).toBeLessThan(300);
-    expect(largeRaw.byteLength).toBeGreaterThan(300);
+    // Isolated intermediate-stage size check: valid gzip with a 2KB RFC 1952 FCOMMENT wrapped in Brotli.
+    // Wire size and final decoded JSON both fit under maxResponseBytes; ONLY the intermediate stage exceeds it.
+    const baseGzip = zlib.gzipSync(raw);
+    const header = Buffer.from(baseGzip.subarray(0, 10));
+    header[3] = (header[3]! | 0x10); // RFC 1952 FCOMMENT flag
+    const comment = Buffer.from(`${'a'.repeat(2_000)}\0`, 'ascii');
+    const paddedGzip = Buffer.concat([header, comment, baseGzip.subarray(10)]);
+    const wire = zlib.brotliCompressSync(paddedGzip);
+    expect(zlib.gunzipSync(zlib.brotliDecompressSync(wire)).equals(raw)).toBe(true);
+    expect(wire.byteLength).toBeLessThan(500);
+    expect(raw.byteLength).toBeLessThan(500);
+    expect(paddedGzip.byteLength).toBeGreaterThan(500);
 
     stubHttpRequest(() => ({
       statusCode: 200,
       headers: { 'content-type': 'application/json', 'content-encoding': 'gzip, br' },
-      body: stackedBomb,
+      body: wire,
     }));
-    const bounded = new HttpMetadataResolver({ timeoutMs: 200, failureCooldownMs: 0, maxResponseBytes: 300 });
+    const bounded = new HttpMetadataResolver({ timeoutMs: 500, failureCooldownMs: 0, maxResponseBytes: 500 });
     await expect(bounded.resolve({ host: '1.1.1.1', port: 6882 })).resolves.toBeNull();
     vi.restoreAllMocks();
 
-    // Excessive encoding chains are refused fail-closed.
+    // Isolated stage-count limit: exact valid 8-stage control passes; exact valid 9-stage body fails.
+    const wrapGzip = (input: Buffer, count: number): Buffer => {
+      let buf = input;
+      for (let i = 0; i < count; i += 1) buf = zlib.gzipSync(buf);
+      return buf;
+    };
+    const eightStages = wrapGzip(raw, 8);
     stubHttpRequest(() => ({
       statusCode: 200,
-      headers: { 'content-type': 'application/json', 'content-encoding': 'gzip, gzip, gzip, gzip, gzip' },
-      body: stacked,
+      headers: { 'content-type': 'application/json', 'content-encoding': Array(8).fill('gzip').join(', ') },
+      body: eightStages,
+    }));
+    expect((await resolver.resolve({ host: '1.1.1.1', port: 6882 }))?.peerId).toBe(metadata.peerId);
+    vi.restoreAllMocks();
+
+    const nineStages = wrapGzip(raw, 9);
+    stubHttpRequest(() => ({
+      statusCode: 200,
+      headers: { 'content-type': 'application/json', 'content-encoding': Array(9).fill('gzip').join(', ') },
+      body: nineStages,
     }));
     await expect(resolver.resolve({ host: '1.1.1.1', port: 6882 })).resolves.toBeNull();
+  });
+
+  it('normalizes internationalized hostnames to ASCII punycode before constructing HTTP requests', async () => {
+    const metadata = buildMetadata();
+    let seenHostHeader: string | undefined;
+    const server = http.createServer((req, res) => {
+      seenHostHeader = req.headers.host;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(metadata));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as net.AddressInfo).port;
+
+    try {
+      const lookupFn = vi.fn(async () => [{ address: '127.0.0.1', family: 4 }]);
+      const resolver = new HttpMetadataResolver({
+        timeoutMs: 500,
+        failureCooldownMs: 0,
+        allowPrivateAddresses: true,
+        lookupFn,
+      });
+
+      const resolved = await resolver.resolve({ host: 'münchen.example', port });
+      expect(resolved?.peerId).toBe(metadata.peerId);
+      expect(lookupFn).toHaveBeenCalledWith('xn--mnchen-3ya.example', { all: true });
+      expect(seenHostHeader).toBe(`xn--mnchen-3ya.example:${port}`);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it('accepts UTF-8 BOM-prefixed metadata JSON for plain and compressed responses', async () => {
@@ -336,7 +395,7 @@ describe('HttpMetadataResolver', () => {
     }
   });
 
-  it('settles immediately on unexpected HTTP 101 upgrades and silent client closes without stalling queued fetches', async () => {
+  it('releases the concurrency slot immediately on HTTP 101 upgrades and silent closes before the timeout deadline', async () => {
     const metadata = buildMetadata();
     const upgradeServer = net.createServer((socket) => {
       socket.once('data', () => {
@@ -354,8 +413,9 @@ describe('HttpMetadataResolver', () => {
     const okPort = (okServer.address() as net.AddressInfo).port;
 
     try {
+      const startedAt = Date.now();
       const resolver = new HttpMetadataResolver({
-        timeoutMs: 2_000,
+        timeoutMs: 10_000,
         failureCooldownMs: 0,
         maxConcurrent: 1,
         allowPrivateAddresses: true,
@@ -367,21 +427,78 @@ describe('HttpMetadataResolver', () => {
       ]);
       expect(upgraded).toBeNull();
       expect(queued?.peerId).toBe(metadata.peerId);
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
     } finally {
       await new Promise<void>((resolve) => upgradeServer.close(() => resolve()));
       await new Promise<void>((resolve) => okServer.close(() => resolve()));
     }
 
-    // Silent close without error/response, plus a hung request whose destroy() emits nothing, must both settle and release slots.
-    let call = 0;
-    vi.spyOn(http, 'request').mockImplementation((() => {
-      call += 1;
+    // With fake timers, verify both 'close' and 'upgrade' release the slot BEFORE advancing to the deadline.
+    for (const event of ['close', 'upgrade'] as const) {
+      vi.useFakeTimers();
+      let secondStarted = false;
+      let firstReq: EventEmitter | undefined;
+      let socketDestroyed = false;
+
+      vi.spyOn(http, 'request').mockImplementation(((options: http.RequestOptions) => {
+        const req = new EventEmitter() as http.ClientRequest;
+        req.destroy = (() => req) as http.ClientRequest['destroy'];
+        req.end = (() => {
+          if (options.host === '1.1.1.1') {
+            firstReq = req;
+          } else {
+            secondStarted = true;
+            queueMicrotask(() => {
+              const res = new EventEmitter() as http.IncomingMessage;
+              res.statusCode = 200;
+              res.headers = { 'content-type': 'application/json' };
+              res.complete = true;
+              res.destroy = (() => res) as http.IncomingMessage['destroy'];
+              req.emit('response', res);
+              res.emit('data', Buffer.from(JSON.stringify(metadata), 'utf8'));
+              res.emit('end');
+            });
+          }
+          return req;
+        }) as http.ClientRequest['end'];
+        return req;
+      }) as typeof http.request);
+
+      const resolver = new HttpMetadataResolver({ timeoutMs: 10_000, failureCooldownMs: 0, maxConcurrent: 1 });
+      const firstPromise = resolver.resolve({ host: '1.1.1.1', port: 6882 });
+      const secondPromise = resolver.resolve({ host: '1.1.1.2', port: 6882 });
+      await Promise.resolve();
+      expect(firstReq).toBeDefined();
+      expect(secondStarted).toBe(false);
+
+      if (event === 'close') {
+        firstReq!.emit('close');
+      } else {
+        firstReq!.emit('upgrade', {} as http.IncomingMessage, { destroy: () => { socketDestroyed = true; } });
+        expect(socketDestroyed).toBe(true);
+      }
+
+      // Flush microtasks WITHOUT advancing fake timers: queued fetch must start and finish before the 10s deadline.
+      const [firstResult, secondResult] = await Promise.all([firstPromise, secondPromise]);
+      expect(secondStarted).toBe(true);
+      expect(firstResult).toBeNull();
+      expect(secondResult?.peerId).toBe(metadata.peerId);
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('recovers from a hung request whose destroy() emits nothing when the timeout deadline fires', async () => {
+    vi.useFakeTimers();
+    const metadata = buildMetadata();
+    let secondStarted = false;
+
+    vi.spyOn(http, 'request').mockImplementation(((options: http.RequestOptions) => {
       const req = new EventEmitter() as http.ClientRequest;
       req.destroy = (() => req) as http.ClientRequest['destroy'];
       req.end = (() => {
-        if (call === 1) {
-          queueMicrotask(() => req.emit('close'));
-        } else if (call === 3) {
+        if (options.host === '1.1.1.2') {
+          secondStarted = true;
           queueMicrotask(() => {
             const res = new EventEmitter() as http.IncomingMessage;
             res.statusCode = 200;
@@ -393,23 +510,21 @@ describe('HttpMetadataResolver', () => {
             res.emit('end');
           });
         }
-        // call === 2 intentionally emits nothing and ignores destroy() to exercise direct deadline settlement.
         return req;
       }) as http.ClientRequest['end'];
       return req;
     }) as typeof http.request);
 
-    const boundedResolver = new HttpMetadataResolver({
-      timeoutMs: 30,
-      failureCooldownMs: 0,
-      maxConcurrent: 1,
-    });
-    const [silentClosed, timedOut, recovered] = await Promise.all([
-      boundedResolver.resolve({ host: '1.1.1.1', port: 6882 }),
-      boundedResolver.resolve({ host: '1.1.1.2', port: 6882 }),
-      boundedResolver.resolve({ host: '1.1.1.3', port: 6882 }),
-    ]);
-    expect(silentClosed).toBeNull();
+    const resolver = new HttpMetadataResolver({ timeoutMs: 5_000, failureCooldownMs: 0, maxConcurrent: 1 });
+    const firstPromise = resolver.resolve({ host: '1.1.1.1', port: 6882 });
+    const secondPromise = resolver.resolve({ host: '1.1.1.2', port: 6882 });
+
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(secondStarted).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    const [timedOut, recovered] = await Promise.all([firstPromise, secondPromise]);
+    expect(secondStarted).toBe(true);
     expect(timedOut).toBeNull();
     expect(recovered?.peerId).toBe(metadata.peerId);
   });

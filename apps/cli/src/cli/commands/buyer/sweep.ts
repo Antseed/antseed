@@ -13,7 +13,7 @@ import {
 } from '../../payment-utils.js'
 import { AntseedNode, buildReceiveAuthorization, makeUsdcDomain, peerRelaysSweeps } from '@antseed/node'
 import type { DepositRelayClient, DepositsClient, SweepRequestPayload, SweepReceiptPayload } from '@antseed/node'
-import { standaloneBuyerNodeOptions } from './start.js'
+import { standaloneBuyerNodeOptions } from '../../../config/buyer-network.js'
 import { daemonFetch } from './daemon.js'
 
 const AUTH_VALIDITY_SECS = 3600

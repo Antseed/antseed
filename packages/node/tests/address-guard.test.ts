@@ -624,6 +624,46 @@ describe('SSRF address guard integration', () => {
     expect(onOpened).toHaveBeenCalledTimes(1);
     expect(dialedEndpoints).toHaveLength(2);
 
+    // A rotated discoveryAddress under the same advertised hostname closes the old fallback socket and reconnects.
+    releaseBlockedAttempt = undefined;
+    const rotatedPeer: PeerInfo = { ...peer, discoveryAddress: '34.134.97.200:6882' };
+    const rotatedPending = getOrOpenOutboundConnection(fakeManager, rotatedPeer, caps, onOpened);
+    expect(first.state).toBe(ConnectionState.Closed);
+    releaseBlockedAttempt!();
+    const rotated = await rotatedPending;
+    expect(rotated).not.toBe(first);
+    expect(rotated.state).toBe(ConnectionState.Open);
+    expect(onOpened).toHaveBeenCalledTimes(2);
+    expect(dialedEndpoints.at(-1)).toEqual({ host: '34.134.97.200', port: 6882 });
+
+    // Once on the rotated fallback, unchanged PeerInfo reuses it again.
+    const reusedRotated = await getOrOpenOutboundConnection(fakeManager, rotatedPeer, caps, onOpened);
+    expect(reusedRotated).toBe(rotated);
+    expect(onOpened).toHaveBeenCalledTimes(2);
+
+    // Warm-cache caller without discoveryAddress shares a pending dial with a concurrent caller supplying a fresh fallback.
+    activeConn = undefined;
+    dialedEndpoints.length = 0;
+    onOpened.mockClear();
+    releaseBlockedAttempt = undefined;
+    const warmCachedPeer: PeerInfo = {
+      peerId: sellerIdentity.peerId,
+      lastSeen: Date.now(),
+      providers: ['openai'],
+      publicAddress: 'split-horizon.seller.example:6882',
+    };
+    const warmPending = getOrOpenOutboundConnection(fakeManager, warmCachedPeer, caps, onOpened);
+    const freshPending = getOrOpenOutboundConnection(fakeManager, peer, caps, onOpened);
+    releaseBlockedAttempt!();
+    const [warmConn, freshConn] = await Promise.all([warmPending, freshPending]);
+    expect(warmConn.state).toBe(ConnectionState.Open);
+    expect(freshConn).toBe(warmConn);
+    expect(onOpened).toHaveBeenCalledTimes(1);
+    expect(dialedEndpoints).toEqual([
+      { host: 'split-horizon.seller.example', port: 6882 },
+      { host: '34.134.97.133', port: 6882 },
+    ]);
+
     // Fallback still runs through the exact same guard: a private discoveryAddress is refused.
     activeConn = undefined;
     releaseBlockedAttempt = undefined;

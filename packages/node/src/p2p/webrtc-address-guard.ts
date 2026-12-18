@@ -50,11 +50,7 @@ export function sanitizeRemoteRtcSdp(sdp: string): string {
       if (!isAllowedSdpAddress(address, match[1] === '4' ? 4 : 6)) {
         throw new BlockedAddressError(`Refusing WebRTC SDP connection address: ${address}`);
       }
-      filtered.push(line);
-      continue;
-    }
-
-    if (/^a=rtcp:/i.test(line)) {
+    } else if (/^a=rtcp:/i.test(line)) {
       if (/^a=rtcp:\d+\s+\S/i.test(line)) {
         const match = /^a=rtcp:\d+\s+IN\s+IP([46])\s+(\S+)$/i.exec(line);
         if (!match) {
@@ -65,11 +61,7 @@ export function sanitizeRemoteRtcSdp(sdp: string): string {
           throw new BlockedAddressError(`Refusing WebRTC SDP rtcp address: ${address}`);
         }
       }
-      filtered.push(line);
-      continue;
-    }
-
-    if (/^a=remote-candidates:/i.test(line)) {
+    } else if (/^a=remote-candidates:/i.test(line)) {
       const tokens = line.slice('a=remote-candidates:'.length).trim().split(/\s+/);
       if (tokens.length < 3 || tokens.length % 3 !== 0) {
         throw new BlockedAddressError(`Refusing malformed WebRTC SDP remote-candidates line`);
@@ -79,14 +71,7 @@ export function sanitizeRemoteRtcSdp(sdp: string): string {
           throw new BlockedAddressError(`Refusing WebRTC SDP remote-candidate address: ${tokens[i]}`);
         }
       }
-      filtered.push(line);
-      continue;
-    }
-
-    if (/^a=candidate:/i.test(line)) {
-      if (isAllowedRemoteIceCandidate(line)) {
-        filtered.push(line);
-      }
+    } else if (/^a=candidate:/i.test(line) && !isAllowedRemoteIceCandidate(line)) {
       continue;
     }
 
