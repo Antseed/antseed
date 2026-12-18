@@ -248,10 +248,13 @@ for (const writer of LISTING_WRITERS) {
       writeConfigPatch(patch, { origin: 'http://localhost:8379', apiKey: KEY, models: [] });
       assert.deepEqual(await writer.listed(dir), [A.id, B.id]);
       const empty = writeConfigPatch(patch, target([]));
-      assert.equal(empty.needsModelRetry, configPatchNeedsModelList(patch) ? true : undefined);
+      assert.equal(empty.needsModelRetry, writer.name === 'Hermes' || configPatchNeedsModelList(patch) ? true : undefined);
+      if (writer.name === 'Hermes') {
+        assert.equal((await readYaml(patch.configPath))['providers']['antseed']['discover_models'], false);
+      }
       assert.deepEqual(await writer.listed(dir), []);
       // The models come back.
-      writeConfigPatch(patch, target([A]));
+      assert.equal(writeConfigPatch(patch, target([A])).needsModelRetry, undefined);
       assert.deepEqual(await writer.listed(dir), [A.id]);
       removeConfigPatch(patch);
     });
