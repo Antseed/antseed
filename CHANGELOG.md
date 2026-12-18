@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Website: on a phone, the homepage hero again offers the Telegram guide into Antseed Desktop ("Get Antseed Desktop →"); computers keep the prompt for a coding agent.
+
 ## 2026-12-17 — CLI 0.1.283, Node 0.2.206
 
 ### Packages

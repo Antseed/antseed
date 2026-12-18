@@ -3,19 +3,19 @@ import Link from '@docusaurus/Link';
 import {AGENT_PROMPT, ASSETS} from '../data';
 import {UI_ATTR} from '../seed/hand';
 import {useCopy} from '../../../../lib/useCopy';
+import {GET_STARTED} from '../../../../lib/getStarted';
 import {useShare, type ShareDestination} from '../../../../lib/useShare';
 import {CopyField} from '../../../../parts/CopyField';
 import styles from './InstallPanel.module.css';
 
 const CHECK_ICON = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M2.9 7.4l2.7 2.7 5.5-5.9" stroke="#E9F1EC" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>')}`;
 
-/** The skill the prompt points the agent at, and the phone's way in: the quickstart, shared on to the computer that runs the agent. */
+/** The skill the prompt points the agent at. */
 const SKILL_HREF = '/skill.md';
-const AGENT_START = {label: 'Set up with your agent →', href: '/docs/quickstart/', shareTitle: 'Set up Antseed with your agent'} as const;
 
 /**
- * The panel's face on a phone, which can't run a coding agent: one full-width button into the quickstart, and a line that sends that
- * link on to the computer that will. `computer`: a way to the computer's own setup, shown wherever the device may be a computer
+ * The panel's face on a phone, which can't run a coding agent: one full-width button into the phone's own way in (GET_STARTED, a
+ * Telegram bot now and Antseed Desktop later), and a line that sends that link on to a computer. `computer`: a way to the computer's own setup, shown wherever the device may be a computer
  * (InstallPanel.module.css): a computer's narrow window, or touch-only hardware as the only sign of a phone (html[data-touch-only],
  * Root.tsx), since that can be a touch-only Linux computer.
  */
@@ -63,12 +63,14 @@ function PromptRow({focus = false}: {focus?: boolean}): JSX.Element {
   );
 }
 
-/** How to start: a prompt to copy into a coding agent, which reads the setup skill and does the rest; on a phone, a way in (PhoneFace). */
+/** How to start: a prompt to copy into a coding agent, which reads the setup skill and does the rest; on a phone, the Telegram guide into Antseed Desktop (PhoneFace). */
 export function InstallPanel({rootRef}: {rootRef?: RefObject<HTMLDivElement | null>}): JSX.Element {
   const [prompt, setPrompt] = useState(false);
   return (
     <div ref={rootRef} className={styles.install} {...{[UI_ATTR]: ''}}>
-      <p className={styles.label} id="hero-start">Copy to your agent</p>
+      <p className={styles.label} id="hero-start">
+        <span className={styles.onWide}>Copy to your agent</span><span className={styles.onPhone}>Get started</span>
+      </p>
       <div className={styles.wide} aria-labelledby="hero-start" role="group">
         <PromptRow />
         <p className={styles.foot}>
@@ -77,8 +79,8 @@ export function InstallPanel({rootRef}: {rootRef?: RefObject<HTMLDivElement | nu
         </p>
       </div>
       <PhoneFace
-        destination={AGENT_START}
-        runsOn="Your agent runs it on your computer or a server."
+        destination={GET_STARTED}
+        runsOn="Runs on your computer."
         computer={prompt
           ? <PromptRow focus />
           : <p className={styles.foot}>On a computer?{' '}<button type="button" onClick={() => setPrompt(true)}>Show the prompt →</button></p>}

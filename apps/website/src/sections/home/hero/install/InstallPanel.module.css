@@ -73,6 +73,12 @@
   :global(html:not([data-mobile-device])) .phone { display: none; }
   :global(html:not([data-mobile-device])) .wide { display: block; }
 }
+/* the label over the panel says what each face offers: the prompt on a computer, the phone's way in on a phone */
+.onWide { display: none; }
+@media not all and (max-width: 760px) {
+  :global(html:not([data-mobile-device])) .onWide { display: inline; }
+  :global(html:not([data-mobile-device])) .onPhone { display: none; }
+}
 .phone .get { justify-content: center; height: 44px; padding: 0 14px; font-size: 15px; }
 .phone .foot { text-align: center; }
 /* the line's button in a 44px tall touch area, up to the touch area of the button above it */
