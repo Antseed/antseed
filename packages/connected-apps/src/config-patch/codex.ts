@@ -10,13 +10,13 @@
  * wrote is left untouched.
  */
 import { existsSync, readFileSync } from 'node:fs';
-import path from 'node:path';
 import { ANTSEED_MODEL_CONTEXT_WINDOW } from '@antseed/protocol/service-api';
 import type { CodexConfigPatchDef, ResolvedTarget } from '../config-patch.js';
 import {
   buildCodexModelCatalog,
   codexModelCatalogIs,
   codexModelCatalogOwner,
+  ownedCodexCatalogWindows,
   CODEX_MODEL_CATALOG_FILE,
   removeCodexModelCatalog,
   validateCodexModelCatalog,
@@ -157,14 +157,23 @@ function usesOwnCodexCatalog(filePath: string, lines: readonly string[]): boolea
   return readTomlTopLevelString(lines, 'model_catalog_json') === CODEX_MODEL_CATALOG_FILE && codexModelCatalogOwner(filePath) === 'ours';
 }
 
-/** A failed bundled-model query leaves the previous catalog on disk. A refresh
- * must report those windows, even if the gateway now announces different ones. */
-function retainedCatalogWindows(filePath: string, lines: readonly string[]): Record<string, Partial<ModelCapabilities>> | undefined {
-  if (readTomlTopLevelRaw(lines, 'model_context_window') !== undefined || !usesOwnCodexCatalog(filePath, lines)) return undefined;
+// Old releases wrote the same bare assignment a user can type. Leave the
+// choice to the owner, and never infer ownership from the number alone.
+function checkLegacyWindow(filePath: string, lines: readonly string[]): void {
+  if (lines[tomlTopLevelKeyIndex(lines, 'model_context_window')]?.trim() !== `model_context_window = ${ANTSEED_MODEL_CONTEXT_WINDOW}`) return;
+  if (readSelection(filePath)['codexMarkedFallbacks'] === true) return;
+  throw new Error('Review model_context_window in Codex config.toml. Remove the old 280000 line to use per-model windows, or add a comment to the line to keep your override. Then retry.');
+}
+
+/** After a write failure, read only the validated catalog still referenced by this provider. */
+export function activeCodexCatalogWindows(patch: CodexConfigPatchDef): Record<string, Partial<ModelCapabilities>> | undefined {
+  const filePath = expandTilde(patch.configPath);
   try {
-    const raw = readFileSync(path.join(path.dirname(filePath), CODEX_MODEL_CATALOG_FILE), 'utf8');
-    const { models } = JSON.parse(raw) as { models: Array<{ slug: string; context_window: number }> };
-    return Object.fromEntries(models.map((model) => [model.slug, { contextWindow: model.context_window }]));
+    const lines = readFileSync(filePath, 'utf8').split('\n');
+    if (readTomlTopLevelString(lines, 'model_provider') !== patch.providerKey ||
+        readTomlTopLevelRaw(lines, 'model_context_window') !== undefined ||
+        readTomlTopLevelString(lines, 'model_catalog_json') !== CODEX_MODEL_CATALOG_FILE) return undefined;
+    return ownedCodexCatalogWindows(filePath);
   } catch {
     return undefined;
   }
@@ -183,6 +192,7 @@ export function applyCodexProviderToFile(filePath: string, patch: CodexConfigPat
     const userCatalog = readTomlTopLevelString(lines, 'model_catalog_json');
     const contextWindow = readTomlTopLevelRaw(lines, 'model_context_window');
     rememberSelection(filePath, {
+      codexMarkedFallbacks: true,
       ...Object.fromEntries(['model', 'model_provider'].flatMap((key) => {
         const value = readTomlTopLevelString(lines, key);
         return value === undefined ? [] : [[key, value]];
@@ -254,7 +264,10 @@ export async function finishCodexConfigPatch(
   // The catalog lists what the config was written for: a model the user is
   // on that the gateway serves without listing it, too.
   const { models } = pickModel(t, readTomlTopLevelString(lines, 'model'));
-  if (models.length === 0) return undefined;
+  if (models.length === 0) {
+    if (isCurrent() && usesOwnCodexCatalog(filePath, lines)) checkLegacyWindow(filePath, lines);
+    return undefined;
+  }
   const fileIs = (expected: string) => {
     try {
       return readFileSync(filePath, 'utf8') === expected;
@@ -265,7 +278,10 @@ export async function finishCodexConfigPatch(
   const catalog = await buildCodexModelCatalog(filePath, models);
   // A catalog of the user's under our file name is never overwritten.
   if (!isCurrent() || !fileIs(written)) return undefined;
-  if (!catalog || !writeCodexModelCatalog(filePath, catalog)) return retainedCatalogWindows(filePath, lines);
+  if (!catalog || !writeCodexModelCatalog(filePath, catalog)) {
+    if (usesOwnCodexCatalog(filePath, lines)) checkLegacyWindow(filePath, lines);
+    return activeCodexCatalogWindows(patch);
+  }
   const catalogLines = setTomlTopLevelString(lines, 'model_catalog_json', CODEX_MODEL_CATALOG_FILE);
   const withCatalog = `${catalogLines.join('\n')}\n`;
   writeTextFile(filePath, withCatalog);
@@ -280,6 +296,7 @@ export async function finishCodexConfigPatch(
   // that would override it goes. Only from the config this call wrote; a
   // newer patch decides for itself (applyCodexProviderToFile).
   if (!isCurrent() || !fileIs(withCatalog) || !codexModelCatalogIs(filePath, catalog)) return undefined;
+  checkLegacyWindow(filePath, catalogLines);
   const inUse = withoutFallbackContextWindow(catalogLines);
   writeTextFile(filePath, `${inUse.join('\n')}\n`);
   // A window the user set overrides the catalog's for every model: then the catalog's tell Codex nothing.
