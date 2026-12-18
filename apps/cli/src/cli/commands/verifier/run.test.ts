@@ -585,4 +585,41 @@ test('a scoped single-model run preserves another model\'s imminent confirmation
 
   // An unscoped --all scan covering every configured model may clear the countdown.
   assert.equal(isFullConfirmationScan({ assigned: false, configuredModels, scannedModels: ['MODEL-A', 'model-b'], resumeRun: false, confirmEnabled: true }), true)
+
+  // `verifier watch --no-submit --auditor <addr>` (and `watch --keystore`) records `watch.auditor`,
+  // so its assigned child `run --auditor <addr>` still updates the countdown while a one-off run for another auditor does not.
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-watch-auditor-'))
+  try {
+    const { readVerifierHealth, updateVerifierHealth } = await import('../../../verifier/health.js')
+    const watchedAuditor = '0x00000000000000000000000000000000000000Aa'
+    const otherAuditor = '0x00000000000000000000000000000000000000bB'
+    await updateVerifierHealth(dir, () => ({
+      watch: { pid: 42, intervalMs: 600_000, startedAt: NOW, lastTickStartedAt: NOW, lastTickFinishedAt: null, tickCount: 1, auditor: watchedAuditor },
+    }), NOW)
+    const monitoredAuditor = (await readVerifierHealth(dir))?.watch?.auditor ?? null
+    assert.equal(
+      isFullConfirmationScan({
+        assigned: true, configuredModels, scannedModels: configuredModels, resumeRun: false, confirmEnabled: true,
+        auditorFlag: watchedAuditor.toLowerCase(), monitoredAuditor,
+      }),
+      true,
+    )
+    assert.equal(
+      isFullConfirmationScan({
+        assigned: true, configuredModels, scannedModels: configuredModels, resumeRun: false, confirmEnabled: true,
+        auditorFlag: otherAuditor, monitoredAuditor,
+      }),
+      false,
+    )
+    await updateVerifierHealth(dir, (current) => ({
+      epoch: epochHealth(current.epoch, { epoch: '7', endsAt: ENDS_AT, minConfirmationRemainingSec: 1_800, confirmationCheckedAt: NOW }, NOW),
+    }), NOW)
+    const afterWatchTick = (await readVerifierHealth(dir))!
+    assert.deepEqual(
+      checkVerifier({ health: afterWatchTick, watchAlive: true }, NOW + 1_000).issues.map((issue) => issue.type),
+      ['verifier.deadline_risk'],
+    )
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })

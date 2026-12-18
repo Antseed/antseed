@@ -29,13 +29,29 @@ export function registerAlertRoutes(router: ConsoleRouter, deps: ConsoleDeps): v
     ws.isDefault && isOrgAdmin(store, request.principal)
   )
 
+  const visibleDestination = (
+    ws: WorkspaceRecord,
+    destination: AlertDestination,
+    allowVerifier: boolean,
+    nonVerifier?: ReturnType<typeof store.alertDestinationNonVerifierStatus>,
+  ): AlertDestination => {
+    if (allowVerifier || !ws.isDefault) return destination
+    const summary = nonVerifier ?? store.alertDestinationNonVerifierStatus(ws.id)
+    if (!destination.events.includes('verifier') && !summary.verifierDestinationIds.has(destination.id)) return destination
+    const visible = summary.statuses.get(destination.id) ?? { lastSentAt: null, lastError: null }
+    return { ...destination, lastSentAt: visible.lastSentAt, lastError: visible.lastError }
+  }
+
   router.add('GET', '/workspaces/:id/alerts', async (request): Promise<AlertsConfig> => {
     const ws = workspace(request)
     const allowVerifier = canAccessVerifier(ws, request)
     const verifier = allowVerifier ? (await deps.alerts?.verifier?.() ?? null) : null
+    const nonVerifier = !allowVerifier && ws.isDefault ? store.alertDestinationNonVerifierStatus(ws.id) : undefined
     return {
       settings: alertSettingsView(store.getAlertSettings(ws.id)),
-      destinations: store.listAlertDestinations(ws.id).map(alertDestinationView),
+      destinations: store.listAlertDestinations(ws.id).map((record) => (
+        visibleDestination(ws, alertDestinationView(record), allowVerifier, nonVerifier)
+      )),
       emailAvailable: deps.alerts ? deps.alerts.emailConfigured() : emailConfigured(process.env),
       verifierAvailable: allowVerifier && verifier !== null,
       verifier,
@@ -57,15 +73,19 @@ export function registerAlertRoutes(router: ConsoleRouter, deps: ConsoleDeps): v
 
   router.add('PATCH', '/workspaces/:id/alerts/destinations/:dest', async (request): Promise<AlertDestination> => {
     const ws = workspace(request)
-    return updateAlertDestination(
+    const allowVerifier = canAccessVerifier(ws, request)
+    const updated = updateAlertDestination(
       deps, requestActor(deps, request), ws, request.params['dest'] ?? '', asObject(request.body) as Partial<AlertDestinationInput>,
-      { allowVerifier: canAccessVerifier(ws, request) },
+      { allowVerifier },
     )
+    return visibleDestination(ws, updated, allowVerifier)
   })
 
   router.add('POST', '/workspaces/:id/alerts/destinations/:dest/rotate-secret', async (request): Promise<AlertDestinationCreated> => {
     const ws = workspace(request)
-    return rotateAlertSigningSecret(deps, requestActor(deps, request), ws, request.params['dest'] ?? '', { allowVerifier: canAccessVerifier(ws, request) })
+    const allowVerifier = canAccessVerifier(ws, request)
+    const rotated = rotateAlertSigningSecret(deps, requestActor(deps, request), ws, request.params['dest'] ?? '', { allowVerifier })
+    return { ...rotated, destination: visibleDestination(ws, rotated.destination, allowVerifier) }
   })
 
   router.add('POST', '/workspaces/:id/alerts/destinations/:dest/test', async (request): Promise<AlertTestResult> => {

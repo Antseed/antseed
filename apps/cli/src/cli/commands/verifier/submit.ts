@@ -22,7 +22,6 @@ import {
   prepareModelAudits,
   readModelAuditLedger,
   modelAuditUpstreams,
-  PREPARED_HOLD_CODES,
   preparedFromEvidence,
   readModelAuditEvidence,
   resultTimeKey,
@@ -50,7 +49,7 @@ import { createVerifierClient, loadCryptoContext, requireCryptoConfig, useVerifi
 import { resolveAuditorAddress, resolveAuditorSigner } from './auditor-identity.js'
 import { writeEpochOverview } from '../../../verifier/epoch-overview.js'
 import { heldForConfirmationRecheck, loadEpochState, writeEpochSubmissionManifest } from '../../../verifier/epoch-plan.js'
-import { ChainUnreadableError, healthMessage, minConfirmationDeadlineSeconds, recordSubmitHealth, verifierEvidenceDir, verifierRunLockPath, type SubmitReport } from '../../../verifier/health.js'
+import { ChainUnreadableError, healthMessage, minConfirmationDeadlineSeconds, recordSubmitHealth, recordUnsentPreviousEpoch, verifierEvidenceDir, verifierRunLockPath, type SubmitReport } from '../../../verifier/health.js'
 import { getGlobalOptions } from '../types.js'
 import {
   confirmationTargetsByModel, dropSettledConfirmations, epochReports, loadBlockTimestamps, loadDisputedSellers, loadEpochAuditEvents, ownResultTallies, pendingConfirmations, waitingReportBlocks,
@@ -145,10 +144,8 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
     .option('--rpc-url <url>', 'Base JSON-RPC URL override')
     .option('--keystore <path>', 'sign with this encrypted JSON keystore (e.g. a Foundry keystore) instead of verifier.keystore or the data-dir identity; the password is asked on the terminal')
     .option('--skip-version-check', 'submit even if the latest release audits differently from this CLI, or the check cannot be made')
-    .action(withSubmitHealth(async (options, command, report) => {
-      const globalOptions = getGlobalOptions(command)
+    .action(withSubmitHealth(async (options, { globalOptions, config, evidenceDir, report }) => {
       useVerifierEventCache(globalOptions.dataDir)
-      const config = await loadConfig(globalOptions.config)
       // Audits from a CLI that audits differently from the latest release are not submitted.
       await requireCurrentVerifier({
         command: 'submit',
@@ -160,7 +157,6 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       // A dry run on a local fork may wait less than the rules (`verifier.testTiming`, refused off a local RPC), before the submit lock.
       const rpcOverride = options.rpcUrl ? String(options.rpcUrl) : undefined
       const testTiming = verifierTestTiming(config, rpcOverride)
-      const evidenceDir = verifierEvidenceDir(config.verifier, globalOptions.dataDir)
       const banksDir = config.verifier?.banksDir ?? join(globalOptions.dataDir, 'verifier', 'banks')
       // One submit per data dir at a time: the ledger is read once and rewritten after every model, so a
       // submit by hand next to `verifier watch`'s would lose updates and could send a model twice.
@@ -490,10 +486,8 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       ))
       const scoped = Boolean(options.runId)
       const toSubmit = pending.filter((entry) => !entry.alreadySubmitted)
-      const heldModels = decisions.filter((row) => row.reasonCode !== null && PREPARED_HOLD_CODES.includes(row.reasonCode)).map((row) => row.model)
-      const pendingModels = unsubmittedModelsFor(toSubmit, ledger, heldModels)
-      if (scoped) report.addUnsubmittedModels = pendingModels
-      else report.unsubmittedModels = pendingModels
+      const heldModels = decisions.filter((row) => row.decision === 'held').map((row) => row.model)
+      setReportPendingModels(report, unsubmittedModelsFor(toSubmit, ledger, heldModels), scoped)
       if (options.dryRun) {
         // What the preparation decided, row by row, for a dry-run report. Best effort: a failed write warns and the dry
         // run is otherwise unchanged.
@@ -659,6 +653,15 @@ export function unsubmittedModelsFor(
   ])]
 }
 
+function setReportPendingModels(report: SubmitReport, pending: string[], scoped: boolean): void {
+  if (scoped) {
+    report.unsubmittedModels = undefined
+    report.addUnsubmittedModels = pending
+  } else {
+    report.unsubmittedModels = pending
+  }
+}
+
 /** Copies a send loop's outcome into the health report, keeping older-tx recovery reruns as pending failures. */
 export function applySendTallyToReport(
   report: SubmitReport,
@@ -676,13 +679,7 @@ export function applySendTallyToReport(
     ))
   }
   report.sent = tally.submitted + Math.max(0, tally.recovered - tally.rerun) > 0
-  const pending = unsubmittedModelsFor(toSubmit, ledger, heldModels)
-  if (options.scoped) {
-    report.unsubmittedModels = undefined
-    report.addUnsubmittedModels = pending
-  } else {
-    report.unsubmittedModels = pending
-  }
+  setReportPendingModels(report, unsubmittedModelsFor(toSubmit, ledger, heldModels), options.scoped === true)
 }
 
 /** Recomputes live pending confirmations and the soonest deadline for this auditor, anchored to the observation time. */
@@ -704,16 +701,25 @@ export async function readLiveConfirmationDeadline(input: {
   }
 }
 
+interface SubmitHealthContext {
+  globalOptions: ReturnType<typeof getGlobalOptions>
+  config: Awaited<ReturnType<typeof loadConfig>>
+  evidenceDir: string
+  report: SubmitReport
+}
+
 /** Runs a submit and records how it went in the health snapshot. A dry run or `--publish-only` is no submit. */
 function withSubmitHealth(
-  submit: (options: SubmitOptions, command: Command, report: SubmitReport) => Promise<void>,
+  submit: (options: SubmitOptions, context: SubmitHealthContext) => Promise<void>,
 ): (options: SubmitOptions, command: Command) => Promise<void> {
   return async (options, command) => {
     const report: SubmitReport = { errors: [], skipped: options.dryRun === true || options.publishOnly === true }
-    const globals = getGlobalOptions(command)
-    const evidenceDir = verifierEvidenceDir((await loadConfig(globals.config).catch(() => null))?.verifier, globals.dataDir)
+    const globalOptions = getGlobalOptions(command)
+    let evidenceDir = verifierEvidenceDir(undefined, globalOptions.dataDir)
     try {
-      await submit(options, command, report)
+      const config = await loadConfig(globalOptions.config)
+      evidenceDir = verifierEvidenceDir(config.verifier, globalOptions.dataDir)
+      await submit(options, { globalOptions, config, evidenceDir, report })
     } catch (error) {
       report.errors.push(error)
       throw error
@@ -849,32 +855,36 @@ export async function acquireSubmitLock(evidenceDir: string): Promise<FileLock |
  * unreported expired epoch for the health snapshot. Never fails a submit.
  */
 export async function warnUnsentPreviousEpoch(
-  evidenceDir: string, currentEpoch: bigint, warn: (text: string) => void = (text) => console.warn(chalk.yellow(text)),
+  evidenceDir: string,
+  currentEpoch: bigint,
+  warn: (text: string) => void = (text) => console.warn(chalk.yellow(text)),
+  persistNotice: (dir: string, notice: NonNullable<SubmitReport['unsentPreviousEpoch']>) => Promise<boolean> = recordUnsentPreviousEpoch,
 ): Promise<SubmitReport['unsentPreviousEpoch']> {
   if (currentEpoch === 0n) return null
-  let found: SubmitReport['unsentPreviousEpoch'] = null
   try {
     const expired = await unsentExpiredEpochs(evidenceDir, currentEpoch)
-    for (const unsent of expired) {
-      warn(unsentEpochRunsMessage(unsent))
-      if (!found) {
-        const items = unsent.outstanding?.items ?? []
-        const base = items.length > 0
-          ? healthMessage(`${items.slice(0, 2).join('; ')}${items.length > 2 ? `; and ${items.length - 2} more` : ''}`)
-          : `${unsent.runIds.length} run(s) were never submitted in full`
-        const also = expired.length > 1 ? ` (also unsent: epoch ${expired.slice(1).map((entry) => entry.epoch).join(', ')})` : ''
-        found = {
-          epoch: unsent.epoch,
-          discoveredEpoch: currentEpoch.toString(),
-          summary: `${base}${also}`,
-        }
-      }
-      await markUnsentReported(evidenceDir, unsent.epoch)
+    if (expired.length === 0) return null
+    for (const unsent of expired) warn(unsentEpochRunsMessage(unsent))
+    const newest = expired[0]!
+    const items = newest.outstanding?.items ?? []
+    const base = items.length > 0
+      ? healthMessage(`${items.slice(0, 2).join('; ')}${items.length > 2 ? `; and ${items.length - 2} more` : ''}`)
+      : `${newest.runIds.length} run(s) were never submitted in full`
+    const also = expired.length > 1 ? ` (also unsent: epoch ${expired.slice(1).map((entry) => entry.epoch).join(', ')})` : ''
+    const found: NonNullable<SubmitReport['unsentPreviousEpoch']> = {
+      epoch: newest.epoch,
+      discoveredEpoch: currentEpoch.toString(),
+      summary: `${base}${also}`,
     }
+    // Persist the gateway notice before marking epochs reported so an interrupted submit cannot silence the alert.
+    if (await persistNotice(evidenceDir, found)) {
+      for (const unsent of expired) await markUnsentReported(evidenceDir, unsent.epoch)
+    }
+    return found
   } catch {
     // Only a warning: an unreadable record must not stop this epoch's submit.
+    return null
   }
-  return found
 }
 
 /**

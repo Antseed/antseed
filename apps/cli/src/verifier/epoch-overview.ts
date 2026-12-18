@@ -62,8 +62,8 @@ export function epochOverviewPath(evidenceDir: string, epoch: string): string {
   return join(epochDirectory(evidenceDir, epoch), 'overview.html')
 }
 
-/** Completed runs of an epoch, oldest first, which is the order they are submitted in. */
-export async function epochRunManifests(evidenceDir: string, epoch: string): Promise<VerifierRunManifestV1[]> {
+/** All completed run manifests under `<evidenceDir>/runs`, unsorted. */
+export async function listRunManifests(evidenceDir: string): Promise<VerifierRunManifestV1[]> {
   const runsDir = join(evidenceDir, 'runs')
   let names: string[]
   try {
@@ -77,12 +77,18 @@ export async function epochRunManifests(evidenceDir: string, epoch: string): Pro
     if (!name.endsWith('.json') || name.endsWith('.summary.json')) continue
     try {
       const parsed = JSON.parse(await readFile(join(runsDir, name), 'utf8')) as VerifierRunManifestV1
-      if (parsed.kind === 'antseed-verifier-run-manifest' && parsed.epoch === epoch) manifests.push(parsed)
+      if (parsed.kind === 'antseed-verifier-run-manifest') manifests.push(parsed)
     } catch {
-      // A manifest being written or a foreign file: leave it out of the overview.
+      // A manifest being written or a foreign file: leave it out.
     }
   }
-  return manifests.sort((left, right) => left.completedAt.localeCompare(right.completedAt))
+  return manifests
+}
+
+/** Completed runs of an epoch, oldest first, which is the order they are submitted in. */
+export async function epochRunManifests(evidenceDir: string, epoch: string): Promise<VerifierRunManifestV1[]> {
+  const manifests = (await listRunManifests(evidenceDir)).filter((manifest) => manifest.epoch === epoch)
+  return manifests.sort((left, right) => (left.completedAt ?? '').localeCompare(right.completedAt ?? ''))
 }
 
 /**

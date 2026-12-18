@@ -183,11 +183,15 @@ test('host verifier alerts and status are restricted to org admins in the defaul
       )
     }
 
-    // Org owner creates a verifier-subscribed webhook on the default workspace; delegated admin cannot edit, rotate, test or delete it.
+    // Org owner creates both a mixed destination and a verifier-only destination on the default workspace.
     const ownerVerifierDest = (await call(server.port, 'POST', `${base}/destinations`, {
       who: 'owner', body: { kind: 'webhook', label: 'Ops Verifier', target: 'https://hooks.example.test/ops', events: ['balance', 'verifier'] },
     })).body as AlertDestinationCreated
     const destId = ownerVerifierDest.destination.id
+    const verifierOnlyDest = (await call(server.port, 'POST', `${base}/destinations`, {
+      who: 'owner', body: { kind: 'webhook', label: 'Verifier Only', target: 'https://hooks.example.test/vonly', events: ['verifier'] },
+    })).body as AlertDestinationCreated
+    const verifierOnlyId = verifierOnlyDest.destination.id
     assert.equal((await call(server.port, 'PATCH', `${base}/destinations/${destId}`, { who: 'wsAdmin', body: { target: 'https://hooks.example.test/hijack' } })).status, 403)
     assert.equal((await call(server.port, 'PATCH', `${base}/destinations/${destId}`, { who: 'wsAdmin', body: { events: ['balance'] } })).status, 403)
     assert.equal((await call(server.port, 'POST', `${base}/destinations/${destId}/rotate-secret`, { who: 'wsAdmin' })).status, 403)
@@ -195,11 +199,30 @@ test('host verifier alerts and status are restricted to org admins in the defaul
     assert.equal((await call(server.port, 'DELETE', `${base}/destinations/${destId}`, { who: 'wsAdmin' })).status, 403)
 
     // Delivery log hides verifier.* entries from delegated admins BEFORE applying the 100-row limit,
-    // so retained ordinary workspace deliveries stay visible even when >100 newer verifier deliveries exist.
+    // and destination lastSentAt/lastError only reflect non-verifier outcomes for callers without verifier access.
     store.recordAlertDelivery({ workspaceId: defaultWorkspaceId, destinationId: destId, eventId: 'evt_b', eventType: 'balance.low', summary: 'balance low retained', ok: true, error: null })
+    store.markAlertDestination(destId, { ok: true, error: null })
+    store.recordAlertDelivery({ workspaceId: defaultWorkspaceId, destinationId: verifierOnlyId, eventId: 'evt_vo_1', eventType: 'verifier.stopped', summary: 'stopped', ok: true, error: null })
+    store.markAlertDestination(verifierOnlyId, { ok: true, error: null })
+    store.recordAlertDelivery({ workspaceId: defaultWorkspaceId, destinationId: verifierOnlyId, eventId: 'evt_vo_2', eventType: 'verifier.stopped', summary: 'stopped', ok: false, error: 'HTTP 502 verifier' })
+    store.markAlertDestination(verifierOnlyId, { ok: false, error: 'HTTP 502 verifier' })
     for (let i = 0; i < 105; i += 1) {
-      store.recordAlertDelivery({ workspaceId: defaultWorkspaceId, destinationId: destId, eventId: `evt_v_${i}`, eventType: 'verifier.gas_low', summary: 'gas low', ok: true, error: null })
+      store.recordAlertDelivery({ workspaceId: defaultWorkspaceId, destinationId: destId, eventId: `evt_v_${i}`, eventType: 'verifier.gas_low', summary: 'gas low', ok: false, error: 'HTTP 500 verifier' })
     }
+    store.markAlertDestination(destId, { ok: false, error: 'HTTP 500 verifier' })
+
+    const ownerConfig = (await call(server.port, 'GET', base, { who: 'owner' })).body as AlertsConfig
+    const adminConfig = (await call(server.port, 'GET', base, { who: 'wsAdmin' })).body as AlertsConfig
+    assert.equal(ownerConfig.destinations.find((d) => d.id === verifierOnlyId)!.lastError, 'HTTP 502 verifier')
+    assert.notEqual(ownerConfig.destinations.find((d) => d.id === verifierOnlyId)!.lastSentAt, null)
+    assert.equal(ownerConfig.destinations.find((d) => d.id === destId)!.lastError, 'HTTP 500 verifier')
+
+    const adminVerifierOnly = adminConfig.destinations.find((d) => d.id === verifierOnlyId)!
+    assert.deepEqual([adminVerifierOnly.lastSentAt, adminVerifierOnly.lastError], [null, null], 'verifier-only destination leaks no send time or error')
+    const adminMixed = adminConfig.destinations.find((d) => d.id === destId)!
+    assert.notEqual(adminMixed.lastSentAt, null, 'ordinary balance delivery timestamp stays visible on mixed destination')
+    assert.equal(adminMixed.lastError, null, 'later verifier transport error is hidden on mixed destination')
+
     const ownerLog = (await call(server.port, 'GET', `${base}/deliveries`, { who: 'owner' })).body as AlertDelivery[]
     const adminLog = (await call(server.port, 'GET', `${base}/deliveries`, { who: 'wsAdmin' })).body as AlertDelivery[]
     assert.equal(ownerLog.length, 100)
@@ -215,6 +238,7 @@ test('host verifier alerts and status are restricted to org admins in the defaul
     const regularId = (regular.body as AlertDestinationCreated).destination.id
     assert.equal((await call(server.port, 'PATCH', `${base}/destinations/${regularId}`, { who: 'wsAdmin', body: { events: ['balance', 'verifier'] } })).status, 403)
     assert.equal((await call(server.port, 'DELETE', `${base}/destinations/${regularId}`, { who: 'wsAdmin' })).status, 200)
+    assert.equal((await call(server.port, 'DELETE', `${base}/destinations/${verifierOnlyId}`, { who: 'owner' })).status, 200)
     assert.equal((await call(server.port, 'DELETE', `${base}/destinations/${destId}`, { who: 'owner' })).status, 200)
   } finally {
     verifier = savedVerifier

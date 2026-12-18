@@ -6,7 +6,7 @@
 import { join } from 'node:path'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
 import { ANTSEED_BUYER_FAULT_ERROR_CODE } from '@antseed/node'
-import { ReceiptWaitTimeoutError } from '@antseed/node/payments'
+import { ReceiptWaitTimeoutError, serviceHash } from '@antseed/node/payments'
 import { redactUrlsIn } from '../proxy/chain-rpc.js'
 import { acquirePidFileLock, isPidFileLockHeld, LockHeldError, readJsonIfExists, writeJsonAtomic, type FileLock } from './atomic-files.js'
 import { readVerifierRunManifest, readVerifierStatus, writeVerifierStatus, type VerifierStatusV1 } from './audit-artifacts.js'
@@ -27,6 +27,8 @@ export interface WatchHealth {
   /** Last meaningful audit/build progress during an active tick; reset when a new tick starts. */
   lastProgressAt?: number | null
   tickCount: number
+  /** Checksummed auditor address this watch session monitors when explicitly selected (`--auditor` or `--keystore`). */
+  auditor?: string
   /** `--once`: its process is gone between ticks on purpose. */
   once?: true
 }
@@ -162,23 +164,47 @@ export function createWatchProgressReporter(evidenceDir: string, minIntervalMs =
   }
 }
 
-/** Merges the sections `change` returns into the snapshot, or skips writing when `change` returns null. Never throws. */
-export async function updateVerifierHealth(
-  evidenceDir: string, change: (current: VerifierHealthV1) => Partial<Omit<VerifierHealthV1, 'version' | 'updatedAt'>> | null, now = Date.now(),
-): Promise<void> {
+async function writeVerifierHealthUpdate(
+  evidenceDir: string,
+  change: (current: VerifierHealthV1) => Partial<Omit<VerifierHealthV1, 'version' | 'updatedAt'>> | null,
+  now = Date.now(),
+): Promise<boolean> {
   try {
     const lock = await lockHealth(evidenceDir)
     try {
       const current = await readVerifierHealth(evidenceDir) ?? { version: 1, updatedAt: now }
       const patch = change(current)
-      if (patch === null) return
+      if (patch === null) return true
       await writeJsonAtomic(verifierHealthPath(evidenceDir), { ...current, ...patch, version: 1, updatedAt: now })
+      return true
     } finally {
       await lock?.release()
     }
   } catch {
     // The snapshot only feeds alerts.
+    return false
   }
+}
+
+/** Merges the sections `change` returns into the snapshot, or skips writing when `change` returns null. Never throws. */
+export async function updateVerifierHealth(
+  evidenceDir: string, change: (current: VerifierHealthV1) => Partial<Omit<VerifierHealthV1, 'version' | 'updatedAt'>> | null, now = Date.now(),
+): Promise<void> {
+  await writeVerifierHealthUpdate(evidenceDir, change, now)
+}
+
+/**
+ * Durably persists a newly discovered expired-epoch notice into `health.json` before marking the
+ * epoch reported on disk, so an interrupted submit cannot drop the gateway alert.
+ */
+export async function recordUnsentPreviousEpoch(
+  evidenceDir: string,
+  notice: NonNullable<SubmitHealth['unsentPreviousEpoch']>,
+  now = Date.now(),
+): Promise<boolean> {
+  return writeVerifierHealthUpdate(evidenceDir, (current) => ({
+    submit: { ...(current.submit ?? IDLE_SUBMIT), unsentPreviousEpoch: notice },
+  }), now)
 }
 
 const PROBE_BANK_UNUSABLE = /the probe bank for epoch (\d+) can't be used \(.*\);\s*move .+ aside and run again to build a new one/gi
@@ -223,15 +249,23 @@ export class ChainUnreadableError extends Error {
 
 /** Seconds left to answer the most urgent confirmation this auditor can run, or null when none waits. */
 export function minConfirmationDeadlineSeconds(
-  pending: ReadonlyArray<{ mine: boolean; model: string; agentId: bigint; turnEndsAt: number | null }>,
-  targets: ReadonlyMap<string, ReadonlyMap<string, unknown>>,
+  pending: ReadonlyArray<{ mine: boolean; model: string; agentId: bigint; serviceHash?: string; turnEndsAt: number | null }>,
+  targets: ReadonlyMap<string, ReadonlyMap<string, { service?: string }>>,
   epochEndsAt: number,
   nowSec: number,
 ): number | null {
-  const deadlines = pending
-    .filter((entry) => entry.mine && targets.get(entry.model)?.has(entry.agentId.toString()))
-    .map((entry) => Math.min(entry.turnEndsAt ?? Infinity, epochEndsAt) - nowSec)
-  return deadlines.length > 0 ? Math.min(...deadlines) : null
+  let earliest: number | null = null
+  for (const entry of pending) {
+    if (!entry.mine) continue
+    const target = targets.get(entry.model)?.get(entry.agentId.toString())
+    if (!target) continue
+    if (target.service !== undefined) {
+      if (!entry.serviceHash || entry.serviceHash.toLowerCase() !== serviceHash(target.service).toLowerCase()) continue
+    }
+    const remaining = Math.min(entry.turnEndsAt ?? Infinity, epochEndsAt) - nowSec
+    if (earliest === null || remaining < earliest) earliest = remaining
+  }
+  return earliest
 }
 
 /** Records the current epoch; what is known about its submissions and confirmations is kept within the epoch. */

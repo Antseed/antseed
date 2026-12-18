@@ -8,6 +8,7 @@ import {
   verifierAttention, verifierStatusText,
 } from './alerts'
 import { ALERTS_VERIFIER_POLL_MS, ALERTS_VERIFIER_REDISCOVER_MS, alertsConfigQueryOptions, alertsRefetchInterval } from './queries'
+import { loginPathFor, parseLocation, safeReturnPath } from './router'
 
 describe('alert settings form', () => {
   it('shows saved USD amounts without trailing zeros and sends them back as typed', () => {
@@ -88,6 +89,12 @@ describe('verifier alerts', () => {
     expect(alertsRefetchInterval(undefined, new ConsoleApiError(401, 'unauthorized', 'sign in'))).toBe(false)
     expect(alertsRefetchInterval(undefined, new ConsoleApiError(403, 'forbidden', 'no access'))).toBe(false)
     expect(alertsRefetchInterval(undefined, new ConsoleApiError(404, 'not_found', 'missing'))).toBe(false)
+    // A 401/403/404 stops polling even when cached availability data exists from an earlier poll.
+    expect(alertsRefetchInterval({ verifierAvailable: true }, new ConsoleApiError(401, 'unauthorized', 'expired'))).toBe(false)
+    expect(alertsRefetchInterval({ verifierAvailable: true }, new ConsoleApiError(403, 'forbidden', 'revoked'))).toBe(false)
+    expect(alertsRefetchInterval({ verifierAvailable: false }, new ConsoleApiError(404, 'not_found', 'gone'))).toBe(false)
+    // Transient 5xx after a cached response keeps polling at the cached interval.
+    expect(alertsRefetchInterval({ verifierAvailable: true }, new ConsoleApiError(502, 'bad_gateway', 'busy'))).toBe(ALERTS_VERIFIER_POLL_MS)
     // A successful legacy response never starts polling even if a later error happens.
     expect(alertsRefetchInterval({}, new Error('later error'))).toBe(false)
 
@@ -173,6 +180,28 @@ describe('verifier alerts', () => {
       } finally {
         unsubForbidden()
       }
+
+      // A successful fetch followed by a 403 permission loss stops polling despite cached verifierAvailable data.
+      let revokedCalls = 0
+      const revokedFetch = vi.fn(async () => {
+        revokedCalls += 1
+        if (revokedCalls === 1) return { ...base, verifierAvailable: true, verifier }
+        throw new ConsoleApiError(403, 'forbidden', 'access revoked')
+      })
+      const revokedObserver = new QueryObserver(client, alertsConfigQueryOptions('ws_revoked', true, revokedFetch))
+      const unsubRevoked = revokedObserver.subscribe(() => undefined)
+      try {
+        await vi.advanceTimersByTimeAsync(0)
+        expect(revokedFetch).toHaveBeenCalledTimes(1)
+        expect(revokedObserver.getCurrentResult().data?.verifierAvailable).toBe(true)
+        await vi.advanceTimersByTimeAsync(ALERTS_VERIFIER_POLL_MS)
+        expect(revokedFetch).toHaveBeenCalledTimes(2)
+        expect(revokedObserver.getCurrentResult().data?.verifierAvailable).toBe(true)
+        await vi.advanceTimersByTimeAsync(ALERTS_VERIFIER_REDISCOVER_MS * 2)
+        expect(revokedFetch).toHaveBeenCalledTimes(2)
+      } finally {
+        unsubRevoked()
+      }
     } finally {
       client.clear()
       environmentManager.setIsServer(() => wasServer)
@@ -188,16 +217,36 @@ describe('verifier alerts', () => {
     expect(verifierAttention({ verifierAvailable: true, verifier: { ...verifier, issues: [issue('a'), issue('b')] } })).toBe('Verifier: 2 issues')
   })
 
-  it('honors a requested workspace from an alert link even when another workspace was remembered', () => {
+  it('preserves a verifier notification link and requested workspace through sign-in while blocking unsafe redirects', () => {
     const me = {
       workspaces: [
         { workspace: { id: 'ws_default', name: 'Default', isDefault: true }, role: 'admin' },
         { workspace: { id: 'ws_team', name: 'Team', isDefault: false }, role: 'admin' },
       ],
     } as Me
-    expect(pickWorkspace(me, 'ws_team')?.id).toBe('ws_team')
-    expect(pickWorkspace(me, 'ws_team', 'ws_default')?.id).toBe('ws_default')
-    // An inaccessible or unknown workspace param falls back to the remembered workspace.
+    // Signed-out visitor opens an alert link while another workspace was remembered.
+    const opened = parseLocation('/console/alerts', '?workspace=ws_default')
+    const loginPath = loginPathFor(opened)
+    expect(loginPath).toBe('login?next=alerts%3Fworkspace%3Dws_default')
+
+    // After sign-in, LoginPage restores the validated return path and MemberConsole switches to Default.
+    const loginLocation = parseLocation(`/console/${loginPath.split('?')[0]}`, `?${loginPath.split('?')[1]}`)
+    const restored = safeReturnPath(loginLocation.query.get('next'))
+    expect(restored).toBe('alerts?workspace=ws_default')
+    const [restoredPage, restoredSearch] = restored!.split('?')
+    const afterLogin = parseLocation(`/console/${restoredPage}`, `?${restoredSearch}`)
+    expect(afterLogin.page).toBe('alerts')
+    expect(pickWorkspace(me, 'ws_team', afterLogin.query.get('workspace'))?.id).toBe('ws_default')
+
+    // An inaccessible workspace falls back to the remembered one.
     expect(pickWorkspace(me, 'ws_team', 'ws_other')?.id).toBe('ws_team')
+
+    // External URLs, protocol-relative paths, traversals and auth pages are rejected.
+    expect(safeReturnPath('https://evil.example/alerts')).toBeNull()
+    expect(safeReturnPath('//evil.example/alerts')).toBeNull()
+    expect(safeReturnPath('javascript:alert(1)')).toBeNull()
+    expect(safeReturnPath('alerts/../settings')).toBeNull()
+    expect(safeReturnPath('login?next=alerts')).toBeNull()
+    expect(safeReturnPath('\\evil')).toBeNull()
   })
 })

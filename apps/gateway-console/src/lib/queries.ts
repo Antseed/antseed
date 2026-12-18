@@ -207,12 +207,10 @@ export function alertsRefetchInterval(
   data: Pick<AlertsConfig, 'verifierAvailable'> | undefined,
   error?: unknown,
 ): number | false {
+  if (isApiError(error) && (error.status === 401 || error.status === 403 || error.status === 404)) return false
   if (data?.verifierAvailable === true) return ALERTS_VERIFIER_POLL_MS
   if (data?.verifierAvailable === false) return ALERTS_VERIFIER_REDISCOVER_MS
-  if (data === undefined && error) {
-    if (isApiError(error) && (error.status === 401 || error.status === 403 || error.status === 404)) return false
-    return ALERTS_VERIFIER_REDISCOVER_MS
-  }
+  if (data === undefined && error) return ALERTS_VERIFIER_REDISCOVER_MS
   return false
 }
 

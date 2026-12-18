@@ -8,7 +8,7 @@ import { SellerShell } from '../components/SellerShell'
 import { ErrorAlert, LoadingRows } from '../components/ui'
 import { canOpen, isSellerPage, movedPagePath, viewerFor, type PageId, NAV_ITEMS } from '../lib/nav'
 import { useMe } from '../lib/queries'
-import { navigate, parseLocation, useLocation } from '../lib/router'
+import { loginPathFor, navigate, parseLocation, rememberReturnPath, returnPathFromLocation, takeReturnPath, useLocation } from '../lib/router'
 import { EnrollPage, LoginPage } from '../pages/Auth'
 import { ConsoleContext, pickWorkspace, rememberedWorkspace, rememberWorkspace, type ConsoleContextValue } from './context'
 
@@ -89,6 +89,12 @@ function MemberConsole({ me, page }: { me: Me; page: string }) {
   useEffect(() => {
     if (moved) navigate(moved, { replace: true })
   }, [moved])
+  // Restore a saved post-login destination when an OIDC redirect lands back on bare `/console`.
+  useEffect(() => {
+    if (location.page !== '') return
+    const saved = takeReturnPath()
+    if (saved) navigate(saved, { replace: true })
+  }, [location.page])
   useEffect(() => {
     if (!requestedWorkspace) return
     if (me.workspaces.some((entry) => entry.workspace.id === requestedWorkspace)) {
@@ -175,10 +181,13 @@ function SessionGate({ page }: { page: string }) {
   const me = useMe(sellerLinkToken === null || !sellerSession.isPending)
   // The seller dashboard has no sign-in page: its session comes from the link the CLI printed.
   const sellerLink = isApiError(me.error, 'seller_link_required')
+  const location = useLocation()
   const unauthorized = isApiError(me.error) && me.error.status === 401 && !sellerLink
   useEffect(() => {
-    if (unauthorized) navigate('login', { replace: true })
-  }, [unauthorized])
+    if (!unauthorized) return
+    rememberReturnPath(returnPathFromLocation(location))
+    navigate(loginPathFor(location), { replace: true })
+  }, [unauthorized, location])
 
   if ((sellerLinkToken !== null && sellerSession.isPending) || me.isLoading || unauthorized) return <div className="gc-centered"><LoadingRows rows={3} /></div>
   if (sellerLink) {

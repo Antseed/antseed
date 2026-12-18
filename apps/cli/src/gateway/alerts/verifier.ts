@@ -103,115 +103,132 @@ function duration(seconds: number): string {
   return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`
 }
 
+interface VerifierCheckHelpers {
+  add: (issue: Omit<VerifierIssue, 'incident'> & { incident?: string }) => void
+  over: (type: VerifierRecoveryType, ...incidents: string[]) => void
+  supersede: (incident: string) => void
+}
+
+function checkWatch(watch: WatchHealth, watchAlive: boolean, now: number, { add, over }: VerifierCheckHelpers): void {
+  if (watch.once) return
+  const reason = stoppedReason(watch, watchAlive, now)
+  if (reason) {
+    add({
+      type: 'verifier.stopped', severity: 'critical', title: 'Verifier stopped',
+      message: `${reason} ${watchAlive ? 'Restart antseed verifier watch.' : 'Start antseed verifier watch again.'}`,
+      data: { last_tick_at: watch.lastTickFinishedAt === null ? null : new Date(watch.lastTickFinishedAt).toISOString() },
+    })
+  } else over('verifier.running', 'verifier.stopped')
+}
+
+function checkRun(run: NonNullable<VerifierHealthV1['run']>, { add, over }: VerifierCheckHelpers): void {
+  const reason = sentence(run.message ?? 'The verifier recorded no reason')
+  if (run.kind === 'deposit_shortfall') {
+    add({
+      type: 'verifier.deposit_shortfall', severity: 'critical', title: 'Verifier buyer needs USDC',
+      message: `Audits stopped for lack of buyer deposits: ${reason}`, data: { reason: run.message },
+    })
+  } else if (run.ok) over('verifier.deposit_ok', 'verifier.deposit_shortfall')
+  if (run.kind === 'failed' || (run.kind === 'rpc_error' && run.consecutiveRpcErrors >= 2)) {
+    add({
+      type: 'verifier.run_failed', severity: 'critical',
+      title: run.failedModels.length > 0 ? `Verifier could not audit ${run.failedModels.length} model${run.failedModels.length === 1 ? '' : 's'}` : 'Verifier run failed',
+      message: reason, data: { reason: run.message, failed_models: run.failedModels },
+    })
+  } else if (run.ok) over('verifier.run_ok', 'verifier.run_failed')
+}
+
+function checkGas(submit: NonNullable<VerifierHealthV1['submit']>, { add, over, supersede }: VerifierCheckHelpers): void {
+  const balance = /^\d+$/.test(submit.ethBalanceWei ?? '') ? BigInt(submit.ethBalanceWei!) : null
+  const usesBuyerIdentity = submit.usesBuyerIdentity === true
+  const auditorAddress = usesBuyerIdentity ? null : submit.auditorAddress
+  const gasData = { auditor_address: auditorAddress, eth_balance: balance === null ? null : formatEther(balance) }
+  const wallet = auditorAddress ? `the auditor wallet ${auditorAddress}` : 'the auditor wallet'
+  const separateSignerAdvice = usesBuyerIdentity
+    ? 'Configure a separate approved auditor keystore (verifier.keystore) and fund that wallet with ETH on Base instead of sending funds to the buyer signing wallet.'
+    : null
+  const gasOutActive = submit.kind === 'gas_out' || (submit.gasOut !== undefined && submit.gasOut !== null)
+  const freshBalance = submit.ethBalanceAt === undefined || submit.ethBalanceAt === submit.at
+  if (gasOutActive) {
+    add({
+      type: 'verifier.gas_out', severity: 'critical', title: 'Auditor wallet is out of ETH',
+      message: separateSignerAdvice
+        ? `A submit failed because it cannot pay for gas. ${separateSignerAdvice}`
+        : `A submit failed because it cannot pay for gas. Send ETH on Base to ${wallet}.`,
+      data: gasData,
+    })
+    supersede('verifier.gas_low')
+  } else if (balance !== null && balance < LOW_GAS_WEI) {
+    add({
+      type: 'verifier.gas_low', severity: 'warning', title: 'Auditor wallet is low on ETH',
+      message: separateSignerAdvice
+        ? `${formatEther(balance)} ETH left, below ${formatEther(LOW_GAS_WEI)} ETH. ${separateSignerAdvice}`
+        : `${formatEther(balance)} ETH left, below ${formatEther(LOW_GAS_WEI)} ETH. Send ETH on Base to ${wallet} so results can still be submitted.`,
+      data: gasData,
+    })
+    supersede('verifier.gas_out')
+  } else if (balance !== null && (freshBalance || submit.ok)) {
+    over('verifier.gas_ok', 'verifier.gas_low', 'verifier.gas_out')
+  }
+}
+
+function checkSubmit(submit: NonNullable<VerifierHealthV1['submit']>, helpers: VerifierCheckHelpers): void {
+  checkGas(submit, helpers)
+  const { add, over } = helpers
+  const reason = sentence(submit.message ?? 'The verifier recorded no reason')
+  if (submit.kind === 'failed' || (submit.kind === 'stuck_tx' && submit.consecutiveStuckTicks >= 2)
+    || (submit.kind === 'rpc_error' && submit.consecutiveRpcErrors >= 2)) {
+    add({
+      type: 'verifier.submit_failed', severity: 'critical',
+      title: submit.kind === 'stuck_tx' ? 'Verifier transaction is stuck' : 'Verifier submit failed',
+      message: reason.charAt(0).toUpperCase() + reason.slice(1), data: { reason: submit.message, pending_tx_count: submit.pendingTxCount },
+    })
+  } else if (submit.ok) over('verifier.submit_ok', 'verifier.submit_failed')
+
+  const lost = submit.unsentPreviousEpoch
+  if (lost) {
+    add({
+      type: 'verifier.submit_failed', incident: `${VERIFIER_EPOCH_UNSENT}${lost.epoch}`, severity: 'critical',
+      title: `Verifier results of epoch ${lost.epoch} were not all submitted`,
+      message: `The epoch ended first, so they may be lost: ${sentence(lost.summary)} Keep antseed verifier watch running through the end of an epoch.`,
+      data: { reason: lost.summary, unsent_epoch: lost.epoch },
+    })
+  }
+}
+
+function checkDeadlines(epoch: NonNullable<VerifierHealthV1['epoch']>, now: number, { add, over }: VerifierCheckHelpers): void {
+  const untilEnd = epoch.endsAt - Math.floor(now / 1_000)
+  const unsubmitted = untilEnd > 0 && untilEnd <= EPOCH_END_WARNING_SECONDS ? epoch.unsubmittedModels : []
+  const confirmation = epoch.minConfirmationRemainingSec === null ? 0
+    : epoch.minConfirmationRemainingSec - Math.floor((now - (epoch.confirmationCheckedAt ?? now)) / 1_000)
+  const confirming = untilEnd > 0 && confirmation > 0 && confirmation <= CONFIRMATION_WARNING_SECONDS
+  if (unsubmitted.length > 0 || confirming) {
+    add({
+      type: 'verifier.deadline_risk', severity: 'warning', title: 'Verifier deadline is close',
+      message: [
+        unsubmitted.length > 0 ? `Epoch ${epoch.epoch} ends in ${duration(untilEnd)} and ${unsubmitted.length} model(s) are not submitted: ${unsubmitted.join(', ')}.` : '',
+        confirming ? `A DIFF waits for this auditor’s confirmation, due in ${duration(confirmation)}.` : '',
+      ].filter(Boolean).join(' '),
+      data: {
+        epoch: epoch.epoch, epoch_ends_at: new Date(epoch.endsAt * 1_000).toISOString(), unsubmitted_models: unsubmitted,
+        confirmation_remaining_seconds: confirming ? confirmation : null,
+      },
+    })
+  } else over('verifier.deadline_ok', 'verifier.deadline_risk')
+}
+
 export function checkVerifier({ health, watchAlive }: VerifierSnapshot, now: number): VerifierCheck {
   const check: VerifierCheck = { issues: [], superseded: [], recovered: [] }
   if (!health) return check
-  const { watch, epoch, run, submit } = health
-  const add = (issue: Omit<VerifierIssue, 'incident'> & { incident?: string }) => check.issues.push({ incident: issue.type, ...issue })
-  const over = (type: VerifierRecoveryType, ...incidents: string[]) => check.recovered.push({ type, incidents })
-
-  if (watch && !watch.once) {
-    const reason = stoppedReason(watch, watchAlive, now)
-    if (reason) {
-      add({
-        type: 'verifier.stopped', severity: 'critical', title: 'Verifier stopped',
-        message: `${reason} ${watchAlive ? 'Restart antseed verifier watch.' : 'Start antseed verifier watch again.'}`,
-        data: { last_tick_at: watch.lastTickFinishedAt === null ? null : new Date(watch.lastTickFinishedAt).toISOString() },
-      })
-    } else over('verifier.running', 'verifier.stopped')
+  const helpers: VerifierCheckHelpers = {
+    add: (issue) => check.issues.push({ incident: issue.type, ...issue }),
+    over: (type, ...incidents) => check.recovered.push({ type, incidents }),
+    supersede: (incident) => check.superseded.push(incident),
   }
-
-  if (run) {
-    const reason = sentence(run.message ?? 'The verifier recorded no reason')
-    if (run.kind === 'deposit_shortfall') {
-      add({
-        type: 'verifier.deposit_shortfall', severity: 'critical', title: 'Verifier buyer needs USDC',
-        message: `Audits stopped for lack of buyer deposits: ${reason}`, data: { reason: run.message },
-      })
-    } else if (run.ok) over('verifier.deposit_ok', 'verifier.deposit_shortfall')
-    if (run.kind === 'failed' || (run.kind === 'rpc_error' && run.consecutiveRpcErrors >= 2)) {
-      add({
-        type: 'verifier.run_failed', severity: 'critical',
-        title: run.failedModels.length > 0 ? `Verifier could not audit ${run.failedModels.length} model${run.failedModels.length === 1 ? '' : 's'}` : 'Verifier run failed',
-        message: reason, data: { reason: run.message, failed_models: run.failedModels },
-      })
-    } else if (run.ok) over('verifier.run_ok', 'verifier.run_failed')
-  }
-
-  if (submit) {
-    const reason = sentence(submit.message ?? 'The verifier recorded no reason')
-    const balance = /^\d+$/.test(submit.ethBalanceWei ?? '') ? BigInt(submit.ethBalanceWei!) : null
-    const usesBuyerIdentity = submit.usesBuyerIdentity === true
-    const auditorAddress = usesBuyerIdentity ? null : submit.auditorAddress
-    const gasData = { auditor_address: auditorAddress, eth_balance: balance === null ? null : formatEther(balance) }
-    const wallet = auditorAddress ? `the auditor wallet ${auditorAddress}` : 'the auditor wallet'
-    const separateSignerAdvice = usesBuyerIdentity
-      ? 'Configure a separate approved auditor keystore (verifier.keystore) and fund that wallet with ETH on Base instead of sending funds to the buyer signing wallet.'
-      : null
-    const gasOutActive = submit.kind === 'gas_out' || (submit.gasOut !== undefined && submit.gasOut !== null)
-    const freshBalance = submit.ethBalanceAt === undefined || submit.ethBalanceAt === submit.at
-    if (gasOutActive) {
-      add({
-        type: 'verifier.gas_out', severity: 'critical', title: 'Auditor wallet is out of ETH',
-        message: separateSignerAdvice
-          ? `A submit failed because it cannot pay for gas. ${separateSignerAdvice}`
-          : `A submit failed because it cannot pay for gas. Send ETH on Base to ${wallet}.`,
-        data: gasData,
-      })
-      check.superseded.push('verifier.gas_low')
-    } else if (balance !== null && balance < LOW_GAS_WEI) {
-      add({
-        type: 'verifier.gas_low', severity: 'warning', title: 'Auditor wallet is low on ETH',
-        message: separateSignerAdvice
-          ? `${formatEther(balance)} ETH left, below ${formatEther(LOW_GAS_WEI)} ETH. ${separateSignerAdvice}`
-          : `${formatEther(balance)} ETH left, below ${formatEther(LOW_GAS_WEI)} ETH. Send ETH on Base to ${wallet} so results can still be submitted.`,
-        data: gasData,
-      })
-      check.superseded.push('verifier.gas_out')
-    } else if (balance !== null && (freshBalance || submit.ok)) {
-      over('verifier.gas_ok', 'verifier.gas_low', 'verifier.gas_out')
-    }
-
-    if (submit.kind === 'failed' || (submit.kind === 'stuck_tx' && submit.consecutiveStuckTicks >= 2)
-      || (submit.kind === 'rpc_error' && submit.consecutiveRpcErrors >= 2)) {
-      add({
-        type: 'verifier.submit_failed', severity: 'critical',
-        title: submit.kind === 'stuck_tx' ? 'Verifier transaction is stuck' : 'Verifier submit failed',
-        message: reason.charAt(0).toUpperCase() + reason.slice(1), data: { reason: submit.message, pending_tx_count: submit.pendingTxCount },
-      })
-    } else if (submit.ok) over('verifier.submit_ok', 'verifier.submit_failed')
-
-    const lost = submit.unsentPreviousEpoch
-    if (lost) {
-      add({
-        type: 'verifier.submit_failed', incident: `${VERIFIER_EPOCH_UNSENT}${lost.epoch}`, severity: 'critical',
-        title: `Verifier results of epoch ${lost.epoch} were not all submitted`,
-        message: `The epoch ended first, so they may be lost: ${sentence(lost.summary)} Keep antseed verifier watch running through the end of an epoch.`,
-        data: { reason: lost.summary, unsent_epoch: lost.epoch },
-      })
-    }
-  }
-
-  if (epoch) {
-    const untilEnd = epoch.endsAt - Math.floor(now / 1_000)
-    const unsubmitted = untilEnd > 0 && untilEnd <= EPOCH_END_WARNING_SECONDS ? epoch.unsubmittedModels : []
-    const confirmation = epoch.minConfirmationRemainingSec === null ? 0
-      : epoch.minConfirmationRemainingSec - Math.floor((now - (epoch.confirmationCheckedAt ?? now)) / 1_000)
-    const confirming = untilEnd > 0 && confirmation > 0 && confirmation <= CONFIRMATION_WARNING_SECONDS
-    if (unsubmitted.length > 0 || confirming) {
-      add({
-        type: 'verifier.deadline_risk', severity: 'warning', title: 'Verifier deadline is close',
-        message: [
-          unsubmitted.length > 0 ? `Epoch ${epoch.epoch} ends in ${duration(untilEnd)} and ${unsubmitted.length} model(s) are not submitted: ${unsubmitted.join(', ')}.` : '',
-          confirming ? `A DIFF waits for this auditor’s confirmation, due in ${duration(confirmation)}.` : '',
-        ].filter(Boolean).join(' '),
-        data: {
-          epoch: epoch.epoch, epoch_ends_at: new Date(epoch.endsAt * 1_000).toISOString(), unsubmitted_models: unsubmitted,
-          confirmation_remaining_seconds: confirming ? confirmation : null,
-        },
-      })
-    } else over('verifier.deadline_ok', 'verifier.deadline_risk')
-  }
+  if (health.watch) checkWatch(health.watch, watchAlive, now, helpers)
+  if (health.run) checkRun(health.run, helpers)
+  if (health.submit) checkSubmit(health.submit, helpers)
+  if (health.epoch) checkDeadlines(health.epoch, now, helpers)
   return check
 }
 

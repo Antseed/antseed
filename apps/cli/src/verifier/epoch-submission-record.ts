@@ -1,8 +1,8 @@
-import { readdir, readFile, rm } from 'node:fs/promises'
+import { readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { readJsonIfExists, writeJsonAtomic } from './atomic-files.js'
 import { epochDirectory, type VerifierRunManifestV1 } from './audit-artifacts.js'
-import { epochRunManifests } from './epoch-overview.js'
+import { epochRunManifests, listRunManifests } from './epoch-overview.js'
 import { epochSubmissionRunId } from './epoch-plan.js'
 import { modelAuditsDirectory, type PreparedRowDecisionV1 } from './model-audit.js'
 
@@ -105,36 +105,29 @@ export async function unsentEpochRuns(evidenceDir: string, epoch: string): Promi
  */
 export async function unsentExpiredEpochs(evidenceDir: string, currentEpoch: bigint): Promise<UnsentEpochRuns[]> {
   if (currentEpoch === 0n) return []
-  const runsDir = join(evidenceDir, 'runs')
-  let names: string[]
+  let manifests: VerifierRunManifestV1[]
   try {
-    names = await readdir(runsDir)
+    manifests = await listRunManifests(evidenceDir)
   } catch {
     return []
   }
   const byEpoch = new Map<bigint, VerifierRunManifestV1[]>()
-  for (const name of names) {
-    if (!name.endsWith('.json') || name.endsWith('.summary.json')) continue
-    try {
-      const parsed = JSON.parse(await readFile(join(runsDir, name), 'utf8')) as VerifierRunManifestV1
-      if (parsed.kind !== 'antseed-verifier-run-manifest' || typeof parsed.epoch !== 'string' || !/^\d+$/.test(parsed.epoch)) continue
-      const epochValue = BigInt(parsed.epoch)
-      if (epochValue >= currentEpoch) continue
-      const list = byEpoch.get(epochValue)
-      if (list) list.push(parsed)
-      else byEpoch.set(epochValue, [parsed])
-    } catch {
-      // A manifest being written or a foreign file: ignore it.
-    }
+  for (const manifest of manifests) {
+    if (typeof manifest.epoch !== 'string' || !/^\d+$/.test(manifest.epoch)) continue
+    const epochValue = BigInt(manifest.epoch)
+    if (epochValue >= currentEpoch) continue
+    const list = byEpoch.get(epochValue)
+    if (list) list.push(manifest)
+    else byEpoch.set(epochValue, [manifest])
   }
   const ordered = [...byEpoch.entries()].sort(([left], [right]) => (left > right ? -1 : left < right ? 1 : 0))
   const results: UnsentEpochRuns[] = []
-  for (const [epochValue, manifests] of ordered) {
+  for (const [epochValue, epochManifests] of ordered) {
     const epoch = epochValue.toString()
     const record = await readJsonIfExists<SubmittedRunsV1>(recordPath(evidenceDir, epoch)).catch(() => null)
     if (record?.unsentReportedAt) continue
-    manifests.sort((left, right) => (left.completedAt ?? '').localeCompare(right.completedAt ?? ''))
-    const unsent = await reconcileEpochManifests(evidenceDir, epoch, manifests, record)
+    epochManifests.sort((left, right) => (left.completedAt ?? '').localeCompare(right.completedAt ?? ''))
+    const unsent = await reconcileEpochManifests(evidenceDir, epoch, epochManifests, record)
     if (unsent) results.push(unsent)
   }
   return results

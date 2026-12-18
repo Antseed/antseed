@@ -244,8 +244,10 @@ export function registerVerifierWatchCommand(verifier: Command): void {
       process.on('SIGINT', stop)
       process.on('SIGTERM', stop)
       const startedAt = Date.now()
+      const monitoredAuditor = auditor ? getAddress(auditor) : undefined
       const health: WatchHealth = {
         pid: process.pid, intervalMs, startedAt, lastTickStartedAt: startedAt, lastTickFinishedAt: null, tickCount: 0,
+        ...(monitoredAuditor ? { auditor: monitoredAuditor } : {}),
         ...(options.once ? { once: true } : {}),
       }
       const recordHealth = () => updateVerifierHealth(evidenceDir, () => ({ watch: health }))

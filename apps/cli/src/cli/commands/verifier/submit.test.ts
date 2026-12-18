@@ -626,12 +626,27 @@ test('warnUnsentPreviousEpoch detects and preserves missed results after skippin
       discoveredEpoch: '6',
       summary: '1 run(s) were never submitted in full',
     })
+    // Persisted immediately to health.json before marking epoch 4 reported, so a crash before submit finishes cannot drop the alert.
+    assert.deepEqual((await readVerifierHealth(dir))!.submit!.unsentPreviousEpoch, lost)
     assert.equal(await warnUnsentPreviousEpoch(dir, 6n, (line) => warnings.push(line)), null, 'reported once')
 
     await recordSubmitHealth(dir, { errors: [], epoch: { epoch: '6', endsAt: 100_000 }, unsentPreviousEpoch: lost }, 10)
     // Next tick in epoch 6 still keeps the missed-epoch notice visible to the gateway poller.
     await recordSubmitHealth(dir, { errors: [], epoch: { epoch: '6', endsAt: 100_000 }, idle: true }, 20)
     assert.deepEqual((await readVerifierHealth(dir))!.submit!.unsentPreviousEpoch, lost)
+
+    // If persisting the gateway notice fails, the epoch is NOT marked reported so the next submit retries.
+    const runB = `0x${'b'.repeat(64)}`
+    await writeFile(join(dir, 'runs', `${runB}.json`), JSON.stringify({
+      version: 1, kind: 'antseed-verifier-run-manifest', runId: runB, state: 'completed', epoch: '5', epochSource: 'onchain',
+      startedAt: '2026-10-30T10:00:00.000Z', completedAt: '2026-10-30T10:05:00.000Z', models: [], modelOrder: [],
+    }))
+    const failedPersist = await warnUnsentPreviousEpoch(dir, 6n, () => undefined, async () => false)
+    assert.equal(failedPersist?.epoch, '5')
+    const retried = await warnUnsentPreviousEpoch(dir, 6n, () => undefined)
+    assert.equal(retried?.epoch, '5', 'still unreported after a failed health write, so the next submit alerts it')
+    assert.equal((await readVerifierHealth(dir))!.submit!.unsentPreviousEpoch?.epoch, '5')
+    assert.equal(await warnUnsentPreviousEpoch(dir, 6n, () => undefined), null, 'marked reported once persisted')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

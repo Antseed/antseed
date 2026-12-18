@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
+import { serviceHash } from '@antseed/node/payments'
 import { acquirePidFileLock, LockHeldError } from './atomic-files.js'
 import { readVerifierStatus, writeVerifierRunManifest, writeVerifierStatus, type VerifierRunManifestV1, type VerifierStatusV1 } from './audit-artifacts.js'
 import {
@@ -433,14 +434,16 @@ test('gas_out stays active across unrelated errors until a fresh top-up or succe
   assert.equal((await submit()).gasOut, null)
 })
 
-test('minConfirmationDeadlineSeconds picks the soonest target deadline or null', () => {
-  const targets = new Map([['model-a', new Map([['7', {}]])]])
+test('minConfirmationDeadlineSeconds picks the soonest target deadline matching the configured service, or null', () => {
+  const targets = new Map([['model-a', new Map([['7', { service: 'model-a' }]])]])
   assert.equal(minConfirmationDeadlineSeconds([], targets, 10_000, 1_000), null)
   assert.equal(
     minConfirmationDeadlineSeconds([
-      { mine: true, model: 'model-a', agentId: 7n, turnEndsAt: 4_000 },
-      { mine: true, model: 'model-b', agentId: 8n, turnEndsAt: 2_000 },
+      { mine: true, model: 'model-a', agentId: 7n, serviceHash: serviceHash('model-a-unconfigured'), turnEndsAt: 2_000 },
+      { mine: true, model: 'model-a', agentId: 7n, serviceHash: serviceHash('model-a'), turnEndsAt: 6_000 },
+      { mine: true, model: 'model-b', agentId: 8n, serviceHash: serviceHash('model-b'), turnEndsAt: 2_000 },
     ], targets, 10_000, 1_000),
-    3_000,
+    5_000,
+    'ignores unconfigured service reports for the same model and seller',
   )
 })

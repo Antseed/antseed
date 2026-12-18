@@ -135,7 +135,7 @@ import {
   type EpochState,
 } from '../../../verifier/epoch-plan.js'
 import {
-  addModelAuditProblems, ChainUnreadableError, createWatchProgressReporter, epochHealth, isAuditorCausedUndecided, isRpcError, minConfirmationDeadlineSeconds, recordFailedRunStatus, recordRunHealth, updateVerifierHealth, verifierEvidenceDir, verifierRunLockPath,
+  addModelAuditProblems, ChainUnreadableError, createWatchProgressReporter, epochHealth, isAuditorCausedUndecided, isRpcError, minConfirmationDeadlineSeconds, readVerifierHealth, recordFailedRunStatus, recordRunHealth, updateVerifierHealth, verifierEvidenceDir, verifierRunLockPath,
   type RunAuditProblems,
 } from '../../../verifier/health.js'
 import { getGlobalOptions } from '../types.js'
@@ -762,13 +762,6 @@ export function registerVerifierRunCommand(verifier: Command): void {
 }
 
 /**
- * Runs up to `maxRounds` rounds. After a round, what is left (failed audits, close calls and
- * models whose fresh-question build failed) is retried in the next round, which re-plans every model
- * and gets another enrollment budget, so a build that ran out of requests or hit a network error
- * continues from its checkpoint. Stops early when nothing is left, a round makes no progress, or the
- * epoch is nearly over.
- */
-/**
  * Whether a run scanned pending confirmations for every configured model of the monitored auditor,
  * so its countdown may replace the shared epoch deadline in `health.json`.
  */
@@ -779,8 +772,14 @@ export function isFullConfirmationScan(input: {
   resumeRun: boolean
   confirmEnabled: boolean
   auditorFlag?: string
+  /** Auditor selected by the active `verifier watch` session, if any (`WatchHealth.auditor`). */
+  monitoredAuditor?: string | null
 }): boolean {
-  if (input.resumeRun || !input.confirmEnabled || Boolean(input.auditorFlag?.trim())) return false
+  if (input.resumeRun || !input.confirmEnabled) return false
+  const explicitAuditor = input.auditorFlag?.trim()
+  if (explicitAuditor) {
+    if (!input.monitoredAuditor || explicitAuditor.toLowerCase() !== input.monitoredAuditor.toLowerCase()) return false
+  }
   if (input.assigned) return true
   const scanned = new Set(input.scannedModels.map((model) => model.toLowerCase()))
   return input.configuredModels.every((model) => scanned.has(model.toLowerCase()))
@@ -795,6 +794,13 @@ export function runCommandExitCode(last: Pick<VerifierRoundOutcome, 'enrollmentF
   return (last?.enrollmentFailures?.size ?? 0) > 0 || last?.failed ? 1 : 0
 }
 
+/**
+ * Runs up to `maxRounds` rounds. After a round, what is left (failed audits, close calls and
+ * models whose fresh-question build failed) is retried in the next round, which re-plans every model
+ * and gets another enrollment budget, so a build that ran out of requests or hit a network error
+ * continues from its checkpoint. Stops early when nothing is left, a round makes no progress, or the
+ * epoch is nearly over.
+ */
 export async function runVerifierRounds(
   maxRounds: number,
   runRound: (round: number) => Promise<VerifierRoundOutcome>,
@@ -1043,6 +1049,7 @@ export async function runVerifierRound(
           models: confirmationModels,
         })
       const confirmationCheckedAt = Date.now()
+      const monitoredAuditor = options.auditor?.trim() ? (await readVerifierHealth(evidenceDir))?.watch?.auditor ?? null : null
       const fullConfirmationScan = isFullConfirmationScan({
         assigned: Boolean(assignedModels),
         configuredModels,
@@ -1050,6 +1057,7 @@ export async function runVerifierRound(
         resumeRun: Boolean(requestedResumeManifest),
         confirmEnabled: options.confirm !== false,
         auditorFlag: options.auditor,
+        monitoredAuditor,
       })
       if (epochWindow.source === 'onchain') {
         await updateVerifierHealth(evidenceDir, (current) => ({

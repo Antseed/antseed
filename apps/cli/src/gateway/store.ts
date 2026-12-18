@@ -2729,6 +2729,50 @@ export class GatewayStore {
     }))
   }
 
+  /**
+   * Non-verifier last-delivery status per destination in `workspaceId` (matching `markAlertDestination`
+   * semantics), plus the set of destination IDs that have recorded verifier deliveries. Used so callers
+   * without verifier access never see verifier delivery timestamps or errors in destination views.
+   */
+  alertDestinationNonVerifierStatus(workspaceId: string): {
+    statuses: Map<string, { lastSentAt: number | null; lastError: string | null }>
+    verifierDestinationIds: Set<string>
+  } {
+    const statuses = new Map<string, { lastSentAt: number | null; lastError: string | null }>()
+    const latestSuccess = this._stmt(`
+      SELECT destination_id, MAX(at) AS last_sent_at
+      FROM alert_deliveries
+      WHERE workspace_id = ? AND event_type NOT LIKE 'verifier.%' AND ok = 1
+      GROUP BY destination_id
+    `).all(workspaceId) as Array<{ destination_id: string; last_sent_at: number | null }>
+    for (const row of latestSuccess) {
+      statuses.set(row.destination_id, { lastSentAt: row.last_sent_at, lastError: null })
+    }
+    const latestAttempt = this._stmt(`
+      SELECT d.destination_id, d.ok, d.error
+      FROM alert_deliveries d
+      JOIN (
+        SELECT destination_id, MAX(id) AS max_id
+        FROM alert_deliveries
+        WHERE workspace_id = ? AND event_type NOT LIKE 'verifier.%'
+        GROUP BY destination_id
+      ) latest ON d.id = latest.max_id
+    `).all(workspaceId) as Array<{ destination_id: string; ok: number; error: string | null }>
+    for (const row of latestAttempt) {
+      const current = statuses.get(row.destination_id) ?? { lastSentAt: null, lastError: null }
+      statuses.set(row.destination_id, { lastSentAt: current.lastSentAt, lastError: row.ok === 1 ? null : row.error })
+    }
+    const verifierRows = this._stmt(`
+      SELECT DISTINCT destination_id
+      FROM alert_deliveries
+      WHERE workspace_id = ? AND event_type LIKE 'verifier.%'
+    `).all(workspaceId) as Array<{ destination_id: string }>
+    return {
+      statuses,
+      verifierDestinationIds: new Set(verifierRows.map((row) => row.destination_id)),
+    }
+  }
+
   // ── Settings ────────────────────────────────────────────────────────────
 
   /**
