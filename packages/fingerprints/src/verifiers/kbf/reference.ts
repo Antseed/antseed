@@ -8,6 +8,7 @@ import {
 import { getKbfPromptVariant, kbfPromptVariantsHash } from './prompts.js';
 import { matchesTolerance, scoreKbfAnswer } from './scoring.js';
 import { binomialOneSidedPValue, clopperPearsonUpper } from './stats.js';
+import { CHAT_THINKING_STRATEGIES } from './thinking-strategies.js';
 
 /**
  * Version 2: query profiles pin the prompt variant set (`promptVariantsHash`)
@@ -83,20 +84,15 @@ const REFERENCE_REASONING_STRATEGIES = [
   'prefill',
   'bare',
   'bare-expanded',
-  'chat-reasoning-effort-none',
-  'chat-reasoning-effort-minimal',
-  'chat-reasoning-effort-low',
+  ...CHAT_THINKING_STRATEGIES,
 ] as const;
 
 /**
- * How hidden reasoning ("thinking") was suppressed. New references discover it
- * like the KBF reference code: each strategy is tried in order on a fixed test
- * batch and the first one that yields at least 5/10 parseable answers with zero
- * reasoning tokens is kept (`bare` may think). `bare-expanded` means nothing
- * suppressed thinking, so requests get a much larger token budget instead.
- * `reasoning-effort-minimum-supported` is only found in older references.
- * `reasoning-effort-low` is never a reference's: a seller is sent it only as the nearest equivalent of a reference's
- * `reasoning-effort-minimal` it refuses (`THINKING_REFERENCE_EQUIVALENTS`).
+ * How hidden reasoning ("thinking") was suppressed on the reference endpoint. A reference can
+ * record a strategy chosen by endpoint discovery or a fixed level from `THINKING_TABLE_RULE`,
+ * including `reasoning-effort-low` and `chat-reasoning-effort-low`. `bare-expanded` records an
+ * increased token budget when thinking could not be suppressed;
+ * `reasoning-effort-minimum-supported` is retained for older references.
  */
 export type ReferenceReasoningStrategy = (typeof REFERENCE_REASONING_STRATEGIES)[number];
 

@@ -248,38 +248,36 @@ describe('validateKbfReferenceV1', () => {
     expect(() => validateKbfReferenceV1(unsupported)).toThrow(/unsupported reasoning strategy/);
   });
 
-  it('accepts chat-reasoning-effort strategies in referenceEndpointRequest and legacy queryProfile while rejecting unknown ones', () => {
-    const chatStrategies: Array<{ strategy: ReferenceReasoningStrategy; effort: string }> = [
-      { strategy: 'chat-reasoning-effort-none', effort: 'none' },
-      { strategy: 'chat-reasoning-effort-minimal', effort: 'minimal' },
-      { strategy: 'chat-reasoning-effort-low', effort: 'low' },
-    ];
+  it.each<{ strategy: ReferenceReasoningStrategy; effort: string }>([
+    { strategy: 'chat-reasoning-effort-none', effort: 'none' },
+    { strategy: 'chat-reasoning-effort-minimal', effort: 'minimal' },
+    { strategy: 'chat-reasoning-effort-low', effort: 'low' },
+  ])('accepts $strategy in both reference formats', ({ strategy, effort }) => {
+    expect(KBF_REFERENCE_REASONING_STRATEGIES).toContain(strategy);
+    const settings = {
+      reasoningStrategy: strategy,
+      requestOverrides: { reasoning_effort: effort },
+      requestOmissions: [] as Array<'temperature' | 'top_p'>,
+    };
 
-    for (const { strategy, effort } of chatStrategies) {
-      expect(KBF_REFERENCE_REASONING_STRATEGIES).toContain(strategy);
+    const recorded = reference();
+    recorded.generator.params.referenceEndpointRequest = settings;
+    recorded.referenceId = computeReferenceId(recorded);
+    expect(() => validateKbfReferenceV1(recorded)).not.toThrow();
+    expect(kbfTargetThinkingSuppression(recorded)).toEqual({
+      strategy,
+      overrides: { reasoning_effort: effort },
+    });
 
-      const recorded = reference();
-      recorded.generator.params.referenceEndpointRequest = {
-        reasoningStrategy: strategy,
-        requestOverrides: { reasoning_effort: effort },
-        requestOmissions: [],
-      };
-      recorded.referenceId = computeReferenceId(recorded);
-      expect(() => validateKbfReferenceV1(recorded)).not.toThrow();
-      expect(kbfTargetThinkingSuppression(recorded)).toEqual({
-        strategy,
-        overrides: { reasoning_effort: effort },
-      });
+    const legacy = reference();
+    Object.assign(legacy.queryProfile, settings);
+    legacy.referenceId = computeReferenceId(legacy);
+    expect(() => validateKbfReferenceV1(legacy)).not.toThrow();
+  });
 
-      const legacy = reference();
-      legacy.queryProfile.reasoningStrategy = strategy;
-      legacy.queryProfile.requestOverrides = { reasoning_effort: effort };
-      legacy.queryProfile.requestOmissions = [];
-      legacy.referenceId = computeReferenceId(legacy);
-      expect(() => validateKbfReferenceV1(legacy)).not.toThrow();
-    }
-
-    for (const invalid of ['chat-reasoning-effort-high', 'reasoning-effort-high', 'loud', '']) {
+  it.each(['chat-reasoning-effort-high', 'reasoning-effort-high', 'loud', ''])(
+    'rejects unsupported strategy %j in both reference formats',
+    (invalid) => {
       const recorded = reference();
       recorded.generator.params.referenceEndpointRequest = {
         reasoningStrategy: invalid,
@@ -293,8 +291,8 @@ describe('validateKbfReferenceV1', () => {
       legacy.queryProfile.reasoningStrategy = invalid as ReferenceReasoningStrategy;
       legacy.referenceId = computeReferenceId(legacy);
       expect(() => validateKbfReferenceV1(legacy)).toThrow(/unsupported reasoning strategy/);
-    }
-  });
+    },
+  );
 
   it('validates recorded contrast detection against the binomial audit test', () => {
     const value = reference();
