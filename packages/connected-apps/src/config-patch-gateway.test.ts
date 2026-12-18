@@ -5,6 +5,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/pr
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fakeCodexScript } from './fixtures/fake-codex.test.js';
 import { parse } from 'yaml';
 
 import {
@@ -423,10 +424,7 @@ test('codex: every model goes in a catalog, dropped again if Codex rejects it', 
   await withDir(async (dir) => {
     const bin = path.join(dir, 'bin');
     await mkdir(bin);
-    const fakeCodex = (exitCode: number) => writeFile(path.join(bin, 'codex'), `#!/bin/sh
-if [ "$3" = "--bundled" ]; then echo '{"models":[{"base_instructions":"be good","truncation_policy":{"mode":"tokens","limit":1}}]}'; exit 0; fi
-exit ${exitCode}
-`, { mode: 0o755 });
+    const fakeCodex = (exitCode: number) => writeFile(path.join(bin, 'codex'), fakeCodexScript(`exit ${exitCode}`), { mode: 0o755 });
     const originalPath = process.env['PATH'];
     process.env['PATH'] = `${bin}${path.delimiter}${originalPath}`;
     try {
@@ -1189,10 +1187,7 @@ test('codex: a catalog rejected on a later refresh leaves no reference to the de
     const bin = path.join(dir, 'bin');
     await mkdir(bin);
     const codex = path.join(bin, 'codex');
-    const fake = (rejecting: boolean) => `#!/bin/sh
-if [ "$3" = "--bundled" ]; then echo '{"models":[{"base_instructions":"be good","truncation_policy":{"mode":"tokens","limit":1}}]}'; exit 0; fi
-exit ${rejecting ? 1 : 0}
-`;
+    const fake = (rejecting: boolean) => fakeCodexScript(`exit ${rejecting ? 1 : 0}`);
     await writeFile(codex, fake(false), { mode: 0o755 });
     const previousPath = process.env['PATH'];
     process.env['PATH'] = `${bin}${path.delimiter}${previousPath ?? ''}`;
@@ -1218,11 +1213,8 @@ test('codex: a catalog rejected after an unrelated config edit is still dropped,
     await mkdir(bin);
     const configPath = path.join(dir, 'config.toml');
     // Validation edits an unrelated setting while it runs, then rejects the catalog.
-    await writeFile(path.join(bin, 'codex'), `#!/bin/sh
-if [ "$3" = "--bundled" ]; then echo '{"models":[{"base_instructions":"be good","truncation_policy":{"mode":"tokens","limit":1}}]}'; exit 0; fi
-{ echo 'approval_policy = "never"'; cat '${configPath}'; } > '${configPath}.tmp' && mv '${configPath}.tmp' '${configPath}'
-exit 1
-`, { mode: 0o755 });
+    await writeFile(path.join(bin, 'codex'), fakeCodexScript(`{ echo 'approval_policy = "never"'; cat '${configPath}'; } > '${configPath}.tmp' && mv '${configPath}.tmp' '${configPath}'
+exit 1`), { mode: 0o755 });
     const previousPath = process.env['PATH'];
     process.env['PATH'] = `${bin}${path.delimiter}${previousPath ?? ''}`;
     try {
@@ -1262,10 +1254,7 @@ test('codex: a refresh whose ownership record cannot be written keeps the catalo
   await withDir(async (dir) => {
     const bin = path.join(dir, 'bin');
     await mkdir(bin);
-    await writeFile(path.join(bin, 'codex'), `#!/bin/sh
-if [ "$3" = "--bundled" ]; then echo '{"models":[{"base_instructions":"be good","truncation_policy":{"mode":"tokens","limit":1}}]}'; exit 0; fi
-exit 0
-`, { mode: 0o755 });
+    await writeFile(path.join(bin, 'codex'), fakeCodexScript(`exit 0`), { mode: 0o755 });
     const originalPath = process.env['PATH'];
     process.env['PATH'] = `${bin}${path.delimiter}${originalPath}`;
     try {
@@ -1292,10 +1281,7 @@ test('codex: a custom model catalog comes back on disconnect and when ours is re
   await withDir(async (dir) => {
     const bin = path.join(dir, 'bin');
     await mkdir(bin);
-    const fake = (code: number) => writeFile(path.join(bin, 'codex'), `#!/bin/sh
-if [ "$3" = "--bundled" ]; then echo '{"models":[{"base_instructions":"be good","truncation_policy":{"mode":"tokens","limit":1}}]}'; exit 0; fi
-exit ${code}
-`, { mode: 0o755 });
+    const fake = (code: number) => writeFile(path.join(bin, 'codex'), fakeCodexScript(`exit ${code}`), { mode: 0o755 });
     const originalPath = process.env['PATH'];
     process.env['PATH'] = `${bin}${path.delimiter}${originalPath}`;
     try {
@@ -1491,10 +1477,7 @@ test('codex: a catalog of the user\'s under our file name is never replaced or d
   await withDir(async (dir) => {
     const bin = path.join(dir, 'bin');
     await mkdir(bin);
-    await writeFile(path.join(bin, 'codex'), `#!/bin/sh
-if [ "$3" = "--bundled" ]; then echo '{"models":[{"base_instructions":"be good","truncation_policy":{"mode":"tokens","limit":1}}]}'; exit 0; fi
-exit 0
-`, { mode: 0o755 });
+    await writeFile(path.join(bin, 'codex'), fakeCodexScript(`exit 0`), { mode: 0o755 });
     const originalPath = process.env['PATH'];
     process.env['PATH'] = `${bin}${path.delimiter}${originalPath}`;
     try {
@@ -1601,10 +1584,7 @@ test('codex: a reasoning model offers low to xhigh effort in the catalog, a plai
   await withDir(async (dir) => {
     const bin = path.join(dir, 'bin');
     await mkdir(bin);
-    await writeFile(path.join(bin, 'codex'), `#!/bin/sh
-if [ "$3" = "--bundled" ]; then echo '{"models":[{"base_instructions":"be good","truncation_policy":{"mode":"tokens","limit":1}}]}'; exit 0; fi
-exit 0
-`, { mode: 0o755 });
+    await writeFile(path.join(bin, 'codex'), fakeCodexScript(`exit 0`), { mode: 0o755 });
     const originalPath = process.env['PATH'];
     process.env['PATH'] = `${bin}${path.delimiter}${originalPath}`;
     try {
