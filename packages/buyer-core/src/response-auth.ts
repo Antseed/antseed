@@ -3,6 +3,7 @@ import {
   ANTSEED_STREAMING_RESPONSE_HEADER,
   VIDEO_DOWNLOAD_MAX_BYTES,
   clampVideoDownloadMaxBytes,
+  headerValue,
   type SerializedHttpRequest,
   type SerializedHttpResponse,
 } from '@antseed/protocol/http';
@@ -125,6 +126,43 @@ export function hashResponse(response: SerializedHttpResponse): string {
   const { body: sentBody, ...responseWithoutBody } = stripStreamingHeader(response);
   const body = sentBody ?? new Uint8Array(0);
   return keccak256HexOfParts([encodeHttpResponsePrefix(responseWithoutBody, body.length), body]);
+}
+
+/** Parses a valid uint32 `content-length` header, or `null` when absent or malformed. */
+export function parseResponseContentLength(headers: Record<string, string>): number | null {
+  const rawLength = headerValue(headers, 'content-length')?.trim();
+  if (rawLength === undefined || !/^(?:0|[1-9][0-9]*)$/.test(rawLength)) return null;
+  const parsed = Number(rawLength);
+  return Number.isSafeInteger(parsed) && parsed <= 0xffff_ffff ? parsed : null;
+}
+
+/**
+ * Incremental Keccak-256 of a streamed response's wire encoding in O(1) memory.
+ * Returns `null` when `content-length` is absent or invalid (and `finish()` returns
+ * `null` if `received !== declaredLength`), because `hashResponse` embeds the exact
+ * body length before the body bytes.
+ */
+export function createIncrementalResponseHash(response: SerializedHttpResponse) {
+  const declaredLength = parseResponseContentLength(response.headers);
+  if (declaredLength === null) return null;
+  const { body: _body, ...responseWithoutBody } = stripStreamingHeader(response);
+  const hash = createIncrementalKeccak256();
+  hash.update(encodeHttpResponsePrefix(responseWithoutBody, declaredLength));
+  let received = 0;
+  return {
+    update(data: Uint8Array): void {
+      if (data.length === 0) return;
+      received += data.length;
+      hash.update(data);
+    },
+    finish(): NonNullable<SerializedHttpResponse['streamedBody']> | null {
+      if (received !== declaredLength) return null;
+      return {
+        byteLength: received,
+        responseHash: `0x${bytesToHex(hash.digest())}`,
+      };
+    },
+  };
 }
 
 export function createStreamingResponseHash(response: SerializedHttpResponse, maxBytes: number = VIDEO_DOWNLOAD_MAX_BYTES) {

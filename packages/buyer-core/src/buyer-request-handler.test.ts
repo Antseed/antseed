@@ -1,13 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BuyerRequestHandler, isRequestFreeByPrice, isRouteFreeByPrice, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
-import { VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, VIDEO_TOO_LARGE_CODE } from '@antseed/protocol/http';
+import { ANTSEED_STREAMING_RESPONSE_HEADER, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, VIDEO_TOO_LARGE_CODE } from '@antseed/protocol/http';
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
-import { hashRequest } from './response-auth.js';
+import { createResponseAuthPayload, hashRequest } from './response-auth.js';
+import { BuyerPaymentNegotiator } from './buyer-payment-negotiator.js';
+import { computeCostUsdc } from './pricing.js';
+import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability, type WorkerE2EClient } from './worker-e2e.js';
+import { Wallet } from 'ethers';
 import { faultCodeOf } from './errors.js';
 import type { ProxyMux } from './proxy-mux.js';
 import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
-import type { SerializedHttpRequest, SerializedHttpResponse } from '@antseed/protocol/http';
+import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/protocol/http';
 
 const VIDEO_MODEL = {
   version: 1 as const,
@@ -874,5 +878,559 @@ describe('video download limits and permanent video_too_large retirement', () =>
     })).rejects.toThrow('Invalid video content length');
     expect(onResponseStart).not.toHaveBeenCalled();
     expect(cancelProxyRequest).toHaveBeenCalledWith('retrieve-1');
+  });
+});
+
+describe('BuyerRequestHandler bounded streaming buffer', () => {
+  const encoder = new TextEncoder();
+
+  function makeStreamingHarness(options: {
+    maxStreamBufferBytes: number;
+    negotiator?: BuyerPaymentNegotiator | null;
+    verificationStorage?: { insertResponseAuth: (record: StoredResponseAuth, context?: ResponseAuthContext) => void } | null;
+    waitForResponseAuth?: () => Promise<StoredResponseAuth>;
+    workerE2E?: WorkerE2EClient | null;
+  }) {
+    let onResponse: ProxyAnswer | null = null;
+    let onChunk: ((chunk: SerializedHttpResponseChunk) => void | Promise<void>) | null = null;
+    let resolveRegistered: (() => void) | null = null;
+    const registered = new Promise<void>((resolve) => { resolveRegistered = resolve; });
+    const cancelProxyRequest = vi.fn();
+    const sendProxyRequest = vi.fn((
+      _request: SerializedHttpRequest,
+      responseHandler: ProxyAnswer,
+      chunkHandler: (chunk: SerializedHttpResponseChunk) => void | Promise<void>,
+    ) => {
+      onResponse = responseHandler;
+      onChunk = chunkHandler;
+      resolveRegistered?.();
+    });
+    const connection = { state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn(), channelBinding: null };
+    const waitForResponseAuth = options.waitForResponseAuth ?? vi.fn(() => new Promise<never>(() => {}));
+    const handler = new BuyerRequestHandler(
+      { maxStreamBufferBytes: options.maxStreamBufferBytes, maxStreamDurationMs: 60_000 },
+      {
+        localPeerId: toPeerId('4'.repeat(40)),
+        negotiator: options.negotiator ?? null,
+        verificationStorage: options.verificationStorage ?? null,
+        verificationSampler: null,
+        getConnection: async () => connection as never,
+        getMux: () => ({ sendProxyRequest, cancelProxyRequest, activeRequestCount: () => 1 } as never),
+        getVerificationMux: () => ({ waitForResponseAuth } as never),
+        registerPaymentMux: vi.fn(),
+        ...(options.workerE2E ? { workerE2E: options.workerE2E } : {}),
+      },
+    );
+    const emitStart = (
+      requestId: string,
+      statusCode = 200,
+      headers: Record<string, string> = { 'content-type': 'text/event-stream' },
+    ) => {
+      onResponse!({
+        requestId,
+        statusCode,
+        headers: {
+          [ANTSEED_STREAMING_RESPONSE_HEADER]: '1',
+          ...headers,
+        },
+        body: new Uint8Array(0),
+      }, { streamingStart: true });
+    };
+    const emitChunk = (chunk: SerializedHttpResponseChunk) => onChunk!(chunk);
+    return { handler, cancelProxyRequest, waitUntilRegistered: () => registered, emitStart, emitChunk };
+  }
+
+  function makeRealNegotiator() {
+    const billingMap = new Map<string, unknown>();
+    const recordDeliveredResponse = vi.fn();
+    const recordAndPersistTokens = vi.fn();
+    const bpm = {
+      getRequestBilling: vi.fn((requestId: string) => billingMap.get(requestId)),
+      getSessionPricing: vi.fn(() => null),
+      trackRequestBilling: vi.fn((requestId: string, entry: unknown) => { billingMap.set(requestId, entry); }),
+      trackRequestService: vi.fn(),
+      clearRequestBilling: vi.fn(),
+      markRequestCovered: vi.fn(),
+      releaseRequestCoverage: vi.fn(),
+      beginPaidRequest: vi.fn(),
+      endPaidRequest: vi.fn(),
+      trackVideoRetrieve: vi.fn(() => false),
+      videoJobDuration: vi.fn(() => undefined),
+      videoDeliveryUnsaved: vi.fn(() => false),
+      recordVideoDelivered: vi.fn(),
+      recordVideoFailed: vi.fn(),
+      getActiveSession: vi.fn(() => null),
+      getResponseAuthChannelId: vi.fn(() => null),
+      isOpeningReservePending: vi.fn(() => false),
+      isWorkerSeller: vi.fn(() => false),
+      recordDeliveredResponse,
+      recordAndPersistTokens,
+      maxVideoRequestUsdc: 100_000_000n,
+    };
+    const negotiator = new BuyerPaymentNegotiator(
+      { peerId: toPeerId('4'.repeat(40)), wallet: new Wallet(`0x${'11'.repeat(32)}`) } as never,
+      bpm as never,
+      null,
+      null,
+      null,
+      {},
+      { emit: () => true },
+    );
+    return { negotiator, bpm, recordDeliveredResponse, recordAndPersistTokens };
+  }
+
+  it('bounds retained response body memory on unreceipted chunked SSE while preserving full-stream billing usage', async () => {
+    const pricing = { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0.1, outputUsdPerMillion: 2 };
+    // Peer does not advertise response-auth-v1, so ResponseAuth is not expected.
+    const peer: BuyerPeerView = chatPeer(pricing);
+    const { negotiator, recordDeliveredResponse, recordAndPersistTokens } = makeRealNegotiator();
+    const waitForResponseAuth = vi.fn(() => new Promise<never>(() => {}));
+    const maxStreamBufferBytes = 512;
+    const { handler, waitUntilRegistered, emitStart, emitChunk } = makeStreamingHarness({
+      maxStreamBufferBytes,
+      negotiator,
+      waitForResponseAuth,
+    });
+
+    const req = chatRequest('bounded-sse-1');
+    const forwarded: Uint8Array[] = [];
+    const pending = handler.sendRequest(peer, req, {
+      onResponseStart: () => {},
+      onResponseChunk: (chunk) => {
+        if (chunk.data.length > 0) forwarded.push(chunk.data);
+      },
+    });
+    await waitUntilRegistered();
+
+    emitStart(req.requestId);
+    // Early Anthropic message_start carries input + cached input tokens at byte 0.
+    const startEvent = encoder.encode(
+      `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 20, cache_read_input_tokens: 15_000, output_tokens: 1 } } })}\n\n`,
+    );
+    await emitChunk({ requestId: req.requestId, data: startEvent, done: false });
+
+    // Stream 64 KiB of content deltas (128x the 512-byte cap).
+    const deltaChunk = encoder.encode(
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x'.repeat(950) } })}\n\n`,
+    );
+    for (let i = 0; i < 64; i++) {
+      await emitChunk({ requestId: req.requestId, data: deltaChunk, done: false });
+    }
+
+    // Final message_delta arrives at the end with output_tokens.
+    const endEvent = encoder.encode(
+      `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', usage: { input_tokens: 20, output_tokens: 250 } })}\n\n`,
+    );
+    await emitChunk({ requestId: req.requestId, data: endEvent, done: true });
+
+    const res = await pending;
+    expect(res.statusCode).toBe(200);
+    // Every chunk was forwarded live to the streaming caller.
+    expect(forwarded).toHaveLength(66);
+    // Retained response.body stays strictly within maxStreamBufferBytes (no OOM).
+    expect(res.body.length).toBeLessThanOrEqual(maxStreamBufferBytes);
+    // Billing preserved BOTH message_start (evicted early) and message_delta (tail).
+    const expectedCost = computeCostUsdc(20, 250, pricing, 15_000);
+    expect(recordDeliveredResponse).toHaveBeenCalledWith(peer.peerId, req.requestId, {
+      costUsdc: expectedCost,
+      service: 'k3',
+      usage: {
+        inputTokens: 15_020n,
+        cachedInputTokens: 15_000n,
+        outputTokens: 250n,
+      },
+    });
+    expect(recordAndPersistTokens).toHaveBeenCalledWith(peer.peerId, 15_020, 250);
+    expect(waitForResponseAuth).not.toHaveBeenCalled();
+  });
+
+  it('fails closed on chunked SSE without content-length when ResponseAuth is expected and stream exceeds maxStreamBufferBytes', async () => {
+    const sellerWallet = new Wallet(`0x${'45'.repeat(32)}`);
+    const peer: BuyerPeerView = {
+      peerId: toPeerId(sellerWallet.address.slice(2).toLowerCase()),
+      providers: ['openai'],
+      providerPricing: { openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+      capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
+    };
+    const insertedAuth: StoredResponseAuth[] = [];
+    const waitForResponseAuth = vi.fn(() => new Promise<never>(() => {}));
+    const { handler, cancelProxyRequest, waitUntilRegistered, emitStart, emitChunk } = makeStreamingHarness({
+      maxStreamBufferBytes: 128,
+      verificationStorage: { insertResponseAuth: (record) => { insertedAuth.push(record); } },
+      waitForResponseAuth,
+    });
+
+    const req = chatRequest('chunked-receipted-sse-overflow');
+    const forwarded: Uint8Array[] = [];
+    const pending = handler.sendRequest(peer, req, {
+      onResponseStart: () => {},
+      onResponseChunk: (chunk) => { forwarded.push(chunk.data); },
+    });
+    await waitUntilRegistered();
+
+    emitStart(req.requestId, 200, { 'content-type': 'text/event-stream' });
+    await emitChunk({ requestId: req.requestId, data: encoder.encode(`: ${'a'.repeat(90)}\n\n`), done: false });
+    await emitChunk({ requestId: req.requestId, data: encoder.encode(`: ${'b'.repeat(90)}\n\n`), done: true });
+
+    const err = await pending.catch((e: unknown) => e);
+    expect(faultCodeOf(err)).toBe('buyer-stream-limit');
+    expect(cancelProxyRequest).toHaveBeenCalledWith(req.requestId);
+    expect(forwarded).toHaveLength(1);
+    expect(waitForResponseAuth).not.toHaveBeenCalled();
+    expect(insertedAuth).toHaveLength(0);
+  });
+
+  it('fails closed on non-SSE streams exceeding maxStreamBufferBytes even when onResponseChunk is set', async () => {
+    for (const headers of [
+      { 'content-type': 'application/json' },
+      { 'content-type': 'image/png' },
+      {},
+    ]) {
+      const { handler, cancelProxyRequest, waitUntilRegistered, emitStart, emitChunk } = makeStreamingHarness({
+        maxStreamBufferBytes: 128,
+      });
+      const req = chatRequest('non-sse-overflow');
+      const forwarded: Uint8Array[] = [];
+      const pending = handler.sendRequest(chatPeer({ inputUsdPerMillion: 0, outputUsdPerMillion: 0 }), req, {
+        onResponseStart: () => {},
+        onResponseChunk: (chunk) => { forwarded.push(chunk.data); },
+      });
+      await waitUntilRegistered();
+
+      emitStart(req.requestId, 200, headers);
+      await emitChunk({ requestId: req.requestId, data: new Uint8Array(100), done: false });
+      await emitChunk({ requestId: req.requestId, data: new Uint8Array(100), done: true });
+
+      const err = await pending.catch((e: unknown) => e);
+      expect(faultCodeOf(err)).toBe('buyer-stream-limit');
+      expect(cancelProxyRequest).toHaveBeenCalledWith(req.requestId);
+      // Only the first in-bounds chunk was forwarded; the overflowing chunk was rejected before forwarding.
+      expect(forwarded).toHaveLength(1);
+    }
+  });
+
+  it('verifies incremental ResponseAuth against real hashResponse on declared-length SSE overflow and rejects tampering or length mismatch', async () => {
+    const sellerWallet = new Wallet(`0x${'44'.repeat(32)}`);
+    const sellerPeerId = toPeerId(sellerWallet.address.slice(2).toLowerCase());
+    const buyerPeerId = toPeerId('4'.repeat(40));
+    const peer: BuyerPeerView = {
+      peerId: sellerPeerId,
+      providers: ['openai'],
+      providerPricing: { openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+      capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
+    };
+
+    const padChunk = encoder.encode(`: ${'p'.repeat(250)}\n\n`);
+    const finalChunk = encoder.encode(`data: ${JSON.stringify({ usage: { prompt_tokens: 10, completion_tokens: 5 } })}\n\ndata: [DONE]\n\n`);
+    const fullBody = Buffer.concat([padChunk, padChunk, padChunk, finalChunk]);
+    const declaredHeaders = { 'content-type': 'text/event-stream', 'content-length': String(fullBody.length) };
+
+    // (a1) Valid real seller hashResponse() signature on >maxStreamBufferBytes SSE with matching content-length.
+    const req1 = chatRequest('over-limit-auth-valid');
+    const validReceipt = createResponseAuthPayload({
+      request: { ...req1, headers: { ...req1.headers, 'x-antseed-provider': 'openai' } },
+      response: { requestId: req1.requestId, statusCode: 200, headers: declaredHeaders, body: fullBody },
+      buyerPeerId,
+      sellerPeerId,
+      advertisedService: 'k3',
+      provider: 'openai',
+      responseStartedAt: 1,
+      responseCompletedAt: 2,
+    }, sellerWallet);
+
+    const insertedValid: StoredResponseAuth[] = [];
+    const h1 = makeStreamingHarness({
+      maxStreamBufferBytes: 128,
+      verificationStorage: { insertResponseAuth: (record) => { insertedValid.push(record); } },
+      waitForResponseAuth: vi.fn(async () => ({ ...validReceipt, receivedAt: 0, verified: false, verificationError: null })),
+    });
+    const p1 = h1.handler.sendRequest(peer, req1, { onResponseStart: () => {}, onResponseChunk: () => {} }, { captureResponseAuthPreimages: true });
+    await h1.waitUntilRegistered();
+    h1.emitStart(req1.requestId, 200, declaredHeaders);
+    await h1.emitChunk({ requestId: req1.requestId, data: padChunk, done: false });
+    await h1.emitChunk({ requestId: req1.requestId, data: padChunk, done: false });
+    await h1.emitChunk({ requestId: req1.requestId, data: padChunk, done: false });
+    await h1.emitChunk({ requestId: req1.requestId, data: finalChunk, done: true });
+    const res1 = await p1;
+    expect(res1.body.length).toBe(128);
+    await vi.waitFor(() => expect(insertedValid).toHaveLength(1));
+    expect(insertedValid[0]!.verified).toBe(true);
+    expect(insertedValid[0]!.verificationError).toBeNull();
+    expect(insertedValid[0]!.responsePreimage).toBeNull();
+
+    // (a2) Tampering with an early evicted byte fails against the real seller hashResponse() signature.
+    const req2 = chatRequest('over-limit-auth-tampered');
+    const tamperedFirst = new Uint8Array(padChunk);
+    tamperedFirst[4] ^= 0x01;
+    const untamperedReceipt = createResponseAuthPayload({
+      request: { ...req2, headers: { ...req2.headers, 'x-antseed-provider': 'openai' } },
+      response: { requestId: req2.requestId, statusCode: 200, headers: declaredHeaders, body: fullBody },
+      buyerPeerId,
+      sellerPeerId,
+      advertisedService: 'k3',
+      provider: 'openai',
+      responseStartedAt: 1,
+      responseCompletedAt: 2,
+    }, sellerWallet);
+
+    const insertedTampered: StoredResponseAuth[] = [];
+    const h2 = makeStreamingHarness({
+      maxStreamBufferBytes: 128,
+      verificationStorage: { insertResponseAuth: (record) => { insertedTampered.push(record); } },
+      waitForResponseAuth: vi.fn(async () => ({ ...untamperedReceipt, receivedAt: 0, verified: false, verificationError: null })),
+    });
+    const p2 = h2.handler.sendRequest(peer, req2, { onResponseStart: () => {}, onResponseChunk: () => {} });
+    await h2.waitUntilRegistered();
+    h2.emitStart(req2.requestId, 200, declaredHeaders);
+    await h2.emitChunk({ requestId: req2.requestId, data: tamperedFirst, done: false });
+    await h2.emitChunk({ requestId: req2.requestId, data: padChunk, done: false });
+    await h2.emitChunk({ requestId: req2.requestId, data: padChunk, done: false });
+    await h2.emitChunk({ requestId: req2.requestId, data: finalChunk, done: true });
+    await p2;
+    await vi.waitFor(() => expect(insertedTampered).toHaveLength(1));
+    expect(insertedTampered[0]!.verified).toBe(false);
+    expect(insertedTampered[0]!.verificationError).toBe('response_hash_mismatch');
+
+    // (a3) Lying about content-length (received !== declaredLength) fails response_hash_mismatch
+    // even if a hostile seller signs ResponseAuth over the truncated tail.
+    const req3 = chatRequest('over-limit-auth-length-mismatch');
+    const wrongLengthHeaders = { 'content-type': 'text/event-stream', 'content-length': String(fullBody.length + 100) };
+    const tailBody = fullBody.subarray(fullBody.length - 128);
+    const tailReceipt = createResponseAuthPayload({
+      request: { ...req3, headers: { ...req3.headers, 'x-antseed-provider': 'openai' } },
+      response: { requestId: req3.requestId, statusCode: 200, headers: wrongLengthHeaders, body: tailBody },
+      buyerPeerId,
+      sellerPeerId,
+      advertisedService: 'k3',
+      provider: 'openai',
+      responseStartedAt: 1,
+      responseCompletedAt: 2,
+    }, sellerWallet);
+
+    const insertedMismatch: StoredResponseAuth[] = [];
+    const h3 = makeStreamingHarness({
+      maxStreamBufferBytes: 128,
+      verificationStorage: { insertResponseAuth: (record) => { insertedMismatch.push(record); } },
+      waitForResponseAuth: vi.fn(async () => ({ ...tailReceipt, receivedAt: 0, verified: false, verificationError: null })),
+    });
+    const p3 = h3.handler.sendRequest(peer, req3, { onResponseStart: () => {}, onResponseChunk: () => {} }, { captureResponseAuthPreimages: true });
+    await h3.waitUntilRegistered();
+    h3.emitStart(req3.requestId, 200, wrongLengthHeaders);
+    await h3.emitChunk({ requestId: req3.requestId, data: padChunk, done: false });
+    await h3.emitChunk({ requestId: req3.requestId, data: padChunk, done: false });
+    await h3.emitChunk({ requestId: req3.requestId, data: padChunk, done: false });
+    await h3.emitChunk({ requestId: req3.requestId, data: finalChunk, done: true });
+    await p3;
+    await vi.waitFor(() => expect(insertedMismatch).toHaveLength(1));
+    expect(insertedMismatch[0]!.verified).toBe(false);
+    expect(insertedMismatch[0]!.verificationError).toBe('response_hash_mismatch');
+    expect(insertedMismatch[0]!.responsePreimage).toBeNull();
+  });
+
+  it('passes incremental streamingUsage into estimateCostFromPartialResponse on caller abort after overflow', async () => {
+    const pricing = { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0.1, outputUsdPerMillion: 2 };
+    const peer = chatPeer(pricing);
+    const { negotiator, recordDeliveredResponse } = makeRealNegotiator();
+    const { handler, waitUntilRegistered, emitStart, emitChunk } = makeStreamingHarness({
+      maxStreamBufferBytes: 256,
+      negotiator,
+    });
+    const controller = new AbortController();
+    const req = chatRequest('abort-after-overflow');
+    const pending = handler.sendRequest(peer, req, {
+      onResponseStart: () => {},
+      onResponseChunk: () => {},
+    }, { signal: controller.signal });
+    await waitUntilRegistered();
+
+    emitStart(req.requestId);
+    await emitChunk({
+      requestId: req.requestId,
+      data: encoder.encode(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 20, cache_read_input_tokens: 15_000, output_tokens: 1 } } })}\n\n`),
+      done: false,
+    });
+    await emitChunk({
+      requestId: req.requestId,
+      data: encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x'.repeat(500) } })}\n\n`),
+      done: false,
+    });
+    await emitChunk({
+      requestId: req.requestId,
+      data: encoder.encode(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', usage: { input_tokens: 20, output_tokens: 1_000 } })}\n\n`),
+      done: false,
+    });
+    controller.abort();
+
+    await expect(pending).rejects.toThrow(/aborted/);
+    expect(recordDeliveredResponse).toHaveBeenCalledWith(peer.peerId, req.requestId, {
+      costUsdc: computeCostUsdc(20, 1_000, pricing, 15_000),
+      cutOff: true,
+    });
+  });
+
+  it('falls back to the default buffer cap when configured maxStreamBufferBytes is NaN or <= 0', async () => {
+    for (const invalid of [Number.NaN, 0, -10, Number.POSITIVE_INFINITY]) {
+      const { handler, waitUntilRegistered, emitStart, emitChunk } = makeStreamingHarness({
+        maxStreamBufferBytes: invalid,
+      });
+      const req = chatRequest(`invalid-cap-${String(invalid)}`);
+      const pending = handler.sendRequest(chatPeer({ inputUsdPerMillion: 0, outputUsdPerMillion: 0 }), req);
+      await waitUntilRegistered();
+      emitStart(req.requestId);
+      await emitChunk({ requestId: req.requestId, data: new Uint8Array([1, 2, 3]), done: true });
+      const res = await pending;
+      expect([...res.body]).toEqual([1, 2, 3]);
+    }
+  });
+
+  it('detaches oversized single chunks in callback mode so dropped prefix backing buffers are not retained', async () => {
+    const maxStreamBufferBytes = 256;
+    const { negotiator, recordDeliveredResponse } = makeRealNegotiator();
+    const { handler, waitUntilRegistered, emitStart, emitChunk } = makeStreamingHarness({ maxStreamBufferBytes, negotiator });
+    const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
+    const peer = chatPeer(pricing);
+    const req = chatRequest('single-oversized-chunk');
+
+    const pending = handler.sendRequest(peer, req, {
+      onResponseStart: () => {},
+      onResponseChunk: () => {},
+    });
+    await waitUntilRegistered();
+
+    emitStart(req.requestId);
+    const bigPayload = encoder.encode(
+      `data: ${JSON.stringify({ choices: [{ delta: { content: 'a'.repeat(4_000) } }] })}\n\n`
+      + `data: ${JSON.stringify({ usage: { prompt_tokens: 100, completion_tokens: 400 } })}\n\n`
+      + `data: [DONE]\n\n`,
+    );
+    await emitChunk({ requestId: req.requestId, data: bigPayload, done: true });
+
+    const res = await pending;
+    expect(res.body.length).toBe(maxStreamBufferBytes);
+    expect(res.body.buffer.byteLength).toBeLessThanOrEqual(maxStreamBufferBytes);
+    expect(recordDeliveredResponse).toHaveBeenCalledWith(peer.peerId, req.requestId, {
+      costUsdc: computeCostUsdc(100, 400, pricing),
+      service: 'k3',
+      usage: { inputTokens: 100n, cachedInputTokens: 0n, outputTokens: 400n },
+    });
+  });
+
+  it('bounds decrypted plaintext on sealed worker streams even in callback mode', async () => {
+    const sellerWallet = new Wallet(`0x${'22'.repeat(32)}`);
+    const peer: BuyerPeerView = {
+      peerId: toPeerId(sellerWallet.address.slice(2).toLowerCase()),
+      providers: ['colony-pool'],
+      providerPricing: { 'colony-pool': { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+      capabilities: [WORKER_E2E_CAPABILITY, workerE2EProviderCapability('colony-pool')],
+    };
+    const workerE2E: WorkerE2EClient = {
+      failover: false,
+      forget: vi.fn(),
+      seal: async (_p, request) => ({
+        recipients: ['0x' + '9'.repeat(40)],
+        recipientKeys: [{ worker: '0x' + '9'.repeat(40), key: '0'.repeat(64) }],
+        worker: '0x' + '9'.repeat(40),
+        request,
+        openBody: (body) => body,
+        // Simulate expansion: small wire chunk decrypts to > maxStreamBufferBytes plaintext.
+        pushStream: () => new Uint8Array(600),
+        verified: true,
+        usageConsistent: true,
+        usage: { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 0n },
+      }),
+    };
+    const { handler, cancelProxyRequest, waitUntilRegistered, emitStart, emitChunk } = makeStreamingHarness({
+      maxStreamBufferBytes: 256,
+      workerE2E,
+    });
+    const forwarded: Uint8Array[] = [];
+    const req = chatRequest('sealed-expanded');
+    const pending = handler.sendRequest(peer, req, {
+      onResponseStart: () => {},
+      onResponseChunk: (chunk) => { forwarded.push(chunk.data); },
+    });
+    await waitUntilRegistered();
+
+    emitStart(req.requestId);
+    await emitChunk({ requestId: req.requestId, data: new Uint8Array(32), done: false });
+    await emitChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+
+    const err = await pending.catch((e: unknown) => e);
+    expect(faultCodeOf(err)).toBe('buyer-stream-limit');
+    expect(cancelProxyRequest).toHaveBeenCalledWith(req.requestId);
+    expect(forwarded).toHaveLength(0);
+  });
+
+  it('rejects a duplicate streamingStart frame instead of resetting the stream buffer counter', async () => {
+    const { handler, cancelProxyRequest, waitUntilRegistered, emitStart, emitChunk } = makeStreamingHarness({
+      maxStreamBufferBytes: 100,
+    });
+    const req = chatRequest('dup-start');
+    const pending = handler.sendRequest(chatPeer({ inputUsdPerMillion: 0, outputUsdPerMillion: 0 }), req);
+    await waitUntilRegistered();
+
+    emitStart(req.requestId);
+    await emitChunk({ requestId: req.requestId, data: new Uint8Array(80), done: false });
+    emitStart(req.requestId);
+    await emitChunk({ requestId: req.requestId, data: new Uint8Array(80), done: true });
+
+    const err = await pending.catch((e: unknown) => e);
+    expect(faultCodeOf(err)).toBe('peer-protocol-violation');
+    expect(cancelProxyRequest).toHaveBeenCalledWith(req.requestId);
+  });
+
+  it('keeps full response body and ResponseAuth verification intact when a callback stream fits within maxStreamBufferBytes', async () => {
+    const sellerWallet = new Wallet(`0x${'33'.repeat(32)}`);
+    const sellerPeerId = toPeerId(sellerWallet.address.slice(2).toLowerCase());
+    const buyerPeerId = toPeerId('4'.repeat(40));
+    const peer: BuyerPeerView = {
+      peerId: sellerPeerId,
+      providers: ['openai'],
+      providerPricing: { openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+      capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
+    };
+    const req = chatRequest('under-limit-sse');
+    const sseBody = encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: 'hi' } }], usage: { prompt_tokens: 10, completion_tokens: 5 } })}\n\ndata: [DONE]\n\n`);
+    const expectedWireRequest: SerializedHttpRequest = {
+      ...req,
+      headers: { ...req.headers, 'x-antseed-provider': 'openai' },
+    };
+    const receipt = createResponseAuthPayload({
+      request: expectedWireRequest,
+      response: {
+        requestId: req.requestId,
+        statusCode: 200,
+        headers: { 'content-type': 'text/event-stream' },
+        body: sseBody,
+      },
+      buyerPeerId,
+      sellerPeerId,
+      advertisedService: 'k3',
+      provider: 'openai',
+      responseStartedAt: 1,
+      responseCompletedAt: 2,
+    }, sellerWallet);
+
+    const inserted: StoredResponseAuth[] = [];
+    const { handler, waitUntilRegistered, emitStart, emitChunk } = makeStreamingHarness({
+      maxStreamBufferBytes: 4096,
+      verificationStorage: { insertResponseAuth: (record) => { inserted.push(record); } },
+      waitForResponseAuth: vi.fn(async () => ({ ...receipt, receivedAt: 0, verified: false, verificationError: null })),
+    });
+
+    const pending = handler.sendRequest(peer, req, {
+      onResponseStart: () => {},
+      onResponseChunk: () => {},
+    });
+    await waitUntilRegistered();
+
+    emitStart(req.requestId);
+    await emitChunk({ requestId: req.requestId, data: sseBody, done: true });
+
+    const res = await pending;
+    expect(res.body).toEqual(sseBody);
+    await vi.waitFor(() => expect(inserted).toHaveLength(1));
+    expect(inserted[0]!.verified).toBe(true);
+    expect(inserted[0]!.verificationError).toBeNull();
   });
 });

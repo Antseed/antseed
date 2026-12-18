@@ -36,7 +36,7 @@ import { peerIdToAddress } from '@antseed/protocol/peer-id';
 import { debugLog, debugWarn } from './debug.js';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
-import { parseResponseUsage } from './response-usage.js';
+import { parseResponseUsage, type ResponseUsage } from './response-usage.js';
 import { usageForBilling } from './estimated-usage.js';
 import { computeCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
@@ -1157,14 +1157,22 @@ export class BuyerPaymentNegotiator {
     request: { requestId: string; body: Uint8Array },
     partial: SerializedHttpResponse,
     service?: string,
+    /** Incremental SSE usage folded before abort when `partial.body` was truncated to stay within `maxStreamBufferBytes`. */
+    streamedUsage?: ResponseUsage,
   ): void {
     const billingEntry = this._bpm.getRequestBilling(request.requestId);
     const pricing = billingEntry?.tokenPricing
       ?? this._bpm.getSessionPricing(peer.peerId, service)
         ?? this._peerDefaultPricing(peer);
     if (partial.statusCode >= 400 || !pricing || billingEntry?.unitModel || billingEntry?.requestFacts?.kind === 'video') return;
-    const outputTokens = Math.max(estimateTokensFromBytesSampled(partial.body), requestedMaxOutputTokens(request.body));
-    const costUsdc = computeCostUsdc(estimateTokensFromBytesSampled(request.body), outputTokens, pricing);
+    const outputTokens = Math.max(
+      estimateTokensFromBytesSampled(partial.body),
+      requestedMaxOutputTokens(request.body),
+      streamedUsage?.outputTokens ?? 0,
+    );
+    const costUsdc = streamedUsage && streamedUsage.inputTokens > 0
+      ? computeCostUsdc(streamedUsage.freshInputTokens, outputTokens, pricing, streamedUsage.cachedInputTokens)
+      : computeCostUsdc(estimateTokensFromBytesSampled(request.body), outputTokens, pricing);
     debugLog(
       `[BuyerNegotiator] ${peer.peerId.slice(0, 12)}... may bill up to ${costUsdc} for ${request.requestId.slice(0, 8)}, ` +
       `cut off after ${partial.body.length}b`,
@@ -1179,6 +1187,8 @@ export class BuyerPaymentNegotiator {
     requestId?: string,
     /** The body the request was sent with: a chat answer with no usage figure is priced by the same estimate the seller bills. */
     requestBody?: Uint8Array,
+    /** Incremental SSE usage folded across the full stream when `response.body` was truncated to stay within `maxStreamBufferBytes`. */
+    streamedUsage?: ResponseUsage,
   ): void {
     // Post-response cost estimation feeds the next SpendingAuth. Token pricing
     // stays on computeCostUsdc; image unit billing is an optional surcharge.
@@ -1236,6 +1246,7 @@ export class BuyerPaymentNegotiator {
       this._bpm.recordObservedUnitUsage(requestId, unitBilling.usage);
     }
     const usage = unitBilling?.tokenUsage
+      ?? streamedUsage
       ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
     const pricing = billingEntry?.tokenPricing
       ?? this._bpm.getSessionPricing(peer.peerId, service)
