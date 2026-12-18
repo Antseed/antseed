@@ -119,6 +119,10 @@ Pick a model with a free seller in Step 5.
 
 Headless only (no browser available): the Default workspace pays from the buyer's `default` wallet, so `antseed buyer deposit --no-watch` prints its address and a QR code. For another workspace, `antseed gateway workspace show <workspace>` prints its wallet address. The running buyer deposits incoming USDC automatically. Card checkout is only in the console.
 
+### Antseed Colony
+
+Antseed Colony is a provider that pools Macs. Its free pool is in phase 1, a testing round with an early group of Mac owners. It serves `qwen3.5-2b`, `qwen3.5-9b`, `qwen3.8-27b` and `glm-5.3-flash` at $0. It has no trust score yet, so automatic routing leaves it out and it is missing from the free list in Step 5. When the user asks for Colony, pin its provider with the model id `<peerId>@<model>`, for example `f04b5ef3da8b3ea1c2ac635c690bf965b12173f6@qwen3.5-9b`. The user asked for Colony, so this pin is allowed. The free-only caps above still apply, and the pinned request answers at $0.
+
 ## Step 4: Create an API key
 
 Preferred: the user opens **Keys**, clicks **Create key**, enters a **Name** and copies the secret (`antseed_…`). It is shown once.
@@ -146,6 +150,8 @@ curl -s http://localhost:8379/v1/models -H "Authorization: Bearer $ANTSEED_API_K
 ```
 
 The list changes as sellers come and go. `antseed gateway routing preview --model <id>` shows which seller a request would go to and its price. Free sellers can limit requests (`429 free_tier_exhausted`), and a model named `…-free-for-stakers` is free only to buyers staked on that seller. The examples below use `deepseek-v4-flash`, which had a free seller when this was written; swap in a model from the list if it is not there.
+
+Antseed Colony is not on this list because it has no trust score yet. To use its free models when the user asks for Colony, pin the Colony provider as described in **Antseed Colony** in Step 3.
 
 ### Any OpenAI-compatible tool or SDK (Cursor, Python, JS)
 
@@ -237,7 +243,7 @@ The wrappers `antseed claude | codex | opencode` work against it unchanged. Full
 - Never open a setup, recovery or invite link yourself, and never register a passkey or wallet sign-in for the user.
 - Do not expose ports 8379 or 8377 beyond loopback: no `--host 0.0.0.0`, port forwards or ad-hoc reverse proxies. For remote access use the server installer with `--domain`, a Cloudflare tunnel, or an SSH forward.
 - Never send funds, never invent funding amounts, and never send USDC anywhere except a workspace address shown by the console or the CLI, on Base only.
-- Do not construct `<peerId>@<model>` unless the user asks to pin a provider. For a user without funds, use the free-only cap in Step 3 rather than pins.
+- Do not construct `<peerId>@<model>` unless the user asks to pin a provider. For a user without funds, use the free-only cap in Step 3 rather than pins, except the Colony pin in Step 3 when the user asks for Antseed Colony.
 - Long-running commands (`curl … | bash`, `npm install -g`, `antseed gateway start`) need a long timeout or a background process. Keep the gateway running after setup.
 - After setup, tell the user the base URL, the console URL, the tool configuration you applied (without the secret) and whether funds are needed.
 
