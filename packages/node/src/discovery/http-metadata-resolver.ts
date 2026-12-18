@@ -59,12 +59,34 @@ class MetadataTimeoutError extends Error {
   }
 }
 
-function createDecompressor(encoding: string | undefined): Transform | null {
-  if (!encoding || encoding === 'identity') return null;
-  if (encoding === 'gzip' || encoding === 'x-gzip') return zlib.createGunzip();
-  if (encoding === 'deflate') return zlib.createInflate();
-  if (encoding === 'br') return zlib.createBrotliDecompress();
-  throw new Error(`unsupported content-encoding: ${encoding}`);
+const MAX_CONTENT_ENCODING_STAGES = 4;
+
+function parseContentEncodings(raw: string | string[] | undefined): string[] {
+  if (raw === undefined) return [];
+  const values = Array.isArray(raw) ? raw : [raw];
+  const codings = values
+    .flatMap((value) => value.split(','))
+    .map((coding) => coding.trim().toLowerCase())
+    .filter((coding) => coding.length > 0 && coding !== 'identity');
+  if (codings.length > MAX_CONTENT_ENCODING_STAGES) {
+    throw new Error(`too many content-encoding stages: ${codings.length}`);
+  }
+  return codings;
+}
+
+function createDecompressors(raw: string | string[] | undefined): Transform[] {
+  const codings = parseContentEncodings(raw);
+  for (const coding of codings) {
+    if (coding !== 'gzip' && coding !== 'x-gzip' && coding !== 'deflate' && coding !== 'br') {
+      throw new Error(`unsupported content-encoding: ${coding}`);
+    }
+  }
+  // HTTP applies encodings in header order, so decode in reverse (outermost first).
+  return codings.reverse().map((coding) => {
+    if (coding === 'gzip' || coding === 'x-gzip') return zlib.createGunzip();
+    if (coding === 'deflate') return zlib.createInflate();
+    return zlib.createBrotliDecompress();
+  });
 }
 
 export class HttpMetadataResolver implements MetadataResolver {
@@ -189,6 +211,19 @@ export class HttpMetadataResolver implements MetadataResolver {
   private fetchMetadataHttp(host: string, port: number): Promise<HttpMetadataResponse> {
     return new Promise<HttpMetadataResponse>((resolve, reject) => {
       let settled = false;
+      let gotResponse = false;
+      let activeRes: http.IncomingMessage | null = null;
+      let decoders: Transform[] = [];
+
+      const destroyDecoders = (): void => {
+        for (const stage of decoders) stage.destroy();
+        decoders = [];
+      };
+      const destroyActive = (): void => {
+        destroyDecoders();
+        activeRes?.destroy();
+        req.destroy();
+      };
       const finish = (result: HttpMetadataResponse | Error): void => {
         if (settled) return;
         settled = true;
@@ -211,14 +246,37 @@ export class HttpMetadataResolver implements MetadataResolver {
       });
 
       const timeout = setTimeout(() => {
-        req.destroy(new MetadataTimeoutError('metadata request timed out'));
+        finish(new MetadataTimeoutError('metadata request timed out'));
+        destroyActive();
       }, this.timeoutMs);
 
       req.on('error', (err) => {
+        destroyDecoders();
         finish(err instanceof Error ? err : new Error(String(err)));
       });
 
+      req.on('upgrade', (_res, socket) => {
+        socket.destroy();
+        finish(new Error('metadata server sent unexpected upgrade'));
+        destroyActive();
+      });
+
+      req.on('close', () => {
+        if (!settled && !gotResponse) {
+          destroyDecoders();
+          finish(new Error('metadata request closed before response'));
+        }
+      });
+
       req.on('response', (res) => {
+        gotResponse = true;
+        activeRes = res;
+        if (settled) {
+          res.on('error', () => {});
+          res.destroy();
+          return;
+        }
+
         const statusCode = res.statusCode ?? 0;
         if (statusCode < 200 || statusCode >= 300) {
           res.on('error', () => {});
@@ -227,12 +285,9 @@ export class HttpMetadataResolver implements MetadataResolver {
           return;
         }
 
-        let decoder: Transform | null = null;
         const rejectOversizedResponse = (): void => {
-          decoder?.destroy();
-          res.destroy();
-          req.destroy();
           finish(new RangeError(`metadata response exceeds ${this.maxResponseBytes} bytes`));
+          destroyActive();
         };
 
         const rawLength = res.headers['content-length'];
@@ -243,15 +298,12 @@ export class HttpMetadataResolver implements MetadataResolver {
           return;
         }
 
-        const rawEncoding = res.headers['content-encoding'];
-        const encoding = (Array.isArray(rawEncoding) ? rawEncoding[0] : rawEncoding)?.trim().toLowerCase();
         try {
-          decoder = createDecompressor(encoding);
+          decoders = createDecompressors(res.headers['content-encoding']);
         } catch (err) {
           res.on('error', () => {});
-          res.destroy();
-          req.destroy();
           finish(err instanceof Error ? err : new Error(String(err)));
+          destroyActive();
           return;
         }
 
@@ -265,10 +317,13 @@ export class HttpMetadataResolver implements MetadataResolver {
         let decodedBytes = 0;
         let responseEnded = false;
 
-        res.on('error', (err) => {
-          decoder?.destroy();
-          finish(err instanceof Error ? err : new Error(String(err)));
-        });
+        const finishBody = (): void => {
+          finish({
+            statusCode,
+            body: new TextDecoder('utf-8').decode(Buffer.concat(chunks, decodedBytes)),
+            serverDateMs,
+          });
+        };
 
         const collectDecoded = (chunk: Buffer | string): void => {
           if (settled) return;
@@ -281,22 +336,56 @@ export class HttpMetadataResolver implements MetadataResolver {
           chunks.push(buf);
         };
 
-        if (decoder) {
-          const activeDecoder = decoder;
-          activeDecoder.on('error', (err) => {
-            res.destroy();
-            req.destroy();
-            finish(err instanceof Error ? err : new Error(String(err)));
-          });
-          activeDecoder.on('data', collectDecoded);
-          activeDecoder.on('end', () => {
-            finish({
-              statusCode,
-              body: Buffer.concat(chunks, decodedBytes).toString('utf8'),
-              serverDateMs,
+        res.on('error', (err) => {
+          destroyDecoders();
+          finish(err instanceof Error ? err : new Error(String(err)));
+        });
+
+        res.on('close', () => {
+          if (!settled && !responseEnded && !res.complete) {
+            destroyDecoders();
+            finish(new Error('metadata response aborted'));
+          }
+        });
+
+        const firstDecoder = decoders[0];
+        const lastDecoder = decoders[decoders.length - 1];
+
+        res.on('end', () => {
+          responseEnded = true;
+          if (settled) return;
+          if (firstDecoder) firstDecoder.end();
+          else finishBody();
+        });
+
+        if (firstDecoder && lastDecoder) {
+          for (const stage of decoders) {
+            stage.on('error', (err) => {
+              finish(err instanceof Error ? err : new Error(String(err)));
+              destroyActive();
             });
-          });
-          // Bound both raw wire bytes and decompressed output to prevent compressed zip-bomb OOM.
+          }
+          // Bound intermediate stages as well as raw wire and final decoded output.
+          for (let i = 0; i < decoders.length - 1; i += 1) {
+            const current = decoders[i]!;
+            const next = decoders[i + 1]!;
+            let stageBytes = 0;
+            current.on('data', (chunk: Buffer | string) => {
+              if (settled) return;
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              stageBytes += buf.byteLength;
+              if (stageBytes > this.maxResponseBytes) {
+                rejectOversizedResponse();
+                return;
+              }
+              next.write(buf);
+            });
+            current.on('end', () => {
+              if (!settled) next.end();
+            });
+          }
+          lastDecoder.on('data', collectDecoded);
+          lastDecoder.on('end', finishBody);
           res.on('data', (chunk: Buffer | string) => {
             if (settled) return;
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -305,33 +394,10 @@ export class HttpMetadataResolver implements MetadataResolver {
               rejectOversizedResponse();
               return;
             }
-            activeDecoder.write(buf);
-          });
-          res.on('end', () => {
-            responseEnded = true;
-            if (!settled) activeDecoder.end();
-          });
-          res.on('close', () => {
-            if (!settled && !responseEnded && !res.complete) {
-              activeDecoder.destroy();
-              finish(new Error('metadata response aborted'));
-            }
+            firstDecoder.write(buf);
           });
         } else {
           res.on('data', collectDecoded);
-          res.on('end', () => {
-            responseEnded = true;
-            finish({
-              statusCode,
-              body: Buffer.concat(chunks, decodedBytes).toString('utf8'),
-              serverDateMs,
-            });
-          });
-          res.on('close', () => {
-            if (!settled && !responseEnded && !res.complete) {
-              finish(new Error('metadata response aborted'));
-            }
-          });
         }
       });
 

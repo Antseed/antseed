@@ -4,8 +4,7 @@ import { unwrapBracketedHost } from '../discovery/public-address.js';
 
 // Native ICE resolves hostnames outside Node's guardedLookup, so public-only mode requires public IP literals.
 function isPublicIceLiteral(address: string): boolean {
-  const bare = unwrapBracketedHost(address);
-  return net.isIP(bare) !== 0 && !isForbiddenIp(bare);
+  return !isForbiddenIp(unwrapBracketedHost(address));
 }
 
 function isTricklePlaceholder(address: string): boolean {

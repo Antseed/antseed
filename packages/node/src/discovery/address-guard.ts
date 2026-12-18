@@ -132,7 +132,7 @@ export async function assertPublicDialAddress(
   return addresses[0]!;
 }
 
-export function adaptDialLookup(
+function adaptDialLookup(
   lookupFn: DialAddressLookup,
   validate: (hostname: string, addresses: readonly string[]) => Error | null,
 ): net.LookupFunction {
@@ -152,7 +152,7 @@ export function adaptDialLookup(
   };
 }
 
-export function createPermissiveLookup(lookupFn: DialAddressLookup): net.LookupFunction {
+function createPermissiveLookup(lookupFn: DialAddressLookup): net.LookupFunction {
   return adaptDialLookup(lookupFn, (hostname, addresses) =>
     addresses.length === 0 ? new Error(`DNS returned no addresses for ${hostname}`) : null,
   );

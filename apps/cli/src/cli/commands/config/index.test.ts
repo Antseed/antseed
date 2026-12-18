@@ -217,6 +217,7 @@ test('local network opt-in keys can be set and reset via config set', async () =
   assert.deepEqual(networkNodeOptions(enabled.network), {
     noOfficialBootstrap: true,
     allowPrivateIPs: true,
+    allowPrivateAddresses: true,
   });
 
   await set(path, 'network.bootstrapNodes', '[]');
@@ -227,6 +228,7 @@ test('local network opt-in keys can be set and reset via config set', async () =
   assert.deepEqual(networkNodeOptions(reset.network), {
     noOfficialBootstrap: false,
     allowPrivateIPs: false,
+    allowPrivateAddresses: false,
   });
 });
 

@@ -4,7 +4,6 @@ import ora, { type Ora } from 'ora'
 import QRCode from 'qrcode'
 import { getGlobalOptions } from '../types.js'
 import { loadConfig } from '../../../config/loader.js'
-import { allowsPrivateAddresses } from '../../../config/network.js'
 import type { AntseedConfig } from '../../../config/types.js'
 import {
   loadCryptoContext,
@@ -15,8 +14,7 @@ import {
   parseUsdcToBaseUnits,
 } from '../../payment-utils.js'
 import { AntseedNode, peerRelaysSweeps } from '@antseed/node'
-import { parseBootstrapList, toBootstrapConfig } from '@antseed/node/discovery'
-import { buildBuyerBootstrapEntries } from './start.js'
+import { standaloneBuyerNodeOptions } from './start.js'
 import {
   DepositWatcher,
   reserveBaseUnits,
@@ -248,17 +246,7 @@ async function watchStandalone(
   let latestReceipt: AttributedSweepReceipt | null = null
   const ensureNode = async (): Promise<AntseedNode> => {
     if (node) return node
-    const bootstrapNodes = toBootstrapConfig(
-      parseBootstrapList(buildBuyerBootstrapEntries(config.network?.bootstrapNodes)),
-    )
-    node = new AntseedNode({
-      role: 'buyer',
-      bootstrapNodes,
-      allowPrivateIPs: true,
-      allowPrivateAddresses: allowsPrivateAddresses(config.network),
-      dataDir,
-      autoReconcileBuyerChannels: false,
-    })
+    node = new AntseedNode(standaloneBuyerNodeOptions(config.network, dataDir))
     await node.start()
     node.on('sweep:receipt', (event: AttributedSweepReceipt) => {
       if (supersedesSweepReceipt(latestReceipt, event)) latestReceipt = event

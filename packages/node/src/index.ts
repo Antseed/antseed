@@ -250,11 +250,8 @@ export {
   isBlockedHost,
   isForbiddenIp,
   assertPublicDialAddress,
-  adaptDialLookup,
   createGuardedLookup,
-  createPermissiveLookup,
   guardedLookup,
-  selectDialLookup,
   type DialAddressLookup,
 } from './discovery/address-guard.js';
 export { sanitizePeerDisplayName } from './discovery/display-name.js';

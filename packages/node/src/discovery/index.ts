@@ -65,11 +65,8 @@ export {
   isBlockedHost,
   isForbiddenIp,
   assertPublicDialAddress,
-  adaptDialLookup,
   createGuardedLookup,
-  createPermissiveLookup,
   guardedLookup,
-  selectDialLookup,
   type DialAddressLookup,
 } from './address-guard.js';
 export { sanitizePeerDisplayName } from './display-name.js';

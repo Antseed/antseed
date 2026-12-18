@@ -567,10 +567,11 @@ describe('SSRF address guard integration', () => {
     expect(lookupFn).toHaveBeenCalledTimes(2);
   });
 
-  it('falls back to the validated discoveryAddress when DNS blocks an advertised hostname override', async () => {
+  it('falls back to the validated discoveryAddress for concurrent callers when DNS blocks an advertised hostname override', async () => {
     const dialedEndpoints: Array<{ host: string; port: number }> = [];
     let activeConn: PeerConnection | undefined;
     let lastRegistered: { host: string; port: number } | undefined;
+    let releaseBlockedAttempt: (() => void) | undefined;
     const fakeManager = {
       getConnection: vi.fn(() => activeConn),
       registerPeerEndpoint: vi.fn((_peerId: PeerId, endpoint: { host: string; port: number }) => {
@@ -582,7 +583,9 @@ describe('SSRF address guard integration', () => {
         conn.on('error', () => {});
         activeConn = conn;
         if (lastRegistered?.host === 'split-horizon.seller.example') {
-          queueMicrotask(() => conn.fail(new BlockedAddressError('Refusing to dial split-horizon.seller.example: resolved to blocked address 10.0.0.5')));
+          releaseBlockedAttempt = () => {
+            conn.fail(new BlockedAddressError('Refusing to dial split-horizon.seller.example: resolved to blocked address 10.0.0.5'));
+          };
         } else {
           queueMicrotask(() => conn.setState(ConnectionState.Open));
         }
@@ -598,40 +601,62 @@ describe('SSRF address guard integration', () => {
       discoveryAddress: '34.134.97.133:6882',
     };
     const caps = new Map<PeerId, Set<string>>();
+    const onOpened = vi.fn();
 
-    // No options.lookupFn: exercises the production waitForOpen -> BlockedAddressError -> discoveryAddress fallback path.
-    const conn = await getOrOpenOutboundConnection(fakeManager, peer, caps, () => {});
-    expect(conn.state).toBe(ConnectionState.Open);
+    // Start both overlapping requests BEFORE the first dial fails so both share the fallback attempt.
+    const firstPending = getOrOpenOutboundConnection(fakeManager, peer, caps, onOpened);
+    const secondPending = getOrOpenOutboundConnection(fakeManager, peer, caps, onOpened);
+    expect(releaseBlockedAttempt).toBeTypeOf('function');
+    releaseBlockedAttempt!();
+
+    const [first, second] = await Promise.all([firstPending, secondPending]);
+    expect(first.state).toBe(ConnectionState.Open);
+    expect(second).toBe(first);
+    expect(onOpened).toHaveBeenCalledTimes(1);
     expect(dialedEndpoints).toEqual([
       { host: 'split-horizon.seller.example', port: 6882 },
       { host: '34.134.97.133', port: 6882 },
     ]);
 
     // Subsequent calls with the same PeerInfo reuse the open fallback connection without thrashing.
-    const reused = await getOrOpenOutboundConnection(fakeManager, peer, caps, () => {});
-    expect(reused).toBe(conn);
+    const reused = await getOrOpenOutboundConnection(fakeManager, peer, caps, onOpened);
+    expect(reused).toBe(first);
+    expect(onOpened).toHaveBeenCalledTimes(1);
     expect(dialedEndpoints).toHaveLength(2);
 
     // Fallback still runs through the exact same guard: a private discoveryAddress is refused.
     activeConn = undefined;
-    await expect(
-      getOrOpenOutboundConnection(
-        fakeManager,
-        { ...peer, discoveryAddress: '127.0.0.1:6882' },
-        caps,
-        () => {},
-      ),
-    ).rejects.toThrow(BlockedAddressError);
+    releaseBlockedAttempt = undefined;
+    const blockedFallbackPending = getOrOpenOutboundConnection(
+      fakeManager,
+      { ...peer, discoveryAddress: '127.0.0.1:6882' },
+      caps,
+      onOpened,
+    );
+    releaseBlockedAttempt!();
+    await expect(blockedFallbackPending).rejects.toThrow(BlockedAddressError);
 
-    // Resolver stub returning a private IP for the advertised hostname also falls back to discoveryAddress.
+    // Resolver stub returning a private IP for the advertised hostname also falls back cleanly for overlapping callers.
     activeConn = undefined;
     dialedEndpoints.length = 0;
+    onOpened.mockClear();
+    let releaseLookup: (() => void) | undefined;
     const lookupFn = vi.fn(async (hostname: string) => {
-      if (hostname === 'split-horizon.seller.example') return [{ address: '10.0.0.5', family: 4 }];
+      if (hostname === 'split-horizon.seller.example') {
+        await new Promise<void>((resolve) => { releaseLookup = resolve; });
+        return [{ address: '10.0.0.5', family: 4 }];
+      }
       return [{ address: '34.134.97.133', family: 4 }];
     });
-    const viaLookupStub = await getOrOpenOutboundConnection(fakeManager, peer, caps, () => {}, { lookupFn });
-    expect(viaLookupStub.state).toBe(ConnectionState.Open);
+    const stubFirst = getOrOpenOutboundConnection(fakeManager, peer, caps, onOpened, { lookupFn });
+    const stubSecond = getOrOpenOutboundConnection(fakeManager, peer, caps, onOpened, { lookupFn });
+    await Promise.resolve();
+    releaseLookup!();
+    const [viaLookupA, viaLookupB] = await Promise.all([stubFirst, stubSecond]);
+    expect(viaLookupA.state).toBe(ConnectionState.Open);
+    expect(viaLookupB).toBe(viaLookupA);
+    expect(onOpened).toHaveBeenCalledTimes(1);
+    expect(lookupFn).toHaveBeenCalledTimes(1);
     expect(lookupFn).toHaveBeenCalledWith('split-horizon.seller.example', { all: true });
     expect(dialedEndpoints).toEqual([{ host: '34.134.97.133', port: 6882 }]);
   });

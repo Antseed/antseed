@@ -13,6 +13,7 @@ import {
   isCompatibleBuyerProxy,
   isSupervisedProcess,
   resolveBuyerRouterName,
+  standaloneBuyerNodeOptions,
 } from './start.js';
 
 async function withProbeServer(
@@ -113,6 +114,47 @@ test('buyer start bootstrap entries respect explicit configured nodes', () => {
 test('buyer start bootstrap entries leave the official nodes out when noOfficialBootstrap is set', () => {
   assert.deepEqual(buildBuyerBootstrapEntries([], undefined, true), []);
   assert.deepEqual(buildBuyerBootstrapEntries(['127.0.0.1:40000'], undefined, true), ['127.0.0.1:40000']);
+});
+
+test('standalone buyer node options isolate discovery before allowing private addresses', () => {
+  const isolated = standaloneBuyerNodeOptions(
+    {
+      bootstrapNodes: ['127.0.0.1:16881'],
+      noOfficialBootstrap: true,
+      allowPrivateIPs: true,
+      bindHost: '127.0.0.1',
+    },
+    '/tmp/standalone-buyer',
+  );
+  assert.deepEqual(isolated.bootstrapNodes, [{ host: '127.0.0.1', port: 16881 }]);
+  assert.equal(isolated.noOfficialBootstrap, true);
+  assert.equal(isolated.allowPrivateIPs, true);
+  assert.equal(isolated.allowPrivateAddresses, true);
+  assert.equal(isolated.bindHost, '127.0.0.1');
+
+  // Empty bootstrap list with noOfficialBootstrap must not pull official bootstrap nodes back in.
+  const isolatedEmpty = standaloneBuyerNodeOptions(
+    { bootstrapNodes: [], noOfficialBootstrap: true, allowPrivateIPs: true },
+    '/tmp/standalone-buyer',
+  );
+  assert.deepEqual(isolatedEmpty.bootstrapNodes, []);
+  assert.equal(isolatedEmpty.noOfficialBootstrap, true);
+  assert.equal(isolatedEmpty.allowPrivateAddresses, true);
+
+  // Custom public bootstrap nodes without explicit allowPrivateIPs keep private dialing blocked.
+  const customPublic = standaloneBuyerNodeOptions(
+    { bootstrapNodes: ['bootstrap.example:6881'], noOfficialBootstrap: true },
+    '/tmp/standalone-buyer',
+  );
+  assert.deepEqual(customPublic.bootstrapNodes, [{ host: 'bootstrap.example', port: 6881 }]);
+  assert.equal(customPublic.noOfficialBootstrap, true);
+  assert.equal(customPublic.allowPrivateAddresses, false);
+
+  // Default public config uses official bootstrap nodes and keeps private dialing blocked.
+  const publicDefault = standaloneBuyerNodeOptions({ bootstrapNodes: [] }, '/tmp/standalone-buyer');
+  assert.ok((publicDefault.bootstrapNodes?.length ?? 0) > 0);
+  assert.equal(publicDefault.noOfficialBootstrap, undefined);
+  assert.equal(publicDefault.allowPrivateAddresses, false);
 });
 
 test('buyer start defaults router name to local', () => {

@@ -7,13 +7,16 @@ export interface NetworkNodeOptions {
   natTraversal?: boolean;
   noOfficialBootstrap?: boolean;
   allowPrivateIPs?: boolean;
+  allowPrivateAddresses: boolean;
   dhtOperationTimeoutMs?: number;
 }
 
 /**
  * `AntseedNode` options from the `network` config section and the port flags
- * (a flag wins). A setting that is not given stays out, so the node's default
- * applies. Port 0 is a setting: it asks the OS for a free port.
+ * (a flag wins). Unset discovery/port fields stay out so the node's defaults
+ * apply; `allowPrivateAddresses` is always explicit so CLI discovery defaults
+ * cannot silently disable outbound private-address blocking. Port 0 is a
+ * setting: it asks the OS for a free port.
  */
 export function networkNodeOptions(
   network: NetworkCLIConfig,
@@ -30,6 +33,7 @@ export function networkNodeOptions(
     ...(network.natTraversal !== undefined ? { natTraversal: network.natTraversal } : {}),
     ...(network.noOfficialBootstrap !== undefined ? { noOfficialBootstrap: network.noOfficialBootstrap } : {}),
     ...(network.allowPrivateIPs !== undefined ? { allowPrivateIPs: network.allowPrivateIPs } : {}),
+    allowPrivateAddresses: allowsPrivateAddresses(network),
     ...(network.dhtOperationTimeoutMs !== undefined ? { dhtOperationTimeoutMs: network.dhtOperationTimeoutMs } : {}),
   };
 }

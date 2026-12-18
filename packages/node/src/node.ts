@@ -3347,23 +3347,30 @@ export class AntseedNode extends EventEmitter {
     return this._config.allowPrivateIPs === true && this._config.noOfficialBootstrap === true;
   }
 
-  private _resolvePublicAddress(result: LookupResult): string | undefined {
+  private _resolvePeerAddresses(result: LookupResult): Pick<PeerInfo, 'publicAddress' | 'discoveryAddress'> {
     const allowPrivate = this._allowsPrivateAddresses();
+    const discoveryAddress = (allowPrivate || !isBlockedHost(result.host))
+      ? formatPublicAddress(result.host, result.port)
+      : undefined;
     const metadataPublicAddress = result.metadata.publicAddress?.trim();
     if (metadataPublicAddress) {
       const parsed = parsePublicAddress(metadataPublicAddress);
       if (parsed !== null) {
         if (allowPrivate || !isBlockedHost(parsed.host)) {
-          return formatPublicAddress(parsed.host, parsed.port);
+          const publicAddress = formatPublicAddress(parsed.host, parsed.port);
+          return {
+            publicAddress,
+            ...(discoveryAddress && discoveryAddress !== publicAddress ? { discoveryAddress } : {}),
+          };
         }
         debugWarn(`[Node] Ignoring blocked metadata publicAddress ${metadataPublicAddress} from ${result.host}:${result.port}`);
       }
     }
-    if (!allowPrivate && isBlockedHost(result.host)) {
+    if (!discoveryAddress) {
       debugWarn(`[Node] Ignoring blocked DHT endpoint ${result.host}:${result.port}`);
-      return undefined;
+      return {};
     }
-    return formatPublicAddress(result.host, result.port);
+    return { publicAddress: discoveryAddress };
   }
 
   private _lookupResultToPeerInfo(result: LookupResult): PeerInfo {
@@ -3379,10 +3386,6 @@ export class AntseedNode extends EventEmitter {
     const providerServiceCapabilities = nonEmpty(matrices.providerServiceCapabilities);
     const providerServiceHealth = nonEmpty(matrices.providerServiceHealth);
     const providerServicePerformance = nonEmpty(matrices.providerServicePerformance);
-    const publicAddress = this._resolvePublicAddress(result);
-    const discoveryAddress = (this._allowsPrivateAddresses() || !isBlockedHost(result.host))
-      ? formatPublicAddress(result.host, result.port)
-      : undefined;
 
     return {
       peerId: result.metadata.peerId,
@@ -3399,8 +3402,7 @@ export class AntseedNode extends EventEmitter {
       ...(result.metadata.capabilities && result.metadata.capabilities.length > 0
         ? { capabilities: [...result.metadata.capabilities] }
         : {}),
-      ...(publicAddress ? { publicAddress } : {}),
-      ...(discoveryAddress && discoveryAddress !== publicAddress ? { discoveryAddress } : {}),
+      ...this._resolvePeerAddresses(result),
       ...(providerPricing ? { providerPricing } : {}),
       ...(providerServiceCategories ? { providerServiceCategories } : {}),
       ...(providerServiceApiProtocols ? { providerServiceApiProtocols } : {}),

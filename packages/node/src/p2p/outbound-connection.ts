@@ -9,14 +9,14 @@ import type { ConnectionConfig } from "../types/connection.js";
 import { ConnectionState } from "../types/connection.js";
 import type { PeerId, PeerInfo } from "../types/peer.js";
 import { debugLog, debugWarn } from "../utils/debug.js";
-import type { ConnectionManager, PeerConnection } from "./connection-manager.js";
+import type { ConnectionManager, PeerConnection, PeerEndpoint } from "./connection-manager.js";
 
 export interface OutboundConnectionOptions {
   allowPrivateAddresses?: boolean;
   lookupFn?: DialAddressLookup;
 }
 
-export function parsePeerAddress(address: string): { host: string; port: number } {
+export function parsePeerAddress(address: string): PeerEndpoint {
   const parsed = parsePublicAddress(address);
   if (parsed) return parsed;
   const trimmed = address.trim();
@@ -63,41 +63,18 @@ function waitForOpen(conn: PeerConnection, peerId: PeerId): Promise<void> {
  * peer, the shared map already holds the new endpoint and would hide the move
  * from the other identities' stale connections.
  */
-const connectionEndpoints = new WeakMap<PeerConnection, { host: string; port: number }>();
+const connectionEndpoints = new WeakMap<PeerConnection, PeerEndpoint>();
 
-async function dialEndpoint(
-  connectionManager: ConnectionManager,
-  peerId: PeerId,
-  endpoint: { host: string; port: number } | undefined,
-  recordedEndpoint: { host: string; port: number } | undefined,
-  capabilities: Set<string>,
-  allowPrivate: boolean,
-  lookupFn: DialAddressLookup | undefined,
-): Promise<PeerConnection> {
-  if (endpoint) {
-    if (!allowPrivate) {
-      if (isBlockedHost(endpoint.host)) {
-        throw new BlockedAddressError(`Refusing to dial blocked address: ${endpoint.host}`);
-      }
-      if (lookupFn) {
-        await assertPublicDialAddress(endpoint.host, lookupFn);
-      }
-    }
-    connectionManager.registerPeerEndpoint(peerId, endpoint);
-    debugLog(`[Node] Connecting to ${peerId.slice(0, 12)}... at ${endpoint.host}:${endpoint.port}`);
-  } else {
-    debugWarn(`[Node] Peer ${peerId.slice(0, 12)}... has no public address`);
-  }
+type InFlightDial = {
+  endpointKey: string;
+  promise: Promise<PeerConnection>;
+};
 
-  const connConfig: ConnectionConfig = {
-    remotePeerId: peerId,
-    isInitiator: true,
-    remoteCapabilities: [...capabilities],
-  };
-  const conn = connectionManager.createConnection(connConfig);
-  if (recordedEndpoint) connectionEndpoints.set(conn, recordedEndpoint);
-  await waitForOpen(conn, peerId);
-  return conn;
+// Share dial-and-fallback attempts per manager+peer so concurrent callers wait on fallback too.
+const inFlightDials = new WeakMap<ConnectionManager, Map<PeerId, InFlightDial>>();
+
+function endpointKey(endpoint: PeerEndpoint | undefined): string {
+  return endpoint ? `${endpoint.host}:${endpoint.port}` : "";
 }
 
 /**
@@ -114,22 +91,34 @@ export async function getOrOpenOutboundConnection(
   options?: OutboundConnectionOptions,
 ): Promise<PeerConnection> {
   const allowPrivate = options?.allowPrivateAddresses ?? false;
-  const endpoint = peer.publicAddress ? parsePeerAddress(peer.publicAddress) : undefined;
-  if (endpoint && !allowPrivate && isBlockedHost(endpoint.host)) {
-    throw new BlockedAddressError(`Refusing to dial blocked address: ${endpoint.host}`);
+  const advertisedEndpoint = peer.publicAddress ? parsePeerAddress(peer.publicAddress) : undefined;
+  if (advertisedEndpoint && !allowPrivate && isBlockedHost(advertisedEndpoint.host)) {
+    throw new BlockedAddressError(`Refusing to dial blocked address: ${advertisedEndpoint.host}`);
+  }
+
+  const capabilities = new Set(peer.capabilities ?? peer.metadata?.capabilities ?? []);
+  peerCapabilities.set(peer.peerId, capabilities);
+
+  let managerInFlight = inFlightDials.get(connectionManager);
+  if (!managerInFlight) {
+    managerInFlight = new Map();
+    inFlightDials.set(connectionManager, managerInFlight);
+  }
+  const targetKey = endpointKey(advertisedEndpoint);
+  const existingInFlight = managerInFlight.get(peer.peerId);
+  if (existingInFlight && existingInFlight.endpointKey === targetKey) {
+    return existingInFlight.promise;
   }
 
   const existing = connectionManager.getConnection(peer.peerId);
-  const capabilities = new Set(peer.capabilities ?? peer.metadata?.capabilities ?? []);
-  peerCapabilities.set(peer.peerId, capabilities);
   let endpointChanged = false;
 
   // Only outbound connections have a registered endpoint; inbound ones are
   // not subject to pinned-peer routing.
-  if (existing && endpoint) {
+  if (existing && advertisedEndpoint) {
     const currentEndpoint = connectionEndpoints.get(existing);
-    if (currentEndpoint && (currentEndpoint.host !== endpoint.host || currentEndpoint.port !== endpoint.port)) {
-      debugLog(`[Node] Peer ${peer.peerId.slice(0, 12)}... endpoint changed from ${currentEndpoint.host}:${currentEndpoint.port} to ${endpoint.host}:${endpoint.port}, reconnecting`);
+    if (currentEndpoint && (currentEndpoint.host !== advertisedEndpoint.host || currentEndpoint.port !== advertisedEndpoint.port)) {
+      debugLog(`[Node] Peer ${peer.peerId.slice(0, 12)}... endpoint changed from ${currentEndpoint.host}:${currentEndpoint.port} to ${advertisedEndpoint.host}:${advertisedEndpoint.port}, reconnecting`);
       existing.close();
       peerCapabilities.set(peer.peerId, capabilities);
       endpointChanged = true;
@@ -150,39 +139,68 @@ export async function getOrOpenOutboundConnection(
     return existing;
   }
 
-  let conn: PeerConnection;
-  try {
-    conn = await dialEndpoint(
-      connectionManager,
-      peer.peerId,
-      endpoint,
-      endpoint,
-      capabilities,
-      allowPrivate,
-      options?.lookupFn,
-    );
-  } catch (err) {
-    // If DNS blocked an advertised hostname override, retry once against the verified discovery endpoint.
-    const fallback = !allowPrivate && err instanceof BlockedAddressError && peer.discoveryAddress
-      ? parsePeerAddress(peer.discoveryAddress)
-      : undefined;
-    if (!fallback || (endpoint && fallback.host === endpoint.host && fallback.port === endpoint.port)) {
-      throw err;
+  const dialEndpoint = async (target: PeerEndpoint | undefined): Promise<PeerConnection> => {
+    if (target) {
+      if (!allowPrivate) {
+        if (isBlockedHost(target.host)) {
+          throw new BlockedAddressError(`Refusing to dial blocked address: ${target.host}`);
+        }
+        if (options?.lookupFn) {
+          await assertPublicDialAddress(target.host, options.lookupFn);
+        }
+      }
+      connectionManager.registerPeerEndpoint(peer.peerId, target);
+      debugLog(`[Node] Connecting to ${peer.peerId.slice(0, 12)}... at ${target.host}:${target.port}`);
+    } else {
+      debugWarn(`[Node] Peer ${peer.peerId.slice(0, 12)}... has no public address`);
     }
-    debugWarn(`[Node] Advertised endpoint blocked for ${peer.peerId.slice(0, 12)}..., falling back to discovery endpoint ${fallback.host}:${fallback.port}`);
-    conn = await dialEndpoint(
-      connectionManager,
-      peer.peerId,
-      fallback,
-      endpoint ?? fallback,
-      capabilities,
-      allowPrivate,
-      options?.lookupFn,
-    );
-  }
 
-  debugLog(`[Node] Connected to ${peer.peerId.slice(0, 12)}... via ${conn.transportDescription}`);
-  peerCapabilities.set(peer.peerId, capabilities);
-  onOpened(conn);
-  return conn;
+    const connConfig: ConnectionConfig = {
+      remotePeerId: peer.peerId,
+      isInitiator: true,
+      remoteCapabilities: [...capabilities],
+    };
+    const conn = connectionManager.createConnection(connConfig);
+    const reuseEndpoint = advertisedEndpoint ?? target;
+    if (reuseEndpoint) connectionEndpoints.set(conn, reuseEndpoint);
+    await waitForOpen(conn, peer.peerId);
+    return conn;
+  };
+
+  let settled = false;
+  let inFlightEntry: InFlightDial | undefined;
+  const promise = (async () => {
+    try {
+      let conn: PeerConnection;
+      try {
+        conn = await dialEndpoint(advertisedEndpoint);
+      } catch (err) {
+        // If DNS blocked an advertised hostname override, retry once against the verified discovery endpoint.
+        const fallback = !allowPrivate && err instanceof BlockedAddressError && peer.discoveryAddress
+          ? parsePeerAddress(peer.discoveryAddress)
+          : undefined;
+        if (!fallback || (advertisedEndpoint && fallback.host === advertisedEndpoint.host && fallback.port === advertisedEndpoint.port)) {
+          throw err;
+        }
+        debugWarn(`[Node] Advertised endpoint blocked for ${peer.peerId.slice(0, 12)}..., falling back to discovery endpoint ${fallback.host}:${fallback.port}`);
+        conn = await dialEndpoint(fallback);
+      }
+
+      debugLog(`[Node] Connected to ${peer.peerId.slice(0, 12)}... via ${conn.transportDescription}`);
+      peerCapabilities.set(peer.peerId, capabilities);
+      onOpened(conn);
+      return conn;
+    } finally {
+      settled = true;
+      if (inFlightEntry && managerInFlight.get(peer.peerId) === inFlightEntry) {
+        managerInFlight.delete(peer.peerId);
+      }
+    }
+  })();
+
+  if (!settled) {
+    inFlightEntry = { endpointKey: targetKey, promise };
+    managerInFlight.set(peer.peerId, inFlightEntry);
+  }
+  return promise;
 }

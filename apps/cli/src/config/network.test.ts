@@ -8,9 +8,9 @@ import { AntseedNode, BlockedAddressError, toPeerId } from '@antseed/node';
 import { configFromObject } from './loader.js';
 import { allowsPrivateAddresses, networkNodeOptions } from './network.js';
 
-test('an unset network section adds nothing to the node options, so its defaults stay', () => {
-  assert.deepEqual(networkNodeOptions({ bootstrapNodes: [] }), {});
-  assert.deepEqual(networkNodeOptions(configFromObject({}).network), {});
+test('an unset network section adds nothing to the node options beyond explicit dial policy', () => {
+  assert.deepEqual(networkNodeOptions({ bootstrapNodes: [] }), { allowPrivateAddresses: false });
+  assert.deepEqual(networkNodeOptions(configFromObject({}).network), { allowPrivateAddresses: false });
 });
 
 test('network settings reach the node options, and port 0 counts as a setting', () => {
@@ -33,14 +33,15 @@ test('network settings reach the node options, and port 0 counts as a setting', 
     natTraversal: false,
     noOfficialBootstrap: true,
     allowPrivateIPs: true,
+    allowPrivateAddresses: true,
     dhtOperationTimeoutMs: 5000,
   });
 });
 
 test('a port flag wins over the config, 0 included; an unparsable flag leaves the config value', () => {
   const network = { bootstrapNodes: [], dhtPort: 7000, signalingPort: 7001 };
-  assert.deepEqual(networkNodeOptions(network, { dhtPort: 0, signalingPort: 7101 }), { dhtPort: 0, signalingPort: 7101 });
-  assert.deepEqual(networkNodeOptions(network, { dhtPort: Number.NaN }), { dhtPort: 7000, signalingPort: 7001 });
+  assert.deepEqual(networkNodeOptions(network, { dhtPort: 0, signalingPort: 7101 }), { dhtPort: 0, signalingPort: 7101, allowPrivateAddresses: false });
+  assert.deepEqual(networkNodeOptions(network, { dhtPort: Number.NaN }), { dhtPort: 7000, signalingPort: 7001, allowPrivateAddresses: false });
 });
 
 test('invalid network and auth-duration settings are refused', () => {
@@ -89,7 +90,6 @@ test('custom public bootstrap nodes alone keep the outbound private-address guar
     dhtPort: 0,
     bootstrapNodes: [],
     allowPrivateIPs: true,
-    allowPrivateAddresses: allowsPrivateAddresses(customPublicNetwork),
     ...networkNodeOptions(customPublicNetwork),
   });
   const isolatedLocalNetwork = configFromObject({
@@ -106,7 +106,6 @@ test('custom public bootstrap nodes alone keep the outbound private-address guar
     dhtPort: 0,
     bootstrapNodes: [],
     allowPrivateIPs: true,
-    allowPrivateAddresses: allowsPrivateAddresses(isolatedLocalNetwork),
     ...networkNodeOptions(isolatedLocalNetwork),
   });
 
