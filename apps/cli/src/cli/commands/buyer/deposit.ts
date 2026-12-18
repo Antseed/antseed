@@ -4,6 +4,7 @@ import ora, { type Ora } from 'ora'
 import QRCode from 'qrcode'
 import { getGlobalOptions } from '../types.js'
 import { loadConfig } from '../../../config/loader.js'
+import { allowsPrivateAddresses } from '../../../config/network.js'
 import type { AntseedConfig } from '../../../config/types.js'
 import {
   loadCryptoContext,
@@ -250,7 +251,14 @@ async function watchStandalone(
     const bootstrapNodes = toBootstrapConfig(
       parseBootstrapList(buildBuyerBootstrapEntries(config.network?.bootstrapNodes)),
     )
-    node = new AntseedNode({ role: 'buyer', bootstrapNodes, allowPrivateIPs: true, dataDir, autoReconcileBuyerChannels: false })
+    node = new AntseedNode({
+      role: 'buyer',
+      bootstrapNodes,
+      allowPrivateIPs: true,
+      allowPrivateAddresses: allowsPrivateAddresses(config.network),
+      dataDir,
+      autoReconcileBuyerChannels: false,
+    })
     await node.start()
     node.on('sweep:receipt', (event: AttributedSweepReceipt) => {
       if (supersedesSweepReceipt(latestReceipt, event)) latestReceipt = event

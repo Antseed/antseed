@@ -42,11 +42,11 @@ import {
 import { RequestRateLimiter } from "./request-rate-limiter.js";
 import {
   BlockedAddressError,
-  createGuardedLookup,
-  createPermissiveLookup,
   isBlockedHost,
+  selectDialLookup,
   type DialAddressLookup,
 } from "../discovery/address-guard.js";
+import { unwrapBracketedHost } from "../discovery/public-address.js";
 import { isAllowedRemoteIceCandidate, sanitizeRemoteRtcSdp } from "./webrtc-address-guard.js";
 
 let _nodeDatachannel: typeof import("node-datachannel") | null = null;
@@ -142,7 +142,7 @@ export interface ConnectionManagerOptions {
    * Default DEFAULT_METADATA_REQUESTS_PER_IP_PER_MINUTE.
    */
   metadataRequestsPerIpPerMinute?: number;
-  /** Allow outbound connections to private/loopback/link-local addresses. Default: false. */
+  /** Allow private/loopback/link-local addresses for outbound dialing and remote WebRTC ICE destinations. Default: false. */
   allowPrivateAddresses?: boolean;
   /** Injectable DNS lookup for outbound socket connect-time address validation. */
   lookupFn?: DialAddressLookup;
@@ -665,7 +665,7 @@ export class ConnectionManager extends EventEmitter {
   private _metadataRateLimiter: RequestRateLimiter;
   private _requireSecureTransport: boolean;
   private _allowPrivateAddresses: boolean;
-  private _lookupFn?: DialAddressLookup;
+  private _dialLookup: net.LookupFunction | undefined;
   private _acceptInboundAddress: ((remoteAddress: string) => boolean) | null;
   private _ipConnectionCounts = new Map<string, number>();
   private readonly _maxInboundConnections: number;
@@ -682,7 +682,7 @@ export class ConnectionManager extends EventEmitter {
     this._transportMode = ConnectionManager._detectTransportMode();
     this._requireSecureTransport = options?.requireSecureTransport ?? false;
     this._allowPrivateAddresses = options?.allowPrivateAddresses ?? false;
-    this._lookupFn = options?.lookupFn;
+    this._dialLookup = selectDialLookup(this._allowPrivateAddresses, options?.lookupFn);
     this._acceptInboundAddress = options?.acceptInboundAddress ?? null;
     this._maxInboundConnections = options?.maxInboundConnections ?? DEFAULT_MAX_INBOUND_CONNECTIONS;
     this._maxInboundConnectionsPerIp = options?.maxInboundConnectionsPerIp ?? DEFAULT_MAX_INBOUND_CONNECTIONS_PER_IP;
@@ -916,17 +916,11 @@ export class ConnectionManager extends EventEmitter {
   }
 
   private _connectOutboundSocket(endpoint: PeerEndpoint): Socket {
-    const trimmed = endpoint.host.trim();
-    const host = trimmed.startsWith("[") && trimmed.endsWith("]")
-      ? trimmed.slice(1, -1)
-      : trimmed;
-    const lookup = this._allowPrivateAddresses
-      ? (this._lookupFn ? createPermissiveLookup(this._lookupFn) : undefined)
-      : createGuardedLookup(this._lookupFn);
+    const host = unwrapBracketedHost(endpoint.host);
     return net.connect({
       host,
       port: endpoint.port,
-      ...(lookup ? { lookup } : {}),
+      ...(this._dialLookup ? { lookup: this._dialLookup } : {}),
     });
   }
 
@@ -1562,12 +1556,12 @@ export class ConnectionManager extends EventEmitter {
           conn.fail(new Error(`Peer ${conn.remotePeerId} sent unsigned SDP`));
           return;
         }
-        const remoteSdp = conn.isInitiator && !this._allowPrivateAddresses
+        const remoteSdp = !this._allowPrivateAddresses
           ? sanitizeRemoteRtcSdp(signal.sdp)
           : signal.sdp;
         rtc.setRemoteDescription(remoteSdp, signal.descriptionType);
       } else {
-        if (conn.isInitiator && !this._allowPrivateAddresses && !isAllowedRemoteIceCandidate(signal.candidate)) {
+        if (!this._allowPrivateAddresses && !isAllowedRemoteIceCandidate(signal.candidate)) {
           return;
         }
         // Candidates stay unsigned: DTLS still verifies the cert against the

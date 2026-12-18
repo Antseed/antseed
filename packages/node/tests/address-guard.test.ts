@@ -1,7 +1,6 @@
-import { EventEmitter, once } from 'node:events';
+import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import http from 'node:http';
-import type { LookupAddress } from 'node:dns';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -182,47 +181,24 @@ describe('address-guard primitives', () => {
     expect(allErr).toBeInstanceOf(BlockedAddressError);
   });
 
-  it('uses consistent IPv6 endpoint parsing across discovery and dialing', () => {
-    // Ambiguous unbracketed IPv6 with 4-digit final segment is rejected by parsePublicAddress.
-    expect(parsePublicAddress('2001:4860:4860::1:8377')).toBeNull();
-    expect(parsePublicAddress('::ffff:127.0.0.1:8377')).toBeNull();
+  it('preserves legacy unbracketed IPv6 host:port parsing and aligns discovery with dialing', () => {
+    // Legacy unbracketed IPv6 host:port parses identically across both parsers and formats with brackets.
+    const legacy = parsePublicAddress('2001:4860:4860::1:8377');
+    expect(legacy).toEqual({ host: '2001:4860:4860::1', port: 8377 });
+    expect(parsePeerAddress('2001:4860:4860::1:8377')).toEqual(legacy);
+    expect(formatPublicAddress(legacy!.host, legacy!.port)).toBe('[2001:4860:4860::1]:8377');
+    expect(parsePublicAddress('::ffff:127.0.0.1:8377')).toEqual({ host: '::ffff:127.0.0.1', port: 8377 });
+    expect(parsePublicAddress('bad:multi:colon:8377')).toBeNull();
 
-    // Bracketed IPv6 parses identically in discovery and dialing.
-    const parsed = parsePublicAddress('[2001:4860:4860::1]:8377');
-    expect(parsed).toEqual({ host: '2001:4860:4860::1', port: 8377 });
-    const formatted = formatPublicAddress(parsed!.host, parsed!.port);
-    expect(formatted).toBe('[2001:4860:4860::1]:8377');
-    expect(parsePeerAddress(formatted)).toEqual(parsed);
+    const bracketed = parsePublicAddress('[2001:4860:4860::1]:8377');
+    expect(bracketed).toEqual({ host: '2001:4860:4860::1', port: 8377 });
+    expect(parsePeerAddress('[2001:4860:4860::1]:8377')).toEqual(bracketed);
 
     expect(parsePeerAddress('34.134.97.133:6882')).toEqual({ host: '34.134.97.133', port: 6882 });
     expect(parsePeerAddress('  34.134.97.133 : 6882 ')).toEqual({ host: '34.134.97.133', port: 6882 });
     expect(parsePeerAddress('[::1]:8377')).toEqual({ host: '::1', port: 8377 });
     expect(parsePeerAddress('::1')).toEqual({ host: '::1', port: 6882 });
     expect(parsePeerAddress('seller.example.com')).toEqual({ host: 'seller.example.com', port: 6882 });
-
-    const node = new AntseedNode({ role: 'buyer' });
-    const ambiguous = (node as any)._lookupResultToPeerInfo({
-      host: '34.134.97.133',
-      port: 6882,
-      metadata: buildMetadata({ publicAddress: '2001:4860:4860::1:8377' }),
-    }) as PeerInfo;
-    expect(ambiguous.publicAddress).toBe('34.134.97.133:6882');
-
-    const bracketed = (node as any)._lookupResultToPeerInfo({
-      host: '34.134.97.133',
-      port: 6882,
-      metadata: buildMetadata({ publicAddress: '[2001:4860:4860::1]:8377' }),
-    }) as PeerInfo;
-    expect(bracketed.publicAddress).toBe('[2001:4860:4860::1]:8377');
-    expect(parsePeerAddress(bracketed.publicAddress!)).toEqual({ host: '2001:4860:4860::1', port: 8377 });
-
-    const v6Dht = (node as any)._lookupResultToPeerInfo({
-      host: '2001:4860:4860::8888',
-      port: 14532,
-      metadata: buildMetadata(),
-    }) as PeerInfo;
-    expect(v6Dht.publicAddress).toBe('[2001:4860:4860::8888]:14532');
-    expect(parsePeerAddress(v6Dht.publicAddress!)).toEqual({ host: '2001:4860:4860::8888', port: 14532 });
   });
 
   it('filters blocked WebRTC ICE candidates and validates SDP addresses in public-only mode', () => {
@@ -330,69 +306,6 @@ describe('SSRF address guard integration', () => {
     };
   }
 
-  it('ignores blocked metadata publicAddress overrides and falls back to the public DHT host', () => {
-    const node = new AntseedNode({ role: 'buyer' });
-    const blockedOverrides = [
-      '127.0.0.1:8377',
-      '10.0.0.1:6882',
-      '169.254.169.254:80',
-      '100.64.0.1:6882',
-      '172.16.0.1:6882',
-      '192.168.1.1:6882',
-      '[::1]:8377',
-      '[fc00::1]:6882',
-      '[::ffff:127.0.0.1]:8377',
-      'localhost:8377',
-    ];
-
-    for (const publicAddress of blockedOverrides) {
-      const peer = (node as any)._lookupResultToPeerInfo({
-        host: '34.134.97.133',
-        port: 6882,
-        metadata: buildMetadata({ publicAddress }),
-      }) as PeerInfo;
-      expect(peer.publicAddress, publicAddress).toBe('34.134.97.133:6882');
-    }
-  });
-
-  it('still blocks private metadata publicAddress on public DHT even when allowPrivateIPs is set', () => {
-    const node = new AntseedNode({ role: 'buyer', allowPrivateIPs: true });
-    const peer = (node as any)._lookupResultToPeerInfo({
-      host: '34.134.97.133',
-      port: 6882,
-      metadata: buildMetadata({ publicAddress: '169.254.169.254:80' }),
-    }) as PeerInfo;
-    expect(peer.publicAddress).toBe('34.134.97.133:6882');
-  });
-
-  it('drops publicAddress when both metadata and DHT host are private by default', () => {
-    const node = new AntseedNode({ role: 'buyer' });
-    const peer = (node as any)._lookupResultToPeerInfo({
-      host: '127.0.0.1',
-      port: 6882,
-      metadata: buildMetadata({ publicAddress: '127.0.0.1:8377' }),
-    }) as PeerInfo;
-    expect(peer.publicAddress).toBeUndefined();
-  });
-
-  it('allows private addresses when explicitly opted in or in isolated local DHT mode', () => {
-    const explicit = new AntseedNode({ role: 'buyer', allowPrivateAddresses: true });
-    const explicitPeer = (explicit as any)._lookupResultToPeerInfo({
-      host: '127.0.0.1',
-      port: 6882,
-      metadata: buildMetadata({ publicAddress: '127.0.0.1:8377' }),
-    }) as PeerInfo;
-    expect(explicitPeer.publicAddress).toBe('127.0.0.1:8377');
-
-    const isolated = new AntseedNode({ role: 'buyer', allowPrivateIPs: true, noOfficialBootstrap: true });
-    const isolatedPeer = (isolated as any)._lookupResultToPeerInfo({
-      host: '127.0.0.1',
-      port: 6882,
-      metadata: buildMetadata(),
-    }) as PeerInfo;
-    expect(isolatedPeer.publicAddress).toBe('127.0.0.1:6882');
-  });
-
   it('discovers and serves requests on a local loopback DHT using the documented local settings', async () => {
     const bootstrap = new DHTNode({
       peerId: '0'.repeat(40) as PeerId,
@@ -477,6 +390,41 @@ describe('SSRF address guard integration', () => {
     expect(JSON.parse(new TextDecoder().decode(response.body))).toEqual({ ok: true });
   }, 15_000);
 
+  it('allows an upgraded seller configured with a legacy unbracketed IPv6 publicAddress to serve valid metadata', async () => {
+    const sellerDir = await mkdtemp(join(tmpdir(), 'antseed-legacy-v6-seller-'));
+    cleanups.push(() => rm(sellerDir, { recursive: true, force: true }));
+    const seller = new AntseedNode({
+      role: 'seller',
+      dataDir: sellerDir,
+      identity: sellerIdentity,
+      dhtPort: 0,
+      signalingPort: 0,
+      bindHost: '127.0.0.1',
+      natTraversal: false,
+      bootstrapNodes: [],
+      noOfficialBootstrap: true,
+      allowPrivateIPs: true,
+      publicAddress: '2001:4860:4860::1:14532',
+      relayer: { enabled: false },
+    });
+    seller.registerProvider({
+      name: 'openai',
+      services: ['test-model'],
+      pricing: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+      maxConcurrency: 1,
+      getCapacity: () => ({ current: 0, max: 1 }),
+      handleRequest: async () => { throw new Error('unused'); },
+    });
+    cleanups.push(() => seller.stop());
+    await seller.start();
+
+    const metadata = await new HttpMetadataResolver({ allowPrivateAddresses: true }).resolve({
+      host: '127.0.0.1',
+      port: seller.signalingPort,
+    });
+    expect(metadata?.publicAddress).toBe('2001:4860:4860::1:14532');
+  });
+
   it('blocks HttpMetadataResolver literal private/loopback hosts (including padded whitespace) without dialing', async () => {
     const requestSpy = vi.spyOn(http, 'request');
     const resolver = new HttpMetadataResolver({ timeoutMs: 100, failureCooldownMs: 0 });
@@ -500,66 +448,6 @@ describe('SSRF address guard integration', () => {
       expect(await resolver.resolve({ host, port: 6882 }), host).toBeNull();
     }
     expect(requestSpy).not.toHaveBeenCalled();
-  });
-
-  it('defeats 0-TTL DNS rebinding in HttpMetadataResolver with a single atomic lookup per request', async () => {
-    let lookupCalls = 0;
-    const dialedIps: string[] = [];
-    const metadata = buildMetadata();
-
-    const rebindingLookup = vi.fn(async () => {
-      lookupCalls += 1;
-      if (lookupCalls === 1) return [{ address: '198.51.100.20', family: 4 }];
-      return [{ address: '169.254.169.254', family: 4 }];
-    });
-
-    vi.spyOn(http, 'request').mockImplementation(((options: http.RequestOptions) => {
-      const req = new EventEmitter() as http.ClientRequest;
-      req.destroy = ((err?: Error) => {
-        if (err) queueMicrotask(() => req.emit('error', err));
-        return req;
-      }) as http.ClientRequest['destroy'];
-      req.end = (() => {
-        const lookupFn = options.lookup;
-        expect(lookupFn).toBeTypeOf('function');
-        lookupFn!(String(options.host), { all: true }, (err, addresses) => {
-          if (err) {
-            req.emit('error', err);
-            return;
-          }
-          const ips = Array.isArray(addresses)
-            ? (addresses as LookupAddress[]).map((entry) => entry.address)
-            : [String(addresses)];
-          dialedIps.push(...ips);
-          const res = new EventEmitter() as http.IncomingMessage;
-          res.statusCode = 200;
-          res.headers = { 'content-type': 'application/json' };
-          res.complete = true;
-          res.destroy = (() => res) as http.IncomingMessage['destroy'];
-          req.emit('response', res);
-          res.emit('data', Buffer.from(JSON.stringify(metadata), 'utf8'));
-          res.emit('end');
-        });
-        return req;
-      }) as http.ClientRequest['end'];
-      return req;
-    }) as typeof http.request);
-
-    const resolver = new HttpMetadataResolver({
-      timeoutMs: 200,
-      failureCooldownMs: 0,
-      lookupFn: rebindingLookup,
-    });
-
-    const first = await resolver.resolve({ host: 'rebind.attacker.example', port: 6882 });
-    expect(first?.peerId).toBe(sellerIdentity.peerId);
-    expect(rebindingLookup).toHaveBeenCalledTimes(1);
-    expect(dialedIps).toEqual(['198.51.100.20']);
-
-    const second = await resolver.resolve({ host: 'rebind.attacker.example', port: 6882 });
-    expect(second).toBeNull();
-    expect(rebindingLookup).toHaveBeenCalledTimes(2);
-    expect(dialedIps).toEqual(['198.51.100.20']);
   });
 
   it('blocks real http.request DNS resolution to loopback without opening a TCP socket', async () => {
@@ -679,6 +567,75 @@ describe('SSRF address guard integration', () => {
     expect(lookupFn).toHaveBeenCalledTimes(2);
   });
 
+  it('falls back to the validated discoveryAddress when DNS blocks an advertised hostname override', async () => {
+    const dialedEndpoints: Array<{ host: string; port: number }> = [];
+    let activeConn: PeerConnection | undefined;
+    let lastRegistered: { host: string; port: number } | undefined;
+    const fakeManager = {
+      getConnection: vi.fn(() => activeConn),
+      registerPeerEndpoint: vi.fn((_peerId: PeerId, endpoint: { host: string; port: number }) => {
+        lastRegistered = endpoint;
+        dialedEndpoints.push(endpoint);
+      }),
+      createConnection: vi.fn((config: { remotePeerId: PeerId; isInitiator: boolean }) => {
+        const conn = new PeerConnection(config);
+        conn.on('error', () => {});
+        activeConn = conn;
+        if (lastRegistered?.host === 'split-horizon.seller.example') {
+          queueMicrotask(() => conn.fail(new BlockedAddressError('Refusing to dial split-horizon.seller.example: resolved to blocked address 10.0.0.5')));
+        } else {
+          queueMicrotask(() => conn.setState(ConnectionState.Open));
+        }
+        return conn;
+      }),
+    } as unknown as ConnectionManager;
+
+    const peer: PeerInfo = {
+      peerId: sellerIdentity.peerId,
+      lastSeen: Date.now(),
+      providers: ['openai'],
+      publicAddress: 'split-horizon.seller.example:6882',
+      discoveryAddress: '34.134.97.133:6882',
+    };
+    const caps = new Map<PeerId, Set<string>>();
+
+    // No options.lookupFn: exercises the production waitForOpen -> BlockedAddressError -> discoveryAddress fallback path.
+    const conn = await getOrOpenOutboundConnection(fakeManager, peer, caps, () => {});
+    expect(conn.state).toBe(ConnectionState.Open);
+    expect(dialedEndpoints).toEqual([
+      { host: 'split-horizon.seller.example', port: 6882 },
+      { host: '34.134.97.133', port: 6882 },
+    ]);
+
+    // Subsequent calls with the same PeerInfo reuse the open fallback connection without thrashing.
+    const reused = await getOrOpenOutboundConnection(fakeManager, peer, caps, () => {});
+    expect(reused).toBe(conn);
+    expect(dialedEndpoints).toHaveLength(2);
+
+    // Fallback still runs through the exact same guard: a private discoveryAddress is refused.
+    activeConn = undefined;
+    await expect(
+      getOrOpenOutboundConnection(
+        fakeManager,
+        { ...peer, discoveryAddress: '127.0.0.1:6882' },
+        caps,
+        () => {},
+      ),
+    ).rejects.toThrow(BlockedAddressError);
+
+    // Resolver stub returning a private IP for the advertised hostname also falls back to discoveryAddress.
+    activeConn = undefined;
+    dialedEndpoints.length = 0;
+    const lookupFn = vi.fn(async (hostname: string) => {
+      if (hostname === 'split-horizon.seller.example') return [{ address: '10.0.0.5', family: 4 }];
+      return [{ address: '34.134.97.133', family: 4 }];
+    });
+    const viaLookupStub = await getOrOpenOutboundConnection(fakeManager, peer, caps, () => {}, { lookupFn });
+    expect(viaLookupStub.state).toBe(ConnectionState.Open);
+    expect(lookupFn).toHaveBeenCalledWith('split-horizon.seller.example', { all: true });
+    expect(dialedEndpoints).toEqual([{ host: '34.134.97.133', port: 6882 }]);
+  });
+
   it('refuses outbound dialing to loopback IPv4 literal and DNS rebinding without opening a socket', async () => {
     const trap = await startLocalTrapServer();
     const buyer = new ConnectionManager();
@@ -737,7 +694,10 @@ describe('SSRF address guard integration', () => {
     expect(trap.getConnections()).toBe(0);
   });
 
-  it('enforces outbound WebRTC SDP and ICE candidate address guard in ConnectionManager', () => {
+  it.each([
+    { role: 'initiator', isInitiator: true, sdpType: 'answer' as const, remoteIdentity: sellerIdentity },
+    { role: 'responder', isInitiator: false, sdpType: 'offer' as const, remoteIdentity: buyerIdentity },
+  ])('enforces WebRTC SDP and ICE candidate address guard for $role in ConnectionManager', ({ isInitiator, sdpType, remoteIdentity }) => {
     const manager = new ConnectionManager();
     managers.push(manager);
 
@@ -746,28 +706,28 @@ describe('SSRF address guard integration', () => {
       addRemoteCandidate: vi.fn(),
     };
 
-    const outboundConn = new PeerConnection({ remotePeerId: sellerIdentity.peerId, isInitiator: true });
-    outboundConn.on('error', () => {});
+    const conn = new PeerConnection({ remotePeerId: remoteIdentity.peerId, isInitiator });
+    conn.on('error', () => {});
 
-    // Blocked trickle ICE candidates (loopback, IMDS, hostname) are dropped before reaching native ICE.
+    // Blocked trickle ICE candidates (IMDS, hostname) are dropped before reaching native ICE.
     (manager as any)._applySignalToRtc(
       fakeRtc,
       { type: 'candidate', candidate: 'a=candidate:1 1 UDP 2130706431 169.254.169.254 80 typ host', mid: '0' },
-      outboundConn,
+      conn,
     );
     (manager as any)._applySignalToRtc(
       fakeRtc,
       { type: 'candidate', candidate: 'a=candidate:2 1 UDP 2130706431 rebind.attacker.example 80 typ host', mid: '0' },
-      outboundConn,
+      conn,
     );
     expect(fakeRtc.addRemoteCandidate).not.toHaveBeenCalled();
 
     // Public IP literal candidate passes through to native ICE.
     const publicCand = 'a=candidate:3 1 UDP 1686052607 198.51.100.20 58438 typ srflx raddr 192.168.1.50 rport 58438';
-    (manager as any)._applySignalToRtc(fakeRtc, { type: 'candidate', candidate: publicCand, mid: '0' }, outboundConn);
+    (manager as any)._applySignalToRtc(fakeRtc, { type: 'candidate', candidate: publicCand, mid: '0' }, conn);
     expect(fakeRtc.addRemoteCandidate).toHaveBeenCalledWith(publicCand, '0');
 
-    // Signed SDP with Trickle placeholder c=0.0.0.0 strips embedded private/hostname candidates after signature check.
+    // Signed SDP with Trickle placeholder c=0.0.0.0 strips embedded private candidates after signature verification.
     const mixedSdp = [
       'v=0',
       'o=rtc 1 0 IN IP4 127.0.0.1',
@@ -778,25 +738,25 @@ describe('SSRF address guard integration', () => {
       'a=candidate:1 1 UDP 2130706431 127.0.0.1 8377 typ host',
       'a=candidate:2 1 UDP 1686052607 198.51.100.20 58438 typ srflx raddr 192.168.1.50 rport 58438',
     ].join('\r\n');
-    const mixedAuth = buildSdpAuthEnvelope(sellerIdentity.peerId, sellerIdentity.wallet, 'answer', mixedSdp);
+    const mixedAuth = buildSdpAuthEnvelope(remoteIdentity.peerId, remoteIdentity.wallet, sdpType, mixedSdp);
     (manager as any)._applySignalToRtc(
       fakeRtc,
-      { type: 'sdp', sdp: mixedSdp, descriptionType: 'answer', auth: mixedAuth },
-      outboundConn,
+      { type: 'sdp', sdp: mixedSdp, descriptionType: sdpType, auth: mixedAuth },
+      conn,
     );
     expect(fakeRtc.setRemoteDescription).toHaveBeenCalledTimes(1);
     const passedSdp = fakeRtc.setRemoteDescription.mock.calls[0]![0] as string;
     expect(passedSdp).toContain('198.51.100.20');
     expect(passedSdp).not.toContain('127.0.0.1 8377');
 
-    // Signed SDP targeting IMDS in c= fails the outbound connection before reaching native ICE.
-    const imdsConn = new PeerConnection({ remotePeerId: sellerIdentity.peerId, isInitiator: true });
+    // Signed SDP targeting IMDS in c= fails the connection before reaching native ICE.
+    const imdsConn = new PeerConnection({ remotePeerId: remoteIdentity.peerId, isInitiator });
     imdsConn.on('error', () => {});
     const imdsSdp = 'v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 169.254.169.254\r\n';
-    const imdsAuth = buildSdpAuthEnvelope(sellerIdentity.peerId, sellerIdentity.wallet, 'answer', imdsSdp);
+    const imdsAuth = buildSdpAuthEnvelope(remoteIdentity.peerId, remoteIdentity.wallet, sdpType, imdsSdp);
     (manager as any)._applySignalToRtc(
       fakeRtc,
-      { type: 'sdp', sdp: imdsSdp, descriptionType: 'answer', auth: imdsAuth },
+      { type: 'sdp', sdp: imdsSdp, descriptionType: sdpType, auth: imdsAuth },
       imdsConn,
     );
     expect(imdsConn.state).toBe(ConnectionState.Failed);

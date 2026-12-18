@@ -50,7 +50,7 @@ describe.skipIf(!webrtcAvailable)('webrtc transport', () => {
   });
 
   it('connects over webrtc with signed sdp when the peer advertises support', async () => {
-    const seller = trackManager(new ConnectionManager(iceConfig));
+    const seller = trackManager(new ConnectionManager(iceConfig, { allowPrivateAddresses: true }));
     const buyer = trackManager(new ConnectionManager(iceConfig, { allowPrivateAddresses: true }));
     seller.setLocalIdentity(sellerIdentity);
     buyer.setLocalIdentity(buyerIdentity);
@@ -81,7 +81,7 @@ describe.skipIf(!webrtcAvailable)('webrtc transport', () => {
   }, 20_000);
 
   it('prefers encrypted tcp when the peer supports both transports', async () => {
-    const seller = trackManager(new ConnectionManager(iceConfig));
+    const seller = trackManager(new ConnectionManager(iceConfig, { allowPrivateAddresses: true }));
     const buyer = trackManager(new ConnectionManager(iceConfig, { allowPrivateAddresses: true }));
     seller.setLocalIdentity(sellerIdentity);
     buyer.setLocalIdentity(buyerIdentity);
@@ -107,7 +107,7 @@ describe.skipIf(!webrtcAvailable)('webrtc transport', () => {
   }, 20_000);
 
   it('falls back to tcp when the peer does not advertise webrtc', async () => {
-    const seller = trackManager(new ConnectionManager(iceConfig));
+    const seller = trackManager(new ConnectionManager(iceConfig, { allowPrivateAddresses: true }));
     const buyer = trackManager(new ConnectionManager(iceConfig, { allowPrivateAddresses: true }));
     seller.setLocalIdentity(sellerIdentity);
     buyer.setLocalIdentity(buyerIdentity);

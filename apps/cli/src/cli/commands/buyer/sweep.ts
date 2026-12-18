@@ -3,6 +3,7 @@ import chalk from 'chalk'
 import ora, { type Ora } from 'ora'
 import { getGlobalOptions } from '../types.js'
 import { loadConfig } from '../../../config/loader.js'
+import { allowsPrivateAddresses } from '../../../config/network.js'
 import {
   loadCryptoContext,
   createDepositsClient,
@@ -334,6 +335,7 @@ export function registerBuyerSweepCommand(buyerCmd: Command): void {
             role: 'buyer',
             bootstrapNodes,
             allowPrivateIPs: true,
+            allowPrivateAddresses: allowsPrivateAddresses(config.network),
             dataDir: globalOpts.dataDir,
             autoReconcileBuyerChannels: false,
           })

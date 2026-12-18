@@ -2429,6 +2429,7 @@ export class AntseedNode extends EventEmitter {
     // Create ConnectionManager and start listening
     this._connectionManager = await ConnectionManager.init(undefined, {
       requireSecureTransport: this._config.requireSecureTransport,
+      allowPrivateAddresses: this._allowsPrivateAddresses(),
       ...(this._config.acceptInboundAddress ? { acceptInboundAddress: this._config.acceptInboundAddress } : {}),
       ...(this._config.maxInboundConnections !== undefined ? { maxInboundConnections: this._config.maxInboundConnections } : {}),
       ...(this._config.maxInboundConnectionsPerIp !== undefined ? { maxInboundConnectionsPerIp: this._config.maxInboundConnectionsPerIp } : {}),
@@ -3379,6 +3380,9 @@ export class AntseedNode extends EventEmitter {
     const providerServiceHealth = nonEmpty(matrices.providerServiceHealth);
     const providerServicePerformance = nonEmpty(matrices.providerServicePerformance);
     const publicAddress = this._resolvePublicAddress(result);
+    const discoveryAddress = (this._allowsPrivateAddresses() || !isBlockedHost(result.host))
+      ? formatPublicAddress(result.host, result.port)
+      : undefined;
 
     return {
       peerId: result.metadata.peerId,
@@ -3396,6 +3400,7 @@ export class AntseedNode extends EventEmitter {
         ? { capabilities: [...result.metadata.capabilities] }
         : {}),
       ...(publicAddress ? { publicAddress } : {}),
+      ...(discoveryAddress && discoveryAddress !== publicAddress ? { discoveryAddress } : {}),
       ...(providerPricing ? { providerPricing } : {}),
       ...(providerServiceCategories ? { providerServiceCategories } : {}),
       ...(providerServiceApiProtocols ? { providerServiceApiProtocols } : {}),

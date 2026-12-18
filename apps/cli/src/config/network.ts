@@ -33,3 +33,8 @@ export function networkNodeOptions(
     ...(network.dhtOperationTimeoutMs !== undefined ? { dhtOperationTimeoutMs: network.dhtOperationTimeoutMs } : {}),
   };
 }
+
+/** True only when the operator explicitly isolated the network and opted into private IPs in config. */
+export function allowsPrivateAddresses(network?: NetworkCLIConfig): boolean {
+  return network?.noOfficialBootstrap === true && network?.allowPrivateIPs === true;
+}

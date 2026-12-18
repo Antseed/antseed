@@ -1,15 +1,19 @@
 import net from 'node:net';
 import { BlockedAddressError, isForbiddenIp } from '../discovery/address-guard.js';
+import { unwrapBracketedHost } from '../discovery/public-address.js';
 
 // Native ICE resolves hostnames outside Node's guardedLookup, so public-only mode requires public IP literals.
 function isPublicIceLiteral(address: string): boolean {
-  const trimmed = address.trim();
-  const bare = trimmed.startsWith('[') && trimmed.endsWith(']') ? trimmed.slice(1, -1) : trimmed;
+  const bare = unwrapBracketedHost(address);
   return net.isIP(bare) !== 0 && !isForbiddenIp(bare);
 }
 
 function isTricklePlaceholder(address: string): boolean {
   return address === '0.0.0.0' || address === '::';
+}
+
+function isAllowedSdpAddress(address: string, family: 4 | 6): boolean {
+  return net.isIP(address) === family && (isTricklePlaceholder(address) || !isForbiddenIp(address));
 }
 
 export function isAllowedRemoteIceCandidate(candidate: string): boolean {
@@ -44,8 +48,7 @@ export function sanitizeRemoteRtcSdp(sdp: string): string {
         throw new BlockedAddressError(`Refusing WebRTC SDP connection line: ${line}`);
       }
       const address = match[2]!;
-      const expectedFamily = match[1] === '4' ? 4 : 6;
-      if (net.isIP(address) !== expectedFamily || (!isTricklePlaceholder(address) && !isPublicIceLiteral(address))) {
+      if (!isAllowedSdpAddress(address, match[1] === '4' ? 4 : 6)) {
         throw new BlockedAddressError(`Refusing WebRTC SDP connection address: ${address}`);
       }
       filtered.push(line);
@@ -59,8 +62,7 @@ export function sanitizeRemoteRtcSdp(sdp: string): string {
           throw new BlockedAddressError(`Refusing WebRTC SDP rtcp line: ${line}`);
         }
         const address = match[2]!;
-        const expectedFamily = match[1] === '4' ? 4 : 6;
-        if (net.isIP(address) !== expectedFamily || (!isTricklePlaceholder(address) && !isPublicIceLiteral(address))) {
+        if (!isAllowedSdpAddress(address, match[1] === '4' ? 4 : 6)) {
           throw new BlockedAddressError(`Refusing WebRTC SDP rtcp address: ${address}`);
         }
       }

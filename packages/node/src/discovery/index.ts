@@ -59,7 +59,7 @@ export {
   isGithubRepository,
   type PeerVerificationLink,
 } from './verification-links.js';
-export { parsePublicAddress, formatPublicAddress, MAX_PUBLIC_ADDRESS_LENGTH, type ParsedPublicAddress } from './public-address.js';
+export { parsePublicAddress, formatPublicAddress, unwrapBracketedHost, MAX_PUBLIC_ADDRESS_LENGTH, type ParsedPublicAddress } from './public-address.js';
 export {
   BlockedAddressError,
   isBlockedHost,
@@ -69,6 +69,7 @@ export {
   createGuardedLookup,
   createPermissiveLookup,
   guardedLookup,
+  selectDialLookup,
   type DialAddressLookup,
 } from './address-guard.js';
 export { sanitizePeerDisplayName } from './display-name.js';

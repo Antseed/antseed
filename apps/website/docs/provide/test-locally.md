@@ -46,18 +46,19 @@ Start a bootstrap node on a port the seller doesn't use, with its own data direc
 antseed --data-dir ~/.antseed-test-bootstrap network bootstrap --port 16881
 ```
 
-Point the seller and buyer at it and opt the isolated local network into loopback addresses. They share `~/.antseed/config.json`:
+Copy your config to a separate test file, point it at the local bootstrap node, and opt the isolated network into loopback addresses so your normal `~/.antseed/config.json` stays untouched:
 
 ```bash
-antseed config set network.bootstrapNodes '["127.0.0.1:16881"]'
-antseed config set network.noOfficialBootstrap true
-antseed config set network.allowPrivateIPs true
+cp ~/.antseed/config.json ~/.antseed-test-config.json
+antseed --config ~/.antseed-test-config.json config set network.bootstrapNodes '["127.0.0.1:16881"]'
+antseed --config ~/.antseed-test-config.json config set network.noOfficialBootstrap true
+antseed --config ~/.antseed-test-config.json config set network.allowPrivateIPs true
 ```
 
 Start the seller with payments off:
 
 ```bash
-ANTSEED_ENABLE_SETTLEMENT=false antseed seller start
+ANTSEED_ENABLE_SETTLEMENT=false antseed --config ~/.antseed-test-config.json seller start
 ```
 
 It prints `Seeding active` and your `Peer ID`. The warning that `seller.publicAddress` is empty is expected here.
@@ -65,7 +66,7 @@ It prints `Seeding active` and your `Peer ID`. The warning that `seller.publicAd
 Start the buyer with payments off, pinned to your seller:
 
 ```bash
-ANTSEED_ENABLE_SETTLEMENT=false antseed --data-dir ~/.antseed-test-buyer buyer start --peer <your-peer-id>
+ANTSEED_ENABLE_SETTLEMENT=false antseed --config ~/.antseed-test-config.json --data-dir ~/.antseed-test-buyer buyer start --peer <your-peer-id>
 ```
 
 `--peer` is needed because a new seller's trust score is below the buyer's default minimum of 60, so the buyer's own routing won't choose it. Without it, requests fail with `No policy-allowed peer currently serves model`.
@@ -94,13 +95,10 @@ antseed seller logs
 
 ## 4. Clean up
 
-Stop the buyer, seller and bootstrap node, then reset the local network settings in your config:
+Stop the buyer, seller and bootstrap node, then delete the temporary test config and data directories:
 
 ```bash
-antseed config set network.bootstrapNodes '[]'
-antseed config set network.noOfficialBootstrap false
-antseed config set network.allowPrivateIPs false
-rm -rf ~/.antseed-test-buyer ~/.antseed-test-bootstrap
+rm -rf ~/.antseed-test-config.json ~/.antseed-test-config.json.bak ~/.antseed-test-buyer ~/.antseed-test-bootstrap
 ```
 
 Reconnect to the internet and continue with [step 3 of Become a provider](/docs/provide#3-fund-and-register).

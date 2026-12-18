@@ -1,4 +1,3 @@
-import net from "node:net";
 import {
   assertPublicDialAddress,
   BlockedAddressError,
@@ -25,9 +24,6 @@ export function parsePeerAddress(address: string): { host: string; port: number 
   if (bracket) {
     return { host: bracket[1]!.trim(), port: 6882 };
   }
-  if (net.isIP(trimmed) === 6) {
-    return { host: trimmed, port: 6882 };
-  }
   const firstColon = trimmed.indexOf(":");
   const lastColon = trimmed.lastIndexOf(":");
   if (firstColon > 0 && firstColon === lastColon) {
@@ -48,6 +44,10 @@ function waitForOpen(conn: PeerConnection, peerId: PeerId): Promise<void> {
         resolve();
       } else if (state === ConnectionState.Failed || state === ConnectionState.Closed) {
         conn.off("stateChange", onState);
+        if (conn.failureReason instanceof BlockedAddressError) {
+          reject(conn.failureReason);
+          return;
+        }
         const reason = conn.failureReason?.message;
         reject(new Error(`Connection to ${peerId} failed${reason ? `: ${reason}` : ""}`));
       }
@@ -64,6 +64,41 @@ function waitForOpen(conn: PeerConnection, peerId: PeerId): Promise<void> {
  * from the other identities' stale connections.
  */
 const connectionEndpoints = new WeakMap<PeerConnection, { host: string; port: number }>();
+
+async function dialEndpoint(
+  connectionManager: ConnectionManager,
+  peerId: PeerId,
+  endpoint: { host: string; port: number } | undefined,
+  recordedEndpoint: { host: string; port: number } | undefined,
+  capabilities: Set<string>,
+  allowPrivate: boolean,
+  lookupFn: DialAddressLookup | undefined,
+): Promise<PeerConnection> {
+  if (endpoint) {
+    if (!allowPrivate) {
+      if (isBlockedHost(endpoint.host)) {
+        throw new BlockedAddressError(`Refusing to dial blocked address: ${endpoint.host}`);
+      }
+      if (lookupFn) {
+        await assertPublicDialAddress(endpoint.host, lookupFn);
+      }
+    }
+    connectionManager.registerPeerEndpoint(peerId, endpoint);
+    debugLog(`[Node] Connecting to ${peerId.slice(0, 12)}... at ${endpoint.host}:${endpoint.port}`);
+  } else {
+    debugWarn(`[Node] Peer ${peerId.slice(0, 12)}... has no public address`);
+  }
+
+  const connConfig: ConnectionConfig = {
+    remotePeerId: peerId,
+    isInitiator: true,
+    remoteCapabilities: [...capabilities],
+  };
+  const conn = connectionManager.createConnection(connConfig);
+  if (recordedEndpoint) connectionEndpoints.set(conn, recordedEndpoint);
+  await waitForOpen(conn, peerId);
+  return conn;
+}
 
 /**
  * Reuse the live outbound connection to `peer` on `connectionManager`, or
@@ -115,24 +150,36 @@ export async function getOrOpenOutboundConnection(
     return existing;
   }
 
-  if (endpoint) {
-    if (!allowPrivate && options?.lookupFn) {
-      await assertPublicDialAddress(endpoint.host, options.lookupFn);
+  let conn: PeerConnection;
+  try {
+    conn = await dialEndpoint(
+      connectionManager,
+      peer.peerId,
+      endpoint,
+      endpoint,
+      capabilities,
+      allowPrivate,
+      options?.lookupFn,
+    );
+  } catch (err) {
+    // If DNS blocked an advertised hostname override, retry once against the verified discovery endpoint.
+    const fallback = !allowPrivate && err instanceof BlockedAddressError && peer.discoveryAddress
+      ? parsePeerAddress(peer.discoveryAddress)
+      : undefined;
+    if (!fallback || (endpoint && fallback.host === endpoint.host && fallback.port === endpoint.port)) {
+      throw err;
     }
-    connectionManager.registerPeerEndpoint(peer.peerId, endpoint);
-    debugLog(`[Node] Connecting to ${peer.peerId.slice(0, 12)}... at ${endpoint.host}:${endpoint.port}`);
-  } else {
-    debugWarn(`[Node] Peer ${peer.peerId.slice(0, 12)}... has no public address`);
+    debugWarn(`[Node] Advertised endpoint blocked for ${peer.peerId.slice(0, 12)}..., falling back to discovery endpoint ${fallback.host}:${fallback.port}`);
+    conn = await dialEndpoint(
+      connectionManager,
+      peer.peerId,
+      fallback,
+      endpoint ?? fallback,
+      capabilities,
+      allowPrivate,
+      options?.lookupFn,
+    );
   }
-
-  const connConfig: ConnectionConfig = {
-    remotePeerId: peer.peerId,
-    isInitiator: true,
-    remoteCapabilities: [...capabilities],
-  };
-  const conn = connectionManager.createConnection(connConfig);
-  if (endpoint) connectionEndpoints.set(conn, endpoint);
-  await waitForOpen(conn, peer.peerId);
 
   debugLog(`[Node] Connected to ${peer.peerId.slice(0, 12)}... via ${conn.transportDescription}`);
   peerCapabilities.set(peer.peerId, capabilities);

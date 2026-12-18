@@ -125,7 +125,6 @@ export async function assertPublicDialAddress(
     throw new BlockedAddressError(`Refusing to dial blocked address: ${host}`);
   }
   if (net.isIP(canonical) !== 0) return canonical;
-
   const records = await lookupFn(canonical, { all: true });
   const addresses = records.map((entry) => (typeof entry === 'string' ? entry : entry.address));
   const blocked = checkResolvedAddresses(host, addresses);
@@ -148,9 +147,7 @@ export function adaptDialLookup(
         if (options.all) callback(null, records);
         else callback(null, records[0]!.address, records[0]!.family);
       },
-      (err) => {
-        callback((err instanceof Error ? err : new Error(String(err))) as NodeJS.ErrnoException, options.all ? [] : '');
-      },
+      (err) => callback((err instanceof Error ? err : new Error(String(err))) as NodeJS.ErrnoException, options.all ? [] : ''),
     );
   };
 }
@@ -167,12 +164,15 @@ export function createGuardedLookup(lookupFn?: DialAddressLookup): net.LookupFun
   return (hostname, options, callback) => {
     lookup(hostname, options, (err, address, family) => {
       if (err) { callback(err, address, family); return; }
-      const resolved = Array.isArray(address)
-        ? (address as LookupAddress[]).map((entry) => entry.address)
-        : [address];
+      const resolved = Array.isArray(address) ? (address as LookupAddress[]).map((entry) => entry.address) : [address];
       callback(checkResolvedAddresses(hostname, resolved), address, family);
     });
   };
 }
 
 export const guardedLookup: net.LookupFunction = createGuardedLookup();
+
+export function selectDialLookup(allowPrivate: boolean, lookupFn?: DialAddressLookup): net.LookupFunction | undefined {
+  if (!allowPrivate) return lookupFn ? createGuardedLookup(lookupFn) : guardedLookup;
+  return lookupFn ? createPermissiveLookup(lookupFn) : undefined;
+}

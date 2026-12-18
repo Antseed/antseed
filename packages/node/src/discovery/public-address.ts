@@ -7,6 +7,11 @@ export interface ParsedPublicAddress {
   port: number;
 }
 
+export function unwrapBracketedHost(host: string): string {
+  const trimmed = host.trim();
+  return trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1).trim() : trimmed;
+}
+
 export function parsePublicAddress(value: string): ParsedPublicAddress | null {
   const trimmed = value.trim();
   if (trimmed.length === 0 || trimmed.length > MAX_PUBLIC_ADDRESS_LENGTH) {
@@ -26,14 +31,16 @@ export function parsePublicAddress(value: string): ParsedPublicAddress | null {
       return null;
     }
   } else {
-    const firstColon = trimmed.indexOf(":");
     const lastColon = trimmed.lastIndexOf(":");
-    // Unbracketed IPv6 with port is ambiguous (e.g. 2001:db8::1:6882); require [ipv6]:port.
-    if (firstColon <= 0 || firstColon !== lastColon || lastColon === trimmed.length - 1) {
+    if (lastColon <= 0 || lastColon === trimmed.length - 1) {
       return null;
     }
     host = trimmed.slice(0, lastColon).trim();
     portText = trimmed.slice(lastColon + 1);
+    // Preserve legacy unbracketed IPv6 host:port when the prefix before the last colon is valid IPv6.
+    if (host.includes(":") && net.isIP(host) !== 6) {
+      return null;
+    }
   }
 
   if (!/^\d+$/.test(portText)) {
@@ -49,7 +56,6 @@ export function parsePublicAddress(value: string): ParsedPublicAddress | null {
 }
 
 export function formatPublicAddress(host: string, port: number): string {
-  const trimmed = host.trim();
-  const bare = trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
+  const bare = unwrapBracketedHost(host);
   return net.isIP(bare) === 6 ? `[${bare}]:${port}` : `${bare}:${port}`;
 }

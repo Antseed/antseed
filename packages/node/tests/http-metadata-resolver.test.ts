@@ -1,5 +1,7 @@
 import { EventEmitter } from 'node:events';
+import type { LookupAddress } from 'node:dns';
 import http from 'node:http';
+import zlib from 'node:zlib';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { HttpMetadataResolver, MAX_METADATA_HTTP_RESPONSE_SIZE } from '../src/discovery/http-metadata-resolver.js';
 import { METADATA_VERSION, METADATA_VERSION_HEADER, type PeerMetadata } from '../src/discovery/peer-metadata.js';
@@ -30,7 +32,9 @@ function buildMetadata(overrides?: Partial<PeerMetadata>): PeerMetadata {
 type MockHttpResponse = {
   statusCode: number;
   headers?: http.IncomingHttpHeaders;
-  body?: string;
+  body?: string | Buffer;
+  chunks?: Array<string | Buffer>;
+  onStats?: (stats: { destroyedBeforeBody: boolean; destroyed: boolean; chunksDelivered: number }) => void;
 };
 
 function stubHttpRequest(
@@ -59,10 +63,18 @@ function stubHttpRequest(
             return res;
           }) as http.IncomingMessage['destroy'];
           req.emit('response', res);
-          if (resDestroyed || destroyed) return;
-          if (reply.body !== undefined && reply.body.length > 0) {
-            res.emit('data', Buffer.from(reply.body, 'utf8'));
+          const destroyedBeforeBody = resDestroyed || destroyed;
+          let chunksDelivered = 0;
+          const payloads = reply.chunks ?? (reply.body !== undefined ? [reply.body] : []);
+          for (const part of payloads) {
+            if (resDestroyed || destroyed) break;
+            const buf = Buffer.isBuffer(part) ? part : Buffer.from(part, 'utf8');
+            if (buf.byteLength > 0) {
+              chunksDelivered += 1;
+              res.emit('data', buf);
+            }
           }
+          reply.onStats?.({ destroyedBeforeBody, destroyed: resDestroyed || destroyed, chunksDelivered });
           if (resDestroyed || destroyed) return;
           res.complete = true;
           res.emit('end');
@@ -109,7 +121,7 @@ describe('HttpMetadataResolver', () => {
         port: 6882,
         path: '/metadata',
         method: 'GET',
-        headers: { [METADATA_VERSION_HEADER]: String(METADATA_VERSION) },
+        headers: expect.objectContaining({ [METADATA_VERSION_HEADER]: String(METADATA_VERSION) }),
       }),
     );
   });
@@ -162,14 +174,20 @@ describe('HttpMetadataResolver', () => {
     expect(results.every((result) => result !== null)).toBe(true);
   });
 
-  it('rejects metadata exceeding the configured content length limit', async () => {
+  it('rejects metadata exceeding the configured content length limit before reading body chunks', async () => {
+    let observed = { destroyedBeforeBody: false, destroyed: false, chunksDelivered: -1 };
+    // Actual body is valid JSON under the limit, so removing the header guard would parse and succeed.
+    const smallValidJson = JSON.stringify({ peerId: 'a'.repeat(40), version: METADATA_VERSION, providers: [] });
+    expect(Buffer.byteLength(smallValidJson)).toBeLessThan(100);
+
     stubHttpRequest(() => ({
       statusCode: 200,
       headers: {
         'content-type': 'application/json',
         'content-length': '101',
       },
-      body: JSON.stringify(buildMetadata()),
+      body: smallValidJson,
+      onStats: (stats) => { observed = stats; },
     }));
 
     const resolver = new HttpMetadataResolver({
@@ -179,22 +197,129 @@ describe('HttpMetadataResolver', () => {
     });
 
     await expect(resolver.resolve({ host: '1.1.1.1', port: 6882 })).resolves.toBeNull();
+    expect(observed.destroyedBeforeBody).toBe(true);
+    expect(observed.chunksDelivered).toBe(0);
   });
 
-  it('stops reading streamed metadata after the response limit', async () => {
+  it('stops reading streamed metadata after the response limit before remaining chunks arrive', async () => {
+    let observed = { destroyedBeforeBody: false, destroyed: false, chunksDelivered: -1 };
+    // Valid JSON split into 4 chunks without Content-Length; removing the stream guard would parse and succeed.
+    const validJson = JSON.stringify(buildMetadata());
+    expect(Buffer.byteLength(validJson)).toBeGreaterThan(150);
+    const chunks = [
+      validJson.slice(0, 50),
+      validJson.slice(50, 100),
+      validJson.slice(100, 150),
+      validJson.slice(150),
+    ];
+
     stubHttpRequest(() => ({
       statusCode: 200,
       headers: { 'content-type': 'application/json' },
-      body: 'x'.repeat(101),
+      chunks,
+      onStats: (stats) => { observed = stats; },
     }));
 
     const resolver = new HttpMetadataResolver({
       timeoutMs: 100,
       failureCooldownMs: 0,
-      maxResponseBytes: 100,
+      maxResponseBytes: 120,
     });
 
     await expect(resolver.resolve({ host: '1.1.1.1', port: 6882 })).resolves.toBeNull();
+    expect(observed.destroyedBeforeBody).toBe(false);
+    expect(observed.destroyed).toBe(true);
+    expect(observed.chunksDelivered).toBe(3);
+  });
+
+  it('decodes gzip, deflate, and brotli metadata responses and enforces the cap on decompressed bytes', async () => {
+    const metadata = buildMetadata();
+    const raw = Buffer.from(JSON.stringify(metadata), 'utf8');
+
+    for (const [encoding, compressed] of [
+      ['gzip', zlib.gzipSync(raw)],
+      ['deflate', zlib.deflateSync(raw)],
+      ['br', zlib.brotliCompressSync(raw)],
+    ] as const) {
+      stubHttpRequest(() => ({
+        statusCode: 200,
+        headers: { 'content-type': 'application/json', 'content-encoding': encoding },
+        body: compressed,
+      }));
+      const resolver = new HttpMetadataResolver({ timeoutMs: 200, failureCooldownMs: 0 });
+      const resolved = await resolver.resolve({ host: '1.1.1.1', port: 6882 });
+      expect(resolved?.peerId, encoding).toBe(metadata.peerId);
+      vi.restoreAllMocks();
+    }
+
+    // Zip-bomb check: compressed wire size is under maxResponseBytes, but decoded JSON exceeds it.
+    const inflatedPayload = Buffer.from(JSON.stringify(buildMetadata({ displayName: 'x'.repeat(2_000) })), 'utf8');
+    const bomb = zlib.gzipSync(inflatedPayload);
+    expect(bomb.byteLength).toBeLessThan(500);
+    expect(inflatedPayload.byteLength).toBeGreaterThan(500);
+
+    stubHttpRequest(() => ({
+      statusCode: 200,
+      headers: {
+        'content-type': 'application/json',
+        'content-encoding': 'gzip',
+        'content-length': String(bomb.byteLength),
+      },
+      body: bomb,
+    }));
+    const bounded = new HttpMetadataResolver({
+      timeoutMs: 200,
+      failureCooldownMs: 0,
+      maxResponseBytes: 500,
+    });
+    await expect(bounded.resolve({ host: '1.1.1.1', port: 6882 })).resolves.toBeNull();
+  });
+
+  it('defeats 0-TTL DNS rebinding with a single atomic lookup per request', async () => {
+    let lookupCalls = 0;
+    const dialedIps: string[] = [];
+    const metadata = buildMetadata();
+
+    const rebindingLookup = vi.fn(async () => {
+      lookupCalls += 1;
+      if (lookupCalls === 1) return [{ address: '198.51.100.20', family: 4 }];
+      return [{ address: '169.254.169.254', family: 4 }];
+    });
+
+    stubHttpRequest((options) => new Promise<MockHttpResponse>((resolve, reject) => {
+      expect(options.lookup).toBeTypeOf('function');
+      options.lookup!(String(options.host), { all: true }, (err, addresses) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        const ips = Array.isArray(addresses)
+          ? (addresses as LookupAddress[]).map((entry) => entry.address)
+          : [String(addresses)];
+        dialedIps.push(...ips);
+        resolve({
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(metadata),
+        });
+      });
+    }));
+
+    const resolver = new HttpMetadataResolver({
+      timeoutMs: 200,
+      failureCooldownMs: 0,
+      lookupFn: rebindingLookup,
+    });
+
+    const first = await resolver.resolve({ host: 'rebind.attacker.example', port: 6882 });
+    expect(first?.peerId).toBe(metadata.peerId);
+    expect(rebindingLookup).toHaveBeenCalledTimes(1);
+    expect(dialedIps).toEqual(['198.51.100.20']);
+
+    const second = await resolver.resolve({ host: 'rebind.attacker.example', port: 6882 });
+    expect(second).toBeNull();
+    expect(rebindingLookup).toHaveBeenCalledTimes(2);
+    expect(dialedIps).toEqual(['198.51.100.20']);
   });
 
   it('does not put a throttled (429) endpoint into failure cooldown', async () => {

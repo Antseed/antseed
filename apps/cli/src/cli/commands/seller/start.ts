@@ -9,7 +9,7 @@ import pkg from '../../../../package.json' with { type: 'json' }
 import { watchForUpdates } from '../../../update/watch.js'
 import { resolveConfigPath } from '../../../config/loader.js'
 import { configOverridesPath, loadSellerConfig } from '../../../config/overrides.js'
-import { networkNodeOptions } from '../../../config/network.js'
+import { allowsPrivateAddresses, networkNodeOptions } from '../../../config/network.js'
 import { DEFAULT_RESTRICTED_COUNTRIES } from '../../../config/defaults.js'
 import {
   AntseedNode,
@@ -1067,6 +1067,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         ...(announcedCapabilities.length > 0 ? { capabilities: announcedCapabilities } : {}),
         bootstrapNodes,
         dataDir: globalOpts.dataDir,
+        allowPrivateAddresses: allowsPrivateAddresses(config.network),
         ...networkNodeOptions(config.network, {
           dhtPort: options.dhtPort as number | undefined,
           signalingPort: options.signalingPort as number | undefined,

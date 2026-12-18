@@ -9,7 +9,7 @@ import { getGlobalOptions } from '../types.js'
 import pkg from '../../../../package.json' with { type: 'json' }
 import { watchForUpdates } from '../../../update/watch.js'
 import { loadConfig } from '../../../config/loader.js'
-import { networkNodeOptions } from '../../../config/network.js'
+import { allowsPrivateAddresses, networkNodeOptions } from '../../../config/network.js'
 import { DEFAULT_BUYER_MAX_VIDEO_DOWNLOAD_BYTES, DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS } from '../../../config/defaults.js'
 import { AntseedNode, DepositRelayClient, DepositsClient, getInstance, peerRelaysSweeps, resolveChainConfig } from '@antseed/node'
 import type { Identity, NodePaymentsConfig } from '@antseed/node'
@@ -457,6 +457,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
         role: 'buyer',
         bootstrapNodes,
         allowPrivateIPs: true,
+        allowPrivateAddresses: allowsPrivateAddresses(config.network),
         ...networkNodeOptions(config.network),
         dataDir: globalOpts.dataDir,
         configPath: globalOpts.config,
