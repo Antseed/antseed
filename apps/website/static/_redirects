@@ -56,7 +56,26 @@
 /docs/protocol/recognized-usage/        /docs/recognized-usage/          301
 /docs/protocol/reward-policies          /docs/reward-policies/           301
 /docs/protocol/reward-policies/         /docs/reward-policies/           301
-# /connect was renamed to /integrations; every /connect/<slug>/ has a page there.
+# /connect was renamed to /integrations; one rule per catalog slug, so unknown slugs still 404.
 /connect                                /integrations/                   301
 /connect/                               /integrations/                   301
-/connect/*                              /integrations/:splat             301
+/connect/claude-code                    /integrations/claude-code/       301
+/connect/claude-code/                   /integrations/claude-code/       301
+/connect/codex                          /integrations/codex/             301
+/connect/codex/                         /integrations/codex/             301
+/connect/opencode                       /integrations/opencode/          301
+/connect/opencode/                      /integrations/opencode/          301
+/connect/pi                             /integrations/pi/                301
+/connect/pi/                            /integrations/pi/                301
+/connect/openclaw                       /integrations/openclaw/          301
+/connect/openclaw/                      /integrations/openclaw/          301
+/connect/hermes                         /integrations/hermes/            301
+/connect/hermes/                        /integrations/hermes/            301
+/connect/genlayer-studio                /integrations/genlayer-studio/   301
+/connect/genlayer-studio/               /integrations/genlayer-studio/   301
+/connect/vercel-ai-sdk                  /integrations/vercel-ai-sdk/     301
+/connect/vercel-ai-sdk/                 /integrations/vercel-ai-sdk/     301
+/connect/langchain-python               /integrations/langchain-python/  301
+/connect/langchain-python/              /integrations/langchain-python/  301
+/connect/curl                           /integrations/curl/              301
+/connect/curl/                          /integrations/curl/              301
