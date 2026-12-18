@@ -60,7 +60,7 @@ We’d try to pay in cash or USDC where possible. If tokens are important to the
 
 When activity picks up around a token, it’s fair to ask how much of it is organic. A trading chart can’t answer that. What we can show is what buyers were already doing on Antseed before ANTS became transferable.
 
-Spending on AI through Antseed more than tripled from about $37,700 in October 2026 to $118,500 in November, according to ([https://antseedstats.com/api/v1/network/daily?from=2026-10-01&to=2026-11-30](https://antseedstats.com/api/v1/network/daily?from=2026-10-01&to=2026-11-30)). Both figures include protocol fees. Over the same period, paid AI requests rose from 3.4 million to 12.9 million. Last week users spent more than $100K in AI consumption - a new record and Antseed is just 9 month old from an idea.
+Buyers spent about $37,700 on AI through Antseed in October 2026 and $118,500 in November. Over the same period, paid AI requests rose from 3.4 million to 12.9 million. By December 17, buyers had already spent $189,300 that month across [13.1 million paid requests](https://antseedstats.com/api/v1/network/daily?from=2026-10-01&to=2026-12-17), more than in all of November on both counts. Of that December total, $104,300 came in the seven days from December 11 to 17 alone. Ten months ago, Antseed was just an idea.
 
 They tell us something more useful to the Foundation: before anyone could trade the token, providers were already doing work that buyers were willing to pay for. That’s why we’d rather spend our time reaching the next developer than negotiating the next listing. An exchange can give someone a place to buy ANTS. A developer putting their app on Antseed gives a provider work to do tomorrow.
 
