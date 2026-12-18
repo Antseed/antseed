@@ -56,6 +56,6 @@ drive-by browser use but is not authentication because non-browser clients can
 forge `Origin`.
 
 Upgrade note: upgrade `@antseed/relay` together with the matching `@antseed/node`
-release so DHT discovery fetches exact seller-signed metadata bytes (`rawMetadata`)
-and caches versioned fallbacks for `GET /sellers?maxVersion=<n>` without falling
-back to host-locale JSON reconstruction.
+release so DHT discovery prefers exact seller-signed metadata bytes (`rawMetadata`)
+when available and falls back to reconstructing and verifying signed bytes for
+JSON-only responses, while caching versioned fallbacks for `GET /sellers?maxVersion=<n>`.

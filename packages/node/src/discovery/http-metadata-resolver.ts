@@ -7,6 +7,7 @@ import type {
 } from './metadata-resolver.js';
 import { METADATA_VERSION, METADATA_VERSION_HEADER, type PeerMetadata } from './peer-metadata.js';
 import { decodeMetadata } from './metadata-codec.js';
+import { readStreamBytesWithLimit } from './verification-utils.js';
 import { debugLog, debugWarn } from '../utils/debug.js';
 
 export const MAX_METADATA_HTTP_RESPONSE_SIZE = 256 * 1024;
@@ -245,27 +246,11 @@ async function readResponseBytesWithLimit(response: Response, maxBytes: number):
     return bytes;
   }
 
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    totalBytes += value.byteLength;
-    if (totalBytes > maxBytes) {
-      await reader.cancel().catch(() => {});
-      throw new RangeError(`metadata response exceeds ${maxBytes} bytes`);
-    }
-    chunks.push(value);
-  }
-
-  const body = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return body;
+  return readStreamBytesWithLimit(
+    response.body,
+    maxBytes,
+    () => new RangeError(`metadata response exceeds ${maxBytes} bytes`),
+  );
 }
 
 const DEFAULT_RETRY_AFTER_MS = 60_000;

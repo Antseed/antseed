@@ -8,9 +8,13 @@ import type {
   DescriptionType as NativeDescriptionType,
 } from "node-datachannel";
 import { type PeerId } from "../types/peer.js";
-import { announcedPrice, hexToBytes } from "@antseed/protocol";
+import { hexToBytes } from "@antseed/protocol";
 import { METADATA_VERSION_HEADER, type PeerMetadata } from "../discovery/peer-metadata.js";
-import { appendMetadataSignature, findVerifiedMetadataBody } from "../discovery/metadata-codec.js";
+import {
+  appendMetadataSignature,
+  findVerifiedMetadataBody,
+  hasFaithfulBinaryRepresentation,
+} from "../discovery/metadata-codec.js";
 import type { HelloMessage, RtcSignal } from "@antseed/protocol/connection-auth";
 import { ConnectionState, type ConnectionConfig } from "../types/connection.js";
 import {
@@ -665,6 +669,10 @@ export const DEFAULT_METADATA_REQUESTS_PER_IP_PER_MINUTE = 60;
 /** Manages all peer connections and optional inbound listening. */
 export class ConnectionManager extends EventEmitter {
   private _connections = new Map<PeerId, PeerConnection>();
+  private _inboundWebRtcHandshake = new Map<
+    PeerId,
+    { conn: PeerConnection; helloVersion: number; helloTs: number; signedSdp: boolean }
+  >();
   private _iceConfig: IceConfig;
   private _localPeerId: PeerId | null = null;
   private _localWallet: Wallet | null = null;
@@ -1217,7 +1225,14 @@ export class ConnectionManager extends EventEmitter {
           socket.destroy();
           return;
         }
-        this._acceptWebRtcInbound(socket, verified.peerId, remaining.toString("utf8"), remoteCapabilities);
+        this._acceptWebRtcInbound(
+          socket,
+          verified.peerId,
+          remaining.toString("utf8"),
+          remoteCapabilities,
+          intro.auth.v ?? 1,
+          intro.auth.ts,
+        );
         return;
       }
 
@@ -1347,10 +1362,10 @@ export class ConnectionManager extends EventEmitter {
   private _getMetadataBinary(metadata: object): Buffer | null {
     const signature = (metadata as { signature?: unknown }).signature;
     if (typeof signature !== "string" || !/^[0-9a-f]{130}$/i.test(signature)) return null;
-    if (!hasFaithfulBinaryRepresentation(metadata as PeerMetadata)) return null;
     const cached = this._metadataBodies.get(metadata);
     if (cached?.signature === signature && cached.binary) return cached.binary;
     try {
+      if (!hasFaithfulBinaryRepresentation(metadata as PeerMetadata)) return null;
       const signatureBytes = hexToBytes(signature);
       const verifiedBody = findVerifiedMetadataBody(metadata as PeerMetadata, signatureBytes);
       if (!verifiedBody) return null;
@@ -1449,9 +1464,22 @@ export class ConnectionManager extends EventEmitter {
     remotePeerId: PeerId,
     initialSignalingBuffer: string,
     remoteCapabilities: string[],
+    helloVersion: number,
+    helloTs: number,
   ): void {
     const existing = this._connections.get(remotePeerId);
+    const incomingSignedSdp = helloVersion >= 2 && remoteCapabilities.includes(CONNECTION_CAPABILITY_SIGNED_SDP_V1);
     if (existing && existing.state !== ConnectionState.Closed && existing.state !== ConnectionState.Failed) {
+      const existingHandshake = this._inboundWebRtcHandshake.get(remotePeerId);
+      if (
+        existingHandshake?.conn === existing
+        && ((existingHandshake.signedSdp && !incomingSignedSdp) || helloTs < existingHandshake.helloTs)
+      ) {
+        // Never allow an out-of-order legacy v1 hello or older-timestamp hello to displace
+        // a live signed-SDP v2 (or newer) connection from the same buyer.
+        socket.destroy();
+        return;
+      }
       // Replace stale/ghost connections from the same peer instead of rejecting
       // fresh reconnect attempts, which can leave buyers stuck on dead links.
       existing.close();
@@ -1463,6 +1491,12 @@ export class ConnectionManager extends EventEmitter {
     });
     conn.setRemoteCapabilities(remoteCapabilities);
     conn.attachSignalingSocket(socket);
+    this._inboundWebRtcHandshake.set(remotePeerId, {
+      conn,
+      helloVersion,
+      helloTs,
+      signedSdp: incomingSignedSdp,
+    });
     this._registerConnection(remotePeerId, conn);
 
     let rtc: NativeRtcPeerConnection;
@@ -1667,6 +1701,9 @@ export class ConnectionManager extends EventEmitter {
         if (this._connections.get(peerId) === conn) {
           this._connections.delete(peerId);
         }
+        if (this._inboundWebRtcHandshake.get(peerId)?.conn === conn) {
+          this._inboundWebRtcHandshake.delete(peerId);
+        }
       }
     });
 
@@ -1722,44 +1759,6 @@ export class ConnectionManager extends EventEmitter {
 }
 
 const METADATA_VARY_HEADER = "Vary: Accept, X-Antseed-Metadata-Version\r\n";
-
-/**
- * Returns false if wire encoding would truncate u16 load counters (e.g. maxConcurrency 65536
- * wrapping to 0) or alter a unit-billing component's micro-USDC price through float32 rounding.
- */
-function hasFaithfulBinaryRepresentation(metadata: PeerMetadata): boolean {
-  if (!Array.isArray(metadata.providers)) return false;
-  for (const provider of metadata.providers) {
-    if (
-      !Number.isInteger(provider.maxConcurrency)
-      || provider.maxConcurrency < 1
-      || provider.maxConcurrency > 0xffff
-    ) {
-      return false;
-    }
-    if (
-      !Number.isInteger(provider.currentLoad)
-      || provider.currentLoad < 0
-      || provider.currentLoad > 0xffff
-    ) {
-      return false;
-    }
-    if (provider.serviceUnitBillingModels) {
-      for (const protocolModels of Object.values(provider.serviceUnitBillingModels)) {
-        if (!protocolModels) continue;
-        for (const model of Object.values(protocolModels)) {
-          if (!model?.components) continue;
-          for (const component of model.components) {
-            if (component.priceUsd !== announcedPrice(component.priceUsd)) {
-              return false;
-            }
-          }
-        }
-      }
-    }
-  }
-  return true;
-}
 
 function isLoopbackAddress(ip: string): boolean {
   return ip === "::1" || ip.startsWith("127.") || ip.startsWith("::ffff:127.");

@@ -9,7 +9,7 @@
  * have not upgraded (see `negotiateMetadataVersion`).
  */
 import type { PeerMetadata } from "../peer-metadata.js";
-import { LEGACY_METADATA_VERSION, METADATA_VERSION } from "../peer-metadata.js";
+import { LEGACY_METADATA_VERSION, METADATA_VERSION, announcedPrice } from "../peer-metadata.js";
 import type { MetadataEncodeOptions } from "./define-version.js";
 import { bytesToHex, hexToBytes, verifySignature } from "../signing.js";
 import {
@@ -106,12 +106,42 @@ const PEER_ID_HEX_REGEX = /^[0-9a-f]{40}$/i;
 const METADATA_SIG_HEX_REGEX = /^[0-9a-f]{130}$/i;
 const MAX_RAW_METADATA_BYTES = 256 * 1024;
 const MAX_LEGACY_VERIFICATION_LOCALES = 8;
-const MAX_UNIQUE_SIGNATURE_CHECKS = 16;
-const DEFAULT_LEGACY_VERIFICATION_LOCALES: readonly string[] = [
+const MAX_UNIQUE_SIGNATURE_CHECKS = 32;
+const MAX_PREFLIGHT_MAP_ENTRIES = 65_536;
+
+/**
+ * Full CLDR collation locale list for verifying legacy JSON-only relay snapshots
+ * across arbitrary server locales without caller configuration. Deduplicated by
+ * resulting sorted key order so ASCII maps incur zero extra encodes or hashes.
+ */
+const CLDR_LEGACY_VERIFICATION_LOCALES: readonly string[] = [
   "en-US", "de-DE", "sv-SE", "tr-TR", "fr-FR", "es-ES", "da-DK", "nb-NO",
   "fi-FI", "pl-PL", "cs-CZ", "hu-HU", "lt-LT", "sk-SK", "ja-JP", "zh-CN",
+  "af", "am", "ar", "as", "az", "be", "bg", "bn", "bs", "ca", "cs", "cy",
+  "da", "de", "de-AT", "dsb", "ee", "el", "en", "eo", "es", "et", "fa", "fi",
+  "fil", "fo", "fr", "ga", "gl", "gu", "ha", "haw", "he", "hi", "hr", "hsb",
+  "hu", "hy", "id", "ig", "is", "it", "ja", "ka", "kk", "kl", "km", "kn",
+  "ko", "kok", "ky", "lkt", "ln", "lo", "lt", "lv", "mk", "ml", "mn", "mr",
+  "ms", "mt", "my", "nb", "ne", "nl", "nn", "om", "or", "pa", "pl", "ps",
+  "pt", "ro", "ru", "se", "si", "sk", "sl", "smn", "sq", "sr", "sv", "sw",
+  "ta", "te", "th", "tk", "to", "tr", "ug", "uk", "ur", "uz", "vi", "wae",
+  "wo", "xh", "yi", "yo", "zh", "zu",
 ];
+
+let supportedBuiltinLocales: readonly string[] | null = null;
 const BUILTIN_COLLATORS = new Map<string, Intl.Collator | null>();
+
+function getSupportedBuiltinLocales(): readonly string[] {
+  if (supportedBuiltinLocales) return supportedBuiltinLocales;
+  try {
+    supportedBuiltinLocales = Array.from(new Set(
+      Intl.Collator.supportedLocalesOf(CLDR_LEGACY_VERIFICATION_LOCALES),
+    ));
+  } catch {
+    supportedBuiltinLocales = CLDR_LEGACY_VERIFICATION_LOCALES;
+  }
+  return supportedBuiltinLocales;
+}
 
 function getBuiltinCollator(locale: string): Intl.Collator | null {
   if (BUILTIN_COLLATORS.has(locale)) return BUILTIN_COLLATORS.get(locale) ?? null;
@@ -123,6 +153,71 @@ function getBuiltinCollator(locale: string): Intl.Collator | null {
   }
   BUILTIN_COLLATORS.set(locale, collator);
   return collator;
+}
+
+/**
+ * Returns true when every unit-billing component price in `metadata` survives
+ * float32 wire encoding without changing decimal value. Defensively returns
+ * false on malformed provider or billing structures.
+ */
+export function hasFaithfulUnitBillingPrices(metadata: PeerMetadata): boolean {
+  if (!metadata || typeof metadata !== "object" || !Array.isArray(metadata.providers)) {
+    return false;
+  }
+  for (const provider of metadata.providers) {
+    if (!provider || typeof provider !== "object") return false;
+    const models = provider.serviceUnitBillingModels;
+    if (models === undefined) continue;
+    if (!models || typeof models !== "object") return false;
+    for (const protocolModels of Object.values(models)) {
+      if (protocolModels === undefined) continue;
+      if (!protocolModels || typeof protocolModels !== "object") return false;
+      for (const model of Object.values(protocolModels)) {
+        if (model === undefined) continue;
+        if (!model || typeof model !== "object" || !Array.isArray(model.components)) return false;
+        for (const component of model.components) {
+          if (!component || typeof component !== "object") return false;
+          if (
+            typeof component.priceUsd !== "number"
+            || !Number.isFinite(component.priceUsd)
+            || component.priceUsd !== announcedPrice(component.priceUsd)
+          ) {
+            return false;
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Returns false if wire encoding would truncate u16 load counters (e.g.
+ * maxConcurrency 65536 wrapping to 0) or alter a unit-billing component's
+ * price through float32 rounding. Defensively returns false on malformed shapes.
+ */
+export function hasFaithfulBinaryRepresentation(metadata: PeerMetadata): boolean {
+  if (!metadata || typeof metadata !== "object" || !Array.isArray(metadata.providers)) {
+    return false;
+  }
+  for (const provider of metadata.providers) {
+    if (!provider || typeof provider !== "object") return false;
+    if (
+      !Number.isInteger(provider.maxConcurrency)
+      || provider.maxConcurrency < 1
+      || provider.maxConcurrency > 0xffff
+    ) {
+      return false;
+    }
+    if (
+      !Number.isInteger(provider.currentLoad)
+      || provider.currentLoad < 0
+      || provider.currentLoad > 0xffff
+    ) {
+      return false;
+    }
+  }
+  return hasFaithfulUnitBillingPrices(metadata);
 }
 
 export interface VerifyMetadataBytesOptions {
@@ -138,13 +233,13 @@ export interface VerifyMetadataOptions {
 }
 
 /**
- * Cheap pre-check that rejects oversized JSON documents before sorting large nested maps
- * or running repeated encodings. Only counts strict lower-bound sizes for fields carried by
- * `codec` so unsigned extra JSON fields do not cause false rejections.
+ * True lower-bound byte preflight plus separate structural work cap.
+ * Counts only bytes guaranteed to survive field normalization unchanged (trimmed
+ * optional profile fields, fixed header, services, and servicePricing) so valid
+ * documents at exact `maxBytes` are never rejected before `MetadataWriter`.
  */
 function exceedsMetadataByteBudget(
   metadata: PeerMetadata,
-  codec: MetadataVersionCodec,
   maxBodyBytes: number,
 ): boolean {
   if (maxBodyBytes < 1) return true;
@@ -152,44 +247,17 @@ function exceedsMetadataByteBudget(
   if (minBytes > maxBodyBytes) return true;
 
   if (typeof metadata.displayName === "string") {
-    minBytes += metadata.displayName.length;
+    const trimmed = metadata.displayName.trim();
+    minBytes += trimmed.length > 0 ? 2 + trimmed.length : 1;
     if (minBytes > maxBodyBytes) return true;
   }
   if (typeof metadata.publicAddress === "string") {
-    minBytes += metadata.publicAddress.length;
+    const trimmed = metadata.publicAddress.trim();
+    minBytes += trimmed.length > 0 ? 2 + trimmed.length : 1;
     if (minBytes > maxBodyBytes) return true;
   }
-  if (Array.isArray(metadata.capabilities)) {
-    for (const cap of metadata.capabilities) {
-      minBytes += 1 + (typeof cap === "string" ? cap.length : 0);
-      if (minBytes > maxBodyBytes) return true;
-    }
-  }
-  if (Array.isArray(metadata.offerings)) {
-    for (const offering of metadata.offerings) {
-      minBytes += 2
-        + (typeof offering?.name === "string" ? offering.name.length : 0)
-        + (typeof offering?.description === "string" ? offering.description.length : 0);
-      if (minBytes > maxBodyBytes) return true;
-    }
-  }
-  const domains = metadata.verifications?.domains;
-  if (Array.isArray(domains)) {
-    for (const entry of domains) {
-      minBytes += 2 + (typeof entry?.domain === "string" ? entry.domain.length : 0);
-      if (minBytes > maxBodyBytes) return true;
-    }
-  }
-  const github = metadata.verifications?.github;
-  if (Array.isArray(github)) {
-    for (const entry of github) {
-      minBytes += 2
-        + (typeof entry?.username === "string" ? entry.username.length : 0)
-        + (typeof entry?.repository === "string" ? entry.repository.length : 0);
-      if (minBytes > maxBodyBytes) return true;
-    }
-  }
 
+  let mapEntries = 0;
   for (const provider of metadata.providers) {
     if (!provider || typeof provider !== "object") continue;
     minBytes += 1 + (typeof provider.provider === "string" ? provider.provider.length : 0) + 12 + 4;
@@ -203,63 +271,26 @@ function exceedsMetadataByteBudget(
       }
     }
     if (provider.servicePricing && typeof provider.servicePricing === "object") {
+      const keys = Object.keys(provider.servicePricing);
+      mapEntries += keys.length;
+      if (mapEntries > MAX_PREFLIGHT_MAP_ENTRIES) return true;
       minBytes += 1;
-      for (const key of Object.keys(provider.servicePricing)) {
+      for (const key of keys) {
         minBytes += 1 + key.length + 12;
         if (minBytes > maxBodyBytes) return true;
       }
     }
-    if (codec.carriesProviderField("serviceCategories") && provider.serviceCategories && typeof provider.serviceCategories === "object") {
-      minBytes += 1;
-      for (const [key, cats] of Object.entries(provider.serviceCategories)) {
-        minBytes += 2 + key.length;
-        if (Array.isArray(cats)) {
-          for (const cat of cats) {
-            minBytes += 1 + (typeof cat === "string" ? cat.length : 0);
-            if (minBytes > maxBodyBytes) return true;
-          }
-        }
-        if (minBytes > maxBodyBytes) return true;
-      }
-    }
-    if (codec.carriesProviderField("serviceApiProtocols") && provider.serviceApiProtocols && typeof provider.serviceApiProtocols === "object") {
-      minBytes += 1;
-      for (const [key, protocols] of Object.entries(provider.serviceApiProtocols)) {
-        minBytes += 2 + key.length + (Array.isArray(protocols) ? protocols.length : 0);
-        if (minBytes > maxBodyBytes) return true;
-      }
-    }
-    if (codec.carriesProviderField("serviceUnitBillingModels") && provider.serviceUnitBillingModels && typeof provider.serviceUnitBillingModels === "object") {
-      minBytes += 1;
-      for (const [key, protocolModels] of Object.entries(provider.serviceUnitBillingModels)) {
-        if (!protocolModels || typeof protocolModels !== "object") continue;
-        for (const model of Object.values(protocolModels)) {
-          if (!model || typeof model !== "object") continue;
-          const components = Array.isArray(model.components) ? model.components : [];
-          minBytes += 4 + key.length + components.length * 6;
-          if (minBytes > maxBodyBytes) return true;
-        }
-      }
-    }
-    if (codec.carriesProviderField("serviceCapabilities") && provider.serviceCapabilities && typeof provider.serviceCapabilities === "object") {
-      minBytes += 1;
-      for (const key of Object.keys(provider.serviceCapabilities)) {
-        minBytes += 2 + key.length;
-        if (minBytes > maxBodyBytes) return true;
-      }
-    }
-    if (codec.carriesProviderField("serviceHealth") && provider.serviceHealth && typeof provider.serviceHealth === "object") {
-      minBytes += 1;
-      for (const [key, health] of Object.entries(provider.serviceHealth)) {
-        minBytes += 2 + key.length + (typeof health?.reason === "string" ? health.reason.length : 0);
-        if (minBytes > maxBodyBytes) return true;
-      }
-    }
-    if (codec.carriesProviderField("servicePerformance") && provider.servicePerformance && typeof provider.servicePerformance === "object") {
-      minBytes += 1;
-      for (const key of Object.keys(provider.servicePerformance)) {
-        minBytes += 1 + key.length + 8;
-        if (minBytes > maxBodyBytes) return true;
+    for (const map of [
+      provider.serviceCategories,
+      provider.serviceApiProtocols,
+      provider.serviceUnitBillingModels,
+      provider.serviceCapabilities,
+      provider.serviceHealth,
+      provider.servicePerformance,
+    ]) {
+      if (map && typeof map === "object") {
+        mapEntries += Object.keys(map).length;
+        if (mapEntries > MAX_PREFLIGHT_MAP_ENTRIES) return true;
       }
     }
   }
@@ -288,8 +319,8 @@ function collectLocaleSortedKeySets(metadata: PeerMetadata, codec: MetadataVersi
 /**
  * Reconstructs signed bytes from JSON, trying host-locale order, code-unit order
  * (issue #1678), preserved JSON key insertion order, any caller-supplied legacy
- * locales, and common server ICU locales — deduplicated by resulting key order
- * and bounded by the shared body-plus-signature byte budget.
+ * locales, and the supported CLDR ICU locale set — deduplicated by resulting
+ * sorted key order and bounded by the shared body-plus-signature byte budget.
  */
 export function findVerifiedMetadataBody(
   metadata: PeerMetadata,
@@ -304,7 +335,7 @@ export function findVerifiedMetadataBody(
   } catch {
     return null;
   }
-  if (exceedsMetadataByteBudget(metadata, codec, maxBodyBytes)) {
+  if (exceedsMetadataByteBudget(metadata, maxBodyBytes)) {
     return null;
   }
 
@@ -313,7 +344,6 @@ export function findVerifiedMetadataBody(
   let uniqueChecks = 0;
 
   const tryCandidate = (
-    encodeOptions: MetadataEncodeOptions,
     cmp: ((a: string, b: string) => number) | null,
   ): Uint8Array | "miss" | "skip" | "oversize" => {
     if (keySets.length > 0) {
@@ -325,7 +355,10 @@ export function findVerifiedMetadataBody(
     }
     let body: Uint8Array;
     try {
-      body = codec.encodeBody(metadata, { ...encodeOptions, maxBodyBytes });
+      body = codec.encodeBody(metadata, {
+        maxBodyBytes,
+        ...(cmp ? { compareService: cmp } : { serviceOrder: "preserve" }),
+      });
     } catch (err) {
       if (err instanceof MetadataSizeLimitError) return "oversize";
       throw err;
@@ -335,20 +368,13 @@ export function findVerifiedMetadataBody(
     return verifySignature(metadata.peerId, signature, body) ? body : "miss";
   };
 
-  const first = tryCandidate({}, (a, b) => a.localeCompare(b));
+  const first = tryCandidate((a, b) => a.localeCompare(b));
   if (first instanceof Uint8Array) return first;
   if (first === "oversize" || keySets.length === 0) return null;
 
-  const staticCandidates: Array<{
-    options: MetadataEncodeOptions;
-    cmp: ((a: string, b: string) => number) | null;
-  }> = [
-    { options: { serviceOrder: "code-unit" }, cmp: compareCodeUnits },
-    { options: { serviceOrder: "preserve" }, cmp: null },
-  ];
-  for (const candidate of staticCandidates) {
+  for (const cmp of [compareCodeUnits, null]) {
     if (uniqueChecks >= MAX_UNIQUE_SIGNATURE_CHECKS) return null;
-    const outcome = tryCandidate(candidate.options, candidate.cmp);
+    const outcome = tryCandidate(cmp);
     if (outcome instanceof Uint8Array) return outcome;
     if (outcome === "oversize") return null;
   }
@@ -362,8 +388,7 @@ export function findVerifiedMetadataBody(
       if (typeof locale !== "string" || locale.length === 0) continue;
       try {
         const collator = new Intl.Collator(locale);
-        const cmp = (a: string, b: string) => collator.compare(a, b);
-        const outcome = tryCandidate({ compareService: cmp }, cmp);
+        const outcome = tryCandidate((a, b) => collator.compare(a, b));
         if (outcome instanceof Uint8Array) return outcome;
         if (outcome === "oversize") return null;
       } catch {
@@ -372,12 +397,11 @@ export function findVerifiedMetadataBody(
     }
   }
 
-  for (const locale of DEFAULT_LEGACY_VERIFICATION_LOCALES) {
+  for (const locale of getSupportedBuiltinLocales()) {
     if (uniqueChecks >= MAX_UNIQUE_SIGNATURE_CHECKS) return null;
     const collator = getBuiltinCollator(locale);
     if (!collator) continue;
-    const cmp = (a: string, b: string) => collator.compare(a, b);
-    const outcome = tryCandidate({ compareService: cmp }, cmp);
+    const outcome = tryCandidate((a, b) => collator.compare(a, b));
     if (outcome instanceof Uint8Array) return outcome;
     if (outcome === "oversize") return null;
   }

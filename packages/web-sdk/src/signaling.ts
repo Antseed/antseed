@@ -53,35 +53,22 @@ export class SignalingSocket {
     const socket = new SignalingSocket(ws);
     await new Promise<void>((resolve, reject) => {
       let settled = false;
-      const cleanup = (): void => {
-        signal?.removeEventListener('abort', onAbort);
-      };
-      const onAbort = (): void => {
+      const settle = (finish: () => void): void => {
         if (settled) return;
         settled = true;
-        cleanup();
+        signal?.removeEventListener('abort', onAbort);
+        finish();
+      };
+      const onAbort = (): void => settle(() => {
         socket.close();
         reject(abortSignalError(signal!));
-      };
+      });
       signal?.addEventListener('abort', onAbort, { once: true });
-      ws.addEventListener('open', () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve();
-      });
-      ws.addEventListener('error', () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(new Error(`signaling connect failed: ${url}`));
-      });
-      ws.addEventListener('close', (event: { code?: number; reason?: string }) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(new Error(`signaling closed: ${event.code} ${event.reason ?? ''}`));
-      });
+      ws.addEventListener('open', () => settle(resolve));
+      ws.addEventListener('error', () => settle(() => reject(new Error(`signaling connect failed: ${url}`))));
+      ws.addEventListener('close', (event: { code?: number; reason?: string }) =>
+        settle(() => reject(new Error(`signaling closed: ${event.code} ${event.reason ?? ''}`))),
+      );
     });
     if (signal?.aborted) {
       socket.close();

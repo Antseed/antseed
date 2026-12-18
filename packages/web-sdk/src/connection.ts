@@ -118,12 +118,49 @@ export function requiresSignedSdp(
   options?: Pick<ConnectionOptions, 'requireSignedSdp' | 'requireSecureTransport' | 'sellerCapabilities'>,
   sellerCapabilities?: readonly string[],
 ): boolean {
-  const merged = mergeSellerCapabilities(options?.sellerCapabilities, sellerCapabilities);
   return (
     options?.requireSecureTransport === true
-    || (merged?.includes(CONNECTION_CAPABILITY_SIGNED_SDP_V1) ?? false)
+    || options?.sellerCapabilities?.includes(CONNECTION_CAPABILITY_SIGNED_SDP_V1) === true
+    || sellerCapabilities?.includes(CONNECTION_CAPABILITY_SIGNED_SDP_V1) === true
     || options?.requireSignedSdp === true
   );
+}
+
+function raceWithAbortAndDeadline<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  deadlineMs: number,
+  timeoutMs: number,
+): Promise<T> {
+  if (signal?.aborted) {
+    void promise.catch(() => {});
+    return Promise.reject(abortSignalError(signal));
+  }
+  const remainingMs = deadlineMs - Date.now();
+  if (remainingMs <= 0) {
+    void promise.catch(() => {});
+    return Promise.reject(new Error(`connection timeout after ${timeoutMs}ms`));
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const finish = (cb: () => void): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      cb();
+    };
+    const onAbort = (): void => finish(() => reject(abortSignalError(signal!)));
+    const timer = setTimeout(
+      () => finish(() => reject(new Error(`connection timeout after ${timeoutMs}ms`))),
+      remainingMs,
+    );
+    signal?.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => finish(() => resolve(value)),
+      (err: unknown) => finish(() => reject(err)),
+    );
+  });
 }
 
 type StateListener = (state: ConnectionState) => void;
@@ -155,7 +192,8 @@ export class SellerConnection {
     options: ConnectionOptions = {},
   ): Promise<SellerConnection> {
     const connectTimeoutMs = options.connectTimeoutMs ?? 30_000;
-    const requireSignedSdp = requiresSignedSdp(options, options.sellerCapabilities);
+    const connectDeadlineMs = Date.now() + connectTimeoutMs;
+    const requireSignedSdp = requiresSignedSdp(options);
     const explicitSellerPeerId = options.sellerPeerId !== undefined
       ? toPeerId(options.sellerPeerId.toLowerCase())
       : null;
@@ -175,7 +213,12 @@ export class SellerConnection {
 
     const replayGuard = options.replayGuard ?? new SdpNonceReplayGuard();
     const capabilities = options.capabilities ? [...options.capabilities] : [...DEFAULT_CAPABILITIES];
-    const signaling = await SignalingSocket.connect(relayBridgeUrl, env.WebSocket, signal);
+    const signaling = await raceWithAbortAndDeadline(
+      SignalingSocket.connect(relayBridgeUrl, env.WebSocket, signal),
+      signal,
+      connectDeadlineMs,
+      connectTimeoutMs,
+    );
 
     let conn: SellerConnection | null = null;
     let aborted = Boolean(signal?.aborted);
@@ -191,9 +234,14 @@ export class SellerConnection {
       if (aborted) throw abortSignalError(signal!);
       // Explicit legacy mode (!requireSignedSdp) sends a v1 hello so v1-only sellers can verify it;
       // secure mode binds capabilities into a v2 hello and never downgrades on failure.
-      const hello = requireSignedSdp
-        ? await buildHelloEnvelope(signer, capabilities)
-        : await buildHelloEnvelope(signer);
+      const hello = await raceWithAbortAndDeadline(
+        requireSignedSdp
+          ? buildHelloEnvelope(signer, capabilities)
+          : buildHelloEnvelope(signer),
+        signal,
+        connectDeadlineMs,
+        connectTimeoutMs,
+      );
       if (aborted) throw abortSignalError(signal!);
       signaling.sendHello({
         type: 'hello',
@@ -359,12 +407,27 @@ export class SellerConnection {
         });
       };
 
-      const offer = await pc.createOffer();
+      const offer = await raceWithAbortAndDeadline(
+        pc.createOffer(),
+        signal,
+        connectDeadlineMs,
+        connectTimeoutMs,
+      );
       const offerSdp = offer.sdp ?? '';
-      const offerAuth = await buildSdpAuthEnvelope(signer, 'offer', offerSdp);
+      const offerAuth = await raceWithAbortAndDeadline(
+        buildSdpAuthEnvelope(signer, 'offer', offerSdp),
+        signal,
+        connectDeadlineMs,
+        connectTimeoutMs,
+      );
       if (aborted) throw abortSignalError(signal!);
       if (earlyError) throw earlyError;
-      await pc.setLocalDescription(offer);
+      await raceWithAbortAndDeadline(
+        pc.setLocalDescription(offer),
+        signal,
+        connectDeadlineMs,
+        connectTimeoutMs,
+      );
       if (aborted) throw abortSignalError(signal!);
       if (earlyError) throw earlyError;
       signaling.sendSignal({
@@ -392,9 +455,15 @@ export class SellerConnection {
           resolve();
           return;
         }
+        const remainingMs = connectDeadlineMs - Date.now();
+        if (remainingMs <= 0) {
+          failConnect(new Error(`connection timeout after ${connectTimeoutMs}ms`));
+          reject(earlyError ?? new Error(`connection timeout after ${connectTimeoutMs}ms`));
+          return;
+        }
         const timer = setTimeout(
           () => failConnect(new Error(`connection timeout after ${connectTimeoutMs}ms`)),
-          connectTimeoutMs,
+          remainingMs,
         );
         resolveConnect = () => {
           clearTimeout(timer);

@@ -5,12 +5,14 @@ import {
   CONNECTION_CAPABILITY_SIGNED_SDP_V1,
   buildConnectionAuthPayload,
   bytesToHex,
+  computeOneOffChannelPlan,
   signData,
   toPeerId,
   verifyAndDecodeMetadata,
   verifyUtf8,
   type PeerMetadata,
 } from '@antseed/protocol';
+import { estimateUnitRequestCost } from '@antseed/buyer-core';
 import { encodeMetadataForSigning } from '@antseed/node/discovery';
 import {
   buildSdpAuthEnvelope as nodeBuildSdpAuthEnvelope,
@@ -822,6 +824,250 @@ describe('web-sdk transport security', () => {
     const liveWiring = await client.requireSession(SELLER_PEER_ID, [CONNECTION_CAPABILITY_SIGNED_SDP_V1]);
     expect(liveWiring.conn.authenticatedSdp).toBe(true);
     expect(liveWiring.conn.isOpen).toBe(true);
+    await client.close();
+  });
+
+  it('pins signed-SDP enforcement for the client lifetime after authenticating a direct-connect seller answer', async () => {
+    let attempt = 0;
+    const harness = createSignalingHarness((_offer, sendFromRelay) => {
+      attempt += 1;
+      if (attempt === 1) {
+        const auth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
+        sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth });
+      } else {
+        // Relay attempts downgrade to an unsigned answer on reconnect.
+        sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: MITM_ANSWER_SDP });
+      }
+    });
+
+    const client = AntseedWebClient.ephemeral({
+      relayUrl: 'http://relay.invalid',
+      wallet: BUYER_WALLET,
+      payment: { rpcUrl: '' },
+      connection: { connectTimeoutMs: 2_000 },
+      env: harness.env,
+    });
+
+    // Direct connect by bare peerId (no metadata, no requireSignedSdp) authenticates the first answer.
+    const first = await client.connect(SELLER_PEER_ID);
+    const firstWiring = await client.requireSession(SELLER_PEER_ID);
+    expect(firstWiring.conn.authenticatedSdp).toBe(true);
+    first.close();
+
+    // Reconnecting to the same peerId now enforces signed SDP and rejects the unsigned answer.
+    await expect(client.connect(SELLER_PEER_ID)).rejects.toThrow(/unsigned SDP/i);
+    const secondHello = harness.sentMessages.filter((m) => m.type === 'hello')[1] as { auth: { v?: number } };
+    expect(secondHello.auth.v).toBe(2);
+    await client.close();
+  });
+
+  it('aborts and never publishes an in-flight unsigned handshake when concurrent sellers() verifies signed-sdp', async () => {
+    let pendingRelay: RelayResponder | null = null;
+    const harness = createSignalingHarness((_offer, _send, relay) => {
+      pendingRelay = relay;
+    });
+
+    const signedMeta = makeSignedMetadata(SELLER_WALLET, {
+      capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({
+      peers: [signedMeta],
+      static: [],
+      updatedAt: new Date().toISOString(),
+    }), { status: 200 }));
+
+    const client = AntseedWebClient.ephemeral({
+      relayUrl: 'http://relay.invalid',
+      wallet: BUYER_WALLET,
+      payment: { rpcUrl: '' },
+      connection: { connectTimeoutMs: 2_000 },
+      env: harness.env,
+    });
+
+    // Start an unsigned legacy connect by bare peerId and pause before the answer arrives.
+    const pendingConnect = client.connect(SELLER_PEER_ID);
+    await waitForCondition(() => pendingRelay !== null);
+
+    // Concurrent discovery verifies that this seller advertises signed-sdp (no second connect() call!).
+    const discovered = await client.sellers();
+    expect(discovered.map((s) => s.peerId)).toEqual([SELLER_PEER_ID]);
+
+    // Even if the relay tries to send an unsigned answer, the pending unsigned connect must reject.
+    pendingRelay!.send({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP });
+    await expect(pendingConnect).rejects.toThrow(/requires signed SDP/i);
+
+    // Also verify the publication recheck directly when SellerConnection.connect resolves unsigned
+    // after policy upgraded mid-flight.
+    const fakeUnsignedConn = {
+      isOpen: true,
+      authenticatedSdp: false,
+      close: vi.fn(),
+      onFrame: () => {},
+      onClose: () => {},
+    } as unknown as SellerConnection;
+    const secondClient = AntseedWebClient.ephemeral({
+      relayUrl: 'http://relay.invalid',
+      wallet: BUYER_WALLET,
+      payment: { rpcUrl: '' },
+      env: harness.env,
+    });
+    let resolveUnsigned!: (conn: SellerConnection) => void;
+    vi.spyOn(SellerConnection, 'connect').mockReturnValueOnce(new Promise((resolve) => {
+      resolveUnsigned = resolve;
+    }));
+    const raceConnect = secondClient.connect(SELLER_PEER_ID);
+    await secondClient.sellers();
+    resolveUnsigned(fakeUnsignedConn);
+    await expect(raceConnect).rejects.toThrow(/requires signed SDP/i);
+    expect(fakeUnsignedConn.close).toHaveBeenCalledOnce();
+
+    await client.close();
+    await secondClient.close();
+  });
+
+  it('settles SellerConnection.connect immediately on abort even when the signer never resolves', async () => {
+    const harness = createSignalingHarness((_offer, sendFromRelay) => {
+      sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP });
+    });
+    const hangingWallet = new Proxy(BUYER_WALLET, {
+      get(target, prop, receiver) {
+        if (prop === 'signMessage') {
+          return () => new Promise<string>(() => {});
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+
+    const controller = new AbortController();
+    const connectPromise = SellerConnection.connect(
+      `ws://relay.invalid/bridge/${SELLER_PEER_ID}`,
+      hangingWallet,
+      harness.env,
+      { sellerPeerId: SELLER_PEER_ID, requireSignedSdp: true, connectTimeoutMs: 10_000, signal: controller.signal },
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    const abortStart = Date.now();
+    controller.abort(new Error('cancelled while awaiting signer'));
+    await expect(connectPromise).rejects.toThrow(/cancelled while awaiting signer/);
+    expect(Date.now() - abortStart).toBeLessThan(500);
+    expect(harness.sentMessages).toHaveLength(0);
+  });
+
+  it('withholds float32-unfaithful unit-priced video offers from browser discovery while keeping faithful offers billable', async () => {
+    const mixedMeta: PeerMetadata = {
+      peerId: SELLER_PEER_ID,
+      version: 20,
+      region: 'us-east-1',
+      timestamp: Date.now(),
+      capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
+      providers: [{
+        provider: 'video-provider',
+        services: ['veo-unfaithful', 'veo-exact'],
+        defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        serviceApiProtocols: {
+          'veo-unfaithful': ['venice-video'],
+          'veo-exact': ['venice-video'],
+        },
+        serviceUnitBillingModels: {
+          'veo-unfaithful': {
+            'venice-video': { version: 1, components: [{ unit: 'video_generations', priceUsd: 1.23456749 }] },
+          },
+          'veo-exact': {
+            'venice-video': { version: 1, components: [{ unit: 'video_generations', priceUsd: 0.25 }] },
+          },
+        },
+        maxConcurrency: 4,
+        currentLoad: 0,
+      }],
+      signature: '',
+    };
+    const mixedBody = encodeMetadataForSigning(mixedMeta);
+    const mixedSig = signData(SELLER_WALLET, mixedBody);
+    const signedMixed: PeerMetadata = { ...mixedMeta, signature: bytesToHex(mixedSig) };
+    const reconstructedMixedRaw = new Uint8Array(mixedBody.length + mixedSig.length);
+    reconstructedMixedRaw.set(mixedBody, 0);
+    reconstructedMixedRaw.set(mixedSig, mixedBody.length);
+
+    // Second seller offering ONLY the unfaithful unit-priced service must be withheld entirely.
+    const unfaithfulOnlyWallet = new Wallet('0x' + '88'.repeat(32));
+    const unfaithfulOnlyPeerId = toPeerId(unfaithfulOnlyWallet.address.slice(2).toLowerCase());
+    const unfaithfulOnlyBase: PeerMetadata = {
+      peerId: unfaithfulOnlyPeerId,
+      version: 20,
+      region: 'us-east-1',
+      timestamp: Date.now(),
+      providers: [{
+        provider: 'video-provider',
+        services: ['veo-unfaithful'],
+        defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        serviceApiProtocols: { 'veo-unfaithful': ['venice-video'] },
+        serviceUnitBillingModels: {
+          'veo-unfaithful': {
+            'venice-video': { version: 1, components: [{ unit: 'video_generations', priceUsd: 1.23456749 }] },
+          },
+        },
+        maxConcurrency: 4,
+        currentLoad: 0,
+      }],
+      signature: '',
+    };
+    const signedUnfaithfulOnly: PeerMetadata = {
+      ...unfaithfulOnlyBase,
+      signature: bytesToHex(signData(unfaithfulOnlyWallet, encodeMetadataForSigning(unfaithfulOnlyBase))),
+    };
+
+    // Test both JSON-only and a relay carrying reconstructed rawMetadata.
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
+      peers: [signedMixed, signedUnfaithfulOnly],
+      rawMetadata: {
+        [SELLER_PEER_ID]: Buffer.from(reconstructedMixedRaw).toString('base64'),
+      },
+      static: [],
+      updatedAt: new Date().toISOString(),
+    }), { status: 200 }));
+
+    const client = AntseedWebClient.ephemeral({
+      relayUrl: 'http://relay.invalid',
+      wallet: BUYER_WALLET,
+      payment: { rpcUrl: '' },
+      env: {
+        RTCPeerConnection: class {} as unknown as typeof RTCPeerConnection,
+        WebSocket: class {} as never,
+      },
+    });
+    const sellers = await client.sellers();
+    expect(sellers.map((s) => s.peerId)).toEqual([SELLER_PEER_ID]);
+
+    const summary = sellers[0]!;
+    expect(summary.providerServiceUnitBillingModels?.['video-provider']?.services['veo-unfaithful']).toBeUndefined();
+    expect(summary.metadata?.providers[0]?.services).toEqual(['veo-exact']);
+
+    // Faithful offer ($0.25) remains discoverable and produces the exact same one-off payment plan as the seller.
+    const exactModel = summary.providerServiceUnitBillingModels?.['video-provider']?.services['veo-exact']?.['venice-video']!;
+    expect(exactModel).toBeDefined();
+    const billingContext = {
+      sellerPeerId: SELLER_PEER_ID,
+      provider: 'video-provider',
+      service: 'veo-exact',
+      serviceApiProtocol: 'venice-video' as const,
+    };
+    const billingUsage = { units: { video_generations: 1 } };
+    const sellerExactPlan = computeOneOffChannelPlan(
+      estimateUnitRequestCost(
+        signedMixed.providers[0]!.serviceUnitBillingModels!['veo-exact']!['venice-video']!,
+        billingContext,
+        billingUsage,
+      ),
+      5_000_000n,
+      2_000n,
+    );
+    const browserExactPlan = computeOneOffChannelPlan(
+      estimateUnitRequestCost(exactModel, billingContext, billingUsage),
+      5_000_000n,
+      2_000n,
+    );
+    expect(browserExactPlan).toEqual(sellerExactPlan);
     await client.close();
   });
 

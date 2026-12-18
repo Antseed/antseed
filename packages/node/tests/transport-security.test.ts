@@ -15,6 +15,7 @@ import { ConnectionManager, type PeerConnection } from '../src/p2p/connection-ma
 import { FrameEncryptor, deriveSessionKeys, generateEphemeralKeyPair } from '../src/p2p/secure-channel.js';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import {
+  CONNECTION_CAPABILITY_SIGNED_SDP_V1,
   CONNECTION_CAPABILITY_TCP_ENC_V1,
 } from '../src/types/protocol.js';
 
@@ -513,6 +514,92 @@ describe('transport security', () => {
       await new Promise<void>((resolve) => socket.once('close', resolve));
       expect(accepted).toBe(false);
       expect(seller.getListeningPort()).not.toBeNull();
+    });
+
+    it('rejects a late in-flight legacy v1 hello or older-timestamp hello without displacing a live signed v2 WebRTC connection', async () => {
+      const seller = trackManager(new ConnectionManager());
+      seller.setLocalIdentity(sellerIdentity);
+      // Enable WebRTC inbound acceptance with a lightweight stub RTC peer (no native ICE needed).
+      (seller as unknown as { _transportMode: string; _createRtcPeer: () => unknown })._transportMode = 'webrtc';
+      (seller as unknown as { _createRtcPeer: () => unknown })._createRtcPeer = () => ({
+        onLocalDescription: () => {},
+        onLocalCandidate: () => {},
+        onStateChange: () => {},
+        onDataChannel: () => {},
+        setRemoteDescription: () => {},
+        addRemoteCandidate: () => {},
+        close: () => {},
+      });
+      await seller.startListening({ peerId: sellerIdentity.peerId, host: '127.0.0.1', port: 0 });
+      const port = seller.getListeningPort()!;
+
+      const acceptedConns: PeerConnection[] = [];
+      seller.on('connection', (conn) => acceptedConns.push(conn));
+
+      // 1. Signed v2 hello establishes the live WebRTC connection first.
+      const baseTs = Date.now();
+      const v2Caps = [CONNECTION_CAPABILITY_SIGNED_SDP_V1];
+      const v2Socket = net.connect({ host: '127.0.0.1', port });
+      sockets.push(v2Socket);
+      await new Promise<void>((resolve) => v2Socket.once('connect', resolve));
+      const firstConnPromise = waitForConnection(seller);
+      v2Socket.write(JSON.stringify({
+        type: 'hello',
+        auth: buildConnectionAuthEnvelope('hello', buyerIdentity.peerId, buyerIdentity.wallet, baseTs, {
+          capabilities: v2Caps,
+        }),
+        capabilities: v2Caps,
+      }) + '\n');
+      const signedConn = await firstConnPromise;
+      expect(signedConn.state).toBe('connecting');
+
+      // 2. Late in-flight legacy v1 hello arrives over a separate socket — seller must reject it
+      //    and keep the live signed v2 connection intact.
+      const lateV1Socket = net.connect({ host: '127.0.0.1', port });
+      sockets.push(lateV1Socket);
+      await new Promise<void>((resolve) => lateV1Socket.once('connect', resolve));
+      const v1Closed = new Promise<void>((resolve) => lateV1Socket.once('close', resolve));
+      lateV1Socket.write(JSON.stringify({
+        type: 'hello',
+        auth: buildConnectionAuthEnvelope('hello', buyerIdentity.peerId, buyerIdentity.wallet, baseTs + 50),
+        capabilities: v2Caps,
+      }) + '\n');
+      await v1Closed;
+      expect(acceptedConns).toHaveLength(1);
+      expect(signedConn.state).toBe('connecting');
+
+      // 3. Stale older-timestamp v2 hello arriving out of order is also rejected.
+      const staleV2Socket = net.connect({ host: '127.0.0.1', port });
+      sockets.push(staleV2Socket);
+      await new Promise<void>((resolve) => staleV2Socket.once('connect', resolve));
+      const staleClosed = new Promise<void>((resolve) => staleV2Socket.once('close', resolve));
+      staleV2Socket.write(JSON.stringify({
+        type: 'hello',
+        auth: buildConnectionAuthEnvelope('hello', buyerIdentity.peerId, buyerIdentity.wallet, baseTs - 1_000, {
+          capabilities: v2Caps,
+        }),
+        capabilities: v2Caps,
+      }) + '\n');
+      await staleClosed;
+      expect(acceptedConns).toHaveLength(1);
+      expect(signedConn.state).toBe('connecting');
+
+      // 4. A genuinely newer signed v2 reconnect still replaces the earlier connection cleanly.
+      const newerV2Socket = net.connect({ host: '127.0.0.1', port });
+      sockets.push(newerV2Socket);
+      await new Promise<void>((resolve) => newerV2Socket.once('connect', resolve));
+      const replacementPromise = waitForConnection(seller);
+      newerV2Socket.write(JSON.stringify({
+        type: 'hello',
+        auth: buildConnectionAuthEnvelope('hello', buyerIdentity.peerId, buyerIdentity.wallet, baseTs + 1_000, {
+          capabilities: v2Caps,
+        }),
+        capabilities: v2Caps,
+      }) + '\n');
+      const replacementConn = await replacementPromise;
+      expect(acceptedConns).toHaveLength(2);
+      expect(replacementConn).not.toBe(signedConn);
+      expect(signedConn.state).toBe('closed');
     });
 
     it('fails closed (no plaintext downgrade) when the responder never completes the handshake', async () => {

@@ -11,6 +11,7 @@ import {
   HttpMetadataResolver,
   METADATA_VERSION_HEADER,
   PeerLookup,
+  SERVED_METADATA_VERSIONS,
   encodeMetadataForSigning,
   verifyAndDecodeMetadataBytes,
 } from '@antseed/node/discovery';
@@ -319,17 +320,7 @@ describe('RelayServer bridge', () => {
         dht: false,
         pollIntervalMs: 60_000,
         staticSellers: [],
-        discoverPeers: async (resolver) => {
-          const lookup = new PeerLookup({
-            ...DEFAULT_LOOKUP_CONFIG,
-            dht: new DHTNode({ peerId: '00'.repeat(20), port: 0, bootstrapNodes: [] }),
-            metadataResolver: resolver,
-          });
-          const res = await (lookup as unknown as {
-            _resolveSinglePeer(peer: { host: string; port: number }): Promise<import('@antseed/node/discovery').LookupResult | null>;
-          })._resolveSinglePeer({ host: '127.0.0.1', port });
-          return res ? [res] : [];
-        },
+        discoverPeers: (resolver) => discoverSingleSeller(resolver, sellerPeerId, port),
       });
       await cache.poll();
 
@@ -405,17 +396,7 @@ describe('RelayServer bridge', () => {
         pollIntervalMs: 60_000,
         staticSellers: [],
         now: () => nowMs,
-        discoverPeers: async (resolver) => {
-          const lookup = new PeerLookup({
-            ...DEFAULT_LOOKUP_CONFIG,
-            dht: new DHTNode({ peerId: '00'.repeat(20), port: 0, bootstrapNodes: [] }),
-            metadataResolver: resolver,
-          });
-          const res = await (lookup as unknown as {
-            _resolveSinglePeer(peer: { host: string; port: number }): Promise<import('@antseed/node/discovery').LookupResult | null>;
-          })._resolveSinglePeer({ host: '127.0.0.1', port });
-          return res ? [res] : [];
-        },
+        discoverPeers: (resolver) => discoverSingleSeller(resolver, sellerPeerId, port),
       });
 
       // Poll 1 (window 1): primary v20 consumes the sole slot; fallback v12 gets 429 + Retry-After: 60s.
@@ -452,7 +433,277 @@ describe('RelayServer bridge', () => {
       rateLimitedSeller.close();
     }
   });
+
+  it('refreshes fallback variants before the 30-minute browser age limit and prefers browser-fresh variants', async () => {
+    const wallet = new Wallet('0x' + '63'.repeat(32));
+    const sellerPeerId = toPeerId(wallet.address.slice(2).toLowerCase());
+    let nowMs = Date.now();
+    const BROWSER_MAX_AGE_MS = 30 * 60_000;
+
+    const signFreshDoc = (version: number): PeerMetadata => {
+      const doc: PeerMetadata = {
+        peerId: sellerPeerId,
+        version,
+        region: 'us-east-1',
+        publicAddress: '203.0.113.12:6882',
+        timestamp: nowMs,
+        providers: [{
+          provider: 'openai',
+          services: ['gpt-4o'],
+          defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+          maxConcurrency: 4,
+          currentLoad: 0,
+        }],
+        signature: '',
+      };
+      const body = encodeMetadataForSigning(doc);
+      return { ...doc, signature: Buffer.from(signData(wallet, body)).toString('hex') };
+    };
+
+    const sellerServer = http.createServer((req, res) => {
+      const requested = Number(req.headers[METADATA_VERSION_HEADER] ?? 12);
+      const doc = requested >= 20 ? signFreshDoc(20) : signFreshDoc(Math.max(12, Math.min(requested, 19)));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(doc));
+    });
+    sellerServer.listen(0, '127.0.0.1');
+    await once(sellerServer, 'listening');
+    const port = (sellerServer.address() as net.AddressInfo).port;
+
+    try {
+      const cache = new SellerCache({
+        dht: false,
+        pollIntervalMs: 5 * 60_000,
+        staticSellers: [],
+        now: () => nowMs,
+        discoverPeers: (resolver) => discoverSingleSeller(resolver, sellerPeerId, port, true),
+      });
+
+      // Poll across the 30-minute boundary: fallback v18 must refresh before hitting 30 minutes old.
+      await cache.poll();
+      const t0 = cache.snapshot(18).peers[0]!.timestamp;
+
+      nowMs += 12 * 60_000;
+      await cache.poll();
+      const t12 = cache.snapshot(18).peers[0]!.timestamp;
+      expect(t12).toBeGreaterThan(t0);
+      expect(nowMs - t12).toBeLessThan(BROWSER_MAX_AGE_MS);
+
+      nowMs += 23 * 60_000; // 35 minutes since t0
+      await cache.poll();
+      const snap35 = cache.snapshot(18);
+      expect(snap35.peers).toHaveLength(1);
+      expect(nowMs - snap35.peers[0]!.timestamp).toBeLessThan(BROWSER_MAX_AGE_MS);
+
+      // Selection also prefers a browser-fresh (<30m) v18 variant over a stale (>30m, <2h) v19 variant.
+      const internals = cache as unknown as {
+        discovered: Map<string, { metadata: PeerMetadata; variants?: Map<number, { metadata: PeerMetadata; rawMetadata?: string }> }>;
+      };
+      const entry = internals.discovered.get(sellerPeerId)!;
+      entry.variants!.set(19, {
+        metadata: { ...signFreshDoc(19), timestamp: nowMs - 35 * 60_000 },
+        rawMetadata: Buffer.from('stale-v19').toString('base64'),
+      });
+      const selected = cache.snapshot(19);
+      expect(selected.peers[0]!.version).toBe(18);
+      expect(nowMs - selected.peers[0]!.timestamp).toBeLessThan(BROWSER_MAX_AGE_MS);
+    } finally {
+      sellerServer.close();
+    }
+  });
+
+  it('keeps primary fresh under 30 minutes while making fallback progress across all served versions under a 1-req/min quota', async () => {
+    const wallet = new Wallet('0x' + '64'.repeat(32));
+    const sellerPeerId = toPeerId(wallet.address.slice(2).toLowerCase());
+    const BROWSER_MAX_AGE_MS = 30 * 60_000;
+    let nowMs = Date.now();
+
+    const signDoc = (version: number): PeerMetadata => {
+      const doc: PeerMetadata = {
+        peerId: sellerPeerId,
+        version,
+        region: 'us-east-1',
+        publicAddress: '203.0.113.13:6882',
+        timestamp: nowMs,
+        providers: [{
+          provider: 'openai',
+          services: ['gpt-4o'],
+          defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+          maxConcurrency: 4,
+          currentLoad: 0,
+        }],
+        signature: '',
+      };
+      const body = encodeMetadataForSigning(doc);
+      return { ...doc, signature: Buffer.from(signData(wallet, body)).toString('hex') };
+    };
+
+    let windowResetAt = 0;
+    const servedVersions = new Set(SERVED_METADATA_VERSIONS);
+    const sellerServer = http.createServer((req, res) => {
+      if (nowMs < windowResetAt) {
+        const retrySecs = Math.max(1, Math.ceil((windowResetAt - nowMs) / 1_000));
+        res.writeHead(429, { 'content-type': 'application/json', 'retry-after': String(retrySecs) });
+        res.end(JSON.stringify({ error: 'too many requests' }));
+        return;
+      }
+      // 1 request per 60s window (+ 50ms processing jitter).
+      windowResetAt = nowMs + 60_050;
+      const requested = Number(req.headers[METADATA_VERSION_HEADER] ?? 12);
+      const chosen = [...servedVersions].filter((v) => v <= requested).sort((a, b) => b - a)[0] ?? 12;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(signDoc(chosen)));
+    });
+    sellerServer.listen(0, '127.0.0.1');
+    await once(sellerServer, 'listening');
+    const port = (sellerServer.address() as net.AddressInfo).port;
+
+    try {
+      // Case A: 5-minute poll cadence across 8 polls (40 minutes): primary stays < 30m fresh
+      // and fallback versions (v12, v19, ...) make steady forward progress without starving primary.
+      const cache5m = new SellerCache({
+        dht: false,
+        pollIntervalMs: 5 * 60_000,
+        staticSellers: [],
+        now: () => nowMs,
+        discoverPeers: (resolver) => discoverSingleSeller(resolver, sellerPeerId, port, true),
+      });
+      await cache5m.poll();
+      for (let i = 1; i <= 8; i += 1) {
+        nowMs += 5 * 60_000;
+        await cache5m.poll();
+        const primarySnap = cache5m.snapshot(20);
+        expect(primarySnap.peers).toHaveLength(1);
+        expect(nowMs - primarySnap.peers[0]!.timestamp).toBeLessThan(BROWSER_MAX_AGE_MS);
+      }
+      expect(cache5m.snapshot(12).peers[0]?.version).toBe(12);
+      expect(cache5m.snapshot(19).peers[0]?.version).toBeGreaterThanOrEqual(18);
+
+      // Case B: 1-minute poll cadence with rounded Retry-After (60s + 50ms offset) must NOT starve fallbacks.
+      windowResetAt = 0;
+      const cache1m = new SellerCache({
+        dht: false,
+        pollIntervalMs: 60_000,
+        staticSellers: [],
+        now: () => nowMs,
+        discoverPeers: (resolver) => discoverSingleSeller(resolver, sellerPeerId, port, true),
+      });
+      await cache1m.poll();
+      for (let i = 1; i <= 4; i += 1) {
+        nowMs += 60_000;
+        await cache1m.poll();
+      }
+      expect(cache1m.snapshot(18).peers[0]?.version).toBe(12);
+      expect(cache1m.snapshot(20).peers[0]?.version).toBe(20);
+    } finally {
+      sellerServer.close();
+    }
+  });
+
+  it('omits lossy reconstructed rawMetadata for unit-priced sellers that lose float32 precision', async () => {
+    const wallet = new Wallet('0x' + '65'.repeat(32));
+    const sellerPeerId = toPeerId(wallet.address.slice(2).toLowerCase());
+    const unsigned: PeerMetadata = {
+      peerId: sellerPeerId,
+      version: 20,
+      region: 'us-east-1',
+      publicAddress: '203.0.113.14:6882',
+      timestamp: Date.now(),
+      providers: [{
+        provider: 'video-provider',
+        services: ['veo-3'],
+        defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        serviceApiProtocols: { 'veo-3': ['venice-video'] },
+        serviceUnitBillingModels: {
+          'veo-3': {
+            'venice-video': {
+              version: 1,
+              components: [{ unit: 'video_generations', priceUsd: 1.23456749 }],
+            },
+          },
+        },
+        maxConcurrency: 4,
+        currentLoad: 0,
+      }],
+      signature: '',
+    };
+    const signed: PeerMetadata = {
+      ...unsigned,
+      signature: Buffer.from(signData(wallet, encodeMetadataForSigning(unsigned))).toString('hex'),
+    };
+    const sellerServer = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(signed));
+    });
+    sellerServer.listen(0, '127.0.0.1');
+    await once(sellerServer, 'listening');
+    const port = (sellerServer.address() as net.AddressInfo).port;
+
+    try {
+      const cache = new SellerCache({
+        dht: false,
+        pollIntervalMs: 60_000,
+        staticSellers: [],
+        discoverPeers: (resolver) => discoverSingleSeller(resolver, sellerPeerId, port),
+      });
+      await cache.poll();
+      const snap = cache.snapshot();
+      expect(snap.peers).toHaveLength(1);
+      expect(snap.peers[0]!.providers[0]!.serviceUnitBillingModels!['veo-3']!['venice-video']!.components[0]!.priceUsd)
+        .toBe(1.23456749);
+      // Relay must NOT emit lossy reconstructed float32 rawMetadata for this seller.
+      expect(snap.rawMetadata?.[sellerPeerId]).toBeUndefined();
+    } finally {
+      sellerServer.close();
+    }
+  });
+
+  it('starts and serves snapshots cleanly when paired with an older @antseed/node lacking new codec exports', async () => {
+    const cache = new SellerCache({
+      dht: false,
+      pollIntervalMs: 60_000,
+      staticSellers: [{ peerId: PEER_ID, host: '127.0.0.1', port: sellerPort }],
+      discoveryCodec: {},
+      discoverPeers: async () => [{
+        host: '203.0.113.15',
+        port: 6882,
+        metadata: {
+          peerId: toPeerId('77'.repeat(20)),
+          version: 12,
+          region: 'us-east-1',
+          publicAddress: '203.0.113.15:6882',
+          timestamp: Date.now(),
+          providers: [],
+          signature: 'ab'.repeat(65),
+        },
+      }],
+    });
+
+    expect(cache.resolve(PEER_ID)).toEqual({ host: '127.0.0.1', port: sellerPort, trusted: true });
+    await cache.poll();
+    const snap = cache.snapshot();
+    expect(snap.static[0]?.peerId).toBe(PEER_ID);
+    expect(snap.peers.map((p) => p.peerId)).toEqual(['77'.repeat(20)]);
+    expect(snap.rawMetadata).toBeUndefined();
+  });
 });
+
+async function discoverSingleSeller(
+  resolver: HttpMetadataResolver,
+  sellerPeerId: string,
+  port: number,
+  allowStaleMetadata = false,
+): Promise<import('@antseed/node/discovery').LookupResult[]> {
+  const dht = new DHTNode({ peerId: '00'.repeat(20), port: 0, bootstrapNodes: [] });
+  vi.spyOn(dht, 'lookup').mockResolvedValue([{ host: '127.0.0.1', port }]);
+  const lookup = new PeerLookup({
+    ...DEFAULT_LOOKUP_CONFIG,
+    allowStaleMetadata,
+    dht,
+    metadataResolver: resolver,
+  });
+  return lookup.findByPeerId(toPeerId(sellerPeerId));
+}
 
 describe('relay production admission controls', () => {
   let seller: net.Server;
