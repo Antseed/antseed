@@ -436,16 +436,16 @@ export type WrittenModels = {
    * The window, reply limit and image input the config states for each listed
    * model, defaults applied: only the fields the app's config has. An app that
    * keeps none of them (T3 Code, Claude Code) gets none, so a change to one
-   * changes nothing for it. Codex's come with its catalog (finishConfigPatch).
+   * changes nothing for it. Codex's come with its catalog (finishConfigPatchWithCapabilities).
    */
-  readonly capabilities: Readonly<Record<string, Partial<ModelCapabilities>>>;
+  readonly capabilities?: Readonly<Record<string, Partial<ModelCapabilities>>>;
 };
 
 /**
  * The capability fields each format writes per listed model, so
  * `WrittenModels.capabilities` states what the config states (the writers'
  * tests check the two agree). Codex's window is in its catalog, which lands
- * after the write: `finishConfigPatch` reports it.
+ * after the write: `finishConfigPatchWithCapabilities` reports it.
  */
 const WRITTEN_CAPABILITY_FIELDS: Partial<Record<NonNullable<ConfigPatchDef['format']>, readonly ModelCapabilityField[]>> = {
   opencode: ['contextWindow', 'maxOutputTokens', 'images'],
@@ -582,6 +582,16 @@ export function applyConfigPatch(patch: ConfigPatchDef, peerId: string, target: 
  * Returns the models the tool's config was written with (see WrittenModels).
  */
 export function writeConfigPatch(patch: ConfigPatchDef, target: ConfigPatchTarget | number, wslTargetsFile?: string): WrittenModels {
+  const { modelIds, defaulted } = writeConfigPatchWithCapabilities(patch, target, wslTargetsFile);
+  return { modelIds, defaulted };
+}
+
+/** Like writeConfigPatch, also reporting the limits and input types the tool was given. */
+export function writeConfigPatchWithCapabilities(
+  patch: ConfigPatchDef,
+  target: ConfigPatchTarget | number,
+  wslTargetsFile?: string,
+): Required<WrittenModels> {
   const modelIds = new Set<string>();
   const defaulted = new Set<string>();
   let picked = false;
@@ -1110,8 +1120,6 @@ function applyDroidModelToFile(filePath: string, patch: DroidConfigPatchDef, bas
   const commonFields = {
     baseUrl: baseURL,
     provider: 'generic-chat-completion-api',
-    maxOutputTokens: ANTSEED_MODEL_MAX_OUTPUT_TOKENS,
-    ...headerFields,
   };
   // With the restore state gone (deleted, say), entries an earlier connect
   // left are taken over instead of refusing to connect, and dropped like
@@ -1138,6 +1146,8 @@ function applyDroidModelToFile(filePath: string, patch: DroidConfigPatchDef, bas
       id: DROID_ROUTED_MODEL_ID,
       displayName: patch.providerName,
       ...commonFields,
+      maxOutputTokens: ANTSEED_MODEL_MAX_OUTPUT_TOKENS,
+      ...headerFields,
     }]
     : pick.models.map((model, index) => ({
       model: model.id,
@@ -1145,6 +1155,7 @@ function applyDroidModelToFile(filePath: string, patch: DroidConfigPatchDef, bas
       displayName: modelLabel(model),
       ...commonFields,
       maxOutputTokens: modelMaxOutputTokens(model),
+      ...headerFields,
       // Droid has no per-model list of levels: it offers off/low/medium/high
       // for a model that names a default effort, starting at that one.
       ...(model.reasoning ? { reasoningEffort: DROID_DEFAULT_REASONING } : {}),
@@ -1340,14 +1351,21 @@ function applyCodexConfigPatch(patch: CodexConfigPatchDef, t: ResolvedTarget, ws
  * built and checked by the Codex on this machine. It lands only while the
  * config is still the one `writeConfigPatch` wrote and `isCurrent()` holds, so
  * a newer patch or a disconnect in the meantime wins. A no-op for other formats.
- * Returns the capabilities the catalog gives Codex (each model's window) when
- * Codex now reads them from it, for the write's `WrittenModels.capabilities`.
  */
 export async function finishConfigPatch(
   patch: ConfigPatchDef,
   target: ConfigPatchTarget | number,
   options: { isCurrent?: () => boolean } = {},
-): Promise<WrittenModels['capabilities'] | undefined> {
+): Promise<void> {
+  await finishConfigPatchWithCapabilities(patch, target, options);
+}
+
+/** Like finishConfigPatch, reporting catalog windows only when Codex actually uses them. */
+export async function finishConfigPatchWithCapabilities(
+  patch: ConfigPatchDef,
+  target: ConfigPatchTarget | number,
+  options: { isCurrent?: () => boolean } = {},
+): Promise<WrittenModels['capabilities']> {
   if (patch.format !== 'codex') return undefined;
   return finishCodexConfigPatch(patch, resolveTarget(target), options);
 }
@@ -1408,18 +1426,75 @@ function applyPiProviderToFiles(modelsPath: string, settingsPath: string, patch:
   config['providers'] = providers;
   writeJsonFile(modelsPath, config);
 
+  const saved = readSelection(settingsPath);
   const selected = pick.selected;
   if (selected) {
     if (settings['defaultProvider'] !== patch.providerKey && !isAntseedPiProvider(settings['defaultProvider'])) {
-      // Nothing selected means the other Antseed app just disconnected and left
-      // the selection saved for the last one to restore.
-      const selection = pickKeys(settings, ['defaultProvider', 'defaultModel']);
-      if (Object.keys(selection).length > 0) rememberSelection(settingsPath, selection);
+      Object.assign(saved, pickKeys(settings, ['defaultProvider', 'defaultModel']));
     }
     settings['defaultProvider'] = patch.providerKey;
     settings['defaultModel'] = selected;
   }
+  if (t.modelsLoaded) updatePiCompaction(settings, saved, patch.providerKey, t.legacy ? [] : pick.models);
+  rememberSelection(settingsPath, saved);
   writeJsonFile(settingsPath, settings);
+}
+
+// Pi 0.86+ looks up each budget by the active provider/model, including on an
+// in-app switch. Pi and GooeyPi share settings, so reconcile only this provider.
+// Remember individual fields, not whole entries: keep edits made while connected.
+function updatePiCompaction(settings: JsonObject, saved: JsonObject, provider: string, models: readonly ConfigPatchModel[]): void {
+  const compaction = asObject(settings['compaction']);
+  const overrides = asObject(compaction['modelOverrides']);
+  const managed = asObject(saved['piCompaction']);
+  const fields = ['reserveTokens', 'keepRecentTokens'] as const;
+  const prefix = `${provider}/`;
+  if (!models.length && !Object.keys(managed).some((key) => key.startsWith(prefix))) return;
+  for (const [key, state] of Object.entries(managed)) {
+    if (!key.startsWith(prefix)) continue;
+    const entry = asObject(overrides[key]);
+    for (const field of fields) {
+      const prior = asObject(asObject(state)[field]);
+      if (prior['written'] === undefined || entry[field] !== prior['written']) continue;
+      if (prior['previous'] === undefined) delete entry[field];
+      else entry[field] = prior['previous'];
+    }
+    if (Object.keys(entry).length === 0) delete overrides[key];
+    delete managed[key];
+  }
+
+  for (const model of models) {
+    const key = `${provider}/${model.id}`;
+    const entry = asObject(overrides[key]);
+    const budget = (field: typeof fields[number], fallback: number): number => {
+      const value = entry[field] ?? compaction[field];
+      return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : fallback;
+    };
+    // Match the chat: leave room for a reply, then at most half the prompt
+    // budget for recent history so the summary and next message also fit.
+    const window = modelContextWindow(model);
+    const reserve = budget('reserveTokens', 16_384);
+    const keep = budget('keepRecentTokens', 20_000);
+    const reserveTokens = Math.min(Math.floor(window / 2), Math.max(reserve, modelMaxOutputTokens(model)));
+    const keepRecentTokens = Math.min(keep, Math.floor((window - reserveTokens) / 2));
+    const state: JsonObject = {};
+    for (const field of fields) {
+      const written = field === 'reserveTokens' ? reserveTokens : keepRecentTokens;
+      if (written === (field === 'reserveTokens' ? reserve : keep)) continue;
+      state[field] = { previous: entry[field], written };
+      entry[field] = written;
+    }
+    if (Object.keys(state).length > 0) {
+      overrides[key] = entry;
+      managed[key] = state;
+    }
+  }
+  if (Object.keys(managed).length > 0) saved['piCompaction'] = managed;
+  else delete saved['piCompaction'];
+  if (Object.keys(overrides).length > 0) compaction['modelOverrides'] = overrides;
+  else delete compaction['modelOverrides'];
+  if (Object.keys(compaction).length > 0) settings['compaction'] = compaction;
+  else delete settings['compaction'];
 }
 
 /** pi and GooeyPi share these files, each with its own provider. Any other name is the user's. */
@@ -1447,23 +1522,27 @@ function removePiProviderFromFiles(modelsPath: string, settingsPath: string, pat
     changed = true;
   }
   const settings = tryReadConfigPatchFile(settingsPath);
-  if (settings && settings['defaultProvider'] === patch.providerKey) {
-    backupConfigFile(settingsPath);
-    delete settings['defaultProvider'];
-    delete settings['defaultModel'];
-    writeJsonFile(settingsPath, settings);
-    changed = true;
-  }
-  // The selection goes back once neither pi nor GooeyPi is connected.
   const otherConnected = Object.keys(asObject(config?.['providers'])).some(isAntseedPiProvider);
-  if (settingsPath && !otherConnected) {
+  if (settingsPath) {
     const saved = readSelection(settingsPath);
-    if (settings && settings['defaultProvider'] === undefined && Object.keys(saved).length > 0) {
-      Object.assign(settings, pickKeys(saved, ['defaultProvider', 'defaultModel']));
-      writeJsonFile(settingsPath, settings);
-      changed = true;
+    if (settings) {
+      const before = JSON.stringify(settings);
+      updatePiCompaction(settings, saved, patch.providerKey, []);
+      if (settings['defaultProvider'] === patch.providerKey) {
+        delete settings['defaultProvider'];
+        delete settings['defaultModel'];
+      }
+      if (!otherConnected && settings['defaultProvider'] === undefined) {
+        Object.assign(settings, pickKeys(saved, ['defaultProvider', 'defaultModel']));
+      }
+      if (JSON.stringify(settings) !== before) {
+        backupConfigFile(settingsPath);
+        writeJsonFile(settingsPath, settings);
+        changed = true;
+      }
     }
-    forgetSelection(settingsPath);
+    if (otherConnected) rememberSelection(settingsPath, saved);
+    else forgetSelection(settingsPath);
   }
   return changed;
 }
