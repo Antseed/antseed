@@ -40,6 +40,7 @@ import {
   generateEphemeralKeyPair,
 } from "./secure-channel.js";
 import { RequestRateLimiter } from "./request-rate-limiter.js";
+import { BlockedAddressError, guardedLookup, isBlockedHost } from "../discovery/address-guard.js";
 
 let _nodeDatachannel: typeof import("node-datachannel") | null = null;
 
@@ -134,6 +135,8 @@ export interface ConnectionManagerOptions {
    * Default DEFAULT_METADATA_REQUESTS_PER_IP_PER_MINUTE.
    */
   metadataRequestsPerIpPerMinute?: number;
+  /** Allow outbound connections to private/loopback/link-local addresses. Default: false. */
+  allowPrivateAddresses?: boolean;
 }
 type InitialWireMessage =
   | {
@@ -652,6 +655,7 @@ export class ConnectionManager extends EventEmitter {
   private _metadataBodies = new WeakMap<object, { signature: string; body: string; byteLength: number }>();
   private _metadataRateLimiter: RequestRateLimiter;
   private _requireSecureTransport: boolean;
+  private _allowPrivateAddresses: boolean;
   private _acceptInboundAddress: ((remoteAddress: string) => boolean) | null;
   private _ipConnectionCounts = new Map<string, number>();
   private readonly _maxInboundConnections: number;
@@ -667,6 +671,7 @@ export class ConnectionManager extends EventEmitter {
     this._iceConfig = iceConfig ?? getDefaultIceConfig();
     this._transportMode = ConnectionManager._detectTransportMode();
     this._requireSecureTransport = options?.requireSecureTransport ?? false;
+    this._allowPrivateAddresses = options?.allowPrivateAddresses ?? false;
     this._acceptInboundAddress = options?.acceptInboundAddress ?? null;
     this._maxInboundConnections = options?.maxInboundConnections ?? DEFAULT_MAX_INBOUND_CONNECTIONS;
     this._maxInboundConnectionsPerIp = options?.maxInboundConnectionsPerIp ?? DEFAULT_MAX_INBOUND_CONNECTIONS_PER_IP;
@@ -849,6 +854,14 @@ export class ConnectionManager extends EventEmitter {
       return conn;
     }
 
+    const trimmedHost = endpoint.host.trim();
+    if (!this._allowPrivateAddresses && isBlockedHost(trimmedHost)) {
+      queueMicrotask(() => {
+        conn.fail(new BlockedAddressError(`Refusing to dial blocked address: ${endpoint.host}`));
+      });
+      return conn;
+    }
+
     ConnectionManager.registerPeerEndpoint(config.remotePeerId, endpoint);
 
     // Encrypted TCP is preferred: data channels cap messages at ~256 KiB
@@ -896,7 +909,15 @@ export class ConnectionManager extends EventEmitter {
     conn: PeerConnection,
     endpoint: PeerEndpoint,
   ): void {
-    const signalingSocket = net.connect({ host: endpoint.host, port: endpoint.port });
+    const trimmed = endpoint.host.trim();
+    const host = trimmed.startsWith("[") && trimmed.endsWith("]")
+      ? trimmed.slice(1, -1)
+      : trimmed;
+    const signalingSocket = net.connect({
+      host,
+      port: endpoint.port,
+      ...(this._allowPrivateAddresses ? {} : { lookup: guardedLookup }),
+    });
     signalingSocket.setKeepAlive(true, TCP_KEEPALIVE_INITIAL_DELAY_MS);
     conn.attachSignalingSocket(signalingSocket);
 
@@ -958,7 +979,15 @@ export class ConnectionManager extends EventEmitter {
     conn: PeerConnection,
     endpoint: PeerEndpoint,
   ): void {
-    const socket = net.connect({ host: endpoint.host, port: endpoint.port });
+    const trimmed = endpoint.host.trim();
+    const host = trimmed.startsWith("[") && trimmed.endsWith("]")
+      ? trimmed.slice(1, -1)
+      : trimmed;
+    const socket = net.connect({
+      host,
+      port: endpoint.port,
+      ...(this._allowPrivateAddresses ? {} : { lookup: guardedLookup }),
+    });
 
     // Once offered, the handshake fails closed on timeout — never a plaintext downgrade.
     const useEncryption =

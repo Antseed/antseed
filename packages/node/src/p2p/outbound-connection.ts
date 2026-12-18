@@ -1,12 +1,33 @@
+import net from "node:net";
+import { assertPublicDialAddress, type DialAddressLookup } from "../discovery/address-guard.js";
 import type { ConnectionConfig } from "../types/connection.js";
 import { ConnectionState } from "../types/connection.js";
 import type { PeerId, PeerInfo } from "../types/peer.js";
 import { debugLog, debugWarn } from "../utils/debug.js";
 import type { ConnectionManager, PeerConnection } from "./connection-manager.js";
 
+export interface OutboundConnectionOptions {
+  allowPrivateAddresses?: boolean;
+  lookupFn?: DialAddressLookup;
+}
+
 export function parsePeerAddress(address: string): { host: string; port: number } {
-  const parts = address.split(":");
-  return { host: parts[0]!, port: parseInt(parts[1] ?? "6882", 10) };
+  const trimmed = address.trim();
+  const bracket = /^\[([^\]]+)\](?::(\d+))?$/.exec(trimmed);
+  if (bracket) {
+    return { host: bracket[1]!, port: parseInt(bracket[2] ?? "6882", 10) };
+  }
+  if (net.isIP(trimmed) === 6) {
+    return { host: trimmed, port: 6882 };
+  }
+  const lastColon = trimmed.lastIndexOf(":");
+  if (lastColon > 0) {
+    const portText = trimmed.slice(lastColon + 1).trim();
+    if (/^\d+$/.test(portText)) {
+      return { host: trimmed.slice(0, lastColon).trim(), port: parseInt(portText, 10) };
+    }
+  }
+  return { host: trimmed, port: 6882 };
 }
 
 function waitForOpen(conn: PeerConnection, peerId: PeerId): Promise<void> {
@@ -46,7 +67,17 @@ export async function getOrOpenOutboundConnection(
   peer: PeerInfo,
   peerCapabilities: Map<PeerId, Set<string>>,
   onOpened: (conn: PeerConnection) => void,
+  options?: OutboundConnectionOptions,
 ): Promise<PeerConnection> {
+  const allowPrivate = options?.allowPrivateAddresses ?? false;
+  let parsedEndpoint: { host: string; port: number } | undefined;
+  if (peer.publicAddress) {
+    parsedEndpoint = parsePeerAddress(peer.publicAddress);
+    if (!allowPrivate) {
+      await assertPublicDialAddress(parsedEndpoint.host, options?.lookupFn);
+    }
+  }
+
   const existing = connectionManager.getConnection(peer.peerId);
   const capabilities = new Set(peer.capabilities ?? peer.metadata?.capabilities ?? []);
   peerCapabilities.set(peer.peerId, capabilities);
@@ -54,9 +85,9 @@ export async function getOrOpenOutboundConnection(
 
   // Only outbound connections have a registered endpoint; inbound ones are
   // not subject to pinned-peer routing.
-  if (existing && peer.publicAddress) {
+  if (existing && parsedEndpoint) {
     const currentEndpoint = connectionEndpoints.get(existing);
-    const { host: newHost, port: newPort } = parsePeerAddress(peer.publicAddress);
+    const { host: newHost, port: newPort } = parsedEndpoint;
     if (currentEndpoint && (currentEndpoint.host !== newHost || currentEndpoint.port !== newPort)) {
       debugLog(`[Node] Peer ${peer.peerId.slice(0, 12)}... endpoint changed from ${currentEndpoint.host}:${currentEndpoint.port} to ${newHost}:${newPort}, reconnecting`);
       existing.close();
@@ -79,11 +110,10 @@ export async function getOrOpenOutboundConnection(
   }
 
   let endpoint: { host: string; port: number } | undefined;
-  if (peer.publicAddress) {
-    const { host, port } = parsePeerAddress(peer.publicAddress);
-    endpoint = { host, port };
+  if (parsedEndpoint) {
+    endpoint = parsedEndpoint;
     connectionManager.registerPeerEndpoint(peer.peerId, endpoint);
-    debugLog(`[Node] Connecting to ${peer.peerId.slice(0, 12)}... at ${host}:${port}`);
+    debugLog(`[Node] Connecting to ${peer.peerId.slice(0, 12)}... at ${endpoint.host}:${endpoint.port}`);
   } else {
     debugWarn(`[Node] Peer ${peer.peerId.slice(0, 12)}... has no public address`);
   }
