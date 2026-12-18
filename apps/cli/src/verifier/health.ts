@@ -15,7 +15,7 @@ import type { ModelVerificationFailure, ModelVerificationTargetResult } from './
 import { sanitizeOutcomeSummary } from './outcome-reason.js'
 import { PreRunError } from './pre-run-checks.js'
 import { emptyAuditCostSummary } from './proxy-evidence.js'
-import { asError } from './utils.js'
+import { asError, sleep } from './utils.js'
 
 export interface WatchHealth {
   pid: number
@@ -24,6 +24,8 @@ export interface WatchHealth {
   lastTickStartedAt: number
   /** The end of the last finished tick; null before the first one. */
   lastTickFinishedAt: number | null
+  /** Last meaningful audit/build progress during an active tick; reset when a new tick starts. */
+  lastProgressAt?: number | null
   tickCount: number
   /** `--once`: its process is gone between ticks on purpose. */
   once?: true
@@ -70,8 +72,8 @@ export interface SubmitHealth {
   auditorAddress: string | null
   /** Active gas-out failure; stays set across unrelated errors until a send succeeds or a fresh balance exceeds it. */
   gasOut?: { at: number; balanceWei: string | null } | null
-  /** Results of the epoch before this one that never reached the chain. */
-  unsentPreviousEpoch: { epoch: string; summary: string } | null
+  /** Results of an earlier epoch that never reached the chain. */
+  unsentPreviousEpoch: { epoch: string; summary: string; discoveredEpoch?: string } | null
 }
 
 /** Times are Unix ms unless a field says otherwise. */
@@ -95,6 +97,14 @@ export function verifierHealthPath(evidenceDir: string): string {
   return join(evidenceDir, 'health.json')
 }
 
+export function verifierWatchLockPath(evidenceDir: string): string {
+  return join(evidenceDir, '.watch.lock')
+}
+
+export function verifierRunLockPath(evidenceDir: string): string {
+  return join(evidenceDir, '.run.lock')
+}
+
 /** Reads and checks the snapshot's version; returns null when missing or another version, and throws on read/parse errors. */
 export async function readVerifierHealthFile(evidenceDir: string): Promise<VerifierHealthV1 | null> {
   const value = await readJsonIfExists<VerifierHealthV1>(verifierHealthPath(evidenceDir))
@@ -116,21 +126,48 @@ async function lockHealth(evidenceDir: string): Promise<FileLock | null> {
       return await acquirePidFileLock(join(evidenceDir, '.health.lock'))
     } catch (error) {
       if (!(error instanceof LockHeldError)) throw error
-      await new Promise((resolve) => setTimeout(resolve, HEALTH_LOCK_RETRY_MS))
+      await sleep(HEALTH_LOCK_RETRY_MS)
     }
   }
   return null
 }
 
-/** Merges the sections `change` returns into the snapshot. Never throws. */
+/**
+ * Records active-tick progress in `watch.lastProgressAt` so long runs completing audits or question-set
+ * builds are not flagged as stalled. No-op outside an active watch tick.
+ */
+export async function recordWatchProgress(evidenceDir: string, now = Date.now()): Promise<void> {
+  await updateVerifierHealth(evidenceDir, ({ watch }) => {
+    if (!watch) return null
+    const ticking = watch.lastTickFinishedAt === null || watch.lastTickStartedAt > watch.lastTickFinishedAt
+    if (!ticking) return null
+    return { watch: { ...watch, lastProgressAt: now } }
+  }, now)
+}
+
+/** Throttled progress writer for an active run so per-audit updates do not hammer health.json. */
+export function createWatchProgressReporter(evidenceDir: string, minIntervalMs = 5 * 60_000): () => void {
+  let lastReported = 0
+  let inFlight: Promise<void> | null = null
+  return () => {
+    const now = Date.now()
+    if (inFlight || (lastReported > 0 && now - lastReported < minIntervalMs)) return
+    lastReported = now
+    inFlight = recordWatchProgress(evidenceDir, now).finally(() => { inFlight = null })
+  }
+}
+
+/** Merges the sections `change` returns into the snapshot, or skips writing when `change` returns null. Never throws. */
 export async function updateVerifierHealth(
-  evidenceDir: string, change: (current: VerifierHealthV1) => Partial<Omit<VerifierHealthV1, 'version' | 'updatedAt'>>, now = Date.now(),
+  evidenceDir: string, change: (current: VerifierHealthV1) => Partial<Omit<VerifierHealthV1, 'version' | 'updatedAt'>> | null, now = Date.now(),
 ): Promise<void> {
   try {
     const lock = await lockHealth(evidenceDir)
     try {
       const current = await readVerifierHealth(evidenceDir) ?? { version: 1, updatedAt: now }
-      await writeJsonAtomic(verifierHealthPath(evidenceDir), { ...current, ...change(current), version: 1, updatedAt: now })
+      const patch = change(current)
+      if (patch === null) return
+      await writeJsonAtomic(verifierHealthPath(evidenceDir), { ...current, ...patch, version: 1, updatedAt: now })
     } finally {
       await lock?.release()
     }
@@ -139,13 +176,19 @@ export async function updateVerifierHealth(
   }
 }
 
-/** The text of an error for the snapshot: one plain line, without URLs' secrets, tokens or keys. */
+const PROBE_BANK_UNUSABLE = /the probe bank for epoch (\d+) can't be used \(.*\);\s*move .+ aside and run again to build a new one/gi
+
+/** The text of an error for the snapshot: one plain line, without URLs, local paths, tokens or keys. */
 export function healthMessage(error: unknown): string {
   // ethers puts the whole request in `message` and the sentence in `shortMessage`.
   const short = (error as { shortMessage?: unknown } | null)?.shortMessage
   const text = typeof error === 'string' ? error : typeof short === 'string' ? short : asError(error).message
   return sanitizeOutcomeSummary(redactUrlsIn(text)
+    .replace(PROBE_BANK_UNUSABLE, "the probe bank for epoch $1 cannot be used; move the model's epoch probe bank folder aside and run again to build a new one")
     .replace(/`/g, '')
+    .replace(/\b(?:https?|wss?|file):\/\/[^\s'"<>()]+/gi, '[url]')
+    .replace(/(^|[\s('":=,])(?:~\/[^\s'",;:()[\]{}]*|\/(?:[^\s'",;:()[\]{}]+\/)+[^\s'",;:()[\]{}]*)/g, '$1[path]')
+    .replace(/\b[A-Za-z]:\\[^\s'",;:()[\]{}]+/g, '[path]')
     .replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]+/g, '[redacted]')
     .replace(/\b(?:0x)?[0-9a-f]{64,}\b/gi, '[redacted]'))
 }
@@ -222,27 +265,56 @@ export interface RunAuditProblems {
   depositShortfall: string | null
 }
 
-/** The operator's problems in a run's models. A failure of one seller, or a model nobody sells, is not one. */
-export function runAuditProblems(models: ReadonlyArray<{
+/** Result fields `addModelAuditProblems` inspects to classify operator-side failures and deposit shortfalls. */
+export interface RunAuditResultLike {
+  agentId?: string | null
+  status?: ModelVerificationTargetResult['status']
+  outcomeReason?: ModelVerificationTargetResult['outcomeReason']
+  undecidedCause?: ModelVerificationTargetResult['undecidedCause']
+  extensionPending?: ModelVerificationTargetResult['extensionPending']
+}
+
+/** One model's audit outcome, as `addModelAuditProblems` inspects it. */
+export interface ModelAuditOutcomeLike {
   model: string
-  results: readonly Pick<ModelVerificationTargetResult, 'outcomeReason'>[]
+  results: readonly RunAuditResultLike[]
   failures: readonly Pick<ModelVerificationFailure, 'agentId' | 'reason' | 'outcomeReason' | 'notStartedBy'>[]
-}>): RunAuditProblems {
-  const failedModels = new Map<string, string>()
-  let depositShortfall: string | null = null
-  for (const { model, results, failures } of models) {
-    // The only 402 the buyer answers itself is for its deposits. Its marker is scrubbed from what a seller sends
-    // (`sanitizePeerBuyerFaultMarker`), so a seller cannot fake one.
-    const unpaid = [...results, ...failures].find(({ outcomeReason }) => (
-      outcomeReason?.providerCode === ANTSEED_BUYER_FAULT_ERROR_CODE && outcomeReason.upstreamStatus === 402
-    ))
-    depositShortfall ??= unpaid?.outcomeReason?.summary ?? null
-    const failure = failures.find((entry) => (
-      entry.agentId !== null && failureBlame(entry.outcomeReason, entry.reason, entry.notStartedBy) !== 'seller'
-    ))
-    if (failure) failedModels.set(model, failure.reason)
+}
+
+/** Whether an `UNDETERMINED` result was caused by the auditor itself (never submitted; needs operator attention). */
+export function isAuditorCausedUndecided(result: RunAuditResultLike): boolean {
+  if (result.agentId === null || result.status !== 'UNDETERMINED' || result.extensionPending) return false
+  const cause = result.undecidedCause ?? result.outcomeReason ?? null
+  return cause !== null && failureBlame(cause) === 'auditor'
+}
+
+/** Records one model's operator-actionable problems into `into`, preserving first shortfall and latest per-model reason. */
+export function addModelAuditProblems(into: RunAuditProblems, { model, results, failures }: ModelAuditOutcomeLike): void {
+  // The only 402 the buyer answers itself is for its deposits. Its marker is scrubbed from what a seller sends
+  // (`sanitizePeerBuyerFaultMarker`), so a seller cannot fake one.
+  const unpaid = [...results, ...failures].find(({ outcomeReason }) => (
+    outcomeReason?.providerCode === ANTSEED_BUYER_FAULT_ERROR_CODE && outcomeReason.upstreamStatus === 402
+  ))
+  into.depositShortfall ??= unpaid?.outcomeReason?.summary ?? null
+  const failure = failures.find((entry) => (
+    entry.agentId !== null && failureBlame(entry.outcomeReason, entry.reason, entry.notStartedBy) !== 'seller'
+  ))
+  if (failure) {
+    into.failedModels.set(model, failure.reason)
+    return
   }
-  return { failedModels, depositShortfall }
+  const auditorUndecided = results.find(isAuditorCausedUndecided)
+  if (auditorUndecided) {
+    const cause = auditorUndecided.undecidedCause ?? auditorUndecided.outcomeReason
+    into.failedModels.set(model, cause?.summary || cause?.code || 'audit could not complete on the auditor side')
+  }
+}
+
+/** The operator's problems in a run's models. A failure of one seller, or a model nobody sells, is not one. */
+export function runAuditProblems(models: ReadonlyArray<ModelAuditOutcomeLike>): RunAuditProblems {
+  const problems: RunAuditProblems = { failedModels: new Map(), depositShortfall: null }
+  for (const model of models) addModelAuditProblems(problems, model)
+  return problems
 }
 
 /**
@@ -250,7 +322,7 @@ export function runAuditProblems(models: ReadonlyArray<{
  * holds it. A run can stop before it tries the lock, and its own is released by the time this is asked.
  */
 async function anotherRunActive(evidenceDir: string, error: unknown): Promise<boolean> {
-  return error instanceof LockHeldError || await isPidFileLockHeld(join(evidenceDir, '.run.lock')).catch(() => false)
+  return error instanceof LockHeldError || await isPidFileLockHeld(verifierRunLockPath(evidenceDir)).catch(() => false)
 }
 
 export async function recordRunHealth(
@@ -334,7 +406,10 @@ export interface SubmitReport {
   /** What stopped it, or stopped some of its models. */
   errors: unknown[]
   epoch?: Pick<EpochHealth, 'epoch' | 'endsAt'>
+  /** Authoritative epoch-wide unsubmitted models (set only after an epoch-wide reconciliation). */
   unsubmittedModels?: string[]
+  /** Pending models from a scoped submit (`--run-id`), merged without clearing other runs' pending models. */
+  addUnsubmittedModels?: string[]
   /** Updated confirmation deadline when this submit re-checked pending confirmations on-chain. */
   minConfirmationRemainingSec?: number | null
   auditorAddress?: string
@@ -377,6 +452,39 @@ function epochsApart(earlier: string, later: string): bigint {
   return /^\d+$/.test(earlier) && /^\d+$/.test(later) ? BigInt(later) - BigInt(earlier) : 0n
 }
 
+function nextSubmitGasState(
+  previous: SubmitHealth,
+  report: Pick<SubmitReport, 'auditorAddress' | 'ethBalanceWei' | 'sent'>,
+  kind: SubmitHealthKind,
+  stands: boolean,
+  now: number,
+): Pick<SubmitHealth, 'ethBalanceWei' | 'ethBalanceAt' | 'auditorAddress' | 'gasOut'> {
+  const sameAuditor = !report.auditorAddress || report.auditorAddress === previous.auditorAddress
+  const freshWei = report.ethBalanceWei ?? null
+  const ethBalanceWei = freshWei !== null ? freshWei.toString() : (sameAuditor ? previous.ethBalanceWei : null)
+  const ethBalanceAt = freshWei !== null ? now : (sameAuditor ? (previous.ethBalanceAt ?? null) : null)
+  const previousGasOut = sameAuditor
+    ? (previous.gasOut ?? (previous.kind === 'gas_out' ? { at: previous.at, balanceWei: previous.ethBalanceWei } : null))
+    : null
+  const toppedUpPastGasOut = freshWei !== null
+    && freshWei >= LOW_GAS_WEI
+    && (previousGasOut?.balanceWei != null
+      ? (/^\d+$/.test(previousGasOut.balanceWei) && freshWei > BigInt(previousGasOut.balanceWei))
+      : kind === 'ok')
+  const gasOutCleared = (kind === 'ok' && report.sent === true) || toppedUpPastGasOut
+  const gasOut = kind === 'gas_out'
+    ? { at: now, balanceWei: ethBalanceWei }
+    : stands || !gasOutCleared
+      ? previousGasOut
+      : null
+  return {
+    ethBalanceWei,
+    ethBalanceAt,
+    auditorAddress: report.auditorAddress ?? previous.auditorAddress,
+    gasOut,
+  }
+}
+
 export async function recordSubmitHealth(evidenceDir: string, report: SubmitReport, now = Date.now()): Promise<void> {
   await updateVerifierHealth(evidenceDir, (current) => {
     const previous = current.submit ?? IDLE_SUBMIT
@@ -384,35 +492,22 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
     if (report.skipped) return { submit: { ...previous, at: now, unsentPreviousEpoch: lost } }
     const worst = primarySubmitFailure(report.errors)
     const kind = worst?.kind ?? (report.pendingTxCount ? 'stuck_tx' : 'ok')
-    // Lost results are reported until this epoch's reach the chain, or the epoch after it is over too.
+    // Lost results are reported until this epoch's reach the chain, or the discovery epoch is over too.
+    const expiredNotice = report.epoch !== undefined && lost !== null && (
+      lost.discoveredEpoch !== undefined
+        ? epochsApart(lost.discoveredEpoch, report.epoch.epoch) >= 1n
+        : epochsApart(lost.epoch, report.epoch.epoch) > 1n
+    )
     const reported = !report.unsentPreviousEpoch && lost !== null
-      && ((kind === 'ok' && report.sent === true) || (report.epoch !== undefined && epochsApart(lost.epoch, report.epoch.epoch) > 1n))
+      && ((kind === 'ok' && report.sent === true) || expiredNotice)
     const stands = report.idle === true && kind === 'ok' && !previous.ok && previous.kind !== 'rpc_error'
-    const sameAuditor = !report.auditorAddress || report.auditorAddress === previous.auditorAddress
-    const freshBalance = report.ethBalanceWei !== undefined && report.ethBalanceWei !== null
-    const ethBalanceWei = freshBalance ? report.ethBalanceWei!.toString() : (sameAuditor ? previous.ethBalanceWei : null)
-    const ethBalanceAt = freshBalance ? now : (sameAuditor ? (previous.ethBalanceAt ?? null) : null)
-    const previousGasOut = sameAuditor
-      ? (previous.gasOut ?? (previous.kind === 'gas_out' ? { at: previous.at, balanceWei: previous.ethBalanceWei } : null))
-      : null
-    const toppedUpPastGasOut = freshBalance
-      && report.ethBalanceWei! >= LOW_GAS_WEI
-      && (previousGasOut?.balanceWei != null
-        ? (/^\d+$/.test(previousGasOut.balanceWei) && report.ethBalanceWei! > BigInt(previousGasOut.balanceWei))
-        : kind === 'ok')
-    const gasOutCleared = (kind === 'ok' && report.sent === true) || toppedUpPastGasOut
-    const gasOut = kind === 'gas_out'
-      ? { at: now, balanceWei: ethBalanceWei }
-      : stands
-        ? previousGasOut
-        : previousGasOut && !gasOutCleared
-          ? previousGasOut
-          : null
+    const gas = nextSubmitGasState(previous, report, kind, stands, now)
     return {
       ...(report.epoch ? {
         epoch: epochHealth(current.epoch, {
           ...report.epoch,
           unsubmittedModels: report.unsubmittedModels,
+          addUnsubmittedModels: report.addUnsubmittedModels,
           ...(report.minConfirmationRemainingSec !== undefined ? { minConfirmationRemainingSec: report.minConfirmationRemainingSec } : {}),
         }, now),
       } : {}),
@@ -426,11 +521,7 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
           message: kind === 'ok' ? null : kind === 'stuck_tx' ? STUCK_MESSAGE : worst ? healthMessage(worst.error) : null,
         }),
         at: now,
-        // Unread this time, the last balance of the same wallet is still the best known.
-        ethBalanceWei,
-        ethBalanceAt,
-        auditorAddress: report.auditorAddress ?? previous.auditorAddress,
-        gasOut,
+        ...gas,
         unsentPreviousEpoch: reported ? null : lost,
       },
     }

@@ -42,6 +42,7 @@ import {
   verifyModelTarget,
   type ModelVerificationResumeInput,
   type ModelVerificationSkip,
+  type ModelVerificationTargetResult,
 } from './model-run.js'
 import type { ProxyAuditEvidenceV1, ProxyAuditSkipEvidenceV1 } from './proxy-evidence.js'
 import { createResponseAuthReader, type ResponseAuthReader } from './response-auth-reader.js'
@@ -547,9 +548,9 @@ for (const status of [400, 422]) {
   }
 }
 
-async function runSkippedTarget(response: Response, status: ModelVerificationSkip['status'] | 'UNDETERMINED' = 'SKIPPED'): Promise<{
-  result: ModelVerificationSkip
-  evidence: ProxyAuditSkipEvidenceV1
+async function runSingleTarget(response: Response): Promise<{
+  result: ModelVerificationTargetResult | ModelVerificationSkip
+  evidence: ProxyAuditEvidenceV1 | ProxyAuditSkipEvidenceV1
   requestCount: number
 }> {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-verifier-skip-'))
@@ -584,13 +585,23 @@ async function runSkippedTarget(response: Response, status: ModelVerificationSki
       reference: reference(100),
       auditId: `0x${'77'.repeat(32)}`,
     })
-    assert.equal(result.status as string, status)
-    const evidence = JSON.parse(await readFile(result.evidencePath!, 'utf8')) as ProxyAuditSkipEvidenceV1
+    assert.ok(result.evidencePath, 'evidencePath must be recorded')
+    const evidence = JSON.parse(await readFile(result.evidencePath, 'utf8')) as ProxyAuditEvidenceV1 | ProxyAuditSkipEvidenceV1
     assert.equal(evidence.buyerProxy.statePath, 'buyer.state.json', 'published evidence must not show the machine\'s file paths')
-    return { result: result as ModelVerificationSkip, evidence, requestCount }
+    return { result, evidence, requestCount }
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
+}
+
+async function runSkippedTarget(response: Response): Promise<{
+  result: ModelVerificationSkip
+  evidence: ProxyAuditSkipEvidenceV1
+  requestCount: number
+}> {
+  const run = await runSingleTarget(response)
+  assert.equal(run.result.status, 'SKIPPED')
+  return { result: run.result, evidence: run.evidence as ProxyAuditSkipEvidenceV1, requestCount: run.requestCount }
 }
 
 test('the buyer\'s own 402 is a deposit shortfall for the health snapshot; a seller\'s copy of it is not', async () => {
@@ -599,7 +610,8 @@ test('the buyer\'s own 402 is a deposit shortfall for the health snapshot; a sel
       requestId: 'r1', statusCode: 402, headers: { 'content-type': 'application/json', 'x-antseed-fault-attribution': attribution },
       body: Buffer.from(JSON.stringify(body)),
     }, 'openai-chat-completions')
-    const { result } = await runSkippedTarget(new Response(Buffer.from(adapted.body), { status: adapted.statusCode }), 'UNDETERMINED')
+    const { result } = await runSingleTarget(new Response(Buffer.from(adapted.body), { status: adapted.statusCode }))
+    assert.equal(result.status, 'UNDETERMINED')
     return runAuditProblems([{ model: 'model-a', results: [result], failures: [] }]).depositShortfall
   }
   const answer = { error: 'payment_required', code: 'insufficient_deposits', message: 'buyer deposits balance is zero' }

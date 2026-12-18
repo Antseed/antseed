@@ -1,6 +1,5 @@
 import type { Command } from 'commander'
 import { spawn } from 'node:child_process'
-import { join } from 'node:path'
 import chalk from 'chalk'
 import { loadConfig } from '../../../config/loader.js'
 import { acquirePidFileLock } from '../../../verifier/atomic-files.js'
@@ -10,7 +9,7 @@ import { keystoreAddress, loadKeystoreSigner } from './auditor-identity.js'
 import { RUN_TUNING_OPTIONS, auditEpochReader, chainClock, runTuningArgs, validateRunTuningOptions, verifierTestTiming, type RunOptions } from './run.js'
 import { describeTestTiming } from '../../../verifier/test-timing.js'
 import { resolveAuditEpochWindow } from '../../../verifier/audit-epoch.js'
-import { recordStepExit, updateVerifierHealth, verifierEvidenceDir, type WatchHealth } from '../../../verifier/health.js'
+import { recordStepExit, updateVerifierHealth, verifierEvidenceDir, verifierWatchLockPath, type WatchHealth } from '../../../verifier/health.js'
 import { getGlobalOptions, type GlobalOptions } from '../types.js'
 
 /** Besides its own options, `watch` takes `run`'s tuning options (`RUN_TUNING_OPTIONS`) for every tick's run. */
@@ -233,7 +232,7 @@ export function registerVerifierWatchCommand(verifier: Command): void {
       if (auditor && !options.auditor) console.log(chalk.dim(`Auditing as ${auditor}, the address of ${options.keystore}`))
       const stepOptions: WatchOptions = { ...options, auditor }
       const evidenceDir = verifierEvidenceDir(config.verifier, globals.dataDir)
-      const lock = await acquirePidFileLock(join(evidenceDir, '.watch.lock'))
+      const lock = await acquirePidFileLock(verifierWatchLockPath(evidenceDir))
       const controller = new AbortController()
       let child: ReturnType<typeof spawn> | null = null
       const stop = (signal: NodeJS.Signals) => {
@@ -270,7 +269,7 @@ export function registerVerifierWatchCommand(verifier: Command): void {
           log: (line) => console.log(line),
           sleep: abortableSleep,
           onTick: async (phase, tick) => {
-            if (phase === 'started') Object.assign(health, { lastTickStartedAt: Date.now(), tickCount: tick })
+            if (phase === 'started') Object.assign(health, { lastTickStartedAt: Date.now(), lastProgressAt: null, tickCount: tick })
             else health.lastTickFinishedAt = Date.now()
             await recordHealth()
           },

@@ -50,7 +50,7 @@ import { createVerifierClient, requireCryptoConfig, useVerifierEventCache } from
 import { resolveAuditorAddress, resolveAuditorSigner } from './auditor-identity.js'
 import { writeEpochOverview } from '../../../verifier/epoch-overview.js'
 import { heldForConfirmationRecheck, loadEpochState, writeEpochSubmissionManifest } from '../../../verifier/epoch-plan.js'
-import { ChainUnreadableError, healthMessage, minConfirmationDeadlineSeconds, recordSubmitHealth, verifierEvidenceDir, type SubmitReport } from '../../../verifier/health.js'
+import { ChainUnreadableError, healthMessage, minConfirmationDeadlineSeconds, recordSubmitHealth, verifierEvidenceDir, verifierRunLockPath, type SubmitReport } from '../../../verifier/health.js'
 import { getGlobalOptions } from '../types.js'
 import {
   confirmationTargetsByModel, dropSettledConfirmations, epochReports, loadBlockTimestamps, loadDisputedSellers, loadEpochAuditEvents, ownResultTallies, pendingConfirmations, waitingReportBlocks,
@@ -65,7 +65,7 @@ import { verifierVerdict } from '@antseed/node/payments'
 import { approvedAuditorsAt, loadAuditorSetEvents, revokedSinceEpochStart } from '../../../verifier/auditor-set.js'
 import { configuredVerifierModels, verifierModelServices } from '../../../verifier/model-config.js'
 import {
-  dryRunPreparedPath, markDryRunPreparing, markUnsentReported, recordSubmitOutcome, unsentEpochRuns, unsentEpochRunsMessage, writeDryRunPrepared,
+  dryRunPreparedPath, markDryRunPreparing, markUnsentReported, recordSubmitOutcome, unsentEpochRunsMessage, unsentExpiredEpochs, writeDryRunPrepared,
 } from '../../../verifier/epoch-submission-record.js'
 
 interface SubmitOptions {
@@ -311,6 +311,13 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       } catch (error) {
         console.warn(chalk.yellow(`Could not work out this auditor's confirmations: ${asError(error).message}; no confirmation is sent this time, the next submit tries again`))
       }
+      const readLiveConfirmations = async (events: readonly ServiceAuditedEvent[], nowSec: number): Promise<PendingConfirmation[]> => (
+        dropSettledConfirmations(await myPendingConfirmations(events, nowSec), verifierClient, BigInt(window.epoch))
+      )
+      const deadlineFor = (live: readonly PendingConfirmation[], nowSec: number): number | null => {
+        const liveTargets = confirmationTargetsByModel(live, (model) => verifierModelServices(config.verifier, model))
+        return minConfirmationDeadlineSeconds(live, liveTargets, window.endsAt, nowSec)
+      }
       // A model whose started confirmations wait to be audited again is held for them (`confirmationsHoldingSubmit`):
       // only for reports whose confirmer this auditor still is and that are not settled, as \`verifier run\` keeps them,
       // and never past the end-of-epoch cut-off. Unreadable, every waiting confirmation holds, so no question set it may
@@ -318,10 +325,9 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       let liveTurns: Set<string> | null = null
       try {
         const nowSec = await chainNow(verifierClient.provider)
-        const live = await dropSettledConfirmations(await myPendingConfirmations(epochEvents, nowSec), verifierClient, BigInt(window.epoch))
+        const live = await readLiveConfirmations(epochEvents, nowSec)
         liveTurns = new Set(live.map((entry) => opinionKey(entry.agentId, entry.serviceHash, entry.modelHash)))
-        const liveTargets = confirmationTargetsByModel(live, (model) => verifierModelServices(config.verifier, model))
-        report.minConfirmationRemainingSec = minConfirmationDeadlineSeconds(live, liveTargets, window.endsAt, nowSec)
+        report.minConfirmationRemainingSec = deadlineFor(live, nowSec)
       } catch (error) {
         console.warn(chalk.yellow(`Could not read which confirmations are still this auditor's: ${asError(error).message}; every confirmation waiting to be audited again holds its model this time`))
       }
@@ -471,9 +477,12 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         `Epoch ${window.epoch}: ${credited.auditor} credit(s) earned so far; limits ${limits.perModel} credited audit(s) per model, ${limits.perAuditor} credits per auditor. `
         + 'Credits also require at least one audited seller with staked pool power.',
       ))
+      const scoped = Boolean(options.runId)
       const toSubmit = pending.filter((entry) => !entry.alreadySubmitted)
       const heldModels = decisions.filter((row) => row.reasonCode !== null && PREPARED_HOLD_CODES.includes(row.reasonCode)).map((row) => row.model)
-      report.unsubmittedModels = unsubmittedModelsFor(toSubmit, ledger, heldModels)
+      const pendingModels = unsubmittedModelsFor(toSubmit, ledger, heldModels)
+      if (scoped) report.addUnsubmittedModels = pendingModels
+      else report.unsubmittedModels = pendingModels
       if (options.dryRun) {
         // What the preparation decided, row by row, for a dry-run report. Best effort: a failed write warns and the dry
         // run is otherwise unchanged.
@@ -578,7 +587,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       })
       const { submitted, recovered, rerun, failed, deferred, held, unsent } = tally
       heldForRun += tally.heldForRun
-      applySendTallyToReport(report, tally, toSubmit, ledger, heldModels, submitAgain)
+      applySendTallyToReport(report, tally, toSubmit, ledger, heldModels, submitAgain, { scoped })
       if (deferred > 0) {
         console.warn(chalk.yellow(`${deferred} model(s) were not sent after the unmined transaction; the next submit or watch tick sends them.`))
       }
@@ -593,14 +602,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         if (submitted + recovered > 0) {
           try {
             const nowSec = await chainNow(verifierClient.provider)
-            report.minConfirmationRemainingSec = await readConfirmationDeadline({
-              events: postEvents,
-              endsAt: window.endsAt,
-              nowSec,
-              pending: myPendingConfirmations,
-              dropSettled: (entries) => dropSettledConfirmations(entries, verifierClient, BigInt(window.epoch)),
-              servicesFor: (model) => verifierModelServices(config.verifier, model),
-            })
+            report.minConfirmationRemainingSec = deadlineFor(await readLiveConfirmations(postEvents, nowSec), nowSec)
           } catch {
             // Keep the last known confirmation deadline when the post-submit refresh cannot read the chain.
           }
@@ -653,6 +655,7 @@ export function applySendTallyToReport(
   ledger: Pick<ModelAuditLedgerV1, 'models'>,
   heldModels: readonly string[],
   submitAgain: string,
+  options: { scoped?: boolean } = {},
 ): void {
   report.errors.push(...tally.errors)
   if (tally.rerun > 0) {
@@ -661,7 +664,13 @@ export function applySendTallyToReport(
     ))
   }
   report.sent = tally.submitted + Math.max(0, tally.recovered - tally.rerun) > 0
-  report.unsubmittedModels = unsubmittedModelsFor(toSubmit, ledger, heldModels)
+  const pending = unsubmittedModelsFor(toSubmit, ledger, heldModels)
+  if (options.scoped) {
+    report.unsubmittedModels = undefined
+    report.addUnsubmittedModels = pending
+  } else {
+    report.unsubmittedModels = pending
+  }
 }
 
 /** Recomputes the most urgent pending confirmation deadline for this auditor from on-chain events. */
@@ -818,28 +827,33 @@ export async function acquireSubmitLock(evidenceDir: string): Promise<FileLock |
 }
 
 /**
- * Says once, in the first submit of an epoch, when the previous epoch ended with runs no submit
- * covered: their results can no longer be sent (`epoch-submission-record.ts`). Returns what it said, for the
- * health snapshot. Never fails a submit.
+ * Says once, on resume in a newer epoch, when earlier expired epochs ended with runs no submit
+ * covered: their results can no longer be sent (`epoch-submission-record.ts`). Returns the most recent
+ * unreported expired epoch for the health snapshot. Never fails a submit.
  */
 export async function warnUnsentPreviousEpoch(
   evidenceDir: string, currentEpoch: bigint, warn: (text: string) => void = (text) => console.warn(chalk.yellow(text)),
 ): Promise<SubmitReport['unsentPreviousEpoch']> {
   if (currentEpoch === 0n) return null
-  const previous = (currentEpoch - 1n).toString()
   let found: SubmitReport['unsentPreviousEpoch'] = null
   try {
-    const unsent = await unsentEpochRuns(evidenceDir, previous)
-    if (!unsent) return null
-    warn(unsentEpochRunsMessage(unsent))
-    const items = unsent.outstanding?.items ?? []
-    found = {
-      epoch: previous,
-      summary: items.length > 0
-        ? healthMessage(`${items.slice(0, 2).join('; ')}${items.length > 2 ? `; and ${items.length - 2} more` : ''}`)
-        : `${unsent.runIds.length} run(s) were never submitted in full`,
+    const expired = await unsentExpiredEpochs(evidenceDir, currentEpoch)
+    for (const unsent of expired) {
+      warn(unsentEpochRunsMessage(unsent))
+      if (!found) {
+        const items = unsent.outstanding?.items ?? []
+        const base = items.length > 0
+          ? healthMessage(`${items.slice(0, 2).join('; ')}${items.length > 2 ? `; and ${items.length - 2} more` : ''}`)
+          : `${unsent.runIds.length} run(s) were never submitted in full`
+        const also = expired.length > 1 ? ` (also unsent: epoch ${expired.slice(1).map((entry) => entry.epoch).join(', ')})` : ''
+        found = {
+          epoch: unsent.epoch,
+          discoveredEpoch: currentEpoch.toString(),
+          summary: `${base}${also}`,
+        }
+      }
+      await markUnsentReported(evidenceDir, unsent.epoch)
     }
-    await markUnsentReported(evidenceDir, previous)
   } catch {
     // Only a warning: an unreadable record must not stop this epoch's submit.
   }
@@ -1110,7 +1124,7 @@ async function publish(
   // upload has returned, so no run starts in between either.
   let runLock: FileLock
   try {
-    runLock = await acquirePidFileLock(join(evidenceDir, '.run.lock'), {
+    runLock = await acquirePidFileLock(verifierRunLockPath(evidenceDir), {
       heldMessage: 'a `verifier submit` is publishing audit evidence; run again when it has finished',
     })
   } catch (error) {

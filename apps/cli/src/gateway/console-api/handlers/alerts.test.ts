@@ -137,6 +137,86 @@ test('email validates addresses; the delivery log lists newest first', async () 
   assert.deepEqual(log.map((entry) => entry.ok), [true, false])
 })
 
+test('host verifier alerts and status are restricted to org admins in the default workspace', async () => {
+  const defaultWorkspaceId = store.defaultWorkspace().id
+  const other = store.createWorkspace({ name: 'Team', buyerIdentity: 'team' })
+  const otherBase = `/console/api/workspaces/${other.id}/alerts`
+  const wsAdmin = addActiveMember(store, 'Morgan', {
+    orgRole: 'member',
+    workspaces: [
+      { workspaceId: defaultWorkspaceId, role: 'admin' },
+      { workspaceId: other.id, role: 'admin' },
+    ],
+  })
+  auth.as('wsAdmin', memberPrincipal(store, wsAdmin.id))
+  const savedVerifier = verifier
+  verifier = { running: true, lastTickAt: 1_000, epoch: '9', issues: [] }
+  try {
+    // Non-default workspace never exposes host verifier status or subscriptions, even to an org owner.
+    const ownerOther = (await call(server.port, 'GET', otherBase, { who: 'owner' })).body as AlertsConfig
+    assert.deepEqual([ownerOther.verifierAvailable, ownerOther.verifier], [false, null])
+    assert.equal(
+      (await call(server.port, 'POST', `${otherBase}/destinations`, {
+        who: 'owner', body: { kind: 'email', label: 'Other V', target: 'ops@example.com', events: ['verifier'] },
+      })).status,
+      403,
+    )
+    const otherDest = (await call(server.port, 'POST', `${otherBase}/destinations`, {
+      who: 'owner', body: { kind: 'email', label: 'Other B', target: 'ops@example.com', events: ['balance'] },
+    })).body as AlertDestinationCreated
+    assert.equal(
+      (await call(server.port, 'PATCH', `${otherBase}/destinations/${otherDest.destination.id}`, {
+        who: 'owner', body: { events: ['balance', 'verifier'] },
+      })).status,
+      403,
+    )
+
+    // Delegated workspace admin sees no host verifier on either workspace and cannot create or tamper with verifier destinations.
+    for (const path of [base, otherBase]) {
+      const cfg = (await call(server.port, 'GET', path, { who: 'wsAdmin' })).body as AlertsConfig
+      assert.deepEqual([cfg.verifierAvailable, cfg.verifier], [false, null])
+      assert.equal(
+        (await call(server.port, 'POST', `${path}/destinations`, {
+          who: 'wsAdmin', body: { kind: 'webhook', label: 'Sneaky', target: 'https://hooks.example.test/v', events: ['verifier'] },
+        })).status,
+        403,
+      )
+    }
+
+    // Org owner creates a verifier-subscribed webhook on the default workspace; delegated admin cannot edit, rotate, test or delete it.
+    const ownerVerifierDest = (await call(server.port, 'POST', `${base}/destinations`, {
+      who: 'owner', body: { kind: 'webhook', label: 'Ops Verifier', target: 'https://hooks.example.test/ops', events: ['balance', 'verifier'] },
+    })).body as AlertDestinationCreated
+    const destId = ownerVerifierDest.destination.id
+    assert.equal((await call(server.port, 'PATCH', `${base}/destinations/${destId}`, { who: 'wsAdmin', body: { target: 'https://hooks.example.test/hijack' } })).status, 403)
+    assert.equal((await call(server.port, 'PATCH', `${base}/destinations/${destId}`, { who: 'wsAdmin', body: { events: ['balance'] } })).status, 403)
+    assert.equal((await call(server.port, 'POST', `${base}/destinations/${destId}/rotate-secret`, { who: 'wsAdmin' })).status, 403)
+    assert.equal((await call(server.port, 'POST', `${base}/destinations/${destId}/test`, { who: 'wsAdmin' })).status, 403)
+    assert.equal((await call(server.port, 'DELETE', `${base}/destinations/${destId}`, { who: 'wsAdmin' })).status, 403)
+
+    // Delivery log hides verifier.* entries from delegated admins while keeping workspace alerts visible.
+    store.recordAlertDelivery({ workspaceId: defaultWorkspaceId, destinationId: destId, eventId: 'evt_v', eventType: 'verifier.gas_low', summary: 'gas low', ok: true, error: null })
+    store.recordAlertDelivery({ workspaceId: defaultWorkspaceId, destinationId: destId, eventId: 'evt_b', eventType: 'balance.low', summary: 'balance low', ok: true, error: null })
+    const ownerLog = (await call(server.port, 'GET', `${base}/deliveries`, { who: 'owner' })).body as AlertDelivery[]
+    const adminLog = (await call(server.port, 'GET', `${base}/deliveries`, { who: 'wsAdmin' })).body as AlertDelivery[]
+    assert.ok(ownerLog.some((entry) => entry.eventType === 'verifier.gas_low'))
+    assert.ok(!adminLog.some((entry) => entry.eventType.startsWith('verifier.')))
+    assert.ok(adminLog.some((entry) => entry.eventType === 'balance.low'))
+
+    // Delegated admin can still manage regular non-verifier destinations.
+    const regular = await call(server.port, 'POST', `${base}/destinations`, {
+      who: 'wsAdmin', body: { kind: 'email', label: 'Billing', target: 'billing@example.com', events: ['balance'] },
+    })
+    assert.equal(regular.status, 201)
+    const regularId = (regular.body as AlertDestinationCreated).destination.id
+    assert.equal((await call(server.port, 'PATCH', `${base}/destinations/${regularId}`, { who: 'wsAdmin', body: { events: ['balance', 'verifier'] } })).status, 403)
+    assert.equal((await call(server.port, 'DELETE', `${base}/destinations/${regularId}`, { who: 'wsAdmin' })).status, 200)
+    assert.equal((await call(server.port, 'DELETE', `${base}/destinations/${destId}`, { who: 'owner' })).status, 200)
+  } finally {
+    verifier = savedVerifier
+  }
+})
+
 test('a workspace has at most twenty alert destinations', async () => {
   const workspaceId = store.defaultWorkspace().id
   const create = (index: number) => call(server.port, 'POST', `${base}/destinations`, {

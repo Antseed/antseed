@@ -93,6 +93,27 @@ test('stopped: a dead process, or no tick for two intervals; a long tick gets lo
   assert.match(message(false), / Start antseed verifier watch again\.$/)
   assert.equal(ticking(80 * MINUTE), 0)
   assert.equal(ticking(100 * MINUTE), 1)
+  // A long active tick stays healthy while actual audit/build progress keeps arriving.
+  const longTickWithProgress = checkVerifier({
+    health: {
+      version: 1,
+      updatedAt: NOW - 10 * MINUTE,
+      watch: watch({ lastTickStartedAt: NOW - 150 * MINUTE, lastTickFinishedAt: null, lastProgressAt: NOW - 10 * MINUTE }),
+    },
+    watchAlive: true,
+  }, NOW)
+  assert.deepEqual(longTickWithProgress.issues, [])
+  assert.deepEqual(longTickWithProgress.recovered.map((entry) => entry.type), ['verifier.running'])
+  // An unrelated snapshot write (`updatedAt`) or an earlier tick's progress does not hide a stalled live process.
+  const stalledWithFreshUpdatedAt = checkVerifier({
+    health: {
+      version: 1,
+      updatedAt: NOW - MINUTE,
+      watch: watch({ lastTickStartedAt: NOW - 100 * MINUTE, lastTickFinishedAt: null, lastProgressAt: NOW - 120 * MINUTE }),
+    },
+    watchAlive: true,
+  }, NOW)
+  assert.deepEqual(stalledWithFreshUpdatedAt.issues.map((issue) => issue.incident), ['verifier.stopped'])
   assert.deepEqual(incidents({ watch: watch({ once: true }) }, false), [], '--once is gone between ticks on purpose')
   assert.deepEqual(recoveries({ watch: watch({ once: true }) }, false), [], '--once never falsely resolves verifier.stopped')
   assert.deepEqual(recoveries({ watch: watch({ once: true }) }, true), [], 'a running --once tick is not a continuous watch')

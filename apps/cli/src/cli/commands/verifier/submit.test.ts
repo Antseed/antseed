@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { verifierVerdict } from '@antseed/node/payments'
@@ -11,7 +11,7 @@ import type { ModelAuditedEvent } from '@antseed/node/payments'
 import { epochHealth, readVerifierHealth, recordSubmitHealth, updateVerifierHealth, type SubmitReport } from '../../../verifier/health.js'
 import { checkVerifier } from '../../../gateway/alerts/verifier.js'
 import {
-  applySendTallyToReport, earlierAttemptToCheck, everythingOnChain, ownEpochSubmissions, readConfirmationDeadline, sameSellerResults, sendModelAudits, standingSubmissions, unsubmittedModelsFor, withLedgerKey,
+  applySendTallyToReport, earlierAttemptToCheck, everythingOnChain, ownEpochSubmissions, readConfirmationDeadline, sameSellerResults, sendModelAudits, standingSubmissions, unsubmittedModelsFor, warnUnsentPreviousEpoch, withLedgerKey,
   type SendLoopDeps,
 } from './submit.js'
 
@@ -148,7 +148,10 @@ test('the first submit of an epoch warns once about the last epoch\'s runs that 
       kind: 'antseed-verifier-run-manifest', runId: `0x${'c'.repeat(64)}`, epoch: '4', completedAt: '2026-11-01T23:50:00.000Z', models: [],
     }))
     const warnings: string[] = []
-    assert.deepEqual(await warnUnsentPreviousEpoch(dir, 5n, (text) => warnings.push(text)), { epoch: '4', summary: '1 run(s) were never submitted in full' })
+    assert.deepEqual(
+      await warnUnsentPreviousEpoch(dir, 5n, (text) => warnings.push(text)),
+      { epoch: '4', discoveredEpoch: '5', summary: '1 run(s) were never submitted in full' },
+    )
     assert.equal(await warnUnsentPreviousEpoch(dir, 5n, (text) => warnings.push(text)), null)
     assert.equal(warnings.length, 1)
     assert.match(warnings[0]!, /^Epoch 4 ended with results that may never have reached the chain/)
@@ -520,4 +523,71 @@ test('this auditor\'s own submissions are read from the epoch\'s first block, no
     ],
   })
   assert.deepEqual(revokedAfter.map((event) => event.evidenceHash), ['0x04'])
+})
+
+test('scoped --run-id submit preserves epoch-wide pending models so deadline alerts do not falsely clear', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-scoped-'))
+  const NOW = Date.UTC(2026, 10, 10, 12)
+  const ENDS_AT = NOW / 1_000 + 3_600 // 1h left in epoch (inside 2h deadline window)
+  try {
+    // Two runs left model-a and model-b pending in epoch 3.
+    await updateVerifierHealth(dir, () => ({
+      epoch: epochHealth(undefined, { epoch: '3', endsAt: ENDS_AT, unsubmittedModels: ['model-a', 'model-b'] }, NOW),
+    }), NOW)
+
+    // Scoped submit sends only run 1's model-a.
+    const { ledger, deps } = sendLoop()
+    const items = [{ audit: sendable('0x02'), previous: null }]
+    const tally = await sendModelAudits(items, ledger, deps)
+    const scopedReport: SubmitReport = { errors: [], epoch: { epoch: '3', endsAt: ENDS_AT } }
+    applySendTallyToReport(scopedReport, tally, items, ledger, [], deps.submitAgain, { scoped: true })
+    assert.equal(scopedReport.unsubmittedModels, undefined)
+    assert.deepEqual(scopedReport.addUnsubmittedModels, [])
+    await recordSubmitHealth(dir, scopedReport, NOW + 1_000)
+
+    const afterScoped = (await readVerifierHealth(dir))!
+    assert.deepEqual(afterScoped.epoch!.unsubmittedModels, ['model-a', 'model-b'])
+    const checked = checkVerifier({ health: afterScoped, watchAlive: true }, NOW + 2_000)
+    assert.deepEqual(checked.issues.map((issue) => issue.type), ['verifier.deadline_risk'])
+
+    // A subsequent epoch-wide submit reconciles the epoch and clears unsubmittedModels once nothing remains.
+    const fullReport: SubmitReport = { errors: [], epoch: { epoch: '3', endsAt: ENDS_AT } }
+    applySendTallyToReport(fullReport, tally, items, ledger, [], 'antseed verifier submit', { scoped: false })
+    assert.deepEqual(fullReport.unsubmittedModels, [])
+    await recordSubmitHealth(dir, fullReport, NOW + 3_000)
+    assert.deepEqual((await readVerifierHealth(dir))!.epoch!.unsubmittedModels, [])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('warnUnsentPreviousEpoch detects and preserves missed results after skipping an entire epoch', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-outage-'))
+  try {
+    const runA = `0x${'a'.repeat(64)}`
+    await mkdir(join(dir, 'runs'), { recursive: true })
+    await writeFile(join(dir, 'runs', `${runA}.json`), JSON.stringify({
+      version: 1, kind: 'antseed-verifier-run-manifest', runId: runA, state: 'completed', epoch: '4', epochSource: 'onchain',
+      startedAt: '2026-10-29T10:00:00.000Z', completedAt: '2026-10-29T10:05:00.000Z', models: [], modelOrder: [],
+    }))
+
+    // Offline for all of epoch 5; resumes in epoch 6.
+    const warnings: string[] = []
+    const lost = await warnUnsentPreviousEpoch(dir, 6n, (line) => warnings.push(line))
+    assert.equal(warnings.length, 1)
+    assert.match(warnings[0]!, /Epoch 4 ended with results/)
+    assert.deepEqual(lost, {
+      epoch: '4',
+      discoveredEpoch: '6',
+      summary: '1 run(s) were never submitted in full',
+    })
+    assert.equal(await warnUnsentPreviousEpoch(dir, 6n, (line) => warnings.push(line)), null, 'reported once')
+
+    await recordSubmitHealth(dir, { errors: [], epoch: { epoch: '6', endsAt: 100_000 }, unsentPreviousEpoch: lost }, 10)
+    // Next tick in epoch 6 still keeps the missed-epoch notice visible to the gateway poller.
+    await recordSubmitHealth(dir, { errors: [], epoch: { epoch: '6', endsAt: 100_000 }, idle: true }, 20)
+    assert.deepEqual((await readVerifierHealth(dir))!.submit!.unsentPreviousEpoch, lost)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })

@@ -89,6 +89,35 @@ export async function unsentEpochRuns(evidenceDir: string, epoch: string): Promi
   }
 }
 
+/**
+ * Unreported expired numeric epochs strictly before `currentEpoch`, newest first, that still have
+ * unsent runs or outstanding items on disk (covers multi-epoch outages as well as `currentEpoch - 1`).
+ */
+export async function unsentExpiredEpochs(evidenceDir: string, currentEpoch: bigint): Promise<UnsentEpochRuns[]> {
+  if (currentEpoch === 0n) return []
+  const epochs = new Set<bigint>([currentEpoch - 1n])
+  try {
+    const names = await readdir(join(evidenceDir, 'runs'))
+    for (const name of names) {
+      if (!name.endsWith('.json') || name.endsWith('.summary.json')) continue
+      const manifest = await readJsonIfExists<{ epoch?: unknown }>(join(evidenceDir, 'runs', name)).catch(() => null)
+      if (typeof manifest?.epoch === 'string' && /^\d+$/.test(manifest.epoch)) {
+        const value = BigInt(manifest.epoch)
+        if (value < currentEpoch) epochs.add(value)
+      }
+    }
+  } catch {
+    // Missing or unreadable runs dir: fall back to checking currentEpoch - 1 only.
+  }
+  const ordered = [...epochs].sort((left, right) => (left > right ? -1 : left < right ? 1 : 0))
+  const results: UnsentEpochRuns[] = []
+  for (const epoch of ordered) {
+    const unsent = await unsentEpochRuns(evidenceDir, epoch.toString())
+    if (unsent) results.push(unsent)
+  }
+  return results
+}
+
 /** Marks the epoch as reported, so the warning is not repeated every watch tick. */
 export async function markUnsentReported(evidenceDir: string, epoch: string, now = new Date()): Promise<void> {
   const path = recordPath(evidenceDir, epoch)

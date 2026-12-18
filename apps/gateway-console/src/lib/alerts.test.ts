@@ -52,11 +52,18 @@ describe('verifier alerts', () => {
   const issue = (title: string) => ({ code: 'verifier.run_failed', severity: 'critical' as const, title, message: 'why' })
   const verifier = { running: true, lastTickAt: 1, epoch: '7', issues: [] as ReturnType<typeof issue>[] }
 
-  it('are offered only with a verifier on the host, or where already chosen', () => {
-    const ids = (available: boolean, saved: Parameters<typeof alertGroupsFor>[1]) => alertGroupsFor(available, saved).map((group) => group.id)
+  it('are offered only with a verifier on the host, or while already saved or selected in the draft', () => {
+    const ids = (
+      available: boolean,
+      saved: Parameters<typeof alertGroupsFor>[1],
+      selected?: Parameters<typeof alertGroupsFor>[2],
+    ) => alertGroupsFor(available, saved, selected).map((group) => group.id)
     expect(ids(false, ['balance'])).toEqual(['balance', 'limits', 'gateway'])
     expect(ids(true, [])).toEqual(['balance', 'limits', 'gateway', 'verifier'])
     expect(ids(false, ['verifier'])).toContain('verifier')
+    // If availability drops while a new destination draft has Verifier checked, keep it visible until unchecked.
+    expect(ids(false, [], ['balance', 'verifier'])).toContain('verifier')
+    expect(ids(false, [], ['balance'])).toEqual(['balance', 'limits', 'gateway'])
   })
 
   it('say how the verifier is doing in one line', () => {

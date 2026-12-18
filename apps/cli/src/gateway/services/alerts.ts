@@ -8,6 +8,7 @@ import { randomBytes } from 'node:crypto'
 import { redact } from '../../proxy/chain-rpc.js'
 import { emailRecipients } from '../alerts/channels.js'
 import { ALERT_EVENT_GROUPS, type AlertEventGroup } from '../alerts/groups.js'
+import { ConsoleError } from '../console-api/router.js'
 import { badRequest, notFound } from '../console-api/serialize.js'
 import type {
   AlertDelivery, AlertDestination, AlertDestinationCreated, AlertDestinationInput, AlertSettings, AlertSettingsInput,
@@ -21,6 +22,18 @@ export const MAX_ALERT_DESTINATIONS = 20
 const KINDS: readonly AlertDestinationKind[] = ['webhook', 'telegram', 'email']
 const MAX_EMAILS = 10
 const SIGNING_SECRET_PREFIX = 'whsec_'
+export const VERIFIER_ALERTS_FORBIDDEN_MESSAGE = 'Only organization admins in the default workspace can manage verifier alerts'
+
+export interface AlertDestinationAccess {
+  /** Whether the caller may manage destinations subscribed to host-wide verifier alerts. */
+  allowVerifier?: boolean
+}
+
+function requireVerifierAccess(workspace: WorkspaceRecord, events: readonly AlertEventGroup[], access?: AlertDestinationAccess): void {
+  if (events.includes('verifier') && !(workspace.isDefault && access?.allowVerifier)) {
+    throw new ConsoleError(403, 'forbidden', VERIFIER_ALERTS_FORBIDDEN_MESSAGE)
+  }
+}
 
 export function alertSettingsView(record: AlertSettingsRecord): AlertSettings {
   return {
@@ -143,30 +156,40 @@ export function findAlertDestination(ctx: ServiceContext, workspace: WorkspaceRe
   return found
 }
 
-export function createAlertDestination(ctx: ServiceContext, actor: Actor, workspace: WorkspaceRecord, input: Partial<AlertDestinationInput>): AlertDestinationCreated {
+export function createAlertDestination(
+  ctx: ServiceContext, actor: Actor, workspace: WorkspaceRecord, input: Partial<AlertDestinationInput>, access?: AlertDestinationAccess,
+): AlertDestinationCreated {
   const kind = input.kind
   if (!kind || !KINDS.includes(kind)) throw badRequest(`kind must be one of ${KINDS.join(', ')}`)
   if (ctx.store.countAlertDestinations(workspace.id) >= MAX_ALERT_DESTINATIONS) {
     throw badRequest(`A workspace has at most ${MAX_ALERT_DESTINATIONS} alert destinations`)
   }
+  const events = cleanEvents(input.events)
+  requireVerifierAccess(workspace, events, access)
   const label = requiredText(typeof input.label === 'string' ? input.label : '', 'label', 100)
   const target = cleanTarget(kind, input.target)
   const signingSecret = kind === 'webhook' ? newSigningSecret() : null
   const secret = kind === 'telegram' ? cleanBotToken(input.botToken) : signingSecret
   const created = ctx.store.createAlertDestination({
-    workspaceId: workspace.id, kind, label, target, secret, events: cleanEvents(input.events), enabled: input.enabled !== false,
+    workspaceId: workspace.id, kind, label, target, secret, events, enabled: input.enabled !== false,
   })
   recordAudit(ctx, actor, 'alerts.destination.create', auditTarget(created), { workspaceId: workspace.id, kind, events: created.events })
   return { destination: alertDestinationView(created), signingSecret }
 }
 
-export function updateAlertDestination(ctx: ServiceContext, actor: Actor, workspace: WorkspaceRecord, id: string, input: Partial<AlertDestinationInput>): AlertDestination {
+export function updateAlertDestination(
+  ctx: ServiceContext, actor: Actor, workspace: WorkspaceRecord, id: string, input: Partial<AlertDestinationInput>, access?: AlertDestinationAccess,
+): AlertDestination {
   const current = findAlertDestination(ctx, workspace, id)
+  requireVerifierAccess(workspace, current.events, access)
   if (input.kind !== undefined && input.kind !== current.kind) throw badRequest('The kind of a destination cannot change; add a new one')
   const patch: Parameters<typeof ctx.store.updateAlertDestination>[1] = {}
   if (input.label !== undefined) patch.label = requiredText(typeof input.label === 'string' ? input.label : '', 'label', 100)
   if (input.target !== undefined) patch.target = cleanTarget(current.kind, input.target)
-  if (input.events !== undefined) patch.events = cleanEvents(input.events)
+  if (input.events !== undefined) {
+    patch.events = cleanEvents(input.events)
+    requireVerifierAccess(workspace, patch.events, access)
+  }
   if (input.enabled !== undefined) {
     if (typeof input.enabled !== 'boolean') throw badRequest('enabled must be true or false')
     patch.enabled = input.enabled
@@ -183,8 +206,11 @@ export function updateAlertDestination(ctx: ServiceContext, actor: Actor, worksp
   return alertDestinationView(updated)
 }
 
-export function rotateAlertSigningSecret(ctx: ServiceContext, actor: Actor, workspace: WorkspaceRecord, id: string): AlertDestinationCreated {
+export function rotateAlertSigningSecret(
+  ctx: ServiceContext, actor: Actor, workspace: WorkspaceRecord, id: string, access?: AlertDestinationAccess,
+): AlertDestinationCreated {
   const current = findAlertDestination(ctx, workspace, id)
+  requireVerifierAccess(workspace, current.events, access)
   if (current.kind !== 'webhook') throw badRequest('Only webhooks have a signing secret')
   const signingSecret = newSigningSecret()
   const updated = ctx.store.updateAlertDestination(id, { secret: signingSecret })
@@ -192,8 +218,11 @@ export function rotateAlertSigningSecret(ctx: ServiceContext, actor: Actor, work
   return { destination: alertDestinationView(updated), signingSecret }
 }
 
-export function deleteAlertDestination(ctx: ServiceContext, actor: Actor, workspace: WorkspaceRecord, id: string): void {
+export function deleteAlertDestination(
+  ctx: ServiceContext, actor: Actor, workspace: WorkspaceRecord, id: string, access?: AlertDestinationAccess,
+): void {
   const current = findAlertDestination(ctx, workspace, id)
+  requireVerifierAccess(workspace, current.events, access)
   ctx.store.deleteAlertDestination(id)
   recordAudit(ctx, actor, 'alerts.destination.delete', auditTarget(current), { workspaceId: workspace.id, kind: current.kind })
 }

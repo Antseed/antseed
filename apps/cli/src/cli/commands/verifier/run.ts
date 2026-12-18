@@ -135,7 +135,7 @@ import {
   type EpochState,
 } from '../../../verifier/epoch-plan.js'
 import {
-  ChainUnreadableError, epochHealth, isRpcError, minConfirmationDeadlineSeconds, recordFailedRunStatus, recordRunHealth, runAuditProblems, updateVerifierHealth, verifierEvidenceDir,
+  addModelAuditProblems, ChainUnreadableError, createWatchProgressReporter, epochHealth, isAuditorCausedUndecided, isRpcError, minConfirmationDeadlineSeconds, recordFailedRunStatus, recordRunHealth, updateVerifierHealth, verifierEvidenceDir, verifierRunLockPath,
   type RunAuditProblems,
 } from '../../../verifier/health.js'
 import { getGlobalOptions } from '../types.js'
@@ -1058,7 +1058,7 @@ export async function runVerifierRound(
         if (window) return window.state === 'open' && windowIncludesSeller(window, peer.peerId)
         return !lateInEpoch
       }
-      const runLock = await acquirePidFileLock(join(evidenceDir, '.run.lock'))
+      const runLock = await acquirePidFileLock(verifierRunLockPath(evidenceDir))
       let responseAuthReader: Awaited<ReturnType<typeof openResponseAuthReader>> | null = null
       let status: VerifierStatusV1 | null = null
       let runProgress: VerifierRunProgress | null = null
@@ -1707,6 +1707,7 @@ export async function runVerifierRound(
         const sellerLimiter = new KeyedSerialLimiter()
         const statusQueue = new SerialOperationQueue()
         const eventQueue = new SerialOperationQueue()
+        const reportWatchProgress = createWatchProgressReporter(evidenceDir)
         const updateStatus = async (mutate: (value: VerifierStatusV1) => void): Promise<void> => {
           await statusQueue.run(async () => {
             mutate(status!)
@@ -1718,6 +1719,7 @@ export async function runVerifierRound(
               : `${status!.queuedAudits} audit(s) queued`
             await writeVerifierStatus(evidenceDir, status!)
           })
+          reportWatchProgress()
         }
         const closeCallExtensions = config.verifier?.closeCallExtensions ?? 2
         const closeCallRule = closeCallRuleForExtensions(closeCallExtensions)
@@ -2201,10 +2203,8 @@ export async function runVerifierRound(
             results,
             referenceSources: [...referenceSources.values()],
           })
-          const modelProblems = runAuditProblems([{ model, results, failures }])
-          auditProblems.depositShortfall ??= modelProblems.depositShortfall
-          for (const [failedModel, reason] of modelProblems.failedModels) auditProblems.failedModels.set(failedModel, reason)
-          if (results.some((entry) => entry.agentId !== null && /^\d+$/.test(entry.agentId) && BigInt(entry.agentId) > 0n)) {
+          addModelAuditProblems(auditProblems, { model, results, failures })
+          if (results.some((entry) => entry.agentId !== null && /^\d+$/.test(entry.agentId) && BigInt(entry.agentId) > 0n && !isAuditorCausedUndecided(entry))) {
             submittableModels.add(model)
           }
           const summaryPath = await writeModelAuditSummary(evidenceDir, epoch, model, {
@@ -2255,7 +2255,10 @@ export async function runVerifierRound(
         }
 
         const buildQuestionSet = async (model: string): Promise<boolean> => {
-          const log = (message: string) => runProgress!.above(() => console.log(chalk.dim(`[enrollment:${model}] ${message}`)))
+          const log = (message: string) => {
+            reportWatchProgress()
+            runProgress!.above(() => console.log(chalk.dim(`[enrollment:${model}] ${message}`)))
+          }
           const sellersToAudit = selectedPeers.filter((peer) => auditsPeer(model, peer) && !finished(model, peer)
             && classifyVerificationTargetServices(peer, targetServicesFor(model, peer), targetPolicyFor(model)).eligible)
           if (sellersToAudit.length === 0) {

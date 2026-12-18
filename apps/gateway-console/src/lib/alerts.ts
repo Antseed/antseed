@@ -8,9 +8,15 @@ export const ALERT_GROUPS: Array<{ id: AlertEventGroup; label: string; descripti
   { id: 'verifier', label: 'Verifier', description: 'Watch stopped, deposit or gas issues, run or submit failures, and epoch deadlines.' },
 ]
 
-/** The kinds of alert a destination can take: the verifier's only with one on the gateway's host, or when it was chosen before. */
-export function alertGroupsFor(verifierAvailable: boolean, saved: readonly AlertEventGroup[]): typeof ALERT_GROUPS {
-  return ALERT_GROUPS.filter((group) => group.id !== 'verifier' || verifierAvailable || saved.includes('verifier'))
+/** The kinds of alert a destination can take: the verifier's only with one on the gateway's host, or while already chosen. */
+export function alertGroupsFor(
+  verifierAvailable: boolean,
+  saved: readonly AlertEventGroup[],
+  selected: readonly AlertEventGroup[] = [],
+): typeof ALERT_GROUPS {
+  return ALERT_GROUPS.filter((group) => (
+    group.id !== 'verifier' || verifierAvailable || saved.includes('verifier') || selected.includes('verifier')
+  ))
 }
 
 function issueCount(count: number): string {
@@ -19,10 +25,12 @@ function issueCount(count: number): string {
 
 /** The verifier in one line. */
 export function verifierStatusText(verifier: VerifierAlertSummary): string {
-  if (verifier.notStarted) return verifier.issues.length > 0 ? `Verifier: ${issueCount(verifier.issues.length)}` : 'Verifier not started yet'
-  if (verifier.idle) return verifier.issues.length > 0 ? `Verifier: ${issueCount(verifier.issues.length)}` : 'Verifier idle'
-  if (!verifier.running) return 'Verifier stopped'
-  return verifier.issues.length > 0 ? `Verifier: ${issueCount(verifier.issues.length)}` : 'Verifier running'
+  const { notStarted, idle, running, issues } = verifier
+  if (!notStarted && !idle && !running) return 'Verifier stopped'
+  if (issues.length > 0) return `Verifier: ${issueCount(issues.length)}`
+  if (notStarted) return 'Verifier not started yet'
+  if (idle) return 'Verifier idle'
+  return 'Verifier running'
 }
 
 /** Why the Alerts nav item has a dot, or null. Older gateways report no verifier. */

@@ -529,7 +529,7 @@ test('a verifier that cannot be read changes nothing', async () => {
   assert.equal(store.listAlertIncidents(workspaceId()).length, 1)
 })
 
-test('every workspace that takes verifier alerts gets its own, from one read per pass', async () => {
+test('only the default workspace receives host verifier alerts, and stale verifier incidents elsewhere close quietly', async () => {
   const other = store.createWorkspace({ name: 'Second', buyerIdentity: 'second' })
   const health: VerifierHealthV1 = {
     version: 1, updatedAt: T0,
@@ -539,12 +539,13 @@ test('every workspace that takes verifier alerts gets its own, from one read per
   let watchAlive = false
   alerts = makeAlerts({ verifier: async () => { reads += 1; return { health, watchAlive } } })
   destination(['verifier'])
+  // Even if a non-default workspace somehow has a verifier destination or stale incident in SQLite, it must not get host alerts.
   store.createAlertDestination({ workspaceId: other.id, kind: 'webhook', label: 'Second', target: 'https://hooks.example.test/y', secret: 'whsec_test', events: ['verifier'], enabled: true })
+  store.openAlertIncident(other.id, 'verifier.stopped')
   const tick = async () => { sent = []; reads = 0; await alerts.tick(); await settle(); return sent.map(({ event }) => `${event.workspace.name} ${event.type}`).sort() }
-  assert.deepEqual(await tick(), ['Default verifier.stopped', 'Second verifier.stopped'])
+  assert.deepEqual(await tick(), ['Default verifier.stopped'])
   assert.equal(reads, 1)
-  // One workspace's incident closing leaves the other's alone.
-  store.closeAlertIncident(other.id, 'verifier.stopped')
+  assert.equal(store.getAlertIncident(other.id, 'verifier.stopped'), null, 'stale verifier incident on non-default workspace is cleared')
   watchAlive = true
   assert.deepEqual(await tick(), ['Default verifier.running'])
   assert.equal(reads, 1)

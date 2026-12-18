@@ -3,10 +3,9 @@
  * the snapshot the verifier writes (`verifier/health.ts`) and whether its process is alive: the gateway
  * makes no chain reads for it. A host where `antseed verifier watch` never ran has none.
  */
-import { join } from 'node:path'
 import { formatEther } from 'ethers'
 import { readJsonIfExists } from '../../verifier/atomic-files.js'
-import { LOW_GAS_WEI, readVerifierHealthFile, verifierEvidenceDir, type VerifierHealthV1, type WatchHealth } from '../../verifier/health.js'
+import { LOW_GAS_WEI, readVerifierHealthFile, verifierEvidenceDir, verifierWatchLockPath, type VerifierHealthV1, type WatchHealth } from '../../verifier/health.js'
 import type { VerifierAlertSummary } from '../console-api/types.js'
 import { processExists } from '../process-exists.js'
 import type { VerifierIssue, VerifierRecoveryType } from './events.js'
@@ -69,7 +68,7 @@ export function createVerifierReader(options: {
   return async () => {
     const health = await readVerifierHealthFile(evidenceDir)
     if (health?.watch) return { health, watchAlive: alive(health.watch.pid) }
-    const lock = await readJsonIfExists<{ pid?: unknown }>(join(evidenceDir, '.watch.lock')).catch(() => null)
+    const lock = await readJsonIfExists<{ pid?: unknown }>(verifierWatchLockPath(evidenceDir)).catch(() => null)
     if (alive(lock?.pid)) return { health, watchAlive: true }
     return configured ? { health, watchAlive: false } : null
   }
@@ -84,12 +83,13 @@ export interface VerifierCheck {
 }
 
 /** Why `watch` counts as stopped, or null while it runs. */
-function stoppedReason(health: VerifierHealthV1, watch: WatchHealth, alive: boolean, now: number): string | null {
+function stoppedReason(watch: WatchHealth, alive: boolean, now: number): string | null {
   if (watch.once) return null
   if (!alive) return 'The verifier watch process is gone, so nothing is audited or submitted.'
   const ticking = watch.lastTickFinishedAt === null || watch.lastTickStartedAt > watch.lastTickFinishedAt
-  // Within a tick, each round of its run updates the snapshot.
-  const since = ticking ? Math.max(watch.lastTickStartedAt, health.updatedAt) : watch.lastTickFinishedAt!
+  // Within a tick, audit and build progress refreshes `lastProgressAt` (tied to the active tick).
+  const progress = watch.lastProgressAt != null && watch.lastProgressAt >= watch.lastTickStartedAt ? watch.lastProgressAt : 0
+  const since = ticking ? Math.max(watch.lastTickStartedAt, progress) : watch.lastTickFinishedAt!
   if (now - since <= Math.max(2 * watch.intervalMs, ticking ? TICK_GRACE_MS : IDLE_GRACE_MS)) return null
   return `The verifier watch process exists, but it has made no progress for ${Math.round((now - since) / MINUTE)} minutes.`
 }
@@ -111,7 +111,7 @@ export function checkVerifier({ health, watchAlive }: VerifierSnapshot, now: num
   const over = (type: VerifierRecoveryType, ...incidents: string[]) => check.recovered.push({ type, incidents })
 
   if (watch && !watch.once) {
-    const reason = stoppedReason(health, watch, watchAlive, now)
+    const reason = stoppedReason(watch, watchAlive, now)
     if (reason) {
       add({
         type: 'verifier.stopped', severity: 'critical', title: 'Verifier stopped',

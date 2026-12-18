@@ -6,8 +6,9 @@ import { afterEach, beforeEach, test } from 'node:test'
 import { acquirePidFileLock, LockHeldError } from './atomic-files.js'
 import { readVerifierStatus, writeVerifierRunManifest, writeVerifierStatus, type VerifierRunManifestV1, type VerifierStatusV1 } from './audit-artifacts.js'
 import {
-  ChainUnreadableError, epochHealth, healthMessage, isRpcError, minConfirmationDeadlineSeconds, readVerifierHealth, readVerifierHealthFile, recordFailedRunStatus, recordRunHealth, recordStepExit, recordSubmitHealth,
-  runAuditProblems, updateVerifierHealth, verifierHealthPath, type RunAuditProblems,
+  addModelAuditProblems, ChainUnreadableError, epochHealth, healthMessage, isAuditorCausedUndecided, isRpcError, minConfirmationDeadlineSeconds,
+  readVerifierHealth, readVerifierHealthFile, recordFailedRunStatus, recordRunHealth, recordStepExit, recordSubmitHealth, recordWatchProgress,
+  runAuditProblems, updateVerifierHealth, verifierHealthPath, verifierRunLockPath, type RunAuditProblems,
 } from './health.js'
 import { preRunError } from './pre-run-checks.js'
 
@@ -42,12 +43,29 @@ test('a snapshot that cannot be written never throws', async () => {
   await recordSubmitHealth(join(dir, 'file', 'evidence'), { errors: [] })
 })
 
-test('messages carry no URL secrets, tokens or keys, and stay on one line', () => {
+test('messages carry no URLs, local paths, tokens or keys, and stay on one line', () => {
   const message = healthMessage(new Error(
     `rpc https://rpc.example.com/v2/secret-key failed\n  Bearer abc.def sk-aaaaaaaaaaaaaaaa eyJhbGci.eyJzdWIi.c2ln 0x${'ab'.repeat(32)}`,
   ))
-  assert.equal(message, 'rpc https://rpc.example.com/… failed Bearer [redacted] [redacted] [redacted] [redacted]')
+  assert.equal(message, 'rpc [url] failed Bearer [redacted] [redacted] [redacted] [redacted]')
   assert.equal(healthMessage(Object.assign(new Error('long (transaction={...})'), { shortMessage: 'insufficient funds' })), 'insufficient funds')
+
+  // Question-set read failures keep actionable advice without exposing the private bank path or raw OS error.
+  const bankError = "openai/gpt-oss-120b: the probe bank for epoch 7 can't be used (ENOENT: open '/home/operator/private banks/epoch-7/questions.json' (errno -2)); "
+    + 'move /home/operator/private banks/epoch-7 aside and run again to build a new one'
+  const sanitizedBank = healthMessage(bankError)
+  assert.equal(
+    sanitizedBank,
+    "openai/gpt-oss-120b: the probe bank for epoch 7 cannot be used; move the model's epoch probe bank folder aside and run again to build a new one",
+  )
+  assert.equal(sanitizedBank.includes('/home/operator'), false)
+  assert.equal(sanitizedBank.includes('private banks'), false)
+
+  // Arbitrary Unix, home and Windows paths plus URL origins are stripped, while model ids stay readable.
+  const pathError = healthMessage(
+    'model openai/gpt-oss-120b failed reading /var/lib/antseed/keystore.json, ~/.antseed/banks/qwen, C:\\Users\\op\\.antseed\\bank.json from http://127.0.0.1:8377/v1',
+  )
+  assert.equal(pathError, 'model openai/gpt-oss-120b failed reading [path], [path], [path] from [url]')
 })
 
 test('an RPC failure is found in the causes too, and a refused buyer connection is none', () => {
@@ -97,6 +115,59 @@ test('only what the operator can fix fails a run: not a seller\'s own failure, n
   ])
   assert.deepEqual([...problems.failedModels], [['ours', 'refused by our policy']])
   assert.equal(problems.depositShortfall, null)
+})
+
+test('auditor-caused UNDETERMINED results fail the model; seller-side, legitimate undecided and pending extensions do not', () => {
+  const timedOut = {
+    agentId: '1', status: 'UNDETERMINED' as const,
+    outcomeReason: { code: 'deadline_exceeded', summary: 'seller audit reached its time limit of 3600000ms' } as never,
+  }
+  const confirmTimedOut = {
+    agentId: '2', status: 'UNDETERMINED' as const,
+    outcomeReason: { code: 'confirmation_undecided', summary: 'confirmation undecided' } as never,
+    undecidedCause: { code: 'deadline_exceeded', summary: 'seller audit deadline exceeded after 600000ms' } as never,
+  }
+  const sellerBroken = {
+    agentId: '3', status: 'UNDETERMINED' as const,
+    outcomeReason: { code: 'deadline_exceeded', summary: 'seller sent no answer for 600000ms' } as never,
+  }
+  const legitUndecided = {
+    agentId: '4', status: 'UNDETERMINED' as const,
+    outcomeReason: { code: 'undecided', summary: 'close call' } as never,
+  }
+  const pendingExtension = {
+    agentId: '5', status: 'UNDETERMINED' as const, extensionPending: { reason: 'close call', since: '2026-11-01T00:00:00.000Z' },
+    outcomeReason: { code: 'deadline_exceeded', summary: 'seller audit reached its time limit of 3600000ms' } as never,
+  }
+
+  assert.equal(isAuditorCausedUndecided(timedOut), true)
+  assert.equal(isAuditorCausedUndecided(confirmTimedOut), true)
+  assert.equal(isAuditorCausedUndecided(sellerBroken), false)
+  assert.equal(isAuditorCausedUndecided(legitUndecided), false)
+  assert.equal(isAuditorCausedUndecided(pendingExtension), false)
+
+  const problems: RunAuditProblems = { failedModels: new Map(), depositShortfall: null }
+  addModelAuditProblems(problems, { model: 'timed-out', results: [timedOut], failures: [] })
+  addModelAuditProblems(problems, { model: 'confirm-timed-out', results: [confirmTimedOut], failures: [] })
+  addModelAuditProblems(problems, { model: 'seller-undecided', results: [sellerBroken, legitUndecided, pendingExtension], failures: [] })
+  assert.deepEqual([...problems.failedModels], [
+    ['timed-out', 'seller audit reached its time limit of 3600000ms'],
+    ['confirm-timed-out', 'seller audit deadline exceeded after 600000ms'],
+  ])
+})
+
+test('recordWatchProgress stamps lastProgressAt only during an active watch tick', async () => {
+  await recordWatchProgress(dir, 100)
+  assert.equal(await readVerifierHealth(dir), null, 'does not fabricate a watch section')
+
+  const active = { pid: 1, intervalMs: 60_000, startedAt: 10, lastTickStartedAt: 50, lastTickFinishedAt: 40, tickCount: 1 }
+  await updateVerifierHealth(dir, () => ({ watch: active }), 50)
+  await recordWatchProgress(dir, 120)
+  assert.equal((await readVerifierHealth(dir))!.watch!.lastProgressAt, 120)
+
+  await updateVerifierHealth(dir, ({ watch }) => ({ watch: { ...watch!, lastTickFinishedAt: 130 } }), 130)
+  await recordWatchProgress(dir, 200)
+  assert.equal((await readVerifierHealth(dir))!.watch!.lastProgressAt, 120, 'idle watch ignores progress stamps')
 })
 
 test('a run that stops before its status is written leaves a failed one, keeping an unfinished run\'s id', async () => {
@@ -169,6 +240,15 @@ test('lost results stay reported until this epoch\'s are sent or the epoch after
   assert.deepEqual((await submit()).unsentPreviousEpoch, lost, 'a dry run is told only once too')
   await recordSubmitHealth(dir, { errors: [], epoch: { epoch: '6', endsAt: 99_000 } })
   assert.equal((await submit()).unsentPreviousEpoch, null)
+
+  // Lost results discovered after a multi-epoch outage survive later ticks in the discovery epoch and clear on the next epoch.
+  const multiEpochLost = { epoch: '4', discoveredEpoch: '6', summary: 'model-a: failed' }
+  await recordSubmitHealth(dir, { errors: [], epoch: { epoch: '6', endsAt: 99_000 }, unsentPreviousEpoch: multiEpochLost })
+  assert.deepEqual((await submit()).unsentPreviousEpoch, multiEpochLost)
+  await recordSubmitHealth(dir, { errors: [], epoch: { epoch: '6', endsAt: 99_000 } })
+  assert.deepEqual((await submit()).unsentPreviousEpoch, multiEpochLost, 'stays visible across ticks in the discovery epoch')
+  await recordSubmitHealth(dir, { errors: [], epoch: { epoch: '7', endsAt: 199_000 } })
+  assert.equal((await submit()).unsentPreviousEpoch, null, 'clears once the discovery epoch ends')
 })
 
 test('what is known of an epoch is kept within it and dropped with it', () => {
@@ -211,7 +291,7 @@ test('a run that fails before it tries the lock leaves the active run\'s status 
   await recordRunHealth(dir, NONE, 1)
   const active = { state: 'running', runId: '0xactive', epoch: '7', completedAt: null } as VerifierStatusV1
   await writeVerifierStatus(dir, active)
-  const lock = await acquirePidFileLock(join(dir, '.run.lock'))
+  const lock = await acquirePidFileLock(verifierRunLockPath(dir))
   const failRun = async () => {
     const error = new Error('unknown model')
     await recordFailedRunStatus(dir, 2, error)

@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { epochSubmissionRunId } from './epoch-plan.js'
 import {
-  markUnsentReported, recordSubmitOutcome, recordSubmittedRuns, unsentEpochRuns, unsentEpochRunsMessage,
+  markUnsentReported, recordSubmitOutcome, recordSubmittedRuns, unsentEpochRuns, unsentEpochRunsMessage, unsentExpiredEpochs,
 } from './epoch-submission-record.js'
 import { modelAuditLedgerPath } from './model-audit.js'
 
@@ -93,4 +93,20 @@ test('what the last submit left unsent is named, and held-back results do not co
   const failed = await unsentEpochRuns(dir, '7')
   assert.deepEqual(failed?.runIds, [B])
   assert.deepEqual(failed?.outstanding?.items, ['gemini-4-argon: failed (execution reverted)'])
+}))
+
+test('unsentExpiredEpochs reconciles missed epochs after a multi-epoch outage, newest first', () => withEvidenceDir(async (dir) => {
+  await writeRun(dir, '3', A, '2026-10-28T10:00:00.000Z')
+  await writeRun(dir, '4', B, '2026-10-29T10:00:00.000Z')
+  await writeRun(dir, '5', `0x${'c'.repeat(64)}`, '2026-10-30T10:00:00.000Z')
+  await recordSubmittedRuns(dir, '5', [`0x${'c'.repeat(64)}`])
+  // Epoch 6 had no runs (full-epoch outage); current epoch is 7 with its own run.
+  await writeRun(dir, '7', `0x${'d'.repeat(64)}`, '2026-11-01T10:00:00.000Z')
+
+  const expired = await unsentExpiredEpochs(dir, 7n)
+  assert.deepEqual(expired.map((entry) => entry.epoch), ['4', '3'])
+  await markUnsentReported(dir, '4')
+  assert.deepEqual((await unsentExpiredEpochs(dir, 7n)).map((entry) => entry.epoch), ['3'])
+  await markUnsentReported(dir, '3')
+  assert.deepEqual(await unsentExpiredEpochs(dir, 7n), [])
 }))

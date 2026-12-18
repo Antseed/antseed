@@ -201,13 +201,15 @@ export class GatewayAlerts {
     await this._checkSpendTracking(workspaces)
     for (const workspace of workspaces) {
       if (this._stopped) return
+      // Host-wide verifier alerts belong only to the default workspace; clear any stale incidents elsewhere.
+      if (!workspace.isDefault) this._closeVerifier(workspace.id)
       const destinations = this._destinations(workspace.id)
       if (destinations.length === 0) continue
       const settings = this._store.getAlertSettings(workspace.id)
       const groups = new Set(destinations.flatMap((destination) => destination.events))
       if (groups.has('limits')) await this._safely(() => this._checkLimits(workspace, settings))
       if (groups.has('balance')) await this._safely(() => this._checkBalance(workspace, settings))
-      if (groups.has('verifier') && this._options.verifier) {
+      if (workspace.isDefault && groups.has('verifier') && this._options.verifier) {
         const read = this._options.verifier
         await this._safely(async () => {
           const snapshot = await (verifier ??= read())
