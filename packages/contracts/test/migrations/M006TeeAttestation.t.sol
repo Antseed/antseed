@@ -75,9 +75,9 @@ contract M006TeeAttestationTest is Test {
     }
 
     function _assertBonusOnlySlot(AntseedTeeAttestationAudits tee) private view {
-        AntseedVerificationRegistry.ModuleSlot memory s = verificationRegistry.moduleSlot(2);
+        AntseedVerificationRegistry.ModuleSlot memory s = verificationRegistry.moduleSlot(1);
         assertEq(s.module, address(tee), "slot module");
-        assertEq(verificationRegistry.moduleSlotPlusOne(address(tee)), 3, "moduleSlotPlusOne");
+        assertEq(verificationRegistry.moduleSlotPlusOne(address(tee)), 2, "moduleSlotPlusOne");
         assertTrue(s.enabled, "enabled");
         assertFalse(s.canRevokeBonuses, "canRevokeBonuses");
         assertEq(s.minSellerCapBps, 10_000, "minSellerCapBps");
@@ -99,7 +99,7 @@ contract M006TeeAttestationTest is Test {
         _assertBonusOnlySlot(tee);
 
         assertEq(verificationRegistry.moduleSlot(0).module, address(kbf), "KBF keeps its slot");
-        assertEq(verificationRegistry.enabledSlotsMask(), 5, "slots 0 and 2");
+        assertEq(verificationRegistry.enabledSlotsMask(), 3, "slots 0 and 1");
         assertEq(auditorRegistry.auditorCount(), 1, "no auditors by default");
         assertEq(auditorRegistry.roles(kbfAuditor), auditorRegistry.ROLE_KBF());
         assertFalse(verificationRegistry.policyActive(), "M006 never turns the points policy on");
@@ -245,7 +245,7 @@ contract M006TeeAttestationTest is Test {
             AntseedTeeAttestationAudits deployed = new AntseedTeeAttestationAudits(
                 address(auditorRegistry), address(verificationRegistry), address(identity), owner
             );
-            if (done > 0) verificationRegistry.setModule(2, address(deployed), settings.teeSlot);
+            if (done > 0) verificationRegistry.setModule(1, address(deployed), settings.teeSlot);
             if (done > 1) auditorRegistry.setAuditorRoles(kbfAuditor, 1 | roleTee);
             vm.stopPrank();
             AntseedTeeAttestationAudits tee = script.runWith(settings);
@@ -265,18 +265,18 @@ contract M006TeeAttestationTest is Test {
         g.enabled = false;
         g.maxSellerBonusBps = 1_000;
         vm.prank(owner);
-        verificationRegistry.setModule(2, address(tee), g);
+        verificationRegistry.setModule(1, address(tee), g);
         uint64 nonce = vm.getNonce(owner);
         script.runWith(settings);
         assertEq(vm.getNonce(owner), nonce);
-        assertFalse(verificationRegistry.moduleSlot(2).enabled, "a disabled slot stays disabled");
-        assertEq(verificationRegistry.moduleSlot(2).maxSellerBonusBps, 1_000);
+        assertFalse(verificationRegistry.moduleSlot(1).enabled, "a disabled slot stays disabled");
+        assertEq(verificationRegistry.moduleSlot(1).maxSellerBonusBps, 1_000);
 
         // Guardrails that would let the slot cut points are never confirmed.
         g.minSellerCapBps = 9_999;
         vm.prank(owner);
-        verificationRegistry.setModule(2, address(tee), g);
-        vm.expectRevert("M006: slot 2 is no longer bonus-only");
+        verificationRegistry.setModule(1, address(tee), g);
+        vm.expectRevert("M006: slot 1 is no longer bonus-only");
         script.runWith(settings);
     }
 
@@ -302,7 +302,7 @@ contract M006TeeAttestationTest is Test {
         // Past the lookback, the occupied slot refuses it.
         vm.setNonce(owner, uint64(settings.deploymentNonce + 100));
         later = config();
-        vm.expectRevert("M006: slot 2 already holds a module");
+        vm.expectRevert("M006: slot 1 already holds a module");
         script.runWith(later);
     }
 
@@ -310,9 +310,9 @@ contract M006TeeAttestationTest is Test {
         M006DeployTeeAttestation.Config memory settings = config();
         address other = address(new MockVerificationModule());
         vm.prank(owner);
-        verificationRegistry.setModule(2, other, settings.teeSlot);
+        verificationRegistry.setModule(1, other, settings.teeSlot);
         settings = config();
-        vm.expectRevert("M006: slot 2 already holds a module");
+        vm.expectRevert("M006: slot 1 already holds a module");
         script.runWith(settings);
     }
 

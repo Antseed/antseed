@@ -785,7 +785,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertEq(buyerBps, 12_500);
     }
 
-    /// @dev Whatever a module in slot 2 returns (a full cut, a fault, both), these guardrails never let
+    /// @dev Whatever a module in slot 1 returns (a full cut, a fault, both), these guardrails never let
     ///      it lower a multiplier below raw or turn off another module's bonus.
     function testFuzz_teeSlotNeverCutsPoints(uint16 sellerCap, uint16 buyerCap, uint16 bonus, uint8 flags) public {
         MockVerificationModule hostile = new MockVerificationModule();

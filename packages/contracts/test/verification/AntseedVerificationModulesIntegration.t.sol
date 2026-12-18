@@ -27,13 +27,13 @@ contract CleanWashTradingStatus is IAntseedWashTradingStatus {
 
 /// @notice The four V2 contracts (auditor registry, verification registry, rewards and KBF) together,
 ///         read through the points policy registry the way usage accounting reads them, and TEE attestation
-///         audits in slot 2 beside them. Slot 7 holds a mock module that stands in for a later
+///         audits in slot 1 beside them. Slot 7 holds a mock module that stands in for a later
 ///         verification method.
 contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
     uint256 private constant NOW_EPOCH = 10;
     uint256 private constant AGENT = 7;
     uint8 private constant KBF_SLOT = 0;
-    uint8 private constant TEE_SLOT = 2;
+    uint8 private constant TEE_SLOT = 1;
     uint8 private constant MOCK_SLOT = 7;
     bytes32 private constant KBF_MODEL = keccak256("example-kbf-model");
     uint256 private constant RAW = 1_000_000;
@@ -123,7 +123,7 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         }
     }
 
-    /// @dev Puts a TEE module in slot 2 with the guardrails M006 gives it, and its auditors on the auditor registry.
+    /// @dev Puts a TEE module in slot 1 with the guardrails M006 gives it, and its auditors on the auditor registry.
     function _installTee() private returns (AntseedTeeAttestationAudits tee) {
         tee = new AntseedTeeAttestationAudits(
             address(registry), address(verificationRegistry), address(identity), address(this)
@@ -204,7 +204,7 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         _assertSettles(12_700, "both bonuses stand");
     }
 
-    /// @dev KBF (slot 0) and TEE attestation (slot 2) on one registry: bonuses add up, a KBF DIFF still
+    /// @dev KBF (slot 0) and TEE attestation (slot 1) on one registry: bonuses add up, a KBF DIFF still
     ///      cuts as its slot allows, and nothing the TEE slot says ever lowers points.
     function test_kbfAndTeeTogether() public {
         AntseedTeeAttestationAudits tee = _installTee();
@@ -237,7 +237,7 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         _assertSettles(BPS, "revoking never cuts");
     }
 
-    /// @dev Even a module that asks for a full cut and a fault changes nothing from slot 2.
+    /// @dev Even a module that asks for a full cut and a fault changes nothing from slot 1.
     function test_teeSlotCannotCutBesideKbf() public {
         _installTee();
         MockVerificationModule hostile = new MockVerificationModule();

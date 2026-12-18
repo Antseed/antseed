@@ -173,7 +173,7 @@ async function setUpWorld(input: { directory: string; rpcUrl: string; provider: 
   // migration leaves off, so a DIFF cancels every bonus and shows as a fault.
   await call(registry, 'setModule', 0, kbf.target, await guardrails({ enabled: true, maxSellerBonusBps: 2_000, maxBuyerBonusBps: 2_000, canRevokeBonuses: true }))
   // M006's: a bonus of up to +25% per side, and no effect below the raw points.
-  await call(registry, 'setModule', 2, tee.target, await guardrails({
+  await call(registry, 'setModule', 1, tee.target, await guardrails({
     enabled: true, minSellerCapBps: 10_000, minBuyerCapBps: 10_000, maxSellerBonusBps: 2_500, maxBuyerBonusBps: 2_500,
   }))
   await call(registry, 'setPolicyActive', true)
@@ -328,7 +328,7 @@ async function readOnlyScenario(world: World): Promise<void> {
   assert.match(status.output, new RegExp(`epoch ${EPOCH}; multipliers active`))
   assert.match(status.output, /KBF slot 0: enabled; .*highest bonus seller 20%, buyer 20%; can revoke bonuses/)
   assert.match(status.output, /reports needed 2; an attestation holds 2 epoch\(s\); seller and buyer bonus NODE 0%, FULL_STACK 25%/)
-  assert.match(status.output, /TEE slot 2: enabled; lowest cap seller 100%, buyer 100%; highest bonus seller 25%, buyer 25%; cannot revoke bonuses/)
+  assert.match(status.output, /TEE slot 1: enabled; lowest cap seller 100%, buyer 100%; highest bonus seller 25%, buyer 25%; cannot revoke bonuses/)
   assert.match(status.output, /3 auditor\(s\) with the TEE role/)
   assert.match(status.output, new RegExp(`claimable 0 epoch\\(s\\) after an epoch ends; first epoch ${EPOCH}; paid from epoch ${EPOCH}; KBF credits the pool`))
   assert.match(status.output, /reports needed SAME 1, DIFF 2 per check/)

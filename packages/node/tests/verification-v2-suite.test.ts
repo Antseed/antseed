@@ -65,10 +65,10 @@ const wired = (): Answers => ({
   teeAttestationAudits: {},
 });
 
-/** The same deployment after M006: the TEE module in slot 2. */
+/** The same deployment after M006: the TEE module in slot 1. */
 const wiredWithTee = (): Answers => {
   const answers = wired();
-  answers.verificationRegistry.moduleSlotPlusOne = (module) => [module === TEE ? 3 : 1];
+  answers.verificationRegistry.moduleSlotPlusOne = (module) => [module === TEE ? 2 : 1];
   answers.teeAttestationAudits = {
     emissionsGate: [GATE],
     auditorRegistry: [ADDRESSES.auditorRegistry],

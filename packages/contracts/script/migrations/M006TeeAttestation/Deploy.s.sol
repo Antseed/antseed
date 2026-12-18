@@ -11,13 +11,13 @@ import { AntseedTeeAttestationAudits } from "../../../verification/modules/Antse
 /// @notice M006: adds TEE attestation audits to the V2 verification core that M005 deployed. From
 ///         `VERIFICATION_OWNER` at `TEE_DEPLOYMENT_NONCE` (N), one create:
 ///         N   `AntseedTeeAttestationAudits(auditorRegistry, verificationRegistry, identityRegistry, owner)`
-///         then, in the same broadcast, the module in slot 2 of the verification registry and the TEE role
+///         then, in the same broadcast, the module in slot 1 of the verification registry and the TEE role
 ///         for the auditors in `TEE_AUDITORS`. It changes nothing else M005 set up: KBF keeps its slot,
 ///         and an auditor keeps the roles it has (`roles | ROLE_TEE_ATTESTATION`).
 ///         The slot is bonus-only: both cap floors are 10,000 and it never revokes bonuses, so TEE audits
 ///         never cut points. Any other value is refused.
 ///         Resumable with the ORIGINAL N: a module already at the predicted address is not deployed again,
-///         and a nonce just past an earlier M006 deployment, or a slot 2 that already holds a module, is
+///         and a nonce just past an earlier M006 deployment, or a slot 1 that already holds a module, is
 ///         refused. Only an empty slot is set. Roles are granted only while the auditor registry's `revocationNonce`
 ///         is still `TEE_BOOTSTRAP_REVOCATION_NONCE` (0 by default; the runner pins the value it found at
 ///         the first run), so a re-run never gives a revoked auditor its role back.
@@ -25,7 +25,7 @@ contract M006DeployTeeAttestation is Script {
     /// @notice How many nonces before N are searched for an earlier M006 deployment.
     uint256 public constant EARLIER_DEPLOYMENT_LOOKBACK = 64;
     uint256 public constant BPS = 10_000;
-    uint8 public constant TEE_SLOT = 2;
+    uint8 public constant TEE_SLOT = 1;
     uint16 public constant DEFAULT_MAX_BONUS_BPS = 2_500;
 
     struct Config {
@@ -92,7 +92,7 @@ contract M006DeployTeeAttestation is Script {
         bool deploy = predicted.code.length == 0;
         if (deploy) {
             _rejectEarlierDeployment(config, registry.emissionsGate());
-            require(registry.moduleSlot(TEE_SLOT).module == address(0), "M006: slot 2 already holds a module");
+            require(registry.moduleSlot(TEE_SLOT).module == address(0), "M006: slot 1 already holds a module");
         }
         console2.log("M006 owner:", config.owner);
         console2.log("M006 deployment nonce N:", config.deploymentNonce);
@@ -175,10 +175,10 @@ contract M006DeployTeeAttestation is Script {
         require(tee.owner() == config.owner, "M006: wrong owner");
         require(tee.pendingOwner() == address(0), "M006: pending ownership transfer");
         AntseedVerificationRegistry.ModuleSlot memory s = registry.moduleSlot(TEE_SLOT);
-        require(s.module == address(tee), "M006: slot 2 holds another module");
+        require(s.module == address(tee), "M006: slot 1 holds another module");
         require(
             s.minSellerCapBps == BPS && s.minBuyerCapBps == BPS && !s.canRevokeBonuses,
-            "M006: slot 2 is no longer bonus-only"
+            "M006: slot 1 is no longer bonus-only"
         );
     }
 
@@ -256,7 +256,7 @@ contract M006DeployTeeAttestation is Script {
     function _logSlot(AntseedVerificationRegistry.ModuleSlot memory s, string memory action) private pure {
         console2.log(
             string.concat(
-                "M006 slot 2 TEE: ",
+                "M006 slot 1 TEE: ",
                 action,
                 "; enabled=",
                 vm.toString(s.enabled),

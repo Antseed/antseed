@@ -35,7 +35,7 @@ The runner (`scripts/deployments/m006.mjs`) reads the auditor registry and the v
 refuses to start before M005 is recorded. At its first run it pins N, the owner, the baseline addresses,
 the settings below and the auditor registry's `revocationNonce` in a checkpoint. A later run that asks for other
 values is refused. It compares the deployed code with the local build and checks the wiring and the owner.
-The deployment counts as active once the module holds slot 2 and every `TEE_AUDITORS` address has the TEE
+The deployment counts as active once the module holds slot 1 and every `TEE_AUDITORS` address has the TEE
 role. The runner then writes the history record `006-tee-attestation`, adds `teeAttestationAudits` to
 `current.json` and regenerates the node's contract addresses.
 
@@ -45,7 +45,7 @@ Once the history record exists, the runner never wires again and checks only wha
 
 In the same broadcast, from `VERIFICATION_OWNER`:
 
-1. **The module in slot 2**, when the slot is empty.
+1. **The module in slot 1**, when the slot is empty.
 2. **The TEE role** for each address in `TEE_AUDITORS` that does not have it. The role is added to the
    roles the auditor has, so a KBF auditor stays one.
 
@@ -65,7 +65,7 @@ owner changed is kept, and after any role was revoked no role is granted, so a r
 revoked. Refused before anything is sent:
 
 - a nonce within the 64 after an earlier M006 deployment from the same owner;
-- a new deployment while slot 2 already holds a module;
+- a new deployment while slot 1 already holds a module;
 - a nonce the owner has already used for something else.
 
 ## Manual owner steps
@@ -73,7 +73,7 @@ revoked. Refused before anything is sent:
 - **Auditors:** `auditorRegistry.setAuditorRoles(auditor, roles | ROLE_TEE_ATTESTATION)` for anybody not in
   `TEE_AUDITORS`. It sets the whole mask, so include the roles the auditor already has.
 - **Points:** the bonus applies to settlements once the V2 points policy is active (M005's manual step 3).
-- **Pause:** `verificationRegistry.setModuleEnabled(2, false)`. Live attestations give their bonus again
+- **Pause:** `verificationRegistry.setModuleEnabled(1, false)`. Live attestations give their bonus again
   when it is re-enabled.
 
 On a local Anvil chain, `script/DeployLocalFull.s.sol`'s `deployTeeAttestation()` adds the module to

@@ -3318,10 +3318,10 @@ test('M006 takes bonus limits and auditors, and no setting that lets the TEE slo
   }
 });
 
-test('M006 is active only once the module holds slot 2 and its auditors have the TEE role', () => {
+test('M006 is active only once the module holds slot 1 and its auditors have the TEE role', () => {
   const reader = ({ slot = m006Slot(), nonce = 0, roles = {} }) => (_rpcUrl, address, signature, args = []) => {
     if (signature === M006_SLOT_READ) {
-      assert.deepEqual([address, args], [M005_ADDRESSES.verificationRegistryAddress, ['2']]);
+      assert.deepEqual([address, args], [M005_ADDRESSES.verificationRegistryAddress, ['1']]);
       return slot;
     }
     assert.equal(address, M005_ADDRESSES.auditorRegistryAddress);
@@ -3334,11 +3334,11 @@ test('M006 is active only once the module holds slot 2 and its auditors have the
   assert.equal(isWired({}), true);
   assert.equal(isWired({ slot: m006Slot(M004_ZERO, { seller: 0, buyer: 0 }) }), false, 'stopped before the slot');
   assert.equal(isWired({ slot: m006Slot(M006_MODULE, { enabled: false }) }), true, 'deployed disabled');
-  assert.throws(() => isWired({ slot: m006Slot(ADDRESS.channels) }), /slot 2 holds another module/);
+  assert.throws(() => isWired({ slot: m006Slot(ADDRESS.channels) }), /slot 1 holds another module/);
   for (const unsafe of [{ seller: 9999 }, { buyer: 0 }, { revoke: true }]) {
-    assert.throws(() => isWired({ slot: m006Slot(M006_MODULE, unsafe) }), /slot 2 is not bonus-only/, JSON.stringify(unsafe));
+    assert.throws(() => isWired({ slot: m006Slot(M006_MODULE, unsafe) }), /slot 1 is not bonus-only/, JSON.stringify(unsafe));
   }
-  assert.throws(() => isWired({ slot: 'nonsense' }), /cannot read slot 2/);
+  assert.throws(() => isWired({ slot: 'nonsense' }), /cannot read slot 1/);
 
   const [a, b] = M006_AUDITORS;
   const auditors = { auditors: M006_AUDITORS };
@@ -3453,7 +3453,7 @@ test('M006 pins the first run and refuses to start on the wrong owner, slot or l
   await assert.rejects(m006.observe(context), /auditorRegistry mismatch/);
   state.replies = {};
   state.slot = m006Slot(ADDRESS.channels);
-  await assert.rejects(m006.observe(context), /slot 2 already holds a module/);
+  await assert.rejects(m006.observe(context), /slot 1 already holds a module/);
   state.slot = m006Slot(M004_ZERO);
   context.canonical.contracts.teeAttestationAudits = { address: M006_MODULE };
   await assert.rejects(m006.observe(context), /exists without its history record/);
@@ -3532,9 +3532,9 @@ test('M006 refuses a spent nonce, a checkpoint without receipts and a slot taken
   const taken = makeContext(8453, 'taken');
   await writeJsonAtomic(taken.checkpointFile, m006Checkpoint());
   state.slot = m006Slot(ADDRESS.channels);
-  await assert.rejects(m006.observe(taken), /slot 2 holds another module/);
+  await assert.rejects(m006.observe(taken), /slot 1 holds another module/);
   state.slot = m006Slot(M006_MODULE, { seller: 5000 });
-  await assert.rejects(m006.observe(taken), /slot 2 is not bonus-only/);
+  await assert.rejects(m006.observe(taken), /slot 1 is not bonus-only/);
 });
 
 test('M006 stays active once recorded, sends nothing on a rerun and still checks what cannot change', async (t) => {

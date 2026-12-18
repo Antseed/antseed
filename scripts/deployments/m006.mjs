@@ -16,21 +16,21 @@ import { verificationOwner } from './m003.mjs';
 
 /**
  * M006: TEE attestation audits, one module added to the V2 verification core of M005. Deployed from
- * `VERIFICATION_OWNER` at nonce N, put in slot 2 with bonus-only guardrails, and optionally given its first
+ * `VERIFICATION_OWNER` at nonce N, put in slot 1 with bonus-only guardrails, and optionally given its first
  * auditors, all in one broadcast.
  *
  * The checkpoint pins N, the owner, the baseline, the requested settings and the auditor registry's revocation nonce at
  * the first run, so a resumed run always passes the ORIGINAL values to the script.
  */
 export const RELEASE = '006-tee-attestation';
-export const POLICY_NOTE = 'M006 deploys the TEE attestation module and puts it in module slot 2 of the V2 verification '
+export const POLICY_NOTE = 'M006 deploys the TEE attestation module and puts it in module slot 1 of the V2 verification '
   + 'registry with bonus-only guardrails: the slot can never cut points or revoke another module\'s bonus. It changes '
   + 'neither KBF, the rewards, the points policy nor the emissions gate.';
 /** The module's ledger key, and its checkpoint address field. */
 export const CONTRACT_KEY = 'teeAttestationAudits';
 export const ADDRESS_FIELD = 'teeAttestationAuditsAddress';
 const CONTRACT_NAME = 'AntseedTeeAttestationAudits';
-const TEE_SLOT = 2;
+const TEE_SLOT = 1;
 const ZERO = '0x0000000000000000000000000000000000000000';
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const TARGET = 'script/migrations/M006TeeAttestation/Deploy.s.sol:M006DeployTeeAttestation';
@@ -197,7 +197,7 @@ function readSlot(rpcUrl, registry, read = call) {
 }
 
 /**
- * Whether the module holds slot 2 and every requested auditor has the TEE role. An empty slot or a missing
+ * Whether the module holds slot 1 and every requested auditor has the TEE role. An empty slot or a missing
  * role keeps the deployment `'ready'`, so an interrupted broadcast resumes; once the auditor registry revoked anybody
  * since the first run, roles are the owner's. A slot that holds another module, or that could cut points,
  * stops the run: no resume may record it. Only asked until the release is in history (`observe`).

@@ -74,7 +74,7 @@ contract DeployLocalFull is Script {
     bytes32 public constant USAGE_MINTER_ID = keccak256("antseed.emissions.usage.v1");
     bytes32 public constant DEVELOPMENT_PROGRAM_VKEY = keccak256("antseed.local.wash-trading.vkey");
     /// @dev The TEE attestation module's slot, as in M006.
-    uint8 internal constant TEE_SLOT = 2;
+    uint8 internal constant TEE_SLOT = 1;
     uint256 internal constant ANVIL_ACCOUNT_0_KEY = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
     address internal constant ANVIL_ACCOUNT_8 = 0x23618e81E3f5cdF7f54C3d65f7FBc0aBf5B21E8f;
     address internal constant ANVIL_ACCOUNT_9 = 0xa0Ee7A142d267C1f36714E4a8F75612F20a79720;
@@ -330,8 +330,8 @@ contract DeployLocalFull is Script {
 
     /**
      * @notice What M006 does (script/migrations/M006TeeAttestation), for a local chain that already has M005's
-     *         contracts; not part of run(). Deploys the TEE attestation module and puts it in slot 2 with the
-     *         same bonus-only guardrails. A slot 2 that already holds a module is left as it is.
+     *         contracts; not part of run(). Deploys the TEE attestation module and puts it in slot 1 with the
+     *         same bonus-only guardrails. A slot 1 that already holds a module is left as it is.
      *
      * Env: DEPLOYER_PRIVATE_KEY (optional), AUDITOR_REGISTRY, VERIFICATION_REGISTRY, IDENTITY_REGISTRY.
      */

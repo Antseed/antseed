@@ -77,8 +77,8 @@ function statusSuite(tee: Record<string, unknown> | null = {}): VerificationV2Su
     },
     registry: {
       currentEpoch: async () => 9n, policyActive: async () => true,
-      moduleSlotPlusOne: async (module: string) => (module === TEE ? 3 : 1),
-      moduleSlot: async (slot: number) => (slot === 2
+      moduleSlotPlusOne: async (module: string) => (module === TEE ? 2 : 1),
+      moduleSlot: async (slot: number) => (slot === 1
         ? { module: TEE, enabled: true, minSellerCapBps: 10_000, minBuyerCapBps: 10_000, maxSellerBonusBps: 2_500, maxBuyerBonusBps: 2_500, canRevokeBonuses: false }
         : { module: KBF, enabled: true, minSellerCapBps: 0, minBuyerCapBps: 0, maxSellerBonusBps: 1_000, maxBuyerBonusBps: 1_000, canRevokeBonuses: true }),
     },
@@ -101,7 +101,7 @@ test('v2-status shows the TEE module and its slot limits, or that it is not conf
   assert.ok(lines.some((line) => line.startsWith('  KBF slot 0: enabled; lowest cap seller 0%')), 'the KBF slot as before')
   assert.deepEqual(lines.slice(-3), [
     `TEE attestation audits ${TEE}: reports needed 2; an attestation holds 2 epoch(s); seller and buyer bonus NODE 0%, FULL_STACK 25%`,
-    '  TEE slot 2: enabled; lowest cap seller 100%, buyer 100%; highest bonus seller 25%, buyer 25%; cannot revoke bonuses',
+    '  TEE slot 1: enabled; lowest cap seller 100%, buyer 100%; highest bonus seller 25%, buyer 25%; cannot revoke bonuses',
     `  2 auditor(s) with the TEE role in epoch 9; ${AUDITOR} does not hold it`,
   ])
   const without = await verificationStatus(statusSuite(null), AUDITOR)
