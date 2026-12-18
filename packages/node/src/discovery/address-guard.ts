@@ -45,6 +45,7 @@ function isBlockedV6(ip: string): boolean {
   if ((h0 & 0xfe00) === 0xfc00 || (h0 & 0xffc0) === 0xfe80 || (h0 & 0xffc0) === 0xfec0 || (h0 & 0xff00) === 0xff00) {
     return true; // ULA fc00::/7, link-local fe80::/10, site-local fec0::/10, multicast ff00::/8
   }
+  if (h0 === 0x0064 && h1 === 0xff9b && h2 === 0x0001) return true; // RFC 8215 local-use NAT64 64:ff9b:1::/48
   const blockedWord = (word: number): boolean => isBlockedV4Prefix(word >>> 8, word & 0xff);
   // IPv4-mapped (::ffff:0:0/96), IPv4-compat (::/96), IPv4-translated (::ffff:0:0:0/96), NAT64 (64:ff9b::/96)
   const embedsTrailingV4 = (zero0to3 && h4 === 0 && (h5 === 0 || h5 === 0xffff))

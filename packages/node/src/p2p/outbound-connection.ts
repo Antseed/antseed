@@ -57,8 +57,8 @@ function waitForOpen(conn: PeerConnection, peerId: PeerId): Promise<void> {
 }
 
 type RecordedEndpoints = {
-  advertised?: PeerEndpoint;
-  dialed?: PeerEndpoint;
+  advertised: PeerEndpoint;
+  dialed: PeerEndpoint;
 };
 
 /**
@@ -69,11 +69,15 @@ type RecordedEndpoints = {
  */
 const connectionReuseEndpoints = new WeakMap<PeerConnection, RecordedEndpoints>();
 
-type InFlightDial = {
-  endpointKey: string;
+type DialAttempt = {
   fallback?: PeerEndpoint;
   attemptedFallback?: PeerEndpoint;
   blockedAdvertised?: boolean;
+};
+
+type InFlightDial = {
+  endpointKey: string;
+  attempt: DialAttempt;
   promise: Promise<PeerConnection>;
 };
 
@@ -117,20 +121,25 @@ export async function getOrOpenOutboundConnection(
     inFlightDials.set(connectionManager, managerInFlight);
   }
   const targetKey = endpointKey(advertisedEndpoint);
-  const existingInFlight = managerInFlight.get(peer.peerId);
-  if (existingInFlight && existingInFlight.endpointKey === targetKey) {
-    if (discoveryEndpoint && !sameEndpoint(existingInFlight.fallback, discoveryEndpoint)) {
-      existingInFlight.fallback = discoveryEndpoint;
+
+  while (true) {
+    const existingInFlight = managerInFlight.get(peer.peerId);
+    if (!existingInFlight || existingInFlight.endpointKey !== targetKey) {
+      break;
+    }
+    if (discoveryEndpoint && !sameEndpoint(existingInFlight.attempt.fallback, discoveryEndpoint)) {
+      existingInFlight.attempt.fallback = discoveryEndpoint;
     }
     try {
       return await existingInFlight.promise;
     } catch (err) {
-      // If the shared dial hit a blocked advertisement without trying this caller's fresher fallback, fall through and retry it.
+      // If the shared dial hit a blocked advertisement without trying this caller's fresher fallback,
+      // loop back so concurrent refreshed waiters join a single replacement dial.
       const hasUntriedFallback = !allowPrivate
-        && existingInFlight.blockedAdvertised === true
+        && existingInFlight.attempt.blockedAdvertised === true
         && discoveryEndpoint !== undefined
         && !sameEndpoint(discoveryEndpoint, advertisedEndpoint)
-        && !sameEndpoint(discoveryEndpoint, existingInFlight.attemptedFallback);
+        && !sameEndpoint(discoveryEndpoint, existingInFlight.attempt.attemptedFallback);
       if (!hasUntriedFallback) {
         throw err;
       }
@@ -147,22 +156,21 @@ export async function getOrOpenOutboundConnection(
   // not subject to pinned-peer routing.
   if (existing) {
     const current = connectionReuseEndpoints.get(existing);
-    const advertisedChanged = Boolean(
-      current?.advertised && advertisedEndpoint && !sameEndpoint(current.advertised, advertisedEndpoint),
-    );
-    const openedViaFallback = Boolean(
-      current?.dialed && current.advertised && !sameEndpoint(current.dialed, current.advertised),
-    );
-    const fallbackChanged = Boolean(
-      openedViaFallback && discoveryEndpoint && !sameEndpoint(current!.dialed, discoveryEndpoint),
-    );
-    if (advertisedChanged || fallbackChanged) {
-      const nextEndpoint = fallbackChanged ? discoveryEndpoint! : advertisedEndpoint!;
-      const prevEndpoint = fallbackChanged ? current!.dialed! : current!.advertised!;
-      debugLog(`[Node] Peer ${peer.peerId.slice(0, 12)}... endpoint changed from ${prevEndpoint.host}:${prevEndpoint.port} to ${nextEndpoint.host}:${nextEndpoint.port}, reconnecting`);
-      existing.close();
-      peerCapabilities.set(peer.peerId, capabilities);
-      endpointChanged = true;
+    if (current) {
+      const openedViaFallback = !sameEndpoint(current.dialed, current.advertised);
+      const changedPair: [PeerEndpoint, PeerEndpoint] | null =
+        openedViaFallback && discoveryEndpoint && !sameEndpoint(current.dialed, discoveryEndpoint)
+          ? [current.dialed, discoveryEndpoint]
+          : advertisedEndpoint && !sameEndpoint(current.advertised, advertisedEndpoint)
+            ? [current.advertised, advertisedEndpoint]
+            : null;
+      if (changedPair) {
+        const [prevEndpoint, nextEndpoint] = changedPair;
+        debugLog(`[Node] Peer ${peer.peerId.slice(0, 12)}... endpoint changed from ${prevEndpoint.host}:${prevEndpoint.port} to ${nextEndpoint.host}:${nextEndpoint.port}, reconnecting`);
+        existing.close();
+        peerCapabilities.set(peer.peerId, capabilities);
+        endpointChanged = true;
+      }
     }
   }
 
@@ -202,7 +210,7 @@ export async function getOrOpenOutboundConnection(
       remoteCapabilities: [...capabilities],
     };
     const conn = connectionManager.createConnection(connConfig);
-    if (advertisedEndpoint || target) {
+    if (target) {
       connectionReuseEndpoints.set(conn, {
         advertised: advertisedEndpoint ?? target,
         dialed: target,
@@ -212,25 +220,20 @@ export async function getOrOpenOutboundConnection(
     return conn;
   };
 
-  const entry: InFlightDial = {
-    endpointKey: targetKey,
-    fallback: discoveryEndpoint,
-    promise: undefined!,
-  };
-  const dialAndOpen = async (): Promise<PeerConnection> => {
+  const dialAndOpen = async (attempt: DialAttempt): Promise<PeerConnection> => {
     let conn: PeerConnection;
     try {
       conn = await dialEndpoint(advertisedEndpoint);
     } catch (err) {
       if (err instanceof BlockedAddressError) {
-        entry.blockedAdvertised = true;
+        attempt.blockedAdvertised = true;
       }
       // If DNS blocked an advertised hostname override, retry once against the freshest verified discovery endpoint.
-      const fallback = !allowPrivate && err instanceof BlockedAddressError ? entry.fallback : undefined;
+      const fallback = !allowPrivate && err instanceof BlockedAddressError ? attempt.fallback : undefined;
       if (!fallback || (advertisedEndpoint && sameEndpoint(fallback, advertisedEndpoint))) {
         throw err;
       }
-      entry.attemptedFallback = fallback;
+      attempt.attemptedFallback = fallback;
       debugWarn(`[Node] Advertised endpoint blocked for ${peer.peerId.slice(0, 12)}..., falling back to discovery endpoint ${fallback.host}:${fallback.port}`);
       conn = await dialEndpoint(fallback);
     }
@@ -241,10 +244,12 @@ export async function getOrOpenOutboundConnection(
     return conn;
   };
 
-  entry.promise = dialAndOpen();
+  const attempt: DialAttempt = { fallback: discoveryEndpoint };
+  const promise = dialAndOpen(attempt);
+  const entry: InFlightDial = { endpointKey: targetKey, attempt, promise };
   managerInFlight.set(peer.peerId, entry);
   try {
-    return await entry.promise;
+    return await promise;
   } finally {
     if (managerInFlight.get(peer.peerId) === entry) {
       managerInFlight.delete(peer.peerId);

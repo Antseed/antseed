@@ -1,3 +1,4 @@
+import { computeBuyerDiscoveryScope } from '../config/buyer-network.js'
 import { loadConfig } from '../config/loader.js'
 import { discoverNetwork, loadBuyerSnapshot } from '../discovery/network-snapshot.js'
 
@@ -19,8 +20,9 @@ export const NETWORK_SNAPSHOT_TTL_MS = 15 * 60_000
  */
 export function sellerOnlyNetworkLoader(options: { dataDir: string; configPath: string }): () => Promise<NetworkLoad> {
   return async () => {
-    const snapshot = await loadBuyerSnapshot(options.dataDir)
-      ?? await discoverNetwork(await loadConfig(options.configPath), { rpcSource: 'seller-network' })
+    const config = await loadConfig(options.configPath)
+    const snapshot = await loadBuyerSnapshot(options.dataDir, computeBuyerDiscoveryScope(config.network))
+      ?? await discoverNetwork(config, { rpcSource: 'seller-network' })
     return { rows: JSON.parse(JSON.stringify(snapshot.peers)) as PeerRow[], source: snapshot.sourceLabel }
   }
 }

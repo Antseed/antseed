@@ -1,10 +1,12 @@
 import http from 'node:http';
-import type net from 'node:net';
+import https from 'node:https';
+import net from 'node:net';
 import { Transform } from 'node:stream';
 import zlib from 'node:zlib';
 import type { PeerEndpoint, MetadataResolver } from './metadata-resolver.js';
 import { METADATA_VERSION, METADATA_VERSION_HEADER, type PeerMetadata } from './peer-metadata.js';
 import {
+  assertPublicDialAddress,
   BlockedAddressError,
   isBlockedHost,
   selectDialLookup,
@@ -38,6 +40,117 @@ export interface HttpMetadataResolverConfig {
   allowPrivateAddresses?: boolean;
   /** Injectable DNS lookup for address guard validation. */
   lookupFn?: DialAddressLookup;
+  /** Optional explicit HTTP/HTTPS proxy URL for metadata requests (also honors global Undici ProxyAgent / EnvHttpProxyAgent). */
+  proxyUrl?: string;
+  /** Optional comma-separated NO_PROXY list applied when proxyUrl is configured. */
+  noProxy?: string;
+}
+
+type ResolvedProxy = {
+  url: URL;
+  headers: Record<string, string>;
+  ca?: string | Buffer | Array<string | Buffer>;
+};
+
+const UNDICI_GLOBAL_DISPATCHER = Symbol.for('undici.globalDispatcher.1');
+
+function getSymbolProperty(target: object, description: string): unknown {
+  const sym = Object.getOwnPropertySymbols(target).find((s) => s.description === description);
+  return sym ? (target as Record<symbol, unknown>)[sym] : undefined;
+}
+
+function shouldBypassProxy(host: string, port: number, noProxy: string | undefined): boolean {
+  if (!noProxy) return false;
+  const lowerHost = unwrapBracketedHost(host).toLowerCase();
+  for (const rawEntry of noProxy.split(',')) {
+    const entry = rawEntry.trim().toLowerCase();
+    if (!entry) continue;
+    if (entry === '*') return true;
+    let pattern = entry;
+    let entryPort: number | null = null;
+    if (pattern.startsWith('[')) {
+      const close = pattern.indexOf(']');
+      if (close > 1) {
+        const rest = pattern.slice(close + 1);
+        pattern = pattern.slice(1, close);
+        if (rest.startsWith(':') && /^\d+$/.test(rest.slice(1))) entryPort = Number(rest.slice(1));
+      }
+    } else {
+      const colon = pattern.lastIndexOf(':');
+      if (colon > 0 && pattern.indexOf(':') === colon && /^\d+$/.test(pattern.slice(colon + 1))) {
+        entryPort = Number(pattern.slice(colon + 1));
+        pattern = pattern.slice(0, colon);
+      }
+    }
+    if (entryPort !== null && entryPort !== port) continue;
+    const suffix = pattern.startsWith('.') ? pattern.slice(1) : pattern;
+    if (lowerHost === suffix || (net.isIP(lowerHost) === 0 && lowerHost.endsWith(`.${suffix}`))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function parseProxyUrl(rawUri: string, extraHeaders?: Record<string, string>, ca?: unknown): ResolvedProxy | null {
+  let url: URL;
+  try {
+    url = new URL(rawUri);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+  const headers: Record<string, string> = {};
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      headers[k.toLowerCase()] = v;
+    }
+  }
+  if ((url.username || url.password) && !headers['proxy-authorization']) {
+    const credentials = `${decodeURIComponent(url.username)}:${decodeURIComponent(url.password)}`;
+    headers['proxy-authorization'] = `Basic ${Buffer.from(credentials, 'utf8').toString('base64')}`;
+  }
+  return {
+    url,
+    headers,
+    ...(ca !== undefined ? { ca: ca as ResolvedProxy['ca'] } : {}),
+  };
+}
+
+function extractUndiciProxyAgent(agent: unknown): ResolvedProxy | null {
+  if (!agent || typeof agent !== 'object') return null;
+  const opts = getSymbolProperty(agent, 'proxy agent options') as { uri?: unknown } | undefined;
+  if (!opts || typeof opts.uri !== 'string') return null;
+  const rawHeaders = getSymbolProperty(agent, 'proxy headers') as Record<string, string> | undefined;
+  const tlsSettings = getSymbolProperty(agent, 'proxy tls settings') as { ca?: unknown } | undefined;
+  return parseProxyUrl(opts.uri, rawHeaders, tlsSettings?.ca);
+}
+
+function resolveConfiguredProxy(
+  host: string,
+  port: number,
+  explicitProxyUrl: string | undefined,
+  explicitNoProxy: string | undefined,
+): { proxy: ResolvedProxy; noProxy?: string } | null {
+  const envNoProxy = process.env['NO_PROXY'] ?? process.env['no_proxy'];
+  if (explicitProxyUrl) {
+    const noProxy = explicitNoProxy ?? envNoProxy;
+    if (shouldBypassProxy(host, port, noProxy)) return null;
+    const parsed = parseProxyUrl(explicitProxyUrl);
+    return parsed ? { proxy: parsed, ...(noProxy ? { noProxy } : {}) } : null;
+  }
+
+  const dispatcher = (globalThis as Record<symbol, unknown>)[UNDICI_GLOBAL_DISPATCHER];
+  if (dispatcher && typeof dispatcher === 'object') {
+    const envHttpAgent = getSymbolProperty(dispatcher, 'http proxy agent');
+    if (envHttpAgent) {
+      if (shouldBypassProxy(host, port, envNoProxy)) return null;
+      const parsed = extractUndiciProxyAgent(envHttpAgent);
+      return parsed ? { proxy: parsed, ...(envNoProxy ? { noProxy: envNoProxy } : {}) } : null;
+    }
+    const directAgent = extractUndiciProxyAgent(dispatcher);
+    if (directAgent) return { proxy: directAgent };
+  }
+  return null;
 }
 
 type FailedEndpointState = {
@@ -158,7 +271,10 @@ export class HttpMetadataResolver implements MetadataResolver {
   private readonly maxConcurrent: number;
   private readonly maxResponseBytes: number;
   private readonly allowPrivateAddresses: boolean;
+  private readonly lookupFn: DialAddressLookup | undefined;
   private readonly dialLookup: net.LookupFunction | undefined;
+  private readonly proxyUrl: string | undefined;
+  private readonly noProxy: string | undefined;
   private readonly failedEndpoints: Map<string, FailedEndpointState>;
   private activeCount = 0;
   private readonly waiters: Array<() => void> = [];
@@ -175,7 +291,10 @@ export class HttpMetadataResolver implements MetadataResolver {
     this.maxConcurrent = Math.max(1, config?.maxConcurrent ?? 24);
     this.maxResponseBytes = Math.max(1, config?.maxResponseBytes ?? MAX_METADATA_HTTP_RESPONSE_SIZE);
     this.allowPrivateAddresses = config?.allowPrivateAddresses ?? false;
+    this.lookupFn = config?.lookupFn;
     this.dialLookup = selectDialLookup(this.allowPrivateAddresses, config?.lookupFn);
+    this.proxyUrl = config?.proxyUrl;
+    this.noProxy = config?.noProxy;
     this.failedEndpoints = new Map<string, FailedEndpointState>();
   }
 
@@ -240,7 +359,26 @@ export class HttpMetadataResolver implements MetadataResolver {
 
     await this.acquireSlot();
     try {
-      const response = await this.fetchMetadataHttp(dialHost, metadataPort);
+      const configuredProxy = resolveConfiguredProxy(dialHost, metadataPort, this.proxyUrl, this.noProxy);
+      let proxyTarget: { proxy: ResolvedProxy; validatedIp: string } | undefined;
+      if (configuredProxy) {
+        // Validate the destination BEFORE contacting the proxy and send the validated IP literal
+        // so the proxy cannot independently re-resolve the peer hostname into an internal address.
+        let validatedIp = dialHost;
+        if (!this.allowPrivateAddresses) {
+          validatedIp = await assertPublicDialAddress(dialHost, this.lookupFn);
+        } else if (this.lookupFn && net.isIP(dialHost) === 0) {
+          const records = await this.lookupFn(dialHost, { all: true });
+          const first = records[0];
+          if (!first) throw new Error(`DNS returned no addresses for ${dialHost}`);
+          validatedIp = typeof first === 'string' ? first : first.address;
+        }
+        if (!shouldBypassProxy(validatedIp, metadataPort, configuredProxy.noProxy)) {
+          proxyTarget = { proxy: configuredProxy.proxy, validatedIp };
+        }
+      }
+
+      const response = await this.fetchMetadataHttp(dialHost, metadataPort, proxyTarget);
       if (response.statusCode < 200 || response.statusCode >= 300) {
         // 429 is a short-lived throttle, not a dead endpoint: skip it this round without a failure backoff.
         if (response.statusCode !== 429) this.markEndpointFailure(endpointKey);
@@ -288,7 +426,11 @@ export class HttpMetadataResolver implements MetadataResolver {
   }
 
   // Atomic DNS + dial via node:http avoids undici's second unguarded lookup (0-TTL DNS rebinding TOCTOU).
-  private fetchMetadataHttp(host: string, port: number): Promise<HttpMetadataResponse> {
+  private fetchMetadataHttp(
+    host: string,
+    port: number,
+    proxyTarget?: { proxy: ResolvedProxy; validatedIp: string },
+  ): Promise<HttpMetadataResponse> {
     return new Promise<HttpMetadataResponse>((resolve, reject) => {
       let settled = false;
       let gotResponse = false;
@@ -312,18 +454,37 @@ export class HttpMetadataResolver implements MetadataResolver {
         else resolve(result);
       };
 
-      const req = http.request({
-        host,
-        port,
-        path: '/metadata',
-        method: 'GET',
-        agent: false,
-        headers: {
-          [METADATA_VERSION_HEADER]: String(METADATA_VERSION),
-          'accept-encoding': 'gzip, deflate, br',
-        },
-        ...(this.dialLookup ? { lookup: this.dialLookup } : {}),
-      });
+      const req = proxyTarget
+        ? (proxyTarget.proxy.url.protocol === 'https:' ? https : http).request({
+            host: unwrapBracketedHost(proxyTarget.proxy.url.hostname),
+            port: proxyTarget.proxy.url.port
+              ? Number(proxyTarget.proxy.url.port)
+              : (proxyTarget.proxy.url.protocol === 'https:' ? 443 : 80),
+            path: `http://${formatPublicAddress(proxyTarget.validatedIp, port)}/metadata`,
+            method: 'GET',
+            agent: false,
+            headers: {
+              ...proxyTarget.proxy.headers,
+              host: formatPublicAddress(host, port),
+              [METADATA_VERSION_HEADER]: String(METADATA_VERSION),
+              'accept-encoding': 'gzip, deflate, br',
+            },
+            ...(proxyTarget.proxy.url.protocol === 'https:' && proxyTarget.proxy.ca
+              ? { ca: proxyTarget.proxy.ca }
+              : {}),
+          })
+        : http.request({
+            host,
+            port,
+            path: '/metadata',
+            method: 'GET',
+            agent: false,
+            headers: {
+              [METADATA_VERSION_HEADER]: String(METADATA_VERSION),
+              'accept-encoding': 'gzip, deflate, br',
+            },
+            ...(this.dialLookup ? { lookup: this.dialLookup } : {}),
+          });
 
       const timeout = setTimeout(() => {
         finish(new MetadataTimeoutError('metadata request timed out'));
@@ -404,16 +565,24 @@ export class HttpMetadataResolver implements MetadataResolver {
           });
         };
 
-        const collectDecoded = (chunk: Buffer | string): void => {
-          if (settled) return;
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          decodedBytes += buf.byteLength;
-          if (decodedBytes > this.maxResponseBytes) {
-            rejectOversizedResponse();
-            return;
-          }
-          chunks.push(buf);
+        const withinLimit = (consume: (buf: Buffer, total: number) => void) => {
+          let bytes = 0;
+          return (chunk: Buffer | string): void => {
+            if (settled) return;
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            bytes += buf.byteLength;
+            if (bytes > this.maxResponseBytes) {
+              rejectOversizedResponse();
+              return;
+            }
+            consume(buf, bytes);
+          };
         };
+
+        const collectDecoded = withinLimit((buf, total) => {
+          chunks.push(buf);
+          decodedBytes = total;
+        });
 
         res.on('error', (err) => {
           destroyDecoders();
@@ -438,20 +607,6 @@ export class HttpMetadataResolver implements MetadataResolver {
         });
 
         if (firstDecoder && lastDecoder) {
-          const forwardWithinLimit = (next: Transform) => {
-            let bytes = 0;
-            return (chunk: Buffer | string): void => {
-              if (settled) return;
-              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-              bytes += buf.byteLength;
-              if (bytes > this.maxResponseBytes) {
-                rejectOversizedResponse();
-                return;
-              }
-              next.write(buf);
-            };
-          };
-
           for (const stage of decoders) {
             stage.on('error', (err) => {
               finish(err instanceof Error ? err : new Error(String(err)));
@@ -462,14 +617,14 @@ export class HttpMetadataResolver implements MetadataResolver {
           for (let i = 0; i < decoders.length - 1; i += 1) {
             const current = decoders[i]!;
             const next = decoders[i + 1]!;
-            current.on('data', forwardWithinLimit(next));
+            current.on('data', withinLimit((buf) => { next.write(buf); }));
             current.on('end', () => {
               if (!settled) next.end();
             });
           }
           lastDecoder.on('data', collectDecoded);
           lastDecoder.on('end', finishBody);
-          res.on('data', forwardWithinLimit(firstDecoder));
+          res.on('data', withinLimit((buf) => { firstDecoder.write(buf); }));
         } else {
           res.on('data', collectDecoded);
         }

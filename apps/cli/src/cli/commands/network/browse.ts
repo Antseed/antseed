@@ -15,6 +15,7 @@ import {
   type PeerVerificationLink,
 } from '@antseed/node/discovery';
 import { discoverNetwork, loadBuyerSnapshot, type NetworkSnapshot } from '../../../discovery/network-snapshot.js';
+import { computeBuyerDiscoveryScope } from '../../../config/buyer-network.js';
 import {
   collectServiceTags,
   parseTagFilter,
@@ -635,7 +636,10 @@ export function registerNetworkBrowseCommand(networkCmd: Command): void {
       const sortKey = parseSortKey(rawOptions.sort);
       const topLimit = parseTopLimit(rawOptions.top);
 
-      let snapshot: BrowseSnapshot | null = await loadBuyerSnapshot(globalOpts.dataDir);
+      let snapshot: BrowseSnapshot | null = await loadBuyerSnapshot(
+        globalOpts.dataDir,
+        computeBuyerDiscoveryScope(config.network),
+      );
 
       if (!snapshot) {
         const spinner = ora('Discovering peers on the network...').start();

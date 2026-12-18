@@ -1,4 +1,5 @@
 import { nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter'
+import { matchesBuyerDiscoveryScope, type BuyerDiscoveryScope } from '../config/buyer-network.js'
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
@@ -287,6 +288,8 @@ export interface BuyerProxyConfig {
   buyerIdentities?: BuyerIdentityLoader
   /** `buyer.minPeerReputation`, so gateway policies narrow under it (also enforced by the router plugin). */
   minPeerReputation?: number
+  /** Active discovery network scope so cached peers never cross between public and isolated networks. */
+  discoveryScope?: BuyerDiscoveryScope
   /**
    * The effective `buyer.maxPricing.defaults` the router plugin enforces. Only recorded in
    * buyer.state.json (`settings`), so `verifier run` can check it audits under the same limits.
@@ -1573,6 +1576,7 @@ export class BuyerProxy {
   private readonly _depositLog: DepositLog
   private readonly _stateFile: string
   private readonly _configPath: string | null
+  private readonly _discoveryScope: BuyerDiscoveryScope | null
   private _stateFileWatching = false
   private _configFileWatching = false
   private _pinnedPeer: string | null
@@ -1746,6 +1750,7 @@ export class BuyerProxy {
       onLog: (message) => console.warn(`[proxy] ${message}`),
     })
     this._configPath = config.configPath ?? null
+    this._discoveryScope = config.discoveryScope ?? null
     this._pinnedPeer = config.pinnedPeerId?.toLowerCase() ?? null
     this._routingPreferences = config.routingPreferences
       ? {
@@ -2892,6 +2897,10 @@ export class BuyerProxy {
       // escalate until a success re-establishes that the buyer is healthy.
       this._peerHealth = parsePersistedPeerHealth(parsed, this._now())
       this._sellerHealth = SellerHealthBook.parse((parsed as { sellerHealth?: unknown }).sellerHealth, this._now())
+      if (!matchesBuyerDiscoveryScope(parsed, this._discoveryScope)) {
+        log(`Skipping cached peers in ${this._stateFile}: discovery scope mismatch`)
+        return
+      }
       const peers = parsePersistedPeers(parsed)
       if (peers.length === 0) {
         return
@@ -3328,6 +3337,7 @@ export class BuyerProxy {
     return {
       discoveredPeers: peers,
       peersUpdatedAt: Date.now(),
+      ...(this._discoveryScope ? { discoveryScope: this._discoveryScope.scope } : {}),
       ...(onChainRefreshedAt > 0 ? { onChainStatsRefreshedAt: onChainRefreshedAt } : {}),
     }
   }

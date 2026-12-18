@@ -10,7 +10,13 @@ import {
   AntseedNode,
   type PeerInfo,
 } from '@antseed/node';
-import { parseBootstrapList, toBootstrapConfig } from '@antseed/node/discovery';
+import {
+  buildBuyerBootstrapNodes,
+  computeBuyerDiscoveryScope,
+  matchesBuyerDiscoveryScope,
+  type BuyerDiscoveryScope,
+} from '../../../config/buyer-network.js';
+import { networkNodeOptions } from '../../../config/network.js';
 import { parsePersistedPeers } from '../../../proxy/buyer-proxy.js';
 import { buildPaymentsConfig } from './chain-config-helper.js';
 import { resolveEffectiveBuyerConfig } from '../../../config/effective.js';
@@ -51,12 +57,16 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-async function loadPeersFromBuyerDaemon(dataDir: string): Promise<PeerInfo[] | null> {
+async function loadPeersFromBuyerDaemon(
+  dataDir: string,
+  expectedScope?: BuyerDiscoveryScope,
+): Promise<PeerInfo[] | null> {
   try {
     const raw = await readFile(join(dataDir, 'buyer.state.json'), 'utf-8');
     const parsed = JSON.parse(raw) as { state?: unknown; pid?: unknown };
     if (parsed.state !== 'connected') return null;
     if (typeof parsed.pid !== 'number' || !isProcessAlive(parsed.pid)) return null;
+    if (!matchesBuyerDiscoveryScope(parsed, expectedScope)) return null;
     const peers = parsePersistedPeers(parsed);
     return peers.length > 0 ? peers : null;
   } catch {
@@ -331,7 +341,10 @@ export function registerNetworkPeerCommand(networkCmd: Command): void {
       const config = await loadConfig(globalOpts.config);
       const effectiveBuyerConfig = resolveEffectiveBuyerConfig({ config });
 
-      const cachedPeers = await loadPeersFromBuyerDaemon(globalOpts.dataDir);
+      const cachedPeers = await loadPeersFromBuyerDaemon(
+        globalOpts.dataDir,
+        computeBuyerDiscoveryScope(config.network),
+      );
       let match: PeerInfo | null =
         cachedPeers?.find((p) => p.peerId.toLowerCase() === normalized) ?? null;
       let sourceLabel = match ? 'buyer daemon cache' : '';
@@ -341,15 +354,13 @@ export function registerNetworkPeerCommand(networkCmd: Command): void {
       // over scanning the wildcard — the wildcard is saturated on a busy
       // network and routinely omits individual peers.
       if (!match) {
-        const bootstrapNodes = config.network.bootstrapNodes.length > 0
-          ? toBootstrapConfig(parseBootstrapList(config.network.bootstrapNodes))
-          : undefined;
         const paymentsConfig = buildPaymentsConfig(config.payments?.crypto);
         const spinner = ora(`Looking up peer ${normalized.slice(0, 12)}...`).start();
         const node = new AntseedNode({
           role: 'buyer',
-          ...(bootstrapNodes ? { bootstrapNodes } : {}),
+          bootstrapNodes: buildBuyerBootstrapNodes(config.network),
           dhtOperationTimeoutMs: 30_000,
+          ...networkNodeOptions(config.network, { dhtPort: 0 }),
           metadataFetchTimeoutMs: effectiveBuyerConfig.metadataFetchTimeoutMs,
           ...(paymentsConfig ? { payments: paymentsConfig } : {}),
           autoReconcileBuyerChannels: false,

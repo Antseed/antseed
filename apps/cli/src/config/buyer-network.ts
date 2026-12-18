@@ -1,7 +1,19 @@
 import type { NodeConfig } from '@antseed/node'
-import { OFFICIAL_BOOTSTRAP_NODES, parseBootstrapList, toBootstrapConfig } from '@antseed/node/discovery'
-import { networkNodeOptions } from './network.js'
+import {
+  OFFICIAL_BOOTSTRAP_NODES,
+  parseBootstrapList,
+  toBootstrapConfig,
+  type BootstrapNode,
+} from '@antseed/node/discovery'
+import { allowsPrivateAddresses, networkNodeOptions } from './network.js'
 import type { NetworkCLIConfig } from './types.js'
+
+export interface BuyerDiscoveryScope {
+  /** Canonical identifier for the active discovery network and private-address policy. */
+  scope: string
+  /** True when isolated discovery or private-address dialing is active (legacy unscoped caches must not hydrate). */
+  isolated: boolean
+}
 
 export function buildBuyerBootstrapEntries(
   configuredBootstrapNodes: string[] | undefined,
@@ -30,6 +42,53 @@ export function buildBuyerBootstrapEntries(
   return entries
 }
 
+export function buildBuyerBootstrapNodes(
+  network: NetworkCLIConfig | undefined,
+  localSeederDhtPort?: number,
+): BootstrapNode[] {
+  return toBootstrapConfig(
+    parseBootstrapList(
+      buildBuyerBootstrapEntries(network?.bootstrapNodes, localSeederDhtPort, network?.noOfficialBootstrap),
+    ),
+  )
+}
+
+/**
+ * Deterministic scope key for persisted buyer peer caches (`buyer.state.json`),
+ * preventing public-network cached sellers from leaking into an isolated run
+ * (or vice versa) when both reuse the same data directory.
+ */
+export function computeBuyerDiscoveryScope(network: NetworkCLIConfig | undefined): BuyerDiscoveryScope {
+  const noOfficialBootstrap = network?.noOfficialBootstrap === true
+  const allowPrivateAddresses = allowsPrivateAddresses(network)
+  const bootstrapNodes = buildBuyerBootstrapNodes(network)
+    .map((entry) => `${entry.host.trim().toLowerCase()}:${entry.port}`)
+    .sort()
+  return {
+    scope: JSON.stringify({
+      noOfficialBootstrap,
+      allowPrivateAddresses,
+      bootstrapNodes,
+    }),
+    isolated: noOfficialBootstrap || allowPrivateAddresses,
+  }
+}
+
+export function matchesBuyerDiscoveryScope(
+  parsed: unknown,
+  expected: BuyerDiscoveryScope | null | undefined,
+): boolean {
+  if (!expected) return true
+  const savedScope = parsed && typeof parsed === 'object'
+    && typeof (parsed as { discoveryScope?: unknown }).discoveryScope === 'string'
+    ? (parsed as { discoveryScope: string }).discoveryScope
+    : null
+  if (savedScope !== null) {
+    return savedScope === expected.scope
+  }
+  return !expected.isolated
+}
+
 /**
  * Node options for short-lived standalone buyer commands (`deposit`, `sweep`),
  * preserving discovery isolation and private-address policy while forcing an
@@ -39,17 +98,11 @@ export function standaloneBuyerNodeOptions(
   network: NetworkCLIConfig | undefined,
   dataDir: string,
 ): NodeConfig {
-  const bootstrapEntries = buildBuyerBootstrapEntries(
-    network?.bootstrapNodes,
-    undefined,
-    network?.noOfficialBootstrap,
-  )
   return {
     role: 'buyer',
-    bootstrapNodes: toBootstrapConfig(parseBootstrapList(bootstrapEntries)),
+    bootstrapNodes: buildBuyerBootstrapNodes(network),
     allowPrivateIPs: true,
-    ...(network ? networkNodeOptions(network) : { allowPrivateAddresses: false }),
-    dhtPort: 0,
+    ...networkNodeOptions(network ?? { bootstrapNodes: [] }, { dhtPort: 0 }),
     dataDir,
     autoReconcileBuyerChannels: false,
   }

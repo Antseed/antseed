@@ -33,6 +33,7 @@ import {
 import { parseRetailPrices } from '@antseed/node/retail-prices'
 
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
+import { computeBuyerDiscoveryScope } from '../config/buyer-network.js'
 import { TeeVerification } from './tee-verification.js'
 import { ConversationStore, conversationId } from './conversation-store.js'
 import { isCoolingDown } from './peer-health.js'
@@ -5679,7 +5680,12 @@ test('buyer peer cache round-trips discoveryAddress so warm-cache routing retain
         sendRequestStream: handleSend,
       } as any,
     })
+    ;(restarted as any)._startedAtMs = Date.now()
     ;(restarted as any)._initialDiscoveryPending = true
+    ;(restarted as any)._getPeers = async () => {
+      throw new Error('should route from hydrated cache while initial discovery is running')
+    }
+    assert.equal((restarted as any)._initialDiscoveryRunning(), true)
 
     await (restarted as any)._hydratePeersFromStateFile()
     const hydratedPeers = (restarted as any)._cachedPeers as PeerInfo[]
@@ -5697,6 +5703,113 @@ test('buyer peer cache round-trips discoveryAddress so warm-cache routing retain
     assert.equal(response.statusCode, 200)
     assert.equal(routedPeers.length, 1)
     assert.equal(routedPeers[0]!.discoveryAddress, '34.134.97.133:6882')
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 })
+  }
+})
+
+test('isolated buyer does not hydrate or route cached peers from a public discovery scope or legacy unscoped cache', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'buyer-proxy-scope-isolation-'))
+  const stateFile = join(dir, 'buyer.state.json')
+  try {
+    const publicPeer: PeerInfo = {
+      ...makePeer('b', ['openai']),
+      publicAddress: '34.134.97.133:6882',
+      lastSeen: Date.now(),
+      providerPricing: {
+        openai: {
+          defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+          services: { 'gpt-4o': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
+        },
+      },
+      providerServiceApiProtocols: {
+        openai: { services: { 'gpt-4o': ['openai-chat-completions'] } },
+      },
+    }
+    const publicScope = computeBuyerDiscoveryScope({ bootstrapNodes: [] })
+    const isolatedScope = computeBuyerDiscoveryScope({
+      bootstrapNodes: ['127.0.0.1:16881'],
+      noOfficialBootstrap: true,
+      allowPrivateIPs: true,
+    })
+
+    // 1. Public-scoped cache must be ignored when restarting the same dataDir in isolated mode.
+    const publicWriter = new BuyerProxy({
+      port: 0,
+      dataDir: dir,
+      discoveryScope: publicScope,
+      node: { router: permissiveRouter() } as any,
+    })
+    ;(publicWriter as any)._cachedPeers = [publicPeer]
+    await writeFile(stateFile, JSON.stringify((publicWriter as any)._peersStatePatch()))
+
+    let sendCalls = 0
+    const isolatedProxy = new BuyerProxy({
+      port: 0,
+      dataDir: dir,
+      discoveryScope: isolatedScope,
+      node: {
+        router: permissiveRouter(),
+        discoverPeers: async () => [],
+        sendRequest: async () => { sendCalls += 1; throw new Error('must not route cached public peer') },
+        sendRequestStream: async () => { sendCalls += 1; throw new Error('must not route cached public peer') },
+      } as any,
+    })
+    await (isolatedProxy as any)._hydratePeersFromStateFile()
+    assert.deepEqual((isolatedProxy as any)._cachedPeers, [])
+
+    const unpinnedRes = await invokeProxy(
+      isolatedProxy,
+      makeProxyRequest({
+        path: '/v1/chat/completions',
+        body: { model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }] },
+      }),
+    )
+    assert.equal(unpinnedRes.statusCode, 502)
+    assert.equal(sendCalls, 0)
+
+    // 2. Legacy unscoped cache (no discoveryScope field) must also be skipped in isolated mode,
+    //    but remains hydrated for default public mode.
+    const legacyPatch = { ...(publicWriter as any)._peersStatePatch() } as Record<string, unknown>
+    delete legacyPatch['discoveryScope']
+    await writeFile(stateFile, JSON.stringify(legacyPatch))
+
+    const isolatedFromLegacy = new BuyerProxy({
+      port: 0,
+      dataDir: dir,
+      discoveryScope: isolatedScope,
+      node: { router: permissiveRouter() } as any,
+    })
+    await (isolatedFromLegacy as any)._hydratePeersFromStateFile()
+    assert.deepEqual((isolatedFromLegacy as any)._cachedPeers, [])
+
+    const publicFromLegacy = new BuyerProxy({
+      port: 0,
+      dataDir: dir,
+      discoveryScope: publicScope,
+      node: { router: permissiveRouter() } as any,
+    })
+    await (publicFromLegacy as any)._hydratePeersFromStateFile()
+    assert.equal(((publicFromLegacy as any)._cachedPeers as PeerInfo[]).length, 1)
+
+    // 3. Matching isolated scope hydrates cleanly across restarts on the same isolated network.
+    const isolatedWriter = new BuyerProxy({
+      port: 0,
+      dataDir: dir,
+      discoveryScope: isolatedScope,
+      node: { router: permissiveRouter() } as any,
+    })
+    ;(isolatedWriter as any)._cachedPeers = [{ ...publicPeer, publicAddress: '127.0.0.1:6882' }]
+    await writeFile(stateFile, JSON.stringify((isolatedWriter as any)._peersStatePatch()))
+
+    const isolatedRestarted = new BuyerProxy({
+      port: 0,
+      dataDir: dir,
+      discoveryScope: isolatedScope,
+      node: { router: permissiveRouter() } as any,
+    })
+    await (isolatedRestarted as any)._hydratePeersFromStateFile()
+    assert.equal(((isolatedRestarted as any)._cachedPeers as PeerInfo[])[0]?.publicAddress, '127.0.0.1:6882')
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 3 })
   }

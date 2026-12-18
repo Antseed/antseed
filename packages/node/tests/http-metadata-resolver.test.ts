@@ -529,6 +529,157 @@ describe('HttpMetadataResolver', () => {
     expect(recovered?.peerId).toBe(metadata.peerId);
   });
 
+  it('releases the concurrency slot immediately when a response disconnects after headers and partial body', async () => {
+    vi.useFakeTimers();
+    const metadata = buildMetadata();
+    let secondStarted = false;
+    let firstRes: http.IncomingMessage | undefined;
+
+    vi.spyOn(http, 'request').mockImplementation(((options: http.RequestOptions) => {
+      const req = new EventEmitter() as http.ClientRequest;
+      req.destroy = (() => req) as http.ClientRequest['destroy'];
+      req.end = (() => {
+        if (options.host === '1.1.1.1') {
+          queueMicrotask(() => {
+            const res = new EventEmitter() as http.IncomingMessage;
+            res.statusCode = 200;
+            res.headers = { 'content-type': 'application/json' };
+            res.complete = false;
+            res.destroy = (() => res) as http.IncomingMessage['destroy'];
+            firstRes = res;
+            req.emit('response', res);
+            res.emit('data', Buffer.from('{"peerId":', 'utf8'));
+          });
+        } else {
+          secondStarted = true;
+          queueMicrotask(() => {
+            const res = new EventEmitter() as http.IncomingMessage;
+            res.statusCode = 200;
+            res.headers = { 'content-type': 'application/json' };
+            res.complete = true;
+            res.destroy = (() => res) as http.IncomingMessage['destroy'];
+            req.emit('response', res);
+            res.emit('data', Buffer.from(JSON.stringify(metadata), 'utf8'));
+            res.emit('end');
+          });
+        }
+        return req;
+      }) as http.ClientRequest['end'];
+      return req;
+    }) as typeof http.request);
+
+    const resolver = new HttpMetadataResolver({ timeoutMs: 10_000, failureCooldownMs: 0, maxConcurrent: 1 });
+    const firstPromise = resolver.resolve({ host: '1.1.1.1', port: 6882 });
+    const secondPromise = resolver.resolve({ host: '1.1.1.2', port: 6882 });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(firstRes).toBeDefined();
+    expect(secondStarted).toBe(false);
+
+    // Truncated response closes without completing: queued lookup must run without advancing the 10s timeout.
+    firstRes!.emit('close');
+    const [truncated, recovered] = await Promise.all([firstPromise, secondPromise]);
+    expect(secondStarted).toBe(true);
+    expect(truncated).toBeNull();
+    expect(recovered?.peerId).toBe(metadata.peerId);
+  });
+
+  it('honors configured Undici proxy and explicit proxyUrl while validating targets, NO_PROXY, redirects, and size caps', async () => {
+    const metadata = buildMetadata();
+    const proxyHits: Array<{ url: string | undefined; host: string | undefined; auth: string | undefined }> = [];
+    let proxyMode: 'ok' | 'redirect' | 'oversized' = 'ok';
+
+    const proxyServer = http.createServer((req, res) => {
+      proxyHits.push({
+        url: req.url,
+        host: req.headers.host,
+        auth: typeof req.headers['proxy-authorization'] === 'string' ? req.headers['proxy-authorization'] : undefined,
+      });
+      if (proxyMode === 'redirect') {
+        res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' });
+        res.end();
+        return;
+      }
+      if (proxyMode === 'oversized') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(buildMetadata({ displayName: 'x'.repeat(2_000) })));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(metadata));
+    });
+    const directServer = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(metadata));
+    });
+    await new Promise<void>((resolve) => proxyServer.listen(0, '127.0.0.1', resolve));
+    await new Promise<void>((resolve) => directServer.listen(0, '127.0.0.1', resolve));
+    const proxyPort = (proxyServer.address() as net.AddressInfo).port;
+    const directPort = (directServer.address() as net.AddressInfo).port;
+
+    const dispatcherKey = Symbol.for('undici.globalDispatcher.1');
+    const prevDispatcher = (globalThis as Record<symbol, unknown>)[dispatcherKey];
+    const fakeProxyAgent = {
+      [Symbol('proxy agent options')]: { uri: `http://127.0.0.1:${proxyPort}/`, protocol: 'http:' },
+      [Symbol('proxy headers')]: { 'proxy-authorization': 'Basic dGVzdDp0ZXN0' },
+    };
+
+    try {
+      // (a) Global Undici ProxyAgent (as installed by system-proxy/node-hook.ts) routes via validated IP literal + original Host.
+      (globalThis as Record<symbol, unknown>)[dispatcherKey] = fakeProxyAgent;
+      const lookupFn = vi.fn(async (hostname: string) => {
+        if (hostname === 'rebind.attacker.example') return [{ address: '127.0.0.1', family: 4 }];
+        return [{ address: '198.51.100.20', family: 4 }];
+      });
+      const proxyResolver = new HttpMetadataResolver({
+        timeoutMs: 500,
+        failureCooldownMs: 0,
+        maxResponseBytes: 512,
+        lookupFn,
+      });
+
+      const resolved = await proxyResolver.resolve({ host: 'seller.example', port: 6882 });
+      expect(resolved?.peerId).toBe(metadata.peerId);
+      expect(proxyHits).toEqual([{
+        url: 'http://198.51.100.20:6882/metadata',
+        host: 'seller.example:6882',
+        auth: 'Basic dGVzdDp0ZXN0',
+      }]);
+
+      // (b) Blocked literals and DNS-rebound targets are rejected BEFORE contacting the proxy.
+      expect(await proxyResolver.resolve({ host: '169.254.169.254', port: 80 })).toBeNull();
+      expect(await proxyResolver.resolve({ host: 'rebind.attacker.example', port: 6882 })).toBeNull();
+      expect(proxyHits).toHaveLength(1);
+
+      // (c) Redirects and oversized bodies returned via the proxy remain rejected fail-closed.
+      proxyMode = 'redirect';
+      expect(await proxyResolver.resolve({ host: 'seller.example', port: 6882 })).toBeNull();
+      proxyMode = 'oversized';
+      expect(await proxyResolver.resolve({ host: 'seller.example', port: 6882 })).toBeNull();
+
+      // (d) Explicit proxyUrl honors NO_PROXY bypasses for matching hosts.
+      (globalThis as Record<symbol, unknown>)[dispatcherKey] = prevDispatcher;
+      proxyMode = 'ok';
+      proxyHits.length = 0;
+      const bypassResolver = new HttpMetadataResolver({
+        timeoutMs: 500,
+        failureCooldownMs: 0,
+        allowPrivateAddresses: true,
+        proxyUrl: `http://127.0.0.1:${proxyPort}`,
+        noProxy: '127.0.0.1,.bypass.example',
+        lookupFn: async () => [{ address: '127.0.0.1', family: 4 }],
+      });
+      const bypassed = await bypassResolver.resolve({ host: 'direct.bypass.example', port: directPort });
+      expect(bypassed?.peerId).toBe(metadata.peerId);
+      expect(proxyHits).toHaveLength(0);
+    } finally {
+      (globalThis as Record<symbol, unknown>)[dispatcherKey] = prevDispatcher;
+      await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
+      await new Promise<void>((resolve) => directServer.close(() => resolve()));
+    }
+  });
+
   it('defeats 0-TTL DNS rebinding with a single atomic lookup per request', async () => {
     let lookupCalls = 0;
     const dialedIps: string[] = [];

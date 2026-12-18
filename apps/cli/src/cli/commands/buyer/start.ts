@@ -9,12 +9,11 @@ import { getGlobalOptions } from '../types.js'
 import pkg from '../../../../package.json' with { type: 'json' }
 import { watchForUpdates } from '../../../update/watch.js'
 import { loadConfig } from '../../../config/loader.js'
-import { buildBuyerBootstrapEntries } from '../../../config/buyer-network.js'
+import { buildBuyerBootstrapNodes, computeBuyerDiscoveryScope } from '../../../config/buyer-network.js'
 import { networkNodeOptions } from '../../../config/network.js'
 import { DEFAULT_BUYER_MAX_VIDEO_DOWNLOAD_BYTES, DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS } from '../../../config/defaults.js'
 import { AntseedNode, DepositRelayClient, DepositsClient, getInstance, peerRelaysSweeps, resolveChainConfig } from '@antseed/node'
 import type { Identity, NodePaymentsConfig } from '@antseed/node'
-import { parseBootstrapList, toBootstrapConfig } from '@antseed/node/discovery'
 import { setupShutdownHandler } from '../../shutdown.js'
 import { walletPassphraseForStart } from '../../wallet-passphrase.js'
 import { loadRouterPlugin, loadVerifierPlugin, buildPluginConfig, getPackageVersions } from '../../../plugins/loader.js'
@@ -311,8 +310,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
       }
 
       const seederInfo = await getLocalSeederInfo(globalOpts.dataDir)
-      const allBootstrapEntries = buildBuyerBootstrapEntries(config.network?.bootstrapNodes, seederInfo?.dhtPort, config.network?.noOfficialBootstrap)
-      const bootstrapNodes = toBootstrapConfig(parseBootstrapList(allBootstrapEntries))
+      const bootstrapNodes = buildBuyerBootstrapNodes(config.network, seederInfo?.dhtPort)
 
       const nodeSpinner = ora('Connecting to P2P network...').start()
 
@@ -591,6 +589,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
         pinnedPeerId,
         dataDir: globalOpts.dataDir,
         configPath: globalOpts.config,
+        discoveryScope: computeBuyerDiscoveryScope(config.network),
         routingPreferences: effectiveBuyerConfig.routingPreferences,
         minPeerReputation: effectiveBuyerConfig.minPeerReputation,
         maxPricing: effectiveBuyerConfig.maxPricing.defaults,

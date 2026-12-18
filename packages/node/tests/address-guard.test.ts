@@ -95,6 +95,11 @@ describe('address-guard primitives', () => {
       '2002:a9fe:a9fe::',
       '2001:0:0:0:0:0:80ff:fffe',
       '64:ff9b::169.254.169.254',
+      '64:ff9b:1::1',
+      '64:ff9b:1::10.0.0.1',
+      '64:ff9b:1::8.8.8.8',
+      '[64:ff9b:1::8.8.8.8]',
+      '64:ff9b:1:ffff::1',
       '0x7f000001',
       '127.1',
       '0177.0.0.1',
@@ -140,6 +145,21 @@ describe('address-guard primitives', () => {
         { address: '169.254.169.254', family: 4 },
       ]),
     ).rejects.toThrow(BlockedAddressError);
+
+    await expect(
+      assertPublicDialAddress('nat64-local.attacker.example', async () => [
+        { address: '64:ff9b:1::8.8.8.8', family: 6 },
+      ]),
+    ).rejects.toThrow(BlockedAddressError);
+
+    // Explicit opt-in still permits RFC 8215 local-use NAT64 endpoints.
+    const optedIn = new AntseedNode({ role: 'buyer', allowPrivateAddresses: true });
+    const allowedPeer = optedIn['_lookupResultToPeerInfo']({
+      host: '64:ff9b:1::8.8.8.8',
+      port: 6882,
+      metadata: buildMetadata({ publicAddress: '[64:ff9b:1::8.8.8.8]:6882' }),
+    });
+    expect(allowedPeer.publicAddress).toBe('[64:ff9b:1::8.8.8.8]:6882');
 
     await expect(
       assertPublicDialAddress('dual.attacker.example', async () => [
@@ -662,6 +682,66 @@ describe('SSRF address guard integration', () => {
     expect(dialedEndpoints).toEqual([
       { host: 'split-horizon.seller.example', port: 6882 },
       { host: '34.134.97.133', port: 6882 },
+    ]);
+
+    // Two refreshed callers joining while an old fallback is connecting must rejoin one shared replacement dial.
+    activeConn = undefined;
+    dialedEndpoints.length = 0;
+    onOpened.mockClear();
+    let releaseDeadFallback: (() => void) | undefined;
+    let releaseReplacementBlocked: (() => void) | undefined;
+    const rotatingManager = {
+      getConnection: vi.fn(() => activeConn),
+      registerPeerEndpoint: vi.fn((_peerId: PeerId, endpoint: { host: string; port: number }) => {
+        lastRegistered = endpoint;
+        dialedEndpoints.push(endpoint);
+      }),
+      createConnection: vi.fn((config: { remotePeerId: PeerId; isInitiator: boolean }) => {
+        const conn = new PeerConnection(config);
+        conn.on('error', () => {});
+        activeConn = conn;
+        if (lastRegistered?.host === 'split-horizon.seller.example') {
+          if (dialedEndpoints.length === 1) {
+            queueMicrotask(() => conn.fail(new BlockedAddressError('blocked initial advertised')));
+          } else {
+            releaseReplacementBlocked = () => {
+              conn.fail(new BlockedAddressError('blocked replacement advertised'));
+            };
+          }
+        } else if (lastRegistered?.host === '34.134.97.10') {
+          releaseDeadFallback = () => conn.fail(new Error('old fallback unreachable'));
+        } else {
+          queueMicrotask(() => conn.setState(ConnectionState.Open));
+        }
+        return conn;
+      }),
+    } as unknown as ConnectionManager;
+
+    const staleFallbackPeer: PeerInfo = { ...peer, discoveryAddress: '34.134.97.10:6882' };
+    const refreshedFallbackPeer: PeerInfo = { ...peer, discoveryAddress: '34.134.97.200:6882' };
+    const originalPending = getOrOpenOutboundConnection(rotatingManager, staleFallbackPeer, caps, onOpened);
+    while (!releaseDeadFallback) {
+      await Promise.resolve();
+    }
+    const refreshedA = getOrOpenOutboundConnection(rotatingManager, refreshedFallbackPeer, caps, onOpened);
+    const refreshedB = getOrOpenOutboundConnection(rotatingManager, refreshedFallbackPeer, caps, onOpened);
+    releaseDeadFallback();
+
+    await expect(originalPending).rejects.toThrow(/old fallback unreachable/);
+    while (!releaseReplacementBlocked) {
+      await Promise.resolve();
+    }
+    releaseReplacementBlocked();
+
+    const [connA, connB] = await Promise.all([refreshedA, refreshedB]);
+    expect(connA.state).toBe(ConnectionState.Open);
+    expect(connB).toBe(connA);
+    expect(onOpened).toHaveBeenCalledTimes(1);
+    expect(dialedEndpoints).toEqual([
+      { host: 'split-horizon.seller.example', port: 6882 },
+      { host: '34.134.97.10', port: 6882 },
+      { host: 'split-horizon.seller.example', port: 6882 },
+      { host: '34.134.97.200', port: 6882 },
     ]);
 
     // Fallback still runs through the exact same guard: a private discoveryAddress is refused.
