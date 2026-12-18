@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Website: the homepage hero leads with the agent skill. Its first tab, open by default, shows the line to paste into a coding agent, "Set me up with Antseed using antseed.com/skill.md", with a copy button and a link to the skill. Desktop app and Set Up Gateway follow as the second and third tabs.
+
 ## 2026-12-17 — CLI 0.1.283, Node 0.2.206
 
 ### Packages

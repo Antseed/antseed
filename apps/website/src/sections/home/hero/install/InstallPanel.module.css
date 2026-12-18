@@ -43,6 +43,9 @@
 .command { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: #000; font: inherit;
   padding: 0; border: 0; border-radius: 0; background: none; }
 :global(:root[data-theme='dark']) .command { color: var(--cmd); }
+/* the skill's line wraps where the row is narrow, so it reads whole; the row grows with it */
+.row.lineRow { height: auto; min-height: 48px; padding-block: 6px; }
+.command.wrap { white-space: normal; overflow-wrap: anywhere; line-height: 18px; }
 :where(.copy) { all: unset; }
 .copy { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 6px; background: rgba(255, 255, 255, .08); cursor: pointer; }
 .copy img { display: block; filter: brightness(0) opacity(.62); }   /* a white icon, darkened on the light row */
@@ -127,4 +130,10 @@
   .install { width: 420px; }
   .tabs { width: auto; }
   .tabs button { flex: 1; }
+}
+/* the three tabs' full labels need a bar about 312px wide: narrower phones get the short ones */
+.tabShort { display: none; }
+@media (max-width: 419px) {
+  .tabLong { display: none; }
+  .tabShort { display: inline; }
 }
