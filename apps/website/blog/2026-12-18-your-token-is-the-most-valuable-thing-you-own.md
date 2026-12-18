@@ -46,7 +46,7 @@ A big exchange listing used to be the scoreboard. Get listed and you could say y
 
 We gave priority to exchanges that asked for no payment at all or asked only for a modest marketing fee, preferably payable in cash or USDC rather than in ANTS. That was one of the main factors in choosing the exchanges where ANTS trades today.
 
-[@coinbase](https://x.com/coinbase) ([https://www.coinbase.com/issuers/listing](https://www.coinbase.com/issuers/listing)) is a useful example of the no-fee approach: it charges issuers no application or listing fee and doesn’t require a paid marketing campaign.
+[@coinbase](https://x.com/coinbase) ([https://www.coinbase.com/issuers/listing](https://www.coinbase.com/issuers/listing)) is a useful example of the no-fee approach: it charges no application or listing fee and doesn’t require a paid marketing campaign.
 
 We’re not against paying an exchange. If a particular listing matters to your users, or a campaign reaches people who are likely to use your product, it can be worth paying for. Some of the larger token-denominated marketing proposals we’ve seen came from exchanges serving Asian markets. Our concern in those conversations was the size of the commitment: would the campaign bring enough lasting value to justify the number of tokens being requested? We’d ask the same question of any partner, anywhere.
 
