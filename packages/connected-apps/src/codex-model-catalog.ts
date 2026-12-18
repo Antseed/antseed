@@ -110,12 +110,24 @@ export function codexModelCatalogOwner(configPath: string): 'none' | 'ours' | 't
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return 'none';
     return 'theirs';
   }
+  return matchesCatalogRecord(configPath, content) ? 'ours' : 'theirs';
+}
+
+function matchesCatalogRecord(configPath: string, content: string): boolean {
   try {
     const record = JSON.parse(readFileSync(catalogOwnershipPath(configPath), 'utf8')) as { sha256?: unknown };
-    return record.sha256 === sha256Hex(content) ? 'ours' : 'theirs';
+    return record.sha256 === sha256Hex(content);
   } catch {
-    return 'theirs';
+    return false;
   }
+}
+
+// The ownership record covers the exact bytes parsed here, including after a rollback.
+export function ownedCodexCatalogWindows(configPath: string): Record<string, { contextWindow: number }> | undefined {
+  const content = readFileSync(catalogPath(configPath), 'utf8');
+  if (!matchesCatalogRecord(configPath, content)) return undefined;
+  const { models } = JSON.parse(content) as { models: Array<{ slug: string; context_window: number }> };
+  return Object.fromEntries(models.map((model) => [model.slug, { contextWindow: model.context_window }]));
 }
 
 /**
