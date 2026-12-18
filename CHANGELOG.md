@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Website: the October funding post opens with a dated update line that gives the $5.7M total from the December announcement and links to it, so readers and search answers quoting the older post see the current total.
+
 ## 2026-12-17 — CLI 0.1.283, Node 0.2.206
 
 ### Packages
