@@ -6,6 +6,7 @@ import { Wallet, sha256, type Signer } from 'ethers';
 import {
   INTRO_AUTH_MAX_SKEW_MS,
   MSG_SIGNING_DOMAIN,
+  NonceReplayGuard,
   buildConnectionAuthPayload,
   buildConnectionAuthPayloadV2,
   buildSdpAuthPayload,
@@ -33,6 +34,10 @@ async function sha256Hex(data: string): Promise<string> {
   return sha256(encoded).slice(2).toLowerCase();
 }
 
+async function signAuthPayload(signer: Signer, payload: string): Promise<string> {
+  return (await signer.signMessage(MSG_SIGNING_DOMAIN + payload)).slice(2).toLowerCase();
+}
+
 export function signerFromPrivateKey(privateKeyHex: string): Wallet {
   const key = privateKeyHex.startsWith('0x') ? privateKeyHex : `0x${privateKeyHex}`;
   return new Wallet(key);
@@ -49,14 +54,16 @@ export async function buildHelloEnvelope(
   const peerId = await peerIdOf(signer);
   const ts = Date.now();
   const nonce = randomNonceHex();
-  if (capabilities !== undefined) {
-    const payload = buildConnectionAuthPayloadV2('hello', peerId, ts, nonce, capabilities, null);
-    const sig = (await signer.signMessage(MSG_SIGNING_DOMAIN + payload)).slice(2).toLowerCase();
-    return { peerId, ts, nonce, sig, v: 2 };
-  }
-  const payload = buildConnectionAuthPayload('hello', peerId, ts, nonce);
-  const sig = (await signer.signMessage(MSG_SIGNING_DOMAIN + payload)).slice(2).toLowerCase();
-  return { peerId, ts, nonce, sig };
+  const payload = capabilities !== undefined
+    ? buildConnectionAuthPayloadV2('hello', peerId, ts, nonce, capabilities, null)
+    : buildConnectionAuthPayload('hello', peerId, ts, nonce);
+  const envelope: ConnectionAuthEnvelope = {
+    peerId,
+    ts,
+    nonce,
+    sig: await signAuthPayload(signer, payload),
+  };
+  return capabilities !== undefined ? { ...envelope, v: 2 } : envelope;
 }
 
 export async function buildSdpAuthEnvelope(
@@ -68,42 +75,12 @@ export async function buildSdpAuthEnvelope(
   const peerId = await peerIdOf(signer);
   const nonce = randomNonceHex();
   const payload = buildSdpAuthPayload(peerId, nowMs, nonce, descriptionType, await sha256Hex(sdp));
-  const sig = (await signer.signMessage(MSG_SIGNING_DOMAIN + payload)).slice(2).toLowerCase();
-  return { peerId, ts: nowMs, nonce, sig };
+  return { peerId, ts: nowMs, nonce, sig: await signAuthPayload(signer, payload) };
 }
 
-export class SdpNonceReplayGuard {
-  private readonly seen = new Map<string, number>();
-
-  constructor(
-    private readonly ttlMs = INTRO_AUTH_MAX_SKEW_MS * 2,
-    private readonly maxEntries = 1_024,
-  ) {}
-
-  has(peerId: PeerId, nonce: string, nowMs = Date.now()): boolean {
-    const expiresAt = this.seen.get(`${peerId}:${nonce}`);
-    return expiresAt !== undefined && expiresAt > nowMs;
-  }
-
-  checkAndRemember(peerId: PeerId, nonce: string, nowMs = Date.now()): boolean {
-    for (const [key, expiresAt] of this.seen) {
-      if (expiresAt <= nowMs) this.seen.delete(key);
-    }
-    const key = `${peerId}:${nonce}`;
-    const existingExpiry = this.seen.get(key);
-    if (existingExpiry !== undefined && existingExpiry > nowMs) {
-      return false;
-    }
-    this.seen.set(key, nowMs + this.ttlMs);
-    if (this.seen.size > this.maxEntries) {
-      const overflow = this.seen.size - this.maxEntries;
-      let removed = 0;
-      for (const oldestKey of this.seen.keys()) {
-        this.seen.delete(oldestKey);
-        if (++removed >= overflow) break;
-      }
-    }
-    return true;
+export class SdpNonceReplayGuard extends NonceReplayGuard {
+  constructor(ttlMs = INTRO_AUTH_MAX_SKEW_MS * 2, maxEntries = 1_024) {
+    super(ttlMs, maxEntries);
   }
 }
 

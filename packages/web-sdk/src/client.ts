@@ -27,10 +27,12 @@ import {
   type StoredChannel,
 } from '@antseed/buyer-core';
 import {
+  CONNECTION_CAPABILITY_SIGNED_SDP_V1,
   MessageType,
   mergeProviderAnnouncements,
   toPeerId,
   verifyAndDecodeMetadata,
+  verifyAndDecodeMetadataBytes,
   type CloseChannelResultPayload,
   type PeerMetadata,
   type PeerId,
@@ -143,6 +145,12 @@ interface SessionWiring {
   conn: SellerConnection;
   proxyMux: ProxyMux;
   verificationMux: VerificationMux;
+  authenticatedSdp: boolean;
+}
+
+interface PendingSession {
+  promise: Promise<SessionWiring>;
+  enforcedSignedSdp: boolean;
 }
 
 export class AntseedWebClient {
@@ -154,7 +162,8 @@ export class AntseedWebClient {
   private readonly handler: BuyerRequestHandler;
   readonly negotiator: BuyerPaymentNegotiator;
   private readonly sessions = new Map<PeerId, SessionWiring>();
-  private readonly sessionPromises = new Map<PeerId, Promise<SessionWiring>>();
+  private readonly sessionPromises = new Map<PeerId, PendingSession>();
+  private readonly signedSdpPeers = new Set<PeerId>();
   private readonly sdpReplayGuard = new SdpNonceReplayGuard();
   private closed = false;
 
@@ -321,12 +330,16 @@ export class AntseedWebClient {
     if (!res.ok) throw new Error(`relay /sellers failed: ${res.status}`);
     const raw = (await res.json()) as {
       peers?: PeerMetadata[];
+      rawMetadata?: Record<string, string>;
       static?: { peerId: string; host: string; port: number }[];
       updatedAt?: string;
     } | null;
     const body = raw && typeof raw === 'object' ? raw : {};
     const rawPeers = Array.isArray(body.peers) ? body.peers : [];
     const rawStatic = Array.isArray(body.static) ? body.static : [];
+    const rawMetadataMap = body.rawMetadata && typeof body.rawMetadata === 'object' && !Array.isArray(body.rawMetadata)
+      ? body.rawMetadata
+      : null;
     let useDiscoveredPeers = rawPeers.length > 0;
     if (useDiscoveredPeers) {
       const updatedAt = Date.parse(body.updatedAt ?? '');
@@ -346,13 +359,27 @@ export class AntseedWebClient {
       const maxAnnouncementAgeMs = this.options.maxAnnouncementAgeMs ?? DEFAULT_MAX_ANNOUNCEMENT_AGE_MS;
       const maxFutureSkewMs = this.options.maxFutureSkewMs ?? DEFAULT_MAX_FUTURE_SKEW_MS;
       for (const metadata of rawPeers) {
-        // Verify each seller's secp256k1 signature and decode canonical signed bytes
-        // so a malicious relay cannot forge pricing, peerIds, or unsigned fields.
-        const verified = verifyAndDecodeMetadata(metadata);
+        const peerKey = typeof metadata?.peerId === 'string' ? metadata.peerId.toLowerCase() : null;
+        const rawEntry = peerKey && rawMetadataMap && Object.prototype.hasOwnProperty.call(rawMetadataMap, peerKey)
+          ? rawMetadataMap[peerKey]
+          : undefined;
+        let verified: PeerMetadata | null;
+        if (rawEntry !== undefined) {
+          // Verify exact signed wire bytes directly so browser locale never drops valid sellers.
+          const rawBytes = typeof rawEntry === 'string' ? decodeBase64(rawEntry) : null;
+          verified = rawBytes ? verifyAndDecodeMetadataBytes(rawBytes) : null;
+          if (verified && verified.peerId !== peerKey) verified = null;
+        } else {
+          // Backward compatibility for relays that have not yet shipped rawMetadata.
+          verified = verifyAndDecodeMetadata(metadata);
+        }
         if (!verified) continue;
         // Bound the signed timestamp itself so a relay cannot replay stale metadata with a forged updatedAt.
         const ageMs = now - verified.timestamp;
         if (ageMs > maxAnnouncementAgeMs || ageMs < -maxFutureSkewMs) continue;
+        if (verified.capabilities?.includes(CONNECTION_CAPABILITY_SIGNED_SDP_V1)) {
+          this.signedSdpPeers.add(verified.peerId);
+        }
         const peer = sellerSummaryFromMetadata(verified);
         byId.set(peer.peerId, peer);
       }
@@ -379,29 +406,56 @@ export class AntseedWebClient {
   /** @internal */
   async requireSession(peerId: PeerId, sellerCapabilities?: string[]): Promise<SessionWiring> {
     this.assertOpen();
+    if (sellerCapabilities?.includes(CONNECTION_CAPABILITY_SIGNED_SDP_V1)) {
+      this.signedSdpPeers.add(peerId);
+    }
+    const effectiveCapabilities = this.signedSdpPeers.has(peerId)
+      ? Array.from(new Set([...(sellerCapabilities ?? []), CONNECTION_CAPABILITY_SIGNED_SDP_V1]))
+      : sellerCapabilities;
+    const needSignedSdp = this.requiresSignedSdp(effectiveCapabilities);
+
     const existing = this.sessions.get(peerId);
     if (existing) {
-      if (existing.conn.isOpen) return existing;
-      // Close a lingering (e.g. mid-connect) session before overwriting it.
+      if (existing.conn.isOpen && (!needSignedSdp || existing.authenticatedSdp)) {
+        return existing;
+      }
+      // Tear down stale sessions or unsigned legacy sessions when a stricter policy applies.
       existing.conn.close();
       this.dropSession(peerId);
     }
 
     const pending = this.sessionPromises.get(peerId);
-    if (pending) return pending;
+    if (pending && (!needSignedSdp || pending.enforcedSignedSdp)) {
+      return pending.promise;
+    }
 
-    const opening = this.openSession(peerId, sellerCapabilities);
-    this.sessionPromises.set(peerId, opening);
+    let entry!: PendingSession;
+    const opening = this.openSession(peerId, effectiveCapabilities, needSignedSdp, () => entry);
+    entry = { promise: opening, enforcedSignedSdp: needSignedSdp };
+    this.sessionPromises.set(peerId, entry);
     try {
       return await opening;
     } finally {
-      if (this.sessionPromises.get(peerId) === opening) {
+      if (this.sessionPromises.get(peerId) === entry) {
         this.sessionPromises.delete(peerId);
       }
     }
   }
 
-  private async openSession(peerId: PeerId, sellerCapabilities?: string[]): Promise<SessionWiring> {
+  private requiresSignedSdp(sellerCapabilities?: string[]): boolean {
+    return (
+      this.options.connection?.requireSecureTransport === true
+      || (sellerCapabilities?.includes(CONNECTION_CAPABILITY_SIGNED_SDP_V1) ?? false)
+      || (this.options.connection?.requireSignedSdp ?? true)
+    );
+  }
+
+  private async openSession(
+    peerId: PeerId,
+    sellerCapabilities: string[] | undefined,
+    enforcedSignedSdp: boolean,
+    getEntry: () => PendingSession,
+  ): Promise<SessionWiring> {
     const bridgeUrl = `${this.options.relayUrl.replace(/\/$/, '').replace(/^http/, 'ws')}/bridge/${peerId}`;
     const conn = await SellerConnection.connect(bridgeUrl, this.identity.wallet, this.env, {
       ...this.options.connection,
@@ -412,6 +466,20 @@ export class AntseedWebClient {
     if (this.closed) {
       conn.close();
       throw new Error('AntseedWebClient is closed');
+    }
+    const authenticatedSdp = typeof conn.authenticatedSdp === 'boolean'
+      ? conn.authenticatedSdp
+      : enforcedSignedSdp;
+    // Never let a superseded legacy handshake clobber a stricter in-flight or live session.
+    const currentPending = this.sessionPromises.get(peerId);
+    if (currentPending !== getEntry()) {
+      conn.close();
+      if (currentPending) return currentPending.promise;
+      const live = this.sessions.get(peerId);
+      if (live?.conn.isOpen && (!this.signedSdpPeers.has(peerId) || live.authenticatedSdp)) {
+        return live;
+      }
+      throw new Error('session superseded by stricter transport policy');
     }
     const proxyMux = new ProxyMux(conn, { uploadThresholdBytes: BROWSER_UPLOAD_THRESHOLD_BYTES });
     const verificationMux = new VerificationMux(conn);
@@ -426,9 +494,10 @@ export class AntseedWebClient {
         void proxyMux.handleFrame(frame).catch((error: unknown) => this.failSession(peerId, error));
       }
     };
-    conn.onClose = () => this.dropSession(peerId);
-
-    const wiring: SessionWiring = { conn, proxyMux, verificationMux };
+    const wiring: SessionWiring = { conn, proxyMux, verificationMux, authenticatedSdp };
+    conn.onClose = () => {
+      if (this.sessions.get(peerId) === wiring) this.dropSession(peerId);
+    };
     this.sessions.set(peerId, wiring);
     return wiring;
   }
@@ -653,4 +722,18 @@ function resolveWallet(options: ClientOptions): BuyerSigner {
     ?? (options.privateKey ? signerFromPrivateKey(options.privateKey) : null);
   if (!wallet) throw new Error('provide privateKey or wallet');
   return wallet;
+}
+
+function decodeBase64(b64: string): Uint8Array | null {
+  if (b64.length === 0 || b64.length > 512 * 1024) return null;
+  try {
+    const binary = atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
 }

@@ -23,7 +23,7 @@ import {
   buildSdpAuthEnvelope,
   verifySdpAuthEnvelope,
 } from './identity.js';
-import { SignalingSocket, type WebSocketCtor } from './signaling.js';
+import { SignalingSocket, type SignalingMessage, type WebSocketCtor } from './signaling.js';
 
 export interface RtcEnvironment {
   RTCPeerConnection: typeof RTCPeerConnection;
@@ -79,6 +79,16 @@ const DEFAULT_CAPABILITIES = [
   CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
   CONNECTION_CAPABILITY_SIGNED_SDP_V1,
 ];
+const BRIDGE_URL_PEER_ID_REGEX = /(?:^|\/)bridge\/([0-9a-fA-F]{40})\/?$/;
+
+function extractPeerIdFromBridgeUrl(relayBridgeUrl: string): PeerId | null {
+  try {
+    const match = BRIDGE_URL_PEER_ID_REGEX.exec(new URL(relayBridgeUrl).pathname);
+    return match?.[1] ? toPeerId(match[1].toLowerCase()) : null;
+  } catch {
+    return null;
+  }
+}
 
 type StateListener = (state: ConnectionState) => void;
 
@@ -89,6 +99,7 @@ export class SellerConnection {
   private missedPongs = 0;
   private awaitingPong = false;
   private _state: ConnectionState = ConnectionState.Connecting;
+  private _authenticatedSdp = false;
   private stateListeners = new Set<StateListener>();
 
   /** Set by the session wiring; receives every non-keepalive inbound frame. */
@@ -114,9 +125,14 @@ export class SellerConnection {
       options.requireSecureTransport === true
       || sellerAdvertisesSignedSdp
       || (options.requireSignedSdp ?? true);
-    const expectedSellerPeerId = options.sellerPeerId !== undefined
+    const explicitSellerPeerId = options.sellerPeerId !== undefined
       ? toPeerId(options.sellerPeerId.toLowerCase())
       : null;
+    const bridgeUrlPeerId = extractPeerIdFromBridgeUrl(relayBridgeUrl);
+    if (explicitSellerPeerId && bridgeUrlPeerId && explicitSellerPeerId !== bridgeUrlPeerId) {
+      throw new Error('sellerPeerId does not match bridge URL peerId');
+    }
+    const expectedSellerPeerId = explicitSellerPeerId ?? bridgeUrlPeerId;
     if (requireSignedSdp && !expectedSellerPeerId) {
       throw new Error('sellerPeerId is required to verify signed SDP');
     }
@@ -127,7 +143,11 @@ export class SellerConnection {
 
     let conn: SellerConnection | null = null;
     try {
-      const hello = await buildHelloEnvelope(signer, capabilities);
+      // Explicit legacy mode (!requireSignedSdp) sends a v1 hello so v1-only sellers can verify it;
+      // secure mode binds capabilities into a v2 hello and never downgrades on failure.
+      const hello = requireSignedSdp
+        ? await buildHelloEnvelope(signer, capabilities)
+        : await buildHelloEnvelope(signer);
       signaling.sendHello({
         type: 'hello',
         auth: hello,
@@ -172,6 +192,44 @@ export class SellerConnection {
         }
         signaling.sendSignal({ type: 'candidate', ...msg });
       };
+      const applyRemoteSdp = async (msg: Extract<SignalingMessage, { type: 'sdp' }>): Promise<void> => {
+        if (typeof msg.sdp !== 'string' || typeof msg.descriptionType !== 'string') {
+          failConnect(new Error('malformed sdp signaling message'));
+          return;
+        }
+        if (msg.descriptionType !== 'answer' && msg.descriptionType !== 'pranswer') {
+          failConnect(new Error(`unexpected sdp descriptionType: ${msg.descriptionType}`));
+          return;
+        }
+        if (msg.auth !== undefined) {
+          if (!expectedSellerPeerId) {
+            failConnect(new Error('sellerPeerId is required to verify signed SDP'));
+            return;
+          }
+          const verified = await verifySdpAuthEnvelope({
+            auth: msg.auth,
+            expectedPeerId: expectedSellerPeerId,
+            descriptionType: msg.descriptionType,
+            sdp: msg.sdp,
+            replayGuard,
+          });
+          if (isSignalingDone()) return;
+          if (!verified.ok) {
+            failConnect(new Error(`SDP signature from ${expectedSellerPeerId} rejected: ${verified.reason}`));
+            return;
+          }
+          verifiedRemoteSdp = true;
+          activeConn._authenticatedSdp = true;
+        } else if (requireSignedSdp) {
+          failConnect(new Error(`Seller ${expectedSellerPeerId ?? 'unknown'} sent unsigned SDP`));
+          return;
+        }
+        await pc.setRemoteDescription({
+          type: msg.descriptionType,
+          sdp: msg.sdp,
+        });
+      };
+
       // Serialize application: the answer and trickled candidates can arrive in
       // one WebSocket frame, and addIceCandidate before setRemoteDescription
       // settles throws InvalidStateError.
@@ -187,42 +245,8 @@ export class SellerConnection {
               failConnect(new Error(reason));
               return;
             }
-            if (msg.type === 'sdp') {
-              if (typeof msg.sdp !== 'string' || typeof msg.descriptionType !== 'string') {
-                failConnect(new Error('malformed sdp signaling message'));
-                return;
-              }
-              if (msg.descriptionType !== 'answer' && msg.descriptionType !== 'pranswer') {
-                failConnect(new Error(`unexpected sdp descriptionType: ${msg.descriptionType}`));
-                return;
-              }
-              if (msg.auth !== undefined) {
-                if (!expectedSellerPeerId) {
-                  failConnect(new Error('sellerPeerId is required to verify signed SDP'));
-                  return;
-                }
-                const verified = await verifySdpAuthEnvelope({
-                  auth: msg.auth,
-                  expectedPeerId: expectedSellerPeerId,
-                  descriptionType: msg.descriptionType,
-                  sdp: msg.sdp,
-                  replayGuard,
-                });
-                if (isSignalingDone()) return;
-                if (!verified.ok) {
-                  failConnect(new Error(`SDP signature from ${expectedSellerPeerId} rejected: ${verified.reason}`));
-                  return;
-                }
-                verifiedRemoteSdp = true;
-              } else if (requireSignedSdp) {
-                failConnect(new Error(`Seller ${expectedSellerPeerId ?? 'unknown'} sent unsigned SDP`));
-                return;
-              }
-              await pc.setRemoteDescription({
-                type: msg.descriptionType as RTCSdpType,
-                sdp: msg.sdp,
-              });
-            } else if (msg.type === 'candidate') {
+            if (msg.type === 'sdp') return applyRemoteSdp(msg);
+            if (msg.type === 'candidate') {
               if (typeof msg.candidate !== 'string' || typeof msg.mid !== 'string') {
                 failConnect(new Error('malformed candidate signaling message'));
                 return;
@@ -333,6 +357,11 @@ export class SellerConnection {
 
   get state(): ConnectionState {
     return this._state;
+  }
+
+  /** Whether the seller's SDP answer passed cryptographic signature verification. */
+  get authenticatedSdp(): boolean {
+    return this._authenticatedSdp;
   }
 
   on(event: 'stateChange', listener: StateListener): this {

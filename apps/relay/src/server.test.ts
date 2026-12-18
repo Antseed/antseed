@@ -148,6 +148,28 @@ describe('RelayServer bridge', () => {
 
     expect(cache.isReady(1)).toBe(true);
   });
+
+  it('includes rawMetadata in snapshots only for fresh peers with cached signed bytes', () => {
+    const cache = new SellerCache({
+      dht: false,
+      pollIntervalMs: 60_000,
+      staticSellers: [],
+    });
+    const peerA = 'aa'.repeat(20);
+    const peerB = 'bb'.repeat(20);
+    const internals = cache as unknown as {
+      discovered: Map<string, unknown>;
+      discoveredRaw: Map<string, string>;
+    };
+    internals.discovered.set(peerA, { peerId: peerA, publicAddress: '1.2.3.4:6882', timestamp: Date.now() });
+    internals.discoveredRaw.set(peerA, Buffer.from('signed-bytes').toString('base64'));
+    internals.discovered.set(peerB, { peerId: peerB, publicAddress: '1.2.3.5:6882', timestamp: Date.now() - 3 * 60 * 60_000 });
+    internals.discoveredRaw.set(peerB, Buffer.from('stale-bytes').toString('base64'));
+
+    const snap = cache.snapshot();
+    expect(snap.peers.map((p) => p.peerId)).toEqual([peerA]);
+    expect(snap.rawMetadata).toEqual({ [peerA]: Buffer.from('signed-bytes').toString('base64') });
+  });
 });
 
 describe('relay production admission controls', () => {

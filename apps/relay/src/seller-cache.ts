@@ -91,6 +91,7 @@ export function parseStaticSellers(raw: string): StaticSeller[] {
 
 export class SellerCache {
   private discovered = new Map<string, PeerMetadata>();
+  private discoveredRaw = new Map<string, string>();
   private updatedAt: string = new Date(0).toISOString();
   private warmupTimer: ReturnType<typeof setTimeout> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -130,13 +131,33 @@ export class SellerCache {
     return { ...parsed, trusted: false };
   }
 
-  snapshot(): { peers: PeerMetadata[]; static: StaticSeller[]; updatedAt: string } {
+  snapshot(): {
+    peers: PeerMetadata[];
+    rawMetadata?: Record<string, string>;
+    static: StaticSeller[];
+    updatedAt: string;
+  } {
     const now = Date.now();
-    const peers = [...this.discovered.values()].filter((p) => {
+    const peers: PeerMetadata[] = [];
+    const rawMetadata: Record<string, string> = {};
+    let hasRaw = false;
+    for (const p of this.discovered.values()) {
       const ts = typeof p.timestamp === 'number' ? p.timestamp : 0;
-      return ts === 0 || now - ts < PEER_STALE_MS;
-    });
-    return { peers, static: this.config.staticSellers, updatedAt: this.updatedAt };
+      if (ts !== 0 && now - ts >= PEER_STALE_MS) continue;
+      peers.push(p);
+      const id = p.peerId.toLowerCase();
+      const raw = this.discoveredRaw.get(id);
+      if (raw) {
+        rawMetadata[id] = raw;
+        hasRaw = true;
+      }
+    }
+    return {
+      peers,
+      ...(hasRaw ? { rawMetadata } : {}),
+      static: this.config.staticSellers,
+      updatedAt: this.updatedAt,
+    };
   }
 
   /** Whether this instance has a usable, sufficiently fresh seller view. */
@@ -168,10 +189,16 @@ export class SellerCache {
       });
       const results = await peerLookup.findAllExhaustive();
       const next = new Map<string, PeerMetadata>();
+      const nextRaw = new Map<string, string>();
       for (const result of results) {
-        next.set(result.metadata.peerId.toLowerCase(), result.metadata);
+        const id = result.metadata.peerId.toLowerCase();
+        next.set(id, result.metadata);
+        if (result.signedMetadataBytes) {
+          nextRaw.set(id, Buffer.from(result.signedMetadataBytes).toString('base64'));
+        }
       }
       this.discovered = next;
+      this.discoveredRaw = nextRaw;
       this.updatedAt = new Date().toISOString();
       console.log(`[relay] discovery poll complete — ${next.size} peers`);
     } finally {

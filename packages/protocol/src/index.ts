@@ -28,11 +28,13 @@ export { METADATA_VERSION } from './signatures.js';
 export {
   decodeMetadata,
   encodeMetadataForSigning,
+  findVerifiedMetadataBody,
   getMetadataCodec,
   metadataVersionIntroducing,
   negotiateMetadataVersion,
   SERVED_METADATA_VERSIONS,
   verifyAndDecodeMetadata,
+  verifyAndDecodeMetadataBytes,
   verifyMetadataSignature,
   type MetadataEncodeOptions,
   type MetadataVersionCodec,
