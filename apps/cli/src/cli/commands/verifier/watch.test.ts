@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { Command } from 'commander'
-import { NEXT_EPOCH_GRACE_SECONDS, nextWatchTickDelayMs, parseWatchInterval, registerVerifierWatchCommand, resolveWatchAuditor, runWatchLoop, unlockWatchKeystore, watchKeystoreToUnlock, watchStepArgs, watchSteps, type WatchStep } from './watch.js'
+import type { AntseedConfig } from '../../../config/types.js'
+import { NEXT_EPOCH_GRACE_SECONDS, configuredWatchSteps, nextWatchTickDelayMs, parseWatchInterval, registerVerifierWatchCommand, resolveWatchAuditor, runWatchLoop, unlockWatchKeystore, watchKeystoreToUnlock, watchStepArgs, watchSteps, type WatchStep } from './watch.js'
 
 const GLOBALS = { config: '/cfg/config.json', dataDir: '/data', verbose: false }
 
@@ -9,7 +10,7 @@ test('watch runs then submits every tick, keeps going after a failed step, and s
   const controller = new AbortController()
   const steps: string[] = []
   const sleeps: number[] = []
-  const codes: Record<WatchStep, number[]> = { run: [1, 0, 0], submit: [0, 1, 0], duties: [] }
+  const codes: Record<WatchStep, number[]> = { run: [1, 0, 0], submit: [0, 1, 0], duties: [], tee: [] }
   const logs: string[] = []
   const { ticks } = await runWatchLoop({
     intervalMs: 600_000,
@@ -63,7 +64,7 @@ test('watch --once reports a failed submit, so the command exits non-zero', asyn
 
 test('a continuous watch reports only the last tick\'s failures', async () => {
   const controller = new AbortController()
-  const codes: Record<WatchStep, number[]> = { run: [0, 0], submit: [1, 0], duties: [] }
+  const codes: Record<WatchStep, number[]> = { run: [0, 0], submit: [1, 0], duties: [], tee: [] }
   const { ticks, failed } = await runWatchLoop({
     intervalMs: 60_000,
     once: false,
@@ -252,4 +253,33 @@ test('a submitting watch starts each tick with the V2 duties only when V2 is con
   assert.deepEqual(watchSteps({}, false), ['run', 'submit'])
   assert.deepEqual(watchSteps({}, true), ['duties', 'run', 'submit'])
   assert.deepEqual(watchSteps({ submit: false }, true), ['run'])
+})
+
+test('a submitting watch ends each tick with the TEE attestations only when their module is configured', () => {
+  assert.deepEqual(watchSteps({}, true, true), ['duties', 'run', 'submit', 'tee'])
+  assert.deepEqual(watchSteps({ submit: false }, true, true), ['run'], 'nothing is signed with --no-submit')
+  const address = (digit: string) => `0x${digit.repeat(40)}`
+  const core = {
+    auditorRegistryAddress: address('1'), verificationRegistryAddress: address('2'), verificationRewardsAddress: address('3'), kbfAuditsV2Address: address('4'),
+  }
+  const steps = (crypto: Record<string, string>) => configuredWatchSteps({}, (
+    { payments: { crypto: { chainId: 'base-local', rpcUrl: 'http://127.0.0.1:1', ...crypto } } } as unknown as AntseedConfig
+  ))
+  assert.deepEqual(steps({}), ['run', 'submit'])
+  assert.deepEqual(steps(core), ['duties', 'run', 'submit'], 'a deployment without the TEE module')
+  assert.deepEqual(steps({ ...core, teeAttestationAuditsAddress: address('5') }), ['duties', 'run', 'submit', 'tee'])
+})
+
+test('a TEE module without its core is reported, and watch goes on without either', (t) => {
+  const warn = t.mock.method(console, 'warn', () => undefined)
+  const config = { payments: { crypto: { chainId: 'base-local', rpcUrl: 'http://127.0.0.1:1', teeAttestationAuditsAddress: `0x${'5'.repeat(40)}` } } }
+  assert.deepEqual(configuredWatchSteps({}, config as unknown as AntseedConfig), ['run', 'submit'])
+  assert.match(String(warn.mock.calls[0]?.arguments[0]), /verifier duties and tee are off: .*partly configured; missing auditorRegistryAddress/)
+})
+
+test('the TEE step is `tee attest --all` with the signing options and nothing else', () => {
+  assert.deepEqual(watchStepArgs('tee', GLOBALS, {
+    interval: '10', keystore: '~/ks', rpcUrl: 'http://rpc', skipVersionCheck: true, publishIpfs: false, auditor: '0xabc',
+  }), ['--data-dir', '/data', '--config', '/cfg/config.json', 'verifier', 'tee', 'attest', '--all', '--keystore', '~/ks', '--rpc-url', 'http://rpc'])
+  assert.deepEqual(watchStepArgs('tee', { ...GLOBALS, verbose: true }, { interval: '10' }).slice(-5), ['--verbose', 'verifier', 'tee', 'attest', '--all'])
 })

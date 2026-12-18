@@ -34,6 +34,8 @@ The DIFF cut applies to your points after the SAME bonus, so 6 SAME services and
 
 **UNDETERMINED** costs no points. From one auditor it changes nothing. Once two auditors report it for a service, it replaces that service's SAME, so you lose the 2% for it, and it never lifts a DIFF. It usually means your service returned errors, timed out or sent empty answers during the audit. If your answers to the questions match, the on-chain result is SAME, whatever the other tests found ([how a verdict is formed](/docs/verify/audits#one-audit)).
 
+**Full TEE** raises your points and your buyers' points by 25%, once two auditors have confirmed your attestation. Partial TEE is recorded without a bonus. It can only help: losing an attestation ends the bonus and costs nothing else. A DIFF cuts it like the rest of your points, and turns it off only where the contract owner lets KBF revoke bonuses. You don't need to ask for it: auditors check sellers that advertise a TEE, so [run your node in one](/docs/provide/tee) and stay reachable. An attestation counts for the epoch it was confirmed in and the next one, and auditors confirm it again after that.
+
 A DIFF never affects your USDC: you are still paid for what you served. These are the contracts' default settings, and the contract owner can change them. The effects on points and the overall trust score apply once the points adjustment is switched on. The contracts are [not on Base mainnet yet](/docs/contracts#verification-contracts).
 
 ## Check your results

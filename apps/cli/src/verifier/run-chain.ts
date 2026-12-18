@@ -56,7 +56,7 @@ export async function v2Payouts(suite: Pick<VerificationV2Suite, 'auditorRegistr
 }
 
 /** `auditor`'s payout address at `epoch`; an auditor without one is its own. */
-async function payoutOf(suite: Pick<VerificationV2Suite, 'auditorRegistry'>, epoch: bigint, auditor: string): Promise<string> {
+export async function payoutOf(suite: Pick<VerificationV2Suite, 'auditorRegistry'>, epoch: bigint, auditor: string): Promise<string> {
   const payout = await suite.auditorRegistry.payoutOfAt(auditor, epoch)
   return getAddress(payout === ZeroAddress ? auditor : payout)
 }

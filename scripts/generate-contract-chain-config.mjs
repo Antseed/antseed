@@ -205,6 +205,8 @@ export const contractFields = {
   verificationRegistry: 'verificationRegistryAddress',
   verificationRewards: 'verificationRewardsAddress',
   kbfAuditsV2: 'kbfAuditsV2Address',
+  // TEE attestation audits (M006), on top of M005.
+  teeAttestationAudits: 'teeAttestationAuditsAddress',
 };
 
 async function readDeployment(network, root = deploymentsRoot) {

@@ -1,0 +1,80 @@
+# M006 — TEE attestation audits
+
+Adds one module to the V2 verification core that M005 deployed. It needs M005 and changes nothing M005
+set up: KBF, the rewards, the points policy and the emissions gate stay as they are.
+
+| Nonce | Contract | Constructor |
+|---|---|---|
+| N | `AntseedTeeAttestationAudits` | `(auditorRegistry, verificationRegistry, identityRegistry, owner)` |
+
+Auditors with `ROLE_TEE_ATTESTATION` check a seller's attestation off chain and report the level it
+proves. Once two payout addresses agree on the level and the image, the level is confirmed until the
+next epoch ends:
+
+- **Partial TEE (`NODE`):** a badge, no bonus.
+- **Full TEE (`FULL_STACK`):** +25% points for the seller and its buyers.
+
+The module is bonus-only. Its slot has both cap floors at 10,000 and may not revoke bonuses, so a TEE
+report never cuts anybody's points. It earns no auditor credits.
+
+N is `TEE_DEPLOYMENT_NONCE`: the next nonce of `VERIFICATION_OWNER` when M006 first runs, and the same N
+on every later run. That wallet must own the verification registry, and the auditor registry too when
+`TEE_AUDITORS` is set.
+
+## Running it
+
+Use the deployment runner, not a bare `forge script`:
+
+```bash
+pnpm contracts:deploy -- M006 --network base-mainnet --fork-test   # rehearsal on a Base fork after M001 and M005
+pnpm contracts:deploy -- M006 --network base-mainnet --dry-run     # writes the plan to review
+pnpm contracts:deploy -- M006 --network base-mainnet --broadcast --signer verificationOwner=<spec>
+```
+
+The runner (`scripts/deployments/m006.mjs`) reads the auditor registry and the verification registry from `current.json`, so it
+refuses to start before M005 is recorded. At its first run it pins N, the owner, the baseline addresses,
+the settings below and the auditor registry's `revocationNonce` in a checkpoint. A later run that asks for other
+values is refused. It compares the deployed code with the local build and checks the wiring and the owner.
+The deployment counts as active once the module holds slot 1 and every `TEE_AUDITORS` address has the TEE
+role. The runner then writes the history record `006-tee-attestation`, adds `teeAttestationAudits` to
+`current.json` and regenerates the node's contract addresses.
+
+Once the history record exists, the runner never wires again and checks only what can never change.
+
+## What the script wires
+
+In the same broadcast, from `VERIFICATION_OWNER`:
+
+1. **The module in slot 1**, when the slot is empty.
+2. **The TEE role** for each address in `TEE_AUDITORS` that does not have it. The role is added to the
+   roles the auditor has, so a KBF auditor stays one.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TEE_SLOT_ENABLED` | `true` | `false` records attestations without a bonus |
+| `TEE_SLOT_MAX_SELLER_BONUS_BPS`, `TEE_SLOT_MAX_BUYER_BONUS_BPS` | 2,500 | Ceilings on the bonus |
+| `TEE_SLOT_MIN_SELLER_CAP_BPS`, `TEE_SLOT_MIN_BUYER_CAP_BPS` | 10,000 | Only 10,000 is accepted: the slot never cuts |
+| `TEE_SLOT_CAN_REVOKE_BONUSES` | `false` | Only `false` is accepted |
+| `TEE_AUDITORS` | none | Comma-separated auditor addresses |
+| `TEE_BOOTSTRAP_REVOCATION_NONCE` | 0 | Roles are granted only while the auditor registry's `revocationNonce` is this. The runner sets it to the value it found at the first run |
+
+## Re-runs
+
+A re-run resumes with the original N: a module that is already deployed is not deployed again, a slot the
+owner changed is kept, and after any role was revoked no role is granted, so a revoked auditor stays
+revoked. Refused before anything is sent:
+
+- a nonce within the 64 after an earlier M006 deployment from the same owner;
+- a new deployment while slot 1 already holds a module;
+- a nonce the owner has already used for something else.
+
+## Manual owner steps
+
+- **Auditors:** `auditorRegistry.setAuditorRoles(auditor, roles | ROLE_TEE_ATTESTATION)` for anybody not in
+  `TEE_AUDITORS`. It sets the whole mask, so include the roles the auditor already has.
+- **Points:** the bonus applies to settlements once the V2 points policy is active (M005's manual step 3).
+- **Pause:** `verificationRegistry.setModuleEnabled(1, false)`. Live attestations give their bonus again
+  when it is re-enabled.
+
+On a local Anvil chain, `script/DeployLocalFull.s.sol`'s `deployTeeAttestation()` adds the module to
+M005's contracts from `AUDITOR_REGISTRY`, `VERIFICATION_REGISTRY` and `IDENTITY_REGISTRY`.

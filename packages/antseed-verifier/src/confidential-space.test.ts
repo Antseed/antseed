@@ -140,7 +140,7 @@ describe('seller node on Confidential Space', () => {
     payload.submods.container.image_digest = built
     const token = await sign(payload)
     const [node] = await run(token, verifyToken, nodeTeeCapability, BINDING, { imageBuild: record, images: [] })
-    expect(node).toMatchObject({ ok: true, detail: expect.stringMatching(/Antseed TEE seller image built 2026-11-07 from 2a3bd77, bound to this connection/) })
+    expect(node).toMatchObject({ ok: true, detail: expect.stringMatching(/Antseed TEE seller image built 2026-11-07 from 2a3bd77 \(sha256:[0-9a-f]{64}\), bound to this connection/) })
     // Without the record, or with a record that does not verify, the image is not approved.
     expect((await run(token, verifyToken, nodeTeeCapability, BINDING, { images: [] }))[0]).toMatchObject({ ok: false, detail: expect.stringMatching(/not an approved Antseed TEE seller image$/) })
     const broken = { ...record, dsseEnvelope: { ...record.dsseEnvelope, signatures: [] } }
@@ -155,7 +155,7 @@ describe('seller node on Confidential Space', () => {
     const { iss: _i, aud: _a, ...payload } = claims()
     const out = await run(await sign(payload), verifyToken)
     expect(out).toEqual([
-      expect.objectContaining({ claim: claimId(NODE_TEE_CAP_ID), ok: true, detail: expect.stringMatching(/Google Confidential Space .*image 0\.0\.0-test, bound to this connection/) }),
+      expect.objectContaining({ claim: claimId(NODE_TEE_CAP_ID), ok: true, detail: expect.stringMatching(/Google Confidential Space .*image 0\.0\.0-test \(sha256:[0-9a-f]{64}\), bound to this connection/) }),
       { claim: claimId(NODE_UPSTREAMS_CLAIM), ok: true, detail: 'https://api.venice.ai' },
     ])
   })

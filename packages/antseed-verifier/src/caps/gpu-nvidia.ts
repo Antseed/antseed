@@ -2,6 +2,7 @@ import type { JWTVerifyGetKey } from 'jose'
 import type { ClaimResult } from '../antseed-node-types.js'
 import type { Capability, CapabilityCollectInput, CapabilityVerifyInput } from '../capability.js'
 import { claimId } from '../shared.js'
+import { GPU_CAP_ID } from '../claim-ids.js'
 import { collectJsonFieldViaHttp } from '../collect/http.js'
 import { decodeTeeTdxEvidence, PROVIDER_TEE_CAP_ID } from './tee-tdx.js'
 import { getReportDataScheme } from '../report-data.js'
@@ -28,7 +29,7 @@ import {
  * through an injectable GpuVerifyFn (see below) so an offline verifier can replace it.
  */
 
-export const GPU_CAP_ID = 'seller-provider-gpu-cc'
+export { GPU_CAP_ID } from '../claim-ids.js'
 
 /** Mode switch: 'nras' (default, verify via NRAS) or 'local' (offline; not implemented). */
 const GPU_MODE_ENV = 'ANTSEED_VERIFIER_GPU_MODE'
@@ -87,8 +88,10 @@ export function makeNrasGpuVerify(opts: NrasOptions = {}): GpuVerifyFn {
     try {
       response = await (opts.submit ?? defaultNrasSubmit)(nrasUrl, request)
     } catch (err) {
-      // NRAS unreachable or 5xx — transient, not an attestation verdict.
-      return { ok: false, transient: true, detail: `NRAS request failed: ${msg(err)}` }
+      const detail = msg(err)
+      // HTTP 4xx other than 429 (e.g. 400 malformed/invalid GPU evidence) is deterministic, not an outage.
+      const clientRejection = /^NRAS returned HTTP 4\d\d\b/.test(detail) && !/^NRAS returned HTTP 429\b/.test(detail)
+      return { ok: false, ...(clientRejection ? {} : { transient: true }), detail: `NRAS request failed: ${detail}` }
     }
 
     let getKey = opts.getKey

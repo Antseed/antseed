@@ -17,6 +17,7 @@ import { AntseedSellerPools } from "../sellers/AntseedSellerPools.sol";
 import { AntseedSellerRegistry } from "../sellers/AntseedSellerRegistry.sol";
 import { AntseedVerificationRegistry } from "../verification/AntseedVerificationRegistry.sol";
 import { AntseedVerificationRewards } from "../verification/AntseedVerificationRewards.sol";
+import { AntseedTeeAttestationAudits } from "../verification/modules/AntseedTeeAttestationAudits.sol";
 import {
     WashTradingDevelopmentBlockhashStore,
     WashTradingDevelopmentVerifier
@@ -72,6 +73,8 @@ contract DeployLocalFull is Script {
     bytes32 public constant SELLER_POOLS_MINTER_ID = keccak256("antseed.emissions.seller-pools.v1");
     bytes32 public constant USAGE_MINTER_ID = keccak256("antseed.emissions.usage.v1");
     bytes32 public constant DEVELOPMENT_PROGRAM_VKEY = keccak256("antseed.local.wash-trading.vkey");
+    /// @dev The TEE attestation module's slot, as in M006.
+    uint8 internal constant TEE_SLOT = 1;
     uint256 internal constant ANVIL_ACCOUNT_0_KEY = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
     address internal constant ANVIL_ACCOUNT_8 = 0x23618e81E3f5cdF7f54C3d65f7FBc0aBf5B21E8f;
     address internal constant ANVIL_ACCOUNT_9 = 0xa0Ee7A142d267C1f36714E4a8F75612F20a79720;
@@ -323,6 +326,53 @@ contract DeployLocalFull is Script {
             _v1VerificationPolicies(pointsPolicyRegistry, policyV1, address(verificationRegistry)).length == 0,
             "V1 verification points policy still registered"
         );
+    }
+
+    /**
+     * @notice What M006 does (script/migrations/M006TeeAttestation), for a local chain that already has M005's
+     *         contracts; not part of run(). Deploys the TEE attestation module and puts it in slot 1 with the
+     *         same bonus-only guardrails. A slot 1 that already holds a module is left as it is.
+     *
+     * Env: DEPLOYER_PRIVATE_KEY (optional), AUDITOR_REGISTRY, VERIFICATION_REGISTRY, IDENTITY_REGISTRY.
+     */
+    function deployTeeAttestation() external returns (AntseedTeeAttestationAudits) {
+        return deployTeeAttestationWith(
+            vm.envOr("DEPLOYER_PRIVATE_KEY", ANVIL_ACCOUNT_0_KEY),
+            vm.envAddress("AUDITOR_REGISTRY"),
+            vm.envAddress("VERIFICATION_REGISTRY"),
+            vm.envAddress("IDENTITY_REGISTRY")
+        );
+    }
+
+    /// @notice `deployTeeAttestation()` with its settings passed in.
+    function deployTeeAttestationWith(
+        uint256 deployerKey,
+        address auditorRegistry,
+        address verificationRegistry_,
+        address identityRegistry
+    ) public returns (AntseedTeeAttestationAudits tee) {
+        require(block.chainid == 31337, "DeployLocalFull: local Anvil (31337) only");
+        AntseedVerificationRegistry verificationRegistry = AntseedVerificationRegistry(verificationRegistry_);
+        address deployer = vm.addr(deployerKey);
+        require(verificationRegistry.owner() == deployer, "deployer must own the V2 verification registry");
+        address held = verificationRegistry.moduleSlot(TEE_SLOT).module;
+        if (held != address(0)) return AntseedTeeAttestationAudits(held);
+        vm.startBroadcast(deployerKey);
+        tee = new AntseedTeeAttestationAudits(auditorRegistry, verificationRegistry_, identityRegistry, deployer);
+        verificationRegistry.setModule(
+            TEE_SLOT,
+            address(tee),
+            AntseedVerificationRegistry.ModuleGuardrails({
+                enabled: true,
+                minSellerCapBps: 10_000,
+                minBuyerCapBps: 10_000,
+                maxSellerBonusBps: 2_500,
+                maxBuyerBonusBps: 2_500,
+                canRevokeBonuses: false
+            })
+        );
+        vm.stopBroadcast();
+        console.log("TeeAttestationAudits:    ", address(tee));
     }
 
     /// @notice The registered V1 verification points policies: `named`, and any other policy but `v2`

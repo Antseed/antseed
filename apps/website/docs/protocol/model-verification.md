@@ -140,9 +140,13 @@ seller audit ──► evidence on IPFS ──► AntseedKbfAuditsV2 ◄── s
                           live verdicts  │            │  credits
                                          ▼            ▼
       buyers, points ◄── AntseedVerificationRegistry  AntseedVerificationRewards ──► auditors
+                                         ▲
+                       live attestations │
+                                         │
+        TEE checks ──► AntseedTeeAttestationAudits
 ```
 
-Four contracts share the work:
+Four contracts share the work, and a fifth adds TEE attestations:
 
 | Contract | What it does |
 |---|---|
@@ -150,10 +154,11 @@ Four contracts share the work:
 | `AntseedVerificationRegistry` | Combines the verification methods into one multiplier for the seller's points and one for its buyers', and applies them |
 | `AntseedVerificationRewards` | Pays auditors from the verification share of ANTS emissions |
 | `AntseedKbfAuditsV2` | Takes the KBF audits, counts the reports and holds the verdicts |
+| `AntseedTeeAttestationAudits` | Takes the TEE reports and holds each seller's confirmed level. Optional |
 
 A verification method is a *module*: its own contract, which holds its own verdicts. KBF is the
-first. The registry has 16 slots for modules, so a later method takes a free slot without
-replacing the others.
+first, and TEE attestations are the second. The registry has 16 slots for modules, so a later
+method takes a free slot without replacing the others.
 
 :::note Not on Base mainnet yet
 The built-in configuration lists no Base mainnet addresses for these contracts yet. On a chain
@@ -189,6 +194,31 @@ the contracts are deployed with. See [Contract addresses](/docs/contracts#verifi
   address.
 
 The owner can clear a wrong result. Reports made before the clear stop counting.
+
+### TEE attestations
+
+`AntseedTeeAttestationAudits` records which sellers proved that they run in a
+[TEE](/docs/provide/tee). An auditor with the TEE role checks the seller's attestation through its
+own buyer and reports the level it proves:
+
+| Level | On-chain | Bonus for the seller's and its buyers' points |
+|---|---|---|
+| Partial TEE | `NODE` | none, it is only recorded |
+| Full TEE | `FULL_STACK` | +25% |
+
+- **Two auditors confirm it.** A level counts once reports from two payout addresses name the same
+  level and the same image in the same epoch (`quorum`, 2 by default).
+- **It can only add points.** The registry lets this module give a bonus and nothing else. A missing,
+  failed or expired attestation costs nothing.
+- **It expires on its own.** An attestation counts for the epoch it was confirmed in and the next one,
+  so it has to be confirmed again. It also stops counting when the seller's agent changes owner.
+- **Auditors can take it back.** When two of them report that the seller no longer proves a TEE
+  (`NONE`), the attestation ends at once.
+- **No self-reports, no credits.** Auditors can't report on sellers that they or their payout address
+  own, and TEE reports earn no auditor credits.
+
+The contract has its own migration, `M006`, and needs the other four. A deployment without it works
+the same, without this bonus.
 
 ### Epochs
 
@@ -255,11 +285,13 @@ counts the seller's live SAME and DIFF services:
 - DIFF services cost **4% × (DIFF count)²** of the points after that bonus: −4% for one, −16%
   for two, −36% for three, −64% for four, and all points from five on.
 - UNDETERMINED services count for neither.
+- A confirmed Full TEE adds **25%**, on top of the SAME bonus.
 
 So a seller with 6 SAME services and no DIFF earns 112% of its points, and one with 6 SAME
-and 1 DIFF earns 96% of that, about 107.5%. If the owner lets KBF's slot revoke bonuses
-(`canRevokeBonuses`, off by default), a DIFF turns off every module's bonus instead, and that
-seller earns 96%. Its buyers' points get the same multiplier. A verdict applies from the next
+and 1 DIFF earns 96% of that, about 107.5%. With Full TEE as well, the first earns 137% and the
+second 96% of that, about 131.5%. If the owner lets KBF's slot revoke bonuses (`canRevokeBonuses`,
+off by default), a DIFF turns off every module's bonus instead, the TEE bonus too, and that seller
+earns 96%. Its buyers' points get the same multiplier. A verdict applies from the next
 settlement after it is recorded and until it expires or is replaced. Points already recorded do
 not change. See [Reward policies](/docs/reward-policies#verification-policy) for how this policy
 fits with the others.

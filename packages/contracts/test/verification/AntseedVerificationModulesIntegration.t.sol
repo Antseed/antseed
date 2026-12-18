@@ -12,6 +12,7 @@ import { AntseedStaking } from "../../staking/AntseedStaking.sol";
 import { AntseedAuditorRegistry } from "../../verification/AntseedAuditorRegistry.sol";
 import { AntseedVerificationRegistry } from "../../verification/AntseedVerificationRegistry.sol";
 import { AntseedKbfAuditsV2 } from "../../verification/modules/AntseedKbfAuditsV2.sol";
+import { AntseedTeeAttestationAudits } from "../../verification/modules/AntseedTeeAttestationAudits.sol";
 import { MockERC8004Registry } from "../mocks/MockERC8004Registry.sol";
 import { MockUSDC } from "../mocks/MockUSDC.sol";
 import { MockVerificationModule } from "../mocks/MockVerificationModule.sol";
@@ -25,12 +26,14 @@ contract CleanWashTradingStatus is IAntseedWashTradingStatus {
 }
 
 /// @notice The four V2 contracts (auditor registry, verification registry, rewards and KBF) together,
-///         read through the points policy registry the way usage accounting reads them. Slot 7 holds a
-///         mock module that stands in for a later verification method.
+///         read through the points policy registry the way usage accounting reads them, and TEE attestation
+///         audits in slot 1 beside them. Slot 7 holds a mock module that stands in for a later
+///         verification method.
 contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
     uint256 private constant NOW_EPOCH = 10;
     uint256 private constant AGENT = 7;
     uint8 private constant KBF_SLOT = 0;
+    uint8 private constant TEE_SLOT = 1;
     uint8 private constant MOCK_SLOT = 7;
     bytes32 private constant KBF_MODEL = keccak256("example-kbf-model");
     uint256 private constant RAW = 1_000_000;
@@ -48,6 +51,7 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
     address private sellerOwner = address(0x0A11);
     address private buyer = address(0xC1);
     address[2] private kbfAuditors = [address(0xCBF0), address(0xCBF1)];
+    address[2] private teeAuditors = [address(0x7EE0), address(0x7EE1)];
 
     function setUp() public {
         _deployStack();
@@ -119,6 +123,33 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         }
     }
 
+    /// @dev Puts a TEE module in slot 1 with the guardrails M006 gives it, and its auditors on the auditor registry.
+    function _installTee() private returns (AntseedTeeAttestationAudits tee) {
+        tee = new AntseedTeeAttestationAudits(
+            address(registry), address(verificationRegistry), address(identity), address(this)
+        );
+        AntseedVerificationRegistry.ModuleGuardrails memory g;
+        g.enabled = true;
+        g.minSellerCapBps = 10_000;
+        g.minBuyerCapBps = 10_000;
+        g.maxSellerBonusBps = 2_500;
+        g.maxBuyerBonusBps = 2_500;
+        verificationRegistry.setModule(TEE_SLOT, address(tee), g);
+        for (uint256 i; i < teeAuditors.length; ++i) {
+            _addAuditor(teeAuditors[i], registry.ROLE_TEE_ATTESTATION());
+        }
+    }
+
+    /// @dev Both TEE auditors report `level`; NONE revokes.
+    function _teeAudit(AntseedTeeAttestationAudits tee, AntseedTeeAttestationAudits.TeeLevel level) private {
+        uint256 round = tee.currentRound(AGENT);
+        bytes32 image = level == AntseedTeeAttestationAudits.TeeLevel.NONE ? bytes32(0) : keccak256("example-image");
+        for (uint256 i; i < teeAuditors.length; ++i) {
+            vm.prank(teeAuditors[i]);
+            tee.submitTeeAttestation(NOW_EPOCH, round, AGENT, sellerOwner, level, image, keccak256("evidence"));
+        }
+    }
+
     function test_unauditedSellerSettlesRaw() public view {
         _assertSettles(BPS, "no verdict");
     }
@@ -171,6 +202,63 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         _kbfAudit(bytes32(uint256(1)), SAME);
         _kbfAudit(bytes32(uint256(2)), UNDETERMINED);
         _assertSettles(12_700, "both bonuses stand");
+    }
+
+    /// @dev KBF (slot 0) and TEE attestation (slot 1) on one registry: bonuses add up, a KBF DIFF still
+    ///      cuts as its slot allows, and nothing the TEE slot says ever lowers points.
+    function test_kbfAndTeeTogether() public {
+        AntseedTeeAttestationAudits tee = _installTee();
+        _teeAudit(tee, AntseedTeeAttestationAudits.TeeLevel.FULL_STACK);
+        _assertSettles(12_500, "Full TEE alone, +25%");
+        _kbfAudit(bytes32(uint256(1)), SAME);
+        _assertSettles(12_700, "Full TEE +25%, KBF SAME +2%");
+
+        // A DIFF cuts 4%. KBF's slot decides whether it also cancels every bonus, the TEE one included.
+        _kbfAudit(bytes32(uint256(2)), DIFF);
+        _assertSettles(9_600, "the DIFF cuts and KBF may revoke bonuses");
+        _setKbfSlot(false);
+        _assertSettles(12_192, "96% cap times KBF's +2% and the TEE +25%");
+
+        // A TEE revocation takes the bonus away and nothing more.
+        _teeAudit(tee, AntseedTeeAttestationAudits.TeeLevel.NONE);
+        _assertSettles(9_792, "KBF's cut and its +2% are left");
+        _kbfAudit(bytes32(uint256(2)), SAME);
+        _assertSettles(10_400, "two SAMEs, no TEE");
+    }
+
+    /// @dev Partial TEE is a badge: it settles like an unattested seller, also after its revocation.
+    function test_partialTeeSettlesRaw() public {
+        AntseedTeeAttestationAudits tee = _installTee();
+        _teeAudit(tee, AntseedTeeAttestationAudits.TeeLevel.NODE);
+        assertTrue(tee.isTeeVerified(AGENT));
+        _assertSettles(BPS, "a badge, no bonus");
+        _teeAudit(tee, AntseedTeeAttestationAudits.TeeLevel.NONE);
+        assertFalse(tee.isTeeVerified(AGENT));
+        _assertSettles(BPS, "revoking never cuts");
+    }
+
+    /// @dev Even a module that asks for a full cut and a fault changes nothing from slot 1.
+    function test_teeSlotCannotCutBesideKbf() public {
+        _installTee();
+        MockVerificationModule hostile = new MockVerificationModule();
+        hostile.setLive(0, 0, 0, 1);
+        verificationRegistry.setModule(TEE_SLOT, address(hostile), _guardrailsOf(TEE_SLOT));
+        _kbfAudit(bytes32(uint256(1)), SAME);
+        _assertSettles(10_200, "KBF's bonus stands, no cut");
+        (,, bool fault) = verificationRegistry.agentMultipliers(AGENT);
+        assertFalse(fault);
+    }
+
+    function _guardrailsOf(uint8 slot) private view returns (AntseedVerificationRegistry.ModuleGuardrails memory g) {
+        AntseedVerificationRegistry.ModuleSlot memory s = verificationRegistry.moduleSlot(slot);
+        g = AntseedVerificationRegistry.ModuleGuardrails({
+            enabled: s.enabled,
+            minSellerCapBps: s.minSellerCapBps,
+            minBuyerCapBps: s.minBuyerCapBps,
+            maxSellerBonusBps: s.maxSellerBonusBps,
+            maxBuyerBonusBps: s.maxBuyerBonusBps,
+            canRevokeBonuses: s.canRevokeBonuses
+        });
     }
 
     function test_brokenModuleNeverBlocksTheOthers() public {

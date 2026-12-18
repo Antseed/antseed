@@ -69,6 +69,39 @@ describe('recognized-usage deployment configuration', () => {
     });
   });
 
+  const TEE = '0x0000000000000000000000000000000000000a05';
+
+  it('adds the optional TEE module to the V2 addresses only when it is set', () => {
+    const config = resolveChainConfig({ chainId: 'base-local', ...V2_FIELDS, teeAttestationAuditsAddress: TEE });
+    expect(verificationV2Addresses(config)).toEqual({
+      auditorRegistry: V2_FIELDS.auditorRegistryAddress,
+      verificationRegistry: V2_FIELDS.verificationRegistryAddress,
+      verificationRewards: V2_FIELDS.verificationRewardsAddress,
+      kbfAuditsV2: V2_FIELDS.kbfAuditsV2Address,
+      teeAttestationAudits: TEE,
+    });
+    expect(verificationV2Addresses(resolveChainConfig({ chainId: 'base-local', ...V2_FIELDS }))).not.toHaveProperty('teeAttestationAudits');
+  });
+
+  it('refuses the TEE module without the core it plugs into', () => {
+    const config = resolveChainConfig({ chainId: 'base-local', teeAttestationAuditsAddress: TEE });
+    expect(() => verificationV2Addresses(config)).toThrow(/partly configured; missing auditorRegistryAddress/);
+  });
+
+  it('a TEE override joins the default core; a core override drops the default TEE module', () => {
+    const local = CHAIN_CONFIGS['base-local'];
+    const other = '0x0000000000000000000000000000000000000b05';
+    CHAIN_CONFIGS['base-local'] = { ...local, ...V2_FIELDS, teeAttestationAuditsAddress: TEE, verificationV2DeployBlock: 7 };
+    try {
+      expect(resolveChainConfig({ chainId: 'base-local' }).teeAttestationAuditsAddress).toBe(TEE);
+      expect(resolveChainConfig({ chainId: 'base-local', teeAttestationAuditsAddress: other }))
+        .toMatchObject({ ...V2_FIELDS, teeAttestationAuditsAddress: other, verificationV2DeployBlock: 7 });
+      expect(resolveChainConfig({ chainId: 'base-local', ...V2_FIELDS }).teeAttestationAuditsAddress).toBeUndefined();
+    } finally {
+      CHAIN_CONFIGS['base-local'] = local;
+    }
+  });
+
   it('refuses a partial V2 set and names what is missing', () => {
     const config = resolveChainConfig({ chainId: 'base-local', kbfAuditsV2Address: V2_FIELDS.kbfAuditsV2Address });
     expect(() => verificationV2Addresses(config))

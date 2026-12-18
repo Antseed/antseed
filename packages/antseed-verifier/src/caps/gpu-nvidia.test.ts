@@ -171,13 +171,18 @@ describe('makeNrasGpuVerify (injected submit + getKey)', () => {
     expect(submitted!.evidence_list).toEqual(evidence.evidence_list)
   })
 
-  it('marks a NRAS submit failure as transient', async () => {
+  it('marks a NRAS submit failure as transient, except deterministic 4xx client rejections', async () => {
     const evidence = new TextEncoder().encode(JSON.stringify({ arch: 'HOPPER', evidence_list: [{ evidence: 'e', certificate: 'c' }] }))
-    const submit = async () => { throw new Error('ECONNREFUSED') }
-    const r = await makeNrasGpuVerify({ submit, getKey })(evidence, NONCE)
-    expect(r.ok).toBe(false)
-    expect(r.transient).toBe(true)
-    expect(r.detail).toMatch(/NRAS request failed/)
+    for (const err of ['ECONNREFUSED', 'NRAS returned HTTP 503', 'NRAS returned HTTP 429']) {
+      const r = await makeNrasGpuVerify({ submit: async () => { throw new Error(err) }, getKey })(evidence, NONCE)
+      expect(r.ok).toBe(false)
+      expect(r.transient).toBe(true)
+      expect(r.detail).toMatch(/NRAS request failed/)
+    }
+    const rejected = await makeNrasGpuVerify({ submit: async () => { throw new Error('NRAS returned HTTP 400') }, getKey })(evidence, NONCE)
+    expect(rejected.ok).toBe(false)
+    expect(rejected.transient).toBeUndefined()
+    expect(rejected.detail).toMatch(/NRAS request failed: NRAS returned HTTP 400/)
   })
 
   it('fails closed on malformed GPU evidence before any submit', async () => {

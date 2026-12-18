@@ -109,7 +109,7 @@ describe('TDX cap verify (seller-node-tee-genuine)', () => {
     const r = await run(nodeTeeCapability, async () => ({ status: 'UpToDate', td: td() }))
     expect(r).toMatchObject({ claim: CLAIM, ok: true })
     expect(r.detail).toMatch(/genuine Intel TDX quote/)
-    expect(r.detail).toMatch(/Antseed TEE seller image 0\.0\.0-test on dstack test, bound to this connection/)
+    expect(r.detail).toMatch(/Antseed TEE seller image 0\.0\.0-test \(sha256:[0-9a-f]{64}\) on dstack test, bound to this connection/)
   })
 
   it('reports the upstreams of a passing seller node', async () => {
