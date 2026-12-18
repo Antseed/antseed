@@ -226,6 +226,10 @@ for (const writer of WRITERS) {
       await writer.select(dir, C.id);
       const extra = { id: 'model-d', label: 'Model D' };
       assert.deepEqual(writeConfigPatch(patch, target([A, B], { unlistedModels: [C, extra] })), { modelIds: [A.id, B.id, C.id], defaulted: [] });
+      // Even if nothing is listed, a selected model still served by the gateway is usable.
+      const retained = writeConfigPatch(patch, target([], { unlistedModels: [C, extra] }));
+      assert.deepEqual(retained.modelIds, [C.id]);
+      assert.equal(retained.needsModelRetry, undefined);
       removeConfigPatch(patch);
     });
   });
@@ -243,7 +247,8 @@ for (const writer of LISTING_WRITERS) {
       // Without the flag, an empty list still reads as one that didn't load.
       writeConfigPatch(patch, { origin: 'http://localhost:8379', apiKey: KEY, models: [] });
       assert.deepEqual(await writer.listed(dir), [A.id, B.id]);
-      writeConfigPatch(patch, target([]));
+      const empty = writeConfigPatch(patch, target([]));
+      assert.equal(empty.needsModelRetry, configPatchNeedsModelList(patch) ? true : undefined);
       assert.deepEqual(await writer.listed(dir), []);
       // The models come back.
       writeConfigPatch(patch, target([A]));
@@ -259,7 +264,9 @@ for (const writer of LISTING_WRITERS) {
       const patch = writer.patch(dir);
       const unread = { ...target([]), modelsLoaded: false };
       // A first connect while the list can't be read: nothing saved, so the tool has nothing to pick.
-      assert.equal(writeConfigPatch(patch, unread).savedModelsKept, false);
+      const first = writeConfigPatch(patch, unread);
+      assert.equal(first.savedModelsKept, false);
+      assert.equal(first.needsModelRetry, configPatchNeedsModelList(patch) ? true : undefined);
       assert.deepEqual(await writer.listed(dir), []);
       // Once the list loads it is written, and a later failed read keeps it.
       assert.equal(writeConfigPatch(patch, target([A, B])).savedModelsKept, undefined);
@@ -285,10 +292,9 @@ for (const writer of WRITERS.filter((candidate) => ['goose', 'Hermes'].includes(
     await withDir(async (dir) => {
       const patch = writer.patch(dir);
       assert.equal(writeConfigPatch(patch, { ...target([]), modelsLoaded: false }).savedModelsKept, false);
-      const raw = await readFile(patch.configPath, 'utf8');
       if (writer.name === 'Hermes') {
         // No models listed and discovery not switched off: Hermes asks the gateway.
-        const provider = (parse(raw) as Record<string, any>)['providers']['antseed'];
+        const provider = (await readYaml(patch.configPath))['providers']['antseed'];
         assert.deepEqual(Object.keys(provider['models'] ?? {}), []);
         assert.notEqual(provider['discover_models'], false);
       } else {
