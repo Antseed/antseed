@@ -32,6 +32,8 @@ export {
   encodeMetadataForSigning,
   findVerifiedMetadataBody,
   getMetadataCodec,
+  hasFaithfulBinaryRepresentation,
+  hasFaithfulUnitBillingPrices,
   metadataVersionIntroducing,
   negotiateMetadataVersion,
   SERVED_METADATA_VERSIONS,

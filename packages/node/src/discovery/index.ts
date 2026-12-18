@@ -22,6 +22,8 @@ export {
   encodeMetadata,
   encodeMetadataForSigning,
   findVerifiedMetadataBody,
+  hasFaithfulBinaryRepresentation,
+  hasFaithfulUnitBillingPrices,
   verifyAndDecodeMetadataBytes,
   type VerifyMetadataBytesOptions,
   type VerifyMetadataOptions,

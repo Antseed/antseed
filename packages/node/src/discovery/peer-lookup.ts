@@ -12,6 +12,7 @@ import type { PeerMetadata } from "./peer-metadata.js";
 import {
   appendMetadataSignature,
   findVerifiedMetadataBody,
+  hasFaithfulBinaryRepresentation,
   verifyAndDecodeMetadataBytes,
 } from "./metadata-codec.js";
 import type { MetadataResolver, PeerEndpoint } from "./metadata-resolver.js";
@@ -431,7 +432,11 @@ export class PeerLookup {
         );
         return null;
       }
-      signedMetadataBytes = appendMetadataSignature(verifiedBody, signature);
+      // Only attach reconstructed wire bytes when the document round-trips faithfully;
+      // otherwise keep exact JSON metadata without forwarding lossy float32/u16 bytes.
+      if (hasFaithfulBinaryRepresentation(activeMetadata)) {
+        signedMetadataBytes = appendMetadataSignature(verifiedBody, signature);
+      }
     }
 
     if (!this.config.allowStaleMetadata) {

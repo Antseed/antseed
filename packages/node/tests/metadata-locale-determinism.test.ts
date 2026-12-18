@@ -341,6 +341,21 @@ describe('cross-locale seller-to-relay binary metadata', () => {
       expect(computeOneOffChannelPlan(estimateUnitRequestCost(binaryModel, billingContext, billingUsage), firstSignCap, thresholdBps))
         .toEqual(sellerPlan);
 
+      // PeerLookup preserves the exact JSON price for native buyers AND omits lossy reconstructed bytes.
+      const dht = new DHTNode({ peerId: '00'.repeat(20), port: 0, bootstrapNodes: [] });
+      vi.spyOn(dht, 'lookup').mockResolvedValue([{ host: '127.0.0.1', port }]);
+      const precisionLookup = new PeerLookup({
+        ...DEFAULT_LOOKUP_CONFIG,
+        dht,
+        metadataResolver: binaryResolver,
+      });
+      const [highPrecisionResult] = await precisionLookup.findByPeerId(peerId);
+      expect(highPrecisionResult).toBeDefined();
+      expect(highPrecisionResult!.signedMetadataBytes).toBeUndefined();
+      const lookupModel = highPrecisionResult!.metadata.providers[0]!.serviceUnitBillingModels!['veo-3']!['venice-video']!;
+      expect(computeOneOffChannelPlan(estimateUnitRequestCost(lookupModel, billingContext, billingUsage), firstSignCap, thresholdBps))
+        .toEqual(sellerPlan);
+
       // 2. Float32-exact price ($0.25) serves binary cleanly to opt-in callers and yields the exact same plan.
       const exactFloatMeta = makeVideoMetadata(0.25);
       const exactCost = estimateUnitRequestCost(
@@ -355,6 +370,33 @@ describe('cross-locale seller-to-relay binary metadata', () => {
       const exactBinaryModel = exactBinaryResolved!.metadata.providers[0]!.serviceUnitBillingModels!['veo-3']!['venice-video']!;
       expect(computeOneOffChannelPlan(estimateUnitRequestCost(exactBinaryModel, billingContext, billingUsage), firstSignCap, thresholdBps))
         .toEqual(exactPlan);
+      const [exactLookupResult] = await precisionLookup.findByPeerId(peerId);
+      expect(exactLookupResult?.signedMetadataBytes).toBeInstanceOf(Uint8Array);
+    } finally {
+      await manager.stopListening();
+    }
+  });
+
+  it('falls back cleanly to JSON when a custom metadata provider returns a non-wire-shaped object on binary request', async () => {
+    const wallet = new Wallet(Wallet.createRandom().privateKey);
+    const peerId = toPeerId(wallet.address.slice(2).toLowerCase());
+    const customDoc = {
+      peerId,
+      signature: 'a'.repeat(130),
+      providers: [null],
+      customField: 'json-only',
+    };
+    const manager = new ConnectionManager();
+    manager.setMetadataProvider(() => customDoc);
+    await manager.startListening({ peerId, host: '127.0.0.1', port: 0 });
+    const port = manager.getListeningPort()!;
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/metadata`, {
+        headers: { accept: 'application/octet-stream, application/json' },
+      });
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toBe('application/json');
+      expect(await res.json()).toEqual(customDoc);
     } finally {
       await manager.stopListening();
     }
