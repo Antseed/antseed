@@ -149,25 +149,12 @@ export interface SerializedHttpRequest {
   body: Uint8Array;
 }
 
-export interface SerializedHttpResponseStreamedUsage {
-  bodyTruncated: true;
-  reportedUsage: {
-    inputTokens: number;
-    outputTokens: number;
-    freshInputTokens: number;
-    cachedInputTokens: number;
-  } | null;
-  estimatedChatOutputTokens: number | null;
-}
-
 export interface SerializedHttpResponse {
   requestId: string;
   statusCode: number;
   headers: Record<string, string>;
   body: Uint8Array;
   streamedBody?: { byteLength: number; responseHash: string; videoDurationMs?: number };
-  /** Locally computed usage of a streamed SSE response whose `body` keeps only the trailing buffer window (never read from the wire). */
-  streamedUsage?: SerializedHttpResponseStreamedUsage;
 }
 
 export interface SerializedHttpResponseChunk {

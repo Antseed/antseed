@@ -3,7 +3,6 @@ import {
   ANTSEED_STREAMING_RESPONSE_HEADER,
   VIDEO_DOWNLOAD_MAX_BYTES,
   clampVideoDownloadMaxBytes,
-  headerValue,
   type SerializedHttpRequest,
   type SerializedHttpResponse,
 } from '@antseed/protocol/http';
@@ -62,21 +61,18 @@ export function createResponseAuthPayload(input: ResponseAuthInput, signer: Wall
   return { ...payload, signature };
 }
 
-function verifyResponseAuthFields(
+export function verifyResponseAuth(
   payload: ResponseAuthPayload,
   expected: ResponseAuthVerificationExpected,
-  checkResponseHash: boolean,
 ): ResponseAuthVerificationResult {
   const expectedRequestHash = hashRequest(expected.request);
   if (payload.requestHash !== expectedRequestHash) {
     return { valid: false, reason: 'request_hash_mismatch' };
   }
 
-  if (checkResponseHash) {
-    const expectedResponseHash = hashResponse(expected.response);
-    if (payload.responseHash !== expectedResponseHash) {
-      return { valid: false, reason: 'response_hash_mismatch' };
-    }
+  const expectedResponseHash = hashResponse(expected.response);
+  if (payload.responseHash !== expectedResponseHash) {
+    return { valid: false, reason: 'response_hash_mismatch' };
   }
 
   if (payload.requestId !== expected.request.requestId) {
@@ -114,29 +110,7 @@ function verifyResponseAuthFields(
     return { valid: false, reason: 'invalid_signature' };
   }
 
-  return checkResponseHash
-    ? { valid: true }
-    : { valid: false, reason: 'response_body_truncated' };
-}
-
-export function verifyResponseAuth(
-  payload: ResponseAuthPayload,
-  expected: ResponseAuthVerificationExpected,
-): ResponseAuthVerificationResult {
-  return verifyResponseAuthFields(payload, expected, true);
-}
-
-/**
- * Verifies every v1 receipt field and the seller signature when an unknown-length
- * SSE stream exceeded `maxStreamBufferBytes` and its body digest cannot be recomputed.
- * Always returns `valid: false`, preserving `invalid_signature` and metadata mismatches
- * while reporting `response_body_truncated` when everything else verified.
- */
-export function verifyResponseAuthWithoutBodyHash(
-  payload: ResponseAuthPayload,
-  expected: ResponseAuthVerificationExpected,
-): ResponseAuthVerificationResult {
-  return verifyResponseAuthFields(payload, expected, false);
+  return { valid: true };
 }
 
 /** Keccak-256 of the request's wire encoding. The body is hashed in place, not copied into an encoding first. */
@@ -153,51 +127,6 @@ export function hashResponse(response: SerializedHttpResponse): string {
   return keccak256HexOfParts([encodeHttpResponsePrefix(responseWithoutBody, body.length), body]);
 }
 
-function createResponseWireDigest(response: SerializedHttpResponse, bodyLength: number) {
-  const { body: _body, ...head } = stripStreamingHeader(response);
-  const hash = createIncrementalKeccak256();
-  hash.update(encodeHttpResponsePrefix(head, bodyLength));
-  return {
-    update: (data: Uint8Array) => hash.update(data),
-    digestHex: () => `0x${bytesToHex(hash.digest())}`,
-  };
-}
-
-/** Parses a valid uint32 `content-length` header, or `null` when absent or malformed. */
-export function parseResponseContentLength(headers: Record<string, string>): number | null {
-  const rawLength = headerValue(headers, 'content-length')?.trim();
-  if (rawLength === undefined || !/^(?:0|[1-9][0-9]*)$/.test(rawLength)) return null;
-  const parsed = Number(rawLength);
-  return Number.isSafeInteger(parsed) && parsed <= 0xffff_ffff ? parsed : null;
-}
-
-/**
- * Incremental Keccak-256 of a streamed response's wire encoding in O(1) memory.
- * Returns `null` when `content-length` is absent or invalid (and `finish()` returns
- * `null` if `received !== declaredLength`), because `hashResponse` embeds the exact
- * body length before the body bytes.
- */
-export function createIncrementalResponseHash(response: SerializedHttpResponse) {
-  const declaredLength = parseResponseContentLength(response.headers);
-  if (declaredLength === null) return null;
-  const digest = createResponseWireDigest(response, declaredLength);
-  let received = 0;
-  return {
-    update(data: Uint8Array): void {
-      if (data.length === 0) return;
-      received += data.length;
-      digest.update(data);
-    },
-    finish(): NonNullable<SerializedHttpResponse['streamedBody']> | null {
-      if (received !== declaredLength) return null;
-      return {
-        byteLength: received,
-        responseHash: digest.digestHex(),
-      };
-    },
-  };
-}
-
 export function createStreamingResponseHash(response: SerializedHttpResponse, maxBytes: number = VIDEO_DOWNLOAD_MAX_BYTES) {
   const limit = clampVideoDownloadMaxBytes(maxBytes, VIDEO_DOWNLOAD_MAX_BYTES);
   const rawLength = response.headers['content-length'];
@@ -208,14 +137,17 @@ export function createStreamingResponseHash(response: SerializedHttpResponse, ma
     }
   }
   const byteLength = rawLength === undefined ? undefined : Number(rawLength);
-  const digest = createResponseWireDigest(response, byteLength ?? 0);
+  const { body: _body, ...responseWithoutBody } = stripStreamingHeader(response);
+  const prefix = encodeHttpResponsePrefix(responseWithoutBody, byteLength ?? 0);
+  const hash = createIncrementalKeccak256();
+  hash.update(prefix);
   const mp4 = createMp4Inspector();
   let received = 0;
   return {
     update(data: Uint8Array): void {
       received += data.length;
       if (received > limit || (byteLength !== undefined && received > byteLength)) throw new Error('Video exceeds content length');
-      digest.update(data);
+      hash.update(data);
       mp4.update(data);
     },
     finish(): NonNullable<SerializedHttpResponse['streamedBody']> {
@@ -223,7 +155,7 @@ export function createStreamingResponseHash(response: SerializedHttpResponse, ma
       const video = mp4.finish();
       return {
         byteLength: received,
-        responseHash: digest.digestHex(),
+        responseHash: `0x${bytesToHex(hash.digest())}`,
         ...(video ? { videoDurationMs: video.durationMs } : {}),
       };
     },

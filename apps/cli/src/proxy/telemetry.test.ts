@@ -123,23 +123,3 @@ test('the cost header is rounded to base units as the buyer signs', () => {
   const telemetry = computeResponseTelemetry(request, { statusCode: 200, headers: { 'content-type': 'application/json' }, body: oneToken }, cheap)
   assert.equal(attachAntseedTelemetryHeaders({}, cheap, telemetry, 'r1', 10)['x-antseed-estimated-cost-usd'], '0.000001')
 })
-
-test('reads full-stream usage from streamedUsage when an overflowing SSE response retains only the tail', () => {
-  const cachedPeer = { ...peer, providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0.1, outputUsdPerMillion: 2 } } } } as unknown as PeerInfo
-  // Tail only holds message_delta (output_tokens: 250); early message_start input + cache hits were evicted.
-  const tail = Buffer.from('event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":250}}\n\n')
-  const telemetry = computeResponseTelemetry(request, {
-    statusCode: 200,
-    headers: { 'content-type': 'text/event-stream' },
-    body: tail,
-    streamedUsage: {
-      bodyTruncated: true,
-      reportedUsage: { inputTokens: 15_020, freshInputTokens: 20, cachedInputTokens: 15_000, outputTokens: 250 },
-      estimatedChatOutputTokens: null,
-    },
-  }, cachedPeer)
-  assert.deepEqual(
-    { ...telemetry.usage, cost: telemetry.estimatedCostUsd?.toFixed(6) },
-    { inputTokens: 15_020, freshInputTokens: 20, cachedInputTokens: 15_000, outputTokens: 250, totalTokens: 15_270, source: 'usage', cost: '0.002020' },
-  )
-})

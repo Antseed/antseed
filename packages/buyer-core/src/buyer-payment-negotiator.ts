@@ -1157,28 +1157,17 @@ export class BuyerPaymentNegotiator {
     request: { requestId: string; body: Uint8Array },
     partial: SerializedHttpResponse,
     service?: string,
-    /** Buyer-observed stream progress before abort when `partial.body` retains only the tail window (never seller-reported usage). */
-    observedStream?: { receivedBytes: number; chatOutputTokens?: number },
   ): void {
     const billingEntry = this._bpm.getRequestBilling(request.requestId);
     const pricing = billingEntry?.tokenPricing
       ?? this._bpm.getSessionPricing(peer.peerId, service)
         ?? this._peerDefaultPricing(peer);
     if (partial.statusCode >= 400 || !pricing || billingEntry?.unitModel || billingEntry?.requestFacts?.kind === 'video') return;
-    const tailOutputTokens = estimateTokensFromBytesSampled(partial.body);
-    const scaledByteTokens =
-      observedStream && Number.isFinite(observedStream.receivedBytes) && observedStream.receivedBytes > partial.body.length && partial.body.length > 0
-        ? Math.ceil((tailOutputTokens * observedStream.receivedBytes) / partial.body.length)
-        : tailOutputTokens;
-    const observedChatTokens =
-      observedStream?.chatOutputTokens !== undefined && Number.isFinite(observedStream.chatOutputTokens) && observedStream.chatOutputTokens > 0
-        ? Math.floor(observedStream.chatOutputTokens)
-        : 0;
-    const outputTokens = Math.max(scaledByteTokens, observedChatTokens, requestedMaxOutputTokens(request.body));
+    const outputTokens = Math.max(estimateTokensFromBytesSampled(partial.body), requestedMaxOutputTokens(request.body));
     const costUsdc = computeCostUsdc(estimateTokensFromBytesSampled(request.body), outputTokens, pricing);
     debugLog(
       `[BuyerNegotiator] ${peer.peerId.slice(0, 12)}... may bill up to ${costUsdc} for ${request.requestId.slice(0, 8)}, ` +
-      `cut off after ${observedStream?.receivedBytes ?? partial.body.length}b`,
+      `cut off after ${partial.body.length}b`,
     );
     this._bpm.recordDeliveredResponse(peer.peerId, request.requestId, { costUsdc, cutOff: true });
   }
@@ -1247,9 +1236,7 @@ export class BuyerPaymentNegotiator {
       this._bpm.recordObservedUnitUsage(requestId, unitBilling.usage);
     }
     const usage = unitBilling?.tokenUsage
-      ?? (requestBody
-        ? usageForBilling(requestBody, response).usage
-        : (response.streamedUsage?.reportedUsage ?? parseResponseUsage(response.body)));
+      ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
     const pricing = billingEntry?.tokenPricing
       ?? this._bpm.getSessionPricing(peer.peerId, service)
         ?? this._peerDefaultPricing(peer);

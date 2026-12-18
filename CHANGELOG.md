@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Buyer (`@antseed/buyer-core`, `@antseed/cli`): bound retained streaming response buffers to `maxStreamBufferBytes` even when `onResponseChunk` streaming callbacks are active, failing closed on oversized non-SSE streams while forwarding large SSE streams cleanly with incremental usage, fallback chat estimation, telemetry/routing metadata, and response-auth verification.
+- Buyer (`@antseed/buyer-core`): enforce the `maxStreamBufferBytes` fail-closed memory cap across all non-video streamed responses (including streaming callback mode, start-frame bodies, and sealed-stream wire/plaintext buffers) while coalescing chunks into fixed-size slabs to bound per-chunk heap overhead.
 - Website: on a phone, the homepage hero again offers the Telegram guide into Antseed Desktop ("Get Antseed Desktop →"); computers keep the prompt for a coding agent.
 
 ## 2026-12-17 — CLI 0.1.283, Node 0.2.206

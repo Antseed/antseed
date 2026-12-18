@@ -34,23 +34,3 @@ test('collects streaming cache usage from the completed native response, not ind
   assert.equal(observed[0]!.inputTokens, 100)
   assert.equal(observed[0]!.cachedInputTokens, 80)
 })
-
-test('preserves early Anthropic input and cache counts from streamedUsage when response.body retains only the tail', () => {
-  const observed: RoutingUsageObservation[] = []
-  const routers = { recordUsage: (entry: RoutingUsageObservation) => { observed.push(entry) } }
-  // Tail contains only message_delta (no input or cache counts); full-stream usage comes from streamedUsage.
-  const tail = 'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":250}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n'
-  recordRouterUsage(routers, 'chat', { ...request, path: '/v1/messages' }, {
-    ...response,
-    headers: { 'content-type': 'text/event-stream' },
-    body: Buffer.from(tail),
-    streamedUsage: {
-      bodyTruncated: true,
-      reportedUsage: { inputTokens: 15_020, freshInputTokens: 20, cachedInputTokens: 15_000, outputTokens: 250 },
-      estimatedChatOutputTokens: null,
-    },
-  }, peer, new AbortController().signal)
-  assert.equal(observed.length, 1)
-  assert.equal(observed[0]!.inputTokens, 15_020)
-  assert.equal(observed[0]!.cachedInputTokens, 15_000)
-})

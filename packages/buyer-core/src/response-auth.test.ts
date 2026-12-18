@@ -4,13 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { ANTSEED_STREAMING_RESPONSE_HEADER } from '@antseed/protocol/http';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '@antseed/protocol/http';
 import { encodeHttpRequest, encodeHttpResponse } from '@antseed/protocol/request-codec';
-import {
-  createIncrementalResponseHash,
-  createResponseAuthPayload,
-  hashRequest,
-  hashResponse,
-  verifyResponseAuth,
-} from './response-auth.js';
+import { createResponseAuthPayload, hashRequest, hashResponse, verifyResponseAuth } from './response-auth.js';
 import { keccakReady } from './keccak.js';
 
 const request: SerializedHttpRequest = {
@@ -62,32 +56,5 @@ describe('response auth hashes', () => {
     }, seller as unknown as Wallet);
 
     expect(verifyResponseAuth(payload, { ...context, request, response })).toEqual({ valid: true });
-  });
-
-  it('requires a valid content-length for incremental hashing and rejects received length mismatch', async () => {
-    await keccakReady;
-    expect(createIncrementalResponseHash(response)).toBeNull();
-    expect(createIncrementalResponseHash({ ...response, headers: { 'content-length': '-1' } })).toBeNull();
-    expect(createIncrementalResponseHash({ ...response, headers: { 'content-length': '4294967296' } })).toBeNull();
-
-    const withLength: SerializedHttpResponse = {
-      ...response,
-      headers: { ...response.headers, 'content-length': String(response.body.length) },
-    };
-    const inc = createIncrementalResponseHash(withLength)!;
-    inc.update(response.body.subarray(0, 10_000));
-    inc.update(response.body.subarray(10_000));
-    const streamed = inc.finish()!;
-    expect(streamed.byteLength).toBe(response.body.length);
-    expect(streamed.responseHash).toBe(hashResponse(withLength));
-
-    const shortInc = createIncrementalResponseHash(withLength)!;
-    shortInc.update(response.body.subarray(0, 10_000));
-    expect(shortInc.finish()).toBeNull();
-
-    const longInc = createIncrementalResponseHash(withLength)!;
-    longInc.update(response.body);
-    longInc.update(new Uint8Array([1]));
-    expect(longInc.finish()).toBeNull();
   });
 });
