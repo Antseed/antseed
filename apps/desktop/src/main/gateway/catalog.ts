@@ -124,7 +124,7 @@ function entryReasonsEverywhere(entry: GatewayModelEntry, peers: Array<Record<st
   return record(entry['capabilities'])['reasoning'] === true || (peers.length > 0 && peers.every(peerReasons));
 }
 
-function sellerIds(peers: Array<Record<string, unknown>>, keep: (peer: Record<string, unknown>, index: number) => boolean): string[] {
+function sellerIds(peers: Array<Record<string, unknown>>, keep: (peer: Record<string, unknown>) => boolean): string[] {
   return peers
     .filter(keep)
     .flatMap((peer) => (typeof peer['peerId'] === 'string' ? [normalizeSellerId(peer['peerId'])] : []));
@@ -224,15 +224,24 @@ export type EntryCapabilities = {
 
 export function readEntryCapabilities(entry: GatewayModelEntry, peers = records(entry['peers'])): EntryCapabilities {
   const inputs = record(entry['architecture'])['input_modalities'];
-  const peerInputs = peers.map(peerImageInput);
+  let imageSellerCount = 0;
+  let peerAnnouncesInputs = false;
+  const imageInputSellerIds: string[] = [];
+  for (const peer of peers) {
+    const takesImages = peerImageInput(peer);
+    if (takesImages !== undefined) peerAnnouncesInputs = true;
+    if (!takesImages) continue;
+    imageSellerCount++;
+    if (typeof peer['peerId'] === 'string') imageInputSellerIds.push(normalizeSellerId(peer['peerId']));
+  }
   return {
     // The gateway lists `context_length` and `max_output_tokens` only when every seller announces one.
     context: sellerTokenLimits([entry['context_length'], entry['context_window']], peers, 'contextWindow'),
     output: sellerTokenLimits([entry['max_output_tokens']], peers, 'maxOutputTokens'),
     // The gateway can route to any seller. Its own list takes precedence, even when empty.
-    supportsImages: Array.isArray(inputs) ? strings(inputs).includes('image') : peerInputs.length > 0 && peerInputs.every((value) => value === true),
-    announcesInputs: Array.isArray(inputs) || peerInputs.some((value) => value !== undefined),
-    imageInputSellerIds: sellerIds(peers, (_, index) => peerInputs[index] === true),
+    supportsImages: Array.isArray(inputs) ? strings(inputs).includes('image') : peers.length > 0 && imageSellerCount === peers.length,
+    announcesInputs: Array.isArray(inputs) || peerAnnouncesInputs,
+    imageInputSellerIds,
   };
 }
 
