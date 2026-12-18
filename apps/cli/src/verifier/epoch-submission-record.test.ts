@@ -97,14 +97,20 @@ test('what the last submit left unsent is named, and held-back results do not co
 
 test('unsentExpiredEpochs reconciles missed epochs after a multi-epoch outage, newest first', () => withEvidenceDir(async (dir) => {
   await writeRun(dir, '3', A, '2026-10-28T10:00:00.000Z')
+  const B2 = `0x${'e'.repeat(64)}`
+  await writeRun(dir, '4', B2, '2026-10-29T14:00:00.000Z')
   await writeRun(dir, '4', B, '2026-10-29T10:00:00.000Z')
   await writeRun(dir, '5', `0x${'c'.repeat(64)}`, '2026-10-30T10:00:00.000Z')
   await recordSubmittedRuns(dir, '5', [`0x${'c'.repeat(64)}`])
-  // Epoch 6 had no runs (full-epoch outage); current epoch is 7 with its own run.
+  // Epoch 6 had no runs (full-epoch outage); current epoch is 7 with its own run; foreign/corrupt files are ignored.
   await writeRun(dir, '7', `0x${'d'.repeat(64)}`, '2026-11-01T10:00:00.000Z')
+  await writeFile(join(dir, 'runs', 'notes.json'), '{"not":"a manifest"}')
+  await writeFile(join(dir, 'runs', 'broken.json'), '{')
 
   const expired = await unsentExpiredEpochs(dir, 7n)
   assert.deepEqual(expired.map((entry) => entry.epoch), ['4', '3'])
+  assert.deepEqual(expired[0]!.runIds, [B, B2], 'runs within an epoch stay sorted oldest-first')
+  assert.equal(expired[0]!.lastCompletedAt, '2026-10-29T14:00:00.000Z')
   await markUnsentReported(dir, '4')
   assert.deepEqual((await unsentExpiredEpochs(dir, 7n)).map((entry) => entry.epoch), ['3'])
   await markUnsentReported(dir, '3')

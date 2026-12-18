@@ -80,14 +80,28 @@ function isPageId(value: string): value is PageId {
 }
 
 function MemberConsole({ me, page }: { me: Me; page: string }) {
-  const [workspaceId, setWorkspaceId] = useState<string | null>(() => pickWorkspace(me, rememberedWorkspace())?.id ?? null)
+  const location = useLocation()
+  const requestedWorkspace = location.query.get('workspace')
+  const [workspaceId, setWorkspaceId] = useState<string | null>(() => pickWorkspace(me, rememberedWorkspace(), requestedWorkspace)?.id ?? null)
   const workspace = pickWorkspace(me, workspaceId)
   const queryClientInstance = useQueryClient()
-  const location = useLocation()
   const moved = movedPagePath(location.page, location.rest)
   useEffect(() => {
     if (moved) navigate(moved, { replace: true })
   }, [moved])
+  useEffect(() => {
+    if (!requestedWorkspace) return
+    if (me.workspaces.some((entry) => entry.workspace.id === requestedWorkspace)) {
+      rememberWorkspace(requestedWorkspace)
+      setWorkspaceId(requestedWorkspace)
+    }
+    if (moved) return
+    const nextQuery = new URLSearchParams(location.query)
+    nextQuery.delete('workspace')
+    const qs = nextQuery.toString()
+    const path = [location.page, ...location.rest.map(encodeURIComponent)].filter(Boolean).join('/')
+    navigate(`${path}${qs ? `?${qs}` : ''}${location.hash ? `#${location.hash}` : ''}`, { replace: true })
+  }, [me, moved, requestedWorkspace, location.page, location.rest, location.query, location.hash])
 
   const value = useMemo<ConsoleContextValue | null>(() => {
     if (!workspace) return null

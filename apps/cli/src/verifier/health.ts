@@ -70,6 +70,8 @@ export interface SubmitHealth {
   /** When `ethBalanceWei` was actually read from the chain; null before any read. */
   ethBalanceAt?: number | null
   auditorAddress: string | null
+  /** True when `submit` fell back to the buyer signing identity instead of a separate auditor keystore. */
+  usesBuyerIdentity?: boolean
   /** Active gas-out failure; stays set across unrelated errors until a send succeeds or a fresh balance exceeds it. */
   gasOut?: { at: number; balanceWei: string | null } | null
   /** Results of an earlier epoch that never reached the chain. */
@@ -132,15 +134,18 @@ async function lockHealth(evidenceDir: string): Promise<FileLock | null> {
   return null
 }
 
+/** Whether `watch` is currently inside an unfinished tick. Shared by progress recording and stall checks. */
+export function isWatchTickActive(watch: Pick<WatchHealth, 'lastTickStartedAt' | 'lastTickFinishedAt'>): boolean {
+  return watch.lastTickFinishedAt === null || watch.lastTickStartedAt > watch.lastTickFinishedAt
+}
+
 /**
  * Records active-tick progress in `watch.lastProgressAt` so long runs completing audits or question-set
  * builds are not flagged as stalled. No-op outside an active watch tick.
  */
 export async function recordWatchProgress(evidenceDir: string, now = Date.now()): Promise<void> {
   await updateVerifierHealth(evidenceDir, ({ watch }) => {
-    if (!watch) return null
-    const ticking = watch.lastTickFinishedAt === null || watch.lastTickStartedAt > watch.lastTickFinishedAt
-    if (!ticking) return null
+    if (!watch || !isWatchTickActive(watch)) return null
     return { watch: { ...watch, lastProgressAt: now } }
   }, now)
 }
@@ -236,6 +241,8 @@ export function epochHealth(
     unsubmittedModels?: string[]
     addUnsubmittedModels?: readonly string[]
     minConfirmationRemainingSec?: number | null
+    /** Unix ms when `minConfirmationRemainingSec` was observed; defaults to `now`. */
+    confirmationCheckedAt?: number
   },
   now = Date.now(),
 ): EpochHealth {
@@ -251,7 +258,7 @@ export function epochHealth(
     unsubmittedModels,
     ...(next.minConfirmationRemainingSec === undefined
       ? { minConfirmationRemainingSec: known?.minConfirmationRemainingSec ?? null, confirmationCheckedAt: known?.confirmationCheckedAt ?? null }
-      : { minConfirmationRemainingSec: next.minConfirmationRemainingSec, confirmationCheckedAt: now }),
+      : { minConfirmationRemainingSec: next.minConfirmationRemainingSec, confirmationCheckedAt: next.confirmationCheckedAt ?? now }),
   }
 }
 
@@ -412,7 +419,11 @@ export interface SubmitReport {
   addUnsubmittedModels?: string[]
   /** Updated confirmation deadline when this submit re-checked pending confirmations on-chain. */
   minConfirmationRemainingSec?: number | null
-  auditorAddress?: string
+  /** Unix ms when `minConfirmationRemainingSec` was read, so slow sends do not stretch the deadline. */
+  confirmationCheckedAt?: number
+  auditorAddress?: string | null
+  /** True when `submit` is signing with the buyer hot wallet rather than a separate auditor keystore. */
+  auditorUsesBuyerIdentity?: boolean
   ethBalanceWei?: bigint | null
   /** Transactions still pending, so nothing (more) was sent. */
   pendingTxCount?: number
@@ -454,12 +465,16 @@ function epochsApart(earlier: string, later: string): bigint {
 
 function nextSubmitGasState(
   previous: SubmitHealth,
-  report: Pick<SubmitReport, 'auditorAddress' | 'ethBalanceWei' | 'sent'>,
+  report: Pick<SubmitReport, 'auditorAddress' | 'auditorUsesBuyerIdentity' | 'ethBalanceWei' | 'sent'>,
   kind: SubmitHealthKind,
   stands: boolean,
   now: number,
-): Pick<SubmitHealth, 'ethBalanceWei' | 'ethBalanceAt' | 'auditorAddress' | 'gasOut'> {
-  const sameAuditor = !report.auditorAddress || report.auditorAddress === previous.auditorAddress
+): Pick<SubmitHealth, 'ethBalanceWei' | 'ethBalanceAt' | 'auditorAddress' | 'usesBuyerIdentity' | 'gasOut'> {
+  const prevUsesBuyer = previous.usesBuyerIdentity === true
+  const signerReported = report.auditorUsesBuyerIdentity !== undefined || report.auditorAddress !== undefined
+  const usesBuyerIdentity = report.auditorUsesBuyerIdentity ?? (report.auditorAddress !== undefined ? false : prevUsesBuyer)
+  const auditorAddress = usesBuyerIdentity ? null : (report.auditorAddress !== undefined ? report.auditorAddress : previous.auditorAddress)
+  const sameAuditor = !signerReported || (usesBuyerIdentity === prevUsesBuyer && auditorAddress === previous.auditorAddress)
   const freshWei = report.ethBalanceWei ?? null
   const ethBalanceWei = freshWei !== null ? freshWei.toString() : (sameAuditor ? previous.ethBalanceWei : null)
   const ethBalanceAt = freshWei !== null ? now : (sameAuditor ? (previous.ethBalanceAt ?? null) : null)
@@ -480,7 +495,8 @@ function nextSubmitGasState(
   return {
     ethBalanceWei,
     ethBalanceAt,
-    auditorAddress: report.auditorAddress ?? previous.auditorAddress,
+    auditorAddress,
+    ...(usesBuyerIdentity ? { usesBuyerIdentity: true } : {}),
     gasOut,
   }
 }
@@ -508,7 +524,10 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
           ...report.epoch,
           unsubmittedModels: report.unsubmittedModels,
           addUnsubmittedModels: report.addUnsubmittedModels,
-          ...(report.minConfirmationRemainingSec !== undefined ? { minConfirmationRemainingSec: report.minConfirmationRemainingSec } : {}),
+          ...(report.minConfirmationRemainingSec !== undefined ? {
+            minConfirmationRemainingSec: report.minConfirmationRemainingSec,
+            confirmationCheckedAt: report.confirmationCheckedAt,
+          } : {}),
         }, now),
       } : {}),
       submit: {

@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import { environmentManager, QueryClient, QueryObserver } from '@tanstack/react-query'
-import type { AlertsConfig } from '../api/types'
+import { ConsoleApiError } from '../api/client'
+import type { AlertsConfig, Me } from '../api/types'
+import { pickWorkspace } from '../app/context'
 import {
   alertGroupsFor, alertSettingsDraft, alertSettingsErrors, alertSettingsInput, destinationChanges, destinationReady, EMPTY_DESTINATION, newDestinationInput,
   verifierAttention, verifierStatusText,
@@ -81,6 +83,13 @@ describe('verifier alerts', () => {
     expect(alertsRefetchInterval({})).toBe(false)
     expect(alertsRefetchInterval({ verifierAvailable: false })).toBe(ALERTS_VERIFIER_REDISCOVER_MS)
     expect(alertsRefetchInterval({ verifierAvailable: true })).toBe(ALERTS_VERIFIER_POLL_MS)
+    expect(alertsRefetchInterval(undefined, new Error('network down'))).toBe(ALERTS_VERIFIER_REDISCOVER_MS)
+    expect(alertsRefetchInterval(undefined, new ConsoleApiError(502, 'bad_gateway', 'gateway down'))).toBe(ALERTS_VERIFIER_REDISCOVER_MS)
+    expect(alertsRefetchInterval(undefined, new ConsoleApiError(401, 'unauthorized', 'sign in'))).toBe(false)
+    expect(alertsRefetchInterval(undefined, new ConsoleApiError(403, 'forbidden', 'no access'))).toBe(false)
+    expect(alertsRefetchInterval(undefined, new ConsoleApiError(404, 'not_found', 'missing'))).toBe(false)
+    // A successful legacy response never starts polling even if a later error happens.
+    expect(alertsRefetchInterval({}, new Error('later error'))).toBe(false)
 
     vi.useFakeTimers()
     const wasServer = environmentManager.isServer()
@@ -131,6 +140,39 @@ describe('verifier alerts', () => {
       } finally {
         unsubLegacy()
       }
+
+      // Initial transient server failure still schedules rediscovery and finds the verifier once the gateway recovers.
+      let outageCalls = 0
+      const outageFetch = vi.fn(async () => {
+        outageCalls += 1
+        if (outageCalls === 1) throw new ConsoleApiError(502, 'bad_gateway', 'temporary outage')
+        return { ...base, verifierAvailable: true, verifier }
+      })
+      const outageObserver = new QueryObserver(client, alertsConfigQueryOptions('ws_outage', true, outageFetch))
+      const unsubOutage = outageObserver.subscribe(() => undefined)
+      try {
+        await vi.advanceTimersByTimeAsync(0)
+        expect(outageFetch).toHaveBeenCalledTimes(1)
+        expect(outageObserver.getCurrentResult().data).toBeUndefined()
+        await vi.advanceTimersByTimeAsync(ALERTS_VERIFIER_REDISCOVER_MS)
+        expect(outageFetch).toHaveBeenCalledTimes(2)
+        expect(outageObserver.getCurrentResult().data?.verifierAvailable).toBe(true)
+      } finally {
+        unsubOutage()
+      }
+
+      // An initial 403 authorization error does not schedule background rediscovery polls.
+      const forbiddenFetch = vi.fn(async () => { throw new ConsoleApiError(403, 'forbidden', 'denied') })
+      const forbiddenObserver = new QueryObserver(client, alertsConfigQueryOptions('ws_forbidden', true, forbiddenFetch))
+      const unsubForbidden = forbiddenObserver.subscribe(() => undefined)
+      try {
+        await vi.advanceTimersByTimeAsync(0)
+        expect(forbiddenFetch).toHaveBeenCalledTimes(1)
+        await vi.advanceTimersByTimeAsync(ALERTS_VERIFIER_REDISCOVER_MS * 2)
+        expect(forbiddenFetch).toHaveBeenCalledTimes(1)
+      } finally {
+        unsubForbidden()
+      }
     } finally {
       client.clear()
       environmentManager.setIsServer(() => wasServer)
@@ -144,5 +186,18 @@ describe('verifier alerts', () => {
     expect(verifierAttention({ verifierAvailable: true, verifier })).toBeNull()
     expect(verifierAttention({ verifierAvailable: true, verifier: { ...verifier, issues: [issue('Verifier run failed')] } })).toBe('Verifier run failed')
     expect(verifierAttention({ verifierAvailable: true, verifier: { ...verifier, issues: [issue('a'), issue('b')] } })).toBe('Verifier: 2 issues')
+  })
+
+  it('honors a requested workspace from an alert link even when another workspace was remembered', () => {
+    const me = {
+      workspaces: [
+        { workspace: { id: 'ws_default', name: 'Default', isDefault: true }, role: 'admin' },
+        { workspace: { id: 'ws_team', name: 'Team', isDefault: false }, role: 'admin' },
+      ],
+    } as Me
+    expect(pickWorkspace(me, 'ws_team')?.id).toBe('ws_team')
+    expect(pickWorkspace(me, 'ws_team', 'ws_default')?.id).toBe('ws_default')
+    // An inaccessible or unknown workspace param falls back to the remembered workspace.
+    expect(pickWorkspace(me, 'ws_team', 'ws_other')?.id).toBe('ws_team')
   })
 })

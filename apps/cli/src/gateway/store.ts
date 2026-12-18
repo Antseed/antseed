@@ -2707,8 +2707,16 @@ export class GatewayStore {
     `).run(input.workspaceId, input.workspaceId, ALERT_DELIVERIES_KEPT)
   }
 
-  listAlertDeliveries(workspaceId: string, limit = 100): AlertDeliveryRecord[] {
-    return (this._stmt('SELECT * FROM alert_deliveries WHERE workspace_id = ? ORDER BY id DESC LIMIT ?').all(workspaceId, limit) as AlertDeliveryRow[]).map((row) => ({
+  listAlertDeliveries(
+    workspaceId: string,
+    options: number | { limit?: number; includeVerifier?: boolean } = 100,
+  ): AlertDeliveryRecord[] {
+    const limit = typeof options === 'number' ? options : (options.limit ?? 100)
+    const includeVerifier = typeof options === 'number' ? true : (options.includeVerifier ?? true)
+    const sql = includeVerifier
+      ? 'SELECT * FROM alert_deliveries WHERE workspace_id = ? ORDER BY id DESC LIMIT ?'
+      : "SELECT * FROM alert_deliveries WHERE workspace_id = ? AND event_type NOT LIKE 'verifier.%' ORDER BY id DESC LIMIT ?"
+    return (this._stmt(sql).all(workspaceId, limit) as AlertDeliveryRow[]).map((row) => ({
       id: row.id,
       workspaceId: row.workspace_id,
       destinationId: row.destination_id,

@@ -157,6 +157,25 @@ test('gas: low under 0.001 ETH, out when a submit could not pay, unknown when un
   )
   assert.deepEqual(gas({ ethBalanceWei: 'abc' }), { issues: [], superseded: [], recovered: ['verifier.submit_ok'] })
   assert.deepEqual(gas({ ethBalanceWei: null }), { issues: [], superseded: [], recovered: ['verifier.submit_ok'] })
+
+  // When submit fell back to the buyer signing identity, gas alerts never direct ETH to that hot wallet.
+  const buyerGasLow = checkVerifier(snapshot({
+    submit: submit({ ethBalanceWei: '500000000000000', auditorAddress: '0xbuyer', usesBuyerIdentity: true }),
+  }), NOW).issues
+  assert.equal(buyerGasLow.length, 1)
+  assert.equal(buyerGasLow[0]!.type, 'verifier.gas_low')
+  assert.equal(buyerGasLow[0]!.data['auditor_address'], null)
+  assert.doesNotMatch(buyerGasLow[0]!.message, /0xbuyer|Send ETH on Base to/)
+  assert.match(buyerGasLow[0]!.message, /separate approved auditor keystore/)
+
+  const buyerGasOut = checkVerifier(snapshot({
+    submit: submit({ ok: false, kind: 'gas_out', ethBalanceWei: '0', auditorAddress: '0xbuyer', usesBuyerIdentity: true }),
+  }), NOW).issues
+  assert.equal(buyerGasOut.length, 1)
+  assert.equal(buyerGasOut[0]!.type, 'verifier.gas_out')
+  assert.equal(buyerGasOut[0]!.data['auditor_address'], null)
+  assert.doesNotMatch(buyerGasOut[0]!.message, /0xbuyer|Send ETH on Base to/)
+  assert.match(buyerGasOut[0]!.message, /separate approved auditor keystore/)
 })
 
 test('submits: failed, stuck or unreachable twice in a row, and an epoch\'s lost results', () => {

@@ -327,6 +327,13 @@ test('a balance a submit did not read keeps the last one of the same wallet', as
   assert.deepEqual([(await submit()).ethBalanceWei, (await submit()).auditorAddress], ['5', '0xa'])
   await recordSubmitHealth(dir, { errors: [], auditorAddress: '0xb', ethBalanceWei: null })
   assert.deepEqual([(await submit()).ethBalanceWei, (await submit()).auditorAddress], [null, '0xb'])
+
+  // Falling back to the buyer signing identity clears auditorAddress and marks usesBuyerIdentity.
+  await recordSubmitHealth(dir, { errors: [], auditorAddress: null, auditorUsesBuyerIdentity: true, ethBalanceWei: 3n })
+  assert.deepEqual([(await submit()).auditorAddress, (await submit()).usesBuyerIdentity, (await submit()).ethBalanceWei], [null, true, '3'])
+  // Switching from buyer identity to a separate keystore resets stale balance.
+  await recordSubmitHealth(dir, { errors: [], auditorAddress: '0xsep', auditorUsesBuyerIdentity: false, ethBalanceWei: null })
+  assert.deepEqual([(await submit()).auditorAddress, (await submit()).usesBuyerIdentity, (await submit()).ethBalanceWei], ['0xsep', undefined, null])
 })
 
 test('an epoch that is no number never stops a submit from being recorded', async () => {
@@ -365,6 +372,14 @@ test('recordSubmitHealth refreshes confirmation deadlines when provided and pres
   }, 300)
   assert.equal((await readVerifierHealth(dir))!.epoch!.minConfirmationRemainingSec, null)
   assert.equal((await readVerifierHealth(dir))!.epoch!.confirmationCheckedAt, 300)
+
+  // Anchors confirmationCheckedAt to the observation timestamp instead of the later snapshot write time.
+  await recordSubmitHealth(dir, {
+    errors: [new Error('tx timed out')], epoch: { epoch: '7', endsAt: 10_000 }, unsubmittedModels: ['model-a'],
+    minConfirmationRemainingSec: 300, confirmationCheckedAt: 400,
+  }, 1_000)
+  assert.equal((await readVerifierHealth(dir))!.epoch!.minConfirmationRemainingSec, 300)
+  assert.equal((await readVerifierHealth(dir))!.epoch!.confirmationCheckedAt, 400)
 })
 
 test('gas_out stays active across unrelated errors until a fresh top-up or successful send', async () => {

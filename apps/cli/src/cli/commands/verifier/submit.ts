@@ -46,7 +46,7 @@ type PublicationTarget = { kind: 'pinata'; jwt: string } | { kind: 'local-test';
 import { retireEpochQuestionSet } from '../../../verifier/probe-bank.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { DIFF_HOLD_EPOCHS, diffHolds } from '../../../verifier/diff-hold.js'
-import { createVerifierClient, requireCryptoConfig, useVerifierEventCache } from '../../payment-utils.js'
+import { createVerifierClient, loadCryptoContext, requireCryptoConfig, useVerifierEventCache } from '../../payment-utils.js'
 import { resolveAuditorAddress, resolveAuditorSigner } from './auditor-identity.js'
 import { writeEpochOverview } from '../../../verifier/epoch-overview.js'
 import { heldForConfirmationRecheck, loadEpochState, writeEpochSubmissionManifest } from '../../../verifier/epoch-plan.js'
@@ -204,14 +204,20 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       if (options.publishOnly && options.publishIpfs === false) throw new Error('--publish-only cannot be combined with --no-publish-ipfs')
       // A dry run sends nothing and signs nothing, so it may preview for an address without its signer.
       if (options.auditor && !options.publishOnly && !options.dryRun) throw new Error('--auditor is only valid with --publish-only or --dry-run')
-      const { wallet, address } = options.auditor
-        ? { wallet: null, address: getAddress(options.auditor) }
+      const { wallet, address, source } = options.auditor
+        ? { wallet: null, address: getAddress(options.auditor), source: 'flag' as const }
         : options.publishOnly
           ? { wallet: null, ...await resolveAuditorAddress({ config: config.verifier, dataDir: globalOptions.dataDir }) }
           : await resolveAuditorSigner({
             config: config.verifier, dataDir: globalOptions.dataDir, keystoreFlag: options.keystore,
           })
-      report.auditorAddress = address
+      const buyerAddress = source === 'data-dir'
+        ? address
+        : await loadCryptoContext(globalOptions.dataDir).then((ctx) => ctx.address, () => null)
+      const usesBuyerIdentity = source === 'data-dir'
+        || (buyerAddress !== null && address.toLowerCase() === buyerAddress.toLowerCase())
+      report.auditorAddress = usesBuyerIdentity ? null : address
+      report.auditorUsesBuyerIdentity = usesBuyerIdentity
       report.ethBalanceWei = await verifierClient.provider.getBalance(address).catch(() => null)
       const publishIpfs = options.publishIpfs !== false
       // A dry run on a local fork publishes on this machine instead (`verifier.testPublication`, refused off a local RPC).
@@ -311,23 +317,28 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       } catch (error) {
         console.warn(chalk.yellow(`Could not work out this auditor's confirmations: ${asError(error).message}; no confirmation is sent this time, the next submit tries again`))
       }
-      const readLiveConfirmations = async (events: readonly ServiceAuditedEvent[], nowSec: number): Promise<PendingConfirmation[]> => (
-        dropSettledConfirmations(await myPendingConfirmations(events, nowSec), verifierClient, BigInt(window.epoch))
-      )
-      const deadlineFor = (live: readonly PendingConfirmation[], nowSec: number): number | null => {
-        const liveTargets = confirmationTargetsByModel(live, (model) => verifierModelServices(config.verifier, model))
-        return minConfirmationDeadlineSeconds(live, liveTargets, window.endsAt, nowSec)
+      const checkConfirmations = async (events: readonly ServiceAuditedEvent[]) => {
+        const nowSec = await chainNow(verifierClient.provider)
+        return readLiveConfirmationDeadline({
+          events,
+          endsAt: window.endsAt,
+          nowSec,
+          observedAt: Date.now(),
+          pending: myPendingConfirmations,
+          dropSettled: (entries) => dropSettledConfirmations(entries, verifierClient, BigInt(window.epoch)),
+          servicesFor: (model) => verifierModelServices(config.verifier, model),
+        })
       }
       // A model whose started confirmations wait to be audited again is held for them (`confirmationsHoldingSubmit`):
-      // only for reports whose confirmer this auditor still is and that are not settled, as \`verifier run\` keeps them,
+      // only for reports whose confirmer this auditor still is and that are not settled, as `verifier run` keeps them,
       // and never past the end-of-epoch cut-off. Unreadable, every waiting confirmation holds, so no question set it may
       // still need is published.
       let liveTurns: Set<string> | null = null
       try {
-        const nowSec = await chainNow(verifierClient.provider)
-        const live = await readLiveConfirmations(epochEvents, nowSec)
+        const { live, minConfirmationRemainingSec, confirmationCheckedAt } = await checkConfirmations(epochEvents)
         liveTurns = new Set(live.map((entry) => opinionKey(entry.agentId, entry.serviceHash, entry.modelHash)))
-        report.minConfirmationRemainingSec = deadlineFor(live, nowSec)
+        report.minConfirmationRemainingSec = minConfirmationRemainingSec
+        report.confirmationCheckedAt = confirmationCheckedAt
       } catch (error) {
         console.warn(chalk.yellow(`Could not read which confirmations are still this auditor's: ${asError(error).message}; every confirmation waiting to be audited again holds its model this time`))
       }
@@ -601,8 +612,9 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         printConfirmations(epochReports(postEvents), address, pending.map((entry) => entry.audit))
         if (submitted + recovered > 0) {
           try {
-            const nowSec = await chainNow(verifierClient.provider)
-            report.minConfirmationRemainingSec = deadlineFor(await readLiveConfirmations(postEvents, nowSec), nowSec)
+            const refreshed = await checkConfirmations(postEvents)
+            report.minConfirmationRemainingSec = refreshed.minConfirmationRemainingSec
+            report.confirmationCheckedAt = refreshed.confirmationCheckedAt
           } catch {
             // Keep the last known confirmation deadline when the post-submit refresh cannot read the chain.
           }
@@ -673,18 +685,23 @@ export function applySendTallyToReport(
   }
 }
 
-/** Recomputes the most urgent pending confirmation deadline for this auditor from on-chain events. */
-export async function readConfirmationDeadline(input: {
+/** Recomputes live pending confirmations and the soonest deadline for this auditor, anchored to the observation time. */
+export async function readLiveConfirmationDeadline(input: {
   events: readonly ServiceAuditedEvent[]
   endsAt: number
   nowSec: number
+  observedAt?: number
   pending: (events: readonly ServiceAuditedEvent[], nowSec: number) => Promise<PendingConfirmation[]>
   dropSettled: (entries: readonly PendingConfirmation[]) => Promise<PendingConfirmation[]>
   servicesFor: (model: string) => readonly string[]
-}): Promise<number | null> {
-  const remaining = await input.dropSettled(await input.pending(input.events, input.nowSec))
-  const targets = confirmationTargetsByModel(remaining, input.servicesFor)
-  return minConfirmationDeadlineSeconds(remaining, targets, input.endsAt, input.nowSec)
+}): Promise<{ live: PendingConfirmation[]; minConfirmationRemainingSec: number | null; confirmationCheckedAt: number }> {
+  const live = await input.dropSettled(await input.pending(input.events, input.nowSec))
+  const targets = confirmationTargetsByModel(live, input.servicesFor)
+  return {
+    live,
+    minConfirmationRemainingSec: minConfirmationDeadlineSeconds(live, targets, input.endsAt, input.nowSec),
+    confirmationCheckedAt: input.observedAt ?? Date.now(),
+  }
 }
 
 /** Runs a submit and records how it went in the health snapshot. A dry run or `--publish-only` is no submit. */

@@ -3,7 +3,7 @@ import test from 'node:test'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { verifierVerdict } from '@antseed/node/payments'
+import { modelHash, serviceHash, verifierVerdict } from '@antseed/node/payments'
 import type { AuditPublicationV1, ModelAuditLedgerEntryV1, ModelAuditLedgerV1, PreparedModelAudit } from '../../../verifier/model-audit.js'
 import { modelAuditEvidencePath } from '../../../verifier/model-audit.js'
 import { VerifierEventCache, type RawEventSource } from '../../../verifier/event-cache.js'
@@ -11,7 +11,7 @@ import type { ModelAuditedEvent } from '@antseed/node/payments'
 import { epochHealth, readVerifierHealth, recordSubmitHealth, updateVerifierHealth, type SubmitReport } from '../../../verifier/health.js'
 import { checkVerifier } from '../../../gateway/alerts/verifier.js'
 import {
-  applySendTallyToReport, earlierAttemptToCheck, everythingOnChain, ownEpochSubmissions, readConfirmationDeadline, sameSellerResults, sendModelAudits, standingSubmissions, unsubmittedModelsFor, warnUnsentPreviousEpoch, withLedgerKey,
+  applySendTallyToReport, earlierAttemptToCheck, everythingOnChain, ownEpochSubmissions, readLiveConfirmationDeadline, sameSellerResults, sendModelAudits, standingSubmissions, unsubmittedModelsFor, warnUnsentPreviousEpoch, withLedgerKey,
   type SendLoopDeps,
 } from './submit.js'
 
@@ -406,14 +406,17 @@ test('watch tick starting with an imminent confirmation clears its deadline aler
     const tally = await sendModelAudits(items, ledger, deps)
     const report: SubmitReport = { errors: [], epoch: { epoch: '3', endsAt: ENDS_AT } }
     applySendTallyToReport(report, tally, items, ledger, [], deps.submitAgain)
-    report.minConfirmationRemainingSec = await readConfirmationDeadline({
+    const refreshed = await readLiveConfirmationDeadline({
       events: [],
       endsAt: ENDS_AT,
       nowSec: Math.floor((NOW + 10_000) / 1_000),
+      observedAt: NOW + 10_000,
       pending: async () => [],
       dropSettled: async (entries) => [...entries],
       servicesFor: () => ['model-a'],
     })
+    report.minConfirmationRemainingSec = refreshed.minConfirmationRemainingSec
+    report.confirmationCheckedAt = refreshed.confirmationCheckedAt
     await recordSubmitHealth(dir, report, NOW + 10_000)
 
     const after = (await readVerifierHealth(dir))!
@@ -422,6 +425,48 @@ test('watch tick starting with an imminent confirmation clears its deadline aler
     const checked = checkVerifier({ health: after, watchAlive: true }, NOW + 11_000)
     assert.deepEqual(checked.issues, [])
     assert.ok(checked.recovered.some((entry) => entry.type === 'verifier.deadline_ok'))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a slow failed submit anchors confirmation deadlines to when they were read, not when submit finished', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-slow-confirm-'))
+  const READ_AT = Date.UTC(2026, 10, 10, 12, 0)
+  const FAILED_AT = READ_AT + 70 * 60_000 // 70 minutes later (slow tx timeout, no post-submit refresh)
+  const ENDS_AT = READ_AT / 1_000 + 24 * 3_600
+  try {
+    // At READ_AT, confirmation has 4h left (outside the 3h warning window).
+    const read = await readLiveConfirmationDeadline({
+      events: [],
+      endsAt: ENDS_AT,
+      nowSec: Math.floor(READ_AT / 1_000),
+      observedAt: READ_AT,
+      pending: async () => [{
+        mine: true, model: 'model-a', agentId: 7n, serviceHash: serviceHash('model-a'), modelHash: modelHash('model-a'),
+        turnEndsAt: Math.floor(READ_AT / 1_000) + 4 * 3_600,
+      } as never],
+      dropSettled: async (entries) => [...entries],
+      servicesFor: () => ['model-a'],
+    })
+    assert.equal(read.minConfirmationRemainingSec, 4 * 3_600)
+    assert.equal(read.confirmationCheckedAt, READ_AT)
+
+    // Send fails after 70 minutes without running the post-submit refresh.
+    const report: SubmitReport = {
+      errors: [new Error('receipt timeout')],
+      epoch: { epoch: '3', endsAt: ENDS_AT },
+      unsubmittedModels: ['model-a'],
+      minConfirmationRemainingSec: read.minConfirmationRemainingSec,
+      confirmationCheckedAt: read.confirmationCheckedAt,
+    }
+    await recordSubmitHealth(dir, report, FAILED_AT)
+    const health = (await readVerifierHealth(dir))!
+    assert.equal(health.epoch!.confirmationCheckedAt, READ_AT, 'must stay anchored to the pre-send read time')
+    // At FAILED_AT, only 2h50m remain (<3h warning window), so deadline_risk fires immediately.
+    const checked = checkVerifier({ health, watchAlive: true }, FAILED_AT)
+    assert.deepEqual(checked.issues.map((issue) => issue.type), ['verifier.submit_failed', 'verifier.deadline_risk'])
+    assert.equal(checked.issues[1]!.data['confirmation_remaining_seconds'], 4 * 3_600 - 70 * 60)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

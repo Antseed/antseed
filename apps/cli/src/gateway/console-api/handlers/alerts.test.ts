@@ -194,14 +194,18 @@ test('host verifier alerts and status are restricted to org admins in the defaul
     assert.equal((await call(server.port, 'POST', `${base}/destinations/${destId}/test`, { who: 'wsAdmin' })).status, 403)
     assert.equal((await call(server.port, 'DELETE', `${base}/destinations/${destId}`, { who: 'wsAdmin' })).status, 403)
 
-    // Delivery log hides verifier.* entries from delegated admins while keeping workspace alerts visible.
-    store.recordAlertDelivery({ workspaceId: defaultWorkspaceId, destinationId: destId, eventId: 'evt_v', eventType: 'verifier.gas_low', summary: 'gas low', ok: true, error: null })
-    store.recordAlertDelivery({ workspaceId: defaultWorkspaceId, destinationId: destId, eventId: 'evt_b', eventType: 'balance.low', summary: 'balance low', ok: true, error: null })
+    // Delivery log hides verifier.* entries from delegated admins BEFORE applying the 100-row limit,
+    // so retained ordinary workspace deliveries stay visible even when >100 newer verifier deliveries exist.
+    store.recordAlertDelivery({ workspaceId: defaultWorkspaceId, destinationId: destId, eventId: 'evt_b', eventType: 'balance.low', summary: 'balance low retained', ok: true, error: null })
+    for (let i = 0; i < 105; i += 1) {
+      store.recordAlertDelivery({ workspaceId: defaultWorkspaceId, destinationId: destId, eventId: `evt_v_${i}`, eventType: 'verifier.gas_low', summary: 'gas low', ok: true, error: null })
+    }
     const ownerLog = (await call(server.port, 'GET', `${base}/deliveries`, { who: 'owner' })).body as AlertDelivery[]
     const adminLog = (await call(server.port, 'GET', `${base}/deliveries`, { who: 'wsAdmin' })).body as AlertDelivery[]
-    assert.ok(ownerLog.some((entry) => entry.eventType === 'verifier.gas_low'))
+    assert.equal(ownerLog.length, 100)
+    assert.ok(ownerLog.every((entry) => entry.eventType === 'verifier.gas_low'))
     assert.ok(!adminLog.some((entry) => entry.eventType.startsWith('verifier.')))
-    assert.ok(adminLog.some((entry) => entry.eventType === 'balance.low'))
+    assert.ok(adminLog.some((entry) => entry.summary === 'balance low retained' && entry.eventType === 'balance.low'))
 
     // Delegated admin can still manage regular non-verifier destinations.
     const regular = await call(server.port, 'POST', `${base}/destinations`, {

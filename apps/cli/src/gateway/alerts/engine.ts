@@ -196,8 +196,6 @@ export class GatewayAlerts {
 
   private async _tick(): Promise<void> {
     const workspaces = this._store.listWorkspaces()
-    // Read at most once per pass, and only when a destination takes verifier alerts.
-    let verifier: Promise<VerifierSnapshot | null> | undefined
     await this._checkSpendTracking(workspaces)
     for (const workspace of workspaces) {
       if (this._stopped) return
@@ -212,7 +210,7 @@ export class GatewayAlerts {
       if (workspace.isDefault && groups.has('verifier') && this._options.verifier) {
         const read = this._options.verifier
         await this._safely(async () => {
-          const snapshot = await (verifier ??= read())
+          const snapshot = await read()
           if (snapshot) await this._checkVerifier(workspace, checkVerifier(snapshot, this._now()))
           else this._closeVerifier(workspace.id)
         })
@@ -314,7 +312,7 @@ export class GatewayAlerts {
   }
 
   private async _checkVerifier(workspace: WorkspaceRecord, { issues, superseded, recovered }: VerifierCheck): Promise<void> {
-    const consoleUrl = this._link('/alerts')
+    const consoleUrl = this._link(`/alerts?workspace=${encodeURIComponent(workspace.id)}`)
     for (const issue of issues) {
       // Lost results cannot be recovered, so they are never repeated.
       if (issue.incident.startsWith(VERIFIER_EPOCH_UNSENT) && this._store.getAlertIncident(workspace.id, issue.incident)) continue

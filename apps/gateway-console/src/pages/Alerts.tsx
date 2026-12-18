@@ -5,7 +5,7 @@ import { api } from '../api'
 import type { AlertDelivery, AlertDestination, AlertsConfig, AlertSettings, VerifierAlertSummary } from '../api/types'
 import { useConsole } from '../app/context'
 import { Icon } from '../components/icons'
-import { Badge, CodeBlock, ConfirmDialog, EmptyState, ErrorAlert, LoadingRows, Mono, PageHeader, Panel, QueryView, SecretReveal, Segmented, SelectField, Switch } from '../components/ui'
+import { Badge, CodeBlock, ConfirmDialog, EmptyState, ErrorAlert, Mono, PageHeader, Panel, QueryView, SecretReveal, Segmented, SelectField, Switch } from '../components/ui'
 import {
   ALERT_GROUPS, alertGroupsFor, alertSettingsDraft, alertSettingsErrors, alertSettingsInput, destinationChanges, destinationReady, EMPTY_DESTINATION, KIND_LABELS,
   newDestinationInput, REPEAT_OPTIONS, TARGET_FIELD, verifierStatusText, WEBHOOK_VERIFY_SNIPPET, type AlertSettingsDraft, type DestinationDraft,
@@ -285,15 +285,16 @@ export default function Alerts() {
   return (
     <div className="gc-page">
       <PageHeader title="Alerts" description={`Hear about low credits and spend limits in ${workspace.name} before requests start failing.`} />
-      {config.isLoading ? <LoadingRows /> : config.data ? (
-        <div className="gc-stack">
-          {config.error ? <ErrorAlert error={config.error} title="Could not refresh alerts" onRetry={() => void config.refetch()} /> : null}
-          {canManageVerifier && config.data.verifierAvailable && config.data.verifier && <VerifierStatus verifier={config.data.verifier} />}
-          <Destinations workspaceId={workspace.id} config={config.data} canManageVerifier={canManageVerifier} />
-          <Thresholds workspaceId={workspace.id} settings={config.data.settings} />
-          <Deliveries workspaceId={workspace.id} destinations={config.data.destinations} />
-        </div>
-      ) : config.error ? <ErrorAlert error={config.error} onRetry={() => void config.refetch()} /> : null}
+      <QueryView query={config} keepDataOnError refreshErrorTitle="Could not refresh alerts">
+        {(data) => (
+          <div className="gc-stack">
+            {canManageVerifier && data.verifierAvailable && data.verifier && <VerifierStatus verifier={data.verifier} />}
+            <Destinations workspaceId={workspace.id} config={data} canManageVerifier={canManageVerifier} />
+            <Thresholds workspaceId={workspace.id} settings={data.settings} />
+            <Deliveries workspaceId={workspace.id} destinations={data.destinations} />
+          </div>
+        )}
+      </QueryView>
     </div>
   )
 }

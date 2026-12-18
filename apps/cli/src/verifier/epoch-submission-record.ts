@@ -1,7 +1,7 @@
-import { readdir, rm } from 'node:fs/promises'
+import { readdir, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { readJsonIfExists, writeJsonAtomic } from './atomic-files.js'
-import { epochDirectory } from './audit-artifacts.js'
+import { epochDirectory, type VerifierRunManifestV1 } from './audit-artifacts.js'
 import { epochRunManifests } from './epoch-overview.js'
 import { epochSubmissionRunId } from './epoch-plan.js'
 import { modelAuditsDirectory, type PreparedRowDecisionV1 } from './model-audit.js'
@@ -66,16 +66,13 @@ export interface UnsentEpochRuns {
   outstanding: { at: string; items: string[] } | null
 }
 
-/**
- * What of `epoch` may never have reached the chain, or null when everything was covered or it was
- * already reported. A data dir from a CLI that did not keep the record yet counts as covered when the
- * epoch's merged submission has a ledger with every model submitted.
- */
-export async function unsentEpochRuns(evidenceDir: string, epoch: string): Promise<UnsentEpochRuns | null> {
-  const manifests = await epochRunManifests(evidenceDir, epoch)
-  if (manifests.length === 0) return null
-  const record = await readJsonIfExists<SubmittedRunsV1>(recordPath(evidenceDir, epoch)).catch(() => null)
-  if (record?.unsentReportedAt) return null
+async function reconcileEpochManifests(
+  evidenceDir: string,
+  epoch: string,
+  manifests: readonly VerifierRunManifestV1[],
+  record: SubmittedRunsV1 | null,
+): Promise<UnsentEpochRuns | null> {
+  if (manifests.length === 0 || record?.unsentReportedAt) return null
   const covered = new Set(record?.runIds ?? [])
   const missing = manifests.filter((manifest) => !covered.has(manifest.runId))
   const outstanding = record?.outstanding && record.outstanding.items.length > 0 ? record.outstanding : null
@@ -90,29 +87,54 @@ export async function unsentEpochRuns(evidenceDir: string, epoch: string): Promi
 }
 
 /**
+ * What of `epoch` may never have reached the chain, or null when everything was covered or it was
+ * already reported. A data dir from a CLI that did not keep the record yet counts as covered when the
+ * epoch's merged submission has a ledger with every model submitted.
+ */
+export async function unsentEpochRuns(evidenceDir: string, epoch: string): Promise<UnsentEpochRuns | null> {
+  const record = await readJsonIfExists<SubmittedRunsV1>(recordPath(evidenceDir, epoch)).catch(() => null)
+  if (record?.unsentReportedAt) return null
+  const manifests = await epochRunManifests(evidenceDir, epoch)
+  return reconcileEpochManifests(evidenceDir, epoch, manifests, record)
+}
+
+/**
  * Unreported expired numeric epochs strictly before `currentEpoch`, newest first, that still have
  * unsent runs or outstanding items on disk (covers multi-epoch outages as well as `currentEpoch - 1`).
+ * Parses the `runs/` directory once instead of rescanning every manifest per historical epoch.
  */
 export async function unsentExpiredEpochs(evidenceDir: string, currentEpoch: bigint): Promise<UnsentEpochRuns[]> {
   if (currentEpoch === 0n) return []
-  const epochs = new Set<bigint>([currentEpoch - 1n])
+  const runsDir = join(evidenceDir, 'runs')
+  let names: string[]
   try {
-    const names = await readdir(join(evidenceDir, 'runs'))
-    for (const name of names) {
-      if (!name.endsWith('.json') || name.endsWith('.summary.json')) continue
-      const manifest = await readJsonIfExists<{ epoch?: unknown }>(join(evidenceDir, 'runs', name)).catch(() => null)
-      if (typeof manifest?.epoch === 'string' && /^\d+$/.test(manifest.epoch)) {
-        const value = BigInt(manifest.epoch)
-        if (value < currentEpoch) epochs.add(value)
-      }
-    }
+    names = await readdir(runsDir)
   } catch {
-    // Missing or unreadable runs dir: fall back to checking currentEpoch - 1 only.
+    return []
   }
-  const ordered = [...epochs].sort((left, right) => (left > right ? -1 : left < right ? 1 : 0))
+  const byEpoch = new Map<bigint, VerifierRunManifestV1[]>()
+  for (const name of names) {
+    if (!name.endsWith('.json') || name.endsWith('.summary.json')) continue
+    try {
+      const parsed = JSON.parse(await readFile(join(runsDir, name), 'utf8')) as VerifierRunManifestV1
+      if (parsed.kind !== 'antseed-verifier-run-manifest' || typeof parsed.epoch !== 'string' || !/^\d+$/.test(parsed.epoch)) continue
+      const epochValue = BigInt(parsed.epoch)
+      if (epochValue >= currentEpoch) continue
+      const list = byEpoch.get(epochValue)
+      if (list) list.push(parsed)
+      else byEpoch.set(epochValue, [parsed])
+    } catch {
+      // A manifest being written or a foreign file: ignore it.
+    }
+  }
+  const ordered = [...byEpoch.entries()].sort(([left], [right]) => (left > right ? -1 : left < right ? 1 : 0))
   const results: UnsentEpochRuns[] = []
-  for (const epoch of ordered) {
-    const unsent = await unsentEpochRuns(evidenceDir, epoch.toString())
+  for (const [epochValue, manifests] of ordered) {
+    const epoch = epochValue.toString()
+    const record = await readJsonIfExists<SubmittedRunsV1>(recordPath(evidenceDir, epoch)).catch(() => null)
+    if (record?.unsentReportedAt) continue
+    manifests.sort((left, right) => (left.completedAt ?? '').localeCompare(right.completedAt ?? ''))
+    const unsent = await reconcileEpochManifests(evidenceDir, epoch, manifests, record)
     if (unsent) results.push(unsent)
   }
   return results

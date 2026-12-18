@@ -22,14 +22,14 @@ export const MAX_ALERT_DESTINATIONS = 20
 const KINDS: readonly AlertDestinationKind[] = ['webhook', 'telegram', 'email']
 const MAX_EMAILS = 10
 const SIGNING_SECRET_PREFIX = 'whsec_'
-export const VERIFIER_ALERTS_FORBIDDEN_MESSAGE = 'Only organization admins in the default workspace can manage verifier alerts'
+const VERIFIER_ALERTS_FORBIDDEN_MESSAGE = 'Only organization admins in the default workspace can manage verifier alerts'
 
 export interface AlertDestinationAccess {
   /** Whether the caller may manage destinations subscribed to host-wide verifier alerts. */
   allowVerifier?: boolean
 }
 
-function requireVerifierAccess(workspace: WorkspaceRecord, events: readonly AlertEventGroup[], access?: AlertDestinationAccess): void {
+export function requireVerifierAccess(workspace: WorkspaceRecord, events: readonly AlertEventGroup[], access?: AlertDestinationAccess): void {
   if (events.includes('verifier') && !(workspace.isDefault && access?.allowVerifier)) {
     throw new ConsoleError(403, 'forbidden', VERIFIER_ALERTS_FORBIDDEN_MESSAGE)
   }

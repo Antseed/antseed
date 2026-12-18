@@ -5,7 +5,7 @@
  */
 import { formatEther } from 'ethers'
 import { readJsonIfExists } from '../../verifier/atomic-files.js'
-import { LOW_GAS_WEI, readVerifierHealthFile, verifierEvidenceDir, verifierWatchLockPath, type VerifierHealthV1, type WatchHealth } from '../../verifier/health.js'
+import { isWatchTickActive, LOW_GAS_WEI, readVerifierHealthFile, verifierEvidenceDir, verifierWatchLockPath, type VerifierHealthV1, type WatchHealth } from '../../verifier/health.js'
 import type { VerifierAlertSummary } from '../console-api/types.js'
 import { processExists } from '../process-exists.js'
 import type { VerifierIssue, VerifierRecoveryType } from './events.js'
@@ -86,7 +86,7 @@ export interface VerifierCheck {
 function stoppedReason(watch: WatchHealth, alive: boolean, now: number): string | null {
   if (watch.once) return null
   if (!alive) return 'The verifier watch process is gone, so nothing is audited or submitted.'
-  const ticking = watch.lastTickFinishedAt === null || watch.lastTickStartedAt > watch.lastTickFinishedAt
+  const ticking = isWatchTickActive(watch)
   // Within a tick, audit and build progress refreshes `lastProgressAt` (tied to the active tick).
   const progress = watch.lastProgressAt != null && watch.lastProgressAt >= watch.lastTickStartedAt ? watch.lastProgressAt : 0
   const since = ticking ? Math.max(watch.lastTickStartedAt, progress) : watch.lastTickFinishedAt!
@@ -141,20 +141,30 @@ export function checkVerifier({ health, watchAlive }: VerifierSnapshot, now: num
   if (submit) {
     const reason = sentence(submit.message ?? 'The verifier recorded no reason')
     const balance = /^\d+$/.test(submit.ethBalanceWei ?? '') ? BigInt(submit.ethBalanceWei!) : null
-    const gasData = { auditor_address: submit.auditorAddress, eth_balance: balance === null ? null : formatEther(balance) }
-    const wallet = submit.auditorAddress ? `the auditor wallet ${submit.auditorAddress}` : 'the auditor wallet'
+    const usesBuyerIdentity = submit.usesBuyerIdentity === true
+    const auditorAddress = usesBuyerIdentity ? null : submit.auditorAddress
+    const gasData = { auditor_address: auditorAddress, eth_balance: balance === null ? null : formatEther(balance) }
+    const wallet = auditorAddress ? `the auditor wallet ${auditorAddress}` : 'the auditor wallet'
+    const separateSignerAdvice = usesBuyerIdentity
+      ? 'Configure a separate approved auditor keystore (verifier.keystore) and fund that wallet with ETH on Base instead of sending funds to the buyer signing wallet.'
+      : null
     const gasOutActive = submit.kind === 'gas_out' || (submit.gasOut !== undefined && submit.gasOut !== null)
     const freshBalance = submit.ethBalanceAt === undefined || submit.ethBalanceAt === submit.at
     if (gasOutActive) {
       add({
         type: 'verifier.gas_out', severity: 'critical', title: 'Auditor wallet is out of ETH',
-        message: `A submit failed because it cannot pay for gas. Send ETH on Base to ${wallet}.`, data: gasData,
+        message: separateSignerAdvice
+          ? `A submit failed because it cannot pay for gas. ${separateSignerAdvice}`
+          : `A submit failed because it cannot pay for gas. Send ETH on Base to ${wallet}.`,
+        data: gasData,
       })
       check.superseded.push('verifier.gas_low')
     } else if (balance !== null && balance < LOW_GAS_WEI) {
       add({
         type: 'verifier.gas_low', severity: 'warning', title: 'Auditor wallet is low on ETH',
-        message: `${formatEther(balance)} ETH left, below ${formatEther(LOW_GAS_WEI)} ETH. Send ETH on Base to ${wallet} so results can still be submitted.`,
+        message: separateSignerAdvice
+          ? `${formatEther(balance)} ETH left, below ${formatEther(LOW_GAS_WEI)} ETH. ${separateSignerAdvice}`
+          : `${formatEther(balance)} ETH left, below ${formatEther(LOW_GAS_WEI)} ETH. Send ETH on Base to ${wallet} so results can still be submitted.`,
         data: gasData,
       })
       check.superseded.push('verifier.gas_out')

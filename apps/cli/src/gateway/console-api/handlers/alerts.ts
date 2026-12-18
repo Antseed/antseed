@@ -5,8 +5,7 @@
 import { emailConfigured } from '../../alerts/channels.js'
 import {
   alertDeliveryView, alertDestinationView, alertSettingsView, createAlertDestination, deleteAlertDestination,
-  findAlertDestination, rotateAlertSigningSecret, updateAlertDestination, updateAlertSettings,
-  VERIFIER_ALERTS_FORBIDDEN_MESSAGE,
+  findAlertDestination, requireVerifierAccess, rotateAlertSigningSecret, updateAlertDestination, updateAlertSettings,
 } from '../../services/alerts.js'
 import type { WorkspaceRecord } from '../../store.js'
 import { isOrgAdmin, requestActor, requireWorkspaceAccess } from '../access.js'
@@ -72,9 +71,7 @@ export function registerAlertRoutes(router: ConsoleRouter, deps: ConsoleDeps): v
   router.add('POST', '/workspaces/:id/alerts/destinations/:dest/test', async (request): Promise<AlertTestResult> => {
     const ws = workspace(request)
     const destination = findAlertDestination(deps, ws, request.params['dest'] ?? '')
-    if (destination.events.includes('verifier') && !canAccessVerifier(ws, request)) {
-      throw new ConsoleError(403, 'forbidden', VERIFIER_ALERTS_FORBIDDEN_MESSAGE)
-    }
+    requireVerifierAccess(ws, destination.events, { allowVerifier: canAccessVerifier(ws, request) })
     if (!deps.alerts) throw new ConsoleError(503, 'alerts_unavailable', 'Alerts are not running in this gateway.')
     return deps.alerts.sendTest(destination)
   })
@@ -87,9 +84,6 @@ export function registerAlertRoutes(router: ConsoleRouter, deps: ConsoleDeps): v
 
   router.add('GET', '/workspaces/:id/alerts/deliveries', async (request): Promise<AlertDelivery[]> => {
     const ws = workspace(request)
-    const allowVerifier = canAccessVerifier(ws, request)
-    const deliveries = store.listAlertDeliveries(ws.id)
-    return (allowVerifier ? deliveries : deliveries.filter((entry) => !entry.eventType.startsWith('verifier.')))
-      .map(alertDeliveryView)
+    return store.listAlertDeliveries(ws.id, { includeVerifier: canAccessVerifier(ws, request) }).map(alertDeliveryView)
   })
 }

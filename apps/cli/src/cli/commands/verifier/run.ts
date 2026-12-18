@@ -88,7 +88,7 @@ import {
 import {
   DEFAULT_MAX_RESERVE_AMOUNT_USDC,
   depositShortfall,
-  preRunError,
+  PreRunError,
   type PreRunProblems,
 } from '../../../verifier/pre-run-checks.js'
 import { buyerCapShortfall, describeAuditPriceCap, requiredBuyerCap, resolveAuditPriceCaps } from '../../../verifier/audit-price.js'
@@ -769,6 +769,24 @@ export function registerVerifierRunCommand(verifier: Command): void {
  * epoch is nearly over.
  */
 /**
+ * Whether a run scanned pending confirmations for every configured model of the monitored auditor,
+ * so its countdown may replace the shared epoch deadline in `health.json`.
+ */
+export function isFullConfirmationScan(input: {
+  assigned: boolean
+  configuredModels: readonly string[]
+  scannedModels: readonly string[]
+  resumeRun: boolean
+  confirmEnabled: boolean
+  auditorFlag?: string
+}): boolean {
+  if (input.resumeRun || !input.confirmEnabled || Boolean(input.auditorFlag?.trim())) return false
+  if (input.assigned) return true
+  const scanned = new Set(input.scannedModels.map((model) => model.toLowerCase()))
+  return input.configuredModels.every((model) => scanned.has(model.toLowerCase()))
+}
+
+/**
  * The exit code of `verifier run` after its rounds. The last round decides: a build or an audit that
  * failed in an early round and was finished, or left for its spaced retry, by a later one does not
  * fail the command, and `verifier watch` does not report a finished tick as failed.
@@ -1014,18 +1032,33 @@ export async function runVerifierRound(
       const judgedByOthers = new Map<string, number>()
       // Verdicts other auditors reported this epoch that still need more auditors: their sellers
       // are audited here too, as the same model, on this auditor's own probes.
+      const configuredModels = configuredVerifierModels(config.verifier)
+      const confirmationModels = assignedModels ? configuredModels : requestedModels
       const { targets: confirmations, minConfirmationRemainingSec } = requestedResumeManifest || options.confirm === false
         ? { targets: new Map<string, Map<string, ConfirmationTarget>>(), minConfirmationRemainingSec: undefined }
         : await loadRunConfirmations({
           config, dataDir: globalOptions.dataDir, auditorFlag: options.auditor, epochWindow, approvedAuditors, now: await clock(), testTiming,
           // An explicit model run confirms only that model's reports; the assigned run confirms
           // every audited model's it is responsible for.
-          models: assignedModels ? configuredVerifierModels(config.verifier) : requestedModels,
+          models: confirmationModels,
         })
+      const confirmationCheckedAt = Date.now()
+      const fullConfirmationScan = isFullConfirmationScan({
+        assigned: Boolean(assignedModels),
+        configuredModels,
+        scannedModels: confirmationModels,
+        resumeRun: Boolean(requestedResumeManifest),
+        confirmEnabled: options.confirm !== false,
+        auditorFlag: options.auditor,
+      })
       if (epochWindow.source === 'onchain') {
         await updateVerifierHealth(evidenceDir, (current) => ({
-          epoch: epochHealth(current.epoch, { epoch: epochWindow.epoch, endsAt: epochWindow.endsAt, minConfirmationRemainingSec }),
-        }))
+          epoch: epochHealth(current.epoch, {
+            epoch: epochWindow.epoch,
+            endsAt: epochWindow.endsAt,
+            ...(fullConfirmationScan ? { minConfirmationRemainingSec, confirmationCheckedAt } : {}),
+          }, confirmationCheckedAt),
+        }), confirmationCheckedAt)
       }
       // Models outside this run's own models are audited only for the sellers awaiting a confirmation.
       const confirmationOnly = new Map<string, Map<string, ConfirmationTarget>>([...confirmations].filter(([model]) => (
@@ -1638,17 +1671,17 @@ export async function runVerifierRound(
           throw new Error(`peer ${selectedPeerId} does not currently advertise any selected verifier model`)
         }
         // Problems on the auditor's side stop the run here, before any request is paid for.
-        const { problems: preRunProblems, ...preRunCauses } = await collectRunWideProblems({
+        const preRun = await collectRunWideProblems({
           config,
           dataDir: globalOptions.dataDir,
           epochSource: epochWindow.source,
           reserveUsdc: proxy.settings?.maxReserveAmountUsdc ?? null,
           sellerPeerIds: preparedModels.flatMap(({ targets }) => targets.map((target) => target.peer.peerId)),
         })
-        if (preRunProblems.length > 0) {
-          if (!options.ignorePreRunChecks) throw preRunError(preRunProblems, preRunCauses)
-          console.log(chalk.yellow(`Ignoring ${preRunProblems.length} pre-run problem(s) (--ignore-pre-run-checks):`))
-          for (const problem of preRunProblems) console.log(chalk.yellow(`  - ${problem}`))
+        if (preRun.problems.length > 0) {
+          if (!options.ignorePreRunChecks) throw new PreRunError(preRun)
+          console.log(chalk.yellow(`Ignoring ${preRun.problems.length} pre-run problem(s) (--ignore-pre-run-checks):`))
+          for (const problem of preRun.problems) console.log(chalk.yellow(`  - ${problem}`))
         }
         status = {
           version: 1,

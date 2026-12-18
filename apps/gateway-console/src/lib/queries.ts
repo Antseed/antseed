@@ -1,5 +1,5 @@
 import { queryOptions, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { api, type ApiClient, type UsageFilter } from '../api'
+import { api, isApiError, type ApiClient, type UsageFilter } from '../api'
 import type { AlertsConfig, Workspace } from '../api/types'
 import { isDepositPending } from './channels'
 
@@ -199,12 +199,20 @@ export const ALERTS_VERIFIER_REDISCOVER_MS = 5 * 60_000
 
 /**
  * Poll every minute while a verifier is present, slower when a current gateway explicitly reports none
- * (so a verifier started later or a transient snapshot read failure still appears), and stop only on
- * older gateways that omit `verifierAvailable`.
+ * or when the initial request fails with a transient error (so a verifier started later or a gateway
+ * recovering from an outage still appears), and stop on older gateways that omit `verifierAvailable`
+ * or after auth/permission/not-found errors.
  */
-export function alertsRefetchInterval(data: Pick<AlertsConfig, 'verifierAvailable'> | undefined): number | false {
+export function alertsRefetchInterval(
+  data: Pick<AlertsConfig, 'verifierAvailable'> | undefined,
+  error?: unknown,
+): number | false {
   if (data?.verifierAvailable === true) return ALERTS_VERIFIER_POLL_MS
   if (data?.verifierAvailable === false) return ALERTS_VERIFIER_REDISCOVER_MS
+  if (data === undefined && error) {
+    if (isApiError(error) && (error.status === 401 || error.status === 403 || error.status === 404)) return false
+    return ALERTS_VERIFIER_REDISCOVER_MS
+  }
   return false
 }
 
@@ -213,7 +221,7 @@ export function alertsConfigQueryOptions(workspaceId: string, enabled = true, fe
     queryKey: qk.alerts(workspaceId),
     queryFn: () => fetchAlerts(workspaceId),
     enabled,
-    refetchInterval: (query) => alertsRefetchInterval(query.state.data),
+    refetchInterval: (query) => alertsRefetchInterval(query.state.data, query.state.error),
   })
 }
 

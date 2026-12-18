@@ -114,4 +114,4 @@ Stopping `verifier watch` on purpose also raises `verifier.stopped`. When you st
 
 ## Who can see and change alerts
 
-Workspace admins and organization admins can open **Alerts**, change thresholds, and add, edit, test or remove destinations. Host verifier status, verifier delivery logs, and destinations subscribed to **Verifier** are restricted to organization admins in the Default workspace. Every change is recorded in the audit log. Alerts link to the console only when the gateway has a public URL (`--public-url`, or a tunnel).
+Workspace admins and organization admins can open **Alerts**, change thresholds, and add, edit, test or remove ordinary destinations. Host verifier status and verifier delivery logs are visible only to organization admins in the Default workspace. Default workspace admins who are not organization admins can see destinations subscribed to **Verifier** in read-only form, but cannot change, test, rotate secrets on, or remove them, nor subscribe destinations to **Verifier**. Every change is recorded in the audit log. Alerts link to the console only when the gateway has a public URL (`--public-url`, or a tunnel).

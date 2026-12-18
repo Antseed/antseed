@@ -478,7 +478,7 @@ test('verifier incidents alert once each and recover; nothing is read without a 
   destination(['verifier'])
   assert.deepEqual(await tick(), ['verifier.stopped'])
   assert.equal(sent[0]!.event.title, 'Default: verifier stopped')
-  assert.equal(sent[0]!.event.data['console_url'], 'https://gateway.example.test/console/alerts')
+  assert.equal(sent[0]!.event.data['console_url'], `https://gateway.example.test/console/alerts?workspace=${workspaceId()}`)
   assert.deepEqual(await tick(), [], 'once while it stays stopped')
   snapshot = { health: healthy, watchAlive: true }
   assert.deepEqual(await tick(), ['verifier.running'])
