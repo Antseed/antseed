@@ -2130,3 +2130,91 @@ test('input-overhead excludes signed free-allowance responses from paid verdicts
   assert.equal(mixedUnder.crowd, undefined)
   valid(JSON.parse(JSON.stringify(mixedUnder)) as InputOverheadV1, 'a')
 })
+
+test('an encrypted signed request (antseed_e2e) with plaintext usage is rejected at run time and never poisons crowd validation', async () => {
+  const encryptedEnvelope = new TextEncoder().encode(JSON.stringify({
+    model: SERVICE,
+    stream: false,
+    max_tokens: 1,
+    antseed_e2e: { v: 3, recipients: [], ct: 'opaque-ciphertext' },
+  }))
+  const signed = new Map<string, number>()
+  const bodies = new Map<string, Uint8Array>()
+  const encryptedPeers = new Set(['c'])
+  const fetchFn: typeof fetch = async (_url, init) => {
+    const headers = new Headers(init?.headers)
+    const requestId = headers.get('x-antseed-request-id')!
+    const peer = headers.get('x-antseed-pin-peer')!
+    const rawBody = init!.body as Uint8Array
+    const content = (JSON.parse(new TextDecoder().decode(rawBody)) as { messages: Array<{ content: string }> }).messages[0]!.content
+    bodies.set(requestId, encryptedPeers.has(peer) ? encryptedEnvelope : rawBody)
+    signed.set(requestId, referenceCount7(content))
+    return Response.json({}, {
+      headers: {
+        'x-antseed-request-id': requestId,
+        'x-antseed-input-tokens': '100',
+        'x-antseed-output-tokens': '1',
+        'x-antseed-total-tokens': '101',
+        'x-antseed-input-usd-per-million': '1',
+        'x-antseed-output-usd-per-million': '2',
+        'x-antseed-estimated-cost-usd': '0.000102',
+      },
+    })
+  }
+  const responseAuthReader: ResponseAuthReader = {
+    async waitForVerified(input) {
+      const tokens = signed.get(input.requestId)!
+      return {
+        requestId: input.requestId,
+        status: 'verified',
+        responseAuth: signedRecord(input),
+        signedPreimages: {
+          encoding: 'antseed-http-codec-v1',
+          signatureEncoding: 'antseed-response-auth-signing-v1',
+          requestBase64: signedRequestBase64(input.requestId, bodies.get(input.requestId)),
+          responseBase64: Buffer.from(encodeHttpResponse({
+            requestId: input.requestId,
+            statusCode: 200,
+            headers: {},
+            body: new TextEncoder().encode(JSON.stringify({ usage: { prompt_tokens: tokens } })),
+          })).toString('base64'),
+          responseAuthSigningBase64: 'AA==',
+          requestHash: `0x${'44'.repeat(32)}`,
+          responseHash: `0x${'55'.repeat(32)}`,
+        },
+        failureReason: null,
+      }
+    },
+    close() {},
+  }
+  const screen = createInputOverheadScreen<null>({
+    sellers: [{ peerId: 'a', service: SERVICE }, { peerId: 'b', service: SERVICE }, { peerId: 'c', service: SERVICE }],
+    proxyBaseUrl: 'http://127.0.0.1:8390',
+    responseAuthReader,
+    limiter: new ConcurrencyLimiter(4),
+    fetchFn,
+    reference: async () => measureInputOverheadReference({ ask: referenceAsk() }),
+  })
+
+  // Plaintext audited seller `a` with plaintext backer `b` and encrypted crowd seller `c`: `c` is left unmeasured and excluded from backers.
+  const cleanRecord = await screen.check({ peerId: 'a', service: SERVICE }, null)
+  assert.equal(cleanRecord.outcome, 'clean', cleanRecord.reason ?? '')
+  assert.deepEqual(cleanRecord.crowd!.backers.map((entry) => entry.peerId), ['b'])
+  assert.equal(cleanRecord.crowd!.counts.includes(null), true)
+  valid(JSON.parse(JSON.stringify(cleanRecord)) as InputOverheadV1, 'a')
+
+  // Audited seller `c` itself signing an encrypted request: stays unmeasured/inconclusive and validates cleanly.
+  const encryptedAudited = await screen.check({ peerId: 'c', service: SERVICE }, null)
+  assert.equal(encryptedAudited.outcome, 'inconclusive')
+  assert.equal(encryptedAudited.seller[0]!.signedInputTokens, null)
+  assert.equal(encryptedAudited.seller[0]!.failureReason, 'the request the seller signed is not the call\'s request')
+  valid(JSON.parse(JSON.stringify(encryptedAudited)) as InputOverheadV1, 'c')
+
+  // Tampering the encrypted seller's stored count to claim the plaintext response usage still fails replay validation.
+  const tampered = JSON.parse(JSON.stringify(encryptedAudited)) as InputOverheadV1
+  tampered.seller[0]!.signedInputTokens = tampered.reference.count!
+  assert.throws(
+    () => validateInputOverhead(tampered, { auditedPeerId: 'c', auditedService: SERVICE }),
+    /input overhead check: the seller's signed request is not the long text/,
+  )
+})

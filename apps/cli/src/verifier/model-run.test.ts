@@ -28,6 +28,7 @@ import {
   type PeerInfo,
   type StoredResponseAuth,
 } from '@antseed/node'
+import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from '@antseed/node/worker-e2e'
 import { ConcurrencyLimiter } from './audit-concurrency.js'
 import { readingsOfEvidence, validateCheckRecordsAgainstSummary } from './audit-checks.js'
 import { createBillingScreen, measureBillingReference, validateBilling } from './methods/billing/billing.js'
@@ -3010,4 +3011,78 @@ test('a provider that lists the model cheaper over another API is probed in that
   assert.deepEqual(auditableSellers([target], ['gpt-5'], { ...targetPolicy, minReputation: 50, billingEnabled: true }, 'billing'), [
     { peerId: target.peerId, service: 'gpt-5', protocols: ['openai-chat-completions'], provider: 'mixed' },
   ])
+})
+
+test('target eligibility and crowds skip colony pool worker-encrypted routes across chat and billing', () => {
+  const offer = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
+  const model = 'GPT-5.6-SOL'
+  const policy = { ...targetPolicy, minReputation: 50, billingEnabled: true }
+  const colonyPool = peer({
+    peerId: '22'.repeat(20) as PeerId,
+    providers: ['colony-pool'],
+    capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1, WORKER_E2E_CAPABILITY, workerE2EProviderCapability('colony-pool')],
+    providerPricing: { 'colony-pool': { defaults: offer, services: { [model]: offer } } },
+    providerServiceApiProtocols: { 'colony-pool': { services: { [model]: ['openai-chat-completions'] } } },
+    reputationScore: 90,
+  } as unknown as Partial<PeerInfo>)
+
+  assert.deepEqual(classifyVerificationTarget(colonyPool, model.toLowerCase(), policy), {
+    eligible: false,
+    code: 'policy_rejected',
+    service: model,
+    reason: 'colony pool worker encryption is not audited',
+  })
+  assert.deepEqual(classifyVerificationTarget(colonyPool, model.toLowerCase(), { ...policy, billingEnabled: false }), {
+    eligible: false,
+    code: 'policy_rejected',
+    service: model,
+    reason: 'colony pool worker encryption is not audited',
+  })
+  assert.deepEqual(auditableSellers([colonyPool], [model], policy, 'chat'), [])
+  assert.deepEqual(auditableSellers([colonyPool], [model], policy, 'billing'), [])
+  assert.deepEqual(auditableSellerOffers([colonyPool], [model], policy, 'chat'), [])
+  assert.deepEqual(auditableSellerOffers([colonyPool], [model], policy, 'billing'), [])
+
+  // Mixed peer: cheaper plaintext Chat provider + colony-pool Responses provider on the same model.
+  // Full audit (with billing) and billing crowd skip it because the native billing route hits colony-pool;
+  // chat-only classification and chat crowd keep the plaintext Chat route auditable.
+  const cheaperOffer = { inputUsdPerMillion: 0.5, outputUsdPerMillion: 1 }
+  const mixedSameModel = peer({
+    peerId: '33'.repeat(20) as PeerId,
+    providers: ['openai', 'colony-pool'],
+    capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1, WORKER_E2E_CAPABILITY, workerE2EProviderCapability('colony-pool')],
+    providerPricing: {
+      openai: { defaults: cheaperOffer, services: { [model]: cheaperOffer } },
+      'colony-pool': { defaults: offer, services: { [model]: offer } },
+    },
+    providerServiceApiProtocols: {
+      openai: { services: { [model]: ['openai-chat-completions'] } },
+      'colony-pool': { services: { [model]: ['openai-responses'] } },
+    },
+    reputationScore: 90,
+  } as unknown as Partial<PeerInfo>)
+  assert.deepEqual(classifyVerificationTarget(mixedSameModel, model.toLowerCase(), policy), {
+    eligible: false,
+    code: 'policy_rejected',
+    service: model,
+    reason: 'colony pool worker encryption is not audited',
+  })
+  assert.deepEqual(classifyVerificationTarget(mixedSameModel, model.toLowerCase(), { ...policy, billingEnabled: false }), {
+    eligible: true,
+    service: model,
+  })
+  assert.deepEqual(auditableSellers([mixedSameModel], [model], policy, 'billing'), [])
+  assert.deepEqual(auditableSellers([mixedSameModel], [model], policy, 'chat').map((entry) => entry.peerId), [mixedSameModel.peerId])
+
+  // Spoofed WORKER_E2E_CAPABILITY without the provider-scoped cap on an ordinary provider stays audited on both routes.
+  const spoofedPlaintext = peer({
+    peerId: '44'.repeat(20) as PeerId,
+    providers: ['openai'],
+    capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1, WORKER_E2E_CAPABILITY],
+    providerPricing: { openai: { defaults: offer, services: { [model]: offer } } },
+    providerServiceApiProtocols: { openai: { services: { [model]: ['openai-chat-completions'] } } },
+    reputationScore: 90,
+  } as unknown as Partial<PeerInfo>)
+  assert.deepEqual(classifyVerificationTarget(spoofedPlaintext, model.toLowerCase(), policy), { eligible: true, service: model })
+  assert.deepEqual(auditableSellers([spoofedPlaintext], [model], policy, 'billing').map((entry) => entry.peerId), [spoofedPlaintext.peerId])
 })

@@ -16,7 +16,7 @@ import { SIGNED_REQUEST_TRIES, sellerAskInput, type SignedSellerRequestInput, ty
 import { createCrowdDeadline, createCrowdVoteCache } from '../shared/crowd-votes.js'
 import { tallyCrowdVotes } from '../shared/token-tolerance.js'
 import { asError, peerComparisonKey, untilAbortedOr } from '../../utils.js'
-import { askSignedInput, signedAsStored, signedFor, signedUsage } from './signed-input.js'
+import { askSignedInput, checkSignedInput } from './signed-input.js'
 
 /**
  * The tokenizer pre-check: a cheap screen `verifier run` runs before a seller's KBF questions.
@@ -946,10 +946,9 @@ export function validateTokenizerPrecheck(record: TokenizerPrecheckV1, auditedPe
     if (round.seller.length > rule.sellerAsks) throw new Error(`${where}: the seller was asked more often than the rule allows`)
     for (const ask of round.seller) {
       for (const [request, content] of askedTexts(ask, round)) {
-        // The signed response read once, for both checks.
-        const usage = signedUsage(request)
-        if (!signedAsStored(request, usage)) throw new Error(`${where}: the seller's input tokens are not the ones in its signed responses`)
-        if (!signedFor(request, content, usage)) throw new Error(`${where}: the seller's signed request is not the round's text`)
+        const problem = checkSignedInput(request, content)
+        if (problem === 'usage') throw new Error(`${where}: the seller's input tokens are not the ones in its signed responses`)
+        if (problem === 'mismatch') throw new Error(`${where}: the seller's signed request is not the round's text`)
       }
       if (sellerDelta(ask.base, ask.probed) !== ask.delta) throw new Error(`${where}: the seller's difference does not follow from its signed responses`)
     }
@@ -1037,9 +1036,9 @@ function validateTokenizerBackers(
     if (!ask?.probed) throw new Error(`${where} has no signed pair`)
     if (cacheBlocks(ask, rule)) throw new Error(`${where}: its response reports cached input`)
     for (const [request, content] of askedTexts(ask, probe)) {
-      const usage = signedUsage(request)
-      if (!signedAsStored(request, usage)) throw new Error(`${where}: its input tokens are not the ones in its signed responses`)
-      if (!signedFor(request, content, usage)) throw new Error(`${where}: its signed request is not the first round's text`)
+      const problem = checkSignedInput(request, content)
+      if (problem === 'usage') throw new Error(`${where}: its input tokens are not the ones in its signed responses`)
+      if (problem === 'mismatch') throw new Error(`${where}: its signed request is not the first round's text`)
       const signer = request.responseAuth?.record?.sellerPeerId
       if (typeof signer !== 'string' || peerKey(signer) !== peerKey(backer.peerId)) throw new Error(`${where}: its responses are not signed by it`)
       for (const id of request.requestIds) {

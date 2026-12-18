@@ -41,6 +41,7 @@ import {
   type StoredResponseAuth,
   type TokenPricingUsdPerMillion,
 } from '@antseed/node'
+import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from '@antseed/node/worker-e2e'
 import { parseRunningBuyerSettings, type RunningBuyerSettings } from './buyer-settings.js'
 import { auditedServiceNames } from './audited-models.js'
 import {
@@ -645,6 +646,25 @@ function rejectAdvertisedPrice(
   return priceRejection ? { eligible: false, code: 'price_above_reference', service, reason: priceRejection } : null
 }
 
+const COLONY_POOL_UNAUDITED_REASON = 'colony pool worker encryption is not audited'
+
+/**
+ * True when a request routed to `provider` for `normalizedService` on `peer` would be encrypted to
+ * a colony-pool worker (`peerServiceUsesWorkerE2E` in `@antseed/buyer-core`). Plaintext services on
+ * a mixed peer stay auditable so announcing `colony-pool-e2e.v2` alone cannot skip audits.
+ */
+function routeUsesWorkerE2E(
+  peer: PeerInfo,
+  provider: string | null | undefined,
+  normalizedService: string,
+): boolean {
+  const capabilities = peer.capabilities ?? []
+  if (!capabilities.includes(WORKER_E2E_CAPABILITY)) return false
+  if (!provider) return true
+  if (capabilities.includes(workerE2EProviderCapability(provider))) return true
+  return !providerOfferFor(peer, provider, normalizedService).listsService
+}
+
 /**
  * Price gate for pinned native billing probes (the billing check and its witnesses):
  * resolves the native offer the probes name their provider for (`planNativeBillingRoute`)
@@ -660,6 +680,9 @@ function checkNativeBillingRoutePriceGate(
 ): Extract<TargetEligibility, { eligible: false }> | null {
   const protocols = preferredBillingProtocols(peer, service)
   const { plan, offer: nativeAdvertised } = resolveNativeBillingOffer(peer, service, protocols)
+  if (plan && routeUsesWorkerE2E(peer, plan.provider, (plan.serviceId ?? matchedService).trim().toLowerCase())) {
+    return { eligible: false, code: 'policy_rejected', service, reason: COLONY_POOL_UNAUDITED_REASON }
+  }
   if (nativeAdvertised?.kind === 'invalid') {
     return {
       eligible: false,
@@ -684,7 +707,11 @@ function checkNativeBillingRoutePriceGate(
       reason: `could not read a valid native offer price for ${service}`,
     }
   }
-  return rejectAdvertisedPrice(resolveAdvertisedOffer(peer, matchedService), service, policy.priceCap)
+  const fallback = resolveAdvertisedOfferWithProvider(peer, matchedService)
+  if (routeUsesWorkerE2E(peer, fallback.provider, matchedService)) {
+    return { eligible: false, code: 'policy_rejected', service, reason: COLONY_POOL_UNAUDITED_REASON }
+  }
+  return rejectAdvertisedPrice(fallback.offer, service, policy.priceCap)
 }
 
 function classifyBillingWitness(
@@ -706,8 +733,11 @@ export function classifyVerificationTarget(
   const shared = checkSharedTargetEligibility(peer, normalizedModel, policy)
   if (!shared.eligible) return shared
 
-  const chatOffer = resolvePlannedChatOffer(peer, shared.service, shared.matchedService)
-  const chatRejection = rejectAdvertisedPrice(chatOffer, shared.service, policy.priceCap)
+  const chatRoute = resolvePlannedChatRoute(peer, shared.service, shared.matchedService)
+  if (routeUsesWorkerE2E(peer, chatRoute.provider, chatRoute.normalizedService)) {
+    return { eligible: false, code: 'policy_rejected', service: shared.service, reason: COLONY_POOL_UNAUDITED_REASON }
+  }
+  const chatRejection = rejectAdvertisedPrice(chatRoute.offer, shared.service, policy.priceCap)
   if (chatRejection) return chatRejection
 
   // The billing check probes the seller in its own API, on the offer that route is dispatched to: the audit pays that
@@ -897,10 +927,10 @@ function classifyOffer(offer: TokenPricingUsdPerMillion | undefined | null): Res
  * service (or that provider's defaults) is final, so an invalid one is refused rather than replaced
  * by a cheaper or valid fallback, which would let the audit pick a seller the buyer never routes to.
  */
-function resolveAdvertisedOffer(
+function resolveAdvertisedOfferWithProvider(
   peer: PeerInfo,
   normalizedModel: string,
-): ResolvedOffer {
+): { offer: ResolvedOffer; provider: string | null } {
   const providers = [
     ...peer.providers,
     ...(peer.metadata?.providers ?? []).map((entry) => entry.provider),
@@ -911,10 +941,10 @@ function resolveAdvertisedOffer(
     const listed = providerOfferFor(peer, provider, normalizedModel)
     if (!listed.listsService) continue
     const classified = classifyOffer(listed.offer)
-    if (classified) return classified
+    if (classified) return { offer: classified, provider }
   }
 
-  return peerDefaultOffer(peer)
+  return { offer: peerDefaultOffer(peer), provider: null }
 }
 
 /**
@@ -1124,12 +1154,16 @@ function resolveProviderOffer(peer: PeerInfo, provider: string, serviceId: strin
 }
 
 /**
- * The offer a pinned Chat Completions request is dispatched to: resolved via the same route
+ * The route and offer a pinned Chat Completions request is dispatched to: resolved via the same route
  * planner the buyer proxy uses (`resolvePeerRoutePlan` with `serviceFilterMode: 'lenient'`),
- * falling back to `resolveAdvertisedOffer` only when no protocol-level plan can be built
+ * falling back to `resolveAdvertisedOfferWithProvider` only when no protocol-level plan can be built
  * (for example, protocol-less legacy peer records).
  */
-function resolvePlannedChatOffer(peer: PeerInfo, service: string, matchedService: string): ResolvedOffer {
+function resolvePlannedChatRoute(
+  peer: PeerInfo,
+  service: string,
+  matchedService: string,
+): { offer: ResolvedOffer; provider: string | null; normalizedService: string } {
   const plan = resolvePeerRoutePlan(peer, 'openai-chat-completions', service, null, { serviceFilterMode: 'lenient' })
   if (plan) {
     const targetProtocol = plan.selection?.targetProtocol
@@ -1138,9 +1172,18 @@ function resolvePlannedChatOffer(peer: PeerInfo, service: string, matchedService
       : targetProtocol === 'openai-responses'
         ? '/v1/responses'
         : '/v1/chat/completions'
-    return resolveProviderOffer(peer, plan.provider, plan.serviceId ?? service, path)
+    return {
+      offer: resolveProviderOffer(peer, plan.provider, plan.serviceId ?? service, path),
+      provider: plan.provider,
+      normalizedService: (plan.serviceId ?? matchedService).trim().toLowerCase(),
+    }
   }
-  return resolveAdvertisedOffer(peer, matchedService)
+  const fallback = resolveAdvertisedOfferWithProvider(peer, matchedService)
+  return { offer: fallback.offer, provider: fallback.provider, normalizedService: matchedService }
+}
+
+function resolvePlannedChatOffer(peer: PeerInfo, service: string, matchedService: string): ResolvedOffer {
+  return resolvePlannedChatRoute(peer, service, matchedService).offer
 }
 
 /**

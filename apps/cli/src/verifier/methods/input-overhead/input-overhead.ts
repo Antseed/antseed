@@ -25,7 +25,7 @@ import {
   type TokenizerReferenceAsk,
   type TokenizerSellerRequestV1,
 } from '../tokens/tokenizer-precheck.js'
-import { askSignedInput, signedAsStored, signedFor, signedUsage } from '../tokens/signed-input.js'
+import { askSignedInput, checkSignedInput } from '../tokens/signed-input.js'
 import { ORDINARY_DOCUMENT_SHAPES, ordinaryDocumentShape, writeOrdinaryDocument } from '../shared/ordinary-text.js'
 import {
   REFERENCE_MULTIPLE_PROVIDERS,
@@ -905,9 +905,9 @@ export function validateInputOverhead(
   if (new Set(requestIds).size !== requestIds.length) throw new Error('input overhead check counts one request more than once')
   if (count === null && record.seller.length > 0) throw new Error('input overhead check asked the seller without a reference')
   for (const request of record.seller) {
-    const usage = signedUsage(request)
-    if (!signedAsStored(request, usage)) throw new Error('input overhead check: the seller\'s input tokens are not the ones in its signed responses')
-    if (!signedFor(request, reference.text, usage)) throw new Error('input overhead check: the seller\'s signed request is not the long text')
+    const problem = checkSignedInput(request, reference.text)
+    if (problem === 'usage') throw new Error('input overhead check: the seller\'s input tokens are not the ones in its signed responses')
+    if (problem === 'mismatch') throw new Error('input overhead check: the seller\'s signed request is not the long text')
   }
   // The run's own rule (`judgeInputOverheadAsks`) on the stored counts and signed free-allowance coverage: it must have read every ask, and need no more.
   const judged = count === null ? null : judgeInputOverheadAsks(askInputsOf(record.seller), count, rule)
@@ -974,9 +974,9 @@ function validateVoters(
     peers.add(peerComparisonKey(voter.peerId))
     const request = voter.request
     if (!request || !Array.isArray(request.requestIds)) throw new Error(`${where} stores no request`)
-    const usage = signedUsage(request)
-    if (!signedAsStored(request, usage)) throw new Error(`${where}: its input tokens are not the ones in its signed responses`)
-    if (!signedFor(request, text, usage)) throw new Error(`${where}: its signed request is not the long text`)
+    const problem = checkSignedInput(request, text)
+    if (problem === 'usage') throw new Error(`${where}: its input tokens are not the ones in its signed responses`)
+    if (problem === 'mismatch') throw new Error(`${where}: its signed request is not the long text`)
     const signer = request.responseAuth?.record?.sellerPeerId
     if (typeof signer !== 'string' || peerComparisonKey(signer) !== peerComparisonKey(voter.peerId)) throw new Error(`${where}: its response is not signed by it`)
     // A vote about the audited model: signed for a name replay recognizes (`isReplayWitnessService`), whatever service is stored beside it.
