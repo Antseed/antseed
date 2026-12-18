@@ -61,7 +61,7 @@ import {
 export { ROUTED_MODEL_ALIAS, parseJsoncObject, stripJsoncComments, stripJsoncTrailingCommas };
 export type { ConfigPatchModel };
 export { writtenModelCapabilities, type ModelCapabilities, type ModelCapabilityField } from './config-patch-files.js';
-export { unescapeTomlBasicString } from './config-patch/codex.js';
+export { activeCodexCatalogWindows, unescapeTomlBasicString } from './config-patch/codex.js';
 
 const ROUTED_MODEL_ALIAS_LABEL = 'Antseed Auto';
 // Droid requires the `custom:` namespace to resolve this through `customModels`;
@@ -1399,12 +1399,62 @@ function applyPiConfigPatch(patch: PiConfigPatchDef, t: ResolvedTarget, wslTarge
   });
 }
 
+// Pi records its changelog version on the first interactive launch and
+// upgrades. This is per install (including WSL), not a live binary probe.
+// With no evidence of override support, respect the shared reserve.
+function supportsPiModelOverrides(settings: JsonObject): boolean {
+  const version = settings['lastChangelogVersion'];
+  const match = typeof version === 'string' && /^(\d+)\.(\d+)\.\d+$/.exec(version);
+  return !!match && (Number(match[1]) > 0 || Number(match[2]) >= 86);
+}
+
+function piCompatibleTarget(t: ResolvedTarget, settings: JsonObject): ResolvedTarget {
+  if (t.legacy || !t.modelsLoaded || supportsPiModelOverrides(settings)) return t;
+  const compaction = asObject(settings['compaction']);
+  if (compaction['enabled'] === false) return t;
+  const reserve = compaction['reserveTokens'];
+  const tokens = typeof reserve === 'number' && Number.isSafeInteger(reserve) && reserve >= 0 ? reserve : 16_384;
+  const usable = (model: ConfigPatchModel) => modelContextWindow(model) > tokens;
+  const models = t.models.filter(usable);
+  const unlistedModels = t.unlistedModels.filter(usable);
+  if (models.length === t.models.length && unlistedModels.length === t.unlistedModels.length) return t;
+  const modelIds = models.map((model) => model.id);
+  const { defaultModel, ...rest } = t;
+  return { ...rest, models, modelIds, unlistedModels, ...(defaultModel && modelIds.includes(defaultModel) ? { defaultModel } : {}) };
+}
+
+function readPiSelection(settingsPath: string, settings: JsonObject): JsonObject {
+  const saved = readSelection(settingsPath);
+  if (!saved['piCompactionBeforeWrite']) return saved;
+  const overrides = asObject(asObject(settings['compaction'])['modelOverrides']);
+  const managed = asObject(saved['piCompaction']);
+  const fields = ['reserveTokens', 'keepRecentTokens'] as const;
+  // A previous refresh may have stopped between the two files. Reconcile
+  // per field against what actually landed, preserving later user edits.
+  for (const [key, state] of Object.entries(asObject(saved['piCompactionBeforeWrite']))) {
+    const entry = asObject(overrides[key]);
+    for (const field of fields) {
+      const prior = asObject(asObject(state)[field]);
+      if (prior['written'] !== undefined && entry[field] === prior['written']) {
+        managed[key] = { ...asObject(managed[key]), [field]: prior };
+      }
+    }
+  }
+  delete saved['piCompactionBeforeWrite'];
+  saved['piCompaction'] = managed;
+  return saved;
+}
+
 function applyPiProviderToFiles(modelsPath: string, settingsPath: string, patch: PiConfigPatchDef, baseURL: string, t: ResolvedTarget): void {
   backupConfigFile(modelsPath);
   const config = readConfigPatchFile(modelsPath);
   backupConfigFile(settingsPath);
   const settings = readConfigPatchFile(settingsPath);
-  const pick = pickModel(t, settings['defaultProvider'] === patch.providerKey ? settings['defaultModel'] : undefined);
+  const compatible = piCompatibleTarget(t, settings);
+  const pick = pickModel(compatible, settings['defaultProvider'] === patch.providerKey ? settings['defaultModel'] : undefined);
+  if (!pick.models.length && t.models.length) {
+    throw new Error('No model fits the current compaction reserve. Run Pi 0.86 or later once and reconnect to enable per-model budgets.');
+  }
   const providers = (config['providers'] && typeof config['providers'] === 'object' && !Array.isArray(config['providers']))
     ? config['providers'] as JsonObject
     : {};
@@ -1426,7 +1476,7 @@ function applyPiProviderToFiles(modelsPath: string, settingsPath: string, patch:
   config['providers'] = providers;
   writeJsonFile(modelsPath, config);
 
-  const saved = readSelection(settingsPath);
+  const saved = readPiSelection(settingsPath, settings);
   const selected = pick.selected;
   if (selected) {
     if (settings['defaultProvider'] !== patch.providerKey && !isAntseedPiProvider(settings['defaultProvider'])) {
@@ -1435,9 +1485,18 @@ function applyPiProviderToFiles(modelsPath: string, settingsPath: string, patch:
     settings['defaultProvider'] = patch.providerKey;
     settings['defaultModel'] = selected;
   }
-  if (t.modelsLoaded) updatePiCompaction(settings, saved, patch.providerKey, t.legacy ? [] : pick.models);
-  rememberSelection(settingsPath, saved);
+  // Keep the previous ownership alongside the next one until settings land.
+  // A denied settings write must leave disconnect able to undo the old values.
+  const before = { ...asObject(saved['piCompaction']) };
+  if (t.modelsLoaded) {
+    const models = !t.legacy && supportsPiModelOverrides(settings) ? pick.models : [];
+    updatePiCompaction(settings, saved, patch.providerKey, models);
+  }
+  const staging = t.modelsLoaded && Object.keys(before).length > 0
+    && JSON.stringify(before) !== JSON.stringify(saved['piCompaction']);
+  rememberSelection(settingsPath, staging ? { ...saved, piCompactionBeforeWrite: before } : saved);
   writeJsonFile(settingsPath, settings);
+  if (staging) rememberSelection(settingsPath, saved);
 }
 
 // Pi 0.86+ looks up each budget by the active provider/model, including on an
@@ -1524,7 +1583,7 @@ function removePiProviderFromFiles(modelsPath: string, settingsPath: string, pat
   const settings = tryReadConfigPatchFile(settingsPath);
   const otherConnected = Object.keys(asObject(config?.['providers'])).some(isAntseedPiProvider);
   if (settingsPath) {
-    const saved = readSelection(settingsPath);
+    const saved = settings ? readPiSelection(settingsPath, settings) : readSelection(settingsPath);
     if (settings) {
       const before = JSON.stringify(settings);
       updatePiCompaction(settings, saved, patch.providerKey, []);
