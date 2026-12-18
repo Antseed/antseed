@@ -54,6 +54,8 @@ export async function loadBuyerSnapshot(dataDir: string): Promise<NetworkSnapsho
   }
 }
 
+const hasTrustScore = (peer: PeerInfo) => typeof peer.trust?.score === 'number'
+
 /**
  * One bounded discovery pass: it usually ends before every subnet was asked,
  * so a live peer can be missing from it. `includePeerId` (a seller reading its
@@ -70,16 +72,21 @@ export async function discoverPeersIncluding(
     : null
   const peers = await node.discoverPeers(options.serviceFilter)
   if (!included) return peers
-  return [included, ...peers.filter((peer) => peer.peerId.toLowerCase() !== included.peerId.toLowerCase())]
+  const key = included.peerId.toLowerCase()
+  const scanned = peers.find((peer) => peer.peerId.toLowerCase() === key)
+  // The scan reuses the lookup's identity checks, so a scored scan row is at least as complete;
+  // it is kept when the lookup's own chain read failed and the scan's retry did not.
+  const best = scanned && (hasTrustScore(scanned) || !hasTrustScore(included)) ? scanned : included
+  return [best, ...peers.filter((peer) => peer.peerId.toLowerCase() !== key)]
 }
 
 /**
- * One discovery pass with a short-lived buyer node (its own temporary identity), then stop. On-chain
+ * A short-lived buyer node (its own temporary identity) for one read, then stopped. On-chain
  * enrichment reads go through the process's shared ChainRpcProvider (batched
  * into Multicall3: two round trips for every seller, plus one call per
  * delegated seller contract), tagged with `rpcSource`.
  */
-export async function discoverNetwork(config: AntseedConfig, options: { serviceFilter?: string; rpcSource?: string; includePeerId?: string } = {}): Promise<NetworkSnapshot> {
+async function withDiscoveryNode<T>(config: AntseedConfig, rpcSource: string, read: (node: AntseedNode) => Promise<T>): Promise<T> {
   const bootstrapNodes = config.network.bootstrapNodes.length > 0 ? toBootstrapConfig(parseBootstrapList(config.network.bootstrapNodes)) : undefined
   const payments = buildPaymentsConfig(config.payments?.crypto)
   const readProvider = payments?.rpcUrl && payments.chainId
@@ -98,14 +105,11 @@ export async function discoverNetwork(config: AntseedConfig, options: { serviceF
       ...(payments ? { payments: { ...payments, ...(readProvider ? { readProvider } : {}) } } : {}),
       autoReconcileBuyerChannels: false,
     })
-    return await withRpcSource(options.rpcSource ?? 'discovery', async () => {
+    return await withRpcSource(rpcSource, async () => {
       try {
         // Inside the try: a start that fails partway is still stopped (the node releases what it opened).
         await node.start()
-        const peers = await discoverPeersIncluding(node, options)
-        // Only stamp a refresh time when enrichment could have run, from the per-peer read times.
-        const latest = peers.map((peer) => peer.onChainStatsFetchedAt ?? 0).reduce((max, value) => (value > max ? value : max), 0)
-        return { peers, onChainStatsRefreshedAt: latest > 0 ? latest : null, sourceLabel: 'live DHT discovery' }
+        return await read(node)
       } finally {
         await node.stop().catch(() => {})
       }
@@ -114,4 +118,19 @@ export async function discoverNetwork(config: AntseedConfig, options: { serviceF
     // Also when the node could not be built (a bad buyer setting): no temp dir is left behind.
     await rm(dataDir, { recursive: true, force: true }).catch(() => {})
   }
+}
+
+/** One discovery pass, then stop. */
+export async function discoverNetwork(config: AntseedConfig, options: { serviceFilter?: string; rpcSource?: string; includePeerId?: string } = {}): Promise<NetworkSnapshot> {
+  return withDiscoveryNode(config, options.rpcSource ?? 'discovery', async (node) => {
+    const peers = await discoverPeersIncluding(node, options)
+    // Only stamp a refresh time when enrichment could have run, from the per-peer read times.
+    const latest = peers.map((peer) => peer.onChainStatsFetchedAt ?? 0).reduce((max, value) => (value > max ? value : max), 0)
+    return { peers, onChainStatsRefreshedAt: latest > 0 ? latest : null, sourceLabel: 'live DHT discovery' }
+  })
+}
+
+/** One peer by its peer id, with its domain and GitHub claims checked; null when it is not announcing. */
+export async function lookupPeer(config: AntseedConfig, peerId: string, options: { rpcSource?: string } = {}): Promise<PeerInfo | null> {
+  return withDiscoveryNode(config, options.rpcSource ?? 'discovery', (node) => node.findPeer(peerId, { awaitExternalVerification: true }))
 }

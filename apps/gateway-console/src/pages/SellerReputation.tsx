@@ -49,12 +49,12 @@ export default function SellerReputation() {
 function TrustTiles({ data }: { data: Reputation }) {
   const trust = data.trust
   if (!trust) {
+    const hasSnapshot = Boolean(data.network.refreshedAt)
+    const noScoreBody = data.found ? 'This seller is on the network, but no on-chain data was read for it.'
+      : 'This seller was not found on the network this time. Check that it is running and reachable from outside, then refresh.'
     return (
       <Panel title="Trust score">
-        <EmptyState title={data.network.refreshedAt ? 'No score yet' : 'Loading'}
-          body={!data.network.refreshedAt ? 'The score appears once the network snapshot is in.'
-            : data.found ? 'This seller is on the network, but no on-chain data was read for it.'
-              : 'This seller was not found on the network this time. Check that it is running and reachable from outside, then refresh.'} />
+        <EmptyState title={hasSnapshot ? 'No score yet' : 'Loading'} body={hasSnapshot ? noScoreBody : 'The score appears once the network snapshot is in.'} />
       </Panel>
     )
   }

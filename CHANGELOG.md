@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- CLI: `antseed seller reputation`, `seller market`, `seller promote` and the seller dashboard now look your own seller up directly instead of relying on a partial network scan, which could miss a live seller and report that it had no trust score. Its verified domain and GitHub account now count in the score shown. When there is still no score, the message says whether the network could not be read, the seller was not found, or no on-chain data was read for it.
+- CLI: `antseed seller reputation`, `seller market`, `seller promote` and the seller dashboard now look your own seller up directly, also when a buyer running on the same data directory has not listed it, instead of relying on a partial network scan, which could miss a live seller and report that it had no trust score. Its verified domain and GitHub account now count in the score shown. When there is still no score, the message says whether the network could not be read, the seller was not found, or no on-chain data was read for it.
 
 ## 2026-12-16 — CLI 0.1.282, Desktop 0.2.114
 

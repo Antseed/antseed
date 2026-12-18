@@ -12,7 +12,7 @@ import { BackgroundValue } from './background.js'
 import { sellerCardSvg } from './card.js'
 import { readSellerLogDetail, readSellerLogs } from './logs.js'
 import { marketView, peerKey, trustOfRow, trustRank, trustSteps } from './market.js'
-import { NETWORK_SNAPSHOT_TTL_MS, sellerOnlyNetworkLoader, type NetworkLoad, type PeerRow } from './network.js'
+import { NETWORK_SNAPSHOT_TTL_MS, loadSellerOnlyNetwork, type NetworkLoad, type PeerRow } from './network.js'
 import { readSellerPromote, readSellerVerifications, updateSellerVerifications, VerificationChecks } from './promote.js'
 import { hasSeller, readDaemonState, readSellerEventViews, readSellerStatus, SellerUsageReader } from './reader.js'
 import { readSellerAlertSettings, readSellerSettings, resetSellerConfigOverrides, runningSellerSendsTelegram, updateSellerAlerts, updateSellerSettings } from './settings.js'
@@ -69,8 +69,7 @@ export class SellerMonitor {
     this._env = _options.env ?? process.env
     this._checks = _options.verificationChecks ?? new VerificationChecks()
     const load = _options.network ?? (async () => {
-      const { peerId, dataDir, configPath } = await this._me()
-      return sellerOnlyNetworkLoader({ dataDir, configPath, peerId })()
+      return loadSellerOnlyNetwork(await this._sellerIdentity())
     })
     this._network = new BackgroundValue(load, { ttlMs: NETWORK_SNAPSHOT_TTL_MS })
   }
@@ -200,12 +199,18 @@ export class SellerMonitor {
 
   /** The seller's peer id (from its running state, else its stored identity) and configured services, when readable. */
   private async _me(): Promise<{ peerId: string | null; services: SellerServicePricing[] | null; dataDir: string; configPath: string }> {
+    const identity = await this._sellerIdentity()
+    // Models turned off are not offerings: market, promotion and the seller card leave them out.
+    const services = await readSellerSettings(identity.configPath, identity.dataDir).then((settings) => settings.services.filter((service) => service.enabled), () => null)
+    return { ...identity, services }
+  }
+
+  /** The seller's directories and peer id (from its running state, else its stored identity). */
+  private async _sellerIdentity(): Promise<{ peerId: string | null; dataDir: string; configPath: string }> {
     const { dataDir, configPath } = this.seller()
     const status = await readSellerStatus(dataDir, this._options.version)
-    // Models turned off are not offerings: market, promotion and the seller card leave them out.
-    const services = await readSellerSettings(configPath, dataDir).then((settings) => settings.services.filter((service) => service.enabled), () => null)
     const peerId = status.available ? status.peerId ?? await this._storedPeerId(dataDir) : null
-    return { peerId, services, dataDir, configPath }
+    return { peerId, dataDir, configPath }
   }
 
   /**

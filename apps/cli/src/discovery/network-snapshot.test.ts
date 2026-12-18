@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import type { PeerInfo } from '@antseed/node'
+import { toPeerId, type PeerInfo } from '@antseed/node'
 import { BUYER_SNAPSHOT_MAX_AGE_MS, discoverPeersIncluding, loadBuyerSnapshot } from './network-snapshot.js'
 
 function buyerState(lastSeen: number): string {
@@ -20,8 +20,9 @@ test('a buyer daemon\'s peer list is used only while its peers are recent', asyn
 })
 
 test('a seller reading its own standing is looked up directly when the bounded scan misses it', async () => {
-  const peer = (digit: string, extra: object = {}) => ({ peerId: digit.repeat(40), providers: ['alpha'], lastSeen: 1, ...extra }) as PeerInfo
-  const me = peer('a', { onChainReputationScore: 7 })
+  const trust = (score: number) => ({ score }) as PeerInfo['trust']
+  const peer = (digit: string, extra: Partial<PeerInfo> = {}): PeerInfo => ({ peerId: toPeerId(digit.repeat(40)), providers: ['alpha'], lastSeen: 1, ...extra })
+  const me = peer('a', { trust: trust(7) })
   const lookups: unknown[] = []
   const node = (scan: PeerInfo[], found: () => Promise<PeerInfo | null>) => ({
     discoverPeers: async () => scan,
@@ -30,8 +31,13 @@ test('a seller reading its own standing is looked up directly when the bounded s
 
   assert.deepEqual(await discoverPeersIncluding(node([peer('b')], async () => me), { includePeerId: me.peerId }), [me, peer('b')])
   assert.deepEqual(lookups, [[me.peerId, { awaitExternalVerification: true }]])
-  // Found by both: listed once, as the complete direct result.
-  assert.deepEqual(await discoverPeersIncluding(node([peer('b'), peer('a')], async () => me), { includePeerId: me.peerId }), [me, peer('b')])
+  // Found by both: listed once, the scan's row when it is scored (it reuses the lookup's identity checks).
+  const scannedMe = peer('a', { trust: trust(8) })
+  assert.deepEqual(await discoverPeersIncluding(node([peer('b'), scannedMe], async () => me), { includePeerId: me.peerId }), [scannedMe, peer('b')])
+  // The lookup's chain read failed but the scan's retry did not: the scored scan row stays.
+  assert.deepEqual(await discoverPeersIncluding(node([scannedMe], async () => peer('a')), { includePeerId: me.peerId }), [scannedMe])
+  // The scan's read failed: the scored direct row wins.
+  assert.deepEqual(await discoverPeersIncluding(node([peer('a')], async () => me), { includePeerId: me.peerId }), [me])
   // Not found, or a failed lookup: the scan still serves the view.
   assert.deepEqual(await discoverPeersIncluding(node([peer('b')], async () => null), { includePeerId: me.peerId }), [peer('b')])
   assert.deepEqual(await discoverPeersIncluding(node([peer('b')], async () => { throw new Error('dht down') }), { includePeerId: me.peerId }), [peer('b')])
