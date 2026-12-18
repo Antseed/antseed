@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Wallet } from 'ethers';
 import {
+  CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
   CONNECTION_CAPABILITY_SIGNED_SDP_V1,
   buildConnectionAuthPayload,
   bytesToHex,
@@ -31,6 +32,7 @@ const BUYER_PEER_ID = toPeerId(BUYER_WALLET.address.slice(2).toLowerCase());
 const MITM_PEER_ID = toPeerId(MITM_WALLET.address.slice(2).toLowerCase());
 
 const OFFER_SDP = 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 11:22:33:44:55:66\r\n';
+const PRANSWER_SDP = 'v=0\r\no=- 2 0 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 77:88:99:AA:BB:CC\r\n';
 const ANSWER_SDP = 'v=0\r\no=- 2 1 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 AA:BB:CC:DD:EE:FF\r\n';
 const MITM_ANSWER_SDP = 'v=0\r\no=- 3 1 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 EE:EE:EE:EE:EE:EE\r\n';
 
@@ -42,6 +44,8 @@ interface RelayResponder {
 
 interface HarnessOptions {
   channelOpen?: 'microtask' | 'sync';
+  /** When true, only `type === 'answer'` opens the fake DataChannel (`pranswer` stays connecting). */
+  openOnlyOnFinalAnswer?: boolean;
   onHello?: (hello: Record<string, unknown>, relay: RelayResponder) => void;
   afterChannelOpen?: (relay: RelayResponder) => void;
 }
@@ -139,7 +143,7 @@ function createSignalingHarness(
       binaryType: string;
       onopen: (() => void) | null;
       onerror: ((e: unknown) => void) | null;
-      onclose: (() => void) | null;
+      onclose: ((e: unknown) => void) | null;
       onmessage: ((e: unknown) => void) | null;
       send: () => void;
       close: () => void;
@@ -168,6 +172,7 @@ function createSignalingHarness(
 
     async setRemoteDescription(desc: RTCSessionDescriptionInit): Promise<void> {
       appliedRemoteDescriptions.push(desc);
+      if (options.openOnlyOnFinalAnswer && desc.type !== 'answer') return;
       this.connectionState = 'connected';
       if (this.channel && this.channel.readyState === 'connecting') {
         this.channel.readyState = 'open';
@@ -243,7 +248,7 @@ function verifyLegacyV1Hello(hello: Record<string, unknown>): boolean {
 }
 
 describe('web-sdk transport security', () => {
-  it('sends v2 capability-bound hello and signed SDP offer verified by @antseed/node', async () => {
+  it('sends v2 capability-bound hello and signed SDP offer verified by @antseed/node when signed SDP is required', async () => {
     const harness = createSignalingHarness((_offer, sendFromRelay) => {
       const auth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
       sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth });
@@ -257,7 +262,11 @@ describe('web-sdk transport security', () => {
       env: harness.env,
     });
 
-    const session = await client.connect(SELLER_PEER_ID);
+    const session = await client.connect({
+      peerId: SELLER_PEER_ID,
+      providers: [],
+      capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
+    });
     session.close();
     await client.close();
 
@@ -296,7 +305,7 @@ describe('web-sdk transport security', () => {
     })).toMatchObject({ ok: true, peerId: BUYER_PEER_ID });
   });
 
-  it('supports v1-only legacy sellers only when explicitly opted in and never falls back in secure mode', async () => {
+  it('preserves v1-only seller rollout interop by default while enforcing signed SDP when advertised or configured', async () => {
     const createV1OnlyHarness = () => {
       let helloAccepted = false;
       return createSignalingHarness(
@@ -316,35 +325,36 @@ describe('web-sdk transport security', () => {
       );
     };
 
-    const legacyHarness = createV1OnlyHarness();
-    const legacyClient = AntseedWebClient.ephemeral({
-      relayUrl: 'http://relay.invalid',
-      wallet: BUYER_WALLET,
-      payment: { rpcUrl: '' },
-      connection: { connectTimeoutMs: 2_000, requireSignedSdp: false },
-      env: legacyHarness.env,
-    });
-    const session = await legacyClient.connect(SELLER_PEER_ID);
-    expect(legacyHarness.connectionCount()).toBe(1);
-    const legacyHello = legacyHarness.sentMessages.find((m) => m.type === 'hello') as { auth: { v?: number } };
-    expect(legacyHello.auth.v).toBeUndefined();
-    session.close();
-    await legacyClient.close();
-
-    // Default secure mode sends v2 hello, fails against a v1-only seller, and does NOT retry in legacy mode.
-    const secureHarness = createV1OnlyHarness();
-    const secureClient = AntseedWebClient.ephemeral({
+    // Unchanged caller connecting by bare peerId (no signed-sdp advertised) keeps working against v1-only sellers.
+    const rolloutHarness = createV1OnlyHarness();
+    const rolloutClient = AntseedWebClient.ephemeral({
       relayUrl: 'http://relay.invalid',
       wallet: BUYER_WALLET,
       payment: { rpcUrl: '' },
       connection: { connectTimeoutMs: 2_000 },
-      env: secureHarness.env,
+      env: rolloutHarness.env,
     });
-    await expect(secureClient.connect(SELLER_PEER_ID)).rejects.toThrow(/v1-only seller rejected v2 hello/);
-    expect(secureHarness.connectionCount()).toBe(1);
-    await secureClient.close();
+    const session = await rolloutClient.connect(SELLER_PEER_ID);
+    expect(rolloutHarness.connectionCount()).toBe(1);
+    const legacyHello = rolloutHarness.sentMessages.find((m) => m.type === 'hello') as { auth: { v?: number } };
+    expect(legacyHello.auth.v).toBeUndefined();
+    session.close();
+    await rolloutClient.close();
 
-    // Even with requireSignedSdp: false, verified signed-sdp capability forbids legacy mode.
+    // Explicit requireSignedSdp: true sends v2 hello, fails against a v1-only seller, and NEVER falls back.
+    const strictHarness = createV1OnlyHarness();
+    const strictClient = AntseedWebClient.ephemeral({
+      relayUrl: 'http://relay.invalid',
+      wallet: BUYER_WALLET,
+      payment: { rpcUrl: '' },
+      connection: { connectTimeoutMs: 2_000, requireSignedSdp: true },
+      env: strictHarness.env,
+    });
+    await expect(strictClient.connect(SELLER_PEER_ID)).rejects.toThrow(/v1-only seller rejected v2 hello/);
+    expect(strictHarness.connectionCount()).toBe(1);
+    await strictClient.close();
+
+    // Verified signed-sdp capability automatically enforces v2 + signed SDP and forbids legacy downgrade.
     const capHarness = createV1OnlyHarness();
     const capClient = AntseedWebClient.ephemeral({
       relayUrl: 'http://relay.invalid',
@@ -364,34 +374,66 @@ describe('web-sdk transport security', () => {
     await capClient.close();
   });
 
-  it('preserves the three-argument SellerConnection.connect call using the bridge URL peerId', async () => {
+  it('preserves three-argument SellerConnection.connect for relative bridge URLs and custom bridge paths', async () => {
     const signedHarness = createSignalingHarness((_offer, sendFromRelay) => {
       const auth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
       sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth });
     });
 
-    const conn = await SellerConnection.connect(
-      `ws://relay.invalid/bridge/${SELLER_PEER_ID}`,
+    // Relative same-origin /bridge/<peerId> URL resolves against page origin and authenticates seller SDP.
+    const originalLocation = globalThis.location;
+    Object.defineProperty(globalThis, 'location', {
+      value: { href: 'https://app.example/chat' },
+      configurable: true,
+    });
+    try {
+      const relConn = await SellerConnection.connect(
+        `/bridge/${SELLER_PEER_ID}`,
+        BUYER_WALLET,
+        signedHarness.env,
+      );
+      expect(relConn.isOpen).toBe(true);
+      expect(relConn.authenticatedSdp).toBe(true);
+      relConn.close();
+
+      // Wrong-signer answer on relative /bridge/<peerId> is still rejected.
+      const mitmHarness = createSignalingHarness((_offer, sendFromRelay) => {
+        const auth = nodeBuildSdpAuthEnvelope(MITM_PEER_ID, MITM_WALLET, 'answer', MITM_ANSWER_SDP);
+        sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: MITM_ANSWER_SDP, auth });
+      });
+      await expect(
+        SellerConnection.connect(`/bridge/${SELLER_PEER_ID}`, BUYER_WALLET, mitmHarness.env),
+      ).rejects.toThrow(/SDP signature.*rejected/i);
+    } finally {
+      Object.defineProperty(globalThis, 'location', {
+        value: originalLocation,
+        configurable: true,
+      });
+    }
+
+    // Three-argument call with a custom bridge path keeps working against legacy and modern sellers.
+    const unsignedHarness = createSignalingHarness((_offer, sendFromRelay) => {
+      sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP });
+    });
+    const customLegacy = await SellerConnection.connect(
+      'ws://relay.invalid/custom-signaling',
+      BUYER_WALLET,
+      unsignedHarness.env,
+    );
+    expect(customLegacy.isOpen).toBe(true);
+    expect(customLegacy.authenticatedSdp).toBe(false);
+    customLegacy.close();
+
+    const customSigned = await SellerConnection.connect(
+      'ws://relay.invalid/custom-signaling',
       BUYER_WALLET,
       signedHarness.env,
     );
-    expect(conn.isOpen).toBe(true);
-    expect(conn.authenticatedSdp).toBe(true);
-    conn.close();
+    expect(customSigned.isOpen).toBe(true);
+    expect(customSigned.authenticatedSdp).toBe(false);
+    customSigned.close();
 
-    // Three-argument call still rejects unsigned answers for the URL's sellerPeerId.
-    const unsignedHarness = createSignalingHarness((_offer, sendFromRelay) => {
-      sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: MITM_ANSWER_SDP });
-    });
-    await expect(
-      SellerConnection.connect(
-        `ws://relay.invalid/bridge/${SELLER_PEER_ID}`,
-        BUYER_WALLET,
-        unsignedHarness.env,
-      ),
-    ).rejects.toThrow(/unsigned SDP/i);
-
-    // Rejects mismatch when both options.sellerPeerId and bridge URL peerId are provided.
+    // Rejects when explicit sellerPeerId and bridge URL peerId disagree.
     await expect(
       SellerConnection.connect(
         `ws://relay.invalid/bridge/${SELLER_PEER_ID}`,
@@ -401,84 +443,67 @@ describe('web-sdk transport security', () => {
       ),
     ).rejects.toThrow(/does not match bridge URL/i);
 
-    // Still rejects when neither options.sellerPeerId nor bridge URL supplies a peerId.
+    // Fails closed when signed SDP is required without an explicit or bridge-URL peerId.
     await expect(
-      SellerConnection.connect('ws://relay.invalid/ws', BUYER_WALLET, signedHarness.env),
+      SellerConnection.connect(
+        'ws://relay.invalid/custom-signaling',
+        BUYER_WALLET,
+        signedHarness.env,
+        { requireSignedSdp: true },
+      ),
     ).rejects.toThrow(/sellerPeerId is required/i);
   });
 
-  it('rejects an unsigned SDP answer from a malicious relay', async () => {
+  it.each([
+    {
+      name: 'an unsigned SDP answer when signed SDP is required',
+      makeAnswer: () => ({ type: 'sdp', descriptionType: 'answer', sdp: MITM_ANSWER_SDP }),
+      expectedError: /unsigned SDP/i,
+    },
+    {
+      name: 'an SDP answer signed by a MITM peer instead of the target seller',
+      makeAnswer: () => ({
+        type: 'sdp',
+        descriptionType: 'answer',
+        sdp: MITM_ANSWER_SDP,
+        auth: nodeBuildSdpAuthEnvelope(MITM_PEER_ID, MITM_WALLET, 'answer', MITM_ANSWER_SDP),
+      }),
+      expectedError: /SDP signature.*rejected/i,
+    },
+    {
+      name: 'a seller-signed SDP answer whose fingerprint was tampered with by the relay',
+      makeAnswer: () => ({
+        type: 'sdp',
+        descriptionType: 'answer',
+        sdp: MITM_ANSWER_SDP,
+        auth: nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP),
+      }),
+      expectedError: /SDP signature.*rejected/i,
+    },
+    {
+      name: 'a seller SDP answer with a timestamp outside the 30s skew window',
+      makeAnswer: () => ({
+        type: 'sdp',
+        descriptionType: 'answer',
+        sdp: ANSWER_SDP,
+        auth: nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP, Date.now() - 60_000),
+      }),
+      expectedError: /skew/i,
+    },
+  ])('rejects $name', async ({ makeAnswer, expectedError }) => {
     const harness = createSignalingHarness((_offer, sendFromRelay) => {
-      sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: MITM_ANSWER_SDP });
+      sendFromRelay(makeAnswer());
     });
 
     const client = AntseedWebClient.ephemeral({
       relayUrl: 'http://relay.invalid',
       wallet: BUYER_WALLET,
       payment: { rpcUrl: '' },
-      connection: { connectTimeoutMs: 2_000 },
+      connection: { connectTimeoutMs: 2_000, requireSignedSdp: true },
       env: harness.env,
     });
 
-    await expect(client.connect(SELLER_PEER_ID)).rejects.toThrow(/unsigned SDP/i);
-    expect(harness.appliedRemoteDescriptions).toHaveLength(0);
-    await client.close();
-  });
-
-  it('rejects an SDP answer signed by a MITM peer instead of the target seller', async () => {
-    const harness = createSignalingHarness((_offer, sendFromRelay) => {
-      const auth = nodeBuildSdpAuthEnvelope(MITM_PEER_ID, MITM_WALLET, 'answer', MITM_ANSWER_SDP);
-      sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: MITM_ANSWER_SDP, auth });
-    });
-
-    const client = AntseedWebClient.ephemeral({
-      relayUrl: 'http://relay.invalid',
-      wallet: BUYER_WALLET,
-      payment: { rpcUrl: '' },
-      connection: { connectTimeoutMs: 2_000 },
-      env: harness.env,
-    });
-
-    await expect(client.connect(SELLER_PEER_ID)).rejects.toThrow(/SDP signature.*rejected/i);
-    expect(harness.appliedRemoteDescriptions).toHaveLength(0);
-    await client.close();
-  });
-
-  it('rejects a seller-signed SDP answer whose fingerprint was tampered with by the relay', async () => {
-    const harness = createSignalingHarness((_offer, sendFromRelay) => {
-      const auth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
-      sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: MITM_ANSWER_SDP, auth });
-    });
-
-    const client = AntseedWebClient.ephemeral({
-      relayUrl: 'http://relay.invalid',
-      wallet: BUYER_WALLET,
-      payment: { rpcUrl: '' },
-      connection: { connectTimeoutMs: 2_000 },
-      env: harness.env,
-    });
-
-    await expect(client.connect(SELLER_PEER_ID)).rejects.toThrow(/SDP signature.*rejected/i);
-    expect(harness.appliedRemoteDescriptions).toHaveLength(0);
-    await client.close();
-  });
-
-  it('rejects a seller SDP answer with a timestamp outside the 30s skew window', async () => {
-    const harness = createSignalingHarness((_offer, sendFromRelay) => {
-      const staleTs = Date.now() - 60_000;
-      const auth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP, staleTs);
-      sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth });
-    });
-
-    const client = AntseedWebClient.ephemeral({
-      relayUrl: 'http://relay.invalid',
-      wallet: BUYER_WALLET,
-      payment: { rpcUrl: '' },
-      connection: { connectTimeoutMs: 2_000 },
-      env: harness.env,
-    });
-
-    await expect(client.connect(SELLER_PEER_ID)).rejects.toThrow(/skew/i);
+    await expect(client.connect(SELLER_PEER_ID)).rejects.toThrow(expectedError);
     expect(harness.appliedRemoteDescriptions).toHaveLength(0);
     await client.close();
   });
@@ -493,7 +518,7 @@ describe('web-sdk transport security', () => {
       relayUrl: 'http://relay.invalid',
       wallet: BUYER_WALLET,
       payment: { rpcUrl: '' },
-      connection: { connectTimeoutMs: 2_000 },
+      connection: { connectTimeoutMs: 2_000, requireSignedSdp: true },
       env: harness.env,
     });
 
@@ -501,6 +526,71 @@ describe('web-sdk transport security', () => {
     first.close();
     await expect(client.connect(SELLER_PEER_ID)).rejects.toThrow(/replayed/i);
     expect(harness.appliedRemoteDescriptions).toHaveLength(1);
+    await client.close();
+  });
+
+  it('clears authenticatedSdp when an unsigned final answer replaces a signed provisional pranswer', async () => {
+    const harness = createSignalingHarness(
+      (_offer, _send, relay) => {
+        const pranswerAuth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'pranswer', PRANSWER_SDP);
+        relay.sendBatch([
+          { type: 'sdp', descriptionType: 'pranswer', sdp: PRANSWER_SDP, auth: pranswerAuth },
+          { type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP },
+        ]);
+      },
+      { openOnlyOnFinalAnswer: true },
+    );
+
+    const client = AntseedWebClient.ephemeral({
+      relayUrl: 'http://relay.invalid',
+      wallet: BUYER_WALLET,
+      payment: { rpcUrl: '' },
+      connection: { connectTimeoutMs: 2_000, requireSignedSdp: false },
+      env: harness.env,
+    });
+
+    await client.connect(SELLER_PEER_ID);
+    const legacyWiring = await client.requireSession(SELLER_PEER_ID);
+    expect(legacyWiring.authenticatedSdp).toBe(false);
+    expect(harness.connectionCount()).toBe(1);
+
+    // Verified signed-sdp discovery must NOT reuse the connection whose active final answer was unsigned.
+    await expect(
+      client.connect({
+        peerId: SELLER_PEER_ID,
+        providers: [],
+        capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
+      }),
+    ).rejects.toThrow(/unsigned SDP/i);
+    expect(harness.connectionCount()).toBe(2);
+    await client.close();
+  });
+
+  it('preserves configured signed-SDP capabilities when merging with a seller summary lacking signed-sdp', async () => {
+    const harness = createSignalingHarness((_offer, sendFromRelay) => {
+      sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: MITM_ANSWER_SDP });
+    });
+
+    const client = AntseedWebClient.ephemeral({
+      relayUrl: 'http://relay.invalid',
+      wallet: BUYER_WALLET,
+      payment: { rpcUrl: '' },
+      connection: {
+        connectTimeoutMs: 2_000,
+        requireSignedSdp: false,
+        sellerCapabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
+      },
+      env: harness.env,
+    });
+
+    // Summary lists another capability without signed-sdp; configured signed-sdp must stay enforced.
+    await expect(
+      client.connect({
+        peerId: SELLER_PEER_ID,
+        providers: [],
+        capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
+      }),
+    ).rejects.toThrow(/unsigned SDP/i);
     await client.close();
   });
 
@@ -520,7 +610,6 @@ describe('web-sdk transport security', () => {
     await client.connect(SELLER_PEER_ID);
     expect(harness.connectionCount()).toBe(1);
 
-    // Calling connect with signed-sdp capability must tear down the unsigned session and reject the unsigned seller.
     await expect(
       client.connect({
         peerId: SELLER_PEER_ID,
@@ -532,11 +621,24 @@ describe('web-sdk transport security', () => {
     await client.close();
   });
 
-  it('does not reuse an in-flight legacy handshake when a concurrent caller requires signed SDP', async () => {
-    const pendingOffers: Array<{ send: (msg: Record<string, unknown>) => void }> = [];
-    const harness = createSignalingHarness((_offer, sendFromRelay) => {
-      pendingOffers.push({ send: sendFromRelay });
-    });
+  it('supersedes an in-flight legacy handshake and lets the superseded caller follow the replacement on seller close', async () => {
+    const activeRelays: RelayResponder[] = [];
+    const pendingOffers: Array<{ relay: RelayResponder }> = [];
+    const harness = createSignalingHarness(
+      (_offer, _send, relay) => {
+        pendingOffers.push({ relay });
+      },
+      {
+        onHello: (_hello, relay) => {
+          // Model real Node ConnectionManager behavior: a second connection from the same
+          // buyer immediately tears down the earlier pending signaling connection.
+          for (const older of activeRelays.splice(0)) {
+            older.close(1000, 'replaced by newer connection');
+          }
+          activeRelays.push(relay);
+        },
+      },
+    );
 
     const client = AntseedWebClient.ephemeral({
       relayUrl: 'http://relay.invalid',
@@ -556,16 +658,13 @@ describe('web-sdk transport security', () => {
     });
     await waitForCondition(() => pendingOffers.length === 2);
 
-    // Complete the older legacy handshake unsigned first, and the stricter one signed.
-    pendingOffers[0]!.send({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP });
     const signedAuth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
-    pendingOffers[1]!.send({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth: signedAuth });
+    pendingOffers[1]!.relay.send({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth: signedAuth });
 
     const [legacySession, strictSession] = await Promise.all([legacyPromise, strictPromise]);
     expect(harness.connectionCount()).toBe(2);
     expect(strictSession.peer.peerId).toBe(SELLER_PEER_ID);
     expect(legacySession.peer.peerId).toBe(SELLER_PEER_ID);
-    // Live session must be the signed one, not the superseded unsigned legacy connection.
     const liveWiring = await client.requireSession(SELLER_PEER_ID, [CONNECTION_CAPABILITY_SIGNED_SDP_V1]);
     expect(liveWiring.authenticatedSdp).toBe(true);
     expect(harness.connectionCount()).toBe(2);
@@ -615,7 +714,7 @@ describe('web-sdk transport security', () => {
     await client.close();
   });
 
-  it('verifies cross-locale announcements via relay rawMetadata wire bytes and rejects tampered raw bytes', async () => {
+  it('verifies cross-locale announcements via rawMetadata bytes, JSON insertion order, and explicit legacy locales', async () => {
     const swedishCollator = new Intl.Collator('sv-SE');
     const englishCollator = new Intl.Collator('en-US');
     const crossLocaleDoc: PeerMetadata = {
@@ -628,6 +727,7 @@ describe('web-sdk transport security', () => {
         provider: 'openai',
         services: ['a', 'Z', 'ä'],
         defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        // Insertion order matches Swedish collation (a, Z, ä).
         servicePricing: {
           a: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
           Z: { inputUsdPerMillion: 3, outputUsdPerMillion: 4 },
@@ -650,30 +750,63 @@ describe('web-sdk transport security', () => {
     rawWire.set(swedishBody, 0);
     rawWire.set(sigBytes, swedishBody.length);
 
-    // Browser runs English collation (a, ä, Z): neither en-US nor code-unit (Z, a, ä) matches Swedish.
+    // Browser runs English collation (a, ä, Z); code-unit is (Z, a, ä). Neither matches Swedish.
     localeSpy.mockImplementation(function (this: string, other: string) {
       return englishCollator.compare(this, other);
     });
-    expect(verifyAndDecodeMetadata(signedDoc)).toBeNull();
 
-    const rawB64 = Buffer.from(rawWire).toString('base64');
+    // 1. JSON-only older relay whose JSON preserves the seller's insertion order (a, Z, ä) verifies via preserve order.
+    expect(verifyAndDecodeMetadata(signedDoc)?.peerId).toBe(SELLER_PEER_ID);
+
+    // 2. JSON-only older relay whose JSON keys were re-ordered (ä, a, Z) verifies via explicit legacyMetadataLocales.
+    const reorderedJsonDoc: PeerMetadata = {
+      ...signedDoc,
+      providers: [{
+        ...signedDoc.providers[0]!,
+        servicePricing: {
+          ä: { inputUsdPerMillion: 5, outputUsdPerMillion: 6 },
+          a: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+          Z: { inputUsdPerMillion: 3, outputUsdPerMillion: 4 },
+        },
+      }],
+    };
+    expect(verifyAndDecodeMetadata(reorderedJsonDoc)).toBeNull();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(JSON.stringify({
+      peers: [reorderedJsonDoc],
+      static: [],
+      updatedAt: new Date().toISOString(),
+    }), { status: 200 }));
+    const localeClient = AntseedWebClient.ephemeral({
+      relayUrl: 'http://relay.invalid',
+      wallet: BUYER_WALLET,
+      payment: { rpcUrl: '' },
+      legacyMetadataLocales: ['sv-SE'],
+      env: {
+        RTCPeerConnection: class {} as unknown as typeof RTCPeerConnection,
+        WebSocket: class {} as never,
+      },
+    });
+    expect((await localeClient.sellers()).map((s) => s.peerId)).toEqual([SELLER_PEER_ID]);
+    await localeClient.close();
+
+    // 3. Upgraded relay carrying rawMetadata verifies exact wire bytes without legacyMetadataLocales, and rejects tampered raw bytes.
     const tamperedRaw = new Uint8Array(rawWire);
     tamperedRaw[tamperedRaw.length - 70] ^= 0xff;
     const tamperedWallet = new Wallet('0x' + '77'.repeat(32));
     const tamperedPeerId = toPeerId(tamperedWallet.address.slice(2).toLowerCase());
-    const tamperedDoc = { ...signedDoc, peerId: tamperedPeerId };
+    const tamperedDoc = { ...reorderedJsonDoc, peerId: tamperedPeerId };
 
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
-      peers: [signedDoc, tamperedDoc],
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(JSON.stringify({
+      peers: [reorderedJsonDoc, tamperedDoc],
       rawMetadata: {
-        [SELLER_PEER_ID]: rawB64,
+        [SELLER_PEER_ID]: Buffer.from(rawWire).toString('base64'),
         [tamperedPeerId]: Buffer.from(tamperedRaw).toString('base64'),
       },
       static: [],
       updatedAt: new Date().toISOString(),
     }), { status: 200 }));
 
-    const client = AntseedWebClient.ephemeral({
+    const rawClient = AntseedWebClient.ephemeral({
       relayUrl: 'http://relay.invalid',
       wallet: BUYER_WALLET,
       payment: { rpcUrl: '' },
@@ -682,14 +815,13 @@ describe('web-sdk transport security', () => {
         WebSocket: class {} as never,
       },
     });
-
-    const sellers = await client.sellers();
+    const sellers = await rawClient.sellers();
     expect(sellers.map((s) => s.peerId)).toEqual([SELLER_PEER_ID]);
     expect(sellers[0]!.providerPricing?.openai?.services?.['ä']).toEqual({
       inputUsdPerMillion: 5,
       outputUsdPerMillion: 6,
     });
-    await client.close();
+    await rawClient.close();
   });
 
   it('strips relay-injected unsigned fields from validly signed metadata', async () => {
@@ -850,7 +982,7 @@ describe('web-sdk transport security', () => {
       `ws://relay.invalid/bridge/${SELLER_PEER_ID}`,
       BUYER_WALLET,
       harness.env,
-      { sellerPeerId: SELLER_PEER_ID, connectTimeoutMs: 2_000 },
+      { sellerPeerId: SELLER_PEER_ID, requireSignedSdp: true, connectTimeoutMs: 2_000 },
     );
 
     const onClose = vi.fn();

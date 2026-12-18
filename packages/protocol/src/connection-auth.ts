@@ -20,6 +20,26 @@ export interface ConnectionAuthEnvelope {
   v?: 2;
 }
 
+export interface HelloMessage {
+  type: 'hello';
+  auth: ConnectionAuthEnvelope;
+  capabilities?: string[];
+}
+
+export type RtcSignal<DescriptionType extends string = string> =
+  | {
+      type: 'sdp';
+      sdp: string;
+      descriptionType: DescriptionType;
+      /** transport.signed-sdp.v1 envelope; absent on legacy peers. */
+      auth?: ConnectionAuthEnvelope;
+    }
+  | {
+      type: 'candidate';
+      candidate: string;
+      mid: string;
+    };
+
 /** Domain prefix for EIP-191 message signing (see signUtf8 in @antseed/node). */
 export const MSG_SIGNING_DOMAIN = 'antseed-msg-v1:';
 

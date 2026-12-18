@@ -13,9 +13,11 @@ const DISCOVERED_LOCALHOST_NAME_PEER = 'ef'.repeat(20);
 /** Injects a discovered (untrusted) peer as if a DHT poll had found it. */
 function injectDiscovered(cache: SellerCache, peerId: string, publicAddress: string): void {
   (cache as unknown as { discovered: Map<string, unknown> }).discovered.set(peerId, {
-    peerId,
-    publicAddress,
-    timestamp: Date.now(),
+    metadata: {
+      peerId,
+      publicAddress,
+      timestamp: Date.now(),
+    },
   });
 }
 
@@ -157,18 +159,69 @@ describe('RelayServer bridge', () => {
     });
     const peerA = 'aa'.repeat(20);
     const peerB = 'bb'.repeat(20);
-    const internals = cache as unknown as {
-      discovered: Map<string, unknown>;
-      discoveredRaw: Map<string, string>;
-    };
-    internals.discovered.set(peerA, { peerId: peerA, publicAddress: '1.2.3.4:6882', timestamp: Date.now() });
-    internals.discoveredRaw.set(peerA, Buffer.from('signed-bytes').toString('base64'));
-    internals.discovered.set(peerB, { peerId: peerB, publicAddress: '1.2.3.5:6882', timestamp: Date.now() - 3 * 60 * 60_000 });
-    internals.discoveredRaw.set(peerB, Buffer.from('stale-bytes').toString('base64'));
+    const internals = cache as unknown as { discovered: Map<string, unknown> };
+    internals.discovered.set(peerA, {
+      metadata: { peerId: peerA, version: 20, publicAddress: '1.2.3.4:6882', timestamp: Date.now() },
+      rawMetadata: Buffer.from('signed-bytes').toString('base64'),
+    });
+    internals.discovered.set(peerB, {
+      metadata: { peerId: peerB, version: 20, publicAddress: '1.2.3.5:6882', timestamp: Date.now() - 3 * 60 * 60_000 },
+      rawMetadata: Buffer.from('stale-bytes').toString('base64'),
+    });
 
     const snap = cache.snapshot();
     expect(snap.peers.map((p) => p.peerId)).toEqual([peerA]);
     expect(snap.rawMetadata).toEqual({ [peerA]: Buffer.from('signed-bytes').toString('base64') });
+  });
+
+  it('serves a seller-signed fallback version when /sellers?maxVersion is below the newest version', async () => {
+    const cache = new SellerCache({
+      dht: false,
+      pollIntervalMs: 60_000,
+      staticSellers: [],
+    });
+    const peerA = 'aa'.repeat(20);
+    const peerOnlyNew = 'cc'.repeat(20);
+    const now = Date.now();
+    const v12Meta = { peerId: peerA, version: 12, publicAddress: '1.2.3.4:6882', timestamp: now };
+    const v20Meta = { peerId: peerA, version: 20, publicAddress: '1.2.3.4:6882', timestamp: now };
+    const internals = cache as unknown as { discovered: Map<string, unknown> };
+    internals.discovered.set(peerA, {
+      metadata: v20Meta,
+      rawMetadata: Buffer.from('v20-bytes').toString('base64'),
+      variants: new Map([
+        [12, { metadata: v12Meta, rawMetadata: Buffer.from('v12-bytes').toString('base64') }],
+        [20, { metadata: v20Meta, rawMetadata: Buffer.from('v20-bytes').toString('base64') }],
+      ]),
+    });
+    internals.discovered.set(peerOnlyNew, {
+      metadata: { peerId: peerOnlyNew, version: 20, publicAddress: '1.2.3.6:6882', timestamp: now },
+      rawMetadata: Buffer.from('new-only').toString('base64'),
+    });
+
+    const versionedRelay = new RelayServer(cache, {
+      port: 0,
+      maxBridgesPerIp: 2,
+      tcpConnectTimeoutMs: 2_000,
+      idleTimeoutMs: 60_000,
+    });
+    await versionedRelay.start();
+    try {
+      const olderRes = await fetch(`http://127.0.0.1:${versionedRelay.address().port}/sellers?maxVersion=18`);
+      expect(olderRes.status).toBe(200);
+      const olderSnap = (await olderRes.json()) as {
+        peers: { peerId: string; version: number }[];
+        rawMetadata?: Record<string, string>;
+      };
+      expect(olderSnap.peers).toEqual([v12Meta]);
+      expect(olderSnap.rawMetadata).toEqual({ [peerA]: Buffer.from('v12-bytes').toString('base64') });
+
+      const newestRes = await fetch(`http://127.0.0.1:${versionedRelay.address().port}/sellers?maxVersion=20`);
+      const newestSnap = (await newestRes.json()) as { peers: { peerId: string; version: number }[] };
+      expect(newestSnap.peers.map((p) => [p.peerId, p.version])).toEqual([[peerA, 20], [peerOnlyNew, 20]]);
+    } finally {
+      await versionedRelay.stop();
+    }
   });
 });
 

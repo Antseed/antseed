@@ -1,5 +1,6 @@
-import type { PeerEndpoint, MetadataResolver } from './metadata-resolver.js';
+import type { PeerEndpoint, MetadataResolver, ResolvedMetadata } from './metadata-resolver.js';
 import { METADATA_VERSION, METADATA_VERSION_HEADER, type PeerMetadata } from './peer-metadata.js';
+import { decodeMetadata } from './metadata-codec.js';
 import { debugLog, debugWarn } from '../utils/debug.js';
 
 export const MAX_METADATA_HTTP_RESPONSE_SIZE = 256 * 1024;
@@ -58,6 +59,11 @@ export class HttpMetadataResolver implements MetadataResolver {
   }
 
   async resolve(peer: PeerEndpoint): Promise<PeerMetadata | null> {
+    const resolved = await this.resolveRaw(peer);
+    return resolved?.metadata ?? null;
+  }
+
+  async resolveRaw(peer: PeerEndpoint, requestedVersion = METADATA_VERSION): Promise<ResolvedMetadata | null> {
     const metadataPort = peer.port + this.metadataPortOffset;
     const host = peer.host.toLowerCase();
     const endpointKey = this.getEndpointKey(host, metadataPort);
@@ -89,11 +95,14 @@ export class HttpMetadataResolver implements MetadataResolver {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
-      // Ask for the newest metadata version this build understands; sellers
-      // that predate negotiation ignore the header and send v12.
+      // Ask for the newest metadata version this build understands, opting into
+      // exact signed binary wire bytes when supported by the seller.
       const response = await fetch(url, {
         signal: controller.signal,
-        headers: { [METADATA_VERSION_HEADER]: String(METADATA_VERSION) },
+        headers: {
+          [METADATA_VERSION_HEADER]: String(requestedVersion),
+          accept: 'application/octet-stream, application/json',
+        },
       });
 
       if (!response.ok) {
@@ -103,8 +112,16 @@ export class HttpMetadataResolver implements MetadataResolver {
         return null;
       }
 
-      const body = await readResponseBodyWithLimit(response, this.maxResponseBytes);
-      const metadata = JSON.parse(body) as PeerMetadata;
+      const rawBytes = await readResponseBytesWithLimit(response, this.maxResponseBytes);
+      const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
+      let metadata: PeerMetadata;
+      let signedBytes: Uint8Array | undefined;
+      if (contentType.includes('application/octet-stream')) {
+        metadata = decodeMetadata(rawBytes);
+        signedBytes = rawBytes;
+      } else {
+        metadata = JSON.parse(new TextDecoder().decode(rawBytes)) as PeerMetadata;
+      }
       const resolvedAtMs = Date.now();
       metadata.resolvedAtMs = resolvedAtMs;
       const serverDateHeader = response.headers.get('date');
@@ -121,7 +138,7 @@ export class HttpMetadataResolver implements MetadataResolver {
         + `serverAgeMs=${typeof metadata.timestamp === 'number' && metadata.serverDateMs !== undefined ? metadata.serverDateMs - metadata.timestamp : 'unknown'} `
         + `clientServerSkewMs=${metadata.serverDateMs !== undefined ? resolvedAtMs - metadata.serverDateMs : 'unknown'}`,
       );
-      return metadata;
+      return signedBytes ? { metadata, rawBytes: signedBytes } : { metadata };
     } catch (err) {
       this.markEndpointFailure(endpointKey);
       const reason = err instanceof DOMException && err.name === 'AbortError'
@@ -184,17 +201,17 @@ export class HttpMetadataResolver implements MetadataResolver {
   }
 }
 
-async function readResponseBodyWithLimit(response: Response, maxBytes: number): Promise<string> {
+async function readResponseBytesWithLimit(response: Response, maxBytes: number): Promise<Uint8Array> {
   const contentLength = Number(response.headers.get('content-length') ?? '');
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
     throw new RangeError(`metadata response exceeds ${maxBytes} bytes`);
   }
   if (!response.body) {
-    const text = await response.text();
-    if (new TextEncoder().encode(text).byteLength > maxBytes) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
       throw new RangeError(`metadata response exceeds ${maxBytes} bytes`);
     }
-    return text;
+    return bytes;
   }
 
   const reader = response.body.getReader();
@@ -217,5 +234,5 @@ async function readResponseBodyWithLimit(response: Response, maxBytes: number): 
     body.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder().decode(body);
+  return body;
 }

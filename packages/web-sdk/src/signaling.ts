@@ -8,18 +8,13 @@
  * never coalesce with the hello.
  */
 
-import type { ConnectionAuthEnvelope } from './identity.js';
+import type { HelloMessage, RtcSignal } from '@antseed/protocol/connection-auth';
+
+export type { HelloMessage };
 
 export type SignalingMessage =
-  | { type: 'sdp'; sdp: string; descriptionType: string; auth?: ConnectionAuthEnvelope }
-  | { type: 'candidate'; candidate: string; mid: string }
+  | RtcSignal
   | { type: 'refused'; reason?: string };
-
-export interface HelloMessage {
-  type: 'hello';
-  auth: ConnectionAuthEnvelope;
-  capabilities?: string[];
-}
 
 export type WebSocketLike = {
   binaryType: string;

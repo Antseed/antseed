@@ -1,13 +1,16 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Wallet } from 'ethers';
-import { encodeMetadataForSigning, getMetadataCodec } from '../src/discovery/metadata-codec.js';
+import { encodeMetadataForSigning, getMetadataCodec, verifyAndDecodeMetadataBytes } from '../src/discovery/metadata-codec.js';
 import { validateMetadata } from '../src/discovery/metadata-validator.js';
 import { DEFAULT_LOOKUP_CONFIG, PeerLookup } from '../src/discovery/peer-lookup.js';
+import { HttpMetadataResolver } from '../src/discovery/http-metadata-resolver.js';
 import { DHTNode } from '../src/discovery/dht-node.js';
+import { ConnectionManager } from '../src/p2p/connection-manager.js';
 import { signData, verifySignature } from '../src/p2p/identity.js';
-import { hexToBytes } from '@antseed/protocol/signing';
+import { bytesToHex, hexToBytes } from '@antseed/protocol/signing';
+import { toPeerId } from '../src/types/peer.js';
 import type { PeerMetadata } from '../src/discovery/peer-metadata.js';
 
 // Signed metadata service maps are ordered with the signing host's historical
@@ -186,4 +189,80 @@ describe('issue #1678 regression: synthetic seller fixtures verify', () => {
       expect(await lookup().verifyMetadataSignature(misattributed)).toBe(false);
     });
   }
+});
+
+describe('cross-locale seller-to-relay binary metadata', () => {
+  it('verifies seller-supplied wire bytes across English seller and Swedish relay collations', async () => {
+    const enCollator = new Intl.Collator('en-US');
+    const svCollator = new Intl.Collator('sv-SE');
+    const wallet = new Wallet(Wallet.createRandom().privateKey);
+    const peerId = toPeerId(wallet.address.slice(2).toLowerCase());
+
+    const unsigned: PeerMetadata = {
+      peerId,
+      version: 12,
+      region: 'us-east-1',
+      timestamp: Date.now(),
+      providers: [{
+        provider: 'openai',
+        services: ['model-a', 'model-ä', 'model-z'],
+        defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        // Deliberately non-sorted insertion order so only the seller's en-US binary bytes verify under sv-SE.
+        servicePricing: {
+          'model-z': { inputUsdPerMillion: 3, outputUsdPerMillion: 4 },
+          'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+          'model-ä': { inputUsdPerMillion: 5, outputUsdPerMillion: 6 },
+        },
+        maxConcurrency: 4,
+        currentLoad: 0,
+      }],
+      signature: '',
+    };
+
+    const manager = new ConnectionManager();
+    const localeSpy = vi.spyOn(String.prototype, 'localeCompare').mockImplementation(function (this: string, other: string) {
+      return enCollator.compare(this, other);
+    });
+    try {
+      const signedBody = encodeMetadataForSigning(unsigned);
+      const signedMetadata: PeerMetadata = {
+        ...unsigned,
+        signature: bytesToHex(signData(wallet, signedBody)),
+      };
+      manager.setMetadataProvider(() => signedMetadata);
+      await manager.startListening({ peerId, host: '127.0.0.1', port: 0 });
+      const port = manager.getListeningPort()!;
+
+      // Fetcher/relay now runs under Swedish collation (model-a, model-z, model-ä); code-unit is also (model-a, model-z, model-ä).
+      const resolver = new HttpMetadataResolver();
+      // Seller builds binary bytes using its own locale (en-US) on the first binary request, cached per signature.
+      const resolved = await resolver.resolveRaw({ host: '127.0.0.1', port });
+      expect(resolved?.rawBytes).toBeInstanceOf(Uint8Array);
+
+      // Now verify under Swedish collation where neither sv-SE nor code-unit matches en-US's (model-a, model-ä, model-z).
+      localeSpy.mockImplementation(function (this: string, other: string) {
+        return svCollator.compare(this, other);
+      });
+      const peerLookup = new PeerLookup({
+        ...DEFAULT_LOOKUP_CONFIG,
+        dht: new DHTNode({ peerId: '00'.repeat(20), port: 0, bootstrapNodes: [] }),
+        metadataResolver: {
+          resolve: async () => resolved!.metadata,
+          resolveRaw: async () => resolved,
+        },
+      });
+      // Internal _validateResolvedMetadata via findPeers-equivalent lookup using resolveRaw:
+      const result = await (peerLookup as unknown as {
+        _resolveSinglePeer(peer: { host: string; port: number }): Promise<{ metadata: PeerMetadata; signedMetadataBytes?: Uint8Array } | null>;
+      })._resolveSinglePeer({ host: '127.0.0.1', port });
+
+      expect(result).not.toBeNull();
+      expect(result?.metadata.peerId).toBe(peerId);
+      expect(result?.signedMetadataBytes).toEqual(resolved!.rawBytes);
+      expect(verifyAndDecodeMetadataBytes(result!.signedMetadataBytes!)?.peerId).toBe(peerId);
+    } finally {
+      localeSpy.mockRestore();
+      await manager.stopListening();
+    }
+  });
 });
