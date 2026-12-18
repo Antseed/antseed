@@ -623,3 +623,35 @@ test('a scoped single-model run preserves another model\'s imminent confirmation
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('loadRunConfirmations anchors confirmationCheckedAt to pre-scan observedAt so slow scans do not delay warnings', async () => {
+  const { loadRunConfirmations } = await import('./run.js')
+  const { epochHealth } = await import('../../../verifier/health.js')
+  const { checkVerifier } = await import('../../../gateway/alerts/verifier.js')
+
+  const T0 = Date.UTC(2026, 10, 10, 12, 0, 0)
+  const SLOW_SCAN_MS = 15 * 60_000
+  const result = await loadRunConfirmations({
+    config: {} as never,
+    dataDir: '/tmp/unused',
+    epochWindow: { epoch: '7', startedAt: T0 / 1_000 - 3_600, endsAt: T0 / 1_000 + 24 * 3_600, source: 'onchain' },
+    models: [],
+    now: Math.floor(T0 / 1_000),
+    observedAt: T0,
+  })
+  assert.equal(result.confirmationCheckedAt, T0)
+
+  // At T0 the confirmation had 3h 10m left (outside the 3h warning window). When a slow scan finishes
+  // 15 minutes later (T0 + 15m, only 2h 55m left), anchoring to T0 fires verifier.deadline_risk immediately.
+  const anchored = epochHealth(undefined, {
+    epoch: '7',
+    endsAt: T0 / 1_000 + 24 * 3_600,
+    minConfirmationRemainingSec: 3 * 3_600 + 10 * 60,
+    confirmationCheckedAt: result.confirmationCheckedAt,
+  }, T0 + SLOW_SCAN_MS)
+  assert.equal(anchored.confirmationCheckedAt, T0)
+  assert.deepEqual(
+    checkVerifier({ health: { version: 1, updatedAt: T0 + SLOW_SCAN_MS, epoch: anchored }, watchAlive: true }, T0 + SLOW_SCAN_MS).issues.map((i) => i.type),
+    ['verifier.deadline_risk'],
+  )
+})

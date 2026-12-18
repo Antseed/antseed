@@ -454,7 +454,11 @@ export class GatewayAlerts {
         workspaceId: destination.workspaceId, destinationId: destination.id, eventId: event.id,
         eventType: event.type, summary: event.title, ok: error === null, error,
       })
-      this._store.markAlertDestination(destination.id, { ok: error === null, error })
+      this._store.markAlertDestination(destination.id, {
+        ok: error === null,
+        error,
+        verifier: event.type.startsWith('verifier.'),
+      })
     } catch (failure) {
       this._log(`gateway alerts: could not log a delivery: ${errorMessage(failure)}`)
     }

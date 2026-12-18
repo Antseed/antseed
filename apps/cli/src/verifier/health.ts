@@ -8,116 +8,23 @@ import { canonicalHashBytes32 } from '@antseed/fingerprints'
 import { ANTSEED_BUYER_FAULT_ERROR_CODE } from '@antseed/node'
 import { ReceiptWaitTimeoutError, serviceHash } from '@antseed/node/payments'
 import { redactUrlsIn } from '../proxy/chain-rpc.js'
-import { acquirePidFileLock, isPidFileLockHeld, LockHeldError, readJsonIfExists, writeJsonAtomic, type FileLock } from './atomic-files.js'
+import { acquirePidFileLock, isPidFileLockHeld, LockHeldError, writeJsonAtomic, type FileLock } from './atomic-files.js'
 import { readVerifierRunManifest, readVerifierStatus, writeVerifierStatus, type VerifierStatusV1 } from './audit-artifacts.js'
 import { failureBlame } from './failure-blame.js'
+import {
+  isWatchTickActive, LOW_GAS_WEI, readVerifierHealth, readVerifierHealthFile, verifierEvidenceDir, verifierHealthPath, verifierRunLockPath, verifierWatchLockPath,
+  type EpochHealth, type RunHealth, type RunHealthKind, type SubmitHealth, type SubmitHealthKind, type UnsentEpochNotice, type VerifierHealthV1, type WatchHealth,
+} from './health-snapshot.js'
+import { ReferenceEndpointError } from './model-reference.js'
 import type { ModelVerificationFailure, ModelVerificationTargetResult } from './model-run.js'
 import { sanitizeOutcomeSummary } from './outcome-reason.js'
 import { PreRunError } from './pre-run-checks.js'
 import { emptyAuditCostSummary } from './proxy-evidence.js'
 import { asError, sleep } from './utils.js'
 
-export interface WatchHealth {
-  pid: number
-  intervalMs: number
-  startedAt: number
-  lastTickStartedAt: number
-  /** The end of the last finished tick; null before the first one. */
-  lastTickFinishedAt: number | null
-  /** Last meaningful audit/build progress during an active tick; reset when a new tick starts. */
-  lastProgressAt?: number | null
-  tickCount: number
-  /** Checksummed auditor address this watch session monitors when explicitly selected (`--auditor` or `--keystore`). */
-  auditor?: string
-  /** `--once`: its process is gone between ticks on purpose. */
-  once?: true
-}
-
-export interface EpochHealth {
-  epoch: string
-  /** Unix seconds. */
-  endsAt: number
-  /** Models with results of this epoch that are not on-chain yet, as the latest submit saw it. */
-  unsubmittedModels: string[]
-  /** Seconds left, at `confirmationCheckedAt`, to answer the most urgent DIFF waiting for this auditor. */
-  minConfirmationRemainingSec: number | null
-  /** Unix ms. */
-  confirmationCheckedAt: number | null
-}
-
-export type RunHealthKind = 'ok' | 'deposit_shortfall' | 'rpc_error' | 'failed'
-
-export interface RunHealth {
-  at: number
-  ok: boolean
-  kind: RunHealthKind
-  consecutiveRpcErrors: number
-  message: string | null
-  failedModels: string[]
-  depositShortfall: string | null
-}
-
-export type SubmitHealthKind = 'ok' | 'gas_out' | 'stuck_tx' | 'rpc_error' | 'failed'
-
-export interface SubmitHealth {
-  at: number
-  ok: boolean
-  kind: SubmitHealthKind
-  consecutiveStuckTicks: number
-  consecutiveRpcErrors: number
-  pendingTxCount: number
-  message: string | null
-  /** The auditor's ETH on Base as a submit last read it; null when none has. */
-  ethBalanceWei: string | null
-  /** When `ethBalanceWei` was actually read from the chain; null before any read. */
-  ethBalanceAt?: number | null
-  auditorAddress: string | null
-  /** True when `submit` fell back to the buyer signing identity instead of a separate auditor keystore. */
-  usesBuyerIdentity?: boolean
-  /** Active gas-out failure; stays set across unrelated errors until a send succeeds or a fresh balance exceeds it. */
-  gasOut?: { at: number; balanceWei: string | null } | null
-  /** Results of an earlier epoch that never reached the chain. */
-  unsentPreviousEpoch: { epoch: string; summary: string; discoveredEpoch?: string } | null
-}
-
-/** Times are Unix ms unless a field says otherwise. */
-export interface VerifierHealthV1 {
-  version: 1
-  updatedAt: number
-  watch?: WatchHealth
-  epoch?: EpochHealth
-  run?: RunHealth
-  submit?: SubmitHealth
-}
-
-/** Below this an auditor wallet counts as low on gas: 0.001 ETH. */
-export const LOW_GAS_WEI = 1_000_000_000_000_000n
-
-export function verifierEvidenceDir(config: { evidenceDir?: string } | undefined, dataDir: string): string {
-  return config?.evidenceDir ?? join(dataDir, 'verifier', 'evidence')
-}
-
-export function verifierHealthPath(evidenceDir: string): string {
-  return join(evidenceDir, 'health.json')
-}
-
-export function verifierWatchLockPath(evidenceDir: string): string {
-  return join(evidenceDir, '.watch.lock')
-}
-
-export function verifierRunLockPath(evidenceDir: string): string {
-  return join(evidenceDir, '.run.lock')
-}
-
-/** Reads and checks the snapshot's version; returns null when missing or another version, and throws on read/parse errors. */
-export async function readVerifierHealthFile(evidenceDir: string): Promise<VerifierHealthV1 | null> {
-  const value = await readJsonIfExists<VerifierHealthV1>(verifierHealthPath(evidenceDir))
-  return value?.version === 1 ? value : null
-}
-
-/** The snapshot, or null when there is none this version can read. */
-export async function readVerifierHealth(evidenceDir: string): Promise<VerifierHealthV1 | null> {
-  return readVerifierHealthFile(evidenceDir).catch(() => null)
+export {
+  isWatchTickActive, LOW_GAS_WEI, readVerifierHealth, readVerifierHealthFile, verifierEvidenceDir, verifierHealthPath, verifierRunLockPath, verifierWatchLockPath,
+  type EpochHealth, type RunHealth, type RunHealthKind, type SubmitHealth, type SubmitHealthKind, type UnsentEpochNotice, type VerifierHealthV1, type WatchHealth,
 }
 
 const HEALTH_LOCK_ATTEMPTS = 40
@@ -134,11 +41,6 @@ async function lockHealth(evidenceDir: string): Promise<FileLock | null> {
     }
   }
   return null
-}
-
-/** Whether `watch` is currently inside an unfinished tick. Shared by progress recording and stall checks. */
-export function isWatchTickActive(watch: Pick<WatchHealth, 'lastTickStartedAt' | 'lastTickFinishedAt'>): boolean {
-  return watch.lastTickFinishedAt === null || watch.lastTickStartedAt > watch.lastTickFinishedAt
 }
 
 /**
@@ -193,28 +95,92 @@ export async function updateVerifierHealth(
   await writeVerifierHealthUpdate(evidenceDir, change, now)
 }
 
+const MAX_RETAINED_UNSENT_EPOCHS = 16
+
+function mergeUnsentEpochs(
+  existing: readonly UnsentEpochNotice[] | undefined,
+  incoming: readonly UnsentEpochNotice[],
+): UnsentEpochNotice[] {
+  const byEpoch = new Map<string, UnsentEpochNotice>()
+  for (const notice of existing ?? []) byEpoch.set(notice.epoch, notice)
+  for (const notice of incoming) byEpoch.set(notice.epoch, notice)
+  return [...byEpoch.values()]
+    .sort((left, right) => {
+      const lNum = /^\d+$/.test(left.epoch)
+      const rNum = /^\d+$/.test(right.epoch)
+      if (lNum && rNum) {
+        const diff = BigInt(right.epoch) - BigInt(left.epoch)
+        return diff > 0n ? 1 : diff < 0n ? -1 : 0
+      }
+      return right.epoch.localeCompare(left.epoch)
+    })
+    .slice(0, MAX_RETAINED_UNSENT_EPOCHS)
+}
+
 /**
- * Durably persists a newly discovered expired-epoch notice into `health.json` before marking the
- * epoch reported on disk, so an interrupted submit cannot drop the gateway alert.
+ * Durably persists newly discovered expired-epoch notices into `health.json` (both in the durable
+ * `unsentEpochs` ring that later submits never clear, and in `submit.unsentPreviousEpoch` for the
+ * Console banner) before marking epochs reported on disk.
  */
-export async function recordUnsentPreviousEpoch(
+export async function recordUnsentEpochs(
   evidenceDir: string,
-  notice: NonNullable<SubmitHealth['unsentPreviousEpoch']>,
+  notices: readonly UnsentEpochNotice[],
   now = Date.now(),
 ): Promise<boolean> {
+  if (notices.length === 0) return true
+  const newest = notices[0]!
   return writeVerifierHealthUpdate(evidenceDir, (current) => ({
-    submit: { ...(current.submit ?? IDLE_SUBMIT), unsentPreviousEpoch: notice },
+    unsentEpochs: mergeUnsentEpochs(current.unsentEpochs, notices),
+    submit: { ...(current.submit ?? IDLE_SUBMIT), unsentPreviousEpoch: newest },
   }), now)
 }
 
 const PROBE_BANK_UNUSABLE = /the probe bank for epoch (\d+) can't be used \(.*\);\s*move .+ aside and run again to build a new one/gi
 
-/** The text of an error for the snapshot: one plain line, without URLs, local paths, tokens or keys. */
+function httpStatusAdvice(status: number, credentials: string, billing: string): string {
+  if (status === 401 || status === 403) return `check ${credentials}`
+  if (status === 402) return `check ${billing}`
+  if (status === 429) return 'rate limited'
+  return 'see local verifier logs for details'
+}
+
+function upstreamHttpAlertMessage(subject: string, status: number, credentials: string, billing: string): string {
+  const advice = httpStatusAdvice(status, credentials, billing)
+  return status === 429 ? `${subject} HTTP 429 (${advice})` : `${subject} HTTP ${status}; ${advice}`
+}
+
+function referenceEndpointAlertMessage(status: number): string {
+  return upstreamHttpAlertMessage('reference endpoint returned', status, 'the reference provider credentials', 'reference provider credits or billing')
+}
+
+function findReferenceEndpointStatus(error: unknown): number | null {
+  for (let current = error, depth = 0; current && typeof current === 'object' && depth < 5; depth += 1) {
+    if (current instanceof ReferenceEndpointError) return current.status
+    current = (current as { cause?: unknown }).cause
+  }
+  return null
+}
+
+/** The text of an error for the snapshot: one plain line, without upstream bodies, URLs, local paths, tokens or keys. */
 export function healthMessage(error: unknown): string {
+  const refStatus = findReferenceEndpointStatus(error)
+  if (refStatus !== null) return referenceEndpointAlertMessage(refStatus)
   // ethers puts the whole request in `message` and the sentence in `shortMessage`.
   const short = (error as { shortMessage?: unknown } | null)?.shortMessage
   const text = typeof error === 'string' ? error : typeof short === 'string' ? short : asError(error).message
-  return sanitizeOutcomeSummary(redactUrlsIn(text)
+  const stripped = text
+    .replace(/\breference endpoint (\d{3})\b[\s\S]*/i, (_, status: string) => referenceEndpointAlertMessage(Number(status)))
+    .replace(
+      /\b(OpenRouter [^()]+?)\s*(?:\([^)]*\)\s*)?(?:answered|failed after \d+ attempts;\s*last:)\s*HTTP (\d{3})\b[\s\S]*/i,
+      (_, label: string, status: string) => upstreamHttpAlertMessage(
+        `${label.trim()} returned`, Number(status), 'the reference provider credentials', 'reference provider credits or billing',
+      ),
+    )
+    .replace(
+      /\bPinata upload failed with HTTP (\d{3})\b[\s\S]*/i,
+      (_, status: string) => upstreamHttpAlertMessage('Pinata upload failed with', Number(status), 'PINATA_JWT', 'Pinata plan or billing'),
+    )
+  return sanitizeOutcomeSummary(redactUrlsIn(stripped)
     .replace(PROBE_BANK_UNUSABLE, "the probe bank for epoch $1 cannot be used; move the model's epoch probe bank folder aside and run again to build a new one")
     .replace(/`/g, '')
     .replace(/\b(?:https?|wss?|file):\/\/[^\s'"<>()]+/gi, '[url]')
@@ -376,7 +342,7 @@ export async function recordRunHealth(
   const kind: RunHealthKind = depositShortfall ? 'deposit_shortfall'
     : error !== undefined ? (isRpcError(error) ? 'rpc_error' : 'failed')
       : failedModels.size > 0 ? 'failed' : 'ok'
-  const reasons = [...failedModels].map(([model, reason]) => `${model}: ${reason}`)
+  const reasons = [...failedModels].map(([model, reason]) => `${model}: ${healthMessage(reason)}`)
   const message = depositShortfall ?? (error !== undefined ? error : reasons.length > 0
     ? `${reasons[0]}${reasons.length > 1 ? ` (and ${reasons.length - 1} more model(s))` : ''}` : null)
   await updateVerifierHealth(evidenceDir, ({ run }) => ({

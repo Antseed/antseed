@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
 import { MAX_ALERT_DESTINATIONS } from '../../services/alerts.js'
-import type { AlertDestinationRecord } from '../../store.js'
+import { ALERT_DELIVERIES_KEPT, type AlertDestinationRecord } from '../../store.js'
 import { FakeConsoleAuth, addActiveMember, call, memberPrincipal, startConsole, tempDataDir, testDeps } from '../test-support.js'
 import type { AlertDelivery, AlertDestination, AlertDestinationCreated, AlertsConfig, AlertSettings, VerifierAlertSummary } from '../types.js'
 import { registerAlertRoutes } from './alerts.js'
@@ -203,13 +203,13 @@ test('host verifier alerts and status are restricted to org admins in the defaul
     store.recordAlertDelivery({ workspaceId: defaultWorkspaceId, destinationId: destId, eventId: 'evt_b', eventType: 'balance.low', summary: 'balance low retained', ok: true, error: null })
     store.markAlertDestination(destId, { ok: true, error: null })
     store.recordAlertDelivery({ workspaceId: defaultWorkspaceId, destinationId: verifierOnlyId, eventId: 'evt_vo_1', eventType: 'verifier.stopped', summary: 'stopped', ok: true, error: null })
-    store.markAlertDestination(verifierOnlyId, { ok: true, error: null })
+    store.markAlertDestination(verifierOnlyId, { ok: true, error: null, verifier: true })
     store.recordAlertDelivery({ workspaceId: defaultWorkspaceId, destinationId: verifierOnlyId, eventId: 'evt_vo_2', eventType: 'verifier.stopped', summary: 'stopped', ok: false, error: 'HTTP 502 verifier' })
-    store.markAlertDestination(verifierOnlyId, { ok: false, error: 'HTTP 502 verifier' })
+    store.markAlertDestination(verifierOnlyId, { ok: false, error: 'HTTP 502 verifier', verifier: true })
     for (let i = 0; i < 105; i += 1) {
       store.recordAlertDelivery({ workspaceId: defaultWorkspaceId, destinationId: destId, eventId: `evt_v_${i}`, eventType: 'verifier.gas_low', summary: 'gas low', ok: false, error: 'HTTP 500 verifier' })
     }
-    store.markAlertDestination(destId, { ok: false, error: 'HTTP 500 verifier' })
+    store.markAlertDestination(destId, { ok: false, error: 'HTTP 500 verifier', verifier: true })
 
     const ownerConfig = (await call(server.port, 'GET', base, { who: 'owner' })).body as AlertsConfig
     const adminConfig = (await call(server.port, 'GET', base, { who: 'wsAdmin' })).body as AlertsConfig
@@ -230,12 +230,35 @@ test('host verifier alerts and status are restricted to org admins in the defaul
     assert.ok(!adminLog.some((entry) => entry.eventType.startsWith('verifier.')))
     assert.ok(adminLog.some((entry) => entry.summary === 'balance low retained' && entry.eventType === 'balance.low'))
 
-    // Delegated admin can still manage regular non-verifier destinations.
+    // Even after verifier is removed from a destination AND delivery history rolls past the 500-row retention cap,
+    // former verifier timestamps and errors stay private to org admins and never reappear to delegated admins.
+    assert.equal(
+      (await call(server.port, 'PATCH', `${base}/destinations/${verifierOnlyId}`, { who: 'owner', body: { events: ['balance'] } })).status,
+      200,
+    )
     const regular = await call(server.port, 'POST', `${base}/destinations`, {
       who: 'wsAdmin', body: { kind: 'email', label: 'Billing', target: 'billing@example.com', events: ['balance'] },
     })
     assert.equal(regular.status, 201)
     const regularId = (regular.body as AlertDestinationCreated).destination.id
+    for (let i = 0; i < ALERT_DELIVERIES_KEPT + 10; i += 1) {
+      store.recordAlertDelivery({
+        workspaceId: defaultWorkspaceId, destinationId: regularId, eventId: `evt_prune_${i}`, eventType: 'balance.low', summary: 'pruning filler', ok: true, error: null,
+      })
+    }
+    const adminAfterPrune = (await call(server.port, 'GET', base, { who: 'wsAdmin' })).body as AlertsConfig
+    const formerVerifier = adminAfterPrune.destinations.find((d) => d.id === verifierOnlyId)!
+    assert.deepEqual([formerVerifier.lastSentAt, formerVerifier.lastError], [null, null], 'pruned verifier delivery never leaks after events change')
+    const mixedAfterPrune = adminAfterPrune.destinations.find((d) => d.id === destId)!
+    assert.notEqual(mixedAfterPrune.lastSentAt, null, 'non-verifier timestamp survives delivery-history pruning')
+    assert.equal(mixedAfterPrune.lastError, null, 'verifier error stays hidden after delivery-history pruning')
+    const ownerAfterPrune = (await call(server.port, 'GET', base, { who: 'owner' })).body as AlertsConfig
+    assert.equal(ownerAfterPrune.destinations.find((d) => d.id === verifierOnlyId)!.lastError, 'HTTP 502 verifier')
+
+    // Delegated admin can still manage regular non-verifier destinations (and cannot add verifier).
+    const patchedFormer = await call(server.port, 'PATCH', `${base}/destinations/${verifierOnlyId}`, { who: 'wsAdmin', body: { label: 'Reassigned' } })
+    assert.equal(patchedFormer.status, 200)
+    assert.deepEqual([(patchedFormer.body as AlertDestination).lastSentAt, (patchedFormer.body as AlertDestination).lastError], [null, null])
     assert.equal((await call(server.port, 'PATCH', `${base}/destinations/${regularId}`, { who: 'wsAdmin', body: { events: ['balance', 'verifier'] } })).status, 403)
     assert.equal((await call(server.port, 'DELETE', `${base}/destinations/${regularId}`, { who: 'wsAdmin' })).status, 200)
     assert.equal((await call(server.port, 'DELETE', `${base}/destinations/${verifierOnlyId}`, { who: 'owner' })).status, 200)

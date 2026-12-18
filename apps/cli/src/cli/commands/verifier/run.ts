@@ -135,7 +135,7 @@ import {
   type EpochState,
 } from '../../../verifier/epoch-plan.js'
 import {
-  addModelAuditProblems, ChainUnreadableError, createWatchProgressReporter, epochHealth, isAuditorCausedUndecided, isRpcError, minConfirmationDeadlineSeconds, readVerifierHealth, recordFailedRunStatus, recordRunHealth, updateVerifierHealth, verifierEvidenceDir, verifierRunLockPath,
+  addModelAuditProblems, ChainUnreadableError, createWatchProgressReporter, epochHealth, healthMessage, isAuditorCausedUndecided, isRpcError, minConfirmationDeadlineSeconds, readVerifierHealth, recordFailedRunStatus, recordRunHealth, updateVerifierHealth, verifierEvidenceDir, verifierRunLockPath,
   type RunAuditProblems,
 } from '../../../verifier/health.js'
 import { getGlobalOptions } from '../types.js'
@@ -474,17 +474,21 @@ export async function loadRunConfirmations(input: {
   /** Auditors approved at the epoch's start, when already loaded. */
   approvedAuditors?: readonly string[]
   now?: number
+  /** Wall-clock Unix ms captured alongside `now` before the scan so slow scans do not delay warnings. */
+  observedAt?: number
   /** A dry run's `verifier.testTiming` (`verifierTestTiming`); without it, the rules' waits. */
   testTiming?: TestTimingConfig | null
-}): Promise<{ targets: Map<string, Map<string, ConfirmationTarget>>; minConfirmationRemainingSec: number | null | undefined }> {
+}): Promise<{ targets: Map<string, Map<string, ConfirmationTarget>>; minConfirmationRemainingSec: number | null | undefined; confirmationCheckedAt: number }> {
+  const confirmationCheckedAt = input.observedAt ?? Date.now()
+  const nowSec = input.now ?? Math.floor(confirmationCheckedAt / 1_000)
   if (input.epochWindow.source !== 'onchain' || input.models.length === 0) {
-    return { targets: new Map(), minConfirmationRemainingSec: undefined }
+    return { targets: new Map(), minConfirmationRemainingSec: undefined, confirmationCheckedAt }
   }
   let client: ReturnType<typeof createVerifierClient>
   try {
     client = createVerifierClient(input.config)
   } catch {
-    return { targets: new Map(), minConfirmationRemainingSec: undefined }
+    return { targets: new Map(), minConfirmationRemainingSec: undefined, confirmationCheckedAt }
   }
   let minConfirmationRemainingSec: number | null | undefined
   try {
@@ -511,7 +515,7 @@ export async function loadRunConfirmations(input: {
       epoch: input.epochWindow.epoch,
       blockTimestamps,
       revoked,
-      now: input.now ?? Math.floor(Date.now() / 1_000),
+      now: nowSec,
       auditor: auditor.address,
       auditors,
       auditedModels: configuredVerifierModels(input.config.verifier),
@@ -531,7 +535,7 @@ export async function loadRunConfirmations(input: {
     const targets = confirmationTargetsByModel(pending, (model) => verifierModelServices(input.config.verifier, model))
     // Left until the turn passes to another auditor or the epoch ends, for the reports this CLI can confirm.
     minConfirmationRemainingSec = minConfirmationDeadlineSeconds(
-      pending, targets, input.epochWindow.endsAt, input.now ?? Math.floor(Date.now() / 1_000),
+      pending, targets, input.epochWindow.endsAt, nowSec,
     )
     // Confirmations of this auditor's that cannot become a target: one per seller and model is
     // audited per run, and only on a service the model's configuration names.
@@ -555,7 +559,7 @@ export async function loadRunConfirmations(input: {
       events,
       auditor: auditor.address,
       revoked,
-      now: input.now ?? Math.floor(Date.now() / 1_000),
+      now: nowSec,
       // A dry run on a local fork reads the publication from this machine (`verifier.testPublication`, refused off a local RPC).
       reader: createPublishedFlagReader(
         client, (cidPath) => fetchIpfsText(cidPath, testPublication ? { ipfsGateway: testPublication.gatewayUrl } : {}),
@@ -594,10 +598,10 @@ export async function loadRunConfirmations(input: {
         )
       }
     }
-    return { targets, minConfirmationRemainingSec }
+    return { targets, minConfirmationRemainingSec, confirmationCheckedAt }
   } catch (error) {
     console.warn(chalk.yellow(`Could not read reports waiting for a confirmation: ${asError(error).message}`))
-    return { targets: new Map(), minConfirmationRemainingSec }
+    return { targets: new Map(), minConfirmationRemainingSec, confirmationCheckedAt }
   }
 }
 
@@ -752,7 +756,7 @@ export function registerVerifierRunCommand(verifier: Command): void {
         throw error
       }
       await recordRunHealth(evidenceDir, {
-        failedModels: new Map([...last?.enrollmentFailures ?? [], ...last?.problems?.failedModels ?? []]),
+        failedModels: new Map([...(last?.healthEnrollmentFailures ?? last?.enrollmentFailures ?? []), ...last?.problems?.failedModels ?? []]),
         depositShortfall: last?.problems?.depositShortfall ?? null,
       })
       const exitCode = runCommandExitCode(last)
@@ -870,6 +874,8 @@ export interface VerifierRoundOutcome {
   epochChanged?: string
   /** Models that could not be audited this round, usually a failed build, with the reason; retried next round. */
   enrollmentFailures?: Map<string, string>
+  /** Sanitized enrollment failures for `health.json` / outbound alerts (never includes raw upstream response bodies). */
+  healthEnrollmentFailures?: Map<string, string>
   /** An audit failed in this round. The command exits with an error when its last round has one. */
   failed?: boolean
   /** What of it the operator has to fix, for the health snapshot. */
@@ -1040,15 +1046,18 @@ export async function runVerifierRound(
       // are audited here too, as the same model, on this auditor's own probes.
       const configuredModels = configuredVerifierModels(config.verifier)
       const confirmationModels = assignedModels ? configuredModels : requestedModels
-      const { targets: confirmations, minConfirmationRemainingSec } = requestedResumeManifest || options.confirm === false
-        ? { targets: new Map<string, Map<string, ConfirmationTarget>>(), minConfirmationRemainingSec: undefined }
+      const scanNow = requestedResumeManifest || options.confirm === false
+        ? null
+        : { nowSec: await clock(), observedAt: Date.now() }
+      const { targets: confirmations, minConfirmationRemainingSec, confirmationCheckedAt } = scanNow === null
+        ? { targets: new Map<string, Map<string, ConfirmationTarget>>(), minConfirmationRemainingSec: undefined, confirmationCheckedAt: Date.now() }
         : await loadRunConfirmations({
-          config, dataDir: globalOptions.dataDir, auditorFlag: options.auditor, epochWindow, approvedAuditors, now: await clock(), testTiming,
+          config, dataDir: globalOptions.dataDir, auditorFlag: options.auditor, epochWindow, approvedAuditors,
+          now: scanNow.nowSec, observedAt: scanNow.observedAt, testTiming,
           // An explicit model run confirms only that model's reports; the assigned run confirms
           // every audited model's it is responsible for.
           models: confirmationModels,
         })
-      const confirmationCheckedAt = Date.now()
       const monitoredAuditor = options.auditor?.trim() ? (await readVerifierHealth(evidenceDir))?.watch?.auditor ?? null : null
       const fullConfirmationScan = isFullConfirmationScan({
         assigned: Boolean(assignedModels),
@@ -1104,6 +1113,12 @@ export async function runVerifierRound(
       let status: VerifierStatusV1 | null = null
       let runProgress: VerifierRunProgress | null = null
       const enrollmentFailures = new Map<string, string>()
+      const healthEnrollmentFailures = new Map<string, string>()
+      const recordEnrollmentFailure = (model: string, failure: unknown): void => {
+        const localReason = typeof failure === 'string' ? failure : asError(failure).message
+        enrollmentFailures.set(model, localReason)
+        healthEnrollmentFailures.set(model, healthMessage(failure))
+      }
       const auditProblems: RunAuditProblems = { failedModels: new Map(), depositShortfall: null }
       const submittableModels = new Set<string>()
       // Asked again before every paid step, so a removal during a run stops it within a minute or so
@@ -2324,7 +2339,7 @@ export async function runVerifierRound(
           } catch (error) {
             const reason = asError(error).message
             runProgress!.above(() => console.warn(chalk.yellow(`SKIPPED ${model}: enrollment failed: ${reason}`)))
-            enrollmentFailures.set(model, reason)
+            recordEnrollmentFailure(model, error)
             return false
           }
         }
@@ -2338,8 +2353,8 @@ export async function runVerifierRound(
         })
 
         // A model that leaves the run before its audits start gives back what its plan added.
-        const leaveRun = async (model: string, plan: StatusPlan, phase: string, failure?: string): Promise<null> => {
-          if (failure !== undefined) enrollmentFailures.set(model, failure)
+        const leaveRun = async (model: string, plan: StatusPlan, phase: string, failure?: unknown): Promise<null> => {
+          if (failure !== undefined) recordEnrollmentFailure(model, failure)
           await replaceStatusPlan(plan, { targets: [], skipped: [] })
           await updateStatus((value) => { value.modelsTotal -= 1 })
           runProgress!.setPhase(model, phase)
@@ -2415,7 +2430,7 @@ export async function runVerifierRound(
             // For example the buyer stopped, or a --peer seller left, during this model's build.
             const reason = asError(error).message
             runProgress!.above(() => console.warn(chalk.yellow(`SKIPPED ${model}: ${reason}`)))
-            return await leaveRun(model, statusPlan, 'failed', reason)
+            return await leaveRun(model, statusPlan, 'failed', error)
           }
         }
         // With an audit slot taken, right before the audits: a lane can wait for its slot past the cutoff.
@@ -2533,7 +2548,7 @@ export async function runVerifierRound(
           } catch (error) {
             const reason = asError(error).message
             runProgress!.above(() => console.warn(chalk.yellow(`FAILED ${lane.model}: ${reason}`)))
-            enrollmentFailures.set(lane.model, reason)
+            recordEnrollmentFailure(lane.model, error)
             await updateStatus((value) => { value.modelsTotal -= 1 })
             runProgress!.setPhase(lane.model, 'failed')
             return null
@@ -2563,6 +2578,7 @@ export async function runVerifierRound(
             left: epochChangedTo === undefined ? enrollmentFailures.size : 0,
             secondsLeftInEpoch: epochWindow.endsAt - await clock(),
             enrollmentFailures,
+            healthEnrollmentFailures,
             ...unpricedOutcome,
             ...(epochChangedTo === undefined ? {} : { epochChanged: epochChangedTo }),
           }
@@ -2627,6 +2643,7 @@ export async function runVerifierRound(
           left: remaining,
           secondsLeftInEpoch: epochWindow.endsAt - await clock(),
           enrollmentFailures,
+          healthEnrollmentFailures,
           failed: status.failures > 0 || skippedUnpriced,
           problems: {
             ...auditProblems,

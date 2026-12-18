@@ -8,7 +8,7 @@ import { SellerShell } from '../components/SellerShell'
 import { ErrorAlert, LoadingRows } from '../components/ui'
 import { canOpen, isSellerPage, movedPagePath, viewerFor, type PageId, NAV_ITEMS } from '../lib/nav'
 import { useMe } from '../lib/queries'
-import { loginPathFor, navigate, parseLocation, rememberReturnPath, returnPathFromLocation, takeReturnPath, useLocation } from '../lib/router'
+import { formatConsolePath, loginPathFor, navigate, parseLocation, rememberReturnPath, returnPathFromLocation, takeReturnPath, useLocation } from '../lib/router'
 import { EnrollPage, LoginPage } from '../pages/Auth'
 import { ConsoleContext, pickWorkspace, rememberedWorkspace, rememberWorkspace, type ConsoleContextValue } from './context'
 
@@ -104,9 +104,7 @@ function MemberConsole({ me, page }: { me: Me; page: string }) {
     if (moved) return
     const nextQuery = new URLSearchParams(location.query)
     nextQuery.delete('workspace')
-    const qs = nextQuery.toString()
-    const path = [location.page, ...location.rest.map(encodeURIComponent)].filter(Boolean).join('/')
-    navigate(`${path}${qs ? `?${qs}` : ''}${location.hash ? `#${location.hash}` : ''}`, { replace: true })
+    navigate(formatConsolePath({ page: location.page, rest: location.rest, query: nextQuery, hash: location.hash }), { replace: true })
   }, [me, moved, requestedWorkspace, location.page, location.rest, location.query, location.hash])
 
   const value = useMemo<ConsoleContextValue | null>(() => {

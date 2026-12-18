@@ -13,7 +13,7 @@ import {
 import { formatDateTime, formatRelative } from '../lib/format'
 import { useConsoleMutation } from '../lib/mutations'
 import { isOrgAdmin } from '../lib/nav'
-import { qk, useAlertsConfig } from '../lib/queries'
+import { isTerminalAlertsError, qk, useAlertsConfig } from '../lib/queries'
 
 /** The verifier on the gateway's host: one line, then what needs its operator. */
 function VerifierStatus({ verifier }: { verifier: VerifierAlertSummary }) {
@@ -285,7 +285,7 @@ export default function Alerts() {
   return (
     <div className="gc-page">
       <PageHeader title="Alerts" description={`Hear about low credits and spend limits in ${workspace.name} before requests start failing.`} />
-      <QueryView query={config} keepDataOnError refreshErrorTitle="Could not refresh alerts">
+      <QueryView query={config} keepDataOnError={!isTerminalAlertsError(config.error)} refreshErrorTitle="Could not refresh alerts">
         {(data) => (
           <div className="gc-stack">
             {canManageVerifier && data.verifierAvailable && data.verifier && <VerifierStatus verifier={data.verifier} />}

@@ -197,6 +197,11 @@ export function useStatus() {
 export const ALERTS_VERIFIER_POLL_MS = 60_000
 export const ALERTS_VERIFIER_REDISCOVER_MS = 5 * 60_000
 
+/** True when an alerts error means access was rejected or the workspace is gone, not a transient refresh blip. */
+export function isTerminalAlertsError(error: unknown): boolean {
+  return isApiError(error) && (error.status === 401 || error.status === 403 || error.status === 404)
+}
+
 /**
  * Poll every minute while a verifier is present, slower when a current gateway explicitly reports none
  * or when the initial request fails with a transient error (so a verifier started later or a gateway
@@ -207,7 +212,7 @@ export function alertsRefetchInterval(
   data: Pick<AlertsConfig, 'verifierAvailable'> | undefined,
   error?: unknown,
 ): number | false {
-  if (isApiError(error) && (error.status === 401 || error.status === 403 || error.status === 404)) return false
+  if (isTerminalAlertsError(error)) return false
   if (data?.verifierAvailable === true) return ALERTS_VERIFIER_POLL_MS
   if (data?.verifierAvailable === false) return ALERTS_VERIFIER_REDISCOVER_MS
   if (data === undefined && error) return ALERTS_VERIFIER_REDISCOVER_MS

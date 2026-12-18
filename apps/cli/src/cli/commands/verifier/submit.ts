@@ -45,11 +45,13 @@ type PublicationTarget = { kind: 'pinata'; jwt: string } | { kind: 'local-test';
 import { retireEpochQuestionSet } from '../../../verifier/probe-bank.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { DIFF_HOLD_EPOCHS, diffHolds } from '../../../verifier/diff-hold.js'
-import { createVerifierClient, loadCryptoContext, requireCryptoConfig, useVerifierEventCache } from '../../payment-utils.js'
+import { DEFAULT_BUYER_IDENTITY } from '@antseed/node'
+import { buyerIdentityAddress } from '../../../buyer-identities/store.js'
+import { createVerifierClient, requireCryptoConfig, useVerifierEventCache } from '../../payment-utils.js'
 import { resolveAuditorAddress, resolveAuditorSigner } from './auditor-identity.js'
 import { writeEpochOverview } from '../../../verifier/epoch-overview.js'
 import { heldForConfirmationRecheck, loadEpochState, writeEpochSubmissionManifest } from '../../../verifier/epoch-plan.js'
-import { ChainUnreadableError, healthMessage, minConfirmationDeadlineSeconds, recordSubmitHealth, recordUnsentPreviousEpoch, verifierEvidenceDir, verifierRunLockPath, type SubmitReport } from '../../../verifier/health.js'
+import { ChainUnreadableError, healthMessage, minConfirmationDeadlineSeconds, recordSubmitHealth, recordUnsentEpochs, verifierEvidenceDir, verifierRunLockPath, type SubmitReport, type UnsentEpochNotice } from '../../../verifier/health.js'
 import { getGlobalOptions } from '../types.js'
 import {
   confirmationTargetsByModel, dropSettledConfirmations, epochReports, loadBlockTimestamps, loadDisputedSellers, loadEpochAuditEvents, ownResultTallies, pendingConfirmations, waitingReportBlocks,
@@ -207,14 +209,13 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
           : await resolveAuditorSigner({
             config: config.verifier, dataDir: globalOptions.dataDir, keystoreFlag: options.keystore,
           })
-      const buyerAddress = source === 'data-dir'
-        ? address
-        : await loadCryptoContext(globalOptions.dataDir).then((ctx) => ctx.address, () => null)
-      const usesBuyerIdentity = source === 'data-dir'
-        || (buyerAddress !== null && address.toLowerCase() === buyerAddress.toLowerCase())
-      report.auditorAddress = usesBuyerIdentity ? null : address
-      report.auditorUsesBuyerIdentity = usesBuyerIdentity
-      report.ethBalanceWei = await verifierClient.provider.getBalance(address).catch(() => null)
+      Object.assign(report, await readSubmitGasTelemetry({
+        skipped: Boolean(report.skipped),
+        address,
+        source,
+        dataDir: globalOptions.dataDir,
+        getBalance: (addr) => verifierClient.provider.getBalance(addr),
+      }))
       const publishIpfs = options.publishIpfs !== false
       // A dry run on a local fork publishes on this machine instead (`verifier.testPublication`, refused off a local RPC).
       const testPublication = config.verifier?.testPublication
@@ -282,9 +283,13 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       // The waiting DIFFs whose confirmer this auditor is right now, by the rotation (as `verifier run` plans
       // them). Only these are answered, whether or not the run flagged the result as a confirmation: an
       // owner whose stand-in reported first answers too, and a flagged result whose 12 hours are over does not.
-      const myPendingConfirmations = async (events: readonly ServiceAuditedEvent[], nowSec?: number): Promise<PendingConfirmation[]> => {
+      const myPendingConfirmations = async (
+        events: readonly ServiceAuditedEvent[],
+        nowSec?: number,
+        groupedReports?: ReadonlyMap<string, EpochReport>,
+      ): Promise<PendingConfirmation[]> => {
         const setEvents = await auditorSetEvents()
-        const reports = epochReports(events)
+        const reports = groupedReports ?? epochReports(events)
         const blockTimestamps = await loadBlockTimestamps({ getBlock: (block) => verifierClient.provider.getBlock(block) }, waitingReportBlocks(reports))
         return pendingConfirmations({
           reports,
@@ -313,14 +318,17 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       } catch (error) {
         console.warn(chalk.yellow(`Could not work out this auditor's confirmations: ${asError(error).message}; no confirmation is sent this time, the next submit tries again`))
       }
-      const checkConfirmations = async (events: readonly ServiceAuditedEvent[]) => {
+      const checkConfirmations = async (
+        events: readonly ServiceAuditedEvent[],
+        groupedReports?: ReadonlyMap<string, EpochReport>,
+      ) => {
         const nowSec = await chainNow(verifierClient.provider)
         return readLiveConfirmationDeadline({
           events,
           endsAt: window.endsAt,
           nowSec,
           observedAt: Date.now(),
-          pending: myPendingConfirmations,
+          pending: (ev, sec) => myPendingConfirmations(ev, sec, groupedReports),
           dropSettled: (entries) => dropSettledConfirmations(entries, verifierClient, BigInt(window.epoch)),
           servicesFor: (model) => verifierModelServices(config.verifier, model),
         })
@@ -603,10 +611,11 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         return null
       })
       if (postEvents) {
-        printConfirmations(epochReports(postEvents), address, pending.map((entry) => entry.audit))
+        const postReports = epochReports(postEvents)
+        printConfirmations(postReports, address, pending.map((entry) => entry.audit))
         if (submitted + recovered > 0) {
           try {
-            const refreshed = await checkConfirmations(postEvents)
+            const refreshed = await checkConfirmations(postEvents, postReports)
             report.minConfirmationRemainingSec = refreshed.minConfirmationRemainingSec
             report.confirmationCheckedAt = refreshed.confirmationCheckedAt
           } catch {
@@ -850,6 +859,32 @@ export async function acquireSubmitLock(evidenceDir: string): Promise<FileLock |
 }
 
 /**
+ * Reads auditor gas telemetry for `health.json` on real submits without creating a buyer identity key.
+ * Skipped runs (`--dry-run` / `--publish-only`) touch neither the identity store nor the chain.
+ */
+export async function readSubmitGasTelemetry(input: {
+  skipped: boolean
+  address: string
+  source: string
+  dataDir: string
+  getBalance: (address: string) => Promise<bigint>
+  readBuyerAddress?: (dataDir: string, name: string) => Promise<string | null>
+}): Promise<Pick<SubmitReport, 'auditorAddress' | 'auditorUsesBuyerIdentity' | 'ethBalanceWei'>> {
+  if (input.skipped) return {}
+  const readBuyer = input.readBuyerAddress ?? buyerIdentityAddress
+  const buyerAddress = input.source === 'data-dir'
+    ? input.address
+    : await readBuyer(input.dataDir, DEFAULT_BUYER_IDENTITY)
+  const usesBuyerIdentity = input.source === 'data-dir'
+    || (buyerAddress !== null && input.address.toLowerCase() === buyerAddress.toLowerCase())
+  return {
+    auditorAddress: usesBuyerIdentity ? null : input.address,
+    auditorUsesBuyerIdentity: usesBuyerIdentity,
+    ethBalanceWei: await input.getBalance(input.address).catch(() => null),
+  }
+}
+
+/**
  * Says once, on resume in a newer epoch, when earlier expired epochs ended with runs no submit
  * covered: their results can no longer be sent (`epoch-submission-record.ts`). Returns the most recent
  * unreported expired epoch for the health snapshot. Never fails a submit.
@@ -858,29 +893,29 @@ export async function warnUnsentPreviousEpoch(
   evidenceDir: string,
   currentEpoch: bigint,
   warn: (text: string) => void = (text) => console.warn(chalk.yellow(text)),
-  persistNotice: (dir: string, notice: NonNullable<SubmitReport['unsentPreviousEpoch']>) => Promise<boolean> = recordUnsentPreviousEpoch,
+  persistNotices: (dir: string, notices: readonly UnsentEpochNotice[]) => Promise<boolean> = recordUnsentEpochs,
 ): Promise<SubmitReport['unsentPreviousEpoch']> {
   if (currentEpoch === 0n) return null
   try {
     const expired = await unsentExpiredEpochs(evidenceDir, currentEpoch)
     if (expired.length === 0) return null
     for (const unsent of expired) warn(unsentEpochRunsMessage(unsent))
-    const newest = expired[0]!
-    const items = newest.outstanding?.items ?? []
-    const base = items.length > 0
-      ? healthMessage(`${items.slice(0, 2).join('; ')}${items.length > 2 ? `; and ${items.length - 2} more` : ''}`)
-      : `${newest.runIds.length} run(s) were never submitted in full`
-    const also = expired.length > 1 ? ` (also unsent: epoch ${expired.slice(1).map((entry) => entry.epoch).join(', ')})` : ''
-    const found: NonNullable<SubmitReport['unsentPreviousEpoch']> = {
-      epoch: newest.epoch,
-      discoveredEpoch: currentEpoch.toString(),
-      summary: `${base}${also}`,
-    }
-    // Persist the gateway notice before marking epochs reported so an interrupted submit cannot silence the alert.
-    if (await persistNotice(evidenceDir, found)) {
+    const notices: UnsentEpochNotice[] = expired.map((unsent) => {
+      const items = unsent.outstanding?.items ?? []
+      return {
+        epoch: unsent.epoch,
+        discoveredEpoch: currentEpoch.toString(),
+        summary: items.length > 0
+          ? `${items.slice(0, 2).map((item) => healthMessage(item)).join('; ')}${items.length > 2 ? `; and ${items.length - 2} more` : ''}`
+          : `${unsent.runIds.length} run(s) were never submitted in full`,
+      }
+    })
+    // Persist durable per-epoch notices before marking epochs reported so neither a crash nor a
+    // later successful submit can erase a missed-epoch alert before an offline gateway reads it.
+    if (await persistNotices(evidenceDir, notices)) {
       for (const unsent of expired) await markUnsentReported(evidenceDir, unsent.epoch)
     }
-    return found
+    return notices[0]!
   } catch {
     // Only a warning: an unreadable record must not stop this epoch's submit.
     return null

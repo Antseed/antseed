@@ -11,7 +11,7 @@ import type { ModelAuditedEvent } from '@antseed/node/payments'
 import { epochHealth, readVerifierHealth, recordSubmitHealth, updateVerifierHealth, type SubmitReport } from '../../../verifier/health.js'
 import { checkVerifier } from '../../../gateway/alerts/verifier.js'
 import {
-  applySendTallyToReport, earlierAttemptToCheck, everythingOnChain, ownEpochSubmissions, readLiveConfirmationDeadline, sameSellerResults, sendModelAudits, standingSubmissions, unsubmittedModelsFor, warnUnsentPreviousEpoch, withLedgerKey,
+  applySendTallyToReport, earlierAttemptToCheck, everythingOnChain, ownEpochSubmissions, readLiveConfirmationDeadline, readSubmitGasTelemetry, sameSellerResults, sendModelAudits, standingSubmissions, unsubmittedModelsFor, warnUnsentPreviousEpoch, withLedgerKey,
   type SendLoopDeps,
 } from './submit.js'
 
@@ -646,8 +646,59 @@ test('warnUnsentPreviousEpoch detects and preserves missed results after skippin
     const retried = await warnUnsentPreviousEpoch(dir, 6n, () => undefined)
     assert.equal(retried?.epoch, '5', 'still unreported after a failed health write, so the next submit alerts it')
     assert.equal((await readVerifierHealth(dir))!.submit!.unsentPreviousEpoch?.epoch, '5')
+    assert.deepEqual((await readVerifierHealth(dir))!.unsentEpochs?.map((entry) => entry.epoch), ['5', '4'])
     assert.equal(await warnUnsentPreviousEpoch(dir, 6n, () => undefined), null, 'marked reported once persisted')
+
+    // Even after a subsequent successful submit clears submit.unsentPreviousEpoch, durable unsentEpochs
+    // retains both missed epochs so an offline gateway still alerts them once it comes back online.
+    await recordSubmitHealth(dir, { errors: [], epoch: { epoch: '6', endsAt: 100_000 }, sent: true }, 30)
+    const afterSuccess = (await readVerifierHealth(dir))!
+    assert.equal(afterSuccess.submit!.unsentPreviousEpoch, null)
+    assert.deepEqual(afterSuccess.unsentEpochs?.map((entry) => entry.epoch), ['5', '4'])
   } finally {
     await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('readSubmitGasTelemetry never creates a buyer identity key and skips --dry-run / --publish-only', async () => {
+  const { readdir } = await import('node:fs/promises')
+  const dataDir = await mkdtemp(join(tmpdir(), 'antseed-submit-gas-'))
+  const auditor = '0x00000000000000000000000000000000000000Aa'
+  try {
+    let balanceCalls = 0
+    const getBalance = async () => { balanceCalls += 1; return 5_000_000_000_000_000n }
+
+    // Skipped runs (--dry-run / --publish-only) do not touch identity store or chain.
+    assert.deepEqual(
+      await readSubmitGasTelemetry({ skipped: true, address: auditor, source: 'keystore', dataDir, getBalance }),
+      {},
+    )
+    assert.equal(balanceCalls, 0)
+    assert.deepEqual(await readdir(dataDir), [])
+
+    // Keystore-backed real submit in a fresh dataDir reads buyer identity without creating identity.key.
+    assert.deepEqual(
+      await readSubmitGasTelemetry({ skipped: false, address: auditor, source: 'keystore', dataDir, getBalance }),
+      { auditorAddress: auditor, auditorUsesBuyerIdentity: false, ethBalanceWei: 5_000_000_000_000_000n },
+    )
+    assert.equal(balanceCalls, 1)
+    assert.deepEqual(await readdir(dataDir), [], 'no identity.key created in an empty dataDir')
+
+    // Matching buyer address marks usesBuyerIdentity and clears auditorAddress.
+    assert.deepEqual(
+      await readSubmitGasTelemetry({
+        skipped: false, address: auditor, source: 'keystore', dataDir, getBalance,
+        readBuyerAddress: async () => auditor.toLowerCase(),
+      }),
+      { auditorAddress: null, auditorUsesBuyerIdentity: true, ethBalanceWei: 5_000_000_000_000_000n },
+    )
+
+    // Data-dir signer directly marks usesBuyerIdentity without probing again.
+    assert.deepEqual(
+      await readSubmitGasTelemetry({ skipped: false, address: auditor, source: 'data-dir', dataDir, getBalance }),
+      { auditorAddress: null, auditorUsesBuyerIdentity: true, ethBalanceWei: 5_000_000_000_000_000n },
+    )
+  } finally {
+    await rm(dataDir, { recursive: true, force: true })
   }
 })

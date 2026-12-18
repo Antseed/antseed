@@ -54,5 +54,6 @@ export function useWalletAttention(): WalletAttention {
 /** Why the Alerts nav item gets a dot, or null. */
 export function useVerifierAttention(): string | null {
   const { workspace, viewer } = useConsole()
-  return verifierAttention(useAlertsConfig(workspace.id, workspace.isDefault && isOrgAdmin(viewer)).data)
+  const config = useAlertsConfig(workspace.id, workspace.isDefault && isOrgAdmin(viewer))
+  return verifierAttention(config.data, config.error)
 }

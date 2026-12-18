@@ -1,5 +1,5 @@
 import { flagInReport, flaggedSummaryChecks, type CheckSummaries } from './audit-checks.js'
-import { appendFile, mkdir, readFile } from 'node:fs/promises'
+import { appendFile, mkdir, readdir, readFile } from 'node:fs/promises'
 import { basename, dirname, join, relative, sep } from 'node:path'
 import { canonicalJsonStringify } from '@antseed/fingerprints'
 import { readJsonIfExists, writeJsonAtomic, writeTextAtomic } from './atomic-files.js'
@@ -300,6 +300,35 @@ export async function readVerifierRunManifest(
     throw new Error(`invalid verifier run manifest: ${path}`)
   }
   return parsed
+}
+
+/** All completed run manifests under `<evidenceDir>/runs`, unsorted. */
+export async function listVerifierRunManifests(evidenceDir: string): Promise<VerifierRunManifestV1[]> {
+  const runsDir = join(evidenceDir, 'runs')
+  let names: string[]
+  try {
+    names = await readdir(runsDir)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw error
+  }
+  const manifests: VerifierRunManifestV1[] = []
+  for (const name of names) {
+    if (!name.endsWith('.json') || name.endsWith('.summary.json')) continue
+    try {
+      const parsed = JSON.parse(await readFile(join(runsDir, name), 'utf8')) as VerifierRunManifestV1
+      if (parsed.kind === 'antseed-verifier-run-manifest') manifests.push(parsed)
+    } catch {
+      // A manifest being written or a foreign file: leave it out.
+    }
+  }
+  return manifests
+}
+
+/** Completed run manifests of one epoch, oldest first (submit order). */
+export async function epochVerifierRunManifests(evidenceDir: string, epoch: string): Promise<VerifierRunManifestV1[]> {
+  const manifests = (await listVerifierRunManifests(evidenceDir)).filter((manifest) => manifest.epoch === epoch)
+  return manifests.sort((left, right) => (left.completedAt ?? '').localeCompare(right.completedAt ?? ''))
 }
 
 export async function writeModelAuditReports(

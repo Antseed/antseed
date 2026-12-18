@@ -70,6 +70,14 @@ export function linkHandler(path: string) {
   }
 }
 
+/** Serializes a parsed console location back into a relative path for `navigate`. */
+export function formatConsolePath(location: Pick<Location, 'page' | 'rest' | 'query'> & { hash?: string }): string {
+  const path = [location.page, ...location.rest.map(encodeURIComponent)].filter(Boolean).join('/')
+  const qs = location.query.toString()
+  const hash = location.hash ? `#${location.hash}` : ''
+  return `${path}${qs ? `?${qs}` : ''}${hash}`
+}
+
 /**
  * Validates and normalizes an internal console return path (such as `alerts?workspace=ws_default`)
  * so deep links can survive sign-in without allowing open redirects or auth-page loops.
@@ -86,17 +94,13 @@ export function safeReturnPath(raw: string | null | undefined): string | null {
   if (rawSegments.some((segment) => segment === '.' || segment === '..')) return null
   const parsed = parseLocation(`${BASE_PATH}/${pathname}`, search ? `?${search}` : '')
   if (!NAV_ITEMS.some((item) => item.id === parsed.page)) return null
-  const path = [parsed.page, ...parsed.rest.map(encodeURIComponent)].join('/')
-  const qs = parsed.query.toString()
-  return `${path}${qs ? `?${qs}` : ''}`
+  return formatConsolePath({ page: parsed.page, rest: parsed.rest, query: parsed.query })
 }
 
 /** Builds a safe relative return path from the current console location, or null for bare/auth pages. */
 export function returnPathFromLocation(location: Pick<Location, 'page' | 'rest' | 'query'>): string | null {
   if (!location.page) return null
-  const path = [location.page, ...location.rest.map(encodeURIComponent)].join('/')
-  const qs = location.query.toString()
-  return safeReturnPath(`${path}${qs ? `?${qs}` : ''}`)
+  return safeReturnPath(formatConsolePath({ page: location.page, rest: location.rest, query: location.query }))
 }
 
 /** Builds the login URL, carrying a safe return destination when present. */

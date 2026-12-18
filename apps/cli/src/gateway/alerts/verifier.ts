@@ -5,7 +5,10 @@
  */
 import { formatEther } from 'ethers'
 import { readJsonIfExists } from '../../verifier/atomic-files.js'
-import { isWatchTickActive, LOW_GAS_WEI, readVerifierHealthFile, verifierEvidenceDir, verifierWatchLockPath, type VerifierHealthV1, type WatchHealth } from '../../verifier/health.js'
+import {
+  isWatchTickActive, LOW_GAS_WEI, readVerifierHealthFile, verifierEvidenceDir, verifierWatchLockPath,
+  type UnsentEpochNotice, type VerifierHealthV1, type WatchHealth,
+} from '../../verifier/health-snapshot.js'
 import type { VerifierAlertSummary } from '../console-api/types.js'
 import { processExists } from '../process-exists.js'
 import type { VerifierIssue, VerifierRecoveryType } from './events.js'
@@ -184,9 +187,19 @@ function checkSubmit(submit: NonNullable<VerifierHealthV1['submit']>, helpers: V
       message: reason.charAt(0).toUpperCase() + reason.slice(1), data: { reason: submit.message, pending_tx_count: submit.pendingTxCount },
     })
   } else if (submit.ok) over('verifier.submit_ok', 'verifier.submit_failed')
+}
 
-  const lost = submit.unsentPreviousEpoch
-  if (lost) {
+function checkUnsentEpochs(health: VerifierHealthV1, { add }: VerifierCheckHelpers): void {
+  const seen = new Set<string>()
+  const notices: UnsentEpochNotice[] = []
+  for (const entry of health.unsentEpochs ?? []) {
+    if (seen.has(entry.epoch)) continue
+    seen.add(entry.epoch)
+    notices.push(entry)
+  }
+  const legacy = health.submit?.unsentPreviousEpoch
+  if (legacy && !seen.has(legacy.epoch)) notices.push(legacy)
+  for (const lost of notices) {
     add({
       type: 'verifier.submit_failed', incident: `${VERIFIER_EPOCH_UNSENT}${lost.epoch}`, severity: 'critical',
       title: `Verifier results of epoch ${lost.epoch} were not all submitted`,
@@ -228,21 +241,38 @@ export function checkVerifier({ health, watchAlive }: VerifierSnapshot, now: num
   if (health.watch) checkWatch(health.watch, watchAlive, now, helpers)
   if (health.run) checkRun(health.run, helpers)
   if (health.submit) checkSubmit(health.submit, helpers)
+  checkUnsentEpochs(health, helpers)
   if (health.epoch) checkDeadlines(health.epoch, now, helpers)
   return check
 }
 
 export function verifierSummary(snapshot: VerifierSnapshot, now: number): VerifierAlertSummary {
+  const activeUnsent = snapshot.health?.submit?.unsentPreviousEpoch ?? null
   const { issues } = checkVerifier(snapshot, now)
+  // Historical unsent-epoch notices remain in `health.unsentEpochs` so an offline gateway never drops
+  // an outbound alert; the live Console banner shows only notices from the active discovery cycle.
+  const activeEpochs = new Set<string>()
+  if (activeUnsent) {
+    activeEpochs.add(activeUnsent.epoch)
+    if (activeUnsent.discoveredEpoch) {
+      for (const entry of snapshot.health?.unsentEpochs ?? []) {
+        if (entry.discoveredEpoch === activeUnsent.discoveredEpoch) activeEpochs.add(entry.epoch)
+      }
+    }
+  }
+  const visibleIssues = issues.filter((issue) => (
+    !issue.incident.startsWith(VERIFIER_EPOCH_UNSENT)
+    || activeEpochs.has(issue.incident.slice(VERIFIER_EPOCH_UNSENT.length))
+  ))
   const watch = snapshot.health?.watch
   const notStarted = !watch && !snapshot.watchAlive
   const idle = Boolean(watch?.once && !snapshot.watchAlive)
   return {
-    running: !notStarted && !idle && !issues.some((issue) => issue.type === 'verifier.stopped'),
+    running: !notStarted && !idle && !visibleIssues.some((issue) => issue.type === 'verifier.stopped'),
     ...(notStarted ? { notStarted: true } : {}),
     ...(idle ? { idle: true } : {}),
     lastTickAt: watch?.lastTickFinishedAt ?? null,
     epoch: snapshot.health?.epoch?.epoch ?? null,
-    issues: issues.map(({ type, severity, title, message }) => ({ code: type, severity, title, message })),
+    issues: visibleIssues.map(({ type, severity, title, message }) => ({ code: type, severity, title, message })),
   }
 }

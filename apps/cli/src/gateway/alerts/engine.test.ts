@@ -572,3 +572,45 @@ test('verifier: a completed one-shot watch never falsely resolves an open verifi
   watchAlive = true
   assert.deepEqual(await tick(), ['verifier.running'])
 })
+
+test('verifier: an offline gateway still alerts durable unsentEpochs once after later submits succeed, without duplicates on restart', async () => {
+  const notices = [
+    { epoch: '5', discoveredEpoch: '6', summary: 'model-b: failed' },
+    { epoch: '4', discoveredEpoch: '6', summary: 'model-a: failed' },
+  ]
+  const baseHealth: VerifierHealthV1 = {
+    version: 1, updatedAt: now,
+    watch: { pid: 1, intervalMs: 600_000, startedAt: now - 60_000, lastTickStartedAt: now - 10_000, lastTickFinishedAt: now - 1_000, tickCount: 2 },
+    submit: {
+      at: now, ok: true, kind: 'ok', consecutiveStuckTicks: 0, consecutiveRpcErrors: 0, pendingTxCount: 0, message: null,
+      ethBalanceWei: '5000000000000000', auditorAddress: null, unsentPreviousEpoch: null,
+    },
+    unsentEpochs: notices,
+  }
+  let snapshot: VerifierSnapshot = { health: baseHealth, watchAlive: true }
+  alerts = makeAlerts({ verifier: async () => snapshot })
+  destination(['verifier'])
+  const tick = async () => { sent = []; await alerts.tick(); await settle(); return sent.map(({ event }) => event.data['unsent_epoch']) }
+
+  // Gateway wakes up after epoch 6 already succeeded (submit.unsentPreviousEpoch === null):
+  // both historical missed epochs are still delivered once.
+  assert.deepEqual(await tick(), ['5', '4'])
+  assert.ok(store.getAlertIncident(workspaceId(), 'verifier.epoch_unsent:5'))
+  assert.ok(store.getAlertIncident(workspaceId(), 'verifier.epoch_unsent:4'))
+  // Live Console summary stays healthy once submit.unsentPreviousEpoch cleared.
+  assert.deepEqual((await alerts.verifierSummary())!.issues, [])
+
+  // Subsequent ticks and a fresh GatewayAlerts instance (simulated restart) never duplicate either alert.
+  assert.deepEqual(await tick(), [])
+  alerts = makeAlerts({ verifier: async () => snapshot })
+  assert.deepEqual(await tick(), [])
+
+  // While submit.unsentPreviousEpoch is active in the discovery epoch, the Console banner shows every epoch discovered in that cycle.
+  snapshot = { health: { ...baseHealth, submit: { ...baseHealth.submit!, unsentPreviousEpoch: notices[0]! } }, watchAlive: true }
+  const summary = (await alerts.verifierSummary())!
+  assert.equal(summary.issues.length, 2)
+  assert.deepEqual(summary.issues.map((issue) => issue.title), [
+    'Verifier results of epoch 5 were not all submitted',
+    'Verifier results of epoch 4 were not all submitted',
+  ])
+})

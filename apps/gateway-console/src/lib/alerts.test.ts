@@ -7,8 +7,8 @@ import {
   alertGroupsFor, alertSettingsDraft, alertSettingsErrors, alertSettingsInput, destinationChanges, destinationReady, EMPTY_DESTINATION, newDestinationInput,
   verifierAttention, verifierStatusText,
 } from './alerts'
-import { ALERTS_VERIFIER_POLL_MS, ALERTS_VERIFIER_REDISCOVER_MS, alertsConfigQueryOptions, alertsRefetchInterval } from './queries'
-import { loginPathFor, parseLocation, safeReturnPath } from './router'
+import { ALERTS_VERIFIER_POLL_MS, ALERTS_VERIFIER_REDISCOVER_MS, alertsConfigQueryOptions, alertsRefetchInterval, isTerminalAlertsError } from './queries'
+import { formatConsolePath, loginPathFor, parseLocation, safeReturnPath } from './router'
 
 describe('alert settings form', () => {
   it('shows saved USD amounts without trailing zeros and sends them back as typed', () => {
@@ -209,12 +209,31 @@ describe('verifier alerts', () => {
     }
   })
 
-  it('mark the nav item only for open issues; an older gateway reports none', () => {
+  it('mark the nav item only for open issues; terminal access errors clear stale status', () => {
     expect(verifierAttention(undefined)).toBeNull()
     expect(verifierAttention({})).toBeNull()
     expect(verifierAttention({ verifierAvailable: true, verifier })).toBeNull()
-    expect(verifierAttention({ verifierAvailable: true, verifier: { ...verifier, issues: [issue('Verifier run failed')] } })).toBe('Verifier run failed')
+    const withIssue = { verifierAvailable: true, verifier: { ...verifier, issues: [issue('Verifier run failed')] } }
+    expect(verifierAttention(withIssue)).toBe('Verifier run failed')
     expect(verifierAttention({ verifierAvailable: true, verifier: { ...verifier, issues: [issue('a'), issue('b')] } })).toBe('Verifier: 2 issues')
+
+    // Terminal 401/403/404 errors suppress cached alerts and attention dots, while transient 5xx keeps them.
+    expect(isTerminalAlertsError(new ConsoleApiError(401, 'unauthorized', 'expired'))).toBe(true)
+    expect(isTerminalAlertsError(new ConsoleApiError(403, 'forbidden', 'revoked'))).toBe(true)
+    expect(isTerminalAlertsError(new ConsoleApiError(404, 'not_found', 'deleted'))).toBe(true)
+    expect(isTerminalAlertsError(new ConsoleApiError(502, 'bad_gateway', 'busy'))).toBe(false)
+    expect(isTerminalAlertsError(new Error('network'))).toBe(false)
+
+    expect(verifierAttention(withIssue, new ConsoleApiError(401, 'unauthorized', 'expired'))).toBeNull()
+    expect(verifierAttention(withIssue, new ConsoleApiError(403, 'forbidden', 'revoked'))).toBeNull()
+    expect(verifierAttention(withIssue, new ConsoleApiError(404, 'not_found', 'deleted'))).toBeNull()
+    expect(verifierAttention(withIssue, new ConsoleApiError(502, 'bad_gateway', 'busy'))).toBe('Verifier run failed')
+  })
+
+  it('formats console paths consistently with segments, query strings and hashes', () => {
+    expect(formatConsolePath({ page: 'alerts', rest: [], query: new URLSearchParams('tab=all'), hash: 'top' })).toBe('alerts?tab=all#top')
+    expect(formatConsolePath({ page: 'requests', rest: ['a/b'], query: new URLSearchParams() })).toBe('requests/a%2Fb')
+    expect(formatConsolePath({ page: '', rest: [], query: new URLSearchParams() })).toBe('')
   })
 
   it('preserves a verifier notification link and requested workspace through sign-in while blocking unsafe redirects', () => {

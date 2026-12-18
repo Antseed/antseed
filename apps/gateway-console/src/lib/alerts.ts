@@ -1,5 +1,6 @@
 import type { AlertDestinationInput, AlertDestinationKind, AlertEventGroup, AlertsConfig, AlertSettings, AlertSettingsInput, VerifierAlertSummary } from '../api/types'
 import { usdcForInput } from './format'
+import { isTerminalAlertsError } from './queries'
 
 export const ALERT_GROUPS: Array<{ id: AlertEventGroup; label: string; description: string }> = [
   { id: 'balance', label: 'Credits', description: 'Credits below the threshold, requests refused for lack of credits, and topped up again.' },
@@ -33,8 +34,12 @@ export function verifierStatusText(verifier: VerifierAlertSummary): string {
   return 'Verifier running'
 }
 
-/** Why the Alerts nav item has a dot, or null. Older gateways report no verifier. */
-export function verifierAttention(config: Pick<AlertsConfig, 'verifierAvailable' | 'verifier'> | undefined): string | null {
+/** Why the Alerts nav item has a dot, or null. Older gateways report no verifier, and terminal access errors clear stale status. */
+export function verifierAttention(
+  config: Pick<AlertsConfig, 'verifierAvailable' | 'verifier'> | undefined,
+  error?: unknown,
+): string | null {
+  if (isTerminalAlertsError(error)) return null
   const issues = config?.verifierAvailable ? config.verifier?.issues ?? [] : []
   return issues.length > 1 ? `Verifier: ${issueCount(issues.length)}` : issues[0]?.title ?? null
 }

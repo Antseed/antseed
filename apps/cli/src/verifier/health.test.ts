@@ -11,6 +11,7 @@ import {
   readVerifierHealth, readVerifierHealthFile, recordFailedRunStatus, recordRunHealth, recordStepExit, recordSubmitHealth, recordWatchProgress,
   runAuditProblems, updateVerifierHealth, verifierHealthPath, verifierRunLockPath, type RunAuditProblems,
 } from './health.js'
+import { ReferenceEndpointError } from './model-reference.js'
 import { preRunError } from './pre-run-checks.js'
 
 const NONE: RunAuditProblems = { failedModels: new Map(), depositShortfall: null }
@@ -67,6 +68,47 @@ test('messages carry no URLs, local paths, tokens or keys, and stay on one line'
     'model openai/gpt-oss-120b failed reading /var/lib/antseed/keystore.json, ~/.antseed/banks/qwen, C:\\Users\\op\\.antseed\\bank.json from http://127.0.0.1:8377/v1',
   )
   assert.equal(pathError, 'model openai/gpt-oss-120b failed reading [path], [path], [path] from [url]')
+
+  // Upstream HTTP response bodies never enter health snapshots or outbound alerts, even if they echo opaque keys.
+  const secret = 'opaque-provider-secret-999'
+  assert.equal(
+    healthMessage(new ReferenceEndpointError(401, null, `{"error":"invalid api key ${secret}"}`)),
+    'reference endpoint returned HTTP 401; check the reference provider credentials',
+  )
+  assert.equal(
+    healthMessage(new Error('probe bank build failed', { cause: new ReferenceEndpointError(402, null, `insufficient credit for ${secret}`) })),
+    'reference endpoint returned HTTP 402; check reference provider credits or billing',
+  )
+  assert.equal(
+    healthMessage(new ReferenceEndpointError(429, 5_000, `rate limit ${secret}`)),
+    'reference endpoint returned HTTP 429 (rate limited)',
+  )
+  assert.equal(
+    healthMessage(new ReferenceEndpointError(500, null, `internal trace ${secret}`)),
+    'reference endpoint returned HTTP 500; see local verifier logs for details',
+  )
+  const stringifiedRef = healthMessage(`model-a: reference endpoint 403: forbidden ${secret}`)
+  assert.equal(stringifiedRef, 'model-a: reference endpoint returned HTTP 403; check the reference provider credentials')
+  assert.equal(stringifiedRef.includes(secret), false)
+
+  const catalogError = healthMessage(`OpenRouter model catalog (https://openrouter.ai/api/v1/models) answered HTTP 401: invalid key ${secret}`)
+  assert.equal(catalogError, 'OpenRouter model catalog returned HTTP 401; check the reference provider credentials')
+  assert.equal(catalogError.includes(secret), false)
+
+  const pinataError = healthMessage(`Pinata upload failed with HTTP 403: denied ${secret}`)
+  assert.equal(pinataError, 'Pinata upload failed with HTTP 403; check PINATA_JWT')
+  assert.equal(pinataError.includes(secret), false)
+})
+
+test('recordRunHealth strips upstream response bodies from per-model failures before writing health.json', async () => {
+  const secret = 'opaque-provider-secret-777'
+  await recordRunHealth(dir, {
+    failedModels: new Map([['model-a', `reference endpoint 401: invalid key ${secret}`]]),
+    depositShortfall: null,
+  }, 100)
+  const raw = await readFile(verifierHealthPath(dir), 'utf8')
+  assert.equal(raw.includes(secret), false)
+  assert.equal((await run()).message, 'model-a: reference endpoint returned HTTP 401; check the reference provider credentials')
 })
 
 test('an RPC failure is found in the causes too, and a refused buyer connection is none', () => {

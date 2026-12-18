@@ -1,8 +1,7 @@
 import { readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { readJsonIfExists, writeJsonAtomic } from './atomic-files.js'
-import { epochDirectory, type VerifierRunManifestV1 } from './audit-artifacts.js'
-import { epochRunManifests, listRunManifests } from './epoch-overview.js'
+import { epochDirectory, epochVerifierRunManifests, listVerifierRunManifests, type VerifierRunManifestV1 } from './audit-artifacts.js'
 import { epochSubmissionRunId } from './epoch-plan.js'
 import { modelAuditsDirectory, type PreparedRowDecisionV1 } from './model-audit.js'
 
@@ -94,7 +93,7 @@ async function reconcileEpochManifests(
 export async function unsentEpochRuns(evidenceDir: string, epoch: string): Promise<UnsentEpochRuns | null> {
   const record = await readJsonIfExists<SubmittedRunsV1>(recordPath(evidenceDir, epoch)).catch(() => null)
   if (record?.unsentReportedAt) return null
-  const manifests = await epochRunManifests(evidenceDir, epoch)
+  const manifests = await epochVerifierRunManifests(evidenceDir, epoch)
   return reconcileEpochManifests(evidenceDir, epoch, manifests, record)
 }
 
@@ -107,7 +106,7 @@ export async function unsentExpiredEpochs(evidenceDir: string, currentEpoch: big
   if (currentEpoch === 0n) return []
   let manifests: VerifierRunManifestV1[]
   try {
-    manifests = await listRunManifests(evidenceDir)
+    manifests = await listVerifierRunManifests(evidenceDir)
   } catch {
     return []
   }

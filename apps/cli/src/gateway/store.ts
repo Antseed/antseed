@@ -2661,10 +2661,21 @@ export class GatewayStore {
     return this._stmt('DELETE FROM alert_destinations WHERE id = ?').run(id).changes > 0
   }
 
-  /** The outcome of the latest delivery to a destination, shown next to it. */
-  markAlertDestination(id: string, result: { ok: boolean; error: string | null }): void {
-    if (result.ok) this._stmt('UPDATE alert_destinations SET last_sent_at = ?, last_error = NULL WHERE id = ?').run(this._now(), id)
-    else this._stmt('UPDATE alert_destinations SET last_error = ? WHERE id = ?').run(result.error, id)
+  /** The outcome of the latest delivery to a destination; non-verifier status is tracked separately for privacy. */
+  markAlertDestination(id: string, result: { ok: boolean; error: string | null; verifier?: boolean }): void {
+    const now = this._now()
+    if (result.verifier) {
+      if (result.ok) this._stmt('UPDATE alert_destinations SET last_sent_at = ?, last_error = NULL WHERE id = ?').run(now, id)
+      else this._stmt('UPDATE alert_destinations SET last_error = ? WHERE id = ?').run(result.error, id)
+      return
+    }
+    if (result.ok) {
+      this._stmt('UPDATE alert_destinations SET last_sent_at = ?, last_error = NULL, non_verifier_last_sent_at = ?, non_verifier_last_error = NULL WHERE id = ?')
+        .run(now, now, id)
+    } else {
+      this._stmt('UPDATE alert_destinations SET last_error = ?, non_verifier_last_error = ? WHERE id = ?')
+        .run(result.error, result.error, id)
+    }
   }
 
   getAlertIncident(workspaceId: string, incident: string): AlertIncidentRecord | null {
@@ -2709,10 +2720,10 @@ export class GatewayStore {
 
   listAlertDeliveries(
     workspaceId: string,
-    options: number | { limit?: number; includeVerifier?: boolean } = 100,
+    options: { limit?: number; includeVerifier?: boolean } = {},
   ): AlertDeliveryRecord[] {
-    const limit = typeof options === 'number' ? options : (options.limit ?? 100)
-    const includeVerifier = typeof options === 'number' ? true : (options.includeVerifier ?? true)
+    const limit = options.limit ?? 100
+    const includeVerifier = options.includeVerifier ?? true
     const sql = includeVerifier
       ? 'SELECT * FROM alert_deliveries WHERE workspace_id = ? ORDER BY id DESC LIMIT ?'
       : "SELECT * FROM alert_deliveries WHERE workspace_id = ? AND event_type NOT LIKE 'verifier.%' ORDER BY id DESC LIMIT ?"
@@ -2727,50 +2738,6 @@ export class GatewayStore {
       error: row.error,
       at: row.at,
     }))
-  }
-
-  /**
-   * Non-verifier last-delivery status per destination in `workspaceId` (matching `markAlertDestination`
-   * semantics), plus the set of destination IDs that have recorded verifier deliveries. Used so callers
-   * without verifier access never see verifier delivery timestamps or errors in destination views.
-   */
-  alertDestinationNonVerifierStatus(workspaceId: string): {
-    statuses: Map<string, { lastSentAt: number | null; lastError: string | null }>
-    verifierDestinationIds: Set<string>
-  } {
-    const statuses = new Map<string, { lastSentAt: number | null; lastError: string | null }>()
-    const latestSuccess = this._stmt(`
-      SELECT destination_id, MAX(at) AS last_sent_at
-      FROM alert_deliveries
-      WHERE workspace_id = ? AND event_type NOT LIKE 'verifier.%' AND ok = 1
-      GROUP BY destination_id
-    `).all(workspaceId) as Array<{ destination_id: string; last_sent_at: number | null }>
-    for (const row of latestSuccess) {
-      statuses.set(row.destination_id, { lastSentAt: row.last_sent_at, lastError: null })
-    }
-    const latestAttempt = this._stmt(`
-      SELECT d.destination_id, d.ok, d.error
-      FROM alert_deliveries d
-      JOIN (
-        SELECT destination_id, MAX(id) AS max_id
-        FROM alert_deliveries
-        WHERE workspace_id = ? AND event_type NOT LIKE 'verifier.%'
-        GROUP BY destination_id
-      ) latest ON d.id = latest.max_id
-    `).all(workspaceId) as Array<{ destination_id: string; ok: number; error: string | null }>
-    for (const row of latestAttempt) {
-      const current = statuses.get(row.destination_id) ?? { lastSentAt: null, lastError: null }
-      statuses.set(row.destination_id, { lastSentAt: current.lastSentAt, lastError: row.ok === 1 ? null : row.error })
-    }
-    const verifierRows = this._stmt(`
-      SELECT DISTINCT destination_id
-      FROM alert_deliveries
-      WHERE workspace_id = ? AND event_type LIKE 'verifier.%'
-    `).all(workspaceId) as Array<{ destination_id: string }>
-    return {
-      statuses,
-      verifierDestinationIds: new Set(verifierRows.map((row) => row.destination_id)),
-    }
   }
 
   // ── Settings ────────────────────────────────────────────────────────────
@@ -3261,6 +3228,9 @@ export interface AlertDestinationRecord {
   createdAt: number
   lastSentAt: number | null
   lastError: string | null
+  /** Last delivery status from non-verifier alerts only, shown to callers without verifier access. */
+  nonVerifierLastSentAt?: number | null
+  nonVerifierLastError?: string | null
 }
 
 interface AlertDestinationRow {
@@ -3275,6 +3245,8 @@ interface AlertDestinationRow {
   created_at: number
   last_sent_at: number | null
   last_error: string | null
+  non_verifier_last_sent_at: number | null
+  non_verifier_last_error: string | null
 }
 
 function alertDestinationRecord(row: AlertDestinationRow): AlertDestinationRecord {
@@ -3290,6 +3262,8 @@ function alertDestinationRecord(row: AlertDestinationRow): AlertDestinationRecor
     createdAt: row.created_at,
     lastSentAt: row.last_sent_at,
     lastError: row.last_error,
+    nonVerifierLastSentAt: row.non_verifier_last_sent_at,
+    nonVerifierLastError: row.non_verifier_last_error,
   }
 }
 
