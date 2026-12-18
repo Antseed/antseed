@@ -15,16 +15,16 @@ import { CONTRACTS_ROOT } from './runtime/paths.mjs';
 import { verificationOwner } from './m003.mjs';
 
 /**
- * M005: the V2 verification core (auditor roster, verification registry, V2 rewards and the KBF module),
+ * M005: the V2 verification core (auditor registry, verification registry, V2 rewards and the KBF module),
  * deployed from `VERIFICATION_OWNER` at nonces N..N+3 and wired by their owner in the same broadcast.
  *
- * The checkpoint pins N, the owner, the baseline, the KBF rewards share and any requested optional
+ * The checkpoint pins N, the owner, the baseline and any requested optional
  * wiring (KBF's slot guardrails included) at the first run, so a resumed run always passes the ORIGINAL N and wiring settings to the
  * script.
  */
 export const RELEASE = '005-verification-modules';
 export const POLICY_NOTE = 'M005 deploys the V2 verification contracts and wires what their owner can wire alone: KBF in '
-  + 'module slot 0 and as the rewards audit, with its share and its rewards start epoch. It does not give the V2 rewards a '
+  + 'module slot 0 and as a rewards audit, and the rewards start epoch. It does not give the V2 rewards a '
   + 'gate minter or cut the points policy over; the emissions gate and points policy registry owners do that separately '
   + '(README), so V2 verdicts change no points and mint nothing until then.';
 export const V2_MINTER_ID = '0x373d23c5b7a37410ff35ec25d36776856cd9727a36f09154aec6d06617d23546';
@@ -33,7 +33,7 @@ const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const TARGET = 'script/migrations/M005VerificationModules/Deploy.s.sol:M005DeployVerificationModules';
 const REWARDS_OFF = (1n << 64n) - 1n;
 const MAX_UINT32 = 0xffff_ffff;
-const MIN_CLAIM_DELAY_EPOCHS = 1;
+const MIN_CLAIM_DELAY_EPOCHS = 0;
 const MAX_CLAIM_DELAY_EPOCHS = 8;
 const MAX_BPS = 10_000;
 const OPTIONAL_WIRING_ENV = [
@@ -44,7 +44,6 @@ const OPTIONAL_WIRING_ENV = [
   ['KBF_SLOT_MAX_BUYER_BONUS_BPS', 'kbfSlotMaxBuyerBonusBps'],
   ['KBF_SLOT_CAN_REVOKE_BONUSES', 'kbfSlotCanRevokeBonuses'],
   ['V2_REWARDS_START_EPOCH', 'rewardsStartEpoch'],
-  ['VERIFICATION_REGISTRY_GRACE_SECONDS', 'registryGraceSeconds'],
   ['VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS', 'rewardsClaimDelayEpochs'],
   ['V2_AUDITORS', 'auditors'],
   ['V2_AUDITOR_ROLE_MASK', 'auditorRoleMask'],
@@ -52,7 +51,7 @@ const OPTIONAL_WIRING_ENV = [
 
 /** Solidity contract name → ledger key, in deployment (nonce) order. */
 const CONTRACT_NAMES = {
-  AntseedAuditorRoster: 'auditorRoster',
+  AntseedAuditorRegistry: 'auditorRegistry',
   AntseedVerificationRegistry: 'verificationRegistry',
   AntseedVerificationRewards: 'verificationRewards',
   AntseedKbfAuditsV2: 'kbfAuditsV2',
@@ -66,27 +65,6 @@ const BASELINE = ['registry', 'identityRegistry', 'sellerPools', 'usageAccountin
 function receiptFile(context, simulated = false) {
   const file = (simulated ? simulationPath : broadcastPath)('Deploy.s.sol', context.canonical.chainId);
   return context.forkTest ? path.join(context.receiptDirectory, path.relative(CONTRACTS_ROOT, file)) : file;
-}
-
-/** The script's default for KBF's rewards share: the whole V2 budget. */
-export const DEFAULT_KBF_SHARE_BPS = 10_000;
-
-/**
- * KBF's rewards share, fixed at the first run: `KBF_V2_SHARE_BPS`, whole bps from 1 to 10000 (default
- * 10000). Never 0: the V2 minter's budget must have an audit that can earn it.
- */
-export function parseShares(env = process.env) {
-  const value = env.KBF_V2_SHARE_BPS?.trim();
-  if (value === undefined || value === '') return { kbfShareBps: DEFAULT_KBF_SHARE_BPS };
-  if (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 10_000) {
-    throw new Error('KBF_V2_SHARE_BPS must be whole bps from 1 to 10000');
-  }
-  return { kbfShareBps: Number(value) };
-}
-
-/** A checkpoint's share; one written before it was recorded has the default. */
-function shareOf(checkpoint) {
-  return checkpoint.kbfShareBps ?? DEFAULT_KBF_SHARE_BPS;
 }
 
 /**
@@ -123,8 +101,6 @@ export function parseOptionalWiring(env = process.env) {
     }
     result.rewardsStartEpoch = Number(startRaw);
   }
-  const registryGrace = uint('VERIFICATION_REGISTRY_GRACE_SECONDS', MAX_UINT32);
-  if (registryGrace !== undefined) result.registryGraceSeconds = registryGrace;
   const claimDelayRaw = env.VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS?.trim();
   if (claimDelayRaw !== undefined && claimDelayRaw !== '') {
     if (!/^\d+$/.test(claimDelayRaw)) {
@@ -158,7 +134,6 @@ function optionalWiringOf(checkpoint) {
     kbfSlotMaxBuyerBonusBps: checkpoint.kbfSlotMaxBuyerBonusBps ?? null,
     kbfSlotCanRevokeBonuses: checkpoint.kbfSlotCanRevokeBonuses ?? null,
     rewardsStartEpoch: checkpoint.rewardsStartEpoch ?? null,
-    registryGraceSeconds: checkpoint.registryGraceSeconds ?? null,
     rewardsClaimDelayEpochs: checkpoint.rewardsClaimDelayEpochs ?? null,
     auditors: checkpoint.auditors ?? [],
     auditorRoleMask: checkpoint.auditorRoleMask ?? null,
@@ -178,11 +153,11 @@ export function validateBaseline(canonical) {
 /** Every constructor argument, in Solidity order, from the checkpoint or record configuration. */
 export function expectedConstructorArguments(config) {
   return {
-    auditorRoster: [config.emissionsGate, config.owner],
+    auditorRegistry: [config.emissionsGate, config.owner],
     verificationRegistry: [config.emissionsGate, config.sellerPools, config.owner],
-    verificationRewards: [config.emissionsGate, config.verificationRegistryAddress, V2_MINTER_ID, config.owner],
+    verificationRewards: [config.emissionsGate, V2_MINTER_ID, config.owner],
     kbfAuditsV2: [
-      config.auditorRosterAddress, config.verificationRegistryAddress, config.verificationRewardsAddress,
+      config.auditorRegistryAddress, config.verificationRegistryAddress, config.verificationRewardsAddress,
       config.sellerPools, config.identityRegistry, config.owner,
     ],
   };
@@ -245,7 +220,7 @@ function predictAddresses(rpcUrl, owner, deploymentNonce) {
 /**
  * What each deployed contract must read back: its constructor wiring, owner and no pending owner. Once
  * `recorded`, only what can never change: the owner may since have handed the contracts over or moved KBF
- * to another auditor roster or verification registry.
+ * to another auditor registry or verification registry.
  */
 export function wiringReads(checkpoint, { recorded = false } = {}) {
   const owned = recorded ? {} : { 'owner()(address)': checkpoint.owner, 'pendingOwner()(address)': ZERO };
@@ -253,11 +228,11 @@ export function wiringReads(checkpoint, { recorded = false } = {}) {
   const pools = { 'sellerPools()(address)': checkpoint.sellerPools };
   const registry = { 'verificationRegistry()(address)': checkpoint.verificationRegistryAddress };
   return {
-    auditorRoster: { ...gate, ...owned },
+    auditorRegistry: { ...gate, ...owned },
     verificationRegistry: { ...gate, ...pools, ...owned },
-    verificationRewards: { ...gate, ...registry, 'minterId()(bytes32)': V2_MINTER_ID, ...owned },
+    verificationRewards: { ...gate, 'minterId()(bytes32)': V2_MINTER_ID, ...owned },
     kbfAuditsV2: {
-      ...gate, ...(recorded ? {} : { 'auditorRegistry()(address)': checkpoint.auditorRosterAddress, ...registry }),
+      ...gate, ...(recorded ? {} : { 'auditorRegistry()(address)': checkpoint.auditorRegistryAddress, ...registry }),
       'rewards()(address)': checkpoint.verificationRewardsAddress, ...pools,
       'identityRegistry()(address)': checkpoint.identityRegistry, ...owned,
     },
@@ -278,50 +253,33 @@ async function checkDeployed(context, key, address, reads, artifacts) {
   }
 }
 
-function parseAuditConfig(output) {
-  const match = String(output).trim().match(/^\(\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*([^)]+)\)$/);
-  if (!match) return { listed: false, allowed: false, rewardsStartEpoch: REWARDS_OFF };
-  return {
-    listed: match[1].trim() === 'true',
-    allowed: match[2].trim() === 'true',
-    rewardsStartEpoch: BigInt(firstValue(match[4].trim())),
-  };
-}
-
 /**
- * KBF holds slot 0, is listed on the rewards with a share and has a rewards start epoch, and any
- * optional wiring requested at the first run (timing, bootstrap auditors) has been applied. Rewards
- * must have started whether or not an epoch was asked for: a V2 minter share without started rewards
- * would leave epochs whose budget nobody can earn. Every check preserves deliberate non-default
- * owner changes: a non-zero share, any start epoch, a stopped audit (only the owner stops one, which
- * turns its rewards off), a non-default grace or claim delay, or any auditor role (or
- * `revocationNonce() > 0`) counts as wired, while a setting still at its contract
- * default keeps the deployment `'ready'` so an interrupted broadcast resumes instead of activating
- * early. Only asked until the release is recorded in history (`observe`).
+ * KBF holds slot 0, the rewards have a start epoch, and any optional wiring requested at the first run
+ * (timing, bootstrap auditors) has been applied. Rewards must have started whether or not an epoch was
+ * asked for: a V2 minter share without started rewards would leave epochs whose budget nobody can earn.
+ * The script allows KBF on the rewards before it sets the start epoch, so a start epoch means KBF was
+ * allowed. Every check preserves deliberate non-default owner changes: any start epoch, a stopped audit,
+ * a non-default claim delay, or any auditor role (or `revocationNonce() > 0`) counts as wired, while a
+ * setting still at its contract default keeps the deployment `'ready'` so an interrupted broadcast
+ * resumes instead of activating early. Only asked until the release is recorded in history (`observe`).
  */
 export function wired(rpcUrl, checkpoint, read = call) {
   const registry = checkpoint.verificationRegistryAddress;
   const rewards = checkpoint.verificationRewardsAddress;
   const kbf = checkpoint.kbfAuditsV2Address;
   if (numberValue(read(rpcUrl, registry, 'moduleSlotPlusOne(address)(uint8)', [kbf])) !== KBF_SLOT + 1) return false;
-  const audit = parseAuditConfig(read(rpcUrl, rewards, 'auditConfig(address)((bool,bool,uint32,uint64))', [kbf]));
-  if (!audit.listed || (audit.allowed && audit.rewardsStartEpoch === REWARDS_OFF)) return false;
-  if (numberValue(read(rpcUrl, rewards, 'auditShareBps(address)(uint16)', [kbf])) === 0) return false;
+  if (BigInt(firstValue(read(rpcUrl, rewards, 'rewardsStartEpoch()(uint64)').trim())) === REWARDS_OFF) return false;
 
   const optional = optionalWiringOf(checkpoint);
-  if (optional.registryGraceSeconds !== null && optional.registryGraceSeconds !== 0
-    && numberValue(read(rpcUrl, registry, 'graceSeconds()(uint32)')) === 0) {
-    return false;
-  }
   if (optional.rewardsClaimDelayEpochs !== null && optional.rewardsClaimDelayEpochs !== MIN_CLAIM_DELAY_EPOCHS
     && numberValue(read(rpcUrl, rewards, 'claimDelayEpochs()(uint8)')) === MIN_CLAIM_DELAY_EPOCHS) {
     return false;
   }
   if (optional.auditors.length > 0) {
-    const roster = checkpoint.auditorRosterAddress;
-    const revocationNonce = BigInt(firstValue(read(rpcUrl, roster, 'revocationNonce()(uint256)').trim()));
+    const auditorRegistry = checkpoint.auditorRegistryAddress;
+    const revocationNonce = BigInt(firstValue(read(rpcUrl, auditorRegistry, 'revocationNonce()(uint256)').trim()));
     if (revocationNonce === 0n && optional.auditors.some((auditor) => (
-      numberValue(read(rpcUrl, roster, 'roles(address)(uint32)', [auditor])) === 0
+      numberValue(read(rpcUrl, auditorRegistry, 'roles(address)(uint32)', [auditor])) === 0
     ))) {
       return false;
     }
@@ -383,15 +341,11 @@ async function observe(context) {
     const deploymentNonce = numberValue(cast(rpcUrl, ['nonce', owner, '--block', 'pending']));
     checkpoint = {
       ...expected, owner, deploymentNonce, ...predictAddresses(rpcUrl, owner, deploymentNonce),
-      ...parseShares(),
       ...parseOptionalWiring(),
       sourceCommit: sourceCommit(), contracts: {}, transactions: [],
     };
   } else {
     if (BASELINE.some((key) => !sameAddress(checkpoint[key], expected[key]))) throw new Error('M005 checkpoint baseline mismatch');
-    if (process.env.KBF_V2_SHARE_BPS !== undefined && parseShares().kbfShareBps !== shareOf(checkpoint)) {
-      throw new Error('M005 KBF rewards share differs from the original deployment; change it on the rewards contract instead');
-    }
     const providedOptional = OPTIONAL_WIRING_ENV.filter(([name]) => process.env[name]?.trim());
     if (providedOptional.length) {
       const asked = optionalWiringOf(parseOptionalWiring());
@@ -407,7 +361,7 @@ async function observe(context) {
     }
     checkpoint = await collectReceipts(context, checkpoint);
   }
-  // Once recorded, bootstrap is over: a share zeroed, rewards turned off, ownership handed over or a registry
+  // Once recorded, bootstrap is over: an audit stopped, rewards turned off, ownership handed over or a registry
   // swapped since is the owner's choice, not a resume.
   const recorded = await recordedInHistory(context, checkpoint);
   if (!recorded && process.env.VERIFICATION_OWNER !== undefined && !sameAddress(verificationOwner(), checkpoint.owner)) {
@@ -452,7 +406,7 @@ async function finalize(context, observation, mode) {
   if (mode !== 'broadcast' || observation.state !== 'active') return false;
   const checkpoint = observation.deployment.checkpoint;
   if (await historyRecordExists(context, RELEASE)
-    && sameAddress(context.canonical.contracts.auditorRoster?.address, checkpoint.auditorRosterAddress)) {
+    && sameAddress(context.canonical.contracts.auditorRegistry?.address, checkpoint.auditorRegistryAddress)) {
     await clearPlan(context, RELEASE);
     return false;
   }
@@ -480,7 +434,7 @@ const deployPhase = {
         after: observation.deployment.checkpoint[field],
       }])),
       'verificationRegistry.slots': { before: 'empty', after: 'KBF in slot 0 (an empty slot only)' },
-      'verificationRewards.audits': { before: 'none', after: 'KBF with its share and rewards start epoch (unset values only)' },
+      'verificationRewards.audits': { before: 'none', after: 'KBF allowed and the rewards start epoch set (unset values only)' },
       'emissionsGate.minters': { before: 'unchanged', after: 'unchanged (the gate owner adds the V2 minter; README)' },
       'pointsPolicyRegistry.policies': { before: 'unchanged', after: 'unchanged (the registry owner cuts over; README)' },
     },
@@ -532,7 +486,6 @@ export const migration = {
       POINTS_POLICY_REGISTRY: checkpoint.pointsPolicyRegistry,
       VERIFICATION_OWNER: signers.verificationOwner,
       VERIFICATION_V2_DEPLOYMENT_NONCE: String(checkpoint.deploymentNonce),
-      KBF_V2_SHARE_BPS: String(shareOf(checkpoint)),
       ...(context.forkTest ? { FOUNDRY_BROADCAST: path.join(context.receiptDirectory, 'broadcast') } : {}),
     };
     const bindOptional = (name, value) => {
@@ -543,7 +496,6 @@ export const migration = {
       if (name.startsWith('KBF_SLOT_')) bindOptional(name, optional[field]);
     }
     bindOptional('V2_REWARDS_START_EPOCH', optional.rewardsStartEpoch);
-    bindOptional('VERIFICATION_REGISTRY_GRACE_SECONDS', optional.registryGraceSeconds);
     bindOptional('VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS', optional.rewardsClaimDelayEpochs);
     bindOptional('V2_AUDITORS', optional.auditors.length ? optional.auditors.join(',') : null);
     bindOptional('V2_AUDITOR_ROLE_MASK', optional.auditorRoleMask);

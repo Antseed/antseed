@@ -51,7 +51,7 @@ describe('recognized-usage deployment configuration', () => {
   });
 
   const V2_FIELDS = {
-    auditorRosterAddress: '0x0000000000000000000000000000000000000a01',
+    auditorRegistryAddress: '0x0000000000000000000000000000000000000a01',
     verificationRegistryAddress: '0x0000000000000000000000000000000000000a02',
     verificationRewardsAddress: '0x0000000000000000000000000000000000000a03',
     kbfAuditsV2Address: '0x0000000000000000000000000000000000000a04',
@@ -62,7 +62,7 @@ describe('recognized-usage deployment configuration', () => {
     const config = resolveChainConfig({ chainId: 'base-local', ...V2_FIELDS, verificationV2DeployBlock: 7 });
     expect(config).toMatchObject({ ...V2_FIELDS, verificationV2DeployBlock: 7 });
     expect(verificationV2Addresses(config)).toEqual({
-      auditorRoster: V2_FIELDS.auditorRosterAddress,
+      auditorRegistry: V2_FIELDS.auditorRegistryAddress,
       verificationRegistry: V2_FIELDS.verificationRegistryAddress,
       verificationRewards: V2_FIELDS.verificationRewardsAddress,
       kbfAuditsV2: V2_FIELDS.kbfAuditsV2Address,
@@ -72,7 +72,7 @@ describe('recognized-usage deployment configuration', () => {
   it('refuses a partial V2 set and names what is missing', () => {
     const config = resolveChainConfig({ chainId: 'base-local', kbfAuditsV2Address: V2_FIELDS.kbfAuditsV2Address });
     expect(() => verificationV2Addresses(config))
-      .toThrow('missing auditorRosterAddress, verificationRegistryAddress, verificationRewardsAddress');
+      .toThrow('missing auditorRegistryAddress, verificationRegistryAddress, verificationRewardsAddress');
   });
 
   it('an override of one V2 address inherits neither the other three nor the deploy block', () => {
@@ -83,7 +83,7 @@ describe('recognized-usage deployment configuration', () => {
       const other = '0x0000000000000000000000000000000000000b04';
       const config = resolveChainConfig({ chainId: 'base-local', kbfAuditsV2Address: other });
       expect(config.kbfAuditsV2Address).toBe(other);
-      expect(config.auditorRosterAddress).toBeUndefined();
+      expect(config.auditorRegistryAddress).toBeUndefined();
       expect(config.verificationV2DeployBlock).toBeUndefined();
     } finally {
       CHAIN_CONFIGS['base-local'] = local;

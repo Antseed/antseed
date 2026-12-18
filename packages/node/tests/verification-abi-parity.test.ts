@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { ErrorFragment, EventFragment, FunctionFragment, Interface, type Fragment } from 'ethers';
 import { describe, expect, it } from 'vitest';
 import {
-  AUDITOR_ROSTER_ABI,
+  AUDITOR_REGISTRY_ABI,
   AUDITOR_ROLE,
   KBF_AUDITS_V2_ABI,
   KBF_V2_CHECK,
@@ -29,7 +29,7 @@ const CLIENT_SOURCES = join(HERE, '..', 'src', 'payments', 'evm', 'verification'
 const CONTRACT_SOURCES = join(HERE, '..', '..', 'contracts', 'verification');
 
 const CLIENTS: Array<[contract: string, abi: readonly string[], file: string]> = [
-  ['AntseedAuditorRoster', AUDITOR_ROSTER_ABI, 'auditor-roster-client.ts'],
+  ['AntseedAuditorRegistry', AUDITOR_REGISTRY_ABI, 'auditor-registry-client.ts'],
   ['AntseedVerificationRegistry', VERIFICATION_REGISTRY_ABI, 'verification-registry-client.ts'],
   ['AntseedVerificationRewards', VERIFICATION_REWARDS_ABI, 'verification-rewards-client.ts'],
   ['AntseedKbfAuditsV2', KBF_AUDITS_V2_ABI, 'kbf-audits-v2-client.ts'],
@@ -86,11 +86,11 @@ describe('V2 verification constants', () => {
   const source = (file: string) => readFileSync(join(CONTRACT_SOURCES, file), 'utf8');
 
   it('are the contract values', () => {
-    const roster = source('AntseedAuditorRoster.sol');
-    const roles = [...roster.matchAll(/ROLE_(\w+) = 1 << (\d+);/g)].map((match) => [match[1], 1 << Number(match[2])]);
+    const auditorRegistry = source('AntseedAuditorRegistry.sol');
+    const roles = [...auditorRegistry.matchAll(/ROLE_(\w+) = 1 << (\d+);/g)].map((match) => [match[1], 1 << Number(match[2])]);
     expect(Object.fromEntries(roles)).toEqual(AUDITOR_ROLE);
-    expect(roster).toContain(`MAX_PROFILE_NAME_BYTES = ${MAX_AUDITOR_PROFILE_NAME_BYTES};`);
-    expect(roster).toContain(`MAX_PROFILE_URI_BYTES = ${MAX_AUDITOR_PROFILE_URI_BYTES};`);
+    expect(auditorRegistry).toContain(`MAX_PROFILE_NAME_BYTES = ${MAX_AUDITOR_PROFILE_NAME_BYTES};`);
+    expect(auditorRegistry).toContain(`MAX_PROFILE_URI_BYTES = ${MAX_AUDITOR_PROFILE_URI_BYTES};`);
 
     const kbf = source(join('modules', 'AntseedKbfAuditsV2.sol'));
     const checks = [...kbf.matchAll(/uint8 internal constant CHECK_([A-Z_]+) = (\d+);/g)].map((match) => [match[1], Number(match[2])]);

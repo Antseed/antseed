@@ -1,5 +1,5 @@
 {
-  "contract": "AntseedAuditorRoster",
+  "contract": "AntseedAuditorRegistry",
   "abi": [
     {
       "type": "constructor",
@@ -123,19 +123,6 @@
     },
     {
       "type": "function",
-      "name": "acceptAuditorPayout",
-      "inputs": [
-        {
-          "name": "auditor",
-          "type": "address",
-          "internalType": "address"
-        }
-      ],
-      "outputs": [],
-      "stateMutability": "nonpayable"
-    },
-    {
-      "type": "function",
       "name": "acceptOwnership",
       "inputs": [],
       "outputs": [],
@@ -229,6 +216,30 @@
               "internalType": "string"
             }
           ]
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "auditorsAt",
+      "inputs": [
+        {
+          "name": "",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "roleMask",
+          "type": "uint32",
+          "internalType": "uint32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "address[]",
+          "internalType": "address[]"
         }
       ],
       "stateMutability": "view"
@@ -407,25 +418,6 @@
     },
     {
       "type": "function",
-      "name": "pendingAuditorPayout",
-      "inputs": [
-        {
-          "name": "auditor",
-          "type": "address",
-          "internalType": "address"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "pendingPayout",
-          "type": "address",
-          "internalType": "address"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
       "name": "pendingOwner",
       "inputs": [],
       "outputs": [
@@ -436,24 +428,6 @@
         }
       ],
       "stateMutability": "view"
-    },
-    {
-      "type": "function",
-      "name": "proposeAuditorPayout",
-      "inputs": [
-        {
-          "name": "auditor",
-          "type": "address",
-          "internalType": "address"
-        },
-        {
-          "name": "newPayout",
-          "type": "address",
-          "internalType": "address"
-        }
-      ],
-      "outputs": [],
-      "stateMutability": "nonpayable"
     },
     {
       "type": "function",
@@ -539,30 +513,6 @@
     },
     {
       "type": "function",
-      "name": "rosterAt",
-      "inputs": [
-        {
-          "name": "",
-          "type": "uint256",
-          "internalType": "uint256"
-        },
-        {
-          "name": "roleMask",
-          "type": "uint32",
-          "internalType": "uint32"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "",
-          "type": "address[]",
-          "internalType": "address[]"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
       "name": "setAuditorPayout",
       "inputs": [
         {
@@ -632,25 +582,6 @@
       ],
       "outputs": [],
       "stateMutability": "nonpayable"
-    },
-    {
-      "type": "event",
-      "name": "AuditorPayoutProposed",
-      "inputs": [
-        {
-          "name": "auditor",
-          "type": "address",
-          "indexed": true,
-          "internalType": "address"
-        },
-        {
-          "name": "pendingPayout",
-          "type": "address",
-          "indexed": true,
-          "internalType": "address"
-        }
-      ],
-      "anonymous": false
     },
     {
       "type": "event",

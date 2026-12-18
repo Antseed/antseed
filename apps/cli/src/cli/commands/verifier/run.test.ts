@@ -353,7 +353,7 @@ test('assigned mode gives the auditor its round-robin share of the models for th
   assert.deepEqual(['12', '13', '14'].map((epoch) => at(epoch).models), [['model-b'], ['model-a', 'model-c'], ['model-b']])
   assert.throws(
     () => resolveAssignedAuditModels(config, '0x90f79bf6eb2c4f870365e785982e1f101e93b906', { epoch: '12', startedAt: 220, endsAt: 230, source: 'onchain' }, auditors),
-    /is not an approved auditor \(it does not hold the KBF role on the auditor roster\)/,
+    /is not an approved auditor \(it does not hold the KBF role on the auditor registry\)/,
   )
   assert.throws(
     () => resolveAssignedAuditModels(config, auditors[1]!, { epoch: '2026-10-28', startedAt: 0, endsAt: 1, source: 'utc-day' }, auditors),

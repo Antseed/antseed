@@ -78,15 +78,15 @@ export interface ChainConfig {
   /** Public REST API of the chain explorer (Antscan). Serves per-seller on-chain stats at /api/sellers. */
   explorerApiUrl?: string;
   /**
-   * V2 verification (M005): `AntseedAuditorRoster`, `AntseedVerificationRegistry`,
+   * V2 verification (M005): `AntseedAuditorRegistry`, `AntseedVerificationRegistry`,
    * `AntseedVerificationRewards` and `AntseedKbfAuditsV2`. All four or none (`verificationV2Addresses`);
    * without them a chain has no on-chain verification.
    */
-  auditorRosterAddress?: string;
+  auditorRegistryAddress?: string;
   verificationRegistryAddress?: string;
   verificationRewardsAddress?: string;
   kbfAuditsV2Address?: string;
-  /** Block the auditor roster, the first V2 contract, was deployed at. Floor for V2 event scans. */
+  /** Block the auditor registry, the first V2 contract, was deployed at. Floor for V2 event scans. */
   verificationV2DeployBlock?: number;
   /** AntseedDepositRelay contract for gasless USDC sweeps from buyer hot wallets. */
   depositRelayAddress?: string;
@@ -97,7 +97,7 @@ export interface ChainConfig {
 }
 
 /** The V2 verification contracts of one deployment. Each one's chain-config field is its key plus `Address`. */
-export const VERIFICATION_V2_ADDRESS_KEYS = ['auditorRoster', 'verificationRegistry', 'verificationRewards', 'kbfAuditsV2'] as const;
+export const VERIFICATION_V2_ADDRESS_KEYS = ['auditorRegistry', 'verificationRegistry', 'verificationRewards', 'kbfAuditsV2'] as const;
 export type VerificationV2AddressKey = (typeof VERIFICATION_V2_ADDRESS_KEYS)[number];
 export type VerificationV2Addresses = Record<VerificationV2AddressKey, string>;
 type VerificationV2AddressFields = Partial<Record<`${VerificationV2AddressKey}Address`, string>>;

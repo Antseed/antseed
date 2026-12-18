@@ -3,9 +3,11 @@ import type { VerificationV2Suite } from '@antseed/node/payments'
 import { dutyTurn, readDutyRoster, remainderWindow } from './duty.js'
 import { outcome, revertReason, type PublishOutcome } from './outcome.js'
 
-/** The KBF V2 audit's credits and reward for one epoch, as the rewards contract reports them. */
+/**
+ * One epoch of the shared verification rewards pool, as the rewards contract reports it: the credits every audit granted
+ * the auditor's payout recipient for the epoch, out of all credits of the epoch.
+ */
 export interface AuditorRewardRow {
-  auditAddress: string
   epoch: bigint
   /** `payoutOfAt(auditor, epoch)`: credits of the epoch went there. */
   recipient: string
@@ -18,26 +20,25 @@ export interface AuditorRewardRow {
 }
 
 /**
- * The auditor's KBF V2 rewards per epoch. Claimability is read (`isClaimable`), never computed. Epochs before the rewards
- * contract's first epoch have none.
+ * The auditor's verification rewards per epoch. Claimability is read (`isClaimable`), never computed. Epochs before the
+ * rewards contract's first epoch have none.
  */
 export async function auditorRewards(input: { suite: VerificationV2Suite; auditor: string; epochs: readonly bigint[] }): Promise<AuditorRewardRow[]> {
   const { suite } = input
   const auditor = getAddress(input.auditor)
-  const auditAddress = suite.addresses.kbfAuditsV2
   const first = await suite.rewards.firstEpoch()
   const rows: AuditorRewardRow[] = []
   for (const epoch of input.epochs) {
     if (epoch < first) continue
-    const [recipient, claimable] = await Promise.all([suite.roster.payoutOfAt(auditor, epoch), suite.rewards.isClaimable(epoch)])
+    const [recipient, claimable] = await Promise.all([suite.auditorRegistry.payoutOfAt(auditor, epoch), suite.rewards.isClaimable(epoch)])
     const [credits, totalCredits, pending, claimed] = await Promise.all([
-      suite.rewards.recipientCredits(auditAddress, epoch, recipient),
-      suite.rewards.epochTotalCredits(auditAddress, epoch),
-      suite.rewards.pendingAuditorReward(auditAddress, recipient, epoch),
-      suite.rewards.claimed(auditAddress, epoch, recipient),
+      suite.rewards.recipientCredits(epoch, recipient),
+      suite.rewards.epochTotalCredits(epoch),
+      suite.rewards.pendingAuditorReward(recipient, epoch),
+      suite.rewards.claimed(epoch, recipient),
     ])
     rows.push({
-      auditAddress, epoch, recipient: getAddress(recipient), credits, totalCredits,
+      epoch, recipient: getAddress(recipient), credits, totalCredits,
       reward: pending.reward, overflowToReserve: pending.overflowToReserve, claimed, claimable,
     })
   }
@@ -45,36 +46,36 @@ export async function auditorRewards(input: { suite: VerificationV2Suite; audito
 }
 
 /**
- * Claims every claimable, unclaimed, non-zero reward of these rows, per recipient, in batches the contract accepts.
- * The claim is permissionless and pays the recipient, so the hot auditor key can claim for a cold payout wallet.
+ * Claims every claimable, unclaimed reward of these rows, one transaction per epoch. A row paid to the signer uses
+ * `claimAuditorReward`; one paid to another address (a cold payout wallet) uses the permissionless
+ * `claimAuditorRewardFor`, which still pays that recipient.
  */
 export async function claimAuditorRewards(input: { suite: VerificationV2Suite; signer: AbstractSigner; rows: readonly AuditorRewardRow[] }): Promise<PublishOutcome[]> {
   const { suite } = input
-  const due = input.rows.filter((row) => row.claimable && !row.claimed && row.reward > 0n)
+  // A credited row whose reward rounds to 0 still settles its share above the cap to the reserve, so it is claimed too.
+  const due = input.rows.filter((row) => row.claimable && !row.claimed && row.reward + row.overflowToReserve > 0n)
   if (due.length === 0) return [outcome('skipped', 'nothing claimable')]
-  const batch = Math.max(1, await suite.rewards.maxBatchClaims())
-  const self = await input.signer.getAddress()
-  const byRecipient = new Map<string, AuditorRewardRow[]>()
-  for (const row of due) byRecipient.set(row.recipient, [...(byRecipient.get(row.recipient) ?? []), row])
+  const self = getAddress(await input.signer.getAddress())
   const results: PublishOutcome[] = []
-  for (const [recipient, rows] of byRecipient) {
-    for (let start = 0; start < rows.length; start += batch) {
-      const claims = rows.slice(start, start + batch).map((row) => ({ audit: row.auditAddress, epoch: row.epoch }))
-      try {
-        await suite.rewards.simulate(self, 'claimAuditorRewardsBatch', claims.map((c) => c.audit), claims.map((c) => c.epoch), recipient)
-      } catch (error) {
-        results.push(outcome('refused', `claim for ${recipient} would revert: ${revertReason(error, (e) => suite.rewards.errorName(e))}`))
-        continue
-      }
-      const sent = await suite.rewards.claimAuditorRewardsBatch(input.signer, claims, recipient)
-      results.push(outcome('sent', `claimed ${claims.length} reward(s) for ${recipient}`, sent.hash))
+  for (const row of due) {
+    const own = row.recipient === self
+    try {
+      if (own) await suite.rewards.simulate(self, 'claimAuditorReward', row.epoch)
+      else await suite.rewards.simulate(self, 'claimAuditorRewardFor', row.epoch, row.recipient)
+    } catch (error) {
+      results.push(outcome('refused', `claim of epoch ${row.epoch} for ${row.recipient} would revert: ${revertReason(error, (e) => suite.rewards.errorName(e))}`))
+      continue
     }
+    const sent = own
+      ? await suite.rewards.claimAuditorReward(input.signer, row.epoch)
+      : await suite.rewards.claimAuditorRewardFor(input.signer, row.epoch, row.recipient)
+    results.push(outcome('sent', `claimed epoch ${row.epoch} for ${row.recipient}`, sent.hash))
   }
   return results
 }
 
 /**
- * Settles the part of `epoch`'s auditor budget no audit can pay, once it is claimable, when it is this auditor's duty
+ * Settles the budget of an epoch nobody earned credits in, once it is claimable, when it is this auditor's duty
  * (anyone may, one should): the remainder window is the current epoch.
  */
 export async function settleRewardsRemainder(input: { suite: VerificationV2Suite; signer: AbstractSigner; epoch: bigint; now: number; force?: boolean }): Promise<PublishOutcome> {

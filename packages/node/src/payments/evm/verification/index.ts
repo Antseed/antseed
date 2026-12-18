@@ -20,11 +20,11 @@ export type {
   VerifierVerdict,
   VerifierVerdictName,
 } from './common.js';
-export { AuditorRosterClient, AUDITOR_ROSTER_ABI, AUDITOR_ROLE } from './auditor-roster-client.js';
+export { AuditorRegistryClient, AUDITOR_REGISTRY_ABI, AUDITOR_ROLE } from './auditor-registry-client.js';
 export { VerificationRegistryClient, VERIFICATION_REGISTRY_ABI } from './verification-registry-client.js';
 export type { AgentMultipliers, ModuleSlot, SettlementMultipliers } from './verification-registry-client.js';
 export { VerificationRewardsClient, VERIFICATION_REWARDS_ABI } from './verification-rewards-client.js';
-export type { AuditRewardsConfig, PendingAuditorReward } from './verification-rewards-client.js';
+export type { PendingAuditorReward } from './verification-rewards-client.js';
 export { KbfAuditsV2Client, KBF_AUDITS_V2_ABI, KBF_V2_CHECK, KBF_V2_CHECK_COUNT, kbfV2CheckFlag } from './kbf-audits-v2-client.js';
 export type { KbfV2CheckBit, KbfV2ServiceResult, KbfV2ServiceStatus, KbfV2SubmitInput } from './kbf-audits-v2-client.js';
 export { VerificationV2Suite, VerificationV2WiringError } from './suite.js';

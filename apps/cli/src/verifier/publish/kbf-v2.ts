@@ -40,8 +40,8 @@ export async function prepareKbfV2(input: {
   if (audit.expectedEpoch !== epoch) {
     return { ...none(`KBF V2 takes only the current epoch (${epoch}); this audit is of epoch ${audit.expectedEpoch}`), closed: true }
   }
-  if (!await suite.roster.canActAt(self, epoch, AUDITOR_ROLE.KBF)) return none(`${self} has no KBF role in epoch ${epoch}`)
-  const payoutAt = await suite.roster.payoutOfAt(self, epoch)
+  if (!await suite.auditorRegistry.canActAt(self, epoch, AUDITOR_ROLE.KBF)) return none(`${self} has no KBF role in epoch ${epoch}`)
+  const payoutAt = await suite.auditorRegistry.payoutOfAt(self, epoch)
   const payout = payoutAt === ZeroAddress ? self : payoutAt
   const rows = audit.evidence.results
   const own = await selfOwnedAgents(suite, rows.map((row) => BigInt(row.agentId)), self, payout)
@@ -157,7 +157,7 @@ export async function recheckKbfV2(
 ): Promise<string | null> {
   const epoch = await suite.registry.currentEpoch()
   if (epoch !== audit.expectedEpoch) return `the epoch moved on to ${epoch}`
-  if (!await suite.roster.canActAt(self, epoch, AUDITOR_ROLE.KBF)) return 'this auditor lost its KBF role'
+  if (!await suite.auditorRegistry.canActAt(self, epoch, AUDITOR_ROLE.KBF)) return 'this auditor lost its KBF role'
   const rowsOf = (results: readonly KbfV2ServiceResult[]) => results.map((result) => ({ ...result, flags: result.checks }))
   return recheckRows(audit, rowsOf(again.results), async () => {
     const now = await prepareKbfV2({

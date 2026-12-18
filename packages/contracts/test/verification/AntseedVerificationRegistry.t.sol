@@ -41,7 +41,6 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         assertEq(fresh.maxTotalBonusBps(), 10_000);
         assertEq(fresh.moduleCallGasLimit(), 50_000);
         assertEq(fresh.MAX_MODULE_CALL_GAS(), 250_000);
-        assertEq(fresh.graceSeconds(), 0);
         assertFalse(fresh.policyActive(), "points start in shadow mode");
         assertEq(fresh.enabledSlotsMask(), 0);
         assertEq(address(fresh.sellerPools()), address(pools));
@@ -70,8 +69,6 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         verificationRegistry.setModuleCallGasLimit(24_999);
         vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
         verificationRegistry.setModuleCallGasLimit(250_001);
-        vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
-        verificationRegistry.setGraceSeconds(uint32(EPOCH_DURATION + 1));
 
         vm.startPrank(address(0xBAD));
         vm.expectRevert();
@@ -83,100 +80,17 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         vm.stopPrank();
     }
 
-    // ── audit window ─────────────────────────────────────────────────
+    // ── epoch clock ──────────────────────────────────────────────────
 
-    function _freshRegistry() private returns (AntseedVerificationRegistry fresh) {
-        fresh = new AntseedVerificationRegistry(address(gate), address(pools), address(this));
-    }
-
-    /// @dev The default (no grace) matches M003: epoch E is audited only during E and is
-    ///      final from the first second of E + 1.
-    function test_window_defaultsMatchM003() public {
-        AntseedVerificationRegistry fresh = _freshRegistry();
-        assertTrue(fresh.isAuditWindowOpen(EPOCH));
-        assertFalse(fresh.isAuditWindowOpen(EPOCH - 1));
-        assertFalse(fresh.isAuditWindowOpen(EPOCH + 1), "never a future epoch");
-        assertFalse(fresh.claimableAt(EPOCH));
-        assertTrue(fresh.claimableAt(EPOCH - 1));
-
-        vm.warp(fresh.epochStartTime(EPOCH + 1) - 1);
-        assertTrue(fresh.isAuditWindowOpen(EPOCH), "the last second of E");
+    /// @dev Modules audit only `currentEpoch()`, which follows the gate; there is no window into the
+    ///      next epoch.
+    function test_epochClockFollowsTheGate() public {
+        assertEq(verificationRegistry.currentEpoch(), EPOCH);
         _enterEpoch(EPOCH + 1, 0);
-        assertFalse(fresh.isAuditWindowOpen(EPOCH), "closed at the first second of E + 1");
-        assertTrue(fresh.claimableAt(EPOCH), "and final at once");
-        assertFalse(fresh.claimableAt(EPOCH + 1));
-        assertEq(fresh.finalizedEpochBound(), EPOCH + 1, "every epoch below the bound is final");
-    }
-
-    /// @dev A one-day grace keeps E open for audits until a day into E + 1 and final from that
-    ///      very second; E stays final through E + 2, while E + 1 gets its own day.
-    function test_window_subEpochGrace() public {
-        AntseedVerificationRegistry fresh = _freshRegistry();
-        vm.expectEmit(false, false, false, true, address(fresh));
-        emit AntseedVerificationRegistry.GraceSecondsSet(1 days);
-        fresh.setGraceSeconds(1 days);
-        _enterEpoch(EPOCH + 1, 0);
-        uint256 start = fresh.epochStartTime(EPOCH + 1);
-        vm.warp(start + 1 days - 1);
-        assertTrue(fresh.isAuditWindowOpen(EPOCH));
-        assertFalse(fresh.claimableAt(EPOCH));
-        assertEq(fresh.finalizedEpochBound(), EPOCH);
-        vm.warp(start + 1 days);
-        assertEq(fresh.finalizedEpochBound(), EPOCH + 1);
-        assertFalse(fresh.isAuditWindowOpen(EPOCH));
-        assertTrue(fresh.claimableAt(EPOCH), "final the second the window closes");
-
-        _enterEpoch(EPOCH + 2, 0);
-        assertTrue(fresh.claimableAt(EPOCH), "stays final");
-        assertFalse(fresh.isAuditWindowOpen(EPOCH));
-        assertTrue(fresh.isAuditWindowOpen(EPOCH + 1));
-        assertFalse(fresh.claimableAt(EPOCH + 1));
-    }
-
-    /// @dev A full-epoch grace: E is audited through the last second of E + 1 and final at E + 2.
-    function test_window_fullEpochGrace() public {
-        AntseedVerificationRegistry fresh = _freshRegistry();
-        fresh.setGraceSeconds(uint32(EPOCH_DURATION));
-        vm.warp(fresh.epochStartTime(EPOCH + 2) - 1);
-        gate.setCurrentEpoch(EPOCH + 1);
-        assertTrue(fresh.isAuditWindowOpen(EPOCH), "the last second of E + 1");
-        assertFalse(fresh.claimableAt(EPOCH));
-        _enterEpoch(EPOCH + 2, 0);
-        assertFalse(fresh.isAuditWindowOpen(EPOCH));
-        assertTrue(fresh.claimableAt(EPOCH), "final the second the window closes");
-        assertFalse(fresh.claimableAt(EPOCH + 1));
-    }
-
-    /// @dev Raising the grace never reopens a final epoch to audits.
-    function test_window_raisingNeverReopens() public {
-        AntseedVerificationRegistry fresh = _freshRegistry();
-        _enterEpoch(EPOCH + 1, 0);
-        assertTrue(fresh.claimableAt(EPOCH));
-        vm.expectEmit(false, false, false, true, address(fresh));
-        emit AntseedVerificationRegistry.FinalizedEpochFloorSet(EPOCH + 1);
-        fresh.setGraceSeconds(uint32(EPOCH_DURATION));
-        assertEq(fresh.highestFinalizedEpochPlusOne(), EPOCH + 1);
-        assertTrue(fresh.claimableAt(EPOCH), "stays final");
-        assertFalse(fresh.isAuditWindowOpen(EPOCH), "and closed to audits");
-        _enterEpoch(EPOCH + 2, 0);
-        assertTrue(fresh.claimableAt(EPOCH));
-        assertFalse(fresh.claimableAt(EPOCH + 1), "later epochs follow the new setting");
-        assertTrue(fresh.isAuditWindowOpen(EPOCH + 1));
-
-        vm.prank(address(0xBAD));
-        vm.expectRevert();
-        fresh.setGraceSeconds(0);
-        fresh.setGraceSeconds(0);
-        assertTrue(fresh.claimableAt(EPOCH + 1), "lowering it closes later epochs");
-        assertFalse(fresh.isAuditWindowOpen(EPOCH + 1));
-    }
-
-    function test_window_lastPossibleEpochNeverOverflows() public {
-        verificationRegistry.setGraceSeconds(uint32(EPOCH_DURATION));
-        assertFalse(verificationRegistry.isAuditWindowOpen(type(uint256).max));
-        _enterEpoch(0, 0);
-        assertFalse(verificationRegistry.isAuditWindowOpen(type(uint256).max), "epoch 0 has no previous epoch");
-        assertTrue(verificationRegistry.isAuditWindowOpen(0));
+        assertEq(verificationRegistry.currentEpoch(), EPOCH + 1);
+        assertEq(verificationRegistry.epochStartTime(EPOCH + 1), GENESIS + (EPOCH + 1) * EPOCH_DURATION);
+        assertEq(verificationRegistry.genesis(), GENESIS);
+        assertEq(verificationRegistry.epochDuration(), EPOCH_DURATION);
     }
 
     // ── module registry ──────────────────────────────────────────────
@@ -300,12 +214,10 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
     function test_packedSettingsStayIndependent() public {
         verificationRegistry.setMaxTotalBonusBps(1_234);
         verificationRegistry.setModuleCallGasLimit(99_999);
-        verificationRegistry.setGraceSeconds(3 days);
         verificationRegistry.setModuleEnabled(1, false);
         verificationRegistry.setPolicyActive(false);
         assertEq(verificationRegistry.maxTotalBonusBps(), 1_234);
         assertEq(verificationRegistry.moduleCallGasLimit(), 99_999);
-        assertEq(verificationRegistry.graceSeconds(), 3 days);
         assertEq(verificationRegistry.enabledSlotsMask(), 1);
         assertFalse(verificationRegistry.policyActive());
         verificationRegistry.transferOwnership(address(0xBEEF));
@@ -589,16 +501,6 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
     }
 
     // ── hardening ────────────────────────────────────────────────────
-
-    function test_genesisEpochIsNotFinal() public {
-        _enterEpoch(0, 0);
-        assertFalse(verificationRegistry.claimableAt(0));
-        verificationRegistry.setGraceSeconds(0);
-        assertEq(verificationRegistry.highestFinalizedEpochPlusOne(), 0);
-        assertFalse(verificationRegistry.claimableAt(0));
-        _enterEpoch(1, 0);
-        assertTrue(verificationRegistry.claimableAt(0), "no grace: final at once");
-    }
 
     function test_removeModule() public {
         moduleA.setLive(0, 0, 0, 1);

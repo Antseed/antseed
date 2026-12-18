@@ -78,8 +78,9 @@ wash-trading policy zeros both sides when the seller's finalized proven wash
 volume reaches 25% of its authenticated historical total. It does not block USDC
 settlement or starter positions, and it does not erase previously recorded points.
 The verification policy, once switched on, then scales both sides by the seller's
-model-verification results: +2% per verified service (up to +20%), or, with any service marked
-DIFF, a penalty that grows with the square of their number and reaches zero points at five.
+model-verification results: +2% per verified service (up to +20%), multiplied by a
+penalty for any service marked DIFF that grows with the square of their number and
+reaches zero points at five.
 
 See [Reward policies](/docs/reward-policies) for how policies compose, the
 wash-trading rule, how SP1 proofs are anchored to Base history, and the

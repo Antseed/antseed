@@ -137,13 +137,13 @@ interface Scenario {
   firstReportedAt?: number
   /** The tests the waiting report names; the questions when unset. */
   firstChecks?: string[]
-  /** Run the auditor's assigned models (no `--all`); the auditor is the only one on the roster. */
+  /** Run the auditor's assigned models (no `--all`); the auditor is the only one on the auditor registry. */
   assigned: boolean
   /** The verification contracts are configured even without confirmations. */
   clientAvailable: boolean
   /** Seller agents whose service has a recorded DIFF, with the epoch it was recorded in (`serviceStatusByHash`). */
   recordedDiffs: Map<number, bigint>
-  /** Whether the roster lets the auditor act now (`canActAt`); counted in `approvalReads`. */
+  /** Whether the auditor registry lets the auditor act now (`canActAt`); counted in `approvalReads`. */
   approved: () => Promise<boolean>
   approvalReads: number
   run(options?: Partial<RunOptions>): Promise<VerifierRoundOutcome>
@@ -196,8 +196,8 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
       provider: { getBlock: async () => null },
       addresses: { kbfAuditsV2: '0x2222222222222222222222222222222222222222' },
       firstBlockAtOrAfter: async () => 1n,
-      roster: {
-        rosterAt: async () => [AUDITOR],
+      auditorRegistry: {
+        auditorsAt: async () => [AUDITOR],
         canActAt: async () => {
           scenario.approvalReads += 1
           return scenario.approved()

@@ -3,11 +3,12 @@ import { validateAuditorProfile, type AuditorProfile } from './common.js';
 import { VerificationContractClient, big, type VerificationContractClientConfig, type VerificationWriteResult } from './contract-client.js';
 
 /**
- * `AntseedAuditorRoster`: who may audit. The owner sets each auditor's role mask, which applies at once and
- * in every epoch, so the per-epoch role reads ignore their epoch. Payouts (where an auditor's credits go)
- * change from the next epoch on, and an address other than the auditor has to accept first. Removing a role moves `revocationNonce`, which resets every open report round.
+ * `AntseedAuditorRegistry`: who may audit. The owner sets each auditor's role mask, which applies at once and
+ * in every epoch, so the per-epoch role reads ignore their epoch. Only the owner sets payouts (where an
+ * auditor's credits go); a change applies from the next epoch on, or at once for an auditor that never held a
+ * role. Removing a role moves `revocationNonce`, which resets every open report round.
  */
-export const AUDITOR_ROSTER_ABI = [
+export const AUDITOR_REGISTRY_ABI = [
   'function actorsAt(uint256, uint32 roleMask) view returns (address[])',
   'function auditorAt(uint256 index) view returns (address)',
   'function auditorCount() view returns (uint256)',
@@ -21,7 +22,6 @@ export const AUDITOR_ROSTER_ABI = [
   'function MAX_PROFILE_NAME_BYTES() view returns (uint256)',
   'function MAX_PROFILE_URI_BYTES() view returns (uint256)',
   'function payoutOf(address auditor) view returns (address)',
-  'function pendingAuditorPayout(address auditor) view returns (address pendingPayout)',
   'function payoutOfAt(address auditor, uint256 epoch) view returns (address)',
   'function revocationNonce() view returns (uint256)',
   'function revocationNonceAt(uint256) view returns (uint256)',
@@ -32,14 +32,11 @@ export const AUDITOR_ROSTER_ABI = [
   'function ROLE_TEE_ATTESTATION() view returns (uint32)',
   'function roles(address auditor) view returns (uint32 roleMask)',
   'function rolesAt(address auditor, uint256) view returns (uint32)',
-  'function rosterAt(uint256, uint32 roleMask) view returns (address[])',
-  'function acceptAuditorPayout(address auditor)',
+  'function auditorsAt(uint256, uint32 roleMask) view returns (address[])',
   'function clearAuditorProfile(address auditor)',
-  'function proposeAuditorPayout(address auditor, address newPayout)',
   'function setAuditorPayout(address auditor, address newPayout)',
   'function setAuditorProfile(string name, string iconUri, string url)',
   'function setAuditorRoles(address auditor, uint32 roleMask)',
-  'event AuditorPayoutProposed(address indexed auditor, address indexed pendingPayout)',
   'event AuditorPayoutSet(address indexed auditor, address indexed payout, uint256 fromEpoch)',
   'event AuditorProfileSet(address indexed auditor, string name, string iconUri, string url)',
   'event AuditorRolesSet(address indexed auditor, uint32 roleMask, uint256 revocationNonce)',
@@ -53,7 +50,7 @@ export const AUDITOR_ROSTER_ABI = [
   'error TooManyAuditors()',
 ] as const;
 
-/** `AntseedAuditorRoster.ROLE_*`: the role bits of current and planned audits. */
+/** `AntseedAuditorRegistry.ROLE_*`: the role bits of current and planned audits. */
 export const AUDITOR_ROLE = {
   KBF: 1 << 0,
   STATE_WITNESS: 1 << 1,
@@ -62,9 +59,9 @@ export const AUDITOR_ROLE = {
   BILLING: 1 << 4,
 } as const;
 
-export class AuditorRosterClient extends VerificationContractClient {
+export class AuditorRegistryClient extends VerificationContractClient {
   constructor(config: VerificationContractClientConfig) {
-    super(config, AUDITOR_ROSTER_ABI);
+    super(config, AUDITOR_REGISTRY_ABI);
   }
 
   async currentEpoch(): Promise<bigint> { return this.readOne<bigint>('currentEpoch'); }
@@ -80,8 +77,8 @@ export class AuditorRosterClient extends VerificationContractClient {
     return Boolean(await this.readOne('canActAt', auditor, big(epoch), requiredRole));
   }
   /** Listed auditors holding every bit of `roleMask`. */
-  async rosterAt(epoch: number | bigint, roleMask: number): Promise<string[]> {
-    return (await this.readOne<string[]>('rosterAt', big(epoch), roleMask)).map((address) => getAddress(address));
+  async auditorsAt(epoch: number | bigint, roleMask: number): Promise<string[]> {
+    return (await this.readOne<string[]>('auditorsAt', big(epoch), roleMask)).map((address) => getAddress(address));
   }
   async auditorCount(): Promise<number> { return Number(await this.readOne('auditorCount')); }
   async auditorAt(index: number): Promise<string> { return getAddress(await this.readOne<string>('auditorAt', index)); }
@@ -93,34 +90,19 @@ export class AuditorRosterClient extends VerificationContractClient {
   async payoutOfAt(auditor: string, epoch: number | bigint): Promise<string> {
     return getAddress(await this.readOne<string>('payoutOfAt', auditor, big(epoch)));
   }
-  /** The payout address proposed for `auditor` that has not accepted yet; the zero address for none. */
-  async pendingAuditorPayout(auditor: string): Promise<string> {
-    return getAddress(await this.readOne<string>('pendingAuditorPayout', auditor));
-  }
   async auditorProfile(auditor: string): Promise<AuditorProfile> {
     const [profile] = await this.read('auditorProfile', auditor);
     return { name: String(profile[0]), iconUri: String(profile[1]), url: String(profile[2]) };
   }
 
-  /** Sets the signing auditor's own profile; throws before sending when the roster would reject it. */
+  /** Sets the signing auditor's own profile; throws before sending when the auditor registry would reject it. */
   async setAuditorProfile(signer: AbstractSigner, profile: AuditorProfile): Promise<VerificationWriteResult> {
     validateAuditorProfile(profile);
     return this.write(signer, 'setAuditorProfile', profile.name, profile.iconUri, profile.url);
   }
   /**
-   * Proposes `payout` for `auditor`'s credits (its latest payout address or the owner signs); the zero address
-   * cancels. Nothing changes until `payout` calls `acceptAuditorPayout`.
-   */
-  proposeAuditorPayout(signer: AbstractSigner, auditor: string, payout: string): Promise<VerificationWriteResult> {
-    return this.write(signer, 'proposeAuditorPayout', auditor, payout);
-  }
-  /** The proposed payout address signs: `auditor`'s credits go to it from the next epoch. */
-  acceptAuditorPayout(signer: AbstractSigner, auditor: string): Promise<VerificationWriteResult> {
-    return this.write(signer, 'acceptAuditorPayout', auditor);
-  }
-  /**
-   * Sends `auditor`'s credits to `payout` without its consent: the owner to any address (at once for an auditor
-   * that never held a role), `auditor`'s latest payout address only back to `auditor`.
+   * Owner only: sends `auditor`'s credits to `payout` from the next epoch on, or at once for an auditor that
+   * never held a role.
    */
   setAuditorPayout(signer: AbstractSigner, auditor: string, payout: string): Promise<VerificationWriteResult> {
     return this.write(signer, 'setAuditorPayout', auditor, payout);

@@ -6,7 +6,7 @@ import type { SubmissionCandidate } from './submission-delta.js'
  * The DIFF hold: once a DIFF is recorded for a seller's service, the service is not audited in the
  * next `verifier.diffHoldEpochs` epochs (default 1), so no SAME or UNDETERMINED can clear the DIFF
  * before then. The contract lets later reports replace a live DIFF (`diffReplacementReports`
- * is 2), so the CLI holds it: `verifier run` does not plan the seller (except to confirm another
+ * is 1, so one SAME does it), so the CLI holds it: `verifier run` does not plan the seller (except to confirm another
  * auditor's repeat DIFF), and `verifier submit` leaves out any SAME or UNDETERMINED for the service
  * it still has. A repeat DIFF clears nothing, so it is sent. A DIFF recorded in epoch N therefore
  * counts through N+1, and the seller is audited again in N+2. A DIFF recorded in the current epoch is not held here;

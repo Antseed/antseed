@@ -85,12 +85,12 @@ export interface AuditorProfile {
   url: string;
 }
 
-/** The auditor roster's profile limits. */
+/** The auditor registry's profile limits. */
 export const MAX_AUDITOR_PROFILE_NAME_BYTES = 64;
 export const MAX_AUDITOR_PROFILE_URI_BYTES = 256;
 
 /**
- * Throws, with the reason, when `setAuditorProfile` would reject the profile. Same rules as the roster:
+ * Throws, with the reason, when `setAuditorProfile` would reject the profile. Same rules as the auditor registry:
  * a name is printable ASCII without quotes, angle brackets, backslashes or backticks (`_isPlainText`), and
  * a link is an `https://` or `ipfs://` URL with the same characters and no spaces (`VerificationLib.validateUri`).
  */

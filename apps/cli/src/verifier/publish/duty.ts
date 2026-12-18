@@ -99,14 +99,14 @@ export function dutyTurn(input: {
 }
 
 /** The auditors that hold ROLE_KBF, sorted: the model rotation's roster and the duties'. */
-export async function readPaidRoster(suite: Pick<VerificationV2Suite, 'roster'>, epoch: bigint): Promise<string[]> {
-  return sortRoster(await suite.roster.rosterAt(epoch, AUDITOR_ROLE.KBF))
+export async function readPaidRoster(suite: Pick<VerificationV2Suite, 'auditorRegistry'>, epoch: bigint): Promise<string[]> {
+  return sortRoster(await suite.auditorRegistry.auditorsAt(epoch, AUDITOR_ROLE.KBF))
 }
 
-/** The duty roster and who can act now, read from the auditor roster. */
-export async function readDutyRoster(suite: Pick<VerificationV2Suite, 'roster'>, epoch: bigint): Promise<{ roster: string[]; active: (auditor: string) => boolean }> {
+/** The duty roster and who can act now, read from the auditor registry. */
+export async function readDutyRoster(suite: Pick<VerificationV2Suite, 'auditorRegistry'>, epoch: bigint): Promise<{ roster: string[]; active: (auditor: string) => boolean }> {
   const roster = await readPaidRoster(suite, epoch)
-  const canAct = await Promise.all(roster.map((auditor) => suite.roster.canActAt(auditor, epoch, AUDITOR_ROLE.KBF)))
+  const canAct = await Promise.all(roster.map((auditor) => suite.auditorRegistry.canActAt(auditor, epoch, AUDITOR_ROLE.KBF)))
   const able = new Set(roster.filter((_, index) => canAct[index]).map((auditor) => auditor.toLowerCase()))
   return { roster, active: (auditor) => able.has(auditor.toLowerCase()) }
 }

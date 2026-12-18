@@ -15,13 +15,13 @@ import { IVerificationModule } from "../../interfaces/IVerificationModule.sol";
 abstract contract AntseedVerificationModuleBase is IVerificationModule, Ownable2Step {
     uint256 internal constant BPS = 10_000;
 
-    /// @notice The auditor roster this module asks.
+    /// @notice The auditor registry this module asks.
     IAntseedAuditorRegistry public auditorRegistry;
     /// @notice The epoch clock the auditor registry, the verification registry and every contract this
     ///         module reads share.
     address public immutable emissionsGate;
     IAntseedVerificationRegistry public verificationRegistry;
-    /// @dev Carries report rounds across roster swaps (`_auditorRoundNonce`).
+    /// @dev Carries report rounds across auditor registry swaps (`_auditorRoundNonce`).
     uint256 private _auditorRegistryRoundOffset;
 
     event AuditorRegistrySet(address indexed auditorRegistry);
@@ -40,8 +40,8 @@ abstract contract AntseedVerificationModuleBase is IVerificationModule, Ownable2
         verificationRegistry = IAntseedVerificationRegistry(verificationRegistry_);
     }
 
-    /// @notice Moves this module to another auditor roster on the same epoch clock. Reports waiting on
-    ///         the old roster stop counting, whatever the new roster's `revocationNonce` is.
+    /// @notice Moves this module to another auditor registry on the same epoch clock. Reports waiting on
+    ///         the old auditor registry stop counting, whatever the new auditor registry's `revocationNonce` is.
     function setAuditorRegistry(address newRegistry) external onlyOwner {
         _checkAuditorRegistry(newRegistry);
         _auditorRegistryRoundOffset += auditorRegistry.revocationNonce() + 1;
@@ -60,29 +60,30 @@ abstract contract AntseedVerificationModuleBase is IVerificationModule, Ownable2
         return IAntseedEpochSchedule(emissionsGate).currentEpoch();
     }
 
-    /// @dev The auditor part of every report round: moves when an auditor loses a role or the roster is
+    /// @dev The auditor part of every report round: moves when an auditor loses a role or the auditor registry is
     ///      swapped, and only ever grows, so a round is never reused.
     function _auditorRoundNonce() internal view returns (uint256) {
         return _auditorRegistryRoundOffset + auditorRegistry.revocationNonce();
     }
 
-    /// @dev Reverts unless `candidate` answers what this module asks an auditor roster. Every V2 contract
+    /// @dev Reverts unless `candidate` answers what this module asks an auditor registry. Every V2 contract
     ///      answers `emissionsGate()`, and a stored contract without `revocationNonce()` would also block
     ///      the swap away from it.
     function _checkAuditorRegistry(address candidate) internal view {
         if (candidate.code.length == 0) revert InvalidAddress();
         _checkGate(candidate);
-        IAntseedAuditorRegistry roster = IAntseedAuditorRegistry(candidate);
-        roster.revocationNonce();
-        if (roster.ROLE_KBF() == 0) revert InvalidAddress();
-        roster.payoutOfAt(address(0), 0);
+        IAntseedAuditorRegistry registry = IAntseedAuditorRegistry(candidate);
+        registry.revocationNonce();
+        if (registry.ROLE_KBF() == 0) revert InvalidAddress();
+        registry.payoutOfAt(address(0), 0);
     }
 
-    /// @dev Reverts unless `candidate` runs the audit window (`finalizedEpochBound`) on this epoch clock.
+    /// @dev Reverts unless `candidate` is a verification registry (it answers `policyActive`) on this
+    ///      epoch clock.
     function _checkVerificationRegistry(address candidate) internal view {
         if (candidate.code.length == 0) revert InvalidAddress();
         _checkGate(candidate);
-        IAntseedVerificationRegistry(candidate).finalizedEpochBound();
+        IAntseedVerificationRegistry(candidate).policyActive();
     }
 
     /// @dev Reverts unless `source` runs on this module's epoch clock.

@@ -33,7 +33,7 @@ export function nextAuditorProfile(current: AuditorProfile, options: ProfileOpti
 export function registerVerifierProfileCommand(verifierCmd: Command): void {
   verifierCmd
     .command('profile')
-    .description('Show or set your public auditor profile (name, icon, link) on the auditor roster')
+    .description('Show or set your public auditor profile (name, icon, link) on the auditor registry')
     .option('--name <name>', 'display name (at most 64 bytes; "" clears it)')
     .option('--icon <uri>', 'https:// or ipfs:// link to a square image ("" clears it)')
     .option('--url <uri>', 'https:// or ipfs:// website or profile link ("" clears it)')
@@ -54,14 +54,14 @@ export function registerVerifierProfileCommand(verifierCmd: Command): void {
       const auditor = signer?.address ?? (await resolveAuditorAddress({
         config: config.verifier, dataDir: globalOptions.dataDir, flag: options.auditor,
       })).address
-      const current = await suite.roster.auditorProfile(auditor)
+      const current = await suite.auditorRegistry.auditorProfile(auditor)
       const next = nextAuditorProfile(current, options)
 
       if (next) {
-        if ((await suite.roster.roles(auditor)) === 0) {
-          throw new Error(`auditor wallet ${auditor} holds no role on the auditor roster ${suite.addresses.auditorRoster}`)
+        if ((await suite.auditorRegistry.roles(auditor)) === 0) {
+          throw new Error(`auditor wallet ${auditor} holds no role on the auditor registry ${suite.addresses.auditorRegistry}`)
         }
-        const { hash } = await suite.roster.setAuditorProfile(signer!.wallet, next)
+        const { hash } = await suite.auditorRegistry.setAuditorProfile(signer!.wallet, next)
         // Keep stdout one JSON object with --json; the confirmation goes to stderr there.
         const confirmation = `Updated the auditor profile of ${auditor} (${hash})`
         if (options.json) console.error(confirmation)

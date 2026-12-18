@@ -12,7 +12,7 @@ const outDir = path.join(repositoryRoot, 'packages/contracts/out');
 const fixtureDir = path.join(repositoryRoot, 'packages/node/tests/fixtures/verification-abis');
 
 export const VERIFICATION_V2_CONTRACTS = [
-  'AntseedAuditorRoster',
+  'AntseedAuditorRegistry',
   'AntseedVerificationRegistry',
   'AntseedVerificationRewards',
   'AntseedKbfAuditsV2',

@@ -150,8 +150,9 @@ fault it reports turns off the bonuses of every module.
 
 With KBF as the only module, the result depends on the seller's live SAME and DIFF services:
 
-- **No DIFF:** +2% per SAME service, at most +20% in total.
-- **Any DIFF:** no bonus, and a 4% penalty that grows with the square of the DIFF count:
+- **SAME:** +2% per SAME service, at most +20% in total.
+- **DIFF:** a 4% penalty that grows with the square of the DIFF count, applied on top of any SAME
+  bonus:
 
 | DIFF services | Penalty |
 |---|---|
@@ -162,8 +163,10 @@ With KBF as the only module, the result depends on the seller's live SAME and DI
 | 5 or more | −100% (no points) |
 
 For example, a seller with 6 SAME services gets 112% of its points. With 6 SAME and 1 DIFF it
-gets 96%, because the DIFF turns the SAME bonus off. Its buyers get the same multiplier, so they
-earn more on verified sellers and less on sellers serving a different model.
+gets 96% of that, about 107.5%. Its buyers get the same multiplier, so they earn more on verified
+sellers and less on sellers serving a different model. KBF's slot is deployed without the power to
+revoke bonuses; if the owner grants it, a DIFF turns off every module's bonus instead, and the same
+seller gets 96%.
 
 - **It counts the whole seller.** The multiplier applies to every settlement with that seller,
   whichever model the request used.

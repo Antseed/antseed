@@ -9,7 +9,7 @@ import { IAntseedWashTradingStatus } from "../../interfaces/IAntseedWashTradingS
 import { AntseedPointsPolicyRegistry } from "../../policies/AntseedPointsPolicyRegistry.sol";
 import { AntseedWashTradingPointsPolicy } from "../../policies/AntseedWashTradingPointsPolicy.sol";
 import { AntseedStaking } from "../../staking/AntseedStaking.sol";
-import { AntseedAuditorRoster } from "../../verification/AntseedAuditorRoster.sol";
+import { AntseedAuditorRegistry } from "../../verification/AntseedAuditorRegistry.sol";
 import { AntseedVerificationRegistry } from "../../verification/AntseedVerificationRegistry.sol";
 import { AntseedKbfAuditsV2 } from "../../verification/modules/AntseedKbfAuditsV2.sol";
 import { MockERC8004Registry } from "../mocks/MockERC8004Registry.sol";
@@ -24,7 +24,7 @@ contract CleanWashTradingStatus is IAntseedWashTradingStatus {
     }
 }
 
-/// @notice The four V2 contracts (auditor roster, verification registry, rewards and KBF) together,
+/// @notice The four V2 contracts (auditor registry, verification registry, rewards and KBF) together,
 ///         read through the points policy registry the way usage accounting reads them. Slot 7 holds a
 ///         mock module that stands in for a later verification method.
 contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
@@ -73,8 +73,7 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         _setKbfSlot(true);
         _registerModule(MOCK_SLOT, address(mockModule));
         rewards.setAudit(address(kbf), true);
-        rewards.setAuditShareBps(address(kbf), 10_000);
-        _startRewards(address(kbf));
+        _startRewards();
         verificationRegistry.setPolicyActive(true);
 
         chain = new AntseedPointsPolicyRegistry(address(this));
@@ -85,7 +84,7 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         _enterEpoch(NOW_EPOCH, 1_000);
     }
 
-    /// @dev KBF with the guardrails the migration gives it.
+    /// @dev KBF with the bonus ceilings the migration gives it (the migration leaves `canRevokeBonuses` false).
     function _setKbfSlot(bool canRevokeBonuses) private {
         AntseedVerificationRegistry.ModuleGuardrails memory g;
         g.enabled = true;
@@ -152,15 +151,17 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         _assertSettles(12_000, "three SAMEs at +10% each, held to the slot's +20%");
     }
 
-    /// @dev A DIFF always cancels KBF's own bonus and cuts; only a slot allowed to revoke bonuses also
-    ///      cancels other modules' bonuses, and the owner can change that live.
-    function test_diffRevokesOtherBonusesOnlyWhenAllowed() public {
+    /// @dev A DIFF always cuts. Only a slot allowed to revoke bonuses cancels bonuses, and then every
+    ///      one of them, KBF's own SAME bonus included; otherwise KBF's SAME bonus and the other module's
+    ///      bonus both apply on top of the cut. The owner can change that live.
+    function test_diffRevokesBonusesOnlyWhenAllowed() public {
         mockModule.setLive(10_000, 10_000, 2_500, 0);
         _kbfAudit(bytes32(uint256(1)), SAME);
         _kbfAudit(bytes32(uint256(2)), DIFF);
+        assertEq(kbf.liveEffect(AGENT).sellerBonusBps, 200, "KBF reports its SAME bonus alongside the DIFF");
         _assertSettles(9_600, "one DIFF: 4% cut, every bonus gone");
         _setKbfSlot(false);
-        _assertSettles(12_000, "96% cap, the other module's +25% stands");
+        _assertSettles(12_192, "96% cap times KBF's +2% and the other module's +25%");
         _setKbfSlot(true);
         _assertSettles(9_600, "revoked again at once");
     }
@@ -199,23 +200,24 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         assertEq(accounting.buyerAgentEpochUsage(NOW_EPOCH, buyer, AGENT).points, 5_000e6);
     }
 
-    /// @dev Audits earn credits, the owner swaps the auditor roster, and both rosters' auditors are
+    /// @dev Audits earn credits, the owner swaps the auditor registry, and both auditor registries' auditors are
     ///      paid by the same rewards contract once the epoch is claimable.
-    function test_rosterSwapKeepsRewardsAndVerdicts() public {
+    function test_auditorRegistrySwapKeepsRewardsAndVerdicts() public {
         _kbfReport(kbfAuditors[0], bytes32(uint256(1)), SAME);
-        AntseedAuditorRoster next = new AntseedAuditorRoster(address(gate), address(this));
+        AntseedAuditorRegistry next = new AntseedAuditorRegistry(address(gate), address(this));
         address newAuditor = address(0xCBF2);
         next.setAuditorRoles(newAuditor, next.ROLE_KBF());
         kbf.setAuditorRegistry(address(next));
         _assertSettles(10_200, "the live verdict stands");
         _kbfReport(newAuditor, bytes32(uint256(2)), SAME);
-        _assertSettles(10_400, "and the new roster's audits count");
+        _assertSettles(10_400, "and the new auditor registry's audits count");
 
         gate.setBudget(address(rewards), NOW_EPOCH, 10_000e18);
         gate.setEmissionsReserve(address(0x5E5E));
-        _enterEpoch(NOW_EPOCH + 3, 0);
-        assertEq(rewards.claimAuditorReward(address(kbf), NOW_EPOCH, kbfAuditors[0]), 2_000e18, "20% share cap");
-        assertEq(rewards.claimAuditorReward(address(kbf), NOW_EPOCH, newAuditor), 2_000e18);
+        _enterEpoch(NOW_EPOCH + 1, 0);
+        assertEq(rewards.claimAuditorRewardFor(NOW_EPOCH, kbfAuditors[0]), 2_000e18, "20% share cap");
+        vm.prank(newAuditor);
+        assertEq(rewards.claimAuditorReward(NOW_EPOCH), 2_000e18);
     }
 
     bytes32 private constant RESERVE_AUTH_TYPEHASH =

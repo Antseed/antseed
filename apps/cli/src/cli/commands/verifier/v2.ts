@@ -76,29 +76,31 @@ export async function verificationStatus(suite: VerificationV2Suite, auditor: st
   const audit = suite.addresses.kbfAuditsV2
   const epoch = await suite.registry.currentEpoch()
   const [
-    roles, payout, listed, kbfRoster, nonce,
-    grace, policyActive, slotPlusOne,
-    claimDelay, firstEpoch, share, config,
+    roles, payout, listed, kbfAuditors, nonce,
+    policyActive, slotPlusOne,
+    claimDelay, firstEpoch, rewardsStart, kbfIsAudit, shareCap, maxCredits,
     same, diff, undetermined, replacement, validity,
   ] = await Promise.all([
-    suite.roster.roles(auditor), suite.roster.payoutOfAt(auditor, epoch), suite.roster.auditorCount(),
-    suite.roster.rosterAt(epoch, AUDITOR_ROLE.KBF), suite.roster.revocationNonce(),
-    suite.registry.graceSeconds(), suite.registry.policyActive(), suite.registry.moduleSlotPlusOne(audit),
-    suite.rewards.claimDelayEpochs(), suite.rewards.firstEpoch(), suite.rewards.auditShareBpsAt(audit, epoch), suite.rewards.auditConfig(audit),
+    suite.auditorRegistry.roles(auditor), suite.auditorRegistry.payoutOfAt(auditor, epoch), suite.auditorRegistry.auditorCount(),
+    suite.auditorRegistry.auditorsAt(epoch, AUDITOR_ROLE.KBF), suite.auditorRegistry.revocationNonce(),
+    suite.registry.policyActive(), suite.registry.moduleSlotPlusOne(audit),
+    suite.rewards.claimDelayEpochs(), suite.rewards.firstEpoch(), suite.rewards.rewardsStartEpoch(), suite.rewards.isAudit(audit),
+    suite.rewards.maxAuditorShareBpsAt(epoch), suite.rewards.maxCreditsPerAuditorPerEpoch(),
     suite.kbf.requiredReports(VERIFIER_VERDICT.SAME), suite.kbf.requiredReports(VERIFIER_VERDICT.DIFF),
     suite.kbf.requiredReports(VERIFIER_VERDICT.UNDETERMINED), suite.kbf.diffReplacementReports(), suite.kbf.validityEpochs(),
   ])
   const slot = slotPlusOne === 0 ? null : await suite.registry.moduleSlot(slotPlusOne - 1)
   return [
     `Auditor: ${auditor} (${(roles & AUDITOR_ROLE.KBF) !== 0 ? 'holds' : 'does not hold'} the KBF role; payout ${payout})`,
-    `Roster ${suite.addresses.auditorRoster}: ${listed} auditor(s), ${kbfRoster.length} with the KBF role; revocation nonce ${nonce}`,
-    `Registry ${suite.addresses.verificationRegistry}: epoch ${epoch}; grace ${grace}s; multipliers ${policyActive ? 'active' : 'not applied (policy inactive)'}`,
+    `Auditor registry ${suite.addresses.auditorRegistry}: ${listed} auditor(s), ${kbfAuditors.length} with the KBF role; revocation nonce ${nonce}`,
+    `Registry ${suite.addresses.verificationRegistry}: epoch ${epoch}; multipliers ${policyActive ? 'active' : 'not applied (policy inactive)'}`,
     slot
       ? `  KBF slot ${slotPlusOne - 1}: ${slot.enabled ? 'enabled' : 'disabled'}; lowest cap seller ${percent(slot.minSellerCapBps)}, buyer ${percent(slot.minBuyerCapBps)}; `
         + `highest bonus seller ${percent(slot.maxSellerBonusBps)}, buyer ${percent(slot.maxBuyerBonusBps)}; ${slot.canRevokeBonuses ? 'can' : 'cannot'} revoke bonuses`
       : '  KBF slot: none',
-    `Rewards ${suite.addresses.verificationRewards}: claimable ${claimDelay} epoch(s) after an epoch is final; first epoch ${firstEpoch}; KBF share ${percent(share)}, `
-      + (config.rewardsStartEpoch === VERIFICATION_REWARDS_OFF ? 'rewards off' : `paid from epoch ${config.rewardsStartEpoch}`),
+    `Rewards ${suite.addresses.verificationRewards}: one pool per epoch shared by every audit's credits; claimable ${claimDelay} epoch(s) after an epoch ends; `
+      + `first epoch ${firstEpoch}; ${rewardsStart === VERIFICATION_REWARDS_OFF ? 'rewards off' : `paid from epoch ${rewardsStart}`}; `
+      + `KBF ${kbfIsAudit ? 'credits the pool' : 'stopped'}; per auditor at most ${percent(shareCap)} of an epoch and ${maxCredits} credits`,
     `KBF audits ${audit}: reports needed SAME ${same}, DIFF ${diff} per check, UNDETERMINED ${undetermined}, to replace a DIFF ${replacement}; a verdict holds ${validity} epoch(s)`,
     ...describeModelChecks().map((line) => `  ${line}`),
   ]

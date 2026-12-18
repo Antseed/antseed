@@ -189,7 +189,7 @@ type ResolvedCryptoConfig = NonNullable<AntseedConfig['payments']['crypto']> & {
   legacyEmissionsEscrowAddress?: string;
   washTradingRegistryAddress?: string;
   pointsPolicyRegistryAddress?: string;
-  auditorRosterAddress?: string;
+  auditorRegistryAddress?: string;
   verificationRegistryAddress?: string;
   verificationRewardsAddress?: string;
   kbfAuditsV2Address?: string;
@@ -234,7 +234,7 @@ export function requireCryptoConfig(
   const fallbackRpcUrls = overrides.fallbackRpcUrls
     ?? (resolved.fallbackRpcUrls?.length ? resolved.fallbackRpcUrls : undefined);
   const hasCustomVerificationV2Address = Boolean(
-    crypto.auditorRosterAddress || crypto.verificationRegistryAddress
+    crypto.auditorRegistryAddress || crypto.verificationRegistryAddress
     || crypto.verificationRewardsAddress || crypto.kbfAuditsV2Address,
   );
   return {
@@ -261,7 +261,7 @@ export function requireCryptoConfig(
     legacyEmissionsEscrowAddress: crypto.legacyEmissionsEscrowAddress || resolved.legacyEmissionsEscrowAddress,
     washTradingRegistryAddress: crypto.washTradingRegistryAddress || resolved.washTradingRegistryAddress,
     pointsPolicyRegistryAddress: crypto.pointsPolicyRegistryAddress || resolved.pointsPolicyRegistryAddress,
-    auditorRosterAddress: crypto.auditorRosterAddress || resolved.auditorRosterAddress,
+    auditorRegistryAddress: crypto.auditorRegistryAddress || resolved.auditorRegistryAddress,
     verificationRegistryAddress: crypto.verificationRegistryAddress || resolved.verificationRegistryAddress,
     verificationRewardsAddress: crypto.verificationRewardsAddress || resolved.verificationRewardsAddress,
     kbfAuditsV2Address: crypto.kbfAuditsV2Address || resolved.kbfAuditsV2Address,

@@ -1,7 +1,7 @@
 import { getAddress, type AbstractProvider } from 'ethers';
 import { VERIFICATION_V2_ADDRESS_KEYS, type VerificationV2Addresses } from '../../chain-config.js';
 import { IdentityClient } from '../identity-client.js';
-import { AuditorRosterClient } from './auditor-roster-client.js';
+import { AuditorRegistryClient } from './auditor-registry-client.js';
 import type { VerificationContractClientConfig } from './contract-client.js';
 import { KbfAuditsV2Client } from './kbf-audits-v2-client.js';
 import { VerificationRegistryClient } from './verification-registry-client.js';
@@ -25,7 +25,7 @@ export class VerificationV2WiringError extends Error {
  */
 export class VerificationV2Suite {
   readonly addresses: VerificationV2Addresses;
-  readonly roster: AuditorRosterClient;
+  readonly auditorRegistry: AuditorRegistryClient;
   readonly registry: VerificationRegistryClient;
   readonly rewards: VerificationRewardsClient;
   readonly kbf: KbfAuditsV2Client;
@@ -42,14 +42,14 @@ export class VerificationV2Suite {
         return [key, getAddress(address)];
       }),
     ) as VerificationV2Addresses;
-    this.roster = new AuditorRosterClient({ ...shared, contractAddress: this.addresses.auditorRoster });
+    this.auditorRegistry = new AuditorRegistryClient({ ...shared, contractAddress: this.addresses.auditorRegistry });
     this.registry = new VerificationRegistryClient({ ...shared, contractAddress: this.addresses.verificationRegistry }).withProvider(this.provider);
     this.rewards = new VerificationRewardsClient({ ...shared, contractAddress: this.addresses.verificationRewards }).withProvider(this.provider);
     this.kbf = new KbfAuditsV2Client({ ...shared, contractAddress: this.addresses.kbfAuditsV2 }).withProvider(this.provider);
   }
 
   get provider(): AbstractProvider {
-    return this.roster.provider;
+    return this.auditorRegistry.provider;
   }
 
   /** The first block at or above `floor` whose timestamp is at or after `timestamp`; null when the head is earlier. */
@@ -82,8 +82,9 @@ export class VerificationV2Suite {
 
   /**
    * Checks that the four contracts are one deployment: all on one emissions gate, the KBF module naming this
-   * roster, registry and rewards contract, sitting in a registry slot and listed on the rewards contract, and
-   * the rewards contract on this registry. Read once; a failure is not cached.
+   * auditor registry, verification registry and rewards contract, and sitting in a registry slot. Whether the rewards
+   * contract still allows KBF is not checked: the owner may stop it, and what it granted stays claimable.
+   * Read once; a failure is not cached.
    */
   assertWiring(): Promise<void> {
     if (!this._wired) {
@@ -95,28 +96,25 @@ export class VerificationV2Suite {
   }
 
   private async _assertWiring(): Promise<void> {
-    const { auditorRoster, verificationRegistry, verificationRewards, kbfAuditsV2 } = this.addresses;
+    const { auditorRegistry, verificationRegistry, verificationRewards, kbfAuditsV2 } = this.addresses;
     const gate = await this.registry.emissionsGate();
     const links: Array<[label: string, actual: Promise<string>, expected: string]> = [
-      ['roster.emissionsGate()', this.roster.emissionsGate(), gate],
+      ['auditorRegistry.emissionsGate()', this.auditorRegistry.emissionsGate(), gate],
       ['rewards.emissionsGate()', this.rewards.emissionsGate(), gate],
       ['kbf.emissionsGate()', this.kbf.emissionsGate(), gate],
-      ['rewards.verificationRegistry()', this.rewards.verificationRegistry(), verificationRegistry],
-      ['kbf.auditorRegistry()', this.kbf.auditorRegistry(), auditorRoster],
+      ['kbf.auditorRegistry()', this.kbf.auditorRegistry(), auditorRegistry],
       ['kbf.verificationRegistry()', this.kbf.verificationRegistry(), verificationRegistry],
       ['kbf.rewards()', this.kbf.rewards(), verificationRewards],
     ];
-    const [values, slotPlusOne, rewardsConfig] = await Promise.all([
+    const [values, slotPlusOne] = await Promise.all([
       Promise.all(links.map(([, actual]) => actual)),
       this.registry.moduleSlotPlusOne(kbfAuditsV2),
-      this.rewards.auditConfig(kbfAuditsV2),
     ]);
     const mismatches = links.flatMap(([label, , expected], index) => {
       const value = values[index]!;
       return value.toLowerCase() === expected.toLowerCase() ? [] : [`${label} is ${value}, expected ${expected}`];
     });
     if (slotPlusOne === 0) mismatches.push('kbfAuditsV2 is in no verification registry slot');
-    if (!rewardsConfig.listed) mismatches.push('kbfAuditsV2 is not listed on the rewards contract');
     if (mismatches.length > 0) throw new VerificationV2WiringError(mismatches);
   }
 }

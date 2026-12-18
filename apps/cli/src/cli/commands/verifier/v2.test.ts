@@ -12,6 +12,9 @@ test('the remainder duty looks back at most the claim delay plus the lookback, n
   assert.equal(late[0], 1_000n - 2n - REMAINDER_LOOKBACK_EPOCHS)
   assert.equal(late.at(-1), 999n)
   assert.deepEqual(remainderEpochs({ current: 0n, first: 0n, delay: 0n }), [])
+  // With the default delay of 0, the epoch that just ended is the newest one checked.
+  assert.deepEqual(remainderEpochs({ current: 3n, first: 0n, delay: 0n }), [0n, 1n, 2n])
+  assert.equal(remainderEpochs({ current: 100n, first: 0n, delay: 0n }).at(-1), 99n)
 })
 
 test('an epoch whose duty throws is refused alone: the epochs after it still run', async (t) => {
@@ -23,7 +26,7 @@ test('an epoch whose duty throws is refused alone: the epochs after it still run
     registry: { currentEpoch: async () => 4n },
     rewards: {
       firstEpoch: async () => 0n,
-      claimDelayEpochs: async () => 1,
+      claimDelayEpochs: async () => 0,
       isClaimable: async (epoch: bigint) => { claimable.push(epoch); if (epoch === 1n) throw new Error('rpc down'); return false },
       epochRemainderSettled: async () => false,
     },

@@ -3,8 +3,8 @@ import { EventLog, Interface, Wallet, getAddress, type AbstractSigner, type Tran
 import type { VerificationV2Addresses } from '../src/payments/chain-config.js';
 import {
   AUDITOR_ROLE,
-  AUDITOR_ROSTER_ABI,
-  AuditorRosterClient,
+  AUDITOR_REGISTRY_ABI,
+  AuditorRegistryClient,
   KBF_AUDITS_V2_ABI,
   KBF_V2_CHECK,
   KbfAuditsV2Client,
@@ -26,7 +26,7 @@ import {
 const address = (byte: string) => getAddress('0x' + byte.repeat(20));
 const hash = (byte: string) => '0x' + byte.repeat(32);
 const ADDRESSES: VerificationV2Addresses = {
-  auditorRoster: address('a1'),
+  auditorRegistry: address('a1'),
   verificationRegistry: address('a2'),
   verificationRewards: address('a3'),
   kbfAuditsV2: address('a4'),
@@ -36,7 +36,7 @@ const IDENTITY = address('b2');
 const OTHER = address('ee');
 const RPC = { rpcUrl: 'http://127.0.0.1:1', evmChainId: 31337 };
 const IFACES = {
-  auditorRoster: new Interface(AUDITOR_ROSTER_ABI),
+  auditorRegistry: new Interface(AUDITOR_REGISTRY_ABI),
   verificationRegistry: new Interface(VERIFICATION_REGISTRY_ABI),
   verificationRewards: new Interface(VERIFICATION_REWARDS_ABI),
   kbfAuditsV2: new Interface(KBF_AUDITS_V2_ABI),
@@ -45,16 +45,12 @@ type Answers = { [K in keyof typeof IFACES]: Record<string, unknown[]> };
 
 /** One deployment, wired as M005 leaves it. */
 const wired = (): Answers => ({
-  auditorRoster: { emissionsGate: [GATE] },
+  auditorRegistry: { emissionsGate: [GATE] },
   verificationRegistry: { emissionsGate: [GATE], moduleSlotPlusOne: [1] },
-  verificationRewards: {
-    emissionsGate: [GATE],
-    verificationRegistry: [ADDRESSES.verificationRegistry],
-    auditConfig: [[true, true, 100, VERIFICATION_REWARDS_OFF]],
-  },
+  verificationRewards: { emissionsGate: [GATE] },
   kbfAuditsV2: {
     emissionsGate: [GATE],
-    auditorRegistry: [ADDRESSES.auditorRoster],
+    auditorRegistry: [ADDRESSES.auditorRegistry],
     verificationRegistry: [ADDRESSES.verificationRegistry],
     rewards: [ADDRESSES.verificationRewards],
     identityRegistry: [IDENTITY],
@@ -92,22 +88,20 @@ describe('VerificationV2Suite', () => {
     expect(call.mock.calls.length).toBe(reads);
   });
 
-  it('keeps working when the audit stops earning rewards (listed, not allowed)', async () => {
+  it('keeps working when the owner stops the audit on the rewards contract', async () => {
     const answers = wired();
-    answers.verificationRewards.auditConfig = [[true, false, 100, 5n]];
+    answers.verificationRewards.isAudit = [false];
     await expect(stubbedSuite(answers).suite.assertWiring()).resolves.toBeUndefined();
   });
 
   it.each<[string, (answers: Answers) => void, RegExp]>([
-    ['roster gate', (a) => { a.auditorRoster.emissionsGate = [OTHER]; }, /^roster\.emissionsGate\(\) is/],
+    ['auditor registry gate', (a) => { a.auditorRegistry.emissionsGate = [OTHER]; }, /^auditorRegistry\.emissionsGate\(\) is/],
     ['rewards gate', (a) => { a.verificationRewards.emissionsGate = [OTHER]; }, /^rewards\.emissionsGate\(\) is/],
     ['KBF gate', (a) => { a.kbfAuditsV2.emissionsGate = [OTHER]; }, /^kbf\.emissionsGate\(\) is/],
-    ['rewards registry', (a) => { a.verificationRewards.verificationRegistry = [OTHER]; }, /^rewards\.verificationRegistry\(\) is/],
-    ['KBF roster', (a) => { a.kbfAuditsV2.auditorRegistry = [OTHER]; }, /^kbf\.auditorRegistry\(\) is/],
+    ['KBF auditor registry', (a) => { a.kbfAuditsV2.auditorRegistry = [OTHER]; }, /^kbf\.auditorRegistry\(\) is/],
     ['KBF registry', (a) => { a.kbfAuditsV2.verificationRegistry = [OTHER]; }, /^kbf\.verificationRegistry\(\) is/],
     ['KBF rewards', (a) => { a.kbfAuditsV2.rewards = [OTHER]; }, /^kbf\.rewards\(\) is/],
     ['registry slot', (a) => { a.verificationRegistry.moduleSlotPlusOne = [0]; }, /in no verification registry slot/],
-    ['rewards listing', (a) => { a.verificationRewards.auditConfig = [[false, false, 0, 0]]; }, /not listed on the rewards contract/],
   ])('refuses another %s', async (_name, change, expected) => {
     const answers = wired();
     change(answers);
@@ -151,26 +145,42 @@ describe('V2 client reads', () => {
     const answers = wired();
     Object.assign(answers.verificationRegistry, {
       policyActive: [true],
-      finalizedEpochBound: [9],
+      currentEpoch: [9],
       enabledSlotsMask: [1],
       agentMultipliers: [9_600, 9_500, true],
       settlementMultipliers: [9_600, 9_500],
       moduleSlot: [[ADDRESSES.kbfAuditsV2, true, 1, 2, 3, 4, false]],
     });
-    answers.verificationRewards.auditConfig = [[true, false, 100, 12]];
+    Object.assign(answers.verificationRewards, {
+      isAudit: [false],
+      rewardsStartEpoch: [VERIFICATION_REWARDS_OFF],
+      maxCreditsPerAuditorPerEpoch: [100],
+      epochBudget: [10_000n],
+      maxAuditorShareBpsAt: [2_000],
+      recipientCredits: [3n],
+      epochTotalCredits: [4n],
+      claimed: [true],
+      pendingAuditorReward: [2_000n, 5_500n],
+    });
     answers.kbfAuditsV2.serviceStatus = [[hash('aa'), 2, 7, 9, 1_000, 3]];
     const { suite } = stubbedSuite(answers);
     expect(await suite.registry.policyActive()).toBe(true);
-    expect(await suite.registry.finalizedEpochBound()).toBe(9n);
+    expect(await suite.registry.currentEpoch()).toBe(9n);
     expect(await suite.registry.enabledSlotsMask()).toBe(1);
     expect(await suite.registry.agentMultipliers(1)).toEqual({ sellerBps: 9_600, buyerBps: 9_500, anyFault: true });
     expect(await suite.registry.settlementMultipliers(1)).toEqual({ sellerBps: 9_600, buyerBps: 9_500 });
     expect(await suite.registry.moduleSlot(0)).toEqual({
       module: ADDRESSES.kbfAuditsV2, enabled: true, minSellerCapBps: 1, minBuyerCapBps: 2, maxSellerBonusBps: 3, maxBuyerBonusBps: 4, canRevokeBonuses: false,
     });
-    expect(await suite.rewards.auditConfig(ADDRESSES.kbfAuditsV2)).toEqual({
-      listed: true, allowed: false, maxCreditsPerAuditorPerEpoch: 100, rewardsStartEpoch: 12n,
-    });
+    expect(await suite.rewards.isAudit(ADDRESSES.kbfAuditsV2)).toBe(false);
+    expect(await suite.rewards.rewardsStartEpoch()).toBe(VERIFICATION_REWARDS_OFF);
+    expect(await suite.rewards.maxCreditsPerAuditorPerEpoch()).toBe(100);
+    expect(await suite.rewards.epochBudget(7)).toBe(10_000n);
+    expect(await suite.rewards.maxAuditorShareBpsAt(7)).toBe(2_000);
+    expect(await suite.rewards.recipientCredits(7, OTHER)).toBe(3n);
+    expect(await suite.rewards.epochTotalCredits(7)).toBe(4n);
+    expect(await suite.rewards.claimed(7, OTHER)).toBe(true);
+    expect(await suite.rewards.pendingAuditorReward(OTHER, 7)).toEqual({ reward: 2_000n, overflowToReserve: 5_500n });
     expect(await suite.kbf.serviceStatus(1, hash('01'))).toEqual({
       modelHash: hash('aa'), verdict: VERIFIER_VERDICT.DIFF, epoch: 7n, validUntilEpoch: 9n, updatedAt: 1_000n, diffChecks: 3,
     });
@@ -192,19 +202,15 @@ describe('V2 client writes', () => {
   const signer = Wallet.createRandom();
 
   it('encodes every owner, auditor and claim write against the contract ABI', async () => {
-    const { roster, registry, rewards, kbf } = new VerificationV2Suite({ ...RPC, addresses: ADDRESSES });
-    const rosterWrites = recordWrites(roster);
-    await roster.setAuditorRoles(signer, OTHER, AUDITOR_ROLE.KBF);
-    await roster.setAuditorPayout(signer, OTHER, GATE);
-    await roster.proposeAuditorPayout(signer, OTHER, GATE);
-    await roster.acceptAuditorPayout(signer, OTHER);
-    await roster.setAuditorProfile(signer, { name: 'Acme', iconUri: '', url: 'https://acme.example' });
-    await roster.clearAuditorProfile(signer, OTHER);
-    expect(rosterWrites).toEqual([
+    const { auditorRegistry, registry, rewards, kbf } = new VerificationV2Suite({ ...RPC, addresses: ADDRESSES });
+    const auditorRegistryWrites = recordWrites(auditorRegistry);
+    await auditorRegistry.setAuditorRoles(signer, OTHER, AUDITOR_ROLE.KBF);
+    await auditorRegistry.setAuditorPayout(signer, OTHER, GATE);
+    await auditorRegistry.setAuditorProfile(signer, { name: 'Acme', iconUri: '', url: 'https://acme.example' });
+    await auditorRegistry.clearAuditorProfile(signer, OTHER);
+    expect(auditorRegistryWrites).toEqual([
       { name: 'setAuditorRoles', args: [OTHER, 1n] },
       { name: 'setAuditorPayout', args: [OTHER, GATE] },
-      { name: 'proposeAuditorPayout', args: [OTHER, GATE] },
-      { name: 'acceptAuditorPayout', args: [OTHER] },
       { name: 'setAuditorProfile', args: ['Acme', '', 'https://acme.example'] },
       { name: 'clearAuditorProfile', args: [OTHER] },
     ]);
@@ -213,13 +219,13 @@ describe('V2 client writes', () => {
     expect(registryWrites).toEqual([{ name: 'setPolicyActive', args: [true] }]);
     const rewardsWrites = recordWrites(rewards);
     await rewards.setAudit(signer, OTHER, false);
-    await rewards.claimAuditorReward(signer, OTHER, 3, GATE);
-    await rewards.claimAuditorRewardsBatch(signer, [{ audit: OTHER, epoch: 3 }, { audit: GATE, epoch: 4n }], IDENTITY);
+    await rewards.claimAuditorReward(signer, 3);
+    await rewards.claimAuditorRewardFor(signer, 4n, GATE);
     await rewards.settleEpochRemainder(signer, 3);
     expect(rewardsWrites).toEqual([
       { name: 'setAudit', args: [OTHER, false] },
-      { name: 'claimAuditorReward', args: [OTHER, 3n, GATE] },
-      { name: 'claimAuditorRewardsBatch', args: [[OTHER, GATE], [3n, 4n], IDENTITY] },
+      { name: 'claimAuditorReward', args: [3n] },
+      { name: 'claimAuditorRewardFor', args: [4n, GATE] },
       { name: 'settleEpochRemainder', args: [3n] },
     ]);
     const kbfWrites = recordWrites(kbf);
@@ -227,10 +233,10 @@ describe('V2 client writes', () => {
     expect(kbfWrites).toEqual([{ name: 'setAuditorRegistry', args: [OTHER] }]);
   });
 
-  it('refuses a profile the roster would reject before sending it', async () => {
-    const roster = new AuditorRosterClient({ ...RPC, contractAddress: ADDRESSES.auditorRoster });
-    const writes = recordWrites(roster);
-    await expect(roster.setAuditorProfile(signer, { name: '', iconUri: 'javascript:x', url: '' })).rejects.toThrow(/https/);
+  it('refuses a profile the auditor registry would reject before sending it', async () => {
+    const auditorRegistry = new AuditorRegistryClient({ ...RPC, contractAddress: ADDRESSES.auditorRegistry });
+    const writes = recordWrites(auditorRegistry);
+    await expect(auditorRegistry.setAuditorProfile(signer, { name: '', iconUri: 'javascript:x', url: '' })).rejects.toThrow(/https/);
     expect(writes).toEqual([]);
   });
 
@@ -324,7 +330,7 @@ describe('shared verification helpers', () => {
     expect(() => validateAuditorProfile({ name: '', iconUri: '', url: `https://${'a'.repeat(250)}` })).toThrow(/longer than 256/);
   });
 
-  it('refuses the profile characters the roster refuses', () => {
+  it('refuses the profile characters the auditor registry refuses', () => {
     // Every printable ASCII character the contract's `isSafeChar` accepts.
     const safe = Array.from({ length: 0x7e - 0x20 }, (_, i) => String.fromCharCode(0x21 + i)).filter((c) => !'"\'<>\\`'.includes(c)).join('');
     for (let i = 0; i < safe.length; i += 60) {

@@ -13,9 +13,9 @@ import { IVerificationModule, VerificationEffects } from "../interfaces/IVerific
 /// @notice The hub of every verification method. It holds no verdicts: each method is an
 ///         `IVerificationModule` in one of 16 slots and owns its verdicts. This contract combines
 ///         their effects within per-slot guardrails into seller and buyer multipliers, applies them to
-///         settlements as a points modifier, and runs the audit window every module and the rewards
-///         contract share. Verdicts act only on settlements from the moment they land: points already
-///         recorded and rewards already earned never change.
+///         settlements as a points modifier, and gives modules the shared epoch clock. Verdicts act only
+///         on settlements from the moment they land: points already recorded and rewards already earned
+///         never change.
 ///
 ///         Points: registered on `AntseedPointsPolicyRegistry`, `points` scales each settlement's
 ///         seller and buyer points by the agent's multipliers. It starts off (`policyActive`, shadow
@@ -30,10 +30,8 @@ import { IVerificationModule, VerificationEffects } from "../interfaces/IVerific
 ///         bonus off. The seller gets `sellerCap * (1 + sellerBonus)` and the buyer
 ///         `buyerCap * (1 + buyerBonus)`, never more than the seller.
 ///
-///         Audit window: by default (no grace) epoch `e` is audited only during `e` and is final
-///         (`claimableAt`) from the first second of `e + 1`, after which no module records anything
-///         about it. `graceSeconds` keeps `e` open for audits for that long into `e + 1` and holds its
-///         finality back until the window closes. Raising it never reopens a final epoch.
+///         Epochs: audits only ever target `currentEpoch()`. An epoch closes the second the next one
+///         starts; no module records anything about it after that.
 contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPointsModifier, Ownable2Step {
     uint256 public constant BPS = 10_000;
     uint8 public constant MAX_MODULES = 16;
@@ -97,18 +95,12 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPo
     /// @notice Maps sellers to agent ids.
     IAntseedSellerPools public immutable sellerPools;
 
-    /// @notice Every epoch below this stays final, whatever `graceSeconds` becomes.
-    /// @dev Declared before the packed slot below so `_pendingOwner` never shares it.
-    uint256 public highestFinalizedEpochPlusOne;
-
     // One storage slot: every setting the settlement path reads.
     bool public override policyActive;
     /// @dev Bit `i` is set while slot `i` holds an enabled module.
     uint16 private _enabledSlotsMask;
     uint16 public maxTotalBonusBps = 10_000;
     uint32 public moduleCallGasLimit = 50_000;
-    /// @notice How long into epoch `e + 1` audits of `e` may still land (0 to `epochDuration`).
-    uint32 public override graceSeconds;
 
     ModuleSlot[16] private _slots;
     mapping(address module => uint8 slotPlusOne) public moduleSlotPlusOne;
@@ -116,10 +108,8 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPo
     event PolicyActiveSet(bool active);
     event MaxTotalBonusBpsSet(uint16 maxTotalBonusBps);
     event ModuleCallGasLimitSet(uint32 gasLimit);
-    event GraceSecondsSet(uint32 graceSeconds);
     event ModuleConfigured(uint8 indexed slotIdx, address indexed module, ModuleSlot slot);
     event ModuleRemoved(uint8 indexed slotIdx, address indexed module);
-    event FinalizedEpochFloorSet(uint256 highestFinalizedEpochPlusOne);
 
     error InvalidAddress();
     error InvalidValue();
@@ -159,15 +149,6 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPo
         _checkModuleGasBudget(_enabledSlotsMask, gasLimit);
         moduleCallGasLimit = gasLimit;
         emit ModuleCallGasLimitSet(gasLimit);
-    }
-
-    /// @notice The audit window into the next epoch, 0 to `epochDuration` seconds. Raising it never
-    ///         reopens an epoch that is already final.
-    function setGraceSeconds(uint32 seconds_) external onlyOwner {
-        if (seconds_ > epochDuration) revert InvalidValue();
-        _raiseFinalizedFloor();
-        graceSeconds = seconds_;
-        emit GraceSecondsSet(seconds_);
     }
 
     /// @notice Puts `module` in slot `slotIdx` with `guardrails`. A module holds at most one slot.
@@ -279,46 +260,8 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPo
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //                        AUDIT WINDOW
-    // ═══════════════════════════════════════════════════════════════════
-
-    /// @inheritdoc IAntseedVerificationRegistry
-    function claimableAt(uint256 epoch) public view override returns (bool) {
-        return epoch < finalizedEpochBound();
-    }
-
-    /// @inheritdoc IAntseedVerificationRegistry
-    /// @dev The previous epoch stays open while its audit window runs; never below the recorded floor.
-    function finalizedEpochBound() public view override returns (uint256) {
-        uint256 nowEpoch = currentEpoch();
-        uint256 grace = graceSeconds;
-        uint256 bound =
-            grace != 0 && nowEpoch != 0 && block.timestamp < epochStartTime(nowEpoch) + grace ? nowEpoch - 1 : nowEpoch;
-        uint256 floor = highestFinalizedEpochPlusOne;
-        return floor > bound ? floor : bound;
-    }
-
-    /// @inheritdoc IAntseedVerificationRegistry
-    function isAuditWindowOpen(uint256 auditedEpoch) external view override returns (bool) {
-        uint256 nowEpoch = currentEpoch();
-        if (auditedEpoch == nowEpoch) return true;
-        uint256 grace = graceSeconds;
-        return grace != 0 && nowEpoch != 0 && auditedEpoch == nowEpoch - 1
-            && block.timestamp < epochStartTime(nowEpoch) + grace && !claimableAt(auditedEpoch);
-    }
-
-    // ═══════════════════════════════════════════════════════════════════
     //                        INTERNAL
     // ═══════════════════════════════════════════════════════════════════
-
-    /// @dev Records what is final now, so a longer window never reopens it.
-    function _raiseFinalizedFloor() private {
-        uint256 bound = finalizedEpochBound();
-        if (bound > highestFinalizedEpochPlusOne) {
-            highestFinalizedEpochPlusOne = bound;
-            emit FinalizedEpochFloorSet(bound);
-        }
-    }
 
     function _usedSlot(uint8 slotIdx) private view returns (ModuleSlot storage slot) {
         if (slotIdx >= MAX_MODULES) revert InvalidSlot();

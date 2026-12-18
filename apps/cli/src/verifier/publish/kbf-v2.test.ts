@@ -25,7 +25,7 @@ function fakeSuite(input: {
   const reportFor = (reporter: string) => (reporter === (input.reportedBy ?? payout) ? input.reported : undefined)
   const suite = {
     registry: { currentEpoch: async () => input.epoch ?? 12n },
-    roster: { canActAt: async () => input.canAct ?? true, payoutOfAt: async () => payout },
+    auditorRegistry: { canActAt: async () => input.canAct ?? true, payoutOfAt: async () => payout },
     agentOwners: async (ids: readonly bigint[]) => ids.map(() => input.owner ?? SELLER_OWNER),
     kbf: {
       reportRound: async () => 0n,
@@ -134,7 +134,7 @@ test('v2-status names the test behind each check bit', () => {
   assert.deepEqual(describeModelChecks(), ['bit 0: the questions (kbf)', 'bit 1: the randomness check (flips)'])
 })
 
-test('an auditor the roster gives no payout address reports as itself', async () => {
+test('an auditor the auditor registry gives no payout address reports as itself', async () => {
   const reported = { verdict: VERIFIER_VERDICT.SAME, checks: 0 }
   const prepared = await prepareKbfV2({ suite: fakeSuite({ payout: ZeroAddress, reportedBy: SELF, reported }).suite, self: SELF, audit: auditOf([same('7')]) })
   assert.deepEqual(prepared.dropped.map((row) => row.code), ['already-on-chain'])

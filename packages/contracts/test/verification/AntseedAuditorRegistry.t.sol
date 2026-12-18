@@ -2,18 +2,19 @@
 pragma solidity ^0.8.24;
 
 import { Test } from "forge-std/Test.sol";
+import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
 
 import { IAntseedAuditorRegistry } from "../../interfaces/IAntseedAuditorRegistry.sol";
-import { AntseedAuditorRoster } from "../../verification/AntseedAuditorRoster.sol";
+import { AntseedAuditorRegistry } from "../../verification/AntseedAuditorRegistry.sol";
 import { VerificationLib } from "../../verification/lib/VerificationLib.sol";
 import { MockVerificationEmissionsGate } from "../mocks/MockVerificationEmissionsGate.sol";
 
-/// @notice The owner's auditor roster on its own: roles, the list, payouts and profiles.
-contract AntseedAuditorRosterTest is Test {
+/// @notice The owner's auditor registry on its own: roles, the list, payouts and profiles.
+contract AntseedAuditorRegistryTest is Test {
     uint256 private constant EPOCH = 10;
 
     MockVerificationEmissionsGate private gate;
-    AntseedAuditorRoster private registry;
+    AntseedAuditorRegistry private registry;
     uint32 private kbf;
     uint32 private billing;
     uint32 private witness;
@@ -24,7 +25,7 @@ contract AntseedAuditorRosterTest is Test {
     function setUp() public {
         gate = new MockVerificationEmissionsGate();
         gate.setCurrentEpoch(EPOCH);
-        registry = new AntseedAuditorRoster(address(gate), address(this));
+        registry = new AntseedAuditorRegistry(address(gate), address(this));
         kbf = registry.ROLE_KBF();
         billing = registry.ROLE_BILLING();
         witness = registry.ROLE_STATE_WITNESS();
@@ -43,12 +44,12 @@ contract AntseedAuditorRosterTest is Test {
     }
 
     function test_constructorRejectsNonContract() public {
-        vm.expectRevert(AntseedAuditorRoster.InvalidAddress.selector);
-        new AntseedAuditorRoster(address(0x1234), address(this));
+        vm.expectRevert(AntseedAuditorRegistry.InvalidAddress.selector);
+        new AntseedAuditorRegistry(address(0x1234), address(this));
     }
 
     /// @dev Roles apply at once and in every epoch: the epoch argument is the seam for a later
-    ///      roster that checkpoints them.
+    ///      auditor registry that checkpoints them.
     function test_roles_applyAtOnceInEveryEpoch() public {
         vm.expectEmit(true, false, false, true, address(registry));
         emit IAntseedAuditorRegistry.AuditorRolesSet(auditor, kbf | billing, 0);
@@ -99,7 +100,7 @@ contract AntseedAuditorRosterTest is Test {
     }
 
     function test_roles_onlyOwnerAndNoZeroAddress() public {
-        vm.expectRevert(AntseedAuditorRoster.InvalidAddress.selector);
+        vm.expectRevert(AntseedAuditorRegistry.InvalidAddress.selector);
         registry.setAuditorRoles(address(0), kbf);
         vm.prank(address(0xBAD));
         vm.expectRevert();
@@ -143,7 +144,7 @@ contract AntseedAuditorRosterTest is Test {
         for (uint256 i; i < max; ++i) {
             registry.setAuditorRoles(address(uint160(0x10000 + i)), kbf);
         }
-        vm.expectRevert(AntseedAuditorRoster.TooManyAuditors.selector);
+        vm.expectRevert(AntseedAuditorRegistry.TooManyAuditors.selector);
         registry.setAuditorRoles(auditor, kbf);
         registry.setAuditorRoles(address(uint160(0x10000)), billing);
         registry.setAuditorRoles(address(uint160(0x10001)), 0);
@@ -151,25 +152,25 @@ contract AntseedAuditorRosterTest is Test {
         assertEq(registry.auditorCount(), max, "a freed slot takes a new auditor");
     }
 
-    function test_rosterAndActors() public {
+    function test_auditorsAtAndActors() public {
         registry.setAuditorRoles(auditor, kbf | billing);
         registry.setAuditorRoles(other, billing);
         registry.setAuditorRoles(address(0xA0D3), witness);
 
-        address[] memory roster = registry.rosterAt(EPOCH, billing);
-        assertEq(roster.length, 2);
-        assertEq(roster[0], auditor);
-        assertEq(roster[1], other);
-        roster = registry.rosterAt(EPOCH, kbf | billing);
-        assertEq(roster.length, 1);
-        assertEq(roster[0], auditor);
-        assertEq(registry.rosterAt(EPOCH, 0).length, 0);
+        address[] memory auditors = registry.auditorsAt(EPOCH, billing);
+        assertEq(auditors.length, 2);
+        assertEq(auditors[0], auditor);
+        assertEq(auditors[1], other);
+        auditors = registry.auditorsAt(EPOCH, kbf | billing);
+        assertEq(auditors.length, 1);
+        assertEq(auditors[0], auditor);
+        assertEq(registry.auditorsAt(EPOCH, 0).length, 0);
 
         registry.setAuditorRoles(auditor, kbf);
         address[] memory actors = registry.actorsAt(EPOCH, billing);
         assertEq(actors.length, 1);
         assertEq(actors[0], other);
-        assertEq(registry.rosterAt(EPOCH - 1, billing).length, 1, "every epoch reads the current roles");
+        assertEq(registry.auditorsAt(EPOCH - 1, billing).length, 1, "every epoch reads the current roles");
     }
 
     // ── payouts ──────────────────────────────────────────────────────
@@ -182,215 +183,69 @@ contract AntseedAuditorRosterTest is Test {
         assertEq(registry.payoutOfAt(other, type(uint256).max), other);
     }
 
-    function _propose(address from, address payout) private {
-        vm.prank(from);
-        registry.proposeAuditorPayout(auditor, payout);
-    }
-
-    function _accept(address from) private {
-        vm.prank(from);
-        registry.acceptAuditorPayout(auditor);
-    }
-
-    /// @dev An accepted payout takes effect from the next epoch on (never mid-epoch) and is controlled by
-    ///      the latest configured payout address or the owner.
-    function test_payout_nextEpochActivationAndControllerLock() public {
+    /// @dev Only the owner routes a payout. For an auditor that held a role it takes effect from the next
+    ///      epoch on (never mid-epoch), and a later write in the same epoch replaces it.
+    function test_payout_onlyOwnerAndNextEpochActivation() public {
         address cold = address(0xC01D);
         address cold2 = address(0xC02D);
-        address attacker = address(0xBAD);
 
-        vm.expectRevert(AntseedAuditorRoster.InvalidAddress.selector);
+        vm.expectRevert(AntseedAuditorRegistry.InvalidAddress.selector);
         registry.setAuditorPayout(address(0), cold);
-        vm.expectRevert(AntseedAuditorRoster.InvalidAddress.selector);
+        vm.expectRevert(AntseedAuditorRegistry.InvalidAddress.selector);
         registry.setAuditorPayout(auditor, address(0));
 
-        // An unlisted address cannot change its own payout; the owner may pre-configure it.
-        vm.startPrank(auditor);
-        vm.expectRevert(AntseedAuditorRoster.NotAuthorized.selector);
-        registry.setAuditorPayout(auditor, auditor);
-        vm.expectRevert(AntseedAuditorRoster.NotAuthorized.selector);
-        registry.proposeAuditorPayout(auditor, cold);
-        vm.stopPrank();
-
         registry.setAuditorRoles(auditor, kbf);
-        vm.startPrank(attacker);
-        vm.expectRevert(AntseedAuditorRoster.NotAuthorized.selector);
-        registry.setAuditorPayout(auditor, attacker);
-        vm.expectRevert(AntseedAuditorRoster.NotAuthorized.selector);
-        registry.setAuditorPayout(auditor, auditor);
-        vm.expectRevert(AntseedAuditorRoster.NotAuthorized.selector);
-        registry.proposeAuditorPayout(auditor, attacker);
-        vm.stopPrank();
+        address[3] memory callers = [auditor, cold, address(0xBAD)];
+        for (uint256 i; i < callers.length; ++i) {
+            vm.prank(callers[i]);
+            vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, callers[i]));
+            registry.setAuditorPayout(auditor, callers[i]);
+        }
 
-        // The auditor routes future rewards to its cold wallet starting at EPOCH + 1.
-        _propose(auditor, cold);
         vm.expectEmit(true, true, false, true, address(registry));
-        emit AntseedAuditorRoster.AuditorPayoutSet(auditor, cold, EPOCH + 1);
-        _accept(cold);
+        emit AntseedAuditorRegistry.AuditorPayoutSet(auditor, cold, EPOCH + 1);
+        registry.setAuditorPayout(auditor, cold);
         assertEq(registry.payoutOf(auditor), auditor, "running epoch unchanged");
         assertEq(registry.payoutOfAt(auditor, EPOCH), auditor);
         assertEq(registry.payoutOfAt(auditor, EPOCH + 1), cold);
         assertEq(registry.payoutOfAt(auditor, type(uint256).max), cold);
 
-        // Once a cold wallet is configured, even while pending for EPOCH + 1, the hot key cannot
-        // hijack payouts anymore.
-        vm.startPrank(auditor);
-        vm.expectRevert(AntseedAuditorRoster.NotAuthorized.selector);
-        registry.setAuditorPayout(auditor, auditor);
-        vm.expectRevert(AntseedAuditorRoster.NotAuthorized.selector);
-        registry.proposeAuditorPayout(auditor, attacker);
-        vm.stopPrank();
-
-        // Moving into EPOCH + 1 activates `cold`; reads about EPOCH (grace) still return `auditor`.
-        gate.setCurrentEpoch(EPOCH + 1);
-        assertEq(registry.payoutOf(auditor), cold);
+        registry.setAuditorPayout(auditor, cold2);
         assertEq(registry.payoutOfAt(auditor, EPOCH), auditor);
-        assertEq(registry.payoutOfAt(auditor, EPOCH + 1), cold);
+        assertEq(registry.payoutOfAt(auditor, EPOCH + 1), cold2, "later write in the same epoch wins");
 
-        // The cold wallet may rotate payouts even after the hot key loses its roles.
-        registry.setAuditorRoles(auditor, 0);
-        _propose(cold, cold2);
-        _accept(cold2);
-        assertEq(registry.payoutOfAt(auditor, EPOCH + 1), cold, "running epoch still unchanged");
-        assertEq(registry.payoutOfAt(auditor, EPOCH + 2), cold2);
-
-        // The owner can always override (e.g. recovery or pre-onboarding).
-        registry.setAuditorPayout(auditor, auditor);
-        assertEq(registry.payoutOfAt(auditor, EPOCH + 2), auditor, "later write in the same epoch wins");
-    }
-
-    /// @dev Two auditors that share a payout are one reporter with one credit cap, so an auditor that could
-    ///      name another's payout on its own would overwrite its votes and use up its credits.
-    function test_payout_rogueAuditorCannotAliasAnHonestPayout() public {
-        address honestPayout = address(0x600D);
-        registry.setAuditorPayout(other, honestPayout);
-        registry.setAuditorRoles(other, kbf);
-        registry.setAuditorRoles(auditor, kbf);
-
-        vm.prank(auditor);
-        vm.expectRevert(AntseedAuditorRoster.NotAuthorized.selector);
-        registry.setAuditorPayout(auditor, honestPayout);
-
-        vm.expectEmit(true, true, false, true, address(registry));
-        emit AntseedAuditorRoster.AuditorPayoutProposed(auditor, honestPayout);
-        _propose(auditor, honestPayout);
-        assertEq(registry.pendingAuditorPayout(auditor), honestPayout);
-        // Neither the proposer nor anyone else accepts for the honest payout, nor does time.
-        address[3] memory callers = [auditor, other, address(this)];
-        for (uint256 i; i < callers.length; ++i) {
-            vm.prank(callers[i]);
-            vm.expectRevert(AntseedAuditorRoster.NotAuthorized.selector);
-            registry.acceptAuditorPayout(auditor);
-        }
+        // Moving into EPOCH + 1 activates it; reads about EPOCH still return `auditor`.
         gate.setCurrentEpoch(EPOCH + 1);
-        assertEq(registry.payoutOf(auditor), auditor);
-        assertEq(registry.payoutOfAt(auditor, EPOCH + 2), auditor);
-        assertEq(registry.payoutOf(other), honestPayout);
-    }
-
-    function test_payout_consentFlowRotatesAndResets() public {
-        address coldA = address(0xC01A);
-        address coldB = address(0xC01B);
-        registry.setAuditorRoles(auditor, kbf);
-        _propose(auditor, coldA);
-        _accept(coldA);
-        assertEq(registry.pendingAuditorPayout(auditor), address(0), "used once");
-        vm.prank(coldA);
-        vm.expectRevert(AntseedAuditorRoster.NotAuthorized.selector);
-        registry.acceptAuditorPayout(auditor);
+        assertEq(registry.payoutOf(auditor), cold2);
         assertEq(registry.payoutOfAt(auditor, EPOCH), auditor);
-        assertEq(registry.payoutOfAt(auditor, EPOCH + 1), coldA);
 
-        gate.setCurrentEpoch(EPOCH + 1);
-        vm.prank(coldA);
-        vm.expectRevert(AntseedAuditorRoster.NotAuthorized.selector);
-        registry.setAuditorPayout(auditor, coldB);
-        _propose(coldA, coldB);
-        assertEq(registry.payoutOfAt(auditor, EPOCH + 2), coldA, "not before it accepts");
-        _accept(coldB);
-        assertEq(registry.payoutOfAt(auditor, EPOCH + 1), coldA);
-        assertEq(registry.payoutOfAt(auditor, EPOCH + 2), coldB);
-
-        // Back to the auditor takes one step, from the controller only, and drops a pending proposal.
-        gate.setCurrentEpoch(EPOCH + 2);
-        _propose(coldB, coldA);
-        vm.prank(coldA);
-        vm.expectRevert(AntseedAuditorRoster.NotAuthorized.selector);
-        registry.setAuditorPayout(auditor, auditor);
-        vm.prank(coldB);
-        registry.setAuditorPayout(auditor, auditor);
-        assertEq(registry.pendingAuditorPayout(auditor), address(0));
-        assertEq(registry.payoutOfAt(auditor, EPOCH + 2), coldB);
-        assertEq(registry.payoutOfAt(auditor, EPOCH + 3), auditor);
-        _propose(auditor, coldA);
-        assertEq(registry.pendingAuditorPayout(auditor), coldA, "the auditor controls it again");
-    }
-
-    function test_payout_proposalCancelledReplacedOrClearedByTheOwner() public {
-        address cold = address(0xC01D);
-        registry.setAuditorRoles(auditor, kbf);
-        vm.expectRevert(AntseedAuditorRoster.InvalidAddress.selector);
-        registry.proposeAuditorPayout(address(0), cold);
-        vm.expectRevert(AntseedAuditorRoster.InvalidAddress.selector);
-        registry.acceptAuditorPayout(address(0));
-
-        _propose(auditor, cold);
-        vm.expectEmit(true, true, false, true, address(registry));
-        emit AntseedAuditorRoster.AuditorPayoutProposed(auditor, address(0));
-        _propose(auditor, address(0));
-        vm.prank(cold);
-        vm.expectRevert(AntseedAuditorRoster.NotAuthorized.selector);
-        registry.acceptAuditorPayout(auditor);
-        vm.prank(address(0));
-        vm.expectRevert(AntseedAuditorRoster.NotAuthorized.selector);
-        registry.acceptAuditorPayout(auditor);
-
-        _propose(auditor, address(0xC02D));
-        _propose(auditor, cold);
-        vm.prank(address(0xC02D));
-        vm.expectRevert(AntseedAuditorRoster.NotAuthorized.selector);
-        registry.acceptAuditorPayout(auditor);
-
-        registry.setAuditorPayout(auditor, address(0xC03D));
-        assertEq(registry.pendingAuditorPayout(auditor), address(0));
-        vm.prank(cold);
-        vm.expectRevert(AntseedAuditorRoster.NotAuthorized.selector);
-        registry.acceptAuditorPayout(auditor);
-        assertEq(registry.payoutOfAt(auditor, EPOCH + 1), address(0xC03D));
-
-        // The owner may also propose, and the address still has to accept.
-        registry.proposeAuditorPayout(auditor, cold);
-        assertEq(registry.payoutOfAt(auditor, EPOCH + 1), address(0xC03D));
-        _accept(cold);
-        assertEq(registry.payoutOfAt(auditor, EPOCH + 1), cold);
-    }
-
-    function test_payout_revokedFreshAuditorsProposalCannotBeAccepted() public {
-        address cold = address(0xC01D);
-        registry.setAuditorRoles(auditor, kbf);
-        _propose(auditor, cold);
+        // The owner still routes it after the auditor's roles are gone.
         registry.setAuditorRoles(auditor, 0);
-        vm.prank(cold);
-        vm.expectRevert(AntseedAuditorRoster.NotAuthorized.selector);
-        registry.acceptAuditorPayout(auditor);
-        assertEq(registry.payoutOfAt(auditor, EPOCH + 1), auditor);
+        registry.setAuditorPayout(auditor, cold);
+        assertEq(registry.payoutOfAt(auditor, EPOCH + 1), cold2, "running epoch still unchanged");
+        assertEq(registry.payoutOfAt(auditor, EPOCH + 2), cold);
     }
 
-    /// @dev Before an auditor's first role on this roster no epoch can have read its payout, so the owner's
-    ///      setting applies at once: a roster swapped in mid-epoch keeps every payout.
+    /// @dev Before an auditor's first role on this auditor registry no epoch can have read its payout, so the
+    ///      owner's setting applies at once: an auditor registry swapped in mid-epoch keeps every payout.
     function test_payout_ownerPreOnboardingAppliesAtOnce() public {
         address cold = address(0xC01D);
         vm.expectEmit(true, true, false, true, address(registry));
-        emit AntseedAuditorRoster.AuditorPayoutSet(auditor, address(0xC02D), 0);
+        emit AntseedAuditorRegistry.AuditorPayoutSet(auditor, address(0xC02D), 0);
         registry.setAuditorPayout(auditor, address(0xC02D));
+        vm.expectEmit(true, true, false, true, address(registry));
+        emit AntseedAuditorRegistry.AuditorPayoutSet(auditor, cold, 0);
         registry.setAuditorPayout(auditor, cold);
         registry.setAuditorPayout(other, cold);
         registry.setAuditorRoles(auditor, kbf);
         registry.setAuditorRoles(other, kbf);
         assertEq(registry.payoutOf(auditor), cold);
         assertEq(registry.payoutOf(other), cold);
-        assertEq(registry.payoutOfAt(auditor, EPOCH - 1), cold, "the grace epoch too");
+        assertEq(registry.payoutOfAt(auditor, 0), cold, "from epoch 0");
+        assertEq(registry.payoutOfAt(auditor, EPOCH - 1), cold, "an earlier epoch too");
 
+        vm.expectEmit(true, true, false, true, address(registry));
+        emit AntseedAuditorRegistry.AuditorPayoutSet(auditor, auditor, EPOCH + 1);
         registry.setAuditorPayout(auditor, auditor);
         assertEq(registry.payoutOf(auditor), cold, "with a role: from the next epoch");
         assertEq(registry.payoutOfAt(auditor, EPOCH + 1), auditor);
@@ -402,30 +257,20 @@ contract AntseedAuditorRosterTest is Test {
         address cold = address(0xC01D);
         registry.setAuditorRoles(auditor, kbf);
         registry.setAuditorRoles(auditor, 0);
+        vm.expectEmit(true, true, false, true, address(registry));
+        emit AntseedAuditorRegistry.AuditorPayoutSet(auditor, cold, EPOCH + 1);
         registry.setAuditorPayout(auditor, cold);
+        assertEq(registry.payoutOfAt(auditor, 0), auditor);
         assertEq(registry.payoutOfAt(auditor, EPOCH - 1), auditor);
         assertEq(registry.payoutOf(auditor), auditor);
         assertEq(registry.payoutOfAt(auditor, EPOCH + 1), cold);
-    }
-
-    /// @dev A cold wallet set up before the first role may already move the payout itself. Its change sits at
-    ///      a later epoch, and the owner can still override it.
-    function test_payout_ownerOverridesAChangeMadeBeforeTheFirstRole() public {
-        address cold = address(0xC01D);
-        registry.setAuditorPayout(auditor, cold);
-        vm.prank(cold);
-        registry.setAuditorPayout(auditor, auditor);
-        assertEq(registry.payoutOf(auditor), cold);
-        registry.setAuditorPayout(auditor, address(0xC02D));
-        assertEq(registry.payoutOf(auditor), cold);
-        assertEq(registry.payoutOfAt(auditor, EPOCH + 1), address(0xC02D));
     }
 
     // ── profiles ─────────────────────────────────────────────────────
 
     function test_profile_setByAuditorWithARole() public {
         vm.prank(auditor);
-        vm.expectRevert(AntseedAuditorRoster.NotAuthorized.selector);
+        vm.expectRevert(AntseedAuditorRegistry.NotAuthorized.selector);
         registry.setAuditorProfile("Example Auditor", "", "");
 
         registry.setAuditorRoles(auditor, kbf);
@@ -442,16 +287,16 @@ contract AntseedAuditorRosterTest is Test {
 
         registry.setAuditorRoles(auditor, 0);
         vm.prank(auditor);
-        vm.expectRevert(AntseedAuditorRoster.NotAuthorized.selector);
+        vm.expectRevert(AntseedAuditorRegistry.NotAuthorized.selector);
         registry.setAuditorProfile("Example Auditor", "", "");
     }
 
     function test_profile_validation() public {
         registry.setAuditorRoles(auditor, kbf);
         vm.startPrank(auditor);
-        vm.expectRevert(AntseedAuditorRoster.InvalidProfile.selector);
+        vm.expectRevert(AntseedAuditorRegistry.InvalidProfile.selector);
         registry.setAuditorProfile(string(new bytes(65)), "", "");
-        vm.expectRevert(AntseedAuditorRoster.InvalidProfile.selector);
+        vm.expectRevert(AntseedAuditorRegistry.InvalidProfile.selector);
         registry.setAuditorProfile("line\nbreak", "", "");
         // Markup and anything outside printable ASCII (hidden, right-to-left, look-alike).
         string[5] memory names = [
@@ -462,7 +307,7 @@ contract AntseedAuditorRosterTest is Test {
             string(hex"45c3a97861")
         ];
         for (uint256 i; i < names.length; ++i) {
-            vm.expectRevert(AntseedAuditorRoster.InvalidProfile.selector);
+            vm.expectRevert(AntseedAuditorRegistry.InvalidProfile.selector);
             registry.setAuditorProfile(names[i], "", "");
         }
         vm.expectRevert(VerificationLib.InvalidUri.selector);

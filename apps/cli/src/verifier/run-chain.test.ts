@@ -28,8 +28,8 @@ function fakeSuite(input: {
     addresses: { kbfAuditsV2: '0x' + '0a'.repeat(20) },
     firstBlockAtOrAfter: async () => (input.firstBlock === undefined ? 5n : input.firstBlock),
     registry: { latestBlockNumber: async () => 20n },
-    roster: {
-      rosterAt: async (_epoch: bigint, role: number) => { assert.equal(role, AUDITOR_ROLE.KBF); return roster },
+    auditorRegistry: {
+      auditorsAt: async (_epoch: bigint, role: number) => { assert.equal(role, AUDITOR_ROLE.KBF); return roster },
       canActAt: async (auditor: string) => roster.includes(getAddress(auditor)),
       payoutOfAt: async (auditor: string) => input.payouts?.get(getAddress(auditor)) ?? auditor,
     },

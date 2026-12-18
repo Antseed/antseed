@@ -7,8 +7,8 @@ import { normalized } from './utils.js'
 /**
  * Never a third opinion: in one epoch a seller's service is judged by its model's assigned auditor
  * and, when that verdict is a DIFF, by one confirmer. Nobody else reports on it. The contract does not
- * enforce this (any approved auditor may report on any seller, and with `diffReplacementReports` at 2
- * two later SAMEs clear a DIFF two auditors agreed on), so the CLI does: a returning auditor whose
+ * enforce this (any approved auditor may report on any seller, and with `diffReplacementReports` at 1
+ * one later SAME clears a DIFF two auditors agreed on), so the CLI does: a returning auditor whose
  * model a stand-in already audited, a second stand-in, a manual `verifier run <model>` on someone
  * else's model, or a confirmation that another auditor settled while this run was going, are all left
  * out here. An UNDETERMINED is no opinion (it moves a confirmation on, see `pending-confirmations.ts`),

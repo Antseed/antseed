@@ -2,7 +2,7 @@
 pragma solidity ^0.8.24;
 
 import { IVerificationModule } from "../../../interfaces/IVerificationModule.sol";
-import { AntseedAuditorRoster } from "../../../verification/AntseedAuditorRoster.sol";
+import { AntseedAuditorRegistry } from "../../../verification/AntseedAuditorRegistry.sol";
 import { AntseedVerificationRegistry } from "../../../verification/AntseedVerificationRegistry.sol";
 import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
 import { AntseedKbfAuditsV2, ModelCheckCodes } from "../../../verification/modules/AntseedKbfAuditsV2.sol";
@@ -54,8 +54,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         );
         _registerModule(KBF_SLOT, address(kbf));
         rewards.setAudit(address(kbf), true);
-        rewards.setAuditShareBps(address(kbf), 4_000);
-        _startRewards(address(kbf));
+        _startRewards();
 
         roleKbf = registry.ROLE_KBF();
         _addAuditor(auditorA, roleKbf);
@@ -122,7 +121,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
     }
 
     function _credits(address auditor) private view returns (uint256) {
-        return rewards.recipientCredits(address(kbf), EPOCH, registry.payoutOf(auditor));
+        return rewards.recipientCredits(EPOCH, registry.payoutOf(auditor));
     }
 
     function _key() private view returns (bytes32) {
@@ -148,9 +147,8 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
     }
 
-    /// @dev Matches old KBF: only the current epoch is accepted, regardless of registry graceSeconds.
+    /// @dev Matches old KBF: only the current epoch is accepted.
     function test_admission_currentEpochOnly() public {
-        verificationRegistry.setGraceSeconds(1 days);
         pools.setPower(agentId, EPOCH - 1, 1e18);
         vm.startPrank(auditorA);
         vm.expectRevert(AntseedKbfAuditsV2.EpochChanged.selector);
@@ -278,14 +276,14 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(uint8(_verdict()), 0, "one DIFF is not enough");
         assertEq(uint8(kbf.reportOf(_key(), coldA)), uint8(DIFF), "keyed by payout, not auditor key");
         assertEq(uint8(kbf.reportOf(_key(), auditorA)), 0);
-        assertEq(rewards.recipientCredits(address(kbf), EPOCH, coldA), 1, "routine credit only");
+        assertEq(rewards.recipientCredits(EPOCH, coldA), 1, "routine credit only");
 
         _report(auditorB, DIFF);
         assertEq(uint8(_verdict()), uint8(DIFF));
-        assertEq(rewards.recipientCredits(address(kbf), EPOCH, coldA), 1, "no DIFF confirmation bonus");
-        assertEq(rewards.recipientCredits(address(kbf), EPOCH, coldB), 1, "each auditor earns its own routine credit");
-        assertEq(rewards.recipientCredits(address(kbf), EPOCH, auditorA), 0);
-        assertEq(rewards.recipientCredits(address(kbf), EPOCH, auditorB), 0);
+        assertEq(rewards.recipientCredits(EPOCH, coldA), 1, "no DIFF confirmation bonus");
+        assertEq(rewards.recipientCredits(EPOCH, coldB), 1, "each auditor earns its own routine credit");
+        assertEq(rewards.recipientCredits(EPOCH, auditorA), 0);
+        assertEq(rewards.recipientCredits(EPOCH, auditorB), 0);
     }
 
     function test_diff_sameAuditorRepeatDoesNotConfirmAlone() public {
@@ -309,7 +307,8 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         _report(auditorC, DIFF);
         assertEq(uint8(_verdict()), uint8(DIFF), "another payout confirms it");
 
-        // Nor do they clear it: two SAMEs from one payout are one report.
+        // Nor do they clear it where clearing takes two reporters: two SAMEs from one payout are one report.
+        kbf.setDiffReplacementReports(2);
         _report(auditorA, SAME);
         _report(auditorB, SAME);
         assertEq(uint8(_verdict()), uint8(DIFF));
@@ -329,11 +328,11 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(kbf.checkReports(_key(), ModelCheckCodes.CHECK_RANDOMNESS), 1);
     }
 
-    /// @dev Two keys the owner maps to one cold wallet on a fresh roster are one reporter from the moment the
-    ///      roster is swapped in, in the middle of an epoch.
-    function test_sharedPayout_onAFreshRosterCountsOnceMidEpoch() public {
+    /// @dev Two keys the owner maps to one cold wallet on a fresh auditor registry are one reporter from the moment the
+    ///      auditor registry is swapped in, in the middle of an epoch.
+    function test_sharedPayout_onAFreshAuditorRegistryCountsOnceMidEpoch() public {
         address cold = address(0xC01D);
-        AntseedAuditorRoster next = new AntseedAuditorRoster(address(gate), address(this));
+        AntseedAuditorRegistry next = new AntseedAuditorRegistry(address(gate), address(this));
         next.setAuditorPayout(auditorA, cold);
         next.setAuditorPayout(auditorB, cold);
         next.setAuditorRoles(auditorA, roleKbf);
@@ -346,18 +345,17 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(kbf.reportCount(_key(), DIFF), 1, "one reporter in the current epoch");
         assertEq(uint8(kbf.reportOf(_key(), cold)), uint8(DIFF));
         assertEq(uint8(_verdict()), uint8(NONE));
-        assertEq(rewards.recipientCredits(address(kbf), EPOCH, cold), 1, "and one credit");
+        assertEq(rewards.recipientCredits(EPOCH, cold), 1, "and one credit");
         _report(auditorC, DIFF);
         assertEq(uint8(_verdict()), uint8(DIFF));
     }
 
-    /// @dev Without the honest payout's consent a rogue auditor neither replaces its votes nor uses its credits.
+    /// @dev Only the owner routes payouts, so a rogue auditor cannot alias an honest payout: it neither
+    ///      replaces its votes nor uses its credits.
     function test_rogueAuditorCannotVoteAsAnHonestPayout() public {
         vm.prank(auditorB);
-        vm.expectRevert(AntseedAuditorRoster.NotAuthorized.selector);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, auditorB));
         registry.setAuditorPayout(auditorB, auditorA);
-        vm.prank(auditorB);
-        registry.proposeAuditorPayout(auditorB, auditorA);
         _enterEpoch(EPOCH + 1, 0);
         pools.setPower(agentId, EPOCH + 1, 1e18);
 
@@ -366,8 +364,8 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         bytes32 key = kbf.reportKey(EPOCH + 1, agentId, SERVICE_A, MODEL_A, kbf.reportRound(agentId, SERVICE_A));
         assertEq(uint8(kbf.reportOf(key, auditorA)), uint8(DIFF), "the honest vote stands");
         assertEq(uint8(kbf.reportOf(key, auditorB)), uint8(SAME));
-        assertEq(rewards.recipientCredits(address(kbf), EPOCH + 1, auditorA), 1);
-        assertEq(rewards.recipientCredits(address(kbf), EPOCH + 1, auditorB), 1);
+        assertEq(rewards.recipientCredits(EPOCH + 1, auditorA), 1);
+        assertEq(rewards.recipientCredits(EPOCH + 1, auditorB), 1);
     }
 
     /// @dev Revoking one of two keys behind one payout drops its waiting vote with the round; the other key
@@ -378,7 +376,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         _payoutNow(auditorB, operator);
         _report(auditorA, DIFF);
         bytes32 oldKey = _key();
-        assertEq(rewards.recipientCredits(address(kbf), EPOCH, operator), 1);
+        assertEq(rewards.recipientCredits(EPOCH, operator), 1);
 
         uint256 nonce = registry.revocationNonce();
         registry.setAuditorRoles(auditorA, 0);
@@ -395,40 +393,47 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(uint8(kbf.reportOf(oldKey, operator)), uint8(DIFF));
         assertEq(uint8(_verdict()), uint8(DIFF), "the surviving key is the second reporter");
         assertEq(kbf.creditedAudits(EPOCH, operator, MODEL_A), 1);
-        assertEq(rewards.recipientCredits(address(kbf), EPOCH, operator), 1, "the cap is shared with the revoked key");
+        assertEq(rewards.recipientCredits(EPOCH, operator), 1, "the cap is shared with the revoked key");
         _submit(auditorB, MODEL_B, _one(agentId, SERVICE_B, SAME));
-        assertEq(rewards.recipientCredits(address(kbf), EPOCH, operator), 2, "another model");
+        assertEq(rewards.recipientCredits(EPOCH, operator), 2, "another model");
     }
 
-    /// @dev A roster that names no payout never makes all its auditors one reporter at address 0.
+    /// @dev An auditor registry that names no payout never makes all its auditors one reporter at address 0.
     function test_zeroPayoutFallsBackToTheAuditor() public {
         _payoutNow(auditorA, address(0));
         _payoutNow(auditorB, address(0));
         _report(auditorA, DIFF);
         _report(auditorB, DIFF);
         assertEq(uint8(_verdict()), uint8(DIFF), "two reporters");
-        assertEq(rewards.recipientCredits(address(kbf), EPOCH, auditorA), 1);
-        assertEq(rewards.recipientCredits(address(kbf), EPOCH, auditorB), 1);
+        assertEq(rewards.recipientCredits(EPOCH, auditorA), 1);
+        assertEq(rewards.recipientCredits(EPOCH, auditorB), 1);
     }
 
-    /// @dev `diffReplacementReports` defaults to 2 so a single rogue auditor cannot erase a live DIFF.
-    function test_diffReplacementReports_defaultsToTwoAndConfigurable() public {
-        assertEq(kbf.diffReplacementReports(), 2);
+    /// @dev `diffReplacementReports` defaults to 1, as in V1: one SAME replaces a live DIFF. The owner can
+    ///      raise it, and UNDETERMINED never clears a live DIFF at either setting.
+    function test_diffReplacementReports_defaultsToOneAndConfigurable() public {
+        assertEq(kbf.diffReplacementReports(), 1);
         _report(auditorA, DIFF);
         _report(auditorB, DIFF);
         assertEq(uint8(_verdict()), uint8(DIFF));
+        _report(auditorC, UNDETERMINED);
+        _report(auditorD, UNDETERMINED);
+        assertEq(uint8(_verdict()), uint8(DIFF), "UNDETERMINED never clears a live DIFF");
 
         _report(auditorC, SAME);
-        assertEq(uint8(_verdict()), uint8(DIFF), "one SAME cannot replace a live DIFF by default");
+        assertEq(uint8(_verdict()), uint8(SAME), "one SAME replaces a live DIFF by default");
+
+        kbf.setDiffReplacementReports(2);
+        _report(auditorA, DIFF);
+        _report(auditorB, DIFF);
+        assertEq(uint8(_verdict()), uint8(DIFF));
+        _report(auditorC, UNDETERMINED);
+        _report(auditorD, UNDETERMINED);
+        assertEq(uint8(_verdict()), uint8(DIFF), "UNDETERMINED never clears a live DIFF");
+        _report(auditorC, SAME);
+        assertEq(uint8(_verdict()), uint8(DIFF), "one SAME is not enough once the owner raises it");
         _report(auditorD, SAME);
         assertEq(uint8(_verdict()), uint8(SAME), "two SAME reports replace a live DIFF");
-
-        kbf.setDiffReplacementReports(1);
-        _report(auditorA, DIFF);
-        _report(auditorB, DIFF);
-        assertEq(uint8(_verdict()), uint8(DIFF));
-        _report(auditorC, SAME);
-        assertEq(uint8(_verdict()), uint8(SAME), "owner can still configure replacement threshold");
     }
 
     function test_round_suspensionDropsWaitingReports() public {
@@ -528,11 +533,11 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         _payoutNow(auditorB, operator);
         _report(auditorA, SAME);
         _submit(auditorB, MODEL_A, _one(agentId2, SERVICE_B, SAME));
-        assertEq(rewards.recipientCredits(address(kbf), EPOCH, operator), 1, "one credit per model and payout");
+        assertEq(rewards.recipientCredits(EPOCH, operator), 1, "one credit per model and payout");
         assertEq(kbf.creditedAudits(EPOCH, operator, MODEL_A), 1);
         assertEq(kbf.creditedAudits(EPOCH, auditorA, MODEL_A), 0, "counted on the payout, not the key");
         _submit(auditorB, MODEL_B, _one(agentId2, SERVICE_B, SAME));
-        assertEq(rewards.recipientCredits(address(kbf), EPOCH, operator), 2, "another model");
+        assertEq(rewards.recipientCredits(EPOCH, operator), 2, "another model");
     }
 
     function test_credits_perModelOverrideAndDefault() public {
@@ -597,7 +602,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(kbf.requiredReports(SAME), 1);
         assertEq(kbf.requiredReports(DIFF), 2);
         assertEq(kbf.requiredReports(UNDETERMINED), 2);
-        assertEq(kbf.diffReplacementReports(), 2);
+        assertEq(kbf.diffReplacementReports(), 1);
         assertEq(kbf.validityEpochs(), 2);
         assertEq(kbf.creditsPerAudit(), 1);
         assertEq(kbf.maxCreditsPerModelPerEpoch(), 1);
@@ -659,7 +664,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
 
     function test_constructorRejectsGateMismatch() public {
         MockVerificationEmissionsGate otherGate = new MockVerificationEmissionsGate();
-        AntseedAuditorRoster otherRegistry = new AntseedAuditorRoster(address(otherGate), address(this));
+        AntseedAuditorRegistry otherRegistry = new AntseedAuditorRegistry(address(otherGate), address(this));
         vm.expectRevert(AntseedVerificationModuleBase.GateMismatch.selector);
         new AntseedKbfAuditsV2(
             address(otherRegistry),
@@ -671,18 +676,18 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         );
     }
 
-    // ── auditor roster swap ──────────────────────────────────────────
+    // ── auditor registry swap ────────────────────────────────────────
 
     function test_setAuditorRegistry_validation() public {
         address before = address(kbf.auditorRegistry());
-        AntseedAuditorRoster next = new AntseedAuditorRoster(address(gate), address(this));
+        AntseedAuditorRegistry next = new AntseedAuditorRegistry(address(gate), address(this));
         vm.prank(auditorA);
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, auditorA));
         kbf.setAuditorRegistry(address(next));
         vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
         kbf.setAuditorRegistry(address(0x1234));
-        AntseedAuditorRoster otherGate =
-            new AntseedAuditorRoster(address(new MockVerificationEmissionsGate()), address(this));
+        AntseedAuditorRegistry otherGate =
+            new AntseedAuditorRegistry(address(new MockVerificationEmissionsGate()), address(this));
         vm.expectRevert(AntseedVerificationModuleBase.GateMismatch.selector);
         kbf.setAuditorRegistry(address(otherGate));
         assertEq(address(kbf.auditorRegistry()), before);
@@ -693,7 +698,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(address(kbf.auditorRegistry()), address(next));
     }
 
-    /// @dev Every V2 contract answers `emissionsGate()`. Stored as the roster, a sibling without
+    /// @dev Every V2 contract answers `emissionsGate()`. Stored as the auditor registry, a sibling without
     ///      `revocationNonce()` would block submissions and every later swap.
     function test_setAuditorRegistry_rejectsSiblingContracts() public {
         address[3] memory siblings = [address(verificationRegistry), address(rewards), address(kbf)];
@@ -704,7 +709,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         }
         _report(auditorA, SAME);
         assertEq(uint8(_verdict()), uint8(SAME), "submissions still work");
-        address next = address(new AntseedAuditorRoster(address(gate), address(this)));
+        address next = address(new AntseedAuditorRegistry(address(gate), address(this)));
         kbf.setAuditorRegistry(next);
         assertEq(address(kbf.auditorRegistry()), next, "and so does a swap");
     }
@@ -743,7 +748,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         );
     }
 
-    /// @dev The report round only ever grows, through swaps to a fresh roster, back to the first one,
+    /// @dev The report round only ever grows, through swaps to a fresh auditor registry, back to the first one,
     ///      and to the same one again, so no report made before a swap counts after it.
     function test_setAuditorRegistry_roundOnlyGrowsAndDropsOldReports() public {
         registry.setAuditorRoles(auditorD, 0);
@@ -752,14 +757,14 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         _report(auditorA, DIFF);
         uint256 round = kbf.reportRound(agentId, SERVICE_A);
 
-        AntseedAuditorRoster next = new AntseedAuditorRoster(address(gate), address(this));
+        AntseedAuditorRegistry next = new AntseedAuditorRegistry(address(gate), address(this));
         next.setAuditorRoles(auditorB, roleKbf);
-        assertEq(next.revocationNonce(), 0, "a lower nonce than the old roster");
+        assertEq(next.revocationNonce(), 0, "a lower nonce than the old auditor registry");
         kbf.setAuditorRegistry(address(next));
         uint256 swapped = kbf.reportRound(agentId, SERVICE_A);
         assertGt(swapped, round);
         _report(auditorB, DIFF);
-        assertEq(uint8(_verdict()), uint8(NONE), "the old roster's report no longer counts");
+        assertEq(uint8(_verdict()), uint8(NONE), "the old auditor registry's report no longer counts");
 
         vm.prank(auditorA);
         vm.expectRevert(AntseedKbfAuditsV2.NotAuditor.selector);
@@ -771,17 +776,17 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         _report(auditorB, DIFF);
         assertEq(uint8(_verdict()), uint8(NONE), "neither side's earlier report counts");
         kbf.setAuditorRegistry(address(registry));
-        assertGt(kbf.reportRound(agentId, SERVICE_A), back, "re-setting the same roster also moves it");
+        assertGt(kbf.reportRound(agentId, SERVICE_A), back, "re-setting the same auditor registry also moves it");
         _report(auditorA, DIFF);
         _report(auditorB, DIFF);
         assertEq(uint8(_verdict()), uint8(DIFF));
     }
 
-    /// @dev Live verdicts outlive a roster swap.
+    /// @dev Live verdicts outlive an auditor registry swap.
     function test_setAuditorRegistry_keepsLiveVerdicts() public {
         _report(auditorA, DIFF);
         _report(auditorB, DIFF);
-        kbf.setAuditorRegistry(address(new AntseedAuditorRoster(address(gate), address(this))));
+        kbf.setAuditorRegistry(address(new AntseedAuditorRegistry(address(gate), address(this))));
         assertEq(uint8(_verdict()), uint8(DIFF));
         assertEq(_effect().sellerCapBps, BPS - 400);
     }
@@ -790,16 +795,17 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
 
     function test_endToEnd_claimAfterHoldback() public {
         _enterEpoch(EPOCH - 1, 0);
-        rewards.setMaxAuditorShareBps(address(kbf), 10_000);
+        rewards.setMaxAuditorShareBps(10_000);
         _enterEpoch(EPOCH, 0);
         _report(auditorA, DIFF);
         _report(auditorB, DIFF);
         gate.setBudget(address(rewards), EPOCH, 10_000e18);
         gate.setEmissionsReserve(address(0x5E5E));
-        _enterEpoch(EPOCH + 3, 0);
-        // 1 of 2 credits each of a 4,000 budget.
-        assertEq(rewards.claimAuditorReward(address(kbf), EPOCH, auditorA), 2_000e18);
-        assertEq(rewards.claimAuditorReward(address(kbf), EPOCH, auditorB), 2_000e18);
+        _enterEpoch(EPOCH + 1, 0);
+        // 1 of 2 credits each of a 10,000 budget, claimable the epoch after.
+        vm.prank(auditorA);
+        assertEq(rewards.claimAuditorReward(EPOCH), 5_000e18);
+        assertEq(rewards.claimAuditorRewardFor(EPOCH, auditorB), 5_000e18);
     }
 
     // ── module effects ───────────────────────────────────────────────
@@ -847,6 +853,42 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         e = _effect();
         assertEq(e.sellerCapBps, 0, "saturates at zero");
         assertEq(e.buyerCapBps, BPS / 2, "buyers take half the penalty");
+    }
+
+    /// @dev Live SAMEs and DIFFs apply together: the SAME bonus, the DIFF cap and the fault flag. The
+    ///      registry honours the flag only when KBF's slot may revoke bonuses.
+    function test_effect_sameBonusAndDiffCapApplyTogether() public {
+        _submit(auditorA, MODEL_A, _one(agentId, SERVICE_B, SAME));
+        _report(auditorA, DIFF);
+        _report(auditorB, DIFF);
+        (uint32 same, uint32 diff) = kbf.modelStatus(agentId);
+        assertEq(same, 1);
+        assertEq(diff, 1);
+        IVerificationModule.Effect memory e = _effect();
+        assertEq(e.sellerCapBps, BPS - 400);
+        assertEq(e.buyerCapBps, BPS - 400);
+        assertEq(e.sellerBonusBps, 200, "the SAME bonus stays in the effect");
+        assertEq(e.buyerBonusBps, 200);
+        assertEq(e.flags, 1, "fault");
+
+        assertEq(_settledBps(), BPS - 400, "a slot that may revoke bonuses drops KBF's own too");
+        AntseedVerificationRegistry.ModuleGuardrails memory g = _openGuardrails();
+        g.canRevokeBonuses = false;
+        verificationRegistry.setModule(KBF_SLOT, address(kbf), g);
+        assertEq(_settledBps(), ((BPS - 400) * (BPS + 200)) / BPS, "otherwise cap and bonus both apply");
+    }
+
+    /// @dev A zero bonus parameter leaves only the DIFF cap.
+    function test_effect_diffWithZeroBonusCarriesNoBonus() public {
+        kbf.setEffectParams(0, 5_000, 400, 10_000);
+        _submit(auditorA, MODEL_A, _one(agentId, SERVICE_B, SAME));
+        _report(auditorA, DIFF);
+        _report(auditorB, DIFF);
+        IVerificationModule.Effect memory e = _effect();
+        assertEq(e.sellerCapBps, BPS - 400);
+        assertEq(e.sellerBonusBps, 0);
+        assertEq(e.buyerBonusBps, 0);
+        assertEq(e.flags, 1);
     }
 
     function test_effect_expiresWithVerdicts() public {
@@ -967,10 +1009,8 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         (, uint32 diffs) = kbf.modelStatus(agentId);
         assertEq(diffs, 1, "still one faulted service");
 
-        // Two SAMEs replace the live DIFF and clear its checks (default diffReplacementReports == 2).
+        // One SAME replaces the live DIFF and clears its checks (default diffReplacementReports == 1).
         _report(auditorA, SAME);
-        assertEq(uint8(_verdict()), uint8(DIFF), "1 SAME does not clear DIFF");
-        _report(auditorB, SAME);
         assertEq(uint8(_verdict()), uint8(SAME));
         assertEq(kbf.serviceStatus(agentId, SERVICE_A).diffChecks, 0);
     }
@@ -1006,6 +1046,8 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
     // ── rounds and allowlist ─────────────────────────────────────────
 
     function test_crossEpochDiffExtensionAndNewChecksRotateRound() public {
+        // Clearing a DIFF takes two SAMEs here, so a stale SAME could otherwise complete the pair.
+        kbf.setDiffReplacementReports(2);
         // Confirm DIFF(QUESTIONS) in EPOCH.
         _reportChecks(auditorA, QUESTIONS);
         _reportChecks(auditorB, QUESTIONS);
@@ -1080,9 +1122,8 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         _report(auditorB, UNDETERMINED);
         assertEq(uint8(_verdict()), uint8(DIFF), "next-epoch UNDETERMINED cannot clear live DIFF");
 
-        // Positive proof (2 SAME reports) DOES clear the DIFF.
+        // Positive proof (one SAME, the default diffReplacementReports) DOES clear the DIFF.
         _report(auditorC, SAME);
-        _report(auditorD, SAME);
         assertEq(uint8(_verdict()), uint8(SAME));
         assertEq(_effect().sellerCapBps, BPS);
 
