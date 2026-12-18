@@ -126,6 +126,12 @@ export interface RequestExecutionOptions {
 
 export interface BuyerRequestHandlerConfig {
   requestTimeoutMs?: number;
+  /**
+   * Maximum retained response-body bytes per representation for non-video streamed responses
+   * (applied to the plaintext body and, for sealed worker streams, separately to the wire body
+   * kept for ResponseAuth). Finalizing a multi-slab stream allocates the contiguous output buffer
+   * while releasing slabs. Default: 16 MiB. Finite values below 1 clamp to 1 byte.
+   */
   maxStreamBufferBytes?: number;
   maxStreamDurationMs?: number;
   responseAuthTimeoutMs?: number;
@@ -410,14 +416,14 @@ export class BuyerRequestHandler {
 
     const executeRequest = (): Promise<SerializedHttpResponse> => new Promise<SerializedHttpResponse>((resolve, reject) => {
       const session = sealed;
-      // The worker session a sealed SSE stream is opened with; null for any other stream.
-      let streamSession: SealedWorkerRequest | null = null;
+      // The worker session and wire buffer a sealed SSE stream is opened with; null for any other stream.
+      let sealedStream: { session: SealedWorkerRequest; wire: BoundedChunkBuffer } | null = null;
       let streamEndHold: WorkerStreamEndHold | null = null;
       const timeoutMs = this._config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
       const configuredMaxBuffer = this._config.maxStreamBufferBytes;
       const maxStreamBufferBytes =
-        configuredMaxBuffer !== undefined && Number.isFinite(configuredMaxBuffer) && configuredMaxBuffer >= 1
-          ? Math.floor(configuredMaxBuffer)
+        configuredMaxBuffer !== undefined && Number.isFinite(configuredMaxBuffer)
+          ? Math.max(1, Math.floor(configuredMaxBuffer))
           : DEFAULT_MAX_STREAM_BUFFER_BYTES;
       const maxStreamDurationMs = Math.max(1, this._config.maxStreamDurationMs ?? DEFAULT_MAX_STREAM_DURATION_MS);
       const streamInitialResponseTimeoutMs = callbacks ? Math.max(timeoutMs, 90_000) : timeoutMs;
@@ -429,10 +435,11 @@ export class BuyerRequestHandler {
       let streamStartResponse: SerializedHttpResponse | null = null;
       let forwardStreamToCallbacks = false;
       const streamBuffer = new BoundedChunkBuffer(maxStreamBufferBytes);
-      const rawBuffer = session ? new BoundedChunkBuffer(maxStreamBufferBytes) : null;
+      const tryAppendStreamChunk = (buffer: BoundedChunkBuffer, data: Uint8Array): boolean =>
+        startBodyBytes + buffer.byteLength + data.length <= maxStreamBufferBytes && buffer.tryAppend(data);
       const releaseBuffers = (): void => {
         streamBuffer.clear();
-        rawBuffer?.clear();
+        sealedStream?.wire.clear();
         streamStartResponse = null;
       };
       const isDownload = videoRoute?.action === 'retrieve' && req.headers[VIDEO_DOWNLOAD_STREAM_HEADER] === VIDEO_DOWNLOAD_STREAM_VERSION;
@@ -486,7 +493,7 @@ export class BuyerRequestHandler {
         // to cause, and counting it would pay a seller for answering nothing.
         const callerGaveUp = (abortSignal?.reason as { name?: unknown } | undefined)?.name === 'AbortError';
         if (requestSent && callerGaveUp && negotiator && !isFreeService) {
-          const partial = { ...(streamStartResponse ?? { requestId: req.requestId, statusCode: 200, headers: {} }), body: streamBuffer.toUint8Array() };
+          const partial = { ...(streamStartResponse ?? { requestId: req.requestId, statusCode: 200, headers: {} }), body: streamBuffer.takeUint8Array() };
           if (!isCoveredByFreeAllowance(partial)) negotiator.estimateCostFromPartialResponse(peer, req, partial, requestedService);
         }
         releaseBuffers();
@@ -625,8 +632,10 @@ export class BuyerRequestHandler {
             startBodyBytes = isDownload ? 0 : response.body.length;
             streamStartResponse = stripPeerControlledResponseHeaders(stripStreamingHeader(response));
             forwardStreamToCallbacks = response.statusCode < 400;
-            streamSession = nextStreamSession;
-            streamEndHold = streamSession && forwardStreamToCallbacks ? new WorkerStreamEndHold() : null;
+            sealedStream = nextStreamSession
+              ? { session: nextStreamSession, wire: new BoundedChunkBuffer(maxStreamBufferBytes) }
+              : null;
+            streamEndHold = sealedStream && forwardStreamToCallbacks ? new WorkerStreamEndHold() : null;
             debugLog(`[BuyerRequest] Stream started for ${req.requestId.slice(0, 8)}; idle-timeout=${streamIdleTimeoutMs}ms`);
             resetTimeout(streamIdleTimeoutMs);
             if (forwardStreamToCallbacks) {
@@ -681,35 +690,33 @@ export class BuyerRequestHandler {
             return;
           }
 
-          if (streamSession) {
+          if (sealedStream) {
             // The wire bytes are kept for the response receipt: bound them too, since events
             // the opener ignores add wire bytes without any plaintext.
-            if (startBodyBytes + rawBuffer!.byteLength + chunk.data.length > maxStreamBufferBytes || !rawBuffer!.tryAppend(chunk.data)) {
+            if (!tryAppendStreamChunk(sealedStream.wire, chunk.data)) {
               failStreamBufferLimit();
               return;
             }
             try {
-              chunk = { ...chunk, data: streamSession.pushStream(chunk.data, streamStartResponse!.statusCode) };
+              chunk = { ...chunk, data: sealedStream.session.pushStream(chunk.data, streamStartResponse!.statusCode) };
             } catch {
               mux.cancelProxyRequest(req.requestId);
               failSealedStream(`Worker stream for ${req.requestId} failed verification`);
               return;
             }
             // A sealed stream counts only if the worker's end marker verified and the billed usage is the worker's.
-            if (chunk.done && streamStartResponse!.statusCode < 400 && (!streamSession.verified || !streamSession.usageConsistent)) {
+            if (chunk.done && streamStartResponse!.statusCode < 400 && (!sealedStream.session.verified || !sealedStream.session.usageConsistent)) {
               failSealedStream(
-                `Worker stream for ${req.requestId} ${streamSession.verified ? 'billed usage that differs from its worker\'s' : 'ended without its end marker'}`,
+                `Worker stream for ${req.requestId} ${sealedStream.session.verified ? 'billed usage that differs from its worker\'s' : 'ended without its end marker'}`,
                 streamEndHold?.push(chunk.data),
               );
               return;
             }
           }
 
-          if (chunk.data.length > 0) {
-            if (startBodyBytes + streamBuffer.byteLength + chunk.data.length > maxStreamBufferBytes || !streamBuffer.tryAppend(chunk.data)) {
-              failStreamBufferLimit();
-              return;
-            }
+          if (chunk.data.length > 0 && !tryAppendStreamChunk(streamBuffer, chunk.data)) {
+            failStreamBufferLimit();
+            return;
           }
 
           if (forwardStreamToCallbacks) {
@@ -729,8 +736,8 @@ export class BuyerRequestHandler {
             return;
           }
 
-          const body = streamBuffer.toUint8Array();
-          const rawBody = streamSession ? rawBuffer!.toUint8Array() : undefined;
+          const body = streamBuffer.takeUint8Array();
+          const rawBody = sealedStream ? sealedStream.wire.takeUint8Array() : undefined;
           finish(
             { ...streamStartResponse, body },
             rawBody ? { ...streamStartResponse, body: rawBody } : undefined,

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
-import { createServer } from 'node:http'
+import { createServer, request as httpRequest } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -9649,4 +9649,155 @@ test('chat cache_control: an Anthropic request to an Anthropic seller passes as 
   // The spacing is not what a re-serialized body would have, so equal bytes mean no translation ran.
   const raw = JSON.stringify(cachedMessagesBody(), null, 1)
   assert.equal(await bytesSentToPeer(peer, raw, '/v1/messages'), raw)
+})
+
+test('mid-stream buyer-stream-limit aborts native HTTP streams instead of ending with a clean 200 EOF', async () => {
+  const peer = chatOnlySeller('b')
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  let releaseOverflow!: () => void
+  const overflowGate = new Promise<void>((resolve) => { releaseOverflow = resolve })
+  ;(proxy as any)._node.sendRequestStream = async (
+    _peer: PeerInfo,
+    request: SerializedHttpRequest,
+    callbacks: RequestStreamCallbacks,
+  ) => {
+    callbacks.onResponseStart?.(
+      { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() },
+      { streaming: true },
+    )
+    callbacks.onResponseChunk?.({
+      requestId: request.requestId,
+      data: Buffer.from('data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"partial"}}]}\n\n'),
+      done: false,
+    })
+    await overflowGate
+    throw buyerFault(`Stream ${request.requestId} exceeded max buffered size (128 bytes)`, 'buyer-stream-limit')
+  }
+
+  const serverErrors: Error[] = []
+  const server = createServer((req, res) => {
+    res.on('error', (err) => { serverErrors.push(err) })
+    void (proxy as any)._handleRequest(req, res)
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as AddressInfo).port
+
+  try {
+    const outcome = await new Promise<{
+      statusCode: number
+      body: string
+      endedCleanly: boolean
+      complete: boolean
+      failed: boolean
+    }>((resolve) => {
+      const req = httpRequest(
+        {
+          hostname: '127.0.0.1',
+          port,
+          path: '/v1/chat/completions',
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
+        },
+        (res) => {
+          let body = ''
+          let endedCleanly = false
+          let failed = false
+          let settled = false
+          const finish = () => {
+            if (settled) return
+            settled = true
+            resolve({
+              statusCode: res.statusCode ?? 0,
+              body,
+              endedCleanly,
+              complete: res.complete,
+              failed,
+            })
+          }
+          res.setEncoding('utf8')
+          res.on('data', (chunk: string) => {
+            body += chunk
+            // Wait until the client actually receives the partial SSE chunk before overflowing.
+            releaseOverflow()
+          })
+          res.on('end', () => {
+            endedCleanly = true
+            finish()
+          })
+          res.on('aborted', () => { failed = true })
+          res.on('error', () => {
+            failed = true
+            finish()
+          })
+          res.on('close', finish)
+        },
+      )
+      req.on('error', () => {
+        resolve({ statusCode: 0, body: '', endedCleanly: false, complete: false, failed: true })
+      })
+      req.end(JSON.stringify({ model: 'example-model', stream: true, messages: [{ role: 'user', content: 'hi' }] }))
+    })
+
+    assert.equal(outcome.statusCode, 200)
+    assert.match(outcome.body, /partial/)
+    assert.equal(outcome.endedCleanly, false, 'HTTP client must not receive a clean chunked EOF after buyer-stream-limit')
+    assert.equal(outcome.complete, false, 'HTTP response must be marked incomplete on abrupt stream termination')
+    assert.equal(outcome.failed, true, 'HTTP client must observe an aborted/error transfer')
+    assert.deepEqual(serverErrors, [], 'destroying the server response without an error argument must not emit server-side errors')
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
+
+test('mid-stream buyer-stream-limit emits a protocol-native error frame on translated streams instead of message_stop', async () => {
+  const peer = chatOnlySeller('d')
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  ;(proxy as any)._node.sendRequestStream = async (
+    _peer: PeerInfo,
+    request: SerializedHttpRequest,
+    callbacks: RequestStreamCallbacks,
+  ) => {
+    callbacks.onResponseStart?.(
+      { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() },
+      { streaming: true },
+    )
+    callbacks.onResponseChunk?.({
+      requestId: request.requestId,
+      data: Buffer.from('data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"example-model","choices":[{"index":0,"delta":{"role":"assistant","content":"partial"},"finish_reason":null}]}\n\n'),
+      done: false,
+    })
+    throw buyerFault(`Stream ${request.requestId} exceeded max buffered size (128 bytes)`, 'buyer-stream-limit')
+  }
+
+  const res = await invokeProxy(proxy, messagesRequest({ ...cachedMessagesBody(), stream: true }))
+  assert.equal(res.statusCode, 200)
+  assert.equal(res.destroyed, false)
+  assert.equal(res.writableEnded, true)
+  assert.match(res.body, /partial/)
+  assert.match(res.body, /event: error/)
+  assert.doesNotMatch(res.body, /event: message_stop/)
+
+  // If the adapter already ended cleanly before trailing bytes hit buyer-stream-limit, abort instead of res.end().
+  ;(proxy as any)._node.sendRequestStream = async (
+    _peer: PeerInfo,
+    request: SerializedHttpRequest,
+    callbacks: RequestStreamCallbacks,
+  ) => {
+    callbacks.onResponseStart?.(
+      { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() },
+      { streaming: true },
+    )
+    callbacks.onResponseChunk?.({
+      requestId: request.requestId,
+      data: Buffer.from(
+        'data: {"id":"chatcmpl-2","object":"chat.completion.chunk","model":"example-model","choices":[{"index":0,"delta":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}\n\n',
+      ),
+      done: false,
+    })
+    throw buyerFault(`Stream ${request.requestId} exceeded max buffered size (128 bytes)`, 'buyer-stream-limit')
+  }
+  const trailingOverflow = await invokeProxy(proxy, messagesRequest({ ...cachedMessagesBody(), stream: true }))
+  assert.equal(trailingOverflow.statusCode, 200)
+  assert.equal(trailingOverflow.destroyed, true)
+  assert.equal(trailingOverflow.writableEnded, false)
 })

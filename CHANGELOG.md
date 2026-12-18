@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Buyer (`@antseed/buyer-core`): enforce the `maxStreamBufferBytes` fail-closed memory cap across all non-video streamed responses (including streaming callback mode, start-frame bodies, and sealed-stream wire/plaintext buffers) while coalescing chunks into fixed-size slabs to bound per-chunk heap overhead.
+- Buyer (`@antseed/buyer-core`, `@antseed/cli`): enforce `maxStreamBufferBytes` fail-closed across all non-video streamed responses (including streaming callback mode, start-frame bodies, and separately on sealed-stream wire and plaintext representations), coalesce chunks into growing slabs with immediate slab release on finalization, and abort the client HTTP transfer on mid-stream buffer-limit failures when no protocol-native error frame is emitted.
 - Website: on a phone, the homepage hero again offers the Telegram guide into Antseed Desktop ("Get Antseed Desktop →"); computers keep the prompt for a coding agent.
 
 ## 2026-12-17 — CLI 0.1.283, Node 0.2.206

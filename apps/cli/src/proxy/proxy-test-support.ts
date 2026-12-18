@@ -53,10 +53,12 @@ export function makeProxyResponse(): {
   writableEnded: boolean
   /** Set with `writableEnded`: the reply reaches the client whole. */
   writableFinished: boolean
+  destroyed: boolean
   writeHead: (statusCode: number, headers: Record<string, string>) => unknown
   setHeader: (name: string, value: string) => unknown
   write: (chunk: string | Buffer | Uint8Array) => unknown
   end: (chunk?: string | Buffer | Uint8Array) => unknown
+  destroy: () => unknown
   once: () => unknown
   on: () => unknown
   getHeader: (name: string) => string | undefined
@@ -70,6 +72,7 @@ export function makeProxyResponse(): {
     headersSent: false,
     writableEnded: false,
     writableFinished: false,
+    destroyed: false,
     writeHead(statusCode: number, headers: Record<string, string>) {
       this.statusCode = statusCode
       this.headers = { ...pending, ...headers }
@@ -90,6 +93,10 @@ export function makeProxyResponse(): {
       }
       this.writableEnded = true
       this.writableFinished = true
+      return this
+    },
+    destroy() {
+      this.destroyed = true
       return this
     },
     once() {

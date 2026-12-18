@@ -6765,10 +6765,22 @@ export class BuyerProxy {
           // No final chunk came, so a translated stream has not ended in the client's protocol yet. The adapter
           // ends it: as cut off, unless the answer had already finished.
           const ending = streamResponseAdapter?.adaptChunk({ requestId: requestForPeer.requestId, data: new Uint8Array(0), done: true }) ?? []
-          for (const chunk of ending) {
-            writeToClient(chunk.data)
+          const endingHasBytes = ending.some((chunk) => chunk.data.length > 0)
+          const endingOutcome = streamResponseAdapter?.outcome?.() ?? null
+          if (faultCode === 'buyer-stream-limit' && (!endingHasBytes || (endingOutcome !== 'cut_off' && endingOutcome !== 'error'))) {
+            // Native streams (and adapters that did not emit a protocol-native error frame) have no
+            // in-band failure signal once HTTP 200 headers are sent: abort the HTTP transfer instead
+            // of terminating cleanly with a chunked EOF. Mark the trace before destroying so the
+            // synchronous/nextTick 'close' handler records a local interruption rather than a client cancel.
+            const trace = traceFor(res)
+            if (trace && trace.interrupted === null) trace.interrupted = 'buyer'
+            res.destroy()
+          } else {
+            for (const chunk of ending) {
+              writeToClient(chunk.data)
+            }
+            res.end()
           }
-          res.end()
         }
         // A transport fault after the adapter already delivered a terminal answer (`completed`,
         // `incomplete`, or `no_answer`) did not interrupt what the client received: skip

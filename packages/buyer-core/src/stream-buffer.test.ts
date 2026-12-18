@@ -55,6 +55,41 @@ describe('BoundedChunkBuffer', () => {
     expect([...out]).toEqual([10, 20, 30, 40, 50, 60, 70, 80]);
   });
 
+  it('takeUint8Array assembles empty, single-slab, and multi-slab data while releasing retained slabs', () => {
+    const empty = new BoundedChunkBuffer(16);
+    expect([...empty.takeUint8Array()]).toEqual([]);
+    expect(empty.byteLength).toBe(0);
+    expect(empty.slabCount).toBe(0);
+
+    const exactSingle = new BoundedChunkBuffer(4);
+    expect(exactSingle.tryAppend(new Uint8Array([9, 8, 7, 6]))).toBe(true);
+    expect([...exactSingle.takeUint8Array()]).toEqual([9, 8, 7, 6]);
+    expect(exactSingle.byteLength).toBe(0);
+    expect(exactSingle.slabCount).toBe(0);
+
+    const partialSingle = new BoundedChunkBuffer(64);
+    expect(partialSingle.tryAppend(new Uint8Array([1, 2, 3]))).toBe(true);
+    const partialOut = partialSingle.takeUint8Array();
+    expect(partialOut.buffer.byteLength).toBe(3);
+    expect([...partialOut]).toEqual([1, 2, 3]);
+    expect(partialSingle.slabCount).toBe(0);
+
+    const multi = new BoundedChunkBuffer(10_000);
+    const a = new Uint8Array(3_000).fill(1);
+    const b = new Uint8Array(5_000).fill(2);
+    expect(multi.tryAppend(a)).toBe(true);
+    expect(multi.tryAppend(b)).toBe(true);
+    expect(multi.slabCount).toBe(2);
+    const multiOut = multi.takeUint8Array();
+    expect(multiOut.length).toBe(8_000);
+    expect(multiOut[0]).toBe(1);
+    expect(multiOut[2_999]).toBe(1);
+    expect(multiOut[3_000]).toBe(2);
+    expect(multiOut[7_999]).toBe(2);
+    expect(multi.byteLength).toBe(0);
+    expect(multi.slabCount).toBe(0);
+  });
+
   it('clears retained slabs and resets byteLength', () => {
     const buf = new BoundedChunkBuffer(64);
     expect(buf.tryAppend(new Uint8Array([1, 2, 3]))).toBe(true);

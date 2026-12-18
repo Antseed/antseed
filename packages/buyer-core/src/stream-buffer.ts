@@ -2,7 +2,8 @@ const EMPTY = new Uint8Array(0);
 const INITIAL_SLAB_BYTES = 4 * 1024;
 const MAX_SLAB_BYTES = 64 * 1024;
 
-// Fail-closed stream accumulator coalescing chunks into fixed-size slabs capped at `maxBytes`.
+// Fail-closed stream accumulator coalescing chunks into slabs growing from 4 KiB up to 64 KiB
+// (or larger for a single oversized chunk), capped at `maxBytes`.
 export class BoundedChunkBuffer {
   readonly maxBytes: number;
   private slabs: Uint8Array[] = [];
@@ -32,25 +33,26 @@ export class BoundedChunkBuffer {
     if (this.totalBytes + chunk.length > this.maxBytes) return false;
 
     let offset = 0;
-    while (offset < chunk.length) {
-      let current = this.slabs.at(-1);
-      if (!current || this.tailUsed === current.length) {
-        const remainingBudget = this.maxBytes - this.totalBytes;
-        const needed = chunk.length - offset;
-        const size = Math.min(remainingBudget, Math.max(this.nextSlabBytes, needed));
-        current = new Uint8Array(size);
-        this.slabs.push(current);
-        this.tailUsed = 0;
-        if (this.nextSlabBytes < MAX_SLAB_BYTES) {
-          this.nextSlabBytes = Math.min(MAX_SLAB_BYTES, this.nextSlabBytes * 2);
-        }
-      }
-      const space = current.length - this.tailUsed;
-      const take = Math.min(space, chunk.length - offset);
-      current.set(chunk.subarray(offset, offset + take), this.tailUsed);
+    const current = this.slabs.at(-1);
+    if (current && this.tailUsed < current.length) {
+      const take = Math.min(current.length - this.tailUsed, chunk.length);
+      current.set(chunk.subarray(0, take), this.tailUsed);
       this.tailUsed += take;
       this.totalBytes += take;
-      offset += take;
+      offset = take;
+    }
+    if (offset < chunk.length) {
+      const needed = chunk.length - offset;
+      const remainingBudget = this.maxBytes - this.totalBytes;
+      const size = Math.min(remainingBudget, Math.max(this.nextSlabBytes, needed));
+      const slab = new Uint8Array(size);
+      slab.set(chunk.subarray(offset), 0);
+      this.slabs.push(slab);
+      this.tailUsed = needed;
+      this.totalBytes += needed;
+      if (this.nextSlabBytes < MAX_SLAB_BYTES) {
+        this.nextSlabBytes = Math.min(MAX_SLAB_BYTES, this.nextSlabBytes * 2);
+      }
     }
     return true;
   }
@@ -63,12 +65,39 @@ export class BoundedChunkBuffer {
     }
     const output = new Uint8Array(this.totalBytes);
     let offset = 0;
-    for (let i = 0; i < this.slabs.length; i++) {
+    const last = this.slabs.length - 1;
+    for (let i = 0; i <= last; i++) {
       const slab = this.slabs[i]!;
-      const slice = i === this.slabs.length - 1 ? slab.subarray(0, this.tailUsed) : slab;
+      const slice = i === last ? slab.subarray(0, this.tailUsed) : slab;
       output.set(slice, offset);
       offset += slice.length;
     }
+    return output;
+  }
+
+  /** Assembles the buffered bytes while releasing each slab slot immediately and resetting the buffer. */
+  takeUint8Array(): Uint8Array {
+    if (this.totalBytes === 0) {
+      this.clear();
+      return EMPTY;
+    }
+    if (this.slabs.length === 1) {
+      const only = this.slabs[0]!;
+      const result = this.tailUsed === only.length ? only : only.slice(0, this.tailUsed);
+      this.clear();
+      return result;
+    }
+    const output = new Uint8Array(this.totalBytes);
+    let offset = 0;
+    const last = this.slabs.length - 1;
+    for (let i = 0; i <= last; i++) {
+      const slab = this.slabs[i]!;
+      this.slabs[i] = EMPTY;
+      const slice = i === last ? slab.subarray(0, this.tailUsed) : slab;
+      output.set(slice, offset);
+      offset += slice.length;
+    }
+    this.clear();
     return output;
   }
 
