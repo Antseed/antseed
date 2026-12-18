@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { writeConfigPatch, writtenModelCapabilities, type ConfigPatchTarget, type WrittenModels } from '@antseed/connected-apps/config-patch';
+import { writeConfigPatchWithCapabilities, writtenModelCapabilities, type ConfigPatchTarget, type WrittenModels } from '@antseed/connected-apps/config-patch';
 import { createConfigChangeLog, runningAppNeedsRestart, type ConfigChangeLog } from './config-changes.js';
 
 const target = (overrides: Partial<ConfigPatchTarget> = {}): ConfigPatchTarget => ({
@@ -20,7 +20,7 @@ const target = (overrides: Partial<ConfigPatchTarget> = {}): ConfigPatchTarget =
  * default), has a selection, and states each model's window, reply limit and
  * image input, as OpenCode does.
  */
-const listed = (t: ConfigPatchTarget, modelIds = t.models.map((model) => model.id)): WrittenModels => {
+const listed = (t: ConfigPatchTarget, modelIds = t.models.map((model) => model.id)): Required<WrittenModels> => {
   const byId = new Map([...(t.unlistedModels ?? []), ...t.models].map((model) => [model.id, model]));
   return {
     modelIds,
@@ -126,7 +126,7 @@ test('a capability the app\'s config doesn\'t state changes nothing for it', () 
   const time = clock();
   const log = createConfigChangeLog(time.now);
   // T3 Code lists model ids only: its write states no window, reply limit or image input.
-  const idsOnly = (t: ConfigPatchTarget): WrittenModels => ({ ...listed(t), capabilities: {} });
+  const idsOnly = (t: ConfigPatchTarget): WrittenModels => ({ modelIds: t.models.map((model) => model.id), defaulted: [] });
   const small = { id: 'model-a', label: 'Model A', contextWindow: 128_000 };
   log.recordWrite('t3code', target({ models: [small] }), idsOnly(target({ models: [small] })));
   time.advance(1_000);
@@ -188,7 +188,7 @@ test('a low-trust seller coming or going changes an app\'s config only when it c
       baseURL: 'http://127.0.0.1:{buyerPort}/v1',
     };
     const model = (id: string) => ({ id, label: id });
-    const write = (log: ConfigChangeLog, t: ConfigPatchTarget) => log.recordWrite('opencode', t, writeConfigPatch(patch, t, undefined));
+    const write = (log: ConfigChangeLog, t: ConfigPatchTarget) => log.recordWrite('opencode', t, writeConfigPatchWithCapabilities(patch, t, undefined));
     const selectInApp = async (id: string) => {
       const config = JSON.parse(await readFile(configPath, 'utf8')) as Record<string, unknown>;
       await writeFile(configPath, JSON.stringify({ ...config, model: `antseed/${id}` }), 'utf8');
@@ -227,7 +227,7 @@ test('an app Antseed gave its default model needs no restart when the same targe
     };
     const time = clock();
     const log = createConfigChangeLog(time.now);
-    const write = (t: ConfigPatchTarget) => log.recordWrite('opencode', t, writeConfigPatch(patch, t, undefined));
+    const write = (t: ConfigPatchTarget) => log.recordWrite('opencode', t, writeConfigPatchWithCapabilities(patch, t, undefined));
     const needsRestart = (managed: { launchedAt: number }) =>
       runningAppNeedsRestart({ running: true }, managed, log.changedAt()['opencode'] ?? null);
 
