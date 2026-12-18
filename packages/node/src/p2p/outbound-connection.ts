@@ -1,5 +1,11 @@
 import net from "node:net";
-import { assertPublicDialAddress, type DialAddressLookup } from "../discovery/address-guard.js";
+import {
+  assertPublicDialAddress,
+  BlockedAddressError,
+  isBlockedHost,
+  type DialAddressLookup,
+} from "../discovery/address-guard.js";
+import { parsePublicAddress } from "../discovery/public-address.js";
 import type { ConnectionConfig } from "../types/connection.js";
 import { ConnectionState } from "../types/connection.js";
 import type { PeerId, PeerInfo } from "../types/peer.js";
@@ -12,16 +18,19 @@ export interface OutboundConnectionOptions {
 }
 
 export function parsePeerAddress(address: string): { host: string; port: number } {
+  const parsed = parsePublicAddress(address);
+  if (parsed) return parsed;
   const trimmed = address.trim();
-  const bracket = /^\[([^\]]+)\](?::(\d+))?$/.exec(trimmed);
+  const bracket = /^\[([^\]]+)\]$/.exec(trimmed);
   if (bracket) {
-    return { host: bracket[1]!, port: parseInt(bracket[2] ?? "6882", 10) };
+    return { host: bracket[1]!.trim(), port: 6882 };
   }
   if (net.isIP(trimmed) === 6) {
     return { host: trimmed, port: 6882 };
   }
+  const firstColon = trimmed.indexOf(":");
   const lastColon = trimmed.lastIndexOf(":");
-  if (lastColon > 0) {
+  if (firstColon > 0 && firstColon === lastColon) {
     const portText = trimmed.slice(lastColon + 1).trim();
     if (/^\d+$/.test(portText)) {
       return { host: trimmed.slice(0, lastColon).trim(), port: parseInt(portText, 10) };
@@ -70,12 +79,9 @@ export async function getOrOpenOutboundConnection(
   options?: OutboundConnectionOptions,
 ): Promise<PeerConnection> {
   const allowPrivate = options?.allowPrivateAddresses ?? false;
-  let parsedEndpoint: { host: string; port: number } | undefined;
-  if (peer.publicAddress) {
-    parsedEndpoint = parsePeerAddress(peer.publicAddress);
-    if (!allowPrivate) {
-      await assertPublicDialAddress(parsedEndpoint.host, options?.lookupFn);
-    }
+  const endpoint = peer.publicAddress ? parsePeerAddress(peer.publicAddress) : undefined;
+  if (endpoint && !allowPrivate && isBlockedHost(endpoint.host)) {
+    throw new BlockedAddressError(`Refusing to dial blocked address: ${endpoint.host}`);
   }
 
   const existing = connectionManager.getConnection(peer.peerId);
@@ -85,17 +91,17 @@ export async function getOrOpenOutboundConnection(
 
   // Only outbound connections have a registered endpoint; inbound ones are
   // not subject to pinned-peer routing.
-  if (existing && parsedEndpoint) {
+  if (existing && endpoint) {
     const currentEndpoint = connectionEndpoints.get(existing);
-    const { host: newHost, port: newPort } = parsedEndpoint;
-    if (currentEndpoint && (currentEndpoint.host !== newHost || currentEndpoint.port !== newPort)) {
-      debugLog(`[Node] Peer ${peer.peerId.slice(0, 12)}... endpoint changed from ${currentEndpoint.host}:${currentEndpoint.port} to ${newHost}:${newPort}, reconnecting`);
+    if (currentEndpoint && (currentEndpoint.host !== endpoint.host || currentEndpoint.port !== endpoint.port)) {
+      debugLog(`[Node] Peer ${peer.peerId.slice(0, 12)}... endpoint changed from ${currentEndpoint.host}:${currentEndpoint.port} to ${endpoint.host}:${endpoint.port}, reconnecting`);
       existing.close();
       peerCapabilities.set(peer.peerId, capabilities);
       endpointChanged = true;
     }
   }
 
+  // Reuse an already-open socket without re-querying DNS so transient DNS outages do not break live sessions.
   if (
     existing && !endpointChanged &&
     existing.state !== ConnectionState.Closed &&
@@ -109,9 +115,10 @@ export async function getOrOpenOutboundConnection(
     return existing;
   }
 
-  let endpoint: { host: string; port: number } | undefined;
-  if (parsedEndpoint) {
-    endpoint = parsedEndpoint;
+  if (endpoint) {
+    if (!allowPrivate && options?.lookupFn) {
+      await assertPublicDialAddress(endpoint.host, options.lookupFn);
+    }
     connectionManager.registerPeerEndpoint(peer.peerId, endpoint);
     debugLog(`[Node] Connecting to ${peer.peerId.slice(0, 12)}... at ${endpoint.host}:${endpoint.port}`);
   } else {

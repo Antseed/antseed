@@ -1,5 +1,4 @@
 import { EventEmitter } from "node:events";
-import net from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { IDENTITY_HISTORY_TTL_MS, IdentityHistoryCollector } from './reputation/identity-history.js';
@@ -113,7 +112,7 @@ import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from "./colony-poo
 import { ColonyPoolClient } from "./payments/evm/colony-pool-client.js";
 import { endedColonyPool, settleEndedChannelHeld } from "./colony-pool/held-release.js";
 import { formatRpcErrorForLog } from "./payments/rpc-error-log.js";
-import { parsePublicAddress } from "./discovery/public-address.js";
+import { formatPublicAddress, parsePublicAddress } from "./discovery/public-address.js";
 import { isBlockedHost } from "./discovery/address-guard.js";
 import { MAX_PEER_CAPABILITIES } from "./discovery/metadata-validator.js";
 import { sanitizePeerDisplayName } from "./discovery/display-name.js";
@@ -3354,7 +3353,7 @@ export class AntseedNode extends EventEmitter {
       const parsed = parsePublicAddress(metadataPublicAddress);
       if (parsed !== null) {
         if (allowPrivate || !isBlockedHost(parsed.host)) {
-          return metadataPublicAddress;
+          return formatPublicAddress(parsed.host, parsed.port);
         }
         debugWarn(`[Node] Ignoring blocked metadata publicAddress ${metadataPublicAddress} from ${result.host}:${result.port}`);
       }
@@ -3363,8 +3362,7 @@ export class AntseedNode extends EventEmitter {
       debugWarn(`[Node] Ignoring blocked DHT endpoint ${result.host}:${result.port}`);
       return undefined;
     }
-    const host = net.isIP(result.host) === 6 ? `[${result.host}]` : result.host;
-    return `${host}:${result.port}`;
+    return formatPublicAddress(result.host, result.port);
   }
 
   private _lookupResultToPeerInfo(result: LookupResult): PeerInfo {

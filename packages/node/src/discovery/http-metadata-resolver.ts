@@ -1,11 +1,11 @@
 import http from 'node:http';
-import type { LookupAddress } from 'node:dns';
 import net from 'node:net';
 import type { PeerEndpoint, MetadataResolver } from './metadata-resolver.js';
 import { METADATA_VERSION, METADATA_VERSION_HEADER, type PeerMetadata } from './peer-metadata.js';
 import {
   BlockedAddressError,
   createGuardedLookup,
+  createPermissiveLookup,
   isBlockedHost,
   type DialAddressLookup,
 } from './address-guard.js';
@@ -55,27 +55,6 @@ class MetadataTimeoutError extends Error {
     super(message);
     this.name = 'MetadataTimeoutError';
   }
-}
-
-function createPermissiveLookup(lookupFn: DialAddressLookup): net.LookupFunction {
-  return (hostname, options, callback) => {
-    void Promise.resolve().then(() => lookupFn(hostname, { all: true })).then(
-      (raw) => {
-        const records: LookupAddress[] = raw.map((entry) =>
-          typeof entry === 'string' ? { address: entry, family: net.isIP(entry) === 6 ? 6 : 4 } : entry,
-        );
-        if (records.length === 0) {
-          callback(new Error(`DNS returned no addresses for ${hostname}`), options.all ? [] : '');
-          return;
-        }
-        if (options.all) callback(null, records);
-        else callback(null, records[0]!.address, records[0]!.family);
-      },
-      (err) => {
-        callback((err instanceof Error ? err : new Error(String(err))) as NodeJS.ErrnoException, options.all ? [] : '');
-      },
-    );
-  };
 }
 
 export class HttpMetadataResolver implements MetadataResolver {
@@ -247,13 +226,17 @@ export class HttpMetadataResolver implements MetadataResolver {
           return;
         }
 
+        const rejectOversizedResponse = (): void => {
+          res.destroy();
+          req.destroy();
+          finishReject(new RangeError(`metadata response exceeds ${this.maxResponseBytes} bytes`));
+        };
+
         const rawLength = res.headers['content-length'];
         const contentLength = Number(Array.isArray(rawLength) ? rawLength[0] : (rawLength ?? ''));
         if (Number.isFinite(contentLength) && contentLength > this.maxResponseBytes) {
           res.on('error', () => {});
-          res.destroy();
-          req.destroy();
-          finishReject(new RangeError(`metadata response exceeds ${this.maxResponseBytes} bytes`));
+          rejectOversizedResponse();
           return;
         }
 
@@ -269,9 +252,7 @@ export class HttpMetadataResolver implements MetadataResolver {
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
           totalBytes += buf.byteLength;
           if (totalBytes > this.maxResponseBytes) {
-            res.destroy();
-            req.destroy();
-            finishReject(new RangeError(`metadata response exceeds ${this.maxResponseBytes} bytes`));
+            rejectOversizedResponse();
             return;
           }
           chunks.push(buf);

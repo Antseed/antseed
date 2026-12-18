@@ -244,13 +244,15 @@ export {
 } from './discovery/verification-links.js';
 export { MetadataServer, type MetadataServerConfig } from './discovery/metadata-server.js';
 export { parseVerifierCapabilities, normalizeAdvertisedVerifierIds, advertisesTeeSupport } from './discovery/verifier-capabilities.js';
-export { parsePublicAddress, MAX_PUBLIC_ADDRESS_LENGTH, type ParsedPublicAddress } from './discovery/public-address.js';
+export { parsePublicAddress, formatPublicAddress, MAX_PUBLIC_ADDRESS_LENGTH, type ParsedPublicAddress } from './discovery/public-address.js';
 export {
   BlockedAddressError,
   isBlockedHost,
   isForbiddenIp,
   assertPublicDialAddress,
+  adaptDialLookup,
   createGuardedLookup,
+  createPermissiveLookup,
   guardedLookup,
   type DialAddressLookup,
 } from './discovery/address-guard.js';

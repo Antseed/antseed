@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Node (`@antseed/node`): reject loopback, private, CGNAT, link-local, multicast, unspecified, and IPv6 internal/mapped/6to4/Teredo targets in discovered `publicAddress` overrides, outbound dialing, and HTTP metadata fetches (including DNS-resolved records and redirects), with opt-in `allowPrivateAddresses` for local development and tests.
+- Node (`@antseed/node`, `@antseed/cli`): reject loopback, private, CGNAT, link-local, multicast, unspecified, and IPv6 internal/mapped/6to4/Teredo targets in discovered `publicAddress` overrides, outbound TCP/WebRTC ICE dialing, and HTTP metadata fetches (including DNS-resolved records and redirects), with opt-in `allowPrivateAddresses` / isolated local `network.noOfficialBootstrap` + `network.allowPrivateIPs` config support.
 - Website: on a phone, the homepage hero again offers the Telegram guide into Antseed Desktop ("Get Antseed Desktop →"); computers keep the prompt for a coding agent.
 
 ## 2026-12-17 — CLI 0.1.283, Node 0.2.206

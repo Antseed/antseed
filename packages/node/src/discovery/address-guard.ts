@@ -19,8 +19,7 @@ export function isForbiddenIp(ip: string): boolean {
   return true;
 }
 
-function isBlockedV4(ip: string): boolean {
-  const [a = 0, b = 0] = ip.split('.').map(Number);
+function isBlockedV4Prefix(a: number, b: number): boolean {
   return (
     a === 0 || a === 10 || a === 127
     || (a === 100 && b >= 64 && b <= 127)
@@ -29,6 +28,11 @@ function isBlockedV4(ip: string): boolean {
     || (a === 192 && b === 168)
     || a >= 224
   );
+}
+
+function isBlockedV4(ip: string): boolean {
+  const [a = 0, b = 0] = ip.split('.').map(Number);
+  return isBlockedV4Prefix(a, b);
 }
 
 function isBlockedV6(ip: string): boolean {
@@ -41,14 +45,15 @@ function isBlockedV6(ip: string): boolean {
   if ((h0 & 0xfe00) === 0xfc00 || (h0 & 0xffc0) === 0xfe80 || (h0 & 0xffc0) === 0xfec0 || (h0 & 0xff00) === 0xff00) {
     return true; // ULA fc00::/7, link-local fe80::/10, site-local fec0::/10, multicast ff00::/8
   }
+  const blockedWord = (word: number): boolean => isBlockedV4Prefix(word >>> 8, word & 0xff);
   // IPv4-mapped (::ffff:0:0/96), IPv4-compat (::/96), IPv4-translated (::ffff:0:0:0/96), NAT64 (64:ff9b::/96)
   const embedsTrailingV4 = (zero0to3 && h4 === 0 && (h5 === 0 || h5 === 0xffff))
     || (zero0to3 && h4 === 0xffff && h5 === 0)
     || (h0 === 0x0064 && h1 === 0xff9b && (h2 | h3 | h4 | h5) === 0);
-  if (embedsTrailingV4 && isBlockedV4(hextetsToV4(h6, h7))) return true;
-  if (h0 === 0x2002 && isBlockedV4(hextetsToV4(h1, h2))) return true; // 6to4 2002::/16
+  if (embedsTrailingV4 && blockedWord(h6)) return true;
+  if (h0 === 0x2002 && blockedWord(h1)) return true; // 6to4 2002::/16
   // Teredo (2001:0::/32): client IPv4 is XOR 0xffff in the last two hextets
-  if (h0 === 0x2001 && h1 === 0x0000 && isBlockedV4(hextetsToV4(h6 ^ 0xffff, h7 ^ 0xffff))) return true;
+  if (h0 === 0x2001 && h1 === 0x0000 && blockedWord(h6 ^ 0xffff)) return true;
   return false;
 }
 
@@ -57,7 +62,7 @@ function expandHextets(lower: string): number[] | null {
   const dotted = /(\d+\.\d+\.\d+\.\d+)$/.exec(str);
   if (dotted && net.isIP(dotted[1]!) === 4) {
     const [a, b, c, d] = dotted[1]!.split('.').map(Number) as [number, number, number, number];
-    str = str.slice(0, dotted.index) + ((a << 8) | b).toString(16) + ':' + ((c << 8) | d).toString(16);
+    str = `${str.slice(0, dotted.index)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
   }
   const halves = str.split('::');
   if (halves.length > 2) return null;
@@ -66,17 +71,8 @@ function expandHextets(lower: string): number[] | null {
   const fill = 8 - head.length - tail.length;
   if (halves.length === 1 ? head.length !== 8 : fill < 0) return null;
   const words = [...head, ...Array<string>(halves.length === 2 ? fill : 0).fill('0'), ...tail];
-  if (words.length !== 8) return null;
-  const nums: number[] = [];
-  for (const w of words) {
-    if (!/^[0-9a-f]{1,4}$/.test(w)) return null;
-    nums.push(parseInt(w, 16));
-  }
-  return nums;
-}
-
-function hextetsToV4(hi: number, lo: number): string {
-  return `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
+  if (words.length !== 8 || words.some((w) => !/^[0-9a-f]{1,4}$/.test(w))) return null;
+  return words.map((w) => parseInt(w, 16));
 }
 
 function canonicalizeHost(host: string): string | null {
@@ -113,14 +109,11 @@ export function isBlockedHost(host: string): boolean {
 }
 
 function checkResolvedAddresses(hostname: string, addresses: readonly string[]): BlockedAddressError | null {
-  if (addresses.length === 0) {
-    return new BlockedAddressError(`Refusing to dial ${hostname}: DNS returned no addresses`);
-  }
+  if (addresses.length === 0) return new BlockedAddressError(`Refusing to dial ${hostname}: DNS returned no addresses`);
   const forbidden = addresses.find((entry) => isForbiddenIp(entry));
-  if (forbidden !== undefined) {
-    return new BlockedAddressError(`Refusing to dial ${hostname}: resolved to blocked address ${forbidden}`);
-  }
-  return null;
+  return forbidden !== undefined
+    ? new BlockedAddressError(`Refusing to dial ${hostname}: resolved to blocked address ${forbidden}`)
+    : null;
 }
 
 export async function assertPublicDialAddress(
@@ -140,28 +133,18 @@ export async function assertPublicDialAddress(
   return addresses[0]!;
 }
 
-// net.connect / http.request skip lookup for IP literals, so callers must also check isBlockedHost().
-export function createGuardedLookup(lookupFn?: DialAddressLookup): net.LookupFunction {
-  if (!lookupFn) {
-    return (hostname, options, callback) => {
-      lookup(hostname, options, (err, address, family) => {
-        if (err) { callback(err, address, family); return; }
-        const resolved = Array.isArray(address)
-          ? (address as LookupAddress[]).map((entry) => entry.address)
-          : [address];
-        const blocked = checkResolvedAddresses(hostname, resolved);
-        callback(blocked, address, family);
-      });
-    };
-  }
+export function adaptDialLookup(
+  lookupFn: DialAddressLookup,
+  validate: (hostname: string, addresses: readonly string[]) => Error | null,
+): net.LookupFunction {
   return (hostname, options, callback) => {
     void Promise.resolve().then(() => lookupFn(hostname, { all: true })).then(
       (raw) => {
         const records: LookupAddress[] = raw.map((entry) =>
           typeof entry === 'string' ? { address: entry, family: net.isIP(entry) === 6 ? 6 : 4 } : entry,
         );
-        const blocked = checkResolvedAddresses(hostname, records.map((entry) => entry.address));
-        if (blocked) { callback(blocked, options.all ? [] : ''); return; }
+        const failure = validate(hostname, records.map((entry) => entry.address));
+        if (failure) { callback(failure as NodeJS.ErrnoException, options.all ? [] : ''); return; }
         if (options.all) callback(null, records);
         else callback(null, records[0]!.address, records[0]!.family);
       },
@@ -169,6 +152,26 @@ export function createGuardedLookup(lookupFn?: DialAddressLookup): net.LookupFun
         callback((err instanceof Error ? err : new Error(String(err))) as NodeJS.ErrnoException, options.all ? [] : '');
       },
     );
+  };
+}
+
+export function createPermissiveLookup(lookupFn: DialAddressLookup): net.LookupFunction {
+  return adaptDialLookup(lookupFn, (hostname, addresses) =>
+    addresses.length === 0 ? new Error(`DNS returned no addresses for ${hostname}`) : null,
+  );
+}
+
+// net.connect / http.request skip lookup for IP literals, so callers must also check isBlockedHost().
+export function createGuardedLookup(lookupFn?: DialAddressLookup): net.LookupFunction {
+  if (lookupFn) return adaptDialLookup(lookupFn, checkResolvedAddresses);
+  return (hostname, options, callback) => {
+    lookup(hostname, options, (err, address, family) => {
+      if (err) { callback(err, address, family); return; }
+      const resolved = Array.isArray(address)
+        ? (address as LookupAddress[]).map((entry) => entry.address)
+        : [address];
+      callback(checkResolvedAddresses(hostname, resolved), address, family);
+    });
   };
 }
 

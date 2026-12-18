@@ -59,13 +59,15 @@ export {
   isGithubRepository,
   type PeerVerificationLink,
 } from './verification-links.js';
-export { parsePublicAddress, MAX_PUBLIC_ADDRESS_LENGTH, type ParsedPublicAddress } from './public-address.js';
+export { parsePublicAddress, formatPublicAddress, MAX_PUBLIC_ADDRESS_LENGTH, type ParsedPublicAddress } from './public-address.js';
 export {
   BlockedAddressError,
   isBlockedHost,
   isForbiddenIp,
   assertPublicDialAddress,
+  adaptDialLookup,
   createGuardedLookup,
+  createPermissiveLookup,
   guardedLookup,
   type DialAddressLookup,
 } from './address-guard.js';
