@@ -661,7 +661,9 @@ test('target eligibility skips colony pool worker-encrypted routes while keeping
     service: 'plain-model',
   })
   assert.deepEqual(auditableSellers([mixed], ['gpt-5.6-sol'], targetPolicy), [])
-  assert.deepEqual(auditableSellers([mixed], ['plain-model'], targetPolicy), [{ peerId: mixed.peerId, service: 'plain-model' }])
+  assert.deepEqual(auditableSellers([mixed], ['plain-model'], targetPolicy), [
+    { peerId: mixed.peerId, service: 'plain-model', protocols: ['openai-chat-completions'] },
+  ])
 
   // Announcing WORKER_E2E_CAPABILITY without the provider-scoped cap on an ordinary provider still takes plaintext traffic, so it stays audited.
   const spoofedPlaintext = peer({
