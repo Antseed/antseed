@@ -1,6 +1,6 @@
 import type { PeerMetadata, ProviderAnnouncement } from "../peer-metadata.js";
-import { toPeerId } from "../../types/peer.js";
-import { bytesToHex, hexToBytes } from "../../utils/hex.js";
+import { toPeerId } from "../peer-id.js";
+import { bytesToHex, hexToBytes } from "../signing.js";
 import type { MetadataFieldContext, PeerField, ProviderField } from "./field.js";
 import { MetadataReader, MetadataWriter, SIGNATURE_LENGTH } from "./wire.js";
 import { withinVocabulary, type MetadataVocabulary } from "./vocabulary.js";
@@ -30,12 +30,16 @@ export interface MetadataVersionSpec extends MetadataLayout {
 
 export interface MetadataEncodeOptions {
   /**
-   * Ordering for signed service maps. "legacy-locale" (the default) is the
-   * historical host-locale `localeCompare` order, so existing signed bytes
-   * are unchanged; "code-unit" is the deterministic order the
-   * compatibility-aware verifier also accepts (issue #1678).
+   * Ordering for signed service maps: "legacy-locale" (default host `localeCompare`),
+   * "code-unit" (deterministic issue #1678 order), or "preserve" (JSON insertion order).
    */
-  serviceOrder?: "legacy-locale" | "code-unit";
+  serviceOrder?: "legacy-locale" | "code-unit" | "preserve";
+  /** Explicit BCP-47 locale tag for `Intl.Collator` when verifying cross-locale legacy JSON. */
+  locale?: string;
+  /** Optional pre-built comparator (overrides `locale` / `serviceOrder`). */
+  compareService?: (a: string, b: string) => number;
+  /** Maximum encoded body size in bytes; aborts encoding early when exceeded. */
+  maxBodyBytes?: number;
 }
 
 export interface MetadataVersionCodec {
@@ -92,12 +96,16 @@ export function defineMetadataVersion(spec: MetadataVersionSpec): MetadataVersio
     vocabulary: spec.vocabulary,
 
     encodeBody(metadata, options) {
-      // Signing keeps the historical host-locale order by default so existing
-      // signed bytes are unchanged; verification may request code-unit order
-      // for its compatibility candidate (issue #1678).
-      const encodeCtx: MetadataFieldContext =
-        options?.serviceOrder === "code-unit" ? { ...ctx, serviceOrder: "code-unit" } : ctx;
-      const writer = new MetadataWriter();
+      let encodeCtx: MetadataFieldContext = ctx;
+      if (options?.compareService) {
+        encodeCtx = { ...ctx, compareService: options.compareService };
+      } else if (options?.locale) {
+        const collator = new Intl.Collator(options.locale);
+        encodeCtx = { ...ctx, compareService: (a, b) => collator.compare(a, b) };
+      } else if (options?.serviceOrder === "code-unit" || options?.serviceOrder === "preserve") {
+        encodeCtx = { ...ctx, serviceOrder: options.serviceOrder };
+      }
+      const writer = new MetadataWriter(options?.maxBodyBytes);
       writer.u8(spec.version);
       writer.bytes(hexToBytes(metadata.peerId));
       writer.utf8Wrapping(metadata.region);

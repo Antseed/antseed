@@ -8,7 +8,14 @@ import type {
   DescriptionType as NativeDescriptionType,
 } from "node-datachannel";
 import { type PeerId } from "../types/peer.js";
-import { METADATA_VERSION_HEADER } from "../discovery/peer-metadata.js";
+import { hexToBytes } from "@antseed/protocol";
+import { METADATA_VERSION_HEADER, type PeerMetadata } from "../discovery/peer-metadata.js";
+import {
+  appendMetadataSignature,
+  findVerifiedMetadataBody,
+  hasFaithfulBinaryRepresentation,
+} from "../discovery/metadata-codec.js";
+import type { HelloMessage, RtcSignal } from "@antseed/protocol/connection-auth";
 import { ConnectionState, type ConnectionConfig } from "../types/connection.js";
 import {
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
@@ -91,18 +98,56 @@ export interface PeerEndpoint {
 
 type TransportMode = "webrtc" | "tcp";
 
-/** Reads the metadata version request header from raw HTTP header bytes. */
-export function parseMetadataVersionHeader(headers: Buffer): number | undefined {
+/** Reads the first case-insensitive header value before the HTTP blank line. */
+function readRawHeader(headers: Buffer, name: string): string | undefined {
   const text = headers.toString("latin1");
-  const prefix = `${METADATA_VERSION_HEADER}:`;
+  const prefix = `${name.toLowerCase()}:`;
   for (const line of text.split(/\r?\n/)) {
     if (line.length === 0) break;
     if (line.slice(0, prefix.length).toLowerCase() !== prefix) continue;
-    const value = line.slice(prefix.length).trim();
-    if (!/^\d{1,4}$/.test(value)) return undefined;
-    return Number(value);
+    return line.slice(prefix.length);
   }
   return undefined;
+}
+
+/** Reads the metadata version request header from raw HTTP header bytes. */
+export function parseMetadataVersionHeader(headers: Buffer): number | undefined {
+  const raw = readRawHeader(headers, METADATA_VERSION_HEADER);
+  if (raw === undefined) return undefined;
+  const value = raw.trim();
+  if (!/^\d{1,4}$/.test(value)) return undefined;
+  return Number(value);
+}
+
+/**
+ * Reads whether the client explicitly opted into binary signed wire bytes via
+ * an exact `application/octet-stream` media range with nonzero quality (`q`).
+ */
+export function parseAcceptsBinaryMetadata(headers: Buffer): boolean {
+  const raw = readRawHeader(headers, "accept");
+  if (!raw) return false;
+  for (const range of raw.split(",")) {
+    const parts = range.split(";");
+    const mediaType = parts[0]?.trim().toLowerCase();
+    if (mediaType !== "application/octet-stream") continue;
+    let q = 1;
+    let validQ = true;
+    for (let i = 1; i < parts.length; i += 1) {
+      const param = parts[i]!.trim();
+      const eq = param.indexOf("=");
+      if (eq < 0) continue;
+      if (param.slice(0, eq).trim().toLowerCase() !== "q") continue;
+      const rawQ = param.slice(eq + 1).trim();
+      if (!/^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.test(rawQ)) {
+        validQ = false;
+        break;
+      }
+      q = Number(rawQ);
+      break;
+    }
+    if (validQ && q > 0) return true;
+  }
+  return false;
 }
 
 /** `requestedVersion` is the newest metadata version the buyer said it understands. */
@@ -143,25 +188,9 @@ type InitialWireMessage =
       /** transport.tcp-enc.v1 offer; absent on legacy peers. */
       enc?: TcpEncOffer;
     }
-  | {
-      type: "hello";
-      auth: ConnectionAuthEnvelope;
-      capabilities?: string[];
-    };
+  | HelloMessage;
 
-type SignalingMessage =
-  | {
-      type: "sdp";
-      sdp: string;
-      descriptionType: NativeDescriptionType;
-      /** transport.signed-sdp.v1 envelope; absent on legacy peers. */
-      auth?: ConnectionAuthEnvelope;
-    }
-  | {
-      type: "candidate";
-      candidate: string;
-      mid: string;
-    };
+type SignalingMessage = RtcSignal<NativeDescriptionType>;
 
 const DATA_CHANNEL_LABEL = "antseed-data";
 const LINE_SEPARATOR = "\n";
@@ -640,6 +669,10 @@ export const DEFAULT_METADATA_REQUESTS_PER_IP_PER_MINUTE = 60;
 /** Manages all peer connections and optional inbound listening. */
 export class ConnectionManager extends EventEmitter {
   private _connections = new Map<PeerId, PeerConnection>();
+  private _inboundWebRtcHandshake = new Map<
+    PeerId,
+    { conn: PeerConnection; helloVersion: number; helloTs: number; signedSdp: boolean }
+  >();
   private _iceConfig: IceConfig;
   private _localPeerId: PeerId | null = null;
   private _localWallet: Wallet | null = null;
@@ -649,7 +682,7 @@ export class ConnectionManager extends EventEmitter {
   private _transportMode: TransportMode;
   private _metadataProvider: MetadataProvider | null = null;
   /** The response body served for each signed metadata document, made once per signature instead of once per request. */
-  private _metadataBodies = new WeakMap<object, { signature: string; body: string; byteLength: number }>();
+  private _metadataBodies = new WeakMap<object, { signature: string; body: string; byteLength: number; binary?: Buffer }>();
   private _metadataRateLimiter: RequestRateLimiter;
   private _requireSecureTransport: boolean;
   private _acceptInboundAddress: ((remoteAddress: string) => boolean) | null;
@@ -1192,7 +1225,14 @@ export class ConnectionManager extends EventEmitter {
           socket.destroy();
           return;
         }
-        this._acceptWebRtcInbound(socket, verified.peerId, remaining.toString("utf8"), remoteCapabilities);
+        this._acceptWebRtcInbound(
+          socket,
+          verified.peerId,
+          remaining.toString("utf8"),
+          remoteCapabilities,
+          intro.auth.v ?? 1,
+          intro.auth.ts,
+        );
         return;
       }
 
@@ -1229,7 +1269,13 @@ export class ConnectionManager extends EventEmitter {
       responded = true;
       clearTimeout(headerTimeout);
       socket.off("data", onData);
-      this._sendHttpMetadataResponse(socket, requestLine, refused, parseMetadataVersionHeader(headers));
+      this._sendHttpMetadataResponse(
+        socket,
+        requestLine,
+        refused,
+        parseMetadataVersionHeader(headers),
+        parseAcceptsBinaryMetadata(headers),
+      );
     };
     const headersComplete = (): boolean =>
       headers.includes(Buffer.from("\r\n\r\n")) || headers.includes(Buffer.from("\n\n"))
@@ -1262,6 +1308,7 @@ export class ConnectionManager extends EventEmitter {
     requestLine: string,
     refused: boolean,
     requestedVersion: number | undefined,
+    acceptsBinary = false,
   ): void {
     const url = requestLine.split(" ")[1] ?? "";
     if (refused) return writeJsonResponse(socket, "403 Forbidden", JSON.stringify({ error: INBOUND_REFUSED_MESSAGE }));
@@ -1285,8 +1332,16 @@ export class ConnectionManager extends EventEmitter {
       );
     }
 
+    if (acceptsBinary) {
+      const binary = this._getMetadataBinary(metadata);
+      if (binary) {
+        writeBinaryResponse(socket, "200 OK", binary, METADATA_VARY_HEADER);
+        return;
+      }
+    }
+
     const { body, byteLength } = this._getMetadataBody(metadata);
-    writeJsonResponse(socket, "200 OK", body, byteLength);
+    writeJsonResponse(socket, "200 OK", body, byteLength, METADATA_VARY_HEADER);
   }
 
   /** Serialized metadata, cached per signed document object; unsigned documents are never cached. */
@@ -1301,6 +1356,30 @@ export class ConnectionManager extends EventEmitter {
     const byteLength = Buffer.byteLength(body);
     if (cacheable) this._metadataBodies.set(metadata, { signature, body, byteLength });
     return { body, byteLength };
+  }
+
+  /** Exact signed wire bytes for opt-in binary metadata clients, cached beside the JSON body. */
+  private _getMetadataBinary(metadata: object): Buffer | null {
+    const signature = (metadata as { signature?: unknown }).signature;
+    if (typeof signature !== "string" || !/^[0-9a-f]{130}$/i.test(signature)) return null;
+    const cached = this._metadataBodies.get(metadata);
+    if (cached?.signature === signature && cached.binary) return cached.binary;
+    try {
+      if (!hasFaithfulBinaryRepresentation(metadata as PeerMetadata)) return null;
+      const signatureBytes = hexToBytes(signature);
+      const verifiedBody = findVerifiedMetadataBody(metadata as PeerMetadata, signatureBytes);
+      if (!verifiedBody) return null;
+      const binary = Buffer.from(appendMetadataSignature(verifiedBody, signatureBytes));
+      if (cached?.signature === signature) {
+        cached.binary = binary;
+      } else {
+        const body = JSON.stringify(metadata);
+        this._metadataBodies.set(metadata, { signature, body, byteLength: Buffer.byteLength(body), binary });
+      }
+      return binary;
+    } catch {
+      return null;
+    }
   }
 
   private _acceptEncryptedTcpInbound(
@@ -1385,9 +1464,22 @@ export class ConnectionManager extends EventEmitter {
     remotePeerId: PeerId,
     initialSignalingBuffer: string,
     remoteCapabilities: string[],
+    helloVersion: number,
+    helloTs: number,
   ): void {
     const existing = this._connections.get(remotePeerId);
+    const incomingSignedSdp = helloVersion >= 2 && remoteCapabilities.includes(CONNECTION_CAPABILITY_SIGNED_SDP_V1);
     if (existing && existing.state !== ConnectionState.Closed && existing.state !== ConnectionState.Failed) {
+      const existingHandshake = this._inboundWebRtcHandshake.get(remotePeerId);
+      if (
+        existingHandshake?.conn === existing
+        && ((existingHandshake.signedSdp && !incomingSignedSdp) || helloTs < existingHandshake.helloTs)
+      ) {
+        // Never allow an out-of-order legacy v1 hello or older-timestamp hello to displace
+        // a live signed-SDP v2 (or newer) connection from the same buyer.
+        socket.destroy();
+        return;
+      }
       // Replace stale/ghost connections from the same peer instead of rejecting
       // fresh reconnect attempts, which can leave buyers stuck on dead links.
       existing.close();
@@ -1399,6 +1491,12 @@ export class ConnectionManager extends EventEmitter {
     });
     conn.setRemoteCapabilities(remoteCapabilities);
     conn.attachSignalingSocket(socket);
+    this._inboundWebRtcHandshake.set(remotePeerId, {
+      conn,
+      helloVersion,
+      helloTs,
+      signedSdp: incomingSignedSdp,
+    });
     this._registerConnection(remotePeerId, conn);
 
     let rtc: NativeRtcPeerConnection;
@@ -1603,6 +1701,9 @@ export class ConnectionManager extends EventEmitter {
         if (this._connections.get(peerId) === conn) {
           this._connections.delete(peerId);
         }
+        if (this._inboundWebRtcHandshake.get(peerId)?.conn === conn) {
+          this._inboundWebRtcHandshake.delete(peerId);
+        }
       }
     });
 
@@ -1657,8 +1758,27 @@ export class ConnectionManager extends EventEmitter {
   }
 }
 
+const METADATA_VARY_HEADER = "Vary: Accept, X-Antseed-Metadata-Version\r\n";
+
 function isLoopbackAddress(ip: string): boolean {
   return ip === "::1" || ip.startsWith("127.") || ip.startsWith("::ffff:127.");
+}
+
+function buildHttpResponseHead(
+  statusLine: string,
+  contentType: string,
+  byteLength: number,
+  extraHeaders = "",
+): string {
+  return (
+    `HTTP/1.1 ${statusLine}\r\n` +
+    `Content-Type: ${contentType}\r\n` +
+    `Content-Length: ${byteLength}\r\n` +
+    `Date: ${new Date().toUTCString()}\r\n` +
+    extraHeaders +
+    `Connection: close\r\n` +
+    `\r\n`
+  );
 }
 
 /** Writes a complete JSON response to a raw HTTP socket and closes it. */
@@ -1669,14 +1789,15 @@ function writeJsonResponse(
   byteLength = Buffer.byteLength(body),
   extraHeaders = "",
 ): void {
-  socket.end(
-    `HTTP/1.1 ${statusLine}\r\n` +
-    `Content-Type: application/json\r\n` +
-    `Content-Length: ${byteLength}\r\n` +
-    `Date: ${new Date().toUTCString()}\r\n` +
-    extraHeaders +
-    `Connection: close\r\n` +
-    `\r\n` +
-    body,
-  );
+  socket.end(buildHttpResponseHead(statusLine, "application/json", byteLength, extraHeaders) + body);
+}
+
+function writeBinaryResponse(
+  socket: Socket,
+  statusLine: string,
+  body: Buffer,
+  extraHeaders = "",
+): void {
+  const head = buildHttpResponseHead(statusLine, "application/octet-stream", body.byteLength, extraHeaders);
+  socket.end(Buffer.concat([Buffer.from(head, "latin1"), body]));
 }

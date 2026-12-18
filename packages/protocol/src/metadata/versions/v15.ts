@@ -1,4 +1,4 @@
-import { AUDIO_SPEECH_PROTOCOLS } from "../../peer-metadata.js";
+import { AUDIO_SPEECH_PROTOCOLS } from "../../service-api.js";
 import { defineMetadataVersion, type MetadataLayout } from "../define-version.js";
 import { extendVocabulary } from "../vocabulary.js";
 import { V14_LAYOUT } from "./v14.js";

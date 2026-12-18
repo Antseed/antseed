@@ -1,13 +1,13 @@
-import type { ServiceApiProtocol } from "../../../types/service-api.js";
-import { WELL_KNOWN_SERVICE_API_PROTOCOLS } from "../../../types/service-api.js";
+import type { ServiceApiProtocol } from "../../service-api.js";
+import { WELL_KNOWN_SERVICE_API_PROTOCOLS } from "../../service-api.js";
 import type {
   ServiceUnitBillingModelsV1,
   UnitBillingComponentV1,
   UnitBillingMatchKeyV1,
   UnitBillingModelV1,
   UnitBillingUnitV1,
-} from "../../../types/billing.js";
-import { UNIT_BILLING_MATCH_KEYS_V1, UNIT_BILLING_UNITS_V1 } from "../../../types/billing.js";
+} from "../../billing.js";
+import { UNIT_BILLING_MATCH_KEYS_V1, UNIT_BILLING_UNITS_V1 } from "../../billing.js";
 import { compareServiceNames, type ProviderField } from "../field.js";
 import { serviceMap } from "../wire.js";
 

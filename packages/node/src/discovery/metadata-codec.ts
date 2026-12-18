@@ -1,14 +1,24 @@
-// The codec is split into shared field modules and one file per version
-// under ./metadata/; this module keeps the old import path working.
+// Moved to @antseed/protocol; re-exported for compatibility.
 export {
+  appendMetadataSignature,
   decodeMetadata,
   encodeMetadata,
   encodeMetadataForSigning,
+  findVerifiedMetadataBody,
   getMetadataCodec,
+  hasFaithfulBinaryRepresentation,
+  hasFaithfulUnitBillingPrices,
   metadataVersionIntroducing,
   negotiateMetadataVersion,
   SERVED_METADATA_VERSIONS,
+  serviceMap,
+  verifyAndDecodeMetadata,
+  verifyAndDecodeMetadataBytes,
+  verifyMetadataSignature,
+  type MetadataEncodeOptions,
   type MetadataVersionCodec,
   type MetadataVocabulary,
   type MetadataVocabularyNameKind,
-} from "./metadata/index.js";
+  type VerifyMetadataBytesOptions,
+  type VerifyMetadataOptions,
+} from "@antseed/protocol/metadata-codec";

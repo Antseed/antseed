@@ -77,6 +77,10 @@
       "import": "./dist/peer-metadata.js",
       "types": "./dist/peer-metadata.d.ts"
     },
+    "./metadata-codec": {
+      "import": "./dist/metadata/index.js",
+      "types": "./dist/metadata/index.d.ts"
+    },
     "./reasoning": {
       "import": "./dist/reasoning.js",
       "types": "./dist/reasoning.d.ts"

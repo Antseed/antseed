@@ -1,13 +1,18 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Wallet } from 'ethers';
-import { encodeMetadataForSigning, getMetadataCodec } from '../src/discovery/metadata-codec.js';
+import { encodeMetadataForSigning, getMetadataCodec, verifyAndDecodeMetadataBytes } from '../src/discovery/metadata-codec.js';
 import { validateMetadata } from '../src/discovery/metadata-validator.js';
 import { DEFAULT_LOOKUP_CONFIG, PeerLookup } from '../src/discovery/peer-lookup.js';
+import { HttpMetadataResolver } from '../src/discovery/http-metadata-resolver.js';
 import { DHTNode } from '../src/discovery/dht-node.js';
+import { ConnectionManager, parseAcceptsBinaryMetadata } from '../src/p2p/connection-manager.js';
 import { signData, verifySignature } from '../src/p2p/identity.js';
-import { hexToBytes } from '@antseed/protocol/signing';
+import { computeOneOffChannelPlan } from '@antseed/protocol';
+import { bytesToHex, hexToBytes } from '@antseed/protocol/signing';
+import { estimateUnitRequestCost } from '@antseed/buyer-core';
+import { toPeerId } from '../src/types/peer.js';
 import type { PeerMetadata } from '../src/discovery/peer-metadata.js';
 
 // Signed metadata service maps are ordered with the signing host's historical
@@ -186,4 +191,318 @@ describe('issue #1678 regression: synthetic seller fixtures verify', () => {
       expect(await lookup().verifyMetadataSignature(misattributed)).toBe(false);
     });
   }
+});
+
+describe('cross-locale seller-to-relay binary metadata', () => {
+  it('verifies seller-supplied wire bytes across English seller and Swedish relay collations', async () => {
+    const enCollator = new Intl.Collator('en-US');
+    const svCollator = new Intl.Collator('sv-SE');
+    const wallet = new Wallet(Wallet.createRandom().privateKey);
+    const peerId = toPeerId(wallet.address.slice(2).toLowerCase());
+
+    const unsigned: PeerMetadata = {
+      peerId,
+      version: 12,
+      region: 'us-east-1',
+      timestamp: Date.now(),
+      providers: [{
+        provider: 'openai',
+        services: ['model-a', 'model-ä', 'model-z'],
+        defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        // Deliberately non-sorted insertion order so only the seller's en-US binary bytes verify under sv-SE.
+        servicePricing: {
+          'model-z': { inputUsdPerMillion: 3, outputUsdPerMillion: 4 },
+          'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+          'model-ä': { inputUsdPerMillion: 5, outputUsdPerMillion: 6 },
+        },
+        maxConcurrency: 4,
+        currentLoad: 0,
+      }],
+      signature: '',
+    };
+
+    const manager = new ConnectionManager();
+    const localeSpy = vi.spyOn(String.prototype, 'localeCompare').mockImplementation(function (this: string, other: string) {
+      return enCollator.compare(this, other);
+    });
+    try {
+      const signedBody = encodeMetadataForSigning(unsigned);
+      const signedMetadata: PeerMetadata = {
+        ...unsigned,
+        signature: bytesToHex(signData(wallet, signedBody)),
+      };
+      manager.setMetadataProvider(() => signedMetadata);
+      await manager.startListening({ peerId, host: '127.0.0.1', port: 0 });
+      const port = manager.getListeningPort()!;
+
+      // Fetcher/relay opts into binary wire bytes and runs under Swedish collation (model-a, model-z, model-ä).
+      const resolver = new HttpMetadataResolver({ preferBinary: true });
+      // Seller builds binary bytes using its own locale (en-US) on the first binary request, cached per signature.
+      const resolved = await resolver.resolveRaw({ host: '127.0.0.1', port });
+      expect(resolved?.rawBytes).toBeInstanceOf(Uint8Array);
+
+      // Now verify under Swedish collation where neither sv-SE nor code-unit matches en-US's (model-a, model-ä, model-z).
+      localeSpy.mockImplementation(function (this: string, other: string) {
+        return svCollator.compare(this, other);
+      });
+      const peerLookup = new PeerLookup({
+        ...DEFAULT_LOOKUP_CONFIG,
+        dht: new DHTNode({ peerId: '00'.repeat(20), port: 0, bootstrapNodes: [] }),
+        metadataResolver: {
+          resolve: async () => resolved!.metadata,
+          resolveRaw: async () => resolved,
+        },
+      });
+      // Internal _validateResolvedMetadata via findPeers-equivalent lookup using resolveRaw:
+      const result = await (peerLookup as unknown as {
+        _resolveSinglePeer(peer: { host: string; port: number }): Promise<{ metadata: PeerMetadata; signedMetadataBytes?: Uint8Array } | null>;
+      })._resolveSinglePeer({ host: '127.0.0.1', port });
+
+      expect(result).not.toBeNull();
+      expect(result?.metadata.peerId).toBe(peerId);
+      expect(result?.signedMetadataBytes).toEqual(resolved!.rawBytes);
+      expect(verifyAndDecodeMetadataBytes(result!.signedMetadataBytes!)?.peerId).toBe(peerId);
+    } finally {
+      localeSpy.mockRestore();
+      await manager.stopListening();
+    }
+  });
+
+  it('preserves exact paid-video one-off payment plans across native default JSON and opt-in binary discovery', async () => {
+    const wallet = new Wallet(Wallet.createRandom().privateKey);
+    const peerId = toPeerId(wallet.address.slice(2).toLowerCase());
+    const firstSignCap = 5_000_000n;
+    const thresholdBps = 2_000n;
+
+    const makeVideoMetadata = (priceUsd: number): PeerMetadata => {
+      const unsigned: PeerMetadata = {
+        peerId,
+        version: 20,
+        region: 'us-east-1',
+        timestamp: Date.now(),
+        providers: [{
+          provider: 'video-provider',
+          services: ['veo-3'],
+          defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+          serviceApiProtocols: { 'veo-3': ['venice-video'] },
+          serviceUnitBillingModels: {
+            'veo-3': {
+              'venice-video': {
+                version: 1,
+                components: [{ unit: 'video_generations', priceUsd }],
+              },
+            },
+          },
+          maxConcurrency: 4,
+          currentLoad: 0,
+        }],
+        signature: '',
+      };
+      return {
+        ...unsigned,
+        signature: bytesToHex(signData(wallet, encodeMetadataForSigning(unsigned))),
+      };
+    };
+
+    const billingContext = {
+      sellerPeerId: peerId,
+      provider: 'video-provider',
+      service: 'veo-3',
+      serviceApiProtocol: 'venice-video' as const,
+    };
+    const billingUsage = { units: { video_generations: 1 } };
+
+    const manager = new ConnectionManager();
+    await manager.startListening({ peerId, host: '127.0.0.1', port: 0 });
+    const port = manager.getListeningPort()!;
+    try {
+      // 1. Sub-micro-USDC precision price ($1.23456749 -> 1,234,567 micro-USDC; float32 rounds to $1.2345675 -> 1,234,568).
+      const highPrecisionMeta = makeVideoMetadata(1.23456749);
+      const sellerModel = highPrecisionMeta.providers[0]!.serviceUnitBillingModels!['veo-3']!['venice-video']!;
+      const sellerCost = estimateUnitRequestCost(sellerModel, billingContext, billingUsage);
+      expect(sellerCost).toBe(1_234_567n);
+      const sellerPlan = computeOneOffChannelPlan(sellerCost, firstSignCap, thresholdBps);
+
+      manager.setMetadataProvider(() => highPrecisionMeta);
+
+      // Default native discovery requests JSON and preserves the exact micro-USDC plan.
+      const nativeResolver = new HttpMetadataResolver();
+      const nativeResolved = await nativeResolver.resolveRaw({ host: '127.0.0.1', port });
+      expect(nativeResolved?.rawBytes).toBeUndefined();
+      const nativeModel = nativeResolved!.metadata.providers[0]!.serviceUnitBillingModels!['veo-3']!['venice-video']!;
+      expect(computeOneOffChannelPlan(estimateUnitRequestCost(nativeModel, billingContext, billingUsage), firstSignCap, thresholdBps))
+        .toEqual(sellerPlan);
+
+      // Even opt-in binary discovery falls back to JSON rather than serving a lossy float32 price.
+      const binaryResolver = new HttpMetadataResolver({ preferBinary: true });
+      const binaryResolved = await binaryResolver.resolveRaw({ host: '127.0.0.1', port });
+      expect(binaryResolved?.rawBytes).toBeUndefined();
+      const binaryModel = binaryResolved!.metadata.providers[0]!.serviceUnitBillingModels!['veo-3']!['venice-video']!;
+      expect(computeOneOffChannelPlan(estimateUnitRequestCost(binaryModel, billingContext, billingUsage), firstSignCap, thresholdBps))
+        .toEqual(sellerPlan);
+
+      // PeerLookup preserves the exact JSON price for native buyers AND omits lossy reconstructed bytes.
+      const dht = new DHTNode({ peerId: '00'.repeat(20), port: 0, bootstrapNodes: [] });
+      vi.spyOn(dht, 'lookup').mockResolvedValue([{ host: '127.0.0.1', port }]);
+      const precisionLookup = new PeerLookup({
+        ...DEFAULT_LOOKUP_CONFIG,
+        dht,
+        metadataResolver: binaryResolver,
+      });
+      const [highPrecisionResult] = await precisionLookup.findByPeerId(peerId);
+      expect(highPrecisionResult).toBeDefined();
+      expect(highPrecisionResult!.signedMetadataBytes).toBeUndefined();
+      const lookupModel = highPrecisionResult!.metadata.providers[0]!.serviceUnitBillingModels!['veo-3']!['venice-video']!;
+      expect(computeOneOffChannelPlan(estimateUnitRequestCost(lookupModel, billingContext, billingUsage), firstSignCap, thresholdBps))
+        .toEqual(sellerPlan);
+
+      // 2. Float32-exact price ($0.25) serves binary cleanly to opt-in callers and yields the exact same plan.
+      const exactFloatMeta = makeVideoMetadata(0.25);
+      const exactCost = estimateUnitRequestCost(
+        exactFloatMeta.providers[0]!.serviceUnitBillingModels!['veo-3']!['venice-video']!,
+        billingContext,
+        billingUsage,
+      );
+      const exactPlan = computeOneOffChannelPlan(exactCost, firstSignCap, thresholdBps);
+      manager.setMetadataProvider(() => exactFloatMeta);
+      const exactBinaryResolved = await binaryResolver.resolveRaw({ host: '127.0.0.1', port });
+      expect(exactBinaryResolved?.rawBytes).toBeInstanceOf(Uint8Array);
+      const exactBinaryModel = exactBinaryResolved!.metadata.providers[0]!.serviceUnitBillingModels!['veo-3']!['venice-video']!;
+      expect(computeOneOffChannelPlan(estimateUnitRequestCost(exactBinaryModel, billingContext, billingUsage), firstSignCap, thresholdBps))
+        .toEqual(exactPlan);
+      const [exactLookupResult] = await precisionLookup.findByPeerId(peerId);
+      expect(exactLookupResult?.signedMetadataBytes).toBeInstanceOf(Uint8Array);
+    } finally {
+      await manager.stopListening();
+    }
+  });
+
+  it('falls back cleanly to JSON when a custom metadata provider returns a non-wire-shaped object on binary request', async () => {
+    const wallet = new Wallet(Wallet.createRandom().privateKey);
+    const peerId = toPeerId(wallet.address.slice(2).toLowerCase());
+    const customDoc = {
+      peerId,
+      signature: 'a'.repeat(130),
+      providers: [null],
+      customField: 'json-only',
+    };
+    const manager = new ConnectionManager();
+    manager.setMetadataProvider(() => customDoc);
+    await manager.startListening({ peerId, host: '127.0.0.1', port: 0 });
+    const port = manager.getListeningPort()!;
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/metadata`, {
+        headers: { accept: 'application/octet-stream, application/json' },
+      });
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toBe('application/json');
+      expect(await res.json()).toEqual(customDoc);
+    } finally {
+      await manager.stopListening();
+    }
+  });
+
+  it('keeps sellers with maxConcurrency >= 65536 discoverable by falling back from lossy u16 binary to JSON', async () => {
+    const wallet = new Wallet(Wallet.createRandom().privateKey);
+    const peerId = toPeerId(wallet.address.slice(2).toLowerCase());
+    const unsigned: PeerMetadata = {
+      peerId,
+      version: 20,
+      region: 'us-east-1',
+      timestamp: Date.now(),
+      providers: [{
+        provider: 'openai',
+        services: ['gpt-4o'],
+        defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        maxConcurrency: 65536,
+        currentLoad: 0,
+      }],
+      signature: '',
+    };
+    const signed: PeerMetadata = {
+      ...unsigned,
+      signature: bytesToHex(signData(wallet, encodeMetadataForSigning(unsigned))),
+    };
+
+    const manager = new ConnectionManager();
+    manager.setMetadataProvider(() => signed);
+    await manager.startListening({ peerId, host: '127.0.0.1', port: 0 });
+    const port = manager.getListeningPort()!;
+    try {
+      const resolver = new HttpMetadataResolver({ preferBinary: true });
+      const resolved = await resolver.resolveRaw({ host: '127.0.0.1', port });
+      expect(resolved).not.toBeNull();
+      // Must serve JSON rather than u16-wrapped binary (where 65536 becomes 0 and fails validation).
+      expect(resolved?.rawBytes).toBeUndefined();
+      expect(resolved?.metadata.providers[0]?.maxConcurrency).toBe(65536);
+
+      const peerLookup = new PeerLookup({
+        ...DEFAULT_LOOKUP_CONFIG,
+        dht: new DHTNode({ peerId: '00'.repeat(20), port: 0, bootstrapNodes: [] }),
+        metadataResolver: resolver,
+      });
+      const result = await (peerLookup as unknown as {
+        _resolveSinglePeer(peer: { host: string; port: number }): Promise<{ metadata: PeerMetadata } | null>;
+      })._resolveSinglePeer({ host: '127.0.0.1', port });
+      expect(result?.metadata.peerId).toBe(peerId);
+      expect(result?.metadata.providers[0]?.maxConcurrency).toBe(65536);
+    } finally {
+      await manager.stopListening();
+    }
+  });
+
+  it('honors Accept q=0 binary opt-outs and sets Vary headers on metadata responses', async () => {
+    expect(parseAcceptsBinaryMetadata(Buffer.from('Accept: application/octet-stream\r\n\r\n'))).toBe(true);
+    expect(parseAcceptsBinaryMetadata(Buffer.from('Accept: application/json, application/octet-stream;q=0.5\r\n\r\n'))).toBe(true);
+    expect(parseAcceptsBinaryMetadata(Buffer.from('Accept: application/json, application/octet-stream;q=0\r\n\r\n'))).toBe(false);
+    expect(parseAcceptsBinaryMetadata(Buffer.from('Accept: application/octet-stream; q=0.000\r\n\r\n'))).toBe(false);
+    expect(parseAcceptsBinaryMetadata(Buffer.from('Accept: application/octet-stream-custom\r\n\r\n'))).toBe(false);
+    expect(parseAcceptsBinaryMetadata(Buffer.from('Accept: */*\r\n\r\n'))).toBe(false);
+
+    const wallet = new Wallet(Wallet.createRandom().privateKey);
+    const peerId = toPeerId(wallet.address.slice(2).toLowerCase());
+    const unsigned: PeerMetadata = {
+      peerId,
+      version: 20,
+      region: 'us-east-1',
+      timestamp: Date.now(),
+      providers: [{
+        provider: 'openai',
+        services: ['gpt-4o'],
+        defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        maxConcurrency: 4,
+        currentLoad: 0,
+      }],
+      signature: '',
+    };
+    const signed: PeerMetadata = {
+      ...unsigned,
+      signature: bytesToHex(signData(wallet, encodeMetadataForSigning(unsigned))),
+    };
+
+    const manager = new ConnectionManager();
+    manager.setMetadataProvider(() => signed);
+    await manager.startListening({ peerId, host: '127.0.0.1', port: 0 });
+    const port = manager.getListeningPort()!;
+    try {
+      const optOutRes = await fetch(`http://127.0.0.1:${port}/metadata`, {
+        headers: { accept: 'application/json, application/octet-stream;q=0' },
+      });
+      expect(optOutRes.status).toBe(200);
+      expect(optOutRes.headers.get('content-type')).toBe('application/json');
+      expect(optOutRes.headers.get('vary')).toBe('Accept, X-Antseed-Metadata-Version');
+      expect(((await optOutRes.json()) as PeerMetadata).peerId).toBe(peerId);
+
+      const optInRes = await fetch(`http://127.0.0.1:${port}/metadata`, {
+        headers: { accept: 'application/octet-stream, application/json' },
+      });
+      expect(optInRes.status).toBe(200);
+      expect(optInRes.headers.get('content-type')).toBe('application/octet-stream');
+      expect(optInRes.headers.get('vary')).toBe('Accept, X-Antseed-Metadata-Version');
+      const binBytes = new Uint8Array(await optInRes.arrayBuffer());
+      expect(verifyAndDecodeMetadataBytes(binBytes)?.peerId).toBe(peerId);
+    } finally {
+      await manager.stopListening();
+    }
+  });
 });

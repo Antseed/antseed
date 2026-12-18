@@ -27,18 +27,32 @@ import {
   type StoredChannel,
 } from '@antseed/buyer-core';
 import {
+  CONNECTION_CAPABILITY_SIGNED_SDP_V1,
   MessageType,
+  announcedPrice,
+  base64Bytes,
   mergeProviderAnnouncements,
   toPeerId,
+  verifyAndDecodeMetadata,
+  verifyAndDecodeMetadataBytes,
   type CloseChannelResultPayload,
   type PeerMetadata,
   type PeerId,
+  type ProviderAnnouncement,
   type SerializedHttpRequest,
   type SerializedHttpResponse,
+  type ServiceApiProtocol,
 } from '@antseed/protocol';
-import { SellerConnection, type ConnectionOptions, type RtcEnvironment } from './connection.js';
+import { METADATA_VERSION as DISCOVERY_METADATA_VERSION } from '@antseed/protocol/peer-metadata';
+import {
+  SellerConnection,
+  mergeSellerCapabilities,
+  requiresSignedSdp,
+  type ConnectionOptions,
+  type RtcEnvironment,
+} from './connection.js';
 import { IndexedDbChannelStore, MemoryChannelStore } from './channel-store.js';
-import { signerFromPrivateKey } from './identity.js';
+import { SdpNonceReplayGuard, signerFromPrivateKey } from './identity.js';
 import { BuyerTabLock, type WebLockManagerLike } from './tab-lock.js';
 
 export interface SellerSummary extends BuyerPeerView {
@@ -84,6 +98,12 @@ export interface ClientOptions {
   onPersistenceError?: (error: Error) => void;
   /** Reject non-empty DHT snapshots older than this. Defaults to 15 minutes. */
   maxSellerSnapshotAgeMs?: number;
+  /** Reject signed peer metadata older than this. Defaults to 30 minutes. */
+  maxAnnouncementAgeMs?: number;
+  /** Reject signed peer metadata timestamped further in the future than this. Defaults to 5 minutes. */
+  maxFutureSkewMs?: number;
+  /** Optional bounded BCP-47 locales for JSON-only signature verification against older relays. */
+  legacyMetadataLocales?: string[];
   /** Override RTCPeerConnection/WebSocket (browser globals by default). */
   env?: Partial<RtcEnvironment>;
   /**
@@ -131,11 +151,20 @@ const BASE_MAINNET: WebPaymentConfig = {
 // Stay under the ~256 KiB SCTP message ceiling browsers negotiate with
 // libdatachannel sellers; the shared mux default (512 KiB) assumes node peers.
 const BROWSER_UPLOAD_THRESHOLD_BYTES = 192 * 1024;
+const DEFAULT_MAX_ANNOUNCEMENT_AGE_MS = 30 * 60_000;
+const DEFAULT_MAX_FUTURE_SKEW_MS = 5 * 60_000;
 
 interface SessionWiring {
   conn: SellerConnection;
   proxyMux: ProxyMux;
   verificationMux: VerificationMux;
+}
+
+interface PendingSession {
+  attemptId: symbol;
+  promise: Promise<SessionWiring>;
+  enforcedSignedSdp: boolean;
+  controller: AbortController;
 }
 
 export class AntseedWebClient {
@@ -147,7 +176,9 @@ export class AntseedWebClient {
   private readonly handler: BuyerRequestHandler;
   readonly negotiator: BuyerPaymentNegotiator;
   private readonly sessions = new Map<PeerId, SessionWiring>();
-  private readonly sessionPromises = new Map<PeerId, Promise<SessionWiring>>();
+  private readonly sessionPromises = new Map<PeerId, PendingSession>();
+  private readonly signedSdpPeers = new Set<PeerId>();
+  private readonly sdpReplayGuard = new SdpNonceReplayGuard();
   private closed = false;
 
   constructor(
@@ -251,7 +282,7 @@ export class AntseedWebClient {
         negotiator: this.negotiator,
         verificationStorage: null,
         verificationSampler: null,
-        getConnection: (peer) => this.requireSession(peer.peerId).then((s) => s.conn),
+        getConnection: (peer) => this.requireSession(peer.peerId, peer.capabilities).then((s) => s.conn),
         getMux: (peerId) => this.sessions.get(peerId)!.proxyMux,
         getVerificationMux: (peerId) => this.sessions.get(peerId)!.verificationMux,
         registerPaymentMux: () => {},
@@ -309,30 +340,76 @@ export class AntseedWebClient {
   }
 
   async sellers(): Promise<SellerSummary[]> {
-    const res = await fetch(`${this.options.relayUrl.replace(/\/$/, '')}/sellers`);
+    const res = await fetch(
+      `${this.options.relayUrl.replace(/\/$/, '')}/sellers?maxVersion=${DISCOVERY_METADATA_VERSION}`,
+    );
     if (!res.ok) throw new Error(`relay /sellers failed: ${res.status}`);
-    const body = (await res.json()) as {
-      peers: PeerMetadata[];
-      static: { peerId: string; host: string; port: number }[];
-      updatedAt: string;
-    };
-    let useDiscoveredPeers = body.peers.length > 0;
+    const raw = (await res.json()) as {
+      peers?: PeerMetadata[];
+      rawMetadata?: Record<string, string>;
+      static?: { peerId: string; host: string; port: number }[];
+      updatedAt?: string;
+    } | null;
+    const body = raw && typeof raw === 'object' ? raw : {};
+    const rawPeers = Array.isArray(body.peers) ? body.peers : [];
+    const rawStatic = Array.isArray(body.static) ? body.static : [];
+    const rawMetadataMap = body.rawMetadata && typeof body.rawMetadata === 'object' && !Array.isArray(body.rawMetadata)
+      ? body.rawMetadata
+      : null;
+    let useDiscoveredPeers = rawPeers.length > 0;
     if (useDiscoveredPeers) {
-      const updatedAt = Date.parse(body.updatedAt);
+      const updatedAt = Date.parse(body.updatedAt ?? '');
       const maxAge = this.options.maxSellerSnapshotAgeMs ?? 15 * 60_000;
       if (!Number.isFinite(updatedAt) || Date.now() - updatedAt > maxAge) {
-        if (body.static.length === 0) throw new Error('relay seller snapshot is stale');
+        if (rawStatic.length === 0) throw new Error('relay seller snapshot is stale');
         useDiscoveredPeers = false;
       }
     }
     const byId = new Map<string, SellerSummary>();
-    for (const entry of body.static) {
+    for (const entry of rawStatic) {
       const peerId = toPeerId(entry.peerId.toLowerCase());
       byId.set(peerId, { peerId, providers: [], publicAddress: `${entry.host}:${entry.port}` });
     }
     if (useDiscoveredPeers) {
-      for (const metadata of body.peers) {
-        const peer = sellerSummaryFromMetadata(metadata);
+      const now = Date.now();
+      const maxAnnouncementAgeMs = this.options.maxAnnouncementAgeMs ?? DEFAULT_MAX_ANNOUNCEMENT_AGE_MS;
+      const maxFutureSkewMs = this.options.maxFutureSkewMs ?? DEFAULT_MAX_FUTURE_SKEW_MS;
+      for (const metadata of rawPeers) {
+        const peerKey = typeof metadata?.peerId === 'string' ? metadata.peerId.toLowerCase() : null;
+        const rawEntry = peerKey && rawMetadataMap && Object.prototype.hasOwnProperty.call(rawMetadataMap, peerKey)
+          ? rawMetadataMap[peerKey]
+          : undefined;
+        let verified: PeerMetadata | null;
+        if (rawEntry !== undefined) {
+          // Verify exact signed wire bytes directly so browser locale never drops valid sellers.
+          const rawBytes = typeof rawEntry === 'string' ? decodeBase64(rawEntry) : null;
+          verified = rawBytes ? verifyAndDecodeMetadataBytes(rawBytes) : null;
+          if (verified && verified.peerId !== peerKey) verified = null;
+        } else {
+          // Backward compatibility for relays that have not yet shipped rawMetadata.
+          verified = verifyAndDecodeMetadata(
+            metadata,
+            this.options.legacyMetadataLocales
+              ? { legacyLocales: this.options.legacyMetadataLocales }
+              : undefined,
+          );
+        }
+        if (!verified) continue;
+        // Bound the signed timestamp itself so a relay cannot replay stale metadata with a forged updatedAt.
+        const ageMs = now - verified.timestamp;
+        if (ageMs > maxAnnouncementAgeMs || ageMs < -maxFutureSkewMs) continue;
+        if (verified.capabilities?.includes(CONNECTION_CAPABILITY_SIGNED_SDP_V1)) {
+          this.signedSdpPeers.add(verified.peerId);
+          const pending = this.sessionPromises.get(verified.peerId);
+          if (pending && !pending.enforcedSignedSdp) {
+            pending.controller.abort(new Error(`Seller ${verified.peerId} requires signed SDP`));
+          }
+        }
+        // Withhold unit-priced offers whose JSON decimal prices cannot be represented faithfully
+        // in float32 wire bytes so browser billing never diverges from the seller's exact plan.
+        const sanitized = stripUnfaithfulUnitBilling(verified, metadata);
+        if (!sanitized) continue;
+        const peer = sellerSummaryFromMetadata(sanitized);
         byId.set(peer.peerId, peer);
       }
     }
@@ -351,41 +428,150 @@ export class AntseedWebClient {
       ? {}
       : seller as unknown as Partial<BuyerPeerView>;
     const peerView: BuyerPeerView = { ...sellerView, ...peer, peerId };
-    await this.requireSession(peerId);
+    await this.requireSession(peerId, peerView.capabilities);
     return new SellerSession(this, peerView);
   }
 
+  private effectivePolicyForPeer(
+    peerId: PeerId,
+    sellerCapabilities?: string[],
+  ): { effectiveCapabilities: string[] | undefined; needSignedSdp: boolean } {
+    const peerCapabilities = this.signedSdpPeers.has(peerId)
+      ? mergeSellerCapabilities(sellerCapabilities, [CONNECTION_CAPABILITY_SIGNED_SDP_V1])
+      : sellerCapabilities;
+    const effectiveCapabilities = mergeSellerCapabilities(
+      this.options.connection?.sellerCapabilities,
+      peerCapabilities,
+    );
+    return {
+      effectiveCapabilities,
+      needSignedSdp: requiresSignedSdp(this.options.connection, effectiveCapabilities),
+    };
+  }
+
   /** @internal */
-  async requireSession(peerId: PeerId): Promise<SessionWiring> {
+  async requireSession(peerId: PeerId, sellerCapabilities?: string[]): Promise<SessionWiring> {
     this.assertOpen();
+    if (sellerCapabilities?.includes(CONNECTION_CAPABILITY_SIGNED_SDP_V1)) {
+      this.signedSdpPeers.add(peerId);
+    }
+    const { effectiveCapabilities, needSignedSdp } = this.effectivePolicyForPeer(peerId, sellerCapabilities);
+
     const existing = this.sessions.get(peerId);
     if (existing) {
-      if (existing.conn.isOpen) return existing;
-      // Close a lingering (e.g. mid-connect) session before overwriting it.
+      if (existing.conn.isOpen && (!needSignedSdp || existing.conn.authenticatedSdp)) {
+        return existing;
+      }
+      // Tear down stale sessions or unsigned legacy sessions when a stricter policy applies.
       existing.conn.close();
       this.dropSession(peerId);
     }
 
     const pending = this.sessionPromises.get(peerId);
-    if (pending) return pending;
+    if (pending && (!needSignedSdp || pending.enforcedSignedSdp)) {
+      return pending.promise;
+    }
 
-    const opening = this.openSession(peerId);
-    this.sessionPromises.set(peerId, opening);
+    // Cancel any superseded legacy handshake BEFORE opening its signed replacement so a
+    // delayed legacy hello can never arrive second and cause the seller to drop the signed session.
+    if (pending) {
+      pending.controller.abort(new Error('session superseded by stricter transport policy'));
+    }
+
+    const attemptId = Symbol('session-attempt');
+    const controller = new AbortController();
+    const opening = this.openSession(peerId, effectiveCapabilities, needSignedSdp, attemptId, controller);
+    this.sessionPromises.set(peerId, { attemptId, promise: opening, enforcedSignedSdp: needSignedSdp, controller });
     try {
       return await opening;
     } finally {
-      if (this.sessionPromises.get(peerId) === opening) {
+      if (this.sessionPromises.get(peerId)?.attemptId === attemptId) {
         this.sessionPromises.delete(peerId);
       }
     }
   }
 
-  private async openSession(peerId: PeerId): Promise<SessionWiring> {
+  private async openSession(
+    peerId: PeerId,
+    sellerCapabilities: string[] | undefined,
+    enforcedSignedSdp: boolean,
+    attemptId: symbol,
+    controller: AbortController,
+  ): Promise<SessionWiring> {
+    const followReplacement = (): Promise<SessionWiring> | null => {
+      const strictRequired = enforcedSignedSdp
+        || this.effectivePolicyForPeer(peerId, sellerCapabilities).needSignedSdp;
+      const currentPending = this.sessionPromises.get(peerId);
+      if (
+        currentPending
+        && currentPending.attemptId !== attemptId
+        && (!strictRequired || currentPending.enforcedSignedSdp)
+      ) {
+        return currentPending.promise;
+      }
+      const live = this.sessions.get(peerId);
+      if (live?.conn.isOpen && (!strictRequired || live.conn.authenticatedSdp)) {
+        return Promise.resolve(live);
+      }
+      return null;
+    };
+
+    const configuredSignal = this.options.connection?.signal;
+    const forwardAbort = (): void => {
+      controller.abort(configuredSignal?.reason);
+    };
+    if (configuredSignal) {
+      if (configuredSignal.aborted) {
+        controller.abort(configuredSignal.reason);
+      } else {
+        configuredSignal.addEventListener('abort', forwardAbort, { once: true });
+      }
+    }
+
     const bridgeUrl = `${this.options.relayUrl.replace(/\/$/, '').replace(/^http/, 'ws')}/bridge/${peerId}`;
-    const conn = await SellerConnection.connect(bridgeUrl, this.identity.wallet, this.env, this.options.connection);
+    let conn: SellerConnection;
+    try {
+      conn = await SellerConnection.connect(bridgeUrl, this.identity.wallet, this.env, {
+        ...this.options.connection,
+        sellerPeerId: peerId,
+        replayGuard: this.options.connection?.replayGuard ?? this.sdpReplayGuard,
+        signal: controller.signal,
+        ...(sellerCapabilities ? { sellerCapabilities } : {}),
+      });
+    } catch (error) {
+      // A superseded legacy handshake is cancelled (or closed by the seller) when a stricter
+      // concurrent connect arrives; let the caller follow the replacement instead of failing.
+      if (!this.closed && this.sessionPromises.get(peerId)?.attemptId !== attemptId) {
+        const replacement = followReplacement();
+        if (replacement) return replacement;
+      }
+      throw error;
+    } finally {
+      configuredSignal?.removeEventListener('abort', forwardAbort);
+    }
     if (this.closed) {
       conn.close();
       throw new Error('AntseedWebClient is closed');
+    }
+    // Never let a superseded legacy handshake clobber a stricter in-flight or live session.
+    if (this.sessionPromises.get(peerId)?.attemptId !== attemptId) {
+      conn.close();
+      const replacement = followReplacement();
+      if (replacement) return replacement;
+      throw new Error('session superseded by stricter transport policy');
+    }
+    // Re-evaluate per-peer policy before publishing: concurrent verified discovery can make
+    // signed SDP mandatory while an unsigned handshake was still in flight.
+    const { needSignedSdp: currentNeedSignedSdp } = this.effectivePolicyForPeer(peerId, sellerCapabilities);
+    if (currentNeedSignedSdp && !conn.authenticatedSdp) {
+      conn.close();
+      const replacement = followReplacement();
+      if (replacement) return replacement;
+      throw new Error(`Seller ${peerId} requires signed SDP`);
+    }
+    // Pin signed-SDP enforcement for this seller once an authenticated answer is verified.
+    if (conn.authenticatedSdp) {
+      this.signedSdpPeers.add(peerId);
     }
     const proxyMux = new ProxyMux(conn, { uploadThresholdBytes: BROWSER_UPLOAD_THRESHOLD_BYTES });
     const verificationMux = new VerificationMux(conn);
@@ -400,9 +586,10 @@ export class AntseedWebClient {
         void proxyMux.handleFrame(frame).catch((error: unknown) => this.failSession(peerId, error));
       }
     };
-    conn.onClose = () => this.dropSession(peerId);
-
     const wiring: SessionWiring = { conn, proxyMux, verificationMux };
+    conn.onClose = () => {
+      if (this.sessions.get(peerId) === wiring) this.dropSession(peerId);
+    };
     this.sessions.set(peerId, wiring);
     return wiring;
   }
@@ -413,7 +600,7 @@ export class AntseedWebClient {
     req: SerializedHttpRequest,
     callbacks?: { onChunk?: (data: Uint8Array, done: boolean) => void },
   ): Promise<SerializedHttpResponse> {
-    const session = await this.requireSession(peer.peerId);
+    const session = await this.requireSession(peer.peerId, peer.capabilities);
     await this.negotiator.recoverPendingReserveBeforeRequest(peer, session.conn);
     const streamCallbacks = callbacks?.onChunk
       ? {
@@ -472,6 +659,9 @@ export class AntseedWebClient {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    for (const pending of this.sessionPromises.values()) {
+      pending.controller.abort(new Error('AntseedWebClient is closed'));
+    }
     await this.negotiator.drainPendingNeedAuth();
     this.closeAll();
     this.negotiator.cleanup();
@@ -488,7 +678,7 @@ export class AntseedWebClient {
     peer: BuyerPeerView,
     options?: { includeAuth?: boolean; timeoutMs?: number },
   ): Promise<CloseChannelResultPayload> {
-    const session = await this.requireSession(peer.peerId);
+    const session = await this.requireSession(peer.peerId, peer.capabilities);
     const result = await this.negotiator.requestChannelClose(peer.peerId, session.conn, options);
     await this.store.flush?.();
     return result;
@@ -627,4 +817,158 @@ function resolveWallet(options: ClientOptions): BuyerSigner {
     ?? (options.privateKey ? signerFromPrivateKey(options.privateKey) : null);
   if (!wallet) throw new Error('provide privateKey or wallet');
   return wallet;
+}
+
+function decodeBase64(b64: string): Uint8Array | null {
+  return b64.length === 0 || b64.length > 512 * 1024 ? null : base64Bytes(b64);
+}
+
+function modelHasUnfaithfulPrice(model: unknown): boolean {
+  if (!model || typeof model !== 'object') return false;
+  const components = (model as { components?: unknown }).components;
+  if (!Array.isArray(components)) return false;
+  for (const component of components) {
+    if (!component || typeof component !== 'object') continue;
+    const priceUsd = (component as { priceUsd?: unknown }).priceUsd;
+    if (
+      typeof priceUsd === 'number'
+      && Number.isFinite(priceUsd)
+      && priceUsd !== announcedPrice(priceUsd)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Strips any unit-billed service/protocol whose JSON decimal price loses precision
+ * under float32 wire signing, so browser buyers never compute a mismatched payment
+ * plan against the seller and never trust unauthenticated JSON decimal digits.
+ * Returns null if every provider on the announcement becomes empty after stripping.
+ */
+function stripUnfaithfulUnitBilling(
+  verified: PeerMetadata,
+  rawJson?: PeerMetadata,
+): PeerMetadata | null {
+  const rawProviders = Array.isArray(rawJson?.providers) ? rawJson.providers : [];
+  if (rawProviders.length === 0) return verified;
+
+  let changed = false;
+  const sanitizedProviders: ProviderAnnouncement[] = [];
+
+  for (let i = 0; i < verified.providers.length; i += 1) {
+    const provider = verified.providers[i]!;
+    const rawProvider = rawProviders[i]?.provider === provider.provider
+      ? rawProviders[i]
+      : rawProviders.find((candidate) => candidate?.provider === provider.provider);
+    const rawModels = rawProvider?.serviceUnitBillingModels;
+    const verifiedModels = provider.serviceUnitBillingModels;
+    if (!rawModels || !verifiedModels) {
+      sanitizedProviders.push(provider);
+      continue;
+    }
+
+    const blockedByService = new Map<string, Set<ServiceApiProtocol>>();
+    for (const [service, protocolModels] of Object.entries(rawModels)) {
+      if (!protocolModels || typeof protocolModels !== 'object') continue;
+      for (const [protocol, model] of Object.entries(protocolModels)) {
+        if (modelHasUnfaithfulPrice(model)) {
+          let blocked = blockedByService.get(service);
+          if (!blocked) {
+            blocked = new Set<ServiceApiProtocol>();
+            blockedByService.set(service, blocked);
+          }
+          blocked.add(protocol as ServiceApiProtocol);
+        }
+      }
+    }
+
+    if (blockedByService.size === 0) {
+      sanitizedProviders.push(provider);
+      continue;
+    }
+
+    changed = true;
+    const nextModels: NonNullable<ProviderAnnouncement['serviceUnitBillingModels']> = {};
+    const nextProtocols: NonNullable<ProviderAnnouncement['serviceApiProtocols']> = provider.serviceApiProtocols
+      ? { ...provider.serviceApiProtocols }
+      : {};
+    const removedServices = new Set<string>();
+
+    for (const [service, protocolModels] of Object.entries(verifiedModels)) {
+      const blocked = blockedByService.get(service);
+      if (!blocked) {
+        nextModels[service] = protocolModels;
+        continue;
+      }
+      const remainingModels: Partial<Record<ServiceApiProtocol, NonNullable<typeof protocolModels>[ServiceApiProtocol]>> = {};
+      for (const [protocol, model] of Object.entries(protocolModels)) {
+        if (!blocked.has(protocol as ServiceApiProtocol)) {
+          remainingModels[protocol as ServiceApiProtocol] = model;
+        }
+      }
+      if (Object.keys(remainingModels).length > 0) {
+        nextModels[service] = remainingModels;
+      }
+
+      if (nextProtocols[service]) {
+        const filtered = nextProtocols[service]!.filter((p) => !blocked.has(p));
+        if (filtered.length > 0) {
+          nextProtocols[service] = filtered;
+        } else {
+          delete nextProtocols[service];
+          removedServices.add(service);
+        }
+      } else if (Object.keys(remainingModels).length === 0) {
+        removedServices.add(service);
+      }
+    }
+
+    const hadExplicitServices = provider.services.length > 0;
+    const nextServices = removedServices.size > 0
+      ? provider.services.filter((s) => !removedServices.has(s))
+      : provider.services;
+    if (hadExplicitServices && nextServices.length === 0) {
+      continue;
+    }
+
+    const omitRemoved = <T>(map: Record<string, T> | undefined): Record<string, T> | undefined => {
+      if (!map || removedServices.size === 0) return map;
+      const entries = Object.entries(map).filter(([service]) => !removedServices.has(service));
+      return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+    };
+
+    const nextProvider: ProviderAnnouncement = {
+      ...provider,
+      services: nextServices,
+    };
+    if (Object.keys(nextModels).length > 0) nextProvider.serviceUnitBillingModels = nextModels;
+    else delete nextProvider.serviceUnitBillingModels;
+    if (provider.serviceApiProtocols) {
+      if (Object.keys(nextProtocols).length > 0) nextProvider.serviceApiProtocols = nextProtocols;
+      else delete nextProvider.serviceApiProtocols;
+    }
+    const nextPricing = omitRemoved(provider.servicePricing);
+    if (nextPricing) nextProvider.servicePricing = nextPricing;
+    else delete nextProvider.servicePricing;
+    const nextCategories = omitRemoved(provider.serviceCategories);
+    if (nextCategories) nextProvider.serviceCategories = nextCategories;
+    else delete nextProvider.serviceCategories;
+    const nextCaps = omitRemoved(provider.serviceCapabilities);
+    if (nextCaps) nextProvider.serviceCapabilities = nextCaps;
+    else delete nextProvider.serviceCapabilities;
+    const nextHealth = omitRemoved(provider.serviceHealth);
+    if (nextHealth) nextProvider.serviceHealth = nextHealth;
+    else delete nextProvider.serviceHealth;
+    const nextPerf = omitRemoved(provider.servicePerformance);
+    if (nextPerf) nextProvider.servicePerformance = nextPerf;
+    else delete nextProvider.servicePerformance;
+
+    sanitizedProviders.push(nextProvider);
+  }
+
+  if (!changed) return verified;
+  if (verified.providers.length > 0 && sanitizedProviders.length === 0) return null;
+  return { ...verified, providers: sanitizedProviders };
 }

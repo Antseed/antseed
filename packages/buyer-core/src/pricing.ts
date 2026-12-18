@@ -5,6 +5,7 @@ import {
   isFreeUnitBillingModel,
   validateUnitBillingModelV1,
 } from '@antseed/protocol/billing';
+import { announcedPrice } from '@antseed/protocol/peer-metadata';
 
 /** Token pricing for a service (USDC per million tokens). */
 export interface ServicePricing {
@@ -15,28 +16,12 @@ export interface ServicePricing {
 }
 
 export {
+  announcedPrice,
   isFreeUnitBillingModel,
   validateUnitBillingModelV1,
 };
 
 const textDecoder = new TextDecoder();
-
-/**
- * A price as peer metadata carries it. Metadata encodes prices as float32;
- * this is the shortest decimal with the same float32 (0.7 stays 0.7, not
- * 0.699999988). A seller that bills, and a colony pool that pays its workers,
- * by this number and a buyer that reads it from the metadata price an answer
- * the same, to the base unit.
- */
-export function announcedPrice(price: number): number {
-  const single = Math.fround(price);
-  if (!Number.isFinite(single)) return single;
-  for (let digits = 1; digits <= 9; digits++) {
-    const candidate = Number(single.toPrecision(digits));
-    if (Math.fround(candidate) === single) return candidate;
-  }
-  return single;
-}
 
 /** `pricing` at its announced prices (announcedPrice). An unset cached-input price stays unset, an explicit zero stays zero. */
 export function announcedServicePricing<T extends ServicePricing>(pricing: T): T {

@@ -1,4 +1,5 @@
 export * from './messages.js';
+export * from './base64.js';
 export * from './peer-id.js';
 export * from './http.js';
 export * from './framing.js';
@@ -21,7 +22,28 @@ export * from './colony-pool.js';
 export * from './reasoning.js';
 export { canonicalModelKey, findModelById, sameCanonicalModel } from './model-identity.js';
 // Both signatures (SpendingAuth metadata, 2n) and peer-metadata (discovery
-// records, 10) define METADATA_VERSION. The root export keeps the payments
-// one, matching @antseed/node's public API; use the ./peer-metadata subpath
-// for the discovery constant.
+// records, 10) define METADATA_VERSION and encodeMetadata. The root export
+// keeps the payments ones, matching @antseed/node's public API; use the
+// ./peer-metadata and ./metadata-codec subpaths for the discovery symbols.
 export { METADATA_VERSION } from './signatures.js';
+export {
+  appendMetadataSignature,
+  decodeMetadata,
+  encodeMetadataForSigning,
+  findVerifiedMetadataBody,
+  getMetadataCodec,
+  hasFaithfulBinaryRepresentation,
+  hasFaithfulUnitBillingPrices,
+  metadataVersionIntroducing,
+  negotiateMetadataVersion,
+  SERVED_METADATA_VERSIONS,
+  verifyAndDecodeMetadata,
+  verifyAndDecodeMetadataBytes,
+  verifyMetadataSignature,
+  type MetadataEncodeOptions,
+  type MetadataVersionCodec,
+  type MetadataVocabulary,
+  type MetadataVocabularyNameKind,
+  type VerifyMetadataBytesOptions,
+  type VerifyMetadataOptions,
+} from './metadata/index.js';

@@ -1,4 +1,4 @@
-import { verifySignature, hexToBytes } from "../p2p/identity.js";
+import { hexToBytes } from "../p2p/identity.js";
 import type { DHTNode } from "./dht-node.js";
 import {
   ANTSEED_WILDCARD_TOPIC,
@@ -9,7 +9,12 @@ import {
   topicToInfoHash,
 } from "./dht-node.js";
 import type { PeerMetadata } from "./peer-metadata.js";
-import { encodeMetadataForSigning } from "./metadata-codec.js";
+import {
+  appendMetadataSignature,
+  findVerifiedMetadataBody,
+  hasFaithfulBinaryRepresentation,
+  verifyAndDecodeMetadataBytes,
+} from "./metadata-codec.js";
 import type { MetadataResolver, PeerEndpoint } from "./metadata-resolver.js";
 import { validateMetadata } from "./metadata-validator.js";
 import { debugLog, debugWarn } from "../utils/debug.js";
@@ -65,6 +70,8 @@ export const DEFAULT_LOOKUP_CONFIG: Omit<LookupConfig, "dht" | "metadataResolver
 
 export interface LookupResult {
   metadata: PeerMetadata;
+  /** Exact wire bytes (`body || signature`) whose signature verified on this host. */
+  signedMetadataBytes?: Uint8Array;
   host: string;
   port: number;
 }
@@ -360,6 +367,11 @@ export class PeerLookup {
   }
 
   private async _resolveSinglePeer(peer: PeerEndpoint): Promise<LookupResult | null> {
+    if (this.config.metadataResolver.resolveRaw) {
+      const resolved = await this.config.metadataResolver.resolveRaw(peer);
+      if (resolved === null) return null;
+      return this._validateResolvedMetadata(peer, resolved.metadata, resolved.rawBytes);
+    }
     const metadata = await this.config.metadataResolver.resolve(peer);
     if (metadata === null) {
       return null;
@@ -371,12 +383,30 @@ export class PeerLookup {
   private async _validateResolvedMetadata(
     peer: PeerEndpoint,
     metadata: PeerMetadata,
+    rawBytes?: Uint8Array,
   ): Promise<LookupResult | null> {
     const endpoint = `${peer.host}:${peer.port}`;
-    const version = metadata.version;
+    let activeMetadata = metadata;
+    let signedMetadataBytes: Uint8Array | undefined;
 
+    if (this.config.requireValidSignature && rawBytes) {
+      const verifiedRaw = verifyAndDecodeMetadataBytes(rawBytes);
+      if (!verifiedRaw || verifiedRaw.peerId !== metadata.peerId.toLowerCase()) {
+        debugWarn(
+          `[PeerLookup] Dropping ${metadata.version} metadata from ${endpoint}: invalid raw signature `
+          + `peerId=${metadata.peerId?.slice(0, 12) ?? 'unknown'}...`,
+        );
+        return null;
+      }
+      if (metadata.resolvedAtMs !== undefined) verifiedRaw.resolvedAtMs = metadata.resolvedAtMs;
+      if (metadata.serverDateMs !== undefined) verifiedRaw.serverDateMs = metadata.serverDateMs;
+      activeMetadata = verifiedRaw;
+      signedMetadataBytes = rawBytes;
+    }
+
+    const version = activeMetadata.version;
     try {
-      const schemaErrors = validateMetadata(metadata);
+      const schemaErrors = validateMetadata(activeMetadata);
       if (schemaErrors.length > 0) {
         debugWarn(
           `[PeerLookup] Dropping ${version} metadata from ${endpoint}: invalid schema `
@@ -392,26 +422,32 @@ export class PeerLookup {
       return null;
     }
 
-    if (this.config.requireValidSignature) {
-      const valid = await this.verifyMetadataSignature(metadata);
-      if (!valid) {
+    if (this.config.requireValidSignature && !signedMetadataBytes) {
+      const signature = hexToBytes(activeMetadata.signature);
+      const verifiedBody = findVerifiedMetadataBody(activeMetadata, signature);
+      if (!verifiedBody) {
         debugWarn(
           `[PeerLookup] Dropping ${version} metadata from ${endpoint}: invalid signature `
-          + `peerId=${metadata.peerId?.slice(0, 12) ?? 'unknown'}...`,
+          + `peerId=${activeMetadata.peerId?.slice(0, 12) ?? 'unknown'}...`,
         );
         return null;
+      }
+      // Only attach reconstructed wire bytes when the document round-trips faithfully;
+      // otherwise keep exact JSON metadata without forwarding lossy float32/u16 bytes.
+      if (hasFaithfulBinaryRepresentation(activeMetadata)) {
+        signedMetadataBytes = appendMetadataSignature(verifiedBody, signature);
       }
     }
 
     if (!this.config.allowStaleMetadata) {
-      const freshness = this.getMetadataFreshness(metadata);
+      const freshness = this.getMetadataFreshness(activeMetadata);
       if (freshness.stale) {
         debugWarn(
           `[PeerLookup] Dropping ${version} metadata from ${endpoint}: stale `
           + `ageMs=${freshness.ageMs} maxAgeMs=${this.config.maxAnnouncementAgeMs} `
           + `reference=${freshness.reference} `
           + `clientServerSkewMs=${freshness.clientServerSkewMs ?? 'unknown'} `
-          + `peerId=${metadata.peerId?.slice(0, 12) ?? 'unknown'}...`,
+          + `peerId=${activeMetadata.peerId?.slice(0, 12) ?? 'unknown'}...`,
         );
         return null;
       }
@@ -422,29 +458,26 @@ export class PeerLookup {
           + `serverAgeMs=${freshness.ageMs} `
           + `clientServerSkewMs=${freshness.clientServerSkewMs ?? 'unknown'} `
           + `maxAgeMs=${this.config.maxAnnouncementAgeMs} `
-          + `peerId=${metadata.peerId?.slice(0, 12) ?? 'unknown'}...`,
+          + `peerId=${activeMetadata.peerId?.slice(0, 12) ?? 'unknown'}...`,
         );
       }
     }
 
     debugLog(
-      `[PeerLookup] Accepted ${version} metadata from ${endpoint}: peerId=${metadata.peerId.slice(0, 12)}... `
-      + `displayName=${JSON.stringify(metadata.displayName ?? null)} `
-      + `providers=${metadata.providers.length}`,
+      `[PeerLookup] Accepted ${version} metadata from ${endpoint}: peerId=${activeMetadata.peerId.slice(0, 12)}... `
+      + `displayName=${JSON.stringify(activeMetadata.displayName ?? null)} `
+      + `providers=${activeMetadata.providers.length}`,
     );
-    return { metadata, host: peer.host, port: peer.port };
+    return {
+      metadata: activeMetadata,
+      ...(signedMetadataBytes ? { signedMetadataBytes } : {}),
+      host: peer.host,
+      port: peer.port,
+    };
   }
 
   async verifyMetadataSignature(metadata: PeerMetadata): Promise<boolean> {
-    const signature = hexToBytes(metadata.signature);
-    // Sellers sign with their host's historical locale-sensitive ordering, so
-    // try that first — unchanged for any seller this build already accepted.
-    if (verifySignature(metadata.peerId, signature, encodeMetadataForSigning(metadata))) return true;
-    // A seller on another locale produced a different but equally valid
-    // ordering of the same document. Reconstruct with deterministic code-unit
-    // order as the compatibility candidate (issue #1678). Both attempts are
-    // genuine ecrecover checks against the expected peer identity.
-    return verifySignature(metadata.peerId, signature, encodeMetadataForSigning(metadata, { serviceOrder: "code-unit" }));
+    return findVerifiedMetadataBody(metadata, hexToBytes(metadata.signature)) !== null;
   }
 
   getMetadataFreshness(metadata: PeerMetadata): {

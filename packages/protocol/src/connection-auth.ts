@@ -20,10 +20,71 @@ export interface ConnectionAuthEnvelope {
   v?: 2;
 }
 
+export interface HelloMessage {
+  type: 'hello';
+  auth: ConnectionAuthEnvelope;
+  capabilities?: string[];
+}
+
+export type RtcSignal<DescriptionType extends string = string> =
+  | {
+      type: 'sdp';
+      sdp: string;
+      descriptionType: DescriptionType;
+      /** transport.signed-sdp.v1 envelope; absent on legacy peers. */
+      auth?: ConnectionAuthEnvelope;
+    }
+  | {
+      type: 'candidate';
+      candidate: string;
+      mid: string;
+    };
+
 /** Domain prefix for EIP-191 message signing (see signUtf8 in @antseed/node). */
 export const MSG_SIGNING_DOMAIN = 'antseed-msg-v1:';
 
 export const INTRO_AUTH_MAX_SKEW_MS = 30_000;
+
+/** Bounded TTL cache tracking recently seen auth nonces per peer. */
+export class NonceReplayGuard {
+  private readonly seen = new Map<string, number>();
+
+  constructor(
+    private readonly ttlMs = INTRO_AUTH_MAX_SKEW_MS * 2,
+    private readonly maxEntries = 20_000,
+  ) {}
+
+  has(peerId: string, nonce: string, nowMs = Date.now()): boolean {
+    const expiresAt = this.seen.get(`${peerId}:${nonce}`);
+    return expiresAt !== undefined && expiresAt > nowMs;
+  }
+
+  checkAndRemember(peerId: string, nonce: string, nowMs = Date.now()): boolean {
+    this.evictExpired(nowMs);
+    const key = `${peerId}:${nonce}`;
+    const existingExpiry = this.seen.get(key);
+    if (existingExpiry !== undefined && existingExpiry > nowMs) {
+      return false;
+    }
+
+    this.seen.set(key, nowMs + this.ttlMs);
+    if (this.seen.size > this.maxEntries) {
+      const overflow = this.seen.size - this.maxEntries;
+      let removed = 0;
+      for (const oldestKey of this.seen.keys()) {
+        this.seen.delete(oldestKey);
+        if (++removed >= overflow) break;
+      }
+    }
+    return true;
+  }
+
+  private evictExpired(nowMs: number): void {
+    for (const [key, expiresAt] of this.seen) {
+      if (expiresAt <= nowMs) this.seen.delete(key);
+    }
+  }
+}
 
 export function buildConnectionAuthPayload(
   type: InitialWireType,

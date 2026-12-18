@@ -10,7 +10,7 @@ One module per concern; each is a subpath export in `package.json` and a line in
 
 - A message type: a free code in its range in `MessageType` (`src/messages.ts`), its payload interface and codec, and a `CONNECTION_CAPABILITY_*` string when peers on the previous release can't handle it.
 - A service API protocol: append it in `src/service-api.ts`, copy it into `packages/api-adapter/src/types.ts`, detect it in `packages/api-adapter/src/detect.ts`, and give it a new metadata version so older documents leave it out.
-- A metadata version: the constant in `src/peer-metadata.ts`, any new match key or unit in `src/billing.ts`, then `versions/vNN.ts` and `metadata/index.ts` in node, and `docs/protocol/spec/01-discovery.md`.
+- A metadata version: the constant in `src/peer-metadata.ts`, any new match key or unit in `src/billing.ts`, then `src/metadata/versions/vNN.ts` and `src/metadata/index.ts`, and `docs/protocol/spec/01-discovery.md`.
 - Signed structs, domains, channel ids and SpendingAuth metadata are in `src/signatures.ts`; unit billing both sides run on the same bytes is in `src/billing.ts`.
 
 | Rule | Enforced by |
@@ -29,7 +29,7 @@ One module per concern; each is a subpath export in `package.json` and a line in
 
 - Pinned (`workspace:*`) by api-adapter, buyer-core, node, web-sdk and connected-apps; a bump here needs bumps there (`scripts/npm-publish-plan.mjs` fails until they are). Node also re-exports it from its old paths.
 - Build tier 0. Dependents import `dist/`, so build this before running their tests. The desktop copies it into its app (`apps/desktop/scripts/prepare-dist.mjs`).
-- Kept in sync by hand: EIP-712 type strings with `packages/contracts/payments/AntseedChannels.sol`; the protocol list with `packages/api-adapter/src/types.ts`; the metadata constants with node's `versions/`.
+- Kept in sync by hand: EIP-712 type strings with `packages/contracts/payments/AntseedChannels.sol`; the protocol list with `packages/api-adapter/src/types.ts`; the metadata constants with `src/metadata/versions/`.
 
 ## Traps
 

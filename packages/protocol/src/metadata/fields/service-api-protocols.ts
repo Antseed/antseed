@@ -1,5 +1,5 @@
-import type { ServiceApiProtocol } from "../../../types/service-api.js";
-import { isKnownServiceApiProtocol } from "../../../types/service-api.js";
+import type { ServiceApiProtocol } from "../../service-api.js";
+import { isKnownServiceApiProtocol } from "../../service-api.js";
 import { compareServiceNames, type ProviderField } from "../field.js";
 import { serviceMap } from "../wire.js";
 
