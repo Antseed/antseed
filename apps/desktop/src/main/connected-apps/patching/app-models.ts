@@ -76,7 +76,7 @@ export function appModelsReader(options: { freshModels?: boolean; evictOnSettle?
 
 /** A first connect has no saved list to fall back on. Apps with their own discovery can still connect. */
 export function unloadedModelsError(patch: ConfigPatchDef, label: string, models: AppModels): Error | null {
-  if (!configPatchNeedsModelList(patch)) return null;
+  if (!configPatchNeedsModelList(patch, models.modelsLoaded)) return null;
   if (models.modelsLoaded) {
     return models.models.length > 0 ? null : new Error(`The gateway has no models available for ${label} yet. Try connecting again.`);
   }
