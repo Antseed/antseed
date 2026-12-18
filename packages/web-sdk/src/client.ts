@@ -29,6 +29,7 @@ import {
 import {
   CONNECTION_CAPABILITY_SIGNED_SDP_V1,
   MessageType,
+  base64Bytes,
   mergeProviderAnnouncements,
   toPeerId,
   verifyAndDecodeMetadata,
@@ -154,13 +155,13 @@ interface SessionWiring {
   conn: SellerConnection;
   proxyMux: ProxyMux;
   verificationMux: VerificationMux;
-  authenticatedSdp: boolean;
 }
 
 interface PendingSession {
   attemptId: symbol;
   promise: Promise<SessionWiring>;
   enforcedSignedSdp: boolean;
+  controller: AbortController;
 }
 
 export class AntseedWebClient {
@@ -437,7 +438,7 @@ export class AntseedWebClient {
 
     const existing = this.sessions.get(peerId);
     if (existing) {
-      if (existing.conn.isOpen && (!needSignedSdp || existing.authenticatedSdp)) {
+      if (existing.conn.isOpen && (!needSignedSdp || existing.conn.authenticatedSdp)) {
         return existing;
       }
       // Tear down stale sessions or unsigned legacy sessions when a stricter policy applies.
@@ -450,9 +451,16 @@ export class AntseedWebClient {
       return pending.promise;
     }
 
+    // Cancel any superseded legacy handshake BEFORE opening its signed replacement so a
+    // delayed legacy hello can never arrive second and cause the seller to drop the signed session.
+    if (pending) {
+      pending.controller.abort(new Error('session superseded by stricter transport policy'));
+    }
+
     const attemptId = Symbol('session-attempt');
-    const opening = this.openSession(peerId, effectiveCapabilities, needSignedSdp, attemptId);
-    this.sessionPromises.set(peerId, { attemptId, promise: opening, enforcedSignedSdp: needSignedSdp });
+    const controller = new AbortController();
+    const opening = this.openSession(peerId, effectiveCapabilities, needSignedSdp, attemptId, controller);
+    this.sessionPromises.set(peerId, { attemptId, promise: opening, enforcedSignedSdp: needSignedSdp, controller });
     try {
       return await opening;
     } finally {
@@ -467,6 +475,7 @@ export class AntseedWebClient {
     sellerCapabilities: string[] | undefined,
     enforcedSignedSdp: boolean,
     attemptId: symbol,
+    controller: AbortController,
   ): Promise<SessionWiring> {
     const followReplacement = (): Promise<SessionWiring> | null => {
       const currentPending = this.sessionPromises.get(peerId);
@@ -478,11 +487,23 @@ export class AntseedWebClient {
         return currentPending.promise;
       }
       const live = this.sessions.get(peerId);
-      if (live?.conn.isOpen && ((!enforcedSignedSdp && !this.signedSdpPeers.has(peerId)) || live.authenticatedSdp)) {
+      if (live?.conn.isOpen && ((!enforcedSignedSdp && !this.signedSdpPeers.has(peerId)) || live.conn.authenticatedSdp)) {
         return Promise.resolve(live);
       }
       return null;
     };
+
+    const configuredSignal = this.options.connection?.signal;
+    const forwardAbort = (): void => {
+      controller.abort(configuredSignal?.reason);
+    };
+    if (configuredSignal) {
+      if (configuredSignal.aborted) {
+        controller.abort(configuredSignal.reason);
+      } else {
+        configuredSignal.addEventListener('abort', forwardAbort, { once: true });
+      }
+    }
 
     const bridgeUrl = `${this.options.relayUrl.replace(/\/$/, '').replace(/^http/, 'ws')}/bridge/${peerId}`;
     let conn: SellerConnection;
@@ -491,24 +512,24 @@ export class AntseedWebClient {
         ...this.options.connection,
         sellerPeerId: peerId,
         replayGuard: this.options.connection?.replayGuard ?? this.sdpReplayGuard,
+        signal: controller.signal,
         ...(sellerCapabilities ? { sellerCapabilities } : {}),
       });
     } catch (error) {
-      // A seller tears down an older handshake when a stricter concurrent connect arrives;
-      // let the superseded caller follow the replacement handshake instead of failing spuriously.
+      // A superseded legacy handshake is cancelled (or closed by the seller) when a stricter
+      // concurrent connect arrives; let the caller follow the replacement instead of failing.
       if (!this.closed && this.sessionPromises.get(peerId)?.attemptId !== attemptId) {
         const replacement = followReplacement();
         if (replacement) return replacement;
       }
       throw error;
+    } finally {
+      configuredSignal?.removeEventListener('abort', forwardAbort);
     }
     if (this.closed) {
       conn.close();
       throw new Error('AntseedWebClient is closed');
     }
-    const authenticatedSdp = typeof conn.authenticatedSdp === 'boolean'
-      ? conn.authenticatedSdp
-      : enforcedSignedSdp;
     // Never let a superseded legacy handshake clobber a stricter in-flight or live session.
     if (this.sessionPromises.get(peerId)?.attemptId !== attemptId) {
       conn.close();
@@ -529,7 +550,7 @@ export class AntseedWebClient {
         void proxyMux.handleFrame(frame).catch((error: unknown) => this.failSession(peerId, error));
       }
     };
-    const wiring: SessionWiring = { conn, proxyMux, verificationMux, authenticatedSdp };
+    const wiring: SessionWiring = { conn, proxyMux, verificationMux };
     conn.onClose = () => {
       if (this.sessions.get(peerId) === wiring) this.dropSession(peerId);
     };
@@ -602,6 +623,9 @@ export class AntseedWebClient {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    for (const pending of this.sessionPromises.values()) {
+      pending.controller.abort(new Error('AntseedWebClient is closed'));
+    }
     await this.negotiator.drainPendingNeedAuth();
     this.closeAll();
     this.negotiator.cleanup();
@@ -760,15 +784,5 @@ function resolveWallet(options: ClientOptions): BuyerSigner {
 }
 
 function decodeBase64(b64: string): Uint8Array | null {
-  if (b64.length === 0 || b64.length > 512 * 1024) return null;
-  try {
-    const binary = atob(b64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    return bytes;
-  } catch {
-    return null;
-  }
+  return b64.length === 0 || b64.length > 512 * 1024 ? null : base64Bytes(b64);
 }

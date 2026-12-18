@@ -18,39 +18,57 @@ export function serviceMap<T>(): Record<string, T> {
   return Object.create(null) as Record<string, T>;
 }
 
+export class MetadataSizeLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MetadataSizeLimitError";
+  }
+}
+
 export class MetadataWriter {
   private readonly parts: Uint8Array[] = [];
+  private totalBytes = 0;
+
+  constructor(private readonly maxBytes?: number) {}
+
+  private push(part: Uint8Array): void {
+    this.totalBytes += part.length;
+    if (this.maxBytes !== undefined && this.totalBytes > this.maxBytes) {
+      throw new MetadataSizeLimitError(`Metadata body exceeds maximum size of ${this.maxBytes} bytes`);
+    }
+    this.parts.push(part);
+  }
 
   u8(value: number): void {
-    this.parts.push(new Uint8Array([value]));
+    this.push(new Uint8Array([value]));
   }
 
   u16(value: number): void {
     const buf = new ArrayBuffer(2);
     new DataView(buf).setUint16(0, value, false);
-    this.parts.push(new Uint8Array(buf));
+    this.push(new Uint8Array(buf));
   }
 
   u32(value: number): void {
     const buf = new ArrayBuffer(4);
     new DataView(buf).setUint32(0, value, false);
-    this.parts.push(new Uint8Array(buf));
+    this.push(new Uint8Array(buf));
   }
 
   u64(value: number): void {
     const buf = new ArrayBuffer(8);
     new DataView(buf).setBigUint64(0, BigInt(value), false);
-    this.parts.push(new Uint8Array(buf));
+    this.push(new Uint8Array(buf));
   }
 
   f32(value: number): void {
     const buf = new ArrayBuffer(4);
     new DataView(buf).setFloat32(0, value, false);
-    this.parts.push(new Uint8Array(buf));
+    this.push(new Uint8Array(buf));
   }
 
   bytes(value: Uint8Array): void {
-    this.parts.push(value);
+    this.push(value);
   }
 
   /** u8-length-prefixed UTF-8. Throws past 255 bytes. */
@@ -93,8 +111,7 @@ export class MetadataWriter {
   }
 
   finish(): Uint8Array {
-    const total = this.parts.reduce((sum, part) => sum + part.length, 0);
-    const result = new Uint8Array(total);
+    const result = new Uint8Array(this.totalBytes);
     let offset = 0;
     for (const part of this.parts) {
       result.set(part, offset);

@@ -21,7 +21,10 @@ export {
   decodeMetadata,
   encodeMetadata,
   encodeMetadataForSigning,
+  findVerifiedMetadataBody,
   verifyAndDecodeMetadataBytes,
+  type VerifyMetadataBytesOptions,
+  type VerifyMetadataOptions,
 } from './metadata-codec.js';
 export { validateMetadata, MAX_METADATA_SIZE, MAX_PROVIDERS, type ValidationError } from './metadata-validator.js';
 export {
@@ -67,7 +70,13 @@ export {
 } from './verification-links.js';
 export { parsePublicAddress, MAX_PUBLIC_ADDRESS_LENGTH, type ParsedPublicAddress } from './public-address.js';
 export { sanitizePeerDisplayName } from './display-name.js';
-export { type MetadataResolver, type PeerEndpoint, type ResolvedMetadata } from './metadata-resolver.js';
+export {
+  type MetadataResolver,
+  type PeerEndpoint,
+  type ResolveRawDetailedResult,
+  type ResolveRawOptions,
+  type ResolvedMetadata,
+} from './metadata-resolver.js';
 export { HttpMetadataResolver, MAX_METADATA_HTTP_RESPONSE_SIZE, type HttpMetadataResolverConfig } from './http-metadata-resolver.js';
 export { DHTHealthMonitor, DEFAULT_HEALTH_THRESHOLDS, type DHTHealthSnapshot, type HealthThresholds } from './dht-health.js';
 export {

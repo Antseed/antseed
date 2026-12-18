@@ -8,7 +8,7 @@ import type {
   DescriptionType as NativeDescriptionType,
 } from "node-datachannel";
 import { type PeerId } from "../types/peer.js";
-import { hexToBytes } from "@antseed/protocol";
+import { announcedPrice, hexToBytes } from "@antseed/protocol";
 import { METADATA_VERSION_HEADER, type PeerMetadata } from "../discovery/peer-metadata.js";
 import { appendMetadataSignature, findVerifiedMetadataBody } from "../discovery/metadata-codec.js";
 import type { HelloMessage, RtcSignal } from "@antseed/protocol/connection-auth";
@@ -94,28 +94,54 @@ export interface PeerEndpoint {
 
 type TransportMode = "webrtc" | "tcp";
 
-/** Reads the metadata version request header from raw HTTP header bytes. */
-export function parseMetadataVersionHeader(headers: Buffer): number | undefined {
+/** Reads the first case-insensitive header value before the HTTP blank line. */
+function readRawHeader(headers: Buffer, name: string): string | undefined {
   const text = headers.toString("latin1");
-  const prefix = `${METADATA_VERSION_HEADER}:`;
+  const prefix = `${name.toLowerCase()}:`;
   for (const line of text.split(/\r?\n/)) {
     if (line.length === 0) break;
     if (line.slice(0, prefix.length).toLowerCase() !== prefix) continue;
-    const value = line.slice(prefix.length).trim();
-    if (!/^\d{1,4}$/.test(value)) return undefined;
-    return Number(value);
+    return line.slice(prefix.length);
   }
   return undefined;
 }
 
-/** Reads whether the client opted into binary signed wire bytes via `Accept: application/octet-stream`. */
+/** Reads the metadata version request header from raw HTTP header bytes. */
+export function parseMetadataVersionHeader(headers: Buffer): number | undefined {
+  const raw = readRawHeader(headers, METADATA_VERSION_HEADER);
+  if (raw === undefined) return undefined;
+  const value = raw.trim();
+  if (!/^\d{1,4}$/.test(value)) return undefined;
+  return Number(value);
+}
+
+/**
+ * Reads whether the client explicitly opted into binary signed wire bytes via
+ * an exact `application/octet-stream` media range with nonzero quality (`q`).
+ */
 export function parseAcceptsBinaryMetadata(headers: Buffer): boolean {
-  const text = headers.toString("latin1");
-  const prefix = "accept:";
-  for (const line of text.split(/\r?\n/)) {
-    if (line.length === 0) break;
-    if (line.slice(0, prefix.length).toLowerCase() !== prefix) continue;
-    return line.slice(prefix.length).toLowerCase().includes("application/octet-stream");
+  const raw = readRawHeader(headers, "accept");
+  if (!raw) return false;
+  for (const range of raw.split(",")) {
+    const parts = range.split(";");
+    const mediaType = parts[0]?.trim().toLowerCase();
+    if (mediaType !== "application/octet-stream") continue;
+    let q = 1;
+    let validQ = true;
+    for (let i = 1; i < parts.length; i += 1) {
+      const param = parts[i]!.trim();
+      const eq = param.indexOf("=");
+      if (eq < 0) continue;
+      if (param.slice(0, eq).trim().toLowerCase() !== "q") continue;
+      const rawQ = param.slice(eq + 1).trim();
+      if (!/^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.test(rawQ)) {
+        validQ = false;
+        break;
+      }
+      q = Number(rawQ);
+      break;
+    }
+    if (validQ && q > 0) return true;
   }
   return false;
 }
@@ -1294,13 +1320,13 @@ export class ConnectionManager extends EventEmitter {
     if (acceptsBinary) {
       const binary = this._getMetadataBinary(metadata);
       if (binary) {
-        writeBinaryResponse(socket, "200 OK", binary);
+        writeBinaryResponse(socket, "200 OK", binary, METADATA_VARY_HEADER);
         return;
       }
     }
 
     const { body, byteLength } = this._getMetadataBody(metadata);
-    writeJsonResponse(socket, "200 OK", body, byteLength);
+    writeJsonResponse(socket, "200 OK", body, byteLength, METADATA_VARY_HEADER);
   }
 
   /** Serialized metadata, cached per signed document object; unsigned documents are never cached. */
@@ -1321,6 +1347,7 @@ export class ConnectionManager extends EventEmitter {
   private _getMetadataBinary(metadata: object): Buffer | null {
     const signature = (metadata as { signature?: unknown }).signature;
     if (typeof signature !== "string" || !/^[0-9a-f]{130}$/i.test(signature)) return null;
+    if (!hasFaithfulBinaryRepresentation(metadata as PeerMetadata)) return null;
     const cached = this._metadataBodies.get(metadata);
     if (cached?.signature === signature && cached.binary) return cached.binary;
     try {
@@ -1694,8 +1721,65 @@ export class ConnectionManager extends EventEmitter {
   }
 }
 
+const METADATA_VARY_HEADER = "Vary: Accept, X-Antseed-Metadata-Version\r\n";
+
+/**
+ * Returns false if wire encoding would truncate u16 load counters (e.g. maxConcurrency 65536
+ * wrapping to 0) or alter a unit-billing component's micro-USDC price through float32 rounding.
+ */
+function hasFaithfulBinaryRepresentation(metadata: PeerMetadata): boolean {
+  if (!Array.isArray(metadata.providers)) return false;
+  for (const provider of metadata.providers) {
+    if (
+      !Number.isInteger(provider.maxConcurrency)
+      || provider.maxConcurrency < 1
+      || provider.maxConcurrency > 0xffff
+    ) {
+      return false;
+    }
+    if (
+      !Number.isInteger(provider.currentLoad)
+      || provider.currentLoad < 0
+      || provider.currentLoad > 0xffff
+    ) {
+      return false;
+    }
+    if (provider.serviceUnitBillingModels) {
+      for (const protocolModels of Object.values(provider.serviceUnitBillingModels)) {
+        if (!protocolModels) continue;
+        for (const model of Object.values(protocolModels)) {
+          if (!model?.components) continue;
+          for (const component of model.components) {
+            if (component.priceUsd !== announcedPrice(component.priceUsd)) {
+              return false;
+            }
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
 function isLoopbackAddress(ip: string): boolean {
   return ip === "::1" || ip.startsWith("127.") || ip.startsWith("::ffff:127.");
+}
+
+function buildHttpResponseHead(
+  statusLine: string,
+  contentType: string,
+  byteLength: number,
+  extraHeaders = "",
+): string {
+  return (
+    `HTTP/1.1 ${statusLine}\r\n` +
+    `Content-Type: ${contentType}\r\n` +
+    `Content-Length: ${byteLength}\r\n` +
+    `Date: ${new Date().toUTCString()}\r\n` +
+    extraHeaders +
+    `Connection: close\r\n` +
+    `\r\n`
+  );
 }
 
 /** Writes a complete JSON response to a raw HTTP socket and closes it. */
@@ -1706,27 +1790,15 @@ function writeJsonResponse(
   byteLength = Buffer.byteLength(body),
   extraHeaders = "",
 ): void {
-  socket.end(
-    `HTTP/1.1 ${statusLine}\r\n` +
-    `Content-Type: application/json\r\n` +
-    `Content-Length: ${byteLength}\r\n` +
-    `Date: ${new Date().toUTCString()}\r\n` +
-    extraHeaders +
-    `Connection: close\r\n` +
-    `\r\n` +
-    body,
-  );
+  socket.end(buildHttpResponseHead(statusLine, "application/json", byteLength, extraHeaders) + body);
 }
 
-function writeBinaryResponse(socket: Socket, statusLine: string, body: Buffer): void {
-  const header = Buffer.from(
-    `HTTP/1.1 ${statusLine}\r\n` +
-    `Content-Type: application/octet-stream\r\n` +
-    `Content-Length: ${body.byteLength}\r\n` +
-    `Date: ${new Date().toUTCString()}\r\n` +
-    `Connection: close\r\n` +
-    `\r\n`,
-    "latin1",
-  );
-  socket.end(Buffer.concat([header, body]));
+function writeBinaryResponse(
+  socket: Socket,
+  statusLine: string,
+  body: Buffer,
+  extraHeaders = "",
+): void {
+  const head = buildHttpResponseHead(statusLine, "application/octet-stream", body.byteLength, extraHeaders);
+  socket.end(Buffer.concat([Buffer.from(head, "latin1"), body]));
 }
