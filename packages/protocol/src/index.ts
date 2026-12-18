@@ -26,6 +26,7 @@ export { canonicalModelKey, findModelById, sameCanonicalModel } from './model-id
 // ./peer-metadata and ./metadata-codec subpaths for the discovery symbols.
 export { METADATA_VERSION } from './signatures.js';
 export {
+  appendMetadataSignature,
   decodeMetadata,
   encodeMetadataForSigning,
   findVerifiedMetadataBody,
@@ -40,4 +41,5 @@ export {
   type MetadataVersionCodec,
   type MetadataVocabulary,
   type MetadataVocabularyNameKind,
+  type VerifyMetadataOptions,
 } from './metadata/index.js';

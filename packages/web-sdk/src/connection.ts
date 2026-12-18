@@ -50,7 +50,11 @@ export interface ConnectionOptions {
   sellerPeerId?: PeerId | string;
   /** Verified capabilities advertised by the seller, used to enforce signed SDP. */
   sellerCapabilities?: string[];
-  /** Require signed SDP answers (fail closed on missing or invalid signatures). Defaults to true. */
+  /**
+   * Require signed SDP answers (fail closed on unsigned or invalid signatures).
+   * Automatically enforced whenever the seller advertises `transport.signed-sdp.v1`
+   * or `requireSecureTransport` is true; defaults to rollout-compatible false otherwise.
+   */
   requireSignedSdp?: boolean;
   /** Refuse unsigned SDP even if requireSignedSdp is false. */
   requireSecureTransport?: boolean;
@@ -83,11 +87,36 @@ const BRIDGE_URL_PEER_ID_REGEX = /(?:^|\/)bridge\/([0-9a-fA-F]{40})\/?$/;
 
 function extractPeerIdFromBridgeUrl(relayBridgeUrl: string): PeerId | null {
   try {
-    const match = BRIDGE_URL_PEER_ID_REGEX.exec(new URL(relayBridgeUrl).pathname);
+    const base = typeof globalThis.location?.href === 'string'
+      ? globalThis.location.href
+      : 'http://localhost';
+    const match = BRIDGE_URL_PEER_ID_REGEX.exec(new URL(relayBridgeUrl, base).pathname);
     return match?.[1] ? toPeerId(match[1].toLowerCase()) : null;
   } catch {
     return null;
   }
+}
+
+/** @internal Monotonically merges configured and discovered seller capabilities. */
+export function mergeSellerCapabilities(
+  configured?: readonly string[],
+  discovered?: readonly string[],
+): string[] | undefined {
+  if (!configured?.length && !discovered?.length) return undefined;
+  return Array.from(new Set([...(configured ?? []), ...(discovered ?? [])]));
+}
+
+/** @internal Shared policy predicate used by both session reuse and the WebRTC handshake. */
+export function requiresSignedSdp(
+  options?: Pick<ConnectionOptions, 'requireSignedSdp' | 'requireSecureTransport' | 'sellerCapabilities'>,
+  sellerCapabilities?: readonly string[],
+): boolean {
+  const merged = mergeSellerCapabilities(options?.sellerCapabilities, sellerCapabilities);
+  return (
+    options?.requireSecureTransport === true
+    || (merged?.includes(CONNECTION_CAPABILITY_SIGNED_SDP_V1) ?? false)
+    || options?.requireSignedSdp === true
+  );
 }
 
 type StateListener = (state: ConnectionState) => void;
@@ -119,12 +148,7 @@ export class SellerConnection {
     options: ConnectionOptions = {},
   ): Promise<SellerConnection> {
     const connectTimeoutMs = options.connectTimeoutMs ?? 30_000;
-    const sellerAdvertisesSignedSdp =
-      options.sellerCapabilities?.includes(CONNECTION_CAPABILITY_SIGNED_SDP_V1) ?? false;
-    const requireSignedSdp =
-      options.requireSecureTransport === true
-      || sellerAdvertisesSignedSdp
-      || (options.requireSignedSdp ?? true);
+    const requireSignedSdp = requiresSignedSdp(options, options.sellerCapabilities);
     const explicitSellerPeerId = options.sellerPeerId !== undefined
       ? toPeerId(options.sellerPeerId.toLowerCase())
       : null;
@@ -168,7 +192,6 @@ export class SellerConnection {
 
       let earlyError: Error | null = null;
       let rejectConnect: ((err: Error) => void) | null = null;
-      let verifiedRemoteSdp = false;
       const isSignalingDone = (): boolean =>
         activeConn.state === ConnectionState.Open || activeConn.state === ConnectionState.Closed;
       const failConnect = (err: Error): void => {
@@ -202,27 +225,29 @@ export class SellerConnection {
           return;
         }
         if (msg.auth !== undefined) {
-          if (!expectedSellerPeerId) {
-            failConnect(new Error('sellerPeerId is required to verify signed SDP'));
-            return;
-          }
+          const targetPeerId = expectedSellerPeerId
+            ?? (typeof msg.auth?.peerId === 'string' ? msg.auth.peerId : '');
           const verified = await verifySdpAuthEnvelope({
             auth: msg.auth,
-            expectedPeerId: expectedSellerPeerId,
+            expectedPeerId: targetPeerId,
             descriptionType: msg.descriptionType,
             sdp: msg.sdp,
             replayGuard,
           });
           if (isSignalingDone()) return;
           if (!verified.ok) {
-            failConnect(new Error(`SDP signature from ${expectedSellerPeerId} rejected: ${verified.reason}`));
+            failConnect(new Error(`SDP signature from ${expectedSellerPeerId ?? 'remote'} rejected: ${verified.reason}`));
             return;
           }
-          verifiedRemoteSdp = true;
-          activeConn._authenticatedSdp = true;
+          // Only mark authenticated when verified against a pinned expected sellerPeerId.
+          activeConn._authenticatedSdp = expectedSellerPeerId !== null;
         } else if (requireSignedSdp) {
           failConnect(new Error(`Seller ${expectedSellerPeerId ?? 'unknown'} sent unsigned SDP`));
           return;
+        } else {
+          // Bind authentication to the active remote SDP: an unsigned final answer clears
+          // any authentication established by an earlier signed provisional answer.
+          activeConn._authenticatedSdp = false;
         }
         await pc.setRemoteDescription({
           type: msg.descriptionType,
@@ -297,7 +322,7 @@ export class SellerConnection {
           reject(err);
         };
         dc.onopen = () => {
-          if (requireSignedSdp && !verifiedRemoteSdp) {
+          if (requireSignedSdp && !activeConn.authenticatedSdp) {
             failConnect(new Error(`Seller ${expectedSellerPeerId ?? 'unknown'} opened channel without verified SDP`));
             return;
           }

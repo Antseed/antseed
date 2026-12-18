@@ -119,8 +119,12 @@ export class RelayServer {
       return;
     }
     if (url.pathname === '/sellers') {
+      const rawMaxVersion = url.searchParams.get('maxVersion');
+      const maxVersion = rawMaxVersion !== null && /^\d{1,4}$/.test(rawMaxVersion)
+        ? Number(rawMaxVersion)
+        : undefined;
       res.writeHead(200, { 'content-type': 'application/json', ...corsHeaders() });
-      res.end(JSON.stringify(this.cache.snapshot()));
+      res.end(JSON.stringify(this.cache.snapshot(maxVersion)));
       return;
     }
     res.writeHead(404, corsHeaders()).end();

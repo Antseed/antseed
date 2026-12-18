@@ -8,7 +8,10 @@ import type {
   DescriptionType as NativeDescriptionType,
 } from "node-datachannel";
 import { type PeerId } from "../types/peer.js";
-import { METADATA_VERSION_HEADER } from "../discovery/peer-metadata.js";
+import { hexToBytes } from "@antseed/protocol";
+import { METADATA_VERSION_HEADER, type PeerMetadata } from "../discovery/peer-metadata.js";
+import { appendMetadataSignature, findVerifiedMetadataBody } from "../discovery/metadata-codec.js";
+import type { HelloMessage, RtcSignal } from "@antseed/protocol/connection-auth";
 import { ConnectionState, type ConnectionConfig } from "../types/connection.js";
 import {
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
@@ -105,6 +108,18 @@ export function parseMetadataVersionHeader(headers: Buffer): number | undefined 
   return undefined;
 }
 
+/** Reads whether the client opted into binary signed wire bytes via `Accept: application/octet-stream`. */
+export function parseAcceptsBinaryMetadata(headers: Buffer): boolean {
+  const text = headers.toString("latin1");
+  const prefix = "accept:";
+  for (const line of text.split(/\r?\n/)) {
+    if (line.length === 0) break;
+    if (line.slice(0, prefix.length).toLowerCase() !== prefix) continue;
+    return line.slice(prefix.length).toLowerCase().includes("application/octet-stream");
+  }
+  return false;
+}
+
 /** `requestedVersion` is the newest metadata version the buyer said it understands. */
 type MetadataProvider = (requestedVersion: number | undefined) => object | null;
 
@@ -143,25 +158,9 @@ type InitialWireMessage =
       /** transport.tcp-enc.v1 offer; absent on legacy peers. */
       enc?: TcpEncOffer;
     }
-  | {
-      type: "hello";
-      auth: ConnectionAuthEnvelope;
-      capabilities?: string[];
-    };
+  | HelloMessage;
 
-type SignalingMessage =
-  | {
-      type: "sdp";
-      sdp: string;
-      descriptionType: NativeDescriptionType;
-      /** transport.signed-sdp.v1 envelope; absent on legacy peers. */
-      auth?: ConnectionAuthEnvelope;
-    }
-  | {
-      type: "candidate";
-      candidate: string;
-      mid: string;
-    };
+type SignalingMessage = RtcSignal<NativeDescriptionType>;
 
 const DATA_CHANNEL_LABEL = "antseed-data";
 const LINE_SEPARATOR = "\n";
@@ -649,7 +648,7 @@ export class ConnectionManager extends EventEmitter {
   private _transportMode: TransportMode;
   private _metadataProvider: MetadataProvider | null = null;
   /** The response body served for each signed metadata document, made once per signature instead of once per request. */
-  private _metadataBodies = new WeakMap<object, { signature: string; body: string; byteLength: number }>();
+  private _metadataBodies = new WeakMap<object, { signature: string; body: string; byteLength: number; binary?: Buffer }>();
   private _metadataRateLimiter: RequestRateLimiter;
   private _requireSecureTransport: boolean;
   private _acceptInboundAddress: ((remoteAddress: string) => boolean) | null;
@@ -1229,7 +1228,13 @@ export class ConnectionManager extends EventEmitter {
       responded = true;
       clearTimeout(headerTimeout);
       socket.off("data", onData);
-      this._sendHttpMetadataResponse(socket, requestLine, refused, parseMetadataVersionHeader(headers));
+      this._sendHttpMetadataResponse(
+        socket,
+        requestLine,
+        refused,
+        parseMetadataVersionHeader(headers),
+        parseAcceptsBinaryMetadata(headers),
+      );
     };
     const headersComplete = (): boolean =>
       headers.includes(Buffer.from("\r\n\r\n")) || headers.includes(Buffer.from("\n\n"))
@@ -1262,6 +1267,7 @@ export class ConnectionManager extends EventEmitter {
     requestLine: string,
     refused: boolean,
     requestedVersion: number | undefined,
+    acceptsBinary = false,
   ): void {
     const url = requestLine.split(" ")[1] ?? "";
     if (refused) return writeJsonResponse(socket, "403 Forbidden", JSON.stringify({ error: INBOUND_REFUSED_MESSAGE }));
@@ -1285,6 +1291,14 @@ export class ConnectionManager extends EventEmitter {
       );
     }
 
+    if (acceptsBinary) {
+      const binary = this._getMetadataBinary(metadata);
+      if (binary) {
+        writeBinaryResponse(socket, "200 OK", binary);
+        return;
+      }
+    }
+
     const { body, byteLength } = this._getMetadataBody(metadata);
     writeJsonResponse(socket, "200 OK", body, byteLength);
   }
@@ -1301,6 +1315,29 @@ export class ConnectionManager extends EventEmitter {
     const byteLength = Buffer.byteLength(body);
     if (cacheable) this._metadataBodies.set(metadata, { signature, body, byteLength });
     return { body, byteLength };
+  }
+
+  /** Exact signed wire bytes for opt-in binary metadata clients, cached beside the JSON body. */
+  private _getMetadataBinary(metadata: object): Buffer | null {
+    const signature = (metadata as { signature?: unknown }).signature;
+    if (typeof signature !== "string" || !/^[0-9a-f]{130}$/i.test(signature)) return null;
+    const cached = this._metadataBodies.get(metadata);
+    if (cached?.signature === signature && cached.binary) return cached.binary;
+    try {
+      const signatureBytes = hexToBytes(signature);
+      const verifiedBody = findVerifiedMetadataBody(metadata as PeerMetadata, signatureBytes);
+      if (!verifiedBody) return null;
+      const binary = Buffer.from(appendMetadataSignature(verifiedBody, signatureBytes));
+      if (cached?.signature === signature) {
+        cached.binary = binary;
+      } else {
+        const body = JSON.stringify(metadata);
+        this._metadataBodies.set(metadata, { signature, body, byteLength: Buffer.byteLength(body), binary });
+      }
+      return binary;
+    } catch {
+      return null;
+    }
   }
 
   private _acceptEncryptedTcpInbound(
@@ -1679,4 +1716,17 @@ function writeJsonResponse(
     `\r\n` +
     body,
   );
+}
+
+function writeBinaryResponse(socket: Socket, statusLine: string, body: Buffer): void {
+  const header = Buffer.from(
+    `HTTP/1.1 ${statusLine}\r\n` +
+    `Content-Type: application/octet-stream\r\n` +
+    `Content-Length: ${body.byteLength}\r\n` +
+    `Date: ${new Date().toUTCString()}\r\n` +
+    `Connection: close\r\n` +
+    `\r\n`,
+    "latin1",
+  );
+  socket.end(Buffer.concat([header, body]));
 }

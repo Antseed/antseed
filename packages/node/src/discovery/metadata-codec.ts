@@ -1,5 +1,6 @@
 // Moved to @antseed/protocol; re-exported for compatibility.
 export {
+  appendMetadataSignature,
   decodeMetadata,
   encodeMetadata,
   encodeMetadataForSigning,
@@ -16,4 +17,5 @@ export {
   type MetadataVersionCodec,
   type MetadataVocabulary,
   type MetadataVocabularyNameKind,
+  type VerifyMetadataOptions,
 } from "@antseed/protocol/metadata-codec";

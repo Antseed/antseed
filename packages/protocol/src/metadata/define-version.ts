@@ -30,12 +30,12 @@ export interface MetadataVersionSpec extends MetadataLayout {
 
 export interface MetadataEncodeOptions {
   /**
-   * Ordering for signed service maps. "legacy-locale" (the default) is the
-   * historical host-locale `localeCompare` order, so existing signed bytes
-   * are unchanged; "code-unit" is the deterministic order the
-   * compatibility-aware verifier also accepts (issue #1678).
+   * Ordering for signed service maps: "legacy-locale" (default host `localeCompare`),
+   * "code-unit" (deterministic issue #1678 order), or "preserve" (JSON insertion order).
    */
-  serviceOrder?: "legacy-locale" | "code-unit";
+  serviceOrder?: "legacy-locale" | "code-unit" | "preserve";
+  /** Explicit BCP-47 locale tag for `Intl.Collator` when verifying cross-locale legacy JSON. */
+  locale?: string;
 }
 
 export interface MetadataVersionCodec {
@@ -92,11 +92,13 @@ export function defineMetadataVersion(spec: MetadataVersionSpec): MetadataVersio
     vocabulary: spec.vocabulary,
 
     encodeBody(metadata, options) {
-      // Signing keeps the historical host-locale order by default so existing
-      // signed bytes are unchanged; verification may request code-unit order
-      // for its compatibility candidate (issue #1678).
-      const encodeCtx: MetadataFieldContext =
-        options?.serviceOrder === "code-unit" ? { ...ctx, serviceOrder: "code-unit" } : ctx;
+      let encodeCtx: MetadataFieldContext = ctx;
+      if (options?.locale) {
+        const collator = new Intl.Collator(options.locale);
+        encodeCtx = { ...ctx, compareService: (a, b) => collator.compare(a, b) };
+      } else if (options?.serviceOrder === "code-unit" || options?.serviceOrder === "preserve") {
+        encodeCtx = { ...ctx, serviceOrder: options.serviceOrder };
+      }
       const writer = new MetadataWriter();
       writer.u8(spec.version);
       writer.bytes(hexToBytes(metadata.peerId));

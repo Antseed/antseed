@@ -54,3 +54,8 @@ otherwise every client shares the proxy's IP and one per-IP bridge cap.
 Set `RELAY_ALLOWED_ORIGINS` for a product-specific deployment; it reduces
 drive-by browser use but is not authentication because non-browser clients can
 forge `Origin`.
+
+Upgrade note: upgrade `@antseed/relay` together with the matching `@antseed/node`
+release so DHT discovery fetches exact seller-signed metadata bytes (`rawMetadata`)
+and caches versioned fallbacks for `GET /sellers?maxVersion=<n>` without falling
+back to host-locale JSON reconstruction.

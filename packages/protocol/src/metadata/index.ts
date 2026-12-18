@@ -82,13 +82,15 @@ export function encodeMetadataForSigning(metadata: PeerMetadata, options?: Metad
   return getMetadataCodec(metadata.version).encodeBody(metadata, options);
 }
 
-export function encodeMetadata(metadata: PeerMetadata): Uint8Array {
-  const body = encodeMetadataForSigning(metadata);
-  const signature = hexToBytes(metadata.signature);
+export function appendMetadataSignature(body: Uint8Array, signature: Uint8Array): Uint8Array {
   const result = new Uint8Array(body.length + signature.length);
   result.set(body, 0);
   result.set(signature, body.length);
   return result;
+}
+
+export function encodeMetadata(metadata: PeerMetadata): Uint8Array {
+  return appendMetadataSignature(encodeMetadataForSigning(metadata), hexToBytes(metadata.signature));
 }
 
 export function decodeMetadata(data: Uint8Array): PeerMetadata {
@@ -99,27 +101,57 @@ export function decodeMetadata(data: Uint8Array): PeerMetadata {
 const PEER_ID_HEX_REGEX = /^[0-9a-f]{40}$/i;
 const METADATA_SIG_HEX_REGEX = /^[0-9a-f]{130}$/i;
 const MAX_RAW_METADATA_BYTES = 256 * 1024;
+const MAX_LEGACY_VERIFICATION_LOCALES = 8;
+
+export interface VerifyMetadataOptions {
+  /** Bounded list of explicit BCP-47 locales to try when verifying legacy JSON-only snapshots. */
+  legacyLocales?: readonly string[];
+}
 
 /**
- * Reconstructs signed bytes using the default host-locale order first, then
- * deterministic code-unit order (issue #1678), returning the verified body.
+ * Reconstructs signed bytes from JSON, trying host-locale order, code-unit order
+ * (issue #1678), preserved JSON key insertion order, and any bounded caller-supplied
+ * legacy locales, returning the first body that passes secp256k1 ecrecover.
  */
 export function findVerifiedMetadataBody(
   metadata: PeerMetadata,
   signature: Uint8Array,
+  options?: VerifyMetadataOptions,
 ): Uint8Array | null {
-  const legacyBody = encodeMetadataForSigning(metadata);
-  if (verifySignature(metadata.peerId, signature, legacyBody)) {
-    return legacyBody;
+  const candidates: Array<MetadataEncodeOptions | undefined> = [
+    undefined,
+    { serviceOrder: "code-unit" },
+    { serviceOrder: "preserve" },
+  ];
+  for (const candidate of candidates) {
+    const body = encodeMetadataForSigning(metadata, candidate);
+    if (verifySignature(metadata.peerId, signature, body)) {
+      return body;
+    }
   }
-  const codeUnitBody = encodeMetadataForSigning(metadata, { serviceOrder: "code-unit" });
-  if (verifySignature(metadata.peerId, signature, codeUnitBody)) {
-    return codeUnitBody;
+  const locales = options?.legacyLocales;
+  if (locales && locales.length > 0) {
+    const limit = Math.min(locales.length, MAX_LEGACY_VERIFICATION_LOCALES);
+    for (let i = 0; i < limit; i++) {
+      const locale = locales[i];
+      if (typeof locale !== "string" || locale.length === 0) continue;
+      try {
+        const body = encodeMetadataForSigning(metadata, { locale });
+        if (verifySignature(metadata.peerId, signature, body)) {
+          return body;
+        }
+      } catch {
+        // Ignore invalid locale tags and continue trying remaining candidates.
+      }
+    }
   }
   return null;
 }
 
-function verifySignedMetadataBody(metadata: PeerMetadata): { body: Uint8Array; signature: Uint8Array } | null {
+function verifySignedMetadataBody(
+  metadata: PeerMetadata,
+  options?: VerifyMetadataOptions,
+): { body: Uint8Array; signature: Uint8Array } | null {
   if (!metadata || typeof metadata !== "object") return null;
   if (typeof metadata.peerId !== "string" || !PEER_ID_HEX_REGEX.test(metadata.peerId)) return null;
   if (typeof metadata.signature !== "string" || !METADATA_SIG_HEX_REGEX.test(metadata.signature)) return null;
@@ -132,25 +164,28 @@ function verifySignedMetadataBody(metadata: PeerMetadata): { body: Uint8Array; s
 
   try {
     const signature = hexToBytes(metadata.signature);
-    const body = findVerifiedMetadataBody(metadata, signature);
+    const body = findVerifiedMetadataBody(metadata, signature, options);
     return body ? { body, signature } : null;
   } catch {
     return null;
   }
 }
 
-export function verifyMetadataSignature(metadata: PeerMetadata): boolean {
-  return verifySignedMetadataBody(metadata) !== null;
+export function verifyMetadataSignature(
+  metadata: PeerMetadata,
+  options?: VerifyMetadataOptions,
+): boolean {
+  return verifySignedMetadataBody(metadata, options) !== null;
 }
 
-export function verifyAndDecodeMetadata(metadata: PeerMetadata): PeerMetadata | null {
-  const verified = verifySignedMetadataBody(metadata);
+export function verifyAndDecodeMetadata(
+  metadata: PeerMetadata,
+  options?: VerifyMetadataOptions,
+): PeerMetadata | null {
+  const verified = verifySignedMetadataBody(metadata, options);
   if (!verified) return null;
-  const full = new Uint8Array(verified.body.length + verified.signature.length);
-  full.set(verified.body, 0);
-  full.set(verified.signature, verified.body.length);
   try {
-    return decodeMetadata(full);
+    return decodeMetadata(appendMetadataSignature(verified.body, verified.signature));
   } catch {
     return null;
   }
