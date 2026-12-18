@@ -6,7 +6,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -14,7 +14,7 @@ import { fakeCodexScript } from './fixtures/fake-codex.test.js';
 import { parse, parseDocument } from 'yaml';
 
 import {
-  finishConfigPatch, finishConfigPatchWithCapabilities, removeConfigPatch, writeConfigPatch, writeConfigPatchWithCapabilities,
+  activeCodexCatalogWindows, finishConfigPatch, finishConfigPatchWithCapabilities, removeConfigPatch, writeConfigPatch, writeConfigPatchWithCapabilities,
   type ConfigPatchDef, type ConfigPatchModel, type ConfigPatchTarget, type ModelCapabilities, type WrittenModels,
 } from './config-patch.js';
 
@@ -444,6 +444,7 @@ const EXPECTED_CAPS: Record<string, ModelCapabilities> = {
 for (const writer of WRITERS) {
   test(`${writer.name}: the write reports exactly the capabilities in the config`, async () => {
     await withDir(async (dir) => {
+      if (writer.name === 'pi') await writeFile(path.join(dir, 'settings.json'), JSON.stringify({ lastChangelogVersion: '0.86.0' }));
       const { capabilities } = writeConfigPatchWithCapabilities(writer.patch(dir), target([SMALL, ROOMY, TIGHT, PLAIN]));
       const models = await writer.readModels(dir);
       assert.deepEqual(capabilities, Object.fromEntries(models ?? []));
@@ -502,12 +503,102 @@ test('Codex: a previous fallback goes when the catalog lands, a matching user va
   }, { validate: false });
 });
 
+test('Codex: an old unmarked window needs a decision before the catalog can take over', { skip: process.platform === 'win32' }, async () => {
+  await withCodexPatch(async ({ configPath, patch, apply, contextWindow, catalogWindows }) => {
+    // The old writer set this exact assignment even with a validated catalog.
+    await writeFile(configPath, 'model_provider = "antseed"\nmodel = "small-7b"\nmodel_context_window = 280000\n'
+      + '[model_providers.antseed]\nname = "Antseed"\nbase_url = "http://localhost:8379/v1"\nwire_api = "responses"\n');
+    await writeFile(`${configPath}.antseed.selection.json`, JSON.stringify({ model_context_window: '128_000' }));
+    await assert.rejects(apply(target([SMALL])), /model_context_window.*remove.*keep/i);
+    assert.equal(await contextWindow(), '280000');
+    const config = await readFile(configPath, 'utf8');
+    await writeFile(configPath, config.replace('280000', '280000 # keep my window'));
+    assert.equal((await apply(target([SMALL]))).catalog, undefined);
+    assert.equal(await contextWindow(), '280000');
+    await writeFile(configPath, config.replace('model_context_window = 280000\n', ''));
+    assert.equal((await apply(target([SMALL]))).catalog?.[SMALL.id]?.contextWindow, 32_768);
+    assert.equal(await contextWindow(), undefined);
+    assert.equal((await catalogWindows())[SMALL.id], 32_768);
+    removeConfigPatch(patch);
+    assert.equal(await contextWindow(), '128_000');
+  });
+});
+
+test('Codex: a failed ownership write still reports the restored catalog', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+  await withCodexPatch(async ({ configPath, patch, apply, catalogWindows }) => {
+    const first = await apply(target([SMALL]));
+    const record = `${configPath}.antseed.catalog.json`;
+    await chmod(record, 0o400);
+    try {
+      await assert.rejects(apply(target([{ ...SMALL, contextWindow: 65_536 }])), /EACCES|permission/i);
+      assert.equal((await catalogWindows())[SMALL.id], 32_768);
+      assert.ok(patch.format === 'codex');
+      assert.deepEqual(activeCodexCatalogWindows(patch), first.catalog);
+    } finally {
+      await chmod(record, 0o600);
+      removeConfigPatch(patch);
+    }
+  });
+});
+
+test('pi: old and unverified installs only get models usable with the shared reserve', async () => {
+  await withDir(async (dir) => {
+    const patch = WRITERS.find((item) => item.name === 'pi')!.patch(dir);
+    assert.ok(patch.format === 'pi');
+    for (const version of [undefined, '0.85.0', '0.86.0-rc.1']) {
+      const original = { lastChangelogVersion: version, compaction: { reserveTokens: 16_384 } };
+      await writeFile(patch.settingsPath, JSON.stringify(original));
+      assert.throws(() => writeConfigPatch(patch, target([TIGHT])), /Pi 0\.86/);
+      const written = writeConfigPatch(patch, target([TIGHT, SMALL], { defaultModel: TIGHT.id }));
+      assert.deepEqual(written.modelIds, [SMALL.id]);
+      const settings = await readJson(patch.settingsPath);
+      assert.equal(settings['defaultModel'], SMALL.id);
+      assert.equal(settings['compaction'].reserveTokens, 16_384);
+      assert.deepEqual((await readJson(patch.configPath))['providers']['antseed'].models.map((m: PiModel) => m.id), [SMALL.id]);
+      removeConfigPatch(patch);
+    }
+  });
+});
+
+test('pi: a legacy install with a small custom reserve can keep a tight model', async () => {
+  await withDir(async (dir) => {
+    const patch = WRITERS.find((item) => item.name === 'pi')!.patch(dir);
+    assert.ok(patch.format === 'pi');
+    const original = { lastChangelogVersion: '0.85.0', compaction: { reserveTokens: 2_048 } };
+    await writeFile(patch.settingsPath, JSON.stringify(original));
+    assert.deepEqual(writeConfigPatch(patch, target([TIGHT])).modelIds, [TIGHT.id]);
+    assert.deepEqual((await readJson(patch.settingsPath))['compaction'], original.compaction);
+    removeConfigPatch(patch);
+    assert.deepEqual(await readJson(patch.settingsPath), original);
+  });
+});
+
+test('pi: a failed settings refresh keeps the previous budgets restorable', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+  await withDir(async (dir) => {
+    const patch = WRITERS.find((item) => item.name === 'pi')!.patch(dir);
+    assert.ok(patch.format === 'pi');
+    const original = { lastChangelogVersion: '0.86.0', compaction: { modelOverrides: { 'antseed/tight': { reserveTokens: 9000 } } } };
+    await writeFile(patch.settingsPath, JSON.stringify(original));
+    writeConfigPatch(patch, target([TIGHT]));
+    await chmod(patch.settingsPath, 0o400);
+    try {
+      for (const model of [PLAIN, SMALL]) {
+        assert.throws(() => writeConfigPatch(patch, target([model])), /EACCES|permission/i);
+      }
+    } finally {
+      await chmod(patch.settingsPath, 0o600);
+    }
+    removeConfigPatch(patch);
+    assert.deepEqual(await readJson(patch.settingsPath), original);
+  });
+});
+
 test('pi: switching models uses the active window without changing other providers', async () => {
   await withDir(async (dir) => {
     const writer = WRITERS.find((item) => item.name === 'pi')!;
     const patch = writer.patch(dir);
     const file = path.join(dir, 'settings.json');
-    const original = { compaction: { reserveTokens: 16_384, modelOverrides: { 'other/tight': { reserveTokens: 512 } } } };
+    const original = { lastChangelogVersion: '0.86.0', compaction: { reserveTokens: 16_384, modelOverrides: { 'other/tight': { reserveTokens: 512 } } } };
     await writeFile(file, JSON.stringify(original));
     writeConfigPatch(patch, target([ROOMY, TIGHT]));
     // Pi resolves each field by provider/model, then the ordinary setting, then its default.
@@ -540,7 +631,7 @@ test('pi: refresh restores old budgets and disconnect keeps edits and the other 
     const key = 'antseed/team/tight';
     const model = { ...TIGHT, id: 'team/tight' };
     const prior = { reserveTokens: 12_000, keepRecentTokens: 6_000 };
-    await writeFile(file, JSON.stringify({ compaction: { modelOverrides: { [key]: prior } } }));
+    await writeFile(file, JSON.stringify({ lastChangelogVersion: '0.86.1', compaction: { modelOverrides: { [key]: prior } } }));
     const overrides = async () => (await readJson(file))['compaction'].modelOverrides;
     writeConfigPatch(patch, target([model]));
     assert.deepEqual((await overrides())[key], { reserveTokens: 4_096, keepRecentTokens: 2_048 });
