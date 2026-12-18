@@ -11,7 +11,8 @@
 import type { PeerMetadata } from "../peer-metadata.js";
 import { LEGACY_METADATA_VERSION, METADATA_VERSION } from "../peer-metadata.js";
 import type { MetadataEncodeOptions } from "./define-version.js";
-import { hexToBytes, verifySignature } from "../signing.js";
+import { bytesToHex, hexToBytes, verifySignature } from "../signing.js";
+import { SIGNATURE_LENGTH } from "./wire.js";
 import type { MetadataVersionCodec } from "./define-version.js";
 import type { MetadataVocabularyNameKind } from "./vocabulary.js";
 import { metadataV10 } from "./versions/v10.js";
@@ -97,6 +98,26 @@ export function decodeMetadata(data: Uint8Array): PeerMetadata {
 
 const PEER_ID_HEX_REGEX = /^[0-9a-f]{40}$/i;
 const METADATA_SIG_HEX_REGEX = /^[0-9a-f]{130}$/i;
+const MAX_RAW_METADATA_BYTES = 256 * 1024;
+
+/**
+ * Reconstructs signed bytes using the default host-locale order first, then
+ * deterministic code-unit order (issue #1678), returning the verified body.
+ */
+export function findVerifiedMetadataBody(
+  metadata: PeerMetadata,
+  signature: Uint8Array,
+): Uint8Array | null {
+  const legacyBody = encodeMetadataForSigning(metadata);
+  if (verifySignature(metadata.peerId, signature, legacyBody)) {
+    return legacyBody;
+  }
+  const codeUnitBody = encodeMetadataForSigning(metadata, { serviceOrder: "code-unit" });
+  if (verifySignature(metadata.peerId, signature, codeUnitBody)) {
+    return codeUnitBody;
+  }
+  return null;
+}
 
 function verifySignedMetadataBody(metadata: PeerMetadata): { body: Uint8Array; signature: Uint8Array } | null {
   if (!metadata || typeof metadata !== "object") return null;
@@ -111,16 +132,8 @@ function verifySignedMetadataBody(metadata: PeerMetadata): { body: Uint8Array; s
 
   try {
     const signature = hexToBytes(metadata.signature);
-    const legacyBody = encodeMetadataForSigning(metadata);
-    if (verifySignature(metadata.peerId, signature, legacyBody)) {
-      return { body: legacyBody, signature };
-    }
-    // Issue #1678: compatibility candidate for sellers whose host locale collation differs.
-    const codeUnitBody = encodeMetadataForSigning(metadata, { serviceOrder: "code-unit" });
-    if (verifySignature(metadata.peerId, signature, codeUnitBody)) {
-      return { body: codeUnitBody, signature };
-    }
-    return null;
+    const body = findVerifiedMetadataBody(metadata, signature);
+    return body ? { body, signature } : null;
   } catch {
     return null;
   }
@@ -138,6 +151,26 @@ export function verifyAndDecodeMetadata(metadata: PeerMetadata): PeerMetadata | 
   full.set(verified.signature, verified.body.length);
   try {
     return decodeMetadata(full);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Verifies the secp256k1 signature directly over exact wire bytes (`body || sig`)
+ * without re-encoding, so verification never depends on host or browser locale.
+ */
+export function verifyAndDecodeMetadataBytes(data: Uint8Array): PeerMetadata | null {
+  if (!(data instanceof Uint8Array) || data.length <= SIGNATURE_LENGTH || data.length > MAX_RAW_METADATA_BYTES) {
+    return null;
+  }
+  try {
+    const body = data.subarray(0, data.length - SIGNATURE_LENGTH);
+    const signature = data.subarray(data.length - SIGNATURE_LENGTH);
+    const decoded = decodeMetadata(data);
+    if (decoded.signature !== bytesToHex(signature)) return null;
+    if (!verifySignature(decoded.peerId, signature, body)) return null;
+    return decoded;
   } catch {
     return null;
   }

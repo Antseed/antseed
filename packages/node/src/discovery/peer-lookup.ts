@@ -1,4 +1,4 @@
-import { verifySignature, hexToBytes } from "../p2p/identity.js";
+import { hexToBytes } from "../p2p/identity.js";
 import type { DHTNode } from "./dht-node.js";
 import {
   ANTSEED_WILDCARD_TOPIC,
@@ -9,7 +9,7 @@ import {
   topicToInfoHash,
 } from "./dht-node.js";
 import type { PeerMetadata } from "./peer-metadata.js";
-import { encodeMetadataForSigning } from "./metadata-codec.js";
+import { findVerifiedMetadataBody } from "./metadata-codec.js";
 import type { MetadataResolver, PeerEndpoint } from "./metadata-resolver.js";
 import { validateMetadata } from "./metadata-validator.js";
 import { debugLog, debugWarn } from "../utils/debug.js";
@@ -65,6 +65,8 @@ export const DEFAULT_LOOKUP_CONFIG: Omit<LookupConfig, "dht" | "metadataResolver
 
 export interface LookupResult {
   metadata: PeerMetadata;
+  /** Exact wire bytes (`body || signature`) whose signature verified on this host. */
+  signedMetadataBytes?: Uint8Array;
   host: string;
   port: number;
 }
@@ -392,15 +394,20 @@ export class PeerLookup {
       return null;
     }
 
+    let signedMetadataBytes: Uint8Array | undefined;
     if (this.config.requireValidSignature) {
-      const valid = await this.verifyMetadataSignature(metadata);
-      if (!valid) {
+      const signature = hexToBytes(metadata.signature);
+      const verifiedBody = findVerifiedMetadataBody(metadata, signature);
+      if (!verifiedBody) {
         debugWarn(
           `[PeerLookup] Dropping ${version} metadata from ${endpoint}: invalid signature `
           + `peerId=${metadata.peerId?.slice(0, 12) ?? 'unknown'}...`,
         );
         return null;
       }
+      signedMetadataBytes = new Uint8Array(verifiedBody.length + signature.length);
+      signedMetadataBytes.set(verifiedBody, 0);
+      signedMetadataBytes.set(signature, verifiedBody.length);
     }
 
     if (!this.config.allowStaleMetadata) {
@@ -432,19 +439,16 @@ export class PeerLookup {
       + `displayName=${JSON.stringify(metadata.displayName ?? null)} `
       + `providers=${metadata.providers.length}`,
     );
-    return { metadata, host: peer.host, port: peer.port };
+    return {
+      metadata,
+      ...(signedMetadataBytes ? { signedMetadataBytes } : {}),
+      host: peer.host,
+      port: peer.port,
+    };
   }
 
   async verifyMetadataSignature(metadata: PeerMetadata): Promise<boolean> {
-    const signature = hexToBytes(metadata.signature);
-    // Sellers sign with their host's historical locale-sensitive ordering, so
-    // try that first — unchanged for any seller this build already accepted.
-    if (verifySignature(metadata.peerId, signature, encodeMetadataForSigning(metadata))) return true;
-    // A seller on another locale produced a different but equally valid
-    // ordering of the same document. Reconstruct with deterministic code-unit
-    // order as the compatibility candidate (issue #1678). Both attempts are
-    // genuine ecrecover checks against the expected peer identity.
-    return verifySignature(metadata.peerId, signature, encodeMetadataForSigning(metadata, { serviceOrder: "code-unit" }));
+    return findVerifiedMetadataBody(metadata, hexToBytes(metadata.signature)) !== null;
   }
 
   getMetadataFreshness(metadata: PeerMetadata): {

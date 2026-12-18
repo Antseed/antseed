@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Web SDK (`@antseed/web-sdk`, `@antseed/protocol`): WebRTC handshakes now advertise `transport.signed-sdp.v1` in a v2 capability-bound `hello`, sign outgoing SDP offers, and fail closed on unsigned, tampered, expired, or replayed seller SDP answers; `AntseedWebClient.sellers()` now verifies secp256k1 signatures and timestamp freshness on relay-served peer metadata (with issue #1678 code-unit fallback) and drops forged or stale entries.
+- Web SDK and relay (`@antseed/web-sdk`, `@antseed/protocol`, `@antseed/relay`): WebRTC handshakes now advertise `transport.signed-sdp.v1` in a v2 capability-bound `hello`, sign outgoing SDP offers, enforce signed SDP across session reuse, and fail closed on unsigned, tampered, expired, or replayed seller SDP answers (while keeping explicit legacy v1 interop opt-in); the relay snapshot now carries signature-verified wire bytes and `AntseedWebClient.sellers()` verifies secp256k1 signatures and timestamp freshness across locales, dropping forged or stale entries.
 - Website: on a phone, the homepage hero again offers the Telegram guide into Antseed Desktop ("Get Antseed Desktop →"); computers keep the prompt for a coding agent.
 
 ## 2026-12-17 — CLI 0.1.283, Node 0.2.206
