@@ -59,7 +59,7 @@ export type AppModelDeps = {
  * reads past the minute-long cache, which a read under an old routing policy
  * may have filled.
  */
-export function appModelsReader(options: { freshModels?: boolean }, deps: AppModelDeps): (endpoint: GatewayEndpoint) => Promise<AppModels> {
+export function appModelsReader(options: { freshModels?: boolean; evictOnSettle?: boolean }, deps: AppModelDeps): (endpoint: GatewayEndpoint) => Promise<AppModels> {
   return oncePerGatewayKey(async (endpoint: GatewayEndpoint): Promise<AppModels> => {
     try {
       const entries = await deps.fetchEntries(endpoint, { force: options.freshModels === true });
@@ -71,18 +71,15 @@ export function appModelsReader(options: { freshModels?: boolean }, deps: AppMod
       deps.log(`Could not load the gateway's models; apps get the address and key only: ${loadError}`);
       return { models: [], unlisted: [], recommended: [], modelsLoaded: false, loadError };
     }
-  });
+  }, options);
 }
 
-/**
- * Why an app can't be connected now, or null when it can: the model list
- * couldn't be read and the app picks only from the list its config holds, so
- * a write now would leave it with none while it shows as connected. Asked
- * before an explicit connect writes anything: the connect then fails with
- * this, and the app's card offers Connect again.
- */
+/** A first connect has no saved list to fall back on. Apps with their own discovery can still connect. */
 export function unloadedModelsError(patch: ConfigPatchDef, label: string, models: AppModels): Error | null {
-  if (models.modelsLoaded || !configPatchNeedsModelList(patch)) return null;
+  if (!configPatchNeedsModelList(patch)) return null;
+  if (models.modelsLoaded) {
+    return models.models.length > 0 ? null : new Error(`The gateway has no models available for ${label} yet. Try connecting again.`);
+  }
   const reason = models.loadError ? ` (${models.loadError})` : '';
   return new Error(`Could not load the gateway's models${reason}, so ${label} would have none to use. Try connecting again.`);
 }
