@@ -189,6 +189,7 @@ export class TeeVerification {
         fingerprint, checkedAt: entry.checkedAt, expiresAt: checking ? 0 : this.cacheExpiry(entry, TEE_BADGE_MAX_AGE_MS),
         sellerNodeVerified: entry.outcome?.sellerNodeVerified === true,
         claims: entry.outcome?.claims ?? [], reason: entry.outcome?.reason,
+        ...(entry.outcome?.sellerNodeVerified === true && entry.outcome.sellerConfig ? { sellerConfig: entry.outcome.sellerConfig } : {}),
         checking,
         unavailable: entry.outcome?.transient === true,
       })

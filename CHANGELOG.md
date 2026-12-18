@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Buyer and TEE verifier (`@antseed/cli`, `@antseed/node`, `@antseed/antseed-verifier`): the buyer proxy now honors `x-antseed-require-tee` on direct loopback requests without an `Origin` header (always stripping the header before forwarding, narrowing any routing policy to require passing seller-node TEE attestation, and failing closed when the header cannot be honored or verification fails), and passing TEE attestations / `GET /_antseed/verification` snapshots can now include optional attested `sellerConfig` metadata (platform, attested seller config JSON, and `OPENAI_BODY_INJECT_JSON` when within bounds — setting `bodyInjectOmitted: true` when `OPENAI_BODY_INJECT_JSON` exceeds 8,192 characters).
+
 ### Fixed
 
 - Website: on a phone, the homepage hero again offers the Telegram guide into Antseed Desktop ("Get Antseed Desktop →"); computers keep the prompt for a coding agent.

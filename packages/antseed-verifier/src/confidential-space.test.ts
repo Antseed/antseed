@@ -47,8 +47,26 @@ function claims(over: Record<string, unknown> = {}, env: Record<string, string> 
 const check = (c: JWTPayload) => checkConfidentialSpaceClaims(c, ROUND_NONCE, [TEST_IMAGE])
 
 describe('checkConfidentialSpaceClaims', () => {
-  it('accepts a production Confidential Space workload running an approved image, and reports its upstreams', () => {
-    expect(check(claims())).toEqual({ image: TEST_IMAGE, upstreams: [{ provider: 'venice', plugin: 'openai', origin: 'https://api.venice.ai' }] })
+  it('accepts a production Confidential Space workload running an approved image, and reports its upstreams and configJson', () => {
+    expect(check(claims())).toEqual({
+      image: TEST_IMAGE,
+      upstreams: [{ provider: 'venice', plugin: 'openai', origin: 'https://api.venice.ai' }],
+      configJson: JSON.stringify(CONFIG),
+    })
+  })
+
+  it('extracts literal OPENAI_BODY_INJECT_JSON when non-empty and omits it when unset or empty', () => {
+    const inject = '{"custom_flag":true}'
+    expect(check(claims({}, { OPENAI_BODY_INJECT_JSON: inject }))).toEqual({
+      image: TEST_IMAGE,
+      upstreams: [{ provider: 'venice', plugin: 'openai', origin: 'https://api.venice.ai' }],
+      configJson: JSON.stringify(CONFIG),
+      bodyInject: inject,
+    })
+
+    const withEmpty = check(claims({}, { OPENAI_BODY_INJECT_JSON: '' }))
+    expect(withEmpty).not.toHaveProperty('error')
+    expect(withEmpty).not.toHaveProperty('bodyInject')
   })
 
   it('requires the round and connection nonce', () => {

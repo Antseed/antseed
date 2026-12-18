@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { ApprovedSellerImage } from './approved-seller-images.js'
-import { check, checkHiddenSecrets, checkSellerConfig, isLiteralEnvName, isObj, isSecretEnvName, parseJson, RuleError, type SellerUpstream } from './seller-config-rules.js'
+import { BODY_INJECT_ENV, check, checkHiddenSecrets, checkSellerConfig, isLiteralEnvName, isObj, isSecretEnvName, parseJson, RuleError, type SellerUpstream } from './seller-config-rules.js'
 
 export type { SellerUpstream } from './seller-config-rules.js'
 
@@ -36,6 +36,8 @@ export type { SellerUpstream } from './seller-config-rules.js'
 export interface CheckedAppCompose {
   image: ApprovedSellerImage
   upstreams: SellerUpstream[]
+  configJson: string
+  bodyInject?: string
 }
 
 const APP_COMPOSE_KEYS = new Set([
@@ -63,10 +65,11 @@ function hasVariableReference(value: unknown): boolean {
   return false
 }
 
-/** The secrets the environment hides, after checking every entry. */
-function checkEnvironment(env: unknown): Set<string> {
+/** The secrets the environment hides and any literal body-inject setting, after checking every entry. */
+function checkEnvironment(env: unknown): { secrets: Set<string>; bodyInject?: string } {
   check(env === undefined || isObj(env), 'environment must be a map')
   const secrets = new Set<string>()
+  let bodyInject: string | undefined
   for (const [key, value] of Object.entries(env ?? {})) {
     check(typeof value === 'string', `environment ${key} must be a string`)
     const ref = /^\$\{([A-Z][A-Z0-9_]*)\}$/.exec(value)?.[1]
@@ -77,9 +80,10 @@ function checkEnvironment(env: unknown): Set<string> {
     } else {
       check(isLiteralEnvName(key), `environment ${key} is not allowed`)
       check(!value.includes('$'), `environment ${key} may not reference variables`)
+      if (key === BODY_INJECT_ENV && value.length > 0) bodyInject = value
     }
   }
-  return secrets
+  return bodyInject !== undefined ? { secrets, bodyInject } : { secrets }
 }
 
 function checkComposeFile(compose: unknown, images: readonly ApprovedSellerImage[]): CheckedAppCompose & { secrets: Set<string> } {
@@ -97,7 +101,7 @@ function checkComposeFile(compose: unknown, images: readonly ApprovedSellerImage
   const image = images.find((i) => i.digest === digest)
   check(image, `image ${digest.slice(0, 19)}… is not an approved Antseed TEE seller image`)
 
-  const secrets = checkEnvironment(service['environment'])
+  const { secrets, bodyInject } = checkEnvironment(service['environment'])
   // Compose substitutes ${...} in every value; only the environment entries checked above may use it.
   const { environment: _env, ...rest } = service
   check(!hasVariableReference({ ...compose, services: { s: rest } }), 'compose file may not reference variables outside the environment')
@@ -128,7 +132,13 @@ function checkComposeFile(compose: unknown, images: readonly ApprovedSellerImage
   check(ref['source'] === sellerConfigName(content['content']), 'the seller config must be named seller-config-<SHA-256 of its content> (regenerate the compose with compose.mjs)')
   const { upstreams, apiKeyEnvs } = checkSellerConfig(parseJson(content['content'], 'seller config'))
   checkHiddenSecrets(secrets, apiKeyEnvs)
-  return { image, upstreams, secrets }
+  return {
+    image,
+    upstreams,
+    configJson: content['content'],
+    ...(bodyInject !== undefined ? { bodyInject } : {}),
+    secrets,
+  }
 }
 
 /**
@@ -152,10 +162,10 @@ export function checkAppCompose(
     check(!app['pre_launch_script'], 'app may not run a pre-launch script')
     const initScript = app['init_script']
     check(!initScript || (Array.isArray(initScript) && initScript.length === 0), 'app may not run an init script')
-    const { image, upstreams, secrets } = checkComposeFile(parseJson(app['docker_compose_file'], 'compose file (write it as JSON)'), images)
+    const { secrets, ...checked } = checkComposeFile(parseJson(app['docker_compose_file'], 'compose file (write it as JSON)'), images)
     const allowed = app['allowed_envs'] ?? []
     check(Array.isArray(allowed) && allowed.every((n) => typeof n === 'string' && secrets.has(n)), 'app may only accept the encrypted variables its compose file uses as secrets')
-    return { image, upstreams }
+    return checked
   } catch (err) {
     if (err instanceof RuleError) return { error: err.message }
     throw err

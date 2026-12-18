@@ -14,6 +14,7 @@ import { join } from 'node:path'
 import {
   ANTSEED_BUYER_FAULT_ERROR_CODE,
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
+  ANTSEED_REQUIRE_TEE_HEADER,
   ANTSEED_SPENDING_AUTH_HEADER,
   ANTSEED_ATTEST_PATH,
   adaptPeerFaultErrorResponse,
@@ -209,6 +210,7 @@ import {
   normalizePeerId as normalizePolicyPeerId,
   policyAllowsModel,
   policyModelKey,
+  requestedPolicy,
   type RoutingPolicy,
 } from '../routing-policy/policy.js'
 import {
@@ -405,10 +407,12 @@ interface RoutePreviewCandidate {
 
 type RequestPolicyResult =
   | { kind: 'none' }
-  | { kind: 'policy'; policy: RoutingPolicy }
+  | { kind: 'policy'; policy: RoutingPolicy; fromGateway: boolean }
   | { kind: 'invalid' }
   /** The control header was sent but does not match: fail closed, never route. */
   | { kind: 'auth_invalid' }
+  /** Per-request x-antseed-require-tee cannot be honored on non-loopback or browser-origin requests. */
+  | { kind: 'require_tee_forbidden' }
 
 /** Image generation, image edits and decision models (SystemOne): model requests outside a chat, reported like any other. */
 function isImageOrDecisionRequest(method: string, request: Pick<SerializedHttpRequest, 'path' | 'headers'>): boolean {
@@ -880,6 +884,8 @@ type BuyerDispatchContext = {
   request: SerializedHttpRequest
   requiredParameters: readonly string[]
   requestPolicy: RoutingPolicy | null
+  /** True only when `requestPolicy` came from an authenticated gateway header (not direct loopback `x-antseed-require-tee`). */
+  gatewayRouted: boolean
   signal: AbortSignal
   systemRoutedModel: boolean
   conversationIdentity: ConversationIdentity | null
@@ -1910,33 +1916,59 @@ export class BuyerProxy {
   }
 
   /**
-   * Reads and strips the gateway routing-policy headers. A control header
-   * that is present but wrong fails closed (the gateway meant to restrict
-   * this request); a policy sent with no control header at all is dropped
-   * and ignored. An authenticated but malformed policy is an error, never
-   * unrestricted routing.
+   * Reads and strips gateway routing-policy headers and `x-antseed-require-tee`.
+   * A control header that is present but wrong fails closed (the gateway meant
+   * to restrict this request); a policy sent with no control header at all is
+   * dropped and ignored. An authenticated but malformed policy is an error,
+   * never unrestricted routing. Direct loopback requests without an `Origin`
+   * header may tighten the policy with `x-antseed-require-tee`; non-loopback or
+   * browser-origin requests carrying a truthy header fail closed unless an
+   * authenticated gateway policy already enforces TEE.
    */
-  private _takeRequestPolicy(headers: Record<string, string>): RequestPolicyResult {
+  private _takeRequestPolicy(headers: Record<string, string>, req?: IncomingMessage): RequestPolicyResult {
     const hasAuth = headers[GATEWAY_CONTROL_HEADER] !== undefined
     const encoded = headers[ROUTING_POLICY_HEADER]
+    const rawRequireTee = headers[ANTSEED_REQUIRE_TEE_HEADER]
     const authenticated = hasAuth && this._isGatewayAuthenticated(headers)
     delete headers[GATEWAY_CONTROL_HEADER]
     delete headers[ROUTING_POLICY_HEADER]
+    delete headers[ANTSEED_REQUIRE_TEE_HEADER]
     if (hasAuth && !authenticated) return { kind: 'auth_invalid' }
-    if (encoded === undefined) return { kind: 'none' }
-    if (!authenticated) {
-      if (!this._loggedUnauthenticatedPolicy) {
-        this._loggedUnauthenticatedPolicy = true
-        console.warn(`[proxy] Ignoring ${ROUTING_POLICY_HEADER} without a valid ${GATEWAY_CONTROL_HEADER} (logged once).`)
+
+    let policy: RoutingPolicy | null = null
+    let fromGateway = false
+    if (encoded !== undefined) {
+      if (!authenticated) {
+        if (!this._loggedUnauthenticatedPolicy) {
+          this._loggedUnauthenticatedPolicy = true
+          console.warn(`[proxy] Ignoring ${ROUTING_POLICY_HEADER} without a valid ${GATEWAY_CONTROL_HEADER} (logged once).`)
+        }
+      } else {
+        const decoded = decodePolicyHeader(encoded)
+        if (!decoded) return { kind: 'invalid' }
+        // A policy that changes nothing routes exactly like no policy (as on a
+        // buyer without a gateway), down to the error messages.
+        const meaningful = meaningfulPolicy(decoded)
+        if (Object.keys(meaningful).length > 0) {
+          policy = meaningful
+          fromGateway = true
+        }
       }
-      return { kind: 'none' }
     }
-    const policy = decodePolicyHeader(encoded)
-    if (!policy) return { kind: 'invalid' }
-    // A policy that changes nothing routes exactly like no policy (as on a
-    // buyer without a gateway), down to the error messages.
-    const meaningful = meaningfulPolicy(policy)
-    return Object.keys(meaningful).length > 0 ? { kind: 'policy', policy: meaningful } : { kind: 'none' }
+
+    const requestedTee = requestedPolicy(rawRequireTee)
+    if (requestedTee) {
+      const directLoopback = req !== undefined
+        && req.headers.origin === undefined
+        && isLoopbackAddress(req.socket?.remoteAddress)
+      if (directLoopback) {
+        policy = narrowPolicy(policy ?? {}, requestedTee)
+      } else if (policy?.requireTee !== true) {
+        return { kind: 'require_tee_forbidden' }
+      }
+    }
+
+    return policy ? { kind: 'policy', policy, fromGateway } : { kind: 'none' }
   }
 
   /**
@@ -4697,9 +4729,9 @@ export class BuyerProxy {
     }
     // Remove host header (points to localhost, not the seller)
     delete headers['host']
-    // Routing policy from the local gateway. Both gateway headers are always
-    // stripped here so they never reach a seller.
-    const requestPolicyResult = this._takeRequestPolicy(headers)
+    // Routing policy from the local gateway and per-request loopback require-tee.
+    // All policy/control headers are always stripped here so they never reach a seller.
+    const requestPolicyResult = this._takeRequestPolicy(headers, req)
     if (requestPolicyResult.kind === 'auth_invalid') {
       log('Request rejected: invalid gateway control secret')
       sendJson(res, 401, {
@@ -4723,8 +4755,21 @@ export class BuyerProxy {
       })
       return
     }
+    if (requestPolicyResult.kind === 'require_tee_forbidden') {
+      log(`Request rejected: ${ANTSEED_REQUIRE_TEE_HEADER} is only allowed on direct loopback requests without an Origin header`)
+      sendJson(res, 403, {
+        error: {
+          type: 'permission_error',
+          code: 'require_tee_not_allowed',
+          message: `${ANTSEED_REQUIRE_TEE_HEADER} is only allowed on direct loopback requests without an Origin header.`,
+          param: ANTSEED_REQUIRE_TEE_HEADER,
+        },
+      })
+      return
+    }
     const requestPolicy = requestPolicyResult.kind === 'policy' ? requestPolicyResult.policy : null
-    const excludeVideoModels = requestPolicy !== null && headers[EXCLUDE_VIDEO_MODELS_HEADER] === '1'
+    const fromGateway = requestPolicyResult.kind === 'policy' && requestPolicyResult.fromGateway
+    const excludeVideoModels = fromGateway && headers[EXCLUDE_VIDEO_MODELS_HEADER] === '1'
     delete headers[EXCLUDE_VIDEO_MODELS_HEADER]
     // `/v1/models` is answered locally from the discovered-peer cache: one
     // entry per model across the whole network, with the peers serving it.
@@ -4970,7 +5015,7 @@ export class BuyerProxy {
       ? { ...baseSelection, options: { ...baseSelection.options, ...routingOptions } }
       : baseSelection
     const context: BuyerDispatchContext = {
-      request: serializedReq, requiredParameters, requestPolicy, signal: clientAbortController.signal,
+      request: serializedReq, requiredParameters, requestPolicy, gatewayRouted: fromGateway, signal: clientAbortController.signal,
       systemRoutedModel, conversationIdentity, conversationBody, storedConversation,
       effectivePinnedPeer, effectiveRoutedModel, chatPinnedModel,
       preferredConversationPeerId,
@@ -5334,7 +5379,7 @@ export class BuyerProxy {
 
     const nativeVideo = nativeVideoRoute(request)
     let serializedReq = request
-    const { requiredParameters, requestPolicy, signal, effectivePinnedPeer,
+    const { requiredParameters, requestPolicy, gatewayRouted, signal, effectivePinnedPeer,
       preferredConversationPeerId, routingConversationKey } = context
     const {
       body: servicePinBody,
@@ -5680,7 +5725,7 @@ export class BuyerProxy {
             false,
             signal,
             {
-              gatewayRouted: requestPolicy !== null,
+              gatewayRouted,
               freeOnly,
               routingConversationKey,
               extraAttempt: !comparisonUsed && index + 1 < candidates.length,
@@ -6210,6 +6255,7 @@ export class BuyerProxy {
     const {
       'x-antseed-pin-peer': _pinPeer,
       'x-antseed-prefer-peer': _preferPeer,
+      [ANTSEED_REQUIRE_TEE_HEADER]: _requireTee,
       [BUYER_IDENTITY_HEADER]: buyerIdentity,
       [MAX_VIDEO_COST_HEADER]: maxVideoCostHeader,
       [REQUIRED_PARAMETERS_HEADER]: _requiredParameters,

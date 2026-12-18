@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import type { JWTPayload, JWTVerifyGetKey } from 'jose'
 import type { ApprovedSellerImage } from './approved-seller-images.js'
 import { isTcbAcceptable } from './tcb-policy.js'
-import { RuleError, check, checkHiddenSecrets, checkSellerConfig, isLiteralEnvName, isObj, parseJson, type SellerUpstream } from './seller-config-rules.js'
+import { BODY_INJECT_ENV, RuleError, check, checkHiddenSecrets, checkSellerConfig, isLiteralEnvName, isObj, parseJson, type SellerUpstream } from './seller-config-rules.js'
 
 /**
  * Google Confidential Space runs one container on a TDX VM under a Google-built OS with no
@@ -61,6 +61,8 @@ export function confidentialSpaceNonce(reportData: Uint8Array): string {
 export interface CheckedConfidentialSpace {
   image: ApprovedSellerImage
   upstreams: SellerUpstream[]
+  configJson: string
+  bodyInject?: string
 }
 
 /** Check a verified token's claims for this round's nonce. Returns the image and upstreams, or why it fails. */
@@ -91,9 +93,11 @@ export function checkConfidentialSpaceClaims(
 
     const env = container['env_override'] ?? {}
     check(isObj(env), 'container env_override must be a map')
+    let bodyInject: string | undefined
     for (const [key, value] of Object.entries(env)) {
       check(typeof value === 'string', `environment ${key} must be a string`)
       check(isLiteralEnvName(key) || key === CS_SELLER_CONFIG_ENV || key === CS_SECRETS_ENV || key === CS_STATE_ENV, `environment ${key} is not allowed`)
+      if (key === BODY_INJECT_ENV && value.length > 0) bodyInject = value
     }
     const state = env[CS_STATE_ENV]
     check(state === undefined || parseStateLocation(state as string), `${CS_STATE_ENV} must be a gs://<bucket>/<prefix> URL`)
@@ -107,7 +111,12 @@ export function checkConfidentialSpaceClaims(
       check(typeof version === 'string' && SECRET_VERSION.test(version), `${CS_SECRETS_ENV} ${name} must be a Secret Manager version`)
     }
     checkHiddenSecrets(Object.keys(secrets['secrets']), apiKeyEnvs)
-    return { image, upstreams }
+    return {
+      image,
+      upstreams,
+      configJson: config,
+      ...(bodyInject !== undefined ? { bodyInject } : {}),
+    }
   } catch (err) {
     if (err instanceof RuleError) return { error: err.message }
     throw err

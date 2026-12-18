@@ -1,4 +1,5 @@
 import type { ClaimResult } from './antseed-node-types.js'
+import type { AttestedSellerConfig } from './seller-config-rules.js'
 
 /**
  * A Capability is one independent seller attestation. The SDK offers a menu of them.
@@ -39,8 +40,8 @@ export interface CapabilityVerifyInput {
 
 /** What the caps of one round learn for the caps verified after them. */
 export interface VerifyRound {
-  /** Set by a passing seller node cap: the https origins its measured config sends prompts to. */
-  sellerNode?: { upstreams: string[] }
+  /** Set by a passing seller node cap: the https origins its measured config sends prompts to, plus optional bounded attested config. */
+  sellerNode?: { upstreams: string[]; sellerConfig?: AttestedSellerConfig }
 }
 
 /** Input to a capability's seller-side evidence collection. */

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { onlineManager } from '@tanstack/query-core';
-import { TEE_BADGE_MAX_AGE_MS, TEE_MAX_AGE_MS } from '@antseed/node/tee-status';
+import { TEE_BADGE_MAX_AGE_MS, TEE_MAX_AGE_MS, type AttestedSellerConfig } from '@antseed/node/tee-status';
 import type { VerifyOutcome } from '../plugins/verifier.js';
 import { TeeVerification } from './tee-verification.js';
 
@@ -400,4 +400,42 @@ test('a seller counts as proven TEE only once its own attestation passed, while 
   const sealed = new TeeVerification(strict, () => now);
   await sealed.verifyForDisplay(peer, async () => ({ ...pass, claims: [{ claim: 'antseed-verifier:seller-provider-tee-genuine', ok: true }] }));
   assert.equal(sealed.teeProvenScope(peer), 'end-to-end');
+});
+
+test('snapshot forwards sellerConfig only when sellerNodeVerified passes and hides it on refresh or failure', async () => {
+  const sellerConfig: AttestedSellerConfig = {
+    platform: 'confidential-space',
+    configJson: JSON.stringify({ providers: [{ plugin: 'openai', baseUrl: 'https://api.example.com' }] }),
+    bodyInject: '{"seed":1}',
+  };
+  let now = 100;
+  const service = new TeeVerification(strict, () => now);
+  await service.verifyForDisplay(peer, async () => ({ ...pass, sellerConfig }));
+  const verified = service.snapshot([peer]).evidence[0]!;
+  assert.equal(verified.sellerNodeVerified, true);
+  assert.deepEqual(verified.sellerConfig, sellerConfig);
+
+  // While a forced refresh is in flight, stale sellerConfig is hidden alongside sellerNodeVerified.
+  let finish!: (outcome: VerifyOutcome) => void;
+  const pending = service.verify(peer, strict, () => new Promise<VerifyOutcome>((resolve) => { finish = resolve; }), true);
+  const refreshing = service.snapshot([peer]).evidence[0]!;
+  assert.equal(refreshing.checking, true);
+  assert.equal(refreshing.sellerNodeVerified, false);
+  assert.equal('sellerConfig' in refreshing, false);
+
+  await Promise.resolve();
+  // A failed outcome never exposes sellerConfig even if attached.
+  finish({ ok: false, verified: false, sellerNodeVerified: false, sellerConfig, reason: 'attestation failed' });
+  await pending;
+  const failed = service.snapshot([peer]).evidence[0]!;
+  assert.equal(failed.sellerNodeVerified, false);
+  assert.equal('sellerConfig' in failed, false);
+
+  // Passing without sellerConfig omits the field cleanly.
+  now += TEE_MAX_AGE_MS;
+  await service.verifyForDisplay(peer, async () => pass);
+  const withoutConfig = service.snapshot([peer]).evidence[0]!;
+  assert.equal(withoutConfig.sellerNodeVerified, true);
+  assert.equal('sellerConfig' in withoutConfig, false);
+  service.close();
 });

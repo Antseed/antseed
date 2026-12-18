@@ -166,7 +166,9 @@ export async function runVerify(
   }
 
   const ok = requiredCaps.every((id) => claims.some((c) => c.claim === claimId(id) && c.ok))
-  return { ok, claims }
+  const nodeClaimPassed = claims.some((c) => c.claim === claimId(NODE_TEE_CAP_ID) && c.ok)
+  const sellerConfig = nodeClaimPassed ? round.sellerNode?.sellerConfig : undefined
+  return sellerConfig ? { ok, claims, metadata: { sellerConfig } } : { ok, claims }
 }
 
 const verifierPlugin: AntseedVerifierPlugin = {
