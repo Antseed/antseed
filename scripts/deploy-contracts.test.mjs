@@ -59,6 +59,11 @@ import {
   migration as m005, parseOptionalWiring as parseM005OptionalWiring,
   RELEASE as M005_RELEASE, V2_MINTER_ID, wired as m005Wired,
 } from './deployments/m005.mjs';
+import {
+  activationRecords as m007ActivationRecords, collectReceipts as m007CollectReceipts, DEPLOYMENTS as M007_DEPLOYMENTS, expectedConstructorArguments as m007ConstructorArguments,
+  migration as m007, ownTransactionHashes, parseWiring as parseM007Wiring, RELEASE as M007_RELEASE, resolveBlockhashStore,
+  wired as m007Wired,
+} from './deployments/m007.mjs';
 import { activationRecords, DEPLOYMENTS, migration as m003, parseBonusBps, rejectAuditorList, RELEASE as M003_RELEASE, verificationOwner } from './deployments/m003.mjs';
 
 const ADDRESS = {
@@ -496,7 +501,7 @@ test('reports incomplete network baselines before deployment', () => {
 
 test('registers migrations explicitly', () => {
   assert.equal(getDeploymentMigration('M001').id, 'M001');
-  assert.deepEqual([...deploymentMigrations.keys()], ['M001', 'M002', 'M003', 'M004', 'M005']);
+  assert.deepEqual([...deploymentMigrations.keys()], ['M001', 'M002', 'M003', 'M004', 'M005', 'M007']);
   assert.equal(getDeploymentMigration('M002').id, 'M002');
 });
 
@@ -3196,4 +3201,483 @@ test('M005 never redoes its wiring once recorded: rewards turned off stay as the
   const other = m005Checkpoint({ kbfAuditsV2Address: ADDRESS.channels });
   await writeJsonAtomic(historyPath, m005ActivationRecords(context, other).record);
   await assert.rejects(m005.observe(context), /M005 history address mismatch/);
+});
+
+// ---------------------------------------------------------------------------
+// M007
+// ---------------------------------------------------------------------------
+
+const M007_ADDRESSES = {
+  epochBoundariesAddress: '0x0000000000000000000000000000000000000700',
+  billingAuditsAddress: '0x0000000000000000000000000000000000000701',
+};
+const M007_STORE = '0x0000000000000000000000000000000000000b10';
+const M007_CORE = {
+  identityRegistry: ADDRESS.channels, sellerPools: ADDRESS.sellerRewardsPool, emissionsGate: M003.gate,
+  auditorRegistry: M005_ADDRESSES.auditorRegistryAddress, verificationRegistry: M005_ADDRESSES.verificationRegistryAddress,
+  verificationRewards: M005_ADDRESSES.verificationRewardsAddress,
+};
+const M007_ENV = [
+  'VERIFICATION_OWNER', 'BILLING_AUDITORS',
+  'EPOCH_BOUNDARIES_BLOCKHASH_STORE', 'EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE',
+];
+const M007_AUDITORS = ['0x0000000000000000000000000000000000000a01', '0x0000000000000000000000000000000000000a02'];
+
+function m007Canonical(chainId = 8453) {
+  return { chainId, contracts: Object.fromEntries(Object.entries(M007_CORE).map(([key, address]) => [key, { address }])) };
+}
+
+function m007Checkpoint(overrides = {}) {
+  const config = {
+    ...M007_CORE, owner: ADDRESS.ants, deploymentNonce: 60, ...M007_ADDRESSES,
+    blockhashStore: M007_STORE, allowNoBlockhashStore: false, bootstrapRevocationNonce: 0, ...overrides,
+  };
+  const constructorArguments = m007ConstructorArguments(config);
+  const contracts = Object.fromEntries(M007_DEPLOYMENTS.map(([key, field], index) => [key, {
+    address: config[field], owner: key === 'epochBoundaries' ? null : config.owner, deployedInRelease: true,
+    deploymentBlock: 200 + index, runtimeCodeHash: `0x${'cd'.repeat(32)}`,
+    constructorArguments: constructorArguments[key], transactionHash: `0x${String(index + 1).repeat(64)}`,
+  }]));
+  const transactions = Object.entries(contracts).map(([key, contract]) => ({
+    action: `deploy ${key}`, hash: contract.transactionHash, blockNumber: contract.deploymentBlock, from: config.owner, to: null,
+  }));
+  return { ...config, sourceCommit: 'b'.repeat(40), contracts, transactions };
+}
+
+test('M007 registers one deploy phase and rehearses on top of M005', () => {
+  assert.equal(getDeploymentMigration('M007'), m007);
+  assert.deepEqual(m007.phases.map((phase) => phase.id), ['deploy']);
+  assert.deepEqual(m007.phases[0].signers(), ['verificationOwner']);
+  assert.equal(buildReleaseOwners().get(M007_RELEASE), m007);
+  for (const network of ['base-sepolia', 'base-mainnet']) {
+    assert.equal(parseDeployArgs(['M007', '--network', network, '--dry-run']).migration, 'M007');
+  }
+  assert.throws(() => parseDeployArgs(['M007', '--network', 'base-sepolia', '--fork-test']), /M007 supports/);
+  const rehearsal = resolveRehearsal(m007, { ...REHEARSAL_OPTIONS, migration: 'M007' }, deploymentMigrations);
+  assert.deepEqual(rehearsal.migrations.map((entry) => entry.id), ['M001', 'M005', 'M007']);
+  assert.throws(() => m007.validateBaseline({ contracts: {} }), /M007 missing identityRegistry/);
+  const withoutCore = m007Canonical();
+  delete withoutCore.contracts.verificationRewards;
+  assert.throws(() => m007.validateBaseline(withoutCore), /M007 missing verificationRewards; it deploys on top of M005/);
+});
+
+test('M007 activation records both contracts beside M005\'s and renders them into chain config', () => {
+  const core = m005Checkpoint();
+  const baseline = m005ActivationRecords(
+    { network: 'base-mainnet', canonical: { chainId: 8453, network: 'base-mainnet', release: '004', contracts: {} } }, core,
+  ).current;
+  const before = renderNetwork(baseline);
+  assert.equal(Object.hasOwn(before, 'epochBoundariesAddress'), false, 'optional: absent before M007');
+  assert.equal(Object.hasOwn(before, 'billingAuditsAddress'), false);
+
+  const { record, current } = m007ActivationRecords({ network: 'base-mainnet', canonical: baseline }, m007Checkpoint());
+  assert.deepEqual(m007.recordErrors(record), []);
+  assert.deepEqual(recordErrors(record), []);
+  assert.equal(current.release, M007_RELEASE);
+  assert.deepEqual(current.verificationConfiguration.verificationV2, baseline.verificationConfiguration.verificationV2, 'M005 configuration kept');
+  const rendered = renderNetwork(current);
+  for (const [field, address] of Object.entries({ ...M005_ADDRESSES, ...M007_ADDRESSES })) assert.equal(rendered[field], address);
+  assert.equal(rendered.verificationV2DeployBlock, 100, 'still the auditor registry\'s block');
+
+  const changed = (change) => {
+    const copy = structuredClone(record);
+    change(copy);
+    return m007.recordErrors(copy);
+  };
+  assert.ok(changed((r) => { r.contracts.billingAudits.constructorArguments[0] = ADDRESS.ants; }).includes('M007 billingAudits constructor mismatch'));
+  assert.ok(changed((r) => { r.contracts.billingAudits.owner = ADDRESS.channels; }).includes('M007 billingAudits owner mismatch'));
+  assert.ok(changed((r) => { r.contracts.epochBoundaries.owner = ADDRESS.ants; }).includes('M007 epochBoundaries owner mismatch'));
+  assert.ok(changed((r) => { r.contracts.epochBoundaries.address = ADDRESS.ants; }).includes('M007 epochBoundaries address mismatch'));
+  const noStore = (r) => {
+    r.verificationConfiguration.verificationBilling.blockhashStore = M004_ZERO;
+    r.contracts.epochBoundaries.constructorArguments[1] = M004_ZERO;
+  };
+  assert.deepEqual(changed(noStore), ['M007 Base mainnet needs a block hash store']);
+  assert.deepEqual(changed((r) => { noStore(r); r.verificationConfiguration.verificationBilling.allowNoBlockhashStore = true; }), []);
+  assert.deepEqual(changed((r) => { delete r.verificationConfiguration.verificationBilling.bootstrapRevocationNonce; }),
+    ['M007 invalid bootstrap revocation nonce']);
+  assert.ok(m007.recordErrors({ ...record, contracts: {} }).length);
+});
+
+test('M007 takes nonzero auditors and nothing else', () => {
+  assert.deepEqual(parseM007Wiring({}), {});
+  assert.deepEqual(parseM007Wiring({ BILLING_AUDITORS: ` ${M007_AUDITORS.join(' , ')} ` }), { auditors: M007_AUDITORS });
+  for (const value of [M004_ZERO, 'nope', `${M007_AUDITORS[0]},`]) {
+    assert.throws(() => parseM007Wiring({ BILLING_AUDITORS: value }), /nonzero addresses/);
+  }
+});
+
+test('M007 refuses zero block hash stores on Base mainnet unless allowed', () => {
+  const context = (chainId, contracts = {}) => ({ rpcUrl: 'http://127.0.0.1:0', canonical: { chainId, contracts } });
+  const washTrading = { washTradingRegistry: { address: ADDRESS.registry } };
+  const read = (_rpcUrl, address, signature) => {
+    assert.deepEqual([address, signature], [ADDRESS.registry, 'blockhashStore()(address)']);
+    return M007_STORE;
+  };
+  const noRead = () => assert.fail('nothing to read');
+  const explicit = { EPOCH_BOUNDARIES_BLOCKHASH_STORE: M007_STORE };
+  const zero = { EPOCH_BOUNDARIES_BLOCKHASH_STORE: M004_ZERO };
+  const allowed = { EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE: 'true' };
+  assert.equal(resolveBlockhashStore(context(8453), explicit, noRead), M007_STORE);
+  assert.equal(resolveBlockhashStore(context(8453), { ...explicit, ...allowed }, noRead), M007_STORE);
+  assert.equal(resolveBlockhashStore(context(8453, washTrading), {}, read), M007_STORE, 'M001\'s store by default');
+  assert.equal(resolveBlockhashStore(context(8453, washTrading), allowed, noRead), M004_ZERO);
+  assert.equal(resolveBlockhashStore(context(8453), { ...zero, ...allowed }, noRead), M004_ZERO);
+  for (const env of [{}, zero, { ...zero, EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE: 'false' }]) {
+    assert.throws(() => resolveBlockhashStore(context(8453), env, noRead), /needs EPOCH_BOUNDARIES_BLOCKHASH_STORE/);
+  }
+  assert.throws(() => resolveBlockhashStore(context(8453, washTrading), {}, () => M004_ZERO), /needs EPOCH_BOUNDARIES_BLOCKHASH_STORE/);
+  assert.equal(resolveBlockhashStore(context(84532), {}, noRead), M004_ZERO);
+  assert.equal(resolveBlockhashStore(context(84532), zero, noRead), M004_ZERO);
+  assert.throws(() => resolveBlockhashStore(context(8453), { EPOCH_BOUNDARIES_BLOCKHASH_STORE: 'nope' }, noRead), /must be an address/);
+  assert.throws(() => resolveBlockhashStore(context(84532), { EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE: '1' }, noRead), /true or false/);
+});
+
+test('M007 binds the deploy environment to the first run\'s settings', () => {
+  const context = { forkTest: true, receiptDirectory: '/tmp/m007-test-receipts', canonical: { chainId: 8453 } };
+  const signers = { verificationOwner: ADDRESS.ants };
+  const shell = {
+    BILLING_DEPLOYMENT_NONCE: '99', VERIFICATION_REWARDS: ADDRESS.ants, AUDITOR_REGISTRY: ADDRESS.ants,
+    BILLING_AUDITORS: ADDRESS.registry, EPOCH_BOUNDARIES_BLOCKHASH_STORE: ADDRESS.ants, EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE: 'true',
+    BILLING_BOOTSTRAP_REVOCATION_NONCE: '9',
+  };
+  const observation = { state: 'ready', deployment: { checkpoint: m007Checkpoint() } };
+  const plain = m007.environment(context, observation, signers, shell);
+  assert.equal(plain.BILLING_DEPLOYMENT_NONCE, '60');
+  assert.equal(plain.AUDITOR_REGISTRY, M007_CORE.auditorRegistry);
+  assert.equal(plain.VERIFICATION_REGISTRY, M007_CORE.verificationRegistry);
+  assert.equal(plain.VERIFICATION_REWARDS, M007_CORE.verificationRewards);
+  assert.equal(plain.SELLER_POOLS, M007_CORE.sellerPools);
+  assert.equal(plain.EXPECTED_IDENTITY_REGISTRY, M007_CORE.identityRegistry);
+  assert.equal(plain.EPOCH_BOUNDARIES_BLOCKHASH_STORE, M007_STORE);
+  assert.equal(plain.EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE, 'false');
+  assert.equal(Object.hasOwn(plain, 'BILLING_AUDITORS'), false, 'never from the shell');
+
+  const checkpoint = m007Checkpoint({ auditors: M007_AUDITORS });
+  const full = m007.environment(context, { state: 'ready', deployment: { checkpoint } }, signers, shell);
+  assert.equal(full.BILLING_AUDITORS, M007_AUDITORS.join(','));
+  assert.equal(plain.BILLING_BOOTSTRAP_REVOCATION_NONCE, '0');
+  const pinned = { state: 'ready', deployment: { checkpoint: m007Checkpoint({ bootstrapRevocationNonce: 3 }) } };
+  assert.equal(m007.environment(context, pinned, signers, shell).BILLING_BOOTSTRAP_REVOCATION_NONCE, '3');
+
+  assert.doesNotThrow(() => m007.verifyRoles(context, observation, plain));
+  assert.throws(() => m007.verifyRoles(context, observation, { ...plain, VERIFICATION_OWNER: ADDRESS.channels }), /wrong verificationOwner/);
+  assert.equal(m007.phases[0].guard(observation), true);
+  assert.equal(m007.phases[0].guard({ state: 'active' }), false);
+  const plan = m007.phases[0].plan({ ...context, canonical: { chainId: 8453, contracts: {} } }, observation);
+  assert.deepEqual(Object.keys(plan.pointerChanges).filter((key) => key.startsWith('current.')),
+    ['current.contracts.epochBoundaries', 'current.contracts.billingAudits']);
+  const planned = (deployment) => m007.phases[0].plan({ ...context, canonical: { chainId: 8453, contracts: {} } }, { state: 'ready', deployment })
+    .pointerChanges['auditorRegistry.roles'].after;
+  assert.equal(planned({ checkpoint: m007Checkpoint(), grantsSkipped: false }), 'unchanged');
+  assert.match(planned({ checkpoint, grantsSkipped: false }), /^ROLE_BILLING added to each of .* that lacks it$/);
+  assert.match(planned({ checkpoint, grantsSkipped: true }), /^unchanged: a role was revoked since the first run/);
+});
+
+test('M007 is active only once billing holds slot 3 and the asked auditors hold the billing role', () => {
+  const billing = M007_ADDRESSES.billingAuditsAddress;
+  const complete = { module: billing, revocationNonce: 0, roles: [17, 16] };
+  const reader = (state) => (_rpcUrl, address, signature, args = []) => {
+    const { verificationRegistry, auditorRegistry } = M007_CORE;
+    if (address === auditorRegistry && signature === 'revocationNonce()(uint256)') return String(state.revocationNonce);
+    if (address === auditorRegistry && signature === 'roles(address)(uint32)') return String(state.roles[M007_AUDITORS.indexOf(args[0])]);
+    if (address === verificationRegistry && signature === 'moduleSlot(uint8)((address,bool,uint16,uint16,uint16,uint16,bool))') {
+      assert.deepEqual(args, ['3']);
+      return `(${state.module}, true, 0, 0, 0, 0, true)`;
+    }
+    assert.fail(`unexpected read ${address} ${signature}`);
+  };
+  const isWired = (settings, state) => m007Wired('http://127.0.0.1:0', m007Checkpoint(settings), reader({ ...complete, ...state }));
+
+  // By default: the slot alone, which the script sets last.
+  assert.equal(isWired({}, {}), true);
+  assert.equal(isWired({}, { module: M004_ZERO }), false, 'stopped before the slot');
+  assert.equal(isWired({}, { module: ADDRESS.ants }), false, 'another module in slot 3');
+  assert.equal(isWired({}, { module: 'garbage' }), false, 'an unreadable slot');
+
+  const asked = { auditors: M007_AUDITORS };
+  assert.equal(isWired(asked, {}), true);
+  assert.equal(isWired(asked, { module: M004_ZERO }), false);
+  assert.equal(isWired(asked, { roles: [17, 1] }), false, 'a KBF auditor without the billing role');
+  assert.equal(isWired(asked, { revocationNonce: 1, roles: [1, 0] }), true, 'a revocation ends the grants');
+  // An auditor registry that had revoked roles before the first run still owes the grants.
+  const pinned = { ...asked, bootstrapRevocationNonce: 3 };
+  assert.equal(isWired(pinned, { revocationNonce: 3, roles: [17, 1] }), false, 'a grant is missing');
+  assert.equal(isWired(pinned, { revocationNonce: 3 }), true);
+  assert.equal(isWired(pinned, { revocationNonce: 4, roles: [1, 0] }), true, 'revoked since the first run');
+});
+
+test('M007 takes only its own transactions from the broadcast file all migrations share', () => {
+  const word = (address) => address.slice(2).padStart(64, '0');
+  const hex = (nonce) => `0x${nonce.toString(16)}`;
+  const transaction = (hash, to, input, nonce = 70, from = ADDRESS.ants) => ({
+    hash, transactionType: 'CALL', transaction: { from, to, input: `0x12345678${input}`, nonce: hex(nonce) },
+  });
+  const create = (hash, contractName, nonce, from = ADDRESS.ants) => ({
+    hash, transactionType: 'CREATE', contractName, transaction: { from, nonce: hex(nonce) },
+  });
+  const billing = word(M007_ADDRESSES.billingAuditsAddress);
+  const broadcast = { transactions: [
+    create('0xA1', 'AntseedEpochBoundaries', 60),
+    create('0xa2', 'AntseedKbfAuditsV2', 61),
+    create('0xb1', 'AntseedBillingAudits', 64),
+    create('0xb2', 'AntseedBillingAudits', 61, ADDRESS.channels),
+    create('0xb3', 'AntseedBillingAudits', 61),
+    transaction('0xb4', M007_CORE.verificationRegistry, billing, 70, ADDRESS.channels),
+    transaction('0xb5', M007_CORE.verificationRewards, billing, 61),
+    transaction('0xb6', M007_CORE.verificationRewards, billing, 62),
+    transaction('0xa3', M007_CORE.verificationRegistry, billing),
+    transaction('0xa4', M007_CORE.verificationRewards, billing),
+    transaction('0xa5', M007_CORE.verificationRewards, word(M005_ADDRESSES.kbfAuditsV2Address)),
+    transaction('0xa6', M007_CORE.auditorRegistry, word(M007_AUDITORS[0])),
+    transaction('0xa7', M007_CORE.auditorRegistry, word(M007_AUDITORS[0]), 50),
+    transaction('0xa8', M007_CORE.auditorRegistry, word(M007_AUDITORS[1])),
+    transaction('0xa9', ADDRESS.ants, billing),
+    { ...transaction('0xaa', M007_CORE.verificationRegistry, billing), hash: null },
+  ] };
+  const own = ownTransactionHashes(broadcast, m007Checkpoint({ auditors: [M007_AUDITORS[0]] }));
+  assert.deepEqual([...own], ['0xa1', '0xb3', '0xb6', '0xa3', '0xa4', '0xa6']);
+  assert.deepEqual([...ownTransactionHashes({}, m007Checkpoint())], []);
+});
+
+/** A mocked chain for `m007.observe`: the test sets what it reads back through `state`. Any command but git and cast fails. */
+async function m007ObserveFixture(t) {
+  const directory = await mkdtemp(path.join(tmpdir(), 'antseed-m007-observe-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  for (const key of M007_ENV) {
+    const original = process.env[key];
+    delete process.env[key];
+    t.after(() => {
+      if (original === undefined) delete process.env[key];
+      else process.env[key] = original;
+    });
+  }
+  const names = ['AntseedEpochBoundaries', 'AntseedBillingAudits'];
+  const artifactsRoot = path.join(CONTRACTS_ROOT, 'out');
+  const artifactFiles = new Map(names.map((name) => [
+    path.join(artifactsRoot, `${name}.sol`), path.join(artifactsRoot, `${name}.sol`, `${name}.json`),
+  ]));
+  const realReadFile = fsPromises.readFile;
+  const realReaddir = fsPromises.readdir;
+  t.mock.method(fsPromises, 'readFile', async (file, ...args) => (
+    [...artifactFiles.values()].includes(file)
+      ? JSON.stringify({ deployedBytecode: { object: '0x01', immutableReferences: {} } })
+      : realReadFile(file, ...args)
+  ));
+  t.mock.method(fsPromises, 'readdir', async (dir, ...args) => {
+    if (dir === artifactsRoot) return names.map((name) => ({ name: `${name}.sol`, isDirectory: () => true }));
+    if (artifactFiles.has(dir)) return [path.basename(artifactFiles.get(dir))];
+    return realReaddir(dir, ...args);
+  });
+
+  const makeContext = (name, chainId = 8453) => {
+    const canonical = m007Canonical(chainId);
+    return {
+      network: chainId === 8453 ? 'base-mainnet' : 'base-sepolia', rpcUrl: 'http://127.0.0.1:0', canonical,
+      expected: m007.expectedState(canonical), outputRoot: directory, checkpointFile: path.join(directory, `${name}.json`),
+      receiptDirectory: path.join(directory, `receipts-${name}`), forkTest: true,
+    };
+  };
+  const state = {
+    chainId: 8453, deployed: 0, slotModule: M007_ADDRESSES.billingAuditsAddress, revocationNonce: 0, role: 1,
+    /** Replies that replace the defaults, by `<address> <signature>`. */
+    replies: {},
+  };
+  const order = Object.values(M007_ADDRESSES);
+  t.mock.method(childProcess, 'spawnSync', (command, args) => {
+    const reply = (stdout) => ({ status: 0, stdout: String(stdout), stderr: '' });
+    if (command === 'git') return reply('b'.repeat(40));
+    assert.equal(command, 'cast');
+    if (args[0] === 'chain-id') return reply(state.chainId);
+    if (args[0] === 'nonce') return reply(60 + state.deployed);
+    if (args[0] === 'compute-address') return reply(order[Number(args[args.indexOf('--nonce') + 1]) - 60]);
+    if (args[0] === 'code') return reply(order.indexOf(args[1]) < state.deployed ? '0x01' : '0x');
+    if (args[0] === 'codehash') return reply(`0x${'cd'.repeat(32)}`);
+    if (args[0] === 'receipt') return reply(JSON.stringify({ status: '0x1' }));
+    assert.equal(args[0], 'call');
+    const [, address, signature] = args;
+    const replies = {
+      'emissionsGate()(address)': M007_CORE.emissionsGate, 'sellerPools()(address)': M007_CORE.sellerPools,
+      'verificationRegistry()(address)': M007_CORE.verificationRegistry, 'auditorRegistry()(address)': M007_CORE.auditorRegistry,
+      'rewards()(address)': M007_CORE.verificationRewards, 'identityRegistry()(address)': M007_CORE.identityRegistry,
+      'blockhashStore()(address)': M007_STORE, 'owner()(address)': ADDRESS.ants, 'pendingOwner()(address)': M004_ZERO,
+      'moduleSlot(uint8)((address,bool,uint16,uint16,uint16,uint16,bool))': `(${state.slotModule}, true, 0, 0, 0, 0, true)`,
+      'revocationNonce()(uint256)': state.revocationNonce, 'roles(address)(uint32)': state.role,
+      ...(state.replies[`${address} ${signature}`] === undefined ? {} : { [signature]: state.replies[`${address} ${signature}`] }),
+    };
+    if (!Object.hasOwn(replies, signature)) assert.fail(`unexpected call ${address} ${signature}`);
+    return reply(replies[signature]);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  return { directory, makeContext, state };
+}
+
+test('M007 pins its settings at the first run, resumes from them and refuses others', async (t) => {
+  const { makeContext, state } = await m007ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  await assert.rejects(m007.observe(makeContext('no-store')), /needs EPOCH_BOUNDARIES_BLOCKHASH_STORE/);
+  state.chainId = 84532;
+  const sepolia = (await m007.observe(makeContext('sepolia', 84532))).deployment.checkpoint;
+  assert.equal(sepolia.blockhashStore, M004_ZERO);
+  assert.equal(Object.hasOwn(sepolia, 'auditors'), false);
+  state.chainId = 8453;
+
+  const asked = {
+    EPOCH_BOUNDARIES_BLOCKHASH_STORE: M007_STORE, BILLING_AUDITORS: M007_AUDITORS[0],
+  };
+  Object.assign(process.env, asked);
+  state.revocationNonce = 3;
+  const context = makeContext('asked');
+  const first = await m007.observe(context);
+  assert.equal(first.state, 'ready');
+  const { deploymentNonce, auditors, blockhashStore, ...rest } = first.deployment.checkpoint;
+  assert.deepEqual({ deploymentNonce, auditors, blockhashStore }, { deploymentNonce: 60, auditors: [M007_AUDITORS[0]], blockhashStore: M007_STORE });
+  for (const gone of ['billingShareBps', 'rewardsStartEpoch']) assert.equal(Object.hasOwn(rest, gone), false, gone);
+  assert.equal(rest.billingAuditsAddress, M007_ADDRESSES.billingAuditsAddress);
+  assert.equal(rest.bootstrapRevocationNonce, 3, 'the auditor registry revoked roles before the first run');
+  assert.equal(first.deployment.grantsSkipped, false);
+
+  // The broadcast stopped after the creates; every later run needs nothing from the shell.
+  await writeJsonAtomic(context.checkpointFile, m007Checkpoint({ auditors, bootstrapRevocationNonce: rest.bootstrapRevocationNonce }));
+  state.deployed = 2;
+  for (const key of M007_ENV) delete process.env[key];
+  state.slotModule = M004_ZERO;
+  assert.equal((await m007.observe(context)).state, 'ready', 'nothing wired');
+  state.revocationNonce = 4;
+  assert.equal((await m007.observe(context)).deployment.grantsSkipped, true, 'revoked since: the script grants none');
+  state.revocationNonce = 3;
+  state.slotModule = M007_ADDRESSES.billingAuditsAddress;
+  assert.equal((await m007.observe(context)).state, 'ready', 'the auditor has only the KBF role');
+  state.role = 17;
+  assert.equal((await m007.observe(context)).state, 'active');
+
+  // The same settings again are fine; each other one is refused.
+  Object.assign(process.env, asked);
+  assert.equal((await m007.observe(context)).state, 'active');
+  for (const [name, value, message] of [
+    ['BILLING_AUDITORS', M007_AUDITORS[1], /differ from the original deployment/],
+    ['EPOCH_BOUNDARIES_BLOCKHASH_STORE', ADDRESS.ants, /block hash store differs/],
+    ['EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE', 'true', /ALLOW_NO_BLOCKHASH_STORE differs/],
+    ['VERIFICATION_OWNER', ADDRESS.channels, /VERIFICATION_OWNER differs/],
+  ]) {
+    process.env[name] = value;
+    await assert.rejects(m007.observe(context), message, name);
+    if (asked[name] === undefined) delete process.env[name];
+    else process.env[name] = asked[name];
+  }
+  context.expected.verificationRewards = ADDRESS.ants;
+  await assert.rejects(m007.observe(context), /checkpoint baseline mismatch/);
+});
+
+/** Writes `transactions` as the shared `Deploy.s.sol` broadcast file, each with a confirmed receipt. */
+async function writeM007Broadcast(context, transactions) {
+  const file = path.join(context.receiptDirectory, 'broadcast', 'Deploy.s.sol', '8453', 'run-latest.json');
+  await writeJsonAtomic(file, {
+    transactions,
+    receipts: transactions.map(({ hash, contractAddress, transaction }) => ({
+      transactionHash: hash, status: '0x1', blockNumber: '0x10', from: transaction.from, to: transaction.to ?? null, contractAddress,
+    })),
+  });
+}
+
+test('M007 collects only its own broadcast, and none once it is recorded', async (t) => {
+  const { makeContext, state } = await m007ObserveFixture(t);
+  const context = makeContext('receipts');
+  const checkpoint = { ...m007Checkpoint({ auditors: [M007_AUDITORS[0]] }), contracts: {}, transactions: [] };
+  const hash = (byte) => `0x${byte.repeat(32)}`;
+  const create = (byte, contractName, contractAddress, nonce) => ({
+    hash: hash(byte), transactionType: 'CREATE', contractName, contractAddress, arguments: [], transaction: { from: ADDRESS.ants, nonce },
+  });
+  const grant = {
+    hash: hash('a9'), transactionType: 'CALL',
+    transaction: { from: ADDRESS.ants, to: M007_CORE.auditorRegistry, nonce: '0x50', input: `0x12345678${M007_AUDITORS[0].slice(2).padStart(64, '0')}` },
+  };
+  const own = [
+    create('a1', 'AntseedEpochBoundaries', M007_ADDRESSES.epochBoundariesAddress, '0x3c'),
+    create('a2', 'AntseedBillingAudits', M007_ADDRESSES.billingAuditsAddress, '0x3d'),
+  ];
+  await writeM007Broadcast(context, [...own, grant]);
+  const collected = await m007CollectReceipts(context, checkpoint);
+  assert.deepEqual(collected.transactions.map((entry) => entry.hash), [hash('a1'), hash('a2'), hash('a9')]);
+  assert.deepEqual(Object.keys(collected.contracts), ['epochBoundaries', 'billingAudits']);
+
+  // Another migration's broadcast also grants this auditor a role: its creates give it away.
+  await writeM007Broadcast(context, [create('b1', 'AntseedKbfAuditsV2', ADDRESS.registry, '0x4f'), grant]);
+  assert.equal(await m007CollectReceipts(context, checkpoint), checkpoint);
+
+  // Recorded, a later owner call in the shared file never reaches the checkpoint.
+  await rm(context.receiptDirectory, { recursive: true, force: true });
+  await writeJsonAtomic(context.checkpointFile, m007Checkpoint({ auditors: [M007_AUDITORS[0]] }));
+  Object.assign(state, { deployed: 2, role: 17 });
+  assert.equal(await m007.finalize(context, await m007.observe(context), 'broadcast'), true);
+  await writeM007Broadcast(context, [grant]);
+  const recorded = await m007.observe(context);
+  assert.equal(recorded.state, 'active');
+  assert.equal(recorded.deployment.checkpoint.transactions.length, 2);
+});
+
+test('M007 refuses a half-known deployment', async (t) => {
+  const { makeContext, state } = await m007ObserveFixture(t);
+  const context = makeContext('partial');
+  const checkpoint = m007Checkpoint();
+  await writeJsonAtomic(context.checkpointFile, checkpoint);
+  await assert.rejects(m007.observe(context), /M007 deployment is missing or its nonce is in use/, 'receipts without code');
+
+  state.deployed = 1;
+  const { billingAudits, ...boundariesOnly } = checkpoint.contracts;
+  assert.ok(billingAudits);
+  await writeJsonAtomic(context.checkpointFile, { ...checkpoint, contracts: boundariesOnly });
+  assert.equal((await m007.observe(context)).state, 'ready', 'resumes after the first create');
+  await writeJsonAtomic(context.checkpointFile, { ...checkpoint, contracts: {} });
+  await assert.rejects(m007.observe(context), /restore confirmed epochBoundaries deployment receipts/);
+
+  const unrecorded = makeContext('unrecorded');
+  unrecorded.canonical.contracts.billingAudits = { address: M007_ADDRESSES.billingAuditsAddress };
+  await assert.rejects(m007.observe(unrecorded), /exist without their history record/);
+  state.replies = { [`${M007_CORE.verificationRewards} emissionsGate()(address)`]: ADDRESS.ants };
+  await assert.rejects(m007.observe(context), /V2 verification core mismatch/);
+});
+
+test('M007 once recorded leaves every owner change alone and still checks what cannot change', async (t) => {
+  const { directory, makeContext, state } = await m007ObserveFixture(t);
+  const billing = M007_ADDRESSES.billingAuditsAddress;
+  const changes = Object.fromEntries([
+    'owner()(address)', 'pendingOwner()(address)', 'auditorRegistry()(address)', 'verificationRegistry()(address)',
+  ].map((signature) => [`${billing} ${signature}`, ADDRESS.registry]));
+  const context = makeContext('recorded');
+  const checkpoint = m007Checkpoint();
+  await writeJsonAtomic(context.checkpointFile, checkpoint);
+  state.deployed = 2;
+  for (const [read, value] of Object.entries(changes)) {
+    state.replies = { [read]: value };
+    await assert.rejects(m007.observe(context), /wiring or ownership mismatch/, read);
+  }
+  state.replies = {};
+  assert.equal(await m007.finalize(context, await m007.observe(context), 'broadcast'), true);
+  assert.equal(await historyRecordExists(context, M007_RELEASE), true);
+
+  // Handed over, moved to other registries and its slot emptied: nothing is redone. Nothing is sent either, from a
+  // checkout without the checkpoint: the fixture fails on any forge command.
+  Object.assign(state, { replies: changes, slotModule: M004_ZERO });
+  process.env.VERIFICATION_OWNER = ADDRESS.registry;
+  const rerun = makeContext('rerun');
+  rerun.canonical = JSON.parse(await readFile(path.join(directory, 'base-mainnet', 'current.json'), 'utf8'));
+  const result = await executePhases(m007, { mode: 'broadcast', signers: {} }, {}, rerun);
+  assert.equal(result.state, 'active');
+  assert.deepEqual(result.deployment.checkpoint.transactions, checkpoint.transactions);
+  assert.deepEqual(Object.keys(result.deployment.checkpoint.contracts), ['epochBoundaries', 'billingAudits']);
+
+  for (const read of [
+    `${M007_ADDRESSES.epochBoundariesAddress} emissionsGate()(address)`, `${M007_ADDRESSES.epochBoundariesAddress} blockhashStore()(address)`,
+    `${billing} emissionsGate()(address)`, `${billing} rewards()(address)`, `${billing} sellerPools()(address)`,
+    `${billing} identityRegistry()(address)`,
+  ]) {
+    state.replies = { [read]: ADDRESS.ants };
+    await assert.rejects(m007.observe(context), /wiring or ownership mismatch/, read);
+  }
+  state.replies = {};
+  const other = m007Checkpoint({ billingAuditsAddress: ADDRESS.channels });
+  await writeJsonAtomic(path.join(directory, 'base-mainnet', 'history', `${M007_RELEASE}.json`), m007ActivationRecords(context, other).record);
+  await assert.rejects(m007.observe(context), /M007 history address mismatch/);
 });

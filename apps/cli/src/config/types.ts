@@ -503,11 +503,15 @@ export interface PaymentsCLIConfig {
     /**
      * The V2 verification deployment. The four addresses are one deployment: setting any of them replaces the
      * built-in set, so set all four. Without them the verifier commands that read or write the chain refuse to run.
+     * `epochBoundariesAddress` and `billingAuditsAddress` are optional modules of that deployment: without them the
+     * epoch boundary records and the on-chain billing audits are off.
      */
     auditorRegistryAddress?: string;
     verificationRegistryAddress?: string;
     verificationRewardsAddress?: string;
     kbfAuditsV2Address?: string;
+    epochBoundariesAddress?: string;
+    billingAuditsAddress?: string;
     /** Deployment block of the V2 verification contracts; floor for their event scans */
     verificationV2DeployBlock?: number;
     legacyEmissionsContractAddress?: string;

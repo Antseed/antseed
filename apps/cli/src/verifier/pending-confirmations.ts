@@ -10,7 +10,7 @@ import {
 import { auditorRotationForModel } from './audit-assignment.js'
 import { normalized } from './utils.js'
 import { mapConcurrently } from './audit-concurrency.js'
-import type { AuditCheckId } from './audit-checks.js'
+import { AUDIT_CHECK_IDS, type AuditCheckId } from './audit-checks.js'
 import { isFreshConfirmation } from './same-check.js'
 import type { TestTimingConfig } from './test-timing.js'
 
@@ -20,11 +20,14 @@ import type { TestTimingConfig } from './test-timing.js'
  *   The contract counts distinct payouts, so keys that share one are one voter (`voterOf`).
  * - `checkFlags`: the check bits a DIFF names (KBF V2 `checks`), 0 on any other verdict; absent on reports without
  *   per-check masks.
+ * - `observedFlags`: the observe-only check bits a billing report of any verdict carries. They tell one report from
+ *   another (`ownLatestReports`), but nobody is asked to confirm them.
  */
 export type ReportEvent = Omit<ServiceAuditedEvent, 'round' | 'reporter' | 'checks'> & {
   round: number
   reporter?: string
   checkFlags?: number
+  observedFlags?: number
 }
 
 /** Who a report counts for, checksummed: its payout address, or the key that sent it when it names none. */
@@ -119,7 +122,7 @@ export interface OwnReport {
   logIndex: number
   /** The transaction it was sent in: the ledger finds the audit behind it by this. */
   transactionHash?: string
-  /** The check bits the report named (`ReportEvent.checkFlags`); absent on events without masks. */
+  /** Every check bit the report named (`ReportEvent.checkFlags` and `observedFlags`); absent on events without masks. */
   flags?: number
 }
 
@@ -138,7 +141,7 @@ export function ownLatestReports(events: readonly ReportEvent[], auditor: string
       || (current.blockNumber === event.blockNumber && current.logIndex > event.logIndex))) continue
     reports.set(key, {
       verdict: event.verdict, round: event.round, blockNumber: event.blockNumber, logIndex: event.logIndex, transactionHash: event.transactionHash,
-      ...(event.checkFlags !== undefined ? { flags: event.checkFlags } : {}),
+      ...(event.checkFlags !== undefined ? { flags: event.checkFlags | (event.observedFlags ?? 0) } : {}),
     })
   }
   return reports
@@ -516,6 +519,51 @@ export interface ConfirmationTarget {
    */
   firstChecks?: AuditCheckId[]
   firstReportedAt?: number
+  /**
+   * The other contract's confirmation of the same seller and model on another service name. A run audits a seller on one
+   * service, so `verifier run` takes this one once the confirmation before it has its answer.
+   */
+  next?: ConfirmationTarget
+}
+
+/**
+ * The waiting reports of both audit contracts, by model and seller. A seller both wait for on one service is audited once
+ * for both: the audit repeats every check either report names, and its report time is the later one, so its material is
+ * fresh for each. Every contract reads only its own checks of it (`scopeConfirmation`). On two services, the first
+ * contract's comes first and keeps the other as `next`.
+ */
+export function mergeConfirmationTargets(
+  contracts: ReadonlyArray<ReadonlyMap<string, ReadonlyMap<string, ConfirmationTarget>>>,
+): Map<string, Map<string, ConfirmationTarget>> {
+  const merged = new Map<string, Map<string, ConfirmationTarget>>()
+  for (const targets of contracts) {
+    for (const [model, agents] of targets) {
+      const into = merged.get(model) ?? new Map<string, ConfirmationTarget>()
+      for (const [agentId, target] of agents) {
+        const earlier = into.get(agentId)
+        into.set(agentId, earlier ? mergeTargets(earlier, target) : target)
+      }
+      merged.set(model, into)
+    }
+  }
+  return merged
+}
+
+function mergeTargets(first: ConfirmationTarget, second: ConfirmationTarget): ConfirmationTarget {
+  if (normalized(first.service) !== normalized(second.service)) return { ...first, next: second }
+  const latest = (...times: Array<number | null | undefined>): number | null => (
+    times.reduce<number | null>((max, time) => (typeof time === 'number' && (max === null || time > max) ? time : max), null)
+  )
+  const checks = new Set([...first.firstChecks ?? [], ...second.firstChecks ?? []])
+  const reportedAt = latest(first.firstReportedAt, second.firstReportedAt)
+  return {
+    ...first,
+    waiting: [...first.waiting, ...second.waiting],
+    // A result answers both only when it is newer than this auditor's last report on either contract.
+    ownReportedAt: latest(first.ownReportedAt, second.ownReportedAt),
+    ...(checks.size > 0 ? { firstChecks: AUDIT_CHECK_IDS.filter((check) => checks.has(check)) } : {}),
+    ...(reportedAt !== null ? { firstReportedAt: reportedAt } : {}),
+  }
 }
 
 /**

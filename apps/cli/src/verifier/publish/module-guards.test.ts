@@ -3,14 +3,15 @@ import test from 'node:test'
 import { getAddress, ZeroHash } from 'ethers'
 import { canonicalHashBytes32, canonicalJsonStringify } from '@antseed/fingerprints'
 import {
-  VERIFIER_VERDICT, modelHash, serviceHash, type ServiceAuditedEvent, type VerificationV2Suite, type VerifierVerdict,
+  BILLING_VERDICT, VERIFIER_VERDICT, modelHash, serviceHash, type ServiceAuditedEvent, type VerificationV2Suite, type VerifierVerdict,
 } from '@antseed/node/payments'
 import { auditorRotationForModel } from '../audit-assignment.js'
 import type { CheckReading } from '../audit-checks.js'
 import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
 import { readModuleReports } from '../module-reports.js'
-import { v2ReportSource } from '../run-chain.js'
+import { v2BillingSource, v2ReportSource } from '../run-chain.js'
 import type { SameCheckConfirmationV1 } from '../same-check.js'
+import { prepareBilling, recheckBilling } from './billing.js'
 import { prepareKbfV2, recheckKbfV2 } from './kbf-v2.js'
 import { moduleGuards } from './module-guards.js'
 import type { ModuleGuards } from './v2-common.js'
@@ -72,8 +73,7 @@ const report = (auditor: string, verdict: VerifierVerdict, checks = verdict === 
 }
 
 /** The guards `submit` builds. The first report's published evidence is not readable here. */
-async function guardsOf(suite: VerificationV2Suite, auditor: string): Promise<ModuleGuards> {
-  const source = v2ReportSource(suite, EPOCH)
+async function guardsOf(suite: VerificationV2Suite, auditor: string, source = v2ReportSource(suite, EPOCH)): Promise<ModuleGuards> {
   return moduleGuards({
     source, auditor, epoch: EPOCH, evidenceDir: '/nonexistent', diffHoldEpochs: 1,
     reports: await readModuleReports(source, { epoch: EPOCH, epochStartedAt: 0, now: NOW, auditor, auditedModels: [MODEL] }),
@@ -85,13 +85,16 @@ async function guardsOf(suite: VerificationV2Suite, auditor: string): Promise<Mo
 }
 
 type Outcome = CheckReading['outcome']
-function audit(input: { kbf?: Outcome } = {}): PreparedModelAudit {
+function audit(input: { kbf?: Outcome; overhead?: Outcome } = {}): PreparedModelAudit {
   const questions = input.kbf ?? 'pass'
   const row = {
     agentId: '7', peerId: '2'.repeat(40), serviceHash: SERVICE, service: MODEL, auditedAt: NOW,
     referenceId: 'ref', audit: { auditId: 'a', evidencePath: 'a.json', evidenceHash: ZeroHash },
   } as unknown as ModelAuditSellerResultV1
-  const readings: CheckReading[] = [{ check: 'kbf', subject: 'model', outcome: questions }]
+  const readings: CheckReading[] = [
+    { check: 'kbf', subject: 'model', outcome: questions },
+    { check: 'billing', subject: 'billing', outcome: 'pass' }, { check: 'input-overhead', subject: 'billing', outcome: input.overhead ?? 'pass' },
+  ]
   const evidence = {
     version: 1, kind: 'antseed-verifier-model-audit-evidence', runId: 'run', epoch: EPOCH.toString(), model: MODEL, modelHash: modelHash(MODEL),
     part: 1, partCount: 1, references: [], results: [row], excluded: [],
@@ -100,7 +103,7 @@ function audit(input: { kbf?: Outcome } = {}): PreparedModelAudit {
     key: MODEL, model: MODEL, modelHash: modelHash(MODEL), expectedEpoch: EPOCH, evidence, evidenceHash: canonicalHashBytes32(evidence),
     evidencePath: '/evidence/x.evidence.json', results: [], references: [], auditEvidencePaths: [], referenceEvidence: [],
     readings: { [resultTimeKey(7n, SERVICE)]: {
-      readings, questions: questions === 'flag' ? 'DIFF' : 'SAME', confirming: null,
+      readings, questions: questions === 'flag' ? 'DIFF' : 'SAME', confirming: null, billing: { diffFindings: [], findings: [] },
     } },
   }
 }
@@ -242,4 +245,53 @@ test('the last read before a send holds a row whose answered DIFF is another one
   const recheck = (confirmation: SameCheckConfirmationV1) => recheckKbfV2(suite, FIRST, prepared.audit!, { original, results: prepared.results, guards: async () => answering(confirmation) })
   assert.equal(await recheck(CONFIRMATION), null)
   assert.match((await recheck({ ...CONFIRMATION, reportedAt: 2 }))!, /the waiting DIFF it answers changed/)
+})
+
+/** `chainOf` with the billing audits: `chain.events` are their reports, `checks` the FAULT's bits. */
+function billingChainOf(overrides: Partial<Chain> = {}): { chain: Chain; suite: VerificationV2Suite } {
+  const { chain, suite } = chainOf(overrides)
+  const none = { modelHash: ZeroHash, verdict: 0, epoch: 0n, updatedAt: 0n, faultFlags: 0, observedFlags: 0 }
+  const billing = {
+    checkConfigs: async () => [1_000, 5_000, 5_000, 0, 5_000].map((penaltyBps) => ({ enabled: true, penaltyBps })),
+    observeChecks: async () => 1 << 3, requiredFaultReports: async () => 2, latestBlockNumber: async () => 100n,
+    reportRound: async () => chain.round, reportKey: async () => ZeroHash, reportOf: async () => ({ verdict: 0, faultFlags: 0 }),
+    serviceStatus: async () => ({ ...none, ...chain.status }),
+    queryServiceBillingAudits: async () => chain.events.map(({ checks, ...event }) => ({ ...event, faultFlags: checks })),
+    queryBillingModelAudits: async () => chain.events.map((event) => ({
+      auditor: event.auditor, modelHash: event.modelHash, transactionHash: event.transactionHash, blockNumber: event.blockNumber, logIndex: event.logIndex + 1,
+      epoch: EPOCH, evidenceHash: ZeroHash, evidenceUri: 'ipfs://example', resultCount: 1,
+    })),
+  }
+  return { chain, suite: { ...suite, billing, addresses: { ...suite.addresses, billingAudits: '0x' + '0b'.repeat(20) } } as unknown as VerificationV2Suite }
+}
+const billingGuards = (suite: VerificationV2Suite, auditor: string) => guardsOf(suite, auditor, v2BillingSource(suite, EPOCH)!)
+
+test('billing: a waiting FAULT is answered by its confirmer alone, and counts payout addresses', async () => {
+  const codes = async (suite: VerificationV2Suite, auditor: string) => (
+    (await prepareBilling({ suite, self: auditor, audit: audit({ overhead: 'flag' }), ...await billingGuards(suite, auditor) })).dropped.map((row) => row.code)
+  )
+  const { suite } = billingChainOf({ events: [report(FIRST, BILLING_VERDICT.FAULT)] })
+  assert.deepEqual(await codes(suite, THIRD), ['third-opinion'], 'not its turn')
+  assert.deepEqual(await codes(suite, SECOND), ['confirmation-hold'], 'its turn: the same-check decides')
+  // Two keys with one payout: the sibling's FAULT is the operator's own report again, and THIRD is the confirmer.
+  const shared = billingChainOf({ events: [report(FIRST, BILLING_VERDICT.FAULT, 1, PAYOUT)], payouts: new Map([[FIRST, PAYOUT], [SECOND, PAYOUT]]) }).suite
+  assert.deepEqual([await codes(shared, SECOND), await codes(shared, THIRD)], [['already-on-chain'], ['confirmation-hold']])
+})
+
+test('billing: a recent FAULT holds nothing back, since only KBF V2 has a DIFF hold', async () => {
+  const { suite } = billingChainOf({ status: { modelHash: modelHash(MODEL), verdict: BILLING_VERDICT.FAULT, epoch: EPOCH - 1n, faultFlags: 1, updatedAt: 1n } })
+  const guards = await billingGuards(suite, FIRST)
+  assert.equal(guards.diffHold, undefined)
+  const prepared = await prepareBilling({ suite, self: FIRST, audit: audit(), ...guards })
+  assert.deepEqual(prepared.results.map((row) => row.verdict), [BILLING_VERDICT.CLEAN])
+})
+
+test('billing: the last read before a send holds a row another auditor answered meanwhile', async () => {
+  const { chain, suite } = billingChainOf()
+  const original = audit()
+  const prepared = await prepareBilling({ suite, self: SECOND, audit: original, ...await billingGuards(suite, SECOND) })
+  const recheck = () => recheckBilling(suite, SECOND, prepared.audit!, { original, results: prepared.results, guards: () => billingGuards(suite, SECOND) })
+  assert.equal(await recheck(), null)
+  chain.events = [report(FIRST, BILLING_VERDICT.CLEAN)]
+  assert.match((await recheck())!, /already judged this epoch/)
 })

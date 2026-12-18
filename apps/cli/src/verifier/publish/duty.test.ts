@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { getAddress } from 'ethers'
 import { AUDITOR_ROLE } from '@antseed/node/payments'
-import { dutyOrder, dutyTurn, readDutyRoster, readPaidRoster, remainderWindow, turnOffset } from './duty.js'
+import { boundaryWindow, dutyOrder, dutyTurn, readDutyRoster, readPaidRoster, remainderWindow, turnOffset } from './duty.js'
 
 const A = getAddress('0x' + '1'.repeat(40))
 const B = getAddress('0x' + '2'.repeat(40))
@@ -83,4 +83,27 @@ test('an auditor off the roster is never on duty unless forced', () => {
 test('the remainder duty is open for the whole current epoch', async () => {
   const suite = { registry: { epochStartTime: async (epoch: bigint) => 10_000n + epoch * 3_600n } } as unknown as Parameters<typeof remainderWindow>[0]
   assert.deepEqual(await remainderWindow(suite, 5n), { start: 10_000 + 5 * 3_600, end: 10_000 + 6 * 3_600 })
+})
+
+test('with the billing audits configured, a holder of either paid role is on the roster and can act', async () => {
+  const D = getAddress('0x' + '4'.repeat(40))
+  // A holds both roles, B billing alone, C KBF alone; D's billing role is listed but can no longer act.
+  const holders = new Map([[AUDITOR_ROLE.KBF, [C, A]], [AUDITOR_ROLE.BILLING, [D, B, A]]])
+  const auditorRegistry = {
+    auditorsAt: async (_epoch: bigint, role: number) => holders.get(role as 1) ?? [],
+    canActAt: async (auditor: string, _epoch: bigint, role: number) => auditor !== D && (holders.get(role as 1) ?? []).includes(auditor),
+  }
+  const suite = { auditorRegistry, billing: {} } as unknown as Parameters<typeof readPaidRoster>[0]
+  assert.deepEqual(await readPaidRoster(suite, 5n), [A, B, C, D])
+  const duty = await readDutyRoster(suite, 5n)
+  assert.deepEqual(duty.roster.map(duty.active), [true, true, true, false])
+  // Without the billing audits its role pays nothing, so its holders have no duty.
+  assert.deepEqual(await readPaidRoster({ auditorRegistry } as unknown as Parameters<typeof readPaidRoster>[0], 5n), [A, C])
+})
+
+test('the boundary duty is the epoch\'s first 27 minutes, with the turns at 0, 13 and 20 minutes', async () => {
+  const suite = { registry: { epochStartTime: async (epoch: bigint) => epoch * 1_000_000n } } as unknown as Parameters<typeof boundaryWindow>[0]
+  const boundary = await boundaryWindow(suite, 3n)
+  const holder = (minutes: number) => dutyTurn({ epoch: 3n, roster: [A, B, C], self: A, window: boundary, now: 3_000_000 + minutes * 60 }).holder
+  assert.deepEqual([0, 12, 13, 19, 20, 26, 27].map(holder), [A, A, B, B, C, C, null])
 })

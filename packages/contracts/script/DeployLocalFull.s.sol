@@ -17,6 +17,8 @@ import { AntseedSellerPools } from "../sellers/AntseedSellerPools.sol";
 import { AntseedSellerRegistry } from "../sellers/AntseedSellerRegistry.sol";
 import { AntseedVerificationRegistry } from "../verification/AntseedVerificationRegistry.sol";
 import { AntseedVerificationRewards } from "../verification/AntseedVerificationRewards.sol";
+import { AntseedKbfAuditsV2 } from "../verification/modules/AntseedKbfAuditsV2.sol";
+import { M007DeployBillingAudits } from "./migrations/M007BillingAudits/Deploy.s.sol";
 import {
     WashTradingDevelopmentBlockhashStore,
     WashTradingDevelopmentVerifier
@@ -323,6 +325,42 @@ contract DeployLocalFull is Script {
             _v1VerificationPolicies(pointsPolicyRegistry, policyV1, address(verificationRegistry)).length == 0,
             "V1 verification points policy still registered"
         );
+    }
+
+    /**
+     * @notice M007 (script/migrations/M007BillingAudits/README.md) on top of a local M005, not part of run():
+     *         epoch boundaries, and billing audits in slot 3, allowed to credit the shared rewards pool. The
+     *         core's other addresses are read from the verification registry and the KBF module in slot 0.
+     *
+     * Env: DEPLOYER_PRIVATE_KEY (optional; must own the V2 core), VERIFICATION_REGISTRY (V2),
+     *      BILLING_DEPLOYMENT_NONCE (optional, to resume; default: the deployer's next nonce), and M007's
+     *      own optional settings.
+     */
+    function deployBillingAudits() external returns (M007DeployBillingAudits.Deployment memory) {
+        uint256 key = vm.envOr("DEPLOYER_PRIVATE_KEY", ANVIL_ACCOUNT_0_KEY);
+        M007DeployBillingAudits.Config memory config;
+        config.verificationRegistry = vm.envAddress("VERIFICATION_REGISTRY");
+        config.deploymentNonce = vm.envOr("BILLING_DEPLOYMENT_NONCE", uint256(vm.getNonce(vm.addr(key))));
+        return deployBillingAuditsWith(key, new M007DeployBillingAudits().withEnvOptions(config));
+    }
+
+    /// @notice `deployBillingAudits()` with its settings passed in. Of `config`, the chain, the owner and the
+    ///         core's addresses other than `verificationRegistry` are filled in here.
+    function deployBillingAuditsWith(uint256 deployerKey, M007DeployBillingAudits.Config memory config)
+        public
+        returns (M007DeployBillingAudits.Deployment memory)
+    {
+        require(block.chainid == 31337, "DeployLocalFull: local Anvil (31337) only");
+        AntseedVerificationRegistry verificationRegistry = AntseedVerificationRegistry(config.verificationRegistry);
+        address kbf = verificationRegistry.moduleSlot(0).module;
+        require(kbf != address(0), "no KBF module in slot 0");
+        config.chainId = block.chainid;
+        config.auditorRegistry = address(AntseedKbfAuditsV2(kbf).auditorRegistry());
+        config.rewards = address(AntseedKbfAuditsV2(kbf).rewards());
+        config.sellerPools = address(verificationRegistry.sellerPools());
+        config.identityRegistry = address(AntseedKbfAuditsV2(kbf).identityRegistry());
+        config.owner = vm.rememberKey(deployerKey);
+        return new M007DeployBillingAudits().runWith(config);
     }
 
     /// @notice The registered V1 verification points policies: `named`, and any other policy but `v2`

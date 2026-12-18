@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { Wallet } from 'ethers'
 import { prepareModelAudits } from '../../model-audit.js'
 import { FIXTURE_CONFIG, peerIdOf, writeSignedAuditRun, type FixtureAudit } from '../../model-audit-fixtures.test-support.js'
+import type { AuditTaskLimiter } from '../../audit-concurrency.js'
 import { echoReference, echoScreenFor as screenFor, fakeEchoNetwork as fakeNetwork } from '../shared/output-checks.test-support.js'
 import test from 'node:test'
 import { assertBoundToSeller, sellerBindingOf } from '../../audit-checks.js'
@@ -27,6 +28,7 @@ import {
   outputEchoCost,
   outputEchoRequestCount,
   validateOutputEcho,
+  createOutputEchoScreen,
   type EchoReferenceAsk,
   judgeEchoRound,
   judgeOutputEcho,
@@ -695,4 +697,41 @@ test('the recheck holds an ask asked again to the rule: only after a failure tha
   vote.short.askedAgain = { requestIds: ['x'], statusCode: 503, failureReason: 'the seller answered HTTP 503' }
   vote.short.request.requestIds = ['x', ...vote.short.request.requestIds]
   assert.throws(() => validateOutputEcho(flagged, PEERS[0]), /asked again, which its rule does not allow here/)
+})
+
+test('an echo re-ask aborted while waiting for a limiter slot omits askedAgain and passes evidence validation', async () => {
+  const network = fakeNetwork(Object.fromEntries(PEERS.map((peer) => [peer, honestBilling])))
+  const audit = new AbortController()
+  // The audited seller's first two tries (both tries of the first round's short text) answer 503.
+  let sellerCalls = 0
+  const fetchFn: typeof fetch = async (url, init) => {
+    if (new Headers(init?.headers).get('x-antseed-pin-peer') === PEERS[0]) {
+      sellerCalls += 1
+      if (sellerCalls <= 2) return new Response('{"error":{"message":"upstream busy"}}', { status: 503 })
+    }
+    return network.fetchFn(url, init)
+  }
+  // The third slot taken is the ask asked again: the audit stops while it waits for that slot.
+  let runs = 0
+  const limiter: AuditTaskLimiter = {
+    async run(execute) {
+      runs += 1
+      if (runs === 3) audit.abort()
+      return execute()
+    },
+  }
+  const screen = createOutputEchoScreen<null>({
+    sellers: PEERS.map((peerId) => ({ peerId, service: SERVICE })),
+    proxyBaseUrl: 'http://127.0.0.1:1', responseAuthReader: network.responseAuthReader, limiter,
+    fetchFn, ask: () => echoReference, wait: async () => {},
+  })
+  const record = (await screen.check({ peerId: PEERS[0]!, service: SERVICE }, null, {
+    thinking: null, crowdThinking: null, precheckMatch: true,
+    clock: { signal: audit.signal, start: () => audit.signal, finish: () => {} },
+  }))!
+  assert.equal(audit.signal.aborted, true)
+  const asked = record.rounds[0]!.short[0]!
+  assert.equal(asked.askedAgain, undefined)
+  assert.equal(asked.request.requestIds.length, 2)
+  assert.doesNotThrow(() => validateOutputEcho(record, PEERS[0]))
 })

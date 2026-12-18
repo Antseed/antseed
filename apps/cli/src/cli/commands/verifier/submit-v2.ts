@@ -1,7 +1,7 @@
 import chalk from 'chalk'
 import { getAddress, type AbstractSigner } from 'ethers'
 import { fetchIpfsText } from '@antseed/model-verifier'
-import type { VerificationV2Suite } from '@antseed/node/payments'
+import { AUDITOR_ROLE, BILLING_MAX_RESULTS, type VerificationV2Suite } from '@antseed/node/payments'
 import type { AntseedConfig } from '../../../config/types.js'
 import { readAuditWindow } from '../../../verifier/audit-window.js'
 import { readVerifierRunManifest, type VerifierRunManifestV1 } from '../../../verifier/audit-artifacts.js'
@@ -19,25 +19,30 @@ import { dryRunPreparedPath, markDryRunPreparing, recordSubmitOutcome, writeDryR
 import { configuredVerifierModels } from '../../../verifier/model-config.js'
 import { readModuleReports, type ModuleReports } from '../../../verifier/module-reports.js'
 import { disputedSellers, dropSettledConfirmations, ownResultTallies } from '../../../verifier/pending-confirmations.js'
+import { PINATA_MAX_MULTIPART_FILES } from '../../../verifier/ipfs-publication.js'
 import { createPublishedFlagReader } from '../../../verifier/same-check.js'
 import type { TestTimingConfig } from '../../../verifier/test-timing.js'
+import { prepareBilling, recheckBilling, sendBilling, splitBillingAudit } from '../../../verifier/publish/billing.js'
 import { prepareKbfV2, recheckKbfV2, sendKbfV2 } from '../../../verifier/publish/kbf-v2.js'
 import { confirmationTurns, moduleGuards } from '../../../verifier/publish/module-guards.js'
-import { projectModel } from '../../../verifier/publish/projection.js'
+import { projectBilling, projectModel } from '../../../verifier/publish/projection.js'
 import type { DroppedRow, ModuleGuards } from '../../../verifier/publish/v2-common.js'
-import { v2ReportSource, type V2ReportSource } from '../../../verifier/run-chain.js'
+import { v2BillingSource, v2ReportSource, type V2ReportSource } from '../../../verifier/run-chain.js'
 import { isLocalUrl } from '../../../verifier/test-publication.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { requireCryptoConfig } from '../../payment-utils.js'
 import { epochSubmissionManifest, pendingTransactionCount, publish, sendModelAudits, validateRunEpoch, warnUnsentPreviousEpoch, type EpochWindow, type PublicationTarget, type SendLoopTally } from './submit.js'
 
 /**
- * What `verifier submit` does: it sends the model verdicts of the current epoch's runs to the KBF V2 audits, which take
- * no other epoch. With `runId`, only that run is submitted.
+ * What `verifier submit` does. The model verdicts of the current epoch's runs go to the KBF V2 audits and, where the
+ * billing audits are configured, the same runs' billing verdicts go to them; both contracts take the current epoch only.
+ * Each contract has its own evidence documents and its own ledger, so one never hides the other. With `runId`, only that
+ * run is submitted.
  *
- * Every transaction is prepared first; with `confirm`, it is asked once with their number before any is sent. The rows go
- * through the guards (`moduleGuards`) when they are prepared, and again on reports read right before each send. What a
- * submit leaves unsent is recorded, so the next epoch's first submit says it.
+ * Every transaction is prepared first; with `confirm`, it is asked once with their number before any is sent. They are sent
+ * KBF V2 first, then billing. The rows go
+ * through their contract's guards (`moduleGuards`) when they are prepared, and again on reports read right before each
+ * send. What a submit leaves unsent of the current epoch is recorded, so the next epoch's first submit says it.
  */
 export interface SubmitV2Input {
   config: AntseedConfig
@@ -48,7 +53,7 @@ export interface SubmitV2Input {
   signer: AbstractSigner | null
   rpcUrl?: string
   testTiming: TestTimingConfig | null
-  /** IPFS publication; null when off (a DIFF is then held). */
+  /** IPFS publication; null when off (a DIFF or a billing FAULT is then held). */
   target: PublicationTarget | null
   testGatewayUrl?: string
   dryRun: boolean
@@ -90,10 +95,12 @@ export async function v2SubmissionSource(input: {
 }
 
 export interface SubmitV2Result {
-  /** What the sends did; null when there was nothing to send. */
+  /** What the KBF V2 sends did; null when there was nothing to send. */
   tally: SendLoopTally | null
+  /** What the billing sends did; empty when there was nothing to send. */
+  billing: SendLoopTally[]
   /** Prepared results the guards left out. */
-  dropped: Array<DroppedRow & { model: string }>
+  dropped: Array<DroppedRow & { model: string; audit: V2ReportSource['label'] }>
 }
 
 function deferredTally(keys: readonly string[], reason: string): SendLoopTally {
@@ -112,7 +119,7 @@ function refuseShortenedRuns(manifest: VerifierRunManifestV1, input: Pick<Submit
     + `the chain RPC must be on this machine (127.0.0.1 or localhost), not ${new URL(rpcUrl).host}`)
 }
 
-/** What became of one model audit, as a dry run's record reads it. */
+/** What became of one model audit on one contract, as a dry run's record reads it. */
 interface ModelOutcome {
   model: string
   sent: ReadonlyArray<{ agentId: bigint; serviceHash: string }>
@@ -146,6 +153,26 @@ export function decisionsAfterGuards(
 }
 
 /**
+ * One decision per row over both contracts' preparations: sent when either takes it, else the decision that keeps it
+ * closest to a send (held first).
+ */
+export function mergeDecisions(lists: ReadonlyArray<ReturnType<typeof decisionsAfterGuards>>): ReturnType<typeof decisionsAfterGuards> {
+  const order: Array<PreparedRowDecisionV1['decision']> = ['send', 'held', 'superseded', 'already-on-chain', 'excluded']
+  const merged = new Map<string, PreparedRowDecisionV1>()
+  for (const { decisions } of lists) {
+    for (const row of decisions) {
+      const key = JSON.stringify([normalized(row.model), row.peerId, row.service, row.auditId, row.reportKey, row.evidenceHash])
+      const current = merged.get(key)
+      if (!current || order.indexOf(row.decision) < order.indexOf(current.decision)) merged.set(key, row)
+    }
+  }
+  const decisions = [...merged.values()]
+  const counts = new Map<string, number>()
+  for (const row of decisions) if (row.decision === 'already-on-chain') counts.set(row.model, (counts.get(row.model) ?? 0) + 1)
+  return { decisions, alreadyOnChain: [...counts].map(([model, count]) => ({ model, count })) }
+}
+
+/**
  * The ledger key (and evidence path) a model audit is recorded under. Which results are sent depends on the chain, so the
  * same epoch submission can send a model more than once. A key whose audit is already submitted with other evidence is
  * kept as it is, and the next audit gets `<key>~2`, `<key>~3`, ...: its audit times are still needed (`sentAuditTimes`).
@@ -153,6 +180,8 @@ export function decisionsAfterGuards(
  */
 export function withLedgerKey(
   audit: PreparedModelAudit, ledger: Pick<ModelAuditLedgerV1, 'models'>, evidenceDir: string, runId: string,
+  /** The contract's suffix for evidence file names (`prepareModelAudits`). */
+  evidenceSuffix = '',
 ): PreparedModelAudit {
   let key = audit.key
   for (let attempt = 2; ; attempt += 1) {
@@ -160,46 +189,138 @@ export function withLedgerKey(
     if (!previous || previous.status !== 'submitted' || normalized(previous.evidenceHash) === normalized(audit.evidenceHash)) break
     key = `${audit.key}~${attempt}`
   }
-  return key === audit.key ? audit : { ...audit, key, evidencePath: modelAuditEvidencePath(evidenceDir, runId, key) }
+  return key === audit.key ? audit : { ...audit, key, evidencePath: modelAuditEvidencePath(evidenceDir, runId, `${key}${evidenceSuffix}`) }
+}
+
+/** Billing evidence files are named apart from KBF V2's: both contracts' audits of a run share a directory. */
+const BILLING_EVIDENCE_SUFFIX = ' billing'
+
+/** One contract's audit ready to send: its rows are fixed, and its last read and its send know them. */
+interface SendItem {
+  audit: PreparedModelAudit
+  /** The rows for a dry run's line. */
+  rows: string
+  recheck: (audit: PreparedModelAudit) => Promise<string | null>
+  send: (audit: PreparedModelAudit, evidenceUri: string) => Promise<{ transactionHash: string; blockNumber: number | null }>
+}
+
+/** Everything one contract takes of one epoch's runs. */
+interface Batch {
+  label: V2ReportSource['label']
+  source: V2ReportSource
+  /** The reports it was prepared on. */
+  reports: ModuleReports
+  submission: V2SubmissionSource
+  epoch: bigint
+  epochStartedAt: number
+  ledgerPath: string
+  ledger: ModelAuditLedgerV1
+  items: SendItem[]
+  prepared: PreparedModelAudit[]
+  decided: ReturnType<typeof decisionsAfterGuards>
+  /** Why the contract takes no audit of the epoch any more, or null; read right before anything is public. */
+  closed: () => Promise<string | null>
+  /** Records what stays unsent. */
+  leaveUnsent: (lines: readonly string[]) => void
 }
 
 export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
-  const { suite, evidenceDir, banksDir, address } = input
+  const { suite, evidenceDir } = input
   const signer = input.dryRun ? null : input.signer
   if (!input.dryRun && !signer) throw new Error('a signer is required to submit')
-  const result: SubmitV2Result = { tally: null, dropped: [] }
+  const result: SubmitV2Result = { tally: null, billing: [], dropped: [] }
   await suite.assertWiring()
   const epoch = await suite.registry.currentEpoch()
+  const [startedAt, endsAt] = (await Promise.all([suite.registry.epochStartTime(epoch), suite.registry.epochStartTime(epoch + 1n)])).map(Number) as [number, number]
 
   if (!input.runId) await warnUnsentPreviousEpoch(evidenceDir, epoch)
-  const [epochStartedAt, epochEndsAt] = (await Promise.all([suite.registry.epochStartTime(epoch), suite.registry.epochStartTime(epoch + 1n)])).map(Number) as [number, number]
-  const window = { epoch, startedAt: epochStartedAt, endsAt: epochEndsAt }
-  const submission = await v2SubmissionSource({ evidenceDir, window, testTiming: input.testTiming, ...(input.runId ? { runId: input.runId } : {}) })
-  if (!submission) {
+  const window = { epoch, startedAt, endsAt }
+  const current = await v2SubmissionSource({ evidenceDir, window, testTiming: input.testTiming, ...(input.runId ? { runId: input.runId } : {}) })
+  if (!current) {
     console.log(chalk.dim('Nothing to submit: no verifier run completed this epoch yet.'))
     return result
   }
-  const { manifest, runIds } = submission
-  refuseShortenedRuns(manifest, input)
-  // What this submit leaves unsent (`recordSubmitOutcome`).
-  const unsent: string[] = [...submission.held]
+  refuseShortenedRuns(current.manifest, input)
 
-  const source = v2ReportSource(suite, epoch)
-  const secondsLeftInEpoch = epochEndsAt - await chainNow(suite.provider)
-  const readReports = async (): Promise<ModuleReports> => readModuleReports(source, {
-    epoch, epochStartedAt, now: await chainNow(suite.provider), auditor: address,
+  // What this submit leaves unsent of the epoch (`recordSubmitOutcome`).
+  const unsent: string[] = [...current.held]
+  const { batches, kbfReports: reports } = await prepareEpoch(input, { submission: current, window, leaveUnsent: (lines) => unsent.push(...lines), result })
+
+  if (input.dryRun) {
+    for (const { label, items } of batches) {
+      for (const { audit, rows } of items) console.log(`${audit.key}: ${label}: ${audit.results.length} result(s): ${rows}`)
+    }
+    // What the preparation decided, row by row, for a dry-run report. Best effort: a failed write only warns.
+    try {
+      const decided = mergeDecisions(batches.map((batch) => batch.decided))
+      await writeDryRunPrepared(evidenceDir, current.manifest.epoch, { runIds: current.runIds, ...decided })
+    } catch (error) {
+      console.warn(chalk.yellow(`Could not write what this dry run prepared: ${asError(error).message}`))
+    }
+  } else {
+    const due = batches.filter((batch) => batch.items.length > 0)
+    if (due.length > 0) {
+      await input.confirm?.(due.reduce((count, batch) => count + batch.items.length, 0))
+      const uploads = new Map<string, Promise<AuditPublicationV1>>()
+      let halted = await pendingTransactionReason(suite, await signer!.getAddress(), input.pendingTxSettleMs)
+      for (const batch of due) {
+        const before = halted
+        const tally = before ? deferredTally(batch.items.map(({ audit }) => audit.key), before) : await sendBatch(input, batch, uploads)
+        if (batch.label === 'billing') result.billing.push(tally)
+        else result.tally = tally
+        batch.leaveUnsent(tally.unsent.map((line) => (batch.label === 'billing' ? `billing: ${line}` : line)))
+        // Nothing goes out behind an unmined transaction, on either contract.
+        if (!before && tally.notMined > 0) halted = 'not sent after an unmined transaction'
+        const deferred = halted && !before ? tally.deferred + due.slice(due.indexOf(batch) + 1).reduce((count, next) => count + next.items.length, 0) : 0
+        if (deferred > 0) {
+          console.warn(chalk.yellow(`${deferred} audit(s) were not sent after the unmined transaction; the next submit or watch tick sends them.`))
+        }
+      }
+    }
+    await recordSubmitOutcome(evidenceDir, current.manifest.epoch, current.runIds, unsent)
+    for (const batch of batches) await printConfirmations(input, batch)
+  }
+
+  try {
+    const path = await writeEpochOverview(evidenceDir, current.manifest.epoch, undefined, disputedSellers(reports.reports))
+    if (path) console.log(chalk.cyan(`Epoch overview (all runs this epoch): ${path}`))
+  } catch (error) {
+    console.warn(chalk.yellow(`Could not write the epoch overview: ${asError(error).message}`))
+  }
+  if (input.dryRun) console.log(chalk.dim('Dry run complete; nothing was published or sent.'))
+  return result
+}
+
+/** One contract's reports of an epoch, read when a submit first needs them. */
+function reportReader(input: SubmitV2Input, source: V2ReportSource, window: EpochWindow): () => Promise<ModuleReports> {
+  return async () => readModuleReports(source, {
+    epoch: window.epoch, epochStartedAt: window.startedAt, now: await chainNow(input.suite.provider), auditor: input.address,
     auditedModels: configuredVerifierModels(input.config.verifier), timing: input.testTiming,
   })
-  // Read once for the preparation; every send reads them again (`recheckKbfV2`).
-  let firstReports: ModuleReports | null = null
-  const reportsOnce = async (): Promise<ModuleReports> => { firstReports ??= await readReports(); return firstReports }
-  const fetchText = (cidPath: string) => fetchIpfsText(cidPath, input.testGatewayUrl ? { ipfsGateway: input.testGatewayUrl } : {})
-  const guardsOver = (reports: ModuleReports, queryModelAudits = source.queryModelAudits): Promise<ModuleGuards> => moduleGuards({
-    source, reports, auditor: address, epoch, evidenceDir,
-    reader: createPublishedFlagReader({ provider: source.provider, reportRound: source.reportRound, queryModelAudits }, fetchText),
-    diffHoldEpochs: input.config.verifier?.diffHoldEpochs ?? DIFF_HOLD_EPOCHS,
-    timing: input.testTiming,
-  })
+}
+
+/** Prepares what each contract takes of the epoch's runs: KBF V2, and the billing audits when configured. */
+async function prepareEpoch(input: SubmitV2Input, of: {
+  submission: V2SubmissionSource
+  window: EpochWindow
+  leaveUnsent: Batch['leaveUnsent']
+  result: SubmitV2Result
+}): Promise<{ batches: Batch[]; kbfReports: ModuleReports }> {
+  const { suite, evidenceDir, banksDir, address } = input
+  const { submission, window, leaveUnsent, result } = of
+  const { manifest, runIds } = submission
+  const { epoch } = window
+  const secondsLeftInEpoch = window.endsAt - await chainNow(suite.provider)
+  const billingSource = v2BillingSource(suite, epoch)
+  const kbfSource = v2ReportSource(suite, epoch)
+  const sources = [kbfSource, ...(billingSource ? [billingSource] : [])]
+  // Read once per contract for the preparation; every send reads them again (`recheckKbfV2`, `recheckBilling`).
+  const firstReports = new Map<V2ReportSource, Promise<ModuleReports>>()
+  const reportsOnce = (source: V2ReportSource): Promise<ModuleReports> => {
+    const reports = firstReports.get(source) ?? reportReader(input, source, window)()
+    firstReports.set(source, reports)
+    return reports
+  }
 
   const epochState = await loadEpochState(evidenceDir, manifest.epoch, input.testTiming)
   // Close audit windows whose sellers are all finished (or that the end of the epoch closes).
@@ -208,16 +329,19 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
       evidenceDir, epoch: manifest.epoch, state: epochState, secondsLeftInEpoch, timing: input.testTiming,
     })) console.log(chalk.green(`${closed.model}: audit window closed (${closed.closeReason})`))
   }
-  // A model whose started confirmations wait to be audited again is held for them: its evidence would publish the
-  // questions they are asked again. Only for a report whose confirmer this auditor still is and that is not settled.
-  // Unreadable, every waiting confirmation holds. Nothing is read while none waits.
+  // A model whose started confirmations wait to be audited again is held for them, on every contract: its evidence would
+  // publish the questions they are asked again. Only for a report whose confirmer this auditor still is and that is not
+  // settled. Unreadable, every waiting confirmation holds. Nothing is read while none waits.
   const holdsFor = (stillMine: Parameters<typeof confirmationsHoldingSubmit>[0]['stillMine']) => confirmationsHoldingSubmit({
     state: epochState, secondsLeftInEpoch, stillMine, timing: input.testTiming,
   })
   let confirmationHolds = holdsFor(null)
   if (confirmationHolds.size > 0) {
     try {
-      const turns = confirmationTurns(await dropSettledConfirmations((await reportsOnce()).pending, source, epoch))
+      const turns = new Set<string>()
+      for (const source of sources) {
+        for (const key of confirmationTurns(await dropSettledConfirmations((await reportsOnce(source)).pending, source, epoch))) turns.add(key)
+      }
       confirmationHolds = holdsFor((cell) => turns.has(confirmationTurnKey(cell) ?? ''))
     } catch (error) {
       console.warn(chalk.yellow(`Could not read which confirmations are still this auditor's: ${asError(error).message}; `
@@ -229,100 +353,173 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
     console.warn(chalk.yellow(`An older ${dryRunPreparedPath(evidenceDir, manifest.epoch)} could not be marked or removed; it is not this dry run's.`))
   }
 
-  const reports = await reportsOnce()
-  const guards = await guardsOver(reports, memoized(source.queryModelAudits))
-  const { audits: prepared, excluded, decisions, heldBack } = await prepareModelAudits({
-    evidenceDir, banksDir, manifest, auditor: address,
-    resolveAgentOwner: (agentId) => suite.agentOwner(agentId),
-    config: input.config.verifier,
-    auditWindow: (model) => readAuditWindow(evidenceDir, manifest.epoch, model),
-    confirmationHold: (model) => confirmationHoldReason(confirmationHolds.get(model.trim().toLowerCase())),
-    // Which of a seller's rows is sent depends on the report waiting now, judged by what KBF V2 takes of each.
-    sameCheck: guards.sameCheck,
-    projectCandidate: (readings) => {
-      const model = projectModel(readings)
-      return { verdict: model.value, flaggedBy: model.flaggedBy, passedBy: model.passedBy }
-    },
-  })
-  unsent.push(...heldBack)
-  const byReason = new Map<string, number>()
-  for (const entry of excluded) {
-    const key = `${entry.model}: ${entry.reason}`
-    byReason.set(key, (byReason.get(key) ?? 0) + 1)
-  }
-  for (const [key, count] of byReason) console.log(chalk.dim(`Held back ${count} seller(s) — ${key}`))
-
-  const chainId = (await suite.provider.getNetwork()).chainId
-  const contract = getAddress(suite.addresses.kbfAuditsV2)
-  const ledgerPath = modelAuditLedgerPath(evidenceDir, manifest.runId, chainId, contract)
-  const ledger = await readModelAuditLedger(ledgerPath, { runId: manifest.runId, epoch: manifest.epoch, auditor: address, chainId, contract })
-  const items: Array<{ audit: PreparedModelAudit; original: PreparedModelAudit; results: Awaited<ReturnType<typeof prepareKbfV2>>['results'] }> = []
-  const outcomes: ModelOutcome[] = []
   // A confirmer reads which check flagged from the published evidence, so without a publication only the DIFFs wait.
-  const allowDiff = input.target !== null
-  for (const audit of prepared) {
-    const kbf = await prepareKbfV2({ suite, self: address, audit, allowDiff, ...guards })
-    for (const drop of kbf.dropped) {
-      console.log(chalk.dim(`${audit.model} agent ${drop.agentId}: left out: ${drop.reason}`))
-      if (drop.held) unsent.push(`${audit.model} ${drop.agentId}: ${drop.reason}`)
-      result.dropped.push({ ...drop, model: audit.model })
-    }
-    if (kbf.closed) unsent.push(`${audit.key}: ${kbf.reason}`)
-    outcomes.push({
-      model: audit.model, sent: kbf.results, dropped: kbf.dropped,
-      none: kbf.audit || kbf.dropped.length > 0 ? null : kbf.closed ? 'epoch-over' : 'no-role',
+  const published = input.target !== null
+  const chainId = (await suite.provider.getNetwork()).chainId
+  const prepareBatch = async (source: V2ReportSource): Promise<Batch> => {
+    const billing = source.label === 'billing'
+    const reports = await reportsOnce(source)
+    const guardsOver = (over: ModuleReports, queryModelAudits = source.queryModelAudits): Promise<ModuleGuards> => moduleGuards({
+      source, reports: over, auditor: address, epoch, evidenceDir,
+      reader: createPublishedFlagReader({
+        provider: source.provider, reportRound: source.reportRound, queryModelAudits, checkFlags: source.checkFlags,
+      }, (cidPath) => fetchIpfsText(cidPath, input.testGatewayUrl ? { ipfsGateway: input.testGatewayUrl } : {})),
+      diffHoldEpochs: input.config.verifier?.diffHoldEpochs ?? DIFF_HOLD_EPOCHS,
+      timing: input.testTiming,
     })
-    if (kbf.audit) items.push({ audit: withLedgerKey(kbf.audit, ledger, evidenceDir, manifest.runId), original: audit, results: kbf.results })
-    else console.log(chalk.dim(`${audit.key}: ${kbf.reason}`))
-  }
-
-  if (input.dryRun) {
-    for (const { audit, results } of items) {
-      console.log(`${audit.key}: ${results.length} result(s): ${results.map((row) => `${row.agentId}=${row.verdict}/${row.checks}`).join(' ')}`)
-    }
-    // What the preparation decided, row by row, for a dry-run report. Best effort: a failed write only warns.
-    try {
-      await writeDryRunPrepared(evidenceDir, manifest.epoch, { runIds, ...decisionsAfterGuards(decisions, outcomes) })
-    } catch (error) {
-      console.warn(chalk.yellow(`Could not write what this dry run prepared: ${asError(error).message}`))
-    }
-  } else if (items.length > 0) {
-    await input.confirm?.(items.length)
-    const halted = await pendingTransactionReason(suite, await signer!.getAddress(), input.pendingTxSettleMs)
-    const itemOf = new Map(items.map((item) => [item.audit.key, item]))
-    result.tally = halted ? deferredTally([...itemOf.keys()], halted) : await sendModelAudits(
-      items.map(({ audit }) => ({ audit, previous: ledger.models[audit.key] ?? null })), ledger, {
-        findSubmission: ownSubmissions({ source, reports, items, auditor: address, epoch, epochStartedAt }),
-        writeEvidence: (audit) => writeModelAuditEvidence(audit),
-        publish: input.target ? publishWhileOpen({ suite, epoch, evidenceDir, banksDir, manifest, target: input.target }) : null,
-        writeLedger: (value) => writeModelAuditLedger(ledgerPath, value),
-        warn: (line) => console.warn(chalk.yellow(line)),
-        log: (kind, line) => console.log(kind === 'recovered' ? chalk.dim(line) : chalk.green(line)),
-        submitAgain: input.runId ? `antseed verifier submit --run-id ${input.runId}` : 'antseed verifier submit',
-        recheckBeforeSend: (audit) => recheckKbfV2(suite, address, audit, {
-          ...itemOf.get(audit.key)!, allowDiff, guards: async () => guardsOver(await readReports()),
-        }),
-        submit: (audit, evidenceUri) => sendKbfV2({ suite, signer: signer!, audit, results: itemOf.get(audit.key)!.results, evidenceUri }),
+    const guards = await guardsOver(reports, memoized(source.queryModelAudits))
+    const freshGuards = async () => guardsOver(await reportReader(input, source, window)())
+    const checks = billing ? await suite.billing!.checkConfigs() : []
+    const { audits: prepared, excluded, decisions, heldBack } = await prepareModelAudits({
+      evidenceDir, banksDir, manifest, auditor: address,
+      resolveAgentOwner: (agentId) => suite.agentOwner(agentId),
+      config: input.config.verifier,
+      auditWindow: async (model) => {
+        const opened = await readAuditWindow(evidenceDir, manifest.epoch, model)
+        // An epoch that is over has no open window, also when a dry run leaves its file as it is.
+        return opened && secondsLeftInEpoch <= 0 ? { ...opened, state: 'closed' } : opened
       },
-    )
-    unsent.push(...result.tally.unsent)
-    if (result.tally.deferred > 0 && !halted) {
-      console.warn(chalk.yellow(`${result.tally.deferred} model(s) were not sent after the unmined transaction; the next submit or watch tick sends them.`))
+      confirmationHold: (model) => confirmationHoldReason(confirmationHolds.get(model.trim().toLowerCase())),
+      // Which of a seller's rows is sent depends on the report waiting now, judged by what this contract takes of each.
+      sameCheck: guards.sameCheck,
+      projectCandidate: (readings) => {
+        if (!billing) {
+          const model = projectModel(readings)
+          return { verdict: model.value, flaggedBy: model.flaggedBy, passedBy: model.passedBy }
+        }
+        const projection = projectBilling({ readings: readings.readings, billing: readings.billing, confirming: readings.confirming, checks })
+        // No billing test ran for the result: there is nothing to judge it by, and it never takes a seller's row.
+        return projection.verdict === null ? null : { verdict: projection.verdict, flaggedBy: projection.flaggedBy, passedBy: projection.passedBy }
+      },
+      checkFlags: source.checkFlags,
+      ...(billing ? { oneSamePerSeller: false, evidenceSuffix: BILLING_EVIDENCE_SUFFIX, maxResultsPerSubmission: BILLING_MAX_RESULTS } : {}),
+    })
+    const note = billing ? (line: string) => `billing: ${line}` : (line: string) => line
+    leaveUnsent(heldBack.map(note))
+    const byReason = new Map<string, number>()
+    for (const entry of excluded) {
+      const key = `${entry.model}: ${entry.reason}`
+      byReason.set(key, (byReason.get(key) ?? 0) + 1)
+    }
+    for (const [key, count] of byReason) console.log(chalk.dim(`Held back ${count} seller(s) — ${note(key)}`))
+
+    const contract = getAddress(source.contractAddress)
+    const ledgerPath = modelAuditLedgerPath(evidenceDir, manifest.runId, chainId, contract)
+    const ledger = await readModelAuditLedger(ledgerPath, { runId: manifest.runId, epoch: manifest.epoch, auditor: address, chainId, contract })
+    const items: SendItem[] = []
+    const outcomes: ModelOutcome[] = []
+    for (const audit of prepared) {
+      const ready = billing
+        ? await billingItems(input, audit, guards, freshGuards, published)
+        : await kbfItems(input, audit, guards, freshGuards, published)
+      for (const drop of ready.dropped) {
+        console.log(chalk.dim(note(`${audit.model} agent ${drop.agentId}: left out: ${drop.reason}`)))
+        if (drop.held) leaveUnsent([note(`${audit.model} ${drop.agentId}: ${drop.reason}`)])
+        result.dropped.push({ ...drop, model: audit.model, audit: source.label })
+      }
+      if (ready.closed) leaveUnsent([note(`${audit.key}: ${ready.reason}`)])
+      outcomes.push({
+        model: audit.model, sent: ready.items.flatMap((item) => item.audit.results), dropped: ready.dropped,
+        none: ready.items.length > 0 || ready.dropped.length > 0 ? null : ready.closed ? 'epoch-over' : 'no-role',
+      })
+      items.push(...ready.items.map((item) => ({
+        ...item, audit: withLedgerKey(item.audit, ledger, evidenceDir, manifest.runId, billing ? BILLING_EVIDENCE_SUFFIX : ''),
+      })))
+      if (ready.items.length === 0) console.log(chalk.dim(note(`${audit.key}: ${ready.reason}`)))
+    }
+    return {
+      label: source.label, source, reports, submission, epoch, epochStartedAt: window.startedAt, ledgerPath, ledger, items, prepared, leaveUnsent,
+      decided: decisionsAfterGuards(decisions, outcomes),
+      closed: async () => {
+        const now = await suite.registry.currentEpoch()
+        return now === epoch ? null : `the chain is in epoch ${now} now`
+      },
     }
   }
 
-  if (!input.dryRun) {
-    await recordSubmitOutcome(evidenceDir, manifest.epoch, runIds, unsent)
-    await printConfirmations(readReports, source, address, prepared)
+  const batches: Batch[] = []
+  for (const source of sources) {
+    if (source.label !== 'billing') {
+      batches.push(await prepareBatch(source))
+      continue
+    }
+    // Whatever goes wrong here leaves the KBF V2 audits as they are.
+    try {
+      if (!await suite.auditorRegistry.canActAt(address, epoch, AUDITOR_ROLE.BILLING)) {
+        console.log(chalk.dim(`billing: ${address} has no billing role in epoch ${epoch}; no billing audit is sent for it`))
+        continue
+      }
+      batches.push(await prepareBatch(source))
+    } catch (error) {
+      const reason = `the billing audits of epoch ${epoch} could not be prepared (${asError(error).message}); the next submit tries again`
+      console.warn(chalk.yellow(reason))
+      leaveUnsent([reason])
+      result.billing.push({ ...deferredTally([], ''), failed: 1, unsent: [reason] })
+    }
   }
-  try {
-    const path = await writeEpochOverview(evidenceDir, manifest.epoch, undefined, disputedSellers(reports.reports))
-    if (path) console.log(chalk.cyan(`Epoch overview (all runs this epoch): ${path}`))
-  } catch (error) {
-    console.warn(chalk.yellow(`Could not write the epoch overview: ${asError(error).message}`))
+  return { batches, kbfReports: await reportsOnce(kbfSource) }
+}
+
+/** What one contract sends of one prepared audit. */
+interface ReadyItems {
+  items: SendItem[]
+  dropped: readonly DroppedRow[]
+  reason: string | null
+  closed?: true
+}
+
+async function kbfItems(
+  input: SubmitV2Input, original: PreparedModelAudit, guards: ModuleGuards, freshGuards: () => Promise<ModuleGuards>, allowDiff: boolean,
+): Promise<ReadyItems> {
+  const { suite, address: self } = input
+  const { audit, results, dropped, reason, closed } = await prepareKbfV2({ suite, self, audit: original, allowDiff, ...guards })
+  return {
+    dropped, reason, ...(closed ? { closed } : {}),
+    items: !audit ? [] : [{
+      audit,
+      rows: results.map((row) => `${row.agentId}=${row.verdict}/${row.checks}`).join(' '),
+      recheck: (sending) => recheckKbfV2(suite, self, sending, { original, results, allowDiff, guards: freshGuards }),
+      send: (sending, evidenceUri) => sendKbfV2({ suite, signer: input.signer!, audit: sending, results, evidenceUri }),
+    }],
   }
-  if (input.dryRun) console.log(chalk.dim('Dry run complete; nothing was published or sent.'))
-  return result
+}
+
+async function billingItems(
+  input: SubmitV2Input, original: PreparedModelAudit, guards: ModuleGuards, freshGuards: () => Promise<ModuleGuards>, allowFault: boolean,
+): Promise<ReadyItems> {
+  const { suite, address: self } = input
+  const prepared = await prepareBilling({ suite, self, audit: original, allowFault, ...guards })
+  const { dropped, reason, closed } = prepared
+  return {
+    dropped, reason, ...(closed ? { closed } : {}),
+    items: !prepared.audit ? [] : splitBillingAudit(prepared.audit, prepared.results, input.target ? { maxFiles: PINATA_MAX_MULTIPART_FILES } : {}).map(({ audit, results }) => ({
+      audit,
+      rows: results.map((row) => `${row.agentId}=${row.verdict}/${row.faultFlags}`).join(' '),
+      recheck: (sending) => recheckBilling(suite, self, sending, { original, results, allowFault, guards: freshGuards }),
+      send: (sending, evidenceUri) => sendBilling({ suite, signer: input.signer!, audit: sending, results, evidenceUri }),
+    })),
+  }
+}
+
+/** Sends one contract's audits of an epoch. `uploads` holds this submit's publications by evidence hash. */
+function sendBatch(input: SubmitV2Input, batch: Batch, uploads: Map<string, Promise<AuditPublicationV1>>): Promise<SendLoopTally> {
+  const { items, ledger, label } = batch
+  const itemOf = new Map(items.map((item) => [item.audit.key, item]))
+  return sendModelAudits(
+    items.map(({ audit }) => ({ audit, previous: ledger.models[audit.key] ?? null })), ledger, {
+      findSubmission: ownSubmissions({
+        source: batch.source, reports: batch.reports, items, auditor: input.address, epoch: batch.epoch, epochStartedAt: batch.epochStartedAt,
+      }),
+      writeEvidence: (audit) => writeModelAuditEvidence(audit),
+      publish: input.target ? publishWhileOpen({ ...input, target: input.target, batch, uploads }) : null,
+      writeLedger: (value) => writeModelAuditLedger(batch.ledgerPath, value),
+      warn: (line) => console.warn(chalk.yellow(line)),
+      log: (kind, line) => console.log(kind === 'recovered' ? chalk.dim(`${label}: ${line}`) : chalk.green(`${label}: ${line}`)),
+      submitAgain: input.runId ? `antseed verifier submit --run-id ${input.runId}` : 'antseed verifier submit',
+      recheckBeforeSend: (audit) => itemOf.get(audit.key)!.recheck(audit),
+      submit: (audit, evidenceUri) => itemOf.get(audit.key)!.send(audit, evidenceUri),
+    },
+  )
 }
 
 /** Why nothing may be sent now, or null: an earlier transaction of `sender` is pending, or that cannot be read. */
@@ -339,21 +536,35 @@ async function pendingTransactionReason(suite: VerificationV2Suite, sender: stri
   return pending === null ? 'not sent: could not check pending transactions' : 'not sent while earlier transaction(s) are pending'
 }
 
-/** The publisher that reads the epoch on the chain right before anything is public: the contract takes no other epoch's audit. */
-function publishWhileOpen(input: {
-  suite: VerificationV2Suite; epoch: bigint; evidenceDir: string; banksDir: string; manifest: VerifierRunManifestV1; target: PublicationTarget
+/**
+ * The publisher that asks the chain right before anything is public whether the contract still takes the epoch's audits.
+ * Evidence both contracts name is uploaded once (`uploads`).
+ */
+function publishWhileOpen(input: Pick<SubmitV2Input, 'evidenceDir' | 'banksDir'> & {
+  target: PublicationTarget; batch: Batch; uploads: Map<string, Promise<AuditPublicationV1>>
 }): (audit: PreparedModelAudit) => Promise<AuditPublicationV1> {
-  return (audit) => publish(input.evidenceDir, input.banksDir, input.manifest, audit, input.target, async () => {
-    let current: bigint
-    try {
-      current = await input.suite.registry.currentEpoch()
-    } catch (error) {
-      throw new Error(`could not read the epoch on the chain right before the upload (${asError(error).message}), so nothing of ${audit.model} is published`)
+  const { batch, uploads } = input
+  return async (audit) => {
+    const assertOpen = async () => {
+      let closed: string | null
+      try {
+        closed = await batch.closed()
+      } catch (error) {
+        throw new Error(`could not read the epoch on the chain right before the upload (${asError(error).message}), so nothing of ${audit.model} is published`)
+      }
+      if (closed) throw new Error(`${closed}, so nothing of ${audit.model} from epoch ${batch.epoch} is published: its audit could no longer be recorded`)
     }
-    if (current !== input.epoch) {
-      throw new Error(`the chain is in epoch ${current} now, so nothing of ${audit.model} from epoch ${input.epoch} is published: its audit could no longer be recorded`)
+    const key = normalized(audit.evidenceHash)
+    const earlier = uploads.get(key)
+    if (earlier) {
+      await assertOpen()
+      return earlier
     }
-  })
+    const upload = publish(input.evidenceDir, input.banksDir, batch.submission.manifest, audit, input.target, assertOpen)
+    uploads.set(key, upload)
+    upload.catch(() => uploads.delete(key))
+    return upload
+  }
 }
 
 /**
@@ -383,25 +594,31 @@ function ownSubmissions(input: {
   }
 }
 
+/** A tally's verdict as the contract names it: the billing audits have CLEAN and FAULT for SAME and DIFF. */
+const BILLING_VERDICT_NAMES: Readonly<Record<string, string>> = { SAME: 'CLEAN', DIFF: 'FAULT' }
+
 /**
- * Which of this auditor's results this epoch have the reports their verdict needs (one SAME, two DIFFs by default), and
- * which still wait for another auditor. A read that fails only warns: everything is sent already.
+ * Which of this auditor's results of the epoch have the reports their verdict needs on the contract (one SAME, two DIFFs
+ * by default), and which still wait for another auditor. A read that fails only warns: everything is sent already.
  */
-async function printConfirmations(
-  readReports: () => Promise<ModuleReports>, source: V2ReportSource, auditor: string, audits: readonly PreparedModelAudit[],
-): Promise<void> {
-  if (audits.length === 0) return
+async function printConfirmations(input: SubmitV2Input, batch: Batch): Promise<void> {
+  const { prepared, source, label } = batch
+  if (prepared.length === 0) return
   try {
-    const [{ reports }, voter] = await Promise.all([readReports(), source.payoutOf(auditor)])
-    console.log(chalk.bold('Confirmations (distinct auditor payout addresses reporting each result this epoch)'))
-    for (const [hash, model] of new Map(audits.map((audit) => [normalized(audit.modelHash), audit.model]))) {
+    const window = { epoch: batch.epoch, startedAt: batch.epochStartedAt, endsAt: 0 }
+    const [{ reports }, voter] = await Promise.all([reportReader(input, source, window)(), source.payoutOf(input.address)])
+    console.log(chalk.bold(`${label} confirmations (distinct auditor payout addresses reporting each result of epoch ${batch.epoch})`))
+    for (const [hash, model] of new Map(prepared.map((audit) => [normalized(audit.modelHash), audit.model]))) {
       const results = ownResultTallies({ reports, auditor: voter, modelHash: hash })
       const waiting = results.filter(({ tally }) => tally.reports < tally.required)
       console.log(`  ${model}: ${results.length - waiting.length} recorded, ${waiting.length} waiting for another auditor`)
-      for (const { agentId, tally } of waiting) console.log(chalk.dim(`    agent ${agentId}: ${tally.verdict} ${tally.reports}/${tally.required}`))
+      for (const { agentId, tally } of waiting) {
+        const verdict = label === 'billing' ? BILLING_VERDICT_NAMES[tally.verdict] ?? tally.verdict : tally.verdict
+        console.log(chalk.dim(`    agent ${agentId}: ${verdict} ${tally.reports}/${tally.required}`))
+      }
     }
   } catch (error) {
-    console.warn(chalk.yellow(`Could not read confirmations: ${asError(error).message}`))
+    console.warn(chalk.yellow(`Could not read ${label} confirmations: ${asError(error).message}`))
   }
 }
 

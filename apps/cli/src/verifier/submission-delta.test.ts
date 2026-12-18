@@ -3,7 +3,7 @@ import test from 'node:test'
 import { getAddress, ZeroHash } from 'ethers'
 import { VERIFIER_VERDICT, modelHash, serviceHash, type VerifierVerdict } from '@antseed/node/payments'
 import type { ReportEvent } from './pending-confirmations.js'
-import { alreadyOnChainFilter, ownReportFinishedAt, type AlreadyOnChain, type DeltaCandidate, type RecordedStatus } from './submission-delta.js'
+import { BILLING_ROUND_MOVERS, alreadyOnChainFilter, ownReportFinishedAt, type AlreadyOnChain, type DeltaCandidate, type RecordedStatus } from './submission-delta.js'
 
 const A = getAddress('0x00000000000000000000000000000000000000a1')
 const B = getAddress('0x00000000000000000000000000000000000000b2')
@@ -35,7 +35,7 @@ const recorded = (verdict: VerifierVerdict, updatedAt: number, options: Partial<
 })
 
 function filterFor(events: ReportEvent[], chain: {
-  round?: number; status?: RecordedStatus; auditTimes?: Record<string, number>
+  round?: number; status?: RecordedStatus; auditTimes?: Record<string, number>; billing?: boolean
 } = {}): (...candidates: DeltaCandidate[]) => Promise<AlreadyOnChain[]> {
   const filter = alreadyOnChainFilter({
     events, auditor: A, epoch: EPOCH,
@@ -44,6 +44,7 @@ function filterFor(events: ReportEvent[], chain: {
       recordedStatus: async () => chain.status ?? { modelHash: ZeroHash, verdict: VERIFIER_VERDICT.NONE as VerifierVerdict, epoch: 0n, flags: 0, updatedAt: 0 },
       blockTimestamp: async (block) => timeOf(block),
     },
+    ...(chain.billing ? { roundMovers: BILLING_ROUND_MOVERS } : {}),
     reportedAuditTime: async (own) => chain.auditTimes?.[own.transactionHash!] ?? null,
   })
   return (...candidates) => filter(MODEL, candidates)
@@ -105,6 +106,15 @@ test('a report dropped by a revocation is sent again, one the verdict changed af
 test('a KBF UNDETERMINED recorded this epoch can move the round without changing, so it is no revocation', async () => {
   const status = recorded(UNDETERMINED, timeOf(5))
   assert.deepEqual(await filterFor([report(A, SAME, 10)], { round: 1, status })(candidate(SAME, timeOf(9))), [true])
+  assert.deepEqual(await filterFor([report(A, SAME, 10)], { round: 1, status, billing: true })(candidate(SAME, timeOf(9))), [false], 'billing moves it for a FAULT alone')
+})
+
+test('a billing FAULT about the epoch before, merged into this epoch\'s record, is not reported again', async () => {
+  const merged = recorded(DIFF, 1_000, { epoch: 8n })
+  assert.deepEqual(await filterFor([], { status: merged, billing: true })(candidate(DIFF, 900)), [true])
+  assert.deepEqual(await filterFor([], { status: { ...merged, flags: RANDOMNESS }, billing: true })(candidate(DIFF, 900)), [false], 'its check is not in the record')
+  // A CLEAN of the newer epoch says nothing about this one.
+  assert.deepEqual(await filterFor([], { status: recorded(SAME, 1_000, { epoch: 8n }), billing: true })(candidate(SAME, 900)), [false])
 })
 
 test('answers follow the candidates, and other sellers are independent', async () => {

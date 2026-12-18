@@ -38,7 +38,7 @@ export interface SubmissionCandidate {
   confirmsDiff?: boolean
 }
 
-/** A candidate with the check bits its row names on chain (KBF V2 `checks`). */
+/** A candidate with the check bits its row names on chain (KBF V2 `checks`, billing `faultFlags`). */
 export interface DeltaCandidate extends SubmissionCandidate {
   flags: number
 }
@@ -49,7 +49,7 @@ export interface RecordedStatus {
   verdict: VerifierVerdict
   /** The epoch the verdict is about; 0 when there is none. */
   epoch: bigint
-  /** The check bits confirmed with a DIFF; 0 for any other verdict. */
+  /** The check bits confirmed with a DIFF, and a billing verdict's observed bits. */
   flags: number
   /** Unix seconds the verdict last changed (an owner clear is a change; the same verdict again is not). */
   updatedAt: number
@@ -65,8 +65,12 @@ export interface SubmissionDeltaReader {
 
 const READ_CONCURRENCY = 8
 
-/** The verdicts whose recording again can move the round without changing the verdict (`RecordedStatus.updatedAt`). */
-const ROUND_MOVERS: readonly VerifierVerdict[] = [VERIFIER_VERDICT.DIFF, VERIFIER_VERDICT.UNDETERMINED]
+/**
+ * The verdicts whose recording again can move the round without changing the verdict (`RecordedStatus.updatedAt`), on KBF
+ * V2. On the billing audits only a FAULT does.
+ */
+export const KBF_ROUND_MOVERS: readonly VerifierVerdict[] = [VERIFIER_VERDICT.DIFF, VERIFIER_VERDICT.UNDETERMINED]
+export const BILLING_ROUND_MOVERS: readonly VerifierVerdict[] = [VERIFIER_VERDICT.DIFF]
 
 /**
  * Which of a model's results this auditor already has on chain, so `verifier submit` leaves them out: one flag per
@@ -95,10 +99,13 @@ export function alreadyOnChainFilter(input: {
   auditor: string
   epoch: bigint
   reader: SubmissionDeltaReader
+  /** The contract's round movers; default KBF V2's. */
+  roundMovers?: readonly VerifierVerdict[]
   /** When the audit behind this auditor's own report finished (seconds), when a ledger knows it (`sentAuditTimes`). */
   reportedAuditTime?: (own: OwnReport, candidate: DeltaCandidate) => Promise<number | null>
 }): (modelHash: string, candidates: readonly DeltaCandidate[]) => Promise<AlreadyOnChain[]> {
   const ownReports = ownLatestReports(input.events, input.auditor)
+  const roundMovers = input.roundMovers ?? KBF_ROUND_MOVERS
   const timestamps = new Map<number, Promise<number>>()
   const blockTimestamp = (blockNumber: number): Promise<number> => {
     let timestamp = timestamps.get(blockNumber)
@@ -112,7 +119,9 @@ export function alreadyOnChainFilter(input: {
   return (modelHash, candidates) => mapConcurrently(candidates, READ_CONCURRENCY, async (candidate): Promise<AlreadyOnChain> => {
     const recorded = (status: RecordedStatus): boolean => (
       normalized(status.modelHash) === normalized(modelHash) && status.verdict === candidate.verdict
-      && (candidate.flags & ~status.flags) === 0 && status.epoch === input.epoch
+      && (candidate.flags & ~status.flags) === 0
+      // A billing FAULT about the epoch before merges into this epoch's live one, whose epoch the record then keeps.
+      && (status.epoch === input.epoch || (candidate.verdict === VERIFIER_VERDICT.DIFF && status.epoch > input.epoch))
     )
     const own = ownReports.get(reportKey(candidate.agentId, candidate.serviceHash, modelHash))
     if (!own) {
@@ -133,7 +142,7 @@ export function alreadyOnChainFilter(input: {
     // Nothing recorded since the report: the round moved without a verdict, so the report was dropped, not outvoted.
     const dropped = async (): Promise<boolean> => own.round < round
       && status.updatedAt < await blockTimestamp(own.blockNumber)
-      && (unrecordedChecks || !(status.epoch >= input.epoch && ROUND_MOVERS.includes(status.verdict)))
+      && (unrecordedChecks || !(status.epoch >= input.epoch && roundMovers.includes(status.verdict)))
 
     if (own.verdict === candidate.verdict && (own.flags ?? 0) === candidate.flags) {
       if (own.round >= round) return true

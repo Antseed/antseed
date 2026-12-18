@@ -53,7 +53,7 @@ Fingerprinting (KBF)**.
 | Verdict | Meaning |
 |---|---|
 | **SAME** | No evidence of substitution: the seller misses about as often as the genuine model does. This is strong evidence, not proof, that it is the advertised model. |
-| **DIFF** | Significantly more misses than the genuine model makes. The seller very likely serves a different model. |
+| **DIFF** | Significantly more misses than the genuine model makes. The seller very likely serves a different model. How a seller counts and bills tokens is judged separately, as a billing `FAULT`, and never makes a model DIFF. See [Billing audits](#billing-audits). |
 | **UNDETERMINED** | Too few usable answers to decide either way: fewer than half the questions were answered (errors, timeouts, empty or unreadable answers), or a seller looked different but answered fewer than 80% of the questions. A seller that refuses `temperature` is not `UNDETERMINED` for that reason: it is asked again without the field and judged on those answers, and the audit's evidence records the dropped field (`omittedSamplingFields`). A seller that only accepts another `temperature` value is not audited. |
 
 A missing or unreadable answer is left out of the score, not counted as wrong, so a
@@ -65,6 +65,7 @@ model apart from the look-alikes it was tested against.
 ## Who checks
 
 **Auditors** are addresses with the KBF role on `AntseedAuditorRegistry`, granted by its owner.
+Submitting billing results takes the billing role as well.
 An auditor buys from sellers like any other buyer, through the normal network and payments,
 with no special label on its requests.
 
@@ -135,14 +136,16 @@ its approval.
 ## What goes on-chain
 
 ```
-seller audit ──► evidence on IPFS ──► AntseedKbfAuditsV2 ◄── second auditor's audit (for a DIFF)
+seller audit ──► evidence on IPFS ──► AntseedKbfAuditsV2   ◄── second auditor's audit (for a DIFF)
+                                      AntseedBillingAudits ◄── second auditor's audit (for a FAULT)
                                          │            │
                           live verdicts  │            │  credits
                                          ▼            ▼
       buyers, points ◄── AntseedVerificationRegistry  AntseedVerificationRewards ──► auditors
 ```
 
-Four contracts share the work:
+Six contracts share the work. The first four are the core, and the last two are optional modules
+of the same deployment:
 
 | Contract | What it does |
 |---|---|
@@ -150,10 +153,12 @@ Four contracts share the work:
 | `AntseedVerificationRegistry` | Combines the verification methods into one multiplier for the seller's points and one for its buyers', and applies them |
 | `AntseedVerificationRewards` | Pays auditors from the verification share of ANTS emissions |
 | `AntseedKbfAuditsV2` | Takes the KBF audits, counts the reports and holds the verdicts |
+| `AntseedBillingAudits` | Takes the billing audits: whether a service bills what was sent and delivered |
+| `AntseedEpochBoundaries` | Records each epoch's first block, proven from the block headers |
 
 A verification method is a *module*: its own contract, which holds its own verdicts. KBF is the
-first. The registry has 16 slots for modules, so a later method takes a free slot without
-replacing the others.
+first and billing the second. The registry has 16 slots for modules, so a later method takes a
+free slot without replacing the others.
 
 :::note Not on Base mainnet yet
 The built-in configuration lists no Base mainnet addresses for these contracts yet. On a chain
@@ -190,11 +195,48 @@ the contracts are deployed with. See [Contract addresses](/docs/contracts#verifi
 
 The owner can clear a wrong result. Reports made before the clear stop counting.
 
+### Billing audits
+
+`AntseedBillingAudits` judges how a service bills, whatever model it serves. The results are
+`CLEAN`, `FAULT` and `UNDETERMINED`. They can only lower points, never raise them:
+
+| Check | Cut while a fault is live |
+|---|---|
+| Input overbilling: more input tokens than the buyer sent | 10% |
+| Output overbilling: more output tokens than the model wrote | 50% |
+| Impossible cache use: cache reads no cache can produce | 50% |
+| Charged above the signed usage | none, observed only |
+| Tokenizer mismatch: input counted with another tokenizer | 50% |
+
+- **Reports.** A CLEAN and an UNDETERMINED need one report each. A FAULT needs two that flag the
+  **same check**. Replacing a live FAULT takes CLEAN reports from two auditors, and an UNDETERMINED
+  never clears it.
+- **One vote per payout address,** as for model audits: auditors that share a payout address can't
+  confirm each other's FAULT.
+- **Cuts add up across services.** A service's cut is the highest of its confirmed checks. The cuts
+  of a seller's faulted services add up, to at most 100%, and its buyers take the same cut. Any live
+  FAULT also turns off the seller's bonuses, those from model audits included.
+- **Results expire on their own.** They count for the epoch they were given in and the next one.
+- **Observed only.** A check without a penalty is recorded with the result and cuts nothing. The
+  owner can turn a check off or change its penalty.
+
+[How audits run](/docs/verify/audits) describes the tests behind each check. The auditors' CLI
+records payments above the signed usage in its evidence only and never reports that check.
+
+### Epoch boundaries
+
+`AntseedEpochBoundaries` records the first block of each epoch, so anything that reads an epoch's
+blocks can read the same range. It has no owner. Anyone can record a boundary by sending the headers
+of the epoch's first block and of the block before it. The contract checks both against the chain's
+own block hashes, so a wrong block is refused. Those hashes are available for about 27 minutes on
+Base, so the auditors take turns recording each boundary right after the epoch starts
+(`antseed verifier epoch record`). Nothing on-chain reads the boundaries yet.
+
 ### Epochs
 
 Every audit counts in the epoch it is made in. An epoch closes as soon as the next one starts:
-no module records anything about it after that, and KBF audits are only taken during the epoch
-itself.
+no module records anything about it after that, and model and billing audits are only taken during
+the epoch itself.
 
 ### Auditors and payouts
 
@@ -209,9 +251,9 @@ Auditors can publish a display name, icon and link on the auditor registry with 
 
 ### Auditor rewards
 
-Auditors earn credits for their audits. Every verification method credits one shared pool per
-epoch, and `AntseedVerificationRewards` splits the whole verification budget of the epoch by those
-credits.
+Auditors earn credits for their audits. Every verification method, billing audits included,
+credits one shared pool per epoch, and `AntseedVerificationRewards` splits the whole verification
+budget of the epoch by those credits.
 
 - An audit earns one credit by default, when at least one seller in it has a staked pool. A
   payout address is credited once per model and epoch. The owner can set another amount, for all
@@ -238,6 +280,9 @@ service keeps its earlier result until then. SAME, UNDETERMINED, expired and mis
 don't change a service's reputation. The penalty lifts on its own when the DIFF expires or is
 replaced. See [Routing](/docs/api/routing).
 
+A billing FAULT never counts as a DIFF and doesn't change the service's own reputation. It reaches a
+buyer's choice through the seller's points multiplier only.
+
 While the registry adjusts points (below), the seller's points multiplier also scales its whole
 [trust score](/docs/reputation).
 
@@ -255,6 +300,8 @@ counts the seller's live SAME and DIFF services:
 - DIFF services cost **4% × (DIFF count)²** of the points after that bonus: −4% for one, −16%
   for two, −36% for three, −64% for four, and all points from five on.
 - UNDETERMINED services count for neither.
+- Live billing FAULTs cut the points by their penalties (see [Billing audits](#billing-audits)) and
+  turn every bonus off. The cut multiplies with the one for DIFFs.
 
 So a seller with 6 SAME services and no DIFF earns 112% of its points, and one with 6 SAME
 and 1 DIFF earns 96% of that, about 107.5%. If the owner lets KBF's slot revoke bonuses

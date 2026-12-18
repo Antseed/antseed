@@ -16,6 +16,8 @@ export const VERIFICATION_V2_CONTRACTS = [
   'AntseedVerificationRegistry',
   'AntseedVerificationRewards',
   'AntseedKbfAuditsV2',
+  'AntseedEpochBoundaries',
+  'AntseedBillingAudits',
 ];
 
 function fixtureOf(contract) {

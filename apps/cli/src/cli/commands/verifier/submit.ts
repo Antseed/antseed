@@ -94,7 +94,7 @@ export function validateRunEpoch(manifest: VerifierRunManifestV1, window: EpochW
 export function registerVerifierSubmitCommand(verifierCmd: Command): void {
   verifierCmd
     .command('submit')
-    .description('Submit one audit per model for the current epoch, merging every run of the epoch (approved auditors only)')
+    .description('Submit one audit per model and audit contract for the current epoch, merging every run of the epoch (approved auditors only)')
     .option('--run-id <run-id>', 'submit only this completed run instead of the whole epoch')
     .option('--no-publish-ipfs', 'do not publish the audit evidence to IPFS (by default each model audit\'s public evidence is pinned to Pinata and its ipfs:// URI recorded; needs PINATA_JWT)')
     .option('--dry-run', 'preview the audits without publishing or broadcasting')
@@ -162,10 +162,14 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       })
       console.log(chalk.bold('Audit submission summary'))
       console.log(`  Auditor: ${address}`)
-      const tally = outcome.tally
-      if (tally) console.log(`  Submitted: ${tally.submitted}; recovered: ${tally.recovered}; failed: ${tally.failed}; held: ${tally.held + tally.heldForRun}`)
+      const tallies = [
+        ...(outcome.tally ? [['KBF V2', outcome.tally] as const] : []), ...outcome.billing.map((tally) => ['Billing', tally] as const),
+      ]
+      for (const [label, tally] of tallies) {
+        console.log(`  ${label}: submitted: ${tally.submitted}; recovered: ${tally.recovered}; failed: ${tally.failed}; held: ${tally.held + tally.heldForRun}`)
+      }
       console.log(`  Results left out: ${outcome.dropped.length}`)
-      if (tally && (tally.failed > 0 || tally.rerun > 0)) process.exitCode = 1
+      if (tallies.some(([, tally]) => tally.failed > 0 || tally.rerun > 0)) process.exitCode = 1
     })
 }
 
@@ -305,7 +309,7 @@ export async function publish(
     throw error
   }
   try {
-    // Once the chain is in the next epoch this audit's transaction can't land: nothing is retired or
+    // Once the contract's window for the epoch is over this audit's transaction can't land: nothing is retired or
     // made public for it.
     await assertSubmittable()
     const packaged = await prepareAuditPublication({
@@ -387,7 +391,7 @@ export interface SendLoopDeps {
   /** Publishes the evidence (IPFS); null when publication is off. */
   publish: ((audit: PreparedModelAudit) => Promise<AuditPublicationV1>) | null
   writeLedger: (ledger: ModelAuditLedgerV1) => Promise<void>
-  /** The last read before a send (`recheckKbfV2`): a reason not to send now, or null. */
+  /** The last read before a send (`recheckKbfV2`, `recheckBilling`): a reason not to send now, or null. */
   recheckBeforeSend: (audit: PreparedModelAudit) => Promise<string | null>
   /** Sends the audit and reads its receipt. */
   submit: (audit: PreparedModelAudit, evidenceUri: string) => Promise<{ transactionHash: string; blockNumber: number | null }>

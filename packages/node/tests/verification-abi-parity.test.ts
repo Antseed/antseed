@@ -6,6 +6,12 @@ import { describe, expect, it } from 'vitest';
 import {
   AUDITOR_REGISTRY_ABI,
   AUDITOR_ROLE,
+  BILLING_AUDITS_ABI,
+  BILLING_CHECK,
+  BILLING_CHECK_BITS,
+  BILLING_MAX_RESULTS,
+  BILLING_VERDICT,
+  EPOCH_BOUNDARIES_ABI,
   KBF_AUDITS_V2_ABI,
   KBF_V2_CHECK,
   KBF_V2_CHECK_COUNT,
@@ -33,6 +39,8 @@ const CLIENTS: Array<[contract: string, abi: readonly string[], file: string]> =
   ['AntseedVerificationRegistry', VERIFICATION_REGISTRY_ABI, 'verification-registry-client.ts'],
   ['AntseedVerificationRewards', VERIFICATION_REWARDS_ABI, 'verification-rewards-client.ts'],
   ['AntseedKbfAuditsV2', KBF_AUDITS_V2_ABI, 'kbf-audits-v2-client.ts'],
+  ['AntseedEpochBoundaries', EPOCH_BOUNDARIES_ABI, 'epoch-boundaries-client.ts'],
+  ['AntseedBillingAudits', BILLING_AUDITS_ABI, 'billing-audits-client.ts'],
 ];
 
 function contractInterface(contract: string): Interface {
@@ -100,5 +108,16 @@ describe('V2 verification constants', () => {
     const verdicts = /enum ModelVerdict \{([^}]*)\}/.exec(kbf)![1]!.split(',').map((name) => name.trim());
     expect(verdicts).toEqual(Object.keys(VERIFIER_VERDICT));
     expect(Object.values(VERIFIER_VERDICT)).toEqual([0, 1, 2, 3]);
+  });
+
+  it('are the billing contract values', () => {
+    const billing = source(join('modules', 'AntseedBillingAudits.sol'));
+    const checks = [...billing.matchAll(/uint8 internal constant CHECK_([A-Z_]+) = (\d+);/g)].map((match) => [match[1], Number(match[2])]);
+    expect(Object.fromEntries(checks)).toEqual(BILLING_CHECK);
+    expect(Object.values(BILLING_CHECK)).toEqual(BILLING_CHECK_BITS);
+    expect(billing).toContain(`MAX_RESULTS_PER_AUDIT = ${BILLING_MAX_RESULTS};`);
+    const verdicts = /enum BillingVerdict \{([^}]*)\}/.exec(billing)![1]!.split(',').map((name) => name.trim());
+    expect(verdicts).toEqual(Object.keys(BILLING_VERDICT));
+    expect(Object.values(BILLING_VERDICT)).toEqual([0, 1, 2, 3]);
   });
 });

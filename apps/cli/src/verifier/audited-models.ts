@@ -8,7 +8,7 @@ import { canonicalModelKey } from '@antseed/node/model-identity'
  *
  * Only the newest version of each model line is audited: older versions that a newer audited
  * model replaces (Claude Fable 5.1, Sonnet 5, Opus 4.6 and Opus 5, GPT-5.6 Sol, GPT-6.1 Sol, GPT-6
- * Astra, Grok 4.5) are left out, and so are Gemini 3 Flash Preview, DeepSeek V4 Pro 0813, and, for
+ * Astra, GPT-6.2 Astra, Grok 4.5) are left out, and so are Gemini 3 Flash Preview, DeepSeek V4 Pro 0813, and, for
  * now, Gemini 3.1 Pro Preview and MiniMax M3. A model's line is its name without the version: Gemini
  * 4 Neon and Gemini 4 Argon are two lines, and both are audited.
  *
@@ -78,12 +78,13 @@ export const AUDITED_MODELS: Readonly<Record<string, AuditedModel>> = Object.fre
     serviceAliases: ['google/gemini-4-neon'],
     contrastModels: ['anthropic/claude-haiku-5.5', 'xiaomi/mimo-v2.6-pro', 'google/gemini-4-argon'],
   },
-  // GPT-6 Astra is not one of GPT-6.2 Astra's contrast models: it costs more, so no seller gains by serving it. Nor is
-  // GPT-6.2 Sol: the questions could not tell GPT-6.1 Sol from GPT-6 Astra, so it would cost much and catch nothing.
-  'gpt-6.2-astra': {
-    upstreamModel: 'openai/gpt-6.2-astra',
+  // GPT-6 Astra and GPT-6.2 Astra are not contrast models for GPT-6.3 Astra: neither costs less, so no seller gains by
+  // serving them. Nor is GPT-6.2 Sol: the questions could not tell GPT-6.1 Sol from GPT-6 Astra, so it would cost much
+  // and catch nothing.
+  'gpt-6.3-astra': {
+    upstreamModel: 'openai/gpt-6.3-astra',
     referenceProvider: OPENAI,
-    serviceAliases: ['openai/gpt-6.2-astra', 'openai-gpt-62-astra'],
+    serviceAliases: ['openai/gpt-6.3-astra', 'openai-gpt-63-astra', 'gpt-6-3-astra'],
     contrastModels: ['anthropic/claude-sonnet-5.5', 'openai/gpt-6.1-terra'],
   },
   // GPT-6.1 Terra and GPT-6 Luna are the cheaper siblings a seller would serve as GPT-6.2 Sol. Luna takes the place
