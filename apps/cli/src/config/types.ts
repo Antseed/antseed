@@ -504,7 +504,7 @@ export interface PaymentsCLIConfig {
      * The V2 verification deployment. The four addresses are one deployment: setting any of them replaces the
      * built-in set, so set all four. Without them the verifier commands that read or write the chain refuse to run.
      */
-    auditorRosterAddress?: string;
+    auditorRegistryAddress?: string;
     verificationRegistryAddress?: string;
     verificationRewardsAddress?: string;
     kbfAuditsV2Address?: string;

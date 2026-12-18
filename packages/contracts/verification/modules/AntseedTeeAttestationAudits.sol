@@ -23,7 +23,7 @@ import { VerificationLib } from "../lib/VerificationLib.sol";
 ///         round) each reporter makes one attestation and one revocation. An attestation is confirmed
 ///         once `quorum` reporters agree on (level, image); a revocation once `quorum` report NONE. A
 ///         confirmed revocation, an owner clear, a quorum change, any role an auditor loses
-///         (`revocationNonce`) or a swap of the auditor roster starts a new round, so pending reports of
+///         (`revocationNonce`) or a swap of the auditor registry starts a new round, so pending reports of
 ///         the old round never complete a quorum. Within an epoch a confirmed attestation of the same
 ///         owner is replaced only by a higher level.
 ///
@@ -50,7 +50,7 @@ import { VerificationLib } from "../lib/VerificationLib.sol";
 ///         `verificationRegistry.setModuleEnabled(slot, false)`: live attestations give their bonus again
 ///         at once when the slot is re-enabled.
 ///
-///         Auditor roster requirements: `payoutOfAt` is stable within an epoch, and `revocationNonce()`
+///         Auditor registry requirements: `payoutOfAt` is stable within an epoch, and `revocationNonce()`
 ///         never decreases.
 contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
     uint8 public constant MAX_VALIDITY_EPOCHS = 52;
@@ -272,7 +272,7 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
     }
 
     /// @notice The report round of `agentId` now: its revocations and clears, the quorum changes, the
-    ///         roster's revocation nonce and every roster swap. It only ever grows.
+    ///         auditor registry's revocation nonce and every auditor registry swap. It only ever grows.
     function currentRound(uint256 agentId) public view returns (uint256) {
         return revocationRound[agentId] + quorumRound + _auditorRoundNonce();
     }

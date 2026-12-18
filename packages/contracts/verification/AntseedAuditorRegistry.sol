@@ -9,8 +9,8 @@ import { IAntseedAuditorRegistry } from "../interfaces/IAntseedAuditorRegistry.s
 import { IAntseedEpochSchedule } from "../interfaces/IAntseedEpochSchedule.sol";
 import { VerificationLib } from "./lib/VerificationLib.sol";
 
-/// @notice An auditor roster the owner keeps. Verification modules read it directly through
-///         `IAntseedAuditorRegistry`; a module moves to another roster with `setAuditorRegistry`.
+/// @notice An auditor registry the owner keeps. Verification modules read it directly through
+///         `IAntseedAuditorRegistry`; a module moves to another auditor registry with `setAuditorRegistry`.
 ///
 ///         The owner sets each auditor's role mask, which applies at once and in every epoch; any of
 ///         the 32 bits may be granted, and the `ROLE_*` constants name the bits current and planned audits use.
@@ -18,17 +18,13 @@ import { VerificationLib } from "./lib/VerificationLib.sol";
 ///         auditor. An auditor with any role is listed (at most `MAX_AUDITORS`) and leaves the list when
 ///         its mask becomes 0.
 ///
-///         Payouts: rewards go to the auditor itself unless routed elsewhere. Modules count reports and
-///         credits by payout address, so another address must agree before it becomes one: the auditor's
-///         controller (its latest configured payout, at first the auditor itself) calls
-///         `proposeAuditorPayout` and the new payout calls `acceptAuditorPayout`. The controller may
-///         always point the payout back to the auditor with `setAuditorPayout`; a hot key never
-///         overrides a configured cold wallet. The owner sets any payout directly. For an auditor that
-///         never held a role here, the owner's setting applies at once, so a fresh roster is complete
-///         before its first role is granted: set the payouts first, then the roles. Every other change
-///         applies from the next epoch on, also after a swap to a roster whose auditors are already
-///         active.
-contract AntseedAuditorRoster is IAntseedAuditorRegistry, Ownable2Step {
+///         Payouts: rewards go to the auditor itself unless the owner routes them elsewhere with
+///         `setAuditorPayout`. Modules count reports and credits by payout address, so only the owner
+///         sets one. For an auditor that never held a role here, the setting applies at once, so a fresh
+///         auditor registry is complete before its first role is granted: set the payouts first, then the
+///         roles. Every other change applies from the next epoch on, also after a swap to an auditor
+///         registry whose auditors are already active.
+contract AntseedAuditorRegistry is IAntseedAuditorRegistry, Ownable2Step {
     using Checkpoints for Checkpoints.Trace208;
 
     uint32 public constant override ROLE_KBF = 1 << 0;
@@ -46,8 +42,6 @@ contract AntseedAuditorRoster is IAntseedAuditorRegistry, Ownable2Step {
     mapping(address auditor => uint32 roleMask) public roles;
     /// @dev Per auditor and epoch it applies from: payout recipient (0 falls back to the auditor).
     mapping(address auditor => Checkpoints.Trace208 payouts) private _payouts;
-    /// @notice The payout address proposed for `auditor` that has not accepted yet; 0 for none.
-    mapping(address auditor => address pendingPayout) public pendingAuditorPayout;
     /// @dev Set with the first role and never cleared: no epoch can have read this auditor's payout before.
     mapping(address auditor => bool everHadRole) private _everHadRole;
 
@@ -63,8 +57,6 @@ contract AntseedAuditorRoster is IAntseedAuditorRegistry, Ownable2Step {
     error InvalidValue();
 
     event AuditorPayoutSet(address indexed auditor, address indexed payout, uint256 fromEpoch);
-    /// @param pendingPayout The address that may accept; 0 when a proposal was cancelled.
-    event AuditorPayoutProposed(address indexed auditor, address indexed pendingPayout);
 
     constructor(address emissionsGate_, address initialOwner) Ownable(initialOwner) {
         if (emissionsGate_.code.length == 0) revert InvalidAddress();
@@ -100,40 +92,15 @@ contract AntseedAuditorRoster is IAntseedAuditorRegistry, Ownable2Step {
         emit AuditorRolesSet(auditor, roleMask, _revocationNonce);
     }
 
-    /// @notice Routes `auditor`'s rewards to `newPayout` and drops any pending proposal. The owner may
-    ///         set any address; the auditor's controller only `auditor` itself (any other address has to
-    ///         accept, see `proposeAuditorPayout`). Applies from the next epoch on, so epoch reward caps
-    ///         and grace-epoch credits never shift mid-epoch, except that the owner's setting for an
-    ///         auditor that never held a role applies at once.
-    function setAuditorPayout(address auditor, address newPayout) external {
+    /// @notice Routes `auditor`'s rewards to `newPayout`. Applies from the next epoch on, so epoch reward caps
+    ///         and credits never shift mid-epoch, except for an auditor that never held a role here,
+    ///         which applies at once (from epoch 0): set the payouts first, then the roles.
+    function setAuditorPayout(address auditor, address newPayout) external onlyOwner {
         if (auditor == address(0) || newPayout == address(0)) revert InvalidAddress();
-        bool immediate;
-        if (msg.sender == owner()) {
-            // A payout accepted or reset before the first role sits at a later epoch; only follow it.
-            (, uint48 lastEpoch,) = _payouts[auditor].latestCheckpoint();
-            immediate = !_everHadRole[auditor] && lastEpoch == 0;
-        } else if (newPayout != auditor || !_isController(auditor, msg.sender)) {
-            revert NotAuthorized();
-        }
-        _setPayout(auditor, newPayout, immediate);
-    }
-
-    /// @notice Proposes `newPayout` as `auditor`'s payout address; nothing changes until it calls
-    ///         `acceptAuditorPayout`. 0 cancels the proposal. Callable by the auditor's latest configured
-    ///         payout address (initially `auditor` itself, while holding a role) or the owner.
-    function proposeAuditorPayout(address auditor, address newPayout) external {
-        if (auditor == address(0)) revert InvalidAddress();
-        if (msg.sender != owner() && !_isController(auditor, msg.sender)) revert NotAuthorized();
-        pendingAuditorPayout[auditor] = newPayout;
-        emit AuditorPayoutProposed(auditor, newPayout);
-    }
-
-    /// @notice The proposed payout address agrees to receive `auditor`'s rewards, from the next epoch on.
-    function acceptAuditorPayout(address auditor) external {
-        if (auditor == address(0)) revert InvalidAddress();
-        address pending = pendingAuditorPayout[auditor];
-        if (pending == address(0) || msg.sender != pending || !_hasController(auditor)) revert NotAuthorized();
-        _setPayout(auditor, pending, false);
+        uint256 fromEpoch = _everHadRole[auditor] ? emissionsGate.currentEpoch() + 1 : 0;
+        if (fromEpoch > type(uint48).max) revert InvalidValue();
+        _payouts[auditor].push(uint48(fromEpoch), uint208(uint160(newPayout)));
+        emit AuditorPayoutSet(auditor, newPayout, fromEpoch);
     }
 
     /// @notice Sets the caller's public profile while it holds a role. The name is plain text of at
@@ -193,12 +160,12 @@ contract AntseedAuditorRoster is IAntseedAuditorRegistry, Ownable2Step {
         return _holds(auditor, requiredRole);
     }
 
-    function rosterAt(uint256, uint32 roleMask) external view override returns (address[] memory) {
-        return _roster(roleMask);
+    function auditorsAt(uint256, uint32 roleMask) external view override returns (address[] memory) {
+        return _auditors(roleMask);
     }
 
     function actorsAt(uint256, uint32 roleMask) external view override returns (address[] memory) {
-        return _roster(roleMask);
+        return _auditors(roleMask);
     }
 
     function auditorCount() external view returns (uint256) {
@@ -221,40 +188,20 @@ contract AntseedAuditorRoster is IAntseedAuditorRegistry, Ownable2Step {
     //                        INTERNAL
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @dev An auditor with no role and no configured payout has no controller but the owner.
-    function _hasController(address auditor) private view returns (bool) {
-        return roles[auditor] != 0 || _payouts[auditor].latest() != 0;
-    }
-
-    /// @dev The latest configured payout address, initially the auditor itself.
-    function _isController(address auditor, address account) private view returns (bool) {
-        uint256 latest = _payouts[auditor].latest();
-        return _hasController(auditor) && account == (latest == 0 ? auditor : address(uint160(latest)));
-    }
-
-    /// @dev `immediate`: from epoch 0, only while no epoch can have read the auditor's payout.
-    function _setPayout(address auditor, address newPayout, bool immediate) private {
-        delete pendingAuditorPayout[auditor];
-        uint256 fromEpoch = immediate ? 0 : emissionsGate.currentEpoch() + 1;
-        if (fromEpoch > type(uint48).max) revert InvalidValue();
-        _payouts[auditor].push(uint48(fromEpoch), uint208(uint160(newPayout)));
-        emit AuditorPayoutSet(auditor, newPayout, fromEpoch);
-    }
-
     function _holds(address auditor, uint32 roleMask) private view returns (bool) {
         return roleMask != 0 && (roles[auditor] & roleMask) == roleMask;
     }
 
-    function _roster(uint32 roleMask) private view returns (address[] memory roster) {
+    function _auditors(uint32 roleMask) private view returns (address[] memory auditors) {
         uint256 listed = _auditorList.length;
-        roster = new address[](listed);
+        auditors = new address[](listed);
         uint256 count;
         for (uint256 i; i < listed; ++i) {
             address auditor = _auditorList[i];
-            if (_holds(auditor, roleMask)) roster[count++] = auditor;
+            if (_holds(auditor, roleMask)) auditors[count++] = auditor;
         }
         assembly ("memory-safe") {
-            mstore(roster, count)
+            mstore(auditors, count)
         }
     }
 

@@ -52,7 +52,7 @@ export function registerVerifierRewardsCommand(verifierCmd: Command): void {
     .option('--yes', 'claim without an interactive confirmation prompt')
     .option('--auditor <address>', 'show rewards for this auditor address instead of verifier.auditor (read-only)')
     .option('--rpc-url <url>', 'Base JSON-RPC URL override')
-    .option('--settle', 'also settle each listed claimable epoch\'s unpaid remainder, when it is this auditor\'s turn')
+    .option('--settle', 'also settle the budget of each listed claimable epoch nobody earned credits in, when it is this auditor\'s turn')
     .option('--force', 'with --settle, settle without waiting for this auditor\'s turn')
     .option('--keystore <path>', 'sign with this encrypted JSON keystore')
     .action(async (options: RewardsOptions, command: Command) => {
@@ -78,7 +78,7 @@ async function confirmClaim(epochCount: number, total: string): Promise<void> {
   }
 }
 
-/** KBF V2 credits per epoch, paid to the payout address. */
+/** Verification credits per epoch from the shared pool, paid to the payout address. */
 export async function showRewards(input: { suite: VerificationV2Suite; config: AntseedConfig; dataDir: string; epochs: bigint[]; options: RewardsOptions }): Promise<void> {
   const { suite, options } = input
   if ((options.claim || options.settle) && options.auditor) throw new Error('--claim and --settle sign as your own auditor; drop --auditor')
@@ -96,7 +96,7 @@ export async function showRewards(input: { suite: VerificationV2Suite; config: A
   console.log(`Auditor: ${auditor}`)
   console.log(`Verification rewards: ${getAddress(suite.addresses.verificationRewards)}`)
   if (options.claim) {
-    const due = rows.filter((row) => row.claimable && !row.claimed && row.reward > 0n)
+    const due = rows.filter((row) => row.claimable && !row.claimed && row.reward + row.overflowToReserve > 0n)
     if (due.length > 0 && !options.yes) await confirmClaim(due.length, formatUnits(due.reduce((sum, row) => sum + row.reward, 0n), ANTS_DECIMALS))
     for (const result of await claimAuditorRewards({ suite, signer: signer!.wallet, rows })) {
       console.log(result.status === 'sent' ? chalk.green(`${result.reason} (${result.transactionHash})`) : chalk.dim(result.reason))

@@ -81,7 +81,7 @@ export class TeeAttestationAuditsClient extends VerificationContractClient {
   async auditorRegistry(): Promise<string> { return getAddress(await this.readOne<string>('auditorRegistry')); }
   async verificationRegistry(): Promise<string> { return getAddress(await this.readOne<string>('verificationRegistry')); }
   async identityRegistry(): Promise<string> { return getAddress(await this.readOne<string>('identityRegistry')); }
-  /** The agent's report round: it grows with every revocation, clear, quorum change, lost auditor role and roster swap. */
+  /** The agent's report round: it grows with every revocation, clear, quorum change, lost auditor role and auditor registry swap. */
   async currentRound(agentId: number | bigint): Promise<bigint> { return this.readOne<bigint>('currentRound', big(agentId)); }
   /** Whether `reporter` (an auditor's payout address) already reported for the agent's round, as a revocation or not. */
   async hasReported(agentId: number | bigint, revoke: boolean, reporter: string): Promise<boolean> {

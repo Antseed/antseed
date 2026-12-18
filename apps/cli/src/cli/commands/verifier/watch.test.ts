@@ -260,7 +260,7 @@ test('a submitting watch ends each tick with the TEE attestations only when thei
   assert.deepEqual(watchSteps({ submit: false }, true, true), ['run'], 'nothing is signed with --no-submit')
   const address = (digit: string) => `0x${digit.repeat(40)}`
   const core = {
-    auditorRosterAddress: address('1'), verificationRegistryAddress: address('2'), verificationRewardsAddress: address('3'), kbfAuditsV2Address: address('4'),
+    auditorRegistryAddress: address('1'), verificationRegistryAddress: address('2'), verificationRewardsAddress: address('3'), kbfAuditsV2Address: address('4'),
   }
   const steps = (crypto: Record<string, string>) => configuredWatchSteps({}, (
     { payments: { crypto: { chainId: 'base-local', rpcUrl: 'http://127.0.0.1:1', ...crypto } } } as unknown as AntseedConfig
@@ -274,7 +274,7 @@ test('a TEE module without its core is reported, and watch goes on without eithe
   const warn = t.mock.method(console, 'warn', () => undefined)
   const config = { payments: { crypto: { chainId: 'base-local', rpcUrl: 'http://127.0.0.1:1', teeAttestationAuditsAddress: `0x${'5'.repeat(40)}` } } }
   assert.deepEqual(configuredWatchSteps({}, config as unknown as AntseedConfig), ['run', 'submit'])
-  assert.match(String(warn.mock.calls[0]?.arguments[0]), /verifier duties and tee are off: .*partly configured; missing auditorRosterAddress/)
+  assert.match(String(warn.mock.calls[0]?.arguments[0]), /verifier duties and tee are off: .*partly configured; missing auditorRegistryAddress/)
 })
 
 test('the TEE step is `tee attest --all` with the signing options and nothing else', () => {

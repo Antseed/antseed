@@ -1,5 +1,5 @@
 /**
- * Whether this auditor still holds its role on the auditor roster, asked while a run is going.
+ * Whether this auditor still holds its role on the auditor registry, asked while a run is going.
  *
  * A run plans its models when it starts, so an auditor the owner removes meanwhile keeps its
  * models in `verifier run`'s plan. The contract refuses everything it submits from then on, but

@@ -151,8 +151,9 @@ fault it reports turns off the bonuses of every module.
 
 KBF audits cut or add points by the seller's live SAME and DIFF services:
 
-- **No DIFF:** +2% per SAME service, at most +20% in total.
-- **Any DIFF:** no bonus, and a 4% penalty that grows with the square of the DIFF count:
+- **SAME:** +2% per SAME service, at most +20% in total.
+- **DIFF:** a 4% penalty that grows with the square of the DIFF count, applied on top of any SAME
+  bonus:
 
 | DIFF services | Penalty |
 |---|---|
@@ -163,8 +164,10 @@ KBF audits cut or add points by the seller's live SAME and DIFF services:
 | 5 or more | −100% (no points) |
 
 For example, a seller with 6 SAME services gets 112% of its points. With 6 SAME and 1 DIFF it
-gets 96%, because the DIFF turns the SAME bonus off. Its buyers get the same multiplier, so they
-earn more on verified sellers and less on sellers serving a different model.
+gets 96% of that, about 107.5%. Its buyers get the same multiplier, so they earn more on verified
+sellers and less on sellers serving a different model. KBF's slot is deployed without the power to
+revoke bonuses; if the owner grants it, a DIFF turns off every module's bonus instead, and the same
+seller gets 96%.
 
 TEE attestations can only add to that:
 
@@ -173,9 +176,9 @@ TEE attestations can only add to that:
 - **Its slot can't cut points.** Both of its lowest caps are 100% and it may not turn off other
   modules' bonuses, so a missing or expired attestation costs nothing.
 
-Bonuses add up, so the seller with 6 SAME services gets 137% with Full TEE. A DIFF turns off every
-bonus, so with 1 DIFF it stays at 96%. See
-[TEE attestations](/docs/model-verification#tee-attestations).
+Bonuses add up, so the seller with 6 SAME services gets 137% with Full TEE, and with 1 DIFF 96% of
+that, about 131.5%. If the owner lets KBF's slot revoke bonuses, a DIFF turns the TEE bonus off too,
+and that seller stays at 96%. See [TEE attestations](/docs/model-verification#tee-attestations).
 
 A few rules hold for all modules:
 

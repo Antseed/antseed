@@ -81,7 +81,7 @@ function fakeSuite(options: {
       if (!owner) throw new Error(`unknown agent ${agentId}`)
       return owner
     },
-    roster: { payoutOfAt: async () => options.payout ?? SELF, canActAt: async () => options.canAct ?? true },
+    auditorRegistry: { payoutOfAt: async () => options.payout ?? SELF, canActAt: async () => options.canAct ?? true },
     kbf: { sellerPools: async () => POOLS },
     registry: { epochStartTime: async () => EPOCH_START_SEC },
     tee: {

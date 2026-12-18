@@ -155,7 +155,7 @@ Every seller your buyer has found that offers the model. A seller is skipped whe
 
 ### After a DIFF
 
-A seller whose service got a recorded `DIFF` isn't audited in the next epoch, except to confirm another auditor's repeat `DIFF` (`verifier.diffHoldEpochs`, default 1). A `DIFF` recorded in epoch N stands through N+1, and the seller is audited again in N+2. By then the old `DIFF` has expired, so one `SAME` is enough again. While a `DIFF` counts, the contract replaces it only with `SAME` reports from two auditors. The hold keeps a seller from switching back to the genuine model for the next audits to lose its `DIFF` early.
+A seller whose service got a recorded `DIFF` isn't audited in the next epoch, except to confirm another auditor's repeat `DIFF` (`verifier.diffHoldEpochs`, default 1). A `DIFF` recorded in epoch N stands through N+1, and the seller is audited again in N+2. By then the old `DIFF` has expired. While a `DIFF` counts, one `SAME` would lift it on chain by default (`diffReplacementReports` is 1), so the hold keeps auditors off the service through N+1 and keeps a seller from switching back to the genuine model for the next audits to lose its `DIFF` early.
 
 `verifier run` lists each held seller and the epoch it's audited again:
 
@@ -297,12 +297,12 @@ On OpenRouter, each model is pinned to one provider (`referenceProvider`, or the
 
 ## Getting approved
 
-Submitting needs an **approved auditor address**: one with the KBF role on `AntseedAuditorRoster`. `antseed verifier v2-status` shows yours. Ask in the [Antseed Telegram community](https://t.me/antseed) with the address you will submit from.
+Submitting needs an **approved auditor address**: one with the KBF role on `AntseedAuditorRegistry`. `antseed verifier v2-status` shows yours. Ask in the [Antseed Telegram community](https://t.me/antseed) with the address you will submit from.
 
 - By default this is the data-dir identity (`antseed buyer status` shows it). To sign with a keystore instead, set `verifier.keystore`.
 - It needs a little ETH on Base for the transactions.
 - It can't audit sellers that it or its payout address owns.
-- Rewards go to the auditor address unless you name another payout address on the roster. Call `proposeAuditorPayout` from the auditor address, then `acceptAuditorPayout` from the new one. The change applies from the next epoch. The CLI has no command for it; see [Auditors and payouts](/docs/model-verification#auditors-and-payouts).
+- Rewards go to the auditor address unless the auditor registry's owner sets another payout address for it (`setAuditorPayout`). Ask the owner to set one. The change applies from the next epoch, or at once if set before your first role. The CLI has no command for it; see [Auditors and payouts](/docs/model-verification#auditors-and-payouts).
 
 ### Adding and removing auditors
 
@@ -310,7 +310,7 @@ For the contract owner, and for anyone running several auditors:
 
 - **Grant the role right after an epoch starts, to an auditor whose buyer is at least 72 hours old.** Roles count at once, so granting one mid-epoch changes who audits what in the running epoch. Sellers may limit buyers that are new to them, by default for 72 hours after their first payment channel (the seller's `buyerLimits.newBuyers`, see [Buyer limits](/docs/provide/config#buyer-limits)), so a brand-new buyer's first audits can end `UNDETERMINED` for sellers that throttle it. Have the new auditor start its buyer, fund it and try an audit (`verifier run --all`) at least that long before.
 - **Use one payout address per independent operator.** The contract counts reports and credits by payout address. Auditors that share one are a single vote: they can't confirm each other's `DIFF`, and they are credited once per model and epoch between them.
-- **Set payout addresses before roles.** For an address that never held a role, a payout the roster's owner sets applies at once. Later changes apply from the next epoch.
+- **Set payout addresses before roles.** For an address that never held a role, a payout the auditor registry's owner sets applies at once. Later changes apply from the next epoch.
 - **Give every auditor its own data dir, buyer and reference key.** Each auditor pays sellers through the buyer in its own data dir (see [Become a verifier](/docs/verify/)), and its question sets are built with the API key its `verifier.referenceEndpoint` names (`apiKeyEnv`). Two auditors sharing a buyer look like one buyer to sellers and share its limits; two sharing a key share its rate limits and spend.
 - **Give every auditor a keyed RPC of its own.** `verifier run` and `submit` read the contracts' events every tick; public Base RPCs rate-limit and refuse wide log queries. Set `payments.crypto.rpcUrl` to a keyed endpoint and add `fallbackRpcUrls`.
 - **Remove an auditor at an epoch boundary, not mid-epoch.** Removing a role restarts every report still waiting for a second auditor, from every auditor, so the `DIFF`s waiting at that moment have to be audited and confirmed again. Right after an epoch starts, few reports are waiting. A removal mid-epoch still works: the removed auditor's `verifier run` stops paying (see [If an auditor goes missing](#if-an-auditor-goes-missing)), and the split changes at once, so the remaining auditors pick up its models on their updated assignment without waiting for halfway.
@@ -341,9 +341,9 @@ Each result is a report. The contract records it as the seller service's verdict
 | `SAME` | 1 |
 | `DIFF` | 2, flagging the same check |
 | `UNDETERMINED` | 2 |
-| `SAME` replacing a `DIFF` that still counts | 2 |
+| `SAME` replacing a `DIFF` that still counts | 1 |
 
-So one auditor's `SAME` verifies a seller right away, and one auditor alone can neither mark a seller `DIFF` nor lift one that still counts. An `UNDETERMINED` never lifts a `DIFF`. Auditors are counted by payout address, so two that share one count once. Only reports made after a `DIFF` was confirmed count toward clearing it, and only reports made after it was cleared count toward giving it again. While a `DIFF` waits for its second auditor, the seller keeps its current verdict. Reports count only in the epoch they were made in; a recorded verdict counts for that epoch and the next, like every verdict. Your own report never confirms itself: submitting the same result again adds nothing. When an auditor loses a role, every report still waiting for a second auditor starts over, so a revoked auditor's report never counts; verdicts already recorded stay. The contract owner can change the numbers.
+So one auditor's `SAME` verifies a seller right away, and one auditor alone can't mark a seller `DIFF`. One `SAME` lifts a `DIFF` that still counts, so the CLI keeps auditors off it: no third auditor reports on the seller in the epoch the `DIFF` was recorded, and nobody audits it in the next ([After a DIFF](#after-a-diff)). An `UNDETERMINED` never lifts a `DIFF`. Auditors are counted by payout address, so two that share one count once. Only reports made after a `DIFF` was confirmed count toward clearing it, and only reports made after it was cleared count toward giving it again. While a `DIFF` waits for its second auditor, the seller keeps its current verdict. Reports count only in the epoch they were made in; a recorded verdict counts for that epoch and the next, like every verdict. Your own report never confirms itself: submitting the same result again adds nothing. When an auditor loses a role, every report still waiting for a second auditor starts over, so a revoked auditor's report never counts; verdicts already recorded stay. The contract owner can change the numbers.
 
 A `DIFF` is recorded only when two auditors flag the seller with the same check. The contract knows two, the questions and the randomness check. The randomness check is recorded only for now, so today a `DIFF` always rests on the questions.
 
@@ -363,7 +363,7 @@ After a submission, `submit` lists your results that still wait for another audi
 
 ## TEE attestations
 
-Auditors with the TEE role on `AntseedAuditorRoster` can also confirm which sellers run in a [TEE](/docs/provide/tee). It is a separate role from the KBF one, an address can hold both, and it needs `AntseedTeeAttestationAudits`, which a deployment may not have. `antseed verifier v2-status` shows both.
+Auditors with the TEE role on `AntseedAuditorRegistry` can also confirm which sellers run in a [TEE](/docs/provide/tee). It is a separate role from the KBF one, an address can hold both, and it needs `AntseedTeeAttestationAudits`, which a deployment may not have. `antseed verifier v2-status` shows both.
 
 ```bash
 antseed verifier tee attest --peer <peerId>   # check one seller and report its level
@@ -391,7 +391,7 @@ antseed verifier watch --no-submit      # audit only; send the results yourself 
 
 Every tick runs `verifier run` (your models, plus the confirmations you're responsible for, in up to 3 rounds like a run of your own; what is still left is retried on the next tick) and then `verifier submit --yes`, which sends only the results that aren't on-chain yet. A `DIFF` another auditor submits is picked up by its confirmer within one tick. Each tick continues the epoch, so sellers already finished aren't asked again, and a new epoch starts its own assignment on the next tick. A failed step is logged and retried on the next tick. When the epoch ends before the next tick, `watch` waits only until just after it ends, so the new epoch's audits start right away. With less than 45 minutes left in an epoch, a tick opens no new [audit window](#audit-windows). With `--once` there is no next tick, so `watch` exits non-zero when its `run` or `submit` failed, and cron or your supervisor sees it.
 
-- Before the run, each tick settles the part of claimable epochs' auditor budget that nobody can claim, when it is your turn. Auditors take turns, so only one pays the gas. If the first in turn doesn't act, the next one does halfway through the epoch, and the one after that from three quarters on. `antseed verifier duties` does it once by hand, and `--force` skips the wait for your turn. With `--no-submit` it is skipped.
+- Before the run, each tick settles the auditor budget of claimable epochs in which nobody earned credits, when it is your turn. Auditors take turns, so only one pays the gas. If the first in turn doesn't act, the next one does halfway through the epoch, and the one after that from three quarters on. `antseed verifier duties` does it once by hand, and `--force` skips the wait for your turn. With `--no-submit` it is skipped.
 - Signing runs without a terminal. With a keystore (`--keystore` or `verifier.keystore`), set `ANTSEED_KEYSTORE_PASSWORD` or type the password once when `watch` starts. `watch` unlocks the keystore right away, so a wrong password, or a keystore that signs as another address than `--auditor` or `verifier.auditor`, stops it before the first run instead of at the first submit. `--keystore` also decides which auditor's models and confirmations are run, unless `--auditor` is given.
 - `--no-submit` keeps the auditing, retries and confirmations going without signing anything: every tick runs only `verifier run`, nothing is signed, published or sent, and no keystore is unlocked or password asked. The results wait in the evidence folder until you run `antseed verifier submit`, in the same epoch: results not submitted before the epoch ends are lost. The auditor comes from `--auditor` or `verifier.auditor`, or the address a `verifier.keystore` records; `watch` stops at once if the only way to learn it is unlocking a keystore (`--keystore` without `--auditor`, or a `verifier.keystore` that doesn't record its address and no `verifier.auditor`). With `--once --no-submit`, `watch` runs one `run` and exits with its result.
 - After the submit, an auditor with the TEE role also reports [TEE attestations](#tee-attestations), when the contract for them is configured. With `--no-submit` it is skipped.
@@ -435,9 +435,9 @@ Keep `antseed verifier watch` running (see [Keeping a verifier running](#keeping
 
 ## Rewards
 
-Auditors share the verification part of ANTS emissions by credits: one credit per model audit by default, at most once per payout address, model and epoch, or the amount the contract owner set for that model. An audit earns credit only when at least one seller in it has a staked pool.
+Auditors share the verification part of ANTS emissions by credits, in one pool per epoch that every verification method credits: one credit per model audit by default, at most once per payout address, model and epoch, or the amount the contract owner set for that model. An audit earns credit only when at least one seller in it has a staked pool.
 
-By default an epoch can be claimed one full epoch after it ends, so epoch 40 from the start of epoch 42:
+By default an epoch can be claimed as soon as it ends, so epoch 40 from the start of epoch 41. Each epoch is claimed on its own:
 
 ```bash
 antseed verifier rewards --epochs 40            # credits and pending ANTS

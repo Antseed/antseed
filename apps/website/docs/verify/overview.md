@@ -42,19 +42,19 @@ The auditors also look at how a seller counts and bills tokens. Those findings a
 
 **ANTS rewards.** Every settlement with a seller earns points for the seller and the buyer, and those points decide how much ANTS each of them gets. A seller's results scale those points, counting all of its services together:
 
-- Each service with a SAME adds 2%, up to +20% in total. A DIFF on any service turns this bonus off.
-- Services with a DIFF take away 4% times the number of DIFF services squared.
+- Each service with a SAME adds 2%, up to +20% in total.
+- Services with a DIFF take away 4% times the number of DIFF services squared, on top of that bonus.
 
-| DIFF services | Effect on points |
+| DIFF services | Effect on points, after the SAME bonus |
 |---|---|
-| 0 | +2% for each SAME service, up to +20% |
+| 0 | None |
 | 1 | −4% |
 | 2 | −16% |
 | 3 | −36% |
 | 4 | −64% |
 | 5 or more | No points at all |
 
-A seller with 6 SAME services and no DIFF earns 112% of its usual points. Its buyers earn 112% too. With 6 SAME and 1 DIFF, both get 96%. Because staker rewards follow the points of the seller's pool, people staking in that pool see the same effect.
+A seller with 6 SAME services and no DIFF earns 112% of its usual points. Its buyers earn 112% too. With 6 SAME and 1 DIFF, both get 96% of that, about 107.5%. Because staker rewards follow the points of the seller's pool, people staking in that pool see the same effect.
 
 These are the contracts' default settings, and they apply once the points adjustment is switched on. The contracts are [not on Base mainnet yet](/docs/contracts#verification-contracts), and until they are, buyers there apply no results to routing. The contract owner can change the settings, and a change applies from the next settlement.
 

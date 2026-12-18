@@ -5,7 +5,7 @@ import { Script } from "forge-std/Script.sol";
 import { console2 } from "forge-std/console2.sol";
 import { IAntseedRegistry } from "../../../interfaces/IAntseedRegistry.sol";
 import { IAntseedEpochSchedule } from "../../../interfaces/IAntseedEpochSchedule.sol";
-import { AntseedAuditorRoster } from "../../../verification/AntseedAuditorRoster.sol";
+import { AntseedAuditorRegistry } from "../../../verification/AntseedAuditorRegistry.sol";
 import { AntseedVerificationRegistry } from "../../../verification/AntseedVerificationRegistry.sol";
 import { AntseedVerificationRewards } from "../../../verification/AntseedVerificationRewards.sol";
 import { AntseedKbfAuditsV2 } from "../../../verification/modules/AntseedKbfAuditsV2.sol";
@@ -18,20 +18,18 @@ interface IM005UsageAccounting {
 
 /// @notice M005: deploys the V2 verification core. From `VERIFICATION_OWNER` at
 ///         `VERIFICATION_V2_DEPLOYMENT_NONCE`, in order:
-///         N   `AntseedAuditorRoster(emissionsGate, owner)`
+///         N   `AntseedAuditorRegistry(emissionsGate, owner)`
 ///         N+1 `AntseedVerificationRegistry(emissionsGate, sellerPools, owner)`
-///         N+2 `AntseedVerificationRewards(emissionsGate, verificationRegistry, V2_MINTER_ID, owner)`
-///         N+3 `AntseedKbfAuditsV2(auditorRoster, verificationRegistry, rewards, sellerPools, identityRegistry, owner)`
+///         N+2 `AntseedVerificationRewards(emissionsGate, V2_MINTER_ID, owner)`
+///         N+3 `AntseedKbfAuditsV2(auditorRegistry, verificationRegistry, rewards, sellerPools, identityRegistry, owner)`
 ///         then, in the same broadcast, the wiring the verification owner can do itself: KBF in slot 0 of
-///         the verification registry, KBF as an audit on the rewards contract with its share and its
-///         rewards start epoch, and the optional timing settings and auditor roles. KBF's rewards always
-///         start (by default in the rewards contract's `firstEpoch`), so once the gate gives the V2 minter
-///         a share, no epoch has a budget but no started rewards. Every setting is logged as set, in
-///         place or kept.
+///         the verification registry, KBF as an audit on the rewards contract, the rewards start epoch,
+///         and the optional timing settings and auditor roles. The rewards always start (by default in
+///         the rewards contract's `firstEpoch`), so once the gate gives the V2 minter a share, no epoch
+///         has a budget but no started rewards. Every setting is logged as set, in place or kept.
 ///         Resumable with the ORIGINAL N: deploys whose predicted address has code are skipped, and a
 ///         nonce just past an earlier M005 deployment is refused. The wiring only fills what is still
-///         unset (an empty slot, an unlisted audit, a zero share, rewards off, timing at the contract
-///         default, an auditor with no roles while no revocation has occurred), so a re-run keeps every
+///         unset (an empty slot, an audit not allowed yet, rewards off, timing at the contract default, an auditor with no roles while no revocation has occurred), so a re-run keeps every
 ///         value the owner set after the deployment. The emissions gate minter and the points policy
 ///         registry belong to other owners and stay manual; see README.
 contract M005DeployVerificationModules is Script {
@@ -49,10 +47,8 @@ contract M005DeployVerificationModules is Script {
 
     /// @notice The verification registry's bonus cap (`MAX_GOOD_BONUS_BPS`) and claim delay bounds.
     uint256 public constant MAX_BONUS_BPS = 10_000;
-    uint256 public constant MIN_CLAIM_DELAY_EPOCHS = 1;
+    uint256 public constant MIN_CLAIM_DELAY_EPOCHS = 0;
     uint256 public constant MAX_CLAIM_DELAY_EPOCHS = 8;
-
-    uint256 public constant DEFAULT_KBF_SHARE_BPS = 10_000;
 
     struct Config {
         uint256 chainId;
@@ -64,20 +60,17 @@ contract M005DeployVerificationModules is Script {
         address owner;
         uint256 deploymentNonce;
         AntseedVerificationRegistry.ModuleGuardrails kbfSlot;
-        uint256 kbfShareBps;
         /// @dev `UNSET`: the rewards contract's `firstEpoch`, or the current epoch when resumed later.
         ///      Rewards are never left off.
         uint256 rewardsStartEpoch;
-        /// @dev The one audit window, on the verification registry.
-        uint256 registryGraceSeconds;
         uint256 rewardsClaimDelayEpochs;
         address[] auditors;
-        /// @dev 0: `ROLE_KBF`, read from the auditor roster.
+        /// @dev 0: `ROLE_KBF`, read from the auditor registry.
         uint256 auditorRoleMask;
     }
 
     struct Deployment {
-        AntseedAuditorRoster auditorRoster;
+        AntseedAuditorRegistry auditorRegistry;
         AntseedVerificationRegistry verificationRegistry;
         AntseedVerificationRewards rewards;
         AntseedKbfAuditsV2 kbf;
@@ -99,9 +92,7 @@ contract M005DeployVerificationModules is Script {
     /// @notice `config` with every optional setting read from the environment, or its default.
     function withEnvOptions(Config memory config) public view returns (Config memory) {
         config.kbfSlot = _envGuardrails("KBF", defaultGuardrails());
-        config.kbfShareBps = vm.envOr("KBF_V2_SHARE_BPS", DEFAULT_KBF_SHARE_BPS);
         config.rewardsStartEpoch = vm.envOr("V2_REWARDS_START_EPOCH", UNSET);
-        config.registryGraceSeconds = vm.envOr("VERIFICATION_REGISTRY_GRACE_SECONDS", UNSET);
         config.rewardsClaimDelayEpochs = vm.envOr("VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS", UNSET);
         config.auditors = vm.envOr("V2_AUDITORS", ",", new address[](0));
         config.auditorRoleMask = vm.envOr("V2_AUDITOR_ROLE_MASK", uint256(0));
@@ -127,7 +118,7 @@ contract M005DeployVerificationModules is Script {
         _validate(config);
         address[4] memory p = predict(config);
         d = Deployment({
-            auditorRoster: AntseedAuditorRoster(p[0]),
+            auditorRegistry: AntseedAuditorRegistry(p[0]),
             verificationRegistry: AntseedVerificationRegistry(p[1]),
             rewards: AntseedVerificationRewards(p[2]),
             kbf: AntseedKbfAuditsV2(p[3])
@@ -139,7 +130,7 @@ contract M005DeployVerificationModules is Script {
         vm.startBroadcast(config.owner);
         if (p[0].code.length == 0) {
             _expectNonce(config, 0);
-            require(address(new AntseedAuditorRoster(gate, config.owner)) == p[0], "M005: unexpected address");
+            require(address(new AntseedAuditorRegistry(gate, config.owner)) == p[0], "M005: unexpected address");
         }
         if (p[1].code.length == 0) {
             _expectNonce(config, 1);
@@ -151,7 +142,7 @@ contract M005DeployVerificationModules is Script {
         if (p[2].code.length == 0) {
             _expectNonce(config, 2);
             require(
-                address(new AntseedVerificationRewards(gate, p[1], V2_MINTER_ID, config.owner)) == p[2],
+                address(new AntseedVerificationRewards(gate, V2_MINTER_ID, config.owner)) == p[2],
                 "M005: unexpected address"
             );
         }
@@ -203,88 +194,51 @@ contract M005DeployVerificationModules is Script {
         _logSlot(registry, slot, name, action);
     }
 
-    /// @dev An audit not yet listed is allowed; a listed one, allowed or stopped, is left as it is. Its
-    ///      rewards start before it gets a share, and its share is only ever raised from 0, and only
-    ///      while the total stays within 100%; a share the owner set is never lowered or raised. The
-    ///      rewards contract takes no start before its `firstEpoch` or the current epoch, so a run resumed
-    ///      after the configured start epoch passed starts the rewards in the current one: nothing could
-    ///      be credited before.
+    /// @dev An audit never allowed is allowed; one the owner stopped stays stopped. The rewards start
+    ///      only while they are off: a start epoch already set, by an earlier run or the owner, is kept.
+    ///      The rewards contract takes no start before its `firstEpoch` or the current epoch, so a run
+    ///      resumed after the configured start epoch passed starts the rewards in the current one:
+    ///      nothing could be credited before.
     function _wireRewards(Config memory config, Deployment memory d) private {
         AntseedVerificationRewards rewards = d.rewards;
-        _listAudit(rewards, address(d.kbf), "KBF");
+        _allowAudit(rewards, address(d.kbf), "KBF");
         uint256 startEpoch = rewards.emissionsGate().currentEpoch();
         if (startEpoch < rewards.firstEpoch()) startEpoch = rewards.firstEpoch();
         if (config.rewardsStartEpoch != UNSET && config.rewardsStartEpoch > startEpoch) {
             startEpoch = config.rewardsStartEpoch;
         }
-        _setRewardsStart(rewards, address(d.kbf), "KBF", startEpoch);
-        _setShare(rewards, address(d.kbf), "KBF", config.kbfShareBps);
+        _setRewardsStart(rewards, startEpoch);
     }
 
-    function _listAudit(AntseedVerificationRewards rewards, address audit, string memory name) private {
-        if (!rewards.auditConfig(audit).listed) {
+    /// @dev Allows the audit unless an `AuditSet` was ever recorded for it: an audit the owner stopped is
+    ///      not re-allowed. The rewards contract keeps no list, so a stopped audit reads the same as a new
+    ///      one; the rewards start epoch tells them apart, since this script sets it right after the
+    ///      first approval.
+    function _allowAudit(AntseedVerificationRewards rewards, address audit, string memory name) private {
+        if (rewards.isAudit(audit)) {
+            console2.log(string.concat("M005 rewards ", name, " audit: in place"));
+        } else if (rewards.rewardsStartEpoch() == rewards.REWARDS_OFF()) {
             rewards.setAudit(audit, true);
-            console2.log(string.concat("M005 rewards ", name, " audit: listed"));
+            console2.log(string.concat("M005 rewards ", name, " audit: allowed"));
         } else {
-            console2.log(
-                string.concat(
-                    "M005 rewards ", name, " audit: kept (listed; allowed=", vm.toString(rewards.isAudit(audit)), ")"
-                )
-            );
+            console2.log(string.concat("M005 rewards ", name, " audit: kept (stopped by the owner)"));
         }
     }
 
-    function _setShare(AntseedVerificationRewards rewards, address audit, string memory name, uint256 shareBps)
-        private
-    {
-        uint256 current = rewards.auditShareBps(audit);
-        if (current == 0 && shareBps != 0 && rewards.totalShareBps() + shareBps <= BPS) {
-            rewards.setAuditShareBps(audit, uint16(shareBps));
-            require(rewards.auditShareBps(audit) == shareBps, "M005: audit share not set");
-            console2.log(string.concat("M005 rewards ", name, " share: set to ", vm.toString(shareBps), " bps"));
-        } else if (current == 0 && shareBps != 0) {
-            console2.log(
-                string.concat(
-                    "M005 rewards ",
-                    name,
-                    " share: NOT set (",
-                    vm.toString(shareBps),
-                    " bps would pass 100% beside the shares already set)"
-                )
-            );
+    function _setRewardsStart(AntseedVerificationRewards rewards, uint256 epoch) private {
+        uint64 current = rewards.rewardsStartEpoch();
+        if (current == rewards.REWARDS_OFF()) {
+            rewards.setRewardsStartEpoch(uint64(epoch));
+            console2.log(string.concat("M005 rewards start epoch: set to ", vm.toString(epoch)));
         } else {
-            console2.log(string.concat("M005 rewards ", name, " share: kept at ", vm.toString(current), " bps"));
-        }
-    }
-
-    /// @dev Only while the audit's rewards are off: a start epoch already set, by an earlier run or the
-    ///      owner, is kept. An audit the owner stopped has no rewards to start.
-    function _setRewardsStart(AntseedVerificationRewards rewards, address audit, string memory name, uint256 epoch)
-        private
-    {
-        uint64 current = rewards.auditConfig(audit).rewardsStartEpoch;
-        if (!rewards.isAudit(audit)) {
-            console2.log(string.concat("M005 rewards ", name, " start epoch: kept off (audit stopped)"));
-        } else if (current == rewards.REWARDS_OFF()) {
-            rewards.setRewardsStartEpoch(audit, uint64(epoch));
-            console2.log(string.concat("M005 rewards ", name, " start epoch: set to ", vm.toString(epoch)));
-        } else {
-            console2.log(string.concat("M005 rewards ", name, " start epoch: kept at ", vm.toString(uint256(current))));
+            console2.log(string.concat("M005 rewards start epoch: kept at ", vm.toString(uint256(current))));
         }
     }
 
     /// @dev A timing value is set only while the contract still has its default; one the owner set
     ///      is kept.
     function _wireTiming(Config memory config, Deployment memory d) private {
-        AntseedVerificationRegistry registry = d.verificationRegistry;
         AntseedVerificationRewards rewards = d.rewards;
-        if (config.registryGraceSeconds != UNSET) {
-            uint256 current = registry.graceSeconds();
-            if (current == 0 && config.registryGraceSeconds != 0) {
-                registry.setGraceSeconds(uint32(config.registryGraceSeconds));
-            }
-            _logTiming("registry grace seconds", current, registry.graceSeconds());
-        }
         if (config.rewardsClaimDelayEpochs != UNSET) {
             uint256 current = rewards.claimDelayEpochs();
             if (current == rewards.MIN_CLAIM_DELAY_EPOCHS() && config.rewardsClaimDelayEpochs != current) {
@@ -298,20 +252,20 @@ contract M005DeployVerificationModules is Script {
         console2.log(string.concat("M005 ", name, ": ", vm.toString(after_), before == after_ ? " (kept)" : " (set)"));
     }
 
-    /// @dev An auditor with no roles on the roster gets the mask during initial bootstrap (while
+    /// @dev An auditor with no roles on the auditor registry gets the mask during initial bootstrap (while
     ///      `revocationNonce == 0`); once any role has been revoked, bootstrap grants are skipped so
     ///      a re-run never re-approves a revoked auditor. An auditor that already has roles keeps them.
     function _wireAuditors(Config memory config, Deployment memory d) private {
         if (config.auditors.length == 0) return;
-        if (d.auditorRoster.revocationNonce() != 0) {
+        if (d.auditorRegistry.revocationNonce() != 0) {
             console2.log("M005 auditors: bootstrap grants skipped after revocation");
             return;
         }
-        uint32 mask = auditorRoleMask(config, d.auditorRoster);
+        uint32 mask = auditorRoleMask(config, d.auditorRegistry);
         for (uint256 i; i < config.auditors.length; ++i) {
-            uint32 roles = d.auditorRoster.roles(config.auditors[i]);
+            uint32 roles = d.auditorRegistry.roles(config.auditors[i]);
             if (roles == 0) {
-                d.auditorRoster.setAuditorRoles(config.auditors[i], mask);
+                d.auditorRegistry.setAuditorRoles(config.auditors[i], mask);
                 roles = mask;
                 console2.log("M005 auditor approved, roles:", config.auditors[i], uint256(roles));
             } else {
@@ -321,8 +275,8 @@ contract M005DeployVerificationModules is Script {
     }
 
     /// @notice The role mask M005 gives each auditor in `config.auditors`.
-    function auditorRoleMask(Config memory config, AntseedAuditorRoster auditorRoster) public view returns (uint32) {
-        return config.auditorRoleMask != 0 ? uint32(config.auditorRoleMask) : auditorRoster.ROLE_KBF();
+    function auditorRoleMask(Config memory config, AntseedAuditorRegistry auditorRegistry) public view returns (uint32) {
+        return config.auditorRoleMask != 0 ? uint32(config.auditorRoleMask) : auditorRegistry.ROLE_KBF();
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -332,20 +286,16 @@ contract M005DeployVerificationModules is Script {
     function _check(Config memory config, Deployment memory d) private view {
         address gate = IM005UsageAccounting(config.usageAccounting).emissionsGate();
 
-        require(address(d.auditorRoster.emissionsGate()) == gate, "M005: wrong auditor roster gate");
+        require(address(d.auditorRegistry.emissionsGate()) == gate, "M005: wrong auditor registry gate");
         require(d.verificationRegistry.emissionsGate() == gate, "M005: wrong verification registry gate");
         require(
             address(d.verificationRegistry.sellerPools()) == config.sellerPools,
             "M005: wrong verification registry seller pools"
         );
         require(address(d.rewards.emissionsGate()) == gate, "M005: wrong rewards gate");
-        require(
-            address(d.rewards.verificationRegistry()) == address(d.verificationRegistry),
-            "M005: wrong rewards verification registry"
-        );
         require(d.rewards.minterId() == V2_MINTER_ID, "M005: wrong rewards minter id");
 
-        require(address(d.kbf.auditorRegistry()) == address(d.auditorRoster), "M005: wrong KBF auditor roster");
+        require(address(d.kbf.auditorRegistry()) == address(d.auditorRegistry), "M005: wrong KBF auditor registry");
         require(
             address(d.kbf.verificationRegistry()) == address(d.verificationRegistry),
             "M005: wrong KBF verification registry"
@@ -355,20 +305,14 @@ contract M005DeployVerificationModules is Script {
         require(address(d.kbf.sellerPools()) == config.sellerPools, "M005: wrong KBF seller pools");
         require(address(d.kbf.identityRegistry()) == config.identityRegistry, "M005: wrong KBF identity registry");
 
-        _checkOwner(address(d.auditorRoster), config.owner);
+        _checkOwner(address(d.auditorRegistry), config.owner);
         _checkOwner(address(d.verificationRegistry), config.owner);
         _checkOwner(address(d.rewards), config.owner);
         _checkOwner(address(d.kbf), config.owner);
 
-        // Whether KBF is still allowed is the owner's call, and stopping it turns its rewards off. That an
-        // allowed KBF's rewards started is not: a V2 minter share without started rewards would leave
-        // epochs whose budget nobody can earn.
-        AntseedVerificationRewards.AuditConfig memory audit = d.rewards.auditConfig(address(d.kbf));
-        require(audit.listed, "M005: audit not listed on rewards");
-        require(
-            !audit.allowed || audit.rewardsStartEpoch != d.rewards.REWARDS_OFF(),
-            "M005: KBF rewards start epoch not set"
-        );
+        // Whether KBF is still allowed is the owner's call. That the rewards started is not: a V2 minter
+        // share without started rewards would leave epochs whose budget nobody can earn.
+        require(d.rewards.rewardsStartEpoch() != d.rewards.REWARDS_OFF(), "M005: rewards start epoch not set");
     }
 
     function _checkOwner(address target, address owner) private view {
@@ -390,13 +334,13 @@ contract M005DeployVerificationModules is Script {
 
     /// @dev A nonce that lands just after an earlier M005 deployment from the same owner (the operator
     ///      re-ran with the then-current nonce instead of the original N) would deploy a second set. An
-    ///      auditor roster of this gate and owner in the `EARLIER_DEPLOYMENT_LOOKBACK` nonces before N
+    ///      auditor registry of this gate and owner in the `EARLIER_DEPLOYMENT_LOOKBACK` nonces before N
     ///      marks that set; it is the first contract of a set, so its nonce is where the set starts.
     function _rejectEarlierDeployment(Config memory config, address gate) private view {
         for (uint256 back = 1; back <= EARLIER_DEPLOYMENT_LOOKBACK && back <= config.deploymentNonce; ++back) {
             uint256 nonce = config.deploymentNonce - back;
             address candidate = vm.computeCreateAddress(config.owner, nonce);
-            if (_isAuditorRoster(candidate, gate, config.owner)) {
+            if (_isAuditorRegistry(candidate, gate, config.owner)) {
                 revert(
                     string.concat(
                         "M005: an M005 deployment already starts at nonce ",
@@ -409,8 +353,8 @@ contract M005DeployVerificationModules is Script {
         }
     }
 
-    /// @dev Only a roster answers both `ROLE_KBF()` and `MAX_AUDITORS()`.
-    function _isAuditorRoster(address candidate, address gate, address owner) private view returns (bool) {
+    /// @dev Only an auditor registry answers both `ROLE_KBF()` and `MAX_AUDITORS()`.
+    function _isAuditorRegistry(address candidate, address gate, address owner) private view returns (bool) {
         if (candidate.code.length == 0) return false;
         (bool ok, bytes memory data) = candidate.staticcall(abi.encodeWithSignature("ROLE_KBF()"));
         if (!ok || data.length != 32 || abi.decode(data, (uint256)) != 1) return false;
@@ -430,7 +374,7 @@ contract M005DeployVerificationModules is Script {
         console2.log("M005 owner:", config.owner);
         console2.log("M005 deployment nonce N:", config.deploymentNonce);
         string[4] memory names = [
-            string("AntseedAuditorRoster"),
+            string("AntseedAuditorRegistry"),
             "AntseedVerificationRegistry",
             "AntseedVerificationRewards",
             "AntseedKbfAuditsV2"
@@ -514,21 +458,13 @@ contract M005DeployVerificationModules is Script {
             "M005: wrong points policy registry"
         );
         require(config.owner != address(0), "M005: missing owner");
-        require(config.kbfShareBps != 0 && config.kbfShareBps <= BPS, "M005: KBF share outside 1..10000 bps");
         require(
             config.rewardsStartEpoch == UNSET || config.rewardsStartEpoch < type(uint64).max,
             "M005: rewards cannot be left off"
         );
-        uint256 epochDuration = IAntseedEpochSchedule(gate).epochDuration();
         require(
-            config.registryGraceSeconds == UNSET || config.registryGraceSeconds <= epochDuration,
-            "M005: registry grace above one epoch"
-        );
-        require(
-            config.rewardsClaimDelayEpochs == UNSET
-                || (config.rewardsClaimDelayEpochs >= MIN_CLAIM_DELAY_EPOCHS
-                    && config.rewardsClaimDelayEpochs <= MAX_CLAIM_DELAY_EPOCHS),
-            "M005: rewards claim delay outside 1..8 epochs"
+            config.rewardsClaimDelayEpochs == UNSET || config.rewardsClaimDelayEpochs <= MAX_CLAIM_DELAY_EPOCHS,
+            "M005: rewards claim delay outside 0..8 epochs"
         );
         _validateGuardrails(config.kbfSlot);
         require(config.auditorRoleMask <= type(uint32).max, "M005: auditor role mask too large");

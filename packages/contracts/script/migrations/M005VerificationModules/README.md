@@ -5,20 +5,21 @@ emissions gate, the points policy registry, the M003 contracts, staking or the p
 
 | Nonce | Contract | Constructor |
 |---|---|---|
-| N | `AntseedAuditorRoster` | `(emissionsGate, owner)` |
+| N | `AntseedAuditorRegistry` | `(emissionsGate, owner)` |
 | N+1 | `AntseedVerificationRegistry` | `(emissionsGate, sellerPools, owner)` |
-| N+2 | `AntseedVerificationRewards` | `(emissionsGate, verificationRegistry, V2_MINTER_ID, owner)` |
-| N+3 | `AntseedKbfAuditsV2` | `(auditorRoster, verificationRegistry, rewards, sellerPools, identityRegistry, owner)` |
+| N+2 | `AntseedVerificationRewards` | `(emissionsGate, V2_MINTER_ID, owner)` |
+| N+3 | `AntseedKbfAuditsV2` | `(auditorRegistry, verificationRegistry, rewards, sellerPools, identityRegistry, owner)` |
 
-- **Roster:** who may audit, in which role, and where their rewards go. A module moves to another
-  roster with `setAuditorRegistry`, which also drops the reports still waiting for a quorum. An auditor
-  proposes a payout address with `proposeAuditorPayout` and that address accepts it with
-  `acceptAuditorPayout`, from the next epoch on. The owner sets one directly with `setAuditorPayout`; on
-  a fresh roster, set the payouts before the roles and they apply at once.
-- **Registry:** the module slots, the audit window, and the points modifier itself. It starts in shadow
+- **Auditor registry:** who may audit, in which role, and where their rewards go. A module moves to another
+  auditor registry with `setAuditorRegistry`, which also drops the reports still waiting for a quorum. Only
+  the owner sets a payout address, with `setAuditorPayout`, from the next epoch on; on a fresh auditor
+  registry, set the payouts before the roles and they apply at once.
+- **Registry:** the module slots, the epoch clock modules share, and the points modifier itself. It starts in shadow
   mode (`policyActive` is false): points pass unchanged. The enabled modules share at most 400,000 gas
   (`MAX_TOTAL_MODULE_GAS`): 8 modules at the default 50,000 each.
-- **Rewards:** credits, claims and the claim delay. It follows the registry's audit window.
+- **Rewards:** one shared credit pool per epoch that every approved audit feeds, the claims and the
+  claim delay. Credits for an epoch land only while it is the gate's current epoch; it turns claimable
+  `claimDelayEpochs` whole epochs after it ends (by default 0, so at `e + 1`).
 - **KBF:** the first module. Another module takes a free slot later, without a new core.
 
 N is `VERIFICATION_V2_DEPLOYMENT_NONCE`: the deployer's next nonce when M005 first runs, and the
@@ -39,20 +40,20 @@ pnpm contracts:deploy -- M005 --network base-mainnet --broadcast --signer verifi
 
 The runner (`scripts/deployments/m005.mjs`) broadcasts only from a clean tree and after a typed
 confirmation. At its first run it pins N (the owner's pending nonce), the owner, the baseline
-addresses, the KBF rewards share and any optional setting, KBF's slot guardrails included, in a
+addresses and any optional setting, KBF's slot guardrails included, in a
 checkpoint, and every later run passes those to the script. A later run that asks for other values is
 refused. It compares each deployed contract's code with the local build and checks its
 constructor wiring and owner. Once the history record exists it checks only what can never change, so a
-new owner, or KBF moved to another roster or registry, never breaks a later run. The deployment counts as active only once KBF has its slot, its share
-and a rewards start epoch. The runner then writes the history record `005-verification-modules`, adds
+new owner, or KBF moved to another auditor registry or verification registry, never breaks a later run. The deployment counts as active only once KBF has its slot, it is
+an audit on the rewards and the rewards have a start epoch. The runner then writes the history record `005-verification-modules`, adds
 the four contracts to `current.json` and regenerates the node's contract addresses
-(`verificationV2DeployBlock` is the roster's block, the first of the four).
+(`verificationV2DeployBlock` is the auditor registry's block, the first of the four).
 
 ## Re-runs
 
 A re-run resumes: a contract whose predicted address already has code is not deployed again. Re-run
 with the original N. A nonce that lands just after an earlier M005 deployment from the same owner
-(a roster of the same gate and owner within the 64 nonces before it) is refused, so a re-run with the
+(an auditor registry of the same gate and owner within the 64 nonces before it) is refused, so a re-run with the
 then-current nonce never deploys a second set. If a contract is missing but its nonce has been used,
 the script stops instead of deploying at another address.
 
@@ -61,19 +62,18 @@ The wiring only fills what is still unset:
 | Setting | Set only while |
 |---|---|
 | Module slot 0 | the slot is empty |
-| KBF on the rewards | it was never listed (a stopped audit stays stopped) |
-| KBF rewards start epoch | its rewards are off and it is not stopped |
-| KBF share | its share is 0, and the total stays within 100% |
+| KBF on the rewards | it is not allowed and the rewards are off (a stopped audit stays stopped) |
+| Rewards start epoch | the rewards are off |
 | Timing | the value is still the contract's default |
 | Auditor roles | the auditor has no roles and no auditor was ever revoked |
 
-Once the history record exists, the runner never wires again, so a share the owner set to 0 or rewards
+Once the history record exists, the runner never wires again, so an audit the owner stopped or rewards
 it turned off stay that way. A bare `forge script` has no such record: it reads both as unset and sets
 them again.
 
 The script logs every setting as `set`, `in place` or `kept`, with the values it found. After the
 broadcast it checks the gate, the owners, pending ownership transfers, every constructor address, and
-that KBF's rewards have a start epoch unless the owner stopped it.
+that the rewards have a start epoch.
 
 ## What the script wires
 
@@ -81,9 +81,9 @@ In the same broadcast, from `VERIFICATION_OWNER`:
 
 1. **KBF in slot 0**, `setModule(0, kbf, guardrails)`: enabled, both cap floors 0 (it may cut the seller
    and the buyer to 0), at most +20% (2,000 bps) for each side, and `canRevokeBonuses` false, so a DIFF
-   cancels KBF's own bonus but not another module's.
-2. **KBF as the rewards audit**: `setAudit(kbf, true)`, then `setRewardsStartEpoch`, then
-   `setAuditShareBps`. Rewards start in `rewards.firstEpoch()`, the first epoch a share can apply to.
+   cuts the seller but cancels no bonus, neither KBF's own SAME bonus nor another module's.
+2. **KBF as a rewards audit**: `setAudit(kbf, true)`, then `setRewardsStartEpoch(epoch)`. Every allowed
+   audit credits into one pool per epoch, split by credits alone. Rewards start in `rewards.firstEpoch()`.
    The rewards contract takes no start epoch in the past, so a run resumed after that epoch starts them in
    the current one.
 3. **Optional settings**, below.
@@ -93,10 +93,8 @@ In the same broadcast, from `VERIFICATION_OWNER`:
 | `KBF_SLOT_ENABLED`, `KBF_SLOT_CAN_REVOKE_BONUSES` | `true`, `false` | KBF's guardrail flags |
 | `KBF_SLOT_MIN_SELLER_CAP_BPS`, `KBF_SLOT_MIN_BUYER_CAP_BPS` | 0 | Floors on its cuts |
 | `KBF_SLOT_MAX_SELLER_BONUS_BPS`, `KBF_SLOT_MAX_BUYER_BONUS_BPS` | 2,000 | Ceilings on its bonuses |
-| `KBF_V2_SHARE_BPS` | 10,000 | KBF's share of the V2 budget, 1 to 10,000 |
-| `V2_REWARDS_START_EPOCH` | `rewards.firstEpoch()` | First epoch KBF credits count; the current epoch if it has passed. Rewards cannot be left off |
-| `VERIFICATION_REGISTRY_GRACE_SECONDS` | unset (0) | Audit window into the next epoch, 0 to one epoch |
-| `VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS` | unset (1) | Whole epochs of holdback after an epoch is final, 1 to 8 |
+| `V2_REWARDS_START_EPOCH` | `rewards.firstEpoch()` | First epoch credits count; the current epoch if it has passed. Rewards cannot be left off |
+| `VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS` | unset (0) | Whole epochs of holdback after an epoch ends, 0 to 8 |
 | `V2_AUDITORS` | none | Comma-separated auditor addresses |
 | `V2_AUDITOR_ROLE_MASK` | `ROLE_KBF` (1) | Role mask for every address in `V2_AUDITORS` |
 
@@ -108,11 +106,10 @@ The script does none of these. Until they are done the V2 rewards contract canno
 change no points. Do them in this order:
 
 1. **Verification owner, when the script did not:** approve auditors
-   (`auditorRoster.setAuditorRoles`). Check that `rewards.auditConfig(kbf).rewardsStartEpoch` is no later
-   than the epoch the gate switch below takes effect. While no audit with a share has started its
-   rewards, `settleEpochRemainder` settles nothing for that epoch. Once one has, the part of the budget
-   nobody earned can be settled by anyone, so an epoch with a V2 share and no working auditor is lost to
-   the burn and the reserve.
+   (`auditorRegistry.setAuditorRoles`). Check that `rewards.rewardsStartEpoch()` is no later than the epoch
+   the gate switch below takes effect. Before the rewards start, `settleEpochRemainder` settles nothing for
+   an epoch. From then on, the budget of an epoch nobody earned credits in can be settled by anyone, so an
+   epoch with a V2 share and no working auditor is lost to the burn and the reserve.
 2. **Emissions gate owner:** give the V2 rewards contract a minter under the new id, and stop the V1
    verification minter's share. Shares on the gate never sum above 100,000, so lower the V1 share first,
    in the same batch:
@@ -139,9 +136,9 @@ change no points. Do them in this order:
    shows what would apply.
 
 On a local Anvil chain, `script/DeployLocalFull.s.sol`'s `wireVerificationV2()` does steps 2 and 3 from
-`EMISSIONS_GATE`, `POINTS_POLICY_REGISTRY` and `VERIFICATION_REWARDS`, with `VERIFICATION_POINTS_POLICY`
+`EMISSIONS_GATE`, `POINTS_POLICY_REGISTRY`, `VERIFICATION_REGISTRY` and `VERIFICATION_REWARDS`, with `VERIFICATION_POINTS_POLICY`
 (the V1 policy) and `VERIFICATION_V2_MINTER_SHARE` optional. It refuses to move the share while KBF is
-stopped, has no share of the rewards, or would start its rewards later than the share does. It also removes any other registered V1 verification
+stopped or the rewards would start later than the share does. It also removes any other registered V1 verification
 points policy (one that answers `results()`), and it resumes a cutover that stopped part way.
 
 ## Timing

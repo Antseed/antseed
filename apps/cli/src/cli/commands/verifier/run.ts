@@ -307,7 +307,7 @@ export function resolveAssignedAuditModels(
   if (availableModels.length === 0) throw new Error('no audited models are built into this CLI')
   if (!approvedAuditors.some((address) => address.toLowerCase() === auditor.toLowerCase())) {
     throw new Error(
-      `${auditor} is not an approved auditor (it does not hold the KBF role on the auditor roster), so it has no assigned models. `
+      `${auditor} is not an approved auditor (it does not hold the KBF role on the auditor registry), so it has no assigned models. `
       + 'Ask to be approved (see How audits run), or run `verifier run <model>` or `--all` to audit without submitting.',
     )
   }
@@ -387,7 +387,7 @@ function requiredV2Suite(config: AntseedConfig): VerificationV2Suite {
   return runV2Suite(config) ?? requireVerificationSuite(config)
 }
 
-/** The auditors the models rotate over: the ones that hold the KBF role now (the roster keeps no past epochs). */
+/** The auditors the models rotate over: the ones that hold the KBF role now (the auditor registry keeps no past epochs). */
 export async function loadApprovedAuditors(config: AntseedConfig, epoch: AuditEpochWindow): Promise<string[]> {
   return v2Roster(requiredV2Suite(config), BigInt(epoch.epoch))
 }

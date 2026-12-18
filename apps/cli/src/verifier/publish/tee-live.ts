@@ -344,7 +344,7 @@ export async function attestTeeSellers(input: {
   if (!tee) return { standing: outcome('skipped', 'no TEE attestation audits contract is configured'), sellers: [] }
   const self = getAddress(await signer.getAddress())
   const epoch = await tee.currentEpoch()
-  if (!await suite.roster.canActAt(self, epoch, AUDITOR_ROLE.TEE_ATTESTATION)) {
+  if (!await suite.auditorRegistry.canActAt(self, epoch, AUDITOR_ROLE.TEE_ATTESTATION)) {
     return { standing: outcome('skipped', `${self} does not hold the TEE attestation role in epoch ${epoch}`), sellers: [] }
   }
   const payout = await payoutOf(suite, epoch, self)

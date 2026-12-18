@@ -84,10 +84,10 @@ function mockV2Suite(input: {
       currentEpoch: async () => input.epochNow?.() ?? input.epoch,
       epochStartTime: async (e: bigint) => BigInt(Math.floor(Date.parse('2026-10-07T00:00:00.000Z') / 1_000)) + (e - input.epoch) * 86_400n,
     },
-    roster: {
+    auditorRegistry: {
       canActAt: async () => true,
       payoutOfAt: async (addr: string) => input.payouts?.get(getAddress(addr)) ?? addr,
-      rosterAt: async () => input.roster ?? [],
+      auditorsAt: async () => input.roster ?? [],
     },
     kbf: {
       deploymentBlock: 1,

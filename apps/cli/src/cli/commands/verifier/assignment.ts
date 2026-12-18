@@ -45,7 +45,7 @@ export function registerVerifierAssignmentCommand(verifier: Command): void {
       if (options.epoch !== undefined && !/^\d+$/.test(options.epoch.trim())) throw new Error('--epoch must be a non-negative integer')
       const first = options.epoch === undefined ? BigInt(resolved.window.epoch) : BigInt(options.epoch.trim())
       const availableModels = configuredVerifierModels(config.verifier)
-      // The roster keeps no past epochs: every epoch shown rotates over the auditors approved now, as `verifier run` does.
+      // The auditor registry keeps no past epochs: every epoch shown rotates over the auditors approved now, as `verifier run` does.
       const client = v2ReportSource(suite, BigInt(resolved.window.epoch))
       const auditors = await v2Roster(suite, first)
       // Stand-ins exist only in the current epoch: they follow this epoch's audits and how far it has come.

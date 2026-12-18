@@ -128,7 +128,7 @@ export class KbfAuditsV2Client extends VerificationContractClient {
 
   async currentEpoch(): Promise<bigint> { return this.readOne<bigint>('currentEpoch'); }
   async emissionsGate(): Promise<string> { return getAddress(await this.readOne<string>('emissionsGate')); }
-  /** The auditor roster this module asks. */
+  /** The auditor registry this module asks. */
   async auditorRegistry(): Promise<string> { return getAddress(await this.readOne<string>('auditorRegistry')); }
   async verificationRegistry(): Promise<string> { return getAddress(await this.readOne<string>('verificationRegistry')); }
   async rewards(): Promise<string> { return getAddress(await this.readOne<string>('rewards')); }
@@ -139,7 +139,7 @@ export class KbfAuditsV2Client extends VerificationContractClient {
   async diffReplacementReports(): Promise<number> { return Number(await this.readOne('diffReplacementReports')); }
   async validityEpochs(): Promise<number> { return Number(await this.readOne('validityEpochs')); }
 
-  /** The service's current report round (reads the roster's `revocationNonce` live). */
+  /** The service's current report round (reads the auditor registry's `revocationNonce` live). */
   async reportRound(agentId: number | bigint, serviceHash: string): Promise<bigint> {
     return this.readOne<bigint>('reportRound', big(agentId), serviceHash);
   }
@@ -199,7 +199,7 @@ export class KbfAuditsV2Client extends VerificationContractClient {
   submitModelAudit(signer: AbstractSigner, input: KbfV2SubmitInput): Promise<VerificationWriteResult> {
     return this.write(signer, 'submitModelAudit', ...this.submitArgs(input));
   }
-  /** Owner only: moves the module to another auditor roster on the same emissions gate; open reports stop counting. */
+  /** Owner only: moves the module to another auditor registry on the same emissions gate; open reports stop counting. */
   setAuditorRegistry(signer: AbstractSigner, newRegistry: string): Promise<VerificationWriteResult> {
     return this.write(signer, 'setAuditorRegistry', newRegistry);
   }

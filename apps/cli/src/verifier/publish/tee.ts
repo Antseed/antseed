@@ -78,7 +78,7 @@ export async function submitTeeAttestation(input: {
       tee.currentRound(agentId),
       suite.agentOwner(agentId),
       payoutOf(suite, epoch, self),
-      suite.roster.canActAt(self, epoch, AUDITOR_ROLE.TEE_ATTESTATION),
+      suite.auditorRegistry.canActAt(self, epoch, AUDITOR_ROLE.TEE_ATTESTATION),
       tee.latestAttestation(agentId),
     ])
     const unexpired = latest.level !== TEE_LEVEL.NONE && epoch < latest.validUntilEpoch

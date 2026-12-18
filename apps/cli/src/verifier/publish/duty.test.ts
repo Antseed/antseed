@@ -63,8 +63,8 @@ test('an auditor that can no longer act leaves the order, and the turns after it
 test('the duty roster is the auditors with the KBF role, sorted, and says who can act now', async () => {
   const asked: number[] = []
   const suite = {
-    roster: {
-      rosterAt: async (_epoch: bigint, role: number) => { asked.push(role); return [C, A, B] },
+    auditorRegistry: {
+      auditorsAt: async (_epoch: bigint, role: number) => { asked.push(role); return [C, A, B] },
       canActAt: async (auditor: string) => auditor !== B,
     },
   } as unknown as Parameters<typeof readPaidRoster>[0]

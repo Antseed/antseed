@@ -46,8 +46,8 @@ function chainOf(overrides: Partial<Chain> = {}): { chain: Chain; suite: Verific
     addresses: { kbfAuditsV2: '0x' + '0a'.repeat(20) },
     registry: { currentEpoch: async () => EPOCH, latestBlockNumber: async () => 100n },
     firstBlockAtOrAfter: async () => 5n,
-    roster: {
-      rosterAt: async () => AUDITORS.filter((auditor) => !chain.removed.has(auditor)),
+    auditorRegistry: {
+      auditorsAt: async () => AUDITORS.filter((auditor) => !chain.removed.has(auditor)),
       canActAt: async (auditor: string) => !chain.removed.has(getAddress(auditor)),
       payoutOfAt: async (auditor: string) => chain.payouts.get(getAddress(auditor)) ?? auditor,
     },

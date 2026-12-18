@@ -12,7 +12,7 @@ import type { PeerInfo } from '../src/types/peer.js';
 
 const address = (byte: string) => '0x' + byte.repeat(20);
 const ADDRESSES: VerificationV2Addresses = {
-  auditorRoster: address('a1'),
+  auditorRegistry: address('a1'),
   verificationRegistry: address('a2'),
   verificationRewards: address('a3'),
   kbfAuditsV2: address('a4'),

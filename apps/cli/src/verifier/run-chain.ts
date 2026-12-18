@@ -9,7 +9,7 @@ import type { RecordedStatus } from './submission-delta.js'
  * What `verifier run` and `verifier submit` read from the V2 contracts, in the shape their readers take
  * (`pending-confirmations.ts`, `audit-handover.ts`, `same-check.ts`, `diff-hold.ts`).
  *
- * The auditor roster applies a role change at once and in every epoch: a removed auditor is no longer listed, so it is
+ * The auditor registry applies a role change at once and in every epoch: a removed auditor is no longer listed, so it is
  * found among the keys that reported this epoch (`v2RevokedAuditors`). Payout addresses are kept per epoch.
  */
 
@@ -46,18 +46,18 @@ async function firstBlock(suite: VerificationV2Suite, timestamp: number, floor =
 }
 
 /** Auditors holding `role` that can act now, sorted. */
-export async function v2RoleRoster(suite: Pick<VerificationV2Suite, 'roster'>, epoch: bigint, role: number): Promise<string[]> {
-  return sortRoster(await suite.roster.rosterAt(epoch, role))
+export async function v2RoleRoster(suite: Pick<VerificationV2Suite, 'auditorRegistry'>, epoch: bigint, role: number): Promise<string[]> {
+  return sortRoster(await suite.auditorRegistry.auditorsAt(epoch, role))
 }
 
 /** Each auditor's payout address at `epoch`, by checksummed auditor address. */
-export async function v2Payouts(suite: Pick<VerificationV2Suite, 'roster'>, epoch: bigint, auditors: readonly string[]): Promise<Map<string, string>> {
+export async function v2Payouts(suite: Pick<VerificationV2Suite, 'auditorRegistry'>, epoch: bigint, auditors: readonly string[]): Promise<Map<string, string>> {
   return new Map(await Promise.all(auditors.map(async (auditor) => [getAddress(auditor), await payoutOf(suite, epoch, auditor)] as const)))
 }
 
 /** `auditor`'s payout address at `epoch`; an auditor without one is its own. */
-export async function payoutOf(suite: Pick<VerificationV2Suite, 'roster'>, epoch: bigint, auditor: string): Promise<string> {
-  const payout = await suite.roster.payoutOfAt(auditor, epoch)
+export async function payoutOf(suite: Pick<VerificationV2Suite, 'auditorRegistry'>, epoch: bigint, auditor: string): Promise<string> {
+  const payout = await suite.auditorRegistry.payoutOfAt(auditor, epoch)
   return getAddress(payout === ZeroAddress ? auditor : payout)
 }
 
@@ -101,13 +101,13 @@ export async function v2Roster(suite: VerificationV2Suite, epoch: bigint): Promi
 }
 
 /** Those of `auditors` (the keys that reported this epoch) that no longer hold ROLE_KBF: no work is given to them. */
-export async function v2RevokedAuditors(suite: Pick<VerificationV2Suite, 'roster'>, epoch: bigint, auditors: readonly string[]): Promise<Set<string>> {
+export async function v2RevokedAuditors(suite: Pick<VerificationV2Suite, 'auditorRegistry'>, epoch: bigint, auditors: readonly string[]): Promise<Set<string>> {
   const keys = sortRoster(auditors)
-  const active = await Promise.all(keys.map((auditor) => suite.roster.canActAt(auditor, epoch, AUDITOR_ROLE.KBF)))
+  const active = await Promise.all(keys.map((auditor) => suite.auditorRegistry.canActAt(auditor, epoch, AUDITOR_ROLE.KBF)))
   return new Set(keys.filter((_, index) => !active[index]))
 }
 
 /** Whether `auditor` can still act this epoch: `verifier run`'s approval gate. */
-export async function v2CanAct(suite: Pick<VerificationV2Suite, 'roster'>, auditor: string, epoch: bigint): Promise<boolean> {
-  return suite.roster.canActAt(auditor, epoch, AUDITOR_ROLE.KBF)
+export async function v2CanAct(suite: Pick<VerificationV2Suite, 'auditorRegistry'>, auditor: string, epoch: bigint): Promise<boolean> {
+  return suite.auditorRegistry.canActAt(auditor, epoch, AUDITOR_ROLE.KBF)
 }

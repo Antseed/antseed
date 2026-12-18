@@ -5,23 +5,18 @@ import { VerificationContractClient, big, type VerificationContractClientConfig,
  * `AntseedVerificationRegistry`: the module slots and what they add up to per agent. The live settlement
  * multipliers (`agentMultipliers`) come from every enabled module's live effect within its slot's guardrails,
  * from the moment a verdict lands. The registry is also the points modifier that applies them to settlements,
- * once its owner turns `policyActive` on. It owns the audit window (`isAuditWindowOpen`: the epoch itself plus
- * `graceSeconds` of the next); `claimableAt` turns true once an epoch's window has closed, so its verdicts are final.
+ * once its owner turns `policyActive` on. Modules audit only `currentEpoch()`: an epoch closes the second the next
+ * one starts.
  */
 export const VERIFICATION_REGISTRY_ABI = [
   'function agentMultipliers(uint256 agentId) view returns (uint16 sellerBps, uint16 buyerBps, bool anyFault)',
   'function BPS() view returns (uint256)',
-  'function claimableAt(uint256 epoch) view returns (bool)',
   'function currentEpoch() view returns (uint256)',
   'function emissionsGate() view returns (address)',
   'function enabledSlotsMask() view returns (uint16)',
   'function epochDuration() view returns (uint256)',
   'function epochStartTime(uint256 epoch) view returns (uint256)',
-  'function finalizedEpochBound() view returns (uint256)',
   'function genesis() view returns (uint256)',
-  'function graceSeconds() view returns (uint32)',
-  'function highestFinalizedEpochPlusOne() view returns (uint256)',
-  'function isAuditWindowOpen(uint256 auditedEpoch) view returns (bool)',
   'function MAX_GOOD_BONUS_BPS() view returns (uint16)',
   'function MAX_MODULE_CALL_GAS() view returns (uint32)',
   'function MAX_MODULES() view returns (uint8)',
@@ -36,8 +31,6 @@ export const VERIFICATION_REGISTRY_ABI = [
   'function sellerPools() view returns (address)',
   'function setPolicyActive(bool active)',
   'function settlementMultipliers(uint256 agentId) view returns (uint16, uint16)',
-  'event FinalizedEpochFloorSet(uint256 highestFinalizedEpochPlusOne)',
-  'event GraceSecondsSet(uint32 graceSeconds)',
   'event MaxTotalBonusBpsSet(uint16 maxTotalBonusBps)',
   'event ModuleCallGasLimitSet(uint32 gasLimit)',
   'event ModuleConfigured(uint8 indexed slotIdx, address indexed module, (address module, bool enabled, uint16 minSellerCapBps, uint16 minBuyerCapBps, uint16 maxSellerBonusBps, uint16 maxBuyerBonusBps, bool canRevokeBonuses) slot)',
@@ -83,16 +76,6 @@ export class VerificationRegistryClient extends VerificationContractClient {
   async epochStartTime(epoch: number | bigint): Promise<bigint> { return this.readOne<bigint>('epochStartTime', big(epoch)); }
   async emissionsGate(): Promise<string> { return getAddress(await this.readOne<string>('emissionsGate')); }
   async sellerPools(): Promise<string> { return getAddress(await this.readOne<string>('sellerPools')); }
-
-  async graceSeconds(): Promise<number> { return Number(await this.readOne('graceSeconds')); }
-  /** Whether a module may still record results for `auditedEpoch` (the epoch, plus the grace of the next). */
-  async isAuditWindowOpen(auditedEpoch: number | bigint): Promise<boolean> {
-    return Boolean(await this.readOne('isAuditWindowOpen', big(auditedEpoch)));
-  }
-  /** Whether `epoch`'s audit window has closed, so no module records anything about it any more. */
-  async claimableAt(epoch: number | bigint): Promise<boolean> { return Boolean(await this.readOne('claimableAt', big(epoch))); }
-  /** The first epoch that is not final: `claimableAt` holds for every epoch below it. */
-  async finalizedEpochBound(): Promise<bigint> { return this.readOne<bigint>('finalizedEpochBound'); }
 
   /** Whether the multipliers apply to settlements; while false (shadow mode) points pass unchanged. */
   async policyActive(): Promise<boolean> { return Boolean(await this.readOne('policyActive')); }

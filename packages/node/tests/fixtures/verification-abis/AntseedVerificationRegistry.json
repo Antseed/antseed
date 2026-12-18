@@ -138,25 +138,6 @@
     },
     {
       "type": "function",
-      "name": "claimableAt",
-      "inputs": [
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "",
-          "type": "bool",
-          "internalType": "bool"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
       "name": "currentEpoch",
       "inputs": [],
       "outputs": [
@@ -228,19 +209,6 @@
     },
     {
       "type": "function",
-      "name": "finalizedEpochBound",
-      "inputs": [],
-      "outputs": [
-        {
-          "name": "",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
       "name": "genesis",
       "inputs": [],
       "outputs": [
@@ -248,51 +216,6 @@
           "name": "",
           "type": "uint256",
           "internalType": "uint256"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
-      "name": "graceSeconds",
-      "inputs": [],
-      "outputs": [
-        {
-          "name": "",
-          "type": "uint32",
-          "internalType": "uint32"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
-      "name": "highestFinalizedEpochPlusOne",
-      "inputs": [],
-      "outputs": [
-        {
-          "name": "",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
-      "name": "isAuditWindowOpen",
-      "inputs": [
-        {
-          "name": "auditedEpoch",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "",
-          "type": "bool",
-          "internalType": "bool"
         }
       ],
       "stateMutability": "view"
@@ -516,19 +439,6 @@
     },
     {
       "type": "function",
-      "name": "setGraceSeconds",
-      "inputs": [
-        {
-          "name": "seconds_",
-          "type": "uint32",
-          "internalType": "uint32"
-        }
-      ],
-      "outputs": [],
-      "stateMutability": "nonpayable"
-    },
-    {
-      "type": "function",
       "name": "setMaxTotalBonusBps",
       "inputs": [
         {
@@ -675,32 +585,6 @@
       ],
       "outputs": [],
       "stateMutability": "nonpayable"
-    },
-    {
-      "type": "event",
-      "name": "FinalizedEpochFloorSet",
-      "inputs": [
-        {
-          "name": "highestFinalizedEpochPlusOne",
-          "type": "uint256",
-          "indexed": false,
-          "internalType": "uint256"
-        }
-      ],
-      "anonymous": false
-    },
-    {
-      "type": "event",
-      "name": "GraceSecondsSet",
-      "inputs": [
-        {
-          "name": "graceSeconds",
-          "type": "uint32",
-          "indexed": false,
-          "internalType": "uint32"
-        }
-      ],
-      "anonymous": false
     },
     {
       "type": "event",

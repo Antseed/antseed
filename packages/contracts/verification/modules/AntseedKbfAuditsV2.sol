@@ -43,11 +43,11 @@ library ModelCheckCodes {
 ///         when the reports that confirmed the first check named it too. SAME and UNDETERMINED are
 ///         recorded once `requiredReports[verdict]` reporters report them (defaults: SAME 1, DIFF 2,
 ///         UNDETERMINED 2, so no single auditor replaces a live SAME with an inconclusive verdict).
-///         Replacing a live DIFF requires `diffReplacementReports` (default 2) `SAME` reports: an
-///         `UNDETERMINED` never clears a live `DIFF`. A repeated report adds no support, so it records
+///         Replacing a live DIFF requires `diffReplacementReports` (default 1, as in V1) `SAME`
+///         reports: an `UNDETERMINED` never clears a live `DIFF`. A repeated report adds no support, so it records
 ///         again only when one report is enough. A round moves whenever the service's DIFF or
 ///         UNDETERMINED state moves, the owner clears the service, any auditor loses a role
-///         (`revocationNonce`) or the owner swaps the auditor roster. SAME and DIFF are counted per
+///         (`revocationNonce`) or the owner swaps the auditor registry. SAME and DIFF are counted per
 ///         expiry epoch, so an agent's status sums only live verdicts.
 ///
 ///         Credits: a submission covering at least one staked agent (`poolWeightAtEpoch != 0`) earns
@@ -56,11 +56,12 @@ library ModelCheckCodes {
 ///         for at most `maxCreditsPerModelPerEpoch` credited audits per payout, model and epoch
 ///         (default 1). A rewards contract that refuses never blocks a verdict.
 ///
-///         Effects: live DIFFs flag a fault (cancelling KBF's own SAME bonus, and other modules' bonuses
-///         when the registry slot enables `canRevokeBonuses`) and cut the seller by
-///         `diff^2 * penaltyBpsPerDiffSq`, at most 10,000 bps; buyers take `buyerPenaltyShareBps` of the
-///         cut (all of it by default). With no live DIFF, live SAMEs give the seller and buyers
-///         `min(same * bonusBpsPerSame, maxBonusBps)`. UNDETERMINED gives no bonus and no cut.
+///         Effects: live SAMEs give the seller and buyers `min(same * bonusBpsPerSame, maxBonusBps)`.
+///         Live DIFFs cut the seller by `diff^2 * penaltyBpsPerDiffSq`, at most 10,000 bps; buyers take
+///         `buyerPenaltyShareBps` of the cut (all of it by default). Both apply together, and live
+///         DIFFs also set `FLAG_FAULT`, which revokes every module's bonuses (KBF's own SAME bonus
+///         included) only when the registry slot enables `canRevokeBonuses`. UNDETERMINED gives no
+///         bonus and no cut.
 contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     uint256 public constant MAX_RESULTS_PER_AUDIT = 256;
     uint256 public constant MAX_EVIDENCE_URI_BYTES = 256;
@@ -117,7 +118,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
 
     // ── reports ──
     mapping(ModelVerdict verdict => uint8 reports) public requiredReports;
-    uint8 public diffReplacementReports = 2;
+    uint8 public diffReplacementReports = 1;
     uint8 public validityEpochs = 2;
 
     // ── credits ──
@@ -361,19 +362,28 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     // ═══════════════════════════════════════════════════════════════════
 
     /// @inheritdoc IVerificationModule
+    /// @dev Live SAMEs and live DIFFs apply together: the SAME bonus and the DIFF cap, with
+    ///      `FLAG_FAULT` set whenever a DIFF is live. The registry honours the flag only when KBF's
+    ///      slot has `canRevokeBonuses`, and then it revokes every module's bonus, KBF's own included.
     function liveEffect(uint256 agentId) external view override returns (Effect memory) {
         uint256 last = _lastModelExpiry[agentId];
         if (last == 0) return VerificationEffects.neutral();
         uint256 epoch = currentEpoch();
         if (last <= epoch) return VerificationEffects.neutral();
         (uint32 same, uint32 diff) = _modelCountsAt(agentId, epoch);
-        if (diff != 0) return _penaltyEffect(uint256(diff) * diff * penaltyBpsPerDiffSq);
-        if (same == 0) return VerificationEffects.neutral();
+        if (same == 0 && diff == 0) return VerificationEffects.neutral();
         uint256 bonus = uint256(same) * bonusBpsPerSame;
         uint256 maxBonus = maxBonusBps;
         if (bonus > maxBonus) bonus = maxBonus;
-        if (bonus == 0) return VerificationEffects.neutral();
-        return VerificationEffects.symmetricBonus(uint16(bonus));
+        if (diff == 0) {
+            if (bonus == 0) return VerificationEffects.neutral();
+            return VerificationEffects.symmetricBonus(uint16(bonus));
+        }
+        uint256 penalty = uint256(diff) * diff * penaltyBpsPerDiffSq;
+        if (penalty > BPS) penalty = BPS;
+        uint16 cap = uint16(BPS - penalty);
+        uint16 buyerCap = uint16(BPS - (penalty * buyerPenaltyShareBps) / BPS);
+        return Effect(cap, buyerCap, uint16(bonus), uint16(bonus), VerificationEffects.FLAG_FAULT);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -395,7 +405,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
 
     /// @notice The service's report round: only reports made in it count. It moves when the
     ///         service's DIFF or UNDETERMINED state moves, when the owner clears it, when any auditor
-    ///         loses a role and when the owner swaps the auditor roster. It only ever grows.
+    ///         loses a role and when the owner swaps the auditor registry. It only ever grows.
     function reportRound(uint256 agentId, bytes32 serviceHash) external view returns (uint256) {
         return _round(agentId, serviceHash, _auditorRoundNonce());
     }
@@ -630,13 +640,6 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         ExpiryCounts storage counts = _expiryCounts[agentId][validUntilEpoch];
         if (verdict == ModelVerdict.SAME) counts.same += 1;
         else counts.diff += 1;
-    }
-
-    function _penaltyEffect(uint256 penalty) private view returns (Effect memory) {
-        if (penalty > BPS) penalty = BPS;
-        uint16 cap = uint16(BPS - penalty);
-        uint16 buyerCap = uint16(BPS - (penalty * buyerPenaltyShareBps) / BPS);
-        return VerificationEffects.fault(cap, buyerCap, 0);
     }
 
     function _resetService(uint256 agentId, bytes32 serviceHash, ModelServiceStatus storage service, uint256 epoch)

@@ -9,7 +9,7 @@ import { ERC1967Proxy } from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy
 import { IERC8004Registry } from "../../../interfaces/IERC8004Registry.sol";
 import { IVerificationModule, VerificationEffects } from "../../../interfaces/IVerificationModule.sol";
 import { AntseedVerificationRegistry } from "../../../verification/AntseedVerificationRegistry.sol";
-import { AntseedAuditorRoster } from "../../../verification/AntseedAuditorRoster.sol";
+import { AntseedAuditorRegistry } from "../../../verification/AntseedAuditorRegistry.sol";
 import { AntseedTeeAttestationAudits } from "../../../verification/modules/AntseedTeeAttestationAudits.sol";
 import { AntseedVerificationModuleBase } from "../../../verification/base/AntseedVerificationModuleBase.sol";
 import { VerificationLib } from "../../../verification/lib/VerificationLib.sol";
@@ -307,10 +307,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
     function test_payoutChangeAppliesFromTheNextEpoch() public {
         address cold = address(0x0FE7);
         registry.setAuditorPayout(auditors[0], cold);
-        vm.prank(auditors[1]);
-        registry.proposeAuditorPayout(auditors[1], cold);
-        vm.prank(cold);
-        registry.acceptAuditorPayout(auditors[1]);
+        registry.setAuditorPayout(auditors[1], cold);
         registry.setAuditorPayout(auditors[3], sellerOwner);
 
         _confirm(NODE);
@@ -328,7 +325,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertEq(_bonus(), 2_500);
     }
 
-    /// @dev A roster that pays nobody in particular (0) counts each key as its own reporter.
+    /// @dev An auditor registry that pays nobody in particular (0) counts each key as its own reporter.
     function test_zeroPayoutFallsBackToTheAuditor() public {
         _payoutNow(auditors[0], address(0));
         _payoutNow(auditors[1], address(0));
@@ -339,19 +336,19 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertEq(_bonus(), 2_500, "two reporters, not one shared zero address");
     }
 
-    // ── roster swap ──────────────────────────────────────────────────
+    // ── auditor registry swap ──────────────────────────────────────────────────
 
-    /// @dev A swap to a fresh roster, whose own `revocationNonce` is 0, still moves the round: a report
-    ///      made under the old roster never completes a quorum under the new one, also when the same
+    /// @dev A swap to a fresh auditor registry, whose own `revocationNonce` is 0, still moves the round: a report
+    ///      made under the old auditor registry never completes a quorum under the new one, also when the same
     ///      auditors hold the role there. The same holds for swapping back.
-    function test_rosterSwapDropsPendingReportsAndOnlyRaisesTheRound() public {
+    function test_auditorRegistrySwapDropsPendingReportsAndOnlyRaisesTheRound() public {
         registry.setAuditorRoles(auditors[3], 0);
         registry.setAuditorRoles(auditors[3], roleTee);
         uint256 round = tee.currentRound(agentId);
         assertEq(round, 1, "one role was removed");
         _attest(auditors[0], FULL, IMAGE);
 
-        AntseedAuditorRoster next = new AntseedAuditorRoster(address(gate), address(this));
+        AntseedAuditorRegistry next = new AntseedAuditorRegistry(address(gate), address(this));
         address newAuditor = address(0x7EF0);
         next.setAuditorRoles(auditors[0], roleTee);
         next.setAuditorRoles(auditors[1], roleTee);
@@ -359,7 +356,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertEq(next.revocationNonce(), 0);
         tee.setAuditorRegistry(address(next));
         uint256 swapped = tee.currentRound(agentId);
-        assertEq(swapped, round + 1, "past every round of the old roster");
+        assertEq(swapped, round + 1, "past every round of the old auditor registry");
         assertFalse(tee.hasReported(agentId, false, auditors[0]), "the pending report is dropped");
 
         _submitAt(auditors[1], EPOCH, round, AntseedTeeAttestationAudits.StaleRound.selector);
@@ -370,7 +367,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
 
         tee.setAuditorRegistry(address(registry));
         uint256 back = tee.currentRound(agentId);
-        assertEq(back, swapped + 2, "back on the first roster, in a round never used before");
+        assertEq(back, swapped + 2, "back on the first auditor registry, in a round never used before");
         _attest(auditors[2], FULL, IMAGE);
         assertEq(_bonus(), 0, "no report of an earlier round counts");
         _attest(auditors[0], FULL, IMAGE);
@@ -381,10 +378,10 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertEq(_bonus(), 2_500, "a confirmed attestation outlives the swap");
     }
 
-    function test_rosterSwapDropsPendingRevocations() public {
+    function test_auditorRegistrySwapDropsPendingRevocations() public {
         _confirm(FULL);
         _revoke(auditors[2]);
-        AntseedAuditorRoster next = new AntseedAuditorRoster(address(gate), address(this));
+        AntseedAuditorRegistry next = new AntseedAuditorRegistry(address(gate), address(this));
         next.setAuditorRoles(auditors[2], roleTee);
         next.setAuditorRoles(auditors[3], roleTee);
         tee.setAuditorRegistry(address(next));
@@ -1077,7 +1074,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
 
     function test_constructorChecks() public {
         MockVerificationEmissionsGate otherGate = new MockVerificationEmissionsGate();
-        AntseedAuditorRoster otherRegistry = new AntseedAuditorRoster(address(otherGate), address(this));
+        AntseedAuditorRegistry otherRegistry = new AntseedAuditorRegistry(address(otherGate), address(this));
         vm.expectRevert(AntseedVerificationModuleBase.GateMismatch.selector);
         new AntseedTeeAttestationAudits(
             address(otherRegistry), address(verificationRegistry), address(identity), address(this)

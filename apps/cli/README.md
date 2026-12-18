@@ -637,7 +637,7 @@ It works with four contracts:
 
 | Contract | `payments.crypto` key | What it holds |
 | --- | --- | --- |
-| `AntseedAuditorRoster` | `auditorRosterAddress` | The auditors, their roles, payout addresses and public profiles. The owner approves an auditor by giving it the KBF role. |
+| `AntseedAuditorRegistry` | `auditorRegistryAddress` | The auditors, their roles, payout addresses and public profiles. The owner approves an auditor by giving it the KBF role. |
 | `AntseedVerificationRegistry` | `verificationRegistryAddress` | The verification methods in use, and the seller and buyer points multipliers they add up to. |
 | `AntseedVerificationRewards` | `verificationRewardsAddress` | Audit credits and the auditors' share of emissions. |
 | `AntseedKbfAuditsV2` | `kbfAuditsV2Address` | The KBF audits and each seller service's verdict. Auditors submit here. |
@@ -722,7 +722,7 @@ emissions gate, the epoch `AntseedKbfAuditsV2` checks on submit. When no chain
 is reachable it falls back to the UTC-day epoch with a warning; that evidence
 cannot be submitted on-chain. The assignment uses the same epoch: every audited
 model is audited every epoch, split round robin across the auditors that hold the KBF
-role on the auditor roster now. The roster keeps no past epochs, so approving or
+role on the auditor registry now. The auditor registry keeps no past epochs, so approving or
 removing an auditor changes the split at once, also in the current epoch. Auditors are
 sorted by address and models by name, and in epoch `e` model `i` goes to auditor
 `(i + e) mod auditors`. `antseed verifier assignment [--epoch <n>] [--epochs <count>]`
@@ -791,7 +791,8 @@ skipped. A seller service's SAME or DIFF verdict counts
 through the next epoch and then drops out on its own. One report records a SAME;
 a DIFF needs two auditors that flag the same check. An UNDETERMINED needs two
 reports: it clears a SAME and its bonus, but never a DIFF that still counts.
-Replacing a DIFF that still counts takes two SAME reports.
+One SAME report replaces a DIFF that still counts, so the CLI holds a recorded
+DIFF: it sends no SAME or UNDETERMINED for that service in the next epoch.
 
 A DIFF is submitted as found: it is one auditor's report, and the contract
 records it only once a second auditor confirms it with the same check (`antseed
@@ -822,29 +823,30 @@ the epoch's runs, merged in submit order, with the reason for each inconclusive
 or skipped result in the same words as AntScan. `verifier overview [--epoch <n>]
 [--run <ids...>]` rebuilds it.
 
-`verifier rewards --epochs <list>` shows the KBF audit credits and the reward of each
+`verifier rewards --epochs <list>` shows the audit credits and the reward of each
 epoch, whether it is claimable, and the payout address it goes to; the current epoch
-shows 0 until it ends. `--claim` claims what is claimable on
-`AntseedVerificationRewards`. An epoch becomes claimable once it is final and the
-contract's claim delay is over. The reward always goes to the auditor's payout address,
-so the auditor key can claim for a separate wallet. One payout address gets at most the
+shows 0 until it ends. Every verification method credits one shared pool per epoch,
+split by credits. `--claim` claims what is claimable on `AntseedVerificationRewards`,
+one transaction per epoch. An epoch becomes claimable once it has ended and the
+contract's claim delay is over (0 by default, so as soon as the next epoch starts). The reward always goes to the auditor's payout address,
+so the auditor key can claim for a separate wallet (`claimAuditorRewardFor`). One payout address gets at most the
 per-auditor cap (20% by default); the rest of a capped reward goes to the emissions
 reserve in the same claim.
 
-`verifier duties` settles the part of an epoch's budget that no audit earned. Anyone may
+`verifier duties` settles the budget of an epoch in which no audit earned credits. Anyone may
 do it, so the auditors take turns: the CLI sends the transaction only when it is this
 auditor's turn, and `--force` sends it anyway. `verifier watch` runs it at every tick
 that submits. `verifier rewards --epochs <list> --settle` does the same for the listed epochs.
 
-`verifier profile` shows your public auditor profile on the auditor roster;
+`verifier profile` shows your public auditor profile on the auditor registry;
 `--name`, `--icon` and `--url` set it (each flag replaces its field, `""` clears
 it; links must be `https://` or `ipfs://`). It signs like `verifier rewards
---claim`, and only auditors with a role on the roster can set one. `--auditor <address>` shows
+--claim`, and only auditors with a role on the auditor registry can set one. `--auditor <address>` shows
 another auditor's profile.
 
 ### TEE attestations
 
-An auditor with the TEE role on the roster can also report which sellers run in a TEE.
+An auditor with the TEE role on the auditor registry can also report which sellers run in a TEE.
 `AntseedTeeAttestationAudits` confirms a level once two payout addresses report the same
 level and image for the same seller in the same epoch. `FULL_STACK` then adds 25% to the
 points of the seller and its buyers, and `NODE` is recorded without a bonus. A TEE report

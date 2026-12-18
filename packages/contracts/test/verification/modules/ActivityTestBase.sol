@@ -4,13 +4,13 @@ pragma solidity ^0.8.24;
 import { Test } from "forge-std/Test.sol";
 
 import { AntseedVerificationRegistry } from "../../../verification/AntseedVerificationRegistry.sol";
-import { AntseedAuditorRoster } from "../../../verification/AntseedAuditorRoster.sol";
+import { AntseedAuditorRegistry } from "../../../verification/AntseedAuditorRegistry.sol";
 import { AntseedVerificationRewards } from "../../../verification/AntseedVerificationRewards.sol";
 import { MockVerificationEmissionsGate } from "../../mocks/MockVerificationEmissionsGate.sol";
 import { MockVerificationSellerPools } from "../../mocks/MockVerificationSellerPools.sol";
 
 /// @notice Shared wiring for verification tests: a mock gate on a fixed schedule, mock seller pools, the
-///         real auditor roster, verification registry (which is also the points modifier) and rewards, and
+///         real auditor registry, verification registry (which is also the points modifier) and rewards, and
 ///         helpers to move through epochs.
 abstract contract ActivityTestBase is Test {
     uint256 internal constant GENESIS = 1_000_000;
@@ -20,8 +20,8 @@ abstract contract ActivityTestBase is Test {
     MockVerificationEmissionsGate internal gate;
     MockVerificationSellerPools internal pools;
     AntseedVerificationRegistry internal verificationRegistry;
-    /// @dev The auditor roster every module asks.
-    AntseedAuditorRoster internal registry;
+    /// @dev The auditor registry every module asks.
+    AntseedAuditorRegistry internal registry;
     AntseedVerificationRewards internal rewards;
 
     bytes32 internal constant MINTER_ID = keccak256("example-verification-minter");
@@ -30,21 +30,12 @@ abstract contract ActivityTestBase is Test {
         gate = new MockVerificationEmissionsGate();
         gate.setSchedule(GENESIS, EPOCH_DURATION);
         pools = new MockVerificationSellerPools();
-        registry = new AntseedAuditorRoster(address(gate), address(this));
+        registry = new AntseedAuditorRegistry(address(gate), address(this));
         verificationRegistry = new AntseedVerificationRegistry(address(gate), address(pools), address(this));
-        rewards = new AntseedVerificationRewards(address(gate), address(verificationRegistry), MINTER_ID, address(this));
-        _enableGraceEpoch();
+        rewards = new AntseedVerificationRewards(address(gate), MINTER_ID, address(this));
     }
 
-    /// @notice The module suites run with a full grace epoch: audits and credits for epoch `e` land
-    ///         until the end of `e + 1`, the registry finalizes `e` at `e + 2` and rewards hold it
-    ///         back one more epoch. The defaults (no grace, no delay) are tested on their own.
-    function _enableGraceEpoch() internal {
-        verificationRegistry.setGraceSeconds(uint32(EPOCH_DURATION));
-        rewards.setClaimDelayEpochs(1);
-    }
-
-    /// @notice Routes `auditor`'s rewards to `recipient` in every epoch, as a roster that maps
+    /// @notice Routes `auditor`'s rewards to `recipient` in every epoch, as an auditor registry that maps
     ///         several keys of one operator to one recipient would.
     function _payoutNow(address auditor, address recipient) internal {
         vm.mockCall(
@@ -53,16 +44,16 @@ abstract contract ActivityTestBase is Test {
         vm.mockCall(address(registry), abi.encodeCall(registry.payoutOf, (auditor)), abi.encode(recipient));
     }
 
-    /// @notice Gives `auditor` `roleMask` on the roster, at once.
+    /// @notice Gives `auditor` `roleMask` on the auditor registry, at once.
     function _addAuditor(address auditor, uint32 roleMask) internal {
         registry.setAuditorRoles(auditor, roleMask);
     }
 
-    /// @notice Starts `audit`'s rewards in the earliest epoch the rewards contract takes.
-    function _startRewards(address audit) internal {
+    /// @notice Starts the rewards in the earliest epoch the rewards contract takes.
+    function _startRewards() internal {
         uint256 epoch = gate.currentEpoch();
         if (epoch < rewards.firstEpoch()) epoch = rewards.firstEpoch();
-        rewards.setRewardsStartEpoch(audit, uint64(epoch));
+        rewards.setRewardsStartEpoch(uint64(epoch));
     }
 
     /// @notice Moves to `epoch`, `elapsedBps` of the way through it.

@@ -19,7 +19,7 @@ import { verificationOwner } from './m003.mjs';
  * `VERIFICATION_OWNER` at nonce N, put in slot 2 with bonus-only guardrails, and optionally given its first
  * auditors, all in one broadcast.
  *
- * The checkpoint pins N, the owner, the baseline, the requested settings and the roster's revocation nonce at
+ * The checkpoint pins N, the owner, the baseline, the requested settings and the auditor registry's revocation nonce at
  * the first run, so a resumed run always passes the ORIGINAL values to the script.
  */
 export const RELEASE = '006-tee-attestation';
@@ -44,7 +44,7 @@ const SETTINGS_ENV = [
   ['TEE_SLOT_CAN_REVOKE_BONUSES', 'teeSlotCanRevokeBonuses'],
   ['TEE_AUDITORS', 'auditors'],
 ];
-const BASELINE = ['registry', 'identityRegistry', 'auditorRoster', 'verificationRegistry', 'emissionsGate'];
+const BASELINE = ['registry', 'identityRegistry', 'auditorRegistry', 'verificationRegistry', 'emissionsGate'];
 
 function receiptFile(context, simulated = false) {
   // M005's script is also named Deploy.s.sol, so its receipts share this path: the module's create tells them apart.
@@ -93,7 +93,7 @@ function sameSetting(asked, recorded) {
 export function validateBaseline(canonical) {
   for (const name of BASELINE) {
     if (!ADDRESS.test(canonical.contracts?.[name]?.address ?? '')) {
-      const hint = name === 'auditorRoster' || name === 'verificationRegistry' ? '; run M005 first' : '';
+      const hint = name === 'auditorRegistry' || name === 'verificationRegistry' ? '; run M005 first' : '';
       throw new Error(`M006 missing ${name}${hint}`);
     }
   }
@@ -101,7 +101,7 @@ export function validateBaseline(canonical) {
 
 /** The constructor arguments, in Solidity order, from the checkpoint or record configuration. */
 export function expectedConstructorArguments(config) {
-  return [config.auditorRoster, config.verificationRegistry, config.identityRegistry, config.owner];
+  return [config.auditorRegistry, config.verificationRegistry, config.identityRegistry, config.owner];
 }
 
 export function recordErrors(record) {
@@ -137,7 +137,7 @@ async function collectReceipts(context, checkpoint) {
   // So is a file with any other create, as M005's: M006 deploys one contract, and M005's owner calls share its targets.
   if (parsed.transactions.some((transaction) => transaction.to === null && transaction.hash !== created?.transactionHash)) return checkpoint;
   // The module's create and the owner's calls that wire it: its slot and its auditors' roles.
-  const wiringTargets = [checkpoint.verificationRegistry, checkpoint.auditorRoster];
+  const wiringTargets = [checkpoint.verificationRegistry, checkpoint.auditorRegistry];
   const transactions = parsed.transactions.filter((transaction) => sameAddress(transaction.from, checkpoint.owner)
     && (transaction.hash === created?.transactionHash || wiringTargets.some((address) => sameAddress(transaction.to, address))));
   if (!transactions.length) return checkpoint;
@@ -152,14 +152,14 @@ async function collectReceipts(context, checkpoint) {
 
 /**
  * What the module must read back. Once `recorded`, only what can never change: the owner may since have
- * handed it over or moved it to another auditor roster or verification registry.
+ * handed it over or moved it to another auditor registry or verification registry.
  */
 export function wiringReads(checkpoint, { recorded = false } = {}) {
   return {
     'emissionsGate()(address)': checkpoint.emissionsGate,
     'identityRegistry()(address)': checkpoint.identityRegistry,
     ...(recorded ? {} : {
-      'auditorRegistry()(address)': checkpoint.auditorRoster,
+      'auditorRegistry()(address)': checkpoint.auditorRegistry,
       'verificationRegistry()(address)': checkpoint.verificationRegistry,
       'owner()(address)': checkpoint.owner,
       'pendingOwner()(address)': ZERO,
@@ -179,8 +179,8 @@ async function checkDeployed(context, address, reads) {
   }
 }
 
-function readRevocationNonce(rpcUrl, roster, read = call) {
-  return Number(firstValue(read(rpcUrl, roster, 'revocationNonce()(uint256)').trim()));
+function readRevocationNonce(rpcUrl, auditorRegistry, read = call) {
+  return Number(firstValue(read(rpcUrl, auditorRegistry, 'revocationNonce()(uint256)').trim()));
 }
 
 /** The slot as `(module, enabled, minSellerCap, minBuyerCap, maxSellerBonus, maxBuyerBonus, canRevokeBonuses)`. */
@@ -198,7 +198,7 @@ function readSlot(rpcUrl, registry, read = call) {
 
 /**
  * Whether the module holds slot 2 and every requested auditor has the TEE role. An empty slot or a missing
- * role keeps the deployment `'ready'`, so an interrupted broadcast resumes; once the roster revoked anybody
+ * role keeps the deployment `'ready'`, so an interrupted broadcast resumes; once the auditor registry revoked anybody
  * since the first run, roles are the owner's. A slot that holds another module, or that could cut points,
  * stops the run: no resume may record it. Only asked until the release is in history (`observe`).
  */
@@ -210,10 +210,10 @@ export function wired(rpcUrl, checkpoint, read = call) {
     throw new Error(`M006 slot ${TEE_SLOT} is not bonus-only`);
   }
   const auditors = checkpoint.auditors ?? [];
-  const roster = checkpoint.auditorRoster;
-  if (auditors.length === 0 || readRevocationNonce(rpcUrl, roster, read) !== checkpoint.bootstrapRevocationNonce) return true;
-  const role = numberValue(read(rpcUrl, roster, 'ROLE_TEE_ATTESTATION()(uint32)'));
-  return auditors.every((auditor) => (numberValue(read(rpcUrl, roster, 'roles(address)(uint32)', [auditor])) & role) === role);
+  const auditorRegistry = checkpoint.auditorRegistry;
+  if (auditors.length === 0 || readRevocationNonce(rpcUrl, auditorRegistry, read) !== checkpoint.bootstrapRevocationNonce) return true;
+  const role = numberValue(read(rpcUrl, auditorRegistry, 'ROLE_TEE_ATTESTATION()(uint32)'));
+  return auditors.every((auditor) => (numberValue(read(rpcUrl, auditorRegistry, 'roles(address)(uint32)', [auditor])) & role) === role);
 }
 
 /**
@@ -250,8 +250,8 @@ async function firstCheckpoint(context) {
   if (!sameAddress(call(rpcUrl, expected.verificationRegistry, 'owner()(address)'), owner)) {
     throw new Error('M006 VERIFICATION_OWNER does not own the verification registry');
   }
-  if (settings.auditors && !sameAddress(call(rpcUrl, expected.auditorRoster, 'owner()(address)'), owner)) {
-    throw new Error('M006 VERIFICATION_OWNER does not own the auditor roster');
+  if (settings.auditors && !sameAddress(call(rpcUrl, expected.auditorRegistry, 'owner()(address)'), owner)) {
+    throw new Error('M006 VERIFICATION_OWNER does not own the auditor registry');
   }
   const { module } = readSlot(rpcUrl, expected.verificationRegistry);
   if (!sameAddress(module, ZERO)) throw new Error(`M006 slot ${TEE_SLOT} already holds a module (${module})`);
@@ -259,7 +259,7 @@ async function firstCheckpoint(context) {
   const deploymentNonce = numberValue(cast(rpcUrl, ['nonce', owner, '--block', 'pending']));
   return {
     ...expected, owner, deploymentNonce, [ADDRESS_FIELD]: predictAddress(rpcUrl, owner, deploymentNonce),
-    ...settings, bootstrapRevocationNonce: readRevocationNonce(rpcUrl, expected.auditorRoster),
+    ...settings, bootstrapRevocationNonce: readRevocationNonce(rpcUrl, expected.auditorRegistry),
     sourceCommit: sourceCommit(), contracts: {}, transactions: [],
   };
 }
@@ -271,7 +271,7 @@ async function observe(context) {
     || !sameAddress(call(rpcUrl, expected.registry, 'identityRegistry()(address)'), expected.identityRegistry)) {
     throw new Error('M006 registry or identity registry mismatch');
   }
-  for (const name of ['auditorRoster', 'verificationRegistry']) {
+  for (const name of ['auditorRegistry', 'verificationRegistry']) {
     if (!hasCode(rpcUrl, expected[name]) || !sameAddress(call(rpcUrl, expected[name], 'emissionsGate()(address)'), expected.emissionsGate)) {
       throw new Error(`M006 ${name} mismatch`);
     }
@@ -352,7 +352,7 @@ const deployPhase = {
           before: context.canonical.contracts[CONTRACT_KEY]?.address ?? 'not deployed', after: checkpoint[ADDRESS_FIELD],
         },
         'verificationRegistry.slots': { before: `slot ${TEE_SLOT} empty`, after: `TEE attestation in slot ${TEE_SLOT}, bonus-only (an empty slot only)` },
-        'auditorRoster.roles': {
+        'auditorRegistry.roles': {
           before: 'unchanged',
           after: checkpoint.auditors?.length ? `ROLE_TEE_ATTESTATION added for ${checkpoint.auditors.join(', ')}` : 'unchanged',
         },
@@ -401,7 +401,7 @@ export const migration = {
     const env = {
       ...process.env, ...extra, EXPECTED_CHAIN_ID: String(context.canonical.chainId),
       ANTSEED_REGISTRY: checkpoint.registry, EXPECTED_IDENTITY_REGISTRY: checkpoint.identityRegistry,
-      AUDITOR_ROSTER: checkpoint.auditorRoster, VERIFICATION_REGISTRY: checkpoint.verificationRegistry,
+      AUDITOR_REGISTRY: checkpoint.auditorRegistry, VERIFICATION_REGISTRY: checkpoint.verificationRegistry,
       VERIFICATION_OWNER: signers.verificationOwner,
       TEE_DEPLOYMENT_NONCE: String(checkpoint.deploymentNonce),
       TEE_BOOTSTRAP_REVOCATION_NONCE: String(checkpoint.bootstrapRevocationNonce),

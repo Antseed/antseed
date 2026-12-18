@@ -97,14 +97,14 @@ export async function teeModuleStatus(suite: VerificationV2Suite, auditor: strin
   const { tee } = suite
   if (!tee) return ['TEE attestation audits: not configured']
   const epoch = await suite.registry.currentEpoch()
-  const [canAct, roster, quorum, validity, node, fullStack, { slotPlusOne, slot }] = await Promise.all([
-    suite.roster.canActAt(auditor, epoch, AUDITOR_ROLE.TEE_ATTESTATION), suite.roster.rosterAt(epoch, AUDITOR_ROLE.TEE_ATTESTATION),
+  const [canAct, teeAuditors, quorum, validity, node, fullStack, { slotPlusOne, slot }] = await Promise.all([
+    suite.auditorRegistry.canActAt(auditor, epoch, AUDITOR_ROLE.TEE_ATTESTATION), suite.auditorRegistry.auditorsAt(epoch, AUDITOR_ROLE.TEE_ATTESTATION),
     tee.quorum(), tee.validityEpochs(), tee.nodeSellerBonusBps(), tee.fullStackSellerBonusBps(), readSlot(suite, tee.contractAddress),
   ])
   return [
     `TEE attestation audits ${tee.contractAddress}: reports needed ${quorum}; an attestation holds ${validity} epoch(s); seller and buyer bonus NODE ${percent(node)}, FULL_STACK ${percent(fullStack)}`,
     slotLine('TEE', slotPlusOne, slot),
-    `  ${roster.length} auditor(s) with the TEE role in epoch ${epoch}; ${auditor} ${canAct ? 'holds' : 'does not hold'} it`,
+    `  ${teeAuditors.length} auditor(s) with the TEE role in epoch ${epoch}; ${auditor} ${canAct ? 'holds' : 'does not hold'} it`,
   ]
 }
 
@@ -143,25 +143,27 @@ export async function verificationStatus(suite: VerificationV2Suite, auditor: st
   const audit = suite.addresses.kbfAuditsV2
   const epoch = await suite.registry.currentEpoch()
   const [
-    roles, payout, listed, kbfRoster, nonce,
-    grace, policyActive, { slotPlusOne, slot },
-    claimDelay, firstEpoch, share, config,
+    roles, payout, listed, kbfAuditors, nonce,
+    policyActive, { slotPlusOne, slot },
+    claimDelay, firstEpoch, rewardsStart, kbfIsAudit, shareCap, maxCredits,
     same, diff, undetermined, replacement, validity,
   ] = await Promise.all([
-    suite.roster.roles(auditor), payoutOf(suite, epoch, auditor), suite.roster.auditorCount(),
-    suite.roster.rosterAt(epoch, AUDITOR_ROLE.KBF), suite.roster.revocationNonce(),
-    suite.registry.graceSeconds(), suite.registry.policyActive(), readSlot(suite, audit),
-    suite.rewards.claimDelayEpochs(), suite.rewards.firstEpoch(), suite.rewards.auditShareBpsAt(audit, epoch), suite.rewards.auditConfig(audit),
+    suite.auditorRegistry.roles(auditor), payoutOf(suite, epoch, auditor), suite.auditorRegistry.auditorCount(),
+    suite.auditorRegistry.auditorsAt(epoch, AUDITOR_ROLE.KBF), suite.auditorRegistry.revocationNonce(),
+    suite.registry.policyActive(), readSlot(suite, audit),
+    suite.rewards.claimDelayEpochs(), suite.rewards.firstEpoch(), suite.rewards.rewardsStartEpoch(), suite.rewards.isAudit(audit),
+    suite.rewards.maxAuditorShareBpsAt(epoch), suite.rewards.maxCreditsPerAuditorPerEpoch(),
     suite.kbf.requiredReports(VERIFIER_VERDICT.SAME), suite.kbf.requiredReports(VERIFIER_VERDICT.DIFF),
     suite.kbf.requiredReports(VERIFIER_VERDICT.UNDETERMINED), suite.kbf.diffReplacementReports(), suite.kbf.validityEpochs(),
   ])
   return [
     `Auditor: ${auditor} (${(roles & AUDITOR_ROLE.KBF) !== 0 ? 'holds' : 'does not hold'} the KBF role; payout ${payout})`,
-    `Roster ${suite.addresses.auditorRoster}: ${listed} auditor(s), ${kbfRoster.length} with the KBF role; revocation nonce ${nonce}`,
-    `Registry ${suite.addresses.verificationRegistry}: epoch ${epoch}; grace ${grace}s; multipliers ${policyActive ? 'active' : 'not applied (policy inactive)'}`,
+    `Auditor registry ${suite.addresses.auditorRegistry}: ${listed} auditor(s), ${kbfAuditors.length} with the KBF role; revocation nonce ${nonce}`,
+    `Registry ${suite.addresses.verificationRegistry}: epoch ${epoch}; multipliers ${policyActive ? 'active' : 'not applied (policy inactive)'}`,
     slotLine('KBF', slotPlusOne, slot),
-    `Rewards ${suite.addresses.verificationRewards}: claimable ${claimDelay} epoch(s) after an epoch is final; first epoch ${firstEpoch}; KBF share ${percent(share)}, `
-      + (config.rewardsStartEpoch === VERIFICATION_REWARDS_OFF ? 'rewards off' : `paid from epoch ${config.rewardsStartEpoch}`),
+    `Rewards ${suite.addresses.verificationRewards}: one pool per epoch shared by every audit's credits; claimable ${claimDelay} epoch(s) after an epoch ends; `
+      + `first epoch ${firstEpoch}; ${rewardsStart === VERIFICATION_REWARDS_OFF ? 'rewards off' : `paid from epoch ${rewardsStart}`}; `
+      + `KBF ${kbfIsAudit ? 'credits the pool' : 'stopped'}; per auditor at most ${percent(shareCap)} of an epoch and ${maxCredits} credits`,
     `KBF audits ${audit}: reports needed SAME ${same}, DIFF ${diff} per check, UNDETERMINED ${undetermined}, to replace a DIFF ${replacement}; a verdict holds ${validity} epoch(s)`,
     ...describeModelChecks().map((line) => `  ${line}`),
     ...await teeModuleStatus(suite, auditor),

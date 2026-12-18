@@ -215,10 +215,11 @@ contract DeployLocalFull is Script {
      *            any other registered policy that answers `results()`, as only V1 does), the V2 verification
      *            registry is registered as the modifier and switched on, so the two are never active
      *            together, even when the V1 address is not given.
-     *         Idempotent and resumable: steps already in place are skipped. The verification registry and the
-     *         KBF module (its slot 0) are read from the rewards contract.
+     *         Idempotent and resumable: steps already in place are skipped. The KBF module is read from the
+     *         verification registry's slot 0.
      *
-     * Env: DEPLOYER_PRIVATE_KEY (optional), EMISSIONS_GATE, POINTS_POLICY_REGISTRY, VERIFICATION_REWARDS (V2),
+     * Env: DEPLOYER_PRIVATE_KEY (optional), EMISSIONS_GATE, POINTS_POLICY_REGISTRY, VERIFICATION_REGISTRY (V2),
+     *      VERIFICATION_REWARDS (V2),
      *      VERIFICATION_POINTS_POLICY (V1, optional),
      *      VERIFICATION_V2_MINTER_SHARE (optional, out of the gate's 100,000; default: the V1 minter's share).
      */
@@ -228,6 +229,7 @@ contract DeployLocalFull is Script {
                 deployerKey: vm.envOr("DEPLOYER_PRIVATE_KEY", ANVIL_ACCOUNT_0_KEY),
                 gate: vm.envAddress("EMISSIONS_GATE"),
                 pointsPolicyRegistry: vm.envAddress("POINTS_POLICY_REGISTRY"),
+                verificationRegistry: vm.envAddress("VERIFICATION_REGISTRY"),
                 rewards: vm.envAddress("VERIFICATION_REWARDS"),
                 policyV1: vm.envOr("VERIFICATION_POINTS_POLICY", address(0)),
                 minterShare: vm.envOr("VERIFICATION_V2_MINTER_SHARE", uint256(0))
@@ -242,6 +244,7 @@ contract DeployLocalFull is Script {
         uint256 deployerKey;
         address gate;
         address pointsPolicyRegistry;
+        address verificationRegistry;
         address rewards;
         address policyV1;
         uint256 minterShare;
@@ -255,10 +258,10 @@ contract DeployLocalFull is Script {
         AntseedEmissionsGate gate = AntseedEmissionsGate(w.gate);
         AntseedPointsPolicyRegistry pointsPolicyRegistry = AntseedPointsPolicyRegistry(w.pointsPolicyRegistry);
         AntseedVerificationRewards rewards = AntseedVerificationRewards(w.rewards);
-        AntseedVerificationRegistry verificationRegistry =
-            AntseedVerificationRegistry(address(rewards.verificationRegistry()));
+        AntseedVerificationRegistry verificationRegistry = AntseedVerificationRegistry(w.verificationRegistry);
         address policyV1 = w.policyV1;
         require(address(rewards.emissionsGate()) == address(gate), "V2 rewards on another emissions gate");
+        require(verificationRegistry.emissionsGate() == address(gate), "V2 registry on another emissions gate");
         require(rewards.minterId() == VERIFICATION_V2_MINTER_ID, "V2 rewards deployed for another minter id");
         require(gate.owner() == deployer, "deployer must own the emissions gate");
         require(pointsPolicyRegistry.owner() == deployer, "deployer must own the points policy registry");
@@ -291,13 +294,7 @@ contract DeployLocalFull is Script {
             address kbf = verificationRegistry.moduleSlot(0).module;
             require(kbf != address(0), "no KBF module in slot 0");
             require(rewards.isAudit(kbf), "DeployLocalFull: KBF not allowed on V2 rewards");
-            require(
-                rewards.auditShareBpsAt(kbf, effectiveEpoch) != 0, "DeployLocalFull: KBF has 0 share at effective epoch"
-            );
-            require(
-                rewards.auditConfig(kbf).rewardsStartEpoch <= effectiveEpoch,
-                "KBF rewards must start before the V2 minter share"
-            );
+            require(rewards.rewardsStartEpoch() <= effectiveEpoch, "V2 rewards must start before the V2 minter share");
         }
 
         vm.startBroadcast(key);
@@ -336,12 +333,12 @@ contract DeployLocalFull is Script {
      *         contracts; not part of run(). Deploys the TEE attestation module and puts it in slot 2 with the
      *         same bonus-only guardrails. A slot 2 that already holds a module is left as it is.
      *
-     * Env: DEPLOYER_PRIVATE_KEY (optional), AUDITOR_ROSTER, VERIFICATION_REGISTRY, IDENTITY_REGISTRY.
+     * Env: DEPLOYER_PRIVATE_KEY (optional), AUDITOR_REGISTRY, VERIFICATION_REGISTRY, IDENTITY_REGISTRY.
      */
     function deployTeeAttestation() external returns (AntseedTeeAttestationAudits) {
         return deployTeeAttestationWith(
             vm.envOr("DEPLOYER_PRIVATE_KEY", ANVIL_ACCOUNT_0_KEY),
-            vm.envAddress("AUDITOR_ROSTER"),
+            vm.envAddress("AUDITOR_REGISTRY"),
             vm.envAddress("VERIFICATION_REGISTRY"),
             vm.envAddress("IDENTITY_REGISTRY")
         );
@@ -350,7 +347,7 @@ contract DeployLocalFull is Script {
     /// @notice `deployTeeAttestation()` with its settings passed in.
     function deployTeeAttestationWith(
         uint256 deployerKey,
-        address auditorRoster,
+        address auditorRegistry,
         address verificationRegistry_,
         address identityRegistry
     ) public returns (AntseedTeeAttestationAudits tee) {
@@ -361,7 +358,7 @@ contract DeployLocalFull is Script {
         address held = verificationRegistry.moduleSlot(TEE_SLOT).module;
         if (held != address(0)) return AntseedTeeAttestationAudits(held);
         vm.startBroadcast(deployerKey);
-        tee = new AntseedTeeAttestationAudits(auditorRoster, verificationRegistry_, identityRegistry, deployer);
+        tee = new AntseedTeeAttestationAudits(auditorRegistry, verificationRegistry_, identityRegistry, deployer);
         verificationRegistry.setModule(
             TEE_SLOT,
             address(tee),

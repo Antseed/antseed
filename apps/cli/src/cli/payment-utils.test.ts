@@ -37,10 +37,10 @@ const configWith = (crypto: Record<string, unknown>) => (
 
 test('a command that needs the verification contracts says which addresses to set; a partial set is refused', () => {
   assert.equal(createVerificationSuite(configWith({})), null);
-  assert.throws(() => requireVerificationSuite(configWith({})), /not configured for chain `base-local`.*auditorRosterAddress.*kbfAuditsV2Address/);
-  const { auditorRosterAddress, ...partial } = v2Addresses;
-  assert.throws(() => requireVerificationSuite(configWith(partial)), /partly configured; missing auditorRosterAddress/);
-  assert.equal(requireVerificationSuite(configWith(v2Addresses)).addresses.auditorRoster, auditorRosterAddress);
+  assert.throws(() => requireVerificationSuite(configWith({})), /not configured for chain `base-local`.*auditorRegistryAddress.*kbfAuditsV2Address/);
+  const { auditorRegistryAddress, ...partial } = v2Addresses;
+  assert.throws(() => requireVerificationSuite(configWith(partial)), /partly configured; missing auditorRegistryAddress/);
+  assert.equal(requireVerificationSuite(configWith(v2Addresses)).addresses.auditorRegistry, auditorRegistryAddress);
 });
 
 test('the TEE module is optional: only a command that needs it refuses to run without its address', () => {
@@ -53,7 +53,7 @@ test('the TEE module is optional: only a command that needs it refuses to run wi
   const configured = configWith({ ...v2Addresses, teeAttestationAuditsAddress });
   assert.equal(requireCryptoConfig(configured).teeAttestationAuditsAddress, teeAttestationAuditsAddress);
   assert.equal(requireTeeVerificationSuite(configured).tee.contractAddress.toLowerCase(), teeAttestationAuditsAddress);
-  assert.throws(() => createVerificationSuite(configWith({ teeAttestationAuditsAddress })), /partly configured; missing auditorRosterAddress/);
+  assert.throws(() => createVerificationSuite(configWith({ teeAttestationAuditsAddress })), /partly configured; missing auditorRegistryAddress/);
   assert.equal(
     buildPaymentsConfig({ chainId: 'base-local', rpcUrl: 'http://127.0.0.1:1', ...v2Addresses, teeAttestationAuditsAddress })
       ?.verificationV2?.teeAttestationAudits,

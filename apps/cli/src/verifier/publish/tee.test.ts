@@ -15,7 +15,7 @@ function fakeSuite(options: { attested?: string; validUntilEpoch?: bigint; canAc
   const calls: { simulated: number; sent: number; owner?: string } = { simulated: 0, sent: 0 }
   const suite = {
     agentOwner: async () => OWNER,
-    roster: { payoutOfAt: async () => options.payout ?? SELF, canActAt: async () => options.canAct ?? true },
+    auditorRegistry: { payoutOfAt: async () => options.payout ?? SELF, canActAt: async () => options.canAct ?? true },
     tee: {
       currentEpoch: async () => 9n,
       currentRound: async () => 2n,

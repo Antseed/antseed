@@ -23,9 +23,10 @@ import { dutyOrder } from './publish/duty.js'
 import { v2ReportSource } from './run-chain.js'
 
 /**
- * The four V2 verification contracts (auditor roster, verification registry, rewards and KBF V2) and the optional TEE
- * attestation module end to end on a local Anvil: deployed from the Foundry artifacts over a mock emissions gate, seller pools and identity registry, with the
- * guardrails the migrations give them. Auditors run the real CLI (`antseed verifier ...`) on fixture runs; every scenario
+ * The four V2 verification contracts (auditor registry, verification registry, rewards and KBF V2) and the optional TEE
+ * attestation module end to end on a local Anvil: deployed from the Foundry artifacts over a mock emissions gate, seller
+ * pools and identity registry, with the guardrails the migrations give them. Auditors run the real CLI
+ * (`antseed verifier ...`) on fixture runs; every scenario
  * starts from the same snapshot. Opt-in: ANTSEED_RUN_VERIFIER_ANVIL_E2E=1, with anvil on the PATH and the contracts built
  * (`forge build` in packages/contracts).
  */
@@ -44,7 +45,6 @@ const DEPLOYER_KEY = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7b
 const EPOCH = 10n
 const EPOCH_DURATION = 7 * 86_400
 const GENESIS = Date.parse('2026-10-07T00:00:00.000Z') / 1_000 - Number(EPOCH) * EPOCH_DURATION
-const GRACE_SECONDS = 3_600
 const BUDGET = 10_000n * 10n ** 18n
 /** A confirmation is audited at least an hour after the report it answers. */
 const CONFIRMATION_SECONDS = 3_660
@@ -78,7 +78,7 @@ interface World {
   directory: string
   rpcUrl: string
   provider: JsonRpcProvider
-  contracts: Record<'gate' | 'pools' | 'identity' | 'roster' | 'registry' | 'rewards' | 'kbf' | 'tee', Contract>
+  contracts: Record<'gate' | 'pools' | 'identity' | 'auditorRegistry' | 'registry' | 'rewards' | 'kbf' | 'tee', Contract>
   suite: VerificationV2Suite
   /** The emissions reserve: gets the remainders and what is above an auditor's share cap. */
   reserve: string
@@ -162,15 +162,15 @@ async function setUpWorld(input: { directory: string; rpcUrl: string; provider: 
   await call(gate, 'setSchedule', GENESIS, EPOCH_DURATION)
   await call(gate, 'setCurrentEpoch', EPOCH - 1n)
 
-  const roster = await deploy('AntseedAuditorRoster', gate.target, owner)
+  const auditorRegistry = await deploy('AntseedAuditorRegistry', gate.target, owner)
   const registry = await deploy('AntseedVerificationRegistry', gate.target, pools.target, owner)
-  const rewards = await deploy('AntseedVerificationRewards', gate.target, registry.target, keccak256(toUtf8Bytes('antseed.emissions.verification.v2')), owner)
-  const kbf = await deploy('AntseedKbfAuditsV2', roster.target, registry.target, rewards.target, pools.target, identity.target, owner)
-  const tee = await deploy('AntseedTeeAttestationAudits', roster.target, registry.target, identity.target, owner)
-  const contracts = { gate, pools, identity, roster, registry, rewards, kbf, tee }
+  const rewards = await deploy('AntseedVerificationRewards', gate.target, keccak256(toUtf8Bytes('antseed.emissions.verification.v2')), owner)
+  const kbf = await deploy('AntseedKbfAuditsV2', auditorRegistry.target, registry.target, rewards.target, pools.target, identity.target, owner)
+  const tee = await deploy('AntseedTeeAttestationAudits', auditorRegistry.target, registry.target, identity.target, owner)
+  const contracts = { gate, pools, identity, auditorRegistry, registry, rewards, kbf, tee }
 
-  await call(registry, 'setGraceSeconds', GRACE_SECONDS)
-  // The migration's guardrails: up to +20% per side, no floor, and a DIFF may cancel other bonuses.
+  // The migration's guardrails (up to +20% per side, no floor), but with `canRevokeBonuses` on, which the
+  // migration leaves off, so a DIFF cancels every bonus and shows as a fault.
   await call(registry, 'setModule', 0, kbf.target, await guardrails({ enabled: true, maxSellerBonusBps: 2_000, maxBuyerBonusBps: 2_000, canRevokeBonuses: true }))
   // M006's: a bonus of up to +25% per side, and no effect below the raw points.
   await call(registry, 'setModule', 2, tee.target, await guardrails({
@@ -178,8 +178,7 @@ async function setUpWorld(input: { directory: string; rpcUrl: string; provider: 
   }))
   await call(registry, 'setPolicyActive', true)
   await call(rewards, 'setAudit', kbf.target, true)
-  await call(rewards, 'setAuditShareBps', kbf.target, 10_000)
-  await call(rewards, 'setRewardsStartEpoch', kbf.target, EPOCH)
+  await call(rewards, 'setRewardsStartEpoch', EPOCH)
   const reserve = testWallet().address
   await call(gate, 'setEmissionsReserve', reserve)
   for (const epoch of [EPOCH, EPOCH + 1n]) await call(gate, 'setBudget', rewards.target, epoch, BUDGET)
@@ -196,11 +195,11 @@ async function setUpWorld(input: { directory: string; rpcUrl: string; provider: 
   const auditorWallets = [testWallet(), testWallet(), testWallet()].map((wallet) => wallet.connect(provider))
   for (const wallet of auditorWallets) {
     await fund(provider, wallet.address)
-    await call(roster, 'setAuditorRoles', wallet.address, AUDITOR_ROLE.KBF | AUDITOR_ROLE.TEE_ATTESTATION)
+    await call(auditorRegistry, 'setAuditorRoles', wallet.address, AUDITOR_ROLE.KBF | AUDITOR_ROLE.TEE_ATTESTATION)
   }
 
   const addresses = {
-    auditorRoster: String(roster.target), verificationRegistry: String(registry.target),
+    auditorRegistry: String(auditorRegistry.target), verificationRegistry: String(registry.target),
     verificationRewards: String(rewards.target), kbfAuditsV2: String(kbf.target), teeAttestationAudits: String(tee.target),
   }
   const suite = new VerificationV2Suite({ rpcUrl, evmChainId: 31337, addresses, deploymentBlock: deployBlock })
@@ -326,12 +325,12 @@ async function readOnlyScenario(world: World): Promise<void> {
   assert.equal(status.status, 0, status.output)
   assert.match(status.output, new RegExp(`Auditor: ${auditor.wallet.address} \\(holds the KBF role; payout ${auditor.wallet.address}\\)`))
   assert.match(status.output, /3 auditor\(s\), 3 with the KBF role/)
-  assert.match(status.output, new RegExp(`epoch ${EPOCH}; grace ${GRACE_SECONDS}s; multipliers active`))
+  assert.match(status.output, new RegExp(`epoch ${EPOCH}; multipliers active`))
   assert.match(status.output, /KBF slot 0: enabled; .*highest bonus seller 20%, buyer 20%; can revoke bonuses/)
   assert.match(status.output, /reports needed 2; an attestation holds 2 epoch\(s\); seller and buyer bonus NODE 0%, FULL_STACK 25%/)
   assert.match(status.output, /TEE slot 2: enabled; lowest cap seller 100%, buyer 100%; highest bonus seller 25%, buyer 25%; cannot revoke bonuses/)
   assert.match(status.output, /3 auditor\(s\) with the TEE role/)
-  assert.match(status.output, new RegExp(`KBF share 100%, paid from epoch ${EPOCH}`))
+  assert.match(status.output, new RegExp(`claimable 0 epoch\\(s\\) after an epoch ends; first epoch ${EPOCH}; paid from epoch ${EPOCH}; KBF credits the pool`))
   assert.match(status.output, /reports needed SAME 1, DIFF 2 per check/)
   for (const address of Object.values(suite.addresses)) assert.ok(status.output.includes(getAddress(address)), `${address} is shown`)
   const stranger = runCli(world, auditor, ['v2-status', '--auditor', testWallet().address])
@@ -347,20 +346,17 @@ async function readOnlyScenario(world: World): Promise<void> {
 }
 
 /**
- * One operator runs two keys on one cold payout address: the first accepted it (`proposeAuditorPayout`, then
- * `acceptAuditorPayout` by the cold wallet), the owner set it for the second before its first role. Both flag a seller:
- * that is one vote. Another operator's DIFF is the second.
+ * One operator runs two keys on one cold payout address: the owner set it for the first while it held a role (so
+ * it counts from the next epoch) and for the second before its first role (so at once). Both flag a seller: that is
+ * one vote. Another operator's DIFF is the second.
  */
 async function sharedPayoutScenario(world: World): Promise<void> {
   const { suite, sellers, auditors, provider, contracts } = world
   const [first] = auditors as [Auditor]
   const swapped = sellers[1]!
-  const cold = testWallet().connect(provider)
-  await fund(provider, cold.address)
-  const rosterAs = (wallet: Wallet) => contracts.roster.connect(wallet) as Contract
-  await send(rosterAs(first.wallet).getFunction('proposeAuditorPayout')(first.wallet.address, cold.address), provider)
-  await send(rosterAs(cold).getFunction('acceptAuditorPayout')(first.wallet.address), provider)
-  assert.equal(await suite.roster.payoutOfAt(first.wallet.address, EPOCH), first.wallet.address, 'a new payout counts from the next epoch')
+  const cold = testWallet().address
+  await owned(world, 'auditorRegistry', 'setAuditorPayout', first.wallet.address, cold)
+  assert.equal(await suite.auditorRegistry.payoutOfAt(first.wallet.address, EPOCH), first.wallet.address, 'a new payout counts from the next epoch')
   const epoch = EPOCH + 1n
   // A sibling key next in the model's rotation: only the shared payout address keeps it from being asked to confirm.
   let siblingWallet: Wallet
@@ -369,11 +365,11 @@ async function sharedPayoutScenario(world: World): Promise<void> {
     auditors: [...auditors.map((auditor) => auditor.wallet.address), siblingWallet.address], epoch, availableModels: configuredVerifierModels(undefined),
   }).find((address) => address !== first.wallet.address) !== siblingWallet.address)
   await fund(provider, siblingWallet.address)
-  await owned(world, 'roster', 'setAuditorPayout', siblingWallet.address, cold.address)
-  await owned(world, 'roster', 'setAuditorRoles', siblingWallet.address, AUDITOR_ROLE.KBF)
+  await owned(world, 'auditorRegistry', 'setAuditorPayout', siblingWallet.address, cold)
+  await owned(world, 'auditorRegistry', 'setAuditorRoles', siblingWallet.address, AUDITOR_ROLE.KBF)
   const sibling = await makeAuditor(world, 'sibling', siblingWallet)
   await enterEpoch(world, epoch, 3_600)
-  for (const auditor of [first, sibling]) assert.equal(await suite.roster.payoutOfAt(auditor.wallet.address, epoch), cold.address)
+  for (const auditor of [first, sibling]) assert.equal(await suite.auditorRegistry.payoutOfAt(auditor.wallet.address, epoch), cold)
 
   const reportedAt = await writeRun(world, first, 'first', { DIFF: [swapped] }, epoch)
   submit(world, first)
@@ -401,9 +397,8 @@ async function sharedPayoutScenario(world: World): Promise<void> {
   submit(world, other)
   assert.equal(await verdictOf(world, swapped), VERIFIER_VERDICT.DIFF, 'another operator confirms it')
 
-  const kbf = suite.addresses.kbfAuditsV2
-  assert.deepEqual(await Promise.all([cold.address, first.wallet.address, sibling.wallet.address, other.wallet.address]
-    .map((recipient) => suite.rewards.recipientCredits(kbf, epoch, recipient))), [1n, 0n, 0n, 1n], 'one credit per payout address')
+  assert.deepEqual(await Promise.all([cold, first.wallet.address, sibling.wallet.address, other.wallet.address]
+    .map((recipient) => suite.rewards.recipientCredits(epoch, recipient))), [1n, 0n, 0n, 1n], 'one credit per payout address')
 }
 
 const IMAGE_DIGEST = `0x${'ab'.repeat(32)}`
@@ -480,12 +475,12 @@ async function sharedPayoutTeeScenario(world: World): Promise<void> {
   const seller = sellers[0]!
   const siblingWallet = testWallet().connect(provider)
   await fund(provider, siblingWallet.address)
-  await owned(world, 'roster', 'setAuditorPayout', siblingWallet.address, first.wallet.address)
-  await owned(world, 'roster', 'setAuditorRoles', siblingWallet.address, AUDITOR_ROLE.TEE_ATTESTATION)
+  await owned(world, 'auditorRegistry', 'setAuditorPayout', siblingWallet.address, first.wallet.address)
+  await owned(world, 'auditorRegistry', 'setAuditorRoles', siblingWallet.address, AUDITOR_ROLE.TEE_ATTESTATION)
   const sibling = await makeAuditor(world, 'sibling', siblingWallet)
   const epoch = EPOCH + 1n
   await enterEpoch(world, epoch, 3_600)
-  assert.equal(await suite.roster.payoutOfAt(siblingWallet.address, epoch), first.wallet.address)
+  assert.equal(await suite.auditorRegistry.payoutOfAt(siblingWallet.address, epoch), first.wallet.address)
 
   await reportTee(world, first, seller.agentId, 'full')
   assert.match(await reportTee(world, sibling, seller.agentId, 'full'), /this payout already reported agent 1/)
@@ -503,7 +498,7 @@ async function sharedPayoutTeeScenario(world: World): Promise<void> {
     [[first.wallet.address, 1n], [other.wallet.address, 2n]])
 
   // An auditor without the role checks nobody: `tee attest --all`, as watch runs it, needs no running buyer then.
-  await send((contracts.roster).getFunction('setAuditorRoles')(other.wallet.address, AUDITOR_ROLE.KBF), provider)
+  await send((contracts.auditorRegistry).getFunction('setAuditorRoles')(other.wallet.address, AUDITOR_ROLE.KBF), provider)
   const sweep = runCli(world, other, ['tee', 'attest', '--all'])
   assert.equal(sweep.status, 0, sweep.output)
   assert.match(sweep.output, /does not hold the TEE attestation role/)
@@ -529,42 +524,47 @@ async function rewardsScenario(world: World): Promise<void> {
   const { suite, sellers, auditors, contracts } = world
   const [auditor, second] = auditors as [Auditor, Auditor]
   const cold = testWallet().address
-  await owned(world, 'roster', 'setAuditorPayout', auditor.wallet.address, cold)
+  await owned(world, 'auditorRegistry', 'setAuditorPayout', auditor.wallet.address, cold)
   const epoch = EPOCH + 1n
   await enterEpoch(world, epoch, 3_600)
   for (const [index, entry] of [auditor, second].entries()) {
     await writeRun(world, entry, entry.name, { SAME: [sellers[index]!] }, epoch)
     submit(world, entry)
   }
-  const claim = () => {
-    const result = runCli(world, auditor, ['rewards', '--epochs', String(epoch), '--claim', '--yes'])
+  const claim = (entry: Auditor = auditor) => {
+    const result = runCli(world, entry, ['rewards', '--epochs', String(epoch), '--claim', '--yes'])
     assert.equal(result.status, 0, result.output)
     return result.output
   }
   const minted = async (address: string) => await contracts.gate.getFunction('minted')(address) as bigint
 
-  // Final after the next epoch's grace, and claimable one epoch later.
-  await enterEpoch(world, epoch + 1n, GRACE_SECONDS + 60)
+  // Not claimable while the epoch runs; with the default delay of 0, claimable the second the next one starts.
+  assert.equal(await suite.rewards.claimDelayEpochs(), 0)
   assert.equal(await suite.rewards.isClaimable(epoch), false)
   assert.match(claim(), /nothing claimable/)
-  await enterEpoch(world, epoch + 2n, GRACE_SECONDS + 60)
+  await enterEpoch(world, epoch + 1n, 60)
   assert.equal(await suite.rewards.isClaimable(epoch), true)
-  const credits = await suite.rewards.recipientCredits(suite.addresses.kbfAuditsV2, epoch, cold)
+  const credits = await suite.rewards.recipientCredits(epoch, cold)
   assert.ok(credits > 0n)
-  const { reward } = await suite.rewards.pendingAuditorReward(suite.addresses.kbfAuditsV2, cold, epoch)
+  const { reward } = await suite.rewards.pendingAuditorReward(cold, epoch)
   assert.equal(reward, BUDGET / 5n, 'an auditor\'s share is capped at 20% of the epoch')
-  assert.match(claim(), new RegExp(`claimed 1 reward\\(s\\) for ${cold}`))
+  // A cold payout wallet: the hot auditor key claims for it, and it is paid.
+  assert.match(claim(), new RegExp(`claimed epoch ${epoch} for ${cold}`))
   assert.equal(await minted(cold), reward, 'paid to the payout address')
   assert.equal(await minted(auditor.wallet.address), 0n, 'never to the signing key')
   assert.match(claim(), /nothing claimable/)
   assert.equal(await minted(cold), reward, 'once')
+  // Without a payout address the auditor is paid itself, through `claimAuditorReward`.
+  assert.match(claim(second), new RegExp(`claimed epoch ${epoch} for ${second.wallet.address}`))
+  assert.equal(await minted(second.wallet.address), reward)
 }
 
 async function dutiesScenario(world: World): Promise<void> {
   const { suite, auditors, contracts } = world
-  // Nobody audited in this epoch or the next, so their whole budgets are unallocated.
-  const now = EPOCH + 2n
-  await enterEpoch(world, now, GRACE_SECONDS + 60)
+  // Nobody audited in this epoch, so its whole budget is unallocated; with the default delay of 0 it is claimable in
+  // the next one, while that one is not yet.
+  const now = EPOCH + 1n
+  await enterEpoch(world, now, 60)
   assert.equal(await suite.rewards.pendingEpochRemainder(EPOCH), BUDGET)
   const duties = (auditor: Auditor) => {
     const result = runCli(world, auditor, ['duties'])

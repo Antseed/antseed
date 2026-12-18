@@ -16,6 +16,9 @@ test('the remainder duty looks back at most the claim delay plus the lookback, n
   assert.equal(late[0], 1_000n - 2n - REMAINDER_LOOKBACK_EPOCHS)
   assert.equal(late.at(-1), 999n)
   assert.deepEqual(remainderEpochs({ current: 0n, first: 0n, delay: 0n }), [])
+  // With the default delay of 0, the epoch that just ended is the newest one checked.
+  assert.deepEqual(remainderEpochs({ current: 3n, first: 0n, delay: 0n }), [0n, 1n, 2n])
+  assert.equal(remainderEpochs({ current: 100n, first: 0n, delay: 0n }).at(-1), 99n)
 })
 
 test('an epoch whose duty throws is refused alone: the epochs after it still run', async (t) => {
@@ -27,7 +30,7 @@ test('an epoch whose duty throws is refused alone: the epochs after it still run
     registry: { currentEpoch: async () => 4n },
     rewards: {
       firstEpoch: async () => 0n,
-      claimDelayEpochs: async () => 1,
+      claimDelayEpochs: async () => 0,
       isClaimable: async (epoch: bigint) => { claimable.push(epoch); if (epoch === 1n) throw new Error('rpc down'); return false },
       epochRemainderSettled: async () => false,
     },
@@ -66,24 +69,24 @@ const KBF = `0x${'4'.repeat(40)}`
 /** A deployment as M005 and, unless `tee` is null, M006 leave it, in epoch 9. */
 function statusSuite(tee: Record<string, unknown> | null = {}): VerificationV2Suite {
   return {
-    addresses: { auditorRoster: `0x${'a'.repeat(40)}`, verificationRegistry: `0x${'b'.repeat(40)}`, verificationRewards: `0x${'c'.repeat(40)}`, kbfAuditsV2: KBF },
-    roster: {
+    addresses: { auditorRegistry: `0x${'a'.repeat(40)}`, verificationRegistry: `0x${'b'.repeat(40)}`, verificationRewards: `0x${'c'.repeat(40)}`, kbfAuditsV2: KBF },
+    auditorRegistry: {
       roles: async () => AUDITOR_ROLE.KBF, payoutOfAt: async () => AUDITOR, auditorCount: async () => 3, revocationNonce: async () => 0n,
-      rosterAt: async (_epoch: bigint, role: number) => (role === AUDITOR_ROLE.KBF ? [AUDITOR] : [OWNER, TEE]),
+      auditorsAt: async (_epoch: bigint, role: number) => (role === AUDITOR_ROLE.KBF ? [AUDITOR] : [OWNER, TEE]),
       canActAt: async (_auditor: string, _epoch: bigint, role: number) => role === AUDITOR_ROLE.KBF,
     },
     registry: {
-      currentEpoch: async () => 9n, graceSeconds: async () => 3_600, policyActive: async () => true,
+      currentEpoch: async () => 9n, policyActive: async () => true,
       moduleSlotPlusOne: async (module: string) => (module === TEE ? 3 : 1),
       moduleSlot: async (slot: number) => (slot === 2
         ? { module: TEE, enabled: true, minSellerCapBps: 10_000, minBuyerCapBps: 10_000, maxSellerBonusBps: 2_500, maxBuyerBonusBps: 2_500, canRevokeBonuses: false }
         : { module: KBF, enabled: true, minSellerCapBps: 0, minBuyerCapBps: 0, maxSellerBonusBps: 1_000, maxBuyerBonusBps: 1_000, canRevokeBonuses: true }),
     },
     rewards: {
-      claimDelayEpochs: async () => 1, firstEpoch: async () => 0n, auditShareBpsAt: async () => 10_000,
-      auditConfig: async () => ({ listed: true, allowed: true, maxCreditsPerAuditorPerEpoch: 100, rewardsStartEpoch: 1n }),
+      claimDelayEpochs: async () => 0, firstEpoch: async () => 0n, rewardsStartEpoch: async () => 1n, isAudit: async () => true,
+      maxAuditorShareBpsAt: async () => 2_000, maxCreditsPerAuditorPerEpoch: async () => 100,
     },
-    kbf: { requiredReports: async () => 2, diffReplacementReports: async () => 2, validityEpochs: async () => 4 },
+    kbf: { requiredReports: async () => 2, diffReplacementReports: async () => 1, validityEpochs: async () => 4 },
     tee: tee && {
       contractAddress: TEE, currentEpoch: async () => 9n, currentRound: async () => 2n, quorum: async () => 2, validityEpochs: async () => 2,
       nodeSellerBonusBps: async () => 0, fullStackSellerBonusBps: async () => 2_500,
@@ -125,7 +128,7 @@ test('the tee commands refuse bad options, and a chain without the module, befor
   const config = join(directory, 'config.json')
   await writeFile(config, JSON.stringify({ payments: { crypto: {
     chainId: 'base-local', rpcUrl: 'http://127.0.0.1:1',
-    auditorRosterAddress: address('1'), verificationRegistryAddress: address('2'), verificationRewardsAddress: address('3'), kbfAuditsV2Address: KBF,
+    auditorRegistryAddress: address('1'), verificationRegistryAddress: address('2'), verificationRewardsAddress: address('3'), kbfAuditsV2Address: KBF,
   } } }))
   const result = join(directory, 'result.json')
   await writeFile(result, JSON.stringify({ level: TEE_LEVEL.NODE, imageDigest: `0x${'ab'.repeat(32)}`, reason: 'node attested', inconclusive: false }))

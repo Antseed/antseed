@@ -201,7 +201,7 @@ export const contractFields = {
   legacyEmissionsEscrow: 'legacyEmissionsEscrowAddress',
   verificationPointsPolicy: 'verificationPointsPolicyAddress',
   // V2 verification (M005); absent until a network's deployment record names them.
-  auditorRoster: 'auditorRosterAddress',
+  auditorRegistry: 'auditorRegistryAddress',
   verificationRegistry: 'verificationRegistryAddress',
   verificationRewards: 'verificationRewardsAddress',
   kbfAuditsV2: 'kbfAuditsV2Address',
@@ -239,9 +239,9 @@ export function renderNetwork(record, recognizedUsageDeployment = null) {
   if (record.contracts.kbfAudits?.deploymentBlock != null) {
     values.verificationDeployBlock = record.contracts.kbfAudits.deploymentBlock;
   }
-  // The roster deploys first (nonce N), so its block is the floor of every V2 event.
-  if (record.contracts.auditorRoster?.deploymentBlock != null) {
-    values.verificationV2DeployBlock = record.contracts.auditorRoster.deploymentBlock;
+  // The auditor registry deploys first (nonce N), so its block is the floor of every V2 event.
+  if (record.contracts.auditorRegistry?.deploymentBlock != null) {
+    values.verificationV2DeployBlock = record.contracts.auditorRegistry.deploymentBlock;
   }
   if (recognizedUsageDeployment) {
     const contracts = Object.fromEntries(Object.entries(recognizedUsageDeployment.contracts)

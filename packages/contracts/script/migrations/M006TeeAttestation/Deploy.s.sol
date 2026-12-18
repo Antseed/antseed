@@ -4,13 +4,13 @@ pragma solidity ^0.8.24;
 import { Script } from "forge-std/Script.sol";
 import { console2 } from "forge-std/console2.sol";
 import { IAntseedRegistry } from "../../../interfaces/IAntseedRegistry.sol";
-import { AntseedAuditorRoster } from "../../../verification/AntseedAuditorRoster.sol";
+import { AntseedAuditorRegistry } from "../../../verification/AntseedAuditorRegistry.sol";
 import { AntseedVerificationRegistry } from "../../../verification/AntseedVerificationRegistry.sol";
 import { AntseedTeeAttestationAudits } from "../../../verification/modules/AntseedTeeAttestationAudits.sol";
 
 /// @notice M006: adds TEE attestation audits to the V2 verification core that M005 deployed. From
 ///         `VERIFICATION_OWNER` at `TEE_DEPLOYMENT_NONCE` (N), one create:
-///         N   `AntseedTeeAttestationAudits(auditorRoster, verificationRegistry, identityRegistry, owner)`
+///         N   `AntseedTeeAttestationAudits(auditorRegistry, verificationRegistry, identityRegistry, owner)`
 ///         then, in the same broadcast, the module in slot 2 of the verification registry and the TEE role
 ///         for the auditors in `TEE_AUDITORS`. It changes nothing else M005 set up: KBF keeps its slot,
 ///         and an auditor keeps the roles it has (`roles | ROLE_TEE_ATTESTATION`).
@@ -18,7 +18,7 @@ import { AntseedTeeAttestationAudits } from "../../../verification/modules/Antse
 ///         never cut points. Any other value is refused.
 ///         Resumable with the ORIGINAL N: a module already at the predicted address is not deployed again,
 ///         and a nonce just past an earlier M006 deployment, or a slot 2 that already holds a module, is
-///         refused. Only an empty slot is set. Roles are granted only while the roster's `revocationNonce`
+///         refused. Only an empty slot is set. Roles are granted only while the auditor registry's `revocationNonce`
 ///         is still `TEE_BOOTSTRAP_REVOCATION_NONCE` (0 by default; the runner pins the value it found at
 ///         the first run), so a re-run never gives a revoked auditor its role back.
 contract M006DeployTeeAttestation is Script {
@@ -32,13 +32,13 @@ contract M006DeployTeeAttestation is Script {
         uint256 chainId;
         address registry;
         address identityRegistry;
-        address auditorRoster;
+        address auditorRegistry;
         address verificationRegistry;
         address owner;
         uint256 deploymentNonce;
         AntseedVerificationRegistry.ModuleGuardrails teeSlot;
         address[] auditors;
-        /// @dev Roles are granted only while the roster's `revocationNonce` is this.
+        /// @dev Roles are granted only while the auditor registry's `revocationNonce` is this.
         uint256 bootstrapRevocationNonce;
     }
 
@@ -47,7 +47,7 @@ contract M006DeployTeeAttestation is Script {
         config.chainId = vm.envUint("EXPECTED_CHAIN_ID");
         config.registry = vm.envAddress("ANTSEED_REGISTRY");
         config.identityRegistry = vm.envAddress("EXPECTED_IDENTITY_REGISTRY");
-        config.auditorRoster = vm.envAddress("AUDITOR_ROSTER");
+        config.auditorRegistry = vm.envAddress("AUDITOR_REGISTRY");
         config.verificationRegistry = vm.envAddress("VERIFICATION_REGISTRY");
         config.owner = vm.envAddress("VERIFICATION_OWNER");
         config.deploymentNonce = vm.envUint("TEE_DEPLOYMENT_NONCE");
@@ -86,7 +86,7 @@ contract M006DeployTeeAttestation is Script {
     function runWith(Config memory config) public returns (AntseedTeeAttestationAudits tee) {
         _validate(config);
         AntseedVerificationRegistry registry = AntseedVerificationRegistry(config.verificationRegistry);
-        AntseedAuditorRoster roster = AntseedAuditorRoster(config.auditorRoster);
+        AntseedAuditorRegistry auditorRegistry = AntseedAuditorRegistry(config.auditorRegistry);
         address predicted = predict(config);
         tee = AntseedTeeAttestationAudits(predicted);
         bool deploy = predicted.code.length == 0;
@@ -105,12 +105,12 @@ contract M006DeployTeeAttestation is Script {
         if (deploy) {
             require(vm.getNonce(config.owner) == config.deploymentNonce, "M006: deployment nonce changed");
             AntseedTeeAttestationAudits created = new AntseedTeeAttestationAudits(
-                config.auditorRoster, config.verificationRegistry, config.identityRegistry, config.owner
+                config.auditorRegistry, config.verificationRegistry, config.identityRegistry, config.owner
             );
             require(address(created) == predicted, "M006: unexpected address");
         }
         _setSlot(registry, predicted, config.teeSlot);
-        _grantRoles(config, roster);
+        _grantRoles(config, auditorRegistry);
         vm.stopBroadcast();
 
         _check(config, tee);
@@ -143,21 +143,21 @@ contract M006DeployTeeAttestation is Script {
 
     /// @dev Adds the TEE role to the roles each auditor already has, only while no auditor has lost a role
     ///      since the first run.
-    function _grantRoles(Config memory config, AntseedAuditorRoster roster) private {
+    function _grantRoles(Config memory config, AntseedAuditorRegistry auditorRegistry) private {
         if (config.auditors.length == 0) return;
-        if (roster.revocationNonce() != config.bootstrapRevocationNonce) {
+        if (auditorRegistry.revocationNonce() != config.bootstrapRevocationNonce) {
             console2.log("M006 auditors: bootstrap grants skipped after a revocation");
             return;
         }
-        uint32 roleTee = roster.ROLE_TEE_ATTESTATION();
+        uint32 roleTee = auditorRegistry.ROLE_TEE_ATTESTATION();
         for (uint256 i; i < config.auditors.length; ++i) {
             address auditor = config.auditors[i];
-            uint32 roles = roster.roles(auditor);
+            uint32 roles = auditorRegistry.roles(auditor);
             if (roles & roleTee != 0) {
                 console2.log("M006 auditor kept, roles:", auditor, uint256(roles));
                 continue;
             }
-            roster.setAuditorRoles(auditor, roles | roleTee);
+            auditorRegistry.setAuditorRoles(auditor, roles | roleTee);
             console2.log("M006 auditor approved, roles:", auditor, uint256(roles | roleTee));
         }
     }
@@ -168,7 +168,7 @@ contract M006DeployTeeAttestation is Script {
 
     function _check(Config memory config, AntseedTeeAttestationAudits tee) private view {
         AntseedVerificationRegistry registry = AntseedVerificationRegistry(config.verificationRegistry);
-        require(address(tee.auditorRegistry()) == config.auditorRoster, "M006: wrong auditor roster");
+        require(address(tee.auditorRegistry()) == config.auditorRegistry, "M006: wrong auditor registry");
         require(address(tee.verificationRegistry()) == config.verificationRegistry, "M006: wrong verification registry");
         require(address(tee.identityRegistry()) == config.identityRegistry, "M006: wrong module identity registry");
         require(tee.emissionsGate() == registry.emissionsGate(), "M006: wrong gate");
@@ -231,14 +231,14 @@ contract M006DeployTeeAttestation is Script {
             IAntseedRegistry(config.registry).identityRegistry() == config.identityRegistry,
             "M006: wrong identity registry"
         );
-        require(config.auditorRoster.code.length > 0, "M006: missing auditor roster; run M005 first");
+        require(config.auditorRegistry.code.length > 0, "M006: missing auditor registry; run M005 first");
         require(config.verificationRegistry.code.length > 0, "M006: missing verification registry; run M005 first");
         AntseedVerificationRegistry registry = AntseedVerificationRegistry(config.verificationRegistry);
-        AntseedAuditorRoster roster = AntseedAuditorRoster(config.auditorRoster);
-        require(address(roster.emissionsGate()) == registry.emissionsGate(), "M006: roster and registry gates differ");
+        AntseedAuditorRegistry auditorRegistry = AntseedAuditorRegistry(config.auditorRegistry);
+        require(address(auditorRegistry.emissionsGate()) == registry.emissionsGate(), "M006: auditor and verification registry gates differ");
         require(registry.owner() == config.owner, "M006: owner does not own the verification registry");
         require(
-            config.auditors.length == 0 || roster.owner() == config.owner, "M006: owner does not own the auditor roster"
+            config.auditors.length == 0 || auditorRegistry.owner() == config.owner, "M006: owner does not own the auditor registry"
         );
         for (uint256 i; i < config.auditors.length; ++i) {
             require(config.auditors[i] != address(0), "M006: zero auditor");
