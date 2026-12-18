@@ -35,6 +35,8 @@ import {
   type StoredResponseAuth,
   type TokenPricingUsdPerMillion,
 } from '@antseed/node'
+import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from '@antseed/node/worker-e2e'
+import { resolvePeerRoutePlan } from '../proxy/routing.js'
 import { parseRunningBuyerSettings, type RunningBuyerSettings } from './buyer-settings.js'
 import { auditedServiceNames } from './audited-models.js'
 import {
@@ -515,6 +517,40 @@ export async function loadBuyerProxySnapshot(dataDir: string): Promise<BuyerProx
   }
 }
 
+const COLONY_POOL_UNAUDITED_REASON = 'colony pool worker encryption is not audited'
+
+/**
+ * True when a request routed to `provider` for `normalizedService` on `peer` would be encrypted to
+ * a colony-pool worker (`peerServiceUsesWorkerE2E` in `@antseed/buyer-core`). Plaintext services on
+ * a mixed peer stay auditable so announcing `colony-pool-e2e.v2` alone cannot skip audits.
+ */
+function routeUsesWorkerE2E(
+  peer: PeerInfo,
+  provider: string | null | undefined,
+  normalizedService: string,
+): boolean {
+  const capabilities = peer.capabilities ?? []
+  if (!capabilities.includes(WORKER_E2E_CAPABILITY)) return false
+  if (!provider) return true
+  if (capabilities.includes(workerE2EProviderCapability(provider))) return true
+  return !providerListsService(peer, provider, normalizedService)
+}
+
+function providerListsService(peer: PeerInfo, provider: string, normalizedModel: string): boolean {
+  const matrixEntry = Object.entries(peer.providerPricing ?? {})
+    .find(([name]) => name.toLowerCase() === provider.toLowerCase())?.[1]
+  const announcement = peer.metadata?.providers?.find(
+    (entry) => entry.provider.toLowerCase() === provider.toLowerCase(),
+  )
+  const matrixService = Object.entries(matrixEntry?.services ?? {})
+    .some(([service]) => service.trim().toLowerCase() === normalizedModel)
+  const announcedService = announcement?.services
+    .some((service) => service.trim().toLowerCase() === normalizedModel) ?? false
+  const announcementServicePrice = Object.entries(announcement?.servicePricing ?? {})
+    .some(([service]) => service.trim().toLowerCase() === normalizedModel)
+  return matrixService || announcedService || announcementServicePrice
+}
+
 export function classifyVerificationTarget(
   peer: PeerInfo,
   normalizedModel: string,
@@ -552,6 +588,13 @@ export function classifyVerificationTarget(
   }
 
   const advertised = resolveAdvertisedOffer(peer, match.service)
+  const chatPlan = resolvePeerRoutePlan(peer, 'openai-chat-completions', service, null, { serviceFilterMode: 'lenient' })
+  const routedProvider = chatPlan?.provider ?? advertised?.provider ?? null
+  const routedService = (chatPlan?.serviceId ?? match.service).trim().toLowerCase()
+  if (routeUsesWorkerE2E(peer, routedProvider, routedService)) {
+    return { eligible: false, code: 'policy_rejected', service, reason: COLONY_POOL_UNAUDITED_REASON }
+  }
+
   if (!advertised || advertised.kind === 'invalid') {
     return {
       eligible: false,
@@ -623,8 +666,8 @@ function resolveAdvertisedOffer(
   peer: PeerInfo,
   normalizedModel: string,
 ):
-  | { kind: 'valid'; offer: TokenPricingUsdPerMillion }
-  | { kind: 'invalid'; problem: string }
+  | { kind: 'valid'; offer: TokenPricingUsdPerMillion; provider: string | null }
+  | { kind: 'invalid'; problem: string; provider: string | null }
   | null {
   const providers = [
     ...peer.providers,
@@ -647,8 +690,8 @@ function resolveAdvertisedOffer(
 
     if (!matrixService && !announcedService && !announcementServicePrice) continue
     const offer = matrixService ?? announcementServicePrice ?? matrixEntry?.defaults ?? announcement?.defaultPricing
-    if (isValidOffer(offer)) return { kind: 'valid', offer }
-    if (offer) return { kind: 'invalid', problem: offerProblem(offer) }
+    if (isValidOffer(offer)) return { kind: 'valid', offer, provider }
+    if (offer) return { kind: 'invalid', problem: offerProblem(offer), provider }
   }
 
   if (
@@ -662,7 +705,9 @@ function resolveAdvertisedOffer(
         ? { cachedInputUsdPerMillion: peer.defaultCachedInputUsdPerMillion }
         : {}),
     }
-    return isValidOffer(offer) ? { kind: 'valid', offer } : { kind: 'invalid', problem: offerProblem(offer) }
+    return isValidOffer(offer)
+      ? { kind: 'valid', offer, provider: null }
+      : { kind: 'invalid', problem: offerProblem(offer), provider: null }
   }
 
   return null
