@@ -236,5 +236,6 @@ test('an app that needs no static list connects without one', async () => {
   const hermes: ConfigPatchDef = { format: 'hermes', configPath: '/nonexistent/hermes.yaml', providerKey: 'antseed', baseURL: 'http://127.0.0.1:{buyerPort}/v1' };
   assert.equal(unloadedModelsError(goose, 'goose', await failing()), null);
   assert.equal(unloadedModelsError(hermes, 'Hermes', await failing()), null);
-  for (const patch of [codex, goose, hermes]) assert.equal(unloadedModelsError(patch, 'app', await empty()), null);
+  for (const patch of [codex, goose]) assert.equal(unloadedModelsError(patch, 'app', await empty()), null);
+  assert.match(unloadedModelsError(hermes, 'Hermes', await empty())?.message ?? '', /no models available for Hermes/);
 });
