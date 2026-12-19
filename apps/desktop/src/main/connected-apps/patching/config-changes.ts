@@ -66,7 +66,7 @@ type RecordedWrite = { connection: string; models: string; chosen: readonly stri
 
 export type ConfigChangeLog = {
   /** Records a successful write of `target` (`written`: what the config got); true when it differs from the last one. */
-  recordWrite: (name: string, target: ConfigPatchTarget, written: WrittenModels) => boolean;
+  recordWrite: (name: string, target: ConfigPatchTarget, written: WrittenModels, catalog?: WrittenModels['capabilities']) => boolean;
   /** The app's config is no longer Antseed's (disconnected): its next write is a change. */
   forget: (name: string) => void;
   /** App name → when its config last changed, for apps written since the desktop started. */
@@ -77,7 +77,10 @@ export function createConfigChangeLog(now: () => number = Date.now): ConfigChang
   const lastWrites = new Map<string, RecordedWrite>();
   const changed = new Map<string, number>();
   return {
-    recordWrite(name, target, written) {
+    recordWrite(name, target, written, catalog) {
+      // A failed rebuild can leave the old catalog active. Both its IDs and
+      // its windows belong to the same snapshot. The selection lives in TOML.
+      if (catalog) written = { ...written, modelIds: Object.keys(catalog), capabilities: catalog };
       const last = lastWrites.get(name);
       // `defaulted` is what this write had to choose; a later write that keeps
       // that choice (now the app's selection) reports nothing, and the config
