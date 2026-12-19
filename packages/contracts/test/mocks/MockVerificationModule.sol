@@ -1,22 +1,21 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-/// @notice A verification module with settable raw effects and failure modes. `liveEffect` returns
-///         five raw words, so it can return values no honest `Effect` could hold.
-contract MockVerificationModule {
+import { IVerificationModule } from "../../interfaces/IVerificationModule.sol";
+
+/// @notice A verification module with settable effects and failure modes for tests.
+contract MockVerificationModule is IVerificationModule {
     enum Mode {
         NORMAL,
         REVERT,
-        BURN_GAS,
-        SHORT_RETURN,
-        HUGE_RETURN
+        SHORT_RETURN
     }
 
     Mode public mode;
-    uint256[5] private _live;
+    Effect private _live;
 
     constructor() {
-        _live = [uint256(10_000), 10_000, 0, 0, 0];
+        _live = Effect(10_000, 10_000, 0, 0, 0);
     }
 
     function setMode(Mode mode_) external {
@@ -24,42 +23,25 @@ contract MockVerificationModule {
     }
 
     /// @notice A symmetric bonus: the seller and buyers get `bonus`.
-    function setLive(uint256 sellerCap, uint256 buyerCap, uint256 bonus, uint256 flags) external {
-        _live = [sellerCap, buyerCap, bonus, bonus, flags];
+    function setLive(uint16 sellerCap, uint16 buyerCap, uint16 bonus, uint8 flags) external {
+        _live = Effect(sellerCap, buyerCap, bonus, bonus, flags);
     }
 
-    function setLiveSplit(uint256 sellerCap, uint256 buyerCap, uint256 sellerBonus, uint256 buyerBonus, uint256 flags)
+    function setLiveSplit(uint16 sellerCap, uint16 buyerCap, uint16 sellerBonus, uint16 buyerBonus, uint8 flags)
         external
     {
-        _live = [sellerCap, buyerCap, sellerBonus, buyerBonus, flags];
+        _live = Effect(sellerCap, buyerCap, sellerBonus, buyerBonus, flags);
     }
 
-    function liveEffect(uint256) external view returns (uint256, uint256, uint256, uint256, uint256) {
+    function liveEffect(uint256) external view override returns (Effect memory) {
         Mode m = mode;
         if (m == Mode.REVERT) revert("module down");
-        if (m == Mode.BURN_GAS) {
-            // Runs until the call is out of gas.
-            assembly {
-                for { } 1 { } { mstore(0, keccak256(0, 32)) }
-            }
-        }
         if (m == Mode.SHORT_RETURN) {
             assembly {
                 mstore(0, 0)
                 return(0, 64)
             }
         }
-        if (m == Mode.HUGE_RETURN) {
-            // A neutral effect followed by about 100 kB of padding.
-            assembly {
-                mstore(0, 10000)
-                mstore(32, 10000)
-                mstore(64, 0)
-                mstore(96, 0)
-                mstore(128, 0)
-                return(0, 100000)
-            }
-        }
-        return (_live[0], _live[1], _live[2], _live[3], _live[4]);
+        return _live;
     }
 }

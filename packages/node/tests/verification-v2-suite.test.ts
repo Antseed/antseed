@@ -58,7 +58,6 @@ const wired = (): Answers => ({
   kbfAuditsV2: {
     emissionsGate: [GATE],
     auditorRegistry: [ADDRESSES.auditorRegistry],
-    verificationRegistry: [ADDRESSES.verificationRegistry],
     rewards: [ADDRESSES.verificationRewards],
     identityRegistry: [IDENTITY],
   },
@@ -72,7 +71,6 @@ const wiredWithTee = (): Answers => {
   answers.teeAttestationAudits = {
     emissionsGate: [GATE],
     auditorRegistry: [ADDRESSES.auditorRegistry],
-    verificationRegistry: [ADDRESSES.verificationRegistry],
     identityRegistry: [IDENTITY],
   };
   return answers;
@@ -120,7 +118,6 @@ describe('VerificationV2Suite', () => {
     ['rewards gate', (a) => { a.verificationRewards.emissionsGate = [OTHER]; }, /^rewards\.emissionsGate\(\) is/],
     ['KBF gate', (a) => { a.kbfAuditsV2.emissionsGate = [OTHER]; }, /^kbf\.emissionsGate\(\) is/],
     ['KBF auditor registry', (a) => { a.kbfAuditsV2.auditorRegistry = [OTHER]; }, /^kbf\.auditorRegistry\(\) is/],
-    ['KBF registry', (a) => { a.kbfAuditsV2.verificationRegistry = [OTHER]; }, /^kbf\.verificationRegistry\(\) is/],
     ['KBF rewards', (a) => { a.kbfAuditsV2.rewards = [OTHER]; }, /^kbf\.rewards\(\) is/],
     ['registry slot', (a) => { a.verificationRegistry.moduleSlotPlusOne = [0]; }, /in no verification registry slot/],
   ])('refuses another %s', async (_name, change, expected) => {
@@ -150,7 +147,6 @@ describe('VerificationV2Suite', () => {
   it.each<[string, (answers: Answers) => void, RegExp]>([
     ['gate', (a) => { a.teeAttestationAudits.emissionsGate = [OTHER]; }, /^tee\.emissionsGate\(\) is/],
     ['auditor registry', (a) => { a.teeAttestationAudits.auditorRegistry = [OTHER]; }, /^tee\.auditorRegistry\(\) is/],
-    ['registry', (a) => { a.teeAttestationAudits.verificationRegistry = [OTHER]; }, /^tee\.verificationRegistry\(\) is/],
     ['identity registry', (a) => { a.teeAttestationAudits.identityRegistry = [OTHER]; }, /^tee\.identityRegistry\(\) is/],
     ['slot', (a) => { a.verificationRegistry.moduleSlotPlusOne = (module) => [module === TEE ? 0 : 1]; }, /^teeAttestationAudits is in no verification registry slot/],
   ])('refuses a TEE module with another %s', async (_name, change, expected) => {

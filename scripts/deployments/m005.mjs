@@ -157,7 +157,7 @@ export function expectedConstructorArguments(config) {
     verificationRegistry: [config.emissionsGate, config.sellerPools, config.owner],
     verificationRewards: [config.emissionsGate, V2_MINTER_ID, config.owner],
     kbfAuditsV2: [
-      config.auditorRegistryAddress, config.verificationRegistryAddress, config.verificationRewardsAddress,
+      config.auditorRegistryAddress, config.verificationRewardsAddress,
       config.sellerPools, config.identityRegistry, config.owner,
     ],
   };
@@ -220,19 +220,18 @@ function predictAddresses(rpcUrl, owner, deploymentNonce) {
 /**
  * What each deployed contract must read back: its constructor wiring, owner and no pending owner. Once
  * `recorded`, only what can never change: the owner may since have handed the contracts over or moved KBF
- * to another auditor registry or verification registry.
+ * to another auditor registry.
  */
 export function wiringReads(checkpoint, { recorded = false } = {}) {
   const owned = recorded ? {} : { 'owner()(address)': checkpoint.owner, 'pendingOwner()(address)': ZERO };
   const gate = { 'emissionsGate()(address)': checkpoint.emissionsGate };
   const pools = { 'sellerPools()(address)': checkpoint.sellerPools };
-  const registry = { 'verificationRegistry()(address)': checkpoint.verificationRegistryAddress };
   return {
     auditorRegistry: { ...gate, ...owned },
     verificationRegistry: { ...gate, ...pools, ...owned },
     verificationRewards: { ...gate, 'minterId()(bytes32)': V2_MINTER_ID, ...owned },
     kbfAuditsV2: {
-      ...gate, ...(recorded ? {} : { 'auditorRegistry()(address)': checkpoint.auditorRegistryAddress, ...registry }),
+      ...gate, ...(recorded ? {} : { 'auditorRegistry()(address)': checkpoint.auditorRegistryAddress }),
       'rewards()(address)': checkpoint.verificationRewardsAddress, ...pools,
       'identityRegistry()(address)': checkpoint.identityRegistry, ...owned,
     },

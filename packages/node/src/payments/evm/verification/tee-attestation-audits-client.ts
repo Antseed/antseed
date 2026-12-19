@@ -11,6 +11,7 @@ import { VerificationContractClient, big, type VerificationContractClientConfig,
 export const TEE_ATTESTATION_AUDITS_ABI = [
   'function auditorRegistry() view returns (address)',
   'function confirmed(bytes32 reportKey) view returns (bool confirmed)',
+  'function creditsFor(bytes32 modelHash) view returns (uint256)',
   'function currentEpoch() view returns (uint256)',
   'function currentRound(uint256 agentId) view returns (uint256)',
   'function emissionsGate() view returns (address)',
@@ -28,21 +29,25 @@ export const TEE_ATTESTATION_AUDITS_ABI = [
   'function quorumRound() view returns (uint48)',
   'function reportCount(bytes32 reportKey) view returns (uint256 reports)',
   'function reportKey(uint256 epoch, uint256 agentId, address owner, uint8 level, bytes32 imageDigest, uint256 round) pure returns (bytes32)',
+  'function requiredRole() view returns (uint32)',
   'function revocationRound(uint256 agentId) view returns (uint256 round)',
+  'function rewards() view returns (address)',
+  'function sellerPools() view returns (address)',
+  'function setAuditorRegistry(address newRegistry)',
   'function submitTeeAttestation(uint256 expectedEpoch, uint256 expectedRound, uint256 agentId, address expectedOwner, uint8 level, bytes32 imageDigest, bytes32 evidenceHash)',
   'function validityEpochs() view returns (uint8)',
-  'function verificationRegistry() view returns (address)',
+  'event AuditorRegistrySet(address indexed auditorRegistry)',
   'event ParamsSet(uint16 nodeSellerBonusBps, uint16 fullStackSellerBonusBps, uint8 validityEpochs, uint8 quorum)',
   'event TeeAttestationCleared(uint256 indexed agentId, uint256 revocationRound)',
   'event TeeAttestationConfirmed(uint256 indexed epoch, uint256 indexed agentId, address indexed owner, uint8 level, bytes32 imageDigest, uint40 validUntilEpoch, bytes32 evidenceHash)',
   'event TeeAttestationRevoked(uint256 indexed epoch, uint256 indexed agentId, bytes32 evidenceHash)',
   'event TeeAttestationSubmitted(uint256 indexed epoch, uint256 indexed agentId, address indexed auditor, address reporter, uint256 round, uint8 level, bytes32 imageDigest, bytes32 evidenceHash, uint256 reports)',
-  'event VerificationRegistrySet(address indexed verificationRegistry)',
   'error AlreadyReported()',
   'error GateMismatch()',
   'error InvalidAddress()',
   'error InvalidValue()',
   'error NotAuditor()',
+  'error RewardsDisabled()',
   'error SelfAudit()',
   'error StaleEpoch()',
   'error StaleOwner()',
@@ -79,8 +84,8 @@ export class TeeAttestationAuditsClient extends VerificationContractClient {
   async currentEpoch(): Promise<bigint> { return this.readOne<bigint>('currentEpoch'); }
   async emissionsGate(): Promise<string> { return getAddress(await this.readOne<string>('emissionsGate')); }
   async auditorRegistry(): Promise<string> { return getAddress(await this.readOne<string>('auditorRegistry')); }
-  async verificationRegistry(): Promise<string> { return getAddress(await this.readOne<string>('verificationRegistry')); }
   async identityRegistry(): Promise<string> { return getAddress(await this.readOne<string>('identityRegistry')); }
+  async requiredRole(): Promise<number> { return Number(await this.readOne('requiredRole')); }
   /** The agent's report round: it grows with every revocation, clear, quorum change, lost auditor role and auditor registry swap. */
   async currentRound(agentId: number | bigint): Promise<bigint> { return this.readOne<bigint>('currentRound', big(agentId)); }
   /** Whether `reporter` (an auditor's payout address) already reported for the agent's round, as a revocation or not. */

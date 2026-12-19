@@ -92,7 +92,6 @@ contract M006TeeAttestationTest is Test {
         assertEq(address(tee), vm.computeCreateAddress(owner, settings.deploymentNonce));
         assertEq(vm.getNonce(owner), settings.deploymentNonce + 2, "one create, one slot");
         assertEq(address(tee.auditorRegistry()), address(auditorRegistry));
-        assertEq(address(tee.verificationRegistry()), address(verificationRegistry));
         assertEq(address(tee.identityRegistry()), address(identity));
         assertEq(tee.emissionsGate(), address(gate));
         assertEq(tee.owner(), owner);
@@ -243,7 +242,7 @@ contract M006TeeAttestationTest is Test {
         for (uint256 done; done < 3; ++done) {
             vm.startPrank(owner);
             AntseedTeeAttestationAudits deployed = new AntseedTeeAttestationAudits(
-                address(auditorRegistry), address(verificationRegistry), address(identity), owner
+                address(auditorRegistry), address(identity), owner
             );
             if (done > 0) verificationRegistry.setModule(1, address(deployed), settings.teeSlot);
             if (done > 1) auditorRegistry.setAuditorRoles(kbfAuditor, 1 | roleTee);
@@ -284,7 +283,7 @@ contract M006TeeAttestationTest is Test {
         M006DeployTeeAttestation.Config memory settings = config();
         string memory n = vm.toString(settings.deploymentNonce);
         vm.prank(owner);
-        new AntseedTeeAttestationAudits(address(auditorRegistry), address(verificationRegistry), address(identity), owner);
+        new AntseedTeeAttestationAudits(address(auditorRegistry), address(identity), owner);
         bytes memory refusal = bytes(
             string.concat(
                 "M006: an M006 deployment already exists at nonce ", n, "; resume it with TEE_DEPLOYMENT_NONCE=", n

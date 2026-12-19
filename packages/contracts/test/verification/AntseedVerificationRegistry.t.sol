@@ -39,8 +39,6 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         AntseedVerificationRegistry fresh =
             new AntseedVerificationRegistry(address(gate), address(pools), address(this));
         assertEq(fresh.maxTotalBonusBps(), 10_000);
-        assertEq(fresh.moduleCallGasLimit(), 50_000);
-        assertEq(fresh.MAX_MODULE_CALL_GAS(), 250_000);
         assertFalse(fresh.policyActive(), "points start in shadow mode");
         assertEq(fresh.enabledSlotsMask(), 0);
         assertEq(address(fresh.sellerPools()), address(pools));
@@ -65,10 +63,6 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
     function test_adminValidation() public {
         vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
         verificationRegistry.setMaxTotalBonusBps(10_001);
-        vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
-        verificationRegistry.setModuleCallGasLimit(24_999);
-        vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
-        verificationRegistry.setModuleCallGasLimit(250_001);
 
         vm.startPrank(address(0xBAD));
         vm.expectRevert();
@@ -95,56 +89,36 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
 
     // ── module registry ──────────────────────────────────────────────
 
-    /// @dev The stipends of all enabled modules stay within `MAX_TOTAL_MODULE_GAS`, whichever setter would
-    ///      pass it, and a refused change leaves everything as it was.
-    function test_moduleGasBudget_boundsEverySetter() public {
-        assertEq(verificationRegistry.MAX_TOTAL_MODULE_GAS(), 400_000);
-        for (uint8 i = 2; i < 8; ++i) {
-            _registerModule(i, address(new MockVerificationModule()));
+    /// @dev All 16 module slots can be enabled concurrently and all contribute to multipliers.
+    function test_all16SlotsCanBeEnabledConcurrently() public {
+        MockVerificationModule[] memory extra = new MockVerificationModule[](14);
+        for (uint8 i = 2; i < 16; ++i) {
+            MockVerificationModule mod = new MockVerificationModule();
+            extra[i - 2] = mod;
+            _registerModule(i, address(mod));
         }
-        assertEq(verificationRegistry.enabledSlotsMask(), 0xff, "8 modules at the default 50,000 fill it");
+        assertEq(verificationRegistry.enabledSlotsMask(), 0xffff, "all 16 slots enabled");
 
-        address ninth = address(new MockVerificationModule());
-        vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
-        verificationRegistry.setModule(8, ninth, _openGuardrails());
-        assertEq(verificationRegistry.moduleSlot(8).module, address(0));
-        assertEq(verificationRegistry.moduleSlotPlusOne(ninth), 0);
+        moduleA.setLive(10_000, 10_000, 1_000, 0); // slot 0: +10%
+        extra[6].setLive(9_000, 9_000, 0, 0); // slot 8: 90% cap
+        extra[13].setLive(10_000, 10_000, 500, 0); // slot 15: +5%
 
-        // A disabled module costs nothing; enabling it does.
-        AntseedVerificationRegistry.ModuleGuardrails memory g = _openGuardrails();
-        g.enabled = false;
-        verificationRegistry.setModule(8, ninth, g);
-        vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
-        verificationRegistry.setModuleEnabled(8, true);
-        assertFalse(verificationRegistry.moduleSlot(8).enabled);
-        assertEq(verificationRegistry.enabledSlotsMask(), 0xff);
+        // 9,000 * (10,000 + 1,500) / 10,000 = 10,350 bps.
+        (uint16 sellerBps, uint16 buyerBps) = verificationRegistry.settlementMultipliers(AGENT);
+        assertEq(sellerBps, 10_350);
+        assertEq(buyerBps, 10_350);
+        (uint16 sellerView, uint16 buyerView, bool anyFault) = verificationRegistry.agentMultipliers(AGENT);
+        assertEq(sellerView, 10_350);
+        assertEq(buyerView, 10_350);
+        assertFalse(anyFault);
+        (uint256 s, uint256 b) = _points();
+        assertEq(s, (RAW * 10_350) / BPS);
+        assertEq(b, (RAW * 10_350) / BPS);
 
-        vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
-        verificationRegistry.setModuleCallGasLimit(50_001);
-        assertEq(verificationRegistry.moduleCallGasLimit(), 50_000);
-
-        // Replacing or re-enabling a module within the budget is fine.
-        verificationRegistry.setModule(7, address(new MockVerificationModule()), _openGuardrails());
-        verificationRegistry.setModuleEnabled(7, true);
-        verificationRegistry.setModuleEnabled(7, false);
-        verificationRegistry.setModuleEnabled(8, true);
-        assertEq(verificationRegistry.enabledSlotsMask(), 0x17f);
-
-        // All 16 slots fit at the smallest stipend, and one module alone gets the largest.
-        verificationRegistry.setModuleCallGasLimit(25_000);
-        verificationRegistry.setModuleEnabled(7, true);
-        for (uint8 i = 9; i < 16; ++i) {
-            _registerModule(i, address(new MockVerificationModule()));
-        }
+        verificationRegistry.setModuleEnabled(15, false);
+        assertEq(verificationRegistry.enabledSlotsMask(), 0x7fff);
+        verificationRegistry.setModuleEnabled(15, true);
         assertEq(verificationRegistry.enabledSlotsMask(), 0xffff);
-        vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
-        verificationRegistry.setModuleCallGasLimit(25_001);
-        for (uint8 i = 1; i < 16; ++i) {
-            verificationRegistry.removeModule(i);
-        }
-        verificationRegistry.setModuleCallGasLimit(250_000);
-        vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
-        verificationRegistry.setModule(1, address(moduleB), _openGuardrails());
     }
 
     function test_setModuleValidation() public {
@@ -213,11 +187,9 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
     /// @dev The packed settings never disturb each other.
     function test_packedSettingsStayIndependent() public {
         verificationRegistry.setMaxTotalBonusBps(1_234);
-        verificationRegistry.setModuleCallGasLimit(99_999);
         verificationRegistry.setModuleEnabled(1, false);
         verificationRegistry.setPolicyActive(false);
         assertEq(verificationRegistry.maxTotalBonusBps(), 1_234);
-        assertEq(verificationRegistry.moduleCallGasLimit(), 99_999);
         assertEq(verificationRegistry.enabledSlotsMask(), 1);
         assertFalse(verificationRegistry.policyActive());
         verificationRegistry.transferOwnership(address(0xBEEF));
@@ -249,7 +221,7 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         assertTrue(fault);
     }
 
-    /// @dev With no enabled module a settlement reads one storage slot and calls no module.
+    /// @dev With no enabled module a settlement or multiplier read does one storage read and calls no module.
     function test_noEnabledModuleIsOneReadAndNoModuleCall() public {
         moduleA.setLive(0, 0, 0, 1);
         verificationRegistry.setModuleEnabled(0, false);
@@ -261,6 +233,14 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         assertEq(reads.length, 1, "one storage read");
         assertEq(sellerBps, BPS);
         assertEq(buyerBps, BPS);
+
+        vm.record();
+        (uint16 sellerView, uint16 buyerView, bool anyFault) = verificationRegistry.agentMultipliers(AGENT);
+        (reads,) = vm.accesses(address(verificationRegistry));
+        assertEq(reads.length, 1, "agentMultipliers also reads one storage slot");
+        assertEq(sellerView, BPS);
+        assertEq(buyerView, BPS);
+        assertFalse(anyFault);
 
         vm.record();
         (uint256 s, uint256 b) = _points();
@@ -354,7 +334,7 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         assertEq(s, (RAW * 5_000 * 11_000) / BPS / BPS, "floor and bonus ceiling; its fault is ignored");
         assertEq(b, s, "buyer multiplier is clamped to <= seller multiplier");
 
-        moduleA.setLive(type(uint256).max, 10_001, 0, 0);
+        moduleA.setLive(type(uint16).max, 10_001, 0, 0);
         (s, b) = _points();
         assertEq(s, RAW, "caps above 10,000 clamp to neutral");
         assertEq(b, RAW);
@@ -397,44 +377,59 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         assertEq(s, RAW);
     }
 
-    // ── fail open ────────────────────────────────────────────────────
+    // ── fail closed ──────────────────────────────────────────────────
 
-    function test_failOpen_brokenModulesAreSkipped() public {
+    /// @dev A reverting or malformed enabled module causes points and multiplier reads to revert
+    ///      (fail-closed inside the registry). Disabling that slot immediately restores the rest.
+    function test_revertingModuleRevertsPointsAndMultipliers() public {
         moduleB.setLive(5_000, 5_000, 0, 1);
-        MockVerificationModule.Mode[4] memory modes = [
-            MockVerificationModule.Mode.REVERT,
-            MockVerificationModule.Mode.BURN_GAS,
-            MockVerificationModule.Mode.SHORT_RETURN,
-            MockVerificationModule.Mode.HUGE_RETURN
-        ];
-        for (uint256 i; i < modes.length; ++i) {
-            moduleA.setMode(modes[i]);
-            (uint256 s, uint256 b) = _points();
-            assertEq(s, (RAW * 5_000) / BPS, "the healthy module still applies");
-            assertEq(b, (RAW * 5_000) / BPS);
-        }
-    }
-
-    function test_failOpen_starvedCallRevertsInsteadOfSkipping() public {
-        moduleA.setLive(0, 0, 0, 1);
-        (bool ok, bytes memory ret) = address(verificationRegistry).call{ gas: 50_000 }(
-            abi.encodeCall(verificationRegistry.points, (bytes32(0), buyer, seller, RAW, RAW))
-        );
-        assertFalse(ok, "a settler cannot starve a module to skip its penalty");
-        assertEq(ret.length, 0, "settlement starvation burns frame gas via invalid()");
-        (ok,) = address(verificationRegistry).call{ gas: 200_000 }(
-            abi.encodeCall(verificationRegistry.points, (bytes32(0), buyer, seller, RAW, RAW))
-        );
-        assertTrue(ok);
-    }
-
-    function test_failOpen_throughTheRegistryChain() public {
-        moduleA.setMode(MockVerificationModule.Mode.REVERT);
         AntseedPointsPolicyRegistry chain = new AntseedPointsPolicyRegistry(address(this));
         chain.registerPolicy(address(verificationRegistry));
-        (uint256 s, uint256 b) = chain.points(bytes32(0), buyer, seller, RAW);
+
+        moduleA.setMode(MockVerificationModule.Mode.REVERT);
+        vm.expectRevert(bytes("module down"));
+        verificationRegistry.points(bytes32(0), buyer, seller, RAW, RAW);
+        vm.expectRevert(bytes("module down"));
+        verificationRegistry.settlementMultipliers(AGENT);
+        vm.expectRevert(bytes("module down"));
+        verificationRegistry.agentMultipliers(AGENT);
+        vm.expectRevert(bytes("module down"));
+        chain.points(bytes32(0), buyer, seller, RAW);
+
+        moduleA.setMode(MockVerificationModule.Mode.SHORT_RETURN);
+        vm.expectRevert();
+        verificationRegistry.points(bytes32(0), buyer, seller, RAW, RAW);
+        vm.expectRevert();
+        verificationRegistry.settlementMultipliers(AGENT);
+        vm.expectRevert();
+        verificationRegistry.agentMultipliers(AGENT);
+        vm.expectRevert();
+        chain.points(bytes32(0), buyer, seller, RAW);
+
+        // Shadow mode leaves points unchanged without calling modules; multiplier reads still revert.
+        moduleA.setMode(MockVerificationModule.Mode.REVERT);
+        verificationRegistry.setPolicyActive(false);
+        (uint256 s, uint256 b) = _points();
         assertEq(s, RAW);
         assertEq(b, RAW);
+        vm.expectRevert(bytes("module down"));
+        verificationRegistry.settlementMultipliers(AGENT);
+        vm.expectRevert(bytes("module down"));
+        verificationRegistry.agentMultipliers(AGENT);
+
+        // Disabling the broken module immediately restores all reads with the healthy module.
+        verificationRegistry.setPolicyActive(true);
+        verificationRegistry.setModuleEnabled(0, false);
+        (s, b) = _points();
+        assertEq(s, (RAW * 5_000) / BPS);
+        assertEq(b, (RAW * 5_000) / BPS);
+        (uint16 sellerBps, uint16 buyerBps) = verificationRegistry.settlementMultipliers(AGENT);
+        assertEq(sellerBps, 5_000);
+        assertEq(buyerBps, 5_000);
+        (uint16 sellerView, uint16 buyerView, bool anyFault) = verificationRegistry.agentMultipliers(AGENT);
+        assertEq(sellerView, 5_000);
+        assertEq(buyerView, 5_000);
+        assertTrue(anyFault);
     }
 
     // ── buyer caps ───────────────────────────────────────────────────
@@ -472,11 +467,10 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
 
     // ── settlement multipliers ───────────────────────────────────────
 
-    /// @dev Settlement and view multipliers agree; only the settlement read reverts when a caller
-    ///      starves the module calls, and a failing module is skipped in both.
-    function test_settlementMultipliers_matchViewAndRevertWhenStarved() public {
+    /// @dev Settlement and view multipliers agree and both call every enabled module directly.
+    function test_settlementMultipliers_matchAgentMultipliers() public {
         moduleA.setLiveSplit(8_000, 6_000, 0, 0, 1);
-        moduleB.setMode(MockVerificationModule.Mode.REVERT);
+        moduleB.setLive(10_000, 10_000, 1_500, 0);
         (uint16 sellerBps, uint16 buyerBps) = verificationRegistry.settlementMultipliers(AGENT);
         (uint16 sellerView, uint16 buyerView, bool fault) = verificationRegistry.agentMultipliers(AGENT);
         assertEq(sellerBps, 8_000);
@@ -485,19 +479,11 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         assertEq(buyerView, buyerBps);
         assertTrue(fault);
 
-        uint256 gasBefore = gasleft();
-        (bool ok, bytes memory ret) = address(verificationRegistry).call{ gas: 50_000 }(
-            abi.encodeCall(verificationRegistry.settlementMultipliers, (AGENT))
-        );
-        uint256 gasUsed = gasBefore - gasleft();
-        assertFalse(ok);
-        assertEq(ret.length, 0, "settlementMultipliers executes invalid() instead of clean revert");
-        assertGt(gasUsed, 45_000, "invalid() consumes the frame gas instead of refunding it");
-
-        (ok,) = address(verificationRegistry).call{ gas: 50_000 }(
-            abi.encodeCall(verificationRegistry.agentMultipliers, (AGENT))
-        );
-        assertTrue(ok, "the view never demands the full stipend");
+        moduleB.setMode(MockVerificationModule.Mode.REVERT);
+        vm.expectRevert(bytes("module down"));
+        verificationRegistry.settlementMultipliers(AGENT);
+        vm.expectRevert(bytes("module down"));
+        verificationRegistry.agentMultipliers(AGENT);
     }
 
     // ── hardening ────────────────────────────────────────────────────
@@ -544,15 +530,18 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
             g.maxSellerBonusBps = uint16((r >> 40) % 10_001);
             g.maxBuyerBonusBps = uint16((r >> 56) % 10_001);
             verificationRegistry.setModule(uint8(i), address(modules[i]), g);
-            uint256[5] memory e =
-                [_fuzzCap(r >> 80), _fuzzCap(r >> 120), (r >> 160) % 20_000, (r >> 200) % 20_000, (r >> 72) % 8];
-            modules[i].setLiveSplit(e[0], e[1], e[2], e[3], e[4]);
+            uint16 sellerCap = _fuzzCap(r >> 80);
+            uint16 buyerCap = _fuzzCap(r >> 120);
+            uint16 sellerBonus = uint16((r >> 160) % 20_000);
+            uint16 buyerBonus = uint16((r >> 200) % 20_000);
+            uint8 flags = uint8((r >> 72) % 8);
+            modules[i].setLiveSplit(sellerCap, buyerCap, sellerBonus, buyerBonus, flags);
             if (!g.enabled) continue;
-            want[0] = (want[0] * _clampFuzz(e[0], g.minSellerCapBps)) / BPS;
-            want[1] = (want[1] * _clampFuzz(e[1], g.minBuyerCapBps)) / BPS;
-            want[2] += e[2] < g.maxSellerBonusBps ? e[2] : g.maxSellerBonusBps;
-            want[3] += e[3] < g.maxBuyerBonusBps ? e[3] : g.maxBuyerBonusBps;
-            if (g.canRevokeBonuses && e[4] & 1 != 0) want[4] = 1;
+            want[0] = (want[0] * _clampFuzz(sellerCap, g.minSellerCapBps)) / BPS;
+            want[1] = (want[1] * _clampFuzz(buyerCap, g.minBuyerCapBps)) / BPS;
+            want[2] += sellerBonus < g.maxSellerBonusBps ? sellerBonus : g.maxSellerBonusBps;
+            want[3] += buyerBonus < g.maxBuyerBonusBps ? buyerBonus : g.maxBuyerBonusBps;
+            if (g.canRevokeBonuses && flags & 1 != 0) want[4] = 1;
         }
         uint256 cap = want[4] == 1 ? 0 : maxTotal;
         uint256 sellerBps = (want[0] * (BPS + (want[2] < cap ? want[2] : cap))) / BPS;
@@ -570,6 +559,9 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
             assertLe(s, raw, "a fault removes every bonus");
             assertLe(b, raw);
         }
+        (uint16 sellerSettle, uint16 buyerSettle) = verificationRegistry.settlementMultipliers(AGENT);
+        assertEq(sellerSettle, sellerBps);
+        assertEq(buyerSettle, buyerBps);
         (uint16 sellerView, uint16 buyerView, bool anyFault) = verificationRegistry.agentMultipliers(AGENT);
         assertEq(sellerView, sellerBps);
         assertEq(buyerView, buyerBps);
@@ -581,8 +573,8 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         return cap < minCap ? minCap : cap;
     }
 
-    function _fuzzCap(uint256 r) private pure returns (uint256) {
-        uint256 v = uint40(r);
+    function _fuzzCap(uint256 r) private pure returns (uint16) {
+        uint16 v = uint16(r);
         return v % 4 == 0 ? v : v % 10_001;
     }
 }

@@ -10,11 +10,6 @@
           "internalType": "address"
         },
         {
-          "name": "verificationRegistry_",
-          "type": "address",
-          "internalType": "address"
-        },
-        {
           "name": "identityRegistry_",
           "type": "address",
           "internalType": "address"
@@ -114,6 +109,67 @@
           "name": "confirmed",
           "type": "bool",
           "internalType": "bool"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "creditedAudits",
+      "inputs": [
+        {
+          "name": "epoch",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "reporter",
+          "type": "address",
+          "internalType": "address"
+        },
+        {
+          "name": "modelHash",
+          "type": "bytes32",
+          "internalType": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "audits",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "creditsFor",
+      "inputs": [
+        {
+          "name": "modelHash",
+          "type": "bytes32",
+          "internalType": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "creditsPerAudit",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint32",
+          "internalType": "uint32"
         }
       ],
       "stateMutability": "view"
@@ -326,6 +382,38 @@
     },
     {
       "type": "function",
+      "name": "maxCreditsPerModelPerEpoch",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint32",
+          "internalType": "uint32"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "modelCreditsPerAudit",
+      "inputs": [
+        {
+          "name": "modelHash",
+          "type": "bytes32",
+          "internalType": "bytes32"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "credits",
+          "type": "uint32",
+          "internalType": "uint32"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
       "name": "nodeSellerBonusBps",
       "inputs": [],
       "outputs": [
@@ -461,6 +549,19 @@
     },
     {
       "type": "function",
+      "name": "requiredRole",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint32",
+          "internalType": "uint32"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
       "name": "revocationRound",
       "inputs": [
         {
@@ -480,12 +581,82 @@
     },
     {
       "type": "function",
+      "name": "rewards",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "address",
+          "internalType": "contract IAntseedVerificationRewards"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "sellerPools",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "address",
+          "internalType": "contract IAntseedSellerPools"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
       "name": "setAuditorRegistry",
       "inputs": [
         {
           "name": "newRegistry",
           "type": "address",
           "internalType": "address"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "setCreditsPerAudit",
+      "inputs": [
+        {
+          "name": "credits",
+          "type": "uint32",
+          "internalType": "uint32"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "setMaxCreditsPerModelPerEpoch",
+      "inputs": [
+        {
+          "name": "maxCredits",
+          "type": "uint32",
+          "internalType": "uint32"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "setModelCreditsPerAudit",
+      "inputs": [
+        {
+          "name": "modelHash",
+          "type": "bytes32",
+          "internalType": "bytes32"
+        },
+        {
+          "name": "credits",
+          "type": "uint32",
+          "internalType": "uint32"
         }
       ],
       "outputs": [],
@@ -514,19 +685,6 @@
           "name": "quorum_",
           "type": "uint8",
           "internalType": "uint8"
-        }
-      ],
-      "outputs": [],
-      "stateMutability": "nonpayable"
-    },
-    {
-      "type": "function",
-      "name": "setVerificationRegistry",
-      "inputs": [
-        {
-          "name": "newRegistry",
-          "type": "address",
-          "internalType": "address"
         }
       ],
       "outputs": [],
@@ -602,17 +760,41 @@
       "stateMutability": "view"
     },
     {
-      "type": "function",
-      "name": "verificationRegistry",
-      "inputs": [],
-      "outputs": [
+      "type": "event",
+      "name": "AuditCredited",
+      "inputs": [
         {
-          "name": "",
+          "name": "epoch",
+          "type": "uint256",
+          "indexed": true,
+          "internalType": "uint256"
+        },
+        {
+          "name": "recipient",
           "type": "address",
-          "internalType": "contract IAntseedVerificationRegistry"
+          "indexed": true,
+          "internalType": "address"
+        },
+        {
+          "name": "modelHash",
+          "type": "bytes32",
+          "indexed": true,
+          "internalType": "bytes32"
+        },
+        {
+          "name": "requested",
+          "type": "uint256",
+          "indexed": false,
+          "internalType": "uint256"
+        },
+        {
+          "name": "credited",
+          "type": "uint256",
+          "indexed": false,
+          "internalType": "uint256"
         }
       ],
-      "stateMutability": "view"
+      "anonymous": false
     },
     {
       "type": "event",
@@ -623,6 +805,51 @@
           "type": "address",
           "indexed": true,
           "internalType": "address"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "event",
+      "name": "CreditsPerAuditSet",
+      "inputs": [
+        {
+          "name": "credits",
+          "type": "uint32",
+          "indexed": false,
+          "internalType": "uint32"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "event",
+      "name": "MaxCreditsPerModelPerEpochSet",
+      "inputs": [
+        {
+          "name": "maxCredits",
+          "type": "uint32",
+          "indexed": false,
+          "internalType": "uint32"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "event",
+      "name": "ModelCreditsPerAuditSet",
+      "inputs": [
+        {
+          "name": "modelHash",
+          "type": "bytes32",
+          "indexed": true,
+          "internalType": "bytes32"
+        },
+        {
+          "name": "credits",
+          "type": "uint32",
+          "indexed": false,
+          "internalType": "uint32"
         }
       ],
       "anonymous": false
@@ -692,6 +919,25 @@
           "type": "uint8",
           "indexed": false,
           "internalType": "uint8"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "event",
+      "name": "SelfAuditSkipped",
+      "inputs": [
+        {
+          "name": "agentId",
+          "type": "uint256",
+          "indexed": true,
+          "internalType": "uint256"
+        },
+        {
+          "name": "modelHash",
+          "type": "bytes32",
+          "indexed": true,
+          "internalType": "bytes32"
         }
       ],
       "anonymous": false
@@ -852,13 +1098,19 @@
     },
     {
       "type": "event",
-      "name": "VerificationRegistrySet",
+      "name": "UnknownAgentSkipped",
       "inputs": [
         {
-          "name": "verificationRegistry",
-          "type": "address",
+          "name": "agentId",
+          "type": "uint256",
           "indexed": true,
-          "internalType": "address"
+          "internalType": "uint256"
+        },
+        {
+          "name": "modelHash",
+          "type": "bytes32",
+          "indexed": true,
+          "internalType": "bytes32"
         }
       ],
       "anonymous": false
@@ -909,6 +1161,11 @@
           "internalType": "address"
         }
       ]
+    },
+    {
+      "type": "error",
+      "name": "RewardsDisabled",
+      "inputs": []
     },
     {
       "type": "error",

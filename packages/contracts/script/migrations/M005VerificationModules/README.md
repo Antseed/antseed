@@ -8,15 +8,14 @@ emissions gate, the points policy registry, the M003 contracts, staking or the p
 | N | `AntseedAuditorRegistry` | `(emissionsGate, owner)` |
 | N+1 | `AntseedVerificationRegistry` | `(emissionsGate, sellerPools, owner)` |
 | N+2 | `AntseedVerificationRewards` | `(emissionsGate, V2_MINTER_ID, owner)` |
-| N+3 | `AntseedKbfAuditsV2` | `(auditorRegistry, verificationRegistry, rewards, sellerPools, identityRegistry, owner)` |
+| N+3 | `AntseedKbfAuditsV2` | `(auditorRegistry, rewards, sellerPools, identityRegistry, owner)` |
 
 - **Auditor registry:** who may audit, in which role, and where their rewards go. A module moves to another
   auditor registry with `setAuditorRegistry`, which also drops the reports still waiting for a quorum. Only
   the owner sets a payout address, with `setAuditorPayout`, from the next epoch on; on a fresh auditor
   registry, set the payouts before the roles and they apply at once.
 - **Registry:** the module slots, the epoch clock modules share, and the points modifier itself. It starts in shadow
-  mode (`policyActive` is false): points pass unchanged. The enabled modules share at most 400,000 gas
-  (`MAX_TOTAL_MODULE_GAS`): 8 modules at the default 50,000 each.
+  mode (`policyActive` is false): points pass unchanged.
 - **Rewards:** one shared credit pool per epoch that every approved audit feeds, the claims and the
   claim delay. Credits for an epoch land only while it is the gate's current epoch; it turns claimable
   `claimDelayEpochs` whole epochs after it ends (by default 0, so at `e + 1`).
@@ -44,7 +43,7 @@ addresses and any optional setting, KBF's slot guardrails included, in a
 checkpoint, and every later run passes those to the script. A later run that asks for other values is
 refused. It compares each deployed contract's code with the local build and checks its
 constructor wiring and owner. Once the history record exists it checks only what can never change, so a
-new owner, or KBF moved to another auditor registry or verification registry, never breaks a later run. The deployment counts as active only once KBF has its slot, it is
+new owner, or KBF moved to another auditor registry, never breaks a later run. The deployment counts as active only once KBF has its slot, it is
 an audit on the rewards and the rewards have a start epoch. The runner then writes the history record `005-verification-modules`, adds
 the four contracts to `current.json` and regenerates the node's contract addresses
 (`verificationV2DeployBlock` is the auditor registry's block, the first of the four).

@@ -2,7 +2,6 @@
 pragma solidity ^0.8.24;
 
 import { IAntseedAuditorRegistry } from "../../interfaces/IAntseedAuditorRegistry.sol";
-import { IERC8004Registry } from "../../interfaces/IERC8004Registry.sol";
 import { IVerificationModule, VerificationEffects } from "../../interfaces/IVerificationModule.sol";
 import { AntseedVerificationModuleBase } from "../base/AntseedVerificationModuleBase.sol";
 import { VerificationLib } from "../lib/VerificationLib.sol";
@@ -72,9 +71,6 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
         uint40 validUntilEpoch;
     }
 
-    IERC8004Registry public immutable identityRegistry;
-    uint32 private immutable _roleTee;
-
     // One storage slot.
     uint16 public nodeSellerBonusBps = 0;
     uint16 public fullStackSellerBonusBps = 2_500;
@@ -120,23 +116,15 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
     event TeeAttestationRevoked(uint256 indexed epoch, uint256 indexed agentId, bytes32 evidenceHash);
     event TeeAttestationCleared(uint256 indexed agentId, uint256 revocationRound);
 
-    error NotAuditor();
     error AlreadyReported();
     error StaleEpoch();
     error StaleRound();
     error StaleOwner();
     error SelfAudit();
 
-    constructor(
-        address auditorRegistry_,
-        address verificationRegistry_,
-        address identityRegistry_,
-        address initialOwner
-    ) AntseedVerificationModuleBase(auditorRegistry_, verificationRegistry_, initialOwner) {
-        if (identityRegistry_.code.length == 0) revert InvalidAddress();
-        identityRegistry = IERC8004Registry(identityRegistry_);
-        _roleTee = IAntseedAuditorRegistry(auditorRegistry_).ROLE_TEE_ATTESTATION();
-    }
+    constructor(address auditorRegistry_, address identityRegistry_, address initialOwner)
+        AntseedVerificationModuleBase(auditorRegistry_, identityRegistry_, address(0), address(0), initialOwner)
+    { }
 
     // ═══════════════════════════════════════════════════════════════════
     //                        ADMIN
@@ -197,9 +185,7 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
 
         uint256 epoch = currentEpoch();
         if (expectedEpoch != epoch) revert StaleEpoch();
-        if (!auditorRegistry.canActAt(msg.sender, epoch, _roleTee)) revert NotAuditor();
-        address reporter = auditorRegistry.payoutOfAt(msg.sender, epoch);
-        if (reporter == address(0)) reporter = msg.sender;
+        address reporter = _requireAuditor(epoch);
         (bool known, address owner) = VerificationLib.agentOwner(identityRegistry, agentId);
         if (!known) revert VerificationLib.UnknownAgent();
         address targetOwner = revoke ? _revokeTargetOwner(agentId, epoch, owner) : owner;
@@ -295,6 +281,14 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
     /// @notice Whether `agentId` has an unexpired attestation confirmed under its current owner.
     function isTeeVerified(uint256 agentId) external view returns (bool) {
         return _isLive(agentId, _latest[agentId]);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //                        INTERNAL
+    // ═══════════════════════════════════════════════════════════════════
+
+    function _requiredRole(IAntseedAuditorRegistry registry) internal view override returns (uint32) {
+        return registry.ROLE_TEE_ATTESTATION();
     }
 
     function _revokeTargetOwner(uint256 agentId, uint256 epoch, address currentOwner) private view returns (address) {

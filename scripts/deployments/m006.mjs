@@ -101,7 +101,7 @@ export function validateBaseline(canonical) {
 
 /** The constructor arguments, in Solidity order, from the checkpoint or record configuration. */
 export function expectedConstructorArguments(config) {
-  return [config.auditorRegistry, config.verificationRegistry, config.identityRegistry, config.owner];
+  return [config.auditorRegistry, config.identityRegistry, config.owner];
 }
 
 export function recordErrors(record) {
@@ -152,7 +152,7 @@ async function collectReceipts(context, checkpoint) {
 
 /**
  * What the module must read back. Once `recorded`, only what can never change: the owner may since have
- * handed it over or moved it to another auditor registry or verification registry.
+ * handed it over or moved it to another auditor registry.
  */
 export function wiringReads(checkpoint, { recorded = false } = {}) {
   return {
@@ -160,7 +160,6 @@ export function wiringReads(checkpoint, { recorded = false } = {}) {
     'identityRegistry()(address)': checkpoint.identityRegistry,
     ...(recorded ? {} : {
       'auditorRegistry()(address)': checkpoint.auditorRegistry,
-      'verificationRegistry()(address)': checkpoint.verificationRegistry,
       'owner()(address)': checkpoint.owner,
       'pendingOwner()(address)': ZERO,
     }),

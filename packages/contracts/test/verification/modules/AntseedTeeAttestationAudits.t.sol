@@ -28,6 +28,30 @@ contract OzAgentRegistry is ERC721 {
     }
 }
 
+contract MockCustomTeeRoleAuditorRegistry {
+    address public immutable emissionsGate;
+    uint32 public immutable ROLE_TEE_ATTESTATION;
+    uint256 public revocationNonce;
+    mapping(address => uint32) public roles;
+
+    constructor(address gate_, uint32 roleTee_) {
+        emissionsGate = gate_;
+        ROLE_TEE_ATTESTATION = roleTee_;
+    }
+
+    function setRoles(address auditor, uint32 mask) external {
+        roles[auditor] = mask;
+    }
+
+    function payoutOfAt(address auditor, uint256) external pure returns (address) {
+        return auditor;
+    }
+
+    function canActAt(address auditor, uint256, uint32 requiredRole_) external view returns (bool) {
+        return requiredRole_ != 0 && (roles[auditor] & requiredRole_) == requiredRole_;
+    }
+}
+
 contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
     /// @dev The slot and guardrails M006 gives the module.
     uint8 private constant SLOT = 2;
@@ -54,9 +78,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         _deployStack();
         identity = new MockERC8004Registry();
         _enterEpoch(EPOCH - 1, 1_000);
-        tee = new AntseedTeeAttestationAudits(
-            address(registry), address(verificationRegistry), address(identity), address(this)
-        );
+        tee = new AntseedTeeAttestationAudits(address(registry), address(identity), address(this));
         verificationRegistry.setModule(SLOT, address(tee), _teeGuardrails());
         roleTee = registry.ROLE_TEE_ATTESTATION();
         _moreAuditors(4);
@@ -360,7 +382,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertFalse(tee.hasReported(agentId, false, auditors[0]), "the pending report is dropped");
 
         _submitAt(auditors[1], EPOCH, round, AntseedTeeAttestationAudits.StaleRound.selector);
-        _attestReverts(auditors[2], FULL, IMAGE, AntseedTeeAttestationAudits.NotAuditor.selector);
+        _attestReverts(auditors[2], FULL, IMAGE, AntseedVerificationModuleBase.NotAuditor.selector);
         _attest(auditors[1], FULL, IMAGE);
         assertEq(_bonus(), 0, "one report in the new round");
         assertFalse(tee.isTeeVerified(agentId));
@@ -671,7 +693,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         _attest(auditors[2], FULL, IMAGE);
         assertEq(_bonus(), 2_500);
 
-        _attestReverts(auditors[0], FULL, IMAGE, AntseedTeeAttestationAudits.NotAuditor.selector);
+        _attestReverts(auditors[0], FULL, IMAGE, AntseedVerificationModuleBase.NotAuditor.selector);
     }
 
     // ── expiry ───────────────────────────────────────────────────────
@@ -807,9 +829,8 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
 
     /// @dev Reports and confirmations need no slot; only the bonus does.
     function test_unregisteredModuleConfirmsWithoutABonus() public {
-        AntseedTeeAttestationAudits loose = new AntseedTeeAttestationAudits(
-            address(registry), address(verificationRegistry), address(identity), address(this)
-        );
+        AntseedTeeAttestationAudits loose =
+            new AntseedTeeAttestationAudits(address(registry), address(identity), address(this));
         _attestOn(loose, auditors[0], FULL, IMAGE, EVIDENCE);
         _attestOn(loose, auditors[1], FULL, IMAGE, EVIDENCE);
         assertTrue(loose.isTeeVerified(agentId));
@@ -817,9 +838,8 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
     }
 
     function test_shadowModeRecordsWithoutBonus() public {
-        AntseedTeeAttestationAudits shadow = new AntseedTeeAttestationAudits(
-            address(registry), address(verificationRegistry), address(identity), address(this)
-        );
+        AntseedTeeAttestationAudits shadow =
+            new AntseedTeeAttestationAudits(address(registry), address(identity), address(this));
         AntseedVerificationRegistry.ModuleGuardrails memory g = _teeGuardrails();
         g.enabled = false;
         verificationRegistry.setModule(SHADOW_SLOT, address(shadow), g);
@@ -842,15 +862,15 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertEq(tee.liveEffect(agentId).sellerBonusBps, 0);
     }
 
-    /// @dev A cold `liveEffect` (module, identity registry and gate untouched) fits the registry's
-    ///      minimum module stipend.
-    function test_liveEffectFitsTheMinimumStipend() public {
+    /// @dev A cold `liveEffect` (module, identity registry and gate untouched) returns the bonus and
+    ///      settles directly through the registry.
+    function test_coldLiveEffectAndSettlement() public {
         uint256 used = _coldLiveEffectGas(address(identity), new address[](0));
         console2.log("cold liveEffect gas, mock registry:", used);
     }
 
     /// @dev The same against a plain OpenZeppelin ERC721.
-    function test_liveEffectFitsTheMinimumStipendWithOzErc721() public {
+    function test_coldLiveEffectAndSettlementWithOzErc721() public {
         OzAgentRegistry nft = new OzAgentRegistry();
         nft.mint(sellerOwner, agentId);
         uint256 used = _coldLiveEffectGas(address(nft), new address[](0));
@@ -859,7 +879,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
 
     /// @dev The same against an OpenZeppelin ERC721 behind an ERC-1967 proxy, the shape of the
     ///      upgradeable ERC-8004 registry on Base: one more cold account and one more cold slot.
-    function test_liveEffectFitsTheMinimumStipendWithOzErc721Proxy() public {
+    function test_coldLiveEffectAndSettlementWithOzErc721Proxy() public {
         OzAgentRegistry implementation = new OzAgentRegistry();
         ERC1967Proxy proxy =
             new ERC1967Proxy(address(implementation), abi.encodeCall(OzAgentRegistry.mint, (sellerOwner, agentId)));
@@ -870,26 +890,22 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
     }
 
     /// @dev Confirms FULL_STACK on a fresh module reading `identityRegistry`, then, with every account
-    ///      `liveEffect` touches cooled, calls it directly with the registry's minimum stipend and
-    ///      settles through the registry at that stipend. Returns the gas the module's frame used.
+    ///      `liveEffect` touches cooled, calls it directly and settles through the registry. Returns
+    ///      the gas the module's frame used.
     function _coldLiveEffectGas(address identityRegistry, address[] memory extraCold) private returns (uint256 used) {
-        AntseedTeeAttestationAudits module = new AntseedTeeAttestationAudits(
-            address(registry), address(verificationRegistry), identityRegistry, address(this)
-        );
+        AntseedTeeAttestationAudits module =
+            new AntseedTeeAttestationAudits(address(registry), identityRegistry, address(this));
         verificationRegistry.setModule(SHADOW_SLOT, address(module), _teeGuardrails());
         _attestOn(module, auditors[0], FULL, IMAGE, EVIDENCE);
         _attestOn(module, auditors[1], FULL, IMAGE, EVIDENCE);
-        uint32 stipend = verificationRegistry.MIN_MODULE_CALL_GAS();
-        verificationRegistry.setModuleCallGasLimit(stipend);
 
         _coolAll(address(module), identityRegistry, extraCold);
-        IVerificationModule.Effect memory e = module.liveEffect{ gas: stipend }(agentId);
+        IVerificationModule.Effect memory e = module.liveEffect(agentId);
         used = vm.lastCallGas().gasTotalUsed;
         assertEq(e.sellerBonusBps, 2_500, "a cold call returns the bonus");
-        assertLt(used, stipend, "within the minimum stipend");
 
         _coolAll(address(module), identityRegistry, extraCold);
-        assertEq(_settledSellerBps(), 12_500, "a cold settlement gets the bonus at the minimum stipend");
+        assertEq(_settledSellerBps(), 12_500, "a cold settlement gets the bonus");
     }
 
     function _coolAll(address module, address identityRegistry, address[] memory extraCold) private {
@@ -970,10 +986,10 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         vm.stopPrank();
         assertFalse(tee.hasReported(999, false, auditors[0]));
 
-        _attestReverts(address(0xE0A), NODE, IMAGE, AntseedTeeAttestationAudits.NotAuditor.selector);
+        _attestReverts(address(0xE0A), NODE, IMAGE, AntseedVerificationModuleBase.NotAuditor.selector);
         address kbfOnly = address(0xCBF);
         _addAuditor(kbfOnly, registry.ROLE_KBF());
-        _attestReverts(kbfOnly, NODE, IMAGE, AntseedTeeAttestationAudits.NotAuditor.selector);
+        _attestReverts(kbfOnly, NODE, IMAGE, AntseedVerificationModuleBase.NotAuditor.selector);
     }
 
     // ── params ───────────────────────────────────────────────────────
@@ -1045,9 +1061,10 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
     }
 
     function test_storageLayoutIsPacked() public {
-        // Slot 5, after the base's two owners, two registries and round offset: bonuses (2 + 2), validity, quorum, quorumRound (6).
+        // Slot 7, after the base's two owners, auditor registry, round offset, credit caps and two credit mappings:
+        // bonuses (2 + 2), validity, quorum, quorumRound (6).
         tee.setParams(1_234, 4_321, 7, 3);
-        uint256 word = uint256(vm.load(address(tee), bytes32(uint256(5))));
+        uint256 word = uint256(vm.load(address(tee), bytes32(uint256(7))));
         assertEq(uint16(word), 1_234);
         assertEq(uint16(word >> 16), 4_321);
         assertEq(uint8(word >> 32), 7);
@@ -1056,38 +1073,63 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertEq(word >> 96, 0);
     }
 
-    function test_setVerificationRegistry() public {
-        AntseedVerificationRegistry next = new AntseedVerificationRegistry(address(gate), address(pools), address(this));
-        tee.setVerificationRegistry(address(next));
-        assertEq(address(tee.verificationRegistry()), address(next));
+    function test_rewardsDisabled() public {
+        assertEq(address(tee.rewards()), address(0));
+        assertEq(address(tee.sellerPools()), address(0));
+        assertEq(tee.requiredRole(), registry.ROLE_TEE_ATTESTATION());
+        assertEq(tee.creditsPerAudit(), 0);
+        assertEq(tee.maxCreditsPerModelPerEpoch(), 0);
+        assertEq(tee.creditsFor(IMAGE), 0);
+
+        vm.expectRevert(AntseedVerificationModuleBase.RewardsDisabled.selector);
+        tee.setCreditsPerAudit(1);
+        vm.expectRevert(AntseedVerificationModuleBase.RewardsDisabled.selector);
+        tee.setModelCreditsPerAudit(IMAGE, 1);
+        vm.expectRevert(AntseedVerificationModuleBase.RewardsDisabled.selector);
+        tee.setMaxCreditsPerModelPerEpoch(1);
+    }
+
+    function test_setAuditorRegistryChecksAndDynamicRole() public {
         vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
-        tee.setVerificationRegistry(address(0x1234));
+        tee.setAuditorRegistry(address(0x1234));
+
         MockVerificationEmissionsGate otherGate = new MockVerificationEmissionsGate();
-        AntseedVerificationRegistry foreign =
-            new AntseedVerificationRegistry(address(otherGate), address(pools), address(this));
+        AntseedAuditorRegistry foreign = new AntseedAuditorRegistry(address(otherGate), address(this));
         vm.expectRevert(AntseedVerificationModuleBase.GateMismatch.selector);
-        tee.setVerificationRegistry(address(foreign));
+        tee.setAuditorRegistry(address(foreign));
+
+        MockCustomTeeRoleAuditorRegistry zeroRole = new MockCustomTeeRoleAuditorRegistry(address(gate), 0);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
+        tee.setAuditorRegistry(address(zeroRole));
+
+        AntseedAuditorRegistry next = new AntseedAuditorRegistry(address(gate), address(this));
         vm.prank(auditors[0]);
         vm.expectRevert();
-        tee.setVerificationRegistry(address(next));
+        tee.setAuditorRegistry(address(next));
+
+        uint32 shiftedBit = uint32(1 << 7);
+        MockCustomTeeRoleAuditorRegistry shifted = new MockCustomTeeRoleAuditorRegistry(address(gate), shiftedBit);
+        shifted.setRoles(auditors[0], roleTee); // old bit only
+        shifted.setRoles(auditors[1], shiftedBit);
+        shifted.setRoles(auditors[2], shiftedBit);
+        tee.setAuditorRegistry(address(shifted));
+        assertEq(tee.requiredRole(), shiftedBit, "requiredRole reflects the new registry");
+
+        _attestReverts(auditors[0], FULL, IMAGE, AntseedVerificationModuleBase.NotAuditor.selector);
+        _attest(auditors[1], FULL, IMAGE);
+        _attest(auditors[2], FULL, IMAGE);
+        assertEq(_bonus(), 2_500, "auditors holding the new registry's role bit confirm");
     }
 
     function test_constructorChecks() public {
-        MockVerificationEmissionsGate otherGate = new MockVerificationEmissionsGate();
-        AntseedAuditorRegistry otherRegistry = new AntseedAuditorRegistry(address(otherGate), address(this));
-        vm.expectRevert(AntseedVerificationModuleBase.GateMismatch.selector);
-        new AntseedTeeAttestationAudits(
-            address(otherRegistry), address(verificationRegistry), address(identity), address(this)
-        );
         vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
-        new AntseedTeeAttestationAudits(
-            address(registry), address(verificationRegistry), address(0x1234), address(this)
-        );
+        new AntseedTeeAttestationAudits(address(registry), address(0x1234), address(this));
         vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
-        new AntseedTeeAttestationAudits(
-            address(0x1234), address(verificationRegistry), address(identity), address(this)
-        );
+        new AntseedTeeAttestationAudits(address(0x1234), address(identity), address(this));
+        MockCustomTeeRoleAuditorRegistry zeroRole = new MockCustomTeeRoleAuditorRegistry(address(gate), 0);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
-        new AntseedTeeAttestationAudits(address(registry), address(0x1234), address(identity), address(this));
+        new AntseedTeeAttestationAudits(address(zeroRole), address(identity), address(this));
+        vm.expectRevert();
+        new AntseedTeeAttestationAudits(address(identity), address(identity), address(this));
     }
 }

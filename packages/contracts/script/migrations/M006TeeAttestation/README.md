@@ -5,7 +5,7 @@ set up: KBF, the rewards, the points policy and the emissions gate stay as they 
 
 | Nonce | Contract | Constructor |
 |---|---|---|
-| N | `AntseedTeeAttestationAudits` | `(auditorRegistry, verificationRegistry, identityRegistry, owner)` |
+| N | `AntseedTeeAttestationAudits` | `(auditorRegistry, identityRegistry, owner)` |
 
 Auditors with `ROLE_TEE_ATTESTATION` check a seller's attestation off chain and report the level it
 proves. Once two payout addresses agree on the level and the image, the level is confirmed until the

@@ -358,7 +358,7 @@ contract DeployLocalFull is Script {
         address held = verificationRegistry.moduleSlot(TEE_SLOT).module;
         if (held != address(0)) return AntseedTeeAttestationAudits(held);
         vm.startBroadcast(deployerKey);
-        tee = new AntseedTeeAttestationAudits(auditorRegistry, verificationRegistry_, identityRegistry, deployer);
+        tee = new AntseedTeeAttestationAudits(auditorRegistry, identityRegistry, deployer);
         verificationRegistry.setModule(
             TEE_SLOT,
             address(tee),

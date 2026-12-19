@@ -10,7 +10,7 @@ import { AntseedTeeAttestationAudits } from "../../../verification/modules/Antse
 
 /// @notice M006: adds TEE attestation audits to the V2 verification core that M005 deployed. From
 ///         `VERIFICATION_OWNER` at `TEE_DEPLOYMENT_NONCE` (N), one create:
-///         N   `AntseedTeeAttestationAudits(auditorRegistry, verificationRegistry, identityRegistry, owner)`
+///         N   `AntseedTeeAttestationAudits(auditorRegistry, identityRegistry, owner)`
 ///         then, in the same broadcast, the module in slot 1 of the verification registry and the TEE role
 ///         for the auditors in `TEE_AUDITORS`. It changes nothing else M005 set up: KBF keeps its slot,
 ///         and an auditor keeps the roles it has (`roles | ROLE_TEE_ATTESTATION`).
@@ -105,7 +105,7 @@ contract M006DeployTeeAttestation is Script {
         if (deploy) {
             require(vm.getNonce(config.owner) == config.deploymentNonce, "M006: deployment nonce changed");
             AntseedTeeAttestationAudits created = new AntseedTeeAttestationAudits(
-                config.auditorRegistry, config.verificationRegistry, config.identityRegistry, config.owner
+                config.auditorRegistry, config.identityRegistry, config.owner
             );
             require(address(created) == predicted, "M006: unexpected address");
         }
@@ -169,7 +169,6 @@ contract M006DeployTeeAttestation is Script {
     function _check(Config memory config, AntseedTeeAttestationAudits tee) private view {
         AntseedVerificationRegistry registry = AntseedVerificationRegistry(config.verificationRegistry);
         require(address(tee.auditorRegistry()) == config.auditorRegistry, "M006: wrong auditor registry");
-        require(address(tee.verificationRegistry()) == config.verificationRegistry, "M006: wrong verification registry");
         require(address(tee.identityRegistry()) == config.identityRegistry, "M006: wrong module identity registry");
         require(tee.emissionsGate() == registry.emissionsGate(), "M006: wrong gate");
         require(tee.owner() == config.owner, "M006: wrong owner");

@@ -165,8 +165,8 @@ async function setUpWorld(input: { directory: string; rpcUrl: string; provider: 
   const auditorRegistry = await deploy('AntseedAuditorRegistry', gate.target, owner)
   const registry = await deploy('AntseedVerificationRegistry', gate.target, pools.target, owner)
   const rewards = await deploy('AntseedVerificationRewards', gate.target, keccak256(toUtf8Bytes('antseed.emissions.verification.v2')), owner)
-  const kbf = await deploy('AntseedKbfAuditsV2', auditorRegistry.target, registry.target, rewards.target, pools.target, identity.target, owner)
-  const tee = await deploy('AntseedTeeAttestationAudits', auditorRegistry.target, registry.target, identity.target, owner)
+  const kbf = await deploy('AntseedKbfAuditsV2', auditorRegistry.target, rewards.target, pools.target, identity.target, owner)
+  const tee = await deploy('AntseedTeeAttestationAudits', auditorRegistry.target, identity.target, owner)
   const contracts = { gate, pools, identity, auditorRegistry, registry, rewards, kbf, tee }
 
   // The migration's guardrails (up to +20% per side, no floor), but with `canRevokeBonuses` on, which the

@@ -2970,7 +2970,6 @@ async function m005ObserveFixture(t) {
         'owner()(address)': ADDRESS.ants,
         'pendingOwner()(address)': M004_ZERO,
         'minterId()(bytes32)': V2_MINTER_ID,
-        'verificationRegistry()(address)': M005_ADDRESSES.verificationRegistryAddress,
         'auditorRegistry()(address)': M005_ADDRESSES.auditorRegistryAddress,
         'rewards()(address)': M005_ADDRESSES.verificationRewardsAddress,
       };
@@ -3126,7 +3125,6 @@ test('M005 stays active once recorded, whatever its owner hands over or swaps, a
     owner: Object.values(M005_ADDRESSES).map((address) => [`${address} owner()(address)`, ADDRESS.registry]),
     pendingOwner: Object.values(M005_ADDRESSES).map((address) => [`${address} pendingOwner()(address)`, ADDRESS.registry]),
     auditorRegistry: [[`${kbf} auditorRegistry()(address)`, ADDRESS.channels]],
-    verificationRegistry: [[`${kbf} verificationRegistry()(address)`, ADDRESS.channels]],
   };
   const context = makeContext(8453, 'handed-over');
   await writeJsonAtomic(context.checkpointFile, m005Checkpoint());
@@ -3326,7 +3324,7 @@ test('M006 is active only once the module holds slot 1 and its auditors have the
     }
     assert.equal(address, M005_ADDRESSES.auditorRegistryAddress);
     if (signature === 'revocationNonce()(uint256)') return String(nonce);
-    if (signature === 'ROLE_TEE_ATTESTATION()(uint32)') return '8';
+    if (signature === 'ROLE_TEE_ATTESTATION()(uint32)') return '2';
     if (signature === 'roles(address)(uint32)') return String(roles[args[0]] ?? 0);
     assert.fail(`unexpected read ${address} ${signature}`);
   };
@@ -3342,11 +3340,11 @@ test('M006 is active only once the module holds slot 1 and its auditors have the
 
   const [a, b] = M006_AUDITORS;
   const auditors = { auditors: M006_AUDITORS };
-  assert.equal(isWired({ roles: { [a]: 8 } }, auditors), false, 'stopped before the second auditor');
-  assert.equal(isWired({ roles: { [a]: 1, [b]: 8 } }, auditors), false, 'a KBF auditor still needs the TEE bit');
-  assert.equal(isWired({ roles: { [a]: 9, [b]: 8 } }, auditors), true, 'other roles are kept');
-  assert.equal(isWired({ nonce: 1, roles: { [b]: 8 } }, auditors), true, 'a role revoked since the first run is the owner\'s choice');
-  assert.equal(isWired({ nonce: 3, roles: { [b]: 8 } }, { ...auditors, bootstrapRevocationNonce: 3 }), false, 'pinned on an auditor registry with earlier revocations');
+  assert.equal(isWired({ roles: { [a]: 2 } }, auditors), false, 'stopped before the second auditor');
+  assert.equal(isWired({ roles: { [a]: 1, [b]: 2 } }, auditors), false, 'a KBF auditor still needs the TEE bit');
+  assert.equal(isWired({ roles: { [a]: 3, [b]: 2 } }, auditors), true, 'other roles are kept');
+  assert.equal(isWired({ nonce: 1, roles: { [b]: 2 } }, auditors), true, 'a role revoked since the first run is the owner\'s choice');
+  assert.equal(isWired({ nonce: 3, roles: { [b]: 2 } }, { ...auditors, bootstrapRevocationNonce: 3 }), false, 'pinned on an auditor registry with earlier revocations');
 });
 
 /** A mocked chain for `m006.observe`, as `m005ObserveFixture`. Any command but git and cast fails. */
@@ -3408,10 +3406,9 @@ async function m006ObserveFixture(t) {
       'owner()(address)': ADDRESS.ants,
       'pendingOwner()(address)': M004_ZERO,
       'auditorRegistry()(address)': M005_ADDRESSES.auditorRegistryAddress,
-      'verificationRegistry()(address)': M005_ADDRESSES.verificationRegistryAddress,
       [M006_SLOT_READ]: state.slot,
       'revocationNonce()(uint256)': state.revocationNonce,
-      'ROLE_TEE_ATTESTATION()(uint32)': 8,
+      'ROLE_TEE_ATTESTATION()(uint32)': 2,
       'roles(address)(uint32)': state.roles[callArgs[0]] ?? 0,
     };
     assert.ok(Object.hasOwn(replies, signature), `unexpected call ${address} ${signature}`);
@@ -3485,9 +3482,9 @@ test('M006 resumes an interrupted broadcast with the first run\'s values and ref
   assert.match(plan.pointerChanges['auditorRegistry.roles'].after, new RegExp(M006_AUDITORS[1]));
 
   state.slot = m006Slot(M006_MODULE, { enabled: false });
-  state.roles = { [M006_AUDITORS[0]]: 9 };
+  state.roles = { [M006_AUDITORS[0]]: 3 };
   assert.equal((await m006.observe(context)).state, 'ready', 'stopped before the second auditor');
-  state.roles[M006_AUDITORS[1]] = 8;
+  state.roles[M006_AUDITORS[1]] = 2;
   const complete = await m006.observe(context);
   assert.equal(complete.state, 'active');
   assert.equal(m006.phases[0].guard(complete), false);
@@ -3541,12 +3538,11 @@ test('M006 stays active once recorded, sends nothing on a rerun and still checks
   const { directory, makeContext, state } = await m006ObserveFixture(t);
   const context = makeContext(8453, 'recorded');
   await writeJsonAtomic(context.checkpointFile, m006Checkpoint({ auditors: M006_AUDITORS }));
-  Object.assign(state, { deployed: true, slot: m006Slot(), roles: Object.fromEntries(M006_AUDITORS.map((auditor) => [auditor, 8])) });
+  Object.assign(state, { deployed: true, slot: m006Slot(), roles: Object.fromEntries(M006_AUDITORS.map((auditor) => [auditor, 2])) });
   const changes = {
     [`${M006_MODULE} owner()(address)`]: ADDRESS.registry,
     [`${M006_MODULE} pendingOwner()(address)`]: ADDRESS.registry,
     [`${M006_MODULE} auditorRegistry()(address)`]: ADDRESS.registry,
-    [`${M006_MODULE} verificationRegistry()(address)`]: ADDRESS.registry,
   };
   for (const [read, value] of Object.entries(changes)) {
     state.replies = { [read]: value };
