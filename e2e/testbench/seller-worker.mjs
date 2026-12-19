@@ -25,7 +25,7 @@ async function start({ id, dataDir, configPath, bootstrapNodes, payments, ports 
     if (!pluginDir) throw new Error(`Unsupported plugin ${providerConfig.plugin}`);
     const plugin = (await import(join(repo, 'plugins', pluginDir, 'dist/index.js'))).default;
     const runtimeEnv = buildSellerPluginRuntimeEnv(config.seller, name);
-    const provider = await plugin.createProvider(buildPluginConfig(plugin.configSchema ?? plugin.configKeys ?? [], runtimeEnv));
+    const provider = await plugin.createProvider(buildPluginConfig(plugin.configSchema ?? plugin.configKeys ?? [], { ...runtimeEnv, ANTSEED_DATA_DIR: dataDir }));
     if (provider.init) await provider.init();
     started.push({ name, provider, ready: true });
     const categories = Object.fromEntries(Object.entries(providerConfig.services).filter(([, service]) => service.categories?.length).map(([serviceId, service]) => [serviceId, service.categories]));

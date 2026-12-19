@@ -17,7 +17,7 @@ import {
 } from './service-api.js';
 
 /** Newest metadata version this build signs and understands. */
-export const METADATA_VERSION = 19;
+export const METADATA_VERSION = 20;
 /** Oldest announced metadata version buyers still accept from sellers. */
 export const MIN_SUPPORTED_METADATA_VERSION = 10;
 /**
@@ -62,6 +62,11 @@ export const REFERENCE_VIDEO_PRICING_METADATA_VERSION = 17;
 export const INPUT_IMAGE_PRICING_METADATA_VERSION = 18;
 /** v19: services may announce the reasoning efforts they support. */
 export const REASONING_EFFORTS_METADATA_VERSION = 19;
+/**
+ * First version that tells a cached-input price of exactly 0 apart from none
+ * announced. Older documents sign both as 0, which buyers read as the input price.
+ */
+export const FREE_CACHED_INPUT_METADATA_VERSION = 20;
 export const WELL_KNOWN_SERVICE_CATEGORIES = [
   "privacy",
   "legal",

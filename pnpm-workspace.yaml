@@ -6,3 +6,34 @@ packages:
 
 catalog:
   typescript: ^7.0.2
+
+nodeLinker: hoisted
+shamefullyHoist: true
+linkWorkspacePackages: true
+preferWorkspacePackages: true
+
+overrides:
+  webpack: ^5.95.0
+  electron: 31.7.6
+
+patchedDependencies:
+  cli-highlight: patches/cli-highlight.patch
+  '@sigstore/core@3.2.1': patches/@sigstore__core@3.2.1.patch
+
+allowBuilds:
+  '@parcel/watcher': true
+  better-sqlite3: true
+  bufferutil: true
+  electron: true
+  esbuild: true
+  keccak: true
+  keytar: true
+  koffi: true
+  node-datachannel: true
+  utf-8-validate: true
+  workerd: true
+
+  core-js: false
+  core-js-pure: false
+  protobufjs: false
+  tesseract.js: false

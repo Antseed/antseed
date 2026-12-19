@@ -116,6 +116,7 @@ if (!adapter) throw new Error('Unsupported stream transform');
 // On first response headers:
 const startResponse = adapter.adaptStart(providerResponse);
 // startResponse.headers['content-type'] === 'text/event-stream'
+// Forward startResponse.body when non-empty (providers may send initial SSE events with headers)
 
 // On each incoming SSE chunk:
 const outChunks = adapter.adaptChunk(incomingChunk);
@@ -124,6 +125,33 @@ const outChunks = adapter.adaptChunk(incomingChunk);
 
 The same pattern applies for any supported stream transform between Anthropic
 Messages, OpenAI Chat Completions, and OpenAI Responses.
+
+Every adapted stream ends exactly once, in the target protocol's own way. The
+source's ending (`message_stop` or a stop reason, a `finish_reason` or
+`[DONE]`, `response.completed` or `response.incomplete`) becomes the target's.
+A failure (an `event: error` frame, an error event, `response.failed`) becomes
+the target's failure: an `error` event for Messages, `response.failed` for
+Responses, and a data line with an `error` object and no `[DONE]` for Chat
+Completions. Nothing the source sends after its ending reaches the client.
+Pass the stream's last chunk with `done: true`. That is where a stream that
+stopped without saying how it ended is reported as cut off, and where a Chat
+Completions source's finish is rendered, so without it neither gets an ending.
+
+One ending is changed on purpose: an answer with no text and no tool call whose
+finish reason is a normal end (`stop` / `end_turn`, `tool_calls` / `tool_use`,
+or none — nothing at all, only reasoning, or only whitespace) reaches a
+streaming Responses client as `response.failed` with `server_error`, not as an
+empty `response.completed`, letting the client retry instead of ending its turn
+silently. This holds for a stream and for a whole answer rendered as one
+(`transformResponse` with `streamRequested`). A stop at the output or context
+limit (`length` / `max_tokens` / `model_context_window_exceeded`) or by a
+content filter stays `incomplete`, an explicit `stop_sequence` or `pause_turn`
+retains its own outcome, and a refusal stays an answer. The streaming adapter's
+`outcome()` reports the canonical terminal verdict
+(`'completed'`, `'incomplete'`, `'no_answer'`, `'error'`, `'cut_off'`, or
+`null` until the stream ends — for a Responses client `'no_answer'` ends the
+stream as `response.failed`, while Messages and Chat Completions clients still
+receive their normal closing frames).
 
 ## API Reference
 
@@ -140,10 +168,12 @@ selectTargetProtocolForRequest(requestProtocol, supportedProtocols): TargetProto
 ### Requests
 
 ```ts
-transformRequest(request, { from, to, streamRequested }): ServiceApiRequestTransformResult | null
+transformRequest(request, { from, to, streamRequested, chatCacheControl }): ServiceApiRequestTransformResult | null
 ```
 
 `from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`.
+
+`chatCacheControl` is off by default. When set to `true` for an `openai-chat-completions` target, it keeps the Anthropic-style `cache_control: { type: 'ephemeral' }` breakpoints the client declared (including request-level `cache_control` and validated `ttl` of `'5m'` or `'1h'`; any other `ttl` value is omitted) on the exact system blocks, message content parts, tool results, and tool definitions without synthesizing new ones. A marked tool call with no text beside it is not carried (Chat Completions has no place for it). Strict OpenAI-compatible upstreams may reject `cache_control` or content-part arrays on text-only `system`, `assistant`, or `tool` messages, and the adapter does not retry without them.
 
 `transformRequest`'s result carries `includeReasoning`: the client asked for the model's reasoning. That is a Responses request whose `include` lists `reasoning.encrypted_content`, a Chat Completions request that names a `reasoning_effort` other than `none`, or a Messages request with `thinking` `enabled` or `adaptive`. Pass it to `transformResponse` and `createStreamingAdapter`; without it, reasoning a seller wrote on its own is left out. With it:
 
@@ -157,9 +187,10 @@ When the client sends the item or the `thinking` block back in a request for tha
 
 ```ts
 transformResponse(response, { from, to, streamRequested, fallbackModel }): SerializedHttpResponse | null
+transformResponseWithOutcome(response, { from, to, streamRequested, fallbackModel }): ServiceApiResponseTransformResult | null
 ```
 
-`from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`. When `streamRequested` is true, a successful non-stream provider response is rendered as target-protocol SSE.
+`from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`. When `streamRequested` is true, a successful non-stream provider response is rendered as target-protocol SSE. `transformResponseWithOutcome` returns `{ response, noAnswer? }`, where `noAnswer` reports the adapter's canonical no-answer verdict for any translated 2xx JSON answer.
 
 ### Streaming
 
@@ -193,9 +224,17 @@ interface SerializedHttpResponseChunk {
   done: boolean;
 }
 
+interface ServiceApiResponseTransformResult {
+  response: SerializedHttpResponse;
+  noAnswer?: boolean;
+}
+
+type StreamingResponseOutcome = 'completed' | 'incomplete' | 'no_answer' | 'error' | 'cut_off';
+
 interface StreamingResponseAdapter {
   adaptStart(response: SerializedHttpResponse): SerializedHttpResponse;
   adaptChunk(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
+  outcome?(): StreamingResponseOutcome | null;
 }
 ```
 

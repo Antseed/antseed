@@ -220,7 +220,11 @@ export function summarizeErrorResponse(response: SerializedHttpResponse): string
   return `body="${snippet}"`
 }
 
-export function requestWantsStreaming(headers: Record<string, string>, body: Uint8Array): boolean {
+export function requestWantsStreaming(
+  headers: Record<string, string>,
+  body: Uint8Array,
+  bodyFields?: Record<string, unknown> | null,
+): boolean {
   if (getHeader(headers, 'accept').toLowerCase().includes('text/event-stream')) {
     return true
   }
@@ -229,7 +233,7 @@ export function requestWantsStreaming(headers: Record<string, string>, body: Uin
     return false
   }
 
-  const parsed = parseJsonObject(body)
+  const parsed = bodyFields !== undefined ? bodyFields : parseJsonObject(body)
   return parsed?.stream === true
 }
 

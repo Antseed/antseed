@@ -25,7 +25,7 @@ export default function Page(): JSX.Element {
         cmp="coding/pricing"
         title="Frontier models,"
         accent="at a fraction of the plan price."
-        lead="Pay per request at the lowest market price. No usage limits, no subscription."
+        lead="Pay per request at the best available price. No usage limits, no subscription."
       />
       <Connect />
       <EndpointDuo
