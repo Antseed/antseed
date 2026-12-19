@@ -14,12 +14,11 @@ interface IAntseedVerificationRegistry {
     function policyActive() external view returns (bool);
 
     /// @notice The seller and buyer multipliers for a settlement of `agentId` now, in bps (10,000
-    ///         neutral), as `points` applies them once the policy is active. Consumes all its gas when
-    ///         the caller left too little for a module call's full stipend, so a settler cannot
-    ///         starve a module to skip its penalty; a module that fails is skipped.
+    ///         neutral), as `points` applies them once the policy is active. Calls every enabled
+    ///         module directly and reverts if any enabled module reverts.
     function settlementMultipliers(uint256 agentId) external view returns (uint16 sellerBps, uint16 buyerBps);
 
-    /// @notice The same multipliers, and whether a fault is live, for off-chain readers; never
-    ///         reverts for lack of gas.
+    /// @notice The same multipliers, and whether a fault is live, for off-chain readers. Calls every
+    ///         enabled module directly and reverts if any enabled module reverts.
     function agentMultipliers(uint256 agentId) external view returns (uint16 sellerBps, uint16 buyerBps, bool anyFault);
 }

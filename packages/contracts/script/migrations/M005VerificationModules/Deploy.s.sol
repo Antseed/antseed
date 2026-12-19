@@ -21,7 +21,7 @@ interface IM005UsageAccounting {
 ///         N   `AntseedAuditorRegistry(emissionsGate, owner)`
 ///         N+1 `AntseedVerificationRegistry(emissionsGate, sellerPools, owner)`
 ///         N+2 `AntseedVerificationRewards(emissionsGate, V2_MINTER_ID, owner)`
-///         N+3 `AntseedKbfAuditsV2(auditorRegistry, verificationRegistry, rewards, sellerPools, identityRegistry, owner)`
+///         N+3 `AntseedKbfAuditsV2(auditorRegistry, rewards, sellerPools, identityRegistry, owner)`
 ///         then, in the same broadcast, the wiring the verification owner can do itself: KBF in slot 0 of
 ///         the verification registry, KBF as an audit on the rewards contract, the rewards start epoch,
 ///         and the optional timing settings and auditor roles. The rewards always start (by default in
@@ -150,7 +150,7 @@ contract M005DeployVerificationModules is Script {
             _expectNonce(config, 3);
             require(
                 address(
-                    new AntseedKbfAuditsV2(p[0], p[1], p[2], config.sellerPools, config.identityRegistry, config.owner)
+                    new AntseedKbfAuditsV2(p[0], p[2], config.sellerPools, config.identityRegistry, config.owner)
                 ) == p[3],
                 "M005: unexpected address"
             );
@@ -296,10 +296,6 @@ contract M005DeployVerificationModules is Script {
         require(d.rewards.minterId() == V2_MINTER_ID, "M005: wrong rewards minter id");
 
         require(address(d.kbf.auditorRegistry()) == address(d.auditorRegistry), "M005: wrong KBF auditor registry");
-        require(
-            address(d.kbf.verificationRegistry()) == address(d.verificationRegistry),
-            "M005: wrong KBF verification registry"
-        );
         require(d.kbf.emissionsGate() == gate, "M005: wrong KBF gate");
         require(address(d.kbf.rewards()) == address(d.rewards), "M005: wrong KBF rewards");
         require(address(d.kbf.sellerPools()) == config.sellerPools, "M005: wrong KBF seller pools");

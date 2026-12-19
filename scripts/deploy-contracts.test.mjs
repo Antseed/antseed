@@ -2966,7 +2966,6 @@ async function m005ObserveFixture(t) {
         'owner()(address)': ADDRESS.ants,
         'pendingOwner()(address)': M004_ZERO,
         'minterId()(bytes32)': V2_MINTER_ID,
-        'verificationRegistry()(address)': M005_ADDRESSES.verificationRegistryAddress,
         'auditorRegistry()(address)': M005_ADDRESSES.auditorRegistryAddress,
         'rewards()(address)': M005_ADDRESSES.verificationRewardsAddress,
       };
@@ -3122,7 +3121,6 @@ test('M005 stays active once recorded, whatever its owner hands over or swaps, a
     owner: Object.values(M005_ADDRESSES).map((address) => [`${address} owner()(address)`, ADDRESS.registry]),
     pendingOwner: Object.values(M005_ADDRESSES).map((address) => [`${address} pendingOwner()(address)`, ADDRESS.registry]),
     auditorRegistry: [[`${kbf} auditorRegistry()(address)`, ADDRESS.channels]],
-    verificationRegistry: [[`${kbf} verificationRegistry()(address)`, ADDRESS.channels]],
   };
   const context = makeContext(8453, 'handed-over');
   await writeJsonAtomic(context.checkpointFile, m005Checkpoint());

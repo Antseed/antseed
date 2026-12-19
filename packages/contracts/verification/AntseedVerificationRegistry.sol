@@ -21,14 +21,15 @@ import { IVerificationModule, VerificationEffects } from "../interfaces/IVerific
 ///         seller and buyer points by the agent's multipliers. It starts off (`policyActive`, shadow
 ///         mode): points pass unchanged while `agentMultipliers` already shows what would apply.
 ///
-///         Multipliers: every enabled module is asked for its live effect on the agent with a fixed gas
-///         stipend; a module that reverts, runs out of that stipend or returns too little data is
-///         skipped (fail open), and every effect is clamped to its slot's guardrails. The stipends of all
-///         enabled modules together never exceed `MAX_TOTAL_MODULE_GAS`. With no enabled
-///         module this costs one storage read. Seller caps and buyer caps multiply separately; seller
-///         and buyer bonuses add up separately, each to `maxTotalBonusBps`; an allowed fault turns every
-///         bonus off. The seller gets `sellerCap * (1 + sellerBonus)` and the buyer
-///         `buyerCap * (1 + buyerBonus)`, never more than the seller.
+///         Multipliers: every enabled module is asked directly for its live effect on the agent, and
+///         every effect is clamped to its slot's guardrails. Modules are owner-registered and trusted;
+///         if an enabled module reverts, multiplier reads and `points` revert rather than skipping it
+///         (on settlement, `AntseedUsageAccounting` catches policy reverts, records zero points, and
+///         lets USDC settlement complete). With no enabled module this costs one storage read. Seller
+///         caps and buyer caps multiply separately; seller and buyer bonuses add up separately, each to
+///         `maxTotalBonusBps`; an allowed fault turns every bonus off. The seller gets
+///         `sellerCap * (1 + sellerBonus)` and the buyer `buyerCap * (1 + buyerBonus)`, never more than
+///         the seller.
 ///
 ///         Epochs: audits only ever target `currentEpoch()`. An epoch closes the second the next one
 ///         starts; no module records anything about it after that.
@@ -36,24 +37,6 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPo
     uint256 public constant BPS = 10_000;
     uint8 public constant MAX_MODULES = 16;
     uint16 public constant MAX_GOOD_BONUS_BPS = 10_000;
-    uint32 public constant MIN_MODULE_CALL_GAS = 25_000;
-    uint32 public constant MAX_MODULE_CALL_GAS = 250_000;
-    /// @notice Most gas the stipends of all enabled modules may add up to. A settlement whose points read
-    ///         runs out of gas keeps 1/64 of it in each caller; this bounds what is kept below what the rest
-    ///         of the settlement costs, so it fails instead of recording zero points.
-    uint32 public constant MAX_TOTAL_MODULE_GAS = 400_000;
-    /// @dev Bytes of an ABI-encoded `Effect`: five words.
-    uint256 private constant EFFECT_BYTES = 160;
-
-    /// @dev Gas enforcement mode for `_liveEffect`:
-    ///      `VIEW`: no stipend check (off-chain views).
-    ///      `STRICT_CONSUME`: burn all frame gas via `invalid()` (the settlement path) so
-    ///      `AntseedUsageAccounting`'s `try/catch` cannot catch a clean revert and silently zero
-    ///      points while letting `AntseedChannels.settle()` succeed in a gas-starvation poison band.
-    enum GasMode {
-        VIEW,
-        STRICT_CONSUME
-    }
 
     /// @notice The guardrails a slot's effects are clamped to.
     /// @param minSellerCapBps Floor on the seller cap (10,000: the module can never cut the seller).
@@ -100,14 +83,12 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPo
     /// @dev Bit `i` is set while slot `i` holds an enabled module.
     uint16 private _enabledSlotsMask;
     uint16 public maxTotalBonusBps = 10_000;
-    uint32 public moduleCallGasLimit = 50_000;
 
     ModuleSlot[16] private _slots;
     mapping(address module => uint8 slotPlusOne) public moduleSlotPlusOne;
 
     event PolicyActiveSet(bool active);
     event MaxTotalBonusBpsSet(uint16 maxTotalBonusBps);
-    event ModuleCallGasLimitSet(uint32 gasLimit);
     event ModuleConfigured(uint8 indexed slotIdx, address indexed module, ModuleSlot slot);
     event ModuleRemoved(uint8 indexed slotIdx, address indexed module);
 
@@ -143,14 +124,6 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPo
         emit MaxTotalBonusBpsSet(maxTotalBonusBps_);
     }
 
-    /// @notice The gas each module call gets, within `MAX_TOTAL_MODULE_GAS` for the modules enabled now.
-    function setModuleCallGasLimit(uint32 gasLimit) external onlyOwner {
-        if (gasLimit < MIN_MODULE_CALL_GAS || gasLimit > MAX_MODULE_CALL_GAS) revert InvalidValue();
-        _checkModuleGasBudget(_enabledSlotsMask, gasLimit);
-        moduleCallGasLimit = gasLimit;
-        emit ModuleCallGasLimitSet(gasLimit);
-    }
-
     /// @notice Puts `module` in slot `slotIdx` with `guardrails`. A module holds at most one slot.
     function setModule(uint8 slotIdx, address module, ModuleGuardrails calldata guardrails) external onlyOwner {
         if (slotIdx >= MAX_MODULES) revert InvalidSlot();
@@ -161,8 +134,6 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPo
         ) revert InvalidValue();
         uint8 held = moduleSlotPlusOne[module];
         if (held != 0 && held != slotIdx + 1) revert ModuleInOtherSlot();
-        uint16 nextMask = _maskWith(slotIdx, guardrails.enabled);
-        _checkModuleGasBudget(nextMask, moduleCallGasLimit);
         ModuleSlot storage slot = _slots[slotIdx];
         address previous = slot.module;
         if (previous != address(0) && previous != module) delete moduleSlotPlusOne[previous];
@@ -174,7 +145,7 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPo
         slot.maxSellerBonusBps = guardrails.maxSellerBonusBps;
         slot.maxBuyerBonusBps = guardrails.maxBuyerBonusBps;
         slot.canRevokeBonuses = guardrails.canRevokeBonuses;
-        _enabledSlotsMask = nextMask;
+        _enabledSlotsMask = _maskWith(slotIdx, guardrails.enabled);
         emit ModuleConfigured(slotIdx, module, slot);
     }
 
@@ -189,10 +160,8 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPo
 
     function setModuleEnabled(uint8 slotIdx, bool enabled) external onlyOwner {
         ModuleSlot storage slot = _usedSlot(slotIdx);
-        uint16 nextMask = _maskWith(slotIdx, enabled);
-        _checkModuleGasBudget(nextMask, moduleCallGasLimit);
         slot.enabled = enabled;
-        _enabledSlotsMask = nextMask;
+        _enabledSlotsMask = _maskWith(slotIdx, enabled);
         emit ModuleConfigured(slotIdx, slot.module, slot);
     }
 
@@ -201,8 +170,9 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPo
     // ═══════════════════════════════════════════════════════════════════
 
     /// @inheritdoc IAntseedPointsModifier
-    /// @dev A failing module is already skipped in `_settlementMultipliers`; a settler that starves it
-    ///      of gas fails the settlement, never skips a penalty.
+    /// @dev Calls every enabled module directly. If any enabled module reverts, this call reverts;
+    ///      `AntseedUsageAccounting` catches policy reverts so USDC settlement still completes with zero
+    ///      points recorded.
     function points(bytes32, address, address seller, uint256 sellerPoints, uint256 buyerPoints)
         external
         view
@@ -228,7 +198,9 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPo
         override
         returns (uint16 sellerBps, uint16 buyerBps, bool anyFault)
     {
-        Aggregate memory a = _aggregateLive(agentId, _enabledSlotsMask, GasMode.VIEW);
+        uint256 mask = _enabledSlotsMask;
+        if (mask == 0) return (uint16(BPS), uint16(BPS), false);
+        Aggregate memory a = _aggregateLive(agentId, mask);
         (sellerBps, buyerBps) = _multipliers(a);
         anyFault = a.fault;
     }
@@ -275,15 +247,6 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPo
         return enabled ? _enabledSlotsMask | bit : _enabledSlotsMask & ~bit;
     }
 
-    /// @dev Reverts when the stipends of the slots in `mask` add up to more than `MAX_TOTAL_MODULE_GAS`.
-    function _checkModuleGasBudget(uint16 mask, uint32 gasLimit) private pure {
-        uint256 enabledCount;
-        for (uint256 m = mask; m != 0; m &= m - 1) {
-            ++enabledCount;
-        }
-        if (enabledCount * uint256(gasLimit) > MAX_TOTAL_MODULE_GAS) revert InvalidValue();
-    }
-
     /// @dev The seller's agent id; 0 when unknown or unreadable.
     function _agentId(address seller) private view returns (uint256) {
         try sellerPools.agentIdForSeller(seller) returns (uint256 agentId) {
@@ -296,18 +259,17 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPo
     function _settlementMultipliers(uint256 agentId) private view returns (uint16, uint16) {
         uint256 mask = _enabledSlotsMask;
         if (mask == 0) return (uint16(BPS), uint16(BPS));
-        return _multipliers(_aggregateLive(agentId, mask, GasMode.STRICT_CONSUME));
+        return _multipliers(_aggregateLive(agentId, mask));
     }
 
     /// @param mask The slots to ask, every one of them enabled.
-    function _aggregateLive(uint256 agentId, uint256 mask, GasMode gasMode) private view returns (Aggregate memory a) {
+    function _aggregateLive(uint256 agentId, uint256 mask) private view returns (Aggregate memory a) {
         a.sellerCap = BPS;
         a.buyerCap = BPS;
         for (uint256 i; mask != 0; ++i) {
             if (mask & 1 != 0) {
                 ModuleSlot memory slot = _slots[i];
-                (bool ok, uint256[5] memory e) = _liveEffect(slot.module, agentId, gasMode);
-                if (ok) _fold(a, slot, e);
+                _fold(a, slot, IVerificationModule(slot.module).liveEffect(agentId));
             }
             mask >>= 1;
         }
@@ -318,41 +280,12 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPo
     }
 
     /// @dev Folds one slot's effect into `a`, clamped to the slot's guardrails.
-    function _fold(Aggregate memory a, ModuleSlot memory slot, uint256[5] memory e) private pure {
-        a.sellerCap = (a.sellerCap * _clampCap(e[0], slot.minSellerCapBps)) / BPS;
-        a.buyerCap = (a.buyerCap * _clampCap(e[1], slot.minBuyerCapBps)) / BPS;
-        a.sellerBonus += _min(e[2], slot.maxSellerBonusBps);
-        a.buyerBonus += _min(e[3], slot.maxBuyerBonusBps);
-        if (slot.canRevokeBonuses && e[4] & VerificationEffects.FLAG_FAULT != 0) a.fault = true;
-    }
-
-    /// @dev `module.liveEffect(agentId)` as one staticcall with the module stipend into a fixed
-    ///      five-word buffer, so neither a gas-hungry module nor an oversized or malformed return can
-    ///      revert the caller; `ok` only with a full `Effect` returned. The words are read raw and
-    ///      clamped by the caller, never ABI-validated. On `STRICT_CONSUME` (the settlement path), a
-    ///      call that cannot get its full stipend executes `invalid()` to consume all remaining frame
-    ///      gas so outer `try/catch` blocks cannot succeed with zeroed points in an `eth_estimateGas`
-    ///      poison band.
-    function _liveEffect(address module, uint256 agentId, GasMode gasMode)
-        private
-        view
-        returns (bool ok, uint256[5] memory e)
-    {
-        bytes memory data = abi.encodeCall(IVerificationModule.liveEffect, (agentId));
-        uint256 gasLimit = moduleCallGasLimit;
-        // The callee gets at most 63/64 of the gas left; demand enough that it gets its full stipend.
-        if (gasMode == GasMode.STRICT_CONSUME && gasleft() < gasLimit + gasLimit / 63 + 10_000) {
-            assembly ("memory-safe") {
-                invalid()
-            }
-        }
-        bool success;
-        uint256 size;
-        assembly ("memory-safe") {
-            success := staticcall(gasLimit, module, add(data, 0x20), mload(data), e, EFFECT_BYTES)
-            size := returndatasize()
-        }
-        ok = success && size >= EFFECT_BYTES;
+    function _fold(Aggregate memory a, ModuleSlot memory slot, IVerificationModule.Effect memory e) private pure {
+        a.sellerCap = (a.sellerCap * _clampCap(e.sellerCapBps, slot.minSellerCapBps)) / BPS;
+        a.buyerCap = (a.buyerCap * _clampCap(e.buyerCapBps, slot.minBuyerCapBps)) / BPS;
+        a.sellerBonus += _min(e.sellerBonusBps, slot.maxSellerBonusBps);
+        a.buyerBonus += _min(e.buyerBonusBps, slot.maxBuyerBonusBps);
+        if (slot.canRevokeBonuses && e.flags & VerificationEffects.FLAG_FAULT != 0) a.fault = true;
     }
 
     /// @dev Enforces `buyer <= seller` so no combination of module guardrails or asymmetric penalty

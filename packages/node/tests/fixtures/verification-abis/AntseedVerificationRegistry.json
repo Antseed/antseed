@@ -63,45 +63,6 @@
     },
     {
       "type": "function",
-      "name": "MAX_MODULE_CALL_GAS",
-      "inputs": [],
-      "outputs": [
-        {
-          "name": "",
-          "type": "uint32",
-          "internalType": "uint32"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
-      "name": "MAX_TOTAL_MODULE_GAS",
-      "inputs": [],
-      "outputs": [
-        {
-          "name": "",
-          "type": "uint32",
-          "internalType": "uint32"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
-      "name": "MIN_MODULE_CALL_GAS",
-      "inputs": [],
-      "outputs": [
-        {
-          "name": "",
-          "type": "uint32",
-          "internalType": "uint32"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
       "name": "acceptOwnership",
       "inputs": [],
       "outputs": [],
@@ -229,19 +190,6 @@
           "name": "",
           "type": "uint16",
           "internalType": "uint16"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
-      "name": "moduleCallGasLimit",
-      "inputs": [],
-      "outputs": [
-        {
-          "name": "",
-          "type": "uint32",
-          "internalType": "uint32"
         }
       ],
       "stateMutability": "view"
@@ -507,19 +455,6 @@
     },
     {
       "type": "function",
-      "name": "setModuleCallGasLimit",
-      "inputs": [
-        {
-          "name": "gasLimit",
-          "type": "uint32",
-          "internalType": "uint32"
-        }
-      ],
-      "outputs": [],
-      "stateMutability": "nonpayable"
-    },
-    {
-      "type": "function",
       "name": "setModuleEnabled",
       "inputs": [
         {
@@ -595,19 +530,6 @@
           "type": "uint16",
           "indexed": false,
           "internalType": "uint16"
-        }
-      ],
-      "anonymous": false
-    },
-    {
-      "type": "event",
-      "name": "ModuleCallGasLimitSet",
-      "inputs": [
-        {
-          "name": "gasLimit",
-          "type": "uint32",
-          "indexed": false,
-          "internalType": "uint32"
         }
       ],
       "anonymous": false

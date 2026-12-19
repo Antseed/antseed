@@ -51,7 +51,6 @@ const wired = (): Answers => ({
   kbfAuditsV2: {
     emissionsGate: [GATE],
     auditorRegistry: [ADDRESSES.auditorRegistry],
-    verificationRegistry: [ADDRESSES.verificationRegistry],
     rewards: [ADDRESSES.verificationRewards],
     identityRegistry: [IDENTITY],
   },
@@ -99,7 +98,6 @@ describe('VerificationV2Suite', () => {
     ['rewards gate', (a) => { a.verificationRewards.emissionsGate = [OTHER]; }, /^rewards\.emissionsGate\(\) is/],
     ['KBF gate', (a) => { a.kbfAuditsV2.emissionsGate = [OTHER]; }, /^kbf\.emissionsGate\(\) is/],
     ['KBF auditor registry', (a) => { a.kbfAuditsV2.auditorRegistry = [OTHER]; }, /^kbf\.auditorRegistry\(\) is/],
-    ['KBF registry', (a) => { a.kbfAuditsV2.verificationRegistry = [OTHER]; }, /^kbf\.verificationRegistry\(\) is/],
     ['KBF rewards', (a) => { a.kbfAuditsV2.rewards = [OTHER]; }, /^kbf\.rewards\(\) is/],
     ['registry slot', (a) => { a.verificationRegistry.moduleSlotPlusOne = [0]; }, /in no verification registry slot/],
   ])('refuses another %s', async (_name, change, expected) => {

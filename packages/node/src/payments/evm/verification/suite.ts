@@ -82,7 +82,7 @@ export class VerificationV2Suite {
 
   /**
    * Checks that the four contracts are one deployment: all on one emissions gate, the KBF module naming this
-   * auditor registry, verification registry and rewards contract, and sitting in a registry slot. Whether the rewards
+   * auditor registry and rewards contract, and sitting in a registry slot. Whether the rewards
    * contract still allows KBF is not checked: the owner may stop it, and what it granted stays claimable.
    * Read once; a failure is not cached.
    */
@@ -96,14 +96,13 @@ export class VerificationV2Suite {
   }
 
   private async _assertWiring(): Promise<void> {
-    const { auditorRegistry, verificationRegistry, verificationRewards, kbfAuditsV2 } = this.addresses;
+    const { auditorRegistry, verificationRewards, kbfAuditsV2 } = this.addresses;
     const gate = await this.registry.emissionsGate();
     const links: Array<[label: string, actual: Promise<string>, expected: string]> = [
       ['auditorRegistry.emissionsGate()', this.auditorRegistry.emissionsGate(), gate],
       ['rewards.emissionsGate()', this.rewards.emissionsGate(), gate],
       ['kbf.emissionsGate()', this.kbf.emissionsGate(), gate],
       ['kbf.auditorRegistry()', this.kbf.auditorRegistry(), auditorRegistry],
-      ['kbf.verificationRegistry()', this.kbf.verificationRegistry(), verificationRegistry],
       ['kbf.rewards()', this.kbf.rewards(), verificationRewards],
     ];
     const [values, slotPlusOne] = await Promise.all([

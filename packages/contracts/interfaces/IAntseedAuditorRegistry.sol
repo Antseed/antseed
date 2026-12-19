@@ -16,8 +16,6 @@ interface IAntseedAuditorRegistry {
     event AuditorProfileSet(address indexed auditor, string name, string iconUri, string url);
 
     function ROLE_KBF() external view returns (uint32);
-    function ROLE_STATE_WITNESS() external view returns (uint32);
-    function ROLE_FRAUD_PROVER() external view returns (uint32);
     function ROLE_TEE_ATTESTATION() external view returns (uint32);
     function ROLE_BILLING() external view returns (uint32);
 
