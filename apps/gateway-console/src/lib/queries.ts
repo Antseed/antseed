@@ -17,6 +17,7 @@ export const qk = {
   status: ['status'] as const,
   update: ['update'] as const,
   settings: ['settings'] as const,
+  branding: ['branding'] as const,
   /** Client-only: a buyer restart pending after the Withdraw form turned auto-sweep off. */
   sweepRestart: ['settings', 'sweep-restart'] as const,
   workspaces: ['workspaces', 'list'] as const,
@@ -188,6 +189,11 @@ export function useMe(enabled = true) {
 
 export function useAuthConfig(enabled = true) {
   return useQuery({ queryKey: qk.authConfig, queryFn: api.auth.config, enabled })
+}
+
+/** The operator's name and logo. Older gateways and the seller dashboard answer 404: Antseed's own then. */
+export function useBranding() {
+  return useQuery({ queryKey: qk.branding, queryFn: api.settings.branding, staleTime: Infinity })
 }
 
 export function useStatus() {

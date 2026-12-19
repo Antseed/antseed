@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Gateway console: organization admins can put their company's name and logo (and an optional dark-mode logo) in place of Antseed's, in the top bar, on the sign-in page and in the browser tab, under **Settings → General → Branding**.
+
 ### Fixed
 
 - Website: on a phone, the homepage hero again offers the Telegram guide into Antseed Desktop ("Get Antseed Desktop →"); computers keep the prompt for a coding agent.

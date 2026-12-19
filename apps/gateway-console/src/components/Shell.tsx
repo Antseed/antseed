@@ -2,12 +2,13 @@ import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'rea
 import { useQueryClient } from '@tanstack/react-query'
 import { ActionMenu, Drawer, IconButton, LoadingRows, Logo, LogoMark } from '@antseed/ui'
 import { api } from '../api'
+import type { Branding } from '../api/types'
 import { useConsole } from '../app/context'
 import { useTheme, type ThemeChoice } from '../app/theme'
 import { isOrgAdmin, ROLE_LABELS, visibleNav, type PageId } from '../lib/nav'
 import { href, linkHandler, navigate, useLocation } from '../lib/router'
 import { useWalletAttention } from '../lib/attention'
-import { useSellerStatus, useStatus } from '../lib/queries'
+import { useBranding, useSellerStatus, useStatus } from '../lib/queries'
 import { startTour, tourSeen } from '../lib/tour'
 import { AccountModal } from './AccountModal'
 import { ExposureBanner } from './ExposureBanner'
@@ -22,18 +23,37 @@ export const SELLER_DOCS_URL = 'https://antseed.com/docs/provide/monitoring'
 /** `/console/migrate`: reached from the reachability banner, not the nav. */
 const MigratePage = lazy(() => import('../pages/Migrate'))
 
-/** The Antseed logo linking home; the mark alone on narrow screens. */
+/** The operator's logo or name (Settings → General), else Antseed's (the mark alone on narrow screens), linking home. */
 export function Brand({ to = 'overview', tagged, size = 26 }: { to?: string | null; tagged?: boolean; size?: number }) {
+  const branding = useBranding()
+  const own = branding.data?.name ? branding.data : null
   const content = (
     <>
-      <Logo height={size} className="gc-brand__full" />
-      <LogoMark size={26} className="gc-brand__mark" />
+      {/* Nothing until it is known: a white-labelled console must not flash the Antseed logo. */}
+      {branding.isPending ? <span style={{ height: size }} /> : own ? <OwnBrand branding={own} height={size} /> : (
+        <>
+          <Logo height={size} className="gc-brand__full" />
+          <LogoMark size={26} className="gc-brand__mark" />
+        </>
+      )}
       <span className="gc-brand__tag">Console</span>
     </>
   )
   const className = tagged ? 'gc-brand gc-brand--tagged' : 'gc-brand'
   if (to === null) return <span className={className}>{content}</span>
-  return <a className={className} href={href(to)} onClick={linkHandler(to)} aria-label="Antseed console home">{content}</a>
+  return <a className={className} href={href(to)} onClick={linkHandler(to)} aria-label={`${own?.name ?? 'Antseed'} console home`}>{content}</a>
+}
+
+/** Both logos render and CSS shows the theme's one, so a theme switch needs no script. */
+export function OwnBrand({ branding, height }: { branding: Branding; height: number }) {
+  const { name, logo, logoDark } = branding
+  if (!logo) return <span className="gc-brand__name">{name}</span>
+  return (
+    <>
+      <img src={logo} alt={name ?? ''} style={{ height }} className={logoDark ? 'gc-brand__img gc-brand__img--light' : 'gc-brand__img'} />
+      {logoDark && <img src={logoDark} alt={name ?? ''} style={{ height }} className="gc-brand__img gc-brand__img--dark" />}
+    </>
+  )
 }
 
 const NO_OPERATOR = 'No authorized wallet: nobody can withdraw funds or claim ANTS rewards'

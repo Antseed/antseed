@@ -1173,6 +1173,18 @@ export interface Preset {
 // PATCH /settings/buyer            BuyerSettingsInput → Settings  (restarts the buyer)
 // PUT   /settings/observability    ObservabilitySettings → Settings
 // PUT   /settings/telemetry        { enabled: boolean } → Settings
+// GET   /branding                  → Branding   (public: the sign-in page shows it)
+// PUT   /settings/branding         Branding → Branding
+/** The operator's own name and logo, in place of Antseed's in the console. */
+export interface Branding {
+  /** null keeps "Antseed". */
+  name: string | null
+  /** PNG, JPEG, WebP or SVG as a base64 data URL. Without one the name shows as text. */
+  logo: string | null
+  /** Used on the dark theme instead of `logo`. */
+  logoDark: string | null
+}
+
 export interface GatewayStatus {
   version: string
   publicUrl: string | null
