@@ -41,6 +41,16 @@ function clock(start = 1_000) {
   return { now: () => at, advance: (ms: number) => { at += ms; } };
 }
 
+test('a failed Codex rebuild that would add a model keeps the active catalog fingerprint', () => {
+  const log = createConfigChangeLog();
+  const first = target({ models: [{ id: 'model-a' }] });
+  const retained = { 'model-a': { contextWindow: 32_768 } };
+  assert.equal(log.recordWrite('codex', first, listed(first), retained), true);
+  const expanded = target();
+  assert.equal(log.recordWrite('codex', expanded, listed(expanded), retained), false);
+  assert.equal(log.recordWrite('codex', expanded, listed(expanded), { ...retained, 'model-b': { contextWindow: 65_536 } }), true);
+});
+
 test('a re-apply that writes what the app\'s config already says is not a change', () => {
   const time = clock();
   const log = createConfigChangeLog(time.now);
