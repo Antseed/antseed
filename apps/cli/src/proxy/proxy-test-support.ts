@@ -10,13 +10,16 @@ import type { BuyerProxy } from './buyer-proxy.js'
 export function streamingSellerStub(
   chunks: string[],
   headers: Record<string, string> = { 'content-type': 'text/event-stream' },
+  options?: { failAfterChunks?: (requestId: string) => Promise<never> | never },
 ): AntseedNode['sendRequestStream'] {
   return async (_peer, sent, callbacks) => {
     const start = { requestId: sent.requestId, statusCode: 200, headers, body: new Uint8Array() }
     callbacks.onResponseStart?.(start, { streaming: true })
     for (const [index, part] of chunks.entries()) {
-      await callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(part), done: index === chunks.length - 1 })
+      const done = !options?.failAfterChunks && index === chunks.length - 1
+      await callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(part), done })
     }
+    if (options?.failAfterChunks) return await options.failAfterChunks(sent.requestId)
     return { ...start, body: Buffer.from(chunks.join('')) }
   }
 }
@@ -53,10 +56,12 @@ export function makeProxyResponse(): {
   writableEnded: boolean
   /** Set with `writableEnded`: the reply reaches the client whole. */
   writableFinished: boolean
+  destroyed: boolean
   writeHead: (statusCode: number, headers: Record<string, string>) => unknown
   setHeader: (name: string, value: string) => unknown
   write: (chunk: string | Buffer | Uint8Array) => unknown
   end: (chunk?: string | Buffer | Uint8Array) => unknown
+  destroy: () => unknown
   once: () => unknown
   on: () => unknown
   getHeader: (name: string) => string | undefined
@@ -70,6 +75,7 @@ export function makeProxyResponse(): {
     headersSent: false,
     writableEnded: false,
     writableFinished: false,
+    destroyed: false,
     writeHead(statusCode: number, headers: Record<string, string>) {
       this.statusCode = statusCode
       this.headers = { ...pending, ...headers }
@@ -90,6 +96,10 @@ export function makeProxyResponse(): {
       }
       this.writableEnded = true
       this.writableFinished = true
+      return this
+    },
+    destroy() {
+      this.destroyed = true
       return this
     },
     once() {

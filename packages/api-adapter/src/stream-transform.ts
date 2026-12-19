@@ -159,6 +159,20 @@ export function createStreamingAdapter(
     return renderer.render(events, chunk, ending);
   };
 
+  const failStream = (
+    requestId: string,
+    message: string,
+    code: string | null = null,
+  ): SerializedHttpResponseChunk[] => {
+    if (ending !== null) return [];
+    ending = 'error';
+    return renderer.render(
+      [{ type: 'response_error', message, code }],
+      { requestId, data: new Uint8Array(0), done: true },
+      ending,
+    );
+  };
+
   return {
     adaptStart(response) {
       const start = makeStreamingStartResponse(response);
@@ -168,6 +182,7 @@ export function createStreamingAdapter(
       return part ? { ...start, body: part.data } : start;
     },
     adaptChunk,
+    failStream,
     outcome: () => ending,
   };
 }

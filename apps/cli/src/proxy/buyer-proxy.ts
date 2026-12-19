@@ -6762,13 +6762,33 @@ export class BuyerProxy {
       if (hadSentHeaders) {
         // Headers already sent (streaming), can't retry
         if (!res.writableEnded) {
-          // No final chunk came, so a translated stream has not ended in the client's protocol yet. The adapter
-          // ends it: as cut off, unless the answer had already finished.
-          const ending = streamResponseAdapter?.adaptChunk({ requestId: requestForPeer.requestId, data: new Uint8Array(0), done: true }) ?? []
-          for (const chunk of ending) {
-            writeToClient(chunk.data)
+          const hitBufferLimit = faultCode === 'buyer-stream-limit'
+          // No final chunk came, so a translated stream has not ended in the client's protocol yet.
+          // A local buffer-limit trip reports that failure explicitly; other faults end as cut off unless already finished.
+          const ending = hitBufferLimit
+            ? (streamResponseAdapter?.failStream?.(
+              requestForPeer.requestId,
+              'Response exceeded local stream buffer limit',
+              'buyer_stream_limit',
+            ) ?? [])
+            : (streamResponseAdapter?.adaptChunk({ requestId: requestForPeer.requestId, data: new Uint8Array(0), done: true }) ?? [])
+          // Mark buyer-local interruptions before ending/destroying so the ServerResponse 'close'
+          // handler records local_error instead of racing ahead as a clean 200 success or client cancel.
+          if (fault === 'buyer') {
+            const trace = traceFor(res)
+            if (trace && trace.interrupted === null) trace.interrupted = 'buyer'
           }
-          res.end()
+          if (hitBufferLimit && !ending.some((chunk) => chunk.data.length > 0)) {
+            // Native streams (and adapters that already closed) have no in-band failure signal
+            // once HTTP 200 headers are sent: abort the HTTP transfer instead of terminating
+            // cleanly with a chunked EOF.
+            res.destroy()
+          } else {
+            for (const chunk of ending) {
+              writeToClient(chunk.data)
+            }
+            res.end()
+          }
         }
         // A transport fault after the adapter already delivered a terminal answer (`completed`,
         // `incomplete`, or `no_answer`) did not interrupt what the client received: skip

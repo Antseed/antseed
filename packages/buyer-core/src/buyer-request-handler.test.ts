@@ -1,13 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BuyerRequestHandler, isRequestFreeByPrice, isRouteFreeByPrice, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
-import { VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, VIDEO_TOO_LARGE_CODE } from '@antseed/protocol/http';
+import { ANTSEED_STREAMING_RESPONSE_HEADER, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, VIDEO_TOO_LARGE_CODE } from '@antseed/protocol/http';
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
-import { hashRequest } from './response-auth.js';
+import { createResponseAuthPayload, hashRequest } from './response-auth.js';
+import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability, type WorkerE2EClient } from './worker-e2e.js';
+import { Wallet } from 'ethers';
+import { createStreamingAdapter } from '@antseed/api-adapter';
+import { BoundedChunkBuffer } from './stream-buffer.js';
 import { faultCodeOf } from './errors.js';
 import type { ProxyMux } from './proxy-mux.js';
 import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
-import type { SerializedHttpRequest, SerializedHttpResponse } from '@antseed/protocol/http';
+import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/protocol/http';
 
 const VIDEO_MODEL = {
   version: 1 as const,
@@ -874,5 +878,433 @@ describe('video download limits and permanent video_too_large retirement', () =>
     })).rejects.toThrow('Invalid video content length');
     expect(onResponseStart).not.toHaveBeenCalled();
     expect(cancelProxyRequest).toHaveBeenCalledWith('retrieve-1');
+  });
+});
+
+describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
+  const encoder = new TextEncoder();
+
+  function makeStreamingHarness(options: {
+    maxStreamBufferBytes?: number;
+    verificationStorage?: { insertResponseAuth: (record: StoredResponseAuth, context?: ResponseAuthContext) => void } | null;
+    waitForResponseAuth?: () => Promise<StoredResponseAuth>;
+    workerE2E?: WorkerE2EClient | null;
+  }) {
+    let onResponse: ProxyAnswer | null = null;
+    let onChunk: ((chunk: SerializedHttpResponseChunk) => void | Promise<void>) | null = null;
+    let resolveRegistered: (() => void) | null = null;
+    const registered = new Promise<void>((resolve) => { resolveRegistered = resolve; });
+    const cancelProxyRequest = vi.fn();
+    const sendProxyRequest = vi.fn((
+      _request: SerializedHttpRequest,
+      responseHandler: ProxyAnswer,
+      chunkHandler: (chunk: SerializedHttpResponseChunk) => void | Promise<void>,
+    ) => {
+      onResponse = responseHandler;
+      onChunk = chunkHandler;
+      resolveRegistered?.();
+    });
+    const connection = { state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn(), channelBinding: null };
+    const waitForResponseAuth = options.waitForResponseAuth ?? vi.fn(() => new Promise<never>(() => {}));
+    const handler = new BuyerRequestHandler(
+      { maxStreamBufferBytes: options.maxStreamBufferBytes, maxStreamDurationMs: 60_000 },
+      {
+        localPeerId: toPeerId('4'.repeat(40)),
+        negotiator: null,
+        verificationStorage: options.verificationStorage ?? null,
+        verificationSampler: null,
+        getConnection: async () => connection as never,
+        getMux: () => ({ sendProxyRequest, cancelProxyRequest, activeRequestCount: () => 1 } as never),
+        getVerificationMux: () => ({ waitForResponseAuth } as never),
+        registerPaymentMux: vi.fn(),
+        ...(options.workerE2E ? { workerE2E: options.workerE2E } : {}),
+      },
+    );
+    const emitStart = (
+      requestId: string,
+      statusCode = 200,
+      headers: Record<string, string> = { 'content-type': 'text/event-stream' },
+      body: Uint8Array = new Uint8Array(0),
+    ) => {
+      onResponse!({
+        requestId,
+        statusCode,
+        headers: {
+          [ANTSEED_STREAMING_RESPONSE_HEADER]: '1',
+          ...headers,
+        },
+        body,
+      }, { streamingStart: true });
+    };
+    const emitChunk = (chunk: SerializedHttpResponseChunk) => onChunk!(chunk);
+    return { handler, cancelProxyRequest, waitUntilRegistered: () => registered, emitStart, emitChunk };
+  }
+
+  it.each([
+    { label: 'SSE', headers: { 'content-type': 'text/event-stream' } },
+    { label: 'typeless SSE', headers: {} },
+    { label: 'JSON', headers: { 'content-type': 'application/json' } },
+    { label: 'binary image', headers: { 'content-type': 'image/png' } },
+  ])('fails closed on buffered (non-callback) $label streams exceeding maxStreamBufferBytes', async ({ headers }) => {
+    const { handler, cancelProxyRequest, waitUntilRegistered, emitStart, emitChunk } = makeStreamingHarness({
+      maxStreamBufferBytes: 128,
+    });
+    const req = chatRequest('buffered-overflow');
+    const pending = handler.sendRequest(chatPeer({ inputUsdPerMillion: 0, outputUsdPerMillion: 0 }), req);
+    await waitUntilRegistered();
+
+    emitStart(req.requestId, 200, headers);
+    await emitChunk({ requestId: req.requestId, data: new Uint8Array(100), done: false });
+    await emitChunk({ requestId: req.requestId, data: new Uint8Array(29), done: true });
+
+    const err = await pending.catch((e: unknown) => e);
+    expect(faultCodeOf(err)).toBe('buyer-stream-limit');
+    expect(cancelProxyRequest).toHaveBeenCalledWith(req.requestId);
+  });
+
+  it('fails closed on HTTP >= 400 error streams exceeding maxStreamBufferBytes even when onResponseChunk is set', async () => {
+    const { handler, cancelProxyRequest, waitUntilRegistered, emitStart, emitChunk } = makeStreamingHarness({
+      maxStreamBufferBytes: 128,
+    });
+    const req = chatRequest('error-stream-overflow');
+    const onStart = vi.fn();
+    const onChunk = vi.fn();
+    const pending = handler.sendRequest(chatPeer({ inputUsdPerMillion: 0, outputUsdPerMillion: 0 }), req, {
+      onResponseStart: onStart,
+      onResponseChunk: onChunk,
+    });
+    await waitUntilRegistered();
+
+    emitStart(req.requestId, 500, { 'content-type': 'application/json' });
+    await emitChunk({ requestId: req.requestId, data: new Uint8Array(100), done: false });
+    await emitChunk({ requestId: req.requestId, data: new Uint8Array(29), done: true });
+
+    expect(faultCodeOf(await pending.catch((e: unknown) => e))).toBe('buyer-stream-limit');
+    expect(cancelProxyRequest).toHaveBeenCalledWith(req.requestId);
+    expect(onStart).not.toHaveBeenCalled();
+    expect(onChunk).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      name: 'oversized-start',
+      startBytes: 101,
+      chunks: [{ bytes: 0, done: true }],
+      expectedFault: 'buyer-stream-limit',
+      expectStartCalled: false,
+    },
+    {
+      name: 'exact-start',
+      startBytes: 100,
+      chunks: [{ bytes: 0, done: true }],
+      expectedFault: null,
+      expectStartCalled: true,
+    },
+    {
+      name: 'start-plus-chunk-overflow',
+      startBytes: 60,
+      chunks: [{ bytes: 40, done: false }, { bytes: 1, done: true }],
+      expectedFault: 'buyer-stream-limit',
+      expectStartCalled: true,
+    },
+  ])('enforces streamStartResponse.body budget on bounded streams ($name)', async ({ name, startBytes, chunks, expectedFault, expectStartCalled }) => {
+    const { handler, cancelProxyRequest, waitUntilRegistered, emitStart, emitChunk } = makeStreamingHarness({
+      maxStreamBufferBytes: 100,
+    });
+    const onStart = vi.fn();
+    const req = chatRequest(name);
+    // Passing onResponseStart without onResponseChunk keeps buffered-stream enforcement active.
+    const pending = handler.sendRequest(chatPeer({ inputUsdPerMillion: 0, outputUsdPerMillion: 0 }), req, {
+      onResponseStart: onStart,
+    });
+    await waitUntilRegistered();
+    emitStart(req.requestId, 200, { 'content-type': 'text/event-stream' }, new Uint8Array(startBytes));
+    for (const part of chunks) {
+      await emitChunk({ requestId: req.requestId, data: new Uint8Array(part.bytes), done: part.done });
+    }
+    if (expectedFault) {
+      expect(faultCodeOf(await pending.catch((e: unknown) => e))).toBe(expectedFault);
+      expect(cancelProxyRequest).toHaveBeenCalledWith(req.requestId);
+    } else {
+      expect((await pending).statusCode).toBe(200);
+      expect(cancelProxyRequest).not.toHaveBeenCalled();
+    }
+    expect(onStart).toHaveBeenCalledTimes(expectStartCalled ? 1 : 0);
+  });
+
+  const makeSealedWorkerPeer = (): BuyerPeerView => {
+    const sellerWallet = new Wallet(`0x${'22'.repeat(32)}`);
+    return {
+      peerId: toPeerId(sellerWallet.address.slice(2).toLowerCase()),
+      providers: ['colony-pool'],
+      providerPricing: { 'colony-pool': { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+      capabilities: [WORKER_E2E_CAPABILITY, workerE2EProviderCapability('colony-pool')],
+    };
+  };
+
+  const makeSealedWorkerE2E = (pushStream: () => Uint8Array): WorkerE2EClient => ({
+    failover: false,
+    forget: vi.fn(),
+    seal: async (_p, request) => ({
+      recipients: ['0x' + '9'.repeat(40)],
+      recipientKeys: [{ worker: '0x' + '9'.repeat(40), key: '0'.repeat(64) }],
+      worker: '0x' + '9'.repeat(40),
+      request,
+      openBody: (body) => body,
+      pushStream,
+      verified: true,
+      usageConsistent: true,
+      usage: { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 0n },
+    }),
+  });
+
+  it.each([
+    {
+      name: 'decrypted plaintext expansion',
+      expandedBytes: 600,
+      chunks: [{ bytes: 32, done: false }, { bytes: 0, done: true }],
+      expectedForwarded: 0,
+    },
+    {
+      name: 'wire bytes without plaintext output',
+      expandedBytes: 0,
+      chunks: [{ bytes: 200, done: false }, { bytes: 60, done: true }],
+      expectedForwarded: 1,
+    },
+  ])('bounds sealed worker streams on $name even in callback mode', async ({ name, expandedBytes, chunks, expectedForwarded }) => {
+    const { handler, cancelProxyRequest, waitUntilRegistered, emitStart, emitChunk } = makeStreamingHarness({
+      maxStreamBufferBytes: 256,
+      workerE2E: makeSealedWorkerE2E(() => new Uint8Array(expandedBytes)),
+    });
+    const forwarded: Uint8Array[] = [];
+    const req = chatRequest(`sealed-${name}`);
+    const pending = handler.sendRequest(makeSealedWorkerPeer(), req, {
+      onResponseStart: () => {},
+      onResponseChunk: (chunk) => { forwarded.push(chunk.data); },
+    });
+    await waitUntilRegistered();
+    emitStart(req.requestId);
+    for (const part of chunks) {
+      await emitChunk({ requestId: req.requestId, data: new Uint8Array(part.bytes), done: part.done });
+    }
+    expect(faultCodeOf(await pending.catch((e: unknown) => e))).toBe('buyer-stream-limit');
+    expect(cancelProxyRequest).toHaveBeenCalledWith(req.requestId);
+    expect(forwarded).toHaveLength(expectedForwarded);
+  });
+
+  it('rejects a duplicate streamingStart frame instead of resetting the stream buffer counter', async () => {
+    const { handler, cancelProxyRequest, waitUntilRegistered, emitStart, emitChunk } = makeStreamingHarness({
+      maxStreamBufferBytes: 100,
+    });
+    const req = chatRequest('dup-start');
+    const pending = handler.sendRequest(chatPeer({ inputUsdPerMillion: 0, outputUsdPerMillion: 0 }), req);
+    await waitUntilRegistered();
+
+    emitStart(req.requestId);
+    await emitChunk({ requestId: req.requestId, data: new Uint8Array(80), done: false });
+    emitStart(req.requestId);
+    await emitChunk({ requestId: req.requestId, data: new Uint8Array(80), done: true });
+
+    expect(faultCodeOf(await pending.catch((e: unknown) => e))).toBe('peer-protocol-violation');
+    expect(cancelProxyRequest).toHaveBeenCalledWith(req.requestId);
+  });
+
+  it.each([
+    { label: 'undefined', value: undefined },
+    { label: 'NaN', value: Number.NaN },
+    { label: '+Infinity', value: Number.POSITIVE_INFINITY },
+    { label: '-Infinity', value: Number.NEGATIVE_INFINITY },
+  ])('falls back to the 16 MiB default cap when maxStreamBufferBytes is $label', async ({ label, value }) => {
+    const ok = makeStreamingHarness({ maxStreamBufferBytes: value });
+    const reqOk = chatRequest(`nonfinite-ok-${label}`);
+    const pOk = ok.handler.sendRequest(chatPeer({ inputUsdPerMillion: 0, outputUsdPerMillion: 0 }), reqOk);
+    await ok.waitUntilRegistered();
+    ok.emitStart(reqOk.requestId);
+    await ok.emitChunk({ requestId: reqOk.requestId, data: new Uint8Array([1, 2, 3]), done: true });
+    expect([...(await pOk).body]).toEqual([1, 2, 3]);
+
+    const over = makeStreamingHarness({ maxStreamBufferBytes: value });
+    const reqOver = chatRequest(`nonfinite-over-${label}`);
+    const pOver = over.handler.sendRequest(chatPeer({ inputUsdPerMillion: 0, outputUsdPerMillion: 0 }), reqOver);
+    await over.waitUntilRegistered();
+    over.emitStart(reqOver.requestId, 200, { 'content-type': 'text/event-stream' }, new Uint8Array(16 * 1024 * 1024 + 1));
+    expect(faultCodeOf(await pOver.catch((e: unknown) => e))).toBe('buyer-stream-limit');
+    expect(over.cancelProxyRequest).toHaveBeenCalledWith(reqOver.requestId);
+  });
+
+  it.each([0, 0.5, -10])('clamps explicit finite maxStreamBufferBytes (%s) below 1 to the 1-byte floor', async (cap) => {
+    const ok = makeStreamingHarness({ maxStreamBufferBytes: cap });
+    const reqOk = chatRequest(`floor-ok-${cap}`);
+    const pOk = ok.handler.sendRequest(chatPeer({ inputUsdPerMillion: 0, outputUsdPerMillion: 0 }), reqOk);
+    await ok.waitUntilRegistered();
+    ok.emitStart(reqOk.requestId);
+    await ok.emitChunk({ requestId: reqOk.requestId, data: new Uint8Array([42]), done: true });
+    expect([...(await pOk).body]).toEqual([42]);
+
+    const over = makeStreamingHarness({ maxStreamBufferBytes: cap });
+    const reqOver = chatRequest(`floor-over-${cap}`);
+    const pOver = over.handler.sendRequest(chatPeer({ inputUsdPerMillion: 0, outputUsdPerMillion: 0 }), reqOver);
+    await over.waitUntilRegistered();
+    over.emitStart(reqOver.requestId);
+    await over.emitChunk({ requestId: reqOver.requestId, data: new Uint8Array([42, 43]), done: true });
+    expect(faultCodeOf(await pOver.catch((e: unknown) => e))).toBe('buyer-stream-limit');
+    expect(over.cancelProxyRequest).toHaveBeenCalledWith(reqOver.requestId);
+  });
+
+  it.each([
+    { label: 'typed SSE', headers: { 'content-type': 'text/event-stream' } },
+    { label: 'typeless SSE (omitted Content-Type)', headers: {} },
+  ])('preserves full response body and verified ResponseAuth on unsealed callback $label streams exceeding maxStreamBufferBytes', async ({ label, headers }) => {
+    const sellerWallet = new Wallet(`0x${'33'.repeat(32)}`);
+    const sellerPeerId = toPeerId(sellerWallet.address.slice(2).toLowerCase());
+    const buyerPeerId = toPeerId('4'.repeat(40));
+    const peer: BuyerPeerView = {
+      peerId: sellerPeerId,
+      providers: ['openai'],
+      providerPricing: { openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+      capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
+    };
+    const req = chatRequest(`callback-large-${label}`);
+    const sseBody = encoder.encode(
+      `data: ${JSON.stringify({ choices: [{ delta: { content: 'x'.repeat(2048) } }], usage: { prompt_tokens: 10, completion_tokens: 512 } })}\n\ndata: [DONE]\n\n`,
+    );
+    const receipt = createResponseAuthPayload({
+      request: { ...req, headers: { ...req.headers, 'x-antseed-provider': 'openai' } },
+      response: { requestId: req.requestId, statusCode: 200, headers, body: sseBody },
+      buyerPeerId,
+      sellerPeerId,
+      advertisedService: 'k3',
+      provider: 'openai',
+      responseStartedAt: 1,
+      responseCompletedAt: 2,
+    }, sellerWallet);
+
+    const inserted: StoredResponseAuth[] = [];
+    const forwarded: Uint8Array[] = [];
+    // Cap is deliberately much smaller than sseBody to verify callback mode does not truncate or break receipts.
+    const { handler, waitUntilRegistered, emitStart, emitChunk } = makeStreamingHarness({
+      maxStreamBufferBytes: 128,
+      verificationStorage: { insertResponseAuth: (record) => { inserted.push(record); } },
+      waitForResponseAuth: vi.fn(async () => ({ ...receipt, receivedAt: 0, verified: false, verificationError: null })),
+    });
+
+    const pending = handler.sendRequest(peer, req, {
+      onResponseStart: () => {},
+      onResponseChunk: (chunk) => { forwarded.push(chunk.data); },
+    });
+    await waitUntilRegistered();
+
+    emitStart(req.requestId, 200, headers);
+    // Stream in small fragments across multiple chunks.
+    for (let i = 0; i < sseBody.length; i += 64) {
+      const end = Math.min(sseBody.length, i + 64);
+      await emitChunk({ requestId: req.requestId, data: sseBody.subarray(i, end), done: end === sseBody.length });
+    }
+
+    const res = await pending;
+    expect(res.body).toEqual(sseBody);
+    expect(forwarded.reduce((sum, part) => sum + part.length, 0)).toBe(sseBody.length);
+    await vi.waitFor(() => expect(inserted).toHaveLength(1));
+    expect(inserted[0]!.verified).toBe(true);
+    expect(inserted[0]!.verificationError).toBeNull();
+  });
+
+  it('sizes stream slabs to the remaining budget after the opening body (4095+1 and 4096+0/1)', async () => {
+    const origTryAppend = BoundedChunkBuffer.prototype.tryAppend;
+    const observed: BoundedChunkBuffer[] = [];
+    const spy = vi.spyOn(BoundedChunkBuffer.prototype, 'tryAppend').mockImplementation(function (this: BoundedChunkBuffer, chunk: Uint8Array) {
+      if (!observed.includes(this)) observed.push(this);
+      return origTryAppend.call(this, chunk);
+    });
+    try {
+      // 1) 4095 opening bytes under a 4096-byte cap leaves only a 1-byte slab budget.
+      const tight = makeStreamingHarness({ maxStreamBufferBytes: 4096 });
+      const reqTight = chatRequest('remaining-budget-4095-plus-1');
+      const pTight = tight.handler.sendRequest(chatPeer({ inputUsdPerMillion: 0, outputUsdPerMillion: 0 }), reqTight);
+      await tight.waitUntilRegistered();
+      tight.emitStart(reqTight.requestId, 200, { 'content-type': 'text/event-stream' }, new Uint8Array(4095));
+      await tight.emitChunk({ requestId: reqTight.requestId, data: new Uint8Array([7]), done: false });
+
+      expect(observed).toHaveLength(1);
+      const tightBuf = observed[0]!;
+      expect(tightBuf.maxBytes).toBe(1);
+      expect(tightBuf.allocatedBytes).toBeLessThanOrEqual(1);
+      expect(4095 + tightBuf.allocatedBytes).toBeLessThanOrEqual(4096);
+
+      await tight.emitChunk({ requestId: reqTight.requestId, data: new Uint8Array([8]), done: true });
+      expect(faultCodeOf(await pTight.catch((e: unknown) => e))).toBe('buyer-stream-limit');
+      expect(tight.cancelProxyRequest).toHaveBeenCalledWith(reqTight.requestId);
+
+      // 2) 4096 opening bytes under a 4096-byte cap leaves a 0-byte slab budget: 0-byte chunks succeed with 0 allocated bytes.
+      observed.length = 0;
+      const zeroOk = makeStreamingHarness({ maxStreamBufferBytes: 4096 });
+      const reqZeroOk = chatRequest('remaining-budget-4096-plus-0');
+      const pZeroOk = zeroOk.handler.sendRequest(chatPeer({ inputUsdPerMillion: 0, outputUsdPerMillion: 0 }), reqZeroOk);
+      await zeroOk.waitUntilRegistered();
+      zeroOk.emitStart(reqZeroOk.requestId, 200, { 'content-type': 'text/event-stream' }, new Uint8Array(4096));
+      await zeroOk.emitChunk({ requestId: reqZeroOk.requestId, data: new Uint8Array(0), done: false });
+      expect(observed).toHaveLength(1);
+      expect(observed[0]!.maxBytes).toBe(0);
+      expect(observed[0]!.allocatedBytes).toBe(0);
+      expect(observed[0]!.slabCount).toBe(0);
+      await zeroOk.emitChunk({ requestId: reqZeroOk.requestId, data: new Uint8Array(0), done: true });
+      expect((await pZeroOk).statusCode).toBe(200);
+      expect(zeroOk.cancelProxyRequest).not.toHaveBeenCalled();
+
+      // 3) 4096 opening bytes + 1-byte chunk fails closed with 0 allocated slab bytes.
+      observed.length = 0;
+      const zeroOver = makeStreamingHarness({ maxStreamBufferBytes: 4096 });
+      const reqZeroOver = chatRequest('remaining-budget-4096-plus-1');
+      const pZeroOver = zeroOver.handler.sendRequest(chatPeer({ inputUsdPerMillion: 0, outputUsdPerMillion: 0 }), reqZeroOver);
+      await zeroOver.waitUntilRegistered();
+      zeroOver.emitStart(reqZeroOver.requestId, 200, { 'content-type': 'text/event-stream' }, new Uint8Array(4096));
+      await zeroOver.emitChunk({ requestId: reqZeroOver.requestId, data: new Uint8Array([1]), done: true });
+      expect(observed).toHaveLength(1);
+      expect(observed[0]!.maxBytes).toBe(0);
+      expect(observed[0]!.allocatedBytes).toBe(0);
+      expect(observed[0]!.slabCount).toBe(0);
+      expect(faultCodeOf(await pZeroOver.catch((e: unknown) => e))).toBe('buyer-stream-limit');
+      expect(zeroOver.cancelProxyRequest).toHaveBeenCalledWith(reqZeroOver.requestId);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('holds event-name-only Responses terminal frames on sealed streams so later wire overflow delivers failStream error', async () => {
+    const plaintextChunks = [
+      encoder.encode('event: response.output_text.delta\ndata: {"delta":"partial"}\n\n'),
+      encoder.encode('event: response.completed\ndata: {"response":{"id":"resp_1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]}]}}\n\n'),
+    ];
+    let idx = 0;
+    const { handler, cancelProxyRequest, waitUntilRegistered, emitStart, emitChunk } = makeStreamingHarness({
+      maxStreamBufferBytes: 256,
+      workerE2E: makeSealedWorkerE2E(() => plaintextChunks[idx++] ?? new Uint8Array(0)),
+    });
+    const adapter = createStreamingAdapter({ from: 'openai-responses', to: 'anthropic-messages', fallbackModel: 'k3' })!;
+    const decoder = new TextDecoder();
+    let translated = '';
+    const req = chatRequest('sealed-responses-event-name-only');
+    const pending = handler.sendRequest(makeSealedWorkerPeer(), req, {
+      onResponseStart: () => {},
+      onResponseChunk: (chunk) => {
+        for (const out of adapter.adaptChunk(chunk)) translated += decoder.decode(out.data);
+      },
+    });
+    await waitUntilRegistered();
+    emitStart(req.requestId);
+    await emitChunk({ requestId: req.requestId, data: new Uint8Array(16), done: false });
+    await emitChunk({ requestId: req.requestId, data: new Uint8Array(16), done: false });
+    await emitChunk({ requestId: req.requestId, data: new Uint8Array(300), done: false });
+
+    expect(faultCodeOf(await pending.catch((e: unknown) => e))).toBe('buyer-stream-limit');
+    expect(cancelProxyRequest).toHaveBeenCalledWith(req.requestId);
+    expect(adapter.outcome?.()).toBeNull();
+    expect(translated).toContain('partial');
+    expect(translated).not.toContain('message_stop');
+
+    const failChunks = adapter.failStream!(req.requestId, 'Response exceeded local stream buffer limit', 'buyer_stream_limit');
+    const failText = failChunks.map((c) => decoder.decode(c.data)).join('');
+    expect(failText).toContain('event: error');
+    expect(failText).toContain('local stream buffer limit');
   });
 });

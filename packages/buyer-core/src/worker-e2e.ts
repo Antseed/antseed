@@ -1,4 +1,4 @@
-import { isStreamError, parseSseBlock, SseBlockScanner } from '@antseed/api-adapter';
+import { isStreamError, isStreamErrorType, parseSseBlock, SseBlockScanner } from '@antseed/api-adapter';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '@antseed/protocol/http';
 import type { BuyerPeerView } from './interfaces.js';
 
@@ -216,11 +216,18 @@ export function isWorkerReassign(response: SerializedHttpResponse): boolean {
   return workerErrorCode(response) === WORKER_REASSIGN_CODE;
 }
 
+function isTerminalSseEventType(type: unknown): boolean {
+  return type === 'message_stop'
+    || type === 'response.completed'
+    || type === 'response.incomplete'
+    || isStreamErrorType(type);
+}
+
 /** Whether an SSE event ends its stream: `[DONE]`, a finish or stop reason, `message_stop`, the Responses API's last event, or an error. */
 function endsStream(block: string): boolean {
   const event = parseSseBlock(block);
   if (!event) return false;
-  if (event.data.trim() === '[DONE]' || event.event === 'message_stop' || event.event === 'error') return true;
+  if (event.data.trim() === '[DONE]' || isTerminalSseEventType(event.event)) return true;
   let parsed: unknown;
   try {
     parsed = JSON.parse(event.data);
@@ -229,9 +236,13 @@ function endsStream(block: string): boolean {
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
   const data = parsed as Record<string, unknown>;
-  if (isStreamError(data)) return true;
-  if (data.type === 'message_stop' || data.type === 'response.completed' || data.type === 'response.incomplete') return true;
-  if (data.type === 'message_delta') return typeof (data.delta as { stop_reason?: unknown } | undefined)?.stop_reason === 'string';
+  if (isStreamError(data) || Boolean(data.error)) return true;
+  const type = typeof data.type === 'string' ? data.type : event.event;
+  if (isTerminalSseEventType(type)) return true;
+  if (type === 'message_delta') {
+    const stopReason = (data.delta as { stop_reason?: unknown } | undefined)?.stop_reason;
+    return typeof stopReason === 'string' && stopReason.length > 0;
+  }
   return Array.isArray(data.choices) && data.choices.some((choice) =>
     typeof (choice as { finish_reason?: unknown } | null)?.finish_reason === 'string' && (choice as { finish_reason: string }).finish_reason.length > 0);
 }
