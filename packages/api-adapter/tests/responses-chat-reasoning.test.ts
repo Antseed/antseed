@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { normalizeOpenAIResponsesRequestBody } from '../src/canonical.js';
 import { renderRequestBodyAsOpenAIChat, transformRequest, withoutAdapterReasoningItems } from '../src/request-transform.js';
 import { transformResponse } from '../src/response-transform.js';
 import { createStreamingAdapter } from '../src/stream-transform.js';
@@ -205,7 +206,7 @@ describe('chat reasoning in a translated buffered Responses answer', () => {
 });
 
 const responsesBody = (input: unknown[], extra: Record<string, unknown> = {}): Record<string, unknown> =>
-  ({ model: 'example-model', input, tools: [{ type: 'function', name: 'run', parameters: { type: 'object' } }], ...extra });
+  ({ model: 'example-model', input, tools: [{ type: 'function', name: 'run', parameters: { type: 'object' }, strict: false }], ...extra });
 
 const responsesRequest = (body: Record<string, unknown>) => ({
   requestId: 'r',
@@ -313,11 +314,16 @@ describe('Responses reasoning sent back to a chat model', () => {
     expect(reasoningContents(plain)).toEqual([]);
   });
 
-  it('drops reasoning that a built-in tool call separates from the next assistant message', () => {
+  it('drops reasoning that a tool output or a built-in tool call separates from the next assistant message', () => {
     const webSearch = { type: 'web_search_call', id: 'ws_1', status: 'completed' };
-    const messages = toChatMessages([user, REASONING_ITEM, webSearch, answer]).messages as Array<Record<string, unknown>>;
 
-    expect(messages.some((m) => 'reasoning_content' in m)).toBe(false);
+    expect(reasoningContents(toChatMessages([user, REASONING_ITEM, fnOutput, answer]))).toEqual([]);
+    // A request with a built-in call is never translated, so the hub is read directly.
+    for (const separator of [fnOutput, webSearch]) {
+      const { input } = normalizeOpenAIResponsesRequestBody(responsesBody([user, REASONING_ITEM, separator, answer]));
+      expect(input.at(-1)).toMatchObject({ type: 'message', role: 'assistant' });
+      expect(input.some((item) => 'reasoning' in item)).toBe(false);
+    }
   });
 
   it('ignores reasoning it cannot read, and reasoning no assistant output follows', () => {
@@ -414,7 +420,8 @@ describe('a Responses request asks for reasoning state', () => {
 
   it('when its include lists reasoning.encrypted_content', () => {
     expect(asks({ include: ['reasoning.encrypted_content'] })).toBe(true);
-    expect(asks({ include: ['message.output_text.logprobs'] })).toBe(false);
+    // Any other include value asks for no reasoning. (Logprobs are refused before translation.)
+    expect(asks({ include: ['web_search_call.action.sources'] })).toBe(false);
     expect(asks({})).toBe(false);
     expect(asks({ include: ['reasoning.encrypted_content'] }, 'openai-responses')).toBe(true);
   });

@@ -9,6 +9,7 @@ import {
   transformRequest,
   transformResponse,
 } from '../src/proxy/service-api-adapter.js';
+import { transformRequest as adapterTransformRequest } from '@antseed/api-adapter';
 
 function makeRequest(overrides?: Partial<SerializedHttpRequest>): SerializedHttpRequest {
   return {
@@ -516,50 +517,8 @@ describe('transformRequest responses to chat', () => {
     expect(body.stream_options).toEqual({ include_usage: true });
   });
 
-  it('converts Responses API flat tools to Chat Completions nested format', () => {
-    const responsesTools = [{ type: 'function', name: 'search', description: 'Search the web', parameters: { type: 'object' } }];
-    const request = makeResponsesRequest({
-      body: new TextEncoder().encode(JSON.stringify({
-        model: 'gpt-4.1',
-        input: 'test',
-        tools: responsesTools,
-        tool_choice: 'auto',
-      })),
-    });
-    const result = transformRequest(request, { from: 'openai-responses', to: 'openai-chat-completions' });
-    const body = JSON.parse(new TextDecoder().decode(result!.request.body)) as Record<string, unknown>;
-    expect(body.tools).toEqual([{
-      type: 'function',
-      function: { name: 'search', description: 'Search the web', parameters: { type: 'object' } },
-    }]);
-    expect(body.tool_choice).toBe('auto');
-  });
-
-  it('omits tools when only built-in Responses tools are provided', () => {
-    const request = makeResponsesRequest({
-      body: new TextEncoder().encode(JSON.stringify({
-        model: 'gpt-4.1',
-        input: 'test',
-        tools: [{ type: 'web_search' }],
-      })),
-    });
-    const result = transformRequest(request, { from: 'openai-responses', to: 'openai-chat-completions' });
-    const body = JSON.parse(new TextDecoder().decode(result!.request.body)) as Record<string, unknown>;
-    expect(body.tools).toBeUndefined();
-  });
-
-  it('remaps object tool_choice to Chat Completions nested format', () => {
-    const request = makeResponsesRequest({
-      body: new TextEncoder().encode(JSON.stringify({
-        model: 'gpt-4.1',
-        input: 'test',
-        tools: [{ type: 'function', name: 'search', parameters: { type: 'object' } }],
-        tool_choice: { type: 'function', name: 'search' },
-      })),
-    });
-    const result = transformRequest(request, { from: 'openai-responses', to: 'openai-chat-completions' });
-    const body = JSON.parse(new TextDecoder().decode(result!.request.body)) as Record<string, unknown>;
-    expect(body.tool_choice).toEqual({ type: 'function', function: { name: 'search' } });
+  it('re-exports the adapter request transformer unchanged', () => {
+    expect(transformRequest).toBe(adapterTransformRequest);
   });
 
   it('uses call_id rather than item id for multi-turn tool correlation', () => {

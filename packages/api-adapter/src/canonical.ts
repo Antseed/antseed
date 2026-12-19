@@ -2,11 +2,15 @@ import {
   adapterThinkingSignature,
   adapterThinkingTextFor,
   anthropicStopReasonToCanonical,
+  asAnthropicContentBlocks,
+  chatOutputTokenField,
   chatReasoningText,
   extractReportedUsage,
   hasReasoningText,
+  isAnthropicClientToolType,
   isNonEmptyString as isMarkableText,
   mapFinishReasonToAnthropicStopReason,
+  normalizeToolChoice,
   openAIChatFinishReason,
   openAIResponsesEnding,
   openAIResponsesItemStatus,
@@ -21,6 +25,7 @@ import {
   responsesReasoningTextFor,
   textFromResponsesContent,
   toStringContent,
+  type CanonicalToolChoice,
   type ReportedUsage,
 } from './utils.js';
 
@@ -30,11 +35,7 @@ export interface CanonicalFunctionTool {
   parameters: Record<string, unknown>;
 }
 
-export type CanonicalToolChoice =
-  | 'auto'
-  | 'none'
-  | 'required'
-  | { type: 'function'; name: string };
+export type { CanonicalToolChoice } from './utils.js';
 
 // Anthropic requires max_tokens; the OpenAI protocols treat it as optional.
 export const DEFAULT_ANTHROPIC_MAX_TOKENS = 16_384;
@@ -89,7 +90,7 @@ export function anthropicReasoningEffortFields(effort: string): Record<string, u
 
 export type CanonicalContentPart =
   | { type: 'text'; text: string }
-  | { type: 'image'; url?: string; mediaType?: string; data?: string };
+  | { type: 'image'; url?: string; mediaType?: string; data?: string; detail?: string };
 
 export type CanonicalResponseMessagePhase = 'commentary' | 'final_answer';
 
@@ -167,6 +168,8 @@ export interface CanonicalLlmRequest {
   stop?: string | string[];
   tools?: CanonicalFunctionTool[];
   toolChoice?: CanonicalToolChoice;
+  /** `false` when the client allows at most one tool call per turn. */
+  parallelToolCalls?: boolean;
   metadata?: Record<string, unknown>;
   user?: string;
   promptCacheKey?: string;
@@ -177,10 +180,13 @@ function assignToolsAndToolChoice(
   body: Record<string, unknown>,
   tools: unknown[] | undefined,
   toolChoice: unknown,
+  /** For an OpenAI body: carries the one-call limit, which `none` makes moot. Anthropic puts it on the choice. */
+  openAIToolOptions?: Pick<CanonicalLlmRequest, 'toolChoice' | 'parallelToolCalls'>,
 ): void {
   if (!tools || tools.length === 0) return;
   body.tools = tools;
   if (toolChoice !== undefined) body.tool_choice = toolChoice;
+  if (openAIToolOptions?.parallelToolCalls === false && openAIToolOptions.toolChoice !== 'none') body.parallel_tool_calls = false;
 }
 
 export type CanonicalOutputItem =
@@ -337,7 +343,7 @@ export function renderCanonicalRequestToOpenAIChatBody(
     markToolsCacheControl(tools, breakpoints.toolIndices, breakpoints.toolTtls);
   }
   const toolChoice = renderCanonicalToolChoiceToOpenAIChat(request.toolChoice);
-  assignToolsAndToolChoice(body, tools, toolChoice);
+  assignToolsAndToolChoice(body, tools, toolChoice, request);
   if (request.metadata) body.metadata = request.metadata;
   if (request.user) body.user = request.user;
   // Routes the request to the cache that holds this conversation's prefix.
@@ -346,6 +352,7 @@ export function renderCanonicalRequestToOpenAIChatBody(
   if (request.promptCacheKey) body.prompt_cache_key = request.promptCacheKey;
   const rootMarker = parseAnthropicCacheControl(breakpoints?.root);
   if (rootMarker) body.cache_control = rootMarker;
+  // No `store` here, unlike Responses: some Chat-compatible hosts reject the field.
   return body;
 }
 
@@ -399,15 +406,16 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
     ...(request.model ? { model: request.model } : {}),
     input,
     stream: request.stream,
+    // Responses stores by default; a request asking for `store: true` is refused before translation.
+    store: false,
   };
   if (typeof request.maxOutputTokens === 'number') body.max_output_tokens = request.maxOutputTokens;
   if (request.reasoningEffort !== undefined) body.reasoning = { effort: request.reasoningEffort };
   if (typeof request.temperature === 'number') body.temperature = request.temperature;
   if (typeof request.topP === 'number') body.top_p = request.topP;
-  if (request.stop !== undefined) body.stop = request.stop;
   const tools = renderCanonicalToolsToOpenAIResponses(request.tools);
   const toolChoice = renderCanonicalToolChoiceToOpenAIResponses(request.toolChoice);
-  assignToolsAndToolChoice(body, tools, toolChoice);
+  assignToolsAndToolChoice(body, tools, toolChoice, request);
   if (options.includeMetadata !== false && request.metadata) body.metadata = request.metadata;
   if (options.includeUser !== false && request.user) body.user = request.user;
   if (request.promptCacheKey) body.prompt_cache_key = request.promptCacheKey;
@@ -697,7 +705,7 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
   if (breakpoints.tools) {
     markLastToolCacheControl(tools, lastMarkerTtl(breakpoints.toolIndices, breakpoints.toolTtls));
   }
-  const toolChoice = renderCanonicalToolChoiceToAnthropic(request.toolChoice);
+  const toolChoice = renderCanonicalToolChoiceToAnthropic(request.toolChoice, request.parallelToolCalls);
   assignToolsAndToolChoice(body, tools, toolChoice);
   if (request.metadata || request.user) {
     body.metadata = {
@@ -724,8 +732,9 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
     const message = rawMessage as Record<string, unknown>;
     const role = message.role === 'assistant' ? 'assistant' : 'user';
 
-    if (Array.isArray(message.content)) {
-      appendAnthropicContentBlocks(request.input, role, message.content, request.model, inputBreakpoints);
+    const blocks = asAnthropicContentBlocks(message.content);
+    if (blocks) {
+      appendAnthropicContentBlocks(request.input, role, blocks, request.model, inputBreakpoints);
       continue;
     }
 
@@ -765,8 +774,12 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
   if (typeof body.temperature === 'number') request.temperature = body.temperature;
   if (typeof body.top_p === 'number') request.topP = body.top_p;
   if (Array.isArray(body.stop_sequences)) request.stop = body.stop_sequences as string[];
-  const toolChoice = normalizeAnthropicToolChoice(body.tool_choice);
+  const toolChoice = normalizeToolChoice('anthropic-messages', body.tool_choice);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
+  if (body.tool_choice && typeof body.tool_choice === 'object' && !Array.isArray(body.tool_choice)
+    && (body.tool_choice as Record<string, unknown>).disable_parallel_tool_use === true) {
+    request.parallelToolCalls = false;
+  }
   if (body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)) {
     const metadata = body.metadata as Record<string, unknown>;
     request.metadata = metadata;
@@ -831,9 +844,8 @@ export function normalizeOpenAIChatRequestBody(body: Record<string, unknown>): C
   }
   placeInstructionMessages(request, instructionMessages);
 
-  // OpenAI replaced `max_tokens` with `max_completion_tokens`; when a client sends both, the newer field wins.
-  if (typeof body.max_completion_tokens === 'number') request.maxOutputTokens = body.max_completion_tokens;
-  else if (typeof body.max_tokens === 'number') request.maxOutputTokens = body.max_tokens;
+  const limit = body[chatOutputTokenField(body)];
+  if (typeof limit === 'number') request.maxOutputTokens = limit;
   if (typeof body.reasoning_effort === 'string' && body.reasoning_effort.length > 0) {
     request.reasoningEffort = body.reasoning_effort;
   }
@@ -841,8 +853,9 @@ export function normalizeOpenAIChatRequestBody(body: Record<string, unknown>): C
   if (typeof body.top_p === 'number') request.topP = body.top_p;
   if (typeof body.stop === 'string' || Array.isArray(body.stop)) request.stop = body.stop as string | string[];
   if (Array.isArray(body.tools)) request.tools = normalizeChatTools(body.tools);
-  const toolChoice = normalizeChatToolChoice(body.tool_choice);
+  const toolChoice = normalizeToolChoice('openai-chat-completions', body.tool_choice);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
+  if (body.parallel_tool_calls === false) request.parallelToolCalls = false;
   if (body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)) {
     request.metadata = body.metadata as Record<string, unknown>;
   }
@@ -915,9 +928,9 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
 
       const role = msg.role === 'assistant' ? 'assistant' : 'user';
       const content = canonicalContentFromOpenAIResponses(msg.content);
-      // Non-message items (reasoning, web_search_call, ...) carry no renderable
-      // text — dropping them avoids injecting empty user messages mid-history.
-      if (type !== 'message' && textFromCanonicalContent(content).length === 0) continue;
+      // Non-message items (reasoning, web_search_call, ...) carry nothing to
+      // render — dropping them avoids injecting empty user messages mid-history.
+      if (type !== 'message' && !content.some(carriesContent)) continue;
       const phase = role === 'assistant' ? normalizeResponseMessagePhase(msg.phase) : undefined;
       const turnReasoning = reasoning.take();
       request.input.push({ type: 'message', role, content, ...(phase ? { phase } : {}), ...(role === 'assistant' ? turnReasoning : {}) });
@@ -936,8 +949,9 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
   if (typeof body.top_p === 'number') request.topP = body.top_p;
   if (typeof body.stop === 'string' || Array.isArray(body.stop)) request.stop = body.stop as string | string[];
   if (Array.isArray(body.tools)) request.tools = normalizeResponsesTools(body.tools);
-  const toolChoice = normalizeResponsesToolChoice(body.tool_choice);
+  const toolChoice = normalizeToolChoice('openai-responses', body.tool_choice);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
+  if (body.parallel_tool_calls === false) request.parallelToolCalls = false;
   if (body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)) {
     request.metadata = body.metadata as Record<string, unknown>;
   }
@@ -1349,7 +1363,7 @@ function renderCanonicalContentToOpenAIChat(
     }
     if (textOnly) continue;
     const url = imageUrlFromCanonicalPart(part);
-    if (url) rendered.push({ type: 'image_url', image_url: { url } });
+    if (url) rendered.push({ type: 'image_url', image_url: { url, ...(part.detail !== undefined ? { detail: part.detail } : {}) } });
   }
   return rendered;
 }
@@ -1363,7 +1377,7 @@ function renderCanonicalContentToOpenAIResponses(content: CanonicalContentPart[]
       continue;
     }
     const url = imageUrlFromCanonicalPart(part);
-    if (url) rendered.push({ type: 'input_image', image_url: url });
+    if (url) rendered.push({ type: 'input_image', image_url: url, ...(part.detail !== undefined ? { detail: part.detail } : {}) });
   }
   return rendered;
 }
@@ -1398,10 +1412,10 @@ function canonicalContentFromOpenAIChat(value: unknown): CanonicalContentPart[] 
     const block = part as Record<string, unknown>;
     if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
     if (block.type === 'image_url' && block.image_url && typeof block.image_url === 'object') {
-      const url = (block.image_url as Record<string, unknown>).url;
-      return typeof url === 'string' ? [canonicalImageFromUrl(url)] : [];
+      const image = block.image_url as Record<string, unknown>;
+      return typeof image.url === 'string' ? [canonicalImageFromUrl(image.url, image.detail)] : [];
     }
-    if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url)];
+    if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url, block.detail)];
     return [];
   });
 }
@@ -1413,14 +1427,16 @@ function canonicalContentFromOpenAIResponses(value: unknown): CanonicalContentPa
     if (!part || typeof part !== 'object') return [];
     const block = part as Record<string, unknown>;
     if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
-    if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url)];
+    if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url, block.detail)];
     return [];
   });
 }
 
-function canonicalImageFromUrl(url: string): CanonicalContentPart {
+/** An OpenAI image part; its explicit `detail` is kept for the other OpenAI API (Messages has none). */
+function canonicalImageFromUrl(url: string, detail?: unknown): CanonicalContentPart {
   const data = url.match(/^data:([^;,]+);base64,(.*)$/);
-  return data ? { type: 'image', mediaType: data[1], data: data[2] } : { type: 'image', url };
+  const kept = typeof detail === 'string' && detail.length > 0 ? { detail } : {};
+  return data ? { type: 'image', mediaType: data[1], data: data[2], ...kept } : { type: 'image', url, ...kept };
 }
 
 function canonicalImageFromAnthropicSource(source: unknown): CanonicalContentPart | undefined {
@@ -1656,6 +1672,8 @@ function normalizeAnthropicTools(
   for (const toolRaw of toolsRaw) {
     if (!toolRaw || typeof toolRaw !== 'object' || Array.isArray(toolRaw)) continue;
     const tool = toolRaw as Record<string, unknown>;
+    // A server tool runs at Anthropic; as a client function it would ask the client to run it.
+    if (!isAnthropicClientToolType(tool.type)) continue;
     if (typeof tool.name !== 'string' || tool.name.length === 0) continue;
     const entry: CanonicalFunctionTool = {
       name: tool.name,
@@ -1734,57 +1752,21 @@ function renderCanonicalToolsToOpenAIResponses(tools: CanonicalFunctionTool[] | 
     name: tool.name,
     ...(tool.description ? { description: tool.description } : {}),
     parameters: tool.parameters,
+    // Responses strict-normalizes a tool that omits `strict`; a translated tool is never strict (see isStrictTool).
+    strict: false,
   }));
 }
 
-function normalizeAnthropicToolChoice(toolChoice: unknown): CanonicalToolChoice | undefined {
-  if (typeof toolChoice === 'string') {
-    if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
-    return undefined;
-  }
-  if (!toolChoice || typeof toolChoice !== 'object' || Array.isArray(toolChoice)) return undefined;
-  const choice = toolChoice as Record<string, unknown>;
-  if (choice.type === 'auto') return 'auto';
-  if (choice.type === 'none') return 'none';
-  if (choice.type === 'any') return 'required';
-  if (choice.type === 'tool' && typeof choice.name === 'string' && choice.name.length > 0) {
-    return { type: 'function', name: choice.name };
-  }
-  return undefined;
-}
-
-function normalizeChatToolChoice(toolChoice: unknown): CanonicalToolChoice | undefined {
-  if (typeof toolChoice === 'string') {
-    if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
-    return undefined;
-  }
-  if (!toolChoice || typeof toolChoice !== 'object' || Array.isArray(toolChoice)) return undefined;
-  const choice = toolChoice as Record<string, unknown>;
-  if (choice.type === 'function' && choice.function && typeof choice.function === 'object') {
-    const fn = choice.function as Record<string, unknown>;
-    if (typeof fn.name === 'string') return { type: 'function', name: fn.name };
-  }
-  return undefined;
-}
-
-function normalizeResponsesToolChoice(toolChoice: unknown): CanonicalToolChoice | undefined {
-  if (typeof toolChoice === 'string') {
-    if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
-    return undefined;
-  }
-  if (!toolChoice || typeof toolChoice !== 'object' || Array.isArray(toolChoice)) return undefined;
-  const choice = toolChoice as Record<string, unknown>;
-  if (choice.type === 'function' && typeof choice.name === 'string') {
-    return { type: 'function', name: choice.name };
-  }
-  return undefined;
-}
-
-function renderCanonicalToolChoiceToAnthropic(toolChoice: CanonicalToolChoice | undefined): unknown {
-  if (toolChoice === 'required') return { type: 'any' };
-  if (toolChoice === 'auto' || toolChoice === 'none') return { type: toolChoice };
-  if (toolChoice?.type === 'function') return { type: 'tool', name: toolChoice.name };
-  return undefined;
+function renderCanonicalToolChoiceToAnthropic(
+  toolChoice: CanonicalToolChoice | undefined,
+  parallelToolCalls?: boolean,
+): unknown {
+  // Anthropic carries the limit on the choice itself and rejects it on `none`.
+  const limit = parallelToolCalls === false && toolChoice !== 'none' ? { disable_parallel_tool_use: true } : {};
+  if (toolChoice === 'required') return { type: 'any', ...limit };
+  if (toolChoice === 'auto' || toolChoice === 'none') return { type: toolChoice, ...limit };
+  if (toolChoice?.type === 'function') return { type: 'tool', name: toolChoice.name, ...limit };
+  return parallelToolCalls === false ? { type: 'auto', ...limit } : undefined;
 }
 
 function renderCanonicalToolChoiceToOpenAIChat(toolChoice: CanonicalToolChoice | undefined): unknown {

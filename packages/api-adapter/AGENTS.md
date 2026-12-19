@@ -8,6 +8,7 @@ Published to npm. It also reads the facts billing needs from standard API bodies
 
 - `src/detect.ts` — protocol detection and `STANDARD_ADAPTER_FALLBACKS`. A new fallback pair goes there.
 - `src/canonical.ts`, `request-transform.ts`, `response-transform.ts`, `stream-transform.ts` — the hub and the translations. A field that must survive translation goes into `CanonicalLlmRequest` with a normalizer and a renderer per protocol, plus a "preserves" test.
+- `src/untranslatable.ts` — what no translation can carry yet (`untranslatableRequest`, `createRequestTranslationChecker`). Routing skips a fallback it refuses; a rule goes when the hub learns to carry the feature.
 - `src/utils.ts` (`extractUsage` and request facts), `native-video.ts` + `mp4.ts`, `speech-audio.ts` — billing facts.
 - `tests/adapter.test.ts` covers every pair, both directions, and streams.
 
@@ -28,7 +29,7 @@ Published to npm. It also reads the facts billing needs from standard API bodies
 
 ## Traps
 
-- Anthropic `content` can be a string, an array or one block object. Only the array path keeps images, tool calls and cache markers.
+- Anthropic `content` can be a string, an array or one block object. Only the array path keeps images, tool calls and cache markers, so a message's lone block is wrapped in an array.
 - An Anthropic seller caches nothing without `cache_control` markers; the renderer adds a standard set when a translated request has none. `metadata.user_id` stands in for `prompt_cache_key` toward OpenAI targets.
 - A request translated to `openai-responses` always streams. The client's choice travels in `x-antseed-client-stream-requested`, a string copied in `plugins/provider-openai-responses/src/index.ts`.
 - Anthropic's streaming `message_start` nests input and cache counts under `message.usage`. Missing that unwrap once metered every cached stream at the tail count.

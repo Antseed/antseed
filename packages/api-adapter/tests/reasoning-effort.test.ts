@@ -79,10 +79,11 @@ describe('reasoning effort from an OpenAI client to an Anthropic Messages seller
     }
   });
 
-  it('carries only the effort of a Responses reasoning object, not its summary setting', () => {
-    expect(reasoningFields(translated(RESPONSES, MESSAGES, { reasoning: { effort: 'high', summary: 'auto' } })))
+  it('carries the effort of a Responses reasoning object that asks for no summary', () => {
+    expect(reasoningFields(translated(RESPONSES, MESSAGES, { reasoning: { effort: 'high', summary: null } })))
       .toEqual({ output_config: { effort: 'high' } });
-    expect(reasoningFields(translated(RESPONSES, MESSAGES, { reasoning: { summary: 'auto' } }))).toEqual({});
+    expect(reasoningFields(translated(RESPONSES, MESSAGES, { reasoning: { summary: null } }))).toEqual({});
+    expect(reasoningFields(translated(RESPONSES, MESSAGES, { reasoning: {} }))).toEqual({});
   });
 });
 

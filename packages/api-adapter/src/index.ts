@@ -1,3 +1,4 @@
+export { createRequestTranslationChecker, untranslatableRequest, type UntranslatableRequest } from './untranslatable.js';
 export { createMp4Inspector, type Mp4Facts } from './mp4.js';
 export { isSpeechAudio, inlineAudioSeconds } from './speech-audio.js';
 export { base64Bytes } from './data-url.js';
@@ -6,9 +7,11 @@ export { detectNativeVideoProtocol, nativeVideoRoute, nativeVideoAcceptance, nat
 export {
   renderRequestBodyAsOpenAIChat,
   transformRequest,
+  transformRequestWithOutcome,
   withoutAdapterReasoningItems,
   withoutAdapterThinkingBlocks,
   type ServiceApiRequestTransformOptions,
+  type ServiceApiRequestTransformOutcome,
   type ServiceApiRequestTransformResult,
 } from './request-transform.js';
 

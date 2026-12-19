@@ -398,7 +398,7 @@ describe('prompt cache breakpoints', () => {
   it('marks the tools when an anthropic seller gets no system prompt', () => {
     const transformed = transformRequest(responsesRequest({
       model: 'gpt-5',
-      tools: [{ type: 'function', name: 'write', description: long, parameters: { type: 'object' } }],
+      tools: [{ type: 'function', name: 'write', description: long, parameters: { type: 'object' }, strict: false }],
       input: [{ role: 'user', content: [{ type: 'input_text', text: long }] }],
     }), { from: 'openai-responses', to: 'anthropic-messages' });
 
@@ -1427,7 +1427,6 @@ describe('transformRequest anthropic to responses', () => {
         max_tokens: 256,
         stream: true,
         system: 'be helpful',
-        stop_sequences: ['END'],
         metadata: { trace: 'abc' },
         user: 'user-123',
         messages: [
@@ -1460,7 +1459,7 @@ describe('transformRequest anthropic to responses', () => {
     expect(body.instructions).toBeUndefined();
     expect(body.stream).toBe(true);
     expect(body.max_output_tokens).toBe(256);
-    expect(body.stop).toEqual(['END']);
+    expect(body).not.toHaveProperty('stop');
     expect(body.metadata).toBeUndefined();
     expect(body.user).toBeUndefined();
     expect(body.prompt_cache_key).toBe('user-123');
@@ -1476,6 +1475,7 @@ describe('transformRequest anthropic to responses', () => {
         },
         required: ['path'],
       },
+      strict: false,
     }]);
 
     // The system prompt opens the input as a developer message, not `instructions`, which some
@@ -2420,7 +2420,7 @@ describe('transformRequest responses to chat', () => {
           },
           { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Continue.' }] },
         ],
-        tools: [{ type: 'function', name: 'exec_command', parameters: { type: 'object' } }],
+        tools: [{ type: 'function', name: 'exec_command', parameters: { type: 'object' }, strict: false }],
       })),
     });
 
@@ -2433,7 +2433,7 @@ describe('transformRequest responses to chat', () => {
   });
 
   it('converts Responses API flat tools to Chat Completions nested format', () => {
-    const responsesTools = [{ type: 'function', name: 'search', description: 'Search the web', parameters: { type: 'object' } }];
+    const responsesTools = [{ type: 'function', name: 'search', description: 'Search the web', parameters: { type: 'object' }, strict: false }];
     const request = makeResponsesRequest({
       body: new TextEncoder().encode(JSON.stringify({
         model: 'gpt-4.1',
@@ -2471,12 +2471,14 @@ describe('transformRequest responses to chat', () => {
     expect(body.tool_choice).toBeUndefined();
   });
 
+  // An active built-in tool keeps the request native (native-only-requests.test.ts); `none` leaves it nothing to lose.
   it('omits tools when only built-in Responses tools are provided', () => {
     const request = makeResponsesRequest({
       body: new TextEncoder().encode(JSON.stringify({
         model: 'gpt-4.1',
         input: 'test',
         tools: [{ type: 'web_search' }],
+        tool_choice: 'none',
       })),
     });
     const result = transformRequest(request, { from: 'openai-responses', to: 'openai-chat-completions' });
@@ -2489,7 +2491,7 @@ describe('transformRequest responses to chat', () => {
       body: new TextEncoder().encode(JSON.stringify({
         model: 'gpt-4.1',
         input: 'test',
-        tools: [{ type: 'function', name: 'search', parameters: { type: 'object' } }],
+        tools: [{ type: 'function', name: 'search', parameters: { type: 'object' }, strict: false }],
         tool_choice: { type: 'function', name: 'search' },
       })),
     });
@@ -2677,7 +2679,7 @@ describe('transformRequest responses to anthropic', () => {
         stop: ['END'],
         metadata: { trace: 'abc' },
         user: 'user-123',
-        tools: [{ type: 'function', name: 'search', parameters: { type: 'object' } }],
+        tools: [{ type: 'function', name: 'search', parameters: { type: 'object' }, strict: false }],
         tool_choice: { type: 'function', name: 'search' },
       })),
     }), { from: 'openai-responses', to: 'anthropic-messages' });
@@ -3076,7 +3078,6 @@ describe('transformRequest chat to responses', () => {
         model: 'gpt-4.1',
         messages: [{ role: 'user', content: 'hello' }],
         max_tokens: 64,
-        stop: ['END'],
         metadata: { trace: 'abc' },
         user: 'user-123',
       })),
@@ -3089,7 +3090,7 @@ describe('transformRequest chat to responses', () => {
     expect(result!.request.headers['x-antseed-client-stream-requested']).toBe('false');
     expect(body.stream).toBe(true);
     expect(body.max_output_tokens).toBe(64);
-    expect(body.stop).toEqual(['END']);
+    expect(body).not.toHaveProperty('stop');
     expect(body.metadata).toEqual({ trace: 'abc' });
     expect(body.user).toBe('user-123');
     // Without a system prompt the input opens with the conversation itself.

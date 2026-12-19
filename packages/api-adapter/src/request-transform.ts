@@ -1,3 +1,5 @@
+import { GENERATION_PATHS, isTranslatedProtocol, type TranslatedProtocol } from './detect.js';
+import { untranslatableRequest, type UntranslatableRequest } from './untranslatable.js';
 import type { SerializedHttpRequest, ServiceApiProtocol } from './types.js';
 import {
   normalizeAnthropicMessagesRequestBody,
@@ -59,13 +61,13 @@ type RequestRenderer = (
   options: ServiceApiRequestTransformOptions,
 ) => Record<string, unknown>;
 
-const REQUEST_NORMALIZERS: Partial<Record<ServiceApiProtocol, RequestNormalizer>> = {
+const REQUEST_NORMALIZERS: Record<TranslatedProtocol, RequestNormalizer> = {
   'anthropic-messages': normalizeAnthropicMessagesRequestBody,
   'openai-chat-completions': normalizeOpenAIChatRequestBody,
   'openai-responses': normalizeOpenAIResponsesRequestBody,
 };
 
-const REQUEST_RENDERERS: Partial<Record<ServiceApiProtocol, RequestRenderer>> = {
+const REQUEST_RENDERERS: Record<TranslatedProtocol, RequestRenderer> = {
   'anthropic-messages': (request) => renderCanonicalRequestToAnthropicMessagesBody(request),
   'openai-chat-completions': (request, options) => renderCanonicalRequestToOpenAIChatBody(
     request,
@@ -87,60 +89,57 @@ const REQUEST_RENDERERS: Partial<Record<ServiceApiProtocol, RequestRenderer>> = 
   ),
 };
 
-const TARGET_PATHS: Partial<Record<ServiceApiProtocol, string>> = {
-  'anthropic-messages': '/v1/messages',
-  'openai-chat-completions': '/v1/chat/completions',
-  'openai-responses': '/v1/responses',
-};
+export type ServiceApiRequestTransformOutcome =
+  | { kind: 'transformed'; result: ServiceApiRequestTransformResult }
+  | { kind: 'native-only'; refusal: UntranslatableRequest }
+  | { kind: 'unavailable' };
 
 export function transformRequest(
   request: SerializedHttpRequest,
   options: ServiceApiRequestTransformOptions,
 ): ServiceApiRequestTransformResult | null {
-  const normalize = REQUEST_NORMALIZERS[options.from];
-  const path = TARGET_PATHS[options.to];
-  if (!normalize || !path) return null;
+  const outcome = transformRequestWithOutcome(request, options);
+  return outcome.kind === 'transformed' ? outcome.result : null;
+}
+
+/** Like `transformRequest`, but says whether a request is refused (native-only) or merely cannot be transformed. */
+export function transformRequestWithOutcome(
+  request: SerializedHttpRequest,
+  options: ServiceApiRequestTransformOptions,
+): ServiceApiRequestTransformOutcome {
+  const { from, to } = options;
+  if (!isTranslatedProtocol(from) || !isTranslatedProtocol(to)) return { kind: 'unavailable' };
 
   const body = parseJsonObject(request.body);
-  if (!body) return null;
+  // Path and method refusals hold even for an empty or malformed body.
+  const refusal = untranslatableRequest(from, to, request, body);
+  if (refusal) return { kind: 'native-only', refusal };
+  if (!body) return { kind: 'unavailable' };
 
-  const normalized = normalize(body);
+  const normalized = REQUEST_NORMALIZERS[from](body);
   const streamRequested = options.streamRequested ?? normalized.stream;
-  if (options.from === options.to) {
-    const repairedBody = options.from === 'openai-responses'
+  const success = (output: SerializedHttpRequest): ServiceApiRequestTransformOutcome => ({
+    kind: 'transformed',
+    result: { request: output, streamRequested, requestedModel: normalized.model, includeReasoning: requestsReasoningState(from, body) },
+  });
+  if (from === to) {
+    const repairedBody = from === 'openai-responses'
       ? repairLegacyResponsesItemIds(body)
       : null;
-    return {
-      request: repairedBody ? { ...request, body: encodeJson(repairedBody) } : request,
-      streamRequested,
-      requestedModel: normalized.model,
-      includeReasoning: requestsReasoningState(options.from, body),
-    };
+    return success(repairedBody ? { ...request, body: encodeJson(repairedBody) } : request);
   }
 
-  const render = REQUEST_RENDERERS[options.to];
-  if (!render) return null;
   const requestForRender = streamRequested === normalized.stream
     ? normalized
     : { ...normalized, stream: streamRequested };
-  const transformedBody = render(requestForRender, options);
-  const transformedHeaders = headersForTargetProtocol(request.headers, options.to);
-  if (options.to === 'openai-responses') {
+  const transformedBody = REQUEST_RENDERERS[to](requestForRender, options);
+  const transformedHeaders = headersForTargetProtocol(request.headers, to);
+  if (to === 'openai-responses') {
     transformedBody.stream = true;
     transformedHeaders[CLIENT_STREAM_REQUESTED_HEADER] = streamRequested ? 'true' : 'false';
   }
 
-  return {
-    request: {
-      ...request,
-      path,
-      headers: transformedHeaders,
-      body: encodeJson(transformedBody),
-    },
-    streamRequested,
-    requestedModel: normalized.model,
-    includeReasoning: requestsReasoningState(options.from, body),
-  };
+  return success({ ...request, path: GENERATION_PATHS[to], headers: transformedHeaders, body: encodeJson(transformedBody) });
 }
 
 function requestsReasoningState(from: ServiceApiProtocol, body: Record<string, unknown>): boolean {
@@ -167,9 +166,8 @@ export function renderRequestBodyAsOpenAIChat(
   body: Record<string, unknown>,
 ): Record<string, unknown> | null {
   if (from === 'openai-chat-completions') return structuredClone(body);
-  const normalize = REQUEST_NORMALIZERS[from];
-  if (!normalize) return null;
-  return renderCanonicalRequestToOpenAIChatBody(normalize(body), {
+  if (!isTranslatedProtocol(from)) return null;
+  return renderCanonicalRequestToOpenAIChatBody(REQUEST_NORMALIZERS[from](body), {
     groupAssistantToolCallsWithPreviousMessage: groupsAssistantToolCalls(from),
   });
 }

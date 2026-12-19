@@ -1,4 +1,5 @@
 export {
+  createRequestTranslationChecker,
   createStreamingAdapter,
   detectRequestServiceApiProtocol,
   extractRequestBodyFields,
@@ -6,6 +7,7 @@ export {
   isNativeVideoProtocol,
   selectTargetProtocolForRequest,
   transformRequest,
+  transformRequestWithOutcome,
   transformResponse,
   transformResponseWithOutcome,
   withoutAdapterReasoningItems,
@@ -24,4 +26,5 @@ export type {
   StreamingResponseAdapter,
   StreamingResponseOutcome,
   TargetProtocolSelection,
+  UntranslatableRequest,
 } from '@antseed/api-adapter'
