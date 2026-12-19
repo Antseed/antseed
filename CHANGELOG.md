@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Gateway console: organization admins can put their company's name and logo (and an optional dark-mode logo) in place of Antseed's, in the top bar, on the sign-in page and in the browser tab, under **Settings → General → Branding**.
+
 ### Fixed
 
 - Node (`@antseed/node`): `PeerLookup` now evaluates signed metadata freshness strictly against the buyer's local clock and rejects timestamps more than `maxClientServerClockSkewMs` (5 min) in the future, so an unauthenticated HTTP `Date` header can no longer make stale replayed announcements appear fresh.

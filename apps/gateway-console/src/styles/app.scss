@@ -93,11 +93,16 @@
   --as-button-disabled-text: #8a8a8a;
 }
 
-:root { @include light-tokens; }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) { @include dark-tokens; }
+/* The dark theme, picked or from the system. */
+@mixin when-dark {
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) { @content; }
+  }
+  :root[data-theme="dark"] { @content; }
 }
-:root[data-theme="dark"] { @include dark-tokens; }
+
+:root { @include light-tokens; }
+@include when-dark { @include dark-tokens; }
 
 :root {
   --as-field-label-transform: none;
@@ -249,7 +254,25 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
 .gc-brand svg { display: block; }
 .gc-brand__mark { display: none !important; }
 .gc-brand__tag { display: none; }
+.gc-brand__name { font-weight: 600; font-size: 1rem; max-width: 14rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gc-brand__img { display: block; width: auto; max-width: 11rem; object-fit: contain; }
+.gc-dark-only { display: none; }
+@include when-dark {
+  .gc-light-only { display: none; }
+  .gc-dark-only { display: block; }
+}
 .gc-brand--tagged .gc-brand__tag { display: inline; padding-left: 0.625rem; margin-left: 0.125rem; border-left: 1px solid var(--as-border-strong); color: var(--as-text-secondary); font-weight: 500; font-size: 0.875rem; line-height: 1.1; }
+
+.gc-logo-field { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; > button { flex: 0 0 auto; } }
+.gc-logo-field__label { font-size: 0.8125rem; font-weight: 500; }
+.gc-logo-field__preview {
+  display: inline-flex; align-items: center; justify-content: center; min-width: 8rem; height: 3rem; padding: 0.5rem 0.75rem;
+  border: 1px solid var(--as-border-strong); border-radius: var(--as-radius-md); font-size: 0.8125rem;
+  img { display: block; height: 100%; max-width: 11rem; object-fit: contain; }
+}
+/* Each preview keeps the background its logo is for, whatever the console's theme. */
+.gc-logo-field__preview--light { background: #fff; color: #6b6b6b; }
+.gc-logo-field__preview--dark { background: #111; color: #a0a0a0; }
 
 .gc-ws {
   display: inline-flex; align-items: center; gap: 0.4375rem; min-width: 0; max-width: 16rem; position: relative;
@@ -661,6 +684,7 @@ li + li > .gc-choice { border-top: 1px solid var(--as-border); }
 @media (max-width: 640px) {
   .gc-topbar .gc-brand__full { display: none; }
   .gc-topbar .gc-brand__mark { display: block !important; }
+  .gc-topbar .gc-brand__img, .gc-topbar .gc-brand__name { max-width: 6rem; }
   .gc-ws { max-width: 11rem; }
 }
 @media (max-width: 520px) {
