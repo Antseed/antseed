@@ -8,3 +8,74 @@
 # The $ANTS page moved from /ants-token/ to /ants/ with the site redesign.
 /ants-token     /ants/  301
 /ants-token/    /ants/  301
+# The rest of the client redirects in docusaurus.config.ts, for the same
+# reason: these old URLs are still in search indexes and older posts, and an
+# agent that fetches one gets the stub, so the index keeps the old page text.
+# Keep this list in step with the `redirects` there.
+/lightpaper                             /docs/overview/                  301
+/lightpaper/                            /docs/overview/                  301
+/docs/lightpaper                        /docs/overview/                  301
+/docs/lightpaper/                       /docs/overview/                  301
+/docs/guides/gateway-console            /docs/gateway/                   301
+/docs/guides/gateway-console/           /docs/gateway/                   301
+/docs/guides/gateway-server             /docs/gateway/server/            301
+/docs/guides/gateway-server/            /docs/gateway/server/            301
+/docs/guides/gateway-api-keys           /docs/gateway/api/               301
+/docs/guides/gateway-api-keys/          /docs/gateway/api/               301
+/docs/guides/vpr                        /docs/desktop/                   301
+/docs/guides/vpr/                       /docs/desktop/                   301
+/docs/guides/verify-tee                 /docs/verify-tee/                301
+/docs/guides/verify-tee/                /docs/verify-tee/                301
+/docs/guides/using-the-api              /docs/api/                       301
+/docs/guides/using-the-api/             /docs/api/                       301
+/docs/guides/agents                     /docs/agents/                    301
+/docs/guides/agents/                    /docs/agents/                    301
+/docs/guides/public-tunnels             /docs/tunnels/                   301
+/docs/guides/public-tunnels/            /docs/tunnels/                   301
+/docs/config                            /docs/buyer-config/              301
+/docs/config/                           /docs/buyer-config/              301
+/docs/guides/become-a-provider          /docs/provide/                   301
+/docs/guides/become-a-provider/         /docs/provide/                   301
+/docs/guides/tee-provider               /docs/provide/tee/               301
+/docs/guides/tee-provider/              /docs/provide/tee/               301
+/docs/guides/payments                   /docs/provide/payments/          301
+/docs/guides/payments/                  /docs/provide/payments/          301
+/docs/guides/staking                    /docs/provide/staking/           301
+/docs/guides/staking/                   /docs/provide/staking/           301
+/docs/guides/metrics                    /docs/provide/metrics/           301
+/docs/guides/metrics/                   /docs/provide/metrics/           301
+/docs/guides/metadata-v12-upgrade       /docs/metadata-v12-upgrade/      301
+/docs/guides/metadata-v12-upgrade/      /docs/metadata-v12-upgrade/      301
+/docs/create-plugin                     /docs/provider-api/              301
+/docs/create-plugin/                    /docs/provider-api/              301
+/docs/metering                          /docs/payments/                  301
+/docs/metering/                         /docs/payments/                  301
+/docs/protocol/legacy-emissions         /docs/legacy-emissions/          301
+/docs/protocol/legacy-emissions/        /docs/legacy-emissions/          301
+/docs/protocol/recognized-usage         /docs/recognized-usage/          301
+/docs/protocol/recognized-usage/        /docs/recognized-usage/          301
+/docs/protocol/reward-policies          /docs/reward-policies/           301
+/docs/protocol/reward-policies/         /docs/reward-policies/           301
+# /connect was renamed to /integrations; one rule per catalog slug, so unknown slugs still 404.
+/connect                                /integrations/                   301
+/connect/                               /integrations/                   301
+/connect/claude-code                    /integrations/claude-code/       301
+/connect/claude-code/                   /integrations/claude-code/       301
+/connect/codex                          /integrations/codex/             301
+/connect/codex/                         /integrations/codex/             301
+/connect/opencode                       /integrations/opencode/          301
+/connect/opencode/                      /integrations/opencode/          301
+/connect/pi                             /integrations/pi/                301
+/connect/pi/                            /integrations/pi/                301
+/connect/openclaw                       /integrations/openclaw/          301
+/connect/openclaw/                      /integrations/openclaw/          301
+/connect/hermes                         /integrations/hermes/            301
+/connect/hermes/                        /integrations/hermes/            301
+/connect/genlayer-studio                /integrations/genlayer-studio/   301
+/connect/genlayer-studio/               /integrations/genlayer-studio/   301
+/connect/vercel-ai-sdk                  /integrations/vercel-ai-sdk/     301
+/connect/vercel-ai-sdk/                 /integrations/vercel-ai-sdk/     301
+/connect/langchain-python               /integrations/langchain-python/  301
+/connect/langchain-python/              /integrations/langchain-python/  301
+/connect/curl                           /integrations/curl/              301
+/connect/curl/                          /integrations/curl/              301

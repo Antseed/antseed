@@ -8,6 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- Website: the old docs URLs (/docs/guides/*, /lightpaper, /connect/* and the other moved pages) now answer with a real 301 to their new page, so curl, agents and search crawlers land on the current docs instead of an empty redirect stub whose old text stayed in search results.
 - Website: on a phone, the homepage hero again offers the Telegram guide into Antseed Desktop ("Get Antseed Desktop →"); computers keep the prompt for a coding agent.
 
 ## 2026-12-17 — CLI 0.1.283, Node 0.2.206
