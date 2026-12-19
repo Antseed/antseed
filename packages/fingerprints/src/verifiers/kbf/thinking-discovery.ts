@@ -20,6 +20,9 @@
 import type { KbfProbe } from '../../types.js';
 import { isKbfAnswersOnlyReply, parseKbfAnswers } from './parser.js';
 import { KBF_THINKING_PREFILL, type ReferenceReasoningStrategy } from './reference.js';
+import { CHAT_THINKING_STRATEGIES } from './thinking-strategies.js';
+
+export { CHAT_THINKING_STRATEGIES } from './thinking-strategies.js';
 
 export const THINKING_DISCOVERY_STRATEGIES = [
   'reasoning-effort-none',
@@ -28,17 +31,6 @@ export const THINKING_DISCOVERY_STRATEGIES = [
   'enable-thinking-false',
   'prefill',
   'bare',
-] as const satisfies readonly ReferenceReasoningStrategy[];
-
-/**
- * The thinking settings in OpenAI Chat Completions' own field, `reasoning_effort`: how an audit asks a seller through the
- * buyer proxy (`THINKING_TABLE_RULE`). The proxy passes the field to a seller that speaks Chat Completions and translates
- * it to the seller's own field otherwise (OpenAI Responses `reasoning.effort`).
- */
-export const CHAT_THINKING_STRATEGIES = [
-  'chat-reasoning-effort-none',
-  'chat-reasoning-effort-minimal',
-  'chat-reasoning-effort-low',
 ] as const satisfies readonly ReferenceReasoningStrategy[];
 
 export type ThinkingDiscoveryStrategy = typeof THINKING_DISCOVERY_STRATEGIES[number] | 'reasoning-effort-low' | 'bare-expanded'
