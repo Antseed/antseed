@@ -479,7 +479,7 @@ test('Codex: a failed rebuild reports the windows still in use, even if the gate
     assert.ok(first.catalog);
     await failBuild();
     assert.deepEqual((await apply(t)).catalog, first.catalog);
-    const changed = target([{ ...SMALL, contextWindow: 65_536 }, ROOMY]);
+    const changed = target([{ ...SMALL, contextWindow: 65_536 }, ROOMY, TIGHT]);
     assert.deepEqual((await apply(changed)).catalog, first.catalog);
     assert.equal((await catalogWindows())[SMALL.id], 32_768);
     assert.equal(await contextWindow(), undefined);
@@ -488,7 +488,7 @@ test('Codex: a failed rebuild reports the windows still in use, even if the gate
 });
 
 test('Codex: a previous fallback goes when the catalog lands, a matching user value stays', { skip: process.platform === 'win32' }, async () => {
-  await withCodexPatch(async ({ configPath, patch, apply, contextWindow, acceptCatalogs }) => {
+  await withCodexPatch(async ({ configPath, patch, apply, contextWindow, acceptCatalogs, failBuild }) => {
     await apply(target([SMALL]));
     assert.equal(await contextWindow(), '280000');
     await acceptCatalogs(true);
@@ -497,26 +497,39 @@ test('Codex: a previous fallback goes when the catalog lands, a matching user va
     await writeFile(configPath, 'model_context_window = 280000\n' + await readFile(configPath, 'utf8'));
     assert.equal((await apply(target([SMALL]))).catalog, undefined);
     assert.equal(await contextWindow(), '280000');
+    await failBuild();
+    assert.deepEqual((await apply(target([SMALL, ROOMY]))).catalog, { [SMALL.id]: {} });
     await apply(target([], { modelsLoaded: false }));
     assert.equal(await contextWindow(), '280000');
     removeConfigPatch(patch);
   }, { validate: false });
 });
 
-test('Codex: an old unmarked window needs a decision before the catalog can take over', { skip: process.platform === 'win32' }, async () => {
+test('Codex: startup preserves an ambiguous legacy window and reports how to opt into catalog windows', { skip: process.platform === 'win32' }, async () => {
   await withCodexPatch(async ({ configPath, patch, apply, contextWindow, catalogWindows }) => {
-    // The old writer set this exact assignment even with a validated catalog.
-    await writeFile(configPath, 'model_provider = "antseed"\nmodel = "small-7b"\nmodel_context_window = 280000\n'
-      + '[model_providers.antseed]\nname = "Antseed"\nbase_url = "http://localhost:8379/v1"\nwire_api = "responses"\n');
+    // Start with a validated catalog and the bare override and selection record older releases left behind.
+    const t = target([SMALL]);
+    await apply(t);
+    await writeFile(configPath, 'model_context_window = 280000\n' + await readFile(configPath, 'utf8'));
     await writeFile(`${configPath}.antseed.selection.json`, JSON.stringify({ model_context_window: '128_000' }));
-    await assert.rejects(apply(target([SMALL])), /model_context_window.*remove.*keep/i);
+    const notices: string[] = [];
+    const refresh = async (next: ConfigPatchTarget) => {
+      writeConfigPatchWithCapabilities(patch, next);
+      return finishConfigPatchWithCapabilities(patch, next, { onNotice: (message) => notices.push(message) });
+    };
+    assert.equal(await refresh(t), undefined);
+    assert.equal(notices.length, 1);
+    assert.match(notices[0]!, /model_context_window.*remove.*keep/i);
+    assert.equal(await refresh(target([], { modelsLoaded: false })), undefined);
     assert.equal(await contextWindow(), '280000');
     const config = await readFile(configPath, 'utf8');
+    notices.length = 0;
     await writeFile(configPath, config.replace('280000', '280000 # keep my window'));
-    assert.equal((await apply(target([SMALL]))).catalog, undefined);
+    assert.equal(await refresh(t), undefined);
     assert.equal(await contextWindow(), '280000');
     await writeFile(configPath, config.replace('model_context_window = 280000\n', ''));
-    assert.equal((await apply(target([SMALL]))).catalog?.[SMALL.id]?.contextWindow, 32_768);
+    assert.equal((await refresh(t))?.[SMALL.id]?.contextWindow, 32_768);
+    assert.deepEqual(notices, []);
     assert.equal(await contextWindow(), undefined);
     assert.equal((await catalogWindows())[SMALL.id], 32_768);
     removeConfigPatch(patch);
@@ -530,7 +543,7 @@ test('Codex: a failed ownership write still reports the restored catalog', { ski
     const record = `${configPath}.antseed.catalog.json`;
     await chmod(record, 0o400);
     try {
-      await assert.rejects(apply(target([{ ...SMALL, contextWindow: 65_536 }])), /EACCES|permission/i);
+      await assert.rejects(apply(target([{ ...SMALL, contextWindow: 65_536 }, ROOMY])), /EACCES|permission/i);
       assert.equal((await catalogWindows())[SMALL.id], 32_768);
       assert.ok(patch.format === 'codex');
       assert.deepEqual(activeCodexCatalogWindows(patch), first.catalog);
@@ -580,16 +593,76 @@ test('pi: a failed settings refresh keeps the previous budgets restorable', { sk
     const original = { lastChangelogVersion: '0.86.0', compaction: { modelOverrides: { 'antseed/tight': { reserveTokens: 9000 } } } };
     await writeFile(patch.settingsPath, JSON.stringify(original));
     writeConfigPatch(patch, target([TIGHT]));
+    const models = await readFile(patch.configPath, 'utf8');
+    const settings = await readFile(patch.settingsPath, 'utf8');
     await chmod(patch.settingsPath, 0o400);
     try {
       for (const model of [PLAIN, SMALL]) {
         assert.throws(() => writeConfigPatch(patch, target([model])), /EACCES|permission/i);
+        assert.equal(await readFile(patch.configPath, 'utf8'), models);
+        assert.equal(await readFile(patch.settingsPath, 'utf8'), settings);
       }
     } finally {
       await chmod(patch.settingsPath, 0o600);
     }
     removeConfigPatch(patch);
     assert.deepEqual(await readJson(patch.settingsPath), original);
+  });
+});
+
+test('pi: a denied first settings write leaves no new catalog or selection record', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+  await withDir(async (dir) => {
+    const patch = WRITERS.find((item) => item.name === 'pi')!.patch(dir);
+    assert.ok(patch.format === 'pi');
+    await writeFile(patch.settingsPath, JSON.stringify({ lastChangelogVersion: '0.86.0' }), { mode: 0o400 });
+    try {
+      assert.throws(() => writeConfigPatch(patch, target([TIGHT])), /EACCES|permission/i);
+      assert.equal(existsSync(patch.configPath), false);
+      assert.equal(existsSync(`${patch.settingsPath}.antseed.selection.json`), false);
+    } finally {
+      await chmod(patch.settingsPath, 0o600);
+    }
+  });
+});
+
+test('pi: a failed window reduction leaves the live model and its reserve in sync', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+  await withDir(async (dir) => {
+    const patch = WRITERS.find((item) => item.name === 'pi')!.patch(dir);
+    assert.ok(patch.format === 'pi');
+    await writeFile(patch.settingsPath, JSON.stringify({ lastChangelogVersion: '0.86.0' }));
+    const large = { ...ROOMY, maxOutputTokens: 32_000 };
+    const smaller = { ...large, contextWindow: 32_000 };
+    writeConfigPatch(patch, target([large]));
+    await chmod(patch.settingsPath, 0o400);
+    try {
+      assert.throws(() => writeConfigPatch(patch, target([smaller])), /EACCES|permission/i);
+      const models = (await readJson(patch.configPath))['providers'].antseed.models;
+      const overrides = (await readJson(patch.settingsPath))['compaction'].modelOverrides;
+      assert.equal(models[0].contextWindow, 200_000);
+      assert.equal(overrides['antseed/roomy'].reserveTokens, 32_000);
+    } finally {
+      await chmod(patch.settingsPath, 0o600);
+    }
+    writeConfigPatch(patch, target([smaller]));
+    assert.equal((await readJson(patch.configPath))['providers'].antseed.models[0].contextWindow, 32_000);
+    removeConfigPatch(patch);
+    assert.deepEqual(await readJson(patch.settingsPath), { lastChangelogVersion: '0.86.0' });
+  });
+});
+
+test('pi: disconnect restores a changed provider without resurrecting a cleared default model', async () => {
+  await withDir(async (dir) => {
+    const patch = WRITERS.find((item) => item.name === 'pi')!.patch(dir);
+    assert.ok(patch.format === 'pi');
+    await writeFile(patch.settingsPath, JSON.stringify({ lastChangelogVersion: '0.86.0', defaultProvider: 'first', defaultModel: 'old' }));
+    writeConfigPatch(patch, target([TIGHT]));
+    await editJson(patch.settingsPath, (settings) => {
+      settings['defaultProvider'] = 'second';
+      delete settings['defaultModel'];
+    });
+    writeConfigPatch(patch, target([TIGHT]));
+    removeConfigPatch(patch);
+    assert.deepEqual(await readJson(patch.settingsPath), { lastChangelogVersion: '0.86.0', defaultProvider: 'second' });
   });
 });
 
