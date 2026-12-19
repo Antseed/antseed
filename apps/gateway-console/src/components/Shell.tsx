@@ -5,6 +5,7 @@ import { api } from '../api'
 import type { Branding } from '../api/types'
 import { useConsole } from '../app/context'
 import { useTheme, type ThemeChoice } from '../app/theme'
+import { brandLogos } from '../lib/branding'
 import { isOrgAdmin, ROLE_LABELS, visibleNav, type PageId } from '../lib/nav'
 import { href, linkHandler, navigate, useLocation } from '../lib/router'
 import { useWalletAttention } from '../lib/attention'
@@ -44,18 +45,14 @@ export function Brand({ to = 'overview', tagged, size = 26 }: { to?: string | nu
   return <a className={className} href={href(to)} onClick={linkHandler(to)} aria-label={`${own?.name ?? 'Antseed'} console home`}>{content}</a>
 }
 
-/** Both logos render and CSS shows the theme's one, so a theme switch needs no script. */
+/** Both themes' brands render and CSS shows one, so a theme switch needs no script. The name stands in for a logo that cannot load. */
 function OwnBrand({ branding, height }: { branding: Branding; height: number }) {
-  const { name, logo, logoDark } = branding
-  // A logo the browser cannot show gives way to the name.
-  const [broken, setBroken] = useState<string | null>(null)
-  if (!logo || (broken !== null && (broken === logo || broken === logoDark))) return <span className="gc-brand__name">{name}</span>
-  return (
-    <>
-      <img src={logo} alt={name ?? ''} onError={() => setBroken(logo)} style={{ height }} className={logoDark ? 'gc-brand__img gc-brand__img--light' : 'gc-brand__img'} />
-      {logoDark && <img src={logoDark} alt={name ?? ''} onError={() => setBroken(logoDark)} style={{ height }} className="gc-brand__img gc-brand__img--dark" />}
-    </>
-  )
+  const [failed, setFailed] = useState<readonly string[]>([])
+  const { light, dark } = brandLogos(branding, failed)
+  const show = (logo: string | null, only = '') => logo
+    ? <img src={logo} alt={branding.name ?? ''} style={{ height }} className={`gc-brand__img ${only}`} onError={() => setFailed((list) => [...list, logo])} />
+    : <span className={`gc-brand__name ${only}`}>{branding.name}</span>
+  return light === dark ? show(light) : <>{show(light, 'gc-light-only')}{show(dark, 'gc-dark-only')}</>
 }
 
 const NO_OPERATOR = 'No authorized wallet: nobody can withdraw funds or claim ANTS rewards'

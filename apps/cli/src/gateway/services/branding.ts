@@ -1,5 +1,5 @@
 import { asObject, badRequest } from '../console-api/serialize.js'
-import { BRANDING_LOGO_MIME_TYPES, BRANDING_MAX_LOGO_BYTES, BRANDING_MAX_NAME_LENGTH, type Branding } from '../console-api/types.js'
+import { BRANDING_MAX_LOGO_BYTES, BRANDING_MAX_NAME_LENGTH, type Branding, type BrandingLogoMimeType } from '../console-api/types.js'
 import type { GatewayStore } from '../store.js'
 import { recordAudit, type Actor, type ServiceContext } from './context.js'
 
@@ -19,24 +19,33 @@ function nameField(value: unknown): string | null {
   return name || null
 }
 
-/** Whether the bytes are the declared format, by its signature: catches a renamed or empty file. */
-function matchesFormat(bytes: Buffer, mimeType: string): boolean {
-  switch (mimeType) {
-    case 'image/png': return bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))
-    case 'image/jpeg': return bytes.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex'))
-    case 'image/webp': return bytes.toString('latin1', 0, 4) === 'RIFF' && bytes.toString('latin1', 8, 12) === 'WEBP'
-    case 'image/svg+xml': return /<svg[\s>]/.test(bytes.toString('utf8'))
-    default: return false
-  }
+/**
+ * Whether the bytes are a complete file of the format: its signature and its
+ * end. Catches renamed, empty and cut-off files without an image decoder; the
+ * console shows the name when a browser still cannot draw one.
+ */
+const LOGO_CHECKS = {
+  'image/png': (bytes) => bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))
+    && bytes.toString('latin1', 12, 16) === 'IHDR' && bytes.includes('IDAT') && bytes.includes('IEND'),
+  'image/jpeg': (bytes) => bytes.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex')) && bytes.includes(Buffer.from('ffd9', 'hex')),
+  'image/webp': (bytes) => bytes.length > 20 && bytes.toString('latin1', 0, 4) === 'RIFF' && bytes.toString('latin1', 8, 12) === 'WEBP'
+    && bytes.readUInt32LE(4) + 8 <= bytes.length,
+  'image/svg+xml': (bytes) => /<svg[\s>/][\s\S]*(?:<\/svg\s*>|\/>)/.test(bytes.toString('utf8')),
+} satisfies Record<BrandingLogoMimeType, (bytes: Buffer) => boolean>
+
+function isLogoMimeType(value: string): value is BrandingLogoMimeType {
+  return Object.hasOwn(LOGO_CHECKS, value)
 }
 
 function logoField(value: unknown, field: string): string | null {
   if (value === undefined || value === null) return null
-  const [, mimeType, base64] = (typeof value === 'string' && LOGO_DATA_URL.exec(value)) || []
-  if (!mimeType || !base64 || !BRANDING_LOGO_MIME_TYPES.includes(mimeType)) throw badRequest(`${field} must be a PNG, JPEG, WebP or SVG image as a base64 data URL, or null`)
+  const invalidLogo = () => badRequest(`${field} must be a PNG, JPEG, WebP or SVG image as a base64 data URL, or null`)
+  if (typeof value !== 'string') throw invalidLogo()
+  const [, mimeType, base64] = LOGO_DATA_URL.exec(value) ?? []
+  if (!mimeType || !base64 || !isLogoMimeType(mimeType)) throw invalidLogo()
   if (Buffer.byteLength(base64, 'base64') > BRANDING_MAX_LOGO_BYTES) throw badRequest(`${field} must be at most ${BRANDING_MAX_LOGO_BYTES / 1024} KiB`)
-  if (!matchesFormat(Buffer.from(base64, 'base64'), mimeType)) throw badRequest(`${field} is not a valid ${mimeType} image`)
-  return value as string
+  if (!LOGO_CHECKS[mimeType](Buffer.from(base64, 'base64'))) throw badRequest(`${field} is not a valid ${mimeType} image`)
+  return value
 }
 
 /** Replaces the branding; a field left out or null goes back to the default. */

@@ -61,6 +61,8 @@ test('branding refuses remote, oversized, mislabeled and non-image logos, long n
       { name: 'Example Co', logo: dataUrl(256 * 1024 + 1) },
       { name: 'Example Co', logo: 7 },
       { name: 'Example Co', logo: `data:image/png;base64,${Buffer.from('not an image').toString('base64')}` },
+      { name: 'Example Co', logo: `data:image/png;base64,${png.subarray(0, 8).toString('base64')}` },
+      { name: 'Example Co', logo: `data:image/png;base64,${png.subarray(0, 40).toString('base64')}` },
       { name: 'Example Co', logo: PNG.replace('image/png', 'image/jpeg') },
       { name: 'Example Co', logo: PNG.replace('image/png', 'image/webp') },
       { name: 'Example Co', logo: PNG.replace('image/png', 'image/svg+xml') },
