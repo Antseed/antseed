@@ -202,14 +202,14 @@ async function patchApp(name: string, modelsFor: (endpoint: GatewayEndpoint) => 
   // each model's window is part of the write the restart check compares.
   let catalog: WrittenModels['capabilities'];
   try {
-    catalog = await finishConfigPatchWithCapabilities(profile.configPatch, target, { isCurrent: () => !shuttingDown });
+    catalog = await finishConfigPatchWithCapabilities(profile.configPatch, target, { isCurrent: () => !shuttingDown, onNotice: log });
   } catch (error) {
     // The catalog writer may have rolled back after failing to save ownership.
     if (profile.configPatch.format === 'codex') catalog = activeCodexCatalogWindows(profile.configPatch);
     throw error;
   } finally {
     // Written either way: a catalog that failed to land leaves the config as written.
-    configChanges.recordWrite(name, target, catalog === undefined ? written : { ...written, capabilities: catalog });
+    configChanges.recordWrite(name, target, written, catalog);
   }
   log(`${profile.label}: connected to the gateway at ${endpoint.origin}`);
 }
