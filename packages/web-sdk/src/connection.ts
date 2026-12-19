@@ -8,14 +8,28 @@ import type { Signer } from 'ethers';
 import {
   CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
+  CONNECTION_CAPABILITY_SIGNED_SDP_V1,
   ConnectionState,
   FrameDecoder,
   MessageType,
+  NonceReplayGuard,
   encodeFrame,
+  toPeerId,
   type FramedMessage,
+  type PeerId,
 } from '@antseed/protocol';
-import { buildHelloEnvelope } from './identity.js';
-import { SignalingSocket, type WebSocketCtor } from './signaling.js';
+import {
+  SdpNonceReplayGuard,
+  buildHelloEnvelope,
+  buildSdpAuthEnvelope,
+  verifySdpAuthEnvelope,
+} from './identity.js';
+import {
+  SignalingSocket,
+  abortSignalError,
+  type SignalingMessage,
+  type WebSocketCtor,
+} from './signaling.js';
 
 export interface RtcEnvironment {
   RTCPeerConnection: typeof RTCPeerConnection;
@@ -38,6 +52,22 @@ export interface ConnectionOptions {
   /** Pass 'relay' to force TURN-only paths (privacy: hides the client IP from the seller). */
   iceTransportPolicy?: RTCIceTransportPolicy;
   capabilities?: string[];
+  /** Expected seller peerId (40 hex chars) used to authenticate incoming SDP answers. */
+  sellerPeerId?: PeerId | string;
+  /** Verified capabilities advertised by the seller, used to enforce signed SDP. */
+  sellerCapabilities?: string[];
+  /**
+   * Require signed SDP answers (fail closed on unsigned or invalid signatures).
+   * Automatically enforced whenever the seller advertises `transport.signed-sdp.v1`
+   * or `requireSecureTransport` is true; defaults to rollout-compatible false otherwise.
+   */
+  requireSignedSdp?: boolean;
+  /** Refuse unsigned SDP even if requireSignedSdp is false. */
+  requireSecureTransport?: boolean;
+  /** Shared replay guard for seller SDP auth nonces across reconnects. */
+  replayGuard?: NonceReplayGuard;
+  /** Optional signal to cancel an in-flight connection handshake before it opens. */
+  signal?: AbortSignal;
   /**
    * Called once after the DataChannel opens with the selected path kind.
    * Deliberately coarse — no addresses or raw ICE candidates are exposed.
@@ -59,7 +89,65 @@ const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
 const DEFAULT_CAPABILITIES = [
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
   CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
+  CONNECTION_CAPABILITY_SIGNED_SDP_V1,
 ];
+const BRIDGE_URL_PEER_ID_REGEX = /(?:^|\/)bridge\/([0-9a-fA-F]{40})\/?$/;
+
+function extractPeerIdFromBridgeUrl(relayBridgeUrl: string): PeerId | null {
+  try {
+    const base = typeof globalThis.location?.href === 'string'
+      ? globalThis.location.href
+      : 'http://localhost';
+    const match = BRIDGE_URL_PEER_ID_REGEX.exec(new URL(relayBridgeUrl, base).pathname);
+    return match?.[1] ? toPeerId(match[1].toLowerCase()) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** @internal Monotonically merges configured and discovered seller capabilities. */
+export function mergeSellerCapabilities(
+  configured?: readonly string[],
+  discovered?: readonly string[],
+): string[] | undefined {
+  if (!configured?.length && !discovered?.length) return undefined;
+  return Array.from(new Set([...(configured ?? []), ...(discovered ?? [])]));
+}
+
+/** @internal Shared policy predicate used by both session reuse and the WebRTC handshake. */
+export function requiresSignedSdp(
+  options?: Pick<ConnectionOptions, 'requireSignedSdp' | 'requireSecureTransport' | 'sellerCapabilities'>,
+  sellerCapabilities?: readonly string[],
+): boolean {
+  return (
+    options?.requireSecureTransport === true
+    || options?.sellerCapabilities?.includes(CONNECTION_CAPABILITY_SIGNED_SDP_V1) === true
+    || sellerCapabilities?.includes(CONNECTION_CAPABILITY_SIGNED_SDP_V1) === true
+    || options?.requireSignedSdp === true
+  );
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    void promise.catch(() => {});
+    return Promise.reject(abortSignalError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const finish = (cb: () => void): void => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      cb();
+    };
+    const onAbort = (): void => finish(() => reject(abortSignalError(signal)));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => finish(() => resolve(value)),
+      (err: unknown) => finish(() => reject(err)),
+    );
+  });
+}
 
 type StateListener = (state: ConnectionState) => void;
 
@@ -70,6 +158,7 @@ export class SellerConnection {
   private missedPongs = 0;
   private awaitingPong = false;
   private _state: ConnectionState = ConnectionState.Connecting;
+  private _authenticatedSdp = false;
   private stateListeners = new Set<StateListener>();
 
   /** Set by the session wiring; receives every non-keepalive inbound frame. */
@@ -89,115 +178,332 @@ export class SellerConnection {
     options: ConnectionOptions = {},
   ): Promise<SellerConnection> {
     const connectTimeoutMs = options.connectTimeoutMs ?? 30_000;
-    const signaling = await SignalingSocket.connect(relayBridgeUrl, env.WebSocket);
+    const requireSignedSdp = requiresSignedSdp(options);
+    const explicitSellerPeerId = options.sellerPeerId !== undefined
+      ? toPeerId(options.sellerPeerId.toLowerCase())
+      : null;
+    const bridgeUrlPeerId = extractPeerIdFromBridgeUrl(relayBridgeUrl);
+    if (explicitSellerPeerId && bridgeUrlPeerId && explicitSellerPeerId !== bridgeUrlPeerId) {
+      throw new Error('sellerPeerId does not match bridge URL peerId');
+    }
+    const expectedSellerPeerId = explicitSellerPeerId ?? bridgeUrlPeerId;
+    if (requireSignedSdp && !expectedSellerPeerId) {
+      throw new Error('sellerPeerId is required to verify signed SDP');
+    }
 
-    const hello = await buildHelloEnvelope(signer);
-    signaling.sendHello({
-      type: 'hello',
-      auth: hello,
-      capabilities: options.capabilities ?? DEFAULT_CAPABILITIES,
-    });
+    const callerSignal = options.signal;
+    if (callerSignal?.aborted) {
+      throw abortSignalError(callerSignal);
+    }
+    if (connectTimeoutMs <= 0) {
+      throw new Error(`connection timeout after ${connectTimeoutMs}ms`);
+    }
 
-    const pc = new env.RTCPeerConnection({
-      iceServers: (options.iceServers ?? DEFAULT_ICE_SERVERS).map((server) =>
-        typeof server === 'string' ? { urls: server } : server,
-      ),
-      ...(options.iceTransportPolicy ? { iceTransportPolicy: options.iceTransportPolicy } : {}),
-    });
-    const dc = pc.createDataChannel(DATA_CHANNEL_LABEL, { ordered: true });
-    dc.binaryType = 'arraybuffer';
-
-    const conn = new SellerConnection(pc, dc, signaling);
-
-    pc.onicecandidate = (event) => {
-      if (event.candidate?.candidate) {
-        signaling.sendSignal({
-          type: 'candidate',
-          candidate: event.candidate.candidate,
-          mid: event.candidate.sdpMid ?? '0',
-        });
-      }
+    const connectController = new AbortController();
+    const signal = connectController.signal;
+    const forwardCallerAbort = (): void => {
+      connectController.abort(abortSignalError(callerSignal!));
     };
-    // Serialize application: the answer and trickled candidates can arrive in
-    // one WebSocket frame, and addIceCandidate before setRemoteDescription
-    // settles throws InvalidStateError.
-    let applyQueue: Promise<void> = Promise.resolve();
-    signaling.onMessage = (msg) => {
-      applyQueue = applyQueue
-        .then(async () => {
-          if (msg.type === 'sdp') {
-            await pc.setRemoteDescription({
-              type: msg.descriptionType as RTCSdpType,
-              sdp: msg.sdp,
-            });
-          } else if (msg.type === 'candidate') {
-            await pc.addIceCandidate({ candidate: msg.candidate, sdpMid: msg.mid });
-          }
-        })
-        .catch((err: unknown) => conn.fail(`signaling apply failed: ${String(err)}`));
-    };
-    signaling.onClose = (reason) => {
-      if (dc.readyState !== 'open') conn.fail(`signaling closed: ${reason}`);
-    };
+    callerSignal?.addEventListener('abort', forwardCallerAbort, { once: true });
+    const deadlineTimer = setTimeout(() => {
+      connectController.abort(new Error(`connection timeout after ${connectTimeoutMs}ms`));
+    }, connectTimeoutMs);
 
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    signaling.sendSignal({ type: 'sdp', sdp: offer.sdp ?? '', descriptionType: 'offer' });
+    const replayGuard = options.replayGuard ?? new SdpNonceReplayGuard();
+    const capabilities = options.capabilities ? [...options.capabilities] : [...DEFAULT_CAPABILITIES];
+
+    let signaling: SignalingSocket | null = null;
+    let conn: SellerConnection | null = null;
+    let failActiveConnect: ((err: Error) => void) | null = null;
+    const onAbort = (): void => {
+      signaling?.close();
+      failActiveConnect?.(abortSignalError(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
 
     try {
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(
-          () => reject(new Error(`connection timeout after ${connectTimeoutMs}ms`)),
-          connectTimeoutMs,
-        );
-        dc.onopen = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        dc.onerror = (event) => {
-          clearTimeout(timer);
-          reject(new Error(`datachannel error: ${String((event as ErrorEvent).message ?? event)}`));
-        };
+      const activeSignaling = await SignalingSocket.connect(relayBridgeUrl, env.WebSocket, signal);
+      signaling = activeSignaling;
+      if (signal.aborted) {
+        activeSignaling.close();
+        throw abortSignalError(signal);
+      }
+      // Fail immediately if the relay/seller closes the signaling socket while signing `hello`.
+      activeSignaling.onClose = (reason) => {
+        if (!signal.aborted) {
+          connectController.abort(new Error(`signaling closed: ${reason}`));
+        }
+      };
+      if (activeSignaling.isClosed) {
+        throw new Error(`signaling closed: ${activeSignaling.closeReason ?? ''}`.trim());
+      }
+      // Explicit legacy mode (!requireSignedSdp) sends a v1 hello so v1-only sellers can verify it;
+      // secure mode binds capabilities into a v2 hello and never downgrades on failure.
+      const hello = await raceWithAbort(
+        requireSignedSdp
+          ? buildHelloEnvelope(signer, capabilities)
+          : buildHelloEnvelope(signer),
+        signal,
+      );
+      if (signal.aborted) throw abortSignalError(signal);
+      if (activeSignaling.isClosed) {
+        throw new Error(`signaling closed: ${activeSignaling.closeReason ?? ''}`.trim());
+      }
+
+      const pc = new env.RTCPeerConnection({
+        iceServers: (options.iceServers ?? DEFAULT_ICE_SERVERS).map((server) =>
+          typeof server === 'string' ? { urls: server } : server,
+        ),
+        ...(options.iceTransportPolicy ? { iceTransportPolicy: options.iceTransportPolicy } : {}),
+      });
+      const dc = pc.createDataChannel(DATA_CHANNEL_LABEL, { ordered: true });
+      dc.binaryType = 'arraybuffer';
+
+      const activeConn = new SellerConnection(pc, dc, activeSignaling);
+      conn = activeConn;
+
+      let earlyError: Error | null = null;
+      let dataChannelOpen = false;
+      let finalAnswerApplied = false;
+      let hadUnauthenticatedSdp = false;
+      let connectCompleted = false;
+      let resolveConnect: (() => void) | null = null;
+      let rejectConnect: ((err: Error) => void) | null = null;
+      const isSignalingDone = (): boolean =>
+        connectCompleted || activeConn.state === ConnectionState.Closed;
+      const failConnect = (err: Error): void => {
+        if (isSignalingDone()) return;
+        earlyError ??= err;
+        activeConn.fail(err.message);
+        rejectConnect?.(err);
+        if (!signal.aborted) {
+          connectController.abort(err);
+        }
+      };
+      failActiveConnect = failConnect;
+
+      const tryCompleteConnect = (): void => {
+        if (isSignalingDone() || signal.aborted) return;
+        if (!dataChannelOpen || !finalAnswerApplied) return;
+        if (requireSignedSdp && !activeConn.authenticatedSdp) {
+          failConnect(new Error(`Seller ${expectedSellerPeerId ?? 'unknown'} opened channel without verified SDP`));
+          return;
+        }
+        // Transition synchronously, install post-open handlers, and detach signaling/connect
+        // handlers only once BOTH the DataChannel is open AND a final SDP answer is installed.
+        connectCompleted = true;
+        activeConn.setState(ConnectionState.Open);
+        dc.onopen = null;
+        dc.onmessage = (event) => activeConn.handleMessage(event.data as ArrayBuffer | string);
+        dc.onclose = () => activeConn.fail('datachannel closed');
+        dc.onerror = (event) => activeConn.fail(`datachannel error: ${String((event as ErrorEvent).message ?? event)}`);
+        pc.onicecandidate = null;
         pc.onconnectionstatechange = () => {
           if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-            clearTimeout(timer);
-            reject(new Error(`peer connection ${pc.connectionState}`));
+            activeConn.fail(`peer connection ${pc.connectionState}`);
           }
         };
+        activeSignaling.onMessage = () => {};
+        activeSignaling.onRefused = () => {};
+        activeSignaling.onClose = () => {};
+        rejectConnect = null;
+        resolveConnect?.();
+      };
+
+      dc.onopen = () => {
+        dataChannelOpen = true;
+        tryCompleteConnect();
+      };
+      dc.onerror = (event) => {
+        failConnect(new Error(`datachannel error: ${String((event as ErrorEvent).message ?? event)}`));
+      };
+      dc.onclose = () => {
+        if (!connectCompleted) {
+          failConnect(new Error('datachannel closed before handshake completed'));
+        }
+      };
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+          failConnect(earlyError ?? new Error(`peer connection ${pc.connectionState}`));
+        }
+      };
+
+      let offerSent = false;
+      const pendingLocalCandidates: { candidate: string; mid: string }[] = [];
+      pc.onicecandidate = (event) => {
+        if (signal.aborted || isSignalingDone() || !event.candidate?.candidate) return;
+        const msg = {
+          candidate: event.candidate.candidate,
+          mid: event.candidate.sdpMid ?? '0',
+        };
+        if (!offerSent) {
+          pendingLocalCandidates.push(msg);
+          return;
+        }
+        activeSignaling.sendSignal({ type: 'candidate', ...msg });
+      };
+      const applyRemoteSdp = async (msg: Extract<SignalingMessage, { type: 'sdp' }>): Promise<void> => {
+        if (typeof msg.sdp !== 'string' || typeof msg.descriptionType !== 'string') {
+          failConnect(new Error('malformed sdp signaling message'));
+          return;
+        }
+        if (msg.descriptionType !== 'answer' && msg.descriptionType !== 'pranswer') {
+          failConnect(new Error(`unexpected sdp descriptionType: ${msg.descriptionType}`));
+          return;
+        }
+        let verifiedForThisSdp = false;
+        if (msg.auth !== undefined) {
+          const targetPeerId = expectedSellerPeerId
+            ?? (typeof msg.auth?.peerId === 'string' ? msg.auth.peerId : '');
+          const verified = await verifySdpAuthEnvelope({
+            auth: msg.auth,
+            expectedPeerId: targetPeerId,
+            descriptionType: msg.descriptionType,
+            sdp: msg.sdp,
+            replayGuard,
+          });
+          if (signal.aborted || isSignalingDone()) return;
+          if (!verified.ok) {
+            failConnect(new Error(`SDP signature from ${expectedSellerPeerId ?? 'remote'} rejected: ${verified.reason}`));
+            return;
+          }
+          // Only mark authenticated when verified against a pinned expected sellerPeerId.
+          verifiedForThisSdp = expectedSellerPeerId !== null;
+        } else if (requireSignedSdp) {
+          failConnect(new Error(`Seller ${expectedSellerPeerId ?? 'unknown'} sent unsigned SDP`));
+          return;
+        }
+        if (signal.aborted || isSignalingDone()) return;
+        if (!verifiedForThisSdp) {
+          hadUnauthenticatedSdp = true;
+        }
+        await pc.setRemoteDescription({
+          type: msg.descriptionType,
+          sdp: msg.sdp,
+        });
+        if (signal.aborted || isSignalingDone()) return;
+        if (msg.descriptionType === 'answer') {
+          // Only mark authenticated if every applied SDP (including any pranswer) was verified.
+          activeConn._authenticatedSdp = verifiedForThisSdp && !hadUnauthenticatedSdp;
+          finalAnswerApplied = true;
+          tryCompleteConnect();
+        }
+      };
+
+      // Serialize application: the answer and trickled candidates can arrive in
+      // one WebSocket frame, and addIceCandidate before setRemoteDescription
+      // settles throws InvalidStateError.
+      let applyQueue: Promise<void> = Promise.resolve();
+      activeSignaling.onMessage = (msg) => {
+        applyQueue = applyQueue
+          .then(async () => {
+            if (signal.aborted || isSignalingDone()) return;
+            if (msg.type === 'sdp') return applyRemoteSdp(msg);
+            if (msg.type === 'candidate') {
+              if (typeof msg.candidate !== 'string' || typeof msg.mid !== 'string') {
+                failConnect(new Error('malformed candidate signaling message'));
+                return;
+              }
+              await pc.addIceCandidate({ candidate: msg.candidate, sdpMid: msg.mid });
+            }
+          })
+          .catch((err: unknown) => {
+            failConnect(err instanceof Error ? err : new Error(`signaling apply failed: ${String(err)}`));
+          });
+      };
+      activeSignaling.onRefused = (reason) => {
+        applyQueue = applyQueue.then(() => {
+          if (signal.aborted || isSignalingDone()) return;
+          failConnect(new Error(reason));
+        });
+      };
+      activeSignaling.onClose = (reason) => {
+        void applyQueue.finally(() => {
+          if (!isSignalingDone()) {
+            failConnect(new Error(`signaling closed: ${reason}`));
+          }
+        });
+      };
+
+      activeSignaling.sendHello({
+        type: 'hello',
+        auth: hello,
+        capabilities,
       });
-    } catch (error) {
-      conn.close();
-      throw error;
-    }
 
-    conn.setState(ConnectionState.Open);
-    dc.onmessage = (event) => conn.handleMessage(event.data as ArrayBuffer | string);
-    dc.onclose = () => conn.fail('datachannel closed');
-    pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-        conn.fail(`peer connection ${pc.connectionState}`);
+      const offer = await raceWithAbort(pc.createOffer(), signal);
+      const offerSdp = offer.sdp ?? '';
+      const offerAuth = await raceWithAbort(buildSdpAuthEnvelope(signer, 'offer', offerSdp), signal);
+      if (signal.aborted) throw abortSignalError(signal);
+      if (earlyError) throw earlyError;
+      await raceWithAbort(pc.setLocalDescription(offer), signal);
+      if (signal.aborted) throw abortSignalError(signal);
+      if (earlyError) throw earlyError;
+      activeSignaling.sendSignal({
+        type: 'sdp',
+        sdp: offerSdp,
+        descriptionType: 'offer',
+        auth: offerAuth,
+      });
+      offerSent = true;
+      for (const candidate of pendingLocalCandidates.splice(0)) {
+        if (signal.aborted || isSignalingDone()) break;
+        activeSignaling.sendSignal({ type: 'candidate', ...candidate });
       }
-    };
-    conn.startKeepalive();
 
-    if (options.onConnectionInfo) {
-      const report = options.onConnectionInfo;
-      void classifyConnectionPath(pc).then((path) => report({ path })).catch(() => {});
+      await new Promise<void>((resolve, reject) => {
+        if (earlyError) {
+          reject(earlyError);
+          return;
+        }
+        if (signal.aborted) {
+          reject(abortSignalError(signal));
+          return;
+        }
+        if (connectCompleted) {
+          resolve();
+          return;
+        }
+        resolveConnect = resolve;
+        rejectConnect = reject;
+      });
+
+      activeConn.startKeepalive();
+
+      if (options.onConnectionInfo) {
+        const report = options.onConnectionInfo;
+        void classifyConnectionPath(pc).then((path) => report({ path })).catch(() => {});
+      }
+
+      // The bridge is only needed for signaling; free the relay slot (it counts
+      // against the per-IP cap). The seller keeps the session alive — its
+      // signaling-close handler only tears down connections still connecting.
+      // There is no re-signaling/ICE-restart path that would need it later.
+      activeSignaling.close();
+      return activeConn;
+    } catch (error) {
+      if (!connectController.signal.aborted) {
+        connectController.abort(error);
+      }
+      if (conn) conn.close();
+      else signaling?.close();
+      throw error;
+    } finally {
+      clearTimeout(deadlineTimer);
+      callerSignal?.removeEventListener('abort', forwardCallerAbort);
+      signal.removeEventListener('abort', onAbort);
     }
-
-    // The bridge is only needed for signaling; free the relay slot (it counts
-    // against the per-IP cap). The seller keeps the session alive — its
-    // signaling-close handler only tears down connections still connecting.
-    // There is no re-signaling/ICE-restart path that would need it later.
-    signaling.onClose = () => {};
-    signaling.close();
-    return conn;
   }
 
   // ── BuyerConnection surface ─────────────────────────────────
 
   get state(): ConnectionState {
     return this._state;
+  }
+
+  /** Whether the seller's SDP answer passed cryptographic signature verification. */
+  get authenticatedSdp(): boolean {
+    return this._authenticatedSdp;
   }
 
   on(event: 'stateChange', listener: StateListener): this {
@@ -257,6 +563,7 @@ export class SellerConnection {
   }
 
   private handleMessage(data: ArrayBuffer | string): void {
+    if (this._state !== ConnectionState.Open) return;
     const bytes =
       typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data);
     let frames: FramedMessage[];
@@ -267,6 +574,7 @@ export class SellerConnection {
       return;
     }
     for (const frame of frames) {
+      if (this._state !== ConnectionState.Open) return;
       if (frame.type === MessageType.Ping) {
         this.send(encodeFrame({ type: MessageType.Pong, messageId: frame.messageId, payload: frame.payload }));
       } else if (frame.type === MessageType.Pong) {
@@ -279,6 +587,7 @@ export class SellerConnection {
   }
 
   private startKeepalive(): void {
+    if (this._state !== ConnectionState.Open) return;
     this.pingTimer = setInterval(() => {
       if (!this.isOpen) return;
       if (this.awaitingPong) {

@@ -27,6 +27,7 @@ import {
   type StoredChannel,
 } from '@antseed/buyer-core';
 import {
+  CONNECTION_CAPABILITY_SIGNED_SDP_V1,
   MessageType,
   mergeProviderAnnouncements,
   toPeerId,
@@ -36,9 +37,15 @@ import {
   type SerializedHttpRequest,
   type SerializedHttpResponse,
 } from '@antseed/protocol';
-import { SellerConnection, type ConnectionOptions, type RtcEnvironment } from './connection.js';
+import {
+  SellerConnection,
+  mergeSellerCapabilities,
+  requiresSignedSdp,
+  type ConnectionOptions,
+  type RtcEnvironment,
+} from './connection.js';
 import { IndexedDbChannelStore, MemoryChannelStore } from './channel-store.js';
-import { signerFromPrivateKey } from './identity.js';
+import { SdpNonceReplayGuard, signerFromPrivateKey } from './identity.js';
 import { BuyerTabLock, type WebLockManagerLike } from './tab-lock.js';
 
 export interface SellerSummary extends BuyerPeerView {
@@ -132,10 +139,21 @@ const BASE_MAINNET: WebPaymentConfig = {
 // libdatachannel sellers; the shared mux default (512 KiB) assumes node peers.
 const BROWSER_UPLOAD_THRESHOLD_BYTES = 192 * 1024;
 
+function peerCapabilitiesOf(peer: Pick<BuyerPeerView, 'capabilities' | 'metadata'>): string[] | undefined {
+  return mergeSellerCapabilities(peer.capabilities, peer.metadata?.capabilities);
+}
+
 interface SessionWiring {
   conn: SellerConnection;
   proxyMux: ProxyMux;
   verificationMux: VerificationMux;
+}
+
+interface PendingSession {
+  attemptId: symbol;
+  promise: Promise<SessionWiring>;
+  enforcedSignedSdp: boolean;
+  controller: AbortController;
 }
 
 export class AntseedWebClient {
@@ -147,7 +165,10 @@ export class AntseedWebClient {
   private readonly handler: BuyerRequestHandler;
   readonly negotiator: BuyerPaymentNegotiator;
   private readonly sessions = new Map<PeerId, SessionWiring>();
-  private readonly sessionPromises = new Map<PeerId, Promise<SessionWiring>>();
+  private readonly sessionsByConn = new WeakMap<BuyerConnection, SessionWiring>();
+  private readonly sessionPromises = new Map<PeerId, PendingSession>();
+  private readonly signedSdpPeers = new Set<PeerId>();
+  private readonly sdpReplayGuard = new SdpNonceReplayGuard();
   private closed = false;
 
   constructor(
@@ -251,9 +272,17 @@ export class AntseedWebClient {
         negotiator: this.negotiator,
         verificationStorage: null,
         verificationSampler: null,
-        getConnection: (peer) => this.requireSession(peer.peerId).then((s) => s.conn),
-        getMux: (peerId) => this.sessions.get(peerId)!.proxyMux,
-        getVerificationMux: (peerId) => this.sessions.get(peerId)!.verificationMux,
+        getConnection: (peer) => this.requireSession(peer.peerId, peerCapabilitiesOf(peer)).then((s) => s.conn),
+        getMux: (peerId, conn) => {
+          const wiring = this.sessionsByConn.get(conn);
+          if (!wiring) throw new Error(`No session mux bound for peer ${peerId}`);
+          return wiring.proxyMux;
+        },
+        getVerificationMux: (peerId, conn) => {
+          const wiring = this.sessionsByConn.get(conn);
+          if (!wiring) throw new Error(`No verification mux bound for peer ${peerId}`);
+          return wiring.verificationMux;
+        },
         registerPaymentMux: () => {},
       },
     );
@@ -351,58 +380,169 @@ export class AntseedWebClient {
       ? {}
       : seller as unknown as Partial<BuyerPeerView>;
     const peerView: BuyerPeerView = { ...sellerView, ...peer, peerId };
-    await this.requireSession(peerId);
+    await this.requireSession(peerId, peerCapabilitiesOf(peerView));
     return new SellerSession(this, peerView);
   }
 
+  private effectivePolicyForPeer(
+    peerId: PeerId,
+    sellerCapabilities?: string[],
+  ): { effectiveCapabilities: string[] | undefined; needSignedSdp: boolean } {
+    const peerCapabilities = this.signedSdpPeers.has(peerId)
+      ? mergeSellerCapabilities(sellerCapabilities, [CONNECTION_CAPABILITY_SIGNED_SDP_V1])
+      : sellerCapabilities;
+    const effectiveCapabilities = mergeSellerCapabilities(
+      this.options.connection?.sellerCapabilities,
+      peerCapabilities,
+    );
+    return {
+      effectiveCapabilities,
+      needSignedSdp: requiresSignedSdp(this.options.connection, effectiveCapabilities),
+    };
+  }
+
   /** @internal */
-  async requireSession(peerId: PeerId): Promise<SessionWiring> {
+  async requireSession(peerId: PeerId, sellerCapabilities?: string[]): Promise<SessionWiring> {
     this.assertOpen();
+    if (sellerCapabilities?.includes(CONNECTION_CAPABILITY_SIGNED_SDP_V1)) {
+      this.signedSdpPeers.add(peerId);
+    }
+    const { effectiveCapabilities, needSignedSdp } = this.effectivePolicyForPeer(peerId, sellerCapabilities);
+
     const existing = this.sessions.get(peerId);
     if (existing) {
-      if (existing.conn.isOpen) return existing;
-      // Close a lingering (e.g. mid-connect) session before overwriting it.
+      if (existing.conn.isOpen && (!needSignedSdp || existing.conn.authenticatedSdp)) {
+        return existing;
+      }
+      // Tear down stale sessions or unsigned legacy sessions when a stricter policy applies.
       existing.conn.close();
       this.dropSession(peerId);
     }
 
     const pending = this.sessionPromises.get(peerId);
-    if (pending) return pending;
+    if (pending && (!needSignedSdp || pending.enforcedSignedSdp)) {
+      return pending.promise;
+    }
 
-    const opening = this.openSession(peerId);
-    this.sessionPromises.set(peerId, opening);
+    // Cancel any superseded legacy handshake BEFORE opening its signed replacement so a
+    // delayed legacy hello can never arrive second and cause the seller to drop the signed session.
+    if (pending) {
+      pending.controller.abort(new Error('session superseded by stricter transport policy'));
+    }
+
+    const attemptId = Symbol('session-attempt');
+    const controller = new AbortController();
+    const opening = this.openSession(peerId, effectiveCapabilities, needSignedSdp, attemptId, controller);
+    this.sessionPromises.set(peerId, { attemptId, promise: opening, enforcedSignedSdp: needSignedSdp, controller });
     try {
       return await opening;
     } finally {
-      if (this.sessionPromises.get(peerId) === opening) {
+      if (this.sessionPromises.get(peerId)?.attemptId === attemptId) {
         this.sessionPromises.delete(peerId);
       }
     }
   }
 
-  private async openSession(peerId: PeerId): Promise<SessionWiring> {
+  private async openSession(
+    peerId: PeerId,
+    sellerCapabilities: string[] | undefined,
+    enforcedSignedSdp: boolean,
+    attemptId: symbol,
+    controller: AbortController,
+  ): Promise<SessionWiring> {
+    const followReplacement = (): Promise<SessionWiring> | null => {
+      const strictRequired = enforcedSignedSdp
+        || this.effectivePolicyForPeer(peerId, sellerCapabilities).needSignedSdp;
+      const currentPending = this.sessionPromises.get(peerId);
+      if (
+        currentPending
+        && currentPending.attemptId !== attemptId
+        && (!strictRequired || currentPending.enforcedSignedSdp)
+      ) {
+        return currentPending.promise;
+      }
+      const live = this.sessions.get(peerId);
+      if (live?.conn.isOpen && (!strictRequired || live.conn.authenticatedSdp)) {
+        return Promise.resolve(live);
+      }
+      return null;
+    };
+
+    const configuredSignal = this.options.connection?.signal;
+    const forwardAbort = (): void => {
+      controller.abort(configuredSignal?.reason);
+    };
+    if (configuredSignal) {
+      if (configuredSignal.aborted) {
+        controller.abort(configuredSignal.reason);
+      } else {
+        configuredSignal.addEventListener('abort', forwardAbort, { once: true });
+      }
+    }
+
     const bridgeUrl = `${this.options.relayUrl.replace(/\/$/, '').replace(/^http/, 'ws')}/bridge/${peerId}`;
-    const conn = await SellerConnection.connect(bridgeUrl, this.identity.wallet, this.env, this.options.connection);
+    let conn: SellerConnection;
+    try {
+      conn = await SellerConnection.connect(bridgeUrl, this.identity.wallet, this.env, {
+        ...this.options.connection,
+        sellerPeerId: peerId,
+        replayGuard: this.options.connection?.replayGuard ?? this.sdpReplayGuard,
+        signal: controller.signal,
+        ...(sellerCapabilities ? { sellerCapabilities } : {}),
+      });
+    } catch (error) {
+      // A superseded legacy handshake is cancelled (or closed by the seller) when a stricter
+      // concurrent connect arrives; let the caller follow the replacement instead of failing.
+      if (!this.closed && this.sessionPromises.get(peerId)?.attemptId !== attemptId) {
+        const replacement = followReplacement();
+        if (replacement) return replacement;
+      }
+      throw error;
+    } finally {
+      configuredSignal?.removeEventListener('abort', forwardAbort);
+    }
     if (this.closed) {
       conn.close();
       throw new Error('AntseedWebClient is closed');
+    }
+    // Never let a superseded legacy handshake clobber a stricter in-flight or live session.
+    if (this.sessionPromises.get(peerId)?.attemptId !== attemptId) {
+      conn.close();
+      const replacement = followReplacement();
+      if (replacement) return replacement;
+      throw new Error('session superseded by stricter transport policy');
+    }
+    // Re-evaluate per-peer policy before publishing in case policy upgraded while in flight.
+    const { needSignedSdp: currentNeedSignedSdp } = this.effectivePolicyForPeer(peerId, sellerCapabilities);
+    if (currentNeedSignedSdp && !conn.authenticatedSdp) {
+      conn.close();
+      const replacement = followReplacement();
+      if (replacement) return replacement;
+      throw new Error(`Seller ${peerId} requires signed SDP`);
+    }
+    // Pin signed-SDP enforcement for this seller once an authenticated answer is verified.
+    if (conn.authenticatedSdp) {
+      this.signedSdpPeers.add(peerId);
     }
     const proxyMux = new ProxyMux(conn, { uploadThresholdBytes: BROWSER_UPLOAD_THRESHOLD_BYTES });
     const verificationMux = new VerificationMux(conn);
     const paymentMux: PaymentMux = this.negotiator.getOrCreatePaymentMux(peerId, conn as BuyerConnection);
 
+    const wiring: SessionWiring = { conn, proxyMux, verificationMux };
+    this.sessionsByConn.set(conn, wiring);
     conn.onFrame = (frame) => {
+      if (this.sessions.get(peerId) !== wiring) return;
       if (frame.type >= 0x50 && frame.type <= 0x5f) {
-        void paymentMux.handleFrame(frame).catch((error: unknown) => this.failSession(peerId, error));
+        void paymentMux.handleFrame(frame).catch((error: unknown) => this.failSession(peerId, error, wiring));
       } else if (frame.type >= 0x80 && frame.type <= 0x8f) {
-        void verificationMux.handleFrame(frame).catch((error: unknown) => this.failSession(peerId, error));
+        void verificationMux.handleFrame(frame).catch((error: unknown) => this.failSession(peerId, error, wiring));
       } else if (frame.type !== MessageType.Ping && frame.type !== MessageType.Pong) {
-        void proxyMux.handleFrame(frame).catch((error: unknown) => this.failSession(peerId, error));
+        void proxyMux.handleFrame(frame).catch((error: unknown) => this.failSession(peerId, error, wiring));
       }
     };
-    conn.onClose = () => this.dropSession(peerId);
-
-    const wiring: SessionWiring = { conn, proxyMux, verificationMux };
+    conn.onClose = () => {
+      if (this.sessions.get(peerId) === wiring) this.dropSession(peerId);
+    };
     this.sessions.set(peerId, wiring);
     return wiring;
   }
@@ -413,7 +553,7 @@ export class AntseedWebClient {
     req: SerializedHttpRequest,
     callbacks?: { onChunk?: (data: Uint8Array, done: boolean) => void },
   ): Promise<SerializedHttpResponse> {
-    const session = await this.requireSession(peer.peerId);
+    const session = await this.requireSession(peer.peerId, peerCapabilitiesOf(peer));
     await this.negotiator.recoverPendingReserveBeforeRequest(peer, session.conn);
     const streamCallbacks = callbacks?.onChunk
       ? {
@@ -472,6 +612,9 @@ export class AntseedWebClient {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    for (const pending of this.sessionPromises.values()) {
+      pending.controller.abort(new Error('AntseedWebClient is closed'));
+    }
     await this.negotiator.drainPendingNeedAuth();
     this.closeAll();
     this.negotiator.cleanup();
@@ -488,7 +631,7 @@ export class AntseedWebClient {
     peer: BuyerPeerView,
     options?: { includeAuth?: boolean; timeoutMs?: number },
   ): Promise<CloseChannelResultPayload> {
-    const session = await this.requireSession(peer.peerId);
+    const session = await this.requireSession(peer.peerId, peerCapabilitiesOf(peer));
     const result = await this.negotiator.requestChannelClose(peer.peerId, session.conn, options);
     await this.store.flush?.();
     return result;
@@ -501,7 +644,8 @@ export class AntseedWebClient {
     this.sessions.delete(peerId);
   }
 
-  private failSession(peerId: PeerId, cause: unknown): void {
+  private failSession(peerId: PeerId, cause: unknown, wiring?: SessionWiring): void {
+    if (wiring && this.sessions.get(peerId) !== wiring) return;
     const error = cause instanceof Error ? cause : new Error(String(cause));
     try {
       this.options.onError?.(error, { sellerPeerId: peerId });
@@ -509,7 +653,9 @@ export class AntseedWebClient {
       // Error observers are diagnostic only and must not create a second
       // unhandled rejection while the failed session is being torn down.
     } finally {
-      this.disconnect(peerId);
+      if (!wiring || this.sessions.get(peerId) === wiring) {
+        this.disconnect(peerId);
+      }
     }
   }
 

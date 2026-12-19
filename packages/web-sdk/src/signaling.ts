@@ -8,17 +8,11 @@
  * never coalesce with the hello.
  */
 
-import type { ConnectionAuthEnvelope } from './identity.js';
+import type { HelloMessage, RtcSignal } from '@antseed/protocol/connection-auth';
 
-export type SignalingMessage =
-  | { type: 'sdp'; sdp: string; descriptionType: string }
-  | { type: 'candidate'; candidate: string; mid: string };
+export type { HelloMessage };
 
-export interface HelloMessage {
-  type: 'hello';
-  auth: ConnectionAuthEnvelope;
-  capabilities?: string[];
-}
+export type SignalingMessage = RtcSignal;
 
 export type WebSocketLike = {
   binaryType: string;
@@ -26,43 +20,134 @@ export type WebSocketLike = {
   send(data: string): void;
   close(code?: number, reason?: string): void;
   addEventListener(type: string, listener: (event: any) => void): void;
+  removeEventListener?(type: string, listener: (event: any) => void): void;
 };
 
 export type WebSocketCtor = new (url: string) => WebSocketLike;
 
 const MAX_LINE_BUFFER = 64 * 1024;
+const MAX_REFUSAL_REASON_LEN = 256;
 
 export class SignalingSocket {
   private ws: WebSocketLike;
   private buffer = '';
   private decoder = new TextDecoder();
+  private closeNotified = false;
+  private closedReason: string | null = null;
 
   onMessage: (msg: SignalingMessage) => void = () => {};
+  onRefused: (reason: string) => void = () => {};
   onClose: (reason: string) => void = () => {};
 
   private constructor(ws: WebSocketLike) {
     this.ws = ws;
   }
 
-  static async connect(url: string, WebSocketImpl: WebSocketCtor): Promise<SignalingSocket> {
+  get isClosed(): boolean {
+    return this.closeNotified || this.ws.readyState >= 2;
+  }
+
+  get closeReason(): string | null {
+    return this.closedReason;
+  }
+
+  static async connect(
+    url: string,
+    WebSocketImpl: WebSocketCtor,
+    signal?: AbortSignal,
+  ): Promise<SignalingSocket> {
+    if (signal?.aborted) {
+      throw abortSignalError(signal);
+    }
     const ws = new WebSocketImpl(url);
     ws.binaryType = 'arraybuffer';
     const socket = new SignalingSocket(ws);
-    await new Promise<void>((resolve, reject) => {
-      ws.addEventListener('open', () => resolve());
-      ws.addEventListener('error', () => reject(new Error(`signaling connect failed: ${url}`)));
-      ws.addEventListener('close', (event: { code?: number; reason?: string }) =>
-        reject(new Error(`signaling closed: ${event.code} ${event.reason ?? ''}`)),
-      );
+    let opened = false;
+    let settled = false;
+    let rejectConnect: ((err: Error) => void) | null = null;
+    let cleanupConnectListeners = (): void => {};
+
+    // Keep one error listener attached for the WebSocket lifetime so Node hosts
+    // injecting `ws` never suffer an unhandled EventEmitter 'error' throw after open or abort.
+    ws.addEventListener('error', (event: { message?: unknown; error?: { message?: unknown } }) => {
+      if (!settled) {
+        settled = true;
+        cleanupConnectListeners();
+        rejectConnect?.(new Error(`signaling connect failed: ${url}`));
+        return;
+      }
+      if (!opened) return;
+      const detail =
+        typeof event?.message === 'string' && event.message.length > 0
+          ? event.message
+          : typeof event?.error?.message === 'string' && event.error.message.length > 0
+            ? event.error.message
+            : 'signaling socket error';
+      socket.failAndClose(detail);
     });
-    ws.addEventListener('message', (event: { data: unknown }) => socket.handleData(event.data));
-    ws.addEventListener('close', (event: { code?: number; reason?: string }) =>
-      socket.onClose(`${event.code ?? ''} ${event.reason ?? ''}`.trim()),
-    );
+
+    await new Promise<void>((resolve, reject) => {
+      rejectConnect = reject;
+      cleanupConnectListeners = (): void => {
+        signal?.removeEventListener('abort', onAbort);
+        ws.removeEventListener?.('open', onOpen);
+        ws.removeEventListener?.('close', onConnectClose);
+      };
+      const onOpen = (): void => {
+        if (signal?.aborted) {
+          cleanupConnectListeners();
+          socket.close();
+          return;
+        }
+        if (settled) return;
+        settled = true;
+        opened = true;
+        cleanupConnectListeners();
+        // Attach post-open listeners synchronously before resolving so frames or close
+        // events arriving in the same tick as `open` (common in Node `ws`) are never missed.
+        ws.addEventListener('message', (event: { data: unknown }) => socket.handleData(event.data));
+        ws.addEventListener('close', (event: { code?: number; reason?: string }) =>
+          socket.notifyClose(`${event.code ?? ''} ${event.reason ?? ''}`.trim()),
+        );
+        resolve();
+      };
+      const onConnectClose = (event: { code?: number; reason?: string }): void => {
+        if (settled) {
+          cleanupConnectListeners();
+          return;
+        }
+        settled = true;
+        cleanupConnectListeners();
+        reject(new Error(`signaling closed: ${event.code} ${event.reason ?? ''}`));
+      };
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        // Keep open/close listeners until the handshake settles so a late open still closes ws.
+        socket.close();
+        reject(abortSignalError(signal!));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      ws.addEventListener('open', onOpen);
+      ws.addEventListener('close', onConnectClose);
+    });
+
+    if (signal?.aborted) {
+      opened = false;
+      socket.close();
+      throw abortSignalError(signal);
+    }
+    if (socket.isClosed || ws.readyState !== 1) {
+      opened = false;
+      socket.close();
+      throw new Error(`signaling closed: ${socket.closeReason ?? ''}`.trim());
+    }
     return socket;
   }
 
   sendHello(hello: HelloMessage): void {
+    if (this.ws.readyState !== 1) return;
     this.ws.send(JSON.stringify(hello) + '\n');
   }
 
@@ -79,7 +164,26 @@ export class SignalingSocket {
     }
   }
 
+  private notifyClose(reason: string): void {
+    if (this.closeNotified) return;
+    this.closeNotified = true;
+    this.closedReason = reason;
+    this.onClose(reason);
+  }
+
+  private failAndClose(reason: string): void {
+    if (this.closeNotified) {
+      this.close();
+      return;
+    }
+    this.closeNotified = true;
+    this.closedReason = reason;
+    this.close();
+    this.onClose(reason);
+  }
+
   private handleData(data: unknown): void {
+    if (this.closeNotified) return;
     if (typeof data === 'string') {
       this.buffer += data;
     } else if (data instanceof ArrayBuffer) {
@@ -95,25 +199,43 @@ export class SignalingSocket {
     }
 
     if (this.buffer.length > MAX_LINE_BUFFER) {
-      this.close();
-      this.onClose('signaling buffer overflow');
+      this.failAndClose('signaling buffer overflow');
       return;
     }
 
     let newline: number;
-    while ((newline = this.buffer.indexOf('\n')) >= 0) {
+    while (!this.closeNotified && (newline = this.buffer.indexOf('\n')) >= 0) {
       const line = this.buffer.slice(0, newline).trim();
       this.buffer = this.buffer.slice(newline + 1);
       if (!line) continue;
-      let parsed: SignalingMessage;
+      let parsed: unknown;
       try {
-        parsed = JSON.parse(line) as SignalingMessage;
+        parsed = JSON.parse(line);
       } catch {
-        this.close();
-        this.onClose('malformed signaling line');
+        this.failAndClose('malformed signaling line');
         return;
       }
-      this.onMessage(parsed);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        this.failAndClose('malformed signaling line');
+        return;
+      }
+      if ((parsed as { type?: unknown }).type === 'refused') {
+        const rawReason = (parsed as { reason?: unknown }).reason;
+        const reason = typeof rawReason === 'string' && rawReason.length > 0
+          ? rawReason.slice(0, MAX_REFUSAL_REASON_LEN)
+          : 'seller refused connection';
+        this.onRefused(reason);
+        this.failAndClose(reason);
+        return;
+      }
+      this.onMessage(parsed as SignalingMessage);
     }
   }
+}
+
+export function abortSignalError(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason;
+  if (reason instanceof Error) return reason;
+  if (typeof reason === 'string' && reason.length > 0) return new Error(reason);
+  return new Error('connection aborted');
 }

@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Web SDK (`@antseed/web-sdk`, `@antseed/protocol`, `@antseed/node`): sign browser WebRTC SDP offers, verify seller-signed SDP answers with verify-first `NonceReplayGuard` replay protection, pin signed-SDP enforcement per seller, and harden signaling abort/error and session replacement lifecycles.
+
 ## 2026-12-19 — CLI 0.1.284, Node 0.2.207
 
 ### Packages
