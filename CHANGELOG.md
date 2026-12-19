@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Website: /agents describes the setup skill as it works now (install with no browser, a free answer first, then the base URL, key and tools, and funds last) and shows the line to paste into an agent, "Set up Antseed for me: https://antseed.com/skill.md". Its first screen no longer says the agent needs no API key, since the skill creates one.
+
 ### Fixed
 
 - Website: on a phone, the homepage hero again offers the Telegram guide into Antseed Desktop ("Get Antseed Desktop →"); computers keep the prompt for a coding agent.
