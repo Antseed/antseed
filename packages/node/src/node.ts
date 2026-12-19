@@ -652,6 +652,7 @@ export class AntseedNode extends EventEmitter {
   private _advertisingPausedReason: string | null = null;
   private _peerLookup: PeerLookup | null = null;
   private _muxes = new Map<PeerId, ProxyMux>();
+  private _muxConnections = new WeakMap<object, PeerConnection>();
   private _decoders = new Map<PeerId, FrameDecoder>();
   private _keepalives = new Map<PeerId, KeepaliveManager>();
   /** Seller side: closes buyer connections left idle with nothing open on them. */
@@ -2237,10 +2238,18 @@ export class AntseedNode extends EventEmitter {
         conn.fail(err instanceof Error ? err : new Error(message));
         return;
       }
-      const proxyMux = this._muxes.get(peerId);
-      const paymentMux = this._paymentMuxes.get(peerId);
-      const verificationMux = this._verificationMuxes.get(peerId);
-      const sweepMux = this._sweepMuxes.get(peerId);
+      const matchesConn = (mux: object | undefined): boolean =>
+        mux !== undefined && (!this._muxConnections.has(mux) || this._muxConnections.get(mux) === conn);
+      const rawProxyMux = this._muxes.get(peerId);
+      const proxyMux = matchesConn(rawProxyMux) ? rawProxyMux : undefined;
+      const rawPaymentMux = this._paymentMuxes.get(peerId);
+      const paymentMux = rawPaymentMux && (typeof rawPaymentMux.sendsOver !== "function" || rawPaymentMux.sendsOver(conn))
+        ? rawPaymentMux
+        : undefined;
+      const rawVerificationMux = this._verificationMuxes.get(peerId);
+      const verificationMux = matchesConn(rawVerificationMux) ? rawVerificationMux : undefined;
+      const rawSweepMux = this._sweepMuxes.get(peerId);
+      const sweepMux = matchesConn(rawSweepMux) ? rawSweepMux : undefined;
       for (const frame of frames) {
         // Keepalive: respond to Ping, dispatch Pong to manager
         if (frame.type === MessageType.Ping) {
@@ -2296,24 +2305,39 @@ export class AntseedNode extends EventEmitter {
     conn.on("stateChange", (state: ConnectionState) => {
       if (state === ConnectionState.Closed || state === ConnectionState.Failed) {
         this._inboundIdle?.untrack(peerId, conn);
+        const isCurrentSession = this._decoders.get(peerId) === decoder;
+        const ownsMux = (mux: object | undefined): boolean =>
+          mux !== undefined && (this._muxConnections.get(mux) === conn || (isCurrentSession && !this._muxConnections.has(mux)));
+        // Evict only muxes bound to this closing connection so a live replacement mux is never removed.
+        const proxyMux = this._muxes.get(peerId);
+        if (ownsMux(proxyMux)) {
+          proxyMux!.abortPendingUploads();
+          this._muxes.delete(peerId);
+        }
+        const paymentMux = this._paymentMuxes.get(peerId);
+        if (paymentMux && (typeof paymentMux.sendsOver === "function" ? paymentMux.sendsOver(conn) : isCurrentSession)) {
+          this._paymentMuxes.delete(peerId);
+        }
+        const verificationMux = this._verificationMuxes.get(peerId);
+        if (ownsMux(verificationMux)) {
+          verificationMux!.close();
+          this._verificationMuxes.delete(peerId);
+        }
+        const sweepMux = this._sweepMuxes.get(peerId);
+        if (ownsMux(sweepMux)) {
+          this._sweepMuxes.delete(peerId);
+        }
         // Guard against stale close events: if a reconnect arrived before this
         // connection finished closing, a new decoder will have been registered.
         // Wiping the maps would evict the live session, so bail out early.
-        if (this._decoders.get(peerId) !== decoder) return;
+        if (!isCurrentSession) return;
         // Stop keepalive for this peer
         this._keepalives.get(peerId)?.stop();
         this._keepalives.delete(peerId);
-        // Flush any in-progress chunked uploads so buffers are not leaked
-        this._muxes.get(peerId)?.abortPendingUploads();
-        this._muxes.delete(peerId);
-        this._paymentMuxes.delete(peerId);
         // Other buyer identities share this map; keep it while one is still connected.
         if (![...this._buyerIdentities.values()].some((context) => context.liveConnection(peerId))) {
           this._peerCapabilities.delete(peerId);
         }
-        this._verificationMuxes.get(peerId)?.close();
-        this._verificationMuxes.delete(peerId);
-        this._sweepMuxes.delete(peerId);
         this._decoders.delete(peerId);
         // Clean up buyer-side payment state on disconnect
         this._buyerNegotiator?.onPeerDisconnect(peerId);
@@ -2813,6 +2837,7 @@ export class AntseedNode extends EventEmitter {
       });
     }
     this._paymentMuxes.set(buyerPeerId, paymentMux);
+    this._muxConnections.set(verificationMux, conn);
     this._verificationMuxes.set(buyerPeerId, verificationMux);
 
     // Deposit-sweep relaying (seller side, opt-out)
@@ -2825,10 +2850,12 @@ export class AntseedNode extends EventEmitter {
         });
       });
     }
+    this._muxConnections.set(sweepMux, conn);
     this._sweepMuxes.set(buyerPeerId, sweepMux);
 
     const { mux } = this._sellerHandler!.handleConnection(conn, buyerPeerId, paymentMux, verificationMux);
 
+    this._muxConnections.set(mux, conn);
     this._muxes.set(buyerPeerId, mux);
     this._wireConnection(conn, buyerPeerId);
     this._inboundIdle?.track(buyerPeerId, conn);
@@ -3145,33 +3172,54 @@ export class AntseedNode extends EventEmitter {
     );
   }
 
+  private _assertConnectionOpenForMux(peerId: PeerId, conn: PeerConnection): void {
+    if (
+      conn.state === ConnectionState.Closing
+      || conn.state === ConnectionState.Closed
+      || conn.state === ConnectionState.Failed
+    ) {
+      throw new Error(`Connection to ${peerId} is not open (${conn.state})`);
+    }
+  }
+
   private _getOrCreateMux(peerId: PeerId, conn: PeerConnection): ProxyMux {
+    this._assertConnectionOpenForMux(peerId, conn);
     const existing = this._muxes.get(peerId);
-    if (existing) {
+    if (existing && this._muxConnections.get(existing) === conn) {
       return existing;
+    }
+    if (existing) {
+      existing.abortPendingUploads();
     }
 
     const mux = new ProxyMux(conn, {
       maxUploadBodyBytes: this._config.maxUploadBodyBytes,
     });
+    this._muxConnections.set(mux, conn);
     this._muxes.set(peerId, mux);
     return mux;
   }
 
   private _getOrCreateVerificationMux(peerId: PeerId, conn: PeerConnection): VerificationMux {
+    this._assertConnectionOpenForMux(peerId, conn);
     const existing = this._verificationMuxes.get(peerId);
-    if (existing) {
+    if (existing && this._muxConnections.get(existing) === conn) {
       return existing;
+    }
+    if (existing) {
+      existing.close();
     }
 
     const mux = new VerificationMux(conn);
+    this._muxConnections.set(mux, conn);
     this._verificationMuxes.set(peerId, mux);
     return mux;
   }
 
   private _getOrCreateSweepMux(peerId: PeerId, conn: PeerConnection): SweepMux {
+    this._assertConnectionOpenForMux(peerId, conn);
     const existing = this._sweepMuxes.get(peerId);
-    if (existing) {
+    if (existing && this._muxConnections.get(existing) === conn) {
       return existing;
     }
 
@@ -3180,6 +3228,7 @@ export class AntseedNode extends EventEmitter {
     mux.onSweepReceipt((payload: SweepReceiptPayload) => {
       this.emit('sweep:receipt', { peerId, payload });
     });
+    this._muxConnections.set(mux, conn);
     this._sweepMuxes.set(peerId, mux);
     return mux;
   }

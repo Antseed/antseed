@@ -1,5 +1,10 @@
 import { nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter'
-import { matchesBuyerDiscoveryScope, type BuyerDiscoveryScope } from '../config/buyer-network.js'
+import {
+  matchesBuyerDiscoveryScope,
+  readScopedDiscoveredPeers,
+  SCOPED_DISCOVERED_PEERS_VERSION,
+  type BuyerDiscoveryScope,
+} from '../config/buyer-network.js'
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
@@ -1201,9 +1206,17 @@ export function parsePersistedPeers(
   parsed: unknown,
   nowMs: number = Date.now(),
   maxAgeMs: number = CARRY_FORWARD_TTL_MS,
+  expectedScope?: BuyerDiscoveryScope | null,
 ): PeerInfo[] {
   if (!parsed || typeof parsed !== 'object') return []
-  const discovered = (parsed as { discoveredPeers?: unknown }).discoveredPeers
+  const scoped = readScopedDiscoveredPeers(parsed)
+  let discovered: unknown
+  if (expectedScope) {
+    if (!scoped || scoped.scope !== expectedScope.scope) return []
+    discovered = scoped.peers
+  } else {
+    discovered = scoped ? scoped.peers : (parsed as { discoveredPeers?: unknown }).discoveredPeers
+  }
   if (!Array.isArray(discovered)) return []
 
   const peers: PeerInfo[] = []
@@ -2905,7 +2918,7 @@ export class BuyerProxy {
       // that the buyer is healthy.
       this._peerHealth = parsePersistedPeerHealth(parsed, this._now())
       this._sellerHealth = SellerHealthBook.parse((parsed as { sellerHealth?: unknown }).sellerHealth, this._now())
-      const peers = parsePersistedPeers(parsed)
+      const peers = parsePersistedPeers(parsed, Date.now(), CARRY_FORWARD_TTL_MS, this._discoveryScope)
       if (peers.length === 0) {
         return
       }
@@ -2914,7 +2927,8 @@ export class BuyerProxy {
       this._teeVerification.observePeers(peers)
       // Preserve the original discovery timestamp so cacheAgeMs reflects how
       // long ago the persisted data was actually written, not startup time.
-      const peersUpdatedAt = (parsed as { peersUpdatedAt?: unknown }).peersUpdatedAt
+      const scoped = this._discoveryScope ? readScopedDiscoveredPeers(parsed) : null
+      const peersUpdatedAt = scoped?.updatedAt ?? (parsed as { peersUpdatedAt?: unknown }).peersUpdatedAt
       this._cacheLastUpdatedAtMs = typeof peersUpdatedAt === 'number' && Number.isFinite(peersUpdatedAt)
         ? peersUpdatedAt
         : Date.now()
@@ -3175,22 +3189,12 @@ export class BuyerProxy {
       ? { pinnedPeerId: this._pinnedPeer, defaultRoutedModel: this._defaultRoutedModel, defaultRouter: this._defaultRouterJson }
       : {}
     // While mismatched previous-scope peers may still sit on disk, include the current peer-list
-    // patch, new discoveryScope, and reset health maps directly in the `connected` write so a
+    // patch, scoped peer envelope, and reset health maps directly in the `connected` write so a
     // failed earlier peer write can never leave old-scope peers or cooldowns paired with our live PID.
     const rewritingMismatchedPeers = state === 'connected' && this._persistedPeersMismatched
     const epochAtWrite = this._cacheMutationEpoch
     const now = this._now()
-    if (rewritingMismatchedPeers) {
-      this._peerHealth = prunePeerHealth(this._peerHealth, now)
-    }
-    const mismatchedPeersPatch = rewritingMismatchedPeers
-      ? {
-        ...this._peersStatePatch(),
-        peerHealth: serializePeerHealth(this._peerHealth),
-        sellerHealth: this._sellerHealth.serialize(now),
-        peerHealthUpdatedAt: now,
-      }
-      : {}
+    const mismatchedPeersPatch = rewritingMismatchedPeers ? this._peerStatePatch(now, true) : {}
     const includedPeers = rewritingMismatchedPeers && this._cachedPeers.length > 0
     const written = await this._mergeStateFile({
       state,
@@ -3286,7 +3290,7 @@ export class BuyerProxy {
     }
   }
 
-  private _peersStatePatch(): Record<string, unknown> {
+  private _peersStatePatch(now: number = this._now()): Record<string, unknown> {
     // Write discovered peers to buyer.state.json so the dashboard can read them
     // without running its own DHT node.
     const peers = this._cachedPeers.map((p) => {
@@ -3366,11 +3370,32 @@ export class BuyerProxy {
       .reduce((max, v) => (v > max ? v : max), 0)
     const updateRefreshTime = onChainRefreshedAt > 0 || this._persistedPeersMismatched
     return {
+      // Keep top-level discoveredPeers as a compatibility mirror for legacy readers;
+      // scoped readers consume only scopedDiscoveredPeers and verify mirror alignment.
       discoveredPeers: peers,
-      peersUpdatedAt: Date.now(),
-      ...(this._discoveryScope ? { discoveryScope: this._discoveryScope.scope } : {}),
+      peersUpdatedAt: now,
+      scopedDiscoveredPeers: this._discoveryScope
+        ? {
+          version: SCOPED_DISCOVERED_PEERS_VERSION,
+          scope: this._discoveryScope.scope,
+          peers,
+          updatedAt: now,
+        }
+        : undefined,
+      // Remove any legacy standalone discoveryScope key so downgraded writers cannot leave it stale.
+      discoveryScope: undefined,
       // mergeJsonStateFile deletes keys whose patch value is explicitly undefined.
       ...(updateRefreshTime ? { onChainStatsRefreshedAt: onChainRefreshedAt > 0 ? onChainRefreshedAt : undefined } : {}),
+    }
+  }
+
+  private _peerStatePatch(now: number, includePeers: boolean): Record<string, unknown> {
+    this._peerHealth = prunePeerHealth(this._peerHealth, now)
+    return {
+      ...(includePeers ? this._peersStatePatch(now) : {}),
+      peerHealth: serializePeerHealth(this._peerHealth),
+      sellerHealth: this._sellerHealth.serialize(now),
+      peerHealthUpdatedAt: now,
     }
   }
 
@@ -3592,17 +3617,11 @@ export class BuyerProxy {
     }
     this._lastPeerStateQueuedAt = performance.now()
     const now = this._now()
-    this._peerHealth = prunePeerHealth(this._peerHealth, now)
     const withPeers = this._peersPersistPending
     const listsPeers = withPeers && this._cachedPeers.length > 0
     this._peersPersistPending = false
     if (listsPeers && !this._peerListSaved) this._firstPeerListQueued = true
-    void this._mergeStateFile({
-      ...(withPeers ? this._peersStatePatch() : {}),
-      peerHealth: serializePeerHealth(this._peerHealth),
-      sellerHealth: this._sellerHealth.serialize(now),
-      peerHealthUpdatedAt: now,
-    }).then((written) => {
+    void this._mergeStateFile(this._peerStatePatch(now, withPeers)).then((written) => {
       if (listsPeers) this._firstPeerListQueued = false
       if (written) {
         if (listsPeers) this._peerListSaved = true

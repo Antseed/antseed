@@ -58,6 +58,13 @@ test('peer signatures change when a pre-cooldown failure streak changes', () => 
 test('changing discoveryScope clears old-scope sellers even when the new snapshot has no peers yet', () => {
   const publicPeerId = 'a'.repeat(40);
   const isolatedPeerId = 'b'.repeat(40);
+  const publicScope = '{"noOfficialBootstrap":false,"allowPrivateAddresses":false,"bootstrapNodes":[]}';
+  const isolatedScope = '{"noOfficialBootstrap":true,"allowPrivateAddresses":true,"bootstrapNodes":["127.0.0.1:16881"]}';
+  const scopedSnapshot = (scope: string, peers: unknown[], updatedAt: number) => ({
+    discoveredPeers: peers,
+    peersUpdatedAt: updatedAt,
+    scopedDiscoveredPeers: { version: 1, scope, peers, updatedAt },
+  });
   const state: PeerCacheState = {
     peers: new Map(),
     lastScanAt: null,
@@ -65,39 +72,23 @@ test('changing discoveryScope clears old-scope sellers even when the new snapsho
   };
 
   // Initial public snapshot populates cache.
-  applyBuyerStateSnapshot(state, {
-    discoveryScope: '{"noOfficialBootstrap":false,"allowPrivateAddresses":false,"bootstrapNodes":[]}',
-    discoveredPeers: [
-      { peerId: publicPeerId, publicAddress: '34.134.97.133:6882', providers: ['openai'], services: ['gpt-4o'], lastSeen: NOW },
-    ],
-    peersUpdatedAt: NOW,
-  }, NOW);
+  applyBuyerStateSnapshot(state, scopedSnapshot(publicScope, [
+    { peerId: publicPeerId, publicAddress: '34.134.97.133:6882', providers: ['openai'], services: ['gpt-4o'], lastSeen: NOW },
+  ], NOW), NOW);
   assert.deepEqual([...state.peers.keys()], [publicPeerId]);
 
   // Same scope with empty snapshot preserves carry-forward behavior.
-  applyBuyerStateSnapshot(state, {
-    discoveryScope: '{"noOfficialBootstrap":false,"allowPrivateAddresses":false,"bootstrapNodes":[]}',
-    discoveredPeers: [],
-    peersUpdatedAt: NOW + 1_000,
-  }, NOW + 1_000);
+  applyBuyerStateSnapshot(state, scopedSnapshot(publicScope, [], NOW + 1_000), NOW + 1_000);
   assert.deepEqual([...state.peers.keys()], [publicPeerId]);
 
   // Restart into isolated scope with empty discoveredPeers clears public-scope sellers immediately.
-  applyBuyerStateSnapshot(state, {
-    discoveryScope: '{"noOfficialBootstrap":true,"allowPrivateAddresses":true,"bootstrapNodes":["127.0.0.1:16881"]}',
-    discoveredPeers: [],
-    peersUpdatedAt: NOW + 2_000,
-  }, NOW + 2_000);
+  applyBuyerStateSnapshot(state, scopedSnapshot(isolatedScope, [], NOW + 2_000), NOW + 2_000);
   assert.deepEqual([...state.peers.keys()], []);
 
   // Isolated discovery populates isolated seller.
-  applyBuyerStateSnapshot(state, {
-    discoveryScope: '{"noOfficialBootstrap":true,"allowPrivateAddresses":true,"bootstrapNodes":["127.0.0.1:16881"]}',
-    discoveredPeers: [
-      { peerId: isolatedPeerId, publicAddress: '127.0.0.1:6882', providers: ['local'], services: ['local-model'], lastSeen: NOW + 3_000 },
-    ],
-    peersUpdatedAt: NOW + 3_000,
-  }, NOW + 3_000);
+  applyBuyerStateSnapshot(state, scopedSnapshot(isolatedScope, [
+    { peerId: isolatedPeerId, publicAddress: '127.0.0.1:6882', providers: ['local'], services: ['local-model'], lastSeen: NOW + 3_000 },
+  ], NOW + 3_000), NOW + 3_000);
   assert.deepEqual([...state.peers.keys()], [isolatedPeerId]);
 
   // Transitioning from scoped back to an unscoped (legacy) snapshot also clears prior sellers.
@@ -118,4 +109,72 @@ test('changing discoveryScope clears old-scope sellers even when the new snapsho
   assert.equal(state.peers.get(publicPeerId)?.port, 6882);
   applyBuyerStateSnapshot(state, null, NOW + 6_000);
   assert.equal(state.peers.size, 1);
+});
+
+test('downgraded legacy buyer rewriting discoveredPeers clears prior scoped desktop peers', () => {
+  const isolatedPeerId = 'b'.repeat(40);
+  const publicPeerId = 'a'.repeat(40);
+  const isolatedScope = '{"noOfficialBootstrap":true,"allowPrivateAddresses":true,"bootstrapNodes":["127.0.0.1:16881"]}';
+  const isolatedPeer = {
+    peerId: isolatedPeerId,
+    publicAddress: '127.0.0.1:6882',
+    providers: ['local'],
+    services: ['local-model'],
+    lastSeen: NOW,
+  };
+  const publicPeer = {
+    peerId: publicPeerId,
+    publicAddress: '34.134.97.133:6882',
+    providers: ['openai'],
+    services: ['gpt-4o'],
+    lastSeen: NOW + 1_000,
+  };
+
+  const state: PeerCacheState = {
+    peers: new Map(),
+    lastScanAt: null,
+    discoveryScope: undefined,
+  };
+
+  // Upgraded buyer writes scoped envelope + legacy mirror.
+  applyBuyerStateSnapshot(state, {
+    discoveredPeers: [isolatedPeer],
+    peersUpdatedAt: NOW,
+    scopedDiscoveredPeers: {
+      version: 1,
+      scope: isolatedScope,
+      peers: [isolatedPeer],
+      updatedAt: NOW,
+    },
+  }, NOW);
+  assert.deepEqual([...state.peers.keys()], [isolatedPeerId]);
+  assert.equal(state.discoveryScope, isolatedScope);
+
+  // Downgraded buyer overwrites top-level discoveredPeers and peersUpdatedAt while preserving scopedDiscoveredPeers.
+  applyBuyerStateSnapshot(state, {
+    discoveredPeers: [publicPeer],
+    peersUpdatedAt: NOW + 1_000,
+    scopedDiscoveredPeers: {
+      version: 1,
+      scope: isolatedScope,
+      peers: [isolatedPeer],
+      updatedAt: NOW,
+    },
+  }, NOW + 1_000);
+  assert.equal(state.discoveryScope, null);
+  assert.deepEqual([...state.peers.keys()], [publicPeerId]);
+
+  // Re-upgraded isolated buyer writes a fresh empty scoped snapshot: legacy publicPeer is cleared immediately.
+  applyBuyerStateSnapshot(state, {
+    discoveredPeers: [],
+    peersUpdatedAt: NOW + 2_000,
+    scopedDiscoveredPeers: {
+      version: 1,
+      scope: isolatedScope,
+      peers: [],
+      updatedAt: NOW + 2_000,
+    },
+  }, NOW + 2_000);
+  assert.equal(state.discoveryScope, isolatedScope);
+  assert.deepEqual([...state.peers.keys()], []);
 });

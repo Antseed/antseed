@@ -9,5 +9,6 @@ export {
   guardedLookup,
   isBlockedHost,
   isForbiddenIp,
+  selectDialLookup,
   type DialAddressLookup,
 } from '@antseed/node/discovery';

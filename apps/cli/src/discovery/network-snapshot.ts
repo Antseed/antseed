@@ -63,7 +63,7 @@ export async function loadBuyerSnapshot(
     const maxPeerAgeMs = options?.maxPeerAgeMs === null
       ? undefined
       : (options?.maxPeerAgeMs ?? BUYER_SNAPSHOT_MAX_AGE_MS)
-    const peers = parsePersistedPeers(parsed, Date.now(), maxPeerAgeMs)
+    const peers = parsePersistedPeers(parsed, Date.now(), maxPeerAgeMs, expectedScope)
     if (peers.length === 0) return null
     const refreshedAt = typeof parsed.onChainStatsRefreshedAt === 'number' && Number.isFinite(parsed.onChainStatsRefreshedAt) ? parsed.onChainStatsRefreshedAt : null
     return { peers, onChainStatsRefreshedAt: refreshedAt, sourceLabel: `buyer daemon (pid ${parsed.pid})` }

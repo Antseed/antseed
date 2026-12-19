@@ -14,7 +14,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import net from 'node:net';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, createWebSocketStream, type WebSocket } from 'ws';
-import { createGuardedLookup, guardedLookup, isBlockedHost, type DialAddressLookup } from './address-guard.js';
+import { guardedLookup, isBlockedHost, selectDialLookup, type DialAddressLookup } from './address-guard.js';
 import type { SellerCache, SellerEndpoint } from './seller-cache.js';
 
 export interface RelayServerConfig {
@@ -62,7 +62,7 @@ export class RelayServer {
     private readonly cache: SellerCache,
     private readonly config: RelayServerConfig,
   ) {
-    this.dialLookup = config.lookupFn ? createGuardedLookup(config.lookupFn) : guardedLookup;
+    this.dialLookup = selectDialLookup(false, config.lookupFn) ?? guardedLookup;
     this.http = createServer((req, res) => this.handleHttp(req, res));
     this.wss = new WebSocketServer({
       noServer: true,

@@ -139,10 +139,65 @@ export function peerFreshnessAnchor(peer: Pick<DashboardNetworkPeer, 'lastSeen' 
   return Math.max(Number(peer.lastSeen) || 0, Number(peer.lastReachedAt) || 0);
 }
 
+const SCOPED_DISCOVERED_PEERS_VERSION = 1;
+
+interface ScopedDiscoveredPeers {
+  version: typeof SCOPED_DISCOVERED_PEERS_VERSION;
+  scope: string;
+  peers: unknown[];
+  updatedAt: number;
+}
+
+function samePersistedPeerSummary(left: unknown, right: unknown): boolean {
+  if (!left || typeof left !== 'object' || !right || typeof right !== 'object') return false;
+  const a = left as Record<string, unknown>;
+  const b = right as Record<string, unknown>;
+  return a.peerId === b.peerId
+    && a.publicAddress === b.publicAddress
+    && a.discoveryAddress === b.discoveryAddress
+    && a.lastSeen === b.lastSeen
+    && a.lastReachedAt === b.lastReachedAt;
+}
+
+function readScopedDiscoveredPeers(record: Record<string, unknown>): ScopedDiscoveredPeers | null {
+  const raw = record.scopedDiscoveredPeers;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const envelope = raw as Record<string, unknown>;
+  if (
+    envelope.version !== SCOPED_DISCOVERED_PEERS_VERSION
+    || typeof envelope.scope !== 'string'
+    || !Array.isArray(envelope.peers)
+    || typeof envelope.updatedAt !== 'number'
+    || !Number.isFinite(envelope.updatedAt)
+  ) {
+    return null;
+  }
+  if (record.peersUpdatedAt !== undefined && record.peersUpdatedAt !== envelope.updatedAt) {
+    return null;
+  }
+  if (record.discoveredPeers !== undefined) {
+    if (!Array.isArray(record.discoveredPeers) || record.discoveredPeers.length !== envelope.peers.length) {
+      return null;
+    }
+    for (let i = 0; i < envelope.peers.length; i += 1) {
+      if (!samePersistedPeerSummary(record.discoveredPeers[i], envelope.peers[i])) {
+        return null;
+      }
+    }
+  }
+  return {
+    version: SCOPED_DISCOVERED_PEERS_VERSION,
+    scope: envelope.scope,
+    peers: envelope.peers,
+    updatedAt: envelope.updatedAt,
+  };
+}
+
 /**
  * Merge a parsed `buyer.state.json` snapshot into the in-memory desktop peer cache.
- * When `discoveryScope` changes (including transitions to or from an unscoped snapshot),
- * existing peers are cleared before merging so previous-network sellers never linger.
+ * When the scoped peer envelope changes (including transitions to or from an unscoped
+ * or legacy-overwritten snapshot), existing peers are cleared before merging so
+ * previous-network sellers never linger.
  */
 export function applyBuyerStateSnapshot(
   state: PeerCacheState,
@@ -151,13 +206,16 @@ export function applyBuyerStateSnapshot(
 ): void {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
   const record = parsed as Record<string, unknown>;
-  const nextScope = typeof record.discoveryScope === 'string' ? record.discoveryScope : null;
+  const scoped = readScopedDiscoveredPeers(record);
+  const nextScope = scoped ? scoped.scope : null;
   if (state.discoveryScope !== undefined && state.discoveryScope !== nextScope) {
     state.peers.clear();
   }
   state.discoveryScope = nextScope;
 
-  const rawPeers = Array.isArray(record.discoveredPeers) ? record.discoveredPeers : [];
+  const rawPeers = scoped
+    ? scoped.peers
+    : (Array.isArray(record.discoveredPeers) ? record.discoveredPeers : []);
   const rawHealth = record.peerHealth && typeof record.peerHealth === 'object' && !Array.isArray(record.peerHealth)
     ? record.peerHealth as Record<string, RawPeerHealth>
     : {};
@@ -192,5 +250,5 @@ export function applyBuyerStateSnapshot(
     state.peers.set(peer.peerId, peer);
   }
 
-  state.lastScanAt = Number(record.peersUpdatedAt) || now;
+  state.lastScanAt = scoped?.updatedAt ?? (Number(record.peersUpdatedAt) || now);
 }

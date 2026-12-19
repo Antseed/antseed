@@ -8,7 +8,8 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Node (`@antseed/node`, `@antseed/cli`): reject loopback, private, CGNAT, link-local, multicast, unspecified, and IPv6 internal/mapped/6to4/Teredo targets in discovered `publicAddress` overrides, outbound TCP/WebRTC ICE dialing, and HTTP metadata fetches (including DNS-resolved records and redirects), with opt-in `allowPrivateAddresses` / isolated local `network.noOfficialBootstrap` + `network.allowPrivateIPs` config support.
+- Node, CLI, relay, and desktop (`@antseed/node`, `@antseed/cli`, `@antseed/relay`, `@antseed/desktop`): reject loopback, private, CGNAT, link-local, multicast, unspecified, and IPv6 internal/mapped/6to4/Teredo targets in discovered `publicAddress` overrides, outbound TCP/WebRTC ICE dialing, HTTP metadata fetches (including DNS-resolved records and redirects), and discovered relay bridge targets (bumping `@antseed/relay`'s `@antseed/node` peer dependency to `>=0.2.208`); add opt-in `allowPrivateAddresses` / isolated local `network.noOfficialBootstrap` + `network.allowPrivateIPs` support and bind persisted buyer peer caches to their discovery scope so CLI and desktop clear stale sellers on scope changes.
+- Website: updated the local seller testing guide (`/docs/provide/test-locally`) to document isolated local testing with `network.noOfficialBootstrap` and `network.allowPrivateIPs`.
 
 ## 2026-12-19 — CLI 0.1.284, Node 0.2.207
 

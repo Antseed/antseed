@@ -5769,10 +5769,11 @@ test('isolated buyer does not hydrate or route cached peers from a public discov
     assert.equal(unpinnedRes.statusCode, 502)
     assert.equal(sendCalls, 0)
 
-    // 2. Legacy unscoped cache (no discoveryScope field) is treated as unknown and skipped in
-    //    BOTH isolated and public modes so an upgraded buyer never hydrates a legacy isolated cache.
+    // 2. Legacy unscoped cache (missing scopedDiscoveredPeers, even with a stale top-level discoveryScope)
+    //    is treated as unknown and skipped in BOTH isolated and public modes.
     const legacyPatch = { ...(publicWriter as any)._peersStatePatch() } as Record<string, unknown>
-    delete legacyPatch['discoveryScope']
+    delete legacyPatch['scopedDiscoveredPeers']
+    legacyPatch['discoveryScope'] = isolatedScope.scope
     await writeFile(stateFile, JSON.stringify(legacyPatch))
 
     const isolatedFromLegacy = new BuyerProxy({
@@ -5862,8 +5863,14 @@ test('isolated buyer does not hydrate or route cached peers from a public discov
       const persisted = JSON.parse(await readFile(stateFile, 'utf-8')) as Record<string, unknown>
       assert.equal(persisted['state'], 'connected')
       assert.equal(persisted['pid'], process.pid)
-      assert.equal(persisted['discoveryScope'], isolatedScope.scope)
+      assert.equal(persisted['discoveryScope'], undefined)
       assert.deepEqual(persisted['discoveredPeers'], [])
+      assert.deepEqual(persisted['scopedDiscoveredPeers'], {
+        version: 1,
+        scope: isolatedScope.scope,
+        peers: [],
+        updatedAt: persisted['peersUpdatedAt'],
+      })
       assert.equal(persisted['onChainStatsRefreshedAt'], undefined)
       assert.deepEqual(persisted['peerHealth'], {})
       assert.deepEqual(persisted['sellerHealth'], [])
@@ -5921,7 +5928,9 @@ test('isolated buyer does not hydrate or route cached peers from a public discov
     await new Promise((resolve) => setImmediate(resolve))
     assert.equal((retryProxy as any)._persistedPeersMismatched, false)
     const updatedAfterRetry = JSON.parse(await readFile(stateFile, 'utf-8')) as Record<string, unknown>
-    assert.equal(updatedAfterRetry['discoveryScope'], isolatedScope.scope)
+    assert.equal(updatedAfterRetry['discoveryScope'], undefined)
+    assert.equal((updatedAfterRetry['scopedDiscoveredPeers'] as { scope: string }).scope, isolatedScope.scope)
+    assert.equal(((updatedAfterRetry['scopedDiscoveredPeers'] as { peers: Array<{ peerId: string }> }).peers)[0]?.peerId, fastPeer.peerId)
     assert.equal((updatedAfterRetry['discoveredPeers'] as Array<{ peerId: string }>)[0]?.peerId, fastPeer.peerId)
     assert.equal(updatedAfterRetry['onChainStatsRefreshedAt'], undefined)
     if ((retryProxy as any)._peerStatePersistTimer) {
@@ -5971,7 +5980,12 @@ test('isolated buyer does not hydrate or route cached peers from a public discov
     const afterConnectedWrite = JSON.parse(await readFile(stateFile, 'utf-8')) as Record<string, unknown>
     assert.equal(afterConnectedWrite['state'], 'connected')
     assert.equal(afterConnectedWrite['pid'], process.pid)
-    assert.equal(afterConnectedWrite['discoveryScope'], isolatedScope.scope)
+    assert.equal(afterConnectedWrite['discoveryScope'], undefined)
+    assert.equal((afterConnectedWrite['scopedDiscoveredPeers'] as { scope: string }).scope, isolatedScope.scope)
+    assert.deepEqual(
+      ((afterConnectedWrite['scopedDiscoveredPeers'] as { peers: Array<{ peerId: string }> }).peers).map((p) => p.peerId),
+      [newScopePeer.peerId],
+    )
     assert.deepEqual(
       (afterConnectedWrite['discoveredPeers'] as Array<{ peerId: string }>).map((p) => p.peerId),
       [newScopePeer.peerId],
@@ -5981,6 +5995,91 @@ test('isolated buyer does not hydrate or route cached peers from a public discov
       clearTimeout((connectedFallbackProxy as any)._peerStatePersistTimer)
       ;(connectedFallbackProxy as any)._peerStatePersistTimer = null
     }
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 })
+  }
+})
+
+test('downgraded buyer rewriting discoveredPeers cannot poison a re-upgraded buyer in the previous discovery scope', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'buyer-proxy-downgrade-scope-'))
+  const stateFile = join(dir, 'buyer.state.json')
+  try {
+    const now = Date.now()
+    const isolatedPeer: PeerInfo = {
+      ...makePeer('a', ['local-llm']),
+      publicAddress: '127.0.0.1:6882',
+      lastSeen: now,
+    }
+    const publicPeer: PeerInfo = {
+      ...makePeer('b', ['openai']),
+      publicAddress: '34.134.97.133:6882',
+      lastSeen: now,
+    }
+    const isolatedScope = computeBuyerDiscoveryScope({
+      bootstrapNodes: ['127.0.0.1:16881'],
+      noOfficialBootstrap: true,
+      allowPrivateIPs: true,
+    })
+
+    // 1. Upgraded buyer persists isolated-scope peers to buyer.state.json.
+    const isolatedWriter = new BuyerProxy({
+      port: 0,
+      dataDir: dir,
+      discoveryScope: isolatedScope,
+      node: { router: permissiveRouter() } as any,
+    })
+    ;(isolatedWriter as any)._cachedPeers = [isolatedPeer]
+    await mergeJsonStateFile(dir, stateFile, {
+      state: 'connected',
+      pid: process.pid,
+      ...(isolatedWriter as any)._peersStatePatch(),
+    })
+    const initialPersisted = JSON.parse(await readFile(stateFile, 'utf-8')) as Record<string, unknown>
+    const initialUpdatedAt = initialPersisted['peersUpdatedAt'] as number
+
+    // 2. Downgraded legacy buyer runs on the public network in the same dataDir:
+    //    it overwrites top-level discoveredPeers and peersUpdatedAt via mergeJsonStateFile,
+    //    preserving every unknown field written by the upgraded buyer untouched.
+    await mergeJsonStateFile(dir, stateFile, {
+      state: 'connected',
+      pid: process.pid,
+      discoveredPeers: [
+        { peerId: publicPeer.peerId, publicAddress: publicPeer.publicAddress, providers: publicPeer.providers, lastSeen: now },
+      ],
+      peersUpdatedAt: initialUpdatedAt + 5_000,
+      onChainStatsRefreshedAt: initialUpdatedAt + 5_000,
+    })
+
+    // 3. Re-upgraded buyer restarts in isolated mode: it MUST NOT hydrate publicPeer or treat the file as isolated.
+    const reUpgraded = new BuyerProxy({
+      port: 0,
+      dataDir: dir,
+      discoveryScope: isolatedScope,
+      node: { router: permissiveRouter() } as any,
+    })
+    await (reUpgraded as any)._hydratePeersFromStateFile()
+    assert.deepEqual((reUpgraded as any)._cachedPeers, [])
+    assert.equal((reUpgraded as any)._persistedPeersMismatched, true)
+    assert.equal(await loadBuyerSnapshot(dir, isolatedScope), null)
+
+    // 4. Even if the downgraded buyer overwrote discoveredPeers within the SAME millisecond
+    //    (peersUpdatedAt unchanged), scoped hydration and snapshot loading still refuse publicPeer.
+    await mergeJsonStateFile(dir, stateFile, {
+      discoveredPeers: [
+        { peerId: publicPeer.peerId, publicAddress: publicPeer.publicAddress, providers: publicPeer.providers, lastSeen: now },
+      ],
+      peersUpdatedAt: initialUpdatedAt,
+    })
+    const sameMsReUpgraded = new BuyerProxy({
+      port: 0,
+      dataDir: dir,
+      discoveryScope: isolatedScope,
+      node: { router: permissiveRouter() } as any,
+    })
+    await (sameMsReUpgraded as any)._hydratePeersFromStateFile()
+    assert.deepEqual((sameMsReUpgraded as any)._cachedPeers, [])
+    assert.equal((sameMsReUpgraded as any)._persistedPeersMismatched, true)
+    assert.equal(await loadBuyerSnapshot(dir, isolatedScope), null)
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 3 })
   }

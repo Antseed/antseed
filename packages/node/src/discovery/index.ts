@@ -67,6 +67,7 @@ export {
   assertPublicDialAddress,
   createGuardedLookup,
   guardedLookup,
+  selectDialLookup,
   type DialAddressLookup,
 } from './address-guard.js';
 export { sanitizePeerDisplayName } from './display-name.js';

@@ -9,11 +9,28 @@ import { computeBuyerDiscoveryScope } from '../config/buyer-network.js'
 import { configFromObject } from '../config/loader.js'
 import { BUYER_SNAPSHOT_MAX_AGE_MS, discoverNetwork, loadBuyerSnapshot } from './network-snapshot.js'
 
-function buyerState(dirs: string[], lastSeen: number, extra: Record<string, unknown> = {}): string {
+function buyerState(dirs: string[], lastSeen: number, scope?: string, extra: Record<string, unknown> = {}): string {
   const dir = mkdtempSync(join(tmpdir(), 'buyer-snapshot-'))
   dirs.push(dir)
   const peer = { peerId: 'd'.repeat(40), providers: ['alpha'], capabilities: ['transport.webrtc.v1'], lastSeen }
-  writeFileSync(join(dir, 'buyer.state.json'), JSON.stringify({ state: 'connected', pid: process.pid, discoveredPeers: [peer], ...extra }))
+  const payload: Record<string, unknown> = {
+    state: 'connected',
+    pid: process.pid,
+    discoveredPeers: [peer],
+    peersUpdatedAt: lastSeen,
+    ...(scope
+      ? {
+        scopedDiscoveredPeers: {
+          version: 1,
+          scope,
+          peers: [peer],
+          updatedAt: lastSeen,
+        },
+      }
+      : {}),
+    ...extra,
+  }
+  writeFileSync(join(dir, 'buyer.state.json'), JSON.stringify(payload))
   return dir
 }
 
@@ -30,15 +47,22 @@ test('a buyer daemon\'s peer list is used only while its peers are recent and ma
       noOfficialBootstrap: true,
       allowPrivateIPs: true,
     })
-    const publicDir = buyerState(dirs, Date.now(), { discoveryScope: publicScope.scope })
+    const publicDir = buyerState(dirs, Date.now(), publicScope.scope)
     assert.equal((await loadBuyerSnapshot(publicDir, publicScope))?.peers.length, 1)
     assert.equal(await loadBuyerSnapshot(publicDir, isolatedScope), null)
-    // Legacy unscoped caches (missing discoveryScope) are rejected in both isolated and public modes.
-    const unscopedDir = buyerState(dirs, Date.now())
+    // Legacy unscoped caches (missing scopedDiscoveredPeers, even with a stale top-level discoveryScope) are rejected.
+    const unscopedDir = buyerState(dirs, Date.now(), undefined, { discoveryScope: isolatedScope.scope })
     assert.equal(await loadBuyerSnapshot(unscopedDir, isolatedScope), null)
     assert.equal(await loadBuyerSnapshot(unscopedDir, publicScope), null)
+    // Downgraded buyer overwriting discoveredPeers / peersUpdatedAt invalidates the stale scoped envelope.
+    const now = Date.now()
+    const downgradedDir = buyerState(dirs, now, isolatedScope.scope, {
+      discoveredPeers: [{ peerId: 'e'.repeat(40), providers: ['openai'], lastSeen: now }],
+      peersUpdatedAt: now + 5_000,
+    })
+    assert.equal(await loadBuyerSnapshot(downgradedDir, isolatedScope), null)
     // Callers may override maxPeerAgeMs (e.g., `network peer` passes null to use carry-forward TTL).
-    const olderPublicDir = buyerState(dirs, Date.now() - BUYER_SNAPSHOT_MAX_AGE_MS - 1_000, { discoveryScope: publicScope.scope })
+    const olderPublicDir = buyerState(dirs, Date.now() - BUYER_SNAPSHOT_MAX_AGE_MS - 1_000, publicScope.scope)
     assert.equal(await loadBuyerSnapshot(olderPublicDir, publicScope), null)
     assert.equal((await loadBuyerSnapshot(olderPublicDir, publicScope, { maxPeerAgeMs: null }))?.peers.length, 1)
   } finally {

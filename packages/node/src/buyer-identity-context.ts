@@ -99,6 +99,7 @@ export class BuyerIdentityContext {
   readonly freeUsageManager: BuyerFreeUsageManager | null;
   private readonly _handler: BuyerRequestHandler;
   private readonly _muxes = new Map<PeerId, ProxyMux>();
+  private readonly _muxConnections = new WeakMap<object, PeerConnection>();
   private readonly _paymentMuxes = new Map<PeerId, PaymentMux>();
   private readonly _verificationMuxes = new Map<PeerId, VerificationMux>();
   private readonly _decoders = new Map<PeerId, FrameDecoder>();
@@ -236,21 +237,43 @@ export class BuyerIdentityContext {
     this._connectionManager.closeAll();
   }
 
-  private _getOrCreateMux(peerId: PeerId, conn: PeerConnection): ProxyMux {
-    let mux = this._muxes.get(peerId);
-    if (!mux) {
-      mux = new ProxyMux(conn, { maxUploadBodyBytes: this._options.maxUploadBodyBytes });
-      this._muxes.set(peerId, mux);
+  private _assertConnectionOpenForMux(peerId: PeerId, conn: PeerConnection): void {
+    if (
+      conn.state === ConnectionState.Closing
+      || conn.state === ConnectionState.Closed
+      || conn.state === ConnectionState.Failed
+    ) {
+      throw new Error(`Connection to ${peerId} is not open (${conn.state})`);
     }
+  }
+
+  private _getOrCreateMux(peerId: PeerId, conn: PeerConnection): ProxyMux {
+    this._assertConnectionOpenForMux(peerId, conn);
+    const existing = this._muxes.get(peerId);
+    if (existing && this._muxConnections.get(existing) === conn) {
+      return existing;
+    }
+    if (existing) {
+      existing.abortPendingUploads();
+    }
+    const mux = new ProxyMux(conn, { maxUploadBodyBytes: this._options.maxUploadBodyBytes });
+    this._muxConnections.set(mux, conn);
+    this._muxes.set(peerId, mux);
     return mux;
   }
 
   private _getOrCreateVerificationMux(peerId: PeerId, conn: PeerConnection): VerificationMux {
-    let mux = this._verificationMuxes.get(peerId);
-    if (!mux) {
-      mux = new VerificationMux(conn);
-      this._verificationMuxes.set(peerId, mux);
+    this._assertConnectionOpenForMux(peerId, conn);
+    const existing = this._verificationMuxes.get(peerId);
+    if (existing && this._muxConnections.get(existing) === conn) {
+      return existing;
     }
+    if (existing) {
+      existing.close();
+    }
+    const mux = new VerificationMux(conn);
+    this._muxConnections.set(mux, conn);
+    this._verificationMuxes.set(peerId, mux);
     return mux;
   }
 
@@ -272,9 +295,16 @@ export class BuyerIdentityContext {
         conn.fail(err instanceof Error ? err : new Error(message));
         return;
       }
-      const proxyMux = this._muxes.get(peerId);
-      const paymentMux = this._paymentMuxes.get(peerId);
-      const verificationMux = this._verificationMuxes.get(peerId);
+      const matchesConn = (mux: object | undefined): boolean =>
+        mux !== undefined && (!this._muxConnections.has(mux) || this._muxConnections.get(mux) === conn);
+      const rawProxyMux = this._muxes.get(peerId);
+      const proxyMux = matchesConn(rawProxyMux) ? rawProxyMux : undefined;
+      const rawPaymentMux = this._paymentMuxes.get(peerId);
+      const paymentMux = rawPaymentMux && (typeof rawPaymentMux.sendsOver !== "function" || rawPaymentMux.sendsOver(conn))
+        ? rawPaymentMux
+        : undefined;
+      const rawVerificationMux = this._verificationMuxes.get(peerId);
+      const verificationMux = matchesConn(rawVerificationMux) ? rawVerificationMux : undefined;
       for (const frame of frames) {
         if (frame.type === MessageType.Ping) {
           if (isOpen()) {
@@ -298,15 +328,27 @@ export class BuyerIdentityContext {
 
     conn.on("stateChange", (state: ConnectionState) => {
       if (state !== ConnectionState.Closed && state !== ConnectionState.Failed) return;
+      const isCurrentSession = this._decoders.get(peerId) === decoder;
+      const ownsMux = (mux: object | undefined): boolean =>
+        mux !== undefined && (this._muxConnections.get(mux) === conn || (isCurrentSession && !this._muxConnections.has(mux)));
+      const proxyMux = this._muxes.get(peerId);
+      if (ownsMux(proxyMux)) {
+        proxyMux!.abortPendingUploads();
+        this._muxes.delete(peerId);
+      }
+      const paymentMux = this._paymentMuxes.get(peerId);
+      if (paymentMux && (typeof paymentMux.sendsOver === "function" ? paymentMux.sendsOver(conn) : isCurrentSession)) {
+        this._paymentMuxes.delete(peerId);
+      }
+      const verificationMux = this._verificationMuxes.get(peerId);
+      if (ownsMux(verificationMux)) {
+        verificationMux!.close();
+        this._verificationMuxes.delete(peerId);
+      }
       // A reconnect may already have replaced this connection's session.
-      if (this._decoders.get(peerId) !== decoder) return;
+      if (!isCurrentSession) return;
       this._keepalives.get(peerId)?.stop();
       this._keepalives.delete(peerId);
-      this._muxes.get(peerId)?.abortPendingUploads();
-      this._muxes.delete(peerId);
-      this._paymentMuxes.delete(peerId);
-      this._verificationMuxes.get(peerId)?.close();
-      this._verificationMuxes.delete(peerId);
       this._decoders.delete(peerId);
       this.negotiator?.onPeerDisconnect(peerId);
       this.freeUsageManager?.onPeerDisconnect(peerId);

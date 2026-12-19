@@ -50,6 +50,15 @@ class MetadataTimeoutError extends Error {
   }
 }
 
+function cancelQuietly(target: { cancel: () => Promise<unknown> } | null | undefined): void {
+  if (!target) return;
+  try {
+    void Promise.resolve(target.cancel()).catch(() => {});
+  } catch {
+    // Ignore synchronous cancellation errors so slot release in finally is never blocked.
+  }
+}
+
 function raceWithAbort<T>(
   promise: Promise<T>,
   signal: AbortSignal,
@@ -214,22 +223,22 @@ export class HttpMetadataResolver implements MetadataResolver {
         }),
         controller.signal,
         timeoutError,
-        (lateResponse) => { void lateResponse.body?.cancel().catch(() => {}); },
+        (lateResponse) => cancelQuietly(lateResponse.body),
       );
       if (controller.signal.aborted) {
-        void response.body?.cancel().catch(() => {});
+        cancelQuietly(response.body);
         throw timeoutError;
       }
 
       if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
-        await response.body?.cancel().catch(() => {});
+        cancelQuietly(response.body);
         this.markEndpointFailure(endpointKey);
         debugWarn(`[MetadataResolver] Failed to resolve ${url}: HTTP ${response.status} (redirect refused)`);
         return null;
       }
 
       if (!response.ok) {
-        await response.body?.cancel().catch(() => {});
+        cancelQuietly(response.body);
         // 429 is a short-lived throttle, not a dead endpoint: skip it this round without a failure backoff.
         if (response.status !== 429) this.markEndpointFailure(endpointKey);
         debugWarn(`[MetadataResolver] Failed to resolve ${url}: HTTP ${response.status}`);
@@ -271,13 +280,14 @@ export class HttpMetadataResolver implements MetadataResolver {
         || (err instanceof DOMException && err.name === 'AbortError')
         || (err instanceof Error && err.name === 'AbortError')
         || controller.signal.aborted;
-      const reason = isTimeout
-        ? 'timeout'
-        : err instanceof SyntaxError
-          ? 'invalid JSON'
-          : err instanceof RangeError
-            ? err.message
-            : 'network error';
+      let reason = 'network error';
+      if (isTimeout) {
+        reason = 'timeout';
+      } else if (err instanceof SyntaxError) {
+        reason = 'invalid JSON';
+      } else if (err instanceof RangeError) {
+        reason = err.message;
+      }
       debugWarn(`[MetadataResolver] Failed to resolve ${url}: ${reason}`);
       return null;
     } finally {
@@ -340,7 +350,7 @@ async function readResponseBodyWithLimit(
 ): Promise<string> {
   const contentLength = Number(response.headers.get('content-length') ?? '');
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-    await response.body?.cancel().catch(() => {});
+    cancelQuietly(response.body);
     throw new RangeError(`metadata response exceeds ${maxBytes} bytes`);
   }
   if (!response.body) {
@@ -365,12 +375,7 @@ async function readResponseBodyWithLimit(
       chunks.push(value);
     }
   } catch (err) {
-    if (signal.aborted) {
-      // Avoid letting a stalled stream's cancel() hold the concurrency slot past timeoutMs.
-      void reader.cancel().catch(() => {});
-    } else {
-      await reader.cancel().catch(() => {});
-    }
+    cancelQuietly(reader);
     throw err;
   }
 

@@ -651,4 +651,85 @@ describe('HttpMetadataResolver', () => {
     expect(lookupFn).toHaveBeenCalledTimes(1);
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it('releases the concurrency slot promptly when body cancel() never settles on redirect, non-OK, or oversized responses', async () => {
+    vi.useFakeTimers();
+    const metadata = buildMetadata();
+    const metadataJson = JSON.stringify(metadata);
+    const maxResponseBytes = Buffer.byteLength(metadataJson, 'utf8') + 64;
+    const neverSettlingBody = (): ReadableStream<Uint8Array> => new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(maxResponseBytes + 64).fill(0x78));
+      },
+      cancel() {
+        return new Promise<void>(() => {});
+      },
+    });
+    const okResponse = (): Response => new Response(metadataJson, {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+
+    const cases: Array<{ label: string; badResponse: () => Response }> = [
+      {
+        label: 'redirect',
+        badResponse: () => new Response(neverSettlingBody(), {
+          status: 302,
+          headers: { location: 'http://127.0.0.1:80/secret' },
+        }),
+      },
+      {
+        label: 'non-OK',
+        badResponse: () => new Response(neverSettlingBody(), { status: 503 }),
+      },
+      {
+        label: 'oversized content-length',
+        badResponse: () => new Response(neverSettlingBody(), {
+          status: 200,
+          headers: { 'content-length': String(maxResponseBytes + 1000) },
+        }),
+      },
+      {
+        label: 'oversized streamed body',
+        badResponse: () => new Response(neverSettlingBody(), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      },
+    ];
+
+    for (let i = 0; i < cases.length; i += 1) {
+      const testCase = cases[i]!;
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(testCase.badResponse())
+        .mockResolvedValueOnce(okResponse());
+      vi.stubGlobal('fetch', fetchMock);
+
+      const resolver = new HttpMetadataResolver({
+        maxConcurrent: 1,
+        timeoutMs: 50,
+        failureCooldownMs: 0,
+        maxResponseBytes,
+      });
+
+      let firstSettled = false;
+      let secondResult: PeerMetadata | null | undefined;
+      const firstPromise = resolver.resolve({ host: `203.0.113.${40 + i * 2}`, port: 6882 }).then((val) => {
+        firstSettled = true;
+        return val;
+      });
+      const secondPromise = resolver.resolve({ host: `203.0.113.${41 + i * 2}`, port: 6882 }).then((val) => {
+        secondResult = val;
+        return val;
+      });
+
+      await vi.advanceTimersByTimeAsync(100);
+      expect(firstSettled, `${testCase.label}: first lookup must settle within deadline`).toBe(true);
+      expect(secondResult, `${testCase.label}: queued lookup must acquire released slot and succeed`).toEqual(
+        expect.objectContaining({ peerId: metadata.peerId }),
+      );
+      await expect(firstPromise).resolves.toBeNull();
+      await expect(secondPromise).resolves.toEqual(expect.objectContaining({ peerId: metadata.peerId }));
+    }
+  });
 });
