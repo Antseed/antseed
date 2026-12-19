@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Website: four blog posts (verification layer, routing market, private AI infrastructure, Claude Code pricing) say the best available price, replacing price words the rules ban.
+
 ### Fixed
 
 - Website: on a phone, the homepage hero again offers the Telegram guide into Antseed Desktop ("Get Antseed Desktop →"); computers keep the prompt for a coding agent.
