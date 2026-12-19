@@ -93,11 +93,16 @@
   --as-button-disabled-text: #8a8a8a;
 }
 
-:root { @include light-tokens; }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) { @include dark-tokens; }
+/* The dark theme, picked or from the system. */
+@mixin when-dark {
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) { @content; }
+  }
+  :root[data-theme="dark"] { @content; }
 }
-:root[data-theme="dark"] { @include dark-tokens; }
+
+:root { @include light-tokens; }
+@include when-dark { @include dark-tokens; }
 
 :root {
   --as-field-label-transform: none;
@@ -252,9 +257,9 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
 .gc-brand__name { font-weight: 600; font-size: 1rem; max-width: 14rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .gc-brand__img { display: block; width: auto; max-width: 11rem; object-fit: contain; }
 .gc-brand__img--dark { display: none; }
-:root[data-theme='dark'] { .gc-brand__img--light { display: none; } .gc-brand__img--dark { display: block; } }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) { .gc-brand__img--light { display: none; } .gc-brand__img--dark { display: block; } }
+@include when-dark {
+  .gc-brand__img--light { display: none; }
+  .gc-brand__img--dark { display: block; }
 }
 .gc-brand--tagged .gc-brand__tag { display: inline; padding-left: 0.625rem; margin-left: 0.125rem; border-left: 1px solid var(--as-border-strong); color: var(--as-text-secondary); font-weight: 500; font-size: 0.875rem; line-height: 1.1; }
 

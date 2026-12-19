@@ -1175,6 +1175,11 @@ export interface Preset {
 // PUT   /settings/telemetry        { enabled: boolean } → Settings
 // GET   /branding                  → Branding   (public: the sign-in page shows it)
 // PUT   /settings/branding         Branding → Branding
+export const BRANDING_MAX_NAME_LENGTH = 40
+/** Every visitor to the sign-in page downloads the logos, so they stay small. */
+export const BRANDING_MAX_LOGO_BYTES = 256 * 1024
+export const BRANDING_LOGO_MIME_TYPES: readonly string[] = ['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml']
+
 /** The operator's own name and logo, in place of Antseed's in the console. */
 export interface Branding {
   /** null keeps "Antseed". */

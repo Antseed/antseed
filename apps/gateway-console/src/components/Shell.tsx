@@ -45,13 +45,15 @@ export function Brand({ to = 'overview', tagged, size = 26 }: { to?: string | nu
 }
 
 /** Both logos render and CSS shows the theme's one, so a theme switch needs no script. */
-export function OwnBrand({ branding, height }: { branding: Branding; height: number }) {
+function OwnBrand({ branding, height }: { branding: Branding; height: number }) {
   const { name, logo, logoDark } = branding
-  if (!logo) return <span className="gc-brand__name">{name}</span>
+  // A logo the browser cannot show gives way to the name.
+  const [broken, setBroken] = useState<string | null>(null)
+  if (!logo || (broken !== null && (broken === logo || broken === logoDark))) return <span className="gc-brand__name">{name}</span>
   return (
     <>
-      <img src={logo} alt={name ?? ''} style={{ height }} className={logoDark ? 'gc-brand__img gc-brand__img--light' : 'gc-brand__img'} />
-      {logoDark && <img src={logoDark} alt={name ?? ''} style={{ height }} className="gc-brand__img gc-brand__img--dark" />}
+      <img src={logo} alt={name ?? ''} onError={() => setBroken(logo)} style={{ height }} className={logoDark ? 'gc-brand__img gc-brand__img--light' : 'gc-brand__img'} />
+      {logoDark && <img src={logoDark} alt={name ?? ''} onError={() => setBroken(logoDark)} style={{ height }} className="gc-brand__img gc-brand__img--dark" />}
     </>
   )
 }

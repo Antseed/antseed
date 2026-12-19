@@ -1,14 +1,13 @@
 import { useRef, useState } from 'react'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { Button, TextField, useToast } from '@antseed/ui'
+import { useQueryClient } from '@tanstack/react-query'
+import { Button, TextField } from '@antseed/ui'
+import { BRANDING_LOGO_MIME_TYPES, BRANDING_MAX_LOGO_BYTES, BRANDING_MAX_NAME_LENGTH } from '../../../cli/src/gateway/console-api/types.ts'
 import { api } from '../api'
 import type { Branding } from '../api/types'
+import { draftAfterSave, logoFileError } from '../lib/branding'
+import { useConsoleMutation } from '../lib/mutations'
 import { qk, useBranding } from '../lib/queries'
 import { ErrorAlert, Panel, QueryView } from './ui'
-
-const LOGO_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml']
-/** Matches the gateway's limit (`services/branding.ts`). */
-const MAX_LOGO_KIB = 256
 
 function readDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -19,6 +18,16 @@ function readDataUrl(file: File): Promise<string> {
   })
 }
 
+/** Rejects when the browser cannot show the image (a damaged file). */
+function checkImage(url: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const image = new Image()
+    image.onload = () => resolve()
+    image.onerror = () => reject(new Error('This file is damaged or is not an image.'))
+    image.src = url
+  })
+}
+
 function LogoField({ label, hint, theme, value, onChange }: {
   label: string; hint: string; theme: 'light' | 'dark'; value: string | null; onChange: (value: string | null) => void
 }) {
@@ -26,10 +35,12 @@ function LogoField({ label, hint, theme, value, onChange }: {
   const [error, setError] = useState<string | null>(null)
   const pick = async (file: File | undefined) => {
     if (!file) return
-    if (!LOGO_TYPES.includes(file.type)) return setError('Use a PNG, JPEG, WebP or SVG image.')
-    if (file.size > MAX_LOGO_KIB * 1024) return setError(`Use an image of at most ${MAX_LOGO_KIB} KiB.`)
+    const refused = logoFileError(file)
+    if (refused) return setError(refused)
     try {
-      onChange(await readDataUrl(file))
+      const url = await readDataUrl(file)
+      await checkImage(url)
+      onChange(url)
       setError(null)
     } catch (cause) {
       setError((cause as Error).message)
@@ -40,7 +51,7 @@ function LogoField({ label, hint, theme, value, onChange }: {
       <span className="gc-logo-field__label">{label}</span>
       <div className="gc-logo-field">
         <span className={`gc-logo-field__preview gc-logo-field__preview--${theme}`}>{value ? <img src={value} alt={`${label} preview`} /> : 'None'}</span>
-        <input ref={input} type="file" hidden accept={LOGO_TYPES.join(',')} onChange={(event) => {
+        <input ref={input} type="file" hidden accept={BRANDING_LOGO_MIME_TYPES.join(',')} onChange={(event) => {
           void pick(event.target.files?.[0])
           // Picking the same file again still fires a change.
           event.target.value = ''
@@ -55,29 +66,28 @@ function LogoField({ label, hint, theme, value, onChange }: {
 
 function BrandingForm({ current }: { current: Branding }) {
   const queryClient = useQueryClient()
-  const toast = useToast()
-  const [name, setName] = useState(current.name ?? '')
-  const [logo, setLogo] = useState(current.logo)
-  const [logoDark, setLogoDark] = useState(current.logoDark)
-  const missingName = logo !== null && !name.trim()
-  const save = useMutation({
-    mutationFn: () => api.settings.setBranding({ name: name.trim() || null, logo, logoDark: logo ? logoDark : null }),
-    onSuccess: (saved) => {
+  // Null until edited, so an untouched form follows branding saved elsewhere.
+  const [draft, setDraft] = useState<Branding | null>(null)
+  const { name, logo, logoDark } = draft ?? current
+  const edit = (patch: Partial<Branding>) => setDraft((previous) => ({ ...(previous ?? current), ...patch }))
+  const missingName = logo !== null && !name?.trim()
+  const save = useConsoleMutation({
+    mutationFn: (submitted: Branding) => api.settings.setBranding({ ...submitted, logoDark: submitted.logo ? submitted.logoDark : null }),
+    onSuccess: (saved, submitted) => {
       queryClient.setQueryData(qk.branding, saved)
-      setName(saved.name ?? '')
-      setLogoDark(saved.logoDark)
-      toast('Branding saved')
+      setDraft((latest) => draftAfterSave(latest, submitted))
     },
+    toast: 'Branding saved',
   })
   return (
-    <form className="gc-stack" onSubmit={(event) => { event.preventDefault(); save.mutate() }}>
-      <TextField label="Company name" maxLength={40} placeholder="Antseed" value={name} onChange={(event) => setName(event.target.value)}
+    <form className="gc-stack" onSubmit={(event) => { event.preventDefault(); if (draft) save.mutate(draft) }}>
+      <TextField label="Company name" maxLength={BRANDING_MAX_NAME_LENGTH} placeholder="Antseed" value={name ?? ''} onChange={(event) => edit({ name: event.target.value })}
         error={missingName ? 'A logo needs a name.' : undefined} />
-      <LogoField label="Logo" theme="light" value={logo} onChange={setLogo}
-        hint={`PNG, JPEG, WebP or SVG, up to ${MAX_LOGO_KIB} KiB. Also the browser tab icon. Without one, the name shows as text.`} />
-      {logo && <LogoField label="Logo for dark mode" theme="dark" value={logoDark} onChange={setLogoDark} hint="Optional. Without one, dark mode uses the logo above." />}
+      <LogoField label="Logo" theme="light" value={logo} onChange={(value) => edit({ logo: value })}
+        hint={`PNG, JPEG, WebP or SVG, up to ${BRANDING_MAX_LOGO_BYTES / 1024} KiB. Also the browser tab icon. Without one, the name shows as text.`} />
+      {logo && <LogoField label="Logo for dark mode" theme="dark" value={logoDark} onChange={(value) => edit({ logoDark: value })} hint="Optional. Without one, dark mode uses the logo above." />}
       {save.error ? <ErrorAlert error={save.error} title="Could not save" /> : null}
-      <div className="gc-actions"><Button type="submit" disabled={save.isPending || missingName}>{save.isPending ? 'Saving…' : 'Save'}</Button></div>
+      <div className="gc-actions"><Button type="submit" disabled={!draft || save.isPending || missingName}>{save.isPending ? 'Saving…' : 'Save'}</Button></div>
     </form>
   )
 }

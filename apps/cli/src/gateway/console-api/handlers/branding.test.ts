@@ -3,7 +3,8 @@ import { test } from 'node:test'
 import { FakeConsoleAuth, addActiveMember, call, memberPrincipal, startConsole, tempDataDir, testDeps } from '../test-support.js'
 import { coreConsoleRegistrars } from './index.js'
 
-const PNG = `data:image/png;base64,${Buffer.from('a small logo').toString('base64')}`
+/** A 1×1 PNG. */
+const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='
 const SVG = `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>').toString('base64')}`
 const NONE = { name: null, logo: null, logoDark: null }
 
@@ -47,16 +48,22 @@ test('org admins set the branding, anyone reads it without a session, and cleari
   }
 })
 
-test('branding refuses remote, oversized and non-image logos, long names, and a logo without a name', async () => {
+test('branding refuses remote, oversized, mislabeled and non-image logos, long names, and a logo without a name', async () => {
   const h = await harness()
   try {
-    const dataUrl = (bytes: number) => `data:image/png;base64,${Buffer.alloc(bytes).toString('base64')}`
+    const png = Buffer.from(PNG.split(',')[1]!, 'base64')
+    // Bytes after the image's end are ignored by decoders.
+    const dataUrl = (bytes: number) => `data:image/png;base64,${Buffer.concat([png, Buffer.alloc(bytes - png.length)]).toString('base64')}`
     for (const body of [
       { name: 'Example Co', logo: 'https://example.com/logo.png' },
       { name: 'Example Co', logo: 'data:text/html;base64,PGI+' },
       { name: 'Example Co', logo: 'data:image/svg+xml,<svg/>' },
       { name: 'Example Co', logo: dataUrl(256 * 1024 + 1) },
       { name: 'Example Co', logo: 7 },
+      { name: 'Example Co', logo: `data:image/png;base64,${Buffer.from('not an image').toString('base64')}` },
+      { name: 'Example Co', logo: PNG.replace('image/png', 'image/jpeg') },
+      { name: 'Example Co', logo: PNG.replace('image/png', 'image/webp') },
+      { name: 'Example Co', logo: PNG.replace('image/png', 'image/svg+xml') },
       { name: 'Example Co', logoDark: PNG },
       { name: 'x'.repeat(41) },
       { logo: PNG },

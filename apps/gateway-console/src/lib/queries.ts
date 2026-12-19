@@ -191,9 +191,9 @@ export function useAuthConfig(enabled = true) {
   return useQuery({ queryKey: qk.authConfig, queryFn: api.auth.config, enabled })
 }
 
-/** The operator's name and logo. Older gateways and the seller dashboard answer 404: Antseed's own then. */
+/** The operator's name and logo, refreshed on focus since another admin can change them. Older gateways and the seller dashboard answer 404: Antseed's own then. */
 export function useBranding() {
-  return useQuery({ queryKey: qk.branding, queryFn: api.settings.branding, staleTime: Infinity })
+  return useQuery({ queryKey: qk.branding, queryFn: api.settings.branding, staleTime: 60_000, refetchOnWindowFocus: true })
 }
 
 export function useStatus() {
