@@ -9,6 +9,7 @@ import {
   appendMetadataSignature,
   encodeMetadataForSigning,
   findVerifiedMetadataBody,
+  hasFaithfulBinaryRepresentation,
   verifyAndDecodeMetadata,
   verifyAndDecodeMetadataBytes,
 } from './metadata/index.js';
@@ -218,6 +219,130 @@ describe('metadata verification bounds and cross-locale defaults', () => {
 
     // Respects explicit caller override when raised above document size.
     expect(verifyAndDecodeMetadataBytes(rawWire, { maxBytes: rawWire.byteLength })?.peerId).toBe(peerId);
+  });
+
+  it('verifies Traditional Chinese (zh-TW) stroke collation shuffled JSON under English verifier with no legacyLocales', () => {
+    const wallet = new Wallet('0x' + '55'.repeat(32));
+    const peerId = toPeerId(wallet.address.slice(2).toLowerCase());
+    const zhTwCollator = new Intl.Collator('zh-TW');
+    const zhCnCollator = new Intl.Collator('zh-CN');
+    const enCollator = new Intl.Collator('en-US');
+
+    const labels = ['不', '中', '人', '大', '天', '好', '學', '體'];
+    const zhTwOrder = [...labels].sort((a, b) => zhTwCollator.compare(a, b));
+    const zhCnOrder = [...labels].sort((a, b) => zhCnCollator.compare(a, b));
+    const enOrder = [...labels].sort((a, b) => enCollator.compare(a, b));
+    expect(zhTwOrder).not.toEqual(enOrder);
+    expect(zhTwOrder).not.toEqual(zhCnOrder);
+
+    // Shuffle keys in JSON so insertion order matches none of zh-TW, zh-CN, en-US, or code-unit.
+    const shuffled = ['體', '不', '好', '人', '學', '天', '中', '大'];
+    expect(shuffled).not.toEqual(zhTwOrder);
+    expect(shuffled).not.toEqual(enOrder);
+
+    const servicePricing: Record<string, { inputUsdPerMillion: number; outputUsdPerMillion: number }> = {};
+    shuffled.forEach((label, idx) => {
+      servicePricing[label] = { inputUsdPerMillion: idx + 1, outputUsdPerMillion: (idx + 1) * 2 };
+    });
+
+    const base: PeerMetadata = {
+      peerId,
+      version: 12,
+      region: 'ap-east-1',
+      timestamp: Date.now(),
+      providers: [{
+        provider: 'openai',
+        services: shuffled,
+        defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        servicePricing,
+        maxConcurrency: 4,
+        currentLoad: 0,
+      }],
+      signature: '',
+    };
+
+    const localeSpy = vi.spyOn(String.prototype, 'localeCompare').mockImplementation(function (this: string, other: string) {
+      return zhTwCollator.compare(this, other);
+    });
+    const signedBody = encodeMetadataForSigning(base);
+    const signedDoc: PeerMetadata = { ...base, signature: bytesToHex(signData(wallet, signedBody)) };
+
+    localeSpy.mockImplementation(function (this: string, other: string) {
+      return enCollator.compare(this, other);
+    });
+
+    const decoded = verifyAndDecodeMetadata(signedDoc);
+    expect(decoded?.peerId).toBe(peerId);
+    expect(decoded?.providers[0]?.servicePricing?.['體']?.inputUsdPerMillion).toBe(1);
+    expect(decoded?.providers[0]?.servicePricing?.['大']?.inputUsdPerMillion).toBe(8);
+  });
+
+  it('rejects lossy token pricing rates and v<20 free cached input in hasFaithfulBinaryRepresentation', () => {
+    const base: PeerMetadata = {
+      peerId: toPeerId('aa'.repeat(20)),
+      version: 20,
+      region: 'us-east-1',
+      timestamp: Date.now(),
+      providers: [{
+        provider: 'openai',
+        services: ['gpt-4o'],
+        defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0 },
+        servicePricing: {
+          'gpt-4o': { inputUsdPerMillion: 1.5, outputUsdPerMillion: 3, cachedInputUsdPerMillion: 0 },
+        },
+        maxConcurrency: 4,
+        currentLoad: 0,
+      }],
+      signature: '',
+    };
+
+    expect(hasFaithfulBinaryRepresentation(base)).toBe(true);
+
+    // Non-float32-faithful default input rate (49.999999 rounds to 50 in float32).
+    const lossyDefault = structuredClone(base);
+    lossyDefault.providers[0]!.defaultPricing.inputUsdPerMillion = 49.999999;
+    expect(hasFaithfulBinaryRepresentation(lossyDefault)).toBe(false);
+
+    // Non-float32-faithful per-service cached rate.
+    const lossyService = structuredClone(base);
+    lossyService.providers[0]!.servicePricing!['gpt-4o']!.cachedInputUsdPerMillion = 49.999999;
+    expect(hasFaithfulBinaryRepresentation(lossyService)).toBe(false);
+
+    // v19 cannot distinguish cachedInputUsdPerMillion=0 from unset when inputUsdPerMillion !== 0.
+    const v19FreeCache = structuredClone(base);
+    v19FreeCache.version = 19;
+    expect(hasFaithfulBinaryRepresentation(v19FreeCache)).toBe(false);
+
+    // v19 with cachedInputUsdPerMillion=0 AND inputUsdPerMillion=0 decodes identically to 0.
+    const v19AllFree = structuredClone(base);
+    v19AllFree.version = 19;
+    v19AllFree.providers[0]!.defaultPricing = { inputUsdPerMillion: 0, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0 };
+    v19AllFree.providers[0]!.servicePricing = {
+      'gpt-4o': { inputUsdPerMillion: 0, outputUsdPerMillion: 3, cachedInputUsdPerMillion: 0 },
+    };
+    expect(hasFaithfulBinaryRepresentation(v19AllFree)).toBe(true);
+
+    // Non-float32 offering pricePerUnit and oversized offering services fail binary fidelity.
+    const lossyOffering = structuredClone(base);
+    lossyOffering.offerings = [{
+      capability: 'inference',
+      name: 'batch',
+      description: 'batch',
+      pricing: { unit: 'request', pricePerUnit: 49.999999, currency: 'USD' },
+    }];
+    expect(hasFaithfulBinaryRepresentation(lossyOffering)).toBe(false);
+
+    const exactOffering = structuredClone(base);
+    exactOffering.offerings = [{
+      capability: 'inference',
+      name: 'batch',
+      description: 'batch',
+      pricing: { unit: 'request', pricePerUnit: 50, currency: 'USD' },
+      services: Array.from({ length: 256 }, (_, i) => `svc-${i}`),
+    }];
+    expect(hasFaithfulBinaryRepresentation(exactOffering)).toBe(false);
+    exactOffering.offerings[0]!.services = ['gpt-4o'];
+    expect(hasFaithfulBinaryRepresentation(exactOffering)).toBe(true);
   });
 
   it('decodes base64 strings via shared base64Bytes and rejects malformed input', () => {

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { announcedPrice, announcedServicePricing, computeCostUsdc } from './pricing.js';
+import { announcedPrice, announcedServicePricing, announcedUnitBillingModel, computeCostUsdc } from './pricing.js';
 import { formatUsdc, parseUsdc } from './usdc-utils.js';
 
 describe('computeCostUsdc', () => {
@@ -36,6 +36,23 @@ describe('announcedPrice', () => {
   it('keeps an unset cached-input price unset', () => {
     expect(announcedServicePricing({ inputUsdPerMillion: 0.30000001, outputUsdPerMillion: 1 })).toEqual({ inputUsdPerMillion: 0.3, outputUsdPerMillion: 1 });
     expect(announcedServicePricing({ inputUsdPerMillion: 1, outputUsdPerMillion: 1, cachedInputUsdPerMillion: 0 }).cachedInputUsdPerMillion).toBe(0);
+  });
+
+  it('normalizes unit-billing component prices to announcedPrice', () => {
+    const normalized = announcedUnitBillingModel({
+      version: 1,
+      components: [
+        { unit: 'video_generations', priceUsd: 1.23456749, match: { resolution: '1080p' } },
+        { unit: 'output_images', priceUsd: 0.25 },
+      ],
+    });
+    expect(normalized).toEqual({
+      version: 1,
+      components: [
+        { unit: 'video_generations', priceUsd: announcedPrice(1.23456749), match: { resolution: '1080p' } },
+        { unit: 'output_images', priceUsd: 0.25 },
+      ],
+    });
   });
 });
 

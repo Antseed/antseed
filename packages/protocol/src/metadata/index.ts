@@ -9,7 +9,12 @@
  * have not upgraded (see `negotiateMetadataVersion`).
  */
 import type { PeerMetadata } from "../peer-metadata.js";
-import { LEGACY_METADATA_VERSION, METADATA_VERSION, announcedPrice } from "../peer-metadata.js";
+import {
+  FREE_CACHED_INPUT_METADATA_VERSION,
+  LEGACY_METADATA_VERSION,
+  METADATA_VERSION,
+  announcedPrice,
+} from "../peer-metadata.js";
 import type { MetadataEncodeOptions } from "./define-version.js";
 import { bytesToHex, hexToBytes, verifySignature } from "../signing.js";
 import {
@@ -115,8 +120,10 @@ const MAX_PREFLIGHT_MAP_ENTRIES = 65_536;
  * resulting sorted key order so ASCII maps incur zero extra encodes or hashes.
  */
 const CLDR_LEGACY_VERIFICATION_LOCALES: readonly string[] = [
-  "en-US", "de-DE", "sv-SE", "tr-TR", "fr-FR", "es-ES", "da-DK", "nb-NO",
-  "fi-FI", "pl-PL", "cs-CZ", "hu-HU", "lt-LT", "sk-SK", "ja-JP", "zh-CN",
+  "en-US", "zh-CN", "zh-TW", "zh-Hant-TW", "zh-Hant", "zh-HK",
+  "zh-TW-u-co-stroke", "zh-CN-u-co-pinyin",
+  "de-DE", "sv-SE", "tr-TR", "fr-FR", "es-ES", "da-DK", "nb-NO",
+  "fi-FI", "pl-PL", "cs-CZ", "hu-HU", "lt-LT", "sk-SK", "ja-JP",
   "af", "am", "ar", "as", "az", "be", "bg", "bn", "bs", "ca", "cs", "cy",
   "da", "de", "de-AT", "dsb", "ee", "el", "en", "eo", "es", "et", "fa", "fi",
   "fil", "fo", "fr", "ga", "gl", "gu", "ha", "haw", "he", "hi", "hr", "hsb",
@@ -191,15 +198,47 @@ export function hasFaithfulUnitBillingPrices(metadata: PeerMetadata): boolean {
   return true;
 }
 
-/**
- * Returns false if wire encoding would truncate u16 load counters (e.g.
- * maxConcurrency 65536 wrapping to 0) or alter a unit-billing component's
- * price through float32 rounding. Defensively returns false on malformed shapes.
- */
-export function hasFaithfulBinaryRepresentation(metadata: PeerMetadata): boolean {
-  if (!metadata || typeof metadata !== "object" || !Array.isArray(metadata.providers)) {
+function isFaithfulPrice(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value === announcedPrice(value);
+}
+
+function isFaithfulTokenPricing(pricing: unknown, supportsFreeCachedInput: boolean): boolean {
+  if (!pricing || typeof pricing !== "object") return false;
+  const { inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion } = pricing as {
+    inputUsdPerMillion?: unknown;
+    outputUsdPerMillion?: unknown;
+    cachedInputUsdPerMillion?: unknown;
+  };
+  if (!isFaithfulPrice(inputUsdPerMillion) || !isFaithfulPrice(outputUsdPerMillion)) {
     return false;
   }
+  if (cachedInputUsdPerMillion !== undefined) {
+    if (!isFaithfulPrice(cachedInputUsdPerMillion)) return false;
+    // v10..v19 encode cachedInputUsdPerMillion=0 identically to unset, which decodes back as inputUsdPerMillion.
+    if (!supportsFreeCachedInput && cachedInputUsdPerMillion === 0 && inputUsdPerMillion !== 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Returns false if wire encoding would truncate u16 load counters (e.g.
+ * maxConcurrency 65536 wrapping to 0), alter token or unit-billing prices
+ * through float32 rounding, or drop an explicit zero cached-input price on v<20.
+ * Defensively returns false on malformed shapes.
+ */
+export function hasFaithfulBinaryRepresentation(metadata: PeerMetadata): boolean {
+  if (
+    !metadata
+    || typeof metadata !== "object"
+    || typeof metadata.version !== "number"
+    || !Number.isInteger(metadata.version)
+    || !Array.isArray(metadata.providers)
+  ) {
+    return false;
+  }
+  const supportsFreeCachedInput = metadata.version >= FREE_CACHED_INPUT_METADATA_VERSION;
   for (const provider of metadata.providers) {
     if (!provider || typeof provider !== "object") return false;
     if (
@@ -215,6 +254,30 @@ export function hasFaithfulBinaryRepresentation(metadata: PeerMetadata): boolean
       || provider.currentLoad > 0xffff
     ) {
       return false;
+    }
+    if (!isFaithfulTokenPricing(provider.defaultPricing, supportsFreeCachedInput)) {
+      return false;
+    }
+    if (provider.servicePricing !== undefined) {
+      if (!provider.servicePricing || typeof provider.servicePricing !== "object") return false;
+      for (const pricing of Object.values(provider.servicePricing)) {
+        if (!isFaithfulTokenPricing(pricing, supportsFreeCachedInput)) {
+          return false;
+        }
+      }
+    }
+  }
+  if (metadata.offerings !== undefined) {
+    if (!Array.isArray(metadata.offerings) || metadata.offerings.length > 0xffff) {
+      return false;
+    }
+    for (const offering of metadata.offerings) {
+      if (!offering || typeof offering !== "object") return false;
+      if (!offering.pricing || typeof offering.pricing !== "object") return false;
+      if (!isFaithfulPrice(offering.pricing.pricePerUnit)) return false;
+      if (offering.services !== undefined) {
+        if (!Array.isArray(offering.services) || offering.services.length > 0xff) return false;
+      }
     }
   }
   return hasFaithfulUnitBillingPrices(metadata);

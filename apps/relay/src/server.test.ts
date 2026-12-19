@@ -8,12 +8,13 @@ import { toPeerId, type PeerMetadata } from '@antseed/node';
 import {
   DEFAULT_LOOKUP_CONFIG,
   DHTNode,
-  HttpMetadataResolver,
+  MAX_METADATA_RETRY_AFTER_MS,
   METADATA_VERSION_HEADER,
   PeerLookup,
   SERVED_METADATA_VERSIONS,
   encodeMetadataForSigning,
   verifyAndDecodeMetadataBytes,
+  type MetadataResolver,
 } from '@antseed/node/discovery';
 import { signData } from '@antseed/node/p2p';
 import { isForbiddenIp } from './address-guard.js';
@@ -404,11 +405,12 @@ describe('RelayServer bridge', () => {
       expect(cache.snapshot(20).peers.map((p) => p.version)).toEqual([20]);
       expect(cache.snapshot(18).peers).toEqual([]);
 
-      // Poll 1b (still within Retry-After window): respects Retry-After and does not spam fallback fetches.
+      // Poll 1b (still within Retry-After window): respects Retry-After and skips redundant
+      // primary refresh while primary is <15m old so the next quota slot is preserved for fallbacks.
       nowMs += 10_000;
       const beforeThrottledPoll = totalRequests;
       await cache.poll();
-      expect(totalRequests - beforeThrottledPoll).toBe(1); // Only primary lookup attempted; fallback honored Retry-After.
+      expect(totalRequests - beforeThrottledPoll).toBe(0);
 
       // Window 2 (past Retry-After): Poll 2 prioritizes the due fallback variant BEFORE primary discovery,
       // caching verified v12 while carrying forward the still-fresh primary v20!
@@ -560,7 +562,7 @@ describe('RelayServer bridge', () => {
 
     try {
       // Case A: 5-minute poll cadence across 8 polls (40 minutes): primary stays < 30m fresh
-      // and fallback versions (v12, v19, ...) make steady forward progress without starving primary.
+      // and intermediate fallback versions (v12, v19, v18, v17, v16, v15) all make progress without starving.
       const cache5m = new SellerCache({
         dht: false,
         pollIntervalMs: 5 * 60_000,
@@ -577,9 +579,18 @@ describe('RelayServer bridge', () => {
         expect(nowMs - primarySnap.peers[0]!.timestamp).toBeLessThan(BROWSER_MAX_AGE_MS);
       }
       expect(cache5m.snapshot(12).peers[0]?.version).toBe(12);
+      expect(cache5m.snapshot(15).peers[0]?.version).toBe(15);
+      expect(cache5m.snapshot(17).peers[0]?.version).toBe(17);
       expect(cache5m.snapshot(19).peers[0]?.version).toBeGreaterThanOrEqual(18);
+      // Snapshot exposes only the strictly-fresher Pareto frontier in rawMetadataVariants
+      // (at t=40m: primary v20 is from t=30m, while v16 is from t=35m and v15 is from t=40m).
+      const variants20 = cache5m.snapshot(20).rawMetadataVariants?.[sellerPeerId] ?? [];
+      const variantVersions = variants20.map((b64) => verifyAndDecodeMetadataBytes(new Uint8Array(Buffer.from(b64, 'base64')))?.version);
+      expect(variantVersions).toEqual([16, 15]);
+      expect(variants20).not.toContain(cache5m.snapshot(20).rawMetadata?.[sellerPeerId]);
 
-      // Case B: 1-minute poll cadence with rounded Retry-After (60s + 50ms offset) must NOT starve fallbacks.
+      // Case B: 1-minute poll cadence straddling a 1-req/min (+50ms jitter) quota boundary must NOT
+      // let primary steal the slot from missing compatible versions (including intermediate ceilings).
       windowResetAt = 0;
       const cache1m = new SellerCache({
         dht: false,
@@ -589,14 +600,274 @@ describe('RelayServer bridge', () => {
         discoverPeers: (resolver) => discoverSingleSeller(resolver, sellerPeerId, port, true),
       });
       await cache1m.poll();
-      for (let i = 1; i <= 4; i += 1) {
+      // Straddle boundary: Poll 1 lands 100ms after windowResetAt (60_050ms) but 850ms before
+      // rounded Retry-After (61_000ms), then continues on 1-minute ticks.
+      nowMs += 60_150;
+      await cache1m.poll();
+      for (let i = 2; i <= 12; i += 1) {
         nowMs += 60_000;
         await cache1m.poll();
       }
-      expect(cache1m.snapshot(18).peers[0]?.version).toBe(12);
+      expect(cache1m.snapshot(12).peers[0]?.version).toBe(12);
+      expect(cache1m.snapshot(17).peers[0]?.version).toBe(17);
+      expect(cache1m.snapshot(18).peers[0]?.version).toBe(18);
       expect(cache1m.snapshot(20).peers[0]?.version).toBe(20);
     } finally {
       sellerServer.close();
+    }
+  });
+
+  it('emits only the strictly-fresher Pareto frontier in rawMetadataVariants and omits redundant copies when primary is freshest', () => {
+    const cache = new SellerCache({
+      dht: false,
+      pollIntervalMs: 60_000,
+      staticSellers: [],
+    });
+    const peerA = 'aa'.repeat(20);
+    const peerB = 'bb'.repeat(20);
+    const now = Date.now();
+    const internals = cache as unknown as { discovered: Map<string, unknown> };
+
+    // peerA: primary v20 is freshest -> rawMetadataVariants must be omitted for peerA.
+    internals.discovered.set(peerA, {
+      metadata: { peerId: peerA, version: 20, publicAddress: '203.0.113.1:6882', timestamp: now },
+      rawMetadata: 'v20-freshest',
+      variants: new Map([
+        [19, { metadata: { peerId: peerA, version: 19, publicAddress: '203.0.113.1:6882', timestamp: now - 5 * 60_000 }, rawMetadata: 'v19-older' }],
+        [12, { metadata: { peerId: peerA, version: 12, publicAddress: '203.0.113.1:6882', timestamp: now - 10 * 60_000 }, rawMetadata: 'v12-older' }],
+      ]),
+    });
+
+    // peerB: primary v20 is 10m old, v19 is 5m old, v18 is 8m old (dominated by v19), v15 is 1m old.
+    // Pareto frontier must contain ONLY [v19, v15] (strictly fresher than primary, never duplicating v20 or dominated v18).
+    internals.discovered.set(peerB, {
+      metadata: { peerId: peerB, version: 20, publicAddress: '203.0.113.2:6882', timestamp: now - 10 * 60_000 },
+      rawMetadata: 'v20-10m',
+      variants: new Map([
+        [19, { metadata: { peerId: peerB, version: 19, publicAddress: '203.0.113.2:6882', timestamp: now - 5 * 60_000 }, rawMetadata: 'v19-5m' }],
+        [18, { metadata: { peerId: peerB, version: 18, publicAddress: '203.0.113.2:6882', timestamp: now - 8 * 60_000 }, rawMetadata: 'v18-8m' }],
+        [15, { metadata: { peerId: peerB, version: 15, publicAddress: '203.0.113.2:6882', timestamp: now - 1 * 60_000 }, rawMetadata: 'v15-1m' }],
+      ]),
+    });
+
+    const snap = cache.snapshot(20);
+    expect(snap.rawMetadataVariants?.[peerA]).toBeUndefined();
+    expect(snap.rawMetadataVariants?.[peerB]).toEqual(['v19-5m', 'v15-1m']);
+  });
+
+  it('evicts an offline seller deferred past minute 15 once its Retry-After cooldown expires', async () => {
+    const wallet = new Wallet('0x' + '68'.repeat(32));
+    const sellerPeerId = toPeerId(wallet.address.slice(2).toLowerCase());
+    let nowMs = Date.now();
+    let online = true;
+
+    const signDoc = (version: number): PeerMetadata => {
+      const doc: PeerMetadata = {
+        peerId: sellerPeerId,
+        version,
+        region: 'us-east-1',
+        publicAddress: '203.0.113.18:6882',
+        timestamp: nowMs,
+        providers: [{
+          provider: 'openai',
+          services: ['gpt-4o'],
+          defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+          maxConcurrency: 4,
+          currentLoad: 0,
+        }],
+        signature: '',
+      };
+      return { ...doc, signature: Buffer.from(signData(wallet, encodeMetadataForSigning(doc))).toString('hex') };
+    };
+
+    const server = http.createServer((req, res) => {
+      if (!online) {
+        res.writeHead(503);
+        res.end();
+        return;
+      }
+      const requested = Number(req.headers[METADATA_VERSION_HEADER] ?? 12);
+      if (requested < 20) {
+        res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '60' });
+        res.end(JSON.stringify({ error: 'too many requests' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(signDoc(20)));
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const port = (server.address() as net.AddressInfo).port;
+
+    try {
+      const cache = new SellerCache({
+        dht: false,
+        pollIntervalMs: 60_000,
+        staticSellers: [],
+        now: () => nowMs,
+        discoverPeers: (resolver) => (online ? discoverSingleSeller(resolver, sellerPeerId, port, true) : Promise.resolve([])),
+      });
+
+      // Poll 1: primary cached, fallbacks deferred with 60s Retry-After.
+      await cache.poll();
+      expect(cache.snapshot(20).peers).toHaveLength(1);
+
+      // Advance past 15-minute primary priority threshold (and past 60s cooldown) while seller is offline.
+      online = false;
+      nowMs += 16 * 60_000;
+      await cache.poll();
+
+      // Cooldown expired + primary >= 15m + seller vanished -> evicted instead of sticking for 2 hours.
+      expect(cache.snapshot(20).peers).toEqual([]);
+    } finally {
+      server.close();
+    }
+  });
+
+  it('resets deferred variant cooldown immediately when a seller moves to a new endpoint', async () => {
+    const wallet = new Wallet('0x' + '66'.repeat(32));
+    const sellerPeerId = toPeerId(wallet.address.slice(2).toLowerCase());
+    let nowMs = Date.now();
+
+    const signDoc = (version: number, port: number): PeerMetadata => {
+      const doc: PeerMetadata = {
+        peerId: sellerPeerId,
+        version,
+        region: 'us-east-1',
+        publicAddress: `203.0.113.16:${port}`,
+        timestamp: nowMs,
+        providers: [{
+          provider: 'openai',
+          services: ['gpt-4o'],
+          defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+          maxConcurrency: 4,
+          currentLoad: 0,
+        }],
+        signature: '',
+      };
+      return { ...doc, signature: Buffer.from(signData(wallet, encodeMetadataForSigning(doc))).toString('hex') };
+    };
+
+    // Old endpoint serves v20 once, then returns 429 with a long 10-minute Retry-After on fallbacks.
+    let oldRequests = 0;
+    const oldServer = http.createServer((req, res) => {
+      oldRequests += 1;
+      const requested = Number(req.headers[METADATA_VERSION_HEADER] ?? 12);
+      if (requested < 20 || oldRequests > 1) {
+        res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '600' });
+        res.end(JSON.stringify({ error: 'too many requests' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(signDoc(20, oldPort)));
+    });
+    oldServer.listen(0, '127.0.0.1');
+    await once(oldServer, 'listening');
+    const oldPort = (oldServer.address() as net.AddressInfo).port;
+
+    // New endpoint serves all versions immediately with no rate limit.
+    const newServer = http.createServer((req, res) => {
+      const requested = Number(req.headers[METADATA_VERSION_HEADER] ?? 12);
+      const chosen = requested >= 20 ? 20 : Math.max(12, Math.min(requested, 19));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(signDoc(chosen, newPort)));
+    });
+    newServer.listen(0, '127.0.0.1');
+    await once(newServer, 'listening');
+    const newPort = (newServer.address() as net.AddressInfo).port;
+
+    let activePort = oldPort;
+    try {
+      const cache = new SellerCache({
+        dht: false,
+        pollIntervalMs: 60_000,
+        staticSellers: [],
+        now: () => nowMs,
+        discoverPeers: (resolver) => discoverSingleSeller(resolver, sellerPeerId, activePort, true),
+      });
+
+      // Poll 1 against old endpoint: primary v20 cached, fallbacks deferred for 600s.
+      await cache.poll();
+      expect(cache.snapshot(20).peers[0]?.version).toBe(20);
+      expect(cache.snapshot(18).peers).toEqual([]);
+
+      // Seller moves to new endpoint only 5s later (well before old endpoint's 600s Retry-After).
+      nowMs += 5_000;
+      activePort = newPort;
+      await cache.poll();
+
+      // Cooldown from old endpoint was discarded so compatible fallback variants populate immediately.
+      expect(cache.snapshot(18).peers[0]?.version).toBe(18);
+      expect(cache.snapshot(12).peers[0]?.version).toBe(12);
+      expect(cache.snapshot(20).peers[0]?.publicAddress).toBe(`203.0.113.16:${newPort}`);
+    } finally {
+      oldServer.close();
+      newServer.close();
+    }
+  });
+
+  it('clamps overflowing Retry-After delays and recovers fallback variants once throttling ends', async () => {
+    const wallet = new Wallet('0x' + '67'.repeat(32));
+    const sellerPeerId = toPeerId(wallet.address.slice(2).toLowerCase());
+    let nowMs = Date.now();
+    let throttled = true;
+
+    const signDoc = (version: number): PeerMetadata => {
+      const doc: PeerMetadata = {
+        peerId: sellerPeerId,
+        version,
+        region: 'us-east-1',
+        publicAddress: '203.0.113.17:6882',
+        timestamp: nowMs,
+        providers: [{
+          provider: 'openai',
+          services: ['gpt-4o'],
+          defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+          maxConcurrency: 4,
+          currentLoad: 0,
+        }],
+        signature: '',
+      };
+      return { ...doc, signature: Buffer.from(signData(wallet, encodeMetadataForSigning(doc))).toString('hex') };
+    };
+
+    const server = http.createServer((req, res) => {
+      const requested = Number(req.headers[METADATA_VERSION_HEADER] ?? 12);
+      if (requested < 20 && throttled) {
+        res.writeHead(429, {
+          'content-type': 'application/json',
+          'retry-after': '999999999999999999999999999999999',
+        });
+        res.end(JSON.stringify({ error: 'too many requests' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(signDoc(requested >= 20 ? 20 : 12)));
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const port = (server.address() as net.AddressInfo).port;
+
+    try {
+      const cache = new SellerCache({
+        dht: false,
+        pollIntervalMs: 60_000,
+        staticSellers: [],
+        now: () => nowMs,
+        discoverPeers: (resolver) => discoverSingleSeller(resolver, sellerPeerId, port, true),
+      });
+
+      // Poll 1: fallback receives overflowing Retry-After, clamped to MAX_METADATA_RETRY_AFTER_MS (10m).
+      await cache.poll();
+      expect(cache.snapshot(18).peers).toEqual([]);
+
+      // Throttling ends and clamped 10-minute cooldown elapses -> fallback recovers cleanly!
+      throttled = false;
+      nowMs += MAX_METADATA_RETRY_AFTER_MS + 1_000;
+      await cache.poll();
+      expect(cache.snapshot(18).peers[0]?.version).toBe(12);
+    } finally {
+      server.close();
     }
   });
 
@@ -689,7 +960,7 @@ describe('RelayServer bridge', () => {
 });
 
 async function discoverSingleSeller(
-  resolver: HttpMetadataResolver,
+  resolver: MetadataResolver,
   sellerPeerId: string,
   port: number,
   allowStaleMetadata = false,

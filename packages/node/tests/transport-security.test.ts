@@ -516,9 +516,10 @@ describe('transport security', () => {
       expect(seller.getListeningPort()).not.toBeNull();
     });
 
-    it('rejects a late in-flight legacy v1 hello or older-timestamp hello without displacing a live signed v2 WebRTC connection', async () => {
+    it('blocks unsigned legacy displacement while allowing signed v1-compat and clock-corrected v2 WebRTC reconnects', async () => {
       const seller = trackManager(new ConnectionManager());
       seller.setLocalIdentity(sellerIdentity);
+      const appliedRemoteOffers: Array<{ sdp: string; type: string }> = [];
       // Enable WebRTC inbound acceptance with a lightweight stub RTC peer (no native ICE needed).
       (seller as unknown as { _transportMode: string; _createRtcPeer: () => unknown })._transportMode = 'webrtc';
       (seller as unknown as { _createRtcPeer: () => unknown })._createRtcPeer = () => ({
@@ -526,7 +527,9 @@ describe('transport security', () => {
         onLocalCandidate: () => {},
         onStateChange: () => {},
         onDataChannel: () => {},
-        setRemoteDescription: () => {},
+        setRemoteDescription: (sdp: string, type: string) => {
+          appliedRemoteOffers.push({ sdp, type });
+        },
         addRemoteCandidate: () => {},
         close: () => {},
       });
@@ -535,6 +538,8 @@ describe('transport security', () => {
 
       const acceptedConns: PeerConnection[] = [];
       seller.on('connection', (conn) => acceptedConns.push(conn));
+
+      const offerSdp = (seq: number) => `v=0\r\no=- ${seq} 1 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 ${String(seq).padStart(2, '0')}:AA\r\n`;
 
       // 1. Signed v2 hello establishes the live WebRTC connection first.
       const baseTs = Date.now();
@@ -553,53 +558,154 @@ describe('transport security', () => {
       const signedConn = await firstConnPromise;
       expect(signedConn.state).toBe('connecting');
 
-      // 2. Late in-flight legacy v1 hello arrives over a separate socket — seller must reject it
-      //    and keep the live signed v2 connection intact.
-      const lateV1Socket = net.connect({ host: '127.0.0.1', port });
-      sockets.push(lateV1Socket);
-      await new Promise<void>((resolve) => lateV1Socket.once('connect', resolve));
-      const v1Closed = new Promise<void>((resolve) => lateV1Socket.once('close', resolve));
-      lateV1Socket.write(JSON.stringify({
-        type: 'hello',
-        auth: buildConnectionAuthEnvelope('hello', buyerIdentity.peerId, buyerIdentity.wallet, baseTs + 50),
-        capabilities: v2Caps,
-      }) + '\n');
-      await v1Closed;
+      // 2. Late unsigned legacy handshake (v1 hello + unsigned SDP offer) must NOT displace
+      //    the active signed WebRTC session.
+      const unsignedLegacySocket = net.connect({ host: '127.0.0.1', port });
+      sockets.push(unsignedLegacySocket);
+      await new Promise<void>((resolve) => unsignedLegacySocket.once('connect', resolve));
+      const unsignedClosed = new Promise<void>((resolve) => unsignedLegacySocket.once('close', resolve));
+      unsignedLegacySocket.write(
+        JSON.stringify({
+          type: 'hello',
+          auth: buildConnectionAuthEnvelope('hello', buyerIdentity.peerId, buyerIdentity.wallet, baseTs + 50),
+          capabilities: v2Caps,
+        }) + '\n' +
+        JSON.stringify({
+          type: 'sdp',
+          descriptionType: 'offer',
+          sdp: offerSdp(2),
+        }) + '\n',
+      );
+      await unsignedClosed;
       expect(acceptedConns).toHaveLength(1);
       expect(signedConn.state).toBe('connecting');
 
-      // 3. Stale older-timestamp v2 hello arriving out of order is also rejected.
-      const staleV2Socket = net.connect({ host: '127.0.0.1', port });
-      sockets.push(staleV2Socket);
-      await new Promise<void>((resolve) => staleV2Socket.once('connect', resolve));
-      const staleClosed = new Promise<void>((resolve) => staleV2Socket.once('close', resolve));
-      staleV2Socket.write(JSON.stringify({
-        type: 'hello',
-        auth: buildConnectionAuthEnvelope('hello', buyerIdentity.peerId, buyerIdentity.wallet, baseTs - 1_000, {
+      // 3. Reconnect with an invalid SDP signature (MITM signer) also fails without displacement.
+      const invalidSigSocket = net.connect({ host: '127.0.0.1', port });
+      sockets.push(invalidSigSocket);
+      await new Promise<void>((resolve) => invalidSigSocket.once('connect', resolve));
+      const invalidClosed = new Promise<void>((resolve) => invalidSigSocket.once('close', resolve));
+      const forgedSdp = offerSdp(3);
+      invalidSigSocket.write(
+        JSON.stringify({
+          type: 'hello',
+          auth: buildConnectionAuthEnvelope('hello', buyerIdentity.peerId, buyerIdentity.wallet, baseTs + 100, {
+            capabilities: v2Caps,
+          }),
           capabilities: v2Caps,
-        }),
-        capabilities: v2Caps,
-      }) + '\n');
-      await staleClosed;
+        }) + '\n' +
+        JSON.stringify({
+          type: 'sdp',
+          descriptionType: 'offer',
+          sdp: forgedSdp,
+          auth: buildSdpAuthEnvelope(mitmIdentity.peerId, mitmIdentity.wallet, 'offer', forgedSdp),
+        }) + '\n',
+      );
+      await invalidClosed;
       expect(acceptedConns).toHaveLength(1);
       expect(signedConn.state).toBe('connecting');
 
-      // 4. A genuinely newer signed v2 reconnect still replaces the earlier connection cleanly.
-      const newerV2Socket = net.connect({ host: '127.0.0.1', port });
-      sockets.push(newerV2Socket);
-      await new Promise<void>((resolve) => newerV2Socket.once('connect', resolve));
-      const replacementPromise = waitForConnection(seller);
-      newerV2Socket.write(JSON.stringify({
-        type: 'hello',
-        auth: buildConnectionAuthEnvelope('hello', buyerIdentity.peerId, buyerIdentity.wallet, baseTs + 1_000, {
+      // 4. Fresh v1 compatibility hello WITH a valid signed SDP offer DOES replace the stale signed session.
+      const v1SignedSocket = net.connect({ host: '127.0.0.1', port });
+      sockets.push(v1SignedSocket);
+      await new Promise<void>((resolve) => v1SignedSocket.once('connect', resolve));
+      const v1ReplacementPromise = waitForConnection(seller);
+      const v1Offer = offerSdp(4);
+      v1SignedSocket.write(
+        JSON.stringify({
+          type: 'hello',
+          auth: buildConnectionAuthEnvelope('hello', buyerIdentity.peerId, buyerIdentity.wallet, baseTs + 200),
           capabilities: v2Caps,
-        }),
-        capabilities: v2Caps,
-      }) + '\n');
-      const replacementConn = await replacementPromise;
+        }) + '\n' +
+        JSON.stringify({
+          type: 'sdp',
+          descriptionType: 'offer',
+          sdp: v1Offer,
+          auth: buildSdpAuthEnvelope(buyerIdentity.peerId, buyerIdentity.wallet, 'offer', v1Offer),
+        }) + '\n',
+      );
+      const v1ReplacementConn = await v1ReplacementPromise;
       expect(acceptedConns).toHaveLength(2);
-      expect(replacementConn).not.toBe(signedConn);
+      expect(v1ReplacementConn).not.toBe(signedConn);
       expect(signedConn.state).toBe('closed');
+      expect(appliedRemoteOffers[appliedRemoteOffers.length - 1]).toEqual({ sdp: v1Offer, type: 'offer' });
+
+      // 5. Fresh v2 reconnect with an earlier-but-fresh timestamp (after buyer clock correction)
+      //    WITH a valid signed SDP offer ALSO replaces the stale signed session.
+      const clockCorrectedSocket = net.connect({ host: '127.0.0.1', port });
+      sockets.push(clockCorrectedSocket);
+      await new Promise<void>((resolve) => clockCorrectedSocket.once('connect', resolve));
+      const v2ReplacementPromise = waitForConnection(seller);
+      const v2Offer = offerSdp(5);
+      clockCorrectedSocket.write(
+        JSON.stringify({
+          type: 'hello',
+          auth: buildConnectionAuthEnvelope('hello', buyerIdentity.peerId, buyerIdentity.wallet, baseTs - 1_000, {
+            capabilities: v2Caps,
+          }),
+          capabilities: v2Caps,
+        }) + '\n' +
+        JSON.stringify({
+          type: 'sdp',
+          descriptionType: 'offer',
+          sdp: v2Offer,
+          auth: buildSdpAuthEnvelope(buyerIdentity.peerId, buyerIdentity.wallet, 'offer', v2Offer),
+        }) + '\n',
+      );
+      const v2ReplacementConn = await v2ReplacementPromise;
+      expect(acceptedConns).toHaveLength(3);
+      expect(v2ReplacementConn).not.toBe(v1ReplacementConn);
+      expect(v1ReplacementConn.state).toBe('closed');
+      expect(appliedRemoteOffers[appliedRemoteOffers.length - 1]).toEqual({ sdp: v2Offer, type: 'offer' });
+
+      // 6. closeConnection(peerId) cancels any pending unverified replacement socket cleanly.
+      const pendingSocket = net.connect({ host: '127.0.0.1', port });
+      sockets.push(pendingSocket);
+      await new Promise<void>((resolve) => pendingSocket.once('connect', resolve));
+      const pendingClosed = new Promise<void>((resolve) => pendingSocket.once('close', resolve));
+      pendingSocket.write(JSON.stringify({
+        type: 'hello',
+        auth: buildConnectionAuthEnvelope('hello', buyerIdentity.peerId, buyerIdentity.wallet, baseTs + 300, {
+          capabilities: v2Caps,
+        }),
+        capabilities: v2Caps,
+      }) + '\n');
+      // Wait briefly until pending replacement is registered on the seller.
+      await new Promise((r) => setTimeout(r, 25));
+      seller.closeConnection(buyerIdentity.peerId);
+      await pendingClosed;
+      expect(v2ReplacementConn.state).toBe('closed');
+
+      // 7. A v1-hello connection (no signed-sdp capability advertised) that authenticated with a
+      //    signed SDP offer must reject a subsequent unsigned SDP on the same signaling socket.
+      const v1NoCapSocket = net.connect({ host: '127.0.0.1', port });
+      sockets.push(v1NoCapSocket);
+      await new Promise<void>((resolve) => v1NoCapSocket.once('connect', resolve));
+      const v1NoCapConnPromise = waitForConnection(seller);
+      const signedFirstOffer = offerSdp(7);
+      v1NoCapSocket.write(
+        JSON.stringify({
+          type: 'hello',
+          auth: buildConnectionAuthEnvelope('hello', buyerIdentity.peerId, buyerIdentity.wallet, baseTs + 400),
+          capabilities: [],
+        }) + '\n' +
+        JSON.stringify({
+          type: 'sdp',
+          descriptionType: 'offer',
+          sdp: signedFirstOffer,
+          auth: buildSdpAuthEnvelope(buyerIdentity.peerId, buyerIdentity.wallet, 'offer', signedFirstOffer),
+        }) + '\n',
+      );
+      const v1NoCapConn = await v1NoCapConnPromise;
+      const v1NoCapFailed = waitForFailure(v1NoCapConn);
+      // Now send a follow-up unsigned SDP on the same socket — must fail closed!
+      v1NoCapSocket.write(JSON.stringify({
+        type: 'sdp',
+        descriptionType: 'offer',
+        sdp: offerSdp(8),
+      }) + '\n');
+      await v1NoCapFailed;
+      expect(v1NoCapConn.state).toBe('failed');
     });
 
     it('fails closed (no plaintext downgrade) when the responder never completes the handshake', async () => {

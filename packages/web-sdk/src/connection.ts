@@ -126,36 +126,21 @@ export function requiresSignedSdp(
   );
 }
 
-function raceWithAbortAndDeadline<T>(
-  promise: Promise<T>,
-  signal: AbortSignal | undefined,
-  deadlineMs: number,
-  timeoutMs: number,
-): Promise<T> {
-  if (signal?.aborted) {
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
     void promise.catch(() => {});
     return Promise.reject(abortSignalError(signal));
-  }
-  const remainingMs = deadlineMs - Date.now();
-  if (remainingMs <= 0) {
-    void promise.catch(() => {});
-    return Promise.reject(new Error(`connection timeout after ${timeoutMs}ms`));
   }
   return new Promise<T>((resolve, reject) => {
     let settled = false;
     const finish = (cb: () => void): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
+      signal.removeEventListener('abort', onAbort);
       cb();
     };
-    const onAbort = (): void => finish(() => reject(abortSignalError(signal!)));
-    const timer = setTimeout(
-      () => finish(() => reject(new Error(`connection timeout after ${timeoutMs}ms`))),
-      remainingMs,
-    );
-    signal?.addEventListener('abort', onAbort, { once: true });
+    const onAbort = (): void => finish(() => reject(abortSignalError(signal)));
+    signal.addEventListener('abort', onAbort, { once: true });
     promise.then(
       (value) => finish(() => resolve(value)),
       (err: unknown) => finish(() => reject(err)),
@@ -192,7 +177,6 @@ export class SellerConnection {
     options: ConnectionOptions = {},
   ): Promise<SellerConnection> {
     const connectTimeoutMs = options.connectTimeoutMs ?? 30_000;
-    const connectDeadlineMs = Date.now() + connectTimeoutMs;
     const requireSignedSdp = requiresSignedSdp(options);
     const explicitSellerPeerId = options.sellerPeerId !== undefined
       ? toPeerId(options.sellerPeerId.toLowerCase())
@@ -206,44 +190,55 @@ export class SellerConnection {
       throw new Error('sellerPeerId is required to verify signed SDP');
     }
 
-    const signal = options.signal;
-    if (signal?.aborted) {
-      throw abortSignalError(signal);
+    const callerSignal = options.signal;
+    if (callerSignal?.aborted) {
+      throw abortSignalError(callerSignal);
     }
+    if (connectTimeoutMs <= 0) {
+      throw new Error(`connection timeout after ${connectTimeoutMs}ms`);
+    }
+
+    const connectController = new AbortController();
+    const signal = connectController.signal;
+    const forwardCallerAbort = (): void => {
+      connectController.abort(abortSignalError(callerSignal!));
+    };
+    callerSignal?.addEventListener('abort', forwardCallerAbort, { once: true });
+    const deadlineTimer = setTimeout(() => {
+      connectController.abort(new Error(`connection timeout after ${connectTimeoutMs}ms`));
+    }, connectTimeoutMs);
 
     const replayGuard = options.replayGuard ?? new SdpNonceReplayGuard();
     const capabilities = options.capabilities ? [...options.capabilities] : [...DEFAULT_CAPABILITIES];
-    const signaling = await raceWithAbortAndDeadline(
-      SignalingSocket.connect(relayBridgeUrl, env.WebSocket, signal),
-      signal,
-      connectDeadlineMs,
-      connectTimeoutMs,
-    );
 
+    let signaling: SignalingSocket | null = null;
     let conn: SellerConnection | null = null;
-    let aborted = Boolean(signal?.aborted);
+    let aborted = false;
     let failActiveConnect: ((err: Error) => void) | null = null;
     const onAbort = (): void => {
       aborted = true;
-      signaling.close();
-      failActiveConnect?.(abortSignalError(signal!));
+      signaling?.close();
+      failActiveConnect?.(abortSignalError(signal));
     };
-    signal?.addEventListener('abort', onAbort, { once: true });
+    signal.addEventListener('abort', onAbort, { once: true });
 
     try {
-      if (aborted) throw abortSignalError(signal!);
+      const activeSignaling = await SignalingSocket.connect(relayBridgeUrl, env.WebSocket, signal);
+      signaling = activeSignaling;
+      if (aborted || signal.aborted) {
+        activeSignaling.close();
+        throw abortSignalError(signal);
+      }
       // Explicit legacy mode (!requireSignedSdp) sends a v1 hello so v1-only sellers can verify it;
       // secure mode binds capabilities into a v2 hello and never downgrades on failure.
-      const hello = await raceWithAbortAndDeadline(
+      const hello = await raceWithAbort(
         requireSignedSdp
           ? buildHelloEnvelope(signer, capabilities)
           : buildHelloEnvelope(signer),
         signal,
-        connectDeadlineMs,
-        connectTimeoutMs,
       );
-      if (aborted) throw abortSignalError(signal!);
-      signaling.sendHello({
+      if (aborted || signal.aborted) throw abortSignalError(signal);
+      activeSignaling.sendHello({
         type: 'hello',
         auth: hello,
         capabilities,
@@ -258,7 +253,7 @@ export class SellerConnection {
       const dc = pc.createDataChannel(DATA_CHANNEL_LABEL, { ordered: true });
       dc.binaryType = 'arraybuffer';
 
-      const activeConn = new SellerConnection(pc, dc, signaling);
+      const activeConn = new SellerConnection(pc, dc, activeSignaling);
       conn = activeConn;
 
       let earlyError: Error | null = null;
@@ -284,12 +279,20 @@ export class SellerConnection {
           failConnect(new Error(`Seller ${expectedSellerPeerId ?? 'unknown'} opened channel without verified SDP`));
           return;
         }
-        // Transition synchronously and detach signaling handlers only once BOTH the
-        // DataChannel is open AND a final SDP answer has been installed.
+        // Transition synchronously, install post-open handlers, and detach signaling
+        // handlers only once BOTH the DataChannel is open AND a final SDP answer is installed.
         connectCompleted = true;
         activeConn.setState(ConnectionState.Open);
-        signaling.onMessage = () => {};
-        signaling.onClose = () => {};
+        dc.onmessage = (event) => activeConn.handleMessage(event.data as ArrayBuffer | string);
+        dc.onclose = () => activeConn.fail('datachannel closed');
+        dc.onerror = (event) => activeConn.fail(`datachannel error: ${String((event as ErrorEvent).message ?? event)}`);
+        pc.onconnectionstatechange = () => {
+          if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+            activeConn.fail(`peer connection ${pc.connectionState}`);
+          }
+        };
+        activeSignaling.onMessage = () => {};
+        activeSignaling.onClose = () => {};
         rejectConnect = null;
         resolveConnect?.();
       };
@@ -324,7 +327,7 @@ export class SellerConnection {
           pendingLocalCandidates.push(msg);
           return;
         }
-        signaling.sendSignal({ type: 'candidate', ...msg });
+        activeSignaling.sendSignal({ type: 'candidate', ...msg });
       };
       const applyRemoteSdp = async (msg: Extract<SignalingMessage, { type: 'sdp' }>): Promise<void> => {
         if (typeof msg.sdp !== 'string' || typeof msg.descriptionType !== 'string') {
@@ -375,7 +378,7 @@ export class SellerConnection {
       // one WebSocket frame, and addIceCandidate before setRemoteDescription
       // settles throws InvalidStateError.
       let applyQueue: Promise<void> = Promise.resolve();
-      signaling.onMessage = (msg) => {
+      activeSignaling.onMessage = (msg) => {
         applyQueue = applyQueue
           .then(async () => {
             if (aborted || isSignalingDone()) return;
@@ -399,7 +402,7 @@ export class SellerConnection {
             failConnect(err instanceof Error ? err : new Error(`signaling apply failed: ${String(err)}`));
           });
       };
-      signaling.onClose = (reason) => {
+      activeSignaling.onClose = (reason) => {
         void applyQueue.finally(() => {
           if (activeConn.state === ConnectionState.Connecting && !connectCompleted) {
             failConnect(new Error(`signaling closed: ${reason}`));
@@ -407,30 +410,15 @@ export class SellerConnection {
         });
       };
 
-      const offer = await raceWithAbortAndDeadline(
-        pc.createOffer(),
-        signal,
-        connectDeadlineMs,
-        connectTimeoutMs,
-      );
+      const offer = await raceWithAbort(pc.createOffer(), signal);
       const offerSdp = offer.sdp ?? '';
-      const offerAuth = await raceWithAbortAndDeadline(
-        buildSdpAuthEnvelope(signer, 'offer', offerSdp),
-        signal,
-        connectDeadlineMs,
-        connectTimeoutMs,
-      );
-      if (aborted) throw abortSignalError(signal!);
+      const offerAuth = await raceWithAbort(buildSdpAuthEnvelope(signer, 'offer', offerSdp), signal);
+      if (aborted || signal.aborted) throw abortSignalError(signal);
       if (earlyError) throw earlyError;
-      await raceWithAbortAndDeadline(
-        pc.setLocalDescription(offer),
-        signal,
-        connectDeadlineMs,
-        connectTimeoutMs,
-      );
-      if (aborted) throw abortSignalError(signal!);
+      await raceWithAbort(pc.setLocalDescription(offer), signal);
+      if (aborted || signal.aborted) throw abortSignalError(signal);
       if (earlyError) throw earlyError;
-      signaling.sendSignal({
+      activeSignaling.sendSignal({
         type: 'sdp',
         sdp: offerSdp,
         descriptionType: 'offer',
@@ -439,7 +427,7 @@ export class SellerConnection {
       offerSent = true;
       for (const candidate of pendingLocalCandidates.splice(0)) {
         if (aborted || isSignalingDone()) break;
-        signaling.sendSignal({ type: 'candidate', ...candidate });
+        activeSignaling.sendSignal({ type: 'candidate', ...candidate });
       }
 
       await new Promise<void>((resolve, reject) => {
@@ -447,43 +435,18 @@ export class SellerConnection {
           reject(earlyError);
           return;
         }
-        if (aborted) {
-          reject(abortSignalError(signal!));
+        if (aborted || signal.aborted) {
+          reject(abortSignalError(signal));
           return;
         }
         if (connectCompleted) {
           resolve();
           return;
         }
-        const remainingMs = connectDeadlineMs - Date.now();
-        if (remainingMs <= 0) {
-          failConnect(new Error(`connection timeout after ${connectTimeoutMs}ms`));
-          reject(earlyError ?? new Error(`connection timeout after ${connectTimeoutMs}ms`));
-          return;
-        }
-        const timer = setTimeout(
-          () => failConnect(new Error(`connection timeout after ${connectTimeoutMs}ms`)),
-          remainingMs,
-        );
-        resolveConnect = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        rejectConnect = (err: Error) => {
-          clearTimeout(timer);
-          reject(err);
-        };
+        resolveConnect = resolve;
+        rejectConnect = reject;
       });
 
-      activeConn.setState(ConnectionState.Open);
-      dc.onmessage = (event) => activeConn.handleMessage(event.data as ArrayBuffer | string);
-      dc.onclose = () => activeConn.fail('datachannel closed');
-      dc.onerror = (event) => activeConn.fail(`datachannel error: ${String((event as ErrorEvent).message ?? event)}`);
-      pc.onconnectionstatechange = () => {
-        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-          activeConn.fail(`peer connection ${pc.connectionState}`);
-        }
-      };
       activeConn.startKeepalive();
 
       if (options.onConnectionInfo) {
@@ -495,15 +458,19 @@ export class SellerConnection {
       // against the per-IP cap). The seller keeps the session alive — its
       // signaling-close handler only tears down connections still connecting.
       // There is no re-signaling/ICE-restart path that would need it later.
-      signaling.onClose = () => {};
-      signaling.close();
+      activeSignaling.close();
       return activeConn;
     } catch (error) {
+      if (!connectController.signal.aborted) {
+        connectController.abort(error);
+      }
       if (conn) conn.close();
-      else signaling.close();
+      else signaling?.close();
       throw error;
     } finally {
-      signal?.removeEventListener('abort', onAbort);
+      clearTimeout(deadlineTimer);
+      callerSignal?.removeEventListener('abort', forwardCallerAbort);
+      signal.removeEventListener('abort', onAbort);
     }
   }
 
@@ -575,6 +542,7 @@ export class SellerConnection {
   }
 
   private handleMessage(data: ArrayBuffer | string): void {
+    if (this._state !== ConnectionState.Open) return;
     const bytes =
       typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data);
     let frames: FramedMessage[];
@@ -585,6 +553,7 @@ export class SellerConnection {
       return;
     }
     for (const frame of frames) {
+      if (this._state !== ConnectionState.Open) return;
       if (frame.type === MessageType.Ping) {
         this.send(encodeFrame({ type: MessageType.Pong, messageId: frame.messageId, payload: frame.payload }));
       } else if (frame.type === MessageType.Pong) {
@@ -597,6 +566,7 @@ export class SellerConnection {
   }
 
   private startKeepalive(): void {
+    if (this._state !== ConnectionState.Open) return;
     this.pingTimer = setInterval(() => {
       if (!this.isOpen) return;
       if (this.awaitingPong) {

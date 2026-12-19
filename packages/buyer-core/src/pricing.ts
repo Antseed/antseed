@@ -4,6 +4,7 @@ import { estimateTokenCount } from 'tokenx';
 import {
   isFreeUnitBillingModel,
   validateUnitBillingModelV1,
+  type UnitBillingModelV1,
 } from '@antseed/protocol/billing';
 import { announcedPrice } from '@antseed/protocol/peer-metadata';
 
@@ -30,6 +31,18 @@ export function announcedServicePricing<T extends ServicePricing>(pricing: T): T
     inputUsdPerMillion: announcedPrice(pricing.inputUsdPerMillion),
     outputUsdPerMillion: announcedPrice(pricing.outputUsdPerMillion),
     ...(pricing.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: announcedPrice(pricing.cachedInputUsdPerMillion) } : {}),
+  };
+}
+
+/** `model` with each component's price normalized to its announced float32-exact decimal (announcedPrice). */
+export function announcedUnitBillingModel(model: UnitBillingModelV1): UnitBillingModelV1 {
+  return {
+    ...model,
+    components: model.components.map((component) => (
+      component && typeof component === 'object' && typeof component.priceUsd === 'number'
+        ? { ...component, priceUsd: announcedPrice(component.priceUsd) }
+        : component
+    )),
   };
 }
 

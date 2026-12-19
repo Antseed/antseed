@@ -1,5 +1,9 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { HttpMetadataResolver, MAX_METADATA_HTTP_RESPONSE_SIZE } from '../src/discovery/http-metadata-resolver.js';
+import {
+  HttpMetadataResolver,
+  MAX_METADATA_HTTP_RESPONSE_SIZE,
+  MAX_METADATA_RETRY_AFTER_MS,
+} from '../src/discovery/http-metadata-resolver.js';
 import { METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metadata.js';
 
 function buildMetadata(overrides?: Partial<PeerMetadata>): PeerMetadata {
@@ -158,6 +162,29 @@ describe('HttpMetadataResolver', () => {
     expect(await resolver.resolve(peer)).toBeNull();
     expect(await resolver.resolve(peer)).not.toBeNull();
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('clamps overflowing/far-future Retry-After headers and rejects negative/non-finite delays', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response('{}', { status: 429, headers: { 'Retry-After': '999999999999999999999999999999999' } }))
+      .mockResolvedValueOnce(new Response('{}', { status: 429, headers: { 'Retry-After': '9'.repeat(400) } }))
+      .mockResolvedValueOnce(new Response('{}', { status: 429, headers: { 'Retry-After': 'Wed, 21 Oct 2099 07:28:00 GMT' } }))
+      .mockResolvedValueOnce(new Response('{}', { status: 429, headers: { 'Retry-After': '-5' } }))
+      .mockResolvedValueOnce(new Response('{}', { status: 429, headers: { 'Retry-After': 'Thu, 01 Jan 1970 00:00:00 GMT' } }))
+      .mockResolvedValueOnce(new Response('{}', { status: 429, headers: { 'Retry-After': 'Infinity' } }))
+      .mockResolvedValueOnce(new Response('{}', { status: 429, headers: { 'Retry-After': '45' } }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const resolver = new HttpMetadataResolver({ timeoutMs: 100, failureCooldownMs: 0 });
+    const peer = { host: '203.0.113.10', port: 6882 };
+
+    expect(await resolver.resolveRawDetailed(peer)).toEqual({ status: 'rate-limited', retryAfterMs: MAX_METADATA_RETRY_AFTER_MS });
+    expect(await resolver.resolveRawDetailed(peer)).toEqual({ status: 'rate-limited', retryAfterMs: MAX_METADATA_RETRY_AFTER_MS });
+    expect(await resolver.resolveRawDetailed(peer)).toEqual({ status: 'rate-limited', retryAfterMs: MAX_METADATA_RETRY_AFTER_MS });
+    expect(await resolver.resolveRawDetailed(peer)).toEqual({ status: 'rate-limited', retryAfterMs: 60_000 });
+    expect(await resolver.resolveRawDetailed(peer)).toEqual({ status: 'rate-limited', retryAfterMs: 60_000 });
+    expect(await resolver.resolveRawDetailed(peer)).toEqual({ status: 'rate-limited', retryAfterMs: 60_000 });
+    expect(await resolver.resolveRawDetailed(peer)).toEqual({ status: 'rate-limited', retryAfterMs: 45_000 });
   });
 
   it('caches failed endpoints for the configured cooldown', async () => {

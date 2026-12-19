@@ -12,8 +12,8 @@ import * as nodeDiscovery from '@antseed/node/discovery';
 import { toPeerId } from '@antseed/node';
 import type { PeerMetadata } from '@antseed/node';
 import type {
-  HttpMetadataResolver,
   LookupResult,
+  MetadataResolver,
   PeerEndpoint,
   ResolveRawDetailedResult,
 } from '@antseed/node/discovery';
@@ -74,9 +74,73 @@ function isVariantStaleForRefresh(metadata: PeerMetadata, now: number): boolean 
   return ts !== 0 && now - ts >= VARIANT_REFRESH_AGE_MS;
 }
 
-function sortFallbackVersions(versions: readonly number[], legacyVersion: number): number[] {
-  const rest = versions.filter((v) => v !== legacyVersion).sort((a, b) => b - a);
-  return versions.includes(legacyVersion) ? [legacyVersion, ...rest] : rest;
+function endpointKey(host: string, port: number): string {
+  return `${host.toLowerCase()}:${port}`;
+}
+
+function createSkippingResolver(
+  base: MetadataResolver,
+  skipEndpoints: ReadonlySet<string>,
+): MetadataResolver {
+  const skipped = (peer: PeerEndpoint): boolean => skipEndpoints.has(endpointKey(peer.host, peer.port));
+  return {
+    resolve: (peer) => (skipped(peer) ? Promise.resolve(null) : base.resolve(peer)),
+    ...(base.resolveRaw
+      ? {
+          resolveRaw: (peer, requestedVersion, options) =>
+            skipped(peer) ? Promise.resolve(null) : base.resolveRaw!(peer, requestedVersion, options),
+        }
+      : {}),
+    ...(base.resolveRawDetailed
+      ? {
+          resolveRawDetailed: (peer, requestedVersion, options) =>
+            skipped(peer)
+              ? Promise.resolve({ status: 'failed' as const })
+              : base.resolveRawDetailed!(peer, requestedVersion, options),
+        }
+      : {}),
+  };
+}
+
+function collectRawMetadataVariants(
+  entry: CachedSeller,
+  selected: CachedMetadataVariant,
+  maxVersion: number | undefined,
+  now: number,
+): string[] {
+  const candidates: CachedMetadataVariant[] = [];
+  const consider = (candidate: CachedMetadataVariant): void => {
+    if (!isFreshMetadata(candidate.metadata, now)) return;
+    if (maxVersion !== undefined && (typeof candidate.metadata.version !== 'number' || candidate.metadata.version > maxVersion)) {
+      return;
+    }
+    if (typeof candidate.rawMetadata !== 'string' || candidate.rawMetadata.length === 0) return;
+    if (selected.rawMetadata && candidate.rawMetadata === selected.rawMetadata) return;
+    candidates.push(candidate);
+  };
+  consider(entry);
+  if (entry.variants) {
+    for (const variant of entry.variants.values()) consider(variant);
+  }
+  candidates.sort((a, b) => {
+    const versionDiff = (b.metadata.version ?? 0) - (a.metadata.version ?? 0);
+    if (versionDiff !== 0) return versionDiff;
+    return (b.metadata.timestamp ?? 0) - (a.metadata.timestamp ?? 0);
+  });
+  // Emit only the strictly-fresher Pareto frontier relative to selected so /sellers never bloats.
+  let highWaterTimestamp = selected.rawMetadata && typeof selected.metadata.timestamp === 'number'
+    ? selected.metadata.timestamp
+    : -1;
+  const frontier: string[] = [];
+  for (const candidate of candidates) {
+    const ts = typeof candidate.metadata.timestamp === 'number' ? candidate.metadata.timestamp : 0;
+    if (ts <= highWaterTimestamp) continue;
+    highWaterTimestamp = ts;
+    if (!frontier.includes(candidate.rawMetadata!)) {
+      frontier.push(candidate.rawMetadata!);
+    }
+  }
+  return frontier;
 }
 
 function selectVariantForVersion(
@@ -130,9 +194,9 @@ export interface SellerCacheConfig {
   staticSellers: StaticSeller[];
   bootstrapNodes?: { host: string; port: number }[];
   /** Optional hook to supply a custom metadata resolver (primarily for tests). */
-  createResolver?: () => HttpMetadataResolver;
+  createResolver?: () => MetadataResolver;
   /** Optional hook replacing DHT + PeerLookup discovery (primarily for tests). */
-  discoverPeers?: (resolver: HttpMetadataResolver) => Promise<LookupResult[]>;
+  discoverPeers?: (resolver: MetadataResolver) => Promise<LookupResult[]>;
   /** Optional clock source (primarily for tests). */
   now?: () => number;
   /** Optional discovery codec surface override (primarily for mixed-version tests). */
@@ -185,44 +249,55 @@ type VariantFetchOutcome =
   | { status: 'rate-limited'; retryAfterMs: number }
   | { status: 'failed' };
 
-function recoverVerifiedMetadataBytes(
+function findVerifiedJsonBody(
   metadata: PeerMetadata,
   codec: DiscoveryCodecHelpers,
-): Uint8Array | null {
-  if (!codec.findVerifiedMetadataBody || !codec.appendMetadataSignature) return null;
-  if (codec.hasFaithfulBinaryRepresentation && !codec.hasFaithfulBinaryRepresentation(metadata)) {
-    return null;
-  }
-  if (typeof metadata.signature !== 'string' || !/^[0-9a-f]{130}$/i.test(metadata.signature)) {
+): { body: Uint8Array; signature: Uint8Array } | null {
+  if (
+    !codec.findVerifiedMetadataBody
+    || typeof metadata.signature !== 'string'
+    || !/^[0-9a-f]{130}$/i.test(metadata.signature)
+  ) {
     return null;
   }
   try {
     const signature = Uint8Array.from(Buffer.from(metadata.signature, 'hex'));
-    const verifiedBody = codec.findVerifiedMetadataBody(metadata, signature);
-    return verifiedBody ? codec.appendMetadataSignature(verifiedBody, signature) : null;
+    const body = codec.findVerifiedMetadataBody(metadata, signature);
+    return body ? { body, signature } : null;
   } catch {
     return null;
   }
 }
 
+function recoverVerifiedMetadataBytes(
+  metadata: PeerMetadata,
+  codec: DiscoveryCodecHelpers,
+): Uint8Array | null {
+  if (!codec.appendMetadataSignature) return null;
+  if (codec.hasFaithfulBinaryRepresentation && !codec.hasFaithfulBinaryRepresentation(metadata)) {
+    return null;
+  }
+  const verified = findVerifiedJsonBody(metadata, codec);
+  return verified ? codec.appendMetadataSignature(verified.body, verified.signature) : null;
+}
+
 async function fetchVerifiedVariant(
-  resolver: HttpMetadataResolver,
+  resolver: MetadataResolver,
   endpoint: PeerEndpoint,
   expectedPeerId: string,
   targetVersion: number,
   now: number,
   codec: DiscoveryCodecHelpers,
 ): Promise<VariantFetchOutcome> {
-  if (!resolver.resolveRawDetailed && !resolver.resolveRaw) {
-    return { status: 'failed' };
-  }
   let outcome: ResolveRawDetailedResult;
   try {
     if (resolver.resolveRawDetailed) {
       outcome = await resolver.resolveRawDetailed(endpoint, targetVersion, { preferBinary: true });
-    } else {
-      const resolved = await resolver.resolveRaw!(endpoint, targetVersion, { preferBinary: true });
+    } else if (resolver.resolveRaw) {
+      const resolved = await resolver.resolveRaw(endpoint, targetVersion, { preferBinary: true });
       outcome = resolved ? { status: 'ok', resolved } : { status: 'failed' };
+    } else {
+      return { status: 'failed' };
     }
   } catch {
     return { status: 'failed' };
@@ -251,18 +326,8 @@ async function fetchVerifiedVariant(
   }
 
   // JSON-only fallback response: verify signature using the locale-aware protocol verifier.
-  if (!codec.findVerifiedMetadataBody || typeof metadata.signature !== 'string' || !/^[0-9a-f]{130}$/i.test(metadata.signature)) {
-    return { status: 'failed' };
-  }
-  let verifiedBody: Uint8Array | null;
-  let signature: Uint8Array;
-  try {
-    signature = Uint8Array.from(Buffer.from(metadata.signature, 'hex'));
-    verifiedBody = codec.findVerifiedMetadataBody(metadata, signature);
-  } catch {
-    return { status: 'failed' };
-  }
-  if (!verifiedBody) return { status: 'failed' };
+  const verifiedJson = findVerifiedJsonBody(metadata, codec);
+  if (!verifiedJson) return { status: 'failed' };
   if (
     typeof metadata.peerId !== 'string'
     || metadata.peerId.toLowerCase() !== expectedPeerId
@@ -274,13 +339,13 @@ async function fetchVerifiedVariant(
   }
 
   // Omit lossy reconstructed wire bytes when the seller deliberately served JSON to preserve
-  // exact decimal unit prices or u16 load counters.
+  // exact decimal prices or u16 load counters.
   if (
     codec.appendMetadataSignature
     && codec.verifyAndDecodeMetadataBytes
     && (!codec.hasFaithfulBinaryRepresentation || codec.hasFaithfulBinaryRepresentation(metadata))
   ) {
-    const signedBytes = codec.appendMetadataSignature(verifiedBody, signature);
+    const signedBytes = codec.appendMetadataSignature(verifiedJson.body, verifiedJson.signature);
     const verified = codec.verifyAndDecodeMetadataBytes(signedBytes, { maxBytes: signedBytes.byteLength });
     if (!verified || verified.peerId !== expectedPeerId || verified.version > targetVersion) {
       return { status: 'failed' };
@@ -300,6 +365,9 @@ async function fetchVerifiedVariant(
 export class SellerCache {
   private discovered = new Map<string, CachedSeller>();
   private deferredVariants = new Map<string, DeferredVariantState>();
+  private variantAttemptSeq = new Map<string, Map<number, number>>();
+  private absentVariantUntil = new Map<string, Map<number, number>>();
+  private attemptCounter = 0;
   private updatedAt: string = new Date(0).toISOString();
   private warmupTimer: ReturnType<typeof setTimeout> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -319,14 +387,72 @@ export class SellerCache {
       : DEFAULT_LEGACY_METADATA_VERSION;
   }
 
-  private orderedFallbackVersions(primaryVersion: number): number[] {
+  private olderServedVersions(primaryVersion: number): number[] {
     const served = Array.isArray(this.codec.SERVED_METADATA_VERSIONS)
       ? this.codec.SERVED_METADATA_VERSIONS
       : [];
-    return sortFallbackVersions(
-      served.filter((v) => v < primaryVersion),
-      this.legacyVersion(),
-    );
+    return served.filter((v) => v < primaryVersion);
+  }
+
+  private recordVariantAttempt(id: string, version: number): void {
+    let attempts = this.variantAttemptSeq.get(id);
+    if (!attempts) {
+      attempts = new Map<number, number>();
+      this.variantAttemptSeq.set(id, attempts);
+    }
+    attempts.set(version, ++this.attemptCounter);
+  }
+
+  private markAbsentVersionsBetween(id: string, actualVersion: number, requestedVersion: number, now: number): void {
+    if (actualVersion >= requestedVersion) return;
+    let absent = this.absentVariantUntil.get(id);
+    if (!absent) {
+      absent = new Map<number, number>();
+      this.absentVariantUntil.set(id, absent);
+    }
+    const until = now + VARIANT_REFRESH_AGE_MS;
+    for (const v of this.olderServedVersions(requestedVersion + 1)) {
+      if (v > actualVersion && v <= requestedVersion) {
+        absent.set(v, until);
+      }
+    }
+  }
+
+  private isVersionMarkedAbsent(id: string, version: number, now: number): boolean {
+    const until = this.absentVariantUntil.get(id)?.get(version);
+    return until !== undefined && until > now;
+  }
+
+  /**
+   * Ranks fallback versions into urgency tiers so unserved or browser-expired versions
+   * always run ahead of proactive refreshes, with least-recently-attempted rotation
+   * within each tier so intermediate versions never starve.
+   */
+  private rankFallbackVersions(
+    id: string,
+    versions: readonly number[],
+    variants: ReadonlyMap<number, CachedMetadataVariant> | undefined,
+    now: number,
+  ): number[] {
+    const attempts = this.variantAttemptSeq.get(id);
+    const legacyVersion = this.legacyVersion();
+    const tierOf = (v: number): number => {
+      if (this.isVersionMarkedAbsent(id, v, now)) return 2;
+      const cached = variants?.get(v);
+      if (!cached || !isBrowserFresh(cached.metadata, now)) return 0;
+      if (isVariantStaleForRefresh(cached.metadata, now)) return 1;
+      return 2;
+    };
+    const tieOrder = (v: number): number => (v === legacyVersion ? Number.POSITIVE_INFINITY : v);
+    return versions
+      .filter((v) => tierOf(v) < 2)
+      .sort((a, b) => {
+        const tierDiff = tierOf(a) - tierOf(b);
+        if (tierDiff !== 0) return tierDiff;
+        const seqDiff = (attempts?.get(a) ?? 0) - (attempts?.get(b) ?? 0);
+        if (seqDiff !== 0) return seqDiff;
+        return tieOrder(b) - tieOrder(a);
+      });
   }
 
   start(): void {
@@ -364,26 +490,36 @@ export class SellerCache {
   snapshot(maxVersion?: number): {
     peers: PeerMetadata[];
     rawMetadata?: Record<string, string>;
+    rawMetadataVariants?: Record<string, string[]>;
     static: StaticSeller[];
     updatedAt: string;
   } {
     const now = this.now();
     const peers: PeerMetadata[] = [];
     const rawMetadata: Record<string, string> = {};
+    const rawMetadataVariants: Record<string, string[]> = {};
     let hasRaw = false;
+    let hasVariants = false;
     for (const entry of this.discovered.values()) {
       if (!isFreshMetadata(entry.metadata, now)) continue;
       const selected = selectVariantForVersion(entry, maxVersion, now);
       if (!selected) continue;
       peers.push(selected.metadata);
+      const peerKey = selected.metadata.peerId.toLowerCase();
       if (selected.rawMetadata) {
-        rawMetadata[selected.metadata.peerId.toLowerCase()] = selected.rawMetadata;
+        rawMetadata[peerKey] = selected.rawMetadata;
         hasRaw = true;
+      }
+      const variants = collectRawMetadataVariants(entry, selected, maxVersion, now);
+      if (variants.length > 0) {
+        rawMetadataVariants[peerKey] = variants;
+        hasVariants = true;
       }
     }
     return {
       peers,
       ...(hasRaw ? { rawMetadata } : {}),
+      ...(hasVariants ? { rawMetadataVariants } : {}),
       static: this.config.staticSellers,
       updatedAt: this.updatedAt,
     };
@@ -398,12 +534,15 @@ export class SellerCache {
   }
 
   async poll(): Promise<void> {
-    const resolver = this.config.createResolver
+    const resolver: MetadataResolver = this.config.createResolver
       ? this.config.createResolver()
       : new nodeDiscovery.HttpMetadataResolver({ preferBinary: true });
     const pollNow = this.now();
-    const retained = await this.refreshDueVariants(resolver, pollNow);
-    const results = await this.discoverPrimary(resolver);
+    const { retained, skipPrimaryEndpoints } = await this.refreshDueVariants(resolver, pollNow);
+    const primaryResolver = skipPrimaryEndpoints.size > 0
+      ? createSkippingResolver(resolver, skipPrimaryEndpoints)
+      : resolver;
+    const results = await this.discoverPrimary(primaryResolver);
     const next = await this.buildNextCache(resolver, results, retained, pollNow);
     this.discovered = next;
     this.updatedAt = new Date(this.now()).toISOString();
@@ -416,31 +555,60 @@ export class SellerCache {
    * of the browser freshness window so neither current nor older buyers starve.
    */
   private async refreshDueVariants(
-    resolver: HttpMetadataResolver,
+    resolver: MetadataResolver,
     pollNow: number,
-  ): Promise<Set<string>> {
+  ): Promise<{ retained: Set<string>; skipPrimaryEndpoints: Set<string> }> {
     const retainedIfRateLimited = new Set<string>();
+    const skipPrimaryEndpoints = new Set<string>();
     await Promise.all([...this.deferredVariants.entries()].map(async ([id, deferred]) => {
       const existing = this.discovered.get(id);
       if (!existing || !isFreshMetadata(existing.metadata, pollNow)) {
         this.deferredVariants.delete(id);
         return;
       }
-      retainedIfRateLimited.add(id);
+      for (const version of [...deferred.versionRetryAt.keys()]) {
+        if (this.isVersionMarkedAbsent(id, version, pollNow)) {
+          deferred.versionRetryAt.delete(version);
+          continue;
+        }
+        const cached = existing.variants?.get(version);
+        if (cached && !isVariantStaleForRefresh(cached.metadata, pollNow)) {
+          deferred.versionRetryAt.delete(version);
+        }
+      }
+      if (deferred.versionRetryAt.size === 0) {
+        this.deferredVariants.delete(id);
+        return;
+      }
       // Reserve quota for primary once it is past half the browser 30-minute freshness limit.
       const primaryTs = typeof existing.metadata.timestamp === 'number' ? existing.metadata.timestamp : 0;
-      if (primaryTs !== 0 && pollNow - primaryTs >= PRIMARY_PRIORITY_AGE_MS) return;
+      const primaryComfortable = primaryTs === 0 || pollNow - primaryTs < PRIMARY_PRIORITY_AGE_MS;
+      const hasUnexpiredCooldown = [...deferred.versionRetryAt.values()].some((retryAt) => retryAt > pollNow);
+      if (!primaryComfortable) {
+        // Yield to Phase 2 primary discovery. Only retain across Phase 2 while a Retry-After
+        // cooldown is still active; once cooldowns expire, let Phase 2 evict offline sellers normally.
+        if (hasUnexpiredCooldown) {
+          retainedIfRateLimited.add(id);
+        }
+        return;
+      }
 
-      const dueVersions = sortFallbackVersions(
+      const dueVersions = this.rankFallbackVersions(
+        id,
         [...deferred.versionRetryAt.entries()]
           .filter(([, retryAt]) => retryAt <= pollNow)
           .map(([version]) => version),
-        this.legacyVersion(),
+        existing.variants,
+        pollNow,
       );
-      if (dueVersions.length === 0) return;
 
+      let spentQuotaSlot = false;
       for (let i = 0; i < dueVersions.length; i += 1) {
         const targetVersion = dueVersions[i]!;
+        if (this.isVersionMarkedAbsent(id, targetVersion, this.now())) {
+          deferred.versionRetryAt.delete(targetVersion);
+          continue;
+        }
         const outcome = await fetchVerifiedVariant(
           resolver,
           { host: deferred.host, port: deferred.port },
@@ -450,29 +618,53 @@ export class SellerCache {
           this.codec,
         );
         if (outcome.status === 'ok') {
+          spentQuotaSlot = true;
           const variants = existing.variants ?? new Map<number, CachedMetadataVariant>();
-          variants.set(outcome.variant.metadata.version, outcome.variant);
+          const actualVersion = outcome.variant.metadata.version;
+          variants.set(actualVersion, outcome.variant);
           existing.variants = variants;
+          this.recordVariantAttempt(id, targetVersion);
+          if (actualVersion !== targetVersion) {
+            this.recordVariantAttempt(id, actualVersion);
+            this.markAbsentVersionsBetween(id, actualVersion, targetVersion, this.now());
+            for (const v of [...deferred.versionRetryAt.keys()]) {
+              if (v > actualVersion && v <= targetVersion) {
+                deferred.versionRetryAt.delete(v);
+              }
+            }
+          }
           deferred.versionRetryAt.delete(targetVersion);
+          deferred.versionRetryAt.delete(actualVersion);
         } else if (outcome.status === 'rate-limited') {
+          spentQuotaSlot = true;
           const retryAt = this.now() + outcome.retryAfterMs;
-          for (let j = i; j < dueVersions.length; j += 1) {
-            deferred.versionRetryAt.set(dueVersions[j]!, retryAt);
+          for (const [pending, existingRetryAt] of deferred.versionRetryAt.entries()) {
+            deferred.versionRetryAt.set(pending, Math.max(existingRetryAt, retryAt));
           }
           break;
         } else {
+          this.recordVariantAttempt(id, targetVersion);
           deferred.versionRetryAt.delete(targetVersion);
         }
       }
       if (deferred.versionRetryAt.size === 0) {
         this.deferredVariants.delete(id);
+      } else {
+        // Primary is comfortably fresh (< 15m) and a rate-limited compatible variant still needs
+        // the next quota slot: skip refreshing primary at this endpoint so 1-min polls straddling
+        // a 1/min quota boundary do not let primary steal the slot from compatible versions.
+        skipPrimaryEndpoints.add(endpointKey(deferred.host, deferred.port));
+        retainedIfRateLimited.add(id);
+      }
+      if (spentQuotaSlot || hasUnexpiredCooldown) {
+        retainedIfRateLimited.add(id);
       }
     }));
-    return retainedIfRateLimited;
+    return { retained: retainedIfRateLimited, skipPrimaryEndpoints };
   }
 
   /** Phase 2: Discover primary announcements via DHT + PeerLookup (or test hook). */
-  private async discoverPrimary(resolver: HttpMetadataResolver): Promise<LookupResult[]> {
+  private async discoverPrimary(resolver: MetadataResolver): Promise<LookupResult[]> {
     if (this.config.discoverPeers) {
       return this.config.discoverPeers(resolver);
     }
@@ -502,10 +694,11 @@ export class SellerCache {
 
   /**
    * Phase 3: Deduplicate primary results, retain fresh verified fallback variants across
-   * polls, and fetch missing/aging variants without re-triggering already-deferred retries.
+   * polls, reset deferred cooldowns on endpoint changes, and fetch missing/aging variants
+   * without re-triggering already-deferred retries on the same endpoint.
    */
   private async buildNextCache(
-    resolver: HttpMetadataResolver,
+    resolver: MetadataResolver,
     results: LookupResult[],
     retainedIfRateLimited: Set<string>,
     pollNow: number,
@@ -532,7 +725,8 @@ export class SellerCache {
     await Promise.all([...deduped.entries()].map(async ([id, { result, signedBytes }]) => {
       const rawMetadata = signedBytes ? Buffer.from(signedBytes).toString('base64') : undefined;
       const variants = new Map<number, CachedMetadataVariant>();
-      const priorVariants = this.discovered.get(id)?.variants;
+      const priorEntry = this.discovered.get(id);
+      const priorVariants = priorEntry?.variants;
       if (priorVariants) {
         for (const [version, variant] of priorVariants.entries()) {
           if (version < result.metadata.version && isFreshMetadata(variant.metadata, pollNow)) {
@@ -541,44 +735,77 @@ export class SellerCache {
         }
       }
 
-      const olderVersions = this.orderedFallbackVersions(result.metadata.version);
-      for (let i = 0; i < olderVersions.length; i += 1) {
-        const targetVersion = olderVersions[i]!;
-        const cached = variants.get(targetVersion);
-        if (cached && !isVariantStaleForRefresh(cached.metadata, pollNow)) continue;
+      // Reset old endpoint cooldown/absence state immediately when a seller moves endpoints.
+      const existingDeferred = this.deferredVariants.get(id);
+      if (
+        existingDeferred
+        && endpointKey(existingDeferred.host, existingDeferred.port) !== endpointKey(result.host, result.port)
+      ) {
+        this.deferredVariants.delete(id);
+        this.absentVariantUntil.delete(id);
+      } else if (priorEntry && priorEntry.metadata.version !== result.metadata.version) {
+        this.absentVariantUntil.delete(id);
+      }
 
-        // If this version is already tracked in deferredVariants, leave its retry exclusively
-        // to Phase 1 so Phase 3 can never push its Retry-After deadline forward after Phase 2
-        // already spent the seller's quota slot.
-        if (this.deferredVariants.get(id)?.versionRetryAt.has(targetVersion)) continue;
+      const rankedVersions = this.rankFallbackVersions(
+        id,
+        this.olderServedVersions(result.metadata.version),
+        variants,
+        pollNow,
+      );
 
-        const outcome = await fetchVerifiedVariant(
-          resolver,
-          { host: result.host, port: result.port },
-          id,
-          targetVersion,
-          this.now(),
-          this.codec,
-        );
-        if (outcome.status === 'ok') {
-          variants.set(outcome.variant.metadata.version, outcome.variant);
-        } else if (outcome.status === 'rate-limited') {
-          const deferred = this.deferredVariants.get(id) ?? {
-            host: result.host,
-            port: result.port,
-            versionRetryAt: new Map<number, number>(),
-          };
-          deferred.host = result.host;
-          deferred.port = result.port;
-          const nextRetryAt = this.now() + outcome.retryAfterMs;
-          for (let j = i; j < olderVersions.length; j += 1) {
-            const pendingVersion = olderVersions[j]!;
-            const existingVariant = variants.get(pendingVersion);
-            if (existingVariant && !isVariantStaleForRefresh(existingVariant.metadata, pollNow)) continue;
-            deferred.versionRetryAt.set(pendingVersion, nextRetryAt);
+      const sameEndpointDeferred = this.deferredVariants.get(id);
+      if (sameEndpointDeferred && sameEndpointDeferred.versionRetryAt.size > 0) {
+        // Seller is already deferred on this endpoint: enqueue any newly-due versions without
+        // sending another request that would push Retry-After forward after Phase 2.
+        const earliestRetryAt = Math.min(...sameEndpointDeferred.versionRetryAt.values());
+        for (const targetVersion of rankedVersions) {
+          if (!sameEndpointDeferred.versionRetryAt.has(targetVersion)) {
+            sameEndpointDeferred.versionRetryAt.set(targetVersion, earliestRetryAt);
           }
-          this.deferredVariants.set(id, deferred);
-          break;
+        }
+      } else {
+        for (let i = 0; i < rankedVersions.length; i += 1) {
+          const targetVersion = rankedVersions[i]!;
+          if (this.isVersionMarkedAbsent(id, targetVersion, this.now())) continue;
+
+          const outcome = await fetchVerifiedVariant(
+            resolver,
+            { host: result.host, port: result.port },
+            id,
+            targetVersion,
+            this.now(),
+            this.codec,
+          );
+          if (outcome.status === 'ok') {
+            const actualVersion = outcome.variant.metadata.version;
+            variants.set(actualVersion, outcome.variant);
+            this.recordVariantAttempt(id, targetVersion);
+            if (actualVersion !== targetVersion) {
+              this.recordVariantAttempt(id, actualVersion);
+              this.markAbsentVersionsBetween(id, actualVersion, targetVersion, this.now());
+            }
+          } else if (outcome.status === 'rate-limited') {
+            const deferred = this.deferredVariants.get(id) ?? {
+              host: result.host,
+              port: result.port,
+              versionRetryAt: new Map<number, number>(),
+            };
+            deferred.host = result.host;
+            deferred.port = result.port;
+            const nextRetryAt = this.now() + outcome.retryAfterMs;
+            for (let j = i; j < rankedVersions.length; j += 1) {
+              const pendingVersion = rankedVersions[j]!;
+              if (this.isVersionMarkedAbsent(id, pendingVersion, this.now())) continue;
+              const existingVariant = variants.get(pendingVersion);
+              if (existingVariant && !isVariantStaleForRefresh(existingVariant.metadata, pollNow)) continue;
+              deferred.versionRetryAt.set(pendingVersion, nextRetryAt);
+            }
+            this.deferredVariants.set(id, deferred);
+            break;
+          } else {
+            this.recordVariantAttempt(id, targetVersion);
+          }
         }
       }
 
@@ -607,6 +834,12 @@ export class SellerCache {
 
     for (const id of [...this.deferredVariants.keys()]) {
       if (!next.has(id)) this.deferredVariants.delete(id);
+    }
+    for (const id of [...this.variantAttemptSeq.keys()]) {
+      if (!next.has(id)) this.variantAttemptSeq.delete(id);
+    }
+    for (const id of [...this.absentVariantUntil.keys()]) {
+      if (!next.has(id)) this.absentVariantUntil.delete(id);
     }
 
     return next;

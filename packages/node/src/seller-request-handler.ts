@@ -43,6 +43,8 @@ import type {
   SerializedHttpResponse,
 } from './types/http.js';
 import {
+  announcedServicePricing,
+  announcedUnitBillingModel,
   computeCostUsdc,
   computeUsageCostUsdc,
   estimateTokensFromBytesSampled,
@@ -1924,17 +1926,18 @@ export class SellerRequestHandler {
     if (requestedService) {
       const servicePricing = provider.pricing.services?.[requestedService];
       if (servicePricing) {
-        return servicePricing;
+        return announcedServicePricing(servicePricing);
       }
     }
-    return provider.pricing.defaults;
+    return announcedServicePricing(provider.pricing.defaults);
   }
 
   resolveProviderUnitBillingModel(
     provider: Provider,
     context: UnitBillingContext,
   ): UnitBillingModelV1 | undefined {
-    return provider.serviceUnitBillingModels?.[context.service]?.[context.serviceApiProtocol];
+    const model = provider.serviceUnitBillingModels?.[context.service]?.[context.serviceApiProtocol];
+    return model ? announcedUnitBillingModel(model) : undefined;
   }
 
   /** The name buyers see for a provider: its ID with `announceProviderIds`, else the provider's own name. */

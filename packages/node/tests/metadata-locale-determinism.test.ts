@@ -4,12 +4,14 @@ import { describe, expect, it, vi } from 'vitest';
 import { Wallet } from 'ethers';
 import { encodeMetadataForSigning, getMetadataCodec, verifyAndDecodeMetadataBytes } from '../src/discovery/metadata-codec.js';
 import { validateMetadata } from '../src/discovery/metadata-validator.js';
+import { PeerAnnouncer } from '../src/discovery/announcer.js';
 import { DEFAULT_LOOKUP_CONFIG, PeerLookup } from '../src/discovery/peer-lookup.js';
 import { HttpMetadataResolver } from '../src/discovery/http-metadata-resolver.js';
 import { DHTNode } from '../src/discovery/dht-node.js';
 import { ConnectionManager, parseAcceptsBinaryMetadata } from '../src/p2p/connection-manager.js';
-import { signData, verifySignature } from '../src/p2p/identity.js';
-import { computeOneOffChannelPlan } from '@antseed/protocol';
+import { identityFromPrivateKeyHex, signData, verifySignature } from '../src/p2p/identity.js';
+import { SellerRequestHandler } from '../src/seller-request-handler.js';
+import { announcedPrice, computeOneOffChannelPlan } from '@antseed/protocol';
 import { bytesToHex, hexToBytes } from '@antseed/protocol/signing';
 import { estimateUnitRequestCost } from '@antseed/buyer-core';
 import { toPeerId } from '../src/types/peer.js';
@@ -260,7 +262,7 @@ describe('cross-locale seller-to-relay binary metadata', () => {
 
       expect(result).not.toBeNull();
       expect(result?.metadata.peerId).toBe(peerId);
-      expect(result?.signedMetadataBytes).toEqual(resolved!.rawBytes);
+      expect(result?.signedMetadataBytes).toBe(resolved!.rawBytes);
       expect(verifyAndDecodeMetadataBytes(result!.signedMetadataBytes!)?.peerId).toBe(peerId);
     } finally {
       localeSpy.mockRestore();
@@ -372,6 +374,149 @@ describe('cross-locale seller-to-relay binary metadata', () => {
         .toEqual(exactPlan);
       const [exactLookupResult] = await precisionLookup.findByPeerId(peerId);
       expect(exactLookupResult?.signedMetadataBytes).toBeInstanceOf(Uint8Array);
+
+      // 3. Manually constructed un-normalized token rate ($49.999999 -> float32 rounds to $50)
+      //    declines binary on ConnectionManager, preserves exact JSON, and omits lossy bytes in PeerLookup.
+      const lossyTokenUnsigned: PeerMetadata = {
+        peerId,
+        version: 20,
+        region: 'us-east-1',
+        timestamp: Date.now(),
+        providers: [{
+          provider: 'openai',
+          services: ['gpt-4o'],
+          defaultPricing: { inputUsdPerMillion: 49.999999, outputUsdPerMillion: 2 },
+          servicePricing: {
+            'gpt-4o': { inputUsdPerMillion: 49.999999, outputUsdPerMillion: 2 },
+          },
+          maxConcurrency: 4,
+          currentLoad: 0,
+        }],
+        signature: '',
+      };
+      const lossyTokenMeta: PeerMetadata = {
+        ...lossyTokenUnsigned,
+        signature: bytesToHex(signData(wallet, encodeMetadataForSigning(lossyTokenUnsigned))),
+      };
+      manager.setMetadataProvider(() => lossyTokenMeta);
+      const tokenResolved = await binaryResolver.resolveRaw({ host: '127.0.0.1', port });
+      expect(tokenResolved?.rawBytes).toBeUndefined();
+      expect(tokenResolved?.metadata.providers[0]?.defaultPricing.inputUsdPerMillion).toBe(49.999999);
+      const [tokenLookupResult] = await precisionLookup.findByPeerId(peerId);
+      expect(tokenLookupResult?.signedMetadataBytes).toBeUndefined();
+      expect(tokenLookupResult?.metadata.providers[0]?.defaultPricing.inputUsdPerMillion).toBe(49.999999);
+    } finally {
+      await manager.stopListening();
+    }
+  });
+
+  it('normalizes seller announcements and seller billing onto canonical announcedPrice end-to-end', async () => {
+    const identity = identityFromPrivateKeyHex('44'.repeat(32));
+    const dht = new DHTNode({ peerId: identity.peerId, port: 0, bootstrapNodes: [] });
+    vi.spyOn(dht, 'announce').mockResolvedValue();
+
+    const rawPriceUsd = 1.23456749;
+    const rawTokenRate = 49.999999;
+    const canonicalUnitPrice = announcedPrice(rawPriceUsd);
+    const canonicalTokenRate = announcedPrice(rawTokenRate);
+    const pricingEntry = {
+      defaults: { inputUsdPerMillion: rawTokenRate, outputUsdPerMillion: 2 },
+      services: { 'veo-3': { inputUsdPerMillion: rawTokenRate, outputUsdPerMillion: 2 } },
+    };
+    const unitBillingModels = {
+      'veo-3': {
+        'venice-video': {
+          version: 1 as const,
+          components: [{ unit: 'video_generations' as const, priceUsd: rawPriceUsd }],
+        },
+      },
+    };
+
+    const announcer = new PeerAnnouncer({
+      identity,
+      dht,
+      providers: [{
+        provider: 'video-provider',
+        services: ['veo-3'],
+        serviceApiProtocols: { 'veo-3': ['venice-video'] },
+        serviceUnitBillingModels: unitBillingModels,
+        maxConcurrency: 4,
+        pricing: pricingEntry,
+      }],
+      region: 'us-east-1',
+      pricing: new Map([['video-provider', pricingEntry]]),
+      offerings: [{
+        capability: 'inference',
+        name: 'video-batch',
+        description: 'batch video',
+        pricing: { unit: 'request', pricePerUnit: rawPriceUsd, currency: 'USD' },
+      }],
+      reannounceIntervalMs: 60_000,
+      signalingPort: 6882,
+    });
+    await announcer.announce();
+
+    const announced = announcer.getLatestMetadata()!;
+    expect(announced.providers[0]!.defaultPricing.inputUsdPerMillion).toBe(canonicalTokenRate);
+    expect(announced.providers[0]!.servicePricing!['veo-3']!.inputUsdPerMillion).toBe(canonicalTokenRate);
+    expect(announced.providers[0]!.serviceUnitBillingModels!['veo-3']!['venice-video']!.components[0]!.priceUsd)
+      .toBe(canonicalUnitPrice);
+    expect(announced.offerings?.[0]?.pricing.pricePerUnit).toBe(canonicalUnitPrice);
+
+    // SellerRequestHandler bills using the exact same canonical announcedPrice values.
+    const mockProvider = {
+      name: 'video-provider',
+      services: ['veo-3'],
+      pricing: pricingEntry,
+      serviceApiProtocols: { 'veo-3': ['venice-video' as const] },
+      serviceUnitBillingModels: unitBillingModels,
+      maxConcurrency: 4,
+      handleRequest: vi.fn(),
+      getCapacity: () => ({ current: 0, max: 4 }),
+    };
+    const handler = new SellerRequestHandler({
+      identity,
+      providers: [mockProvider],
+      sellerPaymentManager: null,
+      sessionTracker: null,
+      channelsClient: null,
+      announcer,
+      emit: () => true,
+    });
+    const billingContext = {
+      sellerPeerId: identity.peerId,
+      provider: 'video-provider',
+      service: 'veo-3',
+      serviceApiProtocol: 'venice-video' as const,
+    };
+    const sellerModel = handler.resolveProviderUnitBillingModel(mockProvider, billingContext)!;
+    const sellerPricing = handler.resolveProviderPricing(mockProvider, {
+      requestId: 'req-1',
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({ model: 'veo-3' })),
+    });
+    expect(sellerPricing.inputUsdPerMillion).toBe(canonicalTokenRate);
+    expect(sellerModel.components[0]!.priceUsd).toBe(canonicalUnitPrice);
+
+    // Binary metadata delivery succeeds cleanly and yields the exact same one-off channel plan.
+    const manager = new ConnectionManager();
+    manager.setMetadataProvider((version) => announcer.getMetadataForVersion(version));
+    await manager.startListening({ peerId: identity.peerId, host: '127.0.0.1', port: 0 });
+    try {
+      const resolver = new HttpMetadataResolver({ preferBinary: true });
+      const resolved = await resolver.resolveRaw({ host: '127.0.0.1', port: manager.getListeningPort()! });
+      expect(resolved?.rawBytes).toBeInstanceOf(Uint8Array);
+      const verified = verifyAndDecodeMetadataBytes(resolved!.rawBytes!)!;
+      const buyerModel = verified.providers[0]!.serviceUnitBillingModels!['veo-3']!['venice-video']!;
+      const usage = { units: { video_generations: 1 } };
+      const sellerCost = estimateUnitRequestCost(sellerModel, billingContext, usage);
+      const buyerCost = estimateUnitRequestCost(buyerModel, billingContext, usage);
+      expect(sellerCost).toBe(1_234_568n);
+      expect(buyerCost).toBe(sellerCost);
+      expect(computeOneOffChannelPlan(buyerCost, 5_000_000n, 2_000n))
+        .toEqual(computeOneOffChannelPlan(sellerCost, 5_000_000n, 2_000n));
     } finally {
       await manager.stopListening();
     }

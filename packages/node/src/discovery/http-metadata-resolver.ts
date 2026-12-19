@@ -254,16 +254,24 @@ async function readResponseBytesWithLimit(response: Response, maxBytes: number):
 }
 
 const DEFAULT_RETRY_AFTER_MS = 60_000;
+/** Cap Retry-After delays at 10 minutes (well inside the 30-minute metadata freshness window). */
+export const MAX_METADATA_RETRY_AFTER_MS = 10 * 60_000;
 
 function parseRetryAfterMs(header: string | null): number {
   if (!header) return DEFAULT_RETRY_AFTER_MS;
   const trimmed = header.trim();
-  if (/^\d+$/.test(trimmed)) {
-    return Number(trimmed) * 1_000;
+  if (/^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) {
+    if (!/^\d+$/.test(trimmed)) return DEFAULT_RETRY_AFTER_MS;
+    const seconds = Number(trimmed);
+    if (!Number.isFinite(seconds)) return MAX_METADATA_RETRY_AFTER_MS;
+    const delayMs = seconds * 1_000;
+    return Number.isFinite(delayMs) ? Math.min(delayMs, MAX_METADATA_RETRY_AFTER_MS) : MAX_METADATA_RETRY_AFTER_MS;
   }
   const parsedDate = Date.parse(trimmed);
   if (Number.isFinite(parsedDate)) {
-    return Math.max(0, parsedDate - Date.now());
+    const delayMs = parsedDate - Date.now();
+    if (!Number.isFinite(delayMs) || delayMs < 0) return DEFAULT_RETRY_AFTER_MS;
+    return Math.min(delayMs, MAX_METADATA_RETRY_AFTER_MS);
   }
   return DEFAULT_RETRY_AFTER_MS;
 }

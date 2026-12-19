@@ -3,8 +3,9 @@ import { signData } from "../p2p/identity.js";
 import type { DHTNode } from "./dht-node.js";
 import { capabilityTopic, sellerTopics, topicToInfoHash } from "./dht-node.js";
 import type { PeerOffering } from "../types/capability.js";
-import type { DomainVerificationClaim, DomainVerificationMethod, GithubVerificationClaim, PeerMetadata, PeerVerifications, ProviderAnnouncement, ServiceCapabilities, ServiceHealth, ServicePerformance } from "./peer-metadata.js";
+import type { DomainVerificationClaim, DomainVerificationMethod, GithubVerificationClaim, PeerMetadata, PeerVerifications, ProviderAnnouncement, ServiceCapabilities, ServiceHealth, ServicePerformance, TokenPricingUsdPerMillion } from "./peer-metadata.js";
 import type { ProviderPricingMatrixEntry } from "@antseed/protocol/peer-pricing";
+import { announcedPrice, announcedServicePricing, announcedUnitBillingModel } from "../payments/pricing.js";
 import { METADATA_VERSION } from "./peer-metadata.js";
 import {
   MAX_DOMAIN_LENGTH,
@@ -330,12 +331,16 @@ export class PeerAnnouncer {
         const providerAnnouncement: ProviderAnnouncement = {
           provider: p.provider,
           services: p.services,
-          defaultPricing: pricing.defaults,
+          defaultPricing: announcedServicePricing(pricing.defaults),
           maxConcurrency: p.maxConcurrency,
           currentLoad: this.loadMap.get(p.provider) ?? 0,
         };
         if (pricing.services) {
-          providerAnnouncement.servicePricing = pricing.services;
+          const normalizedServicePricing: Record<string, TokenPricingUsdPerMillion> = serviceMap();
+          for (const [service, servicePrice] of Object.entries(pricing.services)) {
+            normalizedServicePricing[service] = announcedServicePricing(servicePrice);
+          }
+          providerAnnouncement.servicePricing = normalizedServicePricing;
         }
         const normalizedServiceCategories = this._normalizeServiceCategories(p.serviceCategories, p.services);
         if (normalizedServiceCategories) {
@@ -391,7 +396,17 @@ export class PeerAnnouncer {
       capabilities,
       region: this.config.region,
       timestamp,
-      ...(this.config.offerings && this.config.offerings.length > 0 ? { offerings: this.config.offerings } : {}),
+      ...(this.config.offerings && this.config.offerings.length > 0
+        ? {
+            offerings: this.config.offerings.map((offering) => ({
+              ...offering,
+              pricing: {
+                ...offering.pricing,
+                pricePerUnit: announcedPrice(offering.pricing.pricePerUnit),
+              },
+            })),
+          }
+        : {}),
       ...(this.config.stakeAmountUSDC != null ? { stakeAmountUSDC: this.config.stakeAmountUSDC } : {}),
       ...(verifications ? { verifications } : {}),
       ...(onChainChannelCount !== undefined ? { onChainChannelCount } : {}),
@@ -580,7 +595,8 @@ export class PeerAnnouncer {
         continue;
       }
       const entries = Object.entries(protocolModels)
-        .filter(([protocol, model]) => isKnownServiceApiProtocol(protocol) && model?.version === 1 && Array.isArray(model.components));
+        .filter(([protocol, model]) => isKnownServiceApiProtocol(protocol) && model?.version === 1 && Array.isArray(model.components))
+        .map(([protocol, model]) => [protocol, announcedUnitBillingModel(model!)] as const);
       if (entries.length === 0) {
         continue;
       }

@@ -79,7 +79,12 @@ export {
   type ResolveRawOptions,
   type ResolvedMetadata,
 } from './metadata-resolver.js';
-export { HttpMetadataResolver, MAX_METADATA_HTTP_RESPONSE_SIZE, type HttpMetadataResolverConfig } from './http-metadata-resolver.js';
+export {
+  HttpMetadataResolver,
+  MAX_METADATA_HTTP_RESPONSE_SIZE,
+  MAX_METADATA_RETRY_AFTER_MS,
+  type HttpMetadataResolverConfig,
+} from './http-metadata-resolver.js';
 export { DHTHealthMonitor, DEFAULT_HEALTH_THRESHOLDS, type DHTHealthSnapshot, type HealthThresholds } from './dht-health.js';
 export {
   buildNetworkServiceOffers,

@@ -665,14 +665,14 @@ export const DEFAULT_MAX_INBOUND_CONNECTIONS = 2048;
 const MAX_PENDING_INBOUND_SOCKETS = 256;
 /** Metadata requests one IP gets answered per minute by default; discovery fetches far less often. */
 export const DEFAULT_METADATA_REQUESTS_PER_IP_PER_MINUTE = 60;
+const PENDING_WEBRTC_REPLACEMENT_TIMEOUT_MS = 10_000;
+const MAX_PENDING_REPLACEMENT_CANDIDATES = 32;
 
 /** Manages all peer connections and optional inbound listening. */
 export class ConnectionManager extends EventEmitter {
   private _connections = new Map<PeerId, PeerConnection>();
-  private _inboundWebRtcHandshake = new Map<
-    PeerId,
-    { conn: PeerConnection; helloVersion: number; helloTs: number; signedSdp: boolean }
-  >();
+  private _inboundWebRtcMeta = new WeakMap<PeerConnection, { signedSdp: boolean }>();
+  private _pendingWebRtcReplacements = new Map<PeerId, { socket: Socket; cancel: () => void }>();
   private _iceConfig: IceConfig;
   private _localPeerId: PeerId | null = null;
   private _localWallet: Wallet | null = null;
@@ -907,6 +907,7 @@ export class ConnectionManager extends EventEmitter {
 
   /** Close a specific connection. */
   closeConnection(peerId: PeerId): void {
+    this._cancelPendingWebRtcReplacement(peerId);
     const conn = this._connections.get(peerId);
     if (conn) {
       conn.close();
@@ -915,6 +916,10 @@ export class ConnectionManager extends EventEmitter {
 
   /** Close all connections and clean up. */
   closeAll(): void {
+    for (const pending of this._pendingWebRtcReplacements.values()) {
+      pending.cancel();
+    }
+    this._pendingWebRtcReplacements.clear();
     for (const conn of this._connections.values()) {
       conn.close();
     }
@@ -1231,7 +1236,6 @@ export class ConnectionManager extends EventEmitter {
           remaining.toString("utf8"),
           remoteCapabilities,
           intro.auth.v ?? 1,
-          intro.auth.ts,
         );
         return;
       }
@@ -1373,8 +1377,7 @@ export class ConnectionManager extends EventEmitter {
       if (cached?.signature === signature) {
         cached.binary = binary;
       } else {
-        const body = JSON.stringify(metadata);
-        this._metadataBodies.set(metadata, { signature, body, byteLength: Buffer.byteLength(body), binary });
+        this._metadataBodies.set(metadata, { ...this._getMetadataBody(metadata), signature, binary });
       }
       return binary;
     } catch {
@@ -1438,6 +1441,7 @@ export class ConnectionManager extends EventEmitter {
     remoteCapabilities: string[],
     crypto?: TransportCrypto,
   ): void {
+    this._cancelPendingWebRtcReplacement(remotePeerId);
     const existing = this._connections.get(remotePeerId);
     if (existing && existing.state !== ConnectionState.Closed && existing.state !== ConnectionState.Failed) {
       // Replace stale/ghost connections from the same peer instead of rejecting
@@ -1465,50 +1469,31 @@ export class ConnectionManager extends EventEmitter {
     initialSignalingBuffer: string,
     remoteCapabilities: string[],
     helloVersion: number,
-    helloTs: number,
   ): void {
     const existing = this._connections.get(remotePeerId);
+    const existingIsLive = existing !== undefined
+      && existing.state !== ConnectionState.Closed
+      && existing.state !== ConnectionState.Failed;
     const incomingSignedSdp = helloVersion >= 2 && remoteCapabilities.includes(CONNECTION_CAPABILITY_SIGNED_SDP_V1);
-    if (existing && existing.state !== ConnectionState.Closed && existing.state !== ConnectionState.Failed) {
-      const existingHandshake = this._inboundWebRtcHandshake.get(remotePeerId);
-      if (
-        existingHandshake?.conn === existing
-        && ((existingHandshake.signedSdp && !incomingSignedSdp) || helloTs < existingHandshake.helloTs)
-      ) {
-        // Never allow an out-of-order legacy v1 hello or older-timestamp hello to displace
-        // a live signed-SDP v2 (or newer) connection from the same buyer.
-        socket.destroy();
-        return;
-      }
+
+    if (existingIsLive && this._inboundWebRtcMeta.get(existing)?.signedSdp === true) {
+      // Do not tear down a live signed-SDP WebRTC session on `hello` alone: validate
+      // the incoming SDP offer signature first so v1-compat or clock-corrected signed
+      // reconnects replace stale sessions while unsigned handshakes cannot displace them.
+      this._awaitSignedWebRtcReplacement(socket, remotePeerId, initialSignalingBuffer, remoteCapabilities);
+      return;
+    }
+
+    this._cancelPendingWebRtcReplacement(remotePeerId);
+    if (existingIsLive) {
       // Replace stale/ghost connections from the same peer instead of rejecting
       // fresh reconnect attempts, which can leave buyers stuck on dead links.
       existing.close();
     }
 
-    const conn = new PeerConnection({
-      remotePeerId,
-      isInitiator: false,
-    });
-    conn.setRemoteCapabilities(remoteCapabilities);
-    conn.attachSignalingSocket(socket);
-    this._inboundWebRtcHandshake.set(remotePeerId, {
-      conn,
-      helloVersion,
-      helloTs,
-      signedSdp: incomingSignedSdp,
-    });
-    this._registerConnection(remotePeerId, conn);
-
-    let rtc: NativeRtcPeerConnection;
-    try {
-      rtc = this._createRtcPeer(remotePeerId);
-      conn.attachRtcPeer(rtc);
-      this._wireRtcPeer(conn, rtc, socket, false);
-    } catch (err) {
-      conn.fail(err instanceof Error ? err : new Error(String(err)));
-      socket.destroy();
-      return;
-    }
+    const session = this._createInboundWebRtcSession(socket, remotePeerId, remoteCapabilities, incomingSignedSdp);
+    if (!session) return;
+    const { conn, rtc } = session;
 
     this._attachSignalingParser(
       socket,
@@ -1528,8 +1513,145 @@ export class ConnectionManager extends EventEmitter {
     socket.on("error", (err: Error) => {
       conn.fail(err);
     });
+  }
+
+  private _createInboundWebRtcSession(
+    socket: Socket,
+    remotePeerId: PeerId,
+    remoteCapabilities: string[],
+    signedSdp: boolean,
+  ): { conn: PeerConnection; rtc: NativeRtcPeerConnection } | null {
+    const conn = new PeerConnection({
+      remotePeerId,
+      isInitiator: false,
+    });
+    conn.setRemoteCapabilities(remoteCapabilities);
+    conn.attachSignalingSocket(socket);
+    this._inboundWebRtcMeta.set(conn, { signedSdp });
+    this._registerConnection(remotePeerId, conn);
+
+    let rtc: NativeRtcPeerConnection;
+    try {
+      rtc = this._createRtcPeer(remotePeerId);
+      conn.attachRtcPeer(rtc);
+      this._wireRtcPeer(conn, rtc, socket, false);
+    } catch (err) {
+      conn.fail(err instanceof Error ? err : new Error(String(err)));
+      socket.destroy();
+      return null;
+    }
 
     this.emit("connection", conn);
+    return { conn, rtc };
+  }
+
+  private _cancelPendingWebRtcReplacement(remotePeerId: PeerId): void {
+    const prev = this._pendingWebRtcReplacements.get(remotePeerId);
+    if (!prev) return;
+    this._pendingWebRtcReplacements.delete(remotePeerId);
+    prev.cancel();
+  }
+
+  private _awaitSignedWebRtcReplacement(
+    socket: Socket,
+    remotePeerId: PeerId,
+    initialSignalingBuffer: string,
+    remoteCapabilities: string[],
+  ): void {
+    this._cancelPendingWebRtcReplacement(remotePeerId);
+
+    let settled = false;
+    let promoted: { conn: PeerConnection; rtc: NativeRtcPeerConnection } | null = null;
+    const bufferedCandidates: Array<{ candidate: string; mid: string }> = [];
+
+    const clearPending = (): void => {
+      clearTimeout(timer);
+      if (this._pendingWebRtcReplacements.get(remotePeerId)?.socket === socket) {
+        this._pendingWebRtcReplacements.delete(remotePeerId);
+      }
+    };
+
+    const rejectPending = (): void => {
+      if (settled) return;
+      settled = true;
+      clearPending();
+      socket.destroy();
+    };
+
+    const timer = setTimeout(rejectPending, PENDING_WEBRTC_REPLACEMENT_TIMEOUT_MS);
+    this._pendingWebRtcReplacements.set(remotePeerId, { socket, cancel: rejectPending });
+
+    socket.on("close", () => {
+      if (!promoted) {
+        rejectPending();
+        return;
+      }
+      if (promoted.conn.state === ConnectionState.Connecting) {
+        promoted.conn.fail(new Error(`Inbound signaling from ${remotePeerId} closed before connection opened`));
+      }
+    });
+
+    socket.on("error", (err: Error) => {
+      if (!promoted) {
+        rejectPending();
+        return;
+      }
+      promoted.conn.fail(err);
+    });
+
+    this._attachSignalingParser(
+      socket,
+      (msg) => {
+        if (promoted) {
+          this._applySignalToRtc(promoted.rtc, msg, promoted.conn);
+          return;
+        }
+        if (settled) return;
+        if (msg.type === "candidate") {
+          if (bufferedCandidates.length < MAX_PENDING_REPLACEMENT_CANDIDATES) {
+            bufferedCandidates.push({ candidate: msg.candidate, mid: msg.mid });
+          }
+          return;
+        }
+        if (msg.type !== "sdp" || msg.descriptionType !== "offer" || !msg.auth) {
+          rejectPending();
+          return;
+        }
+        const verified = verifySdpAuthEnvelope({
+          auth: msg.auth,
+          expectedPeerId: remotePeerId,
+          descriptionType: msg.descriptionType,
+          sdp: msg.sdp,
+          replayGuard: this._introReplayGuard,
+        });
+        if (!verified.ok) {
+          rejectPending();
+          return;
+        }
+        settled = true;
+        clearPending();
+
+        const current = this._connections.get(remotePeerId);
+        if (current && current.state !== ConnectionState.Closed && current.state !== ConnectionState.Failed) {
+          current.close();
+        }
+        promoted = this._createInboundWebRtcSession(socket, remotePeerId, remoteCapabilities, true);
+        if (!promoted || promoted.conn.state !== ConnectionState.Connecting) return;
+        try {
+          promoted.rtc.setRemoteDescription(msg.sdp, msg.descriptionType);
+          for (const candidate of bufferedCandidates.splice(0)) {
+            promoted.rtc.addRemoteCandidate(candidate.candidate, candidate.mid);
+          }
+        } catch (err) {
+          promoted.conn.fail(err instanceof Error ? err : new Error(String(err)));
+        }
+      },
+      (err) => {
+        if (promoted) promoted.conn.fail(err);
+        else rejectPending();
+      },
+      initialSignalingBuffer,
+    );
   }
 
   private _wireRtcPeer(
@@ -1613,9 +1735,11 @@ export class ConnectionManager extends EventEmitter {
             conn.fail(new Error(`SDP signature from ${conn.remotePeerId} rejected: ${verified.reason}`));
             return;
           }
+          this._inboundWebRtcMeta.set(conn, { signedSdp: true });
         } else if (
           this._requireSecureTransport
           || conn.hasRemoteCapability(CONNECTION_CAPABILITY_SIGNED_SDP_V1)
+          || this._inboundWebRtcMeta.get(conn)?.signedSdp === true
         ) {
           // Peer is known to sign its SDP — unsigned means a stripped signature.
           conn.fail(new Error(`Peer ${conn.remotePeerId} sent unsigned SDP`));
@@ -1700,9 +1824,6 @@ export class ConnectionManager extends EventEmitter {
         // A newer replacement connection may already exist for the same peer.
         if (this._connections.get(peerId) === conn) {
           this._connections.delete(peerId);
-        }
-        if (this._inboundWebRtcHandshake.get(peerId)?.conn === conn) {
-          this._inboundWebRtcHandshake.delete(peerId);
         }
       }
     });

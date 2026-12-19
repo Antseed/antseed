@@ -22,6 +22,7 @@ export type WebSocketLike = {
   send(data: string): void;
   close(code?: number, reason?: string): void;
   addEventListener(type: string, listener: (event: any) => void): void;
+  removeEventListener?(type: string, listener: (event: any) => void): void;
 };
 
 export type WebSocketCtor = new (url: string) => WebSocketLike;
@@ -53,22 +54,54 @@ export class SignalingSocket {
     const socket = new SignalingSocket(ws);
     await new Promise<void>((resolve, reject) => {
       let settled = false;
-      const settle = (finish: () => void): void => {
+      let aborted = false;
+      const removeAllListeners = (): void => {
+        signal?.removeEventListener('abort', onAbort);
+        ws.removeEventListener?.('open', onOpen);
+        ws.removeEventListener?.('error', onError);
+        ws.removeEventListener?.('close', onClose);
+      };
+      const onOpen = (): void => {
+        if (aborted || signal?.aborted) {
+          removeAllListeners();
+          socket.close();
+          return;
+        }
+        if (settled) return;
+        settled = true;
+        removeAllListeners();
+        resolve();
+      };
+      const onError = (): void => {
+        if (settled) {
+          removeAllListeners();
+          return;
+        }
+        settled = true;
+        removeAllListeners();
+        reject(new Error(`signaling connect failed: ${url}`));
+      };
+      const onClose = (event: { code?: number; reason?: string }): void => {
+        if (settled) {
+          removeAllListeners();
+          return;
+        }
+        settled = true;
+        removeAllListeners();
+        reject(new Error(`signaling closed: ${event.code} ${event.reason ?? ''}`));
+      };
+      const onAbort = (): void => {
+        aborted = true;
         if (settled) return;
         settled = true;
         signal?.removeEventListener('abort', onAbort);
-        finish();
-      };
-      const onAbort = (): void => settle(() => {
         socket.close();
         reject(abortSignalError(signal!));
-      });
+      };
       signal?.addEventListener('abort', onAbort, { once: true });
-      ws.addEventListener('open', () => settle(resolve));
-      ws.addEventListener('error', () => settle(() => reject(new Error(`signaling connect failed: ${url}`))));
-      ws.addEventListener('close', (event: { code?: number; reason?: string }) =>
-        settle(() => reject(new Error(`signaling closed: ${event.code} ${event.reason ?? ''}`))),
-      );
+      ws.addEventListener('open', onOpen);
+      ws.addEventListener('error', onError);
+      ws.addEventListener('close', onClose);
     });
     if (signal?.aborted) {
       socket.close();

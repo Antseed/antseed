@@ -3,9 +3,13 @@ import { Wallet } from 'ethers';
 import {
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
   CONNECTION_CAPABILITY_SIGNED_SDP_V1,
+  MessageType,
+  announcedPrice,
+  appendMetadataSignature,
   buildConnectionAuthPayload,
   bytesToHex,
   computeOneOffChannelPlan,
+  encodeFrame,
   signData,
   toPeerId,
   verifyAndDecodeMetadata,
@@ -13,7 +17,9 @@ import {
   type PeerMetadata,
 } from '@antseed/protocol';
 import { estimateUnitRequestCost } from '@antseed/buyer-core';
-import { encodeMetadataForSigning } from '@antseed/node/discovery';
+import { DHTNode, PeerAnnouncer, encodeMetadataForSigning } from '@antseed/node/discovery';
+import { identityFromPrivateKeyHex } from '@antseed/node/p2p';
+import { SellerRequestHandler } from '../../node/src/seller-request-handler.js';
 import {
   buildSdpAuthEnvelope as nodeBuildSdpAuthEnvelope,
   verifyConnectionAuthEnvelope as nodeVerifyConnectionAuthEnvelope,
@@ -954,74 +960,329 @@ describe('web-sdk transport security', () => {
     expect(harness.sentMessages).toHaveLength(0);
   });
 
-  it('withholds float32-unfaithful unit-priced video offers from browser discovery while keeping faithful offers billable', async () => {
-    const mixedMeta: PeerMetadata = {
+  it('closes an opening signaling WebSocket on connect deadline and on late post-deadline open', async () => {
+    // Case 1: WebSocket never emits open before connectTimeoutMs -> close() is called on deadline.
+    let closedNeverOpen = 0;
+    const sentNeverOpen: string[] = [];
+    class HangingWebSocket implements WebSocketLike {
+      binaryType = 'arraybuffer';
+      readyState = 0;
+      addEventListener(): void {}
+      removeEventListener(): void {}
+      send(data: string): void { sentNeverOpen.push(data); }
+      close(): void {
+        closedNeverOpen += 1;
+        this.readyState = 3;
+      }
+    }
+
+    await expect(
+      SellerConnection.connect(
+        `ws://relay.invalid/bridge/${SELLER_PEER_ID}`,
+        BUYER_WALLET,
+        {
+          RTCPeerConnection: class {} as unknown as typeof RTCPeerConnection,
+          WebSocket: HangingWebSocket,
+        },
+        { sellerPeerId: SELLER_PEER_ID, requireSignedSdp: true, connectTimeoutMs: 25 },
+      ),
+    ).rejects.toThrow(/connection timeout/i);
+    expect(closedNeverOpen).toBeGreaterThanOrEqual(1);
+    expect(sentNeverOpen).toHaveLength(0);
+
+    // Case 2: WebSocket emits open AFTER connectTimeoutMs expires -> late open closes socket and sends no hello.
+    let lateWsInstance: LateOpenWebSocket | null = null;
+    class LateOpenWebSocket implements WebSocketLike {
+      binaryType = 'arraybuffer';
+      readyState = 0;
+      closeCount = 0;
+      sent: string[] = [];
+      private listeners = new Map<string, ((event: any) => void)[]>();
+      constructor() {
+        lateWsInstance = this;
+      }
+      addEventListener(type: string, listener: (event: any) => void): void {
+        const list = this.listeners.get(type) ?? [];
+        list.push(listener);
+        this.listeners.set(type, list);
+      }
+      removeEventListener(type: string, listener: (event: any) => void): void {
+        const list = this.listeners.get(type);
+        if (!list) return;
+        this.listeners.set(type, list.filter((l) => l !== listener));
+      }
+      send(data: string): void {
+        this.sent.push(data);
+      }
+      close(): void {
+        this.closeCount += 1;
+        if (this.readyState === 1) {
+          this.readyState = 3;
+        }
+      }
+      emitLateOpen(): void {
+        this.readyState = 1;
+        for (const listener of [...(this.listeners.get('open') ?? [])]) {
+          listener({});
+        }
+      }
+    }
+
+    await expect(
+      SellerConnection.connect(
+        `ws://relay.invalid/bridge/${SELLER_PEER_ID}`,
+        BUYER_WALLET,
+        {
+          RTCPeerConnection: class {} as unknown as typeof RTCPeerConnection,
+          WebSocket: LateOpenWebSocket,
+        },
+        { sellerPeerId: SELLER_PEER_ID, requireSignedSdp: true, connectTimeoutMs: 25 },
+      ),
+    ).rejects.toThrow(/connection timeout/i);
+    expect(lateWsInstance).not.toBeNull();
+    const closesBeforeLateOpen = lateWsInstance!.closeCount;
+    lateWsInstance!.emitLateOpen();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(lateWsInstance!.closeCount).toBeGreaterThan(closesBeforeLateOpen);
+    expect(lateWsInstance!.readyState).toBe(3);
+    expect(lateWsInstance!.sent).toHaveLength(0);
+
+    // Case 3: Date.now() jumps forward between connect() entry and WebSocket construction AND
+    // open races same-tick with abort -> single deadlineTimer / abort always closes the socket.
+    let fakeNow = 1_700_000_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    let raceWsInstance: RaceOpenWebSocket | null = null;
+    class RaceOpenWebSocket implements WebSocketLike {
+      binaryType = 'arraybuffer';
+      readyState = 0;
+      closeCount = 0;
+      sent: string[] = [];
+      private listeners = new Map<string, ((event: any) => void)[]>();
+      constructor() {
+        // Advance wall clock by 1ms inside constructor (simulating Date.now() jump past tiny timeout).
+        fakeNow += 50;
+        raceWsInstance = this;
+      }
+      addEventListener(type: string, listener: (event: any) => void): void {
+        const list = this.listeners.get(type) ?? [];
+        list.push(listener);
+        this.listeners.set(type, list);
+      }
+      removeEventListener(type: string, listener: (event: any) => void): void {
+        const list = this.listeners.get(type);
+        if (!list) return;
+        this.listeners.set(type, list.filter((l) => l !== listener));
+      }
+      send(data: string): void { this.sent.push(data); }
+      close(): void {
+        this.closeCount += 1;
+        this.readyState = 3;
+      }
+      emitOpen(): void {
+        this.readyState = 1;
+        for (const listener of [...(this.listeners.get('open') ?? [])]) {
+          listener({});
+        }
+      }
+    }
+    try {
+      // 3a: Date.now() jumps past connectTimeoutMs between connect() entry and WebSocket construction,
+      //     and connect times out via the single deadlineTimer -> ws.close() is ALWAYS called.
+      raceWsInstance = null;
+      await expect(
+        SellerConnection.connect(
+          `ws://relay.invalid/bridge/${SELLER_PEER_ID}`,
+          BUYER_WALLET,
+          {
+            RTCPeerConnection: class {} as unknown as typeof RTCPeerConnection,
+            WebSocket: RaceOpenWebSocket,
+          },
+          { sellerPeerId: SELLER_PEER_ID, requireSignedSdp: true, connectTimeoutMs: 25 },
+        ),
+      ).rejects.toThrow(/connection timeout/i);
+      expect(raceWsInstance).not.toBeNull();
+      expect(raceWsInstance!.closeCount).toBeGreaterThanOrEqual(1);
+      expect(raceWsInstance!.sent).toHaveLength(0);
+
+      // 3b: Same-tick open immediately followed by abort: socket resolves and is closed without sending hello.
+      raceWsInstance = null;
+      const controller = new AbortController();
+      const pending = SellerConnection.connect(
+        `ws://relay.invalid/bridge/${SELLER_PEER_ID}`,
+        BUYER_WALLET,
+        {
+          RTCPeerConnection: class {} as unknown as typeof RTCPeerConnection,
+          WebSocket: RaceOpenWebSocket,
+        },
+        { sellerPeerId: SELLER_PEER_ID, requireSignedSdp: true, connectTimeoutMs: 25, signal: controller.signal },
+      );
+      expect(raceWsInstance).not.toBeNull();
+      raceWsInstance!.emitOpen();
+      controller.abort(new Error('same-tick abort'));
+      await expect(pending).rejects.toThrow(/same-tick abort/);
+      expect(raceWsInstance!.closeCount).toBeGreaterThanOrEqual(1);
+      expect(raceWsInstance!.sent).toHaveLength(0);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('keeps a retired unsigned session async frame error from closing its signed replacement', async () => {
+    let attempt = 0;
+    const harness = createSignalingHarness((_offer, sendFromRelay) => {
+      attempt += 1;
+      if (attempt === 1) {
+        sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP });
+      } else {
+        const auth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
+        sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth });
+      }
+    });
+
+    const onError = vi.fn();
+    const client = AntseedWebClient.ephemeral({
+      relayUrl: 'http://relay.invalid',
+      wallet: BUYER_WALLET,
+      payment: { rpcUrl: '' },
+      onError,
+      connection: { connectTimeoutMs: 2_000, requireSignedSdp: false },
+      env: harness.env,
+    });
+
+    // 1. Open unsigned legacy session first.
+    await client.connect(SELLER_PEER_ID);
+    const oldWiring = await client.requireSession(SELLER_PEER_ID);
+    expect(oldWiring.conn.authenticatedSdp).toBe(false);
+
+    // 2. Start an in-flight async frame handler on the old session that will reject later.
+    let rejectOldFrame!: (err: Error) => void;
+    vi.spyOn(oldWiring.proxyMux, 'handleFrame').mockImplementationOnce(
+      () => new Promise<void>((_resolve, reject) => { rejectOldFrame = reject; }),
+    );
+    oldWiring.conn.onFrame({
+      type: MessageType.HttpResponse,
+      messageId: 1,
+      payload: encodeFrame({ type: MessageType.HttpResponse, messageId: 1, payload: new Uint8Array([1, 2, 3]) }),
+    });
+
+    // 3. Upgrade to a signed replacement session while the old async handler is still pending.
+    await client.connect({
       peerId: SELLER_PEER_ID,
-      version: 20,
-      region: 'us-east-1',
-      timestamp: Date.now(),
+      providers: [],
       capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
+    });
+    const replacementWiring = await client.requireSession(SELLER_PEER_ID, [CONNECTION_CAPABILITY_SIGNED_SDP_V1]);
+    expect(replacementWiring).not.toBe(oldWiring);
+    expect(replacementWiring.conn.isOpen).toBe(true);
+    expect(replacementWiring.conn.authenticatedSdp).toBe(true);
+
+    // 4. Now reject the retired session's in-flight async handler.
+    rejectOldFrame(new Error('retired session async failure'));
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Replacement stays open and healthy, and onError is NOT triggered for the retired session.
+    expect(onError).not.toHaveBeenCalled();
+    expect(replacementWiring.conn.isOpen).toBe(true);
+    const stillActive = await client.requireSession(SELLER_PEER_ID, [CONNECTION_CAPABILITY_SIGNED_SDP_V1]);
+    expect(stillActive).toBe(replacementWiring);
+    expect(harness.connectionCount()).toBe(2);
+
+    // 5. Late dc.onmessage frames (Ping and payment/proxy frames) on the retired closed session
+    //    are ignored without throwing on Ping or invoking paymentMux/proxyMux.
+    const pingFrame = encodeFrame({ type: MessageType.Ping, messageId: 9, payload: new Uint8Array(8) });
+    const paymentFrame = encodeFrame({ type: MessageType.PaymentRequired, messageId: 10, payload: new Uint8Array([1, 2]) });
+    const oldHandleMessage = (oldWiring.conn as unknown as { handleMessage(data: ArrayBuffer): void });
+    const replacementFrameSpy = vi.spyOn(replacementWiring.proxyMux, 'handleFrame');
+    expect(() => oldHandleMessage.handleMessage(pingFrame.buffer as ArrayBuffer)).not.toThrow();
+    expect(() => oldHandleMessage.handleMessage(paymentFrame.buffer as ArrayBuffer)).not.toThrow();
+    expect(replacementFrameSpy).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    expect(replacementWiring.conn.isOpen).toBe(true);
+    await client.close();
+  });
+
+  it('matches canonical announcedPrice between seller billing and verified browser discovery even when relay omits JSON billing', async () => {
+    const sellerIdentity = identityFromPrivateKeyHex('11'.repeat(32));
+    const dht = new DHTNode({ peerId: sellerIdentity.peerId, port: 0, bootstrapNodes: [] });
+    vi.spyOn(dht, 'announce').mockResolvedValue();
+
+    const rawPriceUsd = 1.23456749;
+    const canonicalPriceUsd = announcedPrice(rawPriceUsd);
+    const pricingEntry = {
+      defaults: { inputUsdPerMillion: 49.999999, outputUsdPerMillion: 2 },
+      services: { 'veo-3': { inputUsdPerMillion: 49.999999, outputUsdPerMillion: 2 } },
+    };
+    const unitBillingModels = {
+      'veo-3': {
+        'venice-video': {
+          version: 1 as const,
+          components: [{ unit: 'video_generations' as const, priceUsd: rawPriceUsd }],
+        },
+      },
+    };
+
+    const announcer = new PeerAnnouncer({
+      identity: sellerIdentity,
+      dht,
       providers: [{
         provider: 'video-provider',
-        services: ['veo-unfaithful', 'veo-exact'],
-        defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
-        serviceApiProtocols: {
-          'veo-unfaithful': ['venice-video'],
-          'veo-exact': ['venice-video'],
-        },
-        serviceUnitBillingModels: {
-          'veo-unfaithful': {
-            'venice-video': { version: 1, components: [{ unit: 'video_generations', priceUsd: 1.23456749 }] },
-          },
-          'veo-exact': {
-            'venice-video': { version: 1, components: [{ unit: 'video_generations', priceUsd: 0.25 }] },
-          },
-        },
+        services: ['veo-3'],
+        serviceApiProtocols: { 'veo-3': ['venice-video'] },
+        serviceUnitBillingModels: unitBillingModels,
         maxConcurrency: 4,
-        currentLoad: 0,
+        pricing: pricingEntry,
       }],
-      signature: '',
-    };
-    const mixedBody = encodeMetadataForSigning(mixedMeta);
-    const mixedSig = signData(SELLER_WALLET, mixedBody);
-    const signedMixed: PeerMetadata = { ...mixedMeta, signature: bytesToHex(mixedSig) };
-    const reconstructedMixedRaw = new Uint8Array(mixedBody.length + mixedSig.length);
-    reconstructedMixedRaw.set(mixedBody, 0);
-    reconstructedMixedRaw.set(mixedSig, mixedBody.length);
-
-    // Second seller offering ONLY the unfaithful unit-priced service must be withheld entirely.
-    const unfaithfulOnlyWallet = new Wallet('0x' + '88'.repeat(32));
-    const unfaithfulOnlyPeerId = toPeerId(unfaithfulOnlyWallet.address.slice(2).toLowerCase());
-    const unfaithfulOnlyBase: PeerMetadata = {
-      peerId: unfaithfulOnlyPeerId,
-      version: 20,
       region: 'us-east-1',
-      timestamp: Date.now(),
-      providers: [{
-        provider: 'video-provider',
-        services: ['veo-unfaithful'],
-        defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
-        serviceApiProtocols: { 'veo-unfaithful': ['venice-video'] },
-        serviceUnitBillingModels: {
-          'veo-unfaithful': {
-            'venice-video': { version: 1, components: [{ unit: 'video_generations', priceUsd: 1.23456749 }] },
-          },
-        },
-        maxConcurrency: 4,
-        currentLoad: 0,
-      }],
-      signature: '',
-    };
-    const signedUnfaithfulOnly: PeerMetadata = {
-      ...unfaithfulOnlyBase,
-      signature: bytesToHex(signData(unfaithfulOnlyWallet, encodeMetadataForSigning(unfaithfulOnlyBase))),
-    };
+      pricing: new Map([['video-provider', pricingEntry]]),
+      reannounceIntervalMs: 60_000,
+      signalingPort: 6882,
+    });
+    await announcer.announce();
 
-    // Test both JSON-only and a relay carrying reconstructed rawMetadata.
+    const signedLatest = announcer.getLatestMetadata()!;
+    const signedBody = encodeMetadataForSigning(signedLatest);
+    const signedBytes = appendMetadataSignature(signedBody, signData(sellerIdentity.wallet, signedBody));
+
+    // Seller-side handler computes the one-off channel plan from the configured provider.
+    const mockProvider = {
+      name: 'video-provider',
+      services: ['veo-3'],
+      pricing: pricingEntry,
+      serviceApiProtocols: { 'veo-3': ['venice-video' as const] },
+      serviceUnitBillingModels: unitBillingModels,
+      maxConcurrency: 4,
+      handleRequest: vi.fn(),
+      getCapacity: () => ({ current: 0, max: 4 }),
+    };
+    const sellerHandler = new SellerRequestHandler({
+      identity: sellerIdentity,
+      providers: [mockProvider],
+      sellerPaymentManager: null,
+      sessionTracker: null,
+      channelsClient: null,
+      announcer,
+      emit: () => true,
+    });
+    const billingContext = {
+      sellerPeerId: sellerIdentity.peerId,
+      provider: 'video-provider',
+      service: 'veo-3',
+      serviceApiProtocol: 'venice-video' as const,
+    };
+    const billingUsage = { units: { video_generations: 1 } };
+    const sellerModel = sellerHandler.resolveProviderUnitBillingModel(mockProvider, billingContext)!;
+    const sellerCost = estimateUnitRequestCost(sellerModel, billingContext, billingUsage);
+    expect(sellerCost).toBe(1_234_568n);
+    const sellerPlan = computeOneOffChannelPlan(sellerCost, 5_000_000n, 2_000n);
+
+    // Relay omits serviceUnitBillingModels from the unauthenticated JSON peer entry while
+    // serving the signed wire bytes in rawMetadata; browser must rely solely on verified bytes.
+    const strippedRelayJson = structuredClone(signedLatest);
+    delete strippedRelayJson.providers[0]!.serviceUnitBillingModels;
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
-      peers: [signedMixed, signedUnfaithfulOnly],
+      peers: [strippedRelayJson],
       rawMetadata: {
-        [SELLER_PEER_ID]: Buffer.from(reconstructedMixedRaw).toString('base64'),
+        [sellerIdentity.peerId]: Buffer.from(signedBytes).toString('base64'),
       },
       static: [],
       updatedAt: new Date().toISOString(),
@@ -1037,38 +1298,95 @@ describe('web-sdk transport security', () => {
       },
     });
     const sellers = await client.sellers();
-    expect(sellers.map((s) => s.peerId)).toEqual([SELLER_PEER_ID]);
-
+    expect(sellers).toHaveLength(1);
     const summary = sellers[0]!;
-    expect(summary.providerServiceUnitBillingModels?.['video-provider']?.services['veo-unfaithful']).toBeUndefined();
-    expect(summary.metadata?.providers[0]?.services).toEqual(['veo-exact']);
-
-    // Faithful offer ($0.25) remains discoverable and produces the exact same one-off payment plan as the seller.
-    const exactModel = summary.providerServiceUnitBillingModels?.['video-provider']?.services['veo-exact']?.['venice-video']!;
-    expect(exactModel).toBeDefined();
-    const billingContext = {
-      sellerPeerId: SELLER_PEER_ID,
-      provider: 'video-provider',
-      service: 'veo-exact',
-      serviceApiProtocol: 'venice-video' as const,
-    };
-    const billingUsage = { units: { video_generations: 1 } };
-    const sellerExactPlan = computeOneOffChannelPlan(
-      estimateUnitRequestCost(
-        signedMixed.providers[0]!.serviceUnitBillingModels!['veo-exact']!['venice-video']!,
-        billingContext,
-        billingUsage,
-      ),
-      5_000_000n,
-      2_000n,
-    );
-    const browserExactPlan = computeOneOffChannelPlan(
-      estimateUnitRequestCost(exactModel, billingContext, billingUsage),
-      5_000_000n,
-      2_000n,
-    );
-    expect(browserExactPlan).toEqual(sellerExactPlan);
+    const browserModel = summary.providerServiceUnitBillingModels?.['video-provider']?.services['veo-3']?.['venice-video']!;
+    expect(browserModel).toBeDefined();
+    expect(browserModel.components[0]!.priceUsd).toBe(canonicalPriceUsd);
+    const browserCost = estimateUnitRequestCost(browserModel, billingContext, billingUsage);
+    expect(browserCost).toBe(sellerCost);
+    expect(computeOneOffChannelPlan(browserCost, 5_000_000n, 2_000n)).toEqual(sellerPlan);
     await client.close();
+  });
+
+  it('selects a fresher cached variant from rawMetadataVariants when primary exceeds buyer maxAnnouncementAgeMs', async () => {
+    const now = Date.now();
+    const v20Doc = makeSignedMetadata(SELLER_WALLET, { version: 20, timestamp: now - 10 * 60_000 });
+    const v19Doc = makeSignedMetadata(SELLER_WALLET, { version: 19, timestamp: now - 2 * 60_000 });
+    const toRawB64 = (doc: PeerMetadata): string => {
+      const body = encodeMetadataForSigning(doc);
+      const sig = Buffer.from(doc.signature, 'hex');
+      return Buffer.from(appendMetadataSignature(body, new Uint8Array(sig))).toString('base64');
+    };
+    const v20B64 = toRawB64(v20Doc);
+    const v19B64 = toRawB64(v19Doc);
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
+      peers: [v20Doc],
+      rawMetadata: { [SELLER_PEER_ID]: v20B64 },
+      rawMetadataVariants: { [SELLER_PEER_ID]: [v20B64, v19B64] },
+      static: [],
+      updatedAt: new Date(now).toISOString(),
+    }), { status: 200 }));
+
+    // Buyer enforces an 8-minute freshness window: v20 (10m old) fails freshness, so v19 (2m old) is selected!
+    const client = AntseedWebClient.ephemeral({
+      relayUrl: 'http://relay.invalid',
+      wallet: BUYER_WALLET,
+      payment: { rpcUrl: '' },
+      maxAnnouncementAgeMs: 8 * 60_000,
+      env: {
+        RTCPeerConnection: class {} as unknown as typeof RTCPeerConnection,
+        WebSocket: class {} as never,
+      },
+    });
+    const sellers = await client.sellers();
+    expect(sellers).toHaveLength(1);
+    expect(sellers[0]!.peerId).toBe(SELLER_PEER_ID);
+    expect(sellers[0]!.metadata?.version).toBe(19);
+    expect(sellers[0]!.metadata?.timestamp).toBe(v19Doc.timestamp);
+    await client.close();
+
+    // When primary rawMetadata is absent (JSON-only v20), do NOT downgrade to an older v12 variant
+    // while primary v20 JSON verifies and meets freshness; fall back to v12 only if v20 fails freshness.
+    const freshV20Json = makeSignedMetadata(SELLER_WALLET, { version: 20, timestamp: now - 5 * 60_000 });
+    const freshV12Doc = makeSignedMetadata(SELLER_WALLET, { version: 12, timestamp: now - 2 * 60_000 });
+    const v12B64 = toRawB64(freshV12Doc);
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({
+      peers: [freshV20Json],
+      rawMetadataVariants: { [SELLER_PEER_ID]: [v12B64] },
+      static: [],
+      updatedAt: new Date(now).toISOString(),
+    }), { status: 200 }));
+
+    const defaultClient = AntseedWebClient.ephemeral({
+      relayUrl: 'http://relay.invalid',
+      wallet: BUYER_WALLET,
+      payment: { rpcUrl: '' },
+      env: {
+        RTCPeerConnection: class {} as unknown as typeof RTCPeerConnection,
+        WebSocket: class {} as never,
+      },
+    });
+    const defaultSellers = await defaultClient.sellers();
+    expect(defaultSellers).toHaveLength(1);
+    expect(defaultSellers[0]!.metadata?.version).toBe(20);
+    await defaultClient.close();
+
+    const strictClient = AntseedWebClient.ephemeral({
+      relayUrl: 'http://relay.invalid',
+      wallet: BUYER_WALLET,
+      payment: { rpcUrl: '' },
+      maxAnnouncementAgeMs: 3 * 60_000,
+      env: {
+        RTCPeerConnection: class {} as unknown as typeof RTCPeerConnection,
+        WebSocket: class {} as never,
+      },
+    });
+    const strictSellers = await strictClient.sellers();
+    expect(strictSellers).toHaveLength(1);
+    expect(strictSellers[0]!.metadata?.version).toBe(12);
+    await strictClient.close();
   });
 
   it('drops relay-tampered PeerMetadata (altered pricing or peerId) and keeps verified entries', async () => {

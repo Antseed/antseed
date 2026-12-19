@@ -273,6 +273,7 @@ export { BalanceManager } from './payments/balance-manager.js';
 export {
   announcedPrice,
   announcedServicePricing,
+  announcedUnitBillingModel,
   computeCostUsdc,
   estimateTokensFromBytes,
   estimateTokensFromBytesSampled,

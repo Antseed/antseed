@@ -29,7 +29,6 @@ import {
 import {
   CONNECTION_CAPABILITY_SIGNED_SDP_V1,
   MessageType,
-  announcedPrice,
   base64Bytes,
   mergeProviderAnnouncements,
   toPeerId,
@@ -38,10 +37,8 @@ import {
   type CloseChannelResultPayload,
   type PeerMetadata,
   type PeerId,
-  type ProviderAnnouncement,
   type SerializedHttpRequest,
   type SerializedHttpResponse,
-  type ServiceApiProtocol,
 } from '@antseed/protocol';
 import { METADATA_VERSION as DISCOVERY_METADATA_VERSION } from '@antseed/protocol/peer-metadata';
 import {
@@ -153,6 +150,7 @@ const BASE_MAINNET: WebPaymentConfig = {
 const BROWSER_UPLOAD_THRESHOLD_BYTES = 192 * 1024;
 const DEFAULT_MAX_ANNOUNCEMENT_AGE_MS = 30 * 60_000;
 const DEFAULT_MAX_FUTURE_SKEW_MS = 5 * 60_000;
+const MAX_RAW_METADATA_VARIANTS = 16;
 
 interface SessionWiring {
   conn: SellerConnection;
@@ -347,6 +345,7 @@ export class AntseedWebClient {
     const raw = (await res.json()) as {
       peers?: PeerMetadata[];
       rawMetadata?: Record<string, string>;
+      rawMetadataVariants?: Record<string, string[]>;
       static?: { peerId: string; host: string; port: number }[];
       updatedAt?: string;
     } | null;
@@ -355,6 +354,11 @@ export class AntseedWebClient {
     const rawStatic = Array.isArray(body.static) ? body.static : [];
     const rawMetadataMap = body.rawMetadata && typeof body.rawMetadata === 'object' && !Array.isArray(body.rawMetadata)
       ? body.rawMetadata
+      : null;
+    const rawMetadataVariantsMap = body.rawMetadataVariants
+      && typeof body.rawMetadataVariants === 'object'
+      && !Array.isArray(body.rawMetadataVariants)
+      ? body.rawMetadataVariants
       : null;
     let useDiscoveredPeers = rawPeers.length > 0;
     if (useDiscoveredPeers) {
@@ -374,30 +378,76 @@ export class AntseedWebClient {
       const now = Date.now();
       const maxAnnouncementAgeMs = this.options.maxAnnouncementAgeMs ?? DEFAULT_MAX_ANNOUNCEMENT_AGE_MS;
       const maxFutureSkewMs = this.options.maxFutureSkewMs ?? DEFAULT_MAX_FUTURE_SKEW_MS;
+      const isWithinFreshness = (candidate: PeerMetadata): boolean => {
+        const ageMs = now - candidate.timestamp;
+        return ageMs <= maxAnnouncementAgeMs && ageMs >= -maxFutureSkewMs;
+      };
       for (const metadata of rawPeers) {
         const peerKey = typeof metadata?.peerId === 'string' ? metadata.peerId.toLowerCase() : null;
         const rawEntry = peerKey && rawMetadataMap && Object.prototype.hasOwnProperty.call(rawMetadataMap, peerKey)
           ? rawMetadataMap[peerKey]
           : undefined;
-        let verified: PeerMetadata | null;
+        const rawVariantEntries = peerKey
+          && rawMetadataVariantsMap
+          && Object.prototype.hasOwnProperty.call(rawMetadataVariantsMap, peerKey)
+          && Array.isArray(rawMetadataVariantsMap[peerKey])
+          ? rawMetadataVariantsMap[peerKey]!
+          : null;
+
+        const candidateRawEntries: string[] = [];
+        if (rawVariantEntries) {
+          for (const entry of rawVariantEntries.slice(0, MAX_RAW_METADATA_VARIANTS)) {
+            if (typeof entry === 'string' && !candidateRawEntries.includes(entry)) {
+              candidateRawEntries.push(entry);
+            }
+          }
+        }
+        if (typeof rawEntry === 'string' && !candidateRawEntries.includes(rawEntry)) {
+          candidateRawEntries.unshift(rawEntry);
+        }
+
+        let verified: PeerMetadata | null = null;
         if (rawEntry !== undefined) {
-          // Verify exact signed wire bytes directly so browser locale never drops valid sellers.
-          const rawBytes = typeof rawEntry === 'string' ? decodeBase64(rawEntry) : null;
-          verified = rawBytes ? verifyAndDecodeMetadataBytes(rawBytes) : null;
-          if (verified && verified.peerId !== peerKey) verified = null;
+          // Verify exact signed wire bytes directly (primary first, then strictly-fresher alternatives)
+          // and pick the first variant that satisfies BOTH signature verification and freshness bounds.
+          for (const candidateB64 of candidateRawEntries) {
+            const rawBytes = decodeBase64(candidateB64);
+            const decoded = rawBytes ? verifyAndDecodeMetadataBytes(rawBytes) : null;
+            if (!decoded || decoded.peerId !== peerKey) continue;
+            if (!isWithinFreshness(decoded)) continue;
+            verified = decoded;
+            break;
+          }
         } else {
-          // Backward compatibility for relays that have not yet shipped rawMetadata.
-          verified = verifyAndDecodeMetadata(
-            metadata,
-            this.options.legacyMetadataLocales
-              ? { legacyLocales: this.options.legacyMetadataLocales }
-              : undefined,
-          );
+          // When primary rawMetadata is absent (e.g. JSON-only relay or unfaithful float32 primary),
+          // never silently downgrade to an older variant before verifying the primary JSON.
+          const primaryVersion = typeof metadata?.version === 'number' ? metadata.version : 0;
+          let olderFallback: PeerMetadata | null = null;
+          for (const candidateB64 of candidateRawEntries) {
+            const rawBytes = decodeBase64(candidateB64);
+            const decoded = rawBytes ? verifyAndDecodeMetadataBytes(rawBytes) : null;
+            if (!decoded || decoded.peerId !== peerKey || !isWithinFreshness(decoded)) continue;
+            if (decoded.version >= primaryVersion) {
+              verified = decoded;
+              break;
+            }
+            olderFallback ??= decoded;
+          }
+          if (!verified) {
+            const decoded = verifyAndDecodeMetadata(
+              metadata,
+              this.options.legacyMetadataLocales
+                ? { legacyLocales: this.options.legacyMetadataLocales }
+                : undefined,
+            );
+            if (decoded && isWithinFreshness(decoded)) {
+              verified = decoded;
+            } else if (olderFallback) {
+              verified = olderFallback;
+            }
+          }
         }
         if (!verified) continue;
-        // Bound the signed timestamp itself so a relay cannot replay stale metadata with a forged updatedAt.
-        const ageMs = now - verified.timestamp;
-        if (ageMs > maxAnnouncementAgeMs || ageMs < -maxFutureSkewMs) continue;
         if (verified.capabilities?.includes(CONNECTION_CAPABILITY_SIGNED_SDP_V1)) {
           this.signedSdpPeers.add(verified.peerId);
           const pending = this.sessionPromises.get(verified.peerId);
@@ -405,11 +455,7 @@ export class AntseedWebClient {
             pending.controller.abort(new Error(`Seller ${verified.peerId} requires signed SDP`));
           }
         }
-        // Withhold unit-priced offers whose JSON decimal prices cannot be represented faithfully
-        // in float32 wire bytes so browser billing never diverges from the seller's exact plan.
-        const sanitized = stripUnfaithfulUnitBilling(verified, metadata);
-        if (!sanitized) continue;
-        const peer = sellerSummaryFromMetadata(sanitized);
+        const peer = sellerSummaryFromMetadata(verified);
         byId.set(peer.peerId, peer);
       }
     }
@@ -577,16 +623,17 @@ export class AntseedWebClient {
     const verificationMux = new VerificationMux(conn);
     const paymentMux: PaymentMux = this.negotiator.getOrCreatePaymentMux(peerId, conn as BuyerConnection);
 
+    const wiring: SessionWiring = { conn, proxyMux, verificationMux };
     conn.onFrame = (frame) => {
+      if (this.sessions.get(peerId) !== wiring) return;
       if (frame.type >= 0x50 && frame.type <= 0x5f) {
-        void paymentMux.handleFrame(frame).catch((error: unknown) => this.failSession(peerId, error));
+        void paymentMux.handleFrame(frame).catch((error: unknown) => this.failSession(peerId, error, wiring));
       } else if (frame.type >= 0x80 && frame.type <= 0x8f) {
-        void verificationMux.handleFrame(frame).catch((error: unknown) => this.failSession(peerId, error));
+        void verificationMux.handleFrame(frame).catch((error: unknown) => this.failSession(peerId, error, wiring));
       } else if (frame.type !== MessageType.Ping && frame.type !== MessageType.Pong) {
-        void proxyMux.handleFrame(frame).catch((error: unknown) => this.failSession(peerId, error));
+        void proxyMux.handleFrame(frame).catch((error: unknown) => this.failSession(peerId, error, wiring));
       }
     };
-    const wiring: SessionWiring = { conn, proxyMux, verificationMux };
     conn.onClose = () => {
       if (this.sessions.get(peerId) === wiring) this.dropSession(peerId);
     };
@@ -691,7 +738,8 @@ export class AntseedWebClient {
     this.sessions.delete(peerId);
   }
 
-  private failSession(peerId: PeerId, cause: unknown): void {
+  private failSession(peerId: PeerId, cause: unknown, wiring?: SessionWiring): void {
+    if (wiring && this.sessions.get(peerId) !== wiring) return;
     const error = cause instanceof Error ? cause : new Error(String(cause));
     try {
       this.options.onError?.(error, { sellerPeerId: peerId });
@@ -699,7 +747,9 @@ export class AntseedWebClient {
       // Error observers are diagnostic only and must not create a second
       // unhandled rejection while the failed session is being torn down.
     } finally {
-      this.disconnect(peerId);
+      if (!wiring || this.sessions.get(peerId) === wiring) {
+        this.disconnect(peerId);
+      }
     }
   }
 
@@ -821,154 +871,4 @@ function resolveWallet(options: ClientOptions): BuyerSigner {
 
 function decodeBase64(b64: string): Uint8Array | null {
   return b64.length === 0 || b64.length > 512 * 1024 ? null : base64Bytes(b64);
-}
-
-function modelHasUnfaithfulPrice(model: unknown): boolean {
-  if (!model || typeof model !== 'object') return false;
-  const components = (model as { components?: unknown }).components;
-  if (!Array.isArray(components)) return false;
-  for (const component of components) {
-    if (!component || typeof component !== 'object') continue;
-    const priceUsd = (component as { priceUsd?: unknown }).priceUsd;
-    if (
-      typeof priceUsd === 'number'
-      && Number.isFinite(priceUsd)
-      && priceUsd !== announcedPrice(priceUsd)
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
- * Strips any unit-billed service/protocol whose JSON decimal price loses precision
- * under float32 wire signing, so browser buyers never compute a mismatched payment
- * plan against the seller and never trust unauthenticated JSON decimal digits.
- * Returns null if every provider on the announcement becomes empty after stripping.
- */
-function stripUnfaithfulUnitBilling(
-  verified: PeerMetadata,
-  rawJson?: PeerMetadata,
-): PeerMetadata | null {
-  const rawProviders = Array.isArray(rawJson?.providers) ? rawJson.providers : [];
-  if (rawProviders.length === 0) return verified;
-
-  let changed = false;
-  const sanitizedProviders: ProviderAnnouncement[] = [];
-
-  for (let i = 0; i < verified.providers.length; i += 1) {
-    const provider = verified.providers[i]!;
-    const rawProvider = rawProviders[i]?.provider === provider.provider
-      ? rawProviders[i]
-      : rawProviders.find((candidate) => candidate?.provider === provider.provider);
-    const rawModels = rawProvider?.serviceUnitBillingModels;
-    const verifiedModels = provider.serviceUnitBillingModels;
-    if (!rawModels || !verifiedModels) {
-      sanitizedProviders.push(provider);
-      continue;
-    }
-
-    const blockedByService = new Map<string, Set<ServiceApiProtocol>>();
-    for (const [service, protocolModels] of Object.entries(rawModels)) {
-      if (!protocolModels || typeof protocolModels !== 'object') continue;
-      for (const [protocol, model] of Object.entries(protocolModels)) {
-        if (modelHasUnfaithfulPrice(model)) {
-          let blocked = blockedByService.get(service);
-          if (!blocked) {
-            blocked = new Set<ServiceApiProtocol>();
-            blockedByService.set(service, blocked);
-          }
-          blocked.add(protocol as ServiceApiProtocol);
-        }
-      }
-    }
-
-    if (blockedByService.size === 0) {
-      sanitizedProviders.push(provider);
-      continue;
-    }
-
-    changed = true;
-    const nextModels: NonNullable<ProviderAnnouncement['serviceUnitBillingModels']> = {};
-    const nextProtocols: NonNullable<ProviderAnnouncement['serviceApiProtocols']> = provider.serviceApiProtocols
-      ? { ...provider.serviceApiProtocols }
-      : {};
-    const removedServices = new Set<string>();
-
-    for (const [service, protocolModels] of Object.entries(verifiedModels)) {
-      const blocked = blockedByService.get(service);
-      if (!blocked) {
-        nextModels[service] = protocolModels;
-        continue;
-      }
-      const remainingModels: Partial<Record<ServiceApiProtocol, NonNullable<typeof protocolModels>[ServiceApiProtocol]>> = {};
-      for (const [protocol, model] of Object.entries(protocolModels)) {
-        if (!blocked.has(protocol as ServiceApiProtocol)) {
-          remainingModels[protocol as ServiceApiProtocol] = model;
-        }
-      }
-      if (Object.keys(remainingModels).length > 0) {
-        nextModels[service] = remainingModels;
-      }
-
-      if (nextProtocols[service]) {
-        const filtered = nextProtocols[service]!.filter((p) => !blocked.has(p));
-        if (filtered.length > 0) {
-          nextProtocols[service] = filtered;
-        } else {
-          delete nextProtocols[service];
-          removedServices.add(service);
-        }
-      } else if (Object.keys(remainingModels).length === 0) {
-        removedServices.add(service);
-      }
-    }
-
-    const hadExplicitServices = provider.services.length > 0;
-    const nextServices = removedServices.size > 0
-      ? provider.services.filter((s) => !removedServices.has(s))
-      : provider.services;
-    if (hadExplicitServices && nextServices.length === 0) {
-      continue;
-    }
-
-    const omitRemoved = <T>(map: Record<string, T> | undefined): Record<string, T> | undefined => {
-      if (!map || removedServices.size === 0) return map;
-      const entries = Object.entries(map).filter(([service]) => !removedServices.has(service));
-      return entries.length > 0 ? Object.fromEntries(entries) : undefined;
-    };
-
-    const nextProvider: ProviderAnnouncement = {
-      ...provider,
-      services: nextServices,
-    };
-    if (Object.keys(nextModels).length > 0) nextProvider.serviceUnitBillingModels = nextModels;
-    else delete nextProvider.serviceUnitBillingModels;
-    if (provider.serviceApiProtocols) {
-      if (Object.keys(nextProtocols).length > 0) nextProvider.serviceApiProtocols = nextProtocols;
-      else delete nextProvider.serviceApiProtocols;
-    }
-    const nextPricing = omitRemoved(provider.servicePricing);
-    if (nextPricing) nextProvider.servicePricing = nextPricing;
-    else delete nextProvider.servicePricing;
-    const nextCategories = omitRemoved(provider.serviceCategories);
-    if (nextCategories) nextProvider.serviceCategories = nextCategories;
-    else delete nextProvider.serviceCategories;
-    const nextCaps = omitRemoved(provider.serviceCapabilities);
-    if (nextCaps) nextProvider.serviceCapabilities = nextCaps;
-    else delete nextProvider.serviceCapabilities;
-    const nextHealth = omitRemoved(provider.serviceHealth);
-    if (nextHealth) nextProvider.serviceHealth = nextHealth;
-    else delete nextProvider.serviceHealth;
-    const nextPerf = omitRemoved(provider.servicePerformance);
-    if (nextPerf) nextProvider.servicePerformance = nextPerf;
-    else delete nextProvider.servicePerformance;
-
-    sanitizedProviders.push(nextProvider);
-  }
-
-  if (!changed) return verified;
-  if (verified.providers.length > 0 && sanitizedProviders.length === 0) return null;
-  return { ...verified, providers: sanitizedProviders };
 }
