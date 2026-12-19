@@ -265,6 +265,31 @@ describe('ModelRoutingClient', () => {
     ])
   })
 
+  it('leaves inline PDFs and tool-result screenshots out of a converted Messages rank request', async () => {
+    const state = setup()
+    const pdf = 'JVBERi0xLjQK'
+    const screenshot = 'c2NyZWVuc2hvdA=='
+    const body = {
+      model: 'antseed', max_tokens: 1024,
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'Compare these' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBOR' } },
+          { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: pdf } }] },
+        { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'screenshot', input: {} }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: [{ type: 'text', text: 'Captured.' },
+          { type: 'image', source: { type: 'base64', media_type: 'image/png', data: screenshot } }] }] },
+      ],
+    }
+    await state.client.selectRoute({ ...request(), path: '/v1/messages', body: encode(body) }, [peer], state.context)
+    const sent = new TextDecoder().decode(state.sendRequest.mock.calls[0]?.[1].body)
+    expect(sent).not.toContain(pdf)
+    expect(sent).not.toContain(screenshot)
+    expect(JSON.parse(sent).request.messages).toEqual([
+      { role: 'user', content: [{ type: 'text', text: 'Compare these' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,iVBOR' } }] },
+      { role: 'assistant', content: '', tool_calls: [{ id: 'toolu_1', type: 'function', function: { name: 'screenshot', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'toolu_1', content: 'Captured.' },
+    ])
+  })
+
   it('converts a Responses request without adding dispatch-only instructions or tools', async () => {
     const state = setup()
     const body = {

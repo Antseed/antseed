@@ -1,5 +1,7 @@
 import type { SerializedHttpRequest, ServiceApiProtocol } from './types.js';
 import {
+  canonicalAttachmentModalities,
+  keepAcceptedTargetMedia,
   normalizeAnthropicMessagesRequestBody,
   normalizeOpenAIChatRequestBody,
   normalizeOpenAIResponsesRequestBody,
@@ -43,11 +45,17 @@ export interface ServiceApiRequestTransformOptions {
    * stays on the exact system block, tool definition, tool result, or content part the client marked
    * (splitting multi-block text around breakpoints); a marked tool call closes the prefix on preceding
    * assistant text when present and is omitted when no text precedes it, while images, blank text, and
-   * discarded blocks or tools are never marked. Strict upstreams may reject `cache_control` or
-   * content-part arrays on text-only `system`, `assistant`, or `tool` messages; the adapter does not
-   * retry without them.
+   * discarded blocks or tools are never marked, nor are a tool result with media or a message moved after
+   * tool replies. Strict upstreams may reject `cache_control` or content-part arrays on text-only `system`,
+   * `assistant`, or `tool` messages; the adapter does not retry without them.
    */
   chatCacheControl?: boolean;
+  /**
+   * Input modalities the selected target service announces (`'text'`, `'image'`, `'pdf'`). Absent means
+   * unknown and forwards all media; given, a translated request keeps only the tool-result attachments listed
+   * and, without `'pdf'`, drops the PDF of a user turn that holds other content. See the README.
+   */
+  targetInputModalities?: readonly string[];
 }
 
 const CLIENT_STREAM_REQUESTED_HEADER = 'x-antseed-client-stream-requested';
@@ -120,9 +128,10 @@ export function transformRequest(
 
   const render = REQUEST_RENDERERS[options.to];
   if (!render) return null;
-  const requestForRender = streamRequested === normalized.stream
-    ? normalized
-    : { ...normalized, stream: streamRequested };
+  const accepted = keepAcceptedTargetMedia(normalized, options.targetInputModalities);
+  const requestForRender = streamRequested === accepted.stream
+    ? accepted
+    : { ...accepted, stream: streamRequested };
   const transformedBody = render(requestForRender, options);
   const transformedHeaders = headersForTargetProtocol(request.headers, options.to);
   if (options.to === 'openai-responses') {
@@ -160,7 +169,9 @@ function requestsThinking(body: Record<string, unknown>): boolean {
 /**
  * Render a Chat Completions, Anthropic Messages or Responses request body as a plain
  * OpenAI Chat Completions body, using the same normalizers and message grouping as
- * `transformRequest`. Returns null for unsupported protocols.
+ * `transformRequest`. A Messages or Responses body leaves out tool-result attachments and
+ * inline PDFs; ordinary user images stay, and a Chat Completions body is copied as it is.
+ * Returns null for unsupported protocols.
  */
 export function renderRequestBodyAsOpenAIChat(
   from: ServiceApiProtocol,
@@ -169,9 +180,24 @@ export function renderRequestBodyAsOpenAIChat(
   if (from === 'openai-chat-completions') return structuredClone(body);
   const normalize = REQUEST_NORMALIZERS[from];
   if (!normalize) return null;
-  return renderCanonicalRequestToOpenAIChatBody(normalize(body), {
+  const plain = keepAcceptedTargetMedia(normalize(body), ['text']);
+  // Plain rendering (used by IRP ranking) omits standalone PDFs too, matching pre-PDF ranking payloads.
+  const input = plain.input.filter((item) => item.type !== 'message' || !item.content.some((part) => part.type === 'pdf'));
+  return renderCanonicalRequestToOpenAIChatBody({ ...plain, input }, {
     groupAssistantToolCallsWithPreviousMessage: groupsAssistantToolCalls(from),
   });
+}
+
+/**
+ * The attachment modalities (`'image'`, `'pdf'`) a translated request loses toward a service that does not
+ * announce them: tool-result images and PDFs, and the PDF of a user turn that holds other content.
+ */
+export function requestAttachmentModalities(
+  from: ServiceApiProtocol,
+  body: Record<string, unknown>,
+): readonly ('image' | 'pdf')[] {
+  const normalize = REQUEST_NORMALIZERS[from];
+  return normalize ? canonicalAttachmentModalities(normalize(body)) : [];
 }
 
 /**

@@ -495,6 +495,7 @@ export {
   SellerHealthBook,
   orderAdaptiveRoutes,
   scoreAdaptiveRoute,
+  networkSpeed,
   successProbability,
   adaptiveFirstTokenTimeoutMs,
   sellerHealthKey,

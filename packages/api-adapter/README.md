@@ -168,12 +168,16 @@ selectTargetProtocolForRequest(requestProtocol, supportedProtocols): TargetProto
 ### Requests
 
 ```ts
-transformRequest(request, { from, to, streamRequested, chatCacheControl }): ServiceApiRequestTransformResult | null
+transformRequest(request, { from, to, streamRequested, chatCacheControl, targetInputModalities }): ServiceApiRequestTransformResult | null
 ```
 
 `from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`.
 
-`chatCacheControl` is off by default. When set to `true` for an `openai-chat-completions` target, it keeps the Anthropic-style `cache_control: { type: 'ephemeral' }` breakpoints the client declared (including request-level `cache_control` and validated `ttl` of `'5m'` or `'1h'`; any other `ttl` value is omitted) on the exact system blocks, message content parts, tool results, and tool definitions without synthesizing new ones. A marked tool call with no text beside it is not carried (Chat Completions has no place for it). Strict OpenAI-compatible upstreams may reject `cache_control` or content-part arrays on text-only `system`, `assistant`, or `tool` messages, and the adapter does not retry without them.
+`targetInputModalities` lists the input modalities the target service announces (`'text'`, `'image'`, `'pdf'`). Absent means unknown and forwards all media; `[]` accepts none. When given, a translated request keeps only the tool-result attachments listed, and without `'pdf'` drops the inline PDF of a user turn that also holds other content. Ordinary user images are never filtered, and a PDF-only user turn is still sent so the upstream answers with its own error. Native requests are never filtered.
+
+Chat Completions tool messages take text only, so a tool result's images and PDFs follow the tool replies in one user message, each introduced by an adapter-written label (`Media from tool result 2:`) that numbers the result within its batch; call IDs and tool names never go into that text. Chat Completions and Messages need tool results right after their calls, so content sent between a call and its result is moved after the results, except assistant text sent before the first result, which stays with its call. Chat Completions assistant messages take text only, so their media are left out.
+
+`chatCacheControl` is off by default. When set to `true` for an `openai-chat-completions` target, it keeps the Anthropic-style `cache_control: { type: 'ephemeral' }` breakpoints the client declared (including request-level `cache_control` and validated `ttl` of `'5m'` or `'1h'`; any other `ttl` value is omitted) on the exact system blocks, message content parts, tool results, and tool definitions without synthesizing new ones. A marked tool call with no text beside it is not carried (Chat Completions has no place for it), nor is one on a tool result with media or on a message moved after tool replies. Strict OpenAI-compatible upstreams may reject `cache_control` or content-part arrays on text-only `system`, `assistant`, or `tool` messages, and the adapter does not retry without them.
 
 `transformRequest`'s result carries `includeReasoning`: the client asked for the model's reasoning. That is a Responses request whose `include` lists `reasoning.encrypted_content`, a Chat Completions request that names a `reasoning_effort` other than `none`, or a Messages request with `thinking` `enabled` or `adaptive`. Pass it to `transformResponse` and `createStreamingAdapter`; without it, reasoning a seller wrote on its own is left out. With it:
 
@@ -182,6 +186,15 @@ transformRequest(request, { from, to, streamRequested, chatCacheControl }): Serv
 - A Chat Completions client gets it as `reasoning_content`.
 
 When the client sends the item or the `thinking` block back in a request for that same model, ignoring case and a provider prefix, its text goes to the model as `reasoning_content`; for any other model it is dropped. `withoutAdapterReasoningItems(request)` removes these items from a Responses request bound for a Responses seller, and `withoutAdapterThinkingBlocks(request)` removes these `thinking` blocks from a Messages request bound for a Messages seller. Neither changes anything else.
+
+```ts
+requestAttachmentModalities(from, body): readonly ('image' | 'pdf')[]
+renderRequestBodyAsOpenAIChat(from, body): Record<string, unknown> | null
+```
+
+`requestAttachmentModalities` lists the attachments a translated request would lose toward a service that does not announce them: tool-result images and PDFs, and the PDF of a user turn that holds other content. The buyer proxy's automatic routing prefers eligible routes that keep them.
+
+`renderRequestBodyAsOpenAIChat` renders a request as a plain Chat Completions body (IRP ranking sends it). It leaves out tool-result attachments and inline PDFs, keeps ordinary user images, and copies a Chat Completions body as it is.
 
 ### Responses
 

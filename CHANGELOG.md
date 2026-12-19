@@ -94,6 +94,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Gateway: the low-credits alert counts a workspace's credits plus the USDC still in its wallet. Credits are capped at the wallet's credit limit, so after a large top-up the alert fired, and repeated, while most of the funds waited in the wallet to be swept in. Alerts now also report `funds_usd`, and `suggested_topup_usd` counts the wallet.
 
+### Fixed
+
+- API adapter (`@antseed/api-adapter`): translated requests now keep image-only turns, image detail, inline PDFs and tool results holding text, images or PDFs; Chat Completions gets a tool result's media in a user message after the tool replies, labelled by the result's position, never by its call ID or tool name. Content sent between a tool call and its result now follows the results in Chat Completions and Messages, except assistant text sent before the first result, which stays with its call; Chat Completions leaves out assistant media. The buyer proxy (`@antseed/cli`) passes the selected service's announced input modalities, so a translated request drops the tool-result attachments, and the PDFs in user turns that hold other content, that the service does not accept. Automatic routing prefers eligible routes whose service takes those attachments, even at a higher price: among sellers of the same health (ready, failing lately, cooling down or rate limited), and never over an explicit per-model route order. A routing service receives every eligible route, and its returned recommendations are tried in attachment-preserving order. A seller whose offer that takes them is ruled out by a limit stays eligible on its allowed offer, and a buyer without deposits still gets a seller's free offer. A pinned seller is unchanged. Ranking requests converted from Messages or Responses leave out tool-result attachments and inline PDFs; a Chat Completions request keeps its attachments for ranking.
+
 ## 2026-12-12 — CLI 0.1.280, Node 0.2.205, Desktop 0.2.112
 
 ### Packages
