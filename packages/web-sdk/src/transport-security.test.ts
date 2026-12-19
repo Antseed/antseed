@@ -885,17 +885,12 @@ describe('web-sdk transport security', () => {
     expect(closedNeverOpen).toBeGreaterThanOrEqual(1);
     expect(sentNeverOpen).toHaveLength(0);
 
-    // Case 2: WebSocket emits open AFTER connectTimeoutMs expires -> late open closes socket and sends no hello.
-    let lateWsInstance: LateOpenWebSocket | null = null;
-    class LateOpenWebSocket implements WebSocketLike {
+    class ControlledWebSocket implements WebSocketLike {
       binaryType = 'arraybuffer';
       readyState = 0;
       closeCount = 0;
       sent: string[] = [];
       private listeners = new Map<string, ((event: any) => void)[]>();
-      constructor() {
-        lateWsInstance = this;
-      }
       addEventListener(type: string, listener: (event: any) => void): void {
         const list = this.listeners.get(type) ?? [];
         list.push(listener);
@@ -911,14 +906,27 @@ describe('web-sdk transport security', () => {
       }
       close(): void {
         this.closeCount += 1;
-        if (this.readyState === 1) {
-          this.readyState = 3;
-        }
+        this.readyState = 3;
       }
-      emitLateOpen(): void {
+      emitOpen(): void {
         this.readyState = 1;
         for (const listener of [...(this.listeners.get('open') ?? [])]) {
           listener({});
+        }
+      }
+    }
+
+    // Case 2: WebSocket emits open AFTER connectTimeoutMs expires -> late open closes socket and sends no hello.
+    let lateWsInstance: LateOpenWebSocket | null = null;
+    class LateOpenWebSocket extends ControlledWebSocket {
+      constructor() {
+        super();
+        lateWsInstance = this;
+      }
+      override close(): void {
+        this.closeCount += 1;
+        if (this.readyState === 1) {
+          this.readyState = 3;
         }
       }
     }
@@ -936,7 +944,7 @@ describe('web-sdk transport security', () => {
     ).rejects.toThrow(/connection timeout/i);
     expect(lateWsInstance).not.toBeNull();
     const closesBeforeLateOpen = lateWsInstance!.closeCount;
-    lateWsInstance!.emitLateOpen();
+    lateWsInstance!.emitOpen();
     await new Promise((r) => setTimeout(r, 10));
     expect(lateWsInstance!.closeCount).toBeGreaterThan(closesBeforeLateOpen);
     expect(lateWsInstance!.readyState).toBe(3);
@@ -944,35 +952,10 @@ describe('web-sdk transport security', () => {
 
     // Case 3: Same-tick open immediately followed by abort: socket resolves and is closed without sending hello.
     let raceWsInstance: RaceOpenWebSocket | null = null;
-    class RaceOpenWebSocket implements WebSocketLike {
-      binaryType = 'arraybuffer';
-      readyState = 0;
-      closeCount = 0;
-      sent: string[] = [];
-      private listeners = new Map<string, ((event: any) => void)[]>();
+    class RaceOpenWebSocket extends ControlledWebSocket {
       constructor() {
+        super();
         raceWsInstance = this;
-      }
-      addEventListener(type: string, listener: (event: any) => void): void {
-        const list = this.listeners.get(type) ?? [];
-        list.push(listener);
-        this.listeners.set(type, list);
-      }
-      removeEventListener(type: string, listener: (event: any) => void): void {
-        const list = this.listeners.get(type);
-        if (!list) return;
-        this.listeners.set(type, list.filter((l) => l !== listener));
-      }
-      send(data: string): void { this.sent.push(data); }
-      close(): void {
-        this.closeCount += 1;
-        this.readyState = 3;
-      }
-      emitOpen(): void {
-        this.readyState = 1;
-        for (const listener of [...(this.listeners.get('open') ?? [])]) {
-          listener({});
-        }
       }
     }
     const controller = new AbortController();
@@ -1574,6 +1557,262 @@ describe('web-sdk transport security', () => {
     expect(conn.isOpen).toBe(true);
     expect(onClose).not.toHaveBeenCalled();
     conn.close();
+  });
+
+  it('preserves seller signed-SDP capability when connect() merges peer extras with different capabilities', async () => {
+    // 1. Seller summary advertises signed SDP (no nested metadata) and peer extras specify a different capability.
+    const unsignedHarness = createSignalingHarness((_offer, sendFromRelay) => {
+      sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: MITM_ANSWER_SDP });
+    });
+    const strictClient = AntseedWebClient.ephemeral({
+      relayUrl: 'http://relay.invalid',
+      wallet: BUYER_WALLET,
+      payment: { rpcUrl: '' },
+      connection: { connectTimeoutMs: 2_000, requireSignedSdp: false },
+      env: unsignedHarness.env,
+    });
+
+    await expect(
+      strictClient.connect(
+        {
+          peerId: SELLER_PEER_ID,
+          providers: [],
+          capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
+        },
+        {
+          capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
+        },
+      ),
+    ).rejects.toThrow(/unsigned SDP/i);
+    await strictClient.close();
+
+    // 2. When the seller answers with a signed SDP, the returned session retains the capability union.
+    const signedHarness = createSignalingHarness((_offer, sendFromRelay) => {
+      const auth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
+      sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth });
+    });
+    const unionClient = AntseedWebClient.ephemeral({
+      relayUrl: 'http://relay.invalid',
+      wallet: BUYER_WALLET,
+      payment: { rpcUrl: '' },
+      connection: { connectTimeoutMs: 2_000, requireSignedSdp: false },
+      env: signedHarness.env,
+    });
+
+    const session = await unionClient.connect(
+      {
+        peerId: SELLER_PEER_ID,
+        providers: [],
+        capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
+      },
+      {
+        capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
+      },
+    );
+    expect(session.peer.capabilities).toEqual(
+      expect.arrayContaining([
+        CONNECTION_CAPABILITY_SIGNED_SDP_V1,
+        CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
+      ]),
+    );
+    session.close();
+    await unionClient.close();
+  });
+
+  it('does not pin signed-SDP from unverified discovery claims before buyer-side verification succeeds', async () => {
+    // 1. Legacy seller responds with unsigned SDP; bogus unverified relay claim fails only that attempt.
+    const legacyHarness = createSignalingHarness((_offer, sendFromRelay) => {
+      sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP });
+    });
+    const client = AntseedWebClient.ephemeral({
+      relayUrl: 'http://relay.invalid',
+      wallet: BUYER_WALLET,
+      payment: { rpcUrl: '' },
+      connection: { connectTimeoutMs: 2_000, requireSignedSdp: false },
+      env: legacyHarness.env,
+    });
+
+    await expect(
+      client.connect({
+        peerId: SELLER_PEER_ID,
+        providers: [],
+        capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
+      }),
+    ).rejects.toThrow(/unsigned SDP/i);
+
+    // Subsequent call with corrected metadata (or bare peerId) succeeds without permanent poisoning.
+    const correctedSession = await client.connect({
+      peerId: SELLER_PEER_ID,
+      providers: [],
+      capabilities: [],
+    });
+    expect(correctedSession.peer.peerId).toBe(SELLER_PEER_ID);
+    correctedSession.close();
+
+    const bareSession = await client.connect(SELLER_PEER_ID);
+    expect(bareSession.peer.peerId).toBe(SELLER_PEER_ID);
+    bareSession.close();
+    await client.close();
+
+    // 2. Explicit strict client config remains fail-closed across every attempt.
+    const strictClient = AntseedWebClient.ephemeral({
+      relayUrl: 'http://relay.invalid',
+      wallet: BUYER_WALLET,
+      payment: { rpcUrl: '' },
+      connection: { connectTimeoutMs: 2_000, requireSignedSdp: true },
+      env: legacyHarness.env,
+    });
+    await expect(strictClient.connect(SELLER_PEER_ID)).rejects.toThrow(/unsigned SDP/i);
+    await expect(strictClient.connect(SELLER_PEER_ID)).rejects.toThrow(/unsigned SDP/i);
+    await strictClient.close();
+
+    // 3. Once buyer-side verification DOES succeed, the peer IS pinned against unsigned downgrades.
+    let verifiedAttempt = 0;
+    const pinningHarness = createSignalingHarness((_offer, sendFromRelay) => {
+      verifiedAttempt += 1;
+      if (verifiedAttempt === 1) {
+        const auth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
+        sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth });
+      } else {
+        sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: MITM_ANSWER_SDP });
+      }
+    });
+    const pinningClient = AntseedWebClient.ephemeral({
+      relayUrl: 'http://relay.invalid',
+      wallet: BUYER_WALLET,
+      payment: { rpcUrl: '' },
+      connection: { connectTimeoutMs: 2_000, requireSignedSdp: false },
+      env: pinningHarness.env,
+    });
+    const verifiedSession = await pinningClient.connect({
+      peerId: SELLER_PEER_ID,
+      providers: [],
+      capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
+    });
+    verifiedSession.close();
+    await expect(pinningClient.connect(SELLER_PEER_ID)).rejects.toThrow(/unsigned SDP/i);
+    await pinningClient.close();
+  });
+
+  it('cancels pending signed-SDP replacements on SellerSession.close(), disconnect(), and closeAll()', async () => {
+    // 1. SellerSession.close() cancels a pending signed replacement so a late answer cannot publish it.
+    let attempt1 = 0;
+    let pendingRelay1: RelayResponder | null = null;
+    const harness1 = createSignalingHarness((_offer, sendFromRelay, relay) => {
+      attempt1 += 1;
+      if (attempt1 === 1) {
+        sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP });
+      } else if (attempt1 === 2) {
+        pendingRelay1 = relay;
+      } else {
+        const auth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
+        sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth });
+      }
+    });
+    const client1 = AntseedWebClient.ephemeral({
+      relayUrl: 'http://relay.invalid',
+      wallet: BUYER_WALLET,
+      payment: { rpcUrl: '' },
+      connection: { connectTimeoutMs: 2_000, requireSignedSdp: false },
+      env: harness1.env,
+    });
+
+    const legacySession1 = await client1.connect(SELLER_PEER_ID);
+    const upgradePromise1 = client1.connect({
+      peerId: SELLER_PEER_ID,
+      providers: [],
+      capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
+    });
+    await waitForCondition(() => pendingRelay1 !== null);
+
+    legacySession1.close();
+    const lateAuth1 = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
+    pendingRelay1!.send({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth: lateAuth1 });
+
+    await expect(upgradePromise1).rejects.toThrow(/disconnected|aborted/i);
+    // No leaked live session was published from attempt 2; a fresh connect opens attempt 3.
+    const freshAfterSessionClose = await client1.connect(SELLER_PEER_ID);
+    expect(harness1.connectionCount()).toBe(3);
+    freshAfterSessionClose.close();
+    await client1.close();
+
+    // 2. disconnect() rejects a pending attempt even when a fresh connect starts immediately afterward.
+    let attempt2 = 0;
+    let pendingRelay2: RelayResponder | null = null;
+    const harness2 = createSignalingHarness((_offer, sendFromRelay, relay) => {
+      attempt2 += 1;
+      if (attempt2 === 1) {
+        pendingRelay2 = relay;
+      } else {
+        const auth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
+        sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth });
+      }
+    });
+    const client2 = AntseedWebClient.ephemeral({
+      relayUrl: 'http://relay.invalid',
+      wallet: BUYER_WALLET,
+      payment: { rpcUrl: '' },
+      connection: { connectTimeoutMs: 2_000, requireSignedSdp: false },
+      env: harness2.env,
+    });
+
+    const pendingConnect2 = client2.connect({
+      peerId: SELLER_PEER_ID,
+      providers: [],
+      capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
+    });
+    await waitForCondition(() => pendingRelay2 !== null);
+
+    client2.disconnect(SELLER_PEER_ID);
+    const replacementAfterDisconnect = client2.connect(SELLER_PEER_ID);
+    const lateAuth2 = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
+    pendingRelay2!.send({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth: lateAuth2 });
+
+    await expect(pendingConnect2).rejects.toThrow(/disconnected|aborted/i);
+    const live2 = await replacementAfterDisconnect;
+    expect(live2.peer.peerId).toBe(SELLER_PEER_ID);
+    expect(harness2.connectionCount()).toBe(2);
+    await client2.close();
+
+    // 3. closeAll() cancels pending signed replacements and leaves no session that can open afterward.
+    let attempt3 = 0;
+    let pendingRelay3: RelayResponder | null = null;
+    const harness3 = createSignalingHarness((_offer, sendFromRelay, relay) => {
+      attempt3 += 1;
+      if (attempt3 === 1) {
+        sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP });
+      } else if (attempt3 === 2) {
+        pendingRelay3 = relay;
+      } else {
+        const auth = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
+        sendFromRelay({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth });
+      }
+    });
+    const client3 = AntseedWebClient.ephemeral({
+      relayUrl: 'http://relay.invalid',
+      wallet: BUYER_WALLET,
+      payment: { rpcUrl: '' },
+      connection: { connectTimeoutMs: 2_000, requireSignedSdp: false },
+      env: harness3.env,
+    });
+
+    await client3.connect(SELLER_PEER_ID);
+    const upgradePromise3 = client3.connect({
+      peerId: SELLER_PEER_ID,
+      providers: [],
+      capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
+    });
+    await waitForCondition(() => pendingRelay3 !== null);
+
+    client3.closeAll();
+    const lateAuth3 = nodeBuildSdpAuthEnvelope(SELLER_PEER_ID, SELLER_WALLET, 'answer', ANSWER_SDP);
+    pendingRelay3!.send({ type: 'sdp', descriptionType: 'answer', sdp: ANSWER_SDP, auth: lateAuth3 });
+
+    await expect(upgradePromise3).rejects.toThrow(/disconnected|aborted/i);
+    const freshAfterCloseAll = await client3.connect(SELLER_PEER_ID);
+    expect(harness3.connectionCount()).toBe(3);
+    freshAfterCloseAll.close();
+    await client3.close();
   });
 });
 

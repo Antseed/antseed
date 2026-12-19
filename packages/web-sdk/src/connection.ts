@@ -292,20 +292,7 @@ export class SellerConnection {
         // Transition synchronously, install post-open handlers, and detach signaling/connect
         // handlers only once BOTH the DataChannel is open AND a final SDP answer is installed.
         connectCompleted = true;
-        activeConn.setState(ConnectionState.Open);
-        dc.onopen = null;
-        dc.onmessage = (event) => activeConn.handleMessage(event.data as ArrayBuffer | string);
-        dc.onclose = () => activeConn.fail('datachannel closed');
-        dc.onerror = (event) => activeConn.fail(`datachannel error: ${String((event as ErrorEvent).message ?? event)}`);
-        pc.onicecandidate = null;
-        pc.onconnectionstatechange = () => {
-          if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-            activeConn.fail(`peer connection ${pc.connectionState}`);
-          }
-        };
-        activeSignaling.onMessage = () => {};
-        activeSignaling.onRefused = () => {};
-        activeSignaling.onClose = () => {};
+        activeConn.activateDataChannel();
         rejectConnect = null;
         resolveConnect?.();
       };
@@ -543,6 +530,23 @@ export class SellerConnection {
       this.pc.close();
     } catch { /* already closed */ }
     this.signaling.close();
+  }
+
+  private activateDataChannel(): void {
+    this.setState(ConnectionState.Open);
+    this.dc.onopen = null;
+    this.dc.onmessage = (event) => this.handleMessage(event.data as ArrayBuffer | string);
+    this.dc.onclose = () => this.fail('datachannel closed');
+    this.dc.onerror = (event) => this.fail(`datachannel error: ${String((event as ErrorEvent).message ?? event)}`);
+    this.pc.onicecandidate = null;
+    this.pc.onconnectionstatechange = () => {
+      if (this.pc.connectionState === 'failed' || this.pc.connectionState === 'closed') {
+        this.fail(`peer connection ${this.pc.connectionState}`);
+      }
+    };
+    this.signaling.onMessage = () => {};
+    this.signaling.onRefused = () => {};
+    this.signaling.onClose = () => {};
   }
 
   private fail(reason: string): void {

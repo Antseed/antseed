@@ -4,6 +4,7 @@
  * listener + ProxyMux), including the payment handshake.
  */
 
+import net, { type Server as TcpServer, type Socket as TcpSocket } from 'node:net';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { Wallet, keccak256, verifyTypedData } from 'ethers';
 import { WebSocket } from 'ws';
@@ -18,6 +19,7 @@ import { RelayServer } from '../../../apps/relay/src/server.js';
 import { SellerCache } from '../../../apps/relay/src/seller-cache.js';
 import { AntseedWebClient, type SellerSession } from './client.js';
 import {
+  CONNECTION_CAPABILITY_SIGNED_SDP_V1,
   MessageType,
   decodeSpendingAuth,
   encodeAuthAck,
@@ -289,6 +291,208 @@ describe('web-sdk ↔ unmodified seller stack', () => {
     expect(response.statusCode).toBe(200);
     expect(JSON.parse(new TextDecoder().decode(response.body)).received).toBe(body.length);
     expect(sellerState.uploadedBodies).toEqual([body.length]);
+  }, 30_000);
+
+  it('survives a delayed aborted legacy hello arriving over the relay bridge after a strict replacement hello', async () => {
+    const localSellerWallet = Wallet.createRandom();
+    const localBuyerWallet = Wallet.createRandom();
+    const localSellerPeerId = localSellerWallet.address.slice(2).toLowerCase();
+
+    const localManager = await ConnectionManager.init({ iceServers: [] });
+    localManager.setLocalIdentity({ peerId: toPeerId(localSellerPeerId), wallet: localSellerWallet as any });
+    localManager.on('connection', (conn: any) => {
+      const decoder = new NodeFrameDecoder();
+      const mux = new ProxyMux(conn);
+      mux.onProxyRequest((request: any) => {
+        mux.sendProxyResponse({
+          requestId: request.requestId,
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: new TextEncoder().encode(JSON.stringify({ ok: true, path: request.path })),
+        });
+      });
+      conn.on('message', (bytes: Uint8Array) => {
+        for (const frame of decoder.feed(bytes)) {
+          if (frame.type === 0x10) {
+            conn.send(nodeEncodeFrame({ type: 0x11, messageId: frame.messageId, payload: frame.payload }));
+          } else {
+            void mux.handleFrame(frame);
+          }
+        }
+      });
+    });
+    await localManager.startListening({ peerId: toPeerId(localSellerPeerId), port: 0, host: '127.0.0.1' });
+    const localSellerPort = localManager.getListeningPort()!;
+
+    // TCP proxy between RelayServer and ConnectionManager that holds stream #1's
+    // already-sent legacy hello until stream #2's strict replacement hello has been
+    // accepted by ConnectionManager, then delivers the delayed legacy hello + EOF.
+    const openSockets: TcpSocket[] = [];
+    let bridgeStreamCount = 0;
+    let legacyHelloBuffered!: () => void;
+    const legacyHelloBufferedPromise = new Promise<void>((resolve) => {
+      legacyHelloBuffered = resolve;
+    });
+    let flushDelayedLegacy: (() => void) | null = null;
+
+    const proxy: TcpServer = net.createServer((relaySocket) => {
+      openSockets.push(relaySocket);
+      const streamIndex = ++bridgeStreamCount;
+      const sellerSocket = net.connect({ host: '127.0.0.1', port: localSellerPort });
+      openSockets.push(sellerSocket);
+
+      if (streamIndex === 1) {
+        const held: Buffer[] = [];
+        let relayEnded = false;
+        let flushed = false;
+        let sawLine = false;
+        let raw = '';
+
+        flushDelayedLegacy = () => {
+          if (flushed) return;
+          flushed = true;
+          for (const chunk of held.splice(0)) {
+            if (!sellerSocket.destroyed) sellerSocket.write(chunk);
+          }
+          if (relayEnded && !sellerSocket.destroyed) {
+            sellerSocket.end();
+          }
+        };
+
+        relaySocket.on('data', (chunk) => {
+          if (flushed) {
+            if (!sellerSocket.destroyed) sellerSocket.write(chunk);
+            return;
+          }
+          held.push(chunk);
+          if (!sawLine) {
+            raw += chunk.toString('utf8');
+            if (raw.includes('\n')) {
+              sawLine = true;
+              legacyHelloBuffered();
+            }
+          }
+        });
+        relaySocket.on('end', () => {
+          relayEnded = true;
+          if (flushed && !sellerSocket.destroyed) sellerSocket.end();
+        });
+        relaySocket.on('close', () => {
+          relayEnded = true;
+          if (flushed && !sellerSocket.destroyed) sellerSocket.destroy();
+        });
+        sellerSocket.on('data', (chunk) => {
+          if (!relaySocket.destroyed) relaySocket.write(chunk);
+        });
+        relaySocket.on('error', () => {});
+        sellerSocket.on('error', () => {});
+        return;
+      }
+
+      // Stream #2 (strict replacement): forward strict hello first, flush the delayed
+      // aborted legacy stream behind it, then release the rest of stream #2's signaling.
+      let sawStrictHello = false;
+      let releaseStrict = false;
+      let strictBuf = '';
+      const strictHeld: Buffer[] = [];
+      relaySocket.on('data', (chunk) => {
+        if (releaseStrict) {
+          if (!sellerSocket.destroyed) sellerSocket.write(chunk);
+          return;
+        }
+        if (!sawStrictHello) {
+          strictBuf += chunk.toString('utf8');
+          const nl = strictBuf.indexOf('\n');
+          if (nl < 0) return;
+          sawStrictHello = true;
+          sellerSocket.write(strictBuf.slice(0, nl + 1));
+          const rest = strictBuf.slice(nl + 1);
+          if (rest.length > 0) strictHeld.push(Buffer.from(rest, 'utf8'));
+
+          setTimeout(() => {
+            flushDelayedLegacy?.();
+            setTimeout(() => {
+              releaseStrict = true;
+              for (const c of strictHeld.splice(0)) {
+                if (!sellerSocket.destroyed) sellerSocket.write(c);
+              }
+            }, 30);
+          }, 30);
+          return;
+        }
+        strictHeld.push(chunk);
+      });
+      sellerSocket.on('data', (chunk) => {
+        if (!relaySocket.destroyed) relaySocket.write(chunk);
+      });
+      const closeBoth = (): void => {
+        relaySocket.destroy();
+        sellerSocket.destroy();
+      };
+      relaySocket.on('close', closeBoth);
+      sellerSocket.on('close', closeBoth);
+      relaySocket.on('error', closeBoth);
+      sellerSocket.on('error', closeBoth);
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    const proxyAddr = proxy.address();
+    if (!proxyAddr || typeof proxyAddr === 'string') throw new Error('proxy failed to bind');
+
+    const localCache = new SellerCache({
+      dht: false,
+      pollIntervalMs: 60_000,
+      staticSellers: [{ peerId: localSellerPeerId, host: '127.0.0.1', port: proxyAddr.port }],
+    });
+    const localRelay = new RelayServer(localCache, {
+      port: 0,
+      maxBridgesPerIp: 8,
+      tcpConnectTimeoutMs: 5_000,
+      idleTimeoutMs: 60_000,
+    });
+    await localRelay.start();
+
+    const localClient = AntseedWebClient.ephemeral({
+      relayUrl: `http://127.0.0.1:${localRelay.address().port}`,
+      privateKey: localBuyerWallet.privateKey,
+      payment: { rpcUrl: '' },
+      connection: { connectTimeoutMs: 10_000, iceServers: [] },
+      env: {
+        RTCPeerConnection: RTCPeerConnection as unknown as typeof globalThis.RTCPeerConnection,
+        WebSocket: WebSocket as any,
+      },
+    });
+
+    try {
+      const legacyPromise = localClient.connect(localSellerPeerId);
+      await legacyHelloBufferedPromise;
+
+      const strictPromise = localClient.connect({
+        peerId: localSellerPeerId,
+        providers: [],
+        capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
+      });
+
+      const [legacySession, strictSession] = await Promise.all([legacyPromise, strictPromise]);
+      expect(legacySession.peer.peerId).toBe(localSellerPeerId);
+      expect(strictSession.peer.peerId).toBe(localSellerPeerId);
+
+      const response = await strictSession.request({
+        path: '/v1/race-check',
+        body: JSON.stringify({ ok: true }),
+      });
+      expect(response.statusCode).toBe(200);
+      expect(JSON.parse(new TextDecoder().decode(response.body))).toEqual({
+        ok: true,
+        path: '/v1/race-check',
+      });
+    } finally {
+      await localClient.close();
+      await localRelay.stop();
+      for (const s of openSockets) s.destroy();
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
+      localManager.closeAll();
+      await localManager.stopListening();
+    }
   }, 30_000);
 });
 

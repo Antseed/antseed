@@ -32,7 +32,6 @@ export class SignalingSocket {
   private ws: WebSocketLike;
   private buffer = '';
   private decoder = new TextDecoder();
-  private closeNotified = false;
   private closedReason: string | null = null;
 
   onMessage: (msg: SignalingMessage) => void = () => {};
@@ -44,7 +43,7 @@ export class SignalingSocket {
   }
 
   get isClosed(): boolean {
-    return this.closeNotified || this.ws.readyState >= 2;
+    return this.closedReason !== null || this.ws.readyState >= 2;
   }
 
   get closeReason(): string | null {
@@ -83,7 +82,7 @@ export class SignalingSocket {
           : typeof event?.error?.message === 'string' && event.error.message.length > 0
             ? event.error.message
             : 'signaling socket error';
-      socket.failAndClose(detail);
+      socket.notifyClose(detail, true);
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -164,26 +163,18 @@ export class SignalingSocket {
     }
   }
 
-  private notifyClose(reason: string): void {
-    if (this.closeNotified) return;
-    this.closeNotified = true;
-    this.closedReason = reason;
-    this.onClose(reason);
-  }
-
-  private failAndClose(reason: string): void {
-    if (this.closeNotified) {
-      this.close();
+  private notifyClose(reason: string, closeSocket = false): void {
+    if (this.closedReason !== null) {
+      if (closeSocket) this.close();
       return;
     }
-    this.closeNotified = true;
     this.closedReason = reason;
-    this.close();
+    if (closeSocket) this.close();
     this.onClose(reason);
   }
 
   private handleData(data: unknown): void {
-    if (this.closeNotified) return;
+    if (this.closedReason !== null) return;
     if (typeof data === 'string') {
       this.buffer += data;
     } else if (data instanceof ArrayBuffer) {
@@ -199,12 +190,12 @@ export class SignalingSocket {
     }
 
     if (this.buffer.length > MAX_LINE_BUFFER) {
-      this.failAndClose('signaling buffer overflow');
+      this.notifyClose('signaling buffer overflow', true);
       return;
     }
 
     let newline: number;
-    while (!this.closeNotified && (newline = this.buffer.indexOf('\n')) >= 0) {
+    while (this.closedReason === null && (newline = this.buffer.indexOf('\n')) >= 0) {
       const line = this.buffer.slice(0, newline).trim();
       this.buffer = this.buffer.slice(newline + 1);
       if (!line) continue;
@@ -212,11 +203,11 @@ export class SignalingSocket {
       try {
         parsed = JSON.parse(line);
       } catch {
-        this.failAndClose('malformed signaling line');
+        this.notifyClose('malformed signaling line', true);
         return;
       }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        this.failAndClose('malformed signaling line');
+        this.notifyClose('malformed signaling line', true);
         return;
       }
       if ((parsed as { type?: unknown }).type === 'refused') {
@@ -225,7 +216,7 @@ export class SignalingSocket {
           ? rawReason.slice(0, MAX_REFUSAL_REASON_LEN)
           : 'seller refused connection';
         this.onRefused(reason);
-        this.failAndClose(reason);
+        this.notifyClose(reason, true);
         return;
       }
       this.onMessage(parsed as SignalingMessage);

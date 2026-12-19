@@ -19,6 +19,7 @@ import {
 } from "../types/protocol.js";
 import { type IceConfig, getDefaultIceConfig } from "./ice-config.js";
 import type { Wallet } from "ethers";
+import type { HelloMessage, RtcSignal } from "@antseed/protocol/connection-auth";
 import {
   type ConnectionAuthEnvelope,
   type TcpEncAckMessage,
@@ -143,25 +144,9 @@ type InitialWireMessage =
       /** transport.tcp-enc.v1 offer; absent on legacy peers. */
       enc?: TcpEncOffer;
     }
-  | {
-      type: "hello";
-      auth: ConnectionAuthEnvelope;
-      capabilities?: string[];
-    };
+  | HelloMessage;
 
-type SignalingMessage =
-  | {
-      type: "sdp";
-      sdp: string;
-      descriptionType: NativeDescriptionType;
-      /** transport.signed-sdp.v1 envelope; absent on legacy peers. */
-      auth?: ConnectionAuthEnvelope;
-    }
-  | {
-      type: "candidate";
-      candidate: string;
-      mid: string;
-    };
+type SignalingMessage = RtcSignal<NativeDescriptionType>;
 
 const DATA_CHANNEL_LABEL = "antseed-data";
 const LINE_SEPARATOR = "\n";
@@ -256,6 +241,14 @@ export class PeerConnection extends EventEmitter {
   }
 
   attachDataChannel(channel: NativeDataChannel): void {
+    if (this._state === ConnectionState.Closed || this._state === ConnectionState.Failed) {
+      try {
+        channel.close();
+      } catch {
+        // best effort close
+      }
+      return;
+    }
     this._dataChannel = channel;
 
     channel.onOpen(() => {
@@ -280,6 +273,13 @@ export class PeerConnection extends EventEmitter {
       this._receivedBytes += payload.length;
       this.emit("message", payload);
     });
+
+    // Responder-side channels in libdatachannel are often already open inside rtc.onDataChannel;
+    // transition synchronously so upper layers attach message handlers before the first frame arrives.
+    if (channel.isOpen() && this._state === ConnectionState.Connecting) {
+      this.clearTimeout();
+      this.setState(ConnectionState.Open);
+    }
   }
 
   /** True for encrypted TCP framing or a (DTLS) data channel; false for legacy plaintext TCP. */
@@ -354,6 +354,7 @@ export class PeerConnection extends EventEmitter {
 
   fail(err: Error): void {
     this._failureReason ??= err;
+    this.clearTimeout();
     if (this._state !== ConnectionState.Failed && this._state !== ConnectionState.Closed) {
       this.setState(ConnectionState.Failed);
     }
@@ -634,12 +635,21 @@ export const DEFAULT_MAX_INBOUND_CONNECTIONS = 2048;
  * however many peers are connected.
  */
 const MAX_PENDING_INBOUND_SOCKETS = 256;
+/** Concurrent unpromoted inbound WebRTC handshakes allowed per peer during reconnect/policy upgrade races. */
+const MAX_PENDING_WEBRTC_INBOUND_PER_PEER = 4;
 /** Metadata requests one IP gets answered per minute by default; discovery fetches far less often. */
 export const DEFAULT_METADATA_REQUESTS_PER_IP_PER_MINUTE = 60;
+
+interface PendingWebRtcInbound {
+  readonly conn: PeerConnection;
+  readonly seq: number;
+}
 
 /** Manages all peer connections and optional inbound listening. */
 export class ConnectionManager extends EventEmitter {
   private _connections = new Map<PeerId, PeerConnection>();
+  private _pendingWebRtcInbound = new Map<PeerId, Set<PendingWebRtcInbound>>();
+  private _inboundWebRtcSeq = 0;
   private _iceConfig: IceConfig;
   private _localPeerId: PeerId | null = null;
   private _localWallet: Wallet | null = null;
@@ -657,7 +667,7 @@ export class ConnectionManager extends EventEmitter {
   private readonly _maxInboundConnections: number;
   private readonly _maxInboundConnectionsPerIp: number;
   private _pendingInboundSockets = new Set<Socket>();
-  private _inboundPeerSockets = new Set<Socket>();
+  private _inboundPeerSockets = new Map<PeerId, Set<Socket>>();
   private readonly _introReplayGuard = new NonceReplayGuard();
   private static _knownEndpoints = new Map<PeerId, PeerEndpoint>();
   private static _detectedTransportMode: TransportMode | null = null;
@@ -769,7 +779,6 @@ export class ConnectionManager extends EventEmitter {
       this._pendingInboundSockets.add(socket);
       socket.once('close', () => {
         this._pendingInboundSockets.delete(socket);
-        this._inboundPeerSockets.delete(socket);
         const count = this._ipConnectionCounts.get(ip) ?? 1;
         if (count <= 1) {
           this._ipConnectionCounts.delete(ip);
@@ -798,6 +807,7 @@ export class ConnectionManager extends EventEmitter {
   }
 
   async stopListening(): Promise<void> {
+    this._closeAllPendingWebRtcInbound();
     if (!this._server) {
       return;
     }
@@ -874,6 +884,7 @@ export class ConnectionManager extends EventEmitter {
 
   /** Close a specific connection. */
   closeConnection(peerId: PeerId): void {
+    this._closePendingWebRtcInbound(peerId);
     const conn = this._connections.get(peerId);
     if (conn) {
       conn.close();
@@ -882,6 +893,7 @@ export class ConnectionManager extends EventEmitter {
 
   /** Close all connections and clean up. */
   closeAll(): void {
+    this._closeAllPendingWebRtcInbound();
     for (const conn of this._connections.values()) {
       conn.close();
     }
@@ -1163,13 +1175,13 @@ export class ConnectionManager extends EventEmitter {
       }
 
       // Peers are counted apart from pending sockets, so a full house of buyers never blocks metadata requests.
-      // A peer that is already connected replaces its old connection when accepted, so it needs no new slot.
-      if (this._inboundPeerSockets.size >= this._maxInboundConnections && !this._hasLiveConnection(verified.peerId)) {
+      // A peer that is already connected or handshaking shares its single slot while replacing its connection.
+      if (!this._hasInboundPeer(verified.peerId) && this._inboundPeerCount() >= this._maxInboundConnections) {
         socket.end(JSON.stringify({ type: "refused", reason: INBOUND_AT_CAPACITY_MESSAGE }) + LINE_SEPARATOR);
         return;
       }
       this._pendingInboundSockets.delete(socket);
-      this._inboundPeerSockets.add(socket);
+      this._addInboundPeerSocket(verified.peerId, socket);
 
       const remoteCapabilities = normalizeCapabilities(intro.capabilities);
 
@@ -1215,9 +1227,43 @@ export class ConnectionManager extends EventEmitter {
     });
   }
 
-  private _hasLiveConnection(peerId: PeerId): boolean {
+  private _addInboundPeerSocket(peerId: PeerId, socket: Socket): void {
+    if (socket.destroyed) return;
+    let sockets = this._inboundPeerSockets.get(peerId);
+    if (!sockets) {
+      sockets = new Set();
+      this._inboundPeerSockets.set(peerId, sockets);
+    }
+    sockets.add(socket);
+    socket.once("close", () => {
+      sockets.delete(socket);
+      if (sockets.size === 0 && this._inboundPeerSockets.get(peerId) === sockets) {
+        this._inboundPeerSockets.delete(peerId);
+      }
+    });
+  }
+
+  private _hasInboundPeer(peerId: PeerId): boolean {
+    if (this._inboundPeerSockets.has(peerId)) return true;
+    if (this._pendingWebRtcInbound.has(peerId)) return true;
     const existing = this._connections.get(peerId);
-    return existing !== undefined && existing.state !== ConnectionState.Closed && existing.state !== ConnectionState.Failed;
+    return existing !== undefined
+      && !existing.isInitiator
+      && existing.state !== ConnectionState.Closed
+      && existing.state !== ConnectionState.Failed;
+  }
+
+  private _inboundPeerCount(): number {
+    const peers = new Set<PeerId>(this._inboundPeerSockets.keys());
+    for (const peerId of this._pendingWebRtcInbound.keys()) {
+      peers.add(peerId);
+    }
+    for (const [peerId, conn] of this._connections) {
+      if (!conn.isInitiator && conn.state !== ConnectionState.Closed && conn.state !== ConnectionState.Failed) {
+        peers.add(peerId);
+      }
+    }
+    return peers.size;
   }
 
   private _serveHttpMetadata(socket: Socket, requestLine: string, refused: boolean, initialData: Buffer): void {
@@ -1359,6 +1405,7 @@ export class ConnectionManager extends EventEmitter {
     remoteCapabilities: string[],
     crypto?: TransportCrypto,
   ): void {
+    this._closePendingWebRtcInbound(remotePeerId);
     const existing = this._connections.get(remotePeerId);
     if (existing && existing.state !== ConnectionState.Closed && existing.state !== ConnectionState.Failed) {
       // Replace stale/ghost connections from the same peer instead of rejecting
@@ -1386,20 +1433,36 @@ export class ConnectionManager extends EventEmitter {
     initialSignalingBuffer: string,
     remoteCapabilities: string[],
   ): void {
-    const existing = this._connections.get(remotePeerId);
-    if (existing && existing.state !== ConnectionState.Closed && existing.state !== ConnectionState.Failed) {
-      // Replace stale/ghost connections from the same peer instead of rejecting
-      // fresh reconnect attempts, which can leave buyers stuck on dead links.
-      existing.close();
+    const pendingForPeer = this._pendingWebRtcInbound.get(remotePeerId);
+    if (pendingForPeer && pendingForPeer.size >= MAX_PENDING_WEBRTC_INBOUND_PER_PEER) {
+      socket.end(JSON.stringify({ type: "refused", reason: INBOUND_AT_CAPACITY_MESSAGE }) + LINE_SEPARATOR);
+      return;
     }
 
+    // Keep any incumbent connection (or concurrent replacement) alive until this
+    // WebRTC handshake verifies SDP and opens its DataChannel, so a delayed
+    // aborted hello can never tear down a live or newer strict handshake.
     const conn = new PeerConnection({
       remotePeerId,
       isInitiator: false,
     });
     conn.setRemoteCapabilities(remoteCapabilities);
     conn.attachSignalingSocket(socket);
-    this._registerConnection(remotePeerId, conn);
+    const pendingEntry: PendingWebRtcInbound = { conn, seq: ++this._inboundWebRtcSeq };
+    this._addPendingWebRtcInbound(remotePeerId, pendingEntry);
+
+    const onPendingStateChange = (state: ConnectionState): void => {
+      if (state === ConnectionState.Open) {
+        conn.off("stateChange", onPendingStateChange);
+        this._removePendingWebRtcInbound(remotePeerId, pendingEntry);
+        this._promoteWebRtcInbound(remotePeerId, pendingEntry);
+      } else if (state === ConnectionState.Closed || state === ConnectionState.Failed) {
+        conn.off("stateChange", onPendingStateChange);
+        this._removePendingWebRtcInbound(remotePeerId, pendingEntry);
+      }
+    };
+    conn.on("stateChange", onPendingStateChange);
+    conn.startTimeout();
 
     let rtc: NativeRtcPeerConnection;
     try {
@@ -1415,9 +1478,14 @@ export class ConnectionManager extends EventEmitter {
     this._attachSignalingParser(
       socket,
       (msg) => {
+        if (conn.state !== ConnectionState.Connecting) return;
         this._applySignalToRtc(rtc, msg, conn);
       },
-      (err) => conn.fail(err),
+      (err) => {
+        if (conn.state === ConnectionState.Connecting) {
+          conn.fail(err);
+        }
+      },
       initialSignalingBuffer,
     );
 
@@ -1428,10 +1496,81 @@ export class ConnectionManager extends EventEmitter {
     });
 
     socket.on("error", (err: Error) => {
-      conn.fail(err);
+      if (conn.state === ConnectionState.Connecting) {
+        conn.fail(err);
+      }
     });
+  }
 
-    this.emit("connection", conn);
+  private _addPendingWebRtcInbound(peerId: PeerId, entry: PendingWebRtcInbound): void {
+    let pending = this._pendingWebRtcInbound.get(peerId);
+    if (!pending) {
+      pending = new Set();
+      this._pendingWebRtcInbound.set(peerId, pending);
+    }
+    pending.add(entry);
+  }
+
+  private _removePendingWebRtcInbound(peerId: PeerId, entry: PendingWebRtcInbound): void {
+    const pending = this._pendingWebRtcInbound.get(peerId);
+    if (!pending) return;
+    pending.delete(entry);
+    if (pending.size === 0) {
+      this._pendingWebRtcInbound.delete(peerId);
+    }
+  }
+
+  private _promoteWebRtcInbound(remotePeerId: PeerId, promoted: PendingWebRtcInbound): void {
+    const existing = this._connections.get(remotePeerId);
+    const pendingSet = this._pendingWebRtcInbound.get(remotePeerId);
+    const supersededPending: PeerConnection[] = [];
+    if (pendingSet) {
+      for (const candidate of [...pendingSet]) {
+        if (candidate.seq < promoted.seq) {
+          pendingSet.delete(candidate);
+          supersededPending.push(candidate.conn);
+        }
+      }
+      if (pendingSet.size === 0) {
+        this._pendingWebRtcInbound.delete(remotePeerId);
+      }
+    }
+
+    if (
+      existing
+      && existing !== promoted.conn
+      && existing.state !== ConnectionState.Closed
+      && existing.state !== ConnectionState.Failed
+    ) {
+      // Tear down the incumbent right before promoting the open replacement so
+      // AntseedNode releases the old muxes/keepalive and state listeners see Closed -> Open.
+      existing.close();
+    }
+
+    this._registerConnection(remotePeerId, promoted.conn);
+    this.emit("connectionStateChange", remotePeerId, ConnectionState.Open);
+    this.emit("connection", promoted.conn);
+
+    for (const stale of supersededPending) {
+      if (stale.state !== ConnectionState.Closed && stale.state !== ConnectionState.Failed) {
+        stale.close();
+      }
+    }
+  }
+
+  private _closePendingWebRtcInbound(peerId: PeerId): void {
+    const pending = this._pendingWebRtcInbound.get(peerId);
+    if (!pending) return;
+    this._pendingWebRtcInbound.delete(peerId);
+    for (const entry of [...pending]) {
+      entry.conn.close();
+    }
+  }
+
+  private _closeAllPendingWebRtcInbound(): void {
+    for (const peerId of [...this._pendingWebRtcInbound.keys()]) {
+      this._closePendingWebRtcInbound(peerId);
+    }
   }
 
   private _wireRtcPeer(
@@ -1441,6 +1580,9 @@ export class ConnectionManager extends EventEmitter {
     isInitiator: boolean,
   ): void {
     rtc.onLocalDescription((sdp: string, descriptionType: string) => {
+      if (conn.state !== ConnectionState.Connecting || signalingSocket.destroyed || !signalingSocket.writable) {
+        return;
+      }
       const normalizedType = this._normalizeDescriptionType(descriptionType);
       // Signing the SDP binds its DTLS fingerprint to our identity.
       const auth = this._localPeerId && this._localWallet
@@ -1455,6 +1597,9 @@ export class ConnectionManager extends EventEmitter {
     });
 
     rtc.onLocalCandidate((candidate: string, mid: string) => {
+      if (conn.state !== ConnectionState.Connecting || signalingSocket.destroyed || !signalingSocket.writable) {
+        return;
+      }
       this._sendLine(signalingSocket, {
         type: "candidate",
         candidate,
@@ -1596,13 +1741,14 @@ export class ConnectionManager extends EventEmitter {
     this._connections.set(peerId, conn);
 
     conn.on("stateChange", (state: ConnectionState) => {
+      // Only active mappings emit state changes or clear the slot; superseded
+      // connections closing later must never emit stale Closed events over a replacement.
+      if (this._connections.get(peerId) !== conn) {
+        return;
+      }
       this.emit("connectionStateChange", peerId, state);
       if (state === ConnectionState.Closed || state === ConnectionState.Failed) {
-        // Only delete if this exact instance is still the active mapping.
-        // A newer replacement connection may already exist for the same peer.
-        if (this._connections.get(peerId) === conn) {
-          this._connections.delete(peerId);
-        }
+        this._connections.delete(peerId);
       }
     });
 

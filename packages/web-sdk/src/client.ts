@@ -15,6 +15,7 @@ import {
   CHANNEL_STATUS,
   ChannelsClient,
   DepositsClient,
+  PaymentMux,
   ProxyMux,
   SellerAddressResolver,
   VerificationMux,
@@ -23,7 +24,6 @@ import {
   type BuyerIdentity,
   type BuyerPeerView,
   type BuyerSigner,
-  type PaymentMux,
   type StoredChannel,
 } from '@antseed/buyer-core';
 import {
@@ -46,6 +46,7 @@ import {
 } from './connection.js';
 import { IndexedDbChannelStore, MemoryChannelStore } from './channel-store.js';
 import { SdpNonceReplayGuard, signerFromPrivateKey } from './identity.js';
+import { abortSignalError } from './signaling.js';
 import { BuyerTabLock, type WebLockManagerLike } from './tab-lock.js';
 
 export interface SellerSummary extends BuyerPeerView {
@@ -149,11 +150,17 @@ interface SessionWiring {
   verificationMux: VerificationMux;
 }
 
+interface PendingSessionState {
+  cancelReason: 'superseded' | 'disconnected' | null;
+  supersededBy: PendingSession | null;
+  published: SessionWiring | null;
+}
+
 interface PendingSession {
-  attemptId: symbol;
   promise: Promise<SessionWiring>;
   enforcedSignedSdp: boolean;
   controller: AbortController;
+  state: PendingSessionState;
 }
 
 export class AntseedWebClient {
@@ -379,8 +386,17 @@ export class AntseedWebClient {
     const sellerView = typeof seller === 'string'
       ? {}
       : seller as unknown as Partial<BuyerPeerView>;
-    const peerView: BuyerPeerView = { ...sellerView, ...peer, peerId };
-    await this.requireSession(peerId, peerCapabilitiesOf(peerView));
+    const mergedCapabilities = mergeSellerCapabilities(
+      peerCapabilitiesOf(sellerView),
+      peerCapabilitiesOf(peer),
+    );
+    const peerView: BuyerPeerView = {
+      ...sellerView,
+      ...peer,
+      peerId,
+      ...(mergedCapabilities ? { capabilities: mergedCapabilities } : {}),
+    };
+    await this.requireSession(peerId, mergedCapabilities);
     return new SellerSession(this, peerView);
   }
 
@@ -404,9 +420,6 @@ export class AntseedWebClient {
   /** @internal */
   async requireSession(peerId: PeerId, sellerCapabilities?: string[]): Promise<SessionWiring> {
     this.assertOpen();
-    if (sellerCapabilities?.includes(CONNECTION_CAPABILITY_SIGNED_SDP_V1)) {
-      this.signedSdpPeers.add(peerId);
-    }
     const { effectiveCapabilities, needSignedSdp } = this.effectivePolicyForPeer(peerId, sellerCapabilities);
 
     const existing = this.sessions.get(peerId);
@@ -427,17 +440,27 @@ export class AntseedWebClient {
     // Cancel any superseded legacy handshake BEFORE opening its signed replacement so a
     // delayed legacy hello can never arrive second and cause the seller to drop the signed session.
     if (pending) {
+      pending.state.cancelReason = 'superseded';
       pending.controller.abort(new Error('session superseded by stricter transport policy'));
     }
 
-    const attemptId = Symbol('session-attempt');
     const controller = new AbortController();
-    const opening = this.openSession(peerId, effectiveCapabilities, needSignedSdp, attemptId, controller);
-    this.sessionPromises.set(peerId, { attemptId, promise: opening, enforcedSignedSdp: needSignedSdp, controller });
+    const attemptState: PendingSessionState = { cancelReason: null, supersededBy: null, published: null };
+    const opening = this.openSession(peerId, effectiveCapabilities, needSignedSdp, controller, attemptState);
+    const nextPending: PendingSession = {
+      promise: opening,
+      enforcedSignedSdp: needSignedSdp,
+      controller,
+      state: attemptState,
+    };
+    if (pending) {
+      pending.state.supersededBy = nextPending;
+    }
+    this.sessionPromises.set(peerId, nextPending);
     try {
       return await opening;
     } finally {
-      if (this.sessionPromises.get(peerId)?.attemptId === attemptId) {
+      if (this.sessionPromises.get(peerId)?.controller === controller) {
         this.sessionPromises.delete(peerId);
       }
     }
@@ -447,22 +470,29 @@ export class AntseedWebClient {
     peerId: PeerId,
     sellerCapabilities: string[] | undefined,
     enforcedSignedSdp: boolean,
-    attemptId: symbol,
     controller: AbortController,
+    attemptState: PendingSessionState,
   ): Promise<SessionWiring> {
     const followReplacement = (): Promise<SessionWiring> | null => {
+      if (this.closed || attemptState.cancelReason !== 'superseded') return null;
+      const replacement = attemptState.supersededBy;
+      if (!replacement || replacement.state.cancelReason === 'disconnected') return null;
       const strictRequired = enforcedSignedSdp
         || this.effectivePolicyForPeer(peerId, sellerCapabilities).needSignedSdp;
       const currentPending = this.sessionPromises.get(peerId);
       if (
-        currentPending
-        && currentPending.attemptId !== attemptId
+        currentPending === replacement
         && (!strictRequired || currentPending.enforcedSignedSdp)
       ) {
         return currentPending.promise;
       }
       const live = this.sessions.get(peerId);
-      if (live?.conn.isOpen && (!strictRequired || live.conn.authenticatedSdp)) {
+      if (
+        live
+        && live === replacement.state.published
+        && live.conn.isOpen
+        && (!strictRequired || live.conn.authenticatedSdp)
+      ) {
         return Promise.resolve(live);
       }
       return null;
@@ -493,7 +523,7 @@ export class AntseedWebClient {
     } catch (error) {
       // A superseded legacy handshake is cancelled (or closed by the seller) when a stricter
       // concurrent connect arrives; let the caller follow the replacement instead of failing.
-      if (!this.closed && this.sessionPromises.get(peerId)?.attemptId !== attemptId) {
+      if (!this.closed && attemptState.cancelReason === 'superseded') {
         const replacement = followReplacement();
         if (replacement) return replacement;
       }
@@ -505,12 +535,20 @@ export class AntseedWebClient {
       conn.close();
       throw new Error('AntseedWebClient is closed');
     }
+    if (attemptState.cancelReason === 'disconnected') {
+      conn.close();
+      throw abortSignalError(controller.signal);
+    }
     // Never let a superseded legacy handshake clobber a stricter in-flight or live session.
-    if (this.sessionPromises.get(peerId)?.attemptId !== attemptId) {
+    if (this.sessionPromises.get(peerId)?.controller !== controller) {
       conn.close();
       const replacement = followReplacement();
       if (replacement) return replacement;
       throw new Error('session superseded by stricter transport policy');
+    }
+    if (controller.signal.aborted) {
+      conn.close();
+      throw abortSignalError(controller.signal);
     }
     // Re-evaluate per-peer policy before publishing in case policy upgraded while in flight.
     const { needSignedSdp: currentNeedSignedSdp } = this.effectivePolicyForPeer(peerId, sellerCapabilities);
@@ -520,7 +558,7 @@ export class AntseedWebClient {
       if (replacement) return replacement;
       throw new Error(`Seller ${peerId} requires signed SDP`);
     }
-    // Pin signed-SDP enforcement for this seller once an authenticated answer is verified.
+    // Pin signed-SDP enforcement for this seller only after cryptographic answer verification.
     if (conn.authenticatedSdp) {
       this.signedSdpPeers.add(peerId);
     }
@@ -532,17 +570,18 @@ export class AntseedWebClient {
     this.sessionsByConn.set(conn, wiring);
     conn.onFrame = (frame) => {
       if (this.sessions.get(peerId) !== wiring) return;
-      if (frame.type >= 0x50 && frame.type <= 0x5f) {
-        void paymentMux.handleFrame(frame).catch((error: unknown) => this.failSession(peerId, error, wiring));
-      } else if (frame.type >= 0x80 && frame.type <= 0x8f) {
-        void verificationMux.handleFrame(frame).catch((error: unknown) => this.failSession(peerId, error, wiring));
-      } else if (frame.type !== MessageType.Ping && frame.type !== MessageType.Pong) {
-        void proxyMux.handleFrame(frame).catch((error: unknown) => this.failSession(peerId, error, wiring));
-      }
+      if (frame.type === MessageType.Ping || frame.type === MessageType.Pong) return;
+      const handled = PaymentMux.isPaymentMessage(frame.type)
+        ? paymentMux.handleFrame(frame)
+        : VerificationMux.isVerificationMessage(frame.type)
+          ? verificationMux.handleFrame(frame)
+          : proxyMux.handleFrame(frame);
+      void handled.catch((error: unknown) => this.failSession(peerId, error, wiring));
     };
     conn.onClose = () => {
       if (this.sessions.get(peerId) === wiring) this.dropSession(peerId);
     };
+    attemptState.published = wiring;
     this.sessions.set(peerId, wiring);
     return wiring;
   }
@@ -566,12 +605,16 @@ export class AntseedWebClient {
 
   disconnect(sellerPeerId: string): void {
     const peerId = toPeerId(sellerPeerId.toLowerCase());
+    this.cancelPendingSession(peerId, new Error(`Session disconnected for peer ${peerId}`));
     const session = this.sessions.get(peerId);
     session?.conn.close();
     this.dropSession(peerId);
   }
 
   closeAll(): void {
+    for (const peerId of [...this.sessionPromises.keys()]) {
+      this.cancelPendingSession(peerId, new Error(`Session disconnected for peer ${peerId}`));
+    }
     for (const [peerId, session] of [...this.sessions]) {
       session.conn.close();
       this.dropSession(peerId);
@@ -612,8 +655,8 @@ export class AntseedWebClient {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    for (const pending of this.sessionPromises.values()) {
-      pending.controller.abort(new Error('AntseedWebClient is closed'));
+    for (const peerId of [...this.sessionPromises.keys()]) {
+      this.cancelPendingSession(peerId, new Error('AntseedWebClient is closed'));
     }
     await this.negotiator.drainPendingNeedAuth();
     this.closeAll();
@@ -624,6 +667,14 @@ export class AntseedWebClient {
     } finally {
       await this.tabLock?.release();
     }
+  }
+
+  private cancelPendingSession(peerId: PeerId, error: Error): void {
+    const pending = this.sessionPromises.get(peerId);
+    if (!pending) return;
+    this.sessionPromises.delete(peerId);
+    pending.state.cancelReason = 'disconnected';
+    pending.controller.abort(error);
   }
 
   /** @internal */
