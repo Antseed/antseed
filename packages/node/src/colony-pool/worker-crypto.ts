@@ -28,7 +28,6 @@ export {
   WORKER_UNAVAILABLE_CODE,
   WORKER_REASSIGN_HEADER,
   WORKER_REASSIGN_CODE,
-  WorkerStreamEndHold,
 } from '@antseed/buyer-core/worker-e2e';
 import { isWorkerPayment, type WorkerPayment } from './worker-payment.js';
 export {

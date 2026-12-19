@@ -993,6 +993,7 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
       chunks: [{ data: new Uint8Array(0), done: true }],
       expectedFault: 'buyer-stream-limit',
       expectedBody: null,
+      expectStartCalled: false,
     },
     {
       name: 'exact-start',
@@ -1001,6 +1002,7 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
       chunks: [{ data: new Uint8Array(0), done: true }],
       expectedFault: null,
       expectedBody: Uint8Array.from({ length: 100 }, (_, i) => (i + 1) & 0xff),
+      expectStartCalled: true,
     },
     {
       name: 'exact-start-plus-chunk',
@@ -1009,6 +1011,7 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
       chunks: [{ data: Uint8Array.from({ length: 50 }, (_, i) => (i + 51) & 0xff), done: true }],
       expectedFault: null,
       expectedBody: Uint8Array.from({ length: 100 }, (_, i) => (i + 1) & 0xff),
+      expectStartCalled: true,
     },
     {
       name: 'start-plus-chunk-overflow',
@@ -1017,19 +1020,28 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
       chunks: [{ data: new Uint8Array(40), done: false }, { data: new Uint8Array(1), done: true }],
       expectedFault: 'buyer-stream-limit',
       expectedBody: null,
+      expectStartCalled: true,
     },
-  ])('enforces streamStartResponse.body budget and preserves opening bytes on buffered streams ($name)', async ({ name, statusCode, startBody, chunks, expectedFault, expectedBody }) => {
+  ])('enforces streamStartResponse.body budget and preserves opening bytes on buffered streams ($name)', async ({ name, statusCode, startBody, chunks, expectedFault, expectedBody, expectStartCalled }) => {
     const { handler, cancelProxyRequest, waitUntilRegistered, emitStart, emitChunk } = makeStreamingHarness({
       maxStreamBufferBytes: 100,
     });
     const onStart = vi.fn();
     const req = chatRequest(name);
-    // Passing onResponseStart without onResponseChunk keeps buffered-stream enforcement active.
+    // Passing onResponseStart without onResponseChunk keeps buffered-stream enforcement active
+    // while still notifying start-only callers once an accepted start frame passes validation.
     const pending = handler.sendRequest(chatPeer({ inputUsdPerMillion: 0, outputUsdPerMillion: 0 }), req, {
       onResponseStart: onStart,
     });
     await waitUntilRegistered();
     emitStart(req.requestId, statusCode, { 'content-type': 'text/event-stream' }, startBody);
+    expect(onStart).toHaveBeenCalledTimes(expectStartCalled ? 1 : 0);
+    if (expectStartCalled) {
+      expect(onStart).toHaveBeenCalledWith(
+        expect.objectContaining({ statusCode, body: startBody }),
+        { streaming: true },
+      );
+    }
     for (const part of chunks) {
       await emitChunk({ requestId: req.requestId, data: part.data, done: part.done });
     }
@@ -1042,7 +1054,7 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
       expect(res.body).toEqual(expectedBody);
       expect(cancelProxyRequest).not.toHaveBeenCalled();
     }
-    expect(onStart).not.toHaveBeenCalled();
+    expect(onStart).toHaveBeenCalledTimes(expectStartCalled ? 1 : 0);
   });
 
   it('preserves opening-frame bytes on buffered HTTP >= 400 error streams even when stream callbacks are set', async () => {
@@ -1412,11 +1424,11 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
 
     expect(faultCodeOf(await pending.catch((e: unknown) => e))).toBe('buyer-stream-limit');
     expect(cancelProxyRequest).toHaveBeenCalledWith(req.requestId);
-    expect(adapter.outcome?.()).toBeNull();
+    expect(adapter.outcome()).toBeNull();
     expect(translated).toContain('partial');
     expect(translated).not.toContain('message_stop');
 
-    const failChunks = adapter.failStream!(req.requestId, 'Response exceeded local stream buffer limit', 'buyer_stream_limit');
+    const failChunks = adapter.failStream(req.requestId, 'Response exceeded local stream buffer limit', 'buyer_stream_limit');
     const failText = failChunks.map((c) => decoder.decode(c.data)).join('');
     expect(failText).toContain('event: error');
     expect(failText).toContain('local stream buffer limit');

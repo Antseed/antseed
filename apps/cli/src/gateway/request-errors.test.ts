@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import * as http from 'node:http'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { GatewayAccounting } from './accounting.js'
 import { OtlpExporter, type RequestSpan } from './observability.js'
 import { GatewayServer, parseErrorBody } from './server.js'
+import { StreamResumeStore } from './stream-resume.js'
 import { tempDataDir } from './console-api/test-support.js'
 
 const NO_LIMITS = { daily: null, weekly: null, monthly: null, total: null }
@@ -282,4 +284,165 @@ test('the OTLP exporter keeps sending while a full batch is queued', async () =>
   assert.deepEqual(batches, [100, 100], 'one flush drains every full batch')
   await exporter.stop()
   assert.deepEqual(batches, [100, 100, 50], 'stop sends the rest')
+})
+
+function postStreamThroughGateway(
+  port: number,
+  secret: string,
+  onData?: (chunk: string) => void,
+): Promise<{ statusCode: number; body: string; endedCleanly: boolean; complete: boolean; failed: boolean }> {
+  return new Promise((resolve) => {
+    let settled = false
+    let statusCode = 0
+    let body = ''
+    let endedCleanly = false
+    let complete = false
+    let failed = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      resolve({ statusCode, body, endedCleanly, complete, failed })
+    }
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: '/v1/chat/completions',
+        method: 'POST',
+        headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json', accept: 'text/event-stream' },
+      },
+      (res) => {
+        statusCode = res.statusCode ?? 0
+        res.setEncoding('utf8')
+        res.on('data', (chunk: string) => {
+          body += chunk
+          onData?.(chunk)
+        })
+        res.on('end', () => {
+          endedCleanly = true
+          complete = res.complete
+          finish()
+        })
+        res.on('aborted', () => {
+          failed = true
+          complete = res.complete
+        })
+        res.on('error', () => {
+          failed = true
+          complete = res.complete
+          finish()
+        })
+        res.on('close', () => {
+          complete = res.complete
+          finish()
+        })
+      },
+    )
+    req.on('error', () => {
+      failed = true
+      finish()
+    })
+    req.end('{"model":"open-model","stream":true,"messages":[{"role":"user","content":"hi"}]}')
+  })
+}
+
+test('an interrupted upstream stream aborts the client transfer and is recorded as a failed request', async () => {
+  const { store, cleanup } = tempDataDir()
+  let releaseAbort!: () => void
+  const abortGate = new Promise<void>((resolve) => { releaseAbort = resolve })
+  const buyer = await fakeBuyer((res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'x-antseed-request-id': 'buyer-req-cut' })
+    res.write('data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"partial"}}]}\n\n')
+    void abortGate.then(() => {
+      res.destroy()
+    })
+  })
+  const accounting = new GatewayAccounting(store, { holdUsdc: 1_000, settleGraceMs: 10 })
+  const gateway = new GatewayServer({
+    store,
+    accounting,
+    buyerPort: buyer.port,
+    identityAddress: async () => null,
+    spendFeedState: () => 'reporting' as const,
+    refreshSpendFeed: async () => {},
+  })
+  try {
+    const { secret } = store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
+    const port = await gateway.start()
+    const outcome = await postStreamThroughGateway(port, secret, () => releaseAbort())
+
+    assert.equal(outcome.statusCode, 200)
+    assert.match(outcome.body, /partial/)
+    assert.equal(outcome.endedCleanly, false, 'client transfer must abort instead of ending cleanly')
+    assert.equal(outcome.complete, false)
+    assert.equal(outcome.failed, true)
+
+    for (let attempt = 0; attempt < 100 && store.listRequests({})[0]?.finishedAt == null; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    const [recorded] = store.listRequests({})
+    assert.ok(recorded)
+    assert.equal(recorded.status, 502)
+    assert.equal(recorded.errorCode, 'upstream_stream_interrupted')
+    assert.ok(recorded.errorMessage && recorded.errorMessage.length > 0)
+    assert.equal(store.listRequests({ status: 'error' }).length, 1)
+    assert.equal(store.listRequests({ status: 'ok' }).length, 0)
+    assert.equal(store.usageReport({}, null).totals.failedRequests, 1)
+  } finally {
+    await gateway.stop()
+    await buyer.close()
+    accounting.dispose()
+    cleanup()
+  }
+})
+
+test('an interrupted resumable upstream stream aborts the client transfer and is recorded as a failed request', async () => {
+  const { store, dir, cleanup } = tempDataDir()
+  let releaseAbort!: () => void
+  const abortGate = new Promise<void>((resolve) => { releaseAbort = resolve })
+  const buyer = await fakeBuyer((res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'x-antseed-request-id': 'buyer-req-resumable-cut' })
+    res.write('data: {"id":"chatcmpl-2","choices":[{"delta":{"content":"partial"}}]}\n\n')
+    void abortGate.then(() => {
+      res.destroy()
+    })
+  })
+  const accounting = new GatewayAccounting(store, { holdUsdc: 1_000, settleGraceMs: 10 })
+  const streamResume = new StreamResumeStore({ dir: join(dir, 'stream-resume'), graceMs: 10_000 })
+  streamResume.prepare()
+  const gateway = new GatewayServer({
+    store,
+    accounting,
+    buyerPort: buyer.port,
+    identityAddress: async () => null,
+    spendFeedState: () => 'reporting' as const,
+    refreshSpendFeed: async () => {},
+    streamResume,
+  })
+  try {
+    const { secret } = store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
+    const port = await gateway.start()
+    const outcome = await postStreamThroughGateway(port, secret, () => releaseAbort())
+
+    assert.equal(outcome.statusCode, 200)
+    assert.match(outcome.body, /partial/)
+    assert.equal(outcome.endedCleanly, false)
+    assert.equal(outcome.complete, false)
+    assert.equal(outcome.failed, true)
+
+    for (let attempt = 0; attempt < 100 && store.listRequests({})[0]?.finishedAt == null; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    const [recorded] = store.listRequests({})
+    assert.ok(recorded)
+    assert.equal(recorded.status, 502)
+    assert.equal(recorded.errorCode, 'upstream_stream_interrupted')
+    assert.equal(store.usageReport({}, null).totals.failedRequests, 1)
+    assert.equal(streamResume.size, 0)
+  } finally {
+    await gateway.stop()
+    await buyer.close()
+    accounting.dispose()
+    cleanup()
+  }
 })

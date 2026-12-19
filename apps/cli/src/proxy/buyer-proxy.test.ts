@@ -6,7 +6,7 @@ import { createServer, request as httpRequest } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { invokeProxy, makeProxyRequest, makeProxyResponse, repeatSseFrameBeyondInspectionLimit, streamingSellerStub } from './proxy-test-support.js'
+import { invokeProxy, makeProxyRequest, makeProxyResponse, postStreamingChat, repeatSseFrameBeyondInspectionLimit, streamingSellerStub } from './proxy-test-support.js'
 import test, { type TestContext } from 'node:test'
 import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
@@ -31,7 +31,7 @@ import {
   type SellerSuccessSample,
 } from '@antseed/node'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
-import { WorkerStreamEndHold } from '@antseed/node/worker-e2e'
+import { WorkerStreamEndHold } from '@antseed/node/worker-e2e/testing'
 
 import { BuyerTelemetry } from '../telemetry/buyer.js'
 import type { PostHogEvent } from '@antseed/telemetry'
@@ -9683,60 +9683,8 @@ test('mid-stream buyer-stream-limit aborts native HTTP streams instead of ending
   const port = (server.address() as AddressInfo).port
 
   try {
-    const outcome = await new Promise<{
-      statusCode: number
-      body: string
-      endedCleanly: boolean
-      complete: boolean
-      failed: boolean
-    }>((resolve) => {
-      const req = httpRequest(
-        {
-          hostname: '127.0.0.1',
-          port,
-          path: '/v1/chat/completions',
-          method: 'POST',
-          headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
-        },
-        (res) => {
-          let body = ''
-          let endedCleanly = false
-          let failed = false
-          let settled = false
-          const finish = () => {
-            if (settled) return
-            settled = true
-            resolve({
-              statusCode: res.statusCode ?? 0,
-              body,
-              endedCleanly,
-              complete: res.complete,
-              failed,
-            })
-          }
-          res.setEncoding('utf8')
-          res.on('data', (chunk: string) => {
-            body += chunk
-            // Wait until the client actually receives the partial SSE chunk before overflowing.
-            releaseOverflow()
-          })
-          res.on('end', () => {
-            endedCleanly = true
-            finish()
-          })
-          res.on('aborted', () => { failed = true })
-          res.on('error', () => {
-            failed = true
-            finish()
-          })
-          res.on('close', finish)
-        },
-      )
-      req.on('error', () => {
-        resolve({ statusCode: 0, body: '', endedCleanly: false, complete: false, failed: true })
-      })
-      req.end(JSON.stringify({ model: 'example-model', stream: true, messages: [{ role: 'user', content: 'hi' }] }))
-    })
+    // Wait until the client actually receives the partial SSE chunk before overflowing.
+    const outcome = await postStreamingChat(port, { onData: () => releaseOverflow() })
 
     assert.equal(outcome.statusCode, 200)
     assert.match(outcome.body, /partial/)
@@ -9946,61 +9894,8 @@ test('buyer-stream-limit before first payload byte on a native stream returns a 
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   const port = (server.address() as AddressInfo).port
 
-  const sendStreamingChat = () => new Promise<{
-    statusCode: number
-    headers: Record<string, string | string[] | undefined>
-    body: string
-    endedCleanly: boolean
-    complete: boolean
-    failed: boolean
-  }>((resolve) => {
-    const req = httpRequest(
-      {
-        hostname: '127.0.0.1',
-        port,
-        path: '/v1/chat/completions',
-        method: 'POST',
-        headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
-      },
-      (res) => {
-        let body = ''
-        let endedCleanly = false
-        let failed = false
-        let settled = false
-        const finish = () => {
-          if (settled) return
-          settled = true
-          resolve({
-            statusCode: res.statusCode ?? 0,
-            headers: res.headers,
-            body,
-            endedCleanly,
-            complete: res.complete,
-            failed,
-          })
-        }
-        res.setEncoding('utf8')
-        res.on('data', (chunk: string) => { body += chunk })
-        res.on('end', () => {
-          endedCleanly = true
-          finish()
-        })
-        res.on('aborted', () => { failed = true })
-        res.on('error', () => {
-          failed = true
-          finish()
-        })
-        res.on('close', finish)
-      },
-    )
-    req.on('error', () => {
-      resolve({ statusCode: 0, headers: {}, body: '', endedCleanly: false, complete: false, failed: true })
-    })
-    req.end(JSON.stringify({ model: 'example-model', stream: true, messages: [{ role: 'user', content: 'hi' }] }))
-  })
-
   try {
-    const limitOutcome = await sendStreamingChat()
+    const limitOutcome = await postStreamingChat(port)
     assert.equal(limitOutcome.failed, false, 'client must receive a structured HTTP error response, not a socket reset')
     assert.equal(limitOutcome.endedCleanly, true)
     assert.equal(limitOutcome.complete, true)
@@ -10014,7 +9909,7 @@ test('buyer-stream-limit before first payload byte on a native stream returns a 
 
     // Clean empty native stream still flushes HTTP 200 SSE headers and completes cleanly.
     ;(proxy as any)._node.sendRequestStream = streamingSellerStub([], { 'content-type': 'text/event-stream' })
-    const emptyOutcome = await sendStreamingChat()
+    const emptyOutcome = await postStreamingChat(port)
     assert.equal(emptyOutcome.failed, false)
     assert.equal(emptyOutcome.endedCleanly, true)
     assert.equal(emptyOutcome.complete, true)
@@ -10037,4 +9932,64 @@ test('buyer-stream-limit before first payload byte on a native stream returns a 
   assert.equal(attempts.length, 2)
   assert.equal(attempts[0]!['outcome'], 'failed')
   assert.equal(attempts[0]!['failure_reason'], 'local_error')
+})
+
+test('disconnect after an empty native stream start frame does not retry another seller', async () => {
+  const events: PostHogEvent[] = []
+  const telemetry = new BuyerTelemetry({
+    configPath: null,
+    getDistinctId: () => '0x1111111111111111111111111111111111111111',
+    env: { POSTHOG_HOST: 'https://posthog.example.com', POSTHOG_PROJECT_API_KEY: 'phc_test' },
+    sender: async (batch) => { events.push(...batch) },
+    forceEnabled: true,
+  })
+  const seller1 = chatOnlySeller('a')
+  const seller2 = chatOnlySeller('b')
+  seller1.reputationScore = 95
+  seller2.reputationScore = 80
+  const proxy = makeBuyerProxyWithPeers([seller1, seller2], [seller1, seller2], permissiveRouter(), undefined, undefined, undefined, { telemetry })
+  const calledPeers: string[] = []
+  ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, sent: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+    calledPeers.push(peer.peerId)
+    if (peer.peerId === seller1.peerId) {
+      const start = { requestId: sent.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() }
+      callbacks.onResponseStart?.(start, { streaming: true })
+      throw new Error(`Connection to ${peer.peerId} closed during request ${sent.requestId}`)
+    }
+    const start = { requestId: sent.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() }
+    callbacks.onResponseStart?.(start, { streaming: true })
+    const chunk = 'data: {"id":"chatcmpl-2","choices":[{"delta":{"content":"from-seller-2"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+    await callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(chunk), done: true })
+    return { ...start, body: Buffer.from(chunk) }
+  }
+
+  const server = createServer((req, res) => {
+    void (proxy as any)._handleRequest(req, res)
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as AddressInfo).port
+
+  try {
+    const outcome = await postStreamingChat(port)
+    assert.deepEqual(calledPeers, [seller1.peerId], 'must not dispatch a second seller after seller 1 started streaming')
+    assert.equal(outcome.failed, false, 'client must receive a clean HTTP error response instead of hanging or resetting')
+    assert.equal(outcome.endedCleanly, true)
+    assert.equal(outcome.complete, true)
+    assert.equal(outcome.statusCode, 502)
+    assert.doesNotMatch(outcome.body, /from-seller-2/)
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await telemetry.close()
+  }
+
+  const finished = events.filter((event) => event.event === 'buyer_request_finished').map((event) => event.properties)
+  assert.equal(finished.length, 1)
+  assert.equal(finished[0]!['outcome'], 'failed')
+  assert.equal(finished[0]!['fell_back'], false)
+  assert.equal(finished[0]!['sellers_tried'], '1')
+
+  const attempts = events.filter((event) => event.event === 'buyer_seller_attempt').map((event) => event.properties)
+  assert.equal(attempts.length, 1)
+  assert.equal(attempts[0]!['outcome'], 'failed')
+  assert.equal(attempts[0]!['failure_reason'], 'seller_dropped_before_output')
 })

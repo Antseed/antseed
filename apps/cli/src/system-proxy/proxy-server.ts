@@ -313,6 +313,7 @@ export class SystemProxyServer {
         forwardHeaders['content-length'] = String(body.length)
       }
 
+      let onProxyResError: ((message: string) => void) | null = null
       const proxyReq = http.request(
         {
           hostname: '127.0.0.1',
@@ -324,11 +325,11 @@ export class SystemProxyServer {
         (proxyRes) => {
           log(`← ${proxyRes.statusCode ?? '?'} ${host} | source:${buyerRequest.source} | from buyer proxy`)
           if (buyerRequest.response?.kind === 'conversation-sse' && buyerRequest.conversation) {
-            this.forwardConversationResponse(proxyRes, res, buyerRequest.conversation)
+            onProxyResError = this.forwardConversationResponse(proxyRes, res, buyerRequest.conversation)
             return
           }
           if (buyerRequest.response?.kind === 'responses-sse') {
-            this.forwardResponsesSse(proxyRes, res, req, buyerRequest.response, forwardRule)
+            onProxyResError = this.forwardResponsesSse(proxyRes, res, req, buyerRequest.response, forwardRule)
             return
           }
           if (proxyRes.statusCode === 402) {
@@ -337,14 +338,27 @@ export class SystemProxyServer {
           }
           const resHeaders = buildResponseHeaders(proxyRes, req, forwardRule)
           res.writeHead(proxyRes.statusCode ?? 200, resHeaders)
-          proxyRes.pipe(res)
+          onProxyResError = pipeUpstreamResponse(proxyRes, res, `buyer proxy response error (${host})`)
         },
       )
 
       proxyReq.on('error', (err) => {
+        if (onProxyResError) {
+          onProxyResError(err.message)
+          return
+        }
         log(`← 502 ${host} | source:${buyerRequest.source} | forward error: ${err.message}`)
         if (!res.headersSent) {
-          res.writeHead(502).end(`SystemProxy forward error: ${err.message}`)
+          if (!res.destroyed && !res.writableEnded) {
+            res.writeHead(502).end(`SystemProxy forward error: ${err.message}`)
+          }
+        } else if (!res.destroyed && !res.writableEnded) {
+          res.destroy()
+        }
+      })
+      res.once('close', () => {
+        if (!res.writableFinished && !proxyReq.destroyed) {
+          proxyReq.destroy()
         }
       })
 
@@ -371,6 +385,7 @@ export class SystemProxyServer {
     forwardRule: SystemProxyForwardRule | undefined,
   ): void {
     // The buyer's error body is replaced, not forwarded — drain it.
+    proxyRes.on('error', () => {})
     proxyRes.resume()
     log(`← 402 body rewritten as plain-text out-of-credits notice | source:${buyerRequest.source}`)
     const body = Buffer.from(OUT_OF_CREDITS_MESSAGE, 'utf8')
@@ -390,7 +405,7 @@ export class SystemProxyServer {
     proxyRes: http.IncomingMessage,
     res: http.ServerResponse,
     context: ConversationForwardContext,
-  ): void {
+  ): (message: string) => void {
     res.writeHead(proxyRes.statusCode && proxyRes.statusCode >= 400 ? proxyRes.statusCode : 200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-cache',
@@ -400,8 +415,26 @@ export class SystemProxyServer {
     const adapter = new ConversationSseAdapter(context)
     const contentType = String(proxyRes.headers['content-type'] ?? '').toLowerCase()
     const chunks: Buffer[] = []
+    let settled = false
+
+    const abortStream = (message: string): void => {
+      if (settled) return
+      settled = true
+      log(`conversation response error: ${message}`)
+      if (res.destroyed || res.writableEnded) return
+      const errChunks = adapter.error(message)
+      if (errChunks.length > 0) {
+        for (const out of errChunks) {
+          res.write(out)
+        }
+        res.end()
+      } else {
+        res.destroy()
+      }
+    }
 
     proxyRes.on('data', (chunk: Buffer) => {
+      if (settled) return
       if (contentType.includes('text/event-stream')) {
         for (const out of adapter.feed(chunk, false)) {
           res.write(out)
@@ -412,6 +445,9 @@ export class SystemProxyServer {
     })
 
     proxyRes.on('end', () => {
+      if (settled) return
+      settled = true
+      if (res.destroyed || res.writableEnded) return
       const out = contentType.includes('text/event-stream')
         ? adapter.feed(Buffer.alloc(0), true)
         : adapter.fromJsonResponse(Buffer.concat(chunks))
@@ -421,13 +457,12 @@ export class SystemProxyServer {
       res.end()
     })
 
-    proxyRes.on('error', (err) => {
-      log(`conversation response error: ${err.message}`)
-      for (const out of adapter.error(err.message)) {
-        res.write(out)
-      }
-      res.end()
+    proxyRes.once('error', (err) => abortStream(err.message))
+    proxyRes.once('aborted', () => abortStream('Upstream response aborted'))
+    proxyRes.once('close', () => {
+      if (!proxyRes.complete) abortStream('Upstream response closed prematurely')
     })
+    return abortStream
   }
 
   private forwardResponsesSse(
@@ -436,13 +471,12 @@ export class SystemProxyServer {
     originalReq: http.IncomingMessage,
     transform: Extract<SystemProxyResponseTransform, { kind: 'responses-sse' }>,
     forwardRule?: SystemProxyForwardRule,
-  ): void {
+  ): (message: string) => void {
     const resHeaders = buildResponseHeaders(proxyRes, originalReq, forwardRule)
     const contentType = String(proxyRes.headers['content-type'] ?? '').toLowerCase()
     if (!contentType.includes('text/event-stream')) {
       res.writeHead(proxyRes.statusCode ?? 200, resHeaders)
-      proxyRes.pipe(res)
-      return
+      return pipeUpstreamResponse(proxyRes, res, 'responses non-sse error')
     }
 
     resHeaders['content-type'] = 'text/event-stream; charset=utf-8'
@@ -450,21 +484,36 @@ export class SystemProxyServer {
     res.writeHead(proxyRes.statusCode ?? 200, resHeaders)
 
     const adapter = new ResponsesSseNormalizer(transform)
+    let settled = false
+    const abortStream = (message: string): void => {
+      if (settled) return
+      settled = true
+      log(`responses sse error: ${message}`)
+      if (!res.destroyed && !res.writableEnded) {
+        res.destroy()
+      }
+    }
     proxyRes.on('data', (chunk: Buffer) => {
+      if (settled) return
       for (const out of adapter.feed(chunk, false)) {
         res.write(out)
       }
     })
     proxyRes.on('end', () => {
+      if (settled) return
+      settled = true
+      if (res.destroyed || res.writableEnded) return
       for (const out of adapter.feed(Buffer.alloc(0), true)) {
         res.write(out)
       }
       res.end()
     })
-    proxyRes.on('error', (err) => {
-      log(`responses sse error: ${err.message}`)
-      res.end()
+    proxyRes.once('error', (err) => abortStream(err.message))
+    proxyRes.once('aborted', () => abortStream('Upstream response aborted'))
+    proxyRes.once('close', () => {
+      if (!proxyRes.complete) abortStream('Upstream response closed prematurely')
     })
+    return abortStream
   }
 
   private forwardToUpstream(host: string, req: http.IncomingMessage, res: http.ServerResponse, body: Buffer): void {
@@ -499,14 +548,23 @@ export class SystemProxyServer {
         }
         resHeaders['connection'] = 'close'
         res.writeHead(upstreamRes.statusCode ?? 200, resHeaders)
-        upstreamRes.pipe(res)
+        pipeUpstreamResponse(upstreamRes, res, `upstream response error (${host})`)
       },
     )
 
     upstreamReq.on('error', (err) => {
       log(`upstream error → ${host}: ${err.message}`)
       if (!res.headersSent) {
-        res.writeHead(502).end(`SystemProxy upstream error: ${err.message}`)
+        if (!res.destroyed && !res.writableEnded) {
+          res.writeHead(502).end(`SystemProxy upstream error: ${err.message}`)
+        }
+      } else if (!res.destroyed && !res.writableEnded) {
+        res.destroy()
+      }
+    })
+    res.once('close', () => {
+      if (!res.writableFinished && !upstreamReq.destroyed) {
+        upstreamReq.destroy()
       }
     })
 
@@ -514,6 +572,36 @@ export class SystemProxyServer {
     else upstreamReq.end()
   }
 
+}
+
+function pipeUpstreamResponse(
+  upstreamRes: http.IncomingMessage,
+  res: http.ServerResponse,
+  label: string,
+): (reason?: string) => void {
+  let aborted = false
+  const abortDownstream = (reason?: string): void => {
+    if (aborted) return
+    aborted = true
+    upstreamRes.unpipe(res)
+    if (reason) log(`${label}: ${reason}`)
+    if (!res.headersSent) {
+      if (!res.destroyed && !res.writableEnded) {
+        res.writeHead(502).end(reason ?? 'Upstream response aborted')
+      }
+      return
+    }
+    if (!res.destroyed && !res.writableEnded) {
+      res.destroy()
+    }
+  }
+  upstreamRes.once('error', (err) => abortDownstream(err.message))
+  upstreamRes.once('aborted', () => abortDownstream('upstream response aborted'))
+  upstreamRes.once('close', () => {
+    if (!upstreamRes.complete) abortDownstream('upstream response closed prematurely')
+  })
+  upstreamRes.pipe(res)
+  return abortDownstream
 }
 
 function buildResponseHeaders(

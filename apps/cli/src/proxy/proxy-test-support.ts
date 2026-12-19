@@ -1,4 +1,5 @@
 /** Test-only: a request and a response to hand the buyer proxy's handler, without a socket. */
+import { request as httpRequest } from 'node:http'
 import { Readable } from 'node:stream'
 import type { AntseedNode } from '@antseed/node'
 import type { BuyerProxy } from './buyer-proxy.js'
@@ -122,4 +123,67 @@ export async function invokeProxy(proxy: BuyerProxy, req: Readable): Promise<Ret
 /** About 5 MiB of one SSE frame, repeated: longer than any body the proxy once read whole (4 MiB). */
 export function repeatSseFrameBeyondInspectionLimit(frame: string): string {
   return frame.repeat(Math.ceil((5 * 1024 * 1024) / frame.length))
+}
+
+export interface StreamingHttpOutcome {
+  statusCode: number
+  headers: Record<string, string | string[] | undefined>
+  body: string
+  endedCleanly: boolean
+  complete: boolean
+  failed: boolean
+}
+
+export function postStreamingChat(
+  port: number,
+  { onData }: { onData?: (chunk: string) => void } = {},
+): Promise<StreamingHttpOutcome> {
+  return new Promise((resolve) => {
+    const req = httpRequest(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: '/v1/chat/completions',
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
+      },
+      (res) => {
+        let body = ''
+        let endedCleanly = false
+        let failed = false
+        let settled = false
+        const finish = () => {
+          if (settled) return
+          settled = true
+          resolve({
+            statusCode: res.statusCode ?? 0,
+            headers: res.headers,
+            body,
+            endedCleanly,
+            complete: res.complete,
+            failed,
+          })
+        }
+        res.setEncoding('utf8')
+        res.on('data', (chunk: string) => {
+          body += chunk
+          onData?.(chunk)
+        })
+        res.on('end', () => {
+          endedCleanly = true
+          finish()
+        })
+        res.on('aborted', () => { failed = true })
+        res.on('error', () => {
+          failed = true
+          finish()
+        })
+        res.on('close', finish)
+      },
+    )
+    req.on('error', () => {
+      resolve({ statusCode: 0, headers: {}, body: '', endedCleanly: false, complete: false, failed: true })
+    })
+    req.end(JSON.stringify({ model: 'example-model', stream: true, messages: [{ role: 'user', content: 'hi' }] }))
+  })
 }

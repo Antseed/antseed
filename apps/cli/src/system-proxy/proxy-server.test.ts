@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import * as http from 'node:http'
+import * as https from 'node:https'
 import * as net from 'node:net'
 import * as tls from 'node:tls'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -1218,6 +1219,170 @@ test('Proxy: rewrites non-chat 402s with the same plain-text notice', { timeout:
       assert.equal(result.statusCode, 402)
       assert.ok(result.headers['content-type']?.includes('text/plain'))
       assert.ok(result.body.toString('utf8').includes('out of credits'))
+    } finally {
+      await proxy.stop()
+      await buyer.close()
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+function httpsStreamRequest(opts: {
+  port: number
+  servername: string
+  caCert: string
+  path: string
+  body: Buffer
+  onData?: (chunk: string) => void
+  timeoutMs?: number
+}): Promise<{ statusCode: number; body: string; endedCleanly: boolean; complete: boolean; failed: boolean; timedOut: boolean }> {
+  return new Promise((resolve) => {
+    let settled = false
+    let statusCode = 0
+    let body = ''
+    let endedCleanly = false
+    let complete = false
+    let failed = false
+    let timedOut = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve({ statusCode, body, endedCleanly, complete, failed, timedOut })
+    }
+    const req = https.request(
+      {
+        host: '127.0.0.1',
+        port: opts.port,
+        servername: opts.servername,
+        ca: opts.caCert,
+        rejectUnauthorized: true,
+        method: 'POST',
+        path: opts.path,
+        headers: {
+          host: opts.servername,
+          'content-type': 'application/json',
+          accept: 'text/event-stream',
+          'content-length': String(opts.body.length),
+        },
+      },
+      (res) => {
+        statusCode = res.statusCode ?? 0
+        res.setEncoding('utf8')
+        res.on('data', (chunk: string) => {
+          body += chunk
+          opts.onData?.(chunk)
+        })
+        res.on('end', () => {
+          endedCleanly = true
+          complete = res.complete
+          finish()
+        })
+        res.on('aborted', () => {
+          failed = true
+          complete = res.complete
+        })
+        res.on('error', () => {
+          failed = true
+          complete = res.complete
+          finish()
+        })
+        res.on('close', () => {
+          complete = res.complete
+          finish()
+        })
+      },
+    )
+    req.on('error', () => {
+      failed = true
+      finish()
+    })
+    const timer = setTimeout(() => {
+      timedOut = true
+      req.destroy()
+      finish()
+    }, opts.timeoutMs ?? 2_000)
+    req.end(opts.body)
+  })
+}
+
+test('Proxy: aborts the intercepted client transfer when the buyer proxy destroys a native SSE stream mid-response', { timeout: 15_000 }, async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'antseed-proxy-test-'))
+  try {
+    let releaseAbort!: () => void
+    const abortGate = new Promise<void>((resolve) => { releaseAbort = resolve })
+    const buyer = await startFakeBuyerProxy((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream', connection: 'close' })
+      res.write('data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"partial"}}]}\n\n')
+      void abortGate.then(() => {
+        res.destroy()
+      })
+      return true
+    })
+    const { proxy, caKeys } = await makeProxy(tmpDir, buyer.port)
+    try {
+      const outcome = await httpsStreamRequest({
+        port: proxy.innerTlsPort,
+        servername: 'api-b.example.test',
+        caCert: caKeys.certPem,
+        path: '/v1/chat/completions',
+        body: Buffer.from(JSON.stringify({ model: 'model-default', stream: true, messages: [{ role: 'user', content: 'hi' }] })),
+        onData: () => releaseAbort(),
+      })
+
+      assert.equal(outcome.timedOut, false, 'intercepted client must not hang after buyer destroys stream')
+      assert.equal(outcome.statusCode, 200)
+      assert.match(outcome.body, /partial/)
+      assert.equal(outcome.endedCleanly, false, 'intercepted client must not observe a clean chunked EOF')
+      assert.equal(outcome.complete, false, 'intercepted response must be incomplete on abrupt upstream abort')
+      assert.equal(outcome.failed, true, 'intercepted client must observe a failed/aborted transfer')
+    } finally {
+      await proxy.stop()
+      await buyer.close()
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('Proxy: aborts the intercepted client transfer when the buyer proxy destroys a Responses SSE stream mid-response', { timeout: 15_000 }, async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'antseed-proxy-test-'))
+  try {
+    let releaseAbort!: () => void
+    const abortGate = new Promise<void>((resolve) => { releaseAbort = resolve })
+    const buyer = await startFakeBuyerProxy((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream', connection: 'close' })
+      res.write(
+        'event: response.created\ndata: {"type":"response.created","sequence_number":0,"response":{"id":"resp_1","object":"response","status":"in_progress"}}\n\n'
+        + 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","sequence_number":1,"output_index":0,"item_id":"msg_1","content_index":0,"delta":"partial"}\n\n',
+      )
+      void abortGate.then(() => {
+        res.destroy()
+      })
+      return true
+    })
+    const { proxy, caKeys } = await makeProxy(tmpDir, buyer.port)
+    try {
+      const outcome = await httpsStreamRequest({
+        port: proxy.innerTlsPort,
+        servername: 'workflow.example.test',
+        caCert: caKeys.certPem,
+        path: '/profile-api/workflow',
+        body: Buffer.from(JSON.stringify({
+          input: {
+            messages: [{ role: 'user', content: [{ text: 'hi', type: 'output_text' }] }],
+          },
+        })),
+        onData: () => releaseAbort(),
+      })
+
+      assert.equal(outcome.timedOut, false, 'intercepted Responses client must not hang after buyer destroys stream')
+      assert.equal(outcome.statusCode, 200)
+      assert.match(outcome.body, /partial/)
+      assert.equal(outcome.endedCleanly, false, 'intercepted Responses client must not observe a clean EOF')
+      assert.equal(outcome.complete, false)
+      assert.equal(outcome.failed, true)
     } finally {
       await proxy.stop()
       await buyer.close()

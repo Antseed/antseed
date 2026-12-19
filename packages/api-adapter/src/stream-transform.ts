@@ -111,7 +111,7 @@ const STREAM_RENDERERS: Partial<Record<ServiceApiProtocol, CanonicalStreamRender
 
 export function createStreamingAdapter(
   options: ServiceApiStreamTransformOptions,
-): StreamingResponseAdapter | null {
+): Required<StreamingResponseAdapter> | null {
   if (options.from === options.to) return null;
 
   const createNormalizer = STREAM_NORMALIZERS[options.from];

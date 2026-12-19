@@ -74,13 +74,13 @@ describe('createStreamingAdapter.failStream', () => {
   ] as const)('renders explicit failure reason for $from -> $to and returns [] once ended', ({ from, to, expectEvent }) => {
     const adapter = createStreamingAdapter({ from, to, fallbackModel: 'test-model' })!;
     const msg = 'Response exceeded local stream buffer limit';
-    const chunks = adapter.failStream!('req-1', msg, 'buyer_stream_limit');
+    const chunks = adapter.failStream('req-1', msg, 'buyer_stream_limit');
     const text = chunks.map((c) => decoder.decode(c.data)).join('');
     expect(text).toContain(expectEvent);
     expect(text).toContain(msg);
-    expect(adapter.outcome!()).toBe('error');
+    expect(adapter.outcome()).toBe('error');
     // Calling failStream again after the stream already ended emits nothing.
-    expect(adapter.failStream!('req-1', 'second error', 'buyer_stream_limit')).toEqual([]);
+    expect(adapter.failStream('req-1', 'second error', 'buyer_stream_limit')).toEqual([]);
   });
 
   it('returns [] when the stream already reached a terminal completion event', () => {
@@ -99,7 +99,7 @@ describe('createStreamingAdapter.failStream', () => {
       ),
       done: false,
     });
-    expect(adapter.outcome!()).toBe('completed');
-    expect(adapter.failStream!('req-done', 'Response exceeded local stream buffer limit', 'buyer_stream_limit')).toEqual([]);
+    expect(adapter.outcome()).toBe('completed');
+    expect(adapter.failStream('req-done', 'Response exceeded local stream buffer limit', 'buyer_stream_limit')).toEqual([]);
   });
 });

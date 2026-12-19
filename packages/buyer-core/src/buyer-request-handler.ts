@@ -147,17 +147,25 @@ const DEFAULT_MAX_STREAM_BUFFER_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_STREAM_DURATION_MS = 30 * 60_000;
 const DEFAULT_RESPONSE_AUTH_GRACE_MS = 30_000;
 
-interface ActiveStream {
-  start: SerializedHttpResponse;
-  startedAtMs: number;
-  forward: boolean;
-  buffer: BoundedChunkBuffer | null;
-  sealed: {
-    session: SealedWorkerRequest;
-    wire: BoundedChunkBuffer;
-    endHold: WorkerStreamEndHold | null;
-  } | null;
-}
+type ActiveStream =
+  | {
+      kind: 'download';
+      start: SerializedHttpResponse;
+      hash: ReturnType<typeof createStreamingResponseHash>;
+      onChunk: NonNullable<RequestStreamCallbacks['onResponseChunk']>;
+    }
+  | {
+      kind: 'buffered';
+      start: SerializedHttpResponse;
+      startedAtMs: number;
+      buffer: BoundedChunkBuffer;
+      forward: boolean;
+      sealed: {
+        session: SealedWorkerRequest;
+        wire: BoundedChunkBuffer;
+        endHold: WorkerStreamEndHold | null;
+      } | null;
+    };
 
 export interface BuyerRequestHandlerDeps {
   localPeerId: PeerId;
@@ -443,13 +451,14 @@ export class BuyerRequestHandler {
       let settled = false;
       let stream: ActiveStream | null = null;
       const releaseBuffers = (): void => {
-        stream?.buffer?.clear();
-        stream?.sealed?.wire.clear();
+        if (stream?.kind === 'buffered') {
+          stream.buffer.clear();
+          stream.sealed?.wire.clear();
+        }
         stream = null;
       };
       const isDownload = videoRoute?.action === 'retrieve' && req.headers[VIDEO_DOWNLOAD_STREAM_HEADER] === VIDEO_DOWNLOAD_STREAM_VERSION;
       let requestSent = false;
-      let downloadHash: ReturnType<typeof createStreamingResponseHash> | undefined;
       let activeTimeout: ReturnType<typeof setTimeout> | null = null;
       let activeTimeoutMs = streamInitialResponseTimeoutMs;
       const abortSignal = options?.signal;
@@ -500,7 +509,7 @@ export class BuyerRequestHandler {
         if (requestSent && callerGaveUp && negotiator && !isFreeService) {
           const partial = {
             ...(stream?.start ?? { requestId: req.requestId, statusCode: 200, headers: {} }),
-            body: stream?.buffer
+            body: stream?.kind === 'buffered'
               ? assembleBufferedStreamBody(stream.start.body, stream.buffer.takeUint8Array())
               : new Uint8Array(0),
           };
@@ -530,7 +539,7 @@ export class BuyerRequestHandler {
           if (!beginSettlement()) return;
           debugWarn(
             `[BuyerRequest] Request ${req.requestId.slice(0, 8)} timed out after ${Date.now() - startTime}ms `
-            + `(timeout=${activeTimeoutMs}ms, stream=${callbacks ? "true" : "false"}, streamStarted=${stream !== null ? "true" : "false"}, buffered=${(stream?.start.body.length ?? 0) + (stream?.buffer?.byteLength ?? 0)}b)`,
+            + `(timeout=${activeTimeoutMs}ms, stream=${callbacks ? "true" : "false"}, streamStarted=${stream !== null ? "true" : "false"}, buffered=${stream?.kind === 'buffered' ? stream.start.body.length + stream.buffer.byteLength : 0}b)`,
           );
           releaseBuffers();
           mux.cancelProxyRequest(req.requestId);
@@ -564,7 +573,7 @@ export class BuyerRequestHandler {
       };
       // A worker stream the buyer rejects ends for the client with an error event, after the deltas it already had.
       const failSealedStream = (message: string, before?: Uint8Array): void => {
-        if (stream?.forward) {
+        if (stream?.kind === 'buffered' && stream.forward) {
           callbacks?.onResponseChunk?.({ requestId: req.requestId, data: concatChunks([before ?? new Uint8Array(0), workerStreamFailedEvent(message)]), done: false });
         }
         fail(peerFault(message, 'peer-protocol-violation'));
@@ -606,18 +615,26 @@ export class BuyerRequestHandler {
           }
           if (metadata.streamingStart) {
             if (isDownload) {
+              let hash: ReturnType<typeof createStreamingResponseHash>;
+              const onChunk = callbacks?.onResponseChunk;
               try {
-                if (stream !== null || !callbacks?.onResponseChunk || response.statusCode !== 200 || response.body.length || response.headers[VIDEO_DOWNLOAD_STREAM_HEADER] !== VIDEO_DOWNLOAD_STREAM_VERSION || response.headers['content-type'] !== 'video/mp4') throw new Error('Invalid video stream');
-                downloadHash = createStreamingResponseHash(stripPeerControlledResponseHeaders(response), this._config.maxVideoDownloadBytes);
+                if (stream !== null || !onChunk || response.statusCode !== 200 || response.body.length || response.headers[VIDEO_DOWNLOAD_STREAM_HEADER] !== VIDEO_DOWNLOAD_STREAM_VERSION || response.headers['content-type'] !== 'video/mp4') throw new Error('Invalid video stream');
+                hash = createStreamingResponseHash(stripPeerControlledResponseHeaders(response), this._config.maxVideoDownloadBytes);
               } catch (error) {
                 mux.cancelProxyRequest(req.requestId);
                 fail(error as Error);
                 return;
               }
+              const start = stripPeerControlledResponseHeaders(stripStreamingHeader(response));
+              stream = { kind: 'download', start, hash, onChunk };
+              debugLog(`[BuyerRequest] Stream started for ${req.requestId.slice(0, 8)}; idle-timeout=${streamIdleTimeoutMs}ms`);
+              resetTimeout(streamIdleTimeoutMs);
+              callbacks?.onResponseStart?.(start, { streaming: true });
+              return;
             }
-            if (!isDownload && stream !== null) {
+            if (stream !== null) {
               mux.cancelProxyRequest(req.requestId);
-              if (stream.sealed) {
+              if (stream.kind === 'buffered' && stream.sealed) {
                 failSealedStream(`Duplicate stream start for ${req.requestId}`);
               } else {
                 fail(peerFault(`Duplicate stream start for ${req.requestId}`, 'peer-protocol-violation'));
@@ -637,18 +654,21 @@ export class BuyerRequestHandler {
               fail(peerFault(`Worker stream for ${req.requestId} started with an unsealed body`, 'peer-protocol-violation'));
               return;
             }
-            const forward = response.statusCode < 400 && Boolean(callbacks?.onResponseChunk);
-            const enforceBufferLimit = !isDownload && (!forward || nextStreamSession !== null);
+            const acceptedStream = response.statusCode < 400;
+            const forward = acceptedStream && Boolean(callbacks?.onResponseChunk);
+            const enforceBufferLimit = !forward || nextStreamSession !== null;
             if (enforceBufferLimit && response.body.length > maxStreamBufferBytes) {
               failStreamBufferLimit();
               return;
             }
             const remainingBudget = Math.max(0, maxStreamBufferBytes - response.body.length);
+            const start = stripPeerControlledResponseHeaders(stripStreamingHeader(response));
             stream = {
-              start: stripPeerControlledResponseHeaders(stripStreamingHeader(response)),
+              kind: 'buffered',
+              start,
               startedAtMs: Date.now(),
               forward,
-              buffer: isDownload ? null : new BoundedChunkBuffer(enforceBufferLimit ? remainingBudget : undefined),
+              buffer: new BoundedChunkBuffer(enforceBufferLimit ? remainingBudget : undefined),
               sealed: nextStreamSession
                 ? {
                     session: nextStreamSession,
@@ -659,8 +679,8 @@ export class BuyerRequestHandler {
             };
             debugLog(`[BuyerRequest] Stream started for ${req.requestId.slice(0, 8)}; idle-timeout=${streamIdleTimeoutMs}ms`);
             resetTimeout(streamIdleTimeoutMs);
-            if (stream.forward) {
-              callbacks?.onResponseStart?.(stream.start, { streaming: true });
+            if (acceptedStream) {
+              callbacks?.onResponseStart?.(start, { streaming: true });
             }
             return;
           }
@@ -690,22 +710,19 @@ export class BuyerRequestHandler {
           const active = stream;
           if (!active) return;
 
-          if (downloadHash) {
+          if (active.kind === 'download') {
             try {
               // Downloads have no total duration limit; the idle timeout below ends stalled transfers.
               resetTimeout(streamIdleTimeoutMs);
-              downloadHash.update(chunk.data);
-              await callbacks!.onResponseChunk!(chunk);
-              if (chunk.done) finish({ ...active.start, body: new Uint8Array(0), streamedBody: downloadHash.finish() });
+              active.hash.update(chunk.data);
+              await active.onChunk(chunk);
+              if (chunk.done) finish({ ...active.start, body: new Uint8Array(0), streamedBody: active.hash.finish() });
             } catch (error) {
               mux.cancelProxyRequest(req.requestId);
               fail(error as Error);
             }
             return;
           }
-
-          const buffer = active.buffer;
-          if (!buffer) return;
 
           resetTimeout(streamIdleTimeoutMs);
 
@@ -739,7 +756,7 @@ export class BuyerRequestHandler {
             }
           }
 
-          if (!buffer.tryAppend(chunk.data)) {
+          if (!active.buffer.tryAppend(chunk.data)) {
             failStreamBufferLimit();
             return;
           }
@@ -747,14 +764,19 @@ export class BuyerRequestHandler {
           if (active.forward) {
             // A worker stream's end reaches the client only with its last chunk, once that verified.
             const endHold = active.sealed?.endHold;
-            const held = endHold?.push(chunk.data);
-            callbacks?.onResponseChunk?.(!held ? chunk : { ...chunk, data: chunk.done ? concatChunks([held, endHold!.release()]) : held });
+            let outgoing = chunk;
+            if (endHold) {
+              const data = endHold.push(chunk.data);
+              outgoing = { ...chunk, data: chunk.done ? concatChunks([data, endHold.release()]) : data };
+            }
+            callbacks?.onResponseChunk?.(outgoing);
           }
           if (settled) return;
 
           if (!chunk.done) return;
 
-          const chunkBytes = buffer.takeUint8Array();
+          const chunkBytes = active.buffer.takeUint8Array();
+          // Live callers receive the opening bytes in onResponseStart and account for them separately. Buffered callers and sealed wire receipts need the opening frame in the assembled body.
           const body = active.forward
             ? chunkBytes
             : assembleBufferedStreamBody(active.start.body, chunkBytes);

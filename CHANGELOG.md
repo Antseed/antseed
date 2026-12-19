@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Buyer (`@antseed/buyer-core`, `@antseed/api-adapter`, `@antseed/node`, `@antseed/cli`): coalesce streamed response chunks into growing slabs with immediate slab release on finalization, enforce `maxStreamBufferBytes` (including start-frame bodies, duplicate-start rejection, and separate sealed wire/plaintext budgets) on buffered, error, and sealed streams while preserving opening-frame bytes, full-body callback streaming, and `ResponseAuth` verification, and report or abort `buyer-stream-limit` failures accurately to HTTP clients (returning structured HTTP errors on native streams before payload bytes flush).
+- Buyer, system proxy, and gateway (`@antseed/buyer-core`, `@antseed/api-adapter`, `@antseed/node`, `@antseed/cli`, `@antseed/gateway-console`): coalesce streamed response chunks into growing slabs with immediate slab release on finalization, enforce `maxStreamBufferBytes` (including start-frame bodies, duplicate-start rejection, and separate sealed wire/plaintext budgets) on buffered, error, and sealed streams while preserving start-only callbacks, opening-frame bytes, full-body callback streaming, and `ResponseAuth` verification, report or abort `buyer-stream-limit` failures accurately to HTTP clients without retrying another seller once a stream starts, relay mid-stream aborts cleanly through the system proxy, and record interrupted gateway streams as failed requests.
 
 ## 2026-12-19 — CLI 0.1.284, Node 0.2.207
 
