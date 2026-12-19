@@ -15,9 +15,12 @@ export {
 export {
   transformResponse,
   transformResponseWithOutcome,
+  openAIErrorStatus,
   type ServiceApiResponseTransformOptions,
   type ServiceApiResponseTransformResult,
 } from './response-transform.js';
+
+export { bufferedSseAnswer } from './buffered-sse.js';
 
 export {
   createStreamingAdapter,
@@ -47,9 +50,14 @@ export {
   parseJsonObject,
   isStreamError,
   isStreamErrorType,
+  isPendingResponsesJob,
+  isPendingResponsesBody,
+  isResponsesJobSnapshotEvent,
+  isResponsesTerminalEvent,
   SseLineScanner,
   parseMultipartFormFields,
   parseSseBlock,
+  replaceSseDataLines,
   SseBlockScanner,
   type ParsedSseEvent,
   isDeliveredImageOutput,

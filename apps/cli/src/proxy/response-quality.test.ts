@@ -622,3 +622,131 @@ test('a reply sent over the streaming transport that is one JSON body is read as
   assert.equal(lines.isEmpty, true)
   assert.equal(lines.finishReason, 'stop')
 })
+
+test('a Responses stream that accepted a background job is an accepted job, until an end, an error or another response', () => {
+  const job = (type: string, response: object) => namedFrame({ type, response: { id: 'resp_job', object: 'response', ...response } })
+  for (const body of [
+    job('response.queued', { status: 'queued' }),
+    job('response.created', { status: 'in_progress', background: true }),
+    job('response.in_progress', { status: 'in_progress', background: true }),
+    job('response.created', { status: 'queued', background: true }) + namedFrame({ type: 'response.in_progress', response: { status: 'in_progress' } }),
+    `${job('response.queued', { status: 'queued' })}data: [DONE]\n\n`,
+  ]) {
+    const summary = summarize(body)
+    assert.equal(summary.acceptedJob, true, body)
+    assert.equal(summary.isEmpty, false)
+    assert.equal(summary.hasError, false)
+  }
+  for (const body of [
+    job('response.created', { status: 'in_progress' }),
+    namedFrame({ type: 'response.queued', response: { status: 'queued' } }),
+    job('response.queued', { status: 'queued' }) + namedFrame({ type: 'response.created', response: { id: 'resp_other', status: 'in_progress' } }),
+    job('response.queued', { status: 'queued' }) + 'data: {"error":"boom"}\n\n',
+    job('response.queued', { status: 'queued' }) + job('response.cancelled', { status: 'cancelled' }),
+    job('response.queued', { status: 'queued' }) + job('response.failed', { status: 'failed', error: { message: 'boom' } }),
+    // A terminal event with no data still ends the job.
+    `${job('response.queued', { status: 'queued' })}event: response.completed\ndata:\n\n`,
+  ]) {
+    assert.equal(summarize(body).acceptedJob, undefined, body)
+  }
+  // An error written as plain text fails the stream, whatever text came before it.
+  const textError = summarize(job('response.queued', { status: 'queued' })
+    + namedFrame({ type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'hi' })
+    + 'data: {"error":"boom"}\n\ndata: [DONE]\n\n')
+  assert.equal(textError.hasError, true)
+  assert.equal(textError.acceptedJob, undefined)
+  // A completed event over 4 MiB ends the job too: what it answered is no pending job.
+  const completed = namedFrame({ type: 'response.completed', response: { status: 'completed', output: [bigMessage(5 * 1024)] } })
+  const large = summarize(job('response.queued', { status: 'queued' }) + completed)
+  assert.equal(large.acceptedJob, undefined)
+  assert.equal(large.streamState, 'answered')
+  assert.equal(classifySellerStream(large, false), 'other')
+  // So does a cancelled event over 4 MiB.
+  const cancelled = namedFrame({ type: 'response.cancelled', response: { status: 'cancelled', output: [bigMessage(5 * 1024)] } })
+  assert.equal(summarize(job('response.queued', { status: 'queued' }) + cancelled).acceptedJob, undefined)
+})
+
+test('a whole last event with no blank line after it accepts or ends a job, without ending the stream', () => {
+  const job = (type: string, response: object) => namedFrame({ type, response: { id: 'resp_job', object: 'response', ...response } })
+  // Only the event's `event:` line names its type.
+  const unnamed = (type: string, response: object) => `event: ${type}\ndata: ${JSON.stringify({ response: { id: 'resp_job', ...response } })}\n\n`
+  const queued = job('response.queued', { status: 'queued', output: [] })
+  const cuts = (event: string) => [event.slice(0, -2), event.slice(0, -1)]
+  for (const event of [
+    queued,
+    job('response.in_progress', { status: 'in_progress', background: true, output: [] }),
+    unnamed('response.queued', { status: 'queued' }),
+  ]) {
+    for (const body of cuts(event)) {
+      for (const size of [undefined, 1]) {
+        const summary = summarize(body, size)
+        assert.equal(summary.acceptedJob, true, body)
+        assert.equal(summary.isEmpty, false)
+        assert.equal(summary.hasError, false)
+        assert.equal(summary.streamState, 'no_events')
+      }
+    }
+  }
+  for (const event of [
+    job('response.in_progress', { status: 'in_progress', output: [] }),
+    namedFrame({ type: 'response.queued', response: { status: 'queued', output: [] } }),
+  ]) {
+    for (const body of cuts(event)) assert.equal(summarize(body).acceptedJob, undefined, body)
+  }
+  // An acknowledgment cut inside its JSON accepts nothing.
+  assert.equal(summarize(queued.slice(0, -6)).acceptedJob, undefined)
+  for (const ending of [
+    job('response.completed', { status: 'completed', output: [] }),
+    job('response.incomplete', { status: 'incomplete', output: [] }),
+    job('response.failed', { status: 'failed', error: { message: 'boom' } }),
+    job('response.cancelled', { status: 'cancelled' }),
+    unnamed('response.completed', { status: 'completed', output: [] }),
+    namedFrame({ type: 'response.created', response: { id: 'resp_other', status: 'in_progress' } }),
+    // A terminal event too large to read ends the job too.
+    namedFrame({ type: 'response.completed', response: { status: 'completed', output: [bigMessage(5 * 1024)] } }),
+  ]) {
+    for (const tail of cuts(ending)) {
+      for (const size of tail.length > 4096 ? [undefined] : [undefined, 1]) {
+        const summary = summarize(queued + tail, size)
+        assert.equal(summary.acceptedJob, undefined, tail.slice(0, 80))
+        assert.equal(summary.streamState, 'unfinished')
+      }
+    }
+  }
+})
+
+test('a Responses snapshot that reports an error in its response ends the job an earlier event accepted', () => {
+  const job = (type: string, response: object) => namedFrame({ type, response: { id: 'resp_job', object: 'response', ...response } })
+  const queued = job('response.queued', { status: 'queued', output: [] })
+  const failed = job('response.in_progress', { status: 'in_progress', error: { message: 'boom' } })
+  for (const body of [queued + failed, queued + failed.slice(0, -2), queued + failed.slice(0, -1)]) {
+    const summary = summarize(body)
+    assert.equal(summary.acceptedJob, undefined, body)
+    assert.equal(summary.hasError, true)
+  }
+  // A snapshot whose error is null reports none.
+  assert.equal(summarize(queued + job('response.in_progress', { status: 'in_progress', error: null })).acceptedJob, true)
+})
+
+test('broken data of a whole Responses event ends the job an earlier event accepted, but a keepalive or a cut event does not', () => {
+  const queued = namedFrame({ type: 'response.queued', response: { id: 'resp_job', object: 'response', status: 'queued', output: [] } })
+  for (const broken of ['event: response.output_text.delta\ndata: broken\n\n', 'data: broken\n\n', 'event: message\ndata: broken\n\n']) {
+    assert.equal(summarize(queued + broken).acceptedJob, undefined, broken)
+  }
+  for (const tail of ['event: ping\ndata: keepalive\n\n', 'data:\n\n', 'event: response.in_progress\ndata: {"type":']) {
+    assert.equal(summarize(queued + tail).acceptedJob, true, tail)
+  }
+})
+
+test('a whole JSON body of a pending Response is an accepted job only with an ID', () => {
+  const reply = (body: object) => summarizeStreamedReply('application/json', summarize('', undefined, 'application/json'), {
+    byteLength: JSON.stringify(body).length, read: () => Buffer.from(JSON.stringify(body)),
+  })
+  for (const status of ['queued', 'in_progress']) {
+    assert.equal(reply({ id: 'resp_job', object: 'response', status, output: [] }).acceptedJob, true)
+    assert.equal(reply({ id: ' ', object: 'response', status, output: [] }).acceptedJob, undefined)
+  }
+  // A response in progress in the foreground, or one that carries an error, is no job.
+  assert.notEqual(reply({ id: 'resp_job', object: 'response', status: 'in_progress', background: false, output: [] }).acceptedJob, true)
+  assert.notEqual(reply({ id: 'resp_job', object: 'response', status: 'queued', error: { message: 'boom' }, output: [] }).acceptedJob, true)
+})

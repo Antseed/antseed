@@ -31,14 +31,43 @@ export interface ParsedSseEvent {
 
 export function parseJsonObject(body: Uint8Array | string): Record<string, unknown> | null {
   try {
-    const parsed = JSON.parse(typeof body === 'string' ? body : decoder.decode(body)) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return null;
-    }
-    return parsed as Record<string, unknown>;
+    const parsed: unknown = JSON.parse(typeof body === 'string' ? body : decoder.decode(body));
+    return isRecord(parsed) ? parsed : null;
   } catch {
     return null;
   }
+}
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** The value as a JSON object, or an empty object when it is not one. */
+export function objectValue(value: unknown): Record<string, unknown> {
+  return isRecord(value) ? value : {};
+}
+
+/**
+ * Usage reports are cumulative, not increments: null or absent fields don't replace earlier counts.
+ * A total and its breakdown are one report, so a newer total without a breakdown ends the older one.
+ */
+export function mergeReportedUsageFields(
+  previous: unknown,
+  next: unknown,
+  breakdownPairs: ReadonlyArray<readonly [string, string]>,
+): Record<string, unknown> {
+  // Built from entries, so a `__proto__` key in the JSON stays a plain field.
+  const reported = Object.fromEntries(Object.entries(objectValue(next)).filter(([, field]) => field != null));
+  const merged = { ...objectValue(previous), ...reported };
+  for (const [total, details] of breakdownPairs) {
+    if (Object.hasOwn(reported, total) && !Object.hasOwn(reported, details)) delete merged[details];
+  }
+  return merged;
+}
+
+/** Tool arguments as the JSON text a Chat or Responses function call carries. */
+export function stringifyToolArguments(args: unknown): string {
+  return typeof args === 'string' ? args : JSON.stringify(args);
 }
 
 export function encodeJson(value: unknown): Uint8Array {
@@ -672,7 +701,8 @@ export function chatReasoningText(message: Record<string, unknown>): string {
   return isEncryptedReasoning(message, field) ? '' : field;
 }
 
-function chatReasoningField(message: Record<string, unknown>): string {
+/** The reasoning field a Chat message or delta uses: `reasoning_content` when it holds text, else `reasoning`. */
+export function chatReasoningField(message: Record<string, unknown>): string {
   if (typeof message.reasoning_content === 'string' && message.reasoning_content.length > 0) return message.reasoning_content;
   return typeof message.reasoning === 'string' ? message.reasoning : '';
 }
@@ -739,6 +769,42 @@ export function openAIResponsesEnding(finishReason: string | null): {
   return { status: 'completed' };
 }
 
+/** Whether a Responses event is a snapshot of a response that has not ended, which can start or update a job. */
+export function isResponsesJobSnapshotEvent(type: unknown): boolean {
+  return type === 'response.created' || type === 'response.queued' || type === 'response.in_progress';
+}
+
+/** Whether a Responses event ends the response, and with it any job it started. */
+export function isResponsesTerminalEvent(type: unknown): boolean {
+  return type === 'response.completed' || type === 'response.incomplete'
+    || type === 'response.failed' || type === 'response.cancelled';
+}
+
+/** Whether a Responses event says the upstream accepted a background job that has not ended. */
+export function isPendingResponsesJob(type: unknown, response: Record<string, unknown>): boolean {
+  return type === 'response.queued' || response.status === 'queued'
+    || (response.background === true && response.status === 'in_progress');
+}
+
+/**
+ * Whether a Responses JSON body is a background job the upstream accepted and the client can still
+ * collect: it has an ID, and is queued or in progress without saying it runs in the foreground.
+ */
+export function isPendingResponsesBody(body: Record<string, unknown>): boolean {
+  return isNonEmptyString(body.id)
+    && (body.status === 'queued' || (body.status === 'in_progress' && body.background !== false));
+}
+
+/** Whether a Responses output item's status says the upstream never finished it. */
+export function isUnfinishedResponsesItemStatus(status: unknown): boolean {
+  return status === 'incomplete' || status === 'in_progress';
+}
+
+/** Whether a canonical finish reason cut the answer short: at the output limit, by a content filter, or by a refusal. */
+export function isCutStopReason(stopReason: string | null): boolean {
+  return stopReason === 'length' || stopReason === 'content_filter' || stopReason === 'refusal';
+}
+
 /**
  * The status of one item of a Responses answer, streamed or not. An answer cut at a limit was cut in the item it
  * was writing (`writtenLast`), and in any tool call whose arguments stop mid-value or never arrived (`toolClosed`
@@ -767,6 +833,9 @@ function toolArgumentsWhole(args: unknown, allowEmpty = false): boolean {
   }
 }
 
+/** Messages blocks of tools the provider runs itself: they stream their input like `tool_use`, but are no call to execute. */
+export const ANTHROPIC_HOSTED_TOOL_BLOCKS: ReadonlySet<unknown> = new Set(['server_tool_use', 'mcp_tool_use']);
+
 export function anthropicStopReasonToCanonical(stopReason: unknown): string | null {
   if (typeof stopReason !== 'string' || stopReason.length === 0) return null;
   if (stopReason === 'end_turn') return 'stop';
@@ -785,6 +854,43 @@ export function openAIResponsesUsage(usage: ReportedUsage): Record<string, unkno
       : {}),
     ...reasoningUsageFields(usage, 'openai-responses'),
   };
+}
+
+export function openAIChatUsage(usage: ReportedUsage): Record<string, unknown> {
+  return {
+    prompt_tokens: usage.inputTokens,
+    completion_tokens: usage.outputTokens,
+    total_tokens: usage.inputTokens + usage.outputTokens,
+    ...(usage.cachedInputTokens > 0
+      ? { prompt_tokens_details: { cached_tokens: usage.cachedInputTokens } }
+      : {}),
+    ...reasoningUsageFields(usage, 'openai-chat-completions'),
+  };
+}
+
+/** Messages usage: `input_tokens` is the fresh input, cache reads are their own count. */
+export function anthropicUsage(usage: ReportedUsage): Record<string, unknown> {
+  return {
+    input_tokens: usage.freshInputTokens,
+    output_tokens: usage.outputTokens,
+    ...(usage.cachedInputTokens > 0 ? { cache_read_input_tokens: usage.cachedInputTokens } : {}),
+    ...reasoningUsageFields(usage, 'anthropic-messages'),
+  };
+}
+
+/**
+ * The final Messages `message_delta` usage, cumulative: the reasoning breakdown comes with it, and
+ * a reported input split repeats its cache reads even at 0.
+ */
+export function anthropicMessageDeltaUsage(usage: ReportedUsage): Record<string, unknown> {
+  return reportsInput(usage)
+    ? { ...anthropicUsage(usage), cache_read_input_tokens: usage.cachedInputTokens }
+    : { output_tokens: usage.outputTokens, ...reasoningUsageFields(usage, 'anthropic-messages') };
+}
+
+/** Whether a usage reported any input, fresh or cached (a cache hit can come with a zero prompt count). */
+export function reportsInput(usage: ReportedUsage): boolean {
+  return usage.inputTokens > 0 || usage.cachedInputTokens > 0;
 }
 
 /** Extracts visible text and refusal text from a Responses message `content` array or string. */
@@ -809,6 +915,8 @@ export function openAIChatFinishReason(
   incomplete: boolean,
   hasToolCalls = false,
 ): string | null {
+  // Chat has no `refusal` finish reason; `content_filter` is its standard one for a withheld answer.
+  if (finishReason === 'refusal') return 'content_filter';
   if (incomplete) return finishReason === 'length' || finishReason === 'content_filter' ? finishReason : null;
   return finishReason ?? (hasToolCalls ? 'tool_calls' : 'stop');
 }
@@ -888,6 +996,18 @@ export function parseSseBlock(block: string): ParsedSseEvent | null {
     }
   }
   return dataLines.length > 0 ? { event, data: dataLines.join('\n') } : null;
+}
+
+/**
+ * One SSE event's lines with its data rewritten: the payload takes the first `data:` line, later
+ * `data:` lines go, and every other line (event, id, comments) keeps its place.
+ */
+export function replaceSseDataLines(lines: readonly string[], serializedPayload: string): string[] {
+  const first = lines.findIndex((line) => line.startsWith('data:'));
+  return lines.flatMap((line, index) => {
+    if (index === first) return [`data: ${serializedPayload}`];
+    return line.startsWith('data:') ? [] : [line];
+  });
 }
 
 /** Parses a complete SSE buffer into its events; `remainder` is any unfinished trailing block (LF-joined, not resumable across chunk boundaries). */
@@ -1018,6 +1138,30 @@ export interface ChatStreamParser {
   feed(data: Uint8Array, done: boolean): void;
 }
 
+/**
+ * Chat tool-call slots. Some OpenAI-compatible upstreams send parallel calls under one index (or
+ * none) and tell them apart only by `id`: an id seen before resumes its call, and a new id on an
+ * occupied slot starts a new call instead of appending to it.
+ */
+export function createChatToolSlotTracker(): {
+  resolve(id: string, index: number | null, calls: ReadonlyMap<number, { id?: string }>): number;
+} {
+  const slotByIndex = new Map<number, number>();
+  const slotById = new Map<string, number>();
+  let lastSlot: number | undefined;
+  return {
+    resolve(id, index, calls) {
+      let slot = (id ? slotById.get(id) : undefined) ?? (index !== null ? slotByIndex.get(index) : lastSlot);
+      const previousId = slot === undefined ? undefined : calls.get(slot)?.id;
+      if (slot === undefined || (id && previousId && id !== previousId)) slot = calls.size;
+      if (id) slotById.set(id, slot);
+      if (index !== null) slotByIndex.set(index, slot);
+      lastSlot = slot;
+      return slot;
+    },
+  };
+}
+
 export function createChatStreamParser(
   callbacks: ChatStreamCallbacks,
   fallbacks?: { id?: string; model?: string },
@@ -1030,13 +1174,7 @@ export function createChatStreamParser(
   let finishReason: string | null = null;
   let sawDoneMarker = false;
   const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
-  // Upstream `index` -> our tool call slot. Some OpenAI-compatible upstreams
-  // send parallel calls under one index (or none) and tell them apart only by
-  // `id`: an id seen before resumes its call, a new one starts a new call
-  // instead of appending to the last.
-  const slotByIndex = new Map<number, number>();
-  const slotById = new Map<string, number>();
-  let lastSlot: number | null = null;
+  const toolSlots = createChatToolSlotTracker();
   // Once any reasoning is encrypted, the rest of this answer's reasoning is dropped: an encrypted
   // item continues in later deltas without its marker. Text that may be the start of the marker
   // (`__ENCRYPTED_` with `REASONING__…` in the next delta) is held back until the next delta decides.
@@ -1130,17 +1268,7 @@ export function createChatStreamParser(
           const incomingId = typeof tc.id === 'string' && tc.id.length > 0 ? tc.id : '';
           const hasIndex = typeof tc.index === 'number' && Number.isFinite(tc.index);
           const rawIdx = hasIndex ? Math.max(0, Math.floor(tc.index as number)) : null;
-          let idx = incomingId ? slotById.get(incomingId) : undefined;
-          if (idx === undefined) {
-            idx = rawIdx !== null ? slotByIndex.get(rawIdx) : (lastSlot ?? undefined);
-            const current = idx !== undefined ? toolCalls.get(idx) : undefined;
-            if (idx === undefined || (incomingId && current?.id && incomingId !== current.id)) {
-              idx = toolCalls.size;
-            }
-          }
-          if (incomingId) slotById.set(incomingId, idx);
-          if (rawIdx !== null) slotByIndex.set(rawIdx, idx);
-          lastSlot = idx;
+          const idx = toolSlots.resolve(incomingId, rawIdx, toolCalls);
           const existing = toolCalls.get(idx);
           const tcId = incomingId || (existing?.id ?? '');
           const tcName = typeof fn.name === 'string' && fn.name.length > 0

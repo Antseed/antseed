@@ -779,6 +779,11 @@ test('a streamed answer: the cache counts in its first frame are read', async (t
   const { proxy, telemetry, events } = await proxyWithTelemetry(t, {}, 200)
   const start = 'event: message_start\ndata: ' + JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 2_000, cache_read_input_tokens: 60_000, output_tokens: 1 } } }) + '\n\n'
   const rest = 'event: message_delta\ndata: ' + JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 40 } }) + '\n\n'
+    + 'event: message_stop\ndata: ' + JSON.stringify({ type: 'message_stop' }) + '\n\n'
+  // A seller that speaks Messages, so its whole stream reaches the client as it is.
+  for (const peer of (proxy as any)._cachedPeers as PeerInfo[]) {
+    peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['anthropic-messages'] } } } as never
+  }
   ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, req: { requestId: string }, callbacks: {
     onResponseStart: (response: object, metadata: { streaming: boolean }) => void
     onResponseChunk: (chunk: object) => void
@@ -1476,7 +1481,7 @@ test('buyer_seller_attempt: each way a dispatch finished is recorded as it was',
     assert.equal(record.outcome, outcome, label)
     assert.equal(record.failureReason, failureReason, label)
     assert.equal(record.emptyAnswer, emptyAnswer, label)
-    assert.equal(record.unfinished === true, unfinished, label)
+    assert.equal(record.answerState === 'unfinished', unfinished, label)
     assert.equal(trace.answeringSeller('success'), answered ? SELLER : null, label)
     trace.finish(status, false, 20)
     const [attempt] = attemptEventProperties(trace)
@@ -1493,4 +1498,113 @@ test('buyer_seller_attempt: each way a dispatch finished is recorded as it was',
   video.interrupted = 'seller'
   video.noteAttemptResult({ done: true, outcome: 'completed' }, 200, 10)
   assert.equal(video.attemptRecords()[0]!.result!.failureReason, 'seller_dropped_mid_answer')
+})
+
+test('buyer_seller_attempt: an accepted background job sends none, whatever status the client got, and no answer timing', () => {
+  const FAILING = '1'.repeat(40)
+  const ACCEPTING = '2'.repeat(40)
+  for (const status of [200, 502]) {
+    const trace = new RequestTrace(0, true)
+    trace.model = 'gpt-5'
+    trace.noteAttempt(FAILING, 0)
+    trace.noteAttemptResult({ done: false, statusCode: 503, responseBody: Buffer.from('overloaded'), errorMessage: null }, 503, 5)
+    trace.noteAttempt(ACCEPTING, 6)
+    // The job's acknowledgment arrives like any reply, but it is no answer.
+    trace.noteFirstByte(8)
+    trace.noteAttemptResult({ done: true, outcome: 'accepted-job' }, status, 10)
+    assert.equal(trace.answeringSeller(status < 400 ? 'success' : 'failed'), null)
+    const finished = trace.finish(status, false, 20)
+    assert.equal(finished?.['ttft_ms'], undefined)
+    assert.equal(finished?.['seller_ttft_ms'], undefined)
+    assert.equal(finished?.['duration_ms'], 20)
+    assert.deepEqual(attemptEventProperties(trace).map((attempt) => [attempt['seller_id'], attempt['outcome'], attempt['attempt_number']]), [[FAILING, 'failed', 1]])
+  }
+  // An answer, finished or cut short, keeps its timing.
+  for (const result of [{ done: true, outcome: 'completed' }, { done: true, outcome: 'incomplete-client-answer', reason: 'unfinished' }] as const) {
+    const trace = new RequestTrace(0, true)
+    trace.model = 'gpt-5'
+    trace.noteAttempt(ACCEPTING, 6)
+    trace.noteFirstByte(8)
+    trace.noteAttemptResult(result, 200, 10)
+    const finished = trace.finish(200, false, 20)
+    assert.equal(finished?.['ttft_ms'], 8, result.outcome)
+    assert.equal(finished?.['seller_ttft_ms'], 2, result.outcome)
+  }
+})
+
+test('an accepted background job reports its request but no seller attempt, native or translated', async (t) => {
+  const job = { id: 'resp_job', object: 'response', status: 'queued', background: true, output: [] }
+  // Each request gets sellers of its own, so no earlier request's result ranks them.
+  let run = 0
+  for (const native of [true, false]) {
+    for (const completion of ['default', 'flushed'] as const) {
+      run += 1
+      const FAILING = `${run}`.repeat(40)
+      const ACCEPTING = `${run}a`.repeat(20)
+      for (const answers of [{ [ACCEPTING]: job }, { [FAILING]: 503, [ACCEPTING]: job }]) {
+        const label = `${native ? 'native' : 'translated'}, ${completion}, ${Object.keys(answers).length} sellers`
+        const { proxy, telemetry, events } = await proxyWithTelemetry(t, {}, answers)
+        for (const peer of (proxy as any)._cachedPeers as PeerInfo[]) {
+          peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
+        }
+        const req = request(native ? { model: 'gpt-5', input: 'hi' } : { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }] })
+        if (native) (req as Readable & Record<string, unknown>)['url'] = '/v1/responses'
+        const res = await send(proxy, req, new FakeResponse(completion))
+        assert.equal(res.statusCode, native ? 200 : 502, label)
+        await telemetry.close()
+        const finished = events.filter((event) => event.event === 'buyer_request_finished')
+        assert.equal(finished.length, 1, label)
+        assert.equal(finished[0]?.properties['outcome'], native ? 'success' : 'failed', label)
+        // A job no seller has answered yet gives no answer timing, only the request's duration.
+        assert.equal(finished[0]?.properties['ttft_ms'], undefined, label)
+        assert.equal(finished[0]?.properties['seller_ttft_ms'], undefined, label)
+        assert.equal(typeof finished[0]?.properties['duration_ms'], 'number', label)
+        const attempts = events.filter((event) => event.event === 'buyer_seller_attempt').map((event) => event.properties)
+        const expected = FAILING in answers ? [[FAILING, 'failed', 1]] : []
+        assert.deepEqual(attempts.map((attempt) => [attempt['seller_id'], attempt['outcome'], attempt['attempt_number']]), expected, label)
+      }
+    }
+  }
+})
+
+test('buyer_seller_attempt: an accepted background job takes no place under the cap, and every attempt keeps its number', () => {
+  const seller = (n: number) => n.toString(16).padStart(40, 'a')
+  for (const [failures, numbers] of [
+    [10, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]],
+    [11, [1, 2, 3, 4, 5, 6, 7, 8, 9, 11]],
+  ] as const) {
+    const trace = new RequestTrace(0, true)
+    trace.model = 'gpt-5'
+    for (let n = 1; n <= failures; n += 1) {
+      trace.noteAttempt(seller(n), n)
+      trace.noteAttemptResult({ done: false, statusCode: 503, responseBody: Buffer.from('overloaded'), errorMessage: null }, 503, n)
+    }
+    trace.noteAttempt(seller(failures + 1), failures + 1)
+    trace.noteAttemptResult({ done: true, outcome: 'accepted-job' }, 502, failures + 1)
+    trace.finish(502, false, failures + 2)
+    assert.deepEqual(attemptEventProperties(trace).map((attempt) => attempt['attempt_number']), numbers, `${failures} failures`)
+  }
+})
+
+test('a buffered answer the client never fully got is cancelled for its request and its seller attempt', async (t) => {
+  const { proxy, telemetry, events } = await proxyWithTelemetry(t, {}, 200)
+  await send(proxy, request({ model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }] }), new FakeResponse('undelivered'))
+  await telemetry.close()
+  const finished = events.filter((event) => event.event === 'buyer_request_finished').map((event) => event.properties['outcome'])
+  const attempts = events.filter((event) => event.event === 'buyer_seller_attempt').map((event) => event.properties['outcome'])
+  assert.deepEqual(finished, ['cancelled'])
+  assert.deepEqual(attempts, ['cancelled'])
+})
+
+test('a stream its seller cut fails its request and its seller attempt, even when the client closes at once', async (t) => {
+  for (const completion of ['default', 'flushed'] as const) {
+    const { proxy, telemetry, events } = await proxyWithTelemetry(t, {}, 200)
+    streamingSeller(proxy, chatEvent({ role: 'assistant', content: '' }) + chatEvent({ content: 'The first half of' }))
+    await send(proxy, request({ model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }] }), new FakeResponse(completion))
+    await telemetry.close()
+    for (const name of ['buyer_request_finished', 'buyer_seller_attempt']) {
+      const properties = events.filter((event) => event.event === name).map((event) => [event.properties['outcome'], event.properties['failure_reason']])
+      assert.deepEqual(properties, [['failed', 'seller_dropped_mid_answer']], `${name}, ${completion}`)
+    }
+  }
 })

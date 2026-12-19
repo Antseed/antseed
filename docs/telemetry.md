@@ -314,7 +314,10 @@ Every event, from every product, includes this envelope:
   from seller A to seller B sends two: A's failure and B's answer, so every
   seller's failures count, not only the last one's. At most 10 per request:
   past that, the first 9 and the final attempt, so the seller that answered
-  is always sent.
+  is always sent. An attempt whose seller accepted a background job (an
+  OpenAI Responses job still queued or in progress) sends none: the job is
+  neither a seller success nor a failure, and does not count toward the 10.
+  Earlier attempts of the request keep their events and numbers.
   Properties:
   - `request_id`: the same random id as the request's `buyer_request_finished`.
   - `attempt_number`: 1 for the first attempt, then 2, 3… (a rate-limit

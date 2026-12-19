@@ -94,6 +94,12 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Gateway: the low-credits alert counts a workspace's credits plus the USDC still in its wallet. Credits are capped at the wallet's credit limit, so after a large top-up the alert fired, and repeated, while most of the funds waited in the wallet to be swept in. Alerts now also report `funds_usd`, and `suggested_topup_usd` counts the wallet.
 
+### Fixed
+
+- Translated replies (`@antseed/api-adapter`): a buffered event stream is read like a JSON reply, and a failed, cancelled or unreadable answer, or one with invalid tool arguments, is an error. A tool call a cut answer left unfinished is left out of Chat and Messages answers and marked incomplete in Responses. A hosted Messages tool's input no longer streams as a tool call, a Messages refusal ends a Chat answer with `content_filter`, and cached input counts survive translation.
+- Buyer proxy routing (`@antseed/cli`, `@antseed/api-adapter`): a Responses background job a seller accepted is no longer retried on another seller and counts neither for nor against it. In a translated reply, `billing_error` is a 502, not a 402, and an overloaded upstream or a relayed HTTP 529 is a 503, with or without a JSON body. A relayed HTTP 529 or upstream HTTP 402 `billing_error` moves on to another seller. When translation turns a seller's successful HTTP reply into an error, the buyer does not send the request again, to the same seller or another, since the seller may already have billed it, and sets `x-should-retry: false` so the client's SDK does not either.
+- `openai-responses` provider (`@antseed/provider-openai-responses`): an answer collapsed into one JSON body keeps text from earlier events when the final output gives none, and tool calls when the final output is empty; a failed or cancelled response's details; and a 400 or 429 for a request error or rate limit in a successful HTTP reply. An explicit upstream HTTP error keeps its status, so a 429 keeps its `Retry-After`. A job left queued or in progress reaches a client that does not stream as its JSON Response.
+
 ## 2026-12-12 — CLI 0.1.280, Node 0.2.205, Desktop 0.2.112
 
 ### Packages

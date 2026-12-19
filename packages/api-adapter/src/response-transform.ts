@@ -1,24 +1,37 @@
 import type { SerializedHttpResponse, ServiceApiProtocol } from './types.js';
 import {
+  isUnfinishedCall,
   normalizeAnthropicMessagesResponseBody,
   normalizeOpenAIChatResponseBody,
   normalizeOpenAIResponsesResponseBody,
   renderCanonicalResponseToAnthropicMessagesBody,
   renderCanonicalResponseToOpenAIChatBody,
   renderCanonicalResponseToOpenAIResponsesBody,
+  toolArgumentsObject,
   type CanonicalLlmResponse,
 } from './canonical.js';
+import { bufferedSseAnswer } from './buffered-sse.js';
+import { isTruncatedJsonObjectPrefix } from './json-object-prefix.js';
 import {
+  anthropicMessageDeltaUsage,
+  anthropicUsage,
   encodeJson,
   encodeText,
   endedWithoutAnswer,
   extractErrorMessage,
+  isCutStopReason,
+  isNonEmptyString,
+  isPendingResponsesBody,
+  isRecord,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
+  openAIChatUsage,
   parseJsonObject,
-  reasoningUsageFields,
+  stringifyToolArguments,
   type ReportedUsage,
 } from './utils.js';
+
+const decoder = new TextDecoder();
 
 export interface ServiceApiResponseTransformOptions {
   from: ServiceApiProtocol;
@@ -32,10 +45,12 @@ export interface ServiceApiResponseTransformOptions {
 export interface ServiceApiResponseTransformResult {
   response: SerializedHttpResponse;
   /**
-   * Present for any translated 2xx JSON answer: true when the model stopped with no text
-   * and no tool call under a normal finish reason (`endedWithoutAnswer`).
+   * Present for any translated 2xx answer, JSON or a buffered SSE stream: true when the model stopped
+   * with no text and no tool call under a normal finish reason (`endedWithoutAnswer`).
    */
   noAnswer?: boolean;
+  /** A synchronous translation cannot deliver a pending Responses job. Retrying would start another job. */
+  acceptedJob?: true;
 }
 
 type ResponseNormalizer = (
@@ -73,11 +88,23 @@ export function transformResponseWithOutcome(
   const render = RESPONSE_RENDERERS[options.to];
   if (!normalize || !render) return null;
 
-  const parsed = parseJsonObject(response.body);
-  if (!parsed) return { response };
-
+  const text = decoder.decode(response.body);
+  const success = response.statusCode >= 200 && response.statusCode < 300;
+  const parsed = parseJsonObject(text) ?? (success ? bufferedSseAnswer(options.from, text) : null);
   if (response.statusCode >= 400) {
-    return { response: transformErrorResponse(response, parsed, options) };
+    // The status rule for an overloaded upstream needs no body; the others read its error.
+    const statusCode = mapRelayedErrorStatus(response.statusCode, parsed?.error, options);
+    const mapped = statusCode === response.statusCode ? response : { ...response, statusCode };
+    return { response: parsed ? transformErrorResponse(mapped, parsed, options) : mapped };
+  }
+  if (!parsed) {
+    return success
+      ? failedAnswer(response, options, { message: 'The upstream returned an unreadable or unfinished answer' })
+      : { response };
+  }
+  if (success) {
+    const failure = bufferedFailure(parsed, options.from);
+    if (failure) return failedAnswer(response, options, failure);
   }
 
   const normalized = normalize(parsed, {
@@ -85,10 +112,12 @@ export function transformResponseWithOutcome(
     model: options.fallbackModel ?? 'unknown',
     requestedModel: options.fallbackModel ?? null,
   });
+  const toolFailure = success ? validateBufferedToolCalls(normalized) : null;
+  if (toolFailure) return failedAnswer(response, options, toolFailure);
   const { reasoning: _reasoning, reasoningModel: _reasoningModel, ...withoutReasoning } = normalized;
   const canonical: CanonicalLlmResponse = options.includeReasoning === true ? normalized : withoutReasoning;
   const body = render(canonical);
-  const noAnswer = response.statusCode < 300
+  const noAnswer = success
     ? canonicalEndedWithoutAnswer(canonical)
     : undefined;
 
@@ -105,6 +134,118 @@ export function transformResponseWithOutcome(
   return {
     response: { ...response, ...rendered },
     ...(noAnswer !== undefined ? { noAnswer } : {}),
+  };
+}
+
+interface BufferedFailure {
+  message: string;
+  status?: number;
+  error?: Record<string, unknown>;
+  acceptedJob?: true;
+}
+
+const REQUEST_ERRORS = new Set([
+  'invalid_request_error', 'invalid_prompt', 'context_length_exceeded', 'data_residency_mismatch',
+  'bio_policy', 'misalignment_policy_violation', 'invalid_image', 'invalid_image_format', 'invalid_base64_image',
+  'invalid_image_url', 'image_too_large', 'image_too_small', 'image_parse_error', 'image_content_policy_violation',
+  'invalid_image_mode', 'image_file_too_large', 'unsupported_image_media_type', 'empty_image_file',
+  'failed_to_download_image', 'image_file_not_found',
+]);
+
+/**
+ * A seller's out-of-credit upstream account is the seller's failure, so `billing_error` is a 502:
+ * 402 is the buyer's own payment flow, which neither moves on to another seller nor counts against
+ * this one. An overloaded upstream is the standard 503, never Anthropic's own 529.
+ */
+const MESSAGES_ERROR_STATUS = new Map<unknown, number>([
+  ['invalid_request_error', 400], ['authentication_error', 401], ['billing_error', 502], ['permission_error', 403],
+  ['not_found_error', 404], ['request_too_large', 413], ['rate_limit_error', 429], ['api_error', 500],
+  ['timeout_error', 504], ['overloaded_error', 503],
+]);
+
+/** The HTTP status of an OpenAI error object: a request error is the buyer's 400, a rate limit 429, any other 502. */
+export function openAIErrorStatus(error: Record<string, unknown>): number {
+  const type = typeof error.type === 'string' ? error.type : '';
+  const code = typeof error.code === 'string' && error.code.trim() ? error.code : type;
+  if (code === 'rate_limit_exceeded') return 429;
+  if (REQUEST_ERRORS.has(code) || type === 'invalid_request_error') return 400;
+  return 502;
+}
+
+/** The status a relayed HTTP error keeps once translated. */
+function mapRelayedErrorStatus(statusCode: number, error: unknown, options: ServiceApiResponseTransformOptions): number {
+  // Anthropic's 529 (overloaded) is no HTTP status an OpenAI client knows; 503 is the standard one.
+  if (statusCode === 529 && options.to !== 'anthropic-messages') return 503;
+  if (!isRecord(error)) return statusCode;
+  // A relayed `billing_error` is the seller's upstream account out of credit, as on a 2xx (see MESSAGES_ERROR_STATUS).
+  if (statusCode === 402 && options.from === 'anthropic-messages' && error.type === 'billing_error') return 502;
+  return statusCode;
+}
+
+/**
+ * The first broken tool call of a 2xx answer, or null. A call a cut answer was still writing, its
+ * arguments a valid prefix of an object, is marked incomplete instead.
+ */
+function validateBufferedToolCalls(response: CanonicalLlmResponse): BufferedFailure | null {
+  const cut = response.incomplete || isCutStopReason(response.stopReason);
+  for (const item of response.output) {
+    if (item.type !== 'function_call') continue;
+    if (toolArgumentsObject(item.arguments)) {
+      // Chat and Messages leave out an unfinished call and Responses marks it incomplete, so only
+      // a call to execute needs its name.
+      if (isUnfinishedCall(response, item) || isNonEmptyString(item.name)) continue;
+      return { message: 'The upstream sent a tool call without a name' };
+    }
+    // A cut answer may stop mid-object in any call still being written (parallel calls can
+    // interleave): that call is unfinished. A whole JSON value that is no object, other text,
+    // or a call the upstream marked completed is broken.
+    if (!cut || item.status === 'completed' || !isTruncatedJsonObjectPrefix(item.arguments)) {
+      return { message: 'The upstream returned invalid tool arguments' };
+    }
+    item.status = 'incomplete';
+  }
+  return null;
+}
+
+/** Validate the source envelope before normalization defaults missing lists to empty answers. */
+function bufferedFailure(body: Record<string, unknown>, from: ServiceApiProtocol): BufferedFailure | null {
+  const responses = from === 'openai-responses';
+  const cancelled = responses && body.status === 'cancelled';
+  if (body.error || body.type === 'error' || cancelled || (responses && body.status === 'failed')) {
+    const error = isRecord(body.error) ? body.error : {};
+    const status = from === 'anthropic-messages' ? MESSAGES_ERROR_STATUS.get(error.type) : openAIErrorStatus(error);
+    const message = cancelled && !error.message && !body.message && typeof body.error !== 'string'
+      ? 'The response was cancelled' : extractErrorMessage(body);
+    return { message, status, error };
+  }
+  const invalid = { message: 'The upstream returned a body that does not contain an answer' };
+  if (responses) {
+    if (body.status === 'queued' || body.status === 'in_progress') {
+      // Only a job with an ID is one the client can still collect; without one it is a broken answer.
+      // A response in progress that says it runs in the foreground is no job to collect.
+      const message = `The upstream response is still ${body.status}`;
+      return isPendingResponsesBody(body) ? { message, acceptedJob: true } : { message };
+    }
+    return Array.isArray(body.output) ? null : invalid;
+  }
+  if (from === 'anthropic-messages') return Array.isArray(body.content) ? null : invalid;
+  if (!Array.isArray(body.choices)) return invalid;
+  // Empty choices already have a distinct noAnswer outcome used by the buyer proxy.
+  if (!body.choices.length) return null;
+  const choice = body.choices[0];
+  if (!isRecord(choice)) return invalid;
+  if (choice.finish_reason === 'error') return { message: 'The upstream failed to generate an answer' };
+  return isRecord(choice.message) ? null : invalid;
+}
+
+function failedAnswer(
+  response: SerializedHttpResponse,
+  options: ServiceApiResponseTransformOptions,
+  { status = 502, message, error, acceptedJob }: BufferedFailure,
+): ServiceApiResponseTransformResult {
+  return {
+    response: transformErrorResponse({ ...response, statusCode: status }, { error: { ...error, message } }, options),
+    ...(acceptedJob ? { acceptedJob } : {}),
   };
 }
 
@@ -214,7 +355,7 @@ function buildAnthropicMessagesStream(
       ...body,
       content: [],
       stop_reason: null,
-      usage: { input_tokens: usage.inputTokens, output_tokens: 0 },
+      usage: anthropicUsage({ ...usage, outputTokens: 0, reasoningTokens: undefined }),
     },
   });
 
@@ -239,8 +380,8 @@ function buildAnthropicMessagesStream(
   pushEvent('message_delta', {
     type: 'message_delta',
     delta: { stop_reason: body.stop_reason ?? null, stop_sequence: null },
-    // As the Messages API does: the reasoning breakdown comes with the final message_delta.
-    usage: { output_tokens: usage.outputTokens, ...reasoningUsageFields(usage, 'anthropic-messages') },
+    // Cumulative, as a translated live stream ends.
+    usage: anthropicMessageDeltaUsage(usage),
   });
   pushEvent('message_stop', { type: 'message_stop' });
   return encodeText(chunks.join(''));
@@ -274,6 +415,7 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
       if (item.text.length > 0) pushChunk({ content: item.text });
       continue;
     }
+    if (isUnfinishedCall(response, item)) continue;
     pushChunk({
       tool_calls: [{
         index: toolCallIndex++,
@@ -281,18 +423,17 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
         type: 'function',
         function: {
           name: item.name,
-          arguments: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments),
+          arguments: stringifyToolArguments(item.arguments),
         },
       }],
     });
   }
 
-  pushChunk({}, openAIChatFinishReason(response.stopReason, response.incomplete === true, response.output.some((item) => item.type === 'function_call')), {
-    prompt_tokens: response.usage.inputTokens,
-    completion_tokens: response.usage.outputTokens,
-    total_tokens: response.usage.inputTokens + response.usage.outputTokens,
-    ...reasoningUsageFields(response.usage, 'openai-chat-completions'),
-  });
+  pushChunk(
+    {},
+    openAIChatFinishReason(response.stopReason, response.incomplete === true, toolCallIndex > 0),
+    openAIChatUsage(response.usage),
+  );
   chunks.push('data: [DONE]\n\n');
   return encodeText(chunks.join(''));
 }

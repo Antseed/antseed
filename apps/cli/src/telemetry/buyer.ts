@@ -89,8 +89,13 @@ type AttemptRecord = {
   endedAtMs: number | null
   firstByteAtMs: number | null
   streamed: boolean
-  /** `unfinished`: a streamed answer that ended without its protocol's end signal (not sent; it only keeps the seller from counting as the one that answered). */
-  result: { outcome: RequestOutcome; failureReason: AttemptFailureReason; httpStatus?: number; emptyAnswer: boolean; unfinished?: boolean } | null
+  /**
+   * `answerState` (not sent; either keeps the seller from counting as the one that answered):
+   * `unfinished`, a streamed answer that ended without its protocol's end signal;
+   * `accepted-job`, a background job the seller accepted and has not ended. It is neither a seller
+   * success nor a failure, so it sends no `buyer_seller_attempt`, and no answer timing.
+   */
+  result: { outcome: RequestOutcome; failureReason: AttemptFailureReason; httpStatus?: number; emptyAnswer: boolean; answerState?: 'unfinished' | 'accepted-job' } | null
 }
 
 /**
@@ -239,6 +244,7 @@ export class RequestTrace {
     const unfinished = result.done
       && ((result.outcome === 'incomplete-client-answer' && result.reason === 'unfinished')
         || (result.outcome === 'seller-interrupted' && result.reason === 'missing-end-signal'))
+    const answerState = result.done && result.outcome === 'accepted-job' ? 'accepted-job' : unfinished ? 'unfinished' : undefined
     if (result.done) {
       // A video download marks the trace itself instead of returning this.
       const interrupted = dispatchInterruption(result) ?? this.interrupted
@@ -265,7 +271,7 @@ export class RequestTrace {
       failureReason = classifyFailureReason(signal, failureText, context)
       httpStatus = failureHttpStatus(signal, failureText)
     }
-    this._closeOpenAttempt(atMs, { outcome, failureReason, ...(httpStatus !== undefined ? { httpStatus } : {}), emptyAnswer, ...(unfinished ? { unfinished } : {}) })
+    this._closeOpenAttempt(atMs, { outcome, failureReason, ...(httpStatus !== undefined ? { httpStatus } : {}), emptyAnswer, ...(answerState ? { answerState } : {}) })
   }
 
   /** Ends the running attempt; with no result given, it failed in a way the proxy did not report. */
@@ -310,7 +316,7 @@ export class RequestTrace {
   /** The seller that answered the request: it and its last attempt succeeded, with an answer neither empty nor unfinished. Null otherwise. */
   answeringSeller(outcome: RequestOutcome): string | null {
     const result = this.attemptLog.at(-1)?.result
-    const answered = outcome === 'success' && result?.outcome === 'success' && !result.emptyAnswer && !result.unfinished
+    const answered = outcome === 'success' && result?.outcome === 'success' && !result.emptyAnswer && !result.answerState
     return answered ? this.lastSeller : null
   }
 
@@ -382,8 +388,10 @@ export class RequestTrace {
     })
     const { choice, reason } = this._sellerChoice(outcome)
     const usage = outcome === 'success' ? this.usage : null
-    const ttftMs = this.firstByteAtMs === null ? null : Math.max(0, this.firstByteAtMs - this.startedAtMs)
-    const sellerTtftMs = this.firstByteAtMs === null ? null : Math.max(0, this.firstByteAtMs - this.attemptStartedAtMs)
+    // An accepted background job has not answered yet.
+    const firstByteAtMs = this.attemptLog.at(-1)?.result?.answerState === 'accepted-job' ? null : this.firstByteAtMs
+    const ttftMs = firstByteAtMs === null ? null : Math.max(0, firstByteAtMs - this.startedAtMs)
+    const sellerTtftMs = firstByteAtMs === null ? null : Math.max(0, firstByteAtMs - this.attemptStartedAtMs)
     const durationMs = Math.max(0, nowMs - this.startedAtMs)
     return {
       request_id: this.requestId,
@@ -435,19 +443,25 @@ export class RequestTrace {
  * One `buyer_seller_attempt` per seller attempt of a finished request, in
  * order: which seller, and how that attempt went, so failure rates, speed
  * and fallbacks can be measured per seller, not only for the seller that
- * answered. Empty until `finish` has run.
+ * answered. An attempt that ended in an accepted background job sends none.
+ * Empty until `finish` has run.
  */
 export function attemptEventProperties(trace: RequestTrace): Array<Record<string, unknown>> {
-  const records = trace.attemptRecords().map((attempt, index) => ({ attempt, number: index + 1 }))
+  // Numbered before any is left out, so every attempt keeps its place in the request,
+  // and capped after, so an attempt that sends nothing takes no place under the cap.
+  const records = trace.attemptRecords().flatMap((attempt, index) => (
+    attempt.result && attempt.result.answerState !== 'accepted-job' && SELLER_ID_PATTERN.test(attempt.seller)
+      ? [{ attempt, number: index + 1, result: attempt.result }]
+      : []
+  ))
   // Past the cap, the first attempts and the final one: the final attempt
   // holds the request's result (often the seller that answered), so it is never dropped.
   const sent = records.length <= MAX_ATTEMPT_EVENTS
     ? records
-    : [...records.slice(0, MAX_ATTEMPT_EVENTS - 1), records[records.length - 1]!]
-  return sent.flatMap(({ attempt, number }) => {
-    if (!attempt.result || !SELLER_ID_PATTERN.test(attempt.seller)) return []
+    : [...records.slice(0, MAX_ATTEMPT_EVENTS - 1), ...records.slice(-1)]
+  return sent.map(({ attempt, number, result }) => {
     const endedAtMs = attempt.endedAtMs ?? attempt.startedAtMs
-    return [{
+    return {
       request_id: trace.requestId,
       attempt_number: Math.min(number, MAX_ATTEMPT_NUMBER),
       seller_id: attempt.seller,
@@ -457,14 +471,14 @@ export function attemptEventProperties(trace: RequestTrace): Array<Record<string
       route_mode: trace.routeMode,
       client_tool: trace.clientTool,
       routing_version: ROUTING_VERSION,
-      outcome: attempt.result.outcome,
-      failure_reason: attempt.result.failureReason,
-      ...(attempt.result.httpStatus !== undefined ? { http_status: attempt.result.httpStatus } : {}),
-      empty_answer: attempt.result.emptyAnswer,
+      outcome: result.outcome,
+      failure_reason: result.failureReason,
+      ...(result.httpStatus !== undefined ? { http_status: result.httpStatus } : {}),
+      empty_answer: result.emptyAnswer,
       streamed: attempt.streamed,
       duration_ms: Math.round(Math.max(0, endedAtMs - attempt.startedAtMs)),
       ...(attempt.firstByteAtMs !== null ? { seller_ttft_ms: Math.round(Math.max(0, attempt.firstByteAtMs - attempt.startedAtMs)) } : {}),
-    }]
+    }
   })
 }
 

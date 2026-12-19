@@ -1,7 +1,10 @@
 import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js';
 import {
   adapterThinkingSignature,
+  ANTHROPIC_HOSTED_TOOL_BLOCKS,
+  anthropicMessageDeltaUsage,
   anthropicStopReasonToCanonical,
+  anthropicUsage,
   createChatStreamParser,
   encodeSseEvents,
   extractErrorMessage,
@@ -11,7 +14,10 @@ import {
   openAIResponsesReasoningItem,
   makeStreamingStartResponse,
   mapFinishReasonToAnthropicStopReason,
+  mergeReportedUsageFields,
+  objectValue,
   openAIChatFinishReason,
+  openAIChatUsage,
   openAIResponsesEnding,
   openAIResponsesItemStatus,
   openAIResponsesFunctionCallId,
@@ -25,7 +31,7 @@ import {
   type StreamingResponseOutcome,
   endedWithoutAnswer,
   NO_ANSWER_ERROR,
-  reasoningUsageFields,
+  reportsInput,
   responsesEndTurn,
   textFromResponsesContent,
   type ReportedUsage,
@@ -244,6 +250,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
   let finishReason: string | null = null;
   let responseStarted = false;
   const toolBlockIndexes = new Map<number, number>();
+  const hostedToolBlocks = new Set<number>();
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
   // Thoughts of a later thinking block start on a new line, as a buffered answer joins them.
   let thoughtsSent = false;
@@ -302,7 +309,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
             : {};
           if (typeof message.id === 'string') responseId = message.id;
           if (typeof message.model === 'string') responseModel = message.model;
-          rawUsage = usageFields(message.usage);
+          rawUsage = mergeReportedUsageFields(undefined, message.usage, []);
           usage = extractReportedUsage({ usage: rawUsage }, 'anthropic-messages');
           emitStart(emitted);
           continue;
@@ -313,6 +320,8 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           const block = data.content_block && typeof data.content_block === 'object'
             ? data.content_block as Record<string, unknown>
             : {};
+          const blockIndex = typeof data.index === 'number' ? data.index : 0;
+          if (ANTHROPIC_HOSTED_TOOL_BLOCKS.has(block.type)) hostedToolBlocks.add(blockIndex);
           if (block.type === 'text') {
             emitStart(emitted);
             emitted.push({ type: 'text_start' });
@@ -320,7 +329,6 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           if (block.type === 'thinking') newThinkingBlock = thoughtsSent;
           if (block.type === 'tool_use') {
             emitStart(emitted);
-            const blockIndex = typeof data.index === 'number' ? data.index : 0;
             const index = toolIndexForBlock(blockIndex);
             const id = typeof block.id === 'string' ? block.id : `call_${index + 1}`;
             const name = typeof block.name === 'string' ? block.name : 'tool';
@@ -350,12 +358,15 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
             continue;
           }
           if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
-            emitStart(emitted);
             const blockIndex = typeof data.index === 'number' ? data.index : 0;
-            const index = toolIndexForBlock(blockIndex);
-            const existing = toolCalls.get(index) ?? { index, id: `call_${index + 1}`, name: 'tool', arguments: '' };
-            toolCalls.set(index, { ...existing, arguments: existing.arguments + delta.partial_json });
-            emitted.push({ type: 'tool_call_delta', index, argumentsDelta: delta.partial_json });
+            const index = toolBlockIndexes.get(blockIndex);
+            const call = index === undefined ? undefined : toolCalls.get(index);
+            if (call) {
+              call.arguments += delta.partial_json;
+              emitted.push({ type: 'tool_call_delta', index: call.index, argumentsDelta: delta.partial_json });
+            } else if (!hostedToolBlocks.has(blockIndex)) {
+              emitted.push(responseError({ message: 'The upstream sent tool input without declaring a tool call' }));
+            }
           }
           continue;
         }
@@ -377,10 +388,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
             finishReason = anthropicStopReasonToCanonical(delta.stop_reason);
           }
           // Some Anthropic-compatible upstreams report input and cache reads only here, not in message_start.
-          const reported = usageFields(data.usage);
-          rawUsage = { ...rawUsage, ...reported };
-          // The reasoning breakdown belongs to the report that gives the output total: one from an earlier report does not outlive a newer total.
-          if ('output_tokens' in reported && !('output_tokens_details' in reported)) delete rawUsage.output_tokens_details;
+          rawUsage = mergeReportedUsageFields(rawUsage, data.usage, [['output_tokens', 'output_tokens_details']]);
           usage = extractReportedUsage({ usage: rawUsage }, 'anthropic-messages');
           continue;
         }
@@ -873,9 +881,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
               // client keeps the message_start value instead of a made-up zero.
               // When they are reported, cache reads are written even at 0, so
               // a cache count message_start showed can't outlive the final split.
-              usage: reportsInput(event.usage)
-                ? { ...anthropicUsage(event.usage), cache_read_input_tokens: event.usage.cachedInputTokens }
-                : { output_tokens: event.usage.outputTokens, ...reasoningUsageFields(event.usage, 'anthropic-messages') },
+              usage: anthropicMessageDeltaUsage(event.usage),
             },
           });
           emitted.push({ event: 'message_stop', data: { type: 'message_stop' } });
@@ -1302,22 +1308,6 @@ function responseToolCallId(value: unknown, index: number): string {
   return id.startsWith('fc_') ? id.slice(3) : id;
 }
 
-function objectValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
-/** Whether a usage reported any input, fresh or cached (a cache hit can come with a zero prompt count). */
-function reportsInput(usage: ReportedUsage): boolean {
-  return usage.inputTokens > 0 || usage.cachedInputTokens > 0;
-}
-
-/** The usage fields an event actually reported; absent or null fields are left out so they don't overwrite earlier ones. */
-function usageFields(value: unknown): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(objectValue(value)).filter(([, field]) => field !== undefined && field !== null));
-}
-
 function mergeUsage(previous: ReportedUsage, next: ReportedUsage): ReportedUsage {
   // The input counts are one split: take them together from whichever event
   // reported input, so a stale cached or fresh count can't outlive its total.
@@ -1332,27 +1322,6 @@ function mergeUsage(previous: ReportedUsage, next: ReportedUsage): ReportedUsage
     freshInputTokens: input.freshInputTokens,
     cachedInputTokens: input.cachedInputTokens,
     ...(output.reasoningTokens !== undefined ? { reasoningTokens: output.reasoningTokens } : {}),
-  };
-}
-
-function openAIChatUsage(usage: ReportedUsage): Record<string, unknown> {
-  return {
-    prompt_tokens: usage.inputTokens,
-    completion_tokens: usage.outputTokens,
-    total_tokens: usage.inputTokens + usage.outputTokens,
-    ...(usage.cachedInputTokens > 0
-      ? { prompt_tokens_details: { cached_tokens: usage.cachedInputTokens } }
-      : {}),
-    ...reasoningUsageFields(usage, 'openai-chat-completions'),
-  };
-}
-
-function anthropicUsage(usage: ReportedUsage): Record<string, unknown> {
-  return {
-    input_tokens: usage.freshInputTokens,
-    output_tokens: usage.outputTokens,
-    ...(usage.cachedInputTokens > 0 ? { cache_read_input_tokens: usage.cachedInputTokens } : {}),
-    ...reasoningUsageFields(usage, 'anthropic-messages'),
   };
 }
 
