@@ -38,4 +38,28 @@ describe('WorkerStreamEndHold', () => {
   it('builds an error event every stream parser reads as a failure', () => {
     expect(dec(workerStreamFailedEvent('bad'))).toBe('event: error\ndata: {"type":"error","error":{"type":"api_error","message":"bad"}}\n\n');
   });
+
+  it('holds event-name-only terminal SSE frames matching the stream adapter', () => {
+    const delta = 'event: response.output_text.delta\ndata: {"delta":"hi"}\n\n';
+    const completedByEvent = 'event: response.completed\ndata: {"response":{"id":"resp_1","status":"completed"}}\n\n';
+    expect(hold([delta, completedByEvent])).toEqual({ passed: delta, held: completedByEvent });
+
+    const incompleteByEvent = 'event: response.incomplete\ndata: {"response":{"id":"resp_1","status":"incomplete"}}\n\n';
+    expect(hold([delta, incompleteByEvent])).toEqual({ passed: delta, held: incompleteByEvent });
+
+    const failedByEvent = 'event: response.failed\ndata: {"response":{"id":"resp_1","status":"failed"}}\n\n';
+    expect(hold([delta, failedByEvent])).toEqual({ passed: delta, held: failedByEvent });
+
+    const failedPlainText = 'event: response.failed\ndata: upstream died\n\n';
+    expect(hold([delta, failedPlainText])).toEqual({ passed: delta, held: failedPlainText });
+
+    const messageDeltaByEvent = 'event: message_delta\ndata: {"delta":{"stop_reason":"end_turn"}}\n\n';
+    expect(hold(['event: content_block_delta\ndata: {"delta":{"type":"text_delta","text":"hi"}}\n\n', messageDeltaByEvent])).toEqual({
+      passed: 'event: content_block_delta\ndata: {"delta":{"type":"text_delta","text":"hi"}}\n\n',
+      held: messageDeltaByEvent,
+    });
+
+    const stringError = 'data: {"error":"rate limited"}\n\n';
+    expect(hold([delta, stringError])).toEqual({ passed: delta, held: stringError });
+  });
 });

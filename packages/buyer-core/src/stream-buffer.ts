@@ -9,6 +9,7 @@ export class BoundedChunkBuffer {
   private slabs: Uint8Array[] = [];
   private tailUsed = 0;
   private totalBytes = 0;
+  private totalAllocatedBytes = 0;
   private nextSlabBytes = INITIAL_SLAB_BYTES;
 
   constructor(maxBytes?: number) {
@@ -16,14 +17,19 @@ export class BoundedChunkBuffer {
       this.maxBytes = undefined;
       return;
     }
-    if (!Number.isFinite(maxBytes) || maxBytes < 1) {
-      throw new RangeError(`maxBytes must be a finite number >= 1, got ${maxBytes}`);
+    if (!Number.isFinite(maxBytes) || maxBytes < 0) {
+      throw new RangeError(`maxBytes must be a finite number >= 0, got ${maxBytes}`);
     }
-    this.maxBytes = Math.floor(maxBytes);
+    const floored = Math.floor(maxBytes);
+    this.maxBytes = floored === 0 ? 0 : floored;
   }
 
   get byteLength(): number {
     return this.totalBytes;
+  }
+
+  get allocatedBytes(): number {
+    return this.totalAllocatedBytes;
   }
 
   // Exposed for fragmentation tests verifying allocation count stays independent of chunk count.
@@ -52,6 +58,7 @@ export class BoundedChunkBuffer {
       const slab = new Uint8Array(size);
       slab.set(offset === 0 ? chunk : chunk.subarray(offset));
       this.slabs.push(slab);
+      this.totalAllocatedBytes += size;
       this.tailUsed = needed;
       this.totalBytes += needed;
       if (this.nextSlabBytes < MAX_SLAB_BYTES) {
@@ -91,6 +98,7 @@ export class BoundedChunkBuffer {
     this.slabs = [];
     this.tailUsed = 0;
     this.totalBytes = 0;
+    this.totalAllocatedBytes = 0;
     this.nextSlabBytes = INITIAL_SLAB_BYTES;
   }
 }

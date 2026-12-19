@@ -2,16 +2,19 @@ import { describe, expect, it } from 'vitest';
 import { BoundedChunkBuffer } from './stream-buffer.js';
 
 describe('BoundedChunkBuffer', () => {
-  it('rejects non-finite or < 1 maxBytes and floors valid fractional caps', () => {
-    for (const invalid of [Number.NaN, 0, -1, 0.5, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+  it('rejects non-finite or < 0 maxBytes and floors valid fractional caps', () => {
+    for (const invalid of [Number.NaN, -1, -0.5, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
       expect(() => new BoundedChunkBuffer(invalid)).toThrow(RangeError);
     }
+    expect(new BoundedChunkBuffer(0.5).maxBytes).toBe(0);
+    expect(Object.is(new BoundedChunkBuffer(-0).maxBytes, 0)).toBe(true);
     const buf = new BoundedChunkBuffer(4.9);
     expect(buf.maxBytes).toBe(4);
     expect(buf.tryAppend(new Uint8Array([1, 2, 3, 4]))).toBe(true);
     expect(buf.tryAppend(new Uint8Array([5]))).toBe(false);
     expect([...buf.takeUint8Array()]).toEqual([1, 2, 3, 4]);
     expect(buf.byteLength).toBe(0);
+    expect(buf.allocatedBytes).toBe(0);
     expect(buf.slabCount).toBe(0);
   });
 
@@ -105,5 +108,38 @@ describe('BoundedChunkBuffer', () => {
     expect(buf.byteLength).toBe(0);
     expect(buf.slabCount).toBe(0);
     expect([...buf.takeUint8Array()]).toEqual([]);
+  });
+
+  it('bounds allocated backing capacity to maxBytes including 0-byte and 1-byte remaining budgets', () => {
+    const zero = new BoundedChunkBuffer(0);
+    expect(zero.maxBytes).toBe(0);
+    expect(zero.allocatedBytes).toBe(0);
+    expect(zero.tryAppend(new Uint8Array(0))).toBe(true);
+    expect(zero.allocatedBytes).toBe(0);
+    expect(zero.slabCount).toBe(0);
+    expect(zero.tryAppend(new Uint8Array([1]))).toBe(false);
+    expect(zero.allocatedBytes).toBe(0);
+    expect(zero.byteLength).toBe(0);
+    expect(zero.slabCount).toBe(0);
+    expect([...zero.takeUint8Array()]).toEqual([]);
+
+    // 4096 cap with 4095 opening bytes leaves a 1-byte slab budget: backing allocation must stay <= 1 byte.
+    const one = new BoundedChunkBuffer(4096 - 4095);
+    expect(one.maxBytes).toBe(1);
+    expect(one.tryAppend(new Uint8Array([42]))).toBe(true);
+    expect(one.byteLength).toBe(1);
+    expect(one.allocatedBytes).toBe(1);
+    expect(one.slabCount).toBe(1);
+    expect(one.tryAppend(new Uint8Array([43]))).toBe(false);
+    expect(one.allocatedBytes).toBe(1);
+    expect([...one.takeUint8Array()]).toEqual([42]);
+    expect(one.allocatedBytes).toBe(0);
+
+    const multi = new BoundedChunkBuffer(5000);
+    expect(multi.tryAppend(new Uint8Array(100))).toBe(true);
+    expect(multi.allocatedBytes).toBe(4096);
+    expect(multi.tryAppend(new Uint8Array(4000))).toBe(true);
+    expect(multi.allocatedBytes).toBe(5000);
+    expect(multi.allocatedBytes).toBeLessThanOrEqual(multi.maxBytes!);
   });
 });

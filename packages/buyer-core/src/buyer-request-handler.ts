@@ -437,9 +437,6 @@ export class BuyerRequestHandler {
       let streamStartResponse: SerializedHttpResponse | null = null;
       let forwardStreamToCallbacks = false;
       let streamBuffer: BoundedChunkBuffer | null = null;
-      const tryAppendStreamChunk = (buffer: BoundedChunkBuffer, data: Uint8Array): boolean =>
-        (buffer.maxBytes === undefined || startBodyBytes + buffer.byteLength + data.length <= buffer.maxBytes)
-        && buffer.tryAppend(data);
       const releaseBuffers = (): void => {
         streamBuffer?.clear();
         sealedStream?.wire.clear();
@@ -641,9 +638,10 @@ export class BuyerRequestHandler {
             startBodyBytes = isDownload ? 0 : response.body.length;
             streamStartResponse = stripPeerControlledResponseHeaders(stripStreamingHeader(response));
             forwardStreamToCallbacks = nextForward;
-            streamBuffer = isDownload ? null : new BoundedChunkBuffer(enforceBufferLimit ? maxStreamBufferBytes : undefined);
+            const remainingBudget = Math.max(0, maxStreamBufferBytes - startBodyBytes);
+            streamBuffer = isDownload ? null : new BoundedChunkBuffer(enforceBufferLimit ? remainingBudget : undefined);
             sealedStream = nextStreamSession
-              ? { session: nextStreamSession, wire: new BoundedChunkBuffer(maxStreamBufferBytes) }
+              ? { session: nextStreamSession, wire: new BoundedChunkBuffer(remainingBudget) }
               : null;
             streamEndHold = sealedStream && forwardStreamToCallbacks ? new WorkerStreamEndHold() : null;
             debugLog(`[BuyerRequest] Stream started for ${req.requestId.slice(0, 8)}; idle-timeout=${streamIdleTimeoutMs}ms`);
@@ -707,7 +705,7 @@ export class BuyerRequestHandler {
           if (sealedStream) {
             // The wire bytes are kept for the response receipt: bound them too, since events
             // the opener ignores add wire bytes without any plaintext.
-            if (!tryAppendStreamChunk(sealedStream.wire, chunk.data)) {
+            if (!sealedStream.wire.tryAppend(chunk.data)) {
               failStreamBufferLimit();
               return;
             }
@@ -728,7 +726,7 @@ export class BuyerRequestHandler {
             }
           }
 
-          if (chunk.data.length > 0 && !tryAppendStreamChunk(buffer, chunk.data)) {
+          if (!buffer.tryAppend(chunk.data)) {
             failStreamBufferLimit();
             return;
           }
