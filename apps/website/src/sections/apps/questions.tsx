@@ -14,4 +14,8 @@ export const QUESTIONS: readonly FaqItem[] = [
     question: 'Do I need crypto to pay?',
     answer: <>No. Top up by card from the console, or use USDC if you prefer. Provider payments settle in USDC on Base. <a href="/docs/gateway/funding/">How funding works →</a></>,
   },
+  {
+    question: 'Is Antseed Gateway an OpenAI-compatible API gateway?',
+    answer: <>Yes. Antseed Gateway serves an OpenAI- and Anthropic-compatible API at <code>/v1</code>, with Chat Completions, Responses and Messages, so tools built for those APIs connect with a new API address, key and model. You pay per request, by card or USDC. <a href="/docs/gateway/api/">Calling the API →</a></>,
+  },
 ];
