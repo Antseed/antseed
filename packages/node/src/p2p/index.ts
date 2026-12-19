@@ -1,7 +1,6 @@
 export { type Identity, type IdentityStore, FileIdentityStore, loadOrCreateIdentity, identityFromPrivateKeyHex, signData, verifySignature, hexToBytes, bytesToHex, signUtf8, verifyUtf8 } from './identity.js';
 export { encodeFrame, decodeFrame, FrameDecoder, MessageMux, type MessageHandler } from './message-protocol.js';
 export { ConnectionManager, PeerConnection, type PeerEndpoint } from './connection-manager.js';
-export { isAllowedRemoteIceCandidate, sanitizeRemoteRtcSdp } from './webrtc-address-guard.js';
 export { type IceServer, type IceConfig, getDefaultIceConfig, buildIceConfig, needsTurnFallback, extractCandidateType } from './ice-config.js';
 export { KeepaliveManager, buildPongPayload, type KeepaliveConfig, type KeepaliveCallbacks, DEFAULT_PING_INTERVAL_MS, DEFAULT_PONG_TIMEOUT_MS, MAX_MISSED_PONGS } from './keepalive.js';
 export { NatTraversal, type NatMapping, type NatTraversalResult } from './nat-traversal.js';

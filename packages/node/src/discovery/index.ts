@@ -75,11 +75,6 @@ export {
   HttpMetadataResolver,
   MAX_METADATA_HTTP_RESPONSE_SIZE,
   type HttpMetadataResolverConfig,
-  type MetadataDispatchController,
-  type MetadataDispatchHandler,
-  type MetadataDispatchOptions,
-  type MetadataDispatcher,
-  type MetadataProxyMode,
 } from './http-metadata-resolver.js';
 export { DHTHealthMonitor, DEFAULT_HEALTH_THRESHOLDS, type DHTHealthSnapshot, type HealthThresholds } from './dht-health.js';
 export {

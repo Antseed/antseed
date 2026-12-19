@@ -17,13 +17,15 @@ import { DHTNode } from '../src/discovery/dht-node.js';
 import { HttpMetadataResolver } from '../src/discovery/http-metadata-resolver.js';
 import { METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metadata.js';
 import { formatPublicAddress, parsePublicAddress, unwrapBracketedHost } from '../src/discovery/public-address.js';
-import { buildSdpAuthEnvelope } from '../src/p2p/connection-auth.js';
+import { buildSdpAuthEnvelope, buildTcpEncAck } from '../src/p2p/connection-auth.js';
 import { ConnectionManager, PeerConnection } from '../src/p2p/connection-manager.js';
 import { getOrOpenOutboundConnection, parsePeerAddress } from '../src/p2p/outbound-connection.js';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
+import { createTransportCrypto, deriveSessionKeys, generateEphemeralKeyPair } from '../src/p2p/secure-channel.js';
 import { isAllowedRemoteIceCandidate, sanitizeRemoteRtcSdp } from '../src/p2p/webrtc-address-guard.js';
 import { ConnectionState } from '../src/types/connection.js';
 import type { PeerId, PeerInfo } from '../src/types/peer.js';
+import { CONNECTION_CAPABILITY_TCP_ENC_V1 } from '../src/types/protocol.js';
 
 const buyerIdentity = identityFromPrivateKeyHex('22'.repeat(32));
 const sellerIdentity = identityFromPrivateKeyHex('11'.repeat(32));
@@ -461,7 +463,7 @@ describe('SSRF address guard integration', () => {
   });
 
   it('blocks HttpMetadataResolver literal private/loopback hosts (including padded whitespace) without dialing', async () => {
-    const requestSpy = vi.spyOn(http, 'request');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
     const resolver = new HttpMetadataResolver({ timeoutMs: 100, failureCooldownMs: 0 });
     const blockedHosts = [
       '127.0.0.1',
@@ -482,10 +484,10 @@ describe('SSRF address guard integration', () => {
     for (const host of blockedHosts) {
       expect(await resolver.resolve({ host, port: 6882 }), host).toBeNull();
     }
-    expect(requestSpy).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it('blocks real http.request DNS resolution to loopback without opening a TCP socket', async () => {
+  it('blocks metadata DNS resolution to loopback without opening a TCP socket', async () => {
     const trap = await startLocalTrapServer();
     const resolver = new HttpMetadataResolver({
       timeoutMs: 200,
@@ -735,23 +737,170 @@ describe('SSRF address guard integration', () => {
     const staleFallbackPeer: PeerInfo = { ...peer, discoveryAddress: '34.134.97.10:6882' };
     const refreshedFallbackPeer: PeerInfo = { ...peer, discoveryAddress: '34.134.97.200:6882' };
     const originalPending = getOrOpenOutboundConnection(rotatingManager, staleFallbackPeer, caps, onOpened);
-    while (!releaseDeadFallback) {
-      await Promise.resolve();
-    }
+    await vi.waitFor(() => {
+      expect(releaseDeadFallback).toBeDefined();
+    });
     const refreshedA = getOrOpenOutboundConnection(rotatingManager, refreshedFallbackPeer, caps, onOpened);
     const refreshedB = getOrOpenOutboundConnection(rotatingManager, refreshedFallbackPeer, caps, onOpened);
-    releaseDeadFallback();
+    releaseDeadFallback!();
 
     await expect(originalPending).rejects.toThrow(/old fallback unreachable/);
-    while (!releaseReplacementBlocked) {
-      await Promise.resolve();
-    }
-    releaseReplacementBlocked();
+    await vi.waitFor(() => {
+      expect(releaseReplacementBlocked).toBeDefined();
+    });
+    releaseReplacementBlocked!();
 
     const [connA, connB] = await Promise.all([refreshedA, refreshedB]);
     expect(connA.state).toBe(ConnectionState.Open);
     expect(connB).toBe(connA);
     expect(onOpened).toHaveBeenCalledTimes(1);
+    expect(dialedEndpoints).toEqual([
+      { host: 'split-horizon.seller.example', port: 6882 },
+      { host: '34.134.97.10', port: 6882 },
+      { host: 'split-horizon.seller.example', port: 6882 },
+      { host: '34.134.97.200', port: 6882 },
+    ]);
+
+    // If the old fallback SUCCEEDS while refreshed callers with a rotated fallback are waiting,
+    // those refreshed waiters must replace the outdated fallback connection via one shared redial.
+    activeConn = undefined;
+    dialedEndpoints.length = 0;
+    onOpened.mockClear();
+    let releaseOldFallbackOpen: (() => void) | undefined;
+    let releaseSecondReplacementBlocked: (() => void) | undefined;
+    const succeedingOldFallbackManager = {
+      getConnection: vi.fn(() => activeConn),
+      registerPeerEndpoint: vi.fn((_peerId: PeerId, endpoint: { host: string; port: number }) => {
+        lastRegistered = endpoint;
+        dialedEndpoints.push(endpoint);
+      }),
+      createConnection: vi.fn((config: { remotePeerId: PeerId; isInitiator: boolean }) => {
+        const conn = new PeerConnection(config);
+        conn.on('error', () => {});
+        activeConn = conn;
+        if (lastRegistered?.host === 'split-horizon.seller.example') {
+          if (dialedEndpoints.length === 1) {
+            queueMicrotask(() => conn.fail(new BlockedAddressError('blocked initial advertised')));
+          } else {
+            releaseSecondReplacementBlocked = () => {
+              conn.fail(new BlockedAddressError('blocked replacement advertised'));
+            };
+          }
+        } else if (lastRegistered?.host === '34.134.97.10') {
+          releaseOldFallbackOpen = () => conn.setState(ConnectionState.Open);
+        } else {
+          queueMicrotask(() => conn.setState(ConnectionState.Open));
+        }
+        return conn;
+      }),
+    } as unknown as ConnectionManager;
+
+    const oldSuccessPending = getOrOpenOutboundConnection(succeedingOldFallbackManager, staleFallbackPeer, caps, onOpened);
+    await vi.waitFor(() => {
+      expect(releaseOldFallbackOpen).toBeDefined();
+    });
+    // A waiter with a blocked literal fallback must not poison the owner's valid fallback or tear it down.
+    const blockedWaiterPending = getOrOpenOutboundConnection(
+      succeedingOldFallbackManager,
+      { ...peer, discoveryAddress: '127.0.0.1:6882' },
+      caps,
+      onOpened,
+    );
+    const rotatedSuccessA = getOrOpenOutboundConnection(succeedingOldFallbackManager, refreshedFallbackPeer, caps, onOpened);
+    const rotatedSuccessB = getOrOpenOutboundConnection(succeedingOldFallbackManager, refreshedFallbackPeer, caps, onOpened);
+    // A waiter with the older fallback joining alongside rotated waiters must not receive the closed oldConn.
+    const staleWaiterPending = getOrOpenOutboundConnection(succeedingOldFallbackManager, staleFallbackPeer, caps, onOpened);
+    releaseOldFallbackOpen!();
+
+    const oldConn = await oldSuccessPending;
+    await vi.waitFor(() => {
+      expect(releaseSecondReplacementBlocked).toBeDefined();
+    });
+    releaseSecondReplacementBlocked!();
+
+    const [rotatedConnA, rotatedConnB, staleWaiterConn, blockedWaiterConn] = await Promise.all([
+      rotatedSuccessA,
+      rotatedSuccessB,
+      staleWaiterPending,
+      blockedWaiterPending,
+    ]);
+    expect(oldConn.state).toBe(ConnectionState.Closed);
+    expect(rotatedConnA).not.toBe(oldConn);
+    expect(rotatedConnA.state).toBe(ConnectionState.Open);
+    expect(rotatedConnB).toBe(rotatedConnA);
+    expect(staleWaiterConn).toBe(rotatedConnA);
+    expect(blockedWaiterConn).toBe(oldConn);
+    expect(onOpened).toHaveBeenCalledTimes(2);
+    expect(dialedEndpoints).toEqual([
+      { host: 'split-horizon.seller.example', port: 6882 },
+      { host: '34.134.97.10', port: 6882 },
+      { host: 'split-horizon.seller.example', port: 6882 },
+      { host: '34.134.97.200', port: 6882 },
+    ]);
+
+    // A later caller supplying a blocked discoveryAddress must reuse the healthy fallback connection
+    // instead of tearing it down to dial a blocked target.
+    const reusedAfterBlockedDiscovery = await getOrOpenOutboundConnection(
+      succeedingOldFallbackManager,
+      { ...peer, discoveryAddress: '127.0.0.1:6882' },
+      caps,
+      onOpened,
+    );
+    expect(reusedAfterBlockedDiscovery).toBe(rotatedConnA);
+    expect(rotatedConnA.state).toBe(ConnectionState.Open);
+    expect(dialedEndpoints).toHaveLength(4);
+
+    // If a replacement fallback dial fails after superseding an older fallback, a stale waiter
+    // must propagate the failure rather than resurrecting its already-superseded fallback.
+    activeConn = undefined;
+    dialedEndpoints.length = 0;
+    onOpened.mockClear();
+    let releaseInitialFallbackOpen: (() => void) | undefined;
+    let releaseFailingReplacementBlocked: (() => void) | undefined;
+    const failingReplacementManager = {
+      getConnection: vi.fn(() => activeConn),
+      registerPeerEndpoint: vi.fn((_peerId: PeerId, endpoint: { host: string; port: number }) => {
+        lastRegistered = endpoint;
+        dialedEndpoints.push(endpoint);
+      }),
+      createConnection: vi.fn((config: { remotePeerId: PeerId; isInitiator: boolean }) => {
+        const conn = new PeerConnection(config);
+        conn.on('error', () => {});
+        activeConn = conn;
+        if (lastRegistered?.host === 'split-horizon.seller.example') {
+          if (dialedEndpoints.length === 1) {
+            queueMicrotask(() => conn.fail(new BlockedAddressError('blocked initial advertised')));
+          } else {
+            releaseFailingReplacementBlocked = () => {
+              conn.fail(new BlockedAddressError('blocked replacement advertised'));
+            };
+          }
+        } else if (lastRegistered?.host === '34.134.97.10') {
+          releaseInitialFallbackOpen = () => conn.setState(ConnectionState.Open);
+        } else {
+          queueMicrotask(() => conn.fail(new Error('replacement fallback unreachable')));
+        }
+        return conn;
+      }),
+    } as unknown as ConnectionManager;
+
+    const initialOldPending = getOrOpenOutboundConnection(failingReplacementManager, staleFallbackPeer, caps, onOpened);
+    await vi.waitFor(() => {
+      expect(releaseInitialFallbackOpen).toBeDefined();
+    });
+    const rotatedFailPending = getOrOpenOutboundConnection(failingReplacementManager, refreshedFallbackPeer, caps, onOpened);
+    const staleFailWaiterPending = getOrOpenOutboundConnection(failingReplacementManager, staleFallbackPeer, caps, onOpened);
+    releaseInitialFallbackOpen!();
+
+    const supersededConn = await initialOldPending;
+    await vi.waitFor(() => {
+      expect(releaseFailingReplacementBlocked).toBeDefined();
+    });
+    releaseFailingReplacementBlocked!();
+
+    await expect(rotatedFailPending).rejects.toThrow(/replacement fallback unreachable/);
+    await expect(staleFailWaiterPending).rejects.toThrow(/replacement fallback unreachable/);
+    expect(supersededConn.state).toBe(ConnectionState.Closed);
     expect(dialedEndpoints).toEqual([
       { host: 'split-horizon.seller.example', port: 6882 },
       { host: '34.134.97.10', port: 6882 },
@@ -922,5 +1071,84 @@ describe('SSRF address guard integration', () => {
     expect(imdsConn.state).toBe(ConnectionState.Failed);
     expect(imdsConn.failureReason).toBeInstanceOf(BlockedAddressError);
     expect(fakeRtc.setRemoteDescription).toHaveBeenCalledTimes(1);
+  });
+
+  it('delivers initial encrypted TCP frames coalesced with the enc-ack line to onOpened listeners', async () => {
+    const sockets = new Set<net.Socket>();
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+      let buf = Buffer.alloc(0);
+      const onData = (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        const nl = buf.indexOf(0x0a);
+        if (nl === -1) return;
+        socket.off('data', onData);
+        const intro = JSON.parse(buf.subarray(0, nl).toString('utf8')) as {
+          auth: { peerId: string; nonce: string };
+          enc: { pub: string };
+        };
+        const responderEphemeral = generateEphemeralKeyPair();
+        const ack = buildTcpEncAck(
+          sellerIdentity.wallet,
+          sellerIdentity.peerId,
+          responderEphemeral.publicKeyHex,
+          intro.auth.nonce,
+        );
+        const keys = deriveSessionKeys(
+          responderEphemeral.privateKey,
+          intro.enc.pub,
+          {
+            initiatorPeerId: intro.auth.peerId,
+            responderPeerId: sellerIdentity.peerId,
+            initiatorNonce: intro.auth.nonce,
+            responderNonce: ack.nonce,
+            initiatorPubHex: intro.enc.pub,
+            responderPubHex: responderEphemeral.publicKeyHex,
+          },
+          false,
+        );
+        const encryptedInitialFrame = createTransportCrypto(keys).encryptor.encrypt(
+          Buffer.from('coalesced-initial-frame', 'utf8'),
+        );
+        // Send the handshake ack line and first encrypted frame in one TCP write.
+        socket.write(Buffer.concat([Buffer.from(`${JSON.stringify(ack)}\n`, 'utf8'), encryptedInitialFrame]));
+      };
+      socket.on('data', onData);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as net.AddressInfo;
+    cleanups.push(async () => {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+
+    const buyer = new ConnectionManager(undefined, { allowPrivateAddresses: true });
+    managers.push(buyer);
+    buyer.setLocalIdentity(buyerIdentity);
+
+    const peer: PeerInfo = {
+      peerId: sellerIdentity.peerId,
+      lastSeen: Date.now(),
+      providers: ['openai'],
+      publicAddress: `127.0.0.1:${port}`,
+      capabilities: [CONNECTION_CAPABILITY_TCP_ENC_V1],
+    };
+    const received: string[] = [];
+    const conn = await getOrOpenOutboundConnection(
+      buyer,
+      peer,
+      new Map<PeerId, Set<string>>(),
+      (opened) => {
+        opened.on('message', (payload: Uint8Array) => {
+          received.push(Buffer.from(payload).toString('utf8'));
+        });
+      },
+      { allowPrivateAddresses: true },
+    );
+    expect(conn.transportDescription).toBe('tcp-encrypted');
+    await vi.waitFor(() => {
+      expect(received).toEqual(['coalesced-initial-frame']);
+    });
   });
 });

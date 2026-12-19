@@ -145,8 +145,16 @@ function adaptDialLookup(
         );
         const failure = validate(hostname, records.map((entry) => entry.address));
         if (failure) { callback(failure as NodeJS.ErrnoException, options.all ? [] : ''); return; }
-        if (options.all) callback(null, records);
-        else callback(null, records[0]!.address, records[0]!.family);
+        const filtered = options.family === 4 || options.family === 6
+          ? records.filter((entry) => entry.family === options.family)
+          : records;
+        if (filtered.length === 0) {
+          const err = Object.assign(new Error(`getaddrinfo ENOTFOUND ${hostname}`), { code: 'ENOTFOUND' });
+          callback(err as NodeJS.ErrnoException, options.all ? [] : '');
+          return;
+        }
+        if (options.all) callback(null, filtered);
+        else callback(null, filtered[0]!.address, filtered[0]!.family);
       },
       (err) => callback((err instanceof Error ? err : new Error(String(err))) as NodeJS.ErrnoException, options.all ? [] : ''),
     );

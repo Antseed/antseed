@@ -1,8 +1,6 @@
 import type { Command } from 'commander';
 import chalk from 'chalk';
 import ora from 'ora';
-import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { getGlobalOptions } from '../types.js';
 import { parseVerifierCapabilities } from '../../../plugins/verifier.js';
 import { loadConfig } from '../../../config/loader.js';
@@ -13,11 +11,9 @@ import {
 import {
   buildBuyerBootstrapNodes,
   computeBuyerDiscoveryScope,
-  matchesBuyerDiscoveryScope,
-  type BuyerDiscoveryScope,
 } from '../../../config/buyer-network.js';
 import { networkNodeOptions } from '../../../config/network.js';
-import { parsePersistedPeers } from '../../../proxy/buyer-proxy.js';
+import { loadBuyerSnapshot } from '../../../discovery/network-snapshot.js';
 import { buildPaymentsConfig } from './chain-config-helper.js';
 import { resolveEffectiveBuyerConfig } from '../../../config/effective.js';
 import {
@@ -46,32 +42,6 @@ interface MatchingServiceEntry {
   cachedInputUsdPerMillion: number | null;
   tags: string[];
   protocols: string[];
-}
-
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function loadPeersFromBuyerDaemon(
-  dataDir: string,
-  expectedScope?: BuyerDiscoveryScope,
-): Promise<PeerInfo[] | null> {
-  try {
-    const raw = await readFile(join(dataDir, 'buyer.state.json'), 'utf-8');
-    const parsed = JSON.parse(raw) as { state?: unknown; pid?: unknown };
-    if (parsed.state !== 'connected') return null;
-    if (typeof parsed.pid !== 'number' || !isProcessAlive(parsed.pid)) return null;
-    if (!matchesBuyerDiscoveryScope(parsed, expectedScope)) return null;
-    const peers = parsePersistedPeers(parsed);
-    return peers.length > 0 ? peers : null;
-  } catch {
-    return null;
-  }
 }
 
 function normalizePeerId(raw: string): string | null {
@@ -341,12 +311,13 @@ export function registerNetworkPeerCommand(networkCmd: Command): void {
       const config = await loadConfig(globalOpts.config);
       const effectiveBuyerConfig = resolveEffectiveBuyerConfig({ config });
 
-      const cachedPeers = await loadPeersFromBuyerDaemon(
+      const snapshot = await loadBuyerSnapshot(
         globalOpts.dataDir,
         computeBuyerDiscoveryScope(config.network),
+        { maxPeerAgeMs: null },
       );
       let match: PeerInfo | null =
-        cachedPeers?.find((p) => p.peerId.toLowerCase() === normalized) ?? null;
+        snapshot?.peers.find((p) => p.peerId.toLowerCase() === normalized) ?? null;
       let sourceLabel = match ? 'buyer daemon cache' : '';
 
       // Fall back to a live DHT lookup when the cache misses or the daemon

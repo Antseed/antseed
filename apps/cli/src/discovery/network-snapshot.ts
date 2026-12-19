@@ -40,21 +40,30 @@ function isProcessAlive(pid: number): boolean {
 /** Peers a buyer daemon last saw longer ago than this are not trusted as the network. */
 export const BUYER_SNAPSHOT_MAX_AGE_MS = 15 * 60_000
 
+export interface LoadBuyerSnapshotOptions {
+  /** Max peer age in ms. Defaults to `BUYER_SNAPSHOT_MAX_AGE_MS`; pass `null` to use the carry-forward TTL. */
+  maxPeerAgeMs?: number | null
+}
+
 /**
  * A live buyer daemon's persisted peer list (already enriched and scored, so
  * no chain reads at all). Null unless it is connected, its PID is alive and
- * it saw peers within `BUYER_SNAPSHOT_MAX_AGE_MS`: a recycled PID or an idle
- * daemon's old file never serves an old network.
+ * it saw peers within `maxPeerAgeMs` (default `BUYER_SNAPSHOT_MAX_AGE_MS`):
+ * a recycled PID or an idle daemon's old file never serves an old network.
  */
 export async function loadBuyerSnapshot(
   dataDir: string,
   expectedScope?: BuyerDiscoveryScope,
+  options?: LoadBuyerSnapshotOptions,
 ): Promise<NetworkSnapshot | null> {
   try {
     const parsed = JSON.parse(await readFile(join(dataDir, 'buyer.state.json'), 'utf-8')) as { state?: unknown; pid?: unknown; onChainStatsRefreshedAt?: unknown }
     if (parsed.state !== 'connected' || typeof parsed.pid !== 'number' || !isProcessAlive(parsed.pid)) return null
     if (!matchesBuyerDiscoveryScope(parsed, expectedScope)) return null
-    const peers = parsePersistedPeers(parsed, Date.now(), BUYER_SNAPSHOT_MAX_AGE_MS)
+    const maxPeerAgeMs = options?.maxPeerAgeMs === null
+      ? undefined
+      : (options?.maxPeerAgeMs ?? BUYER_SNAPSHOT_MAX_AGE_MS)
+    const peers = parsePersistedPeers(parsed, Date.now(), maxPeerAgeMs)
     if (peers.length === 0) return null
     const refreshedAt = typeof parsed.onChainStatsRefreshedAt === 'number' && Number.isFinite(parsed.onChainStatsRefreshedAt) ? parsed.onChainStatsRefreshedAt : null
     return { peers, onChainStatsRefreshedAt: refreshedAt, sourceLabel: `buyer daemon (pid ${parsed.pid})` }

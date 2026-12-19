@@ -11,8 +11,6 @@ import type { NetworkCLIConfig } from './types.js'
 export interface BuyerDiscoveryScope {
   /** Canonical identifier for the active discovery network and private-address policy. */
   scope: string
-  /** True when isolated discovery or private-address dialing is active (legacy unscoped caches must not hydrate). */
-  isolated: boolean
 }
 
 export function buildBuyerBootstrapEntries(
@@ -61,16 +59,15 @@ export function buildBuyerBootstrapNodes(
 export function computeBuyerDiscoveryScope(network: NetworkCLIConfig | undefined): BuyerDiscoveryScope {
   const noOfficialBootstrap = network?.noOfficialBootstrap === true
   const allowPrivateAddresses = allowsPrivateAddresses(network)
-  const bootstrapNodes = buildBuyerBootstrapNodes(network)
-    .map((entry) => `${entry.host.trim().toLowerCase()}:${entry.port}`)
-    .sort()
+  const bootstrapNodes = [...new Set(
+    buildBuyerBootstrapNodes(network).map((entry) => `${entry.host.trim().toLowerCase()}:${entry.port}`),
+  )].sort()
   return {
     scope: JSON.stringify({
       noOfficialBootstrap,
       allowPrivateAddresses,
       bootstrapNodes,
     }),
-    isolated: noOfficialBootstrap || allowPrivateAddresses,
   }
 }
 
@@ -83,10 +80,7 @@ export function matchesBuyerDiscoveryScope(
     && typeof (parsed as { discoveryScope?: unknown }).discoveryScope === 'string'
     ? (parsed as { discoveryScope: string }).discoveryScope
     : null
-  if (savedScope !== null) {
-    return savedScope === expected.scope
-  }
-  return !expected.isolated
+  return savedScope !== null && savedScope === expected.scope
 }
 
 /**

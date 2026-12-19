@@ -9,28 +9,41 @@ import { computeBuyerDiscoveryScope } from '../config/buyer-network.js'
 import { configFromObject } from '../config/loader.js'
 import { BUYER_SNAPSHOT_MAX_AGE_MS, discoverNetwork, loadBuyerSnapshot } from './network-snapshot.js'
 
-function buyerState(lastSeen: number, extra: Record<string, unknown> = {}): string {
+function buyerState(dirs: string[], lastSeen: number, extra: Record<string, unknown> = {}): string {
   const dir = mkdtempSync(join(tmpdir(), 'buyer-snapshot-'))
+  dirs.push(dir)
   const peer = { peerId: 'd'.repeat(40), providers: ['alpha'], capabilities: ['transport.webrtc.v1'], lastSeen }
   writeFileSync(join(dir, 'buyer.state.json'), JSON.stringify({ state: 'connected', pid: process.pid, discoveredPeers: [peer], ...extra }))
   return dir
 }
 
 test('a buyer daemon\'s peer list is used only while its peers are recent and match the active discovery scope', async () => {
-  assert.equal((await loadBuyerSnapshot(buyerState(Date.now())))?.peers.length, 1)
-  // A recycled PID or an idle daemon's old file never serves an old network.
-  assert.equal(await loadBuyerSnapshot(buyerState(Date.now() - BUYER_SNAPSHOT_MAX_AGE_MS - 1_000)), null)
+  const dirs: string[] = []
+  try {
+    assert.equal((await loadBuyerSnapshot(buyerState(dirs, Date.now())))?.peers.length, 1)
+    // A recycled PID or an idle daemon's old file never serves an old network.
+    assert.equal(await loadBuyerSnapshot(buyerState(dirs, Date.now() - BUYER_SNAPSHOT_MAX_AGE_MS - 1_000)), null)
 
-  const publicScope = computeBuyerDiscoveryScope({ bootstrapNodes: [] })
-  const isolatedScope = computeBuyerDiscoveryScope({
-    bootstrapNodes: ['127.0.0.1:16881'],
-    noOfficialBootstrap: true,
-    allowPrivateIPs: true,
-  })
-  const publicDir = buyerState(Date.now(), { discoveryScope: publicScope.scope })
-  assert.equal((await loadBuyerSnapshot(publicDir, publicScope))?.peers.length, 1)
-  assert.equal(await loadBuyerSnapshot(publicDir, isolatedScope), null)
-  assert.equal(await loadBuyerSnapshot(buyerState(Date.now()), isolatedScope), null)
+    const publicScope = computeBuyerDiscoveryScope({ bootstrapNodes: [] })
+    const isolatedScope = computeBuyerDiscoveryScope({
+      bootstrapNodes: ['127.0.0.1:16881'],
+      noOfficialBootstrap: true,
+      allowPrivateIPs: true,
+    })
+    const publicDir = buyerState(dirs, Date.now(), { discoveryScope: publicScope.scope })
+    assert.equal((await loadBuyerSnapshot(publicDir, publicScope))?.peers.length, 1)
+    assert.equal(await loadBuyerSnapshot(publicDir, isolatedScope), null)
+    // Legacy unscoped caches (missing discoveryScope) are rejected in both isolated and public modes.
+    const unscopedDir = buyerState(dirs, Date.now())
+    assert.equal(await loadBuyerSnapshot(unscopedDir, isolatedScope), null)
+    assert.equal(await loadBuyerSnapshot(unscopedDir, publicScope), null)
+    // Callers may override maxPeerAgeMs (e.g., `network peer` passes null to use carry-forward TTL).
+    const olderPublicDir = buyerState(dirs, Date.now() - BUYER_SNAPSHOT_MAX_AGE_MS - 1_000, { discoveryScope: publicScope.scope })
+    assert.equal(await loadBuyerSnapshot(olderPublicDir, publicScope), null)
+    assert.equal((await loadBuyerSnapshot(olderPublicDir, publicScope, { maxPeerAgeMs: null }))?.peers.length, 1)
+  } finally {
+    await Promise.all(dirs.map((dir) => rm(dir, { recursive: true, force: true })))
+  }
 })
 
 test('live CLI discovery honors isolated local network settings without contacting official bootstrap nodes', async () => {

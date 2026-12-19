@@ -2892,18 +2892,19 @@ export class BuyerProxy {
     try {
       const raw = await readFile(this._stateFile, 'utf-8')
       const parsed = JSON.parse(raw) as unknown
-      // Cooldowns survive a restart — a peer that died ten seconds before we
-      // exited is still dead — but the parser clamps anything expired or
-      // impossibly distant, so a restart can never extend one. Nothing new can
-      // escalate until a success re-establishes that the buyer is healthy.
-      this._peerHealth = parsePersistedPeerHealth(parsed, this._now())
-      this._sellerHealth = SellerHealthBook.parse((parsed as { sellerHealth?: unknown }).sellerHealth, this._now())
       this._persistedPeersMismatched = false
       if (!matchesBuyerDiscoveryScope(parsed, this._discoveryScope)) {
         this._persistedPeersMismatched = true
         log(`Skipping cached peers in ${this._stateFile}: discovery scope mismatch`)
         return
       }
+      // Cooldowns survive a restart within the same discovery scope — a peer
+      // that died ten seconds before we exited is still dead — but the parser
+      // clamps anything expired or impossibly distant, so a restart can never
+      // extend one. Nothing new can escalate until a success re-establishes
+      // that the buyer is healthy.
+      this._peerHealth = parsePersistedPeerHealth(parsed, this._now())
+      this._sellerHealth = SellerHealthBook.parse((parsed as { sellerHealth?: unknown }).sellerHealth, this._now())
       const peers = parsePersistedPeers(parsed)
       if (peers.length === 0) {
         return
@@ -3173,14 +3174,24 @@ export class BuyerProxy {
     const sessionOverrides = state === 'connected'
       ? { pinnedPeerId: this._pinnedPeer, defaultRoutedModel: this._defaultRoutedModel, defaultRouter: this._defaultRouterJson }
       : {}
-    // If hydration skipped peers from another discovery scope, clear the stale list atomically
-    // before marking this process connected so snapshot readers never pair old-scope peers with our live PID.
-    const clearingMismatchedPeers = state === 'connected'
-      && this._persistedPeersMismatched
-      && !this._peerListSaved
-      && !this._firstPeerListQueued
-      && this._cachedPeers.length === 0
-    const clearedPeersPatch = clearingMismatchedPeers ? this._peersStatePatch() : {}
+    // While mismatched previous-scope peers may still sit on disk, include the current peer-list
+    // patch, new discoveryScope, and reset health maps directly in the `connected` write so a
+    // failed earlier peer write can never leave old-scope peers or cooldowns paired with our live PID.
+    const rewritingMismatchedPeers = state === 'connected' && this._persistedPeersMismatched
+    const epochAtWrite = this._cacheMutationEpoch
+    const now = this._now()
+    if (rewritingMismatchedPeers) {
+      this._peerHealth = prunePeerHealth(this._peerHealth, now)
+    }
+    const mismatchedPeersPatch = rewritingMismatchedPeers
+      ? {
+        ...this._peersStatePatch(),
+        peerHealth: serializePeerHealth(this._peerHealth),
+        sellerHealth: this._sellerHealth.serialize(now),
+        peerHealthUpdatedAt: now,
+      }
+      : {}
+    const includedPeers = rewritingMismatchedPeers && this._cachedPeers.length > 0
     const written = await this._mergeStateFile({
       state,
       pid: process.pid,
@@ -3192,10 +3203,14 @@ export class BuyerProxy {
         maxReserveAmountUsdc: this._maxReserveAmountUsdc,
       },
       ...sessionOverrides,
-      ...clearedPeersPatch,
+      ...mismatchedPeersPatch,
     })
-    if (clearingMismatchedPeers && written) {
+    if (rewritingMismatchedPeers && written) {
       this._persistedPeersMismatched = false
+      if (includedPeers) this._peerListSaved = true
+      if (this._cacheMutationEpoch === epochAtWrite) {
+        this._peersPersistPending = false
+      }
     }
   }
 
@@ -3349,15 +3364,13 @@ export class BuyerProxy {
     const onChainRefreshedAt = this._cachedPeers
       .map((p) => p.onChainStatsFetchedAt ?? 0)
       .reduce((max, v) => (v > max ? v : max), 0)
+    const updateRefreshTime = onChainRefreshedAt > 0 || this._persistedPeersMismatched
     return {
       discoveredPeers: peers,
       peersUpdatedAt: Date.now(),
       ...(this._discoveryScope ? { discoveryScope: this._discoveryScope.scope } : {}),
-      ...(onChainRefreshedAt > 0
-        ? { onChainStatsRefreshedAt: onChainRefreshedAt }
-        : this._persistedPeersMismatched
-          ? { onChainStatsRefreshedAt: undefined }
-          : {}),
+      // mergeJsonStateFile deletes keys whose patch value is explicitly undefined.
+      ...(updateRefreshTime ? { onChainStatsRefreshedAt: onChainRefreshedAt > 0 ? onChainRefreshedAt : undefined } : {}),
     }
   }
 
