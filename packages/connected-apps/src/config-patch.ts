@@ -1355,7 +1355,7 @@ function applyCodexConfigPatch(patch: CodexConfigPatchDef, t: ResolvedTarget, ws
 export async function finishConfigPatch(
   patch: ConfigPatchDef,
   target: ConfigPatchTarget | number,
-  options: { isCurrent?: () => boolean } = {},
+  options: { isCurrent?: () => boolean; onNotice?: (message: string) => void } = {},
 ): Promise<void> {
   await finishConfigPatchWithCapabilities(patch, target, options);
 }
@@ -1364,7 +1364,7 @@ export async function finishConfigPatch(
 export async function finishConfigPatchWithCapabilities(
   patch: ConfigPatchDef,
   target: ConfigPatchTarget | number,
-  options: { isCurrent?: () => boolean } = {},
+  options: { isCurrent?: () => boolean; onNotice?: (message: string) => void } = {},
 ): Promise<WrittenModels['capabilities']> {
   if (patch.format !== 'codex') return undefined;
   return finishCodexConfigPatch(patch, resolveTarget(target), options);
@@ -1447,7 +1447,8 @@ function readPiSelection(settingsPath: string, settings: JsonObject): JsonObject
 
 function applyPiProviderToFiles(modelsPath: string, settingsPath: string, patch: PiConfigPatchDef, baseURL: string, t: ResolvedTarget): void {
   backupConfigFile(modelsPath);
-  const config = readConfigPatchFile(modelsPath);
+  const previousModels = existsSync(modelsPath) ? readFileSync(modelsPath, 'utf8') : null;
+  const config: JsonObject = previousModels === null ? {} : parseJsoncObject(previousModels, modelsPath);
   backupConfigFile(settingsPath);
   const settings = readConfigPatchFile(settingsPath);
   const compatible = piCompatibleTarget(t, settings);
@@ -1474,13 +1475,19 @@ function applyPiProviderToFiles(modelsPath: string, settingsPath: string, patch:
       : savedList(asObject(providers[patch.providerKey])['models']),
   };
   config['providers'] = providers;
-  writeJsonFile(modelsPath, config);
 
   const saved = readPiSelection(settingsPath, settings);
+  const previousSelection = structuredClone(saved);
   const selected = pick.selected;
   if (selected) {
     if (settings['defaultProvider'] !== patch.providerKey && !isAntseedPiProvider(settings['defaultProvider'])) {
-      Object.assign(saved, pickKeys(settings, ['defaultProvider', 'defaultModel']));
+      // Removing one of the shared Pi providers can temporarily leave both keys absent.
+      const selection = pickKeys(settings, ['defaultProvider', 'defaultModel']);
+      if (Object.keys(selection).length > 0) {
+        delete saved['defaultProvider'];
+        delete saved['defaultModel'];
+        Object.assign(saved, selection);
+      }
     }
     settings['defaultProvider'] = patch.providerKey;
     settings['defaultModel'] = selected;
@@ -1494,8 +1501,21 @@ function applyPiProviderToFiles(modelsPath: string, settingsPath: string, patch:
   }
   const staging = t.modelsLoaded && Object.keys(before).length > 0
     && JSON.stringify(before) !== JSON.stringify(saved['piCompaction']);
-  rememberSelection(settingsPath, staging ? { ...saved, piCompactionBeforeWrite: before } : saved);
-  writeJsonFile(settingsPath, settings);
+  writeJsonFile(modelsPath, config);
+  let selectionWritten = false;
+  try {
+    rememberSelection(settingsPath, staging ? { ...saved, piCompactionBeforeWrite: before } : saved);
+    selectionWritten = true;
+    writeJsonFile(settingsPath, settings);
+  } catch (error) {
+    // Pi reads the two files together. Keep the last working pair, including
+    // any user edits since the first-connect backup.
+    if (previousModels === null) unlinkSync(modelsPath);
+    else writePrivateFile(modelsPath, previousModels);
+    if (selectionWritten) rememberSelection(settingsPath, previousSelection);
+    throw error;
+  }
+  // The new budgets are live now, even if clearing the staging record fails.
   if (staging) rememberSelection(settingsPath, saved);
 }
 
