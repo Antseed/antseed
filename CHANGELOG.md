@@ -9,6 +9,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Changed
 
 - Website: the October funding post opens with a dated update line that gives the $5.7M total from the December announcement and links to it, so readers and search answers quoting the older post see the current total.
+
 ### Fixed
 
 - Website: on a phone, the homepage hero again offers the Telegram guide into Antseed Desktop ("Get Antseed Desktop →"); computers keep the prompt for a coding agent.
