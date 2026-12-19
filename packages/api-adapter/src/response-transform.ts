@@ -9,10 +9,14 @@ import {
   type CanonicalLlmResponse,
 } from './canonical.js';
 import {
+  emitResponsesContentDelta,
+  emitResponsesContentDone,
+  responsesMessagePart,
   encodeJson,
   encodeText,
   endedWithoutAnswer,
   extractErrorMessage,
+  isNonEmptyString,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
   parseJsonObject,
@@ -27,6 +31,8 @@ export interface ServiceApiResponseTransformOptions {
   fallbackModel?: string | null;
   /** The client takes the model's reasoning (see `includeReasoning` on transformRequest). */
   includeReasoning?: boolean;
+  /** The client asked for JSON output (see `structuredOutput` on transformRequest). */
+  structuredOutput?: boolean;
 }
 
 export interface ServiceApiResponseTransformResult {
@@ -40,7 +46,7 @@ export interface ServiceApiResponseTransformResult {
 
 type ResponseNormalizer = (
   body: Record<string, unknown>,
-  fallbacks: { id: string; model: string; requestedModel?: string | null },
+  fallbacks: { id: string; model: string; requestedModel?: string | null; structuredOutput?: boolean },
 ) => CanonicalLlmResponse;
 type ResponseRenderer = (response: CanonicalLlmResponse) => Record<string, unknown>;
 
@@ -84,6 +90,7 @@ export function transformResponseWithOutcome(
     id: fallbackResponseId(response.requestId, options.to),
     model: options.fallbackModel ?? 'unknown',
     requestedModel: options.fallbackModel ?? null,
+    structuredOutput: options.structuredOutput === true,
   });
   const { reasoning: _reasoning, reasoningModel: _reasoningModel, ...withoutReasoning } = normalized;
   const canonical: CanonicalLlmResponse = options.includeReasoning === true ? normalized : withoutReasoning;
@@ -110,7 +117,9 @@ export function transformResponseWithOutcome(
 
 function canonicalEndedWithoutAnswer(canonical: CanonicalLlmResponse): boolean {
   if (canonical.incomplete) return false;
-  const hasText = canonical.output.some((item) => item.type === 'text' && item.text.trim().length > 0);
+  // A refusal is the model's answer, as text is.
+  const hasText = canonical.output.some((item) => (item.type === 'text' && isNonEmptyString(item.text))
+    || (item.type === 'refusal' && isNonEmptyString(item.refusal)));
   const hasToolCalls = canonical.output.some((item) => item.type === 'function_call');
   return endedWithoutAnswer(hasText, hasToolCalls, canonical.stopReason);
 }
@@ -269,9 +278,16 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
 
   if (response.reasoning) pushChunk({ reasoning_content: response.reasoning });
   let toolCallIndex = 0;
+  let hasRefusal = false;
   for (const item of response.output) {
     if (item.type === 'text') {
       if (item.text.length > 0) pushChunk({ content: item.text });
+      continue;
+    }
+    if (item.type === 'refusal') {
+      if (item.refusal.length === 0) continue;
+      hasRefusal = true;
+      pushChunk({ refusal: item.refusal });
       continue;
     }
     pushChunk({
@@ -287,7 +303,7 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
     });
   }
 
-  pushChunk({}, openAIChatFinishReason(response.stopReason, response.incomplete === true, response.output.some((item) => item.type === 'function_call')), {
+  pushChunk({}, openAIChatFinishReason(response.stopReason, response.incomplete === true, toolCallIndex > 0, hasRefusal), {
     prompt_tokens: response.usage.inputTokens,
     completion_tokens: response.usage.outputTokens,
     total_tokens: response.usage.inputTokens + response.usage.outputTokens,
@@ -323,32 +339,12 @@ function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
         item: { ...outputItem, status: 'in_progress', content: [] },
       });
       for (const [contentIndex, part] of content.entries()) {
-        pushEvent('response.content_part.added', {
-          output_index: outputIndex,
-          item_id: outputItem.id,
-          content_index: contentIndex,
-          part: { ...part, text: '' },
-        });
-        pushEvent('response.output_text.delta', {
-          output_index: outputIndex,
-          item_id: outputItem.id,
-          content_index: contentIndex,
-          delta: typeof part.text === 'string' ? part.text : '',
-          logprobs: [],
-        });
-        pushEvent('response.output_text.done', {
-          output_index: outputIndex,
-          item_id: outputItem.id,
-          content_index: contentIndex,
-          text: typeof part.text === 'string' ? part.text : '',
-          logprobs: [],
-        });
-        pushEvent('response.content_part.done', {
-          output_index: outputIndex,
-          item_id: outputItem.id,
-          content_index: contentIndex,
-          part,
-        });
+        const location = { output_index: outputIndex, item_id: outputItem.id, content_index: contentIndex };
+        const [kind, field] = part.type === 'refusal' ? ['refusal', 'refusal'] as const : ['output_text', 'text'] as const;
+        const value = part[field];
+        pushEvent('response.content_part.added', { ...location, part: responsesMessagePart(kind, '') });
+        emitResponsesContentDelta(pushEvent, location, kind, typeof value === 'string' ? value : '');
+        emitResponsesContentDone(pushEvent, location, part);
       }
       pushEvent('response.output_item.done', { output_index: outputIndex, item: outputItem });
       continue;

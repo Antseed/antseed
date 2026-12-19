@@ -1,3 +1,4 @@
+export { assessSchemaCompatibility, createSchemaCompatibilityChecker, type SchemaProblem } from './schema-compatibility.js';
 export { createMp4Inspector, type Mp4Facts } from './mp4.js';
 export { isSpeechAudio, inlineAudioSeconds } from './speech-audio.js';
 export { base64Bytes } from './data-url.js';

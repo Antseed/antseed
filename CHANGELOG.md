@@ -94,6 +94,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Gateway: the low-credits alert counts a workspace's credits plus the USDC still in its wallet. Credits are capped at the wallet's credit limit, so after a large top-up the alert fired, and repeated, while most of the funds waited in the wallet to be swept in. Alerts now also report `funds_usd`, and `suggested_topup_usd` counts the wallet.
 
+### Fixed
+
+- API adapter (`@antseed/api-adapter`) and buyer proxy: translations between Chat Completions, Responses and Messages keep JSON output schemas, strict tools, the parallel tool call setting and refusals, and are declined when the target cannot enforce the schemas. For a JSON output request, a streamed Messages refusal no longer arrives as answer text. The buyer proxy skips sellers that cannot keep a request's schemas, answers 400 naming the field when only the schemas keep every allowed seller out, and checks a pinned seller's price limits against the provider it will use. The buyer proxy reports seller health failures only for routes the buyer and gateway policies would allow. While the first discovery still runs, automatic routing and router ranking answer a retryable 503 instead, as a compatible seller may yet be found; a pinned seller already discovered that cannot keep the schemas answers the 400 at once. A translated Responses stream now ends with an error rather than as complete when text or refusal content it left out would have to go before content already delivered in the same output field (Messages shows text and refusals in one block; Chat keeps them apart). A translated Responses JSON stream whose delivered text differs from the finished answer, apart from surrounding whitespace, also ends with an error, and a Messages refusal streamed as ordinary text completes for Responses clients, as it does unstreamed.
+
 ## 2026-12-12 — CLI 0.1.280, Node 0.2.205, Desktop 0.2.112
 
 ### Packages

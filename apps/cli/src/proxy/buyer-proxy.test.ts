@@ -20,6 +20,8 @@ import {
   buyerFault,
   computeTrustScore,
   requestBodyService,
+  SELF_HEALTH_ERROR_STATUS,
+  SELLER_SELF_HEALTH_FAILING_CODE,
   type ModelRoutingPreferences,
   type RouteSelectionContext,
   type RouteRecommendation,
@@ -33,11 +35,12 @@ import {
 import { parseRetailPrices } from '@antseed/node/retail-prices'
 
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
+import { encodePolicyHeader, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, type RoutingPolicy } from '../routing-policy/policy.js'
 import { TeeVerification } from './tee-verification.js'
 import { ConversationStore, conversationId } from './conversation-store.js'
 import { isCoolingDown } from './peer-health.js'
 import { SseStreamTracker, type SseStreamSummary } from './response-quality.js'
-import { findFailingServiceOffers, resolvePeerRoutePlan } from './routing.js'
+import { createSchemaProblemLookup, findFailingServiceOffers, resolvePeerRoutePlan } from './routing.js'
 import {
   BuyerProxy,
   classifyFailedAttempt,
@@ -2522,6 +2525,44 @@ test('a pinned request prefers the provider whose health check passes, even when
   assert.deepEqual(findFailingServiceOffers([peer], 'other-model'), [])
 })
 
+test('route planning picks the provider whose translation keeps the request schema before choosing the cheapest', () => {
+  const peer = makePeer('a', ['anthropic', 'openai'])
+  peer.providerPricing = {
+    anthropic: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'gpt-5': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } },
+    openai: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 5 }, services: { 'gpt-5': { inputUsdPerMillion: 5, outputUsdPerMillion: 5 } } },
+  }
+  peer.providerServiceApiProtocols = {
+    anthropic: { services: { 'gpt-5': ['anthropic-messages'] } },
+    openai: { services: { 'gpt-5': ['openai-responses'] } },
+  }
+  const requestBody = { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }], response_format: { type: 'json_object' } }
+  const schemaProblemFor = createSchemaProblemLookup('openai-chat-completions', requestBody)
+  // Messages has no schema-less JSON mode, so the cheaper Messages provider cannot carry this request.
+  assert.equal(resolvePeerRoutePlan(peer, 'openai-chat-completions', 'gpt-5', null)?.provider, 'anthropic')
+  const plan = resolvePeerRoutePlan(peer, 'openai-chat-completions', 'gpt-5', null, { schemaProblemFor })
+  assert.equal(plan?.provider, 'openai')
+  assert.deepEqual(plan?.selection, { targetProtocol: 'openai-responses', requiresTransform: true })
+  const pinned = resolvePeerRoutePlan(peer, 'openai-chat-completions', null, null, { serviceFilterMode: 'lenient', schemaProblemFor })
+  assert.equal(pinned?.provider, 'openai')
+  const pinnedModel = resolvePeerRoutePlan(peer, 'openai-chat-completions', 'gpt-5', null, { serviceFilterMode: 'lenient', schemaProblemFor })
+  assert.equal(pinnedModel?.provider, 'openai')
+})
+
+test('the schema lookup assesses each target protocol once per request and passes native requests', () => {
+  const body = { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }], response_format: { type: 'json_object' } }
+  const lookup = createSchemaProblemLookup('openai-chat-completions', body)
+  assert.ok(lookup)
+  const problem = lookup('anthropic-messages')
+  assert.equal(problem?.param, 'response_format')
+  assert.equal(lookup('anthropic-messages'), problem, 'the second lookup reuses the first assessment')
+  assert.equal(lookup('openai-chat-completions'), null)
+  assert.equal(lookup('openai-responses'), null)
+  assert.equal(createSchemaProblemLookup(null, body), undefined)
+  assert.equal(createSchemaProblemLookup('openai-chat-completions', null), undefined)
+  // A request with no schema fields has nothing to assess, so it is planned as any other request.
+  assert.equal(createSchemaProblemLookup('openai-chat-completions', { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }] }), undefined)
+})
+
 test('selectCandidatePeersForRouting in lenient mode keeps a peer whose advertised services miss the requested model, as long as the provider protocol set matches', () => {
   // The buyer explicitly pinned this peer. It advertises one service
   // (kimi-k2.6 over openai-chat-completions) but the request asks for
@@ -3669,6 +3710,35 @@ test('a capable failing provider gets the self health error next to an incapable
 
   assert.deepEqual(await send(false), [503, 'seller_self_health_failing'])
   assert.deepEqual(await send(true), [503, 'seller_self_health_failing'])
+})
+
+test('the self health error reports the failing route the policy allows, not another provider of the same seller', async () => {
+  const peer = makePeer('b', ['paid', 'free'])
+  const price = (usd: number) => ({ defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd }, services: { 'gpt-6-sol': { inputUsdPerMillion: usd, outputUsdPerMillion: usd } } })
+  const chat = { services: { 'gpt-6-sol': ['openai-chat-completions' as const] } }
+  peer.providerPricing = { paid: price(10), free: price(0) }
+  peer.providerServiceApiProtocols = { paid: chat, free: chat }
+  peer.providerServiceHealth = {
+    paid: { services: { 'gpt-6-sol': { status: 'failing', reason: 'timeout', checkedAt: 2 } } },
+    free: { services: { 'gpt-6-sol': { status: 'failing', reason: 'rate_limited', checkedAt: 1 } } },
+  }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  ;(proxy as any)._isGatewayAuthenticated = () => true
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('must not reach a peer') }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/chat/completions',
+    headers: {
+      [GATEWAY_CONTROL_HEADER]: 'secret',
+      [ROUTING_POLICY_HEADER]: encodePolicyHeader({ maxInputUsdPerMillion: 0, maxOutputUsdPerMillion: 0, maxImageUsdPerImage: 0 }),
+    },
+    body: { model: 'gpt-6-sol', messages: [{ role: 'user', content: 'hi' }] },
+  }))
+
+  assert.equal(res.statusCode, SELF_HEALTH_ERROR_STATUS, res.body)
+  const { error } = JSON.parse(res.body)
+  assert.equal(error.code, SELLER_SELF_HEALTH_FAILING_CODE)
+  assert.equal(error.service_health.reason, 'rate_limited')
 })
 
 test('price policy checks the provider the route sends through, not the first healthy one', async () => {
@@ -7134,6 +7204,13 @@ function makeModelSellers(): { cheap: PeerInfo; pricier: PeerInfo; extra: PeerIn
   return { cheap: seller('a', 1, 2), pricier: seller('b', 1, 2.4), extra: seller('c', 10, 20) }
 }
 
+/** `makeModelSellers`, with `cheap` serving the model only over Messages. */
+function makeSellersWithMessagesOnlyCheapRoute(): ReturnType<typeof makeModelSellers> {
+  const sellers = makeModelSellers()
+  sellers.cheap.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['anthropic-messages'] } } }
+  return sellers
+}
+
 function jsonResponse(requestId: string, statusCode: number, body: unknown) {
   return { requestId, statusCode, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(body)) }
 }
@@ -8079,6 +8156,389 @@ test('buffered and streamed non-normal empty stops agree across translated targe
   assert.deepEqual(anthAttempts, [anthCheap.peerId])
   assert.equal(sellerHealthOf(anthProxy, anthCheap, clock.now())?.successes ?? 0, anthSuccessesBefore + 1)
   assert.equal(sellerHealthOf(anthProxy, anthCheap, clock.now())?.failures ?? 0, 0)
+})
+
+const jsonModeRequest = (model: string, headers: Record<string, string> = {}) => makeProxyRequest({
+  path: '/v1/chat/completions',
+  headers,
+  body: { model, messages: [{ role: 'user', content: 'hi' }], response_format: { type: 'json_object' } },
+})
+
+test('automatic routing skips a cheaper seller whose translation would refuse the request schema', async () => {
+  const { cheap, pricier } = makeSellersWithMessagesOnlyCheapRoute()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), undefined, priceAndTrustPreferences)
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    attempts.push(peer.peerId)
+    assert.deepEqual(JSON.parse(Buffer.from(request.body).toString()).response_format, { type: 'json_object' })
+    return jsonResponse(request.requestId, 200, answer('{"ok":true}'))
+  }
+  const res = await invokeProxy(proxy, jsonModeRequest('gpt-5'))
+  assert.equal(res.statusCode, 200, res.body)
+  assert.deepEqual(attempts, [pricier.peerId])
+})
+
+for (const pinned of [false, true]) {
+  test(`${pinned ? 'pinned' : 'automatic'} routing answers 400 invalid_request_error when the only seller's translation would refuse the request schema`, async () => {
+    const { cheap } = makeSellersWithMessagesOnlyCheapRoute()
+    const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), undefined, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      attempts.push(peer.peerId)
+      return jsonResponse(request.requestId, 200, { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' })
+    }
+    const request = (body: Record<string, unknown>) => makeProxyRequest({
+      path: '/v1/chat/completions',
+      headers: pinned ? { 'x-antseed-pin-peer': cheap.peerId } : {},
+      body: { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }], ...body },
+    })
+    const res = await invokeProxy(proxy, request({ response_format: { type: 'json_object' } }))
+    assert.equal(res.statusCode, 400, res.body)
+    assert.deepEqual(JSON.parse(res.body), {
+      error: { type: 'invalid_request_error', param: 'response_format', message: 'Anthropic Messages requires a schema for JSON output.' },
+    })
+    assert.deepEqual(attempts, [])
+    // The same seller still takes the request without the schema.
+    const plain = await invokeProxy(proxy, request({}))
+    assert.equal(plain.statusCode, 200, plain.body)
+    assert.deepEqual(attempts, [cheap.peerId])
+  })
+}
+
+test('a legacy seller with no offer of the model does not hide the schema error of the model\'s Messages-only seller', async () => {
+  const { cheap } = makeSellersWithMessagesOnlyCheapRoute()
+  // Announces no protocols and no gpt-5 offer: Chat support is only inferred from its provider.
+  const legacy = makePeer('d', ['openai'])
+  legacy.reputationScore = 80
+  const proxy = makeBuyerProxyWithPeers([cheap, legacy], [cheap, legacy], permissiveRouter(), undefined, priceAndTrustPreferences)
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('must not reach a peer') }
+  const res = await invokeProxy(proxy, jsonModeRequest('gpt-5'))
+  assert.equal(res.statusCode, 400, res.body)
+  assert.deepEqual(JSON.parse(res.body).error, { type: 'invalid_request_error', param: 'response_format', message: 'Anthropic Messages requires a schema for JSON output.' })
+})
+
+test('a legacy Messages seller with no offer of the model leaves a schema request for an unserved model model_not_found', async () => {
+  const legacy = makePeer('e', ['anthropic'])
+  legacy.reputationScore = 80
+  const proxy = makeBuyerProxyWithPeers([legacy], [legacy], permissiveRouter(), undefined, priceAndTrustPreferences)
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('must not reach a peer') }
+  const res = await invokeProxy(proxy, jsonModeRequest('missing-model'))
+  assert.equal(res.statusCode, 502, res.body)
+  assert.equal(JSON.parse(res.body).error.code, 'model_not_found')
+})
+
+test('a pinned seller missing a required parameter answers 422 before the schema its route cannot keep', async () => {
+  const { cheap } = makeSellersWithMessagesOnlyCheapRoute()
+  const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), undefined, priceAndTrustPreferences)
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('must not reach a peer') }
+  const res = await invokeProxy(proxy, jsonModeRequest('gpt-5', { 'x-antseed-pin-peer': cheap.peerId, 'x-antseed-required-parameters': 'tools' }))
+  assert.equal(res.statusCode, 422, res.body)
+  assert.equal(JSON.parse(res.body).error.code, 'required_capability_unavailable')
+})
+
+test('a pinned seller the policy excludes keeps the policy answer, not the schema its route cannot keep', async () => {
+  const { cheap } = makeSellersWithMessagesOnlyCheapRoute()
+  const send = async (policy: RoutingPolicy, router: unknown = permissiveRouter()) => {
+    const proxy = makeBuyerProxyWithPeers([cheap], [cheap], router, undefined, priceAndTrustPreferences)
+    ;(proxy as any)._isGatewayAuthenticated = () => true
+    ;(proxy as any)._node.sendRequest = async () => { throw new Error('must not reach a peer') }
+    return invokeProxy(proxy, jsonModeRequest('gpt-5', {
+      'x-antseed-pin-peer': cheap.peerId, [GATEWAY_CONTROL_HEADER]: 'secret', [ROUTING_POLICY_HEADER]: encodePolicyHeader(policy),
+    }))
+  }
+  const blocked = await send({ allowedModels: ['gpt-5'], blockedPeerIds: [cheap.peerId] })
+  assert.equal(blocked.statusCode, 403, blocked.body)
+  assert.equal(JSON.parse(blocked.body).error.code, 'peer_not_allowed')
+
+  const outsideBuyerPolicy = await send({ allowedModels: ['gpt-5'] }, { ...permissiveRouter(), allowsPeerForPolicy: () => false })
+  assert.equal(outsideBuyerPolicy.statusCode, 502, outsideBuyerPolicy.body)
+  assert.match(outsideBuyerPolicy.body, /outside your buyer routing policy/)
+
+  const allowed = await send({ allowedModels: ['gpt-5'] })
+  assert.equal(allowed.statusCode, 400, allowed.body)
+  assert.deepEqual(JSON.parse(allowed.body).error, { type: 'invalid_request_error', param: 'response_format', message: 'Anthropic Messages requires a schema for JSON output.' })
+})
+
+test('a pinned seller is priced through the provider that can keep the schema, not its cheaper incompatible one', async () => {
+  const seller = makePeer('a', ['cheap', 'pricey'])
+  seller.reputationScore = 80
+  const pricing = (usd: number) => ({
+    defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd },
+    services: { 'gpt-5': { inputUsdPerMillion: usd, outputUsdPerMillion: usd } },
+  })
+  seller.providerPricing = { cheap: pricing(1), pricey: pricing(5) }
+  for (const protocol of ['openai-chat-completions', 'openai-responses'] as const) {
+    seller.providerServiceApiProtocols = {
+      cheap: { services: { 'gpt-5': ['anthropic-messages'] } },
+      pricey: { services: { 'gpt-5': [protocol] } },
+    }
+    const send = async (cap: number) => {
+      const router = await localPlugin.createRouter({ ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: { inputUsdPerMillion: cap, outputUsdPerMillion: cap } }) })
+      const proxy = makeBuyerProxyWithPeers([seller], [seller], router, undefined, priceAndTrustPreferences)
+      const providers: Array<string | undefined> = []
+      ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+        providers.push(request.headers['x-antseed-provider'])
+        return jsonResponse(request.requestId, 200, answer('{"ok":true}'))
+      }
+      const res = await invokeProxy(proxy, jsonModeRequest('gpt-5', { 'x-antseed-pin-peer': seller.peerId }))
+      return { res, providers }
+    }
+    const capped = await send(3)
+    assert.deepEqual(capped.providers, [])
+    assert.equal(capped.res.statusCode, 502, capped.res.body)
+    assert.match(capped.res.body, /outside your buyer routing policy/)
+    // With room for its price, that provider is the one the request goes to.
+    assert.deepEqual((await send(10)).providers, ['pricey'])
+  }
+})
+
+/** A routing-service fixture whose sellers all serve their models only over Messages. */
+function makeMessagesOnlyRoutingFixture(models?: string[]) {
+  const fixture = makeRankedRoutingFixture()
+  for (const peer of fixture.peers) peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['anthropic-messages'], 'model-b': ['anthropic-messages'] } } }
+  let listed = 0
+  const listModels = models ? listModelsWith(models) : fixture.client.listModels
+  fixture.client.listModels = (...args) => { listed += 1; return listModels(...args) }
+  return { ...fixture, listed: () => listed }
+}
+
+test('a routing-service request every allowed seller would refuse for its schema answers 400 without a paid ranking', async () => {
+  const { proxy, calls, listed } = makeMessagesOnlyRoutingFixture()
+  const request = () => jsonModeRequest('antseed')
+  const res = await invokeProxy(proxy, request())
+  assert.equal(res.statusCode, 400, res.body)
+  assert.deepEqual(JSON.parse(res.body).error, { type: 'invalid_request_error', param: 'response_format', message: 'Anthropic Messages requires a schema for JSON output.' })
+  // Only the free model catalog is read, to know the router could rank those sellers without the schema.
+  assert.deepEqual([listed(), calls.routing, calls.requests.length], [1, 0, 0])
+
+  // Sellers the model allow list or the buyer's policy leaves out are no schema error: nothing is left to rank.
+  setRouter(proxy, { kind: 'router', service: chatRouterSelection('a', 5).service, allowedModels: [{ provider: 'openai', serviceId: 'model-z' }] })
+  const notAllowed = await invokeProxy(proxy, request())
+  assert.equal(notAllowed.statusCode, 422, notAllowed.body)
+  assert.equal(JSON.parse(notAllowed.body).error.code, 'no_eligible_candidates')
+  setRouter(proxy, { kind: 'router', service: chatRouterSelection('a', 5).service })
+  ;(proxy as any)._node.router.allowsPeerForPolicy = () => false
+  const blocked = await invokeProxy(proxy, request())
+  assert.equal(blocked.statusCode, 422, blocked.body)
+  assert.equal(JSON.parse(blocked.body).error.code, 'no_eligible_candidates')
+  assert.deepEqual([calls.routing, calls.requests.length], [0, 0])
+})
+
+test('a routing-service request whose incompatible sellers the router does not list answers no_eligible_candidates, not a schema error', async () => {
+  const { proxy, calls, listed } = makeMessagesOnlyRoutingFixture(['gpt-4o'])
+  const res = await invokeProxy(proxy, jsonModeRequest('antseed'))
+  assert.equal(res.statusCode, 422, res.body)
+  assert.equal(JSON.parse(res.body).error.code, 'no_eligible_candidates')
+  assert.deepEqual([listed(), calls.routing, calls.requests.length], [1, 0, 0])
+})
+
+/** As right after start: the first discovery sweep is still running and has cached only `peers` so far. */
+function startDiscovery(proxy: BuyerProxy, peers: PeerInfo[]): void {
+  ;(proxy as any)._cachedPeers = peers
+  ;(proxy as any)._startedAtMs = Date.now()
+  ;(proxy as any)._initialDiscoveryPending = true
+  ;(proxy as any)._initialDiscoveryWaitMs = 100
+}
+
+test('while the first discovery runs, a seller that would refuse the request schema gets a retryable 503, then the native seller found later', async () => {
+  const { cheap, pricier } = makeSellersWithMessagesOnlyCheapRoute()
+  const peers = [cheap]
+  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), undefined, priceAndTrustPreferences)
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    attempts.push(peer.peerId)
+    return jsonResponse(request.requestId, 200, answer('{"ok":true}'))
+  }
+  startDiscovery(proxy, peers)
+  const res = await invokeProxy(proxy, jsonModeRequest('gpt-5'))
+  assert.equal(res.statusCode, 503, res.body)
+  assert.equal(res.headers['retry-after'], '5')
+  assert.equal(JSON.parse(res.body).error.code, 'discovery_in_progress')
+  peers.push(pricier)
+  const found = await invokeProxy(proxy, jsonModeRequest('gpt-5'))
+  assert.equal(found.statusCode, 200, found.body)
+  assert.deepEqual(attempts, [pricier.peerId])
+})
+
+test('while the first discovery runs, a routing-service request no seller can take yet gets a retryable 503 without a paid ranking', async () => {
+  const { proxy, peers, calls } = makeMessagesOnlyRoutingFixture()
+  startDiscovery(proxy, peers)
+  const res = await invokeProxy(proxy, jsonModeRequest('antseed'))
+  assert.equal(res.statusCode, 503, res.body)
+  assert.equal(res.headers['retry-after'], '5')
+  assert.equal(JSON.parse(res.body).error.code, 'discovery_in_progress')
+  // Once the sweep has ended, the schema is the answer.
+  ;(proxy as any)._initialDiscoveryPending = false
+  const done = await invokeProxy(proxy, jsonModeRequest('antseed'))
+  assert.equal(done.statusCode, 400, done.body)
+  assert.equal(JSON.parse(done.body).error.param, 'response_format')
+  assert.deepEqual([calls.routing, calls.requests.length], [0, 0])
+})
+
+test('a routing-service request ranks a native seller the first discovery adds while the router model list loads', async () => {
+  const native = makePeer('d', ['openai'])
+  native.reputationScore = 90
+  native.providerPricing = { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } }
+  native.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'] } } }
+  const { proxy, peers, calls, client } = makeRankedRoutingFixture([200], [{ serviceId: 'model-a', peerId: native.peerId }])
+  for (const peer of peers) peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['anthropic-messages'], 'model-b': ['anthropic-messages'] } } }
+  startDiscovery(proxy, peers)
+  // Peers come from the cache discovery fills, as in a running proxy.
+  ;(proxy as any)._getPeers = async () => (proxy as any)._cachedPeers
+  // The router's model list is held until discovery has added the native seller and finished.
+  let listed = 0
+  let release = () => {}
+  let loading = () => {}
+  const loadingStarted = new Promise<void>((resolve) => { loading = resolve })
+  const held = new Promise<void>((resolve) => { release = resolve })
+  const listModels = client.listModels
+  client.listModels = async (...args) => {
+    listed += 1
+    loading()
+    await held
+    return listModels(...args)
+  }
+  const pending = invokeProxy(proxy, jsonModeRequest('antseed'))
+  await loadingStarted
+  ;(proxy as any)._cachedPeers = [...peers, native]
+  ;(proxy as any)._initialDiscoveryPending = false
+  release()
+  const res = await pending
+  assert.equal(res.statusCode, 200, res.body)
+  assert.deepEqual([listed, calls.routing, calls.requests.map(({ peer }) => peer.peerId)], [1, 1, [native.peerId]])
+})
+
+test('a routing-service request ranks a native seller the first discovery adds while the router\'s TEE check runs', async () => {
+  const native = makePeer('d', ['openai'])
+  native.reputationScore = 90
+  native.providerPricing = { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } }
+  native.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'] } } }
+  const { proxy, peers, calls } = makeRankedRoutingFixture([200], [{ serviceId: 'model-a', peerId: native.peerId }])
+  for (const peer of peers) peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['anthropic-messages'], 'model-b': ['anthropic-messages'] } } }
+  startDiscovery(proxy, peers)
+  ;(proxy as any)._getPeers = async () => (proxy as any)._cachedPeers
+  // "TEE sellers only" holds the router to a TEE check; discovery adds the native seller and finishes during it.
+  ;(proxy as any)._effectivePolicy = (policy: RoutingPolicy | null) => policy ?? { requireTee: true }
+  let release = () => {}
+  let checking = () => {}
+  const checkStarted = new Promise<void>((resolve) => { checking = resolve })
+  const held = new Promise<void>((resolve) => { release = resolve })
+  const verified: string[] = []
+  ;(proxy as any)._verifyPeer = async (peer: PeerInfo) => {
+    verified.push(peer.peerId)
+    checking()
+    await held
+    return { ok: true, verified: true }
+  }
+  const pending = invokeProxy(proxy, jsonModeRequest('antseed'))
+  await checkStarted
+  ;(proxy as any)._cachedPeers = [...peers, native]
+  ;(proxy as any)._initialDiscoveryPending = false
+  release()
+  const res = await pending
+  assert.equal(res.statusCode, 200, res.body)
+  // The router, then the native seller it recommends, pass the TEE check.
+  assert.deepEqual([verified, calls.routing, calls.requests.map(({ peer }) => peer.peerId)], [[peers[0]!.peerId, native.peerId], 1, [native.peerId]])
+})
+
+test('a native seller failing its health check is reported before a translating seller that would refuse the request schema', async () => {
+  const { cheap, pricier } = makeSellersWithMessagesOnlyCheapRoute()
+  pricier.providerServiceHealth = { openai: { services: { 'gpt-5': { status: 'failing', reason: 'timeout' } } } }
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), undefined, priceAndTrustPreferences)
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('must not reach a peer') }
+  const res = await invokeProxy(proxy, jsonModeRequest('gpt-5'))
+  assert.equal(res.statusCode, SELF_HEALTH_ERROR_STATUS, res.body)
+  assert.equal(JSON.parse(res.body).error.code, SELLER_SELF_HEALTH_FAILING_CODE)
+})
+
+test('a native seller ruled out by policy leaves the schema error of the allowed Messages-only seller', async () => {
+  const { cheap, pricier } = makeSellersWithMessagesOnlyCheapRoute()
+  const router = { ...permissiveRouter(), allowsPeerForPolicy: (_request: unknown, peer: PeerInfo) => peer.peerId !== pricier.peerId }
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], router, undefined, priceAndTrustPreferences)
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('must not reach a peer') }
+  const res = await invokeProxy(proxy, jsonModeRequest('gpt-5'))
+  assert.equal(res.statusCode, 400, res.body)
+  assert.deepEqual(JSON.parse(res.body).error, { type: 'invalid_request_error', param: 'response_format', message: 'Anthropic Messages requires a schema for JSON output.' })
+})
+
+test('a failing native seller the policy blocks is no health error: the allowed Messages-only seller\'s schema error answers', async () => {
+  const { cheap, pricier } = makeSellersWithMessagesOnlyCheapRoute()
+  pricier.providerServiceHealth = { openai: { services: { 'gpt-5': { status: 'failing', reason: 'timeout' } } } }
+  const send = async (router: unknown, headers: Record<string, string> = {}) => {
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], router, undefined, priceAndTrustPreferences)
+    ;(proxy as any)._isGatewayAuthenticated = () => true
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo) => { attempts.push(peer.peerId); throw new Error('must not reach a peer') }
+    const res = await invokeProxy(proxy, jsonModeRequest('gpt-5', headers))
+    return { res, attempts }
+  }
+  const blockedByBuyer = { ...permissiveRouter(), allowsPeerForPolicy: (_request: unknown, peer: PeerInfo) => peer.peerId !== pricier.peerId }
+  const blockedByGateway = {
+    [GATEWAY_CONTROL_HEADER]: 'secret', [ROUTING_POLICY_HEADER]: encodePolicyHeader({ allowedModels: ['gpt-5'], blockedPeerIds: [pricier.peerId] }),
+  }
+  for (const { res, attempts } of [await send(blockedByBuyer), await send(permissiveRouter(), blockedByGateway)]) {
+    assert.equal(res.statusCode, 400, res.body)
+    assert.deepEqual(JSON.parse(res.body).error, { type: 'invalid_request_error', param: 'response_format', message: 'Anthropic Messages requires a schema for JSON output.' })
+    assert.deepEqual(attempts, [])
+  }
+})
+
+test('a healthy native seller the policy blocks does not hide an allowed native seller failing its health check', async () => {
+  const { cheap, pricier, extra } = makeSellersWithMessagesOnlyCheapRoute()
+  const failing: PeerInfo['providerServiceHealth'] = { openai: { services: { 'gpt-5': { status: 'failing', reason: 'timeout' } } } }
+  const send = async (router: unknown, headers: Record<string, string> = {}) => {
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier, extra], [cheap, pricier, extra], router, undefined, priceAndTrustPreferences)
+    ;(proxy as any)._isGatewayAuthenticated = () => true
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      attempts.push(peer.peerId)
+      return jsonResponse(request.requestId, 200, answer('{}'))
+    }
+    const res = await invokeProxy(proxy, jsonModeRequest('gpt-5', headers))
+    return { res, attempts }
+  }
+  const blockedByBuyer = { ...permissiveRouter(), allowsPeerForPolicy: (_request: unknown, peer: PeerInfo) => peer.peerId !== extra.peerId }
+  const blockedByGateway = {
+    [GATEWAY_CONTROL_HEADER]: 'secret', [ROUTING_POLICY_HEADER]: encodePolicyHeader({ allowedModels: ['gpt-5'], blockedPeerIds: [extra.peerId] }),
+  }
+  for (const [router, headers] of [[blockedByBuyer, {}], [permissiveRouter(), blockedByGateway]] as const) {
+    pricier.providerServiceHealth = failing
+    const outage = await send(router, headers)
+    assert.equal(outage.res.statusCode, SELF_HEALTH_ERROR_STATUS, outage.res.body)
+    assert.equal(JSON.parse(outage.res.body).error.code, SELLER_SELF_HEALTH_FAILING_CODE)
+    assert.deepEqual(outage.attempts, [])
+    // Once its health check passes again, the allowed native seller takes the request.
+    pricier.providerServiceHealth = undefined
+    const recovered = await send(router, headers)
+    assert.equal(recovered.res.statusCode, 200, recovered.res.body)
+    assert.deepEqual(recovered.attempts, [pricier.peerId])
+  }
+})
+
+test('a malformed falsy Messages output format answers 400 naming the field before a translated route is chosen', async () => {
+  const { pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([pricier], [pricier], permissiveRouter(), undefined, priceAndTrustPreferences)
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo) => { attempts.push(peer.peerId); throw new Error('must not reach a peer') }
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'anthropic-version': '2023-06-01' },
+    body: { model: 'gpt-5', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }], output_format: false },
+  }))
+  assert.equal(res.statusCode, 400, res.body)
+  const { error } = JSON.parse(res.body)
+  assert.deepEqual([error.type, error.param], ['invalid_request_error', 'output_format'])
+  assert.deepEqual(attempts, [])
+})
+
+test('a Messages-only seller ruled out by policy is no schema error and no unsupported protocol, only not found', async () => {
+  const { cheap } = makeSellersWithMessagesOnlyCheapRoute()
+  const router = { ...permissiveRouter(), allowsPeerForPolicy: () => false }
+  const proxy = makeBuyerProxyWithPeers([cheap], [cheap], router, undefined, priceAndTrustPreferences)
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('must not reach a peer') }
+  const res = await invokeProxy(proxy, jsonModeRequest('gpt-5'))
+  assert.equal(res.statusCode, 502, res.body)
+  assert.equal(JSON.parse(res.body).error.code, 'model_not_found')
 })
 
 test('auto-routed translated no-answer replies report router failure and never clear local router streak or cooldown', async () => {

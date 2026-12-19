@@ -1468,6 +1468,7 @@ describe('transformRequest anthropic to responses', () => {
     expect(body.tools).toEqual([{
       type: 'function',
       name: 'write',
+      strict: false,
       description: 'Write a file',
       parameters: {
         type: 'object',
@@ -2444,9 +2445,10 @@ describe('transformRequest responses to chat', () => {
     });
     const result = transformRequest(request, { from: 'openai-responses', to: 'openai-chat-completions' });
     const body = JSON.parse(new TextDecoder().decode(result!.request.body)) as Record<string, unknown>;
+    // Responses makes a tool without `strict` strict, so the Chat tool says so.
     expect(body.tools).toEqual([{
       type: 'function',
-      function: { name: 'search', description: 'Search the web', parameters: { type: 'object' } },
+      function: { name: 'search', description: 'Search the web', parameters: { type: 'object', additionalProperties: false }, strict: true },
     }]);
     expect(body.tool_choice).toBe('auto');
   });
@@ -2690,7 +2692,7 @@ describe('transformRequest responses to anthropic', () => {
     expect(body.stop_sequences).toEqual(['END']);
     expect(body.metadata).toEqual({ trace: 'abc', user_id: 'user-123' });
     expect(body.user).toBeUndefined();
-    expect(body.tools).toEqual([{ name: 'search', input_schema: { type: 'object' } }]);
+    expect(body.tools).toEqual([{ name: 'search', input_schema: { type: 'object', additionalProperties: false }, strict: true }]);
     expect(body.tool_choice).toEqual({ type: 'tool', name: 'search' });
     expect(body.messages).toEqual([
       { role: 'user', content: [{ type: 'text', text: 'hello' }] },

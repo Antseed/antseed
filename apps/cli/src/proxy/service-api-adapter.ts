@@ -1,4 +1,5 @@
 export {
+  createSchemaCompatibilityChecker,
   createStreamingAdapter,
   detectRequestServiceApiProtocol,
   extractRequestBodyFields,
@@ -20,6 +21,7 @@ export type {
   ServiceApiStreamTransformOptions,
   SerializedHttpResponse,
   SerializedHttpResponseChunk,
+  SchemaProblem,
   ServiceApiProtocol,
   StreamingResponseAdapter,
   StreamingResponseOutcome,

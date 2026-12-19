@@ -1,13 +1,12 @@
 import type { SerializedHttpRequest, ServiceApiProtocol } from './types.js';
 import {
-  normalizeAnthropicMessagesRequestBody,
-  normalizeOpenAIChatRequestBody,
-  normalizeOpenAIResponsesRequestBody,
+  REQUEST_NORMALIZERS,
   renderCanonicalRequestToAnthropicMessagesBody,
   renderCanonicalRequestToOpenAIChatBody,
   renderCanonicalRequestToOpenAIResponsesBody,
   type CanonicalLlmRequest,
 } from './canonical.js';
+import { assessCanonicalSchemas } from './schema-compatibility.js';
 import {
   encodeJson,
   isAdapterReasoningItem,
@@ -30,6 +29,12 @@ export interface ServiceApiRequestTransformResult {
    * seller wrote on its own for a client that did not ask.
    */
   includeReasoning: boolean;
+  /**
+   * The request asks for JSON output. Pass it to `transformResponse` (or `transformResponseWithOutcome`), which then
+   * joins split Responses text as it is rather than on separate lines, and to `createStreamingAdapter`, which then
+   * keeps a streamed Messages refusal out of the answer text.
+   */
+  structuredOutput: boolean;
 }
 
 export interface ServiceApiRequestTransformOptions {
@@ -53,17 +58,10 @@ export interface ServiceApiRequestTransformOptions {
 const CLIENT_STREAM_REQUESTED_HEADER = 'x-antseed-client-stream-requested';
 const LEGACY_RESPONSES_MESSAGE_ID_SUFFIX = '_msg_1';
 
-type RequestNormalizer = (body: Record<string, unknown>) => CanonicalLlmRequest;
 type RequestRenderer = (
   request: CanonicalLlmRequest,
   options: ServiceApiRequestTransformOptions,
 ) => Record<string, unknown>;
-
-const REQUEST_NORMALIZERS: Partial<Record<ServiceApiProtocol, RequestNormalizer>> = {
-  'anthropic-messages': normalizeAnthropicMessagesRequestBody,
-  'openai-chat-completions': normalizeOpenAIChatRequestBody,
-  'openai-responses': normalizeOpenAIResponsesRequestBody,
-};
 
 const REQUEST_RENDERERS: Partial<Record<ServiceApiProtocol, RequestRenderer>> = {
   'anthropic-messages': (request) => renderCanonicalRequestToAnthropicMessagesBody(request),
@@ -115,11 +113,12 @@ export function transformRequest(
       streamRequested,
       requestedModel: normalized.model,
       includeReasoning: requestsReasoningState(options.from, body),
+      structuredOutput: normalized.responseFormat !== undefined,
     };
   }
 
   const render = REQUEST_RENDERERS[options.to];
-  if (!render) return null;
+  if (!render || assessCanonicalSchemas(body, normalized, options.from, options.to)) return null;
   const requestForRender = streamRequested === normalized.stream
     ? normalized
     : { ...normalized, stream: streamRequested };
@@ -140,6 +139,7 @@ export function transformRequest(
     streamRequested,
     requestedModel: normalized.model,
     includeReasoning: requestsReasoningState(options.from, body),
+    structuredOutput: normalized.responseFormat !== undefined,
   };
 }
 
