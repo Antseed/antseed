@@ -25,6 +25,7 @@ import { MIGRATIONS } from './store-migrations.js'
 import { HOUR_MS as ROLLUP_HOUR_MS, USAGE_TOTALS, usageRollupLedgerBackfillSql, usageRollupRequestBackfillSql } from './usage-rollup-sql.js'
 import { parseServedSelection, type ServedSelection } from '../proxy/route-selection.js'
 import { requestVideoJob } from './video-jobs.js'
+import type { AlertEventGroup } from './alerts/groups.js'
 
 export type ApiKeySource = 'created' | 'tunnel-env'
 export type ApiKeyStatus = 'active' | 'revoked'
@@ -2660,10 +2661,21 @@ export class GatewayStore {
     return this._stmt('DELETE FROM alert_destinations WHERE id = ?').run(id).changes > 0
   }
 
-  /** The outcome of the latest delivery to a destination, shown next to it. */
-  markAlertDestination(id: string, result: { ok: boolean; error: string | null }): void {
-    if (result.ok) this._stmt('UPDATE alert_destinations SET last_sent_at = ?, last_error = NULL WHERE id = ?').run(this._now(), id)
-    else this._stmt('UPDATE alert_destinations SET last_error = ? WHERE id = ?').run(result.error, id)
+  /** The outcome of the latest delivery to a destination; non-verifier status is tracked separately for privacy. */
+  markAlertDestination(id: string, result: { ok: boolean; error: string | null; verifier?: boolean }): void {
+    const now = this._now()
+    if (result.verifier) {
+      if (result.ok) this._stmt('UPDATE alert_destinations SET last_sent_at = ?, last_error = NULL WHERE id = ?').run(now, id)
+      else this._stmt('UPDATE alert_destinations SET last_error = ? WHERE id = ?').run(result.error, id)
+      return
+    }
+    if (result.ok) {
+      this._stmt('UPDATE alert_destinations SET last_sent_at = ?, last_error = NULL, non_verifier_last_sent_at = ?, non_verifier_last_error = NULL WHERE id = ?')
+        .run(now, now, id)
+    } else {
+      this._stmt('UPDATE alert_destinations SET last_error = ?, non_verifier_last_error = ? WHERE id = ?')
+        .run(result.error, result.error, id)
+    }
   }
 
   getAlertIncident(workspaceId: string, incident: string): AlertIncidentRecord | null {
@@ -2706,8 +2718,16 @@ export class GatewayStore {
     `).run(input.workspaceId, input.workspaceId, ALERT_DELIVERIES_KEPT)
   }
 
-  listAlertDeliveries(workspaceId: string, limit = 100): AlertDeliveryRecord[] {
-    return (this._stmt('SELECT * FROM alert_deliveries WHERE workspace_id = ? ORDER BY id DESC LIMIT ?').all(workspaceId, limit) as AlertDeliveryRow[]).map((row) => ({
+  listAlertDeliveries(
+    workspaceId: string,
+    options: { limit?: number; includeVerifier?: boolean } = {},
+  ): AlertDeliveryRecord[] {
+    const limit = options.limit ?? 100
+    const includeVerifier = options.includeVerifier ?? true
+    const sql = includeVerifier
+      ? 'SELECT * FROM alert_deliveries WHERE workspace_id = ? ORDER BY id DESC LIMIT ?'
+      : "SELECT * FROM alert_deliveries WHERE workspace_id = ? AND event_type NOT LIKE 'verifier.%' ORDER BY id DESC LIMIT ?"
+    return (this._stmt(sql).all(workspaceId, limit) as AlertDeliveryRow[]).map((row) => ({
       id: row.id,
       workspaceId: row.workspace_id,
       destinationId: row.destination_id,
@@ -3149,8 +3169,8 @@ function storedRouteSelection(value: unknown): ServedSelection | null {
 export const ALERT_DELIVERIES_KEPT = 500
 
 export type AlertDestinationKind = 'webhook' | 'telegram' | 'email'
-/** What a destination subscribes to: the workspace's balance, its spend limits, the gateway's spend tracking. */
-export type AlertEventGroup = 'balance' | 'limits' | 'gateway'
+/** What a destination subscribes to: the workspace's balance, its spend limits, the gateway's spend tracking, or the verifier on this host. */
+export type { AlertEventGroup }
 
 /** A workspace's alert thresholds, in USDC base units; null turns one off. */
 export interface AlertSettingsRecord {
@@ -3208,6 +3228,9 @@ export interface AlertDestinationRecord {
   createdAt: number
   lastSentAt: number | null
   lastError: string | null
+  /** Last delivery status from non-verifier alerts only, shown to callers without verifier access. */
+  nonVerifierLastSentAt?: number | null
+  nonVerifierLastError?: string | null
 }
 
 interface AlertDestinationRow {
@@ -3222,6 +3245,8 @@ interface AlertDestinationRow {
   created_at: number
   last_sent_at: number | null
   last_error: string | null
+  non_verifier_last_sent_at: number | null
+  non_verifier_last_error: string | null
 }
 
 function alertDestinationRecord(row: AlertDestinationRow): AlertDestinationRecord {
@@ -3237,6 +3262,8 @@ function alertDestinationRecord(row: AlertDestinationRow): AlertDestinationRecor
     createdAt: row.created_at,
     lastSentAt: row.last_sent_at,
     lastError: row.last_error,
+    nonVerifierLastSentAt: row.non_verifier_last_sent_at,
+    nonVerifierLastError: row.non_verifier_last_error,
   }
 }
 

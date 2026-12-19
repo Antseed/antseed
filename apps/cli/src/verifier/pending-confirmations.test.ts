@@ -204,6 +204,14 @@ test('confirmation targets keep only this auditor\'s confirmations, under a conf
   ])
 })
 
+test('a confirmer\'s turn has an end only when another auditor is asked after it', () => {
+  const events = [audited({ auditor: B, agentId: 1n, model: 'model-a', verdict: VERIFIER_VERDICT.DIFF })]
+  const endsAt = (auditors: string[], now: number) => pendingFor(A, events, { auditors, now })[0]!.turnEndsAt
+  assert.equal(endsAt([A, B, C], EARLY), REPORTED_AT + CONFIRMATION_WINDOW_SECONDS)
+  assert.equal(endsAt([A, B, C], LATE), REPORTED_AT + 2 * CONFIRMATION_WINDOW_SECONDS)
+  assert.equal(endsAt([A, B], LATE), null, 'nobody else can confirm it')
+})
+
 test('own result tallies show what this auditor submitted and what still waits', () => {
   const reports = epochReports([
     audited({ auditor: A, agentId: 1n, verdict: VERIFIER_VERDICT.SAME }),

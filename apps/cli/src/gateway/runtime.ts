@@ -18,6 +18,7 @@ import { X402Facilitator, erc1271SignatureCheck, type X402Asset } from './x402.j
 import { GatewayTelemetry } from '../telemetry/gateway.js'
 import { createAlertTransport } from './alerts/channels.js'
 import { GatewayAlerts } from './alerts/engine.js'
+import { createVerifierReader } from './alerts/verifier.js'
 import { readConsoleLocation } from './console-location.js'
 import type { ConsoleAlerts } from './console-api/deps.js'
 import { cdpAuthorization, type CdpCredentials } from './cdp-auth.js'
@@ -219,6 +220,7 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
     },
     consoleUrl: () => readConsoleLocation(store)?.publicUrl ?? null,
     emptyRecoveryUsdc: parseBaseUnits(config.payments?.maxPerRequestUsdc ?? DEFAULT_MAX_PER_REQUEST_USDC),
+    verifier: createVerifierReader({ dataDir: options.dataDir, config: config.verifier }),
     ...(options.onLog ? { log: options.onLog } : {}),
   })
   const consoleHandler = options.createConsole?.({
@@ -228,7 +230,11 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
     spendFeedState: () => spendFeed.state,
     x402Enabled: Boolean(topup),
     listenHost,
-    alerts: { sendTest: (destination) => alerts.sendTest(destination), emailConfigured: () => alertTransport.emailConfigured() },
+    alerts: {
+      sendTest: (destination) => alerts.sendTest(destination),
+      emailConfigured: () => alertTransport.emailConfigured(),
+      verifier: () => alerts.verifierSummary(),
+    },
   }) ?? null
   // Streams whose client dropped, kept for the client's retry; copies too large for memory go here.
   const streamResume = new StreamResumeStore({ dir: join(gatewayDir(options.dataDir), 'stream-resume'), onLog: options.onLog })

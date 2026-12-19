@@ -66,7 +66,7 @@ test('eighteen processes opening a v2 database at once migrate it exactly once',
     const store = new GatewayStore(dir)
     try {
       assert.equal(store.database.pragma('user_version', { simple: true }), MIGRATIONS.length)
-      assert.equal(MIGRATIONS.length, 20, 'the console schema, chat history, free-seller requests, deposits, pinned-model splitting, response speed, video jobs, video commitments, routed requests, favorite models, route selections, transfer deposits, purchase statements, billing notes, video prices, the hourly usage rollup, alerts and the monthly statement rollup are eighteen migrations on top of the two that shipped')
+      assert.equal(MIGRATIONS.length, 21, 'the console schema, chat history, free-seller requests, deposits, pinned-model splitting, response speed, video jobs, video commitments, routed requests, favorite models, route selections, transfer deposits, purchase statements, billing notes, video prices, the hourly usage rollup, alerts, the monthly statement rollup and non-verifier destination status are nineteen migrations on top of the two that shipped')
       assert.equal(store.spendByPeriod({ keyId: 'key_team' }).total, 250_000, 'rollups were backfilled once')
       assert.deepEqual(store.listWorkspaces().map((ws) => ws.buyerIdentity), ['default', 'team-a'])
       assert.equal((store.database.prepare('SELECT COUNT(*) AS n FROM auth_schema_version').get() as { n: number }).n, 1)
@@ -442,6 +442,47 @@ test('reading one request never scans the whole ledger, with or without statisti
     assert.deepEqual(scansLedger(plan()), [], `nor does it after ANALYZE: ${plan().join(' | ')}`)
   } finally {
     store.close()
+    cleanup()
+  }
+})
+
+test('migration v21 backfills non-verifier destination status without leaking verifier timestamps or errors', () => {
+  const { dir, cleanup } = tempDir()
+  try {
+    mkdirSync(join(dir, 'gateway'), { recursive: true })
+    const db = new Database(join(dir, 'gateway', 'gateway.db'))
+    for (let i = 0; i < 20; i += 1) db.exec(MIGRATIONS[i]!)
+    db.pragma('user_version = 20')
+    db.prepare(`INSERT OR IGNORE INTO workspaces (id, name, buyer_identity, is_default, created_at)
+      VALUES ('ws_default', 'Default', 'default', 1, 1)`).run()
+    const insertDest = db.prepare(`INSERT INTO alert_destinations
+      (id, workspace_id, kind, label, target, secret, events, enabled, created_at, last_sent_at, last_error)
+      VALUES (?, 'ws_default', 'webhook', ?, 'https://hooks.example.test', NULL, ?, 1, 1, ?, ?)`)
+    insertDest.run('dest_plain', 'Plain', '["balance"]', 100, 'HTTP 500 balance')
+    insertDest.run('dest_vonly', 'Verifier Only', '["verifier"]', 200, 'HTTP 502 verifier')
+    insertDest.run('dest_mixed', 'Mixed', '["balance","verifier"]', 300, 'HTTP 503 verifier')
+    const insertDel = db.prepare(`INSERT INTO alert_deliveries
+      (workspace_id, destination_id, event_id, event_type, summary, ok, error, at)
+      VALUES ('ws_default', ?, ?, ?, 's', ?, ?, ?)`)
+    insertDel.run('dest_vonly', 'e1', 'verifier.stopped', 0, 'HTTP 502 verifier', 200)
+    insertDel.run('dest_mixed', 'e2', 'balance.low', 1, null, 150)
+    insertDel.run('dest_mixed', 'e3', 'verifier.stopped', 0, 'HTTP 503 verifier', 300)
+    db.close()
+
+    const store = new GatewayStore(dir)
+    try {
+      const plain = store.getAlertDestination('dest_plain')!
+      assert.deepEqual([plain.nonVerifierLastSentAt, plain.nonVerifierLastError], [100, 'HTTP 500 balance'])
+      const vonly = store.getAlertDestination('dest_vonly')!
+      assert.deepEqual([vonly.lastSentAt, vonly.lastError], [200, 'HTTP 502 verifier'])
+      assert.deepEqual([vonly.nonVerifierLastSentAt, vonly.nonVerifierLastError], [null, null])
+      const mixed = store.getAlertDestination('dest_mixed')!
+      assert.deepEqual([mixed.lastSentAt, mixed.lastError], [300, 'HTTP 503 verifier'])
+      assert.deepEqual([mixed.nonVerifierLastSentAt, mixed.nonVerifierLastError], [150, null])
+    } finally {
+      store.close()
+    }
+  } finally {
     cleanup()
   }
 })

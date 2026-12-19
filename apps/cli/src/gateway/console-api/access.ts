@@ -1,6 +1,6 @@
 import { clientIp } from '../auth/http.js'
 import { recordAudit, type Actor } from '../services/context.js'
-import type { AuditInput, GatewayStore } from '../store.js'
+import type { AuditInput, GatewayStore, WorkspaceRecord } from '../store.js'
 import { ConsoleError, type ConsoleRequest, type Principal } from './router.js'
 import type { WorkspaceRole } from './types.js'
 
@@ -34,6 +34,11 @@ export function isOrgAdmin(store: GatewayStore, p: Principal | null): boolean {
   if (p.kind === 'key') return false
   const member = store.getMember(p.memberId)
   return Boolean(member && member.status === 'active' && (member.orgRole === 'owner' || member.orgRole === 'admin'))
+}
+
+/** Host-wide verifier status, delivery logs, and subscriptions belong only to org admins in the default workspace. */
+export function canAccessVerifierAlerts(store: GatewayStore, p: Principal | null, workspace: Pick<WorkspaceRecord, 'isDefault'>): boolean {
+  return workspace.isDefault && isOrgAdmin(store, p)
 }
 
 /**

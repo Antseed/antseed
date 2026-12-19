@@ -2,7 +2,7 @@ import type { BuyerAddressBook } from '../services/wallet-address.js'
 import type { HostFacts } from '../exposure.js'
 import type { AlertDestinationRecord, GatewayStore } from '../store.js'
 import type { GatewayUpdates } from '../updates.js'
-import type { AlertTestResult, AuthConfig, Member } from './types.js'
+import type { AlertTestResult, AuthConfig, Member, VerifierAlertSummary } from './types.js'
 
 /** What every console route module gets. */
 export interface ConsoleDeps {
@@ -56,4 +56,6 @@ export interface ConsoleDeps {
 export interface ConsoleAlerts {
   sendTest(destination: AlertDestinationRecord): Promise<AlertTestResult>
   emailConfigured(): boolean
+  /** The verifier on this host, or null without one. */
+  verifier?(): Promise<VerifierAlertSummary | null>
 }

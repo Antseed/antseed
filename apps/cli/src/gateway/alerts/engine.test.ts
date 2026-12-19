@@ -3,12 +3,14 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
+import type { VerifierHealthV1 } from '../../verifier/health.js'
 import type { SpendFeedState } from '../spend-feed.js'
 import { GatewayStore, type AlertDestinationRecord, type AlertEventGroup } from '../store.js'
 import type { AlertTransport } from './channels.js'
 import { decimalToUsdc } from '../money.js'
 import { GatewayAlerts, type AlertWalletBalance } from './engine.js'
 import type { AlertEvent } from './events.js'
+import type { VerifierSnapshot } from './verifier.js'
 
 const DAY = 24 * 60 * 60 * 1000
 const T0 = Date.UTC(2026, 10, 10, 12)
@@ -452,4 +454,163 @@ test('a disabled destination gets nothing; a test goes to one destination', asyn
   const result = await alerts.sendTest(off)
   assert.deepEqual(result, { ok: true, error: null })
   assert.deepEqual(types(), ['test'])
+})
+
+test('verifier incidents alert once each and recover; nothing is read without a subscriber', async () => {
+  const healthy: VerifierHealthV1 = {
+    version: 1, updatedAt: T0,
+    watch: { pid: 1, intervalMs: 10 * 60_000, startedAt: T0, lastTickStartedAt: T0, lastTickFinishedAt: T0 + 1, tickCount: 1 },
+    run: { at: T0, ok: true, kind: 'ok', consecutiveRpcErrors: 0, message: null, failedModels: [], depositShortfall: null },
+    submit: {
+      at: T0, ok: true, kind: 'ok', consecutiveStuckTicks: 0, consecutiveRpcErrors: 0, pendingTxCount: 0, message: null,
+      ethBalanceWei: '5000000000000000', auditorAddress: null, unsentPreviousEpoch: null,
+    },
+  }
+  let snapshot: VerifierSnapshot | null = { health: healthy, watchAlive: false }
+  let reads = 0
+  alerts = makeAlerts({ verifier: async () => { reads += 1; return snapshot } })
+  const tick = async () => { sent = []; await alerts.tick(); await settle(); return types() }
+
+  destination(['balance'])
+  assert.deepEqual(await tick(), [])
+  assert.equal(reads, 0)
+
+  destination(['verifier'])
+  assert.deepEqual(await tick(), ['verifier.stopped'])
+  assert.equal(sent[0]!.event.title, 'Default: verifier stopped')
+  assert.equal(sent[0]!.event.data['console_url'], `https://gateway.example.test/console/alerts?workspace=${workspaceId()}`)
+  assert.deepEqual(await tick(), [], 'once while it stays stopped')
+  snapshot = { health: healthy, watchAlive: true }
+  assert.deepEqual(await tick(), ['verifier.running'])
+  assert.deepEqual(await tick(), [])
+
+  // Low gas gives way to out of gas without a recovery; enough ETH ends both with one.
+  const submitHealth = (change: Partial<NonNullable<VerifierHealthV1['submit']>>) => {
+    snapshot = { health: { ...healthy, submit: { ...healthy.submit!, ...change } }, watchAlive: true }
+  }
+  submitHealth({ ethBalanceWei: '1' })
+  assert.deepEqual(await tick(), ['verifier.gas_low'])
+  submitHealth({ ok: false, kind: 'gas_out', ethBalanceWei: '1' })
+  assert.deepEqual(await tick(), ['verifier.gas_out'])
+  assert.equal(store.getAlertIncident(workspaceId(), 'verifier.gas_low'), null)
+  submitHealth({})
+  assert.deepEqual(await tick(), ['verifier.gas_ok'])
+
+  // Lost results are said once per epoch, even with reminders on, and end quietly.
+  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: null, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: 5 })
+  submitHealth({ unsentPreviousEpoch: { epoch: '6', summary: 'model-a' } })
+  assert.deepEqual(await tick(), ['verifier.submit_failed'])
+  now += 4 * 60_000
+  assert.deepEqual(await tick(), [])
+  now += 4 * 60_000
+  assert.deepEqual(await tick(), [])
+  submitHealth({})
+  assert.deepEqual(await tick(), [])
+  assert.equal(store.getAlertIncident(workspaceId(), 'verifier.epoch_unsent:6'), null)
+
+  // The verifier is retired while something is open: that closes without a word, and stays closed if it comes back.
+  snapshot = { health: healthy, watchAlive: false }
+  assert.deepEqual(await tick(), ['verifier.stopped'])
+  snapshot = null
+  assert.deepEqual(await tick(), [])
+  assert.deepEqual(store.listAlertIncidents(workspaceId()), [])
+  assert.equal(await alerts.verifierSummary(), null)
+  snapshot = { health: healthy, watchAlive: true }
+  assert.deepEqual(await tick(), [])
+})
+
+test('a verifier that cannot be read changes nothing', async () => {
+  destination(['verifier'])
+  store.openAlertIncident(workspaceId(), 'verifier.stopped')
+  alerts = makeAlerts({ verifier: async () => { throw new Error('unreadable') } })
+  await alerts.tick()
+  await settle()
+  assert.deepEqual(types(), [])
+  assert.equal(store.listAlertIncidents(workspaceId()).length, 1)
+})
+
+test('only the default workspace receives host verifier alerts, and stale verifier incidents elsewhere close quietly', async () => {
+  const other = store.createWorkspace({ name: 'Second', buyerIdentity: 'second' })
+  const health: VerifierHealthV1 = {
+    version: 1, updatedAt: T0,
+    watch: { pid: 1, intervalMs: 600_000, startedAt: T0, lastTickStartedAt: T0, lastTickFinishedAt: T0 + 1, tickCount: 1 },
+  }
+  let reads = 0
+  let watchAlive = false
+  alerts = makeAlerts({ verifier: async () => { reads += 1; return { health, watchAlive } } })
+  destination(['verifier'])
+  // Even if a non-default workspace somehow has a verifier destination or stale incident in SQLite, it must not get host alerts.
+  store.createAlertDestination({ workspaceId: other.id, kind: 'webhook', label: 'Second', target: 'https://hooks.example.test/y', secret: 'whsec_test', events: ['verifier'], enabled: true })
+  store.openAlertIncident(other.id, 'verifier.stopped')
+  const tick = async () => { sent = []; reads = 0; await alerts.tick(); await settle(); return sent.map(({ event }) => `${event.workspace.name} ${event.type}`).sort() }
+  assert.deepEqual(await tick(), ['Default verifier.stopped'])
+  assert.equal(reads, 1)
+  assert.equal(store.getAlertIncident(other.id, 'verifier.stopped'), null, 'stale verifier incident on non-default workspace is cleared')
+  watchAlive = true
+  assert.deepEqual(await tick(), ['Default verifier.running'])
+  assert.equal(reads, 1)
+})
+
+test('verifier: a completed one-shot watch never falsely resolves an open verifier.stopped incident', async () => {
+  let health: VerifierHealthV1 = {
+    version: 1, updatedAt: now,
+    watch: { pid: 1, intervalMs: 600_000, startedAt: now - 10_000, lastTickStartedAt: now - 5_000, lastTickFinishedAt: now - 1_000, tickCount: 1 },
+  }
+  let watchAlive = false
+  alerts = makeAlerts({ verifier: async () => ({ health, watchAlive }) })
+  destination(['verifier'])
+  const tick = async () => { sent = []; await alerts.tick(); await settle(); return sent.map(({ event }) => event.type) }
+
+  assert.deepEqual(await tick(), ['verifier.stopped'])
+  // Operator runs a single `verifier watch --once` tick and it exits cleanly.
+  health = { ...health, watch: { ...health.watch!, once: true } }
+  assert.deepEqual(await tick(), [], 'one-shot exit must not emit verifier.running')
+  assert.ok(store.getAlertIncident(workspaceId(), 'verifier.stopped'), 'stopped incident remains open until continuous watch resumes')
+
+  // Starting continuous watch again resolves verifier.stopped.
+  health = { ...health, watch: { ...health.watch!, once: undefined } }
+  watchAlive = true
+  assert.deepEqual(await tick(), ['verifier.running'])
+})
+
+test('verifier: an offline gateway still alerts durable unsentEpochs once after later submits succeed, without duplicates on restart', async () => {
+  const notices = [
+    { epoch: '5', discoveredEpoch: '6', summary: 'model-b: failed' },
+    { epoch: '4', discoveredEpoch: '6', summary: 'model-a: failed' },
+  ]
+  const baseHealth: VerifierHealthV1 = {
+    version: 1, updatedAt: now,
+    watch: { pid: 1, intervalMs: 600_000, startedAt: now - 60_000, lastTickStartedAt: now - 10_000, lastTickFinishedAt: now - 1_000, tickCount: 2 },
+    submit: {
+      at: now, ok: true, kind: 'ok', consecutiveStuckTicks: 0, consecutiveRpcErrors: 0, pendingTxCount: 0, message: null,
+      ethBalanceWei: '5000000000000000', auditorAddress: null, unsentPreviousEpoch: null,
+    },
+    unsentEpochs: notices,
+  }
+  let snapshot: VerifierSnapshot = { health: baseHealth, watchAlive: true }
+  alerts = makeAlerts({ verifier: async () => snapshot })
+  destination(['verifier'])
+  const tick = async () => { sent = []; await alerts.tick(); await settle(); return sent.map(({ event }) => event.data['unsent_epoch']) }
+
+  // Gateway wakes up after epoch 6 already succeeded (submit.unsentPreviousEpoch === null):
+  // both historical missed epochs are still delivered once.
+  assert.deepEqual(await tick(), ['5', '4'])
+  assert.ok(store.getAlertIncident(workspaceId(), 'verifier.epoch_unsent:5'))
+  assert.ok(store.getAlertIncident(workspaceId(), 'verifier.epoch_unsent:4'))
+  // Live Console summary stays healthy once submit.unsentPreviousEpoch cleared.
+  assert.deepEqual((await alerts.verifierSummary())!.issues, [])
+
+  // Subsequent ticks and a fresh GatewayAlerts instance (simulated restart) never duplicate either alert.
+  assert.deepEqual(await tick(), [])
+  alerts = makeAlerts({ verifier: async () => snapshot })
+  assert.deepEqual(await tick(), [])
+
+  // While submit.unsentPreviousEpoch is active in the discovery epoch, the Console banner shows every epoch discovered in that cycle.
+  snapshot = { health: { ...baseHealth, submit: { ...baseHealth.submit!, unsentPreviousEpoch: notices[0]! } }, watchAlive: true }
+  const summary = (await alerts.verifierSummary())!
+  assert.equal(summary.issues.length, 2)
+  assert.deepEqual(summary.issues.map((issue) => issue.title), [
+    'Verifier results of epoch 5 were not all submitted',
+    'Verifier results of epoch 4 were not all submitted',
+  ])
 })

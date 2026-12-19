@@ -84,6 +84,7 @@ The CLI also reads `.env.local` and `.env` from the current directory, and the f
 | `ANTSEED_TRUST_CLOUDFLARE_HEADERS` | gateway | `1` trusts `CF-Connecting-IP` as the client address; only when the gateway runs behind its own Cloudflare tunnel |
 | `ANTSEED_BRAVE_API_KEY` | gateway | Brave Search key for console chat web search. Without it, chat uses DuckDuckGo |
 | `ANTSEED_PAY_URL` | gateway | Card checkout (Antseed Pay) URL used by the console's **Wallet & Funding** page |
+| `ANTSEED_VERIFIER_DATA_DIR` | gateway | Data directory of a verifier running on the same host when it does not share the gateway's data directory (reads `<dir>/verifier/evidence/health.json`; for a custom `verifier.evidenceDir`, configure it in `config.json` and leave this unset). Enables verifier status and alerts on the console's **Alerts** page. See [Verifier alerts](/docs/gateway/alerts#verifier-alerts) |
 | `ANTSEED_GATEWAY_KEY` | chat | Gateway API key for `antseed chat` (same as `--key`) |
 | `ANTSEED_TUNNEL_PROVIDER` | tunnel | `cloudflare` (default) or `ngrok`; `--provider` takes precedence |
 | `ANTSEED_TUNNEL_TOKEN` | tunnel | Tunnel token. Falls back to `CLOUDFLARED_TUNNEL_TOKEN` (Cloudflare) or `NGROK_AUTHTOKEN` (ngrok) |

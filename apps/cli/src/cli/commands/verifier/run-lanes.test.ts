@@ -55,7 +55,10 @@ registerHooks({
 })
 
 const { setAuditedModelsForTesting } = await import('../../../verifier/audited-models.js')
-const { runVerifierRound, updateRetryGiveUps } = await import('./run.js')
+const { registerVerifierRunCommand, runVerifierRound, updateRetryGiveUps } = await import('./run.js')
+const { isRpcError, readVerifierHealth, recordSubmitHealth } = await import('../../../verifier/health.js')
+const { checkVerifier } = await import('../../../gateway/alerts/verifier.js')
+const { registerVerifierSubmitCommand } = await import('./submit.js')
 const { readVerifierStatus } = await import('../../../verifier/audit-artifacts.js')
 const { emptyAuditCostSummary } = await import('../../../verifier/proxy-evidence.js')
 const { auditWindowSellersLeft, readAuditWindow } = await import('../../../verifier/audit-window.js')
@@ -1721,4 +1724,84 @@ test('a first look still to be recovered stops holding its window once a complet
   // From then on it is no longer waited for: the next close (this run's end, or the next run's start) closes the window.
   if ((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state !== 'closed') await runAt(step + 60)
   assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state, 'closed', 'never held until the end of the epoch')
+}))
+
+test('verifier run records its outcome and the epoch in the health snapshot, also when it stops before it starts', async () => withScenario(async (scenario) => {
+  const { loadConfig } = fakeHolder.laneFakes
+  fakeHolder.laneFakes['loadConfig'] = async () => loadConfig!()
+  const runCommand = async () => {
+    const program = new Command().exitOverride().option('--data-dir <path>').option('--config <path>')
+    const verifier = program.command('verifier')
+    registerVerifierRunCommand(verifier)
+    await program.parseAsync(['--data-dir', scenario.dir, '--config', join(scenario.dir, 'config.json'), 'verifier', 'run', '--all', '--no-confirm', '--skip-version-check'], { from: 'user' })
+  }
+  await runCommand()
+  const health = (await readVerifierHealth(scenario.evidenceDir))!
+  assert.deepEqual([health.run!.ok, health.epoch!.epoch, health.epoch!.endsAt], [true, EPOCH, scenario.window.endsAt])
+
+  fakeHolder.laneFakes['loadBuyerProxySnapshot'] = async () => { throw new Error('buyer proxy is not connected') }
+  await assert.rejects(runCommand(), /buyer proxy is not connected/)
+  const failed = (await readVerifierHealth(scenario.evidenceDir))!
+  assert.deepEqual([failed.run!.kind, failed.run!.message], ['failed', 'buyer proxy is not connected'])
+  assert.equal((await status(scenario)).state, 'failed')
+}))
+
+test('an RPC error while reading the DIFF hold is still one for the health snapshot', async () => withScenario(async (scenario) => {
+  scenario.clientAvailable = true
+  scenario.snapshots = [snapshot([{ ...seller('aa'.repeat(20), ['model-a']), onChainAgentId: 5 } as PeerInfo])]
+  scenario.recordedDiffs.get = () => { throw Object.assign(new Error('timeout'), { code: 'TIMEOUT' }) }
+  await assert.rejects(scenario.run(), (error: Error) => /could not read whether/.test(error.message) && isRpcError(error))
+}))
+
+test('a model without a price fails the round also when nothing else is left to audit', async () => withScenario(async (scenario) => {
+  const peer = 'aa'.repeat(20)
+  scenario.snapshots = [snapshot([seller(peer, ['model-a'])])]
+  const verdict = computeKbfVerdict({ selfHamming: 30, selfTotal: 300, minCoverage: 0.5, minDiffCoverage: 0.8, targetMatchVector: Array.from({ length: 100 }, () => 1) })
+  scenario.firstResult = (model, peerId) => ({
+    ...closeCallResult(model, peerId), status: verdict.verdict, stats: { ...verdict.stats, selfCoverage: 1 }, correctProbeCount: 100, incorrectProbeCount: 0, correctRate: 1,
+  })
+  scenario.questionSets = new Set(['model-a'])
+  await scenario.run()
+  const priceCaps = fakeHolder.laneFakes['resolveAuditPriceCaps']! as unknown as (config: unknown, models: string[]) => { caps: Map<string, unknown> }
+  fakeHolder.laneFakes['resolveAuditPriceCaps'] = ((config: unknown, models: string[]) => ({
+    caps: priceCaps(config, models.filter((model) => model !== 'model-b')).caps, unpriced: new Map([['model-b', 'no reference price']]),
+  })) as never
+  scenario.log.length = 0
+  const outcome = await scenario.run()
+  assert.deepEqual(scenario.log.filter((line) => line.startsWith('audit')), [], 'nothing left')
+  assert.equal(outcome.left, 0)
+  assert.equal(outcome.failed, true)
+  assert.deepEqual([...outcome.problems!.failedModels], [['model-b', 'no reference price']])
+}))
+
+test('a submit with no run to send keeps an earlier submit\'s failure and balance in the health snapshot', async () => withScenario(async (scenario) => {
+  const { loadConfig } = fakeHolder.laneFakes
+  fakeHolder.laneFakes['loadConfig'] = async () => loadConfig!()
+  fakeHolder.laneFakes['createVerifierClient'] = () => ({ currentEpochWindow: async () => ({ epoch: BigInt(EPOCH), endsAt: scenario.window.endsAt }) })
+  await recordSubmitHealth(scenario.evidenceDir, { errors: [new Error('PINATA_JWT is required')], auditorAddress: AUDITOR, ethBalanceWei: 1n })
+  const program = new Command().exitOverride().option('--data-dir <path>').option('--config <path>')
+  registerVerifierSubmitCommand(program.command('verifier'))
+  await program.parseAsync(['--data-dir', scenario.dir, '--config', join(scenario.dir, 'config.json'), 'verifier', 'submit', '--yes', '--skip-version-check'], { from: 'user' })
+  const health = (await readVerifierHealth(scenario.evidenceDir))!
+  assert.equal(health.epoch!.epoch, EPOCH, 'this submit did run')
+  assert.deepEqual([health.submit!.kind, health.submit!.ethBalanceWei, health.submit!.auditorAddress], ['failed', '1', AUDITOR])
+}))
+
+test('an audit-only run records newly completed submittable models so deadline alerts fire without submit', async () => withScenario(async (scenario) => {
+  const peer = 'aa'.repeat(20)
+  scenario.snapshots = [snapshot([{ ...seller(peer, ['model-a']), onChainAgentId: 7 } as PeerInfo])]
+  const verdict = computeKbfVerdict({ selfHamming: 30, selfTotal: 300, minCoverage: 0.5, minDiffCoverage: 0.8, targetMatchVector: Array.from({ length: 100 }, () => 1) })
+  scenario.firstResult = (model, peerId) => ({
+    ...closeCallResult(model, peerId), agentId: '7', status: verdict.verdict, stats: { ...verdict.stats, selfCoverage: 1 },
+    correctProbeCount: 100, incorrectProbeCount: 0, correctRate: 1,
+  })
+  scenario.questionSets = new Set(['model-a'])
+  await scenario.run()
+  const health = (await readVerifierHealth(scenario.evidenceDir))!
+  assert.deepEqual(health.epoch!.unsubmittedModels, ['model-a'])
+  // Entering the last 2 hours of the epoch without running submit must raise verifier.deadline_risk.
+  const nearEndMs = (scenario.window.endsAt - 3_600) * 1_000
+  const checked = checkVerifier({ health, watchAlive: true }, nearEndMs)
+  assert.deepEqual(checked.issues.map((issue) => issue.type), ['verifier.deadline_risk'])
+  assert.match(checked.issues[0]!.message, /model-a/)
 }))

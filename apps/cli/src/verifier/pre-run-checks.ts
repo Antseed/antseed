@@ -29,10 +29,29 @@ export function depositShortfall(input: {
     + 'or lower payments.maxReserveAmountUsdc and restart the buyer'
 }
 
+/** What `verifier run` found before it started, with the causes its health snapshot names (`health.ts`). */
+export interface PreRunProblems {
+  problems: readonly string[]
+  depositShortfall: string | null
+  chainUnreadable: boolean
+}
+
+/** Stops a run before it sends anything. */
+export class PreRunError extends Error {
+  readonly depositShortfall: string | null
+  readonly code: string | undefined
+  constructor(found: PreRunProblems) {
+    super(
+      `verifier run stopped before sending any request: ${found.problems.length} problem(s) on the auditor's side:\n`
+      + found.problems.map((problem) => `  - ${problem}`).join('\n'),
+    )
+    this.name = 'PreRunError'
+    this.depositShortfall = found.depositShortfall
+    this.code = found.chainUnreadable ? 'RPC_UNAVAILABLE' : undefined
+  }
+}
+
 /** The error that stops a run, listing every problem found before it started. */
-export function preRunError(problems: readonly string[]): Error {
-  return new Error(
-    `verifier run stopped before sending any request: ${problems.length} problem(s) on the auditor's side:\n`
-    + problems.map((problem) => `  - ${problem}`).join('\n'),
-  )
+export function preRunError(problems: readonly string[], causes: Partial<Omit<PreRunProblems, 'problems'>> = {}): PreRunError {
+  return new PreRunError({ depositShortfall: null, chainUnreadable: false, ...causes, problems })
 }

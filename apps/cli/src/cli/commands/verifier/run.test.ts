@@ -549,3 +549,124 @@ test('a FLIPS probe value that cannot be read is no probe, with the reason, and 
   assert.deepEqual(parseFlipsProbe('{"stage":"confirm","followUpFirstFlags":true}'), { probe: { stage: 'confirm', followUpFirstFlags: true }, problem: null })
   assert.deepEqual(parseFlipsProbe('{"pairs":[["amber","basin"],["dune","ember"]]}').probe, { pairs: [['amber', 'basin'], ['dune', 'ember']] })
 })
+
+test('a scoped single-model run preserves another model\'s imminent confirmation deadline', async () => {
+  const { isFullConfirmationScan } = await import('./run.js')
+  const { epochHealth } = await import('../../../verifier/health.js')
+  const { checkVerifier } = await import('../../../gateway/alerts/verifier.js')
+
+  const NOW = Date.UTC(2026, 10, 10, 12)
+  const ENDS_AT = NOW / 1_000 + 24 * 3_600
+  const configuredModels = ['model-a', 'model-b']
+
+  // Full scan opened a deadline alert for model-b (30 min remaining).
+  assert.equal(isFullConfirmationScan({ assigned: true, configuredModels, scannedModels: configuredModels, resumeRun: false, confirmEnabled: true }), true)
+  const initialEpoch = epochHealth(undefined, { epoch: '7', endsAt: ENDS_AT, minConfirmationRemainingSec: 1_800, confirmationCheckedAt: NOW }, NOW)
+  assert.deepEqual(
+    checkVerifier({ health: { version: 1, updatedAt: NOW, epoch: initialEpoch }, watchAlive: true }, NOW + 1_000).issues.map((issue) => issue.type),
+    ['verifier.deadline_risk'],
+  )
+
+  // Scoped run for model-a only (or --resume-run / --no-confirm / --auditor) must not overwrite model-b's countdown.
+  assert.equal(isFullConfirmationScan({ assigned: false, configuredModels, scannedModels: ['model-a'], resumeRun: false, confirmEnabled: true }), false)
+  assert.equal(isFullConfirmationScan({ assigned: false, configuredModels, scannedModels: configuredModels, resumeRun: true, confirmEnabled: true }), false)
+  assert.equal(isFullConfirmationScan({ assigned: false, configuredModels, scannedModels: configuredModels, resumeRun: false, confirmEnabled: false }), false)
+  assert.equal(isFullConfirmationScan({ assigned: true, configuredModels, scannedModels: configuredModels, resumeRun: false, confirmEnabled: true, auditorFlag: '0x1' }), false)
+
+  const scopedFull = isFullConfirmationScan({ assigned: false, configuredModels, scannedModels: ['model-a'], resumeRun: false, confirmEnabled: true })
+  const afterScoped = epochHealth(initialEpoch, {
+    epoch: '7', endsAt: ENDS_AT, ...(scopedFull ? { minConfirmationRemainingSec: null, confirmationCheckedAt: NOW + 60_000 } : {}),
+  }, NOW + 60_000)
+  assert.equal(afterScoped.minConfirmationRemainingSec, 1_800)
+  assert.equal(afterScoped.confirmationCheckedAt, NOW)
+  const checked = checkVerifier({ health: { version: 1, updatedAt: NOW + 60_000, epoch: afterScoped }, watchAlive: true }, NOW + 60_000)
+  assert.deepEqual(checked.issues.map((issue) => issue.type), ['verifier.deadline_risk'])
+  assert.deepEqual(checked.recovered, [])
+
+  // An unscoped --all scan covering every configured model may clear the countdown.
+  assert.equal(isFullConfirmationScan({ assigned: false, configuredModels, scannedModels: ['MODEL-A', 'model-b'], resumeRun: false, confirmEnabled: true }), true)
+
+  // `verifier watch --no-submit --auditor <addr>` (and `watch --keystore`) records `watch.auditor`,
+  // so its assigned child `run --auditor <addr>` still updates the countdown while a one-off run for another auditor does not.
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-watch-auditor-'))
+  try {
+    const { readVerifierHealth, updateVerifierHealth } = await import('../../../verifier/health.js')
+    const watchedAuditor = '0x00000000000000000000000000000000000000Aa'
+    const otherAuditor = '0x00000000000000000000000000000000000000bB'
+    await updateVerifierHealth(dir, () => ({
+      watch: { pid: 42, intervalMs: 600_000, startedAt: NOW, lastTickStartedAt: NOW, lastTickFinishedAt: null, tickCount: 1, auditor: watchedAuditor },
+    }), NOW)
+    const monitoredAuditor = (await readVerifierHealth(dir))?.watch?.auditor ?? null
+    assert.equal(
+      isFullConfirmationScan({
+        assigned: true, configuredModels, scannedModels: configuredModels, resumeRun: false, confirmEnabled: true,
+        auditorFlag: watchedAuditor.toLowerCase(), monitoredAuditor,
+      }),
+      true,
+    )
+    assert.equal(
+      isFullConfirmationScan({
+        assigned: true, configuredModels, scannedModels: configuredModels, resumeRun: false, confirmEnabled: true,
+        auditorFlag: otherAuditor, monitoredAuditor,
+      }),
+      false,
+    )
+    // Even without --auditor, a manual run resolved to a different auditor must not replace watch's countdown.
+    assert.equal(
+      isFullConfirmationScan({
+        assigned: false, configuredModels, scannedModels: configuredModels, resumeRun: false, confirmEnabled: true,
+        auditorAddress: otherAuditor, monitoredAuditor,
+      }),
+      false,
+    )
+    assert.equal(
+      isFullConfirmationScan({
+        assigned: false, configuredModels, scannedModels: configuredModels, resumeRun: false, confirmEnabled: true,
+        auditorAddress: watchedAuditor.toLowerCase(), monitoredAuditor,
+      }),
+      true,
+    )
+    await updateVerifierHealth(dir, (current) => ({
+      epoch: epochHealth(current.epoch, { epoch: '7', endsAt: ENDS_AT, minConfirmationRemainingSec: 1_800, confirmationCheckedAt: NOW }, NOW),
+    }), NOW)
+    const afterWatchTick = (await readVerifierHealth(dir))!
+    assert.deepEqual(
+      checkVerifier({ health: afterWatchTick, watchAlive: true }, NOW + 1_000).issues.map((issue) => issue.type),
+      ['verifier.deadline_risk'],
+    )
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('loadRunConfirmations anchors confirmationCheckedAt to pre-scan observedAt so slow scans do not delay warnings', async () => {
+  const { loadRunConfirmations } = await import('./run.js')
+  const { epochHealth } = await import('../../../verifier/health.js')
+  const { checkVerifier } = await import('../../../gateway/alerts/verifier.js')
+
+  const T0 = Date.UTC(2026, 10, 10, 12, 0, 0)
+  const SLOW_SCAN_MS = 15 * 60_000
+  const result = await loadRunConfirmations({
+    config: {} as never,
+    dataDir: '/tmp/unused',
+    epochWindow: { epoch: '7', startedAt: T0 / 1_000 - 3_600, endsAt: T0 / 1_000 + 24 * 3_600, source: 'onchain' },
+    models: [],
+    now: Math.floor(T0 / 1_000),
+    observedAt: T0,
+  })
+  assert.equal(result.confirmationCheckedAt, T0)
+
+  // At T0 the confirmation had 3h 10m left (outside the 3h warning window). When a slow scan finishes
+  // 15 minutes later (T0 + 15m, only 2h 55m left), anchoring to T0 fires verifier.deadline_risk immediately.
+  const anchored = epochHealth(undefined, {
+    epoch: '7',
+    endsAt: T0 / 1_000 + 24 * 3_600,
+    minConfirmationRemainingSec: 3 * 3_600 + 10 * 60,
+    confirmationCheckedAt: result.confirmationCheckedAt,
+  }, T0 + SLOW_SCAN_MS)
+  assert.equal(anchored.confirmationCheckedAt, T0)
+  assert.deepEqual(
+    checkVerifier({ health: { version: 1, updatedAt: T0 + SLOW_SCAN_MS, epoch: anchored }, watchAlive: true }, T0 + SLOW_SCAN_MS).issues.map((i) => i.type),
+    ['verifier.deadline_risk'],
+  )
+})

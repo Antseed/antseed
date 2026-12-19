@@ -1,6 +1,6 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { api, type ApiClient, type UsageFilter } from '../api'
-import type { Workspace } from '../api/types'
+import { queryOptions, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { api, isApiError, type ApiClient, type UsageFilter } from '../api'
+import type { AlertsConfig, Workspace } from '../api/types'
 import { isDepositPending } from './channels'
 
 /**
@@ -33,8 +33,9 @@ export const qk = {
   deposits: (workspaceId: string) => ['deposits', workspaceId] as const,
   billingProfile: (workspaceId: string) => ['billing-profile', workspaceId] as const,
   statements: (workspaceId: string) => ['statements', workspaceId] as const,
-  alerts: (workspaceId: string) => ['alerts', workspaceId] as const,
-  alertDeliveries: (workspaceId: string) => ['alerts', workspaceId, 'deliveries'] as const,
+  alertsScope: (workspaceId: string) => ['alerts', workspaceId] as const,
+  alerts: (workspaceId: string, includeVerifier = false) => ['alerts', workspaceId, includeVerifier ? 'verifier' : 'workspace'] as const,
+  alertDeliveries: (workspaceId: string, includeVerifier = false) => ['alerts', workspaceId, includeVerifier ? 'verifier' : 'workspace', 'deliveries'] as const,
   statement: (workspaceId: string, period: string) => ['statements', workspaceId, period] as const,
   channels: (workspaceId: string, all: boolean) => ['channels', workspaceId, all] as const,
   /** Authorized-wallet status of every workspace the viewer can open (markers). */
@@ -192,6 +193,67 @@ export function useAuthConfig(enabled = true) {
 
 export function useStatus() {
   return useQuery({ queryKey: qk.status, queryFn: api.settings.status, refetchInterval: 30_000 })
+}
+
+export const ALERTS_VERIFIER_POLL_MS = 60_000
+export const ALERTS_VERIFIER_REDISCOVER_MS = 5 * 60_000
+
+/** True when an alerts error means access was rejected or the workspace is gone, not a transient refresh blip. */
+export function isTerminalAlertsError(error: unknown): boolean {
+  return isApiError(error) && (error.status === 401 || error.status === 403 || error.status === 404)
+}
+
+/**
+ * Poll every minute while a verifier is present, slower when a current gateway explicitly reports none
+ * or when the initial request fails with a transient error (so a verifier started later or a gateway
+ * recovering from an outage still appears), and stop on older gateways that omit `verifierAvailable`
+ * or after auth/permission/not-found errors.
+ */
+export function alertsRefetchInterval(
+  data: Pick<AlertsConfig, 'verifierAvailable'> | undefined,
+  error?: unknown,
+): number | false {
+  if (isTerminalAlertsError(error)) return false
+  if (data?.verifierAvailable === true) return ALERTS_VERIFIER_POLL_MS
+  if (data?.verifierAvailable === false) return ALERTS_VERIFIER_REDISCOVER_MS
+  if (data === undefined && error) return ALERTS_VERIFIER_REDISCOVER_MS
+  return false
+}
+
+export function alertsConfigQueryOptions(
+  workspaceId: string,
+  includeVerifier = false,
+  enabled = true,
+  fetchAlerts: (id: string) => Promise<AlertsConfig> = api.alerts.get,
+) {
+  return queryOptions({
+    queryKey: qk.alerts(workspaceId, includeVerifier),
+    queryFn: () => fetchAlerts(workspaceId),
+    enabled,
+    refetchInterval: (query) => alertsRefetchInterval(query.state.data, query.state.error),
+  })
+}
+
+export function alertDeliveriesQueryOptions(
+  workspaceId: string,
+  includeVerifier = false,
+  fetchDeliveries: (id: string) => ReturnType<typeof api.alerts.deliveries> = api.alerts.deliveries,
+) {
+  return queryOptions({
+    queryKey: qk.alertDeliveries(workspaceId, includeVerifier),
+    queryFn: () => fetchDeliveries(workspaceId),
+    refetchInterval: 30_000,
+  })
+}
+
+/** A workspace's alert setup (workspace admins); polls every minute with a verifier, slower without one on current gateways. */
+export function useAlertsConfig(workspaceId: string, includeVerifier = false, enabled = true) {
+  return useQuery(alertsConfigQueryOptions(workspaceId, includeVerifier, enabled))
+}
+
+/** A workspace's recent alert deliveries, scoped to the viewer's current verifier access. */
+export function useAlertDeliveries(workspaceId: string, includeVerifier = false) {
+  return useQuery(alertDeliveriesQueryOptions(workspaceId, includeVerifier))
 }
 
 /** Antseed updates (org admins): polls fast while an update runs, so the console notices the restart. */

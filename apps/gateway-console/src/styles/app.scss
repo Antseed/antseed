@@ -312,6 +312,8 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
 .gc-attention { flex: 0 0 auto; width: 0.4375rem; height: 0.4375rem; border-radius: 999px; background: var(--as-warning); }
 /* A passed model check: the same dot in green. */
 .gc-attention--ok { background: var(--as-success); }
+/* A configured verifier before watch starts: the same dot in muted grey. */
+.gc-attention--idle { background: var(--as-text-muted); }
 .gc-trust-cell .gc-attention { display: inline-block; margin-right: 0.375rem; transform: translateY(-1px); }
 .gc-nav__attention { margin-left: auto; }
 /* A setting the running buyer takes from elsewhere: amber dot + one line, no box. */
