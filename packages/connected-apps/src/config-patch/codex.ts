@@ -159,10 +159,10 @@ function usesOwnCodexCatalog(filePath: string, lines: readonly string[]): boolea
 
 // Old releases wrote the same bare assignment a user can type. Leave the
 // choice to the owner, and never infer ownership from the number alone.
-function checkLegacyWindow(filePath: string, lines: readonly string[]): void {
+function reportLegacyWindow(filePath: string, lines: readonly string[], onNotice?: (message: string) => void): void {
   if (lines[tomlTopLevelKeyIndex(lines, 'model_context_window')]?.trim() !== `model_context_window = ${ANTSEED_MODEL_CONTEXT_WINDOW}`) return;
   if (readSelection(filePath)['codexMarkedFallbacks'] === true) return;
-  throw new Error('Review model_context_window in Codex config.toml. Remove the old 280000 line to use per-model windows, or add a comment to the line to keep your override. Then retry.');
+  onNotice?.('Codex still uses model_context_window = 280000 from config.toml. Remove that line to use per-model windows, or add a comment to the line to keep your override.');
 }
 
 /** After a write failure, read only the validated catalog still referenced by this provider. */
@@ -171,9 +171,11 @@ export function activeCodexCatalogWindows(patch: CodexConfigPatchDef): Record<st
   try {
     const lines = readFileSync(filePath, 'utf8').split('\n');
     if (readTomlTopLevelString(lines, 'model_provider') !== patch.providerKey ||
-        readTomlTopLevelRaw(lines, 'model_context_window') !== undefined ||
         readTomlTopLevelString(lines, 'model_catalog_json') !== CODEX_MODEL_CATALOG_FILE) return undefined;
-    return ownedCodexCatalogWindows(filePath);
+    const windows = ownedCodexCatalogWindows(filePath);
+    // An override hides the windows, but the retained catalog still defines the list.
+    if (!windows || readTomlTopLevelRaw(lines, 'model_context_window') === undefined) return windows;
+    return Object.fromEntries(Object.keys(windows).map((id) => [id, {}]));
   } catch {
     return undefined;
   }
@@ -247,7 +249,7 @@ export function applyCodexProviderToFile(filePath: string, patch: CodexConfigPat
 export async function finishCodexConfigPatch(
   patch: CodexConfigPatchDef,
   t: ResolvedTarget,
-  { isCurrent = () => true }: { isCurrent?: () => boolean } = {},
+  { isCurrent = () => true, onNotice }: { isCurrent?: () => boolean; onNotice?: (message: string) => void } = {},
 ): Promise<Record<string, Partial<ModelCapabilities>> | undefined> {
   const filePath = expandTilde(patch.configPath);
   // A catalog can only be built by the Codex on this machine, not one inside WSL.
@@ -265,7 +267,7 @@ export async function finishCodexConfigPatch(
   // on that the gateway serves without listing it, too.
   const { models } = pickModel(t, readTomlTopLevelString(lines, 'model'));
   if (models.length === 0) {
-    if (isCurrent() && usesOwnCodexCatalog(filePath, lines)) checkLegacyWindow(filePath, lines);
+    if (isCurrent() && usesOwnCodexCatalog(filePath, lines)) reportLegacyWindow(filePath, lines, onNotice);
     return undefined;
   }
   const fileIs = (expected: string) => {
@@ -279,7 +281,7 @@ export async function finishCodexConfigPatch(
   // A catalog of the user's under our file name is never overwritten.
   if (!isCurrent() || !fileIs(written)) return undefined;
   if (!catalog || !writeCodexModelCatalog(filePath, catalog)) {
-    if (usesOwnCodexCatalog(filePath, lines)) checkLegacyWindow(filePath, lines);
+    if (usesOwnCodexCatalog(filePath, lines)) reportLegacyWindow(filePath, lines, onNotice);
     return activeCodexCatalogWindows(patch);
   }
   const catalogLines = setTomlTopLevelString(lines, 'model_catalog_json', CODEX_MODEL_CATALOG_FILE);
@@ -296,7 +298,7 @@ export async function finishCodexConfigPatch(
   // that would override it goes. Only from the config this call wrote; a
   // newer patch decides for itself (applyCodexProviderToFile).
   if (!isCurrent() || !fileIs(withCatalog) || !codexModelCatalogIs(filePath, catalog)) return undefined;
-  checkLegacyWindow(filePath, catalogLines);
+  reportLegacyWindow(filePath, catalogLines, onNotice);
   const inUse = withoutFallbackContextWindow(catalogLines);
   writeTextFile(filePath, `${inUse.join('\n')}\n`);
   // A window the user set overrides the catalog's for every model: then the catalog's tell Codex nothing.
