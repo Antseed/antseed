@@ -354,20 +354,18 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         assertEq(accounting.buyerAgentUsageTotal(buyer, agentA).points, 500 * USD);
     }
 
-    function test_aModifierAfterTheCapScalesPointsButNotTheUsageAllowed() public {
-        // A bonus appended after the cap: the same $40,000 of usage fills the cap, and the pool
-        // books it with the bonus.
-        policies.registerPolicy(address(new MockPointsModifier(12_000, 12_000, false)));
-        assertEq(_usePoints(steadyA, agentA, 1_000), 1_200 * USD);
-        assertEq(_usePoints(steadyA, agentA, 100_000), 46_800 * USD); // $39,000 of room, x1.2
-        assertEq(_usePoints(steadyA, agentA, 100_000), 0);
-    }
+    function test_aModifierAfterTheCapMakesItStepAsideUntilItIsLastAgain() public {
+        // Appending a modifier the usual way puts it after the cap: points keep flowing, uncapped.
+        address bonus = address(new MockPointsModifier(12_000, 12_000, false));
+        policies.registerPolicy(bonus);
+        assertEq(_usePoints(steadyA, agentA, 100_000), 120_000 * USD);
 
-    function test_aPenaltyAfterTheCapBooksTheSameHoweverUsageIsSplit() public {
-        policies.registerPolicy(address(new MockPointsModifier(5_000, 5_000, false)));
-        assertEq(_usePoints(steadyA, agentA, 80_000), 20_000 * USD);
+        // Moving the cap back to the end restores it, on the points booked so far.
+        policies.removePolicy(address(policy));
+        policies.registerPolicy(address(policy));
         _next();
-        assertEq(_usePoints(steadyA, agentA, 40_000) + _usePoints(steadyA, agentA, 40_000), 20_000 * USD);
+        assertEq(_cap(steadyA), 48_000);
+        assertEq(_usePoints(steadyA, agentA, 100_000), 48_000 * USD);
     }
 
     function test_offItDoesNotCareWhereItSits() public {

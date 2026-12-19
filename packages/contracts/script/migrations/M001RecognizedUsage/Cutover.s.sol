@@ -3,6 +3,7 @@ pragma solidity ^0.8.24;
 
 import "forge-std/Script.sol";
 
+import { IAntseedEmissionsGate } from "../../../interfaces/IAntseedEmissionsGate.sol";
 import { IAntseedPointsPolicyRegistry } from "../../../interfaces/IAntseedPointsPolicyRegistry.sol";
 import { IAntseedRegistry } from "../../../interfaces/IAntseedRegistry.sol";
 import { IAntseedUsageAccounting } from "../../../interfaces/IAntseedUsageAccounting.sol";
@@ -14,11 +15,8 @@ interface IAntseedRegistryFlipAdmin is IAntseedRegistry {
     function setStaking(address staking) external;
 }
 
-interface IEmissionsGateClock {
-    function currentEpoch() external view returns (uint256);
-    function effectiveEpoch() external view returns (uint256);
+interface IEmissionsGateClock is IAntseedEmissionsGate {
     function owner() external view returns (address);
-    function minters(bytes32 id) external view returns (address controller, uint32 shareBps, bool editable);
 }
 
 interface IPointsPolicyRegistryLike is IAntseedPointsPolicyRegistry {

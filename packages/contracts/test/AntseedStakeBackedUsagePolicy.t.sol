@@ -72,9 +72,6 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
     uint256 constant ANTS = 1e18;
     uint256 constant POINTS_PER_ANTS = 20_000; // $0.02 of usage per staked ANTS
 
-    event PointsPerAntsSet(uint256 pointsPerAnts);
-    event BuyerBpsAboveCapSet(uint256 buyerBpsAboveCap);
-
     function setUp() public {
         accounting = new StakeBackedAccountingMock();
         accounting.setEpoch(EPOCH);
@@ -151,7 +148,9 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
     }
 
     function test_offDoesNotReadTheOtherModifiers() public {
-        _order(address(new MockPointsModifier(10_000, 10_000, true)), address(policy));
+        address earlier = address(new MockPointsModifier(10_000, 10_000, false));
+        _order(earlier, address(policy));
+        vm.expectCall(earlier, abi.encodeWithSelector(MockPointsModifier.points.selector), 0);
         (uint256 s,) = _points(1, 1);
         assertEq(s, 1);
     }
@@ -320,7 +319,7 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
 
     function test_setBuyerBpsAboveCapStoresAndEmits() public {
         vm.expectEmit(address(policy));
-        emit BuyerBpsAboveCapSet(1_000);
+        emit AntseedStakeBackedUsagePolicy.BuyerBpsAboveCapSet(1_000);
         _setBuyerBps(1_000);
         assertEq(policy.buyerBpsAboveCap(), 1_000);
     }
@@ -374,25 +373,6 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         assertEq(s, 1_000 * USD);
     }
 
-    function test_modifiersAfterItDoNotChangeTheCap() public {
-        _enable();
-        _order(address(policy), address(new MockPointsModifier(20_000, 20_000, false)));
-        assertEq(_cap(), 20_000 * USD);
-        (uint256 s,) = _points(30_000 * USD, 30_000 * USD);
-        assertEq(s, 20_000 * USD);
-    }
-
-    function test_bookedPointsAreConvertedByTheModifiersAfterIt() public {
-        _enable();
-        // A modifier after the cap doubles points: $20,000 booked is $10,000 of the cap used.
-        _order(address(policy), address(new MockPointsModifier(20_000, 20_000, false)));
-        accounting.setUsage(EPOCH, AGENT, 20_000 * USD);
-        (, uint256 used) = policy.pointsCap(seller);
-        assertEq(used, 10_000 * USD);
-        (uint256 s,) = _points(30_000 * USD, 30_000 * USD);
-        assertEq(s, 10_000 * USD);
-    }
-
     function test_aModifierThatRejectsTheProbeCountsAsOne() public {
         _enable();
         _order(address(new MockPointsModifier(10_000, 10_000, true)), address(policy));
@@ -401,10 +381,21 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         assertEq(s, 1_000 * USD);
     }
 
-    function test_unregisteredItCapsAtTheBareRate() public {
+    function test_notLastItStepsAside() public {
+        _enable();
+        _order(address(policy), address(new MockPointsModifier(20_000, 20_000, false)));
+        assertEq(_cap(), type(uint256).max);
+        (uint256 s, uint256 b) = _points(30_000 * USD, 30_000 * USD);
+        assertEq(s, 30_000 * USD);
+        assertEq(b, 30_000 * USD);
+    }
+
+    function test_notRegisteredItStepsAside() public {
         _enable();
         _setPolicies(new address[](0));
-        assertEq(_cap(), 20_000 * USD);
+        assertEq(_cap(), type(uint256).max);
+        (uint256 s,) = _points(30_000 * USD, 30_000 * USD);
+        assertEq(s, 30_000 * USD);
     }
 
     function test_withoutAPointsPolicyItCapsAtTheBareRate() public {
@@ -417,7 +408,7 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
 
     function test_setPointsPerAntsStoresAndEmits() public {
         vm.expectEmit(address(policy));
-        emit PointsPerAntsSet(POINTS_PER_ANTS);
+        emit AntseedStakeBackedUsagePolicy.PointsPerAntsSet(POINTS_PER_ANTS);
         _enable();
         assertEq(policy.pointsPerAnts(), POINTS_PER_ANTS);
     }

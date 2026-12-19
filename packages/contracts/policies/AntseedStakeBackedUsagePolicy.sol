@@ -38,19 +38,16 @@ import { IAntseedUsageAccounting } from "../interfaces/IAntseedUsageAccounting.s
 ///           short-lock note below).
 ///
 ///         The cap is compared with the pool's booked points, which are the points after every
-///         modifier, so this policy belongs LAST in the accounting's points policy registry. If a
-///         modifier is added after it, the cap still holds: booked points are converted back by
-///         that modifier's factor before they are compared with the cap.
+///         modifier, so it applies only while this policy is the LAST modifier in the
+///         accounting's points policy registry. Anywhere else it passes points through unchanged,
+///         as if off, until it is moved back to the end; a wrong order never stops points.
 ///
 /// @dev    `pointsPerAnts` applies to the next settlement. Stake figures are position weights, so
 ///         a restaked reward's weight bonus counts. Committed stake can still be withdrawn early,
 ///         at the seller pools' early-exit slash. Anyone staking a short lock in a pool lowers
 ///         its figure, by at most `COMMITMENT_EPOCHS / (MAX_STAKE_EPOCHS - COMMITMENT_EPOCHS)` of
 ///         that stake. If an earlier modifier's factor for a seller changes within an epoch, the
-///         cap follows it for the rest of the epoch. With modifiers after this policy, the pool's
-///         booked points are converted at their current seller factor, so a change of that factor
-///         within an epoch shifts the room left, and a modifier after it that raises only buyer
-///         points can book buyer points above the cap: keep this policy last.
+///         cap follows it for the rest of the epoch.
 contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
     /// @notice Stake must have more than this many epochs of lock left to count.
     uint256 public constant COMMITMENT_EPOCHS = 10;
@@ -62,7 +59,7 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
     uint256 public immutable firstRewardedEpoch;
 
     uint256 internal constant BPS = 10_000;
-    /// @dev The seller points run through the other modifiers to read their factors.
+    /// @dev The seller points run through the earlier modifiers to read their factor.
     uint256 internal constant FACTOR_UNIT = 1e18;
 
     /// @notice Points a pool can earn per whole staked ANTS per epoch. 0 turns the policy off.
@@ -105,7 +102,11 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
     {
         uint256 rate = pointsPerAnts;
         if (rate == 0) return (sellerPoints, buyerPoints);
-        (uint256 cap, uint256 used) = _pointsCap(channelId, buyer, seller, rate, sellerPoints != 0);
+        (uint256 earlierFactor, bool last) = _earlierFactor(channelId, buyer, seller);
+        if (!last) return (sellerPoints, buyerPoints);
+        // The probe uses invented amounts; if it zeroes what the real settlement did not, ignore it.
+        if (earlierFactor == 0 && sellerPoints != 0) earlierFactor = FACTOR_UNIT;
+        (uint256 cap, uint256 used) = _pointsCap(seller, rate, earlierFactor);
         // A buyer earns on at most the settlement's seller points, in full up to the cap.
         uint256 eligibleBuyerPoints = Math.min(buyerPoints, sellerPoints);
         uint256 cappedSellerPoints = Math.min(sellerPoints, Math.saturatingSub(cap, used));
@@ -117,21 +118,20 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
     }
 
     /// @notice A seller pool's points cap for the current epoch and the seller points it has
-    ///         booked in it, both in the cap's own units: the points as they reach this policy.
-    ///         Booked points are converted by the factor of any modifiers after it, so they equal
-    ///         the ledger's figure when this policy is last. Before the first rewarded epoch,
-    ///         usage is booked under that epoch, and the booked figure is read there. Modifier
-    ///         factors are read for a settlement with no channel or buyer. While the policy is off
-    ///         it returns `(type(uint256).max, 0)` without reading the ledger.
+    ///         booked in it, as the accounting records them. Before the first rewarded epoch,
+    ///         usage is booked under that epoch, and the booked figure is read there. The earlier
+    ///         modifiers' factor is read for a settlement with no channel or buyer. While the
+    ///         policy is off, or not the last modifier, it returns `(type(uint256).max, 0)`
+    ///         without reading the ledger.
     function pointsCap(address seller) external view returns (uint256 cap, uint256 used) {
         uint256 rate = pointsPerAnts;
         if (rate == 0) return (type(uint256).max, 0);
-        return _pointsCap(bytes32(0), address(0), seller, rate, false);
+        (uint256 earlierFactor, bool last) = _earlierFactor(bytes32(0), address(0), seller);
+        if (!last) return (type(uint256).max, 0);
+        return _pointsCap(seller, rate, earlierFactor);
     }
 
-    /// @param sellerPointsReachedIt Whether the real settlement's seller points reached this policy
-    ///        nonzero, so the earlier modifiers did not zero them.
-    function _pointsCap(bytes32 channelId, address buyer, address seller, uint256 rate, bool sellerPointsReachedIt)
+    function _pointsCap(address seller, uint256 rate, uint256 earlierFactor)
         private
         view
         returns (uint256 cap, uint256 used)
@@ -141,51 +141,39 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         uint256 agentId = pools.agentIdForSeller(seller);
         uint256 settlementEpoch = accounting.currentEpoch();
         uint256 bookingEpoch = settlementEpoch < firstRewardedEpoch ? firstRewardedEpoch : settlementEpoch;
-        (uint256 earlierFactor, uint256 laterFactor) = _modifierFactors(channelId, buyer, seller);
-        // The probe uses invented amounts; if it zeroes what the real settlement did not, ignore it.
-        if (earlierFactor == 0 && sellerPointsReachedIt) earlierFactor = FACTOR_UNIT;
         cap = Math.mulDiv(_committedStake(pools, agentId, settlementEpoch), rate, ONE_ANTS);
         cap = Math.mulDiv(cap, earlierFactor, FACTOR_UNIT);
         used = accounting.agentPoolPointsByEpoch(bookingEpoch, agentId);
-        // Booked points went through the modifiers after this one too; undo their factor, rounding
-        // up, so the cap holds however a pool's usage is split into settlements.
-        if (laterFactor != 0) used = Math.mulDiv(used, FACTOR_UNIT, laterFactor, Math.Rounding.Ceil);
     }
 
-    /// @dev The seller-side factor of the modifiers registered before this policy and of those
-    ///      after it, each chained as the registry chains them. This is a seller-only probe, apart
-    ///      from the registry's real two-sided calculation: it passes `FACTOR_UNIT` points on both
-    ///      sides through each modifier with this settlement's channel, buyer and seller, and
-    ///      keeps only the seller output. A modifier that reverts on these amounts counts as a
-    ///      factor of one, so it cannot void the settlement. Both factors are `FACTOR_UNIT` when
-    ///      the accounting has no points policy or this policy is not registered in it.
-    function _modifierFactors(bytes32 channelId, address buyer, address seller)
+    /// @dev Whether this policy is the last modifier in the accounting's points policy registry,
+    ///      and the seller-side factor of the modifiers before it. The factor is a seller-only
+    ///      probe, apart from the registry's real two-sided calculation: `FACTOR_UNIT` goes into
+    ///      the first modifier as both seller and buyer points, and each later one receives the
+    ///      previous seller output as both, with this settlement's channel, buyer and seller. A
+    ///      modifier that reverts on these amounts counts as a factor of one, so it cannot void the
+    ///      settlement. With no points policy installed, this policy counts as last with a factor
+    ///      of one.
+    function _earlierFactor(bytes32 channelId, address buyer, address seller)
         private
         view
-        returns (uint256 earlierFactor, uint256 laterFactor)
+        returns (uint256 factor, bool last)
     {
+        factor = FACTOR_UNIT;
         address registryAddress = address(usageAccounting.pointsPolicy());
-        if (registryAddress == address(0)) return (FACTOR_UNIT, FACTOR_UNIT);
+        if (registryAddress == address(0)) return (factor, true);
         IAntseedPointsPolicyRegistry registry = IAntseedPointsPolicyRegistry(registryAddress);
         uint256 count = registry.policyCount();
-        uint256 factor = FACTOR_UNIT;
-        bool registered;
-        for (uint256 index = 0; index < count; ++index) {
-            address policy = registry.policyAt(index);
-            if (policy == address(this)) {
-                registered = true;
-                earlierFactor = factor;
-                factor = FACTOR_UNIT;
-            } else if (factor != 0) {
-                try IAntseedPointsModifier(policy).points(channelId, buyer, seller, factor, factor) returns (
-                    uint256 next, uint256
-                ) {
-                    factor = next;
-                } catch { }
-            }
+        if (count == 0 || registry.policyAt(count - 1) != address(this)) return (factor, false);
+        for (uint256 index = 0; index + 1 < count && factor != 0; ++index) {
+            try IAntseedPointsModifier(registry.policyAt(index))
+                .points(channelId, buyer, seller, factor, factor) returns (
+                uint256 next, uint256
+            ) {
+                factor = next;
+            } catch { }
         }
-        if (!registered) return (FACTOR_UNIT, FACTOR_UNIT);
-        laterFactor = factor;
+        return (factor, true);
     }
 
     /// @notice A pool's committed stake in `epoch`, in ANTS wei.
