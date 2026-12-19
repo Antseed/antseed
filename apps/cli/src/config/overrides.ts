@@ -4,6 +4,7 @@ import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { withFileLock } from '@antseed/node'
 import { configFromObject, resolveConfigPath } from './loader.js'
+import { isTeeSeller, verifiersFromRawConfig, type TeeSellerContext } from './tee-seller.js'
 import type { AntseedConfig } from './types.js'
 
 /**
@@ -109,8 +110,22 @@ export async function removeConfigOverrides(dataDir: string): Promise<void> {
   await withFileLock(path, () => rm(path, { force: true }))
 }
 
-/** `loadConfig` for a seller: the config file with this data dir's dashboard overrides applied. */
-export async function loadSellerConfig(configPath: string, dataDir: string): Promise<{ config: AntseedConfig; overridden: string[] }> {
+export interface LoadedSellerConfig {
+  config: AntseedConfig
+  /** The settings the data dir's overrides changed. */
+  overridden: string[]
+  /** Whether this seller attests as a TEE node (`isTeeSeller`, with `seller.verifiers` from the config file). */
+  teeSeller: boolean
+}
+
+/**
+ * `loadConfig` for a seller: the config file with this data dir's dashboard overrides applied. A TEE seller
+ * (`isTeeSeller`) runs from its measured config file alone, so there the overrides file is not applied. `context` gives
+ * what `seller start` was started with (`--verifiers`); `seller.verifiers` comes from the config file. An overrides
+ * file that would enable `antseed-verifier` where it makes the seller a TEE seller is ignored too: it never keeps
+ * saved settings on for one. An error from the overrides file is marked (`overridesInvolved`).
+ */
+export async function loadSellerConfig(configPath: string, dataDir: string, env: NodeJS.ProcessEnv = process.env, context?: Omit<TeeSellerContext, 'configVerifiers'>): Promise<LoadedSellerConfig> {
   const resolved = resolveConfigPath(configPath)
   let raw: unknown = {}
   try {
@@ -118,6 +133,26 @@ export async function loadSellerConfig(configPath: string, dataDir: string): Pro
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   }
-  const overrides = readConfigOverridesSync(dataDir)
-  return { config: configFromObject(overrides ? applyMergePatch(raw, overrides) : raw), overridden: overriddenSettings(overrides) }
+  const fileAlone = (): LoadedSellerConfig => ({ config: configFromObject(raw), overridden: [], teeSeller: true })
+  if (isTeeSeller(env, { ...context, configVerifiers: verifiersFromRawConfig(raw) })) return fileAlone()
+  const overrides = withOverrides(() => readConfigOverridesSync(dataDir))
+  if (!overrides) return { config: configFromObject(raw), overridden: [], teeSeller: false }
+  const merged = applyMergePatch(raw, overrides)
+  if (isTeeSeller(env, { ...context, configVerifiers: verifiersFromRawConfig(merged) })) return fileAlone()
+  return { config: withOverrides(() => configFromObject(merged)), overridden: overriddenSettings(overrides), teeSeller: false }
+}
+
+/** Runs `load`, marking an error it throws as one the data dir's overrides file was part of. */
+function withOverrides<T>(load: () => T): T {
+  try {
+    return load()
+  } catch (error) {
+    if (error instanceof Error) Object.assign(error, { overridesInvolved: true })
+    throw error
+  }
+}
+
+/** Whether a `loadSellerConfig` error came from reading or applying the data dir's overrides file. */
+export function overridesInvolved(error: unknown): boolean {
+  return error instanceof Error && (error as { overridesInvolved?: unknown }).overridesInvolved === true
 }

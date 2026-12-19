@@ -13,11 +13,12 @@ import { ConsoleError } from '../console-error.js'
 import type { FreeTierProgramView, SellerUnitComponent, SellerAlertSettings, SellerAlertsPatch, SellerFreeTierProgramSettings, SellerSettings, SellerSettingsPatch } from '../gateway/console-api/types.js'
 import { configWritable, patchValidatedConfig, validatedEdit, type ConfigEditCheck } from '../config/patch.js'
 import { applyMergePatch, configOverridesPath, overriddenSettings, patchConfigOverrides, readConfigOverridesSync, removeConfigOverrides } from '../config/overrides.js'
-import { readDaemonState, readSellerStatus } from './reader.js'
+import { readDaemonState, readSellerStatus, runningSellerTeeMode } from './reader.js'
 import { serviceKind, unitPriceOf } from './unit-price.js'
 
 export { configWritable }
-import { applyAlertOverrides, DEFAULT_TELEGRAM_TOKEN_ENV, readAlertOverrides, readAlertSecrets, readAlertsConfig, resolveAlerts, webhookHost, writeAlertOverrides, writeAlertSecrets, type AlertOverrides } from '../seller-alerts/settings.js'
+import { applyAlertOverrides, DEFAULT_TELEGRAM_TOKEN_ENV, readAlertsConfig, readSavedAlertSettings, resolveAlerts, webhookHost, writeAlertOverrides, writeAlertSecrets, type AlertOverrides } from '../seller-alerts/settings.js'
+import { isTeeSeller, TEE_SELLER_ENV, TEE_SELLER_READ_ONLY, verifiersFromRawConfig, type TeeSellerContext } from '../config/tee-seller.js'
 
 type JsonObject = Record<string, unknown>
 
@@ -31,11 +32,51 @@ export function resolveSellerConfigPath(sellerDataDir: string, fallback: { dataD
   return sellerDataDir === fallback.dataDir ? resolveConfigPath(fallback.configPath) : join(sellerDataDir, 'config.json')
 }
 
-/** The config file's raw JSON; with a data dir, the dashboard's saved overrides applied over it. */
-export async function readRaw(configPath: string, dataDir?: string): Promise<JsonObject> {
+/**
+ * The config file's raw JSON; with a data dir, the dashboard's saved overrides applied over it (none for a TEE seller:
+ * `tee`, when the caller has it, else `isTargetTeeSeller`).
+ */
+export async function readRaw(configPath: string, dataDir?: string, env: NodeJS.ProcessEnv = process.env, tee?: boolean): Promise<JsonObject> {
   const base = await readBaseRaw(configPath)
   if (dataDir === undefined) return base
-  return applyMergePatch(base, readOverrides(dataDir) ?? {}) as JsonObject
+  return applyMergePatch(base, await readOverrides(dataDir, env, configPath, tee) ?? {}) as JsonObject
+}
+
+/**
+ * Whether the seller this data dir and config file belong to is a TEE seller, which runs from its config file and
+ * environment alone. This process may not share that seller's environment (`antseed seller settings`, the gateway).
+ * So: `TEE_SELLER_ENV` here says it is one; else, while the seller runs, the mode it recorded in daemon.state.json
+ * decides; once it has stopped, `isTeeSeller` applies to this process's `env` and `seller.verifiers` as its next start
+ * reads them (`loadSellerConfig`): from the config file, else from the config file with the data dir's overrides
+ * applied. `context` sets the configfs-TSM check, for tests.
+ */
+export async function isTargetTeeSeller(dataDir: string, env: NodeJS.ProcessEnv = process.env, configPath?: string, context?: Pick<TeeSellerContext, 'hasConfigfsTsm'>): Promise<boolean> {
+  if (env[TEE_SELLER_ENV]?.trim()) return true
+  const running = await runningSellerTeeMode(dataDir)
+  if (running !== null) return running
+  if (configPath === undefined) return isTeeSeller(env, context)
+  const raw = await configRawOf(configPath)
+  if (isTeeSeller(env, { ...context, configVerifiers: verifiersFromRawConfig(raw) })) return true
+  const overrides = overridesOrNull(dataDir)
+  return overrides !== null && isTeeSeller(env, { ...context, configVerifiers: verifiersFromRawConfig(applyMergePatch(raw ?? {}, overrides)) })
+}
+
+/** The config file as read; undefined when it can't be read (`readBaseRaw` reports that). */
+async function configRawOf(configPath: string): Promise<unknown> {
+  try {
+    return JSON.parse(await readFile(configPath, 'utf-8')) as unknown
+  } catch {
+    return undefined
+  }
+}
+
+/** The data dir's overrides; null when there are none or they can't be read (`readOverridesFile` reports that). */
+function overridesOrNull(dataDir: string): JsonObject | null {
+  try {
+    return readConfigOverridesSync(dataDir)
+  } catch {
+    return null
+  }
 }
 
 async function readBaseRaw(configPath: string): Promise<JsonObject> {
@@ -48,7 +89,13 @@ async function readBaseRaw(configPath: string): Promise<JsonObject> {
   }
 }
 
-function readOverrides(dataDir: string): JsonObject | null {
+/** The dashboard's saved overrides; none for a TEE seller, which runs from its config file alone. */
+async function readOverrides(dataDir: string, env: NodeJS.ProcessEnv, configPath: string, tee?: boolean): Promise<JsonObject | null> {
+  if (tee ?? await isTargetTeeSeller(dataDir, env, configPath)) return null
+  return readOverridesFile(dataDir)
+}
+
+function readOverridesFile(dataDir: string): JsonObject | null {
   try {
     return readConfigOverridesSync(dataDir)
   } catch (error) {
@@ -59,10 +106,12 @@ function readOverrides(dataDir: string): JsonObject | null {
 /**
  * Where the dashboard saves seller settings: the config file when it can be
  * written, else the data dir's overrides file (also once one exists, so a
- * saved override is never shadowed by an edit to the file under it).
+ * saved override is never shadowed by an edit to the file under it). Nowhere for a TEE seller (`tee`, when the caller
+ * has it, else `isTargetTeeSeller`).
  */
-export async function sellerConfigAccess(configPath: string, dataDir: string): Promise<SellerConfigAccess> {
-  const overrides = readOverrides(dataDir)
+export async function sellerConfigAccess(configPath: string, dataDir: string, env: NodeJS.ProcessEnv = process.env, tee?: boolean): Promise<SellerConfigAccess> {
+  if (tee ?? await isTargetTeeSeller(dataDir, env, configPath)) return { writable: false, reason: TEE_SELLER_READ_ONLY, savesTo: null, overridesPath: null, overridden: [] }
+  const overrides = readOverridesFile(dataDir)
   const file = await configWritable(configPath)
   const overridden = overriddenSettings(overrides)
   if (file.writable && !overrides) return { writable: true, reason: null, savesTo: 'config', overridesPath: null, overridden }
@@ -82,15 +131,19 @@ export interface SellerConfigAccess {
 /**
  * A validated seller config edit, saved where `sellerConfigAccess` says; returns what `mutate` returned. `check` gets the
  * config as the loader reads it before and after the edit, and `mutate`'s result, and refuses the edit by throwing.
+ * `tee` is whether the seller is a TEE seller, when the caller knows (the seller itself, at start).
  */
-export async function patchSellerConfig<T = void>(configPath: string, dataDir: string, mutate: (raw: JsonObject) => T, check?: ConfigEditCheck<T>): Promise<T> {
-  const access = await sellerConfigAccess(configPath, dataDir)
+export async function patchSellerConfig<T = void>(configPath: string, dataDir: string, mutate: (raw: JsonObject) => T, check?: ConfigEditCheck<T>, env: NodeJS.ProcessEnv = process.env, tee?: boolean): Promise<T> {
+  const access = await sellerConfigAccess(configPath, dataDir, env, tee)
   if (!access.writable) throw new ConsoleError(409, 'config_read_only', access.reason!)
   if (access.savesTo === 'config') return patchValidatedConfig(configPath, mutate, check)
   return patchConfigOverrides(dataDir, await readBaseRaw(configPath), validatedEdit(mutate, check))
 }
 
-/** Drops every setting saved from the dashboard: the config file alone applies again (at the next restart). */
+/**
+ * Drops every setting saved from the dashboard: the config file alone applies again (at the next restart). Allowed for
+ * a TEE seller too, on purpose: there it only deletes a leftover file the seller ignores.
+ */
 export async function resetSellerConfigOverrides(dataDir: string): Promise<void> {
   await removeConfigOverrides(dataDir)
 }
@@ -212,9 +265,11 @@ function unitComponentsOf(models: unknown): SellerUnitComponent[] {
   return out
 }
 
-export async function readSellerSettings(configPath: string, dataDir: string): Promise<SellerSettings> {
-  const raw = await readRaw(configPath, dataDir)
-  return settingsView(raw, loadMerged(raw), configPath, await sellerConfigAccess(configPath, dataDir))
+/** `tee`: whether the seller is a TEE seller, when the caller has it (else `isTargetTeeSeller`, read once). */
+export async function readSellerSettings(configPath: string, dataDir: string, env: NodeJS.ProcessEnv = process.env, tee?: boolean): Promise<SellerSettings> {
+  tee ??= await isTargetTeeSeller(dataDir, env, configPath)
+  const raw = await readRaw(configPath, dataDir, env, tee)
+  return settingsView(raw, loadMerged(raw), configPath, await sellerConfigAccess(configPath, dataDir, env, tee))
 }
 
 // ── Patch validation ─────────────────────────────────────────────────────
@@ -541,8 +596,11 @@ function applyFreeTierPatch(out: JsonObject, input: JsonObject, field: string): 
   }
 }
 
-/** Saves a settings patch (see `patchSellerConfig`); applies when the seller restarts. */
-export async function updateSellerSettings(configPath: string, dataDir: string, body: unknown, sellerEnv: NodeJS.ProcessEnv | null = null): Promise<{ settings: SellerSettings; fields: string[] }> {
+/**
+ * Saves a settings patch (see `patchSellerConfig`); applies when the seller restarts. `sellerEnv` is the seller's own
+ * environment when this process shares it (null when not known); `env` is this process's.
+ */
+export async function updateSellerSettings(configPath: string, dataDir: string, body: unknown, sellerEnv: NodeJS.ProcessEnv | null = null, env: NodeJS.ProcessEnv = sellerEnv ?? process.env): Promise<{ settings: SellerSettings; fields: string[] }> {
   // The providers the seller starts with (its selection, from its state file), so a model stays on among them.
   const state = await readDaemonState(dataDir)
   const selected = state?.['selectedProviders']
@@ -552,8 +610,8 @@ export async function updateSellerSettings(configPath: string, dataDir: string, 
     : Array.isArray(selected) ? selected.filter((name): name is string => typeof name === 'string')
     : pricing && typeof pricing === 'object' ? Object.keys(pricing) : null
   const edit = sellerSettingsEdit(body, started, sellerEnv)
-  const fields = await patchSellerConfig(configPath, dataDir, edit.mutate, edit.check)
-  return { settings: await readSellerSettings(configPath, dataDir), fields }
+  const fields = await patchSellerConfig(configPath, dataDir, edit.mutate, edit.check, env)
+  return { settings: await readSellerSettings(configPath, dataDir, env), fields }
 }
 
 // ── Alerts ───────────────────────────────────────────────────────────────
@@ -568,17 +626,24 @@ async function dataDirWritable(dataDir: string): Promise<{ writable: boolean; re
   }
 }
 
-export async function readSellerAlertSettings(configPath: string, dataDir: string, env: NodeJS.ProcessEnv = process.env): Promise<SellerAlertSettings> {
+/** Who may save alert settings: nobody for a TEE seller (`isTargetTeeSeller`), else whoever can write the data dir. */
+async function alertSettingsAccess(dataDir: string, teeSeller: boolean): Promise<{ writable: boolean; reason: string | null }> {
+  return teeSeller ? { writable: false, reason: TEE_SELLER_READ_ONLY } : dataDirWritable(dataDir)
+}
+
+/** `tee`: whether the seller is a TEE seller, when the caller has it (else `isTargetTeeSeller`). */
+export async function readSellerAlertSettings(configPath: string, dataDir: string, env: NodeJS.ProcessEnv = process.env, tee?: boolean): Promise<SellerAlertSettings> {
   const fromFile = readAlertsConfig(configPath)
-  const overrides = readAlertOverrides(dataDir)
+  // A running TEE seller ignores the files saved in its data dir, even when this process's `env` doesn't say it is one.
+  tee ??= await isTargetTeeSeller(dataDir, env, configPath)
+  const { overrides, secrets } = readSavedAlertSettings(dataDir, env, tee)
   const config = applyAlertOverrides(fromFile, overrides)
-  const secrets = readAlertSecrets(dataDir)
   const resolved = resolveAlerts(config, secrets, env)
   const tokenEnv = config.telegram?.botTokenEnv || DEFAULT_TELEGRAM_TOKEN_ENV
   // This process (dashboard, gateway) may not share the seller's environment:
   // a token set only there shows through the running seller's own report.
   const fromEnv = Boolean(env[tokenEnv]?.trim()) || (!secrets.telegramBotToken && await runningSellerSendsTelegram(dataDir))
-  const access = await dataDirWritable(dataDir)
+  const access = await alertSettingsAccess(dataDir, tee)
   return {
     writable: access.writable,
     readOnlyReason: access.reason,
@@ -627,12 +692,14 @@ function webhookUrl(value: string): string {
  * `seller-alerts.json`, layered over `seller.alerts` in config.json. config.json
  * is never written, so this works when it is read-only. A running seller picks
  * the change up within seconds. Returns what changed, secrets as set/cleared only.
+ * Refused for a TEE seller (`isTargetTeeSeller`, with `configPath` for its config file).
  */
-export async function updateSellerAlerts(dataDir: string, body: unknown): Promise<Record<string, string>> {
+export async function updateSellerAlerts(dataDir: string, body: unknown, env: NodeJS.ProcessEnv = process.env, configPath?: string): Promise<Record<string, string>> {
   const patch = obj(body ?? {}, 'The request body') as SellerAlertsPatch & JsonObject
   const known = new Set(['telegramChatId', 'telegramBotToken', 'webhookUrl', 'idleMinutes', 'cooldownMinutes', 'lowBalanceUsd', 'minSeverity'])
   for (const key of Object.keys(patch)) if (!known.has(key)) bad(`Unknown alert setting: ${key}`)
-  const access = await dataDirWritable(dataDir)
+  const tee = await isTargetTeeSeller(dataDir, env, configPath)
+  const access = await alertSettingsAccess(dataDir, tee)
   if (!access.writable) throw new ConsoleError(409, 'data_dir_read_only', access.reason!)
   const changed: Record<string, string> = {}
   const secrets: { telegramBotToken?: string | null; webhookUrl?: string | null } = {}
@@ -671,7 +738,7 @@ export async function updateSellerAlerts(dataDir: string, body: unknown): Promis
     overrides.minSeverity = patch.minSeverity
     changed.minSeverity = String(patch.minSeverity)
   }
-  if (Object.keys(overrides).length > 0) await writeAlertOverrides(dataDir, overrides)
-  if (Object.keys(secrets).length > 0) await writeAlertSecrets(dataDir, secrets)
+  if (Object.keys(overrides).length > 0) await writeAlertOverrides(dataDir, overrides, env, tee)
+  if (Object.keys(secrets).length > 0) await writeAlertSecrets(dataDir, secrets, env, tee)
   return changed
 }

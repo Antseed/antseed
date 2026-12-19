@@ -262,7 +262,7 @@ test('the token comes from the secrets file when the env has none, and edits app
     fetch: (async (url: string) => { urls.push(String(url)); return new Response('{}'); }) as typeof fetch,
   });
   assert.deepEqual(alerts.channels(), [], 'no token yet');
-  await writeAlertSecrets(dataDir, { telegramBotToken: 'file-token', webhookUrl: 'https://hooks.example/abc' });
+  await writeAlertSecrets(dataDir, { telegramBotToken: 'file-token', webhookUrl: 'https://hooks.example/abc' }, {});
   now += 3_000;
   assert.deepEqual(alerts.channels(), ['telegram', 'webhook']);
   await alerts.send({ at: now, kind: 'test', severity: 'info', title: 't' }, 'telegram');
@@ -312,11 +312,40 @@ test('dashboard overrides in the data dir win over config.json and apply live', 
   let now = 0;
   const alerts = new SellerAlerts({ dataDir, configPath, sellerName: 'S', env: { ANTSEED_ALERTS_TELEGRAM_TOKEN: 't' }, now: () => now });
   assert.equal(alerts.settings.telegram?.chatId, '1');
-  await writeAlertOverrides(dataDir, { telegramChatId: '2', idleMinutes: null, webhookFromConfig: false });
+  await writeAlertOverrides(dataDir, { telegramChatId: '2', idleMinutes: null, webhookFromConfig: false }, {});
   now += 3_000;
   assert.equal(alerts.settings.telegram?.chatId, '2');
   assert.equal(alerts.idleMinutes(), undefined, 'null turns the config value off');
   assert.deepEqual(alerts.channels(), ['telegram']);
+});
+
+test('a TEE seller takes its alert settings from its config file and environment alone', async () => {
+  const { writeFileSync } = await import('node:fs');
+  const { writeAlertOverrides, writeAlertSecrets } = await import('../../../seller-alerts/settings.js');
+  const dataDir = mkdtempSync(join(tmpdir(), 'seller-alerts-'));
+  const configPath = join(dataDir, 'config.json');
+  writeFileSync(configPath, JSON.stringify({ seller: { alerts: { telegram: { chatId: '1' }, webhook: { url: 'https://hooks.example/from-config' }, idleMinutes: 30 } } }));
+  // `{}`: written as a seller outside a TEE, whatever this shell's environment.
+  await writeAlertOverrides(dataDir, { telegramChatId: '2', idleMinutes: null, webhookFromConfig: false }, {});
+  await writeAlertSecrets(dataDir, { telegramBotToken: 'saved-token', webhookUrl: 'https://hooks.example/saved' }, {});
+  let now = 0;
+  const alerts = new SellerAlerts({ dataDir, configPath, sellerName: 'S', env: { ANTSEED_VERIFIER_NODE_TEE: 'dstack', ANTSEED_ALERTS_TELEGRAM_TOKEN: 't' }, now: () => now });
+  assert.deepEqual(alerts.settings.telegram, { token: 't', chatId: '1', tokenSource: 'env' });
+  assert.equal(alerts.settings.webhookUrl, 'https://hooks.example/from-config');
+  assert.equal(alerts.idleMinutes(), 30);
+  // A later change to the data dir's files is not picked up either.
+  await writeAlertOverrides(dataDir, { telegramChatId: '3' }, {});
+  now += 3_000;
+  assert.equal(alerts.settings.telegram?.chatId, '1');
+  // Without a token in the environment there is no Telegram channel: the saved one is not used.
+  const noToken = new SellerAlerts({ dataDir, configPath, sellerName: 'S', env: { ANTSEED_VERIFIER_NODE_TEE: 'confidential-space' }, now: () => now });
+  assert.equal(noToken.settings.telegram, null);
+  assert.deepEqual(noToken.channels(), ['webhook']);
+  // The same data dir outside a TEE still applies its files.
+  const plain = new SellerAlerts({ dataDir, configPath, sellerName: 'S', env: {}, now: () => now });
+  assert.deepEqual(plain.settings.telegram, { token: 'saved-token', chatId: '3', tokenSource: 'file' });
+  assert.equal(plain.settings.webhookUrl, 'https://hooks.example/saved');
+  assert.equal(plain.idleMinutes(), undefined);
 });
 
 test('a hand-edited alerts block with wrong types never throws: a numeric chat id works, the rest is left out', async () => {
