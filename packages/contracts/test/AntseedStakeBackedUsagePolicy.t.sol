@@ -7,18 +7,13 @@ import { AntseedStakeBackedUsagePolicy } from "../policies/AntseedStakeBackedUsa
 
 /// Stand-in for AntseedSellerPools: stake and power (stake x epochs left) per pool per epoch.
 contract StakeBackedPoolsMock {
+    uint256 public constant MAX_STAKE_EPOCHS = 104;
     mapping(address => uint256) public agentIdForSeller;
     mapping(uint256 => mapping(uint256 => uint256)) public poolActiveStakeAtEpoch;
     mapping(uint256 => mapping(uint256 => uint256)) public poolWeightAtEpoch;
 
     function setAgent(address seller, uint256 agentId) external {
         agentIdForSeller[seller] = agentId;
-    }
-
-    /// Remove `amount` from the pool's stake in one epoch, with the power it had left.
-    function subStake(uint256 agentId, uint256 epoch, uint256 amount, uint256 epochsLeft) external {
-        poolActiveStakeAtEpoch[agentId][epoch] -= amount;
-        poolWeightAtEpoch[agentId][epoch] -= amount * epochsLeft;
     }
 
     /// Add `amount` active from `epoch` for `lockEpochs` epochs to what the pool has.
@@ -100,8 +95,8 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         registry = new PolicyListMock();
         accounting.setPointsPolicy(address(registry));
         accounting.setEpoch(EPOCH);
-        // 1M ANTS active now and through the commitment window: a $20,000 cap.
-        _setPool(EPOCH - 2, 1_000_000 * ANTS, 80);
+        // 1M ANTS at max lock: a $20,000 cap.
+        _setPool(EPOCH, 1_000_000 * ANTS, 104);
         _deploy();
     }
 
@@ -229,7 +224,7 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
     function test_usesTheFirstRewardedEpochBeforeItStarts() public {
         accounting.setFirstRewardedEpoch(EPOCH + 1);
         _deploy();
-        _setPool(EPOCH + 1, 500_000 * ANTS, 80);
+        _setPool(EPOCH + 1, 500_000 * ANTS, 104);
         _enable();
         assertEq(_cap(), 10_000 * USD);
         accounting.setUsage(EPOCH + 1, AGENT, 10_000 * USD);
@@ -239,40 +234,38 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
 
     // ─── Committed stake ────────────────────────────────────────────
 
-    function test_stakeMustCoverTheCommitmentWindow() public {
+    function test_maxLockCountsInFull() public view {
+        assertEq(policy.committedStake(AGENT, EPOCH), 1_000_000 * ANTS);
+    }
+
+    function test_shorterLocksCountForTheEpochsLeftAboveTheWindow() public {
+        _setPool(EPOCH, 1_000_000 * ANTS, 57); // 47 of the 94 epochs above the window
+        assertEq(policy.committedStake(AGENT, EPOCH), 500_000 * ANTS);
+    }
+
+    function test_stakeWithTheWindowOrLessLeftCountsNothing() public {
         _enable();
-        _setPool(EPOCH - 2, 1_000_000 * ANTS, 12); // active through EPOCH + 9
+        _setPool(EPOCH - 2, 1_000_000 * ANTS, 12); // 10 epochs left
         assertEq(policy.committedStake(AGENT, EPOCH), 0);
         assertEq(_cap(), 0);
-        _setPool(EPOCH - 2, 1_000_000 * ANTS, 13); // active through EPOCH + 10
-        assertEq(policy.committedStake(AGENT, EPOCH), 1_000_000 * ANTS);
+        _setPool(EPOCH - 2, 1_000_000 * ANTS, 13); // 11 epochs left
+        assertEq(policy.committedStake(AGENT, EPOCH), 1_000_000 * ANTS / 94);
     }
 
-    function test_committedStakeIsTheLowestInTheWindow() public {
-        _enable();
-        // A dip anywhere in the window sets the figure, and a short burst adds nothing.
-        pools.addStake(AGENT, EPOCH, 5_000_000 * ANTS, 3);
-        assertEq(policy.committedStake(AGENT, EPOCH), 1_000_000 * ANTS);
-        _setPool(EPOCH - 2, 1_000_000 * ANTS, 80);
-        // Remove 400K in one epoch inside the window.
-        pools.subStake(AGENT, EPOCH + 5, 400_000 * ANTS, 73);
-        assertEq(policy.committedStake(AGENT, EPOCH), 600_000 * ANTS);
+    function test_shortStakeLowersTheFigure() public {
+        // 940K ANTS with one epoch left: 9 epochs short of the window each.
+        pools.addStake(AGENT, EPOCH, 940_000 * ANTS, 1);
+        assertEq(policy.committedStake(AGENT, EPOCH), 910_000 * ANTS);
     }
 
-    function test_stakeAboutToExpireCountsAtMostATenthOfItsPower() public {
-        // A pool whose only active stake ends next epoch, with a long position arriving then
-        // (a move into the pool): the window's lowest stake is the full amount, but the stake
-        // active now has one epoch of power left, so it backs a tenth of it at most.
+    function test_aPositionArrivingNextEpochAddsNothing() public {
+        // The pool's only active stake ends this epoch, and a long position (a move into the
+        // pool) arrives next epoch: nothing active now has more than the window left.
         _setPool(EPOCH - 5, 1_000_000 * ANTS, 6);
-        pools.addStake(AGENT, EPOCH + 1, 1_000_000 * ANTS, 80);
+        pools.addStake(AGENT, EPOCH + 1, 1_000_000 * ANTS, 104);
         _enable();
-        assertEq(policy.committedStake(AGENT, EPOCH), 100_000 * ANTS);
-        assertEq(_cap(), 2_000 * USD);
-    }
-
-    function test_powerBoundLeavesFullyCommittedStakeAlone() public view {
-        // Stake active through the window has at least 11 epochs of power left.
-        assertEq(policy.committedStake(AGENT, EPOCH), 1_000_000 * ANTS);
+        assertEq(policy.committedStake(AGENT, EPOCH), 0);
+        assertEq(_cap(), 0);
     }
 
     function test_stakeArrivingLaterDoesNotCountYet() public {
@@ -414,7 +407,7 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
 
     function testFuzz_capIsLinearInStake(uint256 stake) public {
         stake = bound(stake, 0, 1e30);
-        _setPool(EPOCH - 2, stake, 80);
+        _setPool(EPOCH, stake, 104);
         _enable();
         assertEq(_cap(), stake * POINTS_PER_ANTS / ANTS);
     }

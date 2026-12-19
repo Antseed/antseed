@@ -13,7 +13,7 @@ import { AntseedSellerRegistry } from "../sellers/AntseedSellerRegistry.sol";
 import { MockERC8004Registry } from "./mocks/MockERC8004Registry.sol";
 import { MockLegacySellerStaking } from "./mocks/MockLegacySellerStaking.sol";
 import { MockVerificationResults } from "./mocks/MockVerificationResults.sol";
-import { MockPointsModifier } from "./AntseedPointsPolicyRegistry.t.sol";
+import { MockPointsModifier } from "./mocks/MockPointsModifier.sol";
 
 /// Scenarios for the stake-backed usage policy, run against the real seller pools, seller
 /// registry, usage accounting, policy registry and verification points policy. The identity
@@ -33,7 +33,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     uint256 constant USD = 1e6;
     uint256 constant ANTS = 1e18;
 
-    // Two pools: 2M and 1M ANTS at max lock.
+    // Two pools: 2M and 1M ANTS at max lock, which counts in full every epoch.
     address steadyA;
     address steadyB;
     uint256 agentA;
@@ -58,12 +58,12 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         policy = new AntseedStakeBackedUsagePolicy(address(accounting), address(this));
         policies.registerPolicy(address(policy));
         accounting.setPointsPolicy(address(policies));
-        _setConfig(20_000); // $0.02 of usage per staked ANTS per epoch
+        policy.setPointsPerAnts(20_000); // $0.02 of usage per staked ANTS per epoch
 
         (steadyA, agentA) = _seller("steadyA");
         (steadyB, agentB) = _seller("steadyB");
-        _stake(makeAddr("stakerA"), agentA, 2_000_000, 104);
-        _stake(makeAddr("stakerB"), agentB, 1_000_000, 104);
+        _stakeMaxLock(makeAddr("stakerA"), agentA, 2_000_000);
+        _stakeMaxLock(makeAddr("stakerB"), agentB, 1_000_000);
         _next();
     }
 
@@ -77,10 +77,6 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     }
 
     // ─── helpers ─────────────────────────────────────────────────────
-    function _setConfig(uint256 pointsPerAnts) internal {
-        policy.setPointsPerAnts(pointsPerAnts);
-    }
-
     function _seller(string memory name) internal returns (address seller, uint256 agentId) {
         seller = makeAddr(name);
         vm.startPrank(seller);
@@ -95,6 +91,12 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         token.approve(address(pools), type(uint256).max);
         id = pools.stake(agentId, ants * ANTS, epochs);
         vm.stopPrank();
+    }
+
+    function _stakeMaxLock(address staker, uint256 agentId, uint256 ants) internal {
+        uint256 id = _stake(staker, agentId, ants, 104);
+        vm.prank(staker);
+        pools.enableMaxLock(id);
     }
 
     function _next() internal {
@@ -173,22 +175,27 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         assertEq(_usePoints(entrant, agent, 1_000), 0);
     }
 
-    function test_stakeCoveringTheCommitmentCountsUntilItNoLongerDoes() public {
+    function test_stakeCountsForTheLockLeftAboveTheWindowUntilNoneIsLeft() public {
         (address entrant, uint256 agent) = _seller("entrant");
-        _stake(entrant, agent, 1_000_000, 11); // covers the current epoch and the 10 after it
+        _stake(entrant, agent, 1_000_000, 57); // 57 epochs left once active: 47 of 94 above the window
         _next();
-        assertEq(_cap(entrant), 20_000);
-        assertEq(_use(entrant, agent, 100_000), 20_000);
+        assertEq(_cap(entrant), 10_000);
+        assertEq(_use(entrant, agent, 100_000), 10_000);
+        // Each epoch the lock left shrinks by one.
         _next();
+        assertEq(_cap(entrant), 9_787); // 46 of 94
+        for (uint256 i = 0; i < 46; ++i) {
+            _next();
+        }
         assertEq(_cap(entrant), 0);
         assertEq(_usePoints(entrant, agent, 1_000), 0);
     }
 
-    function test_shortStakeOnTopOfCommittedStakeAddsNothing() public {
+    function test_shortStakeOnTopOfCommittedStakeLowersTheFigure() public {
         _stake(makeAddr("burst"), agentB, 5_000_000, 2);
         _next();
-        // 6M active now, but only the 1M stays through the window.
-        assertEq(_cap(steadyB), 20_000);
+        // 6M active, 5M of it with 2 epochs left: (104M + 10M - 60M) / 94 = 574,468 ANTS.
+        assertEq(_cap(steadyB), 11_489);
     }
 
     function test_stakeThatHasNotActivatedDoesNotCount() public {
@@ -213,23 +220,22 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
 
         vm.prank(staker);
         pools.moveStake(id, agent);
-        // The position leaves the source from next epoch, so it drops out of the source's window
-        // at once, and the destination counts it only once it is active there.
-        assertEq(_cap(steadyB), 20_000);
+        // The position stays in the source this epoch and counts in the destination only once
+        // it is active there.
+        assertEq(_cap(steadyB), 40_000);
         assertEq(_cap(entrant), 0);
         assertEq(_usePoints(entrant, agent, 1_000), 0);
 
         _next();
         assertEq(_cap(steadyB), 20_000);
-        assertEq(_cap(entrant), 20_000);
-        assertEq(_use(steadyB, agentB, 100_000) + _use(entrant, agent, 100_000), 40_000);
+        assertEq(_cap(entrant), 19_787); // 103 epochs left: 93 of 94
     }
 
     function test_aMovedPositionCannotBackTheDestinationThroughStakeAboutToExpire() public {
         // The destination's own stake is active this epoch only; the moved position takes over
         // from the next one, so every epoch of the window has 1M ANTS in the destination.
         (address entrant, uint256 agent) = _seller("entrant");
-        _stake(entrant, agent, 1_000_000, 1);
+        _stake(entrant, agent, 10_000_000, 1);
         address staker = makeAddr("mover");
         uint256 id = _stake(staker, agentB, 1_000_000, 104);
         _next();
@@ -238,13 +244,10 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
 
         vm.prank(staker);
         pools.moveStake(id, agent);
-        // The stake active in the destination now has one epoch of power left, so it backs a
-        // tenth of itself at most: the moved position does not back a second cap this epoch.
-        assertEq(_cap(entrant), 2_000);
-        assertEq(_use(entrant, agent, 100_000), 2_000);
-
-        _next();
-        assertEq(_cap(entrant), 20_000);
+        // Nothing active in the destination now has more than the window left, so the moved
+        // position does not back a second cap this epoch, however much stake is expiring there.
+        assertEq(_cap(entrant), 0);
+        assertEq(_usePoints(entrant, agent, 100_000), 0);
     }
 
     // ═════════════════════════════════════════════════════════════════
@@ -285,15 +288,15 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     // ═════════════════════════════════════════════════════════════════
     function test_ownerChangeAppliesToTheNextSettlement() public {
         assertEq(_use(steadyA, agentA, 30_000), 30_000);
-        _setConfig(10_000); // $0.01 per ANTS: the pool's cap is now $20,000, already used
+        policy.setPointsPerAnts(10_000); // $0.01 per ANTS: the pool's cap is now $20,000, already used
         assertEq(_usePoints(steadyA, agentA, 1_000), 0);
-        _setConfig(40_000); // $80,000
+        policy.setPointsPerAnts(40_000); // $80,000
         assertEq(_use(steadyA, agentA, 100_000), 50_000);
     }
 
     function test_disablingPassesEverythingThrough() public {
         assertEq(_use(steadyA, agentA, 100_000), 40_000);
-        _setConfig(0);
+        policy.setPointsPerAnts(0);
         assertEq(_use(steadyA, agentA, 100_000), 100_000);
     }
 
@@ -360,7 +363,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
 
     function test_offItDoesNotCareWhereItSits() public {
         policies.registerPolicy(address(new MockPointsModifier(12_000, 12_000, false)));
-        _setConfig(0);
+        policy.setPointsPerAnts(0);
         assertEq(_usePoints(steadyA, agentA, 1_000), 1_200 * USD);
     }
 }

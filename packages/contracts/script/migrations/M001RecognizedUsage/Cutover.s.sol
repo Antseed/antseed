@@ -3,6 +3,7 @@ pragma solidity ^0.8.24;
 
 import "forge-std/Script.sol";
 
+import { IAntseedPointsPolicyRegistry } from "../../../interfaces/IAntseedPointsPolicyRegistry.sol";
 import { IAntseedRegistry } from "../../../interfaces/IAntseedRegistry.sol";
 import { AntseedLegacyRewardsPoolRegistry } from "../../../rewards/AntseedLegacyRewardsPoolRegistry.sol";
 
@@ -24,10 +25,8 @@ interface IEmissionsGateClock {
     function minters(bytes32 id) external view returns (address controller, uint32 shareBps, bool editable);
 }
 
-interface IPointsPolicyRegistryLike {
+interface IPointsPolicyRegistryLike is IAntseedPointsPolicyRegistry {
     function owner() external view returns (address);
-    function policyCount() external view returns (uint256);
-    function policyAt(uint256 index) external view returns (address policy);
 }
 
 interface ISellerRewardsPoolAdmin {
