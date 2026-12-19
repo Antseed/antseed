@@ -286,3 +286,126 @@ test('buyer withdraw with no authorized wallet says how to set one and sends not
   assert.match(printed, /antseed buyer set-authorized-wallet --self/);
   assert.equal(withdraw.mock.callCount(), 0);
 });
+
+async function runCloseCli(
+  context: TestContext,
+  id: string,
+  closeResponse: Record<string, unknown>,
+): Promise<string> {
+  const dataDir = mkdtempSync(join(tmpdir(), 'antseed-channel-close-cli-'));
+  context.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const identity = await loadOrCreateIdentity(dataDir);
+  const store = openChannelStore(dataDir);
+  try {
+    store.upsertChannel(buyerChannel(id, identity.wallet.address));
+  } finally {
+    store.close();
+  }
+  const configPath = join(dataDir, 'config.json');
+  writeFileSync(configPath, JSON.stringify({ payments: { crypto: { chainId: 'base-local' } } }));
+  context.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({
+    ok: true,
+    result: closeResponse,
+  }), { status: 200, headers: { 'content-type': 'application/json' } }));
+
+  const out: string[] = [];
+  context.mock.method(console, 'log', (...args: unknown[]) => { out.push(args.join(' ')); });
+  context.mock.method(process.stderr, 'write', (chunk: string | Uint8Array) => { out.push(String(chunk)); return true; });
+  context.mock.method(process, 'exit', (code?: string | number | null) => { throw new Error(`process.exit(${code})`); });
+
+  const program = new Command()
+    .option('--data-dir <path>', '', dataDir)
+    .option('--config <path>', '', configPath);
+  registerBuyerChannelsCommand(program.command('buyer'));
+  await assert.rejects(
+    program.parseAsync(['buyer', 'channels', 'close', id], { from: 'user' }),
+    /process\.exit\(1\)/,
+  );
+  return out.join('\n');
+}
+
+test('channels close prints on-chain request-close guidance (not retry-shortly) when rejected for price_mismatch', async (context) => {
+  const id = '0x' + 'd1'.repeat(32);
+  const combined = await runCloseCli(context, id, {
+    version: 1,
+    channelId: id,
+    status: 'rejected',
+    code: 'price_mismatch',
+  });
+
+  assert.match(combined, /price_mismatch/);
+  assert.match(combined, /above the buyer's price/i);
+  assert.match(combined, /authorized operator/i);
+  assert.match(combined, /if this buyer wallet is itself authorized/i);
+  assert.match(combined, new RegExp(`antseed buyer channels request-close ${id}`));
+  assert.match(combined, new RegExp(`antseed buyer channels withdraw ${id}`));
+  assert.match(combined, /separate authorized operator/i);
+  assert.match(combined, /operator wallet/i);
+  assert.match(combined, /15-minute/i);
+  assert.match(combined, /only if the channel is still active/i);
+  assert.match(combined, /no further transaction is needed/i);
+  assert.match(combined, /operator pays gas/i);
+  assert.doesNotMatch(combined, /catch-up authorization was just requested/i);
+});
+
+test('channels close keeps the ordinary pending_auth retry guidance unchanged when there is no price mismatch', async (context) => {
+  const id = '0x' + 'd2'.repeat(32);
+  const combined = await runCloseCli(context, id, {
+    version: 1,
+    channelId: id,
+    status: 'rejected',
+    code: 'pending_auth',
+    reason: 'unsigned spend outstanding (spent=150000 signed=100000)',
+    retryAfterMs: 2_000,
+    requiredCumulativeAmount: '150000',
+  });
+
+  assert.match(combined, /pending_auth/);
+  assert.match(combined, /The seller has served work you have not signed for yet\. The catch-up authorization was just requested — retry in a few seconds\./);
+});
+
+test('channels close sends the full resolved channelId in the daemon POST body even when invoked with a prefix', async (context) => {
+  const fullId = '0xabcd1234' + 'ef'.repeat(28);
+  const prefix = '0xabcd1234';
+  const dataDir = mkdtempSync(join(tmpdir(), 'antseed-channel-close-id-'));
+  context.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const identity = await loadOrCreateIdentity(dataDir);
+  const seeded = buyerChannel(fullId, identity.wallet.address);
+  const store = openChannelStore(dataDir);
+  try {
+    store.upsertChannel(seeded);
+  } finally {
+    store.close();
+  }
+  const configPath = join(dataDir, 'config.json');
+  writeFileSync(configPath, JSON.stringify({ payments: { crypto: { chainId: 'base-local' } } }));
+
+  let postedBody: Record<string, unknown> | null = null;
+  context.mock.method(globalThis, 'fetch', async (_url: unknown, init?: RequestInit) => {
+    postedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    return new Response(JSON.stringify({
+      ok: true,
+      result: {
+        version: 1,
+        channelId: fullId,
+        status: 'closed',
+        txHash: '0xclosedtx',
+        finalAmount: '100000',
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+  });
+  context.mock.method(console, 'log', () => {});
+  context.mock.method(process.stderr, 'write', () => true);
+
+  const program = new Command()
+    .option('--data-dir <path>', '', dataDir)
+    .option('--config <path>', '', configPath);
+  registerBuyerChannelsCommand(program.command('buyer'));
+  await program.parseAsync(['buyer', 'channels', 'close', prefix], { from: 'user' });
+
+  assert.deepEqual(postedBody, {
+    peerId: seeded.peerId,
+    channelId: fullId,
+    includeAuth: true,
+  });
+});

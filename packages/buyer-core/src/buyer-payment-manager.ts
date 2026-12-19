@@ -16,41 +16,93 @@ import {
   makeChannelsDomain,
   RESERVE_AUTH_TYPES,
   computeMetadataHash,
+  decodeSpendingAuthMetadata,
   encodeMetadata,
   OUTPUT_IMAGE_TOKEN_EQUIVALENT,
   ZERO_METADATA,
   ZERO_METADATA_HASH,
   computeChannelId,
   boundServiceMetadata,
+  withOtherServicesAmount,
+  withOtherServicesDelta,
 } from '@antseed/protocol/signatures';
-import type { SpendingAuthMessage, SpendingAuthMetadata } from '@antseed/protocol/signatures';
+import type { ServiceMetadataDelta, SpendingAuthMessage, SpendingAuthMetadata } from '@antseed/protocol/signatures';
 import { decodeWorkerTail, MAX_WORKERS_PER_CHANNEL, withWorkerAttribution } from '@antseed/protocol/worker-attribution';
 import { debugLog, debugWarn } from './debug.js';
 import { peerIdToAddress, type PeerId } from '@antseed/protocol/peer-id';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
-import type { PeerMetadata } from '@antseed/protocol/peer-metadata';
+import { mergeProviderAnnouncements, type PeerMetadata } from '@antseed/protocol/peer-metadata';
+import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
 import { BuyerChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type StoredChannel } from './channel-store-types.js';
 import {
   advanceUsageMetadata,
+  amountOnlyUsageDelta,
   normalizeRequestUsageDelta,
   RequestServiceTracker,
 } from './channel-usage-accounting.js';
 import {
+  compactDeferredPendingUsage,
+  compactDeferredServiceAttribution,
+  decodeDeferredServiceAttribution,
+  encodeDeferredServiceAttribution,
+  type DecodedDeferredServiceAttribution,
+  type DeferredAttributionState,
+  type DeferredPendingUsageQueue,
+  type DeferredServiceAttributionEntry,
+  type DeferredServiceAttributionQueue,
+  type DeferredServiceUsageEntry,
+  type DeferredUsageDelta,
+} from './deferred-service-attribution.js';
+import {
+  buildProviderPricingMaps,
+  clampPricingToCeiling,
   estimateCostFromBytes,
-  computeCostUsdc,
-  computeUsageCostUsdc,
+  freshInputTokens,
+  hasPricedTokens,
+  isPricingWithinCeiling,
+  MAX_SAFE_TOKEN_COUNT,
+  normalizeProvider,
+  priceUsageUsdc,
+  sameEffectiveServicePricing,
+  sameServicePricing,
+  type PricedUsage,
   type ServicePricing,
 } from './pricing.js';
-import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUnitV1, UnitBillingUsage } from '@antseed/protocol/billing';
+import type {
+  UnitBillingContext,
+  UnitBillingModelV1,
+  UnitBillingUnitV1,
+  UnitBillingUsage,
+  UnitBillingUsageReportV1,
+} from '@antseed/protocol/billing';
 import type { BillingRequestFacts } from './unit-billing.js';
-import { evaluateUnitBilling, unitUsageFromReport, validateUnitBillingUsage } from '@antseed/protocol/billing';
+import {
+  evaluateUnitBillingDetails,
+  maxAcceptableClaim,
+  unitUsageFromReport,
+  validateUnitBillingUsageDetails,
+  verifyUnitBillingUsage,
+} from '@antseed/protocol/billing';
 import { isUnitBilledProtocol, nativeVideoUnitUsage } from './unit-billing.js';
 import { buyerFault, faultCodeOf } from './errors.js';
 import type { WorkerPaymentProof, WorkerUsage } from './worker-e2e.js';
 import { WorkerDeliveryTracker, type WorkerDelivery } from './worker-delivery-tracker.js';
 
-/** Default tolerance: accept seller claims up to 1.4x buyer's estimate. */
-const DEFAULT_COST_TOLERANCE = 1.4;
+/**
+ * Default tolerance: a seller's claim counts up to the buyer's own cost plus
+ * rounding, and no more. Both sides price the same usage by the same function:
+ * the usage the response reported, or for a reply billed without a unit model
+ * that carried no token usage, the same estimate from the same request and
+ * answer bytes. An honest seller
+ * claims the buyer's cost.
+ */
+const DEFAULT_COST_TOLERANCE = 1;
+/**
+ * Tolerance for signPerRequestAuth called with no token counts at all, which
+ * estimates them from raw request and response bytes, including JSON and SSE
+ * framing a seller never bills (tokenizer and framing uncertainty is real).
+ */
+const BYTE_COUNT_FALLBACK_COST_TOLERANCE = 1.4;
 /** Remaining headroom that triggers the first top-up (35% of the initial reserve). */
 const INITIAL_TOPUP_HEADROOM_PERCENT = 35n;
 /** Fixed remaining headroom that triggers every later top-up ($0.50). */
@@ -80,6 +132,7 @@ const MAX_REQUEST_BILLING_ENTRIES = 512;
 const OBSERVED_UNIT_USAGE_WAIT_MS = 5_000;
 /** How long a NeedAuth for a colony-pool request waits for the buyer to verify the worker's sealed answer. */
 const WORKER_DELIVERY_WAIT_MS = 15_000;
+
 /**
  * Whole units of `unit` in `usage`, never negative. Speech billing reports no
  * `input_characters` for undelivered audio.
@@ -88,12 +141,52 @@ function countUnits(usage: UnitBillingUsage | undefined, unit: UnitBillingUnitV1
   return BigInt(Math.max(0, Math.floor(usage?.units[unit] ?? 0)));
 }
 
-function validateUnitNormalizedCost(
-  model: UnitBillingModelV1,
-  context: UnitBillingContext,
-  usage: UnitBillingUsage,
-): bigint {
-  return evaluateUnitBilling(model, context, usage);
+function responseUsageDelta(
+  usage: NonNullable<DeliveredResponse['usage']>,
+  imagePromptFallback?: number,
+): DeferredUsageDelta {
+  const outputImages = countUnits(usage.unitUsage, 'output_images');
+  const inputTokens = outputImages > 0n && usage.inputTokens <= 0n && imagePromptFallback !== undefined
+    ? BigInt(imagePromptFallback)
+    : usage.inputTokens;
+  return {
+    inputTokens,
+    cachedInputTokens: usage.cachedInputTokens,
+    outputTokens: usage.outputTokens + outputImages * OUTPUT_IMAGE_TOKEN_EQUIVALENT,
+    requests: 1n,
+    outputImages,
+    videoGenerations: countUnits(usage.unitUsage, 'video_generations'),
+    videoSeconds: countUnits(usage.unitUsage, 'video_seconds'),
+    inputCharacters: countUnits(usage.unitUsage, 'input_characters'),
+  };
+}
+
+function readDeferredCheckpoint(
+  channel: StoredChannel,
+  persistedCumulative: bigint,
+): DecodedDeferredServiceAttribution | null {
+  const state = decodeDeferredServiceAttribution(channel.deferredServiceAttribution);
+  return state?.cumulative === persistedCumulative ? state : null;
+}
+
+function decodePersistedSignedMetadata(encoded: string | null | undefined): SpendingAuthMetadata | null {
+  if (!encoded) return null;
+  try {
+    const decoded = decodeSpendingAuthMetadata(encoded);
+    return {
+      cumulativeInputTokens: decoded.cumulativeInputTokens,
+      cumulativeOutputTokens: decoded.cumulativeOutputTokens,
+      cumulativeRequestCount: decoded.cumulativeRequestCount,
+      cumulativeOutputImages: decoded.cumulativeOutputImages,
+      cumulativeVideoGenerations: decoded.cumulativeVideoGenerations,
+      cumulativeVideoSeconds: decoded.cumulativeVideoSeconds,
+      cumulativeInputCharacters: decoded.cumulativeInputCharacters,
+      services: decoded.services,
+      ...(decoded.workers && decoded.workers.length > 0 ? { workers: decoded.workers } : {}),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export interface BuyerPaymentConfig {
@@ -118,20 +211,45 @@ export interface BuyerPaymentConfig {
    * Default: 5000000 ($5.00).
    */
   maxVideoRequestUsdc?: bigint;
-  /** Max ratio of seller-claimed cost to buyer's bytes/4 estimate. Default: 1.4. */
+  /** Max ratio of a seller's claimed cost to the buyer's own cost of the response (before rounding). Default: 1 (1.4 only when signPerRequestAuth gets no token counts and estimates from raw bytes). Video usage validation always uses a multiplier of 1, and one-off videos sign the exact agreed price. */
   costToleranceMultiplier?: number;
   /** Disable per-service attribution in metadata v2. Default: false. */
   disableMetadataV2Services?: boolean;
   dataDir: string;
 }
 
-/** A wire cost that is a positive integer; malformed values are judged later, where they are caught. */
+/** Per-provider -> per-service -> per-protocol accepted unit billing models from discovery metadata. */
+export type AcceptedUnitBillingModels = Record<
+  string,
+  Record<string, Partial<Record<ServiceApiProtocol, UnitBillingModelV1>>>
+>;
+
+/**
+ * Latest accepted discovery pricing snapshot for a seller (outlives session
+ * retirement so channel replacement and stale cached peer views cannot
+ * downgrade token rates or unit billing models).
+ */
+export interface AcceptedDiscoverySnapshot {
+  pricingMap: SessionPricingMap;
+  unitBilledServices: ReadonlySet<string>;
+  unitModels: AcceptedUnitBillingModels;
+  metadataTimestamp: number | null;
+}
+
+/** Route-scoped view of an accepted discovery pricing snapshot (avoids cloning the full map). */
+export interface AcceptedAnnouncedRoutePricing {
+  tokenPricing: ServicePricing;
+  unitModel?: UnitBillingModelV1;
+  metadataTimestamp: number | null;
+}
+
 /** Why a NeedAuth for a colony-pool request must not be signed, or null when it may be judged as usual. */
 function workerDeliveryProblem(
   delivery: WorkerDelivery,
   payload: NeedAuthPayload,
   pricing: ServicePricing | null | undefined,
   unitBilled: boolean,
+  readTokens: () => ParsedNeedAuthTokensResult = () => parseValidatedNeedAuthTokens(payload),
 ): string | null {
   // Before anything is priced: a request sent free owes nothing, whatever the session's paid pricing says.
   if (delivery.free && (hasPositiveCost(payload.lastRequestCost) || payload.billingUsage != null)) {
@@ -140,15 +258,15 @@ function workerDeliveryProblem(
   if (delivery.state === 'pending') return 'the worker\'s answer was not verified in time';
   if (delivery.state === 'failed' || !delivery.usage) return 'the worker\'s answer did not verify';
   const usage = delivery.usage;
-  const input = BigInt(payload.inputTokens ?? '0');
-  const cached = BigInt(payload.cachedInputTokens ?? '0');
-  const output = BigInt(payload.outputTokens ?? '0');
-  // The fresh count the cost checks below price, derived the same way they derive it.
-  const fresh = payload.freshInputTokens != null
-    ? BigInt(payload.freshInputTokens)
-    : cached > 0n ? (input > cached ? input - cached : 0n) : input;
+  const parsedTokens = readTokens();
+  if (!parsedTokens.ok) {
+    return `billed ${parsedTokens.reason}`;
+  }
+  const { inputTokens: input, cachedInputTokens: cached, outputTokens: output } = parsedTokens.tokens;
+  // The fresh count the cost checks below price, derived by the same rule (freshInputTokens).
+  const fresh = freshInputTokens(parsedTokens.tokens);
   // The worker's counts are read as the seller bills them, where fresh is the input less its cache hits.
-  const authenticatedFresh = usage.inputTokens > usage.cachedInputTokens ? usage.inputTokens - usage.cachedInputTokens : 0n;
+  const authenticatedFresh = freshInputTokens(usage);
   // Each priced component on its own: moving cached input to fresh (or
   // inflating either) would raise the price without raising the total.
   if (
@@ -161,14 +279,27 @@ function workerDeliveryProblem(
   // A token-billed request's cost is capped by the authenticated usage itself, priced as the
   // seller bills it, without the tolerance an estimate gets. Unit-billed costs are judged as usual.
   if (pricing && !unitBilled && payload.lastRequestCost != null) {
-    const allowed = computeUsageCostUsdc(usage, pricing);
-    if (BigInt(payload.lastRequestCost) > allowed) {
-      return `billed cost ${payload.lastRequestCost} exceeds ${allowed} for the worker's authenticated usage`;
+    let billedCost: bigint;
+    try {
+      billedCost = BigInt(payload.lastRequestCost);
+    } catch {
+      return `billed cost ${payload.lastRequestCost} is invalid`;
+    }
+    if (billedCost < 0n) {
+      return `billed cost ${payload.lastRequestCost} is negative`;
+    }
+    const priced = priceUsageUsdc(usage, pricing);
+    if (!priced.valid) {
+      return `worker authenticated usage could not be priced (${priced.reason})`;
+    }
+    if (billedCost > priced.costUsdc) {
+      return `billed cost ${payload.lastRequestCost} exceeds ${priced.costUsdc} for the worker's authenticated usage`;
     }
   }
   return null;
 }
 
+/** A wire cost that is a positive integer; malformed values are judged later, where they are caught. */
 function hasPositiveCost(cost: string | undefined): boolean {
   try {
     return BigInt(cost ?? '0') > 0n;
@@ -215,13 +346,66 @@ export interface DeliveredResponse {
    * out, its connection closed, or the buyer cannot price it.
    */
   costUsdc: bigint;
+  /**
+   * The priced parts of `costUsdc`, by kind. A present key (`!== undefined`)
+   * says that part met a positive rate on the buyer's inputs, even when the
+   * announced decimal (quantized through 32-bit float metadata) rounds its
+   * buyer cost to `0n`: a seller pricing with higher-precision configured
+   * values may round it to one base unit.
+   * Set whenever at least one part (tokens, units or both) is priced; absent
+   * for a free, unpriced or cut-off response.
+   */
+  pricedParts?: { tokenUsdc?: bigint; unitUsdc?: bigint };
+  /**
+   * True when the buyer observed a completed response with valid usage that
+   * priced to `0n` at the captured rates (e.g. cached-only input with explicit
+   * `cachedInputUsdPerMillion: 0`). Distinguishes a known zero-priced
+   * completion from an unknown, unpriceable, or cut-off attempt.
+   */
+  pricedZero?: boolean;
   /** The attempt ended after it was sent, with no answer. */
   cutOff?: boolean;
   /** Its cost is counted already (no claim can count it again); only its usage is still to be attributed. */
   costCounted?: boolean;
   /** A received response's service and usage, attributed to it if the buyer's signing before a close pays it. */
   service?: string;
+  /** Service API protocol observed on the request (used as a backstop against unverified unit-billed claims). */
+  serviceApiProtocol?: string;
   usage?: { inputTokens: bigint; cachedInputTokens: bigint; outputTokens: bigint; unitUsage?: UnitBillingUsage };
+}
+
+/**
+ * The record's priced parts, when they are well formed: at least one part,
+ * none negative, adding up to the recorded cost. Undefined otherwise.
+ */
+function reconciledPricedParts(record: DeliveredResponse | undefined): DeliveredResponse['pricedParts'] {
+  const parts = record?.pricedParts;
+  if (!record || !parts) return undefined;
+  const { tokenUsdc, unitUsdc } = parts;
+  if (tokenUsdc === undefined && unitUsdc === undefined) return undefined;
+  if ((tokenUsdc !== undefined && tokenUsdc < 0n) || (unitUsdc !== undefined && unitUsdc < 0n)) return undefined;
+  return (tokenUsdc ?? 0n) + (unitUsdc ?? 0n) === record.costUsdc ? parts : undefined;
+}
+
+/**
+ * Maximum verified claim for a delivered response: its priced cost plus
+ * rounding. Each priced part that reconciles to the recorded total gets its own
+ * allowance, including a part the buyer rounds to zero; any other record gets
+ * one allowance on its total, and nothing at zero.
+ */
+function maxClaimForDeliveredResponse(record: DeliveredResponse | undefined, tolerance: number): bigint {
+  if (!record) return 0n;
+  const parts = reconciledPricedParts(record);
+  if (!parts) return maxAcceptableClaim(record.costUsdc, tolerance);
+  let total = 0n;
+  for (const partCost of [parts.tokenUsdc, parts.unitUsdc]) {
+    if (partCost === undefined) continue;
+    const partMax = maxAcceptableClaim(partCost, tolerance, { pricedBeforeRounding: true });
+    // Zero only for an invalid or overflowing tolerance: fail closed.
+    if (partMax === 0n) return 0n;
+    total += partMax;
+  }
+  return total;
 }
 
 /** Result of signPerRequestAuth — includes the payload and whether a reserve top-up is needed. */
@@ -306,8 +490,44 @@ type DroppedCommit = Exclude<CommitOutcome, 'committed'>;
 
 /** requestId -> a verified worker answer's counted cost not yet credited to its worker, oldest first. */
 type WorkerCreditDue = Map<string, { worker: string; owed: bigint }>;
+/** Session pricing snapshot for a seller (defaults, per-service, provider-scoped overrides, and unit-billed services). */
+export interface SessionPricingMap {
+  defaults: ServicePricing;
+  services: Record<string, ServicePricing>;
+  /** Provider-scoped default pricing keyed by normalized (lowercased) provider name. */
+  providerDefaults?: Record<string, ServicePricing>;
+  /** Provider-scoped service pricing keyed by normalized (lowercased) provider name -> service -> pricing. */
+  providerServices?: Record<string, Record<string, ServicePricing>>;
+  /** Services announced on a unit-billed protocol or with a unit billing model. */
+  unitBilledServices?: readonly string[];
+  /** Accepted live 402 token quote (at or below announced) scoped to the triggering route. */
+  liveQuote?: LiveTokenQuoteBinding;
+}
+
+/**
+ * Live token quote accepted from a seller's 402 PaymentRequired, scoped to the
+ * provider + service route that triggered negotiation until discovery metadata
+ * refreshes or the session ends.
+ */
+export interface LiveTokenQuoteBinding {
+  provider?: string;
+  service: string;
+  pricing: ServicePricing;
+  /** PeerMetadata.timestamp observed when accepted, or null when metadata carried no timestamp. */
+  metadataTimestamp: number | null;
+  /** Announced pricing snapshot for (provider, service) when accepted (used to detect refresh without timestamps). */
+  announcedSnapshot: ServicePricing | null;
+}
+
 /** Worker credit a signing step leaves owed, and the verified cost it was counted against: stored with the SpendingAuth. */
 type WorkerCreditState = { due: WorkerCreditDue; verifiedCost: bigint };
+
+/** Unified persistence checkpoint written alongside a SpendingAuth so verifiedCost stays consistent across encoders. */
+type SpendingAuthCheckpoint = {
+  verifiedCost: bigint;
+  workerDue?: WorkerCreditDue;
+  deferred?: Omit<DeferredAttributionState, 'verifiedCost'>;
+};
 
 /**
  * StoredChannel.workerCreditDue for `state`, stored with the authorization
@@ -322,6 +542,83 @@ function encodeWorkerCredit({ due, verifiedCost }: WorkerCreditState, cumulative
     cumulative: cumulative.toString(),
     due: [...due].map(([requestId, { worker, owed }]) => [requestId, worker, owed.toString()]),
   });
+}
+
+/** Validated token count fields carried by a NeedAuth frame. */
+type NeedAuthTokenCounts = {
+  inputTokens: bigint;
+  cachedInputTokens: bigint;
+  outputTokens: bigint;
+  freshInputTokens?: bigint;
+};
+
+type ParsedNeedAuthTokensResult =
+  | { ok: true; tokens: NeedAuthTokenCounts }
+  | { ok: false; reason: string };
+
+/**
+ * Parse and validate the wire token counts of a NeedAuth frame (non-negative,
+ * within safe integer precision, and `freshInputTokens <= inputTokens` when
+ * explicit). Shared by worker delivery checks and NeedAuth claim validation.
+ */
+function parseValidatedNeedAuthTokens(payload: NeedAuthPayload): ParsedNeedAuthTokensResult {
+  let tokens: NeedAuthTokenCounts;
+  let explicitFresh: bigint | undefined;
+  try {
+    tokens = {
+      inputTokens: BigInt(payload.inputTokens ?? '0'),
+      cachedInputTokens: BigInt(payload.cachedInputTokens ?? '0'),
+      outputTokens: BigInt(payload.outputTokens ?? '0'),
+    };
+    if (payload.freshInputTokens != null) {
+      explicitFresh = BigInt(payload.freshInputTokens);
+    }
+  } catch {
+    return { ok: false, reason: 'invalid token counts' };
+  }
+  if (
+    tokens.inputTokens < 0n
+    || tokens.cachedInputTokens < 0n
+    || tokens.outputTokens < 0n
+    || (explicitFresh !== undefined && explicitFresh < 0n)
+  ) {
+    return { ok: false, reason: 'negative token counts' };
+  }
+  if (
+    tokens.inputTokens > MAX_SAFE_TOKEN_COUNT
+    || tokens.cachedInputTokens > MAX_SAFE_TOKEN_COUNT
+    || tokens.outputTokens > MAX_SAFE_TOKEN_COUNT
+    || (explicitFresh !== undefined && explicitFresh > MAX_SAFE_TOKEN_COUNT)
+  ) {
+    return { ok: false, reason: 'token counts exceed safe integer range' };
+  }
+  if (explicitFresh !== undefined && explicitFresh > tokens.inputTokens) {
+    return {
+      ok: false,
+      reason: `freshInputTokens (${explicitFresh}) exceeds inputTokens (${tokens.inputTokens})`,
+    };
+  }
+  if (explicitFresh !== undefined) {
+    tokens.freshInputTokens = explicitFresh;
+  }
+  return { ok: true, tokens };
+}
+
+/**
+ * Price validated NeedAuth token counts at `pricing`, throwing on any invalid
+ * count, invalid rate, or arithmetic overflow so callers never mistake
+ * overflow for valid zero-cost usage.
+ */
+function priceNeedAuthTokens(
+  counts: NeedAuthTokenCounts,
+  pricing: ServicePricing | null | undefined,
+): { costUsdc: bigint; priced: boolean } {
+  if (!pricing) return { costUsdc: 0n, priced: false };
+  const priced = priceUsageUsdc(counts, pricing);
+  if (!priced.valid) {
+    throw new Error(`Invalid or overflowing token pricing (${priced.reason})`);
+  }
+  return { costUsdc: priced.costUsdc, priced: priced.priced };
 }
 
 /** The worker credit stored with a channel's SpendingAuth, with the amount it signed; null when there is none or it does not parse. */
@@ -450,10 +747,42 @@ export class BuyerPaymentManager {
    * the request records otherwise.
    */
   private readonly _workerCreditDue = new Map<string, WorkerCreditDue>();
+  /**
+   * sellerPeerId -> FIFO queue of per-service spend amounts clipped when a
+   * response was counted/retired above the signed cumulative (e.g. at a reserve
+   * ceiling). Drained (amount only, zero request/token/unit counts) whenever a
+   * later SpendingAuth opens unattributed signed room. Local-only state,
+   * persisted alongside the channel row and cleared on session end/replacement;
+   * never placed in signed SpendingAuthMetadata.
+   */
+  private readonly _deferredServiceAttribution = new Map<string, DeferredServiceAttributionQueue>();
+  /**
+   * sellerPeerId -> bounded per-service pending usage deltas for responses
+   * counted without advancing signed metadata (e.g. inside signed headroom or
+   * at a reserve ceiling). Persisted inside `deferredServiceAttribution` and
+   * drained into signed metadata on the next signing or close authorization.
+   */
+  private readonly _deferredPendingUsage = new Map<string, DeferredPendingUsageQueue>();
+  /**
+   * Per-channel cumulative pure price-mismatch excess already stripped from
+   * seller claims on this channel (token or non-video session-channel unit/hybrid
+   * claims whose reported usage priced below the seller's claim at the buyer's
+   * prices for the request). Subtracted from subsequent seller cumulative targets
+   * on the same channel (prompts, later NeedAuths, 402 catch-ups) so stripped
+   * excess never leaks into the overdraft window on a follow-on frame. Local-only,
+   * persisted alongside the channel row and cleared on session end/replacement.
+   */
+  private readonly _priceMismatchExcess = new Map<string, bigint>();
   private readonly _observedUsageWaiters = new Map<string, Array<(usage: UnitBillingUsage | undefined) => void>>();
 
-  /** sellerPeerId -> full pricing map (defaults + per-service overrides from peer metadata / 402) */
-  private readonly _sessionPricing = new Map<string, { defaults: ServicePricing; services: Record<string, ServicePricing> }>();
+  /** sellerPeerId -> full pricing map (defaults + per-service/provider overrides from peer metadata / 402) */
+  private readonly _sessionPricing = new Map<string, SessionPricingMap>();
+  /** sellerPeerId -> latest accepted discovery pricing snapshot (outlives session retirement for replacement ordering) */
+  private readonly _acceptedDiscoverySnapshots = new Map<string, AcceptedDiscoverySnapshot>();
+  /** sellerPeerId -> accepted downward live 402 token quote binding until discovery refreshes or session ends */
+  private readonly _liveTokenQuotes = new Map<string, LiveTokenQuoteBinding>();
+  /** sellerPeerId -> service names announced on a unit-billed protocol or with a unit billing model */
+  private readonly _sessionUnitBilledServices = new Map<string, Set<string>>();
 
   /** Cumulative response token totals per seller, tracked independently of signing metadata. */
   private readonly _responseTokenTotals = new Map<string, { input: number; output: number; requests: number }>();
@@ -504,6 +833,7 @@ export class BuyerPaymentManager {
 
   /** Hydrate cumulative tracking maps from persisted active buyer sessions. */
   private _hydrateFromStore(): void {
+    this._repairInterruptedMismatchReplacements();
     const activeChannels = this._channelStore.getActiveChannelsByBuyer(
       CHANNEL_ROLE.BUYER,
       this._identity.wallet.address,
@@ -547,6 +877,65 @@ export class BuyerPaymentManager {
     }
   }
 
+  /**
+   * Repair any channel row left ghosted mid-replacement without a reserved
+   * replacement back to `ACTIVE`, and clear stale `supersededCommittedFloor`
+   * checkpoints that have no pending replacement above them.
+   */
+  private _repairInterruptedMismatchReplacements(): void {
+    if (!this._channelStore.getAllChannelsByBuyer) return;
+    const channels = this._channelStore.getAllChannelsByBuyer(
+      CHANNEL_ROLE.BUYER,
+      this._identity.wallet.address,
+    );
+    const byPeer = new Map<string, StoredChannel[]>();
+    for (const channel of channels) {
+      const list = byPeer.get(channel.peerId) ?? [];
+      list.push(channel);
+      byPeer.set(channel.peerId, list);
+    }
+    const now = Date.now();
+    for (const peerChannels of byPeer.values()) {
+      peerChannels.sort((a, b) => (b.createdAt - a.createdAt) || (b.updatedAt - a.updatedAt));
+      let hasNewerReservedReplacement = false;
+      let hasNewerPendingReplacement = false;
+      for (const channel of peerChannels) {
+        if (channel.supersededCommittedFloor != null) {
+          if (hasNewerReservedReplacement) {
+            this._channelStore.upsertChannel({
+              ...channel,
+              ...(channel.status === CHANNEL_STATUS.ACTIVE ? { status: CHANNEL_STATUS.GHOST } : {}),
+              supersededCommittedFloor: null,
+              updatedAt: now,
+            });
+          } else if (channel.status === CHANNEL_STATUS.GHOST) {
+            this._channelStore.upsertChannel({
+              ...channel,
+              status: CHANNEL_STATUS.ACTIVE,
+              supersededCommittedFloor: hasNewerPendingReplacement ? channel.supersededCommittedFloor : null,
+              updatedAt: now,
+            });
+          } else if (channel.status === CHANNEL_STATUS.ACTIVE && !hasNewerPendingReplacement) {
+            this._channelStore.upsertChannel({
+              ...channel,
+              supersededCommittedFloor: null,
+              updatedAt: now,
+            });
+          }
+        }
+        if (
+          channel.status === CHANNEL_STATUS.SETTLED
+          || channel.status === CHANNEL_STATUS.TIMEOUT
+          || (channel.status === CHANNEL_STATUS.ACTIVE && channel.reserveAuthPending !== true)
+        ) {
+          hasNewerReservedReplacement = true;
+        } else if (channel.status === CHANNEL_STATUS.ACTIVE && channel.reserveAuthPending === true) {
+          hasNewerPendingReplacement = true;
+        }
+      }
+    }
+  }
+
   /** Adopt an authorization durably written outside this manager. */
   adoptPersistedAuthorization(channel: StoredChannel): void {
     if (
@@ -562,10 +951,35 @@ export class BuyerPaymentManager {
     const peerId = channel.peerId;
     const persistedCumulative = BigInt(channel.authMax);
     this._cumulativeAmount.set(peerId, persistedCumulative);
+    this._sellerAccepted.delete(peerId);
+    this._pendingReserveAuth.delete(peerId);
+    this._confirmedPeers.delete(peerId);
+    this._rejectedPeers.delete(peerId);
+    this._currentReserveCeiling.delete(peerId);
+    this._initialReserveAmount.delete(peerId);
+    this._reserveSalt.delete(peerId);
     const stored = this._channelStore.getChannelMetadata(channel);
-    // Worker attribution lives only in the signed metadata bytes, not in store columns.
-    const workers = channel.latestMetadata ? decodeWorkerTail(channel.latestMetadata) : null;
-    const metadata = this._sanitizeMetadata(workers ? { ...stored, workers } : stored);
+    const decodedSignedMetadata = decodePersistedSignedMetadata(channel.latestMetadata);
+    // Prefer decoded latestMetadata for the signed baseline so non-signing raw
+    // counter updates (recordAndPersistTokens) never inflate signed counters
+    // before deferred usage drains. Fall back to store columns for legacy rows
+    // lacking decodable metadata or carrying persisted service totals not yet
+    // reflected in latestMetadata.
+    const useDecodedSignedMetadata = decodedSignedMetadata !== null
+      && (
+        this._disableMetadataV2Services
+        || (stored.services?.length ?? 0) === 0
+        || (decodedSignedMetadata.services?.length ?? 0) > 0
+      );
+    let rawMetadata: SpendingAuthMetadata;
+    if (useDecodedSignedMetadata) {
+      rawMetadata = decodedSignedMetadata;
+    } else {
+      // Worker attribution lives only in the signed metadata bytes, not in store columns.
+      const workers = channel.latestMetadata ? decodeWorkerTail(channel.latestMetadata) : null;
+      rawMetadata = workers ? { ...stored, workers } : stored;
+    }
+    const metadata = this._sanitizeMetadata(rawMetadata);
     this._metadata.set(peerId, metadata);
     if (persistServiceMetadata && !this._disableMetadataV2Services) {
       this._persistServiceMetadata(channel.sessionId, metadata);
@@ -581,11 +995,32 @@ export class BuyerPaymentManager {
     // headroom signed ahead then still covers the next worker answer, instead
     // of reading as used (the signed amount stays the floor of what is signed).
     const credit = decodeWorkerCredit(channel.workerCreditDue);
+    let restoredVerifiedCost: bigint | undefined;
     if (credit) {
       if (credit.due.size > 0) this._workerCreditDue.set(peerId, credit.due);
       if (credit.cumulative === persistedCumulative || credit.verifiedCost > persistedCumulative) {
-        this._verifiedCost.set(peerId, credit.verifiedCost);
+        restoredVerifiedCost = credit.verifiedCost;
       }
+    }
+    const deferred = readDeferredCheckpoint(channel, persistedCumulative);
+    if (deferred) {
+      if (!this._disableMetadataV2Services && deferred.entries.length > 0) {
+        this._deferredServiceAttribution.set(peerId, deferred.entries);
+      }
+      if (deferred.pendingUsage.length > 0) {
+        this._deferredPendingUsage.set(peerId, deferred.pendingUsage);
+      }
+      if (deferred.verifiedCost !== undefined) {
+        restoredVerifiedCost = restoredVerifiedCost !== undefined
+          ? (deferred.verifiedCost > restoredVerifiedCost ? deferred.verifiedCost : restoredVerifiedCost)
+          : deferred.verifiedCost;
+      }
+      if (deferred.priceMismatchExcess !== undefined && deferred.priceMismatchExcess > 0n) {
+        this._priceMismatchExcess.set(peerId, deferred.priceMismatchExcess);
+      }
+    }
+    if (restoredVerifiedCost !== undefined) {
+      this._verifiedCost.set(peerId, restoredVerifiedCost);
     }
     // Stores predating browser recovery (including the current sqlite node
     // store) omit these optional fields. Preserve their historical default
@@ -644,17 +1079,22 @@ export class BuyerPaymentManager {
     return this._depositsClient;
   }
 
-  private get _costTolerance(): number {
-    return this._config.costToleranceMultiplier ?? DEFAULT_COST_TOLERANCE;
-  }
-
   /**
-   * A video's price is fixed by the seller's advertised unit pricing, known
-   * before the job starts and reported to callers as its price: it is paid
-   * exactly, never with the tolerance that covers token estimates.
+   * How far above the buyer's own cost a seller's claim may go (before
+   * rounding, see maxAcceptableClaim). Video usage validation uses a
+   * multiplier of 1 (standard rounding still applies). One-off signing
+   * separately requires the claimed and cumulative amounts to equal the
+   * agreed price. Otherwise both sides price the same usage, so an honest
+   * claim matches the buyer's cost; only signPerRequestAuth's raw byte count
+   * (`byteCountFallback`, no token counts at all) gets a wider tolerance.
    */
-  private _costToleranceFor(billing: BuyerRequestBillingEntry | undefined | null): number {
-    return billing?.requestFacts?.kind === 'video' ? 1 : this._costTolerance;
+  private _costToleranceFor(
+    billing: BuyerRequestBillingEntry | undefined | null,
+    byteCountFallback = false,
+  ): number {
+    if (billing?.requestFacts?.kind === 'video') return 1;
+    if (this._config.costToleranceMultiplier !== undefined) return this._config.costToleranceMultiplier;
+    return byteCountFallback ? BYTE_COUNT_FALLBACK_COST_TOLERANCE : DEFAULT_COST_TOLERANCE;
   }
 
   private get _disableMetadataV2Services(): boolean {
@@ -691,25 +1131,204 @@ export class BuyerPaymentManager {
     );
   }
 
-  /** `metadata` with one counted response's service and usage, at `amount`. */
+  /**
+   * Cap `desiredAmount` to remaining unattributed room under `signedCumulative`
+   * and, when `deferred` is supplied, enqueue any clipped remainder
+   * (`desiredAmount - amount`) FIFO.
+   */
+  private _capAndDeferServiceAmount(
+    metadata: SpendingAuthMetadata | undefined,
+    service: string | undefined,
+    signedCumulative: bigint,
+    desiredAmount: bigint,
+    deferred?: DeferredServiceAttributionQueue,
+  ): bigint {
+    const amount = this._capServiceAttribution(metadata, signedCumulative, desiredAmount);
+    if (deferred && desiredAmount > amount) {
+      this._appendDeferredServiceAttribution(deferred, service, desiredAmount - amount);
+    }
+    return amount;
+  }
+
+  /**
+   * `metadata` with one counted response's service and usage, capping its
+   * attributed amount to remaining unattributed room under `signedCumulative`.
+   * When `deferred` is provided, any clipped remainder (`desiredAmount - amount`)
+   * is appended FIFO so a later authorization that opens signed room can
+   * attribute it without double-counting usage or verified cost.
+   */
   private _advanceByResponse(
     metadata: SpendingAuthMetadata | undefined,
     service: string | undefined,
     usage: NonNullable<DeliveredResponse['usage']>,
-    amount: bigint,
+    desiredAmount: bigint,
+    signedCumulative: bigint,
+    deferred?: DeferredServiceAttributionQueue,
   ): SpendingAuthMetadata {
-    const images = countUnits(usage.unitUsage, 'output_images');
+    const amount = this._capAndDeferServiceAmount(
+      metadata,
+      service,
+      signedCumulative,
+      desiredAmount,
+      deferred,
+    );
     return this._advanceUsageMetadata(metadata, service, {
       amount,
-      inputTokens: usage.inputTokens,
-      cachedInputTokens: usage.cachedInputTokens,
-      outputTokens: usage.outputTokens + images * OUTPUT_IMAGE_TOKEN_EQUIVALENT,
-      requests: 1n,
-      outputImages: images,
-      videoGenerations: countUnits(usage.unitUsage, 'video_generations'),
-      videoSeconds: countUnits(usage.unitUsage, 'video_seconds'),
-      inputCharacters: countUnits(usage.unitUsage, 'input_characters'),
+      ...responseUsageDelta(usage),
     });
+  }
+
+  /** Signed spend on this channel not yet attributed to any service. */
+  private _unattributedSigned(metadata: SpendingAuthMetadata | undefined, signedCumulative: bigint): bigint {
+    let attributed = 0n;
+    for (const service of this._sanitizeMetadata(metadata).services ?? []) {
+      attributed += service.cumulativeAmount;
+    }
+    return signedCumulative > attributed ? signedCumulative - attributed : 0n;
+  }
+
+  /** Cap a service's attributed amount so total service spend never exceeds `signedCumulative`. */
+  private _capServiceAttribution(
+    metadata: SpendingAuthMetadata | undefined,
+    signedCumulative: bigint,
+    desired: bigint,
+  ): bigint {
+    if (desired <= 0n) return 0n;
+    const unattributed = this._unattributedSigned(metadata, signedCumulative);
+    return desired < unattributed ? desired : unattributed;
+  }
+
+  /**
+   * Append a clipped service amount to a working FIFO deferred queue (merging
+   * adjacent same-service entries and compacting/capping at MAX_METADATA_SERVICES
+   * so repeated alternating services at a stuck ceiling stay bounded). Returns
+   * true when `queue` was modified.
+   */
+  private _appendDeferredServiceAttribution(
+    queue: DeferredServiceAttributionQueue,
+    service: string | undefined,
+    amount: bigint,
+  ): boolean {
+    if (this._disableMetadataV2Services || amount <= 0n || !service) return false;
+    const trimmed = service.trim();
+    if (trimmed.length === 0) return false;
+    const last = queue[queue.length - 1];
+    if (last && last.service === trimmed) {
+      last.amount += amount;
+      return true;
+    }
+    queue.push({ service: trimmed, amount });
+    compactDeferredServiceAttribution(queue);
+    return true;
+  }
+
+  /**
+   * Append a response's pending usage delta for responses counted without
+   * advancing signed metadata. Respects `disableMetadataV2Services` so no
+   * service names are persisted when per-service metadata is disabled.
+   */
+  private _appendDeferredPendingUsage(
+    pendingUsage: DeferredPendingUsageQueue,
+    service: string | undefined,
+    delta: DeferredUsageDelta,
+  ): boolean {
+    const trimmed = !this._disableMetadataV2Services && service ? service.trim() : '';
+    pendingUsage.push({
+      service: trimmed.length > 0 ? trimmed : null,
+      ...delta,
+    });
+    compactDeferredPendingUsage(pendingUsage);
+    return pendingUsage.length > 0;
+  }
+
+  /**
+   * Drain queued deferred service amounts (FIFO, bounded by unattributed signed
+   * spend under `signedCumulative`) and any persisted pending usage deltas into
+   * `metadata`. Pending usage deltas record requests, tokens, and units for
+   * responses previously counted without advancing signed metadata; deferred
+   * spend entries add ONLY `amount` (`0n` requests/tokens/units) so nothing is
+   * double-counted. Returns fresh queue objects without mutating in-memory maps;
+   * commit the returned queues only after persistence succeeds.
+   */
+  private _drainDeferredServiceAttribution(
+    metadata: SpendingAuthMetadata | undefined,
+    queue: readonly DeferredServiceAttributionEntry[],
+    signedCumulative: bigint,
+    pendingUsage: readonly DeferredServiceUsageEntry[] = [],
+  ): {
+    metadata: SpendingAuthMetadata;
+    queue: DeferredServiceAttributionQueue;
+    drained: bigint;
+    drainedUsage: boolean;
+  } {
+    let nextMeta = this._sanitizeMetadata(metadata);
+    let drainedUsage = false;
+    if (pendingUsage.length > 0) {
+      for (const entry of pendingUsage) {
+        const delta: ServiceMetadataDelta = {
+          amount: 0n,
+          inputTokens: entry.inputTokens,
+          cachedInputTokens: entry.cachedInputTokens,
+          outputTokens: entry.outputTokens,
+          requests: entry.requests,
+          outputImages: entry.outputImages,
+          videoGenerations: entry.videoGenerations,
+          videoSeconds: entry.videoSeconds,
+          inputCharacters: entry.inputCharacters,
+        };
+        if (entry.service === null && entry.overflow && !this._disableMetadataV2Services) {
+          const withTotals = advanceUsageMetadata(nextMeta, undefined, delta);
+          nextMeta = withOtherServicesDelta(withTotals, delta);
+        } else {
+          nextMeta = this._advanceUsageMetadata(nextMeta, entry.service ?? undefined, delta);
+        }
+        drainedUsage = true;
+      }
+    }
+    if (this._disableMetadataV2Services || queue.length === 0) {
+      return { metadata: nextMeta, queue: [], drained: 0n, drainedUsage };
+    }
+    let room = this._unattributedSigned(nextMeta, signedCumulative);
+    if (room <= 0n) {
+      return { metadata: nextMeta, queue: queue.map((entry) => ({ ...entry })), drained: 0n, drainedUsage };
+    }
+    const remaining: DeferredServiceAttributionQueue = [];
+    let drained = 0n;
+    for (const entry of queue) {
+      if (entry.amount <= 0n) continue;
+      if (room <= 0n) {
+        remaining.push({ ...entry });
+        continue;
+      }
+      const applied = entry.amount < room ? entry.amount : room;
+      nextMeta = entry.service === null
+        ? withOtherServicesAmount(nextMeta, applied)
+        : this._advanceUsageMetadata(nextMeta, entry.service, amountOnlyUsageDelta(applied));
+      room -= applied;
+      drained += applied;
+      if (entry.amount > applied) {
+        remaining.push({ service: entry.service, amount: entry.amount - applied });
+      }
+    }
+    return { metadata: nextMeta, queue: remaining, drained, drainedUsage };
+  }
+
+  /** Commit a seller's updated deferred service attribution and pending usage queues after persistence succeeds. */
+  private _commitDeferredServiceAttribution(
+    sellerPeerId: string,
+    queue: DeferredServiceAttributionQueue,
+    pendingUsage: DeferredPendingUsageQueue = [],
+  ): void {
+    if (queue.length > 0 && !this._disableMetadataV2Services) {
+      this._deferredServiceAttribution.set(sellerPeerId, queue);
+    } else {
+      this._deferredServiceAttribution.delete(sellerPeerId);
+    }
+    if (pendingUsage.length > 0) {
+      this._deferredPendingUsage.set(sellerPeerId, pendingUsage);
+    } else {
+      this._deferredPendingUsage.delete(sellerPeerId);
+    }
   }
 
   /**
@@ -785,10 +1404,42 @@ export class BuyerPaymentManager {
     return encodeWorkerCredit(state, cumulative, this.isWorkerSeller(sellerPeerId));
   }
 
-  /** Forget what the seller can still charge for, and its workers' credit still owed: its verified cost was reset. */
+  /**
+   * Sum of open delivered responses in the buyer's ledger that are payable on
+   * this channel.
+   */
+  private _payableOpenLedgerCost(sellerPeerId: string): bigint {
+    let total = 0n;
+    for (const [requestId, record] of this._requestLedgers.get(sellerPeerId) ?? []) {
+      if (record.costUsdc <= 0n || !this._ledgerRecordPayable(sellerPeerId, requestId, record)) continue;
+      total += record.costUsdc;
+    }
+    return total;
+  }
+
+  /**
+   * Strip cumulative pure price-mismatch excess from a seller cumulative target
+   * while never underpaying verified spend (e.g. if a seller already forgave an
+   * earlier mismatch) and never exceeding what the seller asked for.
+   */
+  private _stripPriceMismatchTarget(
+    requiredTarget: bigint,
+    priceMismatchExcess: bigint,
+    verifiedFloor: bigint,
+  ): bigint {
+    if (priceMismatchExcess <= 0n) return requiredTarget;
+    const stripped = requiredTarget > priceMismatchExcess ? requiredTarget - priceMismatchExcess : 0n;
+    const floored = stripped > verifiedFloor ? stripped : verifiedFloor;
+    return floored < requiredTarget ? floored : requiredTarget;
+  }
+
+  /** Forget what the seller can still charge for, its workers' credit still owed, deferred service attribution, and stripped price-mismatch excess: its verified cost was reset. */
   private _dropRequestRecords(sellerPeerId: string): void {
     this._requestLedgers.delete(sellerPeerId);
     this._workerCreditDue.delete(sellerPeerId);
+    this._deferredServiceAttribution.delete(sellerPeerId);
+    this._deferredPendingUsage.delete(sellerPeerId);
+    this._priceMismatchExcess.delete(sellerPeerId);
   }
 
   /**
@@ -926,11 +1577,18 @@ export class BuyerPaymentManager {
     if (!record || record.cutOff || record.costCounted || record.usage?.unitUsage || !delivery?.usage
       || delivery.state !== 'verified') return;
     const usage = delivery.usage;
-    const pricing = this.getRequestBilling(requestId)?.tokenPricing ?? this.getSessionPricing(sellerPeerId, record.service);
-    const authenticated = pricing
-      ? computeUsageCostUsdc(usage, pricing)
+    const billing = this.getRequestBilling(requestId);
+    const pricing = billing?.tokenPricing ?? this.getSessionPricing(sellerPeerId, record.service, billing?.context.provider);
+    const priced = pricing ? priceUsageUsdc(usage, pricing) : null;
+    const authenticated = priced
+      ? (priced.valid ? priced.costUsdc : 0n)
       : usage.inputTokens + usage.outputTokens + usage.cachedInputTokens > 0n ? record.costUsdc : 0n;
     record.costUsdc = authenticated < record.costUsdc ? authenticated : record.costUsdc;
+    // A verified worker answer's cost is bounded directly by the worker's authenticated usage
+    // (zero-priced worker answers owe nothing); clear pre-worker pricedParts so it cannot go
+    // stale or grant a rounding unit on a zero-priced worker answer.
+    delete record.pricedParts;
+    delete record.pricedZero;
     record.usage = { inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedInputTokens, outputTokens: usage.outputTokens };
   }
 
@@ -944,7 +1602,7 @@ export class BuyerPaymentManager {
     return pending ? pending.confirmedAmount : this._getCeiling(sellerPeerId);
   }
 
-  /** Clean up all in-memory state for a seller when the session ends. */
+  /** Clean up all per-session in-memory state for a seller when the session ends. */
   cleanupSession(sellerPeerId: string): void {
     this._cumulativeAmount.delete(sellerPeerId);
     this._sellerAccepted.delete(sellerPeerId);
@@ -952,6 +1610,8 @@ export class BuyerPaymentManager {
     this._verifiedCost.delete(sellerPeerId);
     this._dropRequestRecords(sellerPeerId);
     this._sessionPricing.delete(sellerPeerId);
+    this._liveTokenQuotes.delete(sellerPeerId);
+    this._sessionUnitBilledServices.delete(sellerPeerId);
     this._currentReserveCeiling.delete(sellerPeerId);
     this._initialReserveAmount.delete(sellerPeerId);
     this._reserveSalt.delete(sellerPeerId);
@@ -960,9 +1620,10 @@ export class BuyerPaymentManager {
     this._rejectedPeers.delete(sellerPeerId);
     this._responseTokenTotals.delete(sellerPeerId);
     this._clearRequestBillingForSeller(sellerPeerId);
-    // Worker delivery state outlives the session: a NeedAuth names a request,
-    // and a forgotten worker request must stay refused on the next channel too.
-    // Answered ones lost their records above, so they free their worker slots.
+    // Accepted discovery metadata (_acceptedDiscoverySnapshots) and worker
+    // delivery state outlive the session so channel replacement cannot
+    // downgrade token or unit pricing from a retained older peer view and
+    // forgotten worker requests stay refused on the next channel too.
     this._workerDeliveries.retireAnswered(sellerPeerId);
   }
 
@@ -1058,6 +1719,124 @@ export class BuyerPaymentManager {
     return session.sessionId;
   }
 
+  /**
+   * Whether `sellerPeerId`'s channel has tracked or persisted stripped pure
+   * price-mismatch excess (`_priceMismatchExcess > 0n` in memory or in the
+   * channel row's persisted `deferredServiceAttribution`).
+   */
+  hasPriceMismatchExcess(sellerPeerId: string, channelId?: string): boolean {
+    const active = this.getActiveSession(sellerPeerId);
+    const matchesActive = active != null
+      && (channelId === undefined || active.sessionId.toLowerCase() === channelId.toLowerCase());
+    if (matchesActive && (this._priceMismatchExcess.get(sellerPeerId) ?? 0n) > 0n) {
+      return true;
+    }
+    const channel = matchesActive
+      ? active
+      : (channelId !== undefined ? this._channelStore.getChannel(channelId) : null);
+    if (!channel || channel.peerId !== sellerPeerId) return false;
+    let persistedCumulative: bigint;
+    try {
+      persistedCumulative = BigInt(channel.authMax || '0');
+    } catch {
+      return false;
+    }
+    const deferred = readDeferredCheckpoint(channel, persistedCumulative);
+    return Boolean(
+      deferred
+      && deferred.priceMismatchExcess !== undefined
+      && deferred.priceMismatchExcess > 0n,
+    );
+  }
+
+  /**
+   * Whether a seller's cooperative-close `pending_auth` rejection is blocked
+   * specifically because the buyer refuses stripped pure price-mismatch excess.
+   *
+   * Returns `true` ONLY when ALL hold:
+   * - `requiredCumulativeAmount` is known (valid non-negative integer);
+   * - it is strictly above the buyer's highest settleable signed cumulative
+   *   for that channel (an existing signature covering the target — e.g. after
+   *   `--no-auth` — can still close cooperatively on retry);
+   * - the channel has recorded/persisted stripped price-mismatch excess
+   *   (`> 0n`), and the buyer's capped/verified spend is strictly below
+   *   `requiredCumulativeAmount` so stripping that excess prevents reaching it.
+   */
+  closeBlockedByPriceMismatch(
+    sellerPeerId: string,
+    channelId: string | undefined,
+    requiredCumulativeAmount: string | bigint | undefined | null,
+  ): boolean {
+    let required: bigint;
+    if (typeof requiredCumulativeAmount === 'bigint') {
+      if (requiredCumulativeAmount < 0n) return false;
+      required = requiredCumulativeAmount;
+    } else if (typeof requiredCumulativeAmount === 'string') {
+      const trimmed = requiredCumulativeAmount.trim();
+      if (!/^\d+$/.test(trimmed)) return false;
+      try {
+        required = BigInt(trimmed);
+      } catch {
+        return false;
+      }
+    } else {
+      return false;
+    }
+
+    const active = this.getActiveSession(sellerPeerId);
+    const matchesActive = active != null
+      && (channelId === undefined || active.sessionId.toLowerCase() === channelId.toLowerCase());
+    const channel = matchesActive
+      ? active
+      : (channelId !== undefined ? this._channelStore.getChannel(channelId) : null);
+    if (!channel || channel.peerId !== sellerPeerId) return false;
+
+    let persistedCumulative: bigint;
+    try {
+      persistedCumulative = BigInt(channel.authMax || '0');
+    } catch {
+      return false;
+    }
+
+    let highestSettleableSigned = matchesActive
+      ? this.getHighestSignedAmount(channel)
+      : persistedCumulative;
+    if (matchesActive) {
+      const pending = this._pendingReserveAuth.get(sellerPeerId);
+      if (pending && pending.confirmedAmount > 0n && highestSettleableSigned > pending.confirmedAmount) {
+        highestSettleableSigned = pending.confirmedAmount;
+      }
+    }
+    if (required <= highestSettleableSigned) return false;
+
+    const deferred = readDeferredCheckpoint(channel, persistedCumulative);
+    const memExcess = matchesActive ? (this._priceMismatchExcess.get(sellerPeerId) ?? 0n) : 0n;
+    const persistedExcess = deferred?.priceMismatchExcess ?? 0n;
+    const excess = memExcess > persistedExcess ? memExcess : persistedExcess;
+    if (excess <= 0n) return false;
+
+    const verifiedFloor = matchesActive
+      ? (this._verifiedCost.get(sellerPeerId) ?? 0n) + this._payableOpenLedgerCost(sellerPeerId)
+      : (deferred?.verifiedCost !== undefined ? deferred.verifiedCost : persistedCumulative);
+    const strippedTarget = this._stripPriceMismatchTarget(required, excess, verifiedFloor);
+    return strippedTarget < required;
+  }
+
+  /**
+   * Whether stripping cumulative pure price-mismatch excess already covers
+   * `targetCumulative` at or below the active channel's signed cumulative.
+   */
+  isCatchUpCoveredAfterPriceMismatchStrip(sellerPeerId: string, targetCumulative: bigint): boolean {
+    const session = this.getActiveSession(sellerPeerId);
+    if (!session) return false;
+    const priorPriceMismatchExcess = this._priceMismatchExcess.get(sellerPeerId) ?? 0n;
+    if (priorPriceMismatchExcess <= 0n) return false;
+    const currentCumulative = this._cumulativeAmount.get(sellerPeerId) ?? BigInt(session.authMax);
+    const verifiedFloor = (this._verifiedCost.get(sellerPeerId) ?? 0n) + this._payableOpenLedgerCost(sellerPeerId);
+    const adjustedTarget = this._stripPriceMismatchTarget(targetCumulative, priorPriceMismatchExcess, verifiedFloor);
+    return adjustedTarget <= currentCumulative;
+  }
+
   async extendCurrentSpendingAuth(
     sellerPeerId: string,
     minBudgetPerRequest: bigint,
@@ -1089,13 +1868,22 @@ export class BuyerPaymentManager {
     }
 
     const currentCumulative = this._cumulativeAmount.get(sellerPeerId) ?? BigInt(session.authMax);
+    const priorPriceMismatchExcess = this._priceMismatchExcess.get(sellerPeerId) ?? 0n;
+    const initialVerified = this._verifiedCost.get(sellerPeerId) ?? 0n;
+    const initialOpenPayable = priorPriceMismatchExcess > 0n ? this._payableOpenLedgerCost(sellerPeerId) : 0n;
+    // Reopening counts open payable ledger records whole into verifiedCost without
+    // changing the ledger itself, so verifiedCost + remainingOpenPayable is invariant
+    // across _reopenOverdraftWindowIfCollapsed.
+    const adjustedTargetCumulative = targetCumulative != null
+      ? this._stripPriceMismatchTarget(targetCumulative, priorPriceMismatchExcess, initialVerified + initialOpenPayable)
+      : undefined;
     let maxSignable = this._maxSignable(sellerPeerId);
     const reopened = this._reopenOverdraftWindowIfCollapsed(
       sellerPeerId,
       currentCumulative,
       maxSignable,
       'extendCurrentSpendingAuth',
-      targetCumulative,
+      adjustedTargetCumulative,
     );
     maxSignable = reopened.maxSignable;
 
@@ -1103,7 +1891,7 @@ export class BuyerPaymentManager {
     // A seller catch-up target covers every request served on the channel, so
     // with several requests in flight allow one per-request window for each,
     // still capped at the reserve ceiling.
-    if (targetCumulative != null && inFlightRequests > 1) {
+    if (adjustedTargetCumulative != null && inFlightRequests > 1) {
       const catchUpMax = reopened.verifiedCost
         + this._config.maxPerRequestUsdc * BigInt(Math.floor(inFlightRequests));
       maxSignable = catchUpMax < ceiling ? catchUpMax : ceiling;
@@ -1112,13 +1900,19 @@ export class BuyerPaymentManager {
     // undelivered work claimable on-chain, and signing less than the target
     // would leave the seller rejecting us in a 402 loop.
     const minAdvance = currentCumulative + minBudgetPerRequest;
-    const requestedAmount = targetCumulative ?? minAdvance;
+    const requestedAmount = adjustedTargetCumulative ?? minAdvance;
 
     const nextCumulative = requestedAmount < maxSignable ? requestedAmount : maxSignable;
     // The top-up still asks for room for the next request: a target at the
     // ceiling fills the reserve, and the seller closes a full channel as
     // exhausted. A top-up locks more deposit but makes nothing claimable.
-    const extendNeedsTopUp = this._needsCeilingAdvance(
+    // When stripping pure price-mismatch excess already covers the seller's
+    // target (adjustedTargetCumulative <= currentCumulative), do not trigger a
+    // spurious top-up: let the negotiator retire the channel for a new agreement.
+    const strippedTargetAlreadyCovered = priorPriceMismatchExcess > 0n
+      && adjustedTargetCumulative != null
+      && adjustedTargetCumulative <= currentCumulative;
+    const extendNeedsTopUp = !strippedTargetAlreadyCovered && this._needsCeilingAdvance(
       requestedAmount > minAdvance ? requestedAmount : minAdvance,
       maxSignable,
       ceiling,
@@ -1127,7 +1921,7 @@ export class BuyerPaymentManager {
       // Nothing to sign at current ceiling; a top-up still extends it for the next round.
       debugWarn(
         `[BuyerPayment] Cannot extend active session for ${sellerPeerId.slice(0, 12)}... ` +
-        `(current=${currentCumulative} maxSignable=${maxSignable} target=${targetCumulative ?? 'n/a'})`,
+        `(current=${currentCumulative} maxSignable=${maxSignable} target=${adjustedTargetCumulative ?? 'n/a'})`,
       );
       return { sessionId: session.sessionId, topUp: extendNeedsTopUp };
     }
@@ -1139,9 +1933,17 @@ export class BuyerPaymentManager {
     // records leave the ledger below, so their usage is signed here, each under
     // its own service, as post-response signing does: nothing signs it later.
     const counted = reopened.counted.map(([id, record]) => [id, record.costUsdc] as const);
-    let usageMeta = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
+    const drained = this._drainDeferredServiceAttribution(
+      this._metadata.get(sellerPeerId),
+      this._deferredServiceAttribution.get(sellerPeerId) ?? [],
+      nextCumulative,
+      this._deferredPendingUsage.get(sellerPeerId) ?? [],
+    );
+    let usageMeta = drained.metadata;
+    const deferredQueue = drained.queue;
     for (const [, { costUsdc, service, usage }] of reopened.counted) {
-      if (usage) usageMeta = this._advanceByResponse(usageMeta, service, usage, costUsdc);
+      if (!usage) continue;
+      usageMeta = this._advanceByResponse(usageMeta, service, usage, costUsdc, nextCumulative, deferredQueue);
     }
     const credit = this._creditWorkers(sellerPeerId, usageMeta, nextCumulative - currentCumulative, counted, nextCumulative);
     const spendingAuth = await this._commitUpdatedSpendingAuth(
@@ -1149,12 +1951,17 @@ export class BuyerPaymentManager {
       sellerPeerId,
       nextCumulative,
       credit.metadata,
-      { due: credit.due, verifiedCost: reopened.verifiedCost },
+      {
+        verifiedCost: reopened.verifiedCost,
+        workerDue: credit.due,
+        deferred: { queue: deferredQueue, pendingUsage: [], priceMismatchExcess: priorPriceMismatchExcess },
+      },
     );
     if (spendingAuth === 'retired') throw writeDropped(sellerPeerId);
     // A SpendingAuth committed while this one was signed already signed past the target.
     if (spendingAuth === 'superseded') return { sessionId: session.sessionId, topUp: extendNeedsTopUp };
     this._metadata.set(sellerPeerId, credit.metadata);
+    this._commitDeferredServiceAttribution(sellerPeerId, deferredQueue, []);
     // Reopening counted these responses toward verified cost, each whole:
     // counting one again later would count it twice. A response recorded
     // while this was signed was not counted, and stays owed.
@@ -1195,12 +2002,36 @@ export class BuyerPaymentManager {
     return this._withSellerLock(sellerPeerId, () => this._buildCloseChannelRequest(sellerPeerId, options));
   }
 
-  private async _buildCloseChannelRequest(
+  /**
+   * Re-sign and send a same-amount `SpendingAuth` for the active channel when
+   * deferred service attribution, pending usage, or worker credit is waiting to
+   * be drained before settlement (for example automatic channel replacement).
+   * Never increases `cumulativeAmount`. Returns true when an updated
+   * authorization was committed and sent.
+   */
+  refreshDeferredAuthForSettlement(
     sellerPeerId: string,
-    { includeAuth = true, maxCumulative }: { includeAuth?: boolean; maxCumulative?: bigint },
-  ): Promise<CloseChannelRequestPayload> {
+    paymentMux: PaymentMux,
+    options: { maxCumulative?: bigint } = {},
+  ): Promise<boolean> {
+    return this._withSellerLock(sellerPeerId, async () => {
+      const signed = await this._signSameAmountMetadataRefresh(sellerPeerId, {
+        ...options,
+        onlyIfDrained: true,
+      });
+      if (!signed) return false;
+      paymentMux.sendSpendingAuth(signed);
+      return true;
+    });
+  }
+
+  private async _signSameAmountMetadataRefresh(
+    sellerPeerId: string,
+    { maxCumulative, onlyIfDrained }: { maxCumulative?: bigint; onlyIfDrained: boolean },
+  ): Promise<SpendingAuthPayload | null> {
     const session = this.getActiveSession(sellerPeerId);
     if (!session) {
+      if (onlyIfDrained) return null;
       throw buyerFault(`[BuyerPayment] No active session for seller ${sellerPeerId.slice(0, 12)}...`, 'buyer-session-state');
     }
 
@@ -1210,13 +2041,27 @@ export class BuyerPaymentManager {
     // everything the seller could claim.
     const capped = maxCumulative != null && signedCumulative > maxCumulative;
     const cumulativeAmount = capped ? maxCumulative : signedCumulative;
-    if (!includeAuth || cumulativeAmount <= 0n) {
-      return { version: 1, channelId: session.sessionId };
+    if (cumulativeAmount <= 0n || (onlyIfDrained && capped)) {
+      return null;
     }
 
-    // Worker credit still owed rides the close from signed headroom: the pool
-    // pays a tail signed at the settled amount from what it holds.
-    const credit = this._creditWorkers(sellerPeerId, this._sanitizeMetadata(this._metadata.get(sellerPeerId)), 0n, [], cumulativeAmount);
+    // Worker credit still owed and any deferred service spend/usage ride at the
+    // same cumulative amount from signed headroom when not capped.
+    const baseMeta = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
+    const drained = capped
+      ? { metadata: baseMeta, queue: [] as DeferredServiceAttributionQueue, drained: 0n, drainedUsage: false }
+      : this._drainDeferredServiceAttribution(
+        baseMeta,
+        this._deferredServiceAttribution.get(sellerPeerId) ?? [],
+        cumulativeAmount,
+        this._deferredPendingUsage.get(sellerPeerId) ?? [],
+      );
+    const credit = this._creditWorkers(sellerPeerId, drained.metadata, 0n, [], cumulativeAmount);
+    const metadataChanged = credit.metadata.workers !== baseMeta.workers || drained.drained > 0n || drained.drainedUsage;
+    if (onlyIfDrained && !metadataChanged) {
+      return null;
+    }
+
     const currentMeta = credit.metadata;
     const metadataHash = computeMetadataHash(currentMeta);
     const metadataMsg: SpendingAuthMessage = {
@@ -1233,30 +2078,70 @@ export class BuyerPaymentManager {
     const encodedMetadata = encodeMetadata(currentMeta);
     // A capped close authorization is below the signed high-water mark; keep
     // the persisted latest authorization consistent with authMax.
-    const live = capped
-      ? this._isLive(session)
+    const verifiedCost = this._verifiedCost.get(sellerPeerId) ?? 0n;
+    const priceMismatchExcess = this._priceMismatchExcess.get(sellerPeerId) ?? 0n;
+    const commitOutcome = capped
+      ? (this._isLive(session) ? 'committed' : 'retired')
       : await this._commitLive({
         ...session,
         authMax: cumulativeAmount.toString(),
+        requestCount: Number(currentMeta.cumulativeRequestCount),
         latestBuyerSig: spendingAuthSig,
         latestSpendingAuthSig: spendingAuthSig,
         latestMetadata: encodedMetadata,
-        workerCreditDue: this._encodeWorkerCredit(sellerPeerId, { due: credit.due, verifiedCost: this._verifiedCost.get(sellerPeerId) ?? 0n }, cumulativeAmount),
+        ...this._checkpointFields(sellerPeerId, cumulativeAmount, {
+          verifiedCost,
+          workerDue: credit.due,
+          deferred: { queue: drained.queue, pendingUsage: [], priceMismatchExcess },
+        }),
         updatedAt: Date.now(),
-      }, currentMeta) === 'committed';
-    if (!live) throw writeDropped(sellerPeerId);
-    if (!capped && credit.metadata.workers !== this._metadata.get(sellerPeerId)?.workers) {
+      }, currentMeta);
+    if (commitOutcome !== 'committed') {
+      if (onlyIfDrained) return null;
+      throw writeDropped(sellerPeerId);
+    }
+    if (!capped && metadataChanged) {
       this._metadata.set(sellerPeerId, currentMeta);
       this._commitWorkerCredit(sellerPeerId, credit.due);
+      this._commitDeferredServiceAttribution(sellerPeerId, drained.queue, []);
     }
 
     return {
-      version: 1,
       channelId: session.sessionId,
       cumulativeAmount: cumulativeAmount.toString(),
       metadataHash,
       metadata: encodedMetadata,
       spendingAuthSig,
+    };
+  }
+
+  private async _buildCloseChannelRequest(
+    sellerPeerId: string,
+    { includeAuth = true, maxCumulative }: { includeAuth?: boolean; maxCumulative?: bigint },
+  ): Promise<CloseChannelRequestPayload> {
+    const session = this.getActiveSession(sellerPeerId);
+    if (!session) {
+      throw buyerFault(`[BuyerPayment] No active session for seller ${sellerPeerId.slice(0, 12)}...`, 'buyer-session-state');
+    }
+
+    if (!includeAuth) {
+      return { version: 1, channelId: session.sessionId };
+    }
+    const signed = await this._signSameAmountMetadataRefresh(sellerPeerId, {
+      maxCumulative,
+      onlyIfDrained: false,
+    });
+    if (!signed) {
+      return { version: 1, channelId: session.sessionId };
+    }
+
+    return {
+      version: 1,
+      channelId: signed.channelId,
+      cumulativeAmount: signed.cumulativeAmount,
+      metadataHash: signed.metadataHash,
+      metadata: signed.metadata,
+      spendingAuthSig: signed.spendingAuthSig,
     };
   }
 
@@ -1571,14 +2456,14 @@ export class BuyerPaymentManager {
     sellerPeerId: string,
     cumulativeAmount: bigint,
     metadata: SpendingAuthMetadata,
-    workerCredit?: WorkerCreditState,
+    checkpoint?: SpendingAuthCheckpoint,
   ): Promise<SpendingAuthPayload | DroppedCommit> {
     const sanitizedMetadata = this._sanitizeMetadata(metadata);
     const spendingAuth = await this._signAndCommitSpendingAuth(
       session,
       cumulativeAmount,
       sanitizedMetadata,
-      workerCredit,
+      checkpoint,
     );
     if (typeof spendingAuth === 'string') return spendingAuth;
 
@@ -1587,14 +2472,47 @@ export class BuyerPaymentManager {
   }
 
   /**
-   * See `_commitLive` for a dropped commit. `workerCredit`, when the signing
-   * step changes it, is stored in the same write as the authorization.
+   * Encode supplied checkpoint sections (`workerDue`, `deferred`) against one
+   * shared `verifiedCost` and `cumulative`. Omitted sections remain absent from
+   * the returned patch, while supplied sections preserve an encoder's `null`
+   * result when clearing persisted state.
+   */
+  private _checkpointFields(
+    peerId: string,
+    cumulative: bigint,
+    checkpoint?: SpendingAuthCheckpoint,
+  ): Pick<StoredChannel, 'workerCreditDue' | 'deferredServiceAttribution'> {
+    return {
+      ...(checkpoint?.workerDue !== undefined
+        ? {
+            workerCreditDue: this._encodeWorkerCredit(
+              peerId,
+              { due: checkpoint.workerDue, verifiedCost: checkpoint.verifiedCost },
+              cumulative,
+            ),
+          }
+        : {}),
+      ...(checkpoint?.deferred !== undefined
+        ? {
+            deferredServiceAttribution: encodeDeferredServiceAttribution(
+              { ...checkpoint.deferred, verifiedCost: checkpoint.verifiedCost },
+              cumulative,
+            ),
+          }
+        : {}),
+    };
+  }
+
+  /**
+   * See `_commitLive` for a dropped commit. `checkpoint`, when supplied, stores
+   * updated worker-credit and/or deferred-attribution state in the same write
+   * as the authorization against one shared `verifiedCost`.
    */
   private async _signAndCommitSpendingAuth(
     channel: StoredChannel,
     cumulativeAmount: bigint,
     metadata: SpendingAuthMetadata,
-    workerCredit?: WorkerCreditState,
+    checkpoint?: SpendingAuthCheckpoint,
   ): Promise<SpendingAuthPayload | DroppedCommit> {
     const sanitizedMetadata = this._sanitizeMetadata(metadata);
     const metadataHash = computeMetadataHash(sanitizedMetadata);
@@ -1611,7 +2529,7 @@ export class BuyerPaymentManager {
       latestBuyerSig: spendingAuthSig,
       latestSpendingAuthSig: spendingAuthSig,
       latestMetadata: encodedMetadata,
-      ...(workerCredit ? { workerCreditDue: this._encodeWorkerCredit(channel.peerId, workerCredit, cumulativeAmount) } : {}),
+      ...this._checkpointFields(channel.peerId, cumulativeAmount, checkpoint),
       updatedAt: Date.now(),
     }, sanitizedMetadata);
     if (outcome !== 'committed') return outcome;
@@ -1654,7 +2572,7 @@ export class BuyerPaymentManager {
     minBudgetPerRequest: bigint,
     reserveAmountOrPricing?: bigint | ServicePricing,
     pricingArg?: ServicePricing,
-    pricingMap?: { defaults: ServicePricing; services: Record<string, ServicePricing> },
+    pricingMap?: SessionPricingMap,
     metadataArg?: PeerMetadata,
   ): Promise<string> {
     const terms = await this._newChannelTerms(sellerPeerId, metadataArg);
@@ -1674,23 +2592,93 @@ export class BuyerPaymentManager {
     }
 
     // Clear confirmation state so we wait for a fresh AuthAck on the new session
-    this._confirmedPeers.delete(sellerPeerId);
+    this.clearLockConfirmation(sellerPeerId);
 
-    // Store full pricing map (defaults + all per-service overrides).
-    // Merge 402-negotiated pricing on top of peer-metadata defaults so
-    // the seller's live rate takes precedence over cached peer metadata.
+    // Store full pricing map (defaults + per-service/provider overrides).
+    // Live 402 token quotes are accepted only when at or below announced rates:
+    // route-scoped quotes bind strictly to that provider + service, and the
+    // unbound defaults merge is clamped to at most the announced defaults.
+    this._liveTokenQuotes.delete(sellerPeerId);
+    const incomingTimestamp = metadataTimestampOf(metadataArg);
+    const installedSnapshot = this._acceptedDiscoverySnapshots.get(sellerPeerId);
+    const installedTimestamp = installedSnapshot?.metadataTimestamp ?? null;
+    const preserveInstalledMetadata = isOlderMetadataTimestamp(incomingTimestamp, installedTimestamp);
+    const effectiveTimestamp = preserveInstalledMetadata ? installedTimestamp : incomingTimestamp;
     if (pricingMap) {
-      const mergedDefaults = pricing
-        ? { ...pricingMap.defaults, ...pricing }
-        : pricingMap.defaults;
-      this._sessionPricing.set(sellerPeerId, { defaults: mergedDefaults, services: pricingMap.services });
+      const installedAnnounced = preserveInstalledMetadata
+        ? installedSnapshot?.pricingMap
+        : undefined;
+      const announcedMap = cloneSessionPricingMap(installedAnnounced ?? pricingMap);
+      const liveQuote = pricingMap.liveQuote;
+      const liveQuoteCeiling = liveQuote
+        ? (preserveInstalledMetadata
+          ? announcedPricingFor(announcedMap, liveQuote.provider, liveQuote.service)
+          : (liveQuote.announcedSnapshot ?? announcedPricingFor(announcedMap, liveQuote.provider, liveQuote.service)))
+        : null;
+      const validLiveQuote = liveQuote
+        && liveQuoteCeiling
+        && isPricingWithinCeiling(liveQuote.pricing, liveQuoteCeiling)
+        && !sameEffectiveServicePricing(liveQuote.pricing, liveQuoteCeiling)
+        ? liveQuote
+        : undefined;
+      const defaults = (!validLiveQuote && pricing)
+        ? clampPricingToCeiling({ ...announcedMap.defaults, ...pricing }, announcedMap.defaults)
+        : announcedMap.defaults;
+      this._sessionPricing.set(sellerPeerId, {
+        ...announcedMap,
+        defaults,
+      });
+      const unitBilledServices = preserveInstalledMetadata && installedSnapshot
+        ? new Set(installedSnapshot.unitBilledServices)
+        : collectUnitBilledServices(pricingMap, metadataArg);
+      const unitModels = preserveInstalledMetadata && installedSnapshot
+        ? cloneAcceptedUnitModels(installedSnapshot.unitModels)
+        : collectAcceptedUnitModels(metadataArg);
+      this._acceptedDiscoverySnapshots.set(sellerPeerId, {
+        pricingMap: cloneSessionPricingMap(announcedMap),
+        unitBilledServices: new Set(unitBilledServices),
+        unitModels,
+        metadataTimestamp: effectiveTimestamp,
+      });
+      if (unitBilledServices.size > 0) {
+        this._sessionUnitBilledServices.set(sellerPeerId, unitBilledServices);
+      } else {
+        this._sessionUnitBilledServices.delete(sellerPeerId);
+      }
+      if (validLiveQuote) {
+        this._liveTokenQuotes.set(sellerPeerId, {
+          ...(validLiveQuote.provider ? { provider: normalizeProvider(validLiveQuote.provider) } : {}),
+          service: validLiveQuote.service,
+          pricing: { ...validLiveQuote.pricing },
+          metadataTimestamp: preserveInstalledMetadata ? effectiveTimestamp : validLiveQuote.metadataTimestamp,
+          announcedSnapshot: liveQuoteCeiling ? { ...liveQuoteCeiling } : null,
+        });
+      }
     } else if (pricing) {
       // Legacy: single pricing, store as defaults
       const existing = this._sessionPricing.get(sellerPeerId);
       this._sessionPricing.set(sellerPeerId, {
-        defaults: pricing,
-        services: existing?.services ?? {},
+        defaults: { ...pricing },
+        services: existing?.services ? cloneServicePricingRecord(existing.services) : {},
+        ...(existing?.providerDefaults ? { providerDefaults: cloneServicePricingRecord(existing.providerDefaults) } : {}),
+        ...(existing?.providerServices ? { providerServices: cloneProviderServices(existing.providerServices) } : {}),
       });
+      this._acceptedDiscoverySnapshots.delete(sellerPeerId);
+      const unitBilledServices = collectUnitBilledServices(undefined, metadataArg);
+      if (unitBilledServices.size > 0) {
+        this._sessionUnitBilledServices.set(sellerPeerId, unitBilledServices);
+      } else {
+        this._sessionUnitBilledServices.delete(sellerPeerId);
+      }
+    } else {
+      const unitBilledServices = preserveInstalledMetadata && installedSnapshot
+        ? new Set(installedSnapshot.unitBilledServices)
+        : collectUnitBilledServices(undefined, metadataArg);
+      if (unitBilledServices.size > 0) {
+        this._sessionUnitBilledServices.set(sellerPeerId, unitBilledServices);
+      } else {
+        this._sessionUnitBilledServices.delete(sellerPeerId);
+      }
     }
 
     const { channelId, salt, deadline } = terms;
@@ -1745,7 +2733,15 @@ export class BuyerPaymentManager {
     metadata: SpendingAuthMetadata,
     overrides: Partial<StoredChannel> = {},
   ): StoredChannel {
-    const now = Date.now();
+    const existingActive = overrides.channelKind === CHANNEL_KIND.ONE_OFF
+      ? null
+      : this.getActiveSession(terms.sellerPeerId);
+    const rawNow = Date.now();
+    // Ensure a replacement channel opened while the prior channel stays ACTIVE
+    // until confirmation always sorts strictly newer in store queries.
+    const now = existingActive && rawNow <= existingActive.createdAt
+      ? existingActive.createdAt + 1
+      : rawNow;
     return {
       sessionId: terms.channelId,
       peerId: terms.sellerPeerId,
@@ -1883,17 +2879,20 @@ export class BuyerPaymentManager {
   // ── Buyer-side cost verification ──────────────────────────────
 
   /**
-   * Estimate tokens and cost from response content without updating state.
+   * Estimate tokens and cost from response content without updating state,
+   * and whether the estimate meets a positive rate even if its cost rounds to
+   * zero. Null when the buyer has no pricing for the seller.
    */
   private _estimateResponseCost(
     sellerPeerId: string,
     inputBytes: Uint8Array,
     outputBytes: Uint8Array,
     service?: string,
-  ): { cost: bigint; inputTokens: number; outputTokens: number } | null {
+  ): { cost: bigint; inputTokens: number; outputTokens: number; priced: boolean } | null {
     const pricing = this.getSessionPricing(sellerPeerId, service);
     if (!pricing) return null;
-    return estimateCostFromBytes(inputBytes, outputBytes, pricing);
+    const estimate = estimateCostFromBytes(inputBytes, outputBytes, pricing);
+    return { ...estimate, priced: hasPricedTokens(estimate.inputTokens, estimate.outputTokens, pricing) };
   }
 
   /**
@@ -2029,7 +3028,12 @@ export class BuyerPaymentManager {
       }
     }
     // A worker request evicted unpaid is never paid: its late answer owes nothing.
-    ledger.set(requestId, this._workerDeliveries.isForgotten(sellerPeerId, requestId) ? { ...delivered, costUsdc: 0n } : { ...delivered });
+    ledger.set(
+      requestId,
+      this._workerDeliveries.isForgotten(sellerPeerId, requestId)
+        ? { ...delivered, costUsdc: 0n, pricedParts: undefined, pricedZero: undefined }
+        : { ...delivered },
+    );
     this._priceFromWorkerUsage(sellerPeerId, requestId);
   }
 
@@ -2081,10 +3085,18 @@ export class BuyerPaymentManager {
    * Sign an updated SpendingAuth after receiving a response.
    *
    * The buyer uses the seller's claimed cost to advance the cumulative amount,
-   * but validates it against the buyer's bytes/4 estimate. If the seller's claim
-   * exceeds the buyer's estimate by more than the configured tolerance, the buyer
-   * caps at tolerance * buyerEstimate. The cumulative is also capped at the
-   * overdraft limit (verifiedCost + maxPerRequestUsdc) and the reserve ceiling.
+   * but validates it against the buyer's own cost of the response: priced from
+   * the token counts passed in, or from a raw byte count when none are. A count
+   * passed as `0n` is a reported count: when the buyer has pricing for the
+   * seller, it prices to zero and never falls back to the byte count. For a
+   * claim without a request ID, when local pricing is available, the cap comes
+   * from `maxAcceptableClaim`: the estimate multiplied by the applicable
+   * tolerance and rounded up, plus its rounding allowance. An estimate that met
+   * a positive rate but rounds to zero (`pricedBeforeRounding`) still allows one
+   * base unit; free or empty usage allows nothing. With a request ID, this
+   * signing path uses the recorded response costs instead.
+   * The cumulative is also capped at the overdraft limit
+   * (verifiedCost + maxPerRequestUsdc) and the reserve ceiling.
    *
    * @param sellerPeerId Seller peer ID.
    * @param responseStats Byte counts from the last response and seller's claimed cost.
@@ -2095,6 +3107,138 @@ export class BuyerPaymentManager {
     responseStats: PerRequestResponseStats,
   ): Promise<PerRequestAuthResult> {
     return this._withSellerLock(sellerPeerId, () => this._signPerRequestAuth(sellerPeerId, responseStats));
+  }
+
+  /**
+   * Estimate tokens and USDC cost for a `signPerRequestAuth` call across its
+   * three pricing branches (hybrid unit+token, reported token counts, or raw
+   * byte fallback), returning only the pricing facts the signer uses.
+   */
+  private _estimatePerRequestUsage(
+    sellerPeerId: string,
+    responseStats: PerRequestResponseStats,
+    requestBilling: BuyerRequestBillingEntry | undefined,
+    workerUsage: WorkerUsage | undefined,
+  ): {
+    tokens: { input: bigint; cached: bigint; output: bigint };
+    costUsdc: bigint;
+    hasLocalPrice: boolean;
+    pricedBeforeRounding: boolean;
+    byteCountFallback: boolean;
+  } {
+    const reportedTokens = {
+      input: responseStats.reportedInputTokens ?? 0n,
+      cached: responseStats.reportedCachedInputTokens ?? 0n,
+      output: responseStats.reportedOutputTokens ?? 0n,
+    };
+    const priceTokens = (pricing: ServicePricing | null | undefined): PricedUsage | null => (
+      pricing
+        ? priceUsageUsdc({
+          inputTokens: reportedTokens.input,
+          cachedInputTokens: reportedTokens.cached,
+          outputTokens: reportedTokens.output,
+        }, pricing)
+        : null
+    );
+    const invalidTokenEstimate = (reason: string) => {
+      debugWarn(`[BuyerPayment] Ignoring invalid/overflowing token pricing (${reason}) in signPerRequestAuth`);
+      return {
+        tokens: reportedTokens,
+        costUsdc: 0n,
+        hasLocalPrice: true,
+        pricedBeforeRounding: false,
+        byteCountFallback: false,
+      };
+    };
+    const unitBillingModel = requestBilling?.unitModel;
+    if (responseStats.unitUsage && unitBillingModel && requestBilling) {
+      // Hybrid image path: token cost is still computed from the token
+      // counts; unit billing only validates non-token unit cost.
+      const pricing = requestBilling.tokenPricing ?? this.getSessionPricing(sellerPeerId, responseStats.service, requestBilling.context.provider);
+      const tokenPrice = priceTokens(pricing);
+      if (tokenPrice && !tokenPrice.valid) {
+        return invalidTokenEstimate(tokenPrice.reason);
+      }
+      const tokenCost = tokenPrice?.costUsdc ?? 0n;
+      const tokenPriced = tokenPrice?.priced ?? false;
+      const { costUsdc: unitCost, priced: unitPriced } = evaluateUnitBillingDetails(
+        unitBillingModel,
+        requestBilling.context,
+        responseStats.unitUsage,
+      );
+      const costUsdc = tokenCost + unitCost;
+      debugLog(
+        `[BuyerPayment] Hybrid billing-estimated cost=${costUsdc} service=${responseStats.service ?? 'unknown'}`,
+      );
+      return {
+        tokens: reportedTokens,
+        costUsdc,
+        hasLocalPrice: true,
+        pricedBeforeRounding: tokenPriced || unitPriced,
+        byteCountFallback: false,
+      };
+    }
+
+    // Prefer reported token counts (from seller headers or buyer's parsed response usage)
+    // over byte-based estimation. Byte estimation inflates tokens due to JSON/SSE overhead.
+    // Any reported count is the count, even when it is zero: when the buyer has
+    // pricing for the seller, explicit zero counts price to zero and never fall
+    // back to the bytes. So does a worker's authenticated usage, and a
+    // seller-claimed cost of 0 is authoritative too. Only a call that omits
+    // every count estimates from bytes.
+    const hasReportedTokens = workerUsage != null
+      || responseStats.reportedInputTokens != null
+      || responseStats.reportedOutputTokens != null
+      || responseStats.reportedCachedInputTokens != null
+      || (responseStats.sellerClaimedCost != null && responseStats.sellerClaimedCost === 0n);
+
+    if (hasReportedTokens) {
+      // Compute cost from reported tokens using service-specific pricing
+      // (a worker's at the request's own pricing, as NeedAuth checks it).
+      const pricing = (workerUsage ? requestBilling?.tokenPricing : undefined)
+        ?? this.getSessionPricing(sellerPeerId, responseStats.service, requestBilling?.context.provider);
+      const localPrice = priceTokens(pricing);
+      if (localPrice && !localPrice.valid) {
+        return invalidTokenEstimate(localPrice.reason);
+      }
+      // Without local pricing (e.g. after buyer restart before session pricing is restored),
+      // use seller's claimed cost for verifiedCost accumulation so _maxSignable can grow.
+      // The seller's claim is still validated against tolerance below (and bounded by the reserve ceiling).
+      const costUsdc = localPrice !== null
+        ? localPrice.costUsdc
+        : (responseStats.sellerClaimedCost != null && responseStats.sellerClaimedCost > 0n
+          ? responseStats.sellerClaimedCost
+          : 0n);
+      debugLog(
+        `[BuyerPayment] Using reported tokens: in=${reportedTokens.input} cached=${reportedTokens.cached} out=${reportedTokens.output} cost=${costUsdc}`,
+      );
+      return {
+        tokens: reportedTokens,
+        costUsdc,
+        hasLocalPrice: localPrice !== null,
+        pricedBeforeRounding: localPrice?.priced ?? false,
+        byteCountFallback: false,
+      };
+    }
+
+    // Fall back to byte-based estimation
+    const estimate = this._estimateResponseCost(sellerPeerId, responseStats.inputBytes, responseStats.outputBytes, responseStats.service);
+    const tokens = {
+      input: estimate ? BigInt(estimate.inputTokens) : 0n,
+      cached: 0n,
+      output: estimate ? BigInt(estimate.outputTokens) : 0n,
+    };
+    const costUsdc = estimate?.cost ?? 0n;
+    debugLog(
+      `[BuyerPayment] Byte-estimated tokens (no reported): in=${tokens.input} out=${tokens.output} cost=${costUsdc}`,
+    );
+    return {
+      tokens,
+      costUsdc,
+      hasLocalPrice: estimate !== null,
+      pricedBeforeRounding: estimate?.priced ?? false,
+      byteCountFallback: true,
+    };
   }
 
   private async _signPerRequestAuth(
@@ -2135,83 +3279,14 @@ export class BuyerPaymentManager {
       );
     }
 
-    // Prefer reported token counts (from seller headers or buyer's parsed response usage)
-    // over byte-based estimation. Byte estimation inflates tokens due to JSON/SSE overhead.
-    // Also treat seller-claimed cost of 0 as authoritative — don't fall back to byte estimation.
-    // A worker's authenticated usage is the count, even when it is zero.
-    const workerUsage = workerDelivery?.usage;
-    const hasReportedTokens = workerUsage != null || (responseStats.reportedInputTokens != null && responseStats.reportedInputTokens > 0n) ||
-      (responseStats.reportedOutputTokens != null && responseStats.reportedOutputTokens > 0n) ||
-      (responseStats.sellerClaimedCost != null && responseStats.sellerClaimedCost === 0n);
-
-    let estimatedInputTokens: bigint;
-    let estimatedOutputTokens: bigint;
-    let estimatedCachedInputTokens = 0n;
-    let byteEstimatedTokens = false;
-    let buyerEstimatedRequestCost: bigint;
-
     const requestBilling = responseStats.requestId != null
       ? this.getRequestBilling(responseStats.requestId)
       : undefined;
-
-    const unitBillingModel = requestBilling?.unitModel;
-    if (responseStats.unitUsage && unitBillingModel && requestBilling) {
-      // Hybrid image path: token cost is still computed from the token
-      // counts; unit billing only validates non-token unit cost.
-      estimatedInputTokens = responseStats.reportedInputTokens ?? 0n;
-      estimatedCachedInputTokens = responseStats.reportedCachedInputTokens ?? 0n;
-      estimatedOutputTokens = responseStats.reportedOutputTokens ?? 0n;
-      const freshInputTokens = estimatedCachedInputTokens > 0n
-        ? BigInt(Math.max(0, Number(estimatedInputTokens) - Number(estimatedCachedInputTokens)))
-        : estimatedInputTokens;
-      const pricing = requestBilling.tokenPricing ?? this.getSessionPricing(sellerPeerId, responseStats.service);
-      const tokenCost = pricing
-        ? computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(estimatedCachedInputTokens))
-        : 0n;
-      const unitCost = validateUnitNormalizedCost(unitBillingModel, requestBilling.context, responseStats.unitUsage);
-      buyerEstimatedRequestCost = tokenCost + unitCost;
-      debugLog(
-        `[BuyerPayment] Hybrid billing-estimated cost=${buyerEstimatedRequestCost} service=${responseStats.service ?? 'unknown'}`,
-      );
-    } else if (hasReportedTokens) {
-      estimatedInputTokens = responseStats.reportedInputTokens ?? 0n;
-      estimatedOutputTokens = responseStats.reportedOutputTokens ?? 0n;
-      const cachedInputTokens = responseStats.reportedCachedInputTokens ?? 0n;
-      estimatedCachedInputTokens = cachedInputTokens;
-      // For cost estimation, reportedInputTokens is normalized to total logical
-      // input tokens (fresh + cached), so split fresh by subtracting cached.
-      const freshInputTokens = cachedInputTokens > 0n
-        ? BigInt(Math.max(0, Number(estimatedInputTokens) - Number(cachedInputTokens)))
-        : estimatedInputTokens;
-      // Compute cost from reported tokens using service-specific pricing
-      // (a worker's at the request's own pricing, as NeedAuth checks it).
-      const pricing = (workerUsage ? requestBilling?.tokenPricing : undefined)
-        ?? this.getSessionPricing(sellerPeerId, responseStats.service);
-      if (pricing) {
-        const cost = computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(cachedInputTokens));
-        buyerEstimatedRequestCost = cost;
-      } else if (responseStats.sellerClaimedCost != null && responseStats.sellerClaimedCost > 0n) {
-        // No local pricing available (e.g. after buyer restart before session pricing is restored).
-        // Use seller's claimed cost for verifiedCost accumulation so _maxSignable can grow.
-        // The seller's claim is still validated against tolerance below.
-        buyerEstimatedRequestCost = responseStats.sellerClaimedCost;
-      } else {
-        buyerEstimatedRequestCost = 0n;
-      }
-      debugLog(
-        `[BuyerPayment] Using reported tokens: in=${estimatedInputTokens} cached=${cachedInputTokens} out=${estimatedOutputTokens} cost=${buyerEstimatedRequestCost}`,
-      );
-    } else {
-      // Fall back to byte-based estimation
-      byteEstimatedTokens = true;
-      const estimate = this._estimateResponseCost(sellerPeerId, responseStats.inputBytes, responseStats.outputBytes, responseStats.service);
-      estimatedInputTokens = estimate ? BigInt(estimate.inputTokens) : 0n;
-      estimatedOutputTokens = estimate ? BigInt(estimate.outputTokens) : 0n;
-      buyerEstimatedRequestCost = estimate ? estimate.cost : 0n;
-      debugLog(
-        `[BuyerPayment] Byte-estimated tokens (no reported): in=${estimatedInputTokens} out=${estimatedOutputTokens} cost=${buyerEstimatedRequestCost}`,
-      );
-    }
+    const estimate = this._estimatePerRequestUsage(sellerPeerId, responseStats, requestBilling, workerDelivery?.usage);
+    let estimatedInputTokens = estimate.tokens.input;
+    let estimatedCachedInputTokens = estimate.tokens.cached;
+    let estimatedOutputTokens = estimate.tokens.output;
+    const buyerEstimatedRequestCost = estimate.costUsdc;
 
     // Image attribution (metadata/stats only — never cost). The count is the
     // buyer's own observation of the delivered response, so it survives a
@@ -2221,7 +3296,7 @@ export class BuyerPaymentManager {
     const estimatedVideoSeconds = countUnits(responseStats.unitUsage, 'video_seconds');
     const estimatedInputCharacters = countUnits(responseStats.unitUsage, 'input_characters');
     if (estimatedOutputImages > 0n) {
-      if (byteEstimatedTokens) {
+      if (estimate.byteCountFallback) {
         // Byte estimates of an image response are base64 noise, not tokens.
         estimatedOutputTokens = 0n;
         estimatedInputTokens = 0n;
@@ -2234,28 +3309,22 @@ export class BuyerPaymentManager {
     }
 
     // Determine the accepted cost for this request:
-    // When the seller reports a cost within tolerance, accept the seller's claim so the
-    // buyer doesn't underpay due to minor parsing differences. Only cap when the seller's
-    // claim exceeds the tolerance threshold.
-    let acceptedCost: bigint;
-    if (responseStats.sellerClaimedCost != null && responseStats.sellerClaimedCost > 0n) {
-      if (buyerEstimatedRequestCost > 0n) {
-        const maxAcceptable = BigInt(Math.ceil(Number(buyerEstimatedRequestCost) * this._costToleranceFor(requestBilling)));
-        if (responseStats.sellerClaimedCost > maxAcceptable) {
-          debugWarn(
-            `[BuyerPayment] Seller claimed ${responseStats.sellerClaimedCost} exceeds ${this._costTolerance}x buyer estimate ${buyerEstimatedRequestCost} — capping at ${maxAcceptable}`,
-          );
-          acceptedCost = maxAcceptable;
-        } else {
-          // Seller's claim is within tolerance — accept it as-is
-          acceptedCost = responseStats.sellerClaimedCost;
-        }
-      } else {
-        // No buyer estimate available — accept seller's claim
-        acceptedCost = responseStats.sellerClaimedCost;
+    // A claim within rounding (and the tolerance) of the buyer's own estimate is
+    // accepted as it is, so the buyer never underpays by a rounding difference.
+    // Only a claim above that is capped.
+    const claim = responseStats.sellerClaimedCost ?? 0n;
+    let acceptedCost = claim > 0n ? claim : buyerEstimatedRequestCost;
+    if (claim > 0n && (estimate.hasLocalPrice || estimate.costUsdc > 0n)) {
+      const tolerance = this._costToleranceFor(requestBilling, estimate.byteCountFallback);
+      const maxAcceptable = maxAcceptableClaim(buyerEstimatedRequestCost, tolerance, {
+        pricedBeforeRounding: estimate.pricedBeforeRounding,
+      });
+      if (claim > maxAcceptable) {
+        debugWarn(
+          `[BuyerPayment] Seller claimed ${claim} exceeds ${tolerance}x buyer estimate ${buyerEstimatedRequestCost} (max ${maxAcceptable}) — capping at ${maxAcceptable}`,
+        );
+        acceptedCost = maxAcceptable;
       }
-    } else {
-      acceptedCost = buyerEstimatedRequestCost;
     }
     // If cost is 0, the cumulative amount stays the same — no spending auth needed
     // but we still sign one to keep the seller's session alive.
@@ -2289,15 +3358,33 @@ export class BuyerPaymentManager {
     if (newAmount < prevAmount) newAmount = prevAmount;
     const signedDelta = newAmount - prevAmount;
 
-    // Update cumulative metadata, deduplicating usage for a response NeedAuth already counted.
+    // Update cumulative metadata, draining older deferred service attribution
+    // first (FIFO) and deduplicating usage for a response NeedAuth already counted.
     // Each other response counted here goes to its own service, with its own usage.
-    let otherMeta = this._metadata.get(sellerPeerId);
+    const drained = this._drainDeferredServiceAttribution(
+      this._metadata.get(sellerPeerId),
+      this._deferredServiceAttribution.get(sellerPeerId) ?? [],
+      newAmount,
+      this._deferredPendingUsage.get(sellerPeerId) ?? [],
+    );
+    let otherMeta = drained.metadata;
+    let deferredQueue = drained.queue;
     let othersAmount = 0n;
     for (const [requestId, { costUsdc, service, usage }] of counted) {
       if (requestId === responseStats.requestId || !usage) continue;
-      otherMeta = this._advanceByResponse(otherMeta, service, usage, costUsdc);
+      otherMeta = this._advanceByResponse(otherMeta, service, usage, costUsdc, newAmount, deferredQueue);
       othersAmount += costUsdc;
     }
+    const remainingDelta = signedDelta > drained.drained ? signedDelta - drained.drained : 0n;
+    const totalDesired = remainingDelta > acceptedCost ? remainingDelta : acceptedCost;
+    const thisRequestDesired = totalDesired > othersAmount ? totalDesired - othersAmount : 0n;
+    const thisRequestAmount = this._capAndDeferServiceAmount(
+      otherMeta,
+      responseStats.service,
+      newAmount,
+      thisRequestDesired,
+      alreadyCounted ? undefined : deferredQueue,
+    );
     const usageMeta = this._advanceUsageMetadata(
       otherMeta,
       responseStats.service,
@@ -2314,16 +3401,23 @@ export class BuyerPaymentManager {
           inputCharacters: estimatedInputCharacters,
         }, { deliveredResponse: true, alreadyCounted }),
         // Any remainder of a NeedAuth-counted request is still this service's amount,
-        // as is a cost counted here that a seller prompt had already signed for.
-        amount: (signedDelta > acceptedCost ? signedDelta : acceptedCost) - othersAmount,
+        // as is a cost counted here that a seller prompt had already signed for,
+        // bounded by unattributed signed spend so service totals never exceed newAmount.
+        amount: thisRequestAmount,
       },
     );
     // The verified worker answers counted here are credited to their workers,
     // from headroom already signed too (see _amountWithWorkerCredit).
     const countedCosts = counted.map(([requestId, record]) => [requestId, record.costUsdc] as const);
     const credit = this._creditWorkers(sellerPeerId, usageMeta, signedDelta, countedCosts, newAmount);
-    newAmount = this._amountWithWorkerCredit(sellerPeerId, prevAmount, newAmount, credit.metadata !== usageMeta);
-    const newMeta = credit.metadata;
+    const finalAmount = this._amountWithWorkerCredit(sellerPeerId, prevAmount, newAmount, credit.metadata !== usageMeta);
+    let newMeta = credit.metadata;
+    if (finalAmount > newAmount && deferredQueue.length > 0) {
+      const extra = this._drainDeferredServiceAttribution(newMeta, deferredQueue, finalAmount);
+      newMeta = extra.metadata;
+      deferredQueue = extra.queue;
+    }
+    newAmount = finalAmount;
     debugLog(
       `[BuyerPayment] signPerRequestAuth #${newMeta.cumulativeRequestCount}: ` +
       `thisReq in=${estimatedInputTokens} out=${estimatedOutputTokens} | ` +
@@ -2352,7 +3446,15 @@ export class BuyerPaymentManager {
       latestBuyerSig: spendingAuthSig,
       latestSpendingAuthSig: spendingAuthSig,
       latestMetadata: encodedMetadata,
-      workerCreditDue: this._encodeWorkerCredit(sellerPeerId, { due: credit.due, verifiedCost: nextVerifiedCost }, newAmount),
+      ...this._checkpointFields(sellerPeerId, newAmount, {
+        verifiedCost: nextVerifiedCost,
+        workerDue: credit.due,
+        deferred: {
+          queue: deferredQueue,
+          pendingUsage: [],
+          priceMismatchExcess: this._priceMismatchExcess.get(sellerPeerId) ?? 0n,
+        },
+      }),
       updatedAt: Date.now(),
     }, newMeta);
     if (outcome !== 'committed') throw writeDropped(sellerPeerId);
@@ -2360,6 +3462,7 @@ export class BuyerPaymentManager {
     this._cumulativeAmount.set(sellerPeerId, newAmount);
     this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
     this._metadata.set(sellerPeerId, newMeta);
+    this._commitDeferredServiceAttribution(sellerPeerId, deferredQueue, []);
     // Counted: no later NeedAuth may claim a cost for them.
     for (const [requestId] of counted) ledger!.delete(requestId);
     this._commitWorkerCredit(sellerPeerId, credit.due, countedCosts);
@@ -2413,6 +3516,283 @@ export class BuyerPaymentManager {
   }
 
   /**
+   * Check a NeedAuth's claimed total for a reply that carries a unit usage
+   * report: its token part at the buyer's prices for the request, and its unit
+   * part against the request's unit model and what the buyer observed of the
+   * delivery. Throws when the claim is malformed, unverifiable, fails usage
+   * evidence validation, has an invalid/overflowing tolerance, or is a video
+   * claim above its advertised price. For non-video session-channel unit/hybrid
+   * claims whose usage evidence is valid but priced above the buyer's snapshot,
+   * returns `priceCappedCost` set to the buyer's price plus rounding so the
+   * caller authorizes at most that cap without refusing the frame or spending
+   * the overdraft window on the price excess.
+   */
+  private _validateHybridNeedAuthClaim(
+    report: UnitBillingUsageReportV1,
+    sellerTotalCost: bigint,
+    counts: NeedAuthTokenCounts,
+    requestBilling: BuyerRequestBillingEntry | undefined,
+    pricing: ServicePricing | null | undefined,
+    tolerance: number,
+  ): {
+    claimedCost: bigint;
+    priceCappedCost?: bigint;
+    buyerPricedCost?: bigint;
+    unitUsage?: UnitBillingUsage;
+  } {
+    if (sellerTotalCost < 0n) {
+      throw new Error(`Seller unit billing cost ${sellerTotalCost} must not be negative`);
+    }
+    const { costUsdc: tokenEstimate, priced: tokenPriced } = priceNeedAuthTokens(counts, pricing);
+    const maxTokenAcceptable = tokenPriced
+      ? maxAcceptableClaim(tokenEstimate, tolerance, { pricedBeforeRounding: true })
+      : 0n;
+    if ((tokenEstimate > 0n || tokenPriced) && maxTokenAcceptable <= 0n && sellerTotalCost > 0n) {
+      throw new Error(`Invalid cost tolerance ${tolerance} for token billing portion`);
+    }
+    const unitBillingModel = requestBilling?.unitModel;
+    let acceptedUnitCost = 0n;
+    let unitUsage: UnitBillingUsage | undefined;
+    let priceCappedCost: bigint | undefined;
+    let buyerPricedCost: bigint | undefined;
+    if (!requestBilling || !unitBillingModel) {
+      if (sellerTotalCost > 0n) {
+        throw new Error(
+          "Positive unit billing cost is unverifiable without a unit billing model",
+        );
+      }
+      debugLog(`[BuyerPayment] NeedAuth zero unit billing accepted without unit model`);
+    } else {
+      // The seller's NeedAuth can legitimately race ahead of the buyer's own
+      // response processing (different muxes). _signForNeedAuth waits at its
+      // top for the response path to record what was actually delivered; a
+      // seller claiming delivery that never happens is rejected here.
+      const observedUnitUsage = requestBilling.observedUnitUsage;
+      // The seller rounds token and unit costs independently before adding
+      // them, so the token part can legitimately take up to maxTokenAcceptable.
+      // The unit validator checks max(sellerTotalCost - maxTokenAcceptable, 0),
+      // so a validated total cannot exceed the token cap plus the unit cap.
+      const claimedUnitCost = sellerTotalCost > maxTokenAcceptable
+        ? sellerTotalCost - maxTokenAcceptable
+        : 0n;
+      const verifiedUnits = verifyUnitBillingUsage(
+        unitBillingModel,
+        requestBilling.context,
+        report,
+        claimedUnitCost,
+        tolerance,
+        observedUnitUsage,
+      );
+      if (verifiedUnits.priceExceeded) {
+        // Video claims keep strict refusal at their exact advertised price.
+        if (requestBilling.requestFacts?.kind === 'video') {
+          throw new Error(
+            verifiedUnits.costUsdc <= 0n && !verifiedUnits.priced
+              ? 'Positive unit billing cost recomputed to zero'
+              : `Seller unit billing cost ${claimedUnitCost} exceeds buyer estimate ${verifiedUnits.costUsdc}`,
+          );
+        }
+        priceCappedCost = maxTokenAcceptable + verifiedUnits.maxAcceptable;
+        buyerPricedCost = tokenEstimate + verifiedUnits.costUsdc;
+      }
+      acceptedUnitCost = verifiedUnits.costUsdc;
+      unitUsage = verifiedUnits.usage;
+    }
+
+    debugLog(
+      `[BuyerPayment] NeedAuth hybrid billing: token=${tokenEstimate} unit=${acceptedUnitCost} sellerTotal=${sellerTotalCost}` +
+      (priceCappedCost !== undefined ? ` — capped at ${priceCappedCost}` : ' — validated'),
+    );
+    return {
+      claimedCost: sellerTotalCost,
+      ...(priceCappedCost !== undefined ? { priceCappedCost, buyerPricedCost } : {}),
+      ...(unitUsage ? { unitUsage } : {}),
+    };
+  }
+
+  /**
+   * Parse and validate a NeedAuth claim against the buyer's pricing, unit model,
+   * and delivered-response record. Returns `null` when the frame must be refused.
+   * When the seller's own reported usage prices below its claim at the buyer's
+   * prices (`priceCappedCost` set), callers cap both verified cost and the
+   * signing target at `priceCappedCost` rather than drawing on the overdraft
+   * window. When the seller's reported tokens themselves exceed the buyer's
+   * delivered record (`priceCappedCost` absent, `verifiedCostDelta` capped at
+   * `verifiableCost`), only verified cost is capped and any excess remains
+   * bounded by the channel's overdraft window.
+   */
+  private _validateNeedAuthClaim(
+    sellerPeerId: string,
+    payload: NeedAuthPayload,
+    parsedLastRequestCost: bigint | undefined,
+    record: DeliveredResponse | undefined,
+    requestBilling: BuyerRequestBillingEntry | undefined,
+    buyerService: string | undefined,
+    readTokens: () => ParsedNeedAuthTokensResult = () => parseValidatedNeedAuthTokens(payload),
+  ): {
+    claimedCost: bigint;
+    verifiedCostDelta: bigint;
+    priceCappedCost?: bigint;
+    tokens: NeedAuthTokenCounts;
+    unitUsage?: UnitBillingUsage;
+  } | null {
+    const parsedTokens = readTokens();
+    if (!parsedTokens.ok) {
+      debugWarn(`[BuyerPayment] NeedAuth rejected: ${parsedTokens.reason}`);
+      return null;
+    }
+    const { tokens } = parsedTokens;
+
+    const unitBillingModel = requestBilling?.unitModel;
+    const buyerBillingContext = requestBilling?.context;
+    const tolerance = this._costToleranceFor(requestBilling);
+
+    let unitUsage: UnitBillingUsage | undefined;
+    let verifiedCostDelta = 0n;
+    let claimedCost = 0n;
+    let priceCappedCost: bigint | undefined;
+    let pricedReason: string | null = null;
+
+    if (payload.billingUsage) {
+      // Image/speech billingUsage is surcharge evidence only. Token cost is
+      // still recomputed from the token fields and service pricing.
+      try {
+        const validated = this._validateHybridNeedAuthClaim(
+          payload.billingUsage,
+          parsedLastRequestCost ?? 0n,
+          tokens,
+          requestBilling,
+          requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService, buyerBillingContext?.provider),
+          tolerance,
+        );
+        claimedCost = validated.claimedCost;
+        priceCappedCost = validated.priceCappedCost;
+        verifiedCostDelta = validated.priceCappedCost ?? validated.claimedCost;
+        unitUsage = validated.unitUsage;
+        if (validated.priceCappedCost !== undefined) {
+          pricedReason = `; its usage prices to ${validated.buyerPricedCost} at the buyer's prices for the request`;
+        }
+      } catch (err) {
+        debugWarn(`[BuyerPayment] NeedAuth billingUsage rejected: ${err instanceof Error ? err.message : err}`);
+        return null;
+      }
+    } else if (payload.lastRequestCost) {
+      const sellerCost = parsedLastRequestCost ?? 0n;
+      if (sellerCost > 0n && unitBillingModel && isUnitBilledProtocol(buyerBillingContext?.serviceApiProtocol)) {
+        debugWarn(
+          `[BuyerPayment] NeedAuth rejected: positive unit cost omitted verifiable billingUsage`,
+        );
+        return null;
+      }
+      let countedCost = sellerCost;
+      claimedCost = sellerCost;
+      const hasReportedTokenCounts = payload.inputTokens != null
+        || payload.cachedInputTokens != null
+        || payload.freshInputTokens != null
+        || payload.outputTokens != null;
+      const isCompletedPricedRecord = record !== undefined
+        && !record.cutOff
+        && (
+          record.costUsdc > 0n
+          || reconciledPricedParts(record) !== undefined
+          || record.pricedZero === true
+        );
+      // Use the buyer's own knowledge of which service it requested, not the seller's claim.
+      // A malicious seller could set service to a more expensive model to inflate the ceiling.
+      const pricing = requestBilling?.tokenPricing
+        ?? this.getSessionPricing(sellerPeerId, buyerService, buyerBillingContext?.provider);
+      if (pricing && sellerCost > 0n) {
+        // Prefer seller-supplied freshInputTokens to avoid OpenAI-vs-Anthropic
+        // cached-semantics ambiguity (OpenAI: prompt_tokens includes cached;
+        // Anthropic: input_tokens excludes cached). Fall back to OpenAI-style
+        // subtraction via priceUsageUsdc for older sellers that don't emit the field.
+        let tokenPricedUsage: { costUsdc: bigint; priced: boolean };
+        try {
+          tokenPricedUsage = priceNeedAuthTokens(tokens, pricing);
+        } catch (err) {
+          debugWarn(`[BuyerPayment] NeedAuth rejected: invalid or overflowing token pricing: ${err instanceof Error ? err.message : err}`);
+          return null;
+        }
+        const { costUsdc: buyerEstimate, priced: tokenPriced } = tokenPricedUsage;
+        // Tokens that meet a positive rate but round to zero on the buyer keep
+        // one base unit of rounding.
+        const maxAcceptable = maxAcceptableClaim(buyerEstimate, tolerance, { pricedBeforeRounding: tokenPriced });
+        if (buyerEstimate <= 0n && !tokenPriced && sellerCost > 0n && isUnitBilledProtocol(buyerBillingContext?.serviceApiProtocol)) {
+          debugWarn(
+            `[BuyerPayment] NeedAuth rejected: positive unit cost recomputed to zero`,
+          );
+          return null;
+        }
+        if (hasReportedTokenCounts && sellerCost > maxAcceptable) {
+          // Pure price mismatch: seller's own reported tokens price below its
+          // claim at the buyer's prices for the request (including zero-priced
+          // usage such as cached-only tokens with cachedInputUsdPerMillion: 0).
+          // Cap verified cost, service attribution, and this channel's signing
+          // target at maxAcceptable without drawing on overdraft for the
+          // stripped excess; a seller insisting on the higher price triggers
+          // 402 channel replacement.
+          priceCappedCost = maxAcceptable;
+          pricedReason = `; its tokens price to ${buyerEstimate} at the buyer's prices for the request`;
+          countedCost = maxAcceptable;
+        } else {
+          debugLog(
+            `[BuyerPayment] NeedAuth: seller cost=${sellerCost} buyer estimate=${buyerEstimate} (in=${tokens.inputTokens} cached=${tokens.cachedInputTokens} out=${tokens.outputTokens}) — validated`,
+          );
+        }
+      } else {
+        debugLog(
+          `[BuyerPayment] NeedAuth: seller cost=${sellerCost} (no local pricing, accepting)`,
+        );
+      }
+
+      // Cost-only claim (all optional token counts omitted) on a completed,
+      // buyer-priced ledger record: cap BOTH verified cost and signing target at
+      // the delivered-response ceiling so any excess is stripped rather than
+      // funded from overdraft. Cut-off and unknown records keep today's path.
+      if (!hasReportedTokenCounts && sellerCost > 0n && isCompletedPricedRecord) {
+        const deliveredCeiling = maxClaimForDeliveredResponse(record, tolerance);
+        if (sellerCost > deliveredCeiling) {
+          priceCappedCost = deliveredCeiling;
+          pricedReason = `; cost-only claim exceeds the delivered-response ceiling of ${deliveredCeiling}`;
+          countedCost = deliveredCeiling;
+        }
+      }
+
+      verifiedCostDelta = countedCost;
+    }
+
+    // The most of the claim that counts as verified: the buyer's own cost of
+    // the response, plus rounding (one rounding allowance per priced token or
+    // unit part, even one the buyer rounds to zero). That holds for a reply
+    // billed without a unit model that carried no token usage too: the buyer
+    // priced it by the estimate a current seller bills by, from the same
+    // bytes. When the seller's reported tokens themselves exceed the delivered
+    // response (e.g. an agent's internal tool turns or a different estimator)
+    // while its claim matches those tokens at agreed prices, verified cost is
+    // capped here and any excess stays bounded by the overdraft window.
+    const verifiableCost = maxClaimForDeliveredResponse(record, tolerance);
+    const recordCapped = verifiedCostDelta > verifiableCost;
+    if (recordCapped) {
+      verifiedCostDelta = verifiableCost;
+    }
+    if (recordCapped || pricedReason !== null) {
+      debugWarn(
+        `[BuyerPayment] NeedAuth from ${sellerPeerId.slice(0, 12)}... claims ${claimedCost} for request ${payload.requestId ?? '(none)'}` +
+        (pricedReason ?? '') +
+        `; the buyer's own cost for it is ${record?.costUsdc ?? 0n}: counting ${verifiedCostDelta}`,
+      );
+    }
+
+    return {
+      claimedCost,
+      verifiedCostDelta,
+      ...(priceCappedCost !== undefined ? { priceCappedCost } : {}),
+      tokens,
+      ...(unitUsage ? { unitUsage } : {}),
+    };
+  }
+
+  /**
    * Validates a NeedAuth and signs the next cumulative authorization. Runs
    * under the seller lock, so it reads the latest signed amount and verified
    * cost. Returns whether a reserve top-up should follow.
@@ -2454,7 +3834,12 @@ export class BuyerPaymentManager {
       debugWarn(`[BuyerPayment] NeedAuth for unknown channel ${payload.channelId.slice(0, 18)}... — ignoring`);
       return false;
     }
-    if (payload.currentAcceptedCumulative != null) this._recordSellerAccepted(sellerPeerId, session.sessionId, BigInt(payload.currentAcceptedCumulative));
+    const sellerAcceptedCumulative = payload.currentAcceptedCumulative != null
+      ? BigInt(payload.currentAcceptedCumulative)
+      : null;
+    if (sellerAcceptedCumulative !== null) {
+      this._recordSellerAccepted(sellerPeerId, session.sessionId, sellerAcceptedCumulative);
+    }
 
     if (this.isRequestCovered(sellerPeerId, payload.requestId)) {
       debugWarn(
@@ -2466,7 +3851,6 @@ export class BuyerPaymentManager {
     const requestBilling = payload.requestId ? this.getRequestBilling(payload.requestId) : undefined;
     const buyerService = requestBilling?.context.service
       ?? this._requestService.get(payload.requestId);
-    const buyerBillingContext = requestBilling?.context;
     if (reportsDelivery && this._workerDeliveries.isForgotten(sellerPeerId, payload.requestId)) {
       debugWarn(`[BuyerPayment] Refusing NeedAuth from ${sellerPeerId.slice(0, 12)}... for colony-pool request ${payload.requestId}: its delivery was never verified`);
       return false;
@@ -2479,9 +3863,11 @@ export class BuyerPaymentManager {
       debugWarn(`[BuyerPayment] Refusing NeedAuth from colony-pool seller ${sellerPeerId.slice(0, 12)}... for request ${payload.requestId ?? '(none)'} it was never sent`);
       return false;
     }
+    let parsedNeedAuthTokens: ParsedNeedAuthTokensResult | undefined;
+    const readTokens = (): ParsedNeedAuthTokensResult => parsedNeedAuthTokens ??= parseValidatedNeedAuthTokens(payload);
     if (workerDelivery) {
-      const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
-      const problem = workerDeliveryProblem(workerDelivery, payload, pricing, Boolean(requestBilling?.unitModel));
+      const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService, requestBilling?.context.provider);
+      const problem = workerDeliveryProblem(workerDelivery, payload, pricing, Boolean(requestBilling?.unitModel), readTokens);
       if (problem) {
         debugWarn(`[BuyerPayment] Refusing NeedAuth from ${sellerPeerId.slice(0, 12)}... for request ${payload.requestId}: ${problem}`);
         return false;
@@ -2499,22 +3885,69 @@ export class BuyerPaymentManager {
     const ledger = this._requestLedgers.get(sellerPeerId);
     let record = payload.lastRequestCost != null && payload.requestId ? ledger?.get(payload.requestId) : undefined;
     if (record?.costCounted) record = undefined;
-    if (hasPositiveCost(payload.lastRequestCost) && !record) {
+    let parsedLastRequestCost: bigint | undefined;
+    if (payload.lastRequestCost != null) {
+      try {
+        parsedLastRequestCost = BigInt(payload.lastRequestCost);
+      } catch {
+        debugWarn(`[BuyerPayment] NeedAuth rejected: invalid lastRequestCost`);
+        return false;
+      }
+      if (parsedLastRequestCost < 0n) {
+        debugWarn(`[BuyerPayment] NeedAuth rejected: negative lastRequestCost ${parsedLastRequestCost}`);
+        return false;
+      }
+    }
+    const sellerPositive = (parsedLastRequestCost ?? 0n) > 0n;
+    if (sellerPositive && !record) {
       debugWarn(
         `[BuyerPayment] Refusing NeedAuth from ${sellerPeerId.slice(0, 12)}... claiming a cost for request ` +
         `${payload.requestId ?? '(none)'}: nothing is owed for it`,
       );
       return false;
     }
-    if (record && hasPositiveCost(payload.lastRequestCost) !== record.costUsdc > 0n) {
+    // Backstop for unit-billed protocols: never convert a positive NeedAuth on
+    // a unit-billed protocol (or with unit billingUsage) into a generic prompt
+    // drawing on overdraft when the buyer holds no matching unit billing entry.
+    // When the request or delivered record already names a protocol, trust it
+    // directly rather than matching by service name across protocols.
+    const knownProtocol = requestBilling?.context.serviceApiProtocol ?? record?.serviceApiProtocol;
+    const unitBilledSessionService = knownProtocol !== undefined
+      ? isUnitBilledProtocol(knownProtocol)
+      : this._isSessionUnitBilledService(sellerPeerId, buyerService ?? record?.service);
+    if (sellerPositive && (
+      (payload.billingUsage != null && !requestBilling?.unitModel)
+      || (!requestBilling && unitBilledSessionService)
+    )) {
+      debugWarn(
+        `[BuyerPayment] Refusing positive NeedAuth from ${sellerPeerId.slice(0, 12)}... for unit-billed request ` +
+        `${payload.requestId ?? '(none)'}: missing buyer unit billing entry`,
+      );
+      return false;
+    }
+    // A response whose priced parts all round to zero on the buyer still
+    // allows one base unit per priced part, so a positive claim for it is not
+    // a mismatch: the checks below judge it. A completed response whose valid
+    // usage priced to 0n at the captured rates (`pricedZero: true`, e.g.
+    // cached-only tokens with explicit cachedInputUsdPerMillion: 0) is also
+    // judged as a normal response claim so any positive repricing claim is
+    // stripped into _priceMismatchExcess rather than signed from overdraft.
+    // A zero claim for either is retired below.
+    const buyerHasJudgableDelivery = record !== undefined && (
+      record.costUsdc > 0n
+      || (record.costUsdc === 0n && reconciledPricedParts(record) !== undefined)
+      || (record.costUsdc === 0n && record.pricedZero === true && !record.cutOff)
+    );
+    if (record && (sellerPositive ? !buyerHasJudgableDelivery : record.costUsdc > 0n)) {
       // One side puts a cost on the request and the other none: the buyer cut
       // the attempt off with nothing it can price, or the frame is for an
       // earlier attempt (a retry keeps the request ID). Nothing counts as
       // verified and the record stays: the frame is answered as a prompt,
       // signed only while it fits the overdraft window.
       payload = { ...payload, lastRequestCost: undefined, billingUsage: undefined };
+      parsedLastRequestCost = undefined;
       record = undefined;
-    } else if (record?.costUsdc === 0n) {
+    } else if (record?.costUsdc === 0n && !sellerPositive) {
       // Both sides put no cost on it: nothing is owed for it, and a worker
       // answer priced at zero is done (it holds no worker slot).
       ledger!.delete(payload.requestId!);
@@ -2522,18 +3955,29 @@ export class BuyerPaymentManager {
       record = undefined;
     }
 
-    // A verified worker answer whose cost the buyer already signed ahead of
-    // (headroom from a seller prompt or a top-up): nothing new to sign, but it
-    // is counted below and its worker credited from that headroom.
-    const coveredByHeadroom = requiredCumulativeAmount <= currentCumulative && record !== undefined && workerDelivery !== undefined;
+    // A catch-up prompt (no response cost/usage) for what is already signed but
+    // not accepted (lost on the wire, or the seller restarted) resends the
+    // current authorization unchanged. Post-response NeedAuths are not resent
+    // this way: their authorization is usually still in flight.
+    const shouldResendCurrentAuth = payload.lastRequestCost == null
+      && payload.billingUsage == null
+      && sellerAcceptedCumulative !== null
+      && sellerAcceptedCumulative < currentCumulative;
+
+    // A fresh claim with an open, uncounted delivery record whose raw cumulative
+    // target is already covered by signed headroom: nothing new to sign, but it
+    // must still be validated and accounted once (verifiedCost, priceMismatchExcess,
+    // deferred service attribution, and any worker credit) so skipped price
+    // mismatches cannot leak into later cumulative authorizations. A non-worker
+    // frame whose cumulative target is below lastRequestCost itself cannot
+    // include that response and stays a stale no-op (leaving the record and
+    // request service mapping intact for the real claim).
+    const coveredByHeadroom = requiredCumulativeAmount <= currentCumulative
+      && record !== undefined
+      && (workerDelivery !== undefined || requiredCumulativeAmount >= (parsedLastRequestCost ?? 0n));
     // Reject stale/lower NeedAuth (monotonicity guard)
     if (requiredCumulativeAmount <= currentCumulative && !coveredByHeadroom) {
-      // A catch-up prompt (no response cost) for what is already signed but
-      // not accepted (lost on the wire, or the seller restarted): resend the
-      // same authorization, no higher. A post-response NeedAuth is not
-      // answered this way: its authorization is usually still in flight.
-      const catchUpPrompt = payload.lastRequestCost == null && payload.billingUsage == null;
-      if (catchUpPrompt && payload.currentAcceptedCumulative != null && BigInt(payload.currentAcceptedCumulative) < currentCumulative) {
+      if (shouldResendCurrentAuth) {
         debugLog(
           `[BuyerPayment] NeedAuth stale but seller accepted ${payload.currentAcceptedCumulative} < signed ${currentCumulative} — resending`,
         );
@@ -2545,161 +3989,58 @@ export class BuyerPaymentManager {
       );
       return false;
     }
-    let acceptedServiceCost = 0n;
-    let acceptedOutputImages = 0n;
-    let acceptedVideoGenerations = 0n;
-    let acceptedVideoSeconds = 0n;
-    let acceptedInputCharacters = 0n;
-    let verifiedCostDelta = 0n;
-    const reportedInputTokens = BigInt(payload.inputTokens ?? '0');
-    const reportedCachedInputTokens = BigInt(payload.cachedInputTokens ?? '0');
-    const reportedOutputTokens = BigInt(payload.outputTokens ?? '0');
+    const claim = this._validateNeedAuthClaim(
+      sellerPeerId,
+      payload,
+      parsedLastRequestCost,
+      record,
+      requestBilling,
+      buyerService,
+      readTokens,
+    );
+    if (!claim) return false;
+    const {
+      claimedCost,
+      verifiedCostDelta,
+      priceCappedCost,
+      tokens: reportedTokens,
+      unitUsage: acceptedUnitUsage,
+    } = claim;
+    // Strip cumulative pure price-mismatch excess from the seller's cumulative
+    // target (and cap attributed claim at priceCappedCost) so prior unpaid
+    // verified spend and honest responses still sign while repricing above the
+    // buyer's agreed prices never draws on the overdraft window — neither on
+    // this response nor on subsequent prompts, NeedAuths, or 402 catch-ups.
+    const effectiveClaimedCost = priceCappedCost ?? claimedCost;
+    const framePriceMismatchExcess = claimedCost > effectiveClaimedCost ? claimedCost - effectiveClaimedCost : 0n;
+    const priorPriceMismatchExcess = this._priceMismatchExcess.get(sellerPeerId) ?? 0n;
+    const nextPriceMismatchExcess = priorPriceMismatchExcess + framePriceMismatchExcess;
 
-    const unitBillingModel = requestBilling?.unitModel;
-
-    // Validate the seller's claimed cost if reported
-    if (payload.billingUsage) {
-      // Image billingUsage is surcharge evidence only. Token cost is still
-      // recomputed from the token fields and service pricing below.
-      try {
-        const sellerTotalCost = BigInt(payload.lastRequestCost ?? '0');
-        const sellerFreshExplicit = payload.freshInputTokens != null
-          ? BigInt(payload.freshInputTokens)
-          : null;
-        const freshIn = sellerFreshExplicit ?? (reportedCachedInputTokens > 0n
-          ? BigInt(Math.max(0, Number(reportedInputTokens) - Number(reportedCachedInputTokens)))
-          : reportedInputTokens);
-        const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
-        const tokenEstimate = pricing
-          ? computeCostUsdc(Number(freshIn), Number(reportedOutputTokens), pricing, Number(reportedCachedInputTokens))
-          : 0n;
-        let acceptedUnitCost = 0n;
-        if (!requestBilling || !unitBillingModel) {
-          if (sellerTotalCost > 0n) {
-            throw new Error(
-              "Positive unit billing cost is unverifiable without a unit billing model",
-            );
-          }
-          debugLog(`[BuyerPayment] NeedAuth zero unit billing accepted without unit model`);
-        } else {
-          // The seller's NeedAuth can legitimately race ahead of the buyer's
-          // own response processing (different muxes). Give the response path
-          // a moment to record what was actually delivered before judging the
-          // claim; a seller claiming delivery that never happens still gets
-          // rejected once the wait expires.
-          // Waited for at the top of _signForNeedAuth.
-          const observedUnitUsage = requestBilling.observedUnitUsage;
-          const claimedUnitCost = sellerTotalCost > tokenEstimate
-            ? sellerTotalCost - tokenEstimate
-            : 0n;
-          acceptedUnitCost = validateUnitBillingUsage(
-            unitBillingModel,
-            requestBilling.context,
-            payload.billingUsage,
-            claimedUnitCost,
-            this._costToleranceFor(requestBilling),
-            observedUnitUsage,
-          );
-          const acceptedUnitUsage = unitUsageFromReport(payload.billingUsage);
-          acceptedOutputImages = countUnits(acceptedUnitUsage, 'output_images');
-          acceptedVideoGenerations = countUnits(acceptedUnitUsage, 'video_generations');
-          acceptedVideoSeconds = countUnits(acceptedUnitUsage, 'video_seconds');
-          acceptedInputCharacters = countUnits(acceptedUnitUsage, 'input_characters');
-        }
-
-        const buyerEstimate = tokenEstimate + acceptedUnitCost;
-        if (sellerTotalCost > 0n && buyerEstimate <= 0n) {
-          throw new Error("Positive NeedAuth total cost recomputed to zero");
-        }
-        const maxAcceptable = BigInt(Math.ceil(Number(buyerEstimate) * this._costToleranceFor(requestBilling)));
-        if (sellerTotalCost > maxAcceptable) {
-          throw new Error(`Seller total cost ${sellerTotalCost} exceeds buyer estimate ${buyerEstimate}`);
-        }
-        acceptedServiceCost = sellerTotalCost;
-        verifiedCostDelta += acceptedServiceCost;
-        debugLog(
-          `[BuyerPayment] NeedAuth hybrid billing: token=${tokenEstimate} unit=${acceptedUnitCost} sellerTotal=${sellerTotalCost} — validated`,
-        );
-      } catch (err) {
-        debugWarn(`[BuyerPayment] NeedAuth billingUsage rejected: ${err instanceof Error ? err.message : err}`);
-        return false;
-      }
-    } else if (payload.lastRequestCost) {
-      const sellerCost = BigInt(payload.lastRequestCost);
-      if (sellerCost > 0n && unitBillingModel && isUnitBilledProtocol(buyerBillingContext?.serviceApiProtocol)) {
-        debugWarn(
-          `[BuyerPayment] NeedAuth rejected: positive unit cost omitted verifiable billingUsage`,
-        );
-        return false;
-      }
-      const sellerIn = reportedInputTokens;
-      const sellerOut = reportedOutputTokens;
-      const sellerCached = reportedCachedInputTokens;
-      acceptedServiceCost = sellerCost;
-      // Prefer seller-supplied freshInputTokens to avoid OpenAI-vs-Anthropic
-      // cached-semantics ambiguity (OpenAI: prompt_tokens includes cached;
-      // Anthropic: input_tokens excludes cached). Fall back to OpenAI-style
-      // subtraction for older sellers that don't emit the field.
-      const sellerFreshExplicit = payload.freshInputTokens != null
-        ? BigInt(payload.freshInputTokens)
-        : null;
-
-      // Use the buyer's own knowledge of which service it requested, not the seller's claim.
-      // A malicious seller could set service to a more expensive model to inflate the ceiling.
-      const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
-      if (pricing && sellerCost > 0n) {
-        const freshIn = sellerFreshExplicit ?? (sellerCached > 0n
-          ? BigInt(Math.max(0, Number(sellerIn) - Number(sellerCached)))
-          : sellerIn);
-        const buyerEstimate = computeCostUsdc(Number(freshIn), Number(sellerOut), pricing, Number(sellerCached));
-        const maxAcceptable = BigInt(Math.ceil(Number(buyerEstimate) * this._costTolerance));
-        if (buyerEstimate <= 0n && sellerCost > 0n && isUnitBilledProtocol(buyerBillingContext?.serviceApiProtocol)) {
-          debugWarn(
-            `[BuyerPayment] NeedAuth rejected: positive unit cost recomputed to zero`,
-          );
-          return false;
-        }
-        if (buyerEstimate > 0n && sellerCost > maxAcceptable) {
-          debugWarn(
-            `[BuyerPayment] NeedAuth: seller claimed cost ${sellerCost} exceeds ${this._costTolerance}x buyer estimate ${buyerEstimate} — rejecting`,
-          );
-          return false;
-        }
-        debugLog(
-          `[BuyerPayment] NeedAuth: seller cost=${sellerCost} buyer estimate=${buyerEstimate} (in=${sellerIn} cached=${sellerCached} out=${sellerOut}) — validated`,
-        );
-      } else {
-        debugLog(
-          `[BuyerPayment] NeedAuth: seller cost=${sellerCost} (no local pricing, accepting)`,
-        );
-      }
-
-      // Accumulate verified cost from the seller's report
-      verifiedCostDelta += sellerCost;
-    }
-
-    // The most of the claim that counts as verified. A seller can honestly
-    // claim more than the response shows (an agent's internal tool turns, a
-    // different usage report), so the frame is not refused: the rest is signed
-    // only while it fits the overdraft window, like any prompt.
-    const verifiableCost = record
-      ? BigInt(Math.ceil(Number(record.costUsdc) * this._costToleranceFor(requestBilling)))
-      : 0n;
-    if (verifiedCostDelta > verifiableCost) {
-      debugWarn(
-        `[BuyerPayment] NeedAuth from ${sellerPeerId.slice(0, 12)}... claims ${verifiedCostDelta} for request ${payload.requestId}; ` +
-        `the buyer's own cost for it is ${record?.costUsdc ?? 0n}: counting ${verifiableCost}`,
-      );
-      verifiedCostDelta = verifiableCost;
-      if (acceptedServiceCost > verifiableCost) acceptedServiceCost = verifiableCost;
-    }
     // Cap at overdraft limit: verifiedCost + maxPerRequestUsdc, then at reserve ceiling.
     // This prevents a malicious seller from claiming a small cost but requesting the full reserve.
     const previousVerifiedCost = this._verifiedCost.get(sellerPeerId) ?? 0n;
     const nextVerifiedCost = previousVerifiedCost + verifiedCostDelta;
+    const signingTarget = this._stripPriceMismatchTarget(
+      requiredCumulativeAmount,
+      nextPriceMismatchExcess,
+      nextVerifiedCost,
+    );
+    if (signingTarget <= currentCumulative && !coveredByHeadroom && !record) {
+      if (shouldResendCurrentAuth) {
+        debugLog(
+          `[BuyerPayment] NeedAuth covered after stripping price-mismatch excess but seller accepted ${payload.currentAcceptedCumulative} < signed ${currentCumulative} — resending`,
+        );
+        await this._resendCurrentSpendingAuth(sellerPeerId, paymentMux);
+        return false;
+      }
+      debugLog(
+        `[BuyerPayment] NeedAuth covered after stripping price-mismatch excess: required=${requiredCumulativeAmount} stripped=${signingTarget} <= current=${currentCumulative} — ignoring`,
+      );
+      return false;
+    }
     const maxSignable = this._maxSignableForVerified(sellerPeerId, nextVerifiedCost);
     const ceiling = this._getCeiling(sellerPeerId);
-    const needsTopUp = this._needsCeilingAdvance(requiredCumulativeAmount, maxSignable, ceiling);
+    const needsTopUp = this._needsCeilingAdvance(signingTarget, maxSignable, ceiling);
     // A cost the buyer cannot sign for in this frame (the overdraft window is
     // used up, or the reserve ceiling is reached and a top-up is pending)
     // still counts, once, toward verified cost. The seller's next prompt, or
@@ -2716,51 +4057,110 @@ export class BuyerPaymentManager {
     // Counted, attributed and credited as soon as an authorization is committed, before it is
     // sent: a send that fails leaves nothing to count again when the seller asks once more.
     const recordCommittedNeedAuth = (
-      credit: { metadata: SpendingAuthMetadata; due: WorkerCreditDue },
+      due: WorkerCreditDue,
       countedCosts: Iterable<readonly [string, bigint]>,
+      deferredQueue: DeferredServiceAttributionQueue,
+      pendingUsage: DeferredPendingUsageQueue = [],
+      signedMetadata?: SpendingAuthMetadata,
     ): void => {
-      this._metadata.set(sellerPeerId, credit.metadata);
+      if (signedMetadata !== undefined) this._metadata.set(sellerPeerId, signedMetadata);
       this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
+      if (nextPriceMismatchExcess > 0n) this._priceMismatchExcess.set(sellerPeerId, nextPriceMismatchExcess);
       if (record) ledger!.delete(payload.requestId!);
-      this._commitWorkerCredit(sellerPeerId, credit.due, countedCosts);
+      this._commitWorkerCredit(sellerPeerId, due, countedCosts);
+      this._commitDeferredServiceAttribution(sellerPeerId, deferredQueue, pendingUsage);
     };
     const accountForResponseWithoutFullAdvance = async (): Promise<void> => {
       if (!record) return;
       const counted = [[payload.requestId!, verifiedCostDelta] as const];
+      const service = record.service ?? buyerService;
       const usage = record.usage ?? {
-        inputTokens: reportedInputTokens,
-        cachedInputTokens: reportedCachedInputTokens,
-        outputTokens: reportedOutputTokens,
-        ...(payload.billingUsage ? { unitUsage: unitUsageFromReport(payload.billingUsage) } : {}),
+        inputTokens: reportedTokens.inputTokens,
+        cachedInputTokens: reportedTokens.cachedInputTokens,
+        outputTokens: reportedTokens.outputTokens,
+        ...(payload.billingUsage ? { unitUsage: acceptedUnitUsage ?? unitUsageFromReport(payload.billingUsage) } : {}),
       };
-      const usageMeta = this._advanceByResponse(this._metadata.get(sellerPeerId), record.service ?? buyerService, usage, verifiedCostDelta);
-      const credit = this._creditWorkers(sellerPeerId, usageMeta, 0n, counted, currentCumulative);
-      const workerCredit = { due: credit.due, verifiedCost: nextVerifiedCost };
-      if (credit.metadata === usageMeta) {
-        // No worker to credit now: nothing is signed, and the record stays, counted at no cost, for
-        // its usage. Worker credit it leaves owed, and a pool's verified cost, are stored with the
-        // channel, so a restart still pays it and knows the headroom left.
-        if (credit.due.size > 0 || this._workerCreditDue.has(sellerPeerId) || this.isWorkerSeller(sellerPeerId)) {
+      const baseMeta = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
+      const workerCheck = this._creditWorkers(sellerPeerId, baseMeta, 0n, counted, currentCumulative);
+      if (workerCheck.metadata === baseMeta) {
+        // No worker to credit now: nothing is signed, and both any verified
+        // service spend and the response's usage counters are persisted in the
+        // local deferred checkpoint so a later signing or close (including after
+        // restart) settles amounts, requests, tokens, and units without
+        // double-counting.
+        const usageDelta = responseUsageDelta(usage, imagePromptTokens(requestBilling));
+        const deferredQueue = (this._deferredServiceAttribution.get(sellerPeerId) ?? []).map((entry) => ({ ...entry }));
+        const appendedDeferred = this._appendDeferredServiceAttribution(deferredQueue, service, verifiedCostDelta);
+        const pendingUsage = (this._deferredPendingUsage.get(sellerPeerId) ?? []).map((entry) => ({ ...entry }));
+        const appendedUsage = this._appendDeferredPendingUsage(pendingUsage, service, usageDelta);
+        const persistDeferred = appendedDeferred
+          || appendedUsage
+          || nextVerifiedCost > previousVerifiedCost
+          || nextPriceMismatchExcess > priorPriceMismatchExcess;
+        const persistWorker = workerCheck.due.size > 0 || this._workerCreditDue.has(sellerPeerId) || this.isWorkerSeller(sellerPeerId);
+        if (persistWorker || persistDeferred) {
           const stored = this._isLive(session!) ? this._channelStore.getChannel(session!.sessionId) : null;
           if (!stored) return;
+          const storedAuthMax = BigInt(stored.authMax);
           await this._commitAuthorization(
-            { ...stored, workerCreditDue: this._encodeWorkerCredit(sellerPeerId, workerCredit, BigInt(stored.authMax)), updatedAt: Date.now() },
-            this._sanitizeMetadata(this._metadata.get(sellerPeerId)),
+            {
+              ...stored,
+              ...this._checkpointFields(sellerPeerId, storedAuthMax, {
+                verifiedCost: nextVerifiedCost,
+                workerDue: persistWorker ? workerCheck.due : undefined,
+                deferred: persistDeferred
+                  ? { queue: deferredQueue, pendingUsage, priceMismatchExcess: nextPriceMismatchExcess }
+                  : undefined,
+              }),
+              updatedAt: Date.now(),
+            },
+            baseMeta,
           );
           if (!this._isLive(session!)) return;
         }
-        ledger!.set(payload.requestId!, { ...record, costUsdc: 0n, costCounted: true });
-        this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
-        this._commitWorkerCredit(sellerPeerId, credit.due, counted);
+        recordCommittedNeedAuth(workerCheck.due, counted, deferredQueue, pendingUsage);
         return;
       }
-      // The session as it is when this runs (a deposit read may have replaced it with a non-null one).
-      await this._signWorkerCredit(session!, sellerPeerId, currentCumulative, credit.metadata, workerCredit, {
-        requestId: payload.requestId ?? null,
+      const signedAmount = this._amountWithWorkerCredit(sellerPeerId, currentCumulative, currentCumulative, true);
+      const drained = this._drainDeferredServiceAttribution(
+        baseMeta,
+        this._deferredServiceAttribution.get(sellerPeerId) ?? [],
+        signedAmount,
+        this._deferredPendingUsage.get(sellerPeerId) ?? [],
+      );
+      const deferredQueue = drained.queue;
+      const usageMeta = this._advanceByResponse(
+        drained.metadata,
+        service,
         usage,
-        paymentMux,
-        onCommitted: () => recordCommittedNeedAuth(credit, counted),
-      });
+        verifiedCostDelta,
+        signedAmount,
+        deferredQueue,
+      );
+      const creditMeta: SpendingAuthMetadata = workerCheck.metadata.workers === usageMeta.workers
+        ? usageMeta
+        : { ...usageMeta, workers: workerCheck.metadata.workers };
+      // The session as it is when this runs (a deposit read may have replaced it with a non-null one).
+      await this._signWorkerCredit(
+        session!,
+        sellerPeerId,
+        currentCumulative,
+        signedAmount,
+        creditMeta,
+        {
+          verifiedCost: nextVerifiedCost,
+          workerDue: workerCheck.due,
+          deferred: { queue: deferredQueue, pendingUsage: [], priceMismatchExcess: nextPriceMismatchExcess },
+        },
+        {
+          requestId: payload.requestId ?? null,
+          usage,
+          paymentMux,
+          onCommitted: () => {
+            recordCommittedNeedAuth(workerCheck.due, counted, deferredQueue, [], creditMeta);
+          },
+        },
+      );
     };
     if (coveredByHeadroom) {
       await accountForResponseWithoutFullAdvance();
@@ -2786,7 +4186,7 @@ export class BuyerPaymentManager {
     // processes the SpendingAuth first, then the topUp with adequate settle amount.
     let effectiveAmount = needsTopUp
       ? (maxSignable > currentCumulative ? maxSignable : currentCumulative)
-      : (requiredCumulativeAmount < maxSignable ? requiredCumulativeAmount : maxSignable);
+      : (signingTarget < maxSignable ? signingTarget : maxSignable);
     // While a top-up is pending, the seller can only accept up to the deposit
     // locked on-chain, and the contract runs topUp() only once enough of that
     // deposit is settled. Crossing it in one jump (from below the settle
@@ -2831,31 +4231,41 @@ export class BuyerPaymentManager {
     // channel authorization, but must not increment request or token usage.
     const deliveredResponse = payload.lastRequestCost != null || payload.billingUsage != null;
     const signedDelta = effectiveAmount - currentCumulative;
-    const serviceAmountDelta = acceptedServiceCost > 0n
-      ? (acceptedServiceCost < signedDelta ? acceptedServiceCost : signedDelta)
-      : 0n;
-    // Attribution only — never cost; mirrors signPerRequestAuth.
-    let attributedInputTokens = reportedInputTokens;
-    let attributedOutputTokens = reportedOutputTokens;
-    if (acceptedOutputImages > 0n) {
-      attributedOutputTokens += acceptedOutputImages * OUTPUT_IMAGE_TOKEN_EQUIVALENT;
-      if (attributedInputTokens <= 0n) {
-        attributedInputTokens = BigInt(imagePromptTokens(requestBilling));
-      }
-    }
-    const usageMeta = this._advanceUsageMetadata(
+    const drained = this._drainDeferredServiceAttribution(
       this._metadata.get(sellerPeerId),
+      this._deferredServiceAttribution.get(sellerPeerId) ?? [],
+      effectiveAmount,
+      this._deferredPendingUsage.get(sellerPeerId) ?? [],
+    );
+    const deferredQueue = drained.queue;
+    // Cap named-service attribution AND deferral for a response at
+    // verifiedCostDelta (including record-capped and reserve-capped paths).
+    // Extra signed headroom (e.g. overdraft window or catch-up advance) never
+    // goes to a named service and stays unattributed. Any clipped portion of
+    // verifiedCostDelta (e.g. at a reserve ceiling or behind older FIFO
+    // deferred entries) is deferred so a later SpendingAuth drains it once
+    // signed room opens.
+    const desiredServiceAmount = deliveredResponse ? verifiedCostDelta : 0n;
+    const serviceAmountDelta = this._capAndDeferServiceAmount(
+      drained.metadata,
+      buyerService,
+      effectiveAmount,
+      desiredServiceAmount,
+      deferredQueue,
+    );
+    // Attribution only — never cost; mirrors signPerRequestAuth.
+    const attributedUsage = responseUsageDelta({
+      inputTokens: reportedTokens.inputTokens,
+      cachedInputTokens: reportedTokens.cachedInputTokens,
+      outputTokens: reportedTokens.outputTokens,
+      ...(acceptedUnitUsage ? { unitUsage: acceptedUnitUsage } : {}),
+    }, imagePromptTokens(requestBilling));
+    const usageMeta = this._advanceUsageMetadata(
+      drained.metadata,
       buyerService,
       normalizeRequestUsageDelta({
         amount: serviceAmountDelta,
-        inputTokens: attributedInputTokens,
-        cachedInputTokens: reportedCachedInputTokens,
-        outputTokens: attributedOutputTokens,
-        requests: 1n,
-        outputImages: acceptedOutputImages,
-        videoGenerations: acceptedVideoGenerations,
-        videoSeconds: acceptedVideoSeconds,
-        inputCharacters: acceptedInputCharacters,
+        ...attributedUsage,
       }, { deliveredResponse, alreadyCounted: false }),
     );
     // A verified worker answer counted here is credited to its worker.
@@ -2870,18 +4280,22 @@ export class BuyerPaymentManager {
       sellerPeerId,
       effectiveAmount,
       newMeta,
-      { due: credit.due, verifiedCost: nextVerifiedCost },
+      {
+        verifiedCost: nextVerifiedCost,
+        workerDue: credit.due,
+        deferred: { queue: deferredQueue, pendingUsage: [], priceMismatchExcess: nextPriceMismatchExcess },
+      },
     );
     if (typeof spendingAuth === 'string') return false;
-    recordCommittedNeedAuth(credit, countedCosts);
+    recordCommittedNeedAuth(credit.due, countedCosts, deferredQueue, [], credit.metadata);
     this._reportSpend({
       sellerPeerId,
       requestId: payload.requestId ?? null,
       amountUsdc: signedDelta.toString(),
-      inputTokens: (deliveredResponse ? attributedInputTokens : 0n).toString(),
-      cachedInputTokens: (deliveredResponse ? reportedCachedInputTokens : 0n).toString(),
-      outputTokens: (deliveredResponse ? attributedOutputTokens : 0n).toString(),
-      outputImages: (deliveredResponse ? acceptedOutputImages : 0n).toString(),
+      inputTokens: (deliveredResponse ? attributedUsage.inputTokens : 0n).toString(),
+      cachedInputTokens: (deliveredResponse ? attributedUsage.cachedInputTokens : 0n).toString(),
+      outputTokens: (deliveredResponse ? attributedUsage.outputTokens : 0n).toString(),
+      outputImages: (deliveredResponse ? attributedUsage.outputImages : 0n).toString(),
     });
     paymentMux.sendSpendingAuth(spendingAuth);
     debugLog(`[BuyerPayment] NeedAuth responded: new cumulativeAmount=${effectiveAmount}`);
@@ -2908,12 +4322,18 @@ export class BuyerPaymentManager {
     session: StoredChannel,
     sellerPeerId: string,
     currentCumulative: bigint,
+    amount: bigint,
     metadata: SpendingAuthMetadata,
-    workerCredit: WorkerCreditState,
+    checkpoint: SpendingAuthCheckpoint,
     response: { requestId: string | null; usage: NonNullable<DeliveredResponse['usage']>; paymentMux: PaymentMux; onCommitted: () => void },
   ): Promise<void> {
-    const amount = this._amountWithWorkerCredit(sellerPeerId, currentCumulative, currentCumulative, true);
-    const signed = await this._commitUpdatedSpendingAuth(session, sellerPeerId, amount, metadata, workerCredit);
+    const signed = await this._commitUpdatedSpendingAuth(
+      session,
+      sellerPeerId,
+      amount,
+      metadata,
+      checkpoint,
+    );
     if (typeof signed === 'string') return;
     response.onCommitted();
     // The base unit that carries the credit is spent like any other, with the usage now signed.
@@ -3105,6 +4525,21 @@ export class BuyerPaymentManager {
     }
     const existing = this.getOneOffChannelForRequest(sellerPeerId, requestId);
     if (existing) return existing;
+    if (metadataArg?.providers?.length) {
+      const incomingTimestamp = metadataTimestampOf(metadataArg);
+      const installedSnapshot = this._acceptedDiscoverySnapshots.get(sellerPeerId);
+      if (!isOlderMetadataTimestamp(incomingTimestamp, installedSnapshot?.metadataTimestamp ?? null)) {
+        const matrices = mergeProviderAnnouncements(metadataArg.providers);
+        const resolvedPricingMap = pricingMapFromMergedProviders(matrices.providerPricing, metadataArg);
+        const unitBilledServices = collectUnitBilledServices(resolvedPricingMap, metadataArg);
+        this._acceptedDiscoverySnapshots.set(sellerPeerId, {
+          pricingMap: cloneSessionPricingMap(resolvedPricingMap),
+          unitBilledServices,
+          unitModels: collectAcceptedUnitModelsFromMerged(matrices.providerServiceUnitBillingModels),
+          metadataTimestamp: incomingTimestamp,
+        });
+      }
+    }
     const terms = await this._newChannelTerms(sellerPeerId, metadataArg);
     const { channelId, deadline } = terms;
     const metadata = this._sanitizeMetadata({ ...ZERO_METADATA });
@@ -3334,8 +4769,15 @@ export class BuyerPaymentManager {
     let usage: UnitBillingUsage;
     try {
       const observed = billing.observedUnitUsage ?? await this._waitForObservedUnitUsage(requestId, OBSERVED_UNIT_USAGE_WAIT_MS);
-      validateUnitBillingUsage(billing.unitModel, billing.context, payload.billingUsage, state.price, this._costTolerance, observed);
-      usage = observed ?? unitUsageFromReport(payload.billingUsage);
+      const validated = validateUnitBillingUsageDetails(
+        billing.unitModel,
+        billing.context,
+        payload.billingUsage,
+        state.price,
+        this._costToleranceFor(billing),
+        observed,
+      );
+      usage = observed ?? validated.usage;
     } catch (err) {
       debugWarn(`[BuyerPayment] One-off NeedAuth billingUsage rejected: ${err instanceof Error ? err.message : err}`);
       return;
@@ -3433,6 +4875,11 @@ export class BuyerPaymentManager {
   /** Register which service the buyer requested for a given requestId. */
   trackRequestService(requestId: string, service: string): void {
     this._requestService.track(requestId, service);
+  }
+
+  /** Retrieve the tracked service name for a requestId, if any. */
+  getTrackedRequestService(requestId: string | undefined): string | undefined {
+    return this._requestService.get(requestId);
   }
 
   trackRequestBilling(requestId: string, entry: BuyerRequestBillingEntry): void {
@@ -3694,15 +5141,181 @@ export class BuyerPaymentManager {
     return this._responseTokenTotals.get(sellerPeerId) ?? null;
   }
 
-  /** Get the session pricing for a seller+service. Resolves service-specific pricing first, then defaults. */
-  getSessionPricing(sellerPeerId: string, service?: string): ServicePricing | null {
-    const map = this._sessionPricing.get(sellerPeerId);
-    if (!map) return null;
-    if (service) {
-      const servicePricing = map.services[service];
-      if (servicePricing) return servicePricing;
+  /**
+   * Look up an active downward live 402 token quote bound to `(sellerPeerId, provider, service)`.
+   * When `provider` is omitted, returns a provider-scoped binding only if unambiguous.
+   */
+  getLiveTokenQuote(sellerPeerId: string, provider: string | undefined, service: string | undefined): ServicePricing | null {
+    if (!service) return null;
+    const binding = this._liveTokenQuotes.get(sellerPeerId);
+    if (!binding || binding.service !== service) return null;
+    if (provider) {
+      if (binding.provider !== undefined && binding.provider !== normalizeProvider(provider)) {
+        return null;
+      }
+      return binding.pricing;
     }
-    return map.defaults;
+    if (binding.provider !== undefined) {
+      // Do not guess across providers if the seller announces the same service under multiple providers.
+      const providerServices = this._sessionPricing.get(sellerPeerId)?.providerServices;
+      if (providerServices) {
+        const providersOfferingService = Object.entries(providerServices)
+          .filter(([, services]) => Object.prototype.hasOwnProperty.call(services, service));
+        if (providersOfferingService.length > 1) return null;
+      }
+    }
+    return binding.pricing;
+  }
+
+  /**
+   * Return the latest accepted discovery pricing snapshot for `sellerPeerId`
+   * when `incomingTimestamp` is strictly older than what is already installed
+   * (same timestamp ordering as `syncPeerMetadataPricing`). Returns `null` when
+   * the incoming peer view has an equal or newer timestamp or nothing is
+   * installed yet.
+   */
+  getAcceptedAnnouncedPricing(
+    sellerPeerId: string,
+    incomingTimestamp: number | null,
+  ): AcceptedDiscoverySnapshot | null {
+    const installed = this._acceptedDiscoverySnapshots.get(sellerPeerId);
+    if (!installed || !isOlderMetadataTimestamp(incomingTimestamp, installed.metadataTimestamp)) {
+      return null;
+    }
+    return {
+      pricingMap: cloneSessionPricingMap(installed.pricingMap),
+      unitBilledServices: new Set(installed.unitBilledServices),
+      unitModels: cloneAcceptedUnitModels(installed.unitModels),
+      metadataTimestamp: installed.metadataTimestamp,
+    };
+  }
+
+  /**
+   * Return copies of only the selected route's accepted token pricing and unit
+   * billing model (plus accepted timestamp) when `incomingTimestamp` is
+   * strictly older than the installed discovery snapshot; returns `null` when
+   * no newer snapshot replaces the incoming peer view.
+   */
+  getAcceptedAnnouncedRoutePricing(
+    sellerPeerId: string,
+    incomingTimestamp: number | null,
+    provider: string,
+    service: string,
+    protocol: ServiceApiProtocol,
+  ): AcceptedAnnouncedRoutePricing | null {
+    const installed = this._acceptedDiscoverySnapshots.get(sellerPeerId);
+    if (!installed || !isOlderMetadataTimestamp(incomingTimestamp, installed.metadataTimestamp)) {
+      return null;
+    }
+    const tokenPricing = announcedPricingFor(installed.pricingMap, provider, service);
+    const unitModel = announcedUnitModelFor(installed.unitModels, provider, service, protocol);
+    return {
+      tokenPricing: { ...tokenPricing },
+      ...(unitModel ? { unitModel: cloneUnitBillingModel(unitModel) } : {}),
+      metadataTimestamp: installed.metadataTimestamp,
+    };
+  }
+
+  /**
+   * Synchronize freshly discovered peer metadata pricing for a seller.
+   * Ignores stale or non-newer peer views before evaluating a lazy pricing-map
+   * builder or cloning, clears any live 402 token quote superseded by fresh
+   * discovery metadata (newer `metadata.timestamp`, or changed announced
+   * pricing/unit models when timestamps are absent), and refreshes the accepted
+   * snapshot and active session's announced pricing map and unit-billed service set.
+   */
+  syncPeerMetadataPricing(
+    sellerPeerId: string,
+    pricingMapOrBuilder: SessionPricingMap | (() => SessionPricingMap | undefined) | undefined,
+    metadataTimestamp: number | null,
+    metadataArg?: PeerMetadata,
+  ): void {
+    if (!pricingMapOrBuilder) return;
+    const hasSessionState = this._sessionPricing.has(sellerPeerId)
+      || this._liveTokenQuotes.has(sellerPeerId)
+      || this.getActiveSession(sellerPeerId) != null;
+    const installedSnapshot = this._acceptedDiscoverySnapshots.get(sellerPeerId);
+    if (!hasSessionState && !installedSnapshot) return;
+
+    const installedTimestamp = installedSnapshot?.metadataTimestamp ?? null;
+    if (metadataTimestamp != null) {
+      if (installedTimestamp != null && metadataTimestamp <= installedTimestamp) {
+        return;
+      }
+    } else if (installedTimestamp != null) {
+      return;
+    }
+
+    const pricingMap = typeof pricingMapOrBuilder === 'function'
+      ? pricingMapOrBuilder()
+      : pricingMapOrBuilder;
+    if (!pricingMap) return;
+
+    const nextUnitBilledServices = collectUnitBilledServices(pricingMap, metadataArg);
+    const nextUnitModels = collectAcceptedUnitModels(metadataArg);
+    const nextMap = cloneSessionPricingMap(pricingMap);
+    if (metadataTimestamp == null) {
+      const installedAnnounced = installedSnapshot?.pricingMap;
+      const installedUnitBilled = hasSessionState
+        ? this._sessionUnitBilledServices.get(sellerPeerId)
+        : installedSnapshot?.unitBilledServices;
+      if (
+        installedAnnounced != null
+        && sameSessionPricingMap(installedAnnounced, nextMap)
+        && sameStringSet(installedUnitBilled, nextUnitBilledServices)
+        && sameAcceptedUnitModels(installedSnapshot!.unitModels, nextUnitModels)
+      ) {
+        return;
+      }
+    }
+
+    const binding = this._liveTokenQuotes.get(sellerPeerId);
+    if (binding) {
+      const refreshed = metadataTimestamp != null
+        ? (binding.metadataTimestamp === null || metadataTimestamp > binding.metadataTimestamp)
+        : (
+          binding.metadataTimestamp === null
+          && !sameServicePricing(
+            announcedPricingFor(nextMap, binding.provider, binding.service),
+            binding.announcedSnapshot,
+          )
+        );
+      if (refreshed) {
+        this._liveTokenQuotes.delete(sellerPeerId);
+      }
+    }
+
+    this._acceptedDiscoverySnapshots.set(sellerPeerId, {
+      pricingMap: cloneSessionPricingMap(nextMap),
+      unitBilledServices: new Set(nextUnitBilledServices),
+      unitModels: nextUnitModels,
+      metadataTimestamp,
+    });
+    if (hasSessionState) {
+      this._sessionPricing.set(sellerPeerId, nextMap);
+      if (nextUnitBilledServices.size > 0) {
+        this._sessionUnitBilledServices.set(sellerPeerId, nextUnitBilledServices);
+      } else {
+        this._sessionUnitBilledServices.delete(sellerPeerId);
+      }
+    }
+  }
+
+  private _isSessionUnitBilledService(sellerPeerId: string, service: string | undefined): boolean {
+    if (!service) return false;
+    return this._sessionUnitBilledServices.get(sellerPeerId)?.has(normalizeServiceName(service)) === true;
+  }
+
+  /**
+   * Get the session pricing for a seller+service (optionally scoped to `provider`).
+   * Resolves any active live 402 quote for that route first, then provider-scoped
+   * service pricing, provider defaults, service pricing, and session defaults.
+   */
+  getSessionPricing(sellerPeerId: string, service?: string, provider?: string): ServicePricing | null {
+    const liveQuote = this.getLiveTokenQuote(sellerPeerId, provider, service);
+    if (liveQuote) return liveQuote;
+    const map = this._sessionPricing.get(sellerPeerId);
+    return map ? announcedPricingFor(map, provider, service || undefined) : null;
   }
 
   /** Check if a session has been confirmed via AuthAck. */
@@ -3771,4 +5384,278 @@ function videoJobKey(sellerPeerId: string, protocol: string, jobId: string): str
 function imagePromptTokens(billing: BuyerRequestBillingEntry | undefined): number {
   const facts = billing?.requestFacts;
   return facts?.kind === 'image' ? facts.image.promptTokens ?? 0 : 0;
+}
+
+export function metadataTimestampOf(metadata: PeerMetadata | undefined): number | null {
+  return typeof metadata?.timestamp === 'number' && Number.isFinite(metadata.timestamp)
+    ? metadata.timestamp
+    : null;
+}
+
+function normalizeServiceName(service: string): string {
+  return service.trim().toLowerCase();
+}
+
+function cloneServicePricingRecord(
+  record: Record<string, ServicePricing>,
+): Record<string, ServicePricing> {
+  const out: Record<string, ServicePricing> = {};
+  for (const [key, value] of Object.entries(record)) {
+    out[key] = { ...value };
+  }
+  return out;
+}
+
+function cloneProviderDefaults(
+  providerDefaults: Record<string, ServicePricing>,
+): Record<string, ServicePricing> {
+  const out: Record<string, ServicePricing> = {};
+  for (const [provider, value] of Object.entries(providerDefaults)) {
+    out[normalizeProvider(provider)] = { ...value };
+  }
+  return out;
+}
+
+function cloneProviderServices(
+  providerServices: Record<string, Record<string, ServicePricing>>,
+): Record<string, Record<string, ServicePricing>> {
+  const out: Record<string, Record<string, ServicePricing>> = {};
+  for (const [provider, services] of Object.entries(providerServices)) {
+    out[normalizeProvider(provider)] = cloneServicePricingRecord(services);
+  }
+  return out;
+}
+
+function cloneSessionPricingMap(pricingMap: SessionPricingMap): SessionPricingMap {
+  return {
+    defaults: { ...pricingMap.defaults },
+    services: cloneServicePricingRecord(pricingMap.services),
+    ...(pricingMap.providerDefaults ? { providerDefaults: cloneProviderDefaults(pricingMap.providerDefaults) } : {}),
+    ...(pricingMap.providerServices ? { providerServices: cloneProviderServices(pricingMap.providerServices) } : {}),
+  };
+}
+
+/**
+ * Whether an incoming peer view timestamp is strictly older than an already
+ * accepted metadata timestamp (a timestamp-less view is older than a
+ * timestamped snapshot; equal or newer timestamps are not older).
+ */
+function isOlderMetadataTimestamp(
+  incomingTimestamp: number | null,
+  installedTimestamp: number | null,
+): boolean {
+  if (installedTimestamp === null) return false;
+  return incomingTimestamp === null || incomingTimestamp < installedTimestamp;
+}
+
+export function announcedPricingFor(
+  pricingMap: SessionPricingMap,
+  provider: string | undefined,
+  service: string | undefined,
+): ServicePricing {
+  if (provider) {
+    const normalized = normalizeProvider(provider);
+    if (service !== undefined) {
+      const scoped = pricingMap.providerServices?.[normalized]?.[service];
+      if (scoped) return scoped;
+    }
+    const providerDefault = pricingMap.providerDefaults?.[normalized];
+    if (providerDefault) return providerDefault;
+  }
+  if (service !== undefined) {
+    const servicePricing = pricingMap.services[service];
+    if (servicePricing) return servicePricing;
+  }
+  return pricingMap.defaults;
+}
+
+function sameServicePricingRecord(
+  a: Record<string, ServicePricing> | undefined,
+  b: Record<string, ServicePricing> | undefined,
+): boolean {
+  const aKeys = a ? Object.keys(a) : [];
+  const bKeys = b ? Object.keys(b) : [];
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (!b || !Object.prototype.hasOwnProperty.call(b, key) || !sameServicePricing(a![key], b[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameSessionPricingMap(a: SessionPricingMap, b: SessionPricingMap): boolean {
+  if (!sameServicePricing(a.defaults, b.defaults)) return false;
+  if (!sameServicePricingRecord(a.services, b.services)) return false;
+  if (!sameServicePricingRecord(a.providerDefaults, b.providerDefaults)) return false;
+  const aProviders = a.providerServices ? Object.keys(a.providerServices) : [];
+  const bProviders = b.providerServices ? Object.keys(b.providerServices) : [];
+  if (aProviders.length !== bProviders.length) return false;
+  for (const provider of aProviders) {
+    const normalized = normalizeProvider(provider);
+    if (!b.providerServices || !sameServicePricingRecord(a.providerServices![provider], b.providerServices[normalized])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameStringSet(a: ReadonlySet<string> | undefined, b: ReadonlySet<string>): boolean {
+  const aSize = a?.size ?? 0;
+  if (aSize !== b.size) return false;
+  if (aSize === 0) return true;
+  for (const item of b) {
+    if (!a!.has(item)) return false;
+  }
+  return true;
+}
+
+function collectUnitBilledServices(
+  pricingMap: SessionPricingMap | undefined,
+  metadata: PeerMetadata | undefined,
+): Set<string> {
+  const services = new Set<string>();
+  const addService = (service: string): void => {
+    const normalized = normalizeServiceName(service);
+    if (normalized.length > 0) services.add(normalized);
+  };
+  for (const service of pricingMap?.unitBilledServices ?? []) {
+    addService(service);
+  }
+  for (const provider of metadata?.providers ?? []) {
+    for (const [service, protocols] of Object.entries(provider.serviceApiProtocols ?? {})) {
+      if (protocols.some((proto) => isUnitBilledProtocol(proto))) {
+        addService(service);
+      }
+    }
+    for (const service of Object.keys(provider.serviceUnitBillingModels ?? {})) {
+      addService(service);
+    }
+  }
+  return services;
+}
+
+function cloneUnitBillingModel(model: UnitBillingModelV1): UnitBillingModelV1 {
+  return {
+    version: model.version,
+    components: model.components.map((component) => ({
+      unit: component.unit,
+      priceUsd: component.priceUsd,
+      ...(component.match ? { match: { ...component.match } } : {}),
+    })),
+  };
+}
+
+function cloneAcceptedUnitModels(unitModels: AcceptedUnitBillingModels): AcceptedUnitBillingModels {
+  const out: AcceptedUnitBillingModels = Object.create(null) as AcceptedUnitBillingModels;
+  for (const [provider, services] of Object.entries(unitModels)) {
+    const normalizedProvider = normalizeProvider(provider);
+    const targetServices = (out[normalizedProvider] ??=
+      Object.create(null) as Record<string, Partial<Record<ServiceApiProtocol, UnitBillingModelV1>>>);
+    for (const [service, protocols] of Object.entries(services)) {
+      const targetProtocols = (targetServices[service] ??=
+        Object.create(null) as Partial<Record<ServiceApiProtocol, UnitBillingModelV1>>);
+      for (const [protocol, model] of Object.entries(protocols)) {
+        if (model) {
+          targetProtocols[protocol as ServiceApiProtocol] = cloneUnitBillingModel(model);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function collectAcceptedUnitModelsFromMerged(
+  merged: ReturnType<typeof mergeProviderAnnouncements>['providerServiceUnitBillingModels'],
+): AcceptedUnitBillingModels {
+  return cloneAcceptedUnitModels(
+    Object.fromEntries(Object.entries(merged).map(([provider, { services }]) => [provider, services])),
+  );
+}
+
+function collectAcceptedUnitModels(metadata: PeerMetadata | undefined): AcceptedUnitBillingModels {
+  if (!metadata?.providers?.length) return Object.create(null) as AcceptedUnitBillingModels;
+  return collectAcceptedUnitModelsFromMerged(
+    mergeProviderAnnouncements(metadata.providers).providerServiceUnitBillingModels,
+  );
+}
+
+function pricingMapFromMergedProviders(
+  merged: ReturnType<typeof mergeProviderAnnouncements>['providerPricing'],
+  metadata: PeerMetadata | undefined,
+): SessionPricingMap {
+  const { services, providerDefaults, providerServices } = buildProviderPricingMaps(merged);
+  const firstDefaults = Object.values(providerDefaults)[0];
+  const unitBilledServices = [...collectUnitBilledServices(undefined, metadata)];
+  return {
+    defaults: firstDefaults ? { ...firstDefaults } : { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+    services,
+    ...(Object.keys(providerDefaults).length > 0 ? { providerDefaults } : {}),
+    ...(Object.keys(providerServices).length > 0 ? { providerServices } : {}),
+    ...(unitBilledServices.length > 0 ? { unitBilledServices } : {}),
+  };
+}
+
+export function announcedUnitModelFor(
+  unitModels: AcceptedUnitBillingModels | undefined,
+  provider: string,
+  service: string,
+  protocol: ServiceApiProtocol,
+): UnitBillingModelV1 | undefined {
+  if (!unitModels) return undefined;
+  const normalizedProvider = normalizeProvider(provider);
+  if (!Object.prototype.hasOwnProperty.call(unitModels, normalizedProvider)) return undefined;
+  const providerModels = unitModels[normalizedProvider];
+  if (!providerModels || !Object.prototype.hasOwnProperty.call(providerModels, service)) return undefined;
+  const serviceModels = providerModels[service];
+  if (!serviceModels || !Object.prototype.hasOwnProperty.call(serviceModels, protocol)) return undefined;
+  return serviceModels[protocol];
+}
+
+function sameUnitBillingModel(a: UnitBillingModelV1 | undefined, b: UnitBillingModelV1 | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.version !== b.version || a.components.length !== b.components.length) return false;
+  for (let i = 0; i < a.components.length; i += 1) {
+    const ca = a.components[i]!;
+    const cb = b.components[i]!;
+    if (ca.unit !== cb.unit || !Object.is(ca.priceUsd, cb.priceUsd)) return false;
+    const ma = ca.match;
+    const mb = cb.match;
+    const aKeys = ma ? Object.keys(ma).filter((k) => ma[k as keyof typeof ma] !== undefined) : [];
+    const bKeys = mb ? Object.keys(mb).filter((k) => mb[k as keyof typeof mb] !== undefined) : [];
+    if (aKeys.length !== bKeys.length) return false;
+    for (const key of aKeys) {
+      if (!mb || ma![key as keyof typeof ma] !== mb[key as keyof typeof mb]) return false;
+    }
+  }
+  return true;
+}
+
+function sameAcceptedUnitModels(a: AcceptedUnitBillingModels, b: AcceptedUnitBillingModels): boolean {
+  const aProviders = Object.keys(a);
+  const bProviders = Object.keys(b);
+  if (aProviders.length !== bProviders.length) return false;
+  for (const provider of aProviders) {
+    if (!Object.prototype.hasOwnProperty.call(b, provider)) return false;
+    const aServices = a[provider]!;
+    const bServices = b[provider]!;
+    const aServiceKeys = Object.keys(aServices);
+    const bServiceKeys = Object.keys(bServices);
+    if (aServiceKeys.length !== bServiceKeys.length) return false;
+    for (const service of aServiceKeys) {
+      if (!Object.prototype.hasOwnProperty.call(bServices, service)) return false;
+      const aProtocols = aServices[service]!;
+      const bProtocols = bServices[service]!;
+      const aProtoKeys = Object.keys(aProtocols);
+      const bProtoKeys = Object.keys(bProtocols);
+      if (aProtoKeys.length !== bProtoKeys.length) return false;
+      for (const proto of aProtoKeys) {
+        if (!Object.prototype.hasOwnProperty.call(bProtocols, proto)) return false;
+        if (!sameUnitBillingModel(aProtocols[proto as ServiceApiProtocol], bProtocols[proto as ServiceApiProtocol])) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
 }

@@ -15,10 +15,14 @@ import {
   SPENDING_AUTH_TYPES,
   RESERVE_AUTH_TYPES,
   makeChannelsDomain,
+  decodeSpendingAuthMetadata,
   encodeMetadata,
+  MAX_METADATA_SERVICES,
+  OTHER_SERVICES_METADATA_ID,
   ZERO_METADATA,
   zeroMetadataForHash,
   ZERO_METADATA_HASHES,
+  type DecodedSpendingAuthMetadata,
 } from './evm/signatures.js';
 import { debugLog, debugWarn } from '../utils/debug.js';
 import { formatRpcErrorForLog } from './rpc-error-log.js';
@@ -301,6 +305,171 @@ function workerTailGrows(latest: string | undefined, next: string): boolean {
   if (!nextTail) return false;
   const before = new Map((latestTail ?? []).map((entry) => [entry.worker.toLowerCase(), entry.cumulativeAmount]));
   return nextTail.some((entry) => entry.cumulativeAmount > (before.get(entry.worker.toLowerCase()) ?? 0n));
+}
+
+type TopLevelMetadataCounterKey = Exclude<
+  keyof DecodedSpendingAuthMetadata,
+  'version' | 'services' | 'workers'
+>;
+
+const TOP_LEVEL_METADATA_COUNTERS = {
+  cumulativeInputTokens: true,
+  cumulativeOutputTokens: true,
+  cumulativeRequestCount: true,
+  cumulativeOutputImages: true,
+  cumulativeVideoGenerations: true,
+  cumulativeVideoSeconds: true,
+  cumulativeInputCharacters: true,
+} as const satisfies Record<TopLevelMetadataCounterKey, true>;
+
+const TOP_LEVEL_METADATA_COUNTER_KEYS = Object.keys(
+  TOP_LEVEL_METADATA_COUNTERS,
+) as TopLevelMetadataCounterKey[];
+
+type ServiceCounterKey = Exclude<
+  keyof DecodedSpendingAuthMetadata['services'][number],
+  'serviceId'
+>;
+
+const SERVICE_COUNTERS = {
+  cumulativeAmount: true,
+  cumulativeInputTokens: true,
+  cumulativeCachedInputTokens: true,
+  cumulativeOutputTokens: true,
+  cumulativeRequestCount: true,
+  cumulativeOutputImages: true,
+  cumulativeVideoGenerations: true,
+  cumulativeVideoSeconds: true,
+  cumulativeInputCharacters: true,
+} as const satisfies Record<ServiceCounterKey, true>;
+
+const SERVICE_COUNTER_KEYS = Object.keys(SERVICE_COUNTERS) as ServiceCounterKey[];
+
+/**
+ * Whether `next` is a valid same-amount SpendingAuth metadata update that
+ * strictly advances at least one top-level or per-service counter relative to
+ * `latest` (for example draining deferred service spend or zero-priced pending
+ * usage into already-signed headroom at close or replacement) without
+ * regressing any metadata counter, existing service entry, or worker credit,
+ * and with total attributed service spend within `cumulativeAmount`.
+ */
+function serviceAttributionAdvances(
+  latest: string | undefined,
+  next: string,
+  cumulativeAmount: bigint,
+): boolean {
+  if (!latest || cumulativeAmount < 0n) return false;
+  let latestMeta: DecodedSpendingAuthMetadata;
+  let nextMeta: DecodedSpendingAuthMetadata;
+  try {
+    latestMeta = decodeSpendingAuthMetadata(latest);
+    nextMeta = decodeSpendingAuthMetadata(next);
+  } catch {
+    return false;
+  }
+
+  if (nextMeta.version < latestMeta.version) return false;
+
+  let anyAdvanced = false;
+  for (const key of TOP_LEVEL_METADATA_COUNTER_KEYS) {
+    if (nextMeta[key] < latestMeta[key]) return false;
+    if (nextMeta[key] > latestMeta[key]) anyAdvanced = true;
+  }
+
+  const nextWorkers = new Map<string, bigint>();
+  let nextWorkerSum = 0n;
+  for (const entry of nextMeta.workers ?? []) {
+    if (entry.cumulativeAmount < 0n) return false;
+    nextWorkers.set(entry.worker.toLowerCase(), entry.cumulativeAmount);
+    nextWorkerSum += entry.cumulativeAmount;
+  }
+  if (nextWorkerSum > cumulativeAmount) return false;
+  for (const entry of latestMeta.workers ?? []) {
+    const updated = nextWorkers.get(entry.worker.toLowerCase());
+    if (updated === undefined || updated < entry.cumulativeAmount) return false;
+  }
+
+  const nextServices = new Map<string, DecodedSpendingAuthMetadata['services'][number]>();
+  let totalServiceAmount = 0n;
+  // `decodeSpendingAuthMetadata` in packages/protocol/src/signatures.ts decodes
+  // every per-service counter as uint256 and supplies 0n for the field absent in v4.
+  for (const entry of nextMeta.services) {
+    const id = entry.serviceId.toLowerCase();
+    if (nextServices.has(id)) return false;
+    totalServiceAmount += entry.cumulativeAmount;
+    nextServices.set(id, entry);
+  }
+  if (totalServiceAmount > cumulativeAmount) return false;
+
+  const otherId = OTHER_SERVICES_METADATA_ID.toLowerCase();
+  const latestServices = new Map<string, DecodedSpendingAuthMetadata['services'][number]>();
+  let latestExplicitCount = 0;
+  for (const prev of latestMeta.services) {
+    const id = prev.serviceId.toLowerCase();
+    if (latestServices.has(id)) return false;
+    latestServices.set(id, prev);
+    if (id !== otherId) latestExplicitCount += 1;
+  }
+
+  // Legacy metadata persisted before the overflow reservation existed may carry
+  // >= MAX_METADATA_SERVICES explicit entries. Consolidating excess explicit
+  // entries into OTHER_SERVICES_METADATA_ID is allowed ONLY when EVERY vanished
+  // explicit entry's counters are fully and monotonically reconciled into
+  // OTHER_SERVICES_METADATA_ID (and OTHER itself never disappears).
+  const allowLegacyFold = latestExplicitCount >= MAX_METADATA_SERVICES;
+  const vanished = Object.fromEntries(
+    SERVICE_COUNTER_KEYS.map((key) => [key, 0n]),
+  ) as Record<ServiceCounterKey, bigint>;
+  let hasVanished = false;
+
+  for (const [id, prev] of latestServices) {
+    const updated = nextServices.get(id);
+    if (!updated) {
+      if (!allowLegacyFold || id === otherId) return false;
+      hasVanished = true;
+      for (const key of SERVICE_COUNTER_KEYS) {
+        vanished[key] += prev[key];
+      }
+      continue;
+    }
+    if (SERVICE_COUNTER_KEYS.some((key) => updated[key] < prev[key])) {
+      return false;
+    }
+  }
+
+  const prevOther = latestServices.get(otherId);
+  const nextOther = nextServices.get(otherId);
+  if (hasVanished) {
+    if (!nextOther) return false;
+    if (SERVICE_COUNTER_KEYS.some((key) => nextOther[key] < (prevOther?.[key] ?? 0n) + vanished[key])) {
+      return false;
+    }
+  }
+
+  if (anyAdvanced) return true;
+  for (const [id, updated] of nextServices) {
+    const prev = latestServices.get(id);
+    for (const key of SERVICE_COUNTER_KEYS) {
+      const baseline = id === otherId
+        ? (prevOther?.[key] ?? 0n) + vanished[key]
+        : (prev?.[key] ?? 0n);
+      if (updated[key] > baseline) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether `next` advances attribution relative to `latest` at the same signed
+ * cumulative amount, either by growing a colony-pool worker tail or by
+ * monotonically advancing per-service spend or usage attribution.
+ */
+function attributionAdvances(
+  latest: string | undefined,
+  next: string,
+  amount: bigint,
+): boolean {
+  return workerTailGrows(latest, next) || serviceAttributionAdvances(latest, next, amount);
 }
 
 export class SellerPaymentManager {
@@ -1210,8 +1379,14 @@ export class SellerPaymentManager {
               debugWarn(`[SellerPayment] Rejecting SpendingAuth re-signed at cumulative=${cumulativeAmount}: ${problem} channel=${channelId.slice(0, 18)}...`);
               return 'rejected';
             }
-            this._retainAuth(channelId, cumulativeAmount, payload);
-            debugLog(`[SellerPayment] SpendingAuth re-signed at cumulative=${cumulativeAmount} with new metadata — retained`);
+            const advances = retained.spendingAuthSig.length === 0
+              || attributionAdvances(retained.metadata, payload.metadata, cumulativeAmount);
+            if (advances) {
+              this._retainAuth(channelId, cumulativeAmount, payload);
+              debugLog(`[SellerPayment] SpendingAuth re-signed at cumulative=${cumulativeAmount} with new metadata — retained`);
+            } else {
+              debugLog(`[SellerPayment] Ignoring non-advancing same-amount SpendingAuth at cumulative=${cumulativeAmount} channel=${channelId.slice(0, 18)}...`);
+            }
           } else {
             debugLog(`[SellerPayment] Idempotent SpendingAuth (same cumulative=${cumulativeAmount}) — accepted`);
           }
@@ -3742,9 +3917,17 @@ export class SellerPaymentManager {
 
     const useSignedAuth = best.sig !== '0x' && best.amount > onChainSettled;
     const finalAmount = useSignedAuth ? best.amount : onChainSettled;
-    // At the settled amount the buyer's latest auth still goes along: Channels skips its
-    // check, but a colony pool verifies it and pays the worker attribution it carries from
-    // what earlier settlements held unattributed (a tail at the reserve ceiling).
+    // Deployed contract boundary (AntseedChannels.sol:295: `if (finalAmount > channel.settled) _settleSpend(...)`):
+    // - When `finalAmount > onChainSettled` (unsettled headroom), close() runs
+    //   `_settleSpend` and records the adopted service attribution metadata hash
+    //   and `ChannelSettled` event on-chain.
+    // - When `finalAmount === onChainSettled` (e.g. an idle settle() already
+    //   settled that signed amount on-chain), AntseedChannels skips `_settleSpend`,
+    //   so on-chain service attribution stays at what was already settled while
+    //   updated service attribution remains in the buyer's local record (funds
+    //   and refund are unaffected either way). The latest auth still goes along
+    //   because a colony pool verifies it and pays any worker attribution tail
+    //   from what earlier settlements held unattributed.
     const sendAuth = best.sig !== '0x' && best.amount >= onChainSettled;
     const metadata = sendAuth ? best.metadata : '0x';
     const sig = sendAuth ? best.sig : '0x';
@@ -3831,19 +4014,28 @@ export class SellerPaymentManager {
 
   /**
    * Take the buyer-supplied auth as our latest when it authorizes strictly more
-   * than the latest auth in memory. Persisted, its amount with its signature and
-   * metadata, so a crash between here and close() doesn't lose the higher claim.
+   * than the latest auth in memory, or carries a valid same-amount attribution
+   * update (a growing worker tail or monotonic service-attribution advance).
+   * Persisted, its amount with its signature and metadata, so a crash between
+   * here and close() doesn't lose the newer claim or attribution.
+   *
+   * On-chain recording boundary (`AntseedChannels.sol:295`): a same-amount close
+   * records updated service attribution on-chain ONLY when `finalAmount > channel.settled`
+   * (unsettled headroom); if that amount was already fully settled on-chain (e.g.
+   * by an idle settle), the close succeeds without error and funds are unaffected
+   * while updated service attribution remains in the buyer's local record.
    */
   private _adoptBuyerCloseAuth(channelId: string, buyerAuth: LatestAuth): void {
     const current = this._latestAuth.get(channelId);
-    // At the same amount it is adopted only to carry new worker attribution (a
-    // colony pool pays a tail signed at the settled amount on close): a tail
-    // crediting no worker more than the latest one is an older signature, and
-    // must not replace the newer one (or its usage).
-    const sameAmountTail = current !== undefined && current.cumulativeAmount === buyerAuth.cumulativeAmount
+    // At the same amount it is adopted only to carry newer attribution: a
+    // colony-pool worker tail that credits some worker more, or a monotonic
+    // per-service attribution advance (such as deferred service spend drained
+    // into signed headroom at close). Any older or regressing signature must
+    // not replace the newer authorization.
+    const sameAmountUpdate = current !== undefined && current.cumulativeAmount === buyerAuth.cumulativeAmount
       && current.metadataHash.toLowerCase() !== buyerAuth.metadataHash.toLowerCase()
-      && workerTailGrows(current.metadata, buyerAuth.metadata);
-    if (current && current.spendingAuthSig.length > 0 && current.cumulativeAmount >= buyerAuth.cumulativeAmount && !sameAmountTail) {
+      && attributionAdvances(current.metadata, buyerAuth.metadata, buyerAuth.cumulativeAmount);
+    if (current && current.spendingAuthSig.length > 0 && current.cumulativeAmount >= buyerAuth.cumulativeAmount && !sameAmountUpdate) {
       return;
     }
     const problem = this._workerTailProblem(channelId, buyerAuth.cumulativeAmount, buyerAuth.metadata);

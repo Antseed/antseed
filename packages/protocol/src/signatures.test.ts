@@ -20,9 +20,15 @@ import {
   METADATA_VERSION,
   getServiceMetadataId,
   makeChannelsDomain,
+  MAX_METADATA_SERVICES,
+  OTHER_SERVICES_METADATA_ID,
   signSpendingAuth,
   signReserveAuth,
+  withOtherServicesAmount,
+  withOtherServicesDelta,
+  withServiceMetadata,
   type DecodedSpendingAuthMetadata,
+  type SpendingAuthMetadata,
 } from './signatures.js';
 import type { WorkerAttribution } from './worker-attribution.js';
 import { buildConnectionAuthPayload } from './connection-auth.js';
@@ -215,6 +221,140 @@ describe('SpendingAuth metadata versions', () => {
   it('refuses versions it does not know', () => {
     const v3 = AbiCoder.defaultAbiCoder().encode(['uint256', 'uint256', 'uint256', 'uint256'], [3n, 1n, 1n, 1n]);
     expect(() => decodeSpendingAuthMetadata(v3)).toThrow('Unsupported SpendingAuth metadata version 3');
+  });
+});
+
+describe('withOtherServicesAmount', () => {
+  const base: SpendingAuthMetadata = {
+    cumulativeInputTokens: 0n,
+    cumulativeOutputTokens: 0n,
+    cumulativeRequestCount: 0n,
+    services: [],
+  };
+
+  it('ignores non-positive amounts', () => {
+    expect(withOtherServicesAmount(base, 0n)).toBe(base);
+    expect(withOtherServicesAmount(base, -5n)).toBe(base);
+  });
+
+  it('adds and increments the OTHER_SERVICES_METADATA_ID overflow entry without hashing it', () => {
+    const first = withOtherServicesAmount(base, 5_000n);
+    expect(first.services).toEqual([{
+      serviceId: OTHER_SERVICES_METADATA_ID,
+      cumulativeAmount: 5_000n,
+      cumulativeInputTokens: 0n,
+      cumulativeCachedInputTokens: 0n,
+      cumulativeOutputTokens: 0n,
+      cumulativeRequestCount: 0n,
+      cumulativeOutputImages: 0n,
+      cumulativeVideoGenerations: 0n,
+      cumulativeVideoSeconds: 0n,
+      cumulativeInputCharacters: 0n,
+    }]);
+    const second = withOtherServicesAmount(first, 2_500n);
+    expect(second.services).toEqual([{
+      ...first.services![0]!,
+      cumulativeAmount: 7_500n,
+    }]);
+  });
+
+  it('keeps entries sorted and bounded to MAX_METADATA_SERVICES when 32 explicit services already exist', () => {
+    const explicit = Array.from({ length: MAX_METADATA_SERVICES }, (_, i) => ({
+      serviceId: getServiceMetadataId(`svc-${i}`),
+      cumulativeAmount: BigInt((i + 1) * 1_000),
+      cumulativeInputTokens: 10n,
+      cumulativeCachedInputTokens: 0n,
+      cumulativeOutputTokens: 5n,
+      cumulativeRequestCount: 1n,
+      cumulativeOutputImages: 0n,
+      cumulativeVideoGenerations: 0n,
+      cumulativeVideoSeconds: 0n,
+      cumulativeInputCharacters: 0n,
+    }));
+    const updated = withOtherServicesAmount({ ...base, services: explicit }, 500n);
+    expect(updated.services).toHaveLength(MAX_METADATA_SERVICES);
+    const ids = updated.services!.map((entry) => entry.serviceId);
+    expect(ids).toEqual([...ids].sort());
+    // Smallest explicit service (svc-0, amount 1,000) folded into OTHER_SERVICES_METADATA_ID alongside the added 500.
+    const other = updated.services!.find((entry) => entry.serviceId === OTHER_SERVICES_METADATA_ID);
+    expect(other).toEqual(expect.objectContaining({
+      cumulativeAmount: 1_500n,
+      cumulativeRequestCount: 1n,
+    }));
+    expect(updated.services!.find((entry) => entry.serviceId === getServiceMetadataId('svc-0'))).toBeUndefined();
+  });
+
+  it('accumulates all 9 counters via withOtherServicesDelta and keeps legacy 32-entry withServiceMetadata bounded', () => {
+    const zeroDelta = {
+      amount: 0n,
+      inputTokens: 0n,
+      cachedInputTokens: 0n,
+      outputTokens: 0n,
+      requests: 0n,
+      outputImages: 0n,
+      videoGenerations: 0n,
+      videoSeconds: 0n,
+      inputCharacters: 0n,
+    };
+    expect(withOtherServicesDelta(base, zeroDelta)).toBe(base);
+    const first = withOtherServicesDelta(base, {
+      amount: 100n,
+      inputTokens: 10n,
+      cachedInputTokens: 2n,
+      outputTokens: 5n,
+      requests: 1n,
+      outputImages: 1n,
+      videoGenerations: 1n,
+      videoSeconds: 4n,
+      inputCharacters: 20n,
+    });
+    const second = withOtherServicesDelta(first, {
+      amount: 50n,
+      inputTokens: 3n,
+      cachedInputTokens: 1n,
+      outputTokens: 2n,
+      requests: 1n,
+      outputImages: 0n,
+      videoGenerations: 0n,
+      videoSeconds: 0n,
+      inputCharacters: 5n,
+    });
+    expect(second.services).toEqual([{
+      serviceId: OTHER_SERVICES_METADATA_ID,
+      cumulativeAmount: 150n,
+      cumulativeInputTokens: 13n,
+      cumulativeCachedInputTokens: 3n,
+      cumulativeOutputTokens: 7n,
+      cumulativeRequestCount: 2n,
+      cumulativeOutputImages: 1n,
+      cumulativeVideoGenerations: 1n,
+      cumulativeVideoSeconds: 4n,
+      cumulativeInputCharacters: 25n,
+    }]);
+
+    // Legacy 32 explicit services + a 33rd service through withServiceMetadata stays bounded to MAX_METADATA_SERVICES.
+    const explicit = Array.from({ length: MAX_METADATA_SERVICES }, (_, i) => ({
+      serviceId: getServiceMetadataId(`legacy-${i}`),
+      cumulativeAmount: BigInt((i + 1) * 100),
+      cumulativeInputTokens: 1n,
+      cumulativeCachedInputTokens: 0n,
+      cumulativeOutputTokens: 1n,
+      cumulativeRequestCount: 1n,
+      cumulativeOutputImages: 0n,
+      cumulativeVideoGenerations: 0n,
+      cumulativeVideoSeconds: 0n,
+      cumulativeInputCharacters: 0n,
+    }));
+    const withNew = withServiceMetadata({ ...base, services: explicit }, 'brand-new-33rd', {
+      ...zeroDelta,
+      amount: 50n,
+      requests: 1n,
+    });
+    expect(withNew.services).toHaveLength(MAX_METADATA_SERVICES);
+    expect(withNew.services!.find((entry) => entry.serviceId === OTHER_SERVICES_METADATA_ID)).toMatchObject({
+      cumulativeAmount: 150n,
+      cumulativeRequestCount: 2n,
+    });
   });
 });
 

@@ -20,7 +20,13 @@ import {
   type OneOffChannelPlan,
 } from '@antseed/protocol/messages';
 import { decodeOneOffChannelPlan } from '@antseed/protocol/payment-codec';
-import type { BuyerPaymentManager } from './buyer-payment-manager.js';
+import {
+  announcedPricingFor,
+  metadataTimestampOf,
+  type BuyerPaymentManager,
+  type LiveTokenQuoteBinding,
+  type SessionPricingMap,
+} from './buyer-payment-manager.js';
 import type { BuyerFreeUsageManager } from './buyer-free-usage-manager.js';
 import type { DepositsClient } from './deposits-client.js';
 import type { ChannelsClient } from './channels-client.js';
@@ -31,14 +37,24 @@ import {
   type StoredChannel,
 } from './channel-store-types.js';
 import { classifyOnChainChannel, type OnChainChannelState } from './channel-session-state.js';
-import { closedOnChain, reconcileStoredChannels, type ChannelReconcileResult } from './channel-reconcile.js';
+import { closedOnChain, reconcileStoredChannels, reserveCanNeverLand, type ChannelReconcileResult } from './channel-reconcile.js';
 import { peerIdToAddress } from '@antseed/protocol/peer-id';
 import { debugLog, debugWarn } from './debug.js';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
 import { parseResponseUsage } from './response-usage.js';
 import { usageForBilling } from './estimated-usage.js';
-import { computeCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
+import {
+  buildProviderPricingMaps,
+  computeCostUsdc,
+  estimateTokensFromBytesSampled,
+  isPricingWithinCeiling,
+  isValidTokenRate,
+  normalizeProvider,
+  priceUsageUsdc,
+  sameEffectiveServicePricing,
+  type ServicePricing,
+} from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
 import { nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
@@ -46,10 +62,11 @@ import type { UnitBillingModelV1, UnitBillingUsage } from '@antseed/protocol/bil
 import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
   captureUnitBillingContext,
-  computeFinalUnitBilling,
+  computeFinalUnitBillingDetails,
   estimateUnitRequestCost,
   extractUnitResponseUsage,
-  type FinalUnitBillingResult,
+  isUnitBilledProtocol,
+  type FinalUnitBillingDetails,
 } from './unit-billing.js';
 import { AntseedRequestError, buyerFault, peerFault } from './errors.js';
 
@@ -131,6 +148,8 @@ export interface SelectedBillingRoute {
   serviceApiProtocol: ServiceApiProtocol;
   unitModel?: UnitBillingModelV1;
   tokenPricing?: ServicePricing;
+  /** PeerMetadata.timestamp of the peer view this route was resolved from, if present. */
+  metadataTimestamp?: number | null;
   /** The service's announced video options, for pricing an omitted aspect ratio or audio setting. */
   videoOptions?: VideoOptions;
 }
@@ -182,6 +201,91 @@ function sameOneOffPlan(a: OneOffChannelPlan, b: OneOffChannelPlan): boolean {
 /** The session a payment call started on was retired or replaced while it awaited. */
 class SessionReplacedError extends AntseedRequestError {}
 
+/** The seller rejected or did not acknowledge a payment lock before timeout. */
+class LockConfirmationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'LockConfirmationError';
+  }
+}
+
+interface SupersededChannelInfo {
+  channelId: string;
+  committedFloor: bigint;
+}
+
+/** Decode a channel row carrying a persisted non-negative superseded floor. */
+function readSupersededChannel(row: StoredChannel | null | undefined): SupersededChannelInfo | undefined {
+  if (
+    !row
+    || (row.status !== CHANNEL_STATUS.ACTIVE && row.status !== CHANNEL_STATUS.GHOST)
+    || row.supersededCommittedFloor == null
+  ) {
+    return undefined;
+  }
+  const committedFloor = safeBigInt(row.supersededCommittedFloor);
+  if (committedFloor === null || committedFloor < 0n) return undefined;
+  return { channelId: row.sessionId, committedFloor };
+}
+
+function replacementReserve(
+  deposit: bigint,
+  settled: bigint,
+  signedFloor: bigint,
+): { committedFloor: bigint; releasableReserve: bigint } {
+  const committedFloor = settled > signedFloor ? settled : signedFloor;
+  const releasableReserve = deposit > committedFloor ? deposit - committedFloor : 0n;
+  return { committedFloor, releasableReserve };
+}
+
+function peerDefaultRates(peer: BuyerPeerView): ServicePricing {
+  return {
+    inputUsdPerMillion: peer.defaultInputUsdPerMillion ?? 0,
+    outputUsdPerMillion: peer.defaultOutputUsdPerMillion ?? 0,
+    ...(peer.defaultCachedInputUsdPerMillion !== undefined
+      ? { cachedInputUsdPerMillion: peer.defaultCachedInputUsdPerMillion }
+      : {}),
+  };
+}
+
+interface PendingPriceMismatchReplacement {
+  channelId: string;
+  committedFloor: bigint;
+  releasableReserve: bigint;
+  deposit: bigint;
+}
+
+type SessionRecoveryResult =
+  | { outcome: 'recovered' }
+  | { outcome: 'unconfirmed'; reason: 'insufficient_deposits' | 'rpc_unavailable' }
+  | {
+      outcome: 'replace';
+      /**
+       * Present on stripped-excess catch-up replacement (even when
+       * `releasableReserve` is `0n`), carrying the still-ACTIVE superseded
+       * channel and its unspent reserve that this same seller's
+       * `_closeSupersededChannel` releases before locking a replacement
+       * `ReserveAuth`. The old channel stays `ACTIVE` until replacement succeeds.
+       */
+      priceMismatch?: PendingPriceMismatchReplacement;
+    };
+
+interface TriggeringRoute {
+  provider?: string;
+  service?: string;
+}
+
+/** Extract the normalized `x-antseed-provider` header from a request, if set. */
+export function extractRequestedProvider(request: SerializedHttpRequest): string | null {
+  for (const [header, value] of Object.entries(request.headers)) {
+    if (header.toLowerCase() === 'x-antseed-provider' && typeof value === 'string') {
+      const normalized = normalizeProvider(value);
+      if (normalized.length > 0) return normalized;
+    }
+  }
+  return null;
+}
+
 export class BuyerPaymentNegotiator {
   private readonly _bpm: BuyerPaymentManager;
   private readonly _depositsClient: DepositsClient | null;
@@ -193,6 +297,22 @@ export class BuyerPaymentNegotiator {
   private readonly _sellerAddressResolver?: SellerAddressResolver;
   private readonly _isChainReachable: (() => boolean) | null;
   private readonly _onChainReadFailure: (() => void) | null;
+  /**
+   * Per-seller superseded channel awaiting `_closeSupersededChannel` on a
+   * replacement whose pending ReserveAuth has not yet confirmed.
+   * Strictly scoped to the same seller peerId.
+   */
+  private readonly _supersededChannels = new Map<string, SupersededChannelInfo>();
+  /**
+   * Per-seller failed price-mismatch replacement due to insufficient deposits,
+   * used to fail fast on subsequent requests without re-attempting replacement
+   * until available deposits increase or the channel changes.
+   */
+  private readonly _failedPriceMismatchReplacements = new Map<string, {
+    channelId: string;
+    requiredReserve: bigint;
+    observedAvailable: bigint;
+  }>();
 
   /** Tracks which seller peers the buyer has already negotiated payment for. */
   private readonly _lockedPeers = new Set<string>();
@@ -258,6 +378,7 @@ export class BuyerPaymentNegotiator {
     if (channelsClient) {
       bpm.setChannelDepositReader(async (channelId) => (await channelsClient.getSession(channelId)).deposit);
     }
+    this._hydrateSupersededChannels();
   }
 
   get bpm(): BuyerPaymentManager {
@@ -289,7 +410,19 @@ export class BuyerPaymentNegotiator {
     const pmux = new PaymentMux(conn);
     this._muxes.set(peerId, pmux);
 
-    pmux.onAuthAck((payload) => this._bpm.handleAuthAck(peerId, payload));
+    pmux.onAuthAck((payload) => {
+      return this._bpm.handleAuthAck(peerId, payload).then(async () => {
+        const superseded = this._supersededChannels.get(peerId);
+        if (
+          superseded
+          && superseded.channelId.toLowerCase() !== payload.channelId.toLowerCase()
+          && this._bpm.isLockConfirmed(peerId)
+          && this._bpm.getActiveSession(peerId)?.sessionId.toLowerCase() === payload.channelId.toLowerCase()
+        ) {
+          await this._completeReplacementNegotiation(peerId, superseded.channelId);
+        }
+      });
+    });
 
     pmux.onFreeUsageAck((payload) => {
       this._freeUsageManager?.handleAck(peerId, payload);
@@ -352,6 +485,51 @@ export class BuyerPaymentNegotiator {
   }
 
   /**
+   * Synchronize refreshed discovery metadata for `peer` with the payment manager
+   * so any live 402 token quote is superseded once fresh metadata arrives.
+   */
+  syncPeerMetadata(peer: BuyerPeerView): void {
+    this._bpm.syncPeerMetadataPricing(
+      peer.peerId,
+      () => this._buildPricingMap(peer),
+      metadataTimestampOf(peer.metadata),
+      peer.metadata,
+    );
+  }
+
+  /**
+   * Overlay any accepted discovery pricing snapshot (token pricing, unit model
+   * removal or replacement, and timestamp) onto `route`.
+   */
+  resolveAnnouncedBillingRoute(route: SelectedBillingRoute): {
+    route: SelectedBillingRoute;
+    usedAcceptedSnapshot: boolean;
+  } {
+    const acceptedRoutePricing = this._bpm.getAcceptedAnnouncedRoutePricing?.(
+      route.sellerPeerId,
+      route.metadataTimestamp ?? null,
+      route.provider,
+      route.service,
+      route.serviceApiProtocol,
+    ) ?? null;
+    if (!acceptedRoutePricing) {
+      return { route, usedAcceptedSnapshot: false };
+    }
+    const { unitModel: _staleUnitModel, ...routeWithoutUnitModel } = route;
+    return {
+      route: {
+        ...routeWithoutUnitModel,
+        tokenPricing: acceptedRoutePricing.tokenPricing,
+        ...(acceptedRoutePricing.unitModel ? { unitModel: acceptedRoutePricing.unitModel } : {}),
+        ...(acceptedRoutePricing.metadataTimestamp !== null
+          ? { metadataTimestamp: acceptedRoutePricing.metadataTimestamp }
+          : {}),
+      },
+      usedAcceptedSnapshot: true,
+    };
+  }
+
+  /**
    * `maxVideoCostUsdc` is the most the caller may spend on this request (for
    * example what is left of a gateway key's spend limit): a video priced above
    * it is refused before any job starts. Returns a video create's price.
@@ -363,20 +541,22 @@ export class BuyerPaymentNegotiator {
     maxVideoCostUsdc?: bigint,
   ): bigint | undefined {
     if (route) {
+      const { route: effectiveRoute } = this.resolveAnnouncedBillingRoute(route);
+      const effectiveUnitModel = effectiveRoute.unitModel;
       const isVideo = Boolean(nativeVideoRoute(request));
       let captured;
       let estimatedCost = 0n;
       try {
         captured = captureUnitBillingContext({
-          sellerPeerId: route.sellerPeerId,
-          provider: route.provider,
-          service: route.service,
-          serviceApiProtocol: route.serviceApiProtocol,
+          sellerPeerId: effectiveRoute.sellerPeerId,
+          provider: effectiveRoute.provider,
+          service: effectiveRoute.service,
+          serviceApiProtocol: effectiveRoute.serviceApiProtocol,
           request,
-          ...(route.videoOptions ? { videoOptions: route.videoOptions } : {}),
+          ...(effectiveRoute.videoOptions ? { videoOptions: effectiveRoute.videoOptions } : {}),
         });
-        if (isVideo && captured.requestFacts.kind === 'video' && route.unitModel) {
-          estimatedCost = estimateUnitRequestCost(route.unitModel, captured.context, captured.requestUsage);
+        if (isVideo && captured.requestFacts.kind === 'video' && effectiveUnitModel) {
+          estimatedCost = estimateUnitRequestCost(effectiveUnitModel, captured.context, captured.requestUsage);
         }
       } catch (cause) {
         if (!isVideo) throw cause;
@@ -394,12 +574,14 @@ export class BuyerPaymentNegotiator {
           'buyer-budget-too-low',
         );
       }
+      const liveTokenQuote = this._bpm.getLiveTokenQuote(effectiveRoute.sellerPeerId, effectiveRoute.provider, effectiveRoute.service) ?? undefined;
+      const effectiveTokenPricing = liveTokenQuote ?? effectiveRoute.tokenPricing;
       this._bpm.trackRequestBilling(request.requestId, {
         context: captured.context,
         requestFacts: captured.requestFacts,
         ...(estimatedCost > 0n ? { estimatedCostUsdc: estimatedCost } : {}),
-        ...(route.unitModel ? { unitModel: route.unitModel } : {}),
-        ...(route.tokenPricing ? { tokenPricing: route.tokenPricing } : {}),
+        ...(effectiveUnitModel ? { unitModel: effectiveUnitModel } : {}),
+        ...(effectiveTokenPricing ? { tokenPricing: effectiveTokenPricing } : {}),
       });
       return isVideo ? estimatedCost : undefined;
     } else {
@@ -618,13 +800,28 @@ export class BuyerPaymentNegotiator {
       );
     }
 
-    const recovered = await this._withPaymentWork(peer.peerId, () => this._recoverExistingSession(peer, conn, this._bpm.getActiveSession(peer.peerId)));
-    if (!recovered && this._bpm.hasPendingReserveAuth(peer.peerId)) {
-      throw buyerFault(
-        `Unable to reconcile pending reserve for ${peer.peerId.slice(0, 12)}...`,
-        'buyer-session-state',
-      );
-    }
+    await this._withPaymentWork(peer.peerId, async () => {
+      const session = this._bpm.getActiveSession(peer.peerId);
+      const recovery = await this._recoverExistingSession(peer, conn, session);
+      if (recovery.outcome === 'recovered') {
+        if (session && this._isLiveChannel(peer.peerId, session.sessionId) && !this._bpm.isOpeningReservePending(peer.peerId)) {
+          await this._finishRecoveredReplacement(peer.peerId);
+        }
+        return;
+      }
+      if (recovery.outcome === 'unconfirmed' && recovery.reason === 'insufficient_deposits') {
+        throw buyerFault(
+          OUT_OF_CREDITS_MESSAGE,
+          'buyer-deposits-insufficient',
+        );
+      }
+      if (this._bpm.hasPendingReserveAuth(peer.peerId)) {
+        throw buyerFault(
+          `Unable to reconcile pending reserve for ${peer.peerId.slice(0, 12)}...`,
+          'buyer-session-state',
+        );
+      }
+    });
   }
 
   /**
@@ -637,13 +834,21 @@ export class BuyerPaymentNegotiator {
   }
 
   /** peerId-only variant of sendPostResponseAuth. */
-  async sendPostResponseAuthTo(peerId: PeerId, conn: BuyerConnection): Promise<void> {
+  async sendPostResponseAuthTo(
+    peerId: PeerId,
+    conn: BuyerConnection,
+    options?: { skipTopUp?: boolean },
+  ): Promise<void> {
     if (!this._lockedPeers.has(peerId)) return;
     if (!this._lastResponseCost.has(peerId)) return;
-    await this._withPaymentWork(peerId, () => this._sendPerRequestAuth(peerId, conn));
+    await this._withPaymentWork(peerId, () => this._sendPerRequestAuth(peerId, conn, options));
   }
 
-  private async _sendPerRequestAuth(peerId: PeerId, conn: BuyerConnection): Promise<void> {
+  private async _sendPerRequestAuth(
+    peerId: PeerId,
+    conn: BuyerConnection,
+    options?: { skipTopUp?: boolean },
+  ): Promise<void> {
     const peer = { peerId };
     const pmux = this.getOrCreatePaymentMux(peer.peerId, conn);
 
@@ -667,7 +872,7 @@ export class BuyerPaymentNegotiator {
       this._lastResponseCost.delete(peer.peerId);
       debugLog(`[BuyerNegotiator] Per-request SpendingAuth sent to ${peer.peerId.slice(0, 12)}... cumulative=${payload.cumulativeAmount}`);
 
-      if (topUpNeeded && this._isLiveChannel(peer.peerId, payload.channelId)) {
+      if (!options?.skipTopUp && topUpNeeded && this._isLiveChannel(peer.peerId, payload.channelId)) {
         debugLog(`[BuyerNegotiator] Reserve top-up needed for ${peer.peerId.slice(0, 12)}...`);
         await this._bpm.topUpReserve(peer.peerId, pmux);
       }
@@ -704,7 +909,12 @@ export class BuyerPaymentNegotiator {
   private async _requestChannelClose(
     peerId: PeerId,
     conn: BuyerConnection,
-    { includeAuth = true, timeoutMs = CLOSE_REQUEST_TIMEOUT_MS, maxCumulative, channelId }: Parameters<BuyerPaymentNegotiator['requestChannelClose']>[2] = {},
+    {
+      includeAuth = true,
+      timeoutMs = CLOSE_REQUEST_TIMEOUT_MS,
+      maxCumulative,
+      channelId,
+    }: Parameters<BuyerPaymentNegotiator['requestChannelClose']>[2] = {},
   ): Promise<CloseChannelResultPayload> {
     if (this._pendingCloseRequests.has(peerId)) {
       throw new Error(`A channel close request is already in flight for ${peerId.slice(0, 12)}...`);
@@ -727,7 +937,8 @@ export class BuyerPaymentNegotiator {
     // A close request can carry a claimable SpendingAuth. If persisting the
     // outstanding response authorization fails, abort rather than signing and
     // transmitting another authorization from non-durable in-memory state.
-    await this.sendPostResponseAuthTo(peerId, conn);
+    // Never trigger a reserve top-up while closing the channel.
+    await this.sendPostResponseAuthTo(peerId, conn, { skipTopUp: true });
     if (!this._isLiveChannel(peerId, session.sessionId)) {
       throw buyerFault(
         `Payment channel ${session.sessionId.slice(0, 18)}... with seller ${peerId.slice(0, 12)}... was retired before it could be closed`,
@@ -812,6 +1023,43 @@ export class BuyerPaymentNegotiator {
     return this._withPaymentWork(peer.peerId, () => this._handle402(response, peer, conn, req, inFlightRequests));
   }
 
+  private _extractTriggeringRoute(peer: BuyerPeerView, req: SerializedHttpRequest): TriggeringRoute {
+    const billing = this._bpm.getRequestBilling(req.requestId);
+    if (billing) {
+      return {
+        provider: billing.context.provider,
+        service: billing.context.service,
+      };
+    }
+    let service = this._bpm.getTrackedRequestService(req.requestId);
+    if (!service && req.body.length > 0) {
+      const parsed = tryParseJsonObject(req.body);
+      if (typeof parsed?.model === 'string' && parsed.model.trim().length > 0) {
+        service = parsed.model.trim();
+      }
+    }
+    let provider = extractRequestedProvider(req) ?? undefined;
+    if (!provider && peer.providerPricing) {
+      const entries = Object.entries(peer.providerPricing);
+      if (service) {
+        const offering = entries.filter(([, entry]) => entry.services && Object.prototype.hasOwnProperty.call(entry.services, service));
+        if (offering.length === 1) {
+          provider = offering[0]![0];
+        }
+      }
+      if (!provider && entries.length === 1) {
+        provider = entries[0]![0];
+      }
+    }
+    if (!provider && peer.providers?.length === 1) {
+      provider = peer.providers[0];
+    }
+    return {
+      ...(provider ? { provider } : {}),
+      ...(service ? { service } : {}),
+    };
+  }
+
   private async _handle402(
     response: SerializedHttpResponse,
     peer: BuyerPeerView,
@@ -819,6 +1067,10 @@ export class BuyerPaymentNegotiator {
     req: SerializedHttpRequest,
     inFlightRequests = 1,
   ): Promise<Handle402Result> {
+    // Capture the triggering provider + service before any session retirement
+    // clears request billing entries, so a live 402 token quote binds cleanly
+    // to this route on replacement.
+    const triggeringRoute = this._extractTriggeringRoute(peer, req);
     const hadLockedSession = this._lockedPeers.has(peer.peerId);
     const directPaymentBody = parsePaymentRequiredBody(response.body);
     const responseAlreadyHasRequirements = Boolean(directPaymentBody?.minBudgetPerRequest);
@@ -1026,22 +1278,141 @@ export class BuyerPaymentNegotiator {
     // What the 402 asks of another channel is never signed on the live one.
     const liveTarget = aboutOtherChannel ? null : requiredCumulativeTarget;
 
+    // Fast-fail when a prior price-mismatch replacement on this same active
+    // channel already failed with insufficient_deposits and available deposits
+    // have not increased since: avoids spinning recovery/flushes on every
+    // request while keeping the old channel ACTIVE for operator withdrawal.
+    const failedReplacement = session != null && !aboutOtherChannel
+      ? this._failedPriceMismatchReplacements.get(peer.peerId)
+      : undefined;
+    if (
+      failedReplacement
+      && session != null
+      && failedReplacement.channelId === session.sessionId
+      && liveTarget != null
+      && liveTarget > 0n
+      && this._bpm.isCatchUpCoveredAfterPriceMismatchStrip(peer.peerId, liveTarget)
+      && (requestedReserveAmount == null || requestedReserveAmount >= failedReplacement.requiredReserve)
+      && this._depositsClient
+      && (!this._isChainReachable || this._isChainReachable())
+    ) {
+      try {
+        const balance = await this._depositsClient.getBuyerBalance(this._identity.wallet.address);
+        if (balance.available <= failedReplacement.observedAvailable) {
+          return returnPaymentRequired(
+            'insufficient_deposits',
+            `buyer available deposits ${balance.available} unchanged since failed price-mismatch replacement`,
+          );
+        }
+        this._failedPriceMismatchReplacements.delete(peer.peerId);
+      } catch (err) {
+        debugWarn(`[BuyerNegotiator] Failed to check buyer balance: ${err instanceof Error ? err.message : err}`);
+        this._onChainReadFailure?.();
+      }
+    }
+
     const hasActiveSession = hadLockedSession || session != null;
 
+    let sameSellerReleasableReserve = 0n;
+    let priceMismatchReplacement = false;
+    let pendingSuperseded: PendingPriceMismatchReplacement | null = null;
+
     if (channelExhausted && hasActiveSession && !aboutOtherChannel) {
-      debugLog(
-        `[BuyerNegotiator] Channel exhausted for ${peer.peerId.slice(0, 12)}... ` +
-        `(required=${requiredCumulativeTarget ?? 'n/a'} > reserveMax=${sellerReserveMax ?? 'n/a'}) — ` +
-        `retiring session and renegotiating a fresh reserve`,
-      );
-      // 'ghost' rather than 'settled' — buyer hasn't observed the on-chain
-      // settle land. Matches the other buyer-side give-up-locally callsites.
-      this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
-      this._forgetSellerSession(peer.peerId);
+      const coveredAfterPriceMismatchStrip = session != null
+        && liveTarget != null
+        && liveTarget > 0n
+        && this._bpm.isCatchUpCoveredAfterPriceMismatchStrip(peer.peerId, liveTarget);
+      if (coveredAfterPriceMismatchStrip) {
+        // Seller raw uncapped spend crossed reserveMax (channel_exhausted) while
+        // buyer capped spend stayed below it, and the seller's async close may
+        // still be waiting on catch-up or chain confirmation. Keep the old
+        // channel ACTIVE while persisting its superseded floor, and ghost it
+        // ONLY after the replacement channel succeeds.
+        const onChain = await this._getOnChainSessionState(session.sessionId);
+        if (!this._isLiveChannel(peer.peerId, session.sessionId)) {
+          if (this._bpm.getActiveSession(peer.peerId)) {
+            await this._negotiationLocks.get(peer.peerId)?.catch(() => undefined);
+            return { action: 'retry' };
+          }
+        } else if (onChain !== null && (!onChain.exists || onChain.status !== CHANNEL_STATUS.ACTIVE)) {
+          // The seller's async close already landed on-chain; its unused reserve
+          // is back in available balance, so retire without double-crediting.
+          this._clearChannelSupersededFloor(session.sessionId);
+          this._retireIfNotOpenOnChain(peer.peerId, onChain);
+          await this._channelStore?.flush?.();
+          this._forgetSellerSession(peer.peerId);
+        } else {
+          const deposit = onChain?.channel.deposit ?? 0n;
+          const settled = onChain?.channel.settled ?? 0n;
+          let signedBefore = this._bpm.getHighestSignedAmount(session);
+          let checkpoint: {
+            superseded: SupersededChannelInfo;
+            committedFloor: bigint;
+            releasableReserve: bigint;
+          } | null = null;
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            const { committedFloor, releasableReserve } = replacementReserve(deposit, settled, signedBefore);
+            const superseded: SupersededChannelInfo = { channelId: session.sessionId, committedFloor };
+            await this._persistSupersededChannel(superseded);
+            if (!this._isLiveChannel(peer.peerId, session.sessionId)) {
+              if (this._bpm.getActiveSession(peer.peerId)) {
+                await this._negotiationLocks.get(peer.peerId)?.catch(() => undefined);
+                return { action: 'retry' };
+              }
+              break;
+            }
+            const latestSigned = this._bpm.getHighestSignedAmount(session);
+            if (latestSigned <= signedBefore) {
+              checkpoint = { superseded, committedFloor, releasableReserve };
+              break;
+            }
+            if (attempt === 1) {
+              // Signing kept advancing during the second checkpoint flush:
+              // clear the stale checkpoint, leave the channel ACTIVE, and
+              // retry recovery from the new signed amount.
+              this._clearChannelSupersededFloor(session.sessionId);
+              await this._channelStore?.flush?.();
+              return { action: 'retry' };
+            }
+            signedBefore = latestSigned;
+          }
+          if (checkpoint) {
+            const releasable = onChain !== null ? checkpoint.releasableReserve : 0n;
+            this._supersededChannels.set(peer.peerId, checkpoint.superseded);
+            priceMismatchReplacement = true;
+            sameSellerReleasableReserve = releasable;
+            pendingSuperseded = {
+              channelId: session.sessionId,
+              committedFloor: checkpoint.committedFloor,
+              releasableReserve: releasable,
+              deposit,
+            };
+            debugWarn(
+              `[BuyerNegotiator] Channel exhausted for ${peer.peerId.slice(0, 12)}... covered by stripped price-mismatch excess ` +
+              `(required=${requiredCumulativeTarget ?? 'n/a'} > reserveMax=${sellerReserveMax ?? 'n/a'}, ` +
+              `floor=${checkpoint.committedFloor}, releasable=${sameSellerReleasableReserve}); keeping channel active until replacement succeeds`,
+            );
+          }
+        }
+      } else {
+        debugLog(
+          `[BuyerNegotiator] Channel exhausted for ${peer.peerId.slice(0, 12)}... ` +
+          `(required=${requiredCumulativeTarget ?? 'n/a'} > reserveMax=${sellerReserveMax ?? 'n/a'}) — ` +
+          `retiring session and renegotiating a fresh reserve`,
+        );
+        // 'ghost' rather than 'settled' — buyer hasn't observed the on-chain
+        // settle land. Matches the other buyer-side give-up-locally callsites.
+        // Clear any stale supersededCommittedFloor left on this row by an earlier
+        // aborted price-mismatch replacement before marking it GHOST.
+        if (session) this._clearChannelSupersededFloor(session.sessionId);
+        this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
+        await this._channelStore?.flush?.();
+        this._forgetSellerSession(peer.peerId);
+      }
     } else if (hasActiveSession) {
-      let recovered: boolean;
+      let recovery: SessionRecoveryResult;
       try {
-        recovered = await this._recoverExistingSession(
+        recovery = await this._recoverExistingSession(
           peer,
           conn,
           session,
@@ -1052,6 +1423,13 @@ export class BuyerPaymentNegotiator {
           inFlightRequests,
         );
       } catch (err) {
+        if (err instanceof LockConfirmationError && this._hasSupersededChannel(peer.peerId)) {
+          return returnNegotiationFailure(
+            'replacement_channel_unconfirmed',
+            'Replacement payment channel was not confirmed by the seller. Retry the request.',
+            503,
+          );
+        }
         if (!(err instanceof SessionReplacedError)) throw err;
         // After a restart every parked request's 402 recovers the same
         // channel. One of them found it closed and retired it while this one
@@ -1061,36 +1439,75 @@ export class BuyerPaymentNegotiator {
           await this._negotiationLocks.get(peer.peerId)?.catch(() => undefined);
           return { action: 'retry' };
         }
-        recovered = false;
+        recovery = { outcome: 'replace' };
       }
-      if (recovered) {
+      if (recovery.outcome === 'recovered') {
+        await this._finishRecoveredReplacement(peer.peerId);
         return { action: 'retry' };
       }
-
-      // Older stored sessions for this seller (e.g. from a reserve that never
-      // locked) would each block a fresh reserve; check every one on-chain.
-      await this._retireSessionsClosedOnChain(peer.peerId);
-
-      const stale = this._bpm.getActiveSession(peer.peerId);
-      if (stale && await this._canRetireStaleSessionWithoutOnChainProof() && this._isLiveChannel(peer.peerId, stale.sessionId)) {
-        this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
+      if (recovery.outcome === 'unconfirmed') {
+        if (recovery.reason === 'insufficient_deposits') {
+          return returnPaymentRequired(
+            'insufficient_deposits',
+            'buyer available deposits are below pending reserve',
+          );
+        }
+        return this._hasSupersededChannel(peer.peerId)
+          ? returnNegotiationFailure(
+            'replacement_channel_unconfirmed',
+            'Replacement payment channel was not confirmed by the seller. Retry the request.',
+            503,
+          )
+          : returnNegotiationFailure(
+            'existing_channel_still_active',
+            'An existing payment channel could not be recovered automatically. Close or recover the channel and retry.',
+            503,
+          );
       }
+      if (recovery.priceMismatch) {
+        priceMismatchReplacement = true;
+        sameSellerReleasableReserve = recovery.priceMismatch.releasableReserve;
+        pendingSuperseded = recovery.priceMismatch;
+      } else {
+        // Older stored sessions for this seller (e.g. from a reserve that never
+        // locked) would each block a fresh reserve; check every one on-chain.
+        await this._retireSessionsClosedOnChain(peer.peerId);
 
-      if (this._bpm.getActiveSession(peer.peerId)) {
-        // Usually transient (the seller was busy, or a chain read failed): a
-        // retryable 503 lets routers fail over and clients retry.
-        return returnNegotiationFailure(
-          'existing_channel_still_active',
-          'An existing payment channel could not be recovered automatically. Close or recover the channel and retry.',
-          503,
-        );
+        const stale = this._bpm.getActiveSession(peer.peerId);
+        if (
+          stale
+          && await this._canRetireStaleSessionWithoutOnChainProof()
+          && this._isLiveChannel(peer.peerId, stale.sessionId)
+        ) {
+          this._clearChannelSupersededFloor(stale.sessionId);
+          this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
+        }
+
+        if (this._bpm.getActiveSession(peer.peerId)) {
+          // Usually transient (the seller was busy or a chain read failed):
+          // a retryable 503 lets routers fail over and clients retry rather than
+          // reporting insufficient_deposits.
+          return returnNegotiationFailure(
+            'existing_channel_still_active',
+            'An existing payment channel could not be recovered automatically. Close or recover the channel and retry.',
+            503,
+          );
+        }
+
+        this._forgetSellerSession(peer.peerId);
       }
+    }
 
-      this._forgetSellerSession(peer.peerId);
+    if (!priceMismatchReplacement && this._hasSupersededChannel(peer.peerId)) {
+      sameSellerReleasableReserve = await this._readSupersededReleasableReserve(peer.peerId);
+      priceMismatchReplacement = this._supersededChannels.has(peer.peerId);
     }
 
     // Check if we can pay before attempting negotiation
     if (!this._depositsClient) {
+      if (pendingSuperseded) {
+        await this._rollbackPendingSuperseded(peer.peerId, pendingSuperseded.channelId);
+      }
       return returnNegotiationFailure(
         'deposits_not_configured',
         'Buyer deposits are not configured, so automatic payment negotiation is unavailable.',
@@ -1101,9 +1518,12 @@ export class BuyerPaymentNegotiator {
     // Check on-chain balance before sending ReserveAuth. The seller locks the full
     // reserve ceiling on-chain, so a positive-but-too-small available balance would
     // otherwise make reserve()/topUp() revert with InsufficientBalance and trigger a
-    // noisy 402/auth-rejection retry loop. Skipped while the chain RPC is known
-    // to be unreachable: the check is best-effort, and negotiation itself only
-    // signs off-chain — a seller that can reach the chain still settles fine.
+    // noisy 402/auth-rejection retry loop. On a same-seller stripped-excess
+    // replacement, the seller's `_closeSupersededChannel` closes the old channel
+    // at accepted before locking the new reserve, so credit that same-seller
+    // releasable reserve here. Skipped while the chain RPC is known to be
+    // unreachable: the check is best-effort, and negotiation itself only signs
+    // off-chain — a seller that can reach the chain still settles fine.
     if (this._isChainReachable && !this._isChainReachable()) {
       debugWarn(
         `[BuyerNegotiator] Chain RPC unreachable — skipping balance precheck for ${peer.peerId.slice(0, 12)}...`,
@@ -1112,19 +1532,40 @@ export class BuyerPaymentNegotiator {
       try {
         const buyerAddr = this._identity.wallet.address;
         const balance = await this._depositsClient.getBuyerBalance(buyerAddr);
-        if (balance.available <= 0n) {
-          return returnPaymentRequired('insufficient_deposits', 'buyer deposits balance is zero');
+        const effectiveAvailable = balance.available + sameSellerReleasableReserve;
+        const insufficientReason = effectiveAvailable <= 0n
+          ? 'buyer deposits balance is zero'
+          : requestedReserveAmount != null && effectiveAvailable < requestedReserveAmount
+            ? `buyer available deposits ${effectiveAvailable} are below requested reserve ${requestedReserveAmount}`
+            : null;
+        if (insufficientReason !== null) {
+          if (pendingSuperseded) {
+            this._failedPriceMismatchReplacements.set(peer.peerId, {
+              channelId: pendingSuperseded.channelId,
+              requiredReserve: requestedReserveAmount ?? 0n,
+              observedAvailable: balance.available,
+            });
+            await this._rollbackPendingSuperseded(peer.peerId, pendingSuperseded.channelId);
+          }
+          return returnPaymentRequired('insufficient_deposits', insufficientReason);
         }
-        if (requestedReserveAmount != null && balance.available < requestedReserveAmount) {
-          return returnPaymentRequired(
-            'insufficient_deposits',
-            `buyer available deposits ${balance.available} are below requested reserve ${requestedReserveAmount}`,
-          );
-        }
+        this._failedPriceMismatchReplacements.delete(peer.peerId);
       } catch (err) {
         debugWarn(`[BuyerNegotiator] Failed to check buyer balance: ${err instanceof Error ? err.message : err}`);
         this._onChainReadFailure?.();
       }
+    }
+
+    // Carry any deferred service attribution / usage into the superseded
+    // channel at the SAME signed amount before sending the replacement
+    // ReserveAuth so the seller adopts it before `_closeSupersededChannel`.
+    if (pendingSuperseded && this._isLiveChannel(peer.peerId, pendingSuperseded.channelId)) {
+      const pmux = this.getOrCreatePaymentMux(peer.peerId, conn);
+      await this._bpm.refreshDeferredAuthForSettlement?.(
+        peer.peerId,
+        pmux,
+        pendingSuperseded.deposit > 0n ? { maxCumulative: pendingSuperseded.deposit } : {},
+      );
     }
 
     // Re-buffer the PaymentRequired so _doNegotiatePayment can consume it
@@ -1134,13 +1575,33 @@ export class BuyerPaymentNegotiator {
       this._bufferedPaymentRequired.set(peer.peerId, bodyRequirements);
     }
 
+    if (pendingSuperseded) {
+      // Allow _doNegotiatePayment to run while keeping the superseded channel
+      // ACTIVE in storage until replacement succeeds.
+      this._lockedPeers.delete(peer.peerId);
+    }
+
     debugLog(`[BuyerNegotiator] Got 402 from ${peer.peerId.slice(0, 12)}... — auto-negotiating payment`);
     try {
-      await this._negotiatePayment(peer, conn);
+      await this._negotiatePayment(peer, conn, triggeringRoute, pendingSuperseded?.channelId);
+      await this._finalizeSupersededChannel(peer.peerId, pendingSuperseded?.channelId);
       debugLog(`[BuyerNegotiator] Payment negotiated with ${peer.peerId.slice(0, 12)}...`);
       return { action: 'retry' };
     } catch (err) {
       this._lockedPeers.delete(peer.peerId);
+      if (pendingSuperseded) {
+        const landedOnChain = await this._rollbackPendingSuperseded(peer.peerId, pendingSuperseded.channelId);
+        if (landedOnChain) {
+          return { action: 'retry' };
+        }
+      }
+      if (priceMismatchReplacement && err instanceof LockConfirmationError) {
+        return returnNegotiationFailure(
+          'replacement_channel_unconfirmed',
+          'Replacement payment channel was not confirmed by the seller. Retry the request.',
+          503,
+        );
+      }
       throw err;
     }
   }
@@ -1160,7 +1621,7 @@ export class BuyerPaymentNegotiator {
   ): void {
     const billingEntry = this._bpm.getRequestBilling(request.requestId);
     const pricing = billingEntry?.tokenPricing
-      ?? this._bpm.getSessionPricing(peer.peerId, service)
+      ?? this._bpm.getSessionPricing(peer.peerId, service, billingEntry?.context.provider)
         ?? this._peerDefaultPricing(peer);
     if (partial.statusCode >= 400 || !pricing || billingEntry?.unitModel || billingEntry?.requestFacts?.kind === 'video') return;
     const outputTokens = Math.max(estimateTokensFromBytesSampled(partial.body), requestedMaxOutputTokens(request.body));
@@ -1179,6 +1640,8 @@ export class BuyerPaymentNegotiator {
     requestId?: string,
     /** The body the request was sent with: a chat answer with no usage figure is priced by the same estimate the seller bills. */
     requestBody?: Uint8Array,
+    /** Detected service API protocol for this request, kept on the delivered record even if request billing expires. */
+    serviceApiProtocol?: string,
   ): void {
     // Post-response cost estimation feeds the next SpendingAuth. Token pricing
     // stays on computeCostUsdc; image unit billing is an optional surcharge.
@@ -1212,10 +1675,10 @@ export class BuyerPaymentNegotiator {
       }
       return;
     }
-    let unitBilling: FinalUnitBillingResult | null = null;
+    let unitBilling: FinalUnitBillingDetails | null = null;
     if (unitModel && billingEntry && requestFacts) {
       try {
-        unitBilling = computeFinalUnitBilling(unitModel, billingEntry.context, response, requestFacts);
+        unitBilling = computeFinalUnitBillingDetails(unitModel, billingEntry.context, response, requestFacts);
       } catch (err) {
         const observed = extractUnitResponseUsage(billingEntry.context.serviceApiProtocol, response, requestFacts);
         if (requestId) {
@@ -1238,21 +1701,52 @@ export class BuyerPaymentNegotiator {
     const usage = unitBilling?.tokenUsage
       ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
     const pricing = billingEntry?.tokenPricing
-      ?? this._bpm.getSessionPricing(peer.peerId, service)
+      ?? this._bpm.getSessionPricing(peer.peerId, service, billingEntry?.context.provider)
         ?? this._peerDefaultPricing(peer);
-    const tokenCostUsdc = pricing
-      ? computeCostUsdc(usage.freshInputTokens, usage.outputTokens, pricing, usage.cachedInputTokens)
-      : 0n;
+    const tokenPricingResult = pricing ? priceUsageUsdc(usage, pricing) : null;
+    if (tokenPricingResult && !tokenPricingResult.valid) {
+      debugWarn(
+        `[BuyerNegotiator] Refusing to record delivered response with invalid/overflowing token usage pricing ` +
+        `(${tokenPricingResult.reason}) for ${peer.peerId.slice(0, 12)}...`,
+      );
+      return;
+    }
+    const tokenCostUsdc = tokenPricingResult?.valid ? tokenPricingResult.costUsdc : 0n;
+    const tokenPriced = tokenPricingResult?.valid ? tokenPricingResult.priced : false;
     const unitCostUsdc = unitBilling?.costUsdc ?? 0n;
     const costUsdc = tokenCostUsdc + unitCostUsdc;
+    // A priced part keeps its own rounding allowance even when the buyer rounds it to zero.
+    const unitPriced = unitBilling?.priced ?? false;
     if (costUsdc <= 0n && !pricing && !unitBilling) return;
+    const pricedParts = tokenPriced || unitPriced
+      ? {
+        ...(tokenPriced ? { tokenUsdc: tokenCostUsdc } : {}),
+        ...(unitPriced ? { unitUsdc: unitCostUsdc } : {}),
+      }
+      : undefined;
+    // A completed response with observed usage (tokens or units) that validly
+    // priced to 0n at the captured rates (e.g. cached-only tokens with explicit
+    // cachedInputUsdPerMillion: 0) is a known zero-priced delivery, distinct
+    // from an unpriceable or cut-off attempt.
+    const hasObservedUsage = usage.inputTokens > 0
+      || usage.cachedInputTokens > 0
+      || usage.outputTokens > 0
+      || unitBilling !== null;
+    const pricedZero = costUsdc === 0n
+      && !pricedParts
+      && hasObservedUsage
+      && (Boolean(tokenPricingResult?.valid) || Boolean(unitBilling));
+    const resolvedProtocol = billingEntry?.context.serviceApiProtocol ?? serviceApiProtocol;
 
     // What the seller may charge for this response, with its NeedAuth or
     // through the buyer's own signing before a close. An error answer is not a
     // delivered response: nothing is owed for it, either way.
     if (requestId && response.statusCode < 400) this._bpm.recordDeliveredResponse(peer.peerId, requestId, {
       costUsdc,
+      ...(pricedParts ? { pricedParts } : {}),
+      ...(pricedZero ? { pricedZero: true } : {}),
       service,
+      ...(resolvedProtocol ? { serviceApiProtocol: resolvedProtocol } : {}),
       usage: {
         inputTokens: BigInt(usage.inputTokens),
         cachedInputTokens: BigInt(usage.cachedInputTokens),
@@ -1516,6 +2010,7 @@ export class BuyerPaymentNegotiator {
     this._firstRequestSent.delete(peerId);
     this._lastResponseCost.delete(peerId);
     this._resentForTarget.delete(peerId);
+    this._failedPriceMismatchReplacements.delete(peerId);
   }
 
   /** Wait for in-flight NeedAuth handlers to complete (settlement safety). */
@@ -1548,17 +2043,15 @@ export class BuyerPaymentNegotiator {
       pending.reject(buyerFault('Node stopped', 'node-stopped'));
     }
     this._pendingCloseRequests.clear();
+    this._supersededChannels.clear();
+    this._failedPriceMismatchReplacements.clear();
   }
 
   private _peerDefaultPricing(peer: BuyerPeerView): ServicePricing | undefined {
     if (peer.defaultInputUsdPerMillion == null && peer.defaultOutputUsdPerMillion == null) {
       return undefined;
     }
-    return {
-      inputUsdPerMillion: peer.defaultInputUsdPerMillion ?? 0,
-      outputUsdPerMillion: peer.defaultOutputUsdPerMillion ?? 0,
-      cachedInputUsdPerMillion: peer.defaultCachedInputUsdPerMillion,
-    };
+    return peerDefaultRates(peer);
   }
 
   /**
@@ -1566,35 +2059,51 @@ export class BuyerPaymentNegotiator {
    * This ensures the buyer knows pricing for every service the seller offers,
    * not just the one that triggered the 402.
    */
-  private _buildPricingMap(peer: BuyerPeerView): { defaults: ServicePricing; services: Record<string, ServicePricing> } | undefined {
-    const defaults: ServicePricing = {
-      inputUsdPerMillion: peer.defaultInputUsdPerMillion ?? 0,
-      outputUsdPerMillion: peer.defaultOutputUsdPerMillion ?? 0,
-      cachedInputUsdPerMillion: peer.defaultCachedInputUsdPerMillion,
-    };
-    if (defaults.inputUsdPerMillion === 0 && defaults.outputUsdPerMillion === 0 && !peer.providerPricing) {
-      return undefined;
-    }
-
-    const services: Record<string, ServicePricing> = {};
-    if (peer.providerPricing) {
-      for (const entry of Object.values(peer.providerPricing)) {
-        if (entry.services) {
-          for (const [serviceName, sp] of Object.entries(entry.services)) {
-            services[serviceName] = {
-              inputUsdPerMillion: sp.inputUsdPerMillion,
-              outputUsdPerMillion: sp.outputUsdPerMillion,
-              cachedInputUsdPerMillion: sp.cachedInputUsdPerMillion,
-            };
+  private _buildPricingMap(peer: BuyerPeerView): SessionPricingMap | undefined {
+    const defaults = peerDefaultRates(peer);
+    const unitBilledSet = new Set<string>();
+    if (peer.providerServiceApiProtocols) {
+      for (const entry of Object.values(peer.providerServiceApiProtocols)) {
+        for (const [serviceName, protocols] of Object.entries(entry.services ?? {})) {
+          if (protocols.some((proto) => isUnitBilledProtocol(proto))) {
+            unitBilledSet.add(serviceName);
           }
         }
       }
     }
+    if (peer.providerServiceUnitBillingModels) {
+      for (const entry of Object.values(peer.providerServiceUnitBillingModels)) {
+        for (const serviceName of Object.keys(entry.services ?? {})) {
+          unitBilledSet.add(serviceName);
+        }
+      }
+    }
+    if (
+      peer.defaultInputUsdPerMillion == null
+      && peer.defaultOutputUsdPerMillion == null
+      && !peer.providerPricing
+      && unitBilledSet.size === 0
+    ) {
+      return undefined;
+    }
 
-    return { defaults, services };
+    const { services, providerDefaults, providerServices } = buildProviderPricingMaps(peer.providerPricing);
+
+    return {
+      defaults,
+      services,
+      ...(Object.keys(providerDefaults).length > 0 ? { providerDefaults } : {}),
+      ...(Object.keys(providerServices).length > 0 ? { providerServices } : {}),
+      ...(unitBilledSet.size > 0 ? { unitBilledServices: [...unitBilledSet] } : {}),
+    };
   }
 
-  private async _negotiatePayment(peer: BuyerPeerView, conn: BuyerConnection): Promise<void> {
+  private async _negotiatePayment(
+    peer: BuyerPeerView,
+    conn: BuyerConnection,
+    triggeringRoute?: TriggeringRoute,
+    supersededChannelId?: string,
+  ): Promise<void> {
     // Per-peer mutex: if another request is already negotiating, wait for it
     const existing = this._negotiationLocks.get(peer.peerId);
     if (existing) {
@@ -1602,7 +2111,7 @@ export class BuyerPaymentNegotiator {
       return;
     }
 
-    const negotiation = this._doNegotiatePayment(peer, conn);
+    const negotiation = this._doNegotiatePayment(peer, conn, triggeringRoute, supersededChannelId);
     this._negotiationLocks.set(peer.peerId, negotiation);
     try {
       await negotiation;
@@ -1611,7 +2120,12 @@ export class BuyerPaymentNegotiator {
     }
   }
 
-  private async _doNegotiatePayment(peer: BuyerPeerView, conn: BuyerConnection): Promise<void> {
+  private async _doNegotiatePayment(
+    peer: BuyerPeerView,
+    conn: BuyerConnection,
+    triggeringRoute?: TriggeringRoute,
+    supersededChannelId?: string,
+  ): Promise<void> {
     if (this._lockedPeers.has(peer.peerId)) return;
 
     const pmux = this.getOrCreatePaymentMux(peer.peerId, conn);
@@ -1635,11 +2149,37 @@ export class BuyerPaymentNegotiator {
     debugLog(`[BuyerNegotiator] PaymentRequired from ${peer.peerId.slice(0, 12)}...: minBudgetPerRequest=${requirements.minBudgetPerRequest} suggested=${requirements.suggestedAmount}`);
 
     // Validate seller's per-request minimum
-    const minBudgetPerRequest = BigInt(requirements.minBudgetPerRequest);
+    let minBudgetPerRequest: bigint;
+    try {
+      minBudgetPerRequest = BigInt(requirements.minBudgetPerRequest);
+    } catch {
+      throw peerFault(
+        `Invalid minBudgetPerRequest from seller ${peer.peerId.slice(0, 12)}...: "${requirements.minBudgetPerRequest}"`,
+        'peer-protocol-violation',
+      );
+    }
+    if (minBudgetPerRequest < 0n) {
+      throw peerFault(
+        `Negative minBudgetPerRequest from seller ${peer.peerId.slice(0, 12)}...: "${requirements.minBudgetPerRequest}"`,
+        'peer-protocol-violation',
+      );
+    }
     if (minBudgetPerRequest > this._bpm.maxPerRequestUsdc) {
       throw buyerFault(
         `Seller ${peer.peerId.slice(0, 12)}... minBudgetPerRequest=${minBudgetPerRequest} exceeds buyer maxPerRequestUsdc=${this._bpm.maxPerRequestUsdc}`,
         'buyer-budget-too-low',
+      );
+    }
+
+    // Validate any live token rates advertised in PaymentRequired before accepting.
+    if (
+      (requirements.inputUsdPerMillion !== undefined && !isValidTokenRate(requirements.inputUsdPerMillion))
+      || (requirements.outputUsdPerMillion !== undefined && !isValidTokenRate(requirements.outputUsdPerMillion))
+      || (requirements.cachedInputUsdPerMillion !== undefined && !isValidTokenRate(requirements.cachedInputUsdPerMillion))
+    ) {
+      throw peerFault(
+        `Invalid token pricing in PaymentRequired from seller ${peer.peerId.slice(0, 12)}...`,
+        'peer-protocol-violation',
       );
     }
 
@@ -1672,23 +2212,7 @@ export class BuyerPaymentNegotiator {
       suggestedAmount: amount.toString(),
     });
 
-    // Extract pricing from seller's PaymentRequired or peer metadata
-    const pricing = (requirements.inputUsdPerMillion != null || requirements.outputUsdPerMillion != null)
-      ? {
-          inputUsdPerMillion: requirements.inputUsdPerMillion ?? peer.defaultInputUsdPerMillion ?? 0,
-          outputUsdPerMillion: requirements.outputUsdPerMillion ?? peer.defaultOutputUsdPerMillion ?? 0,
-          cachedInputUsdPerMillion: requirements.cachedInputUsdPerMillion ?? peer.defaultCachedInputUsdPerMillion,
-        }
-      : (peer.defaultInputUsdPerMillion != null || peer.defaultOutputUsdPerMillion != null)
-        ? {
-            inputUsdPerMillion: peer.defaultInputUsdPerMillion ?? 0,
-            outputUsdPerMillion: peer.defaultOutputUsdPerMillion ?? 0,
-            cachedInputUsdPerMillion: peer.defaultCachedInputUsdPerMillion,
-          }
-        : undefined;
-
-    // Build full pricing map from peer metadata (defaults + all per-service overrides)
-    const pricingMap = this._buildPricingMap(peer);
+    const { pricing, pricingMap } = this._resolveNegotiatedPricing(peer, requirements, triggeringRoute);
 
     try {
       await this._bpm.authorizeSpending(
@@ -1704,7 +2228,11 @@ export class BuyerPaymentNegotiator {
 
       await this._waitForLockConfirmation(peer.peerId, { requestedReserve: amount, minBudgetPerRequest });
       debugLog(`[BuyerNegotiator] AuthAck received from seller ${peer.peerId.slice(0, 12)}...`);
-      this._lockedPeers.add(peer.peerId);
+      if (supersededChannelId) {
+        await this._completeReplacementNegotiation(peer.peerId, supersededChannelId);
+      } else {
+        this._lockedPeers.add(peer.peerId);
+      }
 
       this._emit.emit('payment:signed', {
         peerId: peer.peerId,
@@ -1715,6 +2243,91 @@ export class BuyerPaymentNegotiator {
       debugWarn(`[BuyerNegotiator] Payment negotiation failed for ${peer.peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
       throw err;
     }
+  }
+
+  /**
+   * Resolve session pricing and any downward 402 live token quote against the
+   * latest accepted metadata snapshot (preferring BPM's installed announced map
+   * whenever the incoming peer view carries an older timestamp).
+   */
+  private _resolveNegotiatedPricing(
+    peer: BuyerPeerView,
+    requirements: PaymentRequiredPayload,
+    triggeringRoute?: TriggeringRoute,
+  ): { pricing: ServicePricing | undefined; pricingMap: SessionPricingMap | undefined } {
+    const incomingTimestamp = metadataTimestampOf(peer.metadata);
+    const acceptedAnnounced = this._bpm.getAcceptedAnnouncedPricing?.(peer.peerId, incomingTimestamp) ?? null;
+    const pricingMap = acceptedAnnounced?.pricingMap ?? this._buildPricingMap(peer);
+    const effectiveTimestamp = acceptedAnnounced ? acceptedAnnounced.metadataTimestamp : incomingTimestamp;
+
+    // Extract pricing from seller's PaymentRequired or peer metadata.
+    // A live 402 token quote is accepted only when every quoted component is at
+    // or below the route's announced rate (equal or downward); upward token
+    // reprices wait for discovery metadata refresh, same as unit-billed services.
+    const hasLive402Quote = requirements.inputUsdPerMillion != null
+      || requirements.outputUsdPerMillion != null
+      || requirements.cachedInputUsdPerMillion != null;
+    if (!hasLive402Quote) {
+      return {
+        pricing: acceptedAnnounced?.pricingMap.defaults ?? this._peerDefaultPricing(peer),
+        pricingMap,
+      };
+    }
+
+    const announcedForRoute = pricingMap && triggeringRoute?.service
+      ? announcedPricingFor(pricingMap, triggeringRoute.provider, triggeringRoute.service)
+      : pricingMap?.defaults ?? null;
+    const resolveQuotePricing = (base: ServicePricing | null): ServicePricing => {
+      const input = requirements.inputUsdPerMillion ?? base?.inputUsdPerMillion ?? peer.defaultInputUsdPerMillion ?? 0;
+      const output = requirements.outputUsdPerMillion ?? base?.outputUsdPerMillion ?? peer.defaultOutputUsdPerMillion ?? 0;
+      let cached = requirements.cachedInputUsdPerMillion;
+      if (cached === undefined) {
+        const announcedCached = base?.cachedInputUsdPerMillion;
+        if (requirements.inputUsdPerMillion !== undefined) {
+          if (announcedCached !== undefined) cached = Math.min(input, announcedCached);
+        } else {
+          cached = base ? announcedCached : peer.defaultCachedInputUsdPerMillion;
+        }
+      }
+      return {
+        inputUsdPerMillion: input,
+        outputUsdPerMillion: output,
+        ...(cached !== undefined ? { cachedInputUsdPerMillion: cached } : {}),
+      };
+    };
+
+    const quotePricing = resolveQuotePricing(announcedForRoute);
+    if (!pricingMap) {
+      return { pricing: quotePricing, pricingMap };
+    }
+    if (!triggeringRoute?.service || !announcedForRoute) {
+      if (isPricingWithinCeiling(quotePricing, pricingMap.defaults)) {
+        return { pricing: quotePricing, pricingMap };
+      }
+      debugWarn(
+        `[BuyerNegotiator] Ignoring live 402 token quote above announced defaults for ${peer.peerId.slice(0, 12)}...; ` +
+        `keeping announced defaults until discovery metadata refreshes`,
+      );
+      return { pricing: pricingMap.defaults, pricingMap };
+    }
+    if (!isPricingWithinCeiling(quotePricing, announcedForRoute)) {
+      debugWarn(
+        `[BuyerNegotiator] Ignoring live 402 token quote above announced pricing for ${triggeringRoute.service} on ` +
+        `${peer.peerId.slice(0, 12)}...; keeping announced rate until discovery metadata refreshes`,
+      );
+      return { pricing: pricingMap.defaults, pricingMap };
+    }
+    if (sameEffectiveServicePricing(quotePricing, announcedForRoute)) {
+      return { pricing: pricingMap.defaults, pricingMap };
+    }
+    const liveQuote: LiveTokenQuoteBinding = {
+      ...(triggeringRoute.provider ? { provider: triggeringRoute.provider } : {}),
+      service: triggeringRoute.service,
+      pricing: quotePricing,
+      metadataTimestamp: effectiveTimestamp,
+      announcedSnapshot: { ...announcedForRoute },
+    };
+    return { pricing: quotePricing, pricingMap: { ...pricingMap, liveQuote } };
   }
 
   private async _awaitPaymentRequired(
@@ -1804,50 +2417,85 @@ export class BuyerPaymentNegotiator {
     requireFreshAck = false,
     requestId?: string,
     inFlightRequests = 1,
-  ): Promise<boolean> {
+  ): Promise<SessionRecoveryResult> {
     if (!session) {
-      return false;
+      return { outcome: 'replace' };
     }
 
     if (!this._channelsClient) {
+      this._clearChannelSupersededFloor(session.sessionId);
       this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
-      return false;
+      return { outcome: 'replace' };
     }
 
-    const onChain = await this._getOnChainSessionState(session.sessionId);
+    let onChain = await this._getOnChainSessionState(session.sessionId);
     if (onChain === null) {
-      return false;
+      return { outcome: 'replace' };
     }
     this._assertLiveChannel(peer.peerId, session.sessionId);
 
     if (!onChain.exists) {
       if (this._bpm.canReplayReserveAuth(peer.peerId)) {
+        const supersededBefore = this._getSupersededChannel(peer.peerId);
+        const isPendingReplacement = supersededBefore != null
+          && supersededBefore.channelId.toLowerCase() !== session.sessionId.toLowerCase();
         // The seller's reserve() locks the replayed ceiling from the buyer's
         // deposits. Without enough there it reverts, no AuthAck comes, and the
         // request would wait out the lock timeout instead of answering 402.
-        // The channel never locked anything on-chain, so it can simply go.
-        const cannotCover = await this._depositsCannotCover(this._bpm.replayReserveAmount(peer.peerId));
+        const releasableReserve = await this._readSupersededReleasableReserve(peer.peerId);
+        const cannotCover = await this._depositsCannotCover(this._bpm.replayReserveAmount(peer.peerId), releasableReserve);
         // A parallel request may have replaced the channel during the read.
         this._assertLiveChannel(peer.peerId, session.sessionId);
         if (cannotCover) {
-          this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
-          return false;
+          // A pending reserve can mine between the initial channel read and the
+          // balance check, dropping available balance below the replay ceiling.
+          // Recheck on-chain before assuming the reserve did not land.
+          const rechecked = await this._getOnChainSessionState(session.sessionId);
+          this._assertLiveChannel(peer.peerId, session.sessionId);
+          if (rechecked !== null && rechecked.exists) {
+            onChain = rechecked;
+          } else {
+            const cannotLand = rechecked !== null
+              && (this._bpm.isLockRejected(peer.peerId) || reserveCanNeverLand(session, Math.floor(Date.now() / 1000)));
+            if ((isPendingReplacement || session.reserveAuthPending === true) && !cannotLand) {
+              // Skip replay while available balance is low, keeping the pending
+              // reserve recoverable until there is positive evidence its
+              // ReserveAuth cannot land on-chain. Return insufficient_deposits
+              // once the recheck confirms it is still missing on-chain so callers
+              // receive a 402 funding prompt instead of retrying a 503.
+              return {
+                outcome: 'unconfirmed',
+                reason: rechecked === null ? 'rpc_unavailable' : 'insufficient_deposits',
+              };
+            }
+            this._clearChannelSupersededFloor(session.sessionId);
+            this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
+            return this._restoreUnderlyingSuperseded(peer.peerId, session.sessionId, releasableReserve);
+          }
+        } else {
+          const pmux = this.getOrCreatePaymentMux(peer.peerId, conn);
+          await this._bpm.resendReserveAuth(peer.peerId, pmux);
+          await this._waitForLockConfirmation(peer.peerId, {
+            minBudgetPerRequest: minBudgetPerRequest ?? undefined,
+          });
+          this._lockedPeers.add(peer.peerId);
+          return { outcome: 'recovered' };
         }
-        const pmux = this.getOrCreatePaymentMux(peer.peerId, conn);
-        await this._bpm.resendReserveAuth(peer.peerId, pmux);
-        await this._waitForLockConfirmation(peer.peerId, {
-          minBudgetPerRequest: minBudgetPerRequest ?? undefined,
-        });
-        this._lockedPeers.add(peer.peerId);
-        return true;
+      } else {
+        const releasableReserve = await this._readSupersededReleasableReserve(peer.peerId);
+        this._assertLiveChannel(peer.peerId, session.sessionId);
+        this._clearChannelSupersededFloor(session.sessionId);
+        this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
+        return this._restoreUnderlyingSuperseded(peer.peerId, session.sessionId, releasableReserve);
       }
-
-      this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
-      return false;
     }
 
     if (this._retireIfNotOpenOnChain(peer.peerId, onChain)) {
-      return false;
+      if (closedOnChain(onChain) === null) {
+        const releasableReserve = await this._readSupersededReleasableReserve(peer.peerId);
+        return this._restoreUnderlyingSuperseded(peer.peerId, session.sessionId, releasableReserve);
+      }
+      return { outcome: 'replace' };
     }
 
     const pmux = this.getOrCreatePaymentMux(peer.peerId, conn);
@@ -1887,7 +2535,7 @@ export class BuyerPaymentNegotiator {
         // The seller has since reported accepting this target: the 402 was
         // waiting behind other work while the channel moved on. Retry, even
         // with more signed than the deposit (a top-up on its way).
-        return true;
+        return { outcome: 'recovered' };
       }
       const resendable = deposit <= 0n || signedCumulative <= deposit;
       const resent = this._resentForTarget.get(peer.peerId);
@@ -1895,7 +2543,7 @@ export class BuyerPaymentNegotiator {
         // Parallel requests parked on the same spend get the same target at
         // once: the resend for it is already on its way, so retry instead of
         // reading their 402s as the seller refusing it.
-        return true;
+        return { outcome: 'recovered' };
       }
       if (!resendable || resent?.target === targetCumulative) {
         // The resend did not reach the seller either (or could not be
@@ -1921,7 +2569,7 @@ export class BuyerPaymentNegotiator {
             `${err instanceof Error ? err.message : err}`,
           );
         }
-        return false;
+        return { outcome: 'replace' };
       }
       this._resentForTarget.set(peer.peerId, { target: targetCumulative, at: Date.now() });
       await this._bpm.resendCurrentSpendingAuth(peer.peerId, pmux);
@@ -1957,16 +2605,64 @@ export class BuyerPaymentNegotiator {
         cumulativeAfter = await signedAfterExtend();
       }
       if (cumulativeAfter <= cumulativeBefore) {
-        // extendCurrentSpendingAuth was a no-op — the overdraft window and reserve ceiling
-        // are both wedged. Retire the session so the caller negotiates a fresh channel
-        // instead of spinning in an infinite 402 retry loop.
-        debugWarn(
-          `[BuyerNegotiator] extendCurrentSpendingAuth made no progress for ${peer.peerId.slice(0, 12)}... ` +
-          `(cumulative=${cumulativeAfter}); retiring session`,
+        const coveredAfterPriceMismatchStrip = this._bpm.isCatchUpCoveredAfterPriceMismatchStrip(
+          peer.peerId,
+          targetCumulative,
         );
-        this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
-        this._forgetSellerSession(peer.peerId);
-        return false;
+        if (coveredAfterPriceMismatchStrip) {
+          // Stripped price-mismatch excess already covers the catch-up target.
+          // Do not request a cooperative close: a real seller rejects close
+          // requests with `pending_auth` whenever spent > accepted. Persist the
+          // local-only superseded floor while keeping the old channel ACTIVE in
+          // storage; only mark it GHOST once the replacement channel succeeds,
+          // so failed replacements never hide an on-chain active reserve.
+          const { committedFloor, releasableReserve } = replacementReserve(
+            deposit,
+            onChain.channel.settled,
+            cumulativeAfter,
+          );
+          const superseded: SupersededChannelInfo = { channelId: session.sessionId, committedFloor };
+          await this._persistSupersededChannel(superseded);
+          this._assertLiveChannel(peer.peerId, session.sessionId);
+          if (this._bpm.getHighestSignedAmount(session) > cumulativeAfter) {
+            // A parallel NeedAuth signature advanced the channel while persisting:
+            // clear the tentative floor and abort replacement instead of using a
+            // stale committedFloor.
+            this._clearChannelSupersededFloor(session.sessionId);
+            await this._channelStore?.flush?.();
+            this._assertLiveChannel(peer.peerId, session.sessionId);
+          } else {
+            this._supersededChannels.set(peer.peerId, superseded);
+            const priceMismatch: PendingPriceMismatchReplacement = {
+              channelId: session.sessionId,
+              committedFloor,
+              releasableReserve,
+              deposit,
+            };
+            debugWarn(
+              `[BuyerNegotiator] Stripped price-mismatch excess covers catch-up target for ` +
+              `${peer.peerId.slice(0, 12)}... (cumulative=${cumulativeAfter}, releasable=${releasableReserve}); keeping channel active until replacement succeeds`,
+            );
+            return {
+              outcome: 'replace',
+              priceMismatch,
+            };
+          }
+        } else {
+          // extendCurrentSpendingAuth was a no-op — the overdraft window and reserve ceiling
+          // are both wedged. Clear any stale supersededCommittedFloor left on this row by an
+          // earlier aborted mismatch attempt and retire the session so the caller negotiates
+          // a fresh channel instead of spinning in an infinite 402 retry loop.
+          this._clearChannelSupersededFloor(session.sessionId);
+          debugWarn(
+            `[BuyerNegotiator] extendCurrentSpendingAuth made no progress for ${peer.peerId.slice(0, 12)}... ` +
+            `(cumulative=${cumulativeAfter}); retiring session`,
+          );
+          this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
+          await this._channelStore?.flush?.();
+          this._forgetSellerSession(peer.peerId);
+          return { outcome: 'replace' };
+        }
       }
     } else if (!recoveredBeforeTopUp) {
       await this._bpm.resendCurrentSpendingAuth(peer.peerId, pmux);
@@ -1975,19 +2671,321 @@ export class BuyerPaymentNegotiator {
       minBudgetPerRequest: minBudgetPerRequest ?? undefined,
     });
     this._lockedPeers.add(peer.peerId);
+    return { outcome: 'recovered' };
+  }
+
+  /** Rebuild pending same-seller superseded-channel links from persisted store rows on startup. */
+  private _hydrateSupersededChannels(): void {
+    if (!this._channelStore?.getAllChannelsByBuyer) return;
+    const channels = this._channelStore.getAllChannelsByBuyer(
+      CHANNEL_ROLE.BUYER,
+      this._identity.wallet.address,
+    );
+    const byPeer = new Map<string, StoredChannel[]>();
+    for (const channel of channels) {
+      const list = byPeer.get(channel.peerId) ?? [];
+      list.push(channel);
+      byPeer.set(channel.peerId, list);
+    }
+    for (const [peerId, peerChannels] of byPeer) {
+      peerChannels.sort((a, b) => (b.createdAt - a.createdAt) || (b.updatedAt - a.updatedAt));
+      let hasPendingReplacementAbove = false;
+      for (const channel of peerChannels) {
+        if (channel.supersededCommittedFloor != null) {
+          if (hasPendingReplacementAbove) {
+            const info = readSupersededChannel(channel);
+            if (info) this._supersededChannels.set(peerId, info);
+          }
+          break;
+        }
+        if (
+          channel.status === CHANNEL_STATUS.SETTLED
+          || channel.status === CHANNEL_STATUS.TIMEOUT
+          || (channel.status === CHANNEL_STATUS.ACTIVE && channel.reserveAuthPending !== true)
+        ) {
+          break;
+        }
+        if (channel.status === CHANNEL_STATUS.ACTIVE && channel.reserveAuthPending === true) {
+          hasPendingReplacementAbove = true;
+        }
+      }
+    }
+  }
+
+  /** Return the pending superseded channel for `peerId`, falling back to latest store lookup for custom stores. */
+  private _getSupersededChannel(peerId: string): SupersededChannelInfo | undefined {
+    const cached = this._supersededChannels.get(peerId);
+    if (cached) return cached;
+    if (!this._channelStore?.getLatestChannelByPeerAndBuyer) return undefined;
+    const latest = this._channelStore.getLatestChannelByPeerAndBuyer(
+      peerId,
+      CHANNEL_ROLE.BUYER,
+      this._identity.wallet.address,
+    );
+    const info = readSupersededChannel(latest);
+    if (!info) return undefined;
+    this._supersededChannels.set(peerId, info);
+    return info;
+  }
+
+  private _hasSupersededChannel(peerId: string): boolean {
+    return this._getSupersededChannel(peerId) !== undefined;
+  }
+
+  /** Persist `{ channelId, committedFloor }` locally BEFORE ghosting the old channel. */
+  private async _persistSupersededChannel(info: SupersededChannelInfo): Promise<void> {
+    if (!this._channelStore?.getChannel) return;
+    const stored = this._channelStore.getChannel(info.channelId);
+    if (!stored || stored.status !== CHANNEL_STATUS.ACTIVE) return;
+    this._channelStore.upsertChannel({
+      ...stored,
+      supersededCommittedFloor: info.committedFloor.toString(),
+      updatedAt: Date.now(),
+    });
+    await this._channelStore.flush?.();
+  }
+
+  /** Clear any persisted `supersededCommittedFloor` on `stored` without flushing; returns true when written. */
+  private _clearStoredSupersededFloor(stored: StoredChannel | null | undefined): boolean {
+    if (!stored || stored.supersededCommittedFloor == null || !this._channelStore) return false;
+    this._channelStore.upsertChannel({
+      ...stored,
+      supersededCommittedFloor: null,
+      updatedAt: Date.now(),
+    });
     return true;
   }
 
+  /** Clear any stale `supersededCommittedFloor` on a channel row before a non-mismatch ghost retirement. */
+  private _clearChannelSupersededFloor(channelId: string): void {
+    this._clearStoredSupersededFloor(this._channelStore?.getChannel?.(channelId));
+  }
+
+  private _restoreUnderlyingSuperseded(
+    peerId: string,
+    retiredSessionId: string,
+    releasableReserve: bigint,
+  ): SessionRecoveryResult {
+    const underlying = this._getSupersededChannel(peerId);
+    if (underlying && underlying.channelId !== retiredSessionId) {
+      const oldRow = this._channelStore?.getChannel?.(underlying.channelId);
+      if (oldRow && oldRow.status === CHANNEL_STATUS.ACTIVE) {
+        this._bpm.adoptPersistedAuthorization(oldRow);
+        return {
+          outcome: 'replace',
+          priceMismatch: {
+            channelId: underlying.channelId,
+            committedFloor: underlying.committedFloor,
+            releasableReserve,
+            deposit: safeBigInt(oldRow.confirmedReserveAmount ?? oldRow.reserveMaxAmount ?? '0') ?? 0n,
+          },
+        };
+      }
+    }
+    return { outcome: 'replace' };
+  }
+
   /**
-   * Whether the buyer's available deposits are known to be below `amount`.
-   * Best-effort like the pre-negotiation balance check: an unreachable chain
-   * or a failed read answers false, leaving the seller to decide.
+   * Finalize a superseded channel after its replacement succeeded: mark the old
+   * channel `GHOST` (only when a newer channel replaced it) and clear its
+   * persisted `supersededCommittedFloor`.
    */
-  private async _depositsCannotCover(amount: bigint): Promise<boolean> {
+  private async _finalizeSupersededChannel(peerId: string, explicitOldChannelId?: string): Promise<void> {
+    const info = this._supersededChannels.get(peerId);
+    const oldChannelId = explicitOldChannelId ?? info?.channelId;
+    this._supersededChannels.delete(peerId);
+    this._failedPriceMismatchReplacements.delete(peerId);
+    if (!this._channelStore || !oldChannelId) {
+      await this._clearSupersededChannel(peerId);
+      return;
+    }
+    const currentActive = this._bpm.getActiveSession(peerId);
+    const replacedByNewer = currentActive != null
+      && currentActive.sessionId.toLowerCase() !== oldChannelId.toLowerCase();
+    const stored = this._channelStore.getChannel?.(oldChannelId) ?? null;
+    if (!stored) return;
+    let changed = false;
+    if (replacedByNewer && stored.status === CHANNEL_STATUS.ACTIVE) {
+      this._channelStore.upsertChannel({
+        ...stored,
+        status: CHANNEL_STATUS.GHOST,
+        supersededCommittedFloor: null,
+        updatedAt: Date.now(),
+      });
+      changed = true;
+    } else if (this._clearStoredSupersededFloor(stored)) {
+      changed = true;
+    }
+    if (changed) {
+      await this._channelStore.flush?.();
+    }
+  }
+
+  /**
+   * Shared completion step once a replacement channel is confirmed on-chain or
+   * via AuthAck: finalize the superseded channel, clear per-session negotiator
+   * tracking, and lock the peer on the replacement.
+   */
+  private async _completeReplacementNegotiation(peerId: string, supersededChannelId?: string): Promise<void> {
+    await this._finalizeSupersededChannel(peerId, supersededChannelId);
+    this._firstRequestSent.delete(peerId);
+    this._lastResponseCost.delete(peerId);
+    this._resentForTarget.delete(peerId);
+    this._lockedPeers.add(peerId);
+  }
+
+  private async _finishRecoveredReplacement(peerId: string): Promise<void> {
+    if (this._supersededChannels.has(peerId)) {
+      await this._completeReplacementNegotiation(peerId);
+    } else {
+      await this._finalizeSupersededChannel(peerId);
+    }
+  }
+
+  /**
+   * Roll back an unsuccessful price-mismatch replacement so the old channel
+   * stays recoverable in storage and in memory when still active on-chain, and
+   * any replacement row that was explicitly rejected or can no longer land
+   * on-chain is retired. Returns `true` if an on-chain read proves the
+   * replacement channel actually landed on-chain despite a lost ack.
+   */
+  private async _rollbackPendingSuperseded(peerId: string, oldChannelId: string): Promise<boolean> {
+    const active = this._bpm.getActiveSession(peerId);
+    const hasReplacementRow = active != null
+      && active.sessionId.toLowerCase() !== oldChannelId.toLowerCase();
+    if (hasReplacementRow) {
+      const onChainNew = await this._getOnChainSessionState(active.sessionId);
+      if (!this._isLiveChannel(peerId, active.sessionId)) {
+        return false;
+      }
+      if (onChainNew !== null && onChainNew.status === CHANNEL_STATUS.ACTIVE) {
+        await this._bpm.reconcileReserveAmount(peerId, onChainNew.channel.deposit);
+        if (!this._isLiveChannel(peerId, active.sessionId)) {
+          return false;
+        }
+        await this._completeReplacementNegotiation(peerId, oldChannelId);
+        return true;
+      }
+      if (onChainNew !== null && closedOnChain(onChainNew) !== null) {
+        await this._finalizeSupersededChannel(peerId, oldChannelId);
+        this._retireIfNotOpenOnChain(peerId, onChainNew);
+        await this._channelStore?.flush?.();
+        return false;
+      }
+      if (onChainNew === null && this._channelsClient) {
+        // Chain read failed: do not retire the pending replacement or clear the
+        // superseded floor until an on-chain check confirms whether it landed.
+        return false;
+      }
+      const canRetireReplacement = !this._channelsClient
+        || this._bpm.isLockRejected(peerId)
+        || reserveCanNeverLand(active, Math.floor(Date.now() / 1000));
+      if (!canRetireReplacement) {
+        // Lock wait timed out while the replacement reserve transaction may
+        // still mine on-chain: keep the pending replacement row and the old
+        // row's superseded floor intact so recovery finalizes it if it lands.
+        return false;
+      }
+      this._clearChannelSupersededFloor(active.sessionId);
+      this._bpm.retireSession(peerId, CHANNEL_STATUS.GHOST);
+      const onChainOld = await this._getOnChainSessionState(oldChannelId);
+      const oldClosure = onChainOld !== null ? closedOnChain(onChainOld) : null;
+      if (onChainOld !== null && (!onChainOld.exists || oldClosure !== null)) {
+        this._supersededChannels.delete(peerId);
+        const storedOld = this._channelStore?.getChannel?.(oldChannelId) ?? null;
+        if (storedOld) {
+          this._channelStore?.upsertChannel({
+            ...storedOld,
+            status: oldClosure ? oldClosure.status : CHANNEL_STATUS.GHOST,
+            ...(oldClosure ? { authMax: oldClosure.settledAmount.toString() } : {}),
+            supersededCommittedFloor: null,
+            updatedAt: Date.now(),
+          });
+        }
+        await this._channelStore?.flush?.();
+        return false;
+      }
+    }
+    this._supersededChannels.delete(peerId);
+    this._clearChannelSupersededFloor(oldChannelId);
+    await this._channelStore?.flush?.();
+    if (hasReplacementRow) {
+      const oldRow = this._channelStore?.getChannel?.(oldChannelId) ?? null;
+      if (oldRow && oldRow.status === CHANNEL_STATUS.ACTIVE) {
+        this._bpm.adoptPersistedAuthorization(oldRow);
+      }
+    }
+    return false;
+  }
+
+  /** Clear a seller's superseded-channel link in memory and in the local store. */
+  private async _clearSupersededChannel(peerId: string): Promise<void> {
+    const info = this._supersededChannels.get(peerId);
+    this._supersededChannels.delete(peerId);
+    if (!this._channelStore) return;
+    const stored = info
+      ? this._channelStore.getChannel?.(info.channelId) ?? null
+      : this._channelStore.getLatestChannelByPeerAndBuyer?.(
+        peerId,
+        CHANNEL_ROLE.BUYER,
+        this._identity.wallet.address,
+      ) ?? null;
+    if (this._clearStoredSupersededFloor(stored)) {
+      await this._channelStore.flush?.();
+    }
+  }
+
+  /**
+   * Read the on-chain releasable reserve of a same-seller superseded channel
+   * waiting on a retried replacement. Clears the entry once closed on-chain so
+   * funds already returned to `available` are never double-counted.
+   */
+  private async _readSupersededReleasableReserve(peerId: string): Promise<bigint> {
+    const info = this._getSupersededChannel(peerId);
+    if (!info) return 0n;
+    const onChain = await this._getOnChainSessionState(info.channelId);
+    if (onChain === null) return 0n;
+    const closure = closedOnChain(onChain);
+    if (closure !== null) {
+      this._supersededChannels.delete(peerId);
+      const stored = this._channelStore?.getChannel?.(info.channelId) ?? null;
+      if (stored) {
+        this._channelStore?.upsertChannel({
+          ...stored,
+          status: closure.status,
+          authMax: closure.settledAmount.toString(),
+          settledAmount: closure.settledAmount.toString(),
+          ...(closure.status === CHANNEL_STATUS.SETTLED ? { settledAt: Date.now() } : {}),
+          supersededCommittedFloor: null,
+          updatedAt: Date.now(),
+        });
+        await this._channelStore?.flush?.();
+      }
+      return 0n;
+    }
+    if (!onChain.exists || onChain.status !== CHANNEL_STATUS.ACTIVE) {
+      await this._clearSupersededChannel(peerId);
+      return 0n;
+    }
+    return replacementReserve(
+      onChain.channel.deposit,
+      onChain.channel.settled,
+      info.committedFloor,
+    ).releasableReserve;
+  }
+
+  /**
+   * Whether the buyer's available deposits (plus any same-seller releasable
+   * reserve) are known to be below `amount`. Best-effort like the pre-negotiation
+   * balance check: an unreachable chain or a failed read answers false, leaving
+   * the seller to decide.
+   */
+  private async _depositsCannotCover(amount: bigint, releasableReserve = 0n): Promise<boolean> {
     if (!this._depositsClient || (this._isChainReachable && !this._isChainReachable())) return false;
     try {
       const balance = await this._depositsClient.getBuyerBalance(this._identity.wallet.address);
-      return balance.available <= 0n || balance.available < amount;
+      const effectiveAvailable = balance.available + releasableReserve;
+      return effectiveAvailable <= 0n || effectiveAvailable < amount;
     } catch (err) {
       debugWarn(`[BuyerNegotiator] Failed to check buyer balance before replaying a reserve: ${err instanceof Error ? err.message : err}`);
       this._onChainReadFailure?.();
@@ -2027,6 +3025,8 @@ export class BuyerPaymentNegotiator {
     if (closure) {
       this._bpm.retireSession(peerId, closure.status, closure.settledAmount);
     } else {
+      const active = this._bpm.getActiveSession(peerId);
+      if (active) this._clearChannelSupersededFloor(active.sessionId);
       this._bpm.retireSession(peerId, CHANNEL_STATUS.GHOST);
     }
     return true;
@@ -2096,14 +3096,14 @@ export class BuyerPaymentNegotiator {
     while (Date.now() < deadline) {
       if (this._bpm.isLockConfirmed(sellerPeerId)) return;
       if (this._bpm.isLockRejected(sellerPeerId)) {
-        throw new Error(
+        throw new LockConfirmationError(
           `Lock rejected by seller ${sellerPeerId.slice(0, 12)}...${this._buildLockFailureHint(ctx)}`,
         );
       }
       await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
     }
 
-    throw new Error(
+    throw new LockConfirmationError(
       `Lock confirmation timed out for seller ${sellerPeerId.slice(0, 12)}... (${timeoutMs}ms).${this._buildLockFailureHint(ctx)}`,
     );
   }

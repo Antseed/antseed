@@ -1,9 +1,12 @@
 import {
+  amountOnlyUsageDelta,
   withServiceMetadata,
   ZERO_METADATA,
   type ServiceMetadataDelta,
   type SpendingAuthMetadata,
 } from '@antseed/protocol/signatures';
+
+export { amountOnlyUsageDelta } from '@antseed/protocol/signatures';
 
 const DEFAULT_REQUEST_TRACKER_LIMIT = 512;
 
@@ -93,17 +96,7 @@ export function normalizeRequestUsageDelta(
   // Once a delivered response has been attributed, the racing path must not
   // count its amount or usage again. A budget/headroom NeedAuth does not
   // describe a delivered response at all, so it contributes nothing.
-  return {
-    amount: 0n,
-    inputTokens: 0n,
-    cachedInputTokens: 0n,
-    outputTokens: 0n,
-    requests: 0n,
-    outputImages: 0n,
-    videoGenerations: 0n,
-    videoSeconds: 0n,
-    inputCharacters: 0n,
-  };
+  return amountOnlyUsageDelta();
 }
 
 export function advanceUsageMetadata(

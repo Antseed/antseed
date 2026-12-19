@@ -30,9 +30,7 @@ export class MemoryChannelStore implements BuyerChannelStore {
     return this.latestMatching(
       (c) =>
         c.peerId === peerId &&
-        c.role === role &&
-        sameAddress(c.buyerEvmAddr, buyerEvmAddr) &&
-        (c.channelKind ?? CHANNEL_KIND.PAID) === channelKind &&
+        matchesBuyerChannel(c, role, buyerEvmAddr, channelKind) &&
         c.status === CHANNEL_STATUS.ACTIVE,
     );
   }
@@ -46,9 +44,7 @@ export class MemoryChannelStore implements BuyerChannelStore {
     return this.latestMatching(
       (c) =>
         c.peerId === peerId &&
-        c.role === role &&
-        sameAddress(c.buyerEvmAddr, buyerEvmAddr) &&
-        (c.channelKind ?? CHANNEL_KIND.PAID) === channelKind,
+        matchesBuyerChannel(c, role, buyerEvmAddr, channelKind),
     );
   }
 
@@ -60,11 +56,20 @@ export class MemoryChannelStore implements BuyerChannelStore {
     return [...this.channels.values()]
       .filter(
         (c) =>
-          c.role === role &&
-          sameAddress(c.buyerEvmAddr, buyerEvmAddr) &&
-          (c.channelKind ?? CHANNEL_KIND.PAID) === channelKind &&
+          matchesBuyerChannel(c, role, buyerEvmAddr, channelKind) &&
           c.status === CHANNEL_STATUS.ACTIVE,
       )
+      .map(cloneChannel);
+  }
+
+  getAllChannelsByBuyer(
+    role: ChannelRole,
+    buyerEvmAddr: string,
+    channelKind: ChannelKind = CHANNEL_KIND.PAID,
+  ): StoredChannel[] {
+    return [...this.channels.values()]
+      .filter((c) => matchesBuyerChannel(c, role, buyerEvmAddr, channelKind))
+      .sort((a, b) => (b.createdAt - a.createdAt) || (b.updatedAt - a.updatedAt))
       .map(cloneChannel);
   }
 
@@ -139,7 +144,13 @@ export class MemoryChannelStore implements BuyerChannelStore {
     let latest: StoredChannel | null = null;
     for (const channel of this.channels.values()) {
       if (!predicate(channel)) continue;
-      if (!latest || channel.createdAt > latest.createdAt) latest = channel;
+      if (
+        !latest
+        || channel.createdAt > latest.createdAt
+        || (channel.createdAt === latest.createdAt && channel.updatedAt >= latest.updatedAt)
+      ) {
+        latest = channel;
+      }
     }
     return latest ? cloneChannel(latest) : null;
   }
@@ -337,6 +348,19 @@ function cloneService(service: SpendingAuthServiceMetadata): SpendingAuthService
 
 function sameAddress(left: string, right: string): boolean {
   return left.toLowerCase() === right.toLowerCase();
+}
+
+function matchesBuyerChannel(
+  channel: StoredChannel,
+  role: ChannelRole,
+  buyerEvmAddr: string,
+  channelKind: ChannelKind,
+): boolean {
+  return (
+    channel.role === role &&
+    sameAddress(channel.buyerEvmAddr, buyerEvmAddr) &&
+    (channel.channelKind ?? CHANNEL_KIND.PAID) === channelKind
+  );
 }
 
 function serviceToRecord(

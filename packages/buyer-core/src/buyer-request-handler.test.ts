@@ -65,11 +65,12 @@ function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHea
   const handle402 = vi.fn(async () => ({ action: 'retry' as const }));
   const negotiator = {
     getOrCreatePaymentMux: vi.fn(() => ({})),
+    syncPeerMetadata: vi.fn(),
     trackRequestBillingContext: vi.fn(),
     trackFreeUsageRequestService: vi.fn(),
     prepareFreeUsageOpen: vi.fn(async () => {}),
     estimateCostFromResponse: vi.fn(),
-    bpm: { clearRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isWorkerSeller: vi.fn(() => false) },
+    bpm: { clearRequestBilling: vi.fn(), getRequestBilling: vi.fn(() => undefined), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isWorkerSeller: vi.fn(() => false) },
     handle402,
     applyExternalSpendingAuth: vi.fn(async () => {}),
   };
@@ -438,7 +439,7 @@ describe('BuyerRequestHandler response receipts', () => {
     const connection = { state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn() };
     const handler = new BuyerRequestHandler({}, {
       localPeerId: toPeerId('4'.repeat(40)),
-      negotiator: { getOrCreatePaymentMux: vi.fn(() => ({})), trackRequestBillingContext: vi.fn(), estimateCostFromResponse: vi.fn() } as never,
+      negotiator: { getOrCreatePaymentMux: vi.fn(() => ({})), syncPeerMetadata: vi.fn(), trackRequestBillingContext: vi.fn(), estimateCostFromResponse: vi.fn() } as never,
       verificationStorage: { insertResponseAuth: (record, context) => { inserted.push({ record, context }); } },
       verificationSampler: null,
       getConnection: async () => connection as never,

@@ -63,6 +63,10 @@ function createMockBpm(): BuyerPaymentManager & Record<string, unknown> {
     recordDeliveredResponse: vi.fn(),
     recordObservedUnitUsage: vi.fn(),
     getRequestBilling: vi.fn().mockReturnValue(undefined),
+    getTrackedRequestService: vi.fn().mockReturnValue(undefined),
+    getLiveTokenQuote: vi.fn().mockReturnValue(null),
+    syncPeerMetadataPricing: vi.fn(),
+    isCatchUpCoveredAfterPriceMismatchStrip: vi.fn().mockReturnValue(false),
     getSessionPricing: vi.fn().mockReturnValue(null),
     maxPerRequestUsdc: 100_000n,
     maxVideoRequestUsdc: 5_000_000n,
@@ -1032,6 +1036,50 @@ describe('BuyerPaymentNegotiator', () => {
         expect(result.action).toBe('return');
         const res = (result as { action: 'return'; response: SerializedHttpResponse }).response;
         expect(JSON.parse(new TextDecoder().decode(res.body)).code).toBe('insufficient_deposits');
+      });
+
+      it('retains a real reserveAuthPending first-channel row while answering 402 insufficient_deposits when deposits cannot fund replay before deadline expiry', async () => {
+        neverLocked(0n);
+        const pendingFirstChannel = {
+          ...makeActiveSession(peer.peerId),
+          reserveAuthPending: true,
+          confirmedReserveAmount: '0',
+        };
+        (bpm.getActiveSession as ReturnType<typeof vi.fn>).mockReturnValue(pendingFirstChannel);
+
+        const result = await negotiator.handle402(make402Response(), peer, conn, makeRequest());
+
+        expect(bpm.resendReserveAuth).not.toHaveBeenCalled();
+        expect(bpm.retireSession).not.toHaveBeenCalled();
+        expect(result.action).toBe('return');
+        const res = (result as { action: 'return'; response: SerializedHttpResponse }).response;
+        expect(res.statusCode).toBe(402);
+        expect(JSON.parse(new TextDecoder().decode(res.body)).code).toBe('insufficient_deposits');
+      });
+
+      it('returns 503 without retiring a pending row when the post-balance on-chain recheck fails', async () => {
+        neverLocked(0n);
+        const pendingFirstChannel = {
+          ...makeActiveSession(peer.peerId),
+          reserveAuthPending: true,
+          confirmedReserveAmount: '0',
+        };
+        (bpm.getActiveSession as ReturnType<typeof vi.fn>).mockReturnValue(pendingFirstChannel);
+        (channelsClient.getSession as ReturnType<typeof vi.fn>)
+          .mockResolvedValueOnce({
+            buyer: ZERO, seller: ZERO, deposit: 0n, settled: 0n, metadataHash: '0x' + '00'.repeat(32),
+            deadline: 0n, settledAt: 0n, closeRequestedAt: 0n, status: 0,
+          })
+          .mockRejectedValueOnce(new Error('rpc timeout'));
+
+        const result = await negotiator.handle402(make402Response(), peer, conn, makeRequest());
+
+        expect(bpm.resendReserveAuth).not.toHaveBeenCalled();
+        expect(bpm.retireSession).not.toHaveBeenCalled();
+        expect(result.action).toBe('return');
+        const res = (result as { action: 'return'; response: SerializedHttpResponse }).response;
+        expect(res.statusCode).toBe(503);
+        expect(JSON.parse(new TextDecoder().decode(res.body)).reason).toBe('existing_channel_still_active');
       });
 
       it('leaves a replacement made during the balance read alone', async () => {

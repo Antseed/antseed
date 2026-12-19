@@ -193,6 +193,7 @@ describe('BuyerRequestHandler billing guards', () => {
     const paymentMux = {};
     const negotiator = {
       getOrCreatePaymentMux: vi.fn(() => paymentMux),
+      syncPeerMetadata: vi.fn(),
       trackRequestBillingContext: vi.fn(),
     };
     const proxyMux = {

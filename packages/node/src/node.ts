@@ -1737,6 +1737,22 @@ export class AntseedNode extends EventEmitter {
     return negotiator.requestChannelClose(peerId, conn, closeOptions);
   }
 
+  /**
+   * Whether a seller's cooperative-close `pending_auth` rejection is blocked
+   * specifically because the buyer refuses stripped pure price-mismatch excess.
+   */
+  closeBlockedByPriceMismatch(
+    sellerPeerId: string,
+    opts: { channelId?: string; requiredCumulativeAmount?: string | bigint | null; buyerIdentity?: string } = {},
+  ): boolean {
+    const { paymentManager } = this._buyerAccount(opts.buyerIdentity);
+    return paymentManager?.closeBlockedByPriceMismatch(
+      sellerPeerId,
+      opts.channelId,
+      opts.requiredCumulativeAmount,
+    ) ?? false;
+  }
+
   /** The paying identity's open connection to a seller, reconnecting when needed. */
   private async _sellerConnectionForClose(peerId: PeerId, context: BuyerIdentityContext | null): Promise<PeerConnection> {
     if (context) {

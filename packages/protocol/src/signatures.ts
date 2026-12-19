@@ -304,6 +304,20 @@ export interface ServiceMetadataDelta {
   inputCharacters?: bigint;
 }
 
+export function amountOnlyUsageDelta(amount = 0n): ServiceMetadataDelta {
+  return {
+    amount,
+    inputTokens: 0n,
+    cachedInputTokens: 0n,
+    outputTokens: 0n,
+    requests: 0n,
+    outputImages: 0n,
+    videoGenerations: 0n,
+    videoSeconds: 0n,
+    inputCharacters: 0n,
+  };
+}
+
 /**
  * Most service entries one metadata blob carries. Every SpendingAuth repeats the
  * full metadata (twice when it carries a reserve batch), so an unbounded list
@@ -330,10 +344,28 @@ function addServiceTotals(
     cumulativeCachedInputTokens: target.cumulativeCachedInputTokens + source.cumulativeCachedInputTokens,
     cumulativeOutputTokens: target.cumulativeOutputTokens + source.cumulativeOutputTokens,
     cumulativeRequestCount: target.cumulativeRequestCount + source.cumulativeRequestCount,
-    cumulativeOutputImages: target.cumulativeOutputImages + source.cumulativeOutputImages,
+    cumulativeOutputImages: (target.cumulativeOutputImages ?? 0n) + (source.cumulativeOutputImages ?? 0n),
     cumulativeVideoGenerations: (target.cumulativeVideoGenerations ?? 0n) + (source.cumulativeVideoGenerations ?? 0n),
     cumulativeVideoSeconds: (target.cumulativeVideoSeconds ?? 0n) + (source.cumulativeVideoSeconds ?? 0n),
     cumulativeInputCharacters: (target.cumulativeInputCharacters ?? 0n) + (source.cumulativeInputCharacters ?? 0n),
+  };
+}
+
+function serviceTotalsFromDelta(
+  serviceId: string,
+  delta: ServiceMetadataDelta,
+): SpendingAuthServiceMetadata {
+  return {
+    serviceId,
+    cumulativeAmount: delta.amount,
+    cumulativeInputTokens: delta.inputTokens,
+    cumulativeCachedInputTokens: delta.cachedInputTokens,
+    cumulativeOutputTokens: delta.outputTokens,
+    cumulativeRequestCount: delta.requests,
+    cumulativeOutputImages: delta.outputImages,
+    cumulativeVideoGenerations: delta.videoGenerations ?? 0n,
+    cumulativeVideoSeconds: delta.videoSeconds ?? 0n,
+    cumulativeInputCharacters: delta.inputCharacters ?? 0n,
   };
 }
 
@@ -404,22 +436,59 @@ export function withServiceMetadata<T extends { services?: SpendingAuthServiceMe
     serviceId = OTHER_SERVICES_METADATA_ID;
   }
 
-  const existing = byServiceId.get(serviceId) ?? emptyServiceTotals(serviceId);
-
-  byServiceId.set(serviceId, {
+  byServiceId.set(
     serviceId,
-    cumulativeAmount: existing.cumulativeAmount + delta.amount,
-    cumulativeInputTokens: existing.cumulativeInputTokens + delta.inputTokens,
-    cumulativeCachedInputTokens: existing.cumulativeCachedInputTokens + delta.cachedInputTokens,
-    cumulativeOutputTokens: existing.cumulativeOutputTokens + delta.outputTokens,
-    cumulativeRequestCount: existing.cumulativeRequestCount + delta.requests,
-    cumulativeOutputImages: (existing.cumulativeOutputImages ?? 0n) + delta.outputImages,
-    cumulativeVideoGenerations: (existing.cumulativeVideoGenerations ?? 0n) + (delta.videoGenerations ?? 0n),
-    cumulativeVideoSeconds: (existing.cumulativeVideoSeconds ?? 0n) + (delta.videoSeconds ?? 0n),
-    cumulativeInputCharacters: (existing.cumulativeInputCharacters ?? 0n) + (delta.inputCharacters ?? 0n),
-  });
+    addServiceTotals(
+      byServiceId.get(serviceId) ?? emptyServiceTotals(serviceId),
+      serviceTotalsFromDelta(serviceId, delta),
+    ),
+  );
 
-  return { ...metadata, services: sortServices(byServiceId.values()) };
+  return boundServiceMetadata({ ...metadata, services: sortServices(byServiceId.values()) });
+}
+
+/**
+ * Add `delta` directly to the `OTHER_SERVICES_METADATA_ID` overflow entry in
+ * `metadata.services`, keeping entries sorted and bounded to
+ * `MAX_METADATA_SERVICES`.
+ */
+export function withOtherServicesDelta<T extends { services?: SpendingAuthServiceMetadata[] }>(
+  metadata: T,
+  delta: ServiceMetadataDelta,
+): T {
+  const hasDelta = delta.amount > 0n
+    || delta.inputTokens > 0n
+    || delta.cachedInputTokens > 0n
+    || delta.outputTokens > 0n
+    || delta.requests > 0n
+    || delta.outputImages > 0n
+    || (delta.videoGenerations ?? 0n) > 0n
+    || (delta.videoSeconds ?? 0n) > 0n
+    || (delta.inputCharacters ?? 0n) > 0n;
+  if (!hasDelta) return metadata;
+  const bounded = boundServiceMetadata(metadata);
+  const services = (bounded.services ?? []).map((entry) => ({ ...entry }));
+  const existingIdx = services.findIndex((entry) => entry.serviceId === OTHER_SERVICES_METADATA_ID);
+  const updated = addServiceTotals(
+    existingIdx >= 0 ? services[existingIdx]! : emptyServiceTotals(OTHER_SERVICES_METADATA_ID),
+    serviceTotalsFromDelta(OTHER_SERVICES_METADATA_ID, delta),
+  );
+  if (existingIdx >= 0) services[existingIdx] = updated;
+  else services.push(updated);
+  return boundServiceMetadata({ ...bounded, services: sortServices(services) });
+}
+
+/**
+ * Add `amount` (with zero token, request, and unit deltas) directly to the
+ * `OTHER_SERVICES_METADATA_ID` overflow entry in `metadata.services`, keeping
+ * entries sorted and bounded to `MAX_METADATA_SERVICES`.
+ */
+export function withOtherServicesAmount<T extends { services?: SpendingAuthServiceMetadata[] }>(
+  metadata: T,
+  amount: bigint,
+): T {
+  if (amount <= 0n) return metadata;
+  return withOtherServicesDelta(metadata, amountOnlyUsageDelta(amount));
 }
 
 export function computeMetadataHash(metadata: SpendingAuthMetadata): string {

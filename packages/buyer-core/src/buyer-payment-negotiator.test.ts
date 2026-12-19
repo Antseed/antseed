@@ -75,6 +75,8 @@ describe('BuyerPaymentNegotiator', () => {
         _waitForLockConfirmation: async () => {},
         _lockedPeers: new Set(),
         _paymentWork: new Map(),
+        _supersededChannels: new Map(),
+        _failedPriceMismatchReplacements: new Map(),
         _emit: { emit: vi.fn() },
       });
       return { negotiator, sendSpendingAuth };
@@ -229,6 +231,9 @@ describe('BuyerPaymentNegotiator', () => {
         retireOneOffChannel: vi.fn(),
         retireSession: vi.fn(),
         reconcileReserveAmount: vi.fn(async () => {}),
+        syncPeerMetadataPricing: vi.fn(),
+        getTrackedRequestService: vi.fn(() => undefined),
+        isCatchUpCoveredAfterPriceMismatchStrip: vi.fn(() => false),
       };
       const getSession = vi.fn(async () => ({ deposit: 4_200_000n, status: 1 }));
       const negotiator = Object.create(BuyerPaymentNegotiator.prototype) as BuyerPaymentNegotiator;
@@ -248,6 +253,8 @@ describe('BuyerPaymentNegotiator', () => {
         _pendingNeedAuth: new Set(),
         _paymentWork: new Map(),
         _oneOffLocks: new Map(),
+        _supersededChannels: new Map(),
+        _failedPriceMismatchReplacements: new Map(),
         _topUpThresholdBps: null,
         _firstSignCapValue: null,
         getOrCreatePaymentMux: () => ({}),
@@ -428,7 +435,7 @@ describe('BuyerPaymentNegotiator', () => {
     };
 
     function makeNegotiator() {
-      const bpm = { maxVideoRequestUsdc: 5_000_000n, trackRequestBilling: vi.fn(), trackRequestService: vi.fn() };
+      const bpm = { maxVideoRequestUsdc: 5_000_000n, trackRequestBilling: vi.fn(), trackRequestService: vi.fn(), getLiveTokenQuote: vi.fn(() => null) };
       const negotiator = Object.create(BuyerPaymentNegotiator.prototype) as BuyerPaymentNegotiator;
       Object.assign(negotiator as object, { _bpm: bpm });
       return { negotiator, bpm };

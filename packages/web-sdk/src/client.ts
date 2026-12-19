@@ -18,9 +18,11 @@ import {
   ProxyMux,
   SellerAddressResolver,
   VerificationMux,
+  classifyOnChainChannel,
   type BuyerConnection,
   type BuyerChannelStore,
   type BuyerIdentity,
+  type BuyerPaymentConfig,
   type BuyerPeerView,
   type BuyerSigner,
   type PaymentMux,
@@ -48,7 +50,7 @@ export interface SellerSummary extends BuyerPeerView {
   metadata?: PeerMetadata;
 }
 
-export interface WebPaymentConfig {
+export interface WebPaymentConfig extends Pick<BuyerPaymentConfig, 'costToleranceMultiplier'> {
   chainId: number;
   channelsContractAddress: string;
   depositsContractAddress: string;
@@ -59,7 +61,6 @@ export interface WebPaymentConfig {
   maxPerRequestUsdc?: bigint;
   maxReserveAmountUsdc?: bigint;
   defaultAuthDurationSecs?: number;
-  costToleranceMultiplier?: number;
 }
 
 export interface ClientOptions {
@@ -451,6 +452,59 @@ export class AntseedWebClient {
     );
   }
 
+  /** @internal */
+  async resolveActiveChannelForPeer(sellerPeerId: string): Promise<StoredChannel> {
+    this.assertOpen();
+    const peerId = toPeerId(sellerPeerId.toLowerCase());
+    const active = this.listActiveChannels().filter((channel) => channel.peerId === peerId);
+    if (active.length === 0) {
+      throw new Error(`No active payment channel with seller ${peerId.slice(0, 12)}...`);
+    }
+    if (active.length === 1) {
+      return active[0]!;
+    }
+    if (!this.channelsClient || typeof this.channelsClient.getSession !== 'function') {
+      throw new Error(
+        `Multiple active payment channels exist for seller ${peerId.slice(0, 12)}...; `
+        + 'specify an explicit channelId using AntseedWebClient.requestOnChainClose(channelId, signer) '
+        + 'or AntseedWebClient.withdrawTimedOutChannel(channelId, signer).',
+      );
+    }
+    const onChainActive: StoredChannel[] = [];
+    for (const channel of active) {
+      let state;
+      try {
+        state = classifyOnChainChannel(await this.channelsClient.getSession(channel.sessionId));
+      } catch (err) {
+        throw new Error(
+          `Multiple active payment channels exist for seller ${peerId.slice(0, 12)}... and on-chain status could not be verified: `
+          + `${err instanceof Error ? err.message : String(err)}. Specify an explicit channelId instead.`,
+          { cause: err },
+        );
+      }
+      if (state.status === 'unknown') {
+        throw new Error(
+          `Multiple active payment channels exist for seller ${peerId.slice(0, 12)}... and on-chain status for ${channel.sessionId} is unrecognized. `
+          + 'Specify an explicit channelId instead.',
+        );
+      }
+      if (state.status === CHANNEL_STATUS.ACTIVE) {
+        onChainActive.push(channel);
+      }
+    }
+    if (onChainActive.length === 1) {
+      return onChainActive[0]!;
+    }
+    const detail = onChainActive.length > 1
+      ? `${onChainActive.length} channels are active on-chain`
+      : 'none of the locally active channels are active on-chain';
+    throw new Error(
+      `Multiple active payment channels exist for seller ${peerId.slice(0, 12)}... (${detail}); `
+      + 'specify an explicit channelId using AntseedWebClient.requestOnChainClose(channelId, signer) '
+      + 'or AntseedWebClient.withdrawTimedOutChannel(channelId, signer).',
+    );
+  }
+
   /** Start the contract grace period using the buyer's configured operator signer. */
   async requestOnChainClose(channelId: string, operatorSigner: AbstractSigner): Promise<string> {
     this.assertOwnedActiveChannel(channelId);
@@ -606,19 +660,15 @@ export class SellerSession {
   }
 
   /** Start the on-chain timeout path when cooperative close is unavailable. */
-  requestOnChainClose(operatorSigner: AbstractSigner): Promise<string> {
-    return this.client.requestOnChainClose(this.requireActiveChannel().sessionId, operatorSigner);
+  async requestOnChainClose(operatorSigner: AbstractSigner): Promise<string> {
+    const channel = await this.client.resolveActiveChannelForPeer(this.peer.peerId);
+    return this.client.requestOnChainClose(channel.sessionId, operatorSigner);
   }
 
   /** Withdraw after the on-chain close grace period. */
-  withdrawTimedOutChannel(operatorSigner: AbstractSigner): Promise<string> {
-    return this.client.withdrawTimedOutChannel(this.requireActiveChannel().sessionId, operatorSigner);
-  }
-
-  private requireActiveChannel(): StoredChannel {
-    const channel = this.client.getActiveChannelForPeer(this.peer.peerId);
-    if (!channel) throw new Error(`No active payment channel with seller ${this.peer.peerId.slice(0, 12)}...`);
-    return channel;
+  async withdrawTimedOutChannel(operatorSigner: AbstractSigner): Promise<string> {
+    const channel = await this.client.resolveActiveChannelForPeer(this.peer.peerId);
+    return this.client.withdrawTimedOutChannel(channel.sessionId, operatorSigner);
   }
 }
 

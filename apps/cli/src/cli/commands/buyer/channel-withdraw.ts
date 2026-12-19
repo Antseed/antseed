@@ -87,17 +87,22 @@ const REJECT_HINTS: Record<string, string> = {
   unsupported: 'This peer does not support cooperative close. Use `antseed buyer channels request-close` instead.',
 };
 
+type CloseChannelDaemonResult = Omit<CloseChannelResultPayload, 'code'> & {
+  code?: CloseChannelResultPayload['code'] | 'price_mismatch';
+};
+
 async function daemonRequestClose(
   port: number,
   peerId: string,
+  channelId: string,
   includeAuth: boolean,
-): Promise<CloseChannelResultPayload> {
+): Promise<CloseChannelDaemonResult> {
   let res: Response;
   try {
     res = await fetch(`http://127.0.0.1:${port}/_antseed/channels/close`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ peerId, includeAuth }),
+      body: JSON.stringify({ peerId, channelId, includeAuth }),
       signal: AbortSignal.timeout(90_000),
     });
   } catch {
@@ -108,7 +113,7 @@ async function daemonRequestClose(
     );
   }
   const body = await res.json().catch(() => null) as {
-    ok?: boolean; result?: CloseChannelResultPayload; error?: string;
+    ok?: boolean; result?: CloseChannelDaemonResult; error?: string;
   } | null;
   if (!res.ok || !body?.ok || !body.result) {
     throw new Error(body?.error ?? `Daemon returned HTTP ${res.status}`);
@@ -160,9 +165,9 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
       }
 
       const spinner = ora(`Asking seller ${shortId(localChannel.peerId, 12)} to close ${shortId(localChannel.sessionId, 18)}...`).start();
-      let result: CloseChannelResultPayload;
+      let result: CloseChannelDaemonResult;
       try {
-        result = await daemonRequestClose(config.buyer.proxyPort, localChannel.peerId, options.auth);
+        result = await daemonRequestClose(config.buyer.proxyPort, localChannel.peerId, localChannel.sessionId, options.auth);
       } catch (err) {
         // An unreachable seller lands here, and that is the likeliest reason to
         // be running this command at all — so give the same actionable fallback
@@ -190,10 +195,30 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
       }
 
       spinner.warn(chalk.yellow(`Seller declined to close ${shortId(result.channelId, 18)}: ${result.code ?? 'unknown'}`));
-      if (result.reason) console.log(chalk.dim(result.reason));
-      const hint = result.code ? REJECT_HINTS[result.code] : undefined;
-      if (hint) console.log(hint);
-      console.log(chalk.dim(`Fallback: antseed buyer channels request-close ${localChannel.sessionId}`));
+      if (result.code === 'price_mismatch') {
+        console.log(
+          "The seller charges above the buyer's price for its responses, so this channel cannot close cooperatively.",
+        );
+        console.log(
+          chalk.dim(
+            'The authorized operator must submit on-chain request-close, then withdraw after the 15-minute wait only if the channel is still active (if the seller settles and releases the reserve first, no further transaction is needed; operator pays gas).',
+          ),
+        );
+        console.log(chalk.dim('If this buyer wallet is itself authorized:'));
+        console.log(chalk.cyan(`  antseed buyer channels request-close ${localChannel.sessionId}`));
+        console.log(chalk.dim('  # After 15 minutes, only if the channel is still active:'));
+        console.log(chalk.cyan(`  antseed buyer channels withdraw ${localChannel.sessionId}`));
+        console.log(
+          chalk.dim(
+            'If a separate authorized operator manages this buyer, submit request-close (and withdraw after 15 minutes only if still active) from that operator wallet instead.',
+          ),
+        );
+      } else {
+        if (result.reason) console.log(chalk.dim(result.reason));
+        const hint = result.code ? REJECT_HINTS[result.code] : undefined;
+        if (hint) console.log(hint);
+        console.log(chalk.dim(`Fallback: antseed buyer channels request-close ${localChannel.sessionId}`));
+      }
       process.exit(1);
     });
 

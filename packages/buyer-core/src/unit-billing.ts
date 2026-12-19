@@ -37,6 +37,7 @@ import type {
 import {
   componentMatchesAttributes,
   evaluateUnitBilling,
+  evaluateUnitBillingDetails,
   unitUsageToBillingReport,
   validateUnitBillingModelV1,
 } from '@antseed/protocol/billing';
@@ -69,6 +70,11 @@ export interface FinalUnitBillingResult {
   tokenUsage: TokenUsage;
   costUsdc: bigint;
   billingUsage: UnitBillingUsageReportV1;
+}
+
+/** `FinalUnitBillingResult`, and whether the usage met a positive price even if `costUsdc` rounds to `0n`. */
+export interface FinalUnitBillingDetails extends FinalUnitBillingResult {
+  priced: boolean;
 }
 
 export interface CaptureUnitBillingArgs {
@@ -372,24 +378,35 @@ function parseJson(text: string): unknown {
   }
 }
 
+export function computeFinalUnitBillingDetails(
+  model: UnitBillingModelV1,
+  context: UnitBillingContext,
+  response: SerializedHttpResponse,
+  requestFacts: BillingRequestFacts,
+): FinalUnitBillingDetails {
+  const adapter = resolveUnitBillingAdapter(context.serviceApiProtocol, model);
+  const responseUsage = adapter.measure(response, requestFacts);
+  // Bill only units the seller priced, e.g. a per-generation video price
+  // ignores the measured seconds.
+  const usage = usageForModel(model, responseUsage.usage);
+  const { costUsdc, priced } = evaluateUnitBillingDetails(model, context, usage);
+  return {
+    usage,
+    tokenUsage: responseUsage.tokenUsage,
+    costUsdc,
+    priced,
+    billingUsage: unitUsageToBillingReport(usage),
+  };
+}
+
 export function computeFinalUnitBilling(
   model: UnitBillingModelV1,
   context: UnitBillingContext,
   response: SerializedHttpResponse,
   requestFacts: BillingRequestFacts,
 ): FinalUnitBillingResult {
-  const adapter = resolveUnitBillingAdapter(context.serviceApiProtocol, model);
-  const responseUsage = adapter.measure(response, requestFacts);
-  // Bill only units the seller priced, e.g. a per-generation video price
-  // ignores the measured seconds.
-  const usage = usageForModel(model, responseUsage.usage);
-  const costUsdc = evaluateUnitBilling(model, context, usage);
-  return {
-    usage,
-    tokenUsage: responseUsage.tokenUsage,
-    costUsdc,
-    billingUsage: unitUsageToBillingReport(usage),
-  };
+  const { usage, tokenUsage, costUsdc, billingUsage } = computeFinalUnitBillingDetails(model, context, response, requestFacts);
+  return { usage, tokenUsage, costUsdc, billingUsage };
 }
 
 export function estimateUnitRequestCost(
