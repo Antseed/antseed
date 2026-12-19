@@ -6,6 +6,28 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-12-19 — CLI 0.1.284, Node 0.2.207
+
+### Packages
+
+- `@antseed/api-adapter@0.1.78`
+- `@antseed/buyer-core@0.1.68`
+- `@antseed/connected-apps@0.1.20`
+- `@antseed/node@0.2.207`
+- `@antseed/protocol@0.1.26`
+- `@antseed/web-sdk@0.1.62`
+- `@antseed/provider-alibaba-video@0.1.27`
+- `@antseed/provider-colony-pool@0.1.5`
+- `@antseed/provider-fal-image@0.1.23`
+- `@antseed/provider-fal-video@0.1.39`
+- `@antseed/provider-runware-image@0.1.9`
+- `@antseed/provider-runware-video@0.1.8`
+- `@antseed/provider-venice-video@0.1.40`
+- `@antseed/ants@0.1.93`
+- `@antseed/cli@0.1.284`
+- `@antseed/gateway-console@0.1.44`
+- `@antseed/payments@0.1.134`
+
 ### Added
 
 - Gateway console: organization admins can put their company's name and logo (and an optional dark-mode logo) in place of Antseed's, in the top bar, on the sign-in page and in the browser tab, under **Settings → General → Branding**.
