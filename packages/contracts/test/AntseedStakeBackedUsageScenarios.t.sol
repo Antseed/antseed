@@ -273,9 +273,10 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         (address one, uint256 agentOne) = _seller("one");
         (address a, uint256 agentSplitA) = _seller("splitA");
         (address b, uint256 agentSplitB) = _seller("splitB");
-        _stake(one, agentOne, 1_000_000, 104);
-        _stake(a, agentSplitA, 500_000, 104);
-        _stake(b, agentSplitB, 500_000, 104);
+        uint256 maxLock = pools.MAX_STAKE_EPOCHS();
+        _stake(one, agentOne, 1_000_000, maxLock);
+        _stake(a, agentSplitA, 500_000, maxLock);
+        _stake(b, agentSplitB, 500_000, maxLock);
         _next();
         uint256 single = _use(one, agentOne, 1_000_000);
         uint256 split = _use(a, agentSplitA, 1_000_000) + _use(b, agentSplitB, 1_000_000);
@@ -353,13 +354,20 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         assertEq(accounting.buyerAgentUsageTotal(buyer, agentA).points, 500 * USD);
     }
 
-    function test_aModifierAfterTheCapMovesPointsByItsOwnFactor() public {
-        // A bonus appended after the cap: points still flow, and the cap applies where it sits,
-        // so the pool books up to the bonus factor above it until the order is restored.
+    function test_aModifierAfterTheCapScalesPointsButNotTheUsageAllowed() public {
+        // A bonus appended after the cap: the same $40,000 of usage fills the cap, and the pool
+        // books it with the bonus.
         policies.registerPolicy(address(new MockPointsModifier(12_000, 12_000, false)));
         assertEq(_usePoints(steadyA, agentA, 1_000), 1_200 * USD);
-        assertEq(_usePoints(steadyA, agentA, 100_000), 46_560 * USD); // $38,800 of room, x1.2
+        assertEq(_usePoints(steadyA, agentA, 100_000), 46_800 * USD); // $39,000 of room, x1.2
         assertEq(_usePoints(steadyA, agentA, 100_000), 0);
+    }
+
+    function test_aPenaltyAfterTheCapBooksTheSameHoweverUsageIsSplit() public {
+        policies.registerPolicy(address(new MockPointsModifier(5_000, 5_000, false)));
+        assertEq(_usePoints(steadyA, agentA, 80_000), 20_000 * USD);
+        _next();
+        assertEq(_usePoints(steadyA, agentA, 40_000) + _usePoints(steadyA, agentA, 40_000), 20_000 * USD);
     }
 
     function test_offItDoesNotCareWhereItSits() public {

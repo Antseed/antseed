@@ -271,6 +271,16 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         assertEq(policy.committedStake(AGENT, EPOCH), 910_000 * ANTS);
     }
 
+    function test_mixedLocksInOnePoolCountLessThanApart() public {
+        // Committed stake is pool-wide: 1M with 19 epochs left and 1M with 1 left net to nothing
+        // together, while the long position alone counts (19 - 10) / 94 of itself.
+        _setPool(EPOCH, 1_000_000 * ANTS, 19);
+        pools.addStake(AGENT, EPOCH, 1_000_000 * ANTS, 1);
+        assertEq(policy.committedStake(AGENT, EPOCH), 0);
+        _setPool(EPOCH, 1_000_000 * ANTS, 19);
+        assertEq(policy.committedStake(AGENT, EPOCH), uint256(9_000_000 * ANTS) / 94);
+    }
+
     function test_aPositionArrivingNextEpochAddsNothing() public {
         // The pool's only active stake ends this epoch, and a long position (a move into the
         // pool) arrives next epoch: nothing active now has more than the window left.
@@ -372,6 +382,25 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         assertEq(_cap(), 20_000 * USD);
         (uint256 s,) = _points(30_000 * USD, 30_000 * USD);
         assertEq(s, 20_000 * USD);
+    }
+
+    function test_bookedPointsAreConvertedByTheModifiersAfterIt() public {
+        _enable();
+        // A modifier after the cap doubles points: $20,000 booked is $10,000 of the cap used.
+        _order(address(policy), address(new MockPointsModifier(20_000, 20_000, false)));
+        accounting.setUsage(EPOCH, AGENT, 20_000 * USD);
+        (, uint256 used) = policy.pointsCap(seller);
+        assertEq(used, 10_000 * USD);
+        (uint256 s,) = _points(30_000 * USD, 30_000 * USD);
+        assertEq(s, 10_000 * USD);
+    }
+
+    function test_aModifierThatRejectsTheProbeCountsAsOne() public {
+        _enable();
+        _order(address(new MockPointsModifier(10_000, 10_000, true)), address(policy));
+        assertEq(_cap(), 20_000 * USD);
+        (uint256 s,) = _points(1_000 * USD, 1_000 * USD);
+        assertEq(s, 1_000 * USD);
     }
 
     function test_unregisteredItCapsAtTheBareRate() public {

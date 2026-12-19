@@ -14,7 +14,7 @@ interface IAntseedRegistryFlipAdmin is IAntseedRegistry {
     function setStaking(address staking) external;
 }
 
-interface IUsageAccountingGate {
+interface IUsageAccountingWithGate is IAntseedUsageAccounting {
     function emissionsGate() external view returns (address);
 }
 
@@ -144,9 +144,9 @@ contract M001CutoverRecognizedUsage is Script {
         bool emissionsDone = currentEmissions == usageAccounting;
         bool stakingDone = registry.staking() == sellerRegistry;
 
-        IEmissionsGateClock gate = IEmissionsGateClock(IUsageAccountingGate(usageAccounting).emissionsGate());
-        IPointsPolicyRegistryLike pointsPolicyRegistry =
-            IPointsPolicyRegistryLike(address(IAntseedUsageAccounting(usageAccounting).pointsPolicy()));
+        IUsageAccountingWithGate accounting = IUsageAccountingWithGate(usageAccounting);
+        IEmissionsGateClock gate = IEmissionsGateClock(accounting.emissionsGate());
+        IPointsPolicyRegistryLike pointsPolicyRegistry = IPointsPolicyRegistryLike(address(accounting.pointsPolicy()));
         (address verificationController, uint32 verificationShareBps, bool verificationEditable) =
             gate.minters(VERIFICATION_MINTER_ID);
         require(verificationController == verificationWallet, "unexpected verification controller");
