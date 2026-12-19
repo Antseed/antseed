@@ -204,7 +204,7 @@ Set up only what the user picks, then send one prompt through each tool to show 
 
 Models: a bare id (`deepseek-v4-flash`) lets the gateway pick the provider and fail over. `<peerId>@<model>` pins one provider; use it only when the user asks to pin. Until the user funds, use the free model from Step 4.
 
-### Any OpenAI-compatible tool or SDK (Cursor, Python, JS)
+### Any OpenAI-compatible tool or SDK (Python, JS)
 
 ```bash
 export OPENAI_BASE_URL=http://localhost:8379/v1
@@ -217,6 +217,17 @@ from openai import OpenAI
 client = OpenAI(base_url="http://localhost:8379/v1", api_key=os.environ["ANTSEED_API_KEY"])
 r = client.chat.completions.create(model="deepseek-v4-flash", messages=[{"role": "user", "content": "Hello"}])
 ```
+
+### Cursor
+
+Cursor sends some requests from its own servers, so it cannot reach `localhost`. It needs the gateway at a public HTTPS URL: a gateway on a server with `--domain` (Step 1), or a tunnel to this computer (https://antseed.com/docs/tunnels#use-it-with-cursor). Without one, tell the user so in one line and set up their other tools.
+
+With a public base URL (`https://<domain>/v1`):
+
+1. In Cursor's model settings, paste the Antseed API key into **OpenAI API Key**.
+2. Turn on **Override OpenAI Base URL** and paste the base URL, ending in `/v1`.
+3. Add the model id from Step 4.
+4. Send a short prompt and check `antseed gateway logs --limit 1`.
 
 ### Anthropic-format clients (Claude Code, Anthropic SDK)
 

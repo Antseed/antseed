@@ -8,6 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- Skills: the `join-buyer` setup skill (antseed.com/skill.md) no longer points Cursor at `localhost`, which Cursor cannot reach; it sets Cursor up only on a gateway with a public HTTPS URL (a server with `--domain` or a tunnel), as the tunnels guide says.
 - Website: on a phone, the homepage hero again offers the Telegram guide into Antseed Desktop ("Get Antseed Desktop →"); computers keep the prompt for a coding agent.
 
 ## 2026-12-17 — CLI 0.1.283, Node 0.2.206
