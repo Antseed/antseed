@@ -140,7 +140,7 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
     }
 
     function test_kbfBonusCappedByItsSlot() public {
-        kbf.setEffectParams(1_000, 5_000, 400, 10_000);
+        kbf.setEffectParams(1_000, 5_000, 400);
         for (uint256 i = 1; i <= 3; ++i) {
             _kbfAudit(bytes32(i), SAME);
         }
@@ -225,14 +225,20 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         assertEq(f.usdc.balanceOf(seller), sellerUsdcBefore + expectedSellerDeltaUsdc * 2);
     }
 
-    /// @dev With KBF's `buyerPenaltyShareBps` at 0, the registry still keeps buyer points at or below
-    ///      seller points in real usage accounting.
+    /// @dev Even when KBF's slot guardrail sets `minBuyerCapBps` to `BPS`, the registry still keeps buyer
+    ///      points at or below seller points in real usage accounting.
     function test_usageAccountingRecordsClampedPoints() public {
         AntseedUsageAccounting accounting = new AntseedUsageAccounting(address(pools), address(this), address(gate));
         accounting.setPointsPolicy(address(chain));
-        kbf.setEffectParams(200, 5_000, 5_000, 0);
+        AntseedVerificationRegistry.ModuleGuardrails memory g;
+        g.enabled = true;
+        g.minBuyerCapBps = uint16(BPS);
+        g.maxSellerBonusBps = 2_000;
+        g.maxBuyerBonusBps = 2_000;
+        g.canRevokeBonuses = true;
+        verificationRegistry.setModule(KBF_SLOT, address(kbf), g);
+        kbf.setEffectParams(200, 5_000, 5_000);
         _kbfAudit(bytes32(uint256(1)), DIFF);
-        assertEq(kbf.liveEffect(AGENT).buyerCapBps, BPS, "the module itself does not cut buyers");
         accounting.accruePoints(bytes32(uint256(1)), buyer, seller, 10_000e6);
         assertEq(accounting.agentEpochUsage(NOW_EPOCH, AGENT).points, 5_000e6);
         assertEq(accounting.buyerAgentEpochUsage(NOW_EPOCH, buyer, AGENT).points, 5_000e6);
