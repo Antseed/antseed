@@ -8,6 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- Node (`@antseed/node`): connection and SDP auth verification now checks the nonce replay guard read-only before signature verification and records a nonce only after its signature verifies, so forged envelopes cannot fill the replay cache or evict accepted nonces.
 - Website: on a phone, the homepage hero again offers the Telegram guide into Antseed Desktop ("Get Antseed Desktop →"); computers keep the prompt for a coding agent.
 
 ## 2026-12-17 — CLI 0.1.283, Node 0.2.206
