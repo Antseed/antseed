@@ -1,4 +1,4 @@
-import { isStreamError, isStreamErrorType, parseSseBlock, SseBlockScanner } from '@antseed/api-adapter';
+import { isStreamErrorType, parseJsonObject, parseSseBlock, SseBlockScanner } from '@antseed/api-adapter';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '@antseed/protocol/http';
 import type { BuyerPeerView } from './interfaces.js';
 
@@ -228,17 +228,10 @@ function endsStream(block: string): boolean {
   const event = parseSseBlock(block);
   if (!event) return false;
   if (event.data.trim() === '[DONE]' || isTerminalSseEventType(event.event)) return true;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(event.data);
-  } catch {
-    return false;
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
-  const data = parsed as Record<string, unknown>;
-  if (isStreamError(data) || Boolean(data.error)) return true;
+  const data = parseJsonObject(event.data);
+  if (!data) return false;
+  if (Boolean(data.error) || isTerminalSseEventType(data.type)) return true;
   const type = typeof data.type === 'string' ? data.type : event.event;
-  if (isTerminalSseEventType(type)) return true;
   if (type === 'message_delta') {
     const stopReason = (data.delta as { stop_reason?: unknown } | undefined)?.stop_reason;
     return typeof stopReason === 'string' && stopReason.length > 0;

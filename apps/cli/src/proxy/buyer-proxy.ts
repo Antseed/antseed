@@ -906,6 +906,8 @@ type PeerDispatchResult =
     emptyAnswer?: boolean
     /** Given up on after the per-attempt timeout: slow, not necessarily broken. */
     timedOut?: boolean
+    /** Buyer-local fault raised before headers were sent (recorded as local_error in telemetry). */
+    buyerFault?: boolean
   }
 
 export type DispatchFailure = Extract<PeerDispatchResult, { done: false }>
@@ -6449,8 +6451,22 @@ export class BuyerProxy {
     // What the client got, read to tell whether it got a whole answer: only
     // when the adapter rewrites the stream, otherwise it is the seller's own.
     let clientTracker = null as SseStreamTracker | null
+    // For native streams, defer committing HTTP headers until the first non-empty payload byte
+    // (or clean empty completion) so pre-payload failures such as buyer-stream-limit can still
+    // return a structured HTTP error response instead of resetting the socket.
+    let pendingStreamHead: { statusCode: number; headers: Record<string, string>; at: number } | null = null
+    const flushStreamHead = (): void => {
+      if (!pendingStreamHead) return
+      const { statusCode, headers, at } = pendingStreamHead
+      pendingStreamHead = null
+      if (!res.headersSent && !res.writableEnded) {
+        traceFor(res)?.noteFirstByte(at)
+        res.writeHead(statusCode, headers)
+      }
+    }
     const writeToClient = (bytes: Uint8Array): void => {
       if (bytes.length === 0) return
+      flushStreamHead()
       res.write(Buffer.from(bytes))
       clientTracker?.feed(bytes)
     }
@@ -6466,7 +6482,6 @@ export class BuyerProxy {
             // The seller is answering: from here a slow answer is still an answer.
             sellerClock.stopDeadline()
             const at = Date.now()
-            traceFor(res)?.noteFirstByte(at)
             // A stream the upstream sent without a content type is read as SSE, as it is served.
             const tracker = new SseStreamTracker(streamContentType(startResponse.headers['content-type']))
             stream.start = { at, body: startResponse.body, tracker }
@@ -6484,8 +6499,13 @@ export class BuyerProxy {
             // omit it, which can cause the client's fetch body reader to not
             // detect end-of-stream properly.
             streamingHeaders['content-type'] = streamContentType(streamingHeaders['content-type'])
-            if (streamResponseAdapter) clientTracker = new SseStreamTracker(streamingHeaders['content-type'])
-            res.writeHead(adaptedStartResponse.statusCode, streamingHeaders)
+            if (streamResponseAdapter) {
+              clientTracker = new SseStreamTracker(streamingHeaders['content-type'])
+              traceFor(res)?.noteFirstByte(at)
+              res.writeHead(adaptedStartResponse.statusCode, streamingHeaders)
+            } else {
+              pendingStreamHead = { statusCode: adaptedStartResponse.statusCode, headers: streamingHeaders, at }
+            }
             writeToClient(adaptedStartResponse.body)
             tracker.feed(startResponse.body)
           },
@@ -6620,7 +6640,8 @@ export class BuyerProxy {
               streamed: true,
             })
           }
-          // Headers already sent to client, can't retry
+          // Flush staged headers if the stream completed cleanly with an empty body.
+          flushStreamHead()
           if (!res.writableEnded) {
             res.end()
           }
@@ -6712,6 +6733,7 @@ export class BuyerProxy {
         })
       }
     } catch (err) {
+      pendingStreamHead = null
       const latencyMs = Date.now() - startTime
       const timedOut = sellerClock.deadlineSignal.aborted && !requestSignal.aborted
       const message = timedOut
@@ -6850,6 +6872,7 @@ export class BuyerProxy {
           responseBody: Buffer.from(buyerResponse.body),
           responseHeaders: buyerResponse.headers,
           errorMessage: message,
+          buyerFault: true,
         }
       }
 

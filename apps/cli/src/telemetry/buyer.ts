@@ -80,7 +80,7 @@ export type AttemptFailureReason = FailureReason | 'empty_answer'
 /** What `_dispatchToPeer` returned for one attempt (the proxy's own result type, structurally). */
 export type AttemptResultInput =
   | CompletedPeerDispatch
-  | { done: false; statusCode: number; responseBody: Buffer; errorMessage: string | null; emptyAnswer?: boolean; timedOut?: boolean }
+  | { done: false; statusCode: number; responseBody: Buffer; errorMessage: string | null; emptyAnswer?: boolean; timedOut?: boolean; buyerFault?: boolean }
 
 type AttemptRecord = {
   seller: string
@@ -262,7 +262,7 @@ export class RequestTrace {
       const text = (result.errorMessage ?? result.responseBody.subarray(0, MAX_FAILURE_TEXT).toString('utf8'))
       const signal = { kind: result.timedOut ? 'timeout' : result.errorMessage !== null ? 'network_error' : 'http_error', statusCode: result.statusCode }
       const failureText = `${result.statusCode} ${text}`.slice(0, MAX_FAILURE_TEXT)
-      failureReason = classifyFailureReason(signal, failureText, context)
+      failureReason = result.buyerFault ? 'local_error' : classifyFailureReason(signal, failureText, context)
       httpStatus = failureHttpStatus(signal, failureText)
     }
     this._closeOpenAttempt(atMs, { outcome, failureReason, ...(httpStatus !== undefined ? { httpStatus } : {}), emptyAnswer, ...(unfinished ? { unfinished } : {}) })
@@ -340,10 +340,11 @@ export class RequestTrace {
     }
   }
 
-  noteFailure(failure: { statusCode: number; responseBody: Buffer; errorMessage: string | null; timedOut?: boolean }): void {
+  noteFailure(failure: { statusCode: number; responseBody: Buffer; errorMessage: string | null; timedOut?: boolean; buyerFault?: boolean }): void {
     const text = failure.errorMessage ?? failure.responseBody.subarray(0, MAX_FAILURE_TEXT).toString('utf8')
     this.failureText = `${failure.statusCode} ${text}`.slice(0, MAX_FAILURE_TEXT)
     this.failureKind = failure.timedOut ? 'timeout' : failure.errorMessage !== null ? 'network_error' : 'http_error'
+    if (failure.buyerFault) this.buyerFaultAnswer = true
   }
 
   /** Once per request; later calls return null. */

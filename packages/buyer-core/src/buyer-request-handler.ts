@@ -147,6 +147,18 @@ const DEFAULT_MAX_STREAM_BUFFER_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_STREAM_DURATION_MS = 30 * 60_000;
 const DEFAULT_RESPONSE_AUTH_GRACE_MS = 30_000;
 
+interface ActiveStream {
+  start: SerializedHttpResponse;
+  startedAtMs: number;
+  forward: boolean;
+  buffer: BoundedChunkBuffer | null;
+  sealed: {
+    session: SealedWorkerRequest;
+    wire: BoundedChunkBuffer;
+    endHold: WorkerStreamEndHold | null;
+  } | null;
+}
+
 export interface BuyerRequestHandlerDeps {
   localPeerId: PeerId;
   negotiator: BuyerPaymentNegotiator | null;
@@ -419,9 +431,6 @@ export class BuyerRequestHandler {
 
     const executeRequest = (): Promise<SerializedHttpResponse> => new Promise<SerializedHttpResponse>((resolve, reject) => {
       const session = sealed;
-      // The worker session and wire buffer a sealed SSE stream is opened with; null for any other stream.
-      let sealedStream: { session: SealedWorkerRequest; wire: BoundedChunkBuffer } | null = null;
-      let streamEndHold: WorkerStreamEndHold | null = null;
       const timeoutMs = this._config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
       const configuredMaxBuffer = this._config.maxStreamBufferBytes;
       const maxStreamBufferBytes =
@@ -432,17 +441,11 @@ export class BuyerRequestHandler {
       const streamInitialResponseTimeoutMs = callbacks ? Math.max(timeoutMs, 90_000) : timeoutMs;
       const streamIdleTimeoutMs = Math.max(timeoutMs, 60_000);
       let settled = false;
-      let streamStartedAtMs = 0;
-      let startBodyBytes = 0;
-      let streamStartResponse: SerializedHttpResponse | null = null;
-      let forwardStreamToCallbacks = false;
-      let streamBuffer: BoundedChunkBuffer | null = null;
+      let stream: ActiveStream | null = null;
       const releaseBuffers = (): void => {
-        streamBuffer?.clear();
-        sealedStream?.wire.clear();
-        streamBuffer = null;
-        sealedStream = null;
-        streamStartResponse = null;
+        stream?.buffer?.clear();
+        stream?.sealed?.wire.clear();
+        stream = null;
       };
       const isDownload = videoRoute?.action === 'retrieve' && req.headers[VIDEO_DOWNLOAD_STREAM_HEADER] === VIDEO_DOWNLOAD_STREAM_VERSION;
       let requestSent = false;
@@ -496,8 +499,10 @@ export class BuyerRequestHandler {
         const callerGaveUp = (abortSignal?.reason as { name?: unknown } | undefined)?.name === 'AbortError';
         if (requestSent && callerGaveUp && negotiator && !isFreeService) {
           const partial = {
-            ...(streamStartResponse ?? { requestId: req.requestId, statusCode: 200, headers: {} }),
-            body: streamBuffer?.takeUint8Array() ?? new Uint8Array(0),
+            ...(stream?.start ?? { requestId: req.requestId, statusCode: 200, headers: {} }),
+            body: stream?.buffer
+              ? assembleBufferedStreamBody(stream.start.body, stream.buffer.takeUint8Array())
+              : new Uint8Array(0),
           };
           if (!isCoveredByFreeAllowance(partial)) negotiator.estimateCostFromPartialResponse(peer, req, partial, requestedService);
         }
@@ -525,7 +530,7 @@ export class BuyerRequestHandler {
           if (!beginSettlement()) return;
           debugWarn(
             `[BuyerRequest] Request ${req.requestId.slice(0, 8)} timed out after ${Date.now() - startTime}ms `
-            + `(timeout=${activeTimeoutMs}ms, stream=${callbacks ? "true" : "false"}, streamStarted=${streamStartResponse !== null ? "true" : "false"}, buffered=${startBodyBytes + (streamBuffer?.byteLength ?? 0)}b)`,
+            + `(timeout=${activeTimeoutMs}ms, stream=${callbacks ? "true" : "false"}, streamStarted=${stream !== null ? "true" : "false"}, buffered=${(stream?.start.body.length ?? 0) + (stream?.buffer?.byteLength ?? 0)}b)`,
           );
           releaseBuffers();
           mux.cancelProxyRequest(req.requestId);
@@ -559,7 +564,7 @@ export class BuyerRequestHandler {
       };
       // A worker stream the buyer rejects ends for the client with an error event, after the deltas it already had.
       const failSealedStream = (message: string, before?: Uint8Array): void => {
-        if (forwardStreamToCallbacks) {
+        if (stream?.forward) {
           callbacks?.onResponseChunk?.({ requestId: req.requestId, data: concatChunks([before ?? new Uint8Array(0), workerStreamFailedEvent(message)]), done: false });
         }
         fail(peerFault(message, 'peer-protocol-violation'));
@@ -595,14 +600,14 @@ export class BuyerRequestHandler {
           // Mark a covered response as soon as its headers arrive: the seller's
           // NeedAuth travels on another mux and must not beat this.
           if (isCoveredByFreeAllowance(response)) negotiator?.bpm.markRequestCovered(peer.peerId, req.requestId);
-          if (isDownload && streamStartResponse !== null && !metadata.streamingStart) {
+          if (isDownload && stream !== null && !metadata.streamingStart) {
             fail(new Error('Video download interrupted'));
             return;
           }
           if (metadata.streamingStart) {
             if (isDownload) {
               try {
-                if (streamStartResponse !== null || !callbacks?.onResponseChunk || response.statusCode !== 200 || response.body.length || response.headers[VIDEO_DOWNLOAD_STREAM_HEADER] !== VIDEO_DOWNLOAD_STREAM_VERSION || response.headers['content-type'] !== 'video/mp4') throw new Error('Invalid video stream');
+                if (stream !== null || !callbacks?.onResponseChunk || response.statusCode !== 200 || response.body.length || response.headers[VIDEO_DOWNLOAD_STREAM_HEADER] !== VIDEO_DOWNLOAD_STREAM_VERSION || response.headers['content-type'] !== 'video/mp4') throw new Error('Invalid video stream');
                 downloadHash = createStreamingResponseHash(stripPeerControlledResponseHeaders(response), this._config.maxVideoDownloadBytes);
               } catch (error) {
                 mux.cancelProxyRequest(req.requestId);
@@ -610,9 +615,13 @@ export class BuyerRequestHandler {
                 return;
               }
             }
-            if (!isDownload && streamStartResponse !== null) {
+            if (!isDownload && stream !== null) {
               mux.cancelProxyRequest(req.requestId);
-              fail(peerFault(`Duplicate stream start for ${req.requestId}`, 'peer-protocol-violation'));
+              if (stream.sealed) {
+                failSealedStream(`Duplicate stream start for ${req.requestId}`);
+              } else {
+                fail(peerFault(`Duplicate stream start for ${req.requestId}`, 'peer-protocol-violation'));
+              }
               return;
             }
             const nextStreamSession = (response.headers['content-type'] ?? '').includes('text/event-stream') ? session : null;
@@ -628,26 +637,30 @@ export class BuyerRequestHandler {
               fail(peerFault(`Worker stream for ${req.requestId} started with an unsealed body`, 'peer-protocol-violation'));
               return;
             }
-            const nextForward = response.statusCode < 400;
-            const enforceBufferLimit = !isDownload && (!nextForward || !callbacks?.onResponseChunk || nextStreamSession !== null);
+            const forward = response.statusCode < 400 && Boolean(callbacks?.onResponseChunk);
+            const enforceBufferLimit = !isDownload && (!forward || nextStreamSession !== null);
             if (enforceBufferLimit && response.body.length > maxStreamBufferBytes) {
               failStreamBufferLimit();
               return;
             }
-            streamStartedAtMs = Date.now();
-            startBodyBytes = isDownload ? 0 : response.body.length;
-            streamStartResponse = stripPeerControlledResponseHeaders(stripStreamingHeader(response));
-            forwardStreamToCallbacks = nextForward;
-            const remainingBudget = Math.max(0, maxStreamBufferBytes - startBodyBytes);
-            streamBuffer = isDownload ? null : new BoundedChunkBuffer(enforceBufferLimit ? remainingBudget : undefined);
-            sealedStream = nextStreamSession
-              ? { session: nextStreamSession, wire: new BoundedChunkBuffer(remainingBudget) }
-              : null;
-            streamEndHold = sealedStream && forwardStreamToCallbacks ? new WorkerStreamEndHold() : null;
+            const remainingBudget = Math.max(0, maxStreamBufferBytes - response.body.length);
+            stream = {
+              start: stripPeerControlledResponseHeaders(stripStreamingHeader(response)),
+              startedAtMs: Date.now(),
+              forward,
+              buffer: isDownload ? null : new BoundedChunkBuffer(enforceBufferLimit ? remainingBudget : undefined),
+              sealed: nextStreamSession
+                ? {
+                    session: nextStreamSession,
+                    wire: new BoundedChunkBuffer(remainingBudget),
+                    endHold: forward ? new WorkerStreamEndHold() : null,
+                  }
+                : null,
+            };
             debugLog(`[BuyerRequest] Stream started for ${req.requestId.slice(0, 8)}; idle-timeout=${streamIdleTimeoutMs}ms`);
             resetTimeout(streamIdleTimeoutMs);
-            if (forwardStreamToCallbacks) {
-              callbacks?.onResponseStart?.(streamStartResponse, { streaming: true });
+            if (stream.forward) {
+              callbacks?.onResponseStart?.(stream.start, { streaming: true });
             }
             return;
           }
@@ -674,8 +687,8 @@ export class BuyerRequestHandler {
         },
         async (chunk) => {
           if (settled) return;
-          const startResponse = streamStartResponse;
-          if (!startResponse) return;
+          const active = stream;
+          if (!active) return;
 
           if (downloadHash) {
             try {
@@ -683,7 +696,7 @@ export class BuyerRequestHandler {
               resetTimeout(streamIdleTimeoutMs);
               downloadHash.update(chunk.data);
               await callbacks!.onResponseChunk!(chunk);
-              if (chunk.done) finish({ ...startResponse, body: new Uint8Array(0), streamedBody: downloadHash.finish() });
+              if (chunk.done) finish({ ...active.start, body: new Uint8Array(0), streamedBody: downloadHash.finish() });
             } catch (error) {
               mux.cancelProxyRequest(req.requestId);
               fail(error as Error);
@@ -691,36 +704,36 @@ export class BuyerRequestHandler {
             return;
           }
 
-          const buffer = streamBuffer;
+          const buffer = active.buffer;
           if (!buffer) return;
 
           resetTimeout(streamIdleTimeoutMs);
 
-          if (Date.now() - streamStartedAtMs > maxStreamDurationMs) {
+          if (Date.now() - active.startedAtMs > maxStreamDurationMs) {
             mux.cancelProxyRequest(req.requestId);
             fail(new Error(`Stream ${req.requestId} exceeded max duration (${maxStreamDurationMs}ms)`));
             return;
           }
 
-          if (sealedStream) {
+          if (active.sealed) {
             // The wire bytes are kept for the response receipt: bound them too, since events
             // the opener ignores add wire bytes without any plaintext.
-            if (!sealedStream.wire.tryAppend(chunk.data)) {
+            if (!active.sealed.wire.tryAppend(chunk.data)) {
               failStreamBufferLimit();
               return;
             }
             try {
-              chunk = { ...chunk, data: sealedStream.session.pushStream(chunk.data, startResponse.statusCode) };
+              chunk = { ...chunk, data: active.sealed.session.pushStream(chunk.data, active.start.statusCode) };
             } catch {
               mux.cancelProxyRequest(req.requestId);
               failSealedStream(`Worker stream for ${req.requestId} failed verification`);
               return;
             }
             // A sealed stream counts only if the worker's end marker verified and the billed usage is the worker's.
-            if (chunk.done && startResponse.statusCode < 400 && (!sealedStream.session.verified || !sealedStream.session.usageConsistent)) {
+            if (chunk.done && active.start.statusCode < 400 && (!active.sealed.session.verified || !active.sealed.session.usageConsistent)) {
               failSealedStream(
-                `Worker stream for ${req.requestId} ${sealedStream.session.verified ? 'billed usage that differs from its worker\'s' : 'ended without its end marker'}`,
-                streamEndHold?.push(chunk.data),
+                `Worker stream for ${req.requestId} ${active.sealed.session.verified ? 'billed usage that differs from its worker\'s' : 'ended without its end marker'}`,
+                active.sealed.endHold?.push(chunk.data),
               );
               return;
             }
@@ -731,20 +744,26 @@ export class BuyerRequestHandler {
             return;
           }
 
-          if (forwardStreamToCallbacks) {
+          if (active.forward) {
             // A worker stream's end reaches the client only with its last chunk, once that verified.
-            const held = streamEndHold?.push(chunk.data);
-            callbacks?.onResponseChunk?.(!held ? chunk : { ...chunk, data: chunk.done ? concatChunks([held, streamEndHold!.release()]) : held });
+            const endHold = active.sealed?.endHold;
+            const held = endHold?.push(chunk.data);
+            callbacks?.onResponseChunk?.(!held ? chunk : { ...chunk, data: chunk.done ? concatChunks([held, endHold!.release()]) : held });
           }
           if (settled) return;
 
           if (!chunk.done) return;
 
-          const body = buffer.takeUint8Array();
-          const rawBody = sealedStream ? sealedStream.wire.takeUint8Array() : undefined;
+          const chunkBytes = buffer.takeUint8Array();
+          const body = active.forward
+            ? chunkBytes
+            : assembleBufferedStreamBody(active.start.body, chunkBytes);
+          const rawBody = active.sealed
+            ? assembleBufferedStreamBody(active.start.body, active.sealed.wire.takeUint8Array())
+            : undefined;
           finish(
-            { ...startResponse, body },
-            rawBody ? { ...startResponse, body: rawBody } : undefined,
+            { ...active.start, body },
+            rawBody ? { ...active.start, body: rawBody } : undefined,
           );
         },
         // A colony pool is told when its request is cancelled, so its worker stops and frees the slot.
@@ -1489,6 +1508,12 @@ function findPeerServicePricing(peer: BuyerPeerView, service: string): {
     };
   }
   return null;
+}
+
+function assembleBufferedStreamBody(startBody: Uint8Array, chunkBytes: Uint8Array): Uint8Array {
+  if (chunkBytes.length === 0) return startBody;
+  if (startBody.length === 0) return chunkBytes;
+  return concatChunks([startBody, chunkBytes]);
 }
 
 function concatChunks(chunks: Uint8Array[]): Uint8Array {
