@@ -47,7 +47,10 @@ import { IAntseedUsageAccounting } from "../interfaces/IAntseedUsageAccounting.s
 ///         at the seller pools' early-exit slash. Anyone staking a short lock in a pool lowers
 ///         its figure, by at most `COMMITMENT_EPOCHS / (MAX_STAKE_EPOCHS - COMMITMENT_EPOCHS)` of
 ///         that stake. If an earlier modifier's factor for a seller changes within an epoch, the
-///         cap follows it for the rest of the epoch.
+///         cap follows it for the rest of the epoch. With modifiers after this policy, the pool's
+///         booked points are converted at their current seller factor, so a change of that factor
+///         within an epoch shifts the room left, and a modifier after it that raises only buyer
+///         points can book buyer points above the cap: keep this policy last.
 contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
     /// @notice Stake must have more than this many epochs of lock left to count.
     uint256 public constant COMMITMENT_EPOCHS = 10;
@@ -102,7 +105,7 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
     {
         uint256 rate = pointsPerAnts;
         if (rate == 0) return (sellerPoints, buyerPoints);
-        (uint256 cap, uint256 used) = _pointsCap(channelId, buyer, seller, rate);
+        (uint256 cap, uint256 used) = _pointsCap(channelId, buyer, seller, rate, sellerPoints != 0);
         // A buyer earns on at most the settlement's seller points, in full up to the cap.
         uint256 eligibleBuyerPoints = Math.min(buyerPoints, sellerPoints);
         uint256 cappedSellerPoints = Math.min(sellerPoints, Math.saturatingSub(cap, used));
@@ -123,10 +126,12 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
     function pointsCap(address seller) external view returns (uint256 cap, uint256 used) {
         uint256 rate = pointsPerAnts;
         if (rate == 0) return (type(uint256).max, 0);
-        return _pointsCap(bytes32(0), address(0), seller, rate);
+        return _pointsCap(bytes32(0), address(0), seller, rate, false);
     }
 
-    function _pointsCap(bytes32 channelId, address buyer, address seller, uint256 rate)
+    /// @param sellerPointsReachedIt Whether the real settlement's seller points reached this policy
+    ///        nonzero, so the earlier modifiers did not zero them.
+    function _pointsCap(bytes32 channelId, address buyer, address seller, uint256 rate, bool sellerPointsReachedIt)
         private
         view
         returns (uint256 cap, uint256 used)
@@ -137,6 +142,8 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         uint256 settlementEpoch = accounting.currentEpoch();
         uint256 bookingEpoch = settlementEpoch < firstRewardedEpoch ? firstRewardedEpoch : settlementEpoch;
         (uint256 earlierFactor, uint256 laterFactor) = _modifierFactors(channelId, buyer, seller);
+        // The probe uses invented amounts; if it zeroes what the real settlement did not, ignore it.
+        if (earlierFactor == 0 && sellerPointsReachedIt) earlierFactor = FACTOR_UNIT;
         cap = Math.mulDiv(_committedStake(pools, agentId, settlementEpoch), rate, ONE_ANTS);
         cap = Math.mulDiv(cap, earlierFactor, FACTOR_UNIT);
         used = accounting.agentPoolPointsByEpoch(bookingEpoch, agentId);
@@ -146,17 +153,20 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
     }
 
     /// @dev The seller-side factor of the modifiers registered before this policy and of those
-    ///      after it, each chained as the registry chains them. It is read by passing
-    ///      `FACTOR_UNIT` seller and buyer points through each modifier with this settlement's
-    ///      channel, buyer and seller, apart from the registry's real two-sided calculation. A
-    ///      modifier that reverts on these amounts counts as a factor of one, so it cannot void the
-    ///      settlement. Both factors are `FACTOR_UNIT` when this policy is not registered.
+    ///      after it, each chained as the registry chains them. This is a seller-only probe, apart
+    ///      from the registry's real two-sided calculation: it passes `FACTOR_UNIT` points on both
+    ///      sides through each modifier with this settlement's channel, buyer and seller, and
+    ///      keeps only the seller output. A modifier that reverts on these amounts counts as a
+    ///      factor of one, so it cannot void the settlement. Both factors are `FACTOR_UNIT` when
+    ///      the accounting has no points policy or this policy is not registered in it.
     function _modifierFactors(bytes32 channelId, address buyer, address seller)
         private
         view
         returns (uint256 earlierFactor, uint256 laterFactor)
     {
-        IAntseedPointsPolicyRegistry registry = IAntseedPointsPolicyRegistry(address(usageAccounting.pointsPolicy()));
+        address registryAddress = address(usageAccounting.pointsPolicy());
+        if (registryAddress == address(0)) return (FACTOR_UNIT, FACTOR_UNIT);
+        IAntseedPointsPolicyRegistry registry = IAntseedPointsPolicyRegistry(registryAddress);
         uint256 count = registry.policyCount();
         uint256 factor = FACTOR_UNIT;
         bool registered;

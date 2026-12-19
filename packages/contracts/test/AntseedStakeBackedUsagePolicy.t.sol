@@ -3,7 +3,7 @@ pragma solidity ^0.8.24;
 
 import { Test } from "forge-std/Test.sol";
 import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
-import { IAntseedPointsPolicyRegistry } from "../interfaces/IAntseedPointsPolicyRegistry.sol";
+import { AntseedPointsPolicyRegistry } from "../policies/AntseedPointsPolicyRegistry.sol";
 import { AntseedStakeBackedUsagePolicy } from "../policies/AntseedStakeBackedUsagePolicy.sol";
 import { MockPointsModifier } from "./mocks/MockPointsModifier.sol";
 
@@ -57,27 +57,9 @@ contract StakeBackedAccountingMock {
     }
 }
 
-/// Stand-in for AntseedPointsPolicyRegistry: the ordered list of modifiers.
-contract PolicyListMock is IAntseedPointsPolicyRegistry {
-    address[] internal _policies;
-
-    function set(address[] calldata list) external {
-        _policies = list;
-    }
-
-    function policyCount() external view returns (uint256) {
-        return _policies.length;
-    }
-
-    function policyAt(uint256 index) external view returns (address) {
-        return _policies[index];
-    }
-}
-
 contract AntseedStakeBackedUsagePolicyTest is Test {
     StakeBackedPoolsMock pools;
     StakeBackedAccountingMock accounting;
-    PolicyListMock registry;
     AntseedStakeBackedUsagePolicy policy;
     address neutral; // an earlier modifier that leaves points as they are
 
@@ -95,8 +77,6 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
 
     function setUp() public {
         accounting = new StakeBackedAccountingMock();
-        registry = new PolicyListMock();
-        accounting.setPointsPolicy(address(registry));
         accounting.setEpoch(EPOCH);
         neutral = address(new MockPointsModifier(10_000, 10_000, false));
         // 1M ANTS at max lock: a $20,000 cap.
@@ -121,7 +101,16 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         address[] memory list = new address[](2);
         list[0] = first;
         list[1] = second;
-        registry.set(list);
+        _setPolicies(list);
+    }
+
+    /// Install a real points policy registry holding `list`, in order.
+    function _setPolicies(address[] memory list) internal {
+        AntseedPointsPolicyRegistry registry = new AntseedPointsPolicyRegistry(address(this));
+        for (uint256 i = 0; i < list.length; ++i) {
+            registry.registerPolicy(list[i]);
+        }
+        accounting.setPointsPolicy(address(registry));
     }
 
     function _set(uint256 pointsPerAnts) internal {
@@ -363,7 +352,7 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         list[0] = address(new MockPointsModifier(12_000, 12_000, false));
         list[1] = address(new MockPointsModifier(5_000, 5_000, false));
         list[2] = address(policy);
-        registry.set(list);
+        _setPolicies(list);
         assertEq(_cap(), 12_000 * USD);
     }
 
@@ -371,9 +360,18 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         _enable();
         _order(address(new MockPointsModifier(0, 10_000, false)), address(policy));
         assertEq(_cap(), 0);
-        (uint256 s, uint256 b) = _points(1_000 * USD, 1_000 * USD);
+        // In the registry the seller side reaches the cap at zero, so nothing is booked.
+        (uint256 s, uint256 b) = _points(0, 1_000 * USD);
         assertEq(s, 0);
         assertEq(b, 0);
+    }
+
+    function test_aProbeZeroThatTheRealSettlementContradictsCountsAsOne() public {
+        _enable();
+        // The probe returns zero, but the real settlement's seller points reached the cap nonzero.
+        _order(address(new MockPointsModifier(0, 10_000, false)), address(policy));
+        (uint256 s,) = _points(1_000 * USD, 1_000 * USD);
+        assertEq(s, 1_000 * USD);
     }
 
     function test_modifiersAfterItDoNotChangeTheCap() public {
@@ -405,7 +403,13 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
 
     function test_unregisteredItCapsAtTheBareRate() public {
         _enable();
-        registry.set(new address[](0));
+        _setPolicies(new address[](0));
+        assertEq(_cap(), 20_000 * USD);
+    }
+
+    function test_withoutAPointsPolicyItCapsAtTheBareRate() public {
+        _enable();
+        accounting.setPointsPolicy(address(0));
         assertEq(_cap(), 20_000 * USD);
     }
 

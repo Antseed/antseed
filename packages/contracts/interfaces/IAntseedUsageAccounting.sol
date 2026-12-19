@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
+import { IAntseedEmissionsGate } from "./IAntseedEmissionsGate.sol";
 import { IAntseedPointsPolicy } from "./IAntseedPointsPolicy.sol";
 import { IAntseedSellerPools } from "./IAntseedSellerPools.sol";
 
@@ -55,6 +56,7 @@ interface IAntseedUsageAccounting {
     function firstRewardedEpoch() external view returns (uint256);
     function sellerPools() external view returns (IAntseedSellerPools);
     function pointsPolicy() external view returns (IAntseedPointsPolicy);
+    function emissionsGate() external view returns (IAntseedEmissionsGate);
     function pendingSellerAccrual() external view returns (address seller);
 
     function accrueSellerPoints(address seller, uint256 pointsDelta) external;

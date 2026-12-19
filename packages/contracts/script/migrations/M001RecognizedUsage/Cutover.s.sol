@@ -14,10 +14,6 @@ interface IAntseedRegistryFlipAdmin is IAntseedRegistry {
     function setStaking(address staking) external;
 }
 
-interface IUsageAccountingWithGate is IAntseedUsageAccounting {
-    function emissionsGate() external view returns (address);
-}
-
 interface IEmissionsGateClock {
     function currentEpoch() external view returns (uint256);
     function effectiveEpoch() external view returns (uint256);
@@ -144,8 +140,8 @@ contract M001CutoverRecognizedUsage is Script {
         bool emissionsDone = currentEmissions == usageAccounting;
         bool stakingDone = registry.staking() == sellerRegistry;
 
-        IUsageAccountingWithGate accounting = IUsageAccountingWithGate(usageAccounting);
-        IEmissionsGateClock gate = IEmissionsGateClock(accounting.emissionsGate());
+        IAntseedUsageAccounting accounting = IAntseedUsageAccounting(usageAccounting);
+        IEmissionsGateClock gate = IEmissionsGateClock(address(accounting.emissionsGate()));
         IPointsPolicyRegistryLike pointsPolicyRegistry = IPointsPolicyRegistryLike(address(accounting.pointsPolicy()));
         (address verificationController, uint32 verificationShareBps, bool verificationEditable) =
             gate.minters(VERIFICATION_MINTER_ID);

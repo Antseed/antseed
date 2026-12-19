@@ -200,7 +200,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
 
     function test_stakeThatHasNotActivatedDoesNotCount() public {
         (address entrant, uint256 agent) = _seller("entrant");
-        _stake(entrant, agent, 1_000_000, 104);
+        _stake(entrant, agent, 1_000_000, pools.MAX_STAKE_EPOCHS());
         assertEq(_cap(entrant), 0);
         assertEq(_usePoints(entrant, agent, 1_000), 0);
     }
@@ -214,7 +214,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     function test_aMovedPositionCountsInOnePoolAtMost() public {
         (address entrant, uint256 agent) = _seller("entrant");
         address staker = makeAddr("mover");
-        uint256 id = _stake(staker, agentB, 1_000_000, 104);
+        uint256 id = _stake(staker, agentB, 1_000_000, pools.MAX_STAKE_EPOCHS());
         _next();
         assertEq(_cap(steadyB), 40_000);
 
@@ -237,7 +237,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         (address entrant, uint256 agent) = _seller("entrant");
         _stake(entrant, agent, 10_000_000, 1);
         address staker = makeAddr("mover");
-        uint256 id = _stake(staker, agentB, 1_000_000, 104);
+        uint256 id = _stake(staker, agentB, 1_000_000, pools.MAX_STAKE_EPOCHS());
         _next();
         // The source fills its cap against the position first.
         assertEq(_use(steadyB, agentB, 100_000), 40_000);
