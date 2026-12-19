@@ -3,6 +3,7 @@ import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promi
 import { join } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { teeControlFileName, type TeeSnapshot } from '@antseed/node/tee-status'
+import type { TeeSnapshotOptions } from './tee-verification.js'
 
 export class TeeControl {
   private readonly token = randomBytes(32).toString('hex')
@@ -36,7 +37,7 @@ export class TeeControl {
   }
 
   async handle(req: IncomingMessage, res: ServerResponse, method: string, path: string,
-    snapshot: () => TeeSnapshot, check: (peerId: string) => Promise<void>,
+    snapshot: (options?: TeeSnapshotOptions) => TeeSnapshot, check: (peerId: string) => Promise<void>,
     /** True when the caller already proved it is the local gateway (control secret). */
     gatewayAuthenticated = false): Promise<void> {
     const reply = (status: number, body: unknown): void => {
@@ -53,11 +54,22 @@ export class TeeControl {
       reply(403, { error: 'Local verification authorization required' })
       return
     }
-    if (method === 'GET' && path === '/_antseed/verification') {
-      reply(200, snapshot())
+    const url = new URL(path, 'http://127.0.0.1')
+    if (method === 'GET' && url.pathname === '/_antseed/verification') {
+      if (url.search === '') {
+        reply(200, snapshot())
+        return
+      }
+      const entries = [...url.searchParams.entries()]
+      const peerId = entries.length === 1 && entries[0]![0] === 'peerId' ? entries[0]![1] : undefined
+      if (!peerId || !/^(?:0x)?[a-f0-9]{40}$/i.test(peerId)) {
+        reply(400, { error: 'A known seller peerId is required' })
+        return
+      }
+      reply(200, snapshot({ peerId }))
       return
     }
-    if (method !== 'POST' || path !== '/_antseed/verification/check') {
+    if (method !== 'POST' || url.pathname !== '/_antseed/verification/check' || url.search !== '') {
       reply(404, { error: 'Unknown verification endpoint' })
       return
     }
@@ -86,7 +98,7 @@ export class TeeControl {
         return
       }
       await check(body.peerId)
-      reply(200, snapshot())
+      reply(200, snapshot({ includeSellerConfigForPeerId: body.peerId }))
     } catch (error) {
       reply(400, { error: error instanceof Error ? error.message : 'Verification unavailable' })
     }

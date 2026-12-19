@@ -12,10 +12,17 @@ import {
   encodeAttestResponse,
   sellerBoundPreimage,
 } from './shared.js'
-import { encodeTeeTdxEvidence, type TdMeasurements, type VerifyQuoteFn } from './caps/tee-tdx.js'
+import { encodeConfidentialSpaceEvidence, encodeTeeTdxEvidence, type TdMeasurements, type VerifyQuoteFn } from './caps/tee-tdx.js'
+import { CS_AUDIENCE, CS_ISSUER, CS_SECRETS_ENV, CS_SELLER_CONFIG_ENV, confidentialSpaceNonce, type VerifyConfidentialSpaceTokenFn } from './confidential-space.js'
 import { evmAddressFromPrivateKey, signerFromPrivateKey } from './caps/seller-bound.js'
 import { PROVIDER_CLAIMS_CAP_ID, claimsReportData } from './caps/provider-claims.js'
-import { appCompose, bootEvents, referenceCompose, testBuilds } from './dstack-build.fixture.js'
+import { MAX_ATTESTED_BODY_INJECT_LENGTH, MAX_ATTESTED_CONFIG_JSON_LENGTH } from './index.js'
+import { TEST_IMAGE, appCompose, bootEvents, referenceCompose, testBuilds, withSellerConfigContent } from './dstack-build.fixture.js'
+import {
+  MAX_ATTESTED_BODY_INJECT_LENGTH as NODE_MAX_ATTESTED_BODY_INJECT_LENGTH,
+  MAX_ATTESTED_CONFIG_JSON_LENGTH as NODE_MAX_ATTESTED_CONFIG_JSON_LENGTH,
+  parseAttestedSellerConfig,
+} from '../../node/src/verification/tee-status.js'
 
 // A seller key pair. seller-bound signatures must recover to this peer id.
 const PRIV = '03'.repeat(32)
@@ -256,6 +263,7 @@ describe('runVerify — required caps gate ok (all return ok:false, never throw)
     expect(findClaim(r, NODE)?.detail).toMatch(/TCB status not acceptable/)
     // seller-bound is independent of the quote TCB, so it still passes.
     expect(findClaim(r, BOUND)?.ok).toBe(true)
+    expect(r.metadata).toBeUndefined()
   })
 
   it('fails overall when seller-bound is signed by the wrong key', async () => {
@@ -288,6 +296,7 @@ describe('runVerify — required caps gate ok (all return ok:false, never throw)
     // Non-required caps are fine. The overall verdict still fails on the missing required node cap.
     expect(findClaim(r, PROVIDER)?.ok).toBe(true)
     expect(findClaim(r, BOUND)?.ok).toBe(true)
+    expect(r.metadata).toBeUndefined()
   })
 
   it('fails when DCAP verification throws', async () => {
@@ -377,5 +386,210 @@ describe('runVerify — transport failures fail every required cap', () => {
     const r = await runVerify(ctx, okVerify)
     expect(r.ok).toBe(false)
     expect(r.claims[0]?.detail).toMatch(/attestation request failed: peer unreachable/)
+    expect(r.metadata).toBeUndefined()
+  })
+})
+
+describe('runVerify — attested sellerConfig metadata', () => {
+  const sampleConfig = JSON.stringify({
+    seller: {
+      providers: {
+        primary: {
+          plugin: 'openai',
+          baseUrl: 'https://api.example.com/v1',
+          apiKeyEnv: 'OPENAI_API_KEY',
+          services: { 'model-a': { upstreamModel: 'vendor/model-a' } },
+        },
+      },
+    },
+  })
+
+  async function runDstackWith(configJson: string, bodyInject?: string) {
+    const compose = withSellerConfigContent(referenceCompose(), configJson)
+    if (bodyInject !== undefined) {
+      compose['services']['seller']['environment']['OPENAI_BODY_INJECT_JSON'] = bodyInject
+    }
+    const app = appCompose(compose)
+    const boot = bootEvents(app)
+    const verify: VerifyQuoteFn = async (quote) => ({
+      status: 'UpToDate',
+      td: td({ rtMr3: boot.rtmr3, reportData: quote.length === 64 ? new Uint8Array(quote) : new Uint8Array(64) }),
+    })
+    const { ctx } = makeCtx(async (nonce) => {
+      const bundle = {
+        'seller-node-tee-genuine': encodeTeeTdxEvidence(boundNodeQuote(nonce), undefined, undefined, {
+          eventLog: boot.eventLog,
+          appCompose: app,
+        }),
+      }
+      return ok200(encodeAttestResponse({ ...bundle, 'seller-bound': await signBundle(nonce, bundle) }))
+    })
+    return runVerify(ctx, verify)
+  }
+
+  async function runConfidentialSpaceWith(configJson: string, bodyInject?: string) {
+    const verifyToken: VerifyConfidentialSpaceTokenFn = async (token) => JSON.parse(token)
+    const { ctx } = makeCtx(async (nonce) => {
+      const roundNonce = confidentialSpaceNonce(computeReportData(nonce, PEER, BINDING))
+      const tokenPayload = {
+        iss: CS_ISSUER,
+        aud: CS_AUDIENCE,
+        eat_nonce: [roundNonce],
+        hwmodel: 'GCP_INTEL_TDX',
+        swname: 'CONFIDENTIAL_SPACE',
+        dbgstat: 'disabled-since-boot',
+        secboot: true,
+        tdx: { gcp_attester_tcb_status: 'UpToDate' },
+        submods: {
+          confidential_space: { support_attributes: ['STABLE'] },
+          container: {
+            image_digest: TEST_IMAGE.digest,
+            env_override: {
+              ANTSEED_TEE_PEER_ID: PEER,
+              [CS_SELLER_CONFIG_ENV]: configJson,
+              [CS_SECRETS_ENV]: JSON.stringify({
+                audience: '//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/attestation',
+                secrets: {
+                  ANTSEED_IDENTITY_HEX: 'projects/1/secrets/identity/versions/1',
+                  OPENAI_API_KEY: 'projects/1/secrets/openai/versions/latest',
+                },
+              }),
+              ...(bodyInject !== undefined ? { OPENAI_BODY_INJECT_JSON: bodyInject } : {}),
+            },
+          },
+        },
+      }
+      const bundle = {
+        'seller-node-tee-genuine': encodeConfidentialSpaceEvidence(JSON.stringify(tokenPayload)),
+      }
+      return ok200(encodeAttestResponse({ ...bundle, 'seller-bound': await signBundle(nonce, bundle) }))
+    })
+    return runVerify(ctx, okVerify, verifyToken)
+  }
+
+  it.each([
+    { label: 'unset', bodyInject: undefined },
+    { label: 'set', bodyInject: '{"custom_flag":true}' },
+  ])('emits metadata.sellerConfig for passing dstack and Confidential Space nodes (bodyInject $label) and round-trips through parseAttestedSellerConfig', async ({ bodyInject }) => {
+    const dstackRes = await runDstackWith(sampleConfig, bodyInject)
+    expect(dstackRes.ok).toBe(true)
+    expect(dstackRes.metadata).toStrictEqual({
+      sellerConfig: {
+        platform: 'dstack',
+        configJson: sampleConfig,
+        ...(bodyInject !== undefined ? { bodyInject } : {}),
+      },
+    })
+    expect(parseAttestedSellerConfig(dstackRes.metadata?.['sellerConfig'])).toStrictEqual(dstackRes.metadata?.['sellerConfig'])
+
+    const csRes = await runConfidentialSpaceWith(sampleConfig, bodyInject)
+    expect(csRes.ok).toBe(true)
+    expect(csRes.metadata).toStrictEqual({
+      sellerConfig: {
+        platform: 'confidential-space',
+        configJson: sampleConfig,
+        ...(bodyInject !== undefined ? { bodyInject } : {}),
+      },
+    })
+    expect(parseAttestedSellerConfig(csRes.metadata?.['sellerConfig'])).toStrictEqual(csRes.metadata?.['sellerConfig'])
+  })
+
+  it('enforces exact 8,192 / 8,193 bodyInject boundaries (setting bodyInjectOmitted: true above cap while preserving configJson)', async () => {
+    const makeInjectOfLength = (totalLength: number): string => {
+      const prefix = '{"pad":"'
+      const suffix = '"}'
+      const out = `${prefix}${'x'.repeat(totalLength - prefix.length - suffix.length)}${suffix}`
+      expect(out.length).toBe(totalLength)
+      return out
+    }
+
+    const atLimit = makeInjectOfLength(MAX_ATTESTED_BODY_INJECT_LENGTH)
+    const atLimitRes = await runDstackWith(sampleConfig, atLimit)
+    expect(atLimitRes.ok).toBe(true)
+    expect(atLimitRes.metadata).toStrictEqual({
+      sellerConfig: {
+        platform: 'dstack',
+        configJson: sampleConfig,
+        bodyInject: atLimit,
+      },
+    })
+    expect(parseAttestedSellerConfig(atLimitRes.metadata?.['sellerConfig'])).toStrictEqual(atLimitRes.metadata?.['sellerConfig'])
+
+    const overLimit = makeInjectOfLength(MAX_ATTESTED_BODY_INJECT_LENGTH + 1)
+    const overLimitRes = await runDstackWith(sampleConfig, overLimit)
+    expect(overLimitRes.ok).toBe(true)
+    expect(overLimitRes.metadata).toStrictEqual({
+      sellerConfig: {
+        platform: 'dstack',
+        configJson: sampleConfig,
+        bodyInjectOmitted: true,
+      },
+    })
+    expect(parseAttestedSellerConfig(overLimitRes.metadata?.['sellerConfig'])).toStrictEqual(overLimitRes.metadata?.['sellerConfig'])
+  })
+
+  it('enforces exact 262,144 / 262,145 configJson boundaries (omitting metadata above cap while keeping attestation passing)', async () => {
+    const makeConfigOfLength = (totalLength: number): string => {
+      const padded = `${sampleConfig.slice(0, -1)}${' '.repeat(totalLength - sampleConfig.length)}}`
+      expect(padded.length).toBe(totalLength)
+      return padded
+    }
+
+    const atLimit = makeConfigOfLength(MAX_ATTESTED_CONFIG_JSON_LENGTH)
+    const atLimitRes = await runDstackWith(atLimit)
+    expect(atLimitRes.ok).toBe(true)
+    expect(atLimitRes.metadata).toStrictEqual({
+      sellerConfig: {
+        platform: 'dstack',
+        configJson: atLimit,
+      },
+    })
+    expect(parseAttestedSellerConfig(atLimitRes.metadata?.['sellerConfig'])).toStrictEqual(atLimitRes.metadata?.['sellerConfig'])
+
+    const overLimit = makeConfigOfLength(MAX_ATTESTED_CONFIG_JSON_LENGTH + 1)
+    const overLimitRes = await runDstackWith(overLimit)
+    expect(overLimitRes.ok).toBe(true)
+    expect(findClaim(overLimitRes, NODE)?.ok).toBe(true)
+    expect(findClaim(overLimitRes, claimId('seller-node-upstreams'))?.ok).toBe(true)
+    expect(overLimitRes.metadata).toBeUndefined()
+  })
+
+  it('omits metadata on Confidential Space token failure and unapproved dstack app compose', async () => {
+    // Confidential Space token verification failure
+    const failingToken: VerifyConfidentialSpaceTokenFn = async () => { throw new Error('invalid signature') }
+    const { ctx: csFailCtx } = makeCtx(async (nonce) => {
+      const bundle = { 'seller-node-tee-genuine': encodeConfidentialSpaceEvidence('bad-token') }
+      return ok200(encodeAttestResponse({ ...bundle, 'seller-bound': await signBundle(nonce, bundle) }))
+    })
+    const csFailRes = await runVerify(csFailCtx, okVerify, failingToken)
+    expect(csFailRes.ok).toBe(false)
+    expect(findClaim(csFailRes, NODE)?.ok).toBe(false)
+    expect(csFailRes.metadata).toBeUndefined()
+
+    // Unapproved dstack app compose
+    const badApp = appCompose(referenceCompose(), { pre_launch_script: 'echo bad' })
+    const badBoot = bootEvents(badApp)
+    const badAppVerify: VerifyQuoteFn = async (quote) => ({
+      status: 'UpToDate',
+      td: td({ rtMr3: badBoot.rtmr3, reportData: quote.length === 64 ? new Uint8Array(quote) : new Uint8Array(64) }),
+    })
+    const { ctx: badAppCtx } = makeCtx(async (nonce) => {
+      const bundle = {
+        'seller-node-tee-genuine': encodeTeeTdxEvidence(boundNodeQuote(nonce), undefined, undefined, {
+          eventLog: badBoot.eventLog,
+          appCompose: badApp,
+        }),
+      }
+      return ok200(encodeAttestResponse({ ...bundle, 'seller-bound': await signBundle(nonce, bundle) }))
+    })
+    const badAppRes = await runVerify(badAppCtx, badAppVerify)
+    expect(badAppRes.ok).toBe(false)
+    expect(findClaim(badAppRes, NODE)?.ok).toBe(false)
+    expect(badAppRes.metadata).toBeUndefined()
+  })
+
+  it('keeps exported attested config cap constants identical to packages/node/src/verification/tee-status.ts', () => {
+    expect(MAX_ATTESTED_CONFIG_JSON_LENGTH).toBe(NODE_MAX_ATTESTED_CONFIG_JSON_LENGTH)
+    expect(MAX_ATTESTED_BODY_INJECT_LENGTH).toBe(NODE_MAX_ATTESTED_BODY_INJECT_LENGTH)
   })
 })

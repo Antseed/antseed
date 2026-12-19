@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { onlineManager } from '@tanstack/query-core';
-import { TEE_BADGE_MAX_AGE_MS, TEE_MAX_AGE_MS } from '@antseed/node/tee-status';
+import { TEE_BADGE_MAX_AGE_MS, TEE_MAX_AGE_MS, type AttestedSellerConfig } from '@antseed/node/tee-status';
 import type { VerifyOutcome } from '../plugins/verifier.js';
 import { TeeVerification } from './tee-verification.js';
 
@@ -400,4 +400,139 @@ test('a seller counts as proven TEE only once its own attestation passed, while 
   const sealed = new TeeVerification(strict, () => now);
   await sealed.verifyForDisplay(peer, async () => ({ ...pass, claims: [{ claim: 'antseed-verifier:seller-provider-tee-genuine', ok: true }] }));
   assert.equal(sealed.teeProvenScope(peer), 'end-to-end');
+});
+
+test('snapshot omits sellerConfig on bulk reads, returns it on per-peer/checked reads, and hides it on refresh or failure', async () => {
+  const peerB = { peerId: 'b'.repeat(40), capabilities: ['verifier.antseed-verifier'] };
+  const sellerConfig: AttestedSellerConfig = {
+    platform: 'confidential-space',
+    configJson: JSON.stringify({ providers: [{ plugin: 'openai', baseUrl: 'https://api.example.com' }] }),
+    bodyInject: '{"seed":1}',
+  };
+  const otherConfig: AttestedSellerConfig = {
+    platform: 'dstack',
+    configJson: JSON.stringify({ providers: [{ plugin: 'openai', baseUrl: 'https://other.example.com' }] }),
+  };
+  let now = 100;
+  const service = new TeeVerification(strict, () => now);
+  await service.verifyForDisplay(peer, async () => ({ ...pass, sellerConfig }));
+  await service.verifyForDisplay(peerB, async () => ({ ...pass, sellerConfig: otherConfig }));
+
+  // Bulk snapshot omits sellerConfig on all peers.
+  const bulk = service.snapshot([peer, peerB]);
+  assert.equal(bulk.evidence.length, 2);
+  assert.ok(bulk.evidence.every((entry) => entry.sellerNodeVerified === true && !('sellerConfig' in entry)));
+
+  // Per-peer snapshot returns only that peer with its sellerConfig (normalizing 0x/case).
+  const single = service.snapshot([peer, peerB], { peerId: `0x${peer.peerId.toUpperCase()}` });
+  assert.equal(single.evidence.length, 1);
+  assert.equal(single.evidence[0]?.sellerNodeVerified, true);
+  assert.deepEqual(single.evidence[0]?.sellerConfig, sellerConfig);
+
+  // includeSellerConfigForPeerId returns all peers while attaching sellerConfig only for the requested peer.
+  const checked = service.snapshot([peer, peerB], { includeSellerConfigForPeerId: peer.peerId });
+  assert.equal(checked.evidence.length, 2);
+  assert.deepEqual(checked.evidence.find((entry) => entry.peerId === peer.peerId)?.sellerConfig, sellerConfig);
+  assert.equal('sellerConfig' in checked.evidence.find((entry) => entry.peerId === peerB.peerId)!, false);
+
+  // While a forced refresh is in flight, stale sellerConfig is hidden alongside sellerNodeVerified.
+  let finish!: (outcome: VerifyOutcome) => void;
+  const pending = service.verify(peer, strict, () => new Promise<VerifyOutcome>((resolve) => { finish = resolve; }), true);
+  const refreshing = service.snapshot([peer], { peerId: peer.peerId }).evidence[0]!;
+  assert.equal(refreshing.checking, true);
+  assert.equal(refreshing.sellerNodeVerified, false);
+  assert.equal('sellerConfig' in refreshing, false);
+
+  await Promise.resolve();
+  // A failed outcome never exposes sellerConfig even if attached.
+  finish({ ok: false, verified: false, sellerNodeVerified: false, sellerConfig, reason: 'attestation failed' });
+  await pending;
+  const failed = service.snapshot([peer], { peerId: peer.peerId }).evidence[0]!;
+  assert.equal(failed.sellerNodeVerified, false);
+  assert.equal('sellerConfig' in failed, false);
+
+  // Passing without sellerConfig omits the field cleanly.
+  now += TEE_MAX_AGE_MS;
+  await service.verifyForDisplay(peer, async () => pass);
+  const withoutConfig = service.snapshot([peer], { peerId: peer.peerId }).evidence[0]!;
+  assert.equal(withoutConfig.sellerNodeVerified, true);
+  assert.equal('sellerConfig' in withoutConfig, false);
+  service.close();
+});
+
+test('forced recheck during a pending refresh immediately invalidates old proof across routing, teeProvenScope, and snapshot', async () => {
+  const sellerConfig: AttestedSellerConfig = {
+    platform: 'dstack',
+    configJson: JSON.stringify({ providers: [{ plugin: 'openai', baseUrl: 'https://api.example.com' }] }),
+  };
+
+  // Named identity: pass -> expired pending refresh -> forced reconnect recheck -> timeout/old pass both fail closed.
+  let now = 100;
+  const named = new TeeVerification(strict, () => now);
+  await named.verify(peer, strict, async () => ({ ...pass, sellerConfig, channelBinding: 'c'.repeat(64) }), false, 'team-a');
+  assert.equal(named.teeProvenScope(peer), 'seller-node');
+
+  now += TEE_MAX_AGE_MS;
+  let finishRefresh!: (outcome: VerifyOutcome) => void;
+  const pendingRefresh = named.verify(
+    peer,
+    strict,
+    () => new Promise<VerifyOutcome>((resolve) => { finishRefresh = resolve; }),
+    false,
+    'team-a',
+  );
+  await Promise.resolve();
+  assert.equal(named.teeProvenScope(peer), 'seller-node');
+
+  // Reconnect forces a recheck while the earlier refresh is still pending: prior proof drops immediately.
+  let finishForced!: (outcome: VerifyOutcome) => void;
+  const forced = named.verify(
+    peer,
+    strict,
+    () => new Promise<VerifyOutcome>((resolve) => { finishForced = resolve; }),
+    true,
+    'team-a',
+  );
+  await Promise.resolve();
+  assert.equal(named.teeProvenScope(peer), null, 'forced recheck must immediately clear stale proof');
+
+  finishForced({ ok: false, verified: false, transient: true, reason: 'reconnect timed out' });
+  finishRefresh({ ...pass, sellerConfig, channelBinding: 'c'.repeat(64) });
+  const forcedOutcome = await forced;
+  const supersededOutcome = await pendingRefresh;
+  assert.equal(forcedOutcome.ok, false);
+  assert.equal(forcedOutcome.transient, true);
+  assert.equal(supersededOutcome.ok, false, 'superseded pending refresh must fail closed');
+  assert.equal(named.teeProvenScope(peer), null);
+  assert.equal(named.snapshot([peer], { peerId: peer.peerId }).evidence.length, 0);
+  named.close();
+
+  // Default/display identity: same pending-refresh + forced-recheck timeout revokes snapshot sellerConfig as well.
+  now = 100;
+  const display = new TeeVerification(strict, () => now);
+  await display.verifyForDisplay(peer, async () => ({ ...pass, sellerConfig, channelBinding: 'c'.repeat(64) }));
+  assert.deepEqual(display.snapshot([peer], { peerId: peer.peerId }).evidence[0]?.sellerConfig, sellerConfig);
+
+  now += TEE_MAX_AGE_MS;
+  let finishDisplayRefresh!: (outcome: VerifyOutcome) => void;
+  const pendingDisplay = display.verify(peer, strict, () => new Promise<VerifyOutcome>((resolve) => { finishDisplayRefresh = resolve; }));
+  await Promise.resolve();
+
+  let finishDisplayForced!: (outcome: VerifyOutcome) => void;
+  const forcedDisplay = display.verify(peer, strict, () => new Promise<VerifyOutcome>((resolve) => { finishDisplayForced = resolve; }), true);
+  await Promise.resolve();
+  assert.equal(display.teeProvenScope(peer), null);
+  assert.equal(display.snapshot([peer], { peerId: peer.peerId }).evidence[0]?.checking, true);
+  assert.equal('sellerConfig' in display.snapshot([peer], { peerId: peer.peerId }).evidence[0]!, false);
+
+  finishDisplayForced({ ok: false, verified: false, transient: true, reason: 'reconnect timed out' });
+  finishDisplayRefresh({ ...pass, sellerConfig, channelBinding: 'c'.repeat(64) });
+  assert.equal((await forcedDisplay).ok, false);
+  assert.equal((await pendingDisplay).ok, false);
+  assert.equal(display.teeProvenScope(peer), null);
+  const afterTimeout = display.snapshot([peer], { peerId: peer.peerId }).evidence[0]!;
+  assert.equal(afterTimeout.sellerNodeVerified, false);
+  assert.equal(afterTimeout.unavailable, true);
+  assert.equal('sellerConfig' in afterTimeout, false);
+  display.close();
 });

@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import type { PeerInfo, SerializedHttpRequest, UnitBillingComponentV1 } from '@antseed/node'
+import { ANTSEED_REQUIRE_TEE_HEADER, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
 import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
 import { BUYER_IDENTITY_HEADER } from './request-utils.js'
@@ -474,6 +474,197 @@ test('requireTee refuses every seller when this buyer has verification turned of
   assert.equal(pinned.status, 502)
   assert.match(await pinned.text(), /verification, which is disabled on this buyer/)
   assert.deepEqual(h.dispatched, [])
+})
+
+test('x-antseed-require-tee enforces TEE on direct loopback requests, strips the header, binds channel, and ignores falsy values', async (t) => {
+  const tee = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: ['verifier.antseed-verifier'] })
+  const h = await startHarness(t, [cheap, tee], { verifier: { require: false } }, false)
+  const checked = stubTeeAttestation(h, [tee.peerId])
+
+  // Truthy '1' on automatic routing picks only the TEE seller, binds channel, and strips header.
+  const auto = await chat(h, { [ANTSEED_REQUIRE_TEE_HEADER]: '1' })
+  assert.equal(auto.status, 200)
+  assert.equal(h.dispatched[0]?.peerId, tee.peerId)
+  assert.equal(h.dispatched[0]?.channelBinding, 'c'.repeat(64))
+  assert.equal(h.dispatched[0]?.headers[ANTSEED_REQUIRE_TEE_HEADER], undefined)
+
+  // Truthy 'true' and comma-joined '0, 1' on pinned TEE seller succeed, strip header, and re-check after reconnect.
+  const pinnedTee = await chat(h, { [ANTSEED_REQUIRE_TEE_HEADER]: 'true', 'x-antseed-pin-peer': tee.peerId })
+  assert.equal(pinnedTee.status, 200)
+  assert.equal(h.dispatched[1]?.channelBinding, 'c'.repeat(64))
+  assert.equal(h.dispatched[1]?.headers[ANTSEED_REQUIRE_TEE_HEADER], undefined)
+
+  h.binding.current = 'd'.repeat(64)
+  const afterReconnect = await chat(h, { [ANTSEED_REQUIRE_TEE_HEADER]: '0, 1', 'x-antseed-pin-peer': tee.peerId })
+  assert.equal(afterReconnect.status, 200)
+  assert.equal(h.dispatched[2]?.channelBinding, 'd'.repeat(64))
+  assert.equal(h.dispatched[2]?.headers[ANTSEED_REQUIRE_TEE_HEADER], undefined)
+  assert.equal(checked.length, 4)
+
+  // Pinned non-TEE seller is refused before dispatch.
+  const pinnedNonTee = await chat(h, { [ANTSEED_REQUIRE_TEE_HEADER]: '1', 'x-antseed-pin-peer': cheap.peerId })
+  assert.equal(pinnedNonTee.status, 403)
+  assert.match(((await pinnedNonTee.json()) as any).error.message, /no TEE/)
+  assert.equal(h.dispatched.length, 3)
+
+  // Falsy values do not enforce TEE and are still stripped before dispatch.
+  for (const falsy of ['0', 'false', '0, false']) {
+    const res = await chat(h, { [ANTSEED_REQUIRE_TEE_HEADER]: falsy, 'x-antseed-pin-peer': cheap.peerId })
+    assert.equal(res.status, 200)
+    assert.equal(h.dispatched.at(-1)?.peerId, cheap.peerId)
+    assert.equal(h.dispatched.at(-1)?.headers[ANTSEED_REQUIRE_TEE_HEADER], undefined)
+  }
+})
+
+test('x-antseed-require-tee fails closed 502 on pinned TEE failure while requests without it keep existing behavior', async (t) => {
+  const tee = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: ['verifier.antseed-verifier'] })
+  const h = await startHarness(t, [cheap, tee], { verifier: { require: false } }, false)
+  stubTeeAttestation(h, [])
+
+  const pinnedFail = await chat(h, { [ANTSEED_REQUIRE_TEE_HEADER]: '1', 'x-antseed-pin-peer': tee.peerId })
+  assert.equal(pinnedFail.status, 502)
+  assert.match(await pinnedFail.text(), /not an approved TEE seller build/)
+  assert.deepEqual(h.dispatched, [])
+
+  assert.equal((await chat(h, { 'x-antseed-pin-peer': tee.peerId })).status, 200)
+  assert.equal(h.dispatched.length, 1)
+})
+
+test('x-antseed-require-tee narrows gateway policy without weakening it, keeps auth/invalid fail-closed, and never unlocks gateway-only flags', async (t) => {
+  const tee = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: ['verifier.antseed-verifier'] })
+  const videoTee = makePeer('d', { input: 5, output: 5, trust: 90, capabilities: ['verifier.antseed-verifier'] })
+  videoTee.providerServiceApiProtocols = { openai: { services: { 'video-model': ['venice-video'] } } }
+  const h = await startHarness(t, [cheap, tee, videoTee], { verifier: { require: false } })
+  stubTeeAttestation(h, [tee.peerId])
+
+  // Loopback x-antseed-require-tee narrows an authenticated gateway policy (adds requireTee on top of blockedPeerIds).
+  const narrowed = await chat(h, { ...withPolicy({ blockedPeerIds: [cheap.peerId] }), [ANTSEED_REQUIRE_TEE_HEADER]: '1' })
+  assert.equal(narrowed.status, 200)
+  assert.equal(h.dispatched[0]?.peerId, tee.peerId)
+  assert.equal(h.dispatched[0]?.headers[ANTSEED_REQUIRE_TEE_HEADER], undefined)
+
+  // Falsy header cannot weaken gateway requireTee: true.
+  for (const falsy of ['0', 'false']) {
+    const pinnedNonTee = await chat(h, { ...withPolicy({ requireTee: true }), [ANTSEED_REQUIRE_TEE_HEADER]: falsy, 'x-antseed-pin-peer': cheap.peerId })
+    assert.equal(pinnedNonTee.status, 403)
+  }
+
+  // Invalid gateway auth (401) and malformed policy (400) still fail closed even when x-antseed-require-tee is set.
+  const badAuth = await chat(h, { [GATEWAY_CONTROL_HEADER]: '0'.repeat(64), [ANTSEED_REQUIRE_TEE_HEADER]: '1' })
+  assert.equal(badAuth.status, 401)
+  const badPolicy = await chat(h, { [GATEWAY_CONTROL_HEADER]: SECRET, [ROUTING_POLICY_HEADER]: 'not-valid', [ANTSEED_REQUIRE_TEE_HEADER]: '1' })
+  assert.equal(badPolicy.status, 400)
+
+  // Direct loopback x-antseed-require-tee has fromGateway=false and must NOT unlock EXCLUDE_VIDEO_MODELS_HEADER.
+  const modelsDirect = await fetch(`${h.url}/v1/models`, {
+    headers: { [ANTSEED_REQUIRE_TEE_HEADER]: '1', [EXCLUDE_VIDEO_MODELS_HEADER]: '1' },
+  })
+  assert.equal(modelsDirect.status, 200)
+  const directIds = ((await modelsDirect.json()) as { data: Array<{ id: string }> }).data.map((m) => m.id)
+  assert.ok(directIds.includes('video-model'), 'direct loopback require-tee must not honor gateway-only exclude-video header')
+
+  // Direct loopback x-antseed-require-tee must NOT unlock gateway-only 402 auto-retry on a raw seller 402.
+  const tee2 = makePeer('e', { input: 10, output: 10, trust: 40, capabilities: ['verifier.antseed-verifier'] })
+  const h402 = await startHarness(t, [tee, tee2], { verifier: { require: false } }, false)
+  stubTeeAttestation(h402, [tee.peerId, tee2.peerId])
+  ;(h402.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    h402.dispatched.push({ peerId: peer.peerId, headers: request.headers })
+    return { requestId: request.requestId, statusCode: 402, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":"payment_required"}') }
+  }
+  const raw402 = await chat(h402, { [ANTSEED_REQUIRE_TEE_HEADER]: '1' })
+  assert.equal(raw402.status, 402)
+  assert.equal(h402.dispatched.length, 1, 'direct loopback require-tee must not enable gateway-only 402 fallback')
+})
+
+test('x-antseed-require-tee fails closed 403 on Origin-bearing or non-loopback requests unless gateway policy enforces requireTee', async (t) => {
+  const tee = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: ['verifier.antseed-verifier'] })
+  const h = await startHarness(t, [cheap, tee], { verifier: { require: false } })
+  stubTeeAttestation(h, [tee.peerId])
+
+  // Loopback Origin header passes nonLocalRequestReason, then fails closed 403 require_tee_not_allowed.
+  const withOrigin = await chat(h, { origin: 'http://localhost:3000', [ANTSEED_REQUIRE_TEE_HEADER]: '1', 'x-antseed-pin-peer': tee.peerId })
+  assert.equal(withOrigin.status, 403)
+  assert.equal(((await withOrigin.json()) as any).error.code, 'require_tee_not_allowed')
+  assert.equal(h.dispatched.length, 0)
+
+  // Non-loopback remoteAddress also fails closed and still strips the header.
+  const remoteHeaders: Record<string, string> = { [ANTSEED_REQUIRE_TEE_HEADER]: '1' }
+  const remoteResult = (h.proxy as any)._takeRequestPolicy(remoteHeaders, { headers: {}, socket: { remoteAddress: '192.168.1.50' } })
+  assert.deepEqual(remoteResult, { kind: 'require_tee_forbidden' })
+  assert.equal(remoteHeaders[ANTSEED_REQUIRE_TEE_HEADER], undefined)
+
+  // Authenticated gateway policy already enforcing requireTee: true still succeeds even with Origin.
+  const gatewayEnforced = await chat(h, {
+    ...withPolicy({ requireTee: true }),
+    origin: 'http://localhost:3000',
+    [ANTSEED_REQUIRE_TEE_HEADER]: '1',
+    'x-antseed-pin-peer': tee.peerId,
+  })
+  assert.equal(gatewayEnforced.status, 200)
+  assert.equal(h.dispatched.length, 1)
+  assert.equal(h.dispatched[0]?.headers[ANTSEED_REQUIRE_TEE_HEADER], undefined)
+})
+
+test('x-antseed-require-tee re-verifies via real TeeVerification cache on reconnect and fails closed 502 if re-check fails', async (t) => {
+  const tee = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: ['verifier.antseed-verifier'] })
+  const h = await startHarness(t, [tee], { verifier: { require: false } }, false)
+  const sellerConfig = {
+    platform: 'dstack' as const,
+    configJson: JSON.stringify({ providers: [{ plugin: 'openai', baseUrl: 'https://api.example.com' }] }),
+  }
+
+  let failNext = false
+  let runs = 0
+  ;(h.proxy as any)._runVerifier = async () => {
+    runs += 1
+    if (failNext) {
+      return {
+        ok: false,
+        verified: false,
+        sellerNodeVerified: false,
+        sdk: 'antseed-verifier',
+        reason: 'unapproved reconnect build',
+      }
+    }
+    return {
+      ok: true,
+      verified: true,
+      sellerNodeVerified: true,
+      sdk: 'antseed-verifier',
+      claims: [
+        { claim: 'antseed-verifier:seller-node-tee-genuine', ok: true },
+        { claim: 'antseed-verifier:seller-bound', ok: true },
+      ],
+      sellerConfig,
+      channelBinding: h.binding.current ?? undefined,
+    }
+  }
+
+  const first = await chat(h, { [ANTSEED_REQUIRE_TEE_HEADER]: '1', 'x-antseed-pin-peer': tee.peerId })
+  assert.equal(first.status, 200)
+  assert.equal(h.dispatched[0]?.channelBinding, 'c'.repeat(64))
+  assert.equal(runs, 1)
+  assert.equal('sellerConfig' in (h.proxy as any)._teeVerification.snapshot([tee]).evidence[0]!, false)
+  assert.deepEqual((h.proxy as any)._teeVerification.snapshot([tee], { peerId: tee.peerId }).evidence[0]?.sellerConfig, sellerConfig)
+
+  // Reconnect changes binding -> real TeeVerification forces a re-check and binds the new hash.
+  h.binding.current = 'd'.repeat(64)
+  const reconnected = await chat(h, { [ANTSEED_REQUIRE_TEE_HEADER]: '1', 'x-antseed-pin-peer': tee.peerId })
+  assert.equal(reconnected.status, 200)
+  assert.equal(h.dispatched[1]?.channelBinding, 'd'.repeat(64))
+  assert.equal(runs, 2)
+
+  // Reconnect where re-verification fails -> fails closed 502 and revokes cached snapshot sellerConfig.
+  h.binding.current = 'e'.repeat(64)
+  failNext = true
+  const failed = await chat(h, { [ANTSEED_REQUIRE_TEE_HEADER]: '1', 'x-antseed-pin-peer': tee.peerId })
+  assert.equal(failed.status, 502)
+  assert.match(await failed.text(), /unapproved reconnect build/)
+  assert.equal(h.dispatched.length, 2)
+  assert.equal(runs, 3)
+  const revoked = (h.proxy as any)._teeVerification.snapshot([tee], { peerId: tee.peerId }).evidence[0]!
+  assert.equal(revoked.sellerNodeVerified, false)
+  assert.equal('sellerConfig' in revoked, false)
 })
 
 test('restart is refused with restart_unsupported when the buyer is not supervised', async (t) => {

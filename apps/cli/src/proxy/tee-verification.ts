@@ -7,6 +7,17 @@ import { selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type V
 type Peer = { peerId: string; capabilities?: string[] }
 type Entry = { outcome?: Omit<VerifyOutcome, 'ok'>; checkedAt: number; failures?: number; expiresAt?: number }
 
+export interface TeeSnapshotOptions {
+  /** Return evidence only for this peer, including its bounded `sellerConfig` when verified. */
+  peerId?: string
+  /** Return all TEE peers while attaching `sellerConfig` only for this peer (used by `/_antseed/verification/check`). */
+  includeSellerConfigForPeerId?: string
+}
+
+function normalizePeerId(id: string): string {
+  return id.replace(/^0x/i, '').toLowerCase()
+}
+
 const TEE_FAILURE_MAX_RETRY_DELAY_MS = 60 * 60 * 1_000
 
 export class TeeVerification {
@@ -54,12 +65,22 @@ export class TeeVerification {
     for (const query of cache.findAll({ queryKey: [peer.peerId] })) {
       if (query.queryKey[2] !== fingerprint) cache.remove(query)
     }
-    const previous = cache.find<Entry>({ queryKey, exact: true })
-    const pending = previous?.state.fetchStatus === 'fetching'
+    let previous = cache.find<Entry>({ queryKey, exact: true })
+    let pending = previous?.state.fetchStatus === 'fetching'
     const allow = (outcome: Omit<VerifyOutcome, 'ok'>): VerifyOutcome => ({
       ...outcome, ok: !policy.require || (requireSellerNode ? outcome.sellerNodeVerified === true : outcome.verified),
     })
-    const entry = previous?.state.data
+    let entry = previous?.state.data
+    const priorFailures = entry?.failures
+    if (force && previous && entry !== undefined) {
+      // A forced recheck (e.g. after a reconnect) must immediately retire any
+      // prior cached verdict — even if a refresh is already pending — so a
+      // timeout or busy error cannot leave stale proof in teeProvenScope/snapshot.
+      cache.remove(previous)
+      previous = undefined
+      pending = false
+      entry = undefined
+    }
     // A pass that a newer failure (another identity's check) has overtaken is
     // not reused: the seller is checked again before it counts.
     const overtaken = entry?.outcome?.verified === true
@@ -75,21 +96,21 @@ export class TeeVerification {
       const oldest = cache.getAll().find((query) => query.state.fetchStatus === 'idle')
       if (oldest) cache.remove(oldest)
     }
-    const checkedAt = pending ? Number(previous.meta?.checkedAt) : this.now()
+    const checkedAt = pending ? Number(previous!.meta?.checkedAt) : this.now()
     const options = {
       queryKey, staleTime: 0, meta: { checkedAt },
       queryFn: async (): Promise<Entry> => {
         this.activeChecks += 1
         try {
           const { ok: _allowed, ...outcome } = await Promise.resolve().then(run)
-          if (outcome.transient) return { checkedAt, outcome, failures: entry?.failures }
+          if (outcome.transient) return { checkedAt, outcome, failures: priorFailures }
           if (chosen !== TEE_VERIFIER_ID || outcome.verified === true) return { checkedAt, outcome }
-          const failures = (entry?.failures ?? 0) + 1
+          const failures = (priorFailures ?? 0) + 1
           const jitter = failures === 1 ? 1 : 1 + (this.random() - 0.5) * 0.4
           const delay = Math.round(Math.min(TEE_MAX_AGE_MS * 2 ** (failures - 1) * jitter, TEE_FAILURE_MAX_RETRY_DELAY_MS))
           return { checkedAt, outcome, failures, expiresAt: checkedAt + delay }
         } catch (error: unknown) {
-          return { checkedAt, failures: entry?.failures, outcome: {
+          return { checkedAt, failures: priorFailures, outcome: {
             verified: false, transient: true, reason: error instanceof Error ? error.message : 'Verification unavailable',
           } }
         } finally {
@@ -173,10 +194,15 @@ export class TeeVerification {
     }
   }
 
-  snapshot(peers: readonly Peer[]): TeeSnapshot {
+  snapshot(peers: readonly Peer[], options?: TeeSnapshotOptions): TeeSnapshot {
     const evidence: TeeEvidence[] = []
     this.observePeers(peers)
+    const filterPeerId = options?.peerId ? normalizePeerId(options.peerId) : undefined
+    const sellerConfigPeerId = filterPeerId
+      ?? (options?.includeSellerConfigForPeerId ? normalizePeerId(options.includeSellerConfigForPeerId) : undefined)
     for (const peer of peers) {
+      const normalizedPeerId = normalizePeerId(peer.peerId)
+      if (filterPeerId !== undefined && normalizedPeerId !== filterPeerId) continue
       if (!parseVerifierCapabilities(peer.capabilities).supported.includes(TEE_VERIFIER_ID)) continue
       const fingerprint = verifierSupportFingerprint(peer.capabilities)
       const query = this.queries.getQueryCache().find<Entry>({ queryKey: [peer.peerId, TEE_VERIFIER_ID, fingerprint], exact: true })
@@ -184,11 +210,15 @@ export class TeeVerification {
       const checking = query.state.fetchStatus === 'fetching'
       const entry = checking ? { checkedAt: Number(query.meta?.checkedAt) } : query.state.data
       if (!entry) continue
+      const includeSellerConfig = sellerConfigPeerId !== undefined && normalizedPeerId === sellerConfigPeerId
       evidence.push({
         peerId: peer.peerId, verifierId: TEE_VERIFIER_ID, verifierVersion: entry.outcome?.version,
         fingerprint, checkedAt: entry.checkedAt, expiresAt: checking ? 0 : this.cacheExpiry(entry, TEE_BADGE_MAX_AGE_MS),
         sellerNodeVerified: entry.outcome?.sellerNodeVerified === true,
         claims: entry.outcome?.claims ?? [], reason: entry.outcome?.reason,
+        ...(includeSellerConfig && entry.outcome?.sellerNodeVerified === true && entry.outcome.sellerConfig
+          ? { sellerConfig: entry.outcome.sellerConfig }
+          : {}),
         checking,
         unavailable: entry.outcome?.transient === true,
       })
