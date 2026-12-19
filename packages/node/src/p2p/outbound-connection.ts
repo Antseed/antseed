@@ -1,10 +1,11 @@
+import net from "node:net";
 import {
   assertPublicDialAddress,
   BlockedAddressError,
   isBlockedHost,
   type DialAddressLookup,
 } from "../discovery/address-guard.js";
-import { parsePublicAddress } from "../discovery/public-address.js";
+import { formatPublicAddress, parsePublicAddress } from "../discovery/public-address.js";
 import type { ConnectionConfig } from "../types/connection.js";
 import { ConnectionState } from "../types/connection.js";
 import type { PeerId, PeerInfo } from "../types/peer.js";
@@ -22,14 +23,20 @@ export function parsePeerAddress(address: string): PeerEndpoint {
   const trimmed = address.trim();
   const bracket = /^\[([^\]]+)\]$/.exec(trimmed);
   if (bracket) {
-    return { host: bracket[1]!.trim(), port: 6882 };
+    const inner = bracket[1]!.trim();
+    if (net.isIP(inner) === 6) {
+      return { host: inner, port: 6882 };
+    }
   }
   const firstColon = trimmed.indexOf(":");
   const lastColon = trimmed.lastIndexOf(":");
   if (firstColon > 0 && firstColon === lastColon) {
     const portText = trimmed.slice(lastColon + 1).trim();
     if (/^\d+$/.test(portText)) {
-      return { host: trimmed.slice(0, lastColon).trim(), port: parseInt(portText, 10) };
+      const port = Number(portText);
+      if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+        return { host: trimmed.slice(0, lastColon).trim(), port };
+      }
     }
   }
   return { host: trimmed, port: 6882 };
@@ -85,7 +92,7 @@ type InFlightDial = {
 const inFlightDials = new WeakMap<ConnectionManager, Map<PeerId, InFlightDial>>();
 
 function endpointKey(endpoint: PeerEndpoint | undefined): string {
-  return endpoint ? `${endpoint.host}:${endpoint.port}` : "";
+  return endpoint ? formatPublicAddress(endpoint.host, endpoint.port) : "";
 }
 
 function sameEndpoint(a: PeerEndpoint | undefined, b: PeerEndpoint | undefined): boolean {

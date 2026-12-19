@@ -34,6 +34,7 @@ import { parseRetailPrices } from '@antseed/node/retail-prices'
 
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import { computeBuyerDiscoveryScope } from '../config/buyer-network.js'
+import { loadBuyerSnapshot } from '../discovery/network-snapshot.js'
 import { TeeVerification } from './tee-verification.js'
 import { ConversationStore, conversationId } from './conversation-store.js'
 import { isCoolingDown } from './peer-health.js'
@@ -5810,6 +5811,104 @@ test('isolated buyer does not hydrate or route cached peers from a public discov
     })
     await (isolatedRestarted as any)._hydratePeersFromStateFile()
     assert.equal(((isolatedRestarted as any)._cachedPeers as PeerInfo[])[0]?.publicAddress, '127.0.0.1:6882')
+
+    // 4. Restarting across scopes clears stale peers on disk atomically before marking
+    //    the daemon connected, even while fresh discovery is still pending.
+    await writeFile(
+      stateFile,
+      JSON.stringify({
+        state: 'stopped',
+        pid: process.pid,
+        ...(publicWriter as any)._peersStatePatch(),
+        onChainStatsRefreshedAt: Date.now(),
+      }),
+    )
+    let resolvePendingSweep!: () => void
+    const pendingSweep = new Promise<void>((resolve) => { resolvePendingSweep = resolve })
+    const discovered = new EventEmitter()
+    const restartedAcrossScopes = new BuyerProxy({
+      port: 0,
+      dataDir: dir,
+      discoveryScope: isolatedScope,
+      backgroundRefreshIntervalMs: 60 * 60_000,
+      node: {
+        router: permissiveRouter(),
+        on: discovered.on.bind(discovered),
+        startBackgroundPeerDiscoverySweep: () => {},
+        get peerDiscoverySweep() { return pendingSweep },
+      } as any,
+    })
+    ;(restartedAcrossScopes as any)._refreshPeersNow = async () => []
+    try {
+      await restartedAcrossScopes.start()
+      assert.equal(await loadBuyerSnapshot(dir, publicScope), null)
+      assert.equal(await loadBuyerSnapshot(dir, isolatedScope), null)
+      assert.equal(await loadBuyerSnapshot(dir), null)
+      const persisted = JSON.parse(await readFile(stateFile, 'utf-8')) as Record<string, unknown>
+      assert.equal(persisted['state'], 'connected')
+      assert.equal(persisted['pid'], process.pid)
+      assert.equal(persisted['discoveryScope'], isolatedScope.scope)
+      assert.deepEqual(persisted['discoveredPeers'], [])
+      assert.equal(persisted['onChainStatsRefreshedAt'], undefined)
+    } finally {
+      resolvePendingSweep()
+      await restartedAcrossScopes.stop()
+    }
+
+    // 5. Fast new-scope discovery without on-chain stats still clears stale previous-scope
+    //    onChainStatsRefreshedAt, and a failed peer write preserves the mismatch flag for retry.
+    const staleRefreshedAt = Date.now() - 1_000
+    await writeFile(
+      stateFile,
+      JSON.stringify({
+        state: 'stopped',
+        pid: process.pid,
+        ...(publicWriter as any)._peersStatePatch(),
+        onChainStatsRefreshedAt: staleRefreshedAt,
+      }),
+    )
+    const fastPeer: PeerInfo = {
+      ...publicPeer,
+      peerId: 'b'.repeat(40) as PeerInfo['peerId'],
+      publicAddress: '127.0.0.1:16882',
+      onChainStatsFetchedAt: undefined,
+    }
+    const retryProxy = new BuyerProxy({
+      port: 0,
+      dataDir: dir,
+      discoveryScope: isolatedScope,
+      node: { router: permissiveRouter() } as any,
+    })
+    await (retryProxy as any)._hydratePeersFromStateFile()
+    assert.equal((retryProxy as any)._persistedPeersMismatched, true)
+
+    // First peer write fails: mismatch flag must remain true so the retry still clears stale stats.
+    const origMerge = (retryProxy as any)._mergeStateFile.bind(retryProxy)
+    let failOnce = true
+    ;(retryProxy as any)._mergeStateFile = async (patch: Record<string, unknown>) => {
+      if (failOnce) {
+        failOnce = false
+        return false
+      }
+      return origMerge(patch)
+    }
+    ;(retryProxy as any)._replacePeers([fastPeer])
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal((retryProxy as any)._persistedPeersMismatched, true)
+
+    // Retry write succeeds and clears stale previous-scope onChainStatsRefreshedAt even though onChainRefreshedAt === 0.
+    ;(retryProxy as any)._queuePeerStateWrite()
+    await (retryProxy as any)._stateWriteChain
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal((retryProxy as any)._persistedPeersMismatched, false)
+    const updatedAfterRetry = JSON.parse(await readFile(stateFile, 'utf-8')) as Record<string, unknown>
+    assert.equal(updatedAfterRetry['discoveryScope'], isolatedScope.scope)
+    assert.equal((updatedAfterRetry['discoveredPeers'] as Array<{ peerId: string }>)[0]?.peerId, fastPeer.peerId)
+    assert.equal(updatedAfterRetry['onChainStatsRefreshedAt'], undefined)
+    if ((retryProxy as any)._peerStatePersistTimer) {
+      clearTimeout((retryProxy as any)._peerStatePersistTimer)
+      ;(retryProxy as any)._peerStatePersistTimer = null
+    }
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 3 })
   }

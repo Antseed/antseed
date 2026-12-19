@@ -1659,6 +1659,7 @@ export class BuyerProxy {
   private _lastPeerStateQueuedAt: number | null = null
   /** A non-empty peer list was hydrated from buyer.state.json or written to it. */
   private _peerListSaved = false
+  private _persistedPeersMismatched = false
   /** The first non-empty peer list is being written; later lists wait for the batch. */
   private _firstPeerListQueued = false
   /** Set by stop() before its final write: later changes die with the process. */
@@ -2897,7 +2898,9 @@ export class BuyerProxy {
       // escalate until a success re-establishes that the buyer is healthy.
       this._peerHealth = parsePersistedPeerHealth(parsed, this._now())
       this._sellerHealth = SellerHealthBook.parse((parsed as { sellerHealth?: unknown }).sellerHealth, this._now())
+      this._persistedPeersMismatched = false
       if (!matchesBuyerDiscoveryScope(parsed, this._discoveryScope)) {
+        this._persistedPeersMismatched = true
         log(`Skipping cached peers in ${this._stateFile}: discovery scope mismatch`)
         return
       }
@@ -3170,7 +3173,15 @@ export class BuyerProxy {
     const sessionOverrides = state === 'connected'
       ? { pinnedPeerId: this._pinnedPeer, defaultRoutedModel: this._defaultRoutedModel, defaultRouter: this._defaultRouterJson }
       : {}
-    await this._mergeStateFile({
+    // If hydration skipped peers from another discovery scope, clear the stale list atomically
+    // before marking this process connected so snapshot readers never pair old-scope peers with our live PID.
+    const clearingMismatchedPeers = state === 'connected'
+      && this._persistedPeersMismatched
+      && !this._peerListSaved
+      && !this._firstPeerListQueued
+      && this._cachedPeers.length === 0
+    const clearedPeersPatch = clearingMismatchedPeers ? this._peersStatePatch() : {}
+    const written = await this._mergeStateFile({
       state,
       pid: process.pid,
       port: this._port,
@@ -3181,7 +3192,11 @@ export class BuyerProxy {
         maxReserveAmountUsdc: this._maxReserveAmountUsdc,
       },
       ...sessionOverrides,
+      ...clearedPeersPatch,
     })
+    if (clearingMismatchedPeers && written) {
+      this._persistedPeersMismatched = false
+    }
   }
 
   private _startIncrementalDiscoverySweep(): void {
@@ -3338,7 +3353,11 @@ export class BuyerProxy {
       discoveredPeers: peers,
       peersUpdatedAt: Date.now(),
       ...(this._discoveryScope ? { discoveryScope: this._discoveryScope.scope } : {}),
-      ...(onChainRefreshedAt > 0 ? { onChainStatsRefreshedAt: onChainRefreshedAt } : {}),
+      ...(onChainRefreshedAt > 0
+        ? { onChainStatsRefreshedAt: onChainRefreshedAt }
+        : this._persistedPeersMismatched
+          ? { onChainStatsRefreshedAt: undefined }
+          : {}),
     }
   }
 
@@ -3574,6 +3593,7 @@ export class BuyerProxy {
       if (listsPeers) this._firstPeerListQueued = false
       if (written) {
         if (listsPeers) this._peerListSaved = true
+        if (withPeers) this._persistedPeersMismatched = false
         return
       }
       if (withPeers) this._peersPersistPending = true

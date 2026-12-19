@@ -15,6 +15,12 @@ function isAllowedSdpAddress(address: string, family: 4 | 6): boolean {
   return net.isIP(address) === family && (isTricklePlaceholder(address) || !isForbiddenIp(address));
 }
 
+function requireSdpAddress(family: string, address: string, kind: 'connection' | 'rtcp'): void {
+  if (!isAllowedSdpAddress(address, family === '4' ? 4 : 6)) {
+    throw new BlockedAddressError(`Refusing WebRTC SDP ${kind} address: ${address}`);
+  }
+}
+
 export function isAllowedRemoteIceCandidate(candidate: string): boolean {
   const trimmed = candidate.trim();
   if (trimmed.length === 0 || /^(?:a=)?end-of-candidates$/i.test(trimmed)) {
@@ -46,20 +52,14 @@ export function sanitizeRemoteRtcSdp(sdp: string): string {
       if (!match || match[2]!.includes('/')) {
         throw new BlockedAddressError(`Refusing WebRTC SDP connection line: ${line}`);
       }
-      const address = match[2]!;
-      if (!isAllowedSdpAddress(address, match[1] === '4' ? 4 : 6)) {
-        throw new BlockedAddressError(`Refusing WebRTC SDP connection address: ${address}`);
-      }
+      requireSdpAddress(match[1]!, match[2]!, 'connection');
     } else if (/^a=rtcp:/i.test(line)) {
-      if (/^a=rtcp:\d+\s+\S/i.test(line)) {
-        const match = /^a=rtcp:\d+\s+IN\s+IP([46])\s+(\S+)$/i.exec(line);
-        if (!match) {
-          throw new BlockedAddressError(`Refusing WebRTC SDP rtcp line: ${line}`);
-        }
-        const address = match[2]!;
-        if (!isAllowedSdpAddress(address, match[1] === '4' ? 4 : 6)) {
-          throw new BlockedAddressError(`Refusing WebRTC SDP rtcp address: ${address}`);
-        }
+      const match = /^a=rtcp:\d+(?:\s+IN\s+IP([46])\s+(\S+))?$/i.exec(line);
+      if (!match) {
+        throw new BlockedAddressError(`Refusing WebRTC SDP rtcp line: ${line}`);
+      }
+      if (match[1] && match[2]) {
+        requireSdpAddress(match[1], match[2], 'rtcp');
       }
     } else if (/^a=remote-candidates:/i.test(line)) {
       const tokens = line.slice('a=remote-candidates:'.length).trim().split(/\s+/);

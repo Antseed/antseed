@@ -32,8 +32,8 @@ export function buildBuyerBootstrapEntries(
     : OFFICIAL_BOOTSTRAP_NODES.map((node) => `${node.host}:${node.port}`)
   const entries = [...baseEntries]
 
-  if (Number.isFinite(localSeederDhtPort) && (localSeederDhtPort ?? 0) > 0) {
-    const localBootstrap = `127.0.0.1:${Math.floor(localSeederDhtPort as number)}`
+  if (typeof localSeederDhtPort === 'number' && Number.isFinite(localSeederDhtPort) && localSeederDhtPort > 0) {
+    const localBootstrap = `127.0.0.1:${Math.floor(localSeederDhtPort)}`
     if (!entries.includes(localBootstrap)) {
       entries.unshift(localBootstrap)
     }
@@ -102,7 +102,7 @@ export function standaloneBuyerNodeOptions(
     role: 'buyer',
     bootstrapNodes: buildBuyerBootstrapNodes(network),
     allowPrivateIPs: true,
-    ...networkNodeOptions(network ?? { bootstrapNodes: [] }, { dhtPort: 0 }),
+    ...networkNodeOptions(network, { dhtPort: 0 }),
     dataDir,
     autoReconcileBuyerChannels: false,
   }

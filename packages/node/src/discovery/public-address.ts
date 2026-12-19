@@ -9,7 +9,11 @@ export interface ParsedPublicAddress {
 
 export function unwrapBracketedHost(host: string): string {
   const trimmed = host.trim();
-  return trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1).trim() : trimmed;
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    const inner = trimmed.slice(1, -1).trim();
+    if (net.isIP(inner) === 6) return inner;
+  }
+  return trimmed;
 }
 
 export function parsePublicAddress(value: string): ParsedPublicAddress | null {

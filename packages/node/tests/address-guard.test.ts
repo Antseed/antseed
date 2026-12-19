@@ -16,7 +16,7 @@ import {
 import { DHTNode } from '../src/discovery/dht-node.js';
 import { HttpMetadataResolver } from '../src/discovery/http-metadata-resolver.js';
 import { METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metadata.js';
-import { formatPublicAddress, parsePublicAddress } from '../src/discovery/public-address.js';
+import { formatPublicAddress, parsePublicAddress, unwrapBracketedHost } from '../src/discovery/public-address.js';
 import { buildSdpAuthEnvelope } from '../src/p2p/connection-auth.js';
 import { ConnectionManager, PeerConnection } from '../src/p2p/connection-manager.js';
 import { getOrOpenOutboundConnection, parsePeerAddress } from '../src/p2p/outbound-connection.js';
@@ -216,9 +216,15 @@ describe('address-guard primitives', () => {
 
     expect(parsePeerAddress('34.134.97.133:6882')).toEqual({ host: '34.134.97.133', port: 6882 });
     expect(parsePeerAddress('  34.134.97.133 : 6882 ')).toEqual({ host: '34.134.97.133', port: 6882 });
+    expect(parsePeerAddress('34.134.97.133:0')).toEqual({ host: '34.134.97.133:0', port: 6882 });
+    expect(parsePeerAddress('34.134.97.133:99999')).toEqual({ host: '34.134.97.133:99999', port: 6882 });
+    expect(isBlockedHost(parsePeerAddress('34.134.97.133:99999').host)).toBe(true);
     expect(parsePeerAddress('[::1]:8377')).toEqual({ host: '::1', port: 8377 });
     expect(parsePeerAddress('::1')).toEqual({ host: '::1', port: 6882 });
     expect(parsePeerAddress('seller.example.com')).toEqual({ host: 'seller.example.com', port: 6882 });
+    expect(unwrapBracketedHost('[2001:4860:4860::1]')).toBe('2001:4860:4860::1');
+    expect(unwrapBracketedHost('[evil.example]')).toBe('[evil.example]');
+    expect(unwrapBracketedHost('[127.0.0.1]')).toBe('[127.0.0.1]');
   });
 
   it('filters blocked WebRTC ICE candidates and validates SDP addresses in public-only mode', () => {
@@ -260,12 +266,21 @@ describe('address-guard primitives', () => {
     expect(sanitized).not.toContain('169.254.169.254');
     expect(sanitized).not.toContain('rebind.attacker.example');
 
+    const sanitizedWithRtcp = sanitizeRemoteRtcSdp(
+      'v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9\r\na=rtcp:9 IN IP4 198.51.100.20\r\n',
+    );
+    expect(sanitizedWithRtcp).toContain('a=rtcp:9');
+    expect(sanitizedWithRtcp).toContain('a=rtcp:9 IN IP4 198.51.100.20');
+
     for (const badLine of [
       'c=IN IP4 169.254.169.254',
       'c=IN IP4 127.0.0.1',
       'c=IN IP6 ::1',
       'c=IN IP4 rebind.attacker.example',
       'a=rtcp:80 IN IP4 169.254.169.254',
+      'a=rtcp:80 IN IP6 ::1',
+      'a=rtcp:80 bogus',
+      'a=rtcp:notaport',
       'a=remote-candidates:1 169.254.169.254 80',
     ]) {
       const sdp = `v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n${badLine}\r\n`;

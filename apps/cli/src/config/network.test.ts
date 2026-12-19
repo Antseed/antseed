@@ -9,6 +9,7 @@ import { configFromObject } from './loader.js';
 import { allowsPrivateAddresses, networkNodeOptions } from './network.js';
 
 test('an unset network section adds nothing to the node options beyond explicit dial policy', () => {
+  assert.deepEqual(networkNodeOptions(undefined), { allowPrivateAddresses: false });
   assert.deepEqual(networkNodeOptions({ bootstrapNodes: [] }), { allowPrivateAddresses: false });
   assert.deepEqual(networkNodeOptions(configFromObject({}).network), { allowPrivateAddresses: false });
 });
