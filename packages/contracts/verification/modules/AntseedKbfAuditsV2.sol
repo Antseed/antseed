@@ -54,11 +54,10 @@ library ModelCheckCodes {
 ///         (default 1). A rewards contract that refuses never blocks a verdict.
 ///
 ///         Effects: live SAMEs give the seller and buyers `min(same * bonusBpsPerSame, maxBonusBps)`.
-///         Live DIFFs cut the seller by `diff^2 * penaltyBpsPerDiffSq`, at most 10,000 bps; buyers take
-///         `buyerPenaltyShareBps` of the cut (all of it by default). Both apply together, and live
-///         DIFFs also set `FLAG_FAULT`, which revokes every module's bonuses (KBF's own SAME bonus
-///         included) only when the registry slot enables `canRevokeBonuses`. UNDETERMINED gives no
-///         bonus and no cut.
+///         Live DIFFs cut the seller and buyers symmetrically by `diff^2 * penaltyBpsPerDiffSq`, at
+///         most 10,000 bps. Both apply together, and live DIFFs also set `FLAG_FAULT`, which revokes
+///         every module's bonuses (KBF's own SAME bonus included) only when the registry slot enables
+///         `canRevokeBonuses`. UNDETERMINED gives no bonus and no cut.
 contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     uint256 public constant MAX_RESULTS_PER_AUDIT = 256;
     uint256 public constant MAX_EVIDENCE_URI_BYTES = 256;
@@ -117,7 +116,6 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     uint16 public bonusBpsPerSame = 200;
     uint16 public maxBonusBps = 5_000;
     uint16 public penaltyBpsPerDiffSq = 400;
-    uint16 public buyerPenaltyShareBps = 10_000;
 
     // Per report key (epoch, agent, service, model, round): reports per verdict and each reporter's
     // report. A reporter is the auditor's payout address in that epoch.
@@ -134,16 +132,14 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     mapping(uint256 agentId => mapping(uint256 validUntilEpoch => ExpiryCounts counts)) private _expiryCounts;
     /// @dev The latest expiry any of the agent's SAME or DIFF verdicts ever had; 0 while it has none.
     mapping(uint256 agentId => uint64 expiry) private _lastModelExpiry;
-    /// @dev How often the service's DIFF or UNDETERMINED state moved; part of its report round.
-    mapping(uint256 agentId => mapping(bytes32 serviceHash => uint256 changes)) private _diffChanges;
-    mapping(uint256 agentId => mapping(bytes32 serviceHash => uint256 clears)) private _serviceClears;
+    /// @dev Incremented whenever the service's DIFF or UNDETERMINED state moves or the owner clears
+    ///      the service; part of its report round.
+    mapping(uint256 agentId => mapping(bytes32 serviceHash => uint256 nonce)) private _roundNonce;
 
     event RequiredReportsSet(ModelVerdict indexed verdict, uint8 reports);
     event DiffReplacementReportsSet(uint8 reports);
     event ValidityEpochsSet(uint8 validityEpochs);
-    event EffectParamsSet(
-        uint16 bonusBpsPerSame, uint16 maxBonusBps, uint16 penaltyBpsPerDiffSq, uint16 buyerPenaltyShareBps
-    );
+    event EffectParamsSet(uint16 bonusBpsPerSame, uint16 maxBonusBps, uint16 penaltyBpsPerDiffSq);
     event ModelAudited(
         bytes32 indexed modelHash,
         address indexed auditor,
@@ -179,7 +175,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         uint64 validUntilEpoch
     );
     event ModelStatusChanged(uint256 indexed agentId, uint32 sameCount, uint32 diffCount);
-    event ModelServiceCleared(uint256 indexed agentId, bytes32 indexed serviceHash, uint256 epoch, uint256 clears);
+    event ModelServiceCleared(uint256 indexed agentId, bytes32 indexed serviceHash, uint256 epoch, uint256 roundNonce);
 
     error InvalidResults();
     error EpochChanged();
@@ -220,21 +216,17 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     }
 
     /// @notice Applies to live effects at once.
-    function setEffectParams(
-        uint16 bonusBpsPerSame_,
-        uint16 maxBonusBps_,
-        uint16 penaltyBpsPerDiffSq_,
-        uint16 buyerPenaltyShareBps_
-    ) external onlyOwner {
-        if (
-            bonusBpsPerSame_ > MAX_BONUS_PER_SAME_BPS || maxBonusBps_ > MAX_BONUS_BPS || penaltyBpsPerDiffSq_ > BPS
-                || buyerPenaltyShareBps_ > BPS
-        ) revert InvalidValue();
+    function setEffectParams(uint16 bonusBpsPerSame_, uint16 maxBonusBps_, uint16 penaltyBpsPerDiffSq_)
+        external
+        onlyOwner
+    {
+        if (bonusBpsPerSame_ > MAX_BONUS_PER_SAME_BPS || maxBonusBps_ > MAX_BONUS_BPS || penaltyBpsPerDiffSq_ > BPS) {
+            revert InvalidValue();
+        }
         bonusBpsPerSame = bonusBpsPerSame_;
         maxBonusBps = maxBonusBps_;
         penaltyBpsPerDiffSq = penaltyBpsPerDiffSq_;
-        buyerPenaltyShareBps = buyerPenaltyShareBps_;
-        emit EffectParamsSet(bonusBpsPerSame_, maxBonusBps_, penaltyBpsPerDiffSq_, buyerPenaltyShareBps_);
+        emit EffectParamsSet(bonusBpsPerSame_, maxBonusBps_, penaltyBpsPerDiffSq_);
     }
 
     /// @notice Remediation for wrong model verdicts: resets each listed service of `agentId` and moves
@@ -245,10 +237,9 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         uint256 epoch = currentEpoch();
         for (uint256 i; i < count; ++i) {
             bytes32 serviceHash = serviceHashes[i];
-            uint256 clears = _serviceClears[agentId][serviceHash] + 1;
-            _serviceClears[agentId][serviceHash] = clears;
             _resetService(agentId, serviceHash, _services[agentId][serviceHash], epoch);
-            emit ModelServiceCleared(agentId, serviceHash, epoch, clears);
+            uint256 nextNonce = ++_roundNonce[agentId][serviceHash];
+            emit ModelServiceCleared(agentId, serviceHash, epoch, nextNonce);
         }
     }
 
@@ -325,8 +316,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         uint256 penalty = uint256(diff) * diff * penaltyBpsPerDiffSq;
         if (penalty > BPS) penalty = BPS;
         uint16 cap = uint16(BPS - penalty);
-        uint16 buyerCap = uint16(BPS - (penalty * buyerPenaltyShareBps) / BPS);
-        return Effect(cap, buyerCap, uint16(bonus), uint16(bonus), VerificationEffects.FLAG_FAULT);
+        return Effect(cap, cap, uint16(bonus), uint16(bonus), VerificationEffects.FLAG_FAULT);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -398,7 +388,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     }
 
     function _round(uint256 agentId, bytes32 serviceHash, uint256 nonce) private view returns (uint256) {
-        return _diffChanges[agentId][serviceHash] + _serviceClears[agentId][serviceHash] + nonce;
+        return _roundNonce[agentId][serviceHash] + nonce;
     }
 
     /// @dev A DIFF names at least one check and only known ones; any other verdict names none.
@@ -610,7 +600,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         ModelVerdict current = service.verdict;
         bool roundMoves = previous == ModelVerdict.DIFF || current == ModelVerdict.DIFF
             || previous == ModelVerdict.UNDETERMINED || current == ModelVerdict.UNDETERMINED;
-        if (roundMoves) _diffChanges[agentId][serviceHash] += 1;
+        if (roundMoves) _roundNonce[agentId][serviceHash] += 1;
         emit ModelServiceStatusChanged(
             agentId,
             serviceHash,
