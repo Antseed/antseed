@@ -6,13 +6,20 @@ import {
   SET_OPERATOR_TYPES,
   FREE_USAGE_OPEN_TYPES,
   FREE_USAGE_AUTH_TYPES,
+  BIND_BUYER_TYPES,
+  BIND_OPERATOR_TYPES,
   makeChannelsDomain,
   makeDepositsDomain,
   makeFreeUsageDomain,
+  makeReferralRegistryDomain,
   signSpendingAuth,
+  signBindBuyer,
+  signBindOperator,
   computeMetadataHash,
   ZERO_METADATA_HASH,
   type SpendingAuthMessage,
+  type BindBuyerMessage,
+  type BindOperatorMessage,
 } from '../src/payments/evm/signatures.js';
 import { loadOrCreateIdentity } from '../src/p2p/identity.js';
 import { tmpdir } from 'node:os';
@@ -76,12 +83,15 @@ const TS_TYPES: Record<string, Record<string, TypedDataField[]>> = {
   SetOperator: SET_OPERATOR_TYPES,
   FreeUsageOpen: FREE_USAGE_OPEN_TYPES,
   FreeUsageAuth: FREE_USAGE_AUTH_TYPES,
+  BindBuyer: BIND_BUYER_TYPES,
+  BindOperator: BIND_OPERATOR_TYPES,
 };
 
 const TS_DOMAINS = [
   makeChannelsDomain(31337, '0x5FC8d32690cc91D4c39d9d3abcBD16989F875707'),
   makeDepositsDomain(31337, '0x5FC8d32690cc91D4c39d9d3abcBD16989F875707'),
   makeFreeUsageDomain(31337, '0x5FC8d32690cc91D4c39d9d3abcBD16989F875707'),
+  makeReferralRegistryDomain(31337, '0x5FC8d32690cc91D4c39d9d3abcBD16989F875707'),
 ];
 
 describe('EIP-712 Contract Compatibility', () => {
@@ -248,6 +258,37 @@ describe('EIP-712 Contract Compatibility', () => {
       await rm(dir2, { recursive: true, force: true });
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+  it('BindBuyer and BindOperator sign and recover with the referral registry domain', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'eip712-test-'));
+    const dir2 = await mkdtemp(join(tmpdir(), 'eip712-test2-'));
+    try {
+      const buyer = (await loadOrCreateIdentity(dir)).wallet;
+      const operator = (await loadOrCreateIdentity(dir2)).wallet;
+      const domain = makeReferralRegistryDomain(31337, '0x5FC8d32690cc91D4c39d9d3abcBD16989F875707');
+      const referrer = '0x00000000000000000000000000000000000000C3';
+      const termsHash = '0x' + '44'.repeat(32);
+
+      const buyerMsg: BindBuyerMessage = { buyer: buyer.address, referrer, nonce: 0n, deadline: 1900000000n, termsHash };
+      const buyerSig = await signBindBuyer(buyer, domain, buyerMsg);
+      expect(verifyTypedData(domain, BIND_BUYER_TYPES, buyerMsg, buyerSig).toLowerCase()).toBe(buyer.address.toLowerCase());
+
+      const operatorMsg: BindOperatorMessage = {
+        buyer: buyer.address, operator: operator.address, referrer, nonce: 0n, deadline: 1900000000n, termsHash,
+      };
+      const operatorSig = await signBindOperator(operator, domain, operatorMsg);
+      expect(verifyTypedData(domain, BIND_OPERATOR_TYPES, operatorMsg, operatorSig).toLowerCase())
+        .toBe(operator.address.toLowerCase());
+
+      // A buyer signature is not an operator signature: it recovers someone
+      // else, neither the buyer nor the operator the registry expects.
+      const recoveredFromBuyerSig = verifyTypedData(domain, BIND_OPERATOR_TYPES, operatorMsg, buyerSig).toLowerCase();
+      expect(recoveredFromBuyerSig).not.toBe(buyer.address.toLowerCase());
+      expect(recoveredFromBuyerSig).not.toBe(operator.address.toLowerCase());
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+      await rm(dir2, { recursive: true, force: true });
     }
   });
 });

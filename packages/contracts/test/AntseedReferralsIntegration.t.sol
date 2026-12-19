@@ -1,0 +1,536 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import "forge-std/Test.sol";
+
+import { IERC721Errors } from "@openzeppelin/contracts/interfaces/draft-IERC6093.sol";
+
+import { ANTSToken } from "../core/ANTSToken.sol";
+import { AntseedRegistry } from "../core/AntseedRegistry.sol";
+import { AntseedEmissionsGate } from "../emissions/AntseedEmissionsGate.sol";
+import { AntseedUsageAccounting } from "../emissions/AntseedUsageAccounting.sol";
+import { AntseedChannels } from "../payments/AntseedChannels.sol";
+import { AntseedDeposits } from "../payments/AntseedDeposits.sol";
+import { AntseedPointsPolicyRegistry } from "../policies/AntseedPointsPolicyRegistry.sol";
+import { AntseedVerificationPointsPolicy } from "../policies/AntseedVerificationPointsPolicy.sol";
+import { AntseedSellerPools } from "../sellers/AntseedSellerPools.sol";
+import { AntseedSellerRegistry } from "../sellers/AntseedSellerRegistry.sol";
+import { AntseedReferralRegistry } from "../rewards/AntseedReferralRegistry.sol";
+import { AntseedReferrals } from "../rewards/AntseedReferrals.sol";
+import { IAntseedReferralRegistry } from "../interfaces/IAntseedReferralRegistry.sol";
+import { IAntseedReferrals } from "../interfaces/IAntseedReferrals.sol";
+import { IAntseedVerificationResults } from "../interfaces/IAntseedVerificationResults.sol";
+import { MockERC8004Registry } from "./mocks/MockERC8004Registry.sol";
+import { MockERC1271Wallet } from "./mocks/MockReferralDeps.sol";
+import { MockUSDC } from "./mocks/MockUSDC.sol";
+
+/// @dev The one read the verification points policy makes of the results ledger.
+contract ReferralVerificationResultsStub {
+    mapping(uint256 => IAntseedVerificationResults.AgentStatus) private _status;
+
+    function set(uint256 agentId, uint16 verifiedCount, uint16 diffCount) external {
+        _status[agentId] = IAntseedVerificationResults.AgentStatus(verifiedCount, diffCount);
+    }
+
+    function agentStatus(uint256 agentId) external view returns (IAntseedVerificationResults.AgentStatus memory) {
+        return _status[agentId];
+    }
+}
+
+/// @notice The whole referral path on the contracts Base runs today: Deposits,
+///         Channels, AntseedSellerRegistry as `registry.staking()` (agent
+///         identity from ERC-8004 ownership), seller pools, usage accounting
+///         with the points policy registry and the verification policy (1.5x
+///         at a verified seller), the emissions gate and ANTS. Covers every
+///         bind path (pre-operator, by operator, by signatures with an EOA or
+///         an ERC-1271 operator), real settlements at two sellers, every claim
+///         and stake entrypoint and the remainder settlement.
+contract AntseedReferralsIntegrationTest is Test {
+    address constant KNOWN_ANTS_TOKEN = 0xa87EE81b2C0Bc659307ca2D9ffdC38514DD85263;
+    uint256 constant GATE_GENESIS = 1_775_728_461;
+    uint256 constant EPOCH = 7 days;
+    bytes32 constant REFERRALS_ID = keccak256("antseed.emissions.referrals.v1");
+    bytes32 constant TERMS = keccak256("referral-terms-v1");
+    bytes32 constant BIND_BUYER_TYPEHASH =
+        keccak256("BindBuyer(address buyer,address referrer,uint256 nonce,uint256 deadline,bytes32 termsHash)");
+    bytes32 constant BIND_OPERATOR_TYPEHASH = keccak256(
+        "BindOperator(address buyer,address operator,address referrer,uint256 nonce,uint256 deadline,bytes32 termsHash)"
+    );
+    bytes32 constant RESERVE_AUTH_TYPEHASH =
+        keccak256("ReserveAuth(bytes32 channelId,uint128 maxAmount,uint256 deadline)");
+    bytes32 constant SPENDING_AUTH_TYPEHASH =
+        keccak256("SpendingAuth(bytes32 channelId,uint256 cumulativeAmount,bytes32 metadataHash)");
+    uint256 constant VERIFIED_BONUS_BPS = 5_000; // the policy's MAX_BONUS_BPS: 1.5x
+
+    ANTSToken token;
+    MockUSDC usdc;
+    MockERC8004Registry identity;
+    AntseedRegistry antseedRegistry;
+    AntseedSellerRegistry sellerRegistry;
+    AntseedDeposits deposits;
+    AntseedChannels channels;
+    AntseedEmissionsGate gate;
+    AntseedSellerPools pools;
+    AntseedUsageAccounting accounting;
+    AntseedPointsPolicyRegistry pointsPolicies;
+    AntseedVerificationPointsPolicy verificationPolicy;
+    ReferralVerificationResultsStub verificationResults;
+    AntseedReferralRegistry referralRegistry;
+    AntseedReferrals referrals;
+
+    uint256 constant BUYER_PK = 0xB0B;
+    uint256 constant SELLER1_PK = 0x5E1;
+    uint256 constant SELLER2_PK = 0x5E2;
+    uint256 constant OPERATOR_PK = 0x0BE4;
+    uint256 constant WALLET_OWNER_PK = 0x5AFE;
+    address buyer;
+    address seller1;
+    address seller2;
+    /// @dev Verified: buyer points are 1.5x the USDC spent.
+    uint256 agent1;
+    /// @dev Unverified: buyer points equal the USDC spent.
+    uint256 agent2;
+    address referrer = address(0x4EFE44E4);
+    address operator;
+    address funder = address(0xF0D);
+    address relayer = address(0x4E1A7);
+    address team = address(0x7EA3);
+    address emissionsReserve = address(0x5E5E);
+    address protocolReserve = address(0xFEE);
+
+    function setUp() public {
+        buyer = vm.addr(BUYER_PK);
+        seller1 = vm.addr(SELLER1_PK);
+        seller2 = vm.addr(SELLER2_PK);
+        operator = vm.addr(OPERATOR_PK);
+
+        vm.warp(1_700_000_000);
+        deployCodeTo("ANTSToken.sol:ANTSToken", KNOWN_ANTS_TOKEN);
+        token = ANTSToken(KNOWN_ANTS_TOKEN);
+        usdc = new MockUSDC();
+        identity = new MockERC8004Registry();
+
+        // Epoch 4: deploy and wire everything; minters go live from epoch 5.
+        vm.warp(GATE_GENESIS + EPOCH * 4 + 1);
+        gate = new AntseedEmissionsGate(team, emissionsReserve, 15_000, 15_000);
+        token.setRegistry(address(gate));
+        gate.fundLegacyEscrow(address(0xE5C0));
+
+        // Seller pools and the seller registry, as `registry.staking()`.
+        pools = new AntseedSellerPools(address(token), address(gate), address(identity), address(0));
+        token.setTransferWhitelist(address(pools), true);
+        sellerRegistry = new AntseedSellerRegistry(address(identity), address(pools), address(0));
+        pools.setStakingSource(address(sellerRegistry));
+
+        antseedRegistry = new AntseedRegistry();
+        deposits = new AntseedDeposits(address(usdc));
+        channels = new AntseedChannels(address(antseedRegistry));
+        antseedRegistry.setChannels(address(channels));
+        antseedRegistry.setDeposits(address(deposits));
+        antseedRegistry.setStaking(address(sellerRegistry));
+        antseedRegistry.setIdentityRegistry(address(identity));
+        antseedRegistry.setProtocolReserve(protocolReserve);
+        antseedRegistry.setAntsToken(address(token));
+        deposits.setRegistry(address(antseedRegistry));
+        channels.setFirstSignCap(500_000_000);
+
+        // Usage accounting with the points policy chain and the verification policy.
+        accounting = new AntseedUsageAccounting(address(pools), address(channels), address(gate));
+        antseedRegistry.setEmissions(address(accounting));
+        verificationResults = new ReferralVerificationResultsStub();
+        verificationPolicy = new AntseedVerificationPointsPolicy(
+            address(verificationResults), address(accounting), VERIFIED_BONUS_BPS, address(this)
+        );
+        pointsPolicies = new AntseedPointsPolicyRegistry(address(this));
+        pointsPolicies.registerPolicy(address(verificationPolicy));
+        accounting.setPointsPolicy(address(pointsPolicies));
+
+        referralRegistry = new AntseedReferralRegistry(address(deposits), address(gate));
+        referrals = new AntseedReferrals(
+            address(gate), address(accounting), address(deposits), address(referralRegistry), address(pools)
+        );
+        gate.setMinter(REFERRALS_ID, address(referrals), 2_000, true);
+        token.setTransferWhitelist(address(referrals), true);
+        referralRegistry.setDisqualifier(address(referrals), true);
+
+        agent1 = _createSeller(SELLER1_PK);
+        agent2 = _createSeller(SELLER2_PK);
+        verificationResults.set(agent1, 1, 0);
+    }
+
+    // ─── Helpers ─────────────────────────────────────────────────────
+
+    function _warpEpoch(uint256 epoch) internal {
+        vm.warp(GATE_GENESIS + EPOCH * epoch + 1);
+    }
+
+    function _sign(uint256 pk, bytes32 domainSeparator, bytes32 structHash) internal pure returns (bytes memory) {
+        (uint8 v, bytes32 r, bytes32 s) =
+            vm.sign(pk, keccak256(abi.encodePacked("\x19\x01", domainSeparator, structHash)));
+        return abi.encodePacked(r, s, v);
+    }
+
+    /// @dev An ERC-8004 agent registered in the seller registry, plus ANTS
+    ///      stake so its pool carries weight (and the seller is eligible) from epoch 5.
+    function _createSeller(uint256 pk) internal returns (uint256 agentId) {
+        address seller = vm.addr(pk);
+        vm.startPrank(seller);
+        agentId = identity.register();
+        sellerRegistry.registerSeller(agentId);
+        vm.stopPrank();
+
+        deal(address(token), seller, 1_000 ether);
+        token.setTransferWhitelist(seller, true);
+        vm.startPrank(seller);
+        token.approve(address(pools), 1_000 ether);
+        pools.stake(agentId, 1_000 ether, 20);
+        vm.stopPrank();
+    }
+
+    /// @dev A card-style deposit: someone else funds the buyer, no operator yet.
+    function _fund(address buyer_, uint256 amount) internal {
+        deposits.setCreditLimitOverride(buyer_, 2_000e6);
+        usdc.mint(funder, amount);
+        vm.startPrank(funder);
+        usdc.approve(address(deposits), amount);
+        deposits.deposit(buyer_, amount);
+        vm.stopPrank();
+    }
+
+    function _buyerBindSig(uint256 buyerPk, uint256 deadline) internal view returns (bytes memory) {
+        return _sign(
+            buyerPk,
+            referralRegistry.domainSeparator(),
+            keccak256(abi.encode(BIND_BUYER_TYPEHASH, vm.addr(buyerPk), referrer, 0, deadline, TERMS))
+        );
+    }
+
+    function _bindPre(uint256 buyerPk) internal {
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes memory sig = _buyerBindSig(buyerPk, deadline);
+        vm.prank(relayer);
+        referralRegistry.bindPreOperator(vm.addr(buyerPk), referrer, deadline, TERMS, sig);
+    }
+
+    function _setOperator(uint256 buyerPk, address operator_) internal {
+        address buyer_ = vm.addr(buyerPk);
+        uint256 nonce = deposits.getOperatorNonce(buyer_);
+        bytes memory sig = _sign(
+            buyerPk,
+            deposits.domainSeparator(),
+            keccak256(abi.encode(deposits.SET_OPERATOR_TYPEHASH(), operator_, nonce))
+        );
+        deposits.setOperator(buyer_, operator_, nonce, sig);
+    }
+
+    function _spend(uint256 buyerPk, uint256 sellerPk, bytes32 salt, uint128 amount) internal {
+        address buyer_ = vm.addr(buyerPk);
+        address seller = vm.addr(sellerPk);
+        bytes32 channelId = channels.computeChannelId(buyer_, seller, salt);
+        uint256 deadline = block.timestamp + 1 days;
+        bytes memory reserveSig = _sign(
+            buyerPk,
+            channels.domainSeparator(),
+            keccak256(abi.encode(RESERVE_AUTH_TYPEHASH, channelId, amount, deadline))
+        );
+        vm.prank(seller);
+        channels.reserve(buyer_, salt, amount, deadline, reserveSig);
+
+        bytes memory metadata = abi.encode(uint256(1), uint256(1_000), uint256(2_000), uint256(1));
+        bytes memory spendSig = _sign(
+            buyerPk,
+            channels.domainSeparator(),
+            keccak256(abi.encode(SPENDING_AUTH_TYPEHASH, channelId, uint256(amount), keccak256(metadata)))
+        );
+        vm.prank(seller);
+        channels.settle(channelId, amount, metadata, spendSig);
+    }
+
+    function _one(address account) internal pure returns (address[] memory list) {
+        list = new address[](1);
+        list[0] = account;
+    }
+
+    // ─── End to end ──────────────────────────────────────────────────
+
+    function test_endToEnd_bindSpendClaimStakeAndSettle() public {
+        _warpEpoch(5);
+        _fund(buyer, 40e6);
+        assertEq(deposits.getOperator(buyer), address(0));
+
+        // A relayer submits the buyer's signed bind.
+        _bindPre(BUYER_PK);
+        assertEq(referralRegistry.getBinding(buyer).boundAtEpoch, 5);
+
+        // Epoch 5: $6 at the verified seller 1 (9 points). Epoch 6: $7 at seller 2.
+        _spend(BUYER_PK, SELLER1_PK, keccak256("s1"), 6e6);
+        assertEq(accounting.buyerPointsByEpoch(5, buyer), 9e6);
+        assertEq(accounting.sellerAgentIdByEpoch(5, seller1), agent1);
+        // The first channel closes the bind window.
+        (,,, uint256 firstChannelAt,,) = deposits.buyers(buyer);
+        assertGt(firstChannelAt, 0);
+
+        _warpEpoch(6);
+        _spend(BUYER_PK, SELLER2_PK, keccak256("s2"), 7e6);
+        assertEq(accounting.buyerPointsByEpoch(6, buyer), 7e6);
+        assertEq(deposits.uniqueSellersCharged(buyer), 2);
+
+        // The buyer sets its operator after spending.
+        _setOperator(BUYER_PK, operator);
+
+        // The remainder of epoch 5 can go out at epoch 6, before any claim.
+        (uint256 maxBudget5,, uint256 allocated5,) = referrals.epochBudgets(5);
+        assertEq(maxBudget5, 100_000e18);
+        (uint256 burned5, uint256 reserved5) = referrals.settleEpochRemainder(5);
+        assertEq(burned5 + reserved5, maxBudget5 - allocated5);
+
+        _warpEpoch(8);
+        assertEq(referrals.qualifyingPoints(buyer, 5), 9e6);
+        assertEq(referrals.qualifyingPoints(buyer, 6), 7e6);
+
+        // Epoch 5: both sides claim.
+        uint256 half5 = referrals.pendingRefereeReward(buyer, 5);
+        assertGt(half5, 0);
+        vm.prank(referrer);
+        (uint256 referrerClaimed, uint256 referrerReserve) = referrals.claimReferrerRewards(5, _one(buyer));
+        assertEq(referrerClaimed, half5);
+        assertEq(referrerReserve, 0);
+        assertEq(token.balanceOf(referrer), half5);
+
+        vm.prank(operator);
+        assertEq(referrals.claimRefereeRewards(buyer, 5), half5);
+        assertEq(token.balanceOf(operator), half5);
+        assertEq(token.balanceOf(buyer), 0);
+
+        // Epoch 6: both sides stake.
+        uint256 half6 = referrals.pendingRefereeReward(buyer, 6);
+        assertGt(half6, 0);
+        vm.prank(referrer);
+        (uint256 referrerPosition, uint256 referrerStaked,) = referrals.stakeReferrerRewards(6, _one(buyer), agent1, 4);
+        assertEq(referrerStaked, half6);
+        assertEq(pools.ownerOf(referrerPosition), referrer);
+
+        vm.prank(operator);
+        (uint256 operatorPosition, uint256 operatorStaked) = referrals.stakeRefereeRewards(buyer, 6, agent2, 4);
+        assertEq(operatorStaked, half6);
+        assertEq(pools.ownerOf(operatorPosition), operator);
+        (, uint256 positionAgent, uint256 positionAmount,,,,,) = pools.positions(operatorPosition);
+        assertEq(positionAgent, agent2);
+        assertEq(positionAmount, half6);
+        assertEq(token.balanceOf(address(referrals)), 0);
+
+        // Epoch 6's remainder after the claims.
+        (uint256 maxBudget6,, uint256 allocated6,) = referrals.epochBudgets(6);
+        (uint256 burned6, uint256 reserved6) = referrals.settleEpochRemainder(6);
+        assertEq(burned6 + reserved6, maxBudget6 - allocated6);
+
+        // Everything minted for each epoch fits the controller's share.
+        assertEq(gate.minterEpochMinted(REFERRALS_ID, 5), maxBudget5 - allocated5 + 2 * half5);
+        assertEq(gate.minterEpochMinted(REFERRALS_ID, 6), maxBudget6 - allocated6 + 2 * half6);
+        assertLe(gate.minterEpochMinted(REFERRALS_ID, 5), gate.controllerEpochBudget(address(referrals), 5));
+        assertLe(gate.minterEpochMinted(REFERRALS_ID, 6), gate.controllerEpochBudget(address(referrals), 6));
+
+        // Nothing is left to claim twice.
+        vm.prank(operator);
+        vm.expectRevert(IAntseedReferrals.AlreadyClaimed.selector);
+        referrals.claimRefereeRewards(buyer, 6);
+        vm.prank(referrer);
+        vm.expectRevert(IAntseedReferrals.NothingToClaim.selector);
+        referrals.claimReferrerRewards(6, _one(buyer));
+        assertEq(token.balanceOf(buyer), 0);
+    }
+
+    /// @notice The verification bonus applies to referral points too: a buyer
+    ///         at a verified seller activates and reaches the lifetime cap
+    ///         after 1/1.5 of the USDC an unverified seller would take.
+    function test_verificationBonus_scalesActivationAndLifetimeCap() public {
+        _warpEpoch(5);
+        uint256 smallPk = 0xB0C;
+        address small = vm.addr(smallPk);
+        _fund(buyer, 400e6);
+        _fund(small, 20e6);
+        _bindPre(BUYER_PK);
+        _bindPre(smallPk);
+
+        // Whale: $340 at the verified seller is 510 points, past the 500 cap.
+        _spend(BUYER_PK, SELLER1_PK, keccak256("w1"), 340e6);
+        assertEq(accounting.buyerPointsByEpoch(5, buyer), 510e6);
+        // Small buyer: $4 at the verified seller is 6 points.
+        _spend(smallPk, SELLER1_PK, keccak256("m1"), 4e6);
+        assertEq(accounting.buyerPointsByEpoch(5, small), 6e6);
+
+        _warpEpoch(6);
+        _spend(BUYER_PK, SELLER2_PK, keccak256("w2"), 1e6);
+        // $8 raw in total, but 10 points: enough to activate.
+        _spend(smallPk, SELLER2_PK, keccak256("m2"), 4e6);
+        _warpEpoch(8);
+
+        assertEq(referrals.qualifyingPoints(buyer, 5), 500e6);
+        assertEq(referrals.qualifyingPoints(buyer, 6), 0);
+        assertEq(referrals.qualifyingPoints(small, 5), 6e6);
+        assertEq(referrals.qualifyingPoints(small, 6), 4e6);
+    }
+
+    /// @notice P1-2 regression on the real seller registry. After epoch 5 is
+    ///         claimed, seller 2 transfers its ERC-8004 agent (where the buyer
+    ///         spent $500 in epoch 5) to the referrer, who registers it. The
+    ///         referrer's live agent is now that agent, but finalized epochs
+    ///         keep their points: epoch 6 still pays nothing past the $500
+    ///         cap, and the operator's unclaimed epoch 5 half is unchanged.
+    function test_agentTransferToReferrerCannotRewriteFinalizedEpochs() public {
+        _warpEpoch(5);
+        _fund(buyer, 700e6);
+        _bindPre(BUYER_PK);
+        _setOperator(BUYER_PK, operator);
+
+        _spend(BUYER_PK, SELLER2_PK, keccak256("a1"), 250e6);
+        _spend(BUYER_PK, SELLER2_PK, keccak256("a2"), 250e6);
+        assertEq(accounting.buyerPointsByEpoch(5, buyer), 500e6);
+        _warpEpoch(6);
+        _spend(BUYER_PK, SELLER1_PK, keccak256("b1"), 100e6);
+        _warpEpoch(7);
+        _spend(BUYER_PK, SELLER1_PK, keccak256("b2"), 1e6);
+        _warpEpoch(9);
+
+        assertEq(referrals.qualifyingPoints(buyer, 5), 500e6);
+        assertEq(referrals.qualifyingPoints(buyer, 6), 0);
+        assertEq(referrals.qualifyingPoints(buyer, 7), 0);
+        uint256 half5 = referrals.pendingRefereeReward(buyer, 5);
+        assertGt(half5, 0);
+
+        vm.prank(referrer);
+        (uint256 referrerClaimed5,) = referrals.claimReferrerRewards(5, _one(buyer));
+        assertEq(referrerClaimed5, half5);
+
+        // Agent 2 moves to the referrer, who registers it.
+        vm.prank(seller2);
+        identity.transferAgent(agent2, referrer);
+        vm.prank(referrer);
+        sellerRegistry.registerSeller(agent2);
+        assertEq(sellerRegistry.getAgentId(referrer), agent2);
+        assertEq(pools.agentIdForSeller(referrer), agent2);
+        assertEq(sellerRegistry.getAgentId(seller2), 0);
+
+        assertEq(referrals.qualifyingPoints(buyer, 5), 500e6);
+        assertEq(referrals.qualifyingPoints(buyer, 6), 0);
+        assertEq(referrals.qualifyingPoints(buyer, 7), 0);
+        assertEq(referrals.pendingRefereeReward(buyer, 5), half5);
+
+        vm.prank(operator);
+        assertEq(referrals.claimRefereeRewards(buyer, 5), half5);
+        vm.prank(referrer);
+        vm.expectRevert(IAntseedReferrals.NothingToClaim.selector);
+        referrals.claimReferrerRewards(6, _one(buyer));
+        vm.prank(operator);
+        vm.expectRevert(IAntseedReferrals.NothingToClaim.selector);
+        referrals.claimRefereeRewards(buyer, 6);
+        assertEq(token.balanceOf(referrer), half5);
+        assertEq(token.balanceOf(operator), half5);
+    }
+
+    function test_endToEnd_bindByOperator() public {
+        _warpEpoch(5);
+        _fund(buyer, 40e6);
+        _setOperator(BUYER_PK, operator);
+
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes memory sig = _buyerBindSig(BUYER_PK, deadline);
+        // Only the buyer's operator may submit.
+        vm.prank(relayer);
+        vm.expectRevert(IAntseedReferralRegistry.NotAuthorized.selector);
+        referralRegistry.bindByOperator(buyer, referrer, deadline, TERMS, sig);
+        vm.prank(operator);
+        referralRegistry.bindByOperator(buyer, referrer, deadline, TERMS, sig);
+        assertEq(referralRegistry.boundOperator(buyer), operator);
+
+        _spend(BUYER_PK, SELLER2_PK, keccak256("s1"), 6e6);
+        _warpEpoch(6);
+        _spend(BUYER_PK, SELLER1_PK, keccak256("s2"), 4e6);
+        _warpEpoch(8);
+
+        uint256 half = referrals.pendingRefereeReward(buyer, 5);
+        assertGt(half, 0);
+        vm.prank(operator);
+        assertEq(referrals.claimRefereeRewards(buyer, 5), half);
+        vm.prank(referrer);
+        (uint256 claimed,) = referrals.claimReferrerRewards(5, _one(buyer));
+        assertEq(claimed, half);
+        assertEq(token.balanceOf(buyer), 0);
+    }
+
+    /// @notice A Safe or Coinbase Smart Wallet operator signs BindOperator
+    ///         through ERC-1271, and is then paid as the buyer's operator.
+    function test_endToEnd_bindWithSignaturesErc1271Operator() public {
+        _warpEpoch(5);
+        _fund(buyer, 40e6);
+        MockERC1271Wallet wallet = new MockERC1271Wallet(vm.addr(WALLET_OWNER_PK));
+        _setOperator(BUYER_PK, address(wallet));
+
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes memory buyerSig = _buyerBindSig(BUYER_PK, deadline);
+        bytes32 opStruct =
+            keccak256(abi.encode(BIND_OPERATOR_TYPEHASH, buyer, address(wallet), referrer, 0, deadline, TERMS));
+
+        bytes memory badSig = _sign(0xBAD, referralRegistry.domainSeparator(), opStruct);
+        vm.expectRevert(IAntseedReferralRegistry.InvalidSignature.selector);
+        referralRegistry.bindWithSignatures(buyer, referrer, deadline, TERMS, buyerSig, badSig);
+
+        bytes memory walletSig = _sign(WALLET_OWNER_PK, referralRegistry.domainSeparator(), opStruct);
+        vm.prank(relayer);
+        referralRegistry.bindWithSignatures(buyer, referrer, deadline, TERMS, buyerSig, walletSig);
+        assertEq(referralRegistry.boundOperator(buyer), address(wallet));
+        assertEq(referralRegistry.operatorNonces(address(wallet)), 1);
+
+        _spend(BUYER_PK, SELLER2_PK, keccak256("s1"), 6e6);
+        _warpEpoch(6);
+        _spend(BUYER_PK, SELLER1_PK, keccak256("s2"), 4e6);
+        _warpEpoch(8);
+
+        uint256 half = referrals.pendingRefereeReward(buyer, 5);
+        assertGt(half, 0);
+        vm.prank(address(wallet));
+        assertEq(referrals.claimRefereeRewards(buyer, 5), half);
+        assertEq(token.balanceOf(address(wallet)), half);
+        assertEq(token.balanceOf(buyer), 0);
+
+        // Staking mints a position NFT to the operator, so a wallet without
+        // IERC721Receiver must claim instead.
+        vm.prank(address(wallet));
+        vm.expectRevert(abi.encodeWithSelector(IERC721Errors.ERC721InvalidReceiver.selector, address(wallet)));
+        referrals.stakeRefereeRewards(buyer, 6, agent1, 4);
+    }
+
+    function test_endToEnd_buyerAfterFirstChannelCannotBind() public {
+        _warpEpoch(5);
+        _fund(buyer, 40e6);
+        _spend(BUYER_PK, SELLER1_PK, keccak256("s1"), 6e6);
+
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes memory bindSig = _buyerBindSig(BUYER_PK, deadline);
+        vm.expectRevert(IAntseedReferralRegistry.BuyerAlreadyActive.selector);
+        referralRegistry.bindPreOperator(buyer, referrer, deadline, TERMS, bindSig);
+    }
+
+    function test_endToEnd_selfReferralFoundAtClaimPersists() public {
+        _warpEpoch(5);
+        _fund(buyer, 40e6);
+        _bindPre(BUYER_PK);
+        _spend(BUYER_PK, SELLER1_PK, keccak256("s1"), 6e6);
+        _warpEpoch(6);
+        _spend(BUYER_PK, SELLER2_PK, keccak256("s2"), 7e6);
+
+        // The buyer later names the referrer as its operator.
+        _setOperator(BUYER_PK, referrer);
+
+        _warpEpoch(8);
+        vm.prank(referrer);
+        (uint256 claimed, uint256 reserved) = referrals.claimReferrerRewards(5, _one(buyer));
+        assertEq(claimed + reserved, 0);
+        assertTrue(referralRegistry.isDisqualified(buyer));
+
+        vm.prank(referrer);
+        vm.expectRevert(IAntseedReferrals.NothingToClaim.selector);
+        referrals.claimRefereeRewards(buyer, 6);
+        assertEq(token.balanceOf(referrer), 0);
+    }
+}
