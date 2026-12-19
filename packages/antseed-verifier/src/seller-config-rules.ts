@@ -35,6 +35,13 @@ export interface AttestedSellerConfig {
   bodyInjectOmitted?: boolean
 }
 
+/** Verified seller-config output carried from platform checkers into `recordSellerNode`. */
+export interface CheckedSellerConfig {
+  upstreams: SellerUpstream[]
+  configJson: string
+  bodyInject?: string
+}
+
 /**
  * The provider plugins a TEE seller may use (tee-provider-plugins.json, which also decides the
  * image's plugins): each one's default upstream, and whether the config's baseUrl (and

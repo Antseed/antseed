@@ -644,7 +644,8 @@ test('x-antseed-require-tee re-verifies via real TeeVerification cache on reconn
   assert.equal(first.status, 200)
   assert.equal(h.dispatched[0]?.channelBinding, 'c'.repeat(64))
   assert.equal(runs, 1)
-  assert.deepEqual((h.proxy as any)._teeVerification.snapshot([tee]).evidence[0]?.sellerConfig, sellerConfig)
+  assert.equal('sellerConfig' in (h.proxy as any)._teeVerification.snapshot([tee]).evidence[0]!, false)
+  assert.deepEqual((h.proxy as any)._teeVerification.snapshot([tee], { peerId: tee.peerId }).evidence[0]?.sellerConfig, sellerConfig)
 
   // Reconnect changes binding -> real TeeVerification forces a re-check and binds the new hash.
   h.binding.current = 'd'.repeat(64)
@@ -661,7 +662,7 @@ test('x-antseed-require-tee re-verifies via real TeeVerification cache on reconn
   assert.match(await failed.text(), /unapproved reconnect build/)
   assert.equal(h.dispatched.length, 2)
   assert.equal(runs, 3)
-  const revoked = (h.proxy as any)._teeVerification.snapshot([tee]).evidence[0]!
+  const revoked = (h.proxy as any)._teeVerification.snapshot([tee], { peerId: tee.peerId }).evidence[0]!
   assert.equal(revoked.sellerNodeVerified, false)
   assert.equal('sellerConfig' in revoked, false)
 })

@@ -1925,7 +1925,7 @@ export class BuyerProxy {
    * browser-origin requests carrying a truthy header fail closed unless an
    * authenticated gateway policy already enforces TEE.
    */
-  private _takeRequestPolicy(headers: Record<string, string>, req?: IncomingMessage): RequestPolicyResult {
+  private _takeRequestPolicy(headers: Record<string, string>, req: IncomingMessage): RequestPolicyResult {
     const hasAuth = headers[GATEWAY_CONTROL_HEADER] !== undefined
     const encoded = headers[ROUTING_POLICY_HEADER]
     const rawRequireTee = headers[ANTSEED_REQUIRE_TEE_HEADER]
@@ -1935,8 +1935,7 @@ export class BuyerProxy {
     delete headers[ANTSEED_REQUIRE_TEE_HEADER]
     if (hasAuth && !authenticated) return { kind: 'auth_invalid' }
 
-    let policy: RoutingPolicy | null = null
-    let fromGateway = false
+    let gatewayPolicy: RoutingPolicy | null = null
     if (encoded !== undefined) {
       if (!authenticated) {
         if (!this._loggedUnauthenticatedPolicy) {
@@ -1949,21 +1948,17 @@ export class BuyerProxy {
         // A policy that changes nothing routes exactly like no policy (as on a
         // buyer without a gateway), down to the error messages.
         const meaningful = meaningfulPolicy(decoded)
-        if (Object.keys(meaningful).length > 0) {
-          policy = meaningful
-          fromGateway = true
-        }
+        gatewayPolicy = Object.keys(meaningful).length > 0 ? meaningful : null
       }
     }
 
+    const fromGateway = gatewayPolicy !== null
+    let policy = gatewayPolicy
     const requestedTee = requestedPolicy(rawRequireTee)
     if (requestedTee) {
-      const directLoopback = req !== undefined
-        && req.headers.origin === undefined
-        && isLoopbackAddress(req.socket?.remoteAddress)
-      if (directLoopback) {
-        policy = narrowPolicy(policy ?? {}, requestedTee)
-      } else if (policy?.requireTee !== true) {
+      if (req.headers.origin === undefined && isLoopbackAddress(req.socket?.remoteAddress)) {
+        policy = narrowPolicy(gatewayPolicy ?? {}, requestedTee)
+      } else if (gatewayPolicy?.requireTee !== true) {
         return { kind: 'require_tee_forbidden' }
       }
     }
@@ -3746,9 +3741,10 @@ export class BuyerProxy {
   ): Promise<void> {
     if (path.startsWith('/_antseed/verification')) {
       await this._teeControl.handle(req, res, method, path,
-        () => this._teeVerification.snapshot(this._cachedPeers),
+        (options) => this._teeVerification.snapshot(this._cachedPeers, options),
         async (peerId) => {
-          const peer = this._cachedPeers.find((candidate) => candidate.peerId === peerId)
+          const wanted = normalizePolicyPeerId(peerId)
+          const peer = this._cachedPeers.find((candidate) => normalizePolicyPeerId(candidate.peerId) === wanted)
           if (!peer || !parseVerifierCapabilities(peer.capabilities).supported.includes(TEE_VERIFIER_ID)) {
             throw new Error('Seller is unknown or does not advertise TEE support')
           }

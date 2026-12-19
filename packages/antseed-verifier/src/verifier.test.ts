@@ -1,6 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomBytes } from 'node:crypto'
-import { readFileSync } from 'node:fs'
 import type { SellerRequest, SellerResponse, VerifyContext } from './antseed-node-types.js'
 import { runVerify } from './verifier.js'
 import {
@@ -17,9 +16,13 @@ import { encodeConfidentialSpaceEvidence, encodeTeeTdxEvidence, type TdMeasureme
 import { CS_AUDIENCE, CS_ISSUER, CS_SECRETS_ENV, CS_SELLER_CONFIG_ENV, confidentialSpaceNonce, type VerifyConfidentialSpaceTokenFn } from './confidential-space.js'
 import { evmAddressFromPrivateKey, signerFromPrivateKey } from './caps/seller-bound.js'
 import { PROVIDER_CLAIMS_CAP_ID, claimsReportData } from './caps/provider-claims.js'
-import { MAX_ATTESTED_BODY_INJECT_LENGTH, MAX_ATTESTED_CONFIG_JSON_LENGTH } from './seller-config-rules.js'
+import { MAX_ATTESTED_BODY_INJECT_LENGTH, MAX_ATTESTED_CONFIG_JSON_LENGTH } from './index.js'
 import { TEST_IMAGE, appCompose, bootEvents, referenceCompose, testBuilds, withSellerConfigContent } from './dstack-build.fixture.js'
-import { parseAttestedSellerConfig } from '../../node/src/verification/tee-status.js'
+import {
+  MAX_ATTESTED_BODY_INJECT_LENGTH as NODE_MAX_ATTESTED_BODY_INJECT_LENGTH,
+  MAX_ATTESTED_CONFIG_JSON_LENGTH as NODE_MAX_ATTESTED_CONFIG_JSON_LENGTH,
+  parseAttestedSellerConfig,
+} from '../../node/src/verification/tee-status.js'
 
 // A seller key pair. seller-bound signatures must recover to this peer id.
 const PRIV = '03'.repeat(32)
@@ -260,6 +263,7 @@ describe('runVerify — required caps gate ok (all return ok:false, never throw)
     expect(findClaim(r, NODE)?.detail).toMatch(/TCB status not acceptable/)
     // seller-bound is independent of the quote TCB, so it still passes.
     expect(findClaim(r, BOUND)?.ok).toBe(true)
+    expect(r.metadata).toBeUndefined()
   })
 
   it('fails overall when seller-bound is signed by the wrong key', async () => {
@@ -292,6 +296,7 @@ describe('runVerify — required caps gate ok (all return ok:false, never throw)
     // Non-required caps are fine. The overall verdict still fails on the missing required node cap.
     expect(findClaim(r, PROVIDER)?.ok).toBe(true)
     expect(findClaim(r, BOUND)?.ok).toBe(true)
+    expect(r.metadata).toBeUndefined()
   })
 
   it('fails when DCAP verification throws', async () => {
@@ -549,26 +554,8 @@ describe('runVerify — attested sellerConfig metadata', () => {
     expect(overLimitRes.metadata).toBeUndefined()
   })
 
-  it('omits metadata whenever seller-node-tee-genuine fails', async () => {
-    // 1. Unacceptable TCB
-    const outOfDate: VerifyQuoteFn = async () => ({ status: 'OutOfDate', td: td() })
-    const { ctx: tcbCtx } = makeCtx(async (nonce) => ok200(await nodeEvidence(nonce)))
-    const tcbRes = await runVerify(tcbCtx, outOfDate)
-    expect(tcbRes.ok).toBe(false)
-    expect(findClaim(tcbRes, NODE)?.ok).toBe(false)
-    expect(tcbRes.metadata).toBeUndefined()
-
-    // 2. Missing seller-node evidence
-    const { ctx: missingCtx } = makeCtx(async (nonce) => {
-      const bundle = { 'seller-provider-tee-genuine': encodeTeeTdxEvidence(randomBytes(64)) }
-      return ok200(encodeAttestResponse({ ...bundle, 'seller-bound': await signBundle(nonce, bundle) }))
-    })
-    const missingRes = await runVerify(missingCtx, okVerify)
-    expect(missingRes.ok).toBe(false)
-    expect(findClaim(missingRes, NODE)?.ok).toBe(false)
-    expect(missingRes.metadata).toBeUndefined()
-
-    // 3. Confidential Space token verification failure
+  it('omits metadata on Confidential Space token failure and unapproved dstack app compose', async () => {
+    // Confidential Space token verification failure
     const failingToken: VerifyConfidentialSpaceTokenFn = async () => { throw new Error('invalid signature') }
     const { ctx: csFailCtx } = makeCtx(async (nonce) => {
       const bundle = { 'seller-node-tee-genuine': encodeConfidentialSpaceEvidence('bad-token') }
@@ -579,7 +566,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
     expect(findClaim(csFailRes, NODE)?.ok).toBe(false)
     expect(csFailRes.metadata).toBeUndefined()
 
-    // 4. Unapproved dstack app compose
+    // Unapproved dstack app compose
     const badApp = appCompose(referenceCompose(), { pre_launch_script: 'echo bad' })
     const badBoot = bootEvents(badApp)
     const badAppVerify: VerifyQuoteFn = async (quote) => ({
@@ -601,22 +588,8 @@ describe('runVerify — attested sellerConfig metadata', () => {
     expect(badAppRes.metadata).toBeUndefined()
   })
 
-  it('keeps attested config cap constants identical to packages/node/src/verification/tee-status.ts', () => {
-    const extractIntConst = (source: string, name: string): number => {
-      const match = new RegExp(`(?:^|\\n)(?:export\\s+)?const ${name}\\s*=\\s*([\\d_]+)[;\\r\\n]`).exec(source)
-      if (!match) throw new Error(`Could not find integer constant ${name}`)
-      return Number(match[1]!.replaceAll('_', ''))
-    }
-    const verifierSource = readFileSync(new URL('./seller-config-rules.ts', import.meta.url), 'utf8')
-    const nodeTeeStatusSource = readFileSync(new URL('../../node/src/verification/tee-status.ts', import.meta.url), 'utf8')
-    for (const [name, expected] of [
-      ['MAX_ATTESTED_CONFIG_JSON_LENGTH', MAX_ATTESTED_CONFIG_JSON_LENGTH],
-      ['MAX_ATTESTED_BODY_INJECT_LENGTH', MAX_ATTESTED_BODY_INJECT_LENGTH],
-    ] as const) {
-      const verifierValue = extractIntConst(verifierSource, name)
-      const nodeValue = extractIntConst(nodeTeeStatusSource, name)
-      expect(verifierValue).toBe(expected)
-      expect(nodeValue).toBe(verifierValue)
-    }
+  it('keeps exported attested config cap constants identical to packages/node/src/verification/tee-status.ts', () => {
+    expect(MAX_ATTESTED_CONFIG_JSON_LENGTH).toBe(NODE_MAX_ATTESTED_CONFIG_JSON_LENGTH)
+    expect(MAX_ATTESTED_BODY_INJECT_LENGTH).toBe(NODE_MAX_ATTESTED_BODY_INJECT_LENGTH)
   })
 })

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import type { JWTPayload, JWTVerifyGetKey } from 'jose'
 import type { ApprovedSellerImage } from './approved-seller-images.js'
 import { isTcbAcceptable } from './tcb-policy.js'
-import { BODY_INJECT_ENV, RuleError, check, checkHiddenSecrets, checkSellerConfig, isLiteralEnvName, isObj, parseJson, type SellerUpstream } from './seller-config-rules.js'
+import { BODY_INJECT_ENV, RuleError, check, checkHiddenSecrets, checkSellerConfig, isLiteralEnvName, isObj, parseJson, type CheckedSellerConfig } from './seller-config-rules.js'
 
 /**
  * Google Confidential Space runs one container on a TDX VM under a Google-built OS with no
@@ -58,11 +58,8 @@ export function confidentialSpaceNonce(reportData: Uint8Array): string {
   return createHash('sha256').update(reportData).digest('hex')
 }
 
-export interface CheckedConfidentialSpace {
+export interface CheckedConfidentialSpace extends CheckedSellerConfig {
   image: ApprovedSellerImage
-  upstreams: SellerUpstream[]
-  configJson: string
-  bodyInject?: string
 }
 
 /** Check a verified token's claims for this round's nonce. Returns the image and upstreams, or why it fails. */

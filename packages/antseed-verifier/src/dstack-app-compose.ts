@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { ApprovedSellerImage } from './approved-seller-images.js'
-import { BODY_INJECT_ENV, check, checkHiddenSecrets, checkSellerConfig, isLiteralEnvName, isObj, isSecretEnvName, parseJson, RuleError, type SellerUpstream } from './seller-config-rules.js'
+import { BODY_INJECT_ENV, check, checkHiddenSecrets, checkSellerConfig, isLiteralEnvName, isObj, isSecretEnvName, parseJson, RuleError, type CheckedSellerConfig } from './seller-config-rules.js'
 
 export type { SellerUpstream } from './seller-config-rules.js'
 
@@ -33,11 +33,8 @@ export type { SellerUpstream } from './seller-config-rules.js'
  *   - seller config: the rules in seller-config-rules.ts.
  */
 
-export interface CheckedAppCompose {
+export interface CheckedAppCompose extends CheckedSellerConfig {
   image: ApprovedSellerImage
-  upstreams: SellerUpstream[]
-  configJson: string
-  bodyInject?: string
 }
 
 const APP_COMPOSE_KEYS = new Set([

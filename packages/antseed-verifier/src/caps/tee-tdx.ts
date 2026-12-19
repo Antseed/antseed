@@ -23,7 +23,7 @@ import {
   MAX_ATTESTED_BODY_INJECT_LENGTH,
   MAX_ATTESTED_CONFIG_JSON_LENGTH,
   type AttestedSellerConfig,
-  type SellerUpstream,
+  type CheckedSellerConfig,
 } from '../seller-config-rules.js'
 import { composeImageDigest, imageBuildRecord, tokenImageDigest, verifyImageBuild } from '../image-provenance.js'
 
@@ -386,7 +386,7 @@ function approvedBuild(
 function recordSellerNode(
   input: CapabilityVerifyInput,
   platform: AttestedSellerConfig['platform'],
-  checked: { upstreams: SellerUpstream[]; configJson: string; bodyInject?: string },
+  checked: CheckedSellerConfig,
 ): string[] {
   const upstreams = [...new Set(checked.upstreams.map((u) => u.origin))].sort()
   if (input.round) {

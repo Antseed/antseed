@@ -126,26 +126,18 @@ export function parseAttestedSellerConfig(raw: unknown): AttestedSellerConfig | 
     }
 
     const rawBodyInject = raw['bodyInject']
-    let bodyInject: string | undefined
-    let bodyInjectOmitted = false
     if (rawBodyInject !== undefined) {
       if (typeof rawBodyInject !== 'string' || rawBodyInject.length === 0) return undefined
       if (rawBodyInjectOmitted === true) return undefined
       if (rawBodyInject.length > MAX_ATTESTED_BODY_INJECT_LENGTH) {
-        bodyInjectOmitted = true
-      } else {
-        bodyInject = rawBodyInject
+        return { platform, configJson, bodyInjectOmitted: true }
       }
-    } else if (rawBodyInjectOmitted === true) {
-      bodyInjectOmitted = true
+      return { platform, configJson, bodyInject: rawBodyInject }
     }
-
-    return {
-      platform,
-      configJson,
-      ...(bodyInject !== undefined ? { bodyInject } : {}),
-      ...(bodyInjectOmitted ? { bodyInjectOmitted: true } : {}),
+    if (rawBodyInjectOmitted === true) {
+      return { platform, configJson, bodyInjectOmitted: true }
     }
+    return { platform, configJson }
   } catch {
     return undefined
   }
