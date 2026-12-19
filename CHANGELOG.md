@@ -9,6 +9,9 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Changed
 
 - Website: the October funding post opens with a dated update line that gives the $5.7M total from the December announcement and links to it, so readers and search answers quoting the older post see the current total.
+### Fixed
+
+- Website: on a phone, the homepage hero again offers the Telegram guide into Antseed Desktop ("Get Antseed Desktop →"); computers keep the prompt for a coding agent.
 
 ## 2026-12-17 — CLI 0.1.283, Node 0.2.206
 
@@ -86,6 +89,8 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Website: the March 2026 blog post on private AI infrastructure no longer calls Antseed censorship-resistant, a claim Antseed does not make.
 - Website: the /coding hero and FAQ and the /agents lead and description say the best available price, replacing price superlatives the rules ban.
+- Website: the homepage hero's main action is a prompt to copy into a coding agent, which sets Antseed up with the `join-buyer` skill; the Antseed Desktop section below now links to every build ("All versions").
+- Skills: the `join-buyer` setup skill (antseed.com/skill.md) shows a free answer before anything else, then what the network offers, hands over the base URL and key and sets up the user's tools; the console comes in only for funding, after which the agent asks whether cost, quality or speed matters most and sets routing to match.
 
 ### Fixed
 
