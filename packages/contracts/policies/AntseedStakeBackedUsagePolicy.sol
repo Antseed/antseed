@@ -26,10 +26,11 @@ import { IAntseedUsageAccounting } from "../interfaces/IAntseedUsageAccounting.s
 ///           this pool-wide lower bound: stake at max lock counts in full, shorter locks count
 ///           less, and stake with `COMMITMENT_EPOCHS` or fewer epochs left counts nothing and
 ///           lowers the figure.
-///         - It is read for the current epoch only, so it needs no loop. Stake and moves take
-///           effect from the next epoch, so stake that has not activated, or a position moving in,
-///           counts in no pool's figure until it is active there, and a position counts in one
-///           pool per epoch at most.
+///         - It is read for the current epoch only, so it needs no loop. New stake and moves take
+///           effect from a later epoch (the seller pools' activation delay, or the next epoch for
+///           a move), so stake that has not activated, or a position moving in, counts in no
+///           pool's figure until it is active there, and a position counts in one pool per epoch
+///           at most.
 ///         - Buyer points never exceed the seller points of the same settlement up to the cap, so
 ///           the buyer points booked with a pool stay within its cap plus the share above it.
 ///         - The rate is the same per committed ANTS in every pool, so splitting stake with the
@@ -110,17 +111,16 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         // A buyer earns on at most the settlement's seller points, in full up to the cap.
         uint256 eligibleBuyerPoints = Math.min(buyerPoints, sellerPoints);
         uint256 cappedSellerPoints = Math.min(sellerPoints, Math.saturatingSub(cap, used));
-        uint256 buyerPointsUnderCap = Math.min(eligibleBuyerPoints, cappedSellerPoints);
-        uint256 buyerPointsAboveCap = eligibleBuyerPoints - buyerPointsUnderCap;
-        uint256 keptAboveCap;
-        if (buyerPointsAboveCap != 0) keptAboveCap = Math.mulDiv(buyerPointsAboveCap, buyerBpsAboveCap, BPS);
-        return (cappedSellerPoints, buyerPointsUnderCap + keptAboveCap);
+        if (eligibleBuyerPoints <= cappedSellerPoints) return (cappedSellerPoints, eligibleBuyerPoints);
+        uint256 keptAboveCap = Math.mulDiv(eligibleBuyerPoints - cappedSellerPoints, buyerBpsAboveCap, BPS);
+        return (cappedSellerPoints, cappedSellerPoints + keptAboveCap);
     }
 
-    /// @notice A seller pool's points cap for the current epoch and the seller points it has
-    ///         booked in it, as the accounting records them. Before the first rewarded epoch,
-    ///         usage is booked under that epoch, and the booked figure is read there. The earlier
-    ///         modifiers' factor is read for a settlement with no channel or buyer. While the
+    /// @notice A quote of a seller pool's points cap for the current epoch, and the seller points
+    ///         it has booked in it as the accounting records them. Before the first rewarded epoch,
+    ///         usage is booked under that epoch, and the booked figure is read there. The quote
+    ///         reads the earlier modifiers' factor for a settlement with no channel or buyer; the
+    ///         cap enforced on a settlement uses that settlement's channel and buyer. While the
     ///         policy is off, or not the last modifier, it returns `(type(uint256).max, 0)`
     ///         without reading the ledger.
     function pointsCap(address seller) external view returns (uint256 cap, uint256 used) {
@@ -152,7 +152,9 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
     ///      the first modifier as both seller and buyer points, and each later one receives the
     ///      previous seller output as both, with this settlement's channel, buyer and seller. A
     ///      modifier that reverts on these amounts counts as a factor of one, so it cannot void the
-    ///      settlement. With no points policy installed, this policy counts as last with a factor
+    ///      settlement. The earlier modifiers must scale points in proportion, as the verification
+    ///      and wash-trading policies do: one that adds or removes a fixed amount is read as the
+    ///      factor it applies to `FACTOR_UNIT`. With no points policy installed, this policy counts as last with a factor
     ///      of one.
     function _earlierFactor(bytes32 channelId, address buyer, address seller)
         private

@@ -111,16 +111,25 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     /// Returns the seller points booked and checks that the buyer's totals moved by the same
     /// amount.
     function _usePoints(address seller, uint256 agentId, uint256 usd) internal returns (uint256 booked) {
+        uint256 buyerBooked;
+        (booked, buyerBooked) = _record(seller, agentId, usd);
+        assertEq(buyerBooked, booked, "buyer points with the pool");
+    }
+
+    /// Settle `usd` of usage; returns the seller points booked with the pool and the buyer points
+    /// booked with it, after checking the buyer's totals moved with the pool's.
+    function _record(address seller, uint256 agentId, uint256 usd)
+        internal
+        returns (uint256 sellerBooked, uint256 buyerBooked)
+    {
         uint256 e = currentEpoch();
         uint256 before = accounting.agentPoolPointsByEpoch(e, agentId);
         uint256 withPool = accounting.buyerAgentUsageTotal(buyer, agentId).points;
         uint256 inTotal = accounting.buyerUsageTotal(buyer).points;
         accounting.accruePoints(bytes32(0), buyer, seller, usd * USD);
-        booked = accounting.agentPoolPointsByEpoch(e, agentId) - before;
-        assertEq(
-            accounting.buyerAgentUsageTotal(buyer, agentId).points - withPool, booked, "buyer points with the pool"
-        );
-        assertEq(accounting.buyerUsageTotal(buyer).points - inTotal, booked, "buyer points in total");
+        sellerBooked = accounting.agentPoolPointsByEpoch(e, agentId) - before;
+        buyerBooked = accounting.buyerAgentUsageTotal(buyer, agentId).points - withPool;
+        assertEq(accounting.buyerUsageTotal(buyer).points - inTotal, buyerBooked, "buyer points in total");
     }
 
     /// Put `modifier_` in the chain just before the cap, which stays last.
@@ -255,12 +264,13 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     // ═════════════════════════════════════════════════════════════════
     function test_aboveTheCapBuyersKeepTheirShareAndTheSellerNothing() public {
         policy.setBuyerBpsAboveCap(1_000); // 10%
-        uint256 e = currentEpoch();
-        accounting.accruePoints(bytes32(0), buyer, steadyA, 50_000 * USD);
-        accounting.accruePoints(bytes32(0), buyer, steadyA, 10_000 * USD);
         // The seller side stops at the $40,000 cap; the buyer also gets 10% of the $20,000 above.
-        assertEq(accounting.agentPoolPointsByEpoch(e, agentA), 40_000 * USD);
-        assertEq(accounting.buyerAgentUsageTotal(buyer, agentA).points, 42_000 * USD);
+        (uint256 sellerBooked, uint256 buyerBooked) = _record(steadyA, agentA, 50_000);
+        assertEq(sellerBooked, 40_000 * USD);
+        assertEq(buyerBooked, 41_000 * USD);
+        (sellerBooked, buyerBooked) = _record(steadyA, agentA, 10_000);
+        assertEq(sellerBooked, 0);
+        assertEq(buyerBooked, 1_000 * USD);
         // The cap still resets each epoch.
         _next();
         assertEq(_use(steadyA, agentA, 10_000), 10_000);
@@ -360,7 +370,8 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         policies.registerPolicy(bonus);
         assertEq(_usePoints(steadyA, agentA, 100_000), 120_000 * USD);
 
-        // Moving the cap back to the end restores it, on the points booked so far.
+        // Moving the cap back to the end restores it; in the next epoch it caps again, with the
+        // earlier bonus now counted in the cap.
         policies.removePolicy(address(policy));
         policies.registerPolicy(address(policy));
         _next();
