@@ -2,9 +2,6 @@
 pragma solidity ^0.8.24;
 
 import { IAntseedAuditorRegistry } from "../../interfaces/IAntseedAuditorRegistry.sol";
-import { IAntseedSellerPools } from "../../interfaces/IAntseedSellerPools.sol";
-import { IAntseedVerificationRewards } from "../../interfaces/IAntseedVerificationRewards.sol";
-import { IERC8004Registry } from "../../interfaces/IERC8004Registry.sol";
 import { IVerificationModule, VerificationEffects } from "../../interfaces/IVerificationModule.sol";
 import { AntseedVerificationModuleBase } from "../base/AntseedVerificationModuleBase.sol";
 import { VerificationLib } from "../lib/VerificationLib.sol";
@@ -152,11 +149,6 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         uint256 bestReports;
     }
 
-    IAntseedVerificationRewards public immutable rewards;
-    IAntseedSellerPools public immutable sellerPools;
-    IERC8004Registry public immutable identityRegistry;
-    uint32 public immutable requiredRole;
-
     // ── report & check configuration (packed into one slot) ──
     uint8 public requiredCleanReports = 1;
     uint8 public requiredUndeterminedReports = 1;
@@ -172,13 +164,6 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     uint64 public configRound;
 
     uint16[16] private _checkPenaltyBps;
-
-    // ── credits (mirrors AntseedKbfAuditsV2) ──
-    uint32 public maxCreditsPerModelPerEpoch = 1;
-    uint32 public creditsPerAudit = 1;
-    mapping(bytes32 modelHash => uint32 credits) public modelCreditsPerAudit;
-    mapping(uint256 epoch => mapping(address reporter => mapping(bytes32 modelHash => uint256 audits))) public
-        creditedAudits;
 
     // ── rounds & verdicts ──
     mapping(bytes32 reportKey => Round round) private _rounds;
@@ -196,10 +181,6 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         uint8 validityEpochs
     );
     event CheckConfigSet(uint8 indexed checkBit, CheckConfig config, uint64 configRound);
-    event MaxCreditsPerModelPerEpochSet(uint32 maxCredits);
-    event CreditsPerAuditSet(uint32 credits);
-    /// @param credits Credits an audit of `modelHash` earns; 0 means it earns `creditsPerAudit`.
-    event ModelCreditsPerAuditSet(bytes32 indexed modelHash, uint32 credits);
     event BillingModelAudited(
         bytes32 indexed modelHash,
         address indexed auditor,
@@ -244,32 +225,18 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     event BillingServiceCleared(
         uint256 indexed agentId, bytes32 indexed serviceHash, uint256 epoch, uint256 roundNonce
     );
-    event AuditCredited(
-        uint256 indexed epoch, address indexed recipient, bytes32 indexed modelHash, uint256 requested, uint256 credited
-    );
-    event UnknownAgentSkipped(uint256 indexed agentId, bytes32 indexed modelHash);
-    event SelfAuditSkipped(uint256 indexed agentId, bytes32 indexed modelHash);
 
-    error NotAuditor();
     error InvalidResults();
     error EpochChanged();
 
     constructor(
         address auditorRegistry_,
-        address verificationRegistry_,
         address rewards_,
         address sellerPools_,
         address identityRegistry_,
         address initialOwner
-    ) AntseedVerificationModuleBase(auditorRegistry_, verificationRegistry_, initialOwner) {
-        if (rewards_.code.length == 0 || sellerPools_.code.length == 0 || identityRegistry_.code.length == 0) {
-            revert InvalidAddress();
-        }
-        _checkGate(rewards_);
-        rewards = IAntseedVerificationRewards(rewards_);
-        sellerPools = IAntseedSellerPools(sellerPools_);
-        identityRegistry = IERC8004Registry(identityRegistry_);
-        requiredRole = IAntseedAuditorRegistry(auditorRegistry_).ROLE_BILLING();
+    ) AntseedVerificationModuleBase(auditorRegistry_, identityRegistry_, rewards_, sellerPools_, initialOwner) {
+        if (rewards_ == address(0)) revert InvalidAddress();
 
         _setCheckBit(BillingCodes.CHECK_INPUT_OVERBILL, CheckConfig({ enabled: true, penaltyBps: 1_000 }));
         _setCheckBit(BillingCodes.CHECK_OUTPUT_OVERBILL, CheckConfig({ enabled: true, penaltyBps: 5_000 }));
@@ -332,28 +299,6 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         }
     }
 
-    /// @notice Default credits per audit when `modelCreditsPerAudit[modelHash]` is 0. Setting 0
-    ///         limits credits to explicitly configured `modelCreditsPerAudit` entries.
-    function setCreditsPerAudit(uint32 credits) external onlyOwner {
-        creditsPerAudit = credits;
-        emit CreditsPerAuditSet(credits);
-    }
-
-    /// @notice Credits an audit of `modelHash` earns; 0 removes the override so it earns
-    ///         `creditsPerAudit` again.
-    function setModelCreditsPerAudit(bytes32 modelHash, uint32 credits) external onlyOwner {
-        if (modelHash == bytes32(0)) revert InvalidValue();
-        modelCreditsPerAudit[modelHash] = credits;
-        emit ModelCreditsPerAuditSet(modelHash, credits);
-    }
-
-    /// @notice Safety limit on credited audits of one model per payout address and epoch.
-    function setMaxCreditsPerModelPerEpoch(uint32 maxCredits) external onlyOwner {
-        if (maxCredits == 0) revert InvalidValue();
-        maxCreditsPerModelPerEpoch = maxCredits;
-        emit MaxCreditsPerModelPerEpochSet(maxCredits);
-    }
-
     /// @notice Remediation for wrong billing verdicts: resets each listed service of `agentId` and
     ///         moves its `reportRound`, so reports made before the clear stop counting.
     function clearBillingServiceStatuses(uint256 agentId, bytes32[] calldata serviceHashes) external onlyOwner {
@@ -383,14 +328,12 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     ) external {
         uint256 epoch = currentEpoch();
         if (epoch != expectedEpoch) revert EpochChanged();
-        if (!auditorRegistry.canActAt(msg.sender, epoch, requiredRole)) revert NotAuditor();
+        address reporter = _requireAuditor(epoch);
         if (modelHash == bytes32(0) || evidenceHash == bytes32(0)) revert InvalidValue();
         VerificationLib.validateUri(evidenceUri, MAX_EVIDENCE_URI_BYTES);
         uint256 count = serviceResults.length;
         if (count == 0 || count > MAX_RESULTS_PER_AUDIT) revert InvalidResults();
 
-        address reporter = auditorRegistry.payoutOfAt(msg.sender, epoch);
-        if (reporter == address(0)) reporter = msg.sender;
         uint256 nonce = _auditorRoundNonce();
         uint16 enabled = enabledChecks;
         uint16 observe = observeChecks;
@@ -413,7 +356,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
                 revert InvalidResults();
             }
             if (i == 0 || result.agentId != previousAgent) {
-                (skipAgent, stakedAgent) = _checkAgent(result.agentId, epoch, modelHash, reporter);
+                (skipAgent, stakedAgent) = _checkBatchAgent(result.agentId, epoch, modelHash, reporter);
                 if (stakedAgent) anyStaked = true;
                 previousAgent = result.agentId;
             }
@@ -451,11 +394,6 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         if (checkBit >= MAX_CHECKS) revert InvalidValue();
         uint16 mask = uint16(1) << checkBit;
         return CheckConfig({ enabled: enabledChecks & mask != 0, penaltyBps: _checkPenaltyBps[checkBit] });
-    }
-
-    function creditsFor(bytes32 modelHash) public view returns (uint256) {
-        uint32 credits = modelCreditsPerAudit[modelHash];
-        return credits == 0 ? creditsPerAudit : credits;
     }
 
     function reportKey(uint256 epoch, uint256 agentId, bytes32 serviceHash, bytes32 modelHash, uint256 round)
@@ -517,28 +455,15 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //                        INTERNAL: REPORTS & CREDITS
+    //                        INTERNAL: REPORTS
     // ═══════════════════════════════════════════════════════════════════
+
+    function _requiredRole(IAntseedAuditorRegistry registry) internal view override returns (uint32) {
+        return registry.ROLE_BILLING();
+    }
 
     function _round(uint256 agentId, bytes32 serviceHash, uint256 nonce) private view returns (uint256) {
         return _roundNonce[agentId][serviceHash] + configRound + nonce;
-    }
-
-    function _checkAgent(uint256 agentId, uint256 epoch, bytes32 modelHash, address reporter)
-        private
-        returns (bool skip, bool staked)
-    {
-        if (agentId == 0) revert VerificationLib.UnknownAgent();
-        (bool known, address owner) = VerificationLib.agentOwner(identityRegistry, agentId);
-        if (!known) {
-            emit UnknownAgentSkipped(agentId, modelHash);
-            return (true, false);
-        }
-        if (owner == msg.sender || owner == reporter) {
-            emit SelfAuditSkipped(agentId, modelHash);
-            return (true, false);
-        }
-        staked = VerificationLib.poolWeight(sellerPools, agentId, epoch) != 0;
     }
 
     function _report(
@@ -669,19 +594,6 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         ) {
             required = faultReplacementReports;
         }
-    }
-
-    /// @dev A rewards contract that refuses never blocks a verdict.
-    function _creditAudit(uint256 epoch, bytes32 modelHash, address reporter) private {
-        if (creditedAudits[epoch][reporter][modelHash] >= maxCreditsPerModelPerEpoch) return;
-        uint256 requested = creditsFor(modelHash);
-        if (requested == 0) return;
-        uint256 credited;
-        try rewards.credit(epoch, reporter, requested) returns (uint256 granted) {
-            credited = granted;
-        } catch { }
-        if (credited != 0) creditedAudits[epoch][reporter][modelHash] += 1;
-        emit AuditCredited(epoch, reporter, modelHash, requested, credited);
     }
 
     // ═══════════════════════════════════════════════════════════════════

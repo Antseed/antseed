@@ -26,9 +26,7 @@ export const AUDITOR_REGISTRY_ABI = [
   'function revocationNonce() view returns (uint256)',
   'function revocationNonceAt(uint256) view returns (uint256)',
   'function ROLE_BILLING() view returns (uint32)',
-  'function ROLE_FRAUD_PROVER() view returns (uint32)',
   'function ROLE_KBF() view returns (uint32)',
-  'function ROLE_STATE_WITNESS() view returns (uint32)',
   'function ROLE_TEE_ATTESTATION() view returns (uint32)',
   'function roles(address auditor) view returns (uint32 roleMask)',
   'function rolesAt(address auditor, uint256) view returns (uint32)',
@@ -53,10 +51,8 @@ export const AUDITOR_REGISTRY_ABI = [
 /** `AntseedAuditorRegistry.ROLE_*`: the role bits of current and planned audits. */
 export const AUDITOR_ROLE = {
   KBF: 1 << 0,
-  STATE_WITNESS: 1 << 1,
-  FRAUD_PROVER: 1 << 2,
-  TEE_ATTESTATION: 1 << 3,
-  BILLING: 1 << 4,
+  TEE_ATTESTATION: 1 << 1,
+  BILLING: 1 << 2,
 } as const;
 
 export class AuditorRegistryClient extends VerificationContractClient {

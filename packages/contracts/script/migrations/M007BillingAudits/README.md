@@ -6,7 +6,7 @@ of its contracts or settings: it lists one more audit on the shared rewards pool
 | Nonce | Contract | Constructor |
 |---|---|---|
 | N | `AntseedEpochBoundaries` | `(emissionsGate, blockhashStore)` |
-| N+1 | `AntseedBillingAudits` | `(auditorRegistry, verificationRegistry, rewards, sellerPools, identityRegistry, owner)` |
+| N+1 | `AntseedBillingAudits` | `(auditorRegistry, rewards, sellerPools, identityRegistry, owner)` |
 
 - **Epoch boundaries:** the first block of each epoch, which anyone proves from two block headers. A
   billing audit picks its sample with the hash of that block, which nobody knew before the epoch began.

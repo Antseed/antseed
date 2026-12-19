@@ -60,7 +60,6 @@ export const BILLING_AUDITS_ABI = [
   'function setAuditorRegistry(address newRegistry)',
   'function submitBillingAudit(uint256 expectedEpoch, bytes32 modelHash, bytes32 evidenceHash, string evidenceUri, (uint256 agentId, bytes32 serviceHash, uint8 verdict, uint16 faultFlags)[] serviceResults)',
   'function validityEpochs() view returns (uint8)',
-  'function verificationRegistry() view returns (address)',
   'event AuditCredited(uint256 indexed epoch, address indexed recipient, bytes32 indexed modelHash, uint256 requested, uint256 credited)',
   'event AuditorRegistrySet(address indexed auditorRegistry)',
   'event BillingCheckObserved(uint256 indexed epoch, uint256 indexed agentId, bytes32 indexed serviceHash, bytes32 modelHash, uint16 observedFlags)',
@@ -75,7 +74,6 @@ export const BILLING_AUDITS_ABI = [
   'event SelfAuditSkipped(uint256 indexed agentId, bytes32 indexed modelHash)',
   'event ServiceBillingAudited(uint256 indexed agentId, bytes32 indexed serviceHash, address indexed auditor, address reporter, bytes32 modelHash, uint8 verdict, uint16 faultFlags, uint256 round, uint256 reports, uint256 required)',
   'event UnknownAgentSkipped(uint256 indexed agentId, bytes32 indexed modelHash)',
-  'event VerificationRegistrySet(address indexed verificationRegistry)',
   'error EpochChanged()',
   'error GateMismatch()',
   'error InvalidAddress()',
@@ -84,6 +82,7 @@ export const BILLING_AUDITS_ABI = [
   'error InvalidValue()',
   'error NotAuditor()',
   'error OwnableUnauthorizedAccount(address account)',
+  'error RewardsDisabled()',
   'error UnknownAgent()',
 ] as const;
 
@@ -184,7 +183,6 @@ export class BillingAuditsClient extends VerificationContractClient {
   async currentEpoch(): Promise<bigint> { return this.readOne<bigint>('currentEpoch'); }
   async emissionsGate(): Promise<string> { return getAddress(await this.readOne<string>('emissionsGate')); }
   async auditorRegistry(): Promise<string> { return getAddress(await this.readOne<string>('auditorRegistry')); }
-  async verificationRegistry(): Promise<string> { return getAddress(await this.readOne<string>('verificationRegistry')); }
   async rewards(): Promise<string> { return getAddress(await this.readOne<string>('rewards')); }
   async identityRegistry(): Promise<string> { return getAddress(await this.readOne<string>('identityRegistry')); }
   async sellerPools(): Promise<string> { return getAddress(await this.readOne<string>('sellerPools')); }

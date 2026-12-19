@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import { IVerificationModule } from "../../../interfaces/IVerificationModule.sol";
+import { IAntseedAuditorRegistry } from "../../../interfaces/IAntseedAuditorRegistry.sol";
+import { IVerificationModule, VerificationEffects } from "../../../interfaces/IVerificationModule.sol";
 import { AntseedAuditorRegistry } from "../../../verification/AntseedAuditorRegistry.sol";
 import { AntseedVerificationRegistry } from "../../../verification/AntseedVerificationRegistry.sol";
 import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
@@ -11,6 +12,60 @@ import { VerificationLib } from "../../../verification/lib/VerificationLib.sol";
 import { MockERC8004Registry } from "../../mocks/MockERC8004Registry.sol";
 import { MockVerificationEmissionsGate } from "../../mocks/MockVerificationEmissionsGate.sol";
 import { ActivityTestBase } from "./ActivityTestBase.sol";
+
+contract MockCustomRoleAuditorRegistry {
+    address public immutable emissionsGate;
+    uint32 public immutable ROLE_KBF;
+    uint256 public revocationNonce;
+    mapping(address => uint32) public roles;
+
+    constructor(address gate_, uint32 roleKbf_) {
+        emissionsGate = gate_;
+        ROLE_KBF = roleKbf_;
+    }
+
+    function setRoles(address auditor, uint32 mask) external {
+        roles[auditor] = mask;
+    }
+
+    function payoutOfAt(address auditor, uint256) external pure returns (address) {
+        return auditor;
+    }
+
+    function canActAt(address auditor, uint256, uint32 requiredRole_) external view returns (bool) {
+        return requiredRole_ != 0 && (roles[auditor] & requiredRole_) == requiredRole_;
+    }
+}
+
+contract MockNonCreditedModule is AntseedVerificationModuleBase {
+    constructor(
+        address auditorRegistry_,
+        address identityRegistry_,
+        address rewards_,
+        address sellerPools_,
+        address initialOwner
+    ) AntseedVerificationModuleBase(auditorRegistry_, identityRegistry_, rewards_, sellerPools_, initialOwner) { }
+
+    function _requiredRole(IAntseedAuditorRegistry registry_) internal view override returns (uint32) {
+        return registry_.ROLE_TEE_ATTESTATION();
+    }
+
+    function liveEffect(uint256) external pure override returns (Effect memory) {
+        return VerificationEffects.neutral();
+    }
+
+    function tryCredit(uint256 epoch, bytes32 modelHash, address reporter) external {
+        _creditAudit(epoch, modelHash, reporter);
+    }
+
+    function checkAgent(uint256 agentId, uint256 epoch, bytes32 modelHash)
+        external
+        returns (bool skip, bool staked, address reporter)
+    {
+        reporter = _requireAuditor(epoch);
+        (skip, staked) = _checkBatchAgent(agentId, epoch, modelHash, reporter);
+    }
+}
 
 contract AntseedKbfAuditsV2Test is ActivityTestBase {
     uint256 private constant EPOCH = 5;
@@ -45,12 +100,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         _enterEpoch(EPOCH - 1, 1_000);
 
         kbf = new AntseedKbfAuditsV2(
-            address(registry),
-            address(verificationRegistry),
-            address(rewards),
-            address(pools),
-            address(identity),
-            address(this)
+            address(registry), address(rewards), address(pools), address(identity), address(this)
         );
         _registerModule(KBF_SLOT, address(kbf));
         rewards.setAudit(address(kbf), true);
@@ -132,18 +182,18 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
 
     function test_admission_needsKbfRole() public {
         vm.prank(address(0xE0A));
-        vm.expectRevert(AntseedKbfAuditsV2.NotAuditor.selector);
+        vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
 
         address billingOnly = address(0x0904);
         _addAuditor(billingOnly, registry.ROLE_BILLING());
         vm.prank(billingOnly);
-        vm.expectRevert(AntseedKbfAuditsV2.NotAuditor.selector);
+        vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
 
         registry.setAuditorRoles(auditorA, 0);
         vm.prank(auditorA);
-        vm.expectRevert(AntseedKbfAuditsV2.NotAuditor.selector);
+        vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
     }
 
@@ -165,7 +215,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         _addAuditor(sellerOwner, roleKbf);
         vm.prank(sellerOwner);
         vm.expectEmit(true, true, false, false, address(kbf));
-        emit AntseedKbfAuditsV2.SelfAuditSkipped(agentId, MODEL_A);
+        emit AntseedVerificationModuleBase.SelfAuditSkipped(agentId, MODEL_A);
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
         assertEq(uint8(_verdict()), uint8(NONE));
         assertEq(_credits(sellerOwner), 0);
@@ -180,7 +230,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         batch[1] = _row(honestAgent, SERVICE_A, SAME);
         vm.prank(auditorA);
         vm.expectEmit(true, true, false, false, address(kbf));
-        emit AntseedKbfAuditsV2.SelfAuditSkipped(agentId, MODEL_A);
+        emit AntseedVerificationModuleBase.SelfAuditSkipped(agentId, MODEL_A);
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, batch);
         assertEq(uint8(_verdict()), uint8(NONE), "payout-owned agent skipped");
         assertEq(uint8(kbf.liveModelVerdict(honestAgent, SERVICE_A)), uint8(SAME), "honest agent still audited");
@@ -249,7 +299,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         list[0] = _row(agentId, SERVICE_A, SAME);
         list[1] = _row(999, SERVICE_A, DIFF);
         vm.expectEmit(true, true, false, false, address(kbf));
-        emit AntseedKbfAuditsV2.UnknownAgentSkipped(999, MODEL_A);
+        emit AntseedVerificationModuleBase.UnknownAgentSkipped(999, MODEL_A);
         _submit(auditorA, MODEL_A, list);
         assertEq(uint8(_verdict()), uint8(SAME));
         assertEq(uint8(kbf.liveModelVerdict(999, SERVICE_A)), 0);
@@ -384,7 +434,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertTrue(_key() != oldKey, "a new round");
         assertEq(kbf.reportCount(_key(), DIFF), 0, "the revoked key's vote no longer waits");
         vm.prank(auditorA);
-        vm.expectRevert(AntseedKbfAuditsV2.NotAuditor.selector);
+        vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, DIFF));
 
         _report(auditorC, DIFF);
@@ -652,14 +702,18 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
 
     function test_constructorRejectsNonContracts() public {
         vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
-        new AntseedKbfAuditsV2(
-            address(registry),
-            address(verificationRegistry),
-            address(0x1234),
-            address(pools),
-            address(identity),
-            address(this)
-        );
+        new AntseedKbfAuditsV2(address(0x1234), address(rewards), address(pools), address(identity), address(this));
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
+        new AntseedKbfAuditsV2(address(registry), address(0x1234), address(pools), address(identity), address(this));
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
+        new AntseedKbfAuditsV2(address(registry), address(rewards), address(0x1234), address(identity), address(this));
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
+        new AntseedKbfAuditsV2(address(registry), address(rewards), address(pools), address(0x1234), address(this));
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
+        new AntseedKbfAuditsV2(address(registry), address(0), address(0), address(identity), address(this));
+        MockCustomRoleAuditorRegistry zeroGate = new MockCustomRoleAuditorRegistry(address(0), 1);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
+        new AntseedKbfAuditsV2(address(zeroGate), address(rewards), address(pools), address(identity), address(this));
     }
 
     function test_constructorRejectsGateMismatch() public {
@@ -667,12 +721,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         AntseedAuditorRegistry otherRegistry = new AntseedAuditorRegistry(address(otherGate), address(this));
         vm.expectRevert(AntseedVerificationModuleBase.GateMismatch.selector);
         new AntseedKbfAuditsV2(
-            address(otherRegistry),
-            address(verificationRegistry),
-            address(rewards),
-            address(pools),
-            address(identity),
-            address(this)
+            address(otherRegistry), address(rewards), address(pools), address(identity), address(this)
         );
     }
 
@@ -714,38 +763,82 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(address(kbf.auditorRegistry()), next, "and so does a swap");
     }
 
-    function test_setVerificationRegistry_probesTheCandidate() public {
-        vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
-        kbf.setVerificationRegistry(address(0x1234));
-        address[3] memory siblings = [address(registry), address(rewards), address(kbf)];
-        for (uint256 i; i < siblings.length; ++i) {
-            vm.expectRevert();
-            kbf.setVerificationRegistry(siblings[i]);
-            assertEq(address(kbf.verificationRegistry()), address(verificationRegistry));
-        }
-        address otherGate = address(new MockVerificationEmissionsGate());
-        address otherClock = address(new AntseedVerificationRegistry(otherGate, address(pools), address(this)));
-        vm.expectRevert(AntseedVerificationModuleBase.GateMismatch.selector);
-        kbf.setVerificationRegistry(otherClock);
-        address next = address(new AntseedVerificationRegistry(address(gate), address(pools), address(this)));
-        kbf.setVerificationRegistry(next);
-        assertEq(address(kbf.verificationRegistry()), next);
+    function test_constructorRejectsWrongAuditorRegistry() public {
+        vm.expectRevert();
+        new AntseedKbfAuditsV2(
+            address(verificationRegistry), address(rewards), address(pools), address(identity), address(this)
+        );
+        vm.expectRevert();
+        new AntseedKbfAuditsV2(
+            address(rewards), address(rewards), address(pools), address(identity), address(this)
+        );
     }
 
-    function test_constructorRejectsSwappedRegistries() public {
-        vm.expectRevert();
-        new AntseedKbfAuditsV2(
-            address(verificationRegistry),
-            address(verificationRegistry),
-            address(rewards),
-            address(pools),
-            address(identity),
-            address(this)
-        );
-        vm.expectRevert();
-        new AntseedKbfAuditsV2(
-            address(registry), address(registry), address(rewards), address(pools), address(identity), address(this)
-        );
+    /// @dev `setAuditorRegistry` resolves `_requiredRole` dynamically from the new registry and rejects
+    ///      a registry whose role bitmask is 0.
+    function test_setAuditorRegistry_tracksDynamicRoleAndRejectsZeroRole() public {
+        MockCustomRoleAuditorRegistry zeroRole = new MockCustomRoleAuditorRegistry(address(gate), 0);
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
+        kbf.setAuditorRegistry(address(zeroRole));
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
+        new AntseedKbfAuditsV2(address(zeroRole), address(rewards), address(pools), address(identity), address(this));
+
+        uint32 shiftedBit = uint32(1 << 7);
+        MockCustomRoleAuditorRegistry shifted = new MockCustomRoleAuditorRegistry(address(gate), shiftedBit);
+        shifted.setRoles(auditorA, roleKbf); // old bit only
+        shifted.setRoles(auditorB, shiftedBit); // new bit
+        kbf.setAuditorRegistry(address(shifted));
+        assertEq(kbf.requiredRole(), shiftedBit, "requiredRole reflects the new registry");
+
+        vm.prank(auditorA);
+        vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
+        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
+
+        _report(auditorB, SAME);
+        assertEq(uint8(_verdict()), uint8(SAME), "auditor holding the new registry's role bit can submit");
+    }
+
+    /// @dev A module subclass constructed with `rewards == address(0)` disables credits cleanly and
+    ///      refuses non-zero `sellerPools`.
+    function test_base_nonCreditedModule() public {
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
+        new MockNonCreditedModule(address(registry), address(identity), address(0), address(pools), address(this));
+
+        MockNonCreditedModule mod =
+            new MockNonCreditedModule(address(registry), address(identity), address(0), address(0), address(this));
+        assertEq(mod.emissionsGate(), address(gate));
+        assertEq(address(mod.rewards()), address(0));
+        assertEq(address(mod.sellerPools()), address(0));
+        assertEq(mod.requiredRole(), registry.ROLE_TEE_ATTESTATION());
+        assertEq(mod.creditsPerAudit(), 0);
+        assertEq(mod.maxCreditsPerModelPerEpoch(), 0);
+        assertEq(mod.creditsFor(MODEL_A), 0);
+
+        vm.expectRevert(AntseedVerificationModuleBase.RewardsDisabled.selector);
+        mod.setCreditsPerAudit(1);
+        vm.expectRevert(AntseedVerificationModuleBase.RewardsDisabled.selector);
+        mod.setModelCreditsPerAudit(MODEL_A, 1);
+        vm.expectRevert(AntseedVerificationModuleBase.RewardsDisabled.selector);
+        mod.setMaxCreditsPerModelPerEpoch(1);
+
+        // `_creditAudit` is a clean no-op when rewards are disabled.
+        vm.recordLogs();
+        mod.tryCredit(EPOCH, MODEL_A, auditorA);
+        assertEq(vm.getRecordedLogs().length, 0);
+        assertEq(mod.creditedAudits(EPOCH, auditorA, MODEL_A), 0);
+
+        // Role check and `_checkBatchAgent` work with `sellerPools == address(0)`.
+        vm.prank(auditorA); // holds ROLE_KBF only
+        vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
+        mod.checkAgent(agentId, EPOCH, MODEL_A);
+
+        address teeAuditor = address(0x7EE1);
+        _addAuditor(teeAuditor, registry.ROLE_TEE_ATTESTATION());
+        vm.prank(teeAuditor);
+        (bool skip, bool staked, address reporter) = mod.checkAgent(agentId, EPOCH, MODEL_A);
+        assertFalse(skip);
+        assertFalse(staked);
+        assertEq(reporter, teeAuditor);
     }
 
     /// @dev The report round only ever grows, through swaps to a fresh auditor registry, back to the first one,
@@ -767,7 +860,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(uint8(_verdict()), uint8(NONE), "the old auditor registry's report no longer counts");
 
         vm.prank(auditorA);
-        vm.expectRevert(AntseedKbfAuditsV2.NotAuditor.selector);
+        vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
         kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, DIFF));
 
         kbf.setAuditorRegistry(address(registry));

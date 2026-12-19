@@ -116,7 +116,7 @@ contract M005VerificationModulesTest is Test {
         assertTrue(d.rewards.minterId() != keccak256("antseed.emissions.verification.v1"));
         assertEq(d.rewards.firstEpoch(), 4, "the epoch after deployment");
         assertEq(address(d.kbf.auditorRegistry()), address(d.auditorRegistry));
-        assertEq(address(d.kbf.verificationRegistry()), address(d.verificationRegistry));
+        assertEq(d.kbf.emissionsGate(), address(gate));
         assertEq(address(d.kbf.rewards()), address(d.rewards));
         assertEq(address(d.kbf.sellerPools()), address(pools));
         assertEq(address(d.kbf.identityRegistry()), address(identity));
@@ -225,7 +225,7 @@ contract M005VerificationModulesTest is Test {
         M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
         assertEq(address(d.auditorRegistry), address(auditorRegistry));
         assertEq(address(d.verificationRegistry), address(vr));
-        assertEq(address(d.kbf.verificationRegistry()), address(vr));
+        assertEq(address(d.kbf.auditorRegistry()), address(auditorRegistry));
         assertEq(vr.moduleSlotPlusOne(address(d.kbf)), 1);
     }
 
@@ -240,7 +240,7 @@ contract M005VerificationModulesTest is Test {
             AntseedVerificationRewards rewards =
                 new AntseedVerificationRewards(address(gate), script.V2_MINTER_ID(), owner);
             AntseedKbfAuditsV2 kbf = new AntseedKbfAuditsV2(
-                address(auditorRegistry), address(vr), address(rewards), address(pools), address(identity), owner
+                address(auditorRegistry), address(rewards), address(pools), address(identity), owner
             );
             if (done > 0) vr.setModule(0, address(kbf), settings.kbfSlot);
             if (done > 1) rewards.setAudit(address(kbf), true);
@@ -266,7 +266,7 @@ contract M005VerificationModulesTest is Test {
         AntseedVerificationRegistry vr = new AntseedVerificationRegistry(address(gate), address(pools), owner);
         AntseedVerificationRewards rewards =
             new AntseedVerificationRewards(address(gate), script.V2_MINTER_ID(), owner);
-        new AntseedKbfAuditsV2(address(auditorRegistry), address(vr), address(rewards), address(pools), address(identity), owner);
+        new AntseedKbfAuditsV2(address(auditorRegistry), address(rewards), address(pools), address(identity), owner);
         vm.stopPrank();
         assertEq(rewards.firstEpoch(), 4);
         gate.setCurrentEpoch(7);

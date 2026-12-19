@@ -34,7 +34,7 @@ const BASE_MAINNET = 8453;
 /** Billing's module slot in the verification registry. */
 const BILLING_SLOT = 2;
 /** `AntseedAuditorRegistry.ROLE_BILLING`. */
-const ROLE_BILLING = 1 << 4;
+const ROLE_BILLING = 1 << 2;
 
 /** Solidity contract name → ledger key, in deployment (nonce) order. */
 const CONTRACT_NAMES = {
@@ -108,7 +108,7 @@ export function expectedConstructorArguments(config) {
   return {
     epochBoundaries: [config.emissionsGate, config.blockhashStore],
     billingAudits: [
-      config.auditorRegistry, config.verificationRegistry, config.verificationRewards,
+      config.auditorRegistry, config.verificationRewards,
       config.sellerPools, config.identityRegistry, config.owner,
     ],
   };
@@ -207,7 +207,7 @@ function predictAddresses(rpcUrl, owner, deploymentNonce) {
 /**
  * What each deployed contract must read back: its constructor wiring, owner and no pending owner. Once
  * `recorded`, only what can never change: the owner may since have handed the billing module over or moved it
- * to another auditor registry or verification registry.
+ * to another auditor registry.
  */
 export function wiringReads(checkpoint, { recorded = false } = {}) {
   const gate = { 'emissionsGate()(address)': checkpoint.emissionsGate };
@@ -220,7 +220,6 @@ export function wiringReads(checkpoint, { recorded = false } = {}) {
       'identityRegistry()(address)': checkpoint.identityRegistry,
       ...(recorded ? {} : {
         'auditorRegistry()(address)': checkpoint.auditorRegistry,
-        'verificationRegistry()(address)': checkpoint.verificationRegistry,
         'owner()(address)': checkpoint.owner,
         'pendingOwner()(address)': ZERO,
       }),

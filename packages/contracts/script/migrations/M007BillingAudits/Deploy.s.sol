@@ -12,7 +12,7 @@ import { AntseedBillingAudits } from "../../../verification/modules/AntseedBilli
 /// @notice M007: adds billing audits to the V2 verification core M005 deployed. From `VERIFICATION_OWNER`
 ///         at `BILLING_DEPLOYMENT_NONCE`, in order:
 ///         N   `AntseedEpochBoundaries(emissionsGate, blockhashStore)`
-///         N+1 `AntseedBillingAudits(auditorRegistry, verificationRegistry, rewards, sellerPools, identityRegistry, owner)`
+///         N+1 `AntseedBillingAudits(auditorRegistry, rewards, sellerPools, identityRegistry, owner)`
 ///         then, in the same broadcast, the wiring: billing allowed to credit the one shared rewards pool M005
 ///         started, then billing in slot 2 of the verification registry, and the optional auditor roles.
 ///         Every setting is logged as set, in place or kept. Nothing M005 deployed or wired is changed.
@@ -115,7 +115,6 @@ contract M007DeployBillingAudits is Script {
                 address(
                     new AntseedBillingAudits(
                         config.auditorRegistry,
-                        config.verificationRegistry,
                         config.rewards,
                         config.sellerPools,
                         config.identityRegistry,
@@ -204,10 +203,6 @@ contract M007DeployBillingAudits is Script {
         require(d.boundaries.blockhashStore() == config.blockhashStore, "M007: wrong boundaries blockhash store");
 
         require(address(d.billing.auditorRegistry()) == config.auditorRegistry, "M007: wrong billing auditor registry");
-        require(
-            address(d.billing.verificationRegistry()) == config.verificationRegistry,
-            "M007: wrong billing verification registry"
-        );
         require(d.billing.emissionsGate() == gate, "M007: wrong billing gate");
         require(address(d.billing.rewards()) == config.rewards, "M007: wrong billing rewards");
         require(address(d.billing.sellerPools()) == config.sellerPools, "M007: wrong billing seller pools");

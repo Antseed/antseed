@@ -65,7 +65,6 @@ const wired = (): Answers => ({
   kbfAuditsV2: {
     emissionsGate: [GATE],
     auditorRegistry: [ADDRESSES.auditorRegistry],
-    verificationRegistry: [ADDRESSES.verificationRegistry],
     rewards: [ADDRESSES.verificationRewards],
     identityRegistry: [IDENTITY],
     sellerPools: [POOLS],
@@ -76,7 +75,6 @@ const wired = (): Answers => ({
   billingAudits: {
     emissionsGate: [GATE],
     auditorRegistry: [ADDRESSES.auditorRegistry],
-    verificationRegistry: [ADDRESSES.verificationRegistry],
     rewards: [ADDRESSES.verificationRewards],
     sellerPools: [POOLS],
     identityRegistry: [IDENTITY],
@@ -126,7 +124,6 @@ describe('VerificationV2Suite', () => {
     ['rewards gate', (a) => { a.verificationRewards.emissionsGate = [OTHER]; }, /^rewards\.emissionsGate\(\) is/],
     ['KBF gate', (a) => { a.kbfAuditsV2.emissionsGate = [OTHER]; }, /^kbf\.emissionsGate\(\) is/],
     ['KBF auditor registry', (a) => { a.kbfAuditsV2.auditorRegistry = [OTHER]; }, /^kbf\.auditorRegistry\(\) is/],
-    ['KBF registry', (a) => { a.kbfAuditsV2.verificationRegistry = [OTHER]; }, /^kbf\.verificationRegistry\(\) is/],
     ['KBF rewards', (a) => { a.kbfAuditsV2.rewards = [OTHER]; }, /^kbf\.rewards\(\) is/],
     ['registry slot', (a) => { a.verificationRegistry.moduleSlotPlusOne = [0]; }, /in no verification registry slot/],
   ])('refuses another %s', async (_name, change, expected) => {
@@ -200,7 +197,6 @@ describe('VerificationV2Suite with the optional modules', () => {
     ['boundaries gate', (a) => { a.epochBoundaries.emissionsGate = [OTHER]; }, /^boundaries\.emissionsGate\(\) is/],
     ['billing gate', (a) => { a.billingAudits.emissionsGate = [OTHER]; }, /^billing\.emissionsGate\(\) is/],
     ['billing auditor registry', (a) => { a.billingAudits.auditorRegistry = [OTHER]; }, /^billing\.auditorRegistry\(\) is/],
-    ['billing registry', (a) => { a.billingAudits.verificationRegistry = [OTHER]; }, /^billing\.verificationRegistry\(\) is/],
     ['billing rewards', (a) => { a.billingAudits.rewards = [OTHER]; }, /^billing\.rewards\(\) is/],
     ['billing seller pools', (a) => { a.billingAudits.sellerPools = [OTHER]; }, /^billing\.sellerPools\(\) is/],
     ['billing identity registry', (a) => { a.billingAudits.identityRegistry = [OTHER]; }, /^billing\.identityRegistry\(\) is/],
@@ -235,7 +231,7 @@ describe('VerificationV2Suite with the optional modules', () => {
     const { kbfAuditsV2, billingAudits, epochBoundaries } = ALL_ADDRESSES;
     await expect(suiteOver(ALL_ADDRESSES).assertWiring()).resolves.toBeUndefined();
     const swaps: Array<[Partial<VerificationV2Addresses>, RegExp[]]> = [
-      [{ kbfAuditsV2: billingAudits, billingAudits: kbfAuditsV2 }, [/^kbf\.requiredRole\(\) is 16, expected 1$/, /^billing\.requiredRole\(\) is 1, expected 16$/]],
+      [{ kbfAuditsV2: billingAudits, billingAudits: kbfAuditsV2 }, [/^kbf\.requiredRole\(\) is 4, expected 1$/, /^billing\.requiredRole\(\) is 1, expected 4$/]],
       [{ billingAudits: kbfAuditsV2 }, [/^billing\.requiredRole\(\) is 1,/]],
       [{ epochBoundaries: billingAudits, billingAudits: epochBoundaries }, [/^billing\.requiredRole\(\) is null,/, /^boundaries\.blockhashStore\(\) has no answer/]],
       // These answer `emissionsGate()` with the right gate, the only link the boundaries have.

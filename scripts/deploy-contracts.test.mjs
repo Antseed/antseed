@@ -2971,7 +2971,6 @@ async function m005ObserveFixture(t) {
         'owner()(address)': ADDRESS.ants,
         'pendingOwner()(address)': M004_ZERO,
         'minterId()(bytes32)': V2_MINTER_ID,
-        'verificationRegistry()(address)': M005_ADDRESSES.verificationRegistryAddress,
         'auditorRegistry()(address)': M005_ADDRESSES.auditorRegistryAddress,
         'rewards()(address)': M005_ADDRESSES.verificationRewardsAddress,
       };
@@ -3127,7 +3126,6 @@ test('M005 stays active once recorded, whatever its owner hands over or swaps, a
     owner: Object.values(M005_ADDRESSES).map((address) => [`${address} owner()(address)`, ADDRESS.registry]),
     pendingOwner: Object.values(M005_ADDRESSES).map((address) => [`${address} pendingOwner()(address)`, ADDRESS.registry]),
     auditorRegistry: [[`${kbf} auditorRegistry()(address)`, ADDRESS.channels]],
-    verificationRegistry: [[`${kbf} verificationRegistry()(address)`, ADDRESS.channels]],
   };
   const context = makeContext(8453, 'handed-over');
   await writeJsonAtomic(context.checkpointFile, m005Checkpoint());
@@ -3376,7 +3374,7 @@ test('M007 binds the deploy environment to the first run\'s settings', () => {
 
 test('M007 is active only once billing holds slot 2 and the asked auditors hold the billing role', () => {
   const billing = M007_ADDRESSES.billingAuditsAddress;
-  const complete = { module: billing, revocationNonce: 0, roles: [17, 16] };
+  const complete = { module: billing, revocationNonce: 0, roles: [5, 4] };
   const reader = (state) => (_rpcUrl, address, signature, args = []) => {
     const { verificationRegistry, auditorRegistry } = M007_CORE;
     if (address === auditorRegistry && signature === 'revocationNonce()(uint256)') return String(state.revocationNonce);
@@ -3398,11 +3396,11 @@ test('M007 is active only once billing holds slot 2 and the asked auditors hold 
   const asked = { auditors: M007_AUDITORS };
   assert.equal(isWired(asked, {}), true);
   assert.equal(isWired(asked, { module: M004_ZERO }), false);
-  assert.equal(isWired(asked, { roles: [17, 1] }), false, 'a KBF auditor without the billing role');
+  assert.equal(isWired(asked, { roles: [5, 1] }), false, 'a KBF auditor without the billing role');
   assert.equal(isWired(asked, { revocationNonce: 1, roles: [1, 0] }), true, 'a revocation ends the grants');
   // An auditor registry that had revoked roles before the first run still owes the grants.
   const pinned = { ...asked, bootstrapRevocationNonce: 3 };
-  assert.equal(isWired(pinned, { revocationNonce: 3, roles: [17, 1] }), false, 'a grant is missing');
+  assert.equal(isWired(pinned, { revocationNonce: 3, roles: [5, 1] }), false, 'a grant is missing');
   assert.equal(isWired(pinned, { revocationNonce: 3 }), true);
   assert.equal(isWired(pinned, { revocationNonce: 4, roles: [1, 0] }), true, 'revoked since the first run');
 });
@@ -3498,7 +3496,7 @@ async function m007ObserveFixture(t) {
     const [, address, signature] = args;
     const replies = {
       'emissionsGate()(address)': M007_CORE.emissionsGate, 'sellerPools()(address)': M007_CORE.sellerPools,
-      'verificationRegistry()(address)': M007_CORE.verificationRegistry, 'auditorRegistry()(address)': M007_CORE.auditorRegistry,
+      'auditorRegistry()(address)': M007_CORE.auditorRegistry,
       'rewards()(address)': M007_CORE.verificationRewards, 'identityRegistry()(address)': M007_CORE.identityRegistry,
       'blockhashStore()(address)': M007_STORE, 'owner()(address)': ADDRESS.ants, 'pendingOwner()(address)': M004_ZERO,
       'moduleSlot(uint8)((address,bool,uint16,uint16,uint16,uint16,bool))': `(${state.slotModule}, true, 0, 0, 0, 0, true)`,
@@ -3549,7 +3547,7 @@ test('M007 pins its settings at the first run, resumes from them and refuses oth
   state.revocationNonce = 3;
   state.slotModule = M007_ADDRESSES.billingAuditsAddress;
   assert.equal((await m007.observe(context)).state, 'ready', 'the auditor has only the KBF role');
-  state.role = 17;
+  state.role = 5;
   assert.equal((await m007.observe(context)).state, 'active');
 
   // The same settings again are fine; each other one is refused.
@@ -3609,7 +3607,7 @@ test('M007 collects only its own broadcast, and none once it is recorded', async
   // Recorded, a later owner call in the shared file never reaches the checkpoint.
   await rm(context.receiptDirectory, { recursive: true, force: true });
   await writeJsonAtomic(context.checkpointFile, m007Checkpoint({ auditors: [M007_AUDITORS[0]] }));
-  Object.assign(state, { deployed: 2, role: 17 });
+  Object.assign(state, { deployed: 2, role: 5 });
   assert.equal(await m007.finalize(context, await m007.observe(context), 'broadcast'), true);
   await writeM007Broadcast(context, [grant]);
   const recorded = await m007.observe(context);
@@ -3643,7 +3641,7 @@ test('M007 once recorded leaves every owner change alone and still checks what c
   const { directory, makeContext, state } = await m007ObserveFixture(t);
   const billing = M007_ADDRESSES.billingAuditsAddress;
   const changes = Object.fromEntries([
-    'owner()(address)', 'pendingOwner()(address)', 'auditorRegistry()(address)', 'verificationRegistry()(address)',
+    'owner()(address)', 'pendingOwner()(address)', 'auditorRegistry()(address)',
   ].map((signature) => [`${billing} ${signature}`, ADDRESS.registry]));
   const context = makeContext('recorded');
   const checkpoint = m007Checkpoint();

@@ -71,33 +71,7 @@
     },
     {
       "type": "function",
-      "name": "ROLE_FRAUD_PROVER",
-      "inputs": [],
-      "outputs": [
-        {
-          "name": "",
-          "type": "uint32",
-          "internalType": "uint32"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
       "name": "ROLE_KBF",
-      "inputs": [],
-      "outputs": [
-        {
-          "name": "",
-          "type": "uint32",
-          "internalType": "uint32"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
-      "name": "ROLE_STATE_WITNESS",
       "inputs": [],
       "outputs": [
         {

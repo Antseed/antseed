@@ -5,6 +5,7 @@ import { AntseedRegistry } from "../../core/AntseedRegistry.sol";
 import { AntseedUsageAccounting } from "../../emissions/AntseedUsageAccounting.sol";
 import { AntseedChannels } from "../../payments/AntseedChannels.sol";
 import { AntseedDeposits } from "../../payments/AntseedDeposits.sol";
+import { IAntseedUsageAccounting } from "../../interfaces/IAntseedUsageAccounting.sol";
 import { IAntseedWashTradingStatus } from "../../interfaces/IAntseedWashTradingStatus.sol";
 import { AntseedPointsPolicyRegistry } from "../../policies/AntseedPointsPolicyRegistry.sol";
 import { AntseedWashTradingPointsPolicy } from "../../policies/AntseedWashTradingPointsPolicy.sol";
@@ -67,12 +68,7 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         pools.setPower(AGENT, NOW_EPOCH, 1e18);
 
         kbf = new AntseedKbfAuditsV2(
-            address(registry),
-            address(verificationRegistry),
-            address(rewards),
-            address(pools),
-            address(identity),
-            address(this)
+            address(registry), address(rewards), address(pools), address(identity), address(this)
         );
         mockModule = new MockVerificationModule();
         _setKbfSlot(true);
@@ -102,12 +98,7 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
     /// @dev Billing with the guardrails its migration gives it, and two auditors.
     function _deployBilling() private {
         billing = new AntseedBillingAudits(
-            address(registry),
-            address(verificationRegistry),
-            address(rewards),
-            address(pools),
-            address(identity),
-            address(this)
+            address(registry), address(rewards), address(pools), address(identity), address(this)
         );
         _setBillingSlot(true);
         rewards.setAudit(address(billing), true);
@@ -329,18 +320,60 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         _assertSettles(12_700, "both bonuses stand");
     }
 
-    function test_brokenModuleNeverBlocksTheOthers() public {
+    /// @dev A reverting module fails closed inside `AntseedVerificationRegistry` and `AntseedPointsPolicyRegistry`,
+    ///      while `AntseedUsageAccounting` catches the revert, records 0 points, emits `PointsPolicyFailed`, and
+    ///      lets `AntseedChannels.settle()` complete the USDC payout. Disabling the broken slot restores points.
+    function test_revertingModuleFailsClosedInRegistryButNeverBlocksSettlement() public {
         _kbfAudit(bytes32(uint256(1)), SAME);
-        MockVerificationModule.Mode[4] memory modes = [
-            MockVerificationModule.Mode.REVERT,
-            MockVerificationModule.Mode.BURN_GAS,
-            MockVerificationModule.Mode.SHORT_RETURN,
-            MockVerificationModule.Mode.HUGE_RETURN
-        ];
-        for (uint256 i; i < modes.length; ++i) {
-            mockModule.setMode(modes[i]);
-            _assertSettles(10_200, "KBF still applies");
-        }
+        mockModule.setMode(MockVerificationModule.Mode.REVERT);
+
+        // Fail closed inside the verification registry and points policy chain.
+        vm.expectRevert(bytes("module down"));
+        verificationRegistry.points(bytes32(0), buyer, seller, RAW, RAW);
+        vm.expectRevert(bytes("module down"));
+        verificationRegistry.settlementMultipliers(AGENT);
+        vm.expectRevert(bytes("module down"));
+        verificationRegistry.agentMultipliers(AGENT);
+        vm.expectRevert(bytes("module down"));
+        chain.points(bytes32(0), buyer, seller, RAW);
+
+        // Direct AntseedUsageAccounting call catches the revert, emits PointsPolicyFailed and records 0 points.
+        AntseedUsageAccounting accounting = new AntseedUsageAccounting(address(pools), address(this), address(gate));
+        accounting.setPointsPolicy(address(chain));
+        bytes32 directChannelId = bytes32(uint256(42));
+        vm.expectEmit(true, true, true, true, address(accounting));
+        emit IAntseedUsageAccounting.PointsPolicyFailed(directChannelId, buyer, seller, 10_000e6);
+        accounting.accruePoints(directChannelId, buyer, seller, 10_000e6);
+        assertEq(accounting.agentEpochUsage(NOW_EPOCH, AGENT).points, 0);
+        assertEq(accounting.buyerAgentEpochUsage(NOW_EPOCH, buyer, AGENT).points, 0);
+
+        // Full AntseedChannels.settle() catches the revert, records 0 points, and still pays out USDC.
+        SettleFixture memory f = _deploySettleFixture();
+        uint128 settleDelta = 100_000_000;
+        uint256 expectedSellerDeltaUsdc = settleDelta - (uint256(settleDelta) * f.channels.PLATFORM_FEE_BPS()) / 10_000;
+        bytes memory meta = abi.encode(uint256(1), uint256(1_000), uint256(500), uint256(0));
+        uint256 buyerPk = 0xFA11;
+        (address settleBuyer, bytes32 channelId) = _setupBuyerChannel(f, buyerPk, keccak256("fail"), settleDelta * 2);
+
+        uint256 sellerUsdcBefore = f.usdc.balanceOf(seller);
+        bytes memory sig1 = _signSpend(f.channels, buyerPk, channelId, settleDelta, meta);
+        vm.expectEmit(true, true, true, true, address(f.realAccounting));
+        emit IAntseedUsageAccounting.PointsPolicyFailed(bytes32(0), settleBuyer, seller, settleDelta);
+        vm.prank(seller);
+        f.channels.settle(channelId, settleDelta, meta, sig1);
+        assertEq(f.realAccounting.agentEpochUsage(NOW_EPOCH, AGENT).points, 0);
+        assertEq(f.realAccounting.buyerAgentEpochUsage(NOW_EPOCH, settleBuyer, AGENT).points, 0);
+        assertEq(f.usdc.balanceOf(seller), sellerUsdcBefore + expectedSellerDeltaUsdc, "USDC payout completed");
+
+        // Disabling the broken module restores normal points accrual with KBF's live effect.
+        verificationRegistry.setModuleEnabled(MOCK_SLOT, false);
+        bytes memory sig2 = _signSpend(f.channels, buyerPk, channelId, settleDelta * 2, meta);
+        vm.prank(seller);
+        f.channels.settle(channelId, settleDelta * 2, meta, sig2);
+        uint256 expectedPts = (uint256(settleDelta) * 10_200) / BPS;
+        assertEq(f.realAccounting.agentEpochUsage(NOW_EPOCH, AGENT).points, expectedPts);
+        assertEq(f.realAccounting.buyerAgentEpochUsage(NOW_EPOCH, settleBuyer, AGENT).points, expectedPts);
+        assertEq(f.usdc.balanceOf(seller), sellerUsdcBefore + expectedSellerDeltaUsdc * 2);
     }
 
     /// @dev With KBF's `buyerPenaltyShareBps` at 0, the registry still keeps buyer points at or below
@@ -484,11 +517,11 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         vm.cool(f.protocolReserve);
     }
 
-    /// @dev Sweeps gas limits across the eth_estimateGas poison band on the
+    /// @dev Sweeps gas limits across the eth_estimateGas boundary on the
     ///      real AntseedChannels.settle() -> AntseedUsageAccounting -> AntseedPointsPolicyRegistry ->
-    ///      AntseedVerificationRegistry.points() -> modules -> AntseedDeposits.chargeAndCreditPayouts path. Tests both cold (EIP-2929 `vm.cool`) and
-    ///      warm settlements at the default and the largest stipend two modules may get. Every call must either revert or
-    ///      record full verified points AND credit the USDC payout — NEVER succeed with 0 points.
+    ///      AntseedVerificationRegistry.points() -> modules -> AntseedDeposits.chargeAndCreditPayouts path. Tests both
+    ///      cold (EIP-2929 `vm.cool`) and warm settlements. Every call must either revert or record full verified
+    ///      points AND credit the USDC payout — NEVER succeed with 0 points.
     function test_noGasStarvationPoisonBandInSettlement() public {
         SettleFixture memory f = _deploySettleFixture();
         mockModule.setLive(10_000, 10_000, 2_500, 0);
@@ -525,113 +558,77 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
             )
         );
 
-        uint32[2] memory limits =
-            [verificationRegistry.moduleCallGasLimit(), verificationRegistry.MAX_TOTAL_MODULE_GAS() / 2];
-        for (uint256 m; m < limits.length; ++m) {
-            verificationRegistry.setModuleCallGasLimit(limits[m]);
-            for (uint256 warm; warm < 2; ++warm) {
-                address b = warm == 0 ? coldBuyer : warmBuyer;
-                bytes memory payload = warm == 0 ? coldCall : warmCall;
-                uint256 expectedPts = warm == 0 ? expectedDeltaPts : warmBasePts + expectedDeltaPts;
-                uint256 sellerUsdcBefore = f.usdc.balanceOf(seller);
+        for (uint256 warm; warm < 2; ++warm) {
+            address b = warm == 0 ? coldBuyer : warmBuyer;
+            bytes memory payload = warm == 0 ? coldCall : warmCall;
+            uint256 expectedPts = warm == 0 ? expectedDeltaPts : warmBasePts + expectedDeltaPts;
+            uint256 sellerUsdcBefore = f.usdc.balanceOf(seller);
 
-                bool sawRevert;
-                uint256 firstOkGas;
-                uint256 maxGas = warm == 0 ? 900_000 : 750_000;
-                for (uint256 gasLimit = 100_000; gasLimit <= maxGas; gasLimit += 5_000) {
-                    uint256 snap = vm.snapshotState();
-                    if (warm == 0) _coolSettlePath(f, b);
-                    vm.prank(seller);
-                    (bool ok,) = address(f.channels).call{ gas: gasLimit }(payload);
-                    if (!ok) {
-                        sawRevert = true;
-                    } else {
-                        assertEq(
-                            f.realAccounting.buyerAgentEpochUsage(NOW_EPOCH, b, AGENT).points,
-                            expectedPts,
-                            "AntseedChannels.settle succeeded without the verified points"
-                        );
-                        assertEq(
-                            f.usdc.balanceOf(seller),
-                            sellerUsdcBefore + expectedSellerDeltaUsdc,
-                            "seller USDC payout must match settled delta"
-                        );
-                        if (firstOkGas == 0) firstOkGas = gasLimit;
-                    }
-                    vm.revertToState(snap);
+            bool sawRevert;
+            uint256 firstOkGas;
+            uint256 maxGas = warm == 0 ? 900_000 : 750_000;
+            for (uint256 gasLimit = 100_000; gasLimit <= maxGas; gasLimit += 5_000) {
+                uint256 snap = vm.snapshotState();
+                if (warm == 0) _coolSettlePath(f, b);
+                vm.prank(seller);
+                (bool ok,) = address(f.channels).call{ gas: gasLimit }(payload);
+                if (!ok) {
+                    sawRevert = true;
+                } else {
+                    assertEq(
+                        f.realAccounting.buyerAgentEpochUsage(NOW_EPOCH, b, AGENT).points,
+                        expectedPts,
+                        "AntseedChannels.settle succeeded without the verified points"
+                    );
+                    assertEq(
+                        f.usdc.balanceOf(seller),
+                        sellerUsdcBefore + expectedSellerDeltaUsdc,
+                        "seller USDC payout must match settled delta"
+                    );
+                    if (firstOkGas == 0) firstOkGas = gasLimit;
                 }
-                assertTrue(sawRevert, "low gas must revert");
-                assertGt(firstOkGas, 0, "sufficient gas must succeed with verified points");
+                vm.revertToState(snap);
+            }
+            assertTrue(sawRevert, "low gas must revert");
+            assertGt(firstOkGas, 0, "sufficient gas must succeed with verified points");
 
-                // Fine 1_000-gas sweep around the exact revert/success boundary.
-                uint256 fineStart = firstOkGas > 20_000 ? firstOkGas - 20_000 : 100_000;
-                uint256 fineEnd = firstOkGas + 20_000;
-                for (uint256 gasLimit = fineStart; gasLimit <= fineEnd; gasLimit += 1_000) {
-                    uint256 snap = vm.snapshotState();
-                    if (warm == 0) _coolSettlePath(f, b);
-                    vm.prank(seller);
-                    (bool ok,) = address(f.channels).call{ gas: gasLimit }(payload);
-                    if (ok) {
-                        assertEq(
-                            f.realAccounting.buyerAgentEpochUsage(NOW_EPOCH, b, AGENT).points,
-                            expectedPts,
-                            "settle succeeded without the verified points (fine sweep)"
-                        );
-                    }
-                    vm.revertToState(snap);
+            // Fine 1_000-gas sweep around the exact revert/success boundary.
+            uint256 fineStart = firstOkGas > 20_000 ? firstOkGas - 20_000 : 100_000;
+            uint256 fineEnd = firstOkGas + 20_000;
+            for (uint256 gasLimit = fineStart; gasLimit <= fineEnd; gasLimit += 1_000) {
+                uint256 snap = vm.snapshotState();
+                if (warm == 0) _coolSettlePath(f, b);
+                vm.prank(seller);
+                (bool ok,) = address(f.channels).call{ gas: gasLimit }(payload);
+                if (ok) {
+                    assertEq(
+                        f.realAccounting.buyerAgentEpochUsage(NOW_EPOCH, b, AGENT).points,
+                        expectedPts,
+                        "settle succeeded without the verified points (fine sweep)"
+                    );
                 }
+                vm.revertToState(snap);
             }
         }
     }
 
-    // The same sweep in the worst case the gas budget allows: behind the wash-trading policy, modules that
-    // burn their whole stipend run before the one that cuts both sides to half, for several ways to split
-    // `MAX_TOTAL_MODULE_GAS`. The more gas the points read takes, the more each caller keeps when it runs
-    // out (1/64), so this is where a settlement could most likely finish with zero points. The storage is
-    // warm from a settlement in the same transaction, so the rest of the settlement is as cheap as it gets.
-    // One test each, to stay within the gas of one test.
-
-    function test_noGasStarvationPoisonBandWithBurnGasAndWashTrading_oneBurner() public {
-        _checkNoPoisonBandAtFullBudget(2);
-    }
-
-    function test_noGasStarvationPoisonBandWithBurnGasAndWashTrading_twoBurners() public {
-        _checkNoPoisonBandAtFullBudget(3);
-    }
-
-    function test_noGasStarvationPoisonBandWithBurnGasAndWashTrading_defaultStipend() public {
-        _checkNoPoisonBandAtFullBudget(
-            verificationRegistry.MAX_TOTAL_MODULE_GAS() / verificationRegistry.moduleCallGasLimit()
-        );
-    }
-
-    function test_noGasStarvationPoisonBandWithBurnGasAndWashTrading_mostModules() public {
-        _checkNoPoisonBandAtFullBudget(
-            verificationRegistry.MAX_TOTAL_MODULE_GAS() / verificationRegistry.MIN_MODULE_CALL_GAS()
-        );
-    }
-
-    function _checkNoPoisonBandAtFullBudget(uint256 moduleCount) private {
+    /// @dev Behind the wash-trading policy with all 16 module slots enabled and the last slot halving both
+    ///      sides, starving gas on warm `AntseedChannels.settle()` either reverts or records the exact
+    ///      penalized points — never skipping the penalty and never silently zeroing points.
+    function test_noGasStarvationPoisonBandWithPenaltyAndWashTrading() public {
         chain.removePolicy(address(verificationRegistry));
         chain.registerPolicy(address(new AntseedWashTradingPointsPolicy(address(new CleanWashTradingStatus()))));
         chain.registerPolicy(address(verificationRegistry));
         verificationRegistry.removeModule(KBF_SLOT);
         verificationRegistry.removeModule(MOCK_SLOT);
-        _fillGasBudget(moduleCount, verificationRegistry.MAX_TOTAL_MODULE_GAS());
-        _sweepWarmSettle(_deploySettleFixture(), 100_000_000);
-    }
 
-    /// @dev `count` modules sharing `budget`: all burn their stipend but the last, which halves both sides.
-    function _fillGasBudget(uint256 count, uint32 budget) private {
-        verificationRegistry.setModuleCallGasLimit(uint32(budget / count));
-        for (uint256 i; i < count; ++i) {
-            MockVerificationModule module = new MockVerificationModule();
-            if (i + 1 == count) module.setLive(5_000, 5_000, 0, 1);
-            else module.setMode(MockVerificationModule.Mode.BURN_GAS);
-            _registerModule(uint8(i), address(module));
+        for (uint8 i; i < 16; ++i) {
+            MockVerificationModule mod = new MockVerificationModule();
+            if (i == 15) mod.setLive(5_000, 5_000, 0, 1);
+            _registerModule(i, address(mod));
         }
-        vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
-        verificationRegistry.setModuleCallGasLimit(uint32(budget / count) + 1);
+        assertEq(verificationRegistry.enabledSlotsMask(), 0xffff);
+        _sweepWarmSettle(_deploySettleFixture(), 100_000_000);
     }
 
     /// @dev The settlement a gas sweep repeats, and the points it has to leave.

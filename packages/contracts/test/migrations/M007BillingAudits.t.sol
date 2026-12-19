@@ -53,7 +53,7 @@ contract M007BillingAuditsTest is Test {
         verificationRegistry = new AntseedVerificationRegistry(address(gate), address(pools), owner);
         rewards = new AntseedVerificationRewards(address(gate), keccak256("antseed.emissions.verification.v2"), owner);
         kbf = new AntseedKbfAuditsV2(
-            address(auditorRegistry), address(verificationRegistry), address(rewards), address(pools), address(identity), owner
+            address(auditorRegistry), address(rewards), address(pools), address(identity), owner
         );
         AntseedVerificationRegistry.ModuleGuardrails memory g;
         g.enabled = true;
@@ -119,7 +119,6 @@ contract M007BillingAuditsTest is Test {
         assertEq(d.boundaries.genesis(), 1_000_000);
         assertEq(d.boundaries.epochDuration(), 7 days);
         assertEq(address(d.billing.auditorRegistry()), address(auditorRegistry));
-        assertEq(address(d.billing.verificationRegistry()), address(verificationRegistry));
         assertEq(d.billing.emissionsGate(), address(gate));
         assertEq(address(d.billing.rewards()), address(rewards));
         assertEq(address(d.billing.sellerPools()), address(pools));
@@ -279,7 +278,6 @@ contract M007BillingAuditsTest is Test {
             if (done > 1) {
                 billing = new AntseedBillingAudits(
                     address(auditorRegistry),
-                    address(verificationRegistry),
                     address(rewards),
                     address(pools),
                     address(identity),

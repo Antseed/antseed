@@ -52,12 +52,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         _enterEpoch(EPOCH - 1, 1_000);
 
         billing = new AntseedBillingAudits(
-            address(registry),
-            address(verificationRegistry),
-            address(rewards),
-            address(pools),
-            address(identity),
-            address(this)
+            address(registry), address(rewards), address(pools), address(identity), address(this)
         );
         verificationRegistry.setModule(SLOT, address(billing), _guardrails());
         rewards.setAudit(address(billing), true);
@@ -151,21 +146,15 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         AntseedAuditorRegistry otherRegistry = new AntseedAuditorRegistry(address(otherGate), address(this));
         vm.expectRevert(AntseedVerificationModuleBase.GateMismatch.selector);
         new AntseedBillingAudits(
-            address(otherRegistry),
-            address(verificationRegistry),
-            address(rewards),
-            address(pools),
-            address(identity),
-            address(this)
+            address(otherRegistry), address(rewards), address(pools), address(identity), address(this)
         );
         vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
         new AntseedBillingAudits(
-            address(registry),
-            address(verificationRegistry),
-            address(0x1234),
-            address(pools),
-            address(identity),
-            address(this)
+            address(registry), address(0x1234), address(pools), address(identity), address(this)
+        );
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
+        new AntseedBillingAudits(
+            address(registry), address(0), address(pools), address(identity), address(this)
         );
 
         assertEq(billing.requiredRole(), roleBilling);
@@ -291,18 +280,18 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
 
     function test_admission_needsBillingRole() public {
         vm.prank(address(0xE0A));
-        vm.expectRevert(AntseedBillingAudits.NotAuditor.selector);
+        vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
         billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, 0)));
 
         address kbfOnly = address(0x0B0F);
         _addAuditor(kbfOnly, registry.ROLE_KBF());
         vm.prank(kbfOnly);
-        vm.expectRevert(AntseedBillingAudits.NotAuditor.selector);
+        vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
         billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, 0)));
 
         registry.setAuditorRoles(auditorA, 0);
         vm.prank(auditorA);
-        vm.expectRevert(AntseedBillingAudits.NotAuditor.selector);
+        vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
         billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, 0)));
     }
 
@@ -331,7 +320,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         // H-8: self-owned agents are skipped without reverting the batch, earn no credits, and record no verdict.
         vm.prank(sellerOwner);
         vm.expectEmit(true, true, false, false, address(billing));
-        emit AntseedBillingAudits.SelfAuditSkipped(agentId, MODEL_A);
+        emit AntseedVerificationModuleBase.SelfAuditSkipped(agentId, MODEL_A);
         billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, 0)));
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(NONE));
         assertEq(_credits(sellerOwner), 0);
@@ -346,7 +335,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         batch[1] = _res(honestAgent, SERVICE_A, CLEAN, 0);
         vm.prank(auditorA);
         vm.expectEmit(true, true, false, false, address(billing));
-        emit AntseedBillingAudits.SelfAuditSkipped(agentId, MODEL_A);
+        emit AntseedVerificationModuleBase.SelfAuditSkipped(agentId, MODEL_A);
         billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, batch);
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(NONE), "payout-owned agent skipped");
         assertEq(uint8(billing.liveBillingVerdict(honestAgent, SERVICE_A)), uint8(CLEAN), "other agent still audited");
@@ -413,7 +402,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         list[0] = _res(agentId, SERVICE_A, CLEAN, 0);
         list[1] = _res(999, SERVICE_A, FAULT, INPUT);
         vm.expectEmit(true, true, false, false, address(billing));
-        emit AntseedBillingAudits.UnknownAgentSkipped(999, MODEL_A);
+        emit AntseedVerificationModuleBase.UnknownAgentSkipped(999, MODEL_A);
         _submitAt(auditorA, EPOCH, MODEL_A, list);
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(CLEAN));
     }
@@ -955,7 +944,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         registry.setAuditorRoles(auditorA, 0);
         assertEq(billing.reportRound(agentId, SERVICE_A), round + 1, "the revocation starts a new round");
         vm.prank(auditorA);
-        vm.expectRevert(AntseedBillingAudits.NotAuditor.selector);
+        vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
         billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, FAULT, INPUT)));
         _fault(auditorC, SERVICE_A, INPUT);
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(NONE), "the revoked key's vote is gone");
@@ -1007,7 +996,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         batch[0] = _res(agentId, SERVICE_B, CLEAN, 0);
         batch[1] = _res(honestAgent, SERVICE_A, CLEAN, 0);
         vm.expectEmit(true, true, false, false, address(billing));
-        emit AntseedBillingAudits.SelfAuditSkipped(agentId, MODEL_A);
+        emit AntseedVerificationModuleBase.SelfAuditSkipped(agentId, MODEL_A);
         _submitAt(auditorA, EPOCH + 1, MODEL_A, batch);
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_B)), uint8(NONE), "owned by the current payout");
         assertEq(uint8(billing.liveBillingVerdict(honestAgent, SERVICE_A)), uint8(CLEAN));
@@ -1038,7 +1027,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         _fault(auditorB, SERVICE_A, INPUT);
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(NONE), "the old registry's vote is gone");
         vm.prank(auditorA);
-        vm.expectRevert(AntseedBillingAudits.NotAuditor.selector);
+        vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
         billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, FAULT, INPUT)));
 
         // Back to the first auditor registry: neither its old votes nor the second one's count.
@@ -1119,9 +1108,9 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
 
     // ── bounds & fuzz ────────────────────────────────────────────────
 
-    function test_liveEffect_withinStipend() public {
+    function test_liveEffect_coldSettlement() public {
         // Worst-case active fault path: max validity (4 expiry buckets), cold accounts & storage,
-        // checked through the registry at `MIN_MODULE_CALL_GAS` (25,000).
+        // checked directly and through the verification registry.
         billing.setReportParams(1, 1, 2, 2, billing.MAX_VALIDITY_EPOCHS());
         for (uint256 i; i < 40; ++i) {
             _submit(auditorA, _res(agentId, bytes32(100 + i), CLEAN, 0));
@@ -1130,12 +1119,9 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         _fault(auditorB, SERVICE_A, OUTPUT);
         assertEq(_status(SERVICE_A).validUntilEpoch, EPOCH + billing.MAX_VALIDITY_EPOCHS());
 
-        uint32 stipend = verificationRegistry.MIN_MODULE_CALL_GAS();
-        verificationRegistry.setModuleCallGasLimit(stipend);
-
         vm.cool(address(billing));
         vm.cool(address(gate));
-        IVerificationModule.Effect memory effect = billing.liveEffect{ gas: stipend }(agentId);
+        IVerificationModule.Effect memory effect = billing.liveEffect(agentId);
         assertEq(effect.sellerCapBps, 5_000);
         assertEq(effect.buyerCapBps, 5_000);
         assertEq(effect.flags & VerificationEffects.FLAG_FAULT, VerificationEffects.FLAG_FAULT);
@@ -1144,7 +1130,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         vm.cool(address(gate));
         vm.cool(address(verificationRegistry));
         (uint16 sellerBps, uint16 buyerBps) = verificationRegistry.settlementMultipliers(agentId);
-        assertEq(sellerBps, 5_000, "cold settlement at MIN_MODULE_CALL_GAS enforces billing penalty");
+        assertEq(sellerBps, 5_000, "cold settlement enforces billing penalty");
         assertEq(buyerBps, 5_000);
     }
 

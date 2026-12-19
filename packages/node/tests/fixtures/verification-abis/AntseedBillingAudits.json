@@ -10,11 +10,6 @@
           "internalType": "address"
         },
         {
-          "name": "verificationRegistry_",
-          "type": "address",
-          "internalType": "address"
-        },
-        {
           "name": "rewards_",
           "type": "address",
           "internalType": "address"
@@ -966,19 +961,6 @@
     },
     {
       "type": "function",
-      "name": "setVerificationRegistry",
-      "inputs": [
-        {
-          "name": "newRegistry",
-          "type": "address",
-          "internalType": "address"
-        }
-      ],
-      "outputs": [],
-      "stateMutability": "nonpayable"
-    },
-    {
-      "type": "function",
       "name": "submitBillingAudit",
       "inputs": [
         {
@@ -1054,19 +1036,6 @@
           "name": "",
           "type": "uint8",
           "internalType": "uint8"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
-      "name": "verificationRegistry",
-      "inputs": [],
-      "outputs": [
-        {
-          "name": "",
-          "type": "address",
-          "internalType": "contract IAntseedVerificationRegistry"
         }
       ],
       "stateMutability": "view"
@@ -1550,19 +1519,6 @@
       "anonymous": false
     },
     {
-      "type": "event",
-      "name": "VerificationRegistrySet",
-      "inputs": [
-        {
-          "name": "verificationRegistry",
-          "type": "address",
-          "indexed": true,
-          "internalType": "address"
-        }
-      ],
-      "anonymous": false
-    },
-    {
       "type": "error",
       "name": "EpochChanged",
       "inputs": []
@@ -1618,6 +1574,11 @@
           "internalType": "address"
         }
       ]
+    },
+    {
+      "type": "error",
+      "name": "RewardsDisabled",
+      "inputs": []
     },
     {
       "type": "error",

@@ -109,7 +109,7 @@ export class VerificationV2Suite {
 
   /**
    * Checks that the four contracts are one deployment: all on one emissions gate, the KBF module naming this
-   * auditor registry, verification registry and rewards contract, and sitting in a registry slot. Configured epoch
+   * auditor registry and rewards contract, and sitting in a registry slot. Configured epoch
    * boundaries must be on the same gate, and a configured billing module must meet what KBF does and share KBF's seller
    * pools and identity registry. KBF and billing hold the same links, so each module is first asked what only it
    * answers: addresses given for one another are refused. Whether the rewards contract still allows a module is not
@@ -140,7 +140,7 @@ export class VerificationV2Suite {
   }
 
   private async _assertWiring(): Promise<void> {
-    const { auditorRegistry, verificationRegistry, verificationRewards, kbfAuditsV2, billingAudits } = this.addresses;
+    const { auditorRegistry, verificationRewards, kbfAuditsV2, billingAudits } = this.addresses;
     await this._assertModuleIdentities();
     // Read before the links below start: a failed read among those must not go unhandled while these are pending.
     const [gate, sellerPools, identityRegistry] = await Promise.all([
@@ -153,7 +153,6 @@ export class VerificationV2Suite {
       ['rewards.emissionsGate()', this.rewards.emissionsGate(), gate],
       ['kbf.emissionsGate()', this.kbf.emissionsGate(), gate],
       ['kbf.auditorRegistry()', this.kbf.auditorRegistry(), auditorRegistry],
-      ['kbf.verificationRegistry()', this.kbf.verificationRegistry(), verificationRegistry],
       ['kbf.rewards()', this.kbf.rewards(), verificationRewards],
     ];
     if (this.boundaries) links.push(['boundaries.emissionsGate()', this.boundaries.emissionsGate(), gate]);
@@ -161,7 +160,6 @@ export class VerificationV2Suite {
       links.push(
         ['billing.emissionsGate()', this.billing.emissionsGate(), gate],
         ['billing.auditorRegistry()', this.billing.auditorRegistry(), auditorRegistry],
-        ['billing.verificationRegistry()', this.billing.verificationRegistry(), verificationRegistry],
         ['billing.rewards()', this.billing.rewards(), verificationRewards],
         ['billing.sellerPools()', this.billing.sellerPools(), sellerPools],
         ['billing.identityRegistry()', this.billing.identityRegistry(), identityRegistry],

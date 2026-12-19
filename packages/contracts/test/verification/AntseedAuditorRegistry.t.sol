@@ -17,7 +17,7 @@ contract AntseedAuditorRegistryTest is Test {
     AntseedAuditorRegistry private registry;
     uint32 private kbf;
     uint32 private billing;
-    uint32 private witness;
+    uint32 private tee;
 
     address private auditor = address(0xA0D1);
     address private other = address(0xA0D2);
@@ -27,18 +27,16 @@ contract AntseedAuditorRegistryTest is Test {
         gate.setCurrentEpoch(EPOCH);
         registry = new AntseedAuditorRegistry(address(gate), address(this));
         kbf = registry.ROLE_KBF();
+        tee = registry.ROLE_TEE_ATTESTATION();
         billing = registry.ROLE_BILLING();
-        witness = registry.ROLE_STATE_WITNESS();
     }
 
     // ── roles ────────────────────────────────────────────────────────
 
     function test_roleConstants() public view {
         assertEq(kbf, 1);
-        assertEq(witness, 2);
-        assertEq(registry.ROLE_FRAUD_PROVER(), 4);
-        assertEq(registry.ROLE_TEE_ATTESTATION(), 8);
-        assertEq(billing, 16);
+        assertEq(tee, 2);
+        assertEq(billing, 4);
         assertEq(registry.currentEpoch(), EPOCH);
         assertEq(address(registry.emissionsGate()), address(gate));
     }
@@ -60,10 +58,10 @@ contract AntseedAuditorRegistryTest is Test {
         assertEq(registry.rolesAt(auditor, type(uint256).max), kbf | billing);
         assertTrue(registry.hasRoleAt(auditor, EPOCH, kbf));
         assertTrue(registry.hasRoleAt(auditor, EPOCH, kbf | billing));
-        assertFalse(registry.hasRoleAt(auditor, EPOCH, kbf | witness), "every bit of the mask");
+        assertFalse(registry.hasRoleAt(auditor, EPOCH, kbf | tee), "every bit of the mask");
         assertFalse(registry.hasRoleAt(auditor, EPOCH, 0), "never an empty mask");
         assertTrue(registry.canActAt(auditor, EPOCH + 1, billing));
-        assertFalse(registry.canActAt(auditor, EPOCH, witness));
+        assertFalse(registry.canActAt(auditor, EPOCH, tee));
         assertFalse(registry.canActAt(auditor, EPOCH, 0));
     }
 
@@ -87,9 +85,9 @@ contract AntseedAuditorRegistryTest is Test {
         assertEq(registry.revocationNonce(), 0, "adding roles never bumps it");
 
         vm.expectEmit(true, false, false, true, address(registry));
-        emit IAntseedAuditorRegistry.AuditorRolesSet(auditor, kbf | witness, 1);
-        registry.setAuditorRoles(auditor, kbf | witness);
-        assertEq(registry.revocationNonce(), 1, "billing removed, witness added");
+        emit IAntseedAuditorRegistry.AuditorRolesSet(auditor, kbf | tee, 1);
+        registry.setAuditorRoles(auditor, kbf | tee);
+        assertEq(registry.revocationNonce(), 1, "billing removed, tee added");
         assertFalse(registry.canActAt(auditor, EPOCH, billing), "removed at once");
 
         registry.setAuditorRoles(auditor, 0);
@@ -117,7 +115,7 @@ contract AntseedAuditorRegistryTest is Test {
         assertFalse(registry.isListed(address(0xA0D0)), "a zero mask never lists");
         registry.setAuditorRoles(auditor, kbf);
         registry.setAuditorRoles(other, billing);
-        registry.setAuditorRoles(third, witness);
+        registry.setAuditorRoles(third, tee);
         registry.setAuditorRoles(other, billing | kbf);
         assertEq(registry.auditorCount(), 3, "a changed mask keeps its slot");
         assertEq(registry.auditorAt(1), other);
@@ -155,7 +153,7 @@ contract AntseedAuditorRegistryTest is Test {
     function test_auditorsAtAndActors() public {
         registry.setAuditorRoles(auditor, kbf | billing);
         registry.setAuditorRoles(other, billing);
-        registry.setAuditorRoles(address(0xA0D3), witness);
+        registry.setAuditorRoles(address(0xA0D3), tee);
 
         address[] memory auditors = registry.auditorsAt(EPOCH, billing);
         assertEq(auditors.length, 2);

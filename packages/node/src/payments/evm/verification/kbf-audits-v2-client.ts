@@ -25,7 +25,7 @@ export const KBF_AUDITS_V2_ABI = [
   'function buyerPenaltyShareBps() view returns (uint16)',
   'function CHECK_COUNT() view returns (uint8)',
   'function checkReports(bytes32 key, uint8 checkBit) view returns (uint256)',
-  'function creditedAudits(uint256 epoch, address payout, bytes32 modelHash) view returns (uint256 audits)',
+  'function creditedAudits(uint256 epoch, address reporter, bytes32 modelHash) view returns (uint256 audits)',
   'function creditsFor(bytes32 modelHash) view returns (uint256)',
   'function creditsPerAudit() view returns (uint32)',
   'function currentEpoch() view returns (uint256)',
@@ -56,7 +56,6 @@ export const KBF_AUDITS_V2_ABI = [
   'function setAuditorRegistry(address newRegistry)',
   'function submitModelAudit(uint256 expectedEpoch, bytes32 modelHash, bytes32 evidenceHash, string evidenceUri, (uint256 agentId, bytes32 serviceHash, uint8 verdict, uint16 checks)[] serviceResults)',
   'function validityEpochs() view returns (uint8)',
-  'function verificationRegistry() view returns (address)',
   'event AuditCredited(uint256 indexed epoch, address indexed recipient, bytes32 indexed modelHash, uint256 requested, uint256 credited)',
   'event AuditorRegistrySet(address indexed auditorRegistry)',
   'event CreditsPerAuditSet(uint32 credits)',
@@ -73,7 +72,6 @@ export const KBF_AUDITS_V2_ABI = [
   'event ServiceAudited(uint256 indexed agentId, bytes32 indexed serviceHash, address indexed auditor, address reporter, bytes32 modelHash, uint8 verdict, uint16 checks, uint256 round, uint256 reports, uint256 required)',
   'event UnknownAgentSkipped(uint256 indexed agentId, bytes32 indexed modelHash)',
   'event ValidityEpochsSet(uint8 validityEpochs)',
-  'event VerificationRegistrySet(address indexed verificationRegistry)',
   'error EpochChanged()',
   'error GateMismatch()',
   'error InvalidAddress()',
@@ -82,6 +80,7 @@ export const KBF_AUDITS_V2_ABI = [
   'error InvalidValue()',
   'error NotAuditor()',
   'error OwnableUnauthorizedAccount(address account)',
+  'error RewardsDisabled()',
   'error UnknownAgent()',
 ] as const;
 
@@ -126,7 +125,6 @@ export class KbfAuditsV2Client extends VerificationContractClient {
   async emissionsGate(): Promise<string> { return getAddress(await this.readOne<string>('emissionsGate')); }
   /** The auditor registry this module asks. */
   async auditorRegistry(): Promise<string> { return getAddress(await this.readOne<string>('auditorRegistry')); }
-  async verificationRegistry(): Promise<string> { return getAddress(await this.readOne<string>('verificationRegistry')); }
   async rewards(): Promise<string> { return getAddress(await this.readOne<string>('rewards')); }
   async sellerPools(): Promise<string> { return getAddress(await this.readOne<string>('sellerPools')); }
   async identityRegistry(): Promise<string> { return getAddress(await this.readOne<string>('identityRegistry')); }

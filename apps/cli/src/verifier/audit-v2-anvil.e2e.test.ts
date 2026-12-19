@@ -170,7 +170,7 @@ async function setUpWorld(input: { directory: string; rpcUrl: string; provider: 
   const auditorRegistry = await deploy('AntseedAuditorRegistry', gate.target, owner)
   const registry = await deploy('AntseedVerificationRegistry', gate.target, pools.target, owner)
   const rewards = await deploy('AntseedVerificationRewards', gate.target, keccak256(toUtf8Bytes('antseed.emissions.verification.v2')), owner)
-  const kbf = await deploy('AntseedKbfAuditsV2', auditorRegistry.target, registry.target, rewards.target, pools.target, identity.target, owner)
+  const kbf = await deploy('AntseedKbfAuditsV2', auditorRegistry.target, rewards.target, pools.target, identity.target, owner)
   const contracts = { gate, pools, identity, auditorRegistry, registry, rewards, kbf }
 
   // The migration's guardrails (up to +20% per side, no floor), but with `canRevokeBonuses` on, which the
@@ -237,10 +237,10 @@ async function deployContract(provider: JsonRpcProvider, name: string, ...args: 
  * Every auditor gets the billing role, and fresh data dirs whose config names the two contracts.
  */
 async function withModules(core: World): Promise<ModulesWorld> {
-  const { provider, contracts: { gate, pools, identity, auditorRegistry, registry, rewards } } = core
+  const { provider, contracts: { gate, pools, identity, auditorRegistry, rewards } } = core
   const owner = new Wallet(DEPLOYER_KEY).address
   const boundaries = await deployContract(provider, 'AntseedEpochBoundaries', gate.target, ZeroAddress)
-  const billing = await deployContract(provider, 'AntseedBillingAudits', auditorRegistry.target, registry.target, rewards.target, pools.target, identity.target, owner)
+  const billing = await deployContract(provider, 'AntseedBillingAudits', auditorRegistry.target, rewards.target, pools.target, identity.target, owner)
   await owned(core, 'rewards', 'setAudit', billing.target, true)
   await owned(core, 'registry', 'setModule', BILLING_SLOT, billing.target, await guardrails({ enabled: true, canRevokeBonuses: true }))
   for (const wallet of core.auditorWallets) await owned(core, 'auditorRegistry', 'setAuditorRoles', wallet.address, AUDITOR_ROLE.KBF | AUDITOR_ROLE.BILLING)
