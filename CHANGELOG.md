@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Stake-backed usage policy (contracts): `AntseedStakeBackedUsagePolicy` is an opt-in points modifier that caps the seller points each pool earns per epoch at `pointsPerAnts x` the pool's committed stake: a lower bound, from the pool's power and active stake this epoch, on the stake active now with more than 10 epochs of lock left. Stake at max lock counts in full, shorter locks count less, and stake that has not activated, a position moving in, or stake with 10 epochs or fewer left counts nothing. Usage above the cap still settles in USDC and earns no seller or staker points; buyers keep `buyerBpsAboveCap` of their points above it (0 by default). The owner sets both (`pointsPerAnts` 0 turns the policy off), and a change applies to the next settlement. It must be the last points modifier: otherwise it reverts and the settlement earns no points. A settlement costs about 20,000 more gas with it enabled. This change does not deploy or enable the policy.
+
 ### Fixed
 
 - Node (`@antseed/node`): connection and SDP auth verification now checks the nonce replay guard read-only before signature verification and records a nonce only after its signature verifies, so forged envelopes cannot fill the replay cache or evict accepted nonces.
