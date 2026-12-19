@@ -10,6 +10,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Stake-backed usage policy (contracts): `AntseedStakeBackedUsagePolicy` is an opt-in points modifier that caps the points each seller pool earns per epoch at `pointsPerAnts x` the pool's committed stake: the lowest stake it has active in any epoch from the current one through 10 epochs later, so short stakes do not count. The owner sets `pointsPerAnts` (0 turns it off) and a change applies to the next settlement. Usage above the cap still settles in USDC and earns no points, and buyer points never exceed the seller points of the same settlement. It must be the last points modifier: otherwise it reverts and the settlement earns no points. A settlement costs about 66,000 more gas with it enabled. This change does not deploy or enable the policy.
 
+### Fixed
+
+- Website: on a phone, the homepage hero again offers the Telegram guide into Antseed Desktop ("Get Antseed Desktop →"); computers keep the prompt for a coding agent.
+
 ## 2026-12-17 — CLI 0.1.283, Node 0.2.206
 
 ### Packages
@@ -86,6 +90,8 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Website: the March 2026 blog post on private AI infrastructure no longer calls Antseed censorship-resistant, a claim Antseed does not make.
 - Website: the /coding hero and FAQ and the /agents lead and description say the best available price, replacing price superlatives the rules ban.
+- Website: the homepage hero's main action is a prompt to copy into a coding agent, which sets Antseed up with the `join-buyer` skill; the Antseed Desktop section below now links to every build ("All versions").
+- Skills: the `join-buyer` setup skill (antseed.com/skill.md) shows a free answer before anything else, then what the network offers, hands over the base URL and key and sets up the user's tools; the console comes in only for funding, after which the agent asks whether cost, quality or speed matters most and sets routing to match.
 
 ### Fixed
 
