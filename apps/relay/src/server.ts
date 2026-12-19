@@ -14,7 +14,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import net from 'node:net';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, createWebSocketStream, type WebSocket } from 'ws';
-import { guardedLookup, isForbiddenIp } from './address-guard.js';
+import { createGuardedLookup, guardedLookup, isBlockedHost, type DialAddressLookup } from './address-guard.js';
 import type { SellerCache, SellerEndpoint } from './seller-cache.js';
 
 export interface RelayServerConfig {
@@ -35,6 +35,8 @@ export interface RelayServerConfig {
    * trusted proxy) instead of the socket address, which would be the proxy's.
    */
   trustProxy?: boolean;
+  /** Optional DNS lookup override used by the connect-time guard (for deterministic tests). */
+  lookupFn?: DialAddressLookup;
 }
 
 const PEER_ID_REGEX = /^[0-9a-f]{40}$/;
@@ -54,10 +56,13 @@ export class RelayServer {
     bridgeFailed: 0,
   };
 
+  private readonly dialLookup: net.LookupFunction;
+
   constructor(
     private readonly cache: SellerCache,
     private readonly config: RelayServerConfig,
   ) {
+    this.dialLookup = config.lookupFn ? createGuardedLookup(config.lookupFn) : guardedLookup;
     this.http = createServer((req, res) => this.handleHttp(req, res));
     this.wss = new WebSocketServer({
       noServer: true,
@@ -148,9 +153,9 @@ export class RelayServer {
       reject(404, 'Unknown Seller');
       return;
     }
-    // Discovered endpoints are attacker-announced; never bridge into private
-    // ranges. Hostnames get the same check at DNS resolution in runBridge.
-    if (!endpoint.trusted && net.isIP(endpoint.host) && isForbiddenIp(endpoint.host)) {
+    // Discovered endpoints are attacker-announced; apply the shared host policy
+    // before upgrading and validate resolved DNS records at connect time.
+    if (!endpoint.trusted && isBlockedHost(endpoint.host)) {
       reject(403, 'Forbidden Seller Address');
       return;
     }
@@ -212,7 +217,7 @@ export class RelayServer {
     const tcp = net.connect({
       host,
       port,
-      ...(endpoint.trusted ? {} : { lookup: guardedLookup }),
+      ...(endpoint.trusted ? {} : { lookup: this.dialLookup }),
     });
     tcp.setNoDelay(true);
     tcp.setTimeout(this.config.idleTimeoutMs, () => tcp.destroy(new Error('idle timeout')));

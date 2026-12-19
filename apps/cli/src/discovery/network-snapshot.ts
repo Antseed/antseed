@@ -3,9 +3,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { AntseedNode, identityFromPrivateKeyHex, type PeerInfo } from '@antseed/node'
-import { parseBootstrapList, toBootstrapConfig } from '@antseed/node/discovery'
 import { buildPaymentsConfig } from '../cli/commands/network/chain-config-helper.js'
+import {
+  buildBuyerBootstrapNodes,
+  matchesBuyerDiscoveryScope,
+  type BuyerDiscoveryScope,
+} from '../config/buyer-network.js'
 import { resolveEffectiveBuyerConfig } from '../config/effective.js'
+import { networkNodeOptions } from '../config/network.js'
 import type { AntseedConfig } from '../config/types.js'
 import { parsePersistedPeers } from '../proxy/buyer-proxy.js'
 import { sharedChainProvider } from '../proxy/chain-rpc.js'
@@ -41,10 +46,14 @@ export const BUYER_SNAPSHOT_MAX_AGE_MS = 15 * 60_000
  * it saw peers within `BUYER_SNAPSHOT_MAX_AGE_MS`: a recycled PID or an idle
  * daemon's old file never serves an old network.
  */
-export async function loadBuyerSnapshot(dataDir: string): Promise<NetworkSnapshot | null> {
+export async function loadBuyerSnapshot(
+  dataDir: string,
+  expectedScope?: BuyerDiscoveryScope,
+): Promise<NetworkSnapshot | null> {
   try {
     const parsed = JSON.parse(await readFile(join(dataDir, 'buyer.state.json'), 'utf-8')) as { state?: unknown; pid?: unknown; onChainStatsRefreshedAt?: unknown }
     if (parsed.state !== 'connected' || typeof parsed.pid !== 'number' || !isProcessAlive(parsed.pid)) return null
+    if (!matchesBuyerDiscoveryScope(parsed, expectedScope)) return null
     const peers = parsePersistedPeers(parsed, Date.now(), BUYER_SNAPSHOT_MAX_AGE_MS)
     if (peers.length === 0) return null
     const refreshedAt = typeof parsed.onChainStatsRefreshedAt === 'number' && Number.isFinite(parsed.onChainStatsRefreshedAt) ? parsed.onChainStatsRefreshedAt : null
@@ -61,7 +70,6 @@ export async function loadBuyerSnapshot(dataDir: string): Promise<NetworkSnapsho
  * delegated seller contract), tagged with `rpcSource`.
  */
 export async function discoverNetwork(config: AntseedConfig, options: { serviceFilter?: string; rpcSource?: string } = {}): Promise<NetworkSnapshot> {
-  const bootstrapNodes = config.network.bootstrapNodes.length > 0 ? toBootstrapConfig(parseBootstrapList(config.network.bootstrapNodes)) : undefined
   const payments = buildPaymentsConfig(config.payments?.crypto)
   const readProvider = payments?.rpcUrl && payments.chainId
     ? sharedChainProvider({ rpcUrl: payments.rpcUrl, evmChainId: payments.chainId, ...(payments.fallbackRpcUrls ? { fallbackRpcUrls: payments.fallbackRpcUrls } : {}) })
@@ -73,8 +81,9 @@ export async function discoverNetwork(config: AntseedConfig, options: { serviceF
       role: 'buyer',
       dataDir,
       identity: identityFromPrivateKeyHex(randomBytes(32).toString('hex')),
-      ...(bootstrapNodes ? { bootstrapNodes } : {}),
+      bootstrapNodes: buildBuyerBootstrapNodes(config.network),
       dhtOperationTimeoutMs: 30_000,
+      ...networkNodeOptions(config.network, { dhtPort: 0 }),
       metadataFetchTimeoutMs: resolveEffectiveBuyerConfig({ config }).metadataFetchTimeoutMs,
       ...(payments ? { payments: { ...payments, ...(readProvider ? { readProvider } : {}) } } : {}),
       autoReconcileBuyerChannels: false,

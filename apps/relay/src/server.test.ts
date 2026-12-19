@@ -9,6 +9,10 @@ import { SellerCache, parseHostPort, parseStaticSellers } from './seller-cache.j
 const PEER_ID = 'ab'.repeat(20);
 const DISCOVERED_PRIVATE_PEER = 'ee'.repeat(20);
 const DISCOVERED_LOCALHOST_NAME_PEER = 'ef'.repeat(20);
+const DISCOVERED_SITE_LOCAL_V6_PEER = 'e1'.repeat(20);
+const DISCOVERED_NAT64_LOCAL_V6_PEER = 'e2'.repeat(20);
+const DISCOVERED_REBIND_HOST_PEER = 'e3'.repeat(20);
+const DISCOVERED_REBIND_NAT64_PEER = 'e4'.repeat(20);
 
 /** Injects a discovered (untrusted) peer as if a DHT poll had found it. */
 function injectDiscovered(cache: SellerCache, peerId: string, publicAddress: string): void {
@@ -41,11 +45,19 @@ describe('RelayServer bridge', () => {
     });
     injectDiscovered(cache, DISCOVERED_PRIVATE_PEER, `169.254.169.254:80`);
     injectDiscovered(cache, DISCOVERED_LOCALHOST_NAME_PEER, `localhost:${sellerPort}`);
+    injectDiscovered(cache, DISCOVERED_SITE_LOCAL_V6_PEER, `[fec0::1]:${sellerPort}`);
+    injectDiscovered(cache, DISCOVERED_NAT64_LOCAL_V6_PEER, `[64:ff9b:1::8.8.8.8]:${sellerPort}`);
+    injectDiscovered(cache, DISCOVERED_REBIND_HOST_PEER, `rebind.seller.example:${sellerPort}`);
+    injectDiscovered(cache, DISCOVERED_REBIND_NAT64_PEER, `nat64.seller.example:${sellerPort}`);
     relay = new RelayServer(cache, {
       port: 0,
       maxBridgesPerIp: 2,
       tcpConnectTimeoutMs: 2_000,
       idleTimeoutMs: 60_000,
+      lookupFn: async (hostname) => {
+        if (hostname === 'nat64.seller.example') return [{ address: '64:ff9b:1::1', family: 6 }];
+        return [{ address: '127.0.0.1', family: 4 }];
+      },
     });
     await relay.start();
     relayPort = relay.address().port;
@@ -107,17 +119,26 @@ describe('RelayServer bridge', () => {
     expect(code).toBe(1000);
   });
 
-  it('rejects discovered sellers announcing a private IP with 403', async () => {
-    const ws = new WebSocket(`ws://127.0.0.1:${relayPort}/bridge/${DISCOVERED_PRIVATE_PEER}`);
-    const [err] = await once(ws, 'error');
-    expect((err as Error).message).toContain('403');
+  it('rejects discovered sellers announcing private, localhost, site-local, or RFC 8215 NAT64 targets with 403', async () => {
+    for (const blockedPeer of [
+      DISCOVERED_PRIVATE_PEER,
+      DISCOVERED_LOCALHOST_NAME_PEER,
+      DISCOVERED_SITE_LOCAL_V6_PEER,
+      DISCOVERED_NAT64_LOCAL_V6_PEER,
+    ]) {
+      const ws = new WebSocket(`ws://127.0.0.1:${relayPort}/bridge/${blockedPeer}`);
+      const [err] = await once(ws, 'error');
+      expect((err as Error).message, blockedPeer).toContain('403');
+    }
   });
 
-  it('refuses to dial discovered hostnames that resolve to private ranges', async () => {
-    const ws = new WebSocket(`ws://127.0.0.1:${relayPort}/bridge/${DISCOVERED_LOCALHOST_NAME_PEER}`);
-    await once(ws, 'open'); // literal check passes (hostname), guard fires at DNS lookup
-    const [code] = await once(ws, 'close');
-    expect(code).toBe(1011);
+  it('refuses to dial discovered hostnames that resolve to private or RFC 8215 NAT64 ranges', async () => {
+    for (const rebindPeer of [DISCOVERED_REBIND_HOST_PEER, DISCOVERED_REBIND_NAT64_PEER]) {
+      const ws = new WebSocket(`ws://127.0.0.1:${relayPort}/bridge/${rebindPeer}`);
+      await once(ws, 'open'); // literal check passes (hostname), guard fires at DNS lookup
+      const [code] = await once(ws, 'close');
+      expect(code, rebindPeer).toBe(1011);
+    }
   });
 
   it('serves the seller snapshot over HTTP with CORS', async () => {
@@ -301,7 +322,7 @@ describe('isForbiddenIp', () => {
     for (const ip of [
       '127.0.0.1', '10.1.2.3', '172.16.0.1', '172.31.255.255', '192.168.1.1',
       '169.254.169.254', '100.64.0.1', '0.0.0.0',
-      '::1', '::', 'fc00::1', 'fd12::1', 'fe80::1', '::ffff:127.0.0.1', '::ffff:10.0.0.1',
+      '::1', '::', 'fc00::1', 'fd12::1', 'fe80::1', 'fec0::1', '64:ff9b:1::1', '64:ff9b:1::8.8.8.8', '::ffff:127.0.0.1', '::ffff:10.0.0.1',
     ]) {
       expect(isForbiddenIp(ip), ip).toBe(true);
     }

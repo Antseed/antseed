@@ -112,7 +112,8 @@ import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from "./colony-poo
 import { ColonyPoolClient } from "./payments/evm/colony-pool-client.js";
 import { endedColonyPool, settleEndedChannelHeld } from "./colony-pool/held-release.js";
 import { formatRpcErrorForLog } from "./payments/rpc-error-log.js";
-import { parsePublicAddress } from "./discovery/public-address.js";
+import { formatPublicAddress, parsePublicAddress } from "./discovery/public-address.js";
+import { isBlockedHost } from "./discovery/address-guard.js";
 import { MAX_PEER_CAPABILITIES } from "./discovery/metadata-validator.js";
 import { sanitizePeerDisplayName } from "./discovery/display-name.js";
 import { BuyerPaymentManager, type BuyerPaymentConfig } from "./payments/buyer-payment-manager.js";
@@ -464,6 +465,8 @@ export interface NodeConfig {
   colonyPoolAllowedTeamIds?: string[];
   /** Allow private/loopback IPs in DHT lookups. Default: false. Set true for local testing. */
   allowPrivateIPs?: boolean;
+  /** Allow dialing and fetching metadata from private/loopback/link-local addresses. Default: false. */
+  allowPrivateAddresses?: boolean;
   /** Use only the provided bootstrapNodes and skip the official public DHT nodes. Default: false.
    *  Set true for isolated local testing where official nodes must not be contacted. */
   noOfficialBootstrap?: boolean;
@@ -2147,6 +2150,7 @@ export class AntseedNode extends EventEmitter {
       },
       maxUploadBodyBytes: this._config.maxUploadBodyBytes,
       requireSecureTransport: this._config.requireSecureTransport,
+      allowPrivateAddresses: this._allowsPrivateAddresses(),
       workerPolicy: this._workerPolicy(),
       freeTierDelegationsHeader: () => this._freeTierDelegationsHeader(identity.wallet.address),
       shared: {
@@ -2425,6 +2429,7 @@ export class AntseedNode extends EventEmitter {
     // Create ConnectionManager and start listening
     this._connectionManager = await ConnectionManager.init(undefined, {
       requireSecureTransport: this._config.requireSecureTransport,
+      allowPrivateAddresses: this._allowsPrivateAddresses(),
       ...(this._config.acceptInboundAddress ? { acceptInboundAddress: this._config.acceptInboundAddress } : {}),
       ...(this._config.maxInboundConnections !== undefined ? { maxInboundConnections: this._config.maxInboundConnections } : {}),
       ...(this._config.maxInboundConnectionsPerIp !== undefined ? { maxInboundConnectionsPerIp: this._config.maxInboundConnectionsPerIp } : {}),
@@ -2618,6 +2623,7 @@ export class AntseedNode extends EventEmitter {
     // Create ConnectionManager for outbound connections
     this._connectionManager = await ConnectionManager.init(undefined, {
       requireSecureTransport: this._config.requireSecureTransport,
+      allowPrivateAddresses: this._allowsPrivateAddresses(),
     });
     this._connectionManager.setLocalIdentity(identity);
     this._connectionManager.on("error", (err: Error) => {
@@ -2628,6 +2634,7 @@ export class AntseedNode extends EventEmitter {
     const metadataResolver = new HttpMetadataResolver({
       timeoutMs: this._config.metadataFetchTimeoutMs ?? 1500,
       maxConcurrent: 24,
+      allowPrivateAddresses: this._allowsPrivateAddresses(),
     });
     const lookupConfig: LookupConfig = {
       dht: this._dht,
@@ -3134,6 +3141,7 @@ export class AntseedNode extends EventEmitter {
       peer,
       this._peerCapabilities,
       (conn) => this._wireConnection(conn, peer.peerId),
+      { allowPrivateAddresses: this._allowsPrivateAddresses() },
     );
   }
 
@@ -3331,12 +3339,38 @@ export class AntseedNode extends EventEmitter {
     return sent;
   }
 
-  private _resolvePublicAddress(result: LookupResult): string {
-    const metadataPublicAddress = result.metadata.publicAddress?.trim();
-    if (metadataPublicAddress && parsePublicAddress(metadataPublicAddress) !== null) {
-      return metadataPublicAddress;
+  // Isolated local networks (noOfficialBootstrap + allowPrivateIPs) opt in unless explicitly overridden.
+  private _allowsPrivateAddresses(): boolean {
+    if (this._config.allowPrivateAddresses !== undefined) {
+      return this._config.allowPrivateAddresses;
     }
-    return `${result.host}:${result.port}`;
+    return this._config.allowPrivateIPs === true && this._config.noOfficialBootstrap === true;
+  }
+
+  private _resolvePeerAddresses(result: LookupResult): Pick<PeerInfo, 'publicAddress' | 'discoveryAddress'> {
+    const allowPrivate = this._allowsPrivateAddresses();
+    const discoveryAddress = (allowPrivate || !isBlockedHost(result.host))
+      ? formatPublicAddress(result.host, result.port)
+      : undefined;
+    const metadataPublicAddress = result.metadata.publicAddress?.trim();
+    if (metadataPublicAddress) {
+      const parsed = parsePublicAddress(metadataPublicAddress);
+      if (parsed !== null) {
+        if (allowPrivate || !isBlockedHost(parsed.host)) {
+          const publicAddress = formatPublicAddress(parsed.host, parsed.port);
+          return {
+            publicAddress,
+            ...(discoveryAddress && discoveryAddress !== publicAddress ? { discoveryAddress } : {}),
+          };
+        }
+        debugWarn(`[Node] Ignoring blocked metadata publicAddress ${metadataPublicAddress} from ${result.host}:${result.port}`);
+      }
+    }
+    if (!discoveryAddress) {
+      debugWarn(`[Node] Ignoring blocked DHT endpoint ${result.host}:${result.port}`);
+      return {};
+    }
+    return { publicAddress: discoveryAddress };
   }
 
   private _lookupResultToPeerInfo(result: LookupResult): PeerInfo {
@@ -3367,7 +3401,7 @@ export class AntseedNode extends EventEmitter {
       ...(result.metadata.capabilities && result.metadata.capabilities.length > 0
         ? { capabilities: [...result.metadata.capabilities] }
         : {}),
-      publicAddress: this._resolvePublicAddress(result),
+      ...this._resolvePeerAddresses(result),
       ...(providerPricing ? { providerPricing } : {}),
       ...(providerServiceCategories ? { providerServiceCategories } : {}),
       ...(providerServiceApiProtocols ? { providerServiceApiProtocols } : {}),

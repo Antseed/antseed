@@ -1,3 +1,6 @@
+import http from 'node:http';
+import { EventEmitter } from 'node:events';
+import { Readable } from 'node:stream';
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import { Wallet } from 'ethers';
 import { DEFAULT_LOOKUP_CONFIG, PeerLookup, type LookupConfig } from '../src/discovery/peer-lookup.js';
@@ -506,6 +509,25 @@ function buildSignedMetadata(
   return metadata;
 }
 
+function stubMetadataHttpResponse(body: string, headers: http.IncomingHttpHeaders): void {
+  vi.spyOn(http, 'request').mockImplementation((() => {
+    const req = new EventEmitter() as http.ClientRequest & EventEmitter;
+    req.destroy = vi.fn(() => req) as unknown as typeof req.destroy;
+    req.end = vi.fn(() => {
+      const res = new Readable({ read() {} }) as unknown as http.IncomingMessage;
+      res.statusCode = 200;
+      res.headers = headers;
+      queueMicrotask(() => {
+        req.emit('response', res);
+        res.push(Buffer.from(body, 'utf8'));
+        res.push(null);
+      });
+      return req;
+    }) as unknown as typeof req.end;
+    return req;
+  }) as unknown as typeof http.request);
+}
+
 describe('PeerLookup metadata freshness', () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -523,13 +545,10 @@ describe('PeerLookup metadata freshness', () => {
     const staleSigned = buildSignedMetadata(wallet, { timestamp: staleTimestamp });
     const forgedDateHeader = new Date(staleTimestamp + 1_000).toUTCString();
 
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(staleSigned), {
-      status: 200,
-      headers: {
-        'content-type': 'application/json',
-        date: forgedDateHeader,
-      },
-    })));
+    stubMetadataHttpResponse(JSON.stringify(staleSigned), {
+      'content-type': 'application/json',
+      date: forgedDateHeader,
+    });
 
     const endpoint: PeerEndpoint = { host: '203.0.113.10', port: 6882 };
     const metadataResolver = new HttpMetadataResolver({ timeoutMs: 1_000, failureCooldownMs: 0 });
@@ -564,13 +583,10 @@ describe('PeerLookup metadata freshness', () => {
     const futureSigned = buildSignedMetadata(wallet, { timestamp: futureTimestamp });
     const forgedDateHeader = new Date(futureTimestamp + 1_000).toUTCString();
 
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(futureSigned), {
-      status: 200,
-      headers: {
-        'content-type': 'application/json',
-        date: forgedDateHeader,
-      },
-    })));
+    stubMetadataHttpResponse(JSON.stringify(futureSigned), {
+      'content-type': 'application/json',
+      date: forgedDateHeader,
+    });
 
     const endpoint: PeerEndpoint = { host: '203.0.113.11', port: 6882 };
     const metadataResolver = new HttpMetadataResolver({ timeoutMs: 1_000, failureCooldownMs: 0 });

@@ -1,0 +1,82 @@
+import net from 'node:net';
+import { BlockedAddressError, isForbiddenIp } from '../discovery/address-guard.js';
+import { unwrapBracketedHost } from '../discovery/public-address.js';
+
+// Native ICE resolves hostnames outside Node's guardedLookup, so public-only mode requires public IP literals.
+function isPublicIceLiteral(address: string): boolean {
+  return !isForbiddenIp(unwrapBracketedHost(address));
+}
+
+function isTricklePlaceholder(address: string): boolean {
+  return address === '0.0.0.0' || address === '::';
+}
+
+function isAllowedSdpAddress(address: string, family: 4 | 6): boolean {
+  return net.isIP(address) === family && (isTricklePlaceholder(address) || !isForbiddenIp(address));
+}
+
+function requireSdpAddress(family: string, address: string, kind: 'connection' | 'rtcp'): void {
+  if (!isAllowedSdpAddress(address, family === '4' ? 4 : 6)) {
+    throw new BlockedAddressError(`Refusing WebRTC SDP ${kind} address: ${address}`);
+  }
+}
+
+export function isAllowedRemoteIceCandidate(candidate: string): boolean {
+  const trimmed = candidate.trim();
+  if (trimmed.length === 0 || /^(?:a=)?end-of-candidates$/i.test(trimmed)) {
+    return true;
+  }
+  const body = trimmed.startsWith('a=') ? trimmed.slice(2) : trimmed;
+  if (!/^candidate:/i.test(body)) {
+    return false;
+  }
+  const tokens = body.split(/\s+/);
+  if (tokens.length < 8 || tokens[6]?.toLowerCase() !== 'typ') {
+    return false;
+  }
+  const portText = tokens[5] ?? '';
+  if (!/^\d+$/.test(portText)) return false;
+  const port = Number(portText);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  return isPublicIceLiteral(tokens[4] ?? '');
+}
+
+export function sanitizeRemoteRtcSdp(sdp: string): string {
+  const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
+  const lines = sdp.split(/\r?\n/);
+  const filtered: string[] = [];
+
+  for (const line of lines) {
+    if (line.startsWith('c=')) {
+      const match = /^c=IN\s+IP([46])\s+(\S+)$/i.exec(line);
+      if (!match || match[2]!.includes('/')) {
+        throw new BlockedAddressError(`Refusing WebRTC SDP connection line: ${line}`);
+      }
+      requireSdpAddress(match[1]!, match[2]!, 'connection');
+    } else if (/^a=rtcp:/i.test(line)) {
+      const match = /^a=rtcp:\d+(?:\s+IN\s+IP([46])\s+(\S+))?$/i.exec(line);
+      if (!match) {
+        throw new BlockedAddressError(`Refusing WebRTC SDP rtcp line: ${line}`);
+      }
+      if (match[1] && match[2]) {
+        requireSdpAddress(match[1], match[2], 'rtcp');
+      }
+    } else if (/^a=remote-candidates:/i.test(line)) {
+      const tokens = line.slice('a=remote-candidates:'.length).trim().split(/\s+/);
+      if (tokens.length < 3 || tokens.length % 3 !== 0) {
+        throw new BlockedAddressError(`Refusing malformed WebRTC SDP remote-candidates line`);
+      }
+      for (let i = 1; i < tokens.length; i += 3) {
+        if (!isPublicIceLiteral(tokens[i]!)) {
+          throw new BlockedAddressError(`Refusing WebRTC SDP remote-candidate address: ${tokens[i]}`);
+        }
+      }
+    } else if (/^a=candidate:/i.test(line) && !isAllowedRemoteIceCandidate(line)) {
+      continue;
+    }
+
+    filtered.push(line);
+  }
+
+  return filtered.join(eol);
+}

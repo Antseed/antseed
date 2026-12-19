@@ -1,4 +1,5 @@
 import { nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter'
+import { matchesBuyerDiscoveryScope, type BuyerDiscoveryScope } from '../config/buyer-network.js'
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
@@ -287,6 +288,8 @@ export interface BuyerProxyConfig {
   buyerIdentities?: BuyerIdentityLoader
   /** `buyer.minPeerReputation`, so gateway policies narrow under it (also enforced by the router plugin). */
   minPeerReputation?: number
+  /** Active discovery network scope so cached peers never cross between public and isolated networks. */
+  discoveryScope?: BuyerDiscoveryScope
   /**
    * The effective `buyer.maxPricing.defaults` the router plugin enforces. Only recorded in
    * buyer.state.json (`settings`), so `verifier run` can check it audits under the same limits.
@@ -1234,6 +1237,9 @@ export function parsePersistedPeers(
     const displayName = sanitizePeerDisplayName(entry.displayName)
     if (displayName) peer.displayName = displayName
     if (typeof entry.publicAddress === 'string') peer.publicAddress = entry.publicAddress
+    if (typeof entry.discoveryAddress === 'string' && entry.discoveryAddress.length > 0) {
+      peer.discoveryAddress = entry.discoveryAddress
+    }
     if (entry.providerPricing && typeof entry.providerPricing === 'object') {
       peer.providerPricing = entry.providerPricing as PeerInfo['providerPricing']
     }
@@ -1570,6 +1576,7 @@ export class BuyerProxy {
   private readonly _depositLog: DepositLog
   private readonly _stateFile: string
   private readonly _configPath: string | null
+  private readonly _discoveryScope: BuyerDiscoveryScope | null
   private _stateFileWatching = false
   private _configFileWatching = false
   private _pinnedPeer: string | null
@@ -1652,6 +1659,7 @@ export class BuyerProxy {
   private _lastPeerStateQueuedAt: number | null = null
   /** A non-empty peer list was hydrated from buyer.state.json or written to it. */
   private _peerListSaved = false
+  private _persistedPeersMismatched = false
   /** The first non-empty peer list is being written; later lists wait for the batch. */
   private _firstPeerListQueued = false
   /** Set by stop() before its final write: later changes die with the process. */
@@ -1743,6 +1751,7 @@ export class BuyerProxy {
       onLog: (message) => console.warn(`[proxy] ${message}`),
     })
     this._configPath = config.configPath ?? null
+    this._discoveryScope = config.discoveryScope ?? null
     this._pinnedPeer = config.pinnedPeerId?.toLowerCase() ?? null
     this._routingPreferences = config.routingPreferences
       ? {
@@ -2889,6 +2898,12 @@ export class BuyerProxy {
       // escalate until a success re-establishes that the buyer is healthy.
       this._peerHealth = parsePersistedPeerHealth(parsed, this._now())
       this._sellerHealth = SellerHealthBook.parse((parsed as { sellerHealth?: unknown }).sellerHealth, this._now())
+      this._persistedPeersMismatched = false
+      if (!matchesBuyerDiscoveryScope(parsed, this._discoveryScope)) {
+        this._persistedPeersMismatched = true
+        log(`Skipping cached peers in ${this._stateFile}: discovery scope mismatch`)
+        return
+      }
       const peers = parsePersistedPeers(parsed)
       if (peers.length === 0) {
         return
@@ -3158,7 +3173,15 @@ export class BuyerProxy {
     const sessionOverrides = state === 'connected'
       ? { pinnedPeerId: this._pinnedPeer, defaultRoutedModel: this._defaultRoutedModel, defaultRouter: this._defaultRouterJson }
       : {}
-    await this._mergeStateFile({
+    // If hydration skipped peers from another discovery scope, clear the stale list atomically
+    // before marking this process connected so snapshot readers never pair old-scope peers with our live PID.
+    const clearingMismatchedPeers = state === 'connected'
+      && this._persistedPeersMismatched
+      && !this._peerListSaved
+      && !this._firstPeerListQueued
+      && this._cachedPeers.length === 0
+    const clearedPeersPatch = clearingMismatchedPeers ? this._peersStatePatch() : {}
+    const written = await this._mergeStateFile({
       state,
       pid: process.pid,
       port: this._port,
@@ -3169,7 +3192,11 @@ export class BuyerProxy {
         maxReserveAmountUsdc: this._maxReserveAmountUsdc,
       },
       ...sessionOverrides,
+      ...clearedPeersPatch,
     })
+    if (clearingMismatchedPeers && written) {
+      this._persistedPeersMismatched = false
+    }
   }
 
   private _startIncrementalDiscoverySweep(): void {
@@ -3261,6 +3288,7 @@ export class BuyerProxy {
         peerId: p.peerId,
         displayName: p.displayName ?? null,
         publicAddress: p.publicAddress ?? null,
+        discoveryAddress: p.discoveryAddress ?? null,
         providers: p.providers,
         capabilities: p.capabilities ?? p.metadata?.capabilities ?? [],
         services,
@@ -3324,7 +3352,12 @@ export class BuyerProxy {
     return {
       discoveredPeers: peers,
       peersUpdatedAt: Date.now(),
-      ...(onChainRefreshedAt > 0 ? { onChainStatsRefreshedAt: onChainRefreshedAt } : {}),
+      ...(this._discoveryScope ? { discoveryScope: this._discoveryScope.scope } : {}),
+      ...(onChainRefreshedAt > 0
+        ? { onChainStatsRefreshedAt: onChainRefreshedAt }
+        : this._persistedPeersMismatched
+          ? { onChainStatsRefreshedAt: undefined }
+          : {}),
     }
   }
 
@@ -3560,6 +3593,7 @@ export class BuyerProxy {
       if (listsPeers) this._firstPeerListQueued = false
       if (written) {
         if (listsPeers) this._peerListSaved = true
+        if (withPeers) this._persistedPeersMismatched = false
         return
       }
       if (withPeers) this._peersPersistPending = true

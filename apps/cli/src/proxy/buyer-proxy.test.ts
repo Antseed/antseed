@@ -33,6 +33,8 @@ import {
 import { parseRetailPrices } from '@antseed/node/retail-prices'
 
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
+import { computeBuyerDiscoveryScope } from '../config/buyer-network.js'
+import { loadBuyerSnapshot } from '../discovery/network-snapshot.js'
 import { TeeVerification } from './tee-verification.js'
 import { ConversationStore, conversationId } from './conversation-store.js'
 import { isCoolingDown } from './peer-health.js'
@@ -5629,6 +5631,287 @@ test('parsePersistedPeers preserves provider metadata so routing filters still w
   assert.equal(result.candidatePeers.length, 1)
   assert.equal(result.candidatePeers[0]?.peerId, validPeerId)
   assert.equal(result.routePlanByPeerId.get(validPeerId)?.provider, 'claude-oauth')
+  // Older persisted entries without discoveryAddress stay cleanly readable.
+  assert.equal(peer!.discoveryAddress, undefined)
+})
+
+test('buyer peer cache round-trips discoveryAddress so warm-cache routing retains DHT fallback before discovery completes', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'buyer-proxy-discovery-fallback-'))
+  const stateFile = join(dir, 'buyer.state.json')
+  try {
+    const cachedPeer: PeerInfo = {
+      ...makePeer('a', ['openai']),
+      publicAddress: 'split-horizon.seller.example:6882',
+      discoveryAddress: '34.134.97.133:6882',
+      lastSeen: Date.now(),
+      providerPricing: {
+        openai: {
+          defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+          services: { 'gpt-4o': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
+        },
+      },
+      providerServiceApiProtocols: {
+        openai: { services: { 'gpt-4o': ['openai-chat-completions'] } },
+      },
+    }
+    const writer = new BuyerProxy({ port: 0, dataDir: dir, node: { router: permissiveRouter() } as any })
+    ;(writer as any)._cachedPeers = [cachedPeer]
+    const patch = (writer as any)._peersStatePatch() as Record<string, unknown>
+    await writeFile(stateFile, JSON.stringify(patch))
+
+    const routedPeers: PeerInfo[] = []
+    const handleSend = async (peer: PeerInfo, request: SerializedHttpRequest): Promise<SerializedHttpResponse> => {
+      routedPeers.push(peer)
+      assert.equal(peer.publicAddress, 'split-horizon.seller.example:6882')
+      assert.equal(peer.discoveryAddress, '34.134.97.133:6882')
+      return {
+        requestId: request.requestId,
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: Buffer.from(JSON.stringify({ id: 'chatcmpl-fallback', choices: [] })),
+      }
+    }
+    const restarted = new BuyerProxy({
+      port: 0,
+      dataDir: dir,
+      node: {
+        router: permissiveRouter(),
+        discoverPeers: () => new Promise(() => {}),
+        sendRequest: handleSend,
+        sendRequestStream: handleSend,
+      } as any,
+    })
+    ;(restarted as any)._startedAtMs = Date.now()
+    ;(restarted as any)._initialDiscoveryPending = true
+    ;(restarted as any)._getPeers = async () => {
+      throw new Error('should route from hydrated cache while initial discovery is running')
+    }
+    assert.equal((restarted as any)._initialDiscoveryRunning(), true)
+
+    await (restarted as any)._hydratePeersFromStateFile()
+    const hydratedPeers = (restarted as any)._cachedPeers as PeerInfo[]
+    assert.equal(hydratedPeers.length, 1)
+    assert.equal(hydratedPeers[0]!.publicAddress, 'split-horizon.seller.example:6882')
+    assert.equal(hydratedPeers[0]!.discoveryAddress, '34.134.97.133:6882')
+
+    const response = await invokeProxy(
+      restarted,
+      makeProxyRequest({
+        path: '/v1/chat/completions',
+        body: { model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }] },
+      }),
+    )
+    assert.equal(response.statusCode, 200)
+    assert.equal(routedPeers.length, 1)
+    assert.equal(routedPeers[0]!.discoveryAddress, '34.134.97.133:6882')
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 })
+  }
+})
+
+test('isolated buyer does not hydrate or route cached peers from a public discovery scope or legacy unscoped cache', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'buyer-proxy-scope-isolation-'))
+  const stateFile = join(dir, 'buyer.state.json')
+  try {
+    const publicPeer: PeerInfo = {
+      ...makePeer('b', ['openai']),
+      publicAddress: '34.134.97.133:6882',
+      lastSeen: Date.now(),
+      providerPricing: {
+        openai: {
+          defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+          services: { 'gpt-4o': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
+        },
+      },
+      providerServiceApiProtocols: {
+        openai: { services: { 'gpt-4o': ['openai-chat-completions'] } },
+      },
+    }
+    const publicScope = computeBuyerDiscoveryScope({ bootstrapNodes: [] })
+    const isolatedScope = computeBuyerDiscoveryScope({
+      bootstrapNodes: ['127.0.0.1:16881'],
+      noOfficialBootstrap: true,
+      allowPrivateIPs: true,
+    })
+
+    // 1. Public-scoped cache must be ignored when restarting the same dataDir in isolated mode.
+    const publicWriter = new BuyerProxy({
+      port: 0,
+      dataDir: dir,
+      discoveryScope: publicScope,
+      node: { router: permissiveRouter() } as any,
+    })
+    ;(publicWriter as any)._cachedPeers = [publicPeer]
+    await writeFile(stateFile, JSON.stringify((publicWriter as any)._peersStatePatch()))
+
+    let sendCalls = 0
+    const isolatedProxy = new BuyerProxy({
+      port: 0,
+      dataDir: dir,
+      discoveryScope: isolatedScope,
+      node: {
+        router: permissiveRouter(),
+        discoverPeers: async () => [],
+        sendRequest: async () => { sendCalls += 1; throw new Error('must not route cached public peer') },
+        sendRequestStream: async () => { sendCalls += 1; throw new Error('must not route cached public peer') },
+      } as any,
+    })
+    await (isolatedProxy as any)._hydratePeersFromStateFile()
+    assert.deepEqual((isolatedProxy as any)._cachedPeers, [])
+
+    const unpinnedRes = await invokeProxy(
+      isolatedProxy,
+      makeProxyRequest({
+        path: '/v1/chat/completions',
+        body: { model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }] },
+      }),
+    )
+    assert.equal(unpinnedRes.statusCode, 502)
+    assert.equal(sendCalls, 0)
+
+    // 2. Legacy unscoped cache (no discoveryScope field) must also be skipped in isolated mode,
+    //    but remains hydrated for default public mode.
+    const legacyPatch = { ...(publicWriter as any)._peersStatePatch() } as Record<string, unknown>
+    delete legacyPatch['discoveryScope']
+    await writeFile(stateFile, JSON.stringify(legacyPatch))
+
+    const isolatedFromLegacy = new BuyerProxy({
+      port: 0,
+      dataDir: dir,
+      discoveryScope: isolatedScope,
+      node: { router: permissiveRouter() } as any,
+    })
+    await (isolatedFromLegacy as any)._hydratePeersFromStateFile()
+    assert.deepEqual((isolatedFromLegacy as any)._cachedPeers, [])
+
+    const publicFromLegacy = new BuyerProxy({
+      port: 0,
+      dataDir: dir,
+      discoveryScope: publicScope,
+      node: { router: permissiveRouter() } as any,
+    })
+    await (publicFromLegacy as any)._hydratePeersFromStateFile()
+    assert.equal(((publicFromLegacy as any)._cachedPeers as PeerInfo[]).length, 1)
+
+    // 3. Matching isolated scope hydrates cleanly across restarts on the same isolated network.
+    const isolatedWriter = new BuyerProxy({
+      port: 0,
+      dataDir: dir,
+      discoveryScope: isolatedScope,
+      node: { router: permissiveRouter() } as any,
+    })
+    ;(isolatedWriter as any)._cachedPeers = [{ ...publicPeer, publicAddress: '127.0.0.1:6882' }]
+    await writeFile(stateFile, JSON.stringify((isolatedWriter as any)._peersStatePatch()))
+
+    const isolatedRestarted = new BuyerProxy({
+      port: 0,
+      dataDir: dir,
+      discoveryScope: isolatedScope,
+      node: { router: permissiveRouter() } as any,
+    })
+    await (isolatedRestarted as any)._hydratePeersFromStateFile()
+    assert.equal(((isolatedRestarted as any)._cachedPeers as PeerInfo[])[0]?.publicAddress, '127.0.0.1:6882')
+
+    // 4. Restarting across scopes clears stale peers on disk atomically before marking
+    //    the daemon connected, even while fresh discovery is still pending.
+    await writeFile(
+      stateFile,
+      JSON.stringify({
+        state: 'stopped',
+        pid: process.pid,
+        ...(publicWriter as any)._peersStatePatch(),
+        onChainStatsRefreshedAt: Date.now(),
+      }),
+    )
+    let resolvePendingSweep!: () => void
+    const pendingSweep = new Promise<void>((resolve) => { resolvePendingSweep = resolve })
+    const discovered = new EventEmitter()
+    const restartedAcrossScopes = new BuyerProxy({
+      port: 0,
+      dataDir: dir,
+      discoveryScope: isolatedScope,
+      backgroundRefreshIntervalMs: 60 * 60_000,
+      node: {
+        router: permissiveRouter(),
+        on: discovered.on.bind(discovered),
+        startBackgroundPeerDiscoverySweep: () => {},
+        get peerDiscoverySweep() { return pendingSweep },
+      } as any,
+    })
+    ;(restartedAcrossScopes as any)._refreshPeersNow = async () => []
+    try {
+      await restartedAcrossScopes.start()
+      assert.equal(await loadBuyerSnapshot(dir, publicScope), null)
+      assert.equal(await loadBuyerSnapshot(dir, isolatedScope), null)
+      assert.equal(await loadBuyerSnapshot(dir), null)
+      const persisted = JSON.parse(await readFile(stateFile, 'utf-8')) as Record<string, unknown>
+      assert.equal(persisted['state'], 'connected')
+      assert.equal(persisted['pid'], process.pid)
+      assert.equal(persisted['discoveryScope'], isolatedScope.scope)
+      assert.deepEqual(persisted['discoveredPeers'], [])
+      assert.equal(persisted['onChainStatsRefreshedAt'], undefined)
+    } finally {
+      resolvePendingSweep()
+      await restartedAcrossScopes.stop()
+    }
+
+    // 5. Fast new-scope discovery without on-chain stats still clears stale previous-scope
+    //    onChainStatsRefreshedAt, and a failed peer write preserves the mismatch flag for retry.
+    const staleRefreshedAt = Date.now() - 1_000
+    await writeFile(
+      stateFile,
+      JSON.stringify({
+        state: 'stopped',
+        pid: process.pid,
+        ...(publicWriter as any)._peersStatePatch(),
+        onChainStatsRefreshedAt: staleRefreshedAt,
+      }),
+    )
+    const fastPeer: PeerInfo = {
+      ...publicPeer,
+      peerId: 'b'.repeat(40) as PeerInfo['peerId'],
+      publicAddress: '127.0.0.1:16882',
+      onChainStatsFetchedAt: undefined,
+    }
+    const retryProxy = new BuyerProxy({
+      port: 0,
+      dataDir: dir,
+      discoveryScope: isolatedScope,
+      node: { router: permissiveRouter() } as any,
+    })
+    await (retryProxy as any)._hydratePeersFromStateFile()
+    assert.equal((retryProxy as any)._persistedPeersMismatched, true)
+
+    // First peer write fails: mismatch flag must remain true so the retry still clears stale stats.
+    const origMerge = (retryProxy as any)._mergeStateFile.bind(retryProxy)
+    let failOnce = true
+    ;(retryProxy as any)._mergeStateFile = async (patch: Record<string, unknown>) => {
+      if (failOnce) {
+        failOnce = false
+        return false
+      }
+      return origMerge(patch)
+    }
+    ;(retryProxy as any)._replacePeers([fastPeer])
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal((retryProxy as any)._persistedPeersMismatched, true)
+
+    // Retry write succeeds and clears stale previous-scope onChainStatsRefreshedAt even though onChainRefreshedAt === 0.
+    ;(retryProxy as any)._queuePeerStateWrite()
+    await (retryProxy as any)._stateWriteChain
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal((retryProxy as any)._persistedPeersMismatched, false)
+    const updatedAfterRetry = JSON.parse(await readFile(stateFile, 'utf-8')) as Record<string, unknown>
+    assert.equal(updatedAfterRetry['discoveryScope'], isolatedScope.scope)
+    assert.equal((updatedAfterRetry['discoveredPeers'] as Array<{ peerId: string }>)[0]?.peerId, fastPeer.peerId)
+    assert.equal(updatedAfterRetry['onChainStatsRefreshedAt'], undefined)
+    if ((retryProxy as any)._peerStatePersistTimer) {
+      clearTimeout((retryProxy as any)._peerStatePersistTimer)
+      ;(retryProxy as any)._peerStatePersistTimer = null
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 })
+  }
 })
 
 test('parsePersistedPeers re-derives the trust score from persisted on-chain signals', () => {

@@ -11,6 +11,8 @@ import {
   setValidatedConfigValue,
 } from './index.js';
 import { patchValidatedConfig } from '../../../config/patch.js';
+import { configFromObject } from '../../../config/loader.js';
+import { networkNodeOptions } from '../../../config/network.js';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -199,5 +201,34 @@ test('remove-service refuses the last service of any provider, whatever its plug
   assert.deepEqual(Object.keys(edited.router.services), ['free-router']);
   removeSellerService(edited, 'openai', 'embed');
   assert.deepEqual(Object.keys(edited.openai.services), ['chat']);
+});
+
+test('local network opt-in keys can be set and reset via config set', async () => {
+  assert.equal(isDynamicKey('network.noOfficialBootstrap'), true);
+  assert.equal(isDynamicKey('network.allowPrivateIPs'), true);
+
+  const path = join(mkdtempSync(join(tmpdir(), 'config-set-local-net-')), 'config.json');
+  writeFileSync(path, JSON.stringify({ network: { bootstrapNodes: [] } }));
+  await set(path, 'network.bootstrapNodes', '["127.0.0.1:16881"]');
+  await set(path, 'network.noOfficialBootstrap', 'true');
+  await set(path, 'network.allowPrivateIPs', 'true');
+
+  const enabled = configFromObject(JSON.parse(readFileSync(path, 'utf-8')));
+  assert.deepEqual(networkNodeOptions(enabled.network), {
+    noOfficialBootstrap: true,
+    allowPrivateIPs: true,
+    allowPrivateAddresses: true,
+  });
+
+  await set(path, 'network.bootstrapNodes', '[]');
+  await set(path, 'network.noOfficialBootstrap', 'false');
+  await set(path, 'network.allowPrivateIPs', 'false');
+
+  const reset = configFromObject(JSON.parse(readFileSync(path, 'utf-8')));
+  assert.deepEqual(networkNodeOptions(reset.network), {
+    noOfficialBootstrap: false,
+    allowPrivateIPs: false,
+    allowPrivateAddresses: false,
+  });
 });
 

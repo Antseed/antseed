@@ -71,6 +71,7 @@ export interface BuyerIdentityContextOptions {
   };
   maxUploadBodyBytes?: number;
   requireSecureTransport?: boolean;
+  allowPrivateAddresses?: boolean;
   /** The node's colony pool trust policy, applied to this identity's requests too. */
   workerPolicy?: NodeWorkerE2EClientOptions;
   /** Free-tier delegations header for this identity's requests, or null. */
@@ -169,6 +170,7 @@ export class BuyerIdentityContext {
   static async create(options: BuyerIdentityContextOptions): Promise<BuyerIdentityContext> {
     const connectionManager = await ConnectionManager.init(undefined, {
       requireSecureTransport: options.requireSecureTransport,
+      allowPrivateAddresses: options.allowPrivateAddresses,
     });
     connectionManager.setLocalIdentity(options.identity);
     connectionManager.on("error", (err: Error) => {
@@ -196,6 +198,7 @@ export class BuyerIdentityContext {
       peer,
       this._options.shared.peerCapabilities,
       (opened) => this._wireConnection(opened, peer.peerId),
+      { allowPrivateAddresses: this._options.allowPrivateAddresses },
     );
     this._getOrCreateMux(peer.peerId, conn);
     if (this.negotiator) {
