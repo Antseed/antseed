@@ -53,13 +53,13 @@ function AuthLayout({ title, subtitle, children }: { title: ReactNode; subtitle?
   return (
     <div className="gc-auth">
       <div className="gc-auth__theme"><ThemeToggle /></div>
-      <div className="gc-auth__logo"><Brand to={null} tagged size={30} /></div>
       <Card className="gc-auth__card">
+        <div className="gc-auth__logo"><Brand to={null} tagged size={30} /></div>
         <h1 className="gc-auth__title">{title}</h1>
         {subtitle && <p className="gc-auth__subtitle">{subtitle}</p>}
         {children}
+        <p className="gc-auth__foot">Self-hosted Antseed gateway</p>
       </Card>
-      <p className="gc-auth__foot">Self-hosted Antseed gateway</p>
     </div>
   )
 }

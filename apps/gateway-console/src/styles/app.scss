@@ -632,6 +632,12 @@ li + li > .gc-choice { border-top: 1px solid var(--as-border); }
 
 /* Auth */
 .gc-auth { position: relative; min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1.75rem; padding: 4.5rem 1rem 2rem; background: var(--as-bg-primary); }
+/* A painting from antseed.com, day or night with the theme, only where Antseed's own logo shows: a white-labelled console keeps the plain page. */
+.gc-auth:has(.gc-brand__full) { background: url('../assets/network-day.webp') 50% 55% / cover no-repeat;
+  /* The switch is the one thing left on the painting, so it gets the card's surface. */
+  .gc-auth__theme { background: var(--as-bg-surface); border-radius: var(--as-radius-md); }
+}
+@include when-dark { .gc-auth:has(.gc-brand__full) { background-image: url('../assets/network-night.webp'); } }
 .gc-auth__theme { position: absolute; top: 1rem; right: 1rem; }
 .gc-auth__logo { color: var(--as-text-primary); display: flex; flex-direction: column; align-items: center; gap: 0.5rem; }
 .gc-auth__card { width: min(24rem, 100%); padding: 1.75rem 1.5rem 1.5rem; display: flex; flex-direction: column; gap: 1.125rem;
@@ -639,7 +645,7 @@ li + li > .gc-choice { border-top: 1px solid var(--as-border); }
 }
 .gc-auth__title { font-size: 1.25rem; font-weight: 600; letter-spacing: -0.015em; text-align: center; }
 .gc-auth__subtitle { color: var(--as-text-secondary); text-align: center; margin-top: -0.5rem; }
-.gc-auth__foot { color: var(--as-text-muted); font-size: 0.75rem; }
+.gc-auth__foot { color: var(--as-text-muted); font-size: 0.75rem; text-align: center; }
 .gc-divider { display: flex; align-items: center; gap: 0.75rem; color: var(--as-text-muted); font-size: 0.75rem;
   &::before, &::after { content: ''; flex: 1; height: 1px; background: var(--as-border); }
 }
