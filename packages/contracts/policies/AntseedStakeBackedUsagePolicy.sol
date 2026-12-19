@@ -16,17 +16,23 @@ interface IStakeBackedPolicyRegistry {
 }
 
 /// @title AntseedStakeBackedUsagePolicy
-/// @notice Caps the points a seller pool earns per epoch at `pointsPerAnts x` its committed stake
-///         (1 point = 1 micro-USDC settled). Usage above the cap still settles in USDC and earns
-///         no points; once a pool reaches its cap, later settlements in the epoch earn nothing.
+/// @notice Caps the points a seller pool earns per epoch at `pointsPerAnts x` its committed stake.
+///         Points are counted after the earlier modifiers, so the cap is in booked points: one
+///         micro-USDC of settled usage when no earlier modifier scales them. Usage above the cap
+///         still settles in USDC; seller points stop at the cap, and buyer points above it are
+///         scaled by `buyerBpsAboveCap` (0 means none).
 ///
 ///         - Committed stake is the lowest active stake the pool has in any epoch from the current
-///           one through `COMMITMENT_EPOCHS` later. Stake that ends sooner, or has not activated
-///           yet, does not count, and short stakes cannot fill a gap in any of those epochs.
+///           one through `COMMITMENT_EPOCHS` later, and at most a `COMMITMENT_EPOCHS`th of the
+///           pool's power in the current epoch. Stake that ends sooner, or has not activated yet,
+///           does not count, and short stakes cannot fill a gap in any of those epochs.
+///         - The power bound stops a position that is moving out of one pool from backing a
+///           second pool in the same epoch: the destination's power in the current epoch only
+///           holds the stake active there now, so stake about to expire adds almost nothing.
 ///         - Stake changes and moves take effect from the next epoch, so a moved position leaves
 ///           the source pool's window at once and enters the destination's only once active.
-///         - Buyer points never exceed the seller points of the same settlement, so the buyer
-///           points booked with a pool stay within its cap too.
+///         - Buyer points never exceed the seller points of the same settlement up to the cap, so
+///           the buyer points booked with a pool stay within its cap plus the share above it.
 ///         - The cap is linear in stake, so splitting stake across pools gains nothing.
 ///
 ///         The cap is compared with the pool's booked points, which are the points after every
@@ -36,7 +42,9 @@ interface IStakeBackedPolicyRegistry {
 ///
 /// @dev    `pointsPerAnts` applies to the next settlement. Stake figures are position weights, so
 ///         a restaked reward's weight bonus counts. Stake scheduled in later epochs can still be
-///         withdrawn early, at the seller pools' early-exit slash.
+///         withdrawn early, at the seller pools' early-exit slash. A move weight penalty lowers a
+///         moved position's power, so a penalty above about 9% can bring the power bound below a
+///         pool's committed stake.
 contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
     /// @notice Stake must stay in the pool this many epochs past the current one to count.
     uint256 public constant COMMITMENT_EPOCHS = 10;
@@ -47,12 +55,19 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
     ///      booked under it.
     uint256 public immutable firstRewardedEpoch;
 
+    uint256 internal constant BPS = 10_000;
+
     /// @notice Points a pool can earn per whole staked ANTS per epoch. 0 turns the policy off.
     uint256 public pointsPerAnts;
+    /// @notice Share of buyer points kept above the pool's cap, in basis points. Seller points
+    ///         above the cap are always 0.
+    uint256 public buyerBpsAboveCap;
 
     event PointsPerAntsSet(uint256 pointsPerAnts);
+    event BuyerBpsAboveCapSet(uint256 buyerBpsAboveCap);
 
     error InvalidAddress();
+    error InvalidBps();
     error NotLastModifier();
 
     constructor(address usageAccounting_, address initialOwner) Ownable(initialOwner) {
@@ -67,6 +82,14 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         emit PointsPerAntsSet(pointsPerAnts_);
     }
 
+    /// @notice Set the share of buyer points kept above the cap, at most 10,000 bps. Applies to
+    ///         the next settlement.
+    function setBuyerBpsAboveCap(uint256 buyerBpsAboveCap_) external onlyOwner {
+        if (buyerBpsAboveCap_ > BPS) revert InvalidBps();
+        buyerBpsAboveCap = buyerBpsAboveCap_;
+        emit BuyerBpsAboveCapSet(buyerBpsAboveCap_);
+    }
+
     /// @inheritdoc IAntseedPointsModifier
     function points(bytes32, address, address seller, uint256 sellerPoints, uint256 buyerPoints)
         external
@@ -77,13 +100,17 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         if (rate == 0) return (sellerPoints, buyerPoints);
         _requireLastModifier();
         (uint256 cap, uint256 used) = _pointsCap(seller, rate);
-        sellerPoints = Math.min(sellerPoints, Math.saturatingSub(cap, used));
         buyerPoints = Math.min(buyerPoints, sellerPoints);
+        sellerPoints = Math.min(sellerPoints, Math.saturatingSub(cap, used));
+        uint256 buyerUnderCap = Math.min(buyerPoints, sellerPoints);
+        buyerPoints = buyerUnderCap + Math.mulDiv(buyerPoints - buyerUnderCap, buyerBpsAboveCap, BPS);
         return (sellerPoints, buyerPoints);
     }
 
-    /// @notice A seller pool's points cap for the current epoch and the points it has booked.
-    ///         The cap is `type(uint256).max` while the policy is off.
+    /// @notice A seller pool's points cap for the current epoch and the seller points it has
+    ///         booked in that epoch (the first rewarded epoch before it starts), as the
+    ///         accounting records them. While the policy is off it returns
+    ///         `(type(uint256).max, 0)` without reading the ledger.
     function pointsCap(address seller) external view returns (uint256 cap, uint256 used) {
         uint256 rate = pointsPerAnts;
         if (rate == 0) return (type(uint256).max, 0);
@@ -110,7 +137,9 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         view
         returns (uint256 stake)
     {
-        stake = pools.poolActiveStakeAtEpoch(agentId, epoch);
+        stake = Math.min(
+            pools.poolActiveStakeAtEpoch(agentId, epoch), pools.poolWeightAtEpoch(agentId, epoch) / COMMITMENT_EPOCHS
+        );
         for (uint256 e = epoch + 1; stake != 0 && e <= epoch + COMMITMENT_EPOCHS; ++e) {
             stake = Math.min(stake, pools.poolActiveStakeAtEpoch(agentId, e));
         }

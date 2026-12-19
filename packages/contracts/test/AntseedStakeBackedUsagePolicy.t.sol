@@ -5,31 +5,28 @@ import { Test } from "forge-std/Test.sol";
 import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
 import { AntseedStakeBackedUsagePolicy } from "../policies/AntseedStakeBackedUsagePolicy.sol";
 
-/// Stand-in for AntseedSellerPools: stake per pool per epoch.
+/// Stand-in for AntseedSellerPools: stake and power (stake x epochs left) per pool per epoch.
 contract StakeBackedPoolsMock {
     mapping(address => uint256) public agentIdForSeller;
     mapping(uint256 => mapping(uint256 => uint256)) public poolActiveStakeAtEpoch;
+    mapping(uint256 => mapping(uint256 => uint256)) public poolWeightAtEpoch;
 
     function setAgent(address seller, uint256 agentId) external {
         agentIdForSeller[seller] = agentId;
     }
 
-    /// Replace a pool's stake with `amount` active from `epoch` for `lockEpochs` epochs.
-    function setPool(uint256 agentId, uint256 epoch, uint256 amount, uint256 lockEpochs) external {
-        for (uint256 e = 0; e < 200; ++e) {
-            delete poolActiveStakeAtEpoch[agentId][e];
-        }
-        addStake(agentId, epoch, amount, lockEpochs);
-    }
-
-    function subStake(uint256 agentId, uint256 epoch, uint256 amount) external {
+    /// Remove `amount` from the pool's stake in one epoch, with the power it had left.
+    function subStake(uint256 agentId, uint256 epoch, uint256 amount, uint256 epochsLeft) external {
         poolActiveStakeAtEpoch[agentId][epoch] -= amount;
+        poolWeightAtEpoch[agentId][epoch] -= amount * epochsLeft;
     }
 
     /// Add `amount` active from `epoch` for `lockEpochs` epochs to what the pool has.
     function addStake(uint256 agentId, uint256 epoch, uint256 amount, uint256 lockEpochs) public {
-        for (uint256 e = epoch; e < epoch + lockEpochs; ++e) {
+        uint256 end = epoch + lockEpochs;
+        for (uint256 e = epoch; e < end; ++e) {
             poolActiveStakeAtEpoch[agentId][e] += amount;
+            poolWeightAtEpoch[agentId][e] += amount * (end - e);
         }
     }
 }
@@ -42,7 +39,7 @@ contract StakeBackedAccountingMock {
     address public pointsPolicy;
     mapping(uint256 => mapping(uint256 => uint256)) public agentPoolPointsByEpoch;
 
-    constructor(StakeBackedPoolsMock pools) {
+    function setSellerPools(StakeBackedPoolsMock pools) external {
         sellerPools = pools;
     }
 
@@ -96,17 +93,24 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
     uint256 constant POINTS_PER_ANTS = 20_000; // $0.02 of usage per staked ANTS
 
     event PointsPerAntsSet(uint256 pointsPerAnts);
+    event BuyerBpsAboveCapSet(uint256 buyerBpsAboveCap);
 
     function setUp() public {
-        pools = new StakeBackedPoolsMock();
-        accounting = new StakeBackedAccountingMock(pools);
+        accounting = new StakeBackedAccountingMock();
         registry = new PolicyListMock();
         accounting.setPointsPolicy(address(registry));
-        pools.setAgent(seller, AGENT);
         accounting.setEpoch(EPOCH);
         // 1M ANTS active now and through the commitment window: a $20,000 cap.
-        pools.setPool(AGENT, EPOCH - 2, 1_000_000 * ANTS, 80);
+        _setPool(EPOCH - 2, 1_000_000 * ANTS, 80);
         _deploy();
+    }
+
+    /// Give the pool only `amount` active from `epoch` for `lockEpochs` epochs, on a fresh mock.
+    function _setPool(uint256 epoch, uint256 amount, uint256 lockEpochs) internal {
+        pools = new StakeBackedPoolsMock();
+        pools.setAgent(seller, AGENT);
+        pools.addStake(AGENT, epoch, amount, lockEpochs);
+        accounting.setSellerPools(pools);
     }
 
     function _deploy() internal {
@@ -128,6 +132,11 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
 
     function _enable() internal {
         _set(POINTS_PER_ANTS);
+    }
+
+    function _setBuyerBps(uint256 bps) internal {
+        vm.prank(owner);
+        policy.setBuyerBpsAboveCap(bps);
     }
 
     function _points(uint256 sellerPoints, uint256 buyerPoints) internal view returns (uint256, uint256) {
@@ -209,7 +218,7 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
     }
 
     function test_noStakeNoPoints() public {
-        pools.setPool(AGENT, EPOCH, 0, 0);
+        _setPool(EPOCH, 0, 0);
         _enable();
         assertEq(_cap(), 0);
         (uint256 s, uint256 b) = _points(1, 1);
@@ -220,7 +229,7 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
     function test_usesTheFirstRewardedEpochBeforeItStarts() public {
         accounting.setFirstRewardedEpoch(EPOCH + 1);
         _deploy();
-        pools.setPool(AGENT, EPOCH + 1, 500_000 * ANTS, 80);
+        _setPool(EPOCH + 1, 500_000 * ANTS, 80);
         _enable();
         assertEq(_cap(), 10_000 * USD);
         accounting.setUsage(EPOCH + 1, AGENT, 10_000 * USD);
@@ -232,10 +241,10 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
 
     function test_stakeMustCoverTheCommitmentWindow() public {
         _enable();
-        pools.setPool(AGENT, EPOCH - 2, 1_000_000 * ANTS, 12); // active through EPOCH + 9
+        _setPool(EPOCH - 2, 1_000_000 * ANTS, 12); // active through EPOCH + 9
         assertEq(policy.committedStake(AGENT, EPOCH), 0);
         assertEq(_cap(), 0);
-        pools.setPool(AGENT, EPOCH - 2, 1_000_000 * ANTS, 13); // active through EPOCH + 10
+        _setPool(EPOCH - 2, 1_000_000 * ANTS, 13); // active through EPOCH + 10
         assertEq(policy.committedStake(AGENT, EPOCH), 1_000_000 * ANTS);
     }
 
@@ -244,16 +253,82 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         // A dip anywhere in the window sets the figure, and a short burst adds nothing.
         pools.addStake(AGENT, EPOCH, 5_000_000 * ANTS, 3);
         assertEq(policy.committedStake(AGENT, EPOCH), 1_000_000 * ANTS);
-        pools.setPool(AGENT, EPOCH - 2, 1_000_000 * ANTS, 80);
+        _setPool(EPOCH - 2, 1_000_000 * ANTS, 80);
         // Remove 400K in one epoch inside the window.
-        pools.subStake(AGENT, EPOCH + 5, 400_000 * ANTS);
+        pools.subStake(AGENT, EPOCH + 5, 400_000 * ANTS, 73);
         assertEq(policy.committedStake(AGENT, EPOCH), 600_000 * ANTS);
     }
 
+    function test_stakeAboutToExpireCountsAtMostATenthOfItsPower() public {
+        // A pool whose only active stake ends next epoch, with a long position arriving then
+        // (a move into the pool): the window's lowest stake is the full amount, but the stake
+        // active now has one epoch of power left, so it backs a tenth of it at most.
+        _setPool(EPOCH - 5, 1_000_000 * ANTS, 6);
+        pools.addStake(AGENT, EPOCH + 1, 1_000_000 * ANTS, 80);
+        _enable();
+        assertEq(policy.committedStake(AGENT, EPOCH), 100_000 * ANTS);
+        assertEq(_cap(), 2_000 * USD);
+    }
+
+    function test_powerBoundLeavesFullyCommittedStakeAlone() public view {
+        // Stake active through the window has at least 11 epochs of power left.
+        assertEq(policy.committedStake(AGENT, EPOCH), 1_000_000 * ANTS);
+    }
+
     function test_stakeArrivingLaterDoesNotCountYet() public {
-        pools.setPool(AGENT, EPOCH + 1, 1_000_000 * ANTS, 80);
+        _setPool(EPOCH + 1, 1_000_000 * ANTS, 80);
         _enable();
         assertEq(policy.committedStake(AGENT, EPOCH), 0);
+    }
+
+    // ─── Buyer points above the cap ─────────────────────────────────
+
+    function test_buyerKeepsTheShareAboveTheCap() public {
+        _enable();
+        _setBuyerBps(1_000);
+        accounting.setUsage(EPOCH, AGENT, 15_000 * USD);
+        (uint256 s, uint256 b) = _points(10_000 * USD, 10_000 * USD);
+        assertEq(s, 5_000 * USD);
+        assertEq(b, 5_000 * USD + 500 * USD); // the $5,000 above the cap at 10%
+    }
+
+    function test_atTheCapOnlyTheBuyerShareIsRewarded() public {
+        _enable();
+        _setBuyerBps(1_000);
+        accounting.setUsage(EPOCH, AGENT, 25_000 * USD);
+        (uint256 s, uint256 b) = _points(1_000 * USD, 1_000 * USD);
+        assertEq(s, 0);
+        assertEq(b, 100 * USD);
+    }
+
+    function test_buyerShareStillNeedsSellerPoints() public {
+        _enable();
+        _setBuyerBps(10_000);
+        accounting.setUsage(EPOCH, AGENT, 25_000 * USD);
+        (uint256 s, uint256 b) = _points(0, 1_000 * USD);
+        assertEq(s, 0);
+        assertEq(b, 0);
+        // Buyer points above the settlement's seller points are not kept either.
+        (s, b) = _points(1_000 * USD, 3_000 * USD);
+        assertEq(b, 1_000 * USD);
+    }
+
+    function test_setBuyerBpsAboveCapStoresAndEmits() public {
+        vm.expectEmit(address(policy));
+        emit BuyerBpsAboveCapSet(1_000);
+        _setBuyerBps(1_000);
+        assertEq(policy.buyerBpsAboveCap(), 1_000);
+    }
+
+    function test_buyerBpsAboveCapIsAtMostAllOfThem() public {
+        vm.prank(owner);
+        vm.expectRevert(AntseedStakeBackedUsagePolicy.InvalidBps.selector);
+        policy.setBuyerBpsAboveCap(10_001);
+    }
+
+    function test_onlyOwnerCanSetBuyerBpsAboveCap() public {
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, address(this)));
+        policy.setBuyerBpsAboveCap(1);
     }
 
     // ─── Place in the chain ─────────────────────────────────────────
@@ -314,23 +389,32 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
 
     // ─── Properties ─────────────────────────────────────────────────
 
-    function testFuzz_neverBooksMoreThanTheRoom(uint256 used, uint256 sellerPoints, uint256 buyerPoints) public {
+    function testFuzz_neverBooksMoreThanTheRoom(
+        uint256 used,
+        uint256 sellerPoints,
+        uint256 buyerPoints,
+        uint256 buyerBps
+    ) public {
         _enable();
         used = bound(used, 0, 40_000 * USD);
         sellerPoints = bound(sellerPoints, 0, 1e30);
         buyerPoints = bound(buyerPoints, 0, 1e30);
+        buyerBps = bound(buyerBps, 0, 10_000);
+        _setBuyerBps(buyerBps);
         accounting.setUsage(EPOCH, AGENT, used);
         (uint256 s, uint256 b) = _points(sellerPoints, buyerPoints);
         uint256 room = used >= 20_000 * USD ? 0 : 20_000 * USD - used;
+        uint256 buyerBase = buyerPoints < sellerPoints ? buyerPoints : sellerPoints;
+        uint256 buyerUnderCap = buyerBase < s ? buyerBase : s;
         assertLe(s, sellerPoints);
         assertLe(s, room);
-        assertLe(b, s);
-        assertEq(b, buyerPoints < s ? buyerPoints : s);
+        assertLe(b, buyerBase);
+        assertEq(b, buyerUnderCap + (buyerBase - buyerUnderCap) * buyerBps / 10_000);
     }
 
     function testFuzz_capIsLinearInStake(uint256 stake) public {
         stake = bound(stake, 0, 1e30);
-        pools.setPool(AGENT, EPOCH - 2, stake, 80);
+        _setPool(EPOCH - 2, stake, 80);
         _enable();
         assertEq(_cap(), stake * POINTS_PER_ANTS / ANTS);
     }

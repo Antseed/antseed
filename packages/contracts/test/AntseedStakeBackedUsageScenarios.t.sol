@@ -13,25 +13,7 @@ import { AntseedSellerRegistry } from "../sellers/AntseedSellerRegistry.sol";
 import { MockERC8004Registry } from "./mocks/MockERC8004Registry.sol";
 import { MockLegacySellerStaking } from "./mocks/MockLegacySellerStaking.sol";
 import { MockVerificationResults } from "./mocks/MockVerificationResults.sol";
-
-/// A modifier that returns fixed shares of the points it receives, in basis points.
-contract ShareModifierMock {
-    uint256 public sellerBps;
-    uint256 public buyerBps;
-
-    constructor(uint256 sellerBps_, uint256 buyerBps_) {
-        sellerBps = sellerBps_;
-        buyerBps = buyerBps_;
-    }
-
-    function points(bytes32, address, address, uint256 sellerPoints, uint256 buyerPoints)
-        external
-        view
-        returns (uint256, uint256)
-    {
-        return (sellerPoints * sellerBps / 10_000, buyerPoints * buyerBps / 10_000);
-    }
-}
+import { MockPointsModifier } from "./AntseedPointsPolicyRegistry.t.sol";
 
 /// Scenarios for the stake-backed usage policy, run against the real seller pools, seller
 /// registry, usage accounting, policy registry and verification points policy. The identity
@@ -139,6 +121,13 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         assertEq(accounting.buyerUsageTotal(buyer).points - inTotal, booked, "buyer points in total");
     }
 
+    /// Put `modifier_` in the chain just before the cap, which stays last.
+    function _insertBeforeCap(address modifier_) internal {
+        policies.removePolicy(address(policy));
+        policies.registerPolicy(modifier_);
+        policies.registerPolicy(address(policy));
+    }
+
     function _cap(address seller) internal view returns (uint256) {
         (uint256 cap,) = policy.pointsCap(seller);
         return cap / USD;
@@ -236,6 +225,44 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         assertEq(_use(steadyB, agentB, 100_000) + _use(entrant, agent, 100_000), 40_000);
     }
 
+    function test_aMovedPositionCannotBackTheDestinationThroughStakeAboutToExpire() public {
+        // The destination's own stake is active this epoch only; the moved position takes over
+        // from the next one, so every epoch of the window has 1M ANTS in the destination.
+        (address entrant, uint256 agent) = _seller("entrant");
+        _stake(entrant, agent, 1_000_000, 1);
+        address staker = makeAddr("mover");
+        uint256 id = _stake(staker, agentB, 1_000_000, 104);
+        _next();
+        // The source fills its cap against the position first.
+        assertEq(_use(steadyB, agentB, 100_000), 40_000);
+
+        vm.prank(staker);
+        pools.moveStake(id, agent);
+        // The stake active in the destination now has one epoch of power left, so it backs a
+        // tenth of itself at most: the moved position does not back a second cap this epoch.
+        assertEq(_cap(entrant), 2_000);
+        assertEq(_use(entrant, agent, 100_000), 2_000);
+
+        _next();
+        assertEq(_cap(entrant), 20_000);
+    }
+
+    // ═════════════════════════════════════════════════════════════════
+    // Buyer points above the cap
+    // ═════════════════════════════════════════════════════════════════
+    function test_aboveTheCapBuyersKeepTheirShareAndTheSellerNothing() public {
+        policy.setBuyerBpsAboveCap(1_000); // 10%
+        uint256 e = currentEpoch();
+        accounting.accruePoints(bytes32(0), buyer, steadyA, 50_000 * USD);
+        accounting.accruePoints(bytes32(0), buyer, steadyA, 10_000 * USD);
+        // The seller side stops at the $40,000 cap; the buyer also gets 10% of the $20,000 above.
+        assertEq(accounting.agentPoolPointsByEpoch(e, agentA), 40_000 * USD);
+        assertEq(accounting.buyerAgentUsageTotal(buyer, agentA).points, 42_000 * USD);
+        // The cap still resets each epoch.
+        _next();
+        assertEq(_use(steadyA, agentA, 10_000), 10_000);
+    }
+
     // ═════════════════════════════════════════════════════════════════
     // Splitting
     // ═════════════════════════════════════════════════════════════════
@@ -280,9 +307,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         AntseedVerificationPointsPolicy verification =
             new AntseedVerificationPointsPolicy(address(counts), address(accounting), 1_000, address(this));
         verification.setPenaltyBps(400);
-        policies.removePolicy(address(policy));
-        policies.registerPolicy(address(verification));
-        policies.registerPolicy(address(policy));
+        _insertBeforeCap(address(verification));
         counts.set(agentA, 2, 0); // 1.2x
         counts.set(agentB, 0, 1); // 0.96x
 
@@ -301,10 +326,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     }
 
     function test_buyerPointsStayWithinTheCapWhenAnEarlierModifierHalvesTheSellerSide() public {
-        ShareModifierMock halve = new ShareModifierMock(5_000, 10_000);
-        policies.removePolicy(address(policy));
-        policies.registerPolicy(address(halve));
-        policies.registerPolicy(address(policy));
+        _insertBeforeCap(address(new MockPointsModifier(5_000, 10_000, false)));
 
         // Six settlements of $20,000: the seller side books $10,000 each until the $40,000 cap.
         uint256 sellerBooked;
@@ -318,10 +340,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     }
 
     function test_buyerPointsNeverExceedSellerPoints() public {
-        ShareModifierMock halveBuyer = new ShareModifierMock(10_000, 5_000);
-        policies.removePolicy(address(policy));
-        policies.registerPolicy(address(halveBuyer));
-        policies.registerPolicy(address(policy));
+        _insertBeforeCap(address(new MockPointsModifier(10_000, 5_000, false)));
         accounting.accruePoints(bytes32(0), buyer, steadyA, 1_000 * USD);
         assertEq(accounting.agentPoolPointsByEpoch(currentEpoch(), agentA), 1_000 * USD);
         assertEq(accounting.buyerAgentUsageTotal(buyer, agentA).points, 500 * USD);
@@ -330,8 +349,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     function test_aModifierAfterTheCapStopsAllPoints() public {
         // A bonus appended after the cap could raise points past it, so the cap reverts and the
         // accounting books nothing for the settlement.
-        ShareModifierMock bonus = new ShareModifierMock(12_000, 12_000);
-        policies.registerPolicy(address(bonus));
+        policies.registerPolicy(address(new MockPointsModifier(12_000, 12_000, false)));
         assertEq(_usePoints(steadyA, agentA, 1_000), 0);
 
         // Moving the cap back to the end restores it.
@@ -341,8 +359,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     }
 
     function test_offItDoesNotCareWhereItSits() public {
-        ShareModifierMock bonus = new ShareModifierMock(12_000, 12_000);
-        policies.registerPolicy(address(bonus));
+        policies.registerPolicy(address(new MockPointsModifier(12_000, 12_000, false)));
         _setConfig(0);
         assertEq(_usePoints(steadyA, agentA, 1_000), 1_200 * USD);
     }
