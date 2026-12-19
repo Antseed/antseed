@@ -85,6 +85,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: /llms-connect.txt, the file agents read to connect a tool, now opens by pointing to the setup skill at https://antseed.com/skill.md for anyone starting from scratch. It never mentioned it before.
 - Website: the March 2026 blog post on private AI infrastructure no longer calls Antseed censorship-resistant, a claim Antseed does not make.
 - Website: the /coding hero and FAQ and the /agents lead and description say the best available price, replacing price superlatives the rules ban.
 - Website: the homepage hero's main action is a prompt to copy into a coding agent, which sets Antseed up with the `join-buyer` skill; the Antseed Desktop section below now links to every build ("All versions").
