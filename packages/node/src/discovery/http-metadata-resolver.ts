@@ -621,6 +621,8 @@ export class HttpMetadataResolver implements MetadataResolver {
       metadata.resolvedAtMs = resolvedAtMs;
       if (response.serverDateMs !== undefined) {
         metadata.serverDateMs = response.serverDateMs;
+      } else {
+        delete metadata.serverDateMs;
       }
       this.failedEndpoints.delete(endpointKey);
       debugLog(
