@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { parse, parseDocument } from 'yaml';
 
-import { finishConfigPatch, removeConfigPatch, writeConfigPatch, type ConfigPatchDef, type ConfigPatchModel, type ConfigPatchTarget } from './config-patch.js';
+import { configPatchNeedsModelList, finishConfigPatch, removeConfigPatch, writeConfigPatch, type ConfigPatchDef, type ConfigPatchModel, type ConfigPatchTarget } from './config-patch.js';
 
 const KEY = 'antseed_test_0123456789';
 const A = { id: 'model-a', label: 'Model A' };
@@ -226,6 +226,10 @@ for (const writer of WRITERS) {
       await writer.select(dir, C.id);
       const extra = { id: 'model-d', label: 'Model D' };
       assert.deepEqual(writeConfigPatch(patch, target([A, B], { unlistedModels: [C, extra] })), { modelIds: [A.id, B.id, C.id], defaulted: [] });
+      // Even if nothing is listed, a selected model still served by the gateway is usable.
+      const retained = writeConfigPatch(patch, target([], { unlistedModels: [C, extra] }));
+      assert.deepEqual(retained.modelIds, [C.id]);
+      assert.equal(retained.needsModelRetry, undefined);
       removeConfigPatch(patch);
     });
   });
@@ -243,11 +247,65 @@ for (const writer of LISTING_WRITERS) {
       // Without the flag, an empty list still reads as one that didn't load.
       writeConfigPatch(patch, { origin: 'http://localhost:8379', apiKey: KEY, models: [] });
       assert.deepEqual(await writer.listed(dir), [A.id, B.id]);
-      writeConfigPatch(patch, target([]));
+      const empty = writeConfigPatch(patch, target([]));
+      assert.equal(empty.needsModelRetry, writer.name === 'Hermes' || configPatchNeedsModelList(patch) ? true : undefined);
+      if (writer.name === 'Hermes') {
+        assert.equal((await readYaml(patch.configPath))['providers']['antseed']['discover_models'], false);
+      }
       assert.deepEqual(await writer.listed(dir), []);
       // The models come back.
-      writeConfigPatch(patch, target([A]));
+      assert.equal(writeConfigPatch(patch, target([A])).needsModelRetry, undefined);
       assert.deepEqual(await writer.listed(dir), [A.id]);
+      removeConfigPatch(patch);
+    });
+  });
+}
+
+for (const writer of LISTING_WRITERS) {
+  test(`${writer.name}: a write without the list says whether the config still has saved models`, async () => {
+    await withDir(async (dir) => {
+      const patch = writer.patch(dir);
+      const unread = { ...target([]), modelsLoaded: false };
+      // A first connect while the list can't be read: nothing saved, so the tool has nothing to pick.
+      const first = writeConfigPatch(patch, unread);
+      assert.equal(first.savedModelsKept, false);
+      assert.equal(first.needsModelRetry, configPatchNeedsModelList(patch) ? true : undefined);
+      assert.deepEqual(await writer.listed(dir), []);
+      // Once the list loads it is written, and a later failed read keeps it.
+      assert.equal(writeConfigPatch(patch, target([A, B])).savedModelsKept, undefined);
+      assert.equal(writeConfigPatch(patch, unread).savedModelsKept, true);
+      assert.deepEqual(await writer.listed(dir), [A.id, B.id]);
+      removeConfigPatch(patch);
+    });
+  });
+}
+
+test('only the tools that pick from a list in their config need the gateway\'s list to be usable', async () => {
+  await withDir(async (dir) => {
+    // goose and Hermes list models too, but discover them when their config has none.
+    const discovers = ['goose', 'Hermes'];
+    for (const writer of WRITERS) {
+      assert.equal(configPatchNeedsModelList(writer.patch(dir)), LISTING_WRITERS.includes(writer) && !discovers.includes(writer.name), writer.name);
+    }
+  });
+});
+
+for (const writer of WRITERS.filter((candidate) => ['goose', 'Hermes'].includes(candidate.name))) {
+  test(`${writer.name}: written without the list and with none saved, the config leaves model discovery on`, async () => {
+    await withDir(async (dir) => {
+      const patch = writer.patch(dir);
+      assert.equal(writeConfigPatch(patch, { ...target([]), modelsLoaded: false }).savedModelsKept, false);
+      if (writer.name === 'Hermes') {
+        // No models listed and discovery not switched off: Hermes asks the gateway.
+        const provider = (await readYaml(patch.configPath))['providers']['antseed'];
+        assert.deepEqual(Object.keys(provider['models'] ?? {}), []);
+        assert.notEqual(provider['discover_models'], false);
+      } else {
+        // No static model list for the custom provider: goose fetches the gateway's.
+        const custom = await readJson(path.join(dir, 'custom_providers', 'custom_antseed.json'));
+        assert.notEqual(custom['dynamic_models'], false);
+        assert.ok(!Array.isArray(custom['models']) || custom['models'].length === 0);
+      }
       removeConfigPatch(patch);
     });
   });

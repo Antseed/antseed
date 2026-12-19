@@ -11,6 +11,7 @@ import {
   ROUTED_MODEL_ALIAS,
   backupConfigFile,
   forgetSelection,
+  keptModels,
   pickModel,
   readSelection,
   rememberSelection,
@@ -218,7 +219,7 @@ export function applyGooseCustomProviderToFile(filePath: string, patch: GooseCon
   const selected = pick.selected ?? (owned && !legacyPatch ? previousModel : undefined);
   const models = t.modelsLoaded
     ? pick.models.map((model) => ({ name: model.id, context_limit: ANTSEED_MODEL_CONTEXT_WINDOW }))
-    : existingProvider.models;
+    : keptModels(t, existingProvider.models);
   if (!owned) rememberGooseSelection(filePath, previous);
   // Everything from here to the config write comes undone together on a
   // failure, so goose keeps a provider and selection that match: the user's own

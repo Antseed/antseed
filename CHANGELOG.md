@@ -8,6 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- Connected apps (desktop, `@antseed/connected-apps`): an app that picks only from the model list in its config (OpenCode, pi, Crush, Zed, Droid) is no longer left with no models while its card says connected. Connecting it while the gateway's model list can't be read now fails with the reason, writes nothing, and the card offers Connect again; goose and Hermes, which find the gateway's models themselves when their config lists none, still connect. When a reconnect (at launch, or after a gateway, key or privacy change) can't read the list and such an app has no models saved yet, for example after quit took a local gateway's patch off, the desktop reads the list again in the background (after 5, 15, 30, 60 and 120 seconds, once per gateway key, without holding up Connect or Disconnect) and re-patches the app once the gateway answers, then shows the error if it never does. A connected app showing an error now offers Retry and Disconnect on its card instead of neither. Models already saved are still kept through a failed read.
 - Node (`@antseed/node`): connection and SDP auth verification now checks the nonce replay guard read-only before signature verification and records a nonce only after its signature verifies, so forged envelopes cannot fill the replay cache or evict accepted nonces.
 - Website: on a phone, the homepage hero again offers the Telegram guide into Antseed Desktop ("Get Antseed Desktop →"); computers keep the prompt for a coding agent.
 

@@ -1117,8 +1117,18 @@ button.appCardName:hover {
   cursor: pointer;
 }
 
+/* A connected app with an error: Retry and Disconnect, shown the same way. */
+.appErrorActions {
+  display: flex;
+  gap: 6px;
+  visibility: hidden;
+  justify-self: start;
+}
+
 .appCard:hover .appDisconnect,
-.appCard:focus-within .appDisconnect {
+.appCard:focus-within .appDisconnect,
+.appCard:hover .appErrorActions,
+.appCard:focus-within .appErrorActions {
   visibility: visible;
 }
 
