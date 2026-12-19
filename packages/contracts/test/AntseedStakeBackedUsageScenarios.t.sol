@@ -94,7 +94,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     }
 
     function _stakeMaxLock(address staker, uint256 agentId, uint256 ants) internal {
-        uint256 id = _stake(staker, agentId, ants, 104);
+        uint256 id = _stake(staker, agentId, ants, pools.MAX_STAKE_EPOCHS());
         vm.prank(staker);
         pools.enableMaxLock(id);
     }
@@ -303,9 +303,9 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     // ═════════════════════════════════════════════════════════════════
     // Other modifiers
     // ═════════════════════════════════════════════════════════════════
-    function test_capIsOnBookedPointsAfterTheOtherModifiers() public {
+    function test_verificationScalesTheCap() public {
         // The real verification policy runs before the cap: +10% per verified service,
-        // -4% x (DIFF services)^2. The cap is on the points booked after it.
+        // -4% x (DIFF services)^2. The cap is scaled by the same factor as the points.
         MockVerificationResults counts = new MockVerificationResults();
         AntseedVerificationPointsPolicy verification =
             new AntseedVerificationPointsPolicy(address(counts), address(accounting), 1_000, address(this));
@@ -317,29 +317,33 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         // Below the cap the bonus and penalty apply as usual.
         assertEq(_usePoints(steadyA, agentA, 10_000), 12_000 * USD);
         assertEq(_usePoints(steadyB, agentB, 10_000), 9_600 * USD);
-        // At the cap, both book exactly the cap: the bonus pool gets there on less usage.
-        assertEq(_usePoints(steadyA, agentA, 100_000), 28_000 * USD);
-        assertEq(_usePoints(steadyB, agentB, 100_000), 10_400 * USD);
+        // The same $40,000 and $20,000 of usage fill each cap: $48,000 and $19,200 of points.
+        assertEq(_cap(steadyA), 48_000);
+        assertEq(_cap(steadyB), 19_200);
+        assertEq(_usePoints(steadyA, agentA, 100_000), 36_000 * USD);
+        assertEq(_usePoints(steadyB, agentB, 100_000), 9_600 * USD);
         assertEq(_usePoints(steadyA, agentA, 100_000), 0);
 
-        // Five DIFF services remove everything, at any volume.
+        // Five DIFF services remove everything, at any volume, and the cap with it.
         _next();
         counts.set(agentB, 0, 5);
+        assertEq(_cap(steadyB), 0);
         assertEq(_usePoints(steadyB, agentB, 100_000), 0);
     }
 
     function test_buyerPointsStayWithinTheCapWhenAnEarlierModifierHalvesTheSellerSide() public {
         _insertBeforeCap(address(new MockPointsModifier(5_000, 10_000, false)));
 
-        // Six settlements of $20,000: the seller side books $10,000 each until the $40,000 cap.
+        // The halving scales the cap to $20,000 of points. Six settlements of $20,000 book
+        // $10,000 each until it is full.
         uint256 sellerBooked;
         for (uint256 i = 0; i < 6; ++i) {
             sellerBooked += _usePoints(steadyA, agentA, 20_000);
         }
-        assertEq(sellerBooked, 40_000 * USD);
+        assertEq(sellerBooked, 20_000 * USD);
         // _usePoints checks the buyer booked the same as the seller each time, so the buyer's
         // total with the pool is within the cap too.
-        assertEq(accounting.buyerAgentUsageTotal(buyer, agentA).points, 40_000 * USD);
+        assertEq(accounting.buyerAgentUsageTotal(buyer, agentA).points, 20_000 * USD);
     }
 
     function test_buyerPointsNeverExceedSellerPoints() public {
@@ -349,16 +353,13 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         assertEq(accounting.buyerAgentUsageTotal(buyer, agentA).points, 500 * USD);
     }
 
-    function test_aModifierAfterTheCapStopsAllPoints() public {
-        // A bonus appended after the cap could raise points past it, so the cap reverts and the
-        // accounting books nothing for the settlement.
+    function test_aModifierAfterTheCapMovesPointsByItsOwnFactor() public {
+        // A bonus appended after the cap: points still flow, and the cap applies where it sits,
+        // so the pool books up to the bonus factor above it until the order is restored.
         policies.registerPolicy(address(new MockPointsModifier(12_000, 12_000, false)));
-        assertEq(_usePoints(steadyA, agentA, 1_000), 0);
-
-        // Moving the cap back to the end restores it.
-        policies.removePolicy(address(policy));
-        policies.registerPolicy(address(policy));
         assertEq(_usePoints(steadyA, agentA, 1_000), 1_200 * USD);
+        assertEq(_usePoints(steadyA, agentA, 100_000), 46_560 * USD); // $38,800 of room, x1.2
+        assertEq(_usePoints(steadyA, agentA, 100_000), 0);
     }
 
     function test_offItDoesNotCareWhereItSits() public {

@@ -5,6 +5,7 @@ import "forge-std/Script.sol";
 
 import { IAntseedPointsPolicyRegistry } from "../../../interfaces/IAntseedPointsPolicyRegistry.sol";
 import { IAntseedRegistry } from "../../../interfaces/IAntseedRegistry.sol";
+import { IAntseedUsageAccounting } from "../../../interfaces/IAntseedUsageAccounting.sol";
 import { AntseedLegacyRewardsPoolRegistry } from "../../../rewards/AntseedLegacyRewardsPoolRegistry.sol";
 
 interface IAntseedRegistryFlipAdmin is IAntseedRegistry {
@@ -13,9 +14,8 @@ interface IAntseedRegistryFlipAdmin is IAntseedRegistry {
     function setStaking(address staking) external;
 }
 
-interface IUsageAccountingLike {
+interface IUsageAccountingGate {
     function emissionsGate() external view returns (address);
-    function pointsPolicy() external view returns (address);
 }
 
 interface IEmissionsGateClock {
@@ -144,9 +144,9 @@ contract M001CutoverRecognizedUsage is Script {
         bool emissionsDone = currentEmissions == usageAccounting;
         bool stakingDone = registry.staking() == sellerRegistry;
 
-        IUsageAccountingLike accounting = IUsageAccountingLike(usageAccounting);
-        IEmissionsGateClock gate = IEmissionsGateClock(accounting.emissionsGate());
-        IPointsPolicyRegistryLike pointsPolicyRegistry = IPointsPolicyRegistryLike(accounting.pointsPolicy());
+        IEmissionsGateClock gate = IEmissionsGateClock(IUsageAccountingGate(usageAccounting).emissionsGate());
+        IPointsPolicyRegistryLike pointsPolicyRegistry =
+            IPointsPolicyRegistryLike(address(IAntseedUsageAccounting(usageAccounting).pointsPolicy()));
         (address verificationController, uint32 verificationShareBps, bool verificationEditable) =
             gate.minters(VERIFICATION_MINTER_ID);
         require(verificationController == verificationWallet, "unexpected verification controller");

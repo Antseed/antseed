@@ -3,7 +3,9 @@ pragma solidity ^0.8.24;
 
 import { Test } from "forge-std/Test.sol";
 import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
+import { IAntseedPointsPolicyRegistry } from "../interfaces/IAntseedPointsPolicyRegistry.sol";
 import { AntseedStakeBackedUsagePolicy } from "../policies/AntseedStakeBackedUsagePolicy.sol";
+import { MockPointsModifier } from "./mocks/MockPointsModifier.sol";
 
 /// Stand-in for AntseedSellerPools: stake and power (stake x epochs left) per pool per epoch.
 contract StakeBackedPoolsMock {
@@ -56,7 +58,7 @@ contract StakeBackedAccountingMock {
 }
 
 /// Stand-in for AntseedPointsPolicyRegistry: the ordered list of modifiers.
-contract PolicyListMock {
+contract PolicyListMock is IAntseedPointsPolicyRegistry {
     address[] internal _policies;
 
     function set(address[] calldata list) external {
@@ -77,6 +79,7 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
     StakeBackedAccountingMock accounting;
     PolicyListMock registry;
     AntseedStakeBackedUsagePolicy policy;
+    address neutral; // an earlier modifier that leaves points as they are
 
     address owner = address(0xA11CE);
     address seller = address(0x100);
@@ -95,6 +98,7 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         registry = new PolicyListMock();
         accounting.setPointsPolicy(address(registry));
         accounting.setEpoch(EPOCH);
+        neutral = address(new MockPointsModifier(10_000, 10_000, false));
         // 1M ANTS at max lock: a $20,000 cap.
         _setPool(EPOCH, 1_000_000 * ANTS, 104);
         _deploy();
@@ -110,7 +114,7 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
 
     function _deploy() internal {
         policy = new AntseedStakeBackedUsagePolicy(address(accounting), owner);
-        _order(address(0xBEEF), address(policy));
+        _order(neutral, address(policy));
     }
 
     function _order(address first, address second) internal {
@@ -157,8 +161,8 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         assertEq(b, 100 * USD);
     }
 
-    function test_offDoesNotCheckItsPlace() public {
-        _order(address(policy), address(0xBEEF));
+    function test_offDoesNotReadTheOtherModifiers() public {
+        _order(address(new MockPointsModifier(10_000, 10_000, true)), address(policy));
         (uint256 s,) = _points(1, 1);
         assertEq(s, 1);
     }
@@ -221,15 +225,24 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         assertEq(b, 0);
     }
 
-    function test_usesTheFirstRewardedEpochBeforeItStarts() public {
+    function test_beforeTheFirstRewardedEpochStakeIsCurrentAndBookedPointsAreThere() public {
+        accounting.setFirstRewardedEpoch(EPOCH + 1);
+        _deploy();
+        _enable();
+        // Stake is read for the epoch the usage settles in.
+        assertEq(_cap(), 20_000 * USD);
+        // Booked points are read where the ledger keeps them.
+        accounting.setUsage(EPOCH + 1, AGENT, 20_000 * USD);
+        (uint256 s,) = _points(1, 1);
+        assertEq(s, 0);
+    }
+
+    function test_stakeActivatingInTheFirstRewardedEpochDoesNotCountBefore() public {
         accounting.setFirstRewardedEpoch(EPOCH + 1);
         _deploy();
         _setPool(EPOCH + 1, 500_000 * ANTS, 104);
         _enable();
-        assertEq(_cap(), 10_000 * USD);
-        accounting.setUsage(EPOCH + 1, AGENT, 10_000 * USD);
-        (uint256 s,) = _points(1, 1);
-        assertEq(s, 0);
+        assertEq(_cap(), 0);
     }
 
     // ─── Committed stake ────────────────────────────────────────────
@@ -324,20 +337,47 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         policy.setBuyerBpsAboveCap(1);
     }
 
-    // ─── Place in the chain ─────────────────────────────────────────
+    // ─── Earlier modifiers ──────────────────────────────────────────
 
-    function test_revertsWhenNotTheLastModifier() public {
+    function test_capFollowsTheEarlierModifiersFactor() public {
         _enable();
-        _order(address(policy), address(0xBEEF));
-        vm.expectRevert(AntseedStakeBackedUsagePolicy.NotLastModifier.selector);
-        _points(1, 1);
+        _order(address(new MockPointsModifier(12_000, 12_000, false)), address(policy));
+        assertEq(_cap(), 24_000 * USD);
+        _order(address(new MockPointsModifier(9_600, 9_600, false)), address(policy));
+        assertEq(_cap(), 19_200 * USD);
     }
 
-    function test_revertsWhenNotRegistered() public {
+    function test_factorsChainInRegistryOrder() public {
+        _enable();
+        address[] memory list = new address[](3);
+        list[0] = address(new MockPointsModifier(12_000, 12_000, false));
+        list[1] = address(new MockPointsModifier(5_000, 5_000, false));
+        list[2] = address(policy);
+        registry.set(list);
+        assertEq(_cap(), 12_000 * USD);
+    }
+
+    function test_anEarlierModifierThatZeroesTheSellerZeroesTheCap() public {
+        _enable();
+        _order(address(new MockPointsModifier(0, 10_000, false)), address(policy));
+        assertEq(_cap(), 0);
+        (uint256 s, uint256 b) = _points(1_000 * USD, 1_000 * USD);
+        assertEq(s, 0);
+        assertEq(b, 0);
+    }
+
+    function test_modifiersAfterItDoNotChangeTheCap() public {
+        _enable();
+        _order(address(policy), address(new MockPointsModifier(20_000, 20_000, false)));
+        assertEq(_cap(), 20_000 * USD);
+        (uint256 s,) = _points(30_000 * USD, 30_000 * USD);
+        assertEq(s, 20_000 * USD);
+    }
+
+    function test_unregisteredItCapsAtTheBareRate() public {
         _enable();
         registry.set(new address[](0));
-        vm.expectRevert(AntseedStakeBackedUsagePolicy.NotLastModifier.selector);
-        _points(1, 1);
+        assertEq(_cap(), 20_000 * USD);
     }
 
     // ─── Owner settings ─────────────────────────────────────────────
