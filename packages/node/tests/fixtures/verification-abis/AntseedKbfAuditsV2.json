@@ -119,19 +119,6 @@
     },
     {
       "type": "function",
-      "name": "buyerPenaltyShareBps",
-      "inputs": [],
-      "outputs": [
-        {
-          "name": "",
-          "type": "uint16",
-          "internalType": "uint16"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
       "name": "checkReports",
       "inputs": [
         {
@@ -795,11 +782,6 @@
           "name": "penaltyBpsPerDiffSq_",
           "type": "uint16",
           "internalType": "uint16"
-        },
-        {
-          "name": "buyerPenaltyShareBps_",
-          "type": "uint16",
-          "internalType": "uint16"
         }
       ],
       "outputs": [],
@@ -1045,12 +1027,6 @@
           "type": "uint16",
           "indexed": false,
           "internalType": "uint16"
-        },
-        {
-          "name": "buyerPenaltyShareBps",
-          "type": "uint16",
-          "indexed": false,
-          "internalType": "uint16"
         }
       ],
       "anonymous": false
@@ -1153,7 +1129,7 @@
           "internalType": "uint256"
         },
         {
-          "name": "clears",
+          "name": "roundNonce",
           "type": "uint256",
           "indexed": false,
           "internalType": "uint256"

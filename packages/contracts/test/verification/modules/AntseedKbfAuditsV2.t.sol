@@ -502,7 +502,10 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         _report(auditorB, DIFF);
         bytes32[] memory services = new bytes32[](1);
         services[0] = SERVICE_A;
+        vm.expectEmit(true, true, false, true, address(kbf));
+        emit AntseedKbfAuditsV2.ModelServiceCleared(agentId, SERVICE_A, EPOCH, 3);
         kbf.clearModelServiceStatuses(agentId, services);
+        assertEq(kbf.reportRound(agentId, SERVICE_A), 3);
         assertEq(uint8(_verdict()), 0);
         _report(auditorC, DIFF);
         assertEq(uint8(_verdict()), 0, "a fresh round needs two auditors again");
@@ -925,7 +928,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(_effect().sellerBonusBps, 200);
         _submit(auditorA, MODEL_A, _one(agentId, SERVICE_B, SAME));
         assertEq(_effect().sellerBonusBps, 400);
-        kbf.setEffectParams(1_000, 1_500, 400, 0);
+        kbf.setEffectParams(1_000, 1_500, 400);
         assertEq(_effect().sellerBonusBps, 1_500, "capped at maxBonusBps");
         assertEq(_effect().flags, 0);
     }
@@ -935,17 +938,18 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         _report(auditorB, DIFF);
         IVerificationModule.Effect memory e = _effect();
         assertEq(e.sellerCapBps, BPS - 400);
-        assertEq(e.buyerCapBps, BPS - 400, "buyers are cut as much as the seller by default");
+        assertEq(e.buyerCapBps, BPS - 400, "seller and buyers are cut symmetrically");
         assertEq(e.sellerBonusBps, 0);
         assertEq(e.flags & 1, 1, "fault");
 
         _submit(auditorA, MODEL_A, _one(agentId, SERVICE_B, DIFF));
         _submit(auditorB, MODEL_A, _one(agentId, SERVICE_B, DIFF));
         assertEq(_effect().sellerCapBps, BPS - 1_600, "2^2 * 400");
-        kbf.setEffectParams(200, 5_000, 4_000, 5_000);
+        assertEq(_effect().buyerCapBps, BPS - 1_600, "2^2 * 400 symmetrically");
+        kbf.setEffectParams(200, 5_000, 4_000);
         e = _effect();
         assertEq(e.sellerCapBps, 0, "saturates at zero");
-        assertEq(e.buyerCapBps, BPS / 2, "buyers take half the penalty");
+        assertEq(e.buyerCapBps, 0, "buyers saturate at zero symmetrically");
     }
 
     /// @dev Live SAMEs and DIFFs apply together: the SAME bonus, the DIFF cap and the fault flag. The
@@ -973,7 +977,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
 
     /// @dev A zero bonus parameter leaves only the DIFF cap.
     function test_effect_diffWithZeroBonusCarriesNoBonus() public {
-        kbf.setEffectParams(0, 5_000, 400, 10_000);
+        kbf.setEffectParams(0, 5_000, 400);
         _submit(auditorA, MODEL_A, _one(agentId, SERVICE_B, SAME));
         _report(auditorA, DIFF);
         _report(auditorB, DIFF);
@@ -996,10 +1000,10 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(_settledBps(), 10_200);
         uint16[2][2] memory zeroed = [[uint16(0), 5_000], [uint16(200), 0]];
         for (uint256 i; i < zeroed.length; ++i) {
-            kbf.setEffectParams(zeroed[i][0], zeroed[i][1], 400, 10_000);
+            kbf.setEffectParams(zeroed[i][0], zeroed[i][1], 400);
             _assertNeutral();
             assertEq(_settledBps(), BPS);
-            kbf.setEffectParams(200, 5_000, 400, 10_000);
+            kbf.setEffectParams(200, 5_000, 400);
             assertEq(_settledBps(), 10_200, "restored at once");
         }
     }
@@ -1022,17 +1026,14 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
 
     function test_effect_paramsValidation() public {
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        kbf.setEffectParams(1_001, 5_000, 400, 0);
+        kbf.setEffectParams(1_001, 5_000, 400);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        kbf.setEffectParams(200, 5_001, 400, 0);
+        kbf.setEffectParams(200, 5_001, 400);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        kbf.setEffectParams(200, 5_000, 10_001, 0);
-        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        kbf.setEffectParams(200, 5_000, 400, 10_001);
+        kbf.setEffectParams(200, 5_000, 10_001);
         assertEq(kbf.bonusBpsPerSame(), 200);
         assertEq(kbf.maxBonusBps(), 5_000);
         assertEq(kbf.penaltyBpsPerDiffSq(), 400);
-        assertEq(kbf.buyerPenaltyShareBps(), 10_000);
     }
 
     // ── checks ───────────────────────────────────────────────────────
