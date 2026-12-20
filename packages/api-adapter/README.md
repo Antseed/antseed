@@ -64,8 +64,8 @@ const result = transformRequest(incomingRequest, {
   to: 'openai-chat-completions',
 });
 if (result) {
-  const { request, streamRequested, requestedModel } = result;
-  // forward `request` to the provider
+  const { request, streamRequested, requestedModel, structuredOutput } = result;
+  // forward `request` to the provider, and pass `structuredOutput` to response adaptation
 }
 
 // Buyer sent an Anthropic request; provider only speaks OpenAI Responses
@@ -88,6 +88,7 @@ const adapted = transformResponse(providerResponse, {
   to: 'anthropic-messages',
   streamRequested: false,
   fallbackModel: 'claude-sonnet',
+  structuredOutput,
 });
 
 // Provider returned an OpenAI Responses response; buyer expects Anthropic
@@ -96,6 +97,7 @@ const adaptedFromResponses = transformResponse(providerResponse, {
   to: 'anthropic-messages',
   streamRequested: false,
   fallbackModel: 'claude-sonnet',
+  structuredOutput,
 });
 ```
 
@@ -110,6 +112,7 @@ const adapter = createStreamingAdapter({
   from: 'openai-chat-completions',
   to: 'anthropic-messages',
   fallbackModel: 'claude-sonnet',
+  structuredOutput,
 });
 if (!adapter) throw new Error('Unsupported stream transform');
 
@@ -192,7 +195,7 @@ Tells the two apart, and lets a router skip such a target before it translates: 
 
 When the client sends the item or the `thinking` block back in a request for that same model, ignoring case and a provider prefix, its text goes to the model as `reasoning_content`; for any other model it is dropped. `withoutAdapterReasoningItems(request)` removes these items from a Responses request bound for a Responses seller, and `withoutAdapterThinkingBlocks(request)` removes these `thinking` blocks from a Messages request bound for a Messages seller. Neither changes anything else.
 
-It also carries `structuredOutput`: the client asked for JSON output. Pass it to `transformResponse` (or `transformResponseWithOutcome`) and to `createStreamingAdapter`. A buffered Responses answer split across text parts is then joined as it is, so JSON stays intact; without it, plain-text parts are joined on separate lines. Responses `commentary` messages are excluded from structured answer text while `final_answer` and untagged text, refusals, and tool calls stay. Messages marks a refusal only by its stop reason, after the refused text, so when a Messages stream goes to an OpenAI client with `structuredOutput` set, the adapter holds the text until the stop reason arrives or a tool call ends the hold; if the stream closes without a stop reason while text is still held, it fails with an error rather than releasing unclassified text as JSON. The client then receives the text at once, as its answer or as a refusal, rather than piece by piece; refusal prose never reaches the JSON it parses.
+It also carries `structuredOutput`: the client asked for JSON output. Pass it to `transformResponse` (or `transformResponseWithOutcome`) and to `createStreamingAdapter`. A buffered Responses answer split across text parts is then joined as it is, so JSON stays intact; without it, plain-text parts are joined on separate lines. Responses `commentary` messages are excluded from structured answer text while `final_answer` and untagged text, refusals, and tool calls stay; untagged streamed Responses text waits until a declared phase, a tool call, or the terminal response, and tool-turn prose preambles are omitted on structured OpenAI targets. Messages marks a refusal only by its stop reason, after the refused text, so when a Messages stream goes to an OpenAI client with `structuredOutput` set, the adapter holds the text until the stop reason arrives or a tool call drops the preamble; if the stream closes without a stop reason while text is still held, it fails with an error rather than releasing unclassified text as JSON. The client then receives the text at once, as its answer or as a refusal, rather than piece by piece; refusal prose never reaches the JSON it parses.
 
 ### Responses
 
@@ -241,11 +244,13 @@ interface ServiceApiResponseTransformResult {
 }
 
 type StreamingResponseOutcome = 'completed' | 'incomplete' | 'no_answer' | 'error' | 'cut_off';
+type StreamingResponseErrorSource = 'upstream' | 'adapter';
 
 interface StreamingResponseAdapter {
   adaptStart(response: SerializedHttpResponse): SerializedHttpResponse;
   adaptChunk(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
   outcome?(): StreamingResponseOutcome | null;
+  errorSource?(): StreamingResponseErrorSource | null;
 }
 ```
 

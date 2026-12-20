@@ -1210,8 +1210,15 @@ export function normalizeAnthropicMessagesResponseBody(
   };
 }
 
+/** Tool-call turns in structured OpenAI replies omit prose preambles so JSON parsers never read them as structured output. */
+export function withoutStructuredToolText(output: CanonicalOutputItem[]): CanonicalOutputItem[] {
+  return output.some((item) => item.type === 'function_call')
+    ? output.filter((item) => item.type !== 'text')
+    : output;
+}
+
 export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmResponse): Record<string, unknown> {
-  const { text, refusal } = canonicalAnswerText(response);
+  const { text, refusal } = canonicalAnswerText(response.output);
   const toolCalls = response.output
     .filter((item): item is Extract<CanonicalOutputItem, { type: 'function_call' }> => item.type === 'function_call')
     .map((item) => ({
@@ -1323,10 +1330,10 @@ export function renderCanonicalResponseToAnthropicMessagesBody(response: Canonic
 }
 
 /** The answer's text and its refusal, each joined on its own. */
-function canonicalAnswerText(response: CanonicalLlmResponse): { text: string; refusal: string } {
+function canonicalAnswerText(output: readonly CanonicalOutputItem[]): { text: string; refusal: string } {
   let text = '';
   let refusal = '';
-  for (const item of response.output) {
+  for (const item of output) {
     if (item.type === 'text') text += item.text;
     else if (item.type === 'refusal') refusal += item.refusal;
   }

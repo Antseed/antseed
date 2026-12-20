@@ -1110,12 +1110,17 @@ describe('refusals', () => {
     expect(answer(RESPONSES, CHAT, plain).json.choices[0].message.content).toBe(`Checking.${json}`);
     expect(answer(RESPONSES, MESSAGES, plain).json.content).toEqual([{ type: 'text', text: 'Checking.' }, { type: 'text', text: json }]);
 
-    // Live SSE: commentary tagged on output_item.added is dropped while final_answer (or reused-index untagged)
-    // streams live; terminal-only replay also excludes commentary.
+    // Live SSE: commentary tagged on output_item.added, output_item.done, or response.completed
+    // (even after an unphased done) leaks zero commentary and delivers final JSON cleanly.
     const liveCases: string[][] = [
       [itemAdded(0, 'msg_1', 'commentary'), textDelta(0, 'msg_1', 'Checking.'), itemDone(0, commentary),
         itemAdded(1, 'msg_2', 'final_answer'), textDelta(1, 'msg_2', '{"ok":'), textDelta(1, 'msg_2', 'true}'), itemDone(1, finalJson),
         completed([commentary, finalJson], `Checking.${json}`)],
+      [itemAdded(0, 'msg_1'), textDelta(0, 'msg_1', 'Checking.'), itemDone(0, commentary),
+        itemAdded(1, 'msg_2', 'final_answer'), textDelta(1, 'msg_2', '{"ok":'), textDelta(1, 'msg_2', 'true}'), itemDone(1, finalJson),
+        completed([commentary, finalJson], `Checking.${json}`)],
+      [itemAdded(0, 'msg_1'), textDelta(0, 'msg_1', 'Checking.'), itemDone(0, msg('msg_1', undefined, [outText('Checking.')])),
+        itemAdded(1, 'msg_2', 'final_answer'), textDelta(1, 'msg_2', json), completed([commentary, finalJson], `Checking.${json}`)],
       [itemAdded(0, 'msg_1', 'commentary'), textDelta(0, 'msg_1', 'Checking.'), itemDone(0, commentary),
         itemAdded(0, 'msg_2'), textDelta(0, 'msg_2', '{"ok":'), textDelta(0, 'msg_2', 'true}'), itemDone(0, untaggedJson),
         completed([untaggedJson], json)],
@@ -1128,47 +1133,67 @@ describe('refusals', () => {
       expect([messagesText(messages.all), messages.outcome]).toEqual([json, 'completed']);
     }
 
-    // Untagged structured Responses streams forward text deltas live rather than buffering until response.completed.
-    const untaggedLive = [
-      itemAdded(0, 'msg_2'),
+    // Explicitly tagged final_answer streams live chunk by chunk, while untagged text waits for completion.
+    const phasedLive = [
+      itemAdded(0, 'msg_2', 'final_answer'),
       textDelta(0, 'msg_2', '{"ok":'),
       textDelta(0, 'msg_2', 'true}'),
-      itemDone(0, untaggedJson),
-      completed([untaggedJson], json),
+      itemDone(0, finalJson),
+      completed([finalJson], json),
     ];
-    const chatLive = streamChunked(CHAT, untaggedLive, true);
+    const chatLive = streamChunked(CHAT, phasedLive, true);
     expect([chatContent(chatLive.perFrame[1] ?? []), chatContent(chatLive.perFrame[2] ?? []), chatLive.outcome])
       .toEqual(['{"ok":', 'true}', 'completed']);
-    const messagesLive = streamChunked(MESSAGES, untaggedLive, true);
+    const messagesLive = streamChunked(MESSAGES, phasedLive, true);
     expect([messagesText(messagesLive.perFrame[1] ?? []), messagesText(messagesLive.perFrame[2] ?? []), messagesLive.outcome])
       .toEqual(['{"ok":', 'true}', 'completed']);
 
-    // Retroactive commentary on output_item.done or response.completed after live text fails closed with an error.
-    const retroactiveCases: string[][] = [
-      [itemAdded(0, 'msg_1'), textDelta(0, 'msg_1', 'Checking.'), itemDone(0, commentary),
-        itemAdded(1, 'msg_2', 'final_answer'), textDelta(1, 'msg_2', json), completed([commentary, finalJson], `Checking.${json}`)],
-      [itemAdded(0, 'msg_1'), textDelta(0, 'msg_1', 'Checking.'), itemDone(0, msg('msg_1', undefined, [outText('Checking.')])),
-        completed([commentary, finalJson], `Checking.${json}`)],
-      [itemAdded(0, 'msg_1'), textDelta(0, 'msg_1', 'Checking.'), completed([commentary], 'Checking.')],
+    // Untagged text before a tool call flushes before tool_use on Messages (preserving block order without
+    // closing the open tool_use block) and is dropped as a tool-turn preamble on structured Chat.
+    const untaggedToolFrames = [
+      itemAdded(0, 'msg_1'),
+      textDelta(0, 'msg_1', 'Checking.'),
+      itemDone(0, msg('msg_1', undefined, [outText('Checking.')])),
+      responsesEvent({ type: 'response.output_item.added', output_index: 1, item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '' } }),
+      responsesEvent({ type: 'response.function_call_arguments.delta', output_index: 1, item_id: 'fc_1', call_id: 'call_1', delta: '{}' }),
+      itemDone(1, call),
+      completed([msg('msg_1', undefined, [outText('Checking.')]), call]),
     ];
-    for (const frames of retroactiveCases) {
-      const chat = streamChunked(CHAT, frames, true);
-      expect(chat.outcome).toBe('error');
-      expect(finishReasons(chat.all)).toEqual([]);
-      expect(chat.all.some((chunk) => chunk.error !== undefined)).toBe(true);
-      const messages = streamChunked(MESSAGES, frames, true);
-      expect(messages.outcome).toBe('error');
-      expect(messages.all.some((event) => event.type === 'error')).toBe(true);
-      expect(messages.all.some((event) => event.type === 'message_stop')).toBe(false);
-    }
+    const messagesTool = streamChunked(MESSAGES, untaggedToolFrames, true);
+    const blockStarts = messagesTool.all.filter((event) => event.type === 'content_block_start').map((event) => event.content_block.type);
+    expect([blockStarts, messagesText(messagesTool.all), stopReason(messagesTool.all), messagesTool.outcome])
+      .toEqual([['text', 'tool_use'], 'Checking.', 'tool_use', 'completed']);
+    const chatTool = streamChunked(CHAT, untaggedToolFrames, true);
+    expect([chatContent(chatTool.all), finishReasons(chatTool.all), chatTool.outcome]).toEqual(['', ['tool_calls'], 'completed']);
 
-    // Commentary-only with mirrored output_text yields no answer and never leaks commentary;
+    // If text already streamed live as `final_answer` before a tool call on structured Chat, fail closed with an adapter error.
+    const liveFinalThenTool = [
+      itemAdded(0, 'msg_1', 'final_answer'),
+      textDelta(0, 'msg_1', 'Checking.'),
+      responsesEvent({ type: 'response.output_item.added', output_index: 1, item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '' } }),
+      responsesEvent({ type: 'response.function_call_arguments.delta', output_index: 1, item_id: 'fc_1', call_id: 'call_1', delta: '{}' }),
+      completed([msg('msg_1', 'final_answer', [outText('Checking.')]), call]),
+    ];
+    const leakedAdapter = createStreamingAdapter({ from: RESPONSES, to: CHAT, structuredOutput: true });
+    const leakedOut = liveFinalThenTool.flatMap((frame, index) => leakedAdapter?.adaptChunk({
+      requestId: 'r', data: encoder.encode(frame), done: index === liveFinalThenTool.length - 1,
+    }) ?? []).map((chunk) => decoder.decode(chunk.data)).join('');
+    expect([leakedAdapter?.outcome?.(), leakedAdapter?.errorSource?.()]).toEqual(['error', 'adapter']);
+    expect(finishReasons(events(leakedOut))).toEqual([]);
+    expect(leakedOut.includes('data: [DONE]')).toBe(false);
+
+    // Commentary-only with mirrored output_text yields no answer and never leaks commentary (even when tagged only at completed);
     // an empty untagged message with aggregate output_text still falls back to it.
     const onlyCommentary = body([commentary], 'Checking.');
     expect(answer(RESPONSES, CHAT, onlyCommentary, false, true)).toMatchObject({ noAnswer: true, json: { choices: [{ message: { content: null } }] } });
     expect(answer(RESPONSES, MESSAGES, onlyCommentary, false, true)).toMatchObject({ noAnswer: true, json: { content: [] } });
-    const liveOnlyCommentary = [itemAdded(0, 'msg_1', 'commentary'), textDelta(0, 'msg_1', 'Checking.'), completed([commentary], 'Checking.')];
-    expect([chatContent(streamChunked(CHAT, liveOnlyCommentary, true).all), streamChunked(CHAT, liveOnlyCommentary, true).outcome]).toEqual(['', 'no_answer']);
+    for (const frames of [
+      [itemAdded(0, 'msg_1', 'commentary'), textDelta(0, 'msg_1', 'Checking.'), completed([commentary], 'Checking.')],
+      [itemAdded(0, 'msg_1'), textDelta(0, 'msg_1', 'Checking.'), completed([commentary], 'Checking.')],
+    ]) {
+      const only = streamChunked(CHAT, frames, true);
+      expect([chatContent(only.all), only.outcome]).toEqual(['', 'no_answer']);
+    }
     const emptyUntagged = body([msg('msg_1', undefined, [])], json);
     expect(answer(RESPONSES, CHAT, emptyUntagged, false, true).json.choices[0].message.content).toBe(json);
     expect(chatContent(streamChunked(CHAT, [completed([msg('msg_1', undefined, [])], json)], true).all)).toBe(json);
@@ -1187,6 +1212,37 @@ describe('refusals', () => {
       completed([commentaryRefusal]),
     ], true);
     expect([chatContent(liveRefusal.all), chatRefusal(liveRefusal.all), liveRefusal.outcome]).toEqual(['', REFUSAL, 'completed']);
+  });
+
+  it('ends a structured Responses stream with an adapter error when a terminal refusal replaces streamed JSON', () => {
+    const refusalOnly = [{ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'refusal', refusal: REFUSAL }] }];
+    for (const phase of ['final_answer', undefined] as const) {
+      const sse = [
+        responsesEvent({ type: 'response.output_item.added', output_index: 0, item: { type: 'message', id: 'msg_1', role: 'assistant', content: [], ...(phase ? { phase } : {}) } }),
+        responsesEvent({ type: 'response.output_text.delta', output_index: 0, item_id: 'msg_1', content_index: 0, delta: '{"ok":true}' }),
+        responsesEvent({ type: 'response.completed', response: { ...responsesBody, output: refusalOnly } }),
+      ].join('');
+      for (const to of [CHAT, MESSAGES] as const) {
+        const adapter = createStreamingAdapter({ from: RESPONSES, to, structuredOutput: true });
+        const out = (adapter?.adaptChunk({ requestId: 'r', data: encoder.encode(sse), done: true }) ?? [])
+          .map((chunk) => decoder.decode(chunk.data)).join('');
+        const parsed = events(out);
+        expect([adapter?.outcome?.(), adapter?.errorSource?.()]).toEqual(['error', 'adapter']);
+        if (to === CHAT) {
+          expect(finishReasons(parsed)).toEqual([]);
+          expect(out.includes('data: [DONE]')).toBe(false);
+          expect(parsed.some((chunk) => chunk.error !== undefined)).toBe(true);
+        } else {
+          expect(parsed.some((event) => event.type === 'error')).toBe(true);
+          expect(parsed.some((event) => event.type === 'message_stop')).toBe(false);
+        }
+      }
+    }
+    // Upstream failure events still report errorSource === 'upstream'.
+    const upstreamFail = responsesEvent({ type: 'response.failed', response: { id: 'resp_1', status: 'failed', error: { code: 'server_error', message: 'boom' } } });
+    const upstreamAdapter = createStreamingAdapter({ from: RESPONSES, to: CHAT, structuredOutput: true });
+    upstreamAdapter?.adaptChunk({ requestId: 'r', data: encoder.encode(upstreamFail), done: true });
+    expect([upstreamAdapter?.outcome?.(), upstreamAdapter?.errorSource?.()]).toEqual(['error', 'upstream']);
   });
 
   it('keeps a refusal out of Responses output_text, buffered and streamed', () => {
@@ -1360,15 +1416,92 @@ describe('refusals', () => {
     expect(done).toMatchObject({ response: { output: [{}, refusalMessage], output_text: '' } });
   });
 
-  it('releases a JSON client\'s held text as its answer when a tool call follows', () => {
-    const frames = [start, block(0, 'text'), text(0, 'Checking.'), blockStop(0),
+  it('omits tool-turn prose preambles on structured Chat and Responses targets while keeping unstructured turns intact', () => {
+    const toolFrames = [start, block(0, 'text'), text(0, 'Checking.'), blockStop(0),
       responsesEvent({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'toolu_1', name: 'lookup', input: {} } }),
       responsesEvent({ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{}' } }),
       blockStop(1), messageDelta({ stop_reason: 'tool_use' }), messageStop];
-    const held = streamFrames(CHAT, frames, true);
-    // The tool call's start (frame 4) releases the text, before any stop reason.
-    expect(chatContent(held.perFrame[4] ?? [])).toBe('Checking.');
-    expect([chatContent(held.all), chatRefusal(held.all), finishReasons(held.all)]).toEqual(['Checking.', '', ['tool_calls']]);
+
+    // Live Messages -> Chat & Responses: structured omits prose preamble, keeps tool call; unstructured keeps prose.
+    const structuredChat = streamFrames(CHAT, toolFrames, true);
+    expect([chatContent(structuredChat.all), chatRefusal(structuredChat.all), finishReasons(structuredChat.all), structuredChat.outcome])
+      .toEqual(['', '', ['tool_calls'], 'completed']);
+    expect(structuredChat.all.some((chunk) => chunk.choices?.[0]?.delta?.tool_calls?.[0]?.function?.name === 'lookup')).toBe(true);
+    const plainChat = streamFrames(CHAT, toolFrames, false);
+    expect([chatContent(plainChat.all), finishReasons(plainChat.all)]).toEqual(['Checking.', ['tool_calls']]);
+
+    const structuredResponses = streamFrames(RESPONSES, toolFrames, true);
+    expect(structuredResponses.all.some((event) => event.type === 'response.output_text.delta')).toBe(false);
+    expect(structuredResponses.all.at(-1)).toMatchObject({
+      type: 'response.completed',
+      response: { output: [{ type: 'function_call', name: 'lookup', arguments: '{}' }], output_text: '' },
+    });
+    const plainResponses = streamFrames(RESPONSES, toolFrames, false);
+    expect(plainResponses.all.at(-1)).toMatchObject({
+      type: 'response.completed',
+      response: { output: [{ type: 'message', phase: 'commentary' }, { type: 'function_call', name: 'lookup' }], output_text: 'Checking.' },
+    });
+
+    // Buffered & buffered-to-SSE Messages -> Chat & Responses.
+    const messagesToolBody = {
+      ...messagesBody,
+      content: [{ type: 'text', text: 'Checking.' }, { type: 'tool_use', id: 'toolu_1', name: 'lookup', input: {} }],
+      stop_reason: 'tool_use',
+    };
+    expect(answer(MESSAGES, CHAT, messagesToolBody, false, true).json.choices[0].message)
+      .toMatchObject({ content: null, tool_calls: [{ function: { name: 'lookup', arguments: '{}' } }] });
+    expect(chatContent(answer(MESSAGES, CHAT, messagesToolBody, true, true).events)).toBe('');
+    expect(answer(MESSAGES, CHAT, messagesToolBody, false, false).json.choices[0].message.content).toBe('Checking.');
+    expect(answer(MESSAGES, RESPONSES, messagesToolBody, false, true).json)
+      .toMatchObject({ output: [{ type: 'function_call', name: 'lookup', arguments: '{}' }], output_text: '' });
+    expect(answer(MESSAGES, RESPONSES, messagesToolBody, true, true).events.some((event) => event.type === 'response.output_text.delta')).toBe(false);
+    expect(answer(MESSAGES, RESPONSES, messagesToolBody, false, false).json.output_text).toBe('Checking.');
+
+    // Buffered, buffered-to-SSE & live Chat -> Responses with prose preamble + tool call (and refusal preserved).
+    const chatToolBody = {
+      ...chatBody,
+      choices: [{
+        index: 0,
+        message: { role: 'assistant', content: 'Checking.', tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{}' } }] },
+        finish_reason: 'tool_calls',
+      }],
+    };
+    expect(answer(CHAT, RESPONSES, chatToolBody, false, true).json)
+      .toMatchObject({ output: [{ type: 'function_call', name: 'lookup', arguments: '{}' }], output_text: '' });
+    expect(answer(CHAT, RESPONSES, chatToolBody, true, true).events.some((event) => event.type === 'response.output_text.delta')).toBe(false);
+    expect(answer(CHAT, RESPONSES, chatToolBody, false, false).json)
+      .toMatchObject({ output: [{ type: 'message', phase: 'commentary' }, { type: 'function_call', name: 'lookup' }], output_text: 'Checking.' });
+
+    const chatToolStream = chatChunk({ role: 'assistant' })
+      + chatChunk({ content: 'Checking.' })
+      + chatChunk({ tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{}' } }] })
+      + chatChunk({}, 'tool_calls')
+      + 'data: [DONE]\n\n';
+    const liveChatToResponses = stream(CHAT, RESPONSES, chatToolStream, true);
+    expect(liveChatToResponses.outcome).toBe('completed');
+    expect(liveChatToResponses.events.some((event) => event.type === 'response.output_text.delta')).toBe(false);
+    expect(liveChatToResponses.events.at(-1)).toMatchObject({
+      type: 'response.completed',
+      response: { output: [{ type: 'function_call', name: 'lookup', arguments: '{}' }], output_text: '' },
+    });
+    const plainChatToResponses = stream(CHAT, RESPONSES, chatToolStream, false);
+    expect(plainChatToResponses.events.at(-1)).toMatchObject({
+      type: 'response.completed',
+      response: { output: [{ type: 'message', phase: 'commentary' }, { type: 'function_call', name: 'lookup' }], output_text: 'Checking.' },
+    });
+    // Structured Chat -> Responses without tool calls still delivers JSON text cleanly, and refusals survive tool turns.
+    const chatJsonStream = chatChunk({ role: 'assistant' }) + chatChunk({ content: '{"ok":true}' }) + chatChunk({}, 'stop') + 'data: [DONE]\n\n';
+    expect(stream(CHAT, RESPONSES, chatJsonStream, true).events.at(-1))
+      .toMatchObject({ type: 'response.completed', response: { output_text: '{"ok":true}' } });
+    const chatRefusalToolStream = chatChunk({ role: 'assistant' })
+      + chatChunk({ content: 'Checking.', refusal: REFUSAL })
+      + chatChunk({ tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{}' } }] })
+      + chatChunk({}, 'tool_calls')
+      + 'data: [DONE]\n\n';
+    expect(stream(CHAT, RESPONSES, chatRefusalToolStream, true).events.at(-1)).toMatchObject({
+      type: 'response.completed',
+      response: { output: [refusalMessage, { type: 'function_call', name: 'lookup', arguments: '{}' }], output_text: '' },
+    });
   });
 
   it('never sends a JSON client\'s held text as an answer when the stream fails, is cut, or closes without a stop reason', () => {

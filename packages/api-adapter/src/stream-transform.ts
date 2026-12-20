@@ -25,6 +25,7 @@ import {
   parseSseBlock,
   SseBlockScanner,
   type StreamingResponseAdapter,
+  type StreamingResponseErrorSource,
   type StreamingResponseOutcome,
   endedWithoutAnswer,
   NO_ANSWER_ERROR,
@@ -78,7 +79,7 @@ type CanonicalStreamEvent =
     toolCalls: CanonicalStreamToolCall[];
   }
   // The stream failed before the answer finished. `code` is the upstream's error code or type, if it names one.
-  | { type: 'response_error'; message: string; code: string | null };
+  | { type: 'response_error'; message: string; code: string | null; source?: StreamingResponseErrorSource };
 
 type AnswerDelta = Extract<CanonicalStreamEvent, { type: 'text_delta' | 'refusal_delta' }>;
 
@@ -144,6 +145,7 @@ export function createStreamingAdapter(
   // A stream ends exactly once, and says how. Normalizers report what the source said: the first ending
   // stands, nothing after it reaches the client, and a source that stopped without one was cut off.
   let ending: StreamingResponseOutcome | null = null;
+  let errorSource: StreamingResponseErrorSource | null = null;
   let sawText = false;
   let sawRefusal = false;
   let sawToolCall = false;
@@ -170,6 +172,7 @@ export function createStreamingAdapter(
         }
       } else if (event.type === 'response_error') {
         ending = 'error';
+        errorSource = event.source ?? 'upstream';
       }
     }
     if (chunk.done && ending === null) {
@@ -189,12 +192,18 @@ export function createStreamingAdapter(
     },
     adaptChunk,
     outcome: () => ending,
+    errorSource: () => errorSource,
   };
 }
 
 function createChatStreamNormalizer(options: StreamTransformInternals): ProtocolStreamNormalizer {
   const emitted: CanonicalStreamEvent[] = [];
   let responseStarted = false;
+  // For a structured Responses client, hold Chat text until we know the turn has no tool calls,
+  // so tool-turn commentary never reaches the client's JSON parser.
+  const holdToolText = options.structuredOutput && options.to === 'openai-responses';
+  let heldText: string[] | null = holdToolText ? [] : null;
+  let sawToolCall = false;
 
   const emitStart = (id: string, model: string, usage: ReportedUsage = ZERO_USAGE): void => {
     if (responseStarted) return;
@@ -209,18 +218,23 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
 
   const parser = createChatStreamParser({
     onText(delta) {
+      if (holdToolText && sawToolCall) return;
       emitStart(parser.getId(), parser.getModel());
-      emitted.push({ type: 'text_delta', delta });
+      if (heldText !== null) heldText.push(delta);
+      else emitted.push({ type: 'text_delta', delta });
     },
     onRefusal(delta) {
       emitStart(parser.getId(), parser.getModel());
       emitted.push({ type: 'refusal_delta', delta });
     },
     onReasoning(delta) {
+      if (heldText?.some((part) => part.length > 0)) return;
       emitStart(parser.getId(), parser.getModel());
       emitted.push({ type: 'reasoning_delta', delta });
     },
     onToolCallStart(index, id, name) {
+      sawToolCall = true;
+      heldText = null;
       emitStart(parser.getId(), parser.getModel());
       emitted.push({ type: 'tool_call_start', index, id, name });
     },
@@ -229,6 +243,10 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
     },
     onFinish(info) {
       emitStart(info.id, info.model, info.usage);
+      if (heldText !== null) {
+        for (const delta of heldText) emitted.push({ type: 'text_delta', delta });
+        heldText = null;
+      }
       emitted.push({
         type: 'response_done',
         id: info.id,
@@ -362,6 +380,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
             ? data.content_block as Record<string, unknown>
             : {};
           if (block.type === 'text') {
+            if (options.structuredOutput && toolCalls.size > 0) continue;
             emitStart(emitted);
             if (held) held.started = true;
             else emitted.push({ type: 'text_start' });
@@ -369,8 +388,8 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           if (block.type === 'thinking') newThinkingBlock = thoughtsSent;
           if (block.type === 'tool_use') {
             emitStart(emitted);
-            // Text with tool calls is never a refusal.
-            releaseText(emitted, false);
+            // Structured OpenAI clients parse text as JSON: drop tool-turn preambles instead of releasing them.
+            held = null;
             const blockIndex = typeof data.index === 'number' ? data.index : 0;
             const index = toolIndexForBlock(blockIndex);
             const id = typeof block.id === 'string' ? block.id : `call_${index + 1}`;
@@ -397,6 +416,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
             continue;
           }
           if (delta.type === 'text_delta' && typeof delta.text === 'string') {
+            if (options.structuredOutput && toolCalls.size > 0) continue;
             emitStart(emitted);
             if (held) {
               held.deltas.push(delta.text);
@@ -409,7 +429,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           }
           if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
             emitStart(emitted);
-            releaseText(emitted, false);
+            held = null;
             const blockIndex = typeof data.index === 'number' ? data.index : 0;
             const index = toolIndexForBlock(blockIndex);
             const existing = toolCalls.get(index) ?? { index, id: `call_${index + 1}`, name: 'tool', arguments: '' };
@@ -454,6 +474,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
               type: 'response_error',
               message: 'The upstream ended a structured response without a stop reason.',
               code: null,
+              source: 'adapter',
             });
             continue;
           }
@@ -491,9 +512,11 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
   const toolOutputIndexes = new Map<number, number>();
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
   // In structured-output mode, commentary messages are excluded from answer text.
-  // Untagged messages still stream live; a retroactive commentary tag fails closed.
+  // `final_answer` streams live; untagged text waits until a declared phase, a tool call,
+  // or the terminal response.
   const phaseByItemId = new Map<string, CanonicalResponseMessagePhase>();
   const phaseByOutputIndex = new Map<number, { phase: CanonicalResponseMessagePhase; itemId?: string }>();
+  const pendingStructured: Array<{ answer: AnswerDelta; position: PartPosition }> = [];
   const emittedTextItemIds = new Set<string>();
   const emittedTextByOutputIndex = new Map<number, Set<string | undefined>>();
   let emittedUnpositionedText = false;
@@ -541,6 +564,55 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
     const declared = normalizeResponseMessagePhase(phase);
     if (declared !== undefined) return declared === 'commentary';
     return phaseOf({ outputIndex, itemId }) === 'commentary';
+  };
+
+  const emitAnswerDelta = (answer: AnswerDelta, position: PartPosition, emitted: CanonicalStreamEvent[]): void => {
+    if (options.structuredOutput && answer.type === 'text_delta') {
+      if (position.itemId !== undefined) emittedTextItemIds.add(position.itemId);
+      if (position.outputIndex !== undefined) {
+        const ids = emittedTextByOutputIndex.get(position.outputIndex);
+        if (ids) ids.add(position.itemId);
+        else emittedTextByOutputIndex.set(position.outputIndex, new Set([position.itemId]));
+      }
+      if (position.itemId === undefined && position.outputIndex === undefined) emittedUnpositionedText = true;
+    }
+    const state = streamed[answer.type];
+    const run = state.latestRun;
+    // One position is one run, even when the item id appears, disappears or changes between its deltas.
+    if (run && run.outputIndex === position.outputIndex && run.contentIndex === position.contentIndex) {
+      if (!run.itemIdConflict && position.itemId !== undefined) {
+        if (run.itemId === undefined) {
+          run.itemId = position.itemId;
+        } else if (run.itemId !== position.itemId) {
+          // Ids that disagree name no item: the run keeps only its position.
+          run.itemId = undefined;
+          run.itemIdConflict = true;
+        }
+      }
+    } else {
+      state.latestRun = { ...position, startOffset: state.sent.length, itemIdConflict: false };
+    }
+    state.sent += answer.delta;
+    if (options.to === 'anthropic-messages') sentInOrder += answer.delta;
+    emitted.push(answer);
+  };
+
+  const flushPendingStructured = (
+    emitted: CanonicalStreamEvent[],
+    mode: 'resolved' | 'all' | 'drop-text',
+  ): void => {
+    while (pendingStructured.length > 0) {
+      const entry = pendingStructured[0];
+      if (!entry) break;
+      const phase = phaseOf(entry.position);
+      if (entry.answer.type === 'text_delta' && (phase === 'commentary' || mode === 'drop-text')) {
+        pendingStructured.shift();
+        continue;
+      }
+      if (mode === 'resolved' && entry.answer.type === 'text_delta' && phase !== 'final_answer') break;
+      pendingStructured.shift();
+      emitAnswerDelta(entry.answer, entry.position, emitted);
+    }
   };
 
   const toolIndexForOutput = (outputIndex: number): number => {
@@ -598,38 +670,24 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           if (typeof data.delta === 'string' && data.delta.length > 0) {
             const answer: AnswerDelta = { type: type === 'response.refusal.delta' ? 'refusal_delta' : 'text_delta', delta: data.delta };
             const position = partPosition(data);
-            if (options.structuredOutput && answer.type === 'text_delta') {
-              if (phaseOf(position) === 'commentary') {
-                sawStructuredCommentary = true;
+            if (options.structuredOutput) {
+              if (answer.type === 'text_delta') {
+                if (options.to !== 'anthropic-messages' && toolCalls.size > 0) continue;
+                const phase = phaseOf(position);
+                if (phase === 'commentary') {
+                  sawStructuredCommentary = true;
+                  continue;
+                }
+                if (pendingStructured.length > 0 || phase !== 'final_answer') {
+                  pendingStructured.push({ answer, position });
+                  continue;
+                }
+              } else if (pendingStructured.length > 0) {
+                pendingStructured.push({ answer, position });
                 continue;
               }
-              if (position.itemId !== undefined) emittedTextItemIds.add(position.itemId);
-              if (position.outputIndex !== undefined) {
-                const ids = emittedTextByOutputIndex.get(position.outputIndex);
-                if (ids) ids.add(position.itemId);
-                else emittedTextByOutputIndex.set(position.outputIndex, new Set([position.itemId]));
-              }
-              if (position.itemId === undefined && position.outputIndex === undefined) emittedUnpositionedText = true;
             }
-            const state = streamed[answer.type];
-            const run = state.latestRun;
-            // One position is one run, even when the item id appears, disappears or changes between its deltas.
-            if (run && run.outputIndex === position.outputIndex && run.contentIndex === position.contentIndex) {
-              if (!run.itemIdConflict && position.itemId !== undefined) {
-                if (run.itemId === undefined) {
-                  run.itemId = position.itemId;
-                } else if (run.itemId !== position.itemId) {
-                  // Ids that disagree name no item: the run keeps only its position.
-                  run.itemId = undefined;
-                  run.itemIdConflict = true;
-                }
-              }
-            } else {
-              state.latestRun = { ...position, startOffset: state.sent.length, itemIdConflict: false };
-            }
-            state.sent += answer.delta;
-            if (options.to === 'anthropic-messages') sentInOrder += answer.delta;
-            emitted.push(answer);
+            emitAnswerDelta(answer, position, emitted);
           }
           continue;
         }
@@ -645,9 +703,10 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
               if (phase) {
                 recordPhase(outputIndex, itemId, phase);
                 if (phase === 'commentary' && hasEmittedTextFor(outputIndex, itemId)) {
-                  emitted.push({ type: 'response_error', message: 'The upstream tagged streamed answer text as commentary.', code: null });
+                  emitted.push({ type: 'response_error', message: 'The upstream tagged streamed answer text as commentary.', code: null, source: 'adapter' });
                   continue;
                 }
+                flushPendingStructured(emitted, 'resolved');
               } else if (outputIndex !== undefined) {
                 const existing = phaseByOutputIndex.get(outputIndex);
                 if (existing && (doneItems.has(outputIndex) || (itemId !== undefined && existing.itemId !== undefined && existing.itemId !== itemId))) {
@@ -659,6 +718,11 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           }
           if (item.type === 'function_call') {
             emitStart(emitted);
+            // Resolve buffered untagged text before opening any tool block: OpenAI targets drop
+            // tool-turn preambles while Messages emits them ahead of tool_use in wire order.
+            if (options.structuredOutput && pendingStructured.length > 0) {
+              flushPendingStructured(emitted, options.to === 'anthropic-messages' ? 'all' : 'drop-text');
+            }
             const outputIndex = typeof data.output_index === 'number' ? data.output_index : 0;
             const index = toolIndexForOutput(outputIndex);
             const id = responseToolCallId(item.call_id ?? item.id, index);
@@ -692,9 +756,10 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
                 recordPhase(outputIndex, itemId, phase);
                 if (phase === 'commentary' && hasEmittedTextFor(outputIndex, itemId)) {
                   emitStart(emitted);
-                  emitted.push({ type: 'response_error', message: 'The upstream tagged streamed answer text as commentary.', code: null });
+                  emitted.push({ type: 'response_error', message: 'The upstream tagged streamed answer text as commentary.', code: null, source: 'adapter' });
                   continue;
                 }
+                flushPendingStructured(emitted, 'resolved');
               }
             }
           }
@@ -716,6 +781,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
             ? [...response.output.entries()]
             : [...doneItems.entries()].sort((a, b) => a[0] - b[0]);
           emitStart(emitted);
+          let omitToolText = false;
           if (options.structuredOutput) {
             let leakedCommentary = false;
             for (const [outputIndex, rawItem] of terminalOutput) {
@@ -729,13 +795,26 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
               }
             }
             if (leakedCommentary) {
-              emitted.push({ type: 'response_error', message: 'The upstream tagged streamed answer text as commentary.', code: null });
+              emitted.push({ type: 'response_error', message: 'The upstream tagged streamed answer text as commentary.', code: null, source: 'adapter' });
+              continue;
+            }
+            omitToolText = options.to !== 'anthropic-messages'
+              && (toolCalls.size > 0 || terminalOutput.some(([, rawItem]) => objectValue(rawItem).type === 'function_call'));
+            flushPendingStructured(emitted, omitToolText ? 'drop-text' : 'all');
+            if (omitToolText && streamed.text_delta.sent.trim().length > 0) {
+              emitted.push({ type: 'response_error', message: 'The upstream streamed answer text before a tool call.', code: null, source: 'adapter' });
               continue;
             }
           }
           // Text and refusals the stream left out come from the terminal response, in its order.
           const replay = unstreamedAnswerParts(
-            completedAnswerParts(terminalOutput, response.output_text, options.structuredOutput, isCommentary, sawStructuredCommentary),
+            completedAnswerParts(
+              terminalOutput,
+              response.output_text,
+              options.structuredOutput,
+              (outputIndex, itemId, phase) => omitToolText || isCommentary(outputIndex, itemId, phase),
+              sawStructuredCommentary || omitToolText,
+            ),
             streamed,
             sentInOrder,
             options,
@@ -743,7 +822,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           emitted.push(...replay.deltas);
           // Text missing before a part that already went out cannot be sent in its place: the answer is incomplete.
           if (replay.missingPrefix) {
-            emitted.push({ type: 'response_error', message: 'The upstream omitted part of the streamed answer.', code: null });
+            emitted.push({ type: 'response_error', message: 'The upstream omitted part of the streamed answer.', code: null, source: 'adapter' });
             continue;
           }
           emitCompletedResponseOutput(terminalOutput, toolCalls, toolOutputIndexes, emitted);
@@ -1588,8 +1667,11 @@ function unstreamedAnswerParts(
     }
     const delivered = sent + ofType.map(({ part }) => replayed.get(part) ?? '').join('');
     if (index < 0 && visibleLength(delivered) < visibleLength(expected)) missingPrefix = true;
-    // JSON that differs from the finished answer by even one character, apart from surrounding whitespace, has another value.
-    if (jsonText && ofType.length > 0 && delivered.trim() !== expected.trim()) missingPrefix = true;
+    // JSON that differs from the finished answer by even one character, apart from surrounding whitespace, has another value;
+    // a terminal refusal with no final text contradicts JSON that already streamed.
+    if (jsonText && (ofType.length > 0 || parts.some((part) => part.type === 'refusal_delta')) && delivered.trim() !== expected.trim()) {
+      missingPrefix = true;
+    }
   }
   if (to === 'anthropic-messages') {
     // Anything left before the furthest part streamed would arrive after it, out of order.

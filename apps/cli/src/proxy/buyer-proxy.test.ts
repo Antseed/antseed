@@ -8402,6 +8402,50 @@ test('while the first discovery runs, a routing-service request no seller can ta
   assert.deepEqual([calls.routing, calls.requests.length], [0, 0])
 })
 
+test('an explicitly empty router model allow list answers 422 even while initial discovery is still running', async () => {
+  const { proxy, peers, calls } = makeRankedRoutingFixture()
+  setRouter(proxy, { kind: 'router', service: chatRouterSelection('a', 5).service, allowedModels: [] })
+  startDiscovery(proxy, peers)
+  const res = await invokeProxy(proxy, jsonModeRequest('antseed'))
+  assert.equal(res.statusCode, 422, res.body)
+  assert.equal(JSON.parse(res.body).error.code, 'no_eligible_candidates')
+  assert.deepEqual([calls.routing, calls.requests.length], [0, 0])
+})
+
+test('ranked failover continues past a local pre-dispatch schema mismatch while keeping upstream 400s terminal', async () => {
+  const { proxy, peers, calls, client } = makeRankedRoutingFixture([200])
+  const first = peers[0]!
+  const second = peers[1]!
+  const selectRoute = client.selectRoute
+  client.selectRoute = async (...args) => {
+    const routes = await selectRoute(...args)
+    // Simulate recommendation 1 switching to Messages-only between ranking and dispatch.
+    first.providerServiceApiProtocols = { openai: { services: { 'model-a': ['anthropic-messages'], 'model-b': ['openai-chat-completions'] } } }
+    return routes
+  }
+  const served = await invokeProxy(proxy, jsonModeRequest('antseed'))
+  assert.equal(served.statusCode, 200, served.body)
+  assert.deepEqual(calls.requests.map(({ peer }) => peer.peerId), [second.peerId])
+
+  // If every recommendation mismatches locally on schema, the 400 schema error is preserved.
+  first.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'], 'model-b': ['openai-chat-completions'] } } }
+  client.selectRoute = async (...args) => {
+    const routes = await selectRoute(...args)
+    first.providerServiceApiProtocols = { openai: { services: { 'model-a': ['anthropic-messages'], 'model-b': ['openai-chat-completions'] } } }
+    second.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'], 'model-b': ['anthropic-messages'] } } }
+    return routes
+  }
+  const allMismatch = await invokeProxy(proxy, jsonModeRequest('antseed'))
+  assert.equal(allMismatch.statusCode, 400, allMismatch.body)
+  assert.equal(JSON.parse(allMismatch.body).error.param, 'response_format')
+
+  // An upstream 400 from recommendation 1 stays terminal and never retries recommendation 2.
+  const upstreamFixture = makeRankedRoutingFixture([400, 200])
+  const upstream400 = await invokeProxy(upstreamFixture.proxy, jsonModeRequest('antseed'))
+  assert.equal(upstream400.statusCode, 400, upstream400.body)
+  assert.deepEqual(upstreamFixture.calls.requests.map(({ peer }) => peer.peerId), [upstreamFixture.peers[0]!.peerId])
+})
+
 test('a routing-service request ranks a native seller the first discovery adds while the router model list loads', async () => {
   const native = makePeer('d', ['openai'])
   native.reputationScore = 90
@@ -8694,6 +8738,53 @@ test('a translated Responses stream with only a hosted tool call does not penali
     { done: true, outcome: 'incomplete-client-answer', reason: 'empty' },
     { done: true, outcome: 'incomplete-client-answer', reason: 'empty' },
   ])
+})
+
+test('a local adapter stream error on a complete seller stream reports an error without penalizing the seller, while an upstream stream error penalizes it', async (t) => {
+  const clock = makeTestClock()
+  const { cheap } = makeModelSellers()
+  cheap.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
+  const routerResults: boolean[] = []
+  const router = {
+    allowsPeerForPolicy: () => true,
+    onResult: (_peer: PeerInfo, result: { success: boolean }) => { routerResults.push(result.success) },
+  }
+  const proxy = makeBuyerProxyWithPeers([cheap], [cheap], router, clock.now, priceAndTrustPreferences)
+  const results = spyOnDispatch(t, proxy)
+
+  // 1) Local adapter translation error: seller sends a complete Responses stream whose JSON text disagrees with its delta.
+  const mismatchStream = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_m', model: 'gpt-5', status: 'in_progress', output: [] } })}\n\n`
+    + `event: response.output_item.added\ndata: ${JSON.stringify({ type: 'response.output_item.added', output_index: 0, item: { type: 'message', id: 'msg_1', role: 'assistant', phase: 'final_answer', content: [] } })}\n\n`
+    + `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', output_index: 0, item_id: 'msg_1', content_index: 0, delta: '{"a":1}' })}\n\n`
+    + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_m', model: 'gpt-5', status: 'completed', output: [{ type: 'message', id: 'msg_1', role: 'assistant', phase: 'final_answer', status: 'completed', content: [{ type: 'output_text', text: '{"a":2}' }] }], usage: { input_tokens: 5, output_tokens: 2 } } })}\n\n`
+  ;(proxy as any)._node.sendRequestStream = streamingSellers([], () => mismatchStream)
+  const adapterErrRes = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/chat/completions',
+    headers: { accept: 'text/event-stream' },
+    body: { model: 'gpt-5', stream: true, response_format: { type: 'json_object' }, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(adapterErrRes.statusCode, 200)
+  assert.match(adapterErrRes.body, /"error"/)
+  assert.doesNotMatch(adapterErrRes.body, /data: \[DONE\]/)
+  assert.deepEqual(routerResults, [true])
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 0)
+  assert.equal((proxy as any)._peerHealth.get(cheap.peerId)?.failureStreak ?? 0, 0)
+  assert.deepEqual(results, [{ done: true, outcome: 'incomplete-client-answer', reason: 'unfinished' }])
+
+  // 2) Upstream seller stream error event (`response.failed`) still penalizes the seller.
+  const upstreamErrStream = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_f', model: 'gpt-5', status: 'in_progress', output: [] } })}\n\n`
+    + `event: response.failed\ndata: ${JSON.stringify({ type: 'response.failed', response: { id: 'resp_f', model: 'gpt-5', status: 'failed', error: { code: 'server_error', message: 'upstream boom' } } })}\n\n`
+  ;(proxy as any)._node.sendRequestStream = streamingSellers([], () => upstreamErrStream)
+  const upstreamErrRes = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/chat/completions',
+    headers: { accept: 'text/event-stream' },
+    body: { model: 'gpt-5', stream: true, response_format: { type: 'json_object' }, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(upstreamErrRes.statusCode, 200)
+  assert.match(upstreamErrRes.body, /upstream boom/)
+  assert.deepEqual(routerResults, [true, false])
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 1)
+  assert.deepEqual(results.at(-1), { done: true, outcome: 'seller-interrupted', reason: 'stream-error' })
 })
 
 test('a refusal is an answer: not retried and not counted against the seller', async () => {

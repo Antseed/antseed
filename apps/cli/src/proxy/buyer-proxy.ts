@@ -907,6 +907,8 @@ type PeerDispatchResult =
     emptyAnswer?: boolean
     /** Given up on after the per-attempt timeout: slow, not necessarily broken. */
     timedOut?: boolean
+    /** Rejected locally before contacting a seller because the target protocol cannot enforce the request schema. */
+    localSchemaMismatch?: boolean
   }
 
 export type DispatchFailure = Extract<PeerDispatchResult, { done: false }>
@@ -917,9 +919,12 @@ function dispatchFailure(statusCode: number, responseHeaders: Record<string, str
 
 /** The client's own request is at fault, so it gets the standard 400 its SDK does not retry. */
 function schemaProblemFailure(problem: SchemaProblem): DispatchFailure {
-  return dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify({
-    error: { type: 'invalid_request_error', param: problem.param, message: problem.message },
-  }))
+  return {
+    ...dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify({
+      error: { type: 'invalid_request_error', param: problem.param, message: problem.message },
+    })),
+    localSchemaMismatch: true,
+  }
 }
 
 /** Shallow copy of `peers` with only the named failing `(peerId, provider, serviceId)` health entry marked healthy. */
@@ -5147,8 +5152,9 @@ export class BuyerProxy {
         return
       }
       if (error instanceof NoEligibleCandidatesError) {
-        // A seller still being discovered may be one the router can rank: retryable, and nothing was paid.
-        if (this._initialDiscoveryRunning()) {
+        // A seller still being discovered may be one the router can rank, unless the router's
+        // model allow list is explicitly empty (nothing discovery finds could match it).
+        if (this._initialDiscoveryRunning() && selection.allowedModels?.length !== 0) {
           writeDispatchFailure(res, this._discoveryInProgressFailure(null))
         } else if (error.schemaProblem) {
           // Only the request's schemas kept every rankable seller out: the client's request is at fault.
@@ -5179,9 +5185,11 @@ export class BuyerProxy {
       const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation')
       if (result.done) return
       lastFailure = result
-      // Only try the next recommendation after a clear seller refusal, never after an ambiguous
-      // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
-      if (result.errorMessage !== null || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
+      // Only try the next recommendation after a clear seller refusal or a local pre-dispatch schema
+      // mismatch (e.g. a seller's protocols changed after ranking), never after an ambiguous transport
+      // failure, timeout (the seller may have done paid work), or an upstream buyer-side 400.
+      const retryable = result.localSchemaMismatch === true || RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)
+      if (result.errorMessage !== null || isBuyerFault(result) || !retryable) break
       log(`Recommendation ${recommendation.peerId ? `${recommendation.peerId.slice(0, 12)}...@` : ''}${recommendation.serviceId} failed (${result.statusCode}); trying the next recommendation.`)
     }
     if (signal.aborted) return
@@ -6691,10 +6699,16 @@ export class BuyerProxy {
         // classifier. Client cancellation prevents counting a cut-off or empty stream against
         // the seller, while an explicit upstream error still counts even after cancellation.
         const adapterOutcome = streamedOk ? (streamResponseAdapter?.outcome?.() ?? null) : null
+        const adapterErrorSource = adapterOutcome === 'error' ? (streamResponseAdapter?.errorSource?.() ?? 'upstream') : null
         // Do not penalize the seller when the raw stream positively answered with output the adapter cannot translate
-        // (for example a hosted Responses tool call); clientTracker still reports incomplete-client-answer.
+        // (for example a hosted Responses tool call) or when a local adapter translation error rejects an otherwise
+        // complete seller stream; clientTracker still reports incomplete-client-answer.
         const sellerStream = adapterOutcome !== null
-          ? (adapterOutcome === 'no_answer' && sellerSummary?.hasAnswer ? 'other' : classifyAdaptedStream(adapterOutcome, requestSignal.aborted))
+          ? (adapterOutcome === 'no_answer' && sellerSummary?.hasAnswer
+            ? 'other'
+            : adapterErrorSource === 'adapter'
+              ? (sellerSummary ? classifySellerStream(sellerSummary, requestSignal.aborted) : 'other')
+              : classifyAdaptedStream(adapterOutcome, requestSignal.aborted))
           : (streamedOk && sellerSummary ? classifySellerStream(sellerSummary, requestSignal.aborted) : 'other')
         // Only a completion streamed with a success status is checked further.
         const checked = streamedOk && isCompletionRequestPath(requestForPeer.path) && sellerSummary && clientSummary

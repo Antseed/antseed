@@ -6,6 +6,7 @@ import {
   renderCanonicalResponseToAnthropicMessagesBody,
   renderCanonicalResponseToOpenAIChatBody,
   renderCanonicalResponseToOpenAIResponsesBody,
+  withoutStructuredToolText,
   type CanonicalLlmResponse,
 } from './canonical.js';
 import {
@@ -93,7 +94,12 @@ export function transformResponseWithOutcome(
     structuredOutput: options.structuredOutput === true,
   });
   const { reasoning: _reasoning, reasoningModel: _reasoningModel, ...withoutReasoning } = normalized;
-  const canonical: CanonicalLlmResponse = options.includeReasoning === true ? normalized : withoutReasoning;
+  const baseCanonical: CanonicalLlmResponse = options.includeReasoning === true ? normalized : withoutReasoning;
+  const omitToolText = options.structuredOutput === true
+    && (options.to === 'openai-chat-completions' || options.to === 'openai-responses');
+  const canonical: CanonicalLlmResponse = omitToolText
+    ? { ...baseCanonical, output: withoutStructuredToolText(baseCanonical.output) }
+    : baseCanonical;
   const body = render(canonical);
   const noAnswer = response.statusCode < 300
     ? canonicalEndedWithoutAnswer(canonical)
