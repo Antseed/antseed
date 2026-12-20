@@ -23,7 +23,11 @@ export type CompletedPeerDispatch =
   | { done: true; outcome: 'completed' }
   | { done: true; outcome: 'empty' }
   | { done: true; outcome: 'incomplete-client-answer'; reason: 'empty' | 'unfinished' }
-  | { done: true; outcome: 'seller-interrupted'; reason: 'stream-error' | 'missing-end-signal' }
+  | {
+    done: true; outcome: 'seller-interrupted'; reason: 'stream-error' | 'missing-end-signal'
+    /** It failed before content on an error the request caused: counted against no seller. */
+    requestCaused?: true
+  }
   | { done: true; outcome: 'buyer-interrupted' | 'cancelled' }
 
 /** Whose side broke an answer that never completed; null for one that did. */
@@ -47,10 +51,11 @@ export function dispatchInterruption(result: CompletedPeerDispatch): 'seller' | 
  */
 export function completedStreamDispatch(
   sellerVerdict: SellerStreamVerdict,
-  states: { seller: StreamAnswerState; client: StreamAnswerState } | null,
+  /** `openingOnly`: the seller's stream carried nothing but opening frames (`SseStreamSummary.openingOnly`). */
+  states: { seller: StreamAnswerState; client: StreamAnswerState; openingOnly?: boolean } | null,
 ): CompletedPeerDispatch {
   if (sellerVerdict === 'error') return { done: true, outcome: 'seller-interrupted', reason: 'stream-error' }
-  if (sellerVerdict === 'unfinished') return { done: true, outcome: 'seller-interrupted', reason: 'missing-end-signal' }
+  if (sellerVerdict === 'unfinished' || states?.openingOnly) return { done: true, outcome: 'seller-interrupted', reason: 'missing-end-signal' }
   if (sellerVerdict === 'empty') return { done: true, outcome: 'empty' }
   if (states === null) return { done: true, outcome: 'completed' }
   if (states.client === 'empty' || states.client === 'no_events') return { done: true, outcome: 'incomplete-client-answer', reason: 'empty' }

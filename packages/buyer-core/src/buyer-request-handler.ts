@@ -810,9 +810,9 @@ export class BuyerRequestHandler {
           debugLog(`[BuyerRequest] channel ${channelId.slice(0, 18)}... credits the most workers it can; closing it for a new one`);
           // Retiring the channel drops its requests' billing, this one's too: the retry is metered at the
           // route it was priced on, not the new session's pricing, which may hold another provider's rate.
-          const billing = bpm.getRequestBilling(plainReq.requestId);
+          const billing = bpm.getRequestBilling(plainReq.requestId, peer.peerId);
           await negotiator.requestChannelClose(peer.peerId, conn, { channelId });
-          if (billing && !bpm.getRequestBilling(plainReq.requestId)) {
+          if (billing && !bpm.getRequestBilling(plainReq.requestId, peer.peerId)) {
             const { context, requestFacts, unitModel, tokenPricing, estimatedCostUsdc } = billing;
             bpm.trackRequestBilling(plainReq.requestId, {
               context,

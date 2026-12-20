@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { Wallet } from 'ethers';
 import { BuyerPaymentManager } from '../src/payments/buyer-payment-manager.js';
+import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
 import { ChannelStore, CHANNEL_STATUS } from '../src/payments/channel-store.js';
 import type { PaymentMux } from '../src/p2p/payment-mux.js';
 import type { Identity } from '../src/p2p/identity.js';
@@ -37,6 +38,7 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
   let channelId: string;
   let chain: { available: bigint; locked: bigint };
   let makeManager: () => BuyerPaymentManager;
+  let buyerIdentity: Identity;
 
   const peerId = (name: string): string => Buffer.from(name).toString('hex').padEnd(40, '0').slice(0, 40);
 
@@ -46,6 +48,7 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     const privateKey = randomBytes(32);
     const wallet = new Wallet('0x' + bytesToHex(privateKey));
     const identity: Identity = { peerId: toPeerId(wallet.address.slice(2).toLowerCase()), privateKey, wallet };
+    buyerIdentity = identity;
     makeManager = () => new BuyerPaymentManager(identity, {
       rpcUrl: 'http://127.0.0.1:8545',
       depositsContractAddress: '0x' + 'dd'.repeat(20),
@@ -472,5 +475,100 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     ]);
     expect(signed()).toBe(100_000n);
     expect(manager.getVerifiedCost(sellerPeerId)).toBe(100_000n);
+  });
+
+  describe('failed streams with no usage, and request IDs two sellers share', () => {
+    const encoder = new TextEncoder();
+    /** The request handler's path for a 2xx answer: priced by the negotiator, then ended as answered. */
+    const answer = (requestId: string, headers: Record<string, string>, body: string): BuyerPaymentNegotiator => {
+      const negotiator = new BuyerPaymentNegotiator(buyerIdentity, manager, null, null, store, {}, { emit: () => true });
+      send(requestId);
+      negotiator.estimateCostFromResponse(
+        { peerId: toPeerId(sellerPeerId) },
+        { requestId, statusCode: 200, headers, body: encoder.encode(body) },
+        'example-model', requestId, encoder.encode('{"model":"example-model","stream":true,"input":"hello"}'),
+      );
+      manager.endPaidRequest(sellerPeerId, requestId, true, true);
+      return negotiator;
+    };
+
+    it.each([
+      ['an error event, sent with no content type', {}, 'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\nevent: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded"}}}\n\n'],
+      ['a multi-line JSON error event', { 'content-type': 'text/event-stream' }, 'data: {\ndata:   "error": {"message": "server_is_overloaded"}\ndata: }\n\n'],
+      ['only opening frames and no terminal signal', { 'content-type': 'text/event-stream' }, 'event: response.created\ndata: {"type":"response.created","response":{"id":"r1","status":"in_progress","output":[]}}\n\n'],
+      ['an opening frame truncated mid-JSON at EOF', { 'content-type': 'text/event-stream' }, 'event: response.created\ndata: {"type":"response.created","response":{"id":"r1","status":"in_progress","output":[]}}\n\ndata: {"type":"response.in_pro'],
+      ['only SSE control fields', { 'content-type': 'text/event-stream' }, 'id: 7\nretry: 1000\n\n'],
+      ['only comments', { 'content-type': 'text/event-stream' }, ': keepalive\n\n: keepalive\n\n'],
+      ['nothing', { 'content-type': 'text/event-stream' }, ''],
+    ])('a 2xx stream with %s and no usage is no chargeable response: a claim for it is refused, not signed in the window', async (_label, headers, body) => {
+      const negotiator = answer('failed', headers, body);
+      expect((negotiator as unknown as { _lastResponseCost: Map<string, unknown> })._lastResponseCost.has(sellerPeerId)).toBe(false);
+      await sellerSends(claim('failed', 50_000n, 50_000n));
+      expect(signed()).toBe(0n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+    });
+
+    it('a failed stream that reports billed input is priced as delivered, as the seller bills it', async () => {
+      answer('billed', { 'content-type': 'text/event-stream' },
+        'event: message_start\ndata: {"type":"message_start","message":{"content":[],"usage":{"input_tokens":50000,"output_tokens":0}}}\n\n'
+        + 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n');
+      await sellerSends(claim('billed', 50_000n, 50_000n));
+      expect(signed()).toBe(50_000n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(50_000n);
+    });
+
+    it('billing, requested service and observed usage are kept per seller for a shared request ID', () => {
+      const sellerB = peerId('service-owner-b');
+      const priceA = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
+      const priceB = { inputUsdPerMillion: 10, outputUsdPerMillion: 20 };
+      manager.trackRequestBilling('shared', { context: { sellerPeerId, provider: 'openai', service: 'model-a', serviceApiProtocol: 'openai-images' }, tokenPricing: priceA });
+      manager.trackRequestBilling('shared', { context: { sellerPeerId: sellerB, provider: 'openai', service: 'model-b', serviceApiProtocol: 'openai-images' }, tokenPricing: priceB });
+      expect(manager.getRequestBilling('shared', sellerPeerId)?.tokenPricing).toEqual(priceA);
+      expect(manager.getRequestBilling('shared', sellerB)?.tokenPricing).toEqual(priceB);
+      // Unscoped, the ID names two sellers: nothing is read or written.
+      expect(manager.getRequestBilling('shared')).toBeUndefined();
+      manager.recordObservedUnitUsage('shared', [{ unit: 'output_images', amount: 9 }]);
+      expect(manager.getRequestBilling('shared', sellerPeerId)?.observedUnitUsage).toBeUndefined();
+
+      manager.recordObservedUnitUsage('shared', [{ unit: 'output_images', amount: 2 }], sellerB);
+      expect(manager.getRequestBilling('shared', sellerPeerId)?.observedUnitUsage).toBeUndefined();
+      expect(manager.getRequestBilling('shared', sellerB)?.observedUnitUsage).toEqual([{ unit: 'output_images', amount: 2 }]);
+
+      manager.clearRequestBilling('shared', sellerPeerId);
+      expect(manager.getRequestBilling('shared', sellerPeerId)).toBeUndefined();
+      expect(manager.getRequestBilling('shared', sellerB)?.tokenPricing).toEqual(priceB);
+      expect(manager.getRequestBilling('shared', sellerB)?.context.service).toBe('model-b');
+      // With one seller left, the unscoped lookup finds it.
+      expect(manager.getRequestBilling('shared')?.context.sellerPeerId).toBe(sellerB);
+    });
+
+    it('a seller\'s NeedAuth neither reads nor clears another seller\'s billing, and observed usage reaches only its own waiter', async () => {
+      const sellerB = peerId('isolated-seller-b');
+      const expensive = { inputUsdPerMillion: 100, outputUsdPerMillion: 100 };
+      manager.trackRequestBilling('shared', { context: { sellerPeerId: sellerB, provider: 'openai', service: 'expensive-model', serviceApiProtocol: 'openai-responses' }, tokenPricing: expensive });
+      send('shared');
+      deliver('shared', 10_000n);
+      await sellerSends(claim('shared', 10_000n, 10_000n));
+      expect(signed()).toBe(10_000n);
+      expect(manager.getRequestBilling('shared', sellerB)?.tokenPricing).toEqual(expensive);
+
+      const wait = (manager as unknown as {
+        _waitForObservedUnitUsage: (requestId: string, timeoutMs: number, seller: string) => Promise<unknown>;
+      })._waitForObservedUnitUsage.bind(manager);
+      let resolvedA: unknown = 'pending';
+      let resolvedB: unknown = 'pending';
+      const waitA = wait('waited', 5_000, sellerPeerId).then((usage) => { resolvedA = usage; });
+      const waitB = wait('waited', 5_000, sellerB).then((usage) => { resolvedB = usage; });
+      manager.recordObservedUnitUsage('waited', [{ unit: 'output_images', amount: 99 }]);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      expect([resolvedA, resolvedB]).toEqual(['pending', 'pending']);
+      manager.recordObservedUnitUsage('waited', [{ unit: 'output_images', amount: 2 }], sellerB);
+      await waitB;
+      expect(resolvedB).toEqual([{ unit: 'output_images', amount: 2 }]);
+      expect(resolvedA).toBe('pending');
+      manager.recordObservedUnitUsage('waited', [{ unit: 'output_images', amount: 1 }], sellerPeerId);
+      await waitA;
+      expect(resolvedA).toEqual([{ unit: 'output_images', amount: 1 }]);
+    });
   });
 });

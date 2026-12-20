@@ -36,12 +36,12 @@ import { peerIdToAddress } from '@antseed/protocol/peer-id';
 import { debugLog, debugWarn } from './debug.js';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
-import { parseResponseUsage } from './response-usage.js';
+import { parseResponseUsage, readStreamEvents } from './response-usage.js';
 import { usageForBilling } from './estimated-usage.js';
 import { computeCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
-import { nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
+import { isStreamError, isStreamErrorType, nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
 import type { UnitBillingModelV1, UnitBillingUsage } from '@antseed/protocol/billing';
 import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
@@ -181,6 +181,116 @@ function sameOneOffPlan(a: OneOffChannelPlan, b: OneOffChannelPlan): boolean {
  */
 /** The session a payment call started on was retired or replaced while it awaited. */
 class SessionReplacedError extends AntseedRequestError {}
+
+const SSE_SHELL_FIELDS = new Set(['type', 'id', 'index', 'status', 'role', 'object']);
+
+function asJsonRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function isEmptySseField(value: unknown): boolean {
+  if (value === null || value === undefined || value === '') return true;
+  if (Array.isArray(value)) return value.length === 0;
+  const obj = asJsonRecord(value);
+  return obj !== null && Object.keys(obj).length === 0;
+}
+
+function isSseShell(value: unknown): boolean {
+  const obj = asJsonRecord(value);
+  return obj !== null && Object.entries(obj).every(([key, field]) => SSE_SHELL_FIELDS.has(key) || isEmptySseField(field));
+}
+
+function isBoundedSseMetadata(event: Record<string, unknown>): boolean {
+  const isScalar = (value: unknown): boolean => value === null || ['string', 'number', 'boolean'].includes(typeof value);
+  return Object.entries(event).every(([key, value]) => {
+    if (key === 'type' || key === 'sequence_number') return isScalar(value);
+    const fields = key === 'metadata' || key === 'headers' ? asJsonRecord(value) : null;
+    return fields !== null && Object.values(fields).every(isScalar);
+  });
+}
+
+/**
+ * Mirrors `preContentKind` in `apps/cli/src/proxy/response-quality.ts`: keep both opening-frame
+ * classifiers in sync so a stream the proxy fails over is never recorded as chargeable here.
+ */
+function isOpeningOnlySseEvent(event: Record<string, unknown>, eventName: string | undefined): boolean {
+  const type = typeof event['type'] === 'string' ? event['type'] : eventName;
+  switch (type) {
+    case 'ping':
+    case 'content_block_stop':
+      return true;
+    case 'message_start':
+      return isEmptySseField(asJsonRecord(event['message'])?.['content']);
+    case 'content_block_start':
+      return isSseShell(event['content_block']);
+    case 'content_block_delta':
+      return isSseShell(event['delta']);
+    case 'response.created':
+    case 'response.in_progress':
+    case 'response.queued':
+      return isEmptySseField(asJsonRecord(event['response'])?.['output']);
+    case 'response.metadata':
+      return isBoundedSseMetadata(event);
+    case 'response.output_item.added':
+    case 'response.output_item.done': {
+      const itemType = asJsonRecord(event['item'])?.['type'];
+      if (typeof itemType === 'string' && (itemType.endsWith('_call') || itemType === 'mcp_approval_request')) return false;
+      return isSseShell(event['item']);
+    }
+    case 'response.content_part.added':
+    case 'response.content_part.done':
+      return isSseShell(event['part']);
+  }
+  if (typeof type === 'string' && type.endsWith('.delta')) return isEmptySseField(event['delta']);
+  return false;
+}
+
+/**
+ * An SSE body (or one sent with no content type) that is empty, only comments,
+ * carries an error event (including multi-line JSON error frames), or contains
+ * only pre-content opening frames with no content and no terminal signal.
+ */
+function isFailedOrEmptySse(response: SerializedHttpResponse): boolean {
+  const contentType = Object.entries(response.headers).find(([name]) => name.toLowerCase() === 'content-type')?.[1];
+  if (contentType && !contentType.toLowerCase().includes('text/event-stream')) return false;
+  const text = new TextDecoder().decode(response.body);
+  const nonEmptyLines = text.split(/\r\n|\r|\n/).map((line) => line.trim()).filter((line) => line !== '');
+  if (nonEmptyLines.every((line) => line.startsWith(':'))) return true;
+  const allSseFramed = nonEmptyLines.every((line) =>
+    line.startsWith(':') || line.startsWith('data:') || line.startsWith('event:') || line.startsWith('id:') || line.startsWith('retry:'));
+  let sawEvent = false;
+  let allOpeningOnly = allSseFramed;
+  for (const event of readStreamEvents(text)) {
+    sawEvent = true;
+    if (event.names.some(isStreamErrorType)) return true;
+    for (const raw of event.values) {
+      const record = asJsonRecord(raw);
+      if (record && isStreamError(record)) return true;
+    }
+    if (!allOpeningOnly) continue;
+    const trimmedData = event.data.trim();
+    if (trimmedData === '[DONE]') {
+      allOpeningOnly = false;
+      continue;
+    }
+    if (event.values.length === 0) {
+      // Match SseStreamTracker: a truncated `{...` object at EOF did not arrive whole.
+      if (trimmedData !== '' && (event.closed || !trimmedData.startsWith('{'))) allOpeningOnly = false;
+      continue;
+    }
+    const eventName = event.names[event.names.length - 1];
+    for (const raw of event.values) {
+      const record = asJsonRecord(raw);
+      if (!record || !isOpeningOnlySseEvent(record, eventName)) {
+        allOpeningOnly = false;
+        break;
+      }
+    }
+  }
+  return allOpeningOnly && (sawEvent || allSseFramed);
+}
 
 export class BuyerPaymentNegotiator {
   private readonly _bpm: BuyerPaymentManager;
@@ -507,7 +617,7 @@ export class BuyerPaymentNegotiator {
     requestId: string,
     plan: OneOffChannelPlan,
   ): bigint {
-    const billing = this._bpm.getRequestBilling(requestId);
+    const billing = this._bpm.getRequestBilling(requestId, sellerPeerId);
     const facts = billing?.requestFacts;
     const videoCost = billing?.estimatedCostUsdc;
     if (!billing || facts?.kind !== 'video' || facts.video.action !== 'create' || billing.context.sellerPeerId !== sellerPeerId || !videoCost) {
@@ -1158,7 +1268,7 @@ export class BuyerPaymentNegotiator {
     partial: SerializedHttpResponse,
     service?: string,
   ): void {
-    const billingEntry = this._bpm.getRequestBilling(request.requestId);
+    const billingEntry = this._bpm.getRequestBilling(request.requestId, peer.peerId);
     const pricing = billingEntry?.tokenPricing
       ?? this._bpm.getSessionPricing(peer.peerId, service)
         ?? this._peerDefaultPricing(peer);
@@ -1182,7 +1292,7 @@ export class BuyerPaymentNegotiator {
   ): void {
     // Post-response cost estimation feeds the next SpendingAuth. Token pricing
     // stays on computeCostUsdc; image unit billing is an optional surcharge.
-    const billingEntry = requestId ? this._bpm.getRequestBilling(requestId) : undefined;
+    const billingEntry = requestId ? this._bpm.getRequestBilling(requestId, peer.peerId) : undefined;
     const requestFacts = billingEntry?.requestFacts;
     // Prefer session pricing (from PaymentRequired negotiation, includes service-specific rates)
     // over peer-level defaults which may be different from the actual service pricing.
@@ -1219,7 +1329,7 @@ export class BuyerPaymentNegotiator {
       } catch (err) {
         const observed = extractUnitResponseUsage(billingEntry.context.serviceApiProtocol, response, requestFacts);
         if (requestId) {
-          this._bpm.recordObservedUnitUsage(requestId, observed.usage);
+          this._bpm.recordObservedUnitUsage(requestId, observed.usage, peer.peerId);
         }
         this._bpm.recordAndPersistTokens(
           peer.peerId,
@@ -1233,7 +1343,7 @@ export class BuyerPaymentNegotiator {
       }
     }
     if (unitBilling && requestId) {
-      this._bpm.recordObservedUnitUsage(requestId, unitBilling.usage);
+      this._bpm.recordObservedUnitUsage(requestId, unitBilling.usage, peer.peerId);
     }
     const usage = unitBilling?.tokenUsage
       ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
@@ -1246,6 +1356,10 @@ export class BuyerPaymentNegotiator {
     const unitCostUsdc = unitBilling?.costUsdc ?? 0n;
     const costUsdc = tokenCostUsdc + unitCostUsdc;
     if (costUsdc <= 0n && !pricing && !unitBilling) return;
+    // A 2xx stream that failed, or sent nothing, with no usage delivered nothing: it is no
+    // response the seller may charge for, so a claim for it is refused, not signed in the window.
+    if (costUsdc === 0n && usage.inputTokens === 0 && usage.outputTokens === 0
+      && response.statusCode < 300 && isFailedOrEmptySse(response)) return;
 
     // What the seller may charge for this response, with its NeedAuth or
     // through the buyer's own signing before a close. An error answer is not a

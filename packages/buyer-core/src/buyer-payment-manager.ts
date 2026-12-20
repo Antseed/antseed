@@ -241,12 +241,20 @@ export interface BuyerRequestBillingEntry {
   estimatedCostUsdc?: bigint;
 }
 
-interface StoredBuyerRequestBillingEntry extends BuyerRequestBillingEntry {
+interface StoredBillingEntry extends BuyerRequestBillingEntry {
   createdAtMs: number;
   /** Video jobs only: the one-off channel that pays for the job. */
   oneOffChannelId?: string;
   /** A video retrieve the buyer did not take as the job's delivery: no NeedAuth for it waits for one. */
   notDelivered?: boolean;
+}
+
+interface StoredBuyerRequestBillingEntry extends StoredBillingEntry {
+  requestId: string;
+}
+
+function scopedRequestKey(sellerPeerId: string, requestId: string): string {
+  return `${sellerPeerId}\0${requestId}`;
 }
 
 /** Identity of a not-yet-opened buyer channel: fresh salt, derived channelId, auth deadline. */
@@ -408,7 +416,7 @@ export class BuyerPaymentManager {
    */
   private readonly _sellerLocks = new Map<string, Promise<unknown>>();
 
-  /** requestId -> service/model the buyer requested (from its own request body).
+  /** requestId -> service/model the buyer requested (from its own request body) when unscoped.
    *  Used in handleNeedAuth to validate cost with the correct pricing tier
    *  without trusting the seller's claim of which service was used. */
   private readonly _requestService = new RequestServiceTracker();
@@ -474,7 +482,7 @@ export class BuyerPaymentManager {
    * that has not been delivered yet. Its price is signed only after the buyer
    * receives the finished video.
    */
-  private readonly _videoJobs = new Map<string, StoredBuyerRequestBillingEntry>();
+  private readonly _videoJobs = new Map<string, StoredBillingEntry>();
   /** Delivered jobs whose stored copy could not be cleared yet, by job key: their one-off channel. */
   private readonly _unsavedVideoDeliveries = new Map<string, string>();
   /** One-off channels keyed by channelId. Never a seller's session channel. */
@@ -926,7 +934,7 @@ export class BuyerPaymentManager {
     if (!record || record.cutOff || record.costCounted || record.usage?.unitUsage || !delivery?.usage
       || delivery.state !== 'verified') return;
     const usage = delivery.usage;
-    const pricing = this.getRequestBilling(requestId)?.tokenPricing ?? this.getSessionPricing(sellerPeerId, record.service);
+    const pricing = this.getRequestBilling(requestId, sellerPeerId)?.tokenPricing ?? this.getSessionPricing(sellerPeerId, record.service);
     const authenticated = pricing
       ? computeUsageCostUsdc(usage, pricing)
       : usage.inputTokens + usage.outputTokens + usage.cachedInputTokens > 0n ? record.costUsdc : 0n;
@@ -1459,18 +1467,18 @@ export class BuyerPaymentManager {
   }
 
   private _cleanupRequestBillingCache(now = Date.now()): void {
-    for (const [requestId, entry] of this._requestBillingEntries) {
+    for (const entry of this._requestBillingEntries.values()) {
       if (now - entry.createdAtMs > REQUEST_BILLING_TTL_MS) {
-        this.clearRequestBilling(requestId);
+        this.clearRequestBilling(entry.requestId, entry.context.sellerPeerId);
       }
     }
   }
 
   private _trimRequestBillingCache(): void {
     while (this._requestBillingEntries.size > MAX_REQUEST_BILLING_ENTRIES) {
-      const oldest = this._requestBillingEntries.keys().next().value;
+      const oldest = this._requestBillingEntries.values().next().value;
       if (oldest === undefined) break;
-      this.clearRequestBilling(oldest);
+      this.clearRequestBilling(oldest.requestId, oldest.context.sellerPeerId);
     }
   }
 
@@ -1480,9 +1488,9 @@ export class BuyerPaymentManager {
     for (const [key, job] of this._videoJobs) {
       if (job.context.sellerPeerId === sellerPeerId && !job.oneOffChannelId) this._videoJobs.delete(key);
     }
-    for (const [requestId, entry] of this._requestBillingEntries) {
+    for (const entry of this._requestBillingEntries.values()) {
       if (entry.context.sellerPeerId === sellerPeerId && !entry.oneOffChannelId) {
-        this.clearRequestBilling(requestId);
+        this.clearRequestBilling(entry.requestId, sellerPeerId);
       }
     }
   }
@@ -2151,7 +2159,7 @@ export class BuyerPaymentManager {
     let buyerEstimatedRequestCost: bigint;
 
     const requestBilling = responseStats.requestId != null
-      ? this.getRequestBilling(responseStats.requestId)
+      ? this.getRequestBilling(responseStats.requestId, sellerPeerId)
       : undefined;
 
     const unitBillingModel = requestBilling?.unitModel;
@@ -2430,9 +2438,9 @@ export class BuyerPaymentManager {
     // as stale, never counted, and charged again at close.
     if (
       payload.billingUsage && payload.requestId && hasPositiveCost(payload.lastRequestCost)
-      && this.getRequestBilling(payload.requestId)?.unitModel
+      && this.getRequestBilling(payload.requestId, sellerPeerId)?.unitModel
     ) {
-      await this._waitForObservedUnitUsage(payload.requestId, OBSERVED_UNIT_USAGE_WAIT_MS);
+      await this._waitForObservedUnitUsage(payload.requestId, OBSERVED_UNIT_USAGE_WAIT_MS, sellerPeerId);
     }
     // A colony-pool request is paid only once the buyer has verified the
     // worker's sealed answer, and only for the tokens the worker authenticated:
@@ -2463,7 +2471,7 @@ export class BuyerPaymentManager {
       return false;
     }
 
-    const requestBilling = payload.requestId ? this.getRequestBilling(payload.requestId) : undefined;
+    const requestBilling = payload.requestId ? this.getRequestBilling(payload.requestId, sellerPeerId) : undefined;
     const buyerService = requestBilling?.context.service
       ?? this._requestService.get(payload.requestId);
     const buyerBillingContext = requestBilling?.context;
@@ -2895,7 +2903,7 @@ export class BuyerPaymentManager {
     // Only a NeedAuth that reports a request's delivered cost is done with its
     // billing context; a catch-up or headroom prompt may name a request that is
     // still being served.
-    if (payload.requestId && deliveredResponse) this.clearRequestBilling(payload.requestId);
+    if (payload.requestId && deliveredResponse) this.clearRequestBilling(payload.requestId, sellerPeerId);
     return needsTopUp || this._needsTopUp(sellerPeerId);
   }
 
@@ -3092,7 +3100,7 @@ export class BuyerPaymentManager {
     const price = BigInt(plan.requestCost);
     const openingReserve = BigInt(plan.openingReserveAmount);
     const requiredCumulative = BigInt(plan.requiredCumulativeAmount);
-    const billing = this.getRequestBilling(requestId);
+    const billing = this.getRequestBilling(requestId, sellerPeerId);
     const facts = billing?.requestFacts;
     if (
       !billing || facts?.kind !== 'video' || facts.video.action !== 'create'
@@ -3323,7 +3331,7 @@ export class BuyerPaymentManager {
     if (!state || !channel || state.sellerPeerId !== sellerPeerId) return;
     const required = BigInt(payload.requiredCumulativeAmount);
     if (required <= state.cumulative) return;
-    const billing = requestId ? this._requestBillingEntries.get(requestId) : undefined;
+    const billing = requestId ? this._findRequestBilling(requestId, sellerPeerId) : undefined;
     if (
       required !== state.price || BigInt(payload.lastRequestCost ?? '0') !== state.price
       || !requestId || !billing?.unitModel || billing.oneOffChannelId !== channelId || !payload.billingUsage
@@ -3333,7 +3341,7 @@ export class BuyerPaymentManager {
     }
     let usage: UnitBillingUsage;
     try {
-      const observed = billing.observedUnitUsage ?? await this._waitForObservedUnitUsage(requestId, OBSERVED_UNIT_USAGE_WAIT_MS);
+      const observed = billing.observedUnitUsage ?? await this._waitForObservedUnitUsage(requestId, OBSERVED_UNIT_USAGE_WAIT_MS, sellerPeerId);
       validateUnitBillingUsage(billing.unitModel, billing.context, payload.billingUsage, state.price, this._costTolerance, observed);
       usage = observed ?? unitUsageFromReport(payload.billingUsage);
     } catch (err) {
@@ -3359,7 +3367,7 @@ export class BuyerPaymentManager {
     state.reported = state.price;
     if (delivered > 0n) this._reportUnitSpend(sellerPeerId, requestId, delivered);
     paymentMux.sendSpendingAuth(spendingAuth);
-    this.clearRequestBilling(requestId);
+    this.clearRequestBilling(requestId, sellerPeerId);
     // The seller closes the channel on receiving this; it pays for nothing else.
     this.retireOneOffChannel(channelId);
   }
@@ -3435,11 +3443,36 @@ export class BuyerPaymentManager {
     this._requestService.track(requestId, service);
   }
 
+  private _lookupRequestBilling(
+    requestId: string,
+    sellerPeerId?: string,
+  ): { status: 'found'; entry: StoredBuyerRequestBillingEntry } | { status: 'ambiguous' } | { status: 'none' } {
+    if (sellerPeerId !== undefined) {
+      const entry = this._requestBillingEntries.get(scopedRequestKey(sellerPeerId, requestId));
+      return entry ? { status: 'found', entry } : { status: 'none' };
+    }
+    let match: StoredBuyerRequestBillingEntry | undefined;
+    for (const entry of this._requestBillingEntries.values()) {
+      if (entry.requestId === requestId) {
+        if (match !== undefined) return { status: 'ambiguous' };
+        match = entry;
+      }
+    }
+    return match ? { status: 'found', entry: match } : { status: 'none' };
+  }
+
+  private _findRequestBilling(requestId: string, sellerPeerId?: string): StoredBuyerRequestBillingEntry | undefined {
+    const res = this._lookupRequestBilling(requestId, sellerPeerId);
+    return res.status === 'found' ? res.entry : undefined;
+  }
+
   trackRequestBilling(requestId: string, entry: BuyerRequestBillingEntry): void {
     this._cleanupRequestBillingCache();
-    this._requestService.track(requestId, entry.context.service);
-    this._requestBillingEntries.set(requestId, {
+    const key = scopedRequestKey(entry.context.sellerPeerId, requestId);
+    this._requestBillingEntries.delete(key);
+    this._requestBillingEntries.set(key, {
       ...entry,
+      requestId,
       createdAtMs: Date.now(),
     });
     this._trimRequestBillingCache();
@@ -3447,32 +3480,51 @@ export class BuyerPaymentManager {
 
   /** Record unit usage extracted from the response the buyer received, so
    *  NeedAuth validation can cap seller claims at what was actually delivered. */
-  recordObservedUnitUsage(requestId: string, usage: UnitBillingUsage): void {
-    const entry = this._requestBillingEntries.get(requestId);
+  recordObservedUnitUsage(requestId: string, usage: UnitBillingUsage, sellerPeerId?: string): void {
+    const lookup = this._lookupRequestBilling(requestId, sellerPeerId);
+    if (lookup.status === 'ambiguous') return;
+    const entry = lookup.status === 'found' ? lookup.entry : undefined;
     if (entry) entry.observedUnitUsage = usage;
-    const waiters = this._observedUsageWaiters.get(requestId);
-    if (waiters) {
-      this._observedUsageWaiters.delete(requestId);
-      for (const waiter of waiters) waiter(usage);
+    const resolvedSeller = sellerPeerId ?? entry?.context.sellerPeerId;
+    if (resolvedSeller !== undefined) {
+      const key = scopedRequestKey(resolvedSeller, requestId);
+      this._resolveObservedUsageWaiters(key, usage);
+      return;
     }
+    const suffix = `\0${requestId}`;
+    let matchedKey: string | null = null;
+    for (const key of this._observedUsageWaiters.keys()) {
+      if (key.endsWith(suffix)) {
+        if (matchedKey !== null) return; // Ambiguous across multiple sellers: leave waiters untouched.
+        matchedKey = key;
+      }
+    }
+    if (matchedKey !== null) this._resolveObservedUsageWaiters(matchedKey, usage);
   }
 
   /** Nothing was delivered for the request: a NeedAuth waiting for it is judged now, as after the wait. */
-  private _noObservedUnitUsage(requestId: string): void {
-    const entry = this._requestBillingEntries.get(requestId);
+  private _noObservedUnitUsage(requestId: string, sellerPeerId: string): void {
+    const key = scopedRequestKey(sellerPeerId, requestId);
+    const entry = this._requestBillingEntries.get(key);
     if (entry) entry.notDelivered = true;
-    const waiters = this._observedUsageWaiters.get(requestId);
+    this._resolveObservedUsageWaiters(key, undefined);
+  }
+
+  private _resolveObservedUsageWaiters(key: string, usage: UnitBillingUsage | undefined): void {
+    const waiters = this._observedUsageWaiters.get(key);
     if (!waiters) return;
-    this._observedUsageWaiters.delete(requestId);
-    for (const waiter of waiters) waiter(undefined);
+    this._observedUsageWaiters.delete(key);
+    for (const waiter of waiters) waiter(usage);
   }
 
   /** Wait for observed unit usage while the buyer's response path catches up. */
   private _waitForObservedUnitUsage(
     requestId: string,
     timeoutMs: number,
+    sellerPeerId: string,
   ): Promise<UnitBillingUsage | undefined> {
-    const entry = this._requestBillingEntries.get(requestId);
+    const key = scopedRequestKey(sellerPeerId, requestId);
+    const entry = this._requestBillingEntries.get(key);
     if (entry?.observedUnitUsage) return Promise.resolve(entry.observedUnitUsage);
     if (entry?.notDelivered) return Promise.resolve(undefined);
     return new Promise((resolve) => {
@@ -3481,26 +3533,26 @@ export class BuyerPaymentManager {
         resolve(usage);
       };
       const timer = setTimeout(() => {
-        const waiters = this._observedUsageWaiters.get(requestId);
+        const waiters = this._observedUsageWaiters.get(key);
         if (waiters) {
           const index = waiters.indexOf(onUsage);
           if (index >= 0) waiters.splice(index, 1);
-          if (waiters.length === 0) this._observedUsageWaiters.delete(requestId);
+          if (waiters.length === 0) this._observedUsageWaiters.delete(key);
         }
-        resolve(this._requestBillingEntries.get(requestId)?.observedUnitUsage);
+        resolve(this._requestBillingEntries.get(key)?.observedUnitUsage);
       }, timeoutMs);
       timer.unref?.();
-      const waiters = this._observedUsageWaiters.get(requestId) ?? [];
+      const waiters = this._observedUsageWaiters.get(key) ?? [];
       waiters.push(onUsage);
-      this._observedUsageWaiters.set(requestId, waiters);
+      this._observedUsageWaiters.set(key, waiters);
     });
   }
 
-  getRequestBilling(requestId: string): BuyerRequestBillingEntry | undefined {
+  getRequestBilling(requestId: string, sellerPeerId?: string): BuyerRequestBillingEntry | undefined {
     this._cleanupRequestBillingCache();
-    const entry = this._requestBillingEntries.get(requestId);
+    const entry = this._findRequestBilling(requestId, sellerPeerId);
     if (!entry) return undefined;
-    const { createdAtMs: _createdAtMs, ...publicEntry } = entry;
+    const { createdAtMs: _createdAtMs, requestId: _requestId, ...publicEntry } = entry;
     return publicEntry;
   }
 
@@ -3558,7 +3610,7 @@ export class BuyerPaymentManager {
     if (!job) return false;
     const { createdAtMs: _createdAtMs, observedUnitUsage: _observed, oneOffChannelId, ...entry } = job;
     this.trackRequestBilling(requestId, entry);
-    const tracked = this._requestBillingEntries.get(requestId);
+    const tracked = this._requestBillingEntries.get(scopedRequestKey(sellerPeerId, requestId));
     if (tracked && oneOffChannelId) tracked.oneOffChannelId = oneOffChannelId;
     return true;
   }
@@ -3579,14 +3631,14 @@ export class BuyerPaymentManager {
     // The job's own facts, not the request's cache entry, which other requests may have evicted meanwhile.
     const facts = job?.requestFacts;
     if (!job || facts?.kind !== 'video') {
-      this._noObservedUnitUsage(requestId);
+      this._noObservedUnitUsage(requestId, sellerPeerId);
       return 'untracked';
     }
     const saved = !job.oneOffChannelId || this._persistVideoJob(job.oneOffChannelId, null);
-    if (!this._requestBillingEntries.has(requestId)) this.trackVideoRetrieve(sellerPeerId, protocol, jobId, requestId);
+    if (!this._requestBillingEntries.has(scopedRequestKey(sellerPeerId, requestId))) this.trackVideoRetrieve(sellerPeerId, protocol, jobId, requestId);
     this._videoJobs.delete(key);
     if (!saved) this._unsavedVideoDeliveries.set(key, job.oneOffChannelId!);
-    this.recordObservedUnitUsage(requestId, nativeVideoUnitUsage(facts.video));
+    this.recordObservedUnitUsage(requestId, nativeVideoUnitUsage(facts.video), sellerPeerId);
     return saved ? 'recorded' : 'unsaved';
   }
 
@@ -3646,8 +3698,17 @@ export class BuyerPaymentManager {
     }
   }
 
-  clearRequestBilling(requestId: string): void {
-    this._requestBillingEntries.delete(requestId);
+  clearRequestBilling(requestId: string, sellerPeerId?: string): void {
+    if (sellerPeerId !== undefined) {
+      this._requestBillingEntries.delete(scopedRequestKey(sellerPeerId, requestId));
+      // Clear any unscoped service entry only once no other seller still tracks this requestId.
+      const stillTracked = [...this._requestBillingEntries.values()].some((entry) => entry.requestId === requestId);
+      if (!stillTracked) this._requestService.take(requestId);
+      return;
+    }
+    for (const [key, entry] of [...this._requestBillingEntries]) {
+      if (entry.requestId === requestId) this._requestBillingEntries.delete(key);
+    }
     this._requestService.take(requestId);
   }
 
@@ -3656,7 +3717,7 @@ export class BuyerPaymentManager {
    * billing and refuse any later NeedAuth from that seller claiming a charge for it.
    */
   markRequestCovered(sellerPeerId: string, requestId: string): void {
-    this.clearRequestBilling(requestId);
+    this.clearRequestBilling(requestId, sellerPeerId);
     // A covered worker answer is never signed for: it must not stay owed.
     this._workerDeliveries.markFree(sellerPeerId, requestId);
     // Nothing is owed for it, even once the covered record below expires.
