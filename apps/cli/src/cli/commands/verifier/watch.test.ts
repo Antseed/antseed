@@ -9,7 +9,7 @@ test('watch runs then submits every tick, keeps going after a failed step, and s
   const controller = new AbortController()
   const steps: string[] = []
   const sleeps: number[] = []
-  const codes: Record<WatchStep, number[]> = { run: [1, 0, 0], submit: [0, 1, 0], duties: [] }
+  const codes: Record<WatchStep, number[]> = { run: [1, 0, 0], submit: [0, 1, 0] }
   const logs: string[] = []
   const { ticks } = await runWatchLoop({
     intervalMs: 600_000,
@@ -63,7 +63,7 @@ test('watch --once reports a failed submit, so the command exits non-zero', asyn
 
 test('a continuous watch reports only the last tick\'s failures', async () => {
   const controller = new AbortController()
-  const codes: Record<WatchStep, number[]> = { run: [0, 0], submit: [1, 0], duties: [] }
+  const codes: Record<WatchStep, number[]> = { run: [0, 0], submit: [1, 0] }
   const { ticks, failed } = await runWatchLoop({
     intervalMs: 60_000,
     once: false,
@@ -246,10 +246,4 @@ test('watch --no-submit refuses --keystore without --auditor instead of unlockin
       /--no-submit signs nothing, so --keystore is not unlocked to learn the auditor; pass --auditor <address> instead/,
     )
   }
-})
-
-test('a submitting watch ends each tick with the V2 duties only when V2 is configured', () => {
-  assert.deepEqual(watchSteps({}, false), ['run', 'submit'])
-  assert.deepEqual(watchSteps({}, true), ['run', 'submit', 'duties'])
-  assert.deepEqual(watchSteps({ submit: false }, true), ['run'])
 })

@@ -99,12 +99,12 @@ contract M005DeployVerificationModules is Script {
         return config;
     }
 
-    /// @notice KBF's default guardrails: it may cut both sides to 0, gives at most +20%, and never revokes
-    ///         other modules' bonuses.
+    /// @notice KBF's default guardrails: it may cut both sides to 0, gives at most +50% (matching V1),
+    ///         and never revokes other modules' bonuses.
     function defaultGuardrails() public pure returns (AntseedVerificationRegistry.ModuleGuardrails memory g) {
         g.enabled = true;
-        g.maxSellerBonusBps = 2_000;
-        g.maxBuyerBonusBps = 2_000;
+        g.maxSellerBonusBps = 5_000;
+        g.maxBuyerBonusBps = 5_000;
     }
 
     /// @notice The four CREATE addresses M005 deploys to, in deployment order.

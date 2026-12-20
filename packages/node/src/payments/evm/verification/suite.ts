@@ -107,10 +107,10 @@ export class VerificationV2Suite {
   }
 
   /**
-   * Lighter wiring check for reward viewing/claiming and remainder settlement: validates that the
-   * rewards contract, registry, and auditor registry share one emissions gate without requiring KBF
-   * to still occupy a live verification registry slot (earned rewards remain claimable after a module
-   * is detached or replaced).
+   * Lighter wiring check for reward viewing and claiming: validates that the rewards contract,
+   * registry, and auditor registry share one emissions gate without requiring KBF to still occupy
+   * a live verification registry slot (earned rewards remain claimable after a module is detached
+   * or replaced).
    */
   assertRewardsWiring(): Promise<void> {
     if (!this._rewardsWired) {

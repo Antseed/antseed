@@ -42,7 +42,7 @@ The auditors also look at how a seller counts and bills tokens. Those findings a
 
 **ANTS rewards.** Every settlement with a seller earns points for the seller and the buyer, and those points decide how much ANTS each of them gets. A seller's results scale those points, counting all of its services together:
 
-- Each service with a SAME adds 2%, up to +20% in total.
+- Each service with a SAME adds 2%, up to +50% in total.
 - Services with a DIFF take away 4% times the number of DIFF services squared, on top of that bonus.
 
 | DIFF services | Effect on points, after the SAME bonus |

@@ -119,7 +119,7 @@ recorded by the contract. Four things make that hold:
   a missed epoch is bridged by the previous verdict rather than by anyone's say-so.
 
 What is still trusted: the contract owner grants and removes auditor roles, and sets the
-report counts (one for SAME, two for DIFF and UNDETERMINED, one SAME to replace a live DIFF),
+report counts (one for SAME and UNDETERMINED, two for DIFF, one SAME to replace a live DIFF),
 the bonus and the penalty. Those settings are public on-chain, and changing them is visible to
 everyone.
 
@@ -168,8 +168,8 @@ the contracts are deployed with. See [Contract addresses](/docs/contracts#verifi
 - **Two checks.** A DIFF names the check that flagged the seller: the questions, the
   [randomness check](/docs/verify/audits#randomness-check-flips), or both. The auditors' CLI only
   records the randomness check for now, so it decides no verdict.
-- **Reports.** A SAME needs one report. A DIFF needs two that flag the **same check**, and an
-  UNDETERMINED needs two. Only reports from the current epoch count.
+- **Reports.** A SAME or UNDETERMINED needs one report. A DIFF needs two that flag the **same check**.
+  Only reports from the current epoch count.
 - **One vote per payout address.** Auditors that share a payout address count as one, and the
   later report of any of them replaces the earlier one.
 - **Only a SAME replaces a DIFF.** While a DIFF counts, a SAME report replaces it
@@ -221,9 +221,7 @@ credits.
 - By default an epoch is claimable as soon as it ends, so epoch 40 from the start of epoch 41,
   and each epoch is claimed on its own. The owner can set a delay of up to 8 epochs, in which it
   can take back credits for misconduct; until an epoch is claimable, the owner can do so.
-- Once an epoch is claimable, anyone can settle the budget of an epoch in which nobody earned
-  credits (`settleEpochRemainder`). It follows the same [burn and reserve rule](/docs/recognized-usage#unallocated-emissions-and-burns)
-  as other unallocated emissions. An epoch before the rewards start is not settled.
+- Budget of an epoch in which nobody earned credits simply stays unminted.
 - Rewards stay off until the owner sets a first epoch for them, which can't be in the past.
 
 Auditors claim with `antseed verifier rewards --claim`.
@@ -251,7 +249,7 @@ already shows what would apply.
 Where a DIFF in reputation is about one service, the multiplier is about the whole seller. It
 counts the seller's live SAME and DIFF services:
 
-- Each SAME service adds **2%**, up to **+20%** in total.
+- Each SAME service adds **2%**, up to **+50%** in total.
 - DIFF services cost **4% × (DIFF count)²** of the points after that bonus: −4% for one, −16%
   for two, −36% for three, −64% for four, and all points from five on.
 - UNDETERMINED services count for neither.

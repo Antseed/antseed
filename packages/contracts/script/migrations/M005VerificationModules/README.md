@@ -79,7 +79,7 @@ that the rewards have a start epoch.
 In the same broadcast, from `VERIFICATION_OWNER`:
 
 1. **KBF in slot 0**, `setModule(0, kbf, guardrails)`: enabled, both cap floors 0 (it may cut the seller
-   and the buyer to 0), at most +20% (2,000 bps) for each side, and `canRevokeBonuses` false, so a DIFF
+   and the buyer to 0), at most +50% (5,000 bps) for each side, and `canRevokeBonuses` false, so a DIFF
    cuts the seller but cancels no bonus, neither KBF's own SAME bonus nor another module's.
 2. **KBF as a rewards audit**: `setAudit(kbf, true)`, then `setRewardsStartEpoch(epoch)`. Every allowed
    audit credits into one pool per epoch, split by credits alone. Rewards start in `rewards.firstEpoch()`.
@@ -91,7 +91,7 @@ In the same broadcast, from `VERIFICATION_OWNER`:
 |---|---|---|
 | `KBF_SLOT_ENABLED`, `KBF_SLOT_CAN_REVOKE_BONUSES` | `true`, `false` | KBF's guardrail flags |
 | `KBF_SLOT_MIN_SELLER_CAP_BPS`, `KBF_SLOT_MIN_BUYER_CAP_BPS` | 0 | Floors on its cuts |
-| `KBF_SLOT_MAX_SELLER_BONUS_BPS`, `KBF_SLOT_MAX_BUYER_BONUS_BPS` | 2,000 | Ceilings on its bonuses |
+| `KBF_SLOT_MAX_SELLER_BONUS_BPS`, `KBF_SLOT_MAX_BUYER_BONUS_BPS` | 5,000 | Ceilings on its bonuses |
 | `V2_REWARDS_START_EPOCH` | `rewards.firstEpoch()` | First epoch credits count; the current epoch if it has passed. Rewards cannot be left off |
 | `VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS` | unset (0) | Whole epochs of holdback after an epoch ends, 0 to 8 |
 | `V2_AUDITORS` | none | Comma-separated auditor addresses |
@@ -106,9 +106,7 @@ change no points. Do them in this order:
 
 1. **Verification owner, when the script did not:** approve auditors
    (`auditorRegistry.setAuditorRoles`). Check that `rewards.rewardsStartEpoch()` is no later than the epoch
-   the gate switch below takes effect. Before the rewards start, `settleEpochRemainder` settles nothing for
-   an epoch. From then on, the budget of an epoch nobody earned credits in can be settled by anyone, so an
-   epoch with a V2 share and no working auditor is lost to the burn and the reserve.
+   the gate switch below takes effect. Budget of an epoch nobody earned credits in simply stays unminted.
 2. **Emissions gate owner:** give the V2 rewards contract a minter under the new id, and stop the V1
    verification minter's share. Shares on the gate never sum above 100,000, so lower the V1 share first,
    in the same batch:
@@ -152,7 +150,7 @@ points policy (one that answers `results()`), and it resumes a cutover that stop
 ## Timing
 
 - `rewards.firstEpoch` is the epoch after the one the rewards contract was deployed in. Nothing earlier
-  is ever credited or settled by it.
+  is ever credited by it.
 - Multipliers follow a module slot at once. Verdicts act only on settlements from the moment they land:
   points already recorded, and the usage rewards paid from them, never change.
 - The gate's minter shares are checkpointed from the next epoch: the V2 minter has no budget in the

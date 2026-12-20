@@ -78,7 +78,7 @@ wash-trading policy zeros both sides when the seller's finalized proven wash
 volume reaches 25% of its authenticated historical total. It does not block USDC
 settlement or starter positions, and it does not erase previously recorded points.
 The verification policy, once switched on, then scales both sides by the seller's
-model-verification results: +2% per verified service (up to +20%), multiplied by a
+model-verification results: +2% per verified service (up to +50%), multiplied by a
 penalty for any service marked DIFF that grows with the square of their number and
 reaches zero points at five.
 
@@ -177,8 +177,7 @@ to the emissions reserve. If the remainder is only 100 ANTS, all 100 is burned;
 
 Settlement is explicit: after the epoch ends, anyone can call
 `settleEpochRemainder(epoch)` on each seller-pool or usage reward controller with a
-remainder. `AntseedVerificationRewards` has the same call, open once the epoch is claimable. An epoch
-ending does not itself execute a burn transaction. The gate's
+remainder. An epoch ending does not itself execute a burn transaction. The gate's
 `epochBurnedAmount(epoch)` records the emission amount burned for that epoch;
 remainder-settlement events report both the burned and reserve amounts.
 

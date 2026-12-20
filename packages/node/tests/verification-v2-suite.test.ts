@@ -249,12 +249,10 @@ describe('V2 client writes', () => {
     await rewards.setAudit(signer, OTHER, false);
     await rewards.claimAuditorReward(signer, 3);
     await rewards.claimAuditorRewardFor(signer, 4n, GATE);
-    await rewards.settleEpochRemainder(signer, 3);
     expect(rewardsWrites).toEqual([
       { name: 'setAudit', args: [OTHER, false] },
       { name: 'claimAuditorReward', args: [3n] },
       { name: 'claimAuditorRewardFor', args: [4n, GATE] },
-      { name: 'settleEpochRemainder', args: [3n] },
     ]);
     const kbfWrites = recordWrites(kbf);
     await kbf.setAuditorRegistry(signer, OTHER);

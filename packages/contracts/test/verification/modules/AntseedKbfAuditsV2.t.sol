@@ -515,13 +515,11 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(uint8(_verdict()), uint8(DIFF));
     }
 
-    /// @dev UNDETERMINED needs two reporters, is never counted, and one SAME replaces it.
+    /// @dev UNDETERMINED needs one reporter by default, is never counted, and one SAME replaces it.
     function test_undetermined() public {
         _report(auditorA, UNDETERMINED);
-        assertEq(uint8(_verdict()), uint8(NONE), "one report records nothing");
+        assertEq(uint8(_verdict()), uint8(UNDETERMINED), "one report records UNDETERMINED by default");
         assertEq(_credits(auditorA), 1, "the audit still earns its routine credit");
-        _report(auditorB, UNDETERMINED);
-        assertEq(uint8(_verdict()), uint8(UNDETERMINED));
         (uint32 same, uint32 diff) = kbf.modelStatus(agentId);
         assertEq(same + diff, 0);
         assertFalse(kbf.isModelVerified(agentId), "no live SAME");
@@ -536,7 +534,6 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
     function test_undetermined_leavesOtherServicesAlone() public {
         _report(auditorA, SAME);
         _submit(auditorA, MODEL_A, _one(agentId, SERVICE_B, UNDETERMINED));
-        _submit(auditorB, MODEL_A, _one(agentId, SERVICE_B, UNDETERMINED));
         assertEq(uint8(kbf.liveModelVerdict(agentId, SERVICE_B)), uint8(UNDETERMINED));
         assertTrue(kbf.isModelVerified(agentId));
         IVerificationModule.Effect memory e = _effect();
@@ -547,12 +544,17 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(e.flags, 0, "no fault");
     }
 
-    /// @dev One auditor can neither replace a live SAME with UNDETERMINED nor reuse an old report of
-    ///      another auditor to do it.
-    function test_undetermined_oneReportNeverReplacesSame() public {
+    /// @dev By default one UNDETERMINED replaces a live SAME; when the owner raises its quorum to 2,
+    ///      one auditor cannot replace a live SAME nor reuse an old report from a prior round.
+    function test_undetermined_replacesSameAtConfiguredQuorum() public {
         _report(auditorA, SAME);
         _report(auditorB, UNDETERMINED);
-        assertEq(uint8(_verdict()), uint8(SAME));
+        assertEq(uint8(_verdict()), uint8(UNDETERMINED), "one UNDETERMINED replaces SAME by default");
+
+        kbf.setRequiredReports(UNDETERMINED, 2);
+        _report(auditorA, SAME);
+        _report(auditorB, UNDETERMINED);
+        assertEq(uint8(_verdict()), uint8(SAME), "one is not enough once raised to 2");
         _report(auditorC, UNDETERMINED);
         assertEq(uint8(_verdict()), uint8(UNDETERMINED), "two do");
         _report(auditorA, SAME);
@@ -656,7 +658,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
     function test_params() public {
         assertEq(kbf.requiredReports(SAME), 1);
         assertEq(kbf.requiredReports(DIFF), 2);
-        assertEq(kbf.requiredReports(UNDETERMINED), 2);
+        assertEq(kbf.requiredReports(UNDETERMINED), 1);
         assertEq(kbf.diffReplacementReports(), 1);
         assertEq(kbf.validityEpochs(), 2);
         assertEq(kbf.creditsPerAudit(), 1);

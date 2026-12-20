@@ -19,7 +19,6 @@ import { FIXTURE_CONFIG, referenceFixture, writeSignedAuditRun, type FixtureAudi
 import { auditorRotationForModel } from './audit-assignment.js'
 import { configuredVerifierModels } from './model-config.js'
 import { readModuleReports } from './module-reports.js'
-import { dutyOrder } from './publish/duty.js'
 import { v2ReportSource } from './run-chain.js'
 
 /**
@@ -54,7 +53,6 @@ let keySeed = 0
 const testWallet = (): Wallet => new Wallet(keccak256(toUtf8Bytes(`antseed-verifier-v2-e2e:key:${++keySeed}`)))
 
 const MODEL_AUDITED = 'event ModelAudited(bytes32 indexed modelHash, address indexed auditor, uint256 indexed epoch, bytes32 evidenceHash, string evidenceUri, uint256 resultCount)'
-const REMAINDER_SETTLED = 'event VerificationRemainderSettled(uint256 indexed epoch, uint256 unallocatedAmount, uint256 burnedAmount, uint256 reserveAmount)'
 
 interface CommandResult {
   status: number
@@ -77,7 +75,7 @@ interface World {
   provider: JsonRpcProvider
   contracts: Record<'gate' | 'pools' | 'identity' | 'auditorRegistry' | 'registry' | 'rewards' | 'kbf', Contract>
   suite: VerificationV2Suite
-  /** The emissions reserve: gets the remainders and what is above an auditor's share cap. */
+  /** The emissions reserve: gets what is above an auditor's share cap. */
   reserve: string
   sellers: Array<{ wallet: Wallet; agentId: bigint }>
   /** This scenario's three auditors, each its own payout address. */
@@ -90,7 +88,7 @@ interface World {
   tag: string
 }
 
-test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per payout address, rewards and remainders', {
+test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per payout address, and rewards', {
   skip: !RUN_ANVIL_E2E,
   timeout: 900_000,
 }, async (t) => {
@@ -126,7 +124,6 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await scenario('v2-status shows the settings and a dry run sends nothing', readOnlyScenario)
     await scenario('two keys with one payout address are one vote, and their credits go to that address', sharedPayoutScenario)
     await scenario('rewards are claimed to the payout address once the claim delay is over', rewardsScenario)
-    await scenario('duties settle an epoch\'s unallocated budget once, by the auditor whose turn it is', dutiesScenario)
   } finally {
     provider.destroy()
     await stopProcess(anvil)
@@ -425,31 +422,6 @@ async function rewardsScenario(world: World): Promise<void> {
   // Without a payout address the auditor is paid itself, through `claimAuditorReward`.
   assert.match(claim(second), new RegExp(`claimed epoch ${epoch} for ${second.wallet.address}`))
   assert.equal(await minted(second.wallet.address), reward)
-}
-
-async function dutiesScenario(world: World): Promise<void> {
-  const { suite, auditors, contracts } = world
-  // Nobody audited in this epoch, so its whole budget is unallocated; with the default delay of 0 it is claimable in
-  // the next one, while that one is not yet.
-  const now = EPOCH + 1n
-  await enterEpoch(world, now, 60)
-  assert.equal(await suite.rewards.pendingEpochRemainder(EPOCH), BUDGET)
-  const duties = (auditor: Auditor) => {
-    const result = runCli(world, auditor, ['duties'])
-    assert.equal(result.status, 0, result.output)
-    return result.output
-  }
-  const [primary, next] = dutyOrder(now, auditors.map((auditor) => auditor.wallet.address))
-    .map((address) => auditors.find((auditor) => auditor.wallet.address === address)!) as [Auditor, Auditor]
-  assert.match(duties(next), new RegExp(`rewards epoch ${EPOCH}: ${primary.wallet.address} is primary`))
-  assert.equal(await suite.rewards.epochRemainderSettled(EPOCH), false, 'not its turn')
-  assert.match(duties(primary), new RegExp(`rewards epoch ${EPOCH}: settled epoch ${EPOCH}'s remainder \\(${BUDGET}\\)`))
-  assert.equal(await suite.rewards.epochRemainderSettled(EPOCH), true)
-  assert.equal(await suite.rewards.epochRemainderSettled(EPOCH + 1n), false, 'not claimable yet')
-  assert.equal(await contracts.gate.getFunction('minted')(world.reserve), BUDGET)
-  assert.match(duties(primary), /already settled|No reward remainder to settle/)
-  const settled = await eventsOf(world, REMAINDER_SETTLED, suite.addresses.verificationRewards)
-  assert.deepEqual(settled.map((event) => [event.args['epoch'], event.args['unallocatedAmount']]), [[EPOCH, BUDGET]], 'settled once')
 }
 
 // ═══════════════════════════════════════════════════════════════════

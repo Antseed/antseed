@@ -125,7 +125,7 @@ contract M005VerificationModulesTest is Test {
         assertEq(d.rewards.owner(), owner);
         assertEq(d.kbf.owner(), owner);
 
-        _assertKbfSlot(d, 2_000);
+        _assertKbfSlot(d, 5_000);
 
         // Rewards: KBF credits the shared pool, and the rewards start in the first epoch.
         assertTrue(d.rewards.isAudit(address(d.kbf)));
@@ -159,7 +159,7 @@ contract M005VerificationModulesTest is Test {
         vm.setEnv("VERIFICATION_V2_DEPLOYMENT_NONCE", vm.toString(vm.getNonce(owner)));
         M005DeployVerificationModules.Deployment memory d = script.run();
 
-        _assertKbfSlot(d, 2_000);
+        _assertKbfSlot(d, 5_000);
         assertTrue(d.rewards.isAudit(address(d.kbf)));
         assertEq(d.rewards.rewardsStartEpoch(), 4, "rewards started");
         assertEq(d.auditorRegistry.auditorCount(), 0);
@@ -173,7 +173,7 @@ contract M005VerificationModulesTest is Test {
         vm.setEnv("V2_AUDITOR_ROLE_MASK", "1");
         M005DeployVerificationModules.Config memory c = script.withEnvOptions(config());
         assertEq(c.kbfSlot.maxSellerBonusBps, 1_500);
-        assertEq(c.kbfSlot.maxBuyerBonusBps, 2_000, "unset fields keep their default");
+        assertEq(c.kbfSlot.maxBuyerBonusBps, 5_000, "unset fields keep their default");
         assertTrue(c.kbfSlot.canRevokeBonuses);
         assertEq(c.rewardsStartEpoch, 9);
         assertEq(c.rewardsClaimDelayEpochs, 1);
@@ -249,7 +249,7 @@ contract M005VerificationModulesTest is Test {
 
             M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
             assertEq(address(d.kbf), address(kbf));
-            _assertKbfSlot(d, 2_000);
+            _assertKbfSlot(d, 5_000);
             assertTrue(d.rewards.isAudit(address(kbf)));
             assertEq(d.rewards.rewardsStartEpoch(), 4);
             assertEq(vm.getNonce(owner), settings.deploymentNonce + 7, "nothing sent twice");

@@ -9,9 +9,14 @@ import {
 } from '@antseed/node/payments'
 import { eventCachePath, sharedEventCache } from './event-cache.js'
 import type { ReportEvent } from './pending-confirmations.js'
-import { readPaidRoster, sortRoster } from './publish/duty.js'
 import { asServiceAudited } from './publish/v2-common.js'
 import type { RecordedStatus } from './submission-delta.js'
+
+/** Distinct checksummed addresses in ascending order: the model rotation's roster order. */
+export function sortRoster(roster: readonly string[]): string[] {
+  const unique = [...new Set(roster.map((address) => getAddress(address)))]
+  return unique.sort((a, b) => (a.toLowerCase() < b.toLowerCase() ? -1 : a.toLowerCase() > b.toLowerCase() ? 1 : 0))
+}
 
 /**
  * What `verifier run` and `verifier submit` read from the V2 contracts, in the shape their readers take
@@ -118,7 +123,7 @@ export function v2ReportSource(suite: VerificationV2Suite, epoch: bigint, option
     },
     requiredDiffReports: () => suite.kbf.requiredReports(VERIFIER_VERDICT.DIFF),
     confirmationRoster: async () => {
-      const auditors = await readPaidRoster(suite, epoch)
+      const auditors = await v2Roster(suite, epoch)
       return { auditors, payoutByAuditor: await v2Payouts(suite, epoch, auditors) }
     },
     payoutOf: (auditor) => payoutOf(suite, epoch, auditor),
@@ -126,9 +131,9 @@ export function v2ReportSource(suite: VerificationV2Suite, epoch: bigint, option
   }
 }
 
-/** The paid auditors, sorted: the model rotation's roster and the duties'. */
-export async function v2Roster(suite: VerificationV2Suite, epoch: bigint): Promise<string[]> {
-  return readPaidRoster(suite, epoch)
+/** The auditors that hold ROLE_KBF, sorted: the model rotation's roster. */
+export async function v2Roster(suite: Pick<VerificationV2Suite, 'auditorRegistry'>, epoch: bigint): Promise<string[]> {
+  return sortRoster(await suite.auditorRegistry.auditorsAt(epoch, AUDITOR_ROLE.KBF))
 }
 
 /** Those of `auditors` (the keys that reported this epoch) that no longer hold ROLE_KBF: no work is given to them. */

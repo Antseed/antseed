@@ -23,7 +23,7 @@ A service is not audited when it costs more than the model does upstream, meanin
 
 ## What a result does to you
 
-**SAME** raises your ANTS points by 2% for each verified service, up to +20%.
+**SAME** raises your ANTS points by 2% for each verified service, up to +50%.
 
 **DIFF** does two things:
 
@@ -32,7 +32,7 @@ A service is not audited when it costs more than the model does upstream, meanin
 
 The DIFF cut applies to your points after the SAME bonus, so 6 SAME services and 1 DIFF give you 96% of 112%, about 107.5% of your usual points. Your buyers' points and your pool's staker rewards move by the same amount, so a DIFF also costs the buyers and stakers who chose you.
 
-**UNDETERMINED** costs no points. From one auditor it changes nothing. Once two auditors report it for a service, it replaces that service's SAME, so you lose the 2% for it, and it never lifts a DIFF. It usually means your service returned errors, timed out or sent empty answers during the audit. If your answers to the questions match, the on-chain result is SAME, whatever the other tests found ([how a verdict is formed](/docs/verify/audits#one-audit)).
+**UNDETERMINED** costs no points. It replaces that service's SAME, so you lose the 2% for it, and it never lifts a DIFF. It usually means your service returned errors, timed out or sent empty answers during the audit. If your answers to the questions match, the on-chain result is SAME, whatever the other tests found ([how a verdict is formed](/docs/verify/audits#one-audit)).
 
 A DIFF never affects your USDC: you are still paid for what you served. These are the contracts' default settings, and the contract owner can change them. The effects on points and the overall trust score apply once the points adjustment is switched on. The contracts are [not on Base mainnet yet](/docs/contracts#verification-contracts).
 

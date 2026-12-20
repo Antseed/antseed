@@ -4,8 +4,6 @@ export type PublishStatus =
   | 'sent'
   /** Already on chain (read before building, or right before sending). */
   | 'already'
-  /** Another auditor's turn (`duty.ts`). */
-  | 'not-on-duty'
   /** Nothing to send (no candidate, a result the rules leave out, or not yet possible). */
   | 'skipped'
   /** The last read or the eth_call refused it; nothing was sent. */

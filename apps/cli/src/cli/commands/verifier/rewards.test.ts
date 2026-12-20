@@ -4,10 +4,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { Wallet, encryptKeystoreJson, getAddress } from 'ethers'
-import { AUDITOR_ROLE, type VerificationV2Suite } from '@antseed/node/payments'
+import type { VerificationV2Suite } from '@antseed/node/payments'
 import type { AntseedConfig } from '../../../config/types.js'
-import { auditorRewards, claimAuditorRewards, settleRewardsRemainder } from '../../../verifier/publish/rewards.js'
+import { auditorRewards, claimAuditorRewards } from '../../../verifier/publish/rewards.js'
 import { parseEpochList, showRewards } from './rewards.js'
+import { sortRoster, v2Roster } from '../../../verifier/run-chain.js'
 
 test('parses epoch lists and ranges into sorted unique epochs', () => {
   assert.deepEqual(parseEpochList('4, 2-3,2'), [2n, 3n, 4n])
@@ -16,7 +17,7 @@ test('parses epoch lists and ranges into sorted unique epochs', () => {
   assert.throws(() => parseEpochList(' , '), /at least one epoch/)
 })
 
-test('--keystore signs the settlement, and an unreadable latest block is an error', async (t) => {
+test('--keystore signs the claim and enforces verifier.auditor match', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-rewards-'))
   const password = process.env['ANTSEED_KEYSTORE_PASSWORD']
   t.after(async () => {
@@ -28,33 +29,35 @@ test('--keystore signs the settlement, and an unreadable latest block is an erro
   const { address, privateKey } = Wallet.createRandom()
   const keystore = join(directory, 'auditor.json')
   await writeFile(keystore, await encryptKeystoreJson({ address, privateKey }, 'test', { scrypt: { N: 2, r: 1, p: 1 } }))
+  const claimed: bigint[] = []
   const suite = {
     addresses: { kbfAuditsV2: getAddress('0x' + '0a'.repeat(20)), verificationRewards: getAddress('0x' + '0b'.repeat(20)) },
-    provider: { getBlock: async () => null },
-    registry: {
-      currentEpoch: async () => 101n,
-      epochStartTime: async () => 1_000n,
-      epochDuration: async () => 86_400n,
-    },
     auditorRegistry: {
-      auditorsAt: async (_epoch: bigint, role: number) => (role === AUDITOR_ROLE.KBF ? [address] : []),
-      canActAt: async () => true,
       payoutOfAt: async () => address,
     },
     rewards: {
-      firstEpoch: async () => 100n,
-      epochRemainderSettled: async () => false,
+      firstEpoch: async () => 1n,
       isClaimable: async () => true,
-      pendingEpochRemainder: async () => 10n,
+      recipientCredits: async () => 2n,
+      epochTotalCredits: async () => 10n,
+      pendingAuditorReward: async () => ({ reward: 100n, overflowToReserve: 0n }),
+      claimed: async () => false,
+      simulate: async () => {},
+      claimAuditorReward: async (_signer: unknown, epoch: bigint) => {
+        claimed.push(epoch)
+        return { hash: '0x' + 'ab'.repeat(32) }
+      },
+      errorName: () => null,
     },
   } as unknown as VerificationV2Suite
-  // `verifier.auditor` is the keystore's address: any other signer is refused before the block is read.
+  // `verifier.auditor` is the keystore's address: any other signer is refused before claiming.
   const config = { verifier: { auditor: address } } as unknown as AntseedConfig
-  const options = { epochs: '1', settle: true }
+  const options = { epochs: '1', claim: true, yes: true }
   const { log } = console
   console.log = () => {}
   try {
-    await assert.rejects(showRewards({ suite, config, dataDir: directory, epochs: [1n], options: { ...options, keystore } }), /could not read the latest block/)
+    await showRewards({ suite, config, dataDir: directory, epochs: [1n], options: { ...options, keystore } })
+    assert.deepEqual(claimed, [1n])
     await assert.rejects(showRewards({ suite, config, dataDir: directory, epochs: [1n], options }), /does not match the data-dir identity/)
   } finally {
     console.log = log
@@ -93,36 +96,13 @@ test('--recipient reads and claims credits for a prior payout address without co
   assert.deepEqual(claimedFor, [{ epoch: 3n, recipient: oldPayout }])
 })
 
-test('settleRewardsRemainder re-reads fresh chain time before broadcast and skips if the turn expired', async () => {
+test('v2Roster deduplicates and sorts KBF auditors in ascending address order', async () => {
   const a = getAddress('0x' + '1'.repeat(40))
   const b = getAddress('0x' + '2'.repeat(40))
-  const signer = { getAddress: async () => a } as never
-  // Epoch 10 has duration 100s starting at t=1000. Roster [a, b] => epoch 10 mod 2 = 0 => a's turn is [1000, 1050).
-  const timestamps = [1_049, 1_055]
-  let calls = 0
+  const c = getAddress('0x' + '3'.repeat(40))
+  assert.deepEqual(sortRoster([c, a, b, a.toLowerCase()]), [a, b, c])
   const suite = {
-    provider: { getBlock: async () => ({ timestamp: timestamps.shift() ?? 1_055 }) },
-    registry: {
-      currentEpoch: async () => 10n,
-      epochStartTime: async () => 1_000n,
-      epochDuration: async () => 100n,
-    },
-    auditorRegistry: {
-      auditorsAt: async () => [a, b],
-      canActAt: async () => true,
-      payoutOfAt: async (addr: string) => addr,
-    },
-    rewards: {
-      epochRemainderSettled: async () => false,
-      isClaimable: async () => true,
-      pendingEpochRemainder: async () => 100n,
-      simulate: async () => { calls += 1 },
-      settleEpochRemainder: async () => { calls += 1; return { hash: '0x1' } },
-      errorName: () => null,
-    },
-  } as unknown as VerificationV2Suite
-
-  const result = await settleRewardsRemainder({ suite, signer, epoch: 9n })
-  assert.equal(result.status, 'not-on-duty')
-  assert.equal(calls, 0, 'never simulated or broadcast after the duty turn elapsed')
+    auditorRegistry: { auditorsAt: async () => [c, a, b] },
+  } as unknown as Parameters<typeof v2Roster>[0]
+  assert.deepEqual(await v2Roster(suite, 5n), [a, b, c])
 })

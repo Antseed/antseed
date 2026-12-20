@@ -39,7 +39,7 @@ library ModelCheckCodes {
 ///         first DIFF moves the round, so a later check needs two fresh reports in the new round, even
 ///         when the reports that confirmed the first check named it too. SAME and UNDETERMINED are
 ///         recorded once `requiredReports[verdict]` reporters report them (defaults: SAME 1, DIFF 2,
-///         UNDETERMINED 2, so no single auditor replaces a live SAME with an inconclusive verdict).
+///         UNDETERMINED 1).
 ///         Replacing a live DIFF requires `diffReplacementReports` (default 1, as in V1) `SAME`
 ///         reports: an `UNDETERMINED` never clears a live `DIFF`. A repeated report adds no support, so it records
 ///         again only when one report is enough. A round moves whenever the service's DIFF or
@@ -190,7 +190,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         if (rewards_ == address(0)) revert InvalidAddress();
         requiredReports[ModelVerdict.SAME] = 1;
         requiredReports[ModelVerdict.DIFF] = 2;
-        requiredReports[ModelVerdict.UNDETERMINED] = 2;
+        requiredReports[ModelVerdict.UNDETERMINED] = 1;
     }
 
     // ═══════════════════════════════════════════════════════════════════
