@@ -721,6 +721,7 @@ function mergeBuyerConfig(
       ? value['maxStreamDurationMs']
       : defaults.maxStreamDurationMs,
     ...(value['maxVideoDownloads'] !== undefined ? { maxVideoDownloads: value['maxVideoDownloads'] as number } : {}),
+    ...(value['maxVideoDownloadBytes'] !== undefined ? { maxVideoDownloadBytes: value['maxVideoDownloadBytes'] as number } : {}),
     disableMetadataV2Services: normalizeBooleanConfigValue(
       value['disableMetadataV2Services'],
       defaults.disableMetadataV2Services,

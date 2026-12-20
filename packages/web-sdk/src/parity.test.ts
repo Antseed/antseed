@@ -12,7 +12,12 @@ import {
   FrameDecoder as NodeFrameDecoder,
   decodeSpendingAuth as nodeDecodeSpendingAuth,
 } from '@antseed/node/p2p';
-import { toPeerId, MessageType as NodeMessageType } from '@antseed/node';
+import {
+  toPeerId,
+  MessageType as NodeMessageType,
+  clampVideoDownloadMaxBytes as nodeClampVideoDownloadMaxBytes,
+  headerValue as nodeHeaderValue,
+} from '@antseed/node';
 import {
   computeChannelId as nodeComputeChannelId,
   computeMetadataHash as nodeComputeMetadataHash,
@@ -29,6 +34,8 @@ import {
   signSpendingAuth,
   ZERO_METADATA_HASH,
   buildConnectionAuthPayload,
+  clampVideoDownloadMaxBytes,
+  headerValue,
 } from '@antseed/protocol';
 import { buildHelloEnvelope } from './identity.js';
 
@@ -44,6 +51,8 @@ describe('shared protocol wiring', () => {
     expect(nodeComputeMetadataHash).toBe(computeMetadataHash);
     expect(nodeSignSpendingAuth).toBe(signSpendingAuth);
     expect(NODE_ZERO_METADATA_HASH).toBe(ZERO_METADATA_HASH);
+    expect(nodeHeaderValue).toBe(headerValue);
+    expect(nodeClampVideoDownloadMaxBytes).toBe(clampVideoDownloadMaxBytes);
   });
 });
 

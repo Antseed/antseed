@@ -58,14 +58,15 @@ export class NonceReplayGuard {
     private readonly maxEntries = 20_000,
   ) {}
 
-  checkAndRemember(peerId: PeerId, nonce: string, nowMs = Date.now()): boolean {
+  has(peerId: PeerId, nonce: string, nowMs = Date.now()): boolean {
+    const existingExpiry = this.seen.get(buildReplayKey(peerId, nonce));
+    return existingExpiry !== undefined && existingExpiry > nowMs;
+  }
+
+  remember(peerId: PeerId, nonce: string, nowMs = Date.now()): void {
     this.evictExpired(nowMs);
     const key = buildReplayKey(peerId, nonce);
-    const existingExpiry = this.seen.get(key);
-    if (existingExpiry && existingExpiry > nowMs) {
-      return false;
-    }
-
+    this.seen.delete(key);
     this.seen.set(key, nowMs + this.ttlMs);
     if (this.seen.size > this.maxEntries) {
       const overflow = this.seen.size - this.maxEntries;
@@ -78,6 +79,13 @@ export class NonceReplayGuard {
         }
       }
     }
+  }
+
+  checkAndRemember(peerId: PeerId, nonce: string, nowMs = Date.now()): boolean {
+    if (this.has(peerId, nonce, nowMs)) {
+      return false;
+    }
+    this.remember(peerId, nonce, nowMs);
     return true;
   }
 
@@ -143,7 +151,7 @@ export function verifyConnectionAuthEnvelope(
     return { ok: false, reason: 'invalid signature format' };
   }
 
-  if (options.replayGuard && !options.replayGuard.checkAndRemember(peerId, auth.nonce, nowMs)) {
+  if (options.replayGuard?.has(peerId, auth.nonce, nowMs)) {
     return { ok: false, reason: 'replayed intro auth nonce' };
   }
 
@@ -172,6 +180,7 @@ export function verifyConnectionAuthEnvelope(
     return { ok: false, reason: 'signature verification failed' };
   }
 
+  options.replayGuard?.remember(peerId, auth.nonce, nowMs);
   return { ok: true, peerId };
 }
 
@@ -231,7 +240,7 @@ export function verifySdpAuthEnvelope(
   if (!SIG_HEX_REGEX.test(auth.sig) || auth.sig.length !== SIG_HEX_LEN) {
     return { ok: false, reason: 'invalid signature format' };
   }
-  if (options.replayGuard && !options.replayGuard.checkAndRemember(peerId, auth.nonce, nowMs)) {
+  if (options.replayGuard?.has(peerId, auth.nonce, nowMs)) {
     return { ok: false, reason: 'replayed sdp auth nonce' };
   }
 
@@ -246,6 +255,7 @@ export function verifySdpAuthEnvelope(
     return { ok: false, reason: 'sdp signature verification failed' };
   }
 
+  options.replayGuard?.remember(peerId, auth.nonce, nowMs);
   return { ok: true, peerId };
 }
 

@@ -304,4 +304,21 @@ describe('HttpMetadataResolver', () => {
     }));
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
+
+  it('ignores serverDateMs smuggled in the JSON body when no HTTP Date header is sent', async () => {
+    const metadata = buildMetadata({ serverDateMs: 12345 });
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(metadata), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const resolver = new HttpMetadataResolver({ timeoutMs: 100, failureCooldownMs: 0 });
+    const resolved = await resolver.resolve({ host: '203.0.113.15', port: 6882 });
+
+    expect(resolved).not.toBeNull();
+    expect(resolved?.serverDateMs).toBeUndefined();
+  });
 });
