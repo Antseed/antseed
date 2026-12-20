@@ -14,10 +14,16 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Connected-app configs that set a context window (Codex, OpenCode, Pi-format tools, Crush, Goose, Hermes and Zed) and the `antseed codex` and `antseed opencode` wrappers now use 200,000 tokens, down from 280,000. Desktop chat uses the same default when no seller announces a window.
 - Verifier and buyers (`@antseed/cli`, `@antseed/node`, `@antseed/ants`): model verification now uses the new contracts only. For your own deployment, set `auditorRegistryAddress`, `verificationRegistryAddress`, `verificationRewardsAddress` and `kbfAuditsV2Address` under `payments.crypto`, all four or none, and optionally `verificationV2DeployBlock`. On a chain without them, Base mainnet included until they are deployed there, verifiers can't submit, buyers apply no verification results and `verifier check` needs `--audit <ipfs://cid>`.
-- Verifier (`@antseed/cli`): a `DIFF` needs two auditors that flag the same check; one `SAME` still replaces one that still counts. `UNDETERMINED` needs one auditor, replaces a `SAME`, and never lifts a `DIFF`. Only the questions can make an on-chain `DIFF` for now: tokenizer pre-check and echo check flags stay in the published evidence.
+- Verifier (`@antseed/cli`): a `DIFF` needs two auditors that flag the same check; one `SAME` still replaces one that still counts. `UNDETERMINED` needs one auditor, replaces a `SAME`, and never lifts a `DIFF`. Both the questions and the randomness check can make an on-chain `DIFF`: tokenizer pre-check, cap, and echo flags stay in the published evidence.
 - Rewards: verified services still add 2% each up to +50%, and the `DIFF` penalty is unchanged in size but now cuts the points after that bonus instead of being subtracted from it, so 6 verified services and 1 `DIFF` give about 107.5% instead of 108% (and 5 `DIFF`s always yield 0 points).
 - Staking dashboard (`@antseed/ants`): a pool's points multiplier is read from the verification registry while it is registered and active, and shown even when indexed model verdicts are unavailable.
+
+### Fixed
+
+- Desktop: preserve saved buyer `maxPricing` defaults above the initial `$5` input / `$30` output per 1M tokens across app restarts instead of resetting them on startup.
+- Buyer proxy, API adapter and buyer core (so browser buyers on the web SDK too): a seller's error before any answer (such as a 400 `context_length_exceeded` or a 404 `model_not_found`) now reaches a streaming client as a JSON error, as the OpenAI and Anthropic APIs send it (a translated Anthropic error takes the error type the Messages API gives its status), instead of as SSE frames that coding agents and the official SDKs could not parse. A seller error sent as an event stream is read the same way, so a request that is too long stays the client's to fix, a missing model still moves to the next seller (also when the client speaks Anthropic Messages) and a free-tier refusal keeps its limit.
 
 ### Removed
 
