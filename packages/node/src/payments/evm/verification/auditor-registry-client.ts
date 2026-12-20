@@ -55,6 +55,15 @@ export const AUDITOR_ROLE = {
   BILLING: 1 << 2,
 } as const;
 
+export interface AuditorRolesSetEvent {
+  auditor: string;
+  roleMask: number;
+  revocationNonce: bigint;
+  blockNumber: number;
+  logIndex: number;
+  transactionHash: string;
+}
+
 export class AuditorRegistryClient extends VerificationContractClient {
   constructor(config: VerificationContractClientConfig) {
     super(config, AUDITOR_REGISTRY_ABI);
@@ -110,5 +119,21 @@ export class AuditorRegistryClient extends VerificationContractClient {
   /** Owner only: removes `auditor`'s profile. */
   clearAuditorProfile(signer: AbstractSigner, auditor: string): Promise<VerificationWriteResult> {
     return this.write(signer, 'clearAuditorProfile', auditor);
+  }
+
+  /** `AuditorRolesSet` logs in block/log order, used to distinguish role revocations from verdict changes. */
+  async queryAuditorRolesSet(
+    fromBlock?: number,
+    toBlock: number | 'latest' = 'latest',
+  ): Promise<AuditorRolesSetEvent[]> {
+    const logs = await this.queryEvents('AuditorRolesSet', [], fromBlock, toBlock);
+    return logs.map((log) => ({
+      auditor: getAddress(String(log.args[0])),
+      roleMask: Number(log.args[1]),
+      revocationNonce: BigInt(log.args[2]),
+      blockNumber: log.blockNumber,
+      logIndex: log.index,
+      transactionHash: log.transactionHash,
+    }));
   }
 }

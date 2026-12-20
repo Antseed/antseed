@@ -25,12 +25,13 @@ export class VerificationV2WiringError extends Error {
  */
 export class VerificationV2Suite {
   readonly addresses: VerificationV2Addresses;
-  readonly auditorRegistry: AuditorRegistryClient;
+  private _auditorRegistry: AuditorRegistryClient;
   readonly registry: VerificationRegistryClient;
   readonly rewards: VerificationRewardsClient;
   readonly kbf: KbfAuditsV2Client;
   private readonly _shared: Omit<VerificationContractClientConfig, 'contractAddress'>;
   private _wired: Promise<void> | null = null;
+  private _rewardsWired: Promise<void> | null = null;
 
   constructor(config: VerificationV2SuiteConfig) {
     const { addresses, ...shared } = config;
@@ -42,14 +43,23 @@ export class VerificationV2Suite {
         return [key, getAddress(address)];
       }),
     ) as VerificationV2Addresses;
-    this.auditorRegistry = new AuditorRegistryClient({ ...shared, contractAddress: this.addresses.auditorRegistry });
+    this._auditorRegistry = new AuditorRegistryClient({ ...shared, contractAddress: this.addresses.auditorRegistry });
     this.registry = new VerificationRegistryClient({ ...shared, contractAddress: this.addresses.verificationRegistry }).withProvider(this.provider);
     this.rewards = new VerificationRewardsClient({ ...shared, contractAddress: this.addresses.verificationRewards }).withProvider(this.provider);
     this.kbf = new KbfAuditsV2Client({ ...shared, contractAddress: this.addresses.kbfAuditsV2 }).withProvider(this.provider);
   }
 
+  /**
+   * The active auditor registry for this suite. Starts at the configured `addresses.auditorRegistry`,
+   * and follows an on-chain `kbf.setAuditorRegistry(newRegistry)` swap on the same emissions gate
+   * once `assertWiring()` or `assertRewardsWiring()` runs.
+   */
+  get auditorRegistry(): AuditorRegistryClient {
+    return this._auditorRegistry;
+  }
+
   get provider(): AbstractProvider {
-    return this.auditorRegistry.provider;
+    return this._auditorRegistry.provider;
   }
 
   /** The first block at or above `floor` whose timestamp is at or after `timestamp`; null when the head is earlier. */
@@ -73,7 +83,7 @@ export class VerificationV2Suite {
     const identity = new IdentityClient({ ...this._shared, contractAddress: await this.kbf.identityRegistry() }).withProvider(this.provider);
     return Promise.all(agentIds.map(async (agentId) => {
       try {
-        return getAddress(await identity.getAgentWallet(Number(agentId)));
+        return getAddress(await identity.getAgentWallet(BigInt(agentId)));
       } catch (error) {
         return error instanceof Error ? error : new Error(String(error));
       }
@@ -81,39 +91,76 @@ export class VerificationV2Suite {
   }
 
   /**
-   * Checks that the four contracts are one deployment: all on one emissions gate, the KBF module naming this
-   * auditor registry and rewards contract, and sitting in a registry slot. Whether the rewards
-   * contract still allows KBF is not checked: the owner may stop it, and what it granted stays claimable.
-   * Read once; a failure is not cached.
+   * Checks that the four contracts are one deployment: all on one emissions gate, KBF naming this
+   * rewards contract, KBF sitting in a registry slot, and KBF's live auditor registry sharing that
+   * gate (if KBF swapped to a new auditor registry on the same gate, `suite.auditorRegistry` follows
+   * it automatically). Whether the rewards contract still allows KBF is not checked: the owner may
+   * stop it, and what it granted stays claimable. Read once; a failure is not cached.
    */
   assertWiring(): Promise<void> {
     if (!this._wired) {
-      const wired = this._assertWiring();
+      const wired = this._assertWiring(true);
       this._wired = wired;
       wired.catch(() => { if (this._wired === wired) this._wired = null; });
     }
     return this._wired;
   }
 
-  private async _assertWiring(): Promise<void> {
+  /**
+   * Lighter wiring check for reward viewing/claiming and remainder settlement: validates that the
+   * rewards contract, registry, and auditor registry share one emissions gate without requiring KBF
+   * to still occupy a live verification registry slot (earned rewards remain claimable after a module
+   * is detached or replaced).
+   */
+  assertRewardsWiring(): Promise<void> {
+    if (!this._rewardsWired) {
+      const wired = this._assertWiring(false);
+      this._rewardsWired = wired;
+      wired.catch(() => { if (this._rewardsWired === wired) this._rewardsWired = null; });
+    }
+    return this._rewardsWired;
+  }
+
+  private async _assertWiring(requireLiveKbf: boolean): Promise<void> {
     const { auditorRegistry, verificationRewards, kbfAuditsV2 } = this.addresses;
     const gate = await this.registry.emissionsGate();
-    const links: Array<[label: string, actual: Promise<string>, expected: string]> = [
-      ['auditorRegistry.emissionsGate()', this.auditorRegistry.emissionsGate(), gate],
-      ['rewards.emissionsGate()', this.rewards.emissionsGate(), gate],
-      ['kbf.emissionsGate()', this.kbf.emissionsGate(), gate],
-      ['kbf.auditorRegistry()', this.kbf.auditorRegistry(), auditorRegistry],
-      ['kbf.rewards()', this.kbf.rewards(), verificationRewards],
-    ];
-    const [values, slotPlusOne] = await Promise.all([
-      Promise.all(links.map(([, actual]) => actual)),
-      this.registry.moduleSlotPlusOne(kbfAuditsV2),
+    const mismatches: string[] = [];
+    const [auditorGate, rewardsGate] = await Promise.all([
+      this._auditorRegistry.emissionsGate(),
+      this.rewards.emissionsGate(),
     ]);
-    const mismatches = links.flatMap(([label, , expected], index) => {
-      const value = values[index]!;
-      return value.toLowerCase() === expected.toLowerCase() ? [] : [`${label} is ${value}, expected ${expected}`];
-    });
-    if (slotPlusOne === 0) mismatches.push('kbfAuditsV2 is in no verification registry slot');
+    if (auditorGate.toLowerCase() !== gate.toLowerCase()) {
+      mismatches.push(`auditorRegistry.emissionsGate() is ${auditorGate}, expected ${gate}`);
+    }
+    if (rewardsGate.toLowerCase() !== gate.toLowerCase()) {
+      mismatches.push(`rewards.emissionsGate() is ${rewardsGate}, expected ${gate}`);
+    }
+    if (requireLiveKbf) {
+      const [kbfGate, liveAuditorRegistry, kbfRewards, slotPlusOne] = await Promise.all([
+        this.kbf.emissionsGate(),
+        this.kbf.auditorRegistry(),
+        this.kbf.rewards(),
+        this.registry.moduleSlotPlusOne(kbfAuditsV2),
+      ]);
+      if (kbfGate.toLowerCase() !== gate.toLowerCase()) {
+        mismatches.push(`kbf.emissionsGate() is ${kbfGate}, expected ${gate}`);
+      }
+      if (kbfRewards.toLowerCase() !== verificationRewards.toLowerCase()) {
+        mismatches.push(`kbf.rewards() is ${kbfRewards}, expected ${verificationRewards}`);
+      }
+      if (slotPlusOne === 0) mismatches.push('kbfAuditsV2 is in no verification registry slot');
+      if (liveAuditorRegistry.toLowerCase() !== auditorRegistry.toLowerCase()) {
+        // KBF supports `setAuditorRegistry(newRegistry)` on the same epoch clock; follow it if valid.
+        const swapped = new AuditorRegistryClient({ ...this._shared, contractAddress: getAddress(liveAuditorRegistry) }).withProvider(this.provider);
+        let swappedGate: string | null = null;
+        try { swappedGate = await swapped.emissionsGate(); } catch { swappedGate = null; }
+        if (swappedGate && swappedGate.toLowerCase() === gate.toLowerCase()) {
+          this._auditorRegistry = swapped;
+        } else {
+          mismatches.push(`kbf.auditorRegistry() is ${liveAuditorRegistry}, expected ${auditorRegistry}`);
+        }
+      }
+    }
     if (mismatches.length > 0) throw new VerificationV2WiringError(mismatches);
   }
 }

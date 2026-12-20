@@ -1,7 +1,7 @@
 import { ZeroAddress, type AbstractSigner } from 'ethers'
 import { AUDITOR_ROLE, VERIFIER_VERDICT, type KbfV2ServiceResult, type VerificationV2Suite } from '@antseed/node/payments'
 import { checkLabel, type AuditCheckId } from '../audit-checks.js'
-import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
+import { resultTimeKey, selectOneSamePerSeller, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
 import { MODEL_CHECK_BITS, projectModel, type ModelProjection } from './projection.js'
 import { revertReason } from './outcome.js'
 import {
@@ -25,6 +25,8 @@ export interface KbfV2Prepared {
   reason: string | null
   /** Nothing can go out because the epoch moved on: its results are lost. */
   closed?: true
+  /** Nothing can go out because this auditor lacks `ROLE_KBF` in the current epoch. */
+  noRole?: true
 }
 
 export async function prepareKbfV2(input: {
@@ -40,7 +42,9 @@ export async function prepareKbfV2(input: {
   if (audit.expectedEpoch !== epoch) {
     return { ...none(`KBF V2 takes only the current epoch (${epoch}); this audit is of epoch ${audit.expectedEpoch}`), closed: true }
   }
-  if (!await suite.auditorRegistry.canActAt(self, epoch, AUDITOR_ROLE.KBF)) return none(`${self} has no KBF role in epoch ${epoch}`)
+  if (!await suite.auditorRegistry.canActAt(self, epoch, AUDITOR_ROLE.KBF)) {
+    return { ...none(`${self} has no KBF role in epoch ${epoch}`), noRole: true }
+  }
   const payoutAt = await suite.auditorRegistry.payoutOfAt(self, epoch)
   const payout = payoutAt === ZeroAddress ? self : payoutAt
   const rows = audit.evidence.results
@@ -60,7 +64,11 @@ export async function prepareKbfV2(input: {
   }
   // One SAME per seller by the model's verdict: `prepareModelAudits` chose it by every test's, so a service another test
   // flagged can still be a SAME here. Chosen before anything on chain is read, so it is always the same service.
-  const sameOf = oneSamePerSeller(projected)
+  const sameOf = selectOneSamePerSeller(
+    projected
+      .filter(({ model }) => model.value === VERIFIER_VERDICT.SAME)
+      .map(({ row, agentId }) => ({ agentId, serviceHash: row.serviceHash, service: row.service })),
+  )
   const ready: GuardedRow[] = []
   for (const { row, agentId, model } of projected) {
     const same = sameOf.get(agentId)
@@ -105,19 +113,6 @@ export async function prepareKbfV2(input: {
     },
     results, dropped, reason: null,
   }
-}
-
-/** Each seller's one SAME among `rows`: the lowest service hash, the rule `prepareModelAudits` uses. */
-function oneSamePerSeller(
-  rows: ReadonlyArray<{ row: ModelAuditSellerResultV1; agentId: bigint; model: ModelProjection }>,
-): Map<bigint, ModelAuditSellerResultV1> {
-  const kept = new Map<bigint, ModelAuditSellerResultV1>()
-  for (const { row, agentId, model } of rows) {
-    if (model.value !== VERIFIER_VERDICT.SAME) continue
-    const current = kept.get(agentId)
-    if (!current || row.serviceHash < current.serviceHash) kept.set(agentId, row)
-  }
-  return kept
 }
 
 /**

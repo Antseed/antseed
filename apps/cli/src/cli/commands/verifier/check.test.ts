@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { Command } from 'commander'
 import type { ModelAuditedEvent } from '@antseed/node/payments'
-import { createCheckEndpoint, latestPublishedAudit } from './check.js'
+import { createCheckEndpoint, latestPublishedAudit, registerVerifierCheckCommand, resolveCheckFromBlock } from './check.js'
 
 function event(blockNumber: number, logIndex: number, evidenceUri: string): ModelAuditedEvent {
   return {
@@ -32,4 +33,18 @@ test('createCheckEndpoint supports openai and anthropic protocols only', () => {
   assert.equal(createCheckEndpoint('openai', 'https://api.example.test/v1', 'key').label.includes('api.example.test'), true)
   assert.ok(createCheckEndpoint('anthropic', 'https://api.example.test/v1', undefined))
   assert.throws(() => createCheckEndpoint('grpc', 'https://api.example.test/v1', undefined), /unsupported --protocol/)
+})
+
+test('resolveCheckFromBlock requires --from-block or a configured deploy block', () => {
+  assert.equal(resolveCheckFromBlock(undefined, 12345), undefined)
+  assert.equal(resolveCheckFromBlock('500', undefined), 500)
+  assert.throws(() => resolveCheckFromBlock('-1', 100), /invalid --from-block/)
+  assert.throws(
+    () => resolveCheckFromBlock(undefined, undefined),
+    /verificationV2DeployBlock.*--from-block.*--audit/,
+  )
+  const verifier = new Command('verifier')
+  registerVerifierCheckCommand(verifier)
+  const check = verifier.commands.find((c) => c.name() === 'check')!
+  assert.ok(check.options.some((opt) => opt.long === '--from-block'))
 })

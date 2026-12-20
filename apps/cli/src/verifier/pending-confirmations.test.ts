@@ -239,15 +239,15 @@ test('epoch reports are read from the epoch\'s first block, never before the dep
         calls.push(['first', timestamp, floor])
         return 42
       },
-      async queryServiceAudits(agentId, service, fromBlock, toBlock) {
-        calls.push(['query', agentId, service, fromBlock, toBlock])
+      async queryServiceAudits(fromBlock, toBlock) {
+        calls.push(['query', fromBlock, toBlock])
         return [audited({ auditor: B, verdict: VERIFIER_VERDICT.DIFF })]
       },
     },
     epochStartedAt: STARTED,
     deploymentBlock: 7,
   })
-  assert.deepEqual(calls, [['first', STARTED, 7], ['query', null, null, 42, 'latest']])
+  assert.deepEqual(calls, [['first', STARTED, 7], ['query', 42, 'latest']])
   assert.equal(reports.size, 1)
 })
 

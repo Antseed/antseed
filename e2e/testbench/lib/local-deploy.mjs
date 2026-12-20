@@ -120,6 +120,14 @@ export function localLayout(layout = DEFAULT_CONTRACT_LAYOUT) {
 /** Chain-config fields only the full layout deploys: the payments layout's chain config leaves them out. */
 export const FULL_ONLY_CHAIN_KEYS = Object.keys(FULL_NONCES).filter((key) => key.endsWith('Address'));
 
+/** Retired V1 verification fields that a pre-V2 SDK preset might carry and payments-only configs must never keep. */
+export const RETIRED_FULL_CHAIN_KEYS = [
+  'verificationContractAddress',
+  'verificationResultsAddress',
+  'verificationPointsPolicyAddress',
+  'verificationDeployBlock',
+];
+
 /**
  * The testbench chain config of a local layout, from the node's `base-local` preset. Fails when the preset and the
  * deploy scripts' deterministic addresses disagree. 'payments' drops the full layout's contracts, so no node is
@@ -141,7 +149,7 @@ export function localChainConfig(preset, layout = DEFAULT_CONTRACT_LAYOUT) {
     };
   }
   const config = { ...preset, ...localLayout('payments').chain };
-  for (const key of FULL_ONLY_CHAIN_KEYS) delete config[key];
+  for (const key of [...FULL_ONLY_CHAIN_KEYS, ...RETIRED_FULL_CHAIN_KEYS]) delete config[key];
   delete config.recognizedUsage;
   return config;
 }

@@ -60,6 +60,8 @@ function mockV2Suite(input: {
   modelEvents?: ModelAuditedEvent[]
   status?: () => Partial<KbfV2ServiceStatus>
   round?: () => bigint
+  /** Whether the auditor holds ROLE_KBF; default true. */
+  canAct?: boolean
   /** Unix seconds of a block; default the chain's clock, 02:00. */
   blockTime?: (block: number | string) => number
 }) {
@@ -83,9 +85,10 @@ function mockV2Suite(input: {
     registry: {
       currentEpoch: async () => input.epochNow?.() ?? input.epoch,
       epochStartTime: async (e: bigint) => BigInt(Math.floor(Date.parse('2026-10-07T00:00:00.000Z') / 1_000)) + (e - input.epoch) * 86_400n,
+      latestBlockNumber: async () => 100n,
     },
     auditorRegistry: {
-      canActAt: async () => true,
+      canActAt: async () => input.canAct ?? true,
       payoutOfAt: async (addr: string) => input.payouts?.get(getAddress(addr)) ?? addr,
       auditorsAt: async () => input.roster ?? [],
     },
@@ -610,4 +613,20 @@ test('two submits that send different sellers of one model are two audits, each 
     ['0x' + 'a1'.repeat(32), 1, [keyOf(1n)]], ['0x' + 'b2'.repeat(32), 1, [keyOf(2n)]],
   ])
   for (const entry of [sentA, sentB]) assert.equal((JSON.parse(await readFile(entry.evidencePath, 'utf8')) as PreparedModelAudit['evidence']).results.length, 1)
+})
+
+test('live submit fails loudly without ROLE_KBF and never marks runs covered; dry-run still previews no-role', async (t) => {
+  const fixture = await prepareFixtureRun(t, '7')
+  const noRole = mockV2Suite({ epoch: 7n, canAct: false })
+  await assert.rejects(submitFixture(fixture, noRole.suite), /does not hold the KBF auditor role in epoch 7/)
+  assert.deepEqual(noRole.calls, [])
+  // Run must remain uncovered so it is not silently lost if the role is granted or restored later.
+  const unsent = await unsentEpochRuns(fixture.evidenceDir, '7')
+  assert.deepEqual(unsent?.runIds, ['run-1'])
+
+  // Dry run still succeeds and marks rows with reasonCode `no-role`.
+  await submitFixture(fixture, noRole.suite, { dryRun: true })
+  const prepared = JSON.parse(await readFile(dryRunPreparedPath(fixture.evidenceDir, '7'), 'utf8')) as { state: string; rows: PreparedRowDecisionV1[] }
+  assert.equal(prepared.state, 'complete')
+  assert.deepEqual(prepared.rows.map((row) => [row.decision, row.reasonCode]), [['excluded', 'no-role']])
 })

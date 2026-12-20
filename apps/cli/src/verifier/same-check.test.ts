@@ -748,3 +748,67 @@ test('only the checks a report names on chain wait for a confirmation', async ()
     await rm(directory, { recursive: true, force: true })
   }
 })
+
+test('waitingDiffs narrows mixed-check DIFF masks to only the check bits still below quorum', () => {
+  currentModelHash = `0x${'11'.repeat(32)}`
+  const third = randomWallet()
+  const CHECK_A = 1 << 0
+  const CHECK_B = 1 << 1
+  // first reports checks A|B; second reports check A only => check A reached 2/2, only check B is still 1/2!
+  const events: ReportEvent[] = [
+    report(2n, VERIFIER_VERDICT.DIFF, { auditor: first.address, reporter: first.address, checkFlags: CHECK_A | CHECK_B, reports: 1, required: 2 }),
+    report(2n, VERIFIER_VERDICT.DIFF, { auditor: second.address, reporter: second.address, checkFlags: CHECK_A, reports: 2, required: 2 }),
+  ]
+  const waiting = [...waitingDiffs(events, third.address).values()].flat()
+  assert.equal(waiting.length, 1, 'only the report naming the still-pending check waits')
+  assert.equal(waiting[0]!.auditor, first.address)
+  assert.equal(waiting[0]!.checkFlags, CHECK_B, 'already-quorummed check A is masked out')
+})
+
+test('firstFlagReader distinguishes two ModelAudited events by the same auditor in one transaction', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-same-check-multi-tx-'))
+  try {
+    const refA = referenceFixture(MODEL, 20)
+    const firstBatch = await prepare(directory, first, 'batch-1', [{ ...fixture('2', 'DIFF', true), reference: refA }])
+    const secondBatch = await prepare(directory, first, 'batch-2', [{ ...fixture('3', 'DIFF'), reference: refA }])
+    const audit1 = firstBatch.prepared.audits[0]!
+    const audit2 = secondBatch.prepared.audits[0]!
+    currentModelHash = audit1.modelHash
+    const files1 = await publish(firstBatch.evidenceDir, audit1)
+    const files2 = await publish(secondBatch.evidenceDir, audit2)
+    const cid1 = 'bafymultitxone'
+    const cid2 = 'bafymultitxtwo'
+    // Both submissions happened inside the same transaction `TX`:
+    //   logIndex 1: ServiceAudited(agent 2) -> logIndex 2: ModelAudited(cid1)
+    //   logIndex 5: ServiceAudited(agent 3) -> logIndex 6: ModelAudited(cid2)
+    const multiReader: PublishedFlagReader = {
+      modelAudits: async () => [
+        { modelHash: currentModelHash, auditor: first.address, epoch: 7n, evidenceHash: audit1.evidenceHash, evidenceUri: `ipfs://${cid1}`, resultCount: 1, blockNumber: 10, logIndex: 2, transactionHash: TX },
+        { modelHash: currentModelHash, auditor: first.address, epoch: 7n, evidenceHash: audit2.evidenceHash, evidenceUri: `ipfs://${cid2}`, resultCount: 1, blockNumber: 10, logIndex: 6, transactionHash: TX },
+      ],
+      fetchText: async (cidPath) => {
+        const [cid, ...rest] = cidPath.split('/')
+        const path = rest.map(decodeURIComponent).join('/')
+        const text = cid === cid1 ? files1.get(path) : cid === cid2 ? files2.get(path) : undefined
+        if (text === undefined) throw new Error(`not found: ${cidPath}`)
+        return text
+      },
+      reportRound: async () => 0,
+      blockTimestamp: async () => REPORTED_AT,
+    }
+    const events = [
+      report(2n, VERIFIER_VERDICT.DIFF, { logIndex: 1 }),
+      report(3n, VERIFIER_VERDICT.DIFF, { logIndex: 5 }),
+    ]
+    const decisions = await sameCheckFilter({ events, auditor: second.address, reader: multiReader })(currentModelHash, [
+      candidate(2n, VERIFIER_VERDICT.DIFF, ['tokens']),
+      candidate(3n, VERIFIER_VERDICT.DIFF, ['kbf']),
+    ])
+    assert.deepEqual(decisions.map((d) => d?.kind === 'send' ? [d.confirmation.evidenceUri, d.confirmation.sameCheck] : d), [
+      [`ipfs://${cid1}`, 'tokens'],
+      [`ipfs://${cid2}`, 'kbf'],
+    ])
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})

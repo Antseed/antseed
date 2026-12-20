@@ -1085,6 +1085,21 @@ export async function sentAuditTimes(
 }
 
 /**
+ * Picks the single winning SAME service per seller (lowest `serviceHash`) so preparation and
+ * publishing use the exact same deterministic tie-break.
+ */
+export function selectOneSamePerSeller<T extends { agentId: bigint; serviceHash: string; service: string }>(
+  sameRows: readonly T[],
+): Map<bigint, T> {
+  const kept = new Map<bigint, T>()
+  for (const row of sameRows) {
+    const current = kept.get(row.agentId)
+    if (!current || row.serviceHash < current.serviceHash) kept.set(row.agentId, row)
+  }
+  return kept
+}
+
+/**
  * The seller bonus is meant to count once per verified model, but the contract counts SAME services.
  * So each seller gets at most one SAME per model on-chain: the one with the lowest service hash,
  * which every auditor picks the same way. Extra SAMEs stay in the evidence as excluded; DIFF and
@@ -1095,19 +1110,16 @@ function keepOneSamePerSeller<T extends { agentId: bigint; result: ModelAuditSum
   excluded: ExcludedSellerAuditV1[],
   isSame: (entry: T) => boolean,
 ): void {
-  const kept = new Map<string, { service: string; hash: string }>()
-  for (const entry of accepted) {
-    if (!isSame(entry)) continue
-    const { agentId, result } = entry
-    const hash = serviceHash(result.service)
-    const current = kept.get(agentId.toString())
-    if (!current || hash < current.hash) kept.set(agentId.toString(), { service: result.service, hash })
-  }
+  const kept = selectOneSamePerSeller(
+    accepted
+      .filter(isSame)
+      .map(({ agentId, result }) => ({ agentId, service: result.service, serviceHash: serviceHash(result.service) })),
+  )
   for (let index = accepted.length - 1; index >= 0; index -= 1) {
     const { agentId, result } = accepted[index]!
     if (!isSame(accepted[index]!)) continue
-    const keep = kept.get(agentId.toString())!
-    if (serviceHash(result.service) === keep.hash) continue
+    const keep = kept.get(agentId)!
+    if (serviceHash(result.service) === keep.serviceHash) continue
     accepted.splice(index, 1)
     excluded.push({
       peerId: result.peerId,

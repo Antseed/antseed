@@ -2,7 +2,7 @@ import { posix } from 'node:path'
 import { getAddress } from 'ethers'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
 import { VERIFIER_VERDICT, modelHash, serviceHash as hashService, type ModelAuditedEvent } from '@antseed/node/payments'
-import type { ConfirmationTarget, ReportEvent } from './pending-confirmations.js'
+import { epochReports, waitingCheckFlags, type ConfirmationTarget, type ReportEvent } from './pending-confirmations.js'
 import { sanitizeOutcomeSummary } from './outcome-reason.js'
 import {
   ALL_TESTS_FORMAT, AUDIT_CHECK_IDS, CONFIRMATION_ONLY_FINDINGS, assertSellerSignatures, describeAuditCheck, flaggingChecks, sameConfirmation,
@@ -340,48 +340,79 @@ function holdReason(error: unknown): string {
 }
 
 /**
- * Other auditors' latest reports per `opinionKey` that are DIFFs still waiting (fewer reports than they need).
- * Their round is compared with the contract's round by the caller.
+ * Other auditors' latest reports per `opinionKey` that are DIFFs still waiting for confirmation.
+ * When per-check masks are present, replays the current round by payout address and keeps only the
+ * reports that name a check bit still waiting (`waitingCheckFlags`), narrowing each report's
+ * `checkFlags` to those pending bits so evidence lookup never asks a confirmer to repeat a check
+ * that already reached quorum.
  */
 export function waitingDiffs(
   events: readonly ReportEvent[],
   auditor: string,
   revoked?: ReadonlySet<string>,
 ): Map<string, ReportEvent[]> {
+  const me = getAddress(auditor)
+  const replayed = epochReports(events, { revoked })
   const latest = latestOtherReports(events, auditor, revoked)
   const waiting = new Map<string, ReportEvent[]>()
   for (const [key, byAuditor] of latest) {
-    const diffs = [...byAuditor.values()].filter((event) => event.verdict === VERIFIER_VERDICT.DIFF && event.reports < event.required)
+    const report = replayed.get(key)
+    const diffs: ReportEvent[] = []
+    if (report?.perCheck) {
+      const pendingBits = waitingCheckFlags(report)
+      if (pendingBits === 0) continue
+      for (const [who, event] of byAuditor) {
+        if (who === me || event.round !== report.round || event.verdict !== VERIFIER_VERDICT.DIFF) continue
+        const overlap = (event.checkFlags ?? 0) & pendingBits
+        if (overlap !== 0) diffs.push({ ...event, checkFlags: overlap })
+      }
+    } else {
+      for (const event of byAuditor.values()) {
+        if (event.verdict === VERIFIER_VERDICT.DIFF && event.reports < event.required) diffs.push(event)
+      }
+    }
     if (diffs.length > 0) waiting.set(key, diffs)
   }
   return waiting
 }
 
 /**
- * Reads the first auditor's flag on one seller from a waiting report, once per transaction for the model
- * audit and once per seller for its evidence. Evidence published by another auditor is read as untrusted data:
+ * Reads the first auditor's flag on one seller from a waiting report, once per matched model audit
+ * event (keyed by its txHash and logIndex so multiple audits in one transaction never collide) and
+ * once per seller/service/check-mask. Evidence published by another auditor is read as untrusted data:
  * every file is checked against its hash, the files must be about this seller, service, model and epoch, and
  * each flag is recomputed from what the evidence stores, never read from a label. Of those, only the checks the report
  * names on chain count (`ReportEvent.checkFlags`): no other flag is waiting for a confirmation. Throws when anything does
  * not hold; the caller treats that as unreadable.
  */
 export function firstFlagReader(reader: PublishedFlagReader): (report: ReportEvent, agentId: bigint, serviceHash: string) => Promise<FirstFlag> {
+  const modelAuditReads = new Map<string, Promise<ModelAuditedEvent[]>>()
   const audits = new Map<string, Promise<PublishedModelAudit>>()
   const flags = new Map<string, Promise<FirstFlag>>()
+  const readModelAudits = (report: ReportEvent): Promise<ModelAuditedEvent[]> => {
+    const key = `${report.blockNumber}:${normalized(report.modelHash)}:${getAddress(report.auditor)}`
+    let read = modelAuditReads.get(key)
+    if (!read) {
+      read = reader.modelAudits({ model: report.modelHash, auditor: report.auditor }, report.blockNumber)
+      modelAuditReads.set(key, read)
+    }
+    return read
+  }
   return (report, agentId, serviceHash) => {
-    const flagKey = `${getAddress(report.auditor)}:${report.transactionHash.toLowerCase()}:${agentId}:${normalized(serviceHash)}`
+    const named = report.checkFlags ?? 0
+    const flagKey = `${report.transactionHash.toLowerCase()}:${report.logIndex}:${agentId}:${normalized(serviceHash)}:${named}`
     let flag = flags.get(flagKey)
     if (!flag) {
-      const auditKey = `${getAddress(report.auditor)}:${report.transactionHash.toLowerCase()}`
-      let audit = audits.get(auditKey)
-      if (!audit) {
-        audit = readPublishedModelAudit(reader, report)
-        audits.set(auditKey, audit)
-      }
       flag = (async () => {
+        const matchedEvent = matchModelAuditEvent(await readModelAudits(report), report)
+        const auditKey = `${matchedEvent.transactionHash.toLowerCase()}:${matchedEvent.logIndex}`
+        let audit = audits.get(auditKey)
+        if (!audit) {
+          audit = loadPublishedModelAudit(reader, report, matchedEvent)
+          audits.set(auditKey, audit)
+        }
         const published = await audit
         const { checks: flagged, peerId } = await published.checksOf(agentId, serviceHash)
-        const named = report.checkFlags ?? 0
         const checks = named === 0 ? flagged : flagged.filter((check) => (modelCheckFlag(check) & named) !== 0)
         if (checks.length === 0) throw new Error(`its evidence for agent ${agentId} shows no flag of a check its report names`)
         return {
@@ -460,8 +491,7 @@ interface PublishedModelAudit {
   checksOf(agentId: bigint, serviceHash: string): Promise<{ checks: AuditCheckId[]; peerId: string }>
 }
 
-async function readPublishedModelAudit(reader: PublishedFlagReader, report: ReportEvent): Promise<PublishedModelAudit> {
-  const events = await reader.modelAudits({ model: report.modelHash, auditor: report.auditor }, report.blockNumber)
+function matchModelAuditEvent(events: readonly ModelAuditedEvent[], report: ReportEvent): ModelAuditedEvent {
   const sameTx = events.filter((entry) => (
     entry.transactionHash.toLowerCase() === report.transactionHash.toLowerCase()
     && normalized(entry.modelHash) === normalized(report.modelHash)
@@ -470,6 +500,14 @@ async function readPublishedModelAudit(reader: PublishedFlagReader, report: Repo
   // The contract emits a submission's service reports before its model audit: the first one after the report is its own.
   const event = sameTx.find((entry) => entry.logIndex > report.logIndex) ?? sameTx[0]
   if (!event) throw new Error('no model audit was found in the transaction of its report')
+  return event
+}
+
+async function loadPublishedModelAudit(
+  reader: PublishedFlagReader,
+  report: ReportEvent,
+  event: ModelAuditedEvent,
+): Promise<PublishedModelAudit> {
   if (!event.evidenceUri.startsWith('ipfs://')) throw new Error('its evidence was not published to IPFS')
   const cid = event.evidenceUri.slice('ipfs://'.length).replace(/\/+$/, '')
   if (!/^[A-Za-z0-9]+$/.test(cid)) throw new Error('its evidence URI is not an ipfs://<cid>')

@@ -85,6 +85,8 @@ describe('recognized-usage deployment configuration', () => {
       expect(config.kbfAuditsV2Address).toBe(other);
       expect(config.auditorRegistryAddress).toBeUndefined();
       expect(config.verificationV2DeployBlock).toBeUndefined();
+      const blockOnly = resolveChainConfig({ chainId: 'base-local', verificationV2DeployBlock: 99 });
+      expect(blockOnly).toMatchObject({ ...V2_FIELDS, verificationV2DeployBlock: 99 });
     } finally {
       CHAIN_CONFIGS['base-local'] = local;
     }

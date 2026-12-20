@@ -15,6 +15,15 @@ export function confirmationTurns(pending: readonly PendingConfirmation[]): Set<
   return new Set(pending.filter((entry) => entry.mine).map((entry) => opinionKey(entry.agentId, entry.serviceHash, entry.modelHash)))
 }
 
+/** Assigned, unsettled DIFF confirmations that still have check bits waiting for a second voter. */
+export function pendingDiffCheckTurns(pending: readonly PendingConfirmation[]): Set<string> {
+  return new Set(
+    pending
+      .filter((entry) => entry.mine && entry.waitingChecks !== 0)
+      .map((entry) => opinionKey(entry.agentId, entry.serviceHash, entry.modelHash)),
+  )
+}
+
 /**
  * The guards of one audit contract (`guardRows`) over its reports as `reports` read them. The contract counts payout
  * addresses, so every guard takes a report of another key of the same operator as this auditor's own. Reports of an
@@ -31,17 +40,21 @@ export async function moduleGuards(input: {
   timing?: TestTimingConfig | null
 }): Promise<ModuleGuards> {
   const { source, auditor, epoch, reader } = input
-  const { revoked, pending } = input.reports
+  const { revoked, revocations, pending } = input.reports
   const events = input.reports.events.filter((event) => !revoked.has(getAddress(event.auditor)))
   const voter = await source.payoutOf(auditor)
   // The finish times of what this auditor sent to this contract from any run here, read once when a report needs them.
   let sentTimes: ReturnType<typeof sentAuditTimes> | null = null
   // The reports this auditor is asked to confirm now; a settled one has nothing left to confirm.
-  const asked = confirmationTurns(await dropSettledConfirmations(pending, source, epoch))
+  const unsettled = await dropSettledConfirmations(pending, source, epoch)
+  const asked = confirmationTurns(unsettled)
+  // Only DIFF confirmations with pending check bits may override third-opinion rejection (e.g., two different
+  // checks flagged by two auditors); UNDETERMINED-only turns must stay behind the prior-SAME guard.
+  const askedDiffChecks = pendingDiffCheckTurns(unsettled)
   const thirdOpinion = thirdOpinionFilter({ events, auditor: voter, myConfirmations: asked })
   return {
     alreadyOnChain: alreadyOnChainFilter({
-      events, auditor: voter, epoch,
+      events, auditor: voter, epoch, revocations,
       reader: {
         reportRound: (agentId, service) => source.reportRound(agentId, service),
         recordedStatus: (agentId, service) => source.recordedStatus(agentId, service),
@@ -60,7 +73,7 @@ export async function moduleGuards(input: {
     thirdOpinion: async (modelHash, candidates) => {
       const reasons = await thirdOpinion(modelHash, candidates)
       return reasons.map((reason, index) => (
-        reason && asked.has(opinionKey(candidates[index]!.agentId, candidates[index]!.serviceHash, modelHash)) ? null : reason
+        reason && askedDiffChecks.has(opinionKey(candidates[index]!.agentId, candidates[index]!.serviceHash, modelHash)) ? null : reason
       ))
     },
     sameCheck: sameCheckFilter({ events, auditor: voter, reader, timing: input.timing }),

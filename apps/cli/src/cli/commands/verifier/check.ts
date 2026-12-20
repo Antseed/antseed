@@ -24,6 +24,7 @@ interface CheckOptions {
   audit?: string
   ipfsGateway?: string
   rpcUrl?: string
+  fromBlock?: string
   out?: string
   json?: boolean
 }
@@ -49,6 +50,21 @@ export function createCheckEndpoint(protocol: string, baseUrl: string, apiKey: s
   throw new Error(`unsupported --protocol "${protocol}" (expected openai or anthropic)`)
 }
 
+/** Resolves the starting block for on-chain `verifier check` lookups, requiring either `--from-block` or a configured deploy block. */
+export function resolveCheckFromBlock(flagValue: string | undefined, deploymentBlock: number | undefined): number | undefined {
+  if (flagValue !== undefined) {
+    if (!/^\d+$/.test(flagValue.trim())) throw new Error(`invalid --from-block "${flagValue}" (expected a non-negative integer)`)
+    return Number(flagValue.trim())
+  }
+  if (deploymentBlock === undefined) {
+    throw new Error(
+      'cannot scan for the latest published audit without a starting block; '
+      + 'set payments.crypto.verificationV2DeployBlock in config, pass --from-block <block>, or pass --audit <ipfs://cid>',
+    )
+  }
+  return undefined
+}
+
 export function registerVerifierCheckCommand(verifier: Command): void {
   verifier
     .command('check')
@@ -61,6 +77,7 @@ export function registerVerifierCheckCommand(verifier: Command): void {
     .option('--audit <ipfs://cid>', 'use this published audit instead of the latest on-chain one')
     .option('--ipfs-gateway <url>', 'use only this IPFS gateway (default: try ipfs.io, then other public gateways)')
     .option('--rpc-url <url>', 'Base JSON-RPC URL override')
+    .option('--from-block <number>', 'starting block for on-chain audit lookup (overrides payments.crypto.verificationV2DeployBlock)')
     .option('--out <file>', 'write the full audit record (including raw responses) as JSON')
     .option('--json', 'print the result as JSON')
     .action(async (model: string, options: CheckOptions, command: Command) => {
@@ -77,7 +94,8 @@ export function registerVerifierCheckCommand(verifier: Command): void {
         const config = await loadConfig(getGlobalOptions(command).config)
         const suite = requireVerificationSuite(config, options.rpcUrl ? { rpcUrl: options.rpcUrl } : {})
         await suite.assertWiring()
-        const latest = latestPublishedAudit(await suite.kbf.queryModelAudits({ modelHash: modelHash(model) }))
+        const fromBlock = resolveCheckFromBlock(options.fromBlock, suite.kbf.deploymentBlock)
+        const latest = latestPublishedAudit(await suite.kbf.queryModelAudits({ modelHash: modelHash(model) }, fromBlock))
         if (!latest) throw new Error(`no published on-chain audit found for ${model}`)
         log(`Audit      ${latest.evidenceUri} (epoch ${latest.epoch}, block ${latest.blockNumber})`)
         resolved = await resolveAuditReference(latest.evidenceUri, { ...resolveOptions, evidenceHash: latest.evidenceHash })

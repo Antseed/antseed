@@ -21,6 +21,7 @@ export type {
   VerifierVerdictName,
 } from './common.js';
 export { AuditorRegistryClient, AUDITOR_REGISTRY_ABI, AUDITOR_ROLE } from './auditor-registry-client.js';
+export type { AuditorRolesSetEvent } from './auditor-registry-client.js';
 export { VerificationRegistryClient, VERIFICATION_REGISTRY_ABI } from './verification-registry-client.js';
 export type { AgentMultipliers, ModuleSlot, SettlementMultipliers } from './verification-registry-client.js';
 export { VerificationRewardsClient, VERIFICATION_REWARDS_ABI } from './verification-rewards-client.js';

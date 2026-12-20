@@ -17,14 +17,17 @@ const ADDRESSES: VerificationV2Addresses = {
   verificationRewards: address('a3'),
   kbfAuditsV2: address('a4'),
 };
+const POINTS_POLICY_REGISTRY = address('a5');
 const IFACES: Record<string, Interface> = {
   [ADDRESSES.verificationRegistry]: new Interface(VERIFICATION_REGISTRY_ABI),
   [ADDRESSES.kbfAuditsV2]: new Interface(KBF_AUDITS_V2_ABI),
+  [POINTS_POLICY_REGISTRY]: new Interface(['function isPolicyRegistered(address policy) external view returns (bool)']),
 };
 const MULTICALL_IFACE = new Interface([MULTICALL3_AGGREGATE3]);
 
 interface Chain {
   policyActive: boolean;
+  policyRegistered: boolean;
   /** `agentId:serviceHash` to its live verdict. */
   model: Record<string, number>;
   modelStatus: Record<number, [number, number]>;
@@ -34,16 +37,17 @@ interface Chain {
 }
 
 function fakeProvider(overrides: Partial<Chain> = {}) {
-  const chain: Chain = { policyActive: true, model: {}, modelStatus: {}, multipliers: {}, revert: new Set(), ...overrides };
+  const chain: Chain = { policyActive: true, policyRegistered: true, model: {}, modelStatus: {}, multipliers: {}, revert: new Set(), ...overrides };
   const answer = (target: string, data: string): string => {
     const iface = IFACES[target.toLowerCase()];
     if (!iface) throw new Error(`unexpected target ${target}`);
     const { name, args, fragment } = iface.parseTransaction({ data })!;
-    const agent = args.length > 0 ? Number(args[0]) : 0;
+    const agent = args.length > 0 && name !== 'isPolicyRegistered' ? Number(args[0]) : 0;
     if (chain.revert.has(name) || chain.revert.has(`${name}:${agent}`)) throw new Error('revert');
     const result = (() => {
       switch (name) {
         case 'policyActive': return [chain.policyActive];
+        case 'isPolicyRegistered': return [chain.policyRegistered];
         case 'liveModelVerdict': return [chain.model[`${agent}:${String(args[1])}`] ?? 0];
         case 'modelStatus': return chain.modelStatus[agent] ?? [0, 0];
         case 'agentMultipliers': return chain.multipliers[agent] ?? [10_000, 10_000, false];
@@ -105,22 +109,44 @@ describe('VerificationV2SignalsClient', () => {
     expect(inactive.diff).toEqual(['m']);
     expect(inactive.agent).toMatchObject({ sellerMultiplierBps: 9_600, policyActive: false });
     chain.policyActive = true;
-    expect((await read()).agent.policyActive).toBe(true);
+    expect((await read()).agent?.policyActive).toBe(true);
   });
 
-  it.each(['liveModelVerdict', 'modelStatus', 'agentMultipliers'])('leaves out only the agent whose %s read failed', async (method) => {
-    const { provider } = fakeProvider({ revert: new Set([`${method}:9`]) });
-    const result = await new VerificationV2SignalsClient(provider, ADDRESSES).readServiceVerdicts([
+  it('marks policyActive false when the registry is detached from pointsPolicyRegistry', async () => {
+    const { provider, chain } = fakeProvider({
+      policyActive: true,
+      policyRegistered: false,
+      model: { [`7:${serviceHash('m')}`]: 2 },
+      modelStatus: { 7: [0, 1] },
+      multipliers: { 7: [9_600, 9_600, true] },
+    });
+    const client = new VerificationV2SignalsClient(provider, ADDRESSES, { pointsPolicyRegistry: POINTS_POLICY_REGISTRY });
+    const detached = (await client.readServiceVerdicts([{ agentId: 7, services: ['m'] }])).get(7)!;
+    expect(detached.diff).toEqual(['m']);
+    expect(detached.agent?.policyActive).toBe(false);
+    chain.policyRegistered = true;
+    const registered = (await client.readServiceVerdicts([{ agentId: 7, services: ['m'] }])).get(7)!;
+    expect(registered.agent?.policyActive).toBe(true);
+  });
+
+  it('leaves out an agent when liveModelVerdict fails, but keeps KBF verdicts when points reads fail', async () => {
+    const { provider: revertVerdict } = fakeProvider({ revert: new Set(['liveModelVerdict:9']) });
+    const verdictResult = await new VerificationV2SignalsClient(revertVerdict, ADDRESSES).readServiceVerdicts([
       { agentId: 9, services: ['m'] },
       { agentId: 10, services: ['m'] },
     ]);
-    expect([...result.keys()]).toEqual([10]);
-  });
+    expect([...verdictResult.keys()]).toEqual([10]);
 
-  it('throws when policyActive cannot be read', async () => {
-    const { provider } = fakeProvider({ revert: new Set(['policyActive']) });
-    await expect(new VerificationV2SignalsClient(provider, ADDRESSES).readServiceVerdicts([{ agentId: 9, services: ['m'] }]))
-      .rejects.toThrow(/policyActive/);
+    for (const method of ['modelStatus:9', 'agentMultipliers:9', 'policyActive']) {
+      const { provider } = fakeProvider({
+        model: { [`9:${serviceHash('m')}`]: 2 },
+        modelStatus: { 9: [0, 1] },
+        multipliers: { 9: [9_600, 9_600, true] },
+        revert: new Set([method]),
+      });
+      const result = await new VerificationV2SignalsClient(provider, ADDRESSES).readServiceVerdicts([{ agentId: 9, services: ['m'] }]);
+      expect(result.get(9)).toEqual({ diff: ['m'], same: [] });
+    }
   });
 });
 
@@ -172,6 +198,16 @@ describe('AntseedNode verification signals', () => {
       await node._enrichPeersWithVerificationStatus([second]);
       expect(second.onChainDiffServices).toEqual(['model-a']);
       expect(second.onChainVerificationStatus).toEqual(status);
+
+      // Even after the multiplier cache ages out, fresh KBF DIFF verdicts still apply when agentMultipliers reverts.
+      node._verificationStatusCache.get(7).fetchedAt -= 20 * 60_000;
+      node._verificationStatusCache.get(7).agentFetchedAt -= 20 * 60_000;
+      chain.revert.delete('policyActive');
+      chain.revert.add('agentMultipliers:7');
+      const third = peer();
+      await node._enrichPeersWithVerificationStatus([third]);
+      expect(third.onChainDiffServices).toEqual(['model-a']);
+      expect(third.onChainVerificationStatus).toBeUndefined();
     });
   });
 });

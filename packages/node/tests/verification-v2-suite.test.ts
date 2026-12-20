@@ -117,23 +117,53 @@ describe('VerificationV2Suite', () => {
     await expect(suite.assertWiring()).resolves.toBeUndefined();
   });
 
+  it('allows reward wiring checks even after KBF is detached from the registry', async () => {
+    const answers = wired();
+    answers.verificationRegistry.moduleSlotPlusOne = [0];
+    const { suite } = stubbedSuite(answers);
+    await expect(suite.assertWiring()).rejects.toThrow(VerificationV2WiringError);
+    await expect(suite.assertRewardsWiring()).resolves.toBeUndefined();
+  });
+
+  it('follows KBF onto a swapped auditor registry that shares the same emissions gate', async () => {
+    const swapped = address('f1');
+    const answers = wired();
+    answers.kbfAuditsV2.auditorRegistry = [swapped];
+    const { suite, call } = stubbedSuite(answers);
+    const base = call.getMockImplementation()!;
+    call.mockImplementation(async (tx) => {
+      if (String(tx.to) === swapped) {
+        const parsed = IFACES.auditorRegistry.parseTransaction({ data: tx.data! })!;
+        if (parsed.name === 'emissionsGate') return IFACES.auditorRegistry.encodeFunctionResult(parsed.fragment, [GATE]);
+      }
+      return base(tx);
+    });
+    await expect(suite.assertWiring()).resolves.toBeUndefined();
+    expect(suite.auditorRegistry.contractAddress).toBe(swapped);
+  });
+
   it('refuses a missing address', () => {
     expect(() => new VerificationV2Suite({ ...RPC, addresses: { ...ADDRESSES, kbfAuditsV2: '' } })).toThrow(/kbfAuditsV2 is missing/);
   });
 
-  it('resolves agent owners in the identity registry KBF names, keeping a failed read in its place', async () => {
+  it('resolves agent owners in the identity registry KBF names, preserving large bigint IDs', async () => {
     const { suite, call } = stubbedSuite(wired());
     const answerKbf = call.getMockImplementation()!;
     const identity = new Interface(['function ownerOf(uint256 agentId) view returns (address)']);
+    const hugeId = (1n << 80n) + 7n;
+    const seen: bigint[] = [];
     call.mockImplementation(async (tx) => {
       if (String(tx.to) !== IDENTITY) return answerKbf(tx);
       const [agentId] = identity.decodeFunctionData('ownerOf', tx.data!);
+      seen.push(agentId);
       if (agentId === 2n) throw new Error('unknown agent');
       return identity.encodeFunctionResult('ownerOf', [OTHER]);
     });
-    const owners = await suite.agentOwners([1, 2n]);
+    const owners = await suite.agentOwners([1, 2n, hugeId]);
     expect(owners[0]).toBe(OTHER);
     expect(owners[1]).toBeInstanceOf(Error);
+    expect(owners[2]).toBe(OTHER);
+    expect(seen).toContain(hugeId);
     await expect(suite.agentOwner(2)).rejects.toThrow();
   });
 });
@@ -432,5 +462,12 @@ describe('VerificationV2Suite.firstBlockAtOrAfter', () => {
     expect(await suite.firstBlockAtOrAfter(1200n)).toBe(20n);
     expect(await suite.firstBlockAtOrAfter(1201n)).toBeNull();
     expect(await suite.firstBlockAtOrAfter(1055n, 21)).toBeNull();
+  });
+
+  it('throws when the chain head block is unavailable instead of returning null', async () => {
+    const suite = new VerificationV2Suite({ ...RPC, addresses: ADDRESSES });
+    vi.spyOn(suite.provider, 'getBlockNumber').mockResolvedValue(20);
+    vi.spyOn(suite.provider, 'getBlock').mockResolvedValue(null);
+    await expect(suite.firstBlockAtOrAfter(1000n)).rejects.toThrow(/block 20 .* unavailable/);
   });
 });

@@ -1,9 +1,9 @@
 import path from 'node:path';
-import { call, cast, chainId, firstValue, hasCode, numberValue, sameAddress, transactionSucceeded } from './runtime/chain.mjs';
+import { call, cast, chainId, firstValue, hasCode, numberValue, sameAddress } from './runtime/chain.mjs';
 import { sourceCommit } from './runtime/exec.mjs';
 import { requireEnvironment } from './runtime/env.mjs';
 import { fileExists, readJson } from './runtime/fsx.mjs';
-import { broadcastPath, mergeBroadcast, parseBroadcast, runForgeScript, simulationPath } from './runtime/foundry.mjs';
+import { broadcastPath, collectDeploymentReceipts, runForgeScript, simulationPath } from './runtime/foundry.mjs';
 import { buildArtifactIndex, compareRuntimeCode, findArtifact } from './runtime/bytecode.mjs';
 import {
   applyContractAliases, buildReleaseRecord, historyFile, historyRecordExists, readCheckpoint,
@@ -188,24 +188,10 @@ export function recordErrors(record) {
   return errors;
 }
 
-async function collectReceipts(context, checkpoint) {
-  const file = receiptFile(context);
-  if (!(await fileExists(file))) return checkpoint;
-  const parsed = await parseBroadcast(file, context.rpcUrl, CONTRACT_NAMES);
-  for (const [key, field] of DEPLOYMENTS) {
-    if (parsed.contracts[key] && !sameAddress(parsed.contracts[key].address, checkpoint[field])) return checkpoint;
-  }
-  const creations = DEPLOYMENTS.map(([key]) => parsed.contracts[key]?.transactionHash).filter(Boolean);
-  const transactions = parsed.transactions.filter((transaction) =>
-    DEPLOYMENTS.some(([, field]) => sameAddress(transaction.to, checkpoint[field])) || creations.includes(transaction.hash));
-  if (!transactions.length) return checkpoint;
-  if (transactions.some((transaction) => !transactionSucceeded(context.rpcUrl, transaction.hash))) {
-    throw new Error('M005 receipts are not confirmed on this chain');
-  }
-  const contracts = Object.fromEntries(DEPLOYMENTS.flatMap(([key]) => (parsed.contracts[key] ? [[key, parsed.contracts[key]]] : [])));
-  const combined = { ...checkpoint, ...mergeBroadcast(checkpoint, { transactions, contracts }) };
-  await writeCheckpoint(context, combined);
-  return combined;
+function collectReceipts(context, checkpoint) {
+  return collectDeploymentReceipts({
+    context, checkpoint, receiptFile: receiptFile(context), contractNames: CONTRACT_NAMES, deployments: DEPLOYMENTS, label: 'M005',
+  });
 }
 
 /** The four CREATE addresses from `owner` at nonces N..N+3. */

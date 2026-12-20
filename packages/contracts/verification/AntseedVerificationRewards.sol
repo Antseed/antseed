@@ -59,6 +59,8 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     uint256 public highestClaimableEpochPlusOne;
 
     Checkpoints.Trace208 private _maxAuditorShareBps;
+    /// @dev Per epoch a `setRewardsStartEpoch` took place: `rewardsStartEpoch + 1`, or `0` for `REWARDS_OFF` / unset.
+    Checkpoints.Trace208 private _rewardsStartHistory;
 
     mapping(address audit => bool allowed) public override isAudit;
     mapping(uint256 epoch => mapping(address recipient => uint256 credits)) public override recipientCredits;
@@ -97,14 +99,17 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
 
     /// @notice Credits for audited epochs before this one are not granted; `REWARDS_OFF` stops new
     ///         ones. Never an epoch before `firstEpoch` or the current one, so the kept budget of an
-    ///         epoch before the start cannot be released later.
+    ///         epoch before the start cannot be released later. Completed epochs that were active keep
+    ///         their remainder eligibility even if rewards are later turned off or moved forward.
     function setRewardsStartEpoch(uint64 epoch) external onlyOwner {
+        uint256 nowEpoch = emissionsGate.currentEpoch();
         if (epoch != REWARDS_OFF) {
-            uint256 minStart = emissionsGate.currentEpoch();
-            if (minStart < firstEpoch) minStart = firstEpoch;
+            uint256 minStart = nowEpoch < firstEpoch ? firstEpoch : nowEpoch;
             if (epoch < minStart) revert InvalidValue();
         }
+        if (nowEpoch > type(uint48).max) revert InvalidValue();
         rewardsStartEpoch = epoch;
+        _rewardsStartHistory.push(uint48(nowEpoch), epoch == REWARDS_OFF ? 0 : uint208(epoch) + 1);
         emit RewardsStartEpochSet(epoch);
     }
 
@@ -168,7 +173,7 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
         if (auditedEpoch != emissionsGate.currentEpoch() || auditedEpoch < firstEpoch || isClaimable(auditedEpoch)) {
             revert EpochClosed();
         }
-        if (auditedEpoch < rewardsStartEpoch) return 0;
+        if (auditedEpoch < rewardsStartEpoch || epochBudget(auditedEpoch) == 0) return 0;
 
         uint256 have = recipientCredits[auditedEpoch][recipient];
         uint256 cap = maxCreditsPerAuditorPerEpoch;
@@ -261,10 +266,10 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     }
 
     /// @notice `epoch`'s budget when nobody earned credits in it; 0 once settled, before `firstEpoch`
-    ///         and before the rewards start.
+    ///         and for epochs where rewards were not enabled.
     function pendingEpochRemainder(uint256 epoch) public view returns (uint256) {
         if (
-            epochRemainderSettled[epoch] || epoch < firstEpoch || epoch < rewardsStartEpoch
+            epochRemainderSettled[epoch] || epoch < firstEpoch || !_rewardsEnabledAt(epoch)
                 || epochTotalCredits[epoch] != 0
         ) return 0;
         return epochBudget(epoch);
@@ -331,6 +336,11 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     function _nextEpochKey() private view returns (uint256 fromEpoch) {
         fromEpoch = emissionsGate.currentEpoch() + 1;
         if (fromEpoch > type(uint48).max) revert InvalidValue();
+    }
+
+    function _rewardsEnabledAt(uint256 epoch) private view returns (bool) {
+        uint256 startPlusOne = _rewardsStartHistory.upperLookupRecent(_key(epoch));
+        return startPlusOne != 0 && epoch >= startPlusOne - 1;
     }
 
     function _key(uint256 epoch) private pure returns (uint48) {

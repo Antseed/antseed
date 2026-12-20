@@ -2,8 +2,9 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { CONTRACTS_ROOT } from './paths.mjs';
 import { run } from './exec.mjs';
-import { cast, ownerOf, transactionSucceeded } from './chain.mjs';
+import { cast, ownerOf, sameAddress, transactionSucceeded } from './chain.mjs';
 import { fileExists, readJson } from './fsx.mjs';
+import { writeCheckpoint } from './ledger.mjs';
 
 export function broadcastPath(scriptName, chainId) {
   return path.join(CONTRACTS_ROOT, 'broadcast', scriptName, String(chainId), 'run-latest.json');
@@ -91,6 +92,30 @@ export function mergeBroadcast(previous, parsed) {
     [...(previous.transactions ?? []), ...parsed.transactions].map((transaction) => [transaction.hash.toLowerCase(), transaction]),
   );
   return { transactions: [...transactions.values()], contracts: { ...previous.contracts, ...parsed.contracts } };
+}
+
+/**
+ * Reconciles confirmed Foundry broadcast receipts for a multi-contract deployment into `checkpoint`,
+ * checking every deployed address against the checkpoint, confirming every matching transaction succeeded
+ * on chain, and persisting the merged checkpoint.
+ */
+export async function collectDeploymentReceipts({ context, checkpoint, receiptFile, contractNames, deployments, label }) {
+  if (!(await fileExists(receiptFile))) return checkpoint;
+  const parsed = await parseBroadcast(receiptFile, context.rpcUrl, contractNames);
+  for (const [key, field] of deployments) {
+    if (parsed.contracts[key] && !sameAddress(parsed.contracts[key].address, checkpoint[field])) return checkpoint;
+  }
+  const creations = deployments.map(([key]) => parsed.contracts[key]?.transactionHash).filter(Boolean);
+  const transactions = parsed.transactions.filter((transaction) =>
+    deployments.some(([, field]) => sameAddress(transaction.to, checkpoint[field])) || creations.includes(transaction.hash));
+  if (!transactions.length) return checkpoint;
+  if (transactions.some((transaction) => !transactionSucceeded(context.rpcUrl, transaction.hash))) {
+    throw new Error(`${label} receipts are not confirmed on this chain`);
+  }
+  const contracts = Object.fromEntries(deployments.flatMap(([key]) => (parsed.contracts[key] ? [[key, parsed.contracts[key]]] : [])));
+  const combined = { ...checkpoint, ...mergeBroadcast(checkpoint, { transactions, contracts }) };
+  await writeCheckpoint(context, combined);
+  return combined;
 }
 
 /** True when every hashed transaction in the broadcast file is confirmed on chain. */

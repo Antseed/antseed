@@ -7,7 +7,7 @@ import { loadConfig } from '../../../config/loader.js'
 import { requireVerificationSuite } from '../../payment-utils.js'
 import type { AntseedConfig } from '../../../config/types.js'
 import type { VerificationV2Suite } from '@antseed/node/payments'
-import { auditorRewards, claimAuditorRewards, settleRewardsRemainder } from '../../../verifier/publish/rewards.js'
+import { auditorRewards, claimAuditorRewards, isClaimableRewardRow, settleRewardsRemainder } from '../../../verifier/publish/rewards.js'
 import { resolveAuditorAddress, resolveAuditorSigner } from './auditor-identity.js'
 import { getGlobalOptions } from '../types.js'
 
@@ -16,6 +16,7 @@ interface RewardsOptions {
   claim?: boolean
   yes?: boolean
   auditor?: string
+  recipient?: string
   rpcUrl?: string
   settle?: boolean
   force?: boolean
@@ -51,6 +52,7 @@ export function registerVerifierRewardsCommand(verifierCmd: Command): void {
     .option('--claim', 'claim the pending rewards for the listed epochs')
     .option('--yes', 'claim without an interactive confirmation prompt')
     .option('--auditor <address>', 'show rewards for this auditor address instead of verifier.auditor (read-only)')
+    .option('--recipient <address>', 'show or claim rewards directly for this payout address (e.g. after an auditor registry swap)')
     .option('--rpc-url <url>', 'Base JSON-RPC URL override')
     .option('--settle', 'also settle the budget of each listed claimable epoch nobody earned credits in, when it is this auditor\'s turn')
     .option('--force', 'with --settle, settle without waiting for this auditor\'s turn')
@@ -60,7 +62,7 @@ export function registerVerifierRewardsCommand(verifierCmd: Command): void {
       const config = await loadConfig(globalOptions.config)
       const epochs = parseEpochList(options.epochs)
       const suite = requireVerificationSuite(config, options.rpcUrl ? { rpcUrl: String(options.rpcUrl) } : {})
-      await suite.assertWiring()
+      await suite.assertRewardsWiring()
       await showRewards({ suite, config, dataDir: globalOptions.dataDir, epochs, options })
     })
 }
@@ -86,7 +88,10 @@ export async function showRewards(input: { suite: VerificationV2Suite; config: A
     config: input.config.verifier, dataDir: input.dataDir, ...(options.keystore ? { keystoreFlag: options.keystore } : {}),
   }) : null
   const auditor = signer?.address ?? (await resolveAuditorAddress({ config: input.config.verifier, dataDir: input.dataDir, flag: options.auditor })).address
-  const rows = await auditorRewards({ suite, auditor, epochs: input.epochs })
+  const rows = await auditorRewards({
+    suite, auditor, epochs: input.epochs,
+    ...(options.recipient ? { recipient: getAddress(options.recipient) } : {}),
+  })
   const table = new Table({ head: ['Epoch', 'Credits', 'Pending ANTS', 'Claimable', 'Claimed', 'Paid to'] })
   for (const row of rows) {
     table.push([row.epoch.toString(), `${row.credits} / ${row.totalCredits}`, formatUnits(row.reward, ANTS_DECIMALS),
@@ -96,7 +101,7 @@ export async function showRewards(input: { suite: VerificationV2Suite; config: A
   console.log(`Auditor: ${auditor}`)
   console.log(`Verification rewards: ${getAddress(suite.addresses.verificationRewards)}`)
   if (options.claim) {
-    const due = rows.filter((row) => row.claimable && !row.claimed && row.reward + row.overflowToReserve > 0n)
+    const due = rows.filter(isClaimableRewardRow)
     if (due.length > 0 && !options.yes) await confirmClaim(due.length, formatUnits(due.reduce((sum, row) => sum + row.reward, 0n), ANTS_DECIMALS))
     for (const result of await claimAuditorRewards({ suite, signer: signer!.wallet, rows })) {
       console.log(result.status === 'sent' ? chalk.green(`${result.reason} (${result.transactionHash})`) : chalk.dim(result.reason))
@@ -104,10 +109,8 @@ export async function showRewards(input: { suite: VerificationV2Suite; config: A
     }
   }
   if (options.settle) {
-    const block = await suite.provider.getBlock('latest')
-    if (!block) throw new Error('could not read the latest block')
     for (const epoch of input.epochs) {
-      const result = await settleRewardsRemainder({ suite, signer: signer!.wallet, epoch, now: block.timestamp, force: options.force === true })
+      const result = await settleRewardsRemainder({ suite, signer: signer!.wallet, epoch, force: options.force === true })
       console.log(result.status === 'sent' ? chalk.green(`${result.reason} (${result.transactionHash})`) : chalk.dim(result.reason))
       if (result.status === 'refused') process.exitCode = 1
     }

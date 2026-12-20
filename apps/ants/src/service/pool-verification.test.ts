@@ -52,11 +52,28 @@ describe('parseVerifications', () => {
     expect(poolVerification(404, parsed, v2)).toBeUndefined();
   });
 
-  it('leaves views untouched when the read failed', () => {
+  it('keeps the active on-chain multiplier when indexed verdicts are missing or unavailable', () => {
     const view = { agentId: 52894 } as PoolView;
-    attachVerification([view], null, v2);
+    // Both sources missing: leaves views untouched.
+    attachVerification([view], null, null);
     expect(view.verification).toBeUndefined();
+    // Antscan failed, but on-chain V2 multiplier is active and non-neutral: renders multiplier-only state.
+    attachVerification([view], null, v2);
+    expect(view.verification).toEqual({
+      sameCount: 0, diffCount: 0, pointsMultiplierBps: 11_600, sameServices: [], diffServices: [],
+    });
+    // Neutral on-chain multiplier (100%) without indexed verdicts stays hidden.
+    const neutralView = { agentId: 99 } as PoolView;
+    attachVerification([neutralView], null, { policyActive: true, agents: new Map([[99, 10_000]]) });
+    expect(neutralView.verification).toBeUndefined();
+    // Healthy Antscan with no indexed verdicts for agent 404, but an active on-chain penalty (e.g. non-KBF module).
+    const penaltyV2 = { policyActive: true, agents: new Map([[404, 6_400]]) };
+    expect(poolVerification(404, parseVerifications(raw, 'https://scan'), penaltyV2)).toEqual({
+      sameCount: 0, diffCount: 0, pointsMultiplierBps: 6_400, sameServices: [], diffServices: [],
+    });
+    // Once Antscan recovers, full counts and links attach alongside the multiplier.
     attachVerification([view], parseVerifications(raw, 'https://scan'), v2);
+    expect(view.verification?.sameCount).toBe(10);
     expect(view.verification?.pointsMultiplierBps).toBe(11_600);
   });
 });
@@ -104,19 +121,22 @@ describe('AntscanIndexer.verifications', () => {
 describe('verification registry multipliers', () => {
   beforeEach(() => { vi.mocked(multicallRead).mockReset(); });
   const REGISTRY = `0x${'0a'.repeat(20)}`;
+  const POLICY_REGISTRY = `0x${'0b'.repeat(20)}`;
   const verified = { baseUrl: 'https://scan', providers: new Map([7, 8].map(agentId => [agentId, { agentId, sameCount: 1, diffCount: 0, services: [] }])) };
-  const context = (verificationRegistryAddress?: string) => ({
-    chain: { verificationRegistryAddress }, requirePools: () => ({ provider: {} }),
+  const context = (verificationRegistryAddress?: string, pointsPolicyRegistryAddress?: string) => ({
+    chain: { verificationRegistryAddress, pointsPolicyRegistryAddress }, requirePools: () => ({ provider: {} }),
   }) as unknown as AntsContext;
-  /** Answers `policyActive` and `agentMultipliers` (by agent id; missing = failed read). */
-  const answer = (active: boolean | null, sellers: Record<number, bigint>) => vi.mocked(multicallRead).mockImplementation(async (_provider, requests) =>
-    requests.map(({ method, args }) => {
-      if (method === 'policyActive') return active === null ? null : [active];
-      const seller = sellers[args![0] as number];
-      return seller === undefined ? null : [seller, 1n, false];
-    }));
-  const multiplier = async (agentId: number) =>
-    poolVerification(agentId, verified, await loadV2Multipliers(context(REGISTRY), [7, 8]))!.pointsMultiplierBps;
+  /** Answers `policyActive`, `isPolicyRegistered`, and `agentMultipliers` (by agent id; missing = failed read). */
+  const answer = (active: boolean | null, sellers: Record<number, bigint>, registered: boolean | null = true) =>
+    vi.mocked(multicallRead).mockImplementation(async (_provider, requests) =>
+      requests.map(({ method, args }) => {
+        if (method === 'policyActive') return active === null ? null : [active];
+        if (method === 'isPolicyRegistered') return registered === null ? null : [registered];
+        const seller = sellers[args![0] as number];
+        return seller === undefined ? null : [seller, 1n, false];
+      }));
+  const multiplier = async (agentId: number, pointsPolicyRegistryAddress?: string) =>
+    poolVerification(agentId, verified, await loadV2Multipliers(context(REGISTRY, pointsPolicyRegistryAddress), [7, 8]))!.pointsMultiplierBps;
 
   it('reads the policy flag and every agent from the registry in one multicall', async () => {
     answer(true, { 7: 4_000n, 8: 12_000n });
@@ -125,6 +145,24 @@ describe('verification registry multipliers', () => {
     expect(vi.mocked(multicallRead).mock.calls[0]![1].map(({ target, method, args }) => [target, method, args])).toEqual([
       [REGISTRY, 'policyActive', []], [REGISTRY, 'agentMultipliers', [7]], [REGISTRY, 'agentMultipliers', [8]],
     ]);
+  });
+
+  it('hides the multiplier when the V2 registry is detached from the points policy registry', async () => {
+    answer(true, { 7: 4_000n }, false);
+    expect(await loadV2Multipliers(context(REGISTRY, POLICY_REGISTRY), [7])).toEqual({
+      policyActive: false,
+      agents: new Map([[7, 4_000]]),
+    });
+    expect(vi.mocked(multicallRead).mock.calls[0]![1].map(({ target, method, args }) => [target, method, args])).toEqual([
+      [REGISTRY, 'policyActive', []], [POLICY_REGISTRY, 'isPolicyRegistered', [REGISTRY]], [REGISTRY, 'agentMultipliers', [7]],
+    ]);
+    expect(await multiplier(7, POLICY_REGISTRY)).toBeNull();
+    // When registered and active, the multiplier is shown.
+    answer(true, { 7: 4_000n }, true);
+    expect(await multiplier(7, POLICY_REGISTRY)).toBe(4_000);
+    // When registration lookup fails, treat the batch as unreadable.
+    answer(true, { 7: 4_000n }, null);
+    expect(await loadV2Multipliers(context(REGISTRY, POLICY_REGISTRY), [7])).toBeNull();
   });
 
   it('shows the seller multiplier only while the registry adjusts points', async () => {

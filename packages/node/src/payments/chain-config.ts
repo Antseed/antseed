@@ -271,13 +271,16 @@ export function resolveChainConfig(overrides?: {
     ?? (rpcOverridden ? [] : base.fallbackRpcUrls);
   // The V2 verification addresses are one deployment: overriding any of them replaces the whole set,
   // deploy block included, so a local deployment never inherits a contract of the default one.
+  // A deploy-block-only override still applies on top of the chain's built-in V2 addresses.
   const v2Overridden = VERIFICATION_V2_ADDRESS_KEYS.some((key) => overrides?.[`${key}Address`]);
   const v2Overrides = v2Overridden
     ? {
         ...Object.fromEntries(VERIFICATION_V2_ADDRESS_KEYS.map((key) => [`${key}Address`, overrides?.[`${key}Address`] || undefined])),
         verificationV2DeployBlock: overrides?.verificationV2DeployBlock,
       }
-    : {};
+    : overrides?.verificationV2DeployBlock !== undefined
+      ? { verificationV2DeployBlock: overrides.verificationV2DeployBlock }
+      : {};
   return {
     ...base,
     ...(overrides?.rpcUrl ? { rpcUrl: overrides.rpcUrl } : {}),

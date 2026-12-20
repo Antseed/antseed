@@ -60,6 +60,6 @@ A DIFF means two auditors, each with its own audit, found that your service answ
 - Does your model ID map to the right upstream model?
 - Does the upstream or an aggregator fall back to another model under load or on errors?
 
-Once it's fixed, run `antseed verifier check` against your endpoint to confirm. A DIFF counts for the epoch it was given in and the next one. You aren't audited again in that next epoch, and after it the DIFF has expired and the next SAME counts from one auditor. Replacing a DIFF before it expires takes SAME results from two auditors. If you can't fix it, stop offering the model under that name.
+Once it's fixed, run `antseed verifier check` against your endpoint to confirm. A DIFF counts for the epoch it was given in and the next one. By default, a single `SAME` replaces a live DIFF on-chain (the contract owner can raise that quorum), while the verifier CLI holds off re-auditing a DIFF service for one epoch (`diffHoldEpochs`) so you aren't re-audited in the next epoch; once the hold passes or the DIFF expires, the next `SAME` restores your standing. See [Protocol: Model verification](/docs/model-verification) for the exact contract rules. If you can't fix it, stop offering the model under that name.
 
 If you think the result is wrong, the evidence is public. Rerun the same audit with `antseed verifier check <model> --audit <ipfs://cid>` and raise it with the team, together with your output.

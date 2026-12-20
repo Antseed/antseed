@@ -249,12 +249,18 @@ describe('pool verification', () => {
     expect((await poolsView(ctx)).pools[0]!.verification).toMatchObject({ sameCount: 6, diffCount: 1, pointsMultiplierBps: null });
   });
 
-  it('leaves the pools view intact when Antscan verifications fail', async () => {
+  it('leaves the pools view intact and keeps the active on-chain multiplier when Antscan verifications fail', async () => {
     const { ctx, indexer } = withRegistry();
     Object.assign(indexer, { verifications: vi.fn(async () => { throw new Error('down'); }) });
     const list = await poolsView(ctx);
     expect(list.source).toBe('indexer');
     expect(list.pools[0]).toMatchObject({ agentId: 1, yield: { status: 'settled' } });
-    expect(list.pools[0]!.verification).toBeUndefined();
+    expect(list.pools[0]!.verification).toEqual({
+      sameCount: 0, diffCount: 0, pointsMultiplierBps: 10_800, sameServices: [], diffServices: [],
+    });
+
+    const inactive = withRegistry([10_800n, 10_800n, false], false);
+    Object.assign(inactive.indexer, { verifications: vi.fn(async () => { throw new Error('down'); }) });
+    expect((await poolsView(inactive.ctx)).pools[0]!.verification).toBeUndefined();
   });
 });

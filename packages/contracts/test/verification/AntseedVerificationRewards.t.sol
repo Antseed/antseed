@@ -195,6 +195,7 @@ contract AntseedVerificationRewardsTest is Test {
     function test_credit_currentEpochOnly() public {
         assertEq(kbf.credit(EPOCH, alice, 3), 3);
         gate.setCurrentEpoch(EPOCH + 1);
+        gate.setBudget(address(rewards), EPOCH + 1, BUDGET);
         vm.expectRevert(AntseedVerificationRewards.EpochClosed.selector);
         kbf.credit(EPOCH, alice, 2);
         assertEq(kbf.credit(EPOCH + 1, alice, 2), 2, "the new epoch takes its own credits");
@@ -202,6 +203,15 @@ contract AntseedVerificationRewardsTest is Test {
         assertEq(rewards.recipientCredits(EPOCH + 1, alice), 2);
         assertEq(rewards.epochTotalCredits(EPOCH), 3);
         assertEq(rewards.epochTotalCredits(EPOCH + 1), 2);
+    }
+
+    function test_credit_noneWhenEpochUnfunded() public {
+        gate.setCurrentEpoch(EPOCH + 1);
+        // EPOCH + 1 has rewards enabled, but the emissions gate has not funded it (budget == 0).
+        assertEq(rewards.epochBudget(EPOCH + 1), 0);
+        assertEq(kbf.credit(EPOCH + 1, alice, 3), 0, "unfunded epoch records no unclaimable credits");
+        assertEq(rewards.recipientCredits(EPOCH + 1, alice), 0);
+        assertEq(rewards.epochTotalCredits(EPOCH + 1), 0);
     }
 
     function test_credit_noneBeforeStartOrWhileOff() public {
@@ -624,6 +634,27 @@ contract AntseedVerificationRewardsTest is Test {
         gate.setCurrentEpoch(EPOCH + 3);
         assertEq(rewards.pendingEpochRemainder(EPOCH + 1), 0, "kept, not burned");
         assertEq(_claimAs(alice), BUDGET, "what was earned still pays");
+    }
+
+    /// @dev Turning rewards off or moving the start forward must not strand the remainder of a completed
+    ///      epoch in which rewards were enabled (while an epoch that was never enabled remains ineligible).
+    function test_remainder_completedActiveEpochStaysSettleableAfterOffOnCycle() public {
+        // EPOCH was active with BUDGET and 0 credits. Move to EPOCH + 1 and turn rewards off.
+        gate.setCurrentEpoch(EPOCH + 1);
+        gate.setBudget(address(rewards), EPOCH + 1, BUDGET);
+        rewards.setRewardsStartEpoch(rewards.REWARDS_OFF());
+
+        // Turn rewards back on at EPOCH + 3 (leaving EPOCH + 1 and EPOCH + 2 never enabled).
+        gate.setCurrentEpoch(EPOCH + 2);
+        gate.setBudget(address(rewards), EPOCH + 2, BUDGET);
+        rewards.setRewardsStartEpoch(uint64(EPOCH + 3));
+
+        gate.setCurrentEpoch(EPOCH + 4);
+        assertEq(rewards.pendingEpochRemainder(EPOCH), BUDGET, "completed active epoch stays settleable");
+        assertEq(rewards.pendingEpochRemainder(EPOCH + 1), 0, "off epoch stays kept");
+        assertEq(rewards.pendingEpochRemainder(EPOCH + 2), 0, "never-enabled epoch stays kept");
+        rewards.settleEpochRemainder(EPOCH);
+        assertTrue(rewards.epochRemainderSettled(EPOCH));
     }
 
     /// @dev Starting rewards in a past epoch would release the budget kept for it to anyone's settlement.

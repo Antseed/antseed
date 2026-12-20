@@ -29,8 +29,8 @@ Audit requests are ordinary paid requests with no special label, and the seller 
 
 A few rules keep this fair:
 
-- One auditor can't mark a seller DIFF on its own. A DIFF is recorded only after a second auditor tests the same seller on its own material and the same check flags it again. Lifting a DIFF that still counts takes two auditors as well.
-- Results expire. A result counts for the epoch it was given in and the next one, so one to two weeks. Sellers are audited every epoch, except in the one after a DIFF, and a seller that fixes its setup recovers once the DIFF expires or two auditors clear it.
+- One auditor can't mark a seller DIFF on its own. A DIFF is recorded only after a second auditor tests the same seller on its own material and the same check flags it again. By default, a single `SAME` replaces a live DIFF on-chain (the contract owner can raise that quorum); to keep a DIFF standing while the seller fixes its setup, the verifier CLI holds off re-auditing a DIFF service for one epoch (`diffHoldEpochs`), separate from the on-chain quorum. See [Protocol: Model verification](/docs/model-verification) for the exact rules.
+- Results expire. A result counts for the epoch it was given in and the next one, so one to two weeks. Sellers are audited every epoch, except during the one-epoch CLI hold after a DIFF, and a seller that fixes its setup recovers once the DIFF expires or a new `SAME` replaces it.
 - Each result covers one service: one seller's offer of one model.
 - The evidence is public. The questions, the seller's answers and the statistics go to IPFS, and anyone can run the same check again.
 

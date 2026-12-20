@@ -247,6 +247,8 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
     /// @dev Audits earn credits, the owner swaps the auditor registry, and both auditor registries' auditors are
     ///      paid by the same rewards contract once the epoch is claimable.
     function test_auditorRegistrySwapKeepsRewardsAndVerdicts() public {
+        gate.setBudget(address(rewards), NOW_EPOCH, 10_000e18);
+        gate.setEmissionsReserve(address(0x5E5E));
         _kbfReport(kbfAuditors[0], bytes32(uint256(1)), SAME);
         AntseedAuditorRegistry next = new AntseedAuditorRegistry(address(gate), address(this));
         address newAuditor = address(0xCBF2);
@@ -256,8 +258,6 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         _kbfReport(newAuditor, bytes32(uint256(2)), SAME);
         _assertSettles(10_400, "and the new auditor registry's audits count");
 
-        gate.setBudget(address(rewards), NOW_EPOCH, 10_000e18);
-        gate.setEmissionsReserve(address(0x5E5E));
         _enterEpoch(NOW_EPOCH + 1, 0);
         assertEq(rewards.claimAuditorRewardFor(NOW_EPOCH, kbfAuditors[0]), 2_000e18, "20% share cap");
         vm.prank(newAuditor);
@@ -417,6 +417,8 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
             address b = warm == 0 ? coldBuyer : warmBuyer;
             bytes memory payload = warm == 0 ? coldCall : warmCall;
             uint256 expectedPts = warm == 0 ? expectedDeltaPts : warmBasePts + expectedDeltaPts;
+            uint256 sellerPtsBefore = f.realAccounting.agentEpochUsage(NOW_EPOCH, AGENT).points;
+            uint256 expectedSellerPts = sellerPtsBefore + expectedDeltaPts;
             uint256 sellerUsdcBefore = f.usdc.balanceOf(seller);
 
             bool sawRevert;
@@ -433,7 +435,12 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
                     assertEq(
                         f.realAccounting.buyerAgentEpochUsage(NOW_EPOCH, b, AGENT).points,
                         expectedPts,
-                        "AntseedChannels.settle succeeded without the verified points"
+                        "AntseedChannels.settle succeeded without the verified buyer points"
+                    );
+                    assertEq(
+                        f.realAccounting.agentEpochUsage(NOW_EPOCH, AGENT).points,
+                        expectedSellerPts,
+                        "AntseedChannels.settle succeeded without the verified seller points"
                     );
                     assertEq(
                         f.usdc.balanceOf(seller),
@@ -459,7 +466,17 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
                     assertEq(
                         f.realAccounting.buyerAgentEpochUsage(NOW_EPOCH, b, AGENT).points,
                         expectedPts,
-                        "settle succeeded without the verified points (fine sweep)"
+                        "settle succeeded without the verified buyer points (fine sweep)"
+                    );
+                    assertEq(
+                        f.realAccounting.agentEpochUsage(NOW_EPOCH, AGENT).points,
+                        expectedSellerPts,
+                        "settle succeeded without the verified seller points (fine sweep)"
+                    );
+                    assertEq(
+                        f.usdc.balanceOf(seller),
+                        sellerUsdcBefore + expectedSellerDeltaUsdc,
+                        "seller USDC payout must match settled delta (fine sweep)"
                     );
                 }
                 vm.revertToState(snap);
@@ -486,12 +503,15 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         _sweepWarmSettle(_deploySettleFixture(), 100_000_000);
     }
 
-    /// @dev The settlement a gas sweep repeats, and the points it has to leave.
+    /// @dev The settlement a gas sweep repeats, and the points + USDC it has to leave.
     struct Sweep {
         address channels;
         AntseedUsageAccounting accounting;
+        MockUSDC usdc;
         address buyer;
-        uint256 expectedPoints;
+        uint256 expectedBuyerPoints;
+        uint256 expectedSellerPoints;
+        uint256 expectedSellerUsdc;
         bytes payload;
     }
 
@@ -501,7 +521,8 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         Sweep memory sweep;
         sweep.channels = address(f.channels);
         sweep.accounting = f.realAccounting;
-        sweep.expectedPoints = delta;
+        sweep.usdc = f.usdc;
+        sweep.expectedBuyerPoints = delta;
         bytes32 channelId;
         (sweep.buyer, channelId) = _setupBuyerChannel(f, 0xAA03, keccak256("sweep"), delta * 2);
 
@@ -510,6 +531,10 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         (bool settled,) = sweep.channels.call(first);
         assertTrue(settled);
         assertEq(sweep.accounting.buyerAgentEpochUsage(NOW_EPOCH, sweep.buyer, AGENT).points, delta / 2, "penalized");
+        assertEq(sweep.accounting.agentEpochUsage(NOW_EPOCH, AGENT).points, delta / 2, "seller penalized");
+        sweep.expectedSellerPoints = sweep.accounting.agentEpochUsage(NOW_EPOCH, AGENT).points + delta / 2;
+        uint256 expectedSellerDeltaUsdc = uint256(delta) - (uint256(delta) * f.channels.PLATFORM_FEE_BPS()) / BPS;
+        sweep.expectedSellerUsdc = f.usdc.balanceOf(seller) + expectedSellerDeltaUsdc;
 
         sweep.payload = _settleCall(f.channels, channelId, delta * 2);
         uint256 firstOk = _sweepGas(sweep, 100_000, 900_000, 2_000);
@@ -536,8 +561,18 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
             if (ok) {
                 assertEq(
                     sweep.accounting.buyerAgentEpochUsage(NOW_EPOCH, sweep.buyer, AGENT).points,
-                    sweep.expectedPoints,
-                    "settle succeeded without the penalized points"
+                    sweep.expectedBuyerPoints,
+                    "settle succeeded without the penalized buyer points"
+                );
+                assertEq(
+                    sweep.accounting.agentEpochUsage(NOW_EPOCH, AGENT).points,
+                    sweep.expectedSellerPoints,
+                    "settle succeeded without the penalized seller points"
+                );
+                assertEq(
+                    sweep.usdc.balanceOf(seller),
+                    sweep.expectedSellerUsdc,
+                    "seller USDC payout must match settled delta"
                 );
                 if (firstOk == 0) firstOk = gasLimit;
             }

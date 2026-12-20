@@ -121,9 +121,15 @@ change no points. Do them in this order:
    `removeMinter` keeps the V1 controller, so M003's results layer can still claim the epochs it earned.
    Do not call `setMinterController` on the V1 id. Afterwards `rewards.minterIdMatches()` returns true.
    The switch takes effect from the next epoch.
-3. **Points policy registry owner and verification owner:** cut the points policy over in one batch.
-   Never leave the V1 verification points policy and the V2 registry active together, or both adjust the
-   same settlement:
+3. **Shadow period (keep V1 points active while V2 collects verdicts):** before touching the points
+   policy registry, leave `verificationPointsPolicyV1` registered and `verificationRegistry.policyActive`
+   set to `false`. Wait for V2 auditors to re-audit every service with a still-live V1 verdict
+   (including enough distinct reports to confirm any live V1 `DIFF`s), and verify coverage on
+   `verificationRegistry.agentMultipliers(agentId)`. Removing V1 before V2 has replacement verdicts
+   drops live V1 penalties and bonuses on new settlements until V2 audits land.
+4. **Points policy registry owner and verification owner (final cutover):** once V2 has replacement
+   verdicts for live services, switch the points policy over in one batch. Never leave the V1
+   verification points policy and the V2 registry active together, or both adjust the same settlement:
 
    ```solidity
    pointsPolicyRegistry.removePolicy(verificationPointsPolicyV1);  // only if registered
@@ -131,8 +137,11 @@ change no points. Do them in this order:
    verificationRegistry.setPolicyActive(true);                     // verification owner
    ```
 
-   For a shadow period, register the registry and leave it inactive: `agentMultipliers(agentId)` already
-   shows what would apply.
+   If you want to register `verificationRegistry` early while keeping `verificationPointsPolicyV1`
+   registered during the shadow period, leave `verificationRegistry.policyActive` set to `false` so
+   it passes points through unchanged while `agentMultipliers(agentId)` already shows what would apply,
+   then remove `verificationPointsPolicyV1` and call `setPolicyActive(true)` in the same batch once
+   V2 coverage is verified.
 
 On a local Anvil chain, `script/DeployLocalFull.s.sol`'s `wireVerificationV2()` does steps 2 and 3 from
 `EMISSIONS_GATE`, `POINTS_POLICY_REGISTRY`, `VERIFICATION_REGISTRY` and `VERIFICATION_REWARDS`, with `VERIFICATION_POINTS_POLICY`

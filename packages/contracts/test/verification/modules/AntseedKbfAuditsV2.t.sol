@@ -118,6 +118,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         vm.stopPrank();
 
         _enterEpoch(EPOCH, 1_000);
+        gate.setBudget(address(rewards), EPOCH, 10_000e18);
         pools.setPower(agentId, EPOCH, 1e18);
         pools.setPower(agentId2, EPOCH, 1e18);
     }
@@ -407,6 +408,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, auditorB));
         registry.setAuditorPayout(auditorB, auditorA);
         _enterEpoch(EPOCH + 1, 0);
+        gate.setBudget(address(rewards), EPOCH + 1, 10_000e18);
         pools.setPower(agentId, EPOCH + 1, 1e18);
 
         _report(auditorA, DIFF);
@@ -1130,7 +1132,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         emit AntseedKbfAuditsV2.ServiceAudited(
             agentId, SERVICE_A, auditorB, payout, MODEL_A, DIFF, RANDOMNESS, round, 2, 2
         );
-        vm.expectEmit(true, true, false, false, address(kbf));
+        vm.expectEmit(true, true, false, true, address(kbf));
         emit AntseedKbfAuditsV2.ModelServiceStatusChanged(
             agentId, SERVICE_A, MODEL_A, NONE, DIFF, RANDOMNESS, EPOCH, uint64(EPOCH + 2)
         );
@@ -1149,6 +1151,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
 
         // Move to EPOCH + 1 (DIFF still live until EPOCH + 2).
         _enterEpoch(EPOCH + 1, 0);
+        gate.setBudget(address(rewards), EPOCH + 1, 10_000e18);
         pools.setPower(agentId, EPOCH + 1, 1e18);
         uint256 roundAtStart = kbf.reportRound(agentId, SERVICE_A);
 
@@ -1211,6 +1214,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
 
         // Next epoch (still live): UNDETERMINED still cannot clear DIFF.
         _enterEpoch(EPOCH + 1, 0);
+        gate.setBudget(address(rewards), EPOCH + 1, 10_000e18);
         pools.setPower(agentId, EPOCH + 1, 1e18);
         _report(auditorA, UNDETERMINED);
         _report(auditorB, UNDETERMINED);

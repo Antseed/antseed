@@ -1,7 +1,11 @@
 import chalk from 'chalk'
 import type { Command } from 'commander'
 import type { AbstractSigner } from 'ethers'
-import { AUDITOR_ROLE, VERIFICATION_REWARDS_OFF, VERIFIER_VERDICT, type VerificationV2Suite } from '@antseed/node/payments'
+import { resolveChainConfig } from '@antseed/node'
+import {
+  AUDITOR_ROLE, PointsPolicyRegistryClient, VERIFICATION_REWARDS_OFF, VERIFIER_VERDICT,
+  type VerificationV2Suite,
+} from '@antseed/node/payments'
 import { loadConfig } from '../../../config/loader.js'
 import { requireVerificationSuite } from '../../payment-utils.js'
 import { resolveAuditorAddress, resolveAuditorSigner } from './auditor-identity.js'
@@ -56,14 +60,13 @@ export async function runDuties(input: {
   force?: boolean
 }): Promise<PublishOutcome[]> {
   const { suite, signer } = input
-  const [block, current, first, delay] = await Promise.all([
-    suite.provider.getBlock('latest'), suite.registry.currentEpoch(), suite.rewards.firstEpoch(), suite.rewards.claimDelayEpochs(),
+  const [current, first, delay] = await Promise.all([
+    suite.registry.currentEpoch(), suite.rewards.firstEpoch(), suite.rewards.claimDelayEpochs(),
   ])
-  if (!block) throw new Error('could not read the latest block')
   const results: PublishOutcome[] = []
   for (const epoch of remainderEpochs({ current, first, delay: BigInt(delay) })) {
     results.push(await isolated(`rewards epoch ${epoch}`, () => (
-      settleRewardsRemainder({ suite, signer, epoch, now: block.timestamp, force: input.force === true })
+      settleRewardsRemainder({ suite, signer, epoch, force: input.force === true })
     )))
   }
   return results
@@ -72,28 +75,46 @@ export async function runDuties(input: {
 const percent = (bps: number): string => `${bps / 100}%`
 
 /** What `verifier v2-status` prints: this auditor's standing, then each contract's settings. */
-export async function verificationStatus(suite: VerificationV2Suite, auditor: string): Promise<string[]> {
+export async function verificationStatus(
+  suite: VerificationV2Suite,
+  auditor: string,
+  options?: { pointsPolicyRegistry?: string },
+): Promise<string[]> {
   const audit = suite.addresses.kbfAuditsV2
   const epoch = await suite.registry.currentEpoch()
+  const checkRegistered = async (): Promise<boolean | null> => {
+    if (!options?.pointsPolicyRegistry) return null
+    try {
+      const registry = new PointsPolicyRegistryClient({ rpcUrl: 'http://127.0.0.1:1', contractAddress: options.pointsPolicyRegistry }).withProvider(suite.provider)
+      return await registry.isPolicyRegistered(suite.addresses.verificationRegistry)
+    } catch {
+      return null
+    }
+  }
   const [
     roles, payout, listed, kbfAuditors, nonce,
-    policyActive, slotPlusOne,
+    policyActive, policyRegistered, slotPlusOne,
     claimDelay, firstEpoch, rewardsStart, kbfIsAudit, shareCap, maxCredits,
     same, diff, undetermined, replacement, validity,
   ] = await Promise.all([
     suite.auditorRegistry.roles(auditor), suite.auditorRegistry.payoutOfAt(auditor, epoch), suite.auditorRegistry.auditorCount(),
     suite.auditorRegistry.auditorsAt(epoch, AUDITOR_ROLE.KBF), suite.auditorRegistry.revocationNonce(),
-    suite.registry.policyActive(), suite.registry.moduleSlotPlusOne(audit),
+    suite.registry.policyActive(), checkRegistered(), suite.registry.moduleSlotPlusOne(audit),
     suite.rewards.claimDelayEpochs(), suite.rewards.firstEpoch(), suite.rewards.rewardsStartEpoch(), suite.rewards.isAudit(audit),
     suite.rewards.maxAuditorShareBpsAt(epoch), suite.rewards.maxCreditsPerAuditorPerEpoch(),
     suite.kbf.requiredReports(VERIFIER_VERDICT.SAME), suite.kbf.requiredReports(VERIFIER_VERDICT.DIFF),
     suite.kbf.requiredReports(VERIFIER_VERDICT.UNDETERMINED), suite.kbf.diffReplacementReports(), suite.kbf.validityEpochs(),
   ])
   const slot = slotPlusOne === 0 ? null : await suite.registry.moduleSlot(slotPlusOne - 1)
+  const multiplierState = !policyActive
+    ? 'not applied (policy inactive)'
+    : policyRegistered === false
+      ? 'not applied (detached from points policy registry)'
+      : 'active'
   return [
     `Auditor: ${auditor} (${(roles & AUDITOR_ROLE.KBF) !== 0 ? 'holds' : 'does not hold'} the KBF role; payout ${payout})`,
-    `Auditor registry ${suite.addresses.auditorRegistry}: ${listed} auditor(s), ${kbfAuditors.length} with the KBF role; revocation nonce ${nonce}`,
-    `Registry ${suite.addresses.verificationRegistry}: epoch ${epoch}; multipliers ${policyActive ? 'active' : 'not applied (policy inactive)'}`,
+    `Auditor registry ${suite.auditorRegistry.contractAddress}: ${listed} auditor(s), ${kbfAuditors.length} with the KBF role; revocation nonce ${nonce}`,
+    `Registry ${suite.addresses.verificationRegistry}: epoch ${epoch}; multipliers ${multiplierState}`,
     slot
       ? `  KBF slot ${slotPlusOne - 1}: ${slot.enabled ? 'enabled' : 'disabled'}; lowest cap seller ${percent(slot.minSellerCapBps)}, buyer ${percent(slot.minBuyerCapBps)}; `
         + `highest bonus seller ${percent(slot.maxSellerBonusBps)}, buyer ${percent(slot.maxBuyerBonusBps)}; ${slot.canRevokeBonuses ? 'can' : 'cannot'} revoke bonuses`
@@ -119,7 +140,7 @@ export function registerVerifierV2Commands(verifier: Command): void {
       const globals = getGlobalOptions(command)
       const config = await loadConfig(globals.config)
       const suite = requireVerificationSuite(config, options.rpcUrl ? { rpcUrl: options.rpcUrl } : {})
-      await suite.assertWiring()
+      await suite.assertRewardsWiring()
       const { wallet } = await resolveAuditorSigner({ config: config.verifier, dataDir: globals.dataDir, ...(options.keystore ? { keystoreFlag: options.keystore } : {}) })
       const results = await runDuties({ suite, signer: wallet, force: options.force === true })
       if (results.every((entry) => entry.status === 'skipped' || entry.status === 'already')) console.log(chalk.dim('No reward remainder to settle.'))
@@ -137,6 +158,9 @@ export function registerVerifierV2Commands(verifier: Command): void {
       const suite = requireVerificationSuite(config, options.rpcUrl ? { rpcUrl: options.rpcUrl } : {})
       await suite.assertWiring()
       const { address } = await resolveAuditorAddress({ config: config.verifier, dataDir: globals.dataDir, ...(options.auditor ? { flag: options.auditor } : {}) })
-      for (const line of await verificationStatus(suite, address)) console.log(line)
+      const chain = config.payments?.crypto ? resolveChainConfig(config.payments.crypto) : null
+      for (const line of await verificationStatus(suite, address, {
+        ...(chain?.pointsPolicyRegistryAddress ? { pointsPolicyRegistry: chain.pointsPolicyRegistryAddress } : {}),
+      })) console.log(line)
     })
 }

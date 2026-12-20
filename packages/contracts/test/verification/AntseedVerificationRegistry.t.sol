@@ -64,9 +64,10 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
         vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
         verificationRegistry.setMaxTotalBonusBps(10_001);
 
+        MockVerificationModule freshMod = new MockVerificationModule();
         vm.startPrank(address(0xBAD));
-        vm.expectRevert();
-        verificationRegistry.setModule(2, address(moduleA), _openGuardrails());
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, address(0xBAD)));
+        verificationRegistry.setModule(2, address(freshMod), _openGuardrails());
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, address(0xBAD)));
         verificationRegistry.setPolicyActive(false);
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, address(0xBAD)));

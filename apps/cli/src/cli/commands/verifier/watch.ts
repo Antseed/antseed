@@ -34,11 +34,12 @@ export type WatchStep = 'run' | 'submit' | 'duties'
 
 /**
  * The steps of every tick: `run`, then `submit`, or only `run` with `--no-submit`. With the verification contracts
- * configured, a submitting tick starts with `duties` (reward remainders), so a long audit run never uses up its turn.
+ * configured, a submitting tick runs `duties` (reward remainders) after `run` and `submit`, so a slow or stuck
+ * remainder transaction never consumes the epoch-bound audit and submission window.
  */
 export function watchSteps(options: Pick<WatchOptions, 'submit'>, contracts = false): readonly WatchStep[] {
   if (options.submit === false) return ['run']
-  return contracts ? ['duties', 'run', 'submit'] : ['run', 'submit']
+  return contracts ? ['run', 'submit', 'duties'] : ['run', 'submit']
 }
 
 /**

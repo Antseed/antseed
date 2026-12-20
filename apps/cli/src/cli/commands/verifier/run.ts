@@ -337,11 +337,12 @@ export async function loadRunHandovers(input: {
   epochWindow: AuditEpochWindow
   approvedAuditors: readonly string[]
   now: number
+  dataDir?: string
 }): Promise<AuditHandover[]> {
   if (input.epochWindow.source !== 'onchain') return []
   let client: V2ReportSource
   try {
-    client = modelReportReader(input.config, input.epochWindow)
+    client = modelReportReader(input.config, input.epochWindow, input.dataDir)
   } catch {
     return []
   }
@@ -393,15 +394,15 @@ export async function loadApprovedAuditors(config: AntseedConfig, epoch: AuditEp
 }
 
 /** The contract whose model reports this run reads: KBF V2's. */
-export function modelReportReader(config: AntseedConfig, epoch: AuditEpochWindow): V2ReportSource {
-  return v2ReportSource(requiredV2Suite(config), BigInt(epoch.epoch))
+export function modelReportReader(config: AntseedConfig, epoch: AuditEpochWindow, dataDir?: string): V2ReportSource {
+  return v2ReportSource(requiredV2Suite(config), BigInt(epoch.epoch), { dataDir: dataDir ?? null })
 }
 
 /** This epoch's disputed sellers for the overview; none when the epoch is not on-chain or no verification contracts are configured. */
-async function epochDisputes(config: AntseedConfig, epochWindow: AuditEpochWindow): Promise<Set<string>> {
+async function epochDisputes(config: AntseedConfig, epochWindow: AuditEpochWindow, dataDir?: string): Promise<Set<string>> {
   if (epochWindow.source !== 'onchain') return new Set()
   try {
-    const client = modelReportReader(config, epochWindow)
+    const client = modelReportReader(config, epochWindow, dataDir)
     return await loadDisputedSellers({ reader: client, epochStartedAt: epochWindow.startedAt, deploymentBlock: client.deploymentBlock })
   } catch {
     return new Set()
@@ -468,7 +469,7 @@ export async function loadRunConfirmations(input: {
   if (input.epochWindow.source !== 'onchain' || input.models.length === 0) return new Map()
   const suite = runV2Suite(input.config)
   if (!suite) return new Map()
-  const client = v2ReportSource(suite, BigInt(input.epochWindow.epoch))
+  const client = v2ReportSource(suite, BigInt(input.epochWindow.epoch), { dataDir: input.dataDir })
   try {
     const auditor = await resolveAuditorAddress({
       config: input.config.verifier, dataDir: input.dataDir, flag: input.auditorFlag,
@@ -871,6 +872,9 @@ export async function runVerifierRound(
       // asked in assigned mode: `verifier run <model>` and `--all` are how an unapproved auditor tries an audit.
       let auditorRemoved: () => Promise<boolean> = async () => false
       if (isAssignedMode(modelValue, options)) {
+        const suite = requiredV2Suite(config)
+        // Verify contract wiring before planning or paying any sellers so a misconfigured deployment fails fast.
+        await suite.assertWiring()
         const auditor = await resolveAuditorAddress({
           config: config.verifier, dataDir: globalOptions.dataDir, flag: options.auditor,
         })
@@ -878,7 +882,6 @@ export async function runVerifierRound(
         const assignment = resolveAssignedAuditModels(config, auditor.address, epochWindow, approvedAuditors)
         // Asked again during the run: the contract refuses everything a removed auditor submits, so the run stops
         // before building questions or paying a seller.
-        const suite = requiredV2Suite(config)
         const approvalGate = createAuditorApprovalGate({
           read: () => v2CanAct(suite, auditor.address, BigInt(epochWindow.epoch)),
           warn: (message) => console.warn(chalk.yellow(message)),
@@ -892,7 +895,7 @@ export async function runVerifierRound(
         })
         // Liveness: models whose auditor is absent this epoch are audited by a stand-in from halfway on.
         const handovers = await loadRunHandovers({
-          config, auditor: auditor.address, epochWindow, approvedAuditors, now: await clock(),
+          config, auditor: auditor.address, epochWindow, approvedAuditors, now: await clock(), dataDir: globalOptions.dataDir,
         })
         for (const entry of handovers) console.log(chalk.cyan(`Stand-in: ${describeHandover(entry)}`))
         const own = new Set(assignment.models.map((model) => model.toLowerCase()))
@@ -921,7 +924,7 @@ export async function runVerifierRound(
         let client: V2ReportSource | null = null
         let me = ''
         try {
-          client = modelReportReader(config, epochWindow)
+          client = modelReportReader(config, epochWindow, globalOptions.dataDir)
           me = (await resolveAuditorAddress({ config: config.verifier, dataDir: globalOptions.dataDir, flag: options.auditor })).address
         } catch (error) {
           // No verification contracts or auditor identity configured: nothing this run audits can be submitted.
@@ -951,7 +954,7 @@ export async function runVerifierRound(
       let holds: DiffHolds | null = null
       if (epochWindow.source === 'onchain' && holdEpochs > 0) {
         try {
-          const holdClient = modelReportReader(config, epochWindow)
+          const holdClient = modelReportReader(config, epochWindow, globalOptions.dataDir)
           holds = diffHolds({
             epoch: BigInt(epochWindow.epoch),
             holdEpochs,
@@ -2450,7 +2453,7 @@ export async function runVerifierRound(
 
         const { completedAt, epochSummary, epochSummaryPath, manifestPath } = await recordRun(true)
         const reportPaths = await writeModelAuditReports(evidenceDir, epoch, epochSummary)
-        const overviewPath = await writeEpochOverview(evidenceDir, epoch, undefined, await epochDisputes(config, epochWindow))
+        const overviewPath = await writeEpochOverview(evidenceDir, epoch, undefined, await epochDisputes(config, epochWindow, globalOptions.dataDir))
         status.state = status.failures > 0 ? 'failed' : 'completed'
         status.completedAt = completedAt
         status.currentModel = null

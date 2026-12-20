@@ -55,6 +55,12 @@ export interface RecordedStatus {
   updatedAt: number
 }
 
+/** Log position where an auditor role revocation bumped `revocationNonce` and rotated open rounds. */
+export interface RevocationPoint {
+  blockNumber: number
+  logIndex: number
+}
+
 /** The on-chain reads the filter makes; only for results the contract may already hold. */
 export interface SubmissionDeltaReader {
   reportRound(agentId: bigint, serviceHash: string): Promise<number>
@@ -95,10 +101,16 @@ export function alreadyOnChainFilter(input: {
   auditor: string
   epoch: bigint
   reader: SubmissionDeltaReader
+  /** Log positions where a role removal bumped `revocationNonce`, rotating every open round. */
+  revocations?: readonly RevocationPoint[]
   /** When the audit behind this auditor's own report finished (seconds), when a ledger knows it (`sentAuditTimes`). */
   reportedAuditTime?: (own: OwnReport, candidate: DeltaCandidate) => Promise<number | null>
 }): (modelHash: string, candidates: readonly DeltaCandidate[]) => Promise<AlreadyOnChain[]> {
   const ownReports = ownLatestReports(input.events, input.auditor)
+  const revocations = input.revocations ?? []
+  const revokedAfter = (own: OwnReport): boolean => revocations.some((entry) => (
+    entry.blockNumber > own.blockNumber || (entry.blockNumber === own.blockNumber && entry.logIndex > own.logIndex)
+  ))
   const timestamps = new Map<number, Promise<number>>()
   const blockTimestamp = (blockNumber: number): Promise<number> => {
     let timestamp = timestamps.get(blockNumber)
@@ -131,9 +143,11 @@ export function alreadyOnChainFilter(input: {
     const unrecordedChecks = own.verdict === VERIFIER_VERDICT.DIFF && candidate.verdict === VERIFIER_VERDICT.DIFF
       && status.verdict === VERIFIER_VERDICT.DIFF && (candidate.flags & ~status.flags) !== 0
     // Nothing recorded since the report: the round moved without a verdict, so the report was dropped, not outvoted.
+    // A confirmed role revocation after `own` also proves the round moved without a new verdict even if an earlier
+    // same-epoch UNDETERMINED or DIFF still sits in storage.
     const dropped = async (): Promise<boolean> => own.round < round
       && status.updatedAt < await blockTimestamp(own.blockNumber)
-      && (unrecordedChecks || !(status.epoch >= input.epoch && ROUND_MOVERS.includes(status.verdict)))
+      && (unrecordedChecks || revokedAfter(own) || !(status.epoch >= input.epoch && ROUND_MOVERS.includes(status.verdict)))
 
     if (own.verdict === candidate.verdict && (own.flags ?? 0) === candidate.flags) {
       if (own.round >= round) return true

@@ -243,3 +243,22 @@ test('the last read before a send holds a row whose answered DIFF is another one
   assert.equal(await recheck(CONFIRMATION), null)
   assert.match((await recheck({ ...CONFIRMATION, reportedAt: 2 }))!, /the waiting DIFF it answers changed/)
 })
+
+test('an UNDETERMINED-only waiting turn never bypasses the prior-SAME third-opinion guard', async () => {
+  // FIRST reported UNDETERMINED (needs 2, waitingChecks = 0) and SECOND recorded SAME in the same round.
+  // THIRD is assigned to confirm the UNDETERMINED entry, but must still be blocked by third-opinion because
+  // another auditor already recorded a SAME this epoch and no DIFF check bits are pending.
+  const { suite } = chainOf({
+    events: [
+      { ...report(FIRST, VERIFIER_VERDICT.UNDETERMINED, 0), required: 2 },
+      report(SECOND, VERIFIER_VERDICT.SAME, 0),
+    ],
+  })
+  const reports = await readModuleReports(v2ReportSource(suite, EPOCH), { epoch: EPOCH, epochStartedAt: 0, now: NOW, auditor: THIRD, auditedModels: [MODEL] })
+  assert.equal(reports.pending.length, 1)
+  assert.equal(reports.pending[0]!.mine, true)
+  assert.equal(reports.pending[0]!.waitingChecks, 0)
+  const guards = await guardsOf(suite, THIRD)
+  const prepared = await prepareKbfV2({ suite, self: THIRD, audit: audit(), ...guards })
+  assert.deepEqual([prepared.audit, prepared.dropped.map((row) => row.code)], [null, ['third-opinion']])
+})

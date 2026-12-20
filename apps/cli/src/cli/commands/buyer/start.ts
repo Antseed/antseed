@@ -390,6 +390,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
           ...(chainConfig.sellerPoolsAddress ? { sellerPoolsAddress: chainConfig.sellerPoolsAddress } : {}),
           ...(chainConfig.usageAccountingAddress ? { usageAccountingAddress: chainConfig.usageAccountingAddress } : {}),
           ...(chainConfig.washTradingRegistryAddress ? { washTradingRegistryAddress: chainConfig.washTradingRegistryAddress } : {}),
+          ...(chainConfig.pointsPolicyRegistryAddress ? { pointsPolicyRegistryAddress: chainConfig.pointsPolicyRegistryAddress } : {}),
           // Live model DIFFs cut a service's reputation, and the registry's multiplier the seller's trust score.
           ...(verificationV2 ? { verificationV2 } : {}),
           chainId: chainConfig.evmChainId,

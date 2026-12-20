@@ -195,7 +195,9 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
     createVerificationSuite: () => ({
       provider: { getBlock: async () => null },
       addresses: { kbfAuditsV2: '0x2222222222222222222222222222222222222222' },
+      assertWiring: async () => {},
       firstBlockAtOrAfter: async () => 1n,
+      registry: { latestBlockNumber: async () => 20n },
       auditorRegistry: {
         auditorsAt: async () => [AUDITOR],
         canActAt: async () => {

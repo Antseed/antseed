@@ -8,7 +8,7 @@ import { CLI_EVENT_STREAM_LIMIT, cliCommandEnv, cliEventData, createCliRunner, p
 import {
   alignChainClock, assertContractLayout, chainContracts, copyContract, expectedRegistryPointers, FULL_NONCES, FULL_ONLY_CHAIN_KEYS,
   LAYOUT_END_NONCE, LOCAL_CLOCK_LEAD_SECONDS, LOCAL_DEPLOYER, localChainConfig, localGenesisTimestamp, localLayout, MAINNET_ANTS_TOKEN,
-  PAYMENTS_NONCES,
+  PAYMENTS_NONCES, RETIRED_FULL_CHAIN_KEYS,
 } from '../lib/local-deploy.mjs';
 import { parseArgs } from '../lib/options.mjs';
 import { cliActiveChannels } from '../lib/stress.mjs';
@@ -69,6 +69,15 @@ describe('local contract layout', () => {
     assert.equal(full.legacyEmissionsContractAddress, preset.emissionsContractAddress);
     const payments = localChainConfig(preset, 'payments');
     for (const key of FULL_ONLY_CHAIN_KEYS) assert.equal(payments[key], undefined, key);
+    // Retired V1 verification fields from a pre-V2 preset are stripped from payments-only configs too.
+    const withLegacyV1 = localChainConfig({
+      ...preset,
+      verificationContractAddress: '0x0000000000000000000000000000000000000001',
+      verificationResultsAddress: '0x0000000000000000000000000000000000000002',
+      verificationPointsPolicyAddress: '0x0000000000000000000000000000000000000003',
+      verificationDeployBlock: 123,
+    }, 'payments');
+    for (const key of RETIRED_FULL_CHAIN_KEYS) assert.equal(withLegacyV1[key], undefined, key);
     assert.equal(payments.stakingContractAddress, preset.stakingContractAddress);
     assert.equal(payments.antsTokenAddress, localLayout('full').extra.legacyAntsToken);
     assert.equal(payments.recognizedUsage, undefined);

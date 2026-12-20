@@ -101,42 +101,52 @@ export async function guardRows<R extends GuardedRow>(
 ): Promise<{ kept: R[]; dropped: DroppedRow[] }> {
   let kept = [...rows]
   const dropped: DroppedRow[] = []
-  const drop = (row: R, reason: string, code: string, held = false) => {
-    dropped.push({ agentId: row.agentId, serviceHash: row.serviceHash, reason, code, ...(held ? { held: true as const } : {}) })
-    kept = kept.filter((entry) => entry !== row)
+  const runStage = async (fn: (checked: readonly R[], drop: (row: R, reason: string, code: string, held?: boolean) => void) => Promise<void>) => {
+    if (kept.length === 0) return
+    const removed = new Set<R>()
+    const drop = (row: R, reason: string, code: string, held = false) => {
+      dropped.push({ agentId: row.agentId, serviceHash: row.serviceHash, reason, code, ...(held ? { held: true as const } : {}) })
+      removed.add(row)
+    }
+    await fn(kept, drop)
+    if (removed.size > 0) kept = kept.filter((entry) => !removed.has(entry))
   }
-  if (guards.alreadyOnChain && kept.length > 0) {
-    const checked = kept
-    const answers = await guards.alreadyOnChain(modelHash, checked.map((row) => ({
-      agentId: row.agentId, serviceHash: row.serviceHash, verdict: row.verdict as VerifierVerdict, flags: row.flags, auditedAt: row.auditedAt,
-    })))
-    checked.forEach((row, index) => {
-      if (answers[index] === true) drop(row, 'already recorded on chain', 'already-on-chain')
-      else if (answers[index] === 'superseded') {
-        drop(row, 'held: older than your own report with another verdict or other checks, which stands; a newer audit of this seller can change it', 'superseded', true)
-      }
+  if (guards.alreadyOnChain) {
+    await runStage(async (checked, drop) => {
+      const answers = await guards.alreadyOnChain!(modelHash, checked.map((row) => ({
+        agentId: row.agentId, serviceHash: row.serviceHash, verdict: row.verdict as VerifierVerdict, flags: row.flags, auditedAt: row.auditedAt,
+      })))
+      checked.forEach((row, index) => {
+        if (answers[index] === true) drop(row, 'already recorded on chain', 'already-on-chain')
+        else if (answers[index] === 'superseded') {
+          drop(row, 'held: older than your own report with another verdict or other checks, which stands; a newer audit of this seller can change it', 'superseded', true)
+        }
+      })
     })
   }
-  if (guards.diffHold && kept.length > 0) {
-    const checked = kept
-    const reasons = await guards.diffHold(modelHash, checked.map((row) => ({
-      agentId: row.agentId, serviceHash: row.serviceHash, verdict: row.verdict as VerifierVerdict, auditedAt: row.auditedAt,
-    })))
-    checked.forEach((row, index) => { if (reasons[index]) drop(row, reasons[index]!, 'diff-hold') })
+  if (guards.diffHold) {
+    await runStage(async (checked, drop) => {
+      const reasons = await guards.diffHold!(modelHash, checked.map((row) => ({
+        agentId: row.agentId, serviceHash: row.serviceHash, verdict: row.verdict as VerifierVerdict, auditedAt: row.auditedAt,
+      })))
+      checked.forEach((row, index) => { if (reasons[index]) drop(row, reasons[index]!, 'diff-hold') })
+    })
   }
-  if (guards.thirdOpinion && kept.length > 0) {
-    const checked = kept
-    const reasons = await guards.thirdOpinion(modelHash, checked.map((row) => row.candidate))
-    checked.forEach((row, index) => { if (reasons[index]) drop(row, reasons[index]!, 'third-opinion') })
+  if (guards.thirdOpinion) {
+    await runStage(async (checked, drop) => {
+      const reasons = await guards.thirdOpinion!(modelHash, checked.map((row) => row.candidate))
+      checked.forEach((row, index) => { if (reasons[index]) drop(row, reasons[index]!, 'third-opinion') })
+    })
   }
-  if (guards.sameCheck && kept.length > 0) {
-    const checked = kept
-    const decisions = await guards.sameCheck(modelHash, checked.map((row) => row.candidate))
-    checked.forEach((row, index) => {
-      const decision = decisions[index]
-      if (!decision) return
-      if (decision.kind === 'send') row.confirmation = decision.confirmation
-      else drop(row, decision.reason, decision.kind === 'hold' ? 'confirmation-hold' : decision.code, decision.kind === 'hold')
+  if (guards.sameCheck) {
+    await runStage(async (checked, drop) => {
+      const decisions = await guards.sameCheck!(modelHash, checked.map((row) => row.candidate))
+      checked.forEach((row, index) => {
+        const decision = decisions[index]
+        if (!decision) return
+        if (decision.kind === 'send') row.confirmation = decision.confirmation
+        else drop(row, decision.reason, decision.kind === 'hold' ? 'confirmation-hold' : decision.code, decision.kind === 'hold')
+      })
     })
   }
   return { kept, dropped }

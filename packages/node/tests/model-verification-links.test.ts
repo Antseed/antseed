@@ -38,7 +38,7 @@ describe('verification multiplier in the trust score', () => {
   } as any;
 
   const status = (sameCount: number, diffCount: number, sellerMultiplierBps: number, policyActive = true) => ({
-    sameCount, diffCount, sellerMultiplierBps, buyerMultiplierBps: sellerMultiplierBps, anyFault: diffCount > 0, policyActive,
+    sameCount, diffCount, sellerMultiplierBps, buyerMultiplierBps: sellerMultiplierBps === 10_000 ? 10_000 : Math.max(0, sellerMultiplierBps - 500), anyFault: diffCount > 0, policyActive,
   });
 
   it('scales trust by the seller multiplier, up as well as down, capped at 100', () => {

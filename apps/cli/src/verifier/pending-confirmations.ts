@@ -35,7 +35,7 @@ export function voterOf(event: Pick<ReportEvent, 'auditor' | 'reporter'>): strin
 /** The reads the confirmation helpers need from the KBF audits and results contracts. */
 export interface EpochReportReader {
   queryServiceAudits(
-    agentId: null, service: null, fromBlock?: number, toBlock?: number | 'latest',
+    fromBlock?: number, toBlock?: number | 'latest',
   ): Promise<ReportEvent[]>
   firstBlockAtOrAfter(timestamp: number, floor?: number): Promise<number>
 }
@@ -94,7 +94,7 @@ export async function loadEpochAuditEvents(input: {
   deploymentBlock?: number
 }): Promise<ReportEvent[]> {
   const fromBlock = await input.reader.firstBlockAtOrAfter(input.epochStartedAt, input.deploymentBlock ?? 0)
-  return input.reader.queryServiceAudits(null, null, fromBlock, 'latest')
+  return input.reader.queryServiceAudits(fromBlock, 'latest')
 }
 
 /** This epoch's reports, as `epochReports` replays them from `loadEpochAuditEvents`. */

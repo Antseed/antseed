@@ -13,15 +13,23 @@ export interface VerificationServiceQuery {
   services: readonly string[];
 }
 
-/** Live verdicts of one agent: its queried services, as verification keys, and the whole agent's status. */
+/**
+ * Live verdicts of one agent: its queried services, as verification keys, and optionally the whole
+ * agent's status and points multiplier. `agent` is omitted when the points multiplier could not be
+ * read (e.g., an unrelated module reverted in `agentMultipliers`), so live KBF service verdicts
+ * (`diff`/`same`) are still applied instead of dropped.
+ */
 export interface ServiceVerdicts {
   diff: string[];
   same: string[];
-  agent: OnChainVerificationStatus;
+  agent?: OnChainVerificationStatus;
 }
 
 const REGISTRY_IFACE = new Interface(VERIFICATION_REGISTRY_ABI);
 const KBF_IFACE = new Interface(KBF_AUDITS_V2_ABI);
+const POINTS_POLICY_REGISTRY_IFACE = new Interface([
+  'function isPolicyRegistered(address policy) external view returns (bool)',
+]);
 
 /** Distinct verification keys per positive agent id. */
 function groupQueries(queries: readonly VerificationServiceQuery[]): Map<number, string[]> {
@@ -38,25 +46,42 @@ function groupQueries(queries: readonly VerificationServiceQuery[]): Map<number,
   return agents;
 }
 
+export interface VerificationV2SignalsOptions {
+  /**
+   * `AntseedPointsPolicyRegistry` address. When set, `policyActive` is true only while the V2
+   * verification registry is both registered there (`isPolicyRegistered`) and locally active, so
+   * detaching the policy stops buyers from applying its multiplier immediately.
+   */
+  pointsPolicyRegistry?: string;
+}
+
 /**
  * Reads live verdicts and multipliers for a batch of sellers, in one Multicall3 round trip per read:
  *
  *   per service: kbfV2.liveModelVerdict (applies expiry on chain)
  *   per agent:   kbfV2.modelStatus, registry.agentMultipliers
- *   once:        registry.policyActive
+ *   once:        registry.policyActive (+ pointsPolicyRegistry.isPolicyRegistered when configured)
  *
- * An agent with any failed read is left out, so a caller can keep its previous answer instead of clearing a
- * penalty on an RPC hiccup. Throws when `policyActive` cannot be read: no agent's status is complete then.
+ * KBF service verdicts (`diff`/`same`) are returned whenever `liveModelVerdict` succeeds for the
+ * agent's services, even if `agentMultipliers` or `policyActive` fails (for instance, a revert in an
+ * unrelated verification module). In that case `agent` is omitted so buyers keep the KBF DIFF cut
+ * without applying an unreadable multiplier.
  */
 export class VerificationV2SignalsClient {
   private readonly _read: (requests: MulticallRequest[]) => Promise<Array<unknown[] | null>>;
   private readonly _registry: string;
   private readonly _kbf: string;
+  private readonly _pointsPolicyRegistry: string | undefined;
 
-  constructor(provider: AbstractProvider, addresses: Pick<VerificationV2Addresses, 'verificationRegistry' | 'kbfAuditsV2'>) {
+  constructor(
+    provider: AbstractProvider,
+    addresses: Pick<VerificationV2Addresses, 'verificationRegistry' | 'kbfAuditsV2'>,
+    options?: VerificationV2SignalsOptions,
+  ) {
     this._read = createCachedMulticallReader(provider);
     this._registry = getAddress(addresses.verificationRegistry);
     this._kbf = getAddress(addresses.kbfAuditsV2);
+    if (options?.pointsPolicyRegistry) this._pointsPolicyRegistry = getAddress(options.pointsPolicyRegistry);
   }
 
   async readServiceVerdicts(queries: readonly VerificationServiceQuery[]): Promise<Map<number, ServiceVerdicts>> {
@@ -66,6 +91,9 @@ export class VerificationV2SignalsClient {
 
     const requests: MulticallRequest[] = [{ target: this._registry, iface: REGISTRY_IFACE, method: 'policyActive' }];
     const push = (request: MulticallRequest): number => requests.push(request) - 1;
+    const registeredIndex = this._pointsPolicyRegistry
+      ? push({ target: this._pointsPolicyRegistry, iface: POINTS_POLICY_REGISTRY_IFACE, method: 'isPolicyRegistered', args: [this._registry] })
+      : null;
     const calls = [...agents].map(([agentId, keys]) => {
       const id = BigInt(agentId);
       return {
@@ -80,27 +108,33 @@ export class VerificationV2SignalsClient {
     });
     const results = await this._read(requests);
 
-    const policyActive = results[0]?.[0];
-    if (typeof policyActive !== 'boolean') throw new Error('verification registry policyActive read failed');
+    const rawPolicyActive = results[0]?.[0];
+    const rawRegistered = registeredIndex === null ? true : results[registeredIndex]?.[0];
+    const policyReadable = typeof rawPolicyActive === 'boolean' && typeof rawRegistered === 'boolean';
+    const policyActive = policyReadable ? rawPolicyActive && rawRegistered : false;
+
     for (const call of calls) {
-      const status = results[call.status];
-      const multipliers = results[call.multipliers];
-      if (!status || !multipliers || call.services.some((service) => !results[service.verdict])) continue;
+      if (call.services.some((service) => !results[service.verdict])) continue;
       const withVerdict = (verdict: number): string[] => call.services
         .filter((service) => Number(results[service.verdict]![0]) === verdict)
         .map((service) => service.key)
         .sort();
+      const status = results[call.status];
+      const multipliers = results[call.multipliers];
+      const agent: OnChainVerificationStatus | undefined = policyReadable && status && multipliers
+        ? {
+            sameCount: Number(status[0]),
+            diffCount: Number(status[1]),
+            sellerMultiplierBps: Number(multipliers[0]),
+            buyerMultiplierBps: Number(multipliers[1]),
+            anyFault: Boolean(multipliers[2]),
+            policyActive,
+          }
+        : undefined;
       out.set(call.agentId, {
         diff: withVerdict(VERIFIER_VERDICT.DIFF),
         same: withVerdict(VERIFIER_VERDICT.SAME),
-        agent: {
-          sameCount: Number(status[0]),
-          diffCount: Number(status[1]),
-          sellerMultiplierBps: Number(multipliers[0]),
-          buyerMultiplierBps: Number(multipliers[1]),
-          anyFault: Boolean(multipliers[2]),
-          policyActive,
-        },
+        ...(agent ? { agent } : {}),
       });
     }
     return out;
