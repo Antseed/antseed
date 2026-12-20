@@ -1,4 +1,5 @@
 import { readSettings as readSettingsService, setObservabilitySettings, setTelemetrySettings, updateBuyerSettings } from '../../services/settings.js'
+import { readBranding, setBranding } from '../../services/branding.js'
 import { requestActor, requireOrgAdmin } from '../access.js'
 import type { ConsoleDeps } from '../deps.js'
 import type { ConsoleRouter, Principal } from '../router.js'
@@ -48,5 +49,13 @@ export function registerSettingsRoutes(router: ConsoleRouter, deps: ConsoleDeps)
     requireOrgAdmin(principal, store)
     await setTelemetrySettings(deps, requestActor(deps, request), body)
     return readSettings(deps, principal)
+  })
+
+  // Public: the sign-in page shows it before anyone has a session.
+  router.add('GET', '/branding', async () => readBranding(store), { public: true })
+
+  router.add('PUT', '/settings/branding', async (request) => {
+    requireOrgAdmin(request.principal, store)
+    return setBranding(deps, requestActor(deps, request), request.body)
   })
 }

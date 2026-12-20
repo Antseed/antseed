@@ -5,6 +5,7 @@ import {
   ANTSEED_SPENDING_AUTH_HEADER,
   VIDEO_DOWNLOAD_STREAM_HEADER,
   VIDEO_DOWNLOAD_STREAM_VERSION,
+  isPermanentVideoTooLargeResponse,
   type SerializedHttpRequest,
   type SerializedHttpResponse,
   type SerializedHttpResponseChunk,
@@ -127,6 +128,8 @@ export interface BuyerRequestHandlerConfig {
   maxStreamBufferBytes?: number;
   maxStreamDurationMs?: number;
   responseAuthTimeoutMs?: number;
+  /** Maximum size (bytes) accepted for a streamed video download. Default: VIDEO_DOWNLOAD_MAX_BYTES (512 MiB), clamped to [1, VIDEO_DOWNLOAD_HARD_MAX_BYTES]. */
+  maxVideoDownloadBytes?: number;
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 5 * 60_000;
@@ -577,7 +580,7 @@ export class BuyerRequestHandler {
             if (isDownload) {
               try {
                 if (streamStarted || !callbacks?.onResponseChunk || response.statusCode !== 200 || response.body.length || response.headers[VIDEO_DOWNLOAD_STREAM_HEADER] !== VIDEO_DOWNLOAD_STREAM_VERSION || response.headers['content-type'] !== 'video/mp4') throw new Error('Invalid video stream');
-                downloadHash = createStreamingResponseHash(stripPeerControlledResponseHeaders(response));
+                downloadHash = createStreamingResponseHash(stripPeerControlledResponseHeaders(response), this._config.maxVideoDownloadBytes);
               } catch (error) {
                 mux.cancelProxyRequest(req.requestId);
                 fail(error as Error);
@@ -1481,10 +1484,13 @@ const FAILED_VIDEO_STATUSES = new Set(['FAILED', 'ERROR', 'CANCELLED', 'CANCELED
 
 /**
  * A retrieve answer that ends the job without a video: a JSON status the
- * job failed (the seller closes the job's channel on it). Error answers are
- * not: a malformed retrieve, 404, 429 or 5xx leaves the job as it is.
+ * job failed, or a permanent seller-side 413 `video_too_large` exceeding the
+ * seller's own download limit (the seller closes the job's channel on both).
+ * Other error answers are not: a malformed retrieve, 404, 429, 5xx, or a 413
+ * caused only by the buyer's lower limit leaves the job as it is.
  */
 export function videoJobEndedWithoutVideo(response: SerializedHttpResponse): boolean {
+  if (isPermanentVideoTooLargeResponse(response)) return true;
   if (response.streamedBody) return false;
   const contentType = Object.entries(response.headers).find(([key]) => key.toLowerCase() === 'content-type')?.[1];
   if (!contentType?.toLowerCase().startsWith('application/json')) return false;
