@@ -636,14 +636,33 @@ export function isDeliveredImageOutput(value: unknown): boolean {
   return isNonEmptyString(item.b64_json) || isNonEmptyString(item.url);
 }
 
+/** Whether a value is a non-null, non-array object. */
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 /** Whether a value is a string that holds more than whitespace. */
 export function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-/** Whether an Anthropic tool `type` names a tool the client runs; any other is a server tool. */
+/** OpenAI verbosity from a Chat (`verbosity`) or Responses (`text.verbosity`) body, when non-empty. */
+export function openAIVerbosity(from: ServiceApiProtocol, body: Record<string, unknown>): string | undefined {
+  const value = from === 'openai-chat-completions'
+    ? body.verbosity
+    : from === 'openai-responses' && isRecord(body.text) ? body.text.verbosity : undefined;
+  return isNonEmptyString(value) ? value : undefined;
+}
+
+/** Whether an Anthropic tool `type` names a standard schema-bearing client function tool. */
 export function isAnthropicClientToolType(type: unknown): boolean {
   return type == null || type === 'custom';
+}
+
+/** Explicit allowlist of known Anthropic server-executed hosted tool types; unknown typed tools fail closed as native-only. */
+export function isAnthropicServerToolType(type: unknown): boolean {
+  return typeof type === 'string'
+    && (type === 'mcp_toolset' || /^(web_search|web_fetch|code_execution|tool_search_tool)_/.test(type));
 }
 
 /** Anthropic `content` as blocks: an array as is, one block object as an array holding it; null for a string or nothing. */

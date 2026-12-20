@@ -92,6 +92,8 @@ const cases: [Protocol, string, Record<string, unknown>][] = [
   [responses, 'input', { input: [{ type: 'function_call_output', call_id: 'a', output: [remoteFile] }] }],
   [responses, 'input', { input: [{ type: 'function_call_output', call_id: 'a', output: [{ type: 'input_text', text: 'ok' }] }] }],
   [responses, 'input', { input: [{ type: 'function_call_output', call_id: 'a', output: [{ type: 'input_image', image_url: 'https://example.com/a.png' }] }] }],
+  [responses, 'input', { input: [{ type: 'custom_tool_call_output', call_id: 'a', output: [{ type: 'input_file', file_data: 'YWJj' }] }] }],
+  [responses, 'input', { input: [{ type: 'custom_tool_call', call_id: 'a', name: 'apply_patch', input: { raw: true } }] }],
   [responses, 'input', { input: [{ type: 'local_shell_call_output', call_id: 'a', output: 'ok' }] }],
   [responses, 'input', { input: [{ type: 'compaction', encrypted_content: 'opaque' }] }],
   // The hub reads no `namespace` from a call and no refusal from the history.
@@ -142,6 +144,13 @@ const cases: [Protocol, string, Record<string, unknown>][] = [
   [chat, 'tool_choice', { tools: [{ type: 'custom', custom: { name: 'write' } }], tool_choice: 'required' }],
   [messages, 'tool_choice', { tools: [hostedSearch, messagesFn], tool_choice: { type: 'any' } }],
   [messages, 'tool_choice', { tools: [hostedSearch, messagesFn], tool_choice: { type: 'tool', name: 'web_search' } }],
+  // Versioned Anthropic client tools have no client schema and require native Messages whenever active.
+  [messages, 'tools', { tools: [{ type: 'bash_20250124', name: 'bash' }] }],
+  [messages, 'tools', { tools: [{ type: 'bash_20250124', name: 'bash' }, messagesFn], tool_choice: { type: 'auto' } }],
+  [messages, 'tools', { tools: [{ type: 'text_editor_20250728', name: 'str_replace_based_edit_tool' }] }],
+  [messages, 'tools', { tools: [{ type: 'computer_20250124', name: 'computer', display_width_px: 1024, display_height_px: 768 }] }],
+  [messages, 'tools', { tools: [{ type: 'memory_20250818', name: 'memory' }] }],
+  [messages, 'tool_choice', { tools: [{ type: 'bash_20250124', name: 'bash' }], tool_choice: { type: 'tool', name: 'bash' } }],
   // A strict schema the model may use: no renderer carries `strict`.
   [chat, 'tools', { tools: [strictChatFn] }],
   [chat, 'tools', { tools: [strictChatFn], tool_choice: 'auto' }],
@@ -421,7 +430,7 @@ describe('native-only requests', () => {
     }
   });
 
-  it('still translates Codex Responses requests with web_search, reasoning summary, custom apply_patch and standard function tools', () => {
+  it('still translates Codex Responses requests and preserves completed custom tool history', () => {
     const codexFields = {
       reasoning: { effort: 'high', summary: 'auto' },
       tool_choice: 'auto',
@@ -433,7 +442,7 @@ describe('native-only requests', () => {
       input: [
         ...user('patch the file'),
         { type: 'custom_tool_call', call_id: 'call_p', name: 'apply_patch', input: '*** Begin Patch\n*** End Patch' },
-        { type: 'custom_tool_call_output', call_id: 'call_p', output: 'Success' },
+        { type: 'custom_tool_call_output', call_id: 'call_p', output: 'Patched file.ts' },
         ...user('run tests'),
       ],
     };
@@ -442,23 +451,86 @@ describe('native-only requests', () => {
     const chatBody = translate(responses, codexFields, chat);
     expect(chatBody.reasoning_effort).toBe('high');
     expect(chatBody.tools).toMatchObject([{ type: 'function', function: { name: 'shell_command' } }]);
+    expect(chatBody.messages).toEqual([
+      { role: 'user', content: 'patch the file' },
+      { role: 'assistant', content: '[Tool call: apply_patch]\n*** Begin Patch\n*** End Patch' },
+      { role: 'user', content: '[Tool result: apply_patch]\nPatched file.ts' },
+      { role: 'user', content: 'run tests' },
+    ]);
     expect(untranslatableRequest(responses, messages, req)).toBeNull();
+    const messagesBody = translate(responses, codexFields, messages);
+    expect(JSON.stringify(messagesBody.messages)).toContain('[Tool call: apply_patch]\\n*** Begin Patch\\n*** End Patch');
+    expect(JSON.stringify(messagesBody.messages)).toContain('[Tool result: apply_patch]\\nPatched file.ts');
   });
 
-  it('still translates Claude Code Messages requests with failed tool results and hosted tools under auto', () => {
-    const claudeFields = {
+  it('orders pending function_call_output ahead of custom_tool_call_output in parallel turns for Chat and Messages', () => {
+    const parallel = {
+      input: [
+        ...user('patch and test'),
+        { type: 'custom_tool_call', call_id: 'call_b', name: 'apply_patch', input: '*** Begin Patch' },
+        { type: 'function_call', call_id: 'call_a', name: 'shell_command', arguments: '{"cmd":"npm test"}' },
+        { type: 'custom_tool_call_output', call_id: 'call_b', output: 'Patched' },
+        { type: 'function_call_output', call_id: 'call_a', output: 'All passed' },
+      ],
+    };
+    const chatBody = translate(responses, parallel, chat);
+    expect(chatBody.messages).toEqual([
+      { role: 'user', content: 'patch and test' },
+      {
+        role: 'assistant',
+        content: '[Tool call: apply_patch]\n*** Begin Patch',
+        tool_calls: [{ id: 'call_a', type: 'function', function: { name: 'shell_command', arguments: '{"cmd":"npm test"}' } }],
+      },
+      { role: 'tool', tool_call_id: 'call_a', content: 'All passed' },
+      { role: 'user', content: '[Tool result: apply_patch]\nPatched' },
+    ]);
+    const messagesBody = translate(responses, parallel, messages);
+    const turns = messagesBody.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>;
+    expect(turns[2]).toEqual({
+      role: 'user',
+      content: [
+        { type: 'tool_result', tool_use_id: 'call_a', content: 'All passed' },
+        { type: 'text', text: '[Tool result: apply_patch]\nPatched' },
+      ],
+    });
+  });
+
+  it('translates versioned Anthropic client tools only when inactive, and drops server-hosted tools under auto', () => {
+    const bash = { type: 'bash_20250124', name: 'bash' };
+    for (const fields of [
+      { tools: [bash], tool_choice: { type: 'none' } },
+      { tools: [bash, messagesFn], tool_choice: { type: 'tool', name: 'read' } },
+      { tools: [{ type: 'web_fetch_20250910', name: 'web_fetch' }, { type: 'code_execution_20250825', name: 'code_execution' }, { type: 'mcp_toolset', mcp_server_name: 's' }, messagesFn], tool_choice: { type: 'auto' } },
+    ]) {
+      for (const to of [chat, responses] as const) {
+        expect(untranslatableRequest(messages, to, request(messages, fields))).toBeNull();
+      }
+    }
+  });
+
+  it('distinguishes failed Messages tool_result (is_error: true) from success on OpenAI targets even with identical content', () => {
+    const turn = (content: string, isError: boolean) => ({
       tools: [hostedSearch, messagesFn],
       tool_choice: { type: 'auto' },
       messages: [
         ...user('run tests'),
         { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'read', input: {} }] },
-        ...user([{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'exit code 1', is_error: true }]),
+        ...user([{ type: 'tool_result', tool_use_id: 'toolu_1', content, ...(isError ? { is_error: true } : {}) }]),
       ],
-    };
-    const req = request(messages, claudeFields);
-    for (const to of [chat, responses] as const) {
-      expect(untranslatableRequest(messages, to, req)).toBeNull();
-      expect(JSON.stringify(translate(messages, claudeFields, to))).toContain('exit code 1');
+    });
+    for (const content of ['', 'done']) {
+      const expectedErr = content.length > 0 ? `[Tool Error] ${content}` : '[Tool Error]';
+      for (const to of [chat, responses] as const) {
+        expect(untranslatableRequest(messages, to, request(messages, turn(content, true)))).toBeNull();
+        const okBody = translate(messages, turn(content, false), to);
+        const errBody = translate(messages, turn(content, true), to);
+        const toolContent = (body: Record<string, unknown>) => to === chat
+          ? (body.messages as Array<{ role: string; content: string }>).find((m) => m.role === 'tool')?.content
+          : (body.input as Array<{ type: string; output: string }>).find((item) => item.type === 'function_call_output')?.output;
+        expect(toolContent(okBody)).toBe(content);
+        expect(toolContent(errBody)).toBe(expectedErr);
+        expect(toolContent(errBody)).not.toBe(toolContent(okBody));
+      }
     }
   });
 

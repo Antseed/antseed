@@ -19,6 +19,7 @@ import {
   openAIResponsesReasoningItem,
   openAIResponsesStopReason,
   openAIResponsesUsage,
+  openAIVerbosity,
   parseJsonSafe,
   reasoningUsageFields,
   responsesEndTurn,
@@ -104,7 +105,7 @@ export type CanonicalInputItem =
     reasoning?: string;
   }
   | { type: 'function_call'; id: string; name: string; arguments: Record<string, unknown> | string; reasoning?: string }
-  | { type: 'function_call_output'; callId: string; output: string };
+  | { type: 'function_call_output'; callId: string; output: string; isError?: boolean };
 
 export type CanonicalCacheControlTtl = '5m' | '1h';
 
@@ -323,7 +324,7 @@ export function renderCanonicalRequestToOpenAIChatBody(
       // No marker here: this message's content is '' or null, and an empty text part is invalid.
       continue;
     }
-    const toolMessage: Record<string, unknown> = { role: 'tool', tool_call_id: item.callId, content: item.output };
+    const toolMessage: Record<string, unknown> = { role: 'tool', tool_call_id: item.callId, content: openAIToolOutput(item) };
     messages.push(toolMessage);
     markIfBreakpoint(toolMessage, index);
   }
@@ -400,7 +401,7 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
     input.push({
       type: 'function_call_output',
       call_id: responseFunctionCallId(item.callId),
-      output: item.output,
+      output: openAIToolOutput(item),
     });
   }
 
@@ -423,6 +424,12 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
   if (options.includeUser !== false && request.user) body.user = request.user;
   if (request.promptCacheKey) body.prompt_cache_key = request.promptCacheKey;
   return body;
+}
+
+/** OpenAI tool outputs have no `is_error` boolean, so mark failed Messages tool results explicitly. */
+function openAIToolOutput(item: { output: string; isError?: boolean }): string {
+  if (!item.isError) return item.output;
+  return item.output.length > 0 ? `[Tool Error] ${item.output}` : '[Tool Error]';
 }
 
 /** A cache marker `ttl` Anthropic accepts (`'5m' | '1h'`), or `undefined` for any other value. */
@@ -665,6 +672,7 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
         type: 'tool_result',
         tool_use_id: item.callId,
         content: item.output,
+        ...(item.isError ? { is_error: true } : {}),
       });
     }
     if (breakpoints.inputIndices.includes(index)) {
@@ -852,7 +860,8 @@ export function normalizeOpenAIChatRequestBody(body: Record<string, unknown>): C
   if (typeof body.reasoning_effort === 'string' && body.reasoning_effort.length > 0) {
     request.reasoningEffort = body.reasoning_effort;
   }
-  if (isNonEmptyString(body.verbosity)) request.verbosity = body.verbosity;
+  const verbosity = openAIVerbosity('openai-chat-completions', body);
+  if (verbosity) request.verbosity = verbosity;
   if (typeof body.temperature === 'number') request.temperature = body.temperature;
   if (typeof body.top_p === 'number') request.topP = body.top_p;
   if (typeof body.stop === 'string' || Array.isArray(body.stop)) request.stop = body.stop as string | string[];
@@ -886,32 +895,52 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
     // A Responses client sends a reasoning item back before the message and calls it led to. When the
     // requested model wrote it, its text rides on that assistant output; reasoning nothing follows is dropped.
     const reasoning = pendingReasoning();
+    const customToolNames = new Map<string, string>();
+    // Hold `custom_tool_call_output` text until any pending `function_call_output` items of the same turn
+    // have been emitted, so Chat `tool` messages immediately follow `assistant.tool_calls` and Messages
+    // `tool_result` blocks precede text in the user turn.
+    const pendingFunctionCalls = new Set<string>();
+    const deferredCustomOutputs: CanonicalInputItem[] = [];
+    const flushDeferredCustomOutputs = (clearPending = false): void => {
+      if (deferredCustomOutputs.length > 0) {
+        request.input.push(...deferredCustomOutputs);
+        deferredCustomOutputs.length = 0;
+      }
+      if (clearPending) pendingFunctionCalls.clear();
+    };
     for (const item of input) {
       if (!item || typeof item !== 'object') continue;
       const msg = item as Record<string, unknown>;
       const type = typeof msg.type === 'string' ? msg.type : '';
 
       if (type === 'reasoning') {
+        flushDeferredCustomOutputs(true);
         reasoning.add(responsesReasoningTextFor(msg, request.model));
         continue;
       }
       // Any other item without a role (a tool output, a built-in tool call) ends the reasoning's turn.
-      if (type !== 'function_call' && typeof msg.role !== 'string') reasoning.take();
+      if (type !== 'function_call' && type !== 'custom_tool_call' && typeof msg.role !== 'string') reasoning.take();
 
       if (type === 'function_call_output') {
+        const callId = typeof msg.call_id === 'string' ? msg.call_id : '';
         request.input.push({
           type: 'function_call_output',
-          callId: typeof msg.call_id === 'string' ? msg.call_id : '',
+          callId,
           output: typeof msg.output === 'string' ? msg.output : '',
         });
+        if (callId) pendingFunctionCalls.delete(callId);
+        if (pendingFunctionCalls.size === 0) flushDeferredCustomOutputs();
         continue;
       }
 
       if (type === 'function_call') {
+        if (deferredCustomOutputs.length > 0) flushDeferredCustomOutputs(true);
+        const id = typeof msg.call_id === 'string' && msg.call_id.length > 0
+          ? msg.call_id : (typeof msg.id === 'string' ? msg.id : '');
+        if (id) pendingFunctionCalls.add(id);
         request.input.push({
           type: 'function_call',
-          id: typeof msg.call_id === 'string' && msg.call_id.length > 0
-            ? msg.call_id : (typeof msg.id === 'string' ? msg.id : ''),
+          id,
           name: typeof msg.name === 'string' ? msg.name : '',
           arguments: typeof msg.arguments === 'string' ? msg.arguments : JSON.stringify(msg.arguments ?? {}),
           ...reasoning.take(),
@@ -919,10 +948,36 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
         continue;
       }
 
+      if (type === 'custom_tool_call') {
+        if (deferredCustomOutputs.length > 0) flushDeferredCustomOutputs(true);
+        const callId = typeof msg.call_id === 'string' && msg.call_id.length > 0
+          ? msg.call_id : (typeof msg.id === 'string' ? msg.id : '');
+        const name = typeof msg.name === 'string' && msg.name.length > 0 ? msg.name : 'custom_tool';
+        if (callId) customToolNames.set(callId, name);
+        const callInput = typeof msg.input === 'string' ? msg.input : '';
+        const text = callInput.length > 0 ? `[Tool call: ${name}]\n${callInput}` : `[Tool call: ${name}]`;
+        request.input.push({ type: 'message', role: 'assistant', content: [{ type: 'text', text }], ...reasoning.take() });
+        continue;
+      }
+
+      if (type === 'custom_tool_call_output') {
+        const callId = typeof msg.call_id === 'string' ? msg.call_id : '';
+        const name = callId ? customToolNames.get(callId) : undefined;
+        const output = typeof msg.output === 'string' ? msg.output : '';
+        const label = name ? `Tool result: ${name}` : 'Tool result';
+        const text = output.length > 0 ? `[${label}]\n${output}` : `[${label}]`;
+        const outputItem: CanonicalInputItem = { type: 'message', role: 'user', content: [{ type: 'text', text }] };
+        if (pendingFunctionCalls.size > 0) deferredCustomOutputs.push(outputItem);
+        else request.input.push(outputItem);
+        continue;
+      }
+
       // Codex interleaves reasoning/local_shell_call items with messages. They
       // have no role, and turning them into empty messages would separate a
       // function_call from its output.
       if (type !== 'message' && typeof msg.role !== 'string') continue;
+
+      flushDeferredCustomOutputs(true);
 
       if (isInstructionRole(msg.role)) {
         reasoning.take();
@@ -939,6 +994,7 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
       const turnReasoning = reasoning.take();
       request.input.push({ type: 'message', role, content, ...(phase ? { phase } : {}), ...(role === 'assistant' ? turnReasoning : {}) });
     }
+    flushDeferredCustomOutputs(true);
   }
   placeInstructionMessages(request, instructionMessages);
 
@@ -949,10 +1005,8 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
       request.reasoningEffort = effort;
     }
   }
-  if (body.text && typeof body.text === 'object' && !Array.isArray(body.text)) {
-    const verbosity = (body.text as Record<string, unknown>).verbosity;
-    if (isNonEmptyString(verbosity)) request.verbosity = verbosity;
-  }
+  const verbosity = openAIVerbosity('openai-responses', body);
+  if (verbosity) request.verbosity = verbosity;
   if (typeof body.temperature === 'number') request.temperature = body.temperature;
   if (typeof body.top_p === 'number') request.topP = body.top_p;
   if (typeof body.stop === 'string' || Array.isArray(body.stop)) request.stop = body.stop as string | string[];
@@ -1640,7 +1694,12 @@ function appendAnthropicContentBlocks(
       const callId = typeof block.tool_use_id === 'string' ? block.tool_use_id : '';
       if (callId.length > 0) {
         appendItem(
-          { type: 'function_call_output', callId, output: toStringContent(block.content) },
+          {
+            type: 'function_call_output',
+            callId,
+            output: toStringContent(block.content),
+            ...(block.is_error === true ? { isError: true } : {}),
+          },
           anthropicCacheControlOf(block),
         );
       }
