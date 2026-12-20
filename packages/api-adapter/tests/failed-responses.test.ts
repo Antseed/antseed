@@ -276,6 +276,86 @@ describe('translated buffered replies', () => {
     }
   });
 
+  it('keeps scanning past a tool-argument conflict for an explicit upstream failure, while falling back to the conflict on terminal completion or EOF', () => {
+    const added = event('response.output_item.added', { output_index: 0, item: call('') });
+    const delta = event('response.function_call_arguments.delta', { output_index: 0, delta: '{"a":' });
+    const conflicts = [
+      event('response.function_call_arguments.done', { output_index: 0, arguments: '{"b":2}' }),
+      event('response.output_item.done', { output_index: 0, item: call('{"b":2}') }),
+    ];
+    for (const bad of conflicts) {
+      const prefix = added + delta + bad;
+      const rateLimit = translate(responses, chat, prefix + event('response.failed', {
+        response: { status: 'failed', error: { code: 'rate_limit_exceeded', message: 'slow down' } },
+      }));
+      expect(rateLimit.status).toBe(429);
+      expect(rateLimit.json().error.message).toBe('slow down');
+
+      const badRequest = translate(responses, chat, prefix + event('response.failed', {
+        response: { status: 'failed', error: { code: 'context_length_exceeded', message: 'too long' } },
+      }));
+      expect(badRequest.status).toBe(400);
+      expect(badRequest.json().error.message).toBe('too long');
+
+      const cancelled = translate(responses, chat, prefix + event('response.cancelled', {
+        response: { status: 'cancelled', error: { message: 'stopped by user' } },
+      }));
+      expect(cancelled.status).toBe(502);
+      expect(cancelled.json().error.message).toBe('stopped by user');
+
+      const plainError = translate(responses, chat, `${prefix}event: error\ndata: upstream reset\n\n`);
+      expect(plainError.status).toBe(502);
+      expect(plainError.json().error.message).toBe('upstream reset');
+
+      for (const ending of [
+        event('response.completed', { response: { status: 'completed', output: [] } }),
+        event('response.incomplete', { response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [] } }),
+        '',
+      ]) {
+        const answer = bufferedSseAnswer(responses, prefix + ending);
+        expect(answer).toMatchObject({ status: 'failed', error: { message: expect.stringMatching(/contradict/) } });
+        const translated = translate(responses, chat, prefix + ending);
+        expect(translated.status).toBe(502);
+        expect(translated.json().error.message).toMatch(/contradict/);
+      }
+    }
+
+    // Earlier queued job followed by conflict and EOF still fails with contradiction, never returning an accepted job.
+    const queuedConflict = event('response.queued', { response: { id: 'resp_1', status: 'queued' } }) + added + delta + conflicts[0];
+    expect(bufferedSseAnswer(responses, queuedConflict)).toMatchObject({ status: 'failed', error: { message: expect.stringMatching(/contradict/) } });
+    const queuedResult = translate(responses, chat, queuedConflict);
+    expect(queuedResult.status).toBe(502);
+    expect(queuedResult.acceptedJob).toBeUndefined();
+
+    // A terminal response carrying an explicit failed/cancelled status still wins over an earlier conflict.
+    const completedFailed = translate(responses, chat, added + delta + conflicts[0] + event('response.completed', {
+      response: { status: 'failed', error: { code: 'rate_limit_exceeded', message: 'terminal limit' } },
+    }));
+    expect(completedFailed.status).toBe(429);
+    expect(completedFailed.json().error.message).toBe('terminal limit');
+
+    // Broken data after a conflict still falls back to the contradiction failure at EOF instead of null.
+    const brokenAfterConflict = `${added}${delta}${conflicts[0]}event: response.output_text.delta\ndata: broken\n\n`;
+    expect(bufferedSseAnswer(responses, brokenAfterConflict)).toMatchObject({ status: 'failed', error: { message: expect.stringMatching(/contradict/) } });
+    expect(translate(responses, chat, brokenAfterConflict).status).toBe(502);
+
+    // Lone-CR (WHATWG) SSE streams collapse cleanly too.
+    const loneCr = `event: response.completed\rdata: ${JSON.stringify({ response: { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'cr ok' }] }] } })}\r\r`;
+    expect(translate(responses, chat, loneCr).json().choices[0].message.content).toBe('cr ok');
+
+    // A replacement response ID clears the earlier conflict; a stray failure after a completed response is ignored.
+    const replaced = event('response.created', { response: { id: 'resp_1', status: 'in_progress' } })
+      + added + delta + conflicts[0]
+      + event('response.created', { response: { id: 'resp_2', status: 'in_progress' } })
+      + event('response.completed', { response: { id: 'resp_2', status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'fresh' }] }] } });
+    expect(translate(responses, chat, replaced).json().choices[0].message.content).toBe('fresh');
+
+    const completedThenFailed = event('response.completed', { response: { id: 'resp_1', status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'done' }] }] } })
+      + event('response.failed', { response: { id: 'resp_1', status: 'failed', error: { code: 'rate_limit_exceeded', message: 'late' } } });
+    expect(translate(responses, chat, completedThenFailed).status).toBe(200);
+    expect(translate(responses, chat, completedThenFailed).json().choices[0].message.content).toBe('done');
+  });
+
   it('rejects a terminal event without a response object even after deltas', () => {
     const partial = event('response.output_text.delta', { delta: 'half' });
     for (const ended of [event('response.completed', {}), event('response.completed', { response: 'bad' }), event('response.incomplete', { response: null })]) {
@@ -1562,11 +1642,78 @@ describe('reconciling a buffered Responses stream with its terminal response', (
     expect(output(delta(0, 'stale') + broken + completed({ output: [reasoning, text('Final')] }))).toEqual([reasoning, text('Final')]);
   });
 
-  it('keeps the annotations of an empty terminal text part the stream gave its text', () => {
+  it('keeps final flat output_text when multiple streamed parts or messages are incomplete, while preserving agreeing boundaries and non-text parts', () => {
+    const flat = (output_text: string, extra: object = {}) => completed({ output: [], output_text, ...extra });
+    const custom = { type: 'x_relay_part', data: 'kept' };
+    // Two partial text parts in one message (in order and out of order): terminal flat text completes the answer once.
+    for (const body of [
+      delta(0, 'First. ', { content_index: 0 }) + delta(0, 'Sec', { content_index: 1 }) + flat('First. Second.'),
+      delta(0, 'Sec', { content_index: 1 }) + delta(0, 'First. ', { content_index: 0 }) + flat('First. Second.'),
+      delta(0, 'First. ') + delta(1, 'Sec') + flat('First. Second.'),
+      delta(1, 'Sec') + delta(0, 'First. ') + flat('First. Second.'),
+    ]) {
+      expect(output(body)).toEqual([text('First. Second.')]);
+      expect(chatContent(body)).toBe('First. Second.');
+    }
+    // Agreeing multi-part and multi-message streams keep their original boundaries.
+    const agreeingParts = delta(0, 'First. ', { content_index: 0 }) + delta(0, 'Second.', { content_index: 1 }) + flat('First. Second.');
+    expect(output(agreeingParts)).toEqual([{ type: 'message', content: [{ type: 'output_text', text: 'First. ' }, { type: 'output_text', text: 'Second.' }] }]);
+    const agreeingMessages = delta(0, 'First. ') + delta(1, 'Second.') + flat('First. Second.');
+    expect(output(agreeingMessages)).toEqual([text('First. '), text('Second.')]);
+
+    // Refusals and custom parts stay intact when flat text replaces incomplete plain text.
+    const withRefusal = delta(0, 'First. ', { content_index: 0 })
+      + event('response.refusal.delta', { output_index: 0, content_index: 1, delta: 'Nope' })
+      + flat('First. Second.');
+    expect(output(withRefusal)).toEqual([{ type: 'message', content: [{ type: 'output_text', text: 'First. Second.' }, { type: 'refusal', refusal: 'Nope' }] }]);
+    expect(chatContent(withRefusal)).toBe('First. Second.\nNope');
+
+    const withCustom = delta(0, 'Sec', { content_index: 1 })
+      + completed({ output: [{ type: 'message', content: [custom] }], output_text: 'Second.' });
+    expect(output(withCustom)).toEqual([{ type: 'message', content: [custom, { type: 'output_text', text: 'Second.' }] }]);
+    expect(chatContent(withCustom)).toBe('Second.');
+
+    // Explicit structured terminal text wins over a differing aggregate output_text.
+    const explicit = delta(0, 'First. ', { content_index: 0 }) + delta(0, 'Sec', { content_index: 1 })
+      + completed({ output: [text('Structured')], output_text: 'Different' });
+    expect(output(explicit)).toEqual([text('Structured')]);
+    expect(chatContent(explicit)).toBe('Structured');
+  });
+
+  it('keeps the annotations of an empty terminal text part the stream gave its text, letting newer metadata win', () => {
     const annotations = [{ type: 'url_citation', url: 'https://example.com' }];
+    const earlier = [{ type: 'url_citation', url: 'https://earlier.example.com' }];
     const custom = { type: 'x_relay_part', data: 'kept' };
     const body = delta(0, 'cited') + completed({ output: [{ type: 'message', content: [{ type: 'output_text', text: '', annotations }, custom] }] });
     expect(output(body)).toEqual([{ type: 'message', content: [{ type: 'output_text', text: 'cited', annotations }, custom] }]);
     expect(chatContent(body)).toBe('cited');
+
+    // Terminal citations replace earlier empty annotations while keeping streamed fields the terminal part omitted.
+    const replaced = event('response.content_part.done', { output_index: 0, content_index: 0, part: { type: 'output_text', text: 'cited', annotations: [], logprobs: [1] } })
+      + completed({ output: [{ type: 'message', content: [{ type: 'output_text', text: '', annotations }] }] });
+    expect(output(replaced)).toEqual([{ type: 'message', content: [{ type: 'output_text', text: 'cited', annotations, logprobs: [1] }] }]);
+
+    // Terminal explicitly empty annotations replace an earlier citation.
+    const cleared = event('response.content_part.done', { output_index: 0, content_index: 0, part: { type: 'output_text', text: 'cited', annotations: earlier } })
+      + completed({ output: [{ type: 'message', content: [{ type: 'output_text', text: '', annotations: [] }] }] });
+    expect(output(cleared)).toEqual([{ type: 'message', content: [{ type: 'output_text', text: 'cited', annotations: [] }] }]);
+
+    // output_text.done annotations replace earlier output_item.added empty annotations without leaking envelope fields.
+    const addedEmpty = event('response.output_item.added', { output_index: 0, item: { type: 'message', content: [{ type: 'output_text', text: '', annotations: [] }] } });
+    const doneCited = event('response.output_text.done', { output_index: 0, content_index: 0, item_id: 'msg_1', sequence_number: 5, text: 'hi', annotations });
+    expect(output(addedEmpty + doneCited + completed({ output: [] }))).toEqual([
+      { type: 'message', id: 'msg_1', content: [{ type: 'output_text', text: 'hi', annotations }] },
+    ]);
+
+    // content_part.done citations replace earlier output_item.added empty annotations too.
+    const partCited = event('response.content_part.done', { output_index: 0, content_index: 0, part: { type: 'output_text', text: 'hi', annotations } });
+    expect(output(addedEmpty + partCited + completed({ output: [] }))).toEqual([
+      { type: 'message', content: [{ type: 'output_text', text: 'hi', annotations }] },
+    ]);
+
+    // An empty terminal refusal keeps the streamed refusal text.
+    const refusal = event('response.refusal.delta', { output_index: 0, content_index: 0, delta: 'second' })
+      + completed({ output: [{ type: 'message', content: [{ type: 'refusal', refusal: '' }] }] });
+    expect(output(refusal)).toEqual([{ type: 'message', content: [{ type: 'refusal', refusal: 'second' }] }]);
   });
 });

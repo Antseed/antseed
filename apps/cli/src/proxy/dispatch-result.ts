@@ -62,3 +62,21 @@ export function completedStreamDispatch(
   if (states.client === 'unfinished' || states.seller === 'unfinished') return { done: true, outcome: 'incomplete-client-answer', reason: 'unfinished' }
   return { done: true, outcome: 'completed' }
 }
+
+/**
+ * How a buffered dispatch that is being returned to the client finished, in
+ * precedence order: an accepted background job, a native SSE stream error, a
+ * recognized empty answer, an incomplete client reply, or a completed reply.
+ */
+export function completedBufferedDispatch(outcome: {
+  acceptedJob: boolean
+  streamError: boolean
+  recognizedEmptyAnswer: boolean
+  incompleteClientEmpty: boolean
+}): CompletedPeerDispatch {
+  if (outcome.acceptedJob) return { done: true, outcome: 'accepted-job' }
+  if (outcome.streamError) return { done: true, outcome: 'seller-interrupted', reason: 'stream-error' }
+  if (outcome.recognizedEmptyAnswer) return { done: true, outcome: 'empty' }
+  if (outcome.incompleteClientEmpty) return { done: true, outcome: 'incomplete-client-answer', reason: 'empty' }
+  return { done: true, outcome: 'completed' }
+}

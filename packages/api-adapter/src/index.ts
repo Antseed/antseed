@@ -40,6 +40,7 @@ export {
 } from './detect.js';
 
 export {
+  extractErrorMessage,
   extractImageRequestFacts,
   extractProviderResponseFacts,
   extractUsage,

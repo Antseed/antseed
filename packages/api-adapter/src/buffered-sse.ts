@@ -24,7 +24,7 @@ import {
 
 type Body = Record<string, unknown>;
 /** Reads one event; `finish` gives what a stream that ended without an answer still says, if anything. */
-type Reader = { (type: string | null, frame: Body): Body | null; finish?: () => Body | null };
+type Reader = { (type: string | null, frame: Body): Body | null; finish?: () => Body | null; conflicted?: () => boolean };
 
 function ordered<T>(items: Map<number, T>): T[] {
   return [...items].sort(([a], [b]) => a - b).map(([, item]) => item);
@@ -82,6 +82,13 @@ function carriesResponse(frame: Body | null): boolean {
   return isRecord(frame?.response) || Array.isArray(frame?.output) || typeof frame?.output_text === 'string';
 }
 
+/** Decodes one SSE event's JSON payload and resolves its event type with payload precedence. */
+function decodeEvent(event: ParsedSseEvent, data: string): { frame: Body | null; type: string | null } {
+  const frame = parseJsonObject(data);
+  const type = typeof frame?.type === 'string' ? frame.type : event.event;
+  return { frame, type };
+}
+
 /** The failure an event reports, as the source protocol's envelope, or null when it reports none. */
 function failureOf(responses: boolean, event: ParsedSseEvent, type: string | null, frame: Body | null, data: string): Body | null {
   if (responses && (type === 'response.failed' || type === 'response.cancelled')) {
@@ -123,8 +130,7 @@ export function bufferedSseAnswer(
       if (chat && !answer) answer = read('[DONE]', {});
       break;
     }
-    const frame = parseJsonObject(data);
-    const type = typeof frame?.type === 'string' ? frame.type : event.event;
+    const { frame, type } = decodeEvent(event, data);
     if (answer) {
       // Once the first stop reason stands, only trailing usage counts.
       if (!chat && type === 'message_stop') break;
@@ -143,13 +149,13 @@ export function bufferedSseAnswer(
       if (!data || (event.event && !/^(?:response\.|message|content_block|chat\.)/.test(event.event))) continue;
       if (!responses) return null;
       // Nothing streamed can be trusted now, not even a job queued before it.
-      read = responsesReader(true);
+      read = responsesReader(true, read.conflicted?.() ?? false);
       broken = true;
       continue;
     }
     if (broken) {
       if (type !== 'response.completed' && type !== 'response.incomplete') continue;
-      if (!isSelfContained(isRecord(frame.response) ? frame.response : frame)) return null;
+      if (!isSelfContained(isRecord(frame.response) ? frame.response : frame)) return read.finish?.() ?? null;
     }
     answer = read(type, frame);
     if (answer && (responses || type === 'message_stop')) break;
@@ -159,20 +165,19 @@ export function bufferedSseAnswer(
     const trailing = parsed.remainder ? parseSseBlock(parsed.remainder) : null;
     if (trailing) {
       const data = trailing.data.trim();
-      const frame = parseJsonObject(data);
-      const type = typeof frame?.type === 'string' ? frame.type : trailing.event;
+      const { frame, type } = decodeEvent(trailing, data);
       const failure = options?.tryDispatchTrailingEvent ? failureOf(responses, trailing, type, frame, data) : null;
       if (failure) return failure;
       if (isResponsesTerminalEvent(type) || isSseFailure(trailing, frame)) {
         // It ends the job; read as dispatched, a whole terminal response is the answer.
         if (!options?.tryDispatchTrailingEvent || !frame || !carriesResponse(frame)) return null;
-        return !broken || isSelfContained(isRecord(frame.response) ? frame.response : frame) ? read(type, frame) : null;
+        return !broken || isSelfContained(isRecord(frame.response) ? frame.response : frame) ? read(type, frame) : (read.finish?.() ?? null);
       }
       // A snapshot cut mid-JSON says nothing, and leaves the job an earlier one queued.
       if (!broken && frame && isResponsesJobSnapshotEvent(type)) read(type, frame);
     }
-    // A Responses stream that ends unfinished may still have accepted a background job.
-    answer = broken ? null : (read.finish?.() ?? null);
+    // A Responses stream that ends unfinished may still have a tool-argument conflict or accepted background job.
+    answer = read.finish?.() ?? null;
   }
   return answer;
 }
@@ -329,20 +334,24 @@ function terminalStatus(type: string, response: Body): unknown {
 }
 
 /** `recovered`: the reader starts after broken data, which may have held the event that left a call open. */
-function responsesReader(recovered = false): Reader {
+function responsesReader(recovered = false, priorConflict = false): Reader {
   const items = new Map<number, Body>();
   // Items the stream introduced but never closed.
   const open = new Set<number>();
   /** `fields`: what a snapshot of the part says beside its text, such as its annotations. */
   type Part = { type: 'refusal' | 'output_text'; value: string; fields?: Body };
   const parts = new Map<number, Map<number, Part>>();
-  let conflict = false;
+  let conflict = priorConflict;
   function addText(index: number, slot: number, type: Part['type'], value: unknown, merge: MergeText, fields?: Body): void {
-    if (typeof value !== 'string' || !value) return;
     const content = parts.get(index) ?? new Map<number, Part>();
     // A part of another type replaces the held one, with the fields that described it.
     const held = content.get(slot);
     const part = held?.type === type ? held : undefined;
+    if (typeof value !== 'string' || !value) {
+      // An empty same-type snapshot still updates metadata (such as final annotations) without clearing text.
+      if (part && fields !== undefined) part.fields = { ...part.fields, ...fields };
+      return;
+    }
     content.set(slot, {
       type,
       value: merge(part?.value ?? '', value),
@@ -413,6 +422,7 @@ function responsesReader(recovered = false): Reader {
     terminal.forEach((item, position) => {
       const id = nonEmptyString(item.id);
       const callId = nonEmptyString(item.call_id);
+      if (id === undefined && callId === undefined) return;
       for (const [index, streamed] of items) {
         if (taken.has(index)) continue;
         // An ID shared with an item of another kind, call ID or name names no repeat of it.
@@ -474,6 +484,7 @@ function responsesReader(recovered = false): Reader {
     return { taken: new Set(matched.map(([index]) => index)), args, text };
   }
   const failed = (message: string): Body => ({ status: 'failed', error: { message } });
+  const conflictFailure = (): Body => failed('The upstream sent tool arguments that contradict the ones it streamed');
   let head: Body = {};
   // A background job the upstream accepted: unless a terminal event follows, retrying would start another.
   let pending = false;
@@ -501,30 +512,14 @@ function responsesReader(recovered = false): Reader {
   /** The whole response, once its terminal event says how it ended. */
   function finishResponse(type: string, response: Body): Body {
     const status = terminalStatus(type, response);
+    if (status === 'failed' || status === 'cancelled') {
+      return { ...withHead(response), status, output: response.output ?? [] };
+    }
     const terminal = Array.isArray(response.output)
       ? reconcile(response.output, status === 'completed')
       : { taken: new Set<number>(), args: new Set<number>(), text: false };
+    if (conflict) return conflictFailure();
     const flatText = typeof response.output_text === 'string' ? response.output_text : '';
-    // A terminal event may carry its text only as `output_text`: unless a terminal message gave text, it stands
-    // over the plain text of the one message the stream assembled, but never over several messages or parts, or a refusal.
-    // With no text assembled, it goes to the first message, after any part of another kind it holds.
-    if (flatText && !terminal.text) {
-      const messages = [...items].filter(([, item]) => item.type === 'message');
-      const spoken = messages.filter(([index]) => parts.has(index));
-      const message = (spoken[0] ?? messages[0])?.[0];
-      const held = message === undefined ? undefined : parts.get(message);
-      const plain = !held || (held.size === 1 && held.get(0)?.type === 'output_text');
-      if (message === undefined) {
-        addText(items.size ? Math.max(...items.keys()) + 1 : 0, 0, 'output_text', flatText, terminalText);
-      } else if (spoken.length <= 1 && plain) {
-        const content = items.get(message)?.content;
-        const first = objectValue(Array.isArray(content) ? content[0] : null);
-        const slot = !held && first.type && first.type !== 'output_text' && first.type !== 'refusal'
-          ? (Array.isArray(content) ? content.length : 1)
-          : 0;
-        addText(message, slot, 'output_text', flatText, terminalText);
-      }
-    }
     // A non-empty terminal output says which calls the answer holds, and once a terminal message gives text, which
     // messages. Flat text says nothing of calls, so only one left open goes.
     const stated = Array.isArray(response.output) && response.output.length > 0;
@@ -545,6 +540,55 @@ function responsesReader(recovered = false): Reader {
           merged.set(slot, { ...base, ...fields, type, [type === 'refusal' ? 'refusal' : 'text']: value });
         }
         item.content = ordered(merged);
+      }
+    }
+    // A terminal event may carry its text only as `output_text`: keep original part boundaries when the
+    // assembled plain text agrees, and otherwise apply `output_text` once while preserving refusals and custom parts.
+    if (flatText && !terminal.text) {
+      const messages = [...items].filter(([, item]) => item.type === 'message').sort(([a], [b]) => a - b);
+      let assembled = '';
+      for (const [, item] of messages) {
+        if (!Array.isArray(item.content)) continue;
+        for (const raw of item.content) {
+          const part = objectValue(raw);
+          if (part.type === 'output_text' && typeof part.text === 'string') assembled += part.text;
+        }
+      }
+      if (assembled !== flatText) {
+        let placed = false;
+        for (const [index, item] of messages) {
+          if (!Array.isArray(item.content)) continue;
+          let changed = false;
+          let dropped = false;
+          const next: unknown[] = [];
+          for (const raw of item.content) {
+            const part = objectValue(raw);
+            if (part.type !== 'output_text') {
+              next.push(raw);
+            } else if (!placed) {
+              next.push({ ...part, text: flatText });
+              placed = true;
+              changed = true;
+            } else {
+              dropped = true;
+              changed = true;
+            }
+          }
+          if (changed) {
+            item.content = next;
+            if (dropped && next.length === 0 && !terminal.taken.has(index)) items.delete(index);
+          }
+        }
+        if (!placed) {
+          const first = messages[0]?.[1];
+          if (first) {
+            first.content = [...(Array.isArray(first.content) ? first.content : []), { type: 'output_text', text: flatText }];
+          } else {
+            items.set(items.size ? Math.max(...items.keys()) + 1 : 0, {
+              type: 'message', content: [{ type: 'output_text', text: flatText }],
+            });
+          }
+        }
       }
     }
     for (const [outputIndex, item] of items) {
@@ -602,7 +646,10 @@ function responsesReader(recovered = false): Reader {
     }
     if (type === 'response.output_text.delta') addText(index, slot, 'output_text', frame.delta, appendText);
     if (type === 'response.refusal.delta') addText(index, slot, 'refusal', frame.delta, appendText);
-    if (type === 'response.output_text.done') addText(index, slot, 'output_text', frame.text, mergeDoneText);
+    if (type === 'response.output_text.done') {
+      const fields = Array.isArray(frame.annotations) ? { annotations: frame.annotations } : undefined;
+      addText(index, slot, 'output_text', frame.text, mergeDoneText, fields);
+    }
     if (type === 'response.refusal.done') addText(index, slot, 'refusal', frame.refusal, mergeDoneText);
     if (type === 'response.content_part.done') addPart(index, slot, objectValue(frame.part), snapshotText);
     if (type === 'response.function_call_arguments.delta' || type === 'response.function_call_arguments.done') {
@@ -621,23 +668,26 @@ function responsesReader(recovered = false): Reader {
     const item = items.get(index);
     const itemId = nonEmptyString(frame.item_id);
     if (item && itemId && !nonEmptyString(item.id)) item.id = itemId;
-    let answer: Body | null = null;
     if (type === 'response.completed' || type === 'response.incomplete') {
       // A flat terminal event is the response itself, beside the event's own fields.
       const { type: _type, sequence_number: _sequence, response, ...flat } = frame;
       const terminal = isRecord(response) ? response : flat;
       startResponse(terminal);
-      answer = finishResponse(type, terminal);
+      return finishResponse(type, terminal);
     }
-    return conflict ? failed('The upstream sent tool arguments that contradict the ones it streamed') : answer;
+    return null;
   };
-  read.finish = () => (pending
-    ? {
-      object: 'response',
-      ...head,
-      output: Array.isArray(head.output) ? head.output : [],
-      status: head.status === 'in_progress' ? 'in_progress' : 'queued',
-    }
-    : null);
+  read.conflicted = () => conflict;
+  read.finish = () => {
+    if (conflict) return conflictFailure();
+    return pending
+      ? {
+        object: 'response',
+        ...head,
+        output: Array.isArray(head.output) ? head.output : [],
+        status: head.status === 'in_progress' ? 'in_progress' : 'queued',
+      }
+      : null;
+  };
   return read;
 }

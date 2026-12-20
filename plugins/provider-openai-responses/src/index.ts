@@ -2,7 +2,7 @@ import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 
-import { bufferedSseAnswer, openAIErrorStatus, replaceSseDataLines } from '@antseed/api-adapter';
+import { bufferedSseAnswer, extractErrorMessage, openAIErrorStatus, replaceSseDataLines } from '@antseed/api-adapter';
 import type {
   AntseedProviderPlugin,
   Provider,
@@ -511,8 +511,7 @@ function normalizeUpstreamStreamError(payload: Record<string, unknown>): { error
     ? payload.error as Record<string, unknown>
     : {};
   const fallback = payload.status === 'cancelled' ? 'The response was cancelled' : 'Responses stream failed';
-  const message = [error.message, payload.message, payload.error]
-    .find((value): value is string => typeof value === 'string' && value.trim().length > 0) ?? fallback;
+  const message = extractErrorMessage(payload, fallback);
   const type = typeof error.type === 'string'
     ? error.type
     : (typeof payload.type === 'string' ? payload.type : 'api_error');

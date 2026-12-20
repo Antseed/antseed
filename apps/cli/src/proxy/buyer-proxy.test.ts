@@ -8043,24 +8043,44 @@ for (const stream of [false, true]) {
 }
 
 /** Two Responses sellers of gpt-5 for a native Responses client: the first answers `sse` as a buffered stream, the second a real answer. */
-async function nativeResponsesStream(sse: string, stream: boolean) {
+async function nativeResponsesStream(
+  sse: string,
+  stream: boolean,
+  options?: { t?: TestContext; headers?: Record<string, string>; beforeRequest?: (proxy: BuyerProxy, cheap: PeerInfo, now: number) => void },
+) {
   const { cheap, extra } = makeModelSellers()
   const { router, routerResults } = recordingRouter()
   const { proxy, attempts, clock } = makeBufferedReplyFixture({
     protocol: 'openai-responses', peers: [cheap, extra], router,
     reply: (requestId, attempt) => attempt > 1 ? jsonResponse(requestId, 200, responsesAnswer) : sseResponse(requestId, 200, sse),
   })
-  await invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', body: { model: 'gpt-5', stream, input: 'hi' } }))
-  return { attempts, peers: { cheap, extra }, routerResults, health: sellerHealthOf(proxy, cheap, clock.now()) }
+  options?.beforeRequest?.(proxy, cheap, clock.now())
+  const dispatches = options?.t ? spyOnDispatch(options.t, proxy) : []
+  const trace = captureTrace(proxy)
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    headers: options?.headers,
+    body: { model: 'gpt-5', stream, input: 'hi' },
+  }))
+  return {
+    res, attempts, peers: { cheap, extra }, routerResults, dispatches,
+    health: sellerHealthOf(proxy, cheap, clock.now()),
+    peerHealth: healthOf(proxy, cheap),
+    now: clock.now(),
+    trace: trace(),
+  }
 }
 
 for (const stream of [false, true]) {
   const job = { id: 'resp_job', object: 'response', output: [] }
   test(`a native buffered Responses stream that ends with an accepted job is dispatched once, and scored as neither (stream: ${stream})`, async () => {
+    const standaloneQueued = `data: ${JSON.stringify({ type: 'response.queued', response: { ...job, status: 'queued' } })}\n`
+      + `data: ${JSON.stringify({ type: 'response.in_progress', response: { status: 'in_progress' } })}\n\n`
     for (const sse of [
       sseEvent('response.queued', { response: { ...job, status: 'queued' } }),
       sseEvent('response.queued', { response: { id: job.id, status: 'queued' } }),
       sseEvent('response.created', { response: { ...job, status: 'in_progress', background: true } }),
+      standaloneQueued,
     ]) {
       const { attempts, peers, routerResults, health } = await nativeResponsesStream(sse, stream)
       assert.deepEqual(attempts, [peers.cheap.peerId])
@@ -8070,17 +8090,57 @@ for (const stream of [false, true]) {
     }
   })
 
-  test(`a native buffered Responses stream with no answer is asked again, even after a queued job (stream: ${stream})`, async () => {
+  test(`a native buffered Responses stream that ends empty without an error is asked again (stream: ${stream})`, async () => {
     const queuedThenEmpty = sseEvent('response.queued', { response: { ...job, status: 'queued' } })
       + sseEvent('response.completed', { response: { ...job, status: 'completed' } })
-    const plainError = 'event: error\ndata: upstream read failed\n\n'
-    const queuedThenError = sseEvent('response.queued', { response: { id: job.id, status: 'queued', output: [] } }) + plainError
-    const queuedWithoutOutputThenError = sseEvent('response.queued', { response: { id: job.id, status: 'queued' } }) + plainError
     const foregroundCut = sseEvent('response.created', { response: { ...job, status: 'in_progress' } })
-    for (const sse of [queuedThenEmpty, queuedThenError, queuedWithoutOutputThenError, foregroundCut]) {
+    for (const sse of [queuedThenEmpty, foregroundCut]) {
       const { attempts, peers } = await nativeResponsesStream(sse, stream)
       assert.deepEqual(attempts, [peers.cheap.peerId, peers.extra.peerId])
     }
+  })
+
+  test(`a native buffered Responses stream with an SSE error is never replayed and is scored as a failed stream (stream: ${stream})`, async (t) => {
+    const plainError = 'event: error\ndata: upstream read failed\n\n'
+    const usage = { input_tokens: 1000, output_tokens: 0 }
+    for (const [label, sse, expectUsage] of [
+      ['usage-bearing queued without output then error', sseEvent('response.queued', { response: { id: job.id, status: 'queued', usage } }) + plainError, true],
+      ['usage-bearing queued with output: [] then error', sseEvent('response.queued', { response: { ...job, status: 'queued', usage } }) + plainError, true],
+      ['usage in created then output-less queued then error', sseEvent('response.created', { response: { id: job.id, status: 'in_progress', usage } })
+        + sseEvent('response.queued', { response: { id: job.id, status: 'queued' } }) + plainError, true],
+      ['no-usage queued with output: [] then error', sseEvent('response.queued', { response: { ...job, status: 'queued' } }) + plainError, false],
+      ['no-usage queued without output then error', sseEvent('response.queued', { response: { id: job.id, status: 'queued' } }) + plainError, false],
+      ['partial text then error', sseEvent('response.output_text.delta', { output_index: 0, delta: 'partial' }) + plainError, false],
+    ] as const) {
+      const { res, attempts, peers, routerResults, dispatches, health, trace } = await nativeResponsesStream(sse, stream, { t })
+      assert.deepEqual(attempts, [peers.cheap.peerId], label)
+      assert.equal(res.statusCode, 200, label)
+      assert.equal(res.body, sse, label)
+      if (expectUsage) assert.equal(res.headers['x-antseed-input-tokens'], '1000', label)
+      assert.deepEqual(routerResults, [false], label)
+      assert.deepEqual(dispatches.at(-1), { done: true, outcome: 'seller-interrupted', reason: 'stream-error' }, label)
+      assert.equal(health?.successes ?? 0, 0, label)
+      assert.equal(health?.failures ?? 0, 1, label)
+      assert.equal(trace?.answeringSeller('success'), null, label)
+    }
+
+    // A pinned seller with an existing cooldown stays cooling and records the failure once.
+    const usageError = sseEvent('response.queued', { response: { id: job.id, status: 'queued', usage } }) + plainError
+    const pinned = await nativeResponsesStream(usageError, stream, {
+      t,
+      beforeRequest: (proxy, cheap, now) => { seedCoolingPeer(proxy, cheap, now) },
+      headers: { 'x-antseed-pin-peer': makeModelSellers().cheap.peerId },
+    })
+    assert.deepEqual(pinned.attempts, [pinned.peers.cheap.peerId])
+    assert.equal(pinned.res.statusCode, 200)
+    assert.equal(pinned.res.body, usageError)
+    assert.equal(pinned.res.headers['x-antseed-input-tokens'], '1000')
+    assert.deepEqual(pinned.routerResults, [false])
+    assert.deepEqual(pinned.dispatches.at(-1), { done: true, outcome: 'seller-interrupted', reason: 'stream-error' })
+    assert.equal(pinned.health?.successes ?? 0, 0)
+    assert.equal(pinned.health?.failures ?? 0, 1)
+    assert.equal(isCoolingDown(pinned.peerHealth, pinned.now), true)
+    assert.equal(pinned.peerHealth?.failureStreak, 3)
   })
 
   test(`a native buffered Responses stream whose last event has no blank line still accepts or ends a job (stream: ${stream})`, async () => {

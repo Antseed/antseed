@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { completedStreamDispatch } from './dispatch-result.js'
+import { completedBufferedDispatch, completedStreamDispatch } from './dispatch-result.js'
 
 test('a stream dispatch is judged on the seller first, then on what the client got', () => {
   // The seller's verdict comes first, whatever either side's stream amounted to.
@@ -16,4 +16,12 @@ test('a stream dispatch is judged on the seller first, then on what the client g
   // A seller stream left unfinished by a client that went away: an adapter ended the client's, so the seller's counts too.
   assert.deepEqual(completedStreamDispatch('other', { seller: 'unfinished', client: 'answered' }), { done: true, outcome: 'incomplete-client-answer', reason: 'unfinished' })
   assert.deepEqual(completedStreamDispatch('other', { seller: 'answered', client: 'answered' }), { done: true, outcome: 'completed' })
+})
+
+test('a buffered dispatch follows accepted job, stream error, empty answer, and incomplete client precedence', () => {
+  assert.deepEqual(completedBufferedDispatch({ acceptedJob: true, streamError: true, recognizedEmptyAnswer: true, incompleteClientEmpty: true }), { done: true, outcome: 'accepted-job' })
+  assert.deepEqual(completedBufferedDispatch({ acceptedJob: false, streamError: true, recognizedEmptyAnswer: true, incompleteClientEmpty: true }), { done: true, outcome: 'seller-interrupted', reason: 'stream-error' })
+  assert.deepEqual(completedBufferedDispatch({ acceptedJob: false, streamError: false, recognizedEmptyAnswer: true, incompleteClientEmpty: true }), { done: true, outcome: 'empty' })
+  assert.deepEqual(completedBufferedDispatch({ acceptedJob: false, streamError: false, recognizedEmptyAnswer: false, incompleteClientEmpty: true }), { done: true, outcome: 'incomplete-client-answer', reason: 'empty' })
+  assert.deepEqual(completedBufferedDispatch({ acceptedJob: false, streamError: false, recognizedEmptyAnswer: false, incompleteClientEmpty: false }), { done: true, outcome: 'completed' })
 })

@@ -750,3 +750,61 @@ test('a whole JSON body of a pending Response is an accepted job only with an ID
   assert.notEqual(reply({ id: 'resp_job', object: 'response', status: 'in_progress', background: false, output: [] }).acceptedJob, true)
   assert.notEqual(reply({ id: 'resp_job', object: 'response', status: 'queued', error: { message: 'boom' }, output: [] }).acceptedJob, true)
 })
+
+test('standalone SSE data lines in one block track Responses job transitions without being fooled by multiline JSON', () => {
+  const dataLine = (payload: object) => `data: ${JSON.stringify(payload)}\n`
+  const queued = (extra: object = {}) => dataLine({ type: 'response.queued', response: { id: 'resp_job', object: 'response', status: 'queued', ...extra } })
+  const sparseInProgress = dataLine({ type: 'response.in_progress', response: { status: 'in_progress' } })
+  const created = dataLine({ type: 'response.created', response: { id: 'resp_job', status: 'in_progress' } })
+  const queuedNoId = dataLine({ type: 'response.queued', response: { status: 'queued' } })
+
+  for (const block of [
+    queued({ output: [] }) + sparseInProgress,
+    queued() + sparseInProgress,
+    created + queuedNoId,
+    `${queued()}data: [DONE]\n`,
+    queued({ output: [] }) + dataLine({ type: 'response.created', response: { id: 'resp_other', status: 'in_progress', background: true } }),
+  ]) {
+    for (const tail of ['\n', '']) {
+      for (const size of [undefined, 1]) {
+        const summary = summarize(block + tail, size)
+        assert.equal(summary.acceptedJob, true, `${block}${tail}`)
+        assert.equal(summary.isEmpty, false, `${block}${tail}`)
+        assert.equal(summary.hasError, false, `${block}${tail}`)
+      }
+    }
+  }
+
+  for (const [label, tailLine, expectError, expectEmpty] of [
+    ['completed', dataLine({ type: 'response.completed', response: { id: 'resp_job', status: 'completed', output: [] } }), false, true],
+    ['incomplete', dataLine({ type: 'response.incomplete', response: { id: 'resp_job', status: 'incomplete', output: [] } }), false, true],
+    ['failed', dataLine({ type: 'response.failed', response: { id: 'resp_job', status: 'failed', error: { message: 'boom' } } }), true, true],
+    ['cancelled', dataLine({ type: 'response.cancelled', response: { id: 'resp_job', status: 'cancelled' } }), false, true],
+    ['foreground replacement', dataLine({ type: 'response.created', response: { id: 'resp_other', status: 'in_progress' } }), false, true],
+    ['nested response error', dataLine({ type: 'response.in_progress', response: { id: 'resp_job', status: 'in_progress', error: { message: 'boom' } } }), true, true],
+  ] as const) {
+    for (const tail of ['\n', '']) {
+      const summary = summarize(queued({ output: [] }) + tailLine + tail)
+      assert.equal(summary.acceptedJob, undefined, label)
+      assert.equal(summary.hasError, expectError, label)
+      assert.equal(summary.isEmpty, expectEmpty, label)
+    }
+  }
+
+  // Valid multiline JSON containing a nested job-shaped object does not trigger standalone job tracking.
+  const nestedJob = `data: {\ndata: "nested":\n${queued()}data: }\n\n`
+  assert.equal(summarize(nestedJob).acceptedJob, undefined)
+  const nestedTerminal = `${queued()}\ndata: {\ndata: "nested":\n${dataLine({ type: 'response.completed', response: { id: 'resp_job', status: 'completed', output: [] } })}data: }\n\n`
+  assert.equal(summarize(nestedTerminal).acceptedJob, true)
+
+  // Broken pretty-printed fragments never turn nested objects into standalone job transitions,
+  // while a standalone nested response.error after a fragment still marks the stream as errored.
+  const brokenNestedJob = `data: {\ndata: "nested":\n${queued()}data: "cut\n\n`
+  assert.equal(summarize(brokenNestedJob).acceptedJob, undefined)
+  const queuedThenFragment = `${queued()}data: {\n${dataLine({ type: 'response.completed', response: { id: 'resp_job', status: 'completed', output: [] } })}data: }\n\n`
+  assert.equal(summarize(queuedThenFragment).acceptedJob, true)
+  const fragmentThenNestedError = `${queued()}data: broken\n${dataLine({ type: 'response.in_progress', response: { id: 'resp_job', status: 'in_progress', error: { message: 'boom' } } })}\n`
+  const erroredAfterFragment = summarize(fragmentThenNestedError)
+  assert.equal(erroredAfterFragment.hasError, true)
+  assert.equal(erroredAfterFragment.acceptedJob, undefined)
+})

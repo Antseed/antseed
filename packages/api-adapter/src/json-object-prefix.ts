@@ -61,20 +61,20 @@ function scanNumber(text: string, start: number): TokenScan {
 export function isTruncatedJsonObjectPrefix(args: unknown): boolean {
   if (typeof args !== 'string') return false;
   const stack: string[] = [];
-  let state: 'value' | 'key' | 'colon' | 'after' = 'value';
-  let opened = false;
+  let state: 'value' | 'first-value' | 'key' | 'first-key' | 'colon' | 'after' = 'value';
   // Every token cut by the end of input is a prefix: the root object is still open there.
   for (let i = 0; i < args.length; i++) {
     const c = args.charAt(i);
     if (c === ' ' || c === '\t' || c === '\n' || c === '\r') continue;
     if (!stack.length && (state !== 'value' || c !== '{')) return false;
     if (c === '}' || c === ']') {
-      if ((state !== 'after' && !opened) || stack.pop() !== (c === '}' ? '{' : '[')) return false;
+      const closable = state === 'after' || state === 'first-key' || state === 'first-value';
+      if (!closable || stack.pop() !== (c === '}' ? '{' : '[')) return false;
       state = 'after';
-      opened = false;
       continue;
     }
-    opened = false;
+    if (state === 'first-key') state = 'key';
+    else if (state === 'first-value') state = 'value';
     if (state === 'after' || state === 'colon') {
       if (c !== (state === 'after' ? ',' : ':')) return false;
       state = state === 'colon' || stack.at(-1) === '[' ? 'value' : 'key';
@@ -83,8 +83,7 @@ export function isTruncatedJsonObjectPrefix(args: unknown): boolean {
     if (state === 'key' && c !== '"') return false;
     if (c === '{' || c === '[') {
       stack.push(c);
-      state = c === '{' ? 'key' : 'value';
-      opened = true;
+      state = c === '{' ? 'first-key' : 'first-value';
       continue;
     }
     if (c === '"' || c === '-' || isDigit(args, i)) {

@@ -1010,10 +1010,10 @@ export function replaceSseDataLines(lines: readonly string[], serializedPayload:
   });
 }
 
-/** Parses a complete SSE buffer into its events; `remainder` is any unfinished trailing block (LF-joined, not resumable across chunk boundaries). */
+/** Parses a complete SSE buffer into its events (LF, CRLF, or CR line endings); `remainder` is any unfinished trailing block (LF-joined, not resumable across chunk boundaries). */
 export function parseSseBuffer(buffer: string): { events: ParsedSseEvent[]; remainder: string } {
   const scanner = new SseBlockScanner();
-  const events = scanner.push(buffer).flatMap((block) => parseSseBlock(block) ?? []);
+  const events = scanner.push(buffer.replace(/\r\n?/g, '\n')).flatMap((block) => parseSseBlock(block) ?? []);
   return { events, remainder: scanner.flush() ?? '' };
 }
 
@@ -1029,16 +1029,16 @@ export function encodeSseEvents(events: Array<{ event?: string; data: unknown | 
   return encoder.encode(chunks.join(''));
 }
 
-/** The message of an error body in any of the standards, or a generic one. */
-export function extractErrorMessage(parsed: Record<string, unknown>): string {
+/** The message of an error body in any of the standards, or `fallback` (`Upstream error`). */
+export function extractErrorMessage(parsed: Record<string, unknown>, fallback = 'Upstream error'): string {
   const error = parsed.error;
   if (error && typeof error === 'object' && !Array.isArray(error)) {
     const message = (error as Record<string, unknown>).message;
-    if (typeof message === 'string' && message.length > 0) return message;
+    if (isNonEmptyString(message)) return message;
   }
-  if (typeof parsed.message === 'string' && parsed.message.length > 0) return parsed.message;
-  if (typeof error === 'string' && error.length > 0) return error;
-  return 'Upstream error';
+  if (isNonEmptyString(parsed.message)) return parsed.message;
+  if (isNonEmptyString(error)) return error;
+  return fallback;
 }
 
 /**

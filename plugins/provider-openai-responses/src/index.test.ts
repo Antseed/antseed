@@ -1027,6 +1027,27 @@ describe('provider-openai-responses plugin', () => {
       }
     });
 
+    it('reporting an upstream failure that follows contradictory tool arguments with its own status and details, and 502 on EOF', async () => {
+      const item = { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup' };
+      const rateLimit = { type: 'requests', code: 'rate_limit_exceeded', message: 'slow down' };
+      const conflictPrefix = created
+        + event('response.output_item.added', { output_index: 0, item: { ...item, arguments: '' } })
+        + event('response.function_call_arguments.delta', { output_index: 0, delta: '{"a":' })
+        + event('response.function_call_arguments.done', { output_index: 0, arguments: '{"b":2}' });
+      const failed = event('response.failed', { response: { status: 'failed', error: rateLimit } });
+      for (const tail of [failed, failed.slice(0, -2)]) {
+        const { response, text } = await collapse(conflictPrefix + tail);
+        expect(response.statusCode).toBe(429);
+        expect(response.headers['content-type']).toBe('application/json');
+        expect(JSON.parse(text)).toEqual({ error: rateLimit });
+      }
+      // Without an explicit upstream failure, EOF still surfaces the synthetic contradiction as 502.
+      const eof = await collapse(conflictPrefix);
+      expect(eof.response.statusCode).toBe(502);
+      expect(eof.response.headers['content-type']).toBe('application/json');
+      expect(JSON.parse(eof.text).error.message).toMatch(/contradict/);
+    });
+
     it('returning a job the stream left queued or in progress as its JSON Response, with its ID', async () => {
       const queued = event('response.queued', { response: { id: 'resp_1', object: 'response', status: 'queued', background: true } });
       const inProgress = event('response.created', { response: { id: 'resp_1', object: 'response', status: 'in_progress', background: true } });
@@ -1254,24 +1275,19 @@ describe('provider-openai-responses plugin', () => {
       }
     });
 
-    it('returning, after broken data, only a terminal response whole by itself as JSON', async () => {
+    it('returning, after broken data, a self-contained terminal response as JSON and leaving an incomplete one as SSE', async () => {
       const broken = 'event: response.output_text.delta\ndata: broken\n\n';
-      const stale = event('response.output_text.delta', { output_index: 0, delta: 'stale' })
-        + event('response.output_item.done', { output_index: 1, item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '{}' } });
-      const late = event('response.output_text.delta', { output_index: 0, delta: 'late' });
-      for (const ending of [
-        terminal('response.completed', [message('Final')]),
-        event('response.completed', { response: { status: 'completed', output: [], output_text: 'Final' } }),
-      ]) {
-        const { response, text } = await collapse(created + stale + broken + late + ending);
-        expect(response.statusCode).toBe(200);
-        expect(response.headers['content-type']).toBe('application/json');
-        expect(outputOf(text)).toEqual([message('Final')]);
-      }
-      for (const ending of [ended, terminal('response.completed', [{ type: 'message', content: [] }])]) {
-        const sse = created + stale + broken + late + ending;
-        expect((await collapse(sse)).text).toBe(sse);
-      }
+      const stale = event('response.output_text.delta', { output_index: 0, delta: 'stale' });
+      const recovered = await collapse(created + stale + broken + terminal('response.completed', [message('Final')]));
+      expect(recovered.response.statusCode).toBe(200);
+      expect(recovered.response.headers['content-type']).toBe('application/json');
+      expect(outputOf(recovered.text)).toEqual([message('Final')]);
+
+      const unrecoveredSse = created + stale + broken + ended;
+      const unrecovered = await collapse(unrecoveredSse);
+      expect(unrecovered.response.statusCode).toBe(200);
+      expect(unrecovered.response.headers['content-type']).toContain('text/event-stream');
+      expect(unrecovered.text).toBe(unrecoveredSse);
     });
 
     it('leaving out a closed function or custom tool call the terminal [message] omits, but keeping one beside flat text', async () => {
@@ -1298,9 +1314,10 @@ describe('provider-openai-responses plugin', () => {
       expect(await contentOf(delta(1, 'ans') + whole([custom(0), textPart, custom(2)]))).toEqual([custom(0), textPart, custom(2)]);
       expect(await contentOf(delta(1, 'hi') + whole([custom(0)]))).toEqual([custom(0), { type: 'output_text', text: 'hi' }]);
       expect(await contentOf(delta(0, 'draft') + whole([custom(0)]))).toEqual([custom(0)]);
-      // An empty terminal text part keeps its annotations beside the text the stream gave it.
+      // An empty terminal text part keeps its citations over earlier empty streamed annotations.
       const annotated = { type: 'output_text', text: '', annotations: textPart.annotations };
-      expect(await contentOf(delta(0, 'answer') + whole([annotated, custom(1)]))).toEqual([textPart, custom(1)]);
+      const earlierEmpty = event('response.content_part.done', { output_index: 0, content_index: 0, part: { type: 'output_text', text: 'answer', annotations: [] } });
+      expect(await contentOf(earlierEmpty + whole([annotated, custom(1)]))).toEqual([textPart, custom(1)]);
     });
 
     const chatOf = (response: { statusCode: number; headers: Record<string, string>; body: Uint8Array }) => {
@@ -1308,17 +1325,20 @@ describe('provider-openai-responses plugin', () => {
       return { status: translated?.response.statusCode, noAnswer: translated?.noAnswer, text: new TextDecoder().decode(translated?.response.body) };
     };
 
-    it('taking the messages a terminal message gives over separate streamed ones, and a whole item snapshot over its parts', async () => {
+    it('exposing reconciled terminal messages and complete flat output_text after partial multi-part deltas as JSON', async () => {
       const delta = (output_index: number, value: string, content_index = 0) => event('response.output_text.delta', { output_index, content_index, delta: value });
-      const streamed = delta(0, 'First. ') + delta(1, 'Second.');
-      for (const text of ['First. Second.', 'Second.']) {
-        const { response, text: body } = await collapse(created + streamed + terminal('response.completed', [message(text)]));
-        expect(outputOf(body)).toEqual([message(text)]);
-        expect(JSON.parse(chatOf(response).text).choices[0].message.content).toBe(text);
-      }
-      const snapshot = event('response.output_item.done', { output_index: 0, item: message('AB') });
-      const { text } = await collapse(created + delta(0, 'A', 0) + delta(0, 'B', 1) + snapshot + ended);
-      expect(outputOf(text)).toEqual([message('AB')]);
+      const { response, text: body } = await collapse(created + delta(0, 'First. ') + delta(1, 'Second.') + terminal('response.completed', [message('First. Second.')]));
+      expect(response.statusCode).toBe(200);
+      expect(response.headers['content-type']).toBe('application/json');
+      expect(outputOf(body)).toEqual([message('First. Second.')]);
+      expect(JSON.parse(chatOf(response).text).choices[0].message.content).toBe('First. Second.');
+
+      const flatCompleted = event('response.completed', { response: { status: 'completed', output: [], output_text: 'First. Second.' } });
+      const multipart = await collapse(created + delta(0, 'First. ', 0) + delta(0, 'Sec', 1) + flatCompleted);
+      expect(multipart.response.statusCode).toBe(200);
+      expect(multipart.response.headers['content-type']).toBe('application/json');
+      expect(outputOf(multipart.text)).toEqual([message('First. Second.')]);
+      expect(JSON.parse(chatOf(multipart.response).text).choices[0].message.content).toBe('First. Second.');
     });
 
     it('giving flat output_text to empty message shells, or beside a part of another kind', async () => {

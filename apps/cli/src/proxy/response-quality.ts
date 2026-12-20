@@ -297,7 +297,7 @@ function finishReasonOfEvent(event: Json): FinishReason | null {
   return null
 }
 
-function isSseContentType(contentType: string | undefined): boolean {
+export function isSseContentType(contentType: string | undefined): boolean {
   return (contentType ?? '').toLowerCase().includes('text/event-stream')
 }
 
@@ -394,6 +394,39 @@ class BoundedText {
   }
 }
 
+/** Responses background-job state tracked across stream events. */
+type JobState = {
+  /** The ID of the response the stream's opening events named. */
+  responseId: string | null
+  /** A Responses background job with an ID the upstream accepted, and no terminal event followed: not an empty answer. */
+  acceptedJob: boolean
+}
+
+/** True when an event or its nested response reports an error, even as plain text. */
+function hasEventError(event: Json): boolean {
+  return Boolean(event['error']) || Boolean(asObject(event['response'])?.['error'])
+}
+
+/** Updates Responses job state for one parsed event. */
+function advanceJobState(job: JobState, content: AnswerContent, event: Json): void {
+  const type = event['type']
+  if (isResponsesJobSnapshotEvent(type)) {
+    const response = asObject(event['response']) ?? {}
+    const id = response['id']
+    // Another response's events end the job an earlier one accepted.
+    if (typeof id === 'string' && hasText(id) && id !== job.responseId) {
+      job.responseId = id
+      job.acceptedJob = false
+    }
+    if (job.responseId !== null && isPendingResponsesJob(type, response)) {
+      job.acceptedJob = true
+      // A pending response may leave out its output: without an answer, it is still a Responses stream.
+      content.recognised = true
+    }
+  }
+  if (isResponsesTerminalEvent(type)) job.acceptedJob = false
+}
+
 /**
  * What the `data:` lines of one event amount to, each read on its own as one
  * JSON object: some sellers send one object per line with no blank line
@@ -415,6 +448,10 @@ type LineReading = {
   unread: boolean
   content: AnswerContent
   finishReason: FinishReason | null
+  /** Speculative job transitions if these lines stand alone; committed only on standalone fallback. */
+  job: JobState
+  /** Set once a non-JSON fragment or unread line appears so nested JSON inside broken multiline payloads never mutates `job`. */
+  jobBlocked: boolean
 }
 
 /**
@@ -442,10 +479,7 @@ export class SseStreamTracker {
   private hasError = false
   private finishReason: FinishReason | null = null
   private sawResponsesToolCall = false
-  /** A Responses background job with an ID the upstream accepted, and no terminal event followed: not an empty answer. */
-  private acceptedJob = false
-  /** The ID of the response the stream's opening events named. */
-  private responseId: string | null = null
+  private job: JobState = { responseId: null, acceptedJob: false }
   private lineState: 'start' | 'event' | 'data' | 'ignore' = 'start'
   private fieldName = ''
   private expectOptionalSpace = false
@@ -488,7 +522,7 @@ export class SseStreamTracker {
     const all = new AnswerContent()
     all.merge(this.content)
     all.merge(this.loose)
-    const acceptedJob = this.acceptedJob && !this.hasError
+    const acceptedJob = this.job.acceptedJob && !this.hasError
     return (this.summary = {
       hasError: this.hasError,
       streamState: this.streamState(),
@@ -568,6 +602,8 @@ export class SseStreamTracker {
           unread: false,
           content: new AnswerContent(),
           finishReason: null,
+          job: { ...this.job },
+          jobBlocked: false,
         }
         this.readFirstLine(this.data)
       }
@@ -623,10 +659,10 @@ export class SseStreamTracker {
   private consumePendingEvent(name: string, closed: boolean): void {
     const pending = this.readPendingData()
     // A terminal event with no readable data still ends any job an earlier event accepted.
-    if (pending?.kind !== 'json' && isResponsesTerminalEvent(typeFromEventName(name))) this.acceptedJob = false
+    if (pending?.kind !== 'json' && isResponsesTerminalEvent(typeFromEventName(name))) this.job.acceptedJob = false
     // Broken data of a whole Responses event leaves nothing after it readable in order, not even a job queued before it.
     if (closed && pending === null && this.data.text.trim() !== '' && !this.lines?.parsedAny
-      && (name === '' || name === 'message' || name.startsWith('response.'))) this.acceptedJob = false
+      && (name === '' || name === 'message' || name.startsWith('response.'))) this.job.acceptedJob = false
     if (pending?.kind === 'json') {
       if (isStreamError(pending.event)) this.hasError = true
       const event = typedEvent(pending.event, name)
@@ -652,6 +688,8 @@ export class SseStreamTracker {
       this.loose.merge(lines.content)
       if (lines.unread) this.loose.answered = true
       this.finishReason = lines.finishReason ?? this.finishReason
+      if (lines.parsedAny) this.job = lines.job
+      if (isResponsesTerminalEvent(typeFromEventName(name))) this.job.acceptedJob = false
       return
     }
     if (pending?.kind === 'overflow') {
@@ -691,6 +729,7 @@ export class SseStreamTracker {
     if (line.overflowed) {
       lines.firstLineStatus = 'overflowed'
       lines.unread = true
+      lines.jobBlocked = true
       return
     }
     lines.firstLineStatus = this.readLine(line, false) ? 'parsed' : 'other'
@@ -707,6 +746,7 @@ export class SseStreamTracker {
     if (!lines) return false
     if (line.overflowed) {
       lines.unread = true
+      lines.jobBlocked = true
       return false
     }
     const text = line.text.trim()
@@ -719,35 +759,21 @@ export class SseStreamTracker {
     const event = text.startsWith('{') ? parseJsonObject(text) : null
     if (!event) {
       if (trackNonJson) lines.hasNonJsonLine = true
+      lines.jobBlocked = true
       return false
     }
     lines.parsedAny = true
-    if (isStreamError(event)) lines.error = true
+    if (isStreamError(event) || hasEventError(event)) lines.error = true
     lines.content.feed(event)
+    if (!lines.jobBlocked) advanceJobState(lines.job, lines.content, event)
     lines.finishReason = finishReasonOfEvent(event) ?? lines.finishReason
     return true
   }
 
   /** The Responses job one parsed event accepts or ends. */
   private trackJob(event: Json): void {
-    const type = event['type']
-    if (isResponsesJobSnapshotEvent(type)) {
-      const response = asObject(event['response']) ?? {}
-      const id = response['id']
-      // Another response's events end the job an earlier one accepted.
-      if (typeof id === 'string' && hasText(id) && id !== this.responseId) {
-        this.responseId = id
-        this.acceptedJob = false
-      }
-      if (this.responseId !== null && isPendingResponsesJob(type, response)) {
-        this.acceptedJob = true
-        // A pending response may leave out its output: without an answer, it is still a Responses stream.
-        this.content.recognised = true
-      }
-    }
-    if (isResponsesTerminalEvent(type)) this.acceptedJob = false
-    // An error the event or its response carries, even as plain text, fails the stream and so ends any job it accepted.
-    if (Boolean(event['error']) || Boolean(asObject(event['response'])?.['error'])) this.hasError = true
+    advanceJobState(this.job, this.content, event)
+    if (hasEventError(event)) this.hasError = true
   }
 
   /** One complete parsed event of the stream, typed (`typedEvent`). */
@@ -821,7 +847,7 @@ export class SseStreamTracker {
   /** The stream's own end signal: it ends any job an earlier event accepted. `[DONE]` alone does not. */
   private end(): void {
     this.ended = true
-    this.acceptedJob = false
+    this.job.acceptedJob = false
   }
 }
 
@@ -839,8 +865,10 @@ export function summarizeStreamBody(contentType: string | undefined, body: Uint8
   return tracker.finish()
 }
 
-/** Whether an answer is empty (`SseStreamSummary.isEmpty`), whether it positively answered, and why it ended. */
-type AnswerReading = Pick<SseStreamSummary, 'isEmpty' | 'hasAnswer' | 'finishReason' | 'acceptedJob'>
+/** Whether an answer is empty (`SseStreamSummary.isEmpty`), whether it positively answered, whether an SSE stream reported an error, and why it ended. */
+type AnswerReading = Pick<SseStreamSummary, 'isEmpty' | 'hasAnswer' | 'finishReason' | 'acceptedJob'> & {
+  readonly hasError?: boolean
+}
 
 /** One whole JSON body. One that is not a JSON object, or is longer than is read, counts as an answer that does not say why it ended. */
 function readJsonBody(body: Uint8Array): AnswerReading {
