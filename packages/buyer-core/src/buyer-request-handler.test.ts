@@ -1433,4 +1433,109 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
     expect(failText).toContain('event: error');
     expect(failText).toContain('local stream buffer limit');
   });
+
+  it('verifies ResponseAuth against opening bytes plus chunks on unsealed live streams while preserving callback/return split', async () => {
+    const sellerWallet = new Wallet(`0x${'44'.repeat(32)}`);
+    const sellerPeerId = toPeerId(sellerWallet.address.slice(2).toLowerCase());
+    const buyerPeerId = toPeerId('4'.repeat(40));
+    const peer: BuyerPeerView = {
+      peerId: sellerPeerId,
+      providers: ['openai'],
+      providerPricing: { openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+      capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
+    };
+    const req = chatRequest('live-opening-body-response-auth');
+    const headers = { 'content-type': 'text/event-stream' };
+    const openingBytes = encoder.encode('data: {"choices":[{"delta":{"content":"hello "}}]}\n\n');
+    const chunk1 = encoder.encode('data: {"choices":[{"delta":{"content":"world"}}]}\n\n');
+    const chunk2 = encoder.encode('data: [DONE]\n\n');
+    const fullBody = Buffer.concat([openingBytes, chunk1, chunk2]);
+    const chunkOnlyBody = Buffer.concat([chunk1, chunk2]);
+
+    const receipt = createResponseAuthPayload({
+      request: { ...req, headers: { ...req.headers, 'x-antseed-provider': 'openai' } },
+      response: { requestId: req.requestId, statusCode: 200, headers, body: fullBody },
+      buyerPeerId,
+      sellerPeerId,
+      advertisedService: 'k3',
+      provider: 'openai',
+      responseStartedAt: 1,
+      responseCompletedAt: 2,
+    }, sellerWallet);
+
+    const inserted: StoredResponseAuth[] = [];
+    const startedBodies: Uint8Array[] = [];
+    const forwardedChunks: Uint8Array[] = [];
+    const { handler, waitUntilRegistered, emitStart, emitChunk } = makeStreamingHarness({
+      verificationStorage: { insertResponseAuth: (record) => { inserted.push(record); } },
+      waitForResponseAuth: vi.fn(async () => ({ ...receipt, receivedAt: 0, verified: false, verificationError: null })),
+    });
+
+    const pending = handler.sendRequest(peer, req, {
+      onResponseStart: (start) => { startedBodies.push(start.body); },
+      onResponseChunk: (chunk) => { forwardedChunks.push(chunk.data); },
+    });
+    await waitUntilRegistered();
+
+    emitStart(req.requestId, 200, headers, openingBytes);
+    await emitChunk({ requestId: req.requestId, data: chunk1, done: false });
+    await emitChunk({ requestId: req.requestId, data: chunk2, done: true });
+
+    const res = await pending;
+    expect(startedBodies).toEqual([openingBytes]);
+    expect(Buffer.concat(forwardedChunks)).toEqual(chunkOnlyBody);
+    expect(Buffer.from(res.body)).toEqual(chunkOnlyBody);
+    await vi.waitFor(() => expect(inserted).toHaveLength(1));
+    expect(inserted[0]!.verified).toBe(true);
+    expect(inserted[0]!.verificationError).toBeNull();
+  });
+
+  it('verifies ResponseAuth against opening bytes when an unsealed live stream finishes with an empty final chunk', async () => {
+    const sellerWallet = new Wallet(`0x${'55'.repeat(32)}`);
+    const sellerPeerId = toPeerId(sellerWallet.address.slice(2).toLowerCase());
+    const buyerPeerId = toPeerId('4'.repeat(40));
+    const peer: BuyerPeerView = {
+      peerId: sellerPeerId,
+      providers: ['openai'],
+      providerPricing: { openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+      capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
+    };
+    const req = chatRequest('live-start-only-response-auth');
+    const headers = { 'content-type': 'text/event-stream' };
+    const openingBytes = encoder.encode('data: {"choices":[{"delta":{"content":"only-opening"}}]}\n\ndata: [DONE]\n\n');
+
+    const receipt = createResponseAuthPayload({
+      request: { ...req, headers: { ...req.headers, 'x-antseed-provider': 'openai' } },
+      response: { requestId: req.requestId, statusCode: 200, headers, body: openingBytes },
+      buyerPeerId,
+      sellerPeerId,
+      advertisedService: 'k3',
+      provider: 'openai',
+      responseStartedAt: 1,
+      responseCompletedAt: 2,
+    }, sellerWallet);
+
+    const inserted: StoredResponseAuth[] = [];
+    const startedBodies: Uint8Array[] = [];
+    const { handler, waitUntilRegistered, emitStart, emitChunk } = makeStreamingHarness({
+      verificationStorage: { insertResponseAuth: (record) => { inserted.push(record); } },
+      waitForResponseAuth: vi.fn(async () => ({ ...receipt, receivedAt: 0, verified: false, verificationError: null })),
+    });
+
+    const pending = handler.sendRequest(peer, req, {
+      onResponseStart: (start) => { startedBodies.push(start.body); },
+      onResponseChunk: () => {},
+    });
+    await waitUntilRegistered();
+
+    emitStart(req.requestId, 200, headers, openingBytes);
+    await emitChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+
+    const res = await pending;
+    expect(startedBodies).toEqual([openingBytes]);
+    expect(res.body.length).toBe(0);
+    await vi.waitFor(() => expect(inserted).toHaveLength(1));
+    expect(inserted[0]!.verified).toBe(true);
+    expect(inserted[0]!.verificationError).toBeNull();
+  });
 });

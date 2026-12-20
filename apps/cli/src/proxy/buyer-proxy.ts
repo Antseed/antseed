@@ -3,6 +3,12 @@ import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http'
+import {
+  STREAM_ERROR_CODE_TRAILER,
+  STREAM_ERROR_MESSAGE_TRAILER,
+  STREAM_ERROR_TRAILER_HEADER,
+  sanitizeStreamErrorTrailerValue,
+} from '../http/stream-interruption.js'
 import { BUYER_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { randomUUID } from 'node:crypto'
 import { buildRoutingServices, findPinnedRoutingService, routingServiceFreeStatus } from './routing-services.js'
@@ -911,8 +917,21 @@ type PeerDispatchResult =
 
 export type DispatchFailure = Extract<PeerDispatchResult, { done: false }>
 
-function dispatchFailure(statusCode: number, responseHeaders: Record<string, string>, body: string | Uint8Array): DispatchFailure {
-  return { done: false, statusCode, responseHeaders, responseBody: typeof body === 'string' ? Buffer.from(body) : Buffer.from(body), errorMessage: null }
+function dispatchFailure(
+  statusCode: number,
+  responseHeaders: Record<string, string>,
+  body: string | Uint8Array,
+  extras?: { errorMessage?: string | null; timedOut?: boolean; buyerFault?: boolean },
+): DispatchFailure {
+  return {
+    done: false,
+    statusCode,
+    responseHeaders,
+    responseBody: typeof body === 'string' ? Buffer.from(body) : Buffer.from(body),
+    errorMessage: extras?.errorMessage ?? null,
+    ...(extras?.timedOut !== undefined ? { timedOut: extras.timedOut } : {}),
+    ...(extras?.buyerFault !== undefined ? { buyerFault: extras.buyerFault } : {}),
+  }
 }
 
 function writeDispatchFailure(res: ServerResponse, result: DispatchFailure): void {
@@ -6448,6 +6467,7 @@ export class BuyerProxy {
     }
     let streamedStatusCode = 0
     let streamStarted = false
+    let advertisedStreamErrorTrailer = false
     // What the client got, read to tell whether it got a whole answer: only
     // when the adapter rewrites the stream, otherwise it is the seller's own.
     let clientTracker = null as SseStreamTracker | null
@@ -6501,6 +6521,21 @@ export class BuyerProxy {
             // detect end-of-stream properly.
             streamingHeaders['content-type'] = streamContentType(streamingHeaders['content-type'])
             if (streamResponseAdapter) {
+              if (
+                adaptedStartResponse.statusCode >= 200
+                && adaptedStartResponse.statusCode !== 204
+                && adaptedStartResponse.statusCode !== 304
+                && res.useChunkedEncodingByDefault !== false
+              ) {
+                for (const key of Object.keys(streamingHeaders)) {
+                  const lower = key.toLowerCase()
+                  if (lower === 'content-length' || lower === 'transfer-encoding' || lower === 'trailer') {
+                    delete streamingHeaders[key]
+                  }
+                }
+                streamingHeaders['trailer'] = STREAM_ERROR_TRAILER_HEADER
+                advertisedStreamErrorTrailer = true
+              }
               clientTracker = new SseStreamTracker(streamingHeaders['content-type'])
               traceFor(res)?.noteFirstByte(at)
               res.writeHead(adaptedStartResponse.statusCode, streamingHeaders)
@@ -6784,22 +6819,37 @@ export class BuyerProxy {
       const hadSentHeaders = res.headersSent
       if (hadSentHeaders) {
         // Headers already sent (streaming), can't retry
-        if (!res.writableEnded) {
-          const hitBufferLimit = faultCode === 'buyer-stream-limit'
-          // No final chunk came, so a translated stream has not ended in the client's protocol yet.
-          // A local buffer-limit trip reports that failure explicitly; other faults end as cut off unless already finished.
-          const ending = hitBufferLimit
+        const hitBufferLimit = faultCode === 'buyer-stream-limit'
+        // No final chunk came, so a translated stream has not ended in the client's protocol yet.
+        // A local buffer-limit trip reports that failure explicitly; other faults end as cut off unless already finished.
+        const ending = !res.writableEnded
+          ? (hitBufferLimit
             ? (streamResponseAdapter?.failStream(
               requestForPeer.requestId,
               'Response exceeded local stream buffer limit',
               'buyer_stream_limit',
             ) ?? [])
-            : (streamResponseAdapter?.adaptChunk({ requestId: requestForPeer.requestId, data: new Uint8Array(0), done: true }) ?? [])
-          // Mark buyer-local interruptions before ending/destroying so the ServerResponse 'close'
-          // handler records local_error instead of racing ahead as a clean 200 success or client cancel.
-          if (fault === 'buyer') {
+            : (streamResponseAdapter?.adaptChunk({ requestId: requestForPeer.requestId, data: new Uint8Array(0), done: true }) ?? []))
+          : []
+        // A transport fault after the adapter already delivered a terminal answer (`completed`,
+        // `incomplete`, or `no_answer`) did not interrupt what the client received: skip
+        // transport-failure bookkeeping and judge the outcome the adapter delivered. Usage and
+        // speed telemetry are omitted for this narrow post-terminal reset (billing still reads
+        // the seller's raw stream in the node).
+        const adapterOutcome = fault !== 'buyer' && streamedStatusCode > 0 && streamedStatusCode < 300
+          ? (streamResponseAdapter?.outcome() ?? null)
+          : null
+        const alreadyFinishedAnswer = adapterOutcome === 'completed'
+          || adapterOutcome === 'incomplete'
+          || adapterOutcome === 'no_answer'
+        if (!res.writableEnded) {
+          // Mark interruptions before ending/destroying so the ServerResponse 'close' handler
+          // cannot race ahead as a clean 200 success or client cancel.
+          if (!alreadyFinishedAnswer) {
             const trace = traceFor(res)
-            if (trace && trace.interrupted === null) trace.interrupted = 'buyer'
+            if (trace && trace.interrupted === null) {
+              trace.interrupted = fault === 'buyer' ? 'buyer' : 'seller'
+            }
           }
           if (hitBufferLimit && !ending.some((chunk) => chunk.data.length > 0)) {
             // Native streams (and adapters that already closed) have no in-band failure signal
@@ -6810,17 +6860,27 @@ export class BuyerProxy {
             for (const chunk of ending) {
               writeToClient(chunk.data)
             }
+            if (!alreadyFinishedAnswer && advertisedStreamErrorTrailer && res.chunkedEncoding !== false && typeof res.addTrailers === 'function') {
+              const trailerCode = hitBufferLimit
+                ? 'buyer_stream_limit'
+                : (fault === 'buyer'
+                  ? (faultCode ? faultCode.replace(/-/g, '_') : 'buyer_stream_error')
+                  : 'upstream_stream_interrupted')
+              const trailerMessage = hitBufferLimit
+                ? 'Response exceeded local stream buffer limit'
+                : message
+              try {
+                res.addTrailers({
+                  [STREAM_ERROR_CODE_TRAILER]: sanitizeStreamErrorTrailerValue(trailerCode, 'upstream_stream_interrupted'),
+                  [STREAM_ERROR_MESSAGE_TRAILER]: sanitizeStreamErrorTrailerValue(trailerMessage, 'Upstream stream failed'),
+                })
+              } catch {
+                // Best-effort: only chunked HTTP/1.1 transports support trailing headers.
+              }
+            }
             res.end()
           }
         }
-        // A transport fault after the adapter already delivered a terminal answer (`completed`,
-        // `incomplete`, or `no_answer`) did not interrupt what the client received: skip
-        // transport-failure bookkeeping and judge the outcome the adapter delivered. Usage and
-        // speed telemetry are omitted for this narrow post-terminal reset (billing still reads
-        // the seller's raw stream in the node).
-        const adapterOutcome = fault !== 'buyer' && streamedStatusCode > 0 && streamedStatusCode < 300
-          ? (streamResponseAdapter?.outcome() ?? null)
-          : null
         if (adapterOutcome === 'completed' || adapterOutcome === 'incomplete') {
           const clientSummary = clientTracker?.finish() ?? null
           return completedStreamDispatch(
@@ -6851,48 +6911,36 @@ export class BuyerProxy {
           : { done: true, outcome: 'seller-interrupted', reason: 'stream-error' }
       }
 
-      const failureResult: DispatchFailure = fault === 'buyer'
-        ? (() => {
-            const buyerResponse = adaptBuyerFaultErrorResponse({
-              requestId: requestForPeer.requestId,
-              statusCode: buyerFaultStatusCode(faultCode),
-              headers: {
-                'content-type': 'application/json',
-                [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer',
+      const failureResponse = fault === 'buyer'
+        ? adaptBuyerFaultErrorResponse({
+            requestId: requestForPeer.requestId,
+            statusCode: buyerFaultStatusCode(faultCode),
+            headers: {
+              'content-type': 'application/json',
+              [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer',
+            },
+            body: Buffer.from(JSON.stringify({
+              error: {
+                type: 'buyer_request_failed',
+                code: faultCode ?? 'buyer_request_failed',
+                message,
               },
-              body: Buffer.from(JSON.stringify({
-                error: {
-                  type: 'buyer_request_failed',
-                  code: faultCode ?? 'buyer_request_failed',
-                  message,
-                },
-              })),
-            }, requestProtocol)
-            return {
-              done: false,
-              statusCode: buyerResponse.statusCode,
-              responseBody: Buffer.from(buyerResponse.body),
-              responseHeaders: buyerResponse.headers,
-              errorMessage: message,
-              buyerFault: true,
-            }
-          })()
-        : (() => {
-            const peerResponse = adaptPeerResponse({
-              requestId: requestForPeer.requestId,
-              statusCode: 502,
-              headers: { 'content-type': 'text/plain' },
-              body: Buffer.from(message),
-            })
-            return {
-              done: false,
-              statusCode: peerResponse.statusCode,
-              responseBody: Buffer.from(peerResponse.body),
-              responseHeaders: peerResponse.headers,
-              errorMessage: message,
-              timedOut,
-            }
-          })()
+            })),
+          }, requestProtocol)
+        : adaptPeerResponse({
+            requestId: requestForPeer.requestId,
+            statusCode: 502,
+            headers: { 'content-type': 'text/plain' },
+            body: Buffer.from(message),
+          })
+      const failureResult = dispatchFailure(
+        failureResponse.statusCode,
+        failureResponse.headers,
+        failureResponse.body,
+        fault === 'buyer'
+          ? { errorMessage: message, buyerFault: true }
+          : { errorMessage: message, timedOut },
+      )
 
       // Once the seller started streaming, never fall back to another seller even if native
       // HTTP headers were still staged waiting for the first payload byte.

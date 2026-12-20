@@ -19,6 +19,7 @@ import {
 import { CAManager } from './ca-manager.js'
 import { CertCache } from './cert-cache.js'
 import type { SystemProxyForwardRule } from './types.js'
+import { collectStreamingHttpOutcome, type StreamingHttpOutcome } from '../proxy/proxy-test-support.js'
 
 const CONVERSATION_FORWARD_RULE: SystemProxyForwardRule = {
   source: 'conversation',
@@ -1236,22 +1237,9 @@ function httpsStreamRequest(opts: {
   body: Buffer
   onData?: (chunk: string) => void
   timeoutMs?: number
-}): Promise<{ statusCode: number; body: string; endedCleanly: boolean; complete: boolean; failed: boolean; timedOut: boolean }> {
-  return new Promise((resolve) => {
-    let settled = false
-    let statusCode = 0
-    let body = ''
-    let endedCleanly = false
-    let complete = false
-    let failed = false
-    let timedOut = false
-    const finish = () => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      resolve({ statusCode, body, endedCleanly, complete, failed, timedOut })
-    }
-    const req = https.request(
+}): Promise<StreamingHttpOutcome> {
+  return collectStreamingHttpOutcome(
+    (onResponse) => https.request(
       {
         host: '127.0.0.1',
         port: opts.port,
@@ -1267,44 +1255,14 @@ function httpsStreamRequest(opts: {
           'content-length': String(opts.body.length),
         },
       },
-      (res) => {
-        statusCode = res.statusCode ?? 0
-        res.setEncoding('utf8')
-        res.on('data', (chunk: string) => {
-          body += chunk
-          opts.onData?.(chunk)
-        })
-        res.on('end', () => {
-          endedCleanly = true
-          complete = res.complete
-          finish()
-        })
-        res.on('aborted', () => {
-          failed = true
-          complete = res.complete
-        })
-        res.on('error', () => {
-          failed = true
-          complete = res.complete
-          finish()
-        })
-        res.on('close', () => {
-          complete = res.complete
-          finish()
-        })
-      },
-    )
-    req.on('error', () => {
-      failed = true
-      finish()
-    })
-    const timer = setTimeout(() => {
-      timedOut = true
-      req.destroy()
-      finish()
-    }, opts.timeoutMs ?? 2_000)
-    req.end(opts.body)
-  })
+      onResponse,
+    ),
+    {
+      body: opts.body,
+      onData: opts.onData,
+      timeoutMs: opts.timeoutMs ?? 2_000,
+    },
+  )
 }
 
 test('Proxy: aborts the intercepted client transfer when the buyer proxy destroys a native SSE stream mid-response', { timeout: 15_000 }, async () => {
@@ -1383,6 +1341,112 @@ test('Proxy: aborts the intercepted client transfer when the buyer proxy destroy
       assert.equal(outcome.endedCleanly, false, 'intercepted Responses client must not observe a clean EOF')
       assert.equal(outcome.complete, false)
       assert.equal(outcome.failed, true)
+    } finally {
+      await proxy.stop()
+      await buyer.close()
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('ConversationSseAdapter: emits error event and suppresses finished_successfully on translated Chat Completions error frames', () => {
+  const ctx = {
+    conversationId: 'conv-err-1',
+    parentMessageId: 'parent-1',
+    userMessageId: 'user-1',
+    assistantMessageId: 'assistant-1',
+  }
+
+  const adapter = new ConversationSseAdapter(ctx)
+  const deltaChunk = Buffer.from(
+    'data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"partial"},"finish_reason":null}]}\n\n',
+  )
+  const errorChunk = Buffer.from(
+    'data: {"error":{"message":"Response exceeded local stream buffer limit","type":"buyer_stream_limit"}}\n\n',
+  )
+  const output = [
+    ...adapter.feed(deltaChunk, false),
+    ...adapter.feed(errorChunk, false),
+    ...adapter.feed(Buffer.alloc(0), true),
+  ].map((chunk) => chunk.toString('utf8')).join('')
+
+  assert.match(output, /"parts":\["partial"\]/)
+  assert.match(output, /"error":"Response exceeded local stream buffer limit"/)
+  assert.equal(output.includes('"status":"finished_successfully"'), false, output)
+
+  const stringErrorAdapter = new ConversationSseAdapter(ctx)
+  const stringOut = [
+    ...stringErrorAdapter.feed(Buffer.from('data: {"error":"plain upstream failure"}\n\n'), false),
+    ...stringErrorAdapter.feed(Buffer.alloc(0), true),
+  ].map((chunk) => chunk.toString('utf8')).join('')
+  assert.match(stringOut, /"error":"plain upstream failure"/)
+  assert.equal(stringOut.includes('"status":"finished_successfully"'), false, stringOut)
+
+  const emptyErrorAdapter = new ConversationSseAdapter(ctx)
+  const emptyOut = [
+    ...emptyErrorAdapter.feed(Buffer.from('data: {"error":{"message":""}}\n\n'), false),
+    ...emptyErrorAdapter.feed(Buffer.alloc(0), true),
+  ].map((chunk) => chunk.toString('utf8')).join('')
+  assert.match(emptyOut, /"error":"Buyer proxy returned an error\."/)
+  assert.equal(emptyOut.includes('"status":"finished_successfully"'), false, emptyOut)
+
+  const eventErrorAdapter = new ConversationSseAdapter(ctx)
+  const eventErrorOut = [
+    ...eventErrorAdapter.feed(Buffer.from('event: error\ndata: Upstream stream failed\n\n'), false),
+    ...eventErrorAdapter.feed(Buffer.alloc(0), true),
+  ].map((chunk) => chunk.toString('utf8')).join('')
+  assert.match(eventErrorOut, /"error":"Upstream stream failed"/)
+  assert.equal(eventErrorOut.includes('"status":"finished_successfully"'), false, eventErrorOut)
+
+  const typedErrorAdapter = new ConversationSseAdapter(ctx)
+  const typedErrorOut = [
+    ...typedErrorAdapter.feed(Buffer.from('data: {"type":"error","message":"Typed upstream failure"}\n\n'), false),
+    ...typedErrorAdapter.feed(Buffer.alloc(0), true),
+  ].map((chunk) => chunk.toString('utf8')).join('')
+  assert.match(typedErrorOut, /"error":"Typed upstream failure"/)
+  assert.equal(typedErrorOut.includes('"status":"finished_successfully"'), false, typedErrorOut)
+
+  const emptyEventErrorAdapter = new ConversationSseAdapter(ctx)
+  const emptyEventErrorOut = [
+    ...emptyEventErrorAdapter.feed(Buffer.from('event: error\ndata:\n\n'), false),
+    ...emptyEventErrorAdapter.feed(Buffer.alloc(0), true),
+  ].map((chunk) => chunk.toString('utf8')).join('')
+  assert.match(emptyEventErrorOut, /"error":"Buyer proxy returned an error\."/)
+  assert.equal(emptyEventErrorOut.includes('"status":"finished_successfully"'), false, emptyEventErrorOut)
+})
+
+test('Proxy: surfaces translated Chat Completions buffer-limit error frames to conversation clients without finished_successfully', { timeout: 15_000 }, async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'antseed-proxy-test-'))
+  try {
+    const buyer = await startFakeBuyerProxy((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream', connection: 'close' })
+      res.write('data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"partial"},"finish_reason":null}]}\n\n')
+      res.write('data: {"error":{"message":"Response exceeded local stream buffer limit","type":"buyer_stream_limit"}}\n\n')
+      res.end()
+      return true
+    })
+    const { proxy, caKeys } = await makeProxy(tmpDir, buyer.port)
+    try {
+      const outcome = await httpsStreamRequest({
+        port: proxy.innerTlsPort,
+        servername: 'conversation.com',
+        caCert: caKeys.certPem,
+        path: '/profile-api/conversation',
+        body: Buffer.from(JSON.stringify({
+          model: 'model-default',
+          conversation_id: 'conv-limit-1',
+          parent_message_id: 'parent-1',
+          messages: [{ id: 'user-1', author: { role: 'user' }, content: { parts: ['hi'] } }],
+        })),
+      })
+
+      assert.equal(outcome.timedOut, false)
+      assert.equal(outcome.statusCode, 200)
+      assert.equal(outcome.endedCleanly, true)
+      assert.match(outcome.body, /"parts":\["partial"\]/)
+      assert.match(outcome.body, /"error":"Response exceeded local stream buffer limit"/)
+      assert.equal(outcome.body.includes('"status":"finished_successfully"'), false, outcome.body)
     } finally {
       await proxy.stop()
       await buyer.close()

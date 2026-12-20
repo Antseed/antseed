@@ -15,16 +15,11 @@ export type RequestFilter = RequestQuery
 
 const PAGE_SIZE = 50
 
-export function statusBadge(status: number | null, failed = false) {
+export function statusBadge(status: number | null) {
   if (status === null) return <Badge tone="info">In flight</Badge>
-  if (failed && status < 400) return <Badge tone="danger">{status} · Failed</Badge>
   if (status < 400) return <Badge tone="success">{status}</Badge>
   if (status < 500) return <Badge tone="warning">{status}</Badge>
   return <Badge tone="danger">{status}</Badge>
-}
-
-function isFailedEntry(entry: Pick<RequestLogEntry, 'status' | 'errorCode' | 'errorMessage'>): boolean {
-  return (entry.status !== null && entry.status >= 400) || Boolean(entry.errorCode || entry.errorMessage)
 }
 
 /**
@@ -136,7 +131,7 @@ function RequestDetailView({ entry }: { entry: RequestLogEntry }) {
         <Alert tone="danger" title={data.errorCode ?? 'Request failed'}>{data.errorMessage ?? 'No message was returned.'}</Alert>
       ) : null}
       <DetailList items={[
-        ['Status', statusBadge(data.status, Boolean(data.errorCode || data.errorMessage))],
+        ['Status', statusBadge(data.status)],
         ['Request', <Mono key="p">{data.method} {data.path}</Mono>],
         ['Model', <ModelName key="m" entry={data} />],
         ['Key', data.keyLabel],
@@ -190,11 +185,11 @@ export function RequestLog({ filter, showKey = true }: { filter: RequestFilter; 
             <span className="gc-ellipsis">
               {/* Requests without a model (the model list) show their endpoint, muted. */}
               {row.model ? <ModelName entry={row} /> : <span className="gc-muted">{row.method} {row.path}</span>}
-              {isFailedEntry(row) ? <span className="gc-narrow-only"> {statusBadge(row.status, Boolean(row.errorCode || row.errorMessage))}</span> : null}
+              {row.status !== null && row.status >= 400 ? <span className="gc-narrow-only"> {statusBadge(row.status)}</span> : null}
             </span>
           ) },
           { key: 'seller', header: 'Seller', render: (row) => row.sellerPeerId ? <SellerName peerId={row.sellerPeerId} /> : '—' },
-          { key: 'status', header: 'Status', secondary: true, render: (row) => <span title={row.errorMessage ?? undefined}>{statusBadge(row.status, Boolean(row.errorCode || row.errorMessage))}</span> },
+          { key: 'status', header: 'Status', secondary: true, render: (row) => <span title={row.errorMessage ?? undefined}>{statusBadge(row.status)}</span> },
           { key: 'firstToken', header: 'First token', align: 'right', secondary: true, optional: true, render: (row) => formatLatency(row.firstTokenMs) },
           { key: 'speed', header: 'Speed', align: 'right', secondary: true, optional: true, render: (row) => formatSpeed(row.tokensPerSecond) },
           { key: 'tokens', header: 'Tokens', align: 'right', secondary: true, render: (row) => `${formatNumber(row.inputTokens)} → ${formatNumber(row.outputTokens)}` },

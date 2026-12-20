@@ -1,5 +1,5 @@
 /** Test-only: a request and a response to hand the buyer proxy's handler, without a socket. */
-import { request as httpRequest } from 'node:http'
+import { request as httpRequest, type ClientRequest, type IncomingMessage } from 'node:http'
 import { Readable } from 'node:stream'
 import type { AntseedNode } from '@antseed/node'
 import type { BuyerProxy } from './buyer-proxy.js'
@@ -52,6 +52,7 @@ export function makeProxyRequest(options: {
 export function makeProxyResponse(): {
   statusCode: number
   headers: Record<string, string>
+  trailers: Record<string, string>
   body: string
   headersSent: boolean
   writableEnded: boolean
@@ -60,6 +61,7 @@ export function makeProxyResponse(): {
   destroyed: boolean
   writeHead: (statusCode: number, headers: Record<string, string>) => unknown
   setHeader: (name: string, value: string) => unknown
+  addTrailers: (headers: Record<string, string>) => unknown
   write: (chunk: string | Buffer | Uint8Array) => unknown
   end: (chunk?: string | Buffer | Uint8Array) => unknown
   destroy: () => unknown
@@ -72,6 +74,7 @@ export function makeProxyResponse(): {
   return {
     statusCode: 0,
     headers: {},
+    trailers: {},
     body: '',
     headersSent: false,
     writableEnded: false,
@@ -85,6 +88,12 @@ export function makeProxyResponse(): {
     },
     setHeader(name: string, value: string) {
       pending[name.toLowerCase()] = value
+      return this
+    },
+    addTrailers(headers: Record<string, string>) {
+      for (const [name, value] of Object.entries(headers)) {
+        this.trailers[name.toLowerCase()] = value
+      }
       return this
     },
     write(chunk: string | Buffer | Uint8Array) {
@@ -128,18 +137,90 @@ export function repeatSseFrameBeyondInspectionLimit(frame: string): string {
 export interface StreamingHttpOutcome {
   statusCode: number
   headers: Record<string, string | string[] | undefined>
+  trailers: Record<string, string | undefined>
   body: string
   endedCleanly: boolean
   complete: boolean
   failed: boolean
+  timedOut: boolean
+}
+
+export function collectStreamingHttpOutcome(
+  createRequest: (onResponse: (res: IncomingMessage) => void) => ClientRequest,
+  options: {
+    body?: string | Buffer
+    onData?: (chunk: string) => void
+    timeoutMs?: number
+  } = {},
+): Promise<StreamingHttpOutcome> {
+  return new Promise((resolve) => {
+    let settled = false
+    let statusCode = 0
+    let headers: Record<string, string | string[] | undefined> = {}
+    let trailers: Record<string, string | undefined> = {}
+    let body = ''
+    let endedCleanly = false
+    let complete = false
+    let failed = false
+    let timedOut = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const finish = () => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      resolve({ statusCode, headers, trailers, body, endedCleanly, complete, failed, timedOut })
+    }
+    const req = createRequest((res) => {
+      statusCode = res.statusCode ?? 0
+      headers = res.headers
+      res.setEncoding('utf8')
+      res.on('data', (chunk: string) => {
+        body += chunk
+        options.onData?.(chunk)
+      })
+      res.on('end', () => {
+        endedCleanly = true
+        complete = res.complete
+        trailers = res.trailers
+        finish()
+      })
+      res.on('aborted', () => {
+        failed = true
+        complete = res.complete
+      })
+      res.on('error', () => {
+        failed = true
+        complete = res.complete
+        finish()
+      })
+      res.on('close', () => {
+        complete = res.complete
+        trailers = res.trailers
+        finish()
+      })
+    })
+    req.on('error', () => {
+      failed = true
+      finish()
+    })
+    if (options.timeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        timedOut = true
+        req.destroy()
+        finish()
+      }, options.timeoutMs)
+    }
+    if (options.body !== undefined) req.end(options.body)
+    else req.end()
+  })
 }
 
 export function postStreamingChat(
   port: number,
   { onData }: { onData?: (chunk: string) => void } = {},
 ): Promise<StreamingHttpOutcome> {
-  return new Promise((resolve) => {
-    const req = httpRequest(
+  return collectStreamingHttpOutcome(
+    (onResponse) => httpRequest(
       {
         hostname: '127.0.0.1',
         port,
@@ -147,43 +228,11 @@ export function postStreamingChat(
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
       },
-      (res) => {
-        let body = ''
-        let endedCleanly = false
-        let failed = false
-        let settled = false
-        const finish = () => {
-          if (settled) return
-          settled = true
-          resolve({
-            statusCode: res.statusCode ?? 0,
-            headers: res.headers,
-            body,
-            endedCleanly,
-            complete: res.complete,
-            failed,
-          })
-        }
-        res.setEncoding('utf8')
-        res.on('data', (chunk: string) => {
-          body += chunk
-          onData?.(chunk)
-        })
-        res.on('end', () => {
-          endedCleanly = true
-          finish()
-        })
-        res.on('aborted', () => { failed = true })
-        res.on('error', () => {
-          failed = true
-          finish()
-        })
-        res.on('close', finish)
-      },
-    )
-    req.on('error', () => {
-      resolve({ statusCode: 0, headers: {}, body: '', endedCleanly: false, complete: false, failed: true })
-    })
-    req.end(JSON.stringify({ model: 'example-model', stream: true, messages: [{ role: 'user', content: 'hi' }] }))
-  })
+      onResponse,
+    ),
+    {
+      body: JSON.stringify({ model: 'example-model', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+      onData,
+    },
+  )
 }

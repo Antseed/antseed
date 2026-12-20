@@ -510,7 +510,7 @@ export class BuyerRequestHandler {
           const partial = {
             ...(stream?.start ?? { requestId: req.requestId, statusCode: 200, headers: {} }),
             body: stream?.kind === 'buffered'
-              ? assembleBufferedStreamBody(stream.start.body, stream.buffer.takeUint8Array())
+              ? stream.buffer.takeUint8Array(stream.start.body)
               : new Uint8Array(0),
           };
           if (!isCoveredByFreeAllowance(partial)) negotiator.estimateCostFromPartialResponse(peer, req, partial, requestedService);
@@ -553,7 +553,7 @@ export class BuyerRequestHandler {
         if (!beginSettlement()) return;
         releaseBuffers();
         const cleaned = stripPeerControlledResponseHeaders(stripStreamingHeader(response));
-        // The wire bytes differ only for a sealed worker answer; receipts otherwise use the cleaned response.
+        // Receipts verify against the full wire response (sealed bytes, or opening frame + chunks for live streams).
         wireResponse = raw === response ? null : stripPeerControlledResponseHeaders(stripStreamingHeader(raw));
         debugLog(`[BuyerRequest] Response for ${req.requestId.slice(0, 8)}: status=${cleaned.statusCode} (${Date.now() - startTime}ms, ${cleaned.body.length}b)`);
         resolve(cleaned);
@@ -775,17 +775,19 @@ export class BuyerRequestHandler {
 
           if (!chunk.done) return;
 
-          const chunkBytes = active.buffer.takeUint8Array();
-          // Live callers receive the opening bytes in onResponseStart and account for them separately. Buffered callers and sealed wire receipts need the opening frame in the assembled body.
+          // Live callers receive opening bytes in onResponseStart and only chunks in the resolved body;
+          // buffered callers and ResponseAuth verification need opening bytes + chunks together.
           const body = active.forward
-            ? chunkBytes
-            : assembleBufferedStreamBody(active.start.body, chunkBytes);
-          const rawBody = active.sealed
-            ? assembleBufferedStreamBody(active.start.body, active.sealed.wire.takeUint8Array())
-            : undefined;
+            ? active.buffer.takeUint8Array()
+            : active.buffer.takeUint8Array(active.start.body);
+          const verificationBody = active.sealed
+            ? active.sealed.wire.takeUint8Array(active.start.body)
+            : (active.forward && active.start.body.length > 0
+              ? (body.length === 0 ? active.start.body : concatChunks([active.start.body, body]))
+              : undefined);
           finish(
             { ...active.start, body },
-            rawBody ? { ...active.start, body: rawBody } : undefined,
+            verificationBody !== undefined ? { ...active.start, body: verificationBody } : undefined,
           );
         },
         // A colony pool is told when its request is cancelled, so its worker stops and frees the slot.
@@ -1530,12 +1532,6 @@ function findPeerServicePricing(peer: BuyerPeerView, service: string): {
     };
   }
   return null;
-}
-
-function assembleBufferedStreamBody(startBody: Uint8Array, chunkBytes: Uint8Array): Uint8Array {
-  if (chunkBytes.length === 0) return startBody;
-  if (startBody.length === 0) return chunkBytes;
-  return concatChunks([startBody, chunkBytes]);
 }
 
 function concatChunks(chunks: Uint8Array[]): Uint8Array {

@@ -142,4 +142,36 @@ describe('BoundedChunkBuffer', () => {
     expect(multi.allocatedBytes).toBe(5000);
     expect(multi.allocatedBytes).toBeLessThanOrEqual(multi.maxBytes!);
   });
+
+  it('assembles a prefix with empty, single-slab, and multi-slab buffered data in one pass', () => {
+    const prefix = new Uint8Array([10, 20, 30]);
+
+    const empty = new BoundedChunkBuffer(16);
+    const emptyWithPrefix = empty.takeUint8Array(prefix);
+    expect(emptyWithPrefix).toBe(prefix);
+    expect(empty.byteLength).toBe(0);
+    expect(empty.slabCount).toBe(0);
+
+    const single = new BoundedChunkBuffer(64);
+    expect(single.tryAppend(new Uint8Array([40, 50]))).toBe(true);
+    const singleOut = single.takeUint8Array(prefix);
+    expect(singleOut.buffer.byteLength).toBe(5);
+    expect([...singleOut]).toEqual([10, 20, 30, 40, 50]);
+    expect(single.byteLength).toBe(0);
+    expect(single.slabCount).toBe(0);
+
+    const multi = new BoundedChunkBuffer(10_000);
+    expect(multi.tryAppend(new Uint8Array(3_000).fill(1))).toBe(true);
+    expect(multi.tryAppend(new Uint8Array(5_000).fill(2))).toBe(true);
+    expect(multi.slabCount).toBe(2);
+    const multiOut = multi.takeUint8Array(prefix);
+    expect(multiOut.length).toBe(8_003);
+    expect([...multiOut.subarray(0, 3)]).toEqual([10, 20, 30]);
+    expect(multiOut[3]).toBe(1);
+    expect(multiOut[3_002]).toBe(1);
+    expect(multiOut[3_003]).toBe(2);
+    expect(multiOut[8_002]).toBe(2);
+    expect(multi.byteLength).toBe(0);
+    expect(multi.slabCount).toBe(0);
+  });
 });

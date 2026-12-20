@@ -6,7 +6,12 @@ import { createServer, request as httpRequest } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { invokeProxy, makeProxyRequest, makeProxyResponse, postStreamingChat, repeatSseFrameBeyondInspectionLimit, streamingSellerStub } from './proxy-test-support.js'
+import { collectStreamingHttpOutcome, invokeProxy, makeProxyRequest, makeProxyResponse, postStreamingChat, repeatSseFrameBeyondInspectionLimit, streamingSellerStub } from './proxy-test-support.js'
+import {
+  STREAM_ERROR_CODE_TRAILER,
+  STREAM_ERROR_MESSAGE_TRAILER,
+  STREAM_ERROR_TRAILER_HEADER,
+} from '../http/stream-interruption.js'
 import test, { type TestContext } from 'node:test'
 import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
@@ -9808,8 +9813,8 @@ test('mid-stream buyer-stream-limit on a translated HTTP stream records BuyerTel
   const port = (server.address() as AddressInfo).port
 
   try {
-    const response = await new Promise<{ statusCode: number; body: string }>((resolve, reject) => {
-      const req = httpRequest(
+    const response = await collectStreamingHttpOutcome(
+      (onResponse) => httpRequest(
         {
           hostname: '127.0.0.1',
           port,
@@ -9817,19 +9822,16 @@ test('mid-stream buyer-stream-limit on a translated HTTP stream records BuyerTel
           method: 'POST',
           headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
         },
-        (res) => {
-          let body = ''
-          res.setEncoding('utf8')
-          res.on('data', (chunk: string) => { body += chunk })
-          res.on('end', () => { resolve({ statusCode: res.statusCode ?? 0, body }) })
-          res.on('error', reject)
-        },
-      )
-      req.on('error', reject)
-      req.end(JSON.stringify({ ...cachedMessagesBody(), stream: true }))
-    })
+        onResponse,
+      ),
+      { body: JSON.stringify({ ...cachedMessagesBody(), stream: true }) },
+    )
 
     assert.equal(response.statusCode, 200)
+    assert.equal(response.endedCleanly, true)
+    assert.equal(response.headers['trailer'], STREAM_ERROR_TRAILER_HEADER)
+    assert.equal(response.trailers[STREAM_ERROR_CODE_TRAILER], 'buyer_stream_limit')
+    assert.equal(response.trailers[STREAM_ERROR_MESSAGE_TRAILER], 'Response exceeded local stream buffer limit')
     assert.match(response.body, /partial/)
     assert.match(response.body, /event: error/)
     assert.match(response.body, /local stream buffer limit/)
@@ -9985,6 +9987,7 @@ test('disconnect after an empty native stream start frame does not retry another
   const finished = events.filter((event) => event.event === 'buyer_request_finished').map((event) => event.properties)
   assert.equal(finished.length, 1)
   assert.equal(finished[0]!['outcome'], 'failed')
+  assert.equal(finished[0]!['failure_reason'], 'seller_dropped_before_output')
   assert.equal(finished[0]!['fell_back'], false)
   assert.equal(finished[0]!['sellers_tried'], '1')
 

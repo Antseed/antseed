@@ -15,10 +15,11 @@ import type {
 } from './types.js'
 import { CLIENT_CREDENTIAL_HEADERS } from '../proxy/credential-headers.js'
 import { isBrowserContextHeader } from '../proxy/local-request-guard.js'
+import { observeResponseInterruption, readStreamErrorTrailer } from '../http/stream-interruption.js'
 
 const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
-  'te', 'trailers', 'transfer-encoding', 'upgrade', 'proxy-connection',
+  'te', 'trailer', 'trailers', 'transfer-encoding', 'upgrade', 'proxy-connection',
 ])
 
 const ROUTED_SENSITIVE_HEADERS = new Set([
@@ -418,7 +419,7 @@ export class SystemProxyServer {
     let settled = false
 
     const abortStream = (message: string): void => {
-      if (settled) return
+      if (settled || proxyRes.complete) return
       settled = true
       log(`conversation response error: ${message}`)
       if (res.destroyed || res.writableEnded) return
@@ -448,20 +449,23 @@ export class SystemProxyServer {
       if (settled) return
       settled = true
       if (res.destroyed || res.writableEnded) return
-      const out = contentType.includes('text/event-stream')
-        ? adapter.feed(Buffer.alloc(0), true)
-        : adapter.fromJsonResponse(Buffer.concat(chunks))
+      const streamError = readStreamErrorTrailer(proxyRes)
+      const out = streamError
+        ? adapter.error(streamError.message)
+        : (contentType.includes('text/event-stream')
+          ? adapter.feed(Buffer.alloc(0), true)
+          : adapter.fromJsonResponse(Buffer.concat(chunks)))
       for (const chunk of out) {
         res.write(chunk)
       }
       res.end()
     })
 
-    proxyRes.once('error', (err) => abortStream(err.message))
-    proxyRes.once('aborted', () => abortStream('Upstream response aborted'))
-    proxyRes.once('close', () => {
-      if (!proxyRes.complete) abortStream('Upstream response closed prematurely')
-    })
+    observeResponseInterruption(
+      proxyRes,
+      (reason) => abortStream(reason || 'Upstream response error'),
+      { aborted: 'Upstream response aborted', prematureClose: 'Upstream response closed prematurely' },
+    )
     return abortStream
   }
 
@@ -486,7 +490,7 @@ export class SystemProxyServer {
     const adapter = new ResponsesSseNormalizer(transform)
     let settled = false
     const abortStream = (message: string): void => {
-      if (settled) return
+      if (settled || proxyRes.complete) return
       settled = true
       log(`responses sse error: ${message}`)
       if (!res.destroyed && !res.writableEnded) {
@@ -508,11 +512,11 @@ export class SystemProxyServer {
       }
       res.end()
     })
-    proxyRes.once('error', (err) => abortStream(err.message))
-    proxyRes.once('aborted', () => abortStream('Upstream response aborted'))
-    proxyRes.once('close', () => {
-      if (!proxyRes.complete) abortStream('Upstream response closed prematurely')
-    })
+    observeResponseInterruption(
+      proxyRes,
+      (reason) => abortStream(reason || 'Upstream response error'),
+      { aborted: 'Upstream response aborted', prematureClose: 'Upstream response closed prematurely' },
+    )
     return abortStream
   }
 
@@ -529,6 +533,7 @@ export class SystemProxyServer {
     }
 
     const upstream = this.config.upstreamOverrides?.get(host)
+    let onUpstreamResError: ((reason?: string) => void) | null = null
     const upstreamReq = https.request(
       {
         hostname: upstream?.host ?? host,
@@ -548,11 +553,15 @@ export class SystemProxyServer {
         }
         resHeaders['connection'] = 'close'
         res.writeHead(upstreamRes.statusCode ?? 200, resHeaders)
-        pipeUpstreamResponse(upstreamRes, res, `upstream response error (${host})`)
+        onUpstreamResError = pipeUpstreamResponse(upstreamRes, res, `upstream response error (${host})`)
       },
     )
 
     upstreamReq.on('error', (err) => {
+      if (onUpstreamResError) {
+        onUpstreamResError(err.message)
+        return
+      }
       log(`upstream error → ${host}: ${err.message}`)
       if (!res.headersSent) {
         if (!res.destroyed && !res.writableEnded) {
@@ -581,24 +590,17 @@ function pipeUpstreamResponse(
 ): (reason?: string) => void {
   let aborted = false
   const abortDownstream = (reason?: string): void => {
-    if (aborted) return
+    if (aborted || upstreamRes.complete) return
     aborted = true
     upstreamRes.unpipe(res)
     if (reason) log(`${label}: ${reason}`)
-    if (!res.headersSent) {
-      if (!res.destroyed && !res.writableEnded) {
-        res.writeHead(502).end(reason ?? 'Upstream response aborted')
-      }
-      return
-    }
     if (!res.destroyed && !res.writableEnded) {
       res.destroy()
     }
   }
-  upstreamRes.once('error', (err) => abortDownstream(err.message))
-  upstreamRes.once('aborted', () => abortDownstream('upstream response aborted'))
-  upstreamRes.once('close', () => {
-    if (!upstreamRes.complete) abortDownstream('upstream response closed prematurely')
+  observeResponseInterruption(upstreamRes, abortDownstream, {
+    aborted: 'upstream response aborted',
+    prematureClose: 'upstream response closed prematurely',
   })
   upstreamRes.pipe(res)
   return abortDownstream
@@ -842,28 +844,51 @@ export class ConversationSseAdapter {
     const text = this.decoder.decode(chunk, { stream: !done })
 
     for (const block of this.scanner.push(text)) {
-      const data = parseSseBlock(block)?.data
-      if (!data) continue
-      if (data === '[DONE]') {
-        out.push(this.finish())
-        continue
-      }
-      const parsed = parseJsonObject(data)
-      if (!parsed) continue
-      const delta = extractChatTextDelta(parsed)
-      if (delta.length > 0) {
-        this.text += delta
-        out.push(this.event('in_progress', false))
-      }
-      if (chatFinished(parsed)) {
-        out.push(this.finish())
-      }
+      out.push(...this.processBlock(block))
     }
 
     if (done) {
+      const trailing = this.scanner.flush()
+      if (trailing) {
+        out.push(...this.processBlock(trailing))
+      }
       out.push(this.finish())
     }
     return out.filter((item) => item.length > 0)
+  }
+
+  private processBlock(block: string): Buffer[] {
+    if (this.done) return []
+    const frame = parseSseBlock(block)
+    if (!frame) return []
+    const { data } = frame
+    if (frame.event?.trim().toLowerCase() === 'error') {
+      const parsed = data ? parseJsonObject(data) : null
+      const errorMessage = (parsed ? extractChatErrorMessage(parsed) : null)
+        ?? (typeof parsed?.['message'] === 'string' && parsed['message'].trim().length > 0 ? parsed['message'].trim() : null)
+        ?? (data.trim() || 'Buyer proxy returned an error.')
+      return this.error(errorMessage)
+    }
+    if (!data) return []
+    if (data.trim() === '[DONE]') {
+      return [this.finish()]
+    }
+    const parsed = parseJsonObject(data)
+    if (!parsed) return []
+    const errorMessage = extractChatErrorMessage(parsed)
+    if (errorMessage !== null) {
+      return this.error(errorMessage)
+    }
+    const out: Buffer[] = []
+    const delta = extractChatTextDelta(parsed)
+    if (delta.length > 0) {
+      this.text += delta
+      out.push(this.event('in_progress', false))
+    }
+    if (chatFinished(parsed)) {
+      out.push(this.finish())
+    }
+    return out
   }
 
   fromJsonResponse(body: Buffer): Buffer[] {
@@ -871,12 +896,9 @@ export class ConversationSseAdapter {
     if (!parsed) {
       return this.error('Invalid response from buyer proxy.')
     }
-    const error = parsed['error']
-    if (error && typeof error === 'object' && !Array.isArray(error)) {
-      const message = typeof (error as Record<string, unknown>)['message'] === 'string'
-        ? String((error as Record<string, unknown>)['message'])
-        : 'Buyer proxy returned an error.'
-      return this.error(message)
+    const errorMessage = extractChatErrorMessage(parsed)
+    if (errorMessage !== null) {
+      return this.error(errorMessage)
     }
     const text = extractChatMessageText(parsed)
     if (text.length === 0) {
@@ -1126,6 +1148,28 @@ function parseJsonObject(value: string | Buffer): Record<string, unknown> | null
   } catch {
     return null
   }
+}
+
+function extractChatErrorMessage(parsed: Record<string, unknown>): string | null {
+  const error = parsed['error']
+  if (error !== undefined && error !== null && error !== false) {
+    if (typeof error === 'string') {
+      const message = error.trim()
+      return message.length > 0 ? message : 'Buyer proxy returned an error.'
+    }
+    if (typeof error === 'object' && !Array.isArray(error)) {
+      const raw = (error as Record<string, unknown>)['message']
+      const message = typeof raw === 'string' ? raw.trim() : ''
+      return message.length > 0 ? message : 'Buyer proxy returned an error.'
+    }
+    return 'Buyer proxy returned an error.'
+  }
+  if (parsed['type'] === 'error') {
+    const raw = parsed['message']
+    const message = typeof raw === 'string' ? raw.trim() : ''
+    return message.length > 0 ? message : 'Buyer proxy returned an error.'
+  }
+  return null
 }
 
 function extractChatTextDelta(parsed: Record<string, unknown>): string {

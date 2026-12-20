@@ -67,20 +67,24 @@ export class BoundedChunkBuffer {
     return true;
   }
 
-  /** Assembles the buffered bytes while releasing each slab slot immediately and resetting the buffer. */
-  takeUint8Array(): Uint8Array {
+  /** Assembles `prefix` plus buffered bytes in one pass while releasing each slab slot and resetting the buffer. */
+  takeUint8Array(prefix: Uint8Array = EMPTY): Uint8Array {
     if (this.totalBytes === 0) {
       this.clear();
-      return EMPTY;
+      return prefix.length === 0 ? EMPTY : prefix;
     }
-    if (this.slabs.length === 1) {
+    if (prefix.length === 0 && this.slabs.length === 1) {
       const only = this.slabs[0]!;
       const result = this.tailUsed === only.length ? only : only.slice(0, this.tailUsed);
       this.clear();
       return result;
     }
-    const output = new Uint8Array(this.totalBytes);
+    const output = new Uint8Array(prefix.length + this.totalBytes);
     let offset = 0;
+    if (prefix.length > 0) {
+      output.set(prefix, 0);
+      offset = prefix.length;
+    }
     const last = this.slabs.length - 1;
     for (let i = 0; i <= last; i++) {
       const slab = this.slabs[i]!;
