@@ -3,7 +3,7 @@ import { AUDITOR_ROLE, VERIFIER_VERDICT, type KbfV2ServiceResult, type Verificat
 import { checkLabel, type AuditCheckId } from '../audit-checks.js'
 import { failureBlame } from '../failure-blame.js'
 import { resultTimeKey, selectOneSamePerSeller, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
-import { MODEL_CHECK_BITS, projectModel, type ModelProjection } from './projection.js'
+import { MODEL_CHECK_BITS, modelCheckFlag, projectModel, type ModelProjection } from './projection.js'
 import { revertReason } from './outcome.js'
 import {
   guardRows, pruneAuditToKept, recheckRows, rowAuditedAt, sameCheckCandidate, selfOwnedAgents, sortRows,
@@ -80,6 +80,18 @@ export async function prepareKbfV2(input: {
     if (model.value === VERIFIER_VERDICT.SAME && same && same.serviceHash !== row.serviceHash) {
       drop(row, `seller already verified for this model via ${same.service}; the bonus counts once per model`, 'one-same-per-seller')
       continue
+    }
+    if (model.value === VERIFIER_VERDICT.SAME) {
+      // Never clear a live DIFF with a SAME confirmation that did not pass every check in the recorded DIFF mask
+      // (e.g. a randomness-only confirmation passing while a questions DIFF is live on-chain).
+      const live = await suite.kbf.serviceStatus(agentId, row.serviceHash)
+      if (live.verdict === VERIFIER_VERDICT.DIFF && epoch < live.validUntilEpoch && live.diffChecks !== 0) {
+        const passedFlags = model.passedBy.reduce((mask, check) => mask | modelCheckFlag(check), 0)
+        if ((live.diffChecks & ~passedFlags) !== 0) {
+          drop(row, 'a live DIFF stands on-chain, and this audit did not pass every check in its DIFF mask', 'live-diff-check-not-cleared')
+          continue
+        }
+      }
     }
     const round = await suite.kbf.reportRound(agentId, row.serviceHash)
     const key = await suite.kbf.reportKey(epoch, agentId, row.serviceHash, audit.modelHash, round)

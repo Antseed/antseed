@@ -226,9 +226,9 @@ jobs:
       - *forge-deps
       - *contracts-cache
 
-      - name: Check V2 verification ABI fixtures match Solidity build
+      - name: Run V2 verification Solidity tests and check ABI fixtures
         run: |
-          (cd packages/contracts && forge build --skip test --skip '*.t.sol')
+          (cd packages/contracts && forge test --match-path 'test/{verification,migrations/M005*}/**/*.t.sol')
           node scripts/export-verification-abis.mjs --check
 
       - name: Test the testbench

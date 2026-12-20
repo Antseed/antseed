@@ -16,6 +16,7 @@ import { AntseedKbfAuditsV2 } from "../../verification/modules/AntseedKbfAuditsV
 import { MockERC8004Registry } from "../mocks/MockERC8004Registry.sol";
 import { MockUSDC } from "../mocks/MockUSDC.sol";
 import { MockVerificationModule } from "../mocks/MockVerificationModule.sol";
+import { MockVerificationSellerPools } from "../mocks/MockVerificationSellerPools.sol";
 import { ActivityTestBase } from "./modules/ActivityTestBase.sol";
 
 /// @notice A wash-trading registry that has proven nobody.
@@ -540,6 +541,31 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         uint256 firstOk = _sweepGas(sweep, 100_000, 900_000, 2_000);
         assertGt(firstOk, 100_000, "low gas reverts and enough gas settles");
         _sweepGas(sweep, firstOk - 10_000, firstOk + 2_000, 25);
+    }
+
+    /// @notice Replacing `sellerPools` in usage accounting immediately routes settlement multipliers
+    ///         through the new pool registry so newly registered sellers cannot bypass live penalties.
+    function test_followsReplacementSellerPoolsOnSettlement() public {
+        _kbfReport(kbfAuditors[0], keccak256("s1"), DIFF);
+        _kbfReport(kbfAuditors[1], keccak256("s1"), DIFF);
+
+        address replacementSeller = address(0x5E22);
+        MockVerificationSellerPools replacementPools = new MockVerificationSellerPools();
+        replacementPools.setSeller(replacementSeller, AGENT);
+        replacementPools.setPower(AGENT, NOW_EPOCH, 1e18);
+
+        // Before switching, replacementSeller is unknown to the old pools and passes through unchanged.
+        (uint256 beforeS, uint256 beforeB) = chain.points(bytes32(0), buyer, replacementSeller, RAW);
+        assertEq(beforeS, RAW);
+        assertEq(beforeB, RAW);
+
+        accounting.setSellerPools(address(replacementPools));
+        assertEq(address(verificationRegistry.sellerPools()), address(replacementPools));
+
+        // After switching, the live 1-DIFF (-4%) penalty applies to both seller and buyer points.
+        (uint256 afterS, uint256 afterB) = chain.points(bytes32(0), buyer, replacementSeller, RAW);
+        assertEq(afterS, (RAW * 9_600) / BPS);
+        assertEq(afterB, (RAW * 9_600) / BPS);
     }
 
     function _settleCall(AntseedChannels channels, bytes32 channelId, uint128 cumulativeAmount)

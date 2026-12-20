@@ -1561,7 +1561,8 @@ export class AntseedNode extends EventEmitter {
       const verdicts = read.get(agentId);
       if (verdicts) {
         const prev = this._verificationStatusCache.get(agentId);
-        const keepPrevAgent = !verdicts.agent && prev?.agent && prev.agentFetchedAt !== undefined
+        // Never carry forward an active cached multiplier once the chain confirms the policy is off or detached.
+        const keepPrevAgent = !verdicts.policyInactive && !verdicts.agent && prev?.agent && prev.agentFetchedAt !== undefined
           && fetchedAt - prev.agentFetchedAt < VERIFICATION_STATUS_STALE_MAX_MS;
         this._verificationStatusCache.set(agentId, {
           diff: verdicts.diff,

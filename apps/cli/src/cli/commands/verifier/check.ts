@@ -93,7 +93,8 @@ export function registerVerifierCheckCommand(verifier: Command): void {
       } else {
         const config = await loadConfig(getGlobalOptions(command).config)
         const suite = requireVerificationSuite(config, options.rpcUrl ? { rpcUrl: options.rpcUrl } : {})
-        await suite.assertWiring()
+        // Read-only audit lookup uses the lighter wiring check so historical audits remain readable after KBF retirement.
+        await suite.assertRewardsWiring()
         const fromBlock = resolveCheckFromBlock(options.fromBlock, suite.kbf.deploymentBlock)
         const latest = latestPublishedAudit(await suite.kbf.queryModelAudits({ modelHash: modelHash(model) }, fromBlock))
         if (!latest) throw new Error(`no published on-chain audit found for ${model}`)

@@ -871,9 +871,12 @@ export async function runVerifierRound(
       // Whether the owner has removed this auditor since the epoch started (auditor-approval.ts). Only
       // asked in assigned mode: `verifier run <model>` and `--all` are how an unapproved auditor tries an audit.
       let auditorRemoved: () => Promise<boolean> = async () => false
+      // Resolve and validate the live auditor registry on the shared V2 suite before any configured on-chain run
+      // reads roles, payouts, or confirmation targets (manual `<model>` and `--all` included).
+      const configuredSuite = runV2Suite(config)
+      if (configuredSuite) await configuredSuite.assertWiring()
       if (isAssignedMode(modelValue, options)) {
         const suite = requiredV2Suite(config)
-        // Verify contract wiring before planning or paying any sellers so a misconfigured deployment fails fast.
         await suite.assertWiring()
         const auditor = await resolveAuditorAddress({
           config: config.verifier, dataDir: globalOptions.dataDir, flag: options.auditor,

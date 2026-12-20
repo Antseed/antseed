@@ -220,7 +220,7 @@ contract M005VerificationModulesTest is Test {
         M005DeployVerificationModules.Config memory settings = config();
         vm.startPrank(owner);
         AntseedAuditorRegistry auditorRegistry = new AntseedAuditorRegistry(address(gate), owner);
-        AntseedVerificationRegistry vr = new AntseedVerificationRegistry(address(gate), address(pools), owner);
+        AntseedVerificationRegistry vr = new AntseedVerificationRegistry(address(gate), address(accounting), owner);
         vm.stopPrank();
         M005DeployVerificationModules.Deployment memory d = script.runWith(settings);
         assertEq(address(d.auditorRegistry), address(auditorRegistry));
@@ -236,7 +236,7 @@ contract M005VerificationModulesTest is Test {
         for (uint256 done; done < 4; ++done) {
             vm.startPrank(owner);
             AntseedAuditorRegistry auditorRegistry = new AntseedAuditorRegistry(address(gate), owner);
-            AntseedVerificationRegistry vr = new AntseedVerificationRegistry(address(gate), address(pools), owner);
+            AntseedVerificationRegistry vr = new AntseedVerificationRegistry(address(gate), address(accounting), owner);
             AntseedVerificationRewards rewards =
                 new AntseedVerificationRewards(address(gate), script.V2_MINTER_ID(), owner);
             AntseedKbfAuditsV2 kbf = new AntseedKbfAuditsV2(
@@ -263,7 +263,7 @@ contract M005VerificationModulesTest is Test {
         M005DeployVerificationModules.Config memory settings = config();
         vm.startPrank(owner);
         AntseedAuditorRegistry auditorRegistry = new AntseedAuditorRegistry(address(gate), owner);
-        AntseedVerificationRegistry vr = new AntseedVerificationRegistry(address(gate), address(pools), owner);
+        AntseedVerificationRegistry vr = new AntseedVerificationRegistry(address(gate), address(accounting), owner);
         AntseedVerificationRewards rewards =
             new AntseedVerificationRewards(address(gate), script.V2_MINTER_ID(), owner);
         new AntseedKbfAuditsV2(address(auditorRegistry), address(rewards), address(pools), address(identity), owner);
@@ -359,7 +359,7 @@ contract M005VerificationModulesTest is Test {
         uint256 n = settings.deploymentNonce;
         vm.startPrank(owner);
         new AntseedAuditorRegistry(address(gate), owner);
-        new AntseedVerificationRegistry(address(gate), address(pools), owner);
+        new AntseedVerificationRegistry(address(gate), address(accounting), owner);
         vm.stopPrank();
         settings.deploymentNonce = vm.getNonce(owner);
         vm.expectRevert(

@@ -153,7 +153,7 @@ and `dynamicUsageConfigAt(epoch)` on the reward contracts.
 
 ### Destinations
 
-USDC protocol fees go to the protocol reserve configured in AntseedRegistry. Team emissions go to the registry's team wallet, reserve emissions to the emissions reserve, and the verification allocation to its controller, `AntseedVerificationRewards`, which pays auditors by credits (see [Auditor rewards](/docs/model-verification#auditor-rewards)). See [Contract addresses](/docs/contracts) for the protocol reserve. For pre-migration claims and reserve and team flushes, see [Legacy emissions](/docs/legacy-emissions#escrow-and-flushes).
+USDC protocol fees go to the protocol reserve configured in AntseedRegistry. Team emissions go to the registry's team wallet, reserve emissions to the emissions reserve, and after the V2 minter cutover the verification allocation goes to its controller, `AntseedVerificationRewards`, which pays auditors by credits (see [Auditor rewards](/docs/model-verification#auditor-rewards); pre-cutover verification epochs remain claimable on the V1 verification results contract). See [Contract addresses](/docs/contracts) for the protocol reserve. For pre-migration claims and reserve and team flushes, see [Legacy emissions](/docs/legacy-emissions#escrow-and-flushes).
 
 ### Unallocated emissions and burns
 

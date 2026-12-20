@@ -19,7 +19,7 @@ interface IM005UsageAccounting {
 /// @notice M005: deploys the V2 verification core. From `VERIFICATION_OWNER` at
 ///         `VERIFICATION_V2_DEPLOYMENT_NONCE`, in order:
 ///         N   `AntseedAuditorRegistry(emissionsGate, owner)`
-///         N+1 `AntseedVerificationRegistry(emissionsGate, sellerPools, owner)`
+///         N+1 `AntseedVerificationRegistry(emissionsGate, usageAccounting, owner)`
 ///         N+2 `AntseedVerificationRewards(emissionsGate, V2_MINTER_ID, owner)`
 ///         N+3 `AntseedKbfAuditsV2(auditorRegistry, rewards, sellerPools, identityRegistry, owner)`
 ///         then, in the same broadcast, the wiring the verification owner can do itself: KBF in slot 0 of
@@ -135,7 +135,7 @@ contract M005DeployVerificationModules is Script {
         if (p[1].code.length == 0) {
             _expectNonce(config, 1);
             require(
-                address(new AntseedVerificationRegistry(gate, config.sellerPools, config.owner)) == p[1],
+                address(new AntseedVerificationRegistry(gate, config.usageAccounting, config.owner)) == p[1],
                 "M005: unexpected address"
             );
         }
@@ -288,6 +288,10 @@ contract M005DeployVerificationModules is Script {
 
         require(address(d.auditorRegistry.emissionsGate()) == gate, "M005: wrong auditor registry gate");
         require(d.verificationRegistry.emissionsGate() == gate, "M005: wrong verification registry gate");
+        require(
+            address(d.verificationRegistry.usageAccounting()) == config.usageAccounting,
+            "M005: wrong verification registry usage accounting"
+        );
         require(
             address(d.verificationRegistry.sellerPools()) == config.sellerPools,
             "M005: wrong verification registry seller pools"

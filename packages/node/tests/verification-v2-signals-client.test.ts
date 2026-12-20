@@ -219,6 +219,22 @@ describe('AntseedNode verification signals', () => {
         expect(third.onChainVerificationFetchedAt).toBe(t0 + 16 * 60_000);
         expect(third.onChainVerificationStatus).toBeUndefined();
         expect(third.onChainVerificationAgentFetchedAt).toBeUndefined();
+
+        // When policyActive is confirmed false while agentMultipliers reverts, clear a fresh active multiplier immediately.
+        now = t0 + 20 * 60_000;
+        chain.revert.delete('agentMultipliers:7');
+        const fourth = peer();
+        await node._enrichPeersWithVerificationStatus([fourth]);
+        expect(fourth.onChainVerificationStatus).toEqual(status);
+
+        now = t0 + 23 * 60_000;
+        chain.policyActive = false;
+        chain.revert.add('agentMultipliers:7');
+        const fifth = peer();
+        await node._enrichPeersWithVerificationStatus([fifth]);
+        expect(fifth.onChainDiffServices).toEqual(['model-a']);
+        expect(fifth.onChainVerificationStatus).toBeUndefined();
+        expect(fifth.onChainVerificationAgentFetchedAt).toBeUndefined();
       } finally {
         nowSpy.mockRestore();
       }

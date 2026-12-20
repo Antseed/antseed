@@ -80,13 +80,18 @@ async function confirmClaim(epochCount: number, total: string): Promise<void> {
 export async function showRewards(input: { suite: VerificationV2Suite; config: AntseedConfig; dataDir: string; epochs: bigint[]; options: RewardsOptions }): Promise<void> {
   const { suite, options } = input
   if (options.claim && options.auditor) throw new Error('--claim signs as your own auditor; drop --auditor')
+  const fixedRecipient = options.recipient ? getAddress(options.recipient) : undefined
   const signer = options.claim ? await resolveAuditorSigner({
     config: input.config.verifier, dataDir: input.dataDir, ...(options.keystore ? { keystoreFlag: options.keystore } : {}),
   }) : null
-  const auditor = signer?.address ?? (await resolveAuditorAddress({ config: input.config.verifier, dataDir: input.dataDir, flag: options.auditor })).address
+  const auditor = signer?.address ?? (
+    fixedRecipient && !options.auditor
+      ? null
+      : (await resolveAuditorAddress({ config: input.config.verifier, dataDir: input.dataDir, flag: options.auditor })).address
+  )
   const rows = await auditorRewards({
-    suite, auditor, epochs: input.epochs,
-    ...(options.recipient ? { recipient: getAddress(options.recipient) } : {}),
+    suite, auditor: auditor ?? fixedRecipient!, epochs: input.epochs,
+    ...(fixedRecipient ? { recipient: fixedRecipient } : {}),
   })
   const table = new Table({ head: ['Epoch', 'Credits', 'Pending ANTS', 'Claimable', 'Claimed', 'Paid to'] })
   for (const row of rows) {
@@ -94,7 +99,8 @@ export async function showRewards(input: { suite: VerificationV2Suite; config: A
       row.claimable ? 'yes' : 'no', row.claimed ? 'yes' : 'no', row.recipient])
   }
   console.log(table.toString())
-  console.log(`Auditor: ${auditor}`)
+  if (auditor) console.log(`Auditor: ${auditor}`)
+  else if (fixedRecipient) console.log(`Recipient: ${fixedRecipient}`)
   console.log(`Verification rewards: ${getAddress(suite.addresses.verificationRewards)}`)
   if (options.claim) {
     const due = rows.filter(isClaimableRewardRow)

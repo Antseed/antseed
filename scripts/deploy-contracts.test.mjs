@@ -2960,6 +2960,7 @@ async function m005ObserveFixture(t) {
       const replies = {
         'identityRegistry()(address)': ADDRESS.channels,
         'emissions()(address)': ADDRESS.usageAccounting,
+        'usageAccounting()(address)': ADDRESS.usageAccounting,
         'sellerPools()(address)': ADDRESS.sellerRewardsPool,
         'pointsPolicy()(address)': ADDRESS.pointsPolicyRegistry,
         'emissionsGate()(address)': M003.gate,
@@ -3148,7 +3149,7 @@ test('M005 stays active once recorded, whatever its owner hands over or swaps, a
 
   const { auditorRegistryAddress: auditorRegistry, verificationRegistryAddress: registry, verificationRewardsAddress: rewards } = M005_ADDRESSES;
   for (const read of [
-    `${auditorRegistry} emissionsGate()(address)`, `${registry} emissionsGate()(address)`, `${registry} sellerPools()(address)`,
+    `${auditorRegistry} emissionsGate()(address)`, `${registry} emissionsGate()(address)`, `${registry} usageAccounting()(address)`,
     `${rewards} emissionsGate()(address)`, `${rewards} minterId()(bytes32)`,
     `${kbf} emissionsGate()(address)`, `${kbf} rewards()(address)`, `${kbf} sellerPools()(address)`,
     `${kbf} identityRegistry()(address)`,

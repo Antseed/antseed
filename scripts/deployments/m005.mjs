@@ -154,7 +154,7 @@ export function validateBaseline(canonical) {
 export function expectedConstructorArguments(config) {
   return {
     auditorRegistry: [config.emissionsGate, config.owner],
-    verificationRegistry: [config.emissionsGate, config.sellerPools, config.owner],
+    verificationRegistry: [config.emissionsGate, config.usageAccounting, config.owner],
     verificationRewards: [config.emissionsGate, V2_MINTER_ID, config.owner],
     kbfAuditsV2: [
       config.auditorRegistryAddress, config.verificationRewardsAddress,
@@ -214,7 +214,10 @@ export function wiringReads(checkpoint, { recorded = false } = {}) {
   const pools = { 'sellerPools()(address)': checkpoint.sellerPools };
   return {
     auditorRegistry: { ...gate, ...owned },
-    verificationRegistry: { ...gate, ...pools, ...owned },
+    verificationRegistry: {
+      ...gate, 'usageAccounting()(address)': checkpoint.usageAccounting,
+      ...(recorded ? {} : pools), ...owned,
+    },
     verificationRewards: { ...gate, 'minterId()(bytes32)': V2_MINTER_ID, ...owned },
     kbfAuditsV2: {
       ...gate, ...(recorded ? {} : { 'auditorRegistry()(address)': checkpoint.auditorRegistryAddress }),

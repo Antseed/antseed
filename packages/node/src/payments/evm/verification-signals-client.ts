@@ -23,6 +23,8 @@ export interface ServiceVerdicts {
   diff: string[];
   same: string[];
   agent?: OnChainVerificationStatus;
+  /** True when `policyActive` or `isPolicyRegistered` was confirmed false on-chain. */
+  policyInactive?: boolean;
 }
 
 const REGISTRY_IFACE = new Interface(VERIFICATION_REGISTRY_ABI);
@@ -111,6 +113,7 @@ export class VerificationV2SignalsClient {
     const rawPolicyActive = results[0]?.[0];
     const rawRegistered = registeredIndex === null ? true : results[registeredIndex]?.[0];
     const policyReadable = typeof rawPolicyActive === 'boolean' && typeof rawRegistered === 'boolean';
+    const policyConfirmedInactive = rawPolicyActive === false || rawRegistered === false;
     const policyActive = policyReadable ? rawPolicyActive && rawRegistered : false;
 
     for (const call of calls) {
@@ -135,6 +138,7 @@ export class VerificationV2SignalsClient {
         diff: withVerdict(VERIFIER_VERDICT.DIFF),
         same: withVerdict(VERIFIER_VERDICT.SAME),
         ...(agent ? { agent } : {}),
+        ...(policyConfirmedInactive ? { policyInactive: true } : {}),
       });
     }
     return out;

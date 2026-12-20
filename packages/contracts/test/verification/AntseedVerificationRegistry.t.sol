@@ -37,10 +37,11 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
 
     function test_defaults() public {
         AntseedVerificationRegistry fresh =
-            new AntseedVerificationRegistry(address(gate), address(pools), address(this));
+            new AntseedVerificationRegistry(address(gate), address(accounting), address(this));
         assertEq(fresh.maxTotalBonusBps(), 10_000);
         assertFalse(fresh.policyActive(), "points start in shadow mode");
         assertEq(fresh.enabledSlotsMask(), 0);
+        assertEq(address(fresh.usageAccounting()), address(accounting));
         assertEq(address(fresh.sellerPools()), address(pools));
         assertEq(fresh.emissionsGate(), address(gate));
         assertEq(fresh.epochStartTime(2), GENESIS + 2 * EPOCH_DURATION);
@@ -48,16 +49,20 @@ contract AntseedVerificationRegistryTest is ActivityTestBase {
 
     function test_constructorChecks() public {
         vm.expectRevert(AntseedVerificationRegistry.InvalidAddress.selector);
-        new AntseedVerificationRegistry(address(0x1234), address(pools), address(this));
+        new AntseedVerificationRegistry(address(0x1234), address(accounting), address(this));
         vm.expectRevert(AntseedVerificationRegistry.InvalidAddress.selector);
-        new AntseedVerificationRegistry(address(0), address(pools), address(this));
+        new AntseedVerificationRegistry(address(0), address(accounting), address(this));
         vm.expectRevert(AntseedVerificationRegistry.InvalidAddress.selector);
         new AntseedVerificationRegistry(address(gate), address(0x1234), address(this));
         vm.expectRevert(AntseedVerificationRegistry.InvalidAddress.selector);
         new AntseedVerificationRegistry(address(gate), address(0), address(this));
+        accounting.setSellerPools(address(0x1234));
+        vm.expectRevert(AntseedVerificationRegistry.InvalidAddress.selector);
+        new AntseedVerificationRegistry(address(gate), address(accounting), address(this));
+        accounting.setSellerPools(address(pools));
         gate.setSchedule(GENESIS, 0);
         vm.expectRevert(AntseedVerificationRegistry.InvalidValue.selector);
-        new AntseedVerificationRegistry(address(gate), address(pools), address(this));
+        new AntseedVerificationRegistry(address(gate), address(accounting), address(this));
     }
 
     function test_adminValidation() public {

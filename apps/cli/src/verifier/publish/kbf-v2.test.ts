@@ -19,6 +19,7 @@ const PAYOUT = getAddress('0x' + '5'.repeat(40))
 /** `reported`: the report of `reportedBy` (the payout address) this round. `owner`: the seller's agent owner. */
 function fakeSuite(input: {
   reported?: { verdict: number; checks: number }; payout?: string; reportedBy?: string; owner?: string; canAct?: boolean; epoch?: bigint
+  serviceStatus?: { verdict: number; diffChecks: number; validUntilEpoch: bigint }
 } = {}) {
   const submitted: unknown[] = []
   const payout = input.payout ?? SELF
@@ -30,6 +31,10 @@ function fakeSuite(input: {
     kbf: {
       reportRound: async () => 0n,
       reportKey: async () => '0x' + '00'.repeat(32),
+      serviceStatus: async () => ({
+        modelHash: modelHash(MODEL), verdict: VERIFIER_VERDICT.NONE, epoch: 0n, validUntilEpoch: 0n, updatedAt: 0n, diffChecks: 0,
+        ...input.serviceStatus,
+      }),
       reportOf: async (_key: string, reporter: string) => reportFor(reporter)?.verdict ?? VERIFIER_VERDICT.NONE,
       reportChecksOf: async (_key: string, reporter: string) => reportFor(reporter)?.checks ?? 0,
       simulateSubmit: async (_from: string, submit: unknown) => { submitted.push(submit) },
@@ -241,4 +246,37 @@ test('a tokenizer-only DIFF whose questions failed on the auditor side is droppe
   assert.equal(prepared.audit, null)
   assert.deepEqual(prepared.results, [])
   assert.deepEqual(prepared.dropped.map((entry) => [entry.agentId, entry.code]), [[7n, 'auditor-caused-undetermined']])
+})
+
+test('a SAME confirmation that passed only randomness never clears a live questions DIFF on-chain', async () => {
+  const liveQuestionsDiff = { verdict: VERIFIER_VERDICT.DIFF, diffChecks: QUESTIONS, validUntilEpoch: 14n }
+  // Confirmation repeated only `flips` and passed it (`verdictOf` yields SAME), without passing `kbf`.
+  const flipsOnlyPass: Row = {
+    agentId: '7',
+    readings: [reading('flips', 'pass'), reading('kbf', 'inconclusive')],
+    questions: 'UNDETERMINED',
+  }
+  const audit = auditOf([flipsOnlyPass])
+  audit.readings![resultTimeKey('7', SERVICE_HASH)]!.confirming = ['flips']
+  const blocked = await prepareKbfV2({
+    suite: fakeSuite({ serviceStatus: liveQuestionsDiff }).suite,
+    self: SELF,
+    audit,
+  })
+  assert.equal(blocked.audit, null)
+  assert.deepEqual(blocked.results, [])
+  assert.deepEqual(blocked.dropped.map((entry) => [entry.agentId, entry.code]), [[7n, 'live-diff-check-not-cleared']])
+
+  // Once `kbf` itself passes, SAME is allowed to replace the live questions DIFF.
+  const kbfPass: Row = {
+    agentId: '7',
+    readings: [reading('flips', 'pass'), reading('kbf', 'pass')],
+    questions: 'SAME',
+  }
+  const allowed = await prepareKbfV2({
+    suite: fakeSuite({ serviceStatus: liveQuestionsDiff }).suite,
+    self: SELF,
+    audit: auditOf([kbfPass]),
+  })
+  assert.deepEqual(allowed.results.map((entry) => [entry.agentId, entry.verdict]), [[7n, VERIFIER_VERDICT.SAME]])
 })

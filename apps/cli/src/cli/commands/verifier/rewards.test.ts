@@ -94,6 +94,16 @@ test('--recipient reads and claims credits for a prior payout address without co
   const outcomes = await claimAuditorRewards({ suite, signer, rows })
   assert.deepEqual(outcomes.map((o) => o.status), ['sent'])
   assert.deepEqual(claimedFor, [{ epoch: 3n, recipient: oldPayout }])
+
+  // Read-only `showRewards --recipient` succeeds even when the configured keystore does not exist.
+  const config = { verifier: { keystore: '/nonexistent/missing-keystore.json' } } as unknown as AntseedConfig
+  const { log } = console
+  console.log = () => {}
+  try {
+    await showRewards({ suite, config, dataDir: '/nonexistent', epochs: [3n], options: { epochs: '3', recipient: oldPayout } })
+  } finally {
+    console.log = log
+  }
 })
 
 test('v2Roster deduplicates and sorts KBF auditors in ascending address order', async () => {
