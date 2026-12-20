@@ -605,7 +605,7 @@ describe('AntseedNode incremental discovery enrichment', () => {
       expect(coldAfterIncomplete.trust).toBeUndefined();
     });
 
-    it('does not report RPC failure or restore a cached snapshot on permanent peer-not-authorized errors', async () => {
+    it('marks permanent peer-not-authorized errors as cleared without reporting RPC failure or restoring cached snapshots', async () => {
       const node = new AntseedNode({ role: 'buyer' });
       const contract = '0x' + '1'.repeat(40);
       const withContract = (): PeerInfo => ({
@@ -613,6 +613,7 @@ describe('AntseedNode incremental discovery enrichment', () => {
         metadata: { sellerContract: contract } as unknown as PeerInfo['metadata'],
       });
       const reportFailure = vi.fn();
+      (node as any)._started = true;
       (node as any)._rpcHealth = { reachable: true, reportFailure, stop: vi.fn() };
       (node as any)._sellerAddressResolver = {
         resolveSellerAddress: vi.fn().mockResolvedValue(contract),
@@ -625,17 +626,43 @@ describe('AntseedNode incremental discovery enrichment', () => {
       (node as any)._sellerAddressResolver = {
         resolveSellerAddress: vi.fn().mockRejectedValue(SellerAuthorizationError.peerNotAuthorized()),
       };
+      const discovered = vi.fn();
+      node.on('peers:discovered', discovered);
       const revoked = withContract();
-      await (node as any)._enrichPeersWithOnChainStats([revoked]);
+      (node as any)._queuePartialPeerEnrichment([revoked]);
+      await (node as any)._partialPeerEnrichmentChain;
       expect(reportFailure).not.toHaveBeenCalled();
+      expect(revoked.onChainStatsCleared).toBe('unauthorized');
       expect(revoked.onChainAgentId).toBeUndefined();
+      expect(revoked.onChainReputationScore).toBeUndefined();
+      expect(revoked.trust).toBeUndefined();
+      expect(discovered).toHaveBeenCalledTimes(1);
+      expect(discovered.mock.calls[0]![0][0]?.onChainStatsCleared).toBe('unauthorized');
+
+      // External verification finishing on an unauthorized peer must not score it.
+      revoked.verificationResults = {
+        verified: true,
+        checkedAtMs: Date.now(),
+        domains: [],
+        github: [{ username: 'octocat', repository: 'proof', peerId: revoked.peerId, verified: true, checkedAtMs: Date.now() }],
+        identityHistory: {
+          version: 1,
+          identities: [{
+            kind: 'github', claim: 'octocat', identityId: 'github:42', status: 'available', fetchedAtMs: Date.now(),
+            createdAtMs: Date.now() - 10 * 365.25 * 86_400_000,
+            projects: [{ id: 1, name: 'p1', createdAtMs: Date.now() - 4 * 365.25 * 86_400_000, stars: 100, archived: false }],
+          }],
+        },
+      };
+      (node as any)._applyTrustAfterExternalVerification(revoked);
       expect(revoked.onChainReputationScore).toBeUndefined();
       expect(revoked.trust).toBeUndefined();
     });
 
-    it('scores and emits a confirmed unregistered seller with verified identity once the registry confirms no agent id', async () => {
+    it('marks confirmed unregistered sellers as cleared and emits them with or without verified identity', async () => {
       const node = new AntseedNode({ role: 'buyer' });
       const peer = peerWithIdentityAndFreeModel();
+      const plainPeer = makePeer('b'.repeat(40));
       const now = Date.now();
       const { proofFetch, collector } = stubGithubProof(peer.peerId, now);
       (node as any)._identityHistoryCollector = collector;
@@ -649,12 +676,17 @@ describe('AntseedNode incremental discovery enrichment', () => {
         // Pending on-chain check: must not score yet.
         expect(peer.onChainReputationScore).toBeUndefined();
 
-        // Registry confirms agentId === 0 (unregistered): identity + free-model score is now authoritative and emitted.
-        (node as any)._queuePartialPeerEnrichment([peer]);
+        // Registry confirms agentId === 0 (unregistered): identity + free-model score is authoritative,
+        // and both peers carry onChainStatsCleared: 'unregistered' so BuyerProxy drops any stale chain snapshot.
+        (node as any)._queuePartialPeerEnrichment([peer, plainPeer]);
         await (node as any)._partialPeerEnrichmentChain;
+        expect(peer.onChainStatsCleared).toBe('unregistered');
         expect(peer.onChainReputationScore).toBeGreaterThan(20);
         expect(peer.trust?.identity?.kind).toBe('github');
-        expect(discovered.mock.calls.at(-1)?.[0]?.[0]?.onChainReputationScore).toBe(peer.onChainReputationScore);
+        expect(plainPeer.onChainStatsCleared).toBe('unregistered');
+        expect(plainPeer.onChainReputationScore).toBeUndefined();
+        const emitted = discovered.mock.calls.at(-1)?.[0] as PeerInfo[];
+        expect(emitted.map((p) => p.peerId).sort()).toEqual([peer.peerId, plainPeer.peerId]);
       } finally {
         proofFetch.mockRestore();
         await node.stop();

@@ -24,7 +24,7 @@ import {
   SELLER_SELF_HEALTH_FAILING_CODE,
   isFreeTierExhaustedResponse,
   isRequestFreeByPrice,
-  computeTrustScore,
+  applyTrustScore,
   decodeSweepRequest,
   faultAttributionOf,
   faultCodeOf,
@@ -833,6 +833,12 @@ const ON_CHAIN_SNAPSHOT_FIELDS = [
   'onChainReputationScore',
   'trust',
 ] as const satisfies readonly (keyof PeerInfo)[]
+const ON_CHAIN_VERDICT_FIELDS = [
+  'onChainDiffServices',
+  'onChainSameServices',
+  'onChainVerificationStatus',
+  'onChainVerificationFetchedAt',
+] as const satisfies readonly (keyof PeerInfo)[]
 
 function normalizeSellerContract(contract: string | undefined): string | null {
   return contract ? contract.toLowerCase().replace(/^0x/, '') : null
@@ -840,6 +846,17 @@ function normalizeSellerContract(contract: string | undefined): string | null {
 
 function peerSellerContract(peer: PeerInfo): string | null {
   return normalizeSellerContract(peer.metadata?.sellerContract)
+}
+
+function verificationClaimsKey(peer: PeerInfo): string | null {
+  const verifications = peer.metadata?.verifications
+  const domainCount = verifications?.domains?.length ?? 0
+  const githubCount = verifications?.github?.length ?? 0
+  if (domainCount + githubCount === 0) return null
+  return JSON.stringify({
+    domains: verifications?.domains ?? [],
+    github: verifications?.github ?? [],
+  })
 }
 
 function hasRawOnChainSignals(peer: PeerInfo): boolean {
@@ -857,37 +874,52 @@ function mergeOnChainTrust(mergedPeer: PeerInfo, peer: PeerInfo, prev: PeerInfo,
     && peerSellerContract(peer) !== peerSellerContract(prev)
   const incomingHasChainStats = typeof peer.onChainStatsFetchedAt === 'number'
   const prevHasChainStats = typeof prev.onChainStatsFetchedAt === 'number'
+  const verificationResultsChanged = mergedPeer.verificationResults !== prev.verificationResults
 
-  const copyField = <K extends (typeof ON_CHAIN_SNAPSHOT_FIELDS)[number]>(source: PeerInfo, field: K): void => {
+  const copyField = <K extends keyof PeerInfo>(source: PeerInfo, field: K): void => {
     if (source[field] !== undefined) mergedPeer[field] = source[field]
     else delete mergedPeer[field]
   }
-
-  if (sellerContractChanged) {
-    for (const field of ON_CHAIN_SNAPSHOT_FIELDS) copyField(peer, field)
-    if (peer.onChainDiffServices === undefined) delete mergedPeer.onChainDiffServices
-    if (peer.onChainSameServices === undefined) delete mergedPeer.onChainSameServices
-    if (peer.onChainVerificationStatus === undefined) delete mergedPeer.onChainVerificationStatus
-    if (peer.onChainVerificationFetchedAt === undefined) delete mergedPeer.onChainVerificationFetchedAt
+  const clearAllOnChainFields = (): void => {
+    for (const field of ON_CHAIN_SNAPSHOT_FIELDS) delete mergedPeer[field]
+    for (const field of ON_CHAIN_VERDICT_FIELDS) delete mergedPeer[field]
   }
 
-  if (incomingHasChainStats) {
-    if (peer.verificationResults === undefined && prev.verificationResults !== undefined && hasRawOnChainSignals(mergedPeer)) {
-      const combined = computeTrustScore(mergedPeer, now)
-      if (combined) {
-        mergedPeer.trust = combined
-        mergedPeer.onChainReputationScore = combined.score
-      }
+  delete mergedPeer.onChainStatsCleared
+
+  let shouldRescore = false
+  if (peer.onChainStatsCleared === 'unauthorized') {
+    clearAllOnChainFields()
+  } else if (peer.onChainStatsCleared === 'unregistered') {
+    clearAllOnChainFields()
+    if (mergedPeer.verificationResults !== undefined) {
+      shouldRescore = true
+    } else if (peer.onChainReputationScore !== undefined) {
+      mergedPeer.onChainReputationScore = peer.onChainReputationScore
+      if (peer.trust !== undefined) mergedPeer.trust = peer.trust
     }
-  } else if (prevHasChainStats && !sellerContractChanged) {
+  } else if (sellerContractChanged) {
+    for (const field of ON_CHAIN_SNAPSHOT_FIELDS) copyField(peer, field)
+    for (const field of ON_CHAIN_VERDICT_FIELDS) copyField(peer, field)
+    if (incomingHasChainStats && peer.verificationResults === undefined && mergedPeer.verificationResults !== undefined && hasRawOnChainSignals(mergedPeer)) {
+      shouldRescore = true
+    }
+  } else if (incomingHasChainStats) {
+    if (peer.verificationResults === undefined && mergedPeer.verificationResults !== undefined && hasRawOnChainSignals(mergedPeer)) {
+      shouldRescore = true
+    }
+  } else if (prevHasChainStats) {
     for (const field of ON_CHAIN_SNAPSHOT_FIELDS) copyField(prev, field)
-    if (peer.verificationResults !== undefined && hasRawOnChainSignals(mergedPeer)) {
-      const combined = computeTrustScore(mergedPeer, now)
-      if (combined) {
-        mergedPeer.trust = combined
-        mergedPeer.onChainReputationScore = combined.score
-      }
+    if ((peer.verificationResults !== undefined || verificationResultsChanged) && hasRawOnChainSignals(mergedPeer)) {
+      shouldRescore = true
     }
+  } else if (verificationResultsChanged && mergedPeer.verificationResults === undefined && peer.onChainReputationScore === undefined) {
+    delete mergedPeer.onChainReputationScore
+    delete mergedPeer.trust
+  }
+
+  if (shouldRescore) {
+    applyTrustScore(mergedPeer, now)
   }
 }
 /**
@@ -1442,11 +1474,7 @@ export function parsePersistedPeers(
     // computing an off-chain identity+free-model score. When nothing scoreable
     // was persisted, keep whatever score the row carried.
     if (!(entry.onChainReputationScore === null && peer.onChainStatsFetchedAt === undefined)) {
-      const trust = computeTrustScore(peer, nowMs)
-      if (trust) {
-        peer.trust = trust
-        peer.onChainReputationScore = trust.score
-      }
+      applyTrustScore(peer, nowMs)
     }
     peers.push(peer)
   }
@@ -2088,7 +2116,7 @@ export class BuyerProxy {
   private _policyFacts(
     peer: PeerInfo,
     offer: NetworkServiceOffer | null,
-    options: { includeFreeOnlyPricing?: boolean; targetProtocol?: ServiceApiProtocol | null } = {},
+    options: { includeFreeOnlyPricing?: boolean; targetProtocol?: ServiceApiProtocol | null; chainRpcUnreachable?: boolean } = {},
   ): PolicyPeerFacts {
     const score = normalizedModelReputationScore(peer)
     // Trust is judged per model on every path (automatic, pinned, offer listing): a live DIFF
@@ -2100,10 +2128,11 @@ export class BuyerProxy {
     const freeBillingRoute = includeFreeOnly
       ? isOfferFreeByPrice(peer, offer, options.targetProtocol)
       : undefined
+    const chainRpcUnreachable = options.chainRpcUnreachable ?? this._isChainRpcUnreachable()
     return {
       peerId: peer.peerId,
       trustScore: modelTrust.trust,
-      ...(modelTrust.trust === null && this._isChainRpcUnreachable() ? { trustUnavailable: true } : {}),
+      ...(modelTrust.trust === null && chainRpcUnreachable ? { trustUnavailable: true } : {}),
       ...(modelTrust.cut ? { trustPenalty: diffTrustPenalty(modelTrust.raw) } : {}),
       reputation: score,
       inputUsdPerMillion: offer?.inputUsdPerMillion ?? null,
@@ -2328,6 +2357,7 @@ export class BuyerProxy {
     let candidates: typeof ranked
     const routingPreferences = this._routingPreferences
     const advanceRotation = input.deterministic !== true
+    const chainRpcUnreachable = this._isChainRpcUnreachable()
     if (requestPolicy && effectivePolicy) {
       // Exclusions from the merged chain, reported per level: the gateway's
       // policy on raw trust, the buyer's preferences on the effective trust
@@ -2337,7 +2367,11 @@ export class BuyerProxy {
       const buyerPreferences = this._buyerPreferencePolicy()
       const includeFreeOnlyPricing = isFreeOnlyPolicy(requestPolicy)
       const allowed = ranked.filter((candidate) => {
-        const facts = this._policyFacts(candidate.peer, candidate.offer, { includeFreeOnlyPricing, targetProtocol: candidate.targetProtocol })
+        const facts = this._policyFacts(candidate.peer, candidate.offer, {
+          includeFreeOnlyPricing,
+          targetProtocol: candidate.targetProtocol,
+          chainRpcUnreachable,
+        })
         const reasons = policyExclusionReasons(requestPolicy, facts)
         if (includeFreeOnlyPricing && candidate.nativeBillingReason) {
           reasons.push(candidate.nativeBillingReason)
@@ -2370,7 +2404,7 @@ export class BuyerProxy {
               candidate.peerId,
               modelRouteReputationScore(candidate),
               trustPenalty(candidate),
-              this._isChainRpcUnreachable(),
+              chainRpcUnreachable,
             ),
           )
         }
@@ -3310,17 +3344,34 @@ export class BuyerProxy {
     // and losing it on each refresh would defeat the carry-forward tracking.
     const merged: PeerInfo[] = incoming.map((peer) => {
       const prev = prevById.get(peer.peerId)
-      if (!prev) return peer
+      if (!prev) {
+        const nextPeer: PeerInfo = { ...peer }
+        delete nextPeer.onChainStatsCleared
+        if (peer.onChainStatsCleared === 'unauthorized') {
+          delete nextPeer.onChainReputationScore
+          delete nextPeer.trust
+        }
+        return nextPeer
+      }
+      const incomingHasMetadata = peer.metadata !== undefined
       const metadata = peer.metadata || prev.metadata
         ? { ...(prev.metadata ?? {}), ...(peer.metadata ?? {}) } as PeerMetadata
         : undefined
-      if (metadata && peer.metadata !== undefined && !peer.metadata.sellerContract) {
-        delete metadata.sellerContract
+      if (metadata && incomingHasMetadata) {
+        if (!peer.metadata!.sellerContract) delete metadata.sellerContract
+        if (!peer.metadata!.verifications) delete metadata.verifications
       }
       const mergedPeer: PeerInfo = {
         ...prev,
         ...peer,
         ...(metadata ? { metadata } : {}),
+      }
+      if (peer.verificationResults === undefined && incomingHasMetadata) {
+        const prevClaimsKey = verificationClaimsKey(prev)
+        const incomingClaimsKey = verificationClaimsKey(peer)
+        if (incomingClaimsKey === null || incomingClaimsKey !== prevClaimsKey) {
+          delete mergedPeer.verificationResults
+        }
       }
       // The seller's announced catalog comes only from this scan: a seller
       // that stopped advertising a service (for example after failed health

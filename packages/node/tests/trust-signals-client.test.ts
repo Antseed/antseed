@@ -122,40 +122,17 @@ describe('TrustSignalsClient', () => {
     expect(noEpoch.unregistered.has(SELLER_A)).toBe(false);
     expect(noEpoch.unregistered.has(SELLER_C)).toBe(true);
 
-    // Failed usage read for SELLER_A only: SELLER_A omitted, SELLER_B still returned.
-    const partialUsage = await new TrustSignalsClient(
-      fakeProvider(true, (method, seller) => method === 'sellerPointsByEpoch' && seller === SELLER_A).provider,
-      addresses,
-    ).readWithMisses([SELLER_A, SELLER_B]);
-    expect(partialUsage.signals.has(SELLER_A)).toBe(false);
-    expect(partialUsage.unregistered.has(SELLER_A)).toBe(false);
-    expect(partialUsage.signals.has(SELLER_B)).toBe(true);
-
-    // Failed pool weight read for SELLER_A only: SELLER_A omitted, SELLER_B still returned.
-    const partialPower = await new TrustSignalsClient(
-      fakeProvider(true, (method, _seller, agentId) => method === 'poolWeightAtEpoch' && agentId === 7n).provider,
-      addresses,
-    ).readWithMisses([SELLER_A, SELLER_B]);
-    expect(partialPower.signals.has(SELLER_A)).toBe(false);
-    expect(partialPower.unregistered.has(SELLER_A)).toBe(false);
-    expect(partialPower.signals.has(SELLER_B)).toBe(true);
-
-    // Failed wash-trading verdict read when washTradingRegistry is configured: SELLER_A omitted.
-    const partialWash = await new TrustSignalsClient(
-      fakeProvider(true, (method, seller) => method === 'isProvenWashTrader' && seller === SELLER_A).provider,
-      addresses,
-    ).readWithMisses([SELLER_A, SELLER_B]);
-    expect(partialWash.signals.has(SELLER_A)).toBe(false);
-    expect(partialWash.unregistered.has(SELLER_A)).toBe(false);
-    expect(partialWash.signals.has(SELLER_B)).toBe(true);
-
-    // Failed getAgentStats read for SELLER_A only: SELLER_A omitted, SELLER_B still returned.
-    const partialStats = await new TrustSignalsClient(
-      fakeProvider(true, (method, _seller, agentId) => method === 'getAgentStats' && agentId === 7n).provider,
-      addresses,
-    ).readWithMisses([SELLER_A, SELLER_B]);
-    expect(partialStats.signals.has(SELLER_A)).toBe(false);
-    expect(partialStats.unregistered.has(SELLER_A)).toBe(false);
-    expect(partialStats.signals.has(SELLER_B)).toBe(true);
+    const perSellerFailures: Array<{ label: string; shouldFail: FailPredicate }> = [
+      { label: 'sellerPointsByEpoch', shouldFail: (method, seller) => method === 'sellerPointsByEpoch' && seller === SELLER_A },
+      { label: 'poolWeightAtEpoch', shouldFail: (method, _seller, agentId) => method === 'poolWeightAtEpoch' && agentId === 7n },
+      { label: 'isProvenWashTrader', shouldFail: (method, seller) => method === 'isProvenWashTrader' && seller === SELLER_A },
+      { label: 'getAgentStats', shouldFail: (method, _seller, agentId) => method === 'getAgentStats' && agentId === 7n },
+    ];
+    for (const { label, shouldFail } of perSellerFailures) {
+      const result = await new TrustSignalsClient(fakeProvider(true, shouldFail).provider, addresses).readWithMisses([SELLER_A, SELLER_B]);
+      expect(result.signals.has(SELLER_A), `${label}: omit failed seller from signals`).toBe(false);
+      expect(result.unregistered.has(SELLER_A), `${label}: omit failed seller from unregistered`).toBe(false);
+      expect(result.signals.has(SELLER_B), `${label}: keep healthy seller`).toBe(true);
+    }
   });
 });

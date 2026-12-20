@@ -146,6 +146,14 @@ export interface PeerInfo {
    * Used to throttle repeat chain reads across discovery cycles.
    */
   onChainStatsFetchedAt?: number;
+  /**
+   * Authoritative negative outcome from the buyer's on-chain check:
+   * - `'unregistered'`: registry confirmed the seller has no agent id
+   * - `'unauthorized'`: seller contract confirmed this peer is not an authorized operator
+   * Consumed by BuyerProxy when merging peer updates so stale cached on-chain
+   * snapshots are cleared instead of restored. Not persisted.
+   */
+  onChainStatsCleared?: 'unregistered' | 'unauthorized';
   /** Full peer metadata, if available (set after metadata resolution). */
   metadata?: PeerMetadata;
   /** Buyer-computed results for external ownership claims announced in metadata. */

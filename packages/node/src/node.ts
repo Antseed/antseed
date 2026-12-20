@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { IDENTITY_HISTORY_TTL_MS, IdentityHistoryCollector } from './reputation/identity-history.js';
-import { computeTrustScore } from './reputation/trust-score.js';
+import { applyTrustScore } from './reputation/trust-score.js';
 import { TrustSignalsClient, type TrustSignals } from './payments/evm/trust-signals-client.js';
 import { VerificationSignalsClient, type ServiceVerdicts } from './payments/evm/verification-signals-client.js';
 import { VERIFICATION_STATUS_STALE_MAX_MS, verificationServiceKey } from './reputation/model-reputation.js';
@@ -146,14 +146,6 @@ import {
   isValidBuyerIdentityName,
 } from "./buyer-identity-context.js";
 
-/** Store the trust score on the peer; leaves the fields untouched when the peer is unscored. */
-function applyTrust(peer: PeerInfo): void {
-  const trust = computeTrustScore(peer);
-  if (!trust) return;
-  peer.trust = trust;
-  peer.onChainReputationScore = trust.score;
-}
-
 /** How long an on-chain trust read of a peer is reused before it is read again. */
 export const ON_CHAIN_STATS_TTL_MS = 120_000;
 /**
@@ -208,6 +200,7 @@ function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number): 
   if (read.washFlagged !== undefined) p.onChainWashFlagged = read.washFlagged;
   if (read.washShareBps !== undefined) p.onChainWashShareBps = read.washShareBps;
   p.onChainStatsFetchedAt = fetchedAt;
+  delete p.onChainStatsCleared;
 }
 
 export type { Provider, ProviderStreamCallbacks };
@@ -1277,7 +1270,8 @@ export class AntseedNode extends EventEmitter {
       }
       const enriched = peersToEnrich.filter((peer) =>
         typeof peer.onChainStatsFetchedAt === "number"
-        || typeof peer.onChainReputationScore === "number",
+        || typeof peer.onChainReputationScore === "number"
+        || peer.onChainStatsCleared !== undefined,
       );
       if (enriched.length === 0) {
         return;
@@ -1407,17 +1401,18 @@ export class AntseedNode extends EventEmitter {
    * slower chain read never produces a partial identity+free-model score.
    */
   private _applyTrustAfterExternalVerification(peer: PeerInfo): void {
+    if (peer.onChainStatsCleared === 'unauthorized') return;
     if (!this._trustSignalsClient || typeof peer.onChainStatsFetchedAt === 'number') {
-      applyTrust(peer);
+      applyTrustScore(peer);
       return;
     }
     const cached = this._onChainStatsCache.get(peer.peerId);
     if (cached && cached.sellerContract === sellerContractOf(peer)) {
       if (cached.signals) {
         applyTrustSignals(peer, cached.signals, cached.fetchedAt);
-        applyTrust(peer);
+        applyTrustScore(peer);
       } else if (Date.now() - cached.fetchedAt < ON_CHAIN_STATS_MISS_TTL_MS) {
-        applyTrust(peer);
+        applyTrustScore(peer);
       }
     }
   }
@@ -1531,7 +1526,7 @@ export class AntseedNode extends EventEmitter {
       else delete peer.onChainVerificationStatus;
       peer.onChainVerificationFetchedAt = entry.fetchedAt;
       // The trust score carries the verification multiplier: recompute it from its parts.
-      applyTrust(peer);
+      applyTrustScore(peer);
     };
     const stale = new Map<number, string[]>();
     for (const target of targets) {
@@ -1582,7 +1577,7 @@ export class AntseedNode extends EventEmitter {
         delete target.peer.onChainSameServices;
         delete target.peer.onChainVerificationStatus;
         delete target.peer.onChainVerificationFetchedAt;
-        applyTrust(target.peer);
+        applyTrustScore(target.peer);
         continue;
       }
       apply(target.peer, target.services, entry);
@@ -1604,6 +1599,7 @@ export class AntseedNode extends EventEmitter {
         applyTrustSignals(p, signals, fetchedAt);
         peersWithCompleteStats.add(p);
       } else if (typeof p.onChainStatsFetchedAt !== 'number' && typeof p.onChainReputationScore !== 'number') {
+        p.onChainStatsCleared = 'unregistered';
         peersWithCompleteStats.add(p);
       }
     };
@@ -1611,8 +1607,7 @@ export class AntseedNode extends EventEmitter {
     const restoreCachedSnapshot = (p: PeerInfo): void => {
       const previous = this._onChainStatsCache.get(p.peerId);
       if (previous?.signals && previous.sellerContract === sellerContractOf(p)) {
-        applyTrustSignals(p, previous.signals, previous.fetchedAt);
-        peersWithCompleteStats.add(p);
+        applyResolved(p, previous.signals, previous.fetchedAt);
       }
     };
 
@@ -1654,6 +1649,7 @@ export class AntseedNode extends EventEmitter {
         // a cached snapshot from an earlier authorization.
         if (err instanceof SellerAuthorizationError && err.code === 'peer-not-authorized') {
           this._onChainStatsCache.delete(p.peerId);
+          p.onChainStatsCleared = 'unauthorized';
           continue;
         }
         hadRpcFailure = true;
@@ -1722,7 +1718,7 @@ export class AntseedNode extends EventEmitter {
         p.onChainSybilRisk = sybil.risk;
         p.onChainSybilFlags = sybil.flags;
       }
-      applyTrust(p);
+      applyTrustScore(p);
     }
   }
 

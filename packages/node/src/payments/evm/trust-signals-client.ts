@@ -127,8 +127,10 @@ export class TrustSignalsClient {
 
   /**
    * Like `read`, and also reports which sellers the registry confirmed have
-   * no agent id, so a caller can tell them apart from sellers whose agent-id
-   * read failed (e.g. a throttled call), which are in neither.
+   * no agent id, so a caller can tell them apart from sellers omitted from
+   * both `signals` and `unregistered` — which failed either their agent-id
+   * lookup or any required configured scoring read (such as `currentEpoch`,
+   * channel stats, pool power, usage points, or wash-trading status).
    */
   async readWithMisses(sellers: readonly string[]): Promise<{ signals: Map<string, TrustSignals>; unregistered: Set<string> }> {
     const out = new Map<string, TrustSignals>();

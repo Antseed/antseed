@@ -204,3 +204,15 @@ function verificationMultiplierBps(peer: PeerInfo, nowMs: number): number | null
 export function trustScore(peer: PeerInfo, nowMs = Date.now()): number | null {
   return computeTrustScore(peer, nowMs)?.score ?? null;
 }
+
+/**
+ * Compute and store the trust score on the peer; leaves the fields untouched
+ * when the peer is unscored.
+ */
+export function applyTrustScore(peer: PeerInfo, nowMs = Date.now()): TrustBreakdown | null {
+  const trust = computeTrustScore(peer, nowMs);
+  if (!trust) return null;
+  peer.trust = trust;
+  peer.onChainReputationScore = trust.score;
+  return trust;
+}

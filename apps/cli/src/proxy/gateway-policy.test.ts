@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import type { PeerInfo, SerializedHttpRequest, UnitBillingComponentV1 } from '@antseed/node'
+import { AntseedNode, SellerAddressResolver, computeTrustScore, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
 import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
 import { BUYER_IDENTITY_HEADER } from './request-utils.js'
@@ -2181,4 +2181,154 @@ test('route-preview marks unavailable on-chain trust clearly when RPC is unreach
   assert.equal(candidateAfter.trustScore, 72.67)
   assert.ok(candidateAfter.reasons.every((reason) => !reason.includes('trust') && !reason.includes('unavailable')))
   assert.equal((await chat(h, withPolicy({ minTrustScore: 60 }))).status, 200)
+})
+
+test('revoked operator, confirmed unregistered, and withdrawn identity claims drop previously verified sellers below minTrustScore', async (t) => {
+  const now = Date.now()
+  const contract = '0x' + '9'.repeat(40)
+  const makeMetadata = (peerId: PeerInfo['peerId'], verifications?: NonNullable<PeerInfo['metadata']>['verifications']): PeerInfo['metadata'] => ({
+    peerId,
+    version: 10,
+    providers: [],
+    region: 'unknown',
+    timestamp: now,
+    signature: '00'.repeat(65),
+    sellerContract: contract,
+    ...(verifications ? { verifications } : {}),
+  })
+  const makeGithubVerification = (peerId: PeerInfo['peerId']) => ({
+    verified: true,
+    checkedAtMs: now,
+    domains: [],
+    github: [{ username: 'octocat', repository: 'proof', peerId, verified: true, checkedAtMs: now }],
+    identityHistory: {
+      version: 1 as const,
+      identities: [{
+        kind: 'github' as const, claim: 'octocat', identityId: 'github:42', status: 'available' as const, fetchedAtMs: now,
+        createdAtMs: now - 10 * 365.25 * 86_400_000,
+        projects: Array.from({ length: 8 }, (_, index) => ({
+          id: index + 1, name: `project-${index}`, createdAtMs: now - 4 * 365.25 * 86_400_000,
+          stars: 100, archived: false,
+        })),
+      }],
+    },
+  })
+
+  // 1. Revoked operator: node rejects with peer-not-authorized -> BuyerProxy clears score -> fails minTrustScore: 60.
+  const revokedPeer: PeerInfo = {
+    ...makePeer('a', { input: 1, output: 1, trust: 75 }),
+    metadata: makeMetadata('a'.repeat(40) as PeerInfo['peerId']),
+    onChainAgentId: 7,
+    onChainStatsFetchedAt: now,
+  }
+  const h1 = await startHarness(t, [revokedPeer], { routingPreferences: prefs60 })
+  ;(h1.proxy as any)._getPeers = async () => (h1.proxy as any)._cachedPeers
+  assert.equal((await chat(h1, withPolicy({ minTrustScore: 60 }))).status, 200)
+
+  const node = new AntseedNode({ role: 'buyer' })
+  t.after(() => node.stop())
+  ;(node as any)._started = true
+  ;(node as any)._sellerAddressResolver = new SellerAddressResolver({
+    isOperator: async () => false,
+  })
+  ;(node as any)._trustSignalsClient = {
+    readWithMisses: async () => ({ signals: new Map(), unregistered: new Set() }),
+  }
+  const freshAfterRevoke: PeerInfo = {
+    ...makePeer('a', { input: 1, output: 1, trust: 0 }),
+    onChainReputationScore: undefined,
+    metadata: makeMetadata('a'.repeat(40) as PeerInfo['peerId']),
+  }
+  await (node as any)._enrichPeersWithOnChainStats([freshAfterRevoke])
+  assert.equal(freshAfterRevoke.onChainStatsCleared, 'unauthorized')
+  ;(h1.proxy as any)._replacePeers([freshAfterRevoke])
+
+  const previewRevoked = await (await fetch(`${h1.url}/_antseed/route-preview?model=gpt-5`, { headers: withPolicy({ minTrustScore: 60 }) })).json() as {
+    candidates: Array<{ peerId: string; eligible: boolean; trustScore: number | null }>
+  }
+  assert.equal(previewRevoked.candidates[0]?.eligible, false)
+  assert.equal(previewRevoked.candidates[0]?.trustScore, null)
+  assert.notEqual((await chat(h1, withPolicy({ minTrustScore: 60 }))).status, 200)
+
+  // 2. Confirmed unregistered after earlier registration: node marks unregistered -> BuyerProxy drops stale on-chain score -> fails minTrustScore: 60.
+  const unregPeer: PeerInfo = {
+    ...makePeer('b', { input: 1, output: 1, trust: 75 }),
+    metadata: makeMetadata('b'.repeat(40) as PeerInfo['peerId']),
+    onChainAgentId: 8,
+    onChainStatsFetchedAt: now,
+  }
+  const h2 = await startHarness(t, [unregPeer], { routingPreferences: prefs60 })
+  ;(h2.proxy as any)._getPeers = async () => (h2.proxy as any)._cachedPeers
+  assert.equal((await chat(h2, withPolicy({ minTrustScore: 60 }))).status, 200)
+
+  ;(node as any)._sellerAddressResolver = {
+    resolveSellerAddress: async () => contract,
+  }
+  ;(node as any)._trustSignalsClient = {
+    readWithMisses: async (sellers: string[]) => ({ signals: new Map(), unregistered: new Set(sellers) }),
+  }
+  const freshUnregistered: PeerInfo = {
+    ...makePeer('b', { input: 1, output: 1, trust: 0 }),
+    onChainReputationScore: undefined,
+    metadata: makeMetadata('b'.repeat(40) as PeerInfo['peerId']),
+  }
+  await (node as any)._enrichPeersWithOnChainStats([freshUnregistered])
+  assert.equal(freshUnregistered.onChainStatsCleared, 'unregistered')
+  ;(h2.proxy as any)._replacePeers([freshUnregistered])
+
+  const previewUnreg = await (await fetch(`${h2.url}/_antseed/route-preview?model=gpt-5`, { headers: withPolicy({ minTrustScore: 60 }) })).json() as {
+    candidates: Array<{ peerId: string; eligible: boolean; trustScore: number | null }>
+  }
+  assert.equal(previewUnreg.candidates[0]?.eligible, false)
+  assert.equal(previewUnreg.candidates[0]?.trustScore, null)
+  assert.notEqual((await chat(h2, withPolicy({ minTrustScore: 60 }))).status, 200)
+
+  // 3. Withdrawn identity claim: chain-only ~50 + identity ~18 passes minTrustScore: 60; after withdrawing verifications it drops to ~50 and fails.
+  const idPeerId = 'c'.repeat(40) as PeerInfo['peerId']
+  const verifiedIdPeer: PeerInfo = {
+    ...makePeer('c', { input: 1, output: 1, trust: 0 }),
+    metadata: makeMetadata(idPeerId, { github: [{ username: 'octocat', repository: 'proof' }] }),
+    verificationResults: makeGithubVerification(idPeerId),
+    onChainAgentId: 9,
+    onChainChannelCount: 40,
+    onChainTotalVolumeUsdcMicros: 100_000_000,
+    onChainUsageEpoch: 22,
+    onChainUsageShareBps: 100,
+    onChainPoolPowerShareBps: 200,
+    onChainWashFlagged: false,
+    onChainStatsFetchedAt: now,
+  }
+  const combinedTrust = computeTrustScore(verifiedIdPeer, now)!
+  verifiedIdPeer.trust = combinedTrust
+  verifiedIdPeer.onChainReputationScore = combinedTrust.score
+  assert.ok(combinedTrust.score > 60, `expected combined score > 60, got ${combinedTrust.score}`)
+
+  const h3 = await startHarness(t, [verifiedIdPeer], { routingPreferences: prefs60 })
+  ;(h3.proxy as any)._getPeers = async () => (h3.proxy as any)._cachedPeers
+  assert.equal((await chat(h3, withPolicy({ minTrustScore: 60 }))).status, 200)
+
+  const withdrawnPeer: PeerInfo = {
+    ...makePeer('c', { input: 1, output: 1, trust: 0 }),
+    metadata: makeMetadata(idPeerId, undefined),
+    onChainAgentId: 9,
+    onChainChannelCount: 40,
+    onChainTotalVolumeUsdcMicros: 100_000_000,
+    onChainUsageEpoch: 22,
+    onChainUsageShareBps: 100,
+    onChainPoolPowerShareBps: 200,
+    onChainWashFlagged: false,
+    onChainStatsFetchedAt: now + 1_000,
+  }
+  const chainOnlyTrust = computeTrustScore(withdrawnPeer, now + 1_000)!
+  withdrawnPeer.trust = chainOnlyTrust
+  withdrawnPeer.onChainReputationScore = chainOnlyTrust.score
+  assert.ok(chainOnlyTrust.score < 60, `expected chain-only score < 60, got ${chainOnlyTrust.score}`)
+
+  ;(h3.proxy as any)._replacePeers([withdrawnPeer])
+  const previewWithdrawn = await (await fetch(`${h3.url}/_antseed/route-preview?model=gpt-5`, { headers: withPolicy({ minTrustScore: 60 }) })).json() as {
+    candidates: Array<{ peerId: string; eligible: boolean; trustScore: number | null }>
+  }
+  assert.equal(previewWithdrawn.candidates[0]?.eligible, false)
+  assert.ok((previewWithdrawn.candidates[0]?.trustScore ?? 100) < 60)
+  assert.notEqual((await chat(h3, withPolicy({ minTrustScore: 60 }))).status, 200)
 })
