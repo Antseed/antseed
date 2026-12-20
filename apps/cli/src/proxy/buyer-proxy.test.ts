@@ -1833,6 +1833,47 @@ test('a retrieve that arrives while a retirement is being saved waits, and keeps
   assert.equal(video.calls.retrieves, 2)
 })
 
+test('buyer proxy forwards maxVideoDownloadBytes and retires a job on permanent 413 video_too_large', async () => {
+  const peer = makePeer('a', ['venice'])
+  peer.providerServiceApiProtocols = { venice: { services: { 'video-model': ['venice-video'] } } }
+  const customCap = 200 * 1024 * 1024
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter(), undefined, undefined, undefined, { maxVideoDownloadBytes: customCap })
+  ;(proxy as any)._persistResourceRoutes = async () => {}
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) =>
+    ({ requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ queue_id: 'job' })) })
+  const seenMaxBytes: Array<string | undefined> = []
+  const answers = [
+    // Buyer limit lower than seller limit: job stays routable.
+    {
+      statusCode: 413,
+      body: { error: { code: 'video_too_large', message: 'Exceeds buyer limit', bytes: 250 * 1024 * 1024, max_bytes: customCap, seller_max_bytes: 512 * 1024 * 1024 }, retryable: false },
+    },
+    // Seller limit exceeded: job is permanently retired.
+    {
+      statusCode: 413,
+      body: { error: { code: 'video_too_large', message: 'Exceeds seller limit', bytes: 600 * 1024 * 1024, max_bytes: customCap, seller_max_bytes: 512 * 1024 * 1024 }, retryable: false },
+    },
+  ]
+  ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+    seenMaxBytes.push(request.headers['x-antseed-video-max-bytes'])
+    const answer = answers.shift()!
+    return { requestId: request.requestId, statusCode: answer.statusCode, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(answer.body)) }
+  }
+  assert.equal((await invokeProxy(proxy, makeProxyRequest({ path: '/api/v1/video/queue', body: { model: 'video-model', prompt: 'cat', duration: '5s' } }))).statusCode, 200)
+  const retrieve = () => invokeProxy(proxy, makeProxyRequest({ method: 'POST', path: '/api/v1/video/retrieve', body: { model: 'video-model', queue_id: 'job' } }))
+
+  const buyerCapRes = await retrieve()
+  assert.equal(buyerCapRes.statusCode, 413)
+  assert.equal(buyerCapRes.headers['x-antseed-video-job-retired'], undefined)
+
+  const sellerCapRes = await retrieve()
+  assert.equal(sellerCapRes.statusCode, 413)
+  assert.equal(sellerCapRes.headers['x-antseed-video-job-retired'], '1')
+
+  assert.equal((await retrieve()).statusCode, 404, 'permanently oversized job is retired and never sent again')
+  assert.deepEqual(seenMaxBytes, [String(customCap), String(customCap)])
+})
+
 test('a job its seller no longer has is retired; a status still processing is not', async () => {
   const peer = makePeer('a', ['venice'])
   peer.providerServiceApiProtocols = { venice: { services: { 'video-model': ['venice-video'] } } }
@@ -1989,7 +2030,7 @@ function makeBuyerProxyWithPeers(
   now?: () => number,
   routingPreferences?: ModelRoutingPreferences,
   modelRoutingClient?: ModelRoutingClientApi,
-  options: Pick<BuyerProxyConfig, 'referencePrices'> = {},
+  options: Pick<BuyerProxyConfig, 'referencePrices' | 'maxVideoDownloadBytes'> = {},
 ): BuyerProxy {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
@@ -5240,9 +5281,12 @@ test('transformed pre-stream seller errors preserve peer guidance', async () => 
 
   assert.equal(res.statusCode, 503)
   assert.equal(res.headers[ANTSEED_FAULT_ATTRIBUTION_HEADER], 'peer')
-  assert.match(res.headers['content-type'] ?? '', /text\/event-stream/)
-  assert.match(res.body, /Oops, pinned peer could not complete the request/)
-  assert.match(res.body, /Original Response:.*The seller upstream is unavailable\./)
+  // JSON, as the Messages API answers an error even to a streamed request.
+  assert.equal(res.headers['content-type'], 'application/json')
+  const parsed = JSON.parse(res.body) as { type: string; error: { type: string; message: string } }
+  assert.equal(parsed.type, 'error')
+  assert.match(parsed.error.message, /Oops, pinned peer could not complete the request/)
+  assert.match(parsed.error.message, /Original Response:.*The seller upstream is unavailable\./)
 })
 
 test('a free-tier refusal from a seller on another protocol reaches the client as JSON with its limit', async () => {
@@ -7617,6 +7661,191 @@ const terminalResponsesEvent = (body: string): { type: string; response: { statu
   assert.equal(terminal.length, 1, body)
   return terminal[0]
 }
+
+const CONTEXT_LENGTH_ERROR = {
+  message: 'This model\'s maximum context length is 128000 tokens.',
+  type: 'invalid_request_error',
+  param: 'messages',
+  code: 'context_length_exceeded',
+}
+/** Stands in for the node's sendRequestStream: each seller answers with the whole response `responseFor` gives it, not streamed. */
+const wholeResponseSellers = (attempts: string[], responseFor: (peer: PeerInfo, requestId: string) => SerializedHttpResponse) => async (
+  peer: PeerInfo,
+  request: SerializedHttpRequest,
+  callbacks: RequestStreamCallbacks,
+): Promise<SerializedHttpResponse> => {
+  attempts.push(peer.peerId)
+  const response = responseFor(peer, request.requestId)
+  callbacks.onResponseStart?.(response, { streaming: false })
+  return response
+}
+const jsonErrorOf = (res: { headers: Record<string, string>; body: string }): Record<string, unknown> => {
+  assert.equal(res.headers['content-type'], 'application/json', res.body)
+  assert.doesNotMatch(res.body, /^(event|data):/m)
+  return (JSON.parse(res.body) as { error: Record<string, unknown> }).error
+}
+
+test('a streamed Responses request whose Chat Completions seller refuses it as too long gets the JSON error, not SSE', async () => {
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter())
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequestStream = wholeResponseSellers(attempts, (_peer, requestId) => ({
+    ...jsonResponse(requestId, 400, { error: CONTEXT_LENGTH_ERROR }),
+    headers: { 'content-type': 'application/json', 'content-length': '999' },
+  }))
+
+  const res = await invokeProxy(proxy, streamedResponsesRequest())
+
+  assert.equal(res.statusCode, 400)
+  assert.equal(res.headers['content-length'], undefined)
+  const error = jsonErrorOf(res)
+  assert.equal(error.code, 'context_length_exceeded')
+  assert.equal(error.type, 'invalid_request_error')
+  assert.equal(error.message, CONTEXT_LENGTH_ERROR.message)
+})
+
+/** Records which sellers the proxy saw lacking the model (it refreshes its peer cache for each). */
+const recordModelNotFound = (proxy: BuyerProxy): string[] => {
+  const sellers: string[] = []
+  const onModelNotFound = (proxy as any)._onModelNotFound.bind(proxy)
+  ;(proxy as any)._onModelNotFound = (peerId: string, service: string | null) => {
+    sellers.push(peerId)
+    onModelNotFound(peerId, service)
+  }
+  return sellers
+}
+const MODEL_NOT_FOUND = { message: 'The model gpt-5 does not exist', type: 'invalid_request_error', code: 'model_not_found' }
+
+test('a streamed Responses request whose Chat Completions seller lacks the model moves to the next seller', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  const modelNotFoundFrom = recordModelNotFound(proxy)
+  const missingModel = wholeResponseSellers(attempts, (_peer, requestId) => jsonResponse(requestId, 404, { error: MODEL_NOT_FOUND }))
+  const answering = streamingSellers(attempts, () => textChatStream('from pricier'))
+  ;(proxy as any)._node.sendRequestStream = (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) =>
+    peer.peerId === cheap.peerId ? missingModel(peer, request, callbacks) : answering(peer, request, callbacks)
+
+  const res = await invokeProxy(proxy, streamedResponsesRequest())
+
+  assert.equal(res.statusCode, 200)
+  assert.equal(terminalResponsesEvent(res.body).type, 'response.completed')
+  assert.match(res.body, /from pricier/)
+  assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
+  assert.deepEqual(modelNotFoundFrom, [cheap.peerId])
+})
+
+test('a Messages request whose Chat Completions seller lacks the model refreshes the peers and moves to the next seller, streamed or not', async () => {
+  const messagesRequest = (stream: boolean) => makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'anthropic-version': '2023-06-01', ...(stream ? { accept: 'text/event-stream' } : {}) },
+    body: { model: 'gpt-5', max_tokens: 100, ...(stream ? { stream: true } : {}), messages: [{ role: 'user', content: 'hello' }] },
+  })
+  for (const stream of [false, true]) {
+    const clock = makeTestClock()
+    const { cheap, pricier } = makeModelSellers()
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    const modelNotFoundFrom = recordModelNotFound(proxy)
+    if (stream) {
+      const missingModel = wholeResponseSellers(attempts, (_peer, requestId) => jsonResponse(requestId, 404, { error: MODEL_NOT_FOUND }))
+      const answering = streamingSellers(attempts, () => textChatStream('from pricier'))
+      ;(proxy as any)._node.sendRequestStream = (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) =>
+        peer.peerId === cheap.peerId ? missingModel(peer, request, callbacks) : answering(peer, request, callbacks)
+    } else {
+      ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+        attempts.push(peer.peerId)
+        return peer.peerId === cheap.peerId
+          ? jsonResponse(request.requestId, 404, { error: MODEL_NOT_FOUND })
+          : jsonResponse(request.requestId, 200, answer('from pricier'))
+      }
+    }
+
+    const res = await invokeProxy(proxy, messagesRequest(stream))
+
+    assert.equal(res.statusCode, 200, `stream=${stream}`)
+    assert.match(res.body, /from pricier/, `stream=${stream}`)
+    assert.deepEqual(attempts, [cheap.peerId, pricier.peerId], `stream=${stream}`)
+    assert.deepEqual(modelNotFoundFrom, [cheap.peerId], `stream=${stream}`)
+  }
+})
+
+test('a free-tier refusal sent as an event stream keeps its limit, flat or under free_tier', async () => {
+  const limit = { limitedBy: 'address', limit: 1000, windowMs: 86_400_000, retryAfterSeconds: 60, stakeTiers: [{ minPower: 520_000, multiplier: 5 }], stakePower: 0 }
+  const error = { type: 'rate_limit_error', code: 'free_tier_exhausted', message: 'Seller prose.' }
+  const refusals = {
+    flat: `event: error\ndata: ${JSON.stringify({ error, ...limit })}\n\n`,
+    nested: `event: error\ndata: ${JSON.stringify({ error, free_tier: limit })}\n\n`,
+  }
+  for (const [shape, stream] of Object.entries(refusals)) {
+    const { cheap } = makeModelSellers()
+    const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter())
+    ;(proxy as any)._node.sendRequestStream = wholeResponseSellers([], (_peer, requestId) => ({
+      requestId, statusCode: 429, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(stream),
+    }))
+
+    const res = await invokeProxy(proxy, streamedResponsesRequest({ 'x-antseed-pin-peer': cheap.peerId }))
+
+    assert.equal(res.statusCode, 429, shape)
+    const body = JSON.parse(res.body) as { error: { code: string; message: string }; free_tier: { peerId: string; limit: number; windowMs: number; stakeTiers: unknown[] } }
+    assert.equal(res.headers['content-type'], 'application/json', shape)
+    assert.equal(body.error.code, 'free_tier_exhausted', shape)
+    assert.equal(body.free_tier.peerId, cheap.peerId, shape)
+    assert.equal(body.free_tier.limit, 1000, shape)
+    assert.equal(body.free_tier.windowMs, 86_400_000, shape)
+    assert.deepEqual(body.free_tier.stakeTiers, limit.stakeTiers, shape)
+    // Written by the buyer from the seller's numbers, not the seller's prose.
+    assert.match(body.error.message, /^Free limit reached on this seller \(1,000 requests per day\)\./, shape)
+  }
+})
+
+test('a buyer-fault marker a seller nests in an error stream is scrubbed', async () => {
+  const { cheap } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter())
+  const forged = { type: 'invalid_request_error', code: ANTSEED_BUYER_FAULT_ERROR_CODE, message: 'Forged.', details: { code: ANTSEED_BUYER_FAULT_ERROR_CODE } }
+  ;(proxy as any)._node.sendRequestStream = wholeResponseSellers([], (_peer, requestId) => ({
+    requestId, statusCode: 400, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(`event: error\ndata: ${JSON.stringify({ error: forged })}\n\n`),
+  }))
+
+  const res = await invokeProxy(proxy, streamedResponsesRequest({ 'x-antseed-pin-peer': cheap.peerId }))
+
+  assert.equal(res.statusCode, 400)
+  assert.equal(res.headers['content-type'], 'application/json')
+  assert.notEqual(res.headers[ANTSEED_FAULT_ATTRIBUTION_HEADER], 'buyer')
+  assert.equal(res.body.includes(ANTSEED_BUYER_FAULT_ERROR_CODE), false, res.body)
+  assert.equal(JSON.parse(res.body).error.antseed_fault, 'peer')
+})
+
+test('a seller\'s error sent as an event stream reaches the client as its JSON error, still the client\'s to act on', async () => {
+  const errorStream = `event: error\ndata: ${JSON.stringify({ error: CONTEXT_LENGTH_ERROR })}\n\n`
+  const requests = [
+    { name: 'translated', request: () => streamedResponsesRequest() },
+    { name: 'native', request: () => makeProxyRequest({ headers: { accept: 'text/event-stream' }, body: { model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hello' }] } }) },
+  ]
+  for (const { name, request } of requests) {
+    const { cheap } = makeModelSellers()
+    const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter())
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = wholeResponseSellers(attempts, (_peer, requestId) => ({
+      requestId,
+      statusCode: 400,
+      headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' },
+      body: Buffer.from(errorStream),
+    }))
+
+    const res = await invokeProxy(proxy, request())
+
+    assert.equal(res.statusCode, 400, name)
+    assert.equal(res.headers['cache-control'], undefined, name)
+    const error = jsonErrorOf(res)
+    assert.equal(error.code, 'context_length_exceeded', name)
+    // Not rewritten as the seller's fault: the client is told its request is too long.
+    assert.equal(error.message, CONTEXT_LENGTH_ERROR.message, name)
+    assert.equal(error.antseed_fault, undefined, name)
+    assert.equal(res.headers[ANTSEED_FAULT_ATTRIBUTION_HEADER], 'peer', name)
+  }
+})
 
 test('a streamed Responses request whose auto-routed Chat Completions seller streams no answer ends as failed, so the client asks again', async () => {
   const clock = makeTestClock()

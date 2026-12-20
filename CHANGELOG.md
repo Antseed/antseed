@@ -6,13 +6,148 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
-### Changed
-
-- Website: the March 2026 blog post on private AI infrastructure no longer calls Antseed censorship-resistant, a claim Antseed does not make.
-
 ### Fixed
 
 - API adapter (`@antseed/api-adapter`): translated requests now keep image-only turns, image detail, inline PDFs and tool results holding text, images or PDFs; Chat Completions gets a tool result's media in a user message after the tool replies, labelled by the result's position, never by its call ID or tool name. Content sent between a tool call and its result now follows the results in Chat Completions and Messages, except assistant text sent before the first result, which stays with its call; Chat Completions leaves out assistant media. The buyer proxy (`@antseed/cli`) passes the selected service's announced input modalities, so a translated request drops the tool-result attachments, and the PDFs in user turns that hold other content, that the service does not accept. Ranking requests converted from Messages or Responses leave out tool-result attachments, inline PDFs, and Messages documents of any kind; a Chat Completions request keeps its attachments for ranking.
+- Desktop: preserve saved buyer `maxPricing` defaults above the initial `$5` input / `$30` output per 1M tokens across app restarts instead of resetting them on startup.
+- Buyer proxy, API adapter and buyer core (so browser buyers on the web SDK too): a seller's error before any answer (such as a 400 `context_length_exceeded` or a 404 `model_not_found`) now reaches a streaming client as a JSON error, as the OpenAI and Anthropic APIs send it (a translated Anthropic error takes the error type the Messages API gives its status), instead of as SSE frames that coding agents and the official SDKs could not parse. A seller error sent as an event stream is read the same way, so a request that is too long stays the client's to fix, a missing model still moves to the next seller (also when the client speaks Anthropic Messages) and a free-tier refusal keeps its limit.
+
+## 2026-12-19 — CLI 0.1.285, Desktop 0.2.116
+
+### Packages
+
+- `@antseed/cli@0.1.285`
+
+### Desktop
+
+- `@antseed/desktop@0.2.116`
+
+### Added
+
+- Stake-backed usage policy (contracts): `AntseedStakeBackedUsagePolicy` is an opt-in points modifier that caps the seller points each pool earns per epoch at `pointsPerAnts x` the pool's committed stake, scaled by what the modifiers before it do to the seller's points, so a verification bonus raises the cap and a penalty lowers it. Committed stake is a lower bound, from the pool's power and active stake this epoch, on the stake active now with more than 10 epochs of lock left: max lock counts in full, shorter locks count less, and stake that has not activated, a position moving in, or stake with 10 epochs or fewer left counts nothing. Usage above the cap still settles in USDC and earns no seller or staker points; buyers keep `buyerBpsAboveCap` of their points above it (0 by default). The owner sets both (`pointsPerAnts` 0 turns the policy off), and a change applies to the next settlement. It applies only while it is the last points modifier; anywhere else it passes points through unchanged until it is moved back to the end. A settlement costs about 20,000 more gas with it enabled, plus the earlier modifiers' cost. This change does not deploy or enable the policy.
+
+### Fixed
+
+- Desktop and CLI: private (TEE) inference works again. The desktop bundled `@antseed/antseed-verifier@0.1.14` while its CLI accepted only 0.1.13, so every request that required verification failed with "verifier not prepared", whichever seller was picked. The CLI now uses 0.1.14.
+
+## 2026-12-19 — CLI 0.1.284, Node 0.2.207, Desktop 0.2.115
+
+### Packages
+
+- `@antseed/api-adapter@0.1.78`
+- `@antseed/buyer-core@0.1.68`
+- `@antseed/connected-apps@0.1.20`
+- `@antseed/node@0.2.207`
+- `@antseed/protocol@0.1.26`
+- `@antseed/web-sdk@0.1.62`
+- `@antseed/provider-alibaba-video@0.1.27`
+- `@antseed/provider-colony-pool@0.1.5`
+- `@antseed/provider-fal-image@0.1.23`
+- `@antseed/provider-fal-video@0.1.39`
+- `@antseed/provider-runware-image@0.1.9`
+- `@antseed/provider-runware-video@0.1.8`
+- `@antseed/provider-venice-video@0.1.40`
+- `@antseed/ants@0.1.93`
+- `@antseed/cli@0.1.284`
+- `@antseed/gateway-console@0.1.44`
+- `@antseed/payments@0.1.134`
+
+### Desktop
+
+- `@antseed/desktop@0.2.115`
+
+### Added
+
+- Gateway console: organization admins can put their company's name and logo (and an optional dark-mode logo) in place of Antseed's, in the top bar, on the sign-in page and in the browser tab, under **Settings → General → Branding**.
+
+### Fixed
+
+- Node (`@antseed/node`): `PeerLookup` now evaluates signed metadata freshness strictly against the buyer's local clock and rejects timestamps more than `maxClientServerClockSkewMs` (5 min) in the future, so an unauthenticated HTTP `Date` header can no longer make stale replayed announcements appear fresh.
+- Node (`@antseed/node`): connection and SDP auth verification now checks the nonce replay guard read-only before signature verification and records a nonce only after its signature verifies, so forged envelopes cannot fill the replay cache or evict accepted nonces.
+- Website: on a phone, the homepage hero again offers the Telegram guide into Antseed Desktop ("Get Antseed Desktop →"); computers keep the prompt for a coding agent.
+
+## 2026-12-17 — CLI 0.1.283, Node 0.2.206
+
+### Packages
+
+- `@antseed/api-adapter@0.1.77`
+- `@antseed/buyer-core@0.1.67`
+- `@antseed/connected-apps@0.1.19`
+- `@antseed/node@0.2.206`
+- `@antseed/protocol@0.1.25`
+- `@antseed/provider-core@0.2.77`
+- `@antseed/web-sdk@0.1.61`
+- `@antseed/provider-alibaba-video@0.1.26`
+- `@antseed/provider-anthropic@0.1.71`
+- `@antseed/provider-claude-code@0.1.71`
+- `@antseed/provider-claude-oauth@0.1.77`
+- `@antseed/provider-colony-pool@0.1.4`
+- `@antseed/provider-fal-image@0.1.22`
+- `@antseed/provider-fal-video@0.1.38`
+- `@antseed/provider-local-llm@0.1.71`
+- `@antseed/provider-openai@0.2.70`
+- `@antseed/provider-openai-responses@0.1.66`
+- `@antseed/provider-runware-image@0.1.8`
+- `@antseed/provider-runware-video@0.1.7`
+- `@antseed/provider-typesafe@0.1.23`
+- `@antseed/provider-venice-video@0.1.39`
+- `@antseed/cli@0.1.283`
+- `@antseed/payments@0.1.133`
+- `@antseed/ants@0.1.92`
+
+### Added
+
+- Buyer and video sellers (`@antseed/cli`, `@antseed/node`, `@antseed/protocol`, `@antseed/buyer-core`, `@antseed/provider-core`, `@antseed/provider-venice-video`, `@antseed/provider-fal-video`, `@antseed/provider-alibaba-video`, `@antseed/provider-runware-video`): finished video downloads now negotiate their maximum size via `x-antseed-video-max-bytes` and can be configured up to `4 GiB - 1` via `buyer.maxVideoDownloadBytes` (`ANTSEED_BUYER_MAX_VIDEO_DOWNLOAD_BYTES`) on the buyer and `ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES` on video sellers. Oversized finished videos now return a distinct non-retryable HTTP `413 video_too_large` error with `bytes`, `max_bytes`, and `seller_max_bytes`.
+- Node and buyer (`@antseed/protocol`, `@antseed/buyer-core`, `@antseed/node`, `@antseed/cli`): video downloads now negotiate a sliding flow-control window (`x-antseed-download-window`, default 16 chunks, up to 32) instead of stop-and-wait, keeping multi-hundred-megabyte transfers fast over high-latency links while remaining backwards compatible with older peers.
+
+### Changed
+
+- Video downloads (`@antseed/protocol`, `@antseed/buyer-core`, `@antseed/node`, `@antseed/provider-core`, `@antseed/cli`): raised the default finished video download limit from 64 MiB to 512 MiB (falling back to 64 MiB for older buyers that omit `x-antseed-video-max-bytes`), and replaced the fixed 5-minute download timeout with a 60-second idle timeout and a 30-minute total duration ceiling.
+
+### Fixed
+
+- Buyer, gateway, and video sellers (`@antseed/node`, `@antseed/provider-core`, `@antseed/cli`): when a finished video exceeds the seller's own download size limit (`413 video_too_large` with `bytes > seller_max_bytes`), the seller now closes the one-off payment channel at its already-settled amount and the buyer durably retires the job so the gateway releases its budget hold immediately instead of holding it for 30 days.
+
+## 2026-12-16 — CLI 0.1.282, Desktop 0.2.114
+
+### Packages
+
+- `@antseed/cli@0.1.282`
+- `@antseed/gateway-console@0.1.43`
+
+### Desktop
+
+- `@antseed/desktop@0.2.114`
+
+### Fixed
+
+- Gateway console: when a workspace's authorized wallet is its own gateway-held wallet and that wallet is connected in the browser, it can now withdraw, claim ANTS rewards, close channels and transfer or remove the role there, instead of only from the CLI. Its Withdraw form warns that auto-sweep deposits the withdrawn USDC back and lets an organization admin turn auto-sweep off there, warning until the buyer has restarted with it off.
+
+## 2026-12-16 — CLI 0.1.281, Desktop 0.2.113
+
+### Packages
+
+- `@antseed/cli@0.1.281`
+
+### Desktop
+
+- `@antseed/desktop@0.2.113`
+
+### Added
+
+- Website: the brand kit now includes the green-on-black ANTS token icon.
+- Website: the Antseed mark in brand green on a transparent background is available as `/brand/downloads/antseed-mark-green.svg` and `.png`.
+
+### Changed
+
+- Website: the March 2026 blog post on private AI infrastructure no longer calls Antseed censorship-resistant, a claim Antseed does not make.
+- Website: the /coding hero and FAQ and the /agents lead and description say the best available price, replacing price superlatives the rules ban.
+- Website: the homepage hero's main action is a prompt to copy into a coding agent, which sets Antseed up with the `join-buyer` skill; the Antseed Desktop section below now links to every build ("All versions").
+- Skills: the `join-buyer` setup skill (antseed.com/skill.md) shows a free answer before anything else, then what the network offers, hands over the base URL and key and sets up the user's tools; the console comes in only for funding, after which the agent asks whether cost, quality or speed matters most and sets routing to match.
+
+### Fixed
+
+- Gateway: the low-credits alert counts a workspace's credits plus the USDC still in its wallet. Credits are capped at the wallet's credit limit, so after a large top-up the alert fired, and repeated, while most of the funds waited in the wallet to be swept in. Alerts now also report `funds_usd`, and `suggested_topup_usd` counts the wallet.
 
 ## 2026-12-12 — CLI 0.1.280, Node 0.2.205, Desktop 0.2.112
 

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BuyerRequestHandler, isRequestFreeByPrice, isRouteFreeByPrice, selectBillingRoute, stripPeerControlledResponseHeaders } from './buyer-request-handler.js';
+import { BuyerRequestHandler, isRequestFreeByPrice, isRouteFreeByPrice, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
+import { VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, VIDEO_TOO_LARGE_CODE } from '@antseed/protocol/http';
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
 import { hashRequest } from './response-auth.js';
@@ -798,5 +799,252 @@ describe('BuyerRequestHandler seller timing', () => {
     expect(vi.getTimerCount()).toBe(0);
     expect(removeListener).toHaveBeenCalledWith('abort', expect.any(Function));
     expect(connection.off).toHaveBeenCalledWith('stateChange', expect.any(Function));
+  });
+});
+
+describe('video download limits and permanent video_too_large retirement', () => {
+  const retrieveRequest = (): SerializedHttpRequest => ({
+    requestId: 'retrieve-1',
+    method: 'POST',
+    path: '/api/v1/video/retrieve',
+    headers: {
+      'content-type': 'application/json',
+      'x-antseed-service': 'video-model',
+      'x-antseed-provider': 'venice',
+      [VIDEO_DOWNLOAD_STREAM_HEADER]: VIDEO_DOWNLOAD_STREAM_VERSION,
+    },
+    body: Buffer.from(JSON.stringify({ model: 'video-model', queue_id: 'job-1' })),
+  });
+
+  it('calls recordVideoFailed on permanent seller-side 413 video_too_large, but not when only buyer limit was lower', async () => {
+    const permanent = response(413, {
+      error: { code: VIDEO_TOO_LARGE_CODE, message: 'exceeds seller limit', bytes: 600_000_000, max_bytes: 536_870_912, seller_max_bytes: 536_870_912 },
+      retryable: false,
+    });
+    expect(videoJobEndedWithoutVideo(permanent)).toBe(true);
+
+    const permanentRun = makeHandler([permanent]);
+    const res1 = await permanentRun.handler.sendRequest(makePeer(), retrieveRequest());
+    expect(res1.statusCode).toBe(413);
+    expect(permanentRun.negotiator.bpm.recordVideoFailed).toHaveBeenCalledWith(makePeer().peerId, 'venice-video', 'job-1');
+
+    const buyerLimited = response(413, {
+      error: { code: VIDEO_TOO_LARGE_CODE, message: 'exceeds buyer limit', bytes: 100_000_000, max_bytes: 67_108_864, seller_max_bytes: 536_870_912 },
+      retryable: false,
+    });
+    expect(videoJobEndedWithoutVideo(buyerLimited)).toBe(false);
+
+    const buyerLimitedRun = makeHandler([buyerLimited]);
+    const res2 = await buyerLimitedRun.handler.sendRequest(makePeer(), retrieveRequest());
+    expect(res2.statusCode).toBe(413);
+    expect(buyerLimitedRun.negotiator.bpm.recordVideoFailed).not.toHaveBeenCalled();
+  });
+
+  it('threads maxVideoDownloadBytes into createStreamingResponseHash on video downloads', async () => {
+    const cancelProxyRequest = vi.fn();
+    const sendProxyRequest = vi.fn((_request: SerializedHttpRequest, onResponse: ProxyAnswer) => {
+      onResponse({
+        requestId: 'retrieve-1',
+        statusCode: 200,
+        headers: {
+          'content-type': 'video/mp4',
+          'content-length': '2048',
+          'x-antseed-streaming': '1',
+          [VIDEO_DOWNLOAD_STREAM_HEADER]: VIDEO_DOWNLOAD_STREAM_VERSION,
+        },
+        body: new Uint8Array(0),
+      }, { streamingStart: true });
+    });
+    const connection = { state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn(), channelBinding: null };
+    const handler = new BuyerRequestHandler({ maxVideoDownloadBytes: 1024 }, {
+      localPeerId: toPeerId('4'.repeat(40)),
+      negotiator: null,
+      verificationStorage: null,
+      verificationSampler: null,
+      getConnection: async () => connection as never,
+      getMux: () => ({ sendProxyRequest, cancelProxyRequest, activeRequestCount: () => 1 } as never),
+      getVerificationMux: () => ({ waitForResponseAuth: vi.fn(() => new Promise(() => {})) } as never),
+      registerPaymentMux: vi.fn(),
+    });
+
+    const onResponseStart = vi.fn();
+    await expect(handler.sendRequest(makePeer(), retrieveRequest(), {
+      onResponseStart,
+      onResponseChunk: () => {},
+    })).rejects.toThrow('Invalid video content length');
+    expect(onResponseStart).not.toHaveBeenCalled();
+    expect(cancelProxyRequest).toHaveBeenCalledWith('retrieve-1');
+  });
+});
+
+describe('BuyerRequestHandler HTTP errors sent as an event stream', () => {
+  const encode = (text: string) => new TextEncoder().encode(text);
+  const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
+  const errors = {
+    context_length_exceeded: { status: 400, error: { message: 'This model\'s maximum context length is 128000 tokens.', type: 'invalid_request_error', param: 'messages', code: 'context_length_exceeded' } },
+    model_not_found: { status: 404, error: { message: 'The model k3 does not exist.', type: 'invalid_request_error', code: 'model_not_found' } },
+  };
+  type Delivery = { name: string; whole: boolean; start: string; chunks: string[] };
+  const deliveries = (stream: string): Delivery[] => {
+    const middle = Math.floor(stream.length / 2);
+    return [
+      { name: 'whole', whole: true, start: stream, chunks: [] },
+      { name: 'chunked', whole: false, start: '', chunks: [stream.slice(0, middle), stream.slice(middle)] },
+      { name: 'begun in the start frame', whole: false, start: stream.slice(0, middle), chunks: [stream.slice(middle)] },
+    ];
+  };
+
+  function sellerAnswering(statusCode: number, delivery: Delivery, config: { maxStreamBufferBytes?: number } = {}) {
+    const sendProxyRequest = vi.fn((
+      request: SerializedHttpRequest,
+      onResponse: ProxyAnswer,
+      onChunk: Parameters<ProxyMux['sendProxyRequest']>[2],
+    ) => {
+      onResponse({
+        requestId: request.requestId,
+        statusCode,
+        headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' },
+        body: encode(delivery.start),
+      }, { streamingStart: !delivery.whole });
+      if (delivery.whole) return;
+      for (const chunk of delivery.chunks) void onChunk({ requestId: request.requestId, data: encode(chunk), done: false });
+      void onChunk({ requestId: request.requestId, data: new Uint8Array(), done: true });
+    });
+    const handler = new BuyerRequestHandler(config, {
+      localPeerId: toPeerId('4'.repeat(40)),
+      negotiator: null,
+      verificationStorage: null,
+      verificationSampler: null,
+      getConnection: async () => ({ state: ConnectionState.Open, send: vi.fn(), on: vi.fn(), off: vi.fn(), channelBinding: null }) as never,
+      getMux: () => ({ sendProxyRequest, cancelProxyRequest: vi.fn(), activeRequestCount: () => 1 } as never),
+      getVerificationMux: () => ({ waitForResponseAuth: vi.fn(() => new Promise(() => {})) } as never),
+      registerPaymentMux: vi.fn(),
+    });
+    // What a receipt is checked against: the seller's own bytes.
+    const receipts: SerializedHttpResponse[] = [];
+    const recordResponseAuth = (handler as unknown as { _recordResponseAuth: (...args: unknown[]) => void })._recordResponseAuth.bind(handler);
+    (handler as unknown as { _recordResponseAuth: (...args: unknown[]) => void })._recordResponseAuth = (...args: unknown[]) => {
+      receipts.push(args[2] as SerializedHttpResponse);
+      recordResponseAuth(...args);
+    };
+    return { handler, receipts };
+  }
+
+  for (const [code, { status, error }] of Object.entries(errors)) {
+    const stream = `event: error\ndata: ${JSON.stringify({ error })}\n\n`;
+    for (const delivery of deliveries(stream)) {
+      it(`returns a ${status} ${code} stream ${delivery.name} as the seller's JSON error`, async () => {
+        const { handler, receipts } = sellerAnswering(status, delivery);
+        const onResponseStart = vi.fn();
+        const onResponseChunk = vi.fn();
+
+        const response = await handler.sendRequest(chatPeer(), chatRequest(), { onResponseStart, onResponseChunk });
+
+        expect(response.statusCode).toBe(status);
+        expect(response.headers['content-type']).toBe('application/json');
+        expect(response.headers['cache-control']).toBeUndefined();
+        expect(response.headers['x-antseed-fault-attribution']).toBe('peer');
+        const body = JSON.parse(decode(response.body)) as { error: Record<string, unknown> };
+        expect(body.error.code).toBe(code);
+        if (code === 'context_length_exceeded') {
+          // The client's to fix: passed on as the seller sent it.
+          expect(body.error).toEqual(error);
+        } else {
+          // The seller's fault, with its own words kept, not "No additional details".
+          expect(body.error.peer_message).toBe(error.message);
+          expect(body.error.antseed_fault).toBe('peer');
+        }
+        expect(onResponseChunk).not.toHaveBeenCalled();
+        if (delivery.whole) {
+          expect(JSON.parse(decode((onResponseStart.mock.calls[0]![0] as SerializedHttpResponse).body))).toEqual(body);
+        } else {
+          expect(onResponseStart).not.toHaveBeenCalled();
+        }
+        // The receipt reads the bytes as they arrived, untouched: a stream's chunks, without its start frame.
+        expect(receipts).toHaveLength(1);
+        expect(decode(receipts[0]!.body)).toBe(delivery.whole ? stream : delivery.chunks.join(''));
+        expect(receipts[0]!.headers['content-type']).toBe('text/event-stream');
+      });
+    }
+  }
+
+  /** The client's copy of an error the seller streamed in `chunks`. */
+  const streamedError = async (statusCode: number, chunks: string[]) => {
+    const { handler } = sellerAnswering(statusCode, { name: 'chunked', whole: false, start: '', chunks });
+    const response = await handler.sendRequest(chatPeer(), chatRequest(), {});
+    expect(response.headers['content-type']).toBe('application/json');
+    return { response, error: (JSON.parse(decode(response.body)) as { error: Record<string, unknown> }).error };
+  };
+
+  it('keeps a flat code in an error event the client\'s to act on', async () => {
+    const { error } = await streamedError(400, ['event: error\ndata: {"code":"context_length_exceeded",', '"message":"too long"}\n\n']);
+    expect(error).toEqual({ code: 'context_length_exceeded', message: 'too long', type: 'api_error' });
+  });
+
+  it('tells a seller\'s error by the details beside it', async () => {
+    const { error } = await streamedError(400, [`event: error\ndata: ${JSON.stringify({ error: { message: 'Bad' }, details: { size: { _errors: ['too big'] } } })}\n\n`]);
+    expect(error.antseed_fault).toBe('peer');
+    expect(error.peer_message).toBe('Bad: size: too big');
+  });
+
+  it('rebuilds a seller\'s failing self health check sent as an event stream', async () => {
+    const failingSince = Date.UTC(2026, 9, 30, 2, 38);
+    const sellerError = {
+      type: 'seller_self_health_failing', code: 'seller_self_health_failing', upstream_status: 429,
+      message: 'seller prose that is not shown as the lead', service: 'gpt-6-sol',
+      service_health: { status: 'failing', reason: 'timeout', consecutiveFailures: 3, failingSince, injected: 'x' },
+    };
+    const { response, error } = await streamedError(503, [`event: error\ndata: ${JSON.stringify({ error: sellerError })}\n\n`]);
+    expect(response.statusCode).toBe(503);
+    expect(error.code).toBe('seller_self_health_failing');
+    expect(error.service_health).toEqual({ status: 'failing', reason: 'timeout', consecutiveFailures: 3, failingSince });
+    expect(error.upstream_status).toBe(429);
+    expect((error.message as string).split('\n')[0]).toBe(
+      'The seller\'s self health check for "gpt-6-sol" has been failing since 2026-10-30 02:38 UTC (the upstream timed out, 3 failed checks in a row).',
+    );
+  });
+
+  it('blames the seller for an untyped error stream to a Messages request, not the client', async () => {
+    const messagesRequest: SerializedHttpRequest = {
+      requestId: 'messages-request',
+      method: 'POST',
+      path: '/v1/messages',
+      headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
+      body: Buffer.from(JSON.stringify({ model: 'k3', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] })),
+    };
+    const frames = [
+      `event: error\ndata: ${JSON.stringify({ type: 'error', error: { message: 'The upstream failed.' } })}\n\n`,
+      'event: error\ndata: The upstream failed.\n\n',
+    ];
+    for (const [index, frame] of frames.entries()) {
+      for (const statusCode of [400, 408]) {
+        const { handler } = sellerAnswering(statusCode, { name: 'chunked', whole: false, start: '', chunks: [frame] });
+        const response = await handler.sendRequest(chatPeer(), messagesRequest, {});
+        const body = JSON.parse(decode(response.body)) as { type: string; error: Record<string, unknown> };
+        const label = `frame ${index}, status ${statusCode}`;
+        expect(response.statusCode, label).toBe(statusCode);
+        expect(body.type, label).toBe('error');
+        expect(body.error.type, label).toBe('api_error');
+        expect(body.error.antseed_fault, label).toBe('peer');
+        expect(body.error.peer_message, label).toBe('The upstream failed.');
+      }
+    }
+  });
+
+  it('counts a split error\'s start frame toward the buffer limit, up to the limit exactly', async () => {
+    const { error } = errors.context_length_exceeded;
+    const stream = `event: error\ndata: ${JSON.stringify({ error })}\n\n`;
+    const split = deliveries(stream).find((delivery) => delivery.name === 'begun in the start frame')!;
+    const whole = new TextEncoder().encode(stream).length;
+
+    const atLimit = await sellerAnswering(400, split, { maxStreamBufferBytes: whole }).handler.sendRequest(chatPeer(), chatRequest(), {});
+    expect((JSON.parse(decode(atLimit.body)) as { error: unknown }).error).toEqual(error);
+
+    for (const maxStreamBufferBytes of [whole - 1, new TextEncoder().encode(split.start).length - 1]) {
+      const { handler, receipts } = sellerAnswering(400, split, { maxStreamBufferBytes });
+      const failure = await handler.sendRequest(chatPeer(), chatRequest(), {}).catch((caught: unknown) => caught);
+      expect(faultCodeOf(failure), `limit ${maxStreamBufferBytes}`).toBe('buyer-stream-limit');
+      expect(receipts).toHaveLength(0);
+    }
   });
 });

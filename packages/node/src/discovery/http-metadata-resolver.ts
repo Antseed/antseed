@@ -111,6 +111,8 @@ export class HttpMetadataResolver implements MetadataResolver {
       const serverDateMs = serverDateHeader ? Date.parse(serverDateHeader) : NaN;
       if (Number.isFinite(serverDateMs)) {
         metadata.serverDateMs = serverDateMs;
+      } else {
+        delete metadata.serverDateMs;
       }
       this.failedEndpoints.delete(endpointKey);
       debugLog(
