@@ -126,7 +126,7 @@ This lets you put Antseed behind your own product: issue a key per user, let eac
 
 ## Run it on your own machine
 
-You don't need a server to try it. Start your buyer, or the AI VPN, then run the gateway in front of it:
+You don't need a server to try it. Start your buyer, then run the gateway in front of it (Antseed Desktop already runs one on your computer):
 
 ```bash
 antseed gateway key create --label "My first key" --new-identity --monthly-limit 10

@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Website: the blog now calls the desktop app Antseed Desktop instead of the old name, the AI VPN. The August post "What Is an AI VPN?" (its title showed in Recent posts on every blog page) is now "Is a VPN Enough for Private AI? What It Protects and What It Doesn't": it describes Desktop as it works today (no Antseed account, a standard provider can read the prompts it serves, Private mode for TEE providers) and mentions the old name once. Four other posts drop the old name.
+
 ## 2026-12-19 — CLI 0.1.285, Desktop 0.2.116
 
 ### Packages
