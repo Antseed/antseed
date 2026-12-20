@@ -1,10 +1,11 @@
-import { nativeVideoDelivered, nativeVideoRoute, requestService } from '@antseed/api-adapter';
+import { errorEventStreamAsJson, nativeVideoDelivered, nativeVideoRoute, requestService } from '@antseed/api-adapter';
 import {
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
   ANTSEED_STREAMING_RESPONSE_HEADER,
   ANTSEED_SPENDING_AUTH_HEADER,
   VIDEO_DOWNLOAD_STREAM_HEADER,
   VIDEO_DOWNLOAD_STREAM_VERSION,
+  isPermanentVideoTooLargeResponse,
   type SerializedHttpRequest,
   type SerializedHttpResponse,
   type SerializedHttpResponseChunk,
@@ -127,6 +128,8 @@ export interface BuyerRequestHandlerConfig {
   maxStreamBufferBytes?: number;
   maxStreamDurationMs?: number;
   responseAuthTimeoutMs?: number;
+  /** Maximum size (bytes) accepted for a streamed video download. Default: VIDEO_DOWNLOAD_MAX_BYTES (512 MiB), clamped to [1, VIDEO_DOWNLOAD_HARD_MAX_BYTES]. */
+  maxVideoDownloadBytes?: number;
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 5 * 60_000;
@@ -240,8 +243,17 @@ export class BuyerRequestHandler {
     const { requestedService, routedService, billingRoute, videoRoute, freeByPrice } = resolveRequestBilling(peer, req, options?.controlPlane === true);
     // Set when a video create is priced; reported on its accepted response so the caller can reserve it until delivery.
     let videoPriceUsdc: bigint | undefined;
+    // The first frame's body of an error the seller streamed: the response keeps only the chunks after
+    // it (those are what receipts and metering read), so the client's copy adds it back, once.
+    const streamedErrorStartBodies = new WeakMap<SerializedHttpResponse, Uint8Array>();
     const adaptPeerResponse = (response: SerializedHttpResponse): SerializedHttpResponse => {
-      const adapted = adaptPeerFaultErrorResponse(response, requestProtocol, { pinned: options?.pinned, peerId: peer.peerId });
+      const startBody = streamedErrorStartBodies.get(response);
+      const clientCopy = startBody ? { ...response, body: concatChunks([startBody, response.body]) } : response;
+      // An error sent as an event stream is read as the JSON error it stands for before the peer-fault
+      // check reads it: its code (a context_length_exceeded, a model_not_found) then survives, and the
+      // client gets JSON, as from the standard API.
+      const peerError = requestProtocol ? errorEventStreamAsJson(clientCopy, requestProtocol) : clientCopy;
+      const adapted = adaptPeerFaultErrorResponse(peerError, requestProtocol, { pinned: options?.pinned, peerId: peer.peerId });
       if (videoPriceUsdc === undefined || adapted.statusCode < 200 || adapted.statusCode >= 300) return adapted;
       const headers = Object.fromEntries(Object.entries(adapted.headers).filter(([name]) => name.toLowerCase() !== VIDEO_PRICE_HEADER));
       return { ...adapted, headers: { ...headers, [VIDEO_PRICE_HEADER]: videoPriceUsdc.toString() } };
@@ -421,6 +433,10 @@ export class BuyerRequestHandler {
       let streamBufferedBytes = 0;
       let streamStartResponse: SerializedHttpResponse | null = null;
       let forwardStreamToCallbacks = false;
+      // An error stream's start-frame body, kept for the client's copy only (see adaptPeerResponse). It
+      // counts toward the buffer limit with the chunks, but is not one of them: receipts and metering
+      // read the chunks alone.
+      let errorStartBody: Uint8Array | undefined;
       const streamChunks: Uint8Array[] = [];
       const isDownload = videoRoute?.action === 'retrieve' && req.headers[VIDEO_DOWNLOAD_STREAM_HEADER] === VIDEO_DOWNLOAD_STREAM_VERSION;
       let requestSent = false;
@@ -510,13 +526,17 @@ export class BuyerRequestHandler {
 
       resetTimeout(streamInitialResponseTimeoutMs);
 
-      const finish = (response: SerializedHttpResponse, raw: SerializedHttpResponse = response): void => {
+      // `clientStartBody`: the start-frame body of an error stream, for the client's copy only. Passed by
+      // the stream's end alone, never read from `errorStartBody`: an answer can still end in a whole
+      // response after a stream started, and that one has no start frame.
+      const finish = (response: SerializedHttpResponse, raw: SerializedHttpResponse = response, clientStartBody?: Uint8Array): void => {
         if (settled) return;
         settled = true;
         if (activeTimeout) clearTimeout(activeTimeout);
         cleanupAbortListener();
         cleanupConnectionListener();
         const cleaned = stripPeerControlledResponseHeaders(stripStreamingHeader(response));
+        if (clientStartBody && clientStartBody.length > 0) streamedErrorStartBodies.set(cleaned, clientStartBody);
         // The wire bytes differ only for a sealed worker answer; receipts otherwise use the cleaned response.
         wireResponse = raw === response ? null : stripPeerControlledResponseHeaders(stripStreamingHeader(raw));
         debugLog(`[BuyerRequest] Response for ${req.requestId.slice(0, 8)}: status=${cleaned.statusCode} (${Date.now() - startTime}ms, ${cleaned.body.length}b)`);
@@ -577,7 +597,7 @@ export class BuyerRequestHandler {
             if (isDownload) {
               try {
                 if (streamStarted || !callbacks?.onResponseChunk || response.statusCode !== 200 || response.body.length || response.headers[VIDEO_DOWNLOAD_STREAM_HEADER] !== VIDEO_DOWNLOAD_STREAM_VERSION || response.headers['content-type'] !== 'video/mp4') throw new Error('Invalid video stream');
-                downloadHash = createStreamingResponseHash(stripPeerControlledResponseHeaders(response));
+                downloadHash = createStreamingResponseHash(stripPeerControlledResponseHeaders(response), this._config.maxVideoDownloadBytes);
               } catch (error) {
                 mux.cancelProxyRequest(req.requestId);
                 fail(error as Error);
@@ -601,6 +621,14 @@ export class BuyerRequestHandler {
             if (session && response.statusCode < 400 && response.body.length > 0) {
               mux.cancelProxyRequest(req.requestId);
               fail(peerFault(`Worker stream for ${req.requestId} started with an unsealed body`, 'peer-protocol-violation'));
+              return;
+            }
+            // An error stream never reaches the client, its first frame included. Not a worker's: a sealed
+            // stream's start-frame body is not authenticated.
+            errorStartBody = !forwardStreamToCallbacks && !streamSession && response.body.length > 0 ? response.body : undefined;
+            if ((errorStartBody?.length ?? 0) > maxStreamBufferBytes) {
+              mux.cancelProxyRequest(req.requestId);
+              fail(buyerFault(`Stream ${req.requestId} exceeded max buffered size (${maxStreamBufferBytes} bytes)`, 'buyer-stream-limit'));
               return;
             }
             debugLog(`[BuyerRequest] Stream started for ${req.requestId.slice(0, 8)}; idle-timeout=${streamIdleTimeoutMs}ms`);
@@ -693,7 +721,7 @@ export class BuyerRequestHandler {
           if (chunk.data.length > 0) {
             const nextBufferedBytes = streamBufferedBytes + chunk.data.length;
             const enforceBufferLimit = !forwardStreamToCallbacks || !callbacks?.onResponseChunk;
-            if (enforceBufferLimit && nextBufferedBytes > maxStreamBufferBytes) {
+            if (enforceBufferLimit && (errorStartBody?.length ?? 0) + nextBufferedBytes > maxStreamBufferBytes) {
               mux.cancelProxyRequest(req.requestId);
               fail(buyerFault(
                 `Stream ${req.requestId} exceeded max buffered size (${maxStreamBufferBytes} bytes)`,
@@ -715,10 +743,14 @@ export class BuyerRequestHandler {
             return;
           }
 
-          finish({
-            ...streamStartResponse,
-            body: concatChunks(streamChunks),
-          }, streamSession ? { ...streamStartResponse, body: concatChunks(rawChunks) } : undefined);
+          finish(
+            {
+              ...streamStartResponse,
+              body: concatChunks(streamChunks),
+            },
+            streamSession ? { ...streamStartResponse, body: concatChunks(rawChunks) } : undefined,
+            errorStartBody,
+          );
         },
         // A colony pool is told when its request is cancelled, so its worker stops and frees the slot.
         session ? { cancelRemotely: true } : undefined,
@@ -1481,10 +1513,13 @@ const FAILED_VIDEO_STATUSES = new Set(['FAILED', 'ERROR', 'CANCELLED', 'CANCELED
 
 /**
  * A retrieve answer that ends the job without a video: a JSON status the
- * job failed (the seller closes the job's channel on it). Error answers are
- * not: a malformed retrieve, 404, 429 or 5xx leaves the job as it is.
+ * job failed, or a permanent seller-side 413 `video_too_large` exceeding the
+ * seller's own download limit (the seller closes the job's channel on both).
+ * Other error answers are not: a malformed retrieve, 404, 429, 5xx, or a 413
+ * caused only by the buyer's lower limit leaves the job as it is.
  */
 export function videoJobEndedWithoutVideo(response: SerializedHttpResponse): boolean {
+  if (isPermanentVideoTooLargeResponse(response)) return true;
   if (response.streamedBody) return false;
   const contentType = Object.entries(response.headers).find(([key]) => key.toLowerCase() === 'content-type')?.[1];
   if (!contentType?.toLowerCase().startsWith('application/json')) return false;

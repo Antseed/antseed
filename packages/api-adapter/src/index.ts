@@ -16,6 +16,7 @@ export {
 } from './request-transform.js';
 
 export {
+  errorEventStreamAsJson,
   transformResponse,
   transformResponseWithOutcome,
   type ServiceApiResponseTransformOptions,

@@ -1733,7 +1733,7 @@ describe('transformResponse', () => {
     const body = JSON.parse(new TextDecoder().decode(transformed!.body)) as Record<string, unknown>;
     expect(body).toEqual({
       type: 'error',
-      error: { type: 'api_error', message: 'Rate limit exceeded' },
+      error: { type: 'rate_limit_error', message: 'Rate limit exceeded' },
     });
   });
 
@@ -3024,7 +3024,7 @@ describe('transformResponse chat to responses', () => {
     });
   });
 
-  it('returns SSE error frames when streamRequested is true', () => {
+  it('returns a JSON error, as the standard API does, when streamRequested is true', () => {
     const errorResponse = makeOpenAIResponse({
       statusCode: 429,
       headers: { 'content-type': 'application/json' },
@@ -3036,12 +3036,13 @@ describe('transformResponse chat to responses', () => {
       streamRequested: true,
     });
     expect(result.statusCode).toBe(429);
-    expect(result.headers['content-type']).toBe('text/event-stream');
-    expect(result.headers['cache-control']).toBe('no-cache');
-    const text = new TextDecoder().decode(result.body);
-    expect(text).toContain('event: error');
-    expect(text).toContain('"message":"Rate limit exceeded"');
-    expect(text).toContain('"type":"rate_limit_error"');
+    expect(result.headers['content-type']).toBe('application/json');
+    expect(result.headers['cache-control']).toBeUndefined();
+    const body = JSON.parse(new TextDecoder().decode(result.body)) as Record<string, unknown>;
+    expect(body.error).toEqual({
+      message: 'Rate limit exceeded',
+      type: 'rate_limit_error',
+    });
   });
 });
 
@@ -3327,7 +3328,7 @@ describe('transformResponse responses to anthropic', () => {
     expect(body).toEqual({
       type: 'error',
       error: {
-        type: 'api_error',
+        type: 'rate_limit_error',
         message: 'Rate limit exceeded',
       },
     });
