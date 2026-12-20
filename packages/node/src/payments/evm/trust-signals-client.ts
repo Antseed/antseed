@@ -148,7 +148,7 @@ export class TrustSignalsClient {
     await round1.run((requests) => this._read(requests));
 
     const epoch = toSafeNumber(round1.value(epochCall));
-    const agentIds = new Map<string, number>();
+    const pending = new Map<string, TrustSignals>();
     for (const call of round1Calls) {
       const agentId = toSafeNumber(round1.value(call.agentId));
       if (agentId === undefined) continue;
@@ -158,24 +158,22 @@ export class TrustSignalsClient {
       }
       const flagged = round1.value(call.washFlagged);
       if (washTradingRegistry && typeof flagged !== 'boolean') {
-        // Configured wash-trading verdict unread: treat this seller's read as failed rather than partial.
+        // Configured wash-trading verdict unread: omit from both signals and unregistered.
         continue;
       }
-      agentIds.set(call.seller, agentId);
       const signals: TrustSignals = { agentId };
       if (typeof flagged === 'boolean') signals.washFlagged = flagged;
       const share = toSafeNumber(round1.value(call.washShare));
       if (share !== undefined) signals.washShareBps = share;
-      out.set(call.seller, signals);
+      pending.set(call.seller, signals);
     }
-    if (agentIds.size === 0) return { signals: out, unregistered };
+    if (pending.size === 0) return { signals: out, unregistered };
 
     // When recognized-usage accounting is configured, epoch is required to read
     // both usage and pool power shares. A failed currentEpoch read cannot yield
     // complete trust signals, so omit registered sellers (leaving confirmed
     // unregistered sellers intact) and skip round 2.
     if (usageAccounting && epoch === undefined) {
-      out.clear();
       return { signals: out, unregistered };
     }
 
@@ -186,11 +184,12 @@ export class TrustSignalsClient {
     const round2 = new Round();
     const totalPowerCall = poolsEnabled ? round2.add(sellerPools!, POOLS_IFACE, 'totalPowerWeightAtEpoch', [epoch]) : undefined;
     const totalPointsCall = usageEnabled ? round2.add(usageAccounting!, USAGE_IFACE, 'totalPoolPointsByEpoch', [lastEpoch]) : undefined;
-    const round2Calls = [...agentIds].map(([seller, agentId]) => ({
+    const round2Calls = [...pending].map(([seller, signals]) => ({
       seller,
-      stats: round2.add(channels, CHANNELS_IFACE, 'getAgentStats', [agentId]),
-      power: poolsEnabled ? round2.add(sellerPools!, POOLS_IFACE, 'poolWeightAtEpoch', [agentId, epoch]) : undefined,
-      stake: poolsEnabled ? round2.add(sellerPools!, POOLS_IFACE, 'poolActiveStakeAtEpoch', [agentId, epoch]) : undefined,
+      signals,
+      stats: round2.add(channels, CHANNELS_IFACE, 'getAgentStats', [signals.agentId]),
+      power: poolsEnabled ? round2.add(sellerPools!, POOLS_IFACE, 'poolWeightAtEpoch', [signals.agentId, epoch]) : undefined,
+      stake: poolsEnabled ? round2.add(sellerPools!, POOLS_IFACE, 'poolActiveStakeAtEpoch', [signals.agentId, epoch]) : undefined,
       points: usageEnabled ? round2.add(usageAccounting!, USAGE_IFACE, 'sellerPointsByEpoch', [lastEpoch, seller]) : undefined,
     }));
     await round2.run((requests) => this._read(requests));
@@ -198,7 +197,7 @@ export class TrustSignalsClient {
     const totalPower = round2.value(totalPowerCall);
     const totalPoints = round2.value(totalPointsCall);
     for (const call of round2Calls) {
-      const signals = out.get(call.seller)!;
+      const { signals } = call;
       const stats = round2.values(call.stats);
       if (stats && stats.length >= 4) {
         signals.channelCount = toSafeNumber(stats[0]);
@@ -220,10 +219,8 @@ export class TrustSignalsClient {
       const hasStats = signals.channelCount !== undefined && signals.totalVolumeUsdcMicros !== undefined;
       const hasPower = !poolsEnabled || signals.poolPowerShareBps !== undefined;
       const hasUsage = !usageEnabled || (signals.usageEpoch !== undefined && signals.usageShareBps !== undefined);
-      if (!hasStats || !hasPower || !hasUsage) {
-        // Incomplete configured read: omit from signals so callers keep any
-        // prior snapshot and retry instead of computing a collapsed score.
-        out.delete(call.seller);
+      if (hasStats && hasPower && hasUsage) {
+        out.set(call.seller, signals);
       }
     }
     return { signals: out, unregistered };

@@ -1,6 +1,7 @@
 // Main facade
 export {
   AntseedNode,
+  ON_CHAIN_STATS_TTL_MS,
   type NodeConfig,
   type NodePaymentsConfig,
   type NodeRelayerConfig,

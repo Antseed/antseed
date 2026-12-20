@@ -127,6 +127,25 @@ function trustLabel(trust: number, penalty: string | null | undefined): string {
   return penalty ? `trust ${Math.round(trust)} (${penalty})` : `trust ${Math.round(trust)}`
 }
 
+function trustMinimumReason(
+  trust: number | null,
+  minimum: number | undefined,
+  trustPenalty: string | null | undefined,
+  trustUnavailable: boolean,
+  scope: '' | 'buyer ' = '',
+): string | null {
+  if (minimum === undefined || minimum <= 0) return null
+  if (trust === null) {
+    return trustUnavailable
+      ? `trust unverified (on-chain data unavailable), ${scope}minimum ${minimum}`
+      : `trust unknown, ${scope}minimum ${minimum}`
+  }
+  if (trust < minimum) {
+    return `${trustLabel(trust, trustPenalty)} below ${scope ? `${scope}minimum ` : ''}${minimum}`
+  }
+  return null
+}
+
 function idIn(list: string[] | undefined, peerId: string): boolean {
   const id = normalizePeerId(peerId)
   return list?.some((entry) => normalizePeerId(entry) === id) ?? false
@@ -138,14 +157,8 @@ export function policyExclusionReasons(policy: RoutingPolicy, facts: PolicyPeerF
   if (!policyAllowsPeer(policy, facts.peerId)) {
     reasons.push(idIn(policy.blockedPeerIds, facts.peerId) ? 'blocked' : 'not in allow list')
   }
-  if (policy.minTrustScore !== undefined && policy.minTrustScore > 0) {
-    if (facts.trustScore === null) {
-      reasons.push(facts.trustUnavailable
-        ? `trust unverified (on-chain data unavailable), minimum ${policy.minTrustScore}`
-        : `trust unknown, minimum ${policy.minTrustScore}`)
-    }
-    else if (facts.trustScore < policy.minTrustScore) reasons.push(`${trustLabel(facts.trustScore, facts.trustPenalty)} below ${policy.minTrustScore}`)
-  }
+  const trustReason = trustMinimumReason(facts.trustScore, policy.minTrustScore, facts.trustPenalty, facts.trustUnavailable === true)
+  if (trustReason) reasons.push(trustReason)
   if (policy.minReputation !== undefined && policy.minReputation > 0) {
     if (facts.reputation === null) reasons.push(`reputation unknown, minimum ${policy.minReputation}`)
     else if (facts.reputation < policy.minReputation) reasons.push(`reputation ${Math.round(facts.reputation)} below ${policy.minReputation}`)
@@ -223,14 +236,8 @@ export function preferenceExclusionReasons(
   const reasons: string[] = []
   if (idIn(prefs.blockedPeerIds, peerId)) reasons.push('blocked by buyer config')
   else if (prefs.allowedPeerIds.length > 0 && !idIn(prefs.allowedPeerIds, peerId)) reasons.push('not in buyer allow list')
-  if (prefs.minTrustScore > 0) {
-    if (effectiveTrust === null) {
-      reasons.push(trustUnavailable
-        ? `trust unverified (on-chain data unavailable), buyer minimum ${prefs.minTrustScore}`
-        : `trust unknown, buyer minimum ${prefs.minTrustScore}`)
-    }
-    else if (effectiveTrust < prefs.minTrustScore) reasons.push(`${trustLabel(effectiveTrust, trustPenalty)} below buyer minimum ${prefs.minTrustScore}`)
-  }
+  const trustReason = trustMinimumReason(effectiveTrust, prefs.minTrustScore, trustPenalty, trustUnavailable, 'buyer ')
+  if (trustReason) reasons.push(trustReason)
   return reasons
 }
 

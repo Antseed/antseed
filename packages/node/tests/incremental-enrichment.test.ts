@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AntseedNode, ON_CHAIN_STATS_MISS_TTL_MS, ON_CHAIN_STATS_TTL_MS, VERIFICATION_STATUS_STALE_MAX_MS, VERIFICATION_STATUS_TTL_MS, type PeerInfo } from '../src/node.js';
+import { SellerAuthorizationError } from '../src/discovery/seller-address-resolver.js';
 import { GITHUB_VERIFICATION_PROOF_TYPE } from '../src/discovery/github-verification.js';
 import * as publicJson from '../src/reputation/public-json.js';
 
@@ -500,7 +501,7 @@ describe('AntseedNode incremental discovery enrichment', () => {
     });
   });
 
-  describe('unavailable on-chain trust reads and automatic retry', () => {
+  describe('unavailable on-chain trust reads', () => {
     function peerWithIdentityAndFreeModel(peerId = 'a'.repeat(40)): PeerInfo {
       const peer = makePeer(peerId);
       peer.providerPricing = {
@@ -544,130 +545,103 @@ describe('AntseedNode incremental discovery enrichment', () => {
       return { proofFetch, collector };
     }
 
-    it('does not compute a partial identity+free-model trust score when chain RPC is unreachable', async () => {
+    it('does not compute a partial identity+free-model score and skips readWithMisses when chain RPC is unreachable', async () => {
       const node = new AntseedNode({ role: 'buyer' });
       const peer = peerWithIdentityAndFreeModel();
       const now = Date.now();
       const { proofFetch, collector } = stubGithubProof(peer.peerId, now);
       (node as any)._identityHistoryCollector = collector;
-      (node as any)._trustSignalsClient = trustClient(vi.fn().mockRejectedValue(new Error('Chain RPC not answering')));
+      const readWithMisses = vi.fn();
+      (node as any)._rpcHealth = { reachable: false, reportFailure: vi.fn(), stop: vi.fn() };
+      (node as any)._trustSignalsClient = { readWithMisses };
       try {
         (node as any)._started = true;
         (node as any)._queueExternalVerification([peer]);
         await (node as any)._externalVerificationChain;
         await (node as any)._enrichPeersWithOnChainStats([peer]);
 
+        expect(readWithMisses).not.toHaveBeenCalled();
         expect(peer.verificationResults?.verified).toBe(true);
         expect(peer.onChainReputationScore).toBeUndefined();
         expect(peer.trust).toBeUndefined();
-        expect(peer.onChainStatsUnavailable).toBe(true);
       } finally {
         proofFetch.mockRestore();
         await node.stop();
       }
     });
 
-    it('retries missing on-chain reads when RPC recovers and emits the combined trust score', async () => {
+    it('reports RPC failure on transient read errors and incomplete reads, preserving cached snapshots and leaving cold-start peers unscored', async () => {
       const node = new AntseedNode({ role: 'buyer' });
-      const peer = peerWithIdentityAndFreeModel();
-      const now = Date.now();
-      const { proofFetch, collector } = stubGithubProof(peer.peerId, now);
-      (node as any)._identityHistoryCollector = collector;
-
-      let rpcUp = false;
+      const cachedId = 'a'.repeat(40);
+      const coldId = 'b'.repeat(40);
       const reportFailure = vi.fn();
-      (node as any)._rpcHealth = {
-        get reachable() { return rpcUp; },
-        reportFailure,
-        stop: vi.fn(),
-      };
-      const read = vi.fn(async (sellers: string[]) => {
-        if (!rpcUp) throw new Error('Chain RPC unreachable');
-        return new Map(sellers.map((seller) => [seller, signals()]));
-      });
-      (node as any)._trustSignalsClient = trustClient(read);
+      (node as any)._rpcHealth = { reachable: true, reportFailure, stop: vi.fn() };
+      (node as any)._trustSignalsClient = trustClient(vi.fn(async (sellers: string[]) => new Map(sellers.map((seller) => [seller, signals()]))));
 
-      const discovered = vi.fn();
-      const rpcReady = vi.fn();
-      node.on('peers:discovered', discovered);
-      node.on('payments:rpc-ready', rpcReady);
-      try {
-        (node as any)._started = true;
-        (node as any)._queueExternalVerification([peer]);
-        await (node as any)._externalVerificationChain;
-        await (node as any)._enrichPeersWithOnChainStats([peer]);
+      await (node as any)._enrichPeersWithOnChainStats([makePeer(cachedId)]);
+      // Expire the cached entry so the next pass hits the RPC again.
+      (node as any)._onChainStatsCache.get(cachedId).fetchedAt -= ON_CHAIN_STATS_TTL_MS + 1;
 
-        expect(peer.onChainReputationScore).toBeUndefined();
-        expect(peer.onChainStatsUnavailable).toBe(true);
+      // Transient RPC throw: reportFailure fires, cached snapshot survives, cold-start peer stays unscored.
+      (node as any)._trustSignalsClient = trustClient(vi.fn().mockRejectedValue(new Error('HTTP 429')));
+      const cachedAfterThrow = makePeer(cachedId);
+      const coldAfterThrow = peerWithIdentityAndFreeModel(coldId);
+      await (node as any)._enrichPeersWithOnChainStats([cachedAfterThrow, coldAfterThrow]);
+      expect(reportFailure).toHaveBeenCalledTimes(1);
+      expect(cachedAfterThrow.onChainAgentId).toBe(123);
+      expect(cachedAfterThrow.onChainReputationScore).toBeGreaterThan(30);
+      expect(coldAfterThrow.onChainReputationScore).toBeUndefined();
+      expect(coldAfterThrow.trust).toBeUndefined();
 
-        // RPC recovers: _onRpcReady emits payments:rpc-ready, resets backoff, and retries pending reads.
-        (node as any)._trustRetryAttempt = 3;
-        rpcUp = true;
-        (node as any)._onRpcReady();
-        await (node as any)._partialPeerEnrichmentChain;
-
-        expect(rpcReady).toHaveBeenCalledTimes(1);
-        expect((node as any)._trustRetryAttempt).toBe(0);
-        const recovered = discovered.mock.calls.at(-1)?.[0]?.[0] as PeerInfo | undefined;
-        expect(recovered?.peerId).toBe(peer.peerId);
-        expect(recovered?.onChainStatsUnavailable).toBe(false);
-        expect(recovered?.trust?.power).not.toBeNull();
-        expect(recovered?.trust?.usage).not.toBeNull();
-        expect(recovered?.trust?.identity?.kind).toBe('github');
-        expect(recovered?.trust?.freeModels?.service).toBe('free-model');
-        expect(recovered?.onChainReputationScore).toBeGreaterThan(60);
-      } finally {
-        proofFetch.mockRestore();
-        await node.stop();
-      }
+      // Incomplete read (omitted from both signals and unregistered): same behavior.
+      (node as any)._trustSignalsClient = trustClient(vi.fn(async () => new Map()), [`0x${cachedId}`, cachedId, `0x${coldId}`, coldId]);
+      const cachedAfterIncomplete = makePeer(cachedId);
+      const coldAfterIncomplete = peerWithIdentityAndFreeModel(coldId);
+      await (node as any)._enrichPeersWithOnChainStats([cachedAfterIncomplete, coldAfterIncomplete]);
+      expect(reportFailure).toHaveBeenCalledTimes(2);
+      expect(cachedAfterIncomplete.onChainAgentId).toBe(123);
+      expect(cachedAfterIncomplete.onChainReputationScore).toBeGreaterThan(30);
+      expect(coldAfterIncomplete.onChainReputationScore).toBeUndefined();
+      expect(coldAfterIncomplete.trust).toBeUndefined();
     });
 
-    it('retries failed on-chain reads with backoff when RPC stays marked reachable and stops once resolved', async () => {
-      vi.useFakeTimers();
+    it('does not report RPC failure or restore a cached snapshot on permanent peer-not-authorized errors', async () => {
       const node = new AntseedNode({ role: 'buyer' });
-      const peer = makePeer();
-      let failReads = true;
-      const read = vi.fn(async (sellers: string[]) => {
-        if (failReads) throw new Error('HTTP 429');
-        return new Map(sellers.map((seller) => [seller, signals()]));
+      const contract = '0x' + '1'.repeat(40);
+      const withContract = (): PeerInfo => ({
+        ...makePeer(),
+        metadata: { sellerContract: contract } as unknown as PeerInfo['metadata'],
       });
       const reportFailure = vi.fn();
       (node as any)._rpcHealth = { reachable: true, reportFailure, stop: vi.fn() };
-      (node as any)._trustSignalsClient = trustClient(read);
-      const discovered = vi.fn();
-      node.on('peers:discovered', discovered);
-      try {
-        (node as any)._started = true;
-        await (node as any)._enrichPeersWithOnChainStats([peer]);
-        expect(reportFailure).toHaveBeenCalledTimes(1);
-        expect(peer.onChainReputationScore).toBeUndefined();
-        expect(peer.onChainStatsUnavailable).toBe(true);
+      (node as any)._sellerAddressResolver = {
+        resolveSellerAddress: vi.fn().mockResolvedValue(contract),
+      };
+      (node as any)._trustSignalsClient = trustClient(vi.fn(async (sellers: string[]) => new Map(sellers.map((seller) => [seller, signals()]))));
 
-        failReads = false;
-        await vi.advanceTimersByTimeAsync(15_000);
-        await (node as any)._partialPeerEnrichmentChain;
+      await (node as any)._enrichPeersWithOnChainStats([withContract()]);
+      (node as any)._onChainStatsCache.get('a'.repeat(40)).fetchedAt -= ON_CHAIN_STATS_TTL_MS + 1;
 
-        expect(read).toHaveBeenCalledTimes(2);
-        const recovered = discovered.mock.calls.at(-1)?.[0]?.[0] as PeerInfo | undefined;
-        expect(recovered?.onChainReputationScore).toBeGreaterThan(30);
-        expect(recovered?.onChainStatsUnavailable).toBe(false);
-
-        // No further retry calls after all pending peers resolved.
-        await vi.advanceTimersByTimeAsync(120_000);
-        expect(read).toHaveBeenCalledTimes(2);
-      } finally {
-        await node.stop();
-        vi.useRealTimers();
-      }
+      (node as any)._sellerAddressResolver = {
+        resolveSellerAddress: vi.fn().mockRejectedValue(SellerAuthorizationError.peerNotAuthorized()),
+      };
+      const revoked = withContract();
+      await (node as any)._enrichPeersWithOnChainStats([revoked]);
+      expect(reportFailure).not.toHaveBeenCalled();
+      expect(revoked.onChainAgentId).toBeUndefined();
+      expect(revoked.onChainReputationScore).toBeUndefined();
+      expect(revoked.trust).toBeUndefined();
     });
 
-    it('scores a confirmed unregistered seller with verified identity once the registry confirms no agent id', async () => {
+    it('scores and emits a confirmed unregistered seller with verified identity once the registry confirms no agent id', async () => {
       const node = new AntseedNode({ role: 'buyer' });
       const peer = peerWithIdentityAndFreeModel();
       const now = Date.now();
       const { proofFetch, collector } = stubGithubProof(peer.peerId, now);
       (node as any)._identityHistoryCollector = collector;
       (node as any)._trustSignalsClient = trustClient(vi.fn(async () => new Map()));
+      const discovered = vi.fn();
+      node.on('peers:discovered', discovered);
       try {
         (node as any)._started = true;
         (node as any)._queueExternalVerification([peer]);
@@ -675,18 +649,19 @@ describe('AntseedNode incremental discovery enrichment', () => {
         // Pending on-chain check: must not score yet.
         expect(peer.onChainReputationScore).toBeUndefined();
 
-        // Registry confirms agentId === 0 (unregistered): identity + free-model score is now authoritative.
-        await (node as any)._enrichPeersWithOnChainStats([peer]);
-        expect(peer.onChainStatsUnavailable).toBe(false);
+        // Registry confirms agentId === 0 (unregistered): identity + free-model score is now authoritative and emitted.
+        (node as any)._queuePartialPeerEnrichment([peer]);
+        await (node as any)._partialPeerEnrichmentChain;
         expect(peer.onChainReputationScore).toBeGreaterThan(20);
         expect(peer.trust?.identity?.kind).toBe('github');
+        expect(discovered.mock.calls.at(-1)?.[0]?.[0]?.onChainReputationScore).toBe(peer.onChainReputationScore);
       } finally {
         proofFetch.mockRestore();
         await node.stop();
       }
     });
 
-    it('clears onChainStatsUnavailable and scores when external verification finishes after a fresh confirmed-unregistered check, but skips expired negative cache entries', async () => {
+    it('scores when external verification finishes after a fresh confirmed-unregistered check, but skips expired negative cache entries', async () => {
       const node = new AntseedNode({ role: 'buyer' });
       const peer = peerWithIdentityAndFreeModel();
       const now = Date.now();
@@ -697,14 +672,10 @@ describe('AntseedNode incremental discovery enrichment', () => {
         (node as any)._started = true;
         // On-chain check confirms unregistered before external verification runs.
         await (node as any)._enrichPeersWithOnChainStats([peer]);
-        expect(peer.onChainStatsUnavailable).toBe(false);
 
-        // Simulate a stale/previously-unavailable peer object completing external verification while negative cache is fresh.
         const freshUnreg = peerWithIdentityAndFreeModel();
-        freshUnreg.onChainStatsUnavailable = true;
         (node as any)._queueExternalVerification([freshUnreg]);
         await (node as any)._externalVerificationChain;
-        expect(freshUnreg.onChainStatsUnavailable).toBe(false);
         expect(freshUnreg.onChainReputationScore).toBeGreaterThan(20);
         expect(freshUnreg.trust?.identity?.kind).toBe('github');
 

@@ -2124,13 +2124,20 @@ test('a speech request the buyer cannot fund falls back to a free speech seller'
   assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [dearSpeech.peerId, freeSpeech.peerId])
 })
 
-test('route-preview marks unavailable on-chain trust clearly, enforces minTrustScore, and refreshes once data arrives', async (t) => {
+test('route-preview marks unavailable on-chain trust clearly when RPC is unreachable, enforces minTrustScore, and refreshes once data arrives', async (t) => {
   const unavailablePeer: PeerInfo = {
     ...makePeer('e', { input: 1, output: 1, trust: 0 }),
     onChainReputationScore: undefined,
-    onChainStatsUnavailable: true,
   }
   const h = await startHarness(t, [unavailablePeer], { routingPreferences: prefs60 })
+  let rpcState: 'unreachable' | 'ready' = 'unreachable'
+  ;(h.proxy as any)._node.getPaymentsStatus = () => ({
+    configured: true,
+    buyerActive: true,
+    sellerActive: false,
+    chainId: 8453,
+    rpc: { state: rpcState, lastCheckedAt: Date.now(), lastReadyAt: null, lastError: rpcState === 'unreachable' ? 'timeout' : null, attempts: 1 },
+  })
   ;(h.proxy as any)._getPeers = async () => (h.proxy as any)._cachedPeers
 
   const before = await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers: withPolicy({ minTrustScore: 60 }) })
@@ -2159,7 +2166,8 @@ test('route-preview marks unavailable on-chain trust clearly, enforces minTrustS
   // Trust threshold stays enforced while on-chain trust cannot be verified.
   assert.notEqual((await chat(h, withPolicy({ minTrustScore: 60 }))).status, 200)
 
-  // Once on-chain stats arrive, eligibility and trust score recover automatically.
+  // Once RPC recovers and on-chain stats arrive, eligibility and trust score recover automatically.
+  rpcState = 'ready'
   ;(h.proxy as any)._replacePeers([{
     ...makePeer('e', { input: 1, output: 1, trust: 72.67 }),
     onChainStatsFetchedAt: Date.now(),
