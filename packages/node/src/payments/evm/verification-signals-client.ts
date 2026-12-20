@@ -22,6 +22,8 @@ export interface VerificationServiceQuery {
 export interface ServiceVerdicts {
   diff: string[];
   same: string[];
+  /** False when one or more service verdict reads failed; `diff`/`same` must not overwrite cached service verdicts. */
+  servicesReadable?: boolean;
   agent?: OnChainVerificationStatus;
   /** True when `policyActive` or `isPolicyRegistered` was confirmed false on-chain. */
   policyInactive?: boolean;
@@ -117,7 +119,13 @@ export class VerificationV2SignalsClient {
     const policyActive = policyReadable ? rawPolicyActive && rawRegistered : false;
 
     for (const call of calls) {
-      if (call.services.some((service) => !results[service.verdict])) continue;
+      const servicesReadable = call.services.every((service) => Boolean(results[service.verdict]));
+      if (!servicesReadable) {
+        if (policyConfirmedInactive) {
+          out.set(call.agentId, { diff: [], same: [], servicesReadable: false, policyInactive: true });
+        }
+        continue;
+      }
       const withVerdict = (verdict: number): string[] => call.services
         .filter((service) => Number(results[service.verdict]![0]) === verdict)
         .map((service) => service.key)

@@ -1561,6 +1561,19 @@ export class AntseedNode extends EventEmitter {
       const verdicts = read.get(agentId);
       if (verdicts) {
         const prev = this._verificationStatusCache.get(agentId);
+        if (verdicts.servicesReadable === false) {
+          // Service verdict reads failed, but policy inactivity was confirmed: clear any cached multiplier
+          // immediately without refreshing or discarding cached service verdicts.
+          if (verdicts.policyInactive && prev) {
+            this._verificationStatusCache.set(agentId, {
+              diff: prev.diff,
+              same: prev.same,
+              services: prev.services,
+              fetchedAt: prev.fetchedAt,
+            });
+          }
+          continue;
+        }
         // Never carry forward an active cached multiplier once the chain confirms the policy is off or detached.
         const keepPrevAgent = !verdicts.policyInactive && !verdicts.agent && prev?.agent && prev.agentFetchedAt !== undefined
           && fetchedAt - prev.agentFetchedAt < VERIFICATION_STATUS_STALE_MAX_MS;

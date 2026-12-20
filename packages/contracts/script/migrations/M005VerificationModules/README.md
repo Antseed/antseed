@@ -120,8 +120,9 @@ change no points. Do them in this order:
    Do not call `setMinterController` on the V1 id. Afterwards `rewards.minterIdMatches()` returns true.
    The switch takes effect from the next epoch. Note that the V2 CLI's `antseed verifier rewards` reads
    only `AntseedVerificationRewards` and does not display pre-cutover V1 earnings; auditors with unclaimed
-   V1 epochs can claim them with a pinned pre-V2 CLI or by calling `claimAuditorReward(epoch)` directly on
-   the V1 `AntseedVerificationResults` contract from the M003 deployment record.
+   V1 epochs can claim them with a pinned pre-V2 CLI or by calling `claimAuditorReward(kbfAuditAddress, epoch)`
+   directly on the V1 `AntseedVerificationResults` contract from the M003 deployment record (using the M003
+   KBF audit address and signing from the auditor account that earned the credits).
 3. **Shadow period (keep V1 points active while V2 collects verdicts):** before touching the points
    policy registry, leave `verificationPointsPolicyV1` registered and `verificationRegistry.policyActive`
    set to `false`. Wait for V2 auditors to re-audit every service with a still-live V1 verdict

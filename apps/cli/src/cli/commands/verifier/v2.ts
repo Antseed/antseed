@@ -77,7 +77,7 @@ export function registerVerifierV2Commands(verifier: Command): void {
       const globals = getGlobalOptions(command)
       const config = await loadConfig(globals.config)
       const suite = requireVerificationSuite(config, options.rpcUrl ? { rpcUrl: options.rpcUrl } : {})
-      await suite.assertWiring()
+      await suite.assertRewardsWiring()
       const { address } = await resolveAuditorAddress({ config: config.verifier, dataDir: globals.dataDir, ...(options.auditor ? { flag: options.auditor } : {}) })
       const chain = config.payments?.crypto ? resolveChainConfig(config.payments.crypto) : null
       for (const line of await verificationStatus(suite, address, {

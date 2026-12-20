@@ -872,9 +872,10 @@ export async function runVerifierRound(
       // asked in assigned mode: `verifier run <model>` and `--all` are how an unapproved auditor tries an audit.
       let auditorRemoved: () => Promise<boolean> = async () => false
       // Resolve and validate the live auditor registry on the shared V2 suite before any configured on-chain run
-      // reads roles, payouts, or confirmation targets (manual `<model>` and `--all` included).
+      // reads roles, payouts, or confirmation targets. Manual runs that already fell back to UTC-day during an RPC
+      // outage skip the chain wiring check so offline trial runs still work.
       const configuredSuite = runV2Suite(config)
-      if (configuredSuite) await configuredSuite.assertWiring()
+      if (configuredSuite && epochWindow.source === 'onchain') await configuredSuite.assertWiring()
       if (isAssignedMode(modelValue, options)) {
         const suite = requiredV2Suite(config)
         await suite.assertWiring()

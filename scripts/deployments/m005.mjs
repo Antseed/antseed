@@ -220,8 +220,8 @@ export function wiringReads(checkpoint, { recorded = false } = {}) {
     },
     verificationRewards: { ...gate, 'minterId()(bytes32)': V2_MINTER_ID, ...owned },
     kbfAuditsV2: {
-      ...gate, ...(recorded ? {} : { 'auditorRegistry()(address)': checkpoint.auditorRegistryAddress }),
-      'rewards()(address)': checkpoint.verificationRewardsAddress, ...pools,
+      ...gate, ...(recorded ? {} : { 'auditorRegistry()(address)': checkpoint.auditorRegistryAddress, ...pools }),
+      'rewards()(address)': checkpoint.verificationRewardsAddress,
       'identityRegistry()(address)': checkpoint.identityRegistry, ...owned,
     },
   };

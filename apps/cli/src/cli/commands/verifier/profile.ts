@@ -44,7 +44,7 @@ export function registerVerifierProfileCommand(verifierCmd: Command): void {
       const globalOptions = getGlobalOptions(command)
       const config = await loadConfig(globalOptions.config)
       const suite = requireVerificationSuite(config, options.rpcUrl ? { rpcUrl: String(options.rpcUrl) } : {})
-      await suite.assertWiring()
+      await suite.assertRewardsWiring()
       const writing = options.name !== undefined || options.icon !== undefined || options.url !== undefined
       if (writing && options.auditor) throw new Error('setting a profile signs as your own auditor; drop --auditor')
 

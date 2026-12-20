@@ -176,8 +176,9 @@ seller gets 96%.
   [Model verification](/docs/model-verification#what-goes-on-chain) for how verdicts are recorded.
 - **It applies from the next settlement.** A new verdict or setting does not change points
   already recorded.
-- **It skips what it can't read.** A module that fails is left out, and points pass through
-  unchanged for a seller without an agent ID, so a broken read never zeroes a settlement.
+- **Failure handling.** Points pass through unchanged for a seller without an agent ID. If an
+  enabled verification module reverts during settlement, usage accounting catches the policy revert,
+  records zero points for that settlement, and lets USDC payment settle normally.
 - **It starts in shadow mode.** Points pass through unchanged until the owner switches the
   adjustment on (`policyActive`). Until then `agentMultipliers(agentId)` shows what would apply.
 

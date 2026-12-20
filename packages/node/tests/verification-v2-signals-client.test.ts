@@ -235,6 +235,26 @@ describe('AntseedNode verification signals', () => {
         expect(fifth.onChainDiffServices).toEqual(['model-a']);
         expect(fifth.onChainVerificationStatus).toBeUndefined();
         expect(fifth.onChainVerificationAgentFetchedAt).toBeUndefined();
+
+        // Even if a service verdict read fails in the same batch as policy deactivation, clear the cached multiplier
+        // immediately while keeping the prior service verdict timestamp intact.
+        now = t0 + 26 * 60_000;
+        chain.policyActive = true;
+        chain.revert.delete('agentMultipliers:7');
+        const sixth = peer();
+        await node._enrichPeersWithVerificationStatus([sixth]);
+        expect(sixth.onChainVerificationStatus).toEqual(status);
+        const sixthAt = sixth.onChainVerificationFetchedAt;
+
+        now = t0 + 29 * 60_000;
+        chain.policyActive = false;
+        chain.revert.add('liveModelVerdict:7');
+        const seventh = peer();
+        await node._enrichPeersWithVerificationStatus([seventh]);
+        expect(seventh.onChainDiffServices).toEqual(['model-a']);
+        expect(seventh.onChainVerificationFetchedAt).toBe(sixthAt);
+        expect(seventh.onChainVerificationStatus).toBeUndefined();
+        expect(seventh.onChainVerificationAgentFetchedAt).toBeUndefined();
       } finally {
         nowSpy.mockRestore();
       }

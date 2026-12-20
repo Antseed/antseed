@@ -566,6 +566,25 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         (uint256 afterS, uint256 afterB) = chain.points(bytes32(0), buyer, replacementSeller, RAW);
         assertEq(afterS, (RAW * 9_600) / BPS);
         assertEq(afterB, (RAW * 9_600) / BPS);
+
+        // Moving KBF to the replacement sellerPools lets an audit of an agent staked only there earn credits.
+        gate.setBudget(address(rewards), NOW_EPOCH, 100e18);
+        vm.prank(sellerOwner);
+        uint256 replacementAgent = identity.register();
+        replacementPools.setSeller(address(0x5E33), replacementAgent);
+        replacementPools.setPower(replacementAgent, NOW_EPOCH, 1e18);
+        AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](1);
+        list[0] = AntseedKbfAuditsV2.ServiceResult(replacementAgent, keccak256("s-new"), SAME, 0);
+        // Before switching KBF's sellerPools, replacementAgent has no stake on the old pools and earns 0 credits.
+        vm.prank(kbfAuditors[0]);
+        kbf.submitModelAudit(NOW_EPOCH, keccak256("example-replacement-before"), keccak256("ev0"), "ipfs://bafy0", list);
+        assertEq(rewards.recipientCredits(NOW_EPOCH, kbfAuditors[0]), 0);
+        // After switching KBF's sellerPools, replacementAgent is recognized as staked and earns 1 credit.
+        kbf.setSellerPools(address(replacementPools));
+        assertEq(address(kbf.sellerPools()), address(replacementPools));
+        vm.prank(kbfAuditors[0]);
+        kbf.submitModelAudit(NOW_EPOCH, keccak256("example-replacement-after"), keccak256("ev1"), "ipfs://bafy1", list);
+        assertEq(rewards.recipientCredits(NOW_EPOCH, kbfAuditors[0]), 1);
     }
 
     function _settleCall(AntseedChannels channels, bytes32 channelId, uint128 cumulativeAmount)

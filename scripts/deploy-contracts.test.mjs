@@ -3151,7 +3151,7 @@ test('M005 stays active once recorded, whatever its owner hands over or swaps, a
   for (const read of [
     `${auditorRegistry} emissionsGate()(address)`, `${registry} emissionsGate()(address)`, `${registry} usageAccounting()(address)`,
     `${rewards} emissionsGate()(address)`, `${rewards} minterId()(bytes32)`,
-    `${kbf} emissionsGate()(address)`, `${kbf} rewards()(address)`, `${kbf} sellerPools()(address)`,
+    `${kbf} emissionsGate()(address)`, `${kbf} rewards()(address)`,
     `${kbf} identityRegistry()(address)`,
   ]) {
     state.replies = { [read]: ADDRESS.ants };

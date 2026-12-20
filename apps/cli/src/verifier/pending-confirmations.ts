@@ -356,7 +356,7 @@ export interface PendingConfirmation {
  *
  * With `payoutByAuditor` (each auditor's payout address at the epoch), an auditor whose payout already reported is never
  * asked: the contract counts payouts, so its report would replace that one instead of confirming it. Auditors with one
- * payout share one turn, which the first of them in the rotation has.
+ * payout share one slot per cycle; if its first key misses a turn, later cycles rotate to its next active sibling key.
  */
 export function pendingConfirmations(input: {
   reports: ReadonlyMap<string, EpochReport>
@@ -407,7 +407,7 @@ export function pendingConfirmations(input: {
       rotations.set(model, rotation)
     }
     const confirmer = disputed || twoOpinions ? null : confirmerOnTurn(
-      oneKeyPerPayout(rotation.filter((auditor) => !reported.has(payoutOf(auditor)) && !input.revoked?.has(auditor)), payoutOf),
+      keysByPayout(rotation.filter((auditor) => !reported.has(payoutOf(auditor)) && !input.revoked?.has(auditor)), payoutOf),
       input.blockTimestamps?.get(waitingSinceBlock(report)),
       input.now,
       input.timing?.confirmationWindowSeconds ?? CONFIRMATION_WINDOW_SECONDS,
@@ -441,20 +441,28 @@ function opinionRevoked(report: EpochReport, voter: string, revoked: ReadonlySet
 }
 
 /**
- * The first of `auditors` for each payout address, in order: the keys of one operator are one voter, so it gets one turn
- * before the next operator is asked.
+ * Groups eligible `auditors` by payout address in rotation order: each operator gets one slot per cycle,
+ * and if its first key misses a turn, the next cycle rotates to its next active sibling key.
  */
-function oneKeyPerPayout(auditors: readonly string[], payoutOf: (auditor: string) => string): string[] {
-  const first = new Map<string, string>()
-  for (const auditor of auditors) if (!first.has(payoutOf(auditor))) first.set(payoutOf(auditor), auditor)
-  return [...first.values()]
+function keysByPayout(auditors: readonly string[], payoutOf: (auditor: string) => string): string[][] {
+  const groups = new Map<string, string[]>()
+  for (const auditor of auditors) {
+    const payout = payoutOf(auditor)
+    const list = groups.get(payout)
+    if (list) list.push(auditor)
+    else groups.set(payout, [auditor])
+  }
+  return [...groups.values()]
 }
 
-/** Whose turn it is, counted from the first report in chain time; the turns start over after the last candidate. */
-function confirmerOnTurn(candidates: readonly string[], reportedAt: number | undefined, now: number, windowSeconds: number): string | null {
-  if (candidates.length === 0) return null
+/** Whose turn it is, counted from the first report in chain time; later cycles advance to sibling keys of each payout. */
+function confirmerOnTurn(groups: readonly (readonly string[])[], reportedAt: number | undefined, now: number, windowSeconds: number): string | null {
+  if (groups.length === 0) return null
   const elapsed = reportedAt === undefined ? 0 : Math.max(0, now - reportedAt)
-  return candidates[Math.floor(elapsed / windowSeconds) % candidates.length]!
+  const turn = Math.floor(elapsed / windowSeconds)
+  const keys = groups[turn % groups.length]!
+  const cycle = Math.floor(turn / groups.length)
+  return keys[cycle % keys.length]!
 }
 
 /** The on-chain reads `dropSettledConfirmations` needs. */
