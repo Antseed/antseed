@@ -6,7 +6,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { invokeProxy, makeProxyRequest, makeProxyResponse, repeatSseFrameBeyondInspectionLimit, streamingSellerStub } from './proxy-test-support.js'
+import { invokeProxy, makeProxyRequest, makeProxyResponse, makeVerifiedGithubPeerMetadata, makeVerifiedGithubResults, repeatSseFrameBeyondInspectionLimit, streamingSellerStub } from './proxy-test-support.js'
 import test, { type TestContext } from 'node:test'
 import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
@@ -6006,33 +6006,9 @@ test('BuyerProxy._replacePeers clears cached trust on authoritative unauthorized
   const recent = Date.now()
   const peerId = 'd'.repeat(40) as PeerInfo['peerId']
   const contract = '0x' + '3'.repeat(40)
-  const makeMetadata = (verifications?: NonNullable<PeerInfo['metadata']>['verifications']): PeerInfo['metadata'] => ({
-    peerId,
-    version: 10,
-    providers: [],
-    region: 'unknown',
-    timestamp: recent,
-    signature: '00'.repeat(65),
-    sellerContract: contract,
-    ...(verifications ? { verifications } : {}),
-  })
-  const verifiedGithub = {
-    verified: true,
-    checkedAtMs: recent,
-    domains: [],
-    github: [{ username: 'octocat', repository: 'proof', peerId, verified: true, checkedAtMs: recent }],
-    identityHistory: {
-      version: 1 as const,
-      identities: [{
-        kind: 'github' as const, claim: 'octocat', identityId: 'github:42', status: 'available' as const, fetchedAtMs: recent,
-        createdAtMs: recent - 10 * 365.25 * 86_400_000,
-        projects: Array.from({ length: 8 }, (_, index) => ({
-          id: index + 1, name: `project-${index}`, createdAtMs: recent - 4 * 365.25 * 86_400_000,
-          stars: 100, archived: false,
-        })),
-      }],
-    },
-  }
+  const makeMetadata = (verifications?: NonNullable<PeerInfo['metadata']>['verifications']): PeerInfo['metadata'] =>
+    makeVerifiedGithubPeerMetadata(peerId, recent, { sellerContract: contract, verifications })
+  const verifiedGithub = makeVerifiedGithubResults(peerId, recent)
   const verifiedPeer: PeerInfo = {
     peerId,
     providers: ['openai'],

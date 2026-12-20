@@ -1,6 +1,6 @@
 /** Test-only: a request and a response to hand the buyer proxy's handler, without a socket. */
 import { Readable } from 'node:stream'
-import type { AntseedNode } from '@antseed/node'
+import type { AntseedNode, PeerInfo } from '@antseed/node'
 import type { BuyerProxy } from './buyer-proxy.js'
 
 /**
@@ -112,4 +112,51 @@ export async function invokeProxy(proxy: BuyerProxy, req: Readable): Promise<Ret
 /** About 5 MiB of one SSE frame, repeated: longer than any body the proxy once read whole (4 MiB). */
 export function repeatSseFrameBeyondInspectionLimit(frame: string): string {
   return frame.repeat(Math.ceil((5 * 1024 * 1024) / frame.length))
+}
+
+export function makeVerifiedGithubPeerMetadata(
+  peerId: PeerInfo['peerId'],
+  now: number,
+  options: {
+    sellerContract?: string
+    verifications?: NonNullable<PeerInfo['metadata']>['verifications']
+  } = {},
+): NonNullable<PeerInfo['metadata']> {
+  return {
+    peerId,
+    version: 10,
+    providers: [],
+    region: 'unknown',
+    timestamp: now,
+    signature: '00'.repeat(65),
+    ...(options.sellerContract ? { sellerContract: options.sellerContract } : {}),
+    ...(options.verifications ? { verifications: options.verifications } : {}),
+  }
+}
+
+export function makeVerifiedGithubResults(peerId: PeerInfo['peerId'], now: number, username = 'octocat') {
+  return {
+    verified: true,
+    checkedAtMs: now,
+    domains: [],
+    github: [{ username, repository: 'proof', peerId, verified: true, checkedAtMs: now }],
+    identityHistory: {
+      version: 1 as const,
+      identities: [{
+        kind: 'github' as const,
+        claim: username,
+        identityId: 'github:42',
+        status: 'available' as const,
+        fetchedAtMs: now,
+        createdAtMs: now - 10 * 365.25 * 86_400_000,
+        projects: Array.from({ length: 8 }, (_, index) => ({
+          id: index + 1,
+          name: `project-${index}`,
+          createdAtMs: now - 4 * 365.25 * 86_400_000,
+          stars: 100,
+          archived: false,
+        })),
+      }],
+    },
+  }
 }

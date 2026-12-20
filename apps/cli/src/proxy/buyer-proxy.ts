@@ -25,6 +25,7 @@ import {
   isFreeTierExhaustedResponse,
   isRequestFreeByPrice,
   applyTrustScore,
+  externalVerificationClaimsKey,
   decodeSweepRequest,
   faultAttributionOf,
   faultCodeOf,
@@ -849,17 +850,6 @@ function peerSellerContract(peer: PeerInfo): string | null {
   return normalizeSellerContract(peer.metadata?.sellerContract)
 }
 
-function verificationClaimsKey(peer: PeerInfo): string | null {
-  const verifications = peer.metadata?.verifications
-  const domainCount = verifications?.domains?.length ?? 0
-  const githubCount = verifications?.github?.length ?? 0
-  if (domainCount + githubCount === 0) return null
-  return JSON.stringify({
-    domains: verifications?.domains ?? [],
-    github: verifications?.github ?? [],
-  })
-}
-
 function hasRawOnChainSignals(peer: PeerInfo): boolean {
   return (
     peer.onChainUsageEpoch !== undefined
@@ -899,14 +889,12 @@ function mergeOnChainTrust(mergedPeer: PeerInfo, peer: PeerInfo, prev: PeerInfo,
       mergedPeer.onChainReputationScore = peer.onChainReputationScore
       if (peer.trust !== undefined) mergedPeer.trust = peer.trust
     }
-  } else if (sellerContractChanged) {
-    for (const field of ON_CHAIN_SNAPSHOT_FIELDS) copyField(peer, field)
-    for (const field of ON_CHAIN_VERDICT_FIELDS) copyField(peer, field)
-    if (incomingHasChainStats && peer.verificationResults === undefined && mergedPeer.verificationResults !== undefined && hasRawOnChainSignals(mergedPeer)) {
-      shouldRescore = true
+  } else if (sellerContractChanged || incomingHasChainStats) {
+    if (sellerContractChanged) {
+      for (const field of ON_CHAIN_SNAPSHOT_FIELDS) copyField(peer, field)
+      for (const field of ON_CHAIN_VERDICT_FIELDS) copyField(peer, field)
     }
-  } else if (incomingHasChainStats) {
-    if (peer.verificationResults === undefined && mergedPeer.verificationResults !== undefined && hasRawOnChainSignals(mergedPeer)) {
+    if (incomingHasChainStats && peer.verificationResults === undefined && mergedPeer.verificationResults !== undefined && hasRawOnChainSignals(mergedPeer)) {
       shouldRescore = true
     }
   } else if (prevHasChainStats) {
@@ -3335,7 +3323,7 @@ export class BuyerProxy {
     }, this._bgRefreshIntervalMs)
   }
 
-  private _replacePeers(incoming: PeerInfo[]): void {
+  private _replacePeers(incoming: PeerInfo[]): PeerInfo[] {
     const incomingById = new Map(incoming.map((p) => [p.peerId, p]))
     const prevById = new Map(this._cachedPeers.map((p) => [p.peerId, p]))
     const now = Date.now()
@@ -3368,8 +3356,8 @@ export class BuyerProxy {
         ...(metadata ? { metadata } : {}),
       }
       if (peer.verificationResults === undefined && incomingHasMetadata) {
-        const prevClaimsKey = verificationClaimsKey(prev)
-        const incomingClaimsKey = verificationClaimsKey(peer)
+        const prevClaimsKey = externalVerificationClaimsKey(prev)
+        const incomingClaimsKey = externalVerificationClaimsKey(peer)
         if (incomingClaimsKey === null || incomingClaimsKey !== prevClaimsKey) {
           delete mergedPeer.verificationResults
         }
@@ -3386,6 +3374,7 @@ export class BuyerProxy {
       mergeOnChainTrust(mergedPeer, peer, prev, now)
       return mergedPeer
     })
+    const observed = merged.slice()
 
     // Carry forward previously known peers that are missing from this scan.
     // A missed DHT scan doesn't mean the peer is unavailable — it just wasn't
@@ -3413,6 +3402,7 @@ export class BuyerProxy {
     } else {
       this._schedulePeerStatePersist()
     }
+    return observed
   }
 
   private _peersStatePatch(): Record<string, unknown> {
@@ -3764,8 +3754,7 @@ export class BuyerProxy {
       const peers = await this._discoverPeersFromNetwork()
       if (peers.length > 0) {
         this._consecutiveEmptyDiscoveries = 0
-        this._replacePeers(peers)
-        return peers
+        return this._replacePeers(peers)
       }
       this._consecutiveEmptyDiscoveries += 1
 
@@ -3775,8 +3764,7 @@ export class BuyerProxy {
       if (fallbackPeers.length > 0) {
         // Preserve stale cache as fallback when discovery transiently fails.
         log('Discovery returned 0 peers; preserving most-recent cached peers as fallback.')
-        this._replacePeers(fallbackPeers)
-        return fallbackPeers
+        return this._replacePeers(fallbackPeers)
       }
       return peers
     })().finally(() => {

@@ -46,6 +46,7 @@ import type { PeerVerifications, ServiceHealth } from "./discovery/peer-metadata
 import { mergeProviderAnnouncements, serviceHealthOf } from "./discovery/peer-metadata.js";
 import { verifyPeerMetadataDomains } from "./discovery/domain-verification.js";
 import { verifyPeerMetadataGithub } from "./discovery/github-verification.js";
+import { externalVerificationClaimsKey } from "./discovery/verification-links.js";
 import { normalizePeerId } from "./discovery/verification-utils.js";
 import {
   PeerLookup,
@@ -201,6 +202,32 @@ function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number): 
   if (read.washShareBps !== undefined) p.onChainWashShareBps = read.washShareBps;
   p.onChainStatsFetchedAt = fetchedAt;
   delete p.onChainStatsCleared;
+}
+
+/** Clear all chain-derived stats, verdicts, and trust score fields from a peer. */
+function clearOnChainTrustFields(p: PeerInfo): void {
+  delete p.onChainAgentId;
+  delete p.onChainChannelCount;
+  delete p.onChainGhostCount;
+  delete p.onChainTotalVolumeUsdcMicros;
+  delete p.onChainLastSettledAtSec;
+  delete p.onChainStakedAtSec;
+  delete p.onChainUsageEpoch;
+  delete p.onChainUsageShareBps;
+  delete p.onChainUsageLastEpochUsdcMicros;
+  delete p.onChainPoolStakeAnts;
+  delete p.onChainPoolPowerShareBps;
+  delete p.onChainWashFlagged;
+  delete p.onChainWashShareBps;
+  delete p.onChainSybilRisk;
+  delete p.onChainSybilFlags;
+  delete p.onChainStatsFetchedAt;
+  delete p.onChainDiffServices;
+  delete p.onChainSameServices;
+  delete p.onChainVerificationStatus;
+  delete p.onChainVerificationFetchedAt;
+  delete p.onChainReputationScore;
+  delete p.trust;
 }
 
 export type { Provider, ProviderStreamCallbacks };
@@ -1286,7 +1313,7 @@ export class AntseedNode extends EventEmitter {
   private _attachCachedExternalVerificationResults(peers: PeerInfo[]): void {
     const nowMs = Date.now();
     for (const peer of peers) {
-      const claimsKey = this._externalVerificationClaimsKey(peer);
+      const claimsKey = externalVerificationClaimsKey(peer);
       if (!claimsKey) continue;
       const cached = this._externalVerificationCache.get(peer.peerId);
       if (
@@ -1304,7 +1331,7 @@ export class AntseedNode extends EventEmitter {
     const nowMs = Date.now();
     for (const peer of peers) {
       if (this._externalVerificationInFlight.size >= 512) break;
-      const claimsKey = this._externalVerificationClaimsKey(peer);
+      const claimsKey = externalVerificationClaimsKey(peer);
       if (!claimsKey) continue;
       const cacheKey = `${peer.peerId}:${claimsKey}`;
       if (this._externalVerificationInFlight.has(cacheKey)) continue;
@@ -1331,7 +1358,7 @@ export class AntseedNode extends EventEmitter {
       debugWarn(`[Node] External verification failed: ${err instanceof Error ? err.message : err}`);
     }).finally(() => {
       for (const peer of queued) {
-        const claimsKey = this._externalVerificationClaimsKey(peer);
+        const claimsKey = externalVerificationClaimsKey(peer);
         if (claimsKey) {
           this._externalVerificationInFlight.delete(`${peer.peerId}:${claimsKey}`);
         }
@@ -1359,7 +1386,7 @@ export class AntseedNode extends EventEmitter {
 
   private async _verifyExternalClaimsForPeer(peer: PeerInfo): Promise<PeerInfo | null> {
     const metadata = peer.metadata;
-    const claimsKey = this._externalVerificationClaimsKey(peer);
+    const claimsKey = externalVerificationClaimsKey(peer);
     if (!metadata || !claimsKey) return null;
 
     try {
@@ -1394,6 +1421,13 @@ export class AntseedNode extends EventEmitter {
     }
   }
 
+  private _cachedOnChainStatsForPeer(
+    peer: PeerInfo,
+  ): { signals: TrustSignals | null; fetchedAt: number; sellerContract: string | null } | undefined {
+    const cached = this._onChainStatsCache.get(peer.peerId);
+    return cached && cached.sellerContract === sellerContractOf(peer) ? cached : undefined;
+  }
+
   /**
    * Recompute trust after external claim verification completes. When on-chain
    * trust reads are enabled, only score once this peer has a confirmed on-chain
@@ -1406,26 +1440,14 @@ export class AntseedNode extends EventEmitter {
       applyTrustScore(peer);
       return;
     }
-    const cached = this._onChainStatsCache.get(peer.peerId);
-    if (cached && cached.sellerContract === sellerContractOf(peer)) {
-      if (cached.signals) {
-        applyTrustSignals(peer, cached.signals, cached.fetchedAt);
-        applyTrustScore(peer);
-      } else if (Date.now() - cached.fetchedAt < ON_CHAIN_STATS_MISS_TTL_MS) {
-        applyTrustScore(peer);
-      }
+    const cached = this._cachedOnChainStatsForPeer(peer);
+    if (!cached) return;
+    if (cached.signals) {
+      applyTrustSignals(peer, cached.signals, cached.fetchedAt);
+      applyTrustScore(peer);
+    } else if (Date.now() - cached.fetchedAt < ON_CHAIN_STATS_MISS_TTL_MS) {
+      applyTrustScore(peer);
     }
-  }
-
-  private _externalVerificationClaimsKey(peer: PeerInfo): string | null {
-    const verifications = peer.metadata?.verifications;
-    const domainCount = verifications?.domains?.length ?? 0;
-    const githubCount = verifications?.github?.length ?? 0;
-    if (domainCount + githubCount === 0) return null;
-    return JSON.stringify({
-      domains: verifications?.domains ?? [],
-      github: verifications?.github ?? [],
-    });
   }
 
   /**
@@ -1471,7 +1493,7 @@ export class AntseedNode extends EventEmitter {
     );
     const peer = this._lookupResultToPeerInfo(best);
     this._attachCachedExternalVerificationResults([peer]);
-    if (options?.awaitExternalVerification && !peer.verificationResults && this._externalVerificationClaimsKey(peer)) {
+    if (options?.awaitExternalVerification && !peer.verificationResults && externalVerificationClaimsKey(peer)) {
       await this._verifyExternalClaimsForPeer(peer);
     } else {
       this._queueExternalVerification([peer]);
@@ -1597,16 +1619,16 @@ export class AntseedNode extends EventEmitter {
     const applyResolved = (p: PeerInfo, signals: TrustSignals | null, fetchedAt: number): void => {
       if (signals) {
         applyTrustSignals(p, signals, fetchedAt);
-        peersWithCompleteStats.add(p);
-      } else if (typeof p.onChainStatsFetchedAt !== 'number' && typeof p.onChainReputationScore !== 'number') {
+      } else {
+        clearOnChainTrustFields(p);
         p.onChainStatsCleared = 'unregistered';
-        peersWithCompleteStats.add(p);
       }
+      peersWithCompleteStats.add(p);
     };
 
     const restoreCachedSnapshot = (p: PeerInfo): void => {
-      const previous = this._onChainStatsCache.get(p.peerId);
-      if (previous?.signals && previous.sellerContract === sellerContractOf(p)) {
+      const previous = this._cachedOnChainStatsForPeer(p);
+      if (previous?.signals) {
         applyResolved(p, previous.signals, previous.fetchedAt);
       }
     };
@@ -1616,10 +1638,10 @@ export class AntseedNode extends EventEmitter {
         peersWithCompleteStats.add(p);
         continue;
       }
-      const cached = this._onChainStatsCache.get(p.peerId);
+      const cached = this._cachedOnChainStatsForPeer(p);
       // A changed seller contract resolves to another address: read again.
       const cacheTtlMs = cached?.signals ? ON_CHAIN_STATS_TTL_MS : ON_CHAIN_STATS_MISS_TTL_MS;
-      if (cached && cached.sellerContract === sellerContractOf(p) && nowMs - cached.fetchedAt < cacheTtlMs) {
+      if (cached && nowMs - cached.fetchedAt < cacheTtlMs) {
         applyResolved(p, cached.signals, cached.fetchedAt);
         continue;
       }
@@ -1649,6 +1671,7 @@ export class AntseedNode extends EventEmitter {
         // a cached snapshot from an earlier authorization.
         if (err instanceof SellerAuthorizationError && err.code === 'peer-not-authorized') {
           this._onChainStatsCache.delete(p.peerId);
+          clearOnChainTrustFields(p);
           p.onChainStatsCleared = 'unauthorized';
           continue;
         }

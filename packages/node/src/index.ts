@@ -239,12 +239,12 @@ export {
 } from './discovery/github-verification.js';
 export {
   collectPeerVerificationLinks,
+  externalVerificationClaimsKey,
   isGithubName,
   isGithubRepository,
   type PeerVerificationLink,
 } from './discovery/verification-links.js';
 export { MetadataServer, type MetadataServerConfig } from './discovery/metadata-server.js';
-export { SellerAddressResolver, SellerAuthorizationError } from './discovery/seller-address-resolver.js';
 export { parseVerifierCapabilities, normalizeAdvertisedVerifierIds, advertisesTeeSupport } from './discovery/verifier-capabilities.js';
 export { parsePublicAddress, MAX_PUBLIC_ADDRESS_LENGTH, type ParsedPublicAddress } from './discovery/public-address.js';
 export { sanitizePeerDisplayName } from './discovery/display-name.js';

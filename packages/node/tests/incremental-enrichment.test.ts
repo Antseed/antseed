@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AntseedNode, ON_CHAIN_STATS_MISS_TTL_MS, ON_CHAIN_STATS_TTL_MS, VERIFICATION_STATUS_STALE_MAX_MS, VERIFICATION_STATUS_TTL_MS, type PeerInfo } from '../src/node.js';
 import { SellerAuthorizationError } from '../src/discovery/seller-address-resolver.js';
+import { externalVerificationClaimsKey } from '../src/discovery/verification-links.js';
 import { GITHUB_VERIFICATION_PROOF_TYPE } from '../src/discovery/github-verification.js';
 import * as publicJson from '../src/reputation/public-json.js';
 
@@ -220,7 +221,7 @@ describe('AntseedNode incremental discovery enrichment', () => {
     expect(peer.onChainReputationScore).toBe(80);
     expect(peer.onChainStatsFetchedAt).toBe(previousFetchedAt);
 
-    (node as any)._trustSignalsClient = trustClient(vi.fn().mockResolvedValue(new Map()));
+    (node as any)._trustSignalsClient = trustClient(vi.fn().mockResolvedValue(new Map()), [`0x${peer.peerId}`, peer.peerId]);
     await (node as any)._enrichPeersWithOnChainStats([peer]);
     expect(peer.onChainReputationScore).toBe(80);
     expect(peer.onChainStatsFetchedAt).toBe(previousFetchedAt);
@@ -376,7 +377,7 @@ describe('AntseedNode incremental discovery enrichment', () => {
       github: [{ username: 'octocat', repository: 'octocat', peerId: peer.peerId, verified: true, checkedAtMs: Date.now() - 60 * 60_000 }],
     };
     (node as any)._externalVerificationCache.set(peer.peerId, {
-      claimsKey: (node as any)._externalVerificationClaimsKey(peer),
+      claimsKey: externalVerificationClaimsKey(peer),
       checkedAtMs: results.checkedAtMs,
       results,
     });
@@ -719,6 +720,58 @@ describe('AntseedNode incremental discovery enrichment', () => {
         await (node as any)._externalVerificationChain;
         expect(expiredUnreg.onChainReputationScore).toBeUndefined();
         expect(expiredUnreg.trust).toBeUndefined();
+      } finally {
+        proofFetch.mockRestore();
+        await node.stop();
+      }
+    });
+
+    it('clears a stale cached snapshot populated by concurrent external verification when readWithMisses confirms unregistered', async () => {
+      const node = new AntseedNode({ role: 'buyer' });
+      const peer = peerWithIdentityAndFreeModel();
+      const now = Date.now();
+      const { proofFetch, collector } = stubGithubProof(peer.peerId, now);
+      (node as any)._identityHistoryCollector = collector;
+
+      // Seed an expired positive on-chain cache entry from an earlier registration.
+      (node as any)._onChainStatsCache.set(peer.peerId, {
+        signals: signals(),
+        fetchedAt: now - ON_CHAIN_STATS_TTL_MS - 1_000,
+        sellerContract: null,
+      });
+
+      let releaseRead!: () => void;
+      const readGate = new Promise<void>((resolve) => { releaseRead = resolve; });
+      (node as any)._trustSignalsClient = {
+        readWithMisses: vi.fn(async (sellers: string[]) => {
+          await readGate;
+          return { signals: new Map(), unregistered: new Set(sellers) };
+        }),
+      };
+
+      try {
+        (node as any)._started = true;
+        // Start on-chain enrichment (suspended on readWithMisses), then finish external
+        // verification while it is in flight so the expired snapshot is applied to `peer`.
+        const enrichPromise = (node as any)._enrichPeersWithOnChainStats([peer]);
+        (node as any)._queueExternalVerification([peer]);
+        await (node as any)._externalVerificationChain;
+        expect(typeof peer.onChainStatsFetchedAt).toBe('number');
+        expect(peer.onChainAgentId).toBe(123);
+        expect(peer.onChainReputationScore).toBeGreaterThan(60);
+
+        // Now readWithMisses confirms the seller is unregistered: stale chain signals
+        // must be cleared and only the valid off-chain identity+free-model score kept.
+        releaseRead();
+        await enrichPromise;
+        expect(peer.onChainStatsCleared).toBe('unregistered');
+        expect(peer.onChainStatsFetchedAt).toBeUndefined();
+        expect(peer.onChainAgentId).toBeUndefined();
+        expect(peer.trust?.power).toBeNull();
+        expect(peer.trust?.usage).toBeNull();
+        expect(peer.trust?.identity?.kind).toBe('github');
+        expect(peer.onChainReputationScore).toBeGreaterThan(20);
+        expect(peer.onChainReputationScore).toBeLessThanOrEqual(25);
       } finally {
         proofFetch.mockRestore();
         await node.stop();

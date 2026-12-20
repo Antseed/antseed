@@ -5,9 +5,10 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import { AntseedNode, SellerAddressResolver, computeTrustScore, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
+import { computeTrustScore, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
 import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
+import { makeVerifiedGithubPeerMetadata, makeVerifiedGithubResults } from './proxy-test-support.js'
 import { BUYER_IDENTITY_HEADER } from './request-utils.js'
 import { resolvePeerRoutePlan } from './routing.js'
 import { SPEND_ATTRIBUTION_HEADER } from './spend-attribution.js'
@@ -2186,35 +2187,10 @@ test('route-preview marks unavailable on-chain trust clearly when RPC is unreach
 test('revoked operator, confirmed unregistered, and withdrawn identity claims drop previously verified sellers below minTrustScore', async (t) => {
   const now = Date.now()
   const contract = '0x' + '9'.repeat(40)
-  const makeMetadata = (peerId: PeerInfo['peerId'], verifications?: NonNullable<PeerInfo['metadata']>['verifications']): PeerInfo['metadata'] => ({
-    peerId,
-    version: 10,
-    providers: [],
-    region: 'unknown',
-    timestamp: now,
-    signature: '00'.repeat(65),
-    sellerContract: contract,
-    ...(verifications ? { verifications } : {}),
-  })
-  const makeGithubVerification = (peerId: PeerInfo['peerId']) => ({
-    verified: true,
-    checkedAtMs: now,
-    domains: [],
-    github: [{ username: 'octocat', repository: 'proof', peerId, verified: true, checkedAtMs: now }],
-    identityHistory: {
-      version: 1 as const,
-      identities: [{
-        kind: 'github' as const, claim: 'octocat', identityId: 'github:42', status: 'available' as const, fetchedAtMs: now,
-        createdAtMs: now - 10 * 365.25 * 86_400_000,
-        projects: Array.from({ length: 8 }, (_, index) => ({
-          id: index + 1, name: `project-${index}`, createdAtMs: now - 4 * 365.25 * 86_400_000,
-          stars: 100, archived: false,
-        })),
-      }],
-    },
-  })
+  const makeMetadata = (peerId: PeerInfo['peerId'], verifications?: NonNullable<PeerInfo['metadata']>['verifications']): PeerInfo['metadata'] =>
+    makeVerifiedGithubPeerMetadata(peerId, now, { sellerContract: contract, verifications })
 
-  // 1. Revoked operator: node rejects with peer-not-authorized -> BuyerProxy clears score -> fails minTrustScore: 60.
+  // 1. Revoked operator: authoritative unauthorized clears cached trust -> fails minTrustScore: 60.
   const revokedPeer: PeerInfo = {
     ...makePeer('a', { input: 1, output: 1, trust: 75 }),
     metadata: makeMetadata('a'.repeat(40) as PeerInfo['peerId']),
@@ -2225,23 +2201,12 @@ test('revoked operator, confirmed unregistered, and withdrawn identity claims dr
   ;(h1.proxy as any)._getPeers = async () => (h1.proxy as any)._cachedPeers
   assert.equal((await chat(h1, withPolicy({ minTrustScore: 60 }))).status, 200)
 
-  const node = new AntseedNode({ role: 'buyer' })
-  t.after(() => node.stop())
-  ;(node as any)._started = true
-  ;(node as any)._sellerAddressResolver = new SellerAddressResolver({
-    isOperator: async () => false,
-  })
-  ;(node as any)._trustSignalsClient = {
-    readWithMisses: async () => ({ signals: new Map(), unregistered: new Set() }),
-  }
-  const freshAfterRevoke: PeerInfo = {
+  ;(h1.proxy as any)._replacePeers([{
     ...makePeer('a', { input: 1, output: 1, trust: 0 }),
     onChainReputationScore: undefined,
     metadata: makeMetadata('a'.repeat(40) as PeerInfo['peerId']),
-  }
-  await (node as any)._enrichPeersWithOnChainStats([freshAfterRevoke])
-  assert.equal(freshAfterRevoke.onChainStatsCleared, 'unauthorized')
-  ;(h1.proxy as any)._replacePeers([freshAfterRevoke])
+    onChainStatsCleared: 'unauthorized',
+  }])
 
   const previewRevoked = await (await fetch(`${h1.url}/_antseed/route-preview?model=gpt-5`, { headers: withPolicy({ minTrustScore: 60 }) })).json() as {
     candidates: Array<{ peerId: string; eligible: boolean; trustScore: number | null }>
@@ -2250,7 +2215,7 @@ test('revoked operator, confirmed unregistered, and withdrawn identity claims dr
   assert.equal(previewRevoked.candidates[0]?.trustScore, null)
   assert.notEqual((await chat(h1, withPolicy({ minTrustScore: 60 }))).status, 200)
 
-  // 2. Confirmed unregistered after earlier registration: node marks unregistered -> BuyerProxy drops stale on-chain score -> fails minTrustScore: 60.
+  // 2. Confirmed unregistered after earlier registration: clears stale on-chain score -> fails minTrustScore: 60.
   const unregPeer: PeerInfo = {
     ...makePeer('b', { input: 1, output: 1, trust: 75 }),
     metadata: makeMetadata('b'.repeat(40) as PeerInfo['peerId']),
@@ -2261,20 +2226,12 @@ test('revoked operator, confirmed unregistered, and withdrawn identity claims dr
   ;(h2.proxy as any)._getPeers = async () => (h2.proxy as any)._cachedPeers
   assert.equal((await chat(h2, withPolicy({ minTrustScore: 60 }))).status, 200)
 
-  ;(node as any)._sellerAddressResolver = {
-    resolveSellerAddress: async () => contract,
-  }
-  ;(node as any)._trustSignalsClient = {
-    readWithMisses: async (sellers: string[]) => ({ signals: new Map(), unregistered: new Set(sellers) }),
-  }
-  const freshUnregistered: PeerInfo = {
+  ;(h2.proxy as any)._replacePeers([{
     ...makePeer('b', { input: 1, output: 1, trust: 0 }),
     onChainReputationScore: undefined,
     metadata: makeMetadata('b'.repeat(40) as PeerInfo['peerId']),
-  }
-  await (node as any)._enrichPeersWithOnChainStats([freshUnregistered])
-  assert.equal(freshUnregistered.onChainStatsCleared, 'unregistered')
-  ;(h2.proxy as any)._replacePeers([freshUnregistered])
+    onChainStatsCleared: 'unregistered',
+  }])
 
   const previewUnreg = await (await fetch(`${h2.url}/_antseed/route-preview?model=gpt-5`, { headers: withPolicy({ minTrustScore: 60 }) })).json() as {
     candidates: Array<{ peerId: string; eligible: boolean; trustScore: number | null }>
@@ -2288,7 +2245,7 @@ test('revoked operator, confirmed unregistered, and withdrawn identity claims dr
   const verifiedIdPeer: PeerInfo = {
     ...makePeer('c', { input: 1, output: 1, trust: 0 }),
     metadata: makeMetadata(idPeerId, { github: [{ username: 'octocat', repository: 'proof' }] }),
-    verificationResults: makeGithubVerification(idPeerId),
+    verificationResults: makeVerifiedGithubResults(idPeerId, now),
     onChainAgentId: 9,
     onChainChannelCount: 40,
     onChainTotalVolumeUsdcMicros: 100_000_000,
@@ -2331,4 +2288,46 @@ test('revoked operator, confirmed unregistered, and withdrawn identity claims dr
   assert.equal(previewWithdrawn.candidates[0]?.eligible, false)
   assert.ok((previewWithdrawn.candidates[0]?.trustScore ?? 100) < 60)
   assert.notEqual((await chat(h3, withPolicy({ minTrustScore: 60 }))).status, 200)
+})
+
+test('forced refresh during an RPC outage routes waiting requests with the merged verified trust score', async (t) => {
+  const now = Date.now()
+  const hydratedPeer: PeerInfo = {
+    ...makePeer('d', { input: 1, output: 1, trust: 74 }),
+    onChainAgentId: 11,
+    onChainChannelCount: 40,
+    onChainTotalVolumeUsdcMicros: 100_000_000,
+    onChainUsageEpoch: 22,
+    onChainUsageShareBps: 500,
+    onChainPoolPowerShareBps: 1_000,
+    onChainWashFlagged: false,
+    onChainStatsFetchedAt: now - 10 * 60_000,
+  }
+  const h = await startHarness(t, [hydratedPeer], { routingPreferences: prefs60 })
+  // Restore the real _getPeers/_refreshPeersNow path and mark the hydrated cache stale
+  // so the incoming chat request triggers a forced discovery refresh.
+  delete (h.proxy as any)._getPeers
+  ;(h.proxy as any)._cacheLastUpdatedAtMs = now - 10 * 60_000
+  ;(h.proxy as any)._node.getPaymentsStatus = () => ({
+    configured: true,
+    buyerActive: true,
+    sellerActive: false,
+    chainId: 8453,
+    rpc: { state: 'unreachable', lastCheckedAt: now, lastReadyAt: null, lastError: 'timeout', attempts: 1 },
+  })
+  let discoverCalls = 0
+  ;(h.proxy as any)._node.discoverPeers = async (): Promise<PeerInfo[]> => {
+    discoverCalls += 1
+    // Fresh discovery record while RPC is unreachable: no on-chain stats or trust score.
+    return [{
+      ...makePeer('d', { input: 1, output: 1, trust: 0 }),
+      onChainReputationScore: undefined,
+      onChainStatsFetchedAt: undefined,
+    }]
+  }
+
+  const res = await chat(h, withPolicy({ minTrustScore: 60 }))
+  assert.equal(discoverCalls, 1)
+  assert.equal(res.status, 200)
+  assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [hydratedPeer.peerId])
 })

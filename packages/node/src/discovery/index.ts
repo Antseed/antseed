@@ -55,6 +55,7 @@ export {
 } from './github-verification.js';
 export {
   collectPeerVerificationLinks,
+  externalVerificationClaimsKey,
   isGithubName,
   isGithubRepository,
   type PeerVerificationLink,
