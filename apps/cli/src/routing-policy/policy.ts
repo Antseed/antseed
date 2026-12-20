@@ -537,12 +537,8 @@ export function isRoutingPolicy(value: unknown): value is RoutingPolicy {
 
 /** The policy the request itself adds on top of its key's (or direct loopback buyer request), or null. */
 export function requestedPolicy(header: string | undefined): { requireTee: true } | null {
-  if (!header) return null
-  for (const part of header.split(',')) {
-    const value = part.trim().toLowerCase()
-    if (value && value !== '0' && value !== 'false') return { requireTee: true }
-  }
-  return null
+  const value = header?.trim().toLowerCase()
+  return value && value !== '0' && value !== 'false' ? { requireTee: true } : null
 }
 
 function stripUndefined<T extends object>(value: T): T {

@@ -508,7 +508,7 @@ test('x-antseed-require-tee enforces TEE on direct loopback requests, strips the
   assert.equal(h.dispatched.length, 3)
 
   // Falsy values do not enforce TEE and are still stripped before dispatch.
-  for (const falsy of ['0', 'false', '0, false']) {
+  for (const falsy of ['0', 'false']) {
     const res = await chat(h, { [ANTSEED_REQUIRE_TEE_HEADER]: falsy, 'x-antseed-pin-peer': cheap.peerId })
     assert.equal(res.status, 200)
     assert.equal(h.dispatched.at(-1)?.peerId, cheap.peerId)

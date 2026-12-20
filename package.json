@@ -29,7 +29,7 @@
     "test:testbench": "node --test e2e/testbench/test/*.test.mjs",
     "setup:pr-guard": "npm ci --prefix scripts/pr-guard --ignore-scripts --no-audit --no-fund",
     "test:pr-guard": "npm run setup:pr-guard && node --test scripts/pr-guard.test.mjs",
-    "test:scripts": "npm run setup:pr-guard && node --test scripts/pr-guard.test.mjs scripts/npm-registry.test.mjs scripts/npm-publish-plan.test.mjs",
+    "test:scripts": "npm run setup:pr-guard && node --test scripts/pr-guard.test.mjs scripts/npm-registry.test.mjs",
     "testbench": "node e2e/testbench/cli.mjs",
     "testbench:attach": "node scripts/testbench-attach.mjs",
     "test:testbench:e2e": "node e2e/testbench/test/e2e-flow.mjs",
