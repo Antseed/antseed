@@ -1,6 +1,5 @@
 import type { SerializedHttpRequest, ServiceApiProtocol } from './types.js';
 import {
-  canonicalAttachmentModalities,
   keepAcceptedTargetMedia,
   normalizeAnthropicMessagesRequestBody,
   normalizeOpenAIChatRequestBody,
@@ -212,19 +211,6 @@ function withoutDocumentBlocks(content: unknown): unknown {
     return [raw];
   });
   return Array.isArray(content) ? kept : kept[0] ?? [];
-}
-
-/**
- * The attachment modalities (`'image'`, `'pdf'`) in a request that routing prefers a service to accept:
- * tool-result images and PDFs, and any user turn's PDF. A translated request drops tool-result attachments
- * a service does not announce, and the PDF of a user turn that holds other content.
- */
-export function requestAttachmentModalities(
-  from: ServiceApiProtocol,
-  body: Record<string, unknown>,
-): readonly ('image' | 'pdf')[] {
-  const normalize = REQUEST_NORMALIZERS[from];
-  return normalize ? canonicalAttachmentModalities(normalize(body)) : [];
 }
 
 /**

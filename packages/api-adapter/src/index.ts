@@ -5,7 +5,6 @@ export { detectNativeVideoProtocol, nativeVideoRoute, nativeVideoAcceptance, nat
 
 export {
   renderRequestBodyAsOpenAIChat,
-  requestAttachmentModalities,
   transformRequest,
   withoutAdapterReasoningItems,
   withoutAdapterThinkingBlocks,

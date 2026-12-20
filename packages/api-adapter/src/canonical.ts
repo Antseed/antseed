@@ -277,22 +277,6 @@ function pdfDispositionWithoutSupport(
   return item.role === 'user' && item.sameMessageAsToolResult === true ? 'omit-item' : 'keep';
 }
 
-/**
- * Attachment modalities (`'image'`, `'pdf'`) routing prefers a target to accept: tool-result attachments and
- * any message PDF, including a standalone PDF-only turn that `keepAcceptedTargetMedia` still forwards.
- */
-export function canonicalAttachmentModalities(request: CanonicalLlmRequest): ('image' | 'pdf')[] {
-  const found = new Set<'image' | 'pdf'>();
-  for (const item of request.input) {
-    if (item.type === 'function_call_output' && typeof item.output !== 'string') {
-      for (const part of item.output) if (part.type !== 'text') found.add(part.type);
-    } else if (item.type === 'message' && item.content.some((part) => part.type === 'pdf')) {
-      found.add('pdf');
-    }
-  }
-  return [...found];
-}
-
 /** Input breakpoints moved to the new indices of kept items; those of omitted items are dropped. */
 function remapInputBreakpoints(
   breakpoints: CanonicalCacheBreakpoints,
@@ -1720,7 +1704,7 @@ function decodeOpenAIContentParts(
 const CHAT_IMAGE_DETAILS = new Set(['auto', 'low', 'high']);
 const IMAGE_DETAILS = new Set([...CHAT_IMAGE_DETAILS, 'original']);
 
-/** Only the header is matched, so a multi-megabyte payload never runs through a regex. */
+/** Only the header is matched, avoiding a full-string data-URL regex on a multi-megabyte payload. */
 const DATA_URL_HEADER_CHARS = 256;
 const BASE64_DATA_URL_HEADER = /^data:([^;,]+)(?:;[^;,]*)*;base64,/i;
 

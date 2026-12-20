@@ -1,7 +1,7 @@
 import { QueryClient } from '@tanstack/query-core'
-import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, isRouteFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest } from '@antseed/node'
+import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest } from '@antseed/node'
 import { detectRequestServiceApiProtocol } from './service-api-adapter.js'
-import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, lostAttachmentCount, narrowOfferToFreeProtocols, resolvePeerRoutePlan } from './routing.js'
+import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan } from './routing.js'
 import { overrideRoutedModelInBody, withProviderHeader } from './request-utils.js'
 import type { RoutingSelection, RoutingServiceTarget } from '@antseed/node'
 import { candidatePricing, InvalidRouterOptionsError, RouterCannotRankError, routerModelResolver, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
@@ -51,19 +51,13 @@ function modelsKey(target: RoutingServiceTarget): readonly [string, string, stri
   return [target.peerId, target.provider, target.serviceId]
 }
 
-/**
- * `lostAttachments`: how many of the request's attachment modalities this route's service does not accept (`lostAttachmentCount`).
- * `free`: whether the route bills nothing on the protocol it is sent on.
- */
-export type ExecutionCandidate = RouteCandidate & { peer: PeerInfo; lostAttachments: number; free: boolean }
+type ExecutionCandidate = RouteCandidate & { peer: PeerInfo }
 
 /**
  * Build the text-model destinations this buyer's policies allow. The router chooses among them.
  * `preferences` apply as for automatic routing: the peer allow and block lists and `minTrustScore`
  * exclude, judged on the same effective reputation (`effectiveModelReputationScore`, including the
  * live-DIFF verification penalty) automatic routing uses; `maxInputUsdPerMillion` is a soft ranking limit there and never excludes here.
- * `attachmentModalities` (`requestAttachmentModalities`) keeps each of a seller's names for one model a candidate
- * of its own, and counts what each route would drop; it never excludes here.
  */
 export function eligibleRouterCandidates(
   request: SerializedHttpRequest,
@@ -71,7 +65,7 @@ export function eligibleRouterCandidates(
   requiredParameters: readonly string[],
   preferences: ModelRoutingPreferences | null,
   allowsPeer: (request: SerializedHttpRequest, peer: PeerInfo) => boolean,
-  options: { preferFreeRoutes?: boolean; attachmentModalities?: readonly string[] } = {},
+  options: { preferFreeRoutes?: boolean } = {},
 ): ExecutionCandidate[] {
   const protocol = detectRequestServiceApiProtocol(request)
   const explicitProvider = getExplicitProviderOverride(request)
@@ -97,11 +91,7 @@ export function eligibleRouterCandidates(
     const peer = peerById.get(offer.peerId)
     if (!peer || offer.type !== 'text' || (explicitProvider && offer.provider !== explicitProvider)) continue
     if (offer.inputUsdPerMillion === undefined || offer.outputUsdPerMillion === undefined) continue
-    // With attachments, every name a seller gives the model stays a candidate at its own price,
-    // so a limit that rules out the name keeping them still leaves the others to rank.
-    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, {
-      preferFreeRoutes, requiredParameters, exactService: (options.attachmentModalities?.length ?? 0) > 0,
-    })
+    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes, requiredParameters })
     if (!plan?.serviceId || findMissingRouteParameters(peer, plan, plan.serviceId, requiredParameters).length) continue
     const selectedRaw = plan.serviceId === offer.serviceId
       ? offer
@@ -114,13 +104,8 @@ export function eligibleRouterCandidates(
     // Check peer policy against the model/provider we would actually send, not the automatic alias.
     const policyRequest = withProviderHeader({ ...request, body: rewritten.body, headers: rewritten.headers }, offer.provider)
     if (!allowsPeer(policyRequest, peer)) continue
-    const targetProtocol = plan.selection?.targetProtocol ?? protocol
     const candidate = {
       peer, peerId: peer.peerId, provider: offer.provider, serviceId: plan.serviceId,
-      lostAttachments: lostAttachmentCount(plan, options.attachmentModalities),
-      free: targetProtocol !== null
-        ? isRouteFreeByPrice(peer, offer.provider, plan.serviceId, targetProtocol)
-        : selectedOffer.inputUsdPerMillion === 0 && selectedOffer.outputUsdPerMillion === 0,
       inputUsdPerMillion: selectedOffer.inputUsdPerMillion, outputUsdPerMillion: selectedOffer.outputUsdPerMillion,
       ...(selectedOffer.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: selectedOffer.cachedInputUsdPerMillion } : {}),
     }
@@ -172,37 +157,6 @@ export function resolveRouterRecommendations(routes: readonly RouteRecommendatio
   return resolved
 }
 
-export interface RankedRouteRecommendation {
-  recommendation: RouteRecommendation
-  /** 1-based rank assigned by the routing service before attachment ordering. */
-  rank: number
-  /** The fewest attachments a matching candidate drops (`lostAttachmentCount`). */
-  lostAttachments: number
-  /** Whether a matching candidate bills nothing. */
-  free: boolean
-}
-
-/**
- * The order to try `routes` (`resolveRouterRecommendations`' answer) in: the ones that drop fewer
- * of the request's attachments first, the router's order among ones that drop as many.
- */
-export function orderRouterRecommendations(
-  routes: readonly RouteRecommendation[],
-  candidates: readonly (RouteCandidate & { lostAttachments?: number; free?: boolean })[],
-): RankedRouteRecommendation[] {
-  return routes.map((recommendation, index) => {
-    const matching = candidates.filter((candidate) => candidate.serviceId === recommendation.serviceId
-      && candidate.provider === recommendation.provider
-      && (recommendation.peerId === undefined || candidate.peerId === recommendation.peerId))
-    return {
-      recommendation,
-      rank: index + 1,
-      lostAttachments: matching.length > 0 ? Math.min(...matching.map((candidate) => candidate.lostAttachments ?? 0)) : 0,
-      free: matching.some((candidate) => candidate.free === true),
-    }
-  }).sort((a, b) => a.lostAttachments - b.lostAttachments)
-}
-
 /**
  * Turn one recommendation into an ordinary inference request: set the model, and pin
  * the seller/provider when the router chose them. The normal dispatch path does the rest.
@@ -220,8 +174,7 @@ export function requestForRecommendation(request: SerializedHttpRequest, route: 
 }
 
 /**
- * Buy recommendations from the selected routing service and keep only allowed ones, returned with
- * `listedCandidates`: the candidates the succeeding ranking listed (the router's model list and price limits applied).
+ * Buy recommendations from the selected routing service and keep only allowed ones.
  * This does not send inference; BuyerProxy dispatches each recommendation normally.
  */
 export async function executeRouterSelection(args: {
@@ -241,7 +194,7 @@ export async function executeRouterSelection(args: {
   channelBinding?: string;
   /** Under a free-only policy, refuse any rank request that buyer-core would classify as paid. */
   freeOnly?: boolean;
-}): Promise<{ recommendations: RouteRecommendation[]; listedCandidates: ExecutionCandidate[] }> {
+}): Promise<RouteRecommendation[]> {
   const { node, client, request, peers, conversationKey, signal } = args
   const routingService = args.selection.service
   if (!routingService) throw new Error('Select an exact routing-service target')
@@ -250,30 +203,23 @@ export async function executeRouterSelection(args: {
   // Check the router settings against the router's own protocol before anything is fetched or bought.
   const protocol = routingProtocolOfTarget(peers, routingService)
   const options = protocol ? validateRouterOptions(routingClientAdapter(protocol).options, args.selection.options) : args.selection.options
-  const attempt = async (): Promise<{ recommendations: RouteRecommendation[]; listedCandidates: ExecutionCandidate[] }> => {
+  const attempt = async (): Promise<RouteRecommendation[]> => {
     const routerModel = routerModelResolver(await untilAborted(signal, modelsCache.get(client, routingService, peers, node)))
     const allowed = args.candidates
       .filter(candidate => allowedModels === undefined || allowedModels.some(model =>
         model.provider === candidate.provider && model.serviceId === candidate.serviceId))
     if (!allowed.length && allowedModels !== undefined) throw new NoEligibleCandidatesError('None of the allowed models is in this router’s model allow list.')
     // Send only models the router lists, within its price limits, named the way the router names them.
-    const listed = allowed.flatMap((candidate) => {
+    const candidates: RouteCandidate[] = allowed.flatMap(({ peer: _peer, ...candidate }) => {
       const model = routerModel(candidate.serviceId, candidatePricing(candidate))
       return model ? [{ ...candidate, routerModel: model }] : []
     })
-    if (!listed.length) throw new NoEligibleCandidatesError('None of the allowed models can be ranked by this router.')
-    const candidates: RouteCandidate[] = listed.map(({ peer: _peer, lostAttachments: _lostAttachments, free: _free, ...candidate }) => candidate)
+    if (!candidates.length) throw new NoEligibleCandidatesError('None of the allowed models can be ranked by this router.')
     const routes = await untilAborted(signal, client.selectRoute(request, peers, {
       signal, conversationKey, candidates, routingService,
       ...(options !== undefined ? { options } : {}),
       // Pay for the recommendation only if it names at least one allowed destination.
       acceptRecommendations: recommendations => resolveRouterRecommendations(recommendations, candidates).length > 0,
-      // Buy a new ranking when an offer the cached one never saw would keep more attachments than its best pick.
-      acceptCachedRecommendations: (cached, ranked) => {
-        const kept = orderRouterRecommendations(resolveRouterRecommendations(cached, listed), listed)[0]?.lostAttachments ?? 0
-        return !listed.some((offer) => offer.lostAttachments < kept && !ranked.some((sent) =>
-          sent.peerId === offer.peerId && sent.provider === offer.provider && sent.serviceId === offer.serviceId))
-      },
       sendRequest: (peer, serviceRequest, options) => {
         if (peer.peerId !== routingService.peerId) throw new Error('Routing request must use the selected routing-service peer')
         // Routing and inference are separate purchases, so they need separate billing IDs.
@@ -293,7 +239,7 @@ export async function executeRouterSelection(args: {
     signal.throwIfAborted()
     const resolved = routes ? resolveRouterRecommendations(routes, candidates) : []
     if (!resolved.length) throw new Error('Selected router returned no eligible recommendation')
-    return { recommendations: resolved, listedCandidates: listed }
+    return resolved
   }
   try {
     return await attempt()

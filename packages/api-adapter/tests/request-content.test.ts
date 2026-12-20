@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   renderRequestBodyAsOpenAIChat,
-  requestAttachmentModalities,
   transformRequest,
   type ServiceApiRequestTransformOptions,
 } from '../src/request-transform.js';
@@ -697,25 +696,6 @@ describe('media by target input modalities', () => {
   it('reads a Messages PDF whose media type has odd case and padding', () => {
     const padded = { type: 'document', source: { type: 'base64', media_type: ' Application/PDF ', data: pdf } };
     expect(translate(MESSAGES, CHAT, { messages: [user([padded])] })).toEqual([user([chatDocument])]);
-  });
-});
-
-describe('requestAttachmentModalities', () => {
-  const useC1 = { role: 'assistant', content: [use('c1')] };
-
-  it.each([
-    ['a tool result image', MESSAGES, { messages: [useC1, user([result('c1', [text('Shot.'), image])])] }, ['image']],
-    ['a tool result PDF', RESPONSES, { input: [call('c1'), output('c1', [inputText('Found.'), inputFile])] }, ['pdf']],
-    ['a tool result image and PDF', MESSAGES, { messages: [useC1, user([result('c1', [image, document])])] }, ['image', 'pdf']],
-    ['a PDF beside user text', CHAT, { messages: [user([text('Read.'), chatFile])] }, ['pdf']],
-    ['a PDF in the same Messages turn as a tool result', MESSAGES, { messages: [useC1, user([result('c1', 'ok'), document])] }, ['pdf']],
-    ['a PDF-only user turn', MESSAGES, { messages: [user([text('Question?')]), user([document])] }, ['pdf']],
-    ['a PDF-only Chat user turn', CHAT, { messages: [user([text('Question?')]), user([chatFile])] }, ['pdf']],
-    ['a PDF-only Responses user turn', RESPONSES, { input: [user([inputText('Question?')]), user([inputFile])] }, ['pdf']],
-    ['an ordinary user image', CHAT, { messages: [user([text('Look.'), chatPng])] }, []],
-    ['plain text', RESPONSES, { input: 'Hi.' }, []],
-  ] as const)('reports %s', (_, from, body, expected) => {
-    expect(requestAttachmentModalities(from, body)).toEqual(expected);
   });
 });
 

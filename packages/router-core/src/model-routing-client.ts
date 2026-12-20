@@ -2,7 +2,6 @@ import {
   routingProtocolOf,
   routingWireProtocol,
   type PeerInfo,
-  type RouteCandidate,
   type RouteRecommendation,
   type RouterModelEntry,
   type RouterOptions,
@@ -20,7 +19,7 @@ import { validateRouterOptions, type RoutingClientAdapter } from './routing-adap
 const MAX_CACHED_CONVERSATIONS = 500
 
 /** The last paid recommendation per conversation, reused while the turn and its inputs are unchanged. */
-type CachedRoute = { text: string; fingerprint: string; routes: RouteRecommendation[]; candidates: RouteCandidate[] }
+type CachedRoute = { text: string; fingerprint: string; routes: RouteRecommendation[] }
 
 const decodeJson = (body: Uint8Array): unknown => JSON.parse(new TextDecoder().decode(body))
 const encodeJson = (value: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(value))
@@ -116,17 +115,14 @@ export class ModelRoutingClient {
 
     // Tool-loop continuations repeat the same user turn: reuse its recommendation instead of paying
     // again, even when the candidate set changed in between (a peer refresh reorders, adds or drops
-    // sellers). A new ranking is bought only when none of the saved picks is still usable, or the
-    // caller's optional reuse check refuses the saved ranking.
+    // sellers). A new ranking is bought only when none of the saved picks is still usable.
     const key = context.conversationKey
     const fingerprint = JSON.stringify([context.routingService, Object.entries(options).sort(([a], [b]) => a.localeCompare(b))])
     const cached = key ? this.lastRoutes.get(key) : undefined
-    const reusable = cached?.text === text && cached.fingerprint === fingerprint
-      && context.acceptRecommendations(cached.routes) ? cached : undefined
-    if (reusable && (context.acceptCachedRecommendations?.(reusable.routes, reusable.candidates) ?? true)) {
-      return structuredClone(reusable.routes)
+    if (cached?.text === text && cached.fingerprint === fingerprint && context.acceptRecommendations(cached.routes)) {
+      return structuredClone(cached.routes)
     }
-    if (key && !reusable) this.lastRoutes.delete(key)
+    if (key) this.lastRoutes.delete(key)
 
     // Rough prompt size (characters / 4), used only to cap expected cache reuse.
     const estimatedTokens = Math.ceil(encodeJson(body.messages ?? body.input ?? '').length / 4)
@@ -134,24 +130,10 @@ export class ModelRoutingClient {
       ...candidate,
       expectedCachedInputTokens: this.observations.expectedCachedInputTokens(context.conversationKey, candidate, estimatedTokens),
     }))
-    let routes: RouteRecommendation[]
-    try {
-      routes = await adapter.rank({ request, body, router, candidates, options, context })
-      if (!context.acceptRecommendations(routes)) throw new Error('Router returned no usable recommendation')
-    } catch (error) {
-      context.signal.throwIfAborted()
-      if (!reusable) throw error
-      // The refresh was optional: keep the usable ranking, and do not buy again for the same offers.
-      reusable.candidates = context.candidates.map((candidate) => ({ ...candidate }))
-      return structuredClone(reusable.routes)
-    }
+    const routes = await adapter.rank({ request, body, router, candidates, options, context })
+    if (!context.acceptRecommendations(routes)) throw new Error('Router returned no usable recommendation')
     if (key) {
-      this.lastRoutes.set(key, {
-        text,
-        fingerprint,
-        routes: structuredClone(routes),
-        candidates: context.candidates.map((candidate) => ({ ...candidate })),
-      })
+      this.lastRoutes.set(key, { text, fingerprint, routes: structuredClone(routes) })
       if (this.lastRoutes.size > MAX_CACHED_CONVERSATIONS) this.lastRoutes.delete(this.lastRoutes.keys().next().value!)
     }
     return routes

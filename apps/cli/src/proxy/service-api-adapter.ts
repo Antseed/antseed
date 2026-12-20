@@ -4,7 +4,6 @@ export {
   extractRequestBodyFields,
   inferProviderDefaultServiceApiProtocols,
   isNativeVideoProtocol,
-  requestAttachmentModalities,
   selectTargetProtocolForRequest,
   transformRequest,
   transformResponse,

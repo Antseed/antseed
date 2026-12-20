@@ -173,7 +173,7 @@ transformRequest(request, { from, to, streamRequested, chatCacheControl, targetI
 
 `from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`.
 
-`targetInputModalities` lists the input modalities the target service announces (`'text'`, `'image'`, `'pdf'`). Omitted means unknown and forwards all media; `[]` accepts no attachments. When given, a translated request keeps only the tool-result attachments listed, and a tool result keeps its text either way. Without `'pdf'`, the inline PDF of a user turn that also holds other content is removed, and a PDF-only fragment split off a Messages user turn with a tool result is dropped. A PDF-only user turn of its own is still sent, so the upstream answers with its own error, while routing prefers a service that takes PDFs (see `requestAttachmentModalities`). Ordinary user images are never filtered. Native requests are never filtered.
+`targetInputModalities` lists the input modalities the target service announces (`'text'`, `'image'`, `'pdf'`). Omitted means unknown and forwards all media; `[]` accepts no attachments. When given, a translated request keeps only the tool-result attachments listed, and a tool result keeps its text either way. Without `'pdf'`, the inline PDF of a user turn that also holds other content is removed, and a PDF-only fragment split off a Messages user turn with a tool result is dropped. A PDF-only user turn of its own is still sent, so the upstream answers with its own error. Ordinary user images are never filtered. Native requests are never filtered.
 
 Chat Completions tool messages take text only, so a tool result's images and PDFs follow the tool replies in one user message, each introduced by an adapter-written label (`Media from tool result 2:`) that numbers the result within its batch; call IDs and tool names never go into that text. Chat Completions and Messages need tool results right after their calls, so content sent between a call and its result is moved after the results, except assistant text sent before the first result, which stays with its call. Chat Completions assistant messages take text only, so their media are left out.
 
@@ -188,11 +188,8 @@ Chat Completions tool messages take text only, so a tool result's images and PDF
 When the client sends the item or the `thinking` block back in a request for that same model, ignoring case and a provider prefix, its text goes to the model as `reasoning_content`; for any other model it is dropped. `withoutAdapterReasoningItems(request)` removes these items from a Responses request bound for a Responses seller, and `withoutAdapterThinkingBlocks(request)` removes these `thinking` blocks from a Messages request bound for a Messages seller. Neither changes anything else.
 
 ```ts
-requestAttachmentModalities(from, body): readonly ('image' | 'pdf')[]
 renderRequestBodyAsOpenAIChat(from, body): Record<string, unknown> | null
 ```
-
-`requestAttachmentModalities` lists the attachments routing prefers a service to accept: tool-result images and PDFs, and the PDF of any user turn, including a PDF-only turn that is forwarded either way. Ordinary user images are not listed. The buyer proxy's automatic routing, and its order for a routing service's recommendations, prefer eligible routes whose service accepts them.
 
 `renderRequestBodyAsOpenAIChat` renders a request as a plain Chat Completions body (IRP ranking sends it). It leaves out tool-result attachments and inline PDFs, and from Messages every `document` block (text and structured documents too, also inside tool results); it keeps ordinary user images and tool-reply text, and copies a Chat Completions body as it is.
 
