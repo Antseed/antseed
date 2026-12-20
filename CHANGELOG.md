@@ -8,6 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- Desktop: preserve saved buyer `maxPricing` defaults above the initial `$5` input / `$30` output per 1M tokens across app restarts instead of resetting them on startup.
 - Buyer trust scoring (`@antseed/node`, `@antseed/cli`, `@antseed/gateway-console`): when on-chain trust reads fail or return incomplete data (such as an unreachable chain RPC on buyer restart), sellers with verified identity claims or free models are no longer scored from those off-chain signals alone or allowed to overwrite previously verified scores. Routing preview keeps the trust threshold enforced while reporting `trust unverified (on-chain data unavailable)` (and `trust score unavailable` in the gateway console) instead of a low partial score or zero, and the buyer proxy refreshes peers with missing or stale on-chain stats as soon as the chain RPC recovers. Fixes #2096.
 
 ## 2026-12-19 — CLI 0.1.285, Desktop 0.2.116
