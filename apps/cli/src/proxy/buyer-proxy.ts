@@ -193,7 +193,7 @@ import { isClientCredentialHeader } from './credential-headers.js'
 import { nonLocalRequestReason } from './local-request-guard.js'
 import { parseRetryAfter } from './retry-after.js'
 import { loadConfig } from '../config/loader.js'
-import { DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS } from '../config/defaults.js'
+import { DEFAULT_BUYER_MAX_VIDEO_DOWNLOAD_BYTES, DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS } from '../config/defaults.js'
 import { InvalidRouterOptionsError, ModelRoutingClient, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
 import {
   EXCLUDE_VIDEO_MODELS_HEADER,
@@ -316,6 +316,8 @@ export interface BuyerProxyConfig {
   telemetry?: BuyerTelemetry
   /** `buyer.maxVideoDownloads`: finished videos streamed to clients at once. Default 6. */
   maxVideoDownloads?: number
+  /** `buyer.maxVideoDownloadBytes`: largest finished video accepted in bytes. Default 512 MiB. */
+  maxVideoDownloadBytes?: number
 }
 
 /** The DepositsClient reads `GET /_antseed/balances` needs. */
@@ -967,6 +969,7 @@ type DefaultRouterSelection = RouterSelection & { service: RoutingServiceTarget 
 type ProtocolTransformStrategy = {
   from: ServiceApiProtocol
   to: ServiceApiProtocol
+  chatCacheControl?: boolean
 }
 
 function adaptOpenAICompatibleErrorResponse(
@@ -1162,6 +1165,7 @@ const PROTOCOL_TRANSFORMS: Record<string, ProtocolTransformStrategy> = {
   'anthropic-messages→openai-chat-completions': {
     from: 'anthropic-messages',
     to: 'openai-chat-completions',
+    chatCacheControl: true,
   },
   'anthropic-messages→openai-responses': {
     from: 'anthropic-messages',
@@ -1597,6 +1601,7 @@ export class BuyerProxy {
   private _stateWriteChain: Promise<void> = Promise.resolve()
   private readonly _resourceRoutes = new ResourceRoutes()
   private readonly _videoDownloadSlots: VideoDownloadSlots
+  private readonly _maxVideoDownloadBytes: number
   /** Retrieves of one video job run one at a time, so a job retired as failed cannot be delivered by a retrieve already under way. */
   private readonly _videoJobQueues = new Map<string, Promise<void>>()
   /** Jobs whose retirement is being saved: left out of the saved routes, still routable in memory until the save succeeds. */
@@ -1711,6 +1716,7 @@ export class BuyerProxy {
 
   constructor(config: BuyerProxyConfig) {
     this._videoDownloadSlots = new VideoDownloadSlots(config.maxVideoDownloads ?? DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS)
+    this._maxVideoDownloadBytes = config.maxVideoDownloadBytes ?? DEFAULT_BUYER_MAX_VIDEO_DOWNLOAD_BYTES
     this._minPeerReputation = config.minPeerReputation ?? null
     this._maxPricing = config.maxPricing ? { ...config.maxPricing } : null
     this._maxReserveAmountUsdc = config.maxReserveAmountUsdc ?? null
@@ -6291,6 +6297,7 @@ export class BuyerProxy {
         from: strategy.from,
         to: strategy.to,
         streamRequested: clientWantsStreaming,
+        chatCacheControl: strategy.chatCacheControl,
       })
       if (!transformed) {
         res.writeHead(502, { 'content-type': 'text/plain' })
@@ -6380,7 +6387,7 @@ export class BuyerProxy {
           // On the trace, not in the result: telemetry only. The result feeds routing, which a video does not change.
           const trace = traceFor(res)
           if (trace) trace.interrupted = by
-        })
+        }, { maxBytes: this._maxVideoDownloadBytes })
       })
       return { done: true, outcome: 'completed' }
     }

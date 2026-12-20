@@ -1,0 +1,153 @@
+---
+title: Run a colony pool
+slug: /local-ai/run-a-pool
+sidebar_label: Run a pool
+description: Deploy the AntseedColonyPool contract and run the seller that Macs and other workers connect to, with pricing, model pins, worker ranking and optional Apple-verified Macs.
+---
+
+# Run a colony pool
+
+A pool operator runs one Antseed seller with the `colony-pool` provider. Workers connect to it over a WebSocket; buyers pay it like any other seller; the `AntseedColonyPool` contract splits each settlement between the workers that answered. This guide assumes a working seller: see [Become a provider](/docs/provide) first.
+
+## 1. Deploy the pool contract
+
+`AntseedColonyPool` fronts your seller on-chain: buyers pay it, and your seller node, as its operator, settles through it. Deploy it from `packages/contracts` in the [Antseed repository](https://github.com/Antseed/antseed) with the chain's `AntseedRegistry` address (listed in [Contracts](/docs/contracts)) and your seller's address as the first operator (`antseed seller status` shows it).
+
+The wallet that deploys the pool becomes its owner, so keep its key out of commands: never pass it with `--private-key`, where other software on the machine can read it from the process list. Import it once into an encrypted Foundry keystore instead. `cast` asks for the key and a password at its prompts:
+
+```bash
+cast wallet import pool-owner --interactive
+```
+
+Then set the addresses, replacing the example values, and deploy as that account. `forge create` asks for the keystore's password at its prompt:
+
+```bash
+REGISTRY_ADDRESS="0x..."   # AntseedRegistry on your chain, from Contracts
+SELLER_ADDRESS="0x..."     # your seller's wallet address, from antseed seller status
+
+cd packages/contracts
+forge create staking/AntseedColonyPool.sol:AntseedColonyPool \
+  --rpc-url "$BASE_RPC_URL" --account pool-owner --broadcast \
+  --constructor-args "$REGISTRY_ADDRESS" "$SELLER_ADDRESS"
+```
+
+With a hardware wallet, use `--ledger` or `--trezor` in place of `--account pool-owner`. `forge create` prints the pool contract's address after `Deployed to:`. Send the owner calls below (with `cast send <pool address> … --account pool-owner`, say) the same way.
+
+Then, as the contract's owner:
+
+- `registerAgent(agentURI)` mints the pool its own ERC-8004 agent, and `registerSeller(agentId)` binds it. ANTS staked for that agent makes the pool eligible for channels and emissions.
+- While ANTS transfers are still closed, the token lets only addresses its owner whitelists send ANTS, and that includes your pool. Emissions still reach the pool and every worker's share, and your fee's share, is recorded there. Claims of them wait until transfers open (or the pool is whitelisted) and fail with `AntsNotTransferableYet` until then; `antsTransferable()` tells you which. USDC is never affected.
+- `setOperatorFee(feeBps, recipient)` sets your fee (10% by default, 20% at most), taken after the protocol fee (currently 4% on Base mainnet, set in the Channels contract).
+- `setRemainderRecipient(recipient)` names who receives the part of a settlement no worker is attributed (requests no worker answered, and rounding). A settlement's unattributed part is first held for the channel, so a buyer can still name the worker of an answer its signed headroom covered: the pool's operator can pay a worker from it with `attributeHeld` and the buyer's signed authorization while the channel is open and for 7 days after it ends. Only an operator can submit it, since a buyer could sign an authorization that credits an address of its own; workers rely on your seller node to do it. Your seller node submits the latest authorization it accepted from the buyer, after the same checks it runs before paying any worker, from its own key, which must stay an operator of the pool. It then gives what is left to the remainder recipient with `releaseHeld` once those 7 days have passed. When the 7 days start depends on how the channel ended. For a channel closed through the pool, they start at the close. For one that ended outside it (a buyer withdrew after the channel timed out, say), the contract doesn't know when it ended: the first `releaseHeld` only starts the 7 days, and moves nothing. A second call releases after them. `heldReleaseAt(channelId)` shows when, and reads 0 until the 7 days have started. Your seller node makes the first call as soon as it sees the channel end and the second at that time. To release by hand, make both calls the same way.
+
+Workers compare the pool contract's code with the genuine Antseed Colony pool's published for the network, and show a contract built from other code as an **Unverified pool**. They keep serving it, but count no payment its contract reports, so each buyer channel gets only the few answers a buyer may run ahead of payment.
+
+Point your seller at the contract with `payments.sellerContract.address` in [Seller configuration](/docs/provide/config#payment-settings), so buyers pay the pool and check that your seller operates it.
+
+## 2. Add the pool provider
+
+```bash
+antseed config seller add-provider pool --plugin colony-pool
+antseed config seller add-service pool qwen3.5-2b --input 0.05 --output 0.2
+```
+
+Every service the pool sells needs a price: workers are paid from what buyers pay, so a pool refuses to start with a free service unless you opt in (see [Free pools](#free-pools)).
+
+Set the pool's settings as environment variables before `antseed seller start`. `COLONY_POOL_SELLER_ADDRESS` is the pool contract address `forge create` printed:
+
+```bash
+POOL_ADDRESS="0x..."   # the pool contract, from step 1
+export COLONY_POOL_SELLER_ADDRESS="$POOL_ADDRESS"
+export COLONY_POOL_RPC_URL=https://mainnet.base.org
+export COLONY_POOL_MODELS='qwen3.5-2b=mlx-community/Qwen3.5-2B-MLX-4bit@93760be4f1f69842a46bc13dbdc0f19e291392a3'
+antseed seller start
+```
+
+Workers then join with `--pool wss://<your host>:8790`. Serve `wss://` directly with `COLONY_POOL_TLS_CERT` and `COLONY_POOL_TLS_KEY`, or put a TLS proxy in front of the port.
+
+## Settings
+
+| Setting | Default | What it does |
+|---|---|---|
+| `COLONY_POOL_SELLER_ADDRESS` | required | The address buyers pay: the pool contract (or your seller's own address). Workers certify their keys for it |
+| `COLONY_POOL_PORT` / `COLONY_POOL_HOST` | `8790` / `0.0.0.0` | Where workers connect |
+| `COLONY_POOL_TLS_CERT`, `COLONY_POOL_TLS_KEY` | none | PEM files to serve `wss://` directly |
+| `COLONY_POOL_ID` | `antseed-pool` | Name workers sign into their join message |
+| `COLONY_POOL_RPC_URL` | none | Reads the contract's operator fee and the Channels contract's protocol fee (every 10 minutes), so the earnings workers see match what it pays |
+| `COLONY_POOL_WORKER_SHARE_BPS` | `9000` | Only when the seller address is your own: the share of each paid request credited to workers |
+| `COLONY_POOL_PROTOCOL_FEE_BPS` | `400` | Only without `COLONY_POOL_RPC_URL`: the protocol fee, in basis points, taken out of the earnings workers see (`400` is Base mainnet's 4%) |
+| `COLONY_POOL_ALLOW_FREE` | `false` | Let a service priced at zero be served for free. Its workers earn nothing for it |
+| `COLONY_POOL_ALLOWED_WORKERS` | anyone | Worker addresses allowed to join |
+| `COLONY_POOL_WORKER_PRIORITY` | `1` each | Ranking weights, `0xaddress=weight,…`; `2` doubles a worker's score, `0` never routes to it |
+| `COLONY_POOL_MODELS` | none | The model each service must run, `service=repo@revision`, optionally `#<sha256>` of its files |
+| `COLONY_POOL_VERIFY_ON_JOIN` | `true` | Test each newly offered model before routing buyers to it |
+| `COLONY_POOL_ATTESTED_TEAMS` | any team | Apple Developer teams a worker must report to earn the hardened label. The team is the worker's own report, not proof of who signed its build |
+| `COLONY_POOL_LEDGER_PATH` | `<data dir>/colony-pool.db` | SQLite file for worker earnings and ranks |
+| `ANTSEED_MAX_CONCURRENCY` | `64` | Concurrent requests across all workers |
+
+On/off settings take `true` or `false` (`1` or `0` also work, in any case). The pool refuses to start on any other value.
+
+Apple-verified Macs add the `COLONY_POOL_MDM_*` settings below.
+
+## Pin the model
+
+Workers report the model each service runs, and Antseed Colony attests a hash of its model files at every launch. With `COLONY_POOL_MODELS`, the pool routes a service only to workers reporting exactly that `repo@revision`. It also sends these pins to every worker that joins, and Antseed Colony offers them to the Mac's owner to pick from (a [Node.js worker](/docs/local-ai/worker) ignores them, so its operator passes the same pins with `--models`), so list each service you want Macs to run, pinned to a full 40-character commit. Add `#<sha256>` to require the attested files too. The pool logs each digest a worker attests, so you can pin the one a known-good Mac reports, or compute it from the model's snapshot:
+
+```bash
+cd ~/.cache/huggingface/hub/models--ORG--REPO/snapshots/REVISION
+find -L . -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 | shasum -a 256
+```
+
+Both are the worker's own report: they catch a wrong revision or drifting files, not a modified worker.
+
+## Free pools
+
+A pool can serve a service for free, so the Macs in it answer real buyers' encrypted requests for nothing: for a community pool, or to test a pool on the live network before charging. Prices are per service, so one pool can sell some services free and others paid.
+
+A pool that serves only free services needs no pool contract, no chain reads and no payments. Run the seller with its own address as the pool's (`antseed seller status` shows it):
+
+```bash
+SELLER_ADDRESS="0x..."   # your seller's wallet address, from antseed seller status
+
+antseed config seller add-provider pool --plugin colony-pool
+antseed config seller add-service pool qwen3.5-2b --input 0 --output 0
+
+export COLONY_POOL_ALLOW_FREE=true
+export COLONY_POOL_SELLER_ADDRESS="$SELLER_ADDRESS"
+export COLONY_POOL_MODELS='qwen3.5-2b=mlx-community/Qwen3.5-2B-MLX-4bit@93760be4f1f69842a46bc13dbdc0f19e291392a3'
+export ANTSEED_ENABLE_SETTLEMENT=false
+antseed seller start
+```
+
+Leave out `COLONY_POOL_RPC_URL` and `payments.sellerContract`: buyers then encrypt to workers certified for your seller's own address. `ANTSEED_ENABLE_SETTLEMENT=false` runs the seller without payments, so it needs no registration or stake to start.
+
+What each side checks:
+
+- **Buyers** send a free service's request encrypted to its workers and signed, bound to no payment channel, and pay nothing for it. They need a buyer that encrypts to workers: the Antseed CLI and desktop app do, the web SDK does not.
+- **Workers** serve a request in full only when the buyer's signature is valid, it is bound to no channel, and the pool's prices for that model, which it sends every worker on joining, are all zero. Each request is served once. A [Node.js worker](/docs/local-ai/worker) can refuse free requests with `--no-serve-free`, or cap them with `--free-per-hour <n>`. Antseed Colony serves them while it shares, and shows the pool as having no contract, with nothing to link or claim.
+
+Buyers reach your pool like any seller, so their trust floor applies: by default, automatic routing skips sellers with a trust score below 60 or none, which an unstaked seller doesn't reach. Until you stake, buyers reach your pool by pinning it, as `<peer id>@qwen3.5-2b`.
+
+## Ranking and the Workers panel
+
+The pool sends each buyer its best-ranked workers with a free slot: operator weight × reliability × decode speed relative to the fastest worker on that model, divided by 1 + load. Buyers ask again every 2 minutes, so a Mac that joins later gets work too. When a buyer's workers are all busy, its request waits for a free slot, up to 15 seconds. A worker that fails a request is benched for 30 seconds, doubling up to 10 minutes, until it answers again. Ranks survive reconnects and restarts, so a flaky Mac can't reset its record by reconnecting.
+
+The seller dashboard's **Workers** panel lists workers in that order, with status, the share of requests answered over 24 hours and 7 days, speed, requests over 7 days, median first byte, online time and estimated earnings.
+
+## Apple-verified Macs
+
+Optionally, you run your own MDM server ([NanoMDM](https://github.com/micromdm/nanomdm) is supported) and Mac owners who want the higher level enroll in it. Antseed runs no MDM. The pool then gets Apple's attestation of each enrolled Mac's serial number and SIP state, bound to its worker, and hands it to buyers, who verify it themselves.
+
+You need an Apple MDM push certificate and Macs with Apple silicon on macOS 14 or later. Enrolling gives you MDM powers over a Mac, which its owner should weigh.
+
+Antseed Colony keeps the Mac's serial number and hardware UUID out of its attestation unless the Mac is enrolled for device verification, and without them the pool can't ask Apple about the Mac. Once they are in it, your pool passes them to every buyer it assigns that worker, with the rest of the attestation, so tell Mac owners before they enroll. Push a configuration profile with the managed preference `DeviceVerification` = `true` for `com.antseed.colony` to enrolled Macs (or have their owners launch the app with `--device-verification on`).
+
+| Setting | What it does |
+|---|---|
+| `COLONY_POOL_MDM_URL`, `COLONY_POOL_MDM_API_KEY` | Your NanoMDM server and its API key |
+| `COLONY_POOL_MDM_WEBHOOK_PATH` | Secret webhook path, at least 16 random characters (required) |
+| `COLONY_POOL_MDM_WEBHOOK_PORT`, `COLONY_POOL_MDM_WEBHOOK_HOST` | Where the plain-HTTP webhook listens (`8791`, `127.0.0.1`). Put an HTTPS proxy or private tunnel in front of it and point NanoMDM at `https://<proxy>/<path>` |
+| `COLONY_POOL_MDM_DEVICES` | Each enrolled Mac bound to the worker you expect on it, `UDID=0xworker,…` (required). Apple attests the Mac, not the worker, so the binding is your word: a worker naming a Mac bound to another is never Apple-verified |
+| `COLONY_POOL_REQUIRE_DEVICE_ATTESTATION` | `true` to route only to workers whose bound Mac Apple attests. It checks that Mac's state, not where requests are decrypted: a worker could still decrypt them on another machine |
+
+See [Privacy and verification](/docs/local-ai/privacy) for what Apple's attestation proves.

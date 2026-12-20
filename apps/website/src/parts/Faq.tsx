@@ -15,6 +15,8 @@ export type FaqItem = {
   question: string;
   /** Text, or rich copy (inline code, links); the structured data takes its plain text. */
   answer: ReactNode;
+  /** Structured-data text, when the answer holds a live figure a React node cannot be read for. */
+  schema?: string;
   link?: {href: string; label: string};
 };
 
@@ -38,7 +40,7 @@ const DEFAULT_TITLE: Title = ['Frequently asked', 'questions.'];
 
 /** A page's questions: the title beside an accordion (one open at a time), with its FAQPage structured data. */
 export function Faq({cmp, items, title = DEFAULT_TITLE, id = 'faq', titleId = `${id}-h`, jsonLd = true, widePadding, phoneGap, className}: Props): JSX.Element {
-  const ld = faqJsonLd(items.map(({question, answer}) => ({q: question, a: plainText(answer)})));
+  const ld = faqJsonLd(items.map(({question, answer, schema}) => ({q: question, a: schema ?? plainText(answer)})));
   const style = {
     ...(widePadding !== undefined && {'--faq-wide-pad': `${widePadding}px`}),
     ...(phoneGap !== undefined && {'--faq-phone-gap': `${phoneGap}px`}),

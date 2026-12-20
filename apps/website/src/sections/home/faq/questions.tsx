@@ -1,10 +1,20 @@
 import type {FaqItem} from '../../../parts/Faq';
+import {LiveProviderCount} from './LiveProviderCount';
 
 export const HOME_QUESTIONS: readonly FaqItem[] = [
   {
+    question: 'What is a decentralized AI inference network?',
+    answer: (
+      <>
+        A network where independent providers serve AI models straight to buyers, with no central platform in the middle. Antseed is one, with <LiveProviderCount /> registered providers. You pay per request by card or USDC, with no account.
+      </>
+    ),
+    schema: 'A network where independent providers serve AI models straight to buyers, with no central platform in the middle. Antseed is one, and the live count of providers is on antscan.co. You pay per request by card or USDC, with no account.',
+  },
+  {
     question: 'What is the difference between the gateway and Antseed Desktop?',
     answer: 'Use the gateway to manage shared access: run your own endpoint on a server and give each agent, app, or teammate their own API key, with budgets and the models and providers you choose. Use Antseed Desktop to connect the tools on your computer, without deploying a server. Both reach the same network.',
-    link: {href: '/docs/gateway/', label: 'Read the gateway docs →'},
+    link: {href: '/docs/gateway/', label: 'Read the gateway docs →'},
   },
   {
     question: 'How is this different from OpenRouter?',
@@ -24,7 +34,7 @@ export const HOME_QUESTIONS: readonly FaqItem[] = [
   },
   {
     question: "Isn't this just like P2P file sharing? Netflix killed that.",
-    answer: "Netflix and Spotify won because humans are happy to pay a simple subscription for a clean UI. Agents don't care about UI. An agent just needs the service, the price, and the reliability, and on those axes an open P2P network with no middleman and no markup wins every time.",
+    answer: "Netflix and Spotify won because humans are happy to pay a simple subscription for a clean UI. Agents don't care about UI. An agent just needs the service, the price, and the reliability, and on those axes an open P2P network with no middleman wins every time. Buyers pay the provider's own price. The protocol fee today is 4%, taken out of the provider's payout.",
   },
   {
     question: 'Is Antseed built for agents specifically?',

@@ -1833,6 +1833,47 @@ test('a retrieve that arrives while a retirement is being saved waits, and keeps
   assert.equal(video.calls.retrieves, 2)
 })
 
+test('buyer proxy forwards maxVideoDownloadBytes and retires a job on permanent 413 video_too_large', async () => {
+  const peer = makePeer('a', ['venice'])
+  peer.providerServiceApiProtocols = { venice: { services: { 'video-model': ['venice-video'] } } }
+  const customCap = 200 * 1024 * 1024
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter(), undefined, undefined, undefined, { maxVideoDownloadBytes: customCap })
+  ;(proxy as any)._persistResourceRoutes = async () => {}
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) =>
+    ({ requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ queue_id: 'job' })) })
+  const seenMaxBytes: Array<string | undefined> = []
+  const answers = [
+    // Buyer limit lower than seller limit: job stays routable.
+    {
+      statusCode: 413,
+      body: { error: { code: 'video_too_large', message: 'Exceeds buyer limit', bytes: 250 * 1024 * 1024, max_bytes: customCap, seller_max_bytes: 512 * 1024 * 1024 }, retryable: false },
+    },
+    // Seller limit exceeded: job is permanently retired.
+    {
+      statusCode: 413,
+      body: { error: { code: 'video_too_large', message: 'Exceeds seller limit', bytes: 600 * 1024 * 1024, max_bytes: customCap, seller_max_bytes: 512 * 1024 * 1024 }, retryable: false },
+    },
+  ]
+  ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+    seenMaxBytes.push(request.headers['x-antseed-video-max-bytes'])
+    const answer = answers.shift()!
+    return { requestId: request.requestId, statusCode: answer.statusCode, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(answer.body)) }
+  }
+  assert.equal((await invokeProxy(proxy, makeProxyRequest({ path: '/api/v1/video/queue', body: { model: 'video-model', prompt: 'cat', duration: '5s' } }))).statusCode, 200)
+  const retrieve = () => invokeProxy(proxy, makeProxyRequest({ method: 'POST', path: '/api/v1/video/retrieve', body: { model: 'video-model', queue_id: 'job' } }))
+
+  const buyerCapRes = await retrieve()
+  assert.equal(buyerCapRes.statusCode, 413)
+  assert.equal(buyerCapRes.headers['x-antseed-video-job-retired'], undefined)
+
+  const sellerCapRes = await retrieve()
+  assert.equal(sellerCapRes.statusCode, 413)
+  assert.equal(sellerCapRes.headers['x-antseed-video-job-retired'], '1')
+
+  assert.equal((await retrieve()).statusCode, 404, 'permanently oversized job is retired and never sent again')
+  assert.deepEqual(seenMaxBytes, [String(customCap), String(customCap)])
+})
+
 test('a job its seller no longer has is retired; a status still processing is not', async () => {
   const peer = makePeer('a', ['venice'])
   peer.providerServiceApiProtocols = { venice: { services: { 'video-model': ['venice-video'] } } }
@@ -1989,7 +2030,7 @@ function makeBuyerProxyWithPeers(
   now?: () => number,
   routingPreferences?: ModelRoutingPreferences,
   modelRoutingClient?: ModelRoutingClientApi,
-  options: Pick<BuyerProxyConfig, 'referencePrices'> = {},
+  options: Pick<BuyerProxyConfig, 'referencePrices' | 'maxVideoDownloadBytes'> = {},
 ): BuyerProxy {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
@@ -9498,4 +9539,114 @@ test('a duplicate request ID at the ceiling drops no other chat\'s entry', (t) =
   assert.throws(() => proxy._trackRequestConversation('running', 'chat', []), /already tracked/)
   assert.equal(proxy._requestConversations.size, MAX_REQUEST_CONVERSATIONS, 'the refused ID adds nothing and drops nothing')
   assert.ok(proxy._requestConversations.has('ended-0'), 'the oldest-ended entry, still within its hour, stays')
+})
+
+// Prompt cache breakpoints an Anthropic Messages client declares, toward a Chat Completions seller.
+
+const EPHEMERAL = { type: 'ephemeral' }
+
+/** A seller that speaks only Chat Completions for `example-model`, and says nothing about cache markers. */
+function chatOnlySeller(seed: string): PeerInfo {
+  const peer = makePeer(seed, ['openai'])
+  peer.providerServiceApiProtocols = {
+    openai: { services: { 'example-model': ['openai-chat-completions'] } },
+  }
+  return peer
+}
+
+/** An Anthropic Messages body that declares breakpoints on its system prompt and its last user turn. */
+function cachedMessagesBody(): Record<string, unknown> {
+  return {
+    model: 'example-model',
+    max_tokens: 256,
+    system: [{ type: 'text', text: 'You are a careful assistant.', cache_control: EPHEMERAL }],
+    messages: [
+      { role: 'user', content: 'first question' },
+      { role: 'assistant', content: 'noted' },
+      { role: 'user', content: [{ type: 'text', text: 'the long shared context', cache_control: EPHEMERAL }] },
+    ],
+  }
+}
+
+function messagesRequest(body: Record<string, unknown>) {
+  return makeProxyRequest({ path: '/v1/messages', body })
+}
+
+function chatAnswer(requestId: string) {
+  return jsonResponse(requestId, 200, {
+    id: 'chatcmpl-1',
+    object: 'chat.completion',
+    model: 'example-model',
+    choices: [{ index: 0, message: { role: 'assistant', content: 'hello' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 12, completion_tokens: 3 },
+  })
+}
+
+test('chat cache_control: an Anthropic request keeps its breakpoints toward a Chat Completions seller with no metadata or config for them', async () => {
+  const peer = chatOnlySeller('c')
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  const sent: SerializedHttpRequest[] = []
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+    sent.push(request)
+    return chatAnswer(request.requestId)
+  }
+  ;(proxy as any)._node.sendRequestStream = async () => { throw new Error('not streamed') }
+
+  const res = await invokeProxy(proxy, messagesRequest(cachedMessagesBody()))
+
+  assert.equal(res.statusCode, 200, res.body)
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0]!.path, '/v1/chat/completions')
+  const messages = parseJsonBody(sent[0]!.body).messages as Array<Record<string, unknown>>
+  assert.deepEqual(messages[0], { role: 'system', content: [{ type: 'text', text: 'You are a careful assistant.', cache_control: EPHEMERAL }] })
+  assert.deepEqual(messages.at(-1), { role: 'user', content: [{ type: 'text', text: 'the long shared context', cache_control: EPHEMERAL }] })
+  assert.equal(JSON.parse(res.body).type, 'message')
+})
+
+test('chat cache_control: a streamed Anthropic request keeps the same breakpoints toward a Chat Completions seller', async () => {
+  const peer = chatOnlySeller('c')
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  const sent: SerializedHttpRequest[] = []
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('not buffered') }
+  const frame = (delta: Record<string, unknown>, finish: string | null = null) => `data: ${JSON.stringify({
+    id: 'chatcmpl-1', object: 'chat.completion.chunk', model: 'example-model', choices: [{ index: 0, delta, finish_reason: finish }],
+  })}\n\n`
+  const stream = streamingSellerStub([frame({ role: 'assistant', content: 'hello' }), frame({}, 'stop'), 'data: [DONE]\n\n'])
+  const captureStream: typeof stream = (...args) => {
+    sent.push(args[1])
+    return stream(...args)
+  }
+  ;(proxy as any)._node.sendRequestStream = captureStream
+
+  const res = await invokeProxy(proxy, messagesRequest({ ...cachedMessagesBody(), stream: true }))
+
+  assert.equal(res.statusCode, 200, res.body)
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0]!.path, '/v1/chat/completions')
+  const body = parseJsonBody(sent[0]!.body)
+  assert.equal(body.stream, true)
+  const messages = body.messages as Array<Record<string, unknown>>
+  assert.deepEqual(messages[0], { role: 'system', content: [{ type: 'text', text: 'You are a careful assistant.', cache_control: EPHEMERAL }] })
+  assert.deepEqual(messages.at(-1), { role: 'user', content: [{ type: 'text', text: 'the long shared context', cache_control: EPHEMERAL }] })
+  assert.match(res.body, /message_start/)
+})
+
+test('chat cache_control: a Responses request translated for a Chat Completions seller gets no cache_control', async () => {
+  const raw = JSON.stringify({
+    model: 'example-model',
+    instructions: 'You are a careful assistant.',
+    input: [{ role: 'user', content: [{ type: 'input_text', text: 'the long shared context', cache_control: EPHEMERAL }] }],
+  })
+  const sent = await bytesSentToPeer(chatOnlySeller('c'), raw, '/v1/responses')
+  const body = JSON.parse(sent) as Record<string, unknown>
+  assert.ok(Array.isArray(body.messages), 'the request was translated to Chat Completions')
+  assert.ok(!sent.includes('cache_control'), sent)
+})
+
+test('chat cache_control: an Anthropic request to an Anthropic seller passes as sent, markers and all', async () => {
+  const peer = makePeer('a', ['anthropic'])
+  peer.providerServiceApiProtocols = { anthropic: { services: { 'example-model': ['anthropic-messages'] } } }
+  // The spacing is not what a re-serialized body would have, so equal bytes mean no translation ran.
+  const raw = JSON.stringify(cachedMessagesBody(), null, 1)
+  assert.equal(await bytesSentToPeer(peer, raw, '/v1/messages'), raw)
 })

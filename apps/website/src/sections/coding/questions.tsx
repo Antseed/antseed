@@ -16,6 +16,6 @@ export const QUESTIONS: readonly FaqItem[] = [
   },
   {
     question: 'How do I pick which model my tool uses?',
-    answer: <>Leave it on auto and every request goes to the cheapest verified provider for the model your tool asks for. To pin a model for one run, pass <code>--model &lt;id&gt;</code> to the wrapper, using an id from <code>curl http://localhost:8377/v1/models</code>. To pin a specific provider, use <code>&lt;peerId&gt;@&lt;model&gt;</code>. <a href="/docs/faq/">More questions in the FAQ →</a></>,
+    answer: <>Leave it on auto and every request goes to a verified provider at the best available price for the model your tool asks for. To pin a model for one run, pass <code>--model &lt;id&gt;</code> to the wrapper, using an id from <code>curl http://localhost:8377/v1/models</code>. To pin a specific provider, use <code>&lt;peerId&gt;@&lt;model&gt;</code>. <a href="/docs/faq/">More questions in the FAQ →</a></>,
   },
 ];
