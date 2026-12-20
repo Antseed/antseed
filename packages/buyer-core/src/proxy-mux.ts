@@ -19,6 +19,8 @@ import {
   VIDEO_DOWNLOAD_STREAM_HEADER,
   VIDEO_DOWNLOAD_STREAM_VERSION,
   VIDEO_DOWNLOAD_CHUNK_BYTES,
+  VIDEO_DOWNLOAD_WINDOW_HEADER,
+  parseVideoDownloadWindow,
 } from '@antseed/protocol/http';
 import { debugLog } from './debug.js';
 import type {
@@ -88,6 +90,28 @@ export class ByteBudget {
   }
 }
 
+/** How long a seller waits for the buyer to acknowledge a download chunk. */
+const DOWNLOAD_ACK_TIMEOUT_MS = 30_000;
+
+/**
+ * Seller side: one video download's flow control. Up to `window` chunks are
+ * unacknowledged at once; each holds a timer until the buyer acknowledges it.
+ */
+interface DownloadFlow {
+  controller: AbortController;
+  window: number;
+  inFlight: Map<number, ReturnType<typeof setTimeout>>;
+  waiters: Set<{ ready: () => boolean; resolve: () => void; reject: (error: Error) => void }>;
+  failure: Error | null;
+}
+
+/** Buyer side: the chunks of one video download not yet acknowledged, oldest first; the first is being consumed. */
+interface DownloadQueue {
+  window: number;
+  chunks: Array<{ chunk: SerializedHttpResponseChunk; messageId: number }>;
+  draining: boolean;
+}
+
 interface PendingUpload {
   headerReq: SerializedHttpRequest;
   chunks: Uint8Array[];
@@ -107,10 +131,10 @@ export class ProxyMux {
   // Buyer side: pending requests awaiting responses
   private readonly _responseHandlers = new Map<string, ResponseHandler>();
   private readonly _chunkHandlers = new Map<string, ChunkHandler>();
-  private readonly _downloads = new Set<string>();
-  private readonly _consumingDownloads = new Set<string>();
-  private readonly _downloadControllers = new Map<string, AbortController>();
-  private readonly _downloadAcks = new Map<string, { messageId: number; resolve: () => void }>();
+  // Buyer side: video downloads in progress and their unacknowledged chunks.
+  private readonly _downloads = new Map<string, DownloadQueue>();
+  // Seller side: video downloads being sent.
+  private readonly _downloadFlows = new Map<string, DownloadFlow>();
   // Buyer side: requests the seller is told about when they are cancelled (see sendProxyRequest).
   private readonly _remoteCancels = new Set<string>();
   // Seller side: aborts when the buyer cancels the request or the connection ends (see requestSignal).
@@ -156,7 +180,13 @@ export class ProxyMux {
     );
     this._responseHandlers.set(request.requestId, onResponse);
     this._chunkHandlers.set(request.requestId, onChunk);
-    if (request.headers[VIDEO_DOWNLOAD_STREAM_HEADER] === VIDEO_DOWNLOAD_STREAM_VERSION) this._downloads.add(request.requestId);
+    if (request.headers[VIDEO_DOWNLOAD_STREAM_HEADER] === VIDEO_DOWNLOAD_STREAM_VERSION) {
+      this._downloads.set(request.requestId, {
+        window: parseVideoDownloadWindow(request.headers[VIDEO_DOWNLOAD_WINDOW_HEADER]),
+        chunks: [],
+        draining: false,
+      });
+    }
     if (options?.cancelRemotely) this._remoteCancels.add(request.requestId);
 
     if (useChunkedUpload) {
@@ -245,35 +275,76 @@ export class ProxyMux {
   }
 
   downloadSignal(requestId: string): AbortSignal | undefined {
-    return this._downloadControllers.get(requestId)?.signal;
+    return this._downloadFlows.get(requestId)?.controller.signal;
   }
 
   finishDownload(requestId: string): void {
-    this._downloadControllers.get(requestId)?.abort();
-    this._downloadControllers.delete(requestId);
-    this._downloadAcks.delete(requestId);
+    const flow = this._downloadFlows.get(requestId);
+    if (!flow) return;
+    this._downloadFlows.delete(requestId);
+    // Aborting rejects every waiter (see the abort listener in handleFrame).
+    flow.controller.abort();
+    this._failDownload(flow, new Error('Download cancelled'));
   }
 
+  /**
+   * Seller side: sends one chunk of a video download, then waits until the
+   * buyer has room for the next: with the window the buyer asked for
+   * (`x-antseed-download-window`, 1 when absent) up to that many chunks are
+   * unacknowledged at once. A window of 1 waits for this chunk's acknowledgement,
+   * the stop-and-wait flow of peers on the previous release.
+   */
   async sendDownloadChunk(chunk: SerializedHttpResponseChunk): Promise<void> {
-    const signal = this.downloadSignal(chunk.requestId);
-    if (!signal || signal.aborted) throw new Error('Download cancelled');
+    const flow = this._downloadFlows.get(chunk.requestId);
+    if (!flow || flow.controller.signal.aborted) throw new Error('Download cancelled');
     if (chunk.data.length > VIDEO_DOWNLOAD_CHUNK_BYTES || chunk.done) throw new Error('Invalid download chunk');
-    if (this._downloadAcks.has(chunk.requestId)) throw new Error('Previous download chunk not acknowledged');
+    if (flow.failure) throw flow.failure;
+    if (flow.inFlight.size >= flow.window) throw new Error('Previous download chunk not acknowledged');
     const messageId = this._nextMessageId();
-    await new Promise<void>((resolve, reject) => {
-      const cleanup = () => {
-        clearTimeout(timer);
-        signal.removeEventListener('abort', abort);
-        this._downloadAcks.delete(chunk.requestId);
-      };
-      const abort = () => { cleanup(); reject(new Error('Download cancelled')); };
-      const timer = setTimeout(() => { cleanup(); reject(new Error('Download consumer timed out')); }, 30_000);
-      signal.addEventListener('abort', abort, { once: true });
-      this._downloadAcks.set(chunk.requestId, { messageId, resolve: () => { cleanup(); resolve(); } });
-      try {
-        this._connection.send(encodeFrame({ type: MessageType.HttpResponseChunk, messageId, payload: encodeHttpResponseChunk(chunk) }));
-      } catch (error) { cleanup(); reject(error); }
-    });
+    const timer = setTimeout(() => this._failDownload(flow, new Error('Download consumer timed out')), DOWNLOAD_ACK_TIMEOUT_MS);
+    flow.inFlight.set(messageId, timer);
+    try {
+      this._connection.send(encodeFrame({ type: MessageType.HttpResponseChunk, messageId, payload: encodeHttpResponseChunk(chunk) }));
+    } catch (error) {
+      clearTimeout(timer);
+      flow.inFlight.delete(messageId);
+      throw error;
+    }
+    await this._waitDownload(flow, () => flow.inFlight.size < flow.window);
+  }
+
+  /**
+   * Seller side: resolves once the buyer has acknowledged every chunk sent, so
+   * the download's end never overtakes its last chunks. Resolves at once when
+   * no download runs under this id.
+   */
+  async drainDownload(requestId: string): Promise<void> {
+    const flow = this._downloadFlows.get(requestId);
+    if (!flow) return;
+    await this._waitDownload(flow, () => flow.inFlight.size === 0);
+  }
+
+  private _waitDownload(flow: DownloadFlow, ready: () => boolean): Promise<void> {
+    if (flow.failure) return Promise.reject(flow.failure);
+    if (ready()) return Promise.resolve();
+    return new Promise<void>((resolve, reject) => { flow.waiters.add({ ready, resolve, reject }); });
+  }
+
+  /**
+   * Ends a download's flow with `error` (the first reason given is kept): clears its timers,
+   * rejects everything waiting on it and aborts its signal. The abort also stops a seller that is
+   * not waiting on the flow at all, such as one blocked in its upstream read while the window still
+   * has room, so its download slot frees at once; the request handler's end then removes the flow.
+   */
+  private _failDownload(flow: DownloadFlow, error: Error): void {
+    flow.failure ??= error;
+    for (const timer of flow.inFlight.values()) clearTimeout(timer);
+    flow.inFlight.clear();
+    const waiters = [...flow.waiters];
+    flow.waiters.clear();
+    for (const waiter of waiters) waiter.reject(flow.failure);
+    // Its listener calls back here, which then finds nothing left to do.
+    if (!flow.controller.signal.aborted) flow.controller.abort(flow.failure);
   }
 
   sendProxyError(requestId: string): void {
@@ -329,8 +400,16 @@ export class ProxyMux {
             // Venice downloads are a small JSON POST naming the job.
             const validBody = request.method === 'POST' && request.body.length <= 4096;
             if (!validBody || request.headers[ANTSEED_UPLOAD_CHUNK_HEADER]) throw new Error('Invalid download request');
-            if (this._downloadControllers.has(request.requestId)) throw new Error('Duplicate download request');
-            this._downloadControllers.set(request.requestId, new AbortController());
+            if (this._downloadFlows.has(request.requestId)) throw new Error('Duplicate download request');
+            const flow: DownloadFlow = {
+              controller: new AbortController(),
+              window: parseVideoDownloadWindow(request.headers[VIDEO_DOWNLOAD_WINDOW_HEADER]),
+              inFlight: new Map(),
+              waiters: new Set(),
+              failure: null,
+            };
+            flow.controller.signal.addEventListener('abort', () => this._failDownload(flow, new Error('Download cancelled')), { once: true });
+            this._downloadFlows.set(request.requestId, flow);
           }
           debugLog(
             `[ProxyMux] recv request reqId=${request.requestId.slice(0, 8)} chunked=${request.headers[ANTSEED_UPLOAD_CHUNK_HEADER] === 'chunked' ? "true" : "false"} bodyBytes=${request.body?.length ?? 0} bodyType=${typeof request.body}`,
@@ -451,20 +530,15 @@ export class ProxyMux {
           );
           const chunkHandler = this._chunkHandlers.get(chunk.requestId);
           if (chunkHandler) {
-            if (this._downloads.has(chunk.requestId)) {
-              if (chunk.done || chunk.data.length > VIDEO_DOWNLOAD_CHUNK_BYTES || this._consumingDownloads.has(chunk.requestId)) {
+            const download = this._downloads.get(chunk.requestId);
+            if (download) {
+              // A seller sends at most the window the buyer asked for before an acknowledgement.
+              if (chunk.done || chunk.data.length > VIDEO_DOWNLOAD_CHUNK_BYTES || download.chunks.length >= download.window) {
                 this.cancelProxyRequest(chunk.requestId);
                 throw new Error('Invalid download flow control');
               }
-              this._consumingDownloads.add(chunk.requestId);
-              try {
-                await chunkHandler(chunk);
-                if (this._downloads.has(chunk.requestId)) this._connection.send(encodeFrame({
-                  type: MessageType.HttpResponseAck,
-                  messageId: frame.messageId,
-                  payload: encodeHttpResponseChunk({ ...chunk, data: new Uint8Array(0) }),
-                }));
-              } finally { this._consumingDownloads.delete(chunk.requestId); }
+              download.chunks.push({ chunk, messageId: frame.messageId });
+              if (!download.draining) await this._drainDownloadQueue(chunk.requestId, download, chunkHandler);
             } else { await chunkHandler(chunk); }
           }
           break;
@@ -472,7 +546,8 @@ export class ProxyMux {
         case MessageType.HttpResponseEnd: {
           // Buyer side: final chunk (done=true) from seller
           const endChunk = decodeHttpResponseChunk(frame.payload);
-          if (this._downloads.has(endChunk.requestId) && (endChunk.data.length || this._consumingDownloads.has(endChunk.requestId))) {
+          const endingDownload = this._downloads.get(endChunk.requestId);
+          if (endingDownload && (endChunk.data.length || endingDownload.chunks.length > 0)) {
             this.cancelProxyRequest(endChunk.requestId);
             throw new Error('Invalid download end');
           }
@@ -504,8 +579,16 @@ export class ProxyMux {
         }
         case MessageType.HttpResponseAck: {
           const chunk = decodeHttpResponseChunk(frame.payload);
-          const pending = this._downloadAcks.get(chunk.requestId);
-          if (pending?.messageId === frame.messageId) pending.resolve();
+          const flow = this._downloadFlows.get(chunk.requestId);
+          const timer = flow?.inFlight.get(frame.messageId);
+          if (!flow || timer === undefined) break;
+          clearTimeout(timer);
+          flow.inFlight.delete(frame.messageId);
+          for (const waiter of [...flow.waiters]) {
+            if (!waiter.ready()) continue;
+            flow.waiters.delete(waiter);
+            waiter.resolve();
+          }
           break;
         }
         case MessageType.HttpRequestCancel: {
@@ -545,7 +628,7 @@ export class ProxyMux {
    * Zeros all buffered chunk data before discarding.
    */
   abortPendingUploads(): void {
-    for (const requestId of this._downloadControllers.keys()) this.finishDownload(requestId);
+    for (const requestId of [...this._downloadFlows.keys()]) this.finishDownload(requestId);
     this.abortRequests();
     for (const entry of this._pendingUploads.values()) {
       clearTimeout(entry.timer);
@@ -619,7 +702,43 @@ export class ProxyMux {
     });
   }
 
-  private _safeSendFrame(frame: Uint8Array, kind: 'response' | 'response-chunk' | 'response-end' | 'response-error' | 'cancel', requestId: string): boolean {
+  /**
+   * Buyer side: hands a download's queued chunks to its handler one at a time,
+   * in the order they arrived, acknowledging each once it is consumed. Stops
+   * when the download ends; a handler that throws cancels it, so no later chunk
+   * reaches the handler after one was skipped.
+   */
+  private async _drainDownloadQueue(requestId: string, download: DownloadQueue, chunkHandler: ChunkHandler): Promise<void> {
+    download.draining = true;
+    try {
+      while (download.chunks.length > 0 && this._downloads.get(requestId) === download) {
+        const { chunk, messageId } = download.chunks[0]!;
+        try {
+          await chunkHandler(chunk);
+        } catch (error) {
+          this.cancelProxyRequest(requestId);
+          throw error;
+        }
+        if (this._downloads.get(requestId) !== download) break;
+        // Off the queue before the acknowledgement, which lets the seller send the next chunk.
+        download.chunks.shift();
+        const acked = this._safeSendFrame(encodeFrame({
+          type: MessageType.HttpResponseAck,
+          messageId,
+          payload: encodeHttpResponseChunk({ ...chunk, data: new Uint8Array(0) }),
+        }), 'ack', requestId);
+        if (!acked) {
+          this.cancelProxyRequest(requestId);
+          break;
+        }
+      }
+    } finally {
+      download.draining = false;
+      download.chunks.length = 0;
+    }
+  }
+
+  private _safeSendFrame(frame: Uint8Array, kind: 'response' | 'response-chunk' | 'response-end' | 'response-error' | 'cancel' | 'ack', requestId: string): boolean {
     try {
       this._connection.send(frame);
       return true;

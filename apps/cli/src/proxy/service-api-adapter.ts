@@ -2,6 +2,7 @@ export {
   createSchemaCompatibilityChecker,
   createStreamingAdapter,
   detectRequestServiceApiProtocol,
+  errorEventStreamAsJson,
   extractRequestBodyFields,
   inferProviderDefaultServiceApiProtocols,
   isNativeVideoProtocol,

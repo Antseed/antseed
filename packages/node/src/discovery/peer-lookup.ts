@@ -30,10 +30,9 @@ export interface LookupConfig {
   allowStaleMetadata: boolean;
   maxAnnouncementAgeMs: number;
   /**
-   * Maximum tolerated difference between the buyer's wall clock and the HTTP
-   * Date header returned by the seller metadata endpoint. When the skew exceeds
-   * this value, freshness checks use the seller's HTTP Date header instead of
-   * the buyer's local clock so misconfigured desktops can still discover peers.
+   * Maximum tolerated future-timestamp skew on signed metadata (and diagnostic
+   * threshold for flagging skew against the seller's HTTP Date header).
+   * Unauthenticated HTTP Date headers never override local freshness checks.
    */
   maxClientServerClockSkewMs: number;
   maxResults: number;
@@ -49,9 +48,8 @@ export const DEFAULT_LOOKUP_CONFIG: Omit<LookupConfig, "dht" | "metadataResolver
   requireValidSignature: true,
   allowStaleMetadata: false,
   maxAnnouncementAgeMs: 30 * 60 * 1000,
-  // Some desktops have wall clocks hours ahead/behind real UTC. Metadata HTTP
-  // responses include a seller-side Date header; if buyer-vs-seller clock skew
-  // is larger than this, trust the seller Date for freshness instead.
+  // Maximum future timestamp skew tolerated on signed metadata, and diagnostic
+  // threshold for flagging skew against a seller's HTTP Date header.
   maxClientServerClockSkewMs: 5 * 60 * 1000,
   // Old cap was 50, then 200; with subnet fan-out and larger live networks,
   // keep browse/discovery truncation comfortably above current scale while
@@ -417,9 +415,9 @@ export class PeerLookup {
       }
       if (freshness.clockSkewSuspected) {
         debugWarn(
-          `[PeerLookup] Accepting ${version} metadata from ${endpoint} using seller HTTP Date; `
-          + `client clock skew suspected clientAgeMs=${freshness.clientAgeMs} `
-          + `serverAgeMs=${freshness.ageMs} `
+          `[PeerLookup] Clock skew suspected against ${endpoint} HTTP Date `
+          + `(ignoring unauthenticated header for freshness) `
+          + `clientAgeMs=${freshness.clientAgeMs} `
           + `clientServerSkewMs=${freshness.clientServerSkewMs ?? 'unknown'} `
           + `maxAgeMs=${this.config.maxAnnouncementAgeMs} `
           + `peerId=${metadata.peerId?.slice(0, 12) ?? 'unknown'}...`,
@@ -455,23 +453,45 @@ export class PeerLookup {
     stale: boolean;
     clockSkewSuspected: boolean;
   } {
-    const clientNowMs = metadata.resolvedAtMs ?? Date.now();
-    const clientAgeMs = clientNowMs - metadata.timestamp;
-    const serverDateMs = metadata.serverDateMs;
-    const clientServerSkewMs = serverDateMs !== undefined ? clientNowMs - serverDateMs : undefined;
-    const useServerDate = (
-      serverDateMs !== undefined
-      && clientServerSkewMs !== undefined
-      && Math.abs(clientServerSkewMs) > this.config.maxClientServerClockSkewMs
+    const clientNowMs = (
+      typeof metadata.resolvedAtMs === "number" && Number.isFinite(metadata.resolvedAtMs)
+        ? metadata.resolvedAtMs
+        : Date.now()
     );
-    const ageMs = useServerDate ? serverDateMs - metadata.timestamp : clientAgeMs;
+    const clientAgeMs = (
+      typeof metadata.timestamp === "number" && Number.isFinite(metadata.timestamp)
+        ? clientNowMs - metadata.timestamp
+        : Number.NaN
+    );
+    const maxAgeMs = Number.isFinite(this.config.maxAnnouncementAgeMs)
+      ? Math.max(0, this.config.maxAnnouncementAgeMs)
+      : DEFAULT_LOOKUP_CONFIG.maxAnnouncementAgeMs;
+    const maxClockSkewMs = Number.isFinite(this.config.maxClientServerClockSkewMs)
+      ? Math.max(0, this.config.maxClientServerClockSkewMs)
+      : DEFAULT_LOOKUP_CONFIG.maxClientServerClockSkewMs;
+    const serverDateMs = (
+      typeof metadata.serverDateMs === "number" && Number.isFinite(metadata.serverDateMs)
+        ? metadata.serverDateMs
+        : undefined
+    );
+    const clientServerSkewMs = serverDateMs !== undefined ? clientNowMs - serverDateMs : undefined;
+    const clockSkewSuspected = (
+      clientServerSkewMs !== undefined
+      && Math.abs(clientServerSkewMs) > maxClockSkewMs
+    );
+    // HTTP Date is unauthenticated: judge freshness strictly against clientNowMs and bound future skew.
+    const stale = (
+      !Number.isFinite(clientAgeMs)
+      || clientAgeMs > maxAgeMs
+      || clientAgeMs < -maxClockSkewMs
+    );
     return {
-      ageMs,
+      ageMs: clientAgeMs,
       clientAgeMs,
       ...(clientServerSkewMs !== undefined ? { clientServerSkewMs } : {}),
-      reference: useServerDate ? "server" : "client",
-      stale: ageMs > this.config.maxAnnouncementAgeMs,
-      clockSkewSuspected: useServerDate,
+      reference: "client",
+      stale,
+      clockSkewSuspected,
     };
   }
 

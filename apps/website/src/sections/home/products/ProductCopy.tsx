@@ -15,6 +15,8 @@ type Props = {
   subWidth: number;
   features: readonly Feature[];
   secondary: ProductLink;
+  /** A line under the two buttons, such as Antseed Desktop's link to every build; it takes a row of its own (flex-basis 100%). */
+  note?: ReactNode;
 } & (
   | {primary: ProductLink; primaryAction?: never}
   /** A primary button of its own, such as Antseed Desktop's download (DownloadButton), given the column's `primaryClassName`. */
@@ -22,7 +24,7 @@ type Props = {
 );
 
 /** A product's text column: eyebrow link, two-line title, sub line, features and its two buttons (on a phone, Learn more only). */
-export function ProductCopy({eyebrow, titleId, title, sub, subWidth, features, primary, primaryAction, secondary}: Props): JSX.Element {
+export function ProductCopy({eyebrow, titleId, title, sub, subWidth, features, primary, primaryAction, secondary, note}: Props): JSX.Element {
   return (
     <>
       <EyebrowLink to={eyebrow.href}>{eyebrow.label}</EyebrowLink>
@@ -36,6 +38,7 @@ export function ProductCopy({eyebrow, titleId, title, sub, subWidth, features, p
       <Actions fill reveal className={styles.actions}>
         {primary ? <Button href={primary.href} className={styles.primary}>{primary.label}</Button> : primaryAction(styles.primary)}
         <Button href={secondary.href} variant="ghost">{secondary.label}</Button>
+        {note}
       </Actions>
     </>
   );
