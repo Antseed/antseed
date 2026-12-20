@@ -5,6 +5,7 @@ import {
   DEFAULT_MODEL_ROUTING_PREFERENCES,
   type ModelRoutingPreferences,
 } from '@antseed/node/model-routing';
+import { setOwnEntry } from '@antseed/provider-core';
 import type {
   HierarchicalPricingConfig,
   AntseedConfig,
@@ -164,13 +165,8 @@ function normalizeFallbackUpstreams(value: unknown): SellerFallbackUpstreamConfi
         const upstreamModel = isRecord(rawService) && typeof rawService['upstreamModel'] === 'string'
           ? rawService['upstreamModel'].trim()
           : undefined;
-        // Defined, not assigned, so a service named `__proto__` stays a service instead of becoming the map's prototype.
-        Object.defineProperty(fallback.services, serviceId, {
-          value: upstreamModel !== undefined ? { upstreamModel } : {},
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        });
+        // An own entry, so a service named `__proto__` stays a service instead of becoming the map's prototype.
+        setOwnEntry(fallback.services, serviceId, upstreamModel !== undefined ? { upstreamModel } : {});
       }
     }
     return fallback;
@@ -205,8 +201,8 @@ function normalizeSellerProvider(value: unknown): SellerProviderConfig | null {
     for (const [serviceId, rawService] of Object.entries(rawServices)) {
       const parsed = normalizeSellerService(rawService);
       if (parsed) {
-        // Defined, not assigned, so a service named `__proto__` stays a service instead of becoming the map's prototype.
-        Object.defineProperty(out.services, serviceId, { value: parsed, writable: true, enumerable: true, configurable: true });
+        // An own entry, so a service named `__proto__` stays a service instead of becoming the map's prototype.
+        setOwnEntry(out.services, serviceId, parsed);
       }
     }
   }
@@ -249,7 +245,7 @@ function normalizeAgentDir(
     const map: Record<string, string> = {};
     for (const [key, val] of Object.entries(value)) {
       // An own entry, so a directory for a service named `__proto__` is kept, not turned into the map's prototype.
-      if (typeof val === 'string') Object.defineProperty(map, key, { value: val, enumerable: true, writable: true, configurable: true });
+      if (typeof val === 'string') setOwnEntry(map, key, val);
     }
     if (Object.keys(map).length > 0) return { agentDir: map };
   }

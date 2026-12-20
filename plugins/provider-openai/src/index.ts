@@ -26,7 +26,7 @@ import {
 import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
 import { VeniceImageEditProvider } from './venice-image-edit.js';
 import { announceVeniceSpeechVoices, withSpeechServiceCapabilityDefaults } from './speech.js';
-import { announceUpstreamCapabilities, describedProtocols, injectsOutputCap, modelsListingPath, veniceModelTokenLimits } from './reasoning.js';
+import { announceUpstreamCapabilities, describedProtocols, injectsOutputCap, tokenLimitProtocols, veniceModelTokenLimits } from './reasoning.js';
 
 const SPECIAL_OPENAI_COMPAT_PROVIDERS = ['openrouter', 'venice'] as const;
 type OpenAiCompatFlavor = 'generic' | (typeof SPECIAL_OPENAI_COMPAT_PROVIDERS)[number];
@@ -320,26 +320,26 @@ const plugin: AntseedProviderPlugin = {
       .filter((protocol) => flavor !== 'venice' || protocol === 'openai-chat-completions');
     // A service's own protocols, so a service named `constructor` never reads the map's prototype.
     const protocolsOf = (service: string) => (serviceApiProtocols && Object.hasOwn(serviceApiProtocols, service) ? serviceApiProtocols[service] : undefined);
-    const reasoningServices = allowedServices.filter((service) => (protocolsOf(service) ?? []).every((protocol) => described.includes(protocol))
-      && !fallbackUpstreams?.some((fallback) => fallbackServesService(fallback, service)));
+    // Services only the primary upstream serves: the listing says nothing about a fallback upstream's model.
+    const primaryOnlyServices = fallbackUpstreams
+      ? allowedServices.filter((service) => !fallbackUpstreams.some((fallback) => fallbackServesService(fallback, service)))
+      : allowedServices;
+    const reasoningServices = primaryOnlyServices.filter((service) => (protocolsOf(service) ?? []).every((protocol) => described.includes(protocol)));
     // Venice lists them in `model_spec.capabilities`. OpenRouter lists levels per model but not per host,
     // so its catalogue is not read, whatever flavor the seller set for an OpenRouter base URL.
     const onOpenRouter = isOpenRouterUrl(baseUrl);
     const fillsReasoning = (flavor === 'generic' || flavor === 'venice') && !onOpenRouter
       && servicesAwaitingReasoning(reasoningServices, serviceApiProtocols, configuredCapabilities, OPENAI_LISTING_PROTOCOLS).length > 0;
-    // A model's window and output cap hold whatever the format, effort or thinking switch, so token limits are read
-    // for every text service unless there is no listing, the injection replaces the model, or a fallback upstream
-    // (which may have a smaller window) may serve the service. OpenRouter's catalogue gives each model's largest
+    // A model's window and output cap hold whatever the effort or thinking switch, so token limits are read for
+    // every text service unless there is no listing, the injection replaces the model, a fallback upstream (which
+    // may have a smaller window) may serve the service, or one of its formats is sent to another deployment than
+    // the one the listing describes (`tokenLimitProtocols`). OpenRouter's catalogue gives each model's largest
     // window across its hosts, and the host a request is routed to can enforce a smaller one, so it is not read,
     // whatever flavor the seller set.
     const tokenLimitsOf = onOpenRouter ? undefined
       : flavor === 'venice' ? veniceModelTokenLimits : flavor === 'generic' ? openAiModelEntryTokenLimits : undefined;
-    const tokenLimitServices = tokenLimitsOf && modelsListingPath(pathRewrite) !== null && !Object.hasOwn(bodyInject, 'model')
-      ? servicesAwaitingTokenLimits(
-          allowedServices.filter((service) => !fallbackUpstreams?.some((fallback) => fallbackServesService(fallback, service))),
-          serviceApiProtocols,
-          configuredCapabilities,
-        )
+    const tokenLimitServices = tokenLimitsOf && !Object.hasOwn(bodyInject, 'model')
+      ? servicesAwaitingTokenLimits(primaryOnlyServices, serviceApiProtocols, configuredCapabilities, tokenLimitProtocols(pathRewrite))
         // A service whose window is configured awaits only its output cap, which an injected cap leaves unfilled:
         // nothing to read for it.
         .filter((service) => !(injectsOutputCap(protocolsOf(service), bodyInject)

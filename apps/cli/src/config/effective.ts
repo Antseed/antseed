@@ -1,4 +1,5 @@
 import { VIDEO_DOWNLOAD_HARD_MAX_BYTES } from '@antseed/node';
+import { setOwnEntry } from '@antseed/provider-core';
 import type { BuyerCLIConfig, AntseedConfig, SellerCLIConfig, SellerFreeTierCLIConfig } from './types.js';
 import {
   isValidMaxVideoDownloadBytes,
@@ -141,8 +142,8 @@ export function resolveSellerFreeTier(
   const services: Record<string, SellerFreeTierCLIConfig> = {};
   for (const name of providerNames) {
     for (const [serviceId, service] of Object.entries(seller.providers[name]?.services ?? {})) {
-      // Defined, not assigned, so a service named `__proto__` keeps its program instead of becoming the map's prototype.
-      if (service.freeTier) Object.defineProperty(services, serviceId, { value: service.freeTier, enumerable: true, writable: true, configurable: true });
+      // An own entry, so a service named `__proto__` keeps its program instead of becoming the map's prototype.
+      if (service.freeTier) setOwnEntry(services, serviceId, service.freeTier);
     }
   }
   if (!seller.freeTier && Object.keys(services).length === 0) return undefined;

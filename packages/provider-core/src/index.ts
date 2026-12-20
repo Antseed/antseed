@@ -93,6 +93,7 @@ export {
 export {
   TOKEN_LIMIT_PROTOCOLS,
   fillTokenLimitCapabilities,
+  indexOpenAiModels,
   isOpenRouterUrl,
   openAiModelEntryTokenLimits,
   servicesAwaitingTokenLimits,

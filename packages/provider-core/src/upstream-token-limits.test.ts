@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { MAX_CAPABILITY_TOKEN_COUNT, type ServiceCapabilities } from '@antseed/node';
+import { MAX_CAPABILITY_TOKEN_COUNT, type ServiceApiProtocol, type ServiceCapabilities } from '@antseed/node';
 import {
   TOKEN_LIMIT_PROTOCOLS,
   fillTokenLimitCapabilities,
   isOpenRouterUrl,
+  indexOpenAiModels,
   openAiModelEntryTokenLimits,
   servicesAwaitingTokenLimits,
 } from './upstream-token-limits.js';
@@ -32,6 +33,18 @@ describe('servicesAwaitingTokenLimits', () => {
       .toEqual(['chat', 'mixed', 'messages', 'windowOnly', 'off', 'listed']);
     expect(servicesAwaitingTokenLimits(['chat'], undefined, undefined)).toEqual([]);
     expect(TOKEN_LIMIT_PROTOCOLS).toEqual(['openai-chat-completions', 'openai-responses', 'anthropic-messages']);
+  });
+
+  it('picks only a service whose every format the metadata describes', () => {
+    const protocols: Record<string, ServiceApiProtocol[]> = {
+      chat: ['openai-chat-completions'],
+      mixed: ['openai-chat-completions', 'openai-responses'],
+      messages: ['anthropic-messages'],
+    };
+    expect(servicesAwaitingTokenLimits(['chat', 'mixed', 'messages'], protocols, {}, ['openai-chat-completions'])).toEqual(['chat']);
+    expect(servicesAwaitingTokenLimits(['chat', 'mixed', 'messages'], protocols, {}, ['anthropic-messages'])).toEqual(['messages']);
+    // A described format outside the text formats still never makes an image service await limits.
+    expect(servicesAwaitingTokenLimits(['images'], { images: ['openai-images'] }, {}, ['openai-images'])).toEqual([]);
   });
 
   it('reads a service only from its own entries, whatever its name', () => {
@@ -142,22 +155,72 @@ describe('fillTokenLimitCapabilities', () => {
 });
 
 describe('openAiModelEntryTokenLimits', () => {
+  const CHAT: ServiceApiProtocol[] = ['openai-chat-completions'];
+  const RESPONSES: ServiceApiProtocol[] = ['openai-responses'];
+  const BOTH: ServiceApiProtocol[] = ['openai-chat-completions', 'openai-responses'];
+
   it('reads the window from context_length, then context_window, then max_model_len', () => {
-    expect(openAiModelEntryTokenLimits({ id: 'm', context_length: 131072, context_window: 1, max_model_len: 2 })).toEqual({ contextWindow: 131072, maxOutputTokens: undefined });
-    expect(openAiModelEntryTokenLimits({ id: 'm', context_length: null, context_window: 65536, max_model_len: 2 })?.contextWindow).toBe(65536);
-    expect(openAiModelEntryTokenLimits({ id: 'm', max_model_len: 32768 })?.contextWindow).toBe(32768);
+    expect(openAiModelEntryTokenLimits({ id: 'm', context_length: 131072, context_window: 1, max_model_len: 2 }, CHAT)).toEqual({ contextWindow: 131072, maxOutputTokens: undefined });
+    expect(openAiModelEntryTokenLimits({ id: 'm', context_length: null, context_window: 65536, max_model_len: 2 }, CHAT)?.contextWindow).toBe(65536);
+    expect(openAiModelEntryTokenLimits({ id: 'm', max_model_len: 32768 }, CHAT)?.contextWindow).toBe(32768);
   });
 
-  it('reads the output cap from max_completion_tokens, then max_output_tokens, never a bare max_tokens', () => {
-    expect(openAiModelEntryTokenLimits({ id: 'm', max_completion_tokens: 8192, max_output_tokens: 1 })?.maxOutputTokens).toBe(8192);
-    expect(openAiModelEntryTokenLimits({ id: 'm', max_output_tokens: 4096 })?.maxOutputTokens).toBe(4096);
-    expect(openAiModelEntryTokenLimits({ id: 'm', max_tokens: 131072 })).toEqual({ contextWindow: undefined, maxOutputTokens: undefined });
+  it('reads one listed output cap as the model\'s, for every format, and never a bare max_tokens', () => {
+    for (const protocols of [CHAT, RESPONSES, BOTH]) {
+      expect(openAiModelEntryTokenLimits({ id: 'm', max_completion_tokens: 8192 }, protocols)?.maxOutputTokens).toBe(8192);
+      expect(openAiModelEntryTokenLimits({ id: 'm', max_output_tokens: 4096 }, protocols)?.maxOutputTokens).toBe(4096);
+      expect(openAiModelEntryTokenLimits({ id: 'm', max_tokens: 131072 }, protocols)).toEqual({ contextWindow: undefined, maxOutputTokens: undefined });
+    }
+  });
+
+  it('gives each format its own output cap when the listing gives two, and a service with both the smaller', () => {
+    const entry = { id: 'm', context_length: 131072, max_completion_tokens: 16384, max_output_tokens: 4096 };
+    expect(openAiModelEntryTokenLimits(entry, CHAT)?.maxOutputTokens).toBe(16384);
+    expect(openAiModelEntryTokenLimits(entry, RESPONSES)?.maxOutputTokens).toBe(4096);
+    expect(openAiModelEntryTokenLimits(entry, BOTH)?.maxOutputTokens).toBe(4096);
+    // The other way round too: Chat Completions is never promised more than its own field.
+    const reversed = { id: 'm', max_completion_tokens: 4096, max_output_tokens: 16384 };
+    expect(openAiModelEntryTokenLimits(reversed, RESPONSES)?.maxOutputTokens).toBe(16384);
+    expect(openAiModelEntryTokenLimits(reversed, BOTH)?.maxOutputTokens).toBe(4096);
+    // Any other text format gets the smaller of the two.
+    expect(openAiModelEntryTokenLimits(entry, ['anthropic-messages'])?.maxOutputTokens).toBe(4096);
+  });
+
+  it('treats an output cap that is not a token count as unset, and passes it on when it is the only one', () => {
+    expect(openAiModelEntryTokenLimits({ id: 'm', max_completion_tokens: 0, max_output_tokens: 4096 }, CHAT)?.maxOutputTokens).toBe(4096);
+    expect(openAiModelEntryTokenLimits({ id: 'm', max_completion_tokens: 16384, max_output_tokens: 'many' }, RESPONSES)?.maxOutputTokens).toBe(16384);
+    expect(openAiModelEntryTokenLimits({ id: 'm', max_completion_tokens: null, max_output_tokens: 4096 }, CHAT)?.maxOutputTokens).toBe(4096);
+    // The shared validator refuses it at fill time.
+    expect(openAiModelEntryTokenLimits({ id: 'm', max_completion_tokens: -1 }, CHAT)?.maxOutputTokens).toBe(-1);
+  });
+
+  it('fills a service offering both formats with the smaller output cap, and keeps the one the seller set', () => {
+    const entry = { id: 'm', context_length: 131072, max_completion_tokens: 16384, max_output_tokens: 4096 };
+    const caps: Record<string, ServiceCapabilities> = { configured: { maxOutputTokens: 8192 } };
+    fillTokenLimitCapabilities(caps, 'both', openAiModelEntryTokenLimits(entry, BOTH));
+    fillTokenLimitCapabilities(caps, 'configured', openAiModelEntryTokenLimits(entry, BOTH));
+    expect(caps.both).toEqual({ contextWindow: 131072, maxOutputTokens: 4096 });
+    expect(caps.configured).toEqual({ contextWindow: 131072, maxOutputTokens: 8192 });
   });
 
   it('is null for an entry that is not an object', () => {
-    expect(openAiModelEntryTokenLimits(null)).toBeNull();
-    expect(openAiModelEntryTokenLimits('m')).toBeNull();
-    expect(openAiModelEntryTokenLimits([{ context_length: 1 }])).toBeNull();
+    expect(openAiModelEntryTokenLimits(null, CHAT)).toBeNull();
+    expect(openAiModelEntryTokenLimits('m', CHAT)).toBeNull();
+    expect(openAiModelEntryTokenLimits([{ context_length: 1 }], CHAT)).toBeNull();
+  });
+});
+
+describe('indexOpenAiModels', () => {
+  it('indexes entries by string id, the first entry of an id winning', () => {
+    const first = { id: 'a', context_length: 1 };
+    const byId = indexOpenAiModels({ data: [first, { id: 'a', context_length: 2 }, { id: 7 }, null, 'b', { id: 'c' }] });
+    expect([...byId.keys()]).toEqual(['a', 'c']);
+    expect(byId.get('a')).toBe(first);
+  });
+
+  it('is empty for a listing without a data array', () => {
+    expect(indexOpenAiModels({ data: {} }).size).toBe(0);
+    expect(indexOpenAiModels(null).size).toBe(0);
   });
 });
 

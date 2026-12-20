@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Provider } from '@antseed/node';
 import plugin from './index.js';
-import { injectsOutputCap, modelEntryReasoning, modelsListingPath, modelsListingUrl, veniceModelTokenLimits } from './reasoning.js';
+import { injectsOutputCap, modelEntryReasoning, modelsListingPath, modelsListingUrl, tokenLimitProtocols, veniceModelTokenLimits } from './reasoning.js';
 import { VeniceImageEditProvider } from './venice-image-edit.js';
 
 // The node's own start check, which refuses same-name providers that disagree on a shared service.
@@ -544,6 +544,88 @@ describe('token limits from the upstream model listing', () => {
       expect(provider.serviceCapabilities, JSON.stringify(config)).toBeUndefined();
     }
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('fills a shared limit only when every format of the service is sent next to the listing', async () => {
+    const fetchMock = mockFetch(() => json(limitsListing));
+    const services = {
+      ANTSEED_ALLOWED_SERVICES: 'chat,mixed,configured',
+      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"chat":"groq-style","mixed":"groq-style","configured":"groq-style"}',
+      ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON: '{"mixed":["openai-responses"],"configured":["openai-responses"]}',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"configured":{"contextWindow":64000}}',
+    };
+    const limits = { contextWindow: 131072, maxOutputTokens: 32768 };
+    // Chat Completions and Responses rewritten to different prefixes: /v3/models describes the Chat deployment only,
+    // so a service that also offers Responses gets no limit from it, and keeps the one the seller set.
+    const split = await startedProvider({
+      ...generic,
+      ...services,
+      OPENAI_PATH_REWRITE_JSON: '{"/v1/chat/completions":"/v3/chat/completions","/v1/responses":"/beta/responses"}',
+    });
+    expect(split.serviceCapabilities).toEqual({ chat: limits, configured: { contextWindow: 64000 } });
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual(['https://upstream.example/v3/models']);
+
+    // The same prefix, or no rewrite at all: the listing describes both formats.
+    for (const rewrite of ['{"/v1/chat/completions":"/v3/chat/completions","/v1/responses":"/v3/responses"}', undefined]) {
+      const provider = await startedProvider({ ...generic, ...services, ...(rewrite ? { OPENAI_PATH_REWRITE_JSON: rewrite } : {}) });
+      expect(provider.serviceCapabilities, rewrite).toEqual({ chat: limits, mixed: limits, configured: { contextWindow: 64000, maxOutputTokens: 32768 } });
+    }
+
+    // An explicit listing describes only the formats sent next to it: here Chat Completions, not the unrewritten Responses.
+    const explicit = await startedProvider({
+      ...generic,
+      ...services,
+      OPENAI_PATH_REWRITE_JSON: '{"/v1/models":"/catalog/models","/v1/chat/completions":"/catalog/chat/completions"}',
+    });
+    expect(explicit.serviceCapabilities).toEqual({ chat: limits, configured: { contextWindow: 64000 } });
+    // Nor Chat Completions when the explicit listing sits elsewhere: a service awaiting only limits reads nothing.
+    fetchMock.mockClear();
+    const elsewhere = await startedProvider({
+      ...generic,
+      ANTSEED_ALLOWED_SERVICES: 'groq-style',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"groq-style":{"reasoning":false}}',
+      OPENAI_PATH_REWRITE_JSON: '{"/v1/models":"/catalog/models"}',
+    });
+    expect(elsewhere.fillCapabilities).toBeUndefined();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('treats a format with a query-keyed rewrite as sent elsewhere, since the relay matches the path with its query', async () => {
+    const messagesWithQuery = {
+      '/v1/chat/completions': '/v3/chat/completions',
+      '/v1/messages': '/v3/messages',
+      '/v1/messages?beta=true': '/legacy/messages?beta=true',
+    };
+    expect(tokenLimitProtocols(messagesWithQuery)).toEqual(['openai-chat-completions']);
+    const chatWithQuery = { '/v1/chat/completions?api-version=1': '/v4/chat/completions?api-version=2' };
+    expect(tokenLimitProtocols(chatWithQuery)).not.toContain('openai-chat-completions');
+
+    // A service offering Chat Completions and Messages gets no limit: `?beta=true` Messages requests go to another deployment.
+    mockFetch(() => json(limitsListing));
+    const provider = await startedProvider({
+      ...generic,
+      ANTSEED_ALLOWED_SERVICES: 'chat,mixed',
+      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"chat":"groq-style","mixed":"groq-style"}',
+      ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON: '{"mixed":["anthropic-messages"]}',
+      OPENAI_PATH_REWRITE_JSON: JSON.stringify(messagesWithQuery),
+    });
+    expect(provider.serviceCapabilities).toEqual({ chat: { contextWindow: 131072, maxOutputTokens: 32768 } });
+  });
+
+  it('gives a service offering Chat Completions and Responses the smaller of the output caps the listing gives each', async () => {
+    mockFetch(() => json({ data: [{ id: 'two-caps', context_length: 131072, max_completion_tokens: 16384, max_output_tokens: 4096 }] }));
+    const provider = await startedProvider({
+      ...generic,
+      ANTSEED_ALLOWED_SERVICES: 'chat,both,configured',
+      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"chat":"two-caps","both":"two-caps","configured":"two-caps"}',
+      ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON: '{"both":["openai-responses"],"configured":["openai-responses"]}',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"configured":{"maxOutputTokens":8192}}',
+    });
+    expect(provider.serviceCapabilities).toEqual({
+      chat: { contextWindow: 131072, maxOutputTokens: 16384 },
+      both: { contextWindow: 131072, maxOutputTokens: 4096 },
+      configured: { contextWindow: 131072, maxOutputTokens: 8192 },
+    });
   });
 
   it('does not read the OpenRouter catalogue, whose window is the largest across its hosts', async () => {

@@ -4,6 +4,7 @@ import {
   fetchUpstreamJson,
   fillReasoningCapabilities,
   fillTokenLimitCapabilities,
+  indexOpenAiModels,
   isOpenRouterUrl,
   namesReasoningLevel,
   OPENAI_LISTING_PROTOCOLS,
@@ -54,11 +55,31 @@ export function llamaCppTokenLimits(props: unknown): UpstreamTokenLimits | null 
 const NUM_CTX_LINE = /^\s*(?:parameter\s+)?num_ctx\s+(\d+)\s*$/i;
 
 /**
- * Token limits of an Ollama `/api/show` answer: the window only, and only the
- * `num_ctx` the model's parameters set (the last such line, as Ollama applies it),
- * as written; the shared validator refuses one out of range. Without one, Ollama runs
- * the model with its own default context, far below the length the model was trained
- * for, so `model_info` (`<arch>.context_length`) is never read.
+ * The context length the model was trained for, from an Ollama `/api/show`
+ * answer's `model_info` (`<arch>.context_length`, or a bare `context_length`):
+ * the smallest such value that is a positive safe integer, so a stray key never
+ * raises it. Undefined when `model_info` names none.
+ */
+function trainedContextLength(modelInfo: unknown): number | undefined {
+  const info = asJsonObject(modelInfo);
+  if (!info) return undefined;
+  let trained: number | undefined;
+  for (const [key, value] of Object.entries(info)) {
+    if (key !== 'context_length' && !key.endsWith('.context_length')) continue;
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) trained = Math.min(trained ?? value, value);
+  }
+  return trained;
+}
+
+/**
+ * Token limits of an Ollama `/api/show` answer: the window only. It needs the
+ * `num_ctx` the model's parameters set (the last such line, as Ollama applies
+ * it): without one, Ollama runs the model with its own default context, far below
+ * the length it was trained for, so nothing is announced. Ollama runs a larger
+ * `num_ctx` than the model was trained for at the trained length, so the window
+ * is the smaller of `num_ctx` and the trained length in `model_info`
+ * ({@link trainedContextLength}), or `num_ctx` as written when `model_info` names
+ * none. The shared validator refuses one out of range.
  */
 export function ollamaTokenLimits(show: unknown): UpstreamTokenLimits | null {
   const answer = asJsonObject(show);
@@ -68,7 +89,12 @@ export function ollamaTokenLimits(show: unknown): UpstreamTokenLimits | null {
     const match = NUM_CTX_LINE.exec(line);
     if (match) numCtx = Number(match[1]);
   }
-  return numCtx === undefined ? null : { contextWindow: numCtx };
+  if (numCtx === undefined) return null;
+  // A num_ctx that is not a positive integer goes on as written, so the shared rule
+  // refuses it instead of the trained length hiding it.
+  if (!Number.isSafeInteger(numCtx) || numCtx <= 0) return { contextWindow: numCtx };
+  const trained = trainedContextLength(answer.model_info);
+  return { contextWindow: trained === undefined ? numCtx : Math.min(numCtx, trained) };
 }
 
 /** Statuses that say a server has no such endpoint, rather than that it failed. */
@@ -118,16 +144,16 @@ async function upstreamModelInfo(
 }
 
 /**
- * Token limits of the models a server without `/props` or `/api/show` lists at
+ * The entries of the models a server without `/props` or `/api/show` lists at
  * `/v1/models` (`max_model_len` on vLLM and SGLang), by model id; `missing` when
  * that endpoint is missing too, `unread` when it failed.
  */
-async function listedTokenLimits(
+async function listedModels(
   base: string,
   headers: Record<string, string>,
   fetchImpl: typeof fetch,
   signal: AbortSignal,
-): Promise<Map<string, UpstreamTokenLimits | null> | 'missing' | 'unread'> {
+): Promise<Map<string, unknown> | 'missing' | 'unread'> {
   let missing = false;
   const listing = await fetchUpstreamJson(`${base}/v1/models`, { headers, signal }, async (input, init) => {
     const response = await fetchImpl(input, init);
@@ -135,14 +161,7 @@ async function listedTokenLimits(
     return response;
   });
   if (listing === undefined) return missing ? 'missing' : 'unread';
-  const byId = new Map<string, UpstreamTokenLimits | null>();
-  const entries = asJsonObject(listing)?.data;
-  for (const entry of Array.isArray(entries) ? entries : []) {
-    const id = asJsonObject(entry)?.id;
-    // The first entry of an id wins, as a search of the list would find it.
-    if (typeof id === 'string' && !byId.has(id)) byId.set(id, openAiModelEntryTokenLimits(entry));
-  }
-  return byId;
+  return indexOpenAiModels(listing);
 }
 
 /** Models asked about at once. */
@@ -175,30 +194,41 @@ export async function announceLocalReasoning(
   const base = baseUrl.replace(/\/+$/, '');
   const signal = AbortSignal.timeout(deadlineMs);
   const models = [...new Set([...awaitingReasoning, ...awaitingLimits].map(upstreamModelOf))];
-  const found = new Map<string, LocalModelInfo>();
-  const unlisted = new Set<string>(); // models of a server with neither endpoint
-  const unread = new Set<string>(); // fixed labels of the endpoints that failed
+  // One probe outcome per model: what the server said, `missing` for a server with neither endpoint, or `unread`.
+  const probed = new Map<string, LocalModelInfo | 'missing' | 'unread'>();
   const probe = async () => {
     for (let model = models.shift(); model !== undefined; model = models.shift()) {
-      const info = signal.aborted ? 'unread' : await upstreamModelInfo(base, model, headers, fetchImpl, signal).catch(() => 'unread' as const);
-      if (info === 'unread') unread.add('/props or /api/show');
-      else if (info === 'missing') unlisted.add(model);
-      else found.set(model, info);
+      probed.set(model, signal.aborted ? 'unread' : await upstreamModelInfo(base, model, headers, fetchImpl, signal).catch(() => 'unread' as const));
     }
   };
   await Promise.all(Array.from({ length: Math.min(PROBE_CONCURRENCY, models.length) }, probe));
-  let listed: Map<string, UpstreamTokenLimits | null> | undefined;
-  if (awaitingLimits.some((service) => unlisted.has(upstreamModelOf(service))) && !signal.aborted) {
-    const answer = await listedTokenLimits(base, headers, fetchImpl, signal).catch(() => 'unread' as const);
+  const unread = new Set<string>(); // fixed labels of the endpoints that failed
+  if ([...probed.values()].includes('unread')) unread.add('/props or /api/show');
+  const infoOf = (model: string) => {
+    const info = probed.get(model);
+    return typeof info === 'object' ? info : undefined;
+  };
+  let listed: Map<string, unknown> | undefined;
+  if (awaitingLimits.some((service) => probed.get(upstreamModelOf(service)) === 'missing') && !signal.aborted) {
+    const answer = await listedModels(base, headers, fetchImpl, signal).catch(() => 'unread' as const);
     if (answer === 'unread') unread.add('/v1/models (read for token limits, as the server has neither /props nor /api/show)');
     else if (answer !== 'missing') listed = answer;
   }
-  for (const service of awaitingReasoning) fillReasoningCapabilities(serviceCapabilities, service, found.get(upstreamModelOf(service))?.reasoning);
+  for (const service of awaitingReasoning) fillReasoningCapabilities(serviceCapabilities, service, infoOf(upstreamModelOf(service))?.reasoning);
   for (const service of awaitingLimits) {
     const model = upstreamModelOf(service);
+    const info = probed.get(model);
     // The listing speaks only for a model whose server has neither endpoint, never for one whose probe failed.
-    fillTokenLimitCapabilities(serviceCapabilities, service, found.has(model) ? found.get(model)?.tokenLimits : unlisted.has(model) ? listed?.get(model) : undefined);
+    const limits = typeof info === 'object' ? info.tokenLimits
+      : info === 'missing' && listed ? openAiModelEntryTokenLimits(listed.get(model), ownProtocols(serviceApiProtocols, service))
+        : undefined;
+    fillTokenLimitCapabilities(serviceCapabilities, service, limits);
   }
   // One line for the server, however many models it could not answer for.
   if (unread.size > 0) warnUnreadListing(base, [...unread].join(' and '));
+}
+
+/** A service's own protocol list, so a service named `constructor` never reads the map's prototype. */
+function ownProtocols(serviceApiProtocols: Record<string, ServiceApiProtocol[]> | undefined, service: string): ServiceApiProtocol[] {
+  return (serviceApiProtocols && Object.hasOwn(serviceApiProtocols, service) ? serviceApiProtocols[service] : undefined) ?? [];
 }

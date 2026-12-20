@@ -62,7 +62,7 @@ import { WORKER_E2E_CAPABILITY } from '@antseed/node/worker-e2e'
 import { resolvePluginPackage } from '../../../plugins/registry.js'
 import { startupReachabilityWarning } from './reachability.js'
 import { fillProviders, initializeProvider } from './provider-init.js'
-import { restoreDivergedCapabilities } from './same-name-capabilities.js'
+import { inferredTokenLimits, restoreDivergedCapabilities } from './same-name-capabilities.js'
 import { redact, redactUrlsIn, sharedChainProvider } from '../../../proxy/chain-rpc.js'
 import { rpcUsage, withRpcSource } from '../../../proxy/rpc-sources.js'
 import { DEFAULT_LOW_BALANCE_USD, SellerAlerts } from '../../../seller-alerts/alerts.js'
@@ -765,6 +765,8 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       // Same-name providers whose upstreams filled a shared service differently announce what the config sets.
       for (const warning of restoreDivergedCapabilities(filled)) console.log(chalk.yellow(`  ${warning}`))
       const providers = filled.map(({ provider }) => provider)
+      // The token limits read from upstreams, which the node leaves out of a metadata version too large with them.
+      const providerInferredTokenLimits = filled.map(inferredTokenLimits)
 
       const bootstrapNodes = config.network.bootstrapNodes.length > 0
         ? toBootstrapConfig(parseBootstrapList(config.network.bootstrapNodes))
@@ -1158,7 +1160,8 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       for (const [index, provider] of registeredProviders.entries()) {
         // Preserve initial unavailability across optional agent wrappers.
         if (providers[index]?.healthCheckAvailable === false) provider.healthCheckAvailable = false
-        node.registerProvider(provider)
+        const inferred = providerInferredTokenLimits[index]
+        node.registerProvider(provider, inferred ? { inferredTokenLimits: inferred } : {})
       }
 
       for (const prover of loadedProvers) {

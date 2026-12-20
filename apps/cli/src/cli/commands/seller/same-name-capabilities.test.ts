@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { Provider, ServiceCapabilities } from '@antseed/node'
 import { fillProviders, initializeProvider } from './provider-init.js'
-import { restoreDivergedCapabilities } from './same-name-capabilities.js'
+import { inferredTokenLimits, restoreDivergedCapabilities } from './same-name-capabilities.js'
 
 // The node's own start check, which refuses same-name providers that disagree on a shared service.
 // It is internal to @antseed/node, so the test loads it from the workspace build.
@@ -228,5 +228,41 @@ describe('same-name providers whose upstreams fill capabilities differently', ()
     assert.deepEqual(a.serviceCapabilities, configured)
     assert.deepEqual(b.serviceCapabilities, configured)
     assert.doesNotThrow(() => assertSameNameUpstreamsAgree([a, b]))
+  })
+})
+
+describe('token limits read from upstreams', () => {
+  /** As `antseed seller start` reads them: every fill, the same-name step, then what each provider inferred. */
+  async function inferredAfterStart(providers: Provider[]) {
+    const started = []
+    for (const provider of providers) started.push({ provider, ready: await initializeProvider(provider, true) })
+    const filled = await fillProviders(started)
+    restoreDivergedCapabilities(filled)
+    return filled.map(inferredTokenLimits)
+  }
+
+  it('names only the limits the fill added, never a configured one or a reasoning field', async () => {
+    const provider = makeProvider('openai', { m: { contextWindow: 272000 } }, (caps) => {
+      caps.m = { ...caps.m, maxOutputTokens: 128000, reasoning: true }
+      caps.other = { contextWindow: 1_000_000, maxOutputTokens: 128000 }
+    })
+    assert.deepEqual(await inferredAfterStart([provider]), [{ m: ['maxOutputTokens'], other: ['contextWindow', 'maxOutputTokens'] }])
+  })
+
+  it('names nothing for a provider that does not fill, nor for limits put back to the configured values', async () => {
+    const plain: Provider = { ...makeProvider('plain', { m: { contextWindow: 8192 } }, () => {}), fillCapabilities: undefined }
+    // Same-name upstreams that read different windows for `other`: both go back to none.
+    const a = makeProvider('openai', undefined, (caps) => { caps.other = { contextWindow: 1_000_000 } })
+    const b = makeProvider('openai', undefined, (caps) => { caps.other = { contextWindow: 128000 } })
+    assert.deepEqual(await inferredAfterStart([plain, a, b]), [undefined, undefined, undefined])
+  })
+
+  it('names a service called __proto__ as an own entry', async () => {
+    const provider = makeProvider('openai', undefined, (caps) => {
+      Object.defineProperty(caps, '__proto__', { value: { contextWindow: 32768 }, writable: true, enumerable: true, configurable: true })
+    })
+    const [inferred] = await inferredAfterStart([provider])
+    assert.ok(inferred && Object.hasOwn(inferred, '__proto__'))
+    assert.deepEqual(inferred['__proto__'], ['contextWindow'])
   })
 })

@@ -1,5 +1,6 @@
 import type { PeerMetadata, ProviderAnnouncement, ServiceCapabilities } from "../peer-metadata.js";
 import { pruneServiceMaps } from "./versions/prune-service-maps.js";
+import { serviceMap } from "./wire.js";
 
 /**
  * The names a metadata version's documents may use. Buyers reject a whole
@@ -87,8 +88,10 @@ const PER_SERVICE_KEYS = [
  * `vocabulary`, or more billing components than it allows.
  */
 function needsUnknownName(provider: ProviderAnnouncement, service: string, vocabulary: MetadataVocabulary): boolean {
-  if (provider.serviceApiProtocols?.[service]?.some((protocol) => !vocabulary.protocols.has(protocol))) return true;
-  for (const [protocol, model] of Object.entries(provider.serviceUnitBillingModels?.[service] ?? {})) {
+  // Own entries only: a plain-object map inherits `constructor` and the like.
+  const protocols = ownEntry(provider.serviceApiProtocols, service);
+  if (protocols?.some((protocol) => !vocabulary.protocols.has(protocol))) return true;
+  for (const [protocol, model] of Object.entries(ownEntry(provider.serviceUnitBillingModels, service) ?? {})) {
     if (!vocabulary.protocols.has(protocol)) return true;
     if (!model) continue;
     if (model.components.length > vocabulary.maxBillingComponents) return true;
@@ -96,6 +99,10 @@ function needsUnknownName(provider: ProviderAnnouncement, service: string, vocab
     if (model.components.some((component) => Object.keys(component.match ?? {}).some((key) => !vocabulary.matchKeys.has(key)))) return true;
   }
   return false;
+}
+
+function ownEntry<T>(map: Record<string, T> | undefined, service: string): T | undefined {
+  return map && Object.hasOwn(map, service) ? map[service] : undefined;
 }
 
 /** Services a provider describes in any per-service map. */
@@ -111,7 +118,8 @@ function withinCapabilityOptions(
   capabilities: Record<string, ServiceCapabilities>,
   vocabulary: MetadataVocabulary,
 ): Record<string, ServiceCapabilities> {
-  const out: Record<string, ServiceCapabilities> = {};
+  // Without a prototype, so a service named `__proto__` is an own entry and not the map's prototype.
+  const out: Record<string, ServiceCapabilities> = serviceMap();
   for (const [service, caps] of Object.entries(capabilities)) {
     const kept = Object.fromEntries(
       Object.entries(caps).filter(([option]) => vocabulary.capabilityOptions.has(option as keyof ServiceCapabilities)),

@@ -15,7 +15,7 @@ async function start({ id, dataDir, configPath, bootstrapNodes, payments, ports 
   const { loadConfig } = await import(join(repo, 'apps/cli/dist/config/loader.js'));
   const { buildSellerPluginRuntimeEnv } = await import(join(repo, 'apps/cli/dist/cli/commands/seller/start.js'));
   const { buildPluginConfig } = await import(join(repo, 'apps/cli/dist/plugins/loader.js'));
-  const { restoreDivergedCapabilities } = await import(join(repo, 'apps/cli/dist/cli/commands/seller/same-name-capabilities.js'));
+  const { inferredTokenLimits, restoreDivergedCapabilities } = await import(join(repo, 'apps/cli/dist/cli/commands/seller/same-name-capabilities.js'));
   const { fillProviders } = await import(join(repo, 'apps/cli/dist/cli/commands/seller/provider-init.js'));
   const config = await loadConfig(configPath);
   seller = new sdk.AntseedNode({ ...testbenchNodeOptions({ role: 'seller', dataDir, bootstrapNodes, payments }), ...(ports ?? {}), displayName: `testbench-${id}` });
@@ -36,7 +36,11 @@ async function start({ id, dataDir, configPath, bootstrapNodes, payments, ports 
   const filled = await fillProviders(started);
   filled.forEach(({ fillFailure }, index) => { if (fillFailure) log(`${started[index].name}: ${fillFailure}`); });
   for (const warning of restoreDivergedCapabilities(filled)) log(warning);
-  for (const { provider } of filled) seller.registerProvider(provider);
+  // The token limits read from upstreams, which the node leaves out of a metadata version too large with them.
+  for (const entry of filled) {
+    const inferred = inferredTokenLimits(entry);
+    seller.registerProvider(entry.provider, inferred ? { inferredTokenLimits: inferred } : {});
+  }
   await seller.start();
   log(`started ${id} peer=${seller.peerId} dht=${seller.dhtPort} signaling=${seller.signalingPort}`);
   return { peerId: seller.peerId, dhtPort: seller.dhtPort, signalingPort: seller.signalingPort };

@@ -71,6 +71,7 @@ export function parseServiceUnitBillingModelsJson(raw: string | undefined, key =
     if (!protocols || typeof protocols !== 'object' || Array.isArray(protocols)) {
       throw new Error(`${key}.${service} must be an object map of protocol -> unit billing model`);
     }
+    const byProtocol: ServiceUnitBillingModelsV1[string] = {};
     for (const [protocol, model] of Object.entries(protocols as Record<string, unknown>)) {
       if (!isKnownServiceApiProtocol(protocol)) {
         throw new Error(`${key}.${service}.${protocol} must be a known service API protocol`);
@@ -83,11 +84,10 @@ export function parseServiceUnitBillingModelsJson(raw: string | undefined, key =
       if (errors.length > 0) {
         throw new Error(`${key}.${service}.${protocol}: ${errors.join('; ')}`);
       }
-      setOwnEntry(out, service, {
-        ...(Object.hasOwn(out, service) ? out[service] : {}),
-        [protocol]: normalized,
-      } as ServiceUnitBillingModelsV1[string]);
+      byProtocol[protocol] = normalized;
     }
+    // One own entry per service, so a service named `__proto__` keeps its models instead of becoming the map's prototype.
+    if (Object.keys(byProtocol).length > 0) setOwnEntry(out, service, byProtocol);
   }
 
   return Object.keys(out).length > 0 ? out : undefined;

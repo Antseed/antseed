@@ -40,6 +40,7 @@ import {
   PeerAnnouncer,
   builtinPeerCapabilities,
   type AnnouncerConfig,
+  type InferredTokenLimits,
   type SellerContractConfig,
 } from "./discovery/announcer.js";
 import type { PeerVerifications, ServiceHealth } from "./discovery/peer-metadata.js";
@@ -639,6 +640,8 @@ export class AntseedNode extends EventEmitter {
   private _dht: DHTNode | null = null;
   private _connectionManager: ConnectionManager | null = null;
   private _providers: Provider[] = [];
+  /** Per provider, the token limits the host read from its upstream (`registerProvider`). */
+  private readonly _inferredTokenLimits = new Map<Provider, InferredTokenLimits>();
   /** stop() stopped the registered providers: what their init() opened is released, and only their host can init them again. */
   private _providersStopped = false;
   private _provers: Prover[] = [];
@@ -772,8 +775,15 @@ export class AntseedNode extends EventEmitter {
     return this._identity;
   }
 
-  registerProvider(provider: Provider): void {
+  /**
+   * Serve `provider`. `inferredTokenLimits` names the token limits in its
+   * `serviceCapabilities` that the host read from the upstream rather than the
+   * seller's config; they are left out of a metadata version that does not fit
+   * its limits with them, instead of that version not being announced.
+   */
+  registerProvider(provider: Provider, options: { inferredTokenLimits?: InferredTokenLimits } = {}): void {
     this._providers.push(provider);
+    if (options.inferredTokenLimits) this._inferredTokenLimits.set(provider, options.inferredTokenLimits);
   }
 
   /**
@@ -2506,6 +2516,7 @@ export class AntseedNode extends EventEmitter {
           ...(serviceApiProtocols ? { serviceApiProtocols: { ...serviceApiProtocols } } : {}),
           ...(p.serviceUnitBillingModels ? { serviceUnitBillingModels: { ...p.serviceUnitBillingModels } } : {}),
           ...(p.serviceCapabilities ? { serviceCapabilities: { ...p.serviceCapabilities } } : {}),
+          ...(this._inferredTokenLimits.has(p) ? { inferredTokenLimits: this._inferredTokenLimits.get(p)! } : {}),
           // Read live: the model health checker updates it between refreshes.
           serviceHealth: () => announcedServiceHealth(p),
           servicePerformance: () => this._servicePerformance.snapshot(p.name, p.services),

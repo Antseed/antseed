@@ -103,8 +103,7 @@ async function announceFromModelsApi(
 ): Promise<void> {
   const awaitingReasoning = servicesAwaitingReasoning(services, serviceApiProtocols, serviceCapabilities, ANTHROPIC_LISTING_PROTOCOLS);
   const awaitingLimits = withTokenLimits
-    ? servicesAwaitingTokenLimits(services, serviceApiProtocols, serviceCapabilities)
-      .filter((service) => serviceApiProtocols?.[service]?.every((protocol) => ANTHROPIC_LISTING_PROTOCOLS.includes(protocol)))
+    ? servicesAwaitingTokenLimits(services, serviceApiProtocols, serviceCapabilities, ANTHROPIC_LISTING_PROTOCOLS)
     : [];
   const pending = [...new Set([...awaitingReasoning, ...awaitingLimits])];
   if (pending.length === 0) return;

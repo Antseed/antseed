@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
-import { sameNameCapabilitiesKey, sameNameServiceKey, type Provider, type ServiceCapabilities } from '@antseed/node'
+import { sameNameCapabilitiesKey, sameNameServiceKey, type InferredTokenLimits, type Provider, type ServiceCapabilities } from '@antseed/node'
+import { setOwnEntry } from '@antseed/provider-core'
 
 type CapabilityMap = Record<string, ServiceCapabilities>
 
@@ -32,8 +33,8 @@ function restoreService(capabilities: CapabilityMap, before: CapabilityMap | und
 
 function writeService(capabilities: CapabilityMap, service: string, value: ServiceCapabilities | undefined): void {
   if (value === undefined) delete capabilities[service]
-  // Defined, not assigned, so a service named `__proto__` is an entry and not the map's prototype.
-  else Object.defineProperty(capabilities, service, { value: structuredClone(value), writable: true, enumerable: true, configurable: true })
+  // An own entry, so a service named `__proto__` is an entry and not the map's prototype.
+  else setOwnEntry(capabilities, service, structuredClone(value))
 }
 
 /**
@@ -145,4 +146,26 @@ export function restoreDivergedCapabilities(entries: readonly InitializedProvide
     ? `Providers named "${name}" read different capabilities from their upstreams for ${services.join(', ')}; announcing the configured values where they differ`
     : `Providers named "${name}" read different capabilities from their upstreams for ${services.join(', ')}, and could not put back the configured values for ${failed.join(', ')}`,
   )
+}
+
+const TOKEN_LIMIT_FIELDS = ['contextWindow', 'maxOutputTokens'] as const
+
+/**
+ * The token limits the provider's fill read from its upstream: the `contextWindow` and `maxOutputTokens`
+ * each service announces now and did not before the fill. Called after {@link restoreDivergedCapabilities},
+ * so a limit put back to the configured value is not counted. The node drops these first when a metadata
+ * version would not fit its limits with them. Undefined when the fill read none.
+ */
+export function inferredTokenLimits({ provider, before }: InitializedProvider): InferredTokenLimits | undefined {
+  const capabilities = provider.serviceCapabilities
+  // A provider that did not fill keeps its live map as `before`: nothing was read.
+  if (!capabilities || capabilities === before) return undefined
+  const inferred: Record<string, Array<(typeof TOKEN_LIMIT_FIELDS)[number]>> = {}
+  for (const service of Object.keys(capabilities)) {
+    const current = ownCapabilities(capabilities, service)
+    const prior = ownCapabilities(before, service)
+    const fields = TOKEN_LIMIT_FIELDS.filter((field) => current?.[field] !== undefined && prior?.[field] === undefined)
+    if (fields.length > 0) setOwnEntry(inferred, service, fields)
+  }
+  return Object.keys(inferred).length > 0 ? inferred : undefined
 }

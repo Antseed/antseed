@@ -12,7 +12,7 @@ export {
   type DHTPeerEndpoint,
   type DHTNodeConfig,
 } from './dht-node.js';
-export { PeerAnnouncer, type AnnouncerConfig } from './announcer.js';
+export { PeerAnnouncer, type AnnouncerConfig, type InferredTokenLimits } from './announcer.js';
 export { PeerLookup, DEFAULT_LOOKUP_CONFIG, type LookupConfig, type LookupResult } from './peer-lookup.js';
 
 export { OFFICIAL_BOOTSTRAP_NODES, PUBLIC_FALLBACK_BOOTSTRAP_NODES, parseBootstrapList, mergeBootstrapNodes, toBootstrapConfig, type BootstrapNode } from './bootstrap.js';

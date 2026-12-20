@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { ServiceCapabilities } from '@antseed/node';
 import plugin from './index.js';
 import { announceLocalReasoning, llamaCppReasoning, llamaCppTokenLimits, ollamaReasoning, ollamaTokenLimits } from './reasoning.js';
 
@@ -319,26 +320,41 @@ describe('token limits from a local server', () => {
     expect(provider.serviceCapabilities?.default).toBeUndefined();
   });
 
-  it('passes an Ollama num_ctx as written, never reading model_info, and the shared rule refuses one out of range', async () => {
-    const show = (parameters: string) => {
-      const answer: Record<string, unknown> = { parameters, capabilities: ['completion'] };
-      Object.defineProperty(answer, 'model_info', { enumerable: true, get() { throw new Error('model_info must not be read'); } });
-      return answer;
-    };
-    expect(ollamaTokenLimits(show('num_ctx 262144'))).toEqual({ contextWindow: 262144 });
+  it('bounds an Ollama num_ctx by the trained length in model_info, and the shared rule refuses one out of range', async () => {
+    // A num_ctx above the trained length runs at the trained length, so that is announced.
+    expect(ollamaTokenLimits(ollamaShowWith('num_ctx 262144', 131072))).toEqual({ contextWindow: 131072 });
+    // One at or below it is announced as written.
+    expect(ollamaTokenLimits(ollamaShowWith('num_ctx 65536', 131072))).toEqual({ contextWindow: 65536 });
+    expect(ollamaTokenLimits(ollamaShowWith('num_ctx 131072', 131072))).toEqual({ contextWindow: 131072 });
+    // Without num_ctx Ollama runs its own default context, so the trained length alone announces nothing.
+    expect(ollamaTokenLimits(ollamaShowWith(undefined, 131072))).toBeNull();
+    // The smallest valid trained length bounds it; a length that is not a positive integer is skipped.
+    expect(ollamaTokenLimits({
+      parameters: 'num_ctx 262144',
+      model_info: { 'a.context_length': 200000, 'b.context_length': 100000, 'c.context_length': 0, 'd.context_length': '50000', context_length: 1.5, 'e.context_length_extra': 1 },
+    })).toEqual({ contextWindow: 100000 });
+    // Without a trained length num_ctx is announced as written.
+    expect(ollamaTokenLimits({ parameters: 'num_ctx 262144' })).toEqual({ contextWindow: 262144 });
+    expect(ollamaTokenLimits({ parameters: 'num_ctx 262144', model_info: { 'example.context_length': null } })).toEqual({ contextWindow: 262144 });
     const huge = '9'.repeat(400); // Number() gives Infinity
     mockServer({
-      show: (model) => {
-        // `json()` would read the getter, so the answer is serialized without model_info.
-        const parameters = model === 'max' ? 'num_ctx 1000000000' : model === 'over' ? 'num_ctx 1000000001' : `num_ctx ${huge}`;
-        return json({ parameters, model_info: { 'general.architecture': 'example', 'example.context_length': 131072 } });
-      },
+      show: (model) => json(model === 'over-trained' ? ollamaShowWith('num_ctx 262144')
+        : model === 'within' ? ollamaShowWith('num_ctx 65536')
+          : model === 'unset' ? ollamaShowWith(undefined)
+            // With model_info too, so the trained length cannot hide an overflowing num_ctx.
+            : model === 'overflow' ? ollamaShowWith(`num_ctx ${huge}`)
+              : { parameters: model === 'max' ? 'num_ctx 1000000000' : 'num_ctx 1000000001' }),
     });
-    const provider = await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'max,over,overflow' });
+    const provider = await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'over-trained,within,unset,max,over,overflow' });
+    expect(provider.serviceCapabilities?.['over-trained']).toEqual({ contextWindow: 131072 });
+    expect(provider.serviceCapabilities?.within).toEqual({ contextWindow: 65536 });
+    expect(provider.serviceCapabilities?.unset).toBeUndefined();
     expect(provider.serviceCapabilities?.max).toEqual({ contextWindow: 1_000_000_000 });
     expect(provider.serviceCapabilities?.over).toBeUndefined();
     expect(provider.serviceCapabilities?.overflow).toBeUndefined();
-    expect(ollamaTokenLimits(show(`num_ctx ${huge}`))).toEqual({ contextWindow: Number.POSITIVE_INFINITY });
+    expect(ollamaTokenLimits({ parameters: `num_ctx ${huge}` })).toEqual({ contextWindow: Number.POSITIVE_INFINITY });
+    expect(ollamaTokenLimits(ollamaShowWith(`num_ctx ${huge}`))).toEqual({ contextWindow: Number.POSITIVE_INFINITY });
+    expect(ollamaTokenLimits(ollamaShowWith('num_ctx 0'))).toEqual({ contextWindow: 0 });
     expect(ollamaTokenLimits({ parameters: 42 })).toBeNull();
     expect(ollamaTokenLimits(null)).toBeNull();
     expect(llamaCppTokenLimits({ default_generation_settings: { n_ctx: 4096 } })).toEqual({ contextWindow: 4096 });
@@ -398,6 +414,33 @@ describe('token limits from a local server', () => {
     // `/props` and `/api/show` for each of the three models, then the listing once.
     expect(fetchMock.mock.calls.filter(([url]) => new URL(String(url)).pathname === '/v1/models')).toHaveLength(1);
     expect(fetchMock).toHaveBeenCalledTimes(7);
+  });
+
+  it('gives each service the output cap of its own formats when the /v1/models listing gives two', async () => {
+    const fetchMock = mockServer({
+      models: () => json({ data: [{ id: 'example', max_model_len: 131072, max_completion_tokens: 16384, max_output_tokens: 4096 }] }),
+    });
+    const capabilities: Record<string, ServiceCapabilities> = { configured: { maxOutputTokens: 8192 } };
+    await announceLocalReasoning(
+      'http://localhost:11434',
+      {},
+      ['chat', 'responses', 'both', 'configured'],
+      {
+        chat: ['openai-chat-completions'],
+        responses: ['openai-responses'],
+        both: ['openai-chat-completions', 'openai-responses'],
+        configured: ['openai-chat-completions', 'openai-responses'],
+      },
+      capabilities,
+      () => 'example',
+      fetchMock as unknown as typeof fetch,
+    );
+    expect(capabilities).toEqual({
+      chat: { contextWindow: 131072, maxOutputTokens: 16384 },
+      responses: { contextWindow: 131072, maxOutputTokens: 4096 },
+      both: { contextWindow: 131072, maxOutputTokens: 4096 },
+      configured: { contextWindow: 131072, maxOutputTokens: 8192 },
+    });
   });
 
   it('reads no listing for Ollama or llama.cpp, nor when every limit is configured', async () => {
