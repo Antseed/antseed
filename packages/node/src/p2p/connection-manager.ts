@@ -240,7 +240,7 @@ export class PeerConnection extends EventEmitter {
     this._remoteAddress ??= socket.remoteAddress ?? null;
   }
 
-  attachDataChannel(channel: NativeDataChannel): void {
+  attachDataChannel(channel: NativeDataChannel, onReady?: () => void): void {
     if (this._state === ConnectionState.Closed || this._state === ConnectionState.Failed) {
       try {
         channel.close();
@@ -251,12 +251,18 @@ export class PeerConnection extends EventEmitter {
     }
     this._dataChannel = channel;
 
-    channel.onOpen(() => {
-      this.clearTimeout();
-      if (this._state === ConnectionState.Connecting) {
-        this.setState(ConnectionState.Open);
+    let readyFired = false;
+    const handleReady = (): void => {
+      if (readyFired || this._state !== ConnectionState.Connecting) return;
+      readyFired = true;
+      if (onReady) {
+        onReady();
+      } else {
+        this.markTransportOpen();
       }
-    });
+    };
+
+    channel.onOpen(handleReady);
 
     channel.onClosed(() => {
       if (this._state !== ConnectionState.Closed && this._state !== ConnectionState.Failed) {
@@ -268,16 +274,33 @@ export class PeerConnection extends EventEmitter {
       this.fail(new Error(`DataChannel error: ${err}`));
     });
 
-    channel.onMessage((msg: string | Buffer) => {
+    const onMessage = (msg: string | Buffer): void => {
+      if (this._state === ConnectionState.Connecting) {
+        handleReady();
+      }
+      if (this._state !== ConnectionState.Open && this._state !== ConnectionState.Authenticated) {
+        return;
+      }
       const payload = typeof msg === "string" ? new TextEncoder().encode(msg) : new Uint8Array(msg);
       this._receivedBytes += payload.length;
       this.emit("message", payload);
-    });
+    };
 
     // Responder-side channels in libdatachannel are often already open inside rtc.onDataChannel;
-    // transition synchronously so upper layers attach message handlers before the first frame arrives.
-    if (channel.isOpen() && this._state === ConnectionState.Connecting) {
-      this.clearTimeout();
+    // notify synchronously before wiring onMessage so upper layers register listeners first.
+    if (channel.isOpen()) {
+      handleReady();
+    }
+
+    if (this.state !== ConnectionState.Closed && this.state !== ConnectionState.Failed) {
+      channel.onMessage(onMessage);
+    }
+  }
+
+  /** Transition a connecting peer to Open once its underlying transport is ready. */
+  markTransportOpen(): void {
+    this.clearTimeout();
+    if (this._state === ConnectionState.Connecting) {
       this.setState(ConnectionState.Open);
     }
   }
@@ -340,10 +363,7 @@ export class PeerConnection extends EventEmitter {
       }
     });
 
-    this.clearTimeout();
-    if (this._state === ConnectionState.Connecting) {
-      this.setState(ConnectionState.Open);
-    }
+    this.markTransportOpen();
 
     if (initialData && initialData.length > 0) {
       queueMicrotask(() => {
@@ -616,6 +636,12 @@ function normalizeCapabilities(value: unknown): string[] {
     capabilities.push(item);
   }
   return capabilities;
+}
+
+function isLiveInbound(conn: PeerConnection): boolean {
+  return !conn.isInitiator
+    && conn.state !== ConnectionState.Closed
+    && conn.state !== ConnectionState.Failed;
 }
 
 /**
@@ -1247,10 +1273,7 @@ export class ConnectionManager extends EventEmitter {
     if (this._inboundPeerSockets.has(peerId)) return true;
     if (this._pendingWebRtcInbound.has(peerId)) return true;
     const existing = this._connections.get(peerId);
-    return existing !== undefined
-      && !existing.isInitiator
-      && existing.state !== ConnectionState.Closed
-      && existing.state !== ConnectionState.Failed;
+    return existing !== undefined && isLiveInbound(existing);
   }
 
   private _inboundPeerCount(): number {
@@ -1259,7 +1282,7 @@ export class ConnectionManager extends EventEmitter {
       peers.add(peerId);
     }
     for (const [peerId, conn] of this._connections) {
-      if (!conn.isInitiator && conn.state !== ConnectionState.Closed && conn.state !== ConnectionState.Failed) {
+      if (isLiveInbound(conn)) {
         peers.add(peerId);
       }
     }
@@ -1451,24 +1474,28 @@ export class ConnectionManager extends EventEmitter {
     const pendingEntry: PendingWebRtcInbound = { conn, seq: ++this._inboundWebRtcSeq };
     this._addPendingWebRtcInbound(remotePeerId, pendingEntry);
 
-    const onPendingStateChange = (state: ConnectionState): void => {
-      if (state === ConnectionState.Open) {
-        conn.off("stateChange", onPendingStateChange);
-        this._removePendingWebRtcInbound(remotePeerId, pendingEntry);
-        this._promoteWebRtcInbound(remotePeerId, pendingEntry);
-      } else if (state === ConnectionState.Closed || state === ConnectionState.Failed) {
-        conn.off("stateChange", onPendingStateChange);
-        this._removePendingWebRtcInbound(remotePeerId, pendingEntry);
+    const detachPending = (): void => {
+      conn.off("stateChange", onPendingTerminal);
+      this._removePendingWebRtcInbound(remotePeerId, pendingEntry);
+    };
+    const onPendingTerminal = (state: ConnectionState): void => {
+      if (state === ConnectionState.Closed || state === ConnectionState.Failed) {
+        detachPending();
       }
     };
-    conn.on("stateChange", onPendingStateChange);
+    const onPendingReady = (): void => {
+      if (conn.state !== ConnectionState.Connecting) return;
+      detachPending();
+      this._promoteWebRtcInbound(remotePeerId, pendingEntry);
+    };
+    conn.on("stateChange", onPendingTerminal);
     conn.startTimeout();
 
     let rtc: NativeRtcPeerConnection;
     try {
       rtc = this._createRtcPeer(remotePeerId);
       conn.attachRtcPeer(rtc);
-      this._wireRtcPeer(conn, rtc, socket, false);
+      this._wireRtcPeer(conn, rtc, socket, false, onPendingReady);
     } catch (err) {
       conn.fail(err instanceof Error ? err : new Error(String(err)));
       socket.destroy();
@@ -1548,8 +1575,8 @@ export class ConnectionManager extends EventEmitter {
     }
 
     this._registerConnection(remotePeerId, promoted.conn);
-    this.emit("connectionStateChange", remotePeerId, ConnectionState.Open);
     this.emit("connection", promoted.conn);
+    promoted.conn.markTransportOpen();
 
     for (const stale of supersededPending) {
       if (stale.state !== ConnectionState.Closed && stale.state !== ConnectionState.Failed) {
@@ -1578,6 +1605,7 @@ export class ConnectionManager extends EventEmitter {
     rtc: NativeRtcPeerConnection,
     signalingSocket: Socket,
     isInitiator: boolean,
+    onInboundReady?: () => void,
   ): void {
     rtc.onLocalDescription((sdp: string, descriptionType: string) => {
       if (conn.state !== ConnectionState.Connecting || signalingSocket.destroyed || !signalingSocket.writable) {
@@ -1624,7 +1652,7 @@ export class ConnectionManager extends EventEmitter {
       rtc.setLocalDescription();
     } else {
       rtc.onDataChannel((channel: NativeDataChannel) => {
-        conn.attachDataChannel(channel);
+        conn.attachDataChannel(channel, onInboundReady);
       });
     }
   }
@@ -1747,7 +1775,10 @@ export class ConnectionManager extends EventEmitter {
         return;
       }
       this.emit("connectionStateChange", peerId, state);
-      if (state === ConnectionState.Closed || state === ConnectionState.Failed) {
+      if (
+        (state === ConnectionState.Closed || state === ConnectionState.Failed)
+        && this._connections.get(peerId) === conn
+      ) {
         this._connections.delete(peerId);
       }
     });

@@ -316,6 +316,92 @@ describe.skipIf(!webrtcAvailable)('webrtc transport', () => {
     });
     expect(conn3Failure?.message).toBe(INBOUND_AT_CAPACITY_MESSAGE);
   }, 20_000);
+
+  it('emits inbound WebRTC connection before transitioning PeerConnection to Open so connection listeners observe Open', async () => {
+    const seller = trackManager(new ConnectionManager(iceConfig));
+    const buyer = trackManager(new ConnectionManager(iceConfig));
+    seller.setLocalIdentity(sellerIdentity);
+    buyer.setLocalIdentity(buyerIdentity);
+    await seller.startListening({ peerId: sellerIdentity.peerId, host: '127.0.0.1', port: 0 });
+
+    let stateAtEmit: ConnectionState | null = null;
+    const observedStates: ConnectionState[] = [];
+    const inboundPromise = new Promise<PeerConnection>((resolve) => {
+      seller.once('connection', (conn) => {
+        stateAtEmit = conn.state;
+        conn.on('stateChange', (state) => {
+          observedStates.push(state);
+        });
+        resolve(conn);
+      });
+    });
+
+    const outbound = buyer.createConnection({
+      remotePeerId: sellerIdentity.peerId,
+      isInitiator: true,
+      timeoutMs: 10_000,
+      endpoint: { host: '127.0.0.1', port: seller.getListeningPort()! },
+      remoteCapabilities: [CONNECTION_CAPABILITY_WEBRTC_V1],
+    });
+
+    const inbound = await inboundPromise;
+    await Promise.all([waitForOpen(outbound), waitForOpen(inbound)]);
+    expect(stateAtEmit).toBe(ConnectionState.Connecting);
+    expect(observedStates).toContain(ConnectionState.Open);
+    expect(inbound.state).toBe(ConnectionState.Open);
+  }, 20_000);
+});
+
+describe('connection registration lifecycle', () => {
+  afterEach(async () => {
+    for (const socket of sockets.splice(0)) {
+      socket.destroy();
+    }
+    for (const server of servers.splice(0)) {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+    for (const manager of managers.splice(0)) {
+      manager.closeAll();
+      await manager.stopListening();
+    }
+  });
+
+  it('keeps a synchronous replacement registered when createConnection is called inside connectionStateChange', async () => {
+    const seller = trackManager(new ConnectionManager(iceConfig));
+    const buyer = trackManager(new ConnectionManager(iceConfig));
+    seller.setLocalIdentity(sellerIdentity);
+    buyer.setLocalIdentity(buyerIdentity);
+    await seller.startListening({ peerId: sellerIdentity.peerId, host: '127.0.0.1', port: 0 });
+    const endpoint = { host: '127.0.0.1', port: seller.getListeningPort()! };
+
+    const first = buyer.createConnection({
+      remotePeerId: sellerIdentity.peerId,
+      isInitiator: true,
+      timeoutMs: 10_000,
+      endpoint,
+      remoteCapabilities: [CONNECTION_CAPABILITY_TCP_ENC_V1],
+    });
+    await waitForOpen(first);
+
+    let replacement: PeerConnection | null = null;
+    buyer.on('connectionStateChange', (peerId, state) => {
+      if (peerId === sellerIdentity.peerId && state === ConnectionState.Closed && !replacement) {
+        replacement = buyer.createConnection({
+          remotePeerId: sellerIdentity.peerId,
+          isInitiator: true,
+          timeoutMs: 10_000,
+          endpoint,
+          remoteCapabilities: [CONNECTION_CAPABILITY_TCP_ENC_V1],
+        });
+      }
+    });
+
+    first.close();
+    expect(replacement).not.toBeNull();
+    expect(buyer.getConnection(sellerIdentity.peerId)).toBe(replacement);
+    await waitForOpen(replacement!);
+    expect(buyer.getConnection(sellerIdentity.peerId)).toBe(replacement);
+  }, 20_000);
 });
 
 describe('webrtc availability', () => {
