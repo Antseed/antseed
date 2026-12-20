@@ -199,10 +199,11 @@ export function createStreamingAdapter(
 function createChatStreamNormalizer(options: StreamTransformInternals): ProtocolStreamNormalizer {
   const emitted: CanonicalStreamEvent[] = [];
   let responseStarted = false;
-  // For a structured Responses client, hold Chat text until we know the turn has no tool calls,
-  // so tool-turn commentary never reaches the client's JSON parser.
+  // For a structured Responses client, hold Chat text and refusal deltas in wire order until we know
+  // the turn has no tool calls, so tool-turn commentary never reaches the client's JSON parser.
   const holdToolText = options.structuredOutput && options.to === 'openai-responses';
-  let heldText: string[] | null = holdToolText ? [] : null;
+  let held: AnswerDelta[] | null = holdToolText ? [] : null;
+  let hasHeldAnswer = false;
   let sawToolCall = false;
 
   const emitStart = (id: string, model: string, usage: ReportedUsage = ZERO_USAGE): void => {
@@ -220,22 +221,37 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
     onText(delta) {
       if (holdToolText && sawToolCall) return;
       emitStart(parser.getId(), parser.getModel());
-      if (heldText !== null) heldText.push(delta);
-      else emitted.push({ type: 'text_delta', delta });
+      if (held !== null) {
+        held.push({ type: 'text_delta', delta });
+        if (delta.length > 0) hasHeldAnswer = true;
+      } else {
+        emitted.push({ type: 'text_delta', delta });
+      }
     },
     onRefusal(delta) {
       emitStart(parser.getId(), parser.getModel());
-      emitted.push({ type: 'refusal_delta', delta });
+      if (held !== null) {
+        held.push({ type: 'refusal_delta', delta });
+        if (delta.length > 0) hasHeldAnswer = true;
+      } else {
+        emitted.push({ type: 'refusal_delta', delta });
+      }
     },
     onReasoning(delta) {
-      if (heldText?.some((part) => part.length > 0)) return;
+      if (hasHeldAnswer) return;
       emitStart(parser.getId(), parser.getModel());
       emitted.push({ type: 'reasoning_delta', delta });
     },
     onToolCallStart(index, id, name) {
       sawToolCall = true;
-      heldText = null;
+      hasHeldAnswer = false;
       emitStart(parser.getId(), parser.getModel());
+      if (held !== null) {
+        for (const entry of held) {
+          if (entry.type === 'refusal_delta') emitted.push(entry);
+        }
+        held = null;
+      }
       emitted.push({ type: 'tool_call_start', index, id, name });
     },
     onToolCallDelta(index, _id, argumentsDelta) {
@@ -243,9 +259,10 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
     },
     onFinish(info) {
       emitStart(info.id, info.model, info.usage);
-      if (heldText !== null) {
-        for (const delta of heldText) emitted.push({ type: 'text_delta', delta });
-        heldText = null;
+      if (held !== null) {
+        for (const entry of held) emitted.push(entry);
+        held = null;
+        hasHeldAnswer = false;
       }
       emitted.push({
         type: 'response_done',
@@ -512,11 +529,14 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
   const toolOutputIndexes = new Map<number, number>();
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
   // In structured-output mode, commentary messages are excluded from answer text.
-  // `final_answer` streams live; untagged text waits until a declared phase, a tool call,
-  // or the terminal response.
+  // `final_answer` streams live; untagged text waits until a declared phase or the terminal
+  // response (tool calls drop it on OpenAI targets and wait behind it on Messages).
+  type PendingStructuredEntry =
+    | { kind: 'answer'; answer: AnswerDelta; position: PartPosition }
+    | { kind: 'event'; event: Extract<CanonicalStreamEvent, { type: 'tool_call_start' | 'tool_call_delta' }> };
   const phaseByItemId = new Map<string, CanonicalResponseMessagePhase>();
   const phaseByOutputIndex = new Map<number, { phase: CanonicalResponseMessagePhase; itemId?: string }>();
-  const pendingStructured: Array<{ answer: AnswerDelta; position: PartPosition }> = [];
+  const pendingStructured: PendingStructuredEntry[] = [];
   const emittedTextItemIds = new Set<string>();
   const emittedTextByOutputIndex = new Map<number, Set<string | undefined>>();
   let emittedUnpositionedText = false;
@@ -601,17 +621,52 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
     emitted: CanonicalStreamEvent[],
     mode: 'resolved' | 'all' | 'drop-text',
   ): void => {
-    while (pendingStructured.length > 0) {
-      const entry = pendingStructured[0];
+    let index = 0;
+    while (index < pendingStructured.length) {
+      const entry = pendingStructured[index];
       if (!entry) break;
+      if (entry.kind === 'event') {
+        emitted.push(entry.event);
+        index++;
+        continue;
+      }
       const phase = phaseOf(entry.position);
       if (entry.answer.type === 'text_delta' && (phase === 'commentary' || mode === 'drop-text')) {
-        pendingStructured.shift();
+        index++;
         continue;
       }
       if (mode === 'resolved' && entry.answer.type === 'text_delta' && phase !== 'final_answer') break;
-      pendingStructured.shift();
       emitAnswerDelta(entry.answer, entry.position, emitted);
+      index++;
+    }
+    if (index > 0) pendingStructured.splice(0, index);
+  };
+
+  const applyMessagePhase = (
+    outputIndex: number | undefined,
+    itemId: string | undefined,
+    rawPhase: unknown,
+    emitted: CanonicalStreamEvent[],
+  ): CanonicalResponseMessagePhase | 'leaked' | undefined => {
+    const phase = normalizeResponseMessagePhase(rawPhase);
+    if (!phase) return undefined;
+    recordPhase(outputIndex, itemId, phase);
+    if (phase === 'commentary' && hasEmittedTextFor(outputIndex, itemId)) {
+      emitStart(emitted);
+      emitted.push({ type: 'response_error', message: 'The upstream tagged streamed answer text as commentary.', code: null, source: 'adapter' });
+      return 'leaked';
+    }
+    return phase;
+  };
+
+  const emitOrQueueToolEvent = (
+    event: Extract<CanonicalStreamEvent, { type: 'tool_call_start' | 'tool_call_delta' }>,
+    emitted: CanonicalStreamEvent[],
+  ): void => {
+    if (options.structuredOutput && pendingStructured.length > 0) {
+      pendingStructured.push({ kind: 'event', event });
+    } else {
+      emitted.push(event);
     }
   };
 
@@ -679,11 +734,11 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
                   continue;
                 }
                 if (pendingStructured.length > 0 || phase !== 'final_answer') {
-                  pendingStructured.push({ answer, position });
+                  pendingStructured.push({ kind: 'answer', answer, position });
                   continue;
                 }
               } else if (pendingStructured.length > 0) {
-                pendingStructured.push({ answer, position });
+                pendingStructured.push({ kind: 'answer', answer, position });
                 continue;
               }
             }
@@ -698,37 +753,31 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
             emitStart(emitted);
             const outputIndex = typeof data.output_index === 'number' ? data.output_index : undefined;
             const itemId = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined;
-            const phase = normalizeResponseMessagePhase(item.phase);
-            if (options.structuredOutput) {
-              if (phase) {
-                recordPhase(outputIndex, itemId, phase);
-                if (phase === 'commentary' && hasEmittedTextFor(outputIndex, itemId)) {
-                  emitted.push({ type: 'response_error', message: 'The upstream tagged streamed answer text as commentary.', code: null, source: 'adapter' });
-                  continue;
-                }
-                flushPendingStructured(emitted, 'resolved');
-              } else if (outputIndex !== undefined) {
-                const existing = phaseByOutputIndex.get(outputIndex);
-                if (existing && (doneItems.has(outputIndex) || (itemId !== undefined && existing.itemId !== undefined && existing.itemId !== itemId))) {
-                  phaseByOutputIndex.delete(outputIndex);
-                }
+            const phase = options.structuredOutput ? applyMessagePhase(outputIndex, itemId, item.phase, emitted) : undefined;
+            if (phase === 'leaked') continue;
+            if (phase) {
+              flushPendingStructured(emitted, 'resolved');
+            } else if (options.structuredOutput && outputIndex !== undefined) {
+              const existing = phaseByOutputIndex.get(outputIndex);
+              if (existing && (doneItems.has(outputIndex) || (itemId !== undefined && existing.itemId !== undefined && existing.itemId !== itemId))) {
+                phaseByOutputIndex.delete(outputIndex);
               }
             }
-            if (!(options.structuredOutput && phase === 'commentary')) emitted.push({ type: 'text_start' });
+            if (phase !== 'commentary') emitted.push({ type: 'text_start' });
           }
           if (item.type === 'function_call') {
             emitStart(emitted);
-            // Resolve buffered untagged text before opening any tool block: OpenAI targets drop
-            // tool-turn preambles while Messages emits them ahead of tool_use in wire order.
-            if (options.structuredOutput && pendingStructured.length > 0) {
-              flushPendingStructured(emitted, options.to === 'anthropic-messages' ? 'all' : 'drop-text');
+            // OpenAI targets drop buffered tool-turn preambles before opening the tool call;
+            // Messages defers tool events behind unclassified text so late commentary never leaks.
+            if (options.structuredOutput && pendingStructured.length > 0 && options.to !== 'anthropic-messages') {
+              flushPendingStructured(emitted, 'drop-text');
             }
             const outputIndex = typeof data.output_index === 'number' ? data.output_index : 0;
             const index = toolIndexForOutput(outputIndex);
             const id = responseToolCallId(item.call_id ?? item.id, index);
             const name = typeof item.name === 'string' ? item.name : 'tool';
             toolCalls.set(index, { index, id, name, arguments: '' });
-            emitted.push({ type: 'tool_call_start', index, id, name });
+            emitOrQueueToolEvent({ type: 'tool_call_start', index, id, name }, emitted);
           }
           continue;
         }
@@ -740,7 +789,9 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           const argumentsDelta = typeof data.delta === 'string' ? data.delta : '';
           const existing = toolCalls.get(index) ?? { index, id: `call_${index + 1}`, name: 'tool', arguments: '' };
           toolCalls.set(index, { ...existing, arguments: existing.arguments + argumentsDelta });
-          if (argumentsDelta.length > 0) emitted.push({ type: 'tool_call_delta', index, argumentsDelta });
+          if (argumentsDelta.length > 0) {
+            emitOrQueueToolEvent({ type: 'tool_call_delta', index, argumentsDelta }, emitted);
+          }
           continue;
         }
 
@@ -750,17 +801,10 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
             const outputIndex = typeof data.output_index === 'number' ? data.output_index : doneItems.size;
             doneItems.set(outputIndex, item);
             if (options.structuredOutput && item.type === 'message') {
-              const phase = normalizeResponseMessagePhase(item.phase);
-              if (phase) {
-                const itemId = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined;
-                recordPhase(outputIndex, itemId, phase);
-                if (phase === 'commentary' && hasEmittedTextFor(outputIndex, itemId)) {
-                  emitStart(emitted);
-                  emitted.push({ type: 'response_error', message: 'The upstream tagged streamed answer text as commentary.', code: null, source: 'adapter' });
-                  continue;
-                }
-                flushPendingStructured(emitted, 'resolved');
-              }
+              const itemId = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined;
+              const phase = applyMessagePhase(outputIndex, itemId, item.phase, emitted);
+              if (phase === 'leaked') continue;
+              if (phase) flushPendingStructured(emitted, 'resolved');
             }
           }
           continue;
@@ -787,17 +831,13 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
             for (const [outputIndex, rawItem] of terminalOutput) {
               const item = objectValue(rawItem);
               if (item.type !== 'message') continue;
-              const phase = normalizeResponseMessagePhase(item.phase);
-              if (phase) {
-                const itemId = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined;
-                recordPhase(outputIndex, itemId, phase);
-                if (phase === 'commentary' && hasEmittedTextFor(outputIndex, itemId)) leakedCommentary = true;
+              const itemId = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined;
+              if (applyMessagePhase(outputIndex, itemId, item.phase, emitted) === 'leaked') {
+                leakedCommentary = true;
+                break;
               }
             }
-            if (leakedCommentary) {
-              emitted.push({ type: 'response_error', message: 'The upstream tagged streamed answer text as commentary.', code: null, source: 'adapter' });
-              continue;
-            }
+            if (leakedCommentary) continue;
             omitToolText = options.to !== 'anthropic-messages'
               && (toolCalls.size > 0 || terminalOutput.some(([, rawItem]) => objectValue(rawItem).type === 'function_call'));
             flushPendingStructured(emitted, omitToolText ? 'drop-text' : 'all');

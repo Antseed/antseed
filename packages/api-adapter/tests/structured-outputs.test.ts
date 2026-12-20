@@ -444,6 +444,13 @@ describe('Responses default strictness', () => {
     expect(translate(RESPONSES, CHAT, { tools: [fn(constrained)] }).tools[0].function)
       .toMatchObject({ strict: true, parameters: { additionalProperties: false, required: ['city', 'note'] } });
     refused(RESPONSES, MESSAGES, { tools: [fn(constrained)] }, 'tools[0].parameters');
+
+    const lengthBound = { type: 'object', required: ['city'], properties: { city: { type: 'string', minLength: 1, maxLength: 50 } } };
+    expect(isOpenAIStrictSchema({ ...lengthBound, additionalProperties: false })).toBe(true);
+    expect(translate(RESPONSES, CHAT, { tools: [fn(lengthBound)] }).tools).toEqual([
+      chatTool({ ...lengthBound, additionalProperties: false }, true),
+    ]);
+    refused(RESPONSES, MESSAGES, { tools: [fn(lengthBound)] }, 'tools[0].parameters');
   });
 
   it('refuses a tool without strict that strict mode cannot enforce instead of sending it best effort', () => {
@@ -1148,8 +1155,8 @@ describe('refusals', () => {
     expect([messagesText(messagesLive.perFrame[1] ?? []), messagesText(messagesLive.perFrame[2] ?? []), messagesLive.outcome])
       .toEqual(['{"ok":', 'true}', 'completed']);
 
-    // Untagged text before a tool call flushes before tool_use on Messages (preserving block order without
-    // closing the open tool_use block) and is dropped as a tool-turn preamble on structured Chat.
+    // On Messages, the tool call waits behind the unclassified text until completion
+    // (dropping late-tagged commentary without failing the tool turn); structured Chat drops the preamble.
     const untaggedToolFrames = [
       itemAdded(0, 'msg_1'),
       textDelta(0, 'msg_1', 'Checking.'),
@@ -1165,6 +1172,16 @@ describe('refusals', () => {
       .toEqual([['text', 'tool_use'], 'Checking.', 'tool_use', 'completed']);
     const chatTool = streamChunked(CHAT, untaggedToolFrames, true);
     expect([chatContent(chatTool.all), finishReasons(chatTool.all), chatTool.outcome]).toEqual(['', ['tool_calls'], 'completed']);
+
+    const lateCommentaryToolFrames = [
+      ...untaggedToolFrames.slice(0, -1),
+      completed([commentary, call], 'Checking.'),
+    ];
+    const messagesLateCommentary = streamChunked(MESSAGES, lateCommentaryToolFrames, true);
+    const lateBlockStarts = messagesLateCommentary.all.filter((event) => event.type === 'content_block_start').map((event) => event.content_block.type);
+    const lateToolJson = messagesLateCommentary.all.map((event) => event.delta?.partial_json ?? '').join('');
+    expect([lateBlockStarts, messagesText(messagesLateCommentary.all), lateToolJson, stopReason(messagesLateCommentary.all), messagesLateCommentary.outcome])
+      .toEqual([['tool_use'], '', '{}', 'tool_use', 'completed']);
 
     // If text already streamed live as `final_answer` before a tool call on structured Chat, fail closed with an adapter error.
     const liveFinalThenTool = [
@@ -1489,10 +1506,23 @@ describe('refusals', () => {
       type: 'response.completed',
       response: { output: [{ type: 'message', phase: 'commentary' }, { type: 'function_call', name: 'lookup' }], output_text: 'Checking.' },
     });
-    // Structured Chat -> Responses without tool calls still delivers JSON text cleanly, and refusals survive tool turns.
+    // Structured Chat -> Responses without tool calls still delivers JSON text cleanly, preserves
+    // text-then-refusal order, and keeps refusals before tool calls while omitting prose preambles.
     const chatJsonStream = chatChunk({ role: 'assistant' }) + chatChunk({ content: '{"ok":true}' }) + chatChunk({}, 'stop') + 'data: [DONE]\n\n';
     expect(stream(CHAT, RESPONSES, chatJsonStream, true).events.at(-1))
       .toMatchObject({ type: 'response.completed', response: { output_text: '{"ok":true}' } });
+    const chatTextThenRefusalStream = chatChunk({ role: 'assistant' })
+      + chatChunk({ content: 'Partly.' })
+      + chatChunk({ refusal: REFUSAL })
+      + chatChunk({}, 'stop')
+      + 'data: [DONE]\n\n';
+    expect(stream(CHAT, RESPONSES, chatTextThenRefusalStream, true).events.at(-1)).toMatchObject({
+      type: 'response.completed',
+      response: {
+        output: [{ type: 'message', content: [{ type: 'output_text', text: 'Partly.' }, { type: 'refusal', refusal: REFUSAL }] }],
+        output_text: 'Partly.',
+      },
+    });
     const chatRefusalToolStream = chatChunk({ role: 'assistant' })
       + chatChunk({ content: 'Checking.', refusal: REFUSAL })
       + chatChunk({ tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{}' } }] })

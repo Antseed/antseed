@@ -921,11 +921,12 @@ function dispatchFailure(statusCode: number, responseHeaders: Record<string, str
 }
 
 /** The client's own request is at fault, so it gets the standard 400 its SDK does not retry. */
-function schemaProblemFailure(problem: SchemaProblem): DispatchFailure {
+function schemaProblemFailure(problem: SchemaProblem, requestProtocol: ServiceApiProtocol | null): DispatchFailure {
+  const body = requestProtocol === 'anthropic-messages'
+    ? { type: 'error', error: { type: 'invalid_request_error', message: problem.param ? `${problem.param}: ${problem.message}` : problem.message } }
+    : { error: { type: 'invalid_request_error', param: problem.param, message: problem.message } }
   return {
-    ...dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify({
-      error: { type: 'invalid_request_error', param: problem.param, message: problem.message },
-    })),
+    ...dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify(body)),
     localSchemaMismatch: true,
   }
 }
@@ -5111,6 +5112,7 @@ export class BuyerProxy {
       res.setHeader(ROUTER_PEER_ID_HEADER, selection.service.peerId.toLowerCase())
       res.setHeader(ROUTER_SERVICE_HEADER, selection.service.serviceId)
     }
+    const requestProtocol = detectRequestServiceApiProtocol(request)
     let recommendations: RouteRecommendation[]
     try {
       const client = this._modelRoutingClient
@@ -5126,7 +5128,6 @@ export class BuyerProxy {
         routerBinding = outcome.boundTo
       }
       // The router may only recommend destinations the buyer's own policies allow.
-      const requestProtocol = detectRequestServiceApiProtocol(request)
       const schemaProblemFor = createSchemaProblemLookup(requestProtocol, requestProtocol ? extractRequestBodyFields(request.headers, request.body) : null)
       // Sellers discovery adds while the router's TEE check runs or its model list loads are candidates too.
       const getCandidates = () => {
@@ -5164,7 +5165,7 @@ export class BuyerProxy {
         } else if (error.schemaProblem) {
           // Only the request's schemas kept every rankable seller out: the client's request is at fault.
           log(`Routing service skipped: no allowed seller can keep the schema in ${error.schemaProblem.param}`)
-          writeDispatchFailure(res, schemaProblemFailure(error.schemaProblem))
+          writeDispatchFailure(res, schemaProblemFailure(error.schemaProblem, requestProtocol))
         } else {
           writeDispatchFailure(res, dispatchFailure(422, { 'content-type': 'application/json' }, JSON.stringify({
             error: { type: 'invalid_request_error', code: 'no_eligible_candidates', message },
@@ -5178,27 +5179,33 @@ export class BuyerProxy {
       return
     }
 
-    let lastFailure: DispatchFailure | null = null
+    let lastFailure: { failure: DispatchFailure; rank: number } | null = null
+    let lastSchemaMismatch: { failure: DispatchFailure; rank: number } | null = null
     for (const [index, recommendation] of recommendations.entries()) {
       // Never switch sellers once the user has disconnected or a response has started.
       if (signal.aborted || res.headersSent || res.writableEnded) return
-      res.setHeader(ROUTER_RANK_HEADER, String(index + 1))
+      const rank = index + 1
+      res.setHeader(ROUTER_RANK_HEADER, String(rank))
       // Each attempt has its own billing ID, but all attempts count as one chat turn.
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
       if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
       if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, context.trackedRequestIds, { parentRequestId: request.requestId })
       const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation')
       if (result.done) return
-      lastFailure = result
-      // Only try the next recommendation after a clear seller refusal or a local pre-dispatch schema
-      // mismatch (e.g. a seller's protocols changed after ranking), never after an ambiguous transport
-      // failure, timeout (the seller may have done paid work), or an upstream buyer-side 400.
-      const retryable = result.localSchemaMismatch === true || RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)
-      if (result.errorMessage !== null || isBuyerFault(result) || !retryable) break
+      if (result.localSchemaMismatch) {
+        lastSchemaMismatch = { failure: result, rank }
+      } else {
+        lastFailure = { failure: result, rank }
+        // Only try the next recommendation after a clear seller refusal, never after an ambiguous
+        // transport failure, timeout (the seller may have done paid work), or an upstream buyer-side 400.
+        if (result.errorMessage !== null || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
+      }
       log(`Recommendation ${recommendation.peerId ? `${recommendation.peerId.slice(0, 12)}...@` : ''}${recommendation.serviceId} failed (${result.statusCode}); trying the next recommendation.`)
     }
     if (signal.aborted) return
-    writeDispatchFailure(res, lastFailure ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
+    const chosen = lastFailure ?? lastSchemaMismatch
+    if (chosen) res.setHeader(ROUTER_RANK_HEADER, String(chosen.rank))
+    writeDispatchFailure(res, chosen?.failure ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
       error: { type: 'routing_error', message: 'No recommended destination could serve this request' },
     })))
   }
@@ -5634,7 +5641,7 @@ export class BuyerProxy {
             const schemaProblem = targetProtocol ? schemaProblemFor(targetProtocol) : null
             if (!schemaProblem) continue
             log(`Request rejected: no seller of ${requestedService} can keep the schema in ${schemaProblem.param}`)
-            return schemaProblemFailure(schemaProblem)
+            return schemaProblemFailure(schemaProblem, requestProtocol)
           }
         }
         // The model exists on the network but only behind an API this
@@ -5922,18 +5929,18 @@ export class BuyerProxy {
     let routingPlans = routePlanByPeerId
     let discoveredPeers = peers
 
-    const isPinnedDiscovered = (): boolean =>
-      discoveredPeers.some((peer) => peer.peerId.toLowerCase() === pinnedPeerId)
+    const findDiscoveredPeer = (): PeerInfo | undefined =>
+      discoveredPeers.find((peer) => peer.peerId.toLowerCase() === pinnedPeerId)
 
     // Single refresh guard covers all three doubts about the cache: pin
     // missing, candidate filter empty, or cache past TTL.
     const cacheAgeMs = Date.now() - this._cacheLastUpdatedAtMs
-    let pinnedDiscovered = isPinnedDiscovered()
-    if (!pinnedDiscovered || routingPeers.length === 0 || cacheAgeMs > this._peerCacheTtlMs) {
+    let discoveredPeer = findDiscoveredPeer()
+    if (!discoveredPeer || routingPeers.length === 0 || cacheAgeMs > this._peerCacheTtlMs) {
       await refreshPeerSelection('pinned-peer routing preflight')
-      pinnedDiscovered = isPinnedDiscovered()
+      discoveredPeer = findDiscoveredPeer()
     }
-    if (!pinnedDiscovered && typeof this._node.findPeer === 'function') {
+    if (!discoveredPeer && typeof this._node.findPeer === 'function') {
       // The network refresh only walks a few DHT shards; ask the pinned peer's
       // own topic, which also picks up a seller that moved to a new address.
       const found = await this._node.findPeer(pinnedPeerId).catch(() => null)
@@ -5941,11 +5948,11 @@ export class BuyerProxy {
         this._replacePeers([found, ...this._cachedPeers.filter((peer) => peer.peerId !== found.peerId)])
         discoveredPeers = [found, ...discoveredPeers.filter((peer) => peer.peerId !== found.peerId)]
         ;({ candidatePeers: routingPeers, routePlanByPeerId: routingPlans } = selectPeers(discoveredPeers))
-        pinnedDiscovered = true
+        discoveredPeer = found
       }
     }
 
-    if (!pinnedDiscovered) {
+    if (!discoveredPeer) {
       const logSource = serializedReq.headers['x-antseed-pin-peer']
         ? 'x-antseed-pin-peer header'
         : bodyPinnedPeer
@@ -5971,17 +5978,16 @@ export class BuyerProxy {
       // Without its schemas the request would have a route here: a missing required parameter
       // or a policy that excludes the seller is reported first, as it would be then, and otherwise
       // the schema the route cannot keep.
-      const pinnedPeer = discoveredPeers.find((peer) => peer.peerId.toLowerCase() === pinnedPeerId)
-      const schemaFreePlan = pinnedPeer && schemaProblemFor
-        ? resolvePeerRoutePlan(pinnedPeer, requestProtocol, requestedService, explicitProvider, { ...pinnedPlanOptions, schemaProblemFor: undefined })
+      const schemaFreePlan = schemaProblemFor
+        ? resolvePeerRoutePlan(discoveredPeer, requestProtocol, requestedService, explicitProvider, { ...pinnedPlanOptions, schemaProblemFor: undefined })
         : null
-      if (pinnedPeer && schemaProblemFor && schemaFreePlan?.selection) {
-        const schemaFreeRoute = this._preparePinnedRoute(pinnedPeer, schemaFreePlan, serializedReq, requestProtocol, requestedService, requiredParameters, requestPolicy)
+      if (schemaProblemFor && schemaFreePlan?.selection) {
+        const schemaFreeRoute = this._preparePinnedRoute(discoveredPeer, schemaFreePlan, serializedReq, requestProtocol, requestedService, requiredParameters, requestPolicy)
         if (schemaFreeRoute.failure) return schemaFreeRoute.failure
         const schemaProblem = schemaProblemFor(schemaFreePlan.selection.targetProtocol)
         if (schemaProblem) {
           log(`Pinned peer ${pinnedPeerId.slice(0, 12)}... cannot keep the schema in ${schemaProblem.param}`)
-          return schemaProblemFailure(schemaProblem)
+          return schemaProblemFailure(schemaProblem, requestProtocol)
         }
       }
 
@@ -6714,13 +6720,14 @@ export class BuyerProxy {
         // Do not penalize the seller when the raw stream positively answered with output the adapter cannot translate
         // (for example a hosted Responses tool call) or when a local adapter translation error rejects an otherwise
         // complete seller stream; clientTracker still reports incomplete-client-answer.
-        const sellerStream = adapterOutcome !== null
-          ? (adapterOutcome === 'no_answer' && sellerSummary?.hasAnswer
-            ? 'other'
-            : adapterErrorSource === 'adapter'
-              ? (sellerSummary ? classifySellerStream(sellerSummary, requestSignal.aborted) : 'other')
-              : classifyAdaptedStream(adapterOutcome, requestSignal.aborted))
-          : (streamedOk && sellerSummary ? classifySellerStream(sellerSummary, requestSignal.aborted) : 'other')
+        let sellerStream: SellerStreamVerdict
+        if (adapterOutcome === null || adapterErrorSource === 'adapter') {
+          sellerStream = streamedOk && sellerSummary ? classifySellerStream(sellerSummary, requestSignal.aborted) : 'other'
+        } else if (adapterOutcome === 'no_answer' && sellerSummary?.hasAnswer) {
+          sellerStream = 'other'
+        } else {
+          sellerStream = classifyAdaptedStream(adapterOutcome, requestSignal.aborted)
+        }
         // Only a completion streamed with a success status is checked further.
         const checked = streamedOk && isCompletionRequestPath(requestForPeer.path) && sellerSummary && clientSummary
         const sellerState = adapterOutcome === 'completed' || adapterOutcome === 'incomplete'

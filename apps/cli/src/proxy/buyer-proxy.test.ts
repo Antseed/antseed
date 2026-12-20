@@ -62,6 +62,7 @@ import {
   overrideRoutedModelInBody,
   SYSTEM_ROUTED_MODEL_HEADER,
 } from './request-utils.js'
+import { ROUTER_RANK_HEADER } from './telemetry.js'
 
 /** The proxy's conversation store, typed, without widening the proxy's API. */
 function conversationStoreForTest(proxy: BuyerProxy): ConversationStore {
@@ -8668,6 +8669,32 @@ test('ranked failover continues past a local pre-dispatch schema mismatch while 
   assert.equal(allMismatch.statusCode, 400, allMismatch.body)
   assert.equal(JSON.parse(allMismatch.body).error.param, 'response_format')
 
+  // If an earlier recommendation failed with a real seller refusal (e.g. 429 + Retry-After) and a
+  // later recommendation failed only a local schema check, preserve the seller failure and its rank.
+  const rateLimitedFixture = makeRankedRoutingFixture([429])
+  const rlFirst = rateLimitedFixture.peers[0]!
+  const rlSecond = rateLimitedFixture.peers[1]!
+  const rlSelect = rateLimitedFixture.client.selectRoute
+  rateLimitedFixture.client.selectRoute = async (...args) => {
+    const routes = await rlSelect(...args)
+    rlSecond.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'], 'model-b': ['anthropic-messages'] } } }
+    return routes
+  }
+  ;(rateLimitedFixture.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    rateLimitedFixture.calls.requests.push({ peer, request })
+    return {
+      requestId: request.requestId,
+      statusCode: 429,
+      headers: { 'content-type': 'application/json', 'retry-after': '12' },
+      body: Buffer.from('{"error":{"message":"rate limited"}}'),
+    }
+  }
+  const rateLimited = await invokeProxy(rateLimitedFixture.proxy, jsonModeRequest('antseed'))
+  assert.equal(rateLimited.statusCode, 429, rateLimited.body)
+  assert.equal(rateLimited.headers['retry-after'], '12')
+  assert.equal(rateLimited.headers[ROUTER_RANK_HEADER], '1')
+  assert.deepEqual(rateLimitedFixture.calls.requests.map(({ peer }) => peer.peerId), [rlFirst.peerId])
+
   // An upstream 400 from recommendation 1 stays terminal and never retries recommendation 2.
   const upstreamFixture = makeRankedRoutingFixture([400, 200])
   const upstream400 = await invokeProxy(upstreamFixture.proxy, jsonModeRequest('antseed'))
@@ -8815,7 +8842,7 @@ test('a healthy native seller the policy blocks does not hide an allowed native 
   }
 })
 
-test('a malformed falsy Messages output format answers 400 naming the field before a translated route is chosen', async () => {
+test('a malformed falsy Messages output format answers 400 in the Messages error envelope naming the field before a translated route is chosen', async () => {
   const { pricier } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([pricier], [pricier], permissiveRouter(), undefined, priceAndTrustPreferences)
   const attempts: string[] = []
@@ -8826,9 +8853,50 @@ test('a malformed falsy Messages output format answers 400 naming the field befo
     body: { model: 'gpt-5', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }], output_format: false },
   }))
   assert.equal(res.statusCode, 400, res.body)
-  const { error } = JSON.parse(res.body)
-  assert.deepEqual([error.type, error.param], ['invalid_request_error', 'output_format'])
+  const body = JSON.parse(res.body)
+  assert.equal(body.type, 'error')
+  assert.equal(body.error.type, 'invalid_request_error')
+  assert.match(body.error.message, /^output_format: /)
   assert.deepEqual(attempts, [])
+})
+
+test('a Messages structured schema with no compatible OpenAI route answers 400 in the Messages error envelope', async () => {
+  const { pricier } = makeModelSellers()
+  const schema = { type: 'object', additionalProperties: false, required: ['link'], properties: { link: { type: 'string', format: 'uri' } } }
+  const messagesBody = {
+    model: 'gpt-5',
+    max_tokens: 100,
+    messages: [{ role: 'user', content: 'hi' }],
+    output_config: { format: { type: 'json_schema', schema } },
+  }
+  const attempts: string[] = []
+  const proxy = makeBuyerProxyWithPeers([pricier], [pricier], permissiveRouter(), undefined, priceAndTrustPreferences)
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo) => { attempts.push(peer.peerId); throw new Error('must not reach a peer') }
+  for (const model of ['gpt-5', `${pricier.peerId}@gpt-5`]) {
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/messages',
+      headers: { 'anthropic-version': '2023-06-01' },
+      body: { ...messagesBody, model },
+    }))
+    assert.equal(res.statusCode, 400, res.body)
+    const body = JSON.parse(res.body)
+    assert.deepEqual(body, {
+      type: 'error',
+      error: { type: 'invalid_request_error', message: 'output_config.format: OpenAI strict mode cannot enforce this schema.' },
+    })
+  }
+  const routed = makeRankedRoutingFixture()
+  const routedRes = await invokeProxy(routed.proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'anthropic-version': '2023-06-01' },
+    body: { ...messagesBody, model: 'antseed' },
+  }))
+  assert.equal(routedRes.statusCode, 400, routedRes.body)
+  assert.deepEqual(JSON.parse(routedRes.body), {
+    type: 'error',
+    error: { type: 'invalid_request_error', message: 'output_config.format: OpenAI strict mode cannot enforce this schema.' },
+  })
+  assert.deepEqual([attempts.length, routed.calls.routing, routed.calls.requests.length], [0, 0, 0])
 })
 
 test('a Messages-only seller ruled out by policy is no schema error and no unsupported protocol, only not found', async () => {

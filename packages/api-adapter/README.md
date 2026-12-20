@@ -83,22 +83,26 @@ import {
 } from '@antseed/api-adapter';
 
 // Provider returned an OpenAI Chat response; buyer expects Anthropic
-const adapted = transformResponse(providerResponse, {
-  from: 'openai-chat-completions',
-  to: 'anthropic-messages',
-  streamRequested: false,
-  fallbackModel: 'claude-sonnet',
-  structuredOutput,
-});
+if (result) {
+  const adapted = transformResponse(providerResponse, {
+    from: 'openai-chat-completions',
+    to: 'anthropic-messages',
+    streamRequested: false,
+    fallbackModel: 'claude-sonnet',
+    structuredOutput: result.structuredOutput,
+  });
+}
 
 // Provider returned an OpenAI Responses response; buyer expects Anthropic
-const adaptedFromResponses = transformResponse(providerResponse, {
-  from: 'openai-responses',
-  to: 'anthropic-messages',
-  streamRequested: false,
-  fallbackModel: 'claude-sonnet',
-  structuredOutput,
-});
+if (responsesResult) {
+  const adaptedFromResponses = transformResponse(providerResponse, {
+    from: 'openai-responses',
+    to: 'anthropic-messages',
+    streamRequested: false,
+    fallbackModel: 'claude-sonnet',
+    structuredOutput: responsesResult.structuredOutput,
+  });
+}
 ```
 
 ### Adapt a streaming response incrementally
@@ -108,22 +112,24 @@ For streaming responses, create an adapter once per request and feed it chunks a
 ```ts
 import { createStreamingAdapter } from '@antseed/api-adapter';
 
-const adapter = createStreamingAdapter({
-  from: 'openai-chat-completions',
-  to: 'anthropic-messages',
-  fallbackModel: 'claude-sonnet',
-  structuredOutput,
-});
-if (!adapter) throw new Error('Unsupported stream transform');
+if (result) {
+  const adapter = createStreamingAdapter({
+    from: 'openai-chat-completions',
+    to: 'anthropic-messages',
+    fallbackModel: 'claude-sonnet',
+    structuredOutput: result.structuredOutput,
+  });
+  if (!adapter) throw new Error('Unsupported stream transform');
 
-// On first response headers:
-const startResponse = adapter.adaptStart(providerResponse);
-// startResponse.headers['content-type'] === 'text/event-stream'
-// Forward startResponse.body when non-empty (providers may send initial SSE events with headers)
+  // On first response headers:
+  const startResponse = adapter.adaptStart(providerResponse);
+  // startResponse.headers['content-type'] === 'text/event-stream'
+  // Forward startResponse.body when non-empty (providers may send initial SSE events with headers)
 
-// On each incoming SSE chunk:
-const outChunks = adapter.adaptChunk(incomingChunk);
-// outChunks is an array of SerializedHttpResponseChunk in Anthropic SSE format
+  // On each incoming SSE chunk:
+  const outChunks = adapter.adaptChunk(incomingChunk);
+  // outChunks is an array of SerializedHttpResponseChunk in Anthropic SSE format
+}
 ```
 
 The same pattern applies for any supported stream transform between Anthropic
@@ -195,7 +201,7 @@ Tells the two apart, and lets a router skip such a target before it translates: 
 
 When the client sends the item or the `thinking` block back in a request for that same model, ignoring case and a provider prefix, its text goes to the model as `reasoning_content`; for any other model it is dropped. `withoutAdapterReasoningItems(request)` removes these items from a Responses request bound for a Responses seller, and `withoutAdapterThinkingBlocks(request)` removes these `thinking` blocks from a Messages request bound for a Messages seller. Neither changes anything else.
 
-It also carries `structuredOutput`: the client asked for JSON output. Pass it to `transformResponse` (or `transformResponseWithOutcome`) and to `createStreamingAdapter`. A buffered Responses answer split across text parts is then joined as it is, so JSON stays intact; without it, plain-text parts are joined on separate lines. Responses `commentary` messages are excluded from structured answer text while `final_answer` and untagged text, refusals, and tool calls stay; untagged streamed Responses text waits until a declared phase, a tool call, or the terminal response, and tool-turn prose preambles are omitted on structured OpenAI targets. Messages marks a refusal only by its stop reason, after the refused text, so when a Messages stream goes to an OpenAI client with `structuredOutput` set, the adapter holds the text until the stop reason arrives or a tool call drops the preamble; if the stream closes without a stop reason while text is still held, it fails with an error rather than releasing unclassified text as JSON. The client then receives the text at once, as its answer or as a refusal, rather than piece by piece; refusal prose never reaches the JSON it parses.
+It also carries `structuredOutput`: the client asked for JSON output. Pass it to `transformResponse` (or `transformResponseWithOutcome`) and to `createStreamingAdapter`. A buffered Responses answer split across text parts is then joined as it is, so JSON stays intact; without it, plain-text parts are joined on separate lines. Responses `commentary` messages are excluded from structured answer text while `final_answer` and untagged text, refusals, and tool calls stay; untagged streamed Responses text waits until a declared phase or the terminal response (deferring Messages tool calls behind it so late commentary never leaks), and tool-turn prose preambles are omitted on structured OpenAI targets. Messages marks a refusal only by its stop reason, after the refused text, so when a Messages stream goes to an OpenAI client with `structuredOutput` set, the adapter holds the text until the stop reason arrives or a tool call drops the preamble; if the stream closes without a stop reason while text is still held, it fails with an error rather than releasing unclassified text as JSON. The client then receives the text at once, as its answer or as a refusal, rather than piece by piece; refusal prose never reaches the JSON it parses.
 
 ### Responses
 

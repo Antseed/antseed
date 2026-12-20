@@ -17,7 +17,7 @@ const unsupported = new Set([
   'patternProperties', 'propertyNames', 'minProperties', 'maxProperties', 'unevaluatedProperties',
   'dependentRequired', 'dependentSchemas', 'dependencies',
   'prefixItems', 'additionalItems', 'unevaluatedItems', 'contains', 'minContains', 'maxContains', 'uniqueItems',
-  'minLength', 'maxLength', 'contentEncoding', 'contentMediaType', 'contentSchema',
+  'contentEncoding', 'contentMediaType', 'contentSchema',
   '$dynamicRef', '$dynamicAnchor',
 ]);
 
