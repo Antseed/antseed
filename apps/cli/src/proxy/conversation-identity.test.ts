@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  classifyTitleGenerationRequest,
   hasEarlierTurns,
   extractConversationIdentity,
   isCompletionRequestPath,
-  isTitleGenerationRequest,
   withUpstreamSessionHeader,
 } from './conversation-identity.js'
 
@@ -225,30 +225,30 @@ test('claude desktop title housekeeping is recognized', () => {
       content: 'You are coming up with a succinct title for an agent chat session based on the messages so far.',
     }],
   }
-  assert.equal(isTitleGenerationRequest(body), true)
+  assert.equal(classifyTitleGenerationRequest(body), 'envelope')
 })
 
 test('title turns are recognised so they cannot define a chat model', () => {
   // OpenCode's verbatim shape: the instruction is its own leading message and
   // the conversation being titled follows it, on the chat's own session id.
-  assert.equal(isTitleGenerationRequest({
+  assert.equal(classifyTitleGenerationRequest({
     messages: [
       { role: 'user', content: 'Generate a title for this conversation:\n' },
       { role: 'user', content: 'hi' },
     ],
-  }), true)
+  }), 'envelope')
   // Claude Code's phrasing, as a Responses-style item list.
-  assert.equal(isTitleGenerationRequest({
+  assert.equal(classifyTitleGenerationRequest({
     input: [{
       type: 'message',
       role: 'user',
       content: [{ type: 'input_text', text: 'Please write a 5-10 word title for the following conversation' }],
     }],
-  }), true)
+  }), 'envelope')
   // T3 Code's Claude agent title prompt.
-  assert.equal(isTitleGenerationRequest({
+  assert.equal(classifyTitleGenerationRequest({
     messages: [{ role: 'user', content: 'You write concise thread titles for a coding chat.' }],
-  }), true)
+  }), 'envelope')
   // Factory/Droid puts the real first user message in the user role. Its
   // title-specific system text follows a shared provider preamble, so the
   // marker is not at the start of the instruction block.
@@ -263,47 +263,75 @@ Input: one user message from the start of a session.`,
       { role: 'user', content: 'wowow' },
     ],
   }
-  assert.equal(isTitleGenerationRequest(droidTitleRequest), true)
+  assert.equal(classifyTitleGenerationRequest(droidTitleRequest), 'envelope')
 
-  assert.equal(isTitleGenerationRequest({
+  assert.equal(classifyTitleGenerationRequest({
     instructions: `Shared provider compatibility preamble.
 You are a helper that generates concise session titles for a session picker.`,
     input: 'wowow',
-  }), true)
-  assert.equal(isTitleGenerationRequest({
+  }), 'envelope')
+  assert.equal(classifyTitleGenerationRequest({
     input: [{
       type: 'message',
       role: 'developer',
       content: 'You are a helper that generates concise session titles for a session picker.',
     }],
-  }), true)
+  }), 'envelope')
 })
 
 test('real turns are not mistaken for title turns', () => {
-  assert.equal(isTitleGenerationRequest({ messages: [{ role: 'user', content: 'hi' }] }), false)
+  assert.equal(classifyTitleGenerationRequest({ messages: [{ role: 'user', content: 'hi' }] }), null)
   // Only the leading message counts — a later turn quoting the instruction
   // (it is in the history once titling ran) is still a real turn.
-  assert.equal(isTitleGenerationRequest({
+  assert.equal(classifyTitleGenerationRequest({
     messages: [
       { role: 'system', content: 'You are a helpful coding assistant.' },
       { role: 'user', content: 'fix the failing tests' },
       { role: 'user', content: 'Generate a title for this conversation:' },
     ],
-  }), false)
+  }), null)
   // Broad title phrasing in instructions is not enough; instruction-role
   // detection deliberately uses only exact known housekeeping markers.
-  assert.equal(isTitleGenerationRequest({
+  assert.equal(classifyTitleGenerationRequest({
     instructions: 'Generate a title for this session',
     input: 'wowow',
-  }), false)
-  assert.equal(isTitleGenerationRequest({
+  }), null)
+  assert.equal(classifyTitleGenerationRequest({
     messages: [
       { role: 'system', content: 'Generate a title for this session' },
       { role: 'user', content: 'wowow' },
     ],
-  }), false)
-  assert.equal(isTitleGenerationRequest(null), false)
-  assert.equal(isTitleGenerationRequest({ model: 'x' }), false)
+  }), null)
+  assert.equal(classifyTitleGenerationRequest(null), null)
+  assert.equal(classifyTitleGenerationRequest({ model: 'x' }), null)
+})
+
+test('classifyTitleGenerationRequest separates known envelopes from ambiguous user phrasing', () => {
+  assert.equal(classifyTitleGenerationRequest({
+    messages: [
+      { role: 'user', content: 'Generate a title for this conversation:\n' },
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: 'hello' },
+      { role: 'user', content: 'next' },
+    ],
+  }), 'envelope')
+  assert.equal(classifyTitleGenerationRequest({
+    messages: [
+      { role: 'system', content: 'You are a helper that generates concise session titles for a session picker.' },
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: 'hello' },
+      { role: 'user', content: 'next' },
+    ],
+  }), 'envelope')
+  assert.equal(classifyTitleGenerationRequest({
+    messages: [{ role: 'user', content: 'Write a short title for this post' }],
+  }), 'heuristic')
+  assert.equal(classifyTitleGenerationRequest({
+    messages: [{ role: 'user', content: 'Generate a title for my blog post' }],
+  }), 'heuristic')
+  assert.equal(classifyTitleGenerationRequest({
+    messages: [{ role: 'user', content: 'fix the failing tests' }],
+  }), null)
 })
 
 test('upstream session header: the conversation key under session_id, whatever the client called it', () => {
