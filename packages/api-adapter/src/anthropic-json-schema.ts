@@ -3,6 +3,7 @@ import {
   declaresShape,
   isSchemaObject,
   MAX_SCHEMA_TRAVERSAL_DEPTH,
+  normalizeLocalSchemaRef,
   schemaDefinitions,
   schemaTypeNames,
   type Schema,
@@ -35,17 +36,16 @@ export function anthropicStrictSchemaCost(root: Schema): SchemaCost | null {
   const costs = new Map<string, SchemaCost>();
   const active = new Set<string>();
 
-  function definition(ref: unknown, depth: number): SchemaCost | null {
-    if (typeof ref !== 'string') return null;
-    const known = costs.get(ref);
+  function definition(pointer: string, depth: number): SchemaCost | null {
+    const known = costs.get(pointer);
     if (known) return known;
-    const target = definitions?.get(ref);
+    const target = definitions?.get(pointer);
     // Local references may share a definition but cannot form cycles.
-    if (!target || active.has(ref)) return null;
-    active.add(ref);
+    if (!target || active.has(pointer)) return null;
+    active.add(pointer);
     const cost = visit(target, depth);
-    active.delete(ref);
-    if (cost) costs.set(ref, cost);
+    active.delete(pointer);
+    if (cost) costs.set(pointer, cost);
     return cost;
   }
 
@@ -63,7 +63,10 @@ export function anthropicStrictSchemaCost(root: Schema): SchemaCost | null {
       cost.unionParameters = Math.min(COST_CAP, cost.unionParameters + part.unionParameters);
       return true;
     };
-    if (node.$ref !== undefined && !add(definition(node.$ref, depth + 1))) return null;
+    if (node.$ref !== undefined) {
+      const pointer = normalizeLocalSchemaRef(node.$ref);
+      if (!pointer || !add(definition(pointer, depth + 1))) return null;
+    }
     const names = schemaTypeNames(node);
     if (!names) return null;
     if (Array.isArray(node.type) || node.anyOf !== undefined) add({ optionalParameters: 0, unionParameters: 1 });

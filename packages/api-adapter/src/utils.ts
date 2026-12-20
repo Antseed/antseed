@@ -13,9 +13,6 @@ export type StreamingResponseOutcome =
   | 'error'
   | 'cut_off';
 
-/** Whether a streamed `'error'` outcome came from an upstream error event or local adapter translation. */
-export type StreamingResponseErrorSource = 'upstream' | 'adapter';
-
 export interface StreamingResponseAdapter {
   adaptStart(response: SerializedHttpResponse): SerializedHttpResponse;
   adaptChunk(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
@@ -25,8 +22,6 @@ export interface StreamingResponseAdapter {
    * Chat Completions clients still receive their normal closing frames.
    */
   outcome?(): StreamingResponseOutcome | null;
-  /** When `outcome()` is `'error'`, whether the failure came from the upstream stream or local adapter translation. */
-  errorSource?(): StreamingResponseErrorSource | null;
 }
 
 export interface ParsedSseEvent {

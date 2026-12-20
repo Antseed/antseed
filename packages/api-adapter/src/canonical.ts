@@ -26,15 +26,14 @@ import {
   type ReportedUsage,
 } from './utils.js';
 import { declaresShape, isSchemaObject } from './json-schema.js';
-import { normalizeResponsesStrictSchema } from './openai-json-schema.js';
 
 export interface CanonicalFunctionTool {
   name: string;
   description?: string;
   parameters: Record<string, unknown>;
   strict?: boolean;
-  /** Why a strict tool's parameters cannot be enforced: Responses made it strict by default, or its explicitly strict parameters are no schema object. */
-  strictIncompatible?: 'default' | 'unreadable';
+  /** Set when an explicitly strict tool's parameters are not a schema object. */
+  strictIncompatible?: true;
   /** Position in the request's own tools, for field errors after unsupported tools were skipped. */
   sourceIndex: number;
 }
@@ -1158,7 +1157,7 @@ export function normalizeOpenAIResponsesResponseBody(
 
 export function normalizeAnthropicMessagesResponseBody(
   body: Record<string, unknown>,
-  fallbacks: { id: string; model: string; requestedModel?: string | null },
+  fallbacks: { id: string; model: string; requestedModel?: string | null; structuredOutput?: boolean },
 ): CanonicalLlmResponse {
   const id = typeof body.id === 'string' && body.id.length > 0 ? body.id : fallbacks.id;
   const model = typeof body.model === 'string' && body.model.length > 0 ? body.model : fallbacks.model;
@@ -1199,7 +1198,9 @@ export function normalizeAnthropicMessagesResponseBody(
   const usage = extractReportedUsage(body, 'anthropic-messages');
   const stopReason = anthropicStopReasonToCanonical(body.stop_reason);
   const reasoning = thoughts.join('\n');
-  const refused = body.stop_reason === 'refusal' && !output.some((item) => item.type === 'function_call');
+  // Gate moving Messages refusal prose into OpenAI `refusal` on `structuredOutput` so buffered and streamed
+  // unstructured replies handle Messages refusals identically (plain text + `content_filter` on Chat, completed text on Responses).
+  const refused = fallbacks.structuredOutput === true && body.stop_reason === 'refusal' && !output.some((item) => item.type === 'function_call');
   return {
     id,
     model,
@@ -1210,10 +1211,10 @@ export function normalizeAnthropicMessagesResponseBody(
   };
 }
 
-/** Tool-call turns in structured OpenAI replies omit prose preambles so JSON parsers never read them as structured output. */
+/** Tool-call turns in structured OpenAI replies omit `commentary` and untagged preambles while keeping explicit `final_answer` text. */
 export function withoutStructuredToolText(output: CanonicalOutputItem[]): CanonicalOutputItem[] {
   return output.some((item) => item.type === 'function_call')
-    ? output.filter((item) => item.type !== 'text')
+    ? output.filter((item) => item.type !== 'text' || item.phase === 'final_answer')
     : output;
 }
 
@@ -1253,7 +1254,12 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
     .find((item): item is Extract<CanonicalOutputItem, { type: 'text' }> => item.type === 'text' && item.phase !== undefined)?.phase;
   // Neighbors of one kind are joined, as Chat joins them, so text that resumes after a refusal keeps its place.
   const parts = responsesContentParts(response.output);
-  const ending = openAIResponsesEnding(response.stopReason, parts.some((part) => part.type === 'refusal'));
+  const hasRefusal = parts.some((part) => part.type === 'refusal');
+  const hasText = parts.some((part) => part.type === 'text' && part.text.trim().length > 0);
+  const ending = openAIResponsesEnding(
+    response.stopReason === 'refusal' && hasText && !hasRefusal ? 'stop' : response.stopReason,
+    hasRefusal,
+  );
   // The item the answer was writing when it ended.
   const last = response.output.at(-1);
 
@@ -1830,23 +1836,15 @@ function normalizeFunctionToolFields(
   raw: Record<string, unknown>,
   parameters: unknown,
   sourceIndex: number,
-  strictByDefault = false,
 ): CanonicalFunctionTool {
   const schema = isSchemaObject(parameters) ? parameters : null;
   const entry: CanonicalFunctionTool = { name, parameters: schema ?? { type: 'object', properties: {} }, sourceIndex };
   if (typeof raw.description === 'string' && raw.description.length > 0) entry.description = raw.description;
   if (typeof raw.strict === 'boolean') entry.strict = raw.strict;
-  const absent = parameters === undefined || parameters === null;
-  // Parameters that are no schema object are refused for a strict tool, not replaced by the empty schema of a tool without any.
-  const readable = absent || schema !== null;
-  if (entry.strict === undefined && strictByDefault) {
-    // Responses defaults `strict` to on and makes the schema strict itself; it never falls back to best effort.
-    const strictSchema = readable ? normalizeResponsesStrictSchema(entry.parameters) : null;
-    entry.strict = true;
-    if (strictSchema) entry.parameters = strictSchema;
-    else entry.strictIncompatible = 'default';
-  } else if (entry.strict === true) {
-    if (!readable) entry.strictIncompatible = 'unreadable';
+  if (entry.strict === true) {
+    const absent = parameters === undefined || parameters === null;
+    // Parameters that are no schema object are refused for a strict tool, not replaced by the empty schema of a tool without any.
+    if (!absent && schema === null) entry.strictIncompatible = true;
     // A strict tool without parameters takes no arguments, in the closed schema strict mode requires.
     else if (absent) entry.parameters = { type: 'object', properties: {}, additionalProperties: false, required: [] };
   }
@@ -1901,7 +1899,8 @@ function normalizeResponsesTools(tools: unknown[]): CanonicalFunctionTool[] | un
     if (!raw || typeof raw !== 'object') continue;
     const tool = raw as Record<string, unknown>;
     if (tool.type !== 'function' || typeof tool.name !== 'string' || tool.name.length === 0) continue;
-    out.push(normalizeFunctionToolFields(tool.name, tool, tool.parameters, sourceIndex, true));
+    // Keep omitted `strict` unspecified so only explicit `strict: true` enforces strict mode cross-protocol, avoiding spurious 502s on common non-strict Responses schemas.
+    out.push(normalizeFunctionToolFields(tool.name, tool, tool.parameters, sourceIndex));
   }
   return out.length > 0 ? out : undefined;
 }
@@ -1914,7 +1913,7 @@ function renderCanonicalToolsToAnthropic(
     name: tool.name,
     ...(tool.description ? { description: tool.description } : {}),
     input_schema: messagesToolSchema(tool.parameters),
-    ...(tool.strict !== undefined ? { strict: tool.strict } : {}),
+    ...(tool.strict === true ? { strict: true } : {}),
   }));
 }
 
@@ -1926,7 +1925,7 @@ function renderCanonicalToolsToOpenAIChat(tools: CanonicalFunctionTool[] | undef
       name: tool.name,
       ...(tool.description ? { description: tool.description } : {}),
       parameters: tool.parameters,
-      ...(tool.strict !== undefined ? { strict: tool.strict } : {}),
+      ...(tool.strict === true ? { strict: true } : {}),
     },
   }));
 }

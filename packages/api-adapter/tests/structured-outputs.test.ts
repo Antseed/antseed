@@ -8,10 +8,8 @@ import {
 } from '../src/canonical.js';
 import {
   assessSchemaCompatibility,
-  createSchemaCompatibilityChecker,
   createStreamingAdapter,
   renderRequestBodyAsOpenAIChat,
-  selectTargetProtocolForRequest,
   transformRequest,
   transformResponseWithOutcome,
   type SchemaProblem,
@@ -35,7 +33,10 @@ const chat = { response_format: { type: 'json_schema', json_schema: fields } };
 const responses = { text: { format: { type: 'json_schema', ...fields } } };
 const messages = { output_config: { format: { type: 'json_schema', schema } } };
 const tool = { name: 'lookup', parameters: schema };
-const chatTool = (parameters: object, strict?: boolean) => ({ type: 'function', function: { name: 'lookup', parameters, strict } });
+const chatTool = (parameters: object, strict?: boolean) => ({
+  type: 'function',
+  function: { name: 'lookup', parameters, ...(strict === undefined ? {} : { strict }) },
+});
 
 function translate(from: LlmProtocol, to: LlmProtocol, body: Record<string, unknown>) {
   const result = transformRequest({
@@ -71,10 +72,30 @@ describe('structured output requests', () => {
     refused(CHAT, MESSAGES, { response_format: format }, 'response_format');
   });
 
-  it('keeps explicit false, refuses malformed strict formats and never drops unsupported constraints', () => {
+  it('keeps explicit false, refuses malformed json_schema formats regardless of strict and never drops unsupported constraints', () => {
     const format = { ...responses.text.format, strict: false };
     expect(translate(RESPONSES, CHAT, { text: { format } }).response_format.json_schema.strict).toBe(false);
-    refused(CHAT, RESPONSES, { response_format: { type: 'json_schema', json_schema: { strict: true } } }, 'response_format');
+    // Missing or invalid schema on any explicit OpenAI json_schema format is refused regardless of strict,
+    // while native passthrough stays untouched.
+    const malformedChat = [
+      { response_format: { type: 'json_schema' } },
+      { response_format: { type: 'json_schema', json_schema: { name: 'r' } } },
+      { response_format: { type: 'json_schema', json_schema: { name: 'r', strict: false, schema: [] } } },
+      { response_format: { type: 'json_schema', json_schema: { strict: true } } },
+    ];
+    for (const body of malformedChat) {
+      for (const to of [RESPONSES, MESSAGES] as const) refused(CHAT, to, body, 'response_format');
+      expect(translate(CHAT, CHAT, body)).toEqual(body);
+    }
+    const malformedResponses = [
+      { text: { format: { type: 'json_schema', name: 'r' } } },
+      { text: { format: { type: 'json_schema', name: 'r', strict: false, schema: 'object' } } },
+      { text: { format: { type: 'json_schema', name: 'r', strict: true } } },
+    ];
+    for (const body of malformedResponses) {
+      for (const to of [CHAT, MESSAGES] as const) refused(RESPONSES, to, body, 'text.format');
+      expect(translate(RESPONSES, RESPONSES, body)).toEqual(body);
+    }
     for (const name of [{ $ref: '#/$defs/name' }, { $ref: '#/$defs/missing' }, { type: 'number', minimum: 0 }]) {
       const constrained = { ...format, schema: { ...schema, $defs: { name } } };
       refused(RESPONSES, MESSAGES, { text: { format: constrained } }, 'text.format');
@@ -110,12 +131,16 @@ describe('structured output requests', () => {
 });
 
 describe('function strictness', () => {
-  it('preserves defaults and explicit overrides across APIs', () => {
+  it('preserves explicit strict: true and avoids upgrading omitted Responses strict across APIs', () => {
     const tools = [chatTool(schema), chatTool(schema, true), chatTool(schema, false)];
     expect(translate(CHAT, RESPONSES, { tools }).tools).toEqual([false, true, false].map(strict => ({ type: 'function', ...tool, strict })));
-    const functions = [{ type: 'function', ...tool }, { type: 'function', ...tool, strict: false }];
-    expect(translate(RESPONSES, CHAT, { tools: functions }).tools).toEqual([chatTool(schema, true), chatTool(schema, false)]);
-    expect(translate(RESPONSES, MESSAGES, { tools: functions }).tools).toEqual([true, false].map(strict => ({ name: 'lookup', input_schema: schema, strict })));
+    const functions = [{ type: 'function', ...tool }, { type: 'function', ...tool, strict: true }, { type: 'function', ...tool, strict: false }];
+    expect(translate(RESPONSES, CHAT, { tools: functions }).tools).toEqual([chatTool(schema), chatTool(schema, true), chatTool(schema)]);
+    expect(translate(RESPONSES, MESSAGES, { tools: functions }).tools).toEqual([
+      { name: 'lookup', input_schema: schema },
+      { name: 'lookup', input_schema: schema, strict: true },
+      { name: 'lookup', input_schema: schema },
+    ]);
     const plain = { name: 'lookup', input_schema: schema };
     expect(translate(MESSAGES, RESPONSES, { tools: [plain] }).tools[0].strict).toBe(false);
     const single = { tool_choice: { type: 'auto', disable_parallel_tool_use: true } };
@@ -124,23 +149,12 @@ describe('function strictness', () => {
 
   it('uses the source tool index for field errors', () => {
     const parameters = { ...schema, $defs: { name: { type: 'string', pattern: '^A' } } };
-    const implicit = { type: 'function', name: 'lookup', parameters };
-    refused(RESPONSES, MESSAGES, { tools: [{ type: 'web_search' }, implicit] }, 'tools[1].parameters');
+    const strictResponses = { type: 'function', name: 'lookup', parameters, strict: true };
+    refused(RESPONSES, MESSAGES, { tools: [{ type: 'web_search' }, strictResponses] }, 'tools[1].parameters');
     const nonObject = { type: 'array', items: { type: 'string' } };
     refused(CHAT, MESSAGES, { tools: [chatTool(nonObject, true)] }, 'tools[0].function.parameters');
     const composed = { ...schema, $defs: { name: { allOf: [{ type: 'string' }] } } };
     refused(MESSAGES, CHAT, { tools: [{ name: 'lookup', input_schema: composed, strict: true }] }, 'tools[0].input_schema');
-  });
-
-  it('retains implicit strictness through arrays and nested anyOf without counting each keyword as an object', () => {
-    let nested: object = { type: 'string' };
-    for (let i = 0; i < 4; i++) {
-      nested = { type: 'object', additionalProperties: false, required: ['list'], properties: {
-        list: { type: 'array', items: { anyOf: [nested, { type: 'null' }] } },
-      } };
-    }
-    const body = { tools: [{ type: 'function', name: 'lookup', parameters: nested }] };
-    expect(translate(RESPONSES, CHAT, body).tools[0].function.strict).toBe(true);
   });
 
   it('refuses incompatible strict tools without rewriting non-strict schemas or native requests', () => {
@@ -150,7 +164,7 @@ describe('function strictness', () => {
     expect(assessSchemaCompatibility(body, CHAT, CHAT)).toBeNull();
     expect(translate(CHAT, CHAT, body)).toEqual(body);
     expect(translate(CHAT, MESSAGES, { tools: [chatTool(constrained, false)] }).tools[0])
-      .toMatchObject({ input_schema: constrained, strict: false });
+      .toEqual({ name: 'lookup', input_schema: constrained });
     const optional = { ...schema, required: [] };
     refused(MESSAGES, RESPONSES, { tools: [{ name: 'lookup', input_schema: optional, strict: true }] }, 'tools[0].input_schema');
   });
@@ -179,7 +193,7 @@ describe('Messages schema limits', () => {
     const tools = Array.from({ length: 20 }, (_, i) => ({ type: 'function', name: `tool_${i}`, parameters: schema, strict: true }));
     const plain = { type: 'function', name: 'plain', parameters: {}, strict: false };
     expect(translate(RESPONSES, MESSAGES, { tools: [...tools, plain] }).tools[20])
-      .toMatchObject({ input_schema: { type: 'object' }, strict: false });
+      .toEqual({ name: 'plain', input_schema: { type: 'object' } });
     refused(RESPONSES, MESSAGES, { tools: [...tools, { ...plain, parameters: schema, strict: true }] }, 'tools[20].parameters');
   });
 });
@@ -208,17 +222,16 @@ describe('Messages output formats', () => {
     }
   });
 
-  it('checks a falsy malformed output format for routing as translation does', () => {
+  it('refuses a falsy malformed Messages output format on translation while passing absent or native fields', () => {
     for (const to of [CHAT, RESPONSES] as const) {
       for (const format of [false, 0, '']) refused(MESSAGES, to, { output_format: format }, 'output_format');
       refused(MESSAGES, to, { output_config: { format: false } }, 'output_config.format');
+      for (const body of [{ output_format: null }, { output_format: undefined }, { tools: [] }, { output_config: { format: null } }]) {
+        expect(assessSchemaCompatibility(body, MESSAGES, to)).toBeNull();
+      }
     }
-    // Absent fields and an empty tool list leave nothing to check; native requests are the upstream's.
-    for (const body of [{ output_format: null }, { output_format: undefined }, { tools: [] }, { output_config: { format: null } }]) {
-      expect(createSchemaCompatibilityChecker(body, MESSAGES)).toBeNull();
-    }
-    for (const body of [{ tools: [] }, { response_format: null }]) expect(createSchemaCompatibilityChecker(body, CHAT)).toBeNull();
-    expect(createSchemaCompatibilityChecker({ output_format: false }, MESSAGES)?.(MESSAGES)).toBeNull();
+    for (const body of [{ tools: [] }, { response_format: null }]) expect(assessSchemaCompatibility(body, CHAT, MESSAGES)).toBeNull();
+    expect(assessSchemaCompatibility({ output_format: false }, MESSAGES, MESSAGES)).toBeNull();
   });
 
   it('passes Messages and Responses formats through natively without checking them', () => {
@@ -254,9 +267,10 @@ describe('object roots and untyped nodes', () => {
       expect(isOpenAIStrictSchema(rejected as Record<string, unknown>)).toBe(false);
     }
     expect(anthropicStrictSchemaCost(untyped)).toBeNull();
-    // Responses would enforce a function without `strict`, which strict mode cannot do here.
-    const body = { tools: [{ type: 'function', name: 'lookup', parameters: untyped }] };
-    refused(RESPONSES, CHAT, body, 'tools[0].parameters');
+    // An explicitly strict Responses tool with an untyped property is refused toward Messages,
+    // while omitting `strict` leaves it unspecified for translation.
+    refused(RESPONSES, MESSAGES, { tools: [{ type: 'function', name: 'lookup', parameters: untyped, strict: true }] }, 'tools[0].parameters');
+    expect(translate(RESPONSES, CHAT, { tools: [{ type: 'function', name: 'lookup', parameters: untyped }] }).tools).toEqual([chatTool(untyped)]);
   });
 
   it('refuses non-object tool schemas for Messages instead of injecting an object type', () => {
@@ -322,6 +336,18 @@ describe('OpenAI strict schemas', () => {
     const node = object({ next: { anyOf: [{ $ref: '#/$defs/node' }, { type: 'null' }] } });
     expect(isOpenAIStrictSchema({ ...object({ head: { $ref: '#/$defs/node' } }), $defs: { node } })).toBe(true);
     expect(isOpenAIStrictSchema({ ...nest(5, { $ref: '#/$defs/deep' }), $defs: { deep: nest(5, { type: 'string' }) } })).toBe(true);
+    // RFC 6901 URI-fragment percent-encoding resolves local refs without rewriting outgoing schemas,
+    // while malformed percent escapes are rejected cleanly without throwing.
+    const encodedRef = { ...object({ a: { $ref: '#/$defs/a%20b' } }), $defs: { 'a b': { type: 'string' } } };
+    expect(isOpenAIStrictSchema(encodedRef)).toBe(true);
+    expect(anthropicStrictSchemaCost(encodedRef)).toEqual({ optionalParameters: 0, unionParameters: 0 });
+    expect(translate(MESSAGES, CHAT, messagesFormat(encodedRef)).response_format.json_schema.schema).toEqual(encodedRef);
+    expect(translate(CHAT, MESSAGES, chatFormat(encodedRef)).output_config.format.schema).toEqual(encodedRef);
+    const badPercent = { ...object({ a: { $ref: '#/$defs/a%ZZ' } }), $defs: { 'a%ZZ': { type: 'string' } } };
+    expect(isOpenAIStrictSchema(badPercent)).toBe(false);
+    expect(anthropicStrictSchemaCost(badPercent)).toBeNull();
+    refused(MESSAGES, CHAT, messagesFormat(badPercent), 'output_config.format');
+    refused(CHAT, MESSAGES, chatFormat(badPercent), 'response_format');
   });
 
   it('rejects invalid required lists, references, arrays and open objects', () => {
@@ -423,55 +449,36 @@ describe('OpenAI strict schemas', () => {
   });
 });
 
-describe('Responses default strictness', () => {
+describe('Responses tool strictness', () => {
   const loose = {
     type: 'object', required: ['city'],
     properties: { city: { type: 'string' }, note: { type: 'object', properties: { text: { type: 'string' } } } },
   };
-  const strictLoose = {
-    ...loose, additionalProperties: false, required: ['city', 'note'],
-    properties: { ...loose.properties, note: { ...loose.properties.note, additionalProperties: false, required: ['text'] } },
-  };
   const fn = (parameters: object, strict?: boolean) => ({ type: 'function', name: 'lookup', parameters, ...(strict === undefined ? {} : { strict }) });
 
-  it('sends a tool without strict as strict to Chat and Messages, as Responses would enforce it', () => {
-    expect(translate(RESPONSES, CHAT, { tools: [fn(loose)] }).tools).toEqual([chatTool(strictLoose, true)]);
-    expect(translate(RESPONSES, MESSAGES, { tools: [fn(loose)] }).tools).toEqual([{ name: 'lookup', input_schema: strictLoose, strict: true }]);
-  });
-
-  it('checks the strict schema against Messages limits', () => {
-    const constrained = { ...loose, properties: { ...loose.properties, city: { type: 'string', pattern: '^A' } } };
-    expect(translate(RESPONSES, CHAT, { tools: [fn(constrained)] }).tools[0].function)
-      .toMatchObject({ strict: true, parameters: { additionalProperties: false, required: ['city', 'note'] } });
-    refused(RESPONSES, MESSAGES, { tools: [fn(constrained)] }, 'tools[0].parameters');
-
-    const lengthBound = { type: 'object', required: ['city'], properties: { city: { type: 'string', minLength: 1, maxLength: 50 } } };
-    expect(isOpenAIStrictSchema({ ...lengthBound, additionalProperties: false })).toBe(true);
-    expect(translate(RESPONSES, CHAT, { tools: [fn(lengthBound)] }).tools).toEqual([
-      chatTool({ ...lengthBound, additionalProperties: false }, true),
-    ]);
-    refused(RESPONSES, MESSAGES, { tools: [fn(lengthBound)] }, 'tools[0].parameters');
-  });
-
-  it('refuses a tool without strict that strict mode cannot enforce instead of sending it best effort', () => {
-    for (const parameters of [object({ x: {} }), { ...loose, additionalProperties: true },
-      object({ x: { type: 'string', default: 'x' } }), { ...loose, required: ['ghost'] }, { ...object({ a: { type: 'string' } }), required: ['a', 'a'] }]) {
-      for (const to of [CHAT, MESSAGES] as const) refused(RESPONSES, to, { tools: [{ type: 'web_search' }, fn(parameters)] }, 'tools[1].parameters');
-      expect(translate(RESPONSES, RESPONSES, { tools: [fn(parameters)] })).toEqual({ tools: [fn(parameters)] });
-      expect(translate(RESPONSES, CHAT, { tools: [fn(parameters, false)] }).tools).toEqual([chatTool(parameters, false)]);
-      expect(translate(RESPONSES, MESSAGES, { tools: [fn(parameters, false)] }).tools[0]).toMatchObject({ input_schema: parameters, strict: false });
+  it('keeps omitted strict unspecified on Chat and Messages without rewriting parameters', () => {
+    expect(translate(RESPONSES, CHAT, { tools: [fn(loose)] }).tools).toEqual([chatTool(loose)]);
+    expect(translate(RESPONSES, MESSAGES, { tools: [fn(loose)] }).tools).toEqual([{ name: 'lookup', input_schema: loose }]);
+    for (const parameters of [object({ x: {} }), { ...loose, additionalProperties: true }, object({ x: { type: 'string', default: 'x' } })]) {
+      expect(translate(RESPONSES, CHAT, { tools: [fn(parameters)] }).tools).toEqual([chatTool(parameters)]);
+      expect(translate(RESPONSES, MESSAGES, { tools: [fn(parameters)] }).tools).toEqual([{ name: 'lookup', input_schema: parameters }]);
     }
+  });
+
+  it('enforces explicit strict: true against Messages limits while preserving OpenAI string length bounds', () => {
+    const strictConstrained = { type: 'object', additionalProperties: false, required: ['city'], properties: { city: { type: 'string', pattern: '^A' } } };
+    expect(translate(RESPONSES, CHAT, { tools: [fn(strictConstrained, true)] }).tools).toEqual([chatTool(strictConstrained, true)]);
+    refused(RESPONSES, MESSAGES, { tools: [fn(strictConstrained, true)] }, 'tools[0].parameters');
+
+    const lengthBound = { type: 'object', additionalProperties: false, required: ['city'], properties: { city: { type: 'string', minLength: 1, maxLength: 50 } } };
+    expect(isOpenAIStrictSchema(lengthBound)).toBe(true);
+    expect(translate(RESPONSES, CHAT, { tools: [fn(lengthBound, true)] }).tools).toEqual([chatTool(lengthBound, true)]);
+    refused(RESPONSES, MESSAGES, { tools: [fn(lengthBound, true)] }, 'tools[0].parameters');
   });
 });
 
-describe('malformed Responses tool parameters', () => {
+describe('malformed strict tool parameters', () => {
   const fn = (parameters?: unknown) => ({ type: 'function', name: 'lookup', ...(parameters === undefined ? {} : { parameters }) });
-
-  it('refuses parameters that are no schema object when strict is omitted, instead of sending an empty strict tool', () => {
-    for (const parameters of [[], 'invalid']) {
-      for (const to of [CHAT, MESSAGES] as const) refused(RESPONSES, to, { tools: [fn(parameters)] }, 'tools[0].parameters');
-    }
-  });
 
   it('refuses explicitly strict parameters that are no schema object, keeping native requests and empty tools', () => {
     const responsesTool = (parameters: unknown) => ({ ...fn(parameters), strict: true });
@@ -488,14 +495,8 @@ describe('malformed Responses tool parameters', () => {
     for (const parameters of [undefined, null]) {
       expect(translate(CHAT, RESPONSES, { tools: [strictChatTool(parameters)] }).tools).toEqual([{ type: 'function', name: 'lookup', parameters: empty, strict: true }]);
       expect(translate(CHAT, MESSAGES, { tools: [strictChatTool(parameters)] }).tools).toEqual([{ name: 'lookup', input_schema: empty, strict: true }]);
-    }
-  });
-
-  it('keeps a tool with no parameters as an empty strict tool', () => {
-    const empty = { type: 'object', properties: {}, additionalProperties: false, required: [] };
-    for (const parameters of [undefined, null]) {
-      expect(translate(RESPONSES, CHAT, { tools: [fn(parameters)] }).tools).toEqual([chatTool(empty, true)]);
-      expect(translate(RESPONSES, MESSAGES, { tools: [fn(parameters)] }).tools).toEqual([{ name: 'lookup', input_schema: empty, strict: true }]);
+      expect(translate(RESPONSES, CHAT, { tools: [responsesTool(parameters)] }).tools).toEqual([chatTool(empty, true)]);
+      expect(translate(RESPONSES, MESSAGES, { tools: [responsesTool(parameters)] }).tools).toEqual([{ name: 'lookup', input_schema: empty, strict: true }]);
     }
   });
 });
@@ -551,16 +552,6 @@ describe('parallel tool calls', () => {
       // A schema no setting can carry is named ahead of the parallel calls the client could turn off.
       refused(MESSAGES, to, { tools: [strict, { ...strict, input_schema: { ...schema, required: [] } }] }, 'tools[1].input_schema');
     }
-  });
-});
-
-describe('selectTargetProtocolForRequest', () => {
-  it('bypasses canTranslateTo for native matches and skips rejected fallbacks', () => {
-    expect(selectTargetProtocolForRequest(CHAT, [CHAT, MESSAGES], () => false))
-      .toEqual({ targetProtocol: CHAT, requiresTransform: false });
-    expect(selectTargetProtocolForRequest(CHAT, [RESPONSES, MESSAGES], (target) => target !== RESPONSES))
-      .toEqual({ targetProtocol: MESSAGES, requiresTransform: true });
-    expect(selectTargetProtocolForRequest(CHAT, [RESPONSES, MESSAGES], () => false)).toBeNull();
   });
 });
 
@@ -626,11 +617,11 @@ describe('refusals', () => {
   const refusalMessage = { type: 'message', role: 'assistant', content: [{ type: 'refusal', refusal: REFUSAL }] };
 
   it('keeps a refusal out of Chat content, buffered and streamed', () => {
-    for (const [from, body] of [[RESPONSES, responsesBody], [MESSAGES, messagesBody]] as const) {
-      const buffered = answer(from, CHAT, body);
+    for (const [from, body, structuredOutput] of [[RESPONSES, responsesBody, undefined], [MESSAGES, messagesBody, true]] as const) {
+      const buffered = answer(from, CHAT, body, false, structuredOutput);
       expect(buffered.json.choices[0]).toMatchObject({ message: { content: null, refusal: REFUSAL }, finish_reason: 'stop' });
       expect(buffered.noAnswer).toBe(false);
-      const chunks = answer(from, CHAT, body, true).events;
+      const chunks = answer(from, CHAT, body, true, structuredOutput).events;
       expect(chunks[0].choices[0].delta).toEqual({ role: 'assistant', content: '' });
       expect([chatContent(chunks), chatRefusal(chunks), finishReasons(chunks)]).toEqual(['', REFUSAL, ['stop']]);
     }
@@ -642,10 +633,15 @@ describe('refusals', () => {
     }
   });
 
-  it('completes a Messages refusal streamed as plain text for Responses, as buffered, and ends it with content_filter on Chat', () => {
+  it('keeps unstructured Messages refusals consistent across buffered and streamed Chat and Responses', () => {
     const messagesStream = messagesFrames([REFUSAL], 'refusal').join('');
     const chat = stream(MESSAGES, CHAT, messagesStream).events;
     expect([chatContent(chat), chatRefusal(chat), finishReasons(chat)]).toEqual([REFUSAL, '', ['content_filter']]);
+    expect(answer(MESSAGES, CHAT, messagesBody).json.choices[0]).toMatchObject({
+      message: { content: REFUSAL },
+      finish_reason: 'content_filter',
+    });
+    expect(answer(MESSAGES, CHAT, messagesBody).json.choices[0].message.refusal).toBeUndefined();
     const responses = stream(MESSAGES, RESPONSES, messagesStream);
     const completed = { status: 'completed', output_text: REFUSAL };
     expect(responses.events.at(-1)).toMatchObject({ type: 'response.completed', response: completed });
@@ -653,7 +649,11 @@ describe('refusals', () => {
     expect(responses.events.find((event) => event.type === 'response.output_item.done')?.item)
       .toMatchObject({ type: 'message', status: 'completed', content: [{ type: 'output_text', text: REFUSAL }] });
     expect(responses.outcome).toBe('completed');
-    expect(answer(MESSAGES, RESPONSES, messagesBody).json).toMatchObject({ status: 'completed', output: [refusalMessage] });
+    expect(answer(MESSAGES, RESPONSES, messagesBody).json).toMatchObject({
+      status: 'completed',
+      output: [{ type: 'message', status: 'completed', content: [{ type: 'output_text', text: REFUSAL }] }],
+      output_text: REFUSAL,
+    });
   });
 
   it('ends a Messages refusal with no text with content_filter on Chat and Responses', () => {
@@ -1183,19 +1183,44 @@ describe('refusals', () => {
     expect([lateBlockStarts, messagesText(messagesLateCommentary.all), lateToolJson, stopReason(messagesLateCommentary.all), messagesLateCommentary.outcome])
       .toEqual([['tool_use'], '', '{}', 'tool_use', 'completed']);
 
-    // If text already streamed live as `final_answer` before a tool call on structured Chat, fail closed with an adapter error.
-    const liveFinalThenTool = [
+    // Explicit `final_answer` JSON alongside a tool call stays intact on structured Chat in both orders
+    // (buffered, buffered-to-SSE, and streamed — including late `final_answer` tagging), while retroactive
+    // `commentary` on already-streamed live text still fails closed.
+    for (const pair of [[finalJson, call], [call, finalJson]] as const) {
+      expect(answer(RESPONSES, CHAT, body([...pair], json), false, true).json.choices[0].message)
+        .toMatchObject({ content: json, tool_calls: [{ function: { name: 'lookup', arguments: '{}' } }] });
+      const replayed = answer(RESPONSES, CHAT, body([...pair], json), true, true).events;
+      expect([chatContent(replayed), finishReasons(replayed)]).toEqual([json, ['tool_calls']]);
+    }
+    const callAdded = (outputIndex: number) => responsesEvent({
+      type: 'response.output_item.added', output_index: outputIndex, item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '' },
+    });
+    const callArgs = (outputIndex: number) => responsesEvent({
+      type: 'response.function_call_arguments.delta', output_index: outputIndex, item_id: 'fc_1', call_id: 'call_1', delta: '{}',
+    });
+    const finalWithToolStreams: string[][] = [
+      [itemAdded(0, 'msg_2', 'final_answer'), textDelta(0, 'msg_2', json), itemDone(0, finalJson),
+        callAdded(1), callArgs(1), itemDone(1, call), completed([finalJson, call], json)],
+      [callAdded(0), callArgs(0), itemDone(0, call),
+        itemAdded(1, 'msg_2', 'final_answer'), textDelta(1, 'msg_2', json), itemDone(1, finalJson), completed([call, finalJson], json)],
+      [itemAdded(0, 'msg_2'), textDelta(0, 'msg_2', json), callAdded(1), callArgs(1), completed([finalJson, call], json)],
+      [callAdded(0), callArgs(0), itemAdded(1, 'msg_2'), textDelta(1, 'msg_2', json), completed([call, finalJson], json)],
+    ];
+    for (const frames of finalWithToolStreams) {
+      const streamed = streamChunked(CHAT, frames, true);
+      expect([chatContent(streamed.all), finishReasons(streamed.all), streamed.outcome]).toEqual([json, ['tool_calls'], 'completed']);
+      expect(streamed.all.some((chunk) => chunk.choices?.[0]?.delta?.tool_calls?.[0]?.function?.name === 'lookup')).toBe(true);
+    }
+    const retroactiveCommentary = [
       itemAdded(0, 'msg_1', 'final_answer'),
       textDelta(0, 'msg_1', 'Checking.'),
-      responsesEvent({ type: 'response.output_item.added', output_index: 1, item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '' } }),
-      responsesEvent({ type: 'response.function_call_arguments.delta', output_index: 1, item_id: 'fc_1', call_id: 'call_1', delta: '{}' }),
-      completed([msg('msg_1', 'final_answer', [outText('Checking.')]), call]),
+      completed([commentary], 'Checking.'),
     ];
     const leakedAdapter = createStreamingAdapter({ from: RESPONSES, to: CHAT, structuredOutput: true });
-    const leakedOut = liveFinalThenTool.flatMap((frame, index) => leakedAdapter?.adaptChunk({
-      requestId: 'r', data: encoder.encode(frame), done: index === liveFinalThenTool.length - 1,
+    const leakedOut = retroactiveCommentary.flatMap((frame, index) => leakedAdapter?.adaptChunk({
+      requestId: 'r', data: encoder.encode(frame), done: index === retroactiveCommentary.length - 1,
     }) ?? []).map((chunk) => decoder.decode(chunk.data)).join('');
-    expect([leakedAdapter?.outcome?.(), leakedAdapter?.errorSource?.()]).toEqual(['error', 'adapter']);
+    expect(leakedAdapter?.outcome?.()).toBe('error');
     expect(finishReasons(events(leakedOut))).toEqual([]);
     expect(leakedOut.includes('data: [DONE]')).toBe(false);
 
@@ -1231,7 +1256,7 @@ describe('refusals', () => {
     expect([chatContent(liveRefusal.all), chatRefusal(liveRefusal.all), liveRefusal.outcome]).toEqual(['', REFUSAL, 'completed']);
   });
 
-  it('ends a structured Responses stream with an adapter error when a terminal refusal replaces streamed JSON', () => {
+  it('ends a structured Responses stream with an error when a terminal refusal replaces streamed JSON', () => {
     const refusalOnly = [{ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'refusal', refusal: REFUSAL }] }];
     for (const phase of ['final_answer', undefined] as const) {
       const sse = [
@@ -1244,7 +1269,7 @@ describe('refusals', () => {
         const out = (adapter?.adaptChunk({ requestId: 'r', data: encoder.encode(sse), done: true }) ?? [])
           .map((chunk) => decoder.decode(chunk.data)).join('');
         const parsed = events(out);
-        expect([adapter?.outcome?.(), adapter?.errorSource?.()]).toEqual(['error', 'adapter']);
+        expect(adapter?.outcome?.()).toBe('error');
         if (to === CHAT) {
           expect(finishReasons(parsed)).toEqual([]);
           expect(out.includes('data: [DONE]')).toBe(false);
@@ -1255,19 +1280,14 @@ describe('refusals', () => {
         }
       }
     }
-    // Upstream failure events still report errorSource === 'upstream'.
-    const upstreamFail = responsesEvent({ type: 'response.failed', response: { id: 'resp_1', status: 'failed', error: { code: 'server_error', message: 'boom' } } });
-    const upstreamAdapter = createStreamingAdapter({ from: RESPONSES, to: CHAT, structuredOutput: true });
-    upstreamAdapter?.adaptChunk({ requestId: 'r', data: encoder.encode(upstreamFail), done: true });
-    expect([upstreamAdapter?.outcome?.(), upstreamAdapter?.errorSource?.()]).toEqual(['error', 'upstream']);
   });
 
   it('keeps a refusal out of Responses output_text, buffered and streamed', () => {
-    for (const [from, body] of [[CHAT, chatBody], [MESSAGES, messagesBody]] as const) {
-      const buffered = answer(from, RESPONSES, body);
+    for (const [from, body, structuredOutput] of [[CHAT, chatBody, undefined], [MESSAGES, messagesBody, true]] as const) {
+      const buffered = answer(from, RESPONSES, body, false, structuredOutput);
       expect(buffered.json).toMatchObject({ status: 'completed', output: [refusalMessage], output_text: '' });
       expect(buffered.noAnswer).toBe(false);
-      const replayed = answer(from, RESPONSES, body, true).events;
+      const replayed = answer(from, RESPONSES, body, true, structuredOutput).events;
       expect(replayed.find((event) => event.type === 'response.refusal.done')).toMatchObject({ refusal: REFUSAL });
       expect(replayed.at(-1)).toMatchObject({ type: 'response.completed', response: { output: [refusalMessage], output_text: '' } });
     }

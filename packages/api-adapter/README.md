@@ -172,7 +172,7 @@ receive their normal closing frames).
 ```ts
 detectRequestServiceApiProtocol(request): ServiceApiProtocol | null
 inferProviderDefaultServiceApiProtocols(providerName): ServiceApiProtocol[]
-selectTargetProtocolForRequest(requestProtocol, supportedProtocols, canTranslateTo?): TargetProtocolSelection | null
+selectTargetProtocolForRequest(requestProtocol, supportedProtocols): TargetProtocolSelection | null
 ```
 
 `inferProviderDefaultServiceApiProtocols` maps well-known provider names (`'anthropic'`, `'claude-code'`, `'claude-oauth'`, `'openai'`, `'local-llm'`) to their default protocols.
@@ -183,13 +183,13 @@ selectTargetProtocolForRequest(requestProtocol, supportedProtocols, canTranslate
 transformRequest(request, { from, to, streamRequested, chatCacheControl }): ServiceApiRequestTransformResult | null
 ```
 
-`from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`, and so does a request whose schema constraints (a JSON output format or strict tools) the target protocol cannot enforce.
+`from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`, and so does a cross-protocol request whose schema constraints (an explicit JSON output format or explicitly `strict: true` tools) the target protocol cannot enforce. In the buyer proxy, a declined translation currently surfaces as HTTP 502 without failover until routing pre-filtering lands in a follow-up; omitted `strict` on Responses tools stays unspecified so common non-strict schemas translate without error.
 
 ```ts
-assessSchemaCompatibility(body, from, to): { param, message } | null
+assessSchemaCompatibility(body: Record<string, unknown>, from, to): SchemaProblem | null
 ```
 
-Tells the two apart, and lets a router skip such a target before it translates: it names the request field the target cannot enforce and why, or returns `null` when it reports no schema problem. `null` is also the answer for a same-protocol request, which is never checked, and for a protocol pair the adapter cannot translate, so choose a supported pair first. `createSchemaCompatibilityChecker(body, from)` returns the same check as a function of `to`, for a router that tries several targets: it reads the request at most once, and returns `null` itself when the request has no schema fields to check.
+Exported (along with `SchemaProblem`) for routing callers to check schema compatibility before selecting a translation target. Takes a decoded JSON request body (`Record<string, unknown>`) and reports whether translating from `from` to `to` would be declined because of a schema constraint: it returns `{ param, message }` naming the request field the target cannot enforce and why, or `null` when no schema problem is reported. `null` covers both compatible schemas and pairs that are not checked here (same-protocol requests, which the upstream validates, and protocol pairs the adapter cannot translate).
 
 `chatCacheControl` is off by default. When set to `true` for an `openai-chat-completions` target, it keeps the Anthropic-style `cache_control: { type: 'ephemeral' }` breakpoints the client declared (including request-level `cache_control` and validated `ttl` of `'5m'` or `'1h'`; any other `ttl` value is omitted) on the exact system blocks, message content parts, tool results, and tool definitions without synthesizing new ones. A marked tool call with no text beside it is not carried (Chat Completions has no place for it). Strict OpenAI-compatible upstreams may reject `cache_control` or content-part arrays on text-only `system`, `assistant`, or `tool` messages, and the adapter does not retry without them.
 
@@ -201,7 +201,7 @@ Tells the two apart, and lets a router skip such a target before it translates: 
 
 When the client sends the item or the `thinking` block back in a request for that same model, ignoring case and a provider prefix, its text goes to the model as `reasoning_content`; for any other model it is dropped. `withoutAdapterReasoningItems(request)` removes these items from a Responses request bound for a Responses seller, and `withoutAdapterThinkingBlocks(request)` removes these `thinking` blocks from a Messages request bound for a Messages seller. Neither changes anything else.
 
-It also carries `structuredOutput`: the client asked for JSON output. Pass it to `transformResponse` (or `transformResponseWithOutcome`) and to `createStreamingAdapter`. A buffered Responses answer split across text parts is then joined as it is, so JSON stays intact; without it, plain-text parts are joined on separate lines. Responses `commentary` messages are excluded from structured answer text while `final_answer` and untagged text, refusals, and tool calls stay; untagged streamed Responses text waits until a declared phase or the terminal response (deferring Messages tool calls behind it so late commentary never leaks), and tool-turn prose preambles are omitted on structured OpenAI targets. Messages marks a refusal only by its stop reason, after the refused text, so when a Messages stream goes to an OpenAI client with `structuredOutput` set, the adapter holds the text until the stop reason arrives or a tool call drops the preamble; if the stream closes without a stop reason while text is still held, it fails with an error rather than releasing unclassified text as JSON. The client then receives the text at once, as its answer or as a refusal, rather than piece by piece; refusal prose never reaches the JSON it parses.
+It also carries `structuredOutput`: the client asked for JSON output. Pass it to `transformResponse` (or `transformResponseWithOutcome`) and to `createStreamingAdapter`. A buffered Responses answer split across text parts is then joined as it is, so JSON stays intact; without it, plain-text parts are joined on separate lines. Responses `commentary` messages are excluded from structured answer text while `final_answer` and untagged text, refusals, and tool calls stay; untagged streamed Responses text waits until a declared phase or the terminal response (deferring tool calls behind it so late-tagged `commentary` never leaks and late-tagged `final_answer` is preserved), and `commentary` or untagged tool-turn prose preambles are omitted on structured OpenAI targets (keeping explicit `final_answer` text alongside tool calls). Messages marks a refusal only by its stop reason, after the refused text, so when a Messages response or stream goes to an OpenAI client with `structuredOutput` set, buffered and streamed refusals both map to OpenAI `refusal` fields/parts (a stream holds text until the stop reason arrives or a tool call drops the preamble, and fails with an error if the stream closes without a stop reason while text is held); unstructured Messages refusals stay plain text with `content_filter` on Chat and completed text on Responses, buffered and streamed alike. The client then receives the text at once, as its answer or as a refusal, rather than piece by piece; refusal prose never reaches the JSON it parses.
 
 ### Responses
 
@@ -249,14 +249,13 @@ interface ServiceApiResponseTransformResult {
   noAnswer?: boolean;
 }
 
+type SchemaProblem = { param: string; message: string };
 type StreamingResponseOutcome = 'completed' | 'incomplete' | 'no_answer' | 'error' | 'cut_off';
-type StreamingResponseErrorSource = 'upstream' | 'adapter';
 
 interface StreamingResponseAdapter {
   adaptStart(response: SerializedHttpResponse): SerializedHttpResponse;
   adaptChunk(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
   outcome?(): StreamingResponseOutcome | null;
-  errorSource?(): StreamingResponseErrorSource | null;
 }
 ```
 

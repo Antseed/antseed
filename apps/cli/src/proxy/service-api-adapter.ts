@@ -1,5 +1,4 @@
 export {
-  createSchemaCompatibilityChecker,
   createStreamingAdapter,
   detectRequestServiceApiProtocol,
   errorEventStreamAsJson,
@@ -22,7 +21,6 @@ export type {
   ServiceApiStreamTransformOptions,
   SerializedHttpResponse,
   SerializedHttpResponseChunk,
-  SchemaProblem,
   ServiceApiProtocol,
   StreamingResponseAdapter,
   StreamingResponseOutcome,

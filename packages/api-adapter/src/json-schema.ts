@@ -19,7 +19,7 @@ export function schemaTypeNames(node: Schema): string[] | null {
   return names as string[];
 }
 
-/** Root definitions keyed by the local reference that points at them, or null when malformed. */
+/** Root definitions keyed by their decoded `#/<pointer>` JSON Pointer, or null when malformed. */
 export function schemaDefinitions(root: Schema): Map<string, Schema> | null {
   const definitions = new Map<string, Schema>();
   for (const key of ['$defs', 'definitions']) {
@@ -32,6 +32,16 @@ export function schemaDefinitions(root: Schema): Map<string, Schema> | null {
     }
   }
   return definitions;
+}
+
+/** Decodes RFC 6901 URI-fragment percent-encoding on a local `$ref` before JSON Pointer lookup; null if invalid. */
+export function normalizeLocalSchemaRef(ref: unknown): string | null {
+  if (typeof ref !== 'string' || !ref.startsWith('#')) return null;
+  try {
+    return `#${decodeURIComponent(ref.slice(1))}`;
+  } catch {
+    return null;
+  }
 }
 
 /** Bounds recursion through deeply nested request bodies and chains of references. */

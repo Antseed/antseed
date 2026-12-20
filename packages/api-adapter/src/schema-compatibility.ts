@@ -23,37 +23,20 @@ export function assessSchemaCompatibility(
   from: ServiceApiProtocol,
   to: ServiceApiProtocol,
 ): SchemaProblem | null {
-  return createSchemaCompatibilityChecker(body, from)?.(to) ?? null;
-}
-
-/** `assessSchemaCompatibility` for one request against several targets, normalizing it at most once.
- * Null when the request has no schema fields to check, so no target can report a problem. */
-export function createSchemaCompatibilityChecker(
-  body: Record<string, unknown>,
-  from: ServiceApiProtocol,
-): ((to: ServiceApiProtocol) => SchemaProblem | null) | null {
+  if (from === to || (to !== CHAT && to !== RESPONSES && to !== MESSAGES)) return null;
   const normalize = REQUEST_NORMALIZERS[from];
   if (!normalize) return null;
-  // The same presence rules the full check applies, so no field it would reject is skipped here.
-  const hasTools = Array.isArray(body.tools) && body.tools.length > 0;
-  const hasFormat = from === MESSAGES ? messagesOutputFormats(body).length > 0 : openAIResponseFormat(body, from) !== undefined;
-  if (!hasTools && !hasFormat) return null;
-  let normalized: CanonicalLlmRequest | undefined;
-  return (to) => {
-    if (from === to || (to !== CHAT && to !== RESPONSES && to !== MESSAGES)) return null;
-    normalized ??= normalize(body);
-    return assessCanonicalSchemas(body, normalized, from, to);
-  };
+  return assessCanonicalSchemas(body, normalize(body), from, to);
 }
 
-/** Shared by routing and transformRequest, which has already normalized the request. */
+/** Shared by assessSchemaCompatibility and transformRequest, which has already normalized the request. */
 export function assessCanonicalSchemas(
   body: Record<string, unknown>,
   request: CanonicalLlmRequest,
   from: ServiceApiProtocol,
   to: ServiceApiProtocol,
 ): SchemaProblem | null {
-  // Normalization skips malformed formats. An explicit strict request must never
+  // Normalization skips malformed formats. An explicit JSON schema request must never
   // become a plain text request just because its schema is missing or unreadable.
   // Every Messages output format is strict, including the legacy beta field.
   const messagesFormats = from === MESSAGES ? messagesOutputFormats(body) : [];
@@ -66,19 +49,17 @@ export function assessCanonicalSchemas(
   }
   if (!request.responseFormat && from !== MESSAGES) {
     const format = openAIResponseFormat(body, from);
-    if (format?.type === 'json_schema' && format.fields?.strict === true) {
-      return { param: from === CHAT ? 'response_format' : 'text.format', message: 'Strict JSON output requires a schema object.' };
+    if (format?.type === 'json_schema') {
+      return { param: from === CHAT ? 'response_format' : 'text.format', message: 'JSON schema output requires a schema object.' };
     }
   }
   const toolField = from === CHAT ? 'function.parameters' : from === RESPONSES ? 'parameters' : 'input_schema';
-  // A strict tool is never sent with an empty schema in place of one strict mode cannot read or enforce.
+  // A strict tool is never sent with an empty schema in place of one strict mode cannot read.
   for (const tool of request.tools ?? []) {
     if (tool.strictIncompatible) {
       return {
         param: `tools[${tool.sourceIndex}].${toolField}`,
-        message: tool.strictIncompatible === 'default'
-          ? 'Responses makes this tool strict by default, and strict mode cannot enforce its schema.'
-          : 'A strict tool requires a schema object.',
+        message: 'A strict tool requires a schema object.',
       };
     }
   }

@@ -25,7 +25,6 @@ import {
   parseSseBlock,
   SseBlockScanner,
   type StreamingResponseAdapter,
-  type StreamingResponseErrorSource,
   type StreamingResponseOutcome,
   endedWithoutAnswer,
   NO_ANSWER_ERROR,
@@ -79,7 +78,7 @@ type CanonicalStreamEvent =
     toolCalls: CanonicalStreamToolCall[];
   }
   // The stream failed before the answer finished. `code` is the upstream's error code or type, if it names one.
-  | { type: 'response_error'; message: string; code: string | null; source?: StreamingResponseErrorSource };
+  | { type: 'response_error'; message: string; code: string | null };
 
 type AnswerDelta = Extract<CanonicalStreamEvent, { type: 'text_delta' | 'refusal_delta' }>;
 
@@ -145,7 +144,6 @@ export function createStreamingAdapter(
   // A stream ends exactly once, and says how. Normalizers report what the source said: the first ending
   // stands, nothing after it reaches the client, and a source that stopped without one was cut off.
   let ending: StreamingResponseOutcome | null = null;
-  let errorSource: StreamingResponseErrorSource | null = null;
   let sawText = false;
   let sawRefusal = false;
   let sawToolCall = false;
@@ -172,7 +170,6 @@ export function createStreamingAdapter(
         }
       } else if (event.type === 'response_error') {
         ending = 'error';
-        errorSource = event.source ?? 'upstream';
       }
     }
     if (chunk.done && ending === null) {
@@ -192,7 +189,6 @@ export function createStreamingAdapter(
     },
     adaptChunk,
     outcome: () => ending,
-    errorSource: () => errorSource,
   };
 }
 
@@ -491,7 +487,6 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
               type: 'response_error',
               message: 'The upstream ended a structured response without a stop reason.',
               code: null,
-              source: 'adapter',
             });
             continue;
           }
@@ -530,7 +525,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
   // In structured-output mode, commentary messages are excluded from answer text.
   // `final_answer` streams live; untagged text waits until a declared phase or the terminal
-  // response (tool calls drop it on OpenAI targets and wait behind it on Messages).
+  // response, with tool calls deferred behind it so late phases apply cleanly.
   type PendingStructuredEntry =
     | { kind: 'answer'; answer: AnswerDelta; position: PartPosition }
     | { kind: 'event'; event: Extract<CanonicalStreamEvent, { type: 'tool_call_start' | 'tool_call_delta' }> };
@@ -539,7 +534,6 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
   const pendingStructured: PendingStructuredEntry[] = [];
   const emittedTextItemIds = new Set<string>();
   const emittedTextByOutputIndex = new Map<number, Set<string | undefined>>();
-  let emittedUnpositionedText = false;
   let sawStructuredCommentary = false;
 
   const phaseOf = ({ itemId, outputIndex }: PartPosition): CanonicalResponseMessagePhase | undefined => {
@@ -571,19 +565,12 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
   };
 
   const hasEmittedTextFor = (outputIndex: number | undefined, itemId: string | undefined): boolean => {
-    if (emittedUnpositionedText) return true;
     if (itemId !== undefined && emittedTextItemIds.has(itemId)) return true;
     if (outputIndex !== undefined) {
       const ids = emittedTextByOutputIndex.get(outputIndex);
       if (ids && (itemId === undefined ? ids.size > 0 : ids.has(undefined) || ids.has(itemId))) return true;
     }
     return false;
-  };
-
-  const isCommentary = (outputIndex: number, itemId: string | undefined, phase: unknown): boolean => {
-    const declared = normalizeResponseMessagePhase(phase);
-    if (declared !== undefined) return declared === 'commentary';
-    return phaseOf({ outputIndex, itemId }) === 'commentary';
   };
 
   const emitAnswerDelta = (answer: AnswerDelta, position: PartPosition, emitted: CanonicalStreamEvent[]): void => {
@@ -594,7 +581,6 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
         if (ids) ids.add(position.itemId);
         else emittedTextByOutputIndex.set(position.outputIndex, new Set([position.itemId]));
       }
-      if (position.itemId === undefined && position.outputIndex === undefined) emittedUnpositionedText = true;
     }
     const state = streamed[answer.type];
     const run = state.latestRun;
@@ -619,7 +605,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
 
   const flushPendingStructured = (
     emitted: CanonicalStreamEvent[],
-    mode: 'resolved' | 'all' | 'drop-text',
+    mode: 'resolved' | 'all' | 'final-only',
   ): void => {
     let index = 0;
     while (index < pendingStructured.length) {
@@ -631,7 +617,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
         continue;
       }
       const phase = phaseOf(entry.position);
-      if (entry.answer.type === 'text_delta' && (phase === 'commentary' || mode === 'drop-text')) {
+      if (entry.answer.type === 'text_delta' && (phase === 'commentary' || (mode === 'final-only' && phase !== 'final_answer'))) {
         index++;
         continue;
       }
@@ -653,7 +639,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
     recordPhase(outputIndex, itemId, phase);
     if (phase === 'commentary' && hasEmittedTextFor(outputIndex, itemId)) {
       emitStart(emitted);
-      emitted.push({ type: 'response_error', message: 'The upstream tagged streamed answer text as commentary.', code: null, source: 'adapter' });
+      emitted.push({ type: 'response_error', message: 'The upstream tagged streamed answer text as commentary.', code: null });
       return 'leaked';
     }
     return phase;
@@ -727,7 +713,6 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
             const position = partPosition(data);
             if (options.structuredOutput) {
               if (answer.type === 'text_delta') {
-                if (options.to !== 'anthropic-messages' && toolCalls.size > 0) continue;
                 const phase = phaseOf(position);
                 if (phase === 'commentary') {
                   sawStructuredCommentary = true;
@@ -767,11 +752,6 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           }
           if (item.type === 'function_call') {
             emitStart(emitted);
-            // OpenAI targets drop buffered tool-turn preambles before opening the tool call;
-            // Messages defers tool events behind unclassified text so late commentary never leaks.
-            if (options.structuredOutput && pendingStructured.length > 0 && options.to !== 'anthropic-messages') {
-              flushPendingStructured(emitted, 'drop-text');
-            }
             const outputIndex = typeof data.output_index === 'number' ? data.output_index : 0;
             const index = toolIndexForOutput(outputIndex);
             const id = responseToolCallId(item.call_id ?? item.id, index);
@@ -840,11 +820,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
             if (leakedCommentary) continue;
             omitToolText = options.to !== 'anthropic-messages'
               && (toolCalls.size > 0 || terminalOutput.some(([, rawItem]) => objectValue(rawItem).type === 'function_call'));
-            flushPendingStructured(emitted, omitToolText ? 'drop-text' : 'all');
-            if (omitToolText && streamed.text_delta.sent.trim().length > 0) {
-              emitted.push({ type: 'response_error', message: 'The upstream streamed answer text before a tool call.', code: null, source: 'adapter' });
-              continue;
-            }
+            flushPendingStructured(emitted, omitToolText ? 'final-only' : 'all');
           }
           // Text and refusals the stream left out come from the terminal response, in its order.
           const replay = unstreamedAnswerParts(
@@ -852,7 +828,10 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
               terminalOutput,
               response.output_text,
               options.structuredOutput,
-              (outputIndex, itemId, phase) => omitToolText || isCommentary(outputIndex, itemId, phase),
+              (outputIndex, itemId, phase) => {
+                const resolved = normalizeResponseMessagePhase(phase) ?? phaseOf({ outputIndex, itemId });
+                return resolved === 'commentary' || (omitToolText && resolved !== 'final_answer');
+              },
               sawStructuredCommentary || omitToolText,
             ),
             streamed,
@@ -862,7 +841,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           emitted.push(...replay.deltas);
           // Text missing before a part that already went out cannot be sent in its place: the answer is incomplete.
           if (replay.missingPrefix) {
-            emitted.push({ type: 'response_error', message: 'The upstream omitted part of the streamed answer.', code: null, source: 'adapter' });
+            emitted.push({ type: 'response_error', message: 'The upstream omitted part of the streamed answer.', code: null });
             continue;
           }
           emitCompletedResponseOutput(terminalOutput, toolCalls, toolOutputIndexes, emitted);
