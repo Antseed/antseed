@@ -178,6 +178,84 @@ describe('ModelRoutingClient', () => {
     expect(state.sendRequest).toHaveBeenCalledTimes(2)
   })
 
+  it('reuses a ranking only when the optional reuse check accepts it, given the candidates that were ranked', async () => {
+    const state = setup()
+    const ranked = [...state.context.candidates]
+    const pick = { serviceId: 'model-a', peerId: inferenceId, provider: 'openai' }
+    // Without the check, a same-turn follow-up reuses the ranking.
+    await state.client.selectRoute(request(), [peer], state.context)
+    await state.client.selectRoute(request(), [peer], state.context)
+    expect(state.sendRequest).toHaveBeenCalledTimes(1)
+    const other = { serviceId: 'model-b', peerId: inferenceId, provider: 'openai', inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
+    const acceptCached = vi.fn<NonNullable<RouteSelectionContext['acceptCachedRecommendations']>>(() => false)
+    const widened = { ...state.context, candidates: [...ranked, other], acceptCachedRecommendations: acceptCached }
+    // Refused: a new ranking is bought, and its partial answer is still taken as a fresh one.
+    expect(await state.client.selectRoute(request(), [peer], widened)).toEqual([pick])
+    expect(state.sendRequest).toHaveBeenCalledTimes(2)
+    expect(acceptCached).toHaveBeenLastCalledWith([pick], ranked)
+    // The next check is given the candidates that purchase ranked.
+    acceptCached.mockReturnValueOnce(true)
+    expect(await state.client.selectRoute(request(), [peer], widened)).toEqual([pick])
+    expect(state.sendRequest).toHaveBeenCalledTimes(2)
+    expect(acceptCached).toHaveBeenLastCalledWith([pick], [...ranked, other])
+  })
+
+  it('keeps a usable cached ranking when an optional refresh fails, and does not buy again for the same offers', async () => {
+    let reply: (body: any) => { statusCode?: number; body: unknown } = body => ({
+      body: ranking([{ candidate_id: body.routing.candidates[0].id }]),
+    })
+    const state = setup(body => reply(body))
+    const textOffer = { serviceId: 'glm-5-3', peerId: inferenceId, provider: 'openai', inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
+    const visionOffer = { serviceId: 'glm-5.3', peerId: inferenceId, provider: 'openai', inputUsdPerMillion: 3, outputUsdPerMillion: 4 }
+    const pick = { serviceId: 'glm-5-3', peerId: inferenceId, provider: 'openai' }
+    const acceptCached = vi.fn<NonNullable<RouteSelectionContext['acceptCachedRecommendations']>>(
+      (_routes, ranked) => ranked.some(candidate => candidate.serviceId === 'glm-5.3'),
+    )
+    // Turn 1 ranks the text offer.
+    expect(await state.client.selectRoute(request(), [peer], { ...state.context, candidates: [textOffer] })).toEqual([pick])
+    expect(state.sendRequest).toHaveBeenCalledTimes(1)
+    // Turn 2 lists a new attachment alias; the optional refresh gets a 503 and falls back to the cached picks.
+    reply = () => ({ statusCode: 503, body: { type: 'urn:irp:problem:unavailable', title: 'Unavailable', status: 503, detail: 'Try later.' } })
+    const widened = { ...state.context, candidates: [textOffer, visionOffer], acceptCachedRecommendations: acceptCached }
+    expect(await state.client.selectRoute(request(), [peer], widened)).toEqual([pick])
+    expect(state.sendRequest).toHaveBeenCalledTimes(2)
+    expect(acceptCached).toHaveBeenLastCalledWith([pick], [textOffer])
+    // Turn 3 with the same offers reuses the cached picks without buying again.
+    expect(await state.client.selectRoute(request(), [peer], widened)).toEqual([pick])
+    expect(state.sendRequest).toHaveBeenCalledTimes(2)
+    expect(acceptCached).toHaveBeenLastCalledWith([pick], [textOffer, visionOffer])
+    // An unusable refresh answer also falls back to the cached picks and avoids re-buying for the same offers.
+    const pdfOffer = { serviceId: 'glm-5.3-pdf', peerId: inferenceId, provider: 'openai', inputUsdPerMillion: 4, outputUsdPerMillion: 5 }
+    reply = body => ({ body: ranking([{ candidate_id: body.routing.candidates[2].id }]) })
+    const acceptCachedPdf = vi.fn<NonNullable<RouteSelectionContext['acceptCachedRecommendations']>>(
+      (_routes, ranked) => ranked.some(candidate => candidate.serviceId === 'glm-5.3-pdf'),
+    )
+    const acceptOnlyText: RouteSelectionContext['acceptRecommendations'] = routes => routes.some(route => route.serviceId === 'glm-5-3')
+    const widenedPdf = {
+      ...state.context,
+      candidates: [textOffer, visionOffer, pdfOffer],
+      acceptRecommendations: acceptOnlyText,
+      acceptCachedRecommendations: acceptCachedPdf,
+    }
+    expect(await state.client.selectRoute(request(), [peer], widenedPdf)).toEqual([pick])
+    expect(state.sendRequest).toHaveBeenCalledTimes(3)
+    expect(await state.client.selectRoute(request(), [peer], widenedPdf)).toEqual([pick])
+    expect(state.sendRequest).toHaveBeenCalledTimes(3)
+    // Cancellation during an optional refresh still rejects rather than silently returning the cached picks.
+    const abort = new AbortController()
+    const aborted = {
+      ...state.context,
+      signal: abort.signal,
+      candidates: [textOffer, visionOffer, pdfOffer],
+      acceptCachedRecommendations: () => false,
+      sendRequest: vi.fn<RouteSelectionContext['sendRequest']>(async () => {
+        abort.abort(new Error('client disconnected'))
+        throw abort.signal.reason
+      }),
+    }
+    await expect(state.client.selectRoute(request(), [peer], aborted)).rejects.toThrow('client disconnected')
+  })
+
   it('validates before sending: user text, candidates, router options and a routing service', async () => {
     const state = setup()
     await expect(state.client.selectRoute(request(''), [peer], state.context)).rejects.toThrow('user text')
@@ -265,24 +343,30 @@ describe('ModelRoutingClient', () => {
     ])
   })
 
-  it('leaves inline PDFs and tool-result screenshots out of a converted Messages rank request', async () => {
+  it('leaves documents, inline PDFs and tool-result screenshots out of a converted Messages rank request', async () => {
     const state = setup()
     const pdf = 'JVBERi0xLjQK'
     const screenshot = 'c2NyZWVuc2hvdA=='
+    const secrets = ['Plain document secret', 'Structured document secret', 'ZG9jdW1lbnQtaW1hZ2U=', 'Tool document secret']
     const body = {
       model: 'antseed', max_tokens: 1024,
       messages: [
         { role: 'user', content: [{ type: 'text', text: 'Compare these' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBOR' } },
-          { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: pdf } }] },
+          { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: pdf } },
+          { type: 'document', source: { type: 'text', media_type: 'text/plain', data: secrets[0] } },
+          { type: 'document', source: { type: 'content', content: [{ type: 'text', text: secrets[1] },
+            { type: 'image', source: { type: 'base64', media_type: 'image/png', data: secrets[2] } }] } }] },
         { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'screenshot', input: {} }] },
         { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: [{ type: 'text', text: 'Captured.' },
-          { type: 'image', source: { type: 'base64', media_type: 'image/png', data: screenshot } }] }] },
+          { type: 'image', source: { type: 'base64', media_type: 'image/png', data: screenshot } },
+          { type: 'document', source: { type: 'text', media_type: 'text/plain', data: secrets[3] } }] }] },
       ],
     }
     await state.client.selectRoute({ ...request(), path: '/v1/messages', body: encode(body) }, [peer], state.context)
     const sent = new TextDecoder().decode(state.sendRequest.mock.calls[0]?.[1].body)
     expect(sent).not.toContain(pdf)
     expect(sent).not.toContain(screenshot)
+    for (const secret of secrets) expect(sent).not.toContain(secret)
     expect(JSON.parse(sent).request.messages).toEqual([
       { role: 'user', content: [{ type: 'text', text: 'Compare these' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,iVBOR' } }] },
       { role: 'assistant', content: '', tool_calls: [{ id: 'toolu_1', type: 'function', function: { name: 'screenshot', arguments: '{}' } }] },

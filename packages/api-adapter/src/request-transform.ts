@@ -170,7 +170,8 @@ function requestsThinking(body: Record<string, unknown>): boolean {
  * Render a Chat Completions, Anthropic Messages or Responses request body as a plain
  * OpenAI Chat Completions body, using the same normalizers and message grouping as
  * `transformRequest`. A Messages or Responses body leaves out tool-result attachments and
- * inline PDFs; ordinary user images stay, and a Chat Completions body is copied as it is.
+ * inline PDFs, and a Messages body also leaves out every `document` block (including text and
+ * structured documents); ordinary user images stay, and a Chat Completions body is copied as it is.
  * Returns null for unsupported protocols.
  */
 export function renderRequestBodyAsOpenAIChat(
@@ -180,7 +181,10 @@ export function renderRequestBodyAsOpenAIChat(
   if (from === 'openai-chat-completions') return structuredClone(body);
   const normalize = REQUEST_NORMALIZERS[from];
   if (!normalize) return null;
-  const plain = keepAcceptedTargetMedia(normalize(body), ['text']);
+  const source = from === 'anthropic-messages' && Array.isArray(body.messages)
+    ? { ...body, messages: body.messages.map(withoutMessageDocuments) }
+    : body;
+  const plain = keepAcceptedTargetMedia(normalize(source), ['text']);
   // Plain rendering (used by IRP ranking) omits standalone PDFs too, matching pre-PDF ranking payloads.
   const input = plain.input.filter((item) => item.type !== 'message' || !item.content.some((part) => part.type === 'pdf'));
   return renderCanonicalRequestToOpenAIChatBody({ ...plain, input }, {
@@ -188,9 +192,32 @@ export function renderRequestBodyAsOpenAIChat(
   });
 }
 
+/** A Messages message without its `document` blocks, leaving the input untouched. */
+function withoutMessageDocuments(message: unknown): unknown {
+  if (!message || typeof message !== 'object' || Array.isArray(message)) return message;
+  const record = message as Record<string, unknown>;
+  return record.content === undefined ? message : { ...record, content: withoutDocumentBlocks(record.content) };
+}
+
+/** Messages content without `document` blocks (including inside `tool_result`), leaving the input untouched. */
+function withoutDocumentBlocks(content: unknown): unknown {
+  if (!content || typeof content !== 'object') return content;
+  const items = Array.isArray(content) ? content : [content];
+  const kept = items.flatMap((raw) => {
+    const block = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
+    if (block?.type === 'document') return [];
+    if (block?.type === 'tool_result' && block.content !== undefined) {
+      return [{ ...block, content: withoutDocumentBlocks(block.content) }];
+    }
+    return [raw];
+  });
+  return Array.isArray(content) ? kept : kept[0] ?? [];
+}
+
 /**
- * The attachment modalities (`'image'`, `'pdf'`) a translated request loses toward a service that does not
- * announce them: tool-result images and PDFs, and the PDF of a user turn that holds other content.
+ * The attachment modalities (`'image'`, `'pdf'`) in a request that routing prefers a service to accept:
+ * tool-result images and PDFs, and any user turn's PDF. A translated request drops tool-result attachments
+ * a service does not announce, and the PDF of a user turn that holds other content.
  */
 export function requestAttachmentModalities(
   from: ServiceApiProtocol,

@@ -277,13 +277,16 @@ function pdfDispositionWithoutSupport(
   return item.role === 'user' && item.sameMessageAsToolResult === true ? 'omit-item' : 'keep';
 }
 
-/** Attachment modalities (`'image'`, `'pdf'`) that `keepAcceptedTargetMedia` would drop if the target omits them. */
+/**
+ * Attachment modalities (`'image'`, `'pdf'`) routing prefers a target to accept: tool-result attachments and
+ * any message PDF, including a standalone PDF-only turn that `keepAcceptedTargetMedia` still forwards.
+ */
 export function canonicalAttachmentModalities(request: CanonicalLlmRequest): ('image' | 'pdf')[] {
   const found = new Set<'image' | 'pdf'>();
   for (const item of request.input) {
     if (item.type === 'function_call_output' && typeof item.output !== 'string') {
       for (const part of item.output) if (part.type !== 'text') found.add(part.type);
-    } else if (item.type === 'message' && pdfDispositionWithoutSupport(item) !== 'keep') {
+    } else if (item.type === 'message' && item.content.some((part) => part.type === 'pdf')) {
       found.add('pdf');
     }
   }

@@ -38,6 +38,15 @@ export interface RouteSelectionContext {
   conversationKey: string | null;
   candidates: readonly RouteCandidate[];
   acceptRecommendations: (routes: readonly RouteRecommendation[]) => boolean;
+  /**
+   * Optional second check on top of `acceptRecommendations` for reusing a cached ranking.
+   * Receives the cached recommendations and the candidates that were ranked when the entry was cached.
+   * Returning false triggers an optional refresh; if that refresh fails, the reusable cached ranking is still returned.
+   */
+  acceptCachedRecommendations?: (
+    recommendations: readonly RouteRecommendation[],
+    rankedCandidates: readonly RouteCandidate[],
+  ) => boolean;
   sendRequest: SendRequest;
 }
 

@@ -8535,11 +8535,11 @@ test('a seller\'s names that differ only in case are judged each on its own pric
   assert.deepEqual(result.sent, [[seller.peerId, screenshotChatTail(false)]])
 })
 
-test('without deposits, a routed tool result image falls over from a paid recommendation to the router\'s free one', async () => {
+test('without deposits or running payments, a routed tool result image falls over from a paid recommendation to the router\'s free one', async () => {
   const free = multiOfferSeller('a', { openai: { usd: 0, inputs: ['text'] } })
   const paid = multiOfferSeller('b', { openai: { usd: 5, inputs: ['text', 'image'] } })
   const paidText = multiOfferSeller('e', { openai: { usd: 1, inputs: ['text'] } })
-  const routed = async (first: PeerInfo, second: PeerInfo) => {
+  const routed = async (first: PeerInfo, second: PeerInfo, refuse: (requestId: string) => unknown) => {
     const client: ModelRoutingClientApi = {
       listModels: async () => [{ id: '*' }],
       async selectRoute(_request, _peers, context) {
@@ -8551,24 +8551,26 @@ test('without deposits, a routed tool result image falls over from a paid recomm
     const proxy = makeBuyerProxyWithPeers([first, second], [first, second], permissiveRouter(), undefined, undefined, client)
     setRouter(proxy, chatRouterSelection('c', 5))
     return sendScreenshot(proxy, {}, (peer, request) => (peer.peerId === paid.peerId
-      ? noDeposits(request.requestId)
+      ? refuse(request.requestId)
       : jsonResponse(request.requestId, 200, answer(`from ${peer.peerId}`))), screenshotToolResultBody('antseed'))
   }
 
-  // The router ranks the free text-only seller first; the paid one that takes the screenshot is tried first.
-  const result = await routed(free, paid)
-  assert.equal(result.statusCode, 200)
-  assert.equal(result.text, `from ${free.peerId}`)
-  assert.deepEqual(result.sent, [[paid.peerId, screenshotChatTail(true)], [free.peerId, screenshotChatTail(false)]])
-  assert.equal(result.headers[ROUTER_RANK_HEADER], '1')
+  for (const [refuse, status] of [[noDeposits, 402], [paymentsInactive, 503]] as const) {
+    // The router ranks the free text-only seller first; the paid one that takes the screenshot is tried first.
+    const result = await routed(free, paid, refuse)
+    assert.equal(result.statusCode, 200)
+    assert.equal(result.text, `from ${free.peerId}`)
+    assert.deepEqual(result.sent, [[paid.peerId, screenshotChatTail(true)], [free.peerId, screenshotChatTail(false)]])
+    assert.equal(result.headers[ROUTER_RANK_HEADER], '1')
 
-  // With no free recommendation, the 402 is the answer.
-  const unpaid = await routed(paidText, paid)
-  assert.equal(unpaid.statusCode, 402)
-  assert.deepEqual(unpaid.sent.map(([peerId]) => peerId), [paid.peerId])
+    // With no free recommendation, the refusal is the answer.
+    const unpaid = await routed(paidText, paid, refuse)
+    assert.equal(unpaid.statusCode, status)
+    assert.deepEqual(unpaid.sent.map(([peerId]) => peerId), [paid.peerId])
+  }
 })
 
-test('without deposits, a model-only recommendation after a refused one goes straight to its free seller', async () => {
+test('without deposits or running payments, a model-only recommendation after a refused one goes straight to its free seller', async () => {
   // model-a: a paid seller that takes images, priced over the router's limit, and a free text-only one.
   const paidA = aliasSeller('d', { 'model-a': { usd: 5, inputs: ['text', 'image'] } })
   const freeA = aliasSeller('e', { 'model-a': { usd: 0, inputs: ['text'] } })
@@ -8582,16 +8584,70 @@ test('without deposits, a model-only recommendation after a refused one goes str
     },
   }
   const peers = [paidA, freeA, vision]
-  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), undefined, undefined, client)
+  for (const refuse of [noDeposits, paymentsInactive]) {
+    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), undefined, undefined, client)
+    setRouter(proxy, chatRouterSelection('c', 5))
+    const result = await sendScreenshot(proxy, {}, (peer, request) => (peer.peerId === freeA.peerId
+      ? jsonResponse(request.requestId, 200, answer(`from ${peer.peerId}`))
+      : refuse(request.requestId)), screenshotToolResultBody('antseed'))
+    assert.equal(result.statusCode, 200)
+    assert.equal(result.text, `from ${freeA.peerId}`)
+    // The paid vision pick is refused, then model-a skips its paid seller.
+    assert.deepEqual(result.sent, [[vision.peerId, screenshotChatTail(true)], [freeA.peerId, screenshotChatTail(false)]])
+    assert.equal(result.headers[ROUTER_RANK_HEADER], '1')
+  }
+})
+
+test('a routed paid recommendation refused by another buyer-side 503 stays the answer, though a free one is left', async () => {
+  const free = multiOfferSeller('a', { openai: { usd: 0, inputs: ['text'] } })
+  const paid = multiOfferSeller('b', { openai: { usd: 5, inputs: ['text', 'image'] } })
+  const client: ModelRoutingClientApi = {
+    listModels: async () => [{ id: '*' }],
+    selectRoute: async () => [free, paid].map((peer) => ({ serviceId: 'gpt-5', peerId: peer.peerId, provider: 'openai' })),
+  }
+  const proxy = makeBuyerProxyWithPeers([free, paid], [free, paid], permissiveRouter(), undefined, undefined, client)
   setRouter(proxy, chatRouterSelection('c', 5))
-  const result = await sendScreenshot(proxy, {}, (peer, request) => (peer.peerId === freeA.peerId
-    ? jsonResponse(request.requestId, 200, answer(`from ${peer.peerId}`))
-    : noDeposits(request.requestId)), screenshotToolResultBody('antseed'))
-  assert.equal(result.statusCode, 200)
-  assert.equal(result.text, `from ${freeA.peerId}`)
-  // The paid vision pick is refused, then model-a skips its paid seller.
-  assert.deepEqual(result.sent, [[vision.peerId, screenshotChatTail(true)], [freeA.peerId, screenshotChatTail(false)]])
-  assert.equal(result.headers[ROUTER_RANK_HEADER], '1')
+  const result = await sendScreenshot(proxy, {}, (peer, request) => (peer.peerId === paid.peerId
+    ? paymentsInactive(request.requestId, 'other_buyer_error', 'other')
+    : jsonResponse(request.requestId, 200, answer(`from ${peer.peerId}`))), screenshotToolResultBody('antseed'))
+  assert.equal(result.statusCode, 503)
+  assert.deepEqual(result.sent.map(([peerId]) => peerId), [paid.peerId])
+})
+
+test('a PDF sent in a user turn of its own goes to a seller that takes PDFs first, and reaches a text-only one when none is left', async () => {
+  const cheap = multiOfferSeller('a', { openai: { usd: 1, inputs: ['text'] } })
+  const pdfSeller = multiOfferSeller('b', { openai: { usd: 5, inputs: ['text', 'pdf'] } })
+  const body = (model: string) => ({ model, max_tokens: 100, messages: [
+    { role: 'user', content: 'Summarize the attached file.' },
+    { role: 'user', content: [{ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'JVBERi0=' } }] },
+  ] })
+  const sentTo = async (proxy: BuyerProxy, model: string) => {
+    const sent: Array<[string, string]> = []
+    const result = await sendScreenshot(proxy, {}, (peer, request) => {
+      sent.push([peer.peerId, new TextDecoder().decode(request.body)])
+      return jsonResponse(request.requestId, 200, answer(`from ${peer.peerId}`))
+    }, body(model))
+    return { result, sent }
+  }
+  const automatic = await sentTo(makeBuyerProxyWithPeers([cheap, pdfSeller], [cheap, pdfSeller], permissiveRouter(), undefined, priceAndTrustPreferences), 'gpt-5')
+  assert.deepEqual(automatic.sent.map(([peerId]) => peerId), [pdfSeller.peerId])
+
+  // The router ranks the cheap text-only seller first; the one that takes the PDF is tried first.
+  const client: ModelRoutingClientApi = {
+    listModels: async () => [{ id: '*' }],
+    selectRoute: async () => [cheap, pdfSeller].map((peer) => ({ serviceId: 'gpt-5', peerId: peer.peerId, provider: 'openai' })),
+  }
+  const routedProxy = makeBuyerProxyWithPeers([cheap, pdfSeller], [cheap, pdfSeller], permissiveRouter(), undefined, undefined, client)
+  setRouter(routedProxy, chatRouterSelection('c', 5))
+  const routed = await sentTo(routedProxy, 'antseed')
+  assert.deepEqual(routed.sent.map(([peerId]) => peerId), [pdfSeller.peerId])
+  assert.equal(routed.result.headers[ROUTER_RANK_HEADER], '2')
+
+  // With only the text-only seller, the PDF is still forwarded for its upstream to answer.
+  const alone = await sentTo(makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), undefined, priceAndTrustPreferences), 'gpt-5')
+  assert.equal(alone.result.statusCode, 200)
+  assert.deepEqual(alone.sent.map(([peerId]) => peerId), [cheap.peerId])
+  assert.match(alone.sent[0]?.[1] ?? '', /data:application\/pdf;base64,JVBERi0=/)
 })
 
 test('without deposits, a seller is timed only against the sellers still worth trying', async () => {
@@ -8625,6 +8681,90 @@ test('without deposits, a seller is timed only against the sellers still worth t
   // the free seller is the last worth trying, so it gets the full timeout.
   assert.deepEqual(timeouts.map(([peerId, provider]) => [peerId, provider]), [[refused.peerId, 'vision'], [free.peerId, 'openai']])
   assert.equal(timeouts[1]?.[2], null)
+})
+
+/** Buyer-core's 503 when payments are not running on this buyer, or another buyer-side 503. */
+function paymentsInactive(requestId: string, error = 'buyer_payments_inactive', reason = 'payments_not_running') {
+  return {
+    requestId, statusCode: 503,
+    headers: { 'content-type': 'application/json', [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' },
+    body: Buffer.from(JSON.stringify({ error, reason, peerId: '<peerId>', message: 'Payments are not running on this buyer.' })),
+  }
+}
+
+test('when payments are not running, a seller\'s paid offer that takes the attachments falls back to its free text offer', async () => {
+  const seller = multiOfferSeller('d', { vision: { usd: 5, inputs: ['text', 'image'] }, openai: { usd: 0, inputs: ['text'] } })
+  const providers: string[] = []
+  const send = (refusal: typeof paymentsInactive, offers = seller) => {
+    providers.length = 0
+    const proxy = makeBuyerProxyWithPeers([offers], [offers], permissiveRouter(), undefined, priceAndTrustPreferences)
+    return sendScreenshot(proxy, {}, (peer, request) => {
+      const provider = request.headers['x-antseed-provider'] ?? ''
+      providers.push(provider)
+      return provider === 'vision' ? refusal(request.requestId) : jsonResponse(request.requestId, 200, answer(`from ${peer.peerId}`))
+    })
+  }
+  const result = await send(paymentsInactive)
+  assert.equal(result.statusCode, 200)
+  assert.equal(result.text, `from ${seller.peerId}`)
+  assert.deepEqual(providers, ['vision', 'openai'])
+  assert.deepEqual(result.sent, [[seller.peerId, screenshotChatTail(true)], [seller.peerId, screenshotChatTail(false)]])
+  assert.equal(decodeServedSelection(result.headers[ROUTE_SELECTION_HEADER])?.channel, 'free')
+
+  // Another buyer-side 503 is not a payment refusal: the free offer is not tried.
+  const other = await send((requestId) => paymentsInactive(requestId, 'other_buyer_error', 'other'))
+  assert.equal(other.statusCode, 503)
+  assert.deepEqual(providers, ['vision'])
+
+  // With no free offer left, the refusal is the answer.
+  const paidOnly = multiOfferSeller('d', { vision: { usd: 5, inputs: ['text', 'image'] } })
+  const refused = await send(paymentsInactive, paidOnly)
+  assert.equal(refused.statusCode, 503)
+  assert.deepEqual(providers, ['vision'])
+})
+
+test('when payments are not running, a Chat client\'s PDF falls back to the seller\'s free Messages offer without it', async () => {
+  const seller = multiOfferSeller('d', { vision: { usd: 5, inputs: ['text', 'pdf'] }, openai: { usd: 0, inputs: ['text'] } })
+  seller.providerServiceApiProtocols = { vision: { services: { 'gpt-5': ['anthropic-messages'] } }, openai: { services: { 'gpt-5': ['anthropic-messages'] } } }
+  const proxy = makeBuyerProxyWithPeers([seller], [seller], permissiveRouter(), undefined, priceAndTrustPreferences)
+  const sent: Array<[string, unknown]> = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    const provider = request.headers['x-antseed-provider'] ?? ''
+    sent.push([provider, (JSON.parse(new TextDecoder().decode(request.body)) as { messages: unknown[] }).messages])
+    return provider === 'vision'
+      ? paymentsInactive(request.requestId)
+      : jsonResponse(request.requestId, 200, { id: 'msg_1', type: 'message', role: 'assistant', model: 'gpt-5',
+        content: [{ type: 'text', text: `from ${peer.peerId}` }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } })
+  }
+  const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [{ role: 'user', content: [
+    { type: 'text', text: 'Read this.' },
+    { type: 'file', file: { filename: 'a.pdf', file_data: 'data:application/pdf;base64,JVBERi0=' } },
+  ] }] } }))
+  assert.equal(res.statusCode, 200)
+  assert.equal(JSON.parse(res.body).choices?.[0]?.message?.content, `from ${seller.peerId}`)
+  assert.deepEqual(sent.map(([provider]) => provider), ['vision', 'openai'])
+  assert.match(JSON.stringify(sent[0]?.[1]), /JVBERi0=/)
+  assert.doesNotMatch(JSON.stringify(sent[1]?.[1]), /JVBERi0=/)
+})
+
+test('when payments are not running, a streamed request answered with a buffered refusal falls back to the free text offer', async () => {
+  const seller = multiOfferSeller('d', { vision: { usd: 5, inputs: ['text', 'image'] }, openai: { usd: 0, inputs: ['text'] } })
+  const proxy = makeBuyerProxyWithPeers([seller], [seller], permissiveRouter(), undefined, priceAndTrustPreferences)
+  const providers: string[] = []
+  const stream = streamingSellers([], () => textChatStream('ok'))
+  ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+    const provider = request.headers['x-antseed-provider'] ?? ''
+    providers.push(provider)
+    return provider === 'vision' ? paymentsInactive(request.requestId) : stream(peer, request, callbacks)
+  }
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'anthropic-version': '2023-06-01', accept: 'text/event-stream' },
+    body: { ...screenshotToolResultBody('gpt-5'), stream: true },
+  }))
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(providers, ['vision', 'openai'])
+  assert.match(res.body, /"text":"ok"/)
 })
 
 test('a keepalive-only Chat stream translated to Messages is scored as an unfinished seller failure, not a success', async () => {

@@ -97,7 +97,9 @@ describe('BuyerRequestHandler payments-inactive 402 handling', () => {
     expect(response.statusCode).toBe(503);
     expect(response.headers['x-antseed-fault-attribution']).toBe('buyer');
     const parsed = JSON.parse(new TextDecoder().decode(response.body)) as Record<string, unknown>;
+    // The buyer proxy reads this exact refusal to fall back to free offers.
     expect(parsed.error).toBe('buyer_payments_inactive');
+    expect(parsed.reason).toBe('payments_not_running');
     expect(parsed.peerId).toBe(peer.peerId);
     expect(parsed.message).toMatch(/payments are not running on this buyer/);
     expect(parsed.message).toMatch(/not a balance problem/);

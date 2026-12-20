@@ -709,7 +709,9 @@ describe('requestAttachmentModalities', () => {
     ['a tool result image and PDF', MESSAGES, { messages: [useC1, user([result('c1', [image, document])])] }, ['image', 'pdf']],
     ['a PDF beside user text', CHAT, { messages: [user([text('Read.'), chatFile])] }, ['pdf']],
     ['a PDF in the same Messages turn as a tool result', MESSAGES, { messages: [useC1, user([result('c1', 'ok'), document])] }, ['pdf']],
-    ['a PDF-only user turn', MESSAGES, { messages: [user([text('Question?')]), user([document])] }, []],
+    ['a PDF-only user turn', MESSAGES, { messages: [user([text('Question?')]), user([document])] }, ['pdf']],
+    ['a PDF-only Chat user turn', CHAT, { messages: [user([text('Question?')]), user([chatFile])] }, ['pdf']],
+    ['a PDF-only Responses user turn', RESPONSES, { input: [user([inputText('Question?')]), user([inputFile])] }, ['pdf']],
     ['an ordinary user image', CHAT, { messages: [user([text('Look.'), chatPng])] }, []],
     ['plain text', RESPONSES, { input: 'Hi.' }, []],
   ] as const)('reports %s', (_, from, body, expected) => {
@@ -747,5 +749,31 @@ describe('plain Chat rendering', () => {
       user('Question?'),
       user([inputFile]),
     ] })).toEqual(expected);
+  });
+
+  it('leaves out Messages text and content documents in user turns and tool results, without changing the body', () => {
+    const plainDocument = { type: 'document', source: { type: 'text', media_type: 'text/plain', data: 'Plain secret' } };
+    const contentDocument = { type: 'document', source: { type: 'content', content: [text('Structured secret'), image] } };
+    const body = { messages: [
+      user([text('Look.'), image, plainDocument]),
+      { role: 'assistant', content: [use('c1'), use('c2')] },
+      user([result('c1', [text('Found.'), contentDocument]), result('c2', plainDocument)]),
+      user(contentDocument),
+      user([text('Question?')]),
+    ] };
+    const before = structuredClone(body);
+    const call = (id: string) => ({ id, type: 'function', function: { name: 'read', arguments: '{}' } });
+    expect(plain(MESSAGES, body)).toEqual([
+      user([text('Look.'), chatPng]),
+      { role: 'assistant', content: '', tool_calls: [call('c1'), call('c2')] },
+      { role: 'tool', tool_call_id: 'c1', content: 'Found.' },
+      { role: 'tool', tool_call_id: 'c2', content: '' },
+      user('Question?'),
+    ]);
+    expect(body).toEqual(before);
+    // Inference translation still sends every document, in user turns and tool results alike.
+    const translated = JSON.stringify(translate(MESSAGES, CHAT, body));
+    expect(translated.match(/Plain secret/g)).toHaveLength(2);
+    expect(translated.match(/Structured secret/g)).toHaveLength(2);
   });
 });

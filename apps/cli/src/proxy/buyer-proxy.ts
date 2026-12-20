@@ -166,7 +166,7 @@ import {
   type ConversationIdentity,
 } from './conversation-identity.js'
 import { ConversationStore, conversationId, removeLegacyConversationFiles, type ConversationRouterSelection, type StoredConversation } from './conversation-store.js'
-import { eligibleRouterCandidates, executeRouterSelection, orderRouterRecommendations, type ExecutionCandidate, type RankedRouteRecommendation, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
+import { eligibleRouterCandidates, executeRouterSelection, orderRouterRecommendations, type RankedRouteRecommendation, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
 import { recordRouterUsage } from './routing-usage.js'
 import { ATTRIBUTED_SPEND_PATH, CAPABILITIES_ONLY_PARAM, SPEND_ATTRIBUTION_DB_FILE, SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed, parseSpendAttributionTag, type SpendPurpose } from './spend-attribution.js'
 import { DEPOSIT_WATCH_ACTIVE_TTL_MS, supersedesSweepReceipt, type AttributedSweepReceipt, type DepositWatcher } from './deposit-watcher.js'
@@ -905,7 +905,7 @@ type BuyerDispatchContext = {
   attachmentModalities?: readonly string[]
 }
 
-/** The attachment modalities a translated request would lose on a route whose service does not take them. */
+/** The attachment modalities routing prefers a service to accept (`requestAttachmentModalities`). */
 function attachmentModalitiesFor(context: BuyerDispatchContext, requestProtocol: ServiceApiProtocol | null): readonly string[] {
   context.attachmentModalities ??= requestProtocol && context.conversationBody
     ? requestAttachmentModalities(requestProtocol, context.conversationBody)
@@ -923,6 +923,8 @@ type PeerDispatchResult =
     emptyAnswer?: boolean
     /** Given up on after the per-attempt timeout: slow, not necessarily broken. */
     timedOut?: boolean
+    /** Buyer-core refused because payments are not running on this buyer (`buyer_payments_inactive`). */
+    buyerPaymentsInactive?: boolean
   }
 
 export type DispatchFailure = Extract<PeerDispatchResult, { done: false }>
@@ -978,6 +980,24 @@ function classifyAdaptedStream(outcome: StreamingResponseOutcome, clientAborted:
 
 function isBuyerFault(result: DispatchFailure): boolean {
   return result.responseHeaders[ANTSEED_FAULT_ATTRIBUTION_HEADER]?.toLowerCase() === 'buyer'
+}
+
+/** This buyer cannot pay the seller: no deposits (402), or payments are not running (503). */
+function isPaymentUnavailable(result: DispatchFailure): boolean {
+  return isBuyerFault(result) && (
+    result.statusCode === 402
+    || (result.statusCode === 503 && result.buyerPaymentsInactive === true)
+  )
+}
+
+/** Buyer-core's 503 for a buyer whose payments are not running, read before `adaptBuyerFaultErrorResponse` rewrites it. */
+function isBuyerPaymentsInactiveResponse(response: SerializedHttpResponse): boolean {
+  if (response.statusCode !== 503 || response.headers[ANTSEED_FAULT_ATTRIBUTION_HEADER]?.toLowerCase() !== 'buyer') return false
+  try {
+    return (JSON.parse(Buffer.from(response.body).toString('utf-8')) as { error?: unknown }).error === 'buyer_payments_inactive'
+  } catch {
+    return false
+  }
 }
 
 type RouterSelection = Extract<RoutingSelection, { kind: 'router' }>
@@ -2133,7 +2153,7 @@ export class BuyerProxy {
     requestedService: string
     explicitProvider: string | null
     requiredParameters: readonly string[]
-    /** Attachment modalities a translated request would lose (`requestAttachmentModalities`): routes that keep the most go first. */
+    /** Attachment modalities routing prefers a service to accept (`requestAttachmentModalities`): routes whose service accepts the most go first. */
     attachmentModalities?: readonly string[]
     requestPolicy: RoutingPolicy | null
     preferredPeerId: string | null
@@ -2278,7 +2298,7 @@ export class BuyerProxy {
     }
     const ranked: Route[] = []
     // A seller's free offer the policies allow, for its paid one that keeps the
-    // attachments: tried without deposits, only after a 402.
+    // attachments: tried only after a payment refusal (402 or inactive payments).
     const freeAlternatives = new Map<Route, Route>()
     for (const { peer, offers, rejected } of peerRoutes) {
       const health = this._peerHealth.get(peer.peerId)
@@ -2520,9 +2540,10 @@ export class BuyerProxy {
     })
     // A free alternative is scored as a route of its own: its own price and record,
     // against the same network speed, with no channel to open and no traffic share.
-    const network = networkSpeed([...adaptive.scores.values()].map(({ stats }) => stats), shape.streamed)
+    let network: ReturnType<typeof networkSpeed> | undefined
     for (const [primary, alternative] of freeAlternatives) {
       if (!selections.has(primary)) continue
+      network ??= networkSpeed([...adaptive.scores.values()].map(({ stats }) => stats), shape.streamed)
       const stats = this._sellerHealth.stats(alternative.peerId, this._healthServiceKey(alternative.serviceId), now)
       const free = { ...adaptiveInput(alternative), inputUsdPerMillion: 0, outputUsdPerMillion: 0, requestUsd: 0, channelOpen: true }
       selections.set(alternative, routeSelection(alternative, scoreAdaptiveRoute(free, stats, shape, network, now)))
@@ -5150,8 +5171,7 @@ export class BuyerProxy {
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
         { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), attachmentModalities }))
       // Recommendations are ordered by what the router was actually offered (its model list and price limits applied).
-      let listedCandidates: readonly ExecutionCandidate[] = candidates
-      const recommendations = await executeRouterSelection({
+      const { recommendations, listedCandidates } = await executeRouterSelection({
         node: this._node, client, request, peers, candidates,
         conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
         freeOnly: isFreeOnlyPolicy(requestPolicy),
@@ -5162,7 +5182,6 @@ export class BuyerProxy {
           if (spendAttributionTag) this._spendAttribution.track(requestId, spendAttributionTag, 'routing')
           if (conversationId) this._trackRequestConversation(requestId, conversationId, context.trackedRequestIds, { purpose: 'routing' })
         },
-        onListedCandidates: (listed) => { listedCandidates = listed },
       })
       ordered = orderRouterRecommendations(recommendations, listedCandidates)
     } catch (error) {
@@ -5183,14 +5202,17 @@ export class BuyerProxy {
     }
 
     let lastFailure: DispatchFailure | null = null
-    // Set once a recommended seller refused for lack of deposits: only free recommendations are still worth trying.
+    // Set once a recommended seller refused because this buyer cannot pay: only free recommendations are still worth trying.
     let unfunded = false
+    // A free recommendation the attachment order put later is still a route for a buyer who cannot pay.
+    const lastFreeIndex = attachmentModalities.length > 0
+      ? ordered.map(({ free }) => free).lastIndexOf(true)
+      : -1
     for (const [index, { recommendation, rank, free }] of ordered.entries()) {
       // Never switch sellers once the user has disconnected or a response has started.
       if (signal.aborted || res.headersSent || res.writableEnded) return
       if (unfunded && !free) continue
-      // A free recommendation the attachment order put later is still a route for a buyer without deposits.
-      const freeLeft = attachmentModalities.length > 0 && ordered.slice(index + 1).some((entry) => entry.free)
+      const freeLeft = index < lastFreeIndex
       res.setHeader(ROUTER_RANK_HEADER, String(rank))
       // Each attempt has its own billing ID, but all attempts count as one chat turn.
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
@@ -5199,9 +5221,9 @@ export class BuyerProxy {
       const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation', { allowBuyer402Fallback: freeLeft, unfunded })
       if (result.done) return
       lastFailure = result
-      if (result.statusCode === 402 && isBuyerFault(result) && freeLeft) {
+      if (isPaymentUnavailable(result) && freeLeft) {
         unfunded = true
-        log(`No deposits to pay recommendation ${recommendation.serviceId}; trying free recommendations only.`)
+        log(`Cannot pay recommendation ${recommendation.serviceId}; trying free recommendations only.`)
         continue
       }
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
@@ -5451,7 +5473,7 @@ export class BuyerProxy {
     }: {
       /** A free recommendation is still to try: a pinned seller's 402 to this buyer is returned, not written. */
       allowBuyer402Fallback?: boolean
-      /** An earlier recommendation's seller already refused this buyer for lack of deposits. */
+      /** An earlier recommendation's seller already refused this buyer because it cannot pay (no deposits or inactive payments). */
       unfunded?: boolean
     } = {},
   ): Promise<PeerDispatchResult> {
@@ -5590,7 +5612,7 @@ export class BuyerProxy {
       // stay on one seller so its prompt cache keeps paying off.
       const affinityKey = routingConversationKey ?? promptCacheKey(serializedReq)
       const shape = requestShape(serializedReq)
-      const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false) => this._planModelRoutes({
+      const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false) => withServiceCatalogMemo(() => this._planModelRoutes({
         modelPeers: selection.candidatePeers,
         modelPlans: selection.routePlanByPeerId,
         request: serializedReq,
@@ -5604,7 +5626,7 @@ export class BuyerProxy {
         preferredPeerId: preferredConversationPeerId,
         affinityKey,
         ...(deterministic ? { deterministic } : {}),
-      })
+      }))
       let plan = planRoutes(selection)
       if (plan.candidates.length === 0 && this._initialDiscoveryRunning()) {
         // Just started: the first discovery sweep may not have reached a seller
@@ -5714,8 +5736,8 @@ export class BuyerProxy {
 
       let lastRetry: PeerDispatchResult | null = null
       let lastVerificationError: string | null = null
-      // Set once a seller refused for lack of deposits: every other paid
-      // seller would too, so only free ones are still worth trying.
+      // Set once a seller refused because this buyer cannot pay (no deposits or
+      // inactive payments): every other paid seller would too, so only free ones are still worth trying.
       let unfunded = initialUnfunded
       // Sellers that failed this request, whatever the failure: an error
       // status, a dropped request, an empty answer. If a later seller serves
@@ -5748,16 +5770,19 @@ export class BuyerProxy {
         trace.freeSellersKnown = candidates.filter((candidate) => candidate.isFree || freeAlternatives.has(candidate)).length
         trace.previousSkipped = this._previousSellerSkipped(trace.previousSeller, candidates, verdicts)
       }
-      // Counted before a 402 appends sellers' free offers: each seller once, at its planned rank.
+      // Counted before a payment refusal appends sellers' free offers: each seller once, at its planned rank.
       const eligibleSellerCount = candidates.length
       const sellerRankByPeer = new Map(candidates.map((candidate, rank) => [candidate.peerId, rank + 1]))
-      // Already refused by an earlier recommendation: a seller's free offer without the attachments is still a route.
-      if (unfunded && attachmentModalities.length > 0) {
-        for (const candidate of candidates.slice()) {
+      // A seller planned on a paid offer that keeps the attachments may still answer on its free one
+      // without them: appended after the sellers from `start` on, for a buyer who cannot pay.
+      const appendFreeAlternativesFrom = (start: number): void => {
+        for (const candidate of candidates.slice(start)) {
           const alternative = freeAlternatives.get(candidate)
           if (alternative) candidates.push(alternative)
         }
       }
+      // Already refused by an earlier recommendation: a seller's free offer without the attachments is still a route.
+      if (unfunded) appendFreeAlternativesFrom(0)
       let attemptCount = 0
       for (const [index, selected] of candidates.entries()) {
         if (unfunded && !servesUnfunded(selected)) {
@@ -5881,18 +5906,11 @@ export class BuyerProxy {
             }
           }
           if (isBuyerFault(result)) {
-            if (result.statusCode === 402 && !unfunded && attachmentModalities.length > 0) {
-              // A seller planned on a paid offer that keeps the attachments may still
-              // answer on its free one without them: tried after the sellers still in the list.
-              for (const candidate of candidates.slice(index)) {
-                const alternative = freeAlternatives.get(candidate)
-                if (alternative) candidates.push(alternative)
-              }
-            }
+            if (isPaymentUnavailable(result) && !unfunded) appendFreeAlternativesFrom(index)
             const freeLeft = candidates.slice(index + 1).some(servesUnfunded)
-            if (result.statusCode === 402 && freeLeft) {
+            if (isPaymentUnavailable(result) && freeLeft) {
               unfunded = true
-              log(`No deposits to pay peer ${selected.peer.peerId.slice(0, 12)}...; trying free sellers and free allowances only.`)
+              log(`Cannot pay peer ${selected.peer.peerId.slice(0, 12)}...; trying free sellers and free allowances only.`)
               break
             }
             // No seller served the request: count what only the sellers before it could have caused.
@@ -6395,7 +6413,7 @@ export class BuyerProxy {
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
       response: SerializedHttpResponse,
-      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, adaptedNoAnswer, untranslatedClientEmpty }: {
+      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, adaptedNoAnswer, untranslatedClientEmpty, buyerPaymentsInactive }: {
         telemetry: ResponseTelemetry
         latencyMs: number
         /** latencyMs from the answered attempt's send (payment negotiation left out); null when not timed. */
@@ -6405,6 +6423,7 @@ export class BuyerProxy {
         isVideo: boolean
         adaptedNoAnswer?: boolean
         untranslatedClientEmpty?: boolean
+        buyerPaymentsInactive?: boolean
       },
     ): PeerDispatchResult => {
       const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs)
@@ -6427,7 +6446,10 @@ export class BuyerProxy {
         buyerFault: responseFault === 'buyer',
         allowBuyer402Fallback,
       })) {
-        return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer }
+        return {
+          ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer,
+          ...(buyerPaymentsInactive ? { buyerPaymentsInactive: true } : {}),
+        }
       }
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
         this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
@@ -6563,7 +6585,10 @@ export class BuyerProxy {
     const prepareClientResponse = (
       upstream: SerializedHttpResponse,
       allowTranslation: boolean,
-    ): { response: SerializedHttpResponse; freeTierRefusal: SerializedHttpResponse | null; adaptedNoAnswer: boolean | undefined; untranslatedClientEmpty: boolean } => {
+    ): {
+      response: SerializedHttpResponse; freeTierRefusal: SerializedHttpResponse | null; adaptedNoAnswer: boolean | undefined
+      untranslatedClientEmpty: boolean; buyerPaymentsInactive: boolean
+    } => {
       let prepared = adaptBuyerFaultErrorResponse(upstream, requestProtocol)
       const freeTierRefusal = adaptFreeTierRefusal(prepared)
       prepared = freeTierRefusal ?? adaptPeerResponse(prepared)
@@ -6591,7 +6616,7 @@ export class BuyerProxy {
       if (prepared.statusCode === 402) {
         prepared = inject402PeerId(prepared, selectedPeer.peerId)
       }
-      return { response: prepared, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty }
+      return { response: prepared, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty, buyerPaymentsInactive: isBuyerPaymentsInactiveResponse(upstream) }
     }
     const startTime = Date.now()
     const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs)
@@ -6668,7 +6693,7 @@ export class BuyerProxy {
 
         recordRouterUsage(this._modelRoutingClient, routingConversationKey, requestForPeer, response, selectedPeer, requestSignal)
 
-        const { response: responseForClient, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty } = prepareClientResponse(response, !streamed)
+        const { response: responseForClient, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty, buyerPaymentsInactive } = prepareClientResponse(response, !streamed)
 
         const finishedAt = Date.now()
         if (!streamed) {
@@ -6792,7 +6817,7 @@ export class BuyerProxy {
 
         // Non-streamed response — check if retryable
         return finishBufferedResponse(responseForClient, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, adaptedNoAnswer, untranslatedClientEmpty,
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, adaptedNoAnswer, untranslatedClientEmpty, buyerPaymentsInactive,
         })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
@@ -6819,7 +6844,7 @@ export class BuyerProxy {
         )) {
           await this._persistResourceRoutes().catch(error => console.error('[proxy] Accepted video route was not persisted:', error))
         }
-        const { response, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty } = prepareClientResponse(upstreamResponse, true)
+        const { response, freeTierRefusal, adaptedNoAnswer, untranslatedClientEmpty, buyerPaymentsInactive } = prepareClientResponse(upstreamResponse, true)
         const answeredAt = Date.now()
         const latencyMs = answeredAt - startTime
         this._markModelActivity()
@@ -6867,7 +6892,7 @@ export class BuyerProxy {
         }
 
         return finishBufferedResponse(response, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), adaptedNoAnswer, untranslatedClientEmpty,
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), adaptedNoAnswer, untranslatedClientEmpty, buyerPaymentsInactive,
         })
       }
     } catch (err) {

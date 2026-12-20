@@ -100,13 +100,13 @@ export interface RoutePlanOptions {
   preferFreeRoutes?: boolean
   /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
   requiredParameters?: readonly string[]
-  /** Attachment modalities a translated request would lose (`requestAttachmentModalities`): offers that keep the most are preferred before price. */
+  /** Attachment modalities routing prefers a service to accept (`requestAttachmentModalities`): offers whose service accepts the most are preferred before price. */
   attachmentModalities?: readonly string[]
   /** Plan only the exact advertised service named, never another of the seller's names for the model (a route already ranked). */
   exactService?: boolean
 }
 
-/** How many of `attachments` this route would drop; native routes and unknown inputs drop none. */
+/** How many of `attachments` this route's service does not accept; native routes and unknown inputs count as none. */
 export function lostAttachmentCount(
   plan: PeerProtocolRoutePlan,
   attachments: readonly string[] = [],
