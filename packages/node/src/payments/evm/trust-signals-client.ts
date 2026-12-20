@@ -205,7 +205,14 @@ export class TrustSignalsClient {
       stake: poolsAddress ? round2.add(poolsAddress, POOLS_IFACE, 'poolActiveStakeAtEpoch', [signals.agentId, epoch]) : undefined,
       points: usageAddress ? round2.add(usageAddress, USAGE_IFACE, 'sellerPointsByEpoch', [lastEpoch, seller]) : undefined,
     }));
-    await round2.run((requests) => this._read(requests));
+    try {
+      await round2.run((requests) => this._read(requests));
+    } catch {
+      // Round 2 failed (e.g. RPC timeout/502): leave registered sellers omitted
+      // from `signals` so callers report RPC failure and retry, while preserving
+      // confirmed Round 1 `unregistered` and `washFlagged` verdicts.
+      return { signals: out, unregistered, washFlagged };
+    }
 
     const totalPower = round2.value(totalPowerCall);
     const totalPoints = round2.value(totalPointsCall);

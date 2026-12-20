@@ -49,7 +49,22 @@ interface Harness {
   binding: { current: string | null }
 }
 
-async function startHarness(t: TestContext, peers: PeerInfo[], extra: Partial<BuyerProxyConfig> = {}, withSecret = true): Promise<Harness> {
+interface HarnessOptions {
+  /** Keep BuyerProxy's real `_getPeers` / `_refreshPeersNow` discovery path unstubbed. */
+  liveDiscovery?: boolean
+  /** Initial cache timestamp (defaults to `Date.now()`); set older to force a discovery refresh. */
+  cacheLastUpdatedAtMs?: number
+  /** Extra methods merged onto the stub node (e.g. `getPaymentsStatus`, `discoverPeers`, `findPeer`). */
+  nodeOverrides?: Record<string, unknown>
+}
+
+async function startHarness(
+  t: TestContext,
+  peers: PeerInfo[],
+  extra: Partial<BuyerProxyConfig> = {},
+  withSecret = true,
+  options: HarnessOptions = {},
+): Promise<Harness> {
   const dataDir = await mkdtemp(join(tmpdir(), 'antseed-gateway-policy-'))
   t.after(() => rm(dataDir, { recursive: true, force: true }))
   if (withSecret) {
@@ -66,11 +81,14 @@ async function startHarness(t: TestContext, peers: PeerInfo[], extra: Partial<Bu
       dispatched.push({ peerId: peer.peerId, headers: request.headers, body: request.body, buyerIdentity: options?.buyerIdentity, ...(options?.channelBinding ? { channelBinding: options.channelBinding } : {}) })
       return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }
     },
+    ...options.nodeOverrides,
   }
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir, node: node as any, ...extra })
-  ;(proxy as any)._getPeers = async () => peers
+  if (!options.liveDiscovery) {
+    ;(proxy as any)._getPeers = async () => peers
+  }
   ;(proxy as any)._cachedPeers = peers
-  ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
+  ;(proxy as any)._cacheLastUpdatedAtMs = options.cacheLastUpdatedAtMs ?? Date.now()
   ;(proxy as any)._mergeStateFile = async () => {}
   const server = (proxy as any)._server
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -2286,6 +2304,16 @@ test('revoked operator, confirmed unregistered, and withdrawn identity claims dr
   assert.notEqual((await chat(h3, withPolicy({ minTrustScore: 60 }))).status, 200)
 })
 
+function unreachablePaymentsStatus(now: number) {
+  return {
+    configured: true,
+    buyerActive: true,
+    sellerActive: false,
+    chainId: 8453,
+    rpc: { state: 'unreachable', lastCheckedAt: now, lastReadyAt: null, lastError: 'timeout', attempts: 1 },
+  }
+}
+
 test('forced refresh during an RPC outage routes waiting requests with the merged verified trust score', async (t) => {
   const now = Date.now()
   const hydratedPeer: PeerInfo = {
@@ -2299,28 +2327,23 @@ test('forced refresh during an RPC outage routes waiting requests with the merge
     onChainWashFlagged: false,
     onChainStatsFetchedAt: now - 10 * 60_000,
   }
-  const h = await startHarness(t, [hydratedPeer], { routingPreferences: prefs60 })
-  // Restore the real _getPeers/_refreshPeersNow path and mark the hydrated cache stale
-  // so the incoming chat request triggers a forced discovery refresh.
-  delete (h.proxy as any)._getPeers
-  ;(h.proxy as any)._cacheLastUpdatedAtMs = now - 10 * 60_000
-  ;(h.proxy as any)._node.getPaymentsStatus = () => ({
-    configured: true,
-    buyerActive: true,
-    sellerActive: false,
-    chainId: 8453,
-    rpc: { state: 'unreachable', lastCheckedAt: now, lastReadyAt: null, lastError: 'timeout', attempts: 1 },
-  })
   let discoverCalls = 0
-  ;(h.proxy as any)._node.discoverPeers = async (): Promise<PeerInfo[]> => {
-    discoverCalls += 1
-    // Fresh discovery record while RPC is unreachable: no on-chain stats or trust score.
-    return [{
-      ...makePeer('d', { input: 1, output: 1, trust: 0 }),
-      onChainReputationScore: undefined,
-      onChainStatsFetchedAt: undefined,
-    }]
-  }
+  const h = await startHarness(t, [hydratedPeer], { routingPreferences: prefs60 }, true, {
+    liveDiscovery: true,
+    cacheLastUpdatedAtMs: now - 10 * 60_000,
+    nodeOverrides: {
+      getPaymentsStatus: () => unreachablePaymentsStatus(now),
+      discoverPeers: async (): Promise<PeerInfo[]> => {
+        discoverCalls += 1
+        // Fresh discovery record while RPC is unreachable: no on-chain stats or trust score.
+        return [{
+          ...makePeer('d', { input: 1, output: 1, trust: 0 }),
+          onChainReputationScore: undefined,
+          onChainStatsFetchedAt: undefined,
+        }]
+      },
+    },
+  })
 
   const res = await chat(h, withPolicy({ minTrustScore: 60 }))
   assert.equal(discoverCalls, 1)
@@ -2353,28 +2376,25 @@ test('carrying verified chain inputs into a refreshed catalog without its free m
   const initialTrust = applyTrustScore(hydratedPeer, now)!
   assert.ok(initialTrust.score > 60 && initialTrust.score < 65, `expected ~62 with free-model bonus, got ${initialTrust.score}`)
 
-  const h = await startHarness(t, [hydratedPeer], { routingPreferences: prefs60 })
-  delete (h.proxy as any)._getPeers
-  ;(h.proxy as any)._cacheLastUpdatedAtMs = now - 10 * 60_000
-  ;(h.proxy as any)._node.getPaymentsStatus = () => ({
-    configured: true,
-    buyerActive: true,
-    sellerActive: false,
-    chainId: 8453,
-    rpc: { state: 'unreachable', lastCheckedAt: now, lastReadyAt: null, lastError: 'timeout', attempts: 1 },
-  })
-  ;(h.proxy as any)._node.discoverPeers = async (): Promise<PeerInfo[]> => [{
-    ...makePeer('f', { input: 1, output: 1, trust: 0 }),
-    onChainReputationScore: undefined,
-    onChainStatsFetchedAt: undefined,
-    // Seller withdrew its free model while keeping the paid model.
-    providerPricing: {
-      openai: {
-        defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },
-        services: { 'gpt-5': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } },
-      },
+  const h = await startHarness(t, [hydratedPeer], { routingPreferences: prefs60 }, true, {
+    liveDiscovery: true,
+    cacheLastUpdatedAtMs: now - 10 * 60_000,
+    nodeOverrides: {
+      getPaymentsStatus: () => unreachablePaymentsStatus(now),
+      discoverPeers: async (): Promise<PeerInfo[]> => [{
+        ...makePeer('f', { input: 1, output: 1, trust: 0 }),
+        onChainReputationScore: undefined,
+        onChainStatsFetchedAt: undefined,
+        // Seller withdrew its free model while keeping the paid model.
+        providerPricing: {
+          openai: {
+            defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },
+            services: { 'gpt-5': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } },
+          },
+        },
+      }],
     },
-  }]
+  })
 
   // Forced refresh carries verified chain signals into the updated catalog, drops the +5 free-model bonus (~57 < 60),
   // and rejects the request against minTrustScore: 60.
@@ -2403,29 +2423,26 @@ test('pinned-peer lookup during an RPC outage routes using the merged verified t
     onChainStatsFetchedAt: now - 10 * 60_000,
   }
   const otherPeer = makePeer('b', { input: 1, output: 1, trust: 80 })
-  const h = await startHarness(t, [pinnedPeer], { routingPreferences: prefs60 })
-  delete (h.proxy as any)._getPeers
-  ;(h.proxy as any)._cacheLastUpdatedAtMs = now - 10 * 60_000
-  ;(h.proxy as any)._node.getPaymentsStatus = () => ({
-    configured: true,
-    buyerActive: true,
-    sellerActive: false,
-    chainId: 8453,
-    rpc: { state: 'unreachable', lastCheckedAt: now, lastReadyAt: null, lastError: 'timeout', attempts: 1 },
-  })
-  // Foreground refresh returns only another peer (missing the pinned peer).
-  ;(h.proxy as any)._node.discoverPeers = async (): Promise<PeerInfo[]> => [otherPeer]
   let findPeerCalls = 0
-  ;(h.proxy as any)._node.findPeer = async (peerId: string): Promise<PeerInfo | null> => {
-    findPeerCalls += 1
-    assert.equal(peerId, pinnedPeer.peerId)
-    // Per-peer lookup while RPC is down returns an unscored fresh record.
-    return {
-      ...makePeer('a', { input: 1, output: 1, trust: 0 }),
-      onChainReputationScore: undefined,
-      onChainStatsFetchedAt: undefined,
-    }
-  }
+  const h = await startHarness(t, [pinnedPeer], { routingPreferences: prefs60 }, true, {
+    liveDiscovery: true,
+    cacheLastUpdatedAtMs: now - 10 * 60_000,
+    nodeOverrides: {
+      getPaymentsStatus: () => unreachablePaymentsStatus(now),
+      // Foreground refresh returns only another peer (missing the pinned peer).
+      discoverPeers: async (): Promise<PeerInfo[]> => [otherPeer],
+      findPeer: async (peerId: string): Promise<PeerInfo | null> => {
+        findPeerCalls += 1
+        assert.equal(peerId, pinnedPeer.peerId)
+        // Per-peer lookup while RPC is down returns an unscored fresh record.
+        return {
+          ...makePeer('a', { input: 1, output: 1, trust: 0 }),
+          onChainReputationScore: undefined,
+          onChainStatsFetchedAt: undefined,
+        }
+      },
+    },
+  })
 
   const res = await chat(h, {
     ...withPolicy({ minTrustScore: 60 }),

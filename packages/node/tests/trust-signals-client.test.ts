@@ -153,5 +153,25 @@ describe('TrustSignalsClient', () => {
     expect(washedPartialStats.unregistered.has(SELLER_B)).toBe(false);
     expect(washedPartialStats.washFlagged.get(SELLER_B)).toEqual({ shareBps: 4_000 });
     expect(washedPartialStats.signals.has(SELLER_A)).toBe(true);
+
+    // Round 2 transport rejection still preserves Round 1 unregistered and washFlagged verdicts
+    // while leaving registered sellers omitted from `signals` so callers report RPC failure.
+    const { provider: baseProvider, calls: baseCalls } = fakeProvider(true);
+    let multicallRound = 0;
+    const round2RejectProvider = {
+      ...baseProvider,
+      call: vi.fn(async (tx: { to?: string; data?: string }) => {
+        multicallRound += 1;
+        if (multicallRound === 2) throw new Error('RPC 502');
+        return baseCalls(tx);
+      }),
+    } as unknown as AbstractProvider;
+    (round2RejectProvider as unknown as { provider: unknown }).provider = round2RejectProvider;
+    const round2Failed = await new TrustSignalsClient(round2RejectProvider, addresses).readWithMisses([SELLER_A, SELLER_B, SELLER_C]);
+    expect(round2Failed.signals.size).toBe(0);
+    expect(round2Failed.unregistered.has(SELLER_C)).toBe(true);
+    expect(round2Failed.unregistered.has(SELLER_A)).toBe(false);
+    expect(round2Failed.unregistered.has(SELLER_B)).toBe(false);
+    expect(round2Failed.washFlagged.get(SELLER_B)).toEqual({ shareBps: 4_000 });
   });
 });

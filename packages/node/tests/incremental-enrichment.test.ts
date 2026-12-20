@@ -746,6 +746,7 @@ describe('AntseedNode incremental discovery enrichment', () => {
         signals: signals(),
         fetchedAt: now - ON_CHAIN_STATS_TTL_MS - 1_000,
         sellerContract: null,
+        seq: 1,
       });
 
       let releaseRead!: () => void;
@@ -834,6 +835,7 @@ describe('AntseedNode incremental discovery enrichment', () => {
         signals: signals(),
         fetchedAt: now - 10_000,
         sellerContract: contractA.slice(2),
+        seq: 1,
       });
 
       let releaseProof!: () => void;
@@ -1067,6 +1069,195 @@ describe('AntseedNode incremental discovery enrichment', () => {
       } finally {
         releaseReadA();
         releaseAuthA?.();
+        await node.stop();
+      }
+    });
+
+    it('scores subsequent discovery refreshes from cached external verification when settlement is disabled', async () => {
+      const node = new AntseedNode({ role: 'buyer' });
+      const now = Date.now();
+      const peer = peerWithIdentityAndFreeModel();
+      const { proofFetch, collector } = stubGithubProof(peer.peerId, now);
+      (node as any)._identityHistoryCollector = collector;
+      // No _trustSignalsClient configured (settlement disabled).
+      try {
+        (node as any)._started = true;
+        (node as any)._queueExternalVerification([peer]);
+        await (node as any)._externalVerificationChain;
+        expect(peer.onChainReputationScore).toBeGreaterThan(20);
+
+        // Next discovery refresh builds a fresh PeerInfo and attaches the cached verification proof.
+        const refreshed = peerWithIdentityAndFreeModel(peer.peerId);
+        (node as any)._attachCachedExternalVerificationResults([refreshed]);
+        expect(refreshed.verificationResults?.verified).toBe(true);
+        expect(refreshed.trust?.identity?.kind).toBe('github');
+        expect(refreshed.onChainReputationScore).toBeGreaterThan(20);
+      } finally {
+        proofFetch.mockRestore();
+        await node.stop();
+      }
+    });
+
+    it('retains a cold wash-only verdict across unreachable RPC refreshes without suppressing retries, and applies Round 1 verdicts on Round 2 failure', async () => {
+      const node = new AntseedNode({ role: 'buyer' });
+      const washId = 'a'.repeat(40);
+      const washAddr = `0x${washId}`;
+      const unregId = 'c'.repeat(40);
+      const unregAddr = `0x${unregId}`;
+      const reportFailure = vi.fn();
+      (node as any)._rpcHealth = { reachable: true, reportFailure, stop: vi.fn() };
+      // Simulate Round 2 rejection: empty signals, confirmed washFlagged for washId, confirmed unregistered for unregId.
+      (node as any)._trustSignalsClient = {
+        readWithMisses: vi.fn(async () => ({
+          signals: new Map(),
+          unregistered: new Set([unregAddr]),
+          washFlagged: new Map([[washAddr, { shareBps: 6_000 }]]),
+        })),
+      };
+
+      const coldWashPeer = makePeer(washId);
+      const unregPeer = makePeer(unregId);
+      await (node as any)._enrichPeersWithOnChainStats([coldWashPeer, unregPeer]);
+      expect(reportFailure).toHaveBeenCalledTimes(1);
+      expect(coldWashPeer.onChainWashFlagged).toBe(true);
+      expect(coldWashPeer.onChainWashShareBps).toBe(6_000);
+      expect(coldWashPeer.onChainReputationScore).toBe(0);
+      expect(coldWashPeer.onChainStatsFetchedAt).toBeUndefined();
+      expect(typeof coldWashPeer.onChainStatsSeq).toBe('number');
+      expect(unregPeer.onChainStatsCleared).toBe('unregistered');
+
+      // While RPC is unreachable, a fresh PeerInfo for the cold wash-flagged peer must still score 0.
+      (node as any)._rpcHealth = { reachable: false, reportFailure, stop: vi.fn() };
+      const retryRead = vi.fn();
+      (node as any)._trustSignalsClient = { readWithMisses: retryRead };
+      const duringOutage = makePeer(washId);
+      await (node as any)._enrichPeersWithOnChainStats([duringOutage]);
+      expect(retryRead).not.toHaveBeenCalled();
+      expect(duringOutage.onChainWashFlagged).toBe(true);
+      expect(duringOutage.onChainReputationScore).toBe(0);
+      expect(duringOutage.onChainStatsFetchedAt).toBeUndefined();
+
+      // Once RPC recovers, the wash-only cold entry must NOT suppress a fresh read attempt.
+      (node as any)._rpcHealth = { reachable: true, reportFailure, stop: vi.fn() };
+      const recoveryRead = vi.fn(async (sellers: string[]) => new Map(sellers.map((s) => [s, signals({ washFlagged: true, washShareBps: 6_000 })])));
+      (node as any)._trustSignalsClient = trustClient(recoveryRead);
+      const afterRecovery = makePeer(washId);
+      await (node as any)._enrichPeersWithOnChainStats([afterRecovery]);
+      expect(recoveryRead).toHaveBeenCalledTimes(1);
+      expect(typeof afterRecovery.onChainStatsFetchedAt).toBe('number');
+      expect(afterRecovery.onChainReputationScore).toBe(0);
+      await node.stop();
+    });
+
+    it('drops stale overlapping chain reads for the same signed announcement when a newer read finishes first', async () => {
+      const node = new AntseedNode({ role: 'buyer' });
+      const now = Date.now();
+      const peerId = 'a'.repeat(40) as PeerInfo['peerId'];
+      const makeSameAnnouncement = (): PeerInfo => ({
+        ...makePeer(peerId),
+        metadata: {
+          peerId,
+          version: 10,
+          providers: [],
+          region: 'unknown',
+          timestamp: now,
+          signature: '00'.repeat(65),
+        },
+      });
+
+      let releaseRead1!: () => void;
+      const read1Gate = new Promise<void>((resolve) => { releaseRead1 = resolve; });
+      let markRead1Started!: () => void;
+      const read1Started = new Promise<void>((resolve) => { markRead1Started = resolve; });
+      let callCount = 0;
+
+      (node as any)._trustSignalsClient = {
+        readWithMisses: vi.fn(async (sellers: string[]) => {
+          callCount += 1;
+          if (callCount === 1) {
+            markRead1Started();
+            await read1Gate;
+            return {
+              signals: new Map(sellers.map((s) => [s, signals({ agentId: 77 })])),
+              unregistered: new Set<string>(),
+              washFlagged: new Map(),
+            };
+          }
+          return { signals: new Map(), unregistered: new Set(sellers), washFlagged: new Map() };
+        }),
+      };
+
+      try {
+        const peer1 = makeSameAnnouncement();
+        const peer2 = makeSameAnnouncement();
+        const pass1 = (node as any)._enrichPeersWithOnChainStats([peer1]);
+        await read1Started;
+        await (node as any)._enrichPeersWithOnChainStats([peer2]);
+        expect(peer2.onChainStatsCleared).toBe('unregistered');
+        const seq2 = peer2.onChainStatsSeq!;
+        expect(typeof seq2).toBe('number');
+
+        releaseRead1();
+        await pass1;
+        // Pass 1 was superseded by Pass 2's higher readSeq: cache stays unregistered and peer1 is not mutated.
+        expect((node as any)._onChainStatsCache.get(peerId).signals).toBeNull();
+        expect((node as any)._onChainStatsCache.get(peerId).seq).toBe(seq2);
+        expect(peer1.onChainAgentId).toBeUndefined();
+        expect(peer1.onChainStatsFetchedAt).toBeUndefined();
+      } finally {
+        releaseRead1();
+        await node.stop();
+      }
+    });
+
+    it('delivers in-flight external verification results to an explicit awaitExternalVerification caller too', async () => {
+      const node = new AntseedNode({ role: 'buyer' });
+      const now = Date.now();
+      const peerA = peerWithIdentityAndFreeModel();
+      peerA.metadata = { ...peerA.metadata!, timestamp: now };
+      const callerPeer = peerWithIdentityAndFreeModel(peerA.peerId);
+      callerPeer.metadata = { ...callerPeer.metadata!, timestamp: now };
+
+      let releaseProof!: () => void;
+      const proofGate = new Promise<void>((resolve) => { releaseProof = resolve; });
+      let markProofStarted!: () => void;
+      const proofStarted = new Promise<void>((resolve) => { markProofStarted = resolve; });
+      const { proofFetch, collector } = stubGithubProof(peerA.peerId, now);
+      proofFetch.mockImplementation(vi.fn(async () => {
+        markProofStarted();
+        await proofGate;
+        return new Response(JSON.stringify({
+          type: GITHUB_VERIFICATION_PROOF_TYPE,
+          peerId: peerA.peerId,
+          username: 'octocat',
+        }), { status: 200 });
+      }));
+      (node as any)._identityHistoryCollector = collector;
+      (node as any)._trustSignalsClient = trustClient(vi.fn(async () => new Map()));
+      const discovered = vi.fn();
+      node.on('peers:discovered', discovered);
+
+      try {
+        (node as any)._started = true;
+        await (node as any)._enrichPeersWithOnChainStats([peerA]);
+        (node as any)._queueExternalVerification([peerA]);
+        await proofStarted;
+
+        // Explicit caller (findPeer with awaitExternalVerification: true) awaits the same in-flight verification.
+        const callerPromise = (node as any)._verifyExternalClaimsForPeer(callerPeer);
+        releaseProof();
+        const verifiedCaller = await callerPromise;
+        await (node as any)._externalVerificationChain;
+
+        expect(proofFetch).toHaveBeenCalledTimes(1);
+        expect(verifiedCaller).toBe(callerPeer);
+        expect(callerPeer.verificationResults?.verified).toBe(true);
+        expect(callerPeer.onChainReputationScore).toBeGreaterThan(20);
+        expect(peerA.verificationResults?.verified).toBe(true);
+        expect(discovered).toHaveBeenCalledTimes(1);
+      } finally {
+        releaseProof();
+        proofFetch.mockRestore();
         await node.stop();
       }
     });
